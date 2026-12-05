@@ -533,6 +533,6 @@ test('recipe accepts only a boolean opt-in and leaves the flag unset by default'
     expect(validateRecipe(recipe({ filterStoredHistoryExtractThinking: value })).agent.filterStoredHistoryExtractThinking).toBe(value);
   }
   expect(() => validateRecipe(recipe({ filterStoredHistoryExtractThinking: 'true' }))).toThrow(
-    'Recipe agent.filterStoredHistoryExtractThinking must be a boolean',
+    'Recipe agent.filterStoredHistoryExtractThinking must be true or false',
   );
 });

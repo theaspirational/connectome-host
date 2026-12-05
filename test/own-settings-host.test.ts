@@ -54,7 +54,8 @@ async function start(dir: string, document: Record<string, unknown> | null, env:
   if (document !== null) writeFileSync(path, JSON.stringify(document));
   const data = join(dir, 'data');
   for (const name of existsSync(data) ? readdirSync(data) : []) if (name.startsWith('llm-calls')) rmSync(join(data, name));
-  const childEnv: Record<string, string | undefined> = { ...process.env, DATA_DIR: data };
+  // requestsIn reads each call's raw request, which a success keeps only with the opt-in (#631).
+  const childEnv: Record<string, string | undefined> = { ...process.env, DATA_DIR: data, LLM_CALLS_FULL_PAYLOADS: '1' };
   for (const [name, value] of Object.entries(env)) {
     if (value === undefined) delete childEnv[name];
     else childEnv[name] = value;
