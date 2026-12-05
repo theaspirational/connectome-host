@@ -8,7 +8,7 @@
   warns once per model ID when skipped. Toggling the flag can rewrite the
   prompt-cache prefix and cause a one-time loss of signed thinking minted
   after an affected extract on a drop-capable model. Agent Framework #1041
-  will cover new extracts once a release containing it is installed.
+  (0.36.0) stops new extracts copying it, so the flag is for older ones.
   Truncation recovery is best-effort. The host warns that the flag has no
   effect with other providers and that `anthropic-xml` main turns are not
   covered; eligible native background requests can still be filtered.

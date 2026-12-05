@@ -1,9 +1,10 @@
 import { expect, spyOn, test } from 'bun:test';
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { AnthropicAdapter, type ProviderRequest } from '@animalabs/membrane';
+import { ContextManager } from '@animalabs/context-manager';
+import { AnthropicAdapter, type ContentBlock, type ProviderRequest } from '@animalabs/membrane';
 import { LoggingAnthropicAdapter } from '../src/logging-adapter.js';
 import { validateRecipe } from '../src/recipe.js';
 import { filterStoredHistoryExtracts } from '../src/stored-history-extract.js';
@@ -460,42 +461,46 @@ test('Opus 5.5 accepts a second stream with the same signed prefix and both extr
   }
 });
 
-test('the recipe opt-in reaches the Anthropic adapter on a real host turn', async () => {
+// AF 0.36 (#1041) no longer copies thinking into new extracts, so a fresh
+// extract cannot show the guard working. The case the flag is for is an
+// extract stored before that release: seed one as AF 0.35.1 wrote it, then
+// replay it on a real host turn.
+test('the recipe opt-in filters a legacy stored extract on a real host turn', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'extract-recipe-'));
   const model = 'claude-opus-4-6';
-  let requests = 0;
-  let captured: string | undefined;
+  const legacy = { ...thinking, signature: 'legacy-extract-signature' };
+  const legacyCall = { ...call, id: 'toolu_legacy' };
+  let replayed: { body: string; result?: string } | undefined;
   const server = Bun.serve({
     hostname: '127.0.0.1', port: 0,
     async fetch(req) {
       if (new URL(req.url).pathname !== '/v1/messages') return new Response(null, { status: 404 });
       const body = await req.json();
       if (!body.stream) return new Response(null, { status: 400 });
-      if (++requests === 1) return fixtureStream(model, [
+      const result = body.messages.flatMap((message: { content: unknown[] }) => message.content)
+        .find((block: { type: string; tool_use_id?: string }) => block.type === 'tool_result' && block.tool_use_id === legacyCall.id);
+      if (result) {
+        replayed = { body: JSON.stringify(body), result: typeof result.content === 'string' ? result.content
+          : result.content.map((part: { text?: string }) => part.text ?? '').join('') };
+        return fixtureStream(model, [
+          { type: 'content_block_start', index: 0, content_block: { type: 'text', text: '' } },
+          { type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: 'Done.' } },
+          { type: 'content_block_stop', index: 0 },
+        ]);
+      }
+      return fixtureStream(model, [
         ...signedEvents(),
         { type: 'content_block_start', index: 1, content_block: { type: 'text', text: '' } },
         { type: 'content_block_delta', index: 1, delta: { type: 'text_delta', text: 'Fixture reply.' } },
         { type: 'content_block_stop', index: 1 },
       ]);
-      const result = body.messages.flatMap((message: { content: unknown[] }) => message.content)
-        .find((block: { type: string; tool_use_id?: string }) => block.type === 'tool_result' && block.tool_use_id === call.id);
-      if (result) {
-        captured = typeof result.content === 'string' ? result.content
-          : result.content.map((part: { text?: string }) => part.text ?? '').join('');
-        return fixtureStream(model);
-      }
-      return fixtureStream(model, [
-        { type: 'content_block_start', index: 0, content_block: { ...call, input: {} } },
-        { type: 'content_block_delta', index: 0, delta: { type: 'input_json_delta', partial_json: JSON.stringify(call.input) } },
-        { type: 'content_block_stop', index: 0 },
-      ], 'tool_use');
     },
   });
   try {
     for (const enabled of [false, true]) {
-      captured = undefined;
-      requests = 0;
-      const recipe = join(dir, 'recipe.json');
+      replayed = undefined;
+      const dataDir = join(dir, String(enabled));
+      const recipe = join(dir, `recipe-${enabled}.json`);
       writeFileSync(recipe, JSON.stringify({
         name: 'Extract guard wiring', agent: {
           provider: 'anthropic', model, systemPrompt: 'Fixture.', filterStoredHistoryExtractThinking: enabled,
@@ -503,28 +508,51 @@ test('the recipe opt-in reaches the Anthropic adapter on a real host turn', asyn
         },
         modules: { history: true, subagents: false, lessons: false, retrieval: false, wake: false, workspace: false },
       }));
-      const child = Bun.spawn([process.execPath, fileURLToPath(new URL('../src/index.ts', import.meta.url)), recipe, '--no-tui'], {
-        cwd: dir, stdin: new Blob(['Seed the history.\nRead our raw history.\n']), stdout: 'pipe', stderr: 'pipe', timeout: 12_000,
-        env: {
-          ...process.env, DATA_DIR: join(dir, String(enabled)), MODEL: '',
-          ANTHROPIC_API_KEY: 'fixture', ANTHROPIC_AUTH_TOKEN: '', ANTHROPIC_OAUTH_CREDENTIALS_FILE: '',
-          ANTHROPIC_BASE_URL: server.url.href, THINKING_BINDING_PROBE: 'off',
-        },
-      });
-      const [status, stdout, stderr] = await Promise.all([child.exited, child.stdout.text(), child.stderr.text()]);
-      if (status !== 0 || captured === undefined) {
-        throw new Error(`No extract result from host (${status}, ${requests} requests):\n${stdout}\n${stderr}`);
+      const turn = async (input: string) => {
+        const child = Bun.spawn([process.execPath, fileURLToPath(new URL('../src/index.ts', import.meta.url)), recipe, '--no-tui'], {
+          cwd: dir, stdin: new Blob([input]), stdout: 'pipe', stderr: 'pipe', timeout: 12_000,
+          env: {
+            ...process.env, DATA_DIR: dataDir, MODEL: '',
+            ANTHROPIC_API_KEY: 'fixture', ANTHROPIC_AUTH_TOKEN: '', ANTHROPIC_OAUTH_CREDENTIALS_FILE: '',
+            ANTHROPIC_BASE_URL: server.url.href, THINKING_BINDING_PROBE: 'off',
+          },
+        });
+        const [status, stdout, stderr] = await Promise.all([child.exited, child.stdout.text(), child.stderr.text()]);
+        if (status !== 0) throw new Error(`Host exited ${status}:\n${stdout}\n${stderr}`);
+      };
+      await turn('Seed the history.\n');
+
+      // The extract round as AF 0.35.1 stored it: the result copies a signed block.
+      const { activeSessionId } = JSON.parse(readFileSync(join(dataDir, 'sessions.json'), 'utf8'));
+      const store = await ContextManager.open({ path: join(dataDir, 'sessions', activeSessionId) });
+      try {
+        const metadata = store.getAllMessages().at(-1)?.metadata;
+        expect(JSON.stringify(store.getAllMessages())).not.toContain(legacy.signature);
+        store.addMessage('agent', [thinking, legacyCall] as ContentBlock[], metadata);
+        store.addMessage('user', [{
+          type: 'tool_result', toolUseId: legacyCall.id, content: JSON.stringify(extract(projected(legacy, publicText)), null, 2),
+        }] as ContentBlock[], metadata);
+      } finally {
+        store.close();
       }
-      const page = JSON.stringify(JSON.parse(captured).messages);
-      expect(page).toContain('Fixture reply.');
-      if (enabled) expect(page).not.toContain(thinking.signature);
-      else expect(page).toContain(thinking.signature);
+
+      await turn('Continue.\n');
+      if (!replayed?.result) throw new Error('The host did not replay the stored extract');
+      // Native thinking is the model's own and is sent as it was minted.
+      expect(replayed.body).toContain(thinking.signature);
+      expect(replayed.result).toContain(publicText.text);
+      if (enabled) {
+        expect(replayed.body).not.toContain(legacy.signature);
+        expect(JSON.parse(replayed.result)).toEqual(extract(projected(publicText)));
+      } else {
+        expect(replayed.result).toContain(legacy.signature);
+      }
     }
   } finally {
     server.stop(true);
     rmSync(dir, { recursive: true, force: true });
   }
-}, 30_000);
+}, 60_000);
 
 test('recipe accepts only a boolean opt-in and leaves the flag unset by default', () => {
   const recipe = (flags = {}) => ({ name: 'fixture', agent: { systemPrompt: 'Test.', ...flags } });

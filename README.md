@@ -914,10 +914,10 @@ unknown-key warning, like those at the other levels.
   drop-capable models this can incur a one-time loss of signed thinking
   minted after an affected extract; new thinking is minted against the
   updated prefix.
-  [Agent Framework #1041](https://github.com/anima-research/agent-framework/pull/1041)
-  will prevent these copies in new extracts once a release containing it
-  is installed; current releases do not include it. Remove the flag only
-  after upgrading and once affected stored extracts have aged out.
+  [Agent Framework #1041](https://github.com/anima-research/agent-framework/pull/1041),
+  released in 0.36.0, stops new extracts from copying private thinking, so
+  with 0.36.0 or later the flag only affects extracts stored by earlier
+  releases. Remove it once those have aged out.
 - **Shared instructions** (opt-in, `modules.instructions`) — see below
 - **Identity** (opt-in, `modules.identity`) — the agent's own key-based
   identity, used to obtain access to services without credentials entering
