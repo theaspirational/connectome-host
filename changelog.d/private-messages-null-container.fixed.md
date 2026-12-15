@@ -1,0 +1,1 @@
+- The guarded Anthropic Messages reader now accepts a terminal delta's documented `container: null` metadata. Non-null containers and unknown fields still fail closed.

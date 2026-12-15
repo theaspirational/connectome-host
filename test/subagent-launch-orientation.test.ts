@@ -1197,6 +1197,36 @@ describe('the first request a fork actually sends', () => {
   }
   const sent = (s: string) => JSON.stringify(s).slice(1, -1);
 
+  // Stock AF 0.30.0 does not have locked routing or this effective-mode resolver.
+  test.skipIf(typeof AgentFramework.prototype['proseRoutingOf'] !== 'function')(
+    'a locked fork keeps its configured mode but describes its effective disabled route', async () => {
+      const { adapter, framework, subagent, cleanup } = await realHarness({ parent: { proseRouting: 'locked' } });
+      const run = framework.runEphemeralToCompletion.bind(framework);
+      let modes: { configured: string; effective: string } | undefined;
+      framework.runEphemeralToCompletion = (agent, ...args) => {
+        modes = { configured: agent.proseRouting, effective: framework['proseRoutingOf'](agent) };
+        return run(agent, ...args);
+      };
+      try {
+        const input = { name: 'worker', task: 'say done', model: 'mock-locked-fork', sync: true };
+        seedForkCall(framework, 'toolu_locked_fork', input);
+        const res = await subagent.handleToolCall(call('fork', 'toolu_locked_fork', input));
+        expect(res.success).toBe(true);
+        expect(res.data).toMatchObject({ summary: 'all done' });
+        expect(modes).toEqual({ configured: 'locked', effective: 'disabled' });
+        const request = adapter.getRequestLog().map((r) => r.request).find((r) => r.model === 'mock-locked-fork');
+        expect(request).toBeDefined();
+        const routing = JSON.stringify(request!.messages).split('\\n').find((l) => l.startsWith('- Prose routing: '));
+        expect(routing).toBe(sent(
+          '- Prose routing: locked, inherited from the parent: the effective route is disabled for this ephemeral stream; ' +
+          'plain speech returns to the caller and is not automatically posted.',
+        ));
+      } finally {
+        await cleanup();
+      }
+    },
+  );
+
   test('a depth-limited fork under explicit prose routing sends exactly the tools its orientation names', async () => {
     const { adapter, subagent, framework, cleanup } = await realHarness({
       parent: { proseRouting: 'explicit' }, module: { maxDepth: 1 },

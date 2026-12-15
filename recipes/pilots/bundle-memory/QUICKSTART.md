@@ -1,0 +1,360 @@
+# Bundle-Memory Agent Quickstart (Linux x64)
+
+One supported path to provision, preflight, and run a local Connectome
+bundle-memory agent using the existing Host bundle-memory sample and pinned
+OKFy `ebb8827d0cfd587c01da666a8ad8864bf9df7d32`.
+
+> **Current pilot scope & limits:** Single-agent, single-branch, Linux x64,
+> local stdio only. Memory Review writes **at most one update per Review
+> pass**, except the opt-in native pass, which may apply up to four
+> independent updates as separate, non-atomic writes. See
+> [`README.md`](./README.md) for runtime boundaries and trust limits.
+
+## Prerequisites
+
+1. **Linux x64**, **Git**, **Python 3.12+**, and **[Bun](https://bun.sh/) >= 1.4.3**.
+2. **Connectome Host checkout** with JS dependencies installed (`bun install --frozen-lockfile`):
+   - *Availability note:* Connectome Host's bundle-memory pilot and quickstart
+     remain local/unpublished on this branch (not yet on npm or public `main`).
+     A public first-user path still needs authorized Host distribution and an
+     external clean-environment rehearsal.
+3. **Pinned OKFy `ebb8827d0cfd587c01da666a8ad8864bf9df7d32`** (`okfy` + `okfy_mcp`)
+   from public GitHub ([`https://github.com/theaspirational/okfy`](https://github.com/theaspirational/okfy)):
+   ```bash
+   git clone https://github.com/theaspirational/okfy.git "$HOME/okfy"
+   git -C "$HOME/okfy" checkout --detach ebb8827d0cfd587c01da666a8ad8864bf9df7d32
+   python3.12 -m venv "$HOME/okfy-venv"
+   "$HOME/okfy-venv/bin/python3" -m pip install "$HOME/okfy/core" "$HOME/okfy/adapters/mcp"
+   ```
+   (`core/` and `adapters/mcp/` are separate `pyproject.toml` packages; pass both
+   so `pip` satisfies `okfy-mcp`'s `okfy` dependency from the pinned checkout.)
+
+## 1. Provision a new agent directory
+
+Run from the `connectome-host` checkout directory (recommended verified-source
+path with `--okfy-repo`):
+
+```bash
+bun scripts/pilot/provision-bundle-memory.ts \
+  --dir "$HOME/my-bundle-agent" \
+  --okfy-repo "$HOME/okfy" \
+  --okfy-python "$HOME/okfy-venv/bin/python3"
+```
+
+- With `--okfy-repo`, provisioning extracts exact commit
+  `ebb8827d0cfd587c01da666a8ad8864bf9df7d32` via `git archive` and reports
+  `verified pin ..., source=git-archive`.
+- Omitting `--okfy-repo` (`source=python-env`, for an already-built venv) runs
+  the `okfy`/`okfy_mcp` installed in `--okfy-python` and **does not verify** the
+  installed OKFy commit (`expected pin ...; not verified in source=python-env`).
+
+This creates a **new** managed directory containing:
+- `okfy-src/` — extracted pinned OKFy source tree (when `--okfy-repo` is passed)
+- `bundle/` — initialized and packaged OKFy Git bundle (`write_policy: proposals`,
+  `direct.prefixes: ["core/", "notes/"]`, `protocols/memory.md`, seeded `dna/`)
+- `okfy-mcp` — stdio MCP launcher (runs `okfy-src/` when `--okfy-repo` is passed)
+- `recipe.json` — bundle-memory recipe pinned to `bundle/dna/`'s exact SHA-256
+  (defaults to `provider: "mock"` for zero-cost offline verification)
+- `.env` — non-secret local paths (`MEMORY_BUNDLE_PATH`, `OKFY_MEMORY_COMMAND`, `DATA_DIR`)
+- `data/` — separate Chronicle session store directory
+
+It refuses to overwrite or modify an existing bundle directory.
+
+### Git committer identity (disclosed behavior)
+
+Connectome Host's stdio child environment intentionally filters parent `GIT_*`
+variables (`GIT_COMMITTER_*`, `GIT_AUTHOR_*`), so OKFy commits during Memory
+Review require a Git committer identity visible to the child process.
+
+- If your effective OKFy child context **already** has a complete usable
+  committer identity (for example, both `user.name` and `user.email` in
+  `~/.gitconfig`), provisioning **preserves** it and makes no Git config changes.
+- Otherwise (fresh machine, partial config, or identity only exported in parent
+  `GIT_*` env vars), provisioning sets generic **repo-local** values **only**
+  inside `<dir>/bundle/.git/config`:
+  - `user.name  = Connectome Bundle Memory`
+  - `user.email = bundle-memory@localhost.invalid`
+- Provisioning never modifies global `~/.gitconfig`, never guesses personal
+  identity, and never modifies an existing bundle. You can customize the
+  repo-local values anytime with:
+  ```bash
+  git -C "$HOME/my-bundle-agent/bundle" config --local user.name "Your Name"
+  git -C "$HOME/my-bundle-agent/bundle" config --local user.email "you@example.com"
+  ```
+
+## 2. Run preflight before starting a model
+
+```bash
+cd "$HOME/my-bundle-agent"
+bun /abs/path/to/connectome-host/scripts/pilot/preflight-bundle-memory.ts ./recipe.json
+```
+
+Preflight is read-only and makes zero model or network calls. It verifies the
+recipe, Host tool isolation, DNA SHA-256 pin, bundle `direct.prefixes` policy,
+usable Git committer identity **from the effective OKFy child environment**, and
+a live read-only OKFy stdio MCP handshake. Run it from the directory the
+Host will start in, with the Host's environment: like the Host, it reads
+`mcpl-servers.json` and the agent overlay from the working directory.
+`--admission-only` stops after the Host's connector admission: the command
+starts only its check child process, and the check starts no connector, OKFy
+launcher or `git` (see the pilot README, "Check connector admission before
+start"). The check child's stdin, stdout and stderr are `/dev/null`; the
+command prints one validated report in which only fixed codes, counts and
+booleans vary, beside fixed labels and sentences (no path, name, key or value
+from the input; for the detailed reason use the in-process API, see the pilot
+README). The report file is checked for its format, which is not
+authentication. This isolates a trusted build's diagnostics; it is not a
+sandbox. The recipe, `mcpl-servers.json` and the agent overlay must each be a
+regular file (the last two may be absent); a FIFO, symlink, directory, device
+or socket there is refused at once, not read. It refuses a data directory
+outside the supported layout: plain directories and regular files under
+`sessions/` (no symlink, FIFO, socket or device; nothing there is opened),
+`sessions.json` absent or a regular file, no legacy `store`.
+
+## 3. Offline smoke run (zero cost, no API keys)
+
+```bash
+cd "$HOME/my-bundle-agent"
+printf 'Hello synthetic smoke.\n' | bun /abs/path/to/connectome-host/src/index.ts ./recipe.json
+```
+
+Bun automatically loads `./.env` from `$HOME/my-bundle-agent`. The host boots
+the pinned OKFy stdio launcher, verifies DNA + `gen.0` core, and prints
+`Synthetic host turn complete.`.
+
+## 4. Switch to your own model provider (optional)
+
+The quickstart ships with `provider: "mock"` and no credentials. To run with a
+real model, supply your own provider credentials (never commit keys into the
+bundle) and update `agent.provider` + `agent.model` (and remove `agent.mock`) in
+`./recipe.json`:
+
+- **Anthropic:** set `"provider": "anthropic"`, `"model": "claude-opus-4-6"`, and export `ANTHROPIC_API_KEY`.
+- **OpenAI Responses:** set `"provider": "openai-responses"`, set `"model"`, and export `OPENAI_API_KEY`.
+- **OpenAI Codex subscription:** set `"provider": "openai-codex"`, set `"model"`, and complete interactive login when prompted.
+
+Re-run preflight, then start interactively:
+
+```bash
+cd "$HOME/my-bundle-agent"
+bun /abs/path/to/connectome-host/scripts/pilot/preflight-bundle-memory.ts ./recipe.json
+bun /abs/path/to/connectome-host/src/index.ts ./recipe.json
+```
+
+## 5. Opt-in proactive background Memory Review & quiesce/stop contract
+
+Under-budget proactive background Memory Review is **off by default**
+(overflow-only Review when `proactiveReview` is omitted, `false`, or
+`{"enabled": false}`).
+
+### Configuration keys
+
+To opt in, add `proactiveReview` under
+`extensions["bundle-memory"].config` in `./recipe.json`:
+
+```json
+"proactiveReview": {
+  "enabled": true,
+  "pressureRatio": 0.7,
+  "idleDelayMs": 60000
+}
+```
+
+- `enabled` (`boolean`, default `false`): must be `true` to enable background
+  Review. Enabling requires at least one of `pressureRatio` or a positive
+  `idleDelayMs`. Unknown keys are rejected.
+- `pressureRatio` (`number`, strictly between `0` and `1`): triggers background
+  Review via native AF maintenance when active window tokens reach
+  `Math.floor(usableBudget * pressureRatio)` while still within `usableBudget`
+  (overflow still owns `> usableBudget`).
+- `idleDelayMs` (positive integer ms, or `0` / `false` / omitted to disable):
+  explicit idle delay since the last message or non-dry-run `select()`. Never
+  inferred from provider cache TTL.
+
+### Runtime & operator contract (quiesce, maintain, snapshot, stop)
+
+- **Foreground turns may wait:** Ordinary under-budget turns are not paused or
+  failed by background Review, but AF parks primary turn provider admission
+  while an auxiliary Review model call is in flight, so a foreground turn may
+  wait up to one Review model call.
+- **`quiesce` (`drained: true`) alone is NOT maintenance-drained:** Host
+  `quiesce` parks wakes, pauses ordinary MCPL data planes, and drains active
+  turns/admissions, so `getHostModeStatus().drained` can report `true` while an
+  AF maintenance / background Memory Review pass is still running.
+  - While quiesced, no **new** background Review starts and any mid-inference
+    background Review refuses to dispatch a new OKFy write.
+  - If a background Review had **already dispatched** an OKFy write before
+    quiesce began and receives a verified native direct OKFy receipt, finalization
+    does not reject solely because the host is now quiesced: it persists the
+    credited frontier and pending generation instead of falsely latching an
+    ambiguous write. All other protections (store ownership/branch, DNA,
+    generation, prefix/compression holds, uncertainty latch, storage readability,
+    detach/closed review client, and module-stop) stay enforced. Module-stopped
+    and teardown races are **not** assumed safe to finalize and remain fenced as
+    unreconciled writes requiring operator reconciliation before restart.
+- **Supported quiesce sequence before snapshot or stop:**
+  1. Run `quiesce` (blocks new turns, new background Reviews, and any
+     not-yet-dispatched background Review writes).
+  2. Run `maintain` (AF `maintenanceTick()` / host command `maintain` / API
+     `host.maintenanceTick`), which joins any running maintenance pass and waits
+     for it to finish.
+  3. Read back both the returned maintenance snapshot and `host-status` before
+     taking a snapshot or calling `stop()`: verify `quiesced: true`,
+     `drained: true`, `ran: true`, `current: null`, all agents `ready: true`
+     with no `error`, and no `bundle-review-write-uncertain` alert.
+  - **If `maintain` fails, returns `ran: false`, reports a non-ready/errored
+    agent or active pass, or times out, treat maintenance as unresolved — NOT
+    safe** to snapshot or assume quiescent for stop. Inspect status and alerts
+    before proceeding.
+- **Unquiesced `stop()`:** With AF's default unbounded shutdown timeout,
+  `stop()` waits for any already-admitted maintenance pass before stopping
+  modules, so an unquiesced `stop()` **may finish one already-admitted Review,
+  including dispatching and committing its OKFy write**. Use the
+  `quiesce → maintain → readback → stop` sequence above when you need no new
+  memory effects before stopping.
+
+## 6. Opt-in Read-Before-Write Memory Review
+
+Read-Before-Write Memory Review is **off by default** (legacy single-shot Review
+when `readBeforeWrite` is omitted, `false`, or `{"enabled": false}`).
+
+To opt in, add `readBeforeWrite` under `extensions["bundle-memory"].config` in
+`./recipe.json`:
+
+```json
+"readBeforeWrite": {
+  "enabled": true,
+  "maxReadCalls": 8,
+  "maxRounds": 6,
+  "maxQueryHits": 5,
+  "maxQueryTokens": 2000,
+  "maxShowChars": 8000
+}
+```
+
+- When enabled, Review runs a bounded, tool-free JSON loop over the private
+  read-only OKFy `okfy_query`/`okfy_show` client before Host validates and
+  applies any write through the existing Review-only `okfy_write` lane.
+- If no candidate durable facts exist, Review may return `no_change` with zero
+  OKFy reads or writes.
+- Host enforces mechanical read/inspection/CAS gates: it refuses writes that
+  skip search (`okfy_query`), skip reading the target note (`okfy_show`) before
+  updating, target a truncated read for full replacement, or fail when the
+  private read client is unavailable.
+- Before **creating** a new concept (`mode: "create"`), Host requires full,
+  untruncated `okfy_show` inspection of every canonical writable hit returned by
+  `okfy_query` (including `omitted` hit IDs) within the configured budgets. If
+  query completeness caps, `maxShowChars` truncation, unreadable hits, or
+  `maxReadCalls`/`maxRounds` limits prevent inspecting all returned hits,
+  creation fails closed (no write, no frontier credit). This gate applies to
+  creation only and does not block valid CAS-backed `update` writes against a
+  fully-read target note.
+- **Provenance is bounded:** a Review write's frontmatter `evidence.ref` is one
+  JSON object of at most 300 characters. It always holds the format tag,
+  Chronicle authority and the SHA-256 of the full cited list, which the Host
+  keeps in its pending generation. Other fields are conditional: the reviewed
+  branch (when the caller names one; a branch that is not a plain token of at
+  most 48 characters is named by a digest prefix), the cited row and note
+  counts, sequence bounds (when rows carry sequences) and time bounds (when
+  rows carry timestamps). To stay within 300 characters the time bounds go
+  first, then the branch, then everything but the tag, authority and digest;
+  a long valid branch can therefore leave a ref with no time bounds.
+- **Older notes:** a note that still carries an older Host-generated ref (the
+  full row list) is shown to a Review read with that ref in the bounded form
+  only when the Host's private fetch returns the whole file, at most 262,144
+  characters, and it matches the file's sha256. Its frontmatter must also be
+  in the plain block form pinned OKFy writes for ordinary metadata: plain
+  top-level keys, none repeated, exactly one `evidence` key. A larger file,
+  a second or differently spelled `evidence` key (quoted, explicit, tagged),
+  or any other YAML outside that form (including a quoted key OKFy itself
+  wrote) is shown exactly as stored. Nothing else in the file is
+  reserialized. The write base stays the sha256 of the whole stored file.
+- **`maxShowChars` covers the whole view**, frontmatter included: the
+  compact evidence and every other metadata field count toward the cap
+  along with the body. A view over the cap is truncated (and cannot be
+  fully replaced). A native pass credited with `no_change` while some of its
+  requested reads stayed truncated raises the counts-only notice
+  `bundle-native-review-evidence-incomplete`.
+- **Model-dependent boundaries:** Semantic query relevance, zero-hit search
+  quality (an unrelated or weak query returning zero hits still satisfies the
+  search gate), `no_change` classification (including declaring zero candidates
+  with no OKFy reads), and preservation of unrelated text in full-replacement
+  updates remain **model-dependent**; Host validates read/CAS mechanics rather
+  than semantic accuracy or diff preservation.
+- **Budget limits are not a context-fit guarantee:** `maxRounds`,
+  `maxReadCalls`, `maxQueryHits`, `maxQueryTokens`, and `maxShowChars` bound
+  lookup call counts and per-read sizes, not total request tokens. Accumulated
+  lookup results plus the admitted transcript can still exceed a route/model
+  context window, in which case the provider call fails closed without writing
+  or advancing the reviewed frontier.
+- **Current pilot limits:** At most **one concept update per Review pass**
+  (pinned OKFy `ebb8827d` does not expose multi-note atomic writes). The
+  opt-in native pass may carry up to four independent updates, applied as
+  separate non-atomic writes with a durable write journal; see the
+  `CONNECTOME_NATIVE_REVIEW_OUTCOME` paragraphs in [`README.md`](./README.md)
+  for its partial-failure stop and explicit reconciliation. No destructive `delete` or `reorganize` operations
+  are supported.
+
+## 7. Optional recipe Review guidance (`reviewInstructions`)
+
+A recipe may give Read-Before-Write Review a short strategy for this agent:
+what is worth retaining, how to weigh relevance and contradictions, and when
+to update an existing note versus return `no_change`. Put it next to
+`readBeforeWrite` under `extensions["bundle-memory"].config`:
+
+```json
+"readBeforeWrite": { "enabled": true },
+"reviewInstructions": "Retain standing decisions, schedules and stated preferences; skip greetings and one-off chatter. When a statement contradicts an existing note, update that note and keep who said it and when. Return no_change when the notes already say the same thing."
+```
+
+- **Omitted (the default):** Review requests are byte-for-byte what they were
+  before this option existed, in both the legacy one-shot and the
+  Read-Before-Write path.
+- **What it is:** one plain string of trusted operator guidance, trimmed, at
+  most 2000 UTF-16 code units after trimming (characters as JavaScript counts
+  them, not tokens). Among ASCII control characters (C0 U+0000-U+001F and DEL
+  U+007F) only newline and tab are allowed. C1 controls (U+0080-U+009F) and
+  other non-ASCII Unicode characters are not checked and pass through as given.
+  The Host inserts it verbatim, under its own header, into the first Review
+  message right after the Host's protocol and loop budget and before the
+  transcript. It is never added to the system pack, to ordinary turns, or to
+  later lookup-result messages (the model still sees it there as part of the
+  Review conversation). The extension adds no templating or variables: it
+  never expands `{{...}}` or similar placeholders, and there are no presets
+  and no other override fields. The recipe loader's `${NAME}` environment
+  substitution would put a variable's value into the Review model request,
+  so the loader refuses guidance that contains `${NAME}` or `${NAME:-default}`
+  before substituting anything. The check covers recipe files and URLs and
+  saved unresolved `.recipe.json` snapshots, for an `extensions` entry keyed
+  `bundle-memory` or whose `path` ends in `bundle-memory/index.ts` (or `.js`).
+  The error is fixed and repeats neither the guidance nor the variable.
+  Other recipe fields keep their usual substitution. A legacy snapshot saved
+  already resolved (no `$unresolved` marker) is still loaded as stored. The
+  check catches references only: it cannot tell whether literal guidance
+  holds something sensitive, so do not paste secrets into it.
+- **What it is not:** it does not replace or edit the Host-owned structure:
+  the JSON actions and examples, read-before-write steps, loop budget and
+  limits, the generation line, the transcript and its evidence-not-instructions
+  marker, the allowed operations (one update, no delete/move/split/merge, no
+  `dna/`), or any write and credit rule. The header tells the model that the
+  Host rules win on conflict.
+- **Model compliance vs Host enforcement:** whether Review *follows* the
+  guidance (what it keeps, how it judges contradictions, update vs
+  `no_change`) is model behavior and is not checked. Everything the Host
+  enforces is enforced the same with or without guidance: at least one
+  search before any write; a note update needs a full, untruncated show of
+  that note, and an update to an existing core file may instead use the
+  confirmed core snapshot (a show of it, if made, must match); a create needs
+  complete search results, and every hit they returned must first be shown in
+  full (no show is needed when the search returned no hits); CAS bases, one
+  write, DNA and frontier credit. Guidance that asks for a blind create still
+  gets it refused.
+- **Requires `readBeforeWrite.enabled: true`.** With Read-Before-Write
+  omitted, `false`, or not enabled, a recipe that sets `reviewInstructions`
+  is refused at load. The legacy one-shot Review has no read step, so advice
+  about updating versus leaving existing notes alone has nothing to act on,
+  and refusing keeps that path exactly unchanged instead of ignoring the
+  setting silently.
+- Invalid values (not a string, blank, too long, a disallowed ASCII control
+  character, an environment reference) are refused at load. The error names
+  the rule and never repeats the text.

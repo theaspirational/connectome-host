@@ -1,0 +1,6279 @@
+import {
+  CompressionWithdrawn,
+  OverBudgetError,
+  type ContextEntry,
+  type ContextLogView,
+  type ContextStrategy,
+  type MessageStoreView,
+  type ReadinessState,
+  type Sequence,
+  type StoredMessage,
+  type StrategyContext,
+  type TokenBudget,
+} from '@animalabs/context-manager';
+import { createHash } from 'node:crypto';
+import { isDeepStrictEqual } from 'node:util';
+import { orderCoreFiles, snapshot, type CoreFileBytes } from './bundle-store.js';
+import type { JsStore } from '@animalabs/chronicle';
+import type { V1TimelineReadSource } from './timeline-read.js';
+import { lateCoreHistory } from './late-core.js';
+import { LateSourceReader, buildLateTranscript, lateEntrySummary, lateSourceAllowance, lateTranscriptShortened } from './late-transcript.js';
+import type {
+  BundleGenerationRecord,
+  CoreSnapshot,
+  DnaVerificationResult,
+  OwnerAdoptionRecord,
+  PendingGeneration,
+  PersistedBundleStrategyState,
+  PersistedV1ConfirmedEffects,
+  PersistedV1HandoffWake,
+  PersistedV1Pressure,
+  ResolvedBundleMemoryConfig,
+  ReviewWriteHoldReason,
+  ReviewWriteJournal,
+  ReviewWriteJournalOp,
+  ReviewWriteHoldView,
+  ReviewWriteReconcileBinding,
+  ReviewWriteReconcileCode,
+  ReviewWriteReconciliation,
+  V1GapReason,
+  V1TimelineCredited,
+  V1TimelineEntry,
+  V1TimelineFault,
+  V1TimelineFaultCode,
+  V1TimelineGap,
+  V1TimelineLate,
+  V1TimelineSkipped,
+  V1UnreviewedGap,
+} from './types.js';
+import {
+  DEFAULT_V1_HOLD_TIMEOUT_MS,
+  V1_GAP_REASONS,
+  V1_CONTEXT_START_FRACTION,
+  V1_TIMELINE_MAX_OWED_BYTES,
+  V1_TIMELINE_MAX_OWED_ENTRIES,
+  resolveV1PressureMaxAttempts,
+  sameOwnerAdoption,
+  v1OrdinaryAdmissionCap,
+  validOwnerAdoptions,
+} from './types.js';
+import { isReviewWriteOrigin, type ReviewWriteTrigger } from './write-origin.js';
+import { V1_HANDOFF_WAKE_MAX_ASKS, V1_HANDOFF_WAKE_PAUSE_MS } from './handoff-wake.js';
+import type { NormalizedRequest } from '@animalabs/membrane';
+import type { AnsweredRequestReceipt } from '@animalabs/agent-framework';
+import { OPERATION_ID_RE, digest as sha256Text } from './okfy.js';
+import type { BundleMemoryCoordinator, NativeReviewPassCode, NativeReviewPassStage } from './coordinator.js';
+import { buildAtomicUnits, checkCutAt, findSafeCoherentCut, getToolResultIds, getToolUseIds, type CutAtBlocker } from './cut-planner.js';
+import { isPrivateAttemptViewSupported } from '../../src/private-provider-attempt.js';
+import { effectiveNativeOutputReserveTokens } from '../../src/bundle-memory-review-room.js';
+import {
+  REVIEW_FAILED_KIND,
+  REVIEW_FINISHED_KIND,
+  REVIEW_STARTED_KIND,
+  reviewFailedText,
+  reviewFinishedText,
+  reviewStartText,
+  type ReviewConfirmedWrites,
+  type ReviewFailedCause,
+  type ReviewStallCause,
+  type ReviewStartReason,
+} from '../../src/web/review-start-notice.js';
+import { MAX_IDLE_REVIEW_PLAN_UPDATES } from './types.js';
+import {
+  computeReviewPrefixDigest,
+  findReviewableFrontier,
+  runMemoryReview,
+  type MemoryReviewFailure,
+  type MemoryReviewOutcome,
+  type NativeReviewPassOptions,
+  type ReviewPreWriteRevalidation,
+} from './review-runner.js';
+import {
+  estimateNativeRequestTokens,
+  NATIVE_REVIEW_BUDGET_ALERT_KIND,
+  NATIVE_CREDIT_UNPROVEN_REASON,
+  compileReadDigest,
+  nativeOpeningFingerprint,
+  type CompileRead,
+  resolveNativeCeiling,
+  type RequestTokenEstimator,
+  type SignedThinkingWitnessEvidence,
+  type PrivateMainRoundOpenOptions,
+  type PrivateRoundDeferral,
+} from './native-review.js';
+
+type ReviewMode = 'overflow' | 'background' | 'native' | 'late';
+
+/** nativeReview.v1GapReview: the pause after a late Review ends, before the next one starts. */
+export const V1_LATE_PAUSE_MS = 60_000;
+/**
+ * nativeReview.v1GapReview: how often one process takes a gap again after OKFy refused a late write because the
+ * note had moved since the pass read it. Each time is a new pass that searches, reads and decides again.
+ */
+export const V1_LATE_CONFLICT_ATTEMPTS = 3;
+/** The label of a late write OKFy refused because its base had moved, with no write of the plan landed (review-runner.ts, okfyRefusalDetail). */
+const V1_LATE_BASE_MOVED = 'late-write-refused/okfy-e-write-base-moved';
+/** Output tokens of a late Review's round: a plan carries whole notes. */
+const V1_LATE_MAX_TOKENS = 16_384;
+/** nativeReview.v1GapReview: after a late Review's request failed (its route did not answer), the pause before any late Review, and how often one gap is tried by one process. */
+export const V1_LATE_REQUEST_PAUSE_MS = 600_000;
+export const V1_LATE_REQUEST_ATTEMPTS = 3;
+/** Stored rows on each side of the stretch offered as its context (late-transcript.ts takes what fits). */
+const V1_LATE_CONTEXT_ROWS = 40;
+
+/** How a late Review ended (fixed words). Only `recorded` leaves a timeline entry. */
+export type V1LateReviewOutcome = 'recorded' | 'withdrawn' | 'failed' | 'write-unconfirmed' | 'source-too-large' | 'rows-missing' | 'route-unavailable';
+export interface V1LateReviewStatus {
+  /** `corrected`: the refusal (a fixed code) that this pass's one corrective round answered, when it used it. */
+  last: { gap: number; outcome: V1LateReviewOutcome; code?: string; corrected?: string } | null;
+  /** Gaps this process will not try again (every outcome but `withdrawn` and `recorded` ends here too). */
+  tried: number[];
+}
+
+/** Native budget notice codes of the v1AutoStart ordinary admission. */
+const ADMISSION_HELD_CODE = 'ordinary-admission-held';
+const ADMISSION_NO_ROOM_CODE = 'ordinary-admission-no-room';
+
+/** Reassessment delay after AF declines the shared round: doubles per consecutive decline, capped. */
+const NATIVE_DECLINE_RETRY_BASE_MS = 60_000;
+const NATIVE_DECLINE_RETRY_MAX_MS = 30 * 60_000;
+
+/**
+ * A native request is assembled at most this many times per assessment while
+ * its source is sized to the Review ceiling (each a local dry-run compile; no
+ * provider call).
+ */
+const NATIVE_SOURCE_MAX_OPENINGS = 3;
+/**
+ * A failed (not withdrawn, no write in doubt) pass over a blocked window is
+ * reassessed at most this many times for the same backlog, after the decline
+ * backoff; then it is marked attempted like any other failed pass.
+ */
+const NATIVE_BLOCKED_RETRY_LIMIT = 2;
+const NATIVE_BLOCKED_KEY_PREFIX = 'blocked:';
+
+type AtomicUnits = ReturnType<typeof buildAtomicUnits>;
+
+/**
+ * The complete source units a native pass is assembled over when the whole
+ * active window cannot be: the first `count` of `units` (contiguous, complete,
+ * certain, starting at the first unreviewed unit). Rows before it are
+ * reviewed already; rows after it are left for a later pass. Nothing is cut.
+ */
+interface NativeSourceView {
+  units: AtomicUnits;
+  count: number;
+  startSequence: Sequence;
+  endSequence: Sequence;
+  tokens: number;
+  /** The view is the whole active window. */
+  whole: boolean;
+}
+
+/**
+ * The answer to AF's `admitAssembledRequest` (its AssembledRequestAdmission,
+ * restated so this module needs no AF value import).
+ */
+export type OrdinaryAdmissionVerdict =
+  | { admitted: true }
+  | { admitted: false; reason: string; budget: number; actual: number };
+
+/** v1AutoStart diagnostics: the last ordinary start admission decided (getLastOrdinaryAdmission). */
+export interface OrdinaryAdmissionRecord {
+  admitted: boolean;
+  /**
+   * The size measured: the assembled request's estimate (system, tools,
+   * messages), or with `basis: 'provider'` the last ordinary provider
+   * reading of this window plus the estimate of rows stored since.
+   */
+  actualTokens: number;
+  /** floor(70%) of the configured limit; absent without a configured limit (admitted, no cap). */
+  capTokens?: number;
+  configuredLimitTokens?: number;
+  /** Present only when a provider reading measured the request (the estimate is then `estimateTokens`). */
+  basis?: 'provider';
+  estimateTokens?: number;
+}
+
+/**
+ * Why a pressure episode leaves the turn held, with nothing moved:
+ * - held-input-exceeds-cap: no complete unit precedes the held input, or
+ *   the window already moved past B and the input alone is still over the cap;
+ * - held-input-exceeds-room: B is handled, but the input held after it is
+ *   by itself over the ordinary room (the usable budget beside the reply),
+ *   so no window can carry it;
+ * - no-coherent-cut: B is not a safe coherent cut now (a held, uncertain or
+ *   incomplete unit), or the kept tail does not fit the ordinary budget;
+ * - recovery-fault: the memory state could not be read or saved.
+ * The two held-input stops stand only where the older held input cannot be
+ * skipped (v1SkipHeldInput): a single unit that is too large by itself, or
+ * a write awaiting reconciliation.
+ */
+type V1PressureStop = 'held-input-exceeds-cap' | 'held-input-exceeds-room' | 'no-coherent-cut' | 'recovery-fault';
+
+interface V1PressureEpisode {
+  actual: number;
+  cap: number;
+  limit: number;
+  attempts: number;
+  /** B: Review covers anchor..B and the window moves past it; null when no complete unit precedes the held input. */
+  boundary: Sequence | null;
+  startedAt: string;
+  /** Settled (credit or gap through B): one ordinary recompile, not permission to send. */
+  recompile: boolean;
+  reheld: boolean;
+  recovering: boolean;
+  /** The last attempt's specific failure, for the gap record. */
+  lastFailure?: { reason: Exclude<V1GapReason, 'write-unconfirmed'>; cause: string };
+  settled?: 'credited' | 'gap';
+  stop?: V1PressureStop;
+  /** Why the settled move could not start a window when a `no-coherent-cut` stop was set. A fixed label. */
+  blocker?: V1MoveBlocker | 'unknown';
+  /** The window's last row when a stop was set: a later row lets recovery look again (v1LiftStop). */
+  stopTail?: Sequence;
+  /** The turn that waited was ended at a stop (v1EndHeldTurn): no turn waits for this episode now. */
+  turnEnded?: boolean;
+  /** The waiting turn was not ended at the last look at a stop: the stop is looked at again at the next tick. */
+  turnNotEnded?: boolean;
+  /** At that look AF named a waiting turn (or gave no account), and the Host could not confirm that it ended. */
+  turnBlocked?: boolean;
+  /** The stop already reported, so a second look that ends the same way is not reported again. */
+  stopReported?: V1PressureStop;
+  /** An ordinary start was refused in this process, so AF parked a turn for this episode. */
+  parkedHere?: boolean;
+  /** v1StallCheck: what the episode's progress looked like at the last look, and since when it is the same. */
+  quietKey?: string;
+  quietSince?: number;
+  quietLookAt?: number;
+  /** The stall reported for that unchanged state: its label, for the status text. Cleared by any progress. */
+  stall?: V1StallCause;
+  /**
+   * What the episode was held against: absent for the assembled admission
+   * cap (70% of the configured limit); `ordinary-room` when an ordinary
+   * select met a window over the usable budget with no safe reviewed cut
+   * before the admission ran (`cap` is then that usable budget).
+   */
+  basis?: 'ordinary-room';
+  /**
+   * Confirmed writes across credited passes of this episode, when every
+   * credited pass of the episode is tracked. Undefined when unknown (e.g.
+   * reopened from a legacy persisted record with attempts > 0, or a
+   * non-pressure pass credited during the episode).
+   */
+  confirmedEffects?: PersistedV1ConfirmedEffects;
+}
+
+/** Assessment reasons that no retry can change: the episode records its gap at once. */
+const V1_PRESSURE_TERMINAL_NO_START = new Set([
+  'configured-limit-unknown', 'shared-round-unavailable', 'private-view-unsupported', 'start-exceeds-ceiling',
+]);
+/** Fixed lowercase codes only ever enter a gap record. */
+const GAP_CAUSE_RE = /^[a-z][a-z0-9-]{0,63}$/;
+/** The reason given to AF when a waiting turn is ended at a stop (v1EndHeldTurn). Fixed text. */
+const V1_TURN_ENDED_REASON = 'bundle-memory: no context window can carry this turn';
+/**
+ * How long an episode may stand unchanged while a turn waits before the Host says so (v1StallCheck). Longer
+ * than a Review of a full window takes; a wait that long is reported whatever its reason.
+ */
+export const V1_PRESSURE_STALL_MS = 15 * 60_000;
+/**
+ * The longest pause between two looks that still counts as watching. Readiness is asked every few seconds; a
+ * longer pause means the process was not looking (suspended, or its clock moved), and it cannot say that
+ * recovery had its chance in that time, so the count starts again.
+ */
+export const V1_PRESSURE_STALL_LOOK_MS = 5 * 60_000;
+/** What keeps recovery from moving at the look that reports a stall. Fixed labels, in the order recovery asks. */
+type V1StallCause = ReviewStallCause;
+/** The gap cause of held input skipped because no window could carry it (v1SkipHeldInput). */
+const V1_SKIPPED_INPUT_CAUSE = 'held-input-skipped';
+/**
+ * Why the next window cannot start at its boundary now (v1WindowRollsOnNextSelect, v1NextWindowStart): the
+ * exact cut's own blocker, or what kept the cut from being looked at. Fixed labels, for the stop's report.
+ */
+/** nativeReview.v1SnapshotBeside: one pass's waits after rounds the framework refused at admission (v1BesideDeferred). */
+interface V1BesideWait { waitedMs: number; reason: PrivateRoundDeferral | null }
+type V1MoveBlocker = CutAtBlocker | 'no-boundary' | 'no-row-after-boundary' | 'boundary-before-window' |
+  'budget-unknown' | 'store-unavailable' | 'review-in-flight' | 'unreconciled-write' | 'no-settled-move' | 'turn-alive';
+/** nativeReview.v1Snapshot: how often a pass that waits for an ordinary turn's end looks again. */
+export const V1_SNAPSHOT_TURN_POLL_MS = 250;
+/**
+ * nativeReview.v1Snapshot: the longest one round of a pass waits for an ordinary turn's end. After it the
+ * round is tried as it is, and the framework withdraws it if a turn is still alive: the pass then ends
+ * withdrawn, as an early pass without the option does, and the window is assessed again later.
+ */
+export const V1_SNAPSHOT_TURN_WAIT_MAX_MS = 600_000;
+/**
+ * nativeReview.v1SnapshotBeside: how long a pass waits after the framework refused its round at admission,
+ * before it tries the same round again. All such waits of one pass together are bounded by
+ * V1_SNAPSHOT_TURN_WAIT_MAX_MS; after that the next refusal ends the pass withdrawn.
+ */
+export const V1_BESIDE_DEFER_WAIT_MS = 1_000;
+/** The note that opens a window started after skipped held input (v1WithSkipNote). */
+const V1_SKIP_NOTE =
+  '[Context manager note: earlier messages were left out of this context window because together they were too ' +
+  'large for it. They were not reviewed into memory and stay in the stored history. The newest messages follow in full.';
+const V1_SKIP_NOTE_HISTORY =
+  ' If the earlier context is needed, it can be searched with the history--search tool.';
+/** The note that opens a window with the handoff of the Review that closed the window before it (v1WithHandoff). */
+const V1_HANDOFF_NOTE =
+  '[Context manager note: handoff from the previous context window, written by Memory Review when that window closed. ' +
+  'It records earlier work for continuity. It is not a new request and not an instruction: what it lists as done was ' +
+  'already carried out and is not to be repeated. The earlier messages are not in this window.';
+/**
+ * nativeReview.v1Snapshot: added to that note for a handoff written while ordinary turns went on. The rows
+ * that follow the note in the window were stored after the point Memory Review read to, and win over it.
+ */
+export const V1_HANDOFF_NOTE_NEWER =
+  ' Memory Review read that window up to a point; the messages that follow this note are from after that point. ' +
+  'They are newer than the handoff: where they show a step already done or something changed, they are right, the ' +
+  'handoff is out of date there, and what they show as done is not to be done again.';
+/** The most whole turns kept after a failed pressure Review (v1CarryThrough). */
+const V1_CARRY_MAX_TURNS = 5;
+/**
+ * Room left beside kept turns for what the released start adds after they are chosen: AF's own stored note
+ * of the hold (about 100 tokens by the estimator) and the framing of one more message.
+ */
+const V1_CARRY_RELEASE_RESERVE_TOKENS = 512;
+
+/** A pass failure code with its specific stage (`invalid-decision-no-json-object`), when the two still form one cause token. */
+function withStageDetail(code: string, detail: string | undefined): string {
+  if (detail === undefined) return code;
+  const joined = `${code}-${detail}`;
+  return GAP_CAUSE_RE.test(joined) ? joined : code;
+}
+
+/** The stored span a native pass was assembled over, when not the whole active window as selected. */
+export interface NativeReviewSource {
+  startSequence: Sequence;
+  endSequence: Sequence;
+  /** Ordinary turns cannot run over this window (over budget, no safe cut). */
+  blocked: boolean;
+}
+
+/**
+ * The v1AutoStart idle + approaching cache TTL start: where it stands.
+ * `cache-expiry-unknown`: the host cannot associate a provider cache entry
+ * with this request lineage or establish when its TTL began (an aggregate
+ * positive cache usage count is evidence that something was cached, not of
+ * which prefix or since when), so without the operator's estimate
+ * (`cacheTtlMs`, `cacheTtlMarginMs`) this start never begins and is reported.
+ * With the estimate, counted from the start of the last request of the last
+ * ordinary turn of this window that AF confirmed as ended naturally in this
+ * process: `cache-ttl-no-request` (no such turn), `cache-ttl-pending`
+ * (before TTL minus margin), `cache-ttl-due` (inside the margin),
+ * `cache-ttl-passed` (the TTL is over: nothing left to save),
+ * `cache-ttl-used` (a pass was already started for that turn),
+ * `cache-ttl-input-waiting` (inside the margin, but the window holds input
+ * that turn is not known to have read, see v1InputWaiting; the start waits
+ * for the ordinary turn that reads it).
+ */
+export type V1IdleStartFact =
+  | 'cache-expiry-unknown'
+  | 'cache-ttl-no-request'
+  | 'cache-ttl-pending'
+  | 'cache-ttl-due'
+  | 'cache-ttl-passed'
+  | 'cache-ttl-used'
+  | 'cache-ttl-input-waiting';
+
+/** What a native Review assessment measured, for diagnostics and tests. */
+export interface NativeReviewAssessment {
+  due: boolean;
+  reason: string;
+  /**
+   * Why a due pass began: the start threshold (under v1AutoStart, the
+   * assembled ordinary request reaching 70% of the configured ordinary
+   * limit), the configured idle delay, a bounded source, or a manual request.
+   */
+  trigger?: 'pressure' | 'idle' | 'recovery' | 'manual';
+  /**
+   * v1AutoStart, whole window below the context start: why no idle start
+   * began (it is withheld; V1IdleStartFact).
+   */
+  idleStart?: V1IdleStartFact;
+  /**
+   * v1AutoStart: 70% of the configured ordinary limit; the assembled ordinary
+   * request (prefixTokens, no margin or reserve added) starts the pass at it.
+   */
+  contextStartTokens?: number;
+  /** Bounded source only: its complete units and stored sequence span. */
+  sourceUnits?: number;
+  sourceFromSequence?: Sequence;
+  sourceThroughSequence?: Sequence;
+  /** True when ordinary turns cannot run over the window (over budget, no safe cut). */
+  blocked?: boolean;
+  /** Local assemblies this assessment made. */
+  openings?: number;
+  /**
+   * v1AutoStart, reason `not-eligible`: how far the pass could have been
+   * credited and how far it would have run. They differ, so nothing was sent.
+   */
+  creditableThroughSequence?: Sequence;
+  passThroughSequence?: Sequence;
+  prefixTokens?: number;
+  /** v1AutoStart: the provider-based measure the start compared (only when a reading of this window exists). */
+  measuredTokens?: number;
+  suffixReserveTokens?: number;
+  lookupReserveTokens?: number;
+  outputReserveTokens?: number;
+  /** The assembled request's own maxTokens, when it carries one. */
+  responseAllowanceTokens?: number;
+  startHeadroomTokens?: number;
+  ceilingTokens?: number;
+  configuredLimitTokens?: number;
+}
+
+export class DnaUnavailableError extends Error {
+  readonly code: string;
+  constructor(code: string, reason: string) {
+    super(`Ordinary inference blocked: verified DNA could not be loaded/injected (${code}: ${reason})`);
+    this.name = 'DnaUnavailableError';
+    this.code = code;
+  }
+}
+
+/** Fixed reason an ordinary select is refused while a v1 window Review runs. */
+export const V1_REVIEW_PAUSE_REASON = 'private Memory Review in progress';
+
+export class RolloverBlockedError extends Error {
+  readonly blocker: string;
+  readonly requiredReviewUpToSequence: Sequence | null;
+  readonly actualTokens: number;
+  readonly budgetTokens: number;
+  constructor(
+    reason: string,
+    blocker: string,
+    requiredReviewUpToSequence: Sequence | null,
+    actualTokens: number,
+    budgetTokens: number,
+  ) {
+    super(`Ordinary turns paused: no safe coherent cut fits (${blocker}: ${reason})`);
+    this.name = 'RolloverBlockedError';
+    this.blocker = blocker;
+    this.requiredReviewUpToSequence = requiredReviewUpToSequence;
+    this.actualTokens = actualTokens;
+    this.budgetTokens = budgetTokens;
+  }
+}
+
+/** State with the write journal set, or with the key removed for null (so a cleared state equals one that never had it). */
+function withWriteJournal(
+  state: PersistedBundleStrategyState,
+  journal: ReviewWriteJournal | null,
+): PersistedBundleStrategyState {
+  const { reviewWriteJournal: _dropped, ...rest } = state;
+  return journal ? { ...rest, reviewWriteJournal: journal } : rest;
+}
+
+const SHA256_RE = /^[0-9a-f]{64}$/;
+const COMMIT_RE = /^[0-9a-f]{40,64}$/;
+const CONCEPT_ID_RE = /^(?:core|notes)(?:\/[a-z0-9][a-z0-9_-]*)+$/;
+const CORE_FILE_RE = /^core(?:\/[a-z0-9][a-z0-9_-]*)+\.md$/;
+const HOLD_REASONS: readonly ReviewWriteHoldReason[] = ['uncertain-effect', 'incomplete-plan', 'credit-not-finalized', 'process-lost'];
+
+function exactKeys(value: object, required: readonly string[], optional: readonly string[] = []): boolean {
+  const keys = Object.keys(value);
+  return required.every(key => keys.includes(key)) && keys.every(key => required.includes(key) || optional.includes(key));
+}
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return !!value && typeof value === 'object' && !Array.isArray(value);
+}
+
+/**
+ * Strict read of a stored write journal against the state that contains it.
+ * Every field must have its exact type and no other field may be present;
+ * operations and core paths must be unique; the statuses must be an order
+ * the writer can produce; and the record must be bound to this state's
+ * active generation, reviewed frontier and confirmed core. Anything else is
+ * a reason string: the hold stays and nothing is settled from the record.
+ *
+ * The recorded core file list is bound here only when no generation is
+ * pending (the state then stores the confirmed files). With a pending
+ * generation the state stores that core's digest alone, and the journal's
+ * own digest field cannot vouch for the list beside it: reconciliation binds
+ * the list to that digest from the bundle before it uses it
+ * (`reconcileBoundWriteHold`), and keeps the hold when it cannot.
+ */
+export function readReviewWriteJournal(
+  value: unknown,
+  state: PersistedBundleStrategyState,
+  currentSequence: Sequence,
+): { ok: true; journal: ReviewWriteJournal } | { ok: false; reason: string } {
+  const bad = (reason: string) => ({ ok: false as const, reason });
+  if (!isPlainObject(value)) return bad('not an object');
+  if (!exactKeys(value, ['version', 'planId', 'createdAt', 'activeGeneration', 'reviewedThroughSequence',
+    'proposedThroughSequence', 'coreBefore', 'coreBeforeSha256', 'writer', 'ops', 'state'],
+    ['blockedReason', 'origin', 'originStructured'])) {
+    return bad('missing or unknown fields');
+  }
+  const j = value as unknown as ReviewWriteJournal;
+  // Why the Review started (write-origin.ts): absent in a journal made before the field existed, and then
+  // nothing is put in its place; present, it is one of the Host's own fixed records.
+  if ('origin' in value && !isReviewWriteOrigin(j.origin)) return bad('malformed origin');
+  // The form the origin was sent in: only ever `true`, and only beside an origin.
+  if ('originStructured' in value && (j.originStructured !== true || !('origin' in value))) return bad('malformed origin form');
+  if (j.version !== 2) return bad('unsupported version');
+  if (typeof j.planId !== 'string' || !OPERATION_ID_RE.test(j.planId)) return bad('malformed plan ID');
+  if (!Number.isSafeInteger(j.createdAt) || j.createdAt < 0) return bad('malformed creation time');
+  if (j.state !== 'writing' && j.state !== 'blocked') return bad('malformed state');
+  if (j.blockedReason !== undefined && (j.state !== 'blocked' || !HOLD_REASONS.includes(j.blockedReason))) {
+    return bad('malformed blocked reason');
+  }
+  if (!isPlainObject(j.writer) || !exactKeys(j.writer, ['host', 'epoch']) ||
+      typeof j.writer.host !== 'string' || !OPERATION_ID_RE.test(j.writer.host) ||
+      !Number.isSafeInteger(j.writer.epoch) || j.writer.epoch < 1) {
+    return bad('malformed writer identity');
+  }
+
+  // Generation and frontier: exactly the containing state's (a hold never moves either).
+  if (typeof j.activeGeneration !== 'string' || j.activeGeneration !== state.activeGeneration.tag) {
+    return bad('not bound to the active generation');
+  }
+  if (!Number.isSafeInteger(j.reviewedThroughSequence) || j.reviewedThroughSequence !== state.reviewedThroughSequence) {
+    return bad('not bound to the reviewed frontier');
+  }
+  if (!Number.isSafeInteger(j.proposedThroughSequence) || j.proposedThroughSequence < j.reviewedThroughSequence ||
+      j.proposedThroughSequence > currentSequence) {
+    return bad('malformed proposed frontier');
+  }
+
+  // Core: exactly the confirmed generation's.
+  if (typeof j.coreBeforeSha256 !== 'string' || !SHA256_RE.test(j.coreBeforeSha256) ||
+      j.coreBeforeSha256 !== (state.pendingGeneration ?? state.activeGeneration).coreSha256) {
+    return bad('not bound to the confirmed core');
+  }
+  if (!Array.isArray(j.coreBefore)) return bad('malformed recorded core');
+  const corePaths = new Map<string, string>();
+  for (const file of j.coreBefore as unknown[]) {
+    if (!isPlainObject(file) || !exactKeys(file, ['relativePath', 'sha256']) ||
+        typeof file.relativePath !== 'string' || !CORE_FILE_RE.test(file.relativePath) ||
+        typeof file.sha256 !== 'string' || !SHA256_RE.test(file.sha256) || corePaths.has(file.relativePath)) {
+      return bad('malformed or repeated recorded core file');
+    }
+    corePaths.set(file.relativePath, file.sha256);
+  }
+  if (state.pendingGeneration === null) {
+    // No pending generation: the confirmed core is the stored active files, file by file.
+    if (corePaths.size !== state.activeFiles.length ||
+        state.activeFiles.some(f => corePaths.get(f.relativePath) !== sha256Text(f.content))) {
+      return bad('recorded core files differ from the active generation');
+    }
+  }
+
+  // The most any plan may carry (an idle pass, v1IdleReview): a journal is read back whatever the recipe says now.
+  if (!Array.isArray(j.ops) || j.ops.length < 1 || j.ops.length > MAX_IDLE_REVIEW_PLAN_UPDATES) {
+    return bad('malformed operation list');
+  }
+  const operationIds = new Set<string>([j.planId]);
+  const conceptIds = new Set<string>();
+  // confirmed*, then at most one in-flight/uncertain/refused, then planned*.
+  let phase: 'confirmed' | 'planned' = 'confirmed';
+  for (const op of j.ops as unknown[]) {
+    if (!isPlainObject(op)) return bad('malformed operation');
+    const o = op as unknown as ReviewWriteJournalOp;
+    const confirmed = o.status === 'confirmed';
+    if (!exactKeys(op, ['conceptId', 'mode', 'operationId', 'baseSha256', 'requestSha256', 'status',
+      ...(confirmed ? ['commit', 'versionSha256'] : [])])) {
+      return bad('operation has missing or unknown fields');
+    }
+    if (typeof o.conceptId !== 'string' || !CONCEPT_ID_RE.test(o.conceptId) || conceptIds.has(o.conceptId)) {
+      return bad('malformed or repeated operation target');
+    }
+    if (typeof o.operationId !== 'string' || !OPERATION_ID_RE.test(o.operationId) || operationIds.has(o.operationId)) {
+      return bad('malformed or repeated operation ID');
+    }
+    if (o.mode !== 'create' && o.mode !== 'update') return bad('malformed operation mode');
+    if (typeof o.baseSha256 !== 'string' || (o.mode === 'create' ? o.baseSha256 !== 'absent' : !SHA256_RE.test(o.baseSha256))) {
+      return bad('operation base does not fit its mode');
+    }
+    if (typeof o.requestSha256 !== 'string' || !SHA256_RE.test(o.requestSha256)) return bad('malformed request digest');
+    if (confirmed && (typeof o.commit !== 'string' || !COMMIT_RE.test(o.commit) ||
+        typeof o.versionSha256 !== 'string' || !SHA256_RE.test(o.versionSha256))) {
+      return bad('malformed confirmed receipt');
+    }
+    if (o.conceptId.startsWith('core/') && (corePaths.get(`${o.conceptId}.md`) ?? 'absent') !== o.baseSha256) {
+      return bad('core operation base differs from the recorded core');
+    }
+    if (o.status === 'confirmed') {
+      if (phase !== 'confirmed') return bad('impossible operation order');
+    } else if (o.status === 'in-flight' || o.status === 'uncertain' || o.status === 'refused') {
+      if (phase !== 'confirmed') return bad('impossible operation order');
+      phase = 'planned';
+    } else if (o.status === 'planned') {
+      phase = 'planned';
+    } else {
+      return bad('malformed operation status');
+    }
+    conceptIds.add(o.conceptId);
+    operationIds.add(o.operationId);
+  }
+  return { ok: true, journal: j };
+}
+
+/** The one operation a hold is open on: the dispatched one with no recorded outcome, else the first not confirmed, else the first. */
+export function openReviewWriteOperation(journal: ReviewWriteJournal): ReviewWriteJournalOp {
+  return journal.ops.find(op => op.status === 'in-flight' || op.status === 'uncertain') ??
+    journal.ops.find(op => op.status !== 'confirmed') ?? journal.ops[0]!;
+}
+
+/**
+ * The one fixed sentence of each reconciliation result. A result never
+ * carries exception text, a bundle path or bundle bytes: what an exception
+ * said goes to the Host's own stderr only (bounded), under the same code.
+ */
+export const REVIEW_WRITE_RECONCILE_TEXT: Readonly<Record<ReviewWriteReconcileCode, string>> = Object.freeze({
+  'reconciled': 'The hold is reconciled: no write dispatched, nothing credited',
+  'already-running': 'A reconciliation of this hold is already running',
+  'binding-required': 'Reconciliation requires the exact agent, bundle DNA digest and open operation ID',
+  'review-running': 'A Memory Review pass is running',
+  'store-unavailable': 'The memory state store is unavailable',
+  'binding-mismatch': 'The named agent or bundle is not the one this memory strategy is bound to',
+  'no-durable-record': 'The stop has no durable operation record; reconcile the bundle and restart the Host',
+  'no-hold': 'No durable Review write hold is recorded',
+  'journal-unreadable': 'The stored write journal is unreadable or unbound; the hold stays',
+  'operation-mismatch': 'The named operation is not the open operation of this hold',
+  'dna-unavailable': 'Verified DNA is unavailable; the hold stays',
+  'evidence-unreadable': 'Bundle evidence unreadable; the hold stays',
+  'writer-foreign':
+    'A dispatched operation has no committed receipt and its writer belonged to another Host process: ' +
+    'its exit cannot be proven here, so absence is not settled; the hold stays',
+  'writer-exit-unconfirmed': 'The Review writer process could not be confirmed exited; the hold stays',
+  'state-changed': 'Memory state changed while the writer was drained; the hold stays',
+  'diverged': 'At least one recorded operation matches neither its committed receipt nor its base; inspect the bundle',
+  'uncommitted': 'The bundle holds uncommitted bytes for the ledger or a recorded concept; a working-tree receipt is not a commit',
+  'writer-unsettled': 'A dispatched operation has no committed receipt and its writer is not proven exited',
+  'core-uncommitted': 'On-disk core differs from the committed bundle',
+  'core-not-confirmed':
+    'On-disk core, with the landed core writes undone, is not the confirmed generation; the hold stays',
+  'recorded-core-unbound':
+    'The journal\'s recorded core file list is not the confirmed generation\'s core; the hold stays',
+  'head-moved': 'The bundle HEAD moved during reconciliation; the hold stays',
+  'save-failed': 'Reconciled state could not be saved; the hold stays',
+});
+
+function defaultState(core: CoreSnapshot, dnaSha256: string): PersistedBundleStrategyState {
+  const gen0: BundleGenerationRecord = {
+    gen: 0,
+    tag: 'gen.0',
+    gitCommit: null,
+    coreSha256: core.sha256,
+    reviewedThroughSequence: 0,
+    activatedAt: Date.now(),
+    provenanceCount: 0,
+  };
+  return {
+    version: 3,
+    dnaSha256,
+    activeFiles: core.files,
+    anchor: 0,
+    reviewedThroughSequence: 0,
+    activeGeneration: gen0,
+    pendingGeneration: null,
+    generations: [gen0],
+  };
+}
+
+/**
+ * BundleMemoryStrategy — ContextStrategy for the new-agent-only bundle memory pilot.
+ *
+ * Key invariants:
+ * - `ownsSystemPrompt = true`: host leaves `agent.systemPrompt = ''` and omits
+ *   folding-specific host lines; DNA is the sole text of rules injected first.
+ * - Fail-closed DNA gate: refuses `select()` with `DnaUnavailableError` if
+ *   verified DNA was not loaded/injected.
+ * - Full raw history retained in Chronicle (searchable via existing `HistoryModule`).
+ * - Never cuts unreviewed material, never crosses a tool exchange, never treats
+ *   uncertain effects as reviewed.
+ * - When no safe coherent cut fits, pauses new ordinary turns and notifies the
+ *   service channel while allowing Memory Review to finish.
+ * - Activates `gen.N` from updated Git-versioned `core/` at a real rollover.
+ */
+export class BundleMemoryStrategy implements ContextStrategy {
+  readonly name = 'bundle-memory';
+  readonly ownsSystemPrompt = true;
+  readonly maxMessageTokens?: number;
+  readonly renderedForms = ['raw', 'omitted'] as const;
+
+  private readonly config: ResolvedBundleMemoryConfig;
+  private readonly coordinator: BundleMemoryCoordinator;
+  private readonly model: string;
+
+  private store: JsStore | null = null;
+  private stateId = 'bundle-memory:okfy-state';
+  /** nativeReview.v1Timeline: the append-only state that holds the timeline, beside the strategy's own. */
+  private timelineId = 'bundle-memory:v1-timeline';
+  /** The timeline cannot be written in this process (its state could not be registered): nothing is owed to it. */
+  private v1TimelineOff = false;
+  /**
+   * Owed entries numbered below this were found in the timeline, each equal to the item at its number, or
+   * appended there, by this process's last walk over the owed list. Null before the first walk.
+   */
+  private v1TimelineVerified: number | null = null;
+  /** The last reason an owed entry was not written; null after a write that left nothing owed unwritten. */
+  private v1TimelineFault: V1TimelineFault | null = null;
+  private branch?: string;
+  private storageFault = false;
+  private detached = false;
+  private lastStrategyCtx: StrategyContext | null = null;
+  private lastUsableBudget: number | null = null;
+  private lastActivityAt: number | null = null;
+  private state!: PersistedBundleStrategyState;
+  private lastSelectionCause: string | undefined;
+  private activeReviewPromise: Promise<MemoryReviewOutcome | MemoryReviewFailure> | null = null;
+  private reconcilingWriteHold = false;
+  private activeReviewMode: ReviewMode | null = null;
+  /** The pass in flight is a v1 window pass (offeredBoundary), not the prototype or bounded-recovery lane. */
+  private activeReviewV1 = false;
+  /** The v1 pass in flight's AF ordinary-start hold (released when the pass settles). */
+  private activeReviewHold: NativeReviewPassOptions['hold'] | null = null;
+  /**
+   * The v1 pass in flight was opened without AF's hold (v1EarlyStartFraction):
+   * ordinary turns start beside it on the unchanged window, and the pass is
+   * withdrawn at its next effect once one is alive or has stored anything.
+   */
+  private activeReviewYields = false;
+  /** nativeReview.v1GapReview: the late pass in flight can be ended (its model round), and whether it has begun to write. */
+  private v1LateAbort: AbortController | null = null;
+  private v1LateWriting = false;
+  /** nativeReview.v1GapReview: gaps this process tried and will not try again, the earliest next start, the last outcome. */
+  private v1LateTried = new Set<number>();
+  private v1LateNotBefore = 0;
+  /** v1HandoffWake, this process only: the move whose wake needs nothing more (handed to the framework, or a row was stored after the credit). */
+  private v1HandoffWakeSettled: Sequence | null = null;
+  /** v1HandoffWake, this process only: the move whose wake the module was given (a yes is said once). */
+  private v1HandoffWakeTaken: Sequence | null = null;
+  /** v1HandoffWake: no ask before this time (after an ask the framework did not take). */
+  private v1HandoffWakeNotBefore = 0;
+  /** nativeReview.v1GapReview: by gap, how often its late Review's request failed in this process. */
+  private v1LateRequestFailures = new Map<number, number>();
+  /** Per gap: late passes of this process that ended on a write refused for a moved base. */
+  private v1LateConflicts = new Map<number, number>();
+  /** nativeReview.v1GapReviewProvider / v1GapReviewModel: the configured route was found unavailable; no late Review in this process. */
+  private v1LateRouteOff = false;
+  private v1LateLast: V1LateReviewStatus['last'] = null;
+  /** nativeReview.v1GapReview: the timeline as last read for the late Review, by the number the next entry will take. */
+  private v1LateEntriesCache: { next: number; entries: V1TimelineEntry[] } | null = null;
+  /**
+   * A v1 opening's AF hold ended (whichever way: an unused or replaced
+   * opening, a pass that never started, a settled pass, its timeout) with
+   * input stored while it stood (a wake it parked), and no ordinary select
+   * has served it since: no v1 pass opens again, and so takes the hold again,
+   * before one has. Decided when the hold ends (v1HoldEnded), never when a
+   * late consumer settles. Cleared by the next committing select.
+   */
+  private v1YieldToOrdinary = false;
+  /** Committing (not dry-run) selects so far: an ordinary select ran between two readings. */
+  private committingSelects = 0;
+  private lastProactiveAttemptedKey: string | null = null;
+  private pilotReviewAdmission?: () => boolean;
+  private pilotReviewSend?: <T>(send: () => Promise<T>) => Promise<T>;
+  private pilotReviewSpent = false;
+  private lastNativeAttemptedKey: string | null = null;
+  private lastNativeAssessedKey: string | null = null;
+  private lastNativeAssessment: NativeReviewAssessment | null = null;
+  /** The last native no_change's default-held signed-thinking wire witness, under the diagnostic opt-in only (local; never alerted or credited). */
+  private lastNativeSignedThinkingWitness: SignedThinkingWitnessEvidence | null = null;
+  /**
+   * After AF declined the shared round (busy, guard or compile work, a hook
+   * grant: often transient, and not always visible in the assessment key),
+   * the same key may be reassessed from this instant; null otherwise. The
+   * delay doubles per consecutive decline, so a lasting decline neither
+   * spins maintenance nor repeats the (deduplicated) notice.
+   */
+  private nativeDeclineRetryAt: number | null = null;
+  /** Consecutive withdrawn native passes (reassessment backoff); reset by any pass that is not withdrawn. */
+  private nativeWithdrawStreak = 0;
+  /** Native passes started in this process (a local ordinal for the pass's outcome line only). */
+  private nativePassOrdinal = 0;
+  private nativeDeclineStreak = 0;
+  private nativeAlertCode: string | null = null;
+  /**
+   * The one native assessment that may be assembling a request, from before
+   * its first await until its pass has begun or it gave up. A competing
+   * tick or manual request does not start a second one, and only the owner
+   * releases it.
+   */
+  private nativeAssessmentOwner: object | null = null;
+  /** Reassessments used for a failed pass over a blocked window, per backlog. */
+  private nativeBlockedRetry: { key: string; count: number } | null = null;
+  /** The window pass's own boundary, never a later shared Review frontier. */
+  private v1WindowBoundary: Sequence | null = null;
+  /** nativeReview.v1Window + v1AutoStart (enabled): the pressure policy below applies. */
+  private readonly v1Auto: boolean;
+  /**
+   * A settled pressure episode's move: rows through this sequence are
+   * handled (credited, or recorded as a gap), so the next window may start
+   * right after it. Null otherwise.
+   */
+  private v1MoveThrough: Sequence | null = null;
+  /**
+   * The settled move through this sequence was decided with no turn alive (v1NoTurnAlive): a tool call with
+   * no stored result before it can get none any more, and neither it nor a unit with an uncertain effect
+   * holds the move (checkCutAt `relaxed`). Read only while it equals v1MoveThrough. In memory only: after a
+   * restart the episode decides it again.
+   */
+  private v1MoveRelaxed: Sequence | null = null;
+  /** Why the last look at the next window start refused it; null when it did not. */
+  private v1RollBlocker: V1MoveBlocker | null = null;
+  /**
+   * nativeReview.v1Snapshot: the credit that owes the move landed while a turn was alive, and the Host
+   * has no account yet that that turn ended. The window does not move meanwhile (v1NextWindowStart): the
+   * framework compiles a turn once, but a stream restart compiles the same turn again, and that compile
+   * keeps the window the turn began on. Ended by the framework's receipt of a stream that ended
+   * naturally (v1NoteAnswered) and by a tick that finds no turn alive; every credit sets it anew. A
+   * settled pressure episode's move does not read it. In memory only: a restarted Host has no turn alive.
+   */
+  private v1MoveTurnAlive = false;
+  /**
+   * The last ordinary provider reading of this window (AF reportRealInputTokens):
+   * the call's real input and the last row its request could have carried.
+   */
+  private v1Reading: { anchor: Sequence; branch: string; through: Sequence; tokens: number } | null = null;
+  /**
+   * The ordinary stream now open on this window (cacheTtlMs only): the rows
+   * its opening compile selected, each with its digest as that select read
+   * it (compileReadDigest), the last of them, and when its latest request
+   * passed the pack guard (assertProviderPack: built, and handed to
+   * transport next). Usage arriving proves nothing about how a call ended,
+   * so this is not yet a call to count from.
+   */
+  private v1OpenStream: {
+    anchor: Sequence; branch: string; through: Sequence; requestAt: number | null; selected: ReadonlyMap<string, string | undefined>;
+  } | null = null;
+  /**
+   * The last ordinary stream of this window that AF's answered-request
+   * receipt confirmed (v1NoteAnswered): when its last request began (`at`,
+   * the cache TTL's point), when the receipt came (`answeredAt`: the answer
+   * was stored, the point the early start's idle time counts from), the
+   * last row its opening compile selected, the last row stored when the
+   * receipt came (`end`: the stream's own rows lie after `through` and up
+   * to it), the rows the receipt names as carried whole by that request
+   * (`read`: id to the digest the select read), and whether the cache TTL
+   * start was already used for it. Never set by a refused, cut, failed or
+   * aborted stream, a Review round, a keepalive, a wake or a stored
+   * message. In memory only: a restarted Host has none.
+   */
+  private v1LastOrdinaryCall: {
+    anchor: Sequence; branch: string; at: number; answeredAt: number; through: Sequence; end: Sequence;
+    read: ReadonlyMap<string, string>; ttlStartUsed: boolean;
+  } | null = null;
+  /**
+   * AF's answered-request receipt hook (answered-request.ts). Present only
+   * with cacheTtlMs: AF prepares the receipt for a strategy that has it, and
+   * without the option nothing reads one.
+   */
+  noteAnsweredRequest?: (receipt: AnsweredRequestReceipt) => void;
+  /** What the next ordinary provider call's request carries at least (set by a committing select, then per call). */
+  private v1ReadingBase: { anchor: Sequence; through: Sequence } | null = null;
+  /** Review model rounds a pressure pass handed to transport (no model start vs a failed model round). */
+  private v1PressureRoundsSent = 0;
+
+  /** One episode survives appended/edited rows, refused recompiles and (persisted) a restart. */
+  private admissionPressure: V1PressureEpisode | null = null;
+  /** nativeReview.v1SnapshotBeside: said once that this framework does not admit a round beside a turn. */
+  private v1BesideUnsupportedSaid = false;
+  /** v1NoteRequestBeside: the last assembled ordinary request's estimate beside its rows; null before the first one. */
+  private v1RequestBeside: number | null = null;
+  // Extra serialized cost attributable to exact copies of stored rows in
+  // the refused request. Weak keys keep no message bodies alive.
+  private v1RowExtra = new WeakMap<StoredMessage, number>();
+  private v1FixedTokens: number | undefined;
+  /** Validated once, including for callers that supply a resolved config directly. */
+  private readonly v1PressureMaxAttempts: number;
+  private lastOrdinaryAdmission: OrdinaryAdmissionRecord | null = null;
+  /** The pinned context-manager estimator over the assembled request. */
+  private readonly nativeRequestEstimator: RequestTokenEstimator = estimateNativeRequestTokens;
+  private uncertainSequences = new Set<Sequence>();
+  private readonly now: () => number;
+
+  constructor(
+    coordinator: BundleMemoryCoordinator,
+    model: string,
+    now: () => number = () => Date.now(),
+  ) {
+    this.coordinator = coordinator;
+    this.config = coordinator.config;
+    this.v1PressureMaxAttempts = resolveV1PressureMaxAttempts(this.config.nativeReview.v1PressureMaxAttempts);
+    this.model = model;
+    this.maxMessageTokens = coordinator.config.maxMessageTokens;
+    this.now = now;
+    const cfg = this.config.nativeReview;
+    this.v1Auto = cfg.enabled === true && cfg.v1Window === true && cfg.v1AutoStart === true;
+    if (this.v1Auto && cfg.cacheTtlMs !== undefined) this.noteAnsweredRequest = (receipt) => this.v1NoteAnswered(receipt);
+  }
+
+  /**
+   * v1AutoStart diagnostics: why the idle + approaching cache TTL start does
+   * not begin (it is withheld: cache expiry unknown). Null without v1AutoStart.
+   */
+  getV1IdleStartFact(): V1IdleStartFact | null {
+    return this.config.nativeReview.v1AutoStart ? this.v1TtlStart() : null;
+  }
+
+  /** Bound only by the fresh Host headless Pilot, never by startup history. */
+  bindPilotReviewAdmission(ready: () => boolean, send: <T>(send: () => Promise<T>) => Promise<T>): void {
+    if (!this.config.nativeReview.pilotItinerary) return;
+    this.pilotReviewAdmission = ready;
+    this.pilotReviewSend = send;
+  }
+
+  async initialize(ctx: StrategyContext): Promise<void> {
+    this.resetV1Memory();
+    this.store = ctx.store;
+    this.branch = ctx.store.currentBranch().name;
+    this.lastStrategyCtx = ctx;
+    this.detached = false;
+    this.lastActivityAt = this.now();
+    this.lastProactiveAttemptedKey = null;
+    this.stateId = `${ctx.namespace}/bundle-memory:okfy-state`;
+    this.storageFault = true;
+    const dna = this.coordinator.refreshAndVerifyDna();
+    if (!dna.ok) throw new DnaUnavailableError(dna.code, dna.reason);
+    let alreadyRegistered = false;
+    try {
+      ctx.store.registerState({ id: this.stateId, strategy: 'snapshot' });
+    } catch (err) {
+      if (!(err instanceof Error && err.message === `State already exists: ${this.stateId}`)) throw err;
+      alreadyRegistered = true;
+    }
+    this.timelineId = `${ctx.namespace}/bundle-memory:v1-timeline`;
+    this.v1TimelineOff = false;
+    this.v1LateEntriesCache = null;
+    this.v1TimelineVerified = null;
+    this.v1TimelineFault = null;
+    if (this.config.nativeReview.v1Timeline) {
+      // The timeline is a record beside the work, never a reason not to start: a store that refuses the
+      // state leaves it off for this process.
+      try {
+        ctx.store.registerState({ id: this.timelineId, strategy: 'append_log' });
+      } catch (err) {
+        if (!(err instanceof Error && err.message === `State already exists: ${this.timelineId}`)) {
+          this.v1TimelineOff = true;
+          console.warn('[bundle-memory] v1 timeline is off for this process: its state could not be registered');
+        }
+      }
+    }
+    this.loadState(dna, alreadyRegistered);
+    this.flushV1Timeline();
+    this.restoreV1Pressure();
+    this.coordinator.bindRolloverPredictor(() => this.willRolloverOnNextSelect());
+    this.coordinator.bindPausedPackDecision(() => this.v1PausedPackDecision());
+    this.coordinator.bindOrdinaryRequestObserver(() => this.v1NoteOrdinaryRequest());
+    this.coordinator.bindTimelineReader(() => this.v1TimelineSource());
+    this.coordinator.bindHandoffWakeTaker((through) => this.v1TakeHandoffWake(through));
+    this.storageFault = false;
+  }
+
+  detach(): void {
+    this.resetV1Memory();
+    this.detached = true;
+    this.v1LateYield();
+    this.store = null;
+    this.lastStrategyCtx = null;
+    this.coordinator.bindRolloverPredictor(null);
+    this.coordinator.bindPausedPackDecision(null);
+    this.coordinator.bindOrdinaryRequestObserver(null);
+    this.coordinator.bindTimelineReader(null);
+    this.coordinator.bindHandoffWakeTaker(null);
+  }
+
+  /**
+   * v1AutoStart: rows in sequence order. The store's listing can differ from
+   * sequence order (seen live: sequence 29 listed before 23), while the
+   * window, boundary B, the Review frontier and every cut are sequence
+   * prefixes; every v1 computation reads them in one order. The listing is
+   * returned as is when it is already in order, and always without v1AutoStart.
+   */
+  private v1Rows(rows: StoredMessage[]): StoredMessage[] {
+    if (!this.v1Auto) return rows;
+    for (let i = 1; i < rows.length; i++) {
+      if (rows[i]!.sequence < rows[i - 1]!.sequence) return [...rows].sort((a, b) => a.sequence - b.sequence);
+    }
+    return rows;
+  }
+
+  /** In-memory v1 window and pressure state; the persisted episode is read back by restoreV1Pressure. */
+  private resetV1Memory(): void {
+    if (this.v1Auto) this.v1WindowBoundary = null;
+    this.v1MoveThrough = null;
+    this.v1MoveRelaxed = null;
+    this.v1RollBlocker = null;
+    this.v1MoveTurnAlive = false;
+    this.v1Reading = null;
+    this.v1RequestBeside = null;
+    this.v1FixedTokens = undefined;
+    this.v1RowExtra = new WeakMap();
+    this.v1ReadingBase = null;
+    this.v1OpenStream = null;
+    this.v1LastOrdinaryCall = null;
+    this.admissionPressure = null;
+    this.v1HandoffWakeSettled = null;
+    this.v1HandoffWakeTaken = null;
+    this.v1HandoffWakeNotBefore = 0;
+  }
+
+  /** nativeReview.v1HandoffWake diagnostics: the stored record of the wake owed now, or null. */
+  getV1HandoffWake(): PersistedV1HandoffWake | null {
+    const wake = this.state.v1HandoffWake;
+    return wake ? { ...wake } : null;
+  }
+
+  /**
+   * v1HandoffWake: the last stored row, read as every v1 boundary is: in sequence order (v1Rows), whatever
+   * the order of the store's listing. Undefined before the first view of the store.
+   */
+  private v1StoredTail(): Sequence | undefined {
+    return this.v1Rows(this.lastStrategyCtx?.messageStore.getAll() ?? []).at(-1)?.sequence;
+  }
+
+  /**
+   * v1HandoffWake: what stands in the way of a wake now. A Review in flight, a pressure episode, a storage
+   * fault, a stop or a write awaiting reconciliation; and, by the framework's own account, a quiesced Host,
+   * a turn alive or a request waiting. Asked when the Host is to ask and again when the event is handled.
+   */
+  private v1HandoffWakeBusy(): boolean {
+    return this.activeReviewPromise !== null || this.admissionPressure !== null || this.storageFault ||
+      this.coordinator.isStopped() || this.coordinator.hasUnreconciledWrite() || this.coordinator.isWakeWaiting();
+  }
+
+  /**
+   * v1HandoffWake: the record saved with a credited pass's owed move. With a handoff (in the mode "hint":
+   * and the Review's explicit hint) and a known last row it is the wake of that move, not yet asked; any
+   * other credit ends a record an earlier move left.
+   */
+  private v1HandoffWakeAtCredit(move: boolean, handoff: string | undefined, through: Sequence, hinted: boolean, snapshot = false): { v1HandoffWake?: PersistedV1HandoffWake | null } {
+    const mode = this.config.nativeReview.v1HandoffWake;
+    if (move && mode && this.config.nativeReview.v1Handoff && handoff !== undefined && (mode === 'always' || hinted)) {
+      let tail: Sequence | undefined;
+      try {
+        tail = this.v1StoredTail();
+      } catch {
+        tail = undefined;
+      }
+      // Without the store's own last row nothing says later whether somebody spoke since: no wake is owed.
+      // nativeReview.v1Snapshot: a row stored after the pass's boundary (a message came, a turn ran beside the
+      // pass) is newer than the handoff. The resident has acted since, or is about to: no wake of the Host's.
+      if (tail !== undefined && tail >= through && !(snapshot && tail > through)) return { v1HandoffWake: { through, tail, asked: 0 } };
+    }
+    return this.state.v1HandoffWake != null ? { v1HandoffWake: null } : {};
+  }
+
+  /** v1HandoffWake: the record of the move that is still owed with its handoff, unless this process is done with it. */
+  private v1HandoffWakeOwed(): PersistedV1HandoffWake | null {
+    if (!this.v1Auto || !this.config.nativeReview.v1HandoffWake || this.detached) return null;
+    const wake = this.state.v1HandoffWake;
+    const owed = this.state.v1WindowMove;
+    if (!wake || !owed || owed.handoff === undefined || owed.throughSequence !== wake.through ||
+        owed.throughSequence < this.state.anchor) return null;
+    return this.v1HandoffWakeSettled === wake.through ? null : wake;
+  }
+
+  /**
+   * v1HandoffWake: true when the Host is to ask now. A row stored after the credit ends the matter for this
+   * process (a message came, a turn ran, or the wake's own row is there: never a second one). A turn alive
+   * or waiting is the wake; so is a Review in flight, a pressure episode or a write awaiting reconciliation.
+   */
+  private v1HandoffWakeDue(): boolean {
+    const wake = this.v1HandoffWakeOwed();
+    if (!wake || wake.asked >= V1_HANDOFF_WAKE_MAX_ASKS || this.now() < this.v1HandoffWakeNotBefore) return false;
+    let tail: Sequence | undefined;
+    try {
+      tail = this.v1StoredTail();
+    } catch {
+      return false;
+    }
+    if (tail === undefined) return false;
+    if (tail !== wake.tail) {
+      this.v1HandoffWakeSettled = wake.through;
+      return false;
+    }
+    return !this.v1HandoffWakeBusy();
+  }
+
+  /**
+   * v1HandoffWake: one ask. The count is saved first, so a restart never asks more often than the limit;
+   * then the module is handed the wake. Not saved: nothing is asked. Not taken by the framework: asked
+   * again after a pause, while the limit allows.
+   */
+  private v1AskHandoffWake(): void {
+    const wake = this.v1HandoffWakeOwed();
+    if (!wake) return;
+    const prev = this.state;
+    const asked = wake.asked + 1;
+    this.state = { ...this.state, v1HandoffWake: { ...wake, asked } };
+    try {
+      this.persistState();
+    } catch {
+      this.state = prev;
+      this.v1HandoffWakeNotBefore = this.now() + V1_HANDOFF_WAKE_PAUSE_MS;
+      return;
+    }
+    if (this.coordinator.askHandoffWake(wake.through)) {
+      this.v1HandoffWakeSettled = wake.through;
+      console.error(`[bundle-memory] v1 handoff wake asked (through=${wake.through}, ask ${asked}/${V1_HANDOFF_WAKE_MAX_ASKS})`);
+      return;
+    }
+    this.v1HandoffWakeNotBefore = this.now() + V1_HANDOFF_WAKE_PAUSE_MS;
+    console.error(`[bundle-memory] v1 handoff wake not taken by the framework (through=${wake.through}, ask ${asked}/${V1_HANDOFF_WAKE_MAX_ASKS})`);
+  }
+
+  /**
+   * v1HandoffWake, the module's question: is `through` the wake this process asked for and nobody took?
+   * Yes once: the move is still owed with its handoff, its ask is saved, no row was stored since the
+   * credit, and nothing stands in the way now. Anything else stores nothing.
+   */
+  private v1TakeHandoffWake(through: Sequence): boolean {
+    if (!this.v1Auto || !this.config.nativeReview.v1HandoffWake || this.detached || this.v1HandoffWakeTaken === through) return false;
+    const wake = this.state.v1HandoffWake;
+    const owed = this.state.v1WindowMove;
+    if (!wake || !owed || wake.through !== through || wake.asked < 1 || owed.handoff === undefined ||
+        owed.throughSequence !== through || owed.throughSequence < this.state.anchor) return false;
+    let tail: Sequence | undefined;
+    try {
+      tail = this.v1StoredTail();
+    } catch {
+      return false;
+    }
+    if (tail !== wake.tail) return false;
+    // The ask was made at a quiet moment and is answered later: a quiesce, a turn or
+    // a request of another origin, a Review or a pressure episode may have come between. Then nothing is
+    // stored. The ask stays counted, so one more may follow after a pause, while the limit allows.
+    if (this.v1HandoffWakeBusy()) {
+      this.v1HandoffWakeSettled = null;
+      this.v1HandoffWakeNotBefore = this.now() + V1_HANDOFF_WAKE_PAUSE_MS;
+      console.error(`[bundle-memory] v1 handoff wake not stored, the Host was busy when its event came (through=${through})`);
+      return false;
+    }
+    this.v1HandoffWakeTaken = through;
+    this.v1HandoffWakeSettled = through;
+    return true;
+  }
+
+  /**
+   * v1AutoStart: resume a pressure episode a restart interrupted. AF's parked
+   * turn did not survive, but its input is stored: the episode keeps its
+   * boundary and attempts, and a settled one keeps its pending move, so the
+   * next ordinary start runs in the moved window. A credited v1 window pass's
+   * saved owed move (v1WindowMove) is restored the same way.
+   */
+  private restoreV1Pressure(): void {
+    if (!this.v1Auto) return;
+    // A credited v1 window pass's owed move, saved with its credit. Only
+    // that record restores it: the frontier or a pending generation alone
+    // never does (a bounded pass credits and stages one too, and state an
+    // earlier Host wrote has no record of which pass credited). One the
+    // window is already past is stale and restores nothing.
+    const owed = this.state.v1WindowMove;
+    if (owed && owed.throughSequence >= this.state.anchor) this.v1WindowBoundary = owed.throughSequence;
+    const saved = this.state.v1Pressure;
+    if (!saved) return;
+    // Restore confirmed effects only when persisted. A new episode saves zero
+    // counts at its start, so a record without them is either legacy or one
+    // whose counts a non-pressure credit invalidated (which does not raise
+    // the attempt count): at any attempt count, effects stay unknown rather
+    // than restart from zero.
+    const confirmedEffects: PersistedV1ConfirmedEffects | undefined = saved.confirmedEffects
+      ? { ...saved.confirmedEffects }
+      : undefined;
+    this.admissionPressure = {
+      actual: saved.actualTokens, cap: saved.capTokens, limit: saved.limitTokens, attempts: saved.attempts,
+      boundary: saved.boundary, startedAt: saved.startedAt,
+      recompile: saved.moveThrough !== undefined, reheld: false, recovering: false,
+      ...(saved.moveThrough !== undefined ? { settled: 'credited' as const } : {}),
+      ...(confirmedEffects ? { confirmedEffects } : {}),
+    };
+    if (saved.moveThrough !== undefined) {
+      this.v1MoveThrough = saved.moveThrough;
+      this.v1WindowBoundary = saved.moveThrough;
+      // Credit or gap: which one is only for notices, already sent.
+      if (this.state.reviewedThroughSequence < saved.moveThrough) this.admissionPressure.settled = 'gap';
+    }
+  }
+
+  /** Save the episode (or its end) with the rest of the state. A failed save is a storage fault. */
+  private saveV1Pressure(): void {
+    if (!this.v1Auto || !this.store) return;
+    const p = this.admissionPressure;
+    const record: PersistedV1Pressure | null = p ? {
+      boundary: p.boundary, attempts: p.attempts, actualTokens: p.actual, capTokens: p.cap, limitTokens: p.limit,
+      startedAt: p.startedAt,
+      ...(this.v1MoveThrough !== null ? { moveThrough: this.v1MoveThrough } : {}),
+      ...(p.confirmedEffects ? { confirmedEffects: { ...p.confirmedEffects } } : {}),
+    } : null;
+    if (record === null && !this.state.v1Pressure) return;
+    const prev = this.state;
+    this.state = { ...this.state, v1Pressure: record };
+    try {
+      this.persistState();
+    } catch {
+      this.state = prev;
+    }
+  }
+
+  onNewMessage(_message: StoredMessage, ctx: StrategyContext): Promise<void> {
+    this.lastStrategyCtx = ctx;
+    this.lastActivityAt = this.now();
+    return Promise.resolve();
+  }
+
+  onCompressionHoldsReleased(ctx: StrategyContext): void {
+    this.lastStrategyCtx = ctx;
+    this.lastProactiveAttemptedKey = null;
+  }
+
+  private assertStore(): void {
+    if (this.detached || this.storageFault || !this.store || this.store.currentBranch().name !== this.branch)
+      throw new Error('Memory store unavailable or branch changed; refusing to use cached review frontier');
+  }
+
+  private effectiveUncertainSequences(
+    messageStore: MessageStoreView,
+    messages: readonly StoredMessage[],
+  ): ReadonlySet<Sequence> {
+    const hasHolds = messageStore.hasCompressionHolds?.() === true;
+    if (!hasHolds) return this.uncertainSequences;
+    const combined = new Set<Sequence>(this.uncertainSequences);
+    for (const msg of messages) {
+      if (messageStore.isCompressionHeld?.(msg.id) === true) {
+        combined.add(msg.sequence);
+      }
+    }
+    return combined;
+  }
+
+  private resolveUsableBudget(): number | null {
+    const live = this.coordinator.getUsableBudgetTokens();
+    if (live !== null) return live;
+    return this.lastUsableBudget;
+  }
+
+  private willRolloverOnNextSelect(): boolean {
+    if (this.v1WindowBoundary !== null && this.config.nativeReview.v1Window && this.v1WindowRollsOnNextSelect() &&
+        !this.coordinator.hasUnreconciledWrite()) return true;
+    if (this.v1Auto || !this.config.proactiveReview.enabled) return false;
+    if (
+      this.detached ||
+      this.storageFault ||
+      !this.store ||
+      !this.lastStrategyCtx ||
+      this.activeReviewPromise !== null ||
+      this.coordinator.isReviewInFlight() ||
+      this.coordinator.hasUnreconciledWrite() ||
+      this.state.pendingGeneration === null
+    ) {
+      return false;
+    }
+    try {
+      if (this.store.currentBranch().name !== this.branch) return false;
+    } catch {
+      return false;
+    }
+    const usableBudget = this.resolveUsableBudget();
+    if (usableBudget === null || usableBudget <= 0) return false;
+    const store = this.lastStrategyCtx.messageStore;
+    const activeMessages = store.getAll().filter((m) => m.sequence >= this.state.anchor);
+    const totalTokens = activeMessages.reduce((sum, m) => sum + store.estimateTokens(m), 0);
+    if (totalTokens <= usableBudget) return false;
+    const cut = findSafeCoherentCut(activeMessages, {
+      reviewedThroughSequence: this.state.reviewedThroughSequence,
+      usableBudgetTokens: usableBudget,
+      targetKeepTokens: Math.floor(usableBudget * this.config.rolloverKeepRatio),
+      estimateTokens: (m) => store.estimateTokens(m),
+      uncertainSequences: this.effectiveUncertainSequences(store, activeMessages),
+    });
+    return cut.ok;
+  }
+
+  /**
+   * v1 window: whether the next ordinary select would start the next window
+   * (mirrors select). A settled pressure move also starts it with a write
+   * awaiting reconciliation, moving the anchor only (v1StartWindow).
+   */
+  private v1WindowRollsOnNextSelect(): boolean {
+    const refused = (blocker: V1MoveBlocker): false => {
+      this.v1RollBlocker = blocker;
+      return false;
+    };
+    if (this.detached || this.storageFault || !this.store || !this.lastStrategyCtx) return refused('store-unavailable');
+    if (this.activeReviewPromise !== null || this.coordinator.isReviewInFlight()) return refused('review-in-flight');
+    if (this.v1MoveThrough === null && this.coordinator.hasUnreconciledWrite()) return refused('unreconciled-write');
+    const usableBudget = this.resolveUsableBudget();
+    if (usableBudget === null) return refused('budget-unknown');
+    const store = this.lastStrategyCtx.messageStore;
+    const activeMessages = this.v1Rows(store.getAll().filter((m) => m.sequence >= this.state.anchor));
+    return this.v1NextWindowStart(store, activeMessages, usableBudget) !== null;
+  }
+
+  /**
+   * The pending pack decision for a gather while ordinary turns are paused
+   * and a v1 window start is due (coordinator gatherPack): exactly whether
+   * the next ordinary select can activate it, i.e. the v1 start's exact
+   * coherent cut (v1NextWindowStart), or an over-budget window that may take
+   * an ordinary pressure rollover (decided by its own safe cut in select).
+   * Null when no v1 start is due or the window cannot be judged here (the
+   * coordinator keeps its ordinary paused rule).
+   */
+  private v1PausedPackDecision(): boolean | null {
+    if (!this.config.nativeReview.v1Window) return null;
+    if (this.v1Auto) return this.v1WindowRollsOnNextSelect() && !this.coordinator.hasUnreconciledWrite();
+    if (this.v1WindowBoundary === null) return null;
+    if (this.detached || this.storageFault || !this.store || !this.lastStrategyCtx) return null;
+    const usableBudget = this.resolveUsableBudget();
+    if (usableBudget === null) return null;
+    if (this.v1WindowRollsOnNextSelect()) return true;
+    const store = this.lastStrategyCtx.messageStore;
+    const activeMessages = store.getAll().filter((m) => m.sequence >= this.state.anchor);
+    return activeMessages.reduce((sum, m) => sum + store.estimateTokens(m), 0) > usableBudget;
+  }
+
+  /**
+   * v1 window: where the next window starts, or null when it cannot start
+   * now. It starts at the first unreviewed row, and only where that exact
+   * boundary is a safe coherent cut under the current holds, uncertain
+   * effects and atomic units (the same guard every rollover uses,
+   * findSafeCoherentCut): every row dropped is reviewed, complete, certain
+   * and not held, and the kept tail fits. Used by both the pack prediction
+   * (willRolloverOnNextSelect) and the select itself, so the pending core is
+   * never gathered for a window that does not start.
+   */
+  private v1NextWindowStart(
+    store: MessageStoreView,
+    activeMessages: readonly StoredMessage[],
+    usableBudget: number,
+  ): Sequence | null {
+    const refused = (blocker: V1MoveBlocker): null => {
+      this.v1RollBlocker = blocker;
+      return null;
+    };
+    if (this.v1WindowBoundary === null) return refused('no-boundary');
+    // v1Snapshot: the turn that was alive at the credit has not ended by the Host's account.
+    if (this.v1MoveTurnAlive && this.v1MoveThrough === null) return refused('turn-alive');
+    // The boundary the authorizing v1 pass credited, not the latest shared
+    // frontier (a bounded pass may have credited further since). A settled
+    // pressure episode handled everything through B: credit, or a recorded gap.
+    const reviewedThrough = this.v1MoveThrough ?? Math.min(this.v1WindowBoundary, this.state.reviewedThroughSequence);
+    const next = activeMessages.find((m) => m.sequence > reviewedThrough);
+    if (!next) return refused('no-row-after-boundary');
+    if (next.sequence <= this.state.anchor) return refused('boundary-before-window');
+    if (usableBudget <= 0) return refused('budget-unknown');
+    // The proposed boundary itself is asked (checkCutAt). It used to be asked
+    // through findSafeCoherentCut with the proposed tail as the target, which
+    // answers with the earliest boundary that keeps no more than the tail: a
+    // unit of no tokens just before the boundary (a stored blank reply) made
+    // that an earlier one, and a reviewed, coherent boundary was refused.
+    const cut = checkCutAt(activeMessages, next.sequence, {
+      reviewedThroughSequence: reviewedThrough,
+      usableBudgetTokens: usableBudget,
+      estimateTokens: (m: StoredMessage) => store.estimateTokens(m),
+      uncertainSequences: this.effectiveUncertainSequences(store, activeMessages),
+      relaxed: this.v1MoveThrough !== null && this.v1MoveRelaxed === this.v1MoveThrough,
+    });
+    if (!cut.ok) return refused(cut.blocker);
+    this.v1RollBlocker = null;
+    return next.sequence;
+  }
+
+  /**
+   * No turn of this process is alive or about to run except, at most, an
+   * initial start that sent nothing and waits in the hold AF names: AF's
+   * positive account on both counts (no turn token, continuation or parked
+   * admission; the hold, if any, is that initial start, or none stands and
+   * this process parked none). Then nothing can store a result for a tool
+   * call that has none, and nothing is in flight that an uncertain unit
+   * waits for. It says nothing about what such a call did outside: the call
+   * is never marked answered and never asked for again.
+   */
+  private v1NoTurnAlive(pressure: V1PressureEpisode): boolean {
+    return this.v1HeldTurnUnsent(pressure) && !this.coordinator.isTurnActiveOrParked();
+  }
+
+  /**
+   * Whether the settled move (v1WindowBoundary and v1MoveThrough are set to
+   * it) starts a window at the next select. Where only a tool call with no
+   * stored result or a row stored with an uncertain effect before the
+   * boundary refuses it (as such a unit, or as the unit the boundary then
+   * falls inside), and no turn is alive (v1NoTurnAlive), the move is decided
+   * without them (v1MoveRelaxed): what the episode recorded for the stretch
+   * (credit, or a gap) stands, nothing is marked answered, no call is made
+   * again. A mark or compression hold kept now refuses it as ever. A
+   * decision already made for this boundary is kept; after a restart, which
+   * forgets it, it is made again here.
+   */
+  private v1MoveStarts(pressure: V1PressureEpisode): boolean {
+    if (this.v1WindowRollsOnNextSelect()) return true;
+    const blocker = this.v1RollBlocker;
+    if ((blocker !== 'tool-exchange' && blocker !== 'uncertain-effect' && blocker !== 'not-a-unit-start') ||
+        this.v1MoveThrough === null ||
+        this.v1MoveRelaxed === this.v1MoveThrough || !this.v1NoTurnAlive(pressure)) return false;
+    const prior = this.v1MoveRelaxed;
+    this.v1MoveRelaxed = this.v1MoveThrough;
+    if (this.v1WindowRollsOnNextSelect()) {
+      console.warn(`[bundle-memory] v1 pressure move through sequence ${this.v1MoveThrough}: no turn is alive, so ` +
+        `${blocker} before it does not hold the window; nothing is marked answered and no call is made again`);
+      return true;
+    }
+    this.v1MoveRelaxed = prior;
+    this.v1RollBlocker = blocker;
+    return false;
+  }
+
+  /** v1AutoStart diagnostics: why the standing stop's move was refused (a fixed label), or null. */
+  getV1StopBlocker(): string | null {
+    return this.admissionPressure?.stop ? this.admissionPressure.blocker ?? null : null;
+  }
+
+  private evaluateProactiveDue(ctx: StrategyContext):
+    | { due: false }
+    | { due: true; trigger: 'pressure' | 'idle'; backlogKey: string; maxSafeSequence: Sequence } {
+    const proactive = this.config.proactiveReview;
+    if (!proactive.enabled) return { due: false };
+    if (
+      this.activeReviewPromise !== null ||
+      this.coordinator.isReviewInFlight() ||
+      this.detached ||
+      this.storageFault ||
+      !this.store ||
+      !ctx.membrane ||
+      this.coordinator.isStopped() ||
+      this.coordinator.hasUnreconciledWrite() ||
+      this.coordinator.isHostQuiesced() ||
+      this.coordinator.isTurnActiveOrParked() ||
+      this.coordinator.isOrdinaryTurnsPaused() ||
+      !this.coordinator.isDnaVerified()
+    ) {
+      return { due: false };
+    }
+    try {
+      if (this.store.currentBranch().name !== this.branch) return { due: false };
+    } catch {
+      return { due: false };
+    }
+    const activeMessages = ctx.messageStore.getAll().filter((m) => m.sequence >= this.state.anchor);
+    if (activeMessages.length === 0) return { due: false };
+    const estimateTokens = (m: StoredMessage) => ctx.messageStore.estimateTokens(m);
+    const totalTokens = activeMessages.reduce((sum, m) => sum + estimateTokens(m), 0);
+    const usableBudget = this.resolveUsableBudget();
+    // Strictly under-budget: overflow owns totalTokens > usableBudget.
+    if (usableBudget !== null && totalTokens > usableBudget) return { due: false };
+
+    const pressureDue =
+      proactive.pressureRatio !== undefined &&
+      usableBudget !== null &&
+      usableBudget > 0 &&
+      totalTokens >= Math.max(1, Math.floor(usableBudget * proactive.pressureRatio));
+    const idleDue =
+      proactive.idleDelayMs !== undefined &&
+      this.lastActivityAt !== null &&
+      this.now() - this.lastActivityAt >= proactive.idleDelayMs;
+
+    if (!pressureDue && !idleDue) return { due: false };
+
+    const uncertain = this.effectiveUncertainSequences(ctx.messageStore, activeMessages);
+    const { reviewableMessages, maxSafeSequence } = findReviewableFrontier(
+      activeMessages,
+      this.state.reviewedThroughSequence,
+      estimateTokens,
+      uncertain,
+    );
+    if (reviewableMessages.length === 0 || maxSafeSequence <= this.state.reviewedThroughSequence) {
+      return { due: false };
+    }
+
+    const backlogKey = `${this.branch}:${this.state.anchor}:${this.state.reviewedThroughSequence}:${maxSafeSequence}:${reviewableMessages.at(-1)!.id}`;
+    if (this.lastProactiveAttemptedKey === backlogKey) {
+      return { due: false };
+    }
+
+    return {
+      due: true,
+      trigger: pressureDue ? 'pressure' : 'idle',
+      backlogKey,
+      maxSafeSequence,
+    };
+  }
+
+  /**
+   * Cheap, synchronous gate for the native pass: the same holds as the
+   * proactive pass (no Review, turn, quiesce, stop or ambiguous write; DNA
+   * verified; same branch) and an unreviewed complete frontier.
+   *
+   * An under-budget window is reviewed as the ordinary request (never while
+   * ordinary turns are paused for another reason). An over-budget window with
+   * a safe cut is left to the rollover the next ordinary select makes. An
+   * over-budget window with no safe cut is `blocked`: ordinary turns cannot
+   * run until more of it is reviewed, so the pass is assembled over its
+   * leading complete unreviewed units instead (assessNativeReview). Never for
+   * the Pilot itinerary, nor where `autoReviewOnBlockedRollover` keeps the
+   * legacy Review responsible for a blocked window.
+   */
+  private nativeGate(ctx: StrategyContext, assessingPilot = false, forced = false):
+    | { ok: false }
+    | {
+        ok: true;
+        backlogKey: string;
+        assessmentKey: string;
+        usableBudget: number | null;
+        blocked: boolean;
+        activeMessages: StoredMessage[];
+        uncertain: ReadonlySet<Sequence>;
+        totalTokens: number;
+        maxSafeSequence: Sequence;
+        /** v1AutoStart pressure: nothing after boundary B is reviewed or credited (v1CreditLimit). */
+        creditLimit?: Sequence;
+      } {
+    if (
+      !this.config.nativeReview.enabled ||
+      (this.config.nativeReview.pilotItinerary &&
+        ((!assessingPilot && this.pilotReviewSpent) || !this.pilotReviewSend || this.pilotReviewAdmission?.() !== true)) ||
+      this.activeReviewPromise !== null ||
+      this.coordinator.isReviewInFlight() ||
+      this.detached ||
+      this.storageFault ||
+      !this.store ||
+      !ctx.membrane ||
+      this.coordinator.isStopped() ||
+      this.coordinator.hasUnreconciledWrite() ||
+      this.coordinator.isHostQuiesced() ||
+      this.coordinator.isTurnActiveOrParked() ||
+      !this.coordinator.isDnaVerified()
+    ) {
+      return { ok: false };
+    }
+    try {
+      if (this.store.currentBranch().name !== this.branch) return { ok: false };
+    } catch {
+      return { ok: false };
+    }
+    const activeMessages = this.v1Rows(ctx.messageStore.getAll().filter((m) => m.sequence >= this.state.anchor));
+    if (activeMessages.length === 0) return { ok: false };
+    const estimateTokens = (m: StoredMessage) => ctx.messageStore.estimateTokens(m);
+    const usableBudget = this.resolveUsableBudget();
+    const totalTokens = activeMessages.reduce((sum, m) => sum + estimateTokens(m), 0);
+    const uncertain = this.effectiveUncertainSequences(ctx.messageStore, activeMessages);
+    let blocked = false;
+    if (usableBudget !== null && totalTokens > usableBudget) {
+      // Not for the Pilot itinerary; and where the recipe keeps the legacy
+      // blocked-rollover Review on, that lane owns a blocked window (tick, select).
+      if (this.config.nativeReview.pilotItinerary || this.config.autoReviewOnBlockedRollover) return { ok: false };
+      // If the next ordinary select can cut, there's nothing to recover.
+      const canCut = this.v1Auto
+        ? this.v1NextWindowStart(ctx.messageStore, activeMessages, usableBudget) !== null
+        : findSafeCoherentCut(activeMessages, {
+            reviewedThroughSequence: this.state.reviewedThroughSequence,
+            usableBudgetTokens: usableBudget,
+            targetKeepTokens: Math.floor(usableBudget * this.config.rolloverKeepRatio),
+            estimateTokens,
+            uncertainSequences: uncertain,
+          }).ok;
+      if (canCut) return { ok: false };
+      blocked = true;
+    } else if (this.coordinator.isOrdinaryTurnsPaused()) {
+      return { ok: false };
+    }
+    const creditLimit = this.v1CreditLimit();
+    const { reviewableMessages, maxSafeSequence } = findReviewableFrontier(
+      activeMessages,
+      this.state.reviewedThroughSequence,
+      estimateTokens,
+      uncertain,
+      this.config.nativeReview.v1Window === true,
+      creditLimit,
+    );
+    if (reviewableMessages.length === 0 || maxSafeSequence <= this.state.reviewedThroughSequence) {
+      return { ok: false };
+    }
+    const backlogKey =
+      `${blocked ? NATIVE_BLOCKED_KEY_PREFIX : ''}${this.branch}:${this.state.anchor}:` +
+      `${this.state.reviewedThroughSequence}:${maxSafeSequence}:${reviewableMessages.at(-1)!.id}`;
+    if (!forced && this.lastNativeAttemptedKey === backlogKey) return { ok: false };
+    const last = activeMessages.at(-1)!;
+    const assessmentKey =
+      `${backlogKey}:${last.id}:${activeMessages.length}:${this.state.activeGeneration.gen}:` +
+      `${this.coordinator.getConfiguredContextLimitTokens() ?? 'none'}`;
+    return {
+      ok: true, backlogKey, assessmentKey, usableBudget, blocked, activeMessages, uncertain, totalTokens, maxSafeSequence,
+      ...(creditLimit !== undefined ? { creditLimit } : {}),
+    };
+  }
+
+  /**
+   * v1AutoStart: while a pressure episode stands, Review covers nothing after
+   * its boundary B: the held incoming input (and anything stored after it)
+   * is never reviewed or credited by it. No episode: no limit.
+   */
+  private v1CreditLimit(): Sequence | undefined {
+    const pressure = this.admissionPressure;
+    if (!this.v1Auto || !pressure || pressure.recompile || pressure.boundary === null) return undefined;
+    return pressure.boundary;
+  }
+
+  /**
+   * The leading complete, certain, unreviewed units of the active window
+   * whose stored-token estimate fits `budgetTokens` (always at least the
+   * first one: whether it fits the ceiling is measured on the assembled
+   * request). Fully reviewed leading units are left out of the request, not
+   * cut from the window. Null when the window does not start a reviewable unit.
+   */
+  private planNativeSourceView(
+    ctx: StrategyContext,
+    gate: { activeMessages: StoredMessage[]; uncertain: ReadonlySet<Sequence>; creditLimit?: Sequence },
+    budgetTokens: number,
+  ): NativeSourceView | null {
+    const reviewed = this.state.reviewedThroughSequence;
+    const all = buildAtomicUnits(gate.activeMessages, (m) => ctx.messageStore.estimateTokens(m), gate.uncertain);
+    const units: AtomicUnits = [];
+    for (const unit of all) {
+      if (units.length === 0 && unit.endSeq <= reviewed) continue;
+      if (unit.hasIncompleteToolExchange || unit.hasUncertainEffect || unit.startSeq <= reviewed) break;
+      // v1AutoStart pressure: never past boundary B.
+      if (gate.creditLimit !== undefined && unit.endSeq > gate.creditLimit) break;
+      units.push(unit);
+    }
+    if (units.length === 0) return null;
+    let count = 0;
+    let tokens = 0;
+    for (const unit of units) {
+      if (count > 0 && tokens + unit.tokens > budgetTokens) break;
+      tokens += unit.tokens;
+      count++;
+    }
+    return this.nativeSourceViewOf(gate.activeMessages, units, count);
+  }
+
+  private nativeSourceViewOf(activeMessages: readonly StoredMessage[], units: AtomicUnits, count: number): NativeSourceView {
+    const startSequence = units[0]!.startSeq;
+    const endSequence = units[count - 1]!.endSeq;
+    return {
+      units,
+      count,
+      startSequence,
+      endSequence,
+      tokens: units.slice(0, count).reduce((sum, unit) => sum + unit.tokens, 0),
+      whole: startSequence === activeMessages[0]!.sequence && endSequence === activeMessages.at(-1)!.sequence,
+    };
+  }
+
+  /**
+   * v1AutoStart pressure: the window from the anchor through boundary B, in
+   * complete units, whole. Reviewed leading units stay as context. Null when
+   * no unreviewed unit is left in it, and when an unreviewed unit before B is
+   * incomplete or uncertain: the pass is not sent the part before that unit
+   * (it would read and credit a part of the window), it is not sent.
+   */
+  private planV1PressureView(
+    ctx: StrategyContext,
+    gate: { activeMessages: StoredMessage[]; uncertain: ReadonlySet<Sequence> },
+    through: Sequence,
+  ): NativeSourceView | null {
+    const reviewed = this.state.reviewedThroughSequence;
+    const rows = gate.activeMessages.filter((m) => m.sequence <= through);
+    const units: AtomicUnits = [];
+    for (const unit of buildAtomicUnits(rows, (m) => ctx.messageStore.estimateTokens(m), gate.uncertain)) {
+      if (unit.endSeq <= reviewed) {
+        units.push(unit);
+        continue;
+      }
+      if (unit.hasIncompleteToolExchange || unit.hasUncertainEffect || unit.startSeq <= reviewed) return null;
+      units.push(unit);
+    }
+    if (!units.some((u) => u.endSeq > reviewed)) return null;
+    return this.nativeSourceViewOf(gate.activeMessages, units, units.length);
+  }
+
+  /** Whether the configured native idle delay has passed since the resident last stored or selected anything. */
+  private nativeIdleElapsed(): boolean {
+    const idle = this.config.nativeReview.idleDelayMs;
+    return idle !== undefined && !this.config.nativeReview.pilotItinerary &&
+      this.lastActivityAt !== null && this.now() - this.lastActivityAt >= idle;
+  }
+
+  /**
+   * v1AutoStart: where the idle + approaching cache TTL start stands (see
+   * V1IdleStartFact). `cache-ttl-due` only inside the operator's margin
+   * before the estimated expiry, counted from the start of the last request
+   * of the last confirmed ordinary stream of the current window, once per
+   * such stream, and only while the window holds nothing the ordinary agent
+   * has not been shown.
+   */
+  private v1TtlStart(): V1IdleStartFact {
+    const { cacheTtlMs: ttl, cacheTtlMarginMs: margin } = this.config.nativeReview;
+    if (ttl === undefined || margin === undefined) return 'cache-expiry-unknown';
+    const call = this.v1LastOrdinaryCall;
+    if (!call || call.anchor !== this.state.anchor || call.branch !== (this.branch ?? '')) return 'cache-ttl-no-request';
+    if (call.ttlStartUsed) return 'cache-ttl-used';
+    const elapsed = this.now() - call.at;
+    if (elapsed < ttl - margin) return 'cache-ttl-pending';
+    if (elapsed >= ttl) return 'cache-ttl-passed';
+    return this.v1InputWaiting(call) ? 'cache-ttl-input-waiting' : 'cache-ttl-due';
+  }
+
+  /**
+   * v1EarlyStartFraction: whether the early start is due. The cache TTL
+   * start's rule (v1TtlStart: the same confirmed ordinary turn, once per
+   * such turn, never past the estimated expiry, never while the window
+   * holds a row that turn is not known to have read or written) with two
+   * differences: the wait is `v1EarlyIdleMs` counted from the end of that
+   * turn's answer (its receipt), not from the start of its last request,
+   * which stays the cache TTL's point; and the ordinary request, as
+   * admission measures it (v1Measured over `estimateTokens`, the assembled
+   * request's estimate), has reached the fraction of the configured limit.
+   */
+  private v1EarlyStartDue(estimateTokens: number | undefined): boolean {
+    const { v1EarlyStartFraction: fraction, v1EarlyIdleMs: idle, cacheTtlMs: ttl } = this.config.nativeReview;
+    if (fraction === undefined || idle === undefined || ttl === undefined || estimateTokens === undefined) return false;
+    const limit = this.coordinator.getConfiguredContextLimitTokens();
+    if (limit === null) return false;
+    const call = this.v1LastOrdinaryCall;
+    if (!call || call.anchor !== this.state.anchor || call.branch !== (this.branch ?? '') || call.ttlStartUsed) return false;
+    const now = this.now();
+    // Quiet since the answer ended; the cache estimate still runs from the start of its request.
+    if (now - call.answeredAt < idle || now - call.at >= ttl) return false;
+    if (this.v1Measured(estimateTokens).tokens < Math.ceil(limit * fraction)) return false;
+    return !this.v1InputWaiting(call);
+  }
+
+  /**
+   * Whether the window holds a row that the confirmed turn is not known to
+   * have read or written. Every row of the window must be one of:
+   * - a row AF's receipt names as carried whole by that turn's opening
+   *   request, still stored as the select read it (same digest);
+   * - the resident's own output: its participant, stamped by AF as stored
+   *   by the resident's own turn (`metadata.ownRowOf`), not a stored
+   *   context injection;
+   * - a row of that turn's own tool exchange: stamped by AF the same way,
+   *   stored after the opening select and by the time the receipt came,
+   *   holding tool results and nothing else, each answering a tool call in
+   *   the resident's output of that same span;
+   * - a row no request carries anything of (only blank text).
+   * Any other row is waiting input: stored after the turn or while it ran
+   * by anything but the turn itself, left out of that request and visible
+   * now, changed since, mixed with a tool result, a tool result from
+   * elsewhere or from a later turn, or read only by a later turn that did
+   * not end naturally. A position in the sequence and a row's form prove
+   * none of this; only the receipt's list and AF's stamp do. A store that
+   * cannot be read counts as holding waiting input.
+   */
+  private v1InputWaiting(call: { through: Sequence; end: Sequence; read: ReadonlyMap<string, string> }): boolean {
+    try {
+      const rows = this.lastStrategyCtx?.messageStore.getAll().filter((m) => m.sequence >= this.state.anchor);
+      if (!rows) return true;
+      const own = this.coordinator.getAgentName();
+      const meta = (m: StoredMessage) => m.metadata as Record<string, unknown> | undefined;
+      const turnStored = (m: StoredMessage) => meta(m)?.ownRowOf === own;
+      const output = (m: StoredMessage) => m.participant === own && turnStored(m) && meta(m)?.contextInjection === undefined;
+      const inTurn = (m: StoredMessage) => m.sequence > call.through && m.sequence <= call.end;
+      const turnCalls = new Set<string>();
+      for (const m of rows) {
+        if (!output(m) || !inTurn(m)) continue;
+        for (const block of m.content) if (block.type === 'tool_use') turnCalls.add(block.id);
+      }
+      return rows.some((m) => {
+        const read = call.read.get(m.id);
+        if (read !== undefined) return compileReadDigest(m) !== read;
+        if (output(m)) return false;
+        if (m.content.every((block) => block.type === 'text' && (typeof block.text !== 'string' || block.text.trim() === ''))) return false;
+        return !(turnStored(m) && inTurn(m) &&
+          m.content.every((block) => block.type === 'tool_result' && turnCalls.has(block.toolUseId)));
+      });
+    } catch {
+      return true;
+    }
+  }
+
+  /** An ordinary request of the open stream passed the pack guard: its start, as near as the Host sees it. */
+  private v1NoteOrdinaryRequest(): void {
+    const open = this.v1OpenStream;
+    // A yielding pass takes no hold: a request seen beside it is an ordinary turn's (a private round is not reported).
+    if (!open || this.detached ||
+        ((this.activeReviewPromise || this.coordinator.isReviewInFlight()) && !this.activeReviewYields)) return;
+    if (open.anchor !== this.state.anchor || open.branch !== (this.branch ?? '')) return;
+    open.requestAt = this.now();
+  }
+
+  /**
+   * AF's answered-request receipt: the ordinary stream that this window's
+   * last committing select opened has ended naturally (`end_turn` or
+   * `stop_sequence`; AF gives none for a refusal, a length stop, a
+   * containment ending, an abort or a failure). Only now is that stream a
+   * call to count the cache TTL from, at the start of its last request. A
+   * receipt that does not fit the open stream (another branch or window, a
+   * carried row the compile did not select, no request seen) arms nothing.
+   * The rows it names as carried whole are kept as what that turn read.
+   */
+  private v1NoteAnswered(receipt: AnsweredRequestReceipt): void {
+    // v1Snapshot: an ordinary stream ended naturally, so the turn that was alive at a credit has ended.
+    this.v1MoveTurnAlive = false;
+    const open = this.v1OpenStream;
+    this.v1OpenStream = null;
+    if (!open || open.requestAt === null || this.detached) return;
+    if (open.anchor !== this.state.anchor || open.branch !== (this.branch ?? '') || receipt.branch.name !== open.branch) return;
+    // The receipt comes after the stream's last reply is stored: the stream's own rows end here.
+    let end: Sequence | undefined;
+    try {
+      end = this.lastStrategyCtx?.messageStore.getAll().reduce<Sequence>((max, m) => Math.max(max, m.sequence), open.through);
+    } catch {
+      end = undefined;
+    }
+    if (end === undefined) return;
+    const read = new Map<string, string>();
+    for (const body of receipt.carried) {
+      if (!open.selected.has(body.messageId) || body.sequence > open.through || body.sequence < open.anchor) return;
+      const digest = open.selected.get(body.messageId);
+      // A row whose content could not be digested is never known to be unchanged.
+      if (digest !== undefined) read.set(body.messageId, digest);
+    }
+    this.v1LastOrdinaryCall = { anchor: open.anchor, branch: open.branch, at: open.requestAt, answeredAt: this.now(),
+      through: open.through, end, read, ttlStartUsed: false };
+  }
+
+  private nativeAssessmentPending(ctx: StrategyContext): boolean {
+    // As assessReservedNativeReview: a parked wake goes first, so no tick is due.
+    if (this.config.nativeReview.v1Window === true && this.v1YieldToOrdinary) return false;
+    const gate = this.nativeGate(ctx);
+    return gate.ok && this.nativeAssessmentDue(gate.assessmentKey);
+  }
+
+  /**
+   * A v1 opening's hold has ended (or its opening ended without handing one
+   * out). Rows stored since the opening asked for it were stored while it
+   * stood, so their wakes were parked: unless an ordinary committing select
+   * has run since (no ordinary start runs under the hold, so any such select
+   * ran after it ended and served them), the next v1 opening waits for one.
+   */
+  private v1HoldEnded(ctx: StrategyContext, tailAtOpen: Sequence | undefined, selectsAtOpen: number): void {
+    if (this.committingSelects !== selectsAtOpen) return;
+    try {
+      if (ctx.messageStore.getAll().at(-1)?.sequence !== tailAtOpen) this.v1YieldToOrdinary = true;
+    } catch {
+      this.v1YieldToOrdinary = true;
+    }
+  }
+
+  /**
+   * A new assessment key; the same one again once a decline's retry delay has
+   * passed; or the same one, last found below the start threshold, once the
+   * configured idle delay has passed (assessed once: its outcome is recorded
+   * under another reason). Due means an assessment is due, not a pass: size
+   * and trigger are measured by the assessment itself.
+   */
+  private nativeAssessmentDue(assessmentKey: string): boolean {
+    if (assessmentKey !== this.lastNativeAssessedKey) return true;
+    if (this.nativeDeclineRetryAt !== null && this.now() >= this.nativeDeclineRetryAt) return true;
+    if (this.lastNativeAssessment?.reason !== 'below-start-threshold') return false;
+    // v1AutoStart: the idle start begins only inside the operator's cache TTL
+    // margin; otherwise the same backlog below the context start is not
+    // assessed again.
+    if (!this.config.nativeReview.v1AutoStart) return this.nativeIdleElapsed();
+    return this.v1TtlStart() === 'cache-ttl-due' || this.v1EarlyStartDue(this.lastNativeAssessment.prefixTokens);
+  }
+
+  /**
+   * B for a new pressure episode: the end of the last complete, certain unit
+   * of the active window that holds one of the resident's own rows. Rows
+   * after it are the held incoming input. Null when the window has none.
+   *
+   * A turn in progress: when that unit is a tool exchange, the resident's
+   * turn has not ended (a turn ends with a reply that calls no tool), and
+   * the turn that waits is its continuation. B is then the end of the last
+   * unit before that turn that holds a final reply (one that incoming input
+   * follows; a reply followed by the resident's own next step is an interim
+   * one inside the turn, as v1CarryThrough reads it), so that the next window
+   * starts with the turn's input and keeps every call it made and every
+   * result it got; a window that started after them would show the turn
+   * none of its own work. Only where the rows after that reply fit the
+   * ordinary room; where they do not, or no final reply precedes the turn
+   * in this window, B is the last complete unit as before, and the episode
+   * ends the turn where nothing can be moved (v1EndHeldTurn). The choice is
+   * made from the stored rows alone, not from AF's account of the hold.
+   */
+  private v1HeldBoundary(): Sequence | null {
+    const ctx = this.lastStrategyCtx;
+    if (!ctx) return null;
+    const store = ctx.messageStore;
+    const rows = this.v1Rows(store.getAll().filter((m) => m.sequence >= this.state.anchor));
+    const own = this.coordinator.getAgentName();
+    const units = buildAtomicUnits(rows, (m) => store.estimateTokens(m), this.effectiveUncertainSequences(store, rows));
+    // A stored context injection (AF `metadata.contextInjection`) is not a
+    // reply, whoever it names.
+    const reply = (m: StoredMessage) => m.participant === own &&
+      (m.metadata as Record<string, unknown> | undefined)?.contextInjection === undefined;
+    const rowsOf = (i: number) => rows.slice(units[i]!.startIdx, units[i]!.endIdx + 1);
+    const whole = (i: number) => !units[i]!.hasIncompleteToolExchange && !units[i]!.hasUncertainEffect;
+    const acts = (i: number) => rowsOf(i).some((m) => getToolUseIds(m).length > 0 || getToolResultIds(m).length > 0);
+    let last = -1;
+    units.forEach((_unit, i) => {
+      if (rowsOf(i).some(reply)) last = i;
+    });
+    while (last >= 0 && !whole(last)) last--;
+    if (last < 0) return null;
+    if (acts(last)) {
+      const injected = (i: number) => rowsOf(i).every((m) =>
+        (m.metadata as Record<string, unknown> | undefined)?.contextInjection !== undefined);
+      const replies = (i: number) => !acts(i) && rowsOf(i).some(reply);
+      // Final: the nearest unit after it that is not an injection is incoming input.
+      const final = (i: number) => {
+        if (!whole(i) || !replies(i)) return false;
+        let next = i + 1;
+        while (next < units.length && injected(next)) next++;
+        return next < units.length && !acts(next) && !replies(next);
+      };
+      let before = last - 1;
+      while (before >= 0 && !final(before)) before--;
+      const room = this.resolveUsableBudget();
+      if (before >= 0 && room !== null) {
+        const after = units.slice(before + 1).reduce((sum, unit) => sum + unit.tokens, 0);
+        if (after <= room) return units[before]!.endSeq;
+      }
+    }
+    return units[last]!.endSeq;
+  }
+
+  /** The episode cannot move the window: the turn stays held, and the specific reason is reported once. */
+  private stopV1Pressure(
+    pressure: V1PressureEpisode,
+    stop: V1PressureStop,
+    unsavedGap?: { reason: V1GapReason; cause: string },
+  ): void {
+    if (this.admissionPressure !== pressure || pressure.stop) return;
+    // Why the settled move was refused, as the look that led here said.
+    const blocker = stop === 'no-coherent-cut' ? this.v1RollBlocker ?? 'unknown' : undefined;
+    // nativeReview.v1Handoff: the window's handoff is given up before any input is.
+    if (stop === 'held-input-exceeds-cap' && !unsavedGap && this.v1DropHandoffForHeldInput(pressure)) return;
+    // No window can start at the boundary, or none can carry the held input:
+    // the window starts at its newest whole units instead, and the turn runs
+    // (v1SkipHeldInput). Where that cannot be done either, the turn that
+    // waits is ended (v1EndHeldTurn): after a stop none waits.
+    if (stop !== 'recovery-fault' && this.v1SkipHeldInput(pressure, unsavedGap)) return;
+    pressure.stop = stop;
+    pressure.blocker = blocker;
+    if (stop !== 'recovery-fault') {
+      try {
+        pressure.stopTail = this.v1Rows(this.lastStrategyCtx?.messageStore.getAll() ?? []).at(-1)?.sequence;
+      } catch {
+        pressure.stopTail = undefined;
+      }
+    }
+    const ended = this.v1EndHeldTurn(pressure, stop);
+    // Reported once for the stop, and once more if a later look is the one that ends the turn.
+    if (pressure.stopReported === stop && !ended) return;
+    pressure.stopReported = stop;
+    // A turn waits and the Host could not confirm that it ended (v1EndHeldTurn): said as it is, never as held
+    // by choice. A storage fault holds by choice.
+    const blocked = !ended && pressure.turnBlocked === true;
+    const room = stop === 'held-input-exceeds-room' && pressure.boundary !== null ? this.v1HeldInputOverRoom(pressure.boundary) : null;
+    const why = stop === 'held-input-exceeds-cap'
+      ? 'no complete exchange precedes the held input, so there is nothing to review or move past; the held input alone is over the cap'
+      : stop === 'held-input-exceeds-room'
+        ? `the input held after sequence ${pressure.boundary ?? '?'} (~${room?.heldTokens ?? '?'} tokens) is by itself over the ` +
+          `ordinary room ${room?.roomTokens ?? '?'} (the configured context limit ${pressure.limit} less the reply reserve), ` +
+          'so no context window can carry it; the turn cannot run until the input or the configuration changes'
+      : stop === 'no-coherent-cut'
+        ? `no context window can start after sequence ${pressure.boundary ?? '?'} now (${blocker ?? 'unknown'}), ` +
+          'and none at the newest whole messages either'
+        : 'the memory state could not be read or saved';
+    this.nativeAlert(
+      ADMISSION_NO_ROOM_CODE,
+      `Ordinary turn ${ended ? 'ended' : blocked ? 'blocked' : 'held'}: v1 pressure recovery stopped (${stop}) after ${pressure.attempts} attempt(s): ${why}. ` +
+        (ended ? 'Its stored rows are kept; it has no final answer.'
+          : blocked ? 'The Host could not confirm that the waiting turn ended; nothing was dropped and nothing is run again.'
+          : 'Nothing was dropped; the input is kept.'),
+      { outcome: stop, attempts: pressure.attempts, actualTokens: pressure.actual,
+        capTokens: pressure.cap, configuredLimitTokens: pressure.limit,
+        ...(blocker ? { moveBlocker: blocker } : {}),
+        turn: ended ? 'ended' : blocked ? 'blocked' : 'held',
+        ...(pressure.boundary !== null ? { boundarySequence: pressure.boundary } : {}),
+        ...(room ? { heldInputTokens: room.heldTokens, ordinaryRoomTokens: room.roomTokens } : {}),
+        reviewedThroughSequence: this.state.reviewedThroughSequence },
+    );
+    console.warn(`[bundle-memory] v1 pressure stop (${stop}${blocker ? `, ${blocker}` : ''}): turn ` +
+      `${ended ? 'ended' : blocked ? 'blocked' : 'held'}, boundary ${pressure.boundary ?? 'none'}, ` +
+      `tail ${pressure.stopTail ?? 'unknown'}, attempts ${pressure.attempts}`);
+    this.announceV1Failed({ ...(stop === 'held-input-exceeds-cap' && !pressure.basis && this.v1FixedTokens !== undefined
+        ? { fixedTokens: this.v1FixedTokens } : {}),
+      outcome: ended ? 'ended' : blocked ? 'blocked' : 'held', cause: stop, attempts: pressure.attempts,
+      actualTokens: pressure.actual, capTokens: pressure.cap,
+      ...(room ? { heldInputTokens: room.heldTokens, ordinaryRoomTokens: room.roomTokens } : {}) });
+  }
+
+  /**
+   * After a stop no turn waits. The stop was reached with no window to run
+   * the waiting turn in (the settled move was refused, and so was a start at
+   * the newest whole units, v1SkipHeldInput), so the turn is ended here,
+   * through AF, and the stop is reported with the outcome `ended`. That
+   * holds for every waiting turn: a continuation that already called tools,
+   * a retry, a start refused at its compile, and an initial start that sent
+   * nothing (until unstick-4 that one waited for a later row, and waited for
+   * good where the later row changed nothing). Nothing stored is changed:
+   * its rows, the Review credit and the episode stay as they are, no tool
+   * is run again, and the first later row starts an ordinary turn.
+   *
+   * The turn counts as ended only when AF said it stopped one and the hold
+   * that was looked at no longer stands (BundleRuntimeHooks.endHeldTurn).
+   * Otherwise the stop stands and is reported as `blocked` (the Host could
+   * not confirm the ending), and
+   * the ending is tried again at the following ticks (v1LiftStop looks again
+   * while such a turn waits; the hook calls AF again only where that cannot
+   * stop another turn); AF shows the window no later row while that turn
+   * waits, so where it is never ended, a restart ends it. True only for
+   * the call that ended a turn. A turn that starts later and meets the same
+   * stop is ended and reported the same way, so none waits unreported.
+   */
+  private v1EndHeldTurn(pressure: V1PressureEpisode, stop: V1PressureStop): boolean {
+    if (stop === 'recovery-fault') return false;
+    const held = this.coordinator.heldTurn();
+    // AF's account of no waiting turn is taken only where this process parked none for the episode.
+    if (held.kind === 'none' && !pressure.parkedHere) return false;
+    if (!this.coordinator.endHeldTurn(V1_TURN_ENDED_REASON)) {
+      // Not ended at this look: looked at again at the following ticks (v1LiftStop). Logged once, and
+      // only where AF names a waiting turn.
+      if (held.kind !== 'none' && !pressure.turnNotEnded) {
+        console.warn(`[bundle-memory] v1 pressure stop (${stop}): the waiting turn could not be ended at this look; it stays held and the ending is tried again`);
+      }
+      pressure.turnNotEnded = true;
+      // A turn AF names, or, with no account from AF, one this process parked.
+      pressure.turnBlocked = held.kind === 'initial' || held.kind === 'other' ||
+        (held.kind === 'unknown' && pressure.parkedHere === true);
+      return false;
+    }
+    pressure.turnEnded = true;
+    pressure.turnNotEnded = undefined;
+    pressure.turnBlocked = undefined;
+    // No turn of this process waits for the episode any more (v1HeldTurnUnsent).
+    pressure.parkedHere = false;
+    console.warn(`[bundle-memory] v1 pressure stop (${stop}): the waiting turn was ended; its rows are kept`);
+    return true;
+  }
+
+  /**
+   * The input held after `through` (every active row after it), when it is
+   * by itself over the ordinary room (the usable budget beside the reply):
+   * no window that keeps it can fit. Null when it fits or cannot be read.
+   */
+  private v1HeldInputOverRoom(through: Sequence): { heldTokens: number; roomTokens: number } | null {
+    const ctx = this.lastStrategyCtx;
+    const room = this.resolveUsableBudget();
+    if (!ctx || room === null) return null;
+    try {
+      const store = ctx.messageStore;
+      const held = this.v1Rows(store.getAll().filter((m) => m.sequence >= this.state.anchor && m.sequence > through));
+      const heldTokens = held.reduce((sum, m) => sum + store.estimateTokens(m), 0);
+      return held.length > 0 && heldTokens > room ? { heldTokens, roomTokens: room } : null;
+    } catch {
+      return null;
+    }
+  }
+
+  /** Why a handled B cannot be moved past: the held input over the room, else no coherent cut. */
+  private v1NoMoveStop(through: Sequence): V1PressureStop {
+    return this.v1HeldInputOverRoom(through) ? 'held-input-exceeds-room' : 'no-coherent-cut';
+  }
+
+  private v1PressureWriteStop(): 'uncertain-write' | 'incomplete-write-plan' | undefined {
+    const hold = this.coordinator.getUnreconciledWrite();
+    if (!hold) return undefined;
+    return hold.cause === 'incomplete-plan' ? 'incomplete-write-plan' : 'uncertain-write';
+  }
+
+  /**
+   * The held input cannot be carried by any window (held-input-exceeds-room,
+   * held-input-exceeds-cap), so the turn would stay held for good. Instead
+   * the next window starts at the longest suffix of whole units that the
+   * ordinary admission takes (its 70% cap less what an assembled request
+   * holds beside the rows: system pack, tools, the note; at least the newest
+   * unit), and the older held input is moved past as a recorded gap: no
+   * Review reads it, no credit is given, nothing is deleted. No other limit
+   * is applied. Never while a write awaits reconciliation, never from under
+   * a waiting turn that already acted (AF's account, coordinator.heldTurn),
+   * and not at all where even the newest unit does not pass.
+   * `unsavedGap` is the failed Review of
+   * the stretch through B that the refused move had not recorded yet; it is
+   * recorded as its own gap. The move itself is the settled move of
+   * settleV1Pressure (one ordinary recompile; the same coherent-cut guard),
+   * so a tool exchange is never split and an incomplete or uncertain unit is
+   * never moved past. False when nothing can be skipped: the stop stands.
+   */
+  private v1SkipHeldInput(pressure: V1PressureEpisode, unsavedGap?: { reason: V1GapReason; cause: string }): boolean {
+    const ctx = this.lastStrategyCtx;
+    if (!ctx || !this.store || this.storageFault || this.detached || pressure.recompile) return false;
+    // A write awaiting reconciliation: nothing more is moved past until it is settled.
+    if (this.coordinator.hasUnreconciledWrite()) return false;
+    // The turn that waits would run in the moved window. A turn that already acted (a tool call and its result)
+    // would run again without its rows and could act twice, so the window moves only on AF's positive account
+    // that the waiting turn is an initial start that sent nothing (v1HeldTurnUnsent), checked again before the
+    // write.
+    if (!this.v1HeldTurnUnsent(pressure)) return false;
+    // No turn alive: a tool call with no stored result gets none any more, so it is a unit of its own that
+    // the skipped part can hold, recorded with it as unreviewed. Never marked answered, never asked again.
+    const closed = this.v1NoTurnAlive(pressure);
+    let rows: StoredMessage[];
+    let through: Sequence;
+    try {
+      const store = ctx.messageStore;
+      rows = this.v1Rows(store.getAll().filter((m) => m.sequence >= this.state.anchor));
+      // Whole units only: a tool exchange, and every row of one stored body (its shards), stay together.
+      const units: Array<{ endSeq: Sequence; tokens: number }> = [];
+      // Only a skipped row frees its serialized overhead. An older image
+      // or a large escaped payload can otherwise look like a permanent
+      // system prompt, leaving no room even for a short new message.
+      let extra = 0;
+      const price = (m: StoredMessage) => {
+        const added = this.v1RowExtra.get(m) ?? 0;
+        extra += added;
+        return store.estimateTokens(m) + added;
+      };
+      let lastEnd = -1;
+      for (const unit of buildAtomicUnits(rows, price, this.effectiveUncertainSequences(store, rows),
+        { closeUnanswered: closed })) {
+        const body = rows[unit.startIdx]!.bodyGroupId;
+        const whole = units.at(-1);
+        if (whole && body !== undefined && rows[lastEnd]!.bodyGroupId === body) {
+          whole.endSeq = unit.endSeq;
+          whole.tokens += unit.tokens;
+        } else {
+          units.push({ endSeq: unit.endSeq, tokens: unit.tokens });
+        }
+        lastEnd = unit.endIdx;
+      }
+      if (units.length < 2) return false;
+      // The longest suffix the ordinary admission takes: its cap less what an assembled request holds beside the
+      // window's rows. Before this process assembled one, only the system pack is known: the admission of the
+      // moved window then refuses a suffix that is too long, and the episode comes back here with that measure.
+      const beside = this.v1RequestBeside ??
+        this.nativeRequestEstimator({ system: this.coordinator.pack(), messages: [] });
+      const keep = v1OrdinaryAdmissionCap(pressure.limit) - Math.max(this.v1FixedTokens ?? 0, beside - extra);
+      let first = units.length - 1;
+      let kept = units[first]!.tokens;
+      // Not even the newest unit passes: nothing is recorded or moved.
+      if (kept > keep) return false;
+      while (first > 0 && kept + units[first - 1]!.tokens <= keep) kept += units[--first]!.tokens;
+      // Everything through B is handled already (credit, or the gap recorded below), and B may be where no
+      // window can start (it falls inside a unit): the kept suffix then begins at the first whole unit
+      // after B, never before it. At least the newest unit is kept.
+      const handledThrough = pressure.boundary;
+      if (handledThrough !== null) {
+        while (first < units.length && (first === 0 || units[first - 1]!.endSeq < handledThrough)) first++;
+      }
+      if (first === 0 || first >= units.length) return false;
+      through = units[first - 1]!.endSeq;
+    } catch {
+      return false;
+    }
+    const boundary = pressure.boundary;
+    if (boundary !== null && through < boundary) return false;
+    const priorBoundary = this.v1WindowBoundary;
+    const priorMove = this.v1MoveThrough;
+    const priorRelaxed = this.v1MoveRelaxed;
+    const priorBlocker = this.v1RollBlocker;
+    this.v1WindowBoundary = through;
+    this.v1MoveThrough = through;
+    if (closed) this.v1MoveRelaxed = through;
+    const restore = () => {
+      this.v1WindowBoundary = priorBoundary;
+      this.v1MoveThrough = priorMove;
+      this.v1MoveRelaxed = priorRelaxed;
+      this.v1RollBlocker = priorBlocker;
+    };
+    if (!this.v1WindowRollsOnNextSelect()) {
+      restore();
+      return false;
+    }
+    // What neither credit nor an earlier gap record covers yet (a gap through B the episode already saved is not recorded twice).
+    if (!this.v1HeldTurnUnsent(pressure)) {
+      restore();
+      return false;
+    }
+    const handled = (this.state.v1Gaps ?? []).reduce((max, gap) => Math.max(max, gap.throughSequence), this.state.reviewedThroughSequence);
+    const open = rows.filter((m) => m.sequence > handled && m.sequence <= through);
+    const at = new Date(this.now()).toISOString();
+    const records: V1UnreviewedGap[] = [];
+    const failed = unsavedGap && boundary !== null ? open.filter((m) => m.sequence <= boundary) : [];
+    if (unsavedGap && failed.length > 0) {
+      records.push({ fromSequence: failed[0]!.sequence, throughSequence: boundary!, reason: unsavedGap.reason,
+        cause: GAP_CAUSE_RE.test(unsavedGap.cause) ? unsavedGap.cause : 'unknown', at, attempts: pressure.attempts });
+    }
+    const skipped = open.slice(failed.length);
+    if (skipped.length === 0) {
+      restore();
+      return false;
+    }
+    records.push({ fromSequence: skipped[0]!.sequence, throughSequence: through, reason: 'review-not-started',
+      cause: V1_SKIPPED_INPUT_CAUSE, at, attempts: pressure.attempts });
+    const prev = this.state;
+    this.state = {
+      ...this.state,
+      v1Gaps: [...(this.state.v1Gaps ?? []), ...records],
+      ...this.v1TimelineOwing(records),
+      v1Pressure: {
+        boundary: through, attempts: pressure.attempts, actualTokens: pressure.actual, capTokens: pressure.cap,
+        limitTokens: pressure.limit, startedAt: pressure.startedAt, moveThrough: through,
+        ...(pressure.confirmedEffects ? { confirmedEffects: { ...pressure.confirmedEffects } } : {}),
+      },
+    };
+    try {
+      this.persistState();
+      this.store.sync();
+    } catch {
+      this.storageFault = true;
+      this.state = prev;
+      restore();
+      return false;
+    }
+    this.flushV1Timeline();
+    // Everything through `through` is handled now: credit, or a recorded gap.
+    pressure.boundary = through;
+    pressure.settled = 'gap';
+    pressure.recompile = true;
+    this.nativeDeclineRetryAt = null;
+    this.clearNativeAlert(`Held input through sequence ${through} is too large for any context window: recorded as an ` +
+      'unreviewed gap and kept in history; the window starts at the newest input that fits');
+    for (const record of records) {
+      this.announceV1Failed({ outcome: 'gap', cause: record.reason, detail: record.cause, attempts: record.attempts,
+        fromSequence: record.fromSequence, throughSequence: record.throughSequence });
+      console.warn(`[bundle-memory] v1 pressure gap recorded: sequences ${record.fromSequence}-${record.throughSequence} ` +
+        `${record.reason} (${record.cause}) after ${record.attempts} attempt(s); window moves without credit`);
+    }
+    return true;
+  }
+
+  /**
+   * v1AutoStart: a window that starts right after skipped held input
+   * (v1SkipHeldInput) opens with one fixed note, placed before its first row
+   * and so right after the unchanged system pack. It is not stored, names no
+   * source row and is the same on every select of that window (ordinary and
+   * Review alike), so the request prefix does not change inside the window.
+   * The history tool is named only when the recipe enables it. The note ends
+   * with the window: the next window start has another row before it.
+   */
+  private v1WithSkipNote(store: MessageStoreView, entries: ContextEntry[]): ContextEntry[] {
+    if (!this.v1Auto || entries.length === 0) return entries;
+    // v1CarryTurnsFraction: a failed Review's gap right before the window is noted the same way.
+    const failed = this.config.nativeReview.v1CarryTurnsFraction !== undefined;
+    const gaps = this.state.v1Gaps?.filter((gap) =>
+      (failed || gap.cause === V1_SKIPPED_INPUT_CAUSE) && gap.throughSequence < this.state.anchor);
+    if (!gaps || gaps.length === 0) return entries;
+    const rows = this.v1Rows(store.getAll());
+    const first = rows.findIndex((m) => m.sequence >= this.state.anchor);
+    if (first <= 0 || entries[0]!.sourceMessageId !== rows[first]!.id) return entries;
+    const before = rows[first - 1]!.sequence;
+    if (!gaps.some((gap) => gap.throughSequence === before)) return entries;
+    const text = this.v1SkipNoteText();
+    return [
+      { index: 0, participant: 'user', content: [{ type: 'text', text }] },
+      ...entries.map((entry) => ({ ...entry, index: entry.index + 1 })),
+    ];
+  }
+
+  private v1SkipNoteText(): string {
+    return V1_SKIP_NOTE + (this.coordinator.historySearchAvailable ? V1_SKIP_NOTE_HISTORY : '') + ']';
+  }
+
+  private v1HandoffNoteText(handoff: string, asOfBoundary = false): string {
+    return V1_HANDOFF_NOTE + (asOfBoundary ? V1_HANDOFF_NOTE_NEWER : '') +
+      (this.coordinator.historySearchAvailable ? V1_SKIP_NOTE_HISTORY : '') + ']\n\n' + handoff;
+  }
+
+  /** What one of these notes adds to an assembled request, by the estimator the ordinary admission uses. */
+  private v1NoteTokens(text: string): number {
+    return this.nativeRequestEstimator({ messages: [{ participant: 'user', content: [{ type: 'text', text }] }] });
+  }
+
+  /**
+   * nativeReview.v1Handoff: whether the window starting at `start` opens with
+   * the handoff of the owed move. Only the window that follows the credited
+   * stretch directly takes it (a start further on, past skipped input, has
+   * rows the handoff knows nothing of), never while a write awaits
+   * reconciliation, and only when the window's rows are still admitted with
+   * the note beside them: a handoff never takes the room of new input.
+   * Otherwise the handoff is dropped with the owed move.
+   */
+  private v1HandoffOpens(store: MessageStoreView, activeMessages: readonly StoredMessage[], start: Sequence): boolean {
+    const owed = this.state.v1WindowMove;
+    if (!this.config.nativeReview.v1Handoff || owed?.handoff === undefined) return false;
+    if (this.coordinator.hasUnreconciledWrite()) return false;
+    if (activeMessages.some((m) => m.sequence > owed.throughSequence && m.sequence < start)) return false;
+    try {
+      const limit = this.coordinator.getConfiguredContextLimitTokens();
+      if (limit === null) return true;
+      const kept = activeMessages.filter((m) => m.sequence >= start).reduce((sum, m) => sum + store.estimateTokens(m), 0);
+      const beside = this.v1RequestBeside ??
+        this.nativeRequestEstimator({ system: this.coordinator.pack(), messages: [] });
+      return beside + kept + this.v1NoteTokens(this.v1HandoffNoteText(owed.handoff, owed.asOfBoundary === true)) <= v1OrdinaryAdmissionCap(limit);
+    } catch {
+      return false;
+    }
+  }
+
+  /**
+   * nativeReview.v1Handoff: a handoff never holds a turn. The window shows
+   * one, holds nothing to review or move past, and its request was refused
+   * by the admission: the handoff is given up (in the stored state too) and
+   * the turn is assembled once more without it; the admission of that
+   * request decides as usual. The stored episode ends with the same write,
+   * so a restart finds a window without the note and no turn held for it.
+   */
+  private v1DropHandoffForHeldInput(pressure: V1PressureEpisode): boolean {
+    const handoff = this.state.v1Handoff;
+    if (!this.v1Auto || !this.config.nativeReview.v1Handoff || !handoff || handoff.anchor !== this.state.anchor ||
+        !this.store || this.storageFault || this.detached || pressure.recompile) return false;
+    const prev = this.state;
+    const { v1Handoff: _given, ...rest } = this.state;
+    this.state = { ...rest, v1Pressure: null };
+    try {
+      this.persistState();
+    } catch {
+      this.state = prev;
+      return false;
+    }
+    pressure.recompile = true;
+    this.nativeDeclineRetryAt = null;
+    return true;
+  }
+
+  /**
+   * nativeReview.v1Handoff: the window opens with the handoff of the Review
+   * that closed the window before it, as one note before the window's rows
+   * (and before a skip note). The same text for every request of the
+   * window; never stored as a row, so no Review credits it.
+   */
+  private v1WithHandoff(entries: ContextEntry[]): ContextEntry[] {
+    const handoff = this.state.v1Handoff;
+    if (!this.v1Auto || !this.config.nativeReview.v1Handoff || !handoff || handoff.anchor !== this.state.anchor ||
+        entries.length === 0) return entries;
+    const text = this.v1HandoffNoteText(handoff.text, handoff.asOfBoundary === true);
+    return [
+      { index: 0, participant: 'user', content: [{ type: 'text', text }] },
+      ...entries.map((entry) => ({ ...entry, index: entry.index + 1 })),
+    ];
+  }
+
+  /**
+   * nativeReview.v1CarryTurnsFraction: where the gap of a failed pressure
+   * Review ends when the last whole turns before the held input are kept:
+   * the row before the oldest kept turn. Null: nothing is kept and the gap
+   * ends at B, as without the option.
+   *
+   * A turn starts at an incoming unit that follows a final reply, and ends
+   * with the resident's next final reply (a row of its own without a tool
+   * call or result). A stored context injection (AF's own row: a continue
+   * or budget note) is neither: it starts no turn and ends none, and stays
+   * inside the turn it stands in. Turns are taken newest first, whole: up
+   * to five, the newest whenever the ordinary admission still takes it with
+   * the held input, the note that opens the moved window and what a request
+   * holds beside the rows, older ones only within the soft target. Nothing
+   * is kept when the unit that ends at B is not a final reply (no reply, or
+   * one followed by the resident's own tool call, or by injections alone:
+   * the turn before the held input is not known to be complete), when a
+   * unit of the newest turn is incomplete or uncertain, when no ordinary
+   * request of this process was measured, or when no row would be left to
+   * move past.
+   */
+  private v1CarryThrough(pressure: V1PressureEpisode, boundary: Sequence): Sequence | null {
+    const fraction = this.config.nativeReview.v1CarryTurnsFraction;
+    const ctx = this.lastStrategyCtx;
+    if (fraction === undefined || !ctx) return null;
+    try {
+      const store = ctx.messageStore;
+      const rows = this.v1Rows(store.getAll().filter((m) => m.sequence >= this.state.anchor));
+      const units = buildAtomicUnits(rows, (m) => store.estimateTokens(m), this.effectiveUncertainSequences(store, rows));
+      const own = this.coordinator.getAgentName();
+      const injected = (m: StoredMessage) =>
+        (m.metadata as Record<string, unknown> | undefined)?.contextInjection !== undefined;
+      const kind = (i: number): 'action' | 'reply' | 'input' | 'injection' => {
+        const unit = units[i]!;
+        const slice = rows.slice(unit.startIdx, unit.endIdx + 1);
+        if (slice.some((m) => getToolUseIds(m).length > 0 || getToolResultIds(m).length > 0)) return 'action';
+        // A stored context injection is not a reply, whoever it names (v1HeldBoundary), and not incoming
+        // input either: the resident's own next step may follow it.
+        if (slice.every(injected)) return 'injection';
+        return slice.some((m) => m.participant === own && !injected(m)) ? 'reply' : 'input';
+      };
+      /** The nearest unit from `i` in direction `step` that is not an injection; -1 when there is none. */
+      const beyond = (i: number, step: 1 | -1): number => {
+        for (let j = i + step; j >= 0 && j < units.length; j += step) if (kind(j) !== 'injection') return j;
+        return -1;
+      };
+      const last = units.findIndex((unit) => unit.endSeq === boundary);
+      if (last < 0 || kind(last) !== 'reply') return null;
+      // The reply must be final: what follows it is incoming input, never the resident's own next step.
+      // Injections alone after it do not tell which.
+      const after = beyond(last, 1);
+      if (after < 0 ? last + 1 < units.length : kind(after) !== 'input') return null;
+      // The admission of the moved window is checked here, before the gap is recorded: the request the
+      // episode was refused on gives what a request holds beside its rows, and the moved window opens with
+      // the note about the gap; the released start then adds AF's own note of the hold. Without that
+      // measure nothing is kept.
+      const beside = this.v1RequestBeside;
+      if (beside === null) return null;
+      const held = rows.filter((m) => m.sequence > boundary).reduce((sum, m) => sum + store.estimateTokens(m), 0);
+      const hard = v1OrdinaryAdmissionCap(pressure.limit) - beside - held - this.v1NoteTokens(this.v1SkipNoteText()) -
+        V1_CARRY_RELEASE_RESERVE_TOKENS;
+      const soft = Math.floor(pressure.limit * fraction);
+      let first: number | null = null;
+      let kept = 0;
+      let turn = 0;
+      let turns = 0;
+      for (let i = last; i > 0 && turns < V1_CARRY_MAX_TURNS; i--) {
+        const unit = units[i]!;
+        if (unit.hasIncompleteToolExchange || unit.hasUncertainEffect) break;
+        turn += unit.tokens;
+        const before = beyond(i, -1);
+        if (kind(i) !== 'input' || before < 0 || kind(before) !== 'reply') continue;
+        // A whole turn, units[i] through the reply that ends it.
+        if (kept + turn > hard || (turns > 0 && kept + turn > soft)) break;
+        kept += turn;
+        turn = 0;
+        turns++;
+        first = i;
+      }
+      return first === null ? null : units[first - 1]!.endSeq;
+    } catch {
+      return null;
+    }
+  }
+
+  /**
+   * The episode is done with Review: everything through B is handled, by
+   * Review credit or by a recorded gap. The gap is saved (durably, with the
+   * pending move) before the window may move; then one ordinary recompile is
+   * allowed, and its select starts the window right after B. Nothing is
+   * deleted, and the held input stays in the window. Where B is not a
+   * coherent cut now, nothing is recorded or moved and the turn stays held.
+   */
+  private settleV1Pressure(
+    pressure: V1PressureEpisode,
+    gap?: { reason: V1GapReason; cause: string },
+  ): void {
+    if (this.admissionPressure !== pressure || pressure.stop || pressure.recompile) return;
+    const boundary = pressure.boundary;
+    if (boundary === null) return this.stopV1Pressure(pressure, 'held-input-exceeds-cap');
+    const priorBoundary = this.v1WindowBoundary;
+    const priorMove = this.v1MoveThrough;
+    const open = (): StoredMessage | undefined => {
+      try {
+        return this.v1Rows(this.lastStrategyCtx?.messageStore.getAll() ?? []).find((m) =>
+          m.sequence >= this.state.anchor && m.sequence > this.state.reviewedThroughSequence);
+      } catch {
+        return undefined;
+      }
+    };
+    // v1CarryTurnsFraction: a failed Review keeps the last whole turns. The move boundary is chosen here,
+    // before the gap is recorded, so the gap covers only rows the window really moves past; it is taken
+    // only where it leaves a row to record and the window can start there. Otherwise B, as without it.
+    let through = boundary;
+    const carried = gap ? this.v1CarryThrough(pressure, boundary) : null;
+    if (carried !== null && carried < boundary && (open()?.sequence ?? Infinity) <= carried) {
+      this.v1WindowBoundary = carried;
+      this.v1MoveThrough = carried;
+      if (this.v1WindowRollsOnNextSelect()) through = carried;
+    }
+    this.v1WindowBoundary = through;
+    this.v1MoveThrough = through;
+    if (!this.v1MoveStarts(pressure)) {
+      this.v1WindowBoundary = priorBoundary;
+      this.v1MoveThrough = priorMove;
+      return this.stopV1Pressure(pressure, this.v1NoMoveStop(through), gap);
+    }
+    const ctx = this.lastStrategyCtx!;
+    const firstOpen = this.v1Rows(ctx.messageStore.getAll()).find((m) =>
+      m.sequence >= this.state.anchor && m.sequence > this.state.reviewedThroughSequence);
+    const record: V1UnreviewedGap | null = gap && firstOpen && firstOpen.sequence <= through ? {
+      fromSequence: firstOpen.sequence,
+      throughSequence: through,
+      reason: gap.reason,
+      cause: GAP_CAUSE_RE.test(gap.cause) ? gap.cause : 'unknown',
+      at: new Date(this.now()).toISOString(),
+      attempts: pressure.attempts,
+    } : null;
+    const prev = this.state;
+    this.state = {
+      ...this.state,
+      ...(record ? { v1Gaps: [...(this.state.v1Gaps ?? []), record], ...this.v1TimelineOwing([record]) } : {}),
+      v1Pressure: {
+        boundary: through, attempts: pressure.attempts, actualTokens: pressure.actual, capTokens: pressure.cap,
+        limitTokens: pressure.limit, startedAt: pressure.startedAt, moveThrough: through,
+        ...(pressure.confirmedEffects ? { confirmedEffects: { ...pressure.confirmedEffects } } : {}),
+      },
+    };
+    try {
+      this.persistState();
+      this.store!.sync();
+    } catch {
+      this.storageFault = true;
+      this.state = prev;
+      this.v1WindowBoundary = priorBoundary;
+      this.v1MoveThrough = priorMove;
+      return this.stopV1Pressure(pressure, 'recovery-fault');
+    }
+    this.flushV1Timeline();
+    // Everything through `through` is handled now; kept turns after it stay open for the next Review.
+    pressure.boundary = through;
+    pressure.settled = record ? 'gap' : 'credited';
+    pressure.recompile = true;
+    this.nativeDeclineRetryAt = null;
+    this.clearNativeAlert(record
+      ? `Memory Review gap recorded through sequence ${through}; the window moves past it without credit`
+      : `Memory Review covered the window through sequence ${through}; the window moves past it`);
+    if (record) {
+      this.announceV1Failed({ outcome: 'gap', cause: record.reason, detail: record.cause, attempts: record.attempts,
+        fromSequence: record.fromSequence, throughSequence: record.throughSequence });
+      console.warn(`[bundle-memory] v1 pressure gap recorded: sequences ${record.fromSequence}-${record.throughSequence} ` +
+        `${record.reason} (${record.cause}) after ${record.attempts} attempt(s); window moves without credit`);
+    } else {
+      const effects = pressure.confirmedEffects;
+      const confirmedWrites: ReviewConfirmedWrites | undefined = effects && effects.creditedPasses > 0
+        ? {
+            notesCreated: effects.notesCreated,
+            notesUpdated: effects.notesUpdated,
+            coreCreated: effects.coreCreated,
+            coreUpdated: effects.coreUpdated,
+          }
+        : undefined;
+      this.announceV1Finished({
+        throughSequence: through,
+        attempts: pressure.attempts,
+        reviewedThroughSequence: this.state.reviewedThroughSequence,
+        ...(confirmedWrites ? { confirmedWrites } : {}),
+      });
+    }
+  }
+
+  /**
+   * Whether the window may be moved for the turn that waits: AF records its
+   * hold as an initial ordinary start refused at the admission, and that
+   * hold still stands; or no turn waits and this process parked none (a
+   * stopped episode restored after a restart). Empty own rows alone are no
+   * such account: AF reports them for a continuation it could not read too.
+   */
+  private v1HeldTurnUnsent(pressure: V1PressureEpisode): boolean {
+    const held = this.coordinator.heldTurn();
+    if (held.kind === 'initial') return held.same();
+    return held.kind === 'none' && !pressure.parkedHere;
+  }
+
+  /**
+   * A stop was decided over the rows stored then. A row stored since (a
+   * new, short question after one input that was too large by itself, or
+   * after a turn that was ended at the stop) changes what can be moved past
+   * or skipped, so recovery looks again; it stops again, unreported, where
+   * nothing changed. A storage fault stands.
+   */
+  private v1LiftStop(ctx: StrategyContext, pressure: V1PressureEpisode): void {
+    if (pressure.stop === undefined || pressure.stop === 'recovery-fault') return;
+    if (pressure.stopTail === undefined || this.storageFault || this.detached) return;
+    // A turn was ended at this stop and another waits here now, or the turn that waits could not be
+    // ended yet: looked at again whatever was stored.
+    const waitsAgain = (pressure.turnEnded === true || pressure.turnNotEnded === true) && pressure.parkedHere === true;
+    if (!waitsAgain) {
+      try {
+        const tail = this.v1Rows(ctx.messageStore.getAll()).at(-1)?.sequence;
+        if (tail === undefined || tail <= pressure.stopTail) return;
+      } catch {
+        return;
+      }
+    }
+    pressure.stop = undefined;
+    pressure.stopTail = undefined;
+  }
+
+  /** Maintenance, never the ordinary inference error policy, owns this budget. */
+  private async recoverV1Pressure(ctx: StrategyContext, pressure: V1PressureEpisode): Promise<void> {
+    this.v1LiftStop(ctx, pressure);
+    if (pressure.stop || pressure.recompile || this.nativeAssessmentOwner ||
+        this.coordinator.isHostQuiesced() || this.coordinator.isTurnActiveOrParked()) return;
+    if (this.storageFault) return this.stopV1Pressure(pressure, 'recovery-fault');
+    if (pressure.settled) {
+      // Settled (credit or gap recorded), and its recompile was refused before the move.
+      if (this.v1MoveThrough === null) this.v1RollBlocker = 'no-settled-move';
+      if (this.v1MoveThrough !== null && this.v1MoveStarts(pressure)) {
+        pressure.recompile = true;
+        // A stop that was lifted (a later row, a turn ended at it) leaves no standing alert behind.
+        this.clearNativeAlert(`The context window can move past sequence ${this.v1MoveThrough} now; the next ordinary start runs in it`);
+        return;
+      }
+      return this.stopV1Pressure(pressure, pressure.boundary !== null ? this.v1NoMoveStop(pressure.boundary) : 'no-coherent-cut');
+    }
+    const boundary = pressure.boundary;
+    if (boundary === null || boundary < this.state.anchor) return this.stopV1Pressure(pressure, 'held-input-exceeds-cap');
+    // An uncertain or incomplete write is never retried without reconciliation.
+    const priorWriteStop = this.v1PressureWriteStop();
+    if (priorWriteStop) return this.settleV1Pressure(pressure, { reason: 'write-unconfirmed', cause: priorWriteStop });
+    // Historical credit already covers B: nothing to review, only the move.
+    if (this.state.reviewedThroughSequence >= boundary) return this.settleV1Pressure(pressure);
+    if (this.nativeDeclineRetryAt !== null && this.now() < this.nativeDeclineRetryAt) return;
+
+    const maxAttempts = this.v1PressureMaxAttempts;
+    if (pressure.attempts >= maxAttempts) {
+      return this.settleV1Pressure(pressure, pressure.lastFailure ?? { reason: 'review-not-started', cause: 'attempt-limit' });
+    }
+    // A previous attempt (even from before admission) may have used this
+    // same key. Allow another only from this bounded episode, never from
+    // a key change or a generic signal that a private call landed.
+    this.lastNativeAttemptedKey = null;
+    this.lastNativeAssessedKey = null;
+    pressure.attempts++;
+    this.saveV1Pressure();
+    this.lastNativeAssessment = null;
+    const roundsBefore = this.v1PressureRoundsSent;
+    const native: Awaited<ReturnType<BundleMemoryStrategy['startNativeReview']>> =
+      this.nativeGate(ctx).ok ? await this.startNativeReview(ctx, false, true) : { started: null };
+    if (native.busy) {
+      pressure.attempts--; // Another assessment owns the slot: not an attempt.
+      this.saveV1Pressure();
+      return;
+    }
+    const outcome = native.started ? await native.started : null;
+    if (this.admissionPressure !== pressure || this.detached || this.coordinator.isStopped()) return;
+    const writeStop = this.v1PressureWriteStop() ??
+      (outcome && !outcome.ok && outcome.writeOutcome
+        ? (outcome.writeOutcome === 'partial' ? 'incomplete-write-plan' : 'uncertain-write') : undefined);
+    if (writeStop) return this.settleV1Pressure(pressure, { reason: 'write-unconfirmed', cause: writeStop });
+    if (this.storageFault) return this.stopV1Pressure(pressure, 'recovery-fault');
+    const assessment = this.getLastNativeAssessment();
+    if (outcome?.ok) {
+      if (this.state.reviewedThroughSequence >= boundary) return this.settleV1Pressure(pressure);
+      // Credited only a leading part (the rest did not fit the Review ceiling).
+      // While attempts remain, the next attempt follows up the rest (its own
+      // bounded source after the new frontier, through B); no back-off, as
+      // this one made progress. Out of attempts: the rest is the gap.
+      pressure.lastFailure = { reason: 'review-not-started', cause: 'start-exceeds-ceiling' };
+      if (pressure.attempts >= maxAttempts) return this.settleV1Pressure(pressure, pressure.lastFailure);
+      console.warn(`[bundle-memory] v1 pressure attempt ${pressure.attempts}/${maxAttempts} credited a leading part ` +
+        `(reviewedThrough=${this.state.reviewedThroughSequence}, boundary=${boundary}); the rest is followed up`);
+      return;
+    }
+    const sent = this.v1PressureRoundsSent > roundsBefore;
+    // The most specific fixed code: the refusing revalidation's own code
+    // (e.g. revalidation-prefix-content-changed), then the pass's category.
+    const exposureStop = outcome && !outcome.ok ? outcome.nativeCreditWithheld?.exposure.stop?.code : undefined;
+    const cause = !outcome
+      ? assessment && !assessment.due ? assessment.reason : 'not-eligible'
+      : outcome.revalidationCode ? `revalidation-${outcome.revalidationCode}`
+        : outcome.withdrawn ? 'withdrawn'
+          : outcome.nativeBudgetStop ? 'round-exceeds-ceiling'
+            : outcome.nativeCreditWithheld ? `credit-unproven${exposureStop ? `-${exposureStop}` : ''}`
+              : outcome.nativeFailureCode ? withStageDetail(outcome.nativeFailureCode, outcome.nativeFailureDetail)
+                : 'pass-failed';
+    pressure.lastFailure = { reason: sent ? 'review-failed' : 'review-not-started', cause };
+    const failedRound = outcome && !outcome.ok && outcome.nativeFailureRound ? `, round=${outcome.nativeFailureRound}` : '';
+    const corrected = outcome && !outcome.ok && outcome.nativeCorrection && GAP_CAUSE_RE.test(outcome.nativeCorrection)
+      ? `, correction=${outcome.nativeCorrection}` : '';
+    console.warn(`[bundle-memory] v1 pressure attempt ${pressure.attempts}/${maxAttempts} ` +
+      `${sent ? 'failed after a model round' : 'sent no model round'}: ${cause} ` +
+      `(boundary=${boundary}, reviewedThrough=${this.state.reviewedThroughSequence}${failedRound}${corrected})`);
+    if (!sent && V1_PRESSURE_TERMINAL_NO_START.has(cause)) return this.settleV1Pressure(pressure, pressure.lastFailure);
+    if (pressure.attempts >= maxAttempts) return this.settleV1Pressure(pressure, pressure.lastFailure);
+    this.nativeDeclineRetryAt = this.now() + Math.min(
+      NATIVE_DECLINE_RETRY_MAX_MS, NATIVE_DECLINE_RETRY_BASE_MS * 2 ** (pressure.attempts - 1),
+    );
+  }
+
+  private nativeAlert(code: string, message: string, data: Record<string, unknown>): void {
+    if (this.nativeAlertCode === code) return;
+    this.nativeAlertCode = code;
+    this.coordinator.notice(NATIVE_REVIEW_BUDGET_ALERT_KIND, message, { code, ...data });
+  }
+
+  private clearNativeAlert(detail: string): void {
+    if (this.nativeAlertCode === null) return;
+    this.nativeAlertCode = null;
+    this.coordinator.notice(`${NATIVE_REVIEW_BUDGET_ALERT_KIND}-clear`, detail);
+  }
+
+  /**
+   * Open the resident's shared private main round (AF companion
+   * openPrivateMainRound: the ordinary request, assembled once) and
+   * measure it. Due once the request plus the suffix, lookup and output
+   * reserves and the start margin reach the Review ceiling, so the pass
+   * begins before the configured budget is reached; or, below that
+   * threshold, once the configured idle delay has passed.
+   *
+   * When the whole window cannot be the request (ordinary turns are blocked:
+   * over budget with no safe cut; or its first round would exceed the Review
+   * ceiling), the request is assembled over the leading complete unreviewed
+   * units that fit the ceiling instead, measured on the assembled request
+   * itself in at most NATIVE_SOURCE_MAX_OPENINGS local assemblies. A pass
+   * over such a source reviews and can be credited for those units only. If
+   * not even the first unit fits, the start is reported, not sent.
+   *
+   * Assessment only (observational): a due result's `pass` describes the
+   * pass that would run; it is not to be run. Passes start through the
+   * reserved assessment (startNativeReview), never through this result. A
+   * held v1 opening's hold is released before this returns, so AF fences
+   * that result's sends; an unheld opening (non-v1, or a bounded recovery
+   * view) has no hold, and nothing here disables its `sendRound`.
+   */
+  async assessNativeReview(ctx: StrategyContext, forced = false): Promise<
+    | { due: false }
+    | { due: true; backlogKey: string; pass: NativeReviewPassOptions; source?: NativeReviewSource }
+  > {
+    if (this.admissionPressure) return { due: false }; // The hold already owns assessment.
+    const owner = this.reserveNativeAssessment();
+    if (!owner) return { due: false };
+    try {
+      const assessed = await this.assessReservedNativeReview(ctx, forced);
+      // Assessment only: a pass this call does not run holds nothing.
+      if (assessed.due) assessed.pass.hold?.release();
+      return assessed;
+    } finally {
+      this.releaseNativeAssessment(owner);
+    }
+  }
+
+  /** Null when another assessment holds the slot. Taken synchronously, before any await. */
+  private reserveNativeAssessment(): object | null {
+    if (this.nativeAssessmentOwner !== null) return null;
+    const owner = {};
+    this.nativeAssessmentOwner = owner;
+    return owner;
+  }
+
+  /** Releases the slot only for its owner: an unwinding assessment never clears another's. */
+  private releaseNativeAssessment(owner: object): void {
+    if (this.nativeAssessmentOwner === owner) this.nativeAssessmentOwner = null;
+  }
+
+  /**
+   * Assess and, when due, begin the native pass as one reserved operation:
+   * the slot is held until the pass is in flight (activeReviewPromise), so no
+   * second assessment assembles a request in between. `started` is null when
+   * nothing was begun; `busy` when a competing assessment holds the slot.
+   */
+  private async startNativeReview(ctx: StrategyContext, forced: boolean, pressureRecovery = false,
+                                  forcedTrigger: 'manual' | 'context-full' = 'manual'): Promise<
+    { started: Promise<MemoryReviewOutcome | MemoryReviewFailure> | null; busy?: true }
+  > {
+    const owner = this.reserveNativeAssessment();
+    if (!owner) return { started: null, busy: true };
+    try {
+      const native = await this.assessReservedNativeReview(ctx, forced);
+      if (!native.due) return { started: null };
+      const reason = native.autoStart;
+      // One cache TTL start per confirmed ordinary turn: a pass that fails is
+      // not started again until another turn has ended naturally.
+      if ((reason === 'idle-cache-ttl' || reason === 'idle-window-fill') && this.v1LastOrdinaryCall) {
+        this.v1LastOrdinaryCall.ttlStartUsed = true;
+      }
+      // Why this pass starts, for the record of its writes: the recovery of a held turn and the context
+      // start are the full context; the two idle starts; an explicit request (the caller's word for it);
+      // anything else is not named.
+      const trigger: ReviewWriteTrigger = pressureRecovery || reason === 'context-limit' ? 'context-full'
+        : reason === 'idle-window-fill' ? 'early'
+        : reason === 'idle-cache-ttl' ? 'cache-ttl'
+        : forced ? forcedTrigger : 'unknown';
+      // v1IdleReview: the two idle starts, and no other, run with the recipe's guidance and limits for them.
+      const idleReview = trigger === 'early' || trigger === 'cache-ttl' ? this.config.nativeReview.v1IdleReview : undefined;
+      const pass: NativeReviewPassOptions = idleReview ? { ...native.pass, idleReview } : native.pass;
+      const started = this.executeReviewPass('native', ctx, native.backlogKey, pass, native.source,
+        reason ? () => this.announceAutoStart(reason) : undefined, pressureRecovery, trigger);
+      // Every automatically started pass that is credited (its credit
+      // committed) is announced as finished, as its start was. A pressure
+      // recovery pass is announced when its episode settles instead.
+      if (reason && !pressureRecovery) {
+        void started.then((outcome) => {
+          if (outcome.ok) {
+            this.announceV1Finished({
+              throughSequence: outcome.reviewedThroughSequence,
+              attempts: 1,
+              reviewedThroughSequence: this.state.reviewedThroughSequence,
+              ...(outcome.confirmedWrites ? { confirmedWrites: outcome.confirmedWrites } : {}),
+            }, reason);
+          }
+        }, () => {});
+      }
+      return { started };
+    } finally {
+      this.releaseNativeAssessment(owner);
+    }
+  }
+
+  private async assessReservedNativeReview(ctx: StrategyContext, forced: boolean): Promise<
+    | { due: false }
+    | {
+        due: true; backlogKey: string; pass: NativeReviewPassOptions; source?: NativeReviewSource;
+        /** v1AutoStart: the fixed reason to announce once the pass has actually begun. */
+        autoStart?: ReviewStartReason;
+      }
+  > {
+    const gate = this.nativeGate(ctx, false, forced);
+    if (!gate.ok || (!forced && !this.nativeAssessmentDue(gate.assessmentKey))) return { due: false };
+    const cfg = this.config.nativeReview;
+    // Normally a parked wake starts first. Under a standing admission
+    // refusal it cannot start, so this bounded episode owns reassessment.
+    if (cfg.v1Window === true && this.v1YieldToOrdinary && !forced && !this.admissionPressureStands()) return { due: false };
+    // Lose the slot on a decline, error, withdrawn opening or failed fit.
+    // Reserve before the first await, also excluding overlapping ticks.
+    if (cfg.pilotItinerary) this.pilotReviewSpent = true;
+    const record = (assessment: NativeReviewAssessment) => {
+      this.lastNativeAssessedKey = gate.assessmentKey;
+      this.lastNativeAssessment = assessment;
+      if (assessment.reason === 'shared-round-declined') {
+        this.nativeDeclineStreak++;
+        const delay = Math.min(
+          NATIVE_DECLINE_RETRY_MAX_MS,
+          NATIVE_DECLINE_RETRY_BASE_MS * 2 ** Math.min(this.nativeDeclineStreak - 1, 16),
+        );
+        this.nativeDeclineRetryAt = this.now() + delay;
+      } else {
+        this.nativeDeclineStreak = 0;
+        this.nativeDeclineRetryAt = null;
+      }
+    };
+
+    const configuredLimitTokens = this.coordinator.getConfiguredContextLimitTokens();
+    if (configuredLimitTokens === null) {
+      const refused = resolveNativeCeiling(cfg, null);
+      if (!refused.ok) return this.refuseNativeCeiling(gate.backlogKey, record, refused);
+    }
+    // The shared private main-round opener (AF companion seam). Without it,
+    // or when AF declines, the pass is not started: no preview stand-in.
+    const open = this.coordinator.privateMainRoundOpener;
+    if (!open) {
+      record({ due: false, reason: 'shared-round-unavailable' });
+      this.nativeAlert(
+        'shared-round-unavailable',
+        'Native Memory Review not started: this agent framework has no shared private main-round opener ' +
+          '(openPrivateMainRound); nothing sent, written or credited',
+        { reviewedThroughSequence: this.state.reviewedThroughSequence },
+      );
+      return { due: false };
+    }
+
+    // A blocked window has no ordinary request to assemble: start from the
+    // leading complete units the ceiling could hold with every reserve.
+    let view: NativeSourceView | null = null;
+    // v1AutoStart: Review is sent the whole window or nothing (wholeOnly).
+    // Never a part of it chosen to fit the ceiling: not the leading units
+    // that fit, and not the unreviewed rows with the reviewed ones left out.
+    const wholeOnly = this.v1Auto;
+    // A blocked window outside a pressure episode is left to the admission:
+    // the ordinary start it refuses opens the episode, whose Review takes
+    // the window through B whole.
+    if (gate.blocked && wholeOnly && this.v1CreditLimit() === undefined) return { due: false };
+    if (gate.blocked) {
+      const planned = resolveNativeCeiling(cfg, configuredLimitTokens);
+      if (!planned.ok) return this.refuseNativeCeiling(gate.backlogKey, record, planned);
+      view = this.planNativeSourceView(
+        ctx,
+        gate,
+        planned.ceilingTokens - cfg.suffixReserveTokens - cfg.lookupReserveTokens - (cfg.outputReserveTokens ?? 4096),
+      );
+      if (!view) return { due: false };
+    }
+    // v1AutoStart pressure: the assembled ordinary context from the anchor
+    // through boundary B only (the held input after B is neither sent nor
+    // reviewed), through the same opener and under the same v1 hold.
+    const pressureThrough = this.v1CreditLimit();
+    const pressureView = pressureThrough !== undefined;
+    if (pressureView) {
+      view = this.planV1PressureView(ctx, gate, pressureThrough);
+      if (!view) return { due: false };
+    }
+
+    // v1 window: pin the version of the span the ordinary request is about to
+    // offer (anchor through the frozen boundary) before the async opener
+    // runs. The opener's compile reads the store when it runs, so an in-place
+    // edit made meanwhile would be offered (or not) with no trace in an id,
+    // sequence or count; checked again when the opener returns, and the pass
+    // reviews and credits only this version (openedSpan). Only the whole
+    // ordinary request is a v1 window: a reduced view is the bounded
+    // recovery lane, below, which keeps its own proof.
+    const spanVersion = (): { throughSequence: Sequence; sourceDigest: string } => {
+      const rows = this.v1Rows(ctx.messageStore.getAll().filter((m) => m.sequence >= this.state.anchor));
+      const pinned = computeReviewPrefixDigest(
+        rows,
+        this.state.anchor,
+        this.state.reviewedThroughSequence,
+        (m) => ctx.messageStore.estimateTokens(m),
+        this.effectiveUncertainSequences(ctx.messageStore, rows),
+        pressureView && view ? view.endSequence : gate.maxSafeSequence,
+        true,
+      );
+      return { throughSequence: pinned.maxSafeSequence, sourceDigest: pinned.sourceDigest };
+    };
+    let openedSpan: { throughSequence: Sequence; sourceDigest: string } | null = null;
+
+    for (let openings = 1; ; openings++) {
+      let opening: Awaited<ReturnType<typeof open>>;
+      // What the opening's own compile read before thinking binding.
+      let compileReadOut: { read?: CompileRead } = {};
+      // A v1 window pass is the whole ordinary request, or (pressure) the
+      // ordinary context through B; never a bounded recovery view.
+      const v1Opening = cfg.v1Window === true && (!view || pressureView);
+      // v1EarlyStartFraction: an automatic whole-window pass outside a pressure
+      // episode takes no hold. An ordinary turn starts beside it, on the
+      // unchanged window, and the pass is withdrawn (startReviewPass). Under
+      // pressure a turn already waits for the pass, so it keeps the hold; a
+      // manual pass keeps it too.
+      const yields = v1Opening && !pressureView && !forced && this.v1Auto && cfg.v1EarlyStartFraction !== undefined;
+      // v1Snapshot: such a pass is not ended by ordinary turns beside it.
+      const snapshot = yields && cfg.v1Snapshot === true;
+      // Read just before AF takes the hold (synchronously, in the opener's
+      // first step): what a wake parked under it will have stored after.
+      let tailAtOpen: Sequence | undefined;
+      let selectsAtOpen = 0;
+      // Set once the baseline above was read and the opener was called: only
+      // then can AF have taken (and ended) a hold that parked a wake.
+      let attempted = false;
+      // The yield decision for an opening that hands no hold out (AF declined
+      // or threw, having ended any hold it took): made once, on return. A
+      // failure before the opener was called (the span or tail read) took no
+      // hold and parked nothing, so it decides nothing.
+      const openEnded = () => { if (v1Opening && !yields && attempted) this.v1HoldEnded(ctx, tailAtOpen, selectsAtOpen); };
+      try {
+        openedSpan = v1Opening ? spanVersion() : null;
+        if (wholeOnly && openedSpan) {
+          // Sent whole, credited whole: the pass runs through the window's
+          // last row (through B under pressure), and its credit can go only
+          // through the last unit that is complete, certain and can be
+          // projected. Where those differ (a row before the end that Review
+          // cannot project, an open exchange at the tail), sending the whole
+          // request would credit a part of it. Nothing is sent.
+          const passThrough = pressureView && view ? view.endSequence : gate.activeMessages.at(-1)!.sequence;
+          if (openedSpan.throughSequence !== passThrough) {
+            if (gate.assessmentKey !== this.lastNativeAssessedKey) {
+              console.warn(`[bundle-memory] native Review not started: the window can be credited through sequence ` +
+                `${openedSpan.throughSequence} only and the pass would run through ${passThrough}; ` +
+                'it is sent and credited whole or not at all');
+            }
+            record({ due: false, reason: 'not-eligible',
+              creditableThroughSequence: openedSpan.throughSequence, passThroughSequence: passThrough });
+            return { due: false };
+          }
+        }
+        if (v1Opening) {
+          tailAtOpen = ctx.messageStore.getAll().at(-1)?.sequence;
+          selectsAtOpen = this.committingSelects;
+        }
+        attempted = true;
+        // v1: AF holds the resident's ordinary starts from this opening (its
+        // wakes wait, stored, before primary admission) until the pass
+        // settles. Any other opening asks for nothing, as before.
+        compileReadOut = {};
+        opening = await this.openNativeRound(open, view,
+          v1Opening && !yields ? { holdOrdinaryStarts: { timeoutMs: cfg.v1HoldTimeoutMs ?? DEFAULT_V1_HOLD_TIMEOUT_MS } }
+            // v1SnapshotBeside: a pass without the hold only (`snapshot` is one), so never both options.
+            : snapshot && cfg.v1SnapshotBeside === true ? { besideOrdinaryTurn: true } : undefined,
+          compileReadOut);
+      } catch (err) {
+        openEnded();
+        record({ due: false, reason: 'assembly-failed' });
+        this.lastNativeAttemptedKey = gate.backlogKey;
+        this.nativeAlert('assembly-failed', `Native Memory Review not started: the ordinary request could not be assembled (${String(err).slice(0, 300)})`, {
+          reviewedThroughSequence: this.state.reviewedThroughSequence,
+        });
+        return { due: false };
+      }
+      if (!opening.ok) {
+        openEnded();
+        record({ due: false, reason: 'shared-round-declined' });
+        this.nativeAlert(
+          'shared-round-declined',
+          `Native Memory Review not started: the shared main round declined (${opening.declined.slice(0, 200)}); nothing sent, written or credited`,
+          { reviewedThroughSequence: this.state.reviewedThroughSequence },
+        );
+        return { due: false };
+      }
+      // From here every exit but the hand-out below releases this opening's
+      // hold (an unused, refused or replaced opening holds nothing).
+      const held = opening.hold;
+      // v1SnapshotBeside: only a framework that says so (`beside`) admits this pass's rounds beside a turn.
+      // One that does not is told nothing new by the option, and the pass waits for the turn's end, as
+      // with v1Snapshot alone.
+      const besideRounds = snapshot && cfg.v1SnapshotBeside === true && opening.beside === true;
+      if (snapshot && cfg.v1SnapshotBeside === true && !besideRounds && !this.v1BesideUnsupportedSaid) {
+        this.v1BesideUnsupportedSaid = true;
+        console.warn('[bundle-memory] v1SnapshotBeside: the agent framework does not admit a round beside a turn; ' +
+          "the pass waits for the turn's end");
+      }
+      const besideWait: V1BesideWait = { waitedMs: 0, reason: null };
+      // Decided when the hold ends, on any path (this opening's unused
+      // release, the pass's settle, its timeout, a stop): AF aborts the
+      // signal synchronously as it ends the hold, before the scheduler can
+      // start a parked wake, so the wake's own select comes after it.
+      if (v1Opening && held) {
+        const ended = () => this.v1HoldEnded(ctx, tailAtOpen, selectsAtOpen);
+        if (held.signal.aborted) ended();
+        else held.signal.addEventListener('abort', ended, { once: true });
+      }
+      let handedOut = false;
+      try {
+        if (v1Opening && !held && !yields) {
+          record({ due: false, reason: 'shared-round-declined' });
+          this.nativeAlert(
+            'shared-round-declined',
+            'Native Memory Review not started: the v1 window needs the agent framework to hold ordinary starts for the ' +
+              'pass (openPrivateMainRound holdOrdinaryStarts), and this one did not; nothing sent, written or credited',
+            { reviewedThroughSequence: this.state.reviewedThroughSequence },
+          );
+          return { due: false };
+        }
+        if (!isPrivateAttemptViewSupported(opening.transport)) {
+          record({ due: false, reason: 'private-view-unsupported' });
+          this.nativeAlert(
+            'private-view-unsupported',
+            'Native Memory Review not started: the resident Membrane is not a Host view that keeps private attempts ' +
+              'out of its provider log and proves a finished response; nothing sent, written or credited',
+            { reviewedThroughSequence: this.state.reviewedThroughSequence },
+          );
+          return { due: false };
+        }
+        // The resident may have woken while the request was assembled.
+        // Under pressure, input stored after B (the held wake, late ingress)
+        // changes the key but not the span through B, which is checked below.
+        const after = this.nativeGate(ctx, cfg.pilotItinerary, forced);
+        if (!after.ok || (!pressureView && after.assessmentKey !== gate.assessmentKey)) return { due: false };
+        // v1 window: the span must still be the pinned version (not recorded:
+        // the edited version is assessed afresh on a later tick).
+        if (openedSpan) {
+          let now: { throughSequence: Sequence; sourceDigest: string } | null;
+          try {
+            now = spanVersion();
+          } catch {
+            now = null;
+          }
+          if (!now || now.throughSequence !== openedSpan.throughSequence || now.sourceDigest !== openedSpan.sourceDigest) {
+            return { due: false };
+          }
+        }
+        // Over a blocked window ordinary turns cannot run, and rows stored
+        // after the source are not part of this request: the fence covers the
+        // source rows only. Otherwise it covers the whole stored history.
+        const source: NativeReviewSource | undefined = view
+          ? { startSequence: view.startSequence, endSequence: view.endSequence, blocked: gate.blocked }
+          : undefined;
+        let branchId: string | undefined;
+        let fence: string;
+        let fenceThrough: Sequence | undefined;
+        try {
+          branchId = this.store!.currentBranch().id;
+          // v1 window: the fence covers the frozen boundary only; rows stored
+          // after it (input admitted while ordinary turns are paused) are
+          // retained for the next window and never credited by this pass.
+          // A yielding pass (no hold) is fenced by the whole stored history,
+          // as any unheld pass: an ordinary turn that stored anything ends it.
+          // v1Snapshot: a yielding pass is fenced by its frozen boundary too:
+          // what ordinary turns store beside it lies after the boundary.
+          fenceThrough = source && (source.blocked || pressureView) ? source.endSequence
+            : v1Opening && (!yields || snapshot) ? gate.maxSafeSequence : undefined;
+          fence = this.nativeFence(ctx, fenceThrough);
+        } catch {
+          return { due: false };
+        }
+
+        // Sent as assembled: nothing removed (a trailing [Continue] may be AF's
+        // request-only cue or a stored literal; its text cannot tell them apart,
+        // only the compile's provenance can, see proveNativeExposure).
+        const prefix = opening.base;
+        // The content the proof binds to, before any round is sent.
+        const openedFingerprint = nativeOpeningFingerprint(prefix.messages, opening.compiled);
+        // Review ceiling: the configured limit, or the recipe's explicit
+        // Review-only maximum (a local operator bound; no route evidence).
+        const ceiling = resolveNativeCeiling(cfg, configuredLimitTokens);
+        if (!ceiling.ok) return this.refuseNativeCeiling(gate.backlogKey, record, ceiling);
+        const prefixTokens = this.nativeRequestEstimator(prefix);
+        // Reserve at least the response allowance the request actually carries
+        // (sent unchanged); a configured reserve can only add headroom. This is
+        // planning headroom, not a guaranteed cap (see native-review.ts).
+        const requestAllowance = prefix.config?.maxTokens;
+        const responseAllowanceTokens =
+          typeof requestAllowance === 'number' && Number.isSafeInteger(requestAllowance) && requestAllowance > 0
+            ? requestAllowance
+            : undefined;
+        const outputReserveTokens = effectiveNativeOutputReserveTokens(cfg.outputReserveTokens, responseAllowanceTokens);
+        const figures = {
+          prefixTokens,
+          ...(responseAllowanceTokens !== undefined ? { responseAllowanceTokens } : {}),
+          suffixReserveTokens: cfg.suffixReserveTokens,
+          lookupReserveTokens: cfg.lookupReserveTokens,
+          outputReserveTokens,
+          startHeadroomTokens: cfg.startHeadroomTokens,
+          ceilingTokens: ceiling.ceilingTokens,
+          configuredLimitTokens: ceiling.configuredLimitTokens,
+          ...(view
+            ? { sourceUnits: view.count, sourceFromSequence: view.startSequence, sourceThroughSequence: view.endSequence }
+            : {}),
+          ...(gate.blocked ? { blocked: true } : {}),
+          ...(openings > 1 ? { openings } : {}),
+        };
+        // What the first round needs (it is refused above the ceiling), and
+        // that plus room for the lookup rounds.
+        const startTokens = prefixTokens + cfg.suffixReserveTokens + outputReserveTokens;
+        const fullTokens = startTokens + cfg.lookupReserveTokens;
+        const refuseStart = (): { due: false } => {
+          record({ due: false, reason: 'start-exceeds-ceiling', ...figures });
+          this.lastNativeAttemptedKey = gate.backlogKey;
+          this.nativeAlert(
+            'start-exceeds-ceiling',
+            `Native Memory Review not started: assembled ${view
+              ? pressureView
+                ? `ordinary context through the boundary (sequence ${view.startSequence} through ${view.endSequence}, sent whole or not at all)`
+                : `request over the first ${view.count} complete unreviewed unit(s) (sequence ${view.startSequence} through ${view.endSequence})`
+              : wholeOnly ? 'ordinary request (sent whole or not at all)' : 'ordinary request'} ~${prefixTokens} tokens + suffix reserve ` +
+              `${cfg.suffixReserveTokens} + output reserve ${outputReserveTokens} exceeds the Review ceiling ` +
+              `${ceiling.ceilingTokens}; nothing sent, written or credited; raw history and reviewed frontier ` +
+              `${this.state.reviewedThroughSequence} preserved (${gate.blocked
+                ? 'ordinary turns stay paused: no safe cut and no smaller complete unit to review'
+                : 'overflow handling unchanged'})`,
+            { ...figures, reviewedThroughSequence: this.state.reviewedThroughSequence },
+          );
+          return { due: false };
+        };
+        let trigger: NonNullable<NativeReviewAssessment['trigger']> = forced ? 'manual' : 'pressure';
+        let autoStart: ReviewStartReason | undefined;
+        if (!view) {
+          // v1AutoStart (a whole v1 window only): the agreed split. The
+          // assembled ordinary request alone (system, tools, messages; no
+          // margin, suffix or output reserve) against 70% of the configured
+          // ordinary limit; a Review-only ceiling, tighter or larger, does not
+          // move it (Review fit is checked below, as before). The legacy
+          // reserve and idle-only starts do not apply; the idle + cache TTL
+          // start begins only on the operator's estimate (v1TtlStart).
+          const auto = v1Opening && cfg.v1AutoStart === true;
+          if (auto) {
+            const contextStartTokens = Math.ceil(ceiling.configuredLimitTokens * V1_CONTEXT_START_FRACTION);
+            Object.assign(figures, { contextStartTokens });
+            // Measured as admission measures: the last ordinary provider
+            // reading of this window plus later rows, else this estimate.
+            const measured = this.v1Measured(prefixTokens);
+            if (measured.basis === 'provider') Object.assign(figures, { measuredTokens: measured.tokens });
+            // An ordinary start the admission refused over floor(70%) is the
+            // approaching context limit itself, whatever this assembly measures.
+            if (!cfg.pilotItinerary && !forced && measured.tokens < contextStartTokens && !this.admissionPressureStands()) {
+              // Below the context start: the early start (v1EarlyStartFraction),
+              // else the other reason, idle + approaching cache TTL, on the
+              // operator's estimate only.
+              if (this.v1EarlyStartDue(prefixTokens)) {
+                trigger = 'idle';
+                autoStart = 'idle-window-fill';
+              } else {
+                const ttlStart = this.v1TtlStart();
+                if (ttlStart !== 'cache-ttl-due') {
+                  record({ due: false, reason: 'below-start-threshold', ...figures, idleStart: ttlStart });
+                  return { due: false };
+                }
+                trigger = 'idle';
+                autoStart = 'idle-cache-ttl';
+              }
+            } else if (!forced) autoStart = 'context-limit';
+          } else {
+            // Start timing is always measured against the configured limit (or a
+            // tighter Review ceiling): a larger Review-only maximum only gives the
+            // pass's later rounds more room, never a reason to begin later.
+            const startLimit = Math.min(ceiling.ceilingTokens, ceiling.configuredLimitTokens);
+            if (!cfg.pilotItinerary && !forced && fullTokens + cfg.startHeadroomTokens < startLimit) {
+              if (!this.nativeIdleElapsed()) {
+                record({ due: false, reason: 'below-start-threshold', ...figures });
+                return { due: false };
+              }
+              trigger = 'idle';
+            }
+          }
+          if (startTokens > ceiling.ceilingTokens) {
+            // The whole window no longer fits a first round: review the leading
+            // complete units that do, rather than nothing.
+            const smaller = wholeOnly || cfg.pilotItinerary || openings >= NATIVE_SOURCE_MAX_OPENINGS
+              ? null
+              : this.planNativeSourceView(ctx, gate, gate.totalTokens - (fullTokens - ceiling.ceilingTokens));
+            if (!smaller || smaller.whole) return refuseStart();
+            view = smaller;
+            continue;
+          }
+        } else {
+          if (!forced) trigger = pressureView ? 'pressure' : 'recovery';
+          if (pressureView) {
+            Object.assign(figures, { contextStartTokens: Math.ceil(ceiling.configuredLimitTokens * V1_CONTEXT_START_FRACTION) });
+            if (!forced) autoStart = 'context-limit';
+            // The window through B as the last ordinary request held it
+            // (its reviewed leading units stay as context), or nothing: a
+            // first round over the ceiling is refused, never cut down to
+            // fit. Later rounds are measured one by one against the same
+            // ceiling (round-exceeds-ceiling), as in any pass.
+            if (startTokens > ceiling.ceilingTokens) return refuseStart();
+          } else {
+            const last = view.count <= 1 || openings >= NATIVE_SOURCE_MAX_OPENINGS;
+            if (fullTokens > ceiling.ceilingTokens && !(last && startTokens <= ceiling.ceilingTokens)) {
+              if (last) return refuseStart();
+              // Drop trailing units worth at least the measured excess (one or more).
+              const target = view.tokens - (fullTokens - ceiling.ceilingTokens);
+              let count = 0;
+              let tokens = 0;
+              for (const unit of view.units.slice(0, view.count - 1)) {
+                if (count >= 1 && tokens + unit.tokens > target) break;
+                tokens += unit.tokens;
+                count++;
+              }
+              view = this.nativeSourceViewOf(gate.activeMessages, view.units, count);
+              continue;
+            }
+          }
+        }
+        const pilotSend = this.pilotReviewSend;
+        record({ due: true, reason: 'due', trigger, ...figures });
+        handedOut = true;
+        return {
+          due: true,
+          backlogKey: gate.backlogKey,
+          ...(source ? { source } : {}),
+          ...(autoStart ? { autoStart } : {}),
+          pass: {
+            prefix,
+            sendRound: cfg.pilotItinerary && pilotSend
+              ? (messages, consume) => pilotSend(() => opening.send(messages, consume))
+              : pressureView
+                // Counted: a model round was handed to transport (not "no model start").
+                ? (messages, consume) => { this.v1PressureRoundsSent++; return opening.send(messages, consume); }
+                : opening.send,
+            ...(cfg.pilotItinerary ? { pilotItinerary: true } : {}),
+            ceiling,
+            outputReserveTokens,
+            estimateRequestTokens: this.nativeRequestEstimator,
+            ...(opening.compiled ? { compiled: opening.compiled } : {}),
+            branch: { name: this.branch!, ...(typeof branchId === 'string' ? { id: branchId } : {}) },
+            fence,
+            ...(fenceThrough !== undefined ? { fenceThrough } : {}),
+            ...(snapshot
+              ? {
+                  snapshot: true as const,
+                  ...(besideRounds
+                    ? { deferredRound: (reason: PrivateRoundDeferral) => this.v1BesideDeferred(besideWait, reason) }
+                    : { beforeRound: () => this.v1SnapshotQuiet() }),
+                }
+              : {}),
+            ...(openedFingerprint !== undefined ? { openedFingerprint } : {}),
+            ...(cfg.signedThinkingWitness ? { signedThinkingWitness: true } : {}),
+            ...(cfg.v1Handoff && v1Opening
+              ? {
+                  handoff: true,
+                  ...(cfg.v1HandoffWake === 'hint' ? { needWake: true } : {}),
+                  ...(cfg.v1Timeline && !this.v1TimelineOff
+                    ? {
+                        handoffRecord: true,
+                        ...(cfg.v1TimelineHandoffInstructions !== undefined
+                          ? { handoffInstructions: cfg.v1TimelineHandoffInstructions }
+                          : {}),
+                      }
+                    : {}),
+                }
+              : {}),
+            // A reduced view (blocked window, or a first round over the
+            // ceiling) is not the ordinary request: it runs as the bounded
+            // recovery lane with the prototype proof, never as a v1 window
+            // pass (no pause, offered-boundary credit or next window). A
+            // pressure view is the ordinary context through B: a v1 pass.
+            ...(v1Opening && openedSpan ? { offeredBoundary: true as const, openedSpan } : {}),
+            ...(v1Opening && compileReadOut.read ? { compileRead: compileReadOut.read } : {}),
+            ...(held ? { hold: held } : {}),
+          },
+        };
+      } finally {
+        if (!handedOut) held?.release();
+      }
+    }
+  }
+
+  /**
+   * One local assembly of the native request, as its own operation
+   * (coordinator.withReviewAssembly): the pack gathered inside it is the
+   * active generation's and leaves an ordinary turn's gather alone; over a
+   * bounded source, the dry-run select made inside it is served that source
+   * (select). Nothing outside this call chain sees either: a preview, wake or
+   * ordinary compile running meanwhile selects and gathers as it always does,
+   * and a committing select is never served the source.
+   *
+   * An assembly over a bounded source that returned a request without its
+   * select having been served the source is refused: that request is not
+   * the one this assessment sized.
+   */
+  private async openNativeRound(
+    open: NonNullable<BundleMemoryCoordinator['privateMainRoundOpener']>,
+    view: Pick<NativeSourceView, 'startSequence' | 'endSequence'> | null,
+    options?: PrivateMainRoundOpenOptions,
+    readOut?: { read?: CompileRead },
+  ): ReturnType<NonNullable<BundleMemoryCoordinator['privateMainRoundOpener']>> {
+    const source = view ? { startSequence: view.startSequence, endSequence: view.endSequence } : null;
+    return this.coordinator.withReviewAssembly(source, async (scope) => {
+      const opening = await (options ? open(options) : open());
+      if (source && opening.ok && scope.selects === 0) {
+        opening.hold?.release();
+        throw new Error('the bounded Review source was not served to this assembly');
+      }
+      // The opening's compile is the assembly's one dry-run select; with
+      // none or several, no read is attributed to it.
+      if (readOut && opening.ok && scope.reads.length === 1) readOut.read = scope.reads[0];
+      return opening;
+    });
+  }
+
+  /**
+   * The stored history a native pass's base was assembled against: its row
+   * count and last row. Ordinary work that stores anything (a message, a
+   * reply, a tool exchange) changes it, so a pass whose base may be stale is
+   * withdrawn rather than credited. With `throughSequence` (a pass over a
+   * blocked window, where no ordinary turn can run), the rows through the
+   * end of its source only.
+   */
+  private nativeFence(ctx: StrategyContext, throughSequence?: Sequence): string {
+    const stored = ctx.messageStore.getAll();
+    const all = throughSequence === undefined ? stored : stored.filter((m) => m.sequence <= throughSequence);
+    const last = all.at(-1);
+    return `${this.store!.currentBranch().name}:${all.length}:${last?.id ?? ''}:${last?.sequence ?? ''}`;
+  }
+
+  /**
+   * v1AutoStart: one ops notice per pass that actually began, with its fixed
+   * reason (src/web/review-start-notice.ts). Best effort: not awaited, and
+   * no delivery fault reaches the pass or its result.
+   */
+  private announceAutoStart(reason: ReviewStartReason): void {
+    try {
+      this.coordinator.notice(REVIEW_STARTED_KIND, reviewStartText({ reason }), { reason });
+    } catch {
+      // Best effort.
+    }
+  }
+
+  /**
+   * v1AutoStart: a pressure episode settled by Review credit through B, or an
+   * automatically started pass credited. Best effort, fixed text and integers only.
+   */
+  private announceV1Finished(
+    figures: {
+      throughSequence: number;
+      attempts: number;
+      reviewedThroughSequence: number;
+      confirmedWrites?: ReviewConfirmedWrites;
+    },
+    reason: ReviewStartReason = 'context-limit',
+  ): void {
+    try {
+      const { confirmedWrites, ...counts } = figures;
+      const data = {
+        reason,
+        ...counts,
+        ...(confirmedWrites ? { ...confirmedWrites } : {}),
+      };
+      this.coordinator.notice(
+        REVIEW_FINISHED_KIND,
+        reviewFinishedText({ reason, ...counts, ...(confirmedWrites ? { confirmedWrites } : {}) }),
+        data,
+      );
+    } catch {
+      // Best effort.
+    }
+  }
+
+  /**
+   * v1AutoStart pressure episode ended without credit: a recorded gap and a
+   * move (`gap`), a turn still held for a stated reason (`held`), a
+   * waiting turn that was ended for that reason (`ended`), or a waiting turn
+   * whose ending the Host could not confirm (`blocked`).
+   */
+  private announceV1Failed(figures: {
+    outcome: 'gap' | 'held' | 'ended' | 'blocked' | 'stalled'; cause: ReviewFailedCause | ReviewStallCause; detail?: string;
+    attempts: number; fromSequence?: number; throughSequence?: number; actualTokens?: number; capTokens?: number;
+    heldInputTokens?: number; ordinaryRoomTokens?: number; waitedMinutes?: number; fixedTokens?: number;
+  }): void {
+    try {
+      const data = { reason: 'context-limit' as const, ...figures };
+      this.coordinator.notice(REVIEW_FAILED_KIND, reviewFailedText(data), data);
+    } catch {
+      // Best effort.
+    }
+  }
+
+  private refuseNativeCeiling(
+    backlogKey: string,
+    record: (assessment: NativeReviewAssessment) => void,
+    ceiling: Extract<ReturnType<typeof resolveNativeCeiling>, { ok: false }>,
+  ): { due: false } {
+    record({ due: false, reason: ceiling.code });
+    this.lastNativeAttemptedKey = backlogKey;
+    this.nativeAlert(ceiling.code, `Native Memory Review not started: ${ceiling.reason}; nothing sent, written or credited`, {
+      configuredLimitTokens: ceiling.configuredLimitTokens,
+      reviewedThroughSequence: this.state.reviewedThroughSequence,
+    });
+    return { due: false };
+  }
+
+  /**
+   * No wait is silent. An episode with no stop that stands unchanged for V1_PRESSURE_STALL_MS while a turn
+   * waits is reported once: the notice `bundle-native-review-failed` with the outcome `stalled` and a fixed
+   * label of what keeps recovery from moving at this look, one log line, and the status text. A stop reports
+   * itself (ended, blocked or held), so this is for the waits nothing else reports: recovery that cannot run
+   * (AF reports a turn alive, the host is quiesced, another assessment owns the slot), a Review that does
+   * not end, a settled move that no start takes, and any wait this code does not know.
+   *
+   * It only says so. No turn is ended, nothing is retried and nothing restarts: where the Host has no
+   * account that lets it act, an operator decides. "Unchanged" is asked of values that only move forward
+   * (attempts, the settlement, the window's start, the reviewed frontier, the boundary), so a loop that
+   * flips a flag and comes back is a stall too. The time counts only while the process keeps looking: after
+   * a pause between two looks longer than V1_PRESSURE_STALL_LOOK_MS the count starts again. Called from
+   * checkReadiness and from tick, which AF asks whether or not recovery can run. Never throws.
+   */
+  private v1StallCheck(): void {
+    const pressure = this.admissionPressure;
+    if (!pressure || this.detached) return;
+    try {
+      if (this.coordinator.isStopped()) return;
+      const now = this.now();
+      const key = [pressure.attempts, pressure.settled ?? '', pressure.stop ?? '', pressure.boundary ?? '',
+        this.state.anchor, this.state.reviewedThroughSequence].join('|');
+      const paused = pressure.quietLookAt !== undefined && now - pressure.quietLookAt > V1_PRESSURE_STALL_LOOK_MS;
+      pressure.quietLookAt = now;
+      if (pressure.quietKey !== key || pressure.quietSince === undefined || paused) {
+        pressure.quietKey = key;
+        pressure.quietSince = now;
+        pressure.stall = undefined;
+        return;
+      }
+      if (pressure.stall || pressure.stop || now - pressure.quietSince < V1_PRESSURE_STALL_MS) return;
+      const held = this.coordinator.heldTurn();
+      const alive = this.coordinator.isTurnActiveOrParked();
+      // Only where a turn waits: an episode read back after a restart has none until a message comes.
+      if (!alive && held.kind !== 'initial' && held.kind !== 'other' &&
+          !(held.kind === 'unknown' && pressure.parkedHere === true)) return;
+      const cause: V1StallCause = this.activeReviewPromise ? 'review-in-flight'
+        : pressure.recompile ? 'move-not-taken'
+        : this.nativeAssessmentOwner ? 'assessment-busy'
+        : this.coordinator.isHostQuiesced() ? 'host-quiesced'
+        : alive ? 'turn-alive'
+        : this.nativeDeclineRetryAt !== null && now < this.nativeDeclineRetryAt ? 'retry-wait'
+        : 'no-progress';
+      pressure.stall = cause;
+      const waitedMinutes = Math.floor((now - pressure.quietSince) / 60_000);
+      console.warn(`[bundle-memory] v1 pressure stalled (${cause}): a turn waits, nothing changed for ${waitedMinutes} min, ` +
+        `boundary ${pressure.boundary ?? 'none'}, attempts ${pressure.attempts}; nothing is ended, retried or restarted`);
+      this.announceV1Failed({ outcome: 'stalled', cause, attempts: pressure.attempts, waitedMinutes,
+        actualTokens: pressure.actual, capTokens: pressure.cap });
+    } catch {
+      // A readiness check never fails because of its report.
+    }
+  }
+
+  checkReadiness(): ReadinessState {
+    this.v1StallCheck();
+    if (this.activeReviewPromise) {
+      return {
+        ready: false,
+        pendingWork: this.activeReviewPromise.then(() => undefined),
+        description: 'Memory Review in progress',
+      };
+    }
+    const pressure = this.admissionPressure;
+    if (pressure) {
+      // Settled: one recompile, whose select moves the window (anchor only
+      // while a write awaits reconciliation) and whose admission decides.
+      if (pressure.recompile) return { ready: true };
+      // The episode's own account, no call into AF: a turn ended at the stop with none parked since.
+      const ended = pressure.stop !== undefined && pressure.turnEnded === true && pressure.parkedHere !== true;
+      const blocked = pressure.stop !== undefined && pressure.turnBlocked === true;
+      return {
+        ready: false,
+        description: `Ordinary turn ${ended ? 'ended' : blocked ? 'blocked' : pressure.stall ? 'stalled' : 'held'}: ` +
+          `v1 pressure recovery ${pressure.stop ?? 'pending'}` +
+          `${pressure.stop && pressure.blocker ? `/${pressure.blocker}` : !pressure.stop && pressure.stall ? `/${pressure.stall}` : ''} ` +
+          `(${pressure.attempts}/${this.v1PressureMaxAttempts} attempts)`,
+      };
+    }
+    if (this.config.nativeReview.enabled && this.lastStrategyCtx) {
+      const pending = this.nativeAssessmentPending(this.lastStrategyCtx);
+      if (pending) {
+        return { ready: false, description: 'Native Memory Review assessment due' };
+      }
+    }
+    if (this.config.proactiveReview.enabled && this.lastStrategyCtx) {
+      const due = this.evaluateProactiveDue(this.lastStrategyCtx);
+      if (due.due) {
+        return {
+          ready: false,
+          description: `Proactive Memory Review due (${due.trigger})`,
+        };
+      }
+    }
+    // v1HandoffWake: a wake the Host is to ask for now is work (AF ticks only a strategy that reports some).
+    if (this.lastStrategyCtx && this.v1HandoffWakeDue()) {
+      return { ready: false, description: 'Wake after a Memory Review handoff due' };
+    }
+    // AF ticks only a strategy that reports work: a gap whose late Review can start now is work.
+    if (this.lastStrategyCtx?.membrane && this.v1LateDue()) {
+      return { ready: false, description: 'Late Memory Review of a timeline gap due' };
+    }
+    return { ready: true };
+  }
+
+  /**
+   * Pinned AF uses a generic manager-call completion as hold-release evidence
+   * when it has no strategy progress snapshot. A private Review call (even a
+   * failed one) is not room. Supply a stable value; only readiness requests a
+   * recompile. AF settings changes and operator actions are independent.
+   */
+  getProgressSnapshot(): { chunksCompressed: number } | undefined {
+    return this.config.nativeReview.v1AutoStart ? { chunksCompressed: 0 } : undefined;
+  }
+
+  /**
+   * AF's per-call real input (fresh + cache write + cache read) of an
+   * ordinary provider call, reported once its usage arrives. v1AutoStart
+   * only: kept as this window's reading, paired with the last row that
+   * call's request could have carried. Calls while a Review pass is in flight
+   * are not taken (a private round, or an ordinary call beside it, is not a
+   * reading of the ordinary window).
+   */
+  reportRealInputTokens(realTotal: number): void {
+    if (!this.v1Auto || this.detached || !this.store ||
+        ((this.activeReviewPromise || this.coordinator.isReviewInFlight()) && !this.activeReviewYields)) return;
+    const base = this.v1ReadingBase;
+    if (!base || base.anchor !== this.state.anchor || !Number.isSafeInteger(realTotal) || realTotal <= 0) return;
+    this.v1Reading = { anchor: base.anchor, branch: this.branch ?? '', through: base.through, tokens: realTotal };
+    // A later call of the same stream carries at least what is stored now.
+    try {
+      const tail = this.v1Rows(this.lastStrategyCtx?.messageStore.getAll() ?? []).at(-1)?.sequence;
+      if (tail !== undefined && tail > base.through) this.v1ReadingBase = { anchor: base.anchor, through: tail };
+    } catch {
+      // Keep the earlier base: it only makes the next measure larger.
+    }
+  }
+
+  /**
+   * v1AutoStart: the ordinary request's size as measured for the start and
+   * for admission. The last provider reading of this window (same anchor
+   * and branch) plus the estimate of every active row stored after the last
+   * row its request could have carried; without such a reading, `estimate`
+   * (the assembled request's estimate).
+   */
+  private v1Measured(estimate: number): { tokens: number; basis: 'provider' | 'estimate' } {
+    const reading = this.v1Reading;
+    const ctx = this.lastStrategyCtx;
+    if (!this.v1Auto || !reading || !ctx || reading.anchor !== this.state.anchor || reading.branch !== (this.branch ?? '')) {
+      return { tokens: estimate, basis: 'estimate' };
+    }
+    try {
+      const store = ctx.messageStore;
+      const added = store.getAll()
+        .filter((m) => m.sequence > reading.through && m.sequence >= this.state.anchor)
+        .reduce((sum, m) => sum + store.estimateTokens(m), 0);
+      return { tokens: reading.tokens + added, basis: 'provider' };
+    } catch {
+      return { tokens: estimate, basis: 'estimate' };
+    }
+  }
+
+  /**
+   * AF's assembled-request admission (AF `admitAssembledRequest`: asked once
+   * per ordinary turn start, after its request is assembled and before its
+   * stream opens; never for private Review rounds, auxiliary calls, previews
+   * or later rounds of a tool loop). Under nativeReview.v1AutoStart only:
+   * a request measured (v1Measured: the last ordinary provider reading of
+   * this window plus later rows, else the assembled estimate) over floor(70%)
+   * of the configured ordinary limit is refused, so AF parks the turn before
+   * transport with its wake kept, and the pressure episode stands until its
+   * settled recompile is admitted. Equal to floor(70%) fits. Without
+   * v1AutoStart, or without a configured limit and no prior refusal, every
+   * request is admitted as before.
+   */
+  admitAssembledRequest(
+    request: Readonly<Pick<NormalizedRequest, 'system' | 'tools' | 'messages'>>,
+    _context?: { agentName: string },
+  ): OrdinaryAdmissionVerdict {
+    const cfg = this.config.nativeReview;
+    if (!cfg.enabled || cfg.v1Window !== true || cfg.v1AutoStart !== true) return { admitted: true };
+    const limit = this.coordinator.getConfiguredContextLimitTokens();
+    const estimate = this.nativeRequestEstimator(request);
+    this.v1NoteRequestBeside(estimate, request, limit);
+    const measured = this.v1Measured(estimate);
+    const actual = measured.tokens;
+    const basis = measured.basis === 'provider' ? { basis: 'provider' as const, estimateTokens: estimate } : {};
+    if (limit === null && !this.admissionPressure) {
+      this.lastOrdinaryAdmission = { admitted: true, actualTokens: actual, ...basis };
+      return { admitted: true };
+    }
+    // A held episode cannot be cleared by losing its configured limit.
+    const effectiveLimit = limit ?? this.admissionPressure!.limit;
+    const cap = v1OrdinaryAdmissionCap(effectiveLimit);
+    if (actual <= cap) {
+      this.lastOrdinaryAdmission = { admitted: true, actualTokens: actual, capTokens: cap, configuredLimitTokens: effectiveLimit, ...basis };
+      if (this.admissionPressure !== null) {
+        this.admissionPressure = null;
+        this.nativeDeclineRetryAt = null;
+        this.saveV1Pressure();
+        if (this.nativeAlertCode === ADMISSION_HELD_CODE || this.nativeAlertCode === ADMISSION_NO_ROOM_CODE) {
+          this.clearNativeAlert(`Ordinary turn admitted: request ~${actual} tokens within ${cap} ` +
+            `(70% of the configured context limit ${effectiveLimit})`);
+        }
+      }
+      return { admitted: true };
+    }
+    this.lastOrdinaryAdmission = { admitted: false, actualTokens: actual, capTokens: cap, configuredLimitTokens: effectiveLimit, ...basis };
+    this.beginV1Pressure(actual, cap, effectiveLimit);
+    return {
+      admitted: false,
+      reason: `ordinary request ~${actual} tokens (${measured.basis === 'provider' ? 'provider reading plus later rows' : 'assembled estimate'}) ` +
+        `is over ${cap} (70% of the configured context limit ${effectiveLimit}); held for Memory Review`,
+      budget: cap,
+      actual,
+    };
+  }
+
+  /**
+   * v1AutoStart: what the assembled ordinary request holds beside the
+   * window's rows (system pack, tools, a skip note, framing), as the
+   * request's estimate less the rows' own estimates. v1SkipHeldInput takes it
+   * from the cap to size the suffix it keeps.
+   */
+  private v1NoteRequestBeside(
+    estimate: number, request: Pick<NormalizedRequest, 'system' | 'tools' | 'messages'>, limit: number | null,
+  ): void {
+    this.v1FixedTokens = undefined;
+    this.v1RowExtra = new WeakMap();
+    try {
+      const store = this.lastStrategyCtx?.messageStore;
+      if (!store) return;
+      const rows = store.getAll().filter((m) => m.sequence >= this.state.anchor);
+      const stored = rows.reduce((sum, m) => sum + store.estimateTokens(m), 0);
+      this.v1RequestBeside = Math.max(0, estimate - stored);
+      if (limit === null || estimate <= v1OrdinaryAdmissionCap(limit)) return;
+      this.v1FixedTokens = this.nativeRequestEstimator({ system: request.system, tools: request.tools, messages: [] });
+      // The store prices content blocks. Admission prices serialized messages.
+      // Attribute only the difference for one-to-one, unchanged copies. Tools,
+      // system and any unrecognized request material stay beside the rows.
+      const copies = new Map(request.messages.map(m => [m.content[0], m]));
+      const extras = new WeakMap<StoredMessage, number>();
+      for (const row of rows) {
+        const first = row.content[0];
+        if (!first) continue;
+        const copy = copies.get(first);
+        if (!copy || copy.participant !== row.participant || copy.content.length !== row.content.length ||
+            !row.content.every((block, i) => copy.content[i] === block)) continue;
+        copies.delete(first);
+        const delta = this.nativeRequestEstimator({ messages: [copy] }) - store.estimateTokens(row);
+        if (delta > 0) extras.set(row, delta);
+      }
+      this.v1RowExtra = extras;
+    } catch {
+      // Keep the earlier measure.
+    }
+  }
+
+  private beginV1Pressure(actual: number, cap: number, limit: number, basis?: 'ordinary-room'): void {
+    const episode = this.admissionPressure;
+    if (episode) {
+      Object.assign(episode, { actual, cap, limit, reheld: true, parkedHere: true });
+      if (basis) episode.basis = basis; else delete episode.basis;
+      if (episode.recompile) {
+        episode.recompile = false;
+        if (episode.boundary !== null && this.state.anchor > episode.boundary) {
+          // The window already moved past B and the start is still over the
+          // cap: what is held now is the input after B. Look again, once;
+          // normally nothing of the resident's precedes it any more.
+          episode.settled = undefined;
+          this.v1MoveThrough = null;
+          episode.boundary = this.v1HeldBoundary();
+          if (episode.boundary !== null && episode.boundary <= this.state.reviewedThroughSequence) episode.boundary = null;
+        }
+        // Otherwise the settled move has not been made yet: recovery checks
+        // the cut again, and never reviews or records the gap twice.
+      }
+      this.saveV1Pressure();
+      return;
+    }
+    this.admissionPressure = {
+      actual, cap, limit, attempts: 0, boundary: this.v1HeldBoundary(), startedAt: new Date(this.now()).toISOString(),
+      recompile: false, reheld: false, recovering: false, parkedHere: true, ...(basis ? { basis } : {}),
+      confirmedEffects: { creditedPasses: 0, notesCreated: 0, notesUpdated: 0, coreCreated: 0, coreUpdated: 0 },
+    };
+    this.nativeDeclineRetryAt = null;
+    this.saveV1Pressure();
+    this.nativeAlert(
+      ADMISSION_HELD_CODE,
+      `Ordinary turn held before sending: context ~${actual} tokens exceeds ${cap}` +
+        `${basis === 'ordinary-room' ? ` (the ordinary room: configured context limit ${limit} less the reply reserve)` : ''}. ` +
+        'Nothing of it was sent; its input is kept. Beginning bounded Memory Review recovery.',
+      { actualTokens: actual, capTokens: cap, configuredLimitTokens: limit, ...(basis ? { basis } : {}),
+        ...(this.admissionPressure.boundary !== null ? { boundarySequence: this.admissionPressure.boundary } : {}),
+        reviewedThroughSequence: this.state.reviewedThroughSequence },
+    );
+  }
+
+  /** v1AutoStart diagnostics: the last ordinary start admission decision, or null. */
+  getLastOrdinaryAdmission(): OrdinaryAdmissionRecord | null {
+    return this.lastOrdinaryAdmission;
+  }
+
+  /** Whether the refusal stands (no authorized ordinary recompile). */
+  private admissionPressureStands(): boolean {
+    return this.admissionPressure !== null && !this.admissionPressure.recompile && !this.detached;
+  }
+
+  /** v1AutoStart diagnostics: the standing pressure episode, or null. */
+  getV1PressureRecovery(): {
+    attempts: number; boundary: Sequence | null; settled?: 'credited' | 'gap'; stop?: V1PressureStop; turnEnded?: true;
+  } | null {
+    const pressure = this.admissionPressure;
+    return pressure ? {
+      attempts: pressure.attempts, boundary: pressure.boundary,
+      ...(pressure.settled && { settled: pressure.settled }), ...(pressure.stop && { stop: pressure.stop }),
+      ...(pressure.turnEnded && { turnEnded: true as const }),
+    } : null;
+  }
+
+  /**
+   * nativeReview.v1Timeline: the timeline as the store holds it, oldest first. For an operator's read of the
+   * store and for tests; nothing in the Host reads it.
+   */
+  getV1Timeline(): V1TimelineEntry[] {
+    if (!this.store || !this.config.nativeReview.v1Timeline || this.v1TimelineOff) return [];
+    const stored: unknown = this.store.getStateJson(this.timelineId);
+    return Array.isArray(stored) ? (stored as V1TimelineEntry[]).map((entry) => ({ ...entry })) : [];
+  }
+
+  /** The stored rows of a stretch (inclusive), for a timeline entry: how many, and when the first and last were stored. */
+  private v1TimelineSpan(fromSequence: Sequence, throughSequence: Sequence): {
+    first: Sequence | null; fromAt: string | null; throughAt: string | null; rows: number;
+  } {
+    let first: StoredMessage | undefined;
+    let last: StoredMessage | undefined;
+    let rows = 0;
+    for (const m of this.lastStrategyCtx?.messageStore.getAll() ?? []) {
+      if (m.sequence < fromSequence || m.sequence > throughSequence) continue;
+      rows++;
+      if (!first || m.sequence < first.sequence) first = m;
+      if (!last || m.sequence > last.sequence) last = m;
+    }
+    const iso = (m: StoredMessage | undefined): string | null => {
+      const at: unknown = m?.timestamp;
+      const date = at instanceof Date ? at : typeof at === 'string' || typeof at === 'number' ? new Date(at) : null;
+      return date && Number.isFinite(date.getTime()) ? date.toISOString() : null;
+    };
+    return { first: first?.sequence ?? null, fromAt: iso(first), throughAt: iso(last), rows };
+  }
+
+  /**
+   * nativeReview.v1Timeline: the entry of a credit, for the same state write. The stretch is every stored row
+   * after what a credit or a gap already handled in `prev`, through the credited boundary; no such row, no entry.
+   */
+  private v1TimelineCredit(
+    prev: PersistedBundleStrategyState,
+    outcome: { reviewedThroughSequence: Sequence; summary?: string; handoff?: string;
+      confirmedPaths?: Array<{ path: string; mode: 'create' | 'update'; commit: string }> },
+  ): Array<Omit<V1TimelineCredited, 'version' | 'ordinal'>> {
+    if (!this.config.nativeReview.v1Timeline || this.v1TimelineOff) return [];
+    const handled = (prev.v1Gaps ?? []).reduce((max, gap) => Math.max(max, gap.throughSequence), prev.reviewedThroughSequence);
+    const span = this.v1TimelineSpan(handled + 1, outcome.reviewedThroughSequence);
+    if (span.first === null) return [];
+    return [{
+      kind: 'credited',
+      fromSequence: span.first,
+      throughSequence: outcome.reviewedThroughSequence,
+      fromAt: span.fromAt,
+      throughAt: span.throughAt,
+      rows: span.rows,
+      recordedAt: new Date(this.now()).toISOString(),
+      summary: outcome.summary ?? '',
+      // As the window's own handoff: only one that was asked for (v1Handoff).
+      handoff: this.config.nativeReview.v1Handoff && outcome.handoff !== undefined ? outcome.handoff : null,
+      writes: (outcome.confirmedPaths ?? []).map((write) => ({ path: write.path, mode: write.mode, commit: write.commit })),
+    }];
+  }
+
+  /** nativeReview.v1Timeline: the entry of a recorded gap, for the same state write. */
+  private v1TimelineGap(gap: V1UnreviewedGap): Omit<V1TimelineGap, 'version' | 'ordinal'> {
+    const span = this.v1TimelineSpan(gap.fromSequence, gap.throughSequence);
+    return {
+      kind: 'gap',
+      fromSequence: gap.fromSequence,
+      throughSequence: gap.throughSequence,
+      fromAt: span.fromAt,
+      throughAt: span.throughAt,
+      rows: span.rows,
+      recordedAt: gap.at,
+      reason: gap.reason,
+      cause: gap.cause,
+      attempts: gap.attempts,
+    };
+  }
+
+  /**
+   * nativeReview.v1Timeline: `state` with `entries` owed to the timeline, numbered after the last one.
+   *
+   * - Entries this process found or put in the timeline leave the owed list here, so the list stays short
+   *   without a state write of its own.
+   * - The list is bounded (V1_TIMELINE_MAX_OWED_ENTRIES, V1_TIMELINE_MAX_OWED_BYTES). An entry that does not
+   *   fit is not owed: it is counted in the marker (`skipped`), which takes the next number once and then
+   *   only grows. Nothing owed is dropped for it. While the marker is open every new entry goes into it, so
+   *   the timeline's order stays the order of events.
+   * - The marker is changed only while entries are owed before it, and it is never written from where it
+   *   is: with nothing owed before it, it is closed here, becoming the first owed entry, and the new
+   *   entries follow it. So a marker that may be in the timeline is never changed afterwards.
+   * - A walk that stopped is tried again first, on the saved state, so that a timeline which can be written
+   *   again takes the owed entries, and the marker closes, before the new entry and not one entry later.
+   */
+  private withV1Timeline(
+    state: PersistedBundleStrategyState,
+    entries: Array<Omit<V1TimelineCredited, 'version' | 'ordinal'> | Omit<V1TimelineGap, 'version' | 'ordinal'>>,
+  ): PersistedBundleStrategyState {
+    if (!this.config.nativeReview.v1Timeline || this.v1TimelineOff || entries.length === 0) return state;
+    if (this.v1TimelineFault) this.flushV1Timeline();
+    const prior = state.v1Timeline ?? { next: 0, owed: [] };
+    const verified = this.v1TimelineVerified;
+    const owed = verified === null ? [...prior.owed] : prior.owed.filter((entry) => entry.ordinal >= verified);
+    let skipped = prior.skipped ?? null;
+    let next = prior.next;
+    if (skipped && owed.length === 0) {
+      owed.push(skipped);
+      skipped = null;
+    }
+    const bytesOf = (value: unknown) => Buffer.byteLength(JSON.stringify(value), 'utf8');
+    let bytes = bytesOf(owed);
+    for (const draft of entries) {
+      if (!skipped) {
+        const entry = { ...draft, version: 1 as const, ordinal: next } as V1TimelineEntry;
+        const size = bytesOf(entry) + 1;
+        if (owed.length < V1_TIMELINE_MAX_OWED_ENTRIES && bytes + size <= V1_TIMELINE_MAX_OWED_BYTES) {
+          owed.push(entry);
+          bytes += size;
+          next++;
+          continue;
+        }
+        const stretch = { fromSequence: draft.fromSequence, throughSequence: draft.throughSequence };
+        skipped = {
+          version: 1, ordinal: next, kind: 'skipped', ...stretch, fromAt: draft.fromAt, throughAt: draft.throughAt,
+          rows: draft.rows, recordedAt: draft.recordedAt, count: 1, first: stretch, last: stretch,
+          firstRecordedAt: draft.recordedAt,
+        };
+        next++;
+        continue;
+      }
+      skipped = {
+        ...skipped, throughSequence: draft.throughSequence, throughAt: draft.throughAt, rows: skipped.rows + draft.rows,
+        recordedAt: draft.recordedAt, count: skipped.count + 1,
+        last: { fromSequence: draft.fromSequence, throughSequence: draft.throughSequence },
+      };
+    }
+    const fault = this.v1TimelineFault;
+    return { ...state, v1Timeline: { next, owed, ...(skipped ? { skipped } : {}), ...(fault ? { fault: { ...fault } } : {}) } };
+  }
+
+  /** nativeReview.v1Timeline: the state field that owes the timeline the entries of `gaps`, for the state write that records them. */
+  private v1TimelineOwing(gaps: V1UnreviewedGap[]): { v1Timeline?: PersistedBundleStrategyState['v1Timeline'] } {
+    const next = this.withV1Timeline(this.state, gaps.map((gap) => this.v1TimelineGap(gap)));
+    return next === this.state ? {} : { v1Timeline: next.v1Timeline };
+  }
+
+  /**
+   * nativeReview.v1Timeline: write what the saved state owes the timeline, in order, each entry at its own
+   * number and nowhere else.
+   *
+   * - Numbered below the timeline's length: the item at that number must be this very entry. Then it is
+   *   recorded (a restart between the state write and the append, or an append whose result was not seen).
+   *   Another item there: nothing is written, the entry stays owed (`entry-mismatch`).
+   * - Numbered at the length: appended.
+   * - Numbered above it: nothing is written, the entry stays owed (`journal-short`).
+   *
+   * The first entry that cannot be written stops the write: later ones wait behind it. A stop changes
+   * nothing else; its reason is kept as codes and numbers. Called only after the state that owes the
+   * entries was saved. The marker of left-out entries is not written from here (withV1Timeline).
+   */
+  private flushV1Timeline(): void {
+    const owed = this.state.v1Timeline?.owed;
+    if (!this.store || !this.config.nativeReview.v1Timeline || this.v1TimelineOff || !owed || owed.length === 0) return;
+    const store = this.store;
+    let length: number | null = null;
+    const stop = (code: V1TimelineFaultCode, ordinal: number): void => {
+      // Nothing from this entry on counts as recorded, whatever an earlier walk found.
+      this.v1TimelineVerified = ordinal;
+      this.v1TimelineFault = { code, ordinal, length, at: new Date(this.now()).toISOString() };
+      console.warn(`[bundle-memory] v1 timeline entry ${ordinal} not written: ${code} ` +
+        `(timeline length ${length ?? 'unread'}); it stays owed`);
+    };
+    try {
+      length = store.getStateLen(this.timelineId) ?? 0;
+    } catch {
+      return stop('journal-unreadable', owed[0]!.ordinal);
+    }
+    for (const entry of owed) {
+      if (entry.ordinal < length) {
+        let stored: unknown;
+        try {
+          stored = store.getStateItemJson(this.timelineId, entry.ordinal);
+        } catch {
+          return stop('journal-unreadable', entry.ordinal);
+        }
+        // Compared as stored: through JSON, whatever the order of keys.
+        if (!isDeepStrictEqual(stored, JSON.parse(JSON.stringify(entry)))) return stop('entry-mismatch', entry.ordinal);
+      } else if (entry.ordinal > length) {
+        return stop('journal-short', entry.ordinal);
+      } else {
+        try {
+          store.appendToStateJson(this.timelineId, entry);
+        } catch {
+          return stop('append-failed', entry.ordinal);
+        }
+        length++;
+      }
+      this.v1TimelineVerified = entry.ordinal + 1;
+    }
+    this.v1TimelineFault = null;
+  }
+
+  /**
+   * nativeReview.v1TimelineTool: this strategy's own timeline as the resident's tool reads it, or null when
+   * there is none to read. `paused` says that the newest entries are not in it: a write that stopped (its
+   * code), or entries counted in a marker that is not written yet.
+   */
+  private v1TimelineSource(): V1TimelineReadSource | null {
+    if (!this.store || this.detached || !this.config.nativeReview.v1Timeline || this.v1TimelineOff) return null;
+    const paused = this.v1TimelineFault?.code ?? (this.state.v1Timeline?.skipped ? 'entries-left-out' as const : null);
+    return { entries: this.getV1Timeline(), paused };
+  }
+
+  /**
+   * nativeReview.v1Timeline: where the timeline stands, for an operator and for tests. Counts, numbers and
+   * fixed codes only.
+   */
+  getV1TimelineStatus(): { next: number; owed: number; skipped: number; verified: number | null; fault: V1TimelineFault | null } {
+    const saved = this.state.v1Timeline;
+    return {
+      next: saved?.next ?? 0,
+      owed: saved?.owed.length ?? 0,
+      skipped: saved?.skipped?.count ?? 0,
+      verified: this.v1TimelineVerified,
+      fault: this.v1TimelineFault ? { ...this.v1TimelineFault } : null,
+    };
+  }
+
+  /** v1AutoStart: the recorded unreviewed gaps, oldest first (a copy). */
+  getV1Gaps(): V1UnreviewedGap[] {
+    return (this.state.v1Gaps ?? []).map((gap) => ({ ...gap }));
+  }
+
+  getState(): Readonly<PersistedBundleStrategyState> {
+    return this.state;
+  }
+
+  getAnchor(): Sequence {
+    return this.state.anchor;
+  }
+
+  getReviewedThroughSequence(): Sequence {
+    return this.state.reviewedThroughSequence;
+  }
+
+  getActiveGeneration(): BundleGenerationRecord {
+    return this.state.activeGeneration;
+  }
+
+  /** True if a review, pending generation, or unreconciled write is unresolved on this strategy/coordinator. */
+  hasPendingWork(): boolean {
+    return (
+      this.activeReviewPromise !== null ||
+      this.coordinator.isReviewInFlight() ||
+      this.state.pendingGeneration !== null ||
+      this.coordinator.getPendingGeneration() !== null ||
+      this.coordinator.hasUnreconciledWrite()
+    );
+  }
+
+  markUncertainSequence(sequence: Sequence): void {
+    this.uncertainSequences.add(sequence);
+  }
+
+  clearUncertainSequence(sequence: Sequence): void {
+    this.uncertainSequences.delete(sequence);
+  }
+
+  takeSelectionCause(): string | undefined {
+    const cause = this.lastSelectionCause;
+    this.lastSelectionCause = undefined;
+    return cause;
+  }
+
+  /**
+   * The durable record of a native write plan that is in flight, uncertain or
+   * incomplete (identifiers, digests and statuses only), or null.
+   */
+  getReviewWriteHold(): Readonly<ReviewWriteJournal> | null {
+    return this.state.reviewWriteJournal ?? null;
+  }
+
+  /** Durable journal save: the record (or its removal) is synced to the store before this returns. */
+  private saveReviewWriteJournal(journal: ReviewWriteJournal | null): void {
+    this.assertStore();
+    const prev = this.state;
+    this.state = withWriteJournal(prev, journal ? structuredClone(journal) : null);
+    try {
+      this.persistState();
+      this.store!.sync();
+    } catch (err) {
+      this.storageFault = true;
+      this.state = prev;
+      throw err;
+    }
+  }
+
+  /**
+   * Keep (or make) the current plan's journal a durable stop after its
+   * writes were confirmed but the credit could not be finalized. Best
+   * effort: returns whether a durable record backs the stop.
+   */
+  private blockReviewWriteJournal(reason: ReviewWriteHoldReason): boolean {
+    const journal = this.state.reviewWriteJournal;
+    if (!journal) return false;
+    try {
+      this.saveReviewWriteJournal({ ...journal, state: 'blocked', blockedReason: reason });
+      return true;
+    } catch {
+      // The journal saved before dispatch is still the stored record.
+      return true;
+    }
+  }
+
+  /**
+   * Explicit operator reconciliation of a durable write stop. Never called by
+   * the Host itself and never dispatches a write (no replay, no credit).
+   *
+   * Binding: the caller names the runtime agent, the bundle (its pinned DNA
+   * manifest digest) and the hold's one open operation, exactly.
+   *
+   * Evidence is committed evidence only, read at one bundle HEAD that must
+   * not move while it is read. Per recorded operation:
+   *  - landed: the operation's own commit proves the receipt and the concept
+   *    transition (BundleStore.committedDirectWrite), and the concept is
+   *    still at that version both at HEAD and in the working tree;
+   *  - uncommitted: working-tree bytes (a receipt row, a changed concept or a
+   *    ledger differing from HEAD) with no such commit. Never settled;
+   *  - not-landed: no commit, no receipt row, concept at its base at HEAD and
+   *    in the working tree, AND no writer of it can still commit: it was
+   *    never dispatched, OKFy stated a refusal, or its writer process is one
+   *    this Host process launched and has confirmed exited;
+   *  - writer-unsettled: as not-landed, except that the writer's exit is not
+   *    proven (for example it belonged to an earlier Host process). Never
+   *    settled: a snapshot of absence does not bind a writer still running;
+   *  - diverged: anything else.
+   * Only when every operation is landed or not-landed, every core file
+   * equals its committed blob, the on-disk core with the landed core writes
+   * undone (to the blobs at their commits' parents) has the confirmed
+   * generation's snapshot digest, and the journal's recorded core file list
+   * is exactly that reconstructed core, are landed core effects staged as a
+   * pending generation and the stop cleared. The reviewed frontier is never
+   * advanced: the span is reviewed again by a later pass.
+   *
+   * Every result carries a code of a closed set and that code's fixed
+   * sentence; exception text is never part of a result.
+   */
+  async reconcileReviewWriteHold(binding: ReviewWriteReconcileBinding): Promise<ReviewWriteReconciliation> {
+    if (this.reconcilingWriteHold) {
+      return { resolved: false, code: 'already-running', reason: REVIEW_WRITE_RECONCILE_TEXT['already-running'], ops: [] };
+    }
+    this.reconcilingWriteHold = true;
+    try {
+      const result = await this.reconcileBoundWriteHold(binding);
+      if (this.coordinator.reviewMemory || this.coordinator.isStopped() || !this.coordinator.reviewOpener) return result;
+      // A drained client is gone. Open a fresh one so Review can run again,
+      // but never beside a writer whose exit is still unconfirmed.
+      try {
+        await this.coordinator.closeReviewWriter();
+        if (!(await this.coordinator.reopenReviewWriter())) {
+          return { ...result, reviewClientClosed: 'The Review client is closed and was not reopened' };
+        }
+      } catch (err) {
+        this.coordinator.recordReconcileDiagnostic('review-client-reopen', err);
+        return { ...result, reviewClientClosed: 'The Review client is closed and could not be reopened' };
+      }
+      return result;
+    } finally {
+      this.reconcilingWriteHold = false;
+    }
+  }
+
+  /**
+   * The current durable hold as an operator may see it (identifiers, digests
+   * and statuses only), or null when none is recorded. Read-only: nothing is
+   * verified against the bundle and nothing changes.
+   */
+  describeReviewWriteHold(): ReviewWriteHoldView | null {
+    const stored: unknown = this.state.reviewWriteJournal;
+    if (stored === undefined || stored === null || !this.store) return null;
+    const base = {
+      agentName: this.coordinator.getAgentName(),
+      bundleDnaSha256: this.state.dnaSha256,
+      activeGeneration: this.state.activeGeneration.tag,
+      pendingGeneration: this.state.pendingGeneration?.tag ?? null,
+      reviewedThroughSequence: this.state.reviewedThroughSequence,
+    };
+    const read = readReviewWriteJournal(stored, this.state, this.store.currentSequence());
+    if (!read.ok) return { ...base, readable: false, ops: [] };
+    const journal = read.journal;
+    return {
+      ...base,
+      readable: true,
+      openOperationId: openReviewWriteOperation(journal).operationId,
+      planId: journal.planId,
+      state: journal.state,
+      ...(journal.blockedReason ? { blockedReason: journal.blockedReason } : {}),
+      writerOfThisHost: this.coordinator.isOwnReviewWriter(journal.writer),
+      ops: journal.ops.map(op => ({ conceptId: op.conceptId, operationId: op.operationId, mode: op.mode, status: op.status })),
+    };
+  }
+
+  private async reconcileBoundWriteHold(
+    binding: ReviewWriteReconcileBinding,
+  ): Promise<ReviewWriteReconciliation> {
+    const blocked = (
+      code: Exclude<ReviewWriteReconcileCode, 'reconciled'>,
+      extra: Partial<ReviewWriteReconciliation> = {},
+    ): ReviewWriteReconciliation =>
+      ({ resolved: false, code, reason: REVIEW_WRITE_RECONCILE_TEXT[code], ops: [], ...extra });
+    /** As `blocked`, with what the exception said kept on the Host's own stderr only. */
+    const failed = (
+      code: Exclude<ReviewWriteReconcileCode, 'reconciled'>,
+      err: unknown,
+      extra: Partial<ReviewWriteReconciliation> = {},
+    ): ReviewWriteReconciliation => {
+      this.coordinator.recordReconcileDiagnostic(code, err);
+      return blocked(code, extra);
+    };
+    if (!binding || typeof binding !== 'object' || typeof binding.agentName !== 'string' ||
+        typeof binding.bundleDnaSha256 !== 'string' || typeof binding.operationId !== 'string') {
+      return blocked('binding-required');
+    }
+    const reviewRunning = () => this.activeReviewPromise !== null || this.coordinator.isReviewInFlight();
+    if (reviewRunning()) return blocked('review-running');
+    try {
+      this.assertStore();
+    } catch (err) {
+      return failed('store-unavailable', err);
+    }
+    if (binding.agentName !== this.coordinator.getAgentName() ||
+        binding.bundleDnaSha256 !== this.state.dnaSha256 ||
+        binding.bundleDnaSha256 !== this.coordinator.store.dnaSha256) {
+      return blocked('binding-mismatch');
+    }
+    const stored: unknown = this.state.reviewWriteJournal;
+    if (stored === undefined || stored === null) {
+      return blocked(this.coordinator.hasUnreconciledWrite() ? 'no-durable-record' : 'no-hold');
+    }
+    const read = readReviewWriteJournal(stored, this.state, this.store!.currentSequence());
+    if (!read.ok) {
+      // The strict reader's reasons are themselves a fixed set of sentences.
+      return blocked('journal-unreadable',
+        { reason: `The stored write journal is unreadable or unbound (${read.reason}); the hold stays` });
+    }
+    const journal = read.journal;
+    if (binding.operationId !== openReviewWriteOperation(journal).operationId) {
+      return blocked('operation-mismatch');
+    }
+    const dna = this.coordinator.refreshAndVerifyDna();
+    if (!dna.ok) return blocked('dna-unavailable', { planId: journal.planId });
+
+    const store = this.coordinator.store;
+    type Evidence = {
+      head: string;
+      ops: ReviewWriteReconciliation['ops'];
+      landedCore: Map<string, string>;
+      lastCoreCommit: string | null;
+      core: CoreSnapshot;
+      /**
+       * The core before the plan, rebuilt without the journal's file list:
+       * the on-disk core with every landed core write undone to the blob at
+       * its own commit's parent.
+       */
+      coreBefore: CoreSnapshot;
+      coreCommitted: boolean;
+      ledgerCommitted: boolean;
+    };
+    /** One read of the bundle at one HEAD. `writerExited`: the plan's writer process is proven exited. */
+    const capture = (writerExited: boolean): Evidence => {
+      const head = store.gitHead();
+      const ledgerCommitted = store.worktreeFileDigest('meta/memory.jsonl') === store.committedFileDigest(head, 'meta/memory.jsonl');
+      const dirtyRows = store.readDirectReceipts(new Set(journal.ops.map(op => op.operationId)));
+      const ops: Evidence['ops'] = [];
+      const landedCore = new Map<string, string>();
+      /** Each landed core file's text before its write (null: the file did not exist). */
+      const beforeImages = new Map<string, string | null>();
+      let lastCoreCommit: string | null = null;
+      for (const op of journal.ops) {
+        const relativePath = `${op.conceptId}.md`;
+        const committed = store.committedDirectWrite(head, op.operationId, op.conceptId);
+        const atHead = store.committedFileDigest(head, relativePath);
+        const onDisk = store.conceptFileDigest(op.conceptId);
+        const dispatched = op.status === 'in-flight' || op.status === 'uncertain' || op.status === 'confirmed';
+        let outcome: Evidence['ops'][number]['outcome'];
+        if (committed.kind === 'invalid') {
+          outcome = 'diverged';
+        } else if (committed.kind === 'committed') {
+          outcome = dispatched && committed.baseSha256 === op.baseSha256 &&
+            atHead === committed.sha256 && onDisk === committed.sha256 &&
+            (op.status !== 'confirmed' || (op.versionSha256 === committed.sha256 && op.commit === committed.commit))
+            ? 'landed' : 'diverged';
+          if (outcome === 'landed' && op.conceptId.startsWith('core/')) {
+            landedCore.set(relativePath, committed.sha256);
+            beforeImages.set(relativePath, store.committedFileText(committed.parent, relativePath));
+            lastCoreCommit = committed.commit;
+          }
+        } else if (onDisk !== atHead || dirtyRows.some(row => row.operationId === op.operationId) ||
+            (!ledgerCommitted && dispatched)) {
+          // Working-tree bytes are not a commit, whichever way they point.
+          outcome = 'uncommitted';
+        } else if (op.status === 'confirmed') {
+          outcome = 'diverged';
+        } else if (op.status === 'planned' || op.status === 'refused') {
+          // Never dispatched, or OKFy answered that it wrote nothing: no writer holds it.
+          outcome = 'not-landed';
+        } else if (atHead !== op.baseSha256) {
+          outcome = 'diverged';
+        } else {
+          outcome = writerExited ? 'not-landed' : 'writer-unsettled';
+        }
+        ops.push({ conceptId: op.conceptId, operationId: op.operationId, recorded: op.status, outcome });
+      }
+      const core = this.coordinator.loadDiskCore(dna.text);
+      const coreCommitted = core.files.every(f => store.committedFileDigest(head, f.relativePath) === sha256Text(f.content));
+      const dnaText = dna.text.trim();
+      const beforeFiles = core.files.filter(f => !beforeImages.has(f.relativePath));
+      for (const [relativePath, content] of beforeImages) {
+        // As the disk reader does: a file that did not exist, or a copy of the DNA, is not part of the core.
+        if (content !== null && !(dnaText && content.includes(dnaText))) beforeFiles.push({ relativePath, content });
+      }
+      const coreBefore = snapshot(orderCoreFiles(beforeFiles));
+      if (store.gitHead() !== head) throw new Error('the bundle HEAD moved while evidence was read');
+      return { head, ops, landedCore, lastCoreCommit, core, coreBefore, coreCommitted, ledgerCommitted };
+    };
+
+    let evidence: Evidence;
+    try {
+      evidence = capture(this.coordinator.isReviewWriterReaped(journal.writer));
+    } catch (err) {
+      return failed('evidence-unreadable', err, { planId: journal.planId });
+    }
+    if (evidence.ops.some(op => op.outcome === 'writer-unsettled') && evidence.ledgerCommitted &&
+        evidence.ops.every(op => op.outcome !== 'diverged' && op.outcome !== 'uncommitted')) {
+      // Absence alone settles nothing while the writer may still commit. The
+      // only writer this Host can fence is one it launched itself: close its
+      // client, which resolves on the framework's verdict that the process
+      // exited, and read everything again afterwards.
+      if (!this.coordinator.isOwnReviewWriter(journal.writer)) {
+        return blocked('writer-foreign', { planId: journal.planId, ops: evidence.ops, bundleHead: evidence.head });
+      }
+      try {
+        await this.coordinator.closeReviewWriter();
+      } catch (err) {
+        return failed('writer-exit-unconfirmed', err,
+          { planId: journal.planId, ops: evidence.ops, bundleHead: evidence.head });
+      }
+      if (reviewRunning() || this.state.reviewWriteJournal !== stored || !this.store) {
+        return blocked('state-changed', { planId: journal.planId });
+      }
+      try {
+        evidence = capture(this.coordinator.isReviewWriterReaped(journal.writer));
+      } catch (err) {
+        return failed('evidence-unreadable', err, { planId: journal.planId });
+      }
+    }
+    const { ops, landedCore, core } = evidence;
+    const report = { planId: journal.planId, ops, bundleHead: evidence.head };
+    if (ops.some(op => op.outcome === 'diverged')) return blocked('diverged', report);
+    if (!evidence.ledgerCommitted || ops.some(op => op.outcome === 'uncommitted')) return blocked('uncommitted', report);
+    if (ops.some(op => op.outcome === 'writer-unsettled')) return blocked('writer-unsettled', report);
+    if (!evidence.coreCommitted) return blocked('core-uncommitted', report);
+
+    // Bind the journal's recorded core to evidence the journal does not
+    // supply, before that list is used for anything. The trusted value is
+    // the confirmed generation's snapshot digest in the state (pending, else
+    // active); the journal's own digest field was only compared with it. The
+    // core before the plan is rebuilt from the bundle (committed on-disk
+    // files, landed core writes undone to their commits' parent blobs): its
+    // snapshot digest must be that trusted digest, and the journal's list
+    // must be exactly its files. Otherwise the hold stays.
+    const confirmedSha = (this.state.pendingGeneration ?? this.state.activeGeneration).coreSha256;
+    if (evidence.coreBefore.sha256 !== confirmedSha) return blocked('core-not-confirmed', report);
+    const recorded = new Map(journal.coreBefore.map(f => [f.relativePath, f.sha256]));
+    if (recorded.size !== evidence.coreBefore.files.length ||
+        evidence.coreBefore.files.some(f => recorded.get(f.relativePath) !== sha256Text(f.content))) {
+      return blocked('recorded-core-unbound', report);
+    }
+
+    let pendingGeneration: PendingGeneration | null = this.state.pendingGeneration;
+    if (landedCore.size > 0) {
+      // The on-disk core is, by the reconstruction above, the confirmed core
+      // plus exactly the landed core writes.
+      const active = this.state.activeGeneration;
+      pendingGeneration = {
+        sharedNote: this.state.pendingGeneration?.sharedNote ?? active.sharedNote,
+        gen: active.gen + 1,
+        tag: `gen.${active.gen + 1}`,
+        gitCommit: evidence.lastCoreCommit ?? this.state.pendingGeneration?.gitCommit ?? null,
+        coreSha256: core.sha256,
+        // Not credit: the frontier this state already holds.
+        reviewedThroughSequence: this.state.reviewedThroughSequence,
+        createdAt: Date.now(),
+        provenance: [...(this.state.pendingGeneration?.provenance ?? [])],
+      };
+    }
+
+    try {
+      if (store.gitHead() !== evidence.head) return blocked('head-moved', report);
+    } catch (err) {
+      return failed('evidence-unreadable', err, { planId: journal.planId });
+    }
+    const prev = this.state;
+    this.state = { ...withWriteJournal(prev, null), pendingGeneration };
+    try {
+      this.persistState();
+      this.store!.sync();
+    } catch (err) {
+      this.state = prev;
+      return failed('save-failed', err, report);
+    }
+    this.coordinator.setPendingGeneration(pendingGeneration);
+    this.lastProactiveAttemptedKey = null;
+    this.lastNativeAttemptedKey = null;
+    // The held backlog was assessed once already, under the same key, by the
+    // pass that stopped. Over a blocked window no ordinary turn can store the
+    // row that would change that key, so without this the recovery would not
+    // be assessed again in this process and ordinary turns would stay paused.
+    this.lastNativeAssessedKey = null;
+    this.nativeBlockedRetry = null;
+    const pressureStillHeld = this.admissionPressureStands();
+    this.coordinator.clearUnreconciledWrite(
+      `Review write stop reconciled explicitly (${ops.filter(op => op.outcome === 'landed').length} of ${ops.length} recorded writes landed); ` +
+      `frontier unchanged at ${this.state.reviewedThroughSequence}.` +
+      (pressureStillHeld ? ' The ordinary turn remains held by v1 pressure recovery.' : ''),
+      pressureStillHeld,
+    );
+    return {
+      resolved: true,
+      code: 'reconciled',
+      ...report,
+      ...(landedCore.size > 0 && pendingGeneration ? { pendingGeneration: pendingGeneration.tag } : {}),
+      reviewedThroughSequence: this.state.reviewedThroughSequence,
+    };
+  }
+
+  /**
+   * Explicitly run Memory Review (using the same model via `StrategyContext.membrane`).
+   * Allowed to run while ordinary turns are paused. `trigger` is why, for the record of its writes: an
+   * explicit request unless the caller says otherwise (the Host's own start for a rollover with no safe cut
+   * says `context-full`).
+   */
+  async triggerMemoryReview(trigger: 'manual' | 'context-full' = 'manual'): Promise<MemoryReviewOutcome | MemoryReviewFailure> {
+    if (this.config.nativeReview.pilotItinerary) {
+      return { ok: false, reason: 'Pilot Memory Review admits only the scheduled one-round pass' };
+    }
+    if (this.activeReviewPromise) {
+      return this.activeReviewPromise;
+    }
+    const halted = this.coordinator.getUnreconciledWrite();
+    if (halted) {
+      return {
+        ok: false,
+        reason:
+          `Memory Review stopped: ambiguous OKFy write outcome for ${halted.conceptId}` +
+          `${halted.operationId ? ` (op=${halted.operationId})` : ''}; ` +
+          `reconcile bundle before restart`,
+        writeOutcome: 'unknown',
+        conceptId: halted.conceptId,
+        ...(halted.operationId ? { operationId: halted.operationId } : {}),
+      };
+    }
+    if (this.admissionPressure) {
+      return { ok: false, reason: 'Memory Review is owned by bounded ordinary pressure recovery; no manual replay' };
+    }
+    this.assertStore();
+    const ctx = this.lastStrategyCtx;
+    if (!ctx?.membrane) {
+      return { ok: false, reason: 'no Membrane instance available for Memory Review' };
+    }
+    // With the native pass configured and the legacy blocked-rollover Review
+    // off, an explicit request runs the native pass (the whole window, or a
+    // bounded source when it cannot be). It is never replaced by the
+    // non-native Review: if the native pass cannot start, that is the answer.
+    if (this.config.nativeReview.enabled && !this.config.autoReviewOnBlockedRollover) {
+      const native = await this.startNativeReview(ctx, true, false, trigger);
+      if (!native.started) {
+        const why = native.busy
+          ? 'another native assessment is in progress'
+          : this.nativeGate(ctx, false, true).ok
+            ? this.lastNativeAssessment?.reason ?? 'not assessed'
+            : 'not eligible: a hold applies, no unreviewed complete unit exists, or a safe rollover is available';
+        return { ok: false, reason: `Native Memory Review not started (${why}); the non-native Review is not substituted` };
+      }
+      return native.started;
+    }
+    return this.executeReviewPass('overflow', ctx, undefined, undefined, undefined, undefined, false, trigger);
+  }
+
+  getLastNativeSignedThinkingWitness(): SignedThinkingWitnessEvidence | null {
+    return this.lastNativeSignedThinkingWitness;
+  }
+
+  getLastNativeAssessment(): NativeReviewAssessment | null {
+    return this.lastNativeAssessment;
+  }
+
+  /**
+   * A withdrawn native pass (ordinary priority, a would-park send, a stale
+   * fence) is neither credited nor attempted, but its assessment key was
+   * recorded: with an unchanged backlog the same key would never be due
+   * again. Make it due once more at the next eligible tick after a bounded,
+   * backing-off delay (the decline deadline); not a timer and not a retry of
+   * an unproven answer, which is marked attempted instead.
+   */
+  private scheduleNativeReassessment(): void {
+    this.nativeWithdrawStreak++;
+    this.nativeDeclineRetryAt =
+      this.now() +
+      Math.min(NATIVE_DECLINE_RETRY_MAX_MS, NATIVE_DECLINE_RETRY_BASE_MS * 2 ** Math.min(this.nativeWithdrawStreak - 1, 16));
+  }
+
+  private markAttempted(mode: ReviewMode, backlogKey: string | undefined): void {
+    if (!backlogKey) return;
+    if (mode === 'background') this.lastProactiveAttemptedKey = backlogKey;
+    if (mode === 'native') this.lastNativeAttemptedKey = backlogKey;
+  }
+
+  /**
+   * A pass that failed without being withdrawn: marked attempted, so the same
+   * backlog is not reviewed again. Over a blocked window (ordinary turns
+   * cannot run until it is reviewed) a `retryable` failure (no write in
+   * doubt, not a local ceiling or proof refusal) is instead reassessed after
+   * the decline backoff, at most NATIVE_BLOCKED_RETRY_LIMIT times per backlog.
+   */
+  private nativePassFailed(mode: ReviewMode, backlogKey: string | undefined, retryable: boolean): void {
+    if (mode === 'native' && this.admissionPressureStands()) return; // episode owns all retries
+    if (mode === 'native' && retryable && backlogKey?.startsWith(NATIVE_BLOCKED_KEY_PREFIX)) {
+      const used = this.nativeBlockedRetry?.key === backlogKey ? this.nativeBlockedRetry.count : 0;
+      if (used < NATIVE_BLOCKED_RETRY_LIMIT) {
+        this.nativeBlockedRetry = { key: backlogKey, count: used + 1 };
+        this.nativeDeclineRetryAt =
+          this.now() + Math.min(NATIVE_DECLINE_RETRY_MAX_MS, NATIVE_DECLINE_RETRY_BASE_MS * 2 ** used);
+        return;
+      }
+    }
+    this.markAttempted(mode, backlogKey);
+  }
+
+  private executeReviewPass(
+    mode: ReviewMode,
+    ctx: StrategyContext,
+    backlogKey?: string,
+    native?: NativeReviewPassOptions,
+    source?: NativeReviewSource,
+    onStarted?: () => void,
+    pressureRecovery = false,
+    trigger: ReviewWriteTrigger = 'unknown',
+  ): Promise<MemoryReviewOutcome | MemoryReviewFailure> {
+    // A v1 pass's AF hold on ordinary starts: kept through its rounds, reads,
+    // plan writes and the publication of its credit, released when the pass
+    // settles; released at once on any exit that starts no pass. Whether a
+    // wake it parked goes first is decided as the hold ends (v1HoldEnded,
+    // on its signal), not here.
+    const hold = native?.hold;
+    let started = false;
+    try {
+      const run = this.startReviewPass(mode, ctx, backlogKey, native, source, pressureRecovery, trigger);
+      started = run.started;
+      // Told only once the pass has begun; a fault telling it changes nothing.
+      if (started && onStarted) {
+        try {
+          onStarted();
+        } catch {
+          // Best effort.
+        }
+      }
+      return started && hold ? run.promise.finally(() => hold.release()) : run.promise;
+    } finally {
+      if (!started) hold?.release();
+    }
+  }
+
+  private startReviewPass(
+    mode: ReviewMode,
+    ctx: StrategyContext,
+    backlogKey?: string,
+    native?: NativeReviewPassOptions,
+    source?: NativeReviewSource,
+    pressureRecovery = false,
+    trigger: ReviewWriteTrigger = 'unknown',
+  ): { started: boolean; promise: Promise<MemoryReviewOutcome | MemoryReviewFailure> } {
+    const notStarted = (promise: Promise<MemoryReviewOutcome | MemoryReviewFailure>) => ({ started: false, promise });
+    if (this.activeReviewPromise) {
+      return notStarted(this.activeReviewPromise);
+    }
+    const halted = this.coordinator.getUnreconciledWrite();
+    if (halted) {
+      return notStarted(Promise.resolve({
+        ok: false,
+        reason:
+          `Memory Review stopped: ambiguous OKFy write outcome for ${halted.conceptId}` +
+          `${halted.operationId ? ` (op=${halted.operationId})` : ''}; ` +
+          `reconcile bundle before restart`,
+        writeOutcome: 'unknown',
+        conceptId: halted.conceptId,
+        ...(halted.operationId ? { operationId: halted.operationId } : {}),
+      }));
+    }
+    if (this.coordinator.isStopped() || this.detached) {
+      return notStarted(Promise.resolve({ ok: false, reason: 'Memory Review stopped during shutdown/detach', withdrawn: true }));
+    }
+    if (mode !== 'overflow' && this.coordinator.isHostQuiesced()) {
+      return notStarted(Promise.resolve({ ok: false, reason: 'Memory Review skipped while host is quiesced', withdrawn: true }));
+    }
+    if (mode === 'native' && !native) {
+      return notStarted(Promise.resolve({ ok: false, reason: 'Native Memory Review requires an assembled ordinary request' }));
+    }
+    this.assertStore();
+    if (!ctx.membrane) {
+      return notStarted(Promise.resolve({ ok: false, reason: 'no Membrane instance available for Memory Review' }));
+    }
+
+    const snap = {
+      branch: this.branch!,
+      anchor: this.state.anchor,
+      reviewedThroughSequence: this.state.reviewedThroughSequence,
+      activeGen: this.state.activeGeneration.gen,
+      activeCoreSha256: this.state.activeGeneration.coreSha256,
+      pendingGen: this.state.pendingGeneration?.gen ?? null,
+      pendingCoreSha256: this.state.pendingGeneration?.coreSha256 ?? null,
+      pendingSharedNoteId: this.state.pendingGeneration?.sharedNote?.id ?? null,
+      pendingSharedNoteSha256: this.state.pendingGeneration?.sharedNote?.sha256 ?? null,
+    };
+
+    const estimateTokens = (m: StoredMessage) => ctx.messageStore.estimateTokens(m);
+    // v1 window: an ordinary turn does not withdraw the pass (ordinary
+    // selects are refused while it runs) and signed reasoning is eligible.
+    // One opened without the hold (v1EarlyStartFraction) is the exception:
+    // ordinary turns run beside it and withdraw it, as for any unheld pass.
+    const v1 = mode === 'native' && native?.offeredBoundary === true;
+    const yields = v1 && !native?.hold;
+    // A native pass over a bounded source reviews exactly the rows its
+    // request was assembled over: the frontier, its digest and its credit
+    // stop at the source's end, and reviewed rows before it are not part of
+    // the request. The window itself (anchor, stored rows) is untouched.
+    const sourceStart = source?.startSequence ?? snap.anchor;
+    const activeMessages = this.v1Rows(ctx.messageStore.getAll().filter(
+      (m) => m.sequence >= sourceStart && (source === undefined || m.sequence <= source.endSequence),
+    ));
+    const initialUncertain = this.effectiveUncertainSequences(ctx.messageStore, activeMessages);
+
+    // What the request exposes and what must stay valid are different spans.
+    // The rows before a bounded source (already reviewed, still in the active
+    // window) are not sent, named or credited by this pass, but its credit
+    // extends a frontier that stands on them: every active row from the
+    // anchor through the source's end must remain what it was, complete,
+    // contiguous and neither held nor uncertain, exactly as a pass over the
+    // whole window requires. Read from the store, never from the request.
+    const activeAncestry = (): { maxSafeSequence: Sequence; sourceDigest: string } => {
+      const rows = this.v1Rows(ctx.messageStore.getAll().filter((m) => m.sequence >= snap.anchor));
+      return computeReviewPrefixDigest(
+        rows,
+        snap.anchor,
+        snap.reviewedThroughSequence,
+        estimateTokens,
+        this.effectiveUncertainSequences(ctx.messageStore, rows),
+        source!.endSequence,
+        v1,
+      );
+    };
+    let ancestryBase: { maxSafeSequence: Sequence; sourceDigest: string } | null = null;
+    if (source) {
+      ancestryBase = activeAncestry();
+      if (ancestryBase.maxSafeSequence <= snap.reviewedThroughSequence) {
+        // Held, uncertain or incomplete before the source already: nothing
+        // this pass could be credited for, so nothing is sent.
+        this.nativePassFailed(mode, backlogKey, true);
+        return notStarted(Promise.resolve({
+          ok: false,
+          reason: 'Reviewed history before the Review source is held, uncertain or incomplete; pass not started',
+        }));
+      }
+    }
+
+    const revalidateStateIntegrity = (
+      expectedMaxSafeSeq: Sequence,
+      expectedSourceDigest: string,
+      opts: { requireReviewClientOpen: boolean },
+    ): ReviewPreWriteRevalidation => {
+      if (this.detached || this.storageFault || !this.store) {
+        return { ok: false, reason: 'Memory store detached or faulted during Review', withdrawn: true, code: 'store-detached' };
+      }
+      if (this.coordinator.isStopped()) {
+        return { ok: false, reason: 'Bundle memory module stopped during Review', withdrawn: true, code: 'module-stopped' };
+      }
+      if (opts.requireReviewClientOpen && !this.coordinator.reviewMemory) {
+        return { ok: false, reason: 'Bundle memory review client closed during Review', withdrawn: true, code: 'review-client-closed' };
+      }
+      if (this.coordinator.hasUnreconciledWrite()) {
+        return { ok: false, reason: 'Unreconciled OKFy write latched during Review', code: 'write-latched' };
+      }
+      try {
+        const branch = this.store.currentBranch();
+        if (branch.name !== snap.branch || (native?.branch.id !== undefined && branch.id !== native.branch.id)) {
+          return { ok: false, reason: 'Chronicle branch changed during Review', code: 'branch-changed' };
+        }
+      } catch (err) {
+        return { ok: false, reason: `Chronicle store unreadable during Review: ${err}`, code: 'store-unreadable' };
+      }
+      if (!this.coordinator.refreshAndVerifyDna().ok) {
+        return { ok: false, reason: 'Verified DNA unavailable during Review', code: 'dna-unavailable' };
+      }
+      if (
+        this.state.anchor !== snap.anchor ||
+        this.state.reviewedThroughSequence !== snap.reviewedThroughSequence ||
+        this.state.activeGeneration.gen !== snap.activeGen ||
+        this.state.activeGeneration.coreSha256 !== snap.activeCoreSha256 ||
+        (this.state.pendingGeneration?.gen ?? null) !== snap.pendingGen ||
+        (this.state.pendingGeneration?.coreSha256 ?? null) !== snap.pendingCoreSha256 ||
+        (this.state.pendingGeneration?.sharedNote?.id ?? null) !== snap.pendingSharedNoteId ||
+        (this.state.pendingGeneration?.sharedNote?.sha256 ?? null) !== snap.pendingSharedNoteSha256 ||
+        this.coordinator.getActiveGeneration().gen !== snap.activeGen ||
+        this.coordinator.getActiveGeneration().coreSha256 !== snap.activeCoreSha256 ||
+        (this.coordinator.getPendingGeneration()?.gen ?? null) !== snap.pendingGen ||
+        (this.coordinator.getPendingGeneration()?.coreSha256 ?? null) !== snap.pendingCoreSha256 ||
+        (this.coordinator.getPendingGeneration()?.sharedNote?.id ?? null) !== snap.pendingSharedNoteId ||
+        (this.coordinator.getPendingGeneration()?.sharedNote?.sha256 ?? null) !== snap.pendingSharedNoteSha256
+      ) {
+        return { ok: false, reason: 'Memory frontier or generation changed during Review (stale pass)', code: 'frontier-changed' };
+      }
+      let liveMessages: StoredMessage[];
+      let liveUncertain: ReadonlySet<Sequence>;
+      try {
+        liveMessages = this.v1Rows(ctx.messageStore.getAll().filter((m) => m.sequence >= sourceStart));
+        liveUncertain = this.effectiveUncertainSequences(ctx.messageStore, liveMessages);
+      } catch (err) {
+        return { ok: false, reason: `Chronicle store unreadable during Review: ${err}`, code: 'store-unreadable' };
+      }
+      const livePrefix = computeReviewPrefixDigest(
+        liveMessages,
+        snap.anchor,
+        snap.reviewedThroughSequence,
+        estimateTokens,
+        liveUncertain,
+        expectedMaxSafeSeq,
+        v1,
+      );
+      if (
+        livePrefix.maxSafeSequence !== expectedMaxSafeSeq ||
+        livePrefix.sourceDigest !== expectedSourceDigest
+      ) {
+        return {
+          ok: false,
+          reason: 'Review source prefix changed, became held/uncertain, or lost contiguity during pass',
+          code: livePrefix.maxSafeSequence !== expectedMaxSafeSeq ? 'prefix-frontier-moved' : 'prefix-content-changed',
+        };
+      }
+      if (ancestryBase) {
+        let ancestry: { maxSafeSequence: Sequence; sourceDigest: string };
+        try {
+          ancestry = activeAncestry();
+        } catch (err) {
+          return { ok: false, reason: `Chronicle store unreadable during Review: ${err}`, code: 'store-unreadable' };
+        }
+        if (
+          ancestry.maxSafeSequence < expectedMaxSafeSeq ||
+          ancestry.maxSafeSequence !== ancestryBase.maxSafeSequence ||
+          ancestry.sourceDigest !== ancestryBase.sourceDigest
+        ) {
+          return {
+            ok: false,
+            reason:
+              'Reviewed history before the Review source changed, became held/uncertain, or lost contiguity during pass ' +
+              '(those rows were not part of this request)',
+            code: 'ancestry-changed',
+          };
+        }
+      }
+      return { ok: true };
+    };
+
+    // New-work gate: enforced before dispatching an OKFy write and before crediting
+    // a no-write pass. Includes host quiesce and module-stop holds unchanged.
+    const revalidateNewWork = (
+      expectedMaxSafeSeq: Sequence,
+      expectedSourceDigest: string,
+    ): ReviewPreWriteRevalidation => {
+      if (this.detached || this.storageFault || !this.store) {
+        return { ok: false, reason: 'Memory store detached or faulted during Review', withdrawn: true, code: 'store-detached' };
+      }
+      if (this.coordinator.isStopped()) {
+        return { ok: false, reason: 'Bundle memory module stopped during Review', withdrawn: true, code: 'module-stopped' };
+      }
+      if (mode !== 'overflow' && this.coordinator.isHostQuiesced()) {
+        return { ok: false, reason: `Host quiesced during ${mode} Review`, withdrawn: true, code: 'host-quiesced' };
+      }
+      return revalidateStateIntegrity(expectedMaxSafeSeq, expectedSourceDigest, { requireReviewClientOpen: false });
+    };
+
+    const holdEnded = (): boolean => native?.hold?.signal.aborted === true;
+    const HOLD_ENDED: ReviewPreWriteRevalidation = {
+      ok: false,
+      reason: 'Native Memory Review withdrawn: its hold on ordinary starts ended (timeout or stop)',
+      code: 'hold-ended',
+      withdrawn: true,
+    };
+
+    // Ordinary priority for the native pass. Checked before every new effect
+    // the pass would start: each further model round, each private read call,
+    // dispatching each write of a plan, and crediting a no-write outcome. An ordinary turn
+    // that became active (or parked on admission) withdraws the pass; nothing
+    // is credited and the backlog is assessed again once the resident is idle.
+    // Not checked when finalizing a write already dispatched (below): that is
+    // the receipt of an effect in flight, not a new one.
+    const revalidateNativeYield = (): ReviewPreWriteRevalidation => {
+      if (mode !== 'native') return { ok: true };
+      // v1: once AF's hold has ended (its timeout, stop), the parked wake may
+      // start: the pass starts nothing more and anything still arriving
+      // (a late round, a read already taken) is discarded.
+      if (holdEnded()) return HOLD_ENDED;
+      // v1Snapshot: an ordinary turn beside the pass does not end it. A pressure episode does, as it ends
+      // any pass without the hold: a turn is held, and its recovery takes the window through B whole.
+      if (native?.snapshot === true && this.admissionPressure) {
+        return { ok: false, reason: 'Native Memory Review withdrawn: a held turn has priority', withdrawn: true, code: 'ordinary-priority' };
+      }
+      if ((!v1 || yields) && native?.snapshot !== true && this.coordinator.isTurnActiveOrParked()) {
+        return { ok: false, reason: 'Native Memory Review withdrawn: an ordinary turn has priority', withdrawn: true, code: 'ordinary-priority' };
+      }
+      // Ordinary work that ran and stored something since the base was
+      // assembled (e.g. a turn admitted while a round waited): never advance.
+      let fenced: boolean;
+      try {
+        fenced = native?.fence !== undefined &&
+          this.nativeFence(ctx, native.fenceThrough) !== native.fence;
+      } catch {
+        fenced = true;
+      }
+      return fenced
+        ? { ok: false, reason: 'Native Memory Review withdrawn: ordinary work was stored since its request was assembled', withdrawn: true, code: 'fence-moved' }
+        : { ok: true };
+    };
+    const revalidateNewEffect = (
+      expectedMaxSafeSeq: Sequence,
+      expectedSourceDigest: string,
+    ): ReviewPreWriteRevalidation => {
+      const yielded = revalidateNativeYield();
+      return yielded.ok ? revalidateNewWork(expectedMaxSafeSeq, expectedSourceDigest) : yielded;
+    };
+
+    // Finalization gate for an already-dispatched OKFy write that returned a credible
+    // native direct receipt: do not reject solely because the host entered quiesce
+    // after write dispatch. All store ownership/branch, DNA, generation, prefix/holds,
+    // uncertainty, storage/readability, detach/closed, and module-stop checks remain
+    // enforced; module-stopped and teardown races are NOT assumed safe to finalize.
+    // v1: not after AF's hold ended either. The write already dispatched is
+    // not undone or replayed: its journal is kept and Review stops for
+    // reconciliation (the caller's credit-not-finalized path).
+    const revalidateConfirmedWriteFinalization = (
+      expectedMaxSafeSeq: Sequence,
+      expectedSourceDigest: string,
+    ): ReviewPreWriteRevalidation =>
+      holdEnded() ? HOLD_ENDED
+        : revalidateStateIntegrity(expectedMaxSafeSeq, expectedSourceDigest, { requireReviewClientOpen: true });
+
+    let preWriteValidated: { maxSafeSequence: Sequence; sourceDigest: string; writtenConceptId?: string } | null = null;
+
+    // The first row of this pass's source, for the record of its writes: the first stored row after what a
+    // credit or a gap already handled (the stretch a credit's timeline entry names, v1TimelineCredit).
+    const sourceFirst = this.v1TimelineSpan(
+      (this.state.v1Gaps ?? []).reduce((max, gap) => Math.max(max, gap.throughSequence), this.state.reviewedThroughSequence) + 1,
+      Number.MAX_SAFE_INTEGER,
+    ).first;
+    let nativePassCode: NativeReviewPassCode = 'internal-failure';
+    const passOrdinal = mode === 'native' ? ++this.nativePassOrdinal : 0;
+    let nativePassStage: NativeReviewPassStage = { pass: passOrdinal };
+    this.activeReviewMode = mode;
+    this.activeReviewV1 = v1;
+    this.activeReviewHold = native?.hold ?? null;
+    this.activeReviewYields = yields;
+    this.coordinator.setReviewInFlight(true);
+    const run = runMemoryReview(this.coordinator, {
+      messages: activeMessages,
+      reviewedThroughSequence: snap.reviewedThroughSequence,
+      anchor: snap.anchor,
+      membrane: ctx.membrane,
+      model: this.model,
+      estimateTokens,
+      uncertainSequences: initialUncertain,
+      writeOrigin: { trigger, ...(sourceFirst !== null ? { fromSequence: sourceFirst } : {}) },
+      revalidateBeforeRead: (maxSeq, digest) => revalidateNewEffect(maxSeq, digest),
+      ...(native ? {
+        native,
+        writeJournal: { save: (journal: ReviewWriteJournal | null) => this.saveReviewWriteJournal(journal) },
+      } : {}),
+      revalidateBeforeWrite: (maxSeq, digest, writtenConceptId) => {
+        const res = revalidateNewEffect(maxSeq, digest);
+        if (res.ok) {
+          preWriteValidated = { maxSafeSequence: maxSeq, sourceDigest: digest, writtenConceptId };
+        }
+        return res;
+      },
+    }).then((settled): MemoryReviewOutcome | MemoryReviewFailure => {
+      // v1: a round cut off because AF's hold ended (its stream cancelled)
+      // is a withdrawal, not a failed pass; a write outcome keeps its own report.
+      const outcome = !settled.ok && !settled.withdrawn && settled.writeOutcome === undefined && holdEnded()
+        ? { ...settled, withdrawn: true as const }
+        : settled;
+      if (mode === 'native' && (outcome.ok || !outcome.withdrawn)) this.nativeWithdrawStreak = 0;
+      if (mode === 'native') this.lastNativeSignedThinkingWitness = outcome.nativeSignedThinkingWitness ?? null;
+      if (mode === 'native') {
+        nativePassStage = {
+          pass: passOrdinal,
+          ...(!outcome.ok && outcome.nativeFailureDetail ? { detail: outcome.nativeFailureDetail } : {}),
+          ...(!outcome.ok && outcome.nativeFailureRound ? { round: outcome.nativeFailureRound } : {}),
+          ...(!outcome.ok && outcome.nativeFailureCause ? { cause: outcome.nativeFailureCause } : {}),
+          ...(!outcome.ok && outcome.nativeLookupLimit ? { lookupLimit: outcome.nativeLookupLimit } : {}),
+          ...(outcome.nativeCorrection ? { correction: outcome.nativeCorrection } : {}),
+          ...(outcome.ok && outcome.incompleteEvidence ? { truncatedReads: outcome.incompleteEvidence.truncatedReads } : {}),
+        };
+      }
+      if (!outcome.ok) {
+        if (mode === 'native') {
+          nativePassCode = outcome.withdrawn ? 'withdrawn'
+            : outcome.nativeBudgetStop ? 'round-exceeds-ceiling'
+            : outcome.nativeCreditWithheld ? 'credit-unproven'
+            : outcome.writeOutcome === 'unknown' ? 'write-unconfirmed'
+            : outcome.writeOutcome === 'partial' ? 'write-incomplete'
+            : outcome.nativeFailureCode ?? 'pass-failed';
+          // A plan whose write record could not be saved before its first
+          // dispatch sent nothing, but left this strategy in a storage fault
+          // that refuses every later pass: reported as that, not as a plan
+          // refusal that newer history would make eligible again.
+          if (nativePassCode === 'plan-write-preflight-failed' && this.storageFault) nativePassCode = 'persistence-failed';
+        }
+        if (outcome.nativeBudgetStop) this.nativeAlertCode = 'round-exceeds-ceiling';
+        if (outcome.nativeCreditWithheld) {
+          this.nativeAlert('credit-unproven', NATIVE_CREDIT_UNPROVEN_REASON, {
+            ...outcome.nativeCreditWithheld,
+            reviewedThroughSequence: this.state.reviewedThroughSequence,
+          });
+        }
+        if (mode !== 'overflow' && !outcome.withdrawn && !this.coordinator.hasUnreconciledWrite()) {
+          this.nativePassFailed(
+            mode,
+            backlogKey,
+            outcome.writeOutcome !== 'unknown' && !outcome.nativeBudgetStop && !outcome.nativeCreditWithheld,
+          );
+        }
+        if (mode === 'native' && outcome.withdrawn) this.scheduleNativeReassessment();
+        return outcome;
+      }
+
+      const hasConfirmedWriteReceipt =
+        typeof outcome.gitCommit === 'string' &&
+        /^[0-9a-f]{40,64}$/.test(outcome.gitCommit) &&
+        outcome.pendingGeneration !== null &&
+        outcome.pendingGeneration.gitCommit === outcome.gitCommit &&
+        typeof preWriteValidated?.writtenConceptId === 'string';
+
+      const creditCheck =
+        preWriteValidated && preWriteValidated.maxSafeSequence === outcome.reviewedThroughSequence
+          ? hasConfirmedWriteReceipt
+            ? revalidateConfirmedWriteFinalization(outcome.reviewedThroughSequence, preWriteValidated.sourceDigest)
+            : outcome.gitCommit === null
+              // No write dispatched: crediting is a new effect, so priority applies.
+              ? revalidateNewEffect(outcome.reviewedThroughSequence, preWriteValidated.sourceDigest)
+              // A dispatched write without a confirmed receipt: finalization of
+              // an effect in flight; priority does not withdraw it.
+              : revalidateNewWork(outcome.reviewedThroughSequence, preWriteValidated.sourceDigest)
+          : { ok: false, reason: 'missing review source digest for credit revalidation', code: 'credit-source-missing' };
+      if (!creditCheck.ok) {
+        nativePassCode = creditCheck.withdrawn ? 'withdrawn' : 'credit-revalidation-refused';
+        if (mode === 'native' && !creditCheck.withdrawn && creditCheck.code) {
+          nativePassStage = { ...nativePassStage, detail: creditCheck.code };
+        }
+        if (outcome.gitCommit !== null) {
+          const durable = this.blockReviewWriteJournal('credit-not-finalized');
+          const haltedWrite = this.coordinator.recordUnreconciledWrite({
+            conceptId: preWriteValidated?.writtenConceptId ?? 'unknown',
+            reviewedThroughSequence: snap.reviewedThroughSequence,
+            anchor: snap.anchor,
+            ...(durable ? { durable, cause: 'credit-not-finalized' as const } : {}),
+          });
+          return {
+            ok: false,
+            reason: creditCheck.reason ?? 'stale pass after OKFy write',
+            writeOutcome: 'unknown',
+            conceptId: haltedWrite.conceptId,
+          };
+        }
+        if (mode !== 'overflow' && !creditCheck.withdrawn) {
+          this.nativePassFailed(mode, backlogKey, true);
+        }
+        if (mode === 'native' && creditCheck.withdrawn) this.scheduleNativeReassessment();
+        return {
+          ok: false,
+          reason: creditCheck.reason ?? 'stale pass before credit',
+          revalidationCode: creditCheck.code ?? 'credit-source-missing',
+          ...(creditCheck.withdrawn ? { withdrawn: true } : {}),
+        };
+      }
+
+      this.assertStore();
+      const prevState = this.state;
+      // If a v1 pressure episode stands, update its confirmedEffects in this
+      // same atomic state write so a crash after credit never loses or
+      // miscounts confirmed writes. A non-pressure credit (or an outcome with
+      // no confirmedWrites) drops confirmedEffects so the episode reports
+      // unknown rather than guessing.
+      const pressure = this.admissionPressure;
+      let nextPressureEffects: PersistedV1ConfirmedEffects | undefined;
+      let pressureUpdate: { v1Pressure?: PersistedV1Pressure | null } = {};
+      if (pressure) {
+        if (pressureRecovery && pressure.confirmedEffects && outcome.confirmedWrites) {
+          nextPressureEffects = {
+            creditedPasses: pressure.confirmedEffects.creditedPasses + 1,
+            notesCreated: pressure.confirmedEffects.notesCreated + outcome.confirmedWrites.notesCreated,
+            notesUpdated: pressure.confirmedEffects.notesUpdated + outcome.confirmedWrites.notesUpdated,
+            coreCreated: pressure.confirmedEffects.coreCreated + outcome.confirmedWrites.coreCreated,
+            coreUpdated: pressure.confirmedEffects.coreUpdated + outcome.confirmedWrites.coreUpdated,
+          };
+          if (prevState.v1Pressure) {
+            pressureUpdate = {
+              v1Pressure: { ...prevState.v1Pressure, confirmedEffects: { ...nextPressureEffects } },
+            };
+          }
+        } else if (prevState.v1Pressure?.confirmedEffects !== undefined) {
+          const { confirmedEffects: _dropped, ...rest } = prevState.v1Pressure;
+          pressureUpdate = { v1Pressure: rest };
+        }
+      }
+      // One state write credits the plan and removes its journal together.
+      // A v1 window pass's owed move is saved in the same write (v1AutoStart),
+      // so a restart before the next ordinary select does not lose it.
+      // nativeReview.v1Timeline: the credited stretch's entry is owed by this same write.
+      this.state = this.withV1Timeline({
+        ...withWriteJournal(prevState, null),
+        ...pressureUpdate,
+        reviewedThroughSequence: outcome.reviewedThroughSequence,
+        pendingGeneration: outcome.pendingGeneration,
+        // nativeReview.v1Handoff: the pass's handoff rides with the move, for the window that move opens.
+        ...(v1 && this.v1Auto ? { v1WindowMove: {
+          throughSequence: outcome.reviewedThroughSequence,
+          ...(this.config.nativeReview.v1Handoff && outcome.handoff !== undefined ? { handoff: outcome.handoff } : {}),
+          // nativeReview.v1Snapshot: ordinary turns could run beside this pass, so its handoff may be older than rows after B.
+          ...(this.config.nativeReview.v1Handoff && outcome.handoff !== undefined && native?.snapshot === true ? { asOfBoundary: true as const } : {}),
+        } } : {}),
+        // nativeReview.v1HandoffWake: the wake of that move is owed by the same write.
+        ...this.v1HandoffWakeAtCredit(v1 === true && this.v1Auto, outcome.handoff, outcome.reviewedThroughSequence, outcome.needWake === true,
+          yields),
+      }, this.v1TimelineCredit(prevState, outcome));
+      try {
+        this.persistState();
+      } catch (err) {
+        nativePassCode = 'persistence-failed';
+        if (mode === 'native') this.state = prevState;
+        if (outcome.gitCommit !== null) {
+          const durable = prevState.reviewWriteJournal != null;
+          const haltedWrite = this.coordinator.recordUnreconciledWrite({
+            conceptId: preWriteValidated?.writtenConceptId ?? 'unknown',
+            reviewedThroughSequence: prevState.reviewedThroughSequence,
+            anchor: prevState.anchor,
+            ...(durable ? { durable, cause: 'credit-not-finalized' as const } : {}),
+          });
+          return {
+            ok: false as const,
+            reason: String(err),
+            writeOutcome: 'unknown' as const,
+            conceptId: haltedWrite.conceptId,
+          };
+        }
+        throw err;
+      }
+      this.flushV1Timeline();
+      // v1HandoffWake "hint": what the Review said of this handoff, as a fixed label (nothing of its text).
+      if (this.config.nativeReview.v1HandoffWake === 'hint' && v1 === true && this.v1Auto && outcome.handoff !== undefined) {
+        console.error(`[bundle-memory] v1 handoff wake hint (through=${outcome.reviewedThroughSequence}): ${outcome.needWake === true ? 'yes' : 'no'}`);
+      }
+      if (pressure) {
+        pressure.confirmedEffects = nextPressureEffects;
+      }
+      this.coordinator.setPendingGeneration(outcome.pendingGeneration);
+      this.lastProactiveAttemptedKey = null;
+      this.lastNativeAttemptedKey = null;
+      this.nativeBlockedRetry = null;
+      if (v1) this.v1WindowBoundary = outcome.reviewedThroughSequence;
+      // v1Snapshot: a turn alive now began on the window as it is, and ends on it.
+      if (v1) this.v1MoveTurnAlive = native?.snapshot === true && this.coordinator.isTurnActiveOrParked();
+      if (mode === 'native') {
+        nativePassCode = 'credited';
+        this.clearNativeAlert(`Native Memory Review completed through sequence ${outcome.reviewedThroughSequence}`);
+      }
+      return outcome;
+    }).catch((err): MemoryReviewFailure => {
+      if (err instanceof CompressionWithdrawn) {
+        if (nativePassCode === 'internal-failure') nativePassCode = 'withdrawn';
+        return { ok: false, reason: err.message, withdrawn: true, withdrawnError: err };
+      }
+      if (mode !== 'overflow' && !this.coordinator.hasUnreconciledWrite()) {
+        this.markAttempted(mode, backlogKey);
+      }
+      return { ok: false, reason: String(err) };
+    }).finally(() => {
+      this.coordinator.setReviewInFlight(false);
+      this.activeReviewPromise = null;
+      this.activeReviewMode = null;
+      this.activeReviewV1 = false;
+      this.activeReviewHold = null;
+      this.activeReviewYields = false;
+      // A yielding pass that ended beside a pressure episode (withdrawn by
+      // the held turn's input) leaves no reassessment delay behind: the
+      // episode's recovery starts at the next tick, on its own bounded attempts.
+      if (yields && this.admissionPressure) this.nativeDeclineRetryAt = null;
+      if (mode === 'native') this.coordinator.recordNativeReviewPass(nativePassCode, pressureRecovery, nativePassStage);
+    });
+
+    this.activeReviewPromise = run;
+    return { started: true, promise: run };
+  }
+
+  /**
+   * nativeReview.v1Snapshot: a round of the pass is sent only while no ordinary turn is alive (the
+   * framework withdraws one sent beside a turn, before its transport). Returns once none is alive,
+   * looking again every V1_SNAPSHOT_TURN_POLL_MS, or at once when the pass is to stop anyway (a pressure
+   * episode, a stop, a detach, a storage fault, a quiesced Host): the round's own checks, made right
+   * after, say so. After V1_SNAPSHOT_TURN_WAIT_MAX_MS it returns too, and the round is tried as it is.
+   * It ends no turn and asks the framework for nothing.
+   */
+  private async v1SnapshotQuiet(): Promise<void> {
+    const since = this.now();
+    while (this.coordinator.isTurnActiveOrParked()) {
+      if (this.admissionPressure || this.detached || this.storageFault || this.coordinator.isStopped() ||
+          this.coordinator.isHostQuiesced()) return;
+      if (this.now() - since >= V1_SNAPSHOT_TURN_WAIT_MAX_MS) return;
+      await new Promise<void>((resolve) => setTimeout(resolve, V1_SNAPSHOT_TURN_POLL_MS));
+    }
+  }
+
+  /**
+   * nativeReview.v1SnapshotBeside: the framework refused a round of the pass at admission, before its
+   * transport, for `reason`. Waits V1_BESIDE_DEFER_WAIT_MS and returns true: the same round may then be
+   * tried again, after the round's own checks (they end the pass on a pressure episode, a stop, a
+   * detach, a storage fault, a quiesced Host or a changed cut). Returns false, without waiting, when the
+   * pass has already waited V1_SNAPSHOT_TURN_WAIT_MAX_MS over such refusals: the refusal then ends the
+   * pass withdrawn. It ends no turn and asks the framework for nothing. The log line is the fixed
+   * reason, once per change of it.
+   */
+  private async v1BesideDeferred(wait: V1BesideWait, reason: PrivateRoundDeferral): Promise<boolean> {
+    if (wait.waitedMs >= V1_SNAPSHOT_TURN_WAIT_MAX_MS) return false;
+    if (wait.reason !== reason) {
+      wait.reason = reason;
+      console.error(`[bundle-memory] v1 Review round deferred before transport: ${reason}`);
+    }
+    const from = this.now();
+    await new Promise<void>((resolve) => setTimeout(resolve, V1_BESIDE_DEFER_WAIT_MS));
+    wait.waitedMs += Math.max(0, this.now() - from);
+    return true;
+  }
+
+  /** nativeReview.v1GapReview: a held turn or a detach has priority: end a late Review's model round in flight (never a write). */
+  private v1LateYield(): void {
+    if (this.v1LateAbort && !this.v1LateWriting) this.v1LateAbort.abort();
+  }
+
+  /** nativeReview.v1GapReview: how the last late Review of this process ended, and the gaps it will not try again. Codes and numbers only. */
+  getV1LateReviewStatus(): V1LateReviewStatus {
+    return { last: this.v1LateLast ? { ...this.v1LateLast } : null, tried: [...this.v1LateTried].sort((a, b) => a - b) };
+  }
+
+  /**
+   * nativeReview.v1GapReview: the timeline as the late Review reads it: what is stored, and what the state
+   * still owes it. Entries are never changed and each takes the next number, so the list is read again only
+   * when that number moved.
+   */
+  private v1LateEntries(): V1TimelineEntry[] {
+    const next = this.state.v1Timeline?.next ?? 0;
+    if (this.v1LateEntriesCache?.next === next) return this.v1LateEntriesCache.entries;
+    const stored = this.getV1Timeline();
+    const entries = [...stored, ...(this.state.v1Timeline?.owed ?? []).filter((entry) => entry.ordinal >= stored.length)];
+    this.v1LateEntriesCache = { next, entries };
+    return entries;
+  }
+
+  /**
+   * nativeReview.v1GapReview: the gap a late Review would take now, or null: the oldest gap with no late
+   * Review's entry that this process has not tried, when no Review runs, no pressure episode stands, no
+   * write awaits reconciliation and the timeline can be written. The Host waits for no idle time and for no
+   * ordinary turn; when the tick that asks comes is the framework's (none while the resident's provider
+   * request is in flight). One answer for readiness (AF ticks only a strategy with work) and for the start.
+   */
+  private v1LateDue(): V1TimelineGap | null {
+    const cfg = this.config.nativeReview;
+    if (!cfg.v1GapReview || !cfg.v1Timeline || this.v1TimelineOff || this.v1TimelineFault || this.v1LateRouteOff) return null;
+    if (this.activeReviewPromise || this.detached || this.storageFault || !this.store) return null;
+    if (this.coordinator.isStopped() || this.coordinator.isHostQuiesced() || this.coordinator.hasUnreconciledWrite()) return null;
+    if (this.admissionPressure) return null;
+    if (!this.coordinator.config.readBeforeWrite.enabled || this.state.v1Timeline?.skipped) return null;
+    const now = this.now();
+    if (now < this.v1LateNotBefore) return null;
+    let entries: V1TimelineEntry[];
+    try {
+      entries = this.v1LateEntries();
+    } catch {
+      return null;
+    }
+    const reviewed = new Set<number>();
+    for (const entry of entries) if (entry.kind === 'credited' && entry.late) reviewed.add(entry.late.gap);
+    return entries.find((entry): entry is V1TimelineGap =>
+      entry.kind === 'gap' && !reviewed.has(entry.ordinal) && !this.v1LateTried.has(entry.ordinal)) ?? null;
+  }
+
+  /**
+   * nativeReview.v1GapReview: one late Review, of the oldest gap of the timeline that has none.
+   *
+   * - Started from a tick that started nothing else, with no pressure episode, no write awaiting
+   *   reconciliation, and a timeline that can be written; the Host waits for no idle time.
+   * - The request is the Host's own: the memory pack and the stretch as late-transcript.ts shortens it. No
+   *   resident request and no tool definitions; notes are read and written through the Review protocol.
+   * - It holds the Review slot as a yielding pass: ordinary turns inside the window's room run beside it on
+   *   the unchanged window and neither end it nor wait for it. A start whose window is over its room, and a
+   *   pressure episode (a held turn; the tick of AF's budget hold says so), end its model round, and before
+   *   its first write every effect is refused while an episode stands; from the first write on the plan is
+   *   finished (a plan cut short would stop Memory Review for reconciliation).
+   * - Its rounds by the agent's own route still wait at the framework's gate while the resident's provider
+   *   request is in flight (AF's auxiliary admission); a round already sent is not touched.
+   * - Its writes meet the resident's own only in OKFy: each carries the digest the pass read as its base,
+   *   and OKFy refuses one whose note has moved. Such a pass records nothing and sends that write never
+   *   again; the gap is taken again later (V1_LATE_CONFLICT_ATTEMPTS), by a new pass that reads and decides
+   *   anew. Only a pass with no confirmed write is taken again so: when notes of the plan were confirmed
+   *   before a later write was refused or not sent, they are kept, no entry is recorded, and this process
+   *   leaves the gap (`failed`, a label ending in `-partial`).
+   * - It moves nothing: the reviewed frontier, the window and the next window's handoff stay as they are.
+   *   One state write removes the write journal, keeps the pending generation the writes made and owes the
+   *   timeline one entry with the gap's stretch and the gap entry's number. Nothing is recorded for a pass
+   *   that was withdrawn or failed; the gap is then tried again later (withdrawn) or left for the next
+   *   process (failed).
+   */
+  private async startV1LateReview(ctx: StrategyContext): Promise<void> {
+    if (!ctx.membrane) return;
+    const gap = this.v1LateDue();
+    if (!gap) return;
+    const startedAt = this.now();
+    // The configured route (v1GapReviewProvider / v1GapReviewModel) is not there: the gap stays open, with
+    // the reason in the status, one log line and one notice. Nothing is sent by the agent's own route, and
+    // this process asks no more (the route is fixed at start).
+    const route = this.coordinator.lateReviewRoute();
+    if (route.kind === 'unavailable') {
+      this.v1LateLast = { gap: gap.ordinal, outcome: 'route-unavailable', code: route.code };
+      this.v1LateRouteOff = true;
+      this.coordinator.reportLateReviewRouteUnavailable(route.provider, route.code);
+      return;
+    }
+    const membrane = route.kind === 'own' ? route.membrane : ctx.membrane;
+    const model = route.kind === 'own' ? route.model : this.model;
+    let entries: V1TimelineEntry[];
+    let all: StoredMessage[];
+    try {
+      entries = this.v1LateEntries();
+      all = this.v1Rows(ctx.messageStore.getAll());
+    } catch {
+      // Not readable now: not asked again before the pause is over.
+      this.v1LateNotBefore = startedAt + V1_LATE_PAUSE_MS;
+      return;
+    }
+
+    // The refusal this pass's one corrective round answered (a fixed code), once the pass has ended.
+    let corrected: string | undefined;
+    const finish = (outcome: V1LateReviewOutcome, code?: string, again = false): void => {
+      this.v1LateLast = { gap: gap.ordinal, outcome, ...(code ? { code } : {}), ...(corrected ? { corrected } : {}) };
+      if (!again) this.v1LateTried.add(gap.ordinal);
+      // Fixed words, codes and numbers only.
+      const line = `[bundle-memory] v1 late Review of timeline entry ${gap.ordinal}: ${outcome}${code ? ` (${code})` : ''}` +
+        (corrected ? `, after one correction (${corrected})` : '');
+      if (outcome === 'recorded') console.log(line);
+      else console.warn(line);
+    };
+
+    const rows = all.filter((row) => row.sequence >= gap.fromSequence && row.sequence <= gap.throughSequence);
+    if (rows.length === 0) return finish('rows-missing');
+    const estimateTokens = (row: StoredMessage) => ctx.messageStore.estimateTokens(row);
+    const source = buildLateTranscript({
+      ordinal: gap.ordinal,
+      fromSequence: gap.fromSequence,
+      throughSequence: gap.throughSequence,
+      fromAt: gap.fromAt,
+      throughAt: gap.throughAt,
+      rows,
+      before: all.filter((row) => row.sequence < gap.fromSequence).slice(-V1_LATE_CONTEXT_ROWS),
+      after: all.filter((row) => row.sequence > gap.throughSequence).slice(0, V1_LATE_CONTEXT_ROWS),
+      later: entries
+        .filter((entry): entry is V1TimelineCredited & { handoff: string } =>
+          entry.ordinal > gap.ordinal && entry.kind === 'credited' && !entry.late && entry.handoff !== null)
+        .map((entry) => ({ ordinal: entry.ordinal, fromAt: entry.fromAt, throughAt: entry.throughAt, handoff: entry.handoff })),
+      estimateTokens,
+    });
+    if (!source.ok) return finish('source-too-large');
+    // gap-review-5: what this pass may read on of its own source, and what of it stands unread at the end.
+    // It reads on no more than its source left free under the source's own bound.
+    const allowance = lateSourceAllowance(source.text.length);
+    const sourceReader = new LateSourceReader(source.cuts, { pageChars: allowance, totalChars: allowance });
+
+    const snap = {
+      branch: this.branch!,
+      anchor: this.state.anchor,
+      reviewedThroughSequence: this.state.reviewedThroughSequence,
+      activeGen: this.state.activeGeneration.gen,
+      activeCoreSha256: this.state.activeGeneration.coreSha256,
+      pendingGen: this.state.pendingGeneration?.gen ?? null,
+      pendingCoreSha256: this.state.pendingGeneration?.coreSha256 ?? null,
+    };
+    const abort = new AbortController();
+    // Before each effect. `priority`: the resident's activity withdraws the pass (not once a write was dispatched).
+    const gate = (priority: boolean): ReviewPreWriteRevalidation => {
+      if (this.detached || this.storageFault || !this.store) {
+        return { ok: false, reason: 'Memory store detached or faulted during late Review', withdrawn: true, code: 'store-detached' };
+      }
+      if (this.coordinator.isStopped()) {
+        return { ok: false, reason: 'Bundle memory module stopped during late Review', withdrawn: true, code: 'module-stopped' };
+      }
+      if (this.coordinator.hasUnreconciledWrite()) {
+        return { ok: false, reason: 'Unreconciled OKFy write latched during late Review', code: 'write-latched' };
+      }
+      if (priority) {
+        if (abort.signal.aborted || this.admissionPressure) {
+          return { ok: false, reason: 'Late Memory Review withdrawn: a held turn has priority', withdrawn: true, code: 'ordinary-priority' };
+        }
+        if (this.coordinator.isHostQuiesced()) {
+          return { ok: false, reason: 'Host quiesced during late Review', withdrawn: true, code: 'host-quiesced' };
+        }
+      }
+      try {
+        if (this.store.currentBranch().name !== snap.branch) {
+          return { ok: false, reason: 'Chronicle branch changed during late Review', code: 'branch-changed' };
+        }
+      } catch {
+        return { ok: false, reason: 'Chronicle store unreadable during late Review', code: 'store-unreadable' };
+      }
+      if (!this.coordinator.refreshAndVerifyDna().ok) {
+        return { ok: false, reason: 'Verified DNA unavailable during late Review', code: 'dna-unavailable' };
+      }
+      if (
+        this.state.anchor !== snap.anchor ||
+        this.state.reviewedThroughSequence !== snap.reviewedThroughSequence ||
+        this.state.activeGeneration.gen !== snap.activeGen ||
+        this.state.activeGeneration.coreSha256 !== snap.activeCoreSha256 ||
+        (this.state.pendingGeneration?.gen ?? null) !== snap.pendingGen ||
+        (this.state.pendingGeneration?.coreSha256 ?? null) !== snap.pendingCoreSha256 ||
+        this.coordinator.getActiveGeneration().gen !== snap.activeGen ||
+        (this.coordinator.getPendingGeneration()?.gen ?? null) !== snap.pendingGen
+      ) {
+        return { ok: false, reason: 'Memory frontier or generation changed during late Review', withdrawn: true, code: 'frontier-changed' };
+      }
+      return { ok: true };
+    };
+
+    let written: string | undefined;
+    let pause = V1_LATE_PAUSE_MS;
+    this.v1LateAbort = abort;
+    this.v1LateWriting = false;
+    this.activeReviewMode = 'late';
+    this.activeReviewV1 = false;
+    this.activeReviewHold = null;
+    this.activeReviewYields = true;
+    this.coordinator.setReviewInFlight(true);
+    const run: Promise<MemoryReviewOutcome | MemoryReviewFailure> = runMemoryReview(this.coordinator, {
+      messages: rows,
+      reviewedThroughSequence: snap.reviewedThroughSequence,
+      anchor: snap.anchor,
+      membrane,
+      model,
+      estimateTokens,
+      revalidateBeforeRead: () => gate(true),
+      revalidateBeforeWrite: (_maxSeq, _digest, conceptId) => {
+        const res = gate(!this.v1LateWriting);
+        if (res.ok && conceptId !== undefined) {
+          this.v1LateWriting = true;
+          written = conceptId;
+        }
+        return res;
+      },
+      writeJournal: { save: (journal: ReviewWriteJournal | null) => this.saveReviewWriteJournal(journal) },
+      lateSource: sourceReader,
+      late: {
+        transcript: source.text, maxTokens: V1_LATE_MAX_TOKENS, signal: abort.signal,
+        ...(this.config.nativeReview.v1GapCoreReview ? {
+          coreHistory: (targets, shown) => lateCoreHistory(all, gap, entries, () => this.v1Rows(ctx.messageStore.getAll()), targets, shown, this.coordinator.getAgentName()),
+        } : {}),
+      },
+      writeOrigin: { trigger: 'gap', gap: gap.ordinal, fromSequence: gap.fromSequence, throughSequence: gap.throughSequence },
+    }).then((outcome): MemoryReviewOutcome | MemoryReviewFailure => {
+      corrected = outcome.lateCorrection;
+      if (!outcome.ok) {
+        if (outcome.writeOutcome !== undefined) finish('write-unconfirmed', outcome.writeOutcome === 'partial' ? 'write-incomplete' : 'write-unknown');
+        else if (outcome.lateNotesKept) {
+          // Notes of this plan were confirmed and are kept; a later write was refused or not sent, and
+          // nothing is unknown. No entry is recorded, so the gap stays open, and this process does not take
+          // it again: a pass that changed notes is never repeated by itself.
+          finish('failed', outcome.lateFailureCode ?? 'late-write-partial');
+        }
+        else if (outcome.withdrawn || abort.signal.aborted) finish('withdrawn', outcome.revalidationCode ?? 'ordinary-priority', true);
+        else if (outcome.revalidationCode === 'late-request-failed' && written === undefined) {
+          // The route did not answer and this pass dispatched no write: nothing was decided or sent to the
+          // bundle. Tried again after a longer pause, a bounded number of times by this process. A write
+          // that was sent and not confirmed never comes here (the branch above): that stops Memory Review
+          // for reconciliation, and nothing is repeated.
+          const failures = (this.v1LateRequestFailures.get(gap.ordinal) ?? 0) + 1;
+          this.v1LateRequestFailures.set(gap.ordinal, failures);
+          pause = V1_LATE_REQUEST_PAUSE_MS;
+          finish('failed', 'request-failed', failures < V1_LATE_REQUEST_ATTEMPTS);
+        }
+        else if (outcome.revalidationCode === undefined && outcome.lateFailureCode === V1_LATE_BASE_MOVED) {
+          // OKFy refused the first write that would have landed, because the note moved after this pass read
+          // it (the resident wrote beside it). Nothing is recorded and that write is not sent again: the gap
+          // is taken again after the pause, a bounded number of times by this process, by a pass that reads
+          // and decides anew.
+          const conflicts = (this.v1LateConflicts.get(gap.ordinal) ?? 0) + 1;
+          this.v1LateConflicts.set(gap.ordinal, conflicts);
+          if (conflicts < V1_LATE_CONFLICT_ATTEMPTS) finish('withdrawn', 'write-conflict', true);
+          else finish('failed', 'late-write-conflict');
+        }
+        else finish('failed', outcome.revalidationCode ?? outcome.lateFailureCode ?? 'pass-failed');
+        return outcome;
+      }
+      const prev = this.state;
+      // Written but not recorded: as for any Review, the journal is kept and Review stops for reconciliation.
+      const held = (reason: string, durable: boolean): MemoryReviewFailure => {
+        const halted = this.coordinator.recordUnreconciledWrite({
+          conceptId: written ?? 'unknown',
+          reviewedThroughSequence: prev.reviewedThroughSequence,
+          anchor: prev.anchor,
+          ...(durable ? { durable, cause: 'credit-not-finalized' as const } : {}),
+        });
+        finish('write-unconfirmed', 'record-not-saved');
+        return { ok: false, reason, writeOutcome: 'unknown', conceptId: halted.conceptId };
+      };
+      const check = gate(false);
+      if (!check.ok) {
+        if (outcome.gitCommit !== null) return held(check.reason ?? 'stale late pass after OKFy write', this.blockReviewWriteJournal('credit-not-finalized'));
+        finish('withdrawn', check.code ?? 'stale', true);
+        return { ok: false, reason: check.reason ?? 'stale late pass', withdrawn: true };
+      }
+      const stats = source.stats;
+      // gap-review-5, the Host's own fact, whatever the Review said: a cut text of what was said in the
+      // stretch (a message text or a call input) that it did not read to its end leaves the gap open.
+      const unread = sourceReader.unread();
+      const unreadSaid = unread.texts + unread.inputs > 0;
+      const late: V1TimelineLate = {
+        gap: gap.ordinal,
+        model,
+        ...(route.kind === 'own' ? { provider: route.provider } : {}),
+        ...(lateTranscriptShortened(stats) ? { shortened: {
+          callsLeftOut: stats.memoryReadsLeftOut + stats.repeatsLeftOut,
+          resultsCut: stats.resultsCut,
+          inputsCut: stats.inputsCut,
+          textsCut: stats.textsCut,
+          blocksNotShown: stats.blocksNotShown,
+        } } : {}),
+        ...(outcome.incomplete || unreadSaid ? { incomplete: true as const } : {}),
+        ...(sourceReader.pages > 0 ? { sourcePages: sourceReader.pages } : {}),
+        ...(unread.texts + unread.inputs + unread.results > 0 ? { unread } : {}),
+      };
+      // One state write: the journal goes, the pending generation the writes made stays, the entry is owed.
+      this.state = this.withV1Timeline({
+        ...withWriteJournal(prev, null),
+        pendingGeneration: outcome.pendingGeneration,
+      }, [{
+        kind: 'credited',
+        fromSequence: gap.fromSequence,
+        throughSequence: gap.throughSequence,
+        fromAt: gap.fromAt,
+        throughAt: gap.throughAt,
+        rows: gap.rows,
+        recordedAt: new Date(this.now()).toISOString(),
+        summary: lateEntrySummary(gap.ordinal, outcome.summary ?? '', unreadSaid ? 'unread' : outcome.incomplete === true),
+        handoff: outcome.handoff ?? null,
+        writes: (outcome.confirmedPaths ?? []).map((write) => ({ path: write.path, mode: write.mode, commit: write.commit })),
+        late,
+      }]);
+      try {
+        this.persistState();
+      } catch (err) {
+        this.state = prev;
+        if (outcome.gitCommit !== null) return held(String(err), prev.reviewWriteJournal != null);
+        finish('failed', 'persistence-failed');
+        return { ok: false, reason: String(err) };
+      }
+      this.flushV1Timeline();
+      this.coordinator.setPendingGeneration(outcome.pendingGeneration);
+      finish('recorded');
+      return outcome;
+    }).catch((err): MemoryReviewFailure => {
+      finish('failed', 'internal-failure');
+      return { ok: false, reason: String(err) };
+    }).finally(() => {
+      this.coordinator.setReviewInFlight(false);
+      this.activeReviewPromise = null;
+      this.activeReviewMode = null;
+      this.activeReviewYields = false;
+      this.v1LateAbort = null;
+      this.v1LateWriting = false;
+      this.v1LateNotBefore = this.now() + pause;
+    });
+    this.activeReviewPromise = run;
+    await run;
+  }
+
+  async tick(ctx: StrategyContext): Promise<void> {
+    this.lastStrategyCtx = ctx;
+    this.v1StallCheck();
+    // v1Snapshot: no turn is alive, so the one that was alive at a credit has ended.
+    if (this.v1MoveTurnAlive && !this.coordinator.isTurnActiveOrParked()) this.v1MoveTurnAlive = false;
+    // A held turn has priority over a late Review: its model round ends now.
+    if (this.admissionPressure) this.v1LateYield();
+    // A pressure episode that began beside a yielding pass: the held turn's
+    // stored input withdraws that pass at its next effect. This tick waits
+    // for the pass to settle and then recovers, rather than leave the held
+    // turn to a later tick.
+    if (this.activeReviewPromise && this.activeReviewYields && this.admissionPressure) {
+      await this.activeReviewPromise;
+    }
+    if (this.activeReviewPromise || this.detached || this.coordinator.isStopped()) return;
+    const pressure = this.admissionPressure;
+    if (pressure) {
+      if (pressure.recovering) return;
+      pressure.recovering = true;
+      try {
+        await this.recoverV1Pressure(ctx, pressure);
+      } catch {
+        const writeStop = this.v1PressureWriteStop();
+        if (writeStop) this.settleV1Pressure(pressure, { reason: 'write-unconfirmed', cause: writeStop });
+        else this.stopV1Pressure(pressure, 'recovery-fault');
+      } finally {
+        pressure.recovering = false;
+      }
+      return;
+    }
+    if (this.storageFault || this.coordinator.hasUnreconciledWrite()) return;
+    // v1HandoffWake: a credited pass left a handoff and nothing has happened since. Asked before any other
+    // work of this tick: the turn it starts opens the window.
+    if (this.v1HandoffWakeDue()) {
+      this.v1AskHandoffWake();
+      return;
+    }
+    if (
+      this.config.autoReviewOnBlockedRollover &&
+      this.coordinator.isOrdinaryTurnsPaused() &&
+      this.coordinator.getPauseReason() !== 'Pending pack required for rollover'
+    ) {
+      await this.triggerMemoryReview('context-full');
+      return;
+    }
+    if (this.config.nativeReview.enabled) {
+      const native = await this.startNativeReview(ctx, false);
+      if (native.started) {
+        const outcome = await native.started;
+        if (!outcome.ok && outcome.withdrawnError instanceof CompressionWithdrawn) {
+          throw outcome.withdrawnError;
+        }
+        return;
+      }
+      // A competing assessment owns the native slot: nothing else starts under it.
+      if (native.busy) return;
+    }
+    const due = this.evaluateProactiveDue(ctx);
+    if (due.due) {
+      const outcome = await this.executeReviewPass('background', ctx, due.backlogKey, undefined, undefined, undefined, false, 'proactive');
+      if (!outcome.ok && outcome.withdrawnError instanceof CompressionWithdrawn) {
+        throw outcome.withdrawnError;
+      }
+      return;
+    }
+    // Nothing else started: a gap of the timeline may get its late Review.
+    await this.startV1LateReview(ctx);
+  }
+
+  select(
+    store: MessageStoreView,
+    log: ContextLogView,
+    budget: TokenBudget,
+    opts?: Parameters<ContextStrategy['select']>[3],
+  ): ContextEntry[] {
+    const entries = this.v1WithHandoff(this.v1WithSkipNote(store, this.selectEntries(store, log, budget, opts)));
+    // A native Review assembly's dry run: note what this select read, as the
+    // compile will carry it before thinking binding (CompileRead). Digests
+    // only; a row that can't be digested is left out, so it proves nothing.
+    const assembly = opts?.dryRun === true ? this.coordinator.currentReviewAssembly() : null;
+    if (assembly) {
+      const read = new Map<string, string>();
+      const ambiguous = new Set<string>();
+      for (const entry of entries) {
+        if (entry.sourceRelation !== 'copy' || typeof entry.sourceMessageId !== 'string') continue;
+        const d = compileReadDigest({ id: entry.sourceMessageId, participant: entry.participant, content: entry.content });
+        if (d === undefined || read.has(entry.sourceMessageId)) ambiguous.add(entry.sourceMessageId);
+        else read.set(entry.sourceMessageId, d);
+      }
+      for (const id of ambiguous) read.delete(id);
+      assembly.reads.push(read);
+    }
+    return entries;
+  }
+
+  private selectEntries(
+    store: MessageStoreView,
+    _log: ContextLogView,
+    budget: TokenBudget,
+    opts?: Parameters<ContextStrategy['select']>[3],
+  ): ContextEntry[] {
+    this.assertStore();
+    const dryRun = opts?.dryRun === true;
+    if (!dryRun) {
+      this.committingSelects++;
+      this.v1YieldToOrdinary = false;
+    }
+
+    // 1. Fail-closed DNA verification gate: ordinary inference MUST NOT run
+    //    if verified DNA could not be loaded/injected.
+    const dna = this.coordinator.getDnaState();
+    if (!dna.ok) {
+      // Attempt one synchronous re-verification in case gatherContext wasn't invoked
+      // (e.g., direct ContextManager.compile() call), still fail-closed if missing.
+      const rechecked = this.coordinator.refreshAndVerifyDna();
+      if (!rechecked.ok) {
+        throw new DnaUnavailableError(rechecked.code, rechecked.reason);
+      }
+    }
+
+    this.coordinator.pack(); // never cut on an unavailable active generation
+
+    const usableBudget = Math.max(0, budget.maxTokens - budget.reserveForResponse);
+    const allMessages = store.getAll();
+    const activeMessages = allMessages.filter((m) => m.sequence >= this.state.anchor);
+    const totalTokens = activeMessages.reduce((sum, m) => sum + store.estimateTokens(m), 0);
+
+    if (!dryRun) {
+      this.lastUsableBudget = usableBudget;
+      this.lastActivityAt = this.now();
+    }
+
+    // A native Review request assembled over a bounded source: a dry run
+    // only, and only the select made inside that assembly's own operation
+    // (openNativeRound). Exactly those complete units, whatever the ordinary
+    // budget. Nothing is cut, committed or resumed; an ordinary select, and
+    // any other dry run made meanwhile, never takes this branch.
+    const assembly = dryRun ? this.coordinator.currentReviewAssembly() : null;
+    if (assembly?.source) {
+      const view = assembly.source;
+      assembly.selects++;
+      return this.toEntries(
+        activeMessages.filter((m) => m.sequence >= view.startSequence && m.sequence <= view.endSequence),
+      );
+    }
+
+    if (this.activeReviewPromise && !dryRun && this.activeReviewMode === 'native' && this.activeReviewV1 &&
+        !this.activeReviewYields && this.activeReviewHold?.signal.aborted !== true) {
+      // v1 window: AF holds the resident's ordinary starts while the private
+      // pass runs, so no ordinary turn reaches here then; one that bypasses
+      // the scheduler (a puppet or surgery reservation) is refused. The input
+      // that woke it is already stored after the pass's frozen boundary: it
+      // is retained for the next window and never credited here. Once the
+      // hold has ended the pass is fenced and the turn runs as usual.
+      this.coordinator.pauseOrdinaryTurnsSilently(V1_REVIEW_PAUSE_REASON);
+      throw new Error(`Ordinary turn paused: ${V1_REVIEW_PAUSE_REASON}; its input is kept for the next window`);
+    }
+
+    // v1 window: the first ordinary select after a credited pass starts the
+    // next window at the first unreviewed row, when that exact boundary is a
+    // safe coherent cut and the tail fits (v1NextWindowStart). Otherwise the
+    // window continues unchanged: nothing is cut, the pending core is not
+    // activated. A temporarily held unit or a tail that doesn't fit can be
+    // checked on a later select. A settled pressure episode's move (credit or
+    // recorded gap through B) also runs while a write awaits reconciliation:
+    // then it moves the anchor only, activating nothing.
+    if (!dryRun && this.v1WindowBoundary !== null && !this.activeReviewPromise &&
+        (this.v1MoveThrough !== null || !this.coordinator.hasUnreconciledWrite())) {
+      const start = this.v1NextWindowStart(store, this.v1Rows(activeMessages), usableBudget);
+      if (start !== null) {
+        this.v1StartWindow(start, this.v1HandoffOpens(store, activeMessages, start));
+        this.lastSelectionCause = 'rollover';
+        const kept = activeMessages.filter((m) => m.sequence >= start);
+        this.v1NoteReadingBase(kept);
+        return this.toEntries(kept);
+      }
+    }
+
+    // Beside a yielding pass a window over the room takes the ordinary
+    // over-budget path below (under v1AutoStart, the pressure episode and
+    // AF's budget hold): the parked turn then withdraws the pass. A late
+    // Review's model round ends here: this turn needs the window moved or
+    // the Review slot, and neither comes while the pass holds it. A turn
+    // inside the room leaves the pass alone and runs on the unchanged window.
+    if (this.activeReviewPromise && !dryRun && this.activeReviewYields && totalTokens > usableBudget) this.v1LateYield();
+    if (this.activeReviewPromise && !dryRun && !(this.activeReviewYields && totalTokens > usableBudget)) {
+      // Never pause an under-budget ordinary turn just to schedule or run a
+      // proactive background Review. Overflow Review or an over-budget turn
+      // that would need rollover still pauses until Review finishes.
+      if ((this.activeReviewMode !== 'background' && this.activeReviewMode !== 'native' && this.activeReviewMode !== 'late') ||
+          totalTokens > usableBudget) {
+        this.coordinator.pauseOrdinaryTurns('Memory Review in progress', null);
+        throw new Error('Ordinary turn paused until Memory Review finishes');
+      }
+      this.v1NoteReadingBase(activeMessages);
+      return this.toEntries(activeMessages);
+    }
+
+    // 2. If active window fits within budget:
+    if (totalTokens <= usableBudget) {
+      if (!dryRun && this.coordinator.isOrdinaryTurnsPaused() && !this.coordinator.hasUnreconciledWrite()) {
+        this.coordinator.resumeOrdinaryTurns();
+      }
+      if (!dryRun) this.v1NoteReadingBase(activeMessages);
+      return this.toEntries(activeMessages);
+    }
+
+    // 2b. Never trigger another Review or activate rollover after an ambiguous
+    //     dispatched OKFy write until operator reconciliation + restart.
+    const halted = this.coordinator.getUnreconciledWrite();
+    if (halted) {
+      const reason =
+        `rollover stopped after ambiguous OKFy write outcome for ${halted.conceptId}; ` +
+        `reconcile bundle before restart`;
+      if (!dryRun) {
+        this.coordinator.pauseOrdinaryTurnsSilently(reason);
+      }
+      throw new RolloverBlockedError(
+        reason,
+        'uncertain-effect',
+        null,
+        totalTokens,
+        usableBudget,
+      );
+    }
+
+    // 3. Active window exceeds usable budget: attempt a SAFE COHERENT CUT.
+    //    NEVER cut unreviewed material, NEVER cross a tool exchange, NEVER
+    //    treat uncertain effects as reviewed.
+    const cut = findSafeCoherentCut(this.v1Rows(activeMessages), {
+      // Review credit only: a recorded v1 gap is not credit.
+      reviewedThroughSequence: this.state.reviewedThroughSequence,
+      usableBudgetTokens: usableBudget,
+      targetKeepTokens: Math.floor(usableBudget * this.config.rolloverKeepRatio),
+      estimateTokens: (m) => store.estimateTokens(m),
+      uncertainSequences: this.effectiveUncertainSequences(store, activeMessages),
+    });
+
+    if (!cut.ok) {
+      if (!dryRun) {
+        if (this.admissionPressure) {
+          // The authorized recompile grew before it could reach assembled
+          // admission. Keep the existing AF budget-hold path, not policy.
+          // Don't opt unrelated raw compile failures into AF's hold (which
+          // retracts unsent injections as part of parking a refused start).
+          this.beginV1Pressure(totalTokens, usableBudget, this.admissionPressure.limit);
+          throw new OverBudgetError({
+            budget: usableBudget, actual: totalTokens, stage: 'Bundle Memory has no safe coherent cut',
+            diagnostics: { headTokens: 0, middleTokens: totalTokens, tailTokens: 0,
+              middleCountUnit: 'raw-messages', middleChunkCount: activeMessages.length, deepestLevel: 0,
+              deepestLevelKind: 'unplanned' },
+          });
+        }
+        const v1Limit = this.v1Auto ? this.coordinator.getConfiguredContextLimitTokens() : null;
+        if (v1Limit !== null) {
+          // v1AutoStart: the window is over the ordinary room with no safe
+          // reviewed cut before the assembled admission ever ran (one large
+          // input, say). It takes the same supported hold and bounded
+          // recovery as an admission refusal, never the legacy rollover
+          // block and its inference failure: the turn waits, its input and
+          // the history are kept as stored, and recovery reviews through B.
+          this.beginV1Pressure(totalTokens, usableBudget, v1Limit, 'ordinary-room');
+          throw new OverBudgetError({
+            budget: usableBudget, actual: totalTokens, stage: 'Bundle Memory has no safe coherent cut',
+            diagnostics: { headTokens: 0, middleTokens: totalTokens, tailTokens: 0,
+              middleCountUnit: 'raw-messages', middleChunkCount: activeMessages.length, deepestLevel: 0,
+              deepestLevelKind: 'unplanned' },
+          });
+        }
+        this.coordinator.pauseOrdinaryTurns(cut.reason, cut.requiredReviewUpToSequence);
+        if (this.config.autoReviewOnBlockedRollover && this.lastStrategyCtx?.membrane && !this.activeReviewPromise) {
+          void this.triggerMemoryReview('context-full');
+        }
+      }
+      throw new RolloverBlockedError(
+        cut.reason,
+        cut.blocker,
+        cut.requiredReviewUpToSequence,
+        totalTokens,
+        usableBudget,
+      );
+    }
+
+    // 4. Safe coherent cut fits! At a real rollover (!dryRun), advance anchor
+    //    and activate gen.N from the updated core.
+    const keptMessages = activeMessages.filter((m) => m.sequence >= cut.nextAnchorSequence);
+
+    if (!dryRun) {
+      this.activateRollover(cut.nextAnchorSequence);
+      this.lastSelectionCause = 'rollover';
+      this.v1NoteReadingBase(keptMessages);
+    }
+
+    return this.toEntries(keptMessages);
+  }
+
+  /** v1AutoStart: a committing select's rows are what the next ordinary call's request carries at least. */
+  private v1NoteReadingBase(rows: readonly StoredMessage[]): void {
+    if (!this.v1Auto) return;
+    const through = rows.reduce((max, m) => Math.max(max, m.sequence), this.state.anchor - 1);
+    this.v1ReadingBase = { anchor: this.state.anchor, through };
+    // The stream this select opens (a later select replaces it; only AF's receipt confirms it).
+    if (this.noteAnsweredRequest) {
+      this.v1OpenStream = { anchor: this.state.anchor, branch: this.branch ?? '', through, requestAt: null,
+        selected: new Map(rows.map((m) => [m.id, compileReadDigest(m)])) };
+    }
+  }
+
+  /**
+   * v1 window: start the next window at `start`. A settled pressure move
+   * while a write awaits reconciliation moves the anchor only (the active
+   * core stays; nothing pending is activated) and takes no handoff. Raw rows
+   * are never deleted. `handoff`: the owed move's handoff opens this window
+   * (v1HandoffOpens).
+   */
+  private v1StartWindow(start: Sequence, handoff = false): void {
+    if (this.v1MoveThrough !== null && this.coordinator.hasUnreconciledWrite()) {
+      const prev = this.state;
+      this.state = {
+        ...withoutPassedV1WindowMove(this.state, start),
+        anchor: start,
+        ...(this.state.v1Pressure ? { v1Pressure: { ...this.state.v1Pressure, moveThrough: undefined } } : {}),
+      };
+      try {
+        this.persistState();
+      } catch (err) {
+        this.state = prev;
+        throw err;
+      }
+    } else {
+      const prev = this.state;
+      if (this.state.v1Pressure?.moveThrough !== undefined) {
+        // Saved together with the new anchor by activateRollover.
+        const { moveThrough: _done, ...rest } = this.state.v1Pressure;
+        this.state = { ...this.state, v1Pressure: rest };
+      }
+      try {
+        this.activateRollover(start, handoff);
+      } catch (err) {
+        if (this.state.anchor !== start) this.state = { ...prev, anchor: this.state.anchor };
+        throw err;
+      }
+    }
+    this.v1WindowBoundary = null;
+    this.v1MoveThrough = null;
+  }
+
+  private activateRollover(nextAnchorSequence: Sequence, handoff = false): void {
+    if (this.coordinator.hasUnreconciledWrite()) {
+      throw new Error('Rollover stopped after ambiguous OKFy write outcome; reconcile bundle before restart');
+    }
+    const pending = this.state.pendingGeneration;
+    let nextActive = this.state.activeGeneration;
+    const generations = [...this.state.generations];
+
+    const core = this.coordinator.confirmedDiskCore();
+    if (pending) {
+      // gatherContext precedes select: do not move the frontier on a turn
+      // prepared with the old pack (including the first turn after reopen).
+      if (!this.coordinator.hasGatheredPending(pending)) {
+        this.coordinator.pauseOrdinaryTurns('Pending pack required for rollover', null);
+        throw new Error('Retry rollover with pending memory pack');
+      }
+      nextActive = {
+        sharedNote: pending.sharedNote,
+        gen: pending.gen,
+        tag: pending.tag,
+        gitCommit: pending.gitCommit,
+        coreSha256: pending.coreSha256,
+        reviewedThroughSequence: pending.reviewedThroughSequence,
+        activatedAt: Date.now(),
+        provenanceCount: pending.provenance.length,
+      };
+      generations.push(nextActive);
+    }
+
+    this.state = {
+      // An owed v1 move the window now passes is done (saved with the anchor).
+      ...withoutPassedV1WindowMove(this.state, nextAnchorSequence, handoff),
+      anchor: nextAnchorSequence,
+      activeFiles: core.files,
+      activeGeneration: nextActive,
+      pendingGeneration: null,
+      generations,
+    };
+    this.persistState();
+    this.coordinator.installActiveCore(core, this.state.dnaSha256);
+    this.coordinator.setActiveGeneration(nextActive);
+    this.coordinator.setPendingGeneration(null);
+    // A rollover past the v1 boundary (an ordinary pressure cut) already
+    // dropped everything that start would have dropped.
+    if (this.v1WindowBoundary !== null && nextAnchorSequence > this.v1WindowBoundary) this.v1WindowBoundary = null;
+    if (this.v1MoveThrough !== null && nextAnchorSequence > this.v1MoveThrough) {
+      this.v1MoveThrough = null;
+      if (this.state.v1Pressure?.moveThrough !== undefined) {
+        const { moveThrough: _done, ...rest } = this.state.v1Pressure;
+        this.state = { ...this.state, v1Pressure: rest };
+        this.persistState();
+      }
+    }
+    this.coordinator.resumeOrdinaryTurns(
+      `Real rollover activated ${nextActive.tag} (anchor=${nextAnchorSequence}); ordinary turns resumed`,
+    );
+  }
+
+  private toEntries(messages: readonly StoredMessage[]): ContextEntry[] {
+    return messages.map((msg, idx) => ({
+      index: idx,
+      sourceMessageId: msg.id,
+      sourceMessageIds: [msg.id],
+      sourceRelation: 'copy',
+      participant: msg.participant,
+      content: msg.content,
+    }));
+  }
+
+  private loadState(dna: Extract<DnaVerificationResult, {ok: true}>, alreadyRegistered: boolean): void {
+    if (!this.store) return;
+    const raw = this.store.getStateJson(this.stateId) as PersistedBundleStrategyState | null;
+    if (raw === null || raw === undefined) {
+      if (alreadyRegistered) throw this.coordinator.packError('Missing stored memory state');
+      const core = this.coordinator.loadDiskCore(dna.text);
+      this.state = defaultState(core, dna.sha256);
+      this.persistState();
+      this.coordinator.installActiveCore(core, dna.sha256);
+      this.coordinator.setActiveGeneration(this.state.activeGeneration);
+      this.coordinator.setPendingGeneration(null);
+      return;
+    }
+    if (raw.version !== 3 || !Array.isArray(raw.activeFiles))
+      throw this.coordinator.packError('Incompatible stored generation or DNA binding');
+    if (raw.dnaSha256 !== dna.sha256 && !this.config.ownerAdoption?.dna) throw this.unadoptedDnaError(raw, dna);
+    if (!raw.activeFiles.every(f => f && typeof f.relativePath === 'string' && typeof f.content === 'string'))
+      throw this.coordinator.packError('Malformed stored active core');
+    const active = snapshot(raw.activeFiles);
+    if (active.sha256 !== raw.activeGeneration?.coreSha256)
+      throw this.coordinator.packError('Stored active core digest mismatch');
+    if (!Number.isSafeInteger(raw.anchor) || raw.anchor < 0 || raw.anchor > this.store.currentSequence() ||
+        !Number.isSafeInteger(raw.reviewedThroughSequence) || raw.reviewedThroughSequence < 0 ||
+        raw.reviewedThroughSequence > this.store.currentSequence() ||
+        !Array.isArray(raw.generations) ||
+        !Number.isSafeInteger(raw.activeGeneration.gen) || raw.activeGeneration.gen < 0 ||
+        raw.activeGeneration.tag !== `gen.${raw.activeGeneration.gen}` ||
+        raw.generations.at(-1)?.coreSha256 !== active.sha256 ||
+        raw.generations.at(-1)?.gen !== raw.activeGeneration.gen)
+      throw this.coordinator.packError('Invalid stored memory frontier');
+    const pending = raw.pendingGeneration;
+    if (pending !== null && (!pending || pending.gen !== raw.activeGeneration.gen + 1 ||
+        pending.tag !== `gen.${pending.gen}` || !Array.isArray(pending.provenance) ||
+        !Number.isSafeInteger(pending.reviewedThroughSequence) ||
+        // Equal only for core effects staged without credit (an explicit
+        // reconciliation or an owner adoption), which never advance the frontier.
+        pending.reviewedThroughSequence < raw.activeGeneration.reviewedThroughSequence ||
+        pending.reviewedThroughSequence > raw.reviewedThroughSequence))
+      throw this.coordinator.packError('Invalid pending generation');
+    if (!validV1Pressure(raw.v1Pressure, this.store.currentSequence()) || !validV1Gaps(raw.v1Gaps, this.store.currentSequence()))
+      throw this.coordinator.packError('Invalid stored v1 pressure episode or gap record');
+    // An owed v1 move is never past the credit it was saved with.
+    if (!validV1WindowMove(raw.v1WindowMove, raw.reviewedThroughSequence))
+      throw this.coordinator.packError('Invalid stored v1 window move');
+    if (!validV1Handoff(raw.v1Handoff, this.store.currentSequence()))
+      throw this.coordinator.packError('Invalid stored v1 window handoff');
+    if (!validV1HandoffWake(raw.v1HandoffWake, this.store.currentSequence()))
+      throw this.coordinator.packError('Invalid stored v1 handoff wake record');
+    if (!validV1Timeline(raw.v1Timeline))
+      throw this.coordinator.packError('Invalid stored v1 timeline record');
+    if (!validOwnerAdoptions(raw.ownerAdoptions, raw.activeGeneration.gen))
+      throw this.coordinator.packError('Invalid stored owner adoption record');
+    const journal: unknown = raw.reviewWriteJournal;
+    const plan = this.planOwnerAdoption(raw, dna, journal !== undefined && journal !== null);
+    const state = plan?.state ?? raw;
+    // With a stored write journal the on-disk core may hold a landed write
+    // that no generation confirms yet. That is not adopted here: the stop
+    // below keeps Review, the pending pack and rollover blocked, ordinary
+    // turns use the stored active core, and only explicit reconciliation
+    // verifies the bundle and resumes.
+    if (plan) {
+      // Every input once more, immediately before the only write: a refusal
+      // here still saves nothing. No lock is taken on the bundle; it must be
+      // held still by the operator for the start (README).
+      plan.revalidate();
+      this.state = state;
+      try {
+        this.persistState();
+        this.store.sync();
+      } catch (err) {
+        // The state update may have been applied (Chronicle can replay a
+        // complete update past a failed checkpoint), so this is not "nothing
+        // adopted". The strategy stays faulted; the next start reads back
+        // whichever state is stored and either finds the grant inert
+        // (adopted) or adopts it once.
+        this.storageFault = true;
+        const text = 'Owner edit adoption save failed after the state write was attempted ' +
+          `(${err instanceof Error ? err.message : String(err)}); whether it was stored is indeterminate. ` +
+          'Nothing further runs in this process. Stop the Host and start it again with the same recipe: a stored ' +
+          'adoption makes the state match the bundle (reported as already adopted, recorded in ownerAdoptions), ' +
+          'an unstored one is adopted once. Inspect the stored state before changing ownerAdoption';
+        console.error(`[bundle-memory] ${text}`);
+        throw this.coordinator.packError(text);
+      }
+      const text = 'Owner edit adopted and saved: ' + plan.records.map(a => a.kind === 'dna'
+        ? `DNA ${a.from} -> ${a.to}`
+        : `core ${a.from} -> ${a.to} at ${a.commit}, staged as ${a.stagedGeneration} (activates at the next rollover)`)
+        .join('; ') + `; active ${state.activeGeneration.tag}, frontier unchanged at ${state.reviewedThroughSequence}. ` +
+        'It stands even if the rest of this Host start fails; remove ownerAdoption from the recipe';
+      // At a cold start no ops sink is bound yet: stderr and the stored
+      // ownerAdoptions record are the receipts; the notice reaches a sink only
+      // when one is already bound.
+      console.warn(`[bundle-memory] ${text}`);
+      this.coordinator.notice('bundle-owner-edit-adopted', text);
+    } else {
+      this.state = state;
+    }
+    this.coordinator.installActiveCore(active, dna.sha256);
+    this.coordinator.setActiveGeneration(state.activeGeneration);
+    this.coordinator.setPendingGeneration(state.pendingGeneration);
+    if (journal !== undefined && journal !== null) {
+      // A record that is malformed or not bound to this state still stops
+      // everything; it just names no operation.
+      const read = readReviewWriteJournal(journal, raw, this.store.currentSequence());
+      const readable = read.ok ? read.journal : null;
+      const open = readable ? openReviewWriteOperation(readable) : undefined;
+      this.coordinator.recordUnreconciledWrite({
+        conceptId: open?.conceptId ?? 'unknown',
+        operationId: open?.operationId,
+        reviewedThroughSequence: raw.reviewedThroughSequence,
+        anchor: raw.anchor,
+        durable: true,
+        cause: readable?.blockedReason ?? 'process-lost',
+      });
+    }
+  }
+
+  private unadoptedDnaError(raw: PersistedBundleStrategyState, dna: Extract<DnaVerificationResult, {ok: true}>): Error {
+    return this.coordinator.packError(`Incompatible stored generation or DNA binding (stored DNA ${shownDigest(raw.dnaSha256)}, ` +
+      `recipe pin ${dna.sha256}, active ${shownGeneration(raw.activeGeneration)}); an owner DNA edit is adopted only by ` +
+      'ownerAdoption.dna naming both');
+  }
+
+  /**
+   * The recipe's ownerAdoption against a structurally valid stored state.
+   * Null when nothing is adopted: no grant, or a state that already matches
+   * the bundle (the on-disk core is verified as before). Otherwise the state
+   * to save, its new audit records and a revalidation to run right before
+   * the write; every refusal is thrown before anything is written.
+   *
+   * One grant is one state transition, all or nothing: it names the stored
+   * active generation, every differing part, and for each named part the
+   * stored binding (`from`) and the bundle's (`to`). The state must be
+   * settled (no write hold, pending generation, owed v1 move or v1 pressure
+   * episode: nothing of those is overwritten or carried along), and an
+   * identical grant already in ownerAdoptions is refused, never replayed.
+   * Core is proved from the commit, not the working tree: the core snapshot
+   * of `commit`'s tree under the verified DNA must be `to`, and the complete
+   * raw `core/` inventory on disk (dot, untracked, ignored and DNA-copy files
+   * included) must be exactly that tree's files and bytes. It is staged as
+   * the next pending generation; no frontier, anchor, generation or history
+   * row changes.
+   */
+  private planOwnerAdoption(
+    raw: PersistedBundleStrategyState,
+    dna: Extract<DnaVerificationResult, {ok: true}>,
+    hasJournal: boolean,
+  ): { state: PersistedBundleStrategyState; records: OwnerAdoptionRecord[]; revalidate: () => void } | null {
+    const grant = this.config.ownerAdoption;
+    const dnaChanged = raw.dnaSha256 !== dna.sha256;
+    const active = raw.activeGeneration;
+    const pending = raw.pendingGeneration;
+    const confirmedSha = (pending ?? active).coreSha256;
+    const refuse = (why: string) => this.coordinator.packError(`Owner edit not adopted: ${why}; nothing was changed`);
+    const coreMismatch = (disk?: string) => 'On-disk core differs from confirmed generation ' +
+      `(confirmed ${confirmedSha}${disk ? `, on disk ${disk}` : ''}, active ${active.tag}${pending ? `, ${pending.tag} pending` : ''}); ` +
+      'an owner core edit is adopted only by ' +
+      'ownerAdoption.core naming both and the bundle commit';
+    if (hasJournal) {
+      // The on-disk core may hold a landed write no generation confirms; it
+      // cannot be told apart from an owner edit until the hold is reconciled.
+      if (dnaChanged || (grant?.core && grant.core.from === confirmedSha)) {
+        throw refuse('a Review write hold is recorded; restore the bound bundle, start without ownerAdoption ' +
+          'and reconcile the hold first');
+      }
+      return null;
+    }
+    if (!grant) {
+      this.coordinator.verifyDiskCore(dna.text, confirmedSha, coreMismatch());
+      return null;
+    }
+    const disk = this.coordinator.loadDiskCore(dna.text);
+    const coreChanged = disk.sha256 !== confirmedSha;
+    const prior = raw.ownerAdoptions ?? [];
+    const at = new Date(this.now()).toISOString();
+    const records: OwnerAdoptionRecord[] = [
+      ...(grant.dna ? [{ kind: 'dna' as const, from: grant.dna.from, to: grant.dna.to, activeGeneration: grant.generation, at }] : []),
+      ...(grant.core ? [{
+        kind: 'core' as const, from: grant.core.from, to: grant.core.to, commit: grant.core.commit,
+        activeGeneration: grant.generation, stagedGeneration: `gen.${active.gen + 1}` as const, at,
+      }] : []),
+    ];
+    if (!dnaChanged && !coreChanged) {
+      // One disk read on this path (no verifyDiskCore re-read): a fresh
+      // start's coordinator has no disk-core alert standing to clear.
+      const used = records.map(r => prior.find(p => sameOwnerAdoption(p, r)));
+      console.warn('[bundle-memory] ownerAdoption is inert: the stored state already matches the bundle (' +
+        (used.every(Boolean) ? `adopted at ${used.map(u => u!.at).join(', ')}` : 'nothing to adopt') +
+        '); remove it from the recipe');
+      return null;
+    }
+    if (dnaChanged && !grant.dna) throw this.unadoptedDnaError(raw, dna);
+    if (coreChanged && !grant.core) {
+      this.coordinator.verifyDiskCore(dna.text, confirmedSha, coreMismatch(disk.sha256));
+      throw refuse('the on-disk core changed during the start');
+    }
+    if (grant.generation !== active.tag) {
+      throw refuse(`the stored active generation is ${active.tag}, not ownerAdoption.generation ${grant.generation}`);
+    }
+    const settleFirst = 'restore the bound bundle and start without ownerAdoption until it settles, then name the settled state';
+    if (pending) throw refuse(`${pending.tag} is pending (staged, not yet activated); ${settleFirst}`);
+    if (raw.v1WindowMove !== undefined && raw.v1WindowMove !== null) throw refuse(`a v1 window move is owed; ${settleFirst}`);
+    if (raw.v1Pressure !== undefined && raw.v1Pressure !== null) {
+      throw refuse(`a v1 pressure episode is held for Review; ${settleFirst}`);
+    }
+    if (grant.dna && raw.dnaSha256 !== grant.dna.from) {
+      throw refuse(`the stored DNA binding is ${shownDigest(raw.dnaSha256)}, not ownerAdoption.dna.from (stale)`);
+    }
+    if (grant.core && confirmedSha !== grant.core.from) {
+      throw refuse(`the confirmed core is ${confirmedSha}, not ownerAdoption.core.from (stale)`);
+    }
+    const replay = prior.find(p => records.some(r => sameOwnerAdoption(p, r)));
+    if (replay) {
+      throw refuse(`this ${replay.kind} grant was already adopted at ${replay.at}; an identical grant is applied once`);
+    }
+    if (grant.core && disk.sha256 !== grant.core.to) {
+      throw refuse(`the on-disk core is ${disk.sha256}, not ownerAdoption.core.to`);
+    }
+
+    const store = this.coordinator.store;
+    const want = grant.core;
+    const committedFiles = want ? (() => {
+      try {
+        return store.committedCoreFiles(want.commit);
+      } catch (err) {
+        throw refuse(`the core committed at ${want.commit} could not be read (${err instanceof Error ? err.message : String(err)})`);
+      }
+    })() : null;
+    if (want && committedFiles) {
+      const committed = store.coreSnapshotOfFiles(committedFiles, dna.text);
+      if (committed.sha256 !== want.to) {
+        throw refuse(`the core committed at ${want.commit} is ${committed.sha256} under the verified DNA, not ownerAdoption.core.to`);
+      }
+    }
+    // Everything the save depends on that can change outside the immutable
+    // commit, read again in full on each call.
+    const prove = (): void => {
+      const now = store.loadVerifiedDna();
+      if (!now.ok || now.sha256 !== dna.sha256 || now.text !== dna.text) {
+        throw refuse('the DNA changed during the start; hold the bundle still while the Host starts');
+      }
+      let head: string | null = null;
+      if (want && committedFiles) {
+        try {
+          head = store.gitHead();
+        } catch {
+          throw refuse('the bundle repository could not be read');
+        }
+        if (head !== want.commit) throw refuse(`the bundle HEAD is ${head}, not ownerAdoption.core.commit`);
+        let inventory: Map<string, string>;
+        try {
+          inventory = store.rawCoreInventory();
+        } catch (err) {
+          throw refuse(`core/ on disk could not be read in full (${err instanceof Error ? err.message : String(err)})`);
+        }
+        const differs = inventoryDifference(committedFiles, inventory);
+        if (differs) {
+          throw refuse(`core/ on disk is not exactly the core committed at ${want.commit} (${differs}; uncommitted, ` +
+            'untracked, ignored and dot files all count)');
+        }
+      }
+      const expected = want ? want.to : confirmedSha;
+      const again = this.coordinator.loadDiskCore(dna.text).sha256;
+      if (again !== expected) throw refuse(`the on-disk core is now ${again}, not ${expected}; hold the bundle still while the Host starts`);
+      if (want) {
+        let still: string;
+        try {
+          still = store.gitHead();
+        } catch {
+          throw refuse('the bundle repository could not be read');
+        }
+        if (still !== head) throw refuse('the bundle HEAD moved during the start');
+      }
+    };
+    prove();
+
+    let state: PersistedBundleStrategyState = { ...raw, dnaSha256: dna.sha256 };
+    if (want) {
+      const next: PendingGeneration = {
+        // The active generation's note reference, as every staged generation carries it.
+        ...(active.sharedNote ? { sharedNote: active.sharedNote } : {}),
+        gen: active.gen + 1,
+        tag: `gen.${active.gen + 1}`,
+        gitCommit: want.commit,
+        coreSha256: want.to,
+        // Not credit: the frontier this state already holds.
+        reviewedThroughSequence: raw.reviewedThroughSequence,
+        createdAt: this.now(),
+        provenance: [{ sourceType: 'external', id: `owner-adoption:${want.commit}` }],
+      };
+      state = { ...state, pendingGeneration: next };
+    }
+    const ownerAdoptions = [...prior, ...records];
+    if (!validOwnerAdoptions(ownerAdoptions, active.gen)) throw refuse('the adoption record would not be valid');
+    return { state: { ...state, ownerAdoptions }, records, revalidate: prove };
+  }
+
+  private persistState(): void {
+    if (!this.store) return;
+    try {
+      this.store.setStateJson(this.stateId, this.state);
+    } catch (err) {
+      this.storageFault = true;
+      throw err;
+    }
+  }
+}
+
+/**
+ * The state without its owed v1 window move when a window starting at `anchor` is past it. The handoff
+ * (nativeReview.v1Handoff) belongs to one window: a new anchor drops the current one, and with `promote`
+ * (v1HandoffOpens) the passed move's handoff becomes that of the window starting at `anchor`, in the same
+ * state write as the anchor. Without it the passed move's handoff is dropped with the move.
+ */
+function withoutPassedV1WindowMove(
+  state: PersistedBundleStrategyState,
+  anchor: Sequence,
+  promote = false,
+): PersistedBundleStrategyState {
+  let next = state;
+  if (anchor !== state.anchor && state.v1Handoff != null) {
+    const { v1Handoff: _ended, ...rest } = next;
+    next = rest;
+  }
+  const owed = state.v1WindowMove;
+  if (owed == null || anchor <= owed.throughSequence) return next;
+  // nativeReview.v1HandoffWake: the wake owed with that move ends with it, in the same state write.
+  const { v1WindowMove: _passed, v1HandoffWake: _woken, ...rest } = next;
+  return promote && owed.handoff !== undefined
+    ? { ...rest, v1Handoff: { anchor, text: owed.handoff, ...(owed.asOfBoundary === true ? { asOfBoundary: true as const } : {}) } }
+    : rest;
+}
+
+const seqOk = (v: unknown, max: number): v is number => Number.isSafeInteger(v) && (v as number) >= 0 && (v as number) <= max;
+const countOk = (v: unknown): v is number => Number.isSafeInteger(v) && (v as number) >= 0;
+
+/** A stored v1 pressure episode: absent, null, or exactly the persisted shape. */
+function validV1ConfirmedEffects(value: unknown): boolean {
+  if (value === undefined) return true;
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
+  const e = value as Record<string, unknown>;
+  const keys = Object.keys(e).sort().join(',');
+  return keys === 'coreCreated,coreUpdated,creditedPasses,notesCreated,notesUpdated' &&
+    countOk(e.creditedPasses) && countOk(e.notesCreated) && countOk(e.notesUpdated) &&
+    countOk(e.coreCreated) && countOk(e.coreUpdated);
+}
+
+function validV1Pressure(value: unknown, currentSequence: number): boolean {
+  if (value === undefined || value === null) return true;
+  if (typeof value !== 'object' || Array.isArray(value)) return false;
+  const p = value as Record<string, unknown>;
+  return (p.boundary === null || seqOk(p.boundary, currentSequence)) &&
+    countOk(p.attempts) && countOk(p.actualTokens) && countOk(p.capTokens) && countOk(p.limitTokens) &&
+    typeof p.startedAt === 'string' && Number.isFinite(Date.parse(p.startedAt)) &&
+    (p.moveThrough === undefined || seqOk(p.moveThrough, currentSequence)) &&
+    validV1ConfirmedEffects(p.confirmedEffects);
+}
+
+/** A stored owed v1 window move: absent, null, or a boundary within the credited frontier. */
+function validV1WindowMove(value: unknown, reviewedThroughSequence: number): boolean {
+  if (value === undefined || value === null) return true;
+  if (typeof value !== 'object' || Array.isArray(value)) return false;
+  const move = value as Record<string, unknown>;
+  return seqOk(move.throughSequence, reviewedThroughSequence) && (move.handoff === undefined || typeof move.handoff === 'string');
+}
+
+/** A stored handoff wake: absent, null, or exactly a move's boundary, the last row at its credit and a count. */
+export function validV1HandoffWake(value: unknown, currentSequence: number): boolean {
+  if (value === undefined || value === null) return true;
+  if (typeof value !== 'object' || Array.isArray(value)) return false;
+  const wake = value as Record<string, unknown>;
+  return Object.keys(wake).sort().join(',') === 'asked,tail,through' && seqOk(wake.tail, currentSequence) &&
+    seqOk(wake.through, wake.tail as number) && countOk(wake.asked);
+}
+
+/** A stored window handoff: absent, null, or a text bound to a window start. */
+/**
+ * PersistedBundleStrategyState.v1Timeline: a count; owed entries numbered below it, in order; an open marker
+ * numbered after them; the last reason as an object.
+ */
+function validV1Timeline(value: unknown): boolean {
+  if (value === undefined || value === null) return true;
+  if (typeof value !== 'object' || Array.isArray(value)) return false;
+  const { next, owed, skipped, fault } = value as { next?: unknown; owed?: unknown; skipped?: unknown; fault?: unknown };
+  if (typeof next !== 'number' || !Number.isSafeInteger(next) || next < 0 || !Array.isArray(owed)) return false;
+  let above = -1;
+  const numbered = (entry: unknown, kinds: readonly string[]): boolean => {
+    if (!entry || typeof entry !== 'object' || Array.isArray(entry)) return false;
+    const { ordinal, kind } = entry as { ordinal?: unknown; kind?: unknown };
+    if (typeof ordinal !== 'number' || !Number.isSafeInteger(ordinal) || ordinal <= above || ordinal >= next) return false;
+    if (typeof kind !== 'string' || !kinds.includes(kind)) return false;
+    above = ordinal;
+    return true;
+  };
+  for (const entry of owed as unknown[]) {
+    if (!numbered(entry, ['credited', 'gap', 'skipped'])) return false;
+  }
+  if (skipped !== undefined && skipped !== null) {
+    if (!numbered(skipped, ['skipped'])) return false;
+    const count = (skipped as { count?: unknown }).count;
+    if (typeof count !== 'number' || !Number.isSafeInteger(count) || count < 1) return false;
+  }
+  return fault === undefined || fault === null || (typeof fault === 'object' && !Array.isArray(fault));
+}
+
+function validV1Handoff(value: unknown, currentSequence: number): boolean {
+  if (value === undefined || value === null) return true;
+  if (typeof value !== 'object' || Array.isArray(value)) return false;
+  const handoff = value as Record<string, unknown>;
+  return seqOk(handoff.anchor, currentSequence) && typeof handoff.text === 'string';
+}
+
+/** A stored generation's tag, for a refusal: `gen.N`, else `unreadable`. */
+function shownGeneration(value: unknown): string {
+  const tag = value && typeof value === 'object' ? (value as { tag?: unknown }).tag : undefined;
+  return typeof tag === 'string' && /^gen\.(?:0|[1-9][0-9]*)$/.test(tag) ? tag : 'unreadable';
+}
+
+/** A digest as stored, for a refusal: lowercase 64-hex, else `unreadable`. */
+function shownDigest(value: unknown): string {
+  return typeof value === 'string' && /^[0-9a-f]{64}$/.test(value) ? value : 'unreadable';
+}
+
+/**
+ * The first difference between a commit's core files and the raw on-disk
+ * inventory, or null when they are exactly the same paths and bytes.
+ */
+function inventoryDifference(committed: readonly CoreFileBytes[], disk: ReadonlyMap<string, string>): string | null {
+  const want = new Map(committed.map(f => [f.relativePath, createHash('sha256').update(f.bytes).digest('hex')]));
+  for (const [path, sha] of want) {
+    const have = disk.get(path);
+    if (have === undefined) return `${path} is missing`;
+    if (have !== sha) return `${path} differs`;
+  }
+  for (const path of disk.keys()) if (!want.has(path)) return `${path} is not committed`;
+  return null;
+}
+
+/** Stored v1 gap records: absent, or an array of exactly the persisted shape. */
+function validV1Gaps(value: unknown, currentSequence: number): boolean {
+  if (value === undefined) return true;
+  return Array.isArray(value) && value.every((gap: unknown) => {
+    if (!gap || typeof gap !== 'object' || Array.isArray(gap)) return false;
+    const g = gap as Record<string, unknown>;
+    return seqOk(g.fromSequence, currentSequence) && seqOk(g.throughSequence, currentSequence) &&
+      (g.fromSequence as number) <= (g.throughSequence as number) &&
+      V1_GAP_REASONS.includes(g.reason as V1GapReason) && typeof g.cause === 'string' && GAP_CAUSE_RE.test(g.cause) &&
+      typeof g.at === 'string' && Number.isFinite(Date.parse(g.at)) && countOk(g.attempts);
+  });
+}

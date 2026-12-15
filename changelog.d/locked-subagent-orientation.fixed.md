@@ -1,0 +1,1 @@
+- Fork and spawn orientation now explains that an inherited locked prose setting does not automatically post the subagent's plain speech; it returns to the caller.

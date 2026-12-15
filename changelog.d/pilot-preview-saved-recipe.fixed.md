@@ -1,0 +1,1 @@
+- A refused Pilot preview attachment leaves the saved startup recipe untouched, or absent if none was saved. Starts without the preview flag keep their existing recipe persistence behavior.

@@ -1,0 +1,1 @@
+- The opt-in Haiku Review itinerary now requires the exact loopback Anthropic Gate leg with the existing Gate token in the API-key slot. It refuses direct Anthropic and other bases; non-itinerary routing is unchanged.

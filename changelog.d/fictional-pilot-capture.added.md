@@ -1,0 +1,1 @@
+- Add an opt-in private tmpfs HTML capture of complete supported visible content for a fresh fictional normal Kitchen Pilot, separate from screened previews.

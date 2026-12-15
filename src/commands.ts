@@ -1,3 +1,4 @@
+import { modelRows } from './provider-models.js';
 /**
  * Commands:
  *   /undo          — Revert to state before last agent turn
@@ -51,6 +52,7 @@ interface AppContext {
   sessionManager: import('./session-manager.js').SessionManager;
   recipe: Recipe;
   branchState: BranchState;
+  readModels?: () => Promise<unknown>;
   codexAdapter?: {
     isFastMode(): boolean;
     setFastMode(enabled: boolean): void;
@@ -240,6 +242,7 @@ export function handleCommand(command: string, app: AppContext): CommandResult {
           { text: '  /session delete <name or id> --confirm  Delete a session (irreversible)', style: 'system' },
           { text: '  /recipe                Show current recipe info', style: 'system' },
           { text: '  /newtopic [context]    Reset head window (auto-summarize if empty)', style: 'system' },
+          { text: '  /models                List models reported by this provider', style: 'system' },
           { text: '  /usage                 Show session token usage and costs', style: 'system' },
           { text: '  /bug <text>            Assemble a bug report to file on GitHub: shown first, nothing sent', style: 'system' },
           { text: '  /fleet                 Show / peek / stop / restart cross-process children', style: 'system' },
@@ -322,6 +325,14 @@ export function handleCommand(command: string, app: AppContext): CommandResult {
 
     case 'bug':
       return handleBug(command, app);
+
+    case 'models': {
+      const unavailable: CommandResult = { lines: [{ text: 'Provider model list unavailable. Check your plan or enter a model ID during setup.', style: 'system' }] };
+      if (!app.readModels) return unavailable;
+      return { lines: [], asyncWork: app.readModels().then(modelRows).then((models): CommandResult =>
+        models.length ? { lines: models.map(text => ({text, style: 'system'})) } : unavailable
+      ).catch(() => unavailable) };
+    }
 
     case 'usage':
       return handleUsage(app);

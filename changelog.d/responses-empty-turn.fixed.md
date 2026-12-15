@@ -1,0 +1,1 @@
+- On Codex and OpenAI Responses, a streamed turn ending with only whitespace, reasoning or no output after user input now reports `empty_response` to the framework. Its retry policy can recover before marking the message answered. Visible partial output prevents replay. A tool result can still end the exchange silently, and private Memory Review keeps its own recovery policy.

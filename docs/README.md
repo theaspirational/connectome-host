@@ -43,6 +43,8 @@ than reassuring. Point an agent at them, or mount them in its workspace.
 |---|---|
 | [../recipes/SETUP.md](../recipes/SETUP.md) | The knowledge-miner recipe on its own. |
 | [../recipes/TRIUMVIRATE-SETUP.md](../recipes/TRIUMVIRATE-SETUP.md) | Miner, reviewer and clerk as one fleet under a conductor. |
+| [../recipes/pilots/bundle-memory/QUICKSTART.md](../recipes/pilots/bundle-memory/QUICKSTART.md) | Provision, preflight, and run a single local bundle-memory pilot agent (Linux x64). |
+| [../scripts/pilot/closure/README.md](../scripts/pilot/closure/README.md) | Materialize and check the exact-pinned Bundle Memory v1 Pilot candidate from a clean tree (Linux x64): a local mock candidate, not a launch, and not stock-Host-compatible. |
 | [LIBRARY-PIPELINE.md](./LIBRARY-PIPELINE.md) | How those three agents hand work to each other through files. |
 
 ## Contributing

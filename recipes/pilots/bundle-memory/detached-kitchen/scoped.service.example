@@ -1,0 +1,24 @@
+# BLOCKED at these pins: reference only. Do not install or launch.
+# Use a unique scoped --user unit name, not the existing Pilot unit.
+[Unit]
+Description=Detached Pilot screened Gate itinerary (one launch)
+
+[Service]
+Type=exec
+Restart=no
+UMask=0077
+WorkingDirectory=@CANDIDATE@/data
+Environment=HOME=@CANDIDATE@
+Environment=XDG_CONFIG_HOME=@CANDIDATE@/xdg-config
+Environment=XDG_STATE_HOME=@CANDIDATE@/xdg-state
+Environment=XDG_CACHE_HOME=@CANDIDATE@/xdg-cache
+Environment=PATH=/usr/bin:/bin
+EnvironmentFile=@EXISTING_PILOT_ENVIRONMENT_FILE@
+UnsetEnvironment=BASH_ENV ENV MODEL ANTHROPIC_AUTH_TOKEN ANTHROPIC_OAUTH_CREDENTIALS_FILE ANTHROPIC_OAUTH_AUTO_REFRESH HTTP_PROXY HTTPS_PROXY ALL_PROXY http_proxy https_proxy all_proxy
+OpenFile=@OPERATOR_PRIVATE_SOCKET@:pilot-preview
+ExecStartPre=/usr/bin/env -i HOME=@CANDIDATE@ PATH=/usr/bin:/bin LC_ALL=C XDG_RUNTIME_DIR=%t @CANDIDATE@/bin/node @CANDIDATE@/bin/kitchen.mjs verify --decl @CANDIDATE@/agent.json
+ExecStartPre=/usr/bin/test ! -e @COOK_CONFIG@/.env
+ExecStartPre=/usr/bin/test ! -L @COOK_CONFIG@/.env
+ExecStart=/bin/bash @PREVIEW_EXEC@ @BUILD@/run.sh
+StandardOutput=null
+StandardError=null

@@ -1,0 +1,138 @@
+import { existsSync, lstatSync, realpathSync } from 'node:fs';
+import { basename, dirname, isAbsolute, join, resolve, sep } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { globMatch, type McplServerConfig } from '@animalabs/agent-framework';
+import type { Recipe } from '../../src/recipe.js';
+import { ordinaryMemoryTools } from './notes-scope.js';
+import { isolateOrdinaryConnector, type ResolvedOrdinaryConnectors } from './ordinary-connectors.js';
+
+const SAFE_MODULES = new Set(['history', 'notices', 'activity', 'subscriptionGc', 'wake', 'channelMode']);
+const STDIO_FIELDS = new Set([
+  'id', 'toolPrefix', 'command', 'args', 'env', 'enabledTools', 'disabledTools',
+  'presentation', 'transport', 'protocol', 'toolHints', 'requestTimeoutMs',
+]);
+
+// The session may not have been created yet. Resolve whatever exists before
+// comparing paths, preserving any missing components.
+function canonical(path: string): string {
+  if (existsSync(path)) return realpathSync(path);
+  return join(canonical(dirname(path)), basename(path));
+}
+
+export function isolateMemoryTools(
+  recipe: Recipe,
+  servers: McplServerConfig[],
+  bundlePath: string,
+  storePath: string,
+  ordinaryConnectors: ResolvedOrdinaryConnectors = {},
+) {
+  function refuse(reason: string): never {
+    throw new Error('bundle-memory does not support this pilot configuration: ' + reason);
+  }
+  if (recipe.agent.strategy?.type !== 'bundle-memory' || Object.keys(recipe.extensions ?? {}).length !== 1) {
+    refuse('requires the bundle-memory strategy and no companion extensions');
+  }
+  if (recipe.modules?.workspace !== false) refuse('explicitly disable modules.workspace (it is on by default)');
+  if (recipe.agent.toolPresentation) refuse('agent.toolPresentation requires workspace isolation');
+  for (const [name, value] of Object.entries(recipe.modules ?? {})) {
+    // Built-in reminders use the agent's own data directory. Do not
+    // authorize alternate state/import paths or an extra MCP server here.
+    if (name === 'heartbeat' && value === true) continue;
+    if (value !== false && value !== undefined && !SAFE_MODULES.has(name)) refuse('modules.' + name);
+  }
+  if (recipe.conversations || recipe.subconscious || (recipe.codeExecution && recipe.codeExecution.enabled !== false)) {
+    refuse('conversations, subconscious readers and codeExecution are incompatible');
+  }
+  // Each connector beside `memory` must be named by the extension config's
+  // ordinaryConnectors opt-in (so a file server or agent overlay cannot add
+  // one) and is validated before AF launches anything.
+  const memoryServers = servers.filter(s => s.id === 'memory');
+  const others = servers.filter(s => s.id !== 'memory');
+  const server = memoryServers[0];
+  if (memoryServers.length !== 1 || server?.toolPrefix !== 'memory' ||
+      others.some(s => !Object.hasOwn(ordinaryConnectors, s.id))) {
+    refuse('requires exactly one resolved connector: id and toolPrefix memory' +
+      (Object.keys(ordinaryConnectors).length ? ', plus only opted-in ordinaryConnectors' : ''));
+  }
+  // With an ordinary connector, a recipe connector's identity is its map key.
+  // The Host's recipe merge (and overlay resolution) spreads an entry's own
+  // `id` over its key, so another entry could otherwise claim an opted-in id.
+  // AF keys configs and connections by id, so a duplicate id is refused here,
+  // before launch, rather than left to a per-connection failure. Overlay keys
+  // are not visible here: a same-key overlay replacement still resolves to one
+  // server and is unaffected, and so is a lone overlay entry embedding an id.
+  if (others.length) {
+    for (const [key, entry] of Object.entries(recipe.mcpServers ?? {})) {
+      const embedded = (entry as { id?: unknown }).id;
+      if (Object.hasOwn(entry, 'id') && embedded !== key) {
+        refuse(`recipe mcpServers.${key} sets "id" ${JSON.stringify(embedded)}; a connector's id is its key`);
+      }
+    }
+    const ids = servers.map(s => s.id);
+    const duplicate = ids.find((id, i) => ids.indexOf(id) !== i);
+    if (duplicate !== undefined) refuse(`two resolved connectors share the id "${duplicate}"`);
+  }
+  if (Object.keys(server).some(key => !STDIO_FIELDS.has(key)) ||
+      !server.command || !isAbsolute(server.command) ||
+      (server.transport !== undefined && server.transport !== 'stdio') ||
+      (server.protocol !== undefined && server.protocol !== 'legacy') ||
+      (server.presentation !== undefined && server.presentation !== 'full') || server.toolHints === true ||
+      server.args?.length !== 2 || server.args[0] !== 'serve' || !isAbsolute(server.args[1]!) ||
+      !isAbsolute(bundlePath) || server.env?.OKFY_MCP_JOURNAL !== undefined) {
+    refuse('requires an absolute, operator-pinned legacy stdio launcher: serve <bundle>, no journal, grants or server options');
+  }
+  const root = realpathSync(bundlePath);
+  if (root !== realpathSync(server.args[1]!)) refuse('connector and bundlePath must name the same directory');
+  if (root === dirname(root) || existsSync(join(root, 'meta', 'workspace.md')) ||
+      !lstatSync(join(root, '.git'), { throwIfNoEntry:false })?.isDirectory()) {
+    refuse('requires one OKFy bundle in a standalone Git checkout, not a workspace or linked worktree');
+  }
+  const store = canonical(resolve(storePath));
+  if (root === store || store.startsWith(root + sep) || root.startsWith(store + sep)) {
+    refuse('the Host session store and bundle must not overlap');
+  }
+  const enabled = server.enabledTools;
+  const blocked = (name: string) => server.disabledTools?.some(pattern => globMatch(pattern, name));
+  if (!enabled || enabled.some(name => !/^[a-z][a-z0-9_]*$/.test(name)) ||
+      ['okfy_show', 'okfy_query', 'okfy_write'].some(name => !enabled.includes(name) || blocked(name))) {
+    refuse('requires literal enabledTools including unmasked okfy_show, okfy_query and okfy_write');
+  }
+  const ordinary = others.map(other => {
+    const { kind } = ordinaryConnectors[other.id]!;
+    const recipeServers = recipe.mcpServers ?? {};
+    const entry = Object.hasOwn(recipeServers, other.id) ? recipeServers[other.id] : undefined;
+    const { sourceMeta, ...runtime } = other as McplServerConfig & { sourceMeta?: unknown };
+    // Cook's script externals (stock Zulip, the terminal-sessions shell) carry
+    // build provenance, not a launcher option. Match the recipe-owned marker
+    // under the connector's own key (the Host merge keeps its reference); a
+    // file or overlay must not acquire this exception. Every other shell and
+    // Zulip check still runs on the entry without the marker.
+    // Leave the recipe and the closed validator untouched.
+    const cookKind = kind === 'shell' || (kind === 'zulip' && other.id === 'zulip' && other.toolPrefix === 'zulip');
+    const cookMarker = cookKind &&
+      entry && 'sourceMeta' in entry && entry.sourceMeta === sourceMeta &&
+      sourceMeta !== null && typeof sourceMeta === 'object' &&
+      Object.getPrototypeOf(sourceMeta) === Object.prototype &&
+      Reflect.ownKeys(sourceMeta).length === 1 && Object.hasOwn(sourceMeta, 'external') &&
+      (sourceMeta as { external: unknown }).external === true;
+    return isolateOrdinaryConnector(cookMarker ? runtime : other, kind, { bundleRoot: root, storePath: store });
+  });
+  // Validated prefixes are literal (no "-"), so two meet (AF prefixesMeet) only
+  // when equal: one connector's tools would be offered under another's names.
+  const prefixes = ordinary.map(s => s.toolPrefix!);
+  const shared = prefixes.find((p, i) => prefixes.indexOf(p) !== i);
+  if (shared !== undefined) refuse(`two resolved connectors share the toolPrefix "${shared}"`);
+  const reviewServer = { ...server, args: ['serve', root], toolHints: false };
+  return {
+    reviewServer,
+    servers: [{
+      ...reviewServer,
+      command: process.execPath,
+      args: ['--no-env-file', fileURLToPath(new URL('./read-only-stdio.ts', import.meta.url)), server.command, root],
+    }, ...ordinary],
+    // AF's fast pre-dispatch path for resident calls (including resolved acts).
+    // The connector facade is authoritative: AF exempts unknown public callers
+    // and module callers, and its deny list does not inspect input.
+    denyToolsAtDispatch: enabled.filter(name => !ordinaryMemoryTools.has(name)).map(name => 'memory--' + name),
+  };
+}

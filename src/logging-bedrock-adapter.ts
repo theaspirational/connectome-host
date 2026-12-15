@@ -15,6 +15,7 @@
 // shared 16 MiB UTF-8 cap: an oversized or unserializable record drops the
 // raw request first, then its summaries (`truncated` says what was dropped).
 
+import { refusePrivateAttempt } from './private-provider-attempt.js';
 import { BedrockAdapter } from '@animalabs/membrane';
 import type {
   ProviderRequest,
@@ -114,6 +115,7 @@ export class LoggingBedrockAdapter extends BedrockAdapter {
     request: ProviderRequest,
     options?: ProviderRequestOptions,
   ): Promise<ProviderResponse> {
+    refusePrivateAttempt('LoggingBedrockAdapter');
     const started = Date.now();
     let rawRequest: unknown;
     const opts: ProviderRequestOptions = {
@@ -136,6 +138,7 @@ export class LoggingBedrockAdapter extends BedrockAdapter {
     callbacks: StreamCallbacks,
     options?: ProviderRequestOptions,
   ): Promise<ProviderResponse> {
+    refusePrivateAttempt('LoggingBedrockAdapter');
     const started = Date.now();
     let rawRequest: unknown;
     const opts: ProviderRequestOptions = {

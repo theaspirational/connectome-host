@@ -402,19 +402,21 @@ export function undeliveredLaunchParts(
 const FALLBACK_SUBAGENT_MODEL = 'claude-haiku-4-5-20251001';
 const NO_PARENT_SYSTEM_PROMPT = 'You are a research assistant.';
 
-type ProseRouting = 'locus' | 'explicit' | 'hybrid' | 'disabled';
+type ProseRouting = Agent['proseRouting'];
 
 /** What each prose-routing mode does with a stream's plain text, as
  *  agent-framework documents the mode (AgentConfig.proseRouting). As terse
  *  as its own mode primer (proseModePrimer), since a spawn's orientation is
  *  a user-role message too, where agent-framework found the full grammar
  *  drew a provider's refusal. */
-const PROSE_ROUTING_EFFECT: Record<ProseRouting, string> = {
+const PROSE_ROUTING_EFFECT = {
   locus: 'plain text is published to the channel the framework infers for each turn, if there is one',
   explicit: 'plain text is delivered only with a destination prefix line, such as ">>#channel"',
   hybrid: 'unprefixed plain text is published to the channel the framework infers for each turn, if there is one; ' +
     'a leading ">>>destination" envelope routes that text to the destination it names instead',
   disabled: 'plain text is never published, even with a prefix; only explicit send tools reach a channel',
+  locked: 'the effective route is disabled for this ephemeral stream; ' +
+    'plain speech returns to the caller and is not automatically posted',
 };
 
 function proseRoutingEffect(mode: ProseRouting, shownHelp: boolean): string {

@@ -48,6 +48,7 @@ import {
 import {
   applyStreamEnded, applyTrace, conversationAgentOf, streamEventFor, toolCallState, treesShownFor,
 } from '@conhost/web/agent-streams';
+import { reviewBudgetNotice, reviewBudgetText } from '@conhost/web/review-budget-notice';
 import {
   Lightbox,
   MediaView,
@@ -153,7 +154,7 @@ export function App() {
   const alertList = createMemo(() =>
     [...opsAlerts().values()].sort((a, b) => b.at - a.at));
 
-  const upsertOpsAlert = (kind: string, agent: string, message: string, bump = true, actions?: CredentialAction[]): void => {
+  const upsertOpsAlert = (kind: string, agent: string, message: string, bump = true, actions?: CredentialAction[], tone?: 'error'): void => {
     const key = `${agent}:${kind}`;
     setOpsAlerts((prev) => {
       const next = new Map(prev);
@@ -167,6 +168,7 @@ export function App() {
         count: existing ? existing.count + (bump ? 1 : 0) : 1,
         scope: 'local',
         ...(actions ? { actions } : existing?.actions ? { actions: existing.actions } : {}),
+        ...(tone ? { tone } : {}),
       });
       return next;
     });
@@ -186,6 +188,14 @@ export function App() {
     const message = typeof e.message === 'string' ? e.message : '';
     if (kind.endsWith('-clear')) {
       removeOpsAlert(`${agent}:${kind.slice(0, -'-clear'.length)}`);
+      return;
+    }
+    const budget = reviewBudgetNotice(kind, e.data);
+    // A Review pass crossing the configured limit is the service home's warning, not a strip row.
+    if (budget?.decision === 'crossing') return;
+    if (budget) {
+      // The ordinary admission hold and exposure-withheld credit are warnings; a blocked Review is an error.
+      upsertOpsAlert(kind, agent, reviewBudgetText(budget), true, undefined, budget.decision === 'blocked' ? 'error' : undefined);
       return;
     }
     upsertOpsAlert(kind, agent, message, true, readActions((e.data as { actions?: unknown } | undefined)?.actions));

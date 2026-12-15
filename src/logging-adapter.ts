@@ -47,8 +47,68 @@
 // provider's response as this adapter received it: membrane runs a round's
 // complete calls when the provider stopped it with a literal `end_turn`
 // (membrane#168), and none under any other reason or none.
+//
+// Private provider attempts (private-provider-attempt.ts, the opt-in native
+// Memory Review) are honored on stream() for a native Messages request only
+// (membrane's native formatter and tool mode); an XML-mode request and any
+// complete() call are refused before anything is sent. An honored call is
+// assembled as an ordinary stream call, except an effective adaptive thinking
+// config keeps display 'omitted' and never opts into progress notes (binding,
+// effort and identity unchanged). It is recorded head-only: { type, kind, timestamp,
+// durationMs, private: true }, with no request, summary, ids, response,
+// anomaly or error text; a read the gate failed for an unaccounted field adds
+// only the fixed gateViolation and gateFailureSite codes. Its error observer (onProviderError, the credential
+// monitor) receives only privateSafeProviderError's classification; it
+// reaches no call-ledger observer (onCall), refusal alert or anomaly stderr
+// line, and is not recorded as a cache-keepalive lineage, so no keepalive
+// poke ever replays it.
+//
+// More conditions hold for an honored private call:
+// - Its stream is read through PrivateMessagesGate (private-messages-gate.ts)
+//   on the per-request SDK client membrane 0.8 builds for it
+//   (`credentialSession`, a pinned seam this adapter hooks on itself at
+//   construction): a silent SDK logger at level 'off' for that request
+//   only (ANTHROPIC_LOG and the shared client untouched), and a strict
+//   Messages event grammar whose first violation fails the call with fixed
+//   text before the SDK or membrane sees, or prints anything about, that
+//   event. Its message_delta reaches membrane only after a genuine
+//   message_stop and the end of the stream. A client tool_use block fails
+//   the call at its start. The read is bounded (bytes, line and event size,
+//   block count, an overall and a post-message_stop deadline;
+//   `privateReadLimits`, private-read-bounds.ts). Without the seam a private
+//   attempt is refused before anything is sent.
+// - The response membrane builds must match what the gate read: the same
+//   provider stop_reason and block types in order, and no event membrane
+//   kept as unhandled. Then the attempt's `completion` is set (Anthropic
+//   Messages, the provider's own stop_reason); otherwise the call fails.
+// - Its response's input-transformation report must be one membrane's
+//   round report places (thinking_dropped / thinking_mismatch_allowed, read
+//   from the message_start and message_delta events). Any other kind, or a
+//   report that cannot be read, counts on the attempt (unaccountedInput) and
+//   the round proves no exposure.
 
-import { AnthropicAdapter, cacheLineageKey } from '@animalabs/membrane';
+import type { PrivateFailureReason, ScreenedPilotHtml } from './screened-pilot-html.js';
+import type { FictionalPilotCapture } from './fictional-pilot-capture.js';
+import {
+  currentPrivateProviderAttempt,
+  markPrivateSafe,
+  carriesEvery,
+  onlyPlacedInputTransformations,
+  privateCallCause,
+  privateSafeProviderError,
+  reportedInputTransformations,
+  type ReportedInputTransformation,
+  refusePrivateAttempt,
+} from './private-provider-attempt.js';
+import {
+  installPrivateMessagesSessionHook,
+  PrivateMessagesGate,
+  withPrivateMessagesGate,
+  type PrivateMessagesCompletion,
+  type UnaccountedFieldSite,
+} from './private-messages-gate.js';
+import type { PrivateReadLimits } from './private-read-bounds.js';
+import { AnthropicAdapter, cacheLineageKey, MembraneError } from '@animalabs/membrane';
 import type {
   ProviderRequest,
   ProviderResponse,
@@ -57,6 +117,8 @@ import type {
   KeepaliveCall,
 } from '@animalabs/membrane';
 import { appendFileSync } from 'node:fs';
+import type { PilotReviewItinerary } from './pilot-review-itinerary.js';
+import { PILOT_GATE_BASE_URL } from './pilot-messages-wire.js';
 import { parseLoggedCall, summarizeCacheControls, type ProviderCallRecord } from './call-ledger.js';
 import { describeErrorObject } from './logging-error-fields.js';
 import { serializeRecordOutcome, type RecordKept } from './logging-record.js';
@@ -369,6 +431,10 @@ export class LoggingAnthropicAdapter extends AnthropicAdapter {
     logPath: string,
     getReasoning?: ReasoningGetter,
     onCall?: ProviderCallObserver,
+    private readonly pilot?: PilotReviewItinerary,
+    private readonly screenedHtml?: ScreenedPilotHtml,
+    private readonly stageReviewText?: (content: unknown) => void,
+    private readonly fictionalCapture?: FictionalPilotCapture,
   ) {
     // The background replay bypasses complete/stream by design. Observe its
     // terminal receipt instead of rebuilding or re-sending the cached payload.
@@ -388,10 +454,50 @@ export class LoggingAnthropicAdapter extends AnthropicAdapter {
       },
     });
     observeKeepalive = (call) => this.logKeepaliveCall(call);
+    // A private attempt's request is never kept as a lineage snapshot: the
+    // background poke would replay it later, outside the attempt. Membrane
+    // records from within the stream call, in its async context.
+    const keepalive = this.cacheKeepalive;
+    if (keepalive) {
+      const record = keepalive.record.bind(keepalive);
+      keepalive.record = (...args: Parameters<typeof record>): void => {
+        if (currentPrivateProviderAttempt() !== undefined) return;
+        record(...args);
+      };
+    }
+    // A private attempt's stream is read through PrivateMessagesGate on the
+    // per-request client (private-messages-gate.ts); ordinary calls are not
+    // affected unless the Pilot is selected. The Pilot refuses a session
+    // without a guarded stream and disables any use of the shared SDK fetch.
+    this.privateReaderSeam = installPrivateMessagesSessionHook(this, pilot ? () => pilot.refuse() : undefined);
+    if (pilot && (!this.privateReaderSeam || this.cacheKeepalive ||
+        !config?.apiKey || config.authToken !== undefined || config.credentials || config.dynamicHeaders ||
+        config.baseURL !== PILOT_GATE_BASE_URL)) pilot.refuse();
     this.logPath = logPath;
     this.getReasoning = getReasoning;
     this.onCall = onCall;
     this.oauthMode = Boolean(config?.authToken);
+    if (pilot) {
+      const base = (this as unknown as { client?: { fetch?: unknown; logLevel?: string; maxRetries?: number } }).client;
+      if (typeof base?.fetch !== 'function') return pilot.refuse();
+      base.fetch = async () => pilot.refuse();
+      base.logLevel = 'off';
+      base.maxRetries = 0;
+    }
+  }
+
+  /** Whether the pinned per-request session seam was found (else private attempts are refused before sending). */
+  private readonly privateReaderSeam: boolean;
+
+  /**
+   * Resource bounds for this adapter's private Messages reads (fields not
+   * given keep DEFAULT_PRIVATE_READ_LIMITS, private-read-bounds.ts).
+   */
+  privateReadLimits: Partial<PrivateReadLimits> | undefined;
+
+  /** Whether a private provider attempt can be honored by this adapter (on a native Messages stream). */
+  get supportsPrivateAttempts(): boolean {
+    return this.privateReaderSeam;
   }
 
   private withOAuthIdentity(request: ProviderRequest): ProviderRequest {
@@ -484,6 +590,20 @@ export class LoggingAnthropicAdapter extends AnthropicAdapter {
         ...request.extra,
         thinking: { ...(current ?? { type: 'adaptive' }), display: 'updates' },
       },
+    };
+  }
+
+  /** Private Review needs signed carriers, not progress text. Only change
+   *  the display of an existing adaptive config; legacy/disabled configs
+   *  and explicit beta policy are outside this override. extra wins on the
+   *  wire, just as it does for binding and ordinary progress notes. */
+  private withPrivateThinkingDisplay(request: ProviderRequest): ProviderRequest {
+    const current = ((request.extra as { thinking?: unknown } | undefined)?.thinking
+      ?? request.thinking) as Record<string, unknown> | null | undefined;
+    if (current?.type !== 'adaptive') return request;
+    return {
+      ...request,
+      extra: { ...request.extra, thinking: { ...current, display: 'omitted' } },
     };
   }
 
@@ -725,10 +845,18 @@ export class LoggingAnthropicAdapter extends AnthropicAdapter {
     }
   }
 
+  private observeOrdinary(kind: 'complete' | 'stream', request: ProviderRequest) {
+    if (this.fictionalCapture) return this.fictionalCapture.start('Ordinary', kind, request);
+    try { return this.screenedHtml?.ordinary(kind, request); } catch { return undefined; }
+  }
+
   override async complete(
     request: ProviderRequest,
     options?: ProviderRequestOptions,
   ): Promise<ProviderResponse> {
+    this.pilot?.refuse();
+    refusePrivateAttempt('LoggingAnthropicAdapter');
+    const observe = this.observeOrdinary('complete', request);
     const t0 = Date.now();
     const effective = this.withOAuthIdentity(this.withReasoning(request));
     const sink: { rawRequest: unknown } = { rawRequest: null };
@@ -737,9 +865,11 @@ export class LoggingAnthropicAdapter extends AnthropicAdapter {
     try {
       response = await super.complete(effective, wrapped);
     } catch (err) {
+      try { observe?.(); } catch { }
       this.recordCall('complete', request, t0, sink.rawRequest, { error: err });
       throw err;
     }
+    try { observe?.(response); } catch { }
     this.recordCall('complete', request, t0, sink.rawRequest, { response });
     return response;
   }
@@ -749,18 +879,206 @@ export class LoggingAnthropicAdapter extends AnthropicAdapter {
     callbacks: StreamCallbacks,
     options?: ProviderRequestOptions,
   ): Promise<ProviderResponse> {
+    // Read once, at call time, in the caller's async context.
+    const attempt = currentPrivateProviderAttempt();
+    const pilot = this.pilot;
+    const pilotClaim = pilot?.claim(attempt !== undefined);
+    const pilotFetch = pilotClaim && ((inner: typeof fetch) =>
+      pilotClaim(inner, () => currentPrivateProviderAttempt() === attempt));
+    if (pilot && (options?.requestContext?.formatterName !== 'native' ||
+        options.requestContext.toolMode !== 'native' || options.requestContext.toolsDeclared ||
+        options.requestContext.requiresAssistantPrefill)) pilot.refuse();
+    const normalReview = !pilot && attempt && /^native-review round [0-9]+$/.test(attempt.label);
+    const observeFictionalReview = normalReview
+      ? this.fictionalCapture?.start('Native Review', 'stream', request)
+      : undefined;
+    if (attempt) {
+      const context = options?.requestContext;
+      if (context?.formatterName !== 'native' || context.toolMode !== 'native') {
+        refusePrivateAttempt('LoggingAnthropicAdapter (on a request that is not native Messages)');
+      }
+      if (!this.privateReaderSeam) {
+        refusePrivateAttempt('LoggingAnthropicAdapter (membrane\'s per-request session seam is not available)');
+      }
+      attempt.honored++;
+      attempt.completion = undefined;
+      attempt.reportedInput = undefined;
+      attempt.signedThinkingWire = undefined;
+      attempt.callCause = undefined;
+    }
+    const observe = !pilot && !attempt ? this.observeOrdinary('stream', request) : undefined;
+    let observeReview: ReturnType<ScreenedPilotHtml['nativeReview']>;
+    if (normalReview) {
+      try { observeReview = this.screenedHtml?.nativeReview(request); } catch { }
+    }
     const t0 = Date.now();
-    const effective = this.withOAuthIdentity(this.withEffort(this.withProgressNotes(this.withBinding(this.withReasoning(request)))));
+    const bound = this.withBinding(this.withReasoning(request));
+    const displayed = attempt ? this.withPrivateThinkingDisplay(bound) : this.withProgressNotes(bound);
+    const effective = this.withOAuthIdentity(this.withEffort(displayed));
     const sink: { rawRequest: unknown } = { rawRequest: null };
-    const wrapped = this.captureRawRequest(options, sink);
+    const wrapped = pilot ? options : this.captureRawRequest(options, sink);
+    if (!attempt) {
+      let response: ProviderResponse;
+      try {
+        if (pilot) {
+          // On the pinned stack an ordinary read otherwise ends at
+          // message_delta. A cut-off stream must not qualify as an exchange.
+          const gate = new PrivateMessagesGate(this.privateReadLimits, undefined, pilotFetch);
+          try {
+            response = await withPrivateMessagesGate(gate, () => super.stream(effective, callbacks, wrapped));
+          } catch (err) {
+            throw gate.failure() ?? err;
+          }
+          pilot.assertOpen();
+          if (gate.completion?.token !== 'end_turn' || !responseMatchesCompletion(response, gate.completion)) {
+            throw new Error('Pilot ordinary Messages requires a complete end_turn response');
+          }
+          pilot.ordinaryEnd();
+          pilot.previewResponse(gate.completion.token, response.content);
+        } else {
+          response = await super.stream(effective, callbacks, wrapped);
+        }
+      } catch (err) {
+        if (pilot) pilot.refuse();
+        try { observe?.(); } catch { }
+        this.recordCall('stream', request, t0, sink.rawRequest, { error: err });
+        throw err;
+      }
+      try { observe?.(response); } catch { }
+      // Do not persist the Pilot's raw calls (including errors/refusals).
+      if (!pilot) this.recordCall('stream', request, t0, sink.rawRequest, { response });
+      return response;
+    }
+    const gate = new PrivateMessagesGate(this.privateReadLimits, attempt.signedThinkingWitness, pilotFetch);
     let response: ProviderResponse;
+    let failureReason: PrivateFailureReason = 'adapter-error';
     try {
-      response = await super.stream(effective, callbacks, wrapped);
+      try {
+        response = await withPrivateMessagesGate(gate, () => super.stream(effective, callbacks, wrapped));
+      } catch (err) {
+        // The gate's fixed-text failure stands for whatever membrane made of it.
+        throw gate.failure() ?? err;
+      }
+      pilot?.assertOpen();
+      const completion = gate.completion;
+      if (!completion || !responseMatchesCompletion(response, completion)) {
+        failureReason = completion ? 'completion-mismatch' : 'missing-completion';
+        throw markPrivateSafe(new MembraneError({
+          type: 'unknown',
+          retryable: false,
+          rawError: undefined,
+          message: 'private Messages response does not match the stream read whole; provider text withheld',
+        }));
+      }
+      const reported = anthropicReportedInput(response);
+      if (!reported) attempt.unaccountedInput++;
+      attempt.reportedInput = reported;
+      attempt.signedThinkingWire = gate.signedThinkingWire();
+      attempt.completion = { protocol: 'anthropic-messages', token: completion.token };
+      pilot?.previewResponse(completion.token, response.content);
+      try { observeReview?.(response); } catch { }
+      observeFictionalReview?.(response);
+      if (normalReview) {
+        try { this.stageReviewText?.(response.content); } catch { /* Observation cannot affect Review. */ }
+      }
     } catch (err) {
-      this.recordCall('stream', request, t0, sink.rawRequest, { error: err });
+      // The call's fixed cause, decided here where it was read (before the
+      // Pilot wire is closed below on this failure's account).
+      attempt.callCause = privateCallCause({
+        readerViolation: gate.violation,
+        localCheck: failureReason === 'completion-mismatch' || failureReason === 'missing-completion' ? failureReason : undefined,
+        pilotWireClosed: pilot?.isClosed === true,
+        signalAborted: options?.signal?.aborted === true,
+        error: err,
+      });
+      pilot?.close();
+      // Project only the reader's code or the local stage, never the exception.
+      try { observeReview?.(undefined, gate.violation ?? failureReason); } catch { }
+      observeFictionalReview?.();
+      this.recordPrivateCall('stream', t0, { error: err, fieldSite: gate.unaccountedFieldSite });
       throw err;
     }
-    this.recordCall('stream', request, t0, sink.rawRequest, { response });
+    this.recordPrivateCall('stream', t0, { response });
     return response;
+  }
+
+  /** A private attempt's row: head fields only; its error observer gets the private-safe form. */
+  private recordPrivateCall(
+    kind: 'stream',
+    t0: number,
+    outcome: { response: ProviderResponse } | { error: unknown; fieldSite?: UnaccountedFieldSite },
+  ): void {
+    try {
+      const failed = 'error' in outcome;
+      try {
+        if (failed) this.onProviderError?.(privateSafeProviderError(outcome.error), kind);
+        else this.onProviderSuccess?.(kind);
+      } catch { }
+      this.log({
+        type: failed ? 'error' : 'call',
+        kind,
+        timestamp: new Date().toISOString(),
+        durationMs: Date.now() - t0,
+        private: true,
+        ...(failed && outcome.fieldSite
+          ? { gateViolation: 'unaccounted-field', gateFailureSite: outcome.fieldSite }
+          : {}),
+      });
+    } catch {
+    }
+  }
+}
+
+/**
+ * The response membrane built is the one the gate read whole: the same
+ * provider stop_reason, the same block types in order, and no provider
+ * event membrane kept as unhandled (provider_events.unhandled /
+ * unhandled_omitted).
+ */
+function responseMatchesCompletion(response: ProviderResponse, completion: PrivateMessagesCompletion): boolean {
+  try {
+    if (response.providerStopReason !== completion.token || response.stopReason !== completion.token) return false;
+    const content = response.content as unknown;
+    if (!Array.isArray(content) || content.length !== completion.blocks.length) return false;
+    if (!content.every((block, i) => (block as { type?: unknown } | null)?.type === completion.blocks[i])) return false;
+    const events = (response.raw as { provider_events?: Record<string, unknown> } | null | undefined)?.provider_events;
+    if (events === null || typeof events !== 'object') return false;
+    return events.unhandled === undefined && events.unhandled_omitted === undefined;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * The input transformations a streamed Messages response reported, when
+ * every one is accounted for; undefined otherwise. Read from the provider's
+ * own events as membrane kept them (raw.provider_events): message_start's
+ * list and a message_delta's list, which membrane takes as replacing it.
+ * Every entry is of a kind the round report places; and every entry of
+ * either list must be carried by the final report (the list membrane
+ * reports and places), so an occurrence a replacement discarded is not
+ * silently lost. An event membrane truncated or could not serialize, or a
+ * response without them, is not accounted for.
+ */
+function anthropicReportedInput(response: ProviderResponse): ReportedInputTransformation[] | undefined {
+  try {
+    const events = (response.raw as { provider_events?: Record<string, unknown> } | null | undefined)?.provider_events;
+    if (events === null || typeof events !== 'object') return undefined;
+    const start = events.message_start as { truncated?: unknown; unserializable?: unknown; message?: unknown } | undefined;
+    const delta = events.message_delta as { truncated?: unknown; unserializable?: unknown; input_transformations?: unknown } | undefined;
+    if (!start || start.truncated || start.unserializable || start.message === null || typeof start.message !== 'object') return undefined;
+    if (delta && (delta.truncated || delta.unserializable)) return undefined;
+    const startListed = (start.message as { input_transformations?: unknown }).input_transformations;
+    if (!onlyPlacedInputTransformations(startListed)) return undefined;
+    if (delta && !onlyPlacedInputTransformations(delta.input_transformations)) return undefined;
+    if (!onlyPlacedInputTransformations(response.inputTransformations)) return undefined;
+    const final = reportedInputTransformations(response.inputTransformations);
+    const fromStart = reportedInputTransformations(startListed);
+    const fromDelta = delta ? reportedInputTransformations(delta.input_transformations) : [];
+    if (!final || !fromStart || !fromDelta) return undefined;
+    if (!carriesEvery(final, fromStart) || !carriesEvery(final, fromDelta)) return undefined;
+    return final;
+  } catch {
+    return undefined;
   }
 }

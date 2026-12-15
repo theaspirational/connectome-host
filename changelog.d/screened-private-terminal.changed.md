@@ -1,0 +1,1 @@
+- The opt-in screened Pilot HTML now shows a fixed reason code on failed Native Review adapter rows, without changing private errors or capturing provider details.

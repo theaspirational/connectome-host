@@ -1,0 +1,1 @@
+- Fresh disposable normal Haiku/Zulip Pilots can opt in to a private exit-time HTML snapshot of preapproved visible text and screened tool schemas at the adapter entrance, including genuine Native Review attempts and matched private output. A fictional-text manifest is required; no capture is the default.

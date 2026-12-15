@@ -6,6 +6,7 @@
   "files": [
     "src",
     "recipes",
+    "extensions/bundle-memory",
     "scripts",
     "docs",
     "dist/web",
@@ -27,10 +28,10 @@
     "relock:web": "rm -rf web/node_modules web/package-lock.json && npm --prefix web install"
   },
   "dependencies": {
-    "@animalabs/agent-framework": "^0.30.0",
-    "@animalabs/chronicle": "^0.5.0",
-    "@animalabs/context-manager": "^0.24.0",
-    "@animalabs/membrane": "^0.8.0",
+    "@animalabs/agent-framework": "^0.30.0 || 0.34.0",
+    "@animalabs/chronicle": "^0.5.0 || 0.6.0",
+    "@animalabs/context-manager": "^0.24.0 || 0.27.0",
+    "@animalabs/membrane": "^0.8.0 || 0.10.4",
     "@opentui/core": "^0.1.82"
   },
   "engines": {

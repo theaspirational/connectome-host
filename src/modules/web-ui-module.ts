@@ -57,6 +57,16 @@ import {
   type RollbackMessage,
   type SuppressMessage,
   type HostQuiesceMessage,
+  type MemoryReviewReconcileMessage,
+  type RequestMemoryReviewHoldsMessage,
+  type MemoryReviewHoldWire,
+  type MemoryReviewReconcileCode,
+  type MemoryReviewReconcileResultMessage,
+  MEMORY_REVIEW_RECONCILE_TEXT,
+  MEMORY_REVIEW_OP_STATUSES,
+  MEMORY_REVIEW_OP_OUTCOMES,
+  MEMORY_REVIEW_MAX_HOLDS,
+  MEMORY_REVIEW_MAX_OPS,
   type HostResumeMessage,
   type RequestOperatorLogMessage,
   type OperatorLogEntryWire,
@@ -93,6 +103,9 @@ import {
   type PanelAppRef,
   type McplLiveServer,
 } from '../web/panel-data.js';
+import { withReviewBudgetText } from '../web/review-budget-notice.js';
+import { withReviewPassText } from '../web/review-pass-notice.js';
+import { withReviewEpisodeText } from '../web/review-start-notice.js';
 import { loadRecipeDetailed } from '../recipe.js';
 import {
   ObserverRegistry,
@@ -265,6 +278,123 @@ const unbracketed = (name: string) => name.replace(/^\[(.*)\]$/, '$1');
 function namesLoopback(host: string | null): boolean {
   const name = host?.match(HOST_FORM)?.[1];
   return name !== undefined && LOOPBACK_NAMES.has(unbracketed(name.toLowerCase()));
+}
+
+const MEMORY_REVIEW_SHA256_RE = /^[0-9a-f]{64}$/;
+const MEMORY_REVIEW_COMMIT_RE = /^[0-9a-f]{40,64}$/;
+const MEMORY_REVIEW_UUID_RE = /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/;
+const MEMORY_REVIEW_CONCEPT_RE = /^(?:core|notes)(?:\/[a-z0-9][a-z0-9_-]*)+$/;
+const MEMORY_REVIEW_GENERATION_RE = /^gen\.(?:0|[1-9][0-9]{0,8})$/;
+const MEMORY_REVIEW_HOLD_REASONS = ['uncertain-effect', 'incomplete-plan', 'credit-not-finalized', 'process-lost'] as const;
+
+function memoryReviewRecord(value: unknown): Record<string, unknown> | null {
+  return value && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : null;
+}
+
+/** Recorded operations of exact shape, or null when any is not (or there are too many). */
+function memoryReviewOps<K extends 'status' | 'recorded'>(
+  value: unknown,
+  statusKey: K,
+): Array<Record<string, unknown>> | null {
+  if (!Array.isArray(value) || value.length > MEMORY_REVIEW_MAX_OPS) return null;
+  const out: Array<Record<string, unknown>> = [];
+  for (const entry of value) {
+    const op = memoryReviewRecord(entry);
+    if (!op || typeof op.conceptId !== 'string' || op.conceptId.length > 128 || !MEMORY_REVIEW_CONCEPT_RE.test(op.conceptId) ||
+        typeof op.operationId !== 'string' || !MEMORY_REVIEW_UUID_RE.test(op.operationId) ||
+        !(MEMORY_REVIEW_OP_STATUSES as readonly unknown[]).includes(op[statusKey])) {
+      return null;
+    }
+    out.push(op);
+  }
+  return out;
+}
+
+/**
+ * One hold as sent to an operator, rebuilt field by field from what the
+ * strategy described. A hold that exists is always listed under the
+ * framework's own name for the agent; a description that does not fit its
+ * exact shape (or names another agent) is `readable: false`, with no
+ * operation. Null only when the agent's name itself cannot be shown.
+ */
+function memoryReviewHoldWire(agentName: unknown, value: unknown): MemoryReviewHoldWire | null {
+  if (typeof agentName !== 'string' || agentName.length < 1 || agentName.length > 128) return null;
+  const view = memoryReviewRecord(value) ?? {};
+  const digest = typeof view.bundleDnaSha256 === 'string' && MEMORY_REVIEW_SHA256_RE.test(view.bundleDnaSha256)
+    ? view.bundleDnaSha256 : null;
+  const generation = (v: unknown): v is string => typeof v === 'string' && MEMORY_REVIEW_GENERATION_RE.test(v);
+  const sequence = typeof view.reviewedThroughSequence === 'number' && Number.isSafeInteger(view.reviewedThroughSequence) &&
+    view.reviewedThroughSequence >= 0 ? view.reviewedThroughSequence : null;
+  const base = {
+    agent: agentName,
+    bundleDnaSha256: digest ?? 'unknown',
+    activeGeneration: generation(view.activeGeneration) ? view.activeGeneration : 'unknown',
+    pendingGeneration: generation(view.pendingGeneration) ? view.pendingGeneration : null,
+    reviewedThroughSequence: sequence ?? 0,
+  };
+  const unreadable: MemoryReviewHoldWire = { ...base, readable: false, ops: [] };
+  const ops = memoryReviewOps(view.ops, 'status');
+  if (view.readable !== true || view.agentName !== agentName || digest === null ||
+      sequence === null || !generation(view.activeGeneration) ||
+      !(view.pendingGeneration === null || generation(view.pendingGeneration)) ||
+      !ops || ops.length < 1 || !ops.every((op) => op.mode === 'create' || op.mode === 'update') ||
+      typeof view.openOperationId !== 'string' || !ops.some((op) => op.operationId === view.openOperationId) ||
+      typeof view.planId !== 'string' || !MEMORY_REVIEW_UUID_RE.test(view.planId) ||
+      (view.state !== 'writing' && view.state !== 'blocked') ||
+      !(view.blockedReason === undefined || (MEMORY_REVIEW_HOLD_REASONS as readonly unknown[]).includes(view.blockedReason)) ||
+      typeof view.writerOfThisHost !== 'boolean') {
+    return unreadable;
+  }
+  return {
+    ...base,
+    readable: true,
+    openOperationId: view.openOperationId,
+    planId: view.planId,
+    state: view.state,
+    ...(view.blockedReason !== undefined ? { blockedReason: view.blockedReason as MemoryReviewHoldWire['blockedReason'] } : {}),
+    writerOfThisHost: view.writerOfThisHost,
+    ops: ops.map((op) => ({
+      conceptId: op.conceptId as string,
+      operationId: op.operationId as string,
+      mode: op.mode as 'create' | 'update',
+      status: op.status as MemoryReviewHoldWire['ops'][number]['status'],
+    })),
+  };
+}
+
+/**
+ * A reconciliation result as sent and logged: the code when it is one this
+ * Web UI knows (else `unclassified`), its fixed sentence, and the fields of
+ * exact shape. `resolved` only for `reconciled`. No sentence supplied by the
+ * strategy is used.
+ */
+function memoryReviewReconcileWire(
+  value: unknown,
+): Omit<MemoryReviewReconcileResultMessage, 'type' | 'corrId' | 'agent' | 'operationId'> {
+  const result = memoryReviewRecord(value) ?? {};
+  const known = typeof result.code === 'string' && Object.hasOwn(MEMORY_REVIEW_RECONCILE_TEXT, result.code) &&
+    result.code !== 'internal-error' && result.code !== 'unclassified';
+  const consistent = known && (result.resolved === true) === (result.code === 'reconciled');
+  const code: MemoryReviewReconcileCode = consistent ? result.code as MemoryReviewReconcileCode : 'unclassified';
+  const ops = (memoryReviewOps(result.ops, 'recorded') ?? [])
+    .filter((op) => (MEMORY_REVIEW_OP_OUTCOMES as readonly unknown[]).includes(op.outcome));
+  return {
+    resolved: code === 'reconciled',
+    code,
+    text: MEMORY_REVIEW_RECONCILE_TEXT[code],
+    ops: ops.map((op) => ({
+      conceptId: op.conceptId as string,
+      operationId: op.operationId as string,
+      recorded: op.recorded as MemoryReviewReconcileResultMessage['ops'][number]['recorded'],
+      outcome: op.outcome as MemoryReviewReconcileResultMessage['ops'][number]['outcome'],
+    })),
+    ...(typeof result.bundleHead === 'string' && MEMORY_REVIEW_COMMIT_RE.test(result.bundleHead) ? { bundleHead: result.bundleHead } : {}),
+    ...(typeof result.pendingGeneration === 'string' && MEMORY_REVIEW_GENERATION_RE.test(result.pendingGeneration)
+      ? { pendingGeneration: result.pendingGeneration } : {}),
+    ...(typeof result.reviewedThroughSequence === 'number' && Number.isSafeInteger(result.reviewedThroughSequence) &&
+        result.reviewedThroughSequence >= 0 ? { reviewedThroughSequence: result.reviewedThroughSequence } : {}),
+    ...(result.reviewClientClosed !== undefined ? { reviewClientClosed: true } : {}),
+  };
 }
 
 function isOrigin(origin: unknown): origin is string {
@@ -712,7 +842,8 @@ export class WebUiModule implements Module {
     if (sharedServer!.clients.size === 0) return;
     this.broadcast({
       type: 'trace',
-      event: event as unknown as { type: string; [k: string]: unknown },
+      // Review budget/exposure, pass-failure and episode notices reach clients as fixed text, figures and codes only.
+      event: withReviewEpisodeText(withReviewPassText(withReviewBudgetText(event as unknown as { type: string; [k: string]: unknown }))),
     }, streamEndedFor(event as unknown as { type: string; agentName?: unknown }));
     if (event.type === 'usage:updated') {
       this.broadcast({
@@ -1473,6 +1604,130 @@ export class WebUiModule implements Module {
     }
   }
 
+  /** The caller rule of both Memory Review hold messages: a session that presented this Web UI's configured credentials. */
+  private memoryReviewOperator(client: ClientState): boolean {
+    return client.auth === 'full' && this.config.basicAuth !== undefined;
+  }
+
+  /**
+   * Operator-only, read-only discovery of durable native Memory Review write
+   * holds: for each agent that runs the bundle-memory strategy and has one,
+   * the exact values `memory-review-reconcile` must name. Every field is
+   * checked here against its exact shape before it is sent (identifiers,
+   * digests and statuses only); a record that does not fit is listed as not
+   * readable, with no operation. Nothing is written to the operator log: it
+   * is a read, and observers with the `ops` scope can read that log.
+   */
+  private handleMemoryReviewHolds(client: ClientState, req: RequestMemoryReviewHoldsMessage): void {
+    const app = sharedServer?.app;
+    if (!app) return;
+    if (!this.memoryReviewOperator(client)) {
+      this.send(client, {
+        type: 'error', corrId: req.corrId,
+        message: 'request-memory-review-holds refused: it requires an operator session authenticated with this Web UI\'s basicAuth credentials',
+      });
+      return;
+    }
+    const holds: MemoryReviewHoldWire[] = [];
+    let truncated = false;
+    let agents: Array<{ name?: unknown; getContextManager?: () => { getStrategy?: () => unknown } }> = [];
+    try {
+      agents = app.framework.getAllAgents() as unknown as typeof agents;
+    } catch {
+      agents = [];
+    }
+    for (const agent of agents) {
+      let view: unknown;
+      try {
+        const strategy = agent.getContextManager?.().getStrategy?.() as { describeReviewWriteHold?: () => unknown } | undefined;
+        if (typeof strategy?.describeReviewWriteHold !== 'function') continue;
+        view = strategy.describeReviewWriteHold();
+      } catch {
+        continue;
+      }
+      if (view === null || view === undefined) continue;
+      if (holds.length >= MEMORY_REVIEW_MAX_HOLDS) {
+        truncated = true;
+        break;
+      }
+      const hold = memoryReviewHoldWire(agent.name, view);
+      if (hold) holds.push(hold);
+    }
+    this.send(client, { type: 'memory-review-holds', corrId: req.corrId, holds, truncated });
+  }
+
+  /**
+   * The one operator action that settles a durable native Memory Review
+   * write hold. It is not a slash command on purpose: slash commands are
+   * also reachable by a parent agent's `fleet--command` tool and by any
+   * console, with no caller identity. Here the caller is a session that
+   * presented this Web UI's configured credentials. The strategy itself
+   * enforces the rest: the exact agent/bundle/operation binding (the named
+   * operation must be the hold's current open one), committed evidence only,
+   * and a confirmed exit of the Host's own writer before any not-landed
+   * verdict; otherwise the hold stays. Nothing is written to the bundle and
+   * nothing is credited.
+   *
+   * What is answered and logged is fixed: a code of a closed set with its
+   * one sentence, and per-operation identifiers and statuses of exact shape.
+   * No exception text and no strategy-supplied sentence reaches the client
+   * or the operator log, and the log (readable by `ops` observers) carries
+   * no concept ID: the code, outcome counts and the request's own binding.
+   */
+  private async handleMemoryReviewReconcile(client: ClientState, req: MemoryReviewReconcileMessage): Promise<void> {
+    const app = sharedServer?.app;
+    if (!app) return;
+    const refuse = (message: string) =>
+      this.send(client, { type: 'error', corrId: req.corrId, message: `memory-review-reconcile refused: ${message}` });
+    if (!this.memoryReviewOperator(client)) {
+      refuse('it requires an operator session authenticated with this Web UI\'s basicAuth credentials');
+      return;
+    }
+    const fw = app.framework as unknown as SurgeryCapableFramework;
+    const requester = this.requesterFor(client);
+    const params = { bundleDnaSha256: req.bundleDnaSha256, operationId: req.operationId };
+    let strategy: { reconcileReviewWriteHold?: (binding: { agentName: string; bundleDnaSha256: string; operationId: string }) => Promise<unknown> } | undefined;
+    try {
+      strategy = app.framework.getAgent(req.agent)?.getContextManager().getStrategy() as typeof strategy;
+    } catch {
+      strategy = undefined;
+    }
+    if (typeof strategy?.reconcileReviewWriteHold !== 'function') {
+      refuse('no agent of that exact name runs the bundle-memory strategy on this Host');
+      return;
+    }
+    let answer: Omit<MemoryReviewReconcileResultMessage, 'type' | 'corrId' | 'agent' | 'operationId'>;
+    try {
+      answer = memoryReviewReconcileWire(await strategy.reconcileReviewWriteHold({
+        agentName: req.agent, bundleDnaSha256: req.bundleDnaSha256, operationId: req.operationId,
+      }));
+    } catch (err) {
+      // What the exception said stays on this Host's own stderr.
+      const detail = (err instanceof Error ? err.message : String(err)).replace(/[^\x20-\x7e]+/g, ' ').slice(0, 240);
+      console.error(`[webui] memory-review-reconcile failed inside the Host: ${detail}`);
+      answer = { resolved: false, code: 'internal-error', text: MEMORY_REVIEW_RECONCILE_TEXT['internal-error'], ops: [] };
+    }
+    const outcomes: Record<string, number> = {};
+    for (const op of answer.ops) outcomes[op.outcome] = (outcomes[op.outcome] ?? 0) + 1;
+    fw.recordOperatorAction?.({
+      kind: 'memory-review-reconcile',
+      agent: req.agent,
+      requester,
+      params,
+      result: {
+        resolved: answer.resolved,
+        code: answer.code,
+        outcomes,
+        ...(answer.bundleHead ? { bundleHead: answer.bundleHead } : {}),
+        ...(answer.pendingGeneration ? { pendingGeneration: answer.pendingGeneration } : {}),
+      },
+      ...(answer.resolved ? {} : { error: answer.code }),
+    });
+    this.send(client, {
+      type: 'memory-review-reconcile-result', corrId: req.corrId, agent: req.agent, operationId: req.operationId, ...answer,
+    });
+  }
+
   private sendOperatorLog(client: ClientState, req: RequestOperatorLogMessage): void {
     const fw = sharedServer?.app?.framework as unknown as SurgeryCapableFramework | undefined;
     if (!fw || typeof fw.getOperatorLog !== 'function') {
@@ -1640,6 +1895,14 @@ export class WebUiModule implements Module {
 
       case 'host-resume':
         void this.handleHostMode(client, 'resume', parsed);
+        return;
+
+      case 'memory-review-reconcile':
+        void this.handleMemoryReviewReconcile(client, parsed);
+        return;
+
+      case 'request-memory-review-holds':
+        this.handleMemoryReviewHolds(client, parsed);
         return;
 
       case 'request-host-mode': {

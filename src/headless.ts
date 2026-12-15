@@ -38,6 +38,7 @@ import { SELF_RESTART_EXIT_CODE, selfRestart } from './self-restart.js';
 import { RESTART_EXIT_CODE } from './update/contract.js';
 import { hostUpdate } from './update/update.js';
 import { traceFollower } from './piped-turns.js';
+import { corrIdOf, providerWaitIpc } from './provider-wait-ipc.js';
 
 interface HeadlessOptions {
   socketPath?: string;
@@ -171,6 +172,7 @@ export async function runHeadless(app: AppContext, argv: string[] = []): Promise
       app.framework.pushEvent(message);
     } catch (error) {
       textsProcessing.set(message, null);
+      app.pilotReviewItinerary?.close();
       log(`text refused, kept in flight for the next framework a session switch installs, if one does: ${error instanceof Error ? error.message : String(error)}`);
     }
   };
@@ -188,15 +190,16 @@ export async function runHeadless(app: AppContext, argv: string[] = []): Promise
     'cancel-subagent-result',
     'panel-response',
     'update-response',
+    'provider-wait-response',
     'command-output',
   ]);
 
-  function emit(event: Record<string, unknown>): void {
+  function emit(event: Record<string, unknown>, direct = false): void {
     // A socket that has ended or errored takes no more writes. It stops being
     // current at its 'end' or 'close', but an error comes a tick before that.
     if (!currentClient || currentClient.destroyed || currentClient.writableEnded) return;
     const type = typeof event.type === 'string' ? event.type : '';
-    if (!FILTER_EXEMPT.has(type) && !matchesSubscription(type, subscription)) return;
+    if (!direct && !FILTER_EXEMPT.has(type) && !matchesSubscription(type, subscription)) return;
     try {
       currentClient.write(JSON.stringify({ ...event, ts: Date.now() }) + '\n');
     } catch (err) {
@@ -266,6 +269,7 @@ export async function runHeadless(app: AppContext, argv: string[] = []): Promise
   };
   app.onFrameworkReplaced = followFramework;
 
+  let terminalClient: Socket | null = null;
   const droppedCommands = new WeakMap<Socket, number>();
 
   async function dispatchCommand(cmd: IncomingCommand, requester: Socket): Promise<void> {
@@ -289,9 +293,47 @@ export async function runHeadless(app: AppContext, argv: string[] = []): Promise
         log(`reply dropped: ${String(event.type)}, requester superseded/closed`);
         return;
       }
-      emit(event);
+      emit(event, event.type === 'pilot-refusal');
     };
+    if (app.pilotReviewItinerary &&
+        !['subscribe', 'text', 'shutdown', 'describe'].includes(cmd.type)) {
+      app.pilotReviewItinerary.close();
+      reply({ type: 'pilot-refusal', reason: 'unsupported-command' });
+      return;
+    }
     switch (cmd.type) {
+      case 'provider-wait-request': {
+        // Direct Unix ingress only: intentionally outside the shared panel dispatcher, commands and tools.
+        const result = providerWait.run(cmd);
+        if (cmd.action === 'release') {
+          const target = result.outcome === 'refused' ? '' : ` agent=${JSON.stringify(cmd.agent)} model=${JSON.stringify(cmd.model)}`;
+          log(`provider-wait release:${target} ${result.outcome}${'reason' in result ? ` (${result.reason})` : ''}`);
+        }
+        reply({ type: 'provider-wait-response', corrId: corrIdOf(cmd.corrId), ...result });
+        return;
+      }
+      case 'tui-attach': {
+        const name = app.recipe.agent.name ?? 'agent';
+        const agent = app.framework.getAgent(name);
+        if (!agent) return;
+        const { terminalHistory } = await import('./terminal-history.js');
+        if (requester !== currentClient) return;
+        terminalClient = requester;
+        subscription = new Set(['inference:*', 'tool:*', 'process:received', 'branches:changed', 'ops:*', 'lifecycle', 'command-output', 'tui-ready']);
+        reply({
+          type: 'tui-ready', version: 1, pid: process.pid,
+          recipe: app.recipe.name, agent: name, session: app.sessionManager.getActiveSession()?.name,
+          budget: app.recipe.agent.contextBudgetTokens, busy: agent.state.status !== 'idle',
+          history: terminalHistory(name, agent.getContextManager().getAllMessages()),
+        });
+        return;
+      }
+      case 'tui-interrupt':
+        if (requester === terminalClient) {
+          const stopped = app.framework.abortInference(app.recipe.agent.name ?? 'agent', 'interrupted from the TUI');
+          if (!stopped) reply({ type: 'command-output', text: 'No active inference to interrupt.' });
+        }
+        return;
       case 'subscribe': {
         if (!Array.isArray(cmd.events)) {
           log('subscribe rejected: events must be array');
@@ -303,6 +345,7 @@ export async function runHeadless(app: AppContext, argv: string[] = []): Promise
       }
       case 'text': {
         if (typeof cmd.content !== 'string') {
+          app.pilotReviewItinerary?.close();
           log('text rejected: content must be string');
           return;
         }
@@ -311,13 +354,20 @@ export async function runHeadless(app: AppContext, argv: string[] = []): Promise
         idleEmitted = false;
         idleSince = 0;
         exitSince = 0;
-        pushText({
+        const content = cmd.content;
+        const deliver = () => pushText({
           type: 'external-message',
-          source: 'headless',
-          content: cmd.content,
+          // Only an attached interactive terminal receives ordinary prose.
+          // Fleet wakes keep their channel-less IPC delivery note.
+          source: cmd.terminal === true && !app.pilotReviewItinerary ? 'tui' : 'headless',
+          content,
           metadata: {},
           triggerInference: true,
         });
+        if (!app.pilotReviewItinerary) deliver();
+        else if (!app.pilotReviewItinerary.dispatchText(content, deliver)) {
+          reply({ type: 'pilot-refusal', reason: 'itinerary-closed' });
+        }
         return;
       }
       case 'command': {
@@ -339,6 +389,10 @@ export async function runHeadless(app: AppContext, argv: string[] = []): Promise
         if (result.switchToSessionId) {
           await app.switchSession(result.switchToSessionId);
           reply({ type: 'command-output', text: 'Session switched.', style: 'system' });
+        }
+        if (result.quit && requester === terminalClient) {
+          requester.end();
+          return;
         }
         if (result.quit) {
           await gracefulShutdown('command:/quit');
@@ -521,6 +575,8 @@ export async function runHeadless(app: AppContext, argv: string[] = []): Promise
   const nothingInFlight = (): boolean =>
     quietButScripts() && app.framework.getHostModeStatus().backgroundScripts === 0;
 
+  const providerWait = providerWaitIpc(app);
+
   const server: Server = createServer((socket) => {
     if (currentClient) {
       log('new client connecting; closing previous client');
@@ -563,6 +619,7 @@ export async function runHeadless(app: AppContext, argv: string[] = []): Promise
     const release = (): void => {
       if (gone) return;
       gone = true;
+      if (terminalClient === socket) terminalClient = null;
       if (currentClient === socket) {
         currentClient = null;
         log('client disconnected; child stays up');
@@ -624,6 +681,10 @@ export async function runHeadless(app: AppContext, argv: string[] = []): Promise
   async function gracefulShutdown(reason: string, cleanExitCode = 0): Promise<void> {
     if (shuttingDown) return;
     shuttingDown = true;
+    // IPC remains live for the exiting flush. Withdraw Pilot admission and
+    // abort its guarded transport before acknowledging any shutdown path.
+    app.pilotReviewItinerary?.close();
+    app.closePilotPreview?.();
     log(`shutdown: ${reason}`);
     emit({ type: 'lifecycle', phase: 'exiting', reason });
 
@@ -682,7 +743,7 @@ export async function runHeadless(app: AppContext, argv: string[] = []): Promise
         if (agentName === primaryAgentName) currentSpeech = '';
       } else if (t === 'inference:tokens' && agentName === primaryAgentName) {
         const content = (event as { content?: string }).content;
-        if (content) currentSpeech += content;
+        if (content && (event as { blockType?: string }).blockType === 'text') currentSpeech += content;
       } else if (t === 'inference:tool_calls_yielded' && agentName === primaryAgentName) {
         currentSpeech = '';
       } else if (t === 'inference:completed' && agentName === primaryAgentName) {

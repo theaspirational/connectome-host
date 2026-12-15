@@ -1,0 +1,87 @@
+{
+  "name": "Normal Haiku Zulip Memory Pilot",
+  "agent": {
+    "name": "PilotAgent",
+    "provider": "anthropic",
+    "model": "claude-haiku-5-5",
+    "formatter": "native",
+    "clock": false,
+    "systemPrompt": "",
+    "maxTokens": 1024,
+    "contextBudgetTokens": 64000,
+    "cacheKeepalive": {
+      "enabled": false
+    },
+    "strategy": {
+      "type": "bundle-memory"
+    }
+  },
+  "extensions": {
+    "bundle-memory": {
+      "kind": "strategy",
+      "path": "../../../extensions/bundle-memory/index.ts",
+      "config": {
+        "bundlePath": "${MEMORY_BUNDLE_PATH}",
+        "dnaSha256": "${MEMORY_DNA_SHA256}",
+        "autoReviewOnBlockedRollover": false,
+        "readBeforeWrite": {
+          "enabled": true
+        },
+        "nativeReview": {
+          "enabled": true,
+          "startHeadroomTokens": 13500
+        },
+        "ordinaryConnectors": {
+          "zulip": {
+            "kind": "zulip"
+          }
+        }
+      }
+    }
+  },
+  "modules": {
+    "history": true,
+    "workspace": false,
+    "instructions": false,
+    "subscriptionGc": false,
+    "wake": true
+  },
+  "mcpServers": {
+    "memory": {
+      "command": "${OKFY_MEMORY_COMMAND}",
+      "args": [
+        "serve",
+        "${MEMORY_BUNDLE_PATH}"
+      ],
+      "toolPrefix": "memory",
+      "enabledTools": [
+        "okfy_query",
+        "okfy_show",
+        "okfy_write"
+      ]
+    },
+    "zulip": {
+      "command": "${PILOT_ZULIP_NODE}",
+      "args": [
+        "${PILOT_ZULIP_ENTRY}"
+      ],
+      "toolPrefix": "zulip",
+      "transport": "stdio",
+      "protocol": "legacy",
+      "enabledTools": [
+        "send_message",
+        "get_channel_history",
+        "list_streams"
+      ],
+      "env": {
+        "ZULIP_RC_PATH": "${ZULIP_RC_PATH}",
+        "ZULIP_STATE_DIR": "${PILOT_ZULIP_STATE_DIR}",
+        "ZULIP_STREAMS": "${PILOT_ZULIP_STREAM}",
+        "ZULIP_DM_USERS": "0",
+        "ZULIP_CATCHUP_LIMIT": "0",
+        "ZULIP_BACKSCROLL_DEFAULT": "0",
+        "ZULIP_INLINE_IMAGES": "false"
+      }
+    }
+  }
+}

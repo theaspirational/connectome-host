@@ -38,8 +38,9 @@
 
 import { isAbsolute } from 'node:path';
 import { pathToFileURL } from 'node:url';
-import type { ContextStrategy, Module } from '@animalabs/agent-framework';
+import type { ContextStrategy, McplServerConfig, Module } from '@animalabs/agent-framework';
 import type { Recipe, RecipeExtension, RecipeStrategy } from './recipe.js';
+import type { ProviderRoute, ProviderRouteSpec } from './provider-route.js';
 
 export interface StrategyFactoryContext {
   /** The recipe's `agent.strategy` block verbatim — including keys the
@@ -61,11 +62,40 @@ export interface ModuleFactoryContext {
   model: string;
   /** The declaring extension entry's `config` blob, verbatim. */
   config: Record<string, unknown>;
+  /**
+   * A second provider route, built by the Host with its own adapter classes and environment credentials
+   * (provider-route.ts). A refusal carries a fixed code. Absent on a Host or a harness that opens none.
+   */
+  providerRoute?: (spec: ProviderRouteSpec) => ProviderRoute;
 }
 
 export type ModuleFactory = (ctx: ModuleFactoryContext) => Module;
 
+type ToolIsolation = (recipe: Recipe, servers: McplServerConfig[], storePath: string) => {
+  servers: McplServerConfig[];
+  denyToolsAtDispatch: string[];
+};
+
+/** The agent config AF gets under a tool isolation: its dispatch denials are
+ *  added to the agent's own, never replacing them (allowedTools and every
+ *  other permission pass through untouched). */
+export function withToolIsolation<T extends { denyToolsAtDispatch?: string[] }>(
+  agent: T,
+  isolated: { denyToolsAtDispatch: string[] } | undefined,
+): T {
+  if (!isolated) return agent;
+  return { ...agent, denyToolsAtDispatch: [...new Set([...(agent.denyToolsAtDispatch ?? []), ...isolated.denyToolsAtDispatch])] };
+}
+
 export interface ExtensionApi {
+  /** Refuse a formatted request before Membrane hands it to the provider.
+   * `normalized` is the request the formatter was given, to compare with
+   * what it built; a guard must not change either.
+   * Process-wide: only register for a dedicated single-agent recipe. */
+  registerRequestGuard(guard: (request: unknown, normalized?: unknown) => void): void;
+  /** A dedicated recipe can validate the final connector set and install an
+   * invocation boundary without changing the tool definitions offered to AF. */
+  registerToolIsolation(isolate: ToolIsolation): void;
   /** Register a context-strategy factory under a `agent.strategy.type` name.
    *  Built-in names and duplicate registrations are rejected. */
   registerStrategy(type: string, factory: StrategyFactory): void;
@@ -85,6 +115,8 @@ export interface RegisteredModule {
 }
 
 export interface ExtensionRegistry {
+  requestGuards?: Array<(request: unknown, normalized?: unknown) => void>;
+  toolIsolation?: ToolIsolation;
   strategies: Map<string, StrategyFactory>;
   modules: RegisteredModule[];
 }
@@ -141,6 +173,11 @@ async function loadOneExtension(
 
   const config = ext.config ?? {};
   const api: ExtensionApi = {
+    registerRequestGuard(guard) { (registry.requestGuards ??= []).push(guard); },
+    registerToolIsolation(isolate) {
+      if (registry.toolIsolation) throw new Error('only one extension can isolate tools');
+      registry.toolIsolation = isolate;
+    },
     registerStrategy(type, factory) {
       if (typeof type !== 'string' || !type) {
         throw new Error(`extension "${name}": registerStrategy requires a non-empty type name`);
@@ -177,4 +214,16 @@ async function loadOneExtension(
       { cause: err },
     );
   }
+}
+
+export function extensionRequestHooks(registry: ExtensionRegistry) {
+  const guards = registry.requestGuards;
+  if (!guards?.length) return {};
+  return {
+    hooks: {
+      beforeRequest(normalized: unknown, formatted: unknown) {
+        for (const guard of guards) guard(formatted, normalized);
+      },
+    },
+  };
 }

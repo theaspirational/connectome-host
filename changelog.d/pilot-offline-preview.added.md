@@ -1,0 +1,1 @@
+- Qualify a default-off, offline A/B/Review preview of the guarded Pilot SDK requests using synthetic fixtures only.

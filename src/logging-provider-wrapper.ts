@@ -15,6 +15,20 @@
 //
 // The error text is bounded: a provider can echo the whole rejected request
 // in its error body.
+//
+// A call made under a private provider attempt (private-provider-attempt.ts)
+// is recorded head-only: { type, provider, kind, timestamp, durationMs,
+// private: true } with no request, summary, response, raw body or error text,
+// and its onProviderError observer receives only privateSafeProviderError's
+// classification (fixed text; no message, body, request or cause). It is
+// honored only over an inner adapter that proves a finished response
+// (supportsPrivateCompletion: membrane's OpenAIResponsesAPIAdapter, Codex
+// included, read through PrivateResponsesReader on its pinned
+// `fetchResponse` seam, or a declared PRIVATE_COMPLETION_EVIDENCE); over any
+// other (openrouter, openai-compatible, mock), or a Responses adapter
+// without the seam, it is refused before sending. Over a Responses adapter
+// the proof is the actual terminal event's kind and status
+// (private-responses-reader.ts), not the terminal response object alone.
 
 import type {
   ProviderAdapter,
@@ -26,6 +40,20 @@ import type {
 import { appendFileSync } from 'node:fs';
 import { describeError } from './logging-error-fields.js';
 import { serializeRecord } from './logging-record.js';
+import {
+  currentPrivateProviderAttempt,
+  onlyPlacedInputTransformations,
+  privateCompletionEvidence,
+  privateCallCause,
+  privateSafeProviderError,
+  refusePrivateAttempt,
+  supportsPrivateCompletion,
+  reportedInputTransformations,
+  type PrivateProviderAttempt,
+} from './private-provider-attempt.js';
+import { MembraneError, OpenAIResponsesAPIAdapter } from '@animalabs/membrane';
+import { installPrivateResponsesHook, PrivateResponsesReader, withPrivateResponsesReader } from './private-responses-reader.js';
+import type { PrivateReadLimits } from './private-read-bounds.js';
 
 function summarizeRequest(request: ProviderRequest): Record<string, unknown> {
   const msgs = (request.messages ?? []) as Array<{ role?: string; content?: unknown }>;
@@ -68,6 +96,44 @@ function summarizeResponse(response: ProviderResponse, convention: ProviderAdapt
   };
 }
 
+// A formatter dropping unfamiliar output must not manufacture a wake.
+// Match the actual provider payload as well as the normalized blocks.
+function emptyProviderOutput(raw: unknown): boolean {
+  const r = raw as { status?: unknown; error?: unknown; incomplete_details?: unknown; output?: unknown } | undefined;
+  return r?.status === 'completed' && r.error == null && r.incomplete_details == null &&
+    Array.isArray(r.output) && r.output.every(item =>
+      (item?.status == null || item.status === 'completed') &&
+      (item?.type === 'reasoning' || (item?.type === 'message' && item.role === 'assistant' &&
+        Array.isArray(item.content) && item.content.every((part: { type?: unknown; text?: unknown }) =>
+          part?.type === 'output_text' && typeof part.text === 'string' && !part.text.trim()))));
+}
+
+class EmptyProviderTurn extends MembraneError {}
+
+export function isEmptyProviderTurn(error: Error): boolean {
+  return error instanceof EmptyProviderTurn;
+}
+
+// A successful terminal event can still contain no answer. The framework marks
+// the user's input answered on completion, so report this through its bounded
+// failure policy before it stores a blank assistant row. After a tool result,
+// silence can be deliberate (e.g. the tool already delivered the message).
+function checkResponsesTurn(response: ProviderResponse, streamedText: boolean): void {
+  if (response.stopReason !== 'end_turn' || !Array.isArray(response.content)) return;
+  const empty = response.content.every(block =>
+    block?.type === 'thinking' || block?.type === 'redacted_thinking' ||
+    (block?.type === 'text' && typeof block.text === 'string' && !block.text.trim()));
+  if (!empty) return;
+  const Failure = !streamedText && emptyProviderOutput(response.raw) ? EmptyProviderTurn : MembraneError;
+  throw new Failure({
+    type: 'server', providerErrorCode: 'empty_response', rawError: undefined,
+    message: 'Responses stream ended without assistant text or a tool call',
+    // No generic retries or delayed AF re-arms. Only EmptyResponseWakePolicy
+    // may continue a verified blank once, never a visible partial answer.
+    retryable: false,
+  });
+}
+
 export class LoggingProviderAdapter implements ProviderAdapter {
   readonly name: string;
 
@@ -79,10 +145,102 @@ export class LoggingProviderAdapter implements ProviderAdapter {
     private readonly logPath: string,
   ) {
     this.name = inner.name;
+    // A private attempt's Responses body is observed through
+    // PrivateResponsesReader (private-responses-reader.ts); ordinary calls
+    // are not affected (the hook acts only inside withPrivateResponsesReader).
+    this.responsesReaderSeam = inner instanceof OpenAIResponsesAPIAdapter ? installPrivateResponsesHook(inner) : false;
+  }
+
+  /** Whether the inner adapter is a Responses adapter carrying the reader's hook. */
+  private readonly responsesReaderSeam: boolean;
+
+  /**
+   * Resource bounds for this wrapper's private Responses reads (fields not
+   * given keep DEFAULT_PRIVATE_READ_LIMITS, private-read-bounds.ts).
+   */
+  privateReadLimits: Partial<PrivateReadLimits> | undefined;
+
+  /**
+   * Whether this wrapper can ever honor a private provider attempt: its
+   * structure, fixed at construction (the inner adapter proves completion,
+   * the Responses reader's seam is installed, and the credential is one a
+   * private call never refreshes: CodexSubscriptionAdapter
+   * privateCredentialsBounded). The Host registers its resident view on this
+   * (private-attempt-view.ts); the current mode is checked per call
+   * (supportsPrivateAttempts), so toggling fast mode never leaves a stale
+   * registration.
+   */
+  get privateAttemptsEligible(): boolean {
+    if (this.inner instanceof OpenAIResponsesAPIAdapter && !this.responsesReaderSeam) return false;
+    if ((this.inner as { privateCredentialsBounded?: unknown }).privateCredentialsBounded === false) return false;
+    return supportsPrivateCompletion(this.inner);
+  }
+
+  /** Whether a private provider attempt is honored through this wrapper now (checked at each private call's start). */
+  get supportsPrivateAttempts(): boolean {
+    if (!this.privateAttemptsEligible) return false;
+    // Fast (priority) mode: membrane reports a served-tier fallback through
+    // the adapter's once-per-instance callback (the Codex adapter prints
+    // the provider-reported tier) and sets that instance's once flag,
+    // before any completion evidence is read. Neither can be kept to a
+    // private call, so a private attempt is declined before sending
+    // while fast mode is on; ordinary calls keep both unchanged.
+    if (this.inner instanceof OpenAIResponsesAPIAdapter
+      && (this.inner as { isFastMode?: () => unknown }).isFastMode?.() !== false) return false;
+    return true;
+  }
+
+  /** At a private call's start: refused before sending unless the inner adapter proves completion. */
+  private beginPrivate(attempt: PrivateProviderAttempt): PrivateResponsesReader | undefined {
+    if (!this.supportsPrivateAttempts) {
+      refusePrivateAttempt(`LoggingProviderAdapter (over ${this.name}, which proves no finished response)`);
+    }
+    attempt.honored++;
+    attempt.completion = undefined;
+    attempt.reportedInput = undefined;
+    attempt.callCause = undefined;
+    return this.inner instanceof OpenAIResponsesAPIAdapter ? new PrivateResponsesReader(this.privateReadLimits) : undefined;
+  }
+
+  /** The inner call, inside the Responses reader when there is one; a bound failure stands for the call's error. */
+  private async callPrivate<T>(
+    attempt: PrivateProviderAttempt,
+    reader: PrivateResponsesReader | undefined,
+    signal: AbortSignal | undefined,
+    fn: () => Promise<T>,
+  ): Promise<T> {
+    try {
+      return reader ? await withPrivateResponsesReader(reader, fn) : await fn();
+    } catch (error) {
+      // The call's fixed cause, decided here where it was read (privateCallCause).
+      attempt.callCause = privateCallCause({ readerViolation: reader?.violation, signalAborted: signal?.aborted === true, error });
+      throw reader?.failure() ?? error;
+    }
+  }
+
+  /** After a private call's response: input accounting and the inner adapter's completion evidence. */
+  private endPrivate(attempt: PrivateProviderAttempt, response: ProviderResponse, reader: PrivateResponsesReader | undefined): void {
+    if (!onlyPlacedInputTransformations(response.inputTransformations)) attempt.unaccountedInput++;
+    const reported = reportedInputTransformations(response.inputTransformations);
+    if (!reported) attempt.unaccountedInput++;
+    attempt.reportedInput = reported;
+    attempt.completion = privateCompletionEvidence(this.inner, response, reader?.observed);
   }
 
   get usageCacheConvention(): ProviderAdapter['usageCacheConvention'] {
     return this.inner.usageCacheConvention;
+  }
+
+  /**
+   * Whether the inner adapter reports what it alters (membrane request
+   * fidelity), forwarded only for a private provider attempt, which is the
+   * one consumer that reads the round's fidelity (native Review exposure
+   * proof). This wrapper passes the request and options, `onContentAltered`
+   * included, to the inner adapter unchanged, so the inner adapter's reports
+   * stand; ordinary rounds keep the wrapper's former (undeclared) value.
+   */
+  get reportsContentAlterations(): boolean | undefined {
+    return currentPrivateProviderAttempt() !== undefined ? this.inner.reportsContentAlterations === true : undefined;
   }
 
   get requiresNativeResponsesInput(): ProviderAdapter['requiresNativeResponsesInput'] {
@@ -111,10 +269,13 @@ export class LoggingProviderAdapter implements ProviderAdapter {
     request: ProviderRequest,
     started: number,
     outcome: { response: ProviderResponse } | { error: unknown },
+    privateAttempt: boolean,
   ): void {
     const failed = 'error' in outcome;
     try {
-      if (failed) this.onProviderError?.(outcome.error, kind);
+      // A private attempt's error can quote its private request: its
+      // observers (the credential monitor) get only the private-safe form.
+      if (failed) this.onProviderError?.(privateAttempt ? privateSafeProviderError(outcome.error) : outcome.error, kind);
       else this.onProviderSuccess?.(kind);
     } catch { }
     const head = {
@@ -124,6 +285,10 @@ export class LoggingProviderAdapter implements ProviderAdapter {
       timestamp: new Date(started).toISOString(),
       durationMs: Date.now() - started,
     };
+    if (privateAttempt) {
+      this.log({ ...head, private: true });
+      return;
+    }
     let record: Record<string, unknown>;
     try {
       record = {
@@ -146,9 +311,10 @@ export class LoggingProviderAdapter implements ProviderAdapter {
     request: ProviderRequest,
     started: number,
     outcome: { response: ProviderResponse } | { error: unknown },
+    privateAttempt: boolean,
   ): void {
     try {
-      this.record(kind, request, started, outcome);
+      this.record(kind, request, started, outcome, privateAttempt);
     } catch {
     }
   }
@@ -158,14 +324,21 @@ export class LoggingProviderAdapter implements ProviderAdapter {
     options?: ProviderRequestOptions,
   ): Promise<ProviderResponse> {
     const started = Date.now();
+    // Read once, at call time, in the caller's async context.
+    const attempt = currentPrivateProviderAttempt();
+    const reader = attempt ? this.beginPrivate(attempt) : undefined;
+    const privateAttempt = attempt !== undefined;
     let response: ProviderResponse;
     try {
-      response = await this.inner.complete(request, options);
+      response = attempt
+        ? await this.callPrivate(attempt, reader, options?.signal, () => this.inner.complete(request, options))
+        : await this.inner.complete(request, options);
     } catch (error) {
-      this.recordSafely('complete', request, started, { error });
+      this.recordSafely('complete', request, started, { error }, privateAttempt);
       throw error;
     }
-    this.recordSafely('complete', request, started, { response });
+    if (attempt) this.endPrivate(attempt, response, reader);
+    this.recordSafely('complete', request, started, { response }, privateAttempt);
     return response;
   }
 
@@ -175,14 +348,36 @@ export class LoggingProviderAdapter implements ProviderAdapter {
     options?: ProviderRequestOptions,
   ): Promise<ProviderResponse> {
     const started = Date.now();
-    let response: ProviderResponse;
+    // Read once, at call time, in the caller's async context.
+    const attempt = currentPrivateProviderAttempt();
+    const reader = attempt ? this.beginPrivate(attempt) : undefined;
+    const privateAttempt = attempt !== undefined;
+    let response: ProviderResponse | undefined;
     try {
-      response = await this.inner.stream(request, callbacks, options);
+      if (attempt) {
+        response = await this.callPrivate(attempt, reader, options?.signal, () => this.inner.stream(request, callbacks, options));
+      } else if (this.inner instanceof OpenAIResponsesAPIAdapter &&
+          (request.messages.at(-1) as { role?: string } | undefined)?.role === 'user') {
+        let streamedText = false;
+        response = await this.inner.stream(request, {
+          ...callbacks,
+          onChunk(chunk) {
+            if (chunk.trim()) streamedText = true;
+            callbacks.onChunk(chunk);
+          },
+        }, options);
+        checkResponsesTurn(response, streamedText);
+      } else {
+        response = await this.inner.stream(request, callbacks, options);
+      }
     } catch (error) {
-      this.recordSafely('stream', request, started, { error });
+      // A rejected empty answer can still be billed. Keep the provider's
+      // usage and stop reason on its one error record.
+      this.recordSafely('stream', request, started, response ? { response, error } : { error }, privateAttempt);
       throw error;
     }
-    this.recordSafely('stream', request, started, { response });
+    if (attempt) this.endPrivate(attempt, response, reader);
+    this.recordSafely('stream', request, started, { response }, privateAttempt);
     return response;
   }
 }

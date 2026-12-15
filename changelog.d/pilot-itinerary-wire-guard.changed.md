@@ -1,0 +1,1 @@
+- The opt-in headless Pilot bundle-memory itinerary now guards the final Anthropic SDK request for its two committed ordinary turns and one native Review. Failed or ambiguous sends close the itinerary; default recipes are unchanged.

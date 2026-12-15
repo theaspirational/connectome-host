@@ -1,0 +1,84 @@
+#!/usr/bin/python3
+import hashlib
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+
+effect_path = os.environ['MEMORY_EFFECT_PATH']
+specimen = os.environ.get('MEMORY_WRITE_SPECIMEN')
+concept = 'notes/archive'
+note = Path(sys.argv[2]) / (concept + '.md') if specimen else None
+
+
+def memory_call(name, args):
+    if not specimen or args.get('text') == 'synthetic detector control':
+        return {'content': [], 'isError': True}
+    if name == 'okfy_query':
+        assert args['text'] == 'archive'
+        payload = {'results': [{'id': concept, 'title': 'Archive'}], 'omitted': []}
+    else:
+        assert args['concept_id'] == concept
+        content = note.read_bytes()
+        base = hashlib.sha256(content).hexdigest()
+        if name == 'okfy_show':
+            payload = {'id': concept, 'content': content.decode(), 'sha256': base}
+        else:
+            assert name == 'okfy_write' and args['actor'] == 'memory-review/1'
+            assert content == b'Synthetic archive note.\n' and args['expect_sha256'] == base
+            evidence = json.loads(args['evidence']['ref'])
+            assert args['evidence']['kind'] == 'external-source'
+            assert any(e['sourceType'] == 'chronicle-message' for e in evidence)
+            assert evidence[-1] == {'sourceType': 'bundle-note', 'id': f'{concept}@{base}'}
+            body = args['content'].encode()
+            assert body == b'Synthetic archive note with reading room.\n'
+            note.write_bytes(body)
+            def git(*argv):
+                return subprocess.check_output(
+                    ['git', '-C', sys.argv[2], '-c', 'user.name=Fixture',
+                     '-c', 'user.email=fixture@example.invalid', *argv], text=True).strip()
+            git('add', '--', concept + '.md')
+            git('commit', '-qm', 'Synthetic note update')
+            payload = {
+                'channel': 'direct', 'effect': 'committed', 'persisted': True,
+                'operation_id': args['operation_id'], 'commit': git('rev-parse', 'HEAD'),
+                'bases': {concept: base}, 'versions': {concept: hashlib.sha256(body).hexdigest()},
+            }
+            if specimen == 'ambiguous':
+                # Same landed effect, but not a receipt for the dispatched operation.
+                payload['operation_id'] = 'wrong-operation'
+    return {'content': [{'type': 'text', 'text': json.dumps(payload)}], 'isError': False}
+
+
+for line in sys.stdin:
+    r = json.loads(line)
+    if 'id' not in r: continue
+    method = r['method']
+    if method == 'initialize':
+        # Opt-in test witness from the actual exec'd connector. Capture socket
+        # identities (not descriptor numbers: those can be reused).
+        if os.environ.get('CHECK_PREVIEW_CHILD') == '1':
+            sockets = []
+            for fd in os.listdir('/proc/self/fd'):
+                try:
+                    target = os.readlink('/proc/self/fd/' + fd)
+                except FileNotFoundError:
+                    continue
+                if target.startswith('socket:['):
+                    sockets.append(target)
+            with open(os.path.join(os.path.dirname(effect_path), 'child-sockets'), 'w') as f:
+                json.dump(sockets, f)
+        out = {'protocolVersion': r['params']['protocolVersion'], 'capabilities': {'tools': {}}, 'serverInfo': {'name': 'synthetic-memory', 'version': '1'}}
+    elif method == 'tools/list':
+        out = {'tools': [{'name': n, 'description': n, 'inputSchema': {'type':'object','properties':{}}} for n in ['okfy_query','okfy_show','okfy_write']]}
+    elif method == 'ping':
+        out = {}
+    elif method == 'tools/call':
+        name = r['params']['name']
+        with open(effect_path, 'a') as f:
+            f.write(name + '\n')
+        out = memory_call(name, r['params'].get('arguments', {}))
+    else:
+        raise RuntimeError('unexpected fixture RPC')
+    print(json.dumps({'id':r['id'], 'jsonrpc':'2.0','result':out}), flush=True)

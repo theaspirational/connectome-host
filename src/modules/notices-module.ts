@@ -18,10 +18,15 @@ import type {
 } from '@animalabs/agent-framework';
 import { unknownToolResult } from './unknown-tool.js';
 import { addressedPush } from './addressed-push.js';
+import { validateNoticeHome, type NoticeHomeConfig } from '../notice-home-config.js';
+import { NoticeHome, type HomeRuntime, type WaitSource } from './notice-home.js';
 
 export type NoticeTier = 'silent' | 'status' | 'reply';
 
 export interface NoticesModuleConfig {
+  home?: NoticeHomeConfig;
+  /** Host-owned persistence/instance identity, never model-supplied. */
+  homeRuntime?: HomeRuntime;
   agentName?: string;
   statusChannels?: string[];
   replyIn?: string[];
@@ -194,6 +199,8 @@ export class NoticesModule implements Module {
   readonly name = 'notices';
 
   private framework: AgentFramework | null = null;
+  /** The context the framework started this module with; the home sends through its callTool. */
+  private ctx: ModuleContext | null = null;
   private readonly now: () => number;
   private readonly timers: NonNullable<NoticesModuleConfig['timers']>;
   private readonly statusChannels: string[];
@@ -212,8 +219,16 @@ export class NoticesModule implements Module {
   private reconnectEpoch = 0;
   private owedLines = new Map<string, OwedLine[]>();
   private flushChain: Promise<void> = Promise.resolve();
+  private home: NoticeHome | null = null;
 
   constructor(private readonly config: NoticesModuleConfig = {}) {
+    if (config.home) {
+      validateNoticeHome(config.home);
+      if (!config.homeRuntime || !config.agentName) throw new Error('notice home requires host runtime and agentName');
+      if ([config.statusChannels, config.replyIn, config.replyNot, config.kinds, config.quietMs, config.renotifyMs].some((v) => v !== undefined)) {
+        throw new Error('notice home cannot be combined with legacy notice routing/tier options');
+      }
+    }
     this.now = config.now ?? Date.now;
     this.timers = config.timers ?? {
       setTimeout: (fn, ms) => setTimeout(fn, ms),
@@ -231,7 +246,9 @@ export class NoticesModule implements Module {
     this.wakerWindowMs = config.wakerWindowMs ?? DEFAULT_WAKER_WINDOW_MS;
   }
 
-  async start(_ctx: ModuleContext): Promise<void> {
+  async start(ctx: ModuleContext): Promise<void> {
+    this.ctx = ctx;
+    if (this.config.home) this.home = new NoticeHome(this.config.home, this.config.homeRuntime!, this.now);
     this.warnUnknownServers(this.config.knownServers);
   }
 
@@ -239,15 +256,37 @@ export class NoticesModule implements Module {
     for (const ep of this.episodes.values()) this.cancelQuiet(ep);
     this.unsubscribe?.();
     this.unsubscribe = null;
+    if (this.home) await this.home.stop();
     this.framework = null;
+    this.ctx = null;
   }
 
   setFramework(framework: AgentFramework): void {
     this.framework = framework;
     this.unsubscribe?.();
+    if (this.config.home) {
+      this.home?.bind({
+        servers: () => framework.listMcplServers(),
+        tools: () => framework.getAllTools(),
+        call: (call) => this.ctx!.callTool(call),
+      }, this.waitSource(framework));
+      // The framework buffers bounded create()-time traces for host sinks.
+      this.unsubscribe = framework.onTrace((event: TraceEvent) => this.onTrace(event as unknown as Record<string, unknown>), { replay: true });
+      return;
+    }
     this.unsubscribe = framework.onTrace((event: TraceEvent) => this.onTrace(event as unknown as Record<string, unknown>));
     for (const ep of this.episodes.values()) this.scheduleStatus(ep);
     if (this.episodes.size > 0 || this.owedLines.size > 0) void this.flushPending();
+  }
+
+  /** The framework's provider-wait listing (`providerWaitSnapshot`). Probed for:
+   *  without it the home tells a provider wait only by the bare alert. */
+  private waitSource(framework: AgentFramework): WaitSource | undefined {
+    type Listing = { providerWaitSnapshot?: (agentName?: string) => unknown };
+    if (typeof (framework as unknown as Listing).providerWaitSnapshot !== 'function') return undefined;
+    const agentName = this.config.agentName!;
+    // Each read takes the framework the module currently holds.
+    return { agentName, list: (all) => ((this.framework ?? framework) as unknown as Required<Listing>).providerWaitSnapshot(all ? undefined : agentName) };
   }
 
   setKnownServers(ids: string[]): void {
@@ -289,11 +328,16 @@ export class NoticesModule implements Module {
 
   getTools(): ToolDefinition[] { return []; }
 
+  /** Read-only inspection/testing hooks, not chat controls or model tools. */
+  homeState(): ReturnType<NoticeHome['state']> | null { return this.home?.state() ?? null; }
+  homeSettled(): Promise<void> { return this.home?.settled() ?? Promise.resolve(); }
+
   async handleToolCall(call: ToolCall): Promise<ToolResult> {
     return unknownToolResult(this, call.name);
   }
 
   async onProcess(event: ProcessEvent, _state: ProcessState): Promise<EventResponse> {
+    if (this.config.home) return {}; // Never redirect to an inbound/waker locus.
     if (event.type === 'mcpl:channel-incoming') {
       const e = event as unknown as { channelId: string };
       await this.replyIfDown(e.channelId);
@@ -305,6 +349,10 @@ export class NoticesModule implements Module {
   }
 
   private onTrace(event: Record<string, unknown>): void {
+    if (this.config.home) {
+      this.home?.observe(event);
+      return;
+    }
     const type = event.type as string;
     const agentName = typeof event.agentName === 'string' ? event.agentName : undefined;
     const mine = !this.config.agentName || !agentName || agentName === this.config.agentName;

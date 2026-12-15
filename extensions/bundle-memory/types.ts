@@ -1,0 +1,1998 @@
+import { resolvePilotZulip, type PilotZulip } from '../../src/pilot-review-itinerary.js';
+import {
+  DEFAULT_NATIVE_SUFFIX_RESERVE_TOKENS,
+  DEFAULT_READ_BEFORE_WRITE_LIMITS,
+  NATIVE_LOOKUP_ROUND_ALLOWANCE_TOKENS,
+  defaultLookupReserveTokens,
+} from '../../src/bundle-memory-review-room.js';
+import type { Sequence } from '@animalabs/context-manager';
+import { resolveOrdinaryConnectors, type ResolvedOrdinaryConnectors } from './ordinary-connectors.js';
+
+export interface ProactiveReviewConfig {
+  /** Explicitly opt into under-budget proactive background Review (default: false). */
+  enabled?: boolean;
+  /**
+   * Under-budget token-pressure ratio in (0, 1). Triggers background Review via
+   * native maintenance when active window tokens >= Math.floor(usableBudget * pressureRatio)
+   * while still within usable budget and eligible unreviewed complete units exist.
+   */
+  pressureRatio?: number;
+  /**
+   * Explicit idle delay in milliseconds since last activity before triggering
+   * background Review. Omit, false, or 0 to disable idle triggering. Never
+   * inferred from cache TTL.
+   */
+  idleDelayMs?: number | false;
+}
+
+export interface ResolvedProactiveReviewConfig {
+  enabled: boolean;
+  pressureRatio?: number;
+  idleDelayMs?: number;
+}
+
+export interface ReadBeforeWriteConfig {
+  /** Explicitly opt into mandatory Read-Before-Write Memory Review (default: false). */
+  enabled?: boolean;
+  /** Maximum total private OKFy query/show calls per Review pass (default: 8, range: 1..16). */
+  maxReadCalls?: number;
+  /** Maximum Review model rounds per pass including lookup and final plan/no-change (default: 6, range: 2..12). */
+  maxRounds?: number;
+  /** Maximum writable memory hits returned per `okfy_query` call (default: 5, range: 1..20). */
+  maxQueryHits?: number;
+  /** Token budget passed to `okfy_query` (default: 2000, range: 200..4000). */
+  maxQueryTokens?: number;
+  /** Character cap passed to `okfy_show` (default: 8000, range: 500..32000). */
+  maxShowChars?: number;
+}
+
+export type ResolvedReadBeforeWriteConfig =
+  | { enabled: false }
+  | {
+      enabled: true;
+      maxReadCalls: number;
+      maxRounds: number;
+      maxQueryHits: number;
+      maxQueryTokens: number;
+      maxShowChars: number;
+    };
+
+// One definition with the recipe loader's v1 Review-room check (src/recipe.ts).
+export {
+  DEFAULT_READ_BEFORE_WRITE_LIMITS,
+  DEFAULT_NATIVE_SUFFIX_RESERVE_TOKENS,
+  NATIVE_LOOKUP_ROUND_ALLOWANCE_TOKENS,
+  defaultLookupReserveTokens,
+};
+
+/**
+ * Opt-in prototype: run Read-Before-Write Memory Review as a private pass on
+ * the resident's own main inference round (AF companion
+ * `openPrivateMainRound`: the shared assembly and round opener an ordinary
+ * turn uses), with one Host-owned Review suffix and the private lookup
+ * dialogue appended. On an AF without that seam the pass declines. Every budget figure is in tokens of the assembled request,
+ * measured with the pinned context-manager estimator over the request itself.
+ */
+export interface NativeReviewConfig {
+  /** Headless Haiku Pilot only: once, after two committed ordinary exchanges. */
+  pilotItinerary?: boolean;
+  pilotZulip?: PilotZulip;
+  /** Explicitly opt in (default: false). Requires `readBeforeWrite.enabled: true`. */
+  enabled?: boolean;
+  /** Headroom held for the Host-owned Review suffix (default 2048; the measured suffix is used if larger). */
+  suffixReserveTokens?: number;
+  /**
+   * Headroom held for lookup results and their rounds (default: derived from
+   * the Read-Before-Write caps, see `defaultLookupReserveTokens`).
+   */
+  lookupReserveTokens?: number;
+  /**
+   * Headroom held for each round's response. Never below the native
+   * request's own response allowance (its `maxTokens`, sent unchanged): a
+   * smaller value is raised to it; a larger one adds headroom. Without a
+   * request allowance, this value (default 4096) is used. Planning headroom,
+   * not a guaranteed cap (the Codex subscription serializer strips
+   * max_output_tokens).
+   */
+  outputReserveTokens?: number;
+  /**
+   * Extra margin so the pass begins before the next ordinary turns would close
+   * the gap (default 0). The pass is due once
+   * request + suffix + lookup + output reserves + this margin reach the ceiling.
+   */
+  startHeadroomTokens?: number;
+  /**
+   * Optional idle start (positive integer milliseconds; omitted, 0 or false:
+   * off). Below the start threshold, the pass also begins once the resident
+   * has stored and selected nothing for this long and an unreviewed complete
+   * span exists. Same pass, same holds, same ceiling; one assessment per
+   * unchanged backlog. Not available with `pilotItinerary`. Under
+   * `v1AutoStart` it starts no whole v1 window (see `cacheTtlMs`).
+   */
+  idleDelayMs?: number | false;
+  /**
+   * v1AutoStart only: the idle + approaching cache TTL start, on the
+   * operator's estimate of when the provider's cache entry expires. Both
+   * figures are required together (positive integer milliseconds, the margin
+   * below the TTL); without them that start stays withheld.
+   *
+   * Below the 70% context start, one whole-window pass begins when the time
+   * since the last confirmed ordinary turn's last request began is at least
+   * `cacheTtlMs - cacheTtlMarginMs` and less than `cacheTtlMs`, while
+   * unreviewed rows exist. Confirmed: the agent framework's answered-request
+   * receipt, given only for a turn that ended naturally (`end_turn`,
+   * `stop_sequence`). A call that was refused, cut short, failed or aborted
+   * does not start or renew the count, though its usage arrives; nor does a
+   * stored message, a wake, a keepalive or a Review round. The request's
+   * start is the moment it passed the Host's pack guard, just before
+   * transport.
+   *
+   * The start waits while the window holds a row that turn is not known to
+   * have read or written. Known: a row the receipt names as carried whole
+   * by the turn's opening request and unchanged since; the agent's own
+   * output, as the framework stamped it (`metadata.ownRowOf`); a row of the
+   * turn's own tool exchange (stamped the same way, stored during that
+   * turn, tool results only). A row's place in the sequence or its form is
+   * not evidence. So the Review is that request, that turn's own rows, and the
+   * Review instruction, nothing else. One start per turn: a pass that fails is not started again until
+   * another ordinary turn has ended naturally. With no such turn in this
+   * process (after a restart), or once the TTL has passed, nothing starts.
+   * The context-limit start is not affected by any of this.
+   *
+   * An estimate, not a measurement: the Host does not know which prefix a
+   * provider cached or when its TTL began. A wrong figure starts a paid
+   * Review, and moves the window, earlier than the context limit would have,
+   * or reads the window uncached. It never changes what is credited. Set the
+   * margin above one maintenance interval plus the time a pass needs to
+   * send its first round. With the options set, the framework prepares its
+   * answered-request receipt for every ordinary turn (a digest of each
+   * stored row the request carries).
+   */
+  cacheTtlMs?: number;
+  cacheTtlMarginMs?: number;
+  /**
+   * v1AutoStart with `cacheTtlMs` only: the early start. Both figures are
+   * required together: a fraction of the configured ordinary context limit
+   * (above 0, below the 70% context start) and an idle time (positive
+   * integer milliseconds, below `cacheTtlMs`).
+   *
+   * Below the 70% context start, one whole-window pass begins once the
+   * measured ordinary request has reached the fraction, the last confirmed
+   * ordinary turn's answer ended at least the idle time ago, and that
+   * turn's last request began less than `cacheTtlMs` ago (the cache TTL
+   * counts from the request's start, the idle time from the answer's end:
+   * a long answer does not use the idle time up). Everything else is the cache TTL
+   * start's rule: the same confirmed turn, the same wait while the window
+   * holds a row that turn is not known to have read or written, and one
+   * start per turn. Its start notice carries the reason `idle-window-fill`.
+   *
+   * With these options every automatic whole-window pass outside a
+   * pressure episode (this start, the cache TTL start, a context-limit
+   * start found while idle) is opened without the hold on ordinary starts.
+   * A message that arrives while the pass runs is answered at once, on the
+   * unchanged window. The pass is then withdrawn before its next round,
+   * read, write or credit: an ordinary turn alive, or anything stored since
+   * its request was assembled, ends it. A withdrawn pass credits nothing
+   * and moves no window; a write already dispatched keeps its receipt or
+   * its recorded uncertainty and is never sent again. The next pass may
+   * begin after the next confirmed turn.
+   *
+   * Not changed: the ordinary admission at floor(70%) and its pressure
+   * episode, whose pass keeps the hold (a turn already waits for it); a
+   * manual pass; what a credited pass covers and how the window moves.
+   */
+  v1EarlyStartFraction?: number;
+  v1EarlyIdleMs?: number;
+  /**
+   * `v1EarlyStartFraction` written as a whole percent of the configured
+   * ordinary context limit: an integer from 1 to 69 (50 is the fraction
+   * 0.5). For recipe tools that take only integers. It is resolved to
+   * `v1EarlyStartFraction` (percent / 100) and follows every rule of it.
+   * Setting both forms is refused.
+   */
+  v1EarlyStartPercent?: number;
+  /**
+   * v1AutoStart only. `true`: Review is asked to return, with its final
+   * decision (`no_change` or `plan`), an optional short `handoff`: what was
+   * done and is not to be repeated, what is open, where the conversation
+   * stopped. A credited whole-window pass saves it in the same state write
+   * as its credit and owed move, and the window that move opens begins with
+   * it, as one note after the memory pack and before the window's rows. It
+   * is context for continuity, never an instruction, lives for that one
+   * window and is not written to the bundle or the stored history. A reply
+   * without it, or with one that is not text, is credited the same way and
+   * the window opens without a handoff; one over the limit is cut at a line end.
+   */
+  v1Handoff?: boolean;
+  /**
+   * v1Handoff only. After a credited Review left a handoff for the next window, and while nothing has been
+   * stored since and no turn is alive or waiting, the Host stores one fixed message of its own and asks for
+   * one turn. That turn opens the window, so the resident reads the handoff and may go on with a step it
+   * left unfinished. One wake for one window move: a Review without credit or without a handoff, a late
+   * Review and a restart ask for none, and a message that came first is the wake.
+   *
+   * Two values. "always": every such handoff is followed by the wake. "hint": only when the Review's final
+   * decision also said `"need_wake": true`; the Review is asked for that field in this mode only
+   * (NATIVE_NEED_WAKE_LINE), and a missing field or any other value means no wake. The field is the
+   * Review's assessment that a step is left which can go on without a new decision from anyone. It permits
+   * nothing, and the limit of one wake for one move is the Host's in both modes. Off unless set.
+   */
+  v1HandoffWake?: 'always' | 'hint';
+  /**
+   * v1EarlyStartFraction only. The early pass, which takes no hold, is no longer
+   * ended by an ordinary turn that runs beside it. It reviews the window as it was when the pass opened:
+   * every round is that same request plus the pass's own private tail, and its credit goes through the
+   * last row of that request and no further. Rows stored later are not sent, not reviewed and not
+   * credited; they open the next window.
+   *
+   * - An ordinary turn starts at once and runs on the unchanged window, as beside any early pass.
+   * - A round of the pass is never sent beside a turn alive (the framework sends none): the pass waits
+   *   for the turn's end, then sends its next round. Its reads and writes do not wait.
+   * - Its writes meet the resident's own in OKFy alone, by the base each write names: a note that moved
+   *   after the pass read it is not overwritten, and a write whose result is unknown is never sent again.
+   * - A credit that lands while a turn is alive moves the window only after that turn has ended: a
+   *   compile of the same turn (a stream restart) keeps the window the turn began on.
+   * - A pressure episode (a held turn) ends the pass at its next effect, as it ends any early pass; a
+   *   write already sent is finished and reconciled, never repeated.
+   *
+   * Off unless set: without it an early pass is withdrawn by the first ordinary turn, as before.
+   */
+  v1Snapshot?: boolean;
+  /**
+   * v1Snapshot only. A round of the pass is sent beside an ordinary turn alive, instead of after its end.
+   * It needs an agent framework that admits such a round (openPrivateMainRound `besideOrdinaryTurn`);
+   * with one that does not, the pass waits for the turn's end, as with v1Snapshot alone.
+   *
+   * - The pass still opens only with no turn alive, and reviews the window as it was then.
+   * - An ordinary turn never waits for a round of the pass.
+   * - The framework refuses a round, before its transport, while a provider wait binds the model, a
+   *   held turn's retry is pending, a cooldown stands, or another auxiliary call of the agent is in
+   *   flight. The pass then waits and tries the same round again, after the round's checks. A round
+   *   that reached its transport is never sent again, whatever came of it.
+   * - The limit is the agent's own: one ordinary request and one round of the pass. It knows nothing
+   *   of other agents on the same provider account. A rate limit met by a round of the pass binds the
+   *   agent's next ordinary requests to the same model, as it does for any auxiliary call.
+   *
+   * Off unless set.
+   */
+  v1SnapshotBeside?: boolean;
+  /**
+   * v1AutoStart only. A fraction of the configured context limit, above 0
+   * and at most 0.25: the soft target for whole turns kept when a pressure
+   * episode's Review failed and the stretch through B is moved past as a
+   * gap. The next window then starts at the oldest of the last 1-5 whole
+   * turns before the held input instead of right after B, and the gap ends
+   * before them: they stay unreviewed rows of the new window, so the next
+   * Review reads them. A turn is every row from the first incoming message
+   * after a final reply through the resident's next final reply (a reply
+   * without a tool call), tool calls and results included; it is kept whole
+   * or not at all. The newest turn is kept even over the target when the
+   * ordinary admission still takes it with the held input; older turns only
+   * within the target. Nothing is kept when the turn before the held input
+   * has no final reply, or holds an incomplete or uncertain unit. Such a
+   * window opens with the note that earlier messages were left out.
+   */
+  v1CarryTurnsFraction?: number;
+  /**
+   * `v1CarryTurnsFraction` written as a whole percent of the configured
+   * context limit: an integer from 1 to 25 (10 is the fraction 0.1). It is
+   * resolved to `v1CarryTurnsFraction` (percent / 100) and follows every
+   * rule of it. Setting both forms is refused.
+   */
+  v1CarryTurnsPercent?: number;
+  /**
+   * v1AutoStart only. `true`: every stretch of the stored history that a
+   * Review credits, and every stretch recorded as an unreviewed gap, gets
+   * one entry in an append-only timeline kept in the agent's own store (a
+   * state beside the strategy's own, as private as the history it describes).
+   * A credited entry holds the stretch (first and last stored row, their
+   * times, the row count), the final decision's summary, its handoff (null
+   * when the decision carried none) and the bundle writes that Review
+   * confirmed (path, mode, commit). A gap entry holds the stretch and the
+   * gap's reason. The entry is made in the same state write as the credit
+   * or the gap and appended once, at its own place only. While the timeline
+   * cannot be written, at most 128 entries or 1 MiB of them wait in the
+   * state; further ones are counted in one marker (the first and last
+   * stretch left out and how many), which becomes an entry of its own kind
+   * once the waiting ones are written. Nothing reads the timeline yet: it is not
+   * searched and not shown to the resident or to Review. With v1Handoff,
+   * Review is asked to write the handoff as the record of its stretch as
+   * well (NATIVE_HANDOFF_RECORD_LINE in place of NATIVE_HANDOFF_LINE); a
+   * null handoff in an entry means only that there is no text. An entry is
+   * one more record in the store, as a state write is, so rows stored
+   * after it take later sequence numbers. Nothing else in any request
+   * changes, and no ordinary request changes at all.
+   */
+  v1Timeline?: boolean;
+  /**
+   * v1Timeline only. `true`: the bundle-memory module offers the resident
+   * one read-only tool, `timeline` (from, to, query?, cursor?), that lists
+   * the entries of its own timeline for a period, a page at a time
+   * (timeline-read.ts). The tool takes nothing that names a store, a
+   * session or an agent. It is one more tool in every request, so it is
+   * turned on at a window boundary, as any change of the tool set.
+   */
+  v1TimelineTool?: boolean;
+  /**
+   * With v1Timeline: a late Review of the timeline's gaps, one at a time, oldest first, while the resident
+   * is idle. It reads the stretch's stored rows as a source the Host builds and shortens for that one
+   * request (late-transcript.ts): no resident request, no tool definitions, no shared prefix. It writes
+   * notes/ only unless v1GapCoreReview is enabled, moves no frontier, window or handoff, and after a confirmed outcome adds one timeline
+   * entry that names the gap's entry. It yields to the resident: an ordinary turn ends it before its
+   * first write. It changes nothing in an ordinary request.
+   */
+  v1GapReview?: boolean;
+  /** Verify late core changes against the original gap and subsequent history before writing. */
+  v1GapCoreReview?: boolean;
+  /**
+   * With v1GapReview: the model of the late Review, and with v1GapReviewProvider another provider than the
+   * agent's (one of the Host's provider names). Neither set: the agent's own provider and model. The Host
+   * builds the route with its own adapter classes and the credentials of its environment
+   * (src/provider-route.ts). No endpoint can be named here: each provider's endpoint is its own default or
+   * the one the environment gives beside its key. A route that is not there leaves the gaps open and says
+   * why: the agent's own route is never used in its place. Ordinary requests and ordinary Reviews never
+   * use this route.
+   */
+  v1GapReviewModel?: string;
+  v1GapReviewProvider?: string;
+  /**
+   * Recipe guidance on what to note in the handoff when it is also the
+   * record of the stretch: what is worth noting, how to arrange it, when
+   * to leave it out. It stands in place of the Host's own guidance inside
+   * the record line (NATIVE_HANDOFF_RECORD_LINE), between the Host's
+   * opening and its rules. The field, the 2400-character limit and the
+   * rules (facts only, no instructions, no permissions, not memory) stay
+   * the Host's. Used only when v1Handoff and v1Timeline are both on;
+   * otherwise it is accepted and has no effect. At most
+   * MAX_REVIEW_INSTRUCTIONS_CHARS characters, not blank, no control
+   * characters other than newline and tab.
+   */
+  v1TimelineHandoffInstructions?: string;
+  /**
+   * v1AutoStart: the Review that starts while the conversation is idle (the early start, v1EarlyStartFraction,
+   * and the start before the prompt cache expires, cacheTtlMs) gets guidance and limits of its own.
+   * Nobody waits for such a pass, so it may read and change more than the one that
+   * starts at the full context. `instructions`: recipe guidance for such a pass only, sent after
+   * reviewInstructions under a header of its own (the same limits as reviewInstructions). `maxRounds` and
+   * `maxReadCalls`: its loop budget, from the readBeforeWrite value up to MAX_IDLE_REVIEW_ROUNDS and
+   * MAX_IDLE_REVIEW_READ_CALLS. `maxPlanUpdates`: how many updates its one plan may carry, from
+   * ORDINARY_REVIEW_PLAN_UPDATES to MAX_IDLE_REVIEW_PLAN_UPDATES. A field left out keeps the ordinary value;
+   * an object with no field is refused. The start at the full context, the recovery of a held turn, an
+   * explicit request and the late Review of a gap keep the ordinary guidance and limits. Nothing else
+   * changes: when a pass starts, what it may write, how a create is checked. Absent: every pass as before.
+   */
+  v1IdleReview?: IdleReviewConfig;
+  /**
+   * Optional allowed Review maximum budget (positive integer tokens).
+   * Omitted: the configured ordinary context limit is the Review ceiling.
+   * Supplied: an explicit Review-only ceiling used as given, below or above
+   * the configured limit (e.g. 1000000; an example, not a default). A local
+   * operator bound only: not bound to a provider, model or endpoint, asserts
+   * no provider capacity, and cannot make a provider accept a request of
+   * that size. Start timing still uses the configured limit. Never changes
+   * the ordinary turn budget.
+   */
+  reviewCeilingTokens?: number;
+  /**
+   * Diagnostic/test opt-in (default false): record the default-held
+   * signed-thinking wire witness (native-review.ts signedThinkingWitness).
+   * When off, no private request body is read, parsed or hashed for it and
+   * no carrier evidence is kept. When on, inspection is bounded
+   * (DEFAULT_SIGNED_THINKING_WITNESS_LIMITS); an absent or over-limit body
+   * just witnesses nothing. It never blocks a call, changes an answer or
+   * credits anything.
+   */
+  signedThinkingWitness?: boolean;
+  /**
+   * Opt-in v1 same-context Review window (default false). Only a pass over
+   * the whole ordinary request is a v1 window pass; a reduced leading-unit
+   * view (blocked window, first round over the ceiling) stays the bounded
+   * recovery lane with the prototype proof. With it:
+   * - credit stands on the frozen offered boundary: the span's stored
+   *   version is pinned before the request is assembled and must be
+   *   unchanged on return and before every effect; every eligible stored row
+   *   is a complete raw body of the compile the pass's frozen base was
+   *   assembled from (same branch and sequence), compiled as exactly the
+   *   stored version the pass reviews, and carried whole into that base
+   *   (less only blank text the request sanitizer leaves out; any other
+   *   assembly transformation credits nothing); the base and compile are
+   *   unchanged since the opening; and every round reported its request
+   *   untransformed. No wire-form proof.
+   * - one compile-time exception, not assembly loss: on a compile that ran
+   *   context-manager thinking binding, the resident's own stored reply whose
+   *   only omission is its own Anthropic signed reasoning (a `thinking` block
+   *   with a signature, or `redacted_thinking` without a Responses item) is
+   *   credited although that body is not complete in the request. Only when
+   *   it is one unsharded occurrence of a row owned by the resident; the
+   *   occurrence that compile read before the strip, opaque carrier
+   *   included, is the pinned row (a local digest taken in the opening's own
+   *   single dry-run select; never decoded, quoted or reinserted); every
+   *   other block is offered unchanged in order with at least one visible
+   *   block; and each of its tool calls/results has exactly one counterpart
+   *   in the frozen offered request, call before result, no competing
+   *   same-id occurrence there, carried from a row of the reviewed span.
+   *   Anything else (unsigned or foreign reasoning, any visible, tool call or
+   *   result loss, a reasoning block left out during assembly, no or several
+   *   reads) credits nothing. The credit says what was offered, not what the
+   *   model attended to.
+   * - a stored reply carrying Anthropic signed `thinking` or
+   *   `redacted_thinking` blocks is eligible: those blocks are sent intact in
+   *   the frozen base (or left out only under the exception above) and never
+   *   quoted to the Host.
+   * - the pass holds the resident's ordinary starts for its whole length
+   *   (AF `openPrivateMainRound` with `holdOrdinaryStarts`, taken when the
+   *   request is assembled, released when the pass settles): a wake that
+   *   arrives meanwhile is stored at ingress and its turn starts once the
+   *   hold ends, with no further ingress. Rows stored meanwhile lie after the
+   *   frozen boundary, are retained, and are never credited by it. An AF
+   *   without the hold gives no v1 pass (declined, nothing sent). When the
+   *   hold ends early (its timeout, stop), the pass makes no further send,
+   *   read, write or credit.
+   * - after a credited pass (no_change included) the next ordinary select
+   *   starts a new window right after the boundary that pass credited (not a
+   *   later bounded-recovery frontier) only where that exact
+   *   boundary is a safe coherent cut (holds, uncertain effects, atomic
+   *   units) and the tail fits: the pending core (if any) activates and the
+   *   window keeps only the intact unreviewed tail and queued input.
+   * Not available with `pilotItinerary`.
+   */
+  v1Window?: boolean;
+  /**
+   * v1 window only: the bound on the ordinary-start hold a pass takes, in
+   * milliseconds (integer, 1 to 2147483647; default 600000). Pick it above
+   * a whole pass, rounds, reads and writes included: when it runs out the
+   * parked wake starts and the pass is withdrawn.
+   */
+  v1HoldTimeoutMs?: number;
+  /**
+   * Opt-in automatic start policy for the v1 window (default false; requires
+   * `v1Window: true`). Without it the start rules above are unchanged. With
+   * it a whole-window v1 pass (not manual, not bounded recovery) starts by
+   * itself on one reason only, approaching context limit: the assembled
+   * ordinary request (system, tools and messages, as estimated) reaches the
+   * agreed split, 70% of the configured ordinary context limit
+   * (V1_CONTEXT_START_FRACTION; not configurable). No planning margin
+   * (`startHeadroomTokens`) or Review reserve is added to the request, and a
+   * Review-only ceiling does not move the threshold; whether the pass fits
+   * that ceiling is checked separately, as before. The legacy reserve and
+   * idle-only starts do not apply to these windows.
+   *
+   * The second contracted reason, idle + approaching cache TTL, begins only
+   * on the operator's estimate (`cacheTtlMs`, `cacheTtlMarginMs`): the host
+   * has no evidence associating a provider cache entry with this request
+   * lineage, nor of when its TTL began. Without the estimate the start is
+   * withheld and the assessment reports `idleStart: 'cache-expiry-unknown'`;
+   * with it, why it has not begun (V1IdleStartFact).
+   *
+   * An actual automatic start (the pass began) is announced once with its
+   * reason (ops notice `bundle-native-review-started`), best effort.
+   *
+   * The size measured, for this start and for ordinary admission: the last
+   * ordinary provider call's reported input (fresh + cache write + cache
+   * read, as AF reports it per call through `reportRealInputTokens`) plus the
+   * estimate of rows stored since that call's request, as long as that
+   * reading belongs to the current window (same anchor and branch). Before
+   * any such reading (a new window, a restart) the assembled request's
+   * estimate is used.
+   *
+   * Ordinary admission (with an AF that asks a strategy's
+   * `admitAssembledRequest`): an ordinary turn start measured over
+   * floor(70%) of the configured limit is refused before transport; AF parks
+   * it in its budget hold, with its wake kept, no error policy and no retry.
+   * Equal to floor(70%) fits. The first refusal captures boundary B: the end
+   * of the last complete unit holding the resident's own reply, before the
+   * held incoming input. A bounded pressure episode then reviews the
+   * assembled ordinary context from the anchor through B (the same private
+   * opener, under the v1 hold) plus the Host instruction. Success credits
+   * through B and moves the window to the row after B. Failure, refusal,
+   * timeout, an unconfirmed write or no start: bounded attempts, then a gap
+   * (from, through, reason, time) is persisted and the window moves past B
+   * without credit; an unconfirmed write is never retried. Rows are never
+   * deleted; the held input and later input stay in the window. With no
+   * complete unit before the held input, or no coherent cut at B, the turn
+   * stays held and the specific outcome is reported. The episode and any
+   * pending move are persisted and resume after a restart. No answered-input
+   * evidence is required. Later tool rounds and idle + cache TTL are separate.
+   *
+   * An ordinary select that finds the window already over the ordinary room
+   * (the configured limit less the reply reserve) with no safe reviewed cut,
+   * before the admission runs (one large input, say), takes the same hold
+   * and episode (notice basis `ordinary-room`), never the legacy rollover
+   * block. Where the input held after B is by itself over that room, or no
+   * complete unit precedes held input that is over the cap, no window can
+   * carry it: the next window starts at the longest suffix of its whole units
+   * that the ordinary admission takes (the newest one always) and the older
+   * held input is moved past as a recorded gap (`review-not-started`,
+   * `held-input-skipped`): no Review reads it, no credit is given, nothing
+   * is deleted. That window opens with one fixed note, after the system
+   * pack, saying earlier messages were left out; it names `history--search`
+   * only when the recipe enables the history module. A unit here is a tool
+   * exchange or every row of one stored body (its shards). The window is
+   * moved for a waiting turn only on AF's positive record that it is an
+   * initial ordinary start refused at the admission
+   * (`getBudgetHoldWitness().initialAssembledWakeRows` is a list, no own
+   * rows, the same hold still standing), or where no turn waits and this
+   * process parked none (after a restart). A start refused at its compile
+   * (the window's rows over the room), a continuation, a retry and a
+   * re-hold carry no such record, so in that process the turn stays held;
+   * empty own rows are not taken as one. The turn also stays held, with
+   * nothing recorded or moved, where nothing can be skipped: the newest
+   * unit does not pass the admission by itself, an unanswered tool call
+   * runs to the window's end, or a write awaits reconciliation. The reasons
+   * are `held-input-exceeds-room` and `held-input-exceeds-cap` as before; a
+   * row stored after such a stop makes recovery look once more. A recipe whose floor(70%) cap is not below that room
+   * (contextBudgetTokens - maxTokens) is refused at load, and so is one whose
+   * cap plus the suffix, output (at least the reply allowance) and lookup
+   * reserves exceeds the Review ceiling (src/bundle-memory-review-room.ts).
+   *
+   * Where the pressure view (reviewed rows kept as context) is over the Review
+   * ceiling, the episode reviews the unreviewed rows after the credited
+   * frontier through B as a bounded follow-up source instead; a follow-up that
+   * credits only a leading part is followed up again while attempts remain.
+   */
+  v1AutoStart?: boolean;
+  /**
+   * Total automatic Review attempts in one v1 ordinary admission pressure
+   * episode (including the first assessment and passes that fail to start).
+   * Requires v1AutoStart and an integer from 1 to 10. The local prototype
+   * uses 2 when omitted; this is not a policy default. The count resets on
+   * ordinary admission, not on ingress, backlog change, or credit. It is
+   * persisted with the episode, so a restart does not reset it.
+   */
+  v1PressureMaxAttempts?: number;
+}
+
+/** How many updates one plan of an ordinary native Review may carry (review-runner MAX_NATIVE_PLAN_UPDATES). */
+export const ORDINARY_REVIEW_PLAN_UPDATES = 4;
+/** nativeReview.v1IdleReview: the most its three limits may be set to. */
+export const MAX_IDLE_REVIEW_ROUNDS = 32;
+export const MAX_IDLE_REVIEW_READ_CALLS = 128;
+export const MAX_IDLE_REVIEW_PLAN_UPDATES = 16;
+
+/** nativeReview.v1IdleReview as a recipe writes it. */
+export interface IdleReviewConfig {
+  instructions?: string;
+  maxRounds?: number;
+  maxReadCalls?: number;
+  maxPlanUpdates?: number;
+}
+
+/** nativeReview.v1IdleReview resolved: the three limits of an idle pass, and its guidance when given. */
+export interface ResolvedIdleReviewConfig {
+  instructions?: string;
+  maxRounds: number;
+  maxReadCalls: number;
+  maxPlanUpdates: number;
+}
+
+export interface ResolvedNativeReviewConfig {
+  /** Headless Haiku Pilot only: once, after two committed ordinary exchanges. */
+  pilotItinerary?: boolean;
+  pilotZulip?: PilotZulip;
+  enabled: boolean;
+  suffixReserveTokens: number;
+  lookupReserveTokens: number;
+  /** Undefined: the native request's own maxTokens (4096 without one). Never below that allowance. */
+  outputReserveTokens?: number;
+  startHeadroomTokens: number;
+  /** Idle start delay; absent: the pass starts on the pressure threshold only. */
+  idleDelayMs?: number;
+  /** v1AutoStart: the estimated cache TTL and the margin before it (NativeReviewConfig.cacheTtlMs); set together. */
+  cacheTtlMs?: number;
+  cacheTtlMarginMs?: number;
+  /** v1AutoStart + cacheTtlMs: the early, unheld start (NativeReviewConfig.v1EarlyStartFraction); set together. */
+  v1EarlyStartFraction?: number;
+  v1EarlyIdleMs?: number;
+  /** v1AutoStart: Review's handoff opens the next window (NativeReviewConfig.v1Handoff). */
+  v1Handoff?: true;
+  /** v1Handoff: one wake by the Host for the window a handoff opens, and when (NativeReviewConfig.v1HandoffWake). */
+  v1HandoffWake?: 'always' | 'hint';
+  /** v1EarlyStartFraction: the early pass goes on beside ordinary turns (NativeReviewConfig.v1Snapshot). */
+  v1Snapshot?: true;
+  /** v1Snapshot: a round of the pass is sent beside an ordinary turn alive (NativeReviewConfig.v1SnapshotBeside). */
+  v1SnapshotBeside?: true;
+  /** v1AutoStart: whole turns kept after a failed pressure Review (NativeReviewConfig.v1CarryTurnsFraction). */
+  v1CarryTurnsFraction?: number;
+  /** v1AutoStart: credited stretches and gaps are recorded in the timeline (NativeReviewConfig.v1Timeline). */
+  v1Timeline?: true;
+  /** v1Timeline: the resident can read the timeline with the module's tool (NativeReviewConfig.v1TimelineTool). */
+  v1TimelineTool?: true;
+  /** v1Timeline: gaps of the timeline get a late Review while the resident is idle (NativeReviewConfig.v1GapReview). */
+  v1GapReview?: true;
+  v1GapCoreReview?: true;
+  /** v1GapReview: the late Review's own model and provider (NativeReviewConfig.v1GapReviewModel). */
+  v1GapReviewModel?: string;
+  v1GapReviewProvider?: string;
+  /** v1Handoff with v1Timeline: the recipe's guidance for the record line (NativeReviewConfig.v1TimelineHandoffInstructions). */
+  v1TimelineHandoffInstructions?: string;
+  /** v1AutoStart: guidance and limits of the idle starts (NativeReviewConfig.v1IdleReview). */
+  v1IdleReview?: ResolvedIdleReviewConfig;
+  reviewCeilingTokens?: number;
+  /** Diagnostic opt-in; absent or false: no witness work at all. */
+  signedThinkingWitness?: boolean;
+  /** v1 same-context Review window (NativeReviewConfig.v1Window); absent: the prototype semantics. */
+  v1Window?: boolean;
+  /** With v1Window: the ordinary-start hold's bound (default DEFAULT_V1_HOLD_TIMEOUT_MS). */
+  v1HoldTimeoutMs?: number;
+  /** v1 automatic start policy (NativeReviewConfig.v1AutoStart); absent: unchanged start rules. */
+  v1AutoStart?: true;
+  /** Omitted by legacy resolved configs; the strategy validates or defaults it at construction. */
+  v1PressureMaxAttempts?: number;
+}
+
+/** The largest soft target for turns kept after a failed pressure Review (nativeReview.v1CarryTurnsFraction). */
+export const V1_CARRY_TURNS_MAX_FRACTION = 0.25;
+
+/** Default bound on a v1 pass's ordinary-start hold (nativeReview.v1HoldTimeoutMs). */
+export const DEFAULT_V1_HOLD_TIMEOUT_MS = 600_000;
+/**
+ * nativeReview.v1AutoStart: the agreed ordinary/Review split. The pass starts
+ * when the assembled ordinary request reaches this fraction of the configured
+ * ordinary context limit (70%, leaving 30% for Review). Contract, not a knob.
+ */
+export const V1_CONTEXT_START_FRACTION = 0.7;
+/**
+ * The largest whole percents inside the ranges of the two fraction options, for their integer forms
+ * (nativeReview.v1EarlyStartPercent: below the context start; v1CarryTurnsPercent: at most
+ * V1_CARRY_TURNS_MAX_FRACTION).
+ */
+export const V1_EARLY_START_MAX_PERCENT = 69;
+export const V1_CARRY_TURNS_MAX_PERCENT = 25;
+/**
+ * nativeReview.v1AutoStart: the largest assembled ordinary request admitted to
+ * transport, floor(70% x the configured ordinary limit), in exact integer
+ * arithmetic (an estimate equal to it fits). The automatic start keeps its own
+ * threshold, ceil(limit x V1_CONTEXT_START_FRACTION); every refused request is
+ * at or over it.
+ */
+export function v1OrdinaryAdmissionCap(configuredLimitTokens: number): number {
+  return Math.floor((configuredLimitTokens * 7) / 10);
+}
+/** AF's largest hold (PRIVATE_PASS_HOLD_MAX_TIMEOUT_MS, Node's timer range). */
+const MAX_V1_HOLD_TIMEOUT_MS = 2_147_483_647;
+
+
+export interface BundleMemoryConfig {
+  /** Absolute or recipe-resolved path to the agent's bundle root directory. */
+  bundlePath: string;
+  /** Protected DNA directory (only 'dna'). */
+  dnaPath?: string;
+  /** Relative path to writable core directory (default: 'core'). */
+  coreDir?: string;
+  /** Relative path to writable notes directory (default: 'notes'). */
+  notesDir?: string;
+  /** Required SHA-256 hex digest of the versioned dna/ manifest. */
+  dnaSha256: string;
+  /** Target fraction of usable budget to keep after a safe rollover cut (default: 0.5). */
+  rolloverKeepRatio?: number;
+  /** Optional maxMessageTokens forwarded to ContextStrategy.maxMessageTokens. */
+  maxMessageTokens?: number;
+  /** Ops alert kind emitted when verified DNA cannot be loaded/injected. */
+  dnaAlertKind?: string;
+  /** Ops alert kind emitted when rollover cannot find a safe coherent cut. */
+  rolloverAlertKind?: string;
+  /** Whether to trigger Memory Review automatically when rollover is blocked (default: true). */
+  autoReviewOnBlockedRollover?: boolean;
+  /** Opt-in under-budget proactive background Review (default: disabled / overflow-only). */
+  proactiveReview?: ProactiveReviewConfig | false;
+  /** Opt-in mandatory Read-Before-Write Memory Review loop (default: disabled). */
+  readBeforeWrite?: ReadBeforeWriteConfig | false;
+  /**
+   * Optional recipe-supplied Memory Review strategy guidance (plain prose:
+   * what to retain, how to weigh relevance and contradictions, when an update
+   * is warranted versus no change). Trusted operator text, inserted verbatim
+   * into the Read-Before-Write Review request only, after the Host-owned
+   * protocol. It is not a template and cannot replace the Host's JSON
+   * protocol, read-before-write requirements, limits or write/credit rules.
+   * Requires `readBeforeWrite.enabled: true`. Default: none.
+   */
+  reviewInstructions?: string;
+  /** Opt-in native private Review prototype (default: disabled). See NativeReviewConfig. */
+  nativeReview?: NativeReviewConfig | false;
+  /**
+   * Opt-in ordinary-turn connectors beside `memory`, keyed by resolved
+   * connector id: `{ "zulip": { "kind": "zulip" }, "shell": { "kind": "shell" } }`.
+   * Kinds `zulip` and `shell` (stock terminal-sessions, see SHELL_TRUST).
+   * Default: none.
+   */
+  ordinaryConnectors?: Record<string, { kind: 'zulip' | 'shell' | 'open' }>;
+  /**
+   * Owner-authorized adoption of a deliberate DNA and/or core edit at the
+   * next start, without resetting the stored memory state. Each part names
+   * the exact old and new binding; see OwnerAdoptionConfig. Default: none
+   * (a stored DNA binding or confirmed core that differs is refused).
+   */
+  ownerAdoption?: OwnerAdoptionConfig;
+}
+
+/**
+ * One owner edit an owner authorizes for exactly one stored state: the
+ * active generation it applies to and, per edited part, the exact old and
+ * new binding. Applied all or nothing at a start whose stored state differs
+ * from the bundle; refused (nothing saved) unless the state is exactly that
+ * one, settled (no pending generation, owed v1 move, v1 pressure episode or
+ * Review write hold) and the identical grant was never adopted before. A
+ * state that already matches the bundle ignores it. Startup only, under the
+ * operator's exclusive custody of the bundle (see the pilot README).
+ */
+export interface OwnerAdoptionConfig {
+  /** The stored active generation (`gen.N`) the edit is authorized for. */
+  generation: `gen.${number}`;
+  /**
+   * `from`: the stored state's DNA manifest digest. `to`: the edited
+   * manifest's digest, which must equal the recipe's `dnaSha256` pin.
+   */
+  dna?: { from: string; to: string };
+  /**
+   * `from`: the state's confirmed core snapshot digest. `to`: the core
+   * snapshot digest of `commit`'s tree under the verified DNA. `commit`: the
+   * bundle's full HEAD commit; `core/` on disk must hold exactly its files
+   * and bytes (nothing uncommitted, untracked, ignored or dot-named). Staged
+   * as the next pending generation: it is activated at the next real rollover.
+   */
+  core?: { from: string; to: string; commit: string };
+}
+
+export interface ResolvedBundleMemoryConfig {
+  bundlePath: string;
+  dnaPath: string;
+  coreDir: string;
+  notesDir: string;
+  dnaSha256: string;
+  rolloverKeepRatio: number;
+  maxMessageTokens?: number;
+  dnaAlertKind: string;
+  rolloverAlertKind: string;
+  autoReviewOnBlockedRollover: boolean;
+  proactiveReview: ResolvedProactiveReviewConfig;
+  readBeforeWrite: ResolvedReadBeforeWriteConfig;
+  /** Present only when the recipe supplied it (and Read-Before-Write is enabled). */
+  reviewInstructions?: string;
+  nativeReview: ResolvedNativeReviewConfig;
+  ordinaryConnectors: ResolvedOrdinaryConnectors;
+  /** Present only when the recipe supplied it. */
+  ownerAdoption?: OwnerAdoptionConfig;
+}
+
+export const DEFAULT_DNA_ALERT_KIND = 'bundle-dna-unavailable';
+export const DEFAULT_ROLLOVER_ALERT_KIND = 'bundle-rollover-blocked';
+
+const PROACTIVE_REVIEW_KEYS = new Set(['enabled', 'pressureRatio', 'idleDelayMs']);
+const READ_BEFORE_WRITE_KEYS = new Set([
+  'enabled',
+  'maxReadCalls',
+  'maxRounds',
+  'maxQueryHits',
+  'maxQueryTokens',
+  'maxShowChars',
+]);
+
+/** Upper bound on recipe Review guidance, in UTF-16 code units after trimming. */
+export const MAX_REVIEW_INSTRUCTIONS_CHARS = 2000;
+
+/**
+ * Validates optional recipe Review guidance. Errors never echo the supplied
+ * text. Guidance is accepted only with Read-Before-Write enabled: the legacy
+ * one-shot Review keeps its exact prompt and has no read step for guidance
+ * about update versus no change to act on.
+ */
+function resolveReviewInstructions(raw: unknown, readBeforeWrite: ResolvedReadBeforeWriteConfig): string | undefined {
+  if (raw === undefined) return undefined;
+  if (typeof raw !== 'string') {
+    throw new Error('bundle-memory reviewInstructions must be a string');
+  }
+  const text = raw.trim();
+  if (!text) {
+    throw new Error('bundle-memory reviewInstructions must not be blank');
+  }
+  if (text.length > MAX_REVIEW_INSTRUCTIONS_CHARS) {
+    throw new Error(
+      `bundle-memory reviewInstructions must be at most ${MAX_REVIEW_INSTRUCTIONS_CHARS} characters (got ${text.length})`,
+    );
+  }
+  if (/[\u0000-\u0008\u000b-\u001f\u007f]/.test(text)) {
+    throw new Error('bundle-memory reviewInstructions must not contain control characters other than newline and tab');
+  }
+  if (!readBeforeWrite.enabled) {
+    throw new Error(
+      'bundle-memory reviewInstructions requires readBeforeWrite.enabled: true (the legacy one-shot Review does not accept recipe guidance)',
+    );
+  }
+  return text;
+}
+
+function boundedSafeIntOption(
+  raw: unknown,
+  optionName: string,
+  defaultValue: number,
+  min: number,
+  max: number,
+): number {
+  if (raw === undefined) return defaultValue;
+  if (typeof raw !== 'number' || !Number.isSafeInteger(raw) || raw < min || raw > max) {
+    throw new Error(`bundle-memory ${optionName} must be an integer between ${min} and ${max}`);
+  }
+  return raw;
+}
+
+/** Shared by raw recipe resolution and the exported strategy constructor. */
+export function resolveV1PressureMaxAttempts(raw: unknown): number {
+  return boundedSafeIntOption(raw, 'nativeReview.v1PressureMaxAttempts', 2, 1, 10);
+}
+
+function resolveReadBeforeWriteConfig(raw: unknown): ResolvedReadBeforeWriteConfig {
+  if (raw === undefined || raw === false) {
+    return { enabled: false };
+  }
+  if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) {
+    throw new Error('bundle-memory readBeforeWrite must be false or a configuration object');
+  }
+  const obj = raw as Record<string, unknown>;
+  for (const key of Object.keys(obj)) {
+    if (!READ_BEFORE_WRITE_KEYS.has(key)) {
+      throw new Error(`bundle-memory readBeforeWrite does not accept unknown option "${key}"`);
+    }
+  }
+  if (obj.enabled !== undefined && typeof obj.enabled !== 'boolean') {
+    throw new Error('bundle-memory readBeforeWrite.enabled must be a boolean');
+  }
+  const maxReadCalls = boundedSafeIntOption(
+    obj.maxReadCalls,
+    'readBeforeWrite.maxReadCalls',
+    DEFAULT_READ_BEFORE_WRITE_LIMITS.maxReadCalls,
+    1,
+    16,
+  );
+  const maxRounds = boundedSafeIntOption(
+    obj.maxRounds,
+    'readBeforeWrite.maxRounds',
+    DEFAULT_READ_BEFORE_WRITE_LIMITS.maxRounds,
+    2,
+    12,
+  );
+  const maxQueryHits = boundedSafeIntOption(
+    obj.maxQueryHits,
+    'readBeforeWrite.maxQueryHits',
+    DEFAULT_READ_BEFORE_WRITE_LIMITS.maxQueryHits,
+    1,
+    20,
+  );
+  const maxQueryTokens = boundedSafeIntOption(
+    obj.maxQueryTokens,
+    'readBeforeWrite.maxQueryTokens',
+    DEFAULT_READ_BEFORE_WRITE_LIMITS.maxQueryTokens,
+    200,
+    4000,
+  );
+  const maxShowChars = boundedSafeIntOption(
+    obj.maxShowChars,
+    'readBeforeWrite.maxShowChars',
+    DEFAULT_READ_BEFORE_WRITE_LIMITS.maxShowChars,
+    500,
+    32000,
+  );
+  if (obj.enabled !== true) {
+    return { enabled: false };
+  }
+  return {
+    enabled: true,
+    maxReadCalls,
+    maxRounds,
+    maxQueryHits,
+    maxQueryTokens,
+    maxShowChars,
+  };
+}
+
+const NATIVE_REVIEW_KEYS = new Set([
+  'enabled',
+  'suffixReserveTokens',
+  'lookupReserveTokens',
+  'outputReserveTokens',
+  'startHeadroomTokens',
+  'idleDelayMs',
+  'cacheTtlMs',
+  'cacheTtlMarginMs',
+  'v1EarlyStartFraction',
+  'v1EarlyStartPercent',
+  'v1EarlyIdleMs',
+  'v1Handoff',
+  'v1HandoffWake',
+  'v1Snapshot',
+  'v1SnapshotBeside',
+  'v1CarryTurnsFraction',
+  'v1CarryTurnsPercent',
+  'v1Timeline',
+  'v1TimelineTool',
+  'v1TimelineHandoffInstructions',
+  'v1IdleReview',
+  'v1GapReview',
+  'v1GapCoreReview',
+  'v1GapReviewModel',
+  'v1GapReviewProvider',
+  'reviewCeilingTokens',
+  'signedThinkingWitness',
+  'v1Window',
+  'v1HoldTimeoutMs',
+  'v1AutoStart',
+  'v1PressureMaxAttempts',
+  'pilotItinerary',
+  'pilotZulip',
+]);
+
+const IDLE_REVIEW_KEYS = new Set(['instructions', 'maxRounds', 'maxReadCalls', 'maxPlanUpdates']);
+
+/** nativeReview.v1IdleReview (see NativeReviewConfig). Undefined when the option is not set. */
+function resolveIdleReview(
+  raw: unknown,
+  readBeforeWrite: ResolvedReadBeforeWriteConfig,
+  v1AutoStart: boolean,
+): ResolvedIdleReviewConfig | undefined {
+  if (raw === undefined) return undefined;
+  const name = 'bundle-memory nativeReview.v1IdleReview';
+  if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) {
+    throw new Error(`${name} must be a configuration object`);
+  }
+  const obj = raw as Record<string, unknown>;
+  const keys = Object.keys(obj);
+  for (const key of keys) {
+    if (!IDLE_REVIEW_KEYS.has(key)) throw new Error(`${name} does not accept unknown option "${key}"`);
+  }
+  if (!keys.some((key) => obj[key] !== undefined)) {
+    throw new Error(`${name} must set at least one of instructions, maxRounds, maxReadCalls, maxPlanUpdates`);
+  }
+  if (!v1AutoStart) throw new Error(`${name} requires v1AutoStart: true`);
+  if (!readBeforeWrite.enabled) throw new Error(`${name} requires readBeforeWrite.enabled: true`);
+  let instructions: string | undefined;
+  if (obj.instructions !== undefined) {
+    if (typeof obj.instructions !== 'string') throw new Error(`${name}.instructions must be a string`);
+    const text = obj.instructions.trim();
+    if (!text) throw new Error(`${name}.instructions must not be blank`);
+    if (text.length > MAX_REVIEW_INSTRUCTIONS_CHARS) {
+      throw new Error(`${name}.instructions must be at most ${MAX_REVIEW_INSTRUCTIONS_CHARS} characters (got ${text.length})`);
+    }
+    if (/[\u0000-\u0008\u000b-\u001f\u007f]/.test(text)) {
+      throw new Error(`${name}.instructions must not contain control characters other than newline and tab`);
+    }
+    instructions = text;
+  }
+  // Never below the ordinary pass: the option only widens.
+  return {
+    ...(instructions !== undefined ? { instructions } : {}),
+    maxRounds: boundedSafeIntOption(obj.maxRounds, 'nativeReview.v1IdleReview.maxRounds',
+      readBeforeWrite.maxRounds, readBeforeWrite.maxRounds, MAX_IDLE_REVIEW_ROUNDS),
+    maxReadCalls: boundedSafeIntOption(obj.maxReadCalls, 'nativeReview.v1IdleReview.maxReadCalls',
+      readBeforeWrite.maxReadCalls, readBeforeWrite.maxReadCalls, MAX_IDLE_REVIEW_READ_CALLS),
+    maxPlanUpdates: boundedSafeIntOption(obj.maxPlanUpdates, 'nativeReview.v1IdleReview.maxPlanUpdates',
+      ORDINARY_REVIEW_PLAN_UPDATES, ORDINARY_REVIEW_PLAN_UPDATES, MAX_IDLE_REVIEW_PLAN_UPDATES),
+  };
+}
+
+function optionalTokenOption(raw: unknown, optionName: string, min: number): number | undefined {
+  if (raw === undefined) return undefined;
+  if (typeof raw !== 'number' || !Number.isSafeInteger(raw) || raw < min) {
+    throw new Error(`bundle-memory ${optionName} must be an integer of at least ${min}`);
+  }
+  return raw;
+}
+
+function resolveNativeReviewConfig(
+  raw: unknown,
+  readBeforeWrite: ResolvedReadBeforeWriteConfig,
+): ResolvedNativeReviewConfig {
+  const disabled: ResolvedNativeReviewConfig = {
+    enabled: false,
+    suffixReserveTokens: DEFAULT_NATIVE_SUFFIX_RESERVE_TOKENS,
+    lookupReserveTokens: 0,
+    startHeadroomTokens: 0,
+  };
+  if (raw === undefined || raw === false) return disabled;
+  if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) {
+    throw new Error('bundle-memory nativeReview must be false or a configuration object');
+  }
+  const obj = raw as Record<string, unknown>;
+  for (const key of Object.keys(obj)) {
+    if (!NATIVE_REVIEW_KEYS.has(key)) {
+      throw new Error(`bundle-memory nativeReview does not accept unknown option "${key}"`);
+    }
+  }
+  if (obj.enabled !== undefined && typeof obj.enabled !== 'boolean') {
+    throw new Error('bundle-memory nativeReview.enabled must be a boolean');
+  }
+  const suffixReserveTokens = optionalTokenOption(obj.suffixReserveTokens, 'nativeReview.suffixReserveTokens', 1);
+  const lookupReserveTokens = optionalTokenOption(obj.lookupReserveTokens, 'nativeReview.lookupReserveTokens', 0);
+  const outputReserveTokens = optionalTokenOption(obj.outputReserveTokens, 'nativeReview.outputReserveTokens', 1);
+  const startHeadroomTokens = optionalTokenOption(obj.startHeadroomTokens, 'nativeReview.startHeadroomTokens', 0);
+  const reviewCeilingTokens = optionalTokenOption(obj.reviewCeilingTokens, 'nativeReview.reviewCeilingTokens', 1);
+  let idleDelayMs: number | undefined;
+  if (obj.idleDelayMs !== undefined && obj.idleDelayMs !== false && obj.idleDelayMs !== 0) {
+    if (typeof obj.idleDelayMs !== 'number' || !Number.isSafeInteger(obj.idleDelayMs) || obj.idleDelayMs <= 0) {
+      throw new Error('bundle-memory nativeReview.idleDelayMs must be a positive safe integer, 0, or false');
+    }
+    if (obj.pilotItinerary === true) {
+      throw new Error('bundle-memory nativeReview.idleDelayMs is not available with pilotItinerary');
+    }
+    idleDelayMs = obj.idleDelayMs;
+  }
+  if (obj.signedThinkingWitness !== undefined && typeof obj.signedThinkingWitness !== 'boolean') {
+    throw new Error('bundle-memory nativeReview.signedThinkingWitness must be a boolean');
+  }
+  if (obj.v1Window !== undefined && typeof obj.v1Window !== 'boolean') {
+    throw new Error('bundle-memory nativeReview.v1Window must be a boolean');
+  }
+  if (obj.v1Window === true && obj.pilotItinerary === true) {
+    throw new Error('bundle-memory nativeReview.v1Window is not available with pilotItinerary');
+  }
+  if (obj.v1HoldTimeoutMs !== undefined) {
+    const ms = obj.v1HoldTimeoutMs;
+    if (typeof ms !== 'number' || !Number.isInteger(ms) || ms < 1 || ms > MAX_V1_HOLD_TIMEOUT_MS) {
+      throw new Error(`bundle-memory nativeReview.v1HoldTimeoutMs must be an integer from 1 to ${MAX_V1_HOLD_TIMEOUT_MS}`);
+    }
+    if (obj.v1Window !== true) throw new Error('bundle-memory nativeReview.v1HoldTimeoutMs requires v1Window: true');
+  }
+  const v1AutoStart = resolveV1AutoStart(obj);
+  let cacheTtl: { cacheTtlMs: number; cacheTtlMarginMs: number } | undefined;
+  if (obj.cacheTtlMs !== undefined || obj.cacheTtlMarginMs !== undefined) {
+    const ttl = obj.cacheTtlMs;
+    const margin = obj.cacheTtlMarginMs;
+    const positive = (v: unknown): v is number => typeof v === 'number' && Number.isSafeInteger(v) && v > 0;
+    if (!positive(ttl) || !positive(margin)) {
+      throw new Error('bundle-memory nativeReview.cacheTtlMs and cacheTtlMarginMs must be set together, each a positive safe integer');
+    }
+    if (margin >= ttl) throw new Error('bundle-memory nativeReview.cacheTtlMarginMs must be below cacheTtlMs');
+    if (!v1AutoStart) throw new Error('bundle-memory nativeReview.cacheTtlMs requires v1AutoStart: true');
+    cacheTtl = { cacheTtlMs: ttl, cacheTtlMarginMs: margin };
+  }
+  const earlyFromPercent = v1FractionFromPercent(obj, 'v1EarlyStartPercent', 'v1EarlyStartFraction', V1_EARLY_START_MAX_PERCENT);
+  const earlyName = earlyFromPercent !== undefined ? 'v1EarlyStartPercent' : 'v1EarlyStartFraction';
+  let early: { v1EarlyStartFraction: number; v1EarlyIdleMs: number } | undefined;
+  if (obj.v1EarlyStartFraction !== undefined || earlyFromPercent !== undefined || obj.v1EarlyIdleMs !== undefined) {
+    const fraction = earlyFromPercent ?? obj.v1EarlyStartFraction;
+    const idle = obj.v1EarlyIdleMs;
+    if (typeof fraction !== 'number' || !Number.isFinite(fraction) || fraction <= 0 || fraction >= V1_CONTEXT_START_FRACTION) {
+      throw new Error('bundle-memory nativeReview.v1EarlyStartFraction must be a number above 0 and below ' +
+        `${V1_CONTEXT_START_FRACTION} (the context start), set together with v1EarlyIdleMs`);
+    }
+    if (typeof idle !== 'number' || !Number.isSafeInteger(idle) || idle <= 0) {
+      throw new Error(`bundle-memory nativeReview.v1EarlyIdleMs must be a positive safe integer, set together with ${earlyName}`);
+    }
+    if (!cacheTtl) throw new Error(`bundle-memory nativeReview.${earlyName} requires cacheTtlMs and cacheTtlMarginMs`);
+    if (idle >= cacheTtl.cacheTtlMs) throw new Error('bundle-memory nativeReview.v1EarlyIdleMs must be below cacheTtlMs');
+    early = { v1EarlyStartFraction: fraction, v1EarlyIdleMs: idle };
+  }
+  if (obj.v1Handoff !== undefined && typeof obj.v1Handoff !== 'boolean') {
+    throw new Error('bundle-memory nativeReview.v1Handoff must be a boolean');
+  }
+  if (obj.v1Handoff === true && !v1AutoStart) throw new Error('bundle-memory nativeReview.v1Handoff requires v1AutoStart: true');
+  if (obj.v1HandoffWake !== undefined && obj.v1HandoffWake !== 'always' && obj.v1HandoffWake !== 'hint') {
+    throw new Error('bundle-memory nativeReview.v1HandoffWake must be "always" or "hint"');
+  }
+  if (obj.v1HandoffWake !== undefined && obj.v1Handoff !== true) throw new Error('bundle-memory nativeReview.v1HandoffWake requires v1Handoff: true');
+  if (obj.v1Snapshot !== undefined && typeof obj.v1Snapshot !== 'boolean') {
+    throw new Error('bundle-memory nativeReview.v1Snapshot must be a boolean');
+  }
+  if (obj.v1Snapshot === true && !early) {
+    throw new Error('bundle-memory nativeReview.v1Snapshot requires the early start (v1EarlyStartPercent or v1EarlyStartFraction, with v1EarlyIdleMs)');
+  }
+  if (obj.v1SnapshotBeside !== undefined && typeof obj.v1SnapshotBeside !== 'boolean') {
+    throw new Error('bundle-memory nativeReview.v1SnapshotBeside must be a boolean');
+  }
+  if (obj.v1SnapshotBeside === true && obj.v1Snapshot !== true) {
+    throw new Error('bundle-memory nativeReview.v1SnapshotBeside requires v1Snapshot: true');
+  }
+  const carryFromPercent = v1FractionFromPercent(obj, 'v1CarryTurnsPercent', 'v1CarryTurnsFraction', V1_CARRY_TURNS_MAX_PERCENT);
+  const carryName = carryFromPercent !== undefined ? 'v1CarryTurnsPercent' : 'v1CarryTurnsFraction';
+  const carry = carryFromPercent ?? obj.v1CarryTurnsFraction;
+  if (carry !== undefined) {
+    if (typeof carry !== 'number' || !Number.isFinite(carry) || carry <= 0 || carry > V1_CARRY_TURNS_MAX_FRACTION) {
+      throw new Error('bundle-memory nativeReview.v1CarryTurnsFraction must be a number above 0 and at most ' +
+        `${V1_CARRY_TURNS_MAX_FRACTION}`);
+    }
+    if (!v1AutoStart) throw new Error(`bundle-memory nativeReview.${carryName} requires v1AutoStart: true`);
+  }
+  if (obj.v1Timeline !== undefined && typeof obj.v1Timeline !== 'boolean') {
+    throw new Error('bundle-memory nativeReview.v1Timeline must be a boolean');
+  }
+  if (obj.v1Timeline === true && !v1AutoStart) throw new Error('bundle-memory nativeReview.v1Timeline requires v1AutoStart: true');
+  if (obj.v1TimelineTool !== undefined && typeof obj.v1TimelineTool !== 'boolean') {
+    throw new Error('bundle-memory nativeReview.v1TimelineTool must be a boolean');
+  }
+  if (obj.v1TimelineTool === true && obj.v1Timeline !== true) {
+    throw new Error('bundle-memory nativeReview.v1TimelineTool requires v1Timeline: true');
+  }
+  if (obj.v1GapReview !== undefined && typeof obj.v1GapReview !== 'boolean') {
+    throw new Error('bundle-memory nativeReview.v1GapReview must be a boolean');
+  }
+  if (obj.v1GapCoreReview !== undefined && typeof obj.v1GapCoreReview !== 'boolean') {
+    throw new Error('bundle-memory nativeReview.v1GapCoreReview must be a boolean');
+  }
+  if (obj.v1GapCoreReview === true && obj.v1GapReview !== true) {
+    throw new Error('bundle-memory nativeReview.v1GapCoreReview requires v1GapReview: true');
+  }
+  if (obj.v1GapReview === true && obj.v1Timeline !== true) {
+    throw new Error('bundle-memory nativeReview.v1GapReview requires v1Timeline: true');
+  }
+  // A name, not a secret and not free text: one line, no spaces. Errors never echo the supplied value.
+  for (const key of ['v1GapReviewModel', 'v1GapReviewProvider'] as const) {
+    const value = obj[key];
+    if (value === undefined) continue;
+    if (typeof value !== 'string' || value.length === 0 || value.length > 300 || /[\s\u0000-\u001f\u007f]/.test(value)) {
+      throw new Error(`bundle-memory nativeReview.${key} must be a string of 1 to 300 characters without spaces`);
+    }
+    if (obj.v1GapReview !== true) throw new Error(`bundle-memory nativeReview.${key} requires v1GapReview: true`);
+  }
+  if (obj.v1GapReviewProvider !== undefined && !(V1_GAP_REVIEW_PROVIDERS as readonly string[]).includes(obj.v1GapReviewProvider as string)) {
+    throw new Error(`bundle-memory nativeReview.v1GapReviewProvider must be one of: ${V1_GAP_REVIEW_PROVIDERS.join(', ')}`);
+  }
+  // As reviewInstructions: errors never echo the supplied text.
+  let v1TimelineHandoffInstructions: string | undefined;
+  if (obj.v1TimelineHandoffInstructions !== undefined) {
+    const name = 'bundle-memory nativeReview.v1TimelineHandoffInstructions';
+    if (typeof obj.v1TimelineHandoffInstructions !== 'string') throw new Error(`${name} must be a string`);
+    const text = obj.v1TimelineHandoffInstructions.trim();
+    if (!text) throw new Error(`${name} must not be blank`);
+    if (text.length > MAX_REVIEW_INSTRUCTIONS_CHARS) {
+      throw new Error(`${name} must be at most ${MAX_REVIEW_INSTRUCTIONS_CHARS} characters (got ${text.length})`);
+    }
+    if (/[\u0000-\u0008\u000b-\u001f\u007f]/.test(text)) {
+      throw new Error(`${name} must not contain control characters other than newline and tab`);
+    }
+    v1TimelineHandoffInstructions = text;
+  }
+  if (obj.v1PressureMaxAttempts !== undefined && !v1AutoStart) {
+    throw new Error('bundle-memory nativeReview.v1PressureMaxAttempts requires v1AutoStart: true');
+  }
+  const v1IdleReview = resolveIdleReview(obj.v1IdleReview, readBeforeWrite, v1AutoStart === true);
+  const v1PressureMaxAttempts = v1AutoStart
+    ? resolveV1PressureMaxAttempts(obj.v1PressureMaxAttempts)
+    : undefined;
+  if (obj.pilotItinerary !== undefined && typeof obj.pilotItinerary !== 'boolean') {
+    throw new Error('bundle-memory nativeReview.pilotItinerary must be a boolean');
+  }
+  if (obj.pilotItinerary === true && obj.enabled !== true) {
+    throw new Error('bundle-memory pilotItinerary requires nativeReview.enabled: true');
+  }
+  const pilotZulip = resolvePilotZulip(obj.pilotZulip);
+  if (pilotZulip && obj.pilotItinerary !== true) {
+    throw new Error('bundle-memory nativeReview.pilotZulip requires pilotItinerary: true');
+  }
+  if (obj.enabled !== true) return disabled;
+  if (!readBeforeWrite.enabled) {
+    throw new Error('bundle-memory nativeReview requires readBeforeWrite.enabled: true');
+  }
+  return {
+    enabled: true,
+    suffixReserveTokens: suffixReserveTokens ?? DEFAULT_NATIVE_SUFFIX_RESERVE_TOKENS,
+    lookupReserveTokens: lookupReserveTokens ?? (obj.pilotItinerary ? 0 : defaultLookupReserveTokens(readBeforeWrite)),
+    ...(obj.pilotItinerary === true ? { pilotItinerary: true } : {}),
+    ...(pilotZulip ? { pilotZulip } : {}),
+    ...(outputReserveTokens !== undefined ? { outputReserveTokens } : {}),
+    startHeadroomTokens: startHeadroomTokens ?? 0,
+    ...(idleDelayMs !== undefined ? { idleDelayMs } : {}),
+    ...(cacheTtl ?? {}),
+    ...(early ?? {}),
+    ...(obj.v1Handoff === true ? { v1Handoff: true as const } : {}),
+    ...(obj.v1HandoffWake === 'always' || obj.v1HandoffWake === 'hint' ? { v1HandoffWake: obj.v1HandoffWake } : {}),
+    ...(obj.v1Snapshot === true ? { v1Snapshot: true as const } : {}),
+    ...(obj.v1SnapshotBeside === true ? { v1SnapshotBeside: true as const } : {}),
+    ...(carry !== undefined ? { v1CarryTurnsFraction: carry } : {}),
+    ...(obj.v1Timeline === true ? { v1Timeline: true as const } : {}),
+    ...(obj.v1TimelineTool === true ? { v1TimelineTool: true as const } : {}),
+    ...(obj.v1GapReview === true ? { v1GapReview: true as const } : {}),
+    ...(obj.v1GapCoreReview === true ? { v1GapCoreReview: true as const } : {}),
+    ...(typeof obj.v1GapReviewModel === 'string' ? { v1GapReviewModel: obj.v1GapReviewModel } : {}),
+    ...(typeof obj.v1GapReviewProvider === 'string' ? { v1GapReviewProvider: obj.v1GapReviewProvider } : {}),
+    ...(v1TimelineHandoffInstructions !== undefined ? { v1TimelineHandoffInstructions } : {}),
+    ...(v1IdleReview !== undefined ? { v1IdleReview } : {}),
+    ...(reviewCeilingTokens !== undefined ? { reviewCeilingTokens } : {}),
+    ...(obj.signedThinkingWitness === true ? { signedThinkingWitness: true } : {}),
+    ...(obj.v1Window === true
+      ? { v1Window: true, v1HoldTimeoutMs: (obj.v1HoldTimeoutMs as number | undefined) ?? DEFAULT_V1_HOLD_TIMEOUT_MS }
+      : {}),
+    ...(v1AutoStart ? { v1AutoStart, v1PressureMaxAttempts } : {}),
+  };
+}
+
+/**
+ * The integer form of a fraction option, for recipe tools whose parser takes only integers: a safe integer
+ * from 1 to `max`, returned as percent / 100, which is the same number the decimal fraction is read as. It
+ * is never set beside the fraction form. Undefined when the percent form is not set.
+ */
+function v1FractionFromPercent(
+  obj: Record<string, unknown>,
+  percentKey: string,
+  fractionKey: string,
+  max: number,
+): number | undefined {
+  const percent = obj[percentKey];
+  if (percent === undefined) return undefined;
+  if (obj[fractionKey] !== undefined) {
+    throw new Error(`bundle-memory nativeReview.${percentKey} and ${fractionKey} are two forms of one option: set only one`);
+  }
+  if (typeof percent !== 'number' || !Number.isSafeInteger(percent) || percent < 1 || percent > max) {
+    throw new Error(`bundle-memory nativeReview.${percentKey} must be an integer from 1 to ${max}`);
+  }
+  return percent / 100;
+}
+
+function resolveV1AutoStart(obj: Record<string, unknown>): ResolvedNativeReviewConfig['v1AutoStart'] {
+  if (obj.v1AutoStart !== undefined && typeof obj.v1AutoStart !== 'boolean') {
+    throw new Error('bundle-memory nativeReview.v1AutoStart must be a boolean');
+  }
+  if (obj.v1AutoStart !== true) return undefined;
+  if (obj.v1Window !== true) throw new Error('bundle-memory nativeReview.v1AutoStart requires v1Window: true');
+  return true;
+}
+
+function resolveProactiveReviewConfig(raw: unknown): ResolvedProactiveReviewConfig {
+  if (raw === undefined || raw === false) {
+    return { enabled: false };
+  }
+  if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) {
+    throw new Error('bundle-memory proactiveReview must be false or a configuration object');
+  }
+  const obj = raw as Record<string, unknown>;
+  for (const key of Object.keys(obj)) {
+    if (!PROACTIVE_REVIEW_KEYS.has(key)) {
+      throw new Error(`bundle-memory proactiveReview does not accept unknown option "${key}"`);
+    }
+  }
+  if (obj.enabled !== undefined && typeof obj.enabled !== 'boolean') {
+    throw new Error('bundle-memory proactiveReview.enabled must be a boolean');
+  }
+  const enabled = obj.enabled === true;
+
+  let pressureRatio: number | undefined;
+  if (obj.pressureRatio !== undefined && obj.pressureRatio !== false) {
+    if (
+      typeof obj.pressureRatio !== 'number' ||
+      !Number.isFinite(obj.pressureRatio) ||
+      obj.pressureRatio <= 0 ||
+      obj.pressureRatio >= 1
+    ) {
+      throw new Error('bundle-memory proactiveReview.pressureRatio must be a finite number strictly between 0 and 1');
+    }
+    pressureRatio = obj.pressureRatio;
+  }
+
+  let idleDelayMs: number | undefined;
+  if (obj.idleDelayMs !== undefined && obj.idleDelayMs !== false && obj.idleDelayMs !== 0) {
+    if (
+      typeof obj.idleDelayMs !== 'number' ||
+      !Number.isSafeInteger(obj.idleDelayMs) ||
+      obj.idleDelayMs <= 0
+    ) {
+      throw new Error('bundle-memory proactiveReview.idleDelayMs must be a positive safe integer, 0, or false');
+    }
+    idleDelayMs = obj.idleDelayMs;
+  }
+
+  if (!enabled) {
+    return { enabled: false };
+  }
+  if (pressureRatio === undefined && idleDelayMs === undefined) {
+    throw new Error('bundle-memory proactiveReview.enabled requires pressureRatio and/or positive idleDelayMs');
+  }
+  return {
+    enabled: true,
+    ...(pressureRatio !== undefined ? { pressureRatio } : {}),
+    ...(idleDelayMs !== undefined ? { idleDelayMs } : {}),
+  };
+}
+
+export function resolveBundleMemoryConfig(raw: Record<string, unknown>): ResolvedBundleMemoryConfig {
+  const bundlePath = typeof raw.bundlePath === 'string' && raw.bundlePath.trim()
+    ? raw.bundlePath.trim()
+    : '';
+  if (!bundlePath) {
+    throw new Error('bundle-memory extension requires a non-empty "bundlePath" string in config');
+  }
+  const rolloverKeepRatio = typeof raw.rolloverKeepRatio === 'number'
+    && Number.isFinite(raw.rolloverKeepRatio)
+    && raw.rolloverKeepRatio > 0
+    && raw.rolloverKeepRatio < 1
+    ? raw.rolloverKeepRatio
+    : 0.5;
+
+  for (const [key, value] of Object.entries({ dnaPath: 'dna', coreDir: 'core', notesDir: 'notes' })) {
+    if (raw[key] !== undefined && raw[key] !== value) throw new Error(`Expected ${key} = ${value}`);
+  }
+  if (raw.audiencePolicy !== undefined)
+    throw new Error('Remove audiencePolicy: this pilot does not isolate review input by audience');
+  if (typeof raw.dnaSha256 !== 'string' || !/^[a-f0-9]{64}$/i.test(raw.dnaSha256))
+    throw new Error('bundle-memory requires a 64-hex dnaSha256 manifest pin');
+  const proactiveReview = resolveProactiveReviewConfig(raw.proactiveReview);
+  const readBeforeWrite = resolveReadBeforeWriteConfig(raw.readBeforeWrite);
+  const reviewInstructions = resolveReviewInstructions(raw.reviewInstructions, readBeforeWrite);
+  const nativeReview = resolveNativeReviewConfig(raw.nativeReview, readBeforeWrite);
+  const ordinaryConnectors = resolveOrdinaryConnectors(raw.ordinaryConnectors);
+  const ownerAdoption = resolveOwnerAdoption(raw.ownerAdoption, raw.dnaSha256.toLowerCase());
+  if (nativeReview.pilotItinerary && (raw.autoReviewOnBlockedRollover !== false || proactiveReview.enabled ||
+    reviewInstructions || nativeReview.signedThinkingWitness)) {
+    throw new Error('bundle-memory pilotItinerary requires legacy Review, review guidance and signed witness off');
+  }
+  if (nativeReview.pilotItinerary && (nativeReview.pilotZulip
+    ? Object.keys(ordinaryConnectors).length !== 1 || ordinaryConnectors.zulip?.kind !== 'zulip'
+    : Object.keys(ordinaryConnectors).length !== 0)) {
+    throw new Error('bundle-memory pilotItinerary permits only the zulip ordinary connector with pilotZulip, otherwise none');
+  }
+  return {
+    bundlePath, dnaPath: 'dna', coreDir: 'core', notesDir: 'notes',
+    dnaSha256: raw.dnaSha256.toLowerCase(),
+    rolloverKeepRatio,
+    ...(typeof raw.maxMessageTokens === 'number' && Number.isFinite(raw.maxMessageTokens) && raw.maxMessageTokens > 0
+      ? { maxMessageTokens: raw.maxMessageTokens }
+      : {}),
+    dnaAlertKind: typeof raw.dnaAlertKind === 'string' && raw.dnaAlertKind.trim()
+      ? raw.dnaAlertKind.trim()
+      : DEFAULT_DNA_ALERT_KIND,
+    rolloverAlertKind: typeof raw.rolloverAlertKind === 'string' && raw.rolloverAlertKind.trim()
+      ? raw.rolloverAlertKind.trim()
+      : DEFAULT_ROLLOVER_ALERT_KIND,
+    autoReviewOnBlockedRollover: raw.autoReviewOnBlockedRollover !== false,
+    proactiveReview,
+    readBeforeWrite,
+    ...(reviewInstructions !== undefined ? { reviewInstructions } : {}),
+    nativeReview,
+    ordinaryConnectors,
+    ...(ownerAdoption ? { ownerAdoption } : {}),
+  };
+}
+
+const HEX64 = /^[0-9a-f]{64}$/;
+const COMMIT_ID = /^[0-9a-f]{40}(?:[0-9a-f]{24})?$/;
+const GENERATION_TAG = /^gen\.(?:0|[1-9][0-9]*)$/;
+
+function exactObject(raw: unknown, name: string, keys: readonly string[]): Record<string, unknown> {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) throw new Error(`bundle-memory ${name} must be an object`);
+  const value = raw as Record<string, unknown>;
+  const extra = Object.keys(value).filter(k => !keys.includes(k));
+  if (extra.length || keys.some(k => value[k] === undefined)) {
+    throw new Error(`bundle-memory ${name} takes exactly ${keys.join(', ')}`);
+  }
+  return value;
+}
+
+function lowerHex(value: unknown, name: string, re: RegExp, what: string): string {
+  if (typeof value !== 'string' || !re.test(value)) throw new Error(`bundle-memory ${name} must be ${what} (lowercase hex)`);
+  return value;
+}
+
+/**
+ * Validates a recipe's ownerAdoption. Every digest is exact lowercase hex;
+ * `from` and `to` differ; a DNA part's `to` is the recipe's own pin, so an
+ * adoption can never name DNA the Host would not load.
+ */
+function resolveOwnerAdoption(raw: unknown, dnaPin: string): OwnerAdoptionConfig | undefined {
+  if (raw === undefined) return undefined;
+  const top = raw && typeof raw === 'object' && !Array.isArray(raw) ? raw as Record<string, unknown> : null;
+  if (!top || Object.keys(top).some(k => k !== 'generation' && k !== 'dna' && k !== 'core') ||
+      (top.dna === undefined && top.core === undefined)) {
+    throw new Error('bundle-memory ownerAdoption must be an object with generation and dna and/or core');
+  }
+  if (typeof top.generation !== 'string' || !GENERATION_TAG.test(top.generation) ||
+      !Number.isSafeInteger(Number(top.generation.slice(4)))) {
+    throw new Error('bundle-memory ownerAdoption.generation must name the stored active generation (gen.N)');
+  }
+  const out: OwnerAdoptionConfig = { generation: top.generation as `gen.${number}` };
+  if (top.dna !== undefined) {
+    const d = exactObject(top.dna, 'ownerAdoption.dna', ['from', 'to']);
+    const from = lowerHex(d.from, 'ownerAdoption.dna.from', HEX64, 'a 64-hex DNA manifest digest');
+    const to = lowerHex(d.to, 'ownerAdoption.dna.to', HEX64, 'a 64-hex DNA manifest digest');
+    if (from === to) throw new Error('bundle-memory ownerAdoption.dna.from and .to must differ');
+    if (to !== dnaPin) throw new Error('bundle-memory ownerAdoption.dna.to must equal the recipe dnaSha256 pin');
+    out.dna = { from, to };
+  }
+  if (top.core !== undefined) {
+    const c = exactObject(top.core, 'ownerAdoption.core', ['from', 'to', 'commit']);
+    const from = lowerHex(c.from, 'ownerAdoption.core.from', HEX64, 'a 64-hex core snapshot digest');
+    const to = lowerHex(c.to, 'ownerAdoption.core.to', HEX64, 'a 64-hex core snapshot digest');
+    const commit = lowerHex(c.commit, 'ownerAdoption.core.commit', COMMIT_ID, 'a full bundle commit ID');
+    if (from === to) throw new Error('bundle-memory ownerAdoption.core.from and .to must differ');
+    out.core = { from, to, commit };
+  }
+  return out;
+}
+
+/**
+ * Stored owner adoption records: absent (a state from before the feature),
+ * or an array of exactly the shape `ownerAdoptionRecords` produces, none
+ * fenced to a generation later than `activeGen`. The producer checks its own
+ * records with this before saving them.
+ */
+export function validOwnerAdoptions(value: unknown, activeGen: number): boolean {
+  if (value === undefined) return true;
+  const gen = (v: unknown): number | null => {
+    if (typeof v !== 'string' || !GENERATION_TAG.test(v)) return null;
+    const n = Number(v.slice(4));
+    return Number.isSafeInteger(n) ? n : null;
+  };
+  return Array.isArray(value) && value.every((entry: unknown) => {
+    if (!entry || typeof entry !== 'object' || Array.isArray(entry)) return false;
+    const r = entry as Record<string, unknown>;
+    const keys = Object.keys(r).sort().join(',');
+    const fenced = gen(r.activeGeneration);
+    if (fenced === null || fenced > activeGen) return false;
+    if (typeof r.from !== 'string' || !HEX64.test(r.from) || typeof r.to !== 'string' || !HEX64.test(r.to) ||
+        r.from === r.to) return false;
+    if (typeof r.at !== 'string' || !Number.isFinite(Date.parse(r.at)) || new Date(r.at).toISOString() !== r.at) return false;
+    if (r.kind === 'dna') return keys === 'activeGeneration,at,from,kind,to';
+    return r.kind === 'core' && keys === 'activeGeneration,at,commit,from,kind,stagedGeneration,to' &&
+      typeof r.commit === 'string' && COMMIT_ID.test(r.commit) && r.stagedGeneration === `gen.${fenced + 1}`;
+  });
+}
+
+/** Whether two adoption records authorize the same transition from the same state (`commit` aside). */
+export function sameOwnerAdoption(a: OwnerAdoptionRecord, b: OwnerAdoptionRecord): boolean {
+  return a.kind === b.kind && a.from === b.from && a.to === b.to && a.activeGeneration === b.activeGeneration;
+}
+
+export interface DnaManifest {
+  text: string;
+  sha256: string;
+  files: Array<{ path: string; body: string }>;
+}
+
+export type DnaVerificationResult =
+  | ({ ok: true } & DnaManifest)
+  | {
+      ok: false;
+      code: 'missing' | 'link' | 'layout' | 'empty' | 'hash_mismatch' | 'unreadable';
+      reason: string;
+    };
+
+export interface CoreSnapshot {
+  text: string;
+  sha256: string;
+  files: Array<{ relativePath: string; content: string }>;
+}
+
+export interface ReviewProvenanceEntry {
+  sourceType: 'chronicle-message' | 'bundle-note' | 'external';
+  id: string;
+  sequence?: number;
+  channelId?: string;
+  participant?: string;
+  timestamp?: string;
+}
+
+export interface SharedNote { id: string; sha256: string }
+
+export interface BundleGenerationRecord {
+  sharedNote?: SharedNote;
+  gen: number;
+  tag: `gen.${number}`;
+  gitCommit: string | null;
+  coreSha256: string;
+  reviewedThroughSequence: Sequence;
+  activatedAt: number;
+  provenanceCount: number;
+}
+
+export interface PendingGeneration {
+  sharedNote?: SharedNote;
+  gen: number;
+  tag: `gen.${number}`;
+  gitCommit: string | null;
+  coreSha256: string;
+  reviewedThroughSequence: Sequence;
+  createdAt: number;
+  provenance: ReviewProvenanceEntry[];
+}
+
+export interface PersistedBundleStrategyState {
+  version: 3;
+  dnaSha256: string;
+  activeFiles: CoreSnapshot['files'];
+  anchor: Sequence;
+  reviewedThroughSequence: Sequence;
+  activeGeneration: BundleGenerationRecord;
+  pendingGeneration: PendingGeneration | null;
+  generations: BundleGenerationRecord[];
+  /**
+   * Durable record of a native Review write plan whose effects are in flight,
+   * uncertain or incomplete. Present: Memory Review and rollover stay blocked
+   * (also after a restart) until an explicit reconciliation clears it.
+   * Absent or null: no outstanding plan.
+   */
+  reviewWriteJournal?: ReviewWriteJournal | null;
+  /**
+   * nativeReview.v1AutoStart only: the ordinary admission pressure episode
+   * that holds the resident's ordinary turns, so a restart resumes it. Absent
+   * or null: no episode.
+   */
+  v1Pressure?: PersistedV1Pressure | null;
+  /**
+   * nativeReview.v1AutoStart only: stretches of history the window moved
+   * past without Review credit, oldest first. Append-only; the rows stay in
+   * the store. Not Review credit: `reviewedThroughSequence` is unchanged by
+   * a gap.
+   */
+  v1Gaps?: V1UnreviewedGap[];
+  /**
+   * nativeReview.v1AutoStart only: the window move a credited v1 window pass
+   * owes, written in the same state write as its credit, so a restart before
+   * the next ordinary select still starts the next window right after it.
+   * `throughSequence` is that pass's own credited boundary, never a later
+   * frontier (a bounded pass's credit does not change it). Absent or null:
+   * no move is owed by a v1 pass, and none is derived from the frontier
+   * (state an earlier Host wrote never carries it). Stale (the window is
+   * already past it) once the anchor is beyond it; dropped when the window
+   * moves past it.
+   */
+  v1WindowMove?: PersistedV1WindowMove | null;
+  /**
+   * nativeReview.v1Handoff only: the handoff the current window opens with,
+   * taken from the owed move (v1WindowMove.handoff) in the state write that
+   * moved the anchor past it. `anchor` is that window's start: the note is
+   * shown only while the anchor is unchanged, and the next anchor write
+   * drops it. Absent or null: the window opens without one.
+   */
+  v1Handoff?: PersistedV1Handoff | null;
+  /**
+   * nativeReview.v1HandoffWake only: the wake owed with the owed move (v1WindowMove) that carries a
+   * handoff (in the mode "hint": and whose Review said `"need_wake": true`), written in the same state
+   * write as that move and dropped in the one that moves the window past it. Absent or null: no wake is
+   * owed. A Host without the option never reads it.
+   */
+  v1HandoffWake?: PersistedV1HandoffWake | null;
+  /**
+   * nativeReview.v1Timeline only: the number the next timeline entry takes,
+   * and the entries made by a state write and not yet known to be in the
+   * timeline. An entry is put here in the same state write as the credit
+   * or the gap it describes, then appended to the timeline; one whose
+   * number is below the timeline's length, and equal to the item there, is
+   * recorded and is not appended again. The list is trimmed by the next
+   * write that adds to it, and bounded (PersistedV1Timeline.skipped).
+   */
+  v1Timeline?: PersistedV1Timeline | null;
+  /**
+   * Owner edits adopted at startup through the recipe's ownerAdoption,
+   * oldest first. Append-only audit; absent until the first adoption.
+   */
+  ownerAdoptions?: OwnerAdoptionRecord[];
+}
+
+/**
+ * One adopted owner edit (PersistedBundleStrategyState.ownerAdoptions).
+ * `activeGeneration`: the generation the grant was fenced to (unchanged by
+ * the adoption). Core only: `commit`, the bundle commit adopted, and
+ * `stagedGeneration`, the pending generation staged from it (always the next).
+ */
+export type OwnerAdoptionRecord =
+  | { kind: 'dna'; from: string; to: string; activeGeneration: `gen.${number}`; at: string }
+  | {
+    kind: 'core';
+    from: string;
+    to: string;
+    commit: string;
+    activeGeneration: `gen.${number}`;
+    stagedGeneration: `gen.${number}`;
+    /** ISO time of the adoption. */
+    at: string;
+  };
+
+/** A credited v1 window pass's owed move (PersistedBundleStrategyState.v1WindowMove). */
+export interface PersistedV1WindowMove {
+  /** The pass's credited boundary: the next window starts at the first row after it. */
+  throughSequence: Sequence;
+  /** nativeReview.v1Handoff: the handoff that pass's final decision returned, for the window the move opens. */
+  handoff?: string;
+  /**
+   * nativeReview.v1Snapshot: the handoff is of a pass that ordinary turns ran beside, so rows after its
+   * boundary can be newer than it. Carried to the window's handoff (PersistedV1Handoff.asOfBoundary).
+   */
+  asOfBoundary?: true;
+}
+
+/** The handoff of the window that starts at `anchor` (PersistedBundleStrategyState.v1Handoff). */
+export interface PersistedV1Handoff {
+  anchor: Sequence;
+  text: string;
+  /** nativeReview.v1Snapshot: the note that opens the window says the rows after it are newer than the handoff. */
+  asOfBoundary?: true;
+}
+
+/** The wake owed with one window move (PersistedBundleStrategyState.v1HandoffWake). */
+export interface PersistedV1HandoffWake {
+  /** The move it belongs to: that move's `throughSequence`. A wake of another move is never asked. */
+  through: Sequence;
+  /** The last stored row when the move was saved. A row stored after it means the wake is not needed, or was stored. */
+  tail: Sequence;
+  /** How often the Host asked for the turn; raised and saved before each ask. */
+  asked: number;
+}
+
+/**
+ * Confirmed OKFy write counts accumulated across credited passes of a single
+ * v1 pressure episode. Saved atomically with credit so a restart between
+ * follow-up passes preserves exact counts; absent on legacy records or when
+ * effects cannot be attributed to this episode's credited passes.
+ */
+export interface PersistedV1ConfirmedEffects {
+  /** Number of credited passes tallied in this episode (0 before any pass credits). */
+  creditedPasses: number;
+  notesCreated: number;
+  notesUpdated: number;
+  coreCreated: number;
+  coreUpdated: number;
+}
+
+/**
+ * The standing v1 pressure episode, as persisted. `boundary` (B) is the end
+ * of the last complete unit holding the resident's own reply when the first
+ * ordinary start was refused: what Review covers, and where the window
+ * moves. Rows after it (the held incoming input) are never reviewed or cut
+ * by the episode. `moveThrough` is set once the episode settled (credit or
+ * gap through B) and the move awaits the next ordinary select.
+ */
+export interface PersistedV1Pressure {
+  boundary: Sequence | null;
+  attempts: number;
+  actualTokens: number;
+  capTokens: number;
+  limitTokens: number;
+  /** ISO time the episode began. */
+  startedAt: string;
+  moveThrough?: Sequence;
+  confirmedEffects?: PersistedV1ConfirmedEffects;
+}
+
+/** Why the window moved past a stretch without Review credit (fixed codes). */
+export type V1GapReason =
+  /** No Review model round was sent (not started, declined, assembly failed, did not fit). */
+  | 'review-not-started'
+  /** A Review model round was sent, and the pass failed, was refused, timed out or was withdrawn. */
+  | 'review-failed'
+  /** A Review write is unconfirmed or its plan incomplete: not retried without reconciliation. */
+  | 'write-unconfirmed';
+export const V1_GAP_REASONS: readonly V1GapReason[] = ['review-not-started', 'review-failed', 'write-unconfirmed'];
+
+/** One bundle write a credited Review confirmed (V1TimelineCredited.writes). */
+export interface V1TimelineWrite {
+  path: string;
+  mode: 'create' | 'update';
+  /** The bundle commit that write's own receipt named. */
+  commit: string;
+}
+
+interface V1TimelineStretch {
+  version: 1;
+  /** The entry's place in the timeline, from 0. */
+  ordinal: number;
+  /** The first and the last stored row of the stretch (inclusive). */
+  fromSequence: Sequence;
+  throughSequence: Sequence;
+  /** ISO times those two rows were stored; null when a row's time is not readable. */
+  fromAt: string | null;
+  throughAt: string | null;
+  /** Stored rows in the stretch. */
+  rows: number;
+  /** ISO time the entry was made: the credit's or the gap's own state write. */
+  recordedAt: string;
+}
+
+/** nativeReview.v1Timeline: a stretch one Review credited. */
+export interface V1TimelineCredited extends V1TimelineStretch {
+  kind: 'credited';
+  /** The final decision's summary (may be empty). */
+  summary: string;
+  /** The final decision's handoff; null when it carried none. */
+  handoff: string | null;
+  /** The bundle writes this Review confirmed, in order; empty for no change. */
+  writes: V1TimelineWrite[];
+  /** nativeReview.v1GapReview: set on the entry of a late Review; absent on a Review made when the stretch happened. */
+  late?: V1TimelineLate;
+}
+
+/** nativeReview.v1GapReviewProvider: the Host's provider names (src/recipe.ts, agent.provider). Which of them the Host opens as a second route is its own answer. */
+export const V1_GAP_REVIEW_PROVIDERS = ['anthropic', 'openai-responses', 'openai-codex', 'openrouter', 'bedrock', 'openai-compatible'] as const;
+
+/**
+ * nativeReview.v1GapReview: what a late Review's entry says of itself. The entry has the stretch of the gap
+ * it reviewed; the gap's own entry is never changed.
+ */
+export interface V1TimelineLate {
+  /** The number of the gap's entry. */
+  gap: number;
+  /** The model that read the stretch. */
+  model: string;
+  /** The provider, when the late Review went by its own route (v1GapReviewProvider / v1GapReviewModel). Absent: the agent's own route. */
+  provider?: string;
+  /**
+   * What the Host left out of or cut in the source that Review read (counts; late-transcript.ts). Absent:
+   * the stretch was read whole.
+   */
+  shortened?: {
+    callsLeftOut: number;
+    resultsCut: number;
+    inputsCut: number;
+    textsCut: number;
+    blocksNotShown: number;
+  };
+  /**
+   * This entry does not close the gap: the Review said its answer depends on material that was left out,
+   * or (gap-review-5, the Host's own fact) it did not read to its end a cut message text or call input of
+   * the stretch (`unread`).
+   */
+  incomplete?: true;
+  /** gap-review-5: pages of cut text the Review read on from its source. Absent: none. */
+  sourcePages?: number;
+  /**
+   * gap-review-5: cut blocks of the stretch whose omitted part the Review did not read to its end, by kind
+   * (counts). Absent: none. A cut result that was not read is counted here and does not by itself leave
+   * the gap open; a note is never written on one (the evidence rule of the late plan).
+   */
+  unread?: { texts: number; inputs: number; results: number };
+}
+
+/** nativeReview.v1Timeline: a stretch the window moved past without credit (a V1UnreviewedGap). */
+export interface V1TimelineGap extends V1TimelineStretch {
+  kind: 'gap';
+  reason: V1GapReason;
+  cause: string;
+  attempts: number;
+}
+
+/**
+ * nativeReview.v1Timeline: entries that were not recorded because the timeline could not be written while
+ * the owed list was full. A hole in the timeline, not a Review gap: the stretches were credited or recorded
+ * as gaps as usual. The stretch fields span all of them; `rows` is their sum; `recordedAt` is the last one's.
+ */
+export interface V1TimelineSkipped extends V1TimelineStretch {
+  kind: 'skipped';
+  /** How many entries were left out. */
+  count: number;
+  /** The stretch of the first and of the last entry left out. */
+  first: { fromSequence: Sequence; throughSequence: Sequence };
+  last: { fromSequence: Sequence; throughSequence: Sequence };
+  /** ISO time the first of them would have been made. */
+  firstRecordedAt: string;
+}
+
+export type V1TimelineEntry = V1TimelineCredited | V1TimelineGap | V1TimelineSkipped;
+
+/** The most entries, and the most bytes of their JSON, that wait in the state for the timeline. */
+export const V1_TIMELINE_MAX_OWED_ENTRIES = 128;
+export const V1_TIMELINE_MAX_OWED_BYTES = 1_048_576;
+
+/**
+ * Why an owed entry was not written (fixed codes): the timeline could not be read; it is shorter than the
+ * entry's number; the item at the entry's number is another entry; the append failed.
+ */
+export type V1TimelineFaultCode = 'journal-unreadable' | 'journal-short' | 'entry-mismatch' | 'append-failed';
+
+/** The last reason an owed entry was not written: codes and numbers only, never an entry's text. */
+export interface V1TimelineFault {
+  code: V1TimelineFaultCode;
+  /** The owed entry the write stopped at. */
+  ordinal: number;
+  /** The timeline's length as read then; null when it could not be read. */
+  length: number | null;
+  /** ISO time. */
+  at: string;
+}
+
+/** PersistedBundleStrategyState.v1Timeline. */
+export interface PersistedV1Timeline {
+  next: number;
+  owed: V1TimelineEntry[];
+  /**
+   * The marker of entries left out while `owed` is full. It is changed only while entries are owed before
+   * it, and never written to the timeline from here: when nothing is owed before it, the next write that
+   * adds an entry moves it into `owed`, closed, and from there it is written like any entry.
+   */
+  skipped?: V1TimelineSkipped | null;
+  /** The last reason an owed entry was not written, as known to the write that last added an entry. */
+  fault?: V1TimelineFault | null;
+}
+
+/** One stretch moved past without Review credit. Sequences are inclusive. */
+export interface V1UnreviewedGap {
+  fromSequence: Sequence;
+  throughSequence: Sequence;
+  reason: V1GapReason;
+  /** The last specific cause (a fixed lowercase code, e.g. `start-exceeds-ceiling`, `invalid-decision`). */
+  cause: string;
+  /** ISO time the gap was recorded. */
+  at: string;
+  attempts: number;
+}
+
+export type ReviewWriteOpStatus = 'planned' | 'in-flight' | 'confirmed' | 'refused' | 'uncertain';
+
+/**
+ * One planned OKFy write, bound without its value: the concept, the exact
+ * OKFy operation ID sent with the request, the CAS base and digests only.
+ */
+export interface ReviewWriteJournalOp {
+  conceptId: string;
+  mode: 'create' | 'update';
+  /** The `operation_id` of the OKFy request (a lowercase UUID), fixed before dispatch. */
+  operationId: string;
+  /** CAS base sent as `expect_sha256`: a 64-hex digest, or `absent` for a create. */
+  baseSha256: string;
+  /** sha256 of the body sent (a digest, never the body). OKFy adds frontmatter, so this is not the stored version. */
+  requestSha256: string;
+  /**
+   * planned: recorded, never dispatched. in-flight: recorded durably, then
+   * dispatched; no outcome recorded (a lost process leaves this). confirmed:
+   * verified direct receipt. refused: OKFy stated it wrote nothing.
+   * uncertain: dispatched, outcome unknown.
+   */
+  status: ReviewWriteOpStatus;
+  /** confirmed only: the receipt's commit and stored version digest. */
+  commit?: string;
+  versionSha256?: string;
+}
+
+export type ReviewWriteHoldReason =
+  | 'uncertain-effect'
+  | 'incomplete-plan'
+  | 'credit-not-finalized'
+  | 'process-lost';
+
+/**
+ * The OKFy writer process a plan's writes are dispatched through: the Host
+ * process that launched it (a random ID per process, never persisted
+ * elsewhere) and that process's count of opened Review clients.
+ */
+export interface ReviewWriterIdentity {
+  host: string;
+  epoch: number;
+}
+
+export interface ReviewWriteJournal {
+  version: 2;
+  planId: string;
+  createdAt: number;
+  /** The active generation when the plan started; must still be the state's. */
+  activeGeneration: `gen.${number}`;
+  /** The reviewed frontier when the plan started; a hold never advances it, so it must equal the state's. */
+  reviewedThroughSequence: Sequence;
+  /** The frontier the plan would have credited had it completed (diagnostic only). */
+  proposedThroughSequence: Sequence;
+  /** Confirmed core before the plan: path and digest of each file, no contents. */
+  coreBefore: Array<{ relativePath: string; sha256: string }>;
+  /** Snapshot digest of that confirmed core; must equal the state's confirmed generation. */
+  coreBeforeSha256: string;
+  /** The writer every operation of this plan is dispatched through. */
+  writer: ReviewWriterIdentity;
+  ops: ReviewWriteJournalOp[];
+  /** writing: the plan is being applied. blocked: stopped; explicit reconciliation required. */
+  state: 'writing' | 'blocked';
+  blockedReason?: ReviewWriteHoldReason;
+  /**
+   * Why the Review that planned these writes started (write-origin.ts): one record for the plan, so that no
+   * two of its operations can differ, fixed before the first dispatch. The `note` of each request is built
+   * from it alone. Absent in a journal written before this field existed: such a journal is read as it is
+   * and nothing is put in its place.
+   */
+  origin?: import('./write-origin.js').ReviewWriteOrigin;
+  /**
+   * Present (and `true`) when the plan's writes also carry the origin as OKFy's structured field `write_origin`,
+   * from which OKFy forms the commit subject: the connected OKFy listed the field when the plan began.
+   * Recorded so that the request of an operation is given by the journal alone. Absent: the `note` alone.
+   */
+  originStructured?: true;
+}
+
+/**
+ * landed: committed proof of the recorded operation, concept still at that
+ * version. not-landed: no trace, and no writer of it can still commit.
+ * uncommitted: working-tree bytes without committed proof. writer-unsettled:
+ * no trace, but the writer it was dispatched to is not proven to have exited.
+ * diverged: anything else. Only landed and not-landed settle an operation.
+ */
+export type ReviewWriteReconciledOutcome = 'landed' | 'not-landed' | 'uncommitted' | 'writer-unsettled' | 'diverged';
+
+/**
+ * What an operator must name, exactly, to reconcile one hold: the runtime
+ * agent, the bundle (its pinned DNA manifest digest) and the hold's one open
+ * operation. Anything else is refused before any evidence is read.
+ */
+export interface ReviewWriteReconcileBinding {
+  agentName: string;
+  bundleDnaSha256: string;
+  operationId: string;
+}
+
+/**
+ * Why a reconciliation ended as it did: a closed set. Each code has one fixed
+ * sentence (`REVIEW_WRITE_RECONCILE_TEXT`); no exception or bundle text is
+ * ever part of a result.
+ */
+export type ReviewWriteReconcileCode =
+  | 'reconciled'
+  | 'already-running'
+  | 'binding-required'
+  | 'review-running'
+  | 'store-unavailable'
+  | 'binding-mismatch'
+  | 'no-durable-record'
+  | 'no-hold'
+  | 'journal-unreadable'
+  | 'operation-mismatch'
+  | 'dna-unavailable'
+  | 'evidence-unreadable'
+  | 'writer-foreign'
+  | 'writer-exit-unconfirmed'
+  | 'state-changed'
+  | 'diverged'
+  | 'uncommitted'
+  | 'writer-unsettled'
+  | 'core-uncommitted'
+  | 'core-not-confirmed'
+  | 'recorded-core-unbound'
+  | 'head-moved'
+  | 'save-failed';
+
+export interface ReviewWriteReconciliation {
+  /** True when the hold was cleared. False: still blocked (see `code`, `reason` and `ops`). */
+  resolved: boolean;
+  code: ReviewWriteReconcileCode;
+  /** The code's fixed sentence (a journal-unreadable result adds the strict reader's own fixed reason). */
+  reason?: string;
+  planId?: string;
+  ops: Array<{ conceptId: string; operationId: string; recorded: ReviewWriteOpStatus; outcome: ReviewWriteReconciledOutcome }>;
+  /** Set when landed core effects were staged; the reviewed frontier is never advanced by reconciliation. */
+  pendingGeneration?: `gen.${number}`;
+  reviewedThroughSequence?: Sequence;
+  /** The bundle commit the evidence was read at. */
+  bundleHead?: string;
+  /** Set (a fixed sentence) when the Review client was closed to drain its writer and could not be reopened; restart the module to review again. */
+  reviewClientClosed?: string;
+}
+
+/**
+ * What an authenticated operator needs to see of one durable hold in order to
+ * name it exactly: identifiers, digests and statuses only. No concept body,
+ * no recorded core file list, no bundle path.
+ */
+export interface ReviewWriteHoldView {
+  agentName: string;
+  /** The pinned DNA manifest digest this strategy is bound to (compare it with the recipe's). */
+  bundleDnaSha256: string;
+  /** False: the stored record is malformed or not bound to this state; it names no operation and cannot be reconciled. */
+  readable: boolean;
+  /** The hold's one open operation: the `operationId` a reconciliation must name. Absent when not readable. */
+  openOperationId?: string;
+  planId?: string;
+  state?: 'writing' | 'blocked';
+  blockedReason?: ReviewWriteHoldReason;
+  /** True when the plan's writer was launched by this running Host process (the only writer it can fence). */
+  writerOfThisHost?: boolean;
+  activeGeneration: `gen.${number}`;
+  pendingGeneration: `gen.${number}` | null;
+  reviewedThroughSequence: Sequence;
+  ops: Array<{ conceptId: string; operationId: string; mode: 'create' | 'update'; status: ReviewWriteOpStatus }>;
+}
+
+export interface CoreFileUpdate {
+  /** Extensionless concept ID under core/ or notes/. */
+  path: string;
+  /** Full replacement content for the file (or null to delete). */
+  content: string | null;
+}
+
+export interface MemoryReviewProposal {
+  summary: string;
+  updates: CoreFileUpdate[];
+  provenance: ReviewProvenanceEntry[];
+}
+
+export type SafeCutResult =
+  | {
+      ok: true;
+      cutThroughSequence: Sequence;
+      nextAnchorSequence: Sequence;
+      droppedCount: number;
+      keptCount: number;
+      keptTokens: number;
+    }
+  | {
+      ok: false;
+      blocker: 'unreviewed' | 'tool-exchange' | 'uncertain-effect' | 'single-unit-oversized' | 'no-messages';
+      reason: string;
+      requiredReviewUpToSequence: Sequence | null;
+    };

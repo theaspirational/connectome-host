@@ -1,0 +1,30 @@
+{
+  "extends": "./tsconfig.json",
+  "compilerOptions": { "rootDir": ".", "noEmit": true },
+  "include": [
+    "extensions/bundle-memory",
+    "scripts/pilot/bundle-memory-git-identity.ts",
+    "scripts/pilot/core-digest.ts",
+    "scripts/pilot/preflight-bundle-memory.ts",
+    "scripts/pilot/preflight-bundle-memory-check.ts",
+    "scripts/pilot/preflight-bundle-memory-report.ts",
+    "scripts/pilot/provision-bundle-memory.ts",
+    "test/bundle-memory-pilot.test.ts",
+    "test/bundle-memory-pack-alert.test.ts",
+    "test/bundle-memory-owner-adoption.test.ts",
+    "test/bundle-memory-codex-review.test.ts",
+    "test/bundle-memory-quickstart.test.ts",
+    "test/bundle-memory-rollover-recall.test.ts",
+    "test/bundle-memory-proactive-review.test.ts",
+    "test/bundle-memory-read-before-write.test.ts",
+    "test/bundle-memory-ordinary-connectors.test.ts",
+    "test/bundle-memory-preflight-admission.test.ts",
+    "test/bundle-memory-review-instructions.test.ts",
+    "test/bundle-memory-combined-capture.test.ts",
+    "test/bundle-memory-native-review.test.ts",
+    "test/bundle-memory-native-core-update.test.ts",
+    "test/bundle-memory-native-recovery.test.ts",
+    "test/bundle-memory-bounded-provenance.test.ts",
+    "test/bundle-memory-thinking-binding-exposure.test.ts"
+  ]
+}

@@ -1,0 +1,28 @@
+--- a/src/providers/anthropic.ts
++++ b/src/providers/anthropic.ts
+@@ -418,7 +418,11 @@
+   // removes that listener once the request settles, so nothing outlives the
+   // request. A signal from AbortSignal.any isn't used here: on Node 22.12 and
+   // Bun, one that holds a listener stays alive until a source aborts.
+-  private credentialSession(signal?: AbortSignal, observeBody?: () => void) {
++  private credentialSession(
++    signal?: AbortSignal,
++    observeBody?: () => void,
++    wrapDirectTransport?: (base: SdkFetch) => SdkFetch,
++  ) {
+     const abort = new AbortController();
+     const follow = () => abort.abort(signal!.reason);
+     if (signal?.aborted) abort.abort(signal.reason);
+@@ -426,8 +430,11 @@
+     const release = () => signal?.removeEventListener('abort', follow);
+     const credentials = this.credentials;
+     if (!credentials) {
++      // A scoped transport guard must see the actual response before
++      // observeBodyActivity rebuilds it and loses redirect/URL metadata.
++      const direct: SdkFetch = (input, init) => fetch(input, init);
+       const client = observeBody
+-        ? this.client.withOptions({ fetch: observeBodyActivity((input, init) => fetch(input, init), observeBody) })
++        ? this.client.withOptions({ fetch: observeBodyActivity(wrapDirectTransport?.(direct) ?? direct, observeBody) })
+         : this.client;
+       return { client, signal: signal ? abort.signal : undefined, failure: () => undefined, release };
+     }

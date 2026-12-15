@@ -1,0 +1,1 @@
+- Admit the exact Cook external provenance marker on the ordinary bundle-memory Zulip recipe connector, without passing it to the framework or changing connector permissions.

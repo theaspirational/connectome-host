@@ -11,8 +11,10 @@
  *   - Built-in default (generic assistant)
  */
 
+import { wantsPilotReviewItinerary } from './pilot-review-itinerary.js';
 import { readFileSync, writeFileSync, existsSync, lstatSync, statSync, mkdirSync, rmSync, chmodSync } from 'node:fs';
 import { dirname, isAbsolute, resolve } from 'node:path';
+import { validateNoticeHome, type NoticeHomeConfig } from './notice-home-config.js';
 import { resolveClockConfig, WorkspaceModule, type ClockConfig, type CodeExecutionConfig, type ForkReaderConfig, type FrameworkConfig, type MountConfig, type PersistentReaderConfig } from '@animalabs/agent-framework';
 import { buildWorkspaceMounts } from './workspace-mounts.js';
 import { parseHandWrittenJson } from './hand-written-json.js';
@@ -21,7 +23,8 @@ import { validateToolClassTable, validateToolLifecycle } from './tool-lifecycle-
 import { isLoopbackOrTailnetHost } from './history-semantic.js';
 import { REASONING_EFFORTS, type ReasoningEffort } from './modules/settings-module.js';
 import { DEFAULT_INSTRUCTIONS_PATH } from './modules/instructions-module.js';
-import { recipeFit, type RecipeFit } from './recipe-fit.js';
+import { effectiveMaxTokens, recipeFit, type RecipeFit } from './recipe-fit.js';
+import { DEFAULT_NATIVE_SUFFIX_RESERVE_TOKENS, DEFAULT_READ_BEFORE_WRITE_LIMITS, defaultLookupReserveTokens, v1ReviewRoom } from './bundle-memory-review-room.js';
 import { isServerPresentation, SERVER_PRESENTATIONS_TEXT } from './server-presentation.js';
 
 export interface RecipeStrategy {
@@ -439,7 +442,7 @@ export interface RecipeAgent {
   /** OpenAI Responses settings. Reasoning applies to both OpenAI providers;
    * compaction and serviceTier are API-key transport settings. */
   responses?: {
-    reasoningEffort?: 'none' | 'low' | 'medium' | 'high' | 'xhigh' | 'max';
+    reasoningEffort?: 'none' | 'minimal' | 'low' | 'medium' | 'high' | 'xhigh' | 'max';
     reasoningContext?: 'current_turn' | 'all_turns';
     compactThreshold?: number;
     /** OpenAI Responses API processing tier. `priority` is the API-key
@@ -1077,6 +1080,8 @@ export interface RecipeModules {
    * `true` = reply anywhere the agent is subscribed, no status channels.
    */
   notices?: boolean | {
+    /** Fixed, no-LLM Zulip service home (notices only; no operator commands). Mutually exclusive with legacy options. */
+    home?: NoticeHomeConfig;
     statusChannels?: string[];
     reply?: { in?: string[]; not?: string[] };
     kinds?: Record<string, 'silent' | 'status' | 'reply'>;
@@ -1638,6 +1643,46 @@ export function namesEnvReference(text: string): boolean {
 }
 
 /**
+ * An `extensions` entry this loader treats as the bundle-memory extension:
+ * keyed `bundle-memory` (the documented key), or with a raw `path` whose last
+ * two segments are `bundle-memory/index.ts` or `.js`. Matching is on the raw
+ * recipe, before substitution and path resolution.
+ */
+function isBundleMemoryExtensionEntry(name: string, entry: Record<string, unknown>): boolean {
+  return name === 'bundle-memory' ||
+    (typeof entry.path === 'string' && /(^|[\\/])bundle-memory[\\/]index\.(ts|js)$/.test(entry.path));
+}
+
+export const BUNDLE_MEMORY_GUIDANCE_ENV_REFUSAL =
+  'bundle-memory reviewInstructions must not contain ${NAME} or ${NAME:-default} environment references: ' +
+  'recipe env substitution would put their values into the Memory Review model request. Write the guidance as literal text.';
+
+/**
+ * Refuses a recognized `${NAME}` or `${NAME:-default}` reference in the raw
+ * `config.reviewInstructions` string of a bundle-memory extension entry.
+ * Runs on the unresolved recipe, before substituteEnvVars: afterwards a
+ * substituted value can't be told apart from literal prose. The error is
+ * fixed and repeats neither the guidance nor the variable. Every other
+ * field, and other extensions' config, keeps its usual substitution.
+ */
+export function refuseBundleMemoryGuidanceEnvReferences(raw: unknown): void {
+  if (raw === null || typeof raw !== 'object' || Array.isArray(raw)) return;
+  const extensions = (raw as Record<string, unknown>).extensions;
+  if (extensions === null || typeof extensions !== 'object' || Array.isArray(extensions)) return;
+  for (const [name, entry] of Object.entries(extensions as Record<string, unknown>)) {
+    if (entry === null || typeof entry !== 'object' || Array.isArray(entry)) continue;
+    const ext = entry as Record<string, unknown>;
+    if (!isBundleMemoryExtensionEntry(name, ext)) continue;
+    const config = ext.config;
+    if (config === null || typeof config !== 'object' || Array.isArray(config)) continue;
+    const guidance = (config as Record<string, unknown>).reviewInstructions;
+    if (typeof guidance === 'string' && namesEnvReference(guidance)) {
+      throw new Error(BUNDLE_MEMORY_GUIDANCE_ENV_REFUSAL);
+    }
+  }
+}
+
+/**
  * Walk a parsed-JSON value tree and substitute `${VAR_NAME}` patterns in
  * string values with `process.env.VAR_NAME`. Applied at recipe-load time,
  * before schema validation, so secrets can live in `.env` (gitignored)
@@ -1703,41 +1748,68 @@ export async function loadRecipe(source: string): Promise<Recipe> {
   return (await loadRecipeDetailed(source)).recipe;
 }
 
-export async function loadRecipeDetailed(source: string, options: { fetchSystemPrompt?: boolean } = {}): Promise<LoadedRecipe> {
-  let raw: unknown;
-  let sourceBase: RecipeSourceBase;
-
+export async function loadRecipeDetailed(source: string, options: {
+  fetchSystemPrompt?: boolean;
+  requirePilotItinerary?: boolean;
+} = {}): Promise<LoadedRecipe> {
   if (source.startsWith('http://') || source.startsWith('https://')) {
+    if (options.requirePilotItinerary) throw new Error('Pilot preview requires a local Pilot itinerary recipe');
     const res = await fetch(source);
     if (!res.ok) throw new Error(`Failed to fetch recipe from ${source}: ${res.status} ${res.statusText}`);
+    let raw: unknown;
     try {
       raw = await res.json();
     } catch (error) {
       if (error instanceof SyntaxError) throw new SyntaxError(`the recipe at ${source} isn't valid JSON`);
       throw error;
     }
-    sourceBase = { kind: 'url', base: source };
-  } else {
-    const path = resolve(source);
-    if (!existsSync(path)) throw new Error(`Recipe file not found: ${path}`);
-    const text = readFileSync(path, 'utf-8');
-    // A response's json() already skips a leading byte order mark, as
-    // UTF-8 decoding does; a file read as text keeps it.
-    try {
-      raw = parseHandWrittenJson(text);
-    } catch (error) {
-      // The parser's message can quote the file's text, and a recipe can
-      // hold a key inline, so it isn't passed on.
-      if (error instanceof SyntaxError) throw new SyntaxError(`${path} isn't valid JSON`);
-      throw error;
-    }
-    sourceBase = { kind: 'file', dir: dirname(path) };
+    return finishLoadingRecipe(raw, source, { kind: 'url', base: source }, options);
   }
+  const path = resolve(source);
+  if (!existsSync(path)) throw new Error(`Recipe file not found: ${path}`);
+  return loadRecipeFileText(source, readFileSync(path, 'utf-8'), options);
+}
 
+/**
+ * loadRecipeDetailed for a local recipe file whose text a caller has already
+ * read from `source` (a path, resolved against the working directory): the
+ * same parse, substitution, validation and path resolution against the file's
+ * directory, without opening the path again.
+ */
+export async function loadRecipeFileText(source: string, text: string, options: {
+  fetchSystemPrompt?: boolean;
+  requirePilotItinerary?: boolean;
+} = {}): Promise<LoadedRecipe> {
+  const path = resolve(source);
+  let raw: unknown;
+  // A response's json() already skips a leading byte order mark, as
+  // UTF-8 decoding does; a file read as text keeps it.
+  try {
+    raw = parseHandWrittenJson(text);
+  } catch (error) {
+    // The parser's message can quote the file's text, and a recipe can
+    // hold a key inline, so it isn't passed on.
+    if (error instanceof SyntaxError) throw new SyntaxError(`${path} isn't valid JSON`);
+    throw error;
+  }
+  return finishLoadingRecipe(raw, source, { kind: 'file', dir: dirname(path) }, options);
+}
+
+async function finishLoadingRecipe(raw: unknown, source: string, sourceBase: RecipeSourceBase, options: {
+  fetchSystemPrompt?: boolean;
+  requirePilotItinerary?: boolean;
+}): Promise<LoadedRecipe> {
   const persistable = structuredClone(raw) as Record<string, unknown>;
 
+  refuseBundleMemoryGuidanceEnvReferences(raw);
   raw = substituteEnvVars(raw, source);
   const recipe = validateRecipe(raw);
+  if (options.requirePilotItinerary && !wantsPilotReviewItinerary(recipe)) {
+    throw new Error('Pilot preview requires a local Pilot itinerary recipe');
+  }
+  if (sourceBase.kind === 'url' && wantsPilotReviewItinerary(recipe)) {
+    throw new Error('Pilot Review itinerary requires a local recipe');
+  }
   resolveChildRecipePaths(recipe, sourceBase);
   resolveExtensionPaths(recipe, sourceBase);
   const resolved = options.fetchSystemPrompt === false ? recipe : refuseUnfit(await resolveSystemPrompt(recipe));
@@ -1805,6 +1877,7 @@ async function resolveSystemPrompt(recipe: Recipe): Promise<Recipe> {
   const isUrl = (prompt.startsWith('http://') || prompt.startsWith('https://'))
     && !prompt.includes(' ') && !prompt.includes('\n');
   if (isUrl) {
+    if (wantsPilotReviewItinerary(recipe)) throw new Error('Pilot Review itinerary cannot fetch a system prompt');
     const res = await fetch(prompt);
     if (!res.ok) throw new Error(`Failed to fetch system prompt from ${prompt}: ${res.status} ${res.statusText}`);
     return {
@@ -2314,7 +2387,7 @@ export function validateRecipe(raw: unknown): Recipe {
       throw new Error('Recipe agent.responses must be an object.');
     }
     const responses = agent.responses as Record<string, unknown>;
-    const efforts = ['none', 'low', 'medium', 'high', 'xhigh', 'max'];
+    const efforts = ['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'];
     if (responses.reasoningEffort !== undefined && !efforts.includes(String(responses.reasoningEffort))) {
       throw new Error(`Invalid agent.responses.reasoningEffort ${JSON.stringify(responses.reasoningEffort)}.`);
     }
@@ -3156,9 +3229,13 @@ export function validateRecipe(raw: unknown): Recipe {
         }
       };
       for (const key of Object.keys(n)) {
-        if (!['statusChannels', 'reply', 'kinds', 'quietMs', 'renotifyMs'].includes(key)) {
+        if (!['home', 'statusChannels', 'reply', 'kinds', 'quietMs', 'renotifyMs'].includes(key)) {
           throw new Error(`modules.notices has unknown field ${JSON.stringify(key)}`);
         }
+      }
+      if (n.home !== undefined) {
+        validateNoticeHome(n.home);
+        if (Object.keys(n).some((key) => key !== 'home')) throw new Error('modules.notices.home cannot be combined with legacy notice options');
       }
       strList(n.statusChannels, 'statusChannels');
       if (n.reply !== undefined) {
@@ -3505,7 +3582,137 @@ export function validateRecipe(raw: unknown): Recipe {
       throw new Error('toolPresentation cataloguePath requires an existing workspace mount');
     }
   }
+  refuseV1AdmissionCapOverOrdinaryRoom(obj);
+  refuseV1ReviewRoomOverCeiling(obj);
   return obj as unknown as Recipe;
+}
+
+/**
+ * Bundle Memory v1 automatic start (nativeReview enabled, v1Window and
+ * v1AutoStart all true) holds an ordinary turn once its assembled request is
+ * over floor(70% x agent.contextBudgetTokens) (v1OrdinaryAdmissionCap). That
+ * hold is only reached if the request still fits the ordinary room left
+ * beside the reply, contextBudgetTokens - maxTokens; where the cap is not
+ * below that room, an ordinary over-budget select is refused before the
+ * admission ever runs. Such a recipe is refused at load, naming both
+ * figures. Checked only where the recipe sets contextBudgetTokens
+ * (maxTokens: its own, else the Host's default); every other recipe,
+ * legacy Bundle Memory included, is unaffected.
+ */
+export function refuseV1AdmissionCapOverOrdinaryRoom(raw: Record<string, unknown>): void {
+  const agent = raw.agent as Record<string, unknown> | undefined;
+  const budget = agent?.contextBudgetTokens;
+  if (typeof budget !== 'number' || !Number.isFinite(budget) || budget <= 0) return;
+  const extensions = raw.extensions;
+  if (!extensions || typeof extensions !== 'object' || Array.isArray(extensions)) return;
+  const v1Auto = Object.entries(extensions as Record<string, unknown>).some(([name, entry]) => {
+    if (!entry || typeof entry !== 'object' || Array.isArray(entry)) return false;
+    if (!isBundleMemoryExtensionEntry(name, entry as Record<string, unknown>)) return false;
+    const native = ((entry as Record<string, unknown>).config as Record<string, unknown> | undefined)?.nativeReview as
+      Record<string, unknown> | undefined;
+    return native?.enabled === true && native.v1Window === true && native.v1AutoStart === true;
+  });
+  if (!v1Auto) return;
+  const maxTokens = effectiveMaxTokens(raw as unknown as Recipe);
+  const cap = Math.floor((budget * 7) / 10);
+  const room = budget - maxTokens;
+  if (cap >= room) {
+    throw new Error(
+      `Recipe bundle-memory nativeReview.v1AutoStart: the v1 admission cap ${cap} (70% of agent.contextBudgetTokens ${budget}) ` +
+      `is not below the ordinary room ${room} (agent.contextBudgetTokens ${budget} - agent.maxTokens ${maxTokens}), ` +
+      'so an over-budget ordinary turn would be refused before the v1 admission could hold it. ' +
+      'Raise contextBudgetTokens or lower maxTokens until the cap is below the room.',
+    );
+  }
+}
+
+/** A raw token figure the preflight may use: a positive safe integer (else the extension's own validation refuses it). */
+const plainTokenFigure = (value: unknown): value is number =>
+  typeof value === 'number' && Number.isSafeInteger(value) && value >= 1;
+
+/**
+ * Bundle Memory v1 automatic start: the Review of a window at the ordinary
+ * admission cap, floor(70% x agent.contextBudgetTokens), must fit the
+ * effective local Review ceiling with every reserve the pass holds:
+ *
+ *   cap + suffix reserve + output reserve + lookup reserve <= Review ceiling
+ *
+ * - suffix: nativeReview.suffixReserveTokens (default 2048);
+ * - output: the larger of nativeReview.outputReserveTokens and the request's
+ *   own reply allowance, agent.maxTokens (else the Host default), as the
+ *   strategy computes it;
+ * - lookup: nativeReview.lookupReserveTokens, else derived from the
+ *   Read-Before-Write caps;
+ * - ceiling: nativeReview.reviewCeilingTokens, else contextBudgetTokens.
+ *
+ * Equal fits. A recipe over it is refused at load, naming every figure.
+ * Checked only where v1AutoStart is on, the recipe sets contextBudgetTokens
+ * and every figure used is readable (an unreadable one is the extension's
+ * own refusal); legacy and other recipes are unaffected. Local arithmetic
+ * over estimated tokens: it asserts no provider capacity.
+ */
+export function refuseV1ReviewRoomOverCeiling(raw: Record<string, unknown>): void {
+  const agent = raw.agent as Record<string, unknown> | undefined;
+  const budget = agent?.contextBudgetTokens;
+  if (!plainTokenFigure(budget)) return;
+  const extensions = raw.extensions;
+  if (!extensions || typeof extensions !== 'object' || Array.isArray(extensions)) return;
+  const maxTokens = effectiveMaxTokens(raw as unknown as Recipe);
+  if (!plainTokenFigure(maxTokens)) return;
+  for (const [name, entry] of Object.entries(extensions as Record<string, unknown>)) {
+    if (!entry || typeof entry !== 'object' || Array.isArray(entry)) continue;
+    if (!isBundleMemoryExtensionEntry(name, entry as Record<string, unknown>)) continue;
+    const config = (entry as Record<string, unknown>).config as Record<string, unknown> | undefined;
+    const native = config?.nativeReview as Record<string, unknown> | undefined;
+    if (native?.enabled !== true || native.v1Window !== true || native.v1AutoStart !== true) continue;
+    const rbw = config?.readBeforeWrite as Record<string, unknown> | undefined;
+    // nativeReview requires Read-Before-Write: without it the extension refuses the recipe itself.
+    if (rbw?.enabled !== true) continue;
+    const optional = (value: unknown): number | undefined | null =>
+      value === undefined ? undefined : plainTokenFigure(value) ? value : null;
+    const suffix = optional(native.suffixReserveTokens);
+    const output = optional(native.outputReserveTokens);
+    const ceiling = optional(native.reviewCeilingTokens);
+    // lookupReserveTokens may be 0.
+    const lookupRaw = native.lookupReserveTokens;
+    const lookupSet = typeof lookupRaw === 'number' && Number.isSafeInteger(lookupRaw) && lookupRaw >= 0;
+    if (suffix === null || output === null || ceiling === null || (lookupRaw !== undefined && !lookupSet)) continue;
+    let lookup: number;
+    if (lookupSet) {
+      lookup = lookupRaw as number;
+    } else {
+      const caps = { ...DEFAULT_READ_BEFORE_WRITE_LIMITS } as Record<string, number>;
+      let readable = true;
+      for (const key of ['maxReadCalls', 'maxRounds', 'maxQueryTokens', 'maxShowChars'] as const) {
+        const value = optional(rbw[key]);
+        if (value === null) readable = false;
+        else if (value !== undefined) caps[key] = value;
+      }
+      if (!readable) continue;
+      lookup = defaultLookupReserveTokens(caps as { maxReadCalls: number; maxRounds: number; maxQueryTokens: number; maxShowChars: number });
+    }
+    const room = v1ReviewRoom({
+      configuredLimitTokens: budget,
+      maxTokens,
+      suffixReserveTokens: suffix ?? DEFAULT_NATIVE_SUFFIX_RESERVE_TOKENS,
+      lookupReserveTokens: lookup,
+      ...(output !== undefined ? { outputReserveTokens: output } : {}),
+      ...(ceiling !== undefined ? { reviewCeilingTokens: ceiling } : {}),
+    });
+    if (room.fits) continue;
+    throw new Error(
+      `Recipe bundle-memory nativeReview.v1AutoStart: the v1 admission cap ${room.admissionCapTokens} ` +
+      `(70% of agent.contextBudgetTokens ${budget}) + suffix reserve ${room.suffixReserveTokens} ` +
+      `(nativeReview.suffixReserveTokens${suffix === undefined ? ' default' : ''}) + output reserve ${room.outputReserveTokens} ` +
+      `(the larger of nativeReview.outputReserveTokens ${output ?? 'unset'} and the request's reply allowance ` +
+      `agent.maxTokens ${maxTokens}) + lookup reserve ${room.lookupReserveTokens} ` +
+      `(nativeReview.lookupReserveTokens${lookupSet ? '' : ', derived from the readBeforeWrite caps'}) = ${room.requiredTokens} ` +
+      `exceeds the Review ceiling ${room.ceilingTokens} (${room.ceilingSource}) by ${room.requiredTokens - room.ceilingTokens}, ` +
+      'so a Review of the window at the cap could not hold every reserve. ' +
+      'Raise nativeReview.reviewCeilingTokens or lower a reserve or contextBudgetTokens until the sum is at most the ceiling. ' +
+      'A local check over estimated tokens; it asserts no provider capacity.',
+    );
+  }
 }
 
 export function savedRecipePath(dataDir: string): string {
@@ -3580,6 +3787,7 @@ export async function loadSavedRecipe(dataDir: string, options: { fetchSystemPro
   }
 
   const { [SAVED_RECIPE_UNRESOLVED_KEY]: _marker, ...unresolved } = raw as Record<string, unknown>;
+  refuseBundleMemoryGuidanceEnvReferences(unresolved);
   const substituted = substituteEnvVars(unresolved, path);
   const recipe = validateRecipe(substituted);
   return options.fetchSystemPrompt === false ? recipe : refuseUnfit(await resolveSystemPrompt(recipe));

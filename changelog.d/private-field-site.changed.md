@@ -1,0 +1,1 @@
+- Private Anthropic calls rejected for an unaccounted field now report a fixed predicate code in the existing call log as soon as the call fails, without retaining provider payloads or changing what the reader accepts.

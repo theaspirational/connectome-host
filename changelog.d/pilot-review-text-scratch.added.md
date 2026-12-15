@@ -1,0 +1,1 @@
+- A fresh fictional normal Pilot with screened HTML enabled can optionally stage actual terminal-matched Native Review text in a separate, owner-private Linux tmpfs file for human screening. Off by default; nothing is shared automatically.

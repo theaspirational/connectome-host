@@ -747,7 +747,123 @@ export type WebUiServerMessage =
   | HostModeMessage
   | SurgeryResultMessage
   | OperatorLogMessage
+  | MemoryReviewHoldsMessage
+  | MemoryReviewReconcileResultMessage
   | ErrorMessage;
+
+/**
+ * The closed set of reconciliation results and the one fixed sentence shown
+ * for each. The server renders only these: a result whose code is not in
+ * this table is shown as `unclassified`, and what an exception said is never
+ * sent to a client or written to the operator log.
+ */
+export const MEMORY_REVIEW_RECONCILE_TEXT = Object.freeze({
+  'reconciled': 'The hold is reconciled: no write dispatched, nothing credited',
+  'already-running': 'A reconciliation of this hold is already running',
+  'binding-required': 'Reconciliation requires the exact agent, bundle DNA digest and open operation ID',
+  'review-running': 'A Memory Review pass is running',
+  'store-unavailable': 'The memory state store is unavailable',
+  'binding-mismatch': 'The named agent or bundle is not the one this memory strategy is bound to',
+  'no-durable-record': 'The stop has no durable operation record; reconcile the bundle and restart the Host',
+  'no-hold': 'No durable Review write hold is recorded',
+  'journal-unreadable': 'The stored write journal is unreadable or unbound; the hold stays',
+  'operation-mismatch': 'The named operation is not the open operation of this hold',
+  'dna-unavailable': 'Verified DNA is unavailable; the hold stays',
+  'evidence-unreadable': 'Bundle evidence unreadable; the hold stays',
+  'writer-foreign':
+    'A dispatched operation has no committed receipt and its writer belonged to another Host process: ' +
+    'its exit cannot be proven here, so absence is not settled; the hold stays',
+  'writer-exit-unconfirmed': 'The Review writer process could not be confirmed exited; the hold stays',
+  'state-changed': 'Memory state changed while the writer was drained; the hold stays',
+  'diverged': 'At least one recorded operation matches neither its committed receipt nor its base; inspect the bundle',
+  'uncommitted': 'The bundle holds uncommitted bytes for the ledger or a recorded concept; a working-tree receipt is not a commit',
+  'writer-unsettled': 'A dispatched operation has no committed receipt and its writer is not proven exited',
+  'core-uncommitted': 'On-disk core differs from the committed bundle',
+  'core-not-confirmed':
+    'On-disk core, with the landed core writes undone, is not the confirmed generation; the hold stays',
+  'recorded-core-unbound':
+    'The journal\'s recorded core file list is not the confirmed generation\'s core; the hold stays',
+  'head-moved': 'The bundle HEAD moved during reconciliation; the hold stays',
+  'save-failed': 'Reconciled state could not be saved; the hold stays',
+  'internal-error': 'The reconciliation failed inside the Host; the hold stays (see the Host\'s own log)',
+  'unclassified': 'The Host returned a result this Web UI does not know; treat the hold as kept',
+} as const);
+
+export type MemoryReviewReconcileCode = keyof typeof MEMORY_REVIEW_RECONCILE_TEXT;
+
+export const MEMORY_REVIEW_OP_STATUSES = ['planned', 'in-flight', 'confirmed', 'refused', 'uncertain'] as const;
+export const MEMORY_REVIEW_OP_OUTCOMES = ['landed', 'not-landed', 'uncommitted', 'writer-unsettled', 'diverged'] as const;
+/** Bounds of one answer: holds listed, and operations shown per hold or result. */
+export const MEMORY_REVIEW_MAX_HOLDS = 16;
+export const MEMORY_REVIEW_MAX_OPS = 8;
+
+/**
+ * One durable native Memory Review write hold, as an authenticated operator
+ * may see it: identifiers, digests and statuses only (no concept body, no
+ * core file list, no path on the Host).
+ */
+export interface MemoryReviewHoldWire {
+  /** The runtime agent's exact name: the `agent` of `memory-review-reconcile`. */
+  agent: string;
+  /** The pinned DNA manifest digest the agent's strategy is bound to. Compare it with the recipe's before acting. */
+  bundleDnaSha256: string;
+  /** False: the stored record is malformed or unbound. It names no operation and cannot be reconciled. */
+  readable: boolean;
+  /** The hold's one open operation: the `operationId` of `memory-review-reconcile`. */
+  openOperationId?: string;
+  planId?: string;
+  state?: 'writing' | 'blocked';
+  blockedReason?: 'uncertain-effect' | 'incomplete-plan' | 'credit-not-finalized' | 'process-lost';
+  /**
+   * False: the plan's writer belonged to another Host process. A dispatched
+   * operation of it that has no commit cannot be settled (`writer-foreign`).
+   */
+  writerOfThisHost?: boolean;
+  activeGeneration: string;
+  pendingGeneration: string | null;
+  reviewedThroughSequence: number;
+  ops: Array<{
+    conceptId: string;
+    operationId: string;
+    mode: 'create' | 'update';
+    status: (typeof MEMORY_REVIEW_OP_STATUSES)[number];
+  }>;
+}
+
+/** Answer to `request-memory-review-holds`. */
+export interface MemoryReviewHoldsMessage {
+  type: 'memory-review-holds';
+  corrId?: string;
+  holds: MemoryReviewHoldWire[];
+  /** True when more agents hold a record than this answer lists. */
+  truncated: boolean;
+}
+
+/** Answer to `memory-review-reconcile` once the agent's strategy was reached. */
+export interface MemoryReviewReconcileResultMessage {
+  type: 'memory-review-reconcile-result';
+  corrId?: string;
+  agent: string;
+  /** The operation the request named. */
+  operationId: string;
+  /** True only for `reconciled`: the hold is cleared. Anything else: the hold stays. */
+  resolved: boolean;
+  code: MemoryReviewReconcileCode;
+  /** `MEMORY_REVIEW_RECONCILE_TEXT[code]`. */
+  text: string;
+  ops: Array<{
+    conceptId: string;
+    operationId: string;
+    recorded: (typeof MEMORY_REVIEW_OP_STATUSES)[number];
+    outcome: (typeof MEMORY_REVIEW_OP_OUTCOMES)[number];
+  }>;
+  bundleHead?: string;
+  /** Set when landed core writes were staged; never a credit. */
+  pendingGeneration?: string;
+  reviewedThroughSequence?: number;
+  /** The Review client was closed to drain its writer and is not open again; restart the module to review. */
+  reviewClientClosed?: boolean;
+}
 
 /** Sent to a connection that upgraded without full authority (basic auth or
  *  a full session cookie), which is allowed only when observer grants exist:
@@ -1126,8 +1242,39 @@ export interface RequestOperatorLogMessage {
   corrId?: string;
 }
 
+/**
+ * Operator-only: settle one durable native Memory Review write hold of the
+ * bundle-memory extension. Accepted only from a session authenticated with
+ * the Web UI's configured basicAuth credentials (never an observer, never an
+ * uncredentialed loopback session, never a slash command). The three fields
+ * must name, exactly, the runtime agent, the bundle (its pinned DNA manifest
+ * sha256) and the hold's one open operation ID. The Host dispatches no write
+ * and credits nothing; the answer is a `memory-review-reconcile-result`
+ * (a refusal before the strategy is reached is an `error`).
+ */
+export interface MemoryReviewReconcileMessage {
+  type: 'memory-review-reconcile';
+  agent: string;
+  bundleDnaSha256: string;
+  operationId: string;
+  corrId?: string;
+}
+
+/**
+ * Operator-only, read-only: list the durable native Memory Review write
+ * holds of this Host's agents, with the exact values `memory-review-reconcile`
+ * must name. Same caller rule as that action (a basicAuth session; never an
+ * observer). The answer is a `memory-review-holds`.
+ */
+export interface RequestMemoryReviewHoldsMessage {
+  type: 'request-memory-review-holds';
+  corrId?: string;
+}
+
 export type WebUiClientMessage =
   | UserMessageMessage
+  | MemoryReviewReconcileMessage
+  | RequestMemoryReviewHoldsMessage
   | ObserverHelloMessage
   | RollbackMessage
   | SuppressMessage
@@ -1187,6 +1334,14 @@ export function isClientMessage(value: unknown): value is WebUiClientMessage {
     case 'host-quiesce':
       return (v.reason === undefined || typeof v.reason === 'string')
         && (v.corrId === undefined || typeof v.corrId === 'string');
+    case 'request-memory-review-holds':
+      return v.corrId === undefined || (typeof v.corrId === 'string' && v.corrId.length <= 128);
+    case 'memory-review-reconcile':
+      return isNonEmptyString(v.agent) && v.agent.length <= 128
+        && typeof v.bundleDnaSha256 === 'string' && /^[0-9a-f]{64}$/.test(v.bundleDnaSha256)
+        && typeof v.operationId === 'string' && /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/.test(v.operationId)
+        // Echoed in the result: bounded like discovery's, so the whole answer stays bounded.
+        && (v.corrId === undefined || (typeof v.corrId === 'string' && v.corrId.length <= 128));
     case 'host-resume':
     case 'request-host-mode':
       return v.corrId === undefined || typeof v.corrId === 'string';

@@ -41,8 +41,11 @@ import { recipeFormatter } from './recipe-formatter.js';
 import { gateOptionsFor } from './gate-options.js';
 import { heartbeatOptionsFor, withoutHeartbeatMcpl } from './heartbeat-options.js';
 import { CredentialMonitor } from './credential-state.js';
+import { fetchModels } from './provider-models.js';
 import { AnthropicOAuthCredentials } from './anthropic-credentials.js';
+import { EmptyResponseWakePolicy } from './empty-response-wake.js';
 import { LoggingProviderAdapter } from './logging-provider-wrapper.js';
+import { openProviderRoute, type ProviderRoute, type ProviderRouteSpec } from './provider-route.js';
 import { mockAdapterConfig } from './mock-provider.js';
 import { gateTelemetryHeaders, stampedTrigger, type TurnTrigger } from './gate-telemetry.js';
 import { LoggingBedrockAdapter } from './logging-bedrock-adapter.js';
@@ -64,6 +67,8 @@ import { waitToBeListed } from './fleet-begin.js';
 import { FleetModule, type FleetModuleConfig } from './modules/fleet-module.js';
 import { ActivityModule } from './modules/activity-module.js';
 import { NoticesModule } from './modules/notices-module.js';
+import { noticeHomeDirectory } from './modules/notice-home.js';
+import { randomUUID } from 'node:crypto';
 import { SubscriptionGcModule } from './modules/subscription-gc-module.js';
 import { ChannelModeModule } from './modules/channel-mode-module.js';
 import { WebUiModule, stopWebUiServer } from './modules/web-ui-module.js';
@@ -90,6 +95,7 @@ import { switchSessionSteps } from './session-switch.js';
 import { resolveAgentName } from './agent-name.js';
 import { generateSessionName, namingSummary } from './synesthete.js';
 import {
+  type LoadedRecipe,
   type Recipe,
   DEFAULT_RECIPE,
   loadRecipeDetailed,
@@ -115,10 +121,18 @@ import { buildWorkspaceMounts } from './workspace-mounts.js';
 import { quarantineAlarm, type QuarantineStatus } from './web/quarantine-alert.js';
 import { wireLoadRepairAlert } from './web/load-repair-alert.js';
 import { logKeepaliveEvent } from './cache-keepalive-log.js';
-import { loadExtensions, type ExtensionRegistry } from './extensions.js';
+import { extensionRequestHooks, loadExtensions, withToolIsolation, type ExtensionRegistry } from './extensions.js';
+import { hostMembraneRegistry, registerPrivateAttemptView } from './private-provider-attempt.js';
+import { supportsPrivateAttemptView } from './private-attempt-view.js';
 import { QuotaMeter, AnthropicOAuthQuotaSource, CodexQuotaSource, quotaProviderHold } from './quota-meter.js';
 import { stopForSessionSwitch } from './session-switch-stop.js';
 import { failureHint } from './failure-hint.js';
+import { attachScreenedPilotHtml, emptyPrivatePilotDataDir } from './screened-pilot-html.js';
+import { attachFictionalPilotCapture } from './fictional-pilot-capture.js';
+import { attachPilotReviewScratch } from './pilot-review-scratch.js';
+import { attachPilotPreview, pilotPreviewDescriptor } from './pilot-preview-startup.js';
+import { PILOT_GATE_BASE_URL } from './pilot-messages-wire.js';
+import { PilotReviewItinerary, validatePilotReviewItinerary, wantsPilotReviewItinerary } from './pilot-review-itinerary.js';
 
 export type { AppContext };
 
@@ -151,11 +165,14 @@ interface AppContext {
   agentName: string;
   branchState: BranchState;
   userMessageCount: number;
+  readModels?: () => Promise<unknown>;
   codexAdapter?: CodexSubscriptionAdapter;
   callLedger: CallLedger | null;
   quotaMeter: QuotaMeter | null;
   credentials: CredentialMonitor | null;
   subscriptionUnmetered: boolean;
+  pilotReviewItinerary?: PilotReviewItinerary;
+  closePilotPreview?: () => void;
   /**
    * Headless only: the framework's traces from create() on, held until
    * runHeadless attaches the sink that feeds the agent tree and the socket.
@@ -172,6 +189,24 @@ interface AppContext {
   switchSession(id: string): Promise<void>;
 }
 
+async function loadExplicitRecipe(source: string, requirePilotItinerary = false): Promise<LoadedRecipe> {
+  try {
+    return await loadRecipeDetailed(source, { requirePilotItinerary });
+  } catch (err) {
+    console.error(`Failed to load recipe from ${source}:`, err instanceof Error ? err.message : err);
+    process.exit(1);
+  }
+}
+
+function persistExplicitRecipe({ recipe, persistable }: LoadedRecipe): void {
+  try {
+    saveRecipe(config.dataDir, persistable);
+  } catch (err) {
+    stopAtSavedRecipe('save the recipe to', err);
+  }
+  console.log(`Loaded recipe: ${recipe.name}${recipe.description ? ` — ${recipe.description}` : ''}`);
+}
+
 async function resolveRecipe(): Promise<Recipe> {
   const { source, noRecipe } = parseRecipeArg(process.argv);
 
@@ -186,21 +221,9 @@ async function resolveRecipe(): Promise<Recipe> {
   }
 
   if (source) {
-    let loaded: Awaited<ReturnType<typeof loadRecipeDetailed>>;
-    try {
-      loaded = await loadRecipeDetailed(source);
-    } catch (err) {
-      console.error(`Failed to load recipe from ${source}:`, err instanceof Error ? err.message : err);
-      process.exit(1);
-    }
-    try {
-      saveRecipe(config.dataDir, loaded.persistable);
-    } catch (err) {
-      stopAtSavedRecipe('save the recipe to', err);
-    }
-    const { recipe } = loaded;
-    console.log(`Loaded recipe: ${recipe.name}${recipe.description ? ` — ${recipe.description}` : ''}`);
-    return recipe;
+    const loaded = await loadExplicitRecipe(source);
+    persistExplicitRecipe(loaded);
+    return loaded.recipe;
   }
 
   try {
@@ -241,6 +264,8 @@ function resolveModel(recipe: Recipe): string {
 }
 
 let noticesRef: NoticesModule | null = null;
+// A process identity, not a fencing token. Single active host per journal.
+const noticesRuntimeInstance = randomUUID();
 let instructionsRef: InstructionsModule | null = null;
 let installHere: ReleaseHere | null = null;
 
@@ -255,6 +280,8 @@ async function createFramework(
   credentials: CredentialMonitor | null,
   subscriptionUnmetered = false,
   extensions?: ExtensionRegistry,
+  pilotReviewItinerary?: PilotReviewItinerary,
+  providerRoute?: (spec: ProviderRouteSpec) => ProviderRoute,
 ): Promise<AgentFramework> {
   const model = resolveModel(recipe);
   const modules = recipe.modules ?? {};
@@ -333,7 +360,7 @@ async function createFramework(
 
   // Gate config — core AF EventGate feature, with the reply judge
   // (gate-options.ts). Path is per-session: {storePath}/config/gate.json
-  const gateOptions = gateOptionsFor(modules.wake, storePath);
+  const gateOptions = gateOptionsFor(pilotReviewItinerary?.zulipGate ?? modules.wake, storePath);
 
   let workspaceModule: WorkspaceModule | null = null;
   const workspaceMounts = buildWorkspaceMounts(modules.workspace, storePath);
@@ -365,6 +392,11 @@ async function createFramework(
       const noticesConfig = typeof modules.notices === 'object' ? modules.notices : {};
       noticesRef = new NoticesModule({
         agentName,
+        home: noticesConfig.home,
+        homeRuntime: noticesConfig.home ? {
+          directory: noticeHomeDirectory(resolve(config.dataDir), noticesConfig.home.logicalAgent),
+          instanceId: noticesRuntimeInstance,
+        } : undefined,
         statusChannels: noticesConfig.statusChannels,
         replyIn: noticesConfig.reply?.in,
         replyNot: noticesConfig.reply?.not,
@@ -456,7 +488,7 @@ async function createFramework(
 
   const extensionModules: Module[] = [];
   for (const entry of extensionRegistry.modules) {
-    const instance = entry.factory({ timeZone, storePath, model, config: entry.config });
+    const instance = entry.factory({ timeZone, storePath, model, config: entry.config, ...(providerRoute ? { providerRoute } : {}) });
     extensionModules.push(instance);
     moduleInstances.push(instance);
   }
@@ -490,6 +522,14 @@ async function createFramework(
   });
 
   const strategy = buildFrameworkStrategy(recipe, model, timeZone, extensionRegistry, agentName);
+  if (pilotReviewItinerary) {
+    const pilotStrategy = strategy as { bindPilotReviewAdmission?: (ready: () => boolean, send: <T>(run: () => Promise<T>) => Promise<T>) => void } | undefined;
+    if (typeof pilotStrategy?.bindPilotReviewAdmission !== 'function' || existsSync(storePath) ||
+        typeof (AgentFramework.prototype as { openPrivateMainRound?: unknown }).openPrivateMainRound !== 'function') {
+      throw new Error('Pilot Review itinerary requires a fresh Chronicle and the pinned bundle-memory/AF private round');
+    }
+    pilotStrategy.bindPilotReviewAdmission(() => pilotReviewItinerary.ready(), run => pilotReviewItinerary.runReview(run));
+  }
   const agentConfig = buildFrameworkAgentConfig(recipe, agentName, model, strategy);
 
   for (const notice of deprecatedConversationsNotices(recipe.conversations)) console.warn(`[deprecated] ${notice}`);
@@ -500,18 +540,30 @@ async function createFramework(
   // left out beside it.
   const heartbeatOptions = heartbeatOptionsFor(modules.heartbeat, config.dataDir);
   const mcplServers = heartbeatOptions ? withoutHeartbeatMcpl(finalServers, (line) => console.warn(line)) : finalServers;
+  // Validate the resolved set, including file servers and agent overlays,
+  // before AF creates or connects anything. Check even servers the Host
+  // would normally drop (e.g. a second heartbeat connector).
+  const isolated = extensionRegistry.toolIsolation?.(recipe, finalServers, storePath);
+  if (pilotReviewItinerary && !isolated) throw new Error('Pilot Review itinerary requires bundle-memory tool isolation');
+  if (pilotReviewItinerary?.zulipGate && !isolated?.servers.some(server => server.id === 'zulip')) {
+    throw new Error('Pilot Review itinerary requires the resolved zulip connector');
+  }
 
+  const wakePolicy = !pilotReviewItinerary && ['openai-codex', 'openai-responses'].includes(resolveProvider(recipe))
+    ? new EmptyResponseWakePolicy() : undefined;
   const framework = await AgentFramework.create({
     storePath,
     membrane,
-agents: [agentConfig],
+    agents: [withToolIsolation(agentConfig, isolated)],
     modules: moduleInstances,
-    mcplServers,
+    mcplServers: isolated?.servers ?? mcplServers,
     gate: gateOptions,
     // Passed by spread, so an agent-framework without it reads nothing it
     // doesn't know (and the line after create says so).
     ...(heartbeatOptions !== undefined ? { heartbeat: heartbeatOptions } : {}),
     timeZone,
+    ...(wakePolicy ? { errorPolicy: wakePolicy } : {}),
+    ...(pilotReviewItinerary ? { errorPolicy: { maxRetries: 0, onInferenceError: () => ({ retry: false }) } } : {}),
     // A 429 while a subscription window is spent is a quota, not a throttle:
     // park until it resets instead of retrying into it.
     ...(quotaMeter ? { providerHold: quotaProviderHold(quotaMeter, () => model) } : {}),
@@ -524,6 +576,8 @@ agents: [agentConfig],
     ...dendriteCreateOptions(recipe, model, timeZone, extensionRegistry),
     ...(toolClassConfig(recipe) as object),
   });
+
+  wakePolicy?.bind(framework);
 
   // An agent-framework without the heartbeat ignores modules.heartbeat: the
   // agent then has no heartbeat or reminders at all, which is said here.
@@ -805,6 +859,15 @@ function countLines(path: string): number {
 let beforeFatalExit: (() => Promise<void>) | undefined;
 
 async function main() {
+  const previewFd = pilotPreviewDescriptor(process.argv.slice(2));
+  let previewSource: string | undefined;
+  if (previewFd !== undefined) {
+    const { source, noRecipe } = parseRecipeArg(process.argv);
+    if (!headless || !source || noRecipe || /^https?:\/\//.test(source) || process.argv[2] === AUDIT_STORES_FLAG) {
+      throw new Error('Pilot preview requires a normal --headless start with an explicit local Pilot itinerary recipe');
+    }
+    previewSource = source;
+  }
   // It exits as soon as what it wrote has gone out, since an extension the
   // saved recipe names can keep the process alive, as a timer can.
   if (process.argv[2] === AUDIT_STORES_FLAG) {
@@ -821,8 +884,29 @@ async function main() {
     console.error('Set DATA_DIR to a path where this user has or can make a directory, or fix what the error names.');
     process.exit(1);
   }
-  const recipe = await resolveRecipe();
+  const screenedHtmlPath = process.env.CONNECTOME_SCREENED_PILOT_HTML;
+  const fictionalHtmlPath = process.env.CONNECTOME_FICTIONAL_PILOT_HTML;
+  const wantsCapture = screenedHtmlPath || fictionalHtmlPath;
+  const captureSource = wantsCapture ? parseRecipeArg(process.argv) : undefined;
+  const freshCaptureStart = !!(captureSource?.source && !captureSource.noRecipe &&
+    !/^https?:\/\//i.test(captureSource.source) && headless && process.env.DATA_DIR &&
+    emptyPrivatePilotDataDir(config.dataDir));
+  // A rejected preview start must not change the recipe a later start resumes.
+  const pendingRecipe = previewSource === undefined ? undefined : await loadExplicitRecipe(previewSource, true);
+  const recipe = pendingRecipe?.recipe ?? await resolveRecipe();
   const provider = resolveProvider(recipe);
+  const pilotReviewItinerary = wantsPilotReviewItinerary(recipe)
+    ? new PilotReviewItinerary(validatePilotReviewItinerary(recipe, headless, provider, resolveModel(recipe)))
+    : undefined;
+  if (pilotReviewItinerary) {
+    if (!config.apiKey || config.authToken || config.anthropicCredentialsFile || config.anthropicAutoRefresh ||
+        process.env.ANTHROPIC_BASE_URL !== PILOT_GATE_BASE_URL ||
+        Object.keys(process.env).some(key => /^(https?|all)_proxy$/i.test(key) && process.env[key])) {
+      throw new Error('Pilot Review itinerary requires the exact local Anthropic Gate base and a Gate token in ANTHROPIC_API_KEY, without OAuth or proxies');
+    }
+  }
+  const pilotPreview = previewFd === undefined ? undefined : await attachPilotPreview(previewFd);
+  if (pendingRecipe) persistExplicitRecipe(pendingRecipe);
   const fit = runningFit(recipe, config.model);
   if (!fit.checked) console.log(fit.line);
 
@@ -843,6 +927,35 @@ async function main() {
     process.exit(1);
   }
 
+  const memoryProfile = wantsCapture ? recipe.extensions?.['bundle-memory']?.config : undefined;
+  const captureProfile = freshCaptureStart && !pilotReviewItinerary &&
+    provider === 'anthropic' && resolveModel(recipe) === 'claude-haiku-5-5' &&
+    recipe.agent.formatter === 'native' && recipe.agent.strategy?.type === 'bundle-memory' &&
+    recipe.agent.cacheKeepalive?.enabled === false &&
+    (memoryProfile?.nativeReview as { enabled?: unknown } | undefined)?.enabled === true &&
+    (memoryProfile?.ordinaryConnectors as { zulip?: { kind?: unknown } } | undefined)?.zulip?.kind === 'zulip' &&
+    Object.keys(recipe.extensions ?? {}).every(name => name === 'bundle-memory') &&
+    Object.keys(recipe.mcpServers ?? {}).every(name => name === 'memory' || name === 'zulip') &&
+    !!recipe.mcpServers?.zulip && !!recipe.mcpServers.memory &&
+    !recipe.conversations && !recipe.subconscious && !recipe.modules?.fleet;
+  const screenedHtml = screenedHtmlPath && captureProfile
+    ? attachScreenedPilotHtml(screenedHtmlPath, process.env.CONNECTOME_SCREENED_PILOT_MANIFEST)
+    : undefined;
+  if (screenedHtmlPath && !captureProfile) {
+    console.error('Screened Pilot HTML disabled: requires a fresh private DATA_DIR and explicit local headless Pilot recipe.');
+  }
+
+  const reviewScratchPath = process.env.CONNECTOME_PILOT_REVIEW_TEXT_SCRATCH;
+  const stageReviewText = reviewScratchPath && screenedHtml && screenedHtmlPath
+    ? attachPilotReviewScratch(reviewScratchPath, screenedHtmlPath)
+    : undefined;
+  const fictionalCapture = fictionalHtmlPath && captureProfile && !screenedHtmlPath && !reviewScratchPath
+    ? attachFictionalPilotCapture(fictionalHtmlPath)
+    : undefined;
+  if (fictionalHtmlPath && (!captureProfile || screenedHtmlPath || reviewScratchPath)) {
+    console.error('Fictional Pilot capture disabled: requires the fresh normal private Pilot profile and no other Pilot capture.');
+  }
+
   const settingsModule = new SettingsModule(recipe.agent.thinking?.effort);
 
   // One JSONL call log per process lifetime.
@@ -851,7 +964,7 @@ async function main() {
     `llm-calls.${new Date().toISOString().replace(/[:.]/g, '-')}.jsonl`,
   );
   setCallLogPath(llmLogPath);
-  const callLedger = provider === 'anthropic'
+  const callLedger = provider === 'anthropic' && !pilotReviewItinerary
     ? new CallLedger({
         dataDir: config.dataDir,
         defaultTtl: recipe.agent.cacheTtl ?? '5m',
@@ -996,11 +1109,11 @@ async function main() {
                   ? { defaultHeaders: { 'anthropic-beta': recipe.agent.anthropicBetas.join(',') } }
                   : {}),
               }),
-          baseURL: process.env.ANTHROPIC_BASE_URL || undefined,
+          baseURL: pilotReviewItinerary ? PILOT_GATE_BASE_URL : process.env.ANTHROPIC_BASE_URL || undefined,
           // Only with GATE_TELEMETRY=1 and ANTHROPIC_BASE_URL set, so the stamp
           // goes only to a gateway the operator has named, never to the
           // vendor's default endpoint.
-          ...(gateTelemetryDynamicHeaders ? { dynamicHeaders: gateTelemetryDynamicHeaders } : {}),
+          ...(!pilotReviewItinerary && gateTelemetryDynamicHeaders ? { dynamicHeaders: gateTelemetryDynamicHeaders } : {}),
           // membrane refreshes the cached prefix once it has gone
           // refreshAfterMs (45 minutes by default) untouched, so a busy agent
           // costs nothing, and only on the primary lane.
@@ -1017,7 +1130,11 @@ async function main() {
         },
         llmLogPath,
         () => settingsModule.getReasoning(),
-        (record) => callLedger!.record(record),
+        callLedger ? record => callLedger.record(record) : undefined,
+        pilotReviewItinerary,
+        screenedHtml,
+        stageReviewText,
+        fictionalCapture,
       );
 
   const sessionManager = new SessionManager(config.dataDir);
@@ -1044,14 +1161,48 @@ async function main() {
   }
   const agentName = resolved.name;
 
+  const extensions = await loadExtensions(recipe);
+  const formatter = recipeFormatter(recipe, provider, resolveModel(recipe));
   const membrane = new Membrane(adapter, {
-    retry: hostMembraneRetry(recipe.agent.retry),
-    formatter: recipeFormatter(recipe, provider, resolveModel(recipe)),
+    ...extensionRequestHooks(extensions),
+    retry: hostMembraneRetry(pilotReviewItinerary ? { maxRetries: 0 } : recipe.agent.retry),
+    formatter,
     ...membraneCachingOverride(recipe, resolveModel(recipe)),
     // membrane sends this participant's messages as assistant turns for a
     // request that names no assistant participant ('Claude' otherwise), and the
     // API refuses a tool_use block in a user turn.
     assistantParticipant: agentName,
+    // Read only for pricing: answers nothing outside a private provider
+    // attempt (membrane's own pricing and warnings stand), and keeps a
+    // private attempt's served-model string out of the unpriced-model
+    // warning (src/private-provider-attempt.ts).
+    registry: hostMembraneRegistry(),
+  });
+  // Private provider attempts (opt-in native Memory Review) are supported on
+  // this Membrane's LoggingProviderAdapter path over an adapter that proves
+  // a finished response (Codex / OpenAI Responses) and its native-formatter
+  // LoggingAnthropicAdapter path, whose only request hooks are the
+  // extensions' refusal guards; other paths (Bedrock, Anthropic XML,
+  // openrouter, openai-compatible, mock) decline them before anything is
+  // sent (src/private-attempt-view.ts).
+  if (supportsPrivateAttemptView(adapter, formatter)) registerPrivateAttemptView(membrane);
+  // A second route for an extension's own background work (provider-route.ts): the same adapter classes,
+  // credentials and request guards as above. The Membrane above is not touched by it.
+  const providerRoute = (spec: ProviderRouteSpec): ProviderRoute => openProviderRoute(spec, {
+    recipe,
+    provider,
+    model: resolveModel(recipe),
+    adapter,
+    credentials: config,
+    env: process.env,
+    logPath: llmLogPath,
+    guarded: !!pilotReviewItinerary,
+    membraneOptions: () => ({
+      ...extensionRequestHooks(extensions),
+      retry: hostMembraneRetry(recipe.agent.retry),
+      assistantParticipant: agentName,
+      registry: hostMembraneRegistry(),
+    }),
   });
 
   const storePath = sessionManager.getStorePath(activeSession.id);
@@ -1094,8 +1245,14 @@ async function main() {
     adapter.onProviderSuccess = () => credentials.observeSuccess();
   }
 
-  const extensions = await loadExtensions(recipe);
-  const framework = await createFramework(membrane, storePath, recipe, agentName, settingsModule, callLedger, quotaMeter, credentials, !!codexGate, extensions);
+  // A resumed resident may run maintenance before its first ordinary turn.
+  // Check for a completed device login outside the private request scope.
+  if (codexAdapter && !codexGate && recipe.agent.strategy?.type === 'bundle-memory' &&
+    (recipe.extensions?.['bundle-memory']?.config?.nativeReview as { enabled?: unknown } | undefined)?.enabled === true) {
+    await codexAdapter.prepareForReview();
+  }
+  const framework = await createFramework(membrane, storePath, recipe, agentName, settingsModule, callLedger, quotaMeter, credentials, !!codexGate, extensions, pilotReviewItinerary, providerRoute);
+  pilotReviewItinerary?.bind(framework, agentName, pilotPreview?.preview);
 
   const app: AppContext = {
     framework,
@@ -1106,12 +1263,21 @@ async function main() {
     branchState: createBranchState(),
     userMessageCount: 0,
     codexAdapter,
+    readModels: codexAdapter ? () => codexAdapter.readModels()
+      : anthropicCredentials ? () => fetchModels(process.env.ANTHROPIC_BASE_URL || 'https://api.anthropic.com', anthropicCredentials.currentToken(), true)
+      : undefined,
     callLedger,
     quotaMeter,
     credentials,
     subscriptionUnmetered: !!codexGate,
+    ...(pilotReviewItinerary ? { pilotReviewItinerary } : {}),
+    ...(pilotPreview ? { closePilotPreview: pilotPreview.close } : {}),
 
     async switchSession(id: string) {
+      // A guarded Membrane closes over this session's extension instances. Do
+      // not reuse it with the fresh instances a session switch constructs.
+      if (pilotReviewItinerary || extensions.requestGuards?.length) throw new Error('Restart the guarded host to change sessions');
+      fictionalCapture?.invalidate();
       const newStorePath = sessionManager.getStorePath(id);
       await switchSessionSteps(this, {
         stopOld: async () => {
@@ -1160,7 +1326,7 @@ async function main() {
     extensions,
     places: () => placesForTrial ?? (installHere === null ? null : trialPlaces(installHere.root)),
   });
-  setupSynesthete(app);
+  if (!pilotReviewItinerary) setupSynesthete(app);
   setupMcplStderrLog(app, storePath);
   hostUpdate.configure({
     here: installHere,
@@ -1173,7 +1339,7 @@ async function main() {
       },
     },
   });
-  if (!(noTui && !process.stdin.isTTY)) hostUpdate.startChecks();
+  if (!pilotReviewItinerary && !(noTui && !process.stdin.isTTY)) hostUpdate.startChecks();
   getWebUiModule(framework)?.setApp(app);
   for (const [kind, message, data] of queuedAlerts.splice(0)) {
     (framework as unknown as { notifyOpsAlert?: (k: string, a: string, m: string, d?: Record<string, unknown>) => void })

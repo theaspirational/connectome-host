@@ -1,0 +1,459 @@
+import { createHash, randomUUID } from 'node:crypto';
+import { McplServerConnection, McplUnreapedLaunchError, type McplServerConfig } from '@animalabs/agent-framework';
+import { noteId } from './notes-scope.js';
+import type { ReviewProvenanceEntry, SharedNote } from './types.js';
+import { compactReviewEvidenceRef, reviewProvenanceView, type ReviewEvidenceScope } from './review-provenance.js';
+import { reviewWriteNote, reviewWriteWire, type ReviewWriteOrigin } from './write-origin.js';
+
+export type CallTool = (tool: 'okfy_query' | 'okfy_show' | 'okfy_write', input: Record<string, unknown>) => Promise<string>;
+
+export const writableMemoryId = /^(?:core|notes)(?:\/[a-z0-9][a-z0-9_-]*)+$/;
+
+const MAX_QUERY_TEXT_CHARS = 500;
+const MAX_HIT_TITLE_CHARS = 200;
+const MAX_HIT_DESCRIPTION_CHARS = 500;
+const MAX_OMITTED_IDS = 20;
+/**
+ * What a Review read fetches from OKFy (characters), above the Review's own
+ * show cap: enough for the Host to verify the whole file against its sha256
+ * and show the Review its body without spending the cap on a legacy
+ * Host-generated provenance ref. Only the Review's view leaves the Host,
+ * and it is bounded by `maxChars`; a longer file stays truncated.
+ */
+export const REVIEW_SHOW_FETCH_MAX_CHARS = 262_144;
+
+export interface ReviewQueryHit {
+  id: string;
+  type: string | null;
+  title: string;
+  description: string;
+  score: number | null;
+  view?: 'full' | 'truncated';
+  stale?: boolean;
+  staleReason?: string;
+}
+
+export interface ReviewQueryResult {
+  query: string;
+  /** Review search is notes-only: `core/` is never a search hit (the active core is already in context). */
+  scope?: 'notes';
+  results: ReviewQueryHit[];
+  omitted: string[];
+  incomplete?: boolean;
+  incompleteReason?: string;
+  /**
+   * The search reached its hit cap (or listed more lower-ranked IDs than it
+   * returns): further matching notes may exist beyond the hits shown. A
+   * statement of what the search did not cover, shown to the Review with the
+   * result. It does not refuse a create: in a bundle larger than the cap every
+   * search is capped, and a duplicate ranked below the shown hits is a known,
+   * accepted risk of judging by the top hits, not a confirmed absence.
+   */
+  capped?: boolean;
+  cappedNote?: string;
+  emptyReason?: string;
+}
+
+export interface ReviewShowResult {
+  id: string;
+  exists: boolean;
+  /** The Review's view of the file (reviewProvenanceView), at most the show cap plus a truncation marker. */
+  content?: string;
+  /** The FILE's sha256 (every byte, frontmatter and stored evidence included): the write base. */
+  sha256?: string;
+  /** The view was cut at the show cap (or the file exceeded the fetch): never a full read. */
+  truncated: boolean;
+  /** Set when a legacy Host-generated provenance ref was shown in compact form: its stored length. */
+  provenanceCompacted?: { storedRefChars: number };
+}
+
+export function digest(text: string): string {
+  return createHash('sha256').update(text).digest('hex');
+}
+
+function clampString(value: unknown, maxChars: number): string {
+  if (typeof value !== 'string') return '';
+  return value.length <= maxChars ? value : `${value.slice(0, maxChars)}…`;
+}
+
+/** A successful MCP call can carry an OKFy refusal as its JSON text. */
+async function call(callTool: CallTool, tool: 'okfy_query' | 'okfy_show' | 'okfy_write', input: Record<string, unknown>) {
+  const value = JSON.parse(await callTool(tool, input));
+  if (!value || typeof value !== 'object' || Array.isArray(value) || value.error) {
+    throw new Error(value?.message ?? value?.error ?? 'missing OKFy result');
+  }
+  return value;
+}
+
+async function readSharedNote(callTool: CallTool, note: SharedNote): Promise<string> {
+  if (!noteId.test(note.id)) throw new Error('Review needs a canonical notes/ ID');
+  const result = await call(callTool, 'okfy_show', { concept_id: note.id });
+  if (result.id !== note.id || result.truncated || typeof result.content !== 'string' ||
+      result.sha256 !== note.sha256 || digest(result.content) !== note.sha256)
+    throw new Error('Review note is missing, changed or truncated');
+  return result.content;
+}
+
+/** Exported for offline parsing tests with a synthetic `callTool`; production reaches it only via openReviewMemory. */
+export async function queryMemory(
+  callTool: CallTool,
+  text: string,
+  options?: { n?: number; maxTokens?: number },
+): Promise<ReviewQueryResult> {
+  const trimmed = typeof text === 'string' ? text.trim() : '';
+  if (!trimmed || trimmed.length > MAX_QUERY_TEXT_CHARS) {
+    throw new Error(`Review okfy_query requires non-empty text (max ${MAX_QUERY_TEXT_CHARS} chars)`);
+  }
+  const n = options?.n ?? 5;
+  if (!Number.isSafeInteger(n) || n < 1 || n > 20) {
+    throw new Error('Review okfy_query n must be an integer between 1 and 20');
+  }
+  const maxTokens = options?.maxTokens ?? 2000;
+  if (!Number.isSafeInteger(maxTokens) || maxTokens < 200 || maxTokens > 4000) {
+    throw new Error('Review okfy_query maxTokens must be an integer between 200 and 4000');
+  }
+  // Request slightly more than n so out-of-scope concepts (core/, dna/, protocols/) do not crowd out note hits.
+  const rawLimit = Math.min(20, n + 5);
+  const value = await call(callTool, 'okfy_query', {
+    text: trimmed,
+    n: rawLimit,
+    max_tokens: maxTokens,
+    expand: true,
+    include_stale: true,
+    passages: false,
+  });
+  if (!Array.isArray(value.results)) {
+    throw new Error('Review okfy_query returned malformed results');
+  }
+  if (value.omitted !== undefined && !Array.isArray(value.omitted)) {
+    throw new Error('Review okfy_query returned malformed omitted list');
+  }
+  let incompleteReason: string | undefined;
+  const markIncomplete = (reason: string) => {
+    if (!incompleteReason) incompleteReason = reason;
+  };
+  const writableHits: ReviewQueryHit[] = [];
+  for (const item of value.results as Array<Record<string, unknown>>) {
+    if (!item || typeof item !== 'object' || typeof item.id !== 'string') {
+      markIncomplete('malformed query hit entry');
+      continue;
+    }
+    // Notes-only search scope. A core/ concept is never a search hit: the
+    // active core is already injected, and a core target is read by its
+    // exact ID (`show`), which is a read, not a search. The pinned OKFy
+    // query has no path filter, so its core/ rows are dropped here, with
+    // their text, before anything reaches the Review.
+    if (!noteId.test(item.id)) {
+      if (item.id.startsWith('notes/')) {
+        markIncomplete(`non-canonical writable hit "${item.id}"`);
+      }
+      continue;
+    }
+    const hit: ReviewQueryHit = {
+      id: item.id,
+      type: typeof item.type === 'string' ? clampString(item.type, 64) : null,
+      title: clampString(item.title, MAX_HIT_TITLE_CHARS),
+      description: clampString(item.description, MAX_HIT_DESCRIPTION_CHARS),
+      score: typeof item.score === 'number' && Number.isFinite(item.score) ? item.score : null,
+      ...(item.view === 'full' || item.view === 'truncated' ? { view: item.view } : {}),
+      ...(item.stale === true
+        ? { stale: true, ...(typeof item.stale_reason === 'string' ? { staleReason: clampString(item.stale_reason, 200) } : {}) }
+        : {}),
+    };
+    writableHits.push(hit);
+  }
+  const results = writableHits.slice(0, n);
+  const omittedSet = new Set<string>();
+  for (const extra of writableHits.slice(n)) {
+    omittedSet.add(extra.id);
+  }
+  if (Array.isArray(value.omitted)) {
+    for (const id of value.omitted) {
+      if (typeof id !== 'string') {
+        markIncomplete('malformed omitted hit entry');
+        continue;
+      }
+      if (!noteId.test(id)) {
+        if (id.startsWith('notes/')) {
+          markIncomplete(`non-canonical omitted hit "${id}"`);
+        }
+        continue;
+      }
+      omittedSet.add(id);
+    }
+  }
+  // Reaching the hit cap (or more omitted IDs than are listed) is the normal
+  // case in any bundle larger than the cap, not a fault: the search is a
+  // relevance ranking, and the Review judges duplicates against the top hits
+  // it is shown. It is reported as `capped` (visible, never "complete"), and
+  // only a malformed or non-canonical entry leaves the result incomplete.
+  const cappedNote =
+    value.results.length + (Array.isArray(value.omitted) ? value.omitted.length : 0) >= rawLimit
+      ? `search reached its hit cap (${rawLimit}); more matching notes may exist beyond the hits listed, so this result does not show that no duplicate exists`
+      : omittedSet.size > MAX_OMITTED_IDS
+        ? `more than ${MAX_OMITTED_IDS} lower-ranked matches; not all are listed, so this result does not show that no duplicate exists`
+        : undefined;
+  const omitted = [...omittedSet].slice(0, MAX_OMITTED_IDS);
+  const emptyReason =
+    results.length === 0
+      ? (typeof value.empty_reason === 'string' && value.empty_reason.trim()
+          ? value.empty_reason.trim()
+          : 'no-writable-match')
+      : undefined;
+  return {
+    query: trimmed,
+    scope: 'notes',
+    results,
+    omitted,
+    ...(incompleteReason ? { incomplete: true, incompleteReason } : {}),
+    ...(cappedNote ? { capped: true, cappedNote } : {}),
+    ...(emptyReason ? { emptyReason } : {}),
+  };
+}
+
+/**
+ * The notes-only search scope, enforced again where the Review consumes a
+ * query result (whatever client produced it): every core/ hit and omitted ID
+ * is removed, so none is shown to the Review or counted as a search hit.
+ */
+export function scopeReviewQueryToNotes(result: ReviewQueryResult): ReviewQueryResult {
+  const isCore = (id: unknown) => typeof id === 'string' && (id === 'core' || id.startsWith('core/'));
+  return {
+    ...result,
+    scope: 'notes',
+    results: result.results.filter(hit => !isCore(hit?.id)),
+    omitted: (result.omitted ?? []).filter(id => !isCore(id)),
+  };
+}
+
+async function showMemory(
+  callTool: CallTool,
+  conceptId: string,
+  options?: { maxChars?: number },
+): Promise<ReviewShowResult> {
+  if (typeof conceptId !== 'string' || !writableMemoryId.test(conceptId)) {
+    throw new Error('Review okfy_show requires a canonical writable core/ or notes/ concept ID');
+  }
+  const maxChars = options?.maxChars ?? 8000;
+  if (!Number.isSafeInteger(maxChars) || maxChars < 500 || maxChars > 32000) {
+    throw new Error('Review okfy_show maxChars must be an integer between 500 and 32000');
+  }
+  const value = JSON.parse(await callTool('okfy_show', {
+    concept_id: conceptId, max_chars: Math.max(maxChars, REVIEW_SHOW_FETCH_MAX_CHARS),
+  }));
+  if (!value || typeof value !== 'object' || Array.isArray(value)) {
+    throw new Error('missing OKFy show result');
+  }
+  if (typeof value.error === 'string' && value.error.length > 0) {
+    // Pinned OKFy reports missing concept IDs as E_MCP_REFUSAL: concept not found: <id>.
+    if (
+      value.error === 'E_MCP_REFUSAL' &&
+      typeof value.message === 'string' &&
+      value.message.includes(`concept not found: ${conceptId}`)
+    ) {
+      return { id: conceptId, exists: false, truncated: false };
+    }
+    throw new Error(typeof value.message === 'string' && value.message ? value.message : value.error);
+  }
+  if (
+    value.id !== conceptId ||
+    typeof value.content !== 'string' ||
+    typeof value.sha256 !== 'string' ||
+    !/^[0-9a-f]{64}$/.test(value.sha256)
+  ) {
+    throw new Error(`Review okfy_show returned invalid payload for ${conceptId}`);
+  }
+  const fetchTruncated = value.truncated === true;
+  if (!fetchTruncated && digest(value.content) !== value.sha256) {
+    throw new Error(`Review note digest mismatch for ${conceptId}`);
+  }
+  // Only a whole file verified against its sha256 is given a compact view;
+  // a file past the fetch is shown as cut, exactly as before.
+  const view = fetchTruncated ? { text: value.content as string, compacted: null } : reviewProvenanceView(value.content);
+  const truncated = fetchTruncated || view.text.length > maxChars;
+  return {
+    id: conceptId,
+    exists: true,
+    content: truncated ? `${view.text.slice(0, maxChars)}…[truncated at ${maxChars} chars]` : view.text,
+    sha256: value.sha256,
+    truncated,
+    ...(view.compacted ? { provenanceCompacted: { storedRefChars: view.compacted.storedRefChars } } : {}),
+  };
+}
+
+/** The operation ID form the pinned OKFy accepts (`evolution.Operation`). */
+export const OPERATION_ID_RE = /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/;
+
+/** The form of an OKFy refusal code (`E_UNKNOWN_TYPE`); anything else is not taken as a code. */
+export const OKFY_REFUSAL_CODE_RE = /^E_[A-Z0-9]+(?:_[A-Z0-9]+){0,7}$/;
+
+export class OkfyWriteRefusedError extends Error {
+  readonly operationId: string;
+  /**
+   * OKFy's own refusal code (`error`), only when it has the code form and
+   * the refusal was explicit (`effect: "refused"`). Absent otherwise.
+   */
+  readonly okfyCode?: string;
+  /** OKFy's refusal text (store text, may echo the request): local evidence only, never logged or noticed as is. */
+  readonly okfyMessage?: string;
+  constructor(operationId: string, detail: string, refusal?: { code?: unknown; message?: unknown }) {
+    super(`Memory write not confirmed (${operationId}): ${detail}`);
+    this.name = 'OkfyWriteRefusedError';
+    this.operationId = operationId;
+    if (typeof refusal?.code === 'string' && refusal.code.length <= 64 && OKFY_REFUSAL_CODE_RE.test(refusal.code)) {
+      this.okfyCode = refusal.code;
+    }
+    if (typeof refusal?.message === 'string' && refusal.message) this.okfyMessage = refusal.message.slice(0, 2000);
+  }
+}
+
+export class OkfyWriteAmbiguousError extends Error {
+  readonly operationId: string;
+  constructor(operationId: string, err: unknown) {
+    super(`Memory write not confirmed (${operationId}): ${err}`);
+    this.name = 'OkfyWriteAmbiguousError';
+    this.operationId = operationId;
+  }
+}
+
+/**
+ * The `okfy_write` request of one Review write, from its recorded parts alone: the same operation, body,
+ * base, provenance and origin always give the same request. OKFy binds an operation ID to its whole request
+ * (the note included) and answers the same ID with another request as a conflict, so nothing here may
+ * depend on anything but the record. `origin` (write-origin.ts) becomes the `note`, one fixed line for
+ * OKFy's log; without a record the key is absent and the request is the one it always was.
+ * `structured` is recorded with the plan too (ReviewWriteJournal.originStructured): the same record is also
+ * sent as OKFy's field `write_origin`, from which OKFy forms the commit subject. An OKFy that does not list the
+ * field is never sent it: it would drop the key unread and bind the operation to a request without it.
+ */
+export function okfyWriteInput(operation: string, id: string, content: string, base: string,
+                               provenance: ReviewProvenanceEntry[], scope?: ReviewEvidenceScope,
+                               origin?: ReviewWriteOrigin, structured = false): Record<string, unknown> {
+  const note = reviewWriteNote(origin);
+  const wire = structured ? reviewWriteWire(origin) : undefined;
+  return {
+    actor: 'memory-review/1', operation_id: operation, concept_id: id, expect_sha256: base,
+    // Bounded for any span (review-provenance.ts); the stored ref replaces the concept's previous one.
+    content, evidence: { kind: 'external-source', ref: compactReviewEvidenceRef(provenance, scope) },
+    ...(note !== undefined ? { note } : {}),
+    ...(wire !== undefined ? { write_origin: wire } : {}),
+  };
+}
+
+/**
+ * True when a `tools/list` inventory shows that `okfy_write` takes the field `write_origin`: the tool's own input
+ * schema lists it. Anything else (no such tool, no schema, an inventory that is not a list) is false.
+ */
+export function okfyWriteTakesOrigin(tools: unknown): boolean {
+  if (!Array.isArray(tools)) return false;
+  const tool = tools.find(t => t !== null && typeof t === 'object' && (t as { name?: unknown }).name === 'okfy_write');
+  const schema = (tool as { inputSchema?: unknown } | undefined)?.inputSchema;
+  const properties = schema !== null && typeof schema === 'object' ? (schema as { properties?: unknown }).properties : undefined;
+  return properties !== null && typeof properties === 'object' && !Array.isArray(properties) && Object.hasOwn(properties, 'write_origin');
+}
+
+async function writeMemory(callTool: CallTool, id: string, content: string, base: string,
+                                  provenance: ReviewProvenanceEntry[], operationId?: string, scope?: ReviewEvidenceScope,
+                                  origin?: ReviewWriteOrigin, structured = false) {
+  if (!writableMemoryId.test(id) || !content.trim()) throw new Error('Review needs a writable memory ID and nonempty body');
+  if (operationId !== undefined && !OPERATION_ID_RE.test(operationId)) {
+    throw new Error('Review write operation ID must be a lowercase hyphenated UUID');
+  }
+  // A caller that recorded the operation durably before this dispatch supplies
+  // its ID; the request then carries exactly the recorded identity.
+  const operation = operationId ?? randomUUID();
+  try {
+    const value = JSON.parse(await callTool('okfy_write', okfyWriteInput(operation, id, content, base, provenance, scope, origin, structured)));
+    if (value && typeof value === 'object' && !Array.isArray(value) &&
+        typeof value.error === 'string' && value.error.length > 0 &&
+        value.error !== 'E_MEMORY_UNCERTAIN' &&
+        value.persisted !== true &&
+        (value.effect === undefined || value.effect === 'refused')) {
+      throw new OkfyWriteRefusedError(
+        operation,
+        typeof value.message === 'string' && value.message ? value.message : value.error,
+        // Only an explicit refusal names its code: a refusal without `effect` stays uncoded.
+        value.effect === 'refused' ? { code: value.error, message: value.message } : undefined,
+      );
+    }
+    if (!value || typeof value !== 'object' || Array.isArray(value) || value.error) {
+      throw new Error(
+        typeof value?.message === 'string' && value.message
+          ? value.message
+          : typeof value?.error === 'string' && value.error
+            ? value.error
+            : 'missing OKFy result',
+      );
+    }
+    const version = value.versions?.[id];
+    if (value.channel !== 'direct' || value.effect !== 'committed' || value.persisted !== true ||
+        value.operation_id !== operation || value.bases?.[id] !== base ||
+        typeof value.commit !== 'string' || !/^[0-9a-f]{40,64}$/.test(value.commit) ||
+        typeof version !== 'string' || !/^[0-9a-f]{64}$/.test(version))
+      throw new Error('no confirmed OKFy direct receipt');
+    return { commit: value.commit, sha256: version };
+  } catch (err) {
+    if (err instanceof OkfyWriteRefusedError) throw err;
+    throw new OkfyWriteAmbiguousError(operation, err);
+  }
+}
+
+export interface ReviewMemory {
+  readNote(note: SharedNote): Promise<string>;
+  query?(text: string, options?: { n?: number; maxTokens?: number }): Promise<ReviewQueryResult>;
+  show?(conceptId: string, options?: { maxChars?: number }): Promise<ReviewShowResult>;
+  /**
+   * `operationId`: the caller's durably recorded OKFy operation ID for this
+   * request (a lowercase UUID). Absent: the client generates one.
+   * `scope`: Host-trusted provenance scope (the reviewed Chronicle branch) for the bounded ref.
+   * `origin`: why the Review that makes this write started (write-origin.ts), as recorded with the operation.
+   * `structured`: also send the record as OKFy's field `write_origin`, as recorded with the plan.
+   */
+  write(
+    id: string, content: string, base: string, evidence: ReviewProvenanceEntry[], operationId?: string,
+    scope?: ReviewEvidenceScope, origin?: ReviewWriteOrigin, structured?: boolean,
+  ): Promise<{ commit: string; sha256: string }>;
+  /**
+   * Whether this client's OKFy takes the structured `write_origin` of a write. Asked once per plan, before its
+   * journal is saved. Absent, false or failing: the write carries the `note` alone, as before.
+   */
+  takesOrigin?(): Promise<boolean>;
+  /**
+   * Close the client. Must resolve only once its OKFy process is confirmed
+   * exited, and reject otherwise: reconciliation takes a resolved close as
+   * proof that no writer of this client can still commit.
+   */
+  close(): Promise<void>;
+}
+
+/** This client is owned by the review module, never registered in AF's
+ * connector registry. It is not reachable by tool name (or a caller claim).
+ * The closure only lends the bounded operations of the review runner. */
+export async function openReviewMemory(config: McplServerConfig): Promise<ReviewMemory> {
+  let connection: McplServerConnection;
+  try {
+    connection = await McplServerConnection.connect(config, { version: '0.5.0' });
+  } catch (error) {
+    if (error instanceof McplUnreapedLaunchError) await error.connection.close();
+    throw error;
+  }
+  const callTool: CallTool = async (tool, input) => {
+    const result = await connection.sendToolsCall(tool, input);
+    if (result.isError || result.content[0]?.type !== 'text' || typeof result.content[0].text !== 'string') {
+      throw new Error('Review OKFy MCP call failed');
+    }
+    return result.content[0].text;
+  };
+  let takesOrigin: Promise<boolean> | undefined;
+  return {
+    readNote: note => readSharedNote(callTool, note),
+    query: (text, options) => queryMemory(callTool, text, options),
+    show: (conceptId, options) => showMemory(callTool, conceptId, options),
+    write: (id, content, base, evidence, operationId, scope, origin, structured) =>
+      writeMemory(callTool, id, content, base, evidence, operationId, scope, origin, structured),
+    // One `tools/list` per client, at the first plan that has an origin. A list that fails is not an answer
+    // "yes": the write goes with the note alone, and the Review is not failed for a label.
+    takesOrigin: () => takesOrigin ??= connection.sendToolsList().then(list => okfyWriteTakesOrigin(list.tools), () => false),
+    close: () => connection.close(),
+  };
+}

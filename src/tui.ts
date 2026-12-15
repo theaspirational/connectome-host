@@ -332,8 +332,22 @@ const THINKING_PREFIX = '💭 ';
 
 type StreamBlockType = 'text' | 'thinking' | 'tool_call' | 'tool_result';
 
-export async function runTui(app: AppContext): Promise<void> {
-  const membrane = app.membrane;
+/** The same renderer, key handling, stream and status views serve both runtimes.
+ * An attached renderer has no framework, credentials, store or inference client. */
+export interface AttachedTerminal {
+  ready: {
+    pid: number; recipe: string; agent: string; session?: string; budget?: number; busy: boolean;
+    history: import('./terminal-history.js').TerminalLine[];
+  };
+  send(command: import('./modules/fleet-types.js').IncomingCommand): void;
+  listen(event: (value: Record<string, unknown>) => void, close: () => void): void;
+  detach(): void;
+}
+
+export async function runTui(context: AppContext | AttachedTerminal): Promise<void> {
+  const app = 'framework' in context ? context : undefined;
+  const terminal = 'ready' in context ? context : undefined;
+  const membrane = app?.membrane;
 
   const logDir = process.env.DATA_DIR || './data';
   mkdirSync(logDir, { recursive: true });
@@ -351,8 +365,8 @@ export async function runTui(app: AppContext): Promise<void> {
 
   let stopping = false;
 
-  const recipeName = app.recipe?.name ?? 'connectome-host';
-  const rootAgentName = app.recipe?.agent?.name ?? 'agent';
+  const recipeName = terminal?.ready.recipe ?? app?.recipe?.name ?? 'connectome-host';
+  const rootAgentName = terminal?.ready.agent ?? app?.recipe?.agent?.name ?? 'agent';
   process.stdout.write(`\x1b]0;${recipeName}\x07`);
 
   const state: TuiState = {
@@ -403,7 +417,7 @@ export async function runTui(app: AppContext): Promise<void> {
   let backgrounded = false;
   let backgroundBuffer = '';
   let rootTurnShowing = false;
-  const interrupts = new TurnInterrupts((agentName, reason) => app.framework.abortInference(agentName, reason));
+  const interrupts = new TurnInterrupts((agentName, reason) => app?.framework.abortInference(agentName, reason) ?? false);
   let currentStreamBuffer = '';
   let verboseChat = false;
 
@@ -415,7 +429,7 @@ export async function runTui(app: AppContext): Promise<void> {
   const subagentPhase = new Map<string, SubagentPhase>();
   const subagentFailureShown = new Set<string>();
   let turnFailures = createTurnFailures();
-  const failedTurnHint = failureHint(app.recipe, process.env, app.credentials);
+  const failedTurnHint = app ? failureHint(app.recipe, process.env, app.credentials) : () => undefined;
   const failureLines = createFailureLines();
   const PHASE_COLOR: Record<SubagentPhase, string> = {
     sending: YELLOW,
@@ -554,7 +568,7 @@ export async function runTui(app: AppContext): Promise<void> {
   }
 
   async function generateSummary(agentName: string) {
-    if (summaryPending.has(agentName)) return;
+    if (!membrane || summaryPending.has(agentName)) return;
     if (Date.now() < (summaryBackoffUntil.get(agentName) ?? 0)) return;
     const transcript = agentTranscripts.get(agentName);
     if (!transcript || transcript.length < 50) return;
@@ -628,6 +642,7 @@ export async function runTui(app: AppContext): Promise<void> {
   }
 
   function getAgentBudget(name: string): number | undefined {
+    if (!app) return name === rootAgentName ? terminal?.ready.budget : undefined;
     try {
       const live = (app.framework as unknown as {
         getAgentRuntimeSettings?: (n: string) => { contextBudgetTokens?: number } | undefined;
@@ -658,7 +673,7 @@ export async function runTui(app: AppContext): Promise<void> {
 
   function getRootCM(): { getRenderStats?: () => unknown; getStrategy?: () => { getStats?: () => unknown } } | null {
     try {
-      const ag = app.framework.getAgent(rootAgentName);
+      const ag = app?.framework.getAgent(rootAgentName);
       if (!ag) return null;
       return ag.getContextManager() as any;
     } catch {
@@ -746,7 +761,7 @@ export async function runTui(app: AppContext): Promise<void> {
   const HISTORY_REPLAY_MAX = 50;
 
   function loadSessionHistory() {
-    const agent = app.framework.getAgent(rootAgentName);
+    const agent = app?.framework.getAgent(rootAgentName);
     if (!agent) return;
     const cm = agent.getContextManager();
     const all = cm.getAllMessages();
@@ -823,7 +838,7 @@ export async function runTui(app: AppContext): Promise<void> {
       }
     }
 
-    const ws = app.framework.getModule('workspace');
+    const ws = app?.framework.getModule('workspace');
     if (ws && 'materializeMount' in ws) {
       (ws as any).materializeMount('_config').catch(() => {});
     }
@@ -1069,7 +1084,7 @@ export async function runTui(app: AppContext): Promise<void> {
     let compStr = '';
     if (node.kind === 'researcher') {
       try {
-        const agent = app.framework.getAgent(rootAgentName);
+        const agent = app?.framework.getAgent(rootAgentName);
         const cm = agent?.getContextManager();
         const strategy = (cm as any)?.strategy as AutobiographicalStrategy | undefined;
         if (strategy?.getStats) {
@@ -1829,7 +1844,7 @@ export async function runTui(app: AppContext): Promise<void> {
         const source = event.source as string;
 
         if (branchEvent === 'switched') {
-          resetBranchState(app.branchState);
+          if (app) resetBranchState(app.branchState);
           refreshFromStore();
           addEvent(`Branch switched: ${previous ?? '?'} → ${branch} (via ${source})`, CYAN);
         } else if (branchEvent === 'created') {
@@ -1854,8 +1869,8 @@ export async function runTui(app: AppContext): Promise<void> {
 
   const rootTraces = traceFollower(onTrace as (e: unknown) => void);
 
-  let subMod = app.framework.getAllModules().find(m => m.name === 'subagent') as SubagentModule | undefined;
-  let fleetMod = app.framework.getAllModules().find(m => m.name === 'fleet') as FleetModule | undefined;
+  let subMod = app?.framework.getAllModules().find(m => m.name === 'subagent') as SubagentModule | undefined;
+  let fleetMod = app?.framework.getAllModules().find(m => m.name === 'fleet') as FleetModule | undefined;
 
   let treeAggregator: FleetTreeAggregator | null = null;
   function initTreeAggregator(): void {
@@ -2047,7 +2062,7 @@ export async function runTui(app: AppContext): Promise<void> {
 
   let releaseQuotaWatch: (() => void) | undefined;
   let unsubQuota: (() => void) | undefined;
-  if (app.quotaMeter) {
+  if (app?.quotaMeter) {
     const meter = app.quotaMeter;
     state.tokens.quota = formatQuotaReadout(meter.getSnapshot());
     unsubQuota = meter.onChange((snapshot) => {
@@ -2055,10 +2070,10 @@ export async function runTui(app: AppContext): Promise<void> {
       updateStatus();
     });
     releaseQuotaWatch = meter.watch();
-  } else if (app.subscriptionUnmetered) {
+  } else if (app?.subscriptionUnmetered) {
     state.tokens.quota = '';
   }
-  if (app.credentials) {
+  if (app?.credentials) {
     const state = app.credentials.snapshot();
     if (state.kind !== 'ok') handleOpsAlert(state.kind, rootAgentName, state.message + credentialActionHint(state));
   }
@@ -2154,6 +2169,10 @@ export async function runTui(app: AppContext): Promise<void> {
 
     if (key.name === 'escape' && state.viewMode === 'chat') {
       if (escapeActs(state.status, interrupts.isRunning(rootAgentName))) {
+        if (!app) {
+          terminal?.send({ type: 'tui-interrupt' });
+          return;
+        }
         const reason = 'interrupted from the TUI';
         const cancelled = interruptSubagents(
           app.framework.getAllAgents().map(a => a.name),
@@ -2162,7 +2181,7 @@ export async function runTui(app: AppContext): Promise<void> {
           () => subMod?.cancelAll() ?? 0,
           reason,
         ).stopped;
-        const agent = app.framework.getAgent(rootAgentName);
+        const agent = app?.framework.getAgent(rootAgentName);
         if (agent) {
           const stopped = cancelled > 0 ? `${cancelled} subagent${cancelled > 1 ? 's' : ''} stopped` : '';
           const shown = escapeLine(interrupts.interrupt(rootAgentName, reason), stopped);
@@ -2329,7 +2348,15 @@ export async function runTui(app: AppContext): Promise<void> {
     pastedTexts.length = 0;
 
     if (text.startsWith('/')) {
-      const result = handleCommand(text, app);
+      if (!app && /^\/\s*(?:quit|q|detach|exit)(?:\s|$)/u.test(text)) {
+        cleanup();
+        return;
+      }
+      if (!app && !/^\/clear(?:\s|$)/u.test(text)) {
+        terminal?.send({ type: 'command', command: text });
+        return;
+      }
+      const result: import('./commands.js').CommandResult = app ? handleCommand(text, app) : { lines: [] };
       if (result.quit) {
         if (promptQuitConfirmIfNeeded()) return;
         cleanup();
@@ -2370,7 +2397,7 @@ export async function runTui(app: AppContext): Promise<void> {
         });
       }
 
-      if (result.switchToSessionId) {
+      if (app && result.switchToSessionId) {
         state.status = 'switching';
         updateStatus();
         interrupts.reset();
@@ -2386,8 +2413,8 @@ export async function runTui(app: AppContext): Promise<void> {
         void switchFollowing(follower, async () => {
           await app.switchSession(sessionId);
           if (stopping) return;
-          subMod = app.framework.getAllModules().find(m => m.name === 'subagent') as SubagentModule | undefined;
-          fleetMod = app.framework.getAllModules().find(m => m.name === 'fleet') as FleetModule | undefined;
+          subMod = app?.framework.getAllModules().find(m => m.name === 'subagent') as SubagentModule | undefined;
+          fleetMod = app?.framework.getAllModules().find(m => m.name === 'fleet') as FleetModule | undefined;
           subscribeFleetOps();
           resetObservabilityState();
         }, () => app.framework).then(() => {
@@ -2440,23 +2467,31 @@ export async function runTui(app: AppContext): Promise<void> {
         return;
       }
       addEvent(`You: ${raw}`, GREEN);
-      const agent = app.framework.getAgent(rootAgentName);
+      const agent = app?.framework.getAgent(rootAgentName);
       const agentBusy = agent && (agent.state.status === 'streaming' || agent.state.status === 'inferring' || agent.state.status === 'waiting_for_tools');
       state.status = agentBusy ? 'queued' : 'thinking';
       updateStatus();
-      app.framework.pushEvent({
+      if (terminal) terminal.send({ type: 'text', content: text, terminal: true });
+      else app?.framework.pushEvent({
         type: 'external-message', source: 'tui',
         content: text, metadata: {}, triggerInference: true,
       });
     }
   }
 
-  const session = app.sessionManager.getActiveSession();
+  const session = app?.sessionManager.getActiveSession();
   addLine(`${recipeName}. Type /help for commands.`, GRAY);
   if (session) addLine(`Session: ${session.name}`, DIM_GRAY);
   addLine(`Error log: ${logPath}`, DIM_GRAY);
-  rootTraces.follow(app.framework);
-  loadSessionHistory();
+  if (app) {
+    rootTraces.follow(app.framework);
+    loadSessionHistory();
+  } else if (terminal) {
+    const { pid, history, busy, session } = terminal.ready;
+    addLine(`Attached to Host PID ${pid}${session ? ' · ' + session : ''} · /detach or Ctrl+C to leave`, CYAN);
+    for (const { role, text } of history) addLine(text, role === 'you' ? GREEN : role === 'assistant' ? WHITE : DIM_GRAY);
+    if (busy) onTrace({ type: 'inference:started', agentName: rootAgentName });
+  }
   // Printed at start too, but the alternate screen OpenTUI draws on hides
   // that line.
   if (bunFloorNotice) addLine(bunFloorNotice, YELLOW);
@@ -2469,7 +2504,7 @@ export async function runTui(app: AppContext): Promise<void> {
   function cleanup() {
     if (stopping) return;
     stopping = true;
-    app.stopping = true;
+    if (app) app.stopping = true;
     // OpenTUI's destroy removes its own signal listeners, so a second stop
     // signal during the stop would end the process by default. These join the
     // stop instead, until it settles.
@@ -2508,7 +2543,7 @@ export async function runTui(app: AppContext): Promise<void> {
     // agent-framework's stop() gives a later call the stop under way, or the
     // one that finished, and after a failed stop whose storage is still open it
     // starts the teardown again.
-    Promise.resolve().then(() => app.framework.stop()).then(async () => {
+    Promise.resolve().then(() => app ? app.framework.stop() : terminal?.detach()).then(async () => {
       await settled();
       resolveExit?.();
     }, async (error) => {
@@ -2543,6 +2578,11 @@ export async function runTui(app: AppContext): Promise<void> {
   await new Promise<void>((resolve, reject) => {
     resolveExit = resolve;
     rejectExit = reject;
+    terminal?.listen(event => {
+      if (stopping) return;
+      if (event.type === 'command-output' && typeof event.text === 'string') addLine(event.text, GRAY);
+      else onTrace(event);
+    }, cleanup);
   });
 }
 

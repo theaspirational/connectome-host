@@ -1,0 +1,1 @@
+- Add a default-off, one-shot screened Pilot projection over an operator-inherited Unix socket on normal headless startup; no viewer access through ordinary IPC or file export.
