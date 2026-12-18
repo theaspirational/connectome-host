@@ -4157,7 +4157,9 @@ export async function runMemoryReview(
       // size and the ceiling still bound it.
       rbw: withCompactionLimits(options.native, options.native?.idleReview && !options.native.pilotItinerary
         ? { ...coordinator.config.readBeforeWrite, maxRounds: options.native.idleReview.maxRounds,
-            maxReadCalls: options.native.idleReview.maxReadCalls }
+            maxReadCalls: options.native.idleReview.maxReadCalls,
+            ...(options.native.idleReview.maxShowChars !== undefined
+              ? { maxShowChars: options.native.idleReview.maxShowChars } : {}) }
         : coordinator.config.readBeforeWrite),
       dnaText: dna.text,
       currentCore,

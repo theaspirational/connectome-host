@@ -17,6 +17,8 @@ import { defaultLookupReserveTokens } from './types.js';
 export interface LookupLimits {
   maxRounds: number;
   maxReadCalls: number;
+  /** A pass's own page read, when wider than the ordinary one (v1IdleReview.maxShowChars). */
+  maxShowChars?: number;
 }
 
 /** The per-call bounds the reserve is sized with (the ordinary Read-Before-Write caps). */
@@ -30,6 +32,10 @@ export interface LookupRoomFit extends LookupLimits {
   lookupReserveTokens: number;
   /** The widened limits asked for, when the pass runs with fewer because the room could not hold them. */
   narrowedFrom?: LookupLimits;
+  /** With a wider page read asked for (widenedShowChars): the read the pass runs with. */
+  maxShowChars?: number;
+  /** The wider page read asked for, when the room could hold only the ordinary one. */
+  showCharsNarrowedFrom?: number;
 }
 
 /**
@@ -56,7 +62,35 @@ export function fitLookupLimits(input: {
   ordinary: LookupCallBounds;
   ordinaryReserveTokens: number;
   widened?: LookupLimits;
+  /**
+   * A wider read of one page for this pass (v1IdleReview.maxShowChars). Tried
+   * first, narrowing rounds and read calls as above; when no step holds room
+   * with it, the pass falls back to the ordinary read, marked
+   * `showCharsNarrowedFrom`. Only with it does the result carry `maxShowChars`.
+   */
+  widenedShowChars?: number;
 }): LookupRoomFit | null {
+  const wider = input.widenedShowChars;
+  if (wider !== undefined && wider > input.ordinary.maxShowChars) {
+    const fit = fitAt(input, wider, false);
+    if (fit) return { ...fit, maxShowChars: wider };
+    const fallback = fitAt(input, input.ordinary.maxShowChars, true);
+    return fallback ? { ...fallback, maxShowChars: input.ordinary.maxShowChars, showCharsNarrowedFrom: wider } : null;
+  }
+  return fitAt(input, input.ordinary.maxShowChars, true);
+}
+
+/**
+ * The fit for one page read size. With the ordinary read the ordinary limits
+ * keep the ordinary reserve as configured; with a wider read every step,
+ * the ordinary limits included, adds the derived cost of the wider read, and
+ * no fit at all is null (the caller then tries the ordinary read).
+ */
+function fitAt(
+  input: { roomTokens: number; ordinary: LookupCallBounds; ordinaryReserveTokens: number; widened?: LookupLimits },
+  showChars: number,
+  ordinaryRead: boolean,
+): LookupRoomFit | null {
   const { roomTokens, ordinary, ordinaryReserveTokens } = input;
   if (!(roomTokens >= ordinaryReserveTokens)) return null;
   const base: LookupLimits = { maxRounds: ordinary.maxRounds, maxReadCalls: ordinary.maxReadCalls };
@@ -64,14 +98,14 @@ export function fitLookupLimits(input: {
   const extraRounds = widened ? Math.max(0, widened.maxRounds - base.maxRounds) : 0;
   const extraReads = widened ? Math.max(0, widened.maxReadCalls - base.maxReadCalls) : 0;
   const steps = Math.max(extraRounds, extraReads);
-  if (!widened || steps === 0) return { ...base, lookupReserveTokens: ordinaryReserveTokens };
-
   const baseDerived = defaultLookupReserveTokens(ordinary);
   const reserveFor = (limits: LookupLimits): number =>
-    ordinaryReserveTokens + defaultLookupReserveTokens({ ...ordinary, ...limits }) - baseDerived;
+    ordinaryReserveTokens + defaultLookupReserveTokens({ ...ordinary, maxShowChars: showChars, ...limits }) - baseDerived;
+  if (ordinaryRead && (!widened || steps === 0)) return { ...base, lookupReserveTokens: ordinaryReserveTokens };
+
   const asked: LookupLimits = { maxRounds: base.maxRounds + extraRounds, maxReadCalls: base.maxReadCalls + extraReads };
-  for (let k = steps; k >= 1; k--) {
-    const limits: LookupLimits = {
+  for (let k = steps; k >= (ordinaryRead ? 1 : 0); k--) {
+    const limits: LookupLimits = steps === 0 ? base : {
       maxRounds: base.maxRounds + Math.floor((k * extraRounds) / steps),
       maxReadCalls: base.maxReadCalls + Math.floor((k * extraReads) / steps),
     };
@@ -80,5 +114,5 @@ export function fitLookupLimits(input: {
       return { ...limits, lookupReserveTokens, ...(k < steps ? { narrowedFrom: asked } : {}) };
     }
   }
-  return { ...base, lookupReserveTokens: ordinaryReserveTokens, narrowedFrom: asked };
+  return ordinaryRead ? { ...base, lookupReserveTokens: ordinaryReserveTokens, narrowedFrom: asked } : null;
 }

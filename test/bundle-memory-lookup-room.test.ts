@@ -70,3 +70,38 @@ describe('fitLookupLimits: room for the lookups of a pass with wider limits', ()
       .toEqual({ maxRounds: 9, maxReadCalls: 8, lookupReserveTokens: room, narrowedFrom: widened });
   });
 });
+
+describe('fitLookupLimits: a wider page read (v1IdleReview.maxShowChars)', () => {
+  const WIDE = 32_000;
+  const wideDerived = (maxRounds: number, maxReadCalls: number) =>
+    defaultLookupReserveTokens({ ...ORDINARY, maxShowChars: WIDE, maxRounds, maxReadCalls });
+
+  test('room for it: the pass reads that much, its reserve sized for it', () => {
+    const fit = fitLookupLimits({ roomTokens: 1_000_000, ordinary: ORDINARY, ordinaryReserveTokens: ORDINARY_DERIVED,
+      widened: { maxRounds: 6, maxReadCalls: 8 }, widenedShowChars: WIDE })!;
+    expect(fit).toEqual({ maxRounds: 6, maxReadCalls: 8, maxShowChars: WIDE, lookupReserveTokens: wideDerived(6, 8) });
+  });
+
+  test('room for the wider read with fewer reads: reads and rounds narrow first', () => {
+    const room = wideDerived(6, 8) + 1;
+    const fit = fitLookupLimits({ roomTokens: room, ordinary: ORDINARY, ordinaryReserveTokens: ORDINARY_DERIVED,
+      widened: { maxRounds: 16, maxReadCalls: 64 }, widenedShowChars: WIDE })!;
+    expect(fit.maxShowChars).toBe(WIDE);
+    expect(fit.narrowedFrom).toEqual({ maxRounds: 16, maxReadCalls: 64 });
+    expect(fit.lookupReserveTokens).toBeLessThanOrEqual(room);
+  });
+
+  test('no room for the wider read: the ordinary read, marked', () => {
+    const fit = fitLookupLimits({ roomTokens: ORDINARY_DERIVED, ordinary: ORDINARY, ordinaryReserveTokens: ORDINARY_DERIVED,
+      widenedShowChars: WIDE })!;
+    expect(fit).toEqual({ maxRounds: 6, maxReadCalls: 8, lookupReserveTokens: ORDINARY_DERIVED,
+      maxShowChars: ORDINARY.maxShowChars, showCharsNarrowedFrom: WIDE });
+  });
+
+  test('no room even for the ordinary lookups: null; a read no wider than the ordinary one changes nothing', () => {
+    expect(fitLookupLimits({ roomTokens: ORDINARY_DERIVED - 1, ordinary: ORDINARY, ordinaryReserveTokens: ORDINARY_DERIVED,
+      widenedShowChars: WIDE })).toBeNull();
+    expect(fitLookupLimits({ roomTokens: 50_000, ordinary: ORDINARY, ordinaryReserveTokens: ORDINARY_DERIVED,
+      widenedShowChars: ORDINARY.maxShowChars })).toEqual({ maxRounds: 6, maxReadCalls: 8, lookupReserveTokens: ORDINARY_DERIVED });
+  });
+});

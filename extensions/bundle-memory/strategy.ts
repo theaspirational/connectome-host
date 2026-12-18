@@ -428,6 +428,10 @@ export interface NativeReviewAssessment {
   lookupLimits?: { maxRounds: number; maxReadCalls: number };
   /** An idle start: the wider v1IdleReview limits the room could not hold. */
   lookupLimitsNarrowedFrom?: { maxRounds: number; maxReadCalls: number };
+  /** An idle start with v1IdleReview.maxShowChars: the page read its reserve was sized for. */
+  lookupShowChars?: number;
+  /** An idle start: the wider page read the room could not hold (the pass reads the ordinary amount). */
+  lookupShowCharsNarrowedFrom?: number;
 }
 
 export class DnaUnavailableError extends Error {
@@ -2772,7 +2776,9 @@ export class BundleMemoryStrategy implements ContextStrategy {
       // Their rounds and read calls are the ones the assessment found room for under the ceiling.
       const idle = trigger === 'early' || trigger === 'cache-ttl';
       const configuredIdle = idle ? this.config.nativeReview.v1IdleReview : undefined;
-      const idleReview = configuredIdle && native.lookupLimits ? { ...configuredIdle, ...native.lookupLimits } : configuredIdle;
+      // A wider page read (maxShowChars) only as the room found for it: a start that sized no reserve reads the ordinary amount.
+      const idleBase = configuredIdle ? (({ maxShowChars: _asked, ...rest }) => rest)(configuredIdle) : undefined;
+      const idleReview = idleBase && native.lookupLimits ? { ...idleBase, ...native.lookupLimits } : idleBase;
       const pass: NativeReviewPassOptions = idleReview ? { ...native.pass, idleReview } : native.pass;
       const started = this.executeReviewPass('native', ctx, native.backlogKey, pass, native.source,
         reason ? () => this.announceAutoStart(reason) : undefined, pressureRecovery, trigger);
@@ -3211,6 +3217,7 @@ export class BundleMemoryStrategy implements ContextStrategy {
               ordinary: rbw,
               ordinaryReserveTokens: cfg.lookupReserveTokens,
               ...(cfg.v1IdleReview ? { widened: cfg.v1IdleReview } : {}),
+              ...(cfg.v1IdleReview?.maxShowChars !== undefined ? { widenedShowChars: cfg.v1IdleReview.maxShowChars } : {}),
             });
             if (!fit) {
               // No alert: the context start still reviews this window when it
@@ -3222,8 +3229,13 @@ export class BundleMemoryStrategy implements ContextStrategy {
               lookupReserveTokens: fit.lookupReserveTokens,
               lookupLimits: { maxRounds: fit.maxRounds, maxReadCalls: fit.maxReadCalls },
               ...(fit.narrowedFrom ? { lookupLimitsNarrowedFrom: fit.narrowedFrom } : {}),
+              ...(fit.maxShowChars !== undefined ? { lookupShowChars: fit.maxShowChars } : {}),
+              ...(fit.showCharsNarrowedFrom !== undefined ? { lookupShowCharsNarrowedFrom: fit.showCharsNarrowedFrom } : {}),
             });
-            lookupLimits = { maxRounds: fit.maxRounds, maxReadCalls: fit.maxReadCalls };
+            lookupLimits = {
+              maxRounds: fit.maxRounds, maxReadCalls: fit.maxReadCalls,
+              ...(fit.maxShowChars !== undefined ? { maxShowChars: fit.maxShowChars } : {}),
+            };
           }
         } else {
           if (!forced) trigger = pressureView ? 'pressure' : 'recovery';
