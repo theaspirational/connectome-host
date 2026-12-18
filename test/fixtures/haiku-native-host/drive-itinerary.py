@@ -186,7 +186,7 @@ def check_handoff():
     dna = rows["A/request/system/0/text"]
     review = rows["Review/request/messages/4/content/1/text"]
     if dna.get("excerpt") is not True or review.get("excerpt") is not True or review["value"] != (
-            "[Host Memory Review: private pass] This message comes from the Host, not from a conversation participant."):
+            "[Memory Review: private pass] This message is from the host, not from anyone in the conversation."):
         raise RuntimeError("unqualified excerpt")
     if any(x in wire for x in (b"NOT-A-REAL-KEY", b"synthetic-unknown-", b"private-only-fixture-canary",
                                b"Variable fixture summary", b"c3ludGhldGljLXNpZ25lZC", b"sse-synthetic",
@@ -203,7 +203,7 @@ failure_hits = {
 }.get(variant)
 speech = []
 private_markers = (
-    "private-only-fixture-canary-229end", "[Host Memory Review: private pass]",
+    "private-only-fixture-canary-229end", "[Memory Review: private pass]",
     "No durable fixture update.", "Variable fixture summary.",
 )
 

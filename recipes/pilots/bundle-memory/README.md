@@ -264,7 +264,7 @@ preview does not request either one.
      "user": ["Please file the fictional moon map under Cedar."],
      "assistant": ["The fictional moon map is filed under Cedar."],
      "ordinaryOutput": ["The fictional moon map is filed under Cedar."],
-     "reviewUser": ["[Host Memory Review: private pass] This message comes from the Host, not from a conversation participant."],
+     "reviewUser": ["[Memory Review: private pass] This message is from the host, not from anyone in the conversation."],
      "reviewOutput": ["The fictional moon map", "\"no_change\""],
      "schemaName": ["type", "to", "topic", "content"]
    }

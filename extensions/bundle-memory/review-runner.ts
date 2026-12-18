@@ -2686,7 +2686,8 @@ export function readBeforeWriteProtocolLines(
       step2: p.text(nativeCore ? 'protocolStep2Core' : 'protocolStep2'),
       updateLimit: maxPlanUpdates === 1 ? p.text('protocolUpdateLimitOne') : p.text('protocolUpdateLimit', { maxUpdates: maxPlanUpdates }),
       fieldLimits: readBeforeWriteFieldLimitsLine(p),
-      loopBudget: `maxRounds=${rbw.maxRounds}, ${Number.isFinite(rbw.maxReadCalls) ? `maxReadCalls=${rbw.maxReadCalls}, ` : ''}maxQueryHits=${rbw.maxQueryHits}, maxShowChars=${rbw.maxShowChars}`,
+      loopBudget: `${rbw.maxRounds} rounds, ${Number.isFinite(rbw.maxReadCalls) ? `${rbw.maxReadCalls} reads, ` : ''}` +
+        `${rbw.maxQueryHits} hits per search, ${rbw.maxShowChars} characters per page`,
     }),
     ...(reviewInstructions !== undefined ? [`${p.text('guidanceHeader')}\n${reviewInstructions}`] : []),
     ...(idleInstructions !== undefined ? [`${p.text('idleGuidanceHeader')}\n${idleInstructions}`] : []),
@@ -2710,16 +2711,29 @@ export const LATE_PRIVACY_LINE = DEFAULT_REVIEW_PROMPTS.text('gap.privacy');
 export const LATE_REVIEW_LINES: readonly string[] = lateReviewLines(false);
 
 export function lateReviewLines(withCore: boolean, p: ReviewPrompts = DEFAULT_REVIEW_PROMPTS): readonly string[] {
+  if (!withCore) {
+    // In the order of the Gap Review text: what it is, what memory holds, notes, evidence, core, the record, the
+    // shortened source, IDs and privacy.
+    return [
+      p.text('gap.intro'),
+      p.text('gap.history'),
+      p.text('gap.appendOnly'),
+      p.text('gap.evidence', { maxRows: MAX_RBW_EVIDENCE_ROWS }),
+      p.text('gap.planScope', { maxUpdates: MAX_NATIVE_PLAN_UPDATES }),
+      p.text('gap.handoff'),
+      p.text('gap.source', { maxRefs: MAX_RBW_SOURCE_REFS }),
+      p.text('gap.ids', { idRule: p.text('gap.idRule') }),
+      p.text('gap.privacy'),
+    ];
+  }
   return [
     p.text('gap.intro'),
-    ...(withCore ? [...p.paragraphs('lateCore.guidance'), ...nativePlanScopeLines(MAX_NATIVE_PLAN_UPDATES, p)]
-      : [p.text('gap.ids', { idRule: p.text('gap.idRule') })]),
-    withCore ? p.text('gap.coreDecision') : p.text('gap.history'),
+    ...p.paragraphs('lateCore.guidance'), ...nativePlanScopeLines(MAX_NATIVE_PLAN_UPDATES, p),
+    p.text('gap.coreDecision'),
     p.text('gap.appendOnly'),
     p.text('gap.source', { maxRefs: MAX_RBW_SOURCE_REFS }),
     p.text('gap.evidence', { maxRows: MAX_RBW_EVIDENCE_ROWS }),
-    ...(withCore ? [] : [p.text('gap.planScope', { maxUpdates: MAX_NATIVE_PLAN_UPDATES })]),
-    withCore ? p.text('gap.handoffCore') : p.text('gap.handoff'),
+    p.text('gap.handoffCore'),
     p.text('gap.privacy'),
   ];
 }

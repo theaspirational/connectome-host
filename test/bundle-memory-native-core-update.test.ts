@@ -65,7 +65,7 @@ const HAS_SHARED_ROUND =
 
 const AGENT = 'PilotAgent';
 const MODEL = 'claude-haiku-5-5';
-const SUFFIX_MARK = '[Host Memory Review: private pass]';
+const SUFFIX_MARK = '[Memory Review: private pass]';
 const LOOKUP_MARK = 'Private OKFy read-only lookup results';
 const CORE_ID = 'core/standing';
 const OLD_FACT = 'The fictional Harbor Watch crew meets on Tuesdays at Pier Two.';

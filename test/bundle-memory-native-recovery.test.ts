@@ -54,7 +54,7 @@ import { REVIEW_WRITE_UNCERTAIN_KIND, withReviewPassText } from '../src/web/revi
 
 const AGENT = 'PilotAgent';
 const SAMPLE_MEMORY_TOOLS = ['okfy_show', 'okfy_overview', 'okfy_query', 'okfy_write', 'okfy_propose', 'okfy_history'];
-const SUFFIX_MARK = '[Host Memory Review: private pass]';
+const SUFFIX_MARK = '[Memory Review: private pass]';
 /**
  * Whether this tree's AF has the shared private main-round seam (the
  * companion patch test/companion/agent-framework-0.30.0-private-main-round.patch).
@@ -172,6 +172,8 @@ interface HarnessOptions {
   model?: string;
   contextBudgetTokens?: number;
   nativeReview?: Record<string, unknown>;
+  /** The recipe's own texts (config.prompts). */
+  prompts?: Record<string, unknown>;
   readBeforeWrite?: Record<string, unknown>;
   showChars?: number;
   /** Register the Membrane as a supported private-attempt view (default true). */
@@ -201,6 +203,7 @@ async function harness(opts: HarnessOptions = {}) {
     autoReviewOnBlockedRollover: opts.autoReviewOnBlockedRollover ?? false,
     readBeforeWrite: { enabled: true, ...(opts.readBeforeWrite ?? {}) },
     nativeReview: { enabled: true, ...(opts.nativeReview ?? {}) },
+    ...(opts.prompts ? { prompts: opts.prompts } : {}),
   });
   const coordinator = new BundleMemoryCoordinator(config);
   const strategy = new BundleMemoryStrategy(coordinator, model, opts.now);
@@ -463,7 +466,7 @@ describe.if(HAS_SHARED_ROUND)('native Review recovery of a missed window (script
     for (const carried of ['marker-1', 'marker-2', 'marker-3']) expect(sent).toContain(carried);
     for (const left of ['marker-4', 'marker-5']) expect(sent).not.toContain(left);
     expect(JSON.stringify(reqs[0]!.messages.at(-1))).toContain(SUFFIX_MARK);
-    expect(sent).toContain(`sequence ${stored[0]!.sequence} through ${stored[5]!.sequence}`);
+    expect(sent).toContain(`Review only messages ${stored[0]!.sequence} to ${stored[5]!.sequence} (`);
     // Credit stops at the source: the later rows stay unreviewed and stored.
     expect(h.strategy.getReviewedThroughSequence()).toBe(stored[5]!.sequence);
     expect(h.strategy.getAnchor()).toBe(0);

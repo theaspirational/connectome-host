@@ -12,7 +12,7 @@ import { join } from 'node:path';
 
 export const AGENT = 'PilotAgent';
 export const MODEL = 'gpt-5.4';
-export const SUFFIX_MARK = '[Host Memory Review: private pass]';
+export const SUFFIX_MARK = '[Memory Review: private pass]';
 const MEMORY_TOOLS = ['okfy_show', 'okfy_overview', 'okfy_query', 'okfy_write', 'okfy_propose', 'okfy_history'];
 
 /** The v1 configuration the fixture runs under (the shape a live v1 Pilot recipe carries). */

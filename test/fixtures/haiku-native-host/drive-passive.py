@@ -86,7 +86,7 @@ try:
                        "synthetic-ordinary-dynamic-canary", "synthetic-prose-canary-1"):
             assert phrase in ordinary, phrase
         for row in review:
-            for phrase in ("[Host Memory Review: private pass]", "Private reader matched terminal",
+            for phrase in ("[Memory Review: private pass]", "Private reader matched terminal",
                            "zulip--send_message", "synthetic send_message", "Input schema",
                            "private-only-fixture-canary-229end", "Effects: unknown"):
                 assert phrase in row, phrase
@@ -106,7 +106,7 @@ try:
             assert phrase in ordinary, phrase
         assert len(review) == (2 if variant == "passive-plan-confirmed" else 1)
         for row in review:
-            for phrase in ("private reader matched terminal", "[Host Memory Review: private pass]",
+            for phrase in ("private reader matched terminal", "[Memory Review: private pass]",
                            "zulip--send_message", "input_schema",
                            "Fictional notes describe a civic archive and its reading room.", "Effects: unknown"):
                 assert phrase in row, phrase

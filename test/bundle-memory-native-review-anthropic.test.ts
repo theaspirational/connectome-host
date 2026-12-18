@@ -39,7 +39,7 @@ import { validateRecipe } from '../src/recipe.js';
 
 const AGENT = 'PilotAgent';
 const SAMPLE_MEMORY_TOOLS = ['okfy_show', 'okfy_overview', 'okfy_query', 'okfy_write', 'okfy_propose', 'okfy_history'];
-const SUFFIX_MARK = '[Host Memory Review: private pass]';
+const SUFFIX_MARK = '[Memory Review: private pass]';
 const PRIVATE_REPLY_MARK = 'private-lookup-reply-a41d';
 const ECHO = 'SYNTHETIC-PRIVATE-ECHO-PLACEHOLDER';
 const HAS_SHARED_ROUND = typeof (AgentFramework.prototype as unknown as { openPrivateMainRound?: unknown }).openPrivateMainRound === 'function';
@@ -985,7 +985,7 @@ describe.if(HAS_SHARED_ROUND)('native Review on Anthropic: only a reply read who
       const printed = await printedDuring(() => h.fw.maintenanceTick());
       const sends = h.captures.slice(sentBefore).filter(isReview);
       expect(sends).toHaveLength(2);
-      expect(sends[1]!.bytes).toContain('Host refusal (tool-call-refused)');
+      expect(sends[1]!.bytes).toContain('Your last reply could not be used: it called a native tool');
       // The refused call's private row is head-only (no gate site: it is no field fault).
       const privateRows = h.logLines().slice(rowsBefore).filter((l) => l.private === true);
       expect(privateRows.map((l) => l.type)).toEqual(['error', 'call']);
@@ -1514,7 +1514,7 @@ describe.if(HAS_SHARED_ROUND)('private round end provenance: who closed the stre
     const [, round2, round3, ...more] = reviewRounds(h);
     expect(more).toEqual([]);
     expect((round3!.body.messages as unknown[]).length).toBe((round2!.body.messages as unknown[]).length);
-    expect(lastTurnTexts(round3!).at(-1)).toStartWith('Host refusal (tool-call-refused): the reply was refused because it called a native tool;');
+    expect(lastTurnTexts(round3!).at(-1)).toStartWith('Your last reply could not be used: it called a native tool;');
     expect(round3!.bytes).not.toContain('tok0 ');
     leaksNothingOfTheTool(round3!.bytes);
     leaksNothingOfTheTool(printed);
@@ -1609,7 +1609,7 @@ describe.if(HAS_SHARED_ROUND)('private round end provenance: who closed the stre
     expect(stages.map((s) => s.code)).toEqual(['withdrawn', 'credited']);
     expect(passLines(printed).every((l) => l.includes('withdrawn'))).toBe(true);
     // No request ever carried the Host's refusal: the next round's own checks stopped it.
-    for (const c of reviewRounds(h)) expect(c.bytes).not.toContain('Host refusal');
+    for (const c of reviewRounds(h)) expect(c.bytes).not.toContain('Your last reply could not be used');
     expect(reviewRounds(h)).toHaveLength(3);
     expect(h.toolCalls).toEqual([]);
     expect(h.review.calls.map((c) => c.op)).toEqual(['query', 'show']);

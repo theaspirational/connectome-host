@@ -219,7 +219,8 @@ describe('nativeReview.compaction', () => {
     if (folds.length > 1) expect(folds[1]!.previous).toContain('Pass journal');
     // No read-call count is offered once the cap is gone.
     expect(JSON.stringify(lastTail)).not.toContain('remainingReadCalls');
-    expect(JSON.stringify(sent[0])).not.toContain('maxReadCalls=');
+    expect(JSON.stringify(sent[0])).toContain('Budget: 12 rounds, 5 hits per search,');
+    expect(JSON.stringify(sent[0])).not.toContain(' reads, ');
   }, 30_000);
 
   test('a plan that updates a note read only in a folded round is refused until the note is read again', async () => {
@@ -234,7 +235,7 @@ describe('nativeReview.compaction', () => {
     expect(decision(result)).toBe('no_change');
     expect(result).toMatchObject({ nativeCorrection: 'plan-read-evicted' });
     const refusal = JSON.stringify(sent.at(-2));
-    expect(refusal).toContain('plan-read-evicted');
+    expect(refusal).toContain('Your last reply could not be used: the plan updates 1 pages whose text you read only in rounds');
     expect(refusal).toContain('notes/a');
     expect((result as { nativeCompactions: Array<{ evicted: string[] }> }).nativeCompactions.flatMap((r) => r.evicted)).toContain('notes/a');
 
@@ -284,7 +285,7 @@ describe('nativeReview.compaction', () => {
     const { send, sent } = scripted([lookup('notes/a'), noChange]);
     const result = await run(s, native(send, 10_000_000));
     expect(decision(result)).toBe('no_change');
-    expect(JSON.stringify(sent[0])).toContain('maxReadCalls=5');
+    expect(JSON.stringify(sent[0])).toContain('Budget: 12 rounds, 5 reads,');
     expect(JSON.stringify(sent[1])).toContain('remainingReadCalls');
     expect(result).not.toHaveProperty('nativeCompactions');
   });
