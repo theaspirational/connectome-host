@@ -10,6 +10,8 @@
     "scripts/pilot/preflight-bundle-memory-report.ts",
     "scripts/pilot/provision-bundle-memory.ts",
     "test/bundle-memory-pilot.test.ts",
+    "test/bundle-memory-review-prompts.test.ts",
+    "scripts/bundle-memory-prompts.ts",
     "test/bundle-memory-pack-alert.test.ts",
     "test/bundle-memory-owner-adoption.test.ts",
     "test/bundle-memory-codex-review.test.ts",
