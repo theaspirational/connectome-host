@@ -77,7 +77,7 @@ import { okfyWriteInput, okfyWriteTakesOrigin } from '../extensions/bundle-memor
 import { reviewWriteOrigin } from '../extensions/bundle-memory/review-runner.js';
 import { LATE_PRIVACY_LINE, readBeforeWriteProtocolLines } from '../extensions/bundle-memory/review-runner.js';
 import { buildAtomicUnits, checkCutAt } from '../extensions/bundle-memory/cut-planner.js';
-import type { V1TimelineEntry } from '../extensions/bundle-memory/types.js';
+import type { V1TimelineCredited, V1TimelineEntry } from '../extensions/bundle-memory/types.js';
 import {
   V1_TIMELINE_PAGE_MAX_CHARS, V1_TIMELINE_PAGE_MAX_ENTRIES, V1_TIMELINE_TOOL, readV1Timeline, type V1TimelineReadSource,
 } from '../extensions/bundle-memory/timeline-read.js';
@@ -9124,7 +9124,7 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
       expect(writes[1]).toBe('notes/meetings');
       expect(writes[2]).toMatch(/^notes\/timeline\/\d{4}-\d{2}\/\d{8}t\d{6}z--\d{8}t\d{6}z-idle$/);
       expect(contents.get(writes[2]!)).toContain('title: "Idle Review: record correction"');
-      expect(h.strategy.getV1Timeline()[1]!.writes.map((w) => w.path)).toEqual(['notes/meetings', writes[2]]);
+      expect((h.strategy.getV1Timeline()[1] as V1TimelineCredited).writes.map((w) => w.path)).toEqual(['notes/meetings', writes[2]]);
     });
 
     test('v1TimelineFiles: a page the store refuses leaves the no_change uncredited', async () => {
