@@ -2891,11 +2891,25 @@ export function reviewTreeAnswer(request: ReadBeforeWriteTreeRequest, listing: R
 }
 
 /** Host scope lines appended to the native (non-itinerary) protocol. Recipe key: prompts.planScope. */
-/** nativeReview.maxNoteBytes: the first notes/ or core/ update of a plan over the limit, as its index. */
-export function oversizedNoteUpdate(updates: readonly ReadBeforeWriteUpdate[], maxNoteBytes: number | undefined): number {
+/**
+ * nativeReview.maxNoteBytes: the first notes/ or core/ update of a plan over the limit, as its index. An update of a
+ * page that is already over the limit is let through when it makes the page smaller than it is now (`currentBytes`:
+ * the page's size as this pass read it whole, or undefined), so a long page can be cut down in steps; one that keeps
+ * its size or grows it, and every create, keeps the limit.
+ */
+export function oversizedNoteUpdate(
+  updates: readonly ReadBeforeWriteUpdate[],
+  maxNoteBytes: number | undefined,
+  currentBytes?: (path: string) => number | undefined,
+): number {
   if (maxNoteBytes === undefined) return -1;
-  return updates.findIndex(({ path, content }) => (path.startsWith('notes/') || path.startsWith('core/')) &&
-    Buffer.byteLength(content, 'utf8') > maxNoteBytes);
+  return updates.findIndex(({ path, mode, content }) => {
+    if (!(path.startsWith('notes/') || path.startsWith('core/'))) return false;
+    const bytes = Buffer.byteLength(content, 'utf8');
+    if (bytes <= maxNoteBytes) return false;
+    const before = mode === 'update' ? currentBytes?.(path) : undefined;
+    return !(before !== undefined && bytes < before);
+  });
 }
 
 /** nativeReview.maxNoteBytes: the correction for a plan with an oversized notes/ or core/ page (prompts.corrections.why.plan-note-too-large). */
@@ -4705,7 +4719,12 @@ async function runReadBeforeWriteReview(params: {
         }
         return { ok: false, nativeFailureCode: 'plan-scope-refused', nativeFailureDetail: scopeRefusal.detail, reason: scopeRefusal.reason };
       }
-      if (oversizedNoteUpdate(step.updates, maxNoteBytes) >= 0) {
+      // A page already over the limit may shrink: its size is the one this pass read whole with "shows".
+      const shownBytes = (path: string): number | undefined => {
+        const shown = shownById.get(path);
+        return shown?.exists && !shown.truncated && typeof shown.content === 'string' ? Buffer.byteLength(shown.content, 'utf8') : undefined;
+      };
+      if (oversizedNoteUpdate(step.updates, maxNoteBytes, shownBytes) >= 0) {
         if (correctable(round)) {
           correct(round, 'plan-note-too-large', responseText, nativeNoteTooLargeText(rbw.maxRounds - round, maxNoteBytes!, p));
           continue rounds;
@@ -4714,7 +4733,7 @@ async function runReadBeforeWriteReview(params: {
           ok: false,
           nativeFailureCode: 'plan-scope-refused',
           nativeFailureDetail: 'note-too-large',
-          reason: `Native Review refused plan: a notes/ or core/ update is over ${maxNoteBytes} bytes`,
+          reason: `Native Review refused plan: a notes/ or core/ update is over ${maxNoteBytes} bytes and does not shrink its page`,
         };
       }
       // Page facts: a verified_at or expires the plan sets is an ISO date (frontmatter-dates.ts).

@@ -1310,6 +1310,46 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
     expect(h.review.calls.filter((c) => c.op === 'write').map((c) => c.arg)).toEqual(['notes/venue']);
   }, 30_000);
 
+  test('maxNoteBytes: an update that shrinks a page already over the limit is written; one that keeps its size or grows it is corrected', async () => {
+    const page = (bytes: number) => 'The venue is Pier Seven. ' + 'x'.repeat(bytes - 25);
+    const run = async (...sizes: number[]) => {
+      const h = await harness({ nativeReview: { startHeadroomTokens: 500_000, maxNoteBytes: 600 } });
+      await h.say('The venue is Pier Seven.');
+      showDiskCore(h);
+      writeToDisk(h);
+      const outcomes: string[] = [];
+      h.coordinator.recordNativeReviewPass = (code) => { outcomes.push(code); };
+      h.review.memory.query = async (q) => ({ query: q, omitted: [], results: [] });
+      h.review.seed('notes/venue', page(1200));
+      h.scripted.completeReplies.push(
+        json({ action: 'lookup', candidates: ['pier seven'], queries: [{ text: 'venue' }], shows: ['notes/venue'] }),
+        ...sizes.map((bytes) => json({ action: 'plan', summary: 'venue', candidates: ['pier seven'],
+          updates: [{ path: 'notes/venue', mode: 'update', baseSha256: digest(page(1200)), content: page(bytes) }] })),
+      );
+      await h.fw.maintenanceTick();
+      return { h, outcomes, written: h.review.calls.filter((c) => c.op === 'write').map((c) => c.arg) };
+    };
+    expect(Buffer.byteLength(page(1200))).toBe(1200);
+    // 1200 bytes down to 900: still over 600, but smaller, so written at once.
+    const shrunk = await run(900);
+    expect(shrunk.outcomes).toEqual(['credited']);
+    expect(reviewRequests(shrunk.h)).toHaveLength(2);
+    expect(shrunk.written).toEqual(['notes/venue']);
+    expect(JSON.stringify(reviewRequests(shrunk.h)[0]!.messages))
+      .toContain('except an update that makes a page already over that size smaller than it is now');
+    // The same size: corrected once, with the rule that the page must shrink; then the smaller page is written.
+    const kept = await run(1200, 900);
+    expect(kept.outcomes).toEqual(['credited']);
+    const correction = JSON.stringify(reviewRequests(kept.h)[2]!.messages);
+    expect(correction).toContain('Your last reply could not be used: an update to a notes/ or core/ page is over 600 bytes');
+    expect(correction).toContain('A page already over that size must shrink: an update to it is accepted only when the page comes out smaller than it is now');
+    expect(kept.written).toEqual(['notes/venue']);
+    // Grown twice: the pass is refused with no write.
+    const grown = await run(1300, 1300);
+    expect(grown.outcomes).toEqual(['plan-scope-refused']);
+    expect(grown.written).toEqual([]);
+  }, 60_000);
+
   test('page facts: a plan whose "expires" is not a date gets one correction, then the dated page is written as sent', async () => {
     const h = await harness({ nativeReview: { startHeadroomTokens: 500_000 } });
     await h.say('The venue is Pier Seven until the end of January.');
