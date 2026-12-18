@@ -79,7 +79,7 @@ const DETAILS = [
   'missing', 'link', 'layout', 'empty', 'hash-mismatch', 'unreadable',
   // PlanScopeRefusalDetail, CreateHitInspectionDetail, create checks
   'update-count', 'path-outside-scope', 'duplicate-path', 'duplicate-body', 'core-embeds-dna', 'create-target-exists', 'note-too-large',
-  'continuation-page', 'note-unlinked',
+  'continuation-page', 'note-unlinked', 'frontmatter-date',
   // idle folds (v1IdleReview.fold)
   'fold-unavailable', 'fold-unread', 'fold-folded', 'fold-unlinked',
   'search-incomplete', 'truncated', 'unavailable', 'unopened', 'create-base-not-absent',

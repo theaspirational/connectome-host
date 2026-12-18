@@ -37,6 +37,7 @@ import type { BundleMemoryCoordinator } from './coordinator.js';
 import { buildAtomicUnits } from './cut-planner.js';
 import { noteId, noteTree } from './notes-scope.js';
 import { continuationCreate, linkedConceptIds, unlinkedCreate } from './notes-structure.js';
+import { pageDateFault } from './frontmatter-dates.js';
 import {
   admitErrorMarks,
   buildNativeReviewSuffix,
@@ -2896,7 +2897,8 @@ export type PlanScopeRefusalDetail =
   | 'create-target-exists'
   | 'note-too-large'
   | 'continuation-page'
-  | 'note-unlinked';
+  | 'note-unlinked'
+  | 'frontmatter-date';
 
 /**
  * Native plan scope: between one and MAX_NATIVE_PLAN_UPDATES updates, each to
@@ -2913,7 +2915,7 @@ function nativePlanScopeRefusal(
   confirmedCore?: () => readonly string[],
   maxUpdates = MAX_NATIVE_PLAN_UPDATES,
   deleteCount = 0,
-): { detail: Exclude<PlanScopeRefusalDetail, 'create-target-exists' | 'note-too-large' | 'continuation-page' | 'note-unlinked'>; reason: string } | null {
+): { detail: Exclude<PlanScopeRefusalDetail, 'create-target-exists' | 'note-too-large' | 'continuation-page' | 'note-unlinked' | 'frontmatter-date'>; reason: string } | null {
   // An idle plan's deletes count toward its size like its updates.
   if (updates.length + deleteCount < 1 || updates.length + deleteCount > maxUpdates) {
     return {
@@ -3659,6 +3661,15 @@ async function runReadBeforeWriteReview(params: {
     timelineEntries.set(write, page.entry);
     return write;
   };
+
+  // Page facts (frontmatter-dates.ts): the first create or update whose verified_at or expires is set and is not an
+  // ISO date, as its index; -1 when there is none. A line the page already had, as this pass read it, is kept.
+  const pageDateUpdate = (updates: readonly ReadBeforeWriteUpdate[]): number =>
+    updates.findIndex((update) => {
+      const shown = shownById.get(update.path);
+      const before = shown?.exists && typeof shown.content === 'string' ? shown.content : undefined;
+      return pageDateFault(update.content, update.mode === 'update' ? before : undefined) !== null;
+    });
 
   // Page structure of an ordinary or idle plan (notes-structure.ts): a notes/ create that continues another page
   // ("part 2", or "-2" beside the same ID without it) is refused; in an idle pass so is a new page linked neither
@@ -4673,6 +4684,19 @@ async function runReadBeforeWriteReview(params: {
           reason: `Native Review refused plan: a notes/ or core/ update is over ${maxNoteBytes} bytes`,
         };
       }
+      // Page facts: a verified_at or expires the plan sets is an ISO date (frontmatter-dates.ts).
+      if (pageDateUpdate(step.updates) >= 0) {
+        if (correctable(round)) {
+          correct(round, 'plan-frontmatter-date', responseText);
+          continue rounds;
+        }
+        return {
+          ok: false,
+          nativeFailureCode: 'plan-scope-refused',
+          nativeFailureDetail: 'frontmatter-date',
+          reason: 'Native Review refused plan: a verified_at or expires field is not an ISO date',
+        };
+      }
       // Page structure: no "part 2" of another page, and (idle) no new page that nothing links to.
       const structure = planStructureRefusal(step.updates);
       if (structure) {
@@ -4833,6 +4857,17 @@ async function runReadBeforeWriteReview(params: {
         ? { reason: 'A late Memory Review writes notes/ only' }
         : nativePlanScopeRefusal(step.updates, dnaText, lateCore ? confirmedCore : undefined);
       if (scope) return { ok: false, reason: scope.reason, revalidationCode: 'late-plan-scope-refused' };
+      if (pageDateUpdate(step.updates) >= 0) {
+        if (lateCorrectable(round)) {
+          correct(round, 'plan-frontmatter-date', responseText);
+          continue rounds;
+        }
+        return {
+          ok: false,
+          reason: 'A late Memory Review plan was refused: a verified_at or expires field is not an ISO date',
+          revalidationCode: 'late-plan-frontmatter-date',
+        };
+      }
       // A late update only adds: the body this pass read stays in the new text word for word. So a late
       // Review cannot put what the old stretch said over a later statement, whatever it decided.
       const rewrites = step.updates.some((update) => {

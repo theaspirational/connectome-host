@@ -1305,9 +1305,62 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
     expect(requests).toHaveLength(3);
     expect(JSON.stringify(requests[0]!.messages)).toContain('A notes/ or core/ page is at most 600 bytes');
     const last = JSON.stringify(requests[2]!.messages);
-    expect(last).toContain('Host refusal (plan-note-too-large)');
+    expect(last).toContain('Your last reply could not be used: an update to a notes/ or core/ page is over');
     expect(last).toContain('over 600 bytes');
     expect(h.review.calls.filter((c) => c.op === 'write').map((c) => c.arg)).toEqual(['notes/venue']);
+  }, 30_000);
+
+  test('page facts: a plan whose "expires" is not a date gets one correction, then the dated page is written as sent', async () => {
+    const h = await harness({ nativeReview: { startHeadroomTokens: 500_000 } });
+    await h.say('The venue is Pier Seven until the end of January.');
+    showDiskCore(h);
+    const written: string[] = [];
+    h.review.memory.write = async (id, content, base, _evidence, operationId) => {
+      h.review.calls.push({ op: 'write', arg: id });
+      written.push(content);
+      return { commit: landOnDisk(h, id, content, base, operationId), sha256: digest(content) };
+    };
+    const outcomes: string[] = [];
+    h.coordinator.recordNativeReviewPass = (code) => { outcomes.push(code); };
+    h.review.memory.query = async (q) => ({ query: q, omitted: [], results: [] });
+    const page = (expires: string) => ['---', 'type: Memory', 'title: Venue', 'description: Where the team meets.',
+      'verified_at: 2026-12-18', `expires: ${expires}`, '---', '', 'The venue is Pier Seven.', ''].join('\n');
+    h.scripted.completeReplies.push(
+      json({ action: 'lookup', candidates: ['pier seven'], queries: [{ text: 'venue' }] }),
+      json({ action: 'plan', summary: 'venue', candidates: ['pier seven'],
+        updates: [{ path: 'notes/venue', mode: 'create', baseSha256: 'absent', content: page('end of January') }] }),
+      json({ action: 'plan', summary: 'venue', candidates: ['pier seven'],
+        updates: [{ path: 'notes/venue', mode: 'create', baseSha256: 'absent', content: page('2027-01-31') }] }),
+    );
+    await h.fw.maintenanceTick();
+    expect(outcomes).toEqual(['credited']);
+    const requests = reviewRequests(h);
+    expect(requests).toHaveLength(3);
+    expect(JSON.stringify(requests[0]!.messages)).toContain('For facts that go stale, also set verified_at and, when known, expires.');
+    const last = JSON.stringify(requests[2]!.messages);
+    expect(last).toContain('Your last reply could not be used: a \\"verified_at\\" or \\"expires\\" in a page\'s frontmatter is not a date');
+    expect(h.review.calls.filter((c) => c.op === 'write').map((c) => c.arg)).toEqual(['notes/venue']);
+    // The Host passes both fields through untouched.
+    expect(written[0]).toContain('verified_at: 2026-12-18\nexpires: 2027-01-31\n');
+  }, 30_000);
+
+  test('page facts: a repeated undated "verified_at" refuses the pass with no write (plan-scope-refused, frontmatter-date)', async () => {
+    const h = await harness({ nativeReview: { startHeadroomTokens: 500_000 } });
+    await h.say('The venue is Pier Seven.');
+    showDiskCore(h);
+    writeToDisk(h);
+    const failures: Array<{ code: string; detail?: string }> = [];
+    h.coordinator.recordNativeReviewPass = (code, _pressure, stage) => {
+      failures.push({ code, ...(stage?.detail ? { detail: stage.detail } : {}) });
+    };
+    h.review.memory.query = async (q) => ({ query: q, omitted: [], results: [] });
+    const plan = () => json({ action: 'plan', summary: 'venue', candidates: ['pier seven'],
+      updates: [{ path: 'notes/venue', mode: 'create', baseSha256: 'absent',
+        content: '---\ntype: Memory\ntitle: Venue\ndescription: Where.\nverified_at: yesterday\n---\n\nThe venue is Pier Seven.\n' }] });
+    h.scripted.completeReplies.push(json({ action: 'lookup', candidates: ['pier seven'], queries: [{ text: 'venue' }] }), plan(), plan());
+    await h.fw.maintenanceTick();
+    expect(failures).toEqual([{ code: 'plan-scope-refused', detail: 'frontmatter-date' }]);
+    expect(h.review.calls.filter((c) => c.op === 'write')).toEqual([]);
   }, 30_000);
 
   test('maxNoteBytes: a repeated oversized page refuses the pass with no write; without the limit the same page is written', async () => {

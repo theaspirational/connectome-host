@@ -65,6 +65,9 @@ const CORRECTION_WHY: Readonly<Record<string, string>> = {
   'plan-move-linked':
     'a page this plan moves is linked from a page the Review may not change (outside notes/), or its new ID is not new: ' +
     'keep the page where it is, or move it to an ID that a "shows" in this pass returned as absent',
+  'plan-frontmatter-date':
+    'a "verified_at" or "expires" in a page\'s frontmatter is not a date: give it as an ISO date such as 2026-12-18 ' +
+    '(or a date and time such as 2026-12-18T14:30:00Z), or leave the field out',
   'plan-fold-refused':
     'a timeline record this plan lists in "folded" was not read in full with "shows" in this pass, is already folded, or is ' +
     'not linked from any notes/ page this plan creates or updates: read it in full, carry what still matters into its ' +
