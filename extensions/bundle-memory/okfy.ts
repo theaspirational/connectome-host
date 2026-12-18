@@ -12,6 +12,7 @@ export const writableMemoryId = /^(?:core|notes)(?:\/[a-z0-9][a-z0-9_-]*)+$/;
 const MAX_QUERY_TEXT_CHARS = 500;
 const MAX_HIT_TITLE_CHARS = 200;
 const MAX_HIT_DESCRIPTION_CHARS = 500;
+const MAX_HIT_DATE_CHARS = 64;
 const MAX_OMITTED_IDS = 20;
 /**
  * What a Review read fetches from OKFy (characters), above the Review's own
@@ -31,6 +32,12 @@ export interface ReviewQueryHit {
   view?: 'full' | 'truncated';
   stale?: boolean;
   staleReason?: string;
+  /** Size of the page file in bytes, when the OKFy query reports it (okfy_query page facts). */
+  bytes?: number;
+  /** The page's `verified_at` frontmatter, when set and reported (UTC timestamp, or as written). */
+  verifiedAt?: string;
+  /** The page's `expires` frontmatter, when set and reported (UTC timestamp, or as written). */
+  expires?: string;
 }
 
 export interface ReviewQueryResult {
@@ -159,6 +166,13 @@ export async function queryMemory(
       ...(item.stale === true
         ? { stale: true, ...(typeof item.stale_reason === 'string' ? { staleReason: clampString(item.stale_reason, 200) } : {}) }
         : {}),
+      // Page facts, only when the OKFy query reports them (feature-detected:
+      // an older OKFy sends none and the hit is unchanged).
+      ...(typeof item.bytes === 'number' && Number.isSafeInteger(item.bytes) && item.bytes >= 0 ? { bytes: item.bytes } : {}),
+      ...(typeof item.verified_at === 'string' && item.verified_at.trim()
+        ? { verifiedAt: clampString(item.verified_at, MAX_HIT_DATE_CHARS) } : {}),
+      ...(typeof item.expires === 'string' && item.expires.trim()
+        ? { expires: clampString(item.expires, MAX_HIT_DATE_CHARS) } : {}),
     };
     writableHits.push(hit);
   }
