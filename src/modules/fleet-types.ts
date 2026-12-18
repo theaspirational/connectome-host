@@ -9,12 +9,25 @@ export type IncomingCommand =
   | import('../provider-wait-ipc.js').ProviderWaitRequest
   /** Set which event types the child emits.  Supports glob: ["tool:*", "lifecycle"]. */
   | { type: 'subscribe'; events: string[] }
-  /** Inject a user-like message; equivalent to typing in the child's TUI. */
+  /** Attach a terminal TUI to the child, or interrupt its turn from one. */
   | { type: 'tui-attach' }
   | { type: 'tui-interrupt' }
-  | { type: 'text'; content: string; terminal?: boolean }
-  /** Run a slash command in the child's commands.ts handler. */
-  | { type: 'command'; command: string }
+  /** Inject a user-like message; equivalent to typing in the child's TUI.
+   *  `from: 'console'` sends it as a console line, as batch mode's are, for a
+   *  reader at a shell; without it, it comes as the host's IPC line, whose
+   *  note tells the agent a plain-prose reply won't reach the sender.
+   *  `terminal` marks a message typed in an attached terminal TUI. */
+  | { type: 'text'; content: string; from?: 'console'; terminal?: boolean }
+  /** Run a slash command in the child's commands.ts handler. With a corrId,
+   *  each output line carries it and a `command-done` ends the answer.
+   *  `typed` is how the reader types the install's command in a shell, as
+   *  `connectome update` sends it: /update then names each way as they type
+   *  it. A host older than the field ignores it and answers in its
+   *  terminal's /update spelling.
+   *  `from: 'fleet'` is a parent's fleet--command: the child's operator log
+   *  records the move, rollback, undo, redo or nudge it makes as the fleet's,
+   *  and without it as the headless socket's. */
+  | { type: 'command'; command: string; corrId?: string; typed?: string; from?: 'fleet' }
   /** Shut down; `graceful: false` changes only the reason `lifecycle:exiting` gives. */
   | { type: 'shutdown'; graceful?: boolean }
   /** Request a state snapshot. The child responds with a single 'snapshot'
@@ -49,7 +62,8 @@ export type IncomingCommand =
 
 /** Lifecycle events added by the headless runtime (not framework TraceEvents). */
 export type LifecycleEvent =
-  | { type: 'lifecycle'; phase: 'ready'; pid: number; dataDir: string; recipe?: string; idle?: boolean; ts?: number }
+  | { type: 'lifecycle'; phase: 'ready'; pid: number; dataDir: string; recipe?: string; idle?: boolean; turnWork?: boolean; agent?: string; ts?: number }
+  | { type: 'lifecycle'; phase: 'turn-work-done'; texts?: number; ts?: number }
   | { type: 'lifecycle'; phase: 'idle'; texts?: number; ts?: number }
   | { type: 'lifecycle'; phase: 'exiting'; reason: string; ts?: number };
 
@@ -58,6 +72,19 @@ export interface CommandOutputEvent {
   type: 'command-output';
   text: string;
   style: string | null;
+  corrId?: string;
+  ts?: number;
+}
+
+/** The end of the answer to a `command` that carried a corrId, with the
+ *  error when the command threw, and `refused` when `/update` answered
+ *  that it didn't do what was asked; its lines say why. No other command
+ *  sets it. */
+export interface CommandDoneEvent {
+  type: 'command-done';
+  corrId: string;
+  error?: string;
+  refused?: true;
   ts?: number;
 }
 
@@ -187,6 +214,7 @@ export interface WorkspaceFileSnapshotEvent {
 export type WireEvent =
   | LifecycleEvent
   | CommandOutputEvent
+  | CommandDoneEvent
   | SnapshotEvent
   | LessonsSnapshotEvent
   | WorkspaceMountsSnapshotEvent

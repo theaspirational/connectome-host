@@ -1,4 +1,4 @@
-import { createEffect, createMemo, createSignal, For, on, onCleanup, onMount, Show, type JSX } from 'solid-js';
+import { createEffect, createMemo, createRoot, createSignal, For, on, onCleanup, onMount, Show, type JSX } from 'solid-js';
 import { createStore, produce } from 'solid-js/store';
 import { marked } from 'marked';
 import DOMPurify from 'dompurify';
@@ -12,7 +12,7 @@ import { LessonsPanel, type LessonRow } from './Lessons';
 import { McplPanel, type McplServerRow, type McplLiveRow, type ToolClassRow } from './Mcpl';
 import { SettingsPanel, type SettingsState } from './Settings';
 import { DryContext, type DryContextData } from './DryContext';
-import { PinsPanel, type PinsState, type PinCandidate } from './Pins';
+import { PinsPanel, type PinsState } from './Pins';
 import { FilesPanel, FileViewerModal, type Mount, type FlatEntry, type FileViewer } from './Files';
 import { ContextPanel } from './Context';
 import { ContextDocument } from './ContextDocument';
@@ -23,18 +23,22 @@ import {
 } from './Health';
 import { BranchPanel } from './Branches';
 import { UpdateBanner, UpdateDialog } from './Update';
-import { commandFor, dialogStill, keptDismissal, type UpdateStatus, type UpdateWay } from '@conhost/web/update-text';
+import { dialogStill, keptDismissal, pageRequest, type UpdateStatus, type UpdateWay } from '@conhost/web/update-text';
 import { createQuotaPoll, quotaReadout, quotaTitle, quotaTone, quotaUnreadable } from './quota';
-import { planHealthAlerts } from './health-alerts';
+import { PROVIDER_WAIT, PROVIDER_WAIT_RELEASED, RELEASE_PENDING, RELEASE_UNANSWERED, LatestReleases, planHealthAlerts, providerWaitRelease, releaseAnswer, releaseConfirmation, releasesUnreadableRecordsHold, withReleaseGated } from './health-alerts';
+import { applyUndoneMarksTo } from './undone-marks';
+import { withLoadedText } from './pin-candidates';
 import { HealthReads, passedGrant } from './health-reads';
 import { healthReadError } from '@conhost/web/health-lookup';
 import {
   AGENT_TREE_SCOPES,
   WEB_PROTOCOL_VERSION,
+  isChildScope,
   type WebUiServerMessage,
   type WelcomeMessage,
   type WelcomeMessageEntry,
   type HistoryPageMessage,
+  type UndoneMarksMessage,
   type MessageBlock,
   type TokenUsage,
   type QuotaSnapshotData,
@@ -43,10 +47,13 @@ import {
   type BranchRow,
   type HostModeSnapshot,
   type SurgeryResultMessage,
+  type ReleaseProviderWaitMessage,
   type OperatorLogEntryWire,
+  HISTORY_PAGE_MAX,
 } from '@conhost/web/protocol';
 import {
-  applyStreamEnded, applyTrace, conversationAgentOf, streamEventFor, toolCallState, treesShownFor,
+  applyStreamEnded, applyTrace, conversationAgentOf, streamEventFor, toolCallState, treesShownFor, WindowFrames,
+  type ShownPanels,
 } from '@conhost/web/agent-streams';
 import { reviewBudgetNotice, reviewBudgetText } from '@conhost/web/review-budget-notice';
 import {
@@ -82,6 +89,14 @@ interface Message {
   timestamp?: number;
   lines?: Array<{ text: string; style?: 'user' | 'agent' | 'tool' | 'system' }>;
   streaming?: boolean;
+  /** The row is out of the conversation agent's window as an undone turn's
+   *  (agent-framework #291): an undo (which /redo can reverse until the
+   *  agent's next turn, a branch move or a restart, as agent-framework keeps
+   *  the redo in memory only) or a shed after a refusal or failed inference
+   *  (which it can't). The record keeps it,
+   *  its next request is built without it. From the welcome, a history page
+   *  or an undone-marks frame. */
+  undone?: boolean;
   trigger?: {
     origin: string;
     source: string;
@@ -106,6 +121,7 @@ function entryToMessage(e: WelcomeMessageEntry): Message {
     blocks: (e.blocks ?? []) as UiBlock[],
     index: e.index,
     timestamp: e.timestamp,
+    ...(e.undone ? { undone: true } : {}),
   };
 }
 
@@ -124,7 +140,7 @@ export function App() {
   const [protoMismatch, setProtoMismatch] = createSignal<number | null>(null);
   let knownIds = new Set<string>();
   let welcomeKey: string | null = null;
-  let welcomeSessionId: string | null = null;
+  const [shownSession, setShownSession] = createSignal<string | null>(null);
   let atBottom = true;
   let historyCorrSeq = 0;
   let pendingHistoryCorr: string | null = null;
@@ -154,21 +170,34 @@ export function App() {
   const alertList = createMemo(() =>
     [...opsAlerts().values()].sort((a, b) => b.at - a.at));
 
-  const upsertOpsAlert = (kind: string, agent: string, message: string, bump = true, actions?: CredentialAction[], tone?: 'error'): void => {
+  /** `planned`: a health read wrote the row's words (a provider-wait row
+   *  of its own); any other upsert (agent-framework's alert) marks the row
+   *  as not the planner's, and a read then keeps its words. `more.model`:
+   *  the model agent-framework's provider-wait trace names (a read keeps
+   *  it); `more.keepAt`: only the buttons changed, so the row keeps its
+   *  place in the strip. `more.tone`: 'error' for a classified error whose
+   *  kind is not a hard-down kind (a blocked Review budget). */
+  const upsertOpsAlert = (
+    kind: string, agent: string, message: string, bump = true, actions?: CredentialAction[], planned = false,
+    more: { model?: string; keepAt?: boolean; tone?: 'error' } = {},
+  ): void => {
     const key = `${agent}:${kind}`;
     setOpsAlerts((prev) => {
       const next = new Map(prev);
       const existing = next.get(key);
+      const model = planned ? undefined : more.model ?? (bump ? undefined : existing?.model);
       next.set(key, {
         key,
         kind,
         agent,
         message,
-        at: Date.now(),
+        at: more.keepAt && existing ? existing.at : Date.now(),
         count: existing ? existing.count + (bump ? 1 : 0) : 1,
         scope: 'local',
         ...(actions ? { actions } : existing?.actions ? { actions: existing.actions } : {}),
-        ...(tone ? { tone } : {}),
+        ...(planned ? { planned: true } : {}),
+        ...(model !== undefined ? { model } : {}),
+        ...(more.tone ? { tone: more.tone } : {}),
       });
       return next;
     });
@@ -195,10 +224,18 @@ export function App() {
     if (budget?.decision === 'crossing') return;
     if (budget) {
       // The ordinary admission hold and exposure-withheld credit are warnings; a blocked Review is an error.
-      upsertOpsAlert(kind, agent, reviewBudgetText(budget), true, undefined, budget.decision === 'blocked' ? 'error' : undefined);
+      upsertOpsAlert(kind, agent, reviewBudgetText(budget), true, undefined, false,
+        budget.decision === 'blocked' ? { tone: 'error' } : {});
       return;
     }
-    upsertOpsAlert(kind, agent, message, true, readActions((e.data as { actions?: unknown } | undefined)?.actions));
+    // A provider-wait trace rewrites the row's words for a wait the planned
+    // Release buttons may not name: they go until the next health read.
+    // Its model is kept: a read offers that model's waits, and those that
+    // alert on their own, on this row.
+    const data = e.data as { actions?: unknown; model?: unknown } | undefined;
+    const actions = readActions(data?.actions);
+    upsertOpsAlert(kind, agent, message, true, actions ?? (kind === PROVIDER_WAIT ? [] : undefined), false,
+      kind === PROVIDER_WAIT && typeof data?.model === 'string' ? { model: data.model } : {});
   };
 
   const readActions = (raw: unknown): CredentialAction[] | undefined => {
@@ -252,25 +289,97 @@ export function App() {
     wire.send({ type: 'credential-action', scope, action: actionId });
   };
 
+  /** A provider-wait row's Release: the agent and model as the row has them,
+   *  in a frame of their own (never a command line, which would split a
+   *  model with a space in it), with the session the row was read in, so the
+   *  host refuses it once another is open. The host answers as it does a
+   *  command, and the answer (a release or a refusal) also goes on a strip
+   *  row of its own, so it shows with chat hidden. That row says the Release
+   *  is waiting from the click on, and ends on this frame's answer or error
+   *  reply, or (a closed socket, no answer in time) as unanswered; only the
+   *  agent's latest click writes it. The next health read
+   *  replans the provider-wait row from the waits still held (a row of the
+   *  planner's own is gone if none is, as after a release that lifted them
+   *  all; agent-framework's own row stays until dismissed, without the
+   *  buttons of waits that no longer hold). A client not known to be
+   *  full-authority now has no button (withReleaseGated), and sends nothing,
+   *  asked again after the confirmation. `unreadableRecords`: the wait reads
+   *  like agent-framework's hold for unreadable records, and the question
+   *  says a restart brings that hold back, if it is that hold. The chat
+   *  leaves out the answer to a click made before the page last showed
+   *  another session (answersEarlierSession). */
+  const RELEASE_TIMEOUT_MS = 15_000;
+  const latestReleases = new LatestReleases();
+  const releaseProviderWait = (frame: ReleaseProviderWaitMessage, unreadableRecords: boolean): void => {
+    if (!wire.fullAuthority()) return;
+    if (!window.confirm(releaseConfirmation(frame, unreadableRecords))) return;
+    if (!wire.fullAuthority()) return;
+    // The row is replaced at once, and an earlier click's answer for this
+    // agent is not written over it; it ends on this frame's answer or error,
+    // the socket closing or a timeout, and each drops the listener.
+    const corrId = latestReleases.begin(frame.agent);
+    upsertOpsAlert(PROVIDER_WAIT_RELEASED, frame.agent, RELEASE_PENDING, false);
+    let done = false;
+    const finish = (answer: string): void => {
+      if (done) return;
+      done = true;
+      offMessage();
+      clearTimeout(timer);
+      disposeWatch();
+      if (latestReleases.isLatest(frame.agent, corrId)) upsertOpsAlert(PROVIDER_WAIT_RELEASED, frame.agent, answer, false);
+    };
+    const offMessage = wire.onMessage((msg) => {
+      const answer = releaseAnswer(msg, corrId);
+      if (answer !== null) finish(answer);
+    });
+    const timer = setTimeout(() => finish(RELEASE_UNANSWERED), RELEASE_TIMEOUT_MS);
+    const disposeWatch = createRoot((dispose) => {
+      createEffect(on(wire.status, (s) => { if (s !== 'open') finish(RELEASE_UNANSWERED); }, { defer: true }));
+      return dispose;
+    });
+    wire.send({ ...frame, corrId });
+    if (wire.status() !== 'open') finish(RELEASE_UNANSWERED);
+  };
+
+  /** Another session is shown: the provider-wait rows and Release answers
+   *  were the last session's (their Release buttons name it, and an agent
+   *  this session lacks would keep its row), so they go, and no earlier
+   *  click's answer writes a row; the next health read plans this one's. */
+  const dropProviderWaitRows = (): void => {
+    latestReleases.forget();
+    setOpsAlerts((prev) => {
+      const next = new Map([...prev].filter(([, a]) => a.kind !== PROVIDER_WAIT && a.kind !== PROVIDER_WAIT_RELEASED));
+      return next.size === prev.size ? prev : next;
+    });
+  };
+
   const [health, setHealth] = createSignal<HealthSnapshot | null>(null);
   const [healthErr, setHealthErr] = createSignal<string | null>(null);
   const healthReads = new HealthReads();
+  /** How many welcomes have come: a health read compares the count when it
+   *  was asked with the count when it is answered (planHealthAlerts'
+   *  welcomedSinceAsked), as a read without a session stamp asked before a
+   *  welcome may be the last session's. */
+  let welcomes = 0;
 
-  const reconcileHealthAlerts = (h: HealthSnapshot): void => {
+  const reconcileHealthAlerts = (h: HealthSnapshot, welcomesWhenAsked: number): void => {
     applyCredentialState(h.credential, 'local');
-    const plan = planHealthAlerts(h, opsAlerts());
+    const plan = planHealthAlerts(h, opsAlerts(), {
+      canRelease: wire.fullAuthority(), shownSession: shownSession(), welcomedSinceAsked: welcomes !== welcomesWhenAsked,
+    });
     for (const key of plan.remove) removeOpsAlert(key);
     for (const u of plan.upsert) {
-      upsertOpsAlert(u.kind, u.agent, u.message, false);
+      upsertOpsAlert(u.kind, u.agent, u.message, false, u.actions, u.planned === true, { keepAt: u.keepAt });
     }
   };
 
   const loadHealth = async (force = false): Promise<void> => {
     if (healthReads.denied && !force) return;
-    if (force) healthReads.denied = false;
+    if (force) healthReads.cleared();
     const scope = panelScope();
     const frameSeqAtStart = credentialFrameSeq;
     const asked = healthReads.ask();
+    const welcomesWhenAsked = welcomes;
     try {
       const res = await fetch(`/healthz${scopeQuery()}`, { credentials: 'same-origin' });
       if (!passedGrant(res.status)) {
@@ -288,7 +397,7 @@ export function App() {
       setHealth(h);
       setHealthErr(null);
       if (scope === 'local') {
-        reconcileHealthAlerts(h);
+        reconcileHealthAlerts(h, welcomesWhenAsked);
         takeLocalUpdate(h.update ?? null);
       }
       else if (h.credential && credentialFrameSeq === frameSeqAtStart) applyCredentialState(h.credential, scope, 'health');
@@ -301,13 +410,14 @@ export function App() {
   const reconcileLocalAlerts = async (): Promise<void> => {
     if (healthReads.denied) return;
     const asked = healthReads.ask();
+    const welcomesWhenAsked = welcomes;
     try {
       const res = await fetch('/healthz', { credentials: 'same-origin' });
       if (passedGrant(res.status)) healthReads.answered(asked);
       if (!res.ok) return;
       const h = (await res.json()) as HealthSnapshot;
       if (!healthReads.takeLocal(asked)) return;
-      reconcileHealthAlerts(h);
+      reconcileHealthAlerts(h, welcomesWhenAsked);
       takeLocalUpdate(h.update ?? null);
     } catch { }
   };
@@ -325,10 +435,10 @@ export function App() {
   const sendUpdateWay = (way: UpdateWay): void => {
     setUpdateDialog(null);
     const status = localUpdate();
-    const command = status === null ? null : commandFor(way, status);
-    if (isObserver() || command === null) return;
+    const request = status === null ? null : pageRequest(way, status);
+    if (isObserver() || request === null) return;
     setMainView('chat');
-    wire.send({ type: 'command', command });
+    wire.send(request);
   };
   const runUpdateWay = (way: UpdateWay): void => {
     if (way === 'restart' || way === 'back') setUpdateDialog(way);
@@ -341,6 +451,15 @@ export function App() {
   createEffect(on(() => wire.observerState(), (state) => {
     if (state === 'observer') void loadHealth(true);
   }));
+  // Whether this client may release a provider wait is known only once the
+  // host has welcomed it: the local alerts are planned again then (and when
+  // it stops being so), so the Release buttons follow what the host will take.
+  // A full client's reads are granted: a denial an observer's read left is
+  // no longer this client's word, so it doesn't stop that read.
+  createEffect(on(() => wire.fullAuthority(), (full) => {
+    if (full) healthReads.cleared();
+    refreshLocalUpdate();
+  }, { defer: true }));
 
   const [branches, setBranches] = createSignal<BranchRow[]>([]);
   const [branchesCurrentId, setBranchesCurrentId] = createSignal<string | null>(null);
@@ -367,6 +486,7 @@ export function App() {
   const [surgeryPending, setSurgeryPending] = createSignal(false);
   const [surgeryResult, setSurgeryResult] = createSignal<SurgeryResultMessage | null>(null);
   let retryAfterQuiesce: { note: string } | null = null;
+  let pendingSurgeryCorrId: string | null = null;
   const [selecting, setSelecting] = createSignal(false);
   const [selected, setSelected] = createSignal<Set<string>>(new Set());
   const [opLog, setOpLog] = createSignal<OperatorLogEntryWire[]>([]);
@@ -379,13 +499,14 @@ export function App() {
     return `${who}: ${body.slice(0, 90)}${body.length > 90 ? '…' : ''}`;
   };
 
-  const beginRollback = (storeId: string, preview?: string): void => {
-    if (!canRollback()) return;
+  const beginRollback = (storeId: string, preview?: string, chosenIn: string | null = shownSession()): void => {
+    if (!canRollback() || chosenIn === null) return;
     const idx = messages.findIndex((m) => m.storeId === storeId);
     const after = idx >= 0 ? messages.slice(idx + 1).filter((m) => m.storeId) : [];
     setSurgeryResult(null);
     setSurgery({
       op: 'rollback',
+      sessionId: chosenIn,
       messageIds: [storeId],
       previews: [
         `new tail → ${idx >= 0 ? previewOf(messages[idx]) : (preview ?? storeId)}`,
@@ -411,11 +532,13 @@ export function App() {
   };
   const beginSuppressSelected = (): void => {
     const ids = [...selected()];
-    if (ids.length === 0) return;
+    const chosenIn = shownSession();
+    if (ids.length === 0 || chosenIn === null) return;
     const byId = new Map(messages.filter((m) => m.storeId).map((m) => [m.storeId!, m]));
     setSurgeryResult(null);
     setSurgery({
       op: 'suppress',
+      sessionId: chosenIn,
       messageIds: ids,
       previews: ids.map((id) => { const m = byId.get(id); return m ? previewOf(m) : id; }),
     });
@@ -424,10 +547,11 @@ export function App() {
   const sendSurgery = (req: SurgeryRequest, note: string): void => {
     setSurgeryPending(true);
     const corrId = `srg-${Date.now()}`;
+    pendingSurgeryCorrId = corrId;
     if (req.op === 'rollback') {
-      wire.send({ type: 'rollback', messageId: req.messageIds[0], ...(note ? { note } : {}), corrId });
+      wire.send({ type: 'rollback', messageId: req.messageIds[0], sessionId: req.sessionId, ...(note ? { note } : {}), corrId });
     } else {
-      wire.send({ type: 'suppress', messageIds: req.messageIds, ...(note ? { note } : {}), corrId });
+      wire.send({ type: 'suppress', messageIds: req.messageIds, sessionId: req.sessionId, ...(note ? { note } : {}), corrId });
     }
   };
   const confirmSurgery = (note: string): void => {
@@ -464,6 +588,8 @@ export function App() {
     }
   };
   const onSurgeryResult = (r: SurgeryResultMessage): void => {
+    if (r.corrId !== pendingSurgeryCorrId) return;
+    pendingSurgeryCorrId = null;
     setSurgeryPending(false);
     setSurgeryResult(r);
     if (r.ok) clearSelection();
@@ -474,6 +600,30 @@ export function App() {
     retryAfterQuiesce = null;
     setSurgery(null);
     setSurgeryResult(null);
+  };
+  const stampFor = (scope: string, chosenIn: string | undefined): { sessionId?: string } =>
+    isChildScope(scope) ? {} : { sessionId: chosenIn ?? '' };
+  const panelKey = (): string =>
+    isChildScope(panelScope()) ? `child|${panelScope()}` : `local|${shownSession() ?? ''}`;
+  const dropWhatWasPrepared = (): void => {
+    retryAfterQuiesce = null;
+    pendingSurgeryCorrId = null;
+    setSurgery(null);
+    setSurgeryResult(null);
+    setSurgeryPending(false);
+    clearSelection();
+    pendingHistoryCorr = null;
+    setHistoryLoading(false);
+    setBulkRemaining(0);
+    setBranches([]);
+    setBranchesCurrentId(null);
+    if (isChildScope(panelScope())) return;
+    setSettingsLoaded(false);
+    setSettingsState(null);
+    setPinsLoaded(false);
+    setPinsState(null);
+    if (sidebarTab() === 'settings') refreshSettings();
+    if (sidebarTab() === 'pins') refreshPins();
   };
   const refreshOpLog = (): void => {
     if (!features().has('operator-log')) return;
@@ -532,9 +682,43 @@ export function App() {
 
   const [pinsState, setPinsState] = createSignal<PinsState | null>(null);
   const [pinsLoaded, setPinsLoaded] = createSignal(false);
+  /** The pin picker's candidates: the host's, each with its loaded row's
+   *  whole text locally, where the transcript is the same session's (a
+   *  local pins answer for another session is dropped). */
+  const pinCandidates = () => {
+    const listed = pinsState()?.candidates ?? [];
+    return panelScope() === 'local' ? withLoadedText(listed, messages) : listed;
+  };
   const refreshPins = (): void => {
     setPinsLoaded(false);
     wire.send({ type: 'request-pins', scope: panelScope() });
+  };
+
+  /** Bumped at each undo, redo or shed on the window of the agent the
+   *  panels show (WindowFrames, DQ-4): the panels built from what that
+   *  window holds (Context's makeup and coverage, the compiled context)
+   *  read again when it moves, and so do the pins, whose candidates leave
+   *  an undone row out. */
+  const [windowEpoch, setWindowEpoch] = createSignal(0);
+  const readWindowPanels = (): void => {
+    setWindowEpoch((n) => n + 1);
+    if (sidebarTab() === 'pins') refreshPins();
+  };
+  /** The panels' scope and the agent they answer for: they ask by scope
+   *  alone, so locally the conversation agent, and for a fleet child the
+   *  agent its pins or settings answer named. Another of the child's agents
+   *  moving its window asks again (WindowFrames), and an answer naming
+   *  another agent reads the panels again. */
+  const shownPanels = () => ({
+    scope: panelScope(),
+    agent: isChildScope(panelScope())
+      ? pinsState()?.agent ?? settingsState()?.agent
+      : conversationAgentOf(welcome()),
+  });
+  /** Mark the transcript's rows from `fromIndex` on as the server says an
+   *  undo left them: in the conversation agent's window, or out of it. */
+  const applyUndoneMarks = (marks: UndoneMarksMessage): void => {
+    setMessages(produce((arr) => applyUndoneMarksTo(arr, marks)));
   };
 
   const [mounts, setMounts] = createSignal<Mount[]>([]);
@@ -726,16 +910,25 @@ export function App() {
       return;
     }
     setProtoMismatch(null);
+    welcomes++;
     setWelcome(msg);
     if (panelScope() !== 'local' && !msg.childTrees.some((c) => c.name === panelScope())) {
       changePanelScope('local');
     }
-    if (welcomeSessionId !== null && msg.session.id !== welcomeSessionId) {
+    const firstWelcome = shownSession() === null;
+    const otherSession = !firstWelcome && msg.session.id !== shownSession();
+    if (otherSession) {
       clearMcpl();
       if (sidebarTab() === 'mcp') refreshMcpl();
       closePanel();
+      dropProviderWaitRows();
     }
-    welcomeSessionId = msg.session.id;
+    if (msg.session.id !== shownSession()) dropWhatWasPrepared();
+    setShownSession(msg.session.id);
+    // The provider-wait rows were dropped with the last session's, or (the
+    // first welcome) none was planned yet, as a read answered before it may
+    // be another session's: read the waits that hold this one's agents now.
+    if (otherSession || firstWelcome) refreshLocalUpdate();
     const key = `${msg.session.id}/${msg.branch.id}`;
     const entries = msg.messages.map(entryToMessage);
 
@@ -803,7 +996,6 @@ export function App() {
     queueScroll();
   };
 
-  const HISTORY_PAGE_CAP = 500;
   const [bulkRemaining, setBulkRemaining] = createSignal(0);
   const [bulkLoaded, setBulkLoaded] = createSignal(0);
 
@@ -813,7 +1005,7 @@ export function App() {
     const corrId = `h${++historyCorrSeq}`;
     pendingHistoryCorr = corrId;
     setHistoryLoading(true);
-    wire.send({ type: 'request-history', corrId, beforeIndex: info.startIndex, limit: Math.min(limit, HISTORY_PAGE_CAP) });
+    wire.send({ type: 'request-history', corrId, beforeIndex: info.startIndex, limit: Math.min(limit, HISTORY_PAGE_MAX) });
     window.clearTimeout(pendingHistoryTimer);
     pendingHistoryTimer = window.setTimeout(() => {
       if (pendingHistoryCorr === corrId) {
@@ -830,7 +1022,7 @@ export function App() {
     const want = Math.min(n, info.startIndex);
     setBulkLoaded(0);
     setBulkRemaining(want);
-    requestOlder(Math.min(want, HISTORY_PAGE_CAP));
+    requestOlder(Math.min(want, HISTORY_PAGE_MAX));
   };
   const stopLoadOlder = (): void => { setBulkRemaining(0); };
 
@@ -839,6 +1031,10 @@ export function App() {
     pendingHistoryCorr = null;
     window.clearTimeout(pendingHistoryTimer);
     setHistoryLoading(false);
+    if (msg.sessionId !== shownSession()) {
+      setBulkRemaining(0);
+      return;
+    }
     const fresh = msg.entries.filter((e) => !(e.id && knownIds.has(e.id)));
     for (const e of fresh) if (e.id) knownIds.add(e.id);
     const prevScrollHeight = scrollPane?.scrollHeight ?? 0;
@@ -855,7 +1051,7 @@ export function App() {
     setBulkLoaded((v) => v + msg.entries.length);
     setBulkRemaining(remaining);
     if (remaining > 0 && msg.startIndex > 0 && msg.entries.length > 0) {
-      requestOlder(Math.min(remaining, HISTORY_PAGE_CAP));
+      requestOlder(Math.min(remaining, HISTORY_PAGE_MAX));
     } else if (remaining > 0) {
       setBulkRemaining(0);
     }
@@ -998,7 +1194,7 @@ export function App() {
   };
 
   const cancelSubagent = (name: string, childName?: string): void => {
-    wire.send({ type: 'cancel-subagent', name, ...(childName ? { childName } : {}) });
+    wire.send({ type: 'cancel-subagent', name, ...(childName ? { childName } : { sessionId: shownSession() ?? '' }) });
   };
 
   const fleetStop = (name: string): void => {
@@ -1047,6 +1243,10 @@ export function App() {
     for (const r of roots) visit(r);
   };
 
+  // The frames a closed socket missed can have moved the window the panels
+  // show: the next socket's welcome reads them again (WindowFrames).
+  createEffect(() => { if (wire.status() === 'reconnecting') windowFrames.disconnected(); });
+
   onMount(() => {
     const detach = wire.onMessage((msg) => {
       if (treesShown()) treeStore.ingest(msg);
@@ -1084,12 +1284,18 @@ export function App() {
           setMcplToolClasses(toolClasses);
         },
         setSettings: (state) => {
+          if (!isChildScope(panelScope()) && state.sessionId !== shownSession()) return;
+          const before = shownPanels();
           setSettingsLoaded(true);
           setSettingsState(state);
+          windowFrames.named(before, shownPanels(), { readPanels: readWindowPanels });
         },
         setPins: (state) => {
+          if (!isChildScope(panelScope()) && state.sessionId !== shownSession()) return;
+          const before = shownPanels();
           setPinsLoaded(true);
           setPinsState(state);
+          windowFrames.named(before, shownPanels(), { readPanels: readWindowPanels });
         },
         setMounts: (loaded, moduleLoaded, list) => {
           setMountsLoaded(loaded);
@@ -1128,6 +1334,11 @@ export function App() {
         setOperatorLog: (entries, path) => { setOpLog(entries); setOpLogPath(path); setOpLogLoading(false); },
         onOperatorAction: () => { if (panelMode() === 'branches') refreshOpLog(); },
         onCommandAnswer: refreshLocalUpdate,
+        answersEarlierSession: (corrId) => latestReleases.answersEarlierSession(corrId),
+        shownPanels,
+        readPanels: readWindowPanels,
+        askPanelsAgent: () => { refreshPins(); refreshSettings(); },
+        applyUndoneMarks,
       });
     });
     onCleanup(() => {
@@ -1244,9 +1455,13 @@ export function App() {
       </Show>
       <ReconnectBanner status={wire.status()} />
       <OpsAlertStrip
-        alerts={alertList()}
+        alerts={withReleaseGated(alertList(), wire.fullAuthority())}
         onDismiss={removeOpsAlert}
-        onAction={(alert, id) => runCredentialAction(id, alert.scope ?? 'local')}
+        onAction={(alert, id) => {
+          const release = providerWaitRelease(alert, id);
+          if (release) releaseProviderWait(release, releasesUnreadableRecordsHold(id));
+          else runCredentialAction(id, alert.scope ?? 'local');
+        }}
       />
       <UpdateBanner
         status={localUpdate()}
@@ -1342,7 +1557,7 @@ export function App() {
                         type="button"
                         class="px-1.5 py-0.5 rounded border border-neutral-800 hover:border-neutral-600 hover:text-neutral-200 disabled:text-neutral-700"
                         disabled={historyLoading()}
-                        title={`load the ${Math.min(n, historyInfo()?.startIndex ?? 0).toLocaleString()} older messages just above (500 per request)`}
+                        title={`load the ${Math.min(n, historyInfo()?.startIndex ?? 0).toLocaleString()} older messages just above (${HISTORY_PAGE_MAX} per request)`}
                         onClick={() => loadOlder(n)}
                       >{n >= 1000 ? `${n / 1000}k` : n}</button>
                     )}</For>
@@ -1372,6 +1587,7 @@ export function App() {
             <For each={messages}>{(m) => (
               <MessageRow
                 storeId={m.storeId}
+                undone={!!m.undone}
                 canRollback={canRollback() && !!m.storeId}
                 canSuppress={canSuppress() && !!m.storeId}
                 selecting={selecting()}
@@ -1388,8 +1604,10 @@ export function App() {
             </Show>}>
               <ContextDocument
                 scope={panelScope()}
+                session={shownSession()}
+                refreshKey={windowEpoch()}
                 canRollback={canRollback() && panelScope() === 'local'}
-                onRollback={(id, preview) => beginRollback(id, preview)}
+                onRollback={(id, preview, chosenIn) => beginRollback(id, preview, chosenIn)}
               />
             </Show>
           </div>
@@ -1529,35 +1747,41 @@ export function App() {
                 onSetEnv={(id, env) => wire.send({ type: 'mcpl-set-env', id, env })}
               />
             </Show>
-            <Show when={sidebarTab() === 'settings'}>
-              <SettingsPanel
-                loaded={settingsLoaded()}
-                state={settingsState()}
-                scope={panelScope()}
-                onRefresh={refreshSettings}
-                onApply={(patch) => wire.send({ type: 'settings-update', scope: panelScope(), ...patch })}
-                onReset={(keys, persist) =>
-                  wire.send({ type: 'settings-reset', scope: panelScope(), ...(keys ? { keys } : {}), persist })}
-                onCancelTransition={() => wire.send({ type: 'settings-cancel-transition', scope: panelScope() })}
-                onDryContext={(ctx) => { setDryContext(ctx as DryContextData); setMainView('dry'); }}
-              />
+            <Show when={sidebarTab() === 'settings' ? panelKey() : null} keyed>
+              {(_shown) => (
+                <SettingsPanel
+                  loaded={settingsLoaded()}
+                  state={settingsState()}
+                  scope={panelScope()}
+                  onRefresh={refreshSettings}
+                  onApply={(patch) => wire.send({ type: 'settings-update', scope: panelScope(), ...stampFor(panelScope(), settingsState()?.sessionId), ...patch })}
+                  onReset={(keys, persist) =>
+                    wire.send({ type: 'settings-reset', scope: panelScope(), ...stampFor(panelScope(), settingsState()?.sessionId), ...(keys ? { keys } : {}), persist })}
+                  onCancelTransition={() => wire.send({ type: 'settings-cancel-transition', scope: panelScope(), ...stampFor(panelScope(), settingsState()?.sessionId) })}
+                  onDryContext={(ctx) => { setDryContext(ctx as DryContextData); setMainView('dry'); }}
+                />
+              )}
             </Show>
-            <Show when={sidebarTab() === 'pins'}>
-              <PinsPanel
-                loaded={pinsLoaded()}
-                state={pinsState()}
-                agent={pinsState()?.agent}
-                candidates={panelScope() === 'local'
-                  ? messages
-                      .filter((m) => m.index !== undefined && m.id)
-                      .map<PinCandidate>((m) => ({
-                        id: m.id, index: m.index!, participant: m.participant, text: m.text ?? '',
-                      }))
-                  : pinsState()?.candidates ?? []}
-                onRefresh={refreshPins}
-                onAdd={(input) => wire.send({ type: 'pin-add', scope: panelScope(), ...input })}
-                onRemove={(pinId) => wire.send({ type: 'pin-remove', scope: panelScope(), pinId })}
-              />
+            <Show when={sidebarTab() === 'pins' ? panelKey() : null} keyed>
+              {(_shown) => (
+                <PinsPanel
+                  loaded={pinsLoaded()}
+                  state={pinsState()}
+                  agent={pinsState()?.agent}
+                  // The server's list for every scope: it leaves out the rows
+                  // a pin on would hold nothing (an undone row, another
+                  // resident's; on a legacy window, which reads no stamp, the
+                  // rows the resident's view leaves out instead: held
+                  // traffic, suppressed rows, another agent's stored
+                  // injections), which the transcript doesn't tell apart.
+                  // Locally, a row the transcript has loaded is filtered on
+                  // its whole text (withLoadedText).
+                  candidates={pinCandidates()}
+                  onRefresh={refreshPins}
+                  onAdd={(input) => wire.send({ type: 'pin-add', scope: panelScope(), ...stampFor(panelScope(), pinsState()?.sessionId), ...input })}
+                  onRemove={(pinId) => wire.send({ type: 'pin-remove', scope: panelScope(), ...stampFor(panelScope(), pinsState()?.sessionId), pinId })}
+                />
+              )}
             </Show>
             <Show when={sidebarTab() === 'files'}>
               <FilesPanel
@@ -1573,7 +1797,7 @@ export function App() {
               />
             </Show>
             <Show when={sidebarTab() === 'context'}>
-              <ContextPanel scope={panelScope()} />
+              <ContextPanel scope={panelScope()} refreshKey={windowEpoch()} />
             </Show>
             <Show when={sidebarTab() === 'health'}>
               <HealthPanel
@@ -1631,6 +1855,7 @@ interface HandlerHooks {
   setOpenFile: (file: FileViewer) => void;
   onOpsAlert: (event: { [k: string]: unknown }) => void;
   setBranchesList: (branches: BranchRow[], currentId: string) => void;
+  /** React to a server-side branch switch (checkout, restore, branchto, a rollback). */
   onBranchChanged: (branch: { id: string; name: string }) => void;
   setHostMode: (hostMode: HostModeSnapshot | null) => void;
   requestHostMode: () => void;
@@ -1640,17 +1865,32 @@ interface HandlerHooks {
   setOperatorLog: (entries: OperatorLogEntryWire[], path?: string) => void;
   onOperatorAction: () => void;
   onCommandAnswer: () => void;
+  /** Whether a reply answers a Release clicked before the page last showed
+   *  another session: the chat leaves it out, as the strip dropped that
+   *  session's rows. */
+  answersEarlierSession: (corrId: string | undefined) => boolean;
+  /** The panels' scope and the agent they answer for (WindowFrames). */
+  shownPanels: () => ShownPanels;
+  /** An undo, a redo or a shed on the shown agent's window: the panels built from it read again. */
+  readPanels: () => void;
+  /** A fleet child's other agent moved its window: ask which agent its panels answer for. */
+  askPanelsAgent: () => void;
+  /** Apply an undone-marks frame to the transcript. */
+  applyUndoneMarks: (marks: UndoneMarksMessage) => void;
 }
 
 function staleScope(msgScope: string | undefined, current: string): boolean {
   return msgScope !== undefined && msgScope !== current;
 }
 
+const windowFrames = new WindowFrames();
+
 function handleServerMessage(
   msg: WebUiServerMessage,
   _wire: WireClient,
   hooks: HandlerHooks,
 ): void {
+  windowFrames.take(msg as unknown as { type: string; [k: string]: unknown }, hooks.shownPanels(), hooks);
   switch (msg.type) {
     case 'welcome': {
       hooks.applyWelcome(msg);
@@ -1689,6 +1929,7 @@ function handleServerMessage(
       applyStreamEnded(msg.agentName, hooks, hooks.conversationAgent());
       return;
     case 'command-result': {
+      if (hooks.answersEarlierSession(msg.corrId)) return;
       hooks.appendMessage({
         id: nextMessageId(),
         participant: 'command',
@@ -1701,6 +1942,9 @@ function handleServerMessage(
     }
     case 'branch-changed':
       hooks.onBranchChanged(msg.branch);
+      return;
+    case 'undone-marks':
+      // windowFrames took it, above.
       return;
     case 'branches-list':
       hooks.setBranchesList(msg.branches, msg.currentId);
@@ -1759,6 +2003,7 @@ function handleServerMessage(
       return;
     case 'error':
       console.warn('[server error]', msg.message);
+      if (hooks.answersEarlierSession(msg.corrId)) return;
       hooks.appendMessage({
         id: nextMessageId(),
         participant: 'system',
@@ -1866,6 +2111,8 @@ type ToolResultInfo = { text: string; isError?: boolean; truncated?: boolean };
 
 function MessageRow(props: {
   storeId?: string;
+  /** The row is out of the conversation agent's window as an undone turn's: dimmed and labelled. */
+  undone?: boolean;
   canRollback: boolean;
   canSuppress: boolean;
   selecting: boolean;
@@ -1876,14 +2123,20 @@ function MessageRow(props: {
 }) {
   const actionable = (): boolean => !!props.storeId && (props.canRollback || props.canSuppress);
   return (
-    <div class={`group relative ${actionable() ? 'pr-2' : ''} ${props.selected ? 'ring-1 ring-rose-800/70 rounded bg-rose-950/10' : ''}`}>
+    <div class={`group relative ${actionable() ? 'pr-2' : ''} ${props.selected ? 'ring-1 ring-rose-800/70 rounded bg-rose-950/10' : ''} ${props.undone ? 'opacity-50' : ''}`}>
+      <Show when={props.undone}>
+        <div
+          class="text-[10px] font-mono text-amber-300/80 mb-0.5"
+          title="Out of the agent's context as an undone turn's: an undo (which /redo can reverse until the agent's next turn, a branch move or a restart, as agent-framework keeps the redo in memory only) or a shed after a refusal or failed inference (which it can't). Its next request is built without it; the record keeps it."
+        >undone · not in the agent's context</div>
+      </Show>
       <Show when={actionable()}>
         <div class={`absolute right-0 top-0 z-10 flex gap-1 ${props.selecting ? '' : 'opacity-0 group-hover:opacity-100 focus-within:opacity-100'} transition-opacity`}>
           <Show when={props.canRollback && !props.selecting}>
             <button
               type="button"
               class="px-1.5 py-0.5 rounded border bg-neutral-900/95 border-neutral-700 text-neutral-400 hover:border-amber-700 hover:text-amber-200 text-[10px] font-mono leading-tight shadow"
-              title="roll back: fork the chronicle here and make this message the tail of the live branch (the current branch keeps everything after it)"
+              title="roll back: fork the chronicle at this message, or, on a presented window, at the write that showed it to the agent, and make the fork the live branch (the current branch keeps everything after it; rows shown to the agent in the same write as this message stay in its context, and rows stored before it was shown re-enter it at its next turn — the result says how many; a row another resident stored before that write stays on the fork too, in neither count)"
               onClick={props.onRollback}
             >⏪ roll back</button>
           </Show>
@@ -2300,10 +2553,10 @@ const COMMANDS: CommandHint[] = [
   { name: '/budget', blurb: 'show or set stream token budget' },
   { name: '/branches', blurb: 'list Chronicle branches' },
   { name: '/checkout', blurb: 'switch to named branch' },
-  { name: '/checkpoint', blurb: 'save current state as named checkpoint' },
-  { name: '/restore', blurb: 'switch to checkpoint' },
-  { name: '/undo', blurb: 'revert before last agent turn' },
-  { name: '/redo', blurb: 're-apply last undone action' },
+  { name: '/checkpoint', blurb: "save the record's position (its last row, an undone one included)" },
+  { name: '/restore', blurb: 'roll back to checkpoint, or to its branch head' },
+  { name: '/undo', blurb: "take the agent's last turn out of its window" },
+  { name: '/redo', blurb: 'put the undone turn back in its window' },
   { name: '/nudge', blurb: 'run inference on current context, no new events' },
   { name: '/history', blurb: 'recent messages' },
   { name: '/lessons', blurb: 'list active lessons' },
@@ -2313,6 +2566,7 @@ const COMMANDS: CommandHint[] = [
   { name: '/mcp', blurb: 'list/add/remove/env MCPL servers' },
   { name: '/tools', blurb: 'each tool\'s effective class and its source' },
   { name: '/fleet', blurb: 'list/peek/stop/restart fleet children' },
+  { name: '/release-provider-wait', blurb: 'lift a provider\'s stated retry-after wait: [agent] [model|*]' },
   { name: '/clear', blurb: 'clear conversation display' },
   { name: '/quit', blurb: 'export lessons + exit' },
 ];
