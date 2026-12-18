@@ -14,22 +14,23 @@
   },
   "agentFramework": {
     "name": "@animalabs/agent-framework",
-    "version": "0.34.0",
-    "commit": "2ca607ce85ce63b3c93ed9e1dd6bc14da1120658",
-    "tree": "85122764a5f0e459a200790b9b361c653720c225",
-    "branch": "bundle-memory",
+    "version": "0.37.2",
+    "commit": "b60f1e4e8c4202d7aec7cb29429af471ea897e9e",
+    "tree": "4b6cfc184ed908b62a0466092a2a7873aae3d7db",
+    "ancestor": "cd3eec50e7e22141a63808e77e7a390c0c0a63bd",
+    "branch": "port/bundle-memory-upstream",
     "source": "https://github.com/theaspirational/agent-framework.git",
     "buildLock": "af-build.package-lock.json",
-    "tarballPath": ".pilot/animalabs-agent-framework-0.34.0.tgz",
-    "tarballIntegrity": "sha512-4Kz2VEkyil7/HimlHPFrzvOAcx4w8pOcNUDtiXO3yc/cwa2K6/am2BnCVpbkZl8QbnuKtglJ2wti5IUFEcLx7A==",
-    "installedTreeDigest": "d9b08ad723374ed36eae923326ed0f9e2a3a0eff8ebc9eef20e28550210437ae"
+    "tarballPath": ".pilot/animalabs-agent-framework-0.37.2.tgz",
+    "tarballIntegrity": "sha512-+o3OmidLKlSq7j265o6OdvGRdxWXMDtIgCQg/M4XyVZpyq/B7pRLEMuudEfW1pS5Q5kLU5lODQGbwyg3qRdrAA==",
+    "installedTreeDigest": "cab225f48f23a1708dbb2b500db6040d03e586cd80d166355018db7c6de1f692"
   },
   "npm": {
     "@animalabs/context-manager": {
-      "version": "0.27.0",
-      "integrity": "sha512-7keQwf/WeKyK4uhvJ46Cf984he82/Xp3QV6RsRAP9zXF/3sxAfUvnJEncYWzhbNkrPLbn4aSXmj7//walEN1VQ==",
-      "gitHead": "5cd5e17d6553fb814875a02eca6945763da65f17",
-      "treeDigest": "dac1a6024803c04b8c31b4ae9cbf50f16c8bdcb1a06e1f94e45abfaf9023f158"
+      "version": "0.30.1",
+      "integrity": "sha512-d0IRF7Bwz59n+ctfe2Xjos4aOXMNtgbSzEDEYbgoGKa5LD0dl7/jSDwA6NCkyTyGgOPIkAXMgoHdVMqiGnhGOw==",
+      "gitHead": "b1caec86bbd90ecdbc3825858efe09ace63f350f",
+      "treeDigest": "1aced003e516204c8779d4ebacc7c525872682cc179ef0745940cc84e6afc88c"
     },
     "@animalabs/membrane": {
       "version": "0.10.4",
@@ -38,11 +39,11 @@
       "treeDigest": "3fb10e98fb2c8e32aa1fdb0134275af24334fc761f27796e8f28543370fcc357"
     },
     "@animalabs/chronicle": {
-      "version": "0.6.0",
-      "integrity": "sha512-qKfVoXkhDqdTHma6PFDeIwxFlyfzKXs3Za4LtwHHLnHFGI1meokivpb3wHdT2boTGMvJBNr+xKEbL/Y/BhHY5A==",
-      "gitHead": "d2e95c558953729692405f1ca6329593180261a8",
-      "treeDigest": "641e04a1125848887223e89d167005f819b4917a1f8357a7d7470ca859446db1",
-      "linuxX64AddonSha256": "2ef50d02648b1ab9bdf7aeb538b6905262abab073c25af2a6b3a7a684fe1977c"
+      "version": "0.8.1",
+      "integrity": "sha512-n+w/3ID+9PBYVktfHjVY3qtSxxcC4hfliM73dv8EFRYC/xOM1ZHh35HA5LIbAhHcPQdUcZHRpYmzf30mxvDn9w==",
+      "gitHead": "4e572fc5b07b37c4f1b3a219bd61c33c581caa7b",
+      "treeDigest": "7570c794f32b8530ec091ff639137caafc1b719ea5e0549c07199a65e7d9e78d",
+      "linuxX64AddonSha256": "573c4dc85b023f45fc84114f5146e9f01cba535ddf139b2a9bb24d3adf33905f"
     }
   },
   "okfy": {
