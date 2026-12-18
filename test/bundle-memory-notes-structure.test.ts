@@ -12,11 +12,16 @@ import {
 } from '../extensions/bundle-memory/okfy.js';
 import { continuationCreate, linkedConceptIds, unlinkedCreate } from '../extensions/bundle-memory/notes-structure.js';
 import {
+  IDLE_FOLD_TASK_MAX_READS,
   MAX_REVIEW_TREE_ENTRIES,
   ReviewDecisionError,
+  buildIdleFoldTaskList,
+  nativeCorrectionText,
   parseReadBeforeWriteStep,
   reviewTreeAnswer,
 } from '../extensions/bundle-memory/review-runner.js';
+import { BundleStore } from '../extensions/bundle-memory/bundle-store.js';
+import { foldTimelineText, timelineFoldState } from '../extensions/bundle-memory/timeline-file.js';
 
 const dirs: string[] = [];
 afterEach(() => {
@@ -339,5 +344,167 @@ describe('idle move: the OKFy side', () => {
     }
     await expect(moveMemory(answering(receipt), 'core/old', bases, OP, 'notes/new')).rejects.toThrow('only a notes/ page');
     await expect(moveMemory(answering(receipt), 'notes/old', bases, OP, 'notes/old')).rejects.toThrow('only a notes/ page');
+  });
+});
+
+describe('idle fold: the plan entry "folded"', () => {
+  const SHA = 'a'.repeat(64);
+  const TL = 'notes/timeline/2026-11/20261101t100000z--20261101t110000z-idle';
+  const TL2 = 'notes/timeline/2026-11/20261102t100000z--20261102t110000z-idle';
+  const idle = (raw: string, opts: { folds?: boolean; deletes?: boolean; moves?: boolean; late?: boolean } = { folds: true }) =>
+    parseReadBeforeWriteStep(raw, 6, { tolerant: true, ...opts });
+  const write = (path: string) => ({ path, mode: 'update', baseSha256: SHA, content: 'x' });
+  const plan = (folded: unknown, ...updates: Array<Record<string, unknown>>) =>
+    JSON.stringify({ action: 'plan', summary: 's', candidates: ['c'], updates: updates.length ? updates : [write('notes/topic')], folded });
+  const codeOf = (fn: () => unknown) => {
+    try { fn(); } catch (err) { return err instanceof ReviewDecisionError ? `${err.code}${err.detail ? `/${err.detail}` : ''}` : String(err); }
+    return 'accepted';
+  };
+
+  test('a list of timeline pages goes to the plan\'s own list; empty or null is none; without the option it is ignored', () => {
+    expect(idle(plan([TL, ` ${TL2} `]))).toEqual({ action: 'plan', summary: 's', candidates: ['c'],
+      updates: [{ path: 'notes/topic', mode: 'update', baseSha256: SHA, content: 'x' }], folded: [TL, TL2] });
+    expect(idle(plan([]))).not.toHaveProperty('folded');
+    expect(idle(plan(null))).not.toHaveProperty('folded');
+    // Off (or a late pass): an unknown key in tolerant mode, as before.
+    expect(idle(plan([TL]), {})).not.toHaveProperty('folded');
+    expect(idle(plan(['core/x']), {})).not.toHaveProperty('folded');
+    expect(codeOf(() => idle(plan([TL]), { folds: true, late: true }))).toBe('accepted');
+  });
+
+  test('what "folded" may hold: at most 20 distinct timeline page IDs that no other entry names', () => {
+    expect(codeOf(() => idle(plan(TL)))).toBe('field-invalid/folded:type');
+    expect(codeOf(() => idle(plan({ id: TL })))).toBe('field-invalid/folded:type');
+    expect(codeOf(() => idle(plan([TL, 7])))).toBe('field-invalid/folded[1]:type');
+    expect(codeOf(() => idle(plan(['  '])))).toBe('field-invalid/folded[0]:type');
+    const many = Array.from({ length: 21 }, (_, n) => `notes/timeline/2026-11/p${String(n).padStart(2, '0')}`);
+    expect(codeOf(() => idle(plan(many)))).toBe('field-invalid/folded:21>20');
+    expect(codeOf(() => idle(plan(many.slice(0, 20))))).toBe('accepted');
+    expect(codeOf(() => idle(plan(['notes/topic-two'])))).toBe('path-refused/folded-fold-scope');
+    expect(codeOf(() => idle(plan(['core/rule'])))).toBe('path-refused/folded-fold-scope');
+    expect(codeOf(() => idle(plan(['dna/10-fixture'])))).toMatch(/^path-refused\/folded-/);
+    expect(codeOf(() => idle(plan(['notes/timeline/2026-11/X.md'])))).toMatch(/^path-refused\/folded-/);
+    expect(codeOf(() => idle(plan([TL, TL])))).toBe('conflicting-fields');
+    // A timeline page the plan updates (the model may not write it) or names otherwise is not also folded.
+    expect(codeOf(() => idle(plan([TL], write('notes/topic'), write(TL))))).toMatch(/^(conflicting-fields|path-refused)/);
+  });
+
+  test('only a plan carries "folded": a no_change or a lookup that carries it is refused', () => {
+    const noChange = JSON.stringify({ action: 'no_change', summary: 's', candidates: ['c'], folded: [TL] });
+    const lookup = JSON.stringify({ action: 'lookup', candidates: ['c'], shows: [TL], folded: [TL] });
+    expect(codeOf(() => idle(noChange))).toBe('conflicting-fields');
+    expect(codeOf(() => idle(lookup))).toBe('conflicting-fields');
+    expect(codeOf(() => idle(noChange, {}))).toBe('accepted');
+    expect(codeOf(() => idle(lookup, {}))).toBe('accepted');
+  });
+
+  test('the correction names the fold rule under its own prompt key', () => {
+    const text = nativeCorrectionText('plan-fold-refused', 2);
+    expect(text).toContain('plan-fold-refused');
+    expect(text).toContain('"folded"');
+  });
+});
+
+describe('idle fold: the frontmatter of a timeline page', () => {
+  const BODY = '\n# Idle Review\n\nfolded: false is only text here.\n\n---\n\nMore body.\n';
+  const page = (front: string) => `---\ntype: timeline\ntitle: "Idle Review"\n${front}---${BODY}`;
+
+  test('timelineFoldState: false or no key is unfolded, true is folded, anything else is unreadable', () => {
+    expect(timelineFoldState(page('folded: false\n'))).toBe('unfolded');
+    expect(timelineFoldState(page(''))).toBe('unfolded');
+    expect(timelineFoldState(page('folded: true\n'))).toBe('folded');
+    expect(timelineFoldState(page('folded:true  \n'))).toBe('folded');
+    expect(timelineFoldState(page('folded: yes\n'))).toBeNull();
+    expect(timelineFoldState(page('folded:\n'))).toBeNull();
+    expect(timelineFoldState(page('folded: false\nfolded: false\n'))).toBeNull();
+    expect(timelineFoldState('No frontmatter.\nfolded: false\n')).toBeNull();
+    expect(timelineFoldState('---\nfolded: false\n')).toBeNull();
+    expect(timelineFoldState(page('folded: false\n').replace(/\n/g, '\r\n'))).toBeNull();
+  });
+
+  test('foldTimelineText: the one line is rewritten or added; every other byte, the body included, is kept', () => {
+    const before = page('folded: false\nsource: x\n');
+    const after = foldTimelineText(before)!;
+    expect(after).toBe(page('folded: true\nsource: x\n'));
+    expect(after.slice(after.indexOf('\n---\n') + 4)).toBe(before.slice(before.indexOf('\n---\n') + 4));
+    expect(timelineFoldState(after)).toBe('folded');
+    expect(foldTimelineText(page(''))).toBe(page('folded: true\n'));
+    // A page with nothing but the frontmatter.
+    expect(foldTimelineText('---\ntype: timeline\n---')).toBe('---\ntype: timeline\nfolded: true\n---');
+    expect(foldTimelineText(page('folded: true\n'))).toBeNull();
+    expect(foldTimelineText(page('folded: maybe\n'))).toBeNull();
+    expect(foldTimelineText('plain text')).toBeNull();
+  });
+
+  test('BundleStore.conceptFrontmatter: the head of a notes/ page on disk, never its body', () => {
+    const root = bundle({
+      'notes/timeline/2026-11/a.md': page('folded: false\n'),
+      'notes/plain.md': 'No frontmatter here.\n',
+      'notes/open.md': '---\ntype: x\nnever closed\n',
+    });
+    const store = new BundleStore({ bundlePath: root, coreDir: 'core', notesDir: 'notes', dnaSha256: 'a'.repeat(64) } as never);
+    expect(store.conceptFrontmatter('notes/timeline/2026-11/a')).toBe('---\ntype: timeline\ntitle: "Idle Review"\nfolded: false\n---\n');
+    expect(store.conceptFrontmatter('notes/plain')).toBeNull();
+    expect(store.conceptFrontmatter('notes/open')).toBeNull();
+    expect(store.conceptFrontmatter('notes/missing')).toBeNull();
+    expect(store.conceptFrontmatter('notes/timeline/2026-11/a', 20)).toBeNull();
+    expect(() => store.conceptFrontmatter('core/rule')).toThrow();
+    expect(() => store.conceptFrontmatter('notes/../x')).toThrow();
+  });
+});
+
+describe('idle fold: the Host task list', () => {
+  const tl = (day: number) => `notes/timeline/2026-11/202611${String(day).padStart(2, '0')}t100000z--202611${String(day).padStart(2, '0')}t110000z-idle`;
+  const concept = (id: string, title: string, bytes?: number) => ({ id, type: 'note', title, ...(bytes !== undefined ? { bytes } : {}) });
+  const head = (folded: string | null) => (folded === null ? '---\ntype: timeline\n---\n' : `---\ntype: timeline\nfolded: ${folded}\n---\n`);
+
+  test('nothing to list is no list', () => {
+    expect(buildIdleFoldTaskList({ concepts: [] }, () => null, 4000)).toBeNull();
+    expect(buildIdleFoldTaskList({ concepts: [concept(tl(1), 'One'), concept('notes/a', 'A')] }, () => head('true'), undefined)).toBeNull();
+    // The pinned OKFy listing reports no sizes: no oversized part, whatever maxNoteBytes says.
+    expect(buildIdleFoldTaskList({ concepts: [concept('notes/a', 'A')] }, () => null, 10)).toBeNull();
+  });
+
+  test('the oldest unfolded timeline pages first, at most ten, with titles; folded, unreadable or failing heads are left out', () => {
+    const days = [14, 3, 1, 2, 5, 6, 7, 8, 9, 10, 11, 12, 13, 4];
+    const folded = new Set([tl(2)]);
+    const reads: string[] = [];
+    const text = buildIdleFoldTaskList({ concepts: [...days.map((d) => concept(tl(d), `Day  ${d}\nstretch`)), concept('notes/a', 'A', 99_999)] },
+      (id) => {
+        reads.push(id);
+        if (id === tl(3)) throw new Error('unreadable');
+        if (id === tl(4)) return null;
+        return head(folded.has(id) ? 'true' : id === tl(5) ? null : 'false');
+      }, undefined)!;
+    const lines = text.split('\n');
+    expect(lines[0]).toContain('Host task list for this idle pass');
+    expect(lines[1]).toBe('Timeline entries not yet folded, oldest first (10 listed):');
+    expect(lines.slice(2)).toEqual([1, 5, 6, 7, 8, 9, 10, 11, 12, 13].map((d) => `- ${tl(d)}: Day ${d} stretch`));
+    expect(reads[0]).toBe(tl(1));
+    expect(reads).not.toContain(tl(14));
+    expect(text).not.toContain('notes/a');
+  });
+
+  test('a bounded number of heads is read', () => {
+    const many = Array.from({ length: IDLE_FOLD_TASK_MAX_READS + 50 }, (_, n) => concept(`notes/timeline/2026-11/p${String(n).padStart(4, '0')}`, 'x'));
+    let reads = 0;
+    expect(buildIdleFoldTaskList({ concepts: many }, () => { reads++; return head('true'); }, undefined)).toBeNull();
+    expect(reads).toBe(IDLE_FOLD_TASK_MAX_READS);
+  });
+
+  test('where the listing reports sizes: the largest notes/ pages outside the timeline over maxNoteBytes', () => {
+    const concepts = [
+      concept('notes/small', 'S', 100), concept('notes/big', 'B', 9000), concept('notes/bigger', 'B2', 12_000),
+      concept('core/huge', 'C', 50_000), concept(tl(1), 'T', 80_000), concept('notes/unsized', 'U'),
+      ...Array.from({ length: 12 }, (_, n) => concept(`notes/x${String(n).padStart(2, '0')}`, 'X', 5000)),
+    ];
+    const text = buildIdleFoldTaskList({ concepts }, () => head('true'), 4000)!;
+    const lines = text.split('\n');
+    expect(lines[1]).toBe('notes/ pages over 4000 bytes, largest first (10 listed); split each into topic pages:');
+    expect(lines.slice(2, 5)).toEqual(['- notes/bigger: 12000 bytes', '- notes/big: 9000 bytes', '- notes/x00: 5000 bytes']);
+    expect(lines).toHaveLength(12);
+    expect(text).not.toContain('core/huge');
+    expect(text).not.toContain('notes/small');
+    expect(text).not.toContain('Timeline entries');
   });
 });

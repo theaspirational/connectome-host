@@ -860,6 +860,25 @@ describe('closed membership, fail-closed episode frames and a neutral clear (off
     expect(reviewBudgetText(other)).toContain('first unproven: changed at sequence 11');
   });
 
+  test('idle fold: the finished notice counts folded timeline entries apart from notes; the fold refusal details are known', () => {
+    const finished = { reason: 'context-limit', throughSequence: 12, attempts: 1, reviewedThroughSequence: 12,
+      notesCreated: 0, notesUpdated: 1, coreCreated: 0, coreUpdated: 0 };
+    expect(reviewEpisodeNotice(REVIEW_FINISHED_KIND, { ...finished, timelineFolded: 2 })).toMatchObject({
+      confirmedWrites: { notesUpdated: 1, timelineFolded: 2 } });
+    expect(reviewFinishedText({ reason: 'context-limit', throughSequence: 12, attempts: 1,
+      confirmedWrites: { notesCreated: 0, notesUpdated: 1, coreCreated: 0, coreUpdated: 0, timelineFolded: 2 } }))
+      .toContain('confirmed memory writes: 1 note updated, 2 timeline entries folded;');
+    expect(reviewFinishedText({ reason: 'context-limit', throughSequence: 12, attempts: 1,
+      confirmedWrites: { notesCreated: 0, notesUpdated: 0, coreCreated: 0, coreUpdated: 0, timelineFolded: 1 } }))
+      .toContain('confirmed memory writes: 1 timeline entry folded;');
+    for (const bad of [0, -1, 'two', 1.5]) {
+      expect(reviewEpisodeNotice(REVIEW_FINISHED_KIND, { ...finished, timelineFolded: bad })?.confirmedWrites).not.toHaveProperty('timelineFolded');
+    }
+    for (const detail of ['fold-unavailable', 'fold-unread', 'fold-folded', 'fold-unlinked']) {
+      expect(knownEpisodeDetail(`plan-scope-refused-${detail}`)).toBe(`plan-scope-refused-${detail}`);
+    }
+  });
+
   test('episode detail: exact membership, category fallback, nothing echoed', () => {
     expect(knownEpisodeDetail('revalidation-prefix-content-changed')).toBe('revalidation-prefix-content-changed');
     expect(knownEpisodeDetail('credit-unproven-assembly-loss')).toBe('credit-unproven-assembly-loss');

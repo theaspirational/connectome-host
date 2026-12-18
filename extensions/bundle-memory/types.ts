@@ -399,6 +399,14 @@ export interface NativeReviewConfig {
    * hours of the Host (to excluded, wrapping past midnight when from > to); null or absent means any hour.
    * A restart forgets when the last quiet start was, so the first one after it waits only for quietAfterMs.
    * Its start notice carries the reason `idle-quiet`, and its writes the trigger `quiet`.
+   *
+   * `fold: true` (requires v1TimelineFiles) makes the idle pass the cleaner of the timeline: its opening text
+   * carries a short Host-built task list (the oldest timeline pages not yet `folded: true`, and, where the listing
+   * reports sizes, notes/ pages over maxNoteBytes), and its plan may list in `"folded"` up to
+   * MAX_IDLE_REVIEW_FOLDED timeline pages it read in full and carried into topic pages that link to them. Once the
+   * plan's notes writes are confirmed the Host rewrites each with `folded: true` in its frontmatter, at the base
+   * the pass read, before the plan's moves, deletes and core writes. Absent or false: nothing of it is sent or
+   * accepted, and every request is as without it.
    */
   v1IdleReview?: IdleReviewConfig;
   /**
@@ -640,6 +648,7 @@ export interface IdleReviewConfig {
   quietAfterMs?: number;
   quietMinIntervalMs?: number;
   quietHours?: [number, number] | null;
+  fold?: boolean;
 }
 
 /** nativeReview.v1IdleReview resolved: the three limits of an idle pass, and its guidance when given. */
@@ -652,7 +661,14 @@ export interface ResolvedIdleReviewConfig {
   maxShowChars?: number;
   /** The quiet start (quietAfterMs set): how long nothing happened, how seldom it may start, and in which local hours. */
   quiet?: { afterMs: number; minIntervalMs: number; hours?: [number, number] };
+  /** nativeReview.v1IdleReview.fold: the idle pass folds timeline pages into topic pages (needs v1TimelineFiles). */
+  fold?: true;
 }
+
+/** nativeReview.v1IdleReview.fold: the most timeline pages one idle plan may list in "folded". */
+export const MAX_IDLE_REVIEW_FOLDED = 20;
+/** The most operations one write journal records: the updates of the largest plan, its timeline page and its folds. */
+export const MAX_REVIEW_WRITE_JOURNAL_OPS = MAX_IDLE_REVIEW_PLAN_UPDATES + 1 + MAX_IDLE_REVIEW_FOLDED;
 
 /** nativeReview.v1IdleReview.quietAfterMs and quietMinIntervalMs: the least and the most they may be set to. */
 export const MIN_QUIET_IDLE_MS = 60_000;
@@ -1039,7 +1055,7 @@ const NATIVE_REVIEW_KEYS = new Set([
   'pilotZulip',
 ]);
 
-const IDLE_REVIEW_KEYS = new Set(['instructions', 'maxRounds', 'maxReadCalls', 'maxPlanUpdates', 'maxShowChars', 'quietAfterMs', 'quietMinIntervalMs', 'quietHours']);
+const IDLE_REVIEW_KEYS = new Set(['instructions', 'maxRounds', 'maxReadCalls', 'maxPlanUpdates', 'maxShowChars', 'quietAfterMs', 'quietMinIntervalMs', 'quietHours', 'fold']);
 const COMPACTION_KEYS = new Set(['enabled', 'triggerFraction', 'keepRecentRounds', 'maxCompactions', 'summaryMaxTokens', 'mode']);
 
 /** nativeReview.compaction (see NativeReviewConfig). Undefined when absent or not enabled. */
@@ -1078,6 +1094,7 @@ function resolveIdleReview(
   raw: unknown,
   readBeforeWrite: ResolvedReadBeforeWriteConfig,
   v1AutoStart: boolean,
+  v1TimelineFiles = false,
 ): ResolvedIdleReviewConfig | undefined {
   if (raw === undefined) return undefined;
   const name = 'bundle-memory nativeReview.v1IdleReview';
@@ -1091,10 +1108,14 @@ function resolveIdleReview(
   }
   // quietHours: null is the same as absent.
   if (!keys.some((key) => obj[key] !== undefined && !(key === 'quietHours' && obj[key] === null))) {
-    throw new Error(`${name} must set at least one of instructions, maxRounds, maxReadCalls, maxPlanUpdates, maxShowChars, quietAfterMs`);
+    throw new Error(`${name} must set at least one of instructions, maxRounds, maxReadCalls, maxPlanUpdates, maxShowChars, quietAfterMs, fold`);
   }
   if (!v1AutoStart) throw new Error(`${name} requires v1AutoStart: true`);
   if (!readBeforeWrite.enabled) throw new Error(`${name} requires readBeforeWrite.enabled: true`);
+  if (obj.fold !== undefined && typeof obj.fold !== 'boolean') throw new Error(`${name}.fold must be a boolean`);
+  if (obj.fold === true && !v1TimelineFiles) {
+    throw new Error(`${name}.fold requires v1TimelineFiles: true (an idle pass folds the timeline pages the Host writes)`);
+  }
   let instructions: string | undefined;
   if (obj.instructions !== undefined) {
     if (typeof obj.instructions !== 'string') throw new Error(`${name}.instructions must be a string`);
@@ -1123,6 +1144,7 @@ function resolveIdleReview(
       ORDINARY_REVIEW_PLAN_UPDATES, ORDINARY_REVIEW_PLAN_UPDATES, MAX_IDLE_REVIEW_PLAN_UPDATES),
     ...(maxShowChars !== undefined && maxShowChars > readBeforeWrite.maxShowChars ? { maxShowChars } : {}),
     ...(quiet ? { quiet } : {}),
+    ...(obj.fold === true ? { fold: true as const } : {}),
   };
 }
 
@@ -1338,7 +1360,7 @@ function resolveNativeReviewConfig(
   if (obj.v1PressureMaxAttempts !== undefined && !v1AutoStart) {
     throw new Error('bundle-memory nativeReview.v1PressureMaxAttempts requires v1AutoStart: true');
   }
-  const v1IdleReview = resolveIdleReview(obj.v1IdleReview, readBeforeWrite, v1AutoStart === true);
+  const v1IdleReview = resolveIdleReview(obj.v1IdleReview, readBeforeWrite, v1AutoStart === true, obj.v1TimelineFiles === true);
   const compaction = resolveNativeCompaction(obj.compaction);
   const v1PressureMaxAttempts = v1AutoStart
     ? resolveV1PressureMaxAttempts(obj.v1PressureMaxAttempts)
@@ -1867,7 +1889,8 @@ export const V1_GAP_REASONS: readonly V1GapReason[] = ['review-not-started', 're
 export interface V1TimelineWrite {
   /** A move: the page's new ID. */
   path: string;
-  mode: 'create' | 'update' | 'delete' | 'move';
+  /** fold: the Host marked a timeline page `folded: true` (v1IdleReview.fold). */
+  mode: 'create' | 'update' | 'delete' | 'move' | 'fold';
   /** A move: the page's old ID. */
   from?: string;
   /** The bundle commit that write's own receipt named. */
@@ -2027,9 +2050,10 @@ export interface ReviewWriteJournalOp {
   conceptId: string;
   /**
    * delete: an idle Review delete of a notes/ page (okfy_reorganize action "delete"). move: an idle Review move of
-   * a notes/ page to a new notes/ ID (action "move"); `conceptId` is the old ID.
+   * a notes/ page to a new notes/ ID (action "move"); `conceptId` is the old ID. fold: the Host's own update of a
+   * notes/timeline/ page to `folded: true` (v1IdleReview.fold), an okfy_write update like any other.
    */
-  mode: 'create' | 'update' | 'delete' | 'move';
+  mode: 'create' | 'update' | 'delete' | 'move' | 'fold';
   /** The `operation_id` of the OKFy request (a lowercase UUID), fixed before dispatch. */
   operationId: string;
   /** CAS base sent as `expect_sha256`: a 64-hex digest, or `absent` for a create. */
@@ -2200,7 +2224,7 @@ export interface ReviewWriteHoldView {
   activeGeneration: `gen.${number}`;
   pendingGeneration: `gen.${number}` | null;
   reviewedThroughSequence: Sequence;
-  ops: Array<{ conceptId: string; operationId: string; mode: 'create' | 'update' | 'delete' | 'move'; status: ReviewWriteOpStatus }>;
+  ops: Array<{ conceptId: string; operationId: string; mode: 'create' | 'update' | 'delete' | 'move' | 'fold'; status: ReviewWriteOpStatus }>;
 }
 
 export interface CoreFileUpdate {
