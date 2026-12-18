@@ -18,7 +18,8 @@ import {
 } from '../extensions/bundle-memory/review-runner.js';
 import { parseDeclaredConceptTypes } from '../extensions/bundle-memory/bundle-store.js';
 import {
-  OkfyWriteRefusedError, okfyDeleteInput, okfyTakesDelete, queryMemory, reviewDeleteRequestSha256, type CallTool,
+  OkfyWriteRefusedError, okfyDeleteInput, okfyTakesDelete, queryMemory, reviewDeleteRequestSha256, scopeReviewQueryToNotes,
+  type CallTool,
 } from '../extensions/bundle-memory/okfy.js';
 import {
   consumePrivateRound,
@@ -509,6 +510,44 @@ describe('Review search: a capped result is not incomplete evidence', () => {
   test('a non-array results or omitted list is refused outright', async () => {
     await expect(queryMemory(fake({ results: {} }).callTool, 'synthetic', { n: 1 })).rejects.toThrow('malformed results');
     await expect(queryMemory(fake({ results: [], omitted: 'x' }).callTool, 'synthetic', { n: 1 })).rejects.toThrow('malformed omitted list');
+  });
+
+  test('timeline records are left out of a search unless it asks for type "timeline", and then searched alone', async () => {
+    const tl = (day: number) => ({ id: `notes/timeline/2026-12/202612${String(day).padStart(2, '0')}t090000z--202612${String(day).padStart(2, '0')}t100000z-idle`,
+      type: 'timeline', title: `Idle Review ${day}`, description: 'Synthetic', score: 20 - day });
+    const typed = { id: 'notes/dated-elsewhere', type: 'timeline', title: 'Typed timeline', description: 'Synthetic', score: 5 };
+    const mixed = { results: [tl(1), note(1), tl(2), typed, note(2)], omitted: [tl(3).id, 'notes/synthetic-9'] };
+    // Default: OKFy is asked to leave the type out (an OKFy without exclude_type ignores it), and the Host drops
+    // what comes back anyway, by path or type, from the hits and the omitted IDs.
+    const plain = fake(mixed);
+    const r = await queryMemory(plain.callTool, 'synthetic', { n: 5 });
+    expect(plain.asked[0]).toMatchObject({ exclude_type: ['timeline'] });
+    expect(plain.asked[0]!.type).toBeUndefined();
+    expect(r.type).toBeUndefined();
+    expect(r.results.map((h) => h.id)).toEqual(['notes/synthetic-1', 'notes/synthetic-2']);
+    expect(r.omitted).toEqual(['notes/synthetic-9']);
+    // Asked for: OKFy's type filter, and only timeline records kept.
+    const dated = fake(mixed);
+    const t = await queryMemory(dated.callTool, 'synthetic', { n: 5, type: 'timeline' });
+    expect(dated.asked[0]).toMatchObject({ type: 'timeline' });
+    expect(dated.asked[0]!.exclude_type).toBeUndefined();
+    expect(t.type).toBe('timeline');
+    expect(t.results.map((h) => h.id)).toEqual([tl(1).id, tl(2).id, typed.id]);
+    expect(t.omitted).toEqual([tl(3).id, 'notes/synthetic-9']);
+    await expect(queryMemory(fake(mixed).callTool, 'synthetic', { type: 'note' as never })).rejects.toThrow('type must be "timeline"');
+    // The same scope where the Review consumes a result, whatever client produced it.
+    const raw = { query: 'q', results: [tl(1), note(1)].map((h) => ({ ...h, score: h.score })), omitted: [tl(2).id, 'notes/x', 'core/y'] };
+    expect(scopeReviewQueryToNotes(raw as never).results.map((h) => h.id)).toEqual(['notes/synthetic-1']);
+    expect(scopeReviewQueryToNotes(raw as never).omitted).toEqual(['notes/x']);
+    expect(scopeReviewQueryToNotes(raw as never, 'timeline').results.map((h) => h.id)).toEqual([tl(1).id]);
+    expect(scopeReviewQueryToNotes(raw as never, 'timeline')).toMatchObject({ type: 'timeline', omitted: [tl(2).id, 'notes/x'] });
+  });
+
+  test('a lookup query may ask for type "timeline"; any other type is refused', () => {
+    const step = native(JSON.stringify({ action: 'lookup', queries: [{ text: 'meeting day', type: 'timeline' }, { text: 'venue' }] }));
+    expect(step).toMatchObject({ action: 'lookup', queries: [{ text: 'meeting day', type: 'timeline' }, { text: 'venue' }] });
+    expect(legacy(JSON.stringify({ action: 'lookup', queries: [{ text: 'x', type: 'timeline' }] }))).toMatchObject({ queries: [{ text: 'x', type: 'timeline' }] });
+    expect(codeOf(() => native(JSON.stringify({ action: 'lookup', queries: [{ text: 'x', type: 'note' }] })))).toBe('field-invalid');
   });
 
   test('createHitInspection: a hit only in "omitted" is not a required read; every shown result still is', () => {

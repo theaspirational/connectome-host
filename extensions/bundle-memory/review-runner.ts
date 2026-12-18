@@ -1033,7 +1033,8 @@ export type ReadBeforeWriteStep =
       action: 'lookup';
       summary: string;
       candidates: string[];
-      queries: Array<{ text: string }>;
+      /** `type: 'timeline'`: a search of the Host's timeline records alone; without it they are left out. */
+      queries: Array<{ text: string; type?: 'timeline' }>;
       shows: string[];
       /** Late pass: refs of omitted parts of the source to read on. Absent: none asked. */
       source?: string[];
@@ -1074,7 +1075,7 @@ const RBW_PLAN_KEYS = new Set(['action', 'summary', 'candidates', 'updates', 'ha
 const RBW_FOLD_PLAN_KEYS = new Set([...RBW_PLAN_KEYS, 'folded']);
 /** The pages a plan may fold: the Host's own timeline pages. */
 const foldableTimelineId = (id: string): boolean => id.startsWith('notes/timeline/') && writableMemoryId.test(id);
-const RBW_QUERY_ITEM_KEYS = new Set(['text']);
+const RBW_QUERY_ITEM_KEYS = new Set(['text', 'type']);
 const RBW_UPDATE_ITEM_KEYS = new Set(['path', 'mode', 'baseSha256', 'content', 'rationale']);
 /** A late lookup may also read on what its source shows cut, and a late update names the rows it rests on. */
 const RBW_LATE_LOOKUP_KEYS = new Set([...RBW_LOOKUP_KEYS, 'source']);
@@ -1477,7 +1478,7 @@ export function parseReadBeforeWriteStep(
       refuse(tolerant ? 'conflicting-fields' : 'unsupported-keys',
         'Memory Review Read-Before-Write "lookup" contains unsupported keys');
     }
-    const queries: Array<{ text: string }> = [];
+    const queries: Array<{ text: string; type?: 'timeline' }> = [];
     if (parsed.queries !== undefined) {
       if (!Array.isArray(parsed.queries)) {
         refuse('field-invalid', 'Memory Review Read-Before-Write "queries" must be an array');
@@ -1495,7 +1496,11 @@ export function parseReadBeforeWriteStep(
           refuse('field-invalid', `Memory Review Read-Before-Write query exceeds ${MAX_RBW_QUERY_CHARS} chars`,
             fieldOver(`queries[${index}].text`, text.length, MAX_RBW_QUERY_CHARS));
         }
-        queries.push({ text });
+        // `"type": "timeline"` searches the timeline records alone; any other type is refused.
+        if (entry.type !== undefined && entry.type !== null && entry.type !== 'timeline') {
+          refuse('field-invalid', 'Memory Review Read-Before-Write query "type" may only be "timeline"', `queries[${index}].type:type`);
+        }
+        queries.push({ text, ...(entry.type === 'timeline' ? { type: 'timeline' as const } : {}) });
       }
     }
     const shows: string[] = [];
@@ -4390,10 +4395,12 @@ async function runReadBeforeWriteReview(params: {
         let result: ReviewQueryResult;
         try {
           // Search is notes-only; a core/ concept is reached by exact-ID show.
+          // Timeline records only in a search that asks for them (queryMemory, scopeReviewQueryToNotes).
           result = scopeReviewQueryToNotes(await reviewMemory.query(q.text, {
             n: rbw.maxQueryHits,
             maxTokens: rbw.maxQueryTokens,
-          }));
+            ...(q.type ? { type: q.type } : {}),
+          }), q.type);
         } catch (err) {
           return {
             ok: false,
@@ -4410,6 +4417,8 @@ async function runReadBeforeWriteReview(params: {
             result.incompleteReason ?? `query "${result.query}" returned malformed or non-canonical hits`;
         }
         for (const hit of result.results) {
+          // A timeline record is no topic page a create could repeat: a search of the timeline leaves no hit to open.
+          if (q.type === 'timeline' && typeof hit.id === 'string' && noteId.test(hit.id)) continue;
           if (typeof hit.id === 'string' && noteId.test(hit.id)) {
             seenQueryHitIds.add(hit.id);
           } else if (!incompleteQueryReason) {

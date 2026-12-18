@@ -382,7 +382,8 @@ const specs: Record<string, ReviewPromptSpec> = {
       'that page a source line that links to the record, such as Source: [Idle Review](/notes/timeline/2026-12/20261216t141502z--20261216t183000z-idle.md); ' +
       'then list the record in "folded". Never update, move or delete a timeline record yourself: once the plan\'s notes writes are confirmed ' +
       'the host marks each listed record "folded: true". A record that was not read in full, is already folded, or that no page this plan ' +
-      'creates or updates links to is refused; a record with nothing that still matters is folded with a source line on the page it concerns.',
+      'creates or updates links to is refused; a record with nothing that still matters is folded with a source line on the page it concerns. ' +
+      'A search leaves timeline records out; to search them alone, give the query "type":"timeline", as in {"text":"meeting day","type":"timeline"}.',
     vars: ['maxFolded'],
     required: ['"folded"'],
   },
