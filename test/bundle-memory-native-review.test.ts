@@ -5081,7 +5081,7 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
       // The same system pack, then the note with the handoff, then the new message.
       expect(next.system).toEqual(first[0]!.system);
       expect(firstText(next)).toContain(HANDOFF_NOTE);
-      expect(firstText(next)).toContain('not to be repeated');
+      expect(firstText(next)).toContain('do not redo what it lists as done');
       expect(firstText(next)).toContain('HANDOFF-ONE');
       expect(firstText(next)).toContain('Last: the user was told where the note is.');
       const sent = JSON.stringify(next.messages);
@@ -13130,7 +13130,7 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
       expect(lateCorrectionText('invalid-decision-field-invalid', 'updates[0].evidence:type', 4)).toContain('could not be used: its field updates[0].evidence has the wrong type or is empty. Nothing');
       // A detail that is not of that form, and no detail, keep the general words.
       for (const detail of [undefined, 'x y', 'candidates[1]:302>300 and more', '<b>:1>2']) {
-        expect(lateCorrectionText('invalid-decision-field-invalid', detail, 4)).toContain('because a field has the wrong type or size (summary, candidates,');
+        expect(lateCorrectionText('invalid-decision-field-invalid', detail, 4)).toContain('could not be used: a field has the wrong type or size (summary, candidates,');
       }
       expect(lateEvidenceCorrectionText('evidence-unread', 'updates[1].evidence', Array.from({ length: 10 }, (_, i) => `s${i}.0@5`), 3)).toContain(
         'The omitted parts: s0.0@5, s1.0@5, s2.0@5, s3.0@5, s4.0@5, s5.0@5, s6.0@5, s7.0@5 and 2 more. Read them with a lookup ("source": [...]) and decide again');
@@ -13144,7 +13144,7 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
       await idleTick(h, clock);
       expect(lateStatus(h)).toEqual({ last: { gap: gap.ordinal, outcome: 'recorded', corrected: 'invalid-decision-field-invalid/candidates[1]:302>300' }, tried: [gap.ordinal] });
       const answer = g5LastHost(lateRequests(h)[1]!);
-      expect(answer).toContain('because its field candidates[1] is over its limit: 302 > 300.');
+      expect(answer).toContain('could not be used: its field candidates[1] is over its limit: 302 > 300.');
       expect(answer).not.toContain('PRIVATECANDIDATE');
       expect(h.review.noteBody(MEET)).toBe(kept);
     });
