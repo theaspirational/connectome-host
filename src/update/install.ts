@@ -3,7 +3,7 @@ import * as fsp from 'node:fs/promises';
 import { spawn } from 'node:child_process';
 import { join } from 'node:path';
 import {
-  ContractError, copyLabelPath, installPaths, lastCopy, readCurrent, readMark, releaseDir,
+  ContractError, copyLabelPath, installPaths, lastCopy, readCurrent, readJournal, readMark, releaseDir,
 } from './contract.js';
 import { exists, syncPath } from './data-swap.js';
 import type { ReleaseHere } from './host.js';
@@ -36,7 +36,9 @@ function errorText(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
 
-export async function installRelease(here: ReleaseHere, version: string, ops: InstallOps = machineInstallOps()): Promise<void> {
+export async function installRelease(
+  here: ReleaseHere, version: string, ops: InstallOps = machineInstallOps(), alsoNeeded: string[] = [],
+): Promise<void> {
   if (!EXACT_VERSION.test(version)) {
     throw new ContractError(`${JSON.stringify(version)} isn't an exact version of ${PACKAGE}, such as 0.12.0.`);
   }
@@ -53,7 +55,7 @@ export async function installRelease(here: ReleaseHere, version: string, ops: In
   try {
     const { releases } = installPaths(here.root);
     const release = releaseDir(here.root, version);
-    await prune(here, version, ops);
+    await prune(here, version, ops, alsoNeeded);
     if (exists(release)) {
       const problem = hostProblem(release, version);
       if (problem !== null) {
@@ -159,9 +161,9 @@ async function syncTree(dir: string): Promise<void> {
   }));
 }
 
-async function prune(here: ReleaseHere, version: string, ops: InstallOps): Promise<void> {
+async function prune(here: ReleaseHere, version: string, ops: InstallOps, alsoNeeded: string[]): Promise<void> {
   const paths = installPaths(here.root);
-  const keep = new Set([here.release, version]);
+  const keep = new Set([here.release, version, ...alsoNeeded]);
   let unknown: string | null;
   try {
     const current = readCurrent(here.root);
@@ -171,8 +173,11 @@ async function prune(here: ReleaseHere, version: string, ops: InstallOps): Promi
     const to = readMark(here.root)?.to;
     if (typeof to === 'string') keep.add(to);
     unknown = current === null ? `${paths.current} isn't there`
-      : label === null ? 'the copy\'s label isn\'t there, since no switch has taken a copy yet or it was lost, so nothing ' +
-        'says which release a Go back needs'
+      : label === null ? (readJournal(here.root).some((line) => line.step === 'copy' && line.outcome === 'ok')
+        ? 'the copy\'s label isn\'t there, though the journal records a copy taken, so it was lost and nothing says ' +
+          'which release a Go back needs'
+        : 'the copy\'s label isn\'t there, and the journal records no copy taken, so nothing says which release a Go ' +
+          'back needs')
       : typeof label.from !== 'string' ? `the copy's label at ${copyLabelPath(paths.copy)} names no release` : null;
   } catch (error) {
     unknown = `which releases a start, a Go back or a request needs can't be told (${errorText(error)})`;

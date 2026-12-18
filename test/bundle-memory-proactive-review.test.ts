@@ -508,6 +508,8 @@ describe('Bundle Memory Proactive Background Review — Pinned Local OKFy Integr
       storePath: storeDir,
       model,
       config: registry.modules[0]!.config,
+      agentName: 'PilotAgent',
+      strategyFactory: () => buildFrameworkStrategy(recipe, model, timeZone, registry, 'PilotAgent'),
     }) as BundleMemoryModule;
 
     const manifest = readDnaManifest(bundleDir);

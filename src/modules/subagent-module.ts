@@ -11,7 +11,7 @@ import type {
   ContextManager,
 } from '@animalabs/agent-framework';
 import type { Agent, AgentFramework, AgentRecord } from '@animalabs/agent-framework';
-import { AgentStoppedError, KnowledgeStrategy, formatZonedDateTime, resolveTimeZone, storedInjectionMarkOf, taskForkSpec, workerSpec } from '@animalabs/agent-framework';
+import { AgentStoppedError, KnowledgeStrategy, formatZonedDateTime, resolveTimeZone, storeOwnRow, storedInjectionMarkOf, taskForkSpec, workerSpec } from '@animalabs/agent-framework';
 import { compiledWithoutStoredInjections } from '../stored-injection.js';
 import { isToolResultContent, isToolUseContent } from '@animalabs/membrane';
 import type { ContentBlock } from '@animalabs/membrane';
@@ -20,11 +20,22 @@ import { traceError } from '../state/turn-trace.js';
 import { shown } from './shown.js';
 import { unknownToolResult } from './unknown-tool.js';
 import { hostNoteMetadata } from '../speaker.js';
-import { hasFoldLine, systemPromptFor, thinkingBindingSettings } from '../framework-agent-config.js';
+import { cacheSettingsFor, systemPromptFor, thinkingBindingSettings, type RecipeCacheSettings } from '../framework-agent-config.js';
+import { getDefaultModelLimits } from '../model-limits.js';
 
 export interface SubagentModuleConfig {
   provider?: string;
   formatter?: 'native' | 'anthropic-xml';
+  /**
+   * The recipe's explicit `agent.promptCaching`, when it sets one. Each
+   * subagent's config takes it, or Bedrock's per-model gate, as the resident's
+   * does (`cacheSettingsFor`); left out, agent-framework's default (on) applies.
+   */
+  promptCaching?: boolean;
+  /** The recipe's `agent.cacheTtl`, when it sets one; not forwarded on Bedrock. */
+  cacheTtl?: RecipeCacheSettings['cacheTtl'];
+  /** The recipe's `agent.floatingCacheMarker`, when it sets one; each subagent's config takes it as given. */
+  floatingCacheMarker?: boolean;
   maxDepth?: number;
   currentDepth?: number;
   defaultModel?: string;
@@ -248,6 +259,7 @@ interface LiveSubagentState {
   displayName: string;
   systemPrompt: string;
   contextManager: ContextManager;
+  budget?: ReturnType<typeof launchBudget>;
   currentStream: string;
   pendingToolCalls: Array<{ name: string; input?: unknown }>;
   activeCallIds: Set<string>;
@@ -279,8 +291,9 @@ export interface SubagentPeekSnapshot {
   status: 'running' | 'completed' | 'failed' | 'cancelled';
   startedAt: number;
   elapsedMs: number;
-  messageCount: number;
-  lastMessageSnippet: string;
+  messageCount?: number;
+  lastMessageSnippet?: string;
+  contextError?: string;
   currentStream: string;
   pendingToolCalls: Array<{ name: string; input?: unknown }>;
   toolCallsCount: number;
@@ -328,6 +341,8 @@ const SUBAGENT_STRATEGY = {
   maxMessageTokens: 10_000,
 } as const;
 const SUBAGENT_STREAM_TOKENS = 500_000;
+/** The messages context-manager's default budget holds: 100k less its 4k reserve. */
+const DEFAULT_MESSAGE_ROOM = 96_000;
 const FRAMEWORK_DEFAULT_MAX_TOKENS = 4096;
 
 const UNNAMED_LAUNCHER = 'agent';
@@ -402,22 +417,34 @@ export function undeliveredLaunchParts(
 const FALLBACK_SUBAGENT_MODEL = 'claude-haiku-4-5-20251001';
 const NO_PARENT_SYSTEM_PROMPT = 'You are a research assistant.';
 
-type ProseRouting = Agent['proseRouting'];
+type ProseRouting = 'locus' | 'explicit' | 'hybrid' | 'disabled' | 'locked';
+type LaunchProseRouting = Exclude<ProseRouting, 'locked'>;
 
 /** What each prose-routing mode does with a stream's plain text, as
  *  agent-framework documents the mode (AgentConfig.proseRouting). As terse
  *  as its own mode primer (proseModePrimer), since a spawn's orientation is
  *  a user-role message too, where agent-framework found the full grammar
  *  drew a provider's refusal. */
-const PROSE_ROUTING_EFFECT = {
+const PROSE_ROUTING_EFFECT: Record<ProseRouting, string> = {
   locus: 'plain text is published to the channel the framework infers for each turn, if there is one',
   explicit: 'plain text is delivered only with a destination prefix line, such as ">>#channel"',
   hybrid: 'unprefixed plain text is published to the channel the framework infers for each turn, if there is one; ' +
     'a leading ">>>destination" envelope routes that text to the destination it names instead',
   disabled: 'plain text is never published, even with a prefix; only explicit send tools reach a channel',
-  locked: 'the effective route is disabled for this ephemeral stream; ' +
-    'plain speech returns to the caller and is not automatically posted',
+  locked: 'plain text goes to one destination on every turn, which only prose_locus moves, or is held as drafts',
 };
+
+/**
+ * The mode a subagent runs: its parent's, except that a locked parent's runs
+ * `disabled`. A locked parent's plain text goes only where it chose, and a
+ * subagent has no lock of its own, so it publishes no plain text at all; its
+ * result still reaches its parent, through subagent--return or its final
+ * text. Run as locus mode, a subagent that opens a channel would speak there,
+ * which no prose_locus move chose.
+ */
+function subagentProseRouting(parent: ProseRouting | undefined): LaunchProseRouting | undefined {
+  return parent === 'locked' ? 'disabled' : parent;
+}
 
 function proseRoutingEffect(mode: ProseRouting, shownHelp: boolean): string {
   return PROSE_ROUTING_EFFECT[mode] + (mode === 'explicit' && shownHelp ? '; the prose_help tool shows the syntax' : '');
@@ -437,6 +464,12 @@ interface ResumableLaunch {
   strategy: SubagentLaunch['strategy'];
 }
 
+/** The budget a subagent's context is compiled at, where its launch set one. Absent: context-manager's default. */
+function launchBudget(launch: Pick<ResumableLaunch, 'strategy' | 'maxTokens'>): { maxTokens: number; reserveForResponse: number } | undefined {
+  const maxTokens = launch.strategy.contextBudgetTokens;
+  return maxTokens === undefined ? undefined : { maxTokens, reserveForResponse: launch.maxTokens };
+}
+
 export interface SubagentLaunch {
   kind: 'fork' | 'spawn';
   name: string;
@@ -447,7 +480,6 @@ export interface SubagentLaunch {
   model: string;
   systemPrompt: string;
   systemPromptSource: 'parent' | 'override' | 'caller' | 'default';
-  systemPromptFoldLine?: 'added' | 'removed';
   maxTokens: number;
   maxStreamTokens: number;
   strategy: {
@@ -456,8 +488,10 @@ export interface SubagentLaunch {
     recentWindowTokens: number;
     maxMessageTokens: number;
     compressionModel: string;
+    /** Set for a subagent given more than the default (launchContext). Absent: agent-framework's default. */
+    contextBudgetTokens?: number;
   };
-  proseRouting?: ProseRouting;
+  proseRouting?: LaunchProseRouting;
   tools: {
     allowed: 'all' | string[];
     requested?: string[];
@@ -466,6 +500,8 @@ export interface SubagentLaunch {
   };
   parent: null | {
     stream: string;
+    /** The parent's own prose routing, where it differs from the launch's (subagentProseRouting). */
+    proseRouting?: ProseRouting;
     model: string;
     maxTokens: number;
     maxStreamTokens: number;
@@ -566,6 +602,16 @@ export function toolDifferences(extra: readonly string[], missing: readonly stri
   return parts.join(', and ');
 }
 
+function proseRoutingNotInherited(launch: SubagentLaunch): string | undefined {
+  const routing = launch.proseRouting;
+  const parentRouting = launch.parent?.proseRouting;
+  if (routing === undefined || parentRouting === undefined) return undefined;
+  const allowed = launch.tools.allowed;
+  const withHelp = allowed === 'all' || (routing === 'explicit' && allowed.includes('prose_help'));
+  return `- Prose routing: ${routing}, since ${launch.kind === 'fork' ? 'the parent' : 'the caller'}'s is ${parentRouting} ` +
+    `and a subagent has no lock of its own: ${proseRoutingEffect(routing, withHelp)}.`;
+}
+
 export function describeSubagentLaunch(launch: SubagentLaunch): string {
   const fork = launch.kind === 'fork';
   const p = launch.parent;
@@ -619,20 +665,15 @@ export function describeSubagentLaunch(launch: SubagentLaunch): string {
     settings.push({ name: 'provider connection', line: `- Provider: ${launch.provider ?? 'not stated by the host'}.` });
   }
 
-  const foldLine = launch.systemPromptFoldLine === 'added'
-    ? ", with the host's paragraph on folds added"
-    : launch.systemPromptFoldLine === 'removed'
-      ? ", with the host's paragraph on folds taken off"
-      : '';
   const promptText: Record<SubagentLaunch['systemPromptSource'], string> = {
-    parent: `- System prompt: the parent's${foldLine}.`,
-    override: p ? `- System prompt: overridden for this fork${foldLine}.` : `- System prompt: set for this fork${foldLine}.`,
-    caller: `- System prompt: supplied by the caller for this spawn${foldLine}.`,
-    default: `- System prompt: the default research-assistant prompt${foldLine}.`,
+    parent: "- System prompt: the parent's.",
+    override: p ? '- System prompt: overridden for this fork.' : '- System prompt: set for this fork.',
+    caller: '- System prompt: supplied by the caller for this spawn.',
+    default: '- System prompt: the default research-assistant prompt.',
   };
   settings.push({
     name: 'system prompt',
-    ...(fork && p ? { same: launch.systemPromptSource === 'parent' && launch.systemPromptFoldLine === undefined } : {}),
+    ...(fork && p ? { same: launch.systemPromptSource === 'parent' } : {}),
     line: promptText[launch.systemPromptSource],
   });
 
@@ -663,7 +704,8 @@ export function describeSubagentLaunch(launch: SubagentLaunch): string {
     ...(p ? { uncompared: 'unreported' as const } : {}),
     line: `- Compression model: ${s.compressionModel}${p ? ` (${them}'s isn't reported)` : ''}.`,
   });
-  settings.push({
+  if (s.contextBudgetTokens !== undefined) tokens('context budget', 'Context budget', s.contextBudgetTokens, p?.contextBudgetTokens);
+  else settings.push({
     name: 'context budget',
     ...(p ? { uncompared: 'at-start' as const } : {}),
     line: "- Context budget: not set by this launch, so the framework's default for a new stream applies, stated when the stream starts" +
@@ -687,18 +729,21 @@ export function describeSubagentLaunch(launch: SubagentLaunch): string {
   const shownHelp = explicit && allowed !== 'all' && allowed.includes('prose_help');
 
   const routing = launch.proseRouting;
+  const routingNotInherited = proseRoutingNotInherited(launch);
   settings.push(routing === undefined
     ? {
         name: 'prose routing',
         ...(p ? { uncompared: 'at-start' as const } : {}),
         line: "- Prose routing: not set by this launch, so the framework's default applies, stated when the stream starts.",
       }
-    : {
-        name: 'prose routing',
-        ...(p ? { same: true } : {}),
-        line: `- Prose routing: ${routing}${p ? `, inherited from ${them}` : ''}: ` +
-          `${proseRoutingEffect(routing, allowed === 'all' || shownHelp)}.`,
-      });
+    : routingNotInherited !== undefined
+      ? { name: 'prose routing', same: false, line: routingNotInherited }
+      : {
+          name: 'prose routing',
+          ...(p ? { same: true } : {}),
+          line: `- Prose routing: ${routing}${p ? `, inherited from ${them}` : ''}: ` +
+            `${proseRoutingEffect(routing, allowed === 'all' || shownHelp)}.`,
+        });
 
   const gets = (fromList: string, offeredAt: string): string => {
     if (!shownHelp) {
@@ -989,9 +1034,18 @@ export class SubagentModule implements Module {
   private consecutiveSuccesses = 0;
   private throttled = false;
   private rateLimitCooldownMs = 30_000;
+  private retryBackoffMs = 5_000;
 
   private reaperTimer: ReturnType<typeof setInterval> | null = null;
   private static readonly REAPER_INTERVAL_MS = 60_000;
+  /** Ended (completed, failed, cancelled) subagents kept in the persisted
+   * module state, the most recently ended first. Running ones are always kept.
+   * Every status change rewrites the whole state, so keeping every subagent
+   * ever spawned, each with its full task text, made the state O(subagents
+   * ever) per write: 1,603 entries and 2.8 MB per write on a long-lived
+   * resident, 16% of its record log. The in-memory table keeps them all; the
+   * agent registry keeps every subagent's record either way. */
+  static readonly PERSISTED_ENDED_LIMIT = 100;
 
   private maxPromptTokens: number;
 
@@ -1178,7 +1232,15 @@ export class SubagentModule implements Module {
   private persistState(): void {
     if (!this.ctx) return;
     const agents: Record<string, PersistedSubagent> = {};
+    const ended = [...this.activeSubagents].filter(([, sa]) => sa.status !== 'running');
+    const dropped = new Set<string>();
+    if (ended.length > SubagentModule.PERSISTED_ENDED_LIMIT) {
+      const endedAt = (sa: ActiveSubagent) => sa.completedAt ?? sa.lastActivityAt ?? sa.startedAt;
+      ended.sort(([, a], [, b]) => endedAt(b) - endedAt(a));
+      for (const [key] of ended.slice(SubagentModule.PERSISTED_ENDED_LIMIT)) dropped.add(key);
+    }
     for (const [key, sa] of this.activeSubagents) {
+      if (dropped.has(key)) continue;
       agents[key] = {
         name: sa.name,
         type: sa.type,
@@ -1484,10 +1546,13 @@ export class SubagentModule implements Module {
 
   // context-manager stores a long status in shards, in order, each carrying
   // the mark, so the newest row is its last shard, whose lines are runs'
-  // whenever the status lists one.
+  // whenever the status lists one. A row the agent's window doesn't hold
+  // (`held`, as an undone turn's is) is passed over: the newest status is the
+  // newest one the agent is shown.
   private newestStatusListsRun(agentName: string): boolean {
     const rows = this.ctx!.queryMessages({ participant: FLEET_PARTICIPANT }, { forAgent: agentName }).messages;
     for (let i = rows.length - 1; i >= 0; i--) {
+      if (rows[i]!.held) continue;
       const mark = storedInjectionMarkOf(rows[i]!.metadata);
       if (mark?.namespace !== FLEET_NAMESPACE || mark.agent !== agentName) continue;
       const text = rows[i]!.content.map((block) => (block.type === 'text' ? block.text : '')).join('');
@@ -1682,6 +1747,10 @@ export class SubagentModule implements Module {
     this.admitWaiters();
   }
 
+  private retryBackoff(attempt: number): number {
+    return Math.min(this.retryBackoffMs * (attempt + 1), 30_000);
+  }
+
   private onRateLimitHit(deadline?: number): number {
     const prev = this.effectiveConcurrent;
     this.effectiveConcurrent = Math.max(1, Math.floor(this.effectiveConcurrent / 2));
@@ -1783,44 +1852,39 @@ export class SubagentModule implements Module {
     return { summary, findings: [], issues: [], toolCallsCount: 0, ...(run?.agentName !== undefined ? { frameworkAgentName: run.agentName } : {}) };
   }
 
-  /** agent-framework quotes the ephemeral agent's name in its own messages
-   *  ("Ephemeral agent \"spawn-migrate-…\" failed to start inference …"), and
-   *  the name is the agent's choice, so it's taken out before the classifiers
-   *  read the words. */
-  private classifiedText(err: Error, agentName?: string): string {
-    const text = agentName ? err.message.split(agentName).join('') : err.message;
-    return text.toLowerCase();
-  }
+  private classifyRetry(err: Error, agentName?: string): 'rate-limit' | 'transient' | undefined {
+    // agent-framework ended the run because it won't sleep the stated wait.
+    // The name also identifies the error from another copy of the package.
+    if (err.name === 'ProviderWaitNotSleptError') return undefined;
 
-  private isRateLimitError(err: unknown, agentName?: string): boolean {
-    if (!(err instanceof Error)) return false;
-    const msg = this.classifiedText(err, agentName);
-    return /(?<![a-z])rate[\s_-]?(limit|exceeded)/.test(msg)
-      || /\b429\b/.test(msg)
-      || /too many (\w+ )?requests/.test(msg);
-  }
+    const classify = (message: string) => {
+      // Framework errors can quote the ephemeral name the caller chose.
+      const msg = (agentName ? message.split(agentName).join('') : message).toLowerCase();
+      if (/(?<![a-z])rate[\s_-]?(limit|exceeded)/.test(msg) || /\b429\b/.test(msg) || /too many (\w+ )?requests/.test(msg)) {
+        return 'rate-limit';
+      }
+      if (
+        msg.includes('timeout') ||
+        msg.includes('idle') ||
+        msg.includes('econnreset') ||
+        msg.includes('socket hang up') ||
+        msg.includes('network') ||
+        msg.includes('stream aborted') ||
+        msg.includes('overloaded') ||
+        /\b(500|502|503|529)\b/.test(msg)
+      ) return 'transient';
+    };
 
-  /** agent-framework rejects a run whose provider asked for a wait it won't
-   *  sleep with its ProviderWaitNotSleptError, read here by its name, which a
-   *  second copy of the package gives its own class too. */
-  private isUnsleptProviderWait(err: Error): boolean {
-    return err.name === 'ProviderWaitNotSleptError';
-  }
-
-  private isTransientError(err: Error, agentName?: string): boolean {
-    if (this.isUnsleptProviderWait(err)) return false;
-    const msg = this.classifiedText(err, agentName);
-    return (
-      msg.includes('timeout') ||
-      msg.includes('idle') ||
-      msg.includes('econnreset') ||
-      msg.includes('socket hang up') ||
-      msg.includes('network') ||
-      msg.includes('stream aborted') ||
-      msg.includes('overloaded') ||
-      /\b(500|502|503|529)\b/.test(msg) ||
-      this.isRateLimitError(err, agentName)
-    );
+    const outer = classify(err.message);
+    if (outer) return outer;
+    // agent-framework 0.34's settleAgent attaches a bounded cause to its
+    // failureWords message. Read it for retries while relaying the outer text.
+    if (err.name === 'Error' && err.cause instanceof Error && (
+      err.message === 'the turn failed' ||
+      err.message === "the request couldn't be completed" ||
+      /^the model call failed(?: \((?:[a-z_]+(?:, HTTP \d{3})?|HTTP \d{3})\))?$/.test(err.message) ||
+      /^the model call timed out(?: \(HTTP \d{3}\))?$/.test(err.message)
+    )) return classify(err.cause.message);
   }
 
   setConcurrency(n: number): void {
@@ -1959,14 +2023,15 @@ export class SubagentModule implements Module {
   private registerLive(
     displayName: string,
     frameworkAgentName: string,
-    systemPrompt: string,
+    launch: Pick<ResumableLaunch, 'systemPrompt' | 'strategy' | 'maxTokens'>,
     contextManager: ContextManager,
   ): void {
     this.liveSubagents.set(displayName, {
       frameworkAgentName,
       displayName,
-      systemPrompt,
+      systemPrompt: launch.systemPrompt,
       contextManager,
+      budget: launchBudget(launch),
       currentStream: '',
       pendingToolCalls: [],
       activeCallIds: new Set(),
@@ -2041,15 +2106,13 @@ export class SubagentModule implements Module {
 
     const entry = this.runningEntry(displayName);
 
-    let messageCount = 0;
-    let lastMessageSnippet = '';
+    let context: Pick<SubagentPeekSnapshot, 'messageCount' | 'lastMessageSnippet' | 'contextError'>;
     try {
       // A dry compile: unlike a real one, it commits none of the stream's fold
-      // state, queues no compression, and returns a plan over the budget it
-      // compiles at rather than refusing it.
-      const compiled = await live.contextManager.compile(undefined, undefined, { dryRun: true });
+      // state and queues no compression.
+      const compiled = await live.contextManager.compile(live.budget, undefined, { dryRun: true });
       const said = compiledWithoutStoredInjections(compiled);
-      messageCount = said.length;
+      let lastMessageSnippet = '';
       if (said.length > 0) {
         const last = said[said.length - 1];
         const textBlocks = last.content
@@ -2058,7 +2121,10 @@ export class SubagentModule implements Module {
         const fullText = textBlocks.join(' ');
         lastMessageSnippet = fullText.length > 500 ? fullText.slice(-500) : fullText;
       }
-    } catch {
+      context = { messageCount: said.length, lastMessageSnippet };
+    } catch (e) {
+      const detail = (e instanceof Error ? e.message : String(e)).split(/\r?\n/, 1)[0]!;
+      context = { contextError: `Context unavailable: ${detail.length > 200 ? detail.slice(0, 200) + '…' : detail}` };
     }
 
     const elapsedMs = entry ? Date.now() - entry.startedAt : 0;
@@ -2077,8 +2143,7 @@ export class SubagentModule implements Module {
       status: entry?.status ?? 'running',
       startedAt: entry?.startedAt ?? 0,
       elapsedMs,
-      messageCount,
-      lastMessageSnippet,
+      ...context,
       currentStream: live.currentStream,
       pendingToolCalls: live.pendingToolCalls,
       toolCallsCount: entry?.toolCallsCount ?? 0,
@@ -2158,6 +2223,27 @@ export class SubagentModule implements Module {
     return tokens;
   }
 
+  /**
+   * A subagent's context budget where its parent has more than the default room for messages: the parent's room,
+   * as far as the subagent's model's window allows. The launch cap, which is for a first prompt, bounds a fork, whose
+   * first prompt holds its parent's context, and stands in for a spawn's window where that isn't known: the table is for
+   * Anthropic's own API, and another provider can give the same model a smaller one. A fork's recent window grows with
+   * its room, to hold its copy. A spawn's doesn't: what it adds is for messages past the window that no summary covers
+   * yet.
+   */
+  private launchContext(kind: 'fork' | 'spawn', parent: Agent, model: string, systemPrompt: string, maxTokens: number): { contextBudgetTokens?: number; recentWindowTokens?: number } {
+    const parentRoom = parent.getRuntimeSettings().effectiveContextBudgetTokens - Math.max(4_000, parent.maxTokens);
+    const window = getDefaultModelLimits(model)?.maxContextTokens;
+    const cap = kind === 'spawn' && window !== undefined && this.config.provider === 'anthropic' ? Infinity : this.maxPromptTokens;
+    const beside = this.estimatePromptTokens(systemPrompt, [], this.requestTools(parent));
+    const room = Math.min(parentRoom, Math.min(cap, (window ?? Infinity) - maxTokens) - beside);
+    if (room <= DEFAULT_MESSAGE_ROOM) return {};
+    return {
+      contextBudgetTokens: room + maxTokens,
+      ...(kind === 'fork' ? { recentWindowTokens: SUBAGENT_STRATEGY.recentWindowTokens + room - DEFAULT_MESSAGE_ROOM } : {}),
+    };
+  }
+
   private resolveLaunch(
     kind: 'fork' | 'spawn',
     input: ForkInput | SpawnInput,
@@ -2180,7 +2266,7 @@ export class SubagentModule implements Module {
       systemPromptSource = 'caller';
     } else if (
       input.systemPrompt !== undefined
-      && (!parentAgent || systemPromptFor(input.systemPrompt, model, this.config.formatter) !== systemPromptFor(parentAgent.systemPrompt, model, this.config.formatter))
+      && (!parentAgent || systemPromptFor(input.systemPrompt) !== systemPromptFor(parentAgent.systemPrompt))
     ) {
       systemPrompt = input.systemPrompt;
       systemPromptSource = 'override';
@@ -2192,7 +2278,7 @@ export class SubagentModule implements Module {
       systemPromptSource = 'default';
     }
 
-    const given = systemPromptFor(systemPrompt, model, this.config.formatter);
+    const given = systemPromptFor(systemPrompt);
 
     const requestedTools = kind === 'spawn' ? (input as SpawnInput).tools : undefined;
     const allowed = this.filterToolNames(requestedTools, callerDepth, parentAgent);
@@ -2209,7 +2295,9 @@ export class SubagentModule implements Module {
     const parentRuntime = parentAgent?.getRuntimeSettings();
 
     // Without a caller, the stream takes agent-framework's default, 'locus'.
-    const proseRouting = parentAgent?.proseRouting;
+    const parentRouting = parentAgent?.proseRouting;
+    const proseRouting = subagentProseRouting(parentRouting);
+    const maxTokens = this.resolveMaxTokens(input.maxTokens, callerAgentName);
     return {
       kind,
       name: input.name,
@@ -2220,12 +2308,13 @@ export class SubagentModule implements Module {
       model,
       systemPrompt: given,
       systemPromptSource,
-      ...(hasFoldLine(given) !== hasFoldLine(systemPrompt)
-        ? { systemPromptFoldLine: hasFoldLine(given) ? 'added' as const : 'removed' as const }
-        : {}),
-      maxTokens: this.resolveMaxTokens(input.maxTokens, callerAgentName),
+      maxTokens,
       maxStreamTokens: SUBAGENT_STREAM_TOKENS,
-      strategy: { ...SUBAGENT_STRATEGY, compressionModel: model },
+      strategy: {
+        ...SUBAGENT_STRATEGY,
+        compressionModel: model,
+        ...(parentAgent ? this.launchContext(kind, parentAgent, model, given, maxTokens) : {}),
+      },
       ...(proseRouting !== undefined ? { proseRouting } : {}),
       tools: {
         allowed: allowed === 'all' ? 'all' : [...allowed],
@@ -2236,10 +2325,11 @@ export class SubagentModule implements Module {
       parent: parentAgent
         ? {
             stream: parentAgent.name,
+            ...(parentRouting !== undefined && parentRouting !== proseRouting ? { proseRouting: parentRouting } : {}),
             model: parentAgent.model,
             maxTokens: parentAgent.maxTokens,
             maxStreamTokens: parentAgent.maxStreamTokens,
-            contextBudgetTokens: parentRuntime!.contextBudgetTokens,
+            contextBudgetTokens: parentRuntime!.effectiveContextBudgetTokens,
             ...(parentRuntime?.tailTokens !== undefined ? { tailTokens: parentRuntime.tailTokens } : {}),
             ...(parentStrategy !== undefined ? { strategy: parentStrategy } : {}),
             ...(parentMessageCap !== undefined ? { maxMessageTokens: parentMessageCap } : {}),
@@ -2274,11 +2364,12 @@ export class SubagentModule implements Module {
     };
   }
 
-  /** The fork's result head: #213's intention framing, or under `orientation: 'none'` the bare fact that this stream is the fork. */
+  /** The fork's result head: #213's intention framing, or under `orientation: 'none'` the bare fact that this stream is the fork, with its prose routing where that isn't its parent's. */
   private forkHead(depth: number, orientation: string): string {
-    return this.config.orientation === 'none'
-      ? `You are the forked stream. Your intention for this stream follows.`
-      : intentionFramedHead(depth, this.maxDepth, orientation);
+    if (this.config.orientation !== 'none') return intentionFramedHead(depth, this.maxDepth, orientation);
+    return orientation
+      ? `You are the forked stream.\n${orientation}\nYour intention for this stream follows.`
+      : `You are the forked stream. Your intention for this stream follows.`;
   }
 
   /** The fork call's result as the fork reads it: #213's intention-framed result, or under `orientation: 'none'` the head and the task alone. */
@@ -2304,12 +2395,9 @@ export class SubagentModule implements Module {
   private streamSurface(agent: { name?: string; canUseTool(name: string): boolean; proseRouting: ProseRouting }): string[] {
     const framework = this.getFramework();
     let tools = framework.getAllTools().filter((t) => agent.canUseTool(t.name));
-    const present = (framework as AgentFramework & {
-      presentedTools?: (agentName: string, tools: ToolDefinition[], canUseMeta?: boolean) => ToolDefinition[];
-    }).presentedTools;
-    if (typeof present === 'function' && agent.name) {
+    if (agent.name) {
       const canUseMeta = agent.canUseTool('toolsets--open') && agent.canUseTool('toolsets--act');
-      tools = present.call(framework, agent.name, tools, canUseMeta);
+      tools = framework.presentedTools(agent.name, tools, canUseMeta);
     }
     const names = tools.map((t) => t.name);
     if (agent.proseRouting === 'explicit' && agent.canUseTool('prose_help')) names.push('prose_help');
@@ -2362,7 +2450,7 @@ export class SubagentModule implements Module {
     },
     inherited: SubagentStart['inherited'],
   ): string {
-    if (this.config.orientation === 'none') return '';
+    if (this.config.orientation === 'none') return launch.kind === 'fork' ? proseRoutingNotInherited(launch) ?? '' : '';
     const framework = this.getFramework();
     let parentTools: string[] | undefined;
     let parentAgentSettings: AgentSettings | undefined;
@@ -2531,16 +2619,14 @@ export class SubagentModule implements Module {
     const route = record?.relationships.resultTo;
     const to = route?.to ?? parentAgentName;
     const toRecord: AgentRecord | null = fw ? fw.getAgentRecord(to) : null;
-    const primaryLive = to === this.config.parentAgentName && toRecord !== null && toRecord.ended === undefined;
     const launcherRecord: AgentRecord | null = launcher !== undefined && fw ? fw.getAgentRecord(launcher) : null;
     const forEnded = launcherRecord?.ended !== undefined && to !== parentAgentName ? `, for '${launcherShown ?? launcher}', which has ended` : undefined;
-    if (fw && record && !(outcome === 'failed' && primaryLive)) {
+    if (fw && record) {
       const content = [{ type: 'text' as const, text: `[Subagent '${name}' ${outcome}${forEnded ?? ''}]\n\n${body}` }];
       try {
         if (route?.as === 'message') {
           const delivered = fw.deliverAgentResult(record.name, content);
-          if (delivered.delivered) ctx.pushEvent({ type: 'inference-request', agentName: delivered.to, reason, source: 'subagent' });
-          else this.noteHeld(name, outcome, delivered.to);
+          if (!delivered.delivered) this.noteHeld(name, outcome, delivered.to);
           return;
         }
         if (toRecord) {
@@ -2594,11 +2680,65 @@ export class SubagentModule implements Module {
         say(`, for '${shown}': launched by an earlier attempt`, current);
         return current;
       }
-      say(`, for '${shown}': launched by an attempt that has ended`);
-      return null;
     }
-    say(`, for '${shown}', which has ended`);
+    // The launcher, or the attempt that launched the run, has ended: the row
+    // is written for the nearest agent up the launcher's tree that
+    // agent-framework lists, else for the primary, and wakes nobody (#291).
+    // Written for no agent, it would be stamped for every resident, so each
+    // of them would be shown a run that was none of theirs.
+    const why = run !== undefined ? `, for '${shown}': launched by an attempt that has ended` : `, for '${shown}', which has ended`;
+    const reader = this.nearestListedAbove(launcher, listed);
+    if (reader !== undefined) say(why, reader);
+    else say(why);
     return null;
+  }
+
+  /**
+   * The nearest agent above `agent` in its tree that agent-framework lists:
+   * an ancestor itself, or the current attempt of an ancestor's run that
+   * goes on, else the primary (the first listed agent when none is). Up the
+   * tree by the registry's spawner links, an orphan's through its former
+   * parent, as agent-framework offers an orphan's candidates; and for an
+   * attempt of a run this module holds, by the run's launcher. Undefined
+   * only when no agent is listed.
+   *
+   * attemptEdges climbs the same tree by other rules, and for one run the
+   * two can name different agents. It picks a retry attempt's parent and
+   * resultTo, where the attempt's result goes when the attempt ends, which
+   * the registry records with it. So it follows the registry's records alone,
+   * takes the first agent whose record is missing or hasn't ended, and falls
+   * back to the module's parentAgentName, or to no parent once that has
+   * ended. This rule picks the reader of one row written now, for a run with
+   * no route (addForLauncher): it takes only an agent agent-framework
+   * lists, since a write for any other is refused, steps from an ended
+   * attempt to its run's live attempt, and falls back to the framework's
+   * primary, then to the first listed agent. Where they differ, each names
+   * an agent that can take what is written for it (a row written for a
+   * run's agent goes to the primary if that agent ends without reading it:
+   * agent-framework's PRIMARY_IF_UNREAD), so the difference is in who reads
+   * it, not in whether it is read.
+   */
+  private nearestListedAbove(agent: string, listed: ReadonlySet<string>): string | undefined {
+    const seen = new Set<string>([agent]);
+    for (let cur = this.launcherOf(agent); cur !== undefined && cur !== '' && !seen.has(cur); cur = this.launcherOf(cur)) {
+      seen.add(cur);
+      if (listed.has(cur)) return cur;
+      const run = this.runOfAttempt.get(cur);
+      const current = run === undefined ? undefined : this.liveSubagents.get(run)?.frameworkAgentName;
+      if (current !== undefined && listed.has(current)) return current;
+    }
+    const primary = this.framework?.getPrimaryAgentName() ?? null;
+    if (primary !== null && listed.has(primary)) return primary;
+    return listed.values().next().value;
+  }
+
+  /** Who launched `agent`: its record's spawner, else, for an attempt of a run still going on, the run's launcher. */
+  private launcherOf(agent: string): string | undefined {
+    const record = this.framework?.getAgentRecord(agent) ?? null;
+    const spawner = record?.orphaned?.formerParent.agent ?? record?.relationships.spawnedBy;
+    if (spawner !== undefined) return spawner;
+    const run = this.runOfAttempt.get(agent);
+    return run === undefined ? undefined : this.parentMap.get(run);
   }
 
   private attemptEdges(run: RunProgress, launched: string | undefined, sync: boolean | undefined): { parent: string; resultTo: { to: string; as: 'tool-result' | 'message' } } | null {
@@ -3029,15 +3169,26 @@ export class SubagentModule implements Module {
     };
   }
 
-  /** An agent's config from its stored launch, for a launch and a resume alike, so a resumed run gets what it launched with. */
+  /** An agent's config from its stored launch, for a launch and a resume alike, so a resumed run gets what it launched with,
+   *  less the legacy fold paragraph a launch stored by an earlier host may carry. Host policy is the exception: the thinking
+   *  binding and the cache settings come from the module's current config, so a resume after a recipe change follows the
+   *  operator's current policy, not the one the launch was stored under. */
   private agentConfig(launch: ResumableLaunch, agentName: string) {
     return {
       model: launch.model,
-      systemPrompt: launch.systemPrompt,
+      systemPrompt: systemPromptFor(launch.systemPrompt),
       maxTokens: launch.maxTokens,
       maxStreamTokens: launch.maxStreamTokens,
-      ...(launch.proseRouting !== undefined ? { proseRouting: launch.proseRouting } : {}),
+      ...(launch.strategy.contextBudgetTokens !== undefined ? { contextBudgetTokens: launch.strategy.contextBudgetTokens } : {}),
+      // A stored launch never runs locked: a subagent has no lock of its own.
+      ...(launch.proseRouting !== undefined ? { proseRouting: subagentProseRouting(launch.proseRouting) } : {}),
       ...thinkingBindingSettings(launch.model, this.config.provider),
+      // The recipe's caching settings, gated on this subagent's own model
+      // where Bedrock decides per model, for the requests this agent sends
+      // itself (#339). Its strategy's compression calls set no promptCaching
+      // and take the host's one membrane default, set from the resident's
+      // model in index.ts (#630).
+      ...cacheSettingsFor(this.config, launch.model),
       allowedTools: launch.allowedTools === 'all' ? 'all' as const : [...launch.allowedTools],
       strategy: new KnowledgeStrategy({
         headWindowTokens: launch.strategy.headWindowTokens,
@@ -3073,6 +3224,8 @@ export class SubagentModule implements Module {
       let resuming: ReturnType<AgentFramework['resumeAgent']> | undefined;
       let created: Awaited<ReturnType<AgentFramework['resumeAgent']>>;
       try {
+        // A resume runs as it was launched, which its orientation in the
+        // context it resumes from describes (agentConfig never runs locked).
         resuming = framework.resumeAgent(record.name, this.agentConfig(launch, record.name));
         created = await Promise.race([resuming, cancel.promise]);
       } catch (err) {
@@ -3088,7 +3241,7 @@ export class SubagentModule implements Module {
       const { agent, contextManager, cleanup } = created;
       run.agentName = record.name;
       this.agentDepths.set(record.name, (record.metadata as { depth?: number }).depth ?? 1);
-      this.registerLive(name, record.name, launch.systemPrompt, contextManager);
+      this.registerLive(name, record.name, launch, contextManager);
       this.runOfAttempt.set(record.name, name);
       try {
         run.started = true;
@@ -3230,19 +3383,20 @@ export class SubagentModule implements Module {
 
         this.agentDepths.set(agentName, childDepth);
 
-        this.registerLive(input.name, agentName, launch.systemPrompt, contextManager);
+        this.registerLive(input.name, agentName, launch, contextManager);
 
         try {
           // The orientation, then the task, each its own message: the cap
-          // applies to each message alone, so each has all of it.
+          // applies to each message alone, so each has all of it. Each is the
+          // stream's own row (storeOwnRow), as the framework's seed rows are:
+          // stamped for it alone, and presented in its window when its run
+          // takes it on (#291), since no turn of it is alive yet.
           const orientation = this.orientationFor(launch, agent, { kind: 'none', reason: 'spawn' });
-          contextManager.addMessage('user', [{ type: 'text', text: orientation }]);
-          contextManager.addMessage('user', [{ type: 'text', text: input.task }]);
+          storeOwnRow(agent, 'user', [{ type: 'text', text: orientation }]);
+          storeOwnRow(agent, 'user', [{ type: 'text', text: input.task }]);
 
-          // A real compile, not a dry one: a dry compile returns an
-          // over-budget plan where a real one refuses it, and the stream's
-          // context is fresh, so its first request's compile starts from what
-          // this one leaves.
+          // A real compile, not a dry one: the stream's context is fresh, so
+          // its first request's compile starts from what this one leaves.
           const { messages } = await Promise.race([contextManager.compile(), cancel.promise]);
           cancel.throwIfFired();
           const delivery: LaunchDelivery = { kind: 'message', orientation, taskBlock: input.task };
@@ -3299,14 +3453,14 @@ export class SubagentModule implements Module {
           }
 
           if (lastError instanceof SubagentFailure) break;
-          if (this.isUnsleptProviderWait(lastError)) break;
-          if (this.isRateLimitError(lastError, agentName)) {
+          const retry = this.classifyRetry(lastError, agentName);
+          if (retry === 'rate-limit') {
             const stopped = await this.waitOrStop(this.onRateLimitHit(deadline), cancel.promise);
             if (stopped) return this.endTerminated(input.name, entry, stopped, waitedMs, run);
           }
-          if (!this.isTransientError(lastError, agentName) || attempt === this.maxRetries) break;
+          if (!retry || attempt === this.maxRetries) break;
 
-          const delay = Math.min(5_000 * (attempt + 1), 30_000);
+          const delay = this.retryBackoff(attempt);
           if (deadline !== undefined && Date.now() + delay >= deadline) break;
           console.error(
             `[subagent] ${input.name} attempt ${attempt + 1}/${this.maxRetries + 1} failed: ` +
@@ -3434,7 +3588,7 @@ export class SubagentModule implements Module {
 
         this.agentDepths.set(agentName, childDepth);
 
-        this.registerLive(input.name, agentName, launch.systemPrompt, contextManager);
+        this.registerLive(input.name, agentName, launch, contextManager);
 
         try {
           const orient = (inherited: SubagentStart['inherited']): string =>
@@ -3443,12 +3597,23 @@ export class SubagentModule implements Module {
           if (parentAgent) {
             const parentCM = parentAgent.getContextManager();
             // A dry compile: unlike a real one, it commits none of the
-            // parent's fold state, queues no compression on its behalf, and
-            // returns a plan over the budget rather than refusing it.
-            const compiled = compiledWithoutStoredInjections(await Promise.race([
-              parentCM.compile(undefined, undefined, { dryRun: true }),
+            // parent's fold state and queues no compression on its behalf.
+            // Under adaptive resolution it refuses a plan over the budget, as
+            // a real one does.
+            // The fork prices its copy at 1, so a parent whose calibration
+            // multiplier is lower gets that much less room.
+            const price = Math.min(1, parentCM.getRenderStats()?.calibration?.multiplier ?? 1);
+            const copyWithin = (room: number) => Promise.race([
+              parentCM.compile({ maxTokens: Math.floor(room * price), reserveForResponse: 0 }, undefined, { dryRun: true }),
               cancel.promise,
-            ]));
+            ]);
+            // Within the fork's recent window first, so it summarizes none of
+            // its copy again; a parent that can't fold that far gets all its room.
+            const { contextBudgetTokens, recentWindowTokens } = launch.strategy;
+            const compiled = compiledWithoutStoredInjections(await copyWithin(recentWindowTokens).catch(() => {
+              cancel.throwIfFired();
+              return copyWithin(contextBudgetTokens === undefined ? DEFAULT_MESSAGE_ROOM : contextBudgetTokens - launch.maxTokens);
+            }));
             const cutAtCall = orient({ kind: 'cut-at-call' });
             const transformed = callToolUseId
               ? materialiseStructuralFork(
@@ -3462,13 +3627,15 @@ export class SubagentModule implements Module {
                 )
               : null;
 
+            // The copy is the stream's own rows (storeOwnRow), as a spawn's seed
+            // rows are: presented in its window when its run takes it on (#291).
             const seen = new Set<string>();
             const addMsg = (msg: { participant: string; content: ContentBlock[] }) => {
               const key = msg.participant + '\0' + JSON.stringify(msg.content);
               if (seen.has(key)) return;
               seen.add(key);
               const participant = msg.participant === parentAgent.name ? agentName : msg.participant;
-              contextManager.addMessage(participant, msg.content);
+              storeOwnRow(agent, participant, msg.content);
             };
 
             if (transformed) {
@@ -3495,13 +3662,13 @@ export class SubagentModule implements Module {
 
               const fallbackForkId = `fork-${input.name}-${crypto.randomUUID()}`;
               const atStart = orient({ kind: 'compiled-at-start', reason: callToolUseId ? 'call-not-in-context' : 'no-call-id' });
-              contextManager.addMessage(agentName, [{
+              storeOwnRow(agent, agentName, [{
                 type: 'tool_use',
                 id: fallbackForkId,
                 name: 'subagent--fork',
                 input: { name: input.name, task: input.task },
               }] as ContentBlock[]);
-              contextManager.addMessage('user', [{
+              storeOwnRow(agent, 'user', [{
                 type: 'tool_result',
                 toolUseId: fallbackForkId,
                 toolName: 'subagent--fork',
@@ -3519,19 +3686,27 @@ export class SubagentModule implements Module {
             // spawn, since the cap applies to each message alone.
             const orientation = `${orient({ kind: 'none', reason: 'no-parent' })}\n\n` +
               'When this intention is complete, return your findings via subagent--return. Your intention for this stream follows.';
-            contextManager.addMessage('user', [{ type: 'text', text: orientation }]);
-            contextManager.addMessage('user', [{ type: 'text', text: input.task }]);
+            storeOwnRow(agent, 'user', [{ type: 'text', text: orientation }]);
+            storeOwnRow(agent, 'user', [{ type: 'text', text: input.task }]);
             delivery = { kind: 'message', orientation, taskBlock: input.task };
           }
 
           // A real compile, as a spawn's is, so an over-budget first context is
           // refused here, before the run starts.
-          const { messages } = await Promise.race([contextManager.compile(), cancel.promise]);
+          const { messages, renderStats } = await Promise.race([
+            contextManager.compile(launchBudget(launch)),
+            cancel.promise,
+          ]);
           cancel.throwIfFired();
           const cut = undeliveredLaunchParts(messages, delivery);
           if (cut.length > 0) throw this.launchRefusal('fork', cut, delivery, canSpawn);
 
-          const est = this.estimatePromptTokens(agent.systemPrompt, messages, this.requestTools(agent));
+          // The room was sized in context-manager's estimate; this module's own runs over it for many short messages.
+          const tools = this.requestTools(agent);
+          const est = Math.min(
+            this.estimatePromptTokens(agent.systemPrompt, messages, tools),
+            this.estimatePromptTokens(agent.systemPrompt, [], tools) + (renderStats?.total.tokens ?? Infinity),
+          );
           if (est > this.maxPromptTokens) {
             const spawn = this.spawnInstead(canSpawn, true);
             throw new SubagentFailure(
@@ -3582,14 +3757,14 @@ export class SubagentModule implements Module {
           }
 
           if (lastError instanceof SubagentFailure) break;
-          if (this.isUnsleptProviderWait(lastError)) break;
-          if (this.isRateLimitError(lastError, agentName)) {
+          const retry = this.classifyRetry(lastError, agentName);
+          if (retry === 'rate-limit') {
             const stopped = await this.waitOrStop(this.onRateLimitHit(deadline), cancel.promise);
             if (stopped) return this.endTerminated(input.name, entry, stopped, waitedMs, run);
           }
-          if (!this.isTransientError(lastError, agentName) || attempt === this.maxRetries) break;
+          if (!retry || attempt === this.maxRetries) break;
 
-          const delay = Math.min(5_000 * (attempt + 1), 30_000);
+          const delay = this.retryBackoff(attempt);
           if (deadline !== undefined && Date.now() + delay >= deadline) break;
           console.error(
             `[subagent] ${input.name} attempt ${attempt + 1}/${this.maxRetries + 1} failed: ` +
@@ -3624,6 +3799,10 @@ export class SubagentModule implements Module {
     }
   }
 
+  // Only a row the subagent's window holds is the run's answer: one an undo
+  // or a shed took out (`undone`) stays in the record, and one stored and not
+  // presented (`out`, another agent's mail held out past the run's end) was
+  // never shown to it.
   private extractLastAssistantText(contextManager: ContextManager): string {
     try {
       const messages = contextManager.getAllMessages();
@@ -3631,6 +3810,8 @@ export class SubagentModule implements Module {
         const msg = messages[i];
         if (msg.participant === 'user' || msg.participant === 'User') continue;
         if (storedInjectionMarkOf(msg.metadata) !== undefined) continue;
+        const status = contextManager.windowStatusOf?.(msg.id);
+        if (status !== undefined && status !== 'in') continue;
         const texts = msg.content
           .filter((b: ContentBlock) => b.type === 'text')
           .map((b: ContentBlock) => (b as { type: 'text'; text: string }).text);

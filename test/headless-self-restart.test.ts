@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { SELF_RESTART_EXIT_CODE, SELF_RESTART_FILE } from '../src/self-restart.js';
 
-type Mode = 'self-restart' | 'sigterm-first' | 'exit-when-idle' | 'held' | 'cancel-in-wait' | 'arm-after-idle' | 'late-arm-gap' | 'unseen-turn';
+type Mode = 'self-restart' | 'sigterm-first' | 'exit-when-idle' | 'held' | 'cancel-in-wait' | 'arm-after-idle' | 'arm-step-back' | 'late-arm-gap' | 'unseen-turn';
 
 async function runFixture(mode: Mode, hold?: string) {
   const dir = realpathSync(mkdtempSync(join(tmpdir(), 'headless-self-restart-')));
@@ -75,6 +75,8 @@ for (const [hold, what] of [
   ['subagent-active', 'a subagent run holding a slot'],
   ['subagent-queued', 'a queued subagent run'],
   ['wake-gap', "a subagent's end, with its wake a loop pass behind,"],
+  ['command', "an operator's command still at work, as /update check reading the registry,"],
+  ['credential', 'a credential action still at work, as a refresh asked of the credential monitor,'],
 ] as const) {
   test.concurrent(`${what} holds the restart back, though every agent reads idle`, async () => {
     const { dir, result, output } = await runFixture('held', hold);
@@ -91,6 +93,11 @@ test.concurrent('under --exit-when-idle, a restart cancelled while it waits give
 
 test.concurrent('a restart armed after the host has gone quiet still goes', async () => {
   const { dir, result, output } = await runFixture('arm-after-idle');
+  expectSelfRestart(dir, result, output);
+}, 15_000);
+
+test.concurrent('a wall clock stepped back during the exit confirm does not hold an armed restart: the poll counts on the monotonic clock', async () => {
+  const { dir, result, output } = await runFixture('arm-step-back');
   expectSelfRestart(dir, result, output);
 }, 15_000);
 
