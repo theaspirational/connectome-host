@@ -25,7 +25,8 @@ function fixture(t: TestContext) {
   c.installActiveCore(core, dna.sha256);
   c.setActiveGeneration({ ...c.getActiveGeneration(), coreSha256: core.sha256 });
   const valid = { system: c.gatherPack() };
-  const wrong = { system: valid.system.replace('(gen.0)', '(gen.1)') };
+  // Another generation's pack: the same DNA, another core.
+  const wrong = { system: valid.system + '\n\n## core/other-generation.md\nA core file of another generation.' };
   return { bundlePath, seed, path, c, alerts, valid, wrong, dna, file: config.dnaAlertKind };
 }
 

@@ -57,7 +57,7 @@ import { recipeFormatter } from '../src/recipe-formatter.js';
 import { validateRecipe } from '../src/recipe.js';
 
 const AGENT = 'PilotAgent';
-const SUFFIX_MARK = '[Host Memory Review: private pass]';
+const SUFFIX_MARK = '[Memory Review: private pass]';
 const CORE_ID = 'core/standing';
 const HAS_SHARED_ROUND =
   typeof (AgentFramework.prototype as unknown as { openPrivateMainRound?: unknown }).openPrivateMainRound === 'function';

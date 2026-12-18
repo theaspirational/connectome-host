@@ -664,7 +664,7 @@ describe('Bundle Memory Proactive Background Review — Pinned Local OKFy Integr
       pilot.adapter.completeResponder = () => JSON.stringify({ updates: [] });
       await pilot.sendUserTurn(UNDER_BUDGET_FOLLOWUP_TEXT);
       expect(pilot.adapter.streamRequests).toHaveLength(3);
-      expect(systemTextOf(pilot.adapter.streamRequests[2]!)).toContain('# Active Core Memory (gen.0)');
+      expect(systemTextOf(pilot.adapter.streamRequests[2]!)).toContain('# Core memory\nYou change it only during Memory Review.');
       expect(pilot.strategy.getActiveGeneration().tag).toBe('gen.0');
       expect(pilot.strategy.getAnchor()).toBe(0);
       expect(pilot.strategy.getState().pendingGeneration?.tag).toBe('gen.1');
@@ -700,7 +700,7 @@ describe('Bundle Memory Proactive Background Review — Pinned Local OKFy Integr
       expect(reopened.strategy.getAnchor()).toBeGreaterThan(agreementRow.sequence);
       expect(reopened.alerts).toEqual([]);
       expect(reopened.failedInferences).toEqual([]);
-      expect(systemTextOf(reopened.adapter.streamRequests[0]!)).toContain('# Active Core Memory (gen.1)');
+      expect(systemTextOf(reopened.adapter.streamRequests[0]!)).toContain('# Core memory\nYou change it only during Memory Review.');
       expect(containsAny(JSON.stringify(reopened.adapter.streamRequests[0]!.messages), ORIGINATING_TOKENS)).toBe(false);
 
       // Let any proactive background Review of Turn 4 settle before recall.
@@ -894,7 +894,7 @@ describe('Bundle Memory Proactive Background Review — Pinned Local OKFy Integr
       expect(pilot.adapter.streamRequests).toHaveLength(2);
       expect(pilot.failedInferences).toEqual([]);
       expect(pilot.alerts).toEqual([]);
-      expect(systemTextOf(pilot.adapter.streamRequests[1]!)).toContain('# Active Core Memory (gen.0)');
+      expect(systemTextOf(pilot.adapter.streamRequests[1]!)).toContain('# Core memory\nYou change it only during Memory Review.');
 
       // Review #1 committed the real OKFy note and staged gen.1 without activating it.
       expect(pilot.strategy.getActiveGeneration().tag).toBe('gen.0');

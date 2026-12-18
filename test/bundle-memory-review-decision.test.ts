@@ -109,8 +109,8 @@ describe('protocol field limits match the decision parser (stated from its own c
       { enabled: true, maxRounds: 6, maxReadCalls: 8, maxQueryHits: 5, maxQueryTokens: 2000, maxShowChars: 8000 }, undefined);
     expect(lines.filter((l) => l === READ_BEFORE_WRITE_FIELD_LIMITS_LINE)).toHaveLength(1);
     const at = lines.indexOf(READ_BEFORE_WRITE_FIELD_LIMITS_LINE);
-    expect(lines[at - 1]).toStartWith('Rules:');
-    expect(lines[at + 1]).toStartWith('Loop budget:');
+    expect(lines[at - 1]).toStartWith('At most one update.');
+    expect(lines[at + 1]).toBe('Budget: 6 rounds, 8 reads, 5 hits per search, 8000 characters per page.');
   });
 });
 
@@ -199,12 +199,14 @@ describe('native decision locator (tolerant) vs the legacy strict parser', () =>
 describe('the corrective round text', () => {
   test('a fixed code and fixed sentences only; an unknown code gets the generic sentence', () => {
     const t = nativeCorrectionText('invalid-decision-multiple-decisions', 3);
-    expect(t).toStartWith('Host refusal (invalid-decision-multiple-decisions): the reply was refused because it held more than one differing decision object');
-    expect(t).toContain('Reply now with just the one JSON object of your decision');
-    expect(t).toContain('3 round(s) remain in this pass; this is its only correction.');
+    expect(t).toStartWith('Your last reply could not be used: it held more than one differing decision object');
+    expect(t).toContain('Reply with only the JSON object of your decision');
+    expect(t).toContain('3 rounds left; this is the only correction.');
+    // The code is for the Host's log, not the model.
+    expect(t).not.toContain('invalid-decision-multiple-decisions');
     expect(nativeCorrectionText('plan-base-mismatch', 1)).toContain('does not match the version this pass\'s own "shows" returned');
     expect(nativeCorrectionText('tool-call-refused', 2)).toContain('tools are not available to Memory Review, and nothing was dispatched');
-    expect(nativeCorrectionText('synthetic', 1)).toContain('because it is not an admissible decision');
+    expect(nativeCorrectionText('synthetic', 1)).toContain('could not be used: it is not an admissible decision.');
   });
 });
 
@@ -308,16 +310,19 @@ describe('explicit OKFy write refusal: code, declared types and the fixed correc
 
   test('the content format line and the write correction carry fixed sentences and the declared types only', () => {
     expect(nativeContentFormatLine(['Memory'])).toContain('YAML frontmatter block');
-    expect(nativeContentFormatLine(['Memory'])).toContain('"type: ...", "title: ..." and "description: ..."');
-    expect(nativeContentFormatLine(['Memory', 'Decision'])).toContain("declared concept types: Memory, Decision.");
-    expect(nativeContentFormatLine(null)).toContain('the "types" of its meta/extraction-plan.md');
+    expect(nativeContentFormatLine(['Memory'])).toContain('then type, title and description lines');
+    expect(nativeContentFormatLine(['Memory'])).toContain('For facts that go stale, also set verified_at and, when known, expires.');
+    expect(nativeContentFormatLine(['Memory', 'Decision'])).toContain('"type" must be one of: Memory, Decision.');
+    expect(nativeContentFormatLine(null)).toContain('"type" must be one of the concept types this bundle declares.');
     expect(nativeContentFormatLine(null)).not.toContain('Memory');
     const text = nativeWriteCorrectionText('E_UNKNOWN_TYPE', 3, ['Memory']);
-    expect(text).toStartWith("Host refusal (write-refused-okfy-e-unknown-type): the memory store refused the plan's first write before any effect because a concept's frontmatter \"type\" is not one of this bundle's declared concept types (Memory); use one of them.");
-    expect(text).toContain('3 round(s) remain in this pass; this is its only correction.');
-    expect(text).toContain('its writes are new operations');
+    expect(text).toStartWith("Your last reply could not be used: the memory store refused the plan's first write because a concept's frontmatter \"type\" is not one of this bundle's declared concept types (Memory); use one of them.");
+    expect(text).toContain('3 rounds left; this is the only correction.');
+    expect(text).toContain('A corrected plan is checked again in full.');
     for (const code of ['E_FRONTMATTER', 'E_PROPOSAL_TRUNCATED', 'E_DIRECT_RETYPE', 'E_DIRECT_OWNER_FIELD', 'E_DIRECT_INVALID']) {
-      expect(nativeWriteCorrectionText(code, 1, null)).toStartWith(`Host refusal (write-refused-${okfyRefusalDetail(code)}): `);
+      const corrected = nativeWriteCorrectionText(code, 1, null);
+      expect(corrected).toStartWith("Your last reply could not be used: the memory store refused the plan's first write because ");
+      expect(corrected).not.toContain(okfyRefusalDetail(code));
     }
   });
 
@@ -421,10 +426,10 @@ describe('private call and round causes: fixed tokens, no provider attribution t
     expect(nativeAllowanceNotice(2, 3)).toBe('');
     expect(nativeAllowanceNotice(1, 3)).toContain('Only one round remains');
     expect(nativeAllowanceNotice(4, 0)).toContain('No read calls remain');
-    expect(nativeLookupAllowanceText(5, 2, 3)).toBe('Host refusal (lookup-over-allowance): the lookup asked for 5 read call(s), but only 2 remain in this pass. ' +
-      'Nothing of it was read, written or credited. Reply now with just the one JSON object of your decision: a lookup of at most 2 read call(s) ' +
-      'in all (queries and shows together), or no_change or plan, as the protocol above states: no prose, no Markdown fence, no tool call. ' +
-      '3 round(s) remain in this pass; this is its only correction.');
+    expect(nativeLookupAllowanceText(5, 2, 3)).toBe('Your last reply could not be used: the lookup asked for 5 reads, but only 2 remain in this pass. ' +
+      'Nothing was read or written. Reply with only the JSON object of your decision: a lookup of at most 2 reads ' +
+      'in all (queries and shows together), or no_change or plan, as the protocol says: no prose, no Markdown fence, no tool call. ' +
+      '3 rounds left; this is the only correction.');
   });
 });
 
@@ -540,10 +545,10 @@ describe('create past returned search hits: fixed detail, terminal conditions fi
 
   test('the corrective text names the IDs, the read calls and rounds left, and that it is the only correction', () => {
     const t = nativeHitInspectionCorrectionText(['notes/a', 'notes/c'], 6, 3);
-    expect(t).toStartWith('Host refusal (plan-hits-uninspected): the plan was refused before any write');
-    expect(t).toContain('2 canonical search hit(s) this pass returned were not opened via "shows": notes/a, notes/c.');
-    expect(t).toContain('(2 read call(s); 6 remain)');
-    expect(t).toEndWith('3 round(s) remain in this pass; this is its only correction.');
+    expect(t).toStartWith('Your last reply could not be used: it creates a new notes/ page that may duplicate a page your search returned');
+    expect(t).toContain('a page your search returned and you did not open: notes/a, notes/c.');
+    expect(t).toContain('(2 reads; 6 remain)');
+    expect(t).toEndWith('3 rounds left; this is the only correction.');
   });
 
   test('the code is a plan refusal for operators, with its detail only', () => {

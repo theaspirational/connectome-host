@@ -161,7 +161,7 @@ await runCase('load-turn-review', async () => {
       const sent = h.scripted.calls.filter((x) => x.kind === 'stream').at(-1)!.request;
       expect(h.strategy.getActiveGeneration().tag === pending.tag && h.strategy.getState().pendingGeneration === null,
         `pending ${pending.tag} not activated (active ${h.strategy.getActiveGeneration().tag})`);
-      expect(JSON.stringify(sent.system).includes(`# Active Core Memory (${pending.tag})`) && JSON.stringify(sent.system).includes('on Thursdays'),
+      expect(JSON.stringify(sent.system).includes('# Core memory') && JSON.stringify(sent.system).includes('on Thursdays'),
         'the ordinary request does not carry the activated core');
       // owed state without its saved move (an earlier Host's): the move is lost there and the window moves only
       // after the held turn's episode settles (restart-keeps-owed-window-move, KNOWN-FAIL); it still moves.

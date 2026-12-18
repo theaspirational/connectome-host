@@ -117,7 +117,7 @@ import { REVIEW_EVIDENCE_INCOMPLETE_KIND, reviewEvidenceText } from '../src/web/
 
 const AGENT = 'PilotAgent';
 const SAMPLE_MEMORY_TOOLS = ['okfy_show', 'okfy_overview', 'okfy_query', 'okfy_write', 'okfy_propose', 'okfy_history'];
-const SUFFIX_MARK = '[Host Memory Review: private pass]';
+const SUFFIX_MARK = '[Memory Review: private pass]';
 const CODEX_BASE_URL = 'https://native-review-prototype.invalid';
 const WITNESS_DIR = process.env.WITNESS_DIR;
 const OKFY_PYTHON = process.env.OKFY_PYTHON;
@@ -231,7 +231,9 @@ class ScriptedAdapter implements ProviderAdapter, DeclaresPrivateCompletionEvide
   supportsModel(): boolean { return true; }
   async complete(request: ProviderRequest, options?: Parameters<ProviderAdapter['complete']>[1]): Promise<ProviderResponse> {
     options?.onRequest?.(request);
-    if (JSON.stringify(request.messages).includes(LATE_REVIEW_LINES[0]!.slice(0, 22))) {
+    const wire = JSON.stringify(request.messages);
+    // A late Review, and the check before its core write (late core keeps its own opening).
+    if (wire.includes(LATE_REVIEW_LINES[0]!.slice(0, 22)) || wire.includes('This is a late Review. Independent check')) {
       this.calls.push({ kind: 'late', request });
       const next = this.lateReplies.shift();
       if (!next) throw new Error('no scripted late Review reply');
@@ -1234,7 +1236,7 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
         expect(ids).toEqual([CORE_ID]);
         target = ids[0]!;
         const messages = JSON.stringify(req.messages);
-        expect(messages).toContain('Core/ concepts never appear in search results');
+        expect(messages).toContain('Search covers notes only, not core.');
         expect(messages.slice(messages.indexOf(SUFFIX_MARK))).not.toContain(CORE_ID);
         return text(JSON.stringify({ action: 'lookup', candidates: ['thursdays'], queries: [{ text: 'fictional test team' }], shows: [target] }));
       },
@@ -1303,9 +1305,62 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
     expect(requests).toHaveLength(3);
     expect(JSON.stringify(requests[0]!.messages)).toContain('A notes/ or core/ page is at most 600 bytes');
     const last = JSON.stringify(requests[2]!.messages);
-    expect(last).toContain('Host refusal (plan-note-too-large)');
+    expect(last).toContain('Your last reply could not be used: an update to a notes/ or core/ page is over');
     expect(last).toContain('over 600 bytes');
     expect(h.review.calls.filter((c) => c.op === 'write').map((c) => c.arg)).toEqual(['notes/venue']);
+  }, 30_000);
+
+  test('page facts: a plan whose "expires" is not a date gets one correction, then the dated page is written as sent', async () => {
+    const h = await harness({ nativeReview: { startHeadroomTokens: 500_000 } });
+    await h.say('The venue is Pier Seven until the end of January.');
+    showDiskCore(h);
+    const written: string[] = [];
+    h.review.memory.write = async (id, content, base, _evidence, operationId) => {
+      h.review.calls.push({ op: 'write', arg: id });
+      written.push(content);
+      return { commit: landOnDisk(h, id, content, base, operationId), sha256: digest(content) };
+    };
+    const outcomes: string[] = [];
+    h.coordinator.recordNativeReviewPass = (code) => { outcomes.push(code); };
+    h.review.memory.query = async (q) => ({ query: q, omitted: [], results: [] });
+    const page = (expires: string) => ['---', 'type: Memory', 'title: Venue', 'description: Where the team meets.',
+      'verified_at: 2026-12-18', `expires: ${expires}`, '---', '', 'The venue is Pier Seven.', ''].join('\n');
+    h.scripted.completeReplies.push(
+      json({ action: 'lookup', candidates: ['pier seven'], queries: [{ text: 'venue' }] }),
+      json({ action: 'plan', summary: 'venue', candidates: ['pier seven'],
+        updates: [{ path: 'notes/venue', mode: 'create', baseSha256: 'absent', content: page('end of January') }] }),
+      json({ action: 'plan', summary: 'venue', candidates: ['pier seven'],
+        updates: [{ path: 'notes/venue', mode: 'create', baseSha256: 'absent', content: page('2027-01-31') }] }),
+    );
+    await h.fw.maintenanceTick();
+    expect(outcomes).toEqual(['credited']);
+    const requests = reviewRequests(h);
+    expect(requests).toHaveLength(3);
+    expect(JSON.stringify(requests[0]!.messages)).toContain('For facts that go stale, also set verified_at and, when known, expires.');
+    const last = JSON.stringify(requests[2]!.messages);
+    expect(last).toContain('Your last reply could not be used: a \\"verified_at\\" or \\"expires\\" in a page\'s frontmatter is not a date');
+    expect(h.review.calls.filter((c) => c.op === 'write').map((c) => c.arg)).toEqual(['notes/venue']);
+    // The Host passes both fields through untouched.
+    expect(written[0]).toContain('verified_at: 2026-12-18\nexpires: 2027-01-31\n');
+  }, 30_000);
+
+  test('page facts: a repeated undated "verified_at" refuses the pass with no write (plan-scope-refused, frontmatter-date)', async () => {
+    const h = await harness({ nativeReview: { startHeadroomTokens: 500_000 } });
+    await h.say('The venue is Pier Seven.');
+    showDiskCore(h);
+    writeToDisk(h);
+    const failures: Array<{ code: string; detail?: string }> = [];
+    h.coordinator.recordNativeReviewPass = (code, _pressure, stage) => {
+      failures.push({ code, ...(stage?.detail ? { detail: stage.detail } : {}) });
+    };
+    h.review.memory.query = async (q) => ({ query: q, omitted: [], results: [] });
+    const plan = () => json({ action: 'plan', summary: 'venue', candidates: ['pier seven'],
+      updates: [{ path: 'notes/venue', mode: 'create', baseSha256: 'absent',
+        content: '---\ntype: Memory\ntitle: Venue\ndescription: Where.\nverified_at: yesterday\n---\n\nThe venue is Pier Seven.\n' }] });
+    h.scripted.completeReplies.push(json({ action: 'lookup', candidates: ['pier seven'], queries: [{ text: 'venue' }] }), plan(), plan());
+    await h.fw.maintenanceTick();
+    expect(failures).toEqual([{ code: 'plan-scope-refused', detail: 'frontmatter-date' }]);
+    expect(h.review.calls.filter((c) => c.op === 'write')).toEqual([]);
   }, 30_000);
 
   test('maxNoteBytes: a repeated oversized page refuses the pass with no write; without the limit the same page is written', async () => {
@@ -1401,7 +1456,7 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
     expect(JSON.stringify(requests[0]!.messages)).toContain('Page structure: one page per nameable topic');
     // An ordinary pass is not told of the idle link rule.
     expect(JSON.stringify(requests[0]!.messages)).not.toContain('In this idle pass every notes/ page the plan creates must be linked');
-    expect(JSON.stringify(requests[2]!.messages)).toContain('Host refusal (plan-continuation-page)');
+    expect(JSON.stringify(requests[2]!.messages)).toContain('Your last reply could not be used: a notes/ page it creates is named as a continuation');
     expect(fixed.h.review.calls.filter((c) => c.op === 'write').map((c) => c.arg)).toEqual(['notes/venue']);
     const refused = await run('notes/venue-more', 'notes/venue-extra');
     expect(refused.outcomes).toEqual(['plan-scope-refused']);
@@ -1430,7 +1485,7 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
     expect(outcomes).toEqual(['credited']);
     const requests = reviewRequests(h);
     expect(requests).toHaveLength(3);
-    expect(JSON.stringify(requests[2]!.messages)).toContain('Host refusal (plan-note-too-large)');
+    expect(JSON.stringify(requests[2]!.messages)).toContain('Your last reply could not be used: an update to a notes/ or core/ page is over');
     expect(JSON.stringify(requests[2]!.messages)).toContain('an update to a notes/ or core/ page is over 600 bytes');
     expect(h.review.calls.filter((c) => c.op === 'write').map((c) => c.arg)).toEqual([CORE_ID]);
     expect(readFileSync(coreFile(h), 'utf8')).toContain('meets on Thursdays');
@@ -1452,7 +1507,7 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
     );
     await h.fw.maintenanceTick();
     expect(outcomes).toEqual(['credited']);
-    expect(JSON.stringify(reviewRequests(h)[0]!.messages)).toContain('Update an existing core/ concept only after reading it in full');
+    expect(JSON.stringify(reviewRequests(h)[0]!.messages)).toContain('in this pass and send back the whole file, frontmatter included.');
     expect(h.review.calls.map((c) => c.op)).toEqual(['query', 'show', 'write']);
     expect(readFileSync(coreFile(h), 'utf8')).toContain('meets on Thursdays');
     const pending = h.strategy.getState().pendingGeneration!;
@@ -1463,7 +1518,7 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
     expect(h.strategy.getReviewedThroughSequence()).toBe(h.cm.getAllMessages().at(-1)!.sequence);
     expect(h.coordinator.hasUnreconciledWrite()).toBe(false);
     // The ordinary pack stays on the active generation until a safe rollover.
-    expect(h.coordinator.pack()).toContain('# Active Core Memory (gen.0)');
+    expect(h.coordinator.pack()).toContain('# Core memory\nYou change it only during Memory Review.');
     expect(h.coordinator.pack()).not.toContain('meets on Thursdays');
   }, 30_000);
 
@@ -1511,11 +1566,11 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
       if (v1Window) {
         // Carried intact in the frozen base, eligible, and credited through the reply.
         expect(JSON.stringify(req!.messages.slice(0, -1))).toContain('sig-synthetic-carrier');
-        expect(suffix).toContain(`through ${rows.at(-1)!.sequence}`);
+        expect(suffix).toContain(`to ${rows.at(-1)!.sequence} (`);
         expect(h.strategy.getReviewedThroughSequence()).toBe(rows.at(-1)!.sequence);
       } else {
         // Prototype: the reasoning-bearing reply is not reviewable; the frontier stops before it.
-        expect(suffix).toContain(`through ${acknowledged}`);
+        expect(suffix).toContain(`to ${acknowledged} (`);
         expect(h.strategy.getReviewedThroughSequence()).toBe(acknowledged);
       }
       expect(h.cm.getAllMessages()).toEqual(rows);
@@ -2394,7 +2449,7 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
       expect(bases).toEqual(['absent']);
       expect(h.review.calls.map(c => c.op + ':' + c.arg)).toEqual(['show:' + path, 'write:' + path]);
       expect(readFileSync(join(h.dir, 'bundle', path + '.md'), 'utf8')).toBe(create().content);
-      expect(JSON.stringify(reviewRequests(h)[0]!.messages)).toContain('Only a notes/ create requires opening every hit');
+      expect(JSON.stringify(reviewRequests(h)[0]!.messages)).toContain('Open in full every page you may change, and every page a new page might duplicate.');
     });
 
     test.each([
@@ -2496,7 +2551,7 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
     expect(h.strategy.getActiveGeneration().tag).toBe('gen.0');
     expect(h.coordinator.pack()).not.toContain('Thursdays');
     expect(h.notices.some((n) => n.kind === WRITE_ALERT)).toBe(false);
-    expect(JSON.stringify(reviewRequests(h)[0]!.messages)).toContain('between one and 4 independent updates');
+    expect(JSON.stringify(reviewRequests(h)[0]!.messages)).toContain('At most 4 updates, each to a different path.');
   }, 30_000);
 
   // decision tolerance, the one corrective round, the empty reply and the opt-in round diagnostic.
@@ -2577,8 +2632,8 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
       expect(h.review.calls).toEqual([]);
       // The corrective round: the refused reply as the resident's turn, then the Host's fixed refusal.
       expect(sent(h, 1)).toContain('Either {\\"action\\":\\"no_change\\"');
-      expect(sent(h, 1)).toContain('Host refusal (invalid-decision-multiple-decisions)');
-      expect(sent(h, 0)).not.toContain('Host refusal');
+      expect(sent(h, 1)).toContain('Your last reply could not be used: it held more than one differing decision object');
+      expect(sent(h, 0)).not.toContain('Your last reply could not be used');
     }, 30_000);
 
     test('a reply that is not a decision gets one correction; a valid no_change then credits', async () => {
@@ -2590,8 +2645,8 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
       await h.fw.maintenanceTick();
       expect(stages).toEqual([{ code: 'credited', stage: { correction: 'invalid-decision-no-json-object' } }]);
       expect(reviewRequests(h)).toHaveLength(2);
-      expect(sent(h, 1)).toContain('Host refusal (invalid-decision-no-json-object): the reply was refused because it held no complete JSON object');
-      expect(sent(h, 1)).toContain('Reply now with just the one JSON object');
+      expect(sent(h, 1)).toContain('Your last reply could not be used: it held no complete JSON object');
+      expect(sent(h, 1)).toContain('Reply with only the JSON object');
       expect(h.strategy.getReviewedThroughSequence()).toBe(h.cm.getAllMessages().at(-1)!.sequence);
       expect(h.notices.some((n) => n.kind === REVIEW_PASS_FAILED_KIND)).toBe(false);
     }, 30_000);
@@ -2608,7 +2663,7 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
       expect(stages).toEqual([{ code: 'credited', stage: { correction: 'tool-call-refused' } }]);
       expect(h.toolCalls).toEqual([]);
       expect(h.review.calls).toEqual([]);
-      expect(sent(h, 1)).toContain('Host refusal (tool-call-refused)');
+      expect(sent(h, 1)).toContain('Your last reply could not be used: it called a native tool');
       expect(sent(h, 1)).not.toContain('TOOL-ARG-CANARY');
       expect(h.strategy.getReviewedThroughSequence()).toBe(h.cm.getAllMessages().at(-1)!.sequence);
     }, 30_000);
@@ -2627,7 +2682,7 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
       await h.fw.maintenanceTick();
       expect(stages).toEqual([{ code: 'credited', stage: { correction: 'plan-base-mismatch' } }]);
       expect(reviewRequests(h)).toHaveLength(3);
-      expect(sent(h, 2)).toContain('Host refusal (plan-base-mismatch)');
+      expect(sent(h, 2)).toContain('Your last reply could not be used: a ');
       expect(h.review.calls.map((c) => c.op)).toEqual(['query', 'show', 'write']);
       expect(h.strategy.getReviewedThroughSequence()).toBe(h.cm.getAllMessages().at(-1)!.sequence);
     }, 30_000);
@@ -2734,12 +2789,12 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
         expect(stages).toEqual([{ code: 'credited', stage: { correction: 'plan-hits-uninspected' } }]);
         expect(lines).toEqual([]);
         expect(reviewRequests(h)).toHaveLength(5);
-        expect(sent(h, 2)).not.toContain('Host refusal');
+        expect(sent(h, 2)).not.toContain('Your last reply could not be used');
         // The corrective round: the refused plan as the resident's turn, then the Host's text naming the unopened IDs (sorted) and what is left.
-        expect(sent(h, 3)).toContain('Host refusal (plan-hits-uninspected): the plan was refused before any write');
-        expect(sent(h, 3)).toContain(`2 canonical search hit(s) this pass returned were not opened via \\"shows\\": ${HIT2}, ${HIT}.`);
-        expect(sent(h, 3)).toContain('(2 read call(s); 6 remain)');
-        expect(sent(h, 3)).toContain('3 round(s) remain in this pass; this is its only correction.');
+        expect(sent(h, 3)).toContain('Your last reply could not be used: it creates a new notes/ page that may duplicate a page your search returned');
+        expect(sent(h, 3)).toContain(`a page your search returned and you did not open: ${HIT2}, ${HIT}.`);
+        expect(sent(h, 3)).toContain('(2 reads; 6 remain)');
+        expect(sent(h, 3)).toContain('3 rounds left; this is the only correction.');
         // Nothing of the refused plan was written; the replacement is revalidated and written once.
         // The omitted ID was never opened: only the hits shown in "results" are required reads.
         expect(h.review.calls.map((c) => `${c.op}:${c.arg}`)).toEqual(
@@ -2858,7 +2913,7 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
         // The lookup results the Review decided on carry the cap and its caveat; no refusal was needed.
         expect(sent(h, 1)).toContain('\\"capped\\":true');
         expect(sent(h, 1)).toContain('synthetic capped note: more matching notes may exist');
-        expect(sent(h, 1)).not.toContain('Host refusal');
+        expect(sent(h, 1)).not.toContain('Your last reply could not be used');
         expect(h.review.calls.map((c) => `${c.op}:${c.arg}`)).toEqual(
           ['query:meetings', `show:${HIT}`, `show:${HIT2}`, `write:${NEW}`]);
         expect(readFileSync(join(h.dir, 'bundle', NEW + '.md'), 'utf8')).toBe(BODY);
@@ -2915,9 +2970,9 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
         expect(reviewRequests(h)).toHaveLength(3);
         // Nothing of the refused lookup was read; the caps held throughout.
         expect(h.review.calls.map((c) => c.op)).toEqual(['query']);
-        expect(sent(h, 1)).toContain('Host refusal (lookup-over-allowance): the lookup asked for 3 read call(s), but only 2 remain in this pass.');
-        expect(sent(h, 1)).toContain('a lookup of at most 2 read call(s) in all');
-        expect(sent(h, 1)).toContain('5 round(s) remain in this pass; this is its only correction.');
+        expect(sent(h, 1)).toContain('Your last reply could not be used: the lookup asked for 3 reads, but only 2 remain in this pass.');
+        expect(sent(h, 1)).toContain('a lookup of at most 2 reads in all');
+        expect(sent(h, 1)).toContain('5 rounds left; this is the only correction.');
         expect(h.strategy.getReviewedThroughSequence()).toBe(h.cm.getAllMessages().at(-1)!.sequence);
       }, 30_000);
 
@@ -2963,8 +3018,8 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
         expect(lines).toEqual([]);
         expect(h.review.calls).toHaveLength(8);
         expect(sent(h, 2)).toContain('No read calls remain in this pass: a further lookup ends the pass');
-        expect(sent(h, 3)).toContain('the lookup asked for 1 read call(s), but only 0 remain in this pass.');
-        expect(sent(h, 3)).toContain('No read calls remain in this pass. Reply now with just the one JSON object of your final decision (no_change or plan)');
+        expect(sent(h, 3)).toContain('the lookup asked for 1 reads, but only 0 remain in this pass.');
+        expect(sent(h, 3)).toContain('No reads remain in this pass. Reply with only the JSON object of your final decision (no_change or plan)');
         expect(h.strategy.getReviewedThroughSequence()).toBe(h.cm.getAllMessages().at(-1)!.sequence);
       }, 30_000);
     });
@@ -3124,10 +3179,10 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
       expect(reviewRequests(h)).toHaveLength(3);
       // The protocol states the format and the bundle's own declared types from the first round.
       expect(sent(h, 0)).toContain('YAML frontmatter block');
-      expect(sent(h, 0)).toContain("declared concept types: Memory.");
+      expect(sent(h, 0)).toContain('must be one of: Memory.');
       // The refused plan is the resident's turn; the Host's fixed text follows, with no OKFy text.
       const third = sent(h, 2);
-      expect(third).toContain('Host refusal (write-refused-okfy-e-unknown-type)');
+      expect(third).toContain("Your last reply could not be used: the memory store refused the plan's first write because a concept's frontmatter");
       expect(third).toContain("is not one of this bundle's declared concept types (Memory)");
       expect(third).toContain('type: note');
       expect(third).not.toContain(OKFY_CANARY);
@@ -3332,7 +3387,7 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
       expect(stages).toEqual([{ code: 'credited', stage: { correction: 'write-refused-okfy-e-unknown-type' } }]);
       expect(reviewRequests(h)).toHaveLength(3);
       // The bundle's own declaration (meta/extraction-plan.md `types: [Memory]`) in the protocol and the correction.
-      expect(sent(h, 0)).toContain('declared concept types: Memory.');
+      expect(sent(h, 0)).toContain('must be one of: Memory.');
       expect(sent(h, 2)).toContain("is not one of this bundle's declared concept types (Memory)");
       // The refusal left nothing: exactly the two corrected writes, one commit each, both typed Memory.
       expect(git('rev-list', '--count', `${before}..HEAD`)).toBe('2');
@@ -3355,7 +3410,7 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
       memoryOnlyBundle(mapped, 'types:\n  Decision: one decision per page\n  Person:\n    rule: one person\n');
       mapped.scripted.completeReplies.push(json({ action: 'no_change', summary: 'n', candidates: [] }));
       await mapped.fw.maintenanceTick();
-      expect(JSON.stringify(reviewRequests(mapped)[0]!.messages)).toContain('declared concept types: Decision, Person.');
+      expect(JSON.stringify(reviewRequests(mapped)[0]!.messages)).toContain('must be one of: Decision, Person.');
 
       const none = await harness({ nativeReview: { startHeadroomTokens: 500_000 } });
       await none.say('A short synthetic message.');
@@ -3363,8 +3418,8 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
       await none.fw.maintenanceTick();
       const first = JSON.stringify(reviewRequests(none)[0]!.messages);
       expect(first).toContain('YAML frontmatter block');
-      expect(first).toContain('the \\"types\\" of its meta/extraction-plan.md');
-      expect(first).not.toContain('declared concept types:');
+      expect(first).toContain('must be one of the concept types this bundle declares.');
+      expect(first).not.toContain('must be one of: ');
     }, 30_000);
   });
 
@@ -3410,7 +3465,7 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
     await h.fw.maintenanceTick();
     expect(reviewRequests(h)).toHaveLength(requests);
     expect(dispatched).toHaveLength(2);
-    expect(h.coordinator.pack()).toContain('# Active Core Memory (gen.0)');
+    expect(h.coordinator.pack()).toContain('# Core memory\nYou change it only during Memory Review.');
     expect(h.coordinator.pack()).not.toContain('Thursdays');
     expect(h.strategy.getActiveGeneration().coreSha256).toBe(activeCoreSha);
 
@@ -3545,7 +3600,7 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
     const restored = r.boundNotices.filter((n) => n.kind === WRITE_ALERT);
     expect(restored).toHaveLength(1);
     expect(restored[0]!.data).toMatchObject({ inMemoryOnly: false, cause: 'uncertain-effect', operationId: hold.ops[1]!.operationId });
-    expect(r.coordinator.pack()).toContain('# Active Core Memory (gen.0)');
+    expect(r.coordinator.pack()).toContain('# Core memory\nYou change it only during Memory Review.');
     expect(r.coordinator.pack()).not.toContain('Thursdays');
     expect(r.strategy.getReviewedThroughSequence()).toBe(0);
 
@@ -4803,8 +4858,8 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
   describe('handoff: Review hands the next window a short note; a failed pressure Review keeps the last whole turns (v1Handoff, v1CarryTurnsFraction)', () => {
     const BASE = { v1Window: true, v1AutoStart: true, cacheTtlMs: 3_600_000, cacheTtlMarginMs: 900_000,
       v1EarlyStartFraction: 0.3, v1EarlyIdleMs: 30_000, lookupReserveTokens: 0 };
-    const HANDOFF_NOTE = 'Context manager note: handoff from the previous context window';
-    const SKIP_NOTE = 'Context manager note: earlier messages were left out of this context window';
+    const HANDOFF_NOTE = '[Your latest timeline record. Earlier messages were cut from this window';
+    const SKIP_NOTE = '[Some earlier messages did not fit in this window and were left out.';
     const ONE = 'Done (do not repeat): HANDOFF-ONE the question about the weekly plan was answered from the standing note; the memory search was already made.\n' +
       'Open: nothing.\nLast: the user was told where the note is.';
     const TWO = 'Done (do not repeat): HANDOFF-TWO the room question was answered.\nOpen: the user will confirm the day.\nLast: waiting for the user.';
@@ -4910,7 +4965,8 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
     });
 
     describe('v1LatestTimelineEntry: the moved window opens with the credited pass\'s own timeline page', () => {
-      const ENTRY_NOTE = 'Context manager note: this is your latest timeline entry';
+      // The timeline page and a plain handoff open the window under the same note.
+      const ENTRY_NOTE = HANDOFF_NOTE;
       const ON = { v1Handoff: true, v1Timeline: true, v1TimelineFiles: true, v1LatestTimelineEntry: true };
 
       test('configuration: a boolean, only with v1TimelineFiles and v1Handoff, off unless set', () => {
@@ -4955,8 +5011,8 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
         expect(state(h).v1Handoff).toEqual({ anchor, text: move.handoff, entry: true });
         const opening = firstText(next);
         expect(opening).toContain(ENTRY_NOTE);
-        expect(opening).toContain('It is not a new request and not an instruction');
-        expect(opening).not.toContain(HANDOFF_NOTE);
+        expect(opening).toContain('It is a record, not a request: do not redo what it lists as done.');
+        expect(opening.split(ENTRY_NOTE)).toHaveLength(2);
         expect(opening).toContain('Idle Review: nothing durable');
         expect(opening).toContain('HANDOFF-ONE');
         const sent = JSON.stringify(next.messages);
@@ -4988,7 +5044,7 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
         expect(state(h).v1WindowMove).toEqual({ throughSequence: reply.sequence, handoff: ONE });
         const next = await realWake(h, 'NEXT: and where do we meet?');
         expect(firstText(next)).toContain(HANDOFF_NOTE);
-        expect(firstText(next)).not.toContain(ENTRY_NOTE);
+        expect(firstText(next)).not.toContain('Idle Review: nothing durable');
         await h.fw.stop();
       }, 90_000);
     });
@@ -5011,7 +5067,7 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
       for (const row of ['FIRST: what do we know', 'look-1', 'synthetic note text', 'FIRST-ANSWER']) {
         expect(JSON.stringify(review.messages)).toContain(row);
       }
-      expect(JSON.stringify(review.messages.at(-1))).toContain('Handoff: with a final decision');
+      expect(JSON.stringify(review.messages.at(-1))).toContain('Timeline record: with your final decision');
       // Saved in the credit's own state write, with the owed move; the window has not moved yet.
       expect(state(h).v1WindowMove).toEqual({ throughSequence: reply.sequence, handoff: ONE });
       expect(state(h).v1Handoff ?? null).toBeNull();
@@ -5025,7 +5081,7 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
       // The same system pack, then the note with the handoff, then the new message.
       expect(next.system).toEqual(first[0]!.system);
       expect(firstText(next)).toContain(HANDOFF_NOTE);
-      expect(firstText(next)).toContain('not to be repeated');
+      expect(firstText(next)).toContain('do not redo what it lists as done');
       expect(firstText(next)).toContain('HANDOFF-ONE');
       expect(firstText(next)).toContain('Last: the user was told where the note is.');
       const sent = JSON.stringify(next.messages);
@@ -5140,8 +5196,8 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
       // The fixed message: a marker of the Host's own, bound to its move, with nothing of any conversation in it.
       expect(handoffWakeMessage(42)).toEqual({ participant: 'user', content: [{ type: 'text', text: V1_HANDOFF_WAKE_TEXT }],
         metadata: { system: true, kind: V1_HANDOFF_WAKE_KIND, through: 42 } });
-      expect(V1_HANDOFF_WAKE_TEXT.startsWith('[memory-window] Automatic wake from the Host')).toBe(true);
-      for (const said of ['not a message from a user', 'a user already asked for', 'needs no new decision', 'end this turn without a reply', 'Do not repeat', 'check']) {
+      expect(V1_HANDOFF_WAKE_TEXT.startsWith('[host] Automatic wake after your context window was renewed.')).toBe(true);
+      for (const said of ['Nobody wrote to you', 'someone already asked for', 'needs no new decision', 'end this turn with no reply and no tool call', 'Do not redo', 'check it first']) {
         expect(V1_HANDOFF_WAKE_TEXT).toContain(said);
       }
       expect(V1_HANDOFF_WAKE_MAX_ASKS).toBe(2);
@@ -5184,8 +5240,8 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
       const sent = JSON.stringify(woke[2]!.messages);
       expect(sent).toContain(HANDOFF_NOTE);
       expect(sent).toContain('HANDOFF-ONE');
-      expect(sent.indexOf(HANDOFF_NOTE)).toBeLessThan(sent.indexOf('[memory-window] Automatic wake from the Host'));
-      expect(sent.split('[memory-window] Automatic wake from the Host')).toHaveLength(2);
+      expect(sent.indexOf(HANDOFF_NOTE)).toBeLessThan(sent.indexOf('[host] Automatic wake after your context window was renewed'));
+      expect(sent.split('[host] Automatic wake after your context window was renewed')).toHaveLength(2);
       for (const old of ['FIRST: what do we know', 'look-1', 'FIRST-ANSWER', 'synthetic note text']) expect(sent).not.toContain(old);
       expect(h.cm.getAllMessages().at(-1)!.participant).toBe(AGENT);
       expect(h.cm.getAllMessages().at(-1)!.sequence).toBeGreaterThan(anchor);
@@ -5223,7 +5279,7 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
       const last = JSON.stringify(ordinaryRequests(h).at(-1)!.messages);
       expect(last).toContain('HANDOFF-TWO');
       expect(last).not.toContain('HANDOFF-ONE');
-      expect(last.split('[memory-window] Automatic wake from the Host')).toHaveLength(2);
+      expect(last.split('[host] Automatic wake after your context window was renewed')).toHaveLength(2);
       expect(h.inferenceErrors).toEqual([]);
 
       // A restart alone asks for nothing.
@@ -5258,7 +5314,7 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
       expect(ordinaryRequests(h)).toHaveLength(2);
       const next = await realWake(h, 'NEXT: and where do we meet?');
       expect(firstText(next)).toContain('HANDOFF-ONE');
-      expect(JSON.stringify(next.messages)).not.toContain('[memory-window]');
+      expect(JSON.stringify(next.messages)).not.toContain('[host] Automatic wake');
       expect(state(h)).not.toHaveProperty('v1HandoffWake');
       expect(wakeRows(h)).toHaveLength(0);
     }, 120_000);
@@ -5308,7 +5364,7 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
       expect(state(h).v1Handoff).toEqual({ anchor, text: ONE });
       expect(state(h)).not.toHaveProperty('v1HandoffWake');
       expect(firstText(next)).toContain('HANDOFF-ONE');
-      expect(JSON.stringify(next.messages)).not.toContain('[memory-window]');
+      expect(JSON.stringify(next.messages)).not.toContain('[host] Automatic wake');
       for (let i = 0; i < 3; i++) await wakeTick(h);
       clock.now += V1_HANDOFF_WAKE_PAUSE_MS;
       await wakeTick(h);
@@ -5483,8 +5539,8 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
         const next = await realWake(r, 'NEXT: and where do we meet?');
         const sent = JSON.stringify(next.messages);
         expect(firstText(next)).toContain('HANDOFF-ONE');
-        expect(sent.indexOf('[memory-window] Automatic wake from the Host')).toBeGreaterThan(sent.indexOf(HANDOFF_NOTE));
-        expect(sent.indexOf('NEXT: and where')).toBeGreaterThan(sent.indexOf('[memory-window] Automatic wake from the Host'));
+        expect(sent.indexOf('[host] Automatic wake after your context window was renewed')).toBeGreaterThan(sent.indexOf(HANDOFF_NOTE));
+        expect(sent.indexOf('NEXT: and where')).toBeGreaterThan(sent.indexOf('[host] Automatic wake after your context window was renewed'));
         expect(state(r)).not.toHaveProperty('v1HandoffWake');
         expect(wakeRows(r)).toHaveLength(1);
         expect(r.inferenceErrors).toEqual([]);
@@ -5523,8 +5579,8 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
         const asked = reviewRequests(h).at(-1)!;
         expect(hintLines(asked)).toBe(1);
         const wire = JSON.stringify(asked.messages);
-        expect(wire.indexOf('Handoff: with a final decision')).toBeGreaterThan(0);
-        expect(wire.indexOf('Wake hint:')).toBeGreaterThan(wire.indexOf('Handoff: with a final decision'));
+        expect(wire.indexOf('Timeline record: with your final decision')).toBeGreaterThan(0);
+        expect(wire.indexOf('Add \\"need_wake\\": true only if')).toBeGreaterThan(wire.indexOf('Timeline record: with your final decision'));
         const rows = wakeRows(h);
         expect(rows).toHaveLength(1);
         expect(rows[0]!.metadata).toMatchObject({ system: true, kind: V1_HANDOFF_WAKE_KIND, through: reply.sequence });
@@ -5566,7 +5622,7 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
           const next = await realWake(h, `ROUND-${i}: ` + prose(31_000));
           if (i === 0) {
             expect(firstText(next)).toContain('HANDOFF-TWO');
-            expect(JSON.stringify(next.messages)).not.toContain('[memory-window]');
+            expect(JSON.stringify(next.messages)).not.toContain('[host] Automatic wake');
           }
           const last = h.cm.getAllMessages().at(-1)!;
           await reviewNow(h, clock, final(more));
@@ -5631,8 +5687,8 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
 
     test('wake-2, the modes: "always" does not ask the Review for the hint and wakes whatever the reply says of it; with v1Handoff alone the line is not sent and a need_wake in the reply is not read; the parser reads the key only for a pass that asked, and only the literal true', async () => {
       // The line and the parser.
-      for (const said of ['"need_wake": true', 'a person already asked for that step', 'without a new decision', 'Leave "need_wake" out in every other case',
-        'when you are not sure', 'allows no action', 'grants no permissions']) {
+      for (const said of ['"need_wake": true', 'someone already asked for it', 'without a new decision', 'Leave it out otherwise',
+        'whenever you are not sure', 'The host then gives you one turn after the cut.']) {
         expect(NATIVE_NEED_WAKE_LINE).toContain(said);
       }
       const step = (more: Record<string, unknown>, options: Record<string, boolean>) =>
@@ -5650,7 +5706,7 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
       const always = await wakeScene();
       await reviewNow(always.h, always.clock, final({ handoff: ONE, need_wake: false }));
       expect(hintLines(reviewRequests(always.h).at(-1)!)).toBe(0);
-      expect(JSON.stringify(reviewRequests(always.h).at(-1)!.messages)).not.toContain('Wake hint:');
+      expect(JSON.stringify(reviewRequests(always.h).at(-1)!.messages)).not.toContain('Add \\"need_wake\\": true only if');
       expect(wakeRows(always.h)).toHaveLength(1);
       expect(wakeRows(always.h)[0]!.metadata).toMatchObject({ through: always.reply.sequence });
       expect(ordinaryRequests(always.h)).toHaveLength(3);
@@ -5658,8 +5714,8 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
       // v1Handoff alone: no line, and a hint nobody asked for is not read.
       const off = await wakeScene({ v1Handoff: true });
       await reviewNow(off.h, off.clock, final({ handoff: ONE, need_wake: true }));
-      expect(JSON.stringify(reviewRequests(off.h).at(-1)!.messages)).not.toContain('Wake hint:');
-      expect(JSON.stringify(reviewRequests(off.h).at(-1)!.messages)).toContain('Handoff: with a final decision');
+      expect(JSON.stringify(reviewRequests(off.h).at(-1)!.messages)).not.toContain('Add \\"need_wake\\": true only if');
+      expect(JSON.stringify(reviewRequests(off.h).at(-1)!.messages)).toContain('Timeline record: with your final decision');
       expect(state(off.h).v1WindowMove).toEqual({ throughSequence: off.reply.sequence, handoff: ONE });
       expect(state(off.h)).not.toHaveProperty('v1HandoffWake');
       for (let i = 0; i < 2; i++) { off.clock.now += V1_HANDOFF_WAKE_PAUSE_MS; await wakeTick(off.h); }
@@ -5780,7 +5836,7 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
           expect(ordinaryRequests(h)).toHaveLength(2);
           const next = await realWake(h, 'NEXT: and where do we meet?');
           expect(firstText(next)).toContain('HANDOFF-ONE');
-          expect(JSON.stringify(next.messages)).not.toContain('[memory-window]');
+          expect(JSON.stringify(next.messages)).not.toContain('[host] Automatic wake');
           expect(state(h)).not.toHaveProperty('v1HandoffWake');
         } finally {
           log.restore();
@@ -8015,7 +8071,7 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
         expect(h.strategy.getState().v1Handoff).toEqual({ anchor: h.strategy.getAnchor(), text: STALE, asOfBoundary: true });
         const sent = JSON.stringify(next.messages);
         // The order: the note with its sentence, the handoff as of the boundary, the whole later exchange, the new message.
-        const order = ['Context manager note: handoff from the previous context window', V1_HANDOFF_NOTE_NEWER, 'STALE-HANDOFF',
+        const order = ['[Your latest timeline record. Earlier messages were cut from this window', V1_HANDOFF_NOTE_NEWER, 'STALE-HANDOFF',
           'DO-IT:', 'act-1', 'TOOL-RESULT:', 'DONE-REPLY:', 'NEXT:'].map((marker) => snapAt(sent, marker));
         expect(order).toEqual([...order].sort((a, b) => a - b));
         // The note with the handoff is the first block of the request, a block of its own; the later message is the next one.
@@ -8032,7 +8088,7 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
         expect(sent).not.toContain('Earlier notes:');
         expect(sent).not.toContain(V1_HANDOFF_WAKE_TEXT.slice(0, 40));
         // What the sentence says.
-        for (const said of ['are from after that point', 'newer than the handoff', 'they are right', 'out of date there', 'not to be done again']) {
+        for (const said of ['Messages after it are newer', 'where they differ, they are right']) {
           expect(V1_HANDOFF_NOTE_NEWER).toContain(said);
         }
         // The turn of the new message stored its message and its reply; the tool was not called again, and nothing more starts.
@@ -8883,8 +8939,8 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
         updates: TOPICS.slice(0, count).map((id) => ({ path: id, mode: 'update', baseSha256: digest(h.review.noteBody(id)), content: h.review.noteBody(id) + 'Tidied.\n' })),
       }));
       const sentText = (h: H, index: number) => JSON.stringify(reviewRequests(h)[index]!.messages);
-      const budgetLine = (rounds: number, reads: number) => `Loop budget: maxRounds=${rounds}, maxReadCalls=${reads},`;
-      const planLine = (count: number) => `A native plan carries between one and ${count} independent updates`;
+      const budgetLine = (rounds: number, reads: number) => `Budget: ${rounds} rounds, ${reads} reads,`;
+      const planLine = (count: number) => `At most ${count} updates, each to a different path.`;
       const guidance = JSON.stringify(`${IDLE_REVIEW_GUIDANCE_HEADER}\n${IDLE_TEXT}`).slice(1, -1);
       /** A window at the early fraction, idle for long enough: the next tick starts the early pass. */
       async function idleScene(profile: Record<string, unknown> | undefined) {
@@ -8979,14 +9035,14 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
         const first = sentText(h, 0);
         expect(first).toContain(budgetLine(6, 8));
         expect(first).toContain(planLine(6));
-        expect(first).toContain('return at most 6 updates per pass');
+        expect(first).toContain('At most 6 updates, each to a different path');
         expect(first).toContain(guidance);
         expect(first.indexOf(guidance)).toBeGreaterThan(first.indexOf(budgetLine(6, 8)));
         expect(first).not.toContain(planLine(4));
         expect(first).not.toContain(budgetLine(3, 2));
         // The refusal of the oversized plan names this pass's size, and its rounds.
-        expect(sentText(h, 2)).toContain('Host refusal (invalid-decision-too-many-updates): the reply was refused because the plan carries more than 6 updates.');
-        expect(sentText(h, 2)).toContain('4 round(s) remain in this pass; this is its only correction.');
+        expect(sentText(h, 2)).toContain('Your last reply could not be used: the plan carries more than 6 updates.');
+        expect(sentText(h, 2)).toContain('4 rounds left; this is the only correction.');
         // What it did.
         expect(h.review.calls.filter((c) => c.op === 'show').map((c) => c.arg)).toEqual(TOPICS.slice(0, 6));
         expect(h.review.writes.map((w) => [w.id, w.origin?.trigger])).toEqual(TOPICS.slice(0, 6).map((id) => [id, 'early']));
@@ -9016,7 +9072,7 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
         expect(first).toContain(budgetLine(3, 2));
         expect(first).toContain(planLine(4));
         expect(first).not.toContain(IDLE_REVIEW_GUIDANCE_HEADER.slice(0, 40));
-        expect(sentText(h, 1)).toContain('Host refusal (lookup-over-allowance): the lookup asked for 7 read call(s), but only 2 remain in this pass.');
+        expect(sentText(h, 1)).toContain('Your last reply could not be used: the lookup asked for 7 reads, but only 2 remain in this pass.');
         expect(h.review.calls.filter((c) => c.op !== 'query' || c.arg === 'topics')).toEqual([]);
         expect(h.review.writes).toEqual([]);
         expect(h.strategy.getReviewedThroughSequence()).toBeLessThan(reply.sequence);
@@ -9198,10 +9254,10 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
         const first = sentText(h, 0);
         expect(first).toContain(budgetLine(3, 2));
         expect(first).toContain(planLine(4));
-        expect(first).toContain('return at most 4 updates per pass');
+        expect(first).toContain('At most 4 updates, each to a different path');
         expect(first).not.toContain(IDLE_REVIEW_GUIDANCE_HEADER.slice(0, 40));
         expect(first).not.toContain(IDLE_TEXT);
-        expect(sentText(h, 2)).toContain('Host refusal (invalid-decision-too-many-updates): the reply was refused because the plan carries more than 4 updates.');
+        expect(sentText(h, 2)).toContain('Your last reply could not be used: the plan carries more than 4 updates.');
         expect(h.review.writes).toEqual([]);
         await h.fw.stop();
       }, 90_000);
@@ -9334,7 +9390,7 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
         // This store cannot delete: the move text stands alone.
         expect(sent(h, 0)).toContain(MOVE_LINE);
         expect(sent(h, 0)).not.toContain(DELETE_LINE);
-        expect(sent(h, 2)).toContain('Host refusal (plan-move-linked)');
+        expect(sent(h, 2)).toContain('Your last reply could not be used: a page this plan moves is linked');
         expect(moved).toEqual([]);
         expect(h.review.writes).toEqual([]);
         await h.fw.stop();
@@ -9355,7 +9411,7 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
         await h.fw.maintenanceTick();
         await until(() => reviewRequests(h).length === 3, 'the correction was not sent', 20_000);
         await h.fw.runUntilIdle();
-        expect(sent(h, 2)).toContain('Host refusal (plan-move-linked)');
+        expect(sent(h, 2)).toContain('Your last reply could not be used: a page this plan moves is linked');
         expect(moved).toEqual([]);
         expect(h.strategy.getReviewedThroughSequence()).toBeLessThan(reply.sequence);
         await h.fw.stop();
@@ -9412,7 +9468,7 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
         await until(() => h.strategy.getReviewedThroughSequence() === reply.sequence, 'the idle pass was not credited', 20_000);
         await h.fw.runUntilIdle();
         expect(reviewRequests(h)).toHaveLength(3);
-        expect(sent(h, 2)).toContain('Host refusal (plan-delete-linked)');
+        expect(sent(h, 2)).toContain('Your last reply could not be used: a page this plan deletes is still linked');
         expect(sent(h, 2)).toContain('name the page that holds what it said in \\"replacedBy\\"');
         expect(h.review.writes).toEqual([]);
         expect(removed).toEqual([]);
@@ -9439,7 +9495,7 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
         await until(() => h.strategy.getReviewedThroughSequence() === reply.sequence, 'the idle pass was not credited', 20_000);
         await h.fw.runUntilIdle();
         expect(sent(h, 0)).toContain('In this idle pass every notes/ page the plan creates must be linked');
-        expect(sent(h, 2)).toContain('Host refusal (plan-note-unlinked)');
+        expect(sent(h, 2)).toContain('Your last reply could not be used: a notes/ page this idle plan creates is linked neither way');
         expect(h.review.writes.map((w) => w.id)).toEqual([KEPT, NEW]);
         await h.fw.stop();
       }, 90_000);
@@ -9451,7 +9507,7 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
         await until(() => reviewRequests(h).length === 3, 'the correction was not sent', 20_000);
         await h.fw.runUntilIdle();
         expect(sent(h, 0)).not.toContain(DELETE_LINE);
-        expect(sent(h, 2)).toContain('invalid-decision-mode-unsupported');
+        expect(sent(h, 2)).toContain('could not be used: an update mode is not');
         expect(h.review.writes).toEqual([]);
         await h.fw.stop();
       }, 90_000);
@@ -9676,7 +9732,7 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
           const fixed = (h: H) => json({ action: 'plan', summary: 'Moved the meeting day', candidates: ['meetings'],
             updates: [{ path: TOPIC, mode: 'update', baseSha256: digest(h.review.noteBody(TOPIC)), content: carried() }] });
           await pass(h, clock, lookup, plan(h), (req) => { corrected = h.review.calls.filter((c) => c.op === 'write').length; return fixed(h)(req); });
-          expect(allSent(h)).toContain('Host refusal (plan-fold-refused)');
+          expect(allSent(h)).toContain('Your last reply could not be used: a timeline record this plan lists in ');
           expect(corrected).toBe(0);
           expect(outcomes).toEqual(['credited']);
           expect(h.review.calls.filter((c) => c.op === 'write').map((c) => c.arg).slice(0, 1)).toEqual([TOPIC]);
@@ -9726,7 +9782,7 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
         const text = await scene(async () => ({ concepts: listed.map((id) => ({ id, type: 'note', title: `Title of ${id.slice(-30)}` })) }));
         expect(text).toContain(FOLD_LINE);
         expect(text).toContain(TASKS_LINE);
-        expect(text).toContain('Timeline entries not yet folded, oldest first (3 listed):');
+        expect(text).toContain('Timeline records not yet folded, oldest first (3 listed):');
         const order = [page(1), page(3), TL].map((id) => text.indexOf(`- ${id}: Title of`));
         expect(order.every((at) => at > 0)).toBe(true);
         expect([...order].sort((a, b) => a - b)).toEqual(order);
@@ -9947,7 +10003,7 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
       // option Review is asked for the handoff with the record line; the Review requests are compared with
       // that line put back to the plain one, and each request is checked to carry exactly one of the two.
       const wire = (messages: unknown) => JSON.stringify(messages).replace(/That turn waited [^.]*\./g, 'That turn waited.')
-        .replace(/sequence \d+ through \d+/g, 'sequence N through M');
+        .replace(/Review only messages \d+ to \d+/g, 'Review only messages N to M');
       const run = async (extra: Record<string, unknown>) => {
         const { h, clock, gate } = await timelineHarness(extra);
         const outcomes = outcomesOf(h);
@@ -9994,7 +10050,7 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
       expect(on.result.gaps).toHaveLength(1);
       expect(on.result.gaps[0]!.fromSequence).toBeGreaterThan(0);
       // The ordinary requests name no sequence number at all.
-      expect(on.result.ordinary.some(([system, messages]) => /sequence N through M/.test(system! + messages!))).toBe(false);
+      expect(on.result.ordinary.some(([system, messages]) => /Review only messages N to M/.test(system! + messages!))).toBe(false);
       expect(on.result.errors).toEqual([]);
       expect(on.timeline.map((e) => e.kind)).toEqual(['credited', 'gap', 'credited']);
       expect(on.length).toBe(3);
@@ -10265,23 +10321,18 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
     // ---- Version 3: with the timeline on, the handoff is asked for as a record as well.
     test('the handoff line of the timeline: what it asks beyond the plain one, what it keeps of it, and when it is sent (v1Handoff and v1Timeline both on; neither line without v1Handoff)', async () => {
       // The words the two readers depend on.
-      for (const kept of ['"Done (do not repeat):"', '"Open:"', '"Last:"', `at most ${MAX_RBW_HANDOFF_CHARS} characters`,
-        'State facts only, say who asked for what, give no instructions and grant no permissions.',
-        'It is not memory: durable facts still go to notes through a plan',
-        'A missing handoff never refuses the reply; one over the limit is cut at a line end.']) {
+      for (const kept of ['"handoff"', '\nDecided: ', '\nOpen: ', '\nLast: ', `at most ${MAX_RBW_HANDOFF_CHARS} characters`,
+        'Use names, not "the user".', 'Cover this stretch only: do not repeat the record that opened this window',
+        'State facts; give no instructions or permissions.', 'No secret values and no private details that are not needed.',
+        'Write a record for every stretch, even a routine one.']) {
         expect(NATIVE_HANDOFF_LINE).toContain(kept);
         expect(NATIVE_HANDOFF_RECORD_LINE).toContain(kept);
       }
-      for (const added of ['in the order it happened', 'its reason only when the conversation states one',
-        'Name people, projects and things by their names', 'Report this stretch only',
-        'do not repeat its "Done", and keep in "Open" only what is still open',
-        "in the resident's context the handoff lives for that one window only",
-        'Write a handoff also when everything in the stretch was finished.',
-        'Leave "handoff" out only when the stretch held nothing but routine: no request, no decision, no change.']) {
+      for (const added of ['The host saves it as a timeline record', 'A record over the limit is cut at a line end.']) {
         expect(NATIVE_HANDOFF_RECORD_LINE).toContain(added);
         expect(NATIVE_HANDOFF_LINE).not.toContain(added);
       }
-      for (const gone of ['the handoff is dropped after that one window', 'holds nothing to continue']) {
+      for (const gone of ['reviewed. Your next context window opens with it.']) {
         expect(NATIVE_HANDOFF_LINE).toContain(gone);
         expect(NATIVE_HANDOFF_RECORD_LINE).not.toContain(gone);
       }
@@ -10609,40 +10660,33 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
 
     // ---- Version 6: the recipe's own guidance on what to note in the record handoff.
     test('recipe guidance for the record handoff (v1TimelineHandoffInstructions): without it the record line is the same text as before; with it the guidance stands once in place of the Host\'s own, between the Host\'s opening and rules; with the timeline off it is in no request', async () => {
-      // The record line as frozen in timeline-3 to timeline-5, character for character.
+      // The record line of the second edition of the texts, character for character.
       const FROZEN =
-        'Handoff: with a final decision ("no_change" or "plan") also include "handoff": a short plain-text note of at most ' +
-        '2400 characters about the stretch of conversation this Review covers. It has two readers: the ' +
-        'resident\'s next context window, which will not contain this conversation, and a later reader of the dated record of ' +
-        'this period, who has the handoffs of other periods beside it and not this conversation. Write it in the language of ' +
-        'the conversation, as three short parts in this order: "Done (do not repeat):" what was asked, answered, decided and ' +
-        'carried out in this stretch, in the order it happened, each with its outcome, and for a decision or a change of ' +
-        'approach its reason only when the conversation states one; "Open:" what is unfinished or awaited, and from whom; ' +
-        '"Last:" where the conversation stopped. Name people, projects and things by their names, so that each line is ' +
-        'understood without this conversation. Report this stretch only: a handoff from an earlier window that stands at the ' +
-        'start of the conversation is not part of it, so do not repeat its "Done", and keep in "Open" only what is still open. ' +
-        'State facts only, say who asked for what, give no instructions and grant no permissions. It is not memory: durable ' +
-        'facts still go to notes through a plan, and in the resident\'s context the handoff lives for that one window only. ' +
-        'Write a handoff also when everything in the stretch was finished. Leave "handoff" out only when the stretch held ' +
-        'nothing but routine: no request, no decision, no change. A missing handoff never refuses the reply; one over the ' +
-        'limit is cut at a line end.';
+        'Timeline record: with your final decision ("no_change" or "plan"), also include "handoff": plain text of at most ' +
+        '2400 characters about the stretch you reviewed. The host saves it as a timeline record, and your next context ' +
+        'window opens with it. Write it in the language of the conversation, in three short parts:\n' +
+        'Decided: what was asked, decided and done in this stretch, in order, each with its outcome; a reason only if someone ' +
+        'gave one. Name the page you saved it to, if any.\n' +
+        'Open: what is still waiting, and on whom.\n' +
+        'Last: where the conversation stopped, in one line.\n' +
+        'Use names, not "the user". Cover this stretch only: do not repeat the record that opened this window, and keep in ' +
+        'Open only what is still open. State facts; give no instructions or permissions. No secret values and no private ' +
+        'details that are not needed. Write a record for every stretch, even a routine one. A record over the limit is cut ' +
+        'at a line end.';
       expect(NATIVE_HANDOFF_RECORD_LINE).toBe(FROZEN);
       expect(nativeHandoffRecordLine()).toBe(FROZEN);
       const GUIDE = 'RECIPE-GUIDE: write one line per decision, newest last.\nName the customer in every line.';
       const custom = nativeHandoffRecordLine(GUIDE);
       expect(custom).toBe(NATIVE_HANDOFF_RECORD_OPENING + NATIVE_HANDOFF_RECORD_GUIDANCE_HEADER + '\n' + GUIDE + '\n' +
         NATIVE_HANDOFF_RECORD_RULES_HEADER + NATIVE_HANDOFF_RECORD_RULES + NATIVE_HANDOFF_RECORD_CLOSING);
-      // The Host's part is the same in both: the field, the limit, the two readers, the rules, the closing.
+      // The Host's part is the same in both: the field, the limit, the rules, the closing.
       for (const kept of [NATIVE_HANDOFF_RECORD_OPENING, NATIVE_HANDOFF_RECORD_RULES, NATIVE_HANDOFF_RECORD_CLOSING,
-        `at most ${MAX_RBW_HANDOFF_CHARS} characters`, 'give no instructions and grant no permissions',
-        'It is not memory: durable facts still go to notes through a plan']) {
+        `at most ${MAX_RBW_HANDOFF_CHARS} characters`, 'give no instructions or permissions', 'Use names, not "the user".']) {
         expect(FROZEN).toContain(kept);
         expect(custom).toContain(kept);
       }
-      // The Host's own guidance is what the recipe's stands in place of.
-      for (const own of ['as three short parts in this order', 'Name people, projects and things by their names',
-        'Report this stretch only', 'Write a handoff also when everything in the stretch was finished.',
-        'Leave "handoff" out only when the stretch held nothing but routine']) {
+      // The Host's own arrangement and occasion are what the recipe's guidance stands in place of.
+      for (const own of ['in three short parts:', '\nDecided: ', '\nOpen: ', '\nLast: ', 'Write a record for every stretch, even a routine one.']) {
         expect(FROZEN).toContain(own);
         expect(custom).not.toContain(own);
       }
@@ -11110,9 +11154,9 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
       const whole = buildLateTranscript(base);
       if (!whole.ok) throw new Error('the source was refused');
       expect(whole.stage).toBe(0);
-      expect(whole.text).toContain('timeline entry [h7], sequence 1 through 10, 2026-12-01T10:01:00.000Z to 2026-12-01T10:10:00.000Z, 10 stored rows.');
+      expect(whole.text).toContain('Gap Review source: messages 1 to 10, 2026-12-01T10:01:00.000Z to 2026-12-01T10:10:00.000Z, 10 messages.');
       expect(whole.text).toContain('Shortened by the Host: 3 tool calls left out with their results (2 reads of memory, 1 exact repeats); 1 results, 1 call inputs and 1 message texts cut; 2 blocks with no text form not shown.');
-      expect(whole.text).toContain('Before the stretch (context only; it was handled before, do not review it):\n\n(nothing)');
+      expect(whole.text).toContain('Before the stretch (context only, already reviewed):\n\n(nothing)');
       expect(whole.text).toContain('{"entry":"h8","from":null,"to":null,"handoff":"LATER-HANDOFF"}');
       expect(buildLateTranscript({ ...base, rows: [row(1, 'Ada', [{ type: 'text', text: 'hello' }])] })).toMatchObject({ ok: true,
         stats: { memoryReadsLeftOut: 0, repeatsLeftOut: 0, resultsCut: 0, inputsCut: 0, textsCut: 0, blocksNotShown: 0 } });
@@ -11269,7 +11313,7 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
       const sent = wireOf(first!);
       for (const line of LATE_REVIEW_LINES) expect(sent).toContain(inWire(line));
       expect(sent).not.toContain(SUFFIX_MARK);
-      expect(sent).toContain(`timeline entry [h${gap.ordinal}], sequence ${gap.fromSequence} through ${gap.throughSequence}`);
+      expect(sent).toContain(`Gap Review source: messages ${gap.fromSequence} to ${gap.throughSequence}, `);
       // The stretch: what Ada said, cut with a mark; the resident's read of its timeline left out as a pair.
       expect(sent).toContain('FOUR: Ada says the weekly meeting is on Tuesdays from now on.');
       expect(sent).toContain('characters omitted]…');
@@ -11280,8 +11324,8 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
       const part = (from: string, to: string) => sent.slice(sent.indexOf(from), sent.indexOf(to));
       expect(part('Before the stretch', 'The stretch (review this)')).toContain('ONE: ');
       expect(part('The stretch (review this)', 'After the stretch')).not.toContain('WAKE: ');
-      expect(part('After the stretch', 'Handoffs of later Reviews')).toContain('WAKE: ');
-      expect(sent.slice(sent.indexOf('Handoffs of later Reviews'))).toContain('Ada corrected the weekly meeting to Thursdays.');
+      expect(part('After the stretch', 'Later timeline records')).toContain('WAKE: ');
+      expect(sent.slice(sent.indexOf('Later timeline records'))).toContain('Ada corrected the weekly meeting to Thursdays.');
       // Its second round carries what it read: the note as it stands, with the correction.
       expect(second!.messages).toHaveLength(3);
       expect(wireOf(second!)).toContain('The weekly meeting is on Thursdays (Ada corrected it; it is not Tuesdays).');
@@ -11420,17 +11464,18 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
       expect(refusalOf({ action: 'lookup', summary: 's', candidates: [] })).toEqual(['lookup-empty', undefined]);
       // The fixed texts.
       expect(lateCorrectionText('invalid-decision-path-refused', 'shows-extension', 5)).toBe(
-        'Host refusal (invalid-decision-path-refused): the reply was refused because an entry of "shows" ends in a file extension ' +
-        '(an ID has none: no ".md"). Nothing of it was read, written or recorded. ' + LATE_ID_RULE + ' Reply now with just the one JSON object ' +
-        'of your decision, as the protocol above states: no prose, no Markdown fence, no tool call. 5 round(s) remain in this pass; ' +
-        'this is its only correction.');
+        'Your last reply could not be used: an entry of "shows" ends in a file extension ' +
+        '(an ID has none: no ".md"). Nothing was read or written. ' + LATE_ID_RULE + ' Reply with only the JSON object ' +
+        'of your decision, as the protocol says: no prose, no Markdown fence, no tool call. 5 rounds left; ' +
+        'this is the only correction.');
       expect(lateCorrectionText('invalid-decision-path-refused', undefined, 2)).toContain(
-        'because a path or concept ID is not a canonical notes/ or core/ ID, or names dna/. Nothing of it was read');
-      expect(lateCorrectionText('invalid-decision-no-json-object', undefined, 2)).toContain('because it held no complete JSON object. Nothing');
+        'could not be used: a path or concept ID is not a canonical notes/ or core/ ID, or names dna/. Nothing was read');
+      expect(lateCorrectionText('invalid-decision-no-json-object', undefined, 2)).toContain('could not be used: it held no complete JSON object. Nothing');
       expect(lateCorrectionText('plan-search-required', undefined, 2)).toContain('this pass has searched no notes yet');
       expect(LATE_ID_RULE).toContain('has no file extension ("notes/example", never "notes/example.md")');
       expect(LATE_ID_RULE).toContain('send a lookup with "queries" only and "shows":[]');
-      expect(LATE_REVIEW_LINES[1]).toContain(LATE_ID_RULE);
+      // The late protocol says what an ID is in its own words; the correction gives the rule in full.
+      expect(LATE_REVIEW_LINES.at(-2)).toBe('- In "shows" give an ID exactly as a search returned it: notes/..., lowercase, no ".md".');
     });
 
     test('gap-review-3, invalid lookup paths: a first lookup whose "shows" carry ".md" is answered once with the fixed text, nothing of it is read, and the pass goes on to its write and its record', async () => {
@@ -11444,14 +11489,14 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
       const requests = lateRequests(h);
       expect(requests).toHaveLength(4);
       // The protocol of the first request says what an ID is; no refusal is in it.
-      expect(lateWire(requests[0]!)).toContain(onWire(LATE_REVIEW_LINES[1]!));
-      expect(lateWire(requests[0]!)).not.toContain('Host refusal');
+      expect(lateWire(requests[0]!)).toContain(onWire(LATE_REVIEW_LINES.at(-2)!));
+      expect(lateWire(requests[0]!)).not.toContain('Your last reply could not be used');
       // The second request: the refused reply as the model wrote it, then the Host's fixed text.
       const fixed = lateCorrectionText('invalid-decision-path-refused', 'shows-extension', roundsOf(h) - 1);
       expect(lateWire(requests[1]!)).toContain(onWire(fixed));
       expect(lateWire(requests[1]!)).toContain('notes/private-id-marker.md');
-      expect(lateWire(requests[1]!).split('Host refusal (')).toHaveLength(2);
-      expect(lateWire(requests[3]!).split('Host refusal (')).toHaveLength(2);
+      expect(lateWire(requests[1]!).split('Your last reply could not be used: ')).toHaveLength(2);
+      expect(lateWire(requests[3]!).split('Your last reply could not be used: ')).toHaveLength(2);
       // Nothing of the refused reply was read: the reads are the second reply's query and the third's show.
       expect(lateOps(h, 'query')).toBe(before.query + 1);
       expect(lateOps(h, 'show')).toBe(before.show + 1);
@@ -11545,7 +11590,7 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
       await idleTick(h, clock);
       expect(lateStatus(h).last).toEqual({ gap: gap.ordinal, outcome: 'failed', code: 'late-lookup-limit-max-read-calls', corrected: 'lookup-over-allowance' });
       expect(lateRequests(h)).toHaveLength(4);
-      expect(lateWire(lateRequests(h)[3]!)).toContain('Host refusal (lookup-over-allowance)');
+      expect(lateWire(lateRequests(h)[3]!)).toContain('Your last reply could not be used: the lookup asked for');
       expect(counts()).toEqual([before.query, before.show, before.write]);
       expect(h.strategy.getV1Timeline()).toEqual(timeline);
 
@@ -12584,8 +12629,8 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
       const part = (from: string, to: string) => source.text.slice(source.text.indexOf(from), to === '' ? undefined : source.text.indexOf(to));
       expect(part('Before the stretch (', 'The stretch (review this):')).toContain(BEFORE);
       expect(part('The stretch (review this):', 'After the stretch (')).toContain(INSIDE);
-      expect(part('After the stretch (', 'Handoffs of later Reviews')).toContain(AFTER);
-      expect(part('Handoffs of later Reviews', '')).toContain(JSON.stringify(handoff));
+      expect(part('After the stretch (', 'Later timeline records')).toContain(AFTER);
+      expect(part('Later timeline records', '')).toContain(JSON.stringify(handoff));
       expect(source.text).toContain('Nothing of the stretch was left out or cut.');
 
       // The size of the whole stretch, on a synthetic workload: 91 calls, of
@@ -12787,11 +12832,7 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
       // The line: for notes and for the handoff, no value, no private detail memory does not need, the fact alone.
       expect(LATE_REVIEW_LINES.at(-1)).toBe(LATE_PRIVACY_LINE);
       expect(LATE_REVIEW_LINES.filter((line) => line === LATE_PRIVACY_LINE)).toHaveLength(1);
-      expect(LATE_PRIVACY_LINE.startsWith('Secrets and private details. ')).toBe(true);
-      for (const said of ['into a note or into "handoff"', 'the value of a secret', 'a password, key, token', 'private details of a person that memory does not need',
-        'record that fact alone', 'without the value and without sensitive particulars']) {
-        expect(LATE_PRIVACY_LINE).toContain(said);
-      }
+      expect(LATE_PRIVACY_LINE).toBe('- No secret values, and no private details memory does not need.');
       // A place where a secret is kept can itself be sensitive: the line names none to write down.
       for (const gone of ['where it lives', 'where it is kept', 'path', 'vault']) expect(LATE_PRIVACY_LINE).not.toContain(gone);
 
@@ -12809,11 +12850,11 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
       // The ordinary side is as it was: its turns and its Reviews have no such line, and its Reviews keep the recipe's own guidance.
       expect(ordinaryRequests(h).length).toBeGreaterThan(0);
       expect(reviewRequests(h).length).toBeGreaterThan(0);
-      for (const request of [...ordinaryRequests(h), ...reviewRequests(h)]) expect(wireOf(request)).not.toContain('Secrets and private details.');
+      for (const request of [...ordinaryRequests(h), ...reviewRequests(h)]) expect(wireOf(request)).not.toContain(inWire(LATE_PRIVACY_LINE));
       const rbw = { enabled: true as const, maxRounds: 4, maxReadCalls: 8, maxQueryHits: 5, maxShowChars: 4_000 };
       for (const guidance of [undefined, 'RECIPE-GUIDANCE: keep private things out of memory.']) {
         const lines = readBeforeWriteProtocolLines('g1', rbw as never, guidance, 4);
-        expect(lines.join('\n')).not.toContain('Secrets and private details.');
+        expect(lines.join('\n')).not.toContain(LATE_PRIVACY_LINE);
         expect(lines.join('\n').includes('RECIPE-GUIDANCE')).toBe(guidance !== undefined);
       }
       expect(h.inferenceErrors).toEqual([]);
@@ -12839,7 +12880,7 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
       expect(sent).toContain(inWire(JSON.stringify({ call: 'c1', tool: 'memory--okfy_overview', input: { id: 'team', query: g5Reply(G5_DECISION) } })));
       expect(sent).toContain(G5_DECISION);
       expect(sent).toContain(inWire(JSON.stringify(handoff)));
-      expect(sent).toContain('An agent may answer people through a tool');
+      expect(sent).toContain('If you answer people through a tool, the input of that call is what you said.');
       for (const line of LATE_REVIEW_LINES) expect(sent).toContain(inWire(line));
       expect(sent).not.toContain('RECIPE-GUIDANCE');
       expect(sent).not.toContain('Confirmed pending core (not yet active)');
@@ -12850,7 +12891,7 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
       expect(sent).toContain(`${G5_BULKS} results, 0 call inputs and 0 message texts cut`);
       // The update with no rows named, while a cut stands unread in the stretch: one fixed answer, nothing written by then.
       const answer = g5LastHost(third!);
-      expect(answer).toContain('Host refusal (evidence-required): the plan was refused because the stretch holds cut text this pass has not read, and');
+      expect(answer).toContain('Your last reply could not be used: the stretch holds cut text this pass has not read, and');
       expect(answer).toContain('updates[0].evidence');
       expect(answer).not.toContain('Launch: moved');
       // The entry: closed. The cut result it did not read is counted, and does not leave the gap open.
@@ -12909,7 +12950,7 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
         h.scripted.lateReplies.push(g5Lookup(), g5Plan(h, 'Launch: probably Friday.\n', [said.sequence]),
           (request) => {
             const answer = g5LastHost(request);
-            expect(answer).toContain('Host refusal (evidence-unread): the plan was refused because');
+            expect(answer).toContain('Your last reply could not be used: \\"updates[0].evidence\\" names rows with cut text');
             expect(answer).toMatch(new RegExp(`The omitted parts: s${said.sequence}\\.${said.index}@\\d+\\.`));
             expect(answer).not.toContain('probably Friday');
             expect(writes()).toBe(before);
@@ -12968,7 +13009,7 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
           g5Plan(h, 'Deploy: something failed.\n', [call.sequence]),
           (request) => {
             const answer = g5LastHost(request);
-            expect(answer).toContain('Host refusal (evidence-unread): the plan was refused because');
+            expect(answer).toContain('Your last reply could not be used: \\"updates[0].evidence\\" names rows with cut text');
             ref = new RegExp(`The omitted parts: (s${result.sequence}\\.${result.index}@\\d+)\\.`).exec(answer)![1]!;
             expect(answer).not.toContain('something failed');
             expect(writes()).toBe(before);
@@ -13033,7 +13074,7 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
             return g5Plan(h, 'Deploy: something failed.\n', [gap.fromSequence - 1])(request);
           },
           (request) => {
-            expect(g5LastHost(request)).toContain(inWire('Host refusal (evidence-outside): the plan was refused because "updates[0].evidence" names a row that is not a row of the stretch'));
+            expect(g5LastHost(request)).toContain(inWire('Your last reply could not be used: "updates[0].evidence" names a row that is not a row of the stretch'));
             return text(JSON.stringify({ action: 'no_change', summary: 'nothing durable', candidates: ['deploy'] }));
           });
         await idleTick(h, clock);
@@ -13083,13 +13124,13 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
 
       // The correction text: the field, the size it had and its limit.
       const corrected = lateCorrectionText('invalid-decision-field-invalid', 'candidates[1]:302>300', 4);
-      expect(corrected).toBe('Host refusal (invalid-decision-field-invalid): the reply was refused because its field candidates[1] is over its limit: 302 > 300. ' +
-        'Nothing of it was read, written or recorded. Reply now with just the one JSON object of your decision, as the protocol above states: ' +
-        'no prose, no Markdown fence, no tool call. 4 round(s) remain in this pass; this is its only correction.');
-      expect(lateCorrectionText('invalid-decision-field-invalid', 'updates[0].evidence:type', 4)).toContain('because its field updates[0].evidence has the wrong type or is empty. Nothing');
+      expect(corrected).toBe('Your last reply could not be used: its field candidates[1] is over its limit: 302 > 300. ' +
+        'Nothing was read or written. Reply with only the JSON object of your decision, as the protocol says: ' +
+        'no prose, no Markdown fence, no tool call. 4 rounds left; this is the only correction.');
+      expect(lateCorrectionText('invalid-decision-field-invalid', 'updates[0].evidence:type', 4)).toContain('could not be used: its field updates[0].evidence has the wrong type or is empty. Nothing');
       // A detail that is not of that form, and no detail, keep the general words.
       for (const detail of [undefined, 'x y', 'candidates[1]:302>300 and more', '<b>:1>2']) {
-        expect(lateCorrectionText('invalid-decision-field-invalid', detail, 4)).toContain('because a field has the wrong type or size (summary, candidates,');
+        expect(lateCorrectionText('invalid-decision-field-invalid', detail, 4)).toContain('could not be used: a field has the wrong type or size (summary, candidates,');
       }
       expect(lateEvidenceCorrectionText('evidence-unread', 'updates[1].evidence', Array.from({ length: 10 }, (_, i) => `s${i}.0@5`), 3)).toContain(
         'The omitted parts: s0.0@5, s1.0@5, s2.0@5, s3.0@5, s4.0@5, s5.0@5, s6.0@5, s7.0@5 and 2 more. Read them with a lookup ("source": [...]) and decide again');
@@ -13103,7 +13144,7 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
       await idleTick(h, clock);
       expect(lateStatus(h)).toEqual({ last: { gap: gap.ordinal, outcome: 'recorded', corrected: 'invalid-decision-field-invalid/candidates[1]:302>300' }, tried: [gap.ordinal] });
       const answer = g5LastHost(lateRequests(h)[1]!);
-      expect(answer).toContain('because its field candidates[1] is over its limit: 302 > 300.');
+      expect(answer).toContain('could not be used: its field candidates[1] is over its limit: 302 > 300.');
       expect(answer).not.toContain('PRIVATECANDIDATE');
       expect(h.review.noteBody(MEET)).toBe(kept);
     });
@@ -13465,20 +13506,20 @@ describe.if(HAS_SHARED_ROUND)('native Review offline capture (stock Codex Respon
     expect(logged.map((l) => l.kind)).toEqual(['stream', 'stream', 'stream', 'stream', 'stream', 'stream', 'stream']);
     expect(logged.map((l) => l.private === true)).toEqual([false, false, true, false, true, true, false]);
     for (const l of [logged[2]!, logged[4]!, logged[5]!]) expect(Object.keys(l).sort()).toEqual(['durationMs', 'kind', 'private', 'provider', 'timestamp', 'type']);
-    expect(logText).not.toContain('Host Memory Review');
+    expect(logText).not.toContain('Memory Review: private pass');
     expect(logText).not.toContain('nothing durable');
-    expect(logText).not.toContain('Host refusal');
+    expect(logText).not.toContain('Your last reply could not be used');
     expect(h.adapterKinds).toEqual(['stream', 'stream', 'stream', 'stream', 'stream', 'stream', 'stream']);
-    for (const c of [rv1!, rv2!, rv2b!]) expect(c.bytes).toContain('Host Memory Review: private pass');
+    for (const c of [rv1!, rv2!, rv2b!]) expect(c.bytes).toContain('Memory Review: private pass');
     // The corrective round: the same input with the Host's fixed refusal joined to its own last message
     // (no second Host turn, no tool call or result, nothing of the refused reply).
     const inputB = rv2b!.body.input as Json[];
     expect(inputB).toHaveLength((rv2!.body.input as unknown[]).length);
     expect(firstDiff(rv2!.body, rv2b!.body)).toBe(`$.input[${inputB.length - 1}].content: length 1 != 2`);
     expect((inputB.at(-1)!.content as Json[]).map((p) => p.type)).toEqual(['input_text', 'input_text']);
-    expect(((inputB.at(-1)!.content as Json[])[1]!.text as string)).toStartWith('Host refusal (tool-call-refused)');
+    expect(((inputB.at(-1)!.content as Json[])[1]!.text as string)).toStartWith('Your last reply could not be used: it called a native tool');
     expect(rv2b!.bytes).not.toContain('notes/x');
-    for (const c of [ordinary2!, ordinary3!]) expect(c.bytes).not.toContain('Host Memory Review');
+    for (const c of [ordinary2!, ordinary3!]) expect(c.bytes).not.toContain('Memory Review: private pass');
 
     const without = (c: { body: Json }, ...keys: string[]) => Object.fromEntries(Object.entries(c.body).filter(([k]) => !keys.includes(k)));
     const inputR = rv2!.body.input as unknown[];
@@ -13546,7 +13587,7 @@ describe.if(!HAS_SHARED_ROUND)('native Review on stock AF 0.30.0 (no shared main
     h.sseReplies.push(sseText('r2', 'Sure.'));
     await h.say('Thanks.');
     expect(h.captures).toHaveLength(2);
-    expect(h.captures[1]!.bytes).not.toContain('Host Memory Review');
+    expect(h.captures[1]!.bytes).not.toContain('Memory Review: private pass');
   }, 30_000);
 });
 
@@ -13641,7 +13682,7 @@ describe.if(HAS_SHARED_ROUND)('native Review on the shared main round (stock Cod
       const rows = structuredClone(h.cm.getAllMessages());
       h.sseReplies.push(codexReply(codexNoChange, edit));
       await h.fw.maintenanceTick();
-      expect(h.captures.filter((c) => c.bytes.includes('Host Memory Review: private pass'))).toHaveLength(1);
+      expect(h.captures.filter((c) => c.bytes.includes('Memory Review: private pass'))).toHaveLength(1);
       expect(h.strategy.getReviewedThroughSequence()).toBe(0);
       expect(h.cm.getAllMessages()).toEqual(rows);
       expect(h.review.calls).toEqual([]);
@@ -13879,7 +13920,7 @@ describe.if(HAS_SHARED_ROUND)('native Review on the shared main round (stock Cod
     await h.fw.maintenanceTick();
     expect(h.captures).toHaveLength(4);
     // The corrective round carries the Host's fixed refusal, and nothing of the refused reply.
-    expect(h.captures[3]!.bytes).toContain('Host refusal (tool-call-refused)');
+    expect(h.captures[3]!.bytes).toContain('Your last reply could not be used: it called a native tool');
     expect(h.captures[3]!.bytes).not.toContain(PRIVATE_REPLY_MARK);
     expect(h.toolCalls).toEqual([]);
     expect(h.review.calls).toEqual([]);
@@ -15040,9 +15081,10 @@ describe.if(HAS_SHARED_ROUND)('v1 ordinary admission at 70%', () => {
     expect(ordinary).toHaveLength(0);
     expect(ordinaryRequests(h)).toHaveLength(0);
     // Counted as the v1 start counts it, at the admission (after assembly).
-    // 76_375: the core pack carries the body of core/standing.md without its frontmatter (25 more with it).
+    // 76_386: the core pack carries the body of core/standing.md without its frontmatter (25 more with it); the pack's
+    // "# DNA" and "# Core memory" headings are 11 more than its earlier one heading (76_375).
     // (76_316 before the port onto upstream main, whose own system and tool text adds 59.)
-    expect(h.strategy.getLastOrdinaryAdmission()).toEqual({ admitted: false, actualTokens: 76_375, capTokens: 70_000,
+    expect(h.strategy.getLastOrdinaryAdmission()).toEqual({ admitted: false, actualTokens: 76_386, capTokens: 70_000,
       configuredLimitTokens: 100_000 });
   }, 60_000);
 
@@ -15653,7 +15695,7 @@ describe.if(HAS_SHARED_ROUND)('v1 ordinary admission at 70%', () => {
     }, 60_000);
 
     describe('held input no window can carry: the older part is skipped as a gap, the newest whole messages stay, the turn runs', () => {
-      const NOTE = 'Context manager note: earlier messages were left out of this context window';
+      const NOTE = '[Some earlier messages did not fit in this window and were left out.';
       const QUESTION = 'NEW-QUESTION: where does the fictional team meet now?';
       const firstText = (m: unknown) => JSON.stringify((m as { content: unknown }).content);
       const quiet = (h: Awaited<ReturnType<typeof harness>>, marker: string, tokens: number) => {
@@ -15775,7 +15817,7 @@ describe.if(HAS_SHARED_ROUND)('v1 ordinary admission at 70%', () => {
         expect(h.strategy.getAnchor()).toBe(old2.sequence);
         const answered = ordinaryRequests(h)[0]!;
         expect(firstText(answered.messages[0])).toContain(NOTE);
-        expect(firstText(answered.messages[0])).toContain('history--search');
+        expect(firstText(answered.messages[0])).not.toContain('history--search');
         const sent = JSON.stringify(answered.messages);
         expect(sent).toContain(JSON.stringify((old2.content[0] as { text: string }).text).slice(1, -1));
         expect(sent).toContain(QUESTION);
@@ -16644,7 +16686,7 @@ describe.if(HAS_SHARED_ROUND)('v1 ordinary admission at 70%', () => {
 
       // Opening input, not a later round already carrying the tool results.
       const resumed = ordinaryRequests(h)[2]!;
-      expect(JSON.stringify(resumed.system)).toContain('# Active Core Memory (gen.1)');
+      expect(JSON.stringify(resumed.system)).toContain('# Core memory\\nYou change it only during Memory Review.');
       expect(JSON.stringify(resumed)).not.toContain(code);
       expect(JSON.stringify(resumed.messages)).not.toContain('Earlier notes');
       expect(JSON.stringify(resumed.messages)).not.toContain('Q-SMALL');
@@ -18084,7 +18126,7 @@ describe.if(HAS_SHARED_ROUND)('a failed tool result on the Responses wire', () =
     await h.fw.maintenanceTick();
     const [rv1, rv2] = h.captures.slice(-2);
     for (const round of [rv1!, rv2!]) {
-      expect(round.bytes).toContain('Host Memory Review: private pass');
+      expect(round.bytes).toContain('Memory Review: private pass');
       expect(outputs(round).map((item) => item.output)).toEqual([`${LINE}\n${failed.content as string}`]);
     }
     expect(outcomes).toEqual(['credited']);
@@ -18876,7 +18918,7 @@ describe.if(HAS_SHARED_ROUND)('after a stop no turn waits (unstick-4)', () => {
     await ticks(h);
     expect(h.captures).toHaveLength(1);
     expect(h.captures[0]!.bytes).toContain('USER-2: a short question');
-    expect(h.captures[0]!.bytes).toContain('earlier messages were left out');
+    expect(h.captures[0]!.bytes).toContain('did not fit in this window and were left out');
     expect(h.captures[0]!.bytes.includes('iVBORw0KGgo')).toBe(false);
     expect(h.strategy.getReviewedThroughSequence()).toBe(0);
     expect(h.strategy.getV1Gaps()).toMatchObject([{ fromSequence: old.sequence, throughSequence: old.sequence, cause: 'held-input-skipped' }]);
@@ -18918,7 +18960,7 @@ describe.if(HAS_SHARED_ROUND)('after a stop no turn waits (unstick-4)', () => {
       const body = h.captures[i]!.bytes;
       expect(body.includes('iVBORw0KGgo')).toBe(false);
       expect(body).toContain('NEXT-' + i);
-      expect(body).toContain('earlier messages were left out');
+      expect(body).toContain('did not fit in this window and were left out');
     }
     expect(h.cm.getAllMessages().find(m => m.id === id)?.content).toEqual(old.content);
     expect(h.strategy.getReviewedThroughSequence()).toBe(0);

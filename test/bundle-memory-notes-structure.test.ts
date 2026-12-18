@@ -400,8 +400,8 @@ describe('idle fold: the plan entry "folded"', () => {
 
   test('the correction names the fold rule under its own prompt key', () => {
     const text = nativeCorrectionText('plan-fold-refused', 2);
-    expect(text).toContain('plan-fold-refused');
-    expect(text).toContain('"folded"');
+    expect(text).toStartWith('Your last reply could not be used: a timeline record this plan lists in "folded"');
+    expect(text).not.toContain('plan-fold-refused');
   });
 });
 
@@ -478,7 +478,7 @@ describe('idle fold: the Host task list', () => {
       }, undefined)!;
     const lines = text.split('\n');
     expect(lines[0]).toContain('Host task list for this idle pass');
-    expect(lines[1]).toBe('Timeline entries not yet folded, oldest first (10 listed):');
+    expect(lines[1]).toBe('Timeline records not yet folded, oldest first (10 listed):');
     expect(lines.slice(2)).toEqual([1, 5, 6, 7, 8, 9, 10, 11, 12, 13].map((d) => `- ${tl(d)}: Day ${d} stretch`));
     expect(reads[0]).toBe(tl(1));
     expect(reads).not.toContain(tl(14));

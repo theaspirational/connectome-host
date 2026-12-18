@@ -67,11 +67,11 @@ const sign = Buffer.from('synthetic-signed-occurrence-not-provider-data').toStri
 const privateText = 'private-only-fixture-canary-229end';
 const prompt = ['Synthetic meeting is on Thursday.', 'Synthetic draft is in the archive.'];
 const replies = ['Thursday noted.', 'Archive noted.'];
-const suffix = '[Host Memory Review: private pass]';
+const suffix = '[Memory Review: private pass]';
 const approvedFixtureSummary = 'No durable fixture update.';
 const variableFixtureSummary = 'Variable fixture summary.';
 const approvedDecision = JSON.stringify({ action: 'no_change', summary: approvedFixtureSummary, candidates: [] });
-const privateExcerpt = '[Host Memory Review: private pass] This message comes from the Host, not from a conversation participant.';
+const privateExcerpt = '[Memory Review: private pass] This message is from the host, not from anyone in the conversation.';
 const preview = viewer ? new PilotMessagesPreview({
   'A/request/messages/0/content/1/text': { excerpt: prompt[0]! },
   'A/request/system/0/text': { excerpt: 'A fictional archive team.' },

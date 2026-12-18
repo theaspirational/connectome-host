@@ -12,7 +12,7 @@ const PUBLIC_SPECIMEN: PilotFixtureAllowlist = Object.freeze({
   'B/response/content/0/text': 'Archive noted.',
   'Review/request/system/0/text': DNA_EXCERPT,
   'Review/request/messages/4/content/1/text': Object.freeze({
-    excerpt: '[Host Memory Review: private pass] This message comes from the Host, not from a conversation participant.',
+    excerpt: '[Memory Review: private pass] This message is from the host, not from anyone in the conversation.',
   }),
   'Review/response/content/1/text': '{"action":"no_change","summary":"No durable fixture update.","candidates":[]}',
 });

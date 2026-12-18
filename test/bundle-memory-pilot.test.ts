@@ -427,7 +427,7 @@ describe('Bundle Memory Pilot — Connectome-host worktree slice', () => {
     expect(completedTurns).toBe(1);
     expect(spy.streamRequests.length).toBe(1);
     const sysPrompt = systemTextOf(spy.streamRequests[0]!);
-    expect(sysPrompt.trimStart()).toStartWith(FIRST_BODY + '\n\n' + SECOND_BODY + '\n# Active Core Memory (gen.0)');
+    expect(sysPrompt.trimStart()).toStartWith('# DNA\n\n' + FIRST_BODY + '\n\n' + SECOND_BODY + '\n# Core memory\nYou change it only during Memory Review.');
     expect(sysPrompt).not.toContain('description: Synthetic rules for the pilot.');
     expect(sysPrompt.split('# Pilot Disclosure')).toHaveLength(2);
     expect(sysPrompt).toContain('Initial gen.0 operator baseline.');
@@ -1109,12 +1109,12 @@ describe('Bundle Memory Pilot — Connectome-host worktree slice', () => {
     expect(JSON.stringify(spy.streamRequests[3]!.messages)).toContain('Shared decision.');
     const system = systemTextOf(spy.streamRequests[2]!);
     const manifest = readDnaManifest(bundleDir);
-    expect(system.trimStart()).toStartWith(manifest.text.trimStart());
+    expect(system.trimStart()).toStartWith('# DNA\n\n' + manifest.text.trimStart());
     expect(manifest.files.map(f => f.path)).toEqual([PRIMARY_DNA, SECONDARY_DNA]);
-    expect(systemTextOf(spy.completeRequests[0]!)).toStartWith(manifest.text.trimStart());
+    expect(systemTextOf(spy.completeRequests[0]!)).toStartWith('# DNA\n\n' + manifest.text.trimStart());
     expect(reviewInput).toContain('Memory Review: respond with only JSON');
     expect(manifest.text).not.toContain('JSON');
-    expect(system).toContain('# Active Core Memory (gen.1)');
+    expect(system).toContain('# Core memory\nYou change it only during Memory Review.');
     expect(system).toContain('Consolidated shared decision.');
     const result = await history.handleToolCall({id:'history',name:'search',input:{query:'Synthetic ordinary reply'}});
     expect(JSON.stringify(result.data)).toContain('Synthetic ordinary reply');
@@ -1159,7 +1159,7 @@ describe('Bundle Memory Pilot — Connectome-host worktree slice', () => {
       expect(cm.getMessage(row.id)?.content).toEqual(row.content);
     }
     const activeSystem = systemTextOf(spy.streamRequests.at(-1)!);
-    expect(activeSystem).toContain('# Active Core Memory (gen.2)');
+    expect(activeSystem).toContain('# Core memory\nYou change it only during Memory Review.');
     const streamsBeforeOmission = spy.streamRequests.length;
     // The first DNA file and core survive. Dropping only the second file
     // must still fail at the guard before the provider sees the pack.
@@ -1298,7 +1298,7 @@ describe('Bundle Memory Pilot — Connectome-host worktree slice', () => {
     const restored = await boot([]);
     expect(restored.strategy.getState()).toEqual(state);
     await turn(restored);
-    expect(systemTextOf(restored.spy.streamRequests[0]!)).toContain('Active Core Memory (gen.0)');
+    expect(systemTextOf(restored.spy.streamRequests[0]!)).toContain('# Core memory\nYou change it only during Memory Review.');
     expect(restored.strategy.getState().pendingGeneration).toEqual(state.pendingGeneration);
   }, 120000);
 

@@ -65,7 +65,7 @@ describe('core snapshot prompt render: Markdown body only, digest over the full 
     const core = coordinator.loadDiskCore(dna.text);
     coordinator.installActiveCore(core, dna.sha256);
     coordinator.setActiveGeneration({ ...coordinator.getActiveGeneration(), coreSha256: core.sha256 });
-    expect(coordinator.pack()).toBe('Synthetic DNA.\n\n# Active Core Memory (gen.0)\n\n' +
+    expect(coordinator.pack()).toBe('# DNA\n\nSynthetic DNA.\n\n# Core memory\nYou change it only during Memory Review.\n\n' +
       '## core/meeting-venue.md\nThe team meets at Pier Seven (User, this conversation).\n\n' +
       '## core/standing.md\nSynthetic core: a fictional test team.');
     expect(core.sha256).toBe(digestOf([['core/meeting-venue.md', OKFY_CORE], ['core/standing.md', STANDING]]));

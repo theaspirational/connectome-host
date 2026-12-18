@@ -3,7 +3,7 @@
   "system": ["A fictional archive team.", "Synthetic core."],
   "user": ["Fictional notes describe a civic archive and its reading room."],
   "assistant": ["synthetic-prose-canary-1", "synthetic-prose-canary-2", "synthetic-prose-canary-3"],
-  "reviewUser": ["[Host Memory Review: private pass]", "Synthetic archive note."],
+  "reviewUser": ["[Memory Review: private pass]", "Synthetic archive note."],
   "ordinaryOutput": ["synthetic-prose-canary-1", "synthetic-prose-canary-2", "synthetic-prose-canary-3"],
   "reviewOutput": ["{\"action\":\"no_change\",\"summary\":\"private-only-fixture-canary-229end\",\"candidates\":[]}", "archive reading room", "Synthetic archive note with reading room."],
   "toolDescription": ["synthetic send_message"]
