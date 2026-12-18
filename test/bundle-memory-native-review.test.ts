@@ -9820,6 +9820,28 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
         expect(readFileSync(join(h.dir, 'bundle', TL + '.md'), 'utf8')).toBe(TL_TEXT.replace('folded: false', 'folded: true'));
       }, 60_000);
 
+      test('a no_change pass writes its own record already folded; a plan\'s own record is left for a later idle pass', async () => {
+        const { h, clock, outcomes } = await foldScene();
+        // Every write in order (two stretches stored within one second share a page name in this stand).
+        const writes: Array<[string, string]> = [];
+        const write = h.review.memory.write.bind(h.review.memory);
+        h.review.memory.write = (id, content, ...rest) => { writes.push([id, content]); return write(id, content, ...rest); };
+        const own = () => writes.filter(([id]) => id.startsWith('notes/timeline/') && id !== TL).map(([, content]) => content);
+        // A no_change, even one whose record has a "For core:" line: an idle pass leaves nothing for Idle to weigh.
+        await pass(h, clock, json({ action: 'no_change', summary: 'Nothing durable.', candidates: [],
+          handoff: 'Decided: nothing.\nFor core: Ada said "always book Pier Seven".' }));
+        expect(outcomes).toEqual(['credited']);
+        expect(own()).toHaveLength(1);
+        expect(timelineFoldState(own()[0]!)).toBe('folded');
+        expect(own()[0]).not.toContain('folded: false');
+        // A plan: its own record stays unfolded.
+        await realWake(h, 'TWO: ' + prose(31_000));
+        await pass(h, clock, lookup, foldPlan(h));
+        expect(outcomes).toEqual(['credited', 'credited']);
+        expect(own()).toHaveLength(2);
+        expect(timelineFoldState(own()[1]!)).toBe('unfolded');
+      }, 90_000);
+
       test('a plan that also writes core folds last, after the core write: a pass that stops at the core write leaves the record unfolded', async () => {
         const CORE = 'core/standing';
         /** A scene whose writes land on disk; `lose` names the write whose acknowledgement is lost. */
@@ -11005,11 +11027,39 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
       expect(h.review.noteBody(MEET)).toBe(CORRECTED);
       const timeline = h.strategy.getV1Timeline();
       expect(timeline.map((e) => e.kind)).toEqual(['credited', 'gap', 'credited']);
-      expect(timeline[2]).toMatchObject({ handoff: shape.handoff ?? CORRECTION_HANDOFF, writes: [{ path: MEET, mode: 'update' }] });
+      // With v1TimelineFiles the pass's own page follows its write.
+      expect(timeline[2]).toMatchObject({ handoff: shape.handoff ?? CORRECTION_HANDOFF,
+        writes: extra.v1TimelineFiles ? [{ path: MEET, mode: 'update' }, { mode: 'create' }] : [{ path: MEET, mode: 'update' }] });
       expect(lateRequests(h)).toEqual([]);
       lateStart.v1LateNotBefore = 0;
       return { h, clock, reopen, gap, timeline };
     }
+
+    test('v1IdleReview.fold: a Gap Review that changes nothing writes its record already folded, unless it carries a "For core:" part or is incomplete', async () => {
+      const FILES = { ...LATE, v1TimelineFiles: true, v1IdleReview: { fold: true } };
+      const HANDOFF = 'Decided: Ada named Tuesdays for the weekly meeting.\nOpen: nothing.\nLast: the meeting day.';
+      const FOR_CORE = '\nFor core: Ada said on that day "the weekly meeting is on Tuesdays from now on".';
+      for (const [label, more, state] of [
+        ['plain', { handoff: HANDOFF + '\nFor core: none.' }, 'folded'],
+        ['for core', { handoff: HANDOFF + FOR_CORE }, 'unfolded'],
+        ['incomplete', { handoff: HANDOFF, incomplete: true }, 'unfolded'],
+      ] as const) {
+        const { h, clock, gap } = await gapScene(FILES);
+        const writes: Array<[string, string]> = [];
+        const write = h.review.memory.write.bind(h.review.memory);
+        h.review.memory.write = (id, content, ...rest) => { writes.push([id, content]); return write(id, content, ...rest); };
+        h.scripted.lateReplies.push(
+          json({ action: 'lookup', candidates: [], queries: [{ text: 'weekly meeting' }], shows: [MEET] }),
+          json({ action: 'no_change', summary: 'Nothing new for the notes.', candidates: [], ...more }),
+        );
+        await idleTick(h, clock);
+        expect([label, lateStatus(h).last]).toMatchObject([label, { gap: gap.ordinal, outcome: 'recorded' }]);
+        const pages = writes.filter(([id]) => id.endsWith('-gap'));
+        expect([label, pages.length]).toEqual([label, 1]);
+        expect([label, timelineFoldState(pages[0]![1])]).toEqual([label, state]);
+        await h.fw.stop();
+      }
+    }, 240_000);
 
     describe('verified late core', () => {
       const flags = { ...LATE, v1GapCoreReview: true };

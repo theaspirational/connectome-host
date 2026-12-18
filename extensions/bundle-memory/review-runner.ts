@@ -74,7 +74,7 @@ import { OKFY_WRITE_REFUSAL_DETAILS } from '../../src/web/review-detail-vocabula
 import {
   DEFAULT_REVIEW_PROMPTS, REVIEW_PROMPT_SPECS, REVIEW_WRITE_REFUSAL_CODES, ReviewPrompts,
 } from './review-prompts.js';
-import { buildTimelineFile, foldTimelineText, timelineFileKind, timelineFoldState } from './timeline-file.js';
+import { buildTimelineFile, foldTimelineText, timelineFileKind, timelineFoldState, timelineRecordNeedsFold } from './timeline-file.js';
 import { lateCoreCheckPrompt, lateCoreVerdicts, type LateCoreHistory } from './late-core.js';
 import type { LateSourceReader, LateSourceRefusal } from './late-transcript.js';
 import {
@@ -3675,7 +3675,9 @@ async function runReadBeforeWriteReview(params: {
   // nativeReview.v1TimelineFiles: the Host's own page for this pass's stretch, or null (not asked, or the
   // stretch's times are not readable). Created at a path no Review names: a create with no base.
   const timelineEntries = new WeakMap<ConfirmedReviewWrite, string>();
-  const timelinePage = (decision: { summary: string; handoff?: string }): ConfirmedReviewWrite | null => {
+  // `changed`: false for a pass that writes nothing but this page. With v1IdleReview.fold its page is written already
+  // folded, unless Idle must still weigh it (timelineRecordNeedsFold); without fold every page is `folded: false`.
+  const timelinePage = (decision: { summary: string; handoff?: string; incomplete?: true }, changed = true): ConfirmedReviewWrite | null => {
     if (!options.timelineFile) return null;
     const through = options.writeOrigin?.throughSequence ?? maxSafeSequence;
     const from = options.writeOrigin?.fromSequence ?? reviewableMessages[0]?.sequence;
@@ -3692,12 +3694,18 @@ async function runReadBeforeWriteReview(params: {
       console.warn('[bundle-memory] v1 timeline page not written: the stretch has no readable stored time');
       return null;
     }
+    const kind = timelineFileKind(options.writeOrigin?.trigger ?? 'unknown');
+    const foldedAtOnce = coordinator.config.nativeReview.v1IdleReview?.fold === true && !timelineRecordNeedsFold({
+      kind, changed, ...(decision.incomplete ? { incomplete: true } : {}),
+      ...(decision.handoff !== undefined ? { handoff: decision.handoff } : {}),
+    });
     const page = buildTimelineFile({
-      kind: timelineFileKind(options.writeOrigin?.trigger ?? 'unknown'),
+      kind,
       periodStart: start,
       periodEnd: end,
       summary: decision.summary,
       ...(decision.handoff !== undefined ? { handoff: decision.handoff } : {}),
+      ...(foldedAtOnce ? { folded: true as const } : {}),
     });
     if (!page) return null;
     const write: ConfirmedReviewWrite = { path: page.path, mode: 'create', content: page.content, base: 'absent' };
@@ -4670,7 +4678,7 @@ async function runReadBeforeWriteReview(params: {
       if (step.action === 'no_change') {
         // nativeReview.v1TimelineFiles: a no_change still writes its stretch's page, as a plan of that one
         // write; nothing is credited unless it is confirmed.
-        const page = timelinePage(step);
+        const page = timelinePage(step, false);
         if (page) {
           const written = await executePlan([], {}, page);
           if (!written.ok) return written;
@@ -4859,7 +4867,7 @@ async function runReadBeforeWriteReview(params: {
             'Read-before-write required: candidate durable facts were identified without searching existing notes via okfy_query',
         };
       }
-      const page = timelinePage(step);
+      const page = timelinePage(step, false);
       if (page) {
         // nativeReview.v1TimelineFiles: the page is this pass's one write (its gate runs before it).
         const written = await executePlan([], {}, page);
@@ -5001,7 +5009,7 @@ async function runReadBeforeWriteReview(params: {
         const summary = questions.length ? 'Core changes awaiting clarification.' : 'Superseded core changes skipped.';
         const handoff = (step.incomplete && step.handoff ? step.handoff : questions.join(' ') || summary).slice(0, MAX_RBW_HANDOFF_CHARS);
         const decision = { summary, handoff, ...(questions.length ? { incomplete: true as const } : {}) };
-        const page = kept.length ? null : timelinePage(decision);
+        const page = kept.length ? null : timelinePage(decision, false);
         if (page) {
           const written = await executePlan([], {}, page);
           return written.ok ? { ...written, ...decision } : written;
