@@ -729,6 +729,8 @@ export class BundleMemoryStrategy implements ContextStrategy {
   private lastStrategyCtx: StrategyContext | null = null;
   private lastUsableBudget: number | null = null;
   private lastActivityAt: number | null = null;
+  /** v1IdleReview.quietAfterMs: when the last quiet start began, in this process (a restart forgets it). */
+  private v1LastQuietStartAt: number | null = null;
   private state!: PersistedBundleStrategyState;
   private lastSelectionCause: string | undefined;
   private activeReviewPromise: Promise<MemoryReviewOutcome | MemoryReviewFailure> | null = null;
@@ -1720,6 +1722,26 @@ export class BundleMemoryStrategy implements ContextStrategy {
   }
 
   /**
+   * v1IdleReview.quietAfterMs: whether the quiet start is due. Nothing has been stored or selected for
+   * quietAfterMs, the last quiet start of this process is at least quietMinIntervalMs ago, and the Host's
+   * local hour is inside quietHours when they are set. No cache estimate, receipt or ordinary turn is needed:
+   * the start is for a window nobody uses, and a held turn or the context start come first.
+   */
+  private v1QuietStartDue(): boolean {
+    const quiet = this.config.nativeReview.v1IdleReview?.quiet;
+    if (!quiet || this.lastActivityAt === null) return false;
+    const now = this.now();
+    if (now - this.lastActivityAt < quiet.afterMs) return false;
+    if (this.v1LastQuietStartAt !== null && now - this.v1LastQuietStartAt < quiet.minIntervalMs) return false;
+    if (quiet.hours) {
+      const [from, to] = quiet.hours;
+      const hour = new Date(now).getHours();
+      if (from < to ? hour < from || hour >= to : hour < from && hour >= to) return false;
+    }
+    return true;
+  }
+
+  /**
    * v1EarlyStartFraction: whether the early start is due. The cache TTL
    * start's rule (v1TtlStart: the same confirmed ordinary turn, once per
    * such turn, never past the estimated expiry, never while the window
@@ -1876,7 +1898,8 @@ export class BundleMemoryStrategy implements ContextStrategy {
     // margin; otherwise the same backlog below the context start is not
     // assessed again.
     if (!this.config.nativeReview.v1AutoStart) return this.nativeIdleElapsed();
-    return this.v1TtlStart() === 'cache-ttl-due' || this.v1EarlyStartDue(this.lastNativeAssessment.prefixTokens);
+    return this.v1TtlStart() === 'cache-ttl-due' || this.v1EarlyStartDue(this.lastNativeAssessment.prefixTokens) ||
+      this.v1QuietStartDue();
   }
 
   /**
@@ -2765,16 +2788,19 @@ export class BundleMemoryStrategy implements ContextStrategy {
       if ((reason === 'idle-cache-ttl' || reason === 'idle-window-fill') && this.v1LastOrdinaryCall) {
         this.v1LastOrdinaryCall.ttlStartUsed = true;
       }
+      // At most one quiet start per quietMinIntervalMs, whether or not the pass is credited.
+      if (reason === 'idle-quiet') this.v1LastQuietStartAt = this.now();
       // Why this pass starts, for the record of its writes: the recovery of a held turn and the context
       // start are the full context; the two idle starts; an explicit request (the caller's word for it);
       // anything else is not named.
       const trigger: ReviewWriteTrigger = pressureRecovery || reason === 'context-limit' ? 'context-full'
         : reason === 'idle-window-fill' ? 'early'
         : reason === 'idle-cache-ttl' ? 'cache-ttl'
+        : reason === 'idle-quiet' ? 'quiet'
         : forced ? forcedTrigger : 'unknown';
-      // v1IdleReview: the two idle starts, and no other, run with the recipe's guidance and limits for them.
+      // v1IdleReview: the idle starts, and no other, run with the recipe's guidance and limits for them.
       // Their rounds and read calls are the ones the assessment found room for under the ceiling.
-      const idle = trigger === 'early' || trigger === 'cache-ttl';
+      const idle = trigger === 'early' || trigger === 'cache-ttl' || trigger === 'quiet';
       const configuredIdle = idle ? this.config.nativeReview.v1IdleReview : undefined;
       // A wider page read (maxShowChars) only as the room found for it: a start that sized no reserve reads the ordinary amount.
       const idleBase = configuredIdle ? (({ maxShowChars: _asked, ...rest }) => rest)(configuredIdle) : undefined;
@@ -3173,12 +3199,17 @@ export class BundleMemoryStrategy implements ContextStrategy {
                 autoStart = 'idle-window-fill';
               } else {
                 const ttlStart = this.v1TtlStart();
-                if (ttlStart !== 'cache-ttl-due') {
+                if (ttlStart === 'cache-ttl-due') {
+                  trigger = 'idle';
+                  autoStart = 'idle-cache-ttl';
+                } else if (this.v1QuietStartDue()) {
+                  // The third idle start: a window nobody has used for quietAfterMs (v1IdleReview).
+                  trigger = 'idle';
+                  autoStart = 'idle-quiet';
+                } else {
                   record({ due: false, reason: 'below-start-threshold', ...figures, idleStart: ttlStart });
                   return { due: false };
                 }
-                trigger = 'idle';
-                autoStart = 'idle-cache-ttl';
               }
             } else if (!forced) autoStart = 'context-limit';
           } else {
@@ -3204,7 +3235,7 @@ export class BundleMemoryStrategy implements ContextStrategy {
             view = smaller;
             continue;
           }
-          if ((autoStart === 'idle-window-fill' || autoStart === 'idle-cache-ttl') && !fold) {
+          if ((autoStart === 'idle-window-fill' || autoStart === 'idle-cache-ttl' || autoStart === 'idle-quiet') && !fold) {
             // An idle start is optional: it begins only with room for the
             // lookups it may make. Its reserve is sized from the limits it
             // runs with (v1IdleReview, else the ordinary ones), and wider

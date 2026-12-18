@@ -78,6 +78,7 @@ import { reviewWriteOrigin } from '../extensions/bundle-memory/review-runner.js'
 import { LATE_PRIVACY_LINE, readBeforeWriteProtocolLines } from '../extensions/bundle-memory/review-runner.js';
 import { buildAtomicUnits, checkCutAt } from '../extensions/bundle-memory/cut-planner.js';
 import type { V1TimelineCredited, V1TimelineEntry } from '../extensions/bundle-memory/types.js';
+import { timelineFileKind } from '../extensions/bundle-memory/timeline-file.js';
 import {
   V1_TIMELINE_PAGE_MAX_CHARS, V1_TIMELINE_PAGE_MAX_ENTRIES, V1_TIMELINE_TOOL, readV1Timeline, type V1TimelineReadSource,
 } from '../extensions/bundle-memory/timeline-read.js';
@@ -10947,9 +10948,9 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
 
     // ---- commit-label-1: why the Review of a write started.
     test('commit-label-1, the record of why a Review started: a closed list of triggers, a gap number only for a gap, the bounds both or neither and in order; the note is one fixed line of the record alone', () => {
-      expect([...REVIEW_WRITE_TRIGGERS]).toEqual(['early', 'cache-ttl', 'context-full', 'gap', 'manual', 'proactive', 'unknown']);
+      expect([...REVIEW_WRITE_TRIGGERS]).toEqual(['early', 'cache-ttl', 'quiet', 'context-full', 'gap', 'manual', 'proactive', 'unknown']);
       const notes = REVIEW_WRITE_TRIGGERS.filter((t) => t !== 'gap').map((trigger) => reviewWriteNote({ trigger, fromSequence: 1451, throughSequence: 1610 }));
-      expect(notes).toEqual(['review=early seq=1451-1610', 'review=cache-ttl seq=1451-1610', 'review=context-full seq=1451-1610',
+      expect(notes).toEqual(['review=early seq=1451-1610', 'review=cache-ttl seq=1451-1610', 'review=quiet seq=1451-1610', 'review=context-full seq=1451-1610',
         'review=manual seq=1451-1610', 'review=proactive seq=1451-1610', 'review=unknown seq=1451-1610']);
       expect(reviewWriteNote({ trigger: 'gap', gap: 3, fromSequence: 980, throughSequence: 1199 })).toBe('review=gap#3 seq=980-1199');
       expect(reviewWriteNote({ trigger: 'gap', gap: 0 })).toBe('review=gap#0');
@@ -14204,6 +14205,115 @@ describe.if(HAS_SHARED_ROUND)('v1 automatic Review start (scripted adapter)', ()
       await expect(harness({ nativeReview: { ...base, cacheTtlMarginMs: 60_000 } })).rejects.toThrow(/must be set together/);
       await expect(harness({ nativeReview: { ...base, cacheTtlMs: 300_000, cacheTtlMarginMs: 300_000 } })).rejects.toThrow(/must be below cacheTtlMs/);
       await expect(harness({ nativeReview: { v1Window: true, cacheTtlMs: 300_000, cacheTtlMarginMs: 60_000 } })).rejects.toThrow(/requires v1AutoStart/);
+    });
+  });
+
+  describe('the quiet start (v1IdleReview.quietAfterMs)', () => {
+    const HOUR = 3_600_000;
+    const quiet = (extra: Record<string, unknown> = {}) => ({
+      v1Window: true, v1AutoStart: true, v1IdleReview: { quietAfterMs: 2 * HOUR, ...extra },
+    });
+
+    test('configuration: quietAfterMs alone means once a day at any hour; the other two need it; each is checked', () => {
+      const resolve = (v1IdleReview: Record<string, unknown>) => resolveBundleMemoryConfig({
+        bundlePath: '/tmp/unused', dnaSha256: 'a'.repeat(64), readBeforeWrite: { enabled: true },
+        nativeReview: { enabled: true, v1Window: true, v1AutoStart: true, v1IdleReview },
+      }).nativeReview.v1IdleReview;
+      expect(resolve({ quietAfterMs: 7_200_000 })!.quiet).toEqual({ afterMs: 7_200_000, minIntervalMs: 86_400_000 });
+      expect(resolve({ quietAfterMs: 7_200_000, quietMinIntervalMs: 86_400_000, quietHours: null })!.quiet)
+        .toEqual({ afterMs: 7_200_000, minIntervalMs: 86_400_000 });
+      expect(resolve({ quietAfterMs: 60_000, quietMinIntervalMs: 3_600_000, quietHours: [22, 6] })!.quiet)
+        .toEqual({ afterMs: 60_000, minIntervalMs: 3_600_000, hours: [22, 6] });
+      expect('quiet' in resolve({ maxRounds: 9 })!).toBe(false);
+      expect(() => resolve({ quietMinIntervalMs: 86_400_000 })).toThrow('quietMinIntervalMs requires quietAfterMs');
+      expect(() => resolve({ maxRounds: 9, quietHours: [1, 5] })).toThrow('quietHours requires quietAfterMs');
+      expect(() => resolve({ quietHours: null })).toThrow('v1IdleReview must set at least one of');
+      for (const bad of [59_999, 1.5, '7200000', 31 * 24 * HOUR]) {
+        expect(() => resolve({ quietAfterMs: bad })).toThrow('nativeReview.v1IdleReview.quietAfterMs must be an integer between');
+      }
+      expect(() => resolve({ quietAfterMs: 7_200_000, quietMinIntervalMs: 1_000 })).toThrow('quietMinIntervalMs must be an integer between');
+      for (const bad of [[1], [1, 1], [0, 24], [-1, 5], ['1', '5'], 3, {}]) {
+        expect(() => resolve({ quietAfterMs: 7_200_000, quietHours: bad })).toThrow('quietHours must be null or [from, to]');
+      }
+    });
+
+    test('after quietAfterMs with nothing stored or selected, one pass reviews the window, with no cache estimate; it is announced, and not repeated inside quietMinIntervalMs', async () => {
+      let clock = 1_000_000;
+      const h = await harness({ now: () => clock, nativeReview: quiet() });
+      await h.say('We now meet on Thursdays.');
+      const reply = h.cm.getAllMessages().at(-1)!;
+      await h.fw.maintenanceTick();
+      expect(h.strategy.getLastNativeAssessment()).toMatchObject({ due: false, reason: 'below-start-threshold' });
+      // Before two hours of quiet, nothing starts.
+      for (const step of [HOUR, HOUR - 60_000]) {
+        clock += step;
+        await h.fw.maintenanceTick();
+      }
+      expect(reviewRequests(h)).toHaveLength(0);
+      clock += 61_000;
+      h.scripted.completeReplies.push(NO_CHANGE);
+      await h.fw.maintenanceTick();
+      await until(() => h.strategy.getReviewedThroughSequence() === reply.sequence, 'the quiet pass was not credited', 20_000);
+      await h.fw.runUntilIdle();
+      expect(reviewRequests(h)).toHaveLength(1);
+      expect(h.strategy.getLastNativeAssessment()).toMatchObject({ due: true, trigger: 'idle' });
+      expect(started(h).map((n) => n.data)).toEqual([{ reason: 'idle-quiet' }]);
+      expect(h.notices.filter((n) => n.kind === 'bundle-native-review-finished').map((n) => n.data?.reason)).toEqual(['idle-quiet']);
+      // New history, then two more hours of quiet: still inside the day, nothing starts.
+      await h.say('And the room is now B12.');
+      const second = h.cm.getAllMessages().at(-1)!;
+      clock += 2 * HOUR + 60_000;
+      await h.fw.maintenanceTick();
+      expect(reviewRequests(h)).toHaveLength(1);
+      // A day after the first quiet start: the second one.
+      clock += 22 * HOUR;
+      h.scripted.completeReplies.push(NO_CHANGE);
+      await h.fw.maintenanceTick();
+      await until(() => h.strategy.getReviewedThroughSequence() === second.sequence, 'the second quiet pass was not credited', 20_000);
+      await h.fw.runUntilIdle();
+      expect(started(h).map((n) => n.data)).toEqual([{ reason: 'idle-quiet' }, { reason: 'idle-quiet' }]);
+      expect(h.inferenceErrors).toEqual([]);
+    }, 60_000);
+
+    test('quietHours: outside the Host\'s local hours nothing starts; inside them the pass does', async () => {
+      let clock = Date.UTC(2026, 11, 18, 12, 0, 0);
+      const hourAt = (ms: number) => new Date(ms).getHours();
+      const due = clock + 2 * HOUR + 60_000;
+      // [from, to] that leaves out the hour the quiet would end at, then one that holds it.
+      const outside: [number, number] = [(hourAt(due) + 1) % 24, (hourAt(due) + 3) % 24];
+      const inside: [number, number] = [hourAt(due), (hourAt(due) + 1) % 24];
+      for (const [hours, starts] of [[outside, false], [inside, true]] as const) {
+        clock = Date.UTC(2026, 11, 18, 12, 0, 0);
+        const h = await harness({ now: () => clock, nativeReview: quiet({ quietHours: hours }) });
+        await h.say('We now meet on Thursdays.');
+        const reply = h.cm.getAllMessages().at(-1)!;
+        clock = due;
+        if (starts) h.scripted.completeReplies.push(NO_CHANGE);
+        await h.fw.maintenanceTick();
+        if (starts) {
+          await until(() => h.strategy.getReviewedThroughSequence() === reply.sequence, 'the quiet pass was not credited', 20_000);
+          await h.fw.runUntilIdle();
+        }
+        expect(started(h).map((n) => n.data)).toEqual(starts ? [{ reason: 'idle-quiet' }] : []);
+        expect(reviewRequests(h)).toHaveLength(starts ? 1 : 0);
+        await h.fw.stop();
+      }
+    }, 60_000);
+
+    test('its writes carry the trigger quiet: as the note always, and as write_origin only to an OKFy whose okfy_write lists it', () => {
+      const tool = (description: string) => [{ name: 'okfy_write', description, inputSchema: { type: 'object', properties: { write_origin: {} } } }];
+      const old = tool('{kind: "memory-review", trigger: early|cache-ttl|context-full|gap|manual|proactive|unknown, gap: N}');
+      const listed = tool('{kind: "memory-review", trigger: early|cache-ttl|quiet|context-full|gap|manual|proactive|unknown, gap: N}');
+      expect(okfyWriteTakesOrigin(old)).toBe(true);
+      expect(okfyWriteTakesOrigin(old, 'cache-ttl')).toBe(true);
+      expect(okfyWriteTakesOrigin(old, 'quiet')).toBe(false);
+      expect(okfyWriteTakesOrigin(tool('no list here'), 'quiet')).toBe(false);
+      expect(okfyWriteTakesOrigin(listed, 'quiet')).toBe(true);
+      expect(okfyWriteTakesOrigin([{ name: 'okfy_write', description: 'trigger: quiet' }], 'quiet')).toBe(false);
+      const origin = { trigger: 'quiet' as const, fromSequence: 4, throughSequence: 9 };
+      expect(okfyWriteInput('00000000-0000-4000-8000-000000000000', 'notes/x', 'body', 'absent', [], undefined, origin).note)
+        .toBe('review=quiet seq=4-9');
+      expect(timelineFileKind('quiet')).toBe('idle');
     });
   });
 

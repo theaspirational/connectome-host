@@ -21,14 +21,15 @@ import { knownEpisodeDetail } from './review-detail-vocabulary.js';
 
 export const REVIEW_STARTED_KIND = 'bundle-native-review-started';
 
-export type ReviewStartReason = 'idle-cache-ttl' | 'idle-window-fill' | 'context-limit';
-export const REVIEW_START_REASONS: readonly ReviewStartReason[] = ['idle-cache-ttl', 'idle-window-fill', 'context-limit'];
+export type ReviewStartReason = 'idle-cache-ttl' | 'idle-window-fill' | 'idle-quiet' | 'context-limit';
+export const REVIEW_START_REASONS: readonly ReviewStartReason[] = ['idle-cache-ttl', 'idle-window-fill', 'idle-quiet', 'context-limit'];
 
 export interface ReviewStartNotice { reason: ReviewStartReason }
 
 const WHY: Record<ReviewStartReason, string> = {
   'idle-cache-ttl': 'idle + approaching cache TTL',
   'idle-window-fill': 'idle + window filling',
+  'idle-quiet': 'idle + quiet for a while',
   'context-limit': 'approaching context limit',
 };
 

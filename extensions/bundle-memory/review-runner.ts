@@ -1838,7 +1838,7 @@ async function applyConfirmedReviewWrites(params: {
     if (origin && writes.length > 0) {
       const asked = coordinator.reviewMemory;
       try {
-        originStructured = (await asked.takesOrigin?.()) === true;
+        originStructured = (await asked.takesOrigin?.(origin.trigger)) === true;
       } catch {
         originStructured = false;
       }

@@ -381,6 +381,14 @@ export interface NativeReviewConfig {
    * an object with no field is refused. The start at the full context, the recovery of a held turn, an
    * explicit request and the late Review of a gap keep the ordinary guidance and limits. Nothing else
    * changes: when a pass starts, what it may write, how a create is checked. Absent: every pass as before.
+   *
+   * `quietAfterMs` adds a third idle start, the quiet start, with the same guidance and limits: once nothing
+   * has been stored or selected for that long, a window with unreviewed history is reviewed, whatever the
+   * cache estimate says (cacheTtlMs is not needed for it). `quietMinIntervalMs` (default 86400000, once a
+   * day) is the least time between two quiet starts; `quietHours` [from, to] limits it to those whole local
+   * hours of the Host (to excluded, wrapping past midnight when from > to); null or absent means any hour.
+   * A restart forgets when the last quiet start was, so the first one after it waits only for quietAfterMs.
+   * Its start notice carries the reason `idle-quiet`, and its writes the trigger `quiet`.
    */
   v1IdleReview?: IdleReviewConfig;
   /**
@@ -614,6 +622,9 @@ export interface IdleReviewConfig {
   maxReadCalls?: number;
   maxPlanUpdates?: number;
   maxShowChars?: number;
+  quietAfterMs?: number;
+  quietMinIntervalMs?: number;
+  quietHours?: [number, number] | null;
 }
 
 /** nativeReview.v1IdleReview resolved: the three limits of an idle pass, and its guidance when given. */
@@ -624,7 +635,15 @@ export interface ResolvedIdleReviewConfig {
   maxPlanUpdates: number;
   /** Set only when the recipe widens it; the start finds room for it (fitLookupLimits). */
   maxShowChars?: number;
+  /** The quiet start (quietAfterMs set): how long nothing happened, how seldom it may start, and in which local hours. */
+  quiet?: { afterMs: number; minIntervalMs: number; hours?: [number, number] };
 }
+
+/** nativeReview.v1IdleReview.quietAfterMs and quietMinIntervalMs: the least and the most they may be set to. */
+export const MIN_QUIET_IDLE_MS = 60_000;
+export const MAX_QUIET_IDLE_MS = 30 * 24 * 60 * 60 * 1000;
+/** nativeReview.v1IdleReview.quietMinIntervalMs when the recipe sets quietAfterMs alone: once a day. */
+export const DEFAULT_QUIET_MIN_INTERVAL_MS = 24 * 60 * 60 * 1000;
 
 export interface ResolvedNativeReviewConfig {
   /** Headless Haiku Pilot only: once, after two committed ordinary exchanges. */
@@ -1002,7 +1021,7 @@ const NATIVE_REVIEW_KEYS = new Set([
   'pilotZulip',
 ]);
 
-const IDLE_REVIEW_KEYS = new Set(['instructions', 'maxRounds', 'maxReadCalls', 'maxPlanUpdates', 'maxShowChars']);
+const IDLE_REVIEW_KEYS = new Set(['instructions', 'maxRounds', 'maxReadCalls', 'maxPlanUpdates', 'maxShowChars', 'quietAfterMs', 'quietMinIntervalMs', 'quietHours']);
 const COMPACTION_KEYS = new Set(['enabled', 'triggerFraction', 'keepRecentRounds', 'maxCompactions', 'summaryMaxTokens', 'mode']);
 
 /** nativeReview.compaction (see NativeReviewConfig). Undefined when absent or not enabled. */
@@ -1052,8 +1071,9 @@ function resolveIdleReview(
   for (const key of keys) {
     if (!IDLE_REVIEW_KEYS.has(key)) throw new Error(`${name} does not accept unknown option "${key}"`);
   }
-  if (!keys.some((key) => obj[key] !== undefined)) {
-    throw new Error(`${name} must set at least one of instructions, maxRounds, maxReadCalls, maxPlanUpdates, maxShowChars`);
+  // quietHours: null is the same as absent.
+  if (!keys.some((key) => obj[key] !== undefined && !(key === 'quietHours' && obj[key] === null))) {
+    throw new Error(`${name} must set at least one of instructions, maxRounds, maxReadCalls, maxPlanUpdates, maxShowChars, quietAfterMs`);
   }
   if (!v1AutoStart) throw new Error(`${name} requires v1AutoStart: true`);
   if (!readBeforeWrite.enabled) throw new Error(`${name} requires readBeforeWrite.enabled: true`);
@@ -1074,6 +1094,7 @@ function resolveIdleReview(
   const maxShowChars = obj.maxShowChars === undefined ? undefined
     : boundedSafeIntOption(obj.maxShowChars, 'nativeReview.v1IdleReview.maxShowChars',
       readBeforeWrite.maxShowChars, readBeforeWrite.maxShowChars, MAX_IDLE_REVIEW_SHOW_CHARS);
+  const quiet = resolveQuietStart(obj, name);
   return {
     ...(instructions !== undefined ? { instructions } : {}),
     maxRounds: boundedSafeIntOption(obj.maxRounds, 'nativeReview.v1IdleReview.maxRounds',
@@ -1083,7 +1104,34 @@ function resolveIdleReview(
     maxPlanUpdates: boundedSafeIntOption(obj.maxPlanUpdates, 'nativeReview.v1IdleReview.maxPlanUpdates',
       ORDINARY_REVIEW_PLAN_UPDATES, ORDINARY_REVIEW_PLAN_UPDATES, MAX_IDLE_REVIEW_PLAN_UPDATES),
     ...(maxShowChars !== undefined && maxShowChars > readBeforeWrite.maxShowChars ? { maxShowChars } : {}),
+    ...(quiet ? { quiet } : {}),
   };
+}
+
+/**
+ * nativeReview.v1IdleReview.quietAfterMs, quietMinIntervalMs and quietHours (see NativeReviewConfig). Undefined
+ * when quietAfterMs is not set; the other two are refused without it. quietHours null is the same as absent.
+ */
+function resolveQuietStart(obj: Record<string, unknown>, name: string): ResolvedIdleReviewConfig['quiet'] {
+  if (obj.quietAfterMs === undefined) {
+    if (obj.quietMinIntervalMs !== undefined) throw new Error(`${name}.quietMinIntervalMs requires quietAfterMs`);
+    if (obj.quietHours !== undefined && obj.quietHours !== null) throw new Error(`${name}.quietHours requires quietAfterMs`);
+    return undefined;
+  }
+  const afterMs = boundedSafeIntOption(obj.quietAfterMs, 'nativeReview.v1IdleReview.quietAfterMs',
+    MIN_QUIET_IDLE_MS, MIN_QUIET_IDLE_MS, MAX_QUIET_IDLE_MS);
+  const minIntervalMs = boundedSafeIntOption(obj.quietMinIntervalMs, 'nativeReview.v1IdleReview.quietMinIntervalMs',
+    DEFAULT_QUIET_MIN_INTERVAL_MS, MIN_QUIET_IDLE_MS, MAX_QUIET_IDLE_MS);
+  let hours: [number, number] | undefined;
+  if (obj.quietHours !== undefined && obj.quietHours !== null) {
+    const raw = obj.quietHours;
+    const hour = (h: unknown) => typeof h === 'number' && Number.isSafeInteger(h) && h >= 0 && h <= 23;
+    if (!Array.isArray(raw) || raw.length !== 2 || !hour(raw[0]) || !hour(raw[1]) || raw[0] === raw[1]) {
+      throw new Error(`${name}.quietHours must be null or [from, to]: two different whole hours from 0 to 23`);
+    }
+    hours = [raw[0] as number, raw[1] as number];
+  }
+  return { afterMs, minIntervalMs, ...(hours ? { hours } : {}) };
 }
 
 function optionalTokenOption(raw: unknown, optionName: string, min: number): number | undefined {
