@@ -204,6 +204,12 @@ export type PrivateMainRoundOpening =
       /** One round: base plus `tail`, under auxiliary admission; the stream is cancelled on every exit. */
       send<T>(tail: readonly NormalizedMessage[], consume: (stream: YieldingStream) => Promise<T>): Promise<T>;
       /**
+       * Present on an AF whose private pass also takes a whole request through the same fences (hold,
+       * admission, one call at a time): what a fold of the pass's tail (nativeReview.compaction) asks its
+       * summary of. Absent: the pass cannot fold.
+       */
+      complete?(request: NormalizedRequest, options?: { signal?: AbortSignal }): Promise<NormalizedResponse>;
+      /**
        * Present only when the open asked for `holdOrdinaryStarts` and this AF
        * has it: the resident's ordinary starts are held (its wakes wait,
        * stored, at AF's scheduler) until `release()`, the hold's timeout, or

@@ -363,6 +363,17 @@ export interface NativeReviewConfig {
    */
   v1IdleReview?: IdleReviewConfig;
   /**
+   * A native pass whose private rounds outgrow the room under the Review ceiling folds its older rounds into
+   * one note (agent-framework compactPrivateTail with context-manager's compactTranscript), instead of
+   * ending at round-exceeds-ceiling, and a round the provider refuses as too long is folded and sent once
+   * more. A note read only in a folded round must be read again before a plan updates it. Such a pass has
+   * no read-call cap and no lookup reserve at its start: maxRounds, the plan size and the ceiling bound it.
+   * Used only where the installed framework and context manager have both functions; elsewhere the option
+   * changes nothing. `mode: "ledger"` writes the summary from the Host's pass journal without a model.
+   * Absent or `enabled: false`: every pass as before.
+   */
+  compaction?: NativeReviewCompactionConfig;
+  /**
    * Optional allowed Review maximum budget (positive integer tokens).
    * Omitted: the configured ordinary context limit is the Review ceiling.
    * Supplied: an explicit Review-only ceiling used as given, below or above
@@ -544,6 +555,30 @@ export interface NativeReviewConfig {
 
 /** How many updates one plan of an ordinary native Review may carry (review-runner MAX_NATIVE_PLAN_UPDATES). */
 export const ORDINARY_REVIEW_PLAN_UPDATES = 4;
+/** nativeReview.compaction as a recipe writes it. */
+export interface NativeReviewCompactionConfig {
+  enabled?: boolean;
+  /** Fold when the next round's request plus output reserve passes this share of the ceiling (default 0.85). */
+  triggerFraction?: number;
+  /** Rounds kept verbatim at the end of the tail (default 2). */
+  keepRecentRounds?: number;
+  /** Most folds in one pass (default 3). */
+  maxCompactions?: number;
+  /** The summary's output allowance (default 2000). */
+  summaryMaxTokens?: number;
+  /** 'model' (default): the pass's own model writes the summary, the pass journal as its fallback. 'ledger': the journal only. */
+  mode?: 'model' | 'ledger';
+}
+
+/** nativeReview.compaction resolved (present only when enabled). */
+export interface ResolvedNativeReviewCompactionConfig {
+  triggerFraction: number;
+  keepRecentRounds: number;
+  maxCompactions: number;
+  summaryMaxTokens: number;
+  mode: 'model' | 'ledger';
+}
+
 /** nativeReview.v1IdleReview: the most its three limits may be set to. */
 export const MAX_IDLE_REVIEW_ROUNDS = 32;
 export const MAX_IDLE_REVIEW_READ_CALLS = 128;
@@ -607,6 +642,8 @@ export interface ResolvedNativeReviewConfig {
   v1TimelineHandoffInstructions?: string;
   /** v1AutoStart: guidance and limits of the idle starts (NativeReviewConfig.v1IdleReview). */
   v1IdleReview?: ResolvedIdleReviewConfig;
+  /** NativeReviewConfig.compaction, when enabled. */
+  compaction?: ResolvedNativeReviewCompactionConfig;
   reviewCeilingTokens?: number;
   /** Diagnostic opt-in; absent or false: no witness work at all. */
   signedThinkingWitness?: boolean;
@@ -906,6 +943,7 @@ const NATIVE_REVIEW_KEYS = new Set([
   'v1TimelineTool',
   'v1TimelineHandoffInstructions',
   'v1IdleReview',
+  'compaction',
   'v1GapReview',
   'v1GapCoreReview',
   'v1GapReviewModel',
@@ -921,6 +959,38 @@ const NATIVE_REVIEW_KEYS = new Set([
 ]);
 
 const IDLE_REVIEW_KEYS = new Set(['instructions', 'maxRounds', 'maxReadCalls', 'maxPlanUpdates']);
+const COMPACTION_KEYS = new Set(['enabled', 'triggerFraction', 'keepRecentRounds', 'maxCompactions', 'summaryMaxTokens', 'mode']);
+
+/** nativeReview.compaction (see NativeReviewConfig). Undefined when absent or not enabled. */
+function resolveNativeCompaction(raw: unknown): ResolvedNativeReviewCompactionConfig | undefined {
+  if (raw === undefined) return undefined;
+  const name = 'bundle-memory nativeReview.compaction';
+  if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) throw new Error(`${name} must be a configuration object`);
+  const obj = raw as Record<string, unknown>;
+  for (const key of Object.keys(obj)) {
+    if (!COMPACTION_KEYS.has(key)) throw new Error(`${name} does not accept unknown option "${key}"`);
+  }
+  if (obj.enabled !== undefined && typeof obj.enabled !== 'boolean') throw new Error(`${name}.enabled must be a boolean`);
+  let triggerFraction = 0.85;
+  if (obj.triggerFraction !== undefined) {
+    if (typeof obj.triggerFraction !== 'number' || !Number.isFinite(obj.triggerFraction) ||
+        obj.triggerFraction < 0.1 || obj.triggerFraction > 1) {
+      throw new Error(`${name}.triggerFraction must be a number from 0.1 to 1`);
+    }
+    triggerFraction = obj.triggerFraction;
+  }
+  if (obj.mode !== undefined && obj.mode !== 'model' && obj.mode !== 'ledger') {
+    throw new Error(`${name}.mode must be "model" or "ledger"`);
+  }
+  const resolved: ResolvedNativeReviewCompactionConfig = {
+    triggerFraction,
+    keepRecentRounds: boundedSafeIntOption(obj.keepRecentRounds, 'nativeReview.compaction.keepRecentRounds', 2, 0, 8),
+    maxCompactions: boundedSafeIntOption(obj.maxCompactions, 'nativeReview.compaction.maxCompactions', 3, 1, 16),
+    summaryMaxTokens: boundedSafeIntOption(obj.summaryMaxTokens, 'nativeReview.compaction.summaryMaxTokens', 2000, 256, 16_000),
+    mode: obj.mode === 'ledger' ? 'ledger' : 'model',
+  };
+  return obj.enabled === true ? resolved : undefined;
+}
 
 /** nativeReview.v1IdleReview (see NativeReviewConfig). Undefined when the option is not set. */
 function resolveIdleReview(
@@ -1143,6 +1213,7 @@ function resolveNativeReviewConfig(
     throw new Error('bundle-memory nativeReview.v1PressureMaxAttempts requires v1AutoStart: true');
   }
   const v1IdleReview = resolveIdleReview(obj.v1IdleReview, readBeforeWrite, v1AutoStart === true);
+  const compaction = resolveNativeCompaction(obj.compaction);
   const v1PressureMaxAttempts = v1AutoStart
     ? resolveV1PressureMaxAttempts(obj.v1PressureMaxAttempts)
     : undefined;
@@ -1184,6 +1255,7 @@ function resolveNativeReviewConfig(
     ...(typeof obj.v1GapReviewProvider === 'string' ? { v1GapReviewProvider: obj.v1GapReviewProvider } : {}),
     ...(v1TimelineHandoffInstructions !== undefined ? { v1TimelineHandoffInstructions } : {}),
     ...(v1IdleReview !== undefined ? { v1IdleReview } : {}),
+    ...(compaction !== undefined && obj.pilotItinerary !== true ? { compaction } : {}),
     ...(reviewCeilingTokens !== undefined ? { reviewCeilingTokens } : {}),
     ...(obj.signedThinkingWitness === true ? { signedThinkingWitness: true } : {}),
     ...(obj.v1Window === true

@@ -80,6 +80,7 @@ import {
   type ReviewStartReason,
 } from '../../src/web/review-start-notice.js';
 import { MAX_IDLE_REVIEW_PLAN_UPDATES } from './types.js';
+import { renderCompactionNote, type CompactionSpanMessage, type NativeReviewCompaction } from './review-compaction.js';
 import {
   computeReviewPrefixDigest,
   findReviewableFrontier,
@@ -91,6 +92,7 @@ import {
 } from './review-runner.js';
 import {
   estimateNativeRequestTokens,
+  NATIVE_REVIEW_HOST_PARTICIPANT,
   NATIVE_REVIEW_BUDGET_ALERT_KIND,
   NATIVE_CREDIT_UNPROVEN_REASON,
   compileReadDigest,
@@ -3075,6 +3077,10 @@ export class BundleMemoryStrategy implements ContextStrategy {
         // request-only cue or a stored literal; its text cannot tell them apart,
         // only the compile's provenance can, see proveNativeExposure).
         const prefix = opening.base;
+        // nativeReview.compaction: this pass can fold its private tail only where the installed packages and
+        // this opening (its `complete`) allow it. Such a pass needs no lookup reserve at its start.
+        const fold = this.nativeFoldFor(cfg, opening, prefix);
+        const lookupReserveTokens = fold ? 0 : cfg.lookupReserveTokens;
         // The content the proof binds to, before any round is sent.
         const openedFingerprint = nativeOpeningFingerprint(prefix.messages, opening.compiled);
         // Review ceiling: the configured limit, or the recipe's explicit
@@ -3095,8 +3101,9 @@ export class BundleMemoryStrategy implements ContextStrategy {
           prefixTokens,
           ...(responseAllowanceTokens !== undefined ? { responseAllowanceTokens } : {}),
           suffixReserveTokens: cfg.suffixReserveTokens,
-          lookupReserveTokens: cfg.lookupReserveTokens,
+          lookupReserveTokens,
           outputReserveTokens,
+          ...(fold ? { compaction: true } : {}),
           startHeadroomTokens: cfg.startHeadroomTokens,
           ceilingTokens: ceiling.ceilingTokens,
           configuredLimitTokens: ceiling.configuredLimitTokens,
@@ -3109,7 +3116,7 @@ export class BundleMemoryStrategy implements ContextStrategy {
         // What the first round needs (it is refused above the ceiling), and
         // that plus room for the lookup rounds.
         const startTokens = prefixTokens + cfg.suffixReserveTokens + outputReserveTokens;
-        const fullTokens = startTokens + cfg.lookupReserveTokens;
+        const fullTokens = startTokens + lookupReserveTokens;
         const refuseStart = (): { due: false } => {
           record({ due: false, reason: 'start-exceeds-ceiling', ...figures });
           this.lastNativeAttemptedKey = gate.backlogKey;
@@ -3191,7 +3198,7 @@ export class BundleMemoryStrategy implements ContextStrategy {
             view = smaller;
             continue;
           }
-          if (autoStart === 'idle-window-fill' || autoStart === 'idle-cache-ttl') {
+          if ((autoStart === 'idle-window-fill' || autoStart === 'idle-cache-ttl') && !fold) {
             // An idle start is optional: it begins only with room for the
             // lookups it may make. Its reserve is sized from the limits it
             // runs with (v1IdleReview, else the ordinary ones), and wider
@@ -3258,6 +3265,7 @@ export class BundleMemoryStrategy implements ContextStrategy {
           ...(lookupLimits ? { lookupLimits } : {}),
           pass: {
             prefix,
+            ...(fold ? { compaction: fold } : {}),
             sendRound: cfg.pilotItinerary && pilotSend
               ? (messages, consume) => pilotSend(() => opening.send(messages, consume))
               : pressureView
@@ -3310,6 +3318,45 @@ export class BundleMemoryStrategy implements ContextStrategy {
         if (!handedOut) held?.release();
       }
     }
+  }
+
+  /**
+   * nativeReview.compaction for one opened pass: AF compactPrivateTail on the pass's own `complete`, with
+   * context-manager's chain (or, in ledger mode, the Host's pass journal alone). Undefined when the option
+   * is off, the installed packages cannot fold, or this opening has no `complete`.
+   */
+  private nativeFoldFor(
+    cfg: BundleMemoryCoordinator['config']['nativeReview'],
+    opening: Extract<Awaited<ReturnType<NonNullable<BundleMemoryCoordinator['privateMainRoundOpener']>>>, { ok: true }>,
+    prefix: NormalizedRequest,
+  ): NativeReviewCompaction | undefined {
+    const settings = cfg.compaction;
+    const compactor = this.coordinator.privateTailCompactor;
+    const complete = opening.complete;
+    if (!settings || cfg.pilotItinerary || !compactor || typeof complete !== 'function') return undefined;
+    const pass = { base: prefix, complete: complete.bind(opening) };
+    const ledger = async (span: readonly CompactionSpanMessage[], previous: string | undefined, options: {
+      deterministicSummary?: (span: readonly CompactionSpanMessage[], previous: string | undefined) => string;
+    }) => ({ summary: options.deterministicSummary?.(span, previous) ?? '', method: 'journal', model: null });
+    return {
+      triggerFraction: settings.triggerFraction,
+      keepRecentRounds: settings.keepRecentRounds,
+      maxCompactions: settings.maxCompactions,
+      isContextLengthRefusal: (error) => compactor.isContextLengthRefusal?.(error) ?? false,
+      fold: (tail, { keepRecentRounds, previous, journal, signal }) => compactor.compactPrivateTail(pass, tail, {
+        compact: settings.mode === 'ledger' ? ledger : compactor.compactTranscript,
+        keepHead: 1,
+        keepRecentRounds,
+        ...(prefix.assistantParticipant ? { roundParticipant: prefix.assistantParticipant } : {}),
+        noteParticipant: NATIVE_REVIEW_HOST_PARTICIPANT,
+        renderNote: renderCompactionNote,
+        ...(previous ? { previous } : {}),
+        summaryMaxTokens: settings.summaryMaxTokens,
+        deterministicSummary: journal,
+        deterministicFallback: true,
+        ...(signal ? { signal } : {}),
+      }),
+    };
   }
 
   /**
