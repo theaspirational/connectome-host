@@ -380,7 +380,7 @@ const specs: Record<string, ReviewPromptSpec> = {
       'whose content this plan has carried into topic pages. For each one: read it in full with "shows" in this pass; carry what still ' +
       'matters into the topic page it belongs to (one current page per topic, the current answer first, no trail of corrections); give ' +
       'that page a source line that links to the record, such as Source: [Idle Review](/notes/timeline/2026-12/20261216t141502z--20261216t183000z-idle.md); ' +
-      'then list the record in "folded". Never update, move or delete a timeline record yourself: once the plan\'s notes writes are confirmed ' +
+      'then list the record in "folded". Never update, move or delete a timeline record yourself: once the plan\'s other writes are confirmed ' +
       'the host marks each listed record "folded: true". A record that was not read in full, is already folded, or that no page this plan ' +
       'creates or updates links to is refused; a record with nothing that still matters is folded with a source line on the page it concerns. ' +
       'A search leaves timeline records out; to search them alone, give the query "type":"timeline", as in {"text":"meeting day","type":"timeline"}.',

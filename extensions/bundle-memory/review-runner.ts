@@ -1052,7 +1052,7 @@ export type ReadBeforeWriteStep =
       moves?: ReadBeforeWriteMove[];
       /**
        * Idle pass only, with v1IdleReview.fold: the timeline pages this plan carried into topic pages; the Host marks
-       * each `folded: true` after the plan's notes writes.
+       * each `folded: true` after every other write of the plan, its core writes included.
        */
       folded?: string[];
       handoff?: string;
@@ -2290,6 +2290,30 @@ async function applyConfirmedReviewWrites(params: {
         break;
       }
     }
+    // A fold: the page as this pass read it, unless a move or delete of this plan, confirmed before it, rewrote its
+    // links; then the page as it is now with `folded: true`, at the base read now. The request recorded is the one sent.
+    let content = write.content;
+    let base = write.base;
+    if (write.mode === 'fold' && journal.ops.slice(0, index).some((done) => done.status === 'confirmed' &&
+        (done.mode === 'move' || done.mode === 'delete') && done.bases?.[write.path] !== undefined)) {
+      try {
+        const memory = coordinator.reviewMemory;
+        if (!memory?.show) throw new Error('memory review cannot read');
+        const now = await memory.show(write.path, { maxChars: 32_000 });
+        const folded = now.exists && !now.truncated && typeof now.content === 'string' && now.sha256
+          ? foldTimelineText(now.content) : null;
+        if (folded === null || !now.sha256) throw new Error(`${write.path} no longer reads as a timeline page to fold`);
+        content = folded;
+        base = now.sha256;
+        op.baseSha256 = base;
+        op.requestSha256 = digest(content);
+      } catch (err) {
+        const reason = err instanceof Error ? err.message : String(err);
+        if (confirmedCount === 0) return preflightFailed(reason);
+        stop = { kind: 'stopped', index, reason, operationId: op.operationId };
+        break;
+      }
+    }
     op.status = 'in-flight';
     if (!save(journal)) {
       // Not dispatched: the exact operation record could not be made durable.
@@ -2351,7 +2375,7 @@ async function applyConfirmedReviewWrites(params: {
         continue;
       }
       // The origin sent is the recorded one, read from the plan's own journal.
-      const confirmed = await coordinator.reviewMemory!.write(write.path, write.content, write.base, provenance, op.operationId,
+      const confirmed = await coordinator.reviewMemory!.write(write.path, content, base, provenance, op.operationId,
         options.native ? { branch: options.native.branch.name } : undefined, journal.origin, journal.originStructured === true);
       coreSnapshot = coordinator.loadDiskCore(dnaText);
       if (write.path.startsWith('core/')) expected.set(write.path + '.md', confirmed.sha256);
@@ -3741,16 +3765,15 @@ async function runReadBeforeWriteReview(params: {
     removal: ReadBeforeWriteDelete,
     base: string,
     updates: readonly ReadBeforeWriteUpdate[],
-    folded: readonly string[] = [],
   ): Promise<{ bases: Record<string, string> } | MemoryReviewFailure> => {
     const memory = coordinator.reviewMemory;
     if (!memory?.deleteBases || !memory.remove) {
       return { ok: false, nativeFailureCode: 'plan-write-preflight-failed', reason: 'memory review cannot delete' };
     }
     try {
-      // Notes the plan writes (and the timeline pages it folds) come before its deletes: their links are read again
-      // just before the delete.
-      const writtenFirst = new Set([...updates.filter((u) => u.path.startsWith('notes/')).map((u) => u.path), ...folded]);
+      // Notes the plan writes come before its deletes: their links are read again just before the delete. (The
+      // timeline pages it folds come after them, and after the core writes.)
+      const writtenFirst = new Set(updates.filter((u) => u.path.startsWith('notes/')).map((u) => u.path));
       return { bases: await memory.deleteBases(removal.path, base, removal.replacedBy, writtenFirst) };
     } catch (err) {
       const reason = err instanceof Error ? err.message : String(err);
@@ -3808,16 +3831,15 @@ async function runReadBeforeWriteReview(params: {
     move: ReadBeforeWriteMove,
     base: string,
     updates: readonly ReadBeforeWriteUpdate[],
-    folded: readonly string[] = [],
   ): Promise<{ bases: Record<string, string> } | MemoryReviewFailure> => {
     const memory = coordinator.reviewMemory;
     if (!memory?.moveBases || !memory.move) {
       return { ok: false, nativeFailureCode: 'plan-write-preflight-failed', reason: 'memory review cannot move' };
     }
     try {
-      // Notes the plan writes (and the timeline pages it folds) come before its moves: their links are read again
-      // just before the move.
-      const writtenFirst = new Set([...updates.filter((u) => u.path.startsWith('notes/')).map((u) => u.path), ...folded]);
+      // Notes the plan writes come before its moves: their links are read again just before the move. (The
+      // timeline pages it folds come after them, and after the core writes.)
+      const writtenFirst = new Set(updates.filter((u) => u.path.startsWith('notes/')).map((u) => u.path));
       return { bases: await memory.moveBases(move.path, base, move.destination, writtenFirst) };
     } catch (err) {
       const reason = err instanceof Error ? err.message : String(err);
@@ -3880,9 +3902,11 @@ async function runReadBeforeWriteReview(params: {
       writes.push({ path: update.path, mode: update.mode, content: update.content, base: resolved.base });
     }
     if (deletes.length > 0 || moves.length > 0 || folded.length > 0) {
-      // The folds go right after the plan's notes writes: a timeline page is marked folded only once the topic
-      // pages that carry it are confirmed. Each is written at the base this pass read, so they go before any move
-      // or delete, whose bases are read again just before their dispatch (a fold may change a page they link).
+      // The folds go last, after every other write of the plan, its core writes included: a timeline page is marked
+      // folded only once everything the plan carried out of it (into topic pages, or a "For core:" part into core)
+      // is confirmed, so a pass that stops before that leaves the page unfolded for a later pass. Each is written
+      // at the base this pass read, unless a move or delete of this plan rewrote its links first: then it is read
+      // again just before its dispatch (applyConfirmedReviewWrites).
       const folds: ConfirmedReviewWrite[] = [];
       for (const id of folded) {
         const resolved = resolveFold(id, updates);
@@ -3896,7 +3920,7 @@ async function runReadBeforeWriteReview(params: {
       for (const move of moves) {
         const resolved = resolveMove(move);
         if ('ok' in resolved) return resolved;
-        const bases = await moveBasesOf(move, resolved.base, updates, folded);
+        const bases = await moveBasesOf(move, resolved.base, updates);
         if ('ok' in bases) return bases;
         relocations.push({
           path: move.path, mode: 'move', content: '', base: resolved.base, bases: bases.bases, destination: move.destination,
@@ -3906,18 +3930,18 @@ async function runReadBeforeWriteReview(params: {
       for (const removal of deletes) {
         const resolved = resolveDelete(removal, updates);
         if ('ok' in resolved) return resolved;
-        const bases = await deleteBasesOf(removal, resolved.base, updates, folded);
+        const bases = await deleteBasesOf(removal, resolved.base, updates);
         if ('ok' in bases) return bases;
         removals.push({
           path: removal.path, mode: 'delete', content: '', base: resolved.base, bases: bases.bases,
           ...(removal.replacedBy !== undefined ? { replacedBy: removal.replacedBy } : {}),
         });
       }
-      // A plan that folds, moves or deletes: its notes writes in their order, then its folds, then its moves, then
-      // its deletes, then its core writes.
+      // A plan that folds, moves or deletes: its notes writes in their order, then its moves, then its deletes, then
+      // its core writes, then its folds (and the pass's own timeline page after them all).
       const notesFirst = writes.filter((w) => !w.path.startsWith('core/'));
-      const coreLast = writes.filter((w) => w.path.startsWith('core/'));
-      writes.splice(0, writes.length, ...notesFirst, ...folds, ...relocations, ...removals, ...coreLast);
+      const coreWrites = writes.filter((w) => w.path.startsWith('core/'));
+      writes.splice(0, writes.length, ...notesFirst, ...relocations, ...removals, ...coreWrites, ...folds);
     }
     if (page) writes.push(page);
 
@@ -4768,7 +4792,7 @@ async function runReadBeforeWriteReview(params: {
             }
             break;
           }
-          const bases = await deleteBasesOf(removal, resolved.base, step.updates, step.folded ?? []);
+          const bases = await deleteBasesOf(removal, resolved.base, step.updates);
           if ('ok' in bases && bases.nativeFailureDetail === 'delete-linked') {
             correct(round, 'plan-delete-linked', responseText);
             continue rounds;
@@ -4789,7 +4813,7 @@ async function runReadBeforeWriteReview(params: {
             }
             break;
           }
-          const bases = await moveBasesOf(move, resolved.base, step.updates, step.folded ?? []);
+          const bases = await moveBasesOf(move, resolved.base, step.updates);
           if ('ok' in bases && bases.nativeFailureDetail === 'move-linked') {
             correct(round, 'plan-move-linked', responseText);
             continue rounds;

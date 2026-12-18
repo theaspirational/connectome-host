@@ -7,7 +7,7 @@
   listing that fails gives no list and the pass goes on. A plan may carry `"folded": ["notes/timeline/..."]`, at most
   20 pages, each read in full with `shows` in this pass, not yet folded, and linked from a `notes/` page outside the
   timeline that the same plan creates or updates; otherwise one correction (`plan-fold-refused`, prompt key
-  `corrections.why.plan-fold-refused`). After the plan's notes writes and before its moves, deletes and core writes, the
+  `corrections.why.plan-fold-refused`). After every other write of the plan (notes, moves, deletes, core), the
   Host writes each page back at the base read with only its `folded` frontmatter line set to `true` (or added); the body
   is byte for byte the same. The write journal records it (mode `fold`) and recovery proves it like an update. The
   finished notice counts "N timeline entries folded" (`timelineFolded`), and the timeline entry shows `(fold, ...)`.
