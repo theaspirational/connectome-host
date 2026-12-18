@@ -362,10 +362,14 @@ to update an existing note versus return `no_change`. Put it next to
 ## 8. Optional recipe wording of the Review texts (`prompts`)
 
 Every text the Host puts into a Memory Review request (the protocol, plan
-rules, lookup results, corrections, the late-Review source, the handoff wake
-and the compaction note) has a key. A recipe may give its own wording for any
-of them under `extensions["bundle-memory"].config.prompts`, nested by the dots
-in the key. To see every key with the Host's text:
+rules, the content format, the timeline record, lookup results, corrections,
+the Gap Review lines and source, and the compaction note) has a key, and so do
+the texts the agent itself reads from the Host: the headings of the memory
+pack (`dnaPreamble`, `corePreamble`), the note before the latest timeline
+record (`latestTimelineEntry`, `latestTimelineNewer`), the note after messages
+that did not fit (`skipNote`) and the automatic wake (`handoffWake`). A
+recipe may give its own wording for any of them under
+`extensions["bundle-memory"].config.prompts`, nested by the dots in the key. To see every key with the Host's text:
 
 ```sh
 bun scripts/bundle-memory-prompts.ts                # the Host's texts
