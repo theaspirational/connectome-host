@@ -565,6 +565,8 @@ describe('Bundle Memory Read-Before-Write — Pinned Local OKFy Integration', ()
       storePath,
       model,
       config: registry.modules[0]!.config,
+      agentName: 'PilotAgent',
+      strategyFactory: () => buildFrameworkStrategy(recipe, model, timeZone, registry, 'PilotAgent'),
     }) as BundleMemoryModule;
 
     const inbox = new SyntheticInboxModule();

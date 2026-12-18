@@ -18,7 +18,6 @@ export function validateNoticeHome(value: unknown): asserts value is NoticeHomeC
   const v = value as Record<string, unknown>;
   const fields = ['connector', 'logicalAgent', 'serverId', 'toolPrefix', 'declaredRealm', 'stream',
     'statusTopic', 'incidentsTopic', 'trustMode', 'selfEchoPreflight'];
-  // Operator commands (controlTopic/control) are not part of this host: they are unknown fields here.
   for (const key of Object.keys(v)) if (!fields.includes(key)) throw new Error(`${path} has unknown field ${key}`);
   for (const key of fields) {
     const s = v[key];
@@ -39,7 +38,8 @@ export function validateNoticeHome(value: unknown): asserts value is NoticeHomeC
   if (v.statusTopic === v.incidentsTopic) throw new Error(`${path} requires distinct explicit statusTopic and incidentsTopic`);
 }
 
-/** Canonical equality also catches destination/attestation drift on restart. */
+/** Canonical binding fingerprint, digested into the journal's bindingId. Startup archives
+ * any prior journal and starts fresh; it does not compare bindings across restarts. */
 export function homeBindingKey(c: NoticeHomeConfig): string {
   return JSON.stringify([c.connector, c.logicalAgent, c.serverId, c.toolPrefix, c.declaredRealm,
     c.stream, c.statusTopic, c.incidentsTopic, c.trustMode, c.selfEchoPreflight]);
