@@ -365,7 +365,10 @@ export interface NativeReviewConfig {
    * reviewInstructions under a header of its own (the same limits as reviewInstructions). `maxRounds` and
    * `maxReadCalls`: its loop budget, from the readBeforeWrite value up to MAX_IDLE_REVIEW_ROUNDS and
    * MAX_IDLE_REVIEW_READ_CALLS. `maxPlanUpdates`: how many updates its one plan may carry, from
-   * ORDINARY_REVIEW_PLAN_UPDATES to MAX_IDLE_REVIEW_PLAN_UPDATES. A field left out keeps the ordinary value;
+   * ORDINARY_REVIEW_PLAN_UPDATES to MAX_IDLE_REVIEW_PLAN_UPDATES. `maxShowChars`: how much of one page such a
+   * pass reads, from readBeforeWrite.maxShowChars up to MAX_IDLE_REVIEW_SHOW_CHARS (32000), so it can read
+   * a long page whole before it splits or rewrites it; the start holds room for it like for its rounds, and
+   * falls back to the ordinary read when the room cannot hold it. A field left out keeps the ordinary value;
    * an object with no field is refused. The start at the full context, the recovery of a held turn, an
    * explicit request and the late Review of a gap keep the ordinary guidance and limits. Nothing else
    * changes: when a pass starts, what it may write, how a create is checked. Absent: every pass as before.
@@ -592,6 +595,8 @@ export interface ResolvedNativeReviewCompactionConfig {
 export const MAX_IDLE_REVIEW_ROUNDS = 32;
 export const MAX_IDLE_REVIEW_READ_CALLS = 128;
 export const MAX_IDLE_REVIEW_PLAN_UPDATES = 16;
+/** nativeReview.v1IdleReview.maxShowChars: the most of one page an idle pass may read (okfy_show's cap). */
+export const MAX_IDLE_REVIEW_SHOW_CHARS = 32_000;
 
 /** nativeReview.v1IdleReview as a recipe writes it. */
 export interface IdleReviewConfig {
@@ -599,6 +604,7 @@ export interface IdleReviewConfig {
   maxRounds?: number;
   maxReadCalls?: number;
   maxPlanUpdates?: number;
+  maxShowChars?: number;
 }
 
 /** nativeReview.v1IdleReview resolved: the three limits of an idle pass, and its guidance when given. */
@@ -607,6 +613,8 @@ export interface ResolvedIdleReviewConfig {
   maxRounds: number;
   maxReadCalls: number;
   maxPlanUpdates: number;
+  /** Set only when the recipe widens it; the start finds room for it (fitLookupLimits). */
+  maxShowChars?: number;
 }
 
 export interface ResolvedNativeReviewConfig {
@@ -982,7 +990,7 @@ const NATIVE_REVIEW_KEYS = new Set([
   'pilotZulip',
 ]);
 
-const IDLE_REVIEW_KEYS = new Set(['instructions', 'maxRounds', 'maxReadCalls', 'maxPlanUpdates']);
+const IDLE_REVIEW_KEYS = new Set(['instructions', 'maxRounds', 'maxReadCalls', 'maxPlanUpdates', 'maxShowChars']);
 const COMPACTION_KEYS = new Set(['enabled', 'triggerFraction', 'keepRecentRounds', 'maxCompactions', 'summaryMaxTokens', 'mode']);
 
 /** nativeReview.compaction (see NativeReviewConfig). Undefined when absent or not enabled. */
@@ -1033,7 +1041,7 @@ function resolveIdleReview(
     if (!IDLE_REVIEW_KEYS.has(key)) throw new Error(`${name} does not accept unknown option "${key}"`);
   }
   if (!keys.some((key) => obj[key] !== undefined)) {
-    throw new Error(`${name} must set at least one of instructions, maxRounds, maxReadCalls, maxPlanUpdates`);
+    throw new Error(`${name} must set at least one of instructions, maxRounds, maxReadCalls, maxPlanUpdates, maxShowChars`);
   }
   if (!v1AutoStart) throw new Error(`${name} requires v1AutoStart: true`);
   if (!readBeforeWrite.enabled) throw new Error(`${name} requires readBeforeWrite.enabled: true`);
@@ -1051,6 +1059,9 @@ function resolveIdleReview(
     instructions = text;
   }
   // Never below the ordinary pass: the option only widens.
+  const maxShowChars = obj.maxShowChars === undefined ? undefined
+    : boundedSafeIntOption(obj.maxShowChars, 'nativeReview.v1IdleReview.maxShowChars',
+      readBeforeWrite.maxShowChars, readBeforeWrite.maxShowChars, MAX_IDLE_REVIEW_SHOW_CHARS);
   return {
     ...(instructions !== undefined ? { instructions } : {}),
     maxRounds: boundedSafeIntOption(obj.maxRounds, 'nativeReview.v1IdleReview.maxRounds',
@@ -1059,6 +1070,7 @@ function resolveIdleReview(
       readBeforeWrite.maxReadCalls, readBeforeWrite.maxReadCalls, MAX_IDLE_REVIEW_READ_CALLS),
     maxPlanUpdates: boundedSafeIntOption(obj.maxPlanUpdates, 'nativeReview.v1IdleReview.maxPlanUpdates',
       ORDINARY_REVIEW_PLAN_UPDATES, ORDINARY_REVIEW_PLAN_UPDATES, MAX_IDLE_REVIEW_PLAN_UPDATES),
+    ...(maxShowChars !== undefined && maxShowChars > readBeforeWrite.maxShowChars ? { maxShowChars } : {}),
   };
 }
 

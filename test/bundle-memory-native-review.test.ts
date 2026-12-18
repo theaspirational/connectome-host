@@ -68,6 +68,7 @@ import { readReviewWriteJournal, validV1HandoffWake } from '../extensions/bundle
 import { IDLE_REVIEW_GUIDANCE_HEADER, MAX_NATIVE_PLAN_UPDATES } from '../extensions/bundle-memory/review-runner.js';
 import { MAX_IDLE_REVIEW_PLAN_UPDATES, MAX_IDLE_REVIEW_READ_CALLS, MAX_IDLE_REVIEW_ROUNDS, ORDINARY_REVIEW_PLAN_UPDATES } from '../extensions/bundle-memory/types.js';
 import { fitLookupLimits } from '../extensions/bundle-memory/lookup-room.js';
+import { DEFAULT_READ_BEFORE_WRITE_LIMITS } from '../extensions/bundle-memory/types.js';
 import {
   V1_HANDOFF_WAKE_EVENT, V1_HANDOFF_WAKE_KIND, V1_HANDOFF_WAKE_MAX_ASKS, V1_HANDOFF_WAKE_PAUSE_MS, V1_HANDOFF_WAKE_TEXT, handoffWakeMessage,
 } from '../extensions/bundle-memory/handoff-wake.js';
@@ -8834,6 +8835,49 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
         expect(first).toContain(guidance);
         await h.fw.stop();
       }, 90_000);
+
+      describe('maxShowChars: an idle pass can read a long page whole', () => {
+        /** The early pass's page reads, with the amount each asked for. */
+        async function reads(profile: Record<string, unknown> | undefined) {
+          const { h } = await idleScene(profile);
+          const asked: Array<number | undefined> = [];
+          const show = h.review.memory.show!.bind(h.review.memory);
+          h.review.memory.show = async (id, opts) => { asked.push(opts?.maxChars); return show(id, opts); };
+          h.scripted.completeReplies.push(lookupTopics(1), NO_CHANGE);
+          await h.fw.maintenanceTick();
+          const a = h.strategy.getLastNativeAssessment()!;
+          await until(() => reviewRequests(h).length === 2, 'the second round was not sent', 20_000);
+          await h.fw.runUntilIdle();
+          await h.fw.stop();
+          return { asked, a };
+        }
+
+        test('set: the start holds room for the wider read, and the pass reads that much', async () => {
+          const { asked, a } = await reads({ ...PROFILE, maxShowChars: 32_000 });
+          expect(asked).toEqual([32_000]);
+          expect(a).toMatchObject({ due: true, lookupShowChars: 32_000 });
+          expect(a.lookupShowCharsNarrowedFrom).toBeUndefined();
+        }, 90_000);
+
+        test('left out: the idle pass reads the ordinary amount, and the assessment names no page read', async () => {
+          const { asked, a } = await reads(PROFILE);
+          expect(asked).toEqual([DEFAULT_READ_BEFORE_WRITE_LIMITS.maxShowChars]);
+          expect(a.lookupShowChars).toBeUndefined();
+        }, 90_000);
+
+        test('the option is checked: below the ordinary read or above 32000 is refused', () => {
+          const cfg = (maxShowChars: unknown) => resolveBundleMemoryConfig({
+            bundlePath: '/tmp/unused', dnaSha256: 'a'.repeat(64),
+            readBeforeWrite: { enabled: true },
+            nativeReview: { enabled: true, v1Window: true, v1AutoStart: true, cacheTtlMs: 3_600_000, cacheTtlMarginMs: 900_000, v1IdleReview: { maxShowChars } },
+          });
+          expect(() => cfg(32_001)).toThrow('nativeReview.v1IdleReview.maxShowChars must be an integer between 8000 and 32000');
+          expect(() => cfg(4_000)).toThrow('nativeReview.v1IdleReview.maxShowChars must be an integer between 8000 and 32000');
+          expect(cfg(12_000).nativeReview.v1IdleReview?.maxShowChars).toBe(12_000);
+          // The ordinary amount itself widens nothing.
+          expect(cfg(8_000).nativeReview.v1IdleReview?.maxShowChars).toBeUndefined();
+        });
+      });
 
       describe('lookup room: an idle start holds room for the lookups of its own limits', () => {
         /** What the first round of the early pass in this scene takes: measured once with room to spare. */
