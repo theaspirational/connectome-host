@@ -2,9 +2,10 @@
  * nativeReview.v1TimelineFiles: the timeline page a Review writes into the bundle for the stretch it read.
  *
  * The Host builds the page, not the model: its path, `type: timeline`, the period, the tags and
- * `folded: false` come from what the Host knows (the stretch's stored rows and what started the pass), so a
- * Review cannot get its period or its name wrong. The Review gives only words: its summary becomes the
- * title and the description, its handoff record the body.
+ * `folded` come from what the Host knows (the stretch's stored rows, what started the pass and what it decided),
+ * so a Review cannot get its period or its name wrong. The Review gives only words: its summary becomes the
+ * title and the description, its handoff record the body. `folded: true` from the start (v1IdleReview.fold) marks
+ * the record of a pass that changed nothing and left Idle nothing to weigh (timelineRecordNeedsFold).
  *
  *   notes/timeline/2026-12/20261216t141502z--20261216t183000z-idle
  *
@@ -80,6 +81,42 @@ export interface TimelineFileInput {
   summary: string;
   /** The final decision's handoff record; absent when it carried none. */
   handoff?: string;
+  /** Written as already folded (`folded: true`): nothing in it is left for an idle pass to fold. Absent: `folded: false`. */
+  folded?: true;
+}
+
+/** A part of a record that names nothing: "none", "nothing", "n/a", a dash. */
+const NOTHING_PART_RE = /^(?:none|nothing|no|n\/a|-+|—)[.!]?$/i;
+const RECORD_PART_RE = /^[ \t]*(?:Decided|Open|Last|For core):/i;
+
+/**
+ * Whether a handoff record has a "For core:" part that names something (gap.handoff asks a Gap Review to put each
+ * standing rule or correction there for Idle to weigh against core): the text after the label, on its line and on
+ * the lines up to the next part label (Decided:, Open:, Last:), list marks taken off, that is not empty and not a
+ * word for nothing such as "none".
+ */
+export function handoffHasForCore(handoff: string): boolean {
+  const lines = handoff.replace(/\r\n?/g, '\n').split('\n');
+  for (let i = 0; i < lines.length; i++) {
+    const head = /^[ \t]*For core:(.*)$/i.exec(lines[i]!);
+    if (!head) continue;
+    const part = [head[1]!];
+    for (let j = i + 1; j < lines.length && !RECORD_PART_RE.test(lines[j]!); j++) part.push(lines[j]!);
+    const text = part.map((line) => line.replace(/^[ \t]*(?:[-*•]|\d+[.)])[ \t]+/u, '').trim()).filter(Boolean).join(' ');
+    if (text !== '' && !NOTHING_PART_RE.test(text)) return true;
+  }
+  return false;
+}
+
+/**
+ * v1IdleReview.fold: whether the record of a pass is left for an idle pass to fold (`folded: false`). A pass that
+ * wrote something always leaves it. A pass that changed nothing (no_change, or a plan whose writes all fell away)
+ * leaves it only when Idle must still weigh what it says: a Gap Review's record that is `incomplete` or carries a
+ * "For core:" part (handoffHasForCore). Every other record of such a pass is written already folded.
+ */
+export function timelineRecordNeedsFold(input: { kind: TimelineFileKind; changed: boolean; incomplete?: boolean; handoff?: string }): boolean {
+  if (input.changed) return true;
+  return input.kind === 'gap' && (input.incomplete === true || handoffHasForCore(input.handoff ?? ''));
 }
 
 export interface TimelineFile {
@@ -123,7 +160,7 @@ export function buildTimelineFile(input: TimelineFileInput): TimelineFile | null
     `tags: [${tags.join(', ')}]`,
     `period_start: ${isoSeconds(start)}`,
     `period_end: ${isoSeconds(end)}`,
-    'folded: false',
+    `folded: ${input.folded ? 'true' : 'false'}`,
     '---',
     '',
     body,

@@ -46,6 +46,11 @@ export interface ReviewQueryHit {
 
 export interface ReviewQueryResult {
   query: string;
+  /**
+   * `timeline`: the search asked for the Host's timeline records (notes/timeline/) and holds only them. Absent: the
+   * search left them out.
+   */
+  type?: 'timeline';
   /** Review search is notes-only: `core/` is never a search hit (the active core is already in context). */
   scope?: 'notes';
   results: ReviewQueryHit[];
@@ -105,11 +110,21 @@ async function readSharedNote(callTool: CallTool, note: SharedNote): Promise<str
   return result.content;
 }
 
-/** Exported for offline parsing tests with a synthetic `callTool`; production reaches it only via openReviewMemory. */
+/** A Host timeline record (timeline-file.ts): a notes/timeline/ page, or a hit OKFy reports as of type timeline. */
+export function isTimelineRecord(id: unknown, type?: unknown): boolean {
+  return (typeof id === 'string' && id.startsWith('notes/timeline/')) || type === 'timeline';
+}
+
+/**
+ * Exported for offline parsing tests with a synthetic `callTool`; production reaches it only via openReviewMemory.
+ * `type: 'timeline'` searches the Host's timeline records alone (OKFy's `type` filter, and every other hit dropped);
+ * without it they are left out (OKFy's `exclude_type`, which an OKFy without it ignores, and dropped here as well), so
+ * dated records never crowd topic pages out of the hits.
+ */
 export async function queryMemory(
   callTool: CallTool,
   text: string,
-  options?: { n?: number; maxTokens?: number },
+  options?: { n?: number; maxTokens?: number; type?: 'timeline' },
 ): Promise<ReviewQueryResult> {
   const trimmed = typeof text === 'string' ? text.trim() : '';
   if (!trimmed || trimmed.length > MAX_QUERY_TEXT_CHARS) {
@@ -125,6 +140,8 @@ export async function queryMemory(
   }
   // Request slightly more than n so out-of-scope concepts (core/, dna/, protocols/) do not crowd out note hits.
   const rawLimit = Math.min(20, n + 5);
+  const timeline = options?.type === 'timeline';
+  if (options?.type !== undefined && !timeline) throw new Error('Review okfy_query type must be "timeline" when given');
   const value = await call(callTool, 'okfy_query', {
     text: trimmed,
     n: rawLimit,
@@ -132,6 +149,7 @@ export async function queryMemory(
     expand: true,
     include_stale: true,
     passages: false,
+    ...(timeline ? { type: 'timeline' } : { exclude_type: ['timeline'] }),
   });
   if (!Array.isArray(value.results)) {
     throw new Error('Review okfy_query returned malformed results');
@@ -160,6 +178,8 @@ export async function queryMemory(
       }
       continue;
     }
+    // Timeline records only when asked for, and then nothing else.
+    if (isTimelineRecord(item.id, item.type) !== timeline) continue;
     const hit: ReviewQueryHit = {
       id: item.id,
       type: typeof item.type === 'string' ? clampString(item.type, 64) : null,
@@ -197,6 +217,9 @@ export async function queryMemory(
         }
         continue;
       }
+      // An omitted ID carries no type: OKFy's own filter chose it, and a timeline page is dropped from a search
+      // that did not ask for one.
+      if (!timeline && isTimelineRecord(id)) continue;
       omittedSet.add(id);
     }
   }
@@ -220,6 +243,7 @@ export async function queryMemory(
       : undefined;
   return {
     query: trimmed,
+    ...(timeline ? { type: 'timeline' as const } : {}),
     scope: 'notes',
     results,
     omitted,
@@ -232,15 +256,20 @@ export async function queryMemory(
 /**
  * The notes-only search scope, enforced again where the Review consumes a
  * query result (whatever client produced it): every core/ hit and omitted ID
- * is removed, so none is shown to the Review or counted as a search hit.
+ * is removed, so none is shown to the Review or counted as a search hit; so
+ * is every timeline record unless the search asked for type "timeline", and
+ * then every other hit.
  */
-export function scopeReviewQueryToNotes(result: ReviewQueryResult): ReviewQueryResult {
+export function scopeReviewQueryToNotes(result: ReviewQueryResult, type?: 'timeline'): ReviewQueryResult {
   const isCore = (id: unknown) => typeof id === 'string' && (id === 'core' || id.startsWith('core/'));
+  // The Host's timeline records only in a search that asked for them, and then nothing else.
+  const timeline = type === 'timeline';
   return {
     ...result,
+    ...(timeline ? { type: 'timeline' as const } : {}),
     scope: 'notes',
-    results: result.results.filter(hit => !isCore(hit?.id)),
-    omitted: (result.omitted ?? []).filter(id => !isCore(id)),
+    results: result.results.filter(hit => !isCore(hit?.id) && isTimelineRecord(hit?.id, hit?.type) === timeline),
+    omitted: (result.omitted ?? []).filter(id => !isCore(id) && (timeline || !isTimelineRecord(id))),
   };
 }
 
@@ -691,7 +720,8 @@ export function okfyTakesMove(tools: unknown): boolean {
 
 export interface ReviewMemory {
   readNote(note: SharedNote): Promise<string>;
-  query?(text: string, options?: { n?: number; maxTokens?: number }): Promise<ReviewQueryResult>;
+  /** `type: 'timeline'`: the Host's timeline records alone; without it they are left out (queryMemory). */
+  query?(text: string, options?: { n?: number; maxTokens?: number; type?: 'timeline' }): Promise<ReviewQueryResult>;
   show?(conceptId: string, options?: { maxChars?: number }): Promise<ReviewShowResult>;
   /** The core/ and notes/ concepts on disk now (listMemory), for a lookup's "tree". Absent: no tree is served. */
   list?(): Promise<ReviewListing>;

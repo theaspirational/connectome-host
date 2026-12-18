@@ -404,9 +404,12 @@ export interface NativeReviewConfig {
    * carries a short Host-built task list (the oldest timeline pages not yet `folded: true`, and, where the listing
    * reports sizes, notes/ pages over maxNoteBytes), and its plan may list in `"folded"` up to
    * MAX_IDLE_REVIEW_FOLDED timeline pages it read in full and carried into topic pages that link to them. Once the
-   * plan's notes writes are confirmed the Host rewrites each with `folded: true` in its frontmatter, at the base
-   * the pass read, before the plan's moves, deletes and core writes. Absent or false: nothing of it is sent or
-   * accepted, and every request is as without it.
+   * plan's other writes (notes, moves, deletes and core) are confirmed the Host rewrites each with `folded: true` in
+   * its frontmatter, at the base the pass read (read again first where a move or delete of the plan rewrote its
+   * links), before the pass's own timeline page. A pass that changes nothing (no_change) writes its own timeline page
+   * already `folded: true`, unless it is a Gap Review whose record is `incomplete` or carries a "For core:" part, which
+   * an idle pass must still weigh. Absent or false: nothing of it is sent or accepted, every timeline page is written
+   * `folded: false`, and every request is as without it.
    */
   v1IdleReview?: IdleReviewConfig;
   /**

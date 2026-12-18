@@ -1,5 +1,7 @@
 import { describe, expect, test } from 'bun:test';
-import { buildTimelineFile, timelineFileKind, timelineStamp } from '../extensions/bundle-memory/timeline-file.js';
+import {
+  buildTimelineFile, handoffHasForCore, timelineFileKind, timelineFoldState, timelineRecordNeedsFold, timelineStamp,
+} from '../extensions/bundle-memory/timeline-file.js';
 
 describe('timeline-file: the page the Host builds for one Review (v1TimelineFiles)', () => {
   const start = new Date('2026-12-16T14:15:02.345Z');
@@ -63,5 +65,33 @@ describe('timeline-file: the page the Host builds for one Review (v1TimelineFile
     expect([...title].length).toBeLessThanOrEqual(120);
     expect(title.endsWith('…')).toBe(true);
     expect([...description].length).toBeLessThanOrEqual(300);
+  });
+
+  test('a page built as already folded says folded: true; nothing else changes', () => {
+    const input = { kind: 'idle' as const, periodStart: start, periodEnd: end, summary: 'Nothing durable.', handoff: 'Decided: nothing.' };
+    const open = buildTimelineFile(input)!;
+    const done = buildTimelineFile({ ...input, folded: true })!;
+    expect(timelineFoldState(open.content)).toBe('unfolded');
+    expect(timelineFoldState(done.content)).toBe('folded');
+    expect(done.content).toBe(open.content.replace('folded: false', 'folded: true'));
+    expect(done.entry).toBe(open.entry);
+  });
+
+  test('a record is left for Idle to fold when its pass wrote something, or when a Gap Review left it incomplete or with a "For core:" part', () => {
+    expect(handoffHasForCore('Decided: x.\nOpen: y.\nLast: z.')).toBe(false);
+    expect(handoffHasForCore('Decided: x.\nFor core: Sam said on 2026-12-16 "always book Pier Seven".')).toBe(true);
+    expect(handoffHasForCore('Decided: x.\nFor core:\n- Sam: "always book Pier Seven"\nLast: z.')).toBe(true);
+    expect(handoffHasForCore('for core: a rule')).toBe(true);
+    for (const empty of ['For core: none', 'For core: None.', 'For core: -', 'For core:\nLast: z.', 'For core: n/a\nOpen: y.', 'For core:\n- none']) {
+      expect([empty, handoffHasForCore(empty)]).toEqual([empty, false]);
+    }
+    // Not at the start of a line: no part.
+    expect(handoffHasForCore('Decided: nothing For core: was said.')).toBe(false);
+    expect(timelineRecordNeedsFold({ kind: 'idle', changed: true })).toBe(true);
+    expect(timelineRecordNeedsFold({ kind: 'idle', changed: false, handoff: 'For core: a rule' })).toBe(false);
+    expect(timelineRecordNeedsFold({ kind: 'full', changed: false })).toBe(false);
+    expect(timelineRecordNeedsFold({ kind: 'gap', changed: false, handoff: 'Decided: x.' })).toBe(false);
+    expect(timelineRecordNeedsFold({ kind: 'gap', changed: false, handoff: 'For core: Sam said "Thursdays".' })).toBe(true);
+    expect(timelineRecordNeedsFold({ kind: 'gap', changed: false, incomplete: true })).toBe(true);
   });
 });

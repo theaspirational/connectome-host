@@ -74,7 +74,7 @@ import { OKFY_WRITE_REFUSAL_DETAILS } from '../../src/web/review-detail-vocabula
 import {
   DEFAULT_REVIEW_PROMPTS, REVIEW_PROMPT_SPECS, REVIEW_WRITE_REFUSAL_CODES, ReviewPrompts,
 } from './review-prompts.js';
-import { buildTimelineFile, foldTimelineText, timelineFileKind, timelineFoldState } from './timeline-file.js';
+import { buildTimelineFile, foldTimelineText, timelineFileKind, timelineFoldState, timelineRecordNeedsFold } from './timeline-file.js';
 import { lateCoreCheckPrompt, lateCoreVerdicts, type LateCoreHistory } from './late-core.js';
 import type { LateSourceReader, LateSourceRefusal } from './late-transcript.js';
 import {
@@ -1033,7 +1033,8 @@ export type ReadBeforeWriteStep =
       action: 'lookup';
       summary: string;
       candidates: string[];
-      queries: Array<{ text: string }>;
+      /** `type: 'timeline'`: a search of the Host's timeline records alone; without it they are left out. */
+      queries: Array<{ text: string; type?: 'timeline' }>;
       shows: string[];
       /** Late pass: refs of omitted parts of the source to read on. Absent: none asked. */
       source?: string[];
@@ -1051,7 +1052,7 @@ export type ReadBeforeWriteStep =
       moves?: ReadBeforeWriteMove[];
       /**
        * Idle pass only, with v1IdleReview.fold: the timeline pages this plan carried into topic pages; the Host marks
-       * each `folded: true` after the plan's notes writes.
+       * each `folded: true` after every other write of the plan, its core writes included.
        */
       folded?: string[];
       handoff?: string;
@@ -1074,7 +1075,7 @@ const RBW_PLAN_KEYS = new Set(['action', 'summary', 'candidates', 'updates', 'ha
 const RBW_FOLD_PLAN_KEYS = new Set([...RBW_PLAN_KEYS, 'folded']);
 /** The pages a plan may fold: the Host's own timeline pages. */
 const foldableTimelineId = (id: string): boolean => id.startsWith('notes/timeline/') && writableMemoryId.test(id);
-const RBW_QUERY_ITEM_KEYS = new Set(['text']);
+const RBW_QUERY_ITEM_KEYS = new Set(['text', 'type']);
 const RBW_UPDATE_ITEM_KEYS = new Set(['path', 'mode', 'baseSha256', 'content', 'rationale']);
 /** A late lookup may also read on what its source shows cut, and a late update names the rows it rests on. */
 const RBW_LATE_LOOKUP_KEYS = new Set([...RBW_LOOKUP_KEYS, 'source']);
@@ -1477,7 +1478,7 @@ export function parseReadBeforeWriteStep(
       refuse(tolerant ? 'conflicting-fields' : 'unsupported-keys',
         'Memory Review Read-Before-Write "lookup" contains unsupported keys');
     }
-    const queries: Array<{ text: string }> = [];
+    const queries: Array<{ text: string; type?: 'timeline' }> = [];
     if (parsed.queries !== undefined) {
       if (!Array.isArray(parsed.queries)) {
         refuse('field-invalid', 'Memory Review Read-Before-Write "queries" must be an array');
@@ -1495,7 +1496,11 @@ export function parseReadBeforeWriteStep(
           refuse('field-invalid', `Memory Review Read-Before-Write query exceeds ${MAX_RBW_QUERY_CHARS} chars`,
             fieldOver(`queries[${index}].text`, text.length, MAX_RBW_QUERY_CHARS));
         }
-        queries.push({ text });
+        // `"type": "timeline"` searches the timeline records alone; any other type is refused.
+        if (entry.type !== undefined && entry.type !== null && entry.type !== 'timeline') {
+          refuse('field-invalid', 'Memory Review Read-Before-Write query "type" may only be "timeline"', `queries[${index}].type:type`);
+        }
+        queries.push({ text, ...(entry.type === 'timeline' ? { type: 'timeline' as const } : {}) });
       }
     }
     const shows: string[] = [];
@@ -2285,6 +2290,30 @@ async function applyConfirmedReviewWrites(params: {
         break;
       }
     }
+    // A fold: the page as this pass read it, unless a move or delete of this plan, confirmed before it, rewrote its
+    // links; then the page as it is now with `folded: true`, at the base read now. The request recorded is the one sent.
+    let content = write.content;
+    let base = write.base;
+    if (write.mode === 'fold' && journal.ops.slice(0, index).some((done) => done.status === 'confirmed' &&
+        (done.mode === 'move' || done.mode === 'delete') && done.bases?.[write.path] !== undefined)) {
+      try {
+        const memory = coordinator.reviewMemory;
+        if (!memory?.show) throw new Error('memory review cannot read');
+        const now = await memory.show(write.path, { maxChars: 32_000 });
+        const folded = now.exists && !now.truncated && typeof now.content === 'string' && now.sha256
+          ? foldTimelineText(now.content) : null;
+        if (folded === null || !now.sha256) throw new Error(`${write.path} no longer reads as a timeline page to fold`);
+        content = folded;
+        base = now.sha256;
+        op.baseSha256 = base;
+        op.requestSha256 = digest(content);
+      } catch (err) {
+        const reason = err instanceof Error ? err.message : String(err);
+        if (confirmedCount === 0) return preflightFailed(reason);
+        stop = { kind: 'stopped', index, reason, operationId: op.operationId };
+        break;
+      }
+    }
     op.status = 'in-flight';
     if (!save(journal)) {
       // Not dispatched: the exact operation record could not be made durable.
@@ -2346,7 +2375,7 @@ async function applyConfirmedReviewWrites(params: {
         continue;
       }
       // The origin sent is the recorded one, read from the plan's own journal.
-      const confirmed = await coordinator.reviewMemory!.write(write.path, write.content, write.base, provenance, op.operationId,
+      const confirmed = await coordinator.reviewMemory!.write(write.path, content, base, provenance, op.operationId,
         options.native ? { branch: options.native.branch.name } : undefined, journal.origin, journal.originStructured === true);
       coreSnapshot = coordinator.loadDiskCore(dnaText);
       if (write.path.startsWith('core/')) expected.set(write.path + '.md', confirmed.sha256);
@@ -2862,11 +2891,25 @@ export function reviewTreeAnswer(request: ReadBeforeWriteTreeRequest, listing: R
 }
 
 /** Host scope lines appended to the native (non-itinerary) protocol. Recipe key: prompts.planScope. */
-/** nativeReview.maxNoteBytes: the first notes/ or core/ update of a plan over the limit, as its index. */
-export function oversizedNoteUpdate(updates: readonly ReadBeforeWriteUpdate[], maxNoteBytes: number | undefined): number {
+/**
+ * nativeReview.maxNoteBytes: the first notes/ or core/ update of a plan over the limit, as its index. An update of a
+ * page that is already over the limit is let through when it makes the page smaller than it is now (`currentBytes`:
+ * the page's size as this pass read it whole, or undefined), so a long page can be cut down in steps; one that keeps
+ * its size or grows it, and every create, keeps the limit.
+ */
+export function oversizedNoteUpdate(
+  updates: readonly ReadBeforeWriteUpdate[],
+  maxNoteBytes: number | undefined,
+  currentBytes?: (path: string) => number | undefined,
+): number {
   if (maxNoteBytes === undefined) return -1;
-  return updates.findIndex(({ path, content }) => (path.startsWith('notes/') || path.startsWith('core/')) &&
-    Buffer.byteLength(content, 'utf8') > maxNoteBytes);
+  return updates.findIndex(({ path, mode, content }) => {
+    if (!(path.startsWith('notes/') || path.startsWith('core/'))) return false;
+    const bytes = Buffer.byteLength(content, 'utf8');
+    if (bytes <= maxNoteBytes) return false;
+    const before = mode === 'update' ? currentBytes?.(path) : undefined;
+    return !(before !== undefined && bytes < before);
+  });
 }
 
 /** nativeReview.maxNoteBytes: the correction for a plan with an oversized notes/ or core/ page (prompts.corrections.why.plan-note-too-large). */
@@ -3632,7 +3675,9 @@ async function runReadBeforeWriteReview(params: {
   // nativeReview.v1TimelineFiles: the Host's own page for this pass's stretch, or null (not asked, or the
   // stretch's times are not readable). Created at a path no Review names: a create with no base.
   const timelineEntries = new WeakMap<ConfirmedReviewWrite, string>();
-  const timelinePage = (decision: { summary: string; handoff?: string }): ConfirmedReviewWrite | null => {
+  // `changed`: false for a pass that writes nothing but this page. With v1IdleReview.fold its page is written already
+  // folded, unless Idle must still weigh it (timelineRecordNeedsFold); without fold every page is `folded: false`.
+  const timelinePage = (decision: { summary: string; handoff?: string; incomplete?: true }, changed = true): ConfirmedReviewWrite | null => {
     if (!options.timelineFile) return null;
     const through = options.writeOrigin?.throughSequence ?? maxSafeSequence;
     const from = options.writeOrigin?.fromSequence ?? reviewableMessages[0]?.sequence;
@@ -3649,12 +3694,18 @@ async function runReadBeforeWriteReview(params: {
       console.warn('[bundle-memory] v1 timeline page not written: the stretch has no readable stored time');
       return null;
     }
+    const kind = timelineFileKind(options.writeOrigin?.trigger ?? 'unknown');
+    const foldedAtOnce = coordinator.config.nativeReview.v1IdleReview?.fold === true && !timelineRecordNeedsFold({
+      kind, changed, ...(decision.incomplete ? { incomplete: true } : {}),
+      ...(decision.handoff !== undefined ? { handoff: decision.handoff } : {}),
+    });
     const page = buildTimelineFile({
-      kind: timelineFileKind(options.writeOrigin?.trigger ?? 'unknown'),
+      kind,
       periodStart: start,
       periodEnd: end,
       summary: decision.summary,
       ...(decision.handoff !== undefined ? { handoff: decision.handoff } : {}),
+      ...(foldedAtOnce ? { folded: true as const } : {}),
     });
     if (!page) return null;
     const write: ConfirmedReviewWrite = { path: page.path, mode: 'create', content: page.content, base: 'absent' };
@@ -3736,16 +3787,15 @@ async function runReadBeforeWriteReview(params: {
     removal: ReadBeforeWriteDelete,
     base: string,
     updates: readonly ReadBeforeWriteUpdate[],
-    folded: readonly string[] = [],
   ): Promise<{ bases: Record<string, string> } | MemoryReviewFailure> => {
     const memory = coordinator.reviewMemory;
     if (!memory?.deleteBases || !memory.remove) {
       return { ok: false, nativeFailureCode: 'plan-write-preflight-failed', reason: 'memory review cannot delete' };
     }
     try {
-      // Notes the plan writes (and the timeline pages it folds) come before its deletes: their links are read again
-      // just before the delete.
-      const writtenFirst = new Set([...updates.filter((u) => u.path.startsWith('notes/')).map((u) => u.path), ...folded]);
+      // Notes the plan writes come before its deletes: their links are read again just before the delete. (The
+      // timeline pages it folds come after them, and after the core writes.)
+      const writtenFirst = new Set(updates.filter((u) => u.path.startsWith('notes/')).map((u) => u.path));
       return { bases: await memory.deleteBases(removal.path, base, removal.replacedBy, writtenFirst) };
     } catch (err) {
       const reason = err instanceof Error ? err.message : String(err);
@@ -3803,16 +3853,15 @@ async function runReadBeforeWriteReview(params: {
     move: ReadBeforeWriteMove,
     base: string,
     updates: readonly ReadBeforeWriteUpdate[],
-    folded: readonly string[] = [],
   ): Promise<{ bases: Record<string, string> } | MemoryReviewFailure> => {
     const memory = coordinator.reviewMemory;
     if (!memory?.moveBases || !memory.move) {
       return { ok: false, nativeFailureCode: 'plan-write-preflight-failed', reason: 'memory review cannot move' };
     }
     try {
-      // Notes the plan writes (and the timeline pages it folds) come before its moves: their links are read again
-      // just before the move.
-      const writtenFirst = new Set([...updates.filter((u) => u.path.startsWith('notes/')).map((u) => u.path), ...folded]);
+      // Notes the plan writes come before its moves: their links are read again just before the move. (The
+      // timeline pages it folds come after them, and after the core writes.)
+      const writtenFirst = new Set(updates.filter((u) => u.path.startsWith('notes/')).map((u) => u.path));
       return { bases: await memory.moveBases(move.path, base, move.destination, writtenFirst) };
     } catch (err) {
       const reason = err instanceof Error ? err.message : String(err);
@@ -3875,9 +3924,11 @@ async function runReadBeforeWriteReview(params: {
       writes.push({ path: update.path, mode: update.mode, content: update.content, base: resolved.base });
     }
     if (deletes.length > 0 || moves.length > 0 || folded.length > 0) {
-      // The folds go right after the plan's notes writes: a timeline page is marked folded only once the topic
-      // pages that carry it are confirmed. Each is written at the base this pass read, so they go before any move
-      // or delete, whose bases are read again just before their dispatch (a fold may change a page they link).
+      // The folds go last, after every other write of the plan, its core writes included: a timeline page is marked
+      // folded only once everything the plan carried out of it (into topic pages, or a "For core:" part into core)
+      // is confirmed, so a pass that stops before that leaves the page unfolded for a later pass. Each is written
+      // at the base this pass read, unless a move or delete of this plan rewrote its links first: then it is read
+      // again just before its dispatch (applyConfirmedReviewWrites).
       const folds: ConfirmedReviewWrite[] = [];
       for (const id of folded) {
         const resolved = resolveFold(id, updates);
@@ -3891,7 +3942,7 @@ async function runReadBeforeWriteReview(params: {
       for (const move of moves) {
         const resolved = resolveMove(move);
         if ('ok' in resolved) return resolved;
-        const bases = await moveBasesOf(move, resolved.base, updates, folded);
+        const bases = await moveBasesOf(move, resolved.base, updates);
         if ('ok' in bases) return bases;
         relocations.push({
           path: move.path, mode: 'move', content: '', base: resolved.base, bases: bases.bases, destination: move.destination,
@@ -3901,18 +3952,18 @@ async function runReadBeforeWriteReview(params: {
       for (const removal of deletes) {
         const resolved = resolveDelete(removal, updates);
         if ('ok' in resolved) return resolved;
-        const bases = await deleteBasesOf(removal, resolved.base, updates, folded);
+        const bases = await deleteBasesOf(removal, resolved.base, updates);
         if ('ok' in bases) return bases;
         removals.push({
           path: removal.path, mode: 'delete', content: '', base: resolved.base, bases: bases.bases,
           ...(removal.replacedBy !== undefined ? { replacedBy: removal.replacedBy } : {}),
         });
       }
-      // A plan that folds, moves or deletes: its notes writes in their order, then its folds, then its moves, then
-      // its deletes, then its core writes.
+      // A plan that folds, moves or deletes: its notes writes in their order, then its moves, then its deletes, then
+      // its core writes, then its folds (and the pass's own timeline page after them all).
       const notesFirst = writes.filter((w) => !w.path.startsWith('core/'));
-      const coreLast = writes.filter((w) => w.path.startsWith('core/'));
-      writes.splice(0, writes.length, ...notesFirst, ...folds, ...relocations, ...removals, ...coreLast);
+      const coreWrites = writes.filter((w) => w.path.startsWith('core/'));
+      writes.splice(0, writes.length, ...notesFirst, ...relocations, ...removals, ...coreWrites, ...folds);
     }
     if (page) writes.push(page);
 
@@ -4390,10 +4441,12 @@ async function runReadBeforeWriteReview(params: {
         let result: ReviewQueryResult;
         try {
           // Search is notes-only; a core/ concept is reached by exact-ID show.
+          // Timeline records only in a search that asks for them (queryMemory, scopeReviewQueryToNotes).
           result = scopeReviewQueryToNotes(await reviewMemory.query(q.text, {
             n: rbw.maxQueryHits,
             maxTokens: rbw.maxQueryTokens,
-          }));
+            ...(q.type ? { type: q.type } : {}),
+          }), q.type);
         } catch (err) {
           return {
             ok: false,
@@ -4410,6 +4463,8 @@ async function runReadBeforeWriteReview(params: {
             result.incompleteReason ?? `query "${result.query}" returned malformed or non-canonical hits`;
         }
         for (const hit of result.results) {
+          // A timeline record is no topic page a create could repeat: a search of the timeline leaves no hit to open.
+          if (q.type === 'timeline' && typeof hit.id === 'string' && noteId.test(hit.id)) continue;
           if (typeof hit.id === 'string' && noteId.test(hit.id)) {
             seenQueryHitIds.add(hit.id);
           } else if (!incompleteQueryReason) {
@@ -4623,7 +4678,7 @@ async function runReadBeforeWriteReview(params: {
       if (step.action === 'no_change') {
         // nativeReview.v1TimelineFiles: a no_change still writes its stretch's page, as a plan of that one
         // write; nothing is credited unless it is confirmed.
-        const page = timelinePage(step);
+        const page = timelinePage(step, false);
         if (page) {
           const written = await executePlan([], {}, page);
           if (!written.ok) return written;
@@ -4672,7 +4727,12 @@ async function runReadBeforeWriteReview(params: {
         }
         return { ok: false, nativeFailureCode: 'plan-scope-refused', nativeFailureDetail: scopeRefusal.detail, reason: scopeRefusal.reason };
       }
-      if (oversizedNoteUpdate(step.updates, maxNoteBytes) >= 0) {
+      // A page already over the limit may shrink: its size is the one this pass read whole with "shows".
+      const shownBytes = (path: string): number | undefined => {
+        const shown = shownById.get(path);
+        return shown?.exists && !shown.truncated && typeof shown.content === 'string' ? Buffer.byteLength(shown.content, 'utf8') : undefined;
+      };
+      if (oversizedNoteUpdate(step.updates, maxNoteBytes, shownBytes) >= 0) {
         if (correctable(round)) {
           correct(round, 'plan-note-too-large', responseText, nativeNoteTooLargeText(rbw.maxRounds - round, maxNoteBytes!, p));
           continue rounds;
@@ -4681,7 +4741,7 @@ async function runReadBeforeWriteReview(params: {
           ok: false,
           nativeFailureCode: 'plan-scope-refused',
           nativeFailureDetail: 'note-too-large',
-          reason: `Native Review refused plan: a notes/ or core/ update is over ${maxNoteBytes} bytes`,
+          reason: `Native Review refused plan: a notes/ or core/ update is over ${maxNoteBytes} bytes and does not shrink its page`,
         };
       }
       // Page facts: a verified_at or expires the plan sets is an ISO date (frontmatter-dates.ts).
@@ -4759,7 +4819,7 @@ async function runReadBeforeWriteReview(params: {
             }
             break;
           }
-          const bases = await deleteBasesOf(removal, resolved.base, step.updates, step.folded ?? []);
+          const bases = await deleteBasesOf(removal, resolved.base, step.updates);
           if ('ok' in bases && bases.nativeFailureDetail === 'delete-linked') {
             correct(round, 'plan-delete-linked', responseText);
             continue rounds;
@@ -4780,7 +4840,7 @@ async function runReadBeforeWriteReview(params: {
             }
             break;
           }
-          const bases = await moveBasesOf(move, resolved.base, step.updates, step.folded ?? []);
+          const bases = await moveBasesOf(move, resolved.base, step.updates);
           if ('ok' in bases && bases.nativeFailureDetail === 'move-linked') {
             correct(round, 'plan-move-linked', responseText);
             continue rounds;
@@ -4807,7 +4867,7 @@ async function runReadBeforeWriteReview(params: {
             'Read-before-write required: candidate durable facts were identified without searching existing notes via okfy_query',
         };
       }
-      const page = timelinePage(step);
+      const page = timelinePage(step, false);
       if (page) {
         // nativeReview.v1TimelineFiles: the page is this pass's one write (its gate runs before it).
         const written = await executePlan([], {}, page);
@@ -4949,7 +5009,7 @@ async function runReadBeforeWriteReview(params: {
         const summary = questions.length ? 'Core changes awaiting clarification.' : 'Superseded core changes skipped.';
         const handoff = (step.incomplete && step.handoff ? step.handoff : questions.join(' ') || summary).slice(0, MAX_RBW_HANDOFF_CHARS);
         const decision = { summary, handoff, ...(questions.length ? { incomplete: true as const } : {}) };
-        const page = kept.length ? null : timelinePage(decision);
+        const page = kept.length ? null : timelinePage(decision, false);
         if (page) {
           const written = await executePlan([], {}, page);
           return written.ok ? { ...written, ...decision } : written;

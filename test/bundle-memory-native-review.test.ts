@@ -78,7 +78,7 @@ import { reviewWriteOrigin } from '../extensions/bundle-memory/review-runner.js'
 import { LATE_PRIVACY_LINE, readBeforeWriteProtocolLines } from '../extensions/bundle-memory/review-runner.js';
 import { buildAtomicUnits, checkCutAt } from '../extensions/bundle-memory/cut-planner.js';
 import type { V1TimelineCredited, V1TimelineEntry } from '../extensions/bundle-memory/types.js';
-import { timelineFileKind } from '../extensions/bundle-memory/timeline-file.js';
+import { timelineFileKind, timelineFoldState } from '../extensions/bundle-memory/timeline-file.js';
 import {
   V1_TIMELINE_PAGE_MAX_CHARS, V1_TIMELINE_PAGE_MAX_ENTRIES, V1_TIMELINE_TOOL, readV1Timeline, type V1TimelineReadSource,
 } from '../extensions/bundle-memory/timeline-read.js';
@@ -1309,6 +1309,46 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
     expect(last).toContain('over 600 bytes');
     expect(h.review.calls.filter((c) => c.op === 'write').map((c) => c.arg)).toEqual(['notes/venue']);
   }, 30_000);
+
+  test('maxNoteBytes: an update that shrinks a page already over the limit is written; one that keeps its size or grows it is corrected', async () => {
+    const page = (bytes: number) => 'The venue is Pier Seven. ' + 'x'.repeat(bytes - 25);
+    const run = async (...sizes: number[]) => {
+      const h = await harness({ nativeReview: { startHeadroomTokens: 500_000, maxNoteBytes: 600 } });
+      await h.say('The venue is Pier Seven.');
+      showDiskCore(h);
+      writeToDisk(h);
+      const outcomes: string[] = [];
+      h.coordinator.recordNativeReviewPass = (code) => { outcomes.push(code); };
+      h.review.memory.query = async (q) => ({ query: q, omitted: [], results: [] });
+      h.review.seed('notes/venue', page(1200));
+      h.scripted.completeReplies.push(
+        json({ action: 'lookup', candidates: ['pier seven'], queries: [{ text: 'venue' }], shows: ['notes/venue'] }),
+        ...sizes.map((bytes) => json({ action: 'plan', summary: 'venue', candidates: ['pier seven'],
+          updates: [{ path: 'notes/venue', mode: 'update', baseSha256: digest(page(1200)), content: page(bytes) }] })),
+      );
+      await h.fw.maintenanceTick();
+      return { h, outcomes, written: h.review.calls.filter((c) => c.op === 'write').map((c) => c.arg) };
+    };
+    expect(Buffer.byteLength(page(1200))).toBe(1200);
+    // 1200 bytes down to 900: still over 600, but smaller, so written at once.
+    const shrunk = await run(900);
+    expect(shrunk.outcomes).toEqual(['credited']);
+    expect(reviewRequests(shrunk.h)).toHaveLength(2);
+    expect(shrunk.written).toEqual(['notes/venue']);
+    expect(JSON.stringify(reviewRequests(shrunk.h)[0]!.messages))
+      .toContain('except an update that makes a page already over that size smaller than it is now');
+    // The same size: corrected once, with the rule that the page must shrink; then the smaller page is written.
+    const kept = await run(1200, 900);
+    expect(kept.outcomes).toEqual(['credited']);
+    const correction = JSON.stringify(reviewRequests(kept.h)[2]!.messages);
+    expect(correction).toContain('Your last reply could not be used: an update to a notes/ or core/ page is over 600 bytes');
+    expect(correction).toContain('A page already over that size must shrink: an update to it is accepted only when the page comes out smaller than it is now');
+    expect(kept.written).toEqual(['notes/venue']);
+    // Grown twice: the pass is refused with no write.
+    const grown = await run(1300, 1300);
+    expect(grown.outcomes).toEqual(['plan-scope-refused']);
+    expect(grown.written).toEqual([]);
+  }, 60_000);
 
   test('page facts: a plan whose "expires" is not a date gets one correction, then the dated page is written as sent', async () => {
     const h = await harness({ nativeReview: { startHeadroomTokens: 500_000 } });
@@ -4148,6 +4188,21 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
     expect(readReviewWriteJournal(good, state, sequence).ok).toBe(true);
 
     const edit = (fn: (j: typeof good) => void) => { const j = structuredClone(good); fn(j); return j; };
+    // The largest plan any pass may write is a journal the Host reads back: an idle plan of
+    // MAX_IDLE_REVIEW_PLAN_UPDATES entries (its moves and deletes count among them), its 20 folds and its own
+    // timeline page.
+    const opId = (n: number) => `00000000-0000-4000-8000-${String(n).padStart(12, '0')}`;
+    const maximal = edit((j) => {
+      const extra = (n: number, fields: Record<string, unknown>) => ({ ...j.ops[2]!, operationId: opId(n), ...fields });
+      j.ops = [
+        j.ops[0]!, j.ops[1]!,
+        ...Array.from({ length: MAX_IDLE_REVIEW_PLAN_UPDATES - 2 }, (_, n) => extra(n, { conceptId: `notes/extra-${n}` })),
+        ...Array.from({ length: 20 }, (_, n) => extra(100 + n, { conceptId: `notes/timeline/2026-11/folded-${n}`, mode: 'fold', baseSha256: 'c'.repeat(64) })),
+        extra(200, { conceptId: 'notes/timeline/2026-12/own-page' }),
+      ];
+    });
+    expect(maximal.ops).toHaveLength(MAX_REVIEW_WRITE_JOURNAL_OPS);
+    expect(readReviewWriteJournal(maximal, state, sequence).ok).toBe(true);
     const without = (key: string) => edit((j) => { delete j[key]; });
     const mutations: Array<[string, unknown]> = [
       ['not an object', 'journal'],
@@ -9765,6 +9820,133 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
         expect(readFileSync(join(h.dir, 'bundle', TL + '.md'), 'utf8')).toBe(TL_TEXT.replace('folded: false', 'folded: true'));
       }, 60_000);
 
+      test('a no_change pass writes its own record already folded; a plan\'s own record is left for a later idle pass', async () => {
+        const { h, clock, outcomes } = await foldScene();
+        // Every write in order (two stretches stored within one second share a page name in this stand).
+        const writes: Array<[string, string]> = [];
+        const write = h.review.memory.write.bind(h.review.memory);
+        h.review.memory.write = (id, content, ...rest) => { writes.push([id, content]); return write(id, content, ...rest); };
+        const own = () => writes.filter(([id]) => id.startsWith('notes/timeline/') && id !== TL).map(([, content]) => content);
+        // A no_change, even one whose record has a "For core:" line: an idle pass leaves nothing for Idle to weigh.
+        await pass(h, clock, json({ action: 'no_change', summary: 'Nothing durable.', candidates: [],
+          handoff: 'Decided: nothing.\nFor core: Ada said "always book Pier Seven".' }));
+        expect(outcomes).toEqual(['credited']);
+        expect(own()).toHaveLength(1);
+        expect(timelineFoldState(own()[0]!)).toBe('folded');
+        expect(own()[0]).not.toContain('folded: false');
+        // A plan: its own record stays unfolded.
+        await realWake(h, 'TWO: ' + prose(31_000));
+        await pass(h, clock, lookup, foldPlan(h));
+        expect(outcomes).toEqual(['credited', 'credited']);
+        expect(own()).toHaveLength(2);
+        expect(timelineFoldState(own()[1]!)).toBe('unfolded');
+      }, 90_000);
+
+      test('a plan that also writes core folds last, after the core write: a pass that stops at the core write leaves the record unfolded', async () => {
+        const CORE = 'core/standing';
+        /** A scene whose writes land on disk; `lose` names the write whose acknowledgement is lost. */
+        const scene = async (lose?: string) => {
+          const s = await foldScene();
+          const coreText = readFileSync(join(s.h.dir, 'bundle', CORE + '.md'), 'utf8');
+          s.h.review.seed(CORE, coreText);
+          for (const [id, text] of [[TL, TL_TEXT], [TOPIC, TOPIC_TEXT]] as const) {
+            mkdirSync(join(s.h.dir, 'bundle', dirname(id)), { recursive: true });
+            writeFileSync(join(s.h.dir, 'bundle', id + '.md'), text);
+          }
+          gitBundle(s.h);
+          s.h.review.memory.write = async (id, content, base, _evidence, operationId) => {
+            s.h.review.calls.push({ op: 'write', arg: id });
+            const commit = landOnDisk(s.h, id, content, base, operationId);
+            if (id === lose) throw new OkfyWriteAmbiguousError(operationId!, 'synthetic lost acknowledgement');
+            return { commit, sha256: digest(content) };
+          };
+          const plan = json({
+            action: 'plan', summary: 'Folded the meeting day', candidates: ['meetings'],
+            updates: [
+              { path: TOPIC, mode: 'update', baseSha256: digest(TOPIC_TEXT), content: carried() },
+              { path: CORE, mode: 'update', baseSha256: digest(coreText), content: coreText + 'Standing rule: the team meets on Thursdays.\n' },
+            ],
+            folded: [TL],
+          });
+          await pass(s.h, s.clock, json({ action: 'lookup', candidates: ['meetings'], queries: [{ text: 'meetings' }], shows: [TL, TOPIC, CORE] }), plan);
+          return s;
+        };
+        const tlOnDisk = (h: H) => readFileSync(join(h.dir, 'bundle', TL + '.md'), 'utf8');
+
+        // Every write acknowledged: the topic page, the core page, then the fold, then the pass's own page.
+        const whole = await scene();
+        expect(whole.outcomes).toEqual(['credited']);
+        const writes = whole.h.review.calls.filter((c) => c.op === 'write').map((c) => c.arg);
+        expect(writes.slice(0, 3)).toEqual([TOPIC, CORE, TL]);
+        expect(writes[3]).toMatch(/^notes\/timeline\/\d{4}-\d{2}\/\d{8}t\d{6}z--\d{8}t\d{6}z-idle$/);
+        expect(tlOnDisk(whole.h)).toBe(TL_TEXT.replace('folded: false', 'folded: true'));
+
+        // The core write's acknowledgement lost: the pass stops there, the fold was never sent, the record stays unfolded.
+        const stopped = await scene(CORE);
+        expect(stopped.outcomes).not.toContain('credited');
+        expect(stopped.h.review.calls.filter((c) => c.op === 'write').map((c) => c.arg)).toEqual([TOPIC, CORE]);
+        expect(stopped.h.strategy.getReviewWriteHold()!.ops.map((op) => [op.conceptId, op.mode, op.status])).toEqual([
+          [TOPIC, 'update', 'confirmed'], [CORE, 'update', 'uncertain'], [TL, 'fold', 'planned'],
+          [expect.stringMatching(/^notes\/timeline\//), 'create', 'planned']]);
+        expect(tlOnDisk(stopped.h)).toBe(TL_TEXT);
+        const result = await stopped.h.strategy.reconcileReviewWriteHold(bindingOf(stopped.h));
+        expect(result.resolved).toBe(true);
+        expect(result.ops.map((op) => [op.conceptId, op.outcome])).toEqual([
+          [TOPIC, 'landed'], [CORE, 'landed'], [TL, 'not-landed'], [expect.stringMatching(/^notes\/timeline\//), 'not-landed']]);
+        expect(timelineFoldState(tlOnDisk(stopped.h))).toBe('unfolded');
+      }, 90_000);
+
+      test('a fold after a move that rewrote the record\'s links reads the record again and folds it as it is now', async () => {
+        const OLD = 'notes/venue';
+        const NEW = 'notes/places/venue';
+        const linked = TL_TEXT.replace(BODY, `${BODY}Venue: [Pier Seven](/${OLD}.md)\n`);
+        const { h, clock, outcomes } = await foldScene();
+        h.review.seed(TL, linked);
+        h.review.seed(OLD, 'Pier Seven, the fictional venue.\n');
+        const memory = h.review.memory;
+        memory.takesMove = async () => true;
+        memory.moveBases = async (id, base, destination) => ({ [id]: base, [destination]: 'absent', [TL]: digest(h.review.noteBody(TL)) });
+        const moved: string[] = [];
+        memory.move = async (id, _bases, _operationId, destination) => {
+          moved.push(id);
+          h.review.calls.push({ op: 'move', arg: id });
+          // The store rewrites the link in the record, as OKFy rewrites every link to a moved page.
+          h.review.seed(TL, h.review.noteBody(TL).split(`/${id}.md`).join(`/${destination}.md`));
+          return { commit: 'f'.repeat(40), sha256: digest(h.review.noteBody(id)) };
+        };
+        const shown = memory.show!.bind(memory);
+        memory.show = async (id, options) => (id === NEW ? { id, exists: false, truncated: false } : shown(id, options));
+        const journals: Array<{ id: string; journal: unknown; state: unknown; sequence: number }> = [];
+        const write = memory.write.bind(memory);
+        memory.write = (id, content, ...rest) => {
+          const state = h.strategy.getState();
+          journals.push({ id, journal: structuredClone(state.reviewWriteJournal ?? null), state, sequence: h.cm.getAllMessages().at(-1)!.sequence });
+          return write(id, content, ...rest);
+        };
+        const plan = json({
+          action: 'plan', summary: 'Folded the meeting day and named the venue page', candidates: ['meetings'],
+          updates: [
+            { path: TOPIC, mode: 'update', baseSha256: digest(h.review.noteBody(TOPIC)), content: carried() },
+            { path: OLD, mode: 'move', destination: NEW, baseSha256: digest(h.review.noteBody(OLD)) },
+          ],
+          folded: [TL],
+        });
+        await pass(h, clock, json({ action: 'lookup', candidates: ['meetings'], queries: [{ text: 'meetings' }], shows: [TL, TOPIC, OLD, NEW] }), plan);
+        expect(outcomes).toEqual(['credited']);
+        expect(h.review.calls.filter((c) => c.op === 'write' || c.op === 'move').map((c) => c.arg).slice(0, 3)).toEqual([TOPIC, OLD, TL]);
+        const rewritten = linked.replace(`/${OLD}.md`, `/${NEW}.md`);
+        const folded = rewritten.replace('folded: false', 'folded: true');
+        expect(h.review.noteBody(TL)).toBe(folded);
+        // The fold was journaled at the base read again, with the request it sent.
+        const before = journals.find((j) => j.id === TL)!;
+        const ops = (before.journal as { ops: Array<Record<string, unknown>> }).ops;
+        expect(ops.map((op) => [op.conceptId, op.mode, op.status])).toEqual([
+          [TOPIC, 'update', 'confirmed'], [OLD, 'move', 'confirmed'], [TL, 'fold', 'in-flight'],
+          [expect.stringMatching(/^notes\/timeline\//), 'create', 'planned']]);
+        expect(ops[2]).toMatchObject({ baseSha256: digest(rewritten), requestSha256: digest(folded) });
+        expect(readReviewWriteJournal(before.journal, before.state as never, before.sequence).ok).toBe(true);
+      }, 90_000);
+
       test('the task list: the oldest unfolded timeline pages from the listing and the files on disk; an empty or failing listing gives none and the pass goes on', async () => {
         const page = (day: number) => `notes/timeline/2026-10/202610${String(day).padStart(2, '0')}t090000z--202610${String(day).padStart(2, '0')}t100000z-idle`;
         const listed = [page(3), page(1), page(2), TL, TOPIC];
@@ -10845,11 +11027,39 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
       expect(h.review.noteBody(MEET)).toBe(CORRECTED);
       const timeline = h.strategy.getV1Timeline();
       expect(timeline.map((e) => e.kind)).toEqual(['credited', 'gap', 'credited']);
-      expect(timeline[2]).toMatchObject({ handoff: shape.handoff ?? CORRECTION_HANDOFF, writes: [{ path: MEET, mode: 'update' }] });
+      // With v1TimelineFiles the pass's own page follows its write.
+      expect(timeline[2]).toMatchObject({ handoff: shape.handoff ?? CORRECTION_HANDOFF,
+        writes: extra.v1TimelineFiles ? [{ path: MEET, mode: 'update' }, { mode: 'create' }] : [{ path: MEET, mode: 'update' }] });
       expect(lateRequests(h)).toEqual([]);
       lateStart.v1LateNotBefore = 0;
       return { h, clock, reopen, gap, timeline };
     }
+
+    test('v1IdleReview.fold: a Gap Review that changes nothing writes its record already folded, unless it carries a "For core:" part or is incomplete', async () => {
+      const FILES = { ...LATE, v1TimelineFiles: true, v1IdleReview: { fold: true } };
+      const HANDOFF = 'Decided: Ada named Tuesdays for the weekly meeting.\nOpen: nothing.\nLast: the meeting day.';
+      const FOR_CORE = '\nFor core: Ada said on that day "the weekly meeting is on Tuesdays from now on".';
+      for (const [label, more, state] of [
+        ['plain', { handoff: HANDOFF + '\nFor core: none.' }, 'folded'],
+        ['for core', { handoff: HANDOFF + FOR_CORE }, 'unfolded'],
+        ['incomplete', { handoff: HANDOFF, incomplete: true }, 'unfolded'],
+      ] as const) {
+        const { h, clock, gap } = await gapScene(FILES);
+        const writes: Array<[string, string]> = [];
+        const write = h.review.memory.write.bind(h.review.memory);
+        h.review.memory.write = (id, content, ...rest) => { writes.push([id, content]); return write(id, content, ...rest); };
+        h.scripted.lateReplies.push(
+          json({ action: 'lookup', candidates: [], queries: [{ text: 'weekly meeting' }], shows: [MEET] }),
+          json({ action: 'no_change', summary: 'Nothing new for the notes.', candidates: [], ...more }),
+        );
+        await idleTick(h, clock);
+        expect([label, lateStatus(h).last]).toMatchObject([label, { gap: gap.ordinal, outcome: 'recorded' }]);
+        const pages = writes.filter(([id]) => id.endsWith('-gap'));
+        expect([label, pages.length]).toEqual([label, 1]);
+        expect([label, timelineFoldState(pages[0]![1])]).toEqual([label, state]);
+        await h.fw.stop();
+      }
+    }, 240_000);
 
     describe('verified late core', () => {
       const flags = { ...LATE, v1GapCoreReview: true };
