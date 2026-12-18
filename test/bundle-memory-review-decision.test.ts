@@ -549,3 +549,32 @@ describe('create past returned search hits: fixed detail, terminal conditions fi
       .toEqual({ outcome: 'failed', category: 'plan-refused', code: 'plan-hits-uninspected', detail: 'unopened' });
   });
 });
+
+// okfy_query page facts: a newer OKFy reports each hit's size and verified_at /
+// expires; the Review hit carries them, and an older OKFy's hit is unchanged.
+describe('Review search: page size and verification on a hit', () => {
+  const reply = (hit: Record<string, unknown>): CallTool => async () => JSON.stringify({ results: [hit], omitted: [] });
+  const base = { id: 'notes/garden', type: 'note', title: 'Garden', description: 'Beds', score: 3 };
+
+  test('reported facts reach the hit', async () => {
+    const r = await queryMemory(reply({
+      ...base, bytes: 3120, verified_at: '2026-12-16T00:00:00Z', expires: 'when the beds are dug',
+    }), 'garden', { n: 1 });
+    expect(r.results[0]).toEqual({ ...base, bytes: 3120, verifiedAt: '2026-12-16T00:00:00Z', expires: 'when the beds are dug' });
+  });
+
+  test('an older OKFy (no facts) gives the same hit as before', async () => {
+    const r = await queryMemory(reply(base), 'garden', { n: 1 });
+    expect(r.results[0]).toEqual(base);
+  });
+
+  test('malformed facts are left out', async () => {
+    const r = await queryMemory(reply({
+      ...base, bytes: -1, verified_at: '  ', expires: 42,
+    }), 'garden', { n: 1 });
+    expect(r.results[0]).toEqual(base);
+    const long = await queryMemory(reply({ ...base, bytes: 1.5, expires: 'x'.repeat(500) }), 'garden', { n: 1 });
+    expect(long.results[0]!.bytes).toBeUndefined();
+    expect(long.results[0]!.expires).toBe(`${"x".repeat(64)}…`);
+  });
+});
