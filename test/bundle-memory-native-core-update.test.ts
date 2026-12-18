@@ -270,6 +270,8 @@ describe('native Memory Review core update (pinned OKFy, product recipe path)', 
     const strategy = buildFrameworkStrategy(recipe, MODEL, timeZone, registry, AGENT) as BundleMemoryStrategy;
     const bundleMod = registry.modules[0]!.factory({
       timeZone, storePath: storeDir, model: MODEL, config: registry.modules[0]!.config,
+      agentName: AGENT,
+      strategyFactory: () => buildFrameworkStrategy(recipe, MODEL, timeZone, registry, AGENT),
     }) as BundleMemoryModule;
     const membrane = new Membrane(new LoggingProviderAdapter(adapter, join(storeDir + '-calls.jsonl')), {
       ...extensionRequestHooks(registry),

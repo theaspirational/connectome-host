@@ -306,6 +306,8 @@ describe('Bundle Memory Quickstart — Provisioning & Preflight', () => {
           storePath: reviewStoreDir,
           model,
           config: registry.modules[0]!.config,
+          agentName: 'PilotAgent',
+          strategyFactory: () => buildFrameworkStrategy(recipe, model, timeZone, registry, 'PilotAgent'),
         }) as BundleMemoryModule;
         const adapter = new MockAdapter({
           echoMode: false,

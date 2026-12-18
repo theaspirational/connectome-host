@@ -18,9 +18,12 @@ import type {
 import { WorkspaceReadError } from '@animalabs/agent-framework';
 import { unknownToolResult } from './unknown-tool.js';
 import { workspaceReadFields } from '../workspace-read-result.js';
-import { storedInjectionMarkOf } from '@animalabs/agent-framework';
+import { VIEWER_SHOWS_MOUNTS, namesOutsideMounts } from '../workspace-mounts.js';
+import { audienceOf, storedInjectionMarkOf } from '@animalabs/agent-framework';
+import { continuesBody } from '@animalabs/context-manager';
 import { storedInjectionLabel } from '../stored-injection.js';
 import { speakerOf } from '../speaker.js';
+import { retractionMarksRows } from '../state/turn-trace.js';
 import type { ServerWebSocket } from 'bun';
 import { existsSync } from 'node:fs';
 import { readFile, stat } from 'node:fs/promises';
@@ -29,11 +32,21 @@ import { fileURLToPath } from 'node:url';
 import { createHash, timingSafeEqual } from 'node:crypto';
 import type { Recipe } from '../recipe.js';
 import type { SessionManager } from '../session-manager.js';
-import type { BranchState } from '../commands.js';
+import type { BranchState, CommandResult } from '../commands.js';
 import type { CallLedger } from '../call-ledger.js';
 import type { QuotaMeter } from '../quota-meter.js';
 import type { CredentialMonitor } from '../credential-state.js';
-import { handleCommand } from '../commands.js';
+import { handleCommand, releaseProviderWaitFor } from '../commands.js';
+import {
+  PANEL_OPS_THAT_CHANGE_THE_SESSION,
+  refusedForAnotherSession,
+  refusedWhileSwitchQuiesced,
+  refusedWhileSwitching,
+  switchLeftForStop,
+  trackOperatorWork,
+} from '../session-switch.js';
+import { parseCommand } from '../command-name.js';
+import { AgentPhases } from '../state/agent-phases.js';
 import { AgentTreeReducer, type AgentTreeSnapshot } from '../state/agent-tree-reducer.js';
 import { FleetTreeAggregator } from '../state/fleet-tree-aggregator.js';
 import { TurnInterrupts, interruptAgents, interruptSubagents } from '../state/turn-interrupt.js';
@@ -41,8 +54,10 @@ import type { FleetModule } from './fleet-module.js';
 import type { WireEvent } from './fleet-types.js';
 import {
   WEB_PROTOCOL_VERSION,
+  isChildScope,
   isClientMessage,
   type WebUiServerMessage,
+  type WebUiClientMessage,
   type WelcomeMessage,
   type WelcomeMessageEntry,
   type RequestHistoryMessage,
@@ -70,6 +85,8 @@ import {
   type HostResumeMessage,
   type RequestOperatorLogMessage,
   type OperatorLogEntryWire,
+  type UndoneMarksMessage,
+  HISTORY_PAGE_MAX,
 } from '../web/protocol.js';
 import {
   readMcplServersFile,
@@ -107,6 +124,9 @@ import { withReviewBudgetText } from '../web/review-budget-notice.js';
 import { withReviewPassText } from '../web/review-pass-notice.js';
 import { withReviewEpisodeText } from '../web/review-start-notice.js';
 import { loadRecipeDetailed } from '../recipe.js';
+import { isSwitchQuiesce } from '../update/contract.js';
+import { hostUpdate } from '../update/update.js';
+import { PAGE_WAYS } from '../web/update-text.js';
 import {
   ObserverRegistry,
   ObserverSessions,
@@ -129,10 +149,12 @@ import {
 
 export interface WebUiAppRef {
   framework: AgentFramework;
+  frameworkSessionId: string;
   sessionManager: SessionManager;
   recipe: Recipe;
   branchState: BranchState;
-  switchSession(id: string): Promise<void>;
+  switchSession(id: string): Promise<unknown>;
+  switching?: boolean;
 }
 
 export interface WebUiModuleConfig {
@@ -194,8 +216,110 @@ const HEALTH_ROUTE_STRINGS: ReadonlyMap<string, KeptStrings> = new Map<string, K
   ['/credential', CREDENTIAL_STRINGS],
 ]);
 
-function isChildScope(scope: string | undefined): scope is string {
-  return scope !== undefined && scope !== '' && scope !== 'local';
+function refusalReply(
+  message: WebUiClientMessage,
+  refusal: (what: string) => string | null,
+): WebUiServerMessage | null {
+  switch (message.type) {
+    case 'rollback':
+    case 'suppress': {
+      const error = refusal(message.type);
+      return error ? { type: 'surgery-result', corrId: message.corrId, op: message.type, ok: false, error } : null;
+    }
+    case 'fleet-stop':
+    case 'fleet-restart':
+    case 'cancel-subagent': {
+      const text = refusal(`${message.type} ${message.name}`);
+      return text ? { type: 'command-result', lines: [{ text, style: 'tool' }] } : null;
+    }
+    case 'host-quiesce':
+    case 'host-resume': {
+      const text = refusal(message.type);
+      return text ? { type: 'error', corrId: message.corrId, message: text } : null;
+    }
+    case 'release-provider-wait': {
+      const text = refusal(message.type);
+      return text ? { type: 'command-result', corrId: message.corrId, lines: [{ text, style: 'system' }] } : null;
+    }
+    default: {
+      if (!PANEL_OPS_THAT_CHANGE_THE_SESSION.has(message.type)) return null;
+      if (isChildScope((message as { scope?: string }).scope)) return null;
+      const text = refusal(message.type);
+      return text ? { type: 'error', message: text } : null;
+    }
+  }
+}
+
+/** A Release frame's corrId, for an error that refuses the frame before it
+ *  is read (a malformed one, an observer's), so the answer row it sent ends
+ *  on that error rather than waiting for its timeout. Other frames' errors
+ *  stay as they were. */
+export function releaseCorrIdOf(frame: unknown): { corrId?: string } {
+  if (typeof frame !== 'object' || frame === null) return {};
+  const { type, corrId } = frame as { type?: unknown; corrId?: unknown };
+  return type === 'release-provider-wait' && typeof corrId === 'string' ? { corrId } : {};
+}
+
+export function switchRefusalFor(
+  app: { switching?: boolean },
+  message: WebUiClientMessage,
+): WebUiServerMessage | null {
+  if (message.type === 'cancel-subagent') return null;
+  return refusalReply(message, (what) => refusedWhileSwitching(app, what));
+}
+
+export function switchQuiesceRefusalFor(
+  app: { framework: { getHostModeStatus(): { quiesced: boolean; reason?: string } } },
+  message: WebUiClientMessage,
+  underWay: boolean | null = hostUpdate.switchUnderWay(),
+): WebUiServerMessage | null {
+  if (message.type !== 'host-quiesce') return null;
+  const status = app.framework.getHostModeStatus();
+  if (!status.quiesced || !isSwitchQuiesce(status.reason)) return null;
+  if (underWay === false) {
+    return refusalReply(message, (what) => `${what} refused: this host is still quiesced for a switch that isn't ` +
+      'going ahead. A quiesce asked for now would be taken as that switch\'s quiesce, which the host\'s next start ' +
+      `ends. Nothing changed; ${PAGE_WAYS.resume} ends the switch's quiesce, and then quiesce again.`);
+  }
+  if (underWay === null) {
+    return refusalReply(message, (what) => `${what} refused: this host is quiesced for an update's switch. The switch ` +
+      'may still be under way, or it may have ended and left this quiesce behind. A quiesce asked for now would be ' +
+      'taken as the switch\'s quiesce and end with it. Nothing changed. Quiesce again once the switch has gone ahead. ' +
+      'If it has ended and left this quiesce behind, clicking "⏸ quiesced" in the top bar ends that quiesce, and then ' +
+      'quiesce again.');
+  }
+  return refusalReply(message, (what) => `${what} refused: this host is quiesced for an update's switch right now. A ` +
+    'quiesce asked for now would be taken as the switch\'s quiesce and end with it. Nothing changed; quiesce again once ' +
+    'the switch has gone ahead or ended.');
+}
+
+export function releaseQuiesceRefusalFor(
+  app: { framework: { getHostModeStatus(): { quiesced: boolean; reason?: string } } },
+  message: WebUiClientMessage,
+): WebUiServerMessage | null {
+  const changes = message.type === 'rollback' || message.type === 'suppress' || message.type === 'fleet-stop' ||
+    message.type === 'fleet-restart' || message.type === 'release-provider-wait' ||
+    PANEL_OPS_THAT_CHANGE_THE_SESSION.has(message.type);
+  if (!changes) return null;
+  return refusalReply(message, (what) => refusedWhileSwitchQuiesced(app, what));
+}
+
+const CHANGES_STAMPED_WITH_THEIR_SESSION: ReadonlySet<string> = new Set([
+  'rollback',
+  'suppress',
+  'cancel-subagent',
+  'release-provider-wait',
+  ...PANEL_OPS_THAT_CHANGE_THE_SESSION,
+]);
+
+export function sessionRefusalFor(
+  app: Pick<WebUiAppRef, 'frameworkSessionId'> & { sessionManager: Pick<SessionManager, 'findSession'> },
+  message: WebUiClientMessage,
+): WebUiServerMessage | null {
+  if (!CHANGES_STAMPED_WITH_THEIR_SESSION.has(message.type)) return null;
+  const chosenIn = (message as { sessionId?: string }).sessionId;
+  if (chosenIn === undefined) return null;
+  return refusalReply(message, (what) => refusedForAnotherSession(app.frameworkSessionId, app.sessionManager, chosenIn, what));
 }
 
 function panelErrorResponse(err: unknown): Response {
@@ -224,7 +348,6 @@ function panelParamsFromUrl(url: URL): Record<string, unknown> {
 const WELCOME_HISTORY_LIMIT = 200;
 const AUTOSTART_RECORD_WAIT_MS = 1_000;
 const HISTORY_PAGE_DEFAULT = 200;
-const HISTORY_PAGE_MAX = 500;
 const HISTORY_READ_BACK_WINDOWS = 10;
 
 export { buildContextCoverageSnapshot, type ContextCoverageSnapshot } from '../web/panel-data.js';
@@ -238,6 +361,8 @@ interface SurgeryCapableFramework {
     targetBranch: string;
     messagesRemoved: number;
     lastVisible?: { participant?: string; role?: string; preview?: string } | null;
+    returnedToArrivals?: number;
+    keptInWindowAfterTarget?: number;
   }>;
   suppressMessages?: (
     agentName: string,
@@ -264,6 +389,8 @@ interface WindowCapableCm {
     opts?: { resolveBlobs?: boolean; alignToBodyGroups?: boolean },
   ): { messages: unknown[]; startIndex: number; totalCount: number };
   onMessage?(listener: (event: { type: string; message?: unknown }) => void): () => void;
+  /** Where a row stands in the agent's window (#291): 'in', 'out', 'undone' or 'absent'. */
+  windowStatusOf?(id: string): string;
 }
 
 const DEFAULT_HOST = '0.0.0.0';
@@ -272,6 +399,21 @@ const NOT_LOOPBACK = 'Forbidden: without basicAuth this Web UI answers only loop
   'localhost, [::1]). Set basicAuth to serve it under another name.';
 
 const HOST_FORM = /^(\[[0-9a-f:]+\]|[a-z0-9.-]+)(?::\d+)?$/i;
+
+/** `/files/`'s policy, as two policies a browser enforces both of: the first
+ *  sandboxes the page without scripts and lets it load images, media, fonts
+ *  and styles only from `'self'` (this origin, or its https form), `data:` or
+ *  inline; the second only from a path under `/files/`. So a load must be from
+ *  `/files/` on this host.
+ *  The second names its schemes, since WebKit doesn't match a `*` host source
+ *  without one. serveWorkspaceFile says why. */
+const FILES_PATH = 'http://*:*/files/ https://*:*/files/';
+const WORKSPACE_FILE_CSP = [
+  "default-src 'none'; img-src 'self' data:; media-src 'self' data:; font-src 'self' data:; "
+    + "style-src 'self' 'unsafe-inline'; sandbox allow-same-origin",
+  `default-src 'none'; img-src ${FILES_PATH} data:; media-src ${FILES_PATH} data:; `
+    + `font-src ${FILES_PATH} data:; style-src ${FILES_PATH} 'unsafe-inline'`,
+].join(', ');
 
 const unbracketed = (name: string) => name.replace(/^\[(.*)\]$/, '$1');
 
@@ -425,6 +567,7 @@ interface SharedServerState {
   childUsage: Map<string, TokenUsage>;
   latestPerAgentCost: import('../web/protocol.js').PerAgentCost[];
   latestCallLedger?: CallLedgerSnapshot;
+  agentPhases: AgentPhases;
   callLedgerDetacher: (() => void) | null;
   app: WebUiAppRef | null;
   treeAggregator: FleetTreeAggregator | null;
@@ -479,6 +622,8 @@ export class WebUiModule implements Module {
 
   private readonly staticRoot: string;
 
+  private observerPollMs: number | undefined;
+
   constructor(config: WebUiModuleConfig = {}) {
     this.config = {
       ...config,
@@ -510,13 +655,14 @@ export class WebUiModule implements Module {
       allowedOrigins: this.config.allowedOrigins ?? defaultAllowedOrigins(port),
       clients: new Map(),
       nextClientId: 1,
-      observers: this.config.observersPath ? new ObserverRegistry(this.config.observersPath) : null,
+      observers: this.config.observersPath ? new ObserverRegistry(this.config.observersPath, this.observerPollMs) : null,
       observerSessions: new ObserverSessions(),
       latestUsage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
       parentUsage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
       childUsage: new Map(),
       latestPerAgentCost: [],
       latestCallLedger: this.config.callLedger?.snapshot(),
+      agentPhases: new AgentPhases(),
       callLedgerDetacher: null,
       pendingFleetRequests: new Map(),
       childRecipeCache: new Map(),
@@ -611,6 +757,7 @@ export class WebUiModule implements Module {
     ss.treeAggregator = null;
     ss.autoStartRecords = null;
     ss.bindGeneration++;
+    ss.agentPhases = new AgentPhases(app.framework.getAllAgents().map((agent) => agent.name));
 
     // agent-framework traces `message:added` only for messages added from
     // outside a turn, never for an agent's turns or its tool results, so the
@@ -826,6 +973,7 @@ export class WebUiModule implements Module {
 
   private fanOutTrace(event: TraceEvent): void {
     sharedServer!.interrupts?.onTrace(event as unknown as { type: string; agentName?: unknown });
+    const phaseChanges = sharedServer!.agentPhases.apply(event);
     if (event.type === 'usage:updated') {
       const totalsObj = (event as unknown as { totals?: unknown }).totals;
       const parsed = parseUsageTotals(totalsObj);
@@ -845,6 +993,7 @@ export class WebUiModule implements Module {
       // Review budget/exposure, pass-failure and episode notices reach clients as fixed text, figures and codes only.
       event: withReviewEpisodeText(withReviewPassText(withReviewBudgetText(event as unknown as { type: string; [k: string]: unknown }))),
     }, streamEndedFor(event as unknown as { type: string; agentName?: unknown }));
+    for (const change of phaseChanges) this.broadcast({ type: 'agent-phase', ...change });
     if (event.type === 'usage:updated') {
       this.broadcast({
         type: 'usage',
@@ -853,6 +1002,46 @@ export class WebUiModule implements Module {
           ? { perAgentCost: sharedServer!.latestPerAgentCost }
           : {}),
       });
+    }
+    // An undo or a redo on the window of the agent whose record the
+    // transcript shows, or a retraction that takes rows out as undone.
+    if (event.type === 'window:undone' || (event.type === 'presentation:retracted' && retractionMarksRows(event.reason))) {
+      this.broadcastUndoneMarks(event.agentName);
+    }
+  }
+
+  /** After an undo or a redo on `agentName`'s window (agent-framework #291,
+   *  the `window:undone` trace), or a retraction that takes rows out as undone,
+   *  when that agent's record is the transcript's: every row of the record
+   *  now out of its window as undone (UndoneMarksMessage), from index 0. A
+   *  page marks each row it holds that the frame names and clears the mark
+   *  of each it doesn't, however far back its history reaches: the reply an
+   *  undo took out with 200 rows stored after it, which no welcome's tail
+   *  holds, and a row a redo put back after it left the tail. It reads the
+   *  record's listing (undoneRowIds) at each such change while a
+   *  client the frame goes to (one that holds messages) is connected, and
+   *  reads nothing while none is; and once at each welcome of such a
+   *  client (welcomeAndJoinStream). */
+  private broadcastUndoneMarks(agentName: unknown): void {
+    if (!sharedServer) return;
+    if (![...sharedServer.clients.values()].some((c) => c.welcomed && clientHolds(c, UNDONE_MARKS_SCOPES))) return;
+    const frame = this.undoneMarks(agentName);
+    if (frame) this.broadcast(frame);
+  }
+
+  /** The undone-marks frame of the transcript agent's record, when that
+   *  agent is `agentName` (any agent when it's undefined) and its context
+   *  tells which rows are undone. */
+  private undoneMarks(agentName?: unknown): UndoneMarksMessage | undefined {
+    const agent = sharedServer?.app?.framework.getAllAgents()[0];
+    if (!agent || (agentName !== undefined && agent.name !== agentName)) return undefined;
+    const cmw = agent.getContextManager() as unknown as Partial<UndoneReadableCm> | undefined;
+    if (typeof cmw?.windowStatusOf !== 'function' || typeof cmw.ordinalOf !== 'function' || typeof cmw.getAllMessages !== 'function') return undefined;
+    try {
+      return { type: 'undone-marks', agent: agent.name, fromIndex: 0, undone: undoneRowIds(cmw as UndoneReadableCm, agent.name) };
+    } catch (err) {
+      console.error('[webui] undone marks failed:', err instanceof Error ? err.message : err);
+      return undefined;
     }
   }
 
@@ -1098,7 +1287,15 @@ export class WebUiModule implements Module {
       const app = this.panelApp();
       if (!app) return Response.json({ error: 'app not bound yet' }, { status: 503 });
       try {
-        const snapshot = buildHealthSnapshot(app);
+        // sessionId: the session this snapshot was read in, which a
+        // provider-wait row's Release button names. An observer without the
+        // ops scope reads it blank (HEALTH_STRINGS doesn't keep it); one with
+        // ops reads it, but has no button either way (observerMaySend).
+        const snapshot = {
+          ...buildHealthSnapshot(app),
+          agentPhases: sharedServer!.agentPhases.snapshot(),
+          sessionId: sharedServer!.app!.frameworkSessionId,
+        };
         return Response.json(keptStrings ? keepNamedStrings(snapshot, keptStrings) : snapshot);
       } catch (err) {
         const status = err instanceof PanelError ? err.status : 500;
@@ -1250,7 +1447,8 @@ export class WebUiModule implements Module {
     const params = panelParamsFromUrl(url);
     const pretty = url.searchParams.get('pretty') !== null && url.searchParams.get('pretty') !== '0';
     try {
-      const payload = await buildDebugContext(app, resolveAgent(app, params.agent), params);
+      const sessionId = sharedServer!.app!.frameworkSessionId;
+      const payload = { sessionId, ...await buildDebugContext(app, resolveAgent(app, params.agent), params) };
       return new Response(
         JSON.stringify(payload, null, pretty ? 2 : undefined),
         { headers: { 'content-type': 'application/json' } },
@@ -1348,7 +1546,28 @@ export class WebUiModule implements Module {
     if (!ws) return new Response('Workspace not mounted', { status: 503 });
     try {
       const { bytes, realPath } = await ws.readFileFromDisk(mountPrefixed);
-      return new Response(bytes as Uint8Array<ArrayBuffer>, { headers: { 'content-type': mimeFor(realPath) } });
+      // A workspace file is the agent's to write, and this route serves it on
+      // the Web UI's own origin. The sandbox, without allow-scripts, runs no
+      // script in an HTML or SVG file, and script-src falls back to
+      // default-src 'none', so such a file can't open /ws. Forms, frames
+      // that load a URL, popups and downloads started from the page stay off
+      // too. The page may load images, media, fonts and stylesheets from
+      // /files/ on this host, so a report shows its own pictures and styling. Not
+      // from the rest of the origin: a GET there can do work, as
+      // /debug/context?injections=1 runs inference and hooks, and the page
+      // would send it just by being opened. (A /files/ path spelt with a
+      // percent-escape, such as /%66iles/, passes the policy but reaches the
+      // static route, which only reads the SPA's files.) allow-same-origin
+      // lets those loads carry the operator's session cookie: without it the
+      // page's origin is opaque, its requests are cross-site, and the
+      // SameSite=Lax cookie isn't sent.
+      return new Response(bytes as Uint8Array<ArrayBuffer>, {
+        headers: {
+          'content-type': mimeFor(realPath),
+          'x-content-type-options': 'nosniff',
+          'content-security-policy': WORKSPACE_FILE_CSP,
+        },
+      });
     } catch (err) {
       const read = err instanceof WorkspaceReadError ? err : null;
       if (read && ['unknown_mount', 'traversal', 'outside_include', 'other_mount', 'symlink', 'parent_symlink', 'escape'].includes(read.code)) {
@@ -1474,6 +1693,9 @@ export class WebUiModule implements Module {
     const fw = sharedServer?.app?.framework as unknown as SurgeryCapableFramework | undefined;
     if (!fw || typeof fw.getHostModeStatus !== 'function') return null;
     try {
+      // HostModeStatus passes through whole as `detail`. Its deferredWrites,
+      // deprecated since agent-framework #291, counts the writes a live
+      // surgery holds in memory: a quiesce no longer queues any.
       const s = (fw.getHostModeStatus() ?? {}) as Record<string, unknown>;
       const mode = typeof s.mode === 'string' ? s.mode
         : s.quiesced === true ? (s.drained === false ? 'quiescing' : 'quiesced')
@@ -1525,6 +1747,7 @@ export class WebUiModule implements Module {
     }
     const requester = this.requesterFor(client);
     const note = req.note?.trim() || undefined;
+    const from = this.transcriptBranchId();
     try {
       const r = op === 'rollback'
         ? await fw.rollbackToMessage!(agentName, {
@@ -1537,21 +1760,52 @@ export class WebUiModule implements Module {
             requester,
             ...(note ? { note } : {}),
           });
+      // A rollback on a presented window (#291) can keep rows after its
+      // target: rows that wait out of the window until the agent's next turn
+      // starts (or a restart before then), and rows one write showed with
+      // the target. The frame says how
+      // many of each, so the panel doesn't call them gone. It comes once the
+      // `_config` mount is written, and says when that failed.
+      const kept = r as { returnedToArrivals?: number; keptInWindowAfterTarget?: number };
+      const mountError = await this.materializeConfigMount();
       this.send(client, {
         type: 'surgery-result', corrId: req.corrId, op, ok: true, agent: agentName,
         sourceBranch: r.sourceBranch, targetBranch: r.targetBranch,
         messagesRemoved: r.messagesRemoved, lastVisible: r.lastVisible ?? null,
+        ...(kept.returnedToArrivals ? { returnedToArrivals: kept.returnedToArrivals } : {}),
+        ...(kept.keptInWindowAfterTarget ? { keptInWindowAfterTarget: kept.keptInWindowAfterTarget } : {}),
+        ...(mountError !== null ? { mountError } : {}),
       });
-      await this.materializeConfigMount();
       this.broadcastBranchChanged();
       this.refreshAllWelcomes();
     } catch (err) {
       const code = (err as { code?: unknown } | null)?.code;
+      // A rollback or a suppression whose switch failed once chronicle had
+      // moved, and whose putting the store back failed too, leaves the store
+      // on the branch it made: the `_config` mount is written from it before
+      // the answer, which says when that failed, and the clients follow it
+      // there, as after one that landed.
+      const moved = from !== undefined && this.transcriptBranchId() !== from;
+      const mountError = moved ? await this.materializeConfigMount() : null;
       this.send(client, {
         type: 'surgery-result', corrId: req.corrId, op, ok: false, agent: agentName,
         error: err instanceof Error ? err.message : String(err),
         ...(typeof code === 'string' ? { code } : {}),
+        ...(mountError !== null ? { mountError } : {}),
       });
+      if (moved) {
+        this.broadcastBranchChanged();
+        this.refreshAllWelcomes();
+      }
+    }
+  }
+
+  /** The branch the transcript agent's context is on (broadcastBranchChanged's), or undefined where it can't be read. */
+  private transcriptBranchId(): string | undefined {
+    try {
+      return sharedServer?.app?.framework.getAllAgents()[0]?.getContextManager()?.currentBranch().id;
+    } catch {
+      return undefined;
     }
   }
 
@@ -1813,7 +2067,7 @@ export class WebUiModule implements Module {
       return;
     }
     if (!isClientMessage(parsed)) {
-      this.send(client, { type: 'error', message: 'unknown message shape' });
+      this.send(client, { type: 'error', ...releaseCorrIdOf(parsed), message: 'unknown message shape' });
       return;
     }
 
@@ -1827,12 +2081,23 @@ export class WebUiModule implements Module {
     }
     if (client.auth === 'pending') return;
     if (client.auth === 'observer' && !this.observerMaySend(client, parsed.type)) {
-      this.send(client, { type: 'error', message: `forbidden for observer scope (${parsed.type})` });
+      this.send(client, { type: 'error', ...releaseCorrIdOf(parsed), message: `forbidden for observer scope (${parsed.type})` });
       return;
     }
 
     if (!sharedServer?.app) {
-      this.send(client, { type: 'error', message: 'host not ready' });
+      // A Release's not-ready is tied to its frame, so its answer row ends on it.
+      this.send(client, parsed.type === 'release-provider-wait'
+        ? { type: 'error', corrId: parsed.corrId, message: 'host not ready' }
+        : { type: 'error', message: 'host not ready' });
+      return;
+    }
+    const app = sharedServer.app;
+    const refused = switchRefusalFor(app, parsed) ?? sessionRefusalFor(app, parsed) ?? switchQuiesceRefusalFor(app, parsed) ??
+      releaseQuiesceRefusalFor(app, parsed);
+    if (refused) {
+      this.send(client, refused);
+      if (parsed.type === 'host-quiesce' || parsed.type === 'host-resume') this.broadcastHostMode();
       return;
     }
 
@@ -1851,7 +2116,19 @@ export class WebUiModule implements Module {
         return;
 
       case 'command': {
-        void this.dispatchCommand(client, parsed.command, parsed.corrId);
+        void this.dispatchCommand(client, parsed.command, parsed.corrId, parsed.page === true);
+        return;
+      }
+
+      case 'release-provider-wait': {
+        // Observers never get here (observerMaySend), and the requester is
+        // this connection's, never the frame's: releaseProviderWaitFor
+        // checks it again, and refuses a release chosen in another session
+        // or during a release switch's quiesce (sessionRefusalFor and
+        // releaseQuiesceRefusalFor above have already).
+        const result = releaseProviderWaitFor(app, { agent: parsed.agent, model: parsed.model, sessionId: parsed.sessionId },
+          this.requesterFor(client));
+        this.send(client, { type: 'command-result', corrId: parsed.corrId, lines: result.lines });
         return;
       }
 
@@ -1882,19 +2159,19 @@ export class WebUiModule implements Module {
       }
 
       case 'rollback':
-        void this.handleSurgery(client, 'rollback', parsed);
+        void trackOperatorWork(app, 'rollback', this.handleSurgery(client, 'rollback', parsed));
         return;
 
       case 'suppress':
-        void this.handleSurgery(client, 'suppress', parsed);
+        void trackOperatorWork(app, 'suppress', this.handleSurgery(client, 'suppress', parsed));
         return;
 
       case 'host-quiesce':
-        void this.handleHostMode(client, 'quiesce', parsed);
+        void trackOperatorWork(app, 'host-quiesce', this.handleHostMode(client, 'quiesce', parsed));
         return;
 
       case 'host-resume':
-        void this.handleHostMode(client, 'resume', parsed);
+        void trackOperatorWork(app, 'host-resume', this.handleHostMode(client, 'resume', parsed));
         return;
 
       case 'memory-review-reconcile':
@@ -1951,7 +2228,7 @@ export class WebUiModule implements Module {
 
       case 'fleet-stop':
       case 'fleet-restart': {
-        void this.handleFleetControl(client, parsed.type, parsed.name);
+        void trackOperatorWork(app, `${parsed.type} ${parsed.name}`, this.handleFleetControl(client, parsed.type, parsed.name));
         return;
       }
 
@@ -2359,6 +2636,10 @@ export class WebUiModule implements Module {
     }
     const LINE_LIMIT = 5000;
     const BYTE_LIMIT = 256 * 1024;
+    if (namesOutsideMounts(path)) {
+      this.send(client, { type: 'error', message: `read ${path} failed: ${VIEWER_SHOWS_MOUNTS}` });
+      return;
+    }
     try {
       const result = await mod.handleToolCall({
         name: 'read',
@@ -2576,8 +2857,9 @@ export class WebUiModule implements Module {
           peek(name?: string): Promise<Array<{
             name: string;
             status: string;
-            messageCount: number;
-            lastMessageSnippet: string;
+            messageCount?: number;
+            lastMessageSnippet?: string;
+            contextError?: string;
             currentStream: string;
             pendingToolCalls: Array<{ name: string; input?: unknown }>;
             elapsedMs: number;
@@ -2606,8 +2888,9 @@ export class WebUiModule implements Module {
       peek(name?: string): Promise<Array<{
         name: string;
         status: string;
-        messageCount: number;
-        lastMessageSnippet: string;
+        messageCount?: number;
+        lastMessageSnippet?: string;
+        contextError?: string;
         currentStream: string;
         pendingToolCalls: Array<{ name: string; input?: unknown }>;
         elapsedMs: number;
@@ -2627,7 +2910,7 @@ export class WebUiModule implements Module {
 
     const headerBits: string[] = [
       `status=${snap.status}`,
-      `msgs=${snap.messageCount}`,
+      snap.contextError ?? `msgs=${snap.messageCount}`,
       `elapsed=${Math.round(snap.elapsedMs / 1000)}s`,
     ];
     if (snap.isZombie) headerBits.push('zombie');
@@ -2707,11 +2990,13 @@ export class WebUiModule implements Module {
     sharedServer?.clients.delete(id);
   }
 
-  private async dispatchCommand(client: ClientState, command: string, corrId?: string): Promise<void> {
+  private async dispatchCommand(client: ClientState, command: string, corrId?: string, page = false): Promise<void> {
     if (!sharedServer?.app) return;
+    const app = sharedServer.app;
     let result;
     try {
-      result = handleCommand(command, sharedServer?.app);
+      // The operator log names who typed it, as the surgery dialog's does.
+      result = handleCommand(command, app, { requester: this.requesterFor(client), page });
     } catch (err) {
       this.send(client, {
         type: 'error',
@@ -2740,15 +3025,19 @@ export class WebUiModule implements Module {
       this.scheduleShutdown();
     }
 
+    const commandName = `/${parseCommand(command).name}`;
     if (result.branchChanged) {
-      await this.materializeConfigMount();
+      const mountError = await trackOperatorWork(app, commandName, this.materializeConfigMount());
+      this.sayMountWritten(client, corrId, result, mountError);
       this.broadcastBranchChanged();
       this.refreshAllWelcomes();
     }
 
     if (result.switchToSessionId) {
       try {
-        await sharedServer?.app.switchSession(result.switchToSessionId);
+        if (await app.switchSession(result.switchToSessionId) === false) {
+          this.send(client, { type: 'error', corrId, message: switchLeftForStop(app.sessionManager.getActiveSession()) });
+        }
       } catch (err) {
         this.send(client, {
           type: 'error',
@@ -2770,7 +3059,8 @@ export class WebUiModule implements Module {
           switchToSessionId: follow.switchToSessionId,
         });
         if (follow.branchChanged) {
-          await this.materializeConfigMount();
+          const mountError = await trackOperatorWork(app, commandName, this.materializeConfigMount());
+          this.sayMountWritten(client, corrId, follow, mountError);
           this.broadcastBranchChanged();
           this.refreshAllWelcomes();
         }
@@ -2784,13 +3074,39 @@ export class WebUiModule implements Module {
     }
   }
 
-  private async materializeConfigMount(): Promise<void> {
-    if (!sharedServer?.app) return;
+  /** An answer said the `_config` mount wasn't written from a branch
+   *  (`mountNotWrittenFrom`), and the Web UI has since tried to write it:
+   *  one more line says what that did, so the answer's line isn't left
+   *  standing once the mount is written. */
+  private sayMountWritten(client: ClientState, corrId: string | undefined, answer: CommandResult, mountError: string | null): void {
+    const branch = answer.mountNotWrittenFrom;
+    if (branch === undefined) return;
+    this.send(client, {
+      type: 'command-result',
+      corrId,
+      lines: [{
+        text: mountError === null
+          ? `The Web UI has since written the _config mount from ${branch}.`
+          : `The Web UI's refresh of the _config mount failed too: ${mountError}`,
+        style: 'system',
+      }],
+    });
+  }
+
+  /** Write the `_config` mount from the branch the store is on: what went
+   *  wrong, logged, or null once it is written (or there is no workspace
+   *  to write it). */
+  private async materializeConfigMount(): Promise<string | null> {
+    if (!sharedServer?.app) return null;
     const ws = sharedServer?.app.framework.getModule('workspace');
-    if (!ws || !('materializeMount' in ws)) return;
+    if (!ws || !('materializeMount' in ws)) return null;
     try {
       await (ws as { materializeMount: (name: string) => Promise<unknown> }).materializeMount('_config');
-    } catch {
+      return null;
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      console.error(`[webui] _config refresh failed: ${message}`);
+      return message;
     }
   }
 
@@ -2798,8 +3114,9 @@ export class WebUiModule implements Module {
     const app = this.panelApp();
     if (!app) return;
     try {
-      const snap = buildPinsSnapshot(app, resolveAgent(app, agentName));
-      this.send(client, { type: 'pins-list', scope: 'local', ...snap });
+      const sessionId = sharedServer!.app!.frameworkSessionId;
+      const snap = buildPinsSnapshot(app, resolveAgent(app, agentName), { withCandidates: true });
+      this.send(client, { type: 'pins-list', scope: 'local', sessionId, ...snap });
     } catch (err) {
       this.send(client, {
         type: 'error',
@@ -2836,20 +3153,22 @@ export class WebUiModule implements Module {
     const app = this.panelApp();
     if (!app) return;
     try {
-      const snap = buildPinsSnapshot(app, agentName);
-      this.broadcast({ type: 'pins-list', scope: 'local', ...snap });
+      const sessionId = sharedServer!.app!.frameworkSessionId;
+      const snap = buildPinsSnapshot(app, agentName, { withCandidates: true });
+      this.broadcast({ type: 'pins-list', scope: 'local', sessionId, ...snap });
     } catch { }
   }
 
   private sendSettingsState(client: ClientState, agentName?: string): void {
     const app = this.panelApp();
     if (!app) return;
+    const sessionId = sharedServer!.app!.frameworkSessionId;
     const msg = buildSettingsState(app, resolveAgent(app, agentName));
     if (!msg) {
       this.send(client, { type: 'error', message: 'runtime settings unavailable on this build' });
       return;
     }
-    this.send(client, { type: 'settings-state', scope: 'local', ...msg } as WebUiServerMessage);
+    this.send(client, { type: 'settings-state', scope: 'local', sessionId, ...msg } as WebUiServerMessage);
   }
 
   private async sendScopedSettings(client: ClientState, scope: string, agentName?: string): Promise<void> {
@@ -2873,9 +3192,10 @@ export class WebUiModule implements Module {
   private broadcastSettingsState(agentName: string): void {
     const app = this.panelApp();
     if (!app) return;
+    const sessionId = sharedServer!.app!.frameworkSessionId;
     const msg = buildSettingsState(app, agentName);
     if (!msg) return;
-    this.broadcast({ type: 'settings-state', scope: 'local', ...msg } as WebUiServerMessage);
+    this.broadcast({ type: 'settings-state', scope: 'local', sessionId, ...msg } as WebUiServerMessage);
   }
 
   private async requestChildPanel(
@@ -2939,6 +3259,15 @@ export class WebUiModule implements Module {
     const welcome = this.buildWelcome(childRecipes);
     this.send(client, client.scopes === null ? welcome : this.observerWelcome(welcome, client.scopes));
     client.welcomed = true;
+    // A welcome to the session and branch a page shows keeps the page's rows
+    // older than its tail, marks and all, and marks only its tail: an undo or
+    // a redo while the page was away moved no branch, so every row's mark
+    // follows, from index 0. One read of the record's listing a welcome, for
+    // a client the frame goes to.
+    if (clientHolds(client, UNDONE_MARKS_SCOPES)) {
+      const marks = this.undoneMarks();
+      if (marks) this.send(client, marks);
+    }
   }
 
   private observerWelcome(welcome: WelcomeMessage, scopes: Set<ObserverScope>): WelcomeMessage {
@@ -2951,8 +3280,9 @@ export class WebUiModule implements Module {
   }
 
   private handleRequestHistory(client: ClientState, req: RequestHistoryMessage): void {
-    const cm = sharedServer?.app?.framework.getAllAgents()[0]?.getContextManager();
-    if (!cm) {
+    const app = sharedServer?.app;
+    const cm = app?.framework.getAllAgents()[0]?.getContextManager();
+    if (!app || !cm) {
       this.send(client, { type: 'error', corrId: req.corrId, message: 'no context manager' });
       return;
     }
@@ -2966,7 +3296,7 @@ export class WebUiModule implements Module {
     }
     const limit = Math.min(req.limit ?? HISTORY_PAGE_DEFAULT, HISTORY_PAGE_MAX);
     const beforeIndex = Math.min(req.beforeIndex, cmw.getMessageCount());
-    this.send(client, { type: 'history-page', corrId: req.corrId, ...readHistory(cmw, beforeIndex, limit, client.scopes) });
+    this.send(client, { type: 'history-page', corrId: req.corrId, sessionId: app.frameworkSessionId, ...readHistory(cmw, beforeIndex, limit, client.scopes) });
   }
 
   private async loadWelcomeRecipes(): Promise<Map<string, Awaited<ReturnType<WebUiModule['loadChildRecipeInfo']>>>> {
@@ -2989,10 +3319,14 @@ export class WebUiModule implements Module {
     const app = sharedServer?.app!;
     const fw = app.framework;
     const agents = fw.getAllAgents();
-    const session = app.sessionManager.getActiveSession();
-    if (!session) {
-      throw new Error('cannot build welcome: no active session');
-    }
+    const sessionId = app.frameworkSessionId;
+    let indexed: ReturnType<SessionManager['findSession']> = null;
+    try {
+      indexed = app.sessionManager.findSession(sessionId);
+    } catch { }
+    const session = indexed?.id === sessionId
+      ? indexed
+      : { id: sessionId, name: sessionId, manuallyNamed: false };
 
     const cm = agents[0]?.getContextManager();
     let messages: WelcomeMessageEntry[] = [];
@@ -3006,12 +3340,12 @@ export class WebUiModule implements Module {
           resolveBlobs: false,
           alignToBodyGroups: true,
         });
-        messages = coalesceAndFlatten(win.messages as unknown as MessageLike[], win.startIndex);
+        messages = markUndone(coalesceAndFlatten(win.messages as unknown as MessageLike[], win.startIndex), cmw);
         history = { startIndex: win.startIndex, totalCount: win.totalCount };
       } else {
         const all = cm.getAllMessages() as unknown as MessageLike[];
         const start = Math.max(0, all.length - WELCOME_HISTORY_LIMIT);
-        messages = coalesceAndFlatten(all.slice(start), start);
+        messages = markUndone(coalesceAndFlatten(all.slice(start), start), cmw);
         history = { startIndex: start, totalCount: all.length };
       }
     }
@@ -3068,6 +3402,7 @@ export class WebUiModule implements Module {
       childTrees,
       features: this.hostFeatures(),
       ...(hostMode ? { hostMode } : {}),
+      agentPhases: sharedServer!.agentPhases.snapshot(),
       usage: sharedServer!.latestUsage,
       ...(sharedServer!.latestPerAgentCost.length > 0
         ? { perAgentCost: sharedServer!.latestPerAgentCost }
@@ -3395,12 +3730,13 @@ function coalesceAndFlatten(messages: readonly MessageLike[], startIndex: number
       i++;
       continue;
     }
+    // One body's shards, read as context-manager reads them (continuesBody):
+    // the same text ingested again carries the same bodyGroupId, and starts
+    // its shards again, as another message.
     const runStart = i;
-    while (i < messages.length && messages[i]!.bodyGroupId === m.bodyGroupId) i++;
-    const shards = messages.slice(runStart, i)
-      .map((shard, k) => ({ shard, k }))
-      .sort((a, b) => (a.shard.shardIndex ?? a.k) - (b.shard.shardIndex ?? b.k))
-      .map(({ shard }) => shard);
+    i++;
+    while (i < messages.length && continuesBody(messages[i - 1], messages[i])) i++;
+    const shards = messages.slice(runStart, i);
     // context-manager's shards are substrings of one body that join back with
     // no separator, so their text is merged without one.
     const mergedContent: unknown[] = [];
@@ -3420,6 +3756,54 @@ function coalesceAndFlatten(messages: readonly MessageLike[], startIndex: number
   return out;
 }
 
+/** What undoneRowIds reads of a context manager. */
+export interface UndoneReadableCm {
+  /** The record, in order: the store's listing, kept while it is unchanged. */
+  getAllMessages(): ReadonlyArray<{ id?: unknown; metadata?: unknown }>;
+  /** Undefined for a row not in the window (and for every row in legacy mode). */
+  ordinalOf(id: string): number | undefined;
+  windowStatusOf(id: string): string;
+}
+
+/**
+ * The record's rows, from index 0, out of the agent's window as undone
+ * (windowStatusOf 'undone'), by each row's id, a shard's too: a page's
+ * entry for a sharded body carries its first shard's. An undone row is out
+ * of the window, and a row in it has an ordinal, so only the rows with
+ * none are asked their status: one map lookup a row, where a status read
+ * of every row took 0.4 to 0.7 s of the event loop at 50,000 rows. A row
+ * stamped for other residents only (a co-resident's, in the store the
+ * residents share, which the listing holds whole) never enters the agent's
+ * window, so it isn't asked either.
+ */
+/** The scopes the undone-marks frame needs. */
+const UNDONE_MARKS_SCOPES = frameScopes({ type: 'undone-marks', agent: '', fromIndex: 0, undone: [] });
+
+export function undoneRowIds(cm: UndoneReadableCm, agentName: string): string[] {
+  const undone: string[] = [];
+  for (const { id, metadata } of cm.getAllMessages()) {
+    if (typeof id !== 'string' || cm.ordinalOf(id) !== undefined) continue;
+    const stamp = audienceOf(metadata);
+    if (stamp && !stamp.audience.includes(agentName)) continue;
+    if (cm.windowStatusOf(id) === 'undone') undone.push(id);
+  }
+  return undone;
+}
+
+/**
+ * Mark each entry whose row is out of the transcript agent's window as
+ * undone (agent-framework #291: windowStatusOf 'undone'), in place. A
+ * coalesced shard run goes by its first shard, whose id it carries. A
+ * context-manager without window reads marks none.
+ */
+function markUndone(entries: WelcomeMessageEntry[], cmw: WindowCapableCm | undefined): WelcomeMessageEntry[] {
+  if (typeof cmw?.windowStatusOf !== 'function') return entries;
+  for (const entry of entries) {
+    if (entry.id && cmw.windowStatusOf(entry.id) === 'undone') entry.undone = true;
+  }
+  return entries;
+}
+
 function readHistory(
   cmw: WindowCapableCm,
   beforeIndex: number,
@@ -3432,7 +3816,7 @@ function readHistory(
       resolveBlobs: false,
       alignToBodyGroups: true,
     });
-    let entries = coalesceAndFlatten(win.messages as unknown as MessageLike[], win.startIndex);
+    let entries = markUndone(coalesceAndFlatten(win.messages as unknown as MessageLike[], win.startIndex), cmw);
     if (scopes !== null) {
       entries = entries
         .map((e) => filterEntryForScopes(e, scopes))

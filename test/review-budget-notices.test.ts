@@ -103,7 +103,8 @@ async function fixture() {
     getTools: () => [{
       name: 'send_message',
       description: 'offline mock',
-      inputSchema: { type: 'object', properties: { type: { type: 'string' }, to: { type: 'string' }, topic: { type: 'string' }, content: { type: 'string' } } },
+      inputSchema: { type: 'object', properties: { type: { type: 'string' }, to: { type: 'string' }, topic: { type: 'string' }, content: { type: 'string' },
+        attachments: { type: 'array', items: { type: 'object', properties: { data: { type: 'string' }, name: { type: 'string' }, mime_type: { type: 'string' } } } } } },
     }],
     async handleToolCall(call): Promise<ToolResult> {
       step(`post:${(call.input as { topic: string }).topic}`);
@@ -215,6 +216,13 @@ async function waitFor(cond: () => boolean, what: string): Promise<void> {
 
 const content = (p: { call: ToolCall }) => (p.call.input as { content: string }).content;
 const topic = (p: { call: ToolCall }) => (p.call.input as { topic: string }).topic;
+/** The home posts its attested observation: `<time> <phase>: <kind>; subject=<subject>` on the second line. */
+const observation = (p: { call: ToolCall }) => content(p).split('\n')[1]!.replace(/^\S+ /, '');
+/** A Native Memory Review record's fixed text: its own paragraphs between the observation line and the `event=` line. */
+const notice = (p: { call: ToolCall }) => {
+  const lines = content(p).split('\n');
+  return lines.slice(2, lines.findIndex((l) => l.startsWith('event='))).join('\n').trim();
+};
 
 describe('Native Memory Review budget notices: service home and WebUI ops (offline fixture)', () => {
   test('blocked → fixed-text error (Home incidents + status, WebUI ops); crossing → per-pass Home warning before send; clear and ordinary kinds kept', async () => {
@@ -230,11 +238,13 @@ describe('Native Memory Review budget notices: service home and WebUI ops (offli
     await f.settle();
     const blockedPosts = f.posts.slice(startupPosts);
     expect(blockedPosts.map(topic)).toEqual(['agent incidents', 'agent status']);
-    expect(content(blockedPosts[0]!)).toBe(
-      '**Pilot — error: Native Memory Review blocked by its budget ceiling**\n\n**Details:** Native Memory Review stopped before ' +
+    expect(notice(blockedPosts[0]!)).toBe(
+      '**Error: Native Memory Review blocked by its budget ceiling**\n\n**Details:** Native Memory Review stopped before ' +
       'round 1: request ~600 tokens + output reserve 100 exceeds the Review ceiling 500 (configured limit 500). This round ' +
       'was not sent; earlier rounds of this pass may have been sent. Nothing was written or credited; reviewed frontier 0 preserved.');
-    expect(content(blockedPosts[1]!)).toStartWith('**Pilot — error: Native Memory Review blocked by its budget ceiling**');
+    // The status lists the error as tracked.
+    expect(observation(blockedPosts[1]!)).toBe('status: status-change');
+    expect(content(blockedPosts[1]!)).toMatch(/^Tracked incidents: \S+ review-budget-blocked subject=PilotAgent$/m);
     // Only the fixed send_message tool (AF routes `zulipops--send_message` to the connector module), stream and topics.
     for (const p of f.posts) {
       expect(p.call.name).toBe('send_message');
@@ -245,7 +255,7 @@ describe('Native Memory Review budget notices: service home and WebUI ops (offli
     const [opsBlocked] = f.opsFrames(f.operator);
     expect(opsBlocked).toMatchObject({
       kind: NATIVE_REVIEW_BUDGET_ALERT_KIND, agentName: AGENT,
-      message: content(blockedPosts[0]!).split('**Details:** ')[1],
+      message: notice(blockedPosts[0]!).split('**Details:** ')[1],
       data: { code: 'round-exceeds-ceiling', round: 1, requestTokens: 600, outputReserveTokens: 100, ceilingTokens: 500, configuredLimitTokens: 500, reviewedThroughSequence: 0 },
     });
     expect(Object.keys(opsBlocked!.data as object).sort()).toEqual(
@@ -268,8 +278,9 @@ describe('Native Memory Review budget notices: service home and WebUI ops (offli
     await f.settle();
     const cleared = f.posts.slice(startupPosts + 2);
     expect(cleared.map(topic)).toEqual(['agent incidents', 'agent status']);
-    expect(content(cleared[0]!)).toBe('**Pilot — error cleared:** Native Memory Review blocked by its budget ceiling. A later Native Memory Review pass completed.');
-    expect(content(cleared[1]!)).toBe('**Pilot — no active warnings**');
+    expect(notice(cleared[0]!)).toBe('**Error cleared:** Native Memory Review blocked by its budget ceiling. A later Native Memory Review pass completed.');
+    expect(observation(cleared[1]!)).toBe('status: status-change');
+    expect(content(cleared[1]!).split('\n')).toContain('Tracked incidents: none');
     expect(f.journal().active).toEqual([]);
 
     // A later legitimate block after the clear is a fresh incident (strategy's start code and figure fields).
@@ -297,8 +308,8 @@ describe('Native Memory Review budget notices: service home and WebUI ops (offli
     await f.settle();
     const laterPosts = f.posts.slice(laterBefore);
     expect(laterPosts.map(topic)).toEqual(['agent incidents', 'agent status']);
-    expect(content(laterPosts[0]!)).toBe(
-      '**Pilot — error: Native Memory Review blocked by its budget ceiling**\n\n**Details:** Native Memory Review stopped before ' +
+    expect(notice(laterPosts[0]!)).toBe(
+      '**Error: Native Memory Review blocked by its budget ceiling**\n\n**Details:** Native Memory Review stopped before ' +
       'round 2: request ~700 tokens + output reserve 100 exceeds the Review ceiling 500 (configured limit 500). This round ' +
       'was not sent; earlier rounds of this pass may have been sent. Nothing was written or credited; reviewed frontier 0 preserved.');
 
@@ -307,20 +318,21 @@ describe('Native Memory Review budget notices: service home and WebUI ops (offli
     const rawBefore = f.posts.length;
     f.coordinator.notice('review-budget-blocked', `raw ${CANARY}`);
     await f.settle();
-    expect(content(f.posts[rawBefore]!)).toBe('**Pilot — Unrecognized warning**\n\n**Details:** Check the host logs.');
+    expect(observation(f.posts[rawBefore]!)).toBe('incident: unknown-alert-kind; subject=PilotAgent');
+    expect(notice(f.posts[rawBefore]!)).toBe('');
     expect(f.journal().active).toHaveLength(2);
     // The raw alert did not coalesce into the blocked error: that error's latest record is still seen once.
     expect(f.journal().records.findLast((r) => r.kind === 'review-budget-blocked' && r.phase === 'incident')?.count).toBe(1);
     expect(f.journal().records.at(-2)).toMatchObject({ kind: 'unknown-alert-kind', phase: 'incident' });
     f.coordinator.notice('review-budget-blocked-clear', 'raw clear');
     await f.settle();
-    expect(content(f.posts[rawBefore + 2]!)).toBe('**Pilot — warning cleared:** Unrecognized warning. This does not confirm overall recovery.');
+    expect(observation(f.posts[rawBefore + 2]!)).toBe('recovery-observed: unknown-alert-kind; subject=PilotAgent');
     expect(f.journal().active).toEqual([expect.objectContaining({ kind: 'review-budget-blocked' })]);
     // The producer's clear closes the classified error.
     const closeBefore = f.posts.length;
     f.coordinator.notice(`${NATIVE_REVIEW_BUDGET_ALERT_KIND}-clear`, 'Native Memory Review completed through sequence 5');
     await f.settle();
-    expect(content(f.posts[closeBefore]!)).toBe('**Pilot — error cleared:** Native Memory Review blocked by its budget ceiling. A later Native Memory Review pass completed.');
+    expect(notice(f.posts[closeBefore]!)).toBe('**Error cleared:** Native Memory Review blocked by its budget ceiling. A later Native Memory Review pass completed.');
     expect(f.journal().active).toEqual([]);
 
     // (c) Crossing under a higher Review-only ceiling: warning trace before sendRound; no wait on the Zulip receipt.
@@ -342,8 +354,8 @@ describe('Native Memory Review budget notices: service home and WebUI ops (offli
     await f.settle();
     const warned = f.posts.slice(before);
     expect(warned.map(topic)).toEqual(['agent incidents']); // no status change: nothing is left active
-    expect(content(warned[0]!)).toBe(
-      '**Pilot — warning: Native Memory Review crosses the configured context limit**\n\n**Details:** Native Memory Review ' +
+    expect(notice(warned[0]!)).toBe(
+      '**Warning: Native Memory Review crosses the configured context limit**\n\n**Details:** Native Memory Review ' +
       'round 1 crosses the configured context limit 500 (~550 tokens with output reserve) within the Review-only ceiling 1000. ' +
       'The round goes ahead; a provider may still refuse it. Ordinary turns keep the configured limit.');
     expect(f.journal().records.at(-1)).toMatchObject({ kind: 'review-over-configured-limit', outcome: { state: 'sent' } });
@@ -366,7 +378,8 @@ describe('Native Memory Review budget notices: service home and WebUI ops (offli
       code: 'shared-round-declined', reviewedThroughSequence: 0,
     });
     await f.settle();
-    expect(content(f.posts[ordinaryBefore]!)).toBe('**Pilot — Unrecognized warning**\n\n**Details:** Check the host logs.');
+    expect(observation(f.posts[ordinaryBefore]!)).toBe('incident: unknown-alert-kind; subject=PilotAgent');
+    expect(notice(f.posts[ordinaryBefore]!)).toBe('');
     await f.operator.until('trace', (fr) => (fr.event as { data?: { code?: string } }).data?.code === 'shared-round-declined');
     const ordinary = f.opsFrames(f.operator).find((e) => (e.data as { code?: string } | undefined)?.code === 'shared-round-declined')!;
     expect(ordinary.message).toBe('Native Memory Review not started: the shared main round declined (busy)');
@@ -404,10 +417,10 @@ describe('Native Memory Review automatic start: service home announcement (offli
     await f.settle();
     const started = f.posts.slice(before);
     expect(started.map(topic)).toEqual(['agent incidents', 'agent incidents', 'agent incidents']);
-    expect(started.map(content)).toEqual([
-      '**Pilot — Native Memory Review started automatically**\n\n**Reason:** idle + approaching cache TTL.',
-      '**Pilot — Native Memory Review started automatically**\n\n**Reason:** approaching context limit.',
-      '**Pilot — Native Memory Review started automatically**\n\n**Reason:** approaching context limit.',
+    expect(started.map(notice)).toEqual([
+      '**Native Memory Review started automatically**\n\n**Reason:** idle + approaching cache TTL.',
+      '**Native Memory Review started automatically**\n\n**Reason:** approaching context limit.',
+      '**Native Memory Review started automatically**\n\n**Reason:** approaching context limit.',
     ]);
     expect(f.journal().active).toEqual([]);
     expect(f.journal().records.slice(-3).map((r) => r.kind)).toEqual(['review-started', 'review-started', 'review-started']);
@@ -419,7 +432,8 @@ describe('Native Memory Review automatic start: service home announcement (offli
     const ordinaryBefore = f.posts.length;
     f.coordinator.notice(REVIEW_STARTED_KIND, 'started for another reason', { reason: 'idle' });
     await f.settle();
-    expect(content(f.posts[ordinaryBefore]!)).toBe('**Pilot — Unrecognized warning**\n\n**Details:** Check the host logs.');
+    expect(observation(f.posts[ordinaryBefore]!)).toBe('incident: unknown-alert-kind; subject=PilotAgent');
+    expect(notice(f.posts[ordinaryBefore]!)).toBe('');
   }, 30_000);
 });
 
@@ -439,14 +453,14 @@ describe('Native Memory Review pressure episode end: service home announcement (
       attempts: 0, actualTokens: 76_341, capTokens: 70_000 };
     f.coordinator.notice(REVIEW_FAILED_KIND, reviewFailedText(held), held);
     await f.settle();
-    const posted = f.posts.slice(before).map(content);
+    const posted = f.posts.slice(before).map(notice);
     expect(posted).toEqual([
-      '**Pilot — Native Memory Review finished**\n\n**Details:** Native Memory Review finished (approaching context limit): ' +
+      '**Native Memory Review finished**\n\n**Details:** Native Memory Review finished (approaching context limit): ' +
         'reviewed through sequence 12 after 1 attempt(s); the context window moves past it.',
-      '**Pilot — Native Memory Review did not complete**\n\n**Details:** Native Memory Review failed (approaching context limit): ' +
+      '**Native Memory Review did not complete**\n\n**Details:** Native Memory Review failed (approaching context limit): ' +
         'a Review model round was sent and the pass failed, after 2 attempt(s). Sequences 3–12 are recorded as an unreviewed gap ' +
         'and kept in history; the context window moves past them without Review credit.',
-      '**Pilot — Native Memory Review did not complete**\n\n**Details:** Native Memory Review could not make room (approaching ' +
+      '**Native Memory Review did not complete**\n\n**Details:** Native Memory Review could not make room (approaching ' +
         'context limit): no complete exchange precedes the held input, and that input alone is over the cap, after 0 attempt(s). ' +
         'The ordinary turn stays held (~76341 tokens, cap 70000); nothing was dropped.',
     ]);
@@ -573,9 +587,9 @@ describe('v1 ordinary admission hold: service home warning (offline fixture)', (
     const heldText = 'Ordinary turn held before sending: request estimate ~76341 tokens is over the admission cap 70000 ' +
       '(70% of the configured context limit 100000). Nothing of it was sent and its input is kept; bounded Memory Review ' +
       'recovery is running.';
-    const posted = f.posts.slice(before).map(content);
-    expect(posted).toContain(`**Pilot — warning: Ordinary turn held for Memory Review**\n\n**Details:** ${heldText}`);
-    expect(posted.join('\n')).not.toContain('Unrecognized warning');
+    const posted = f.posts.slice(before).map(notice);
+    expect(posted).toContain(`**Warning: Ordinary turn held for Memory Review**\n\n**Details:** ${heldText}`);
+    expect(f.posts.slice(before).map(content).join('\n')).not.toContain('unknown-alert-kind');
     expect(f.journal().active).toHaveLength(1);
     // AF's generic refusal of that same held turn (same budget and actual) is not posted again;
     // a context refusal with other figures still is.
@@ -584,12 +598,12 @@ describe('v1 ordinary admission hold: service home warning (offline fixture)', (
     opsAlert('context-refusal', AGENT, 'compile refused (over_budget): synthetic', {
       skipLog: true, key: 'same-turn', data: { errorType: 'over_budget', since: 1, budget: 70_000, actual: 76_341 } });
     await f.settle();
-    expect(f.posts.slice(generic).map(content).join('\n')).not.toContain('Context processing refused');
+    expect(f.posts.slice(generic).map(content).join('\n')).not.toContain('context-refusal');
     expect(f.journal().active).toHaveLength(1);
     opsAlert('context-refusal', AGENT, 'compile refused (over_budget): another', {
       skipLog: true, key: 'other-turn', data: { errorType: 'over_budget', since: 2, budget: 60_000, actual: 61_000 } });
     await f.settle();
-    expect(f.posts.slice(generic).map(content).join('\n')).toContain('Context processing refused');
+    expect(f.posts.slice(generic).map(content).join('\n')).toContain('incident: context-refusal');
     expect(f.journal().active).toHaveLength(2);
     expect(reviewBudgetNotice(NATIVE_REVIEW_BUDGET_ALERT_KIND, { code: 'ordinary-admission-held', actualTokens: 1 }))
       .toEqual({ decision: 'held', code: 'ordinary-admission-held', figures: { actualTokens: 1 } });
@@ -603,7 +617,7 @@ describe('v1 ordinary admission hold: service home warning (offline fixture)', (
     const cleared = f.posts.length;
     f.coordinator.notice(`${NATIVE_REVIEW_BUDGET_ALERT_KIND}-clear`, 'Ordinary turn admitted');
     await f.settle();
-    expect(f.posts.slice(cleared).map(content)).toContain('**Pilot — warning cleared:** Ordinary turn held for Memory Review. ' +
+    expect(f.posts.slice(cleared).map(notice)).toContain('**Warning cleared:** Ordinary turn held for Memory Review. ' +
       'The hold ended: the ordinary turn was admitted, or Memory Review recovery settled (see any later Native Memory Review notice).');
     expect(f.journal().active.map((a) => a.kind)).toEqual(['context-refusal']);
     expect(JSON.stringify(f.posts.map((p) => p.call))).not.toContain(CANARY);
@@ -641,9 +655,9 @@ describe('credit-unproven: service home warning and WebUI ops (offline fixture)'
       'Native Memory Review withheld credit: the pass did not prove every eligible stored row carried whole and ' +
       'verbatim (2 of 5 eligible row(s) proven; first unproven: altered at sequence 3984). Nothing was written, ' +
       'credited or rolled over; reviewed frontier 12 preserved. Check the host logs.';
-    const posted = f.posts.slice(before).map(content);
-    expect(posted).toContain(`**Pilot — warning: Native Memory Review withheld credit (exposure unproven)**\n\n**Details:** ${expectedText}`);
-    expect(posted.join('\n')).not.toContain('Unrecognized warning');
+    const posted = f.posts.slice(before).map(notice);
+    expect(posted).toContain(`**Warning: Native Memory Review withheld credit (exposure unproven)**\n\n**Details:** ${expectedText}`);
+    expect(f.posts.slice(before).map(content).join('\n')).not.toContain('unknown-alert-kind');
     expect(f.journal().active.map((a) => a.kind)).toEqual(['review-credit-unproven']);
 
     // WebUI ops frame: sanitized to fixed text + bounded allowlisted figures/exposure only; idempotent under App.tsx's classifier.
@@ -671,8 +685,8 @@ describe('credit-unproven: service home warning and WebUI ops (offline fixture)'
     const cleared = f.posts.length;
     f.coordinator.notice(`${NATIVE_REVIEW_BUDGET_ALERT_KIND}-clear`, 'Native Memory Review completed through sequence 15');
     await f.settle();
-    expect(f.posts.slice(cleared).map(content)).toContain(
-      '**Pilot — warning cleared:** Native Memory Review withheld credit (exposure unproven). The warning ended; this clear ' +
+    expect(f.posts.slice(cleared).map(notice)).toContain(
+      '**Warning cleared:** Native Memory Review withheld credit (exposure unproven). The warning ended; this clear ' +
       'does not by itself mean a later pass was credited (see any later Native Memory Review notice).');
     expect(f.journal().active).toEqual([]);
 
@@ -739,16 +753,16 @@ describe('Review-finished confirmed effect counts: Home, WebUI and legacy compat
     f.coordinator.notice(REVIEW_FINISHED_KIND, `partial ${CANARY}`, partial);
     await f.settle();
 
-    const posted = f.posts.slice(before).map(content);
+    const posted = f.posts.slice(before).map(notice);
     expect(posted).toEqual([
-      '**Pilot — Native Memory Review finished**\n\n**Details:** Native Memory Review finished (approaching context limit): ' +
+      '**Native Memory Review finished**\n\n**Details:** Native Memory Review finished (approaching context limit): ' +
         'reviewed through sequence 18 after 1 attempt(s); confirmed memory writes: 1 note created, 2 notes updated, 1 core created; ' +
         'the context window moves past it.',
-      '**Pilot — Native Memory Review finished**\n\n**Details:** Native Memory Review finished (approaching context limit): ' +
+      '**Native Memory Review finished**\n\n**Details:** Native Memory Review finished (approaching context limit): ' +
         'reviewed through sequence 24 after 1 attempt(s); no memory writes; the context window moves past it.',
-      '**Pilot — Native Memory Review finished**\n\n**Details:** Native Memory Review finished (approaching context limit): ' +
+      '**Native Memory Review finished**\n\n**Details:** Native Memory Review finished (approaching context limit): ' +
         'reviewed through sequence 30 after 2 attempt(s); the context window moves past it.',
-      '**Pilot — Native Memory Review finished**\n\n**Details:** Native Memory Review finished (approaching context limit): ' +
+      '**Native Memory Review finished**\n\n**Details:** Native Memory Review finished (approaching context limit): ' +
         'reviewed through sequence 36 after 1 attempt(s); the context window moves past it.',
     ]);
 
