@@ -432,21 +432,20 @@ describe('bundle-memory ordinary connectors (Zulip and shell opt-in)', () => {
 
   test('host route: a second recipe key cannot claim the opted-in id; duplicates are refused before AF', async () => {
     // Previously: accepted as memory:memory,zulip:zulip,zulip:fixtureother.
-    const alias = await throughHostRoute({ ordinaryConnectors: OPT_IN, mcpServers: {
+    // A recipe entry cannot set id at all: the Host's recipe schema refuses it when the recipe loads.
+    await expect(throughHostRoute({ ordinaryConnectors: OPT_IN, mcpServers: {
       zulip: ZULIP_ENTRY(), fixtureAlias: { ...ZULIP_ENTRY(), id: 'zulip', toolPrefix: 'fixtureother' },
-    } });
-    expect(alias).toThrow(/mcpServers\.fixtureAlias sets "id" "zulip"; a connector's id is its key/);
+    } })).rejects.toThrow(/mcpServers\.fixtureAlias\.id is not a setting/);
     // Alone, an alias key embedding the opted id is refused too (identity is the key).
-    const lone = await throughHostRoute({ ordinaryConnectors: OPT_IN, mcpServers: {
+    await expect(throughHostRoute({ ordinaryConnectors: OPT_IN, mcpServers: {
       fixtureAlias: { ...ZULIP_ENTRY(), id: 'zulip', toolPrefix: 'fixtureother' },
-    } });
-    expect(lone).toThrow(/mcpServers\.fixtureAlias sets "id" "zulip"/);
+    } })).rejects.toThrow(/mcpServers\.fixtureAlias\.id is not a setting/);
     // An overlay entry under another key that embeds the opted id: refused as a duplicate.
     const overlayAlias = await throughHostRoute({ ordinaryConnectors: OPT_IN, mcpServers: { zulip: ZULIP_ENTRY() },
       overlay: { fixtureAlias: { ...ZULIP_ENTRY(), id: 'zulip', toolPrefix: 'fixtureother' } as AgentOverlayEntry } });
     expect(overlayAlias).toThrow(/two resolved connectors share the id "zulip"/);
-    // Controls: the valid one-key config, a matching embedded id, and an
-    // intentional same-key overlay replacement are still admitted.
+    // Controls: the valid one-key config, a matching embedded id (the schema allows an id equal to its key),
+    // and an intentional same-key overlay replacement are still admitted.
     expect((await throughHostRoute({ ordinaryConnectors: OPT_IN, mcpServers: { zulip: ZULIP_ENTRY() } }))())
       .toEqual(['memory:memory', 'zulip:zulip']);
     expect((await throughHostRoute({ ordinaryConnectors: OPT_IN, mcpServers: { zulip: { ...ZULIP_ENTRY(), id: 'zulip' } } }))())
@@ -457,7 +456,7 @@ describe('bundle-memory ordinary connectors (Zulip and shell opt-in)', () => {
     expect(replaced()).toEqual(['memory:memory', 'zulip:zulip']);
     // Without the opt-in nothing changes: memory alone passes, anything else is refused as before.
     expect((await throughHostRoute({}))()).toEqual(['memory:memory']);
-    expect(await throughHostRoute({ mcpServers: { zulip: ZULIP_ENTRY(), fixtureAlias: { ...ZULIP_ENTRY(), id: 'zulip' } } }))
+    expect(await throughHostRoute({ mcpServers: { zulip: ZULIP_ENTRY(), fixtureAlias: { ...ZULIP_ENTRY() } } }))
       .toThrow(/requires exactly one resolved connector: id and toolPrefix memory$/);
   });
 
@@ -533,9 +532,9 @@ describe('bundle-memory ordinary connectors (Zulip and shell opt-in)', () => {
         mcpServers: { shell: { ...SHELL_ENTRY(), sourceMeta, env: { NODE_OPTIONS: '--inspect' } } } }))
         .toThrow(/sets env other than the frontend's own options/);
       // Identity is still the key: an alias key embedding "shell", or an overlay alias, is refused.
-      expect(await throughHostRoute({ ordinaryConnectors: both, mcpServers: {
+      await expect(throughHostRoute({ ordinaryConnectors: both, mcpServers: {
         shell: SHELL_ENTRY(), fixtureAlias: { ...SHELL_ENTRY(), id: 'shell', toolPrefix: 'work' },
-      } })).toThrow(/mcpServers\.fixtureAlias sets "id" "shell"/);
+      } })).rejects.toThrow(/mcpServers\.fixtureAlias\.id is not a setting/);
       expect(await throughHostRoute({ ordinaryConnectors: both, mcpServers: { shell: SHELL_ENTRY() },
         overlay: { fixtureAlias: { ...OVERLAY_SHELL(), id: 'shell', toolPrefix: 'work' } as AgentOverlayEntry } }))
         .toThrow(/two resolved connectors share the id "shell"/);
@@ -598,7 +597,7 @@ describe('bundle-memory ordinary connectors (Zulip and shell opt-in)', () => {
     const isolated = registry.toolIsolation!(recipe, servers, storeDir);
     const model = recipe.agent.model!;
     const strategy = buildFrameworkStrategy(recipe, model, 'UTC', registry, 'PilotAgent') as BundleMemoryStrategy;
-    const bundleMod = registry.modules[0]!.factory({ timeZone: 'UTC', storePath: storeDir, model, config: registry.modules[0]!.config }) as BundleMemoryModule;
+    const bundleMod = registry.modules[0]!.factory({ timeZone: 'UTC', storePath: storeDir, model, config: registry.modules[0]!.config, agentName: 'PilotAgent', strategyFactory: () => buildFrameworkStrategy(recipe, model, 'UTC', registry, 'PilotAgent') }) as BundleMemoryModule;
     const spy = new CapturingProviderAdapter(new MockAdapter({
       responseQueue: ['Synthetic ordinary Zulip reply.', 'Synthetic published reply.', JSON.stringify({ updates: [{ path: 'notes/zulip-ask', content: 'Synthetic Zulip ask reviewed.' }] })],
       defaultResponse: 'Acknowledged.',
@@ -779,7 +778,7 @@ describe('bundle-memory ordinary connectors (Zulip and shell opt-in)', () => {
     expect(isolated.servers.map(s => `${s.id}:${s.toolPrefix}`)).toEqual(['memory:memory', 'zulip:zulip', 'shell:shell']);
     const model = recipe.agent.model!;
     const strategy = buildFrameworkStrategy(recipe, model, 'UTC', registry, 'PilotAgent') as BundleMemoryStrategy;
-    const bundleMod = registry.modules[0]!.factory({ timeZone: 'UTC', storePath: storeDir, model, config: registry.modules[0]!.config }) as BundleMemoryModule;
+    const bundleMod = registry.modules[0]!.factory({ timeZone: 'UTC', storePath: storeDir, model, config: registry.modules[0]!.config, agentName: 'PilotAgent', strategyFactory: () => buildFrameworkStrategy(recipe, model, 'UTC', registry, 'PilotAgent') }) as BundleMemoryModule;
     const spy = new CapturingProviderAdapter(new MockAdapter({
       responseQueue: ['Synthetic ordinary shell reply.', JSON.stringify({ updates: [{ path: 'notes/shell-work', content: 'Synthetic shell work reviewed.' }] })],
       defaultResponse: 'Acknowledged.',

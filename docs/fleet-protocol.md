@@ -30,7 +30,7 @@ bun src/index.ts <recipe> --headless [--exit-when-idle] [--socket-path <path>]
 | Flag | Effect |
 |---|---|
 | `--headless` | Start the framework as usual, then run the headless runtime instead of the TUI or the piped loop. Takes precedence over `--no-tui`. |
-| `--exit-when-idle` | One-shot: once the host has said `lifecycle:idle` (below) and nothing at all has been in flight for ≥500 ms, a running background script included, shut down gracefully with exit code 0. An armed self-restart (`modules.selfRestart`) takes its place and exits 75 instead; if it is cancelled, the host exits 0 once nothing at all has been in flight for 500 ms after the poll, every 100 ms, that sees the cancel. FleetModule never passes this flag. |
+| `--exit-when-idle` | One-shot: once the host has said `lifecycle:idle` (below) and nothing at all has been in flight for ≥500 ms, a running background script included, shut down gracefully with exit code 0. An armed self-restart (`modules.selfRestart`) takes its place and exits 75 instead; if it is cancelled, the host exits 0 once nothing at all has been in flight for 500 ms after the poll, every 100 ms, that sees the cancel. An armed self-update (`modules.selfUpdate`) takes its place too. The host tries the update there, and exits 75 once it switches. While a try can't go ahead, the host stays running, until the update goes ahead or is disarmed. FleetModule never passes this flag. |
 | `--socket-path <p>` | Override the socket location. FleetModule never passes this either; it always expects `{dataDir}/ipc.sock`. |
 
 **Put the recipe first.** The recipe argument is the *first argument that does
@@ -42,15 +42,28 @@ the recipe.
 | File | Purpose |
 |---|---|
 | `ipc.sock` | The Unix socket. A leftover socket is unlinked unconditionally at startup (no liveness check), so run one instance per data dir. A fleet parent won't launch into a dataDir that still has one, or that another of its children is starting or ready in (§4.3). |
-| `headless.log` | Append-only. Once the child has loaded its recipe and built its framework, the headless runtime redirects `process.stdout.write` and `process.stderr.write` here, before it logs anything itself, so **nothing structured goes to stdout** — the socket is the only protocol channel. It holds the runtime's own lines (its start, recipe warnings, socket events, shutdown), written through a stream that a fast exit can cut short. Bun's `console.*` doesn't go through those methods, so a fleet child's console lines go to `startup.log` instead. |
+| `quarantine.sock` | `connectome quarantine`'s own Unix socket (§1.1), in `DATA_DIR` whatever `--socket-path` says. Only its owner can connect (mode 0600): the host binds it in a private `.q-*` directory beside it and links it into place, without waiting for it, just before `ipc.sock` listens. A leftover socket that nothing listens on is unlinked. A live socket, or anything that isn't a socket, is left as it is, and so is the path when `--socket-path` names it; the host then runs without this socket, and `headless.log` says why. (With that `--socket-path`, `connectome quarantine` would reach `ipc.sock` and take the client's place, so don't give it.) Graceful shutdown removes it only while it is still the socket this host made. |
+| `headless.log` | Appended to; rolled over to `headless.log.1` past 64 MiB, one generation kept. Once the child has loaded its recipe and built its framework, the headless runtime redirects `process.stdout.write` and `process.stderr.write` here, before it logs anything itself, so **nothing structured goes to stdout** — the socket is the only protocol channel. It holds the runtime's own lines (its start, recipe warnings, socket events, shutdown), written through a stream that a fast exit can cut short, and the `console.error` and `console.warn` lines from the moment the data directory is set up (the first 1,000 boot calls kept, any more counted), once the host reaches its headless runtime (a host that fails before that leaves its lines on the descriptors), which `/bug` reads a headless host's errors from (after a live rollover, `headless.log.1` too, back to its marker); Bun's `console.*` doesn't go through those methods, so those two levels are routed here as well and still print to the descriptors, while `console.log`, `info` and `debug` go to the descriptors alone: for a fleet child, `startup.log`. |
 | `headless.pid` | The child's PID; removed on graceful shutdown. Adoption uses the PID persisted in the parent's own state; the parent reads this file only to confirm a leftover belongs to the dead child it tracks before removing it (§4.3). |
 | `self-restart.json`, `self-restart.last.json` | With `modules.selfRestart`: a pending `lifecycle--restart` request (stamped with how the process exited), and the last completed one, which the cooldown is measured from. The next process's lifecycle module moves the first to the second at start. |
 | `startup.log` | Opened by the *parent's* FleetModule as a fleet child's stdout and stderr, after a `--- launch …` line per launch. Bun's `console.*` writes to those descriptors directly (Bun 1.3.14 and 1.4.3), not through the redirected methods, so every console line the child prints goes to the file the parent opened here, for the child's whole life: a bad recipe, a missing key, an import error, and a fatal error after the redirect. The parent opens it without waiting for a FIFO's reader, and hands it on only as a regular file that took the launch's header; otherwise the child's console output goes nowhere, and the host's log says why. A link there is followed, when the parent opens the file and when it reads it. A launch that fails after the spawn quotes the end of what the child wrote here during it, or says why it can't, unless the parent is detaching and leaves the child running (§4.3). |
 | `mcpl-servers.agent.child.json` | A fleet child's own agent overlay: the servers it deployed and unloaded for itself with `modules.mcplAdmin`. The parent writes it at a launch that finds none there, before the child's start reads it, and names it in `MCPL_AGENT_OVERLAY_FILE`. Its name is never the working directory's overlay's, `mcpl-servers.agent.json`, so it's the child's own whatever its data dir is, the working directory included. A child launched into its data dir before, whose `startup.log` is there, starts from a copy of the overlay in the working directory as it stands at that launch, which every child read as its own before children had their own, tombstones included; a new child starts from an empty one, even in a data dir made for it ahead of time, `.` included, and so does a child from before this version whose `startup.log` is gone. It's made its owner's alone, never wider than 0600, and a copy never wider than the original, since it can hold the tokens its deploys carry. From then on the file is the child's, and the parent's own deployments no longer reach it: empty it (`{"mcplServers": {}}`) to start the child with none of them, since a launch that finds the file gone copies the working directory's again, where the child's `startup.log` is there. Relative `./` args in it resolve against the working directory, which the child shares with the parent. A link someone makes at a child's own overlay file is kept as made. |
 
 **Connection model.** One client at a time; a new connection closes the
-previous one. On every connection the subscription resets to `['*']` and the
+previous one. A fleet child's parent takes its connection back (§4.2). On every connection the subscription resets to `['*']` and the
 child emits `lifecycle:ready`. A client disconnecting does not stop the child.
+A client must keep reading. The child sees only its own queue for a client:
+once a write to the client is refused, the child gives it five minutes to
+empty that queue, and a client whose queue it still holds then is closed,
+with the child's log saying how much was left unsent. What has gone into the
+socket's buffers is beyond the child's sight, so a client that stops reading
+with no more than that unread isn't closed for it. A client that keeps up is
+never closed; one that reads but can't keep up with the events is. A client
+the child writes nothing more to, because it was superseded or because it
+ended its own side, is watched only while a deadline it already had runs: one
+that stops reading with no deadline running stays open until it closes
+itself, holding no more than its socket's buffers and the child's queue below
+the point where writes are refused.
 Framework events from before the first client ever connected — the boot,
 including what `create()` replays about a restart (a resumed tune-out epoch,
 a fork a stop cut off) — are kept, the first 1,000 of them, and sent to that
@@ -59,20 +72,73 @@ emitted, the replay ends with `lifecycle` `replay-truncated` saying how many
 were cut. After that, events emitted while no client is connected are
 dropped, not buffered: a later client sends `describe` for a `snapshot`.
 
-**Shutdown.** Triggered by `{"type":"shutdown"}`, by `/quit` sent as a
-`command`, by SIGTERM or SIGINT, by `--exit-when-idle`, or by an agent's
-armed self-restart (`modules.selfRestart`), which goes once the host has said
-`lifecycle:idle` (below) and nothing at all has been in flight for ≥500 ms, a
-running background script included. The child emits
-`lifecycle:exiting`, waits ~50 ms for it to flush, calls `framework.stop()`
+**Shutdown.** A shutdown starts on `{"type":"shutdown"}`, on `/quit` sent as a `command`, on SIGTERM or SIGINT, or on `--exit-when-idle`. An agent's armed self-restart (`modules.selfRestart`) starts one too. It waits until the host has said `lifecycle:idle` (below) and nothing at all has been in flight for ≥500 ms, including a running background script. An update's switch starts one too, whether a person asked for it or an agent armed it (`modules.selfUpdate`).
+
+The child emits
+`lifecycle:exiting`; from then on it starts no session switch, and one under
+way that hasn't installed its new framework stops at its next step, stopping a
+framework it has made rather than starting it (one already installing
+finishes). It waits ~50 ms for the line to flush, and for a switch under way
+to settle, logging that it waits if the switch is still running then, for as
+long as the switch takes: connecting each server is bounded, but an
+extension's `register()`, or an MCPL server's tool listing under
+`requestTimeoutMs: 0`, isn't. Then it calls `framework.stop()`
 (which cancels in-flight streams rather than letting them finish), closes the
 server, unlinks the socket and pid file, and exits once `headless.log` has
-taken its last lines: 0 (75 for a self-restart), or 1 if `framework.stop()` failed. It waits at
+taken its last lines: 0 (75 for a self-restart or an update's switch), or 1 if `framework.stop()`, or stopping what the switch made, failed. It waits at
 most 2 s, then exits anyway with a line on its stderr. What it writes
 through `process.stdout.write` and `process.stderr.write` once the log has
 ended goes to its stderr too; Bun's `console.*` writes to its stdout and
 stderr directly, before and after. `graceful: false` only changes the
 reason string.
+
+
+### 1.1 Quarantine socket
+
+`connectome quarantine` (src/cli/quarantine.ts) talks to `quarantine.sock`,
+not to `ipc.sock`, so it never takes the interactive client's place, changes
+no subscription and hears neither the boot replay nor live events. Any number
+of connections may be open. Each hears `lifecycle:ready` (`pid`, `recipe`), and
+then only the answers to its own requests. The wire format is JSON Lines, as in
+§2. A line over 64 KiB closes the connection, and a connection that stops
+reading is closed as §1 describes.
+
+A request is `{type: 'quarantine-request', request, corrId}`, and its answer
+is a `quarantine-response` with the same `corrId` (src/quarantine-operator.ts).
+A line with another `type` and a `corrId` is answered `status: "refused"`; one
+without a `corrId` is logged and dropped.
+
+- `request.agent` names the agent, and only that agent's loaded strategy is
+  asked. The answer is `status: "refused"` with `reason`, and the strategy
+  isn't asked, when the agent isn't loaded, when its strategy has no keyed
+  compression quarantine (context-manager's
+  `isKeyedCompressionQuarantineStrategy`), when another agent's context
+  manager holds the same manager or strategy, or when the agent's record has
+  no namespace. context-manager's binding names a load, not an agent, so this
+  is how the host knows the strategy is that agent's.
+- `{op: 'inspect', agent, key?, limit?}` answers context-manager's
+  `inspectCompressionRefusalQuarantine` as it returns it: the records'
+  metadata and the `binding` of the load it read, with no write or provider
+  call. A binding whose namespace isn't the agent's is answered `refused`,
+  without the records.
+- `{op: 'release', agent, key, expectedGeneration, expectedBinding}` answers
+  its `releaseCompressionRefusalQuarantine`. An `expectedBinding` naming
+  another namespace than the agent's is refused first. The strategy clears
+  that one generation of that key only while `expectedBinding` is still its
+  current load, and otherwise answers `stale`, `not-held` or another status of
+  its own, changing nothing. A release is refused while the host is stopping,
+  a session switch is under way or the host is quiesced for a release switch.
+  While it runs it counts as an operator's work that changes the session:
+  `/session switch` isn't started, and the host's stop waits up to 10 s for
+  its answer before it stops the framework. A release still unanswered then
+  is logged as having failed to answer, and the stop goes on, exiting 1.
+- A read that throws is answered `status: "failed"`, and `headless.log` keeps
+  its text. A release that throws may have written, and is answered
+  `status: "uncertain"`. The host never retries a release. A release sent
+  again is a new request: while that generation is still held at that load, it
+  can answer `released`.
+- `released` says only that the record is gone: it starts no summary, and says
+  nothing of whether the span is compressed or its debt paid.
 
 ---
 
@@ -83,7 +149,9 @@ JSON Lines in both directions, one object per `\n`-terminated line.
 - The child logs and drops malformed lines. Unknown `type`s and invalid fields
   are logged and **get no reply**, except that a `panel-request` for an op the
   child doesn't know or with params it can't read, and an `update-request` it
-  can't read, are answered `ok: false` with why.
+  can't read, are answered `ok: false` with why, and a `command` with a
+  `corrId` whose `command` isn't a string is answered with its `command-done`,
+  with `error`.
 - Lines are dispatched as they arrive, without waiting for the previous one to
   finish: correlate replies by `corrId`, not by order.
 - Every outgoing object is stamped with `ts: Date.now()` (overwriting any `ts`
@@ -96,8 +164,8 @@ Types live in `IncomingCommand` (`src/modules/fleet-types.ts`).
 | `type` | Fields | Behavior / reply |
 |---|---|---|
 | `subscribe` | `events: string[]` | **Replaces** the filter (not additive; `[]` blocks every non-exempt event). No reply. |
-| `text` | `content` | Pushes an `external-message` with `source: 'headless'`, which requests inference; a recipe's wake gate may decline it, and then no turn starts. The agent is told the message has no channel locus, so a plain-prose reply won't reach a chat surface. A received text counts as activity, and stays in flight until a framework has processed it: the next `lifecycle:idle` covers it (its `texts`). In a session switch, a text the replaced framework hadn't taken from its queue, and one the stopped framework refuses, goes to the new session's framework when the host follows the switch. If the switch fails, no framework runs, so those texts stay in flight, no idle comes, and an `--exit-when-idle` host doesn't exit on its own. While a switch is under way the host isn't quiet, and a second switch is refused until it has finished, before any session is made or made active. |
-| `command` | `command` (e.g. `"/status"`) | Runs through the slash-command handler (`src/commands.ts`). Each output line comes back as a `command-output` event. `/quit` triggers shutdown. |
+| `text` | `content`, `from?` | Pushes an `external-message`, which requests inference; a recipe's wake gate may decline it, and then no turn starts. Without `from`, its `source` is `'headless'`, and the agent is told the message has no channel locus, so a plain-prose reply won't reach a chat surface. With `from: "console"`, as `connectome send` sends it, its `source` is `'cli'`, as batch mode's lines are, with no such note. A received text counts as activity, and stays in flight until a framework has processed it: the next `lifecycle:turn-work-done` and `lifecycle:idle` cover it (their `texts`). In a session switch, a text the replaced framework hadn't taken from its queue, and one the stopped framework refuses, goes to the new session's framework when the host follows the switch. If the switch fails, no framework runs, so those texts stay in flight, neither comes, and an `--exit-when-idle` host doesn't exit on its own. While a switch is under way the host isn't quiet, and a second switch is refused until it has finished, before any session is made or made active. |
+| `command` | `command` (e.g. `"/status"`), `corrId?`, `from?` | Runs through the slash-command handler (`src/commands.ts`). With `from: "fleet"`, as `fleet--command` sends it, the operator log records the move, rollback, undo, redo or nudge the command makes as the fleet's; without it, as the headless socket's. `from` is the frame's own word, so it grants nothing: a command refused to the socket's clients is refused whatever `from` says. `/release-provider-wait` is such a command: refused with `from: "fleet"` and without it (see the README's slash commands for who may give it). Each output line comes back as a `command-output` event. With a `corrId`, each line carries it and a `command-done` ends the answer, after any follow-up the command awaits; without one, nothing marks the last line. `/quit` triggers shutdown, after the `command-done`. |
 | `shutdown` | `graceful?` | See Shutdown above. |
 | `describe` | `corrId?` | → `snapshot` |
 | `request-lessons` | `corrId?` | → `lessons-snapshot` |
@@ -107,7 +175,7 @@ Types live in `IncomingCommand` (`src/modules/fleet-types.ts`).
 | `cancel-subagent` | `name`, `corrId?` | → `cancel-subagent-result`. The only way to stop a subagent that lives inside a child. |
 | `provider-wait-request` | `action` (`list` or `release`); a release also takes `agent`, `model`, `until`; `corrId?` | Direct Unix-only listing of provider waits and release of exactly one (agent, model); → `provider-wait-response`. Not a panel op, slash command or model tool. |
 | `panel-request` | `op`, `params?`, `corrId?` | → `panel-response`, via the same `runPanelOp` the WebUI runs in-process (§3). |
-| `update-request` | `request`, `corrId` | → `update-response`. A switch's request from the install's host (`src/update/quiesce.ts`): `{op: 'quiesce', to, waitMs}` quiesces the child under the switch's reason for `to` and waits up to `waitMs` for its turns to end (a `waitMs` under a second still waits up to a second, agent-framework's least), answering whether it drained, which agents hold a turn and how many scripts run outside a turn, or, for a child whose quiesce was ended meanwhile, that it can't be counted; `{op: 'resume'}` ends the switch's quiesce, leaving any other. A request it can't read is answered `ok: false` with why. |
+| `update-request` | `request`, `corrId` | → `update-response`. A switch's request from the install's host (`src/update/quiesce.ts`). `{op: 'quiesce', to, waitMs}` quiesces the child under the switch's reason for `to`. Then it waits up to `waitMs` for the child's turns to end. A `waitMs` under a second still waits up to a second, agent-framework's least. The answer says whether the child drained, which agents hold a turn, and how many scripts run outside a turn. It carries `operatorHold`, with its `reason` if it has one, when the child was already quiesced under another reason. It carries `inFlight` when the child has work in flight beside the framework's drained, and names that work: where the answer reads drained, turn work that the child's own idle check still counts, such as a text the framework refused that it holds for the next; a session switch; an operator's work; a credential action; subagent runs. For a child whose quiesce was ended meanwhile, the answer says that it can't be counted. `{op: 'resume'}` ends the switch's quiesce, and leaves any other. A host also sends `{op: 'resume'}` at its own start to each child that it adopted, since a stop during a switch's try can leave a child holding the switch's quiesce. A request that the child can't read is answered `ok: false`, with why. |
 
 ### Provider-wait listing and single release (direct Unix IPC only)
 
@@ -256,18 +324,20 @@ subject to the subscription filter: `inference:*`, `tool:*`, `usage:updated`,
 
 | Event | Payload | When |
 |---|---|---|
-| `lifecycle` (`phase: "ready"`) | `pid, dataDir, recipe, idle` | On every socket accept, sent before the parent's `subscribe` can arrive. `recipe` is the recipe's display name, not a path. `idle` is whether the host has said `lifecycle:idle` since its last `inference:started` or `text` received and is still quiet as that idle reads it: every agent idle, with nothing in flight but a background script. When it has said idle and isn't quiet, the quiet that follows brings a new `lifecycle:idle`. A parent that sends texts on this connection counts them from zero. |
+| `lifecycle` (`phase: "ready"`) | `pid, dataDir, recipe, idle, turnWork, agent` | On every socket accept, sent before the parent's `subscribe` can arrive. `recipe` is the recipe's display name, not a path. `idle` is whether the host has said `lifecycle:idle` since its last `inference:started` or `text` received and is still quiet as that idle reads it: every agent idle, with nothing in flight but a background script. When it has said idle and isn't quiet, the quiet that follows brings a new `lifecycle:idle`. `turnWork` is whether turn work is in flight as the client connects (the next row). `agent` is the name the framework runs the recipe's agent under (the recipe's, else the session import's, else `agent`), the one whose `inference:speech` the socket carries. A parent that sends texts on this connection counts them from zero. |
 | any framework trace, with `replay: true` | the trace's own fields | To the first client only, right after its `ready`: the events from before it connected, oldest first. Timestamps are the events' own; `ts` is the send time. |
 | `lifecycle` (`phase: "replay-truncated"`) | `dropped, kept` | After that replay, only when the boot outran the 1,000 kept: how many events were cut after them. |
-| `lifecycle` (`phase: "idle"`) | `texts` | When, after at least one `inference:started` or `text` received (or once a self-restart is armed), every framework agent has read idle with nothing in flight but a background script left running for ≥500 ms. An `inference:started`, a `text` received, arming or cancelling a self-restart, or a client's `ready` that finds the host not quiet after its idle, starts the 500 ms again. `texts` is how many texts the host has received on this connection, all of which this quiet covers. Nothing in flight means no turn the framework counts alive (one assembling, or waiting to retry, included), no gated wake, no event on the framework's queue, no `text` whose processing (every module's `onProcess`) is still under way, and no subagent run. A background script left running doesn't hold it: in agent-framework 0.28.0, a script that ends cleanly wakes no one. A text a recipe's wake-gate debounce holds isn't seen: agent-framework 0.28.0 doesn't count it, so the idle can come before that turn. Fires once, and again only after the next `inference:started` or `text` received, or a client's `ready` that finds the host not quiet. A text a wake gate declines still ends in an idle, once nothing has been in flight for 500 ms after its processing; texts that arrive together share one. |
+| `lifecycle` (`phase: "turn-work-done"`) | `texts` | When, after turn work the host has seen (an `inference:started` of an agent that isn't a subagent's, a `text` received, or turn work in flight at a poll or at a client's `ready`), no turn work has been in flight for ≥500 ms. An armed self-restart isn't turn work. Turn work is a turn of an agent that isn't a subagent's run (one assembling, or waiting to retry, included), a wake on its way to a turn, a text whose processing (its modules' `onProcess`) is under way, or an event on the framework's queue. A running background script or subagent run isn't turn work, though a subagent's own request, counted host-wide among gated or parked wakes or on the queue, briefly is. A wake a recipe's wake-gate debounce holds isn't seen: agent-framework 0.30.0 doesn't count it, so `turn-work-done` can come before that turn. `texts` is as for `lifecycle:idle`. Fires once after each stretch of turn work the host sees. Where a stretch ends in `lifecycle:idle` too, `turn-work-done` comes first, since quiet holds only once turn work has ended. |
+| `lifecycle` (`phase: "idle"`) | `texts` | When, after at least one `inference:started` or `text` received (or once a self-restart is armed), every framework agent has read idle with nothing in flight but a background script left running for ≥500 ms. An `inference:started`, a `text` received, arming or cancelling a self-restart, or a client's `ready` that reports turn work or finds the host not quiet after its idle, starts the 500 ms again. `texts` is how many texts the host has received on this connection, all of which this quiet covers. Nothing in flight means no turn the framework counts alive (one assembling, or waiting to retry, included), no gated wake, no event on the framework's queue, no `text` whose processing (every module's `onProcess`) is still under way, no subagent run, and no operator's work still under way: a `command`'s follow-up (such as `/newtopic`'s summary), from whichever entry sent the command; a credential action (such as `/auth login` waiting for its code to be entered, which the Codex subscription's login gives up on after 10 min by default); and an action that holds a session switch off (the Web UI's session-changing actions, a session-changing `panel-request`, a release switch's `quiesce`). A background script left running doesn't hold it: in agent-framework 0.28.0, a script that ends cleanly wakes no one. A text a recipe's wake-gate debounce holds isn't seen: agent-framework 0.30.0 doesn't count it, so the idle can come before that turn. Fires once, and again only after the next `inference:started` or `text` received, or a client's `ready` that finds the host not quiet. A text a wake gate declines still ends in an idle, once nothing has been in flight for 500 ms after its processing; texts that arrive together share one. |
 | `lifecycle` (`phase: "exiting"`) | `reason` | `shutdown:graceful`, `shutdown:immediate`, `command:/quit`, `SIGTERM`, `SIGINT`, `exit-when-idle`, `self-restart`. A crash emits nothing. |
-| `inference:speech` | `agentName, content` | Primary agent only: the text of an inference round that ended without tool calls. Used by `fleet--relay`. |
-| `command-output` | `text, style` | One per line of a `command` reply. A response, not telemetry (see below). |
+| `inference:speech` | `agentName, content` | Primary agent only: the text of an inference round that ended without tool calls, without its thinking or any other block; `""` for such a round with no text. None for a stream whose `inference:started` is `silent`, such as a silent heartbeat's. Used by `fleet--relay`. |
+| `command-output` | `text, style, corrId?` | One per line of a `command` reply, carrying the command's `corrId` when it had one. A response, not telemetry (see below). |
+| `command-done` | `corrId, error?, refused?` | The end of the answer to a `command` that carried a `corrId`, with `error` when the command threw, and `refused: true` when `/update` answered that it didn't do what was asked; its lines say why. Only `/update` marks an answer so, and another command's refusal, such as `/session new` or `/session switch` while a switch is under way, ends with a plain `command-done`. `/update` marks it for its refusals, such as an install with nothing newer offered, a restart whose turns didn't end in time or a `back keep` for a Go back no longer offered, for words it doesn't take, for a check whose read of the registry failed, and for `back` alone when it can't read the Go back offer or asks a host that isn't an install. |
 
 **Responses** — `snapshot`, `lessons-snapshot`, `workspace-mounts-snapshot`,
 `workspace-tree-snapshot`, `workspace-file-snapshot`, `cancel-subagent-result`,
-`panel-response`, `update-response` — each echo `corrId`; `command-output` lines answer a
-`command` and carry none. A response goes only to the connection that sent the
+`panel-response`, `update-response`, `command-done` — each echo `corrId`; `command-output` lines answer a
+`command` and carry its `corrId` when it had one. A response goes only to the connection that sent the
 request: if that connection closes or is replaced while the work is pending,
 the reply is dropped and `headless.log` records its type and the reason.
 Shapes are in `fleet-types.ts`. A
@@ -292,7 +362,7 @@ name it assigned.
 - `lifecycle` is one event type with a `phase` field — subscribe to
   `lifecycle`; `lifecycle:*` does **not** match it.
 
-The nine response types — the eight `corrId` replies and `command-output` —
+The ten response types — the nine `corrId` replies and `command-output` —
 bypass the filter, so a `command` gets its reply even under `[]`. `lifecycle`
 and `inference:speech` do **not**; a narrowed subscription must list them.
 
@@ -380,12 +450,14 @@ prompt. autoStart, autoRestart and `fleet--restart` bypass the check.
 | `fleet--list` | — | One row per known child. |
 | `fleet--status` | `name?` | Detailed record (shows the *requested* subscription, before the forced union below). |
 | `fleet--send` | `name, content` | Send a `text` command. |
-| `fleet--command` | `name, command` | Send a `command`; returns immediately — output arrives as `command-output` events (see `fleet--peek`). |
-| `fleet--peek` | `name, lines?=50` | Last N raw events from the child's 500-event ring buffer. |
+| `fleet--command` | `name, command` | Send a `command`; returns immediately — output arrives as `command-output` events (see `fleet--peek`). For a command that the fleet sent, `/auth` leaves out the credential's two messages, which can hold the provider's words. |
+| `fleet--peek` | `name, lines?=50` | Last N events from the child's 500-event ring buffer, each without a failure's own text: an `error` or `attemptError` at any depth that holds text or an object reads `"left out"`, but for a `tool:failed` event's own `error`, which shows, and `stack`, `providerErrorCode`, an alert's `message` and `data`, and an `errorType` of `safety` are left out. The buffer keeps no streamed chunk (`inference:tokens`). When a round with text ends, this host puts its text into the buffer as an `inference:round_text` (`agentName, content`), just before the event that ended the round. Where the child then sends an `inference:speech` for that round, the speech takes its place. A round whose start this host didn't see has none. A reply that the provider refused at its end can still show in either. A `note` in the result says so. The buffer keeps each event that it holds whole, and holds no `panel-response`, which goes only to its request. |
 | `fleet--kill` | `name` | `shutdown`, wait `gracefulShutdownMs`, SIGTERM, wait `sigtermEscalationMs`, SIGKILL. |
 | `fleet--restart` | `name` | Kill, then relaunch with the same recipe, dataDir, subscription, `env` and `autoRestart`. Cancels a pending automatic restart and starts a fresh retry budget (§4.6), as a `fleet--launch` of the same name does. |
-| `fleet--relay` | `from, to, prefix?` | Send `from`'s last `inference:speech` to `to`. |
-| `fleet--await` | `names[], timeoutMs?=300000, requireAll?=true` | Block until the named children emit `lifecycle:idle`; fails fast on crash/exit, partial result on timeout. A child counts as idle while its last `lifecycle:idle` came after its last `inference:started` and covers every `text` this host has sent it on the connection (`texts`), read again on each of its events and every 200 ms. An idle with no `texts`, from an older child, counts. A text a wake-gate debounce holds can be covered before its turn (the idle row). An adopted or reconnected child counts as idle when its `ready` says `idle`. An await already waiting counts a child that went idle and then exited, or was restarted; one that exits before going idle fails the wait, and so does an await begun after a child has exited. A `command` isn't work: an await before a command's turn starts answers from the earlier idle. |
+| `fleet--relay` | `from, to, prefix?` | Send to `to` the last `inference:speech` this host has had from `from` since its connection to `from` last opened. Refused when that frame is `""`, a round with no text, and while this host has no connection to a `from` that may be running (below). |
+| `fleet--await` | `names[], timeoutMs?=300000, requireAll?=true` | Block until the named children emit `lifecycle:idle`; fails fast on crash/exit and on a child it can't reach (below), partial result on timeout. A child counts as idle while its last `lifecycle:idle` came after its last `inference:started` and covers every `text` this host has sent it on the connection (`texts`), read again on each of its events and every 200 ms. An idle with no `texts`, from an older child, counts. A text a wake-gate debounce holds can be covered before its turn (the idle row). An adopted or reconnected child counts as idle when its `ready` says `idle`. An await already waiting counts a child that went idle and then exited, was restarted or lost its connection; one that exits before going idle fails the wait, and so does an await begun after a child has exited. An await begun on a child this host has no connection to counts no idle from before the loss: only one its next connection brings. A `command` isn't work: an await before a command's turn starts answers from the earlier idle. |
+
+**A closed connection.** A running child's connection is its parent's. When a `ready` child closes it without having said `lifecycle:exiting`, as it does on its deadline for a parent that stopped reading (§1) or when another client connects, the parent connects again at once. The new connection is the child's only once its `ready`, the first line a child writes to each connection, names the recorded pid, within 3 s for the connect and 3 s for the `ready`; until then nothing it carries reaches the parent's record of the child, and the parent then sends `subscribe` with the child's subscription. That closes any other client connected then, so a client attached to a fleet child by hand loses its connection as soon as the parent's comes. The parent doesn't connect again while it is stopping, detaching included, while it is stopping or restarting that child, or once it has seen the child's process end. A connect that fails is logged with its reason. Nothing tries again in the background: each `fleet--send`, `fleet--command`, `fleet--relay` and `fleet--await` for the child, and each of the release switch's `update-request`s to it (§2.1), finding no connection to a child that may be running, tries to connect once, and answers with the reason only if that fails too; one that finds a connect already under way waits for its outcome instead, unless, as for a `fleet--await` already answered by its other children, its answer stops turning on it. If the connection closes again within 30 s of a connect's `ready`, the parent leaves it closed, since another client may hold it, and logs that; until 30 s after that close, those four tools make no connect of their own: unless a connect the switch started is under way, they answer at once, saying so and from when they try again, a `fleet--relay` once a connect under way to its other child has ended. The switch's requests still try then, since a switch sends a child three at most, and a child whose resume can't be sent stays quiesced. A Web UI panel's request (§4.8) doesn't try, since panels poll: it answers 502 with the child's state. A child's reply made while the parent had no connection didn't reach it, so each connect forgets the child's last reply, and `fleet--relay` from it waits for the next one. While the parent has no connection to a child that may be running, `fleet--relay` from it refuses to pass on the reply it holds, which may not be the latest, until it has seen the child's process end.
 
 The conductor is not fed fleet state in its context and is not woken by fleet
 events; it learns about children by calling these tools.
@@ -440,9 +512,14 @@ Every `subscribe` the parent sends passes through `sendToChild`, which (unless
 the list already contains `*`) adds any event the tree reducer needs that no
 existing pattern covers. That set, `REDUCER_REQUIRED_EVENTS`, is derived from
 the reducer's handlers in `src/state/agent-tree-reducer.ts` — adding a handler
-extends it with no recipe edits — plus `usage:updated`, which the host forces.
-A recipe's `subscription` therefore means "events I want *in addition to* what
-rendering needs".
+extends it with no recipe edits — plus the events the host forces:
+`usage:updated`; `window:undone` and `presentation:retracted`, at which
+the Web UI reads the child's panels again; and `inference:started`,
+`inference:stream_resumed`, `inference:tokens`, `inference:tool_calls_yielded`,
+`inference:completed`, `inference:failed`, `inference:aborted` and
+`inference:exhausted`, from which this host assembles each round's text for
+`fleet--peek`. A recipe's `subscription`
+therefore means "events I want *in addition to* what rendering needs".
 
 **Not forced:** `lifecycle` (needed by `fleet--await`), `inference:speech`
 (needed by `fleet--relay`) and `ops:alert`. A narrowed recipe must list the
@@ -515,8 +592,9 @@ ones it wants. `command-output` needs no entry: it bypasses the child's filter
 - **Adopt on start.** For each persisted child whose record allows it (`ready`
   or `starting` with no exit time, or `crashed` by an earlier failed
   adoption): check the pid is alive and the socket path is a socket, connect,
-  re-subscribe, wait for `ready`, and require `ready.pid` to equal the
-  persisted pid (guards against PID reuse). A failure kills nothing and
+  and require the connection's first line to be a `ready` whose `pid` equals
+  the persisted pid (guards against PID reuse) before anything on the
+  connection reaches the record, then re-subscribe. A failure kills nothing and
   removes nothing. If the probe fails, the record's `exitReason` is `adoption
   unresolved; …`, and if the handshake fails, `adopt failed: …`. Either way
   the record stays `starting` while it's from this boot and its PID is in use,
@@ -607,6 +685,6 @@ Behavior of the code as it stands, worth knowing before relying on it:
 ---
 
 **Sources.** `src/headless.ts`, `src/index.ts`, `src/recipe.ts`,
-`src/commands.ts`, `src/tui.ts`, `src/modules/{fleet-types,fleet-module,tui-module,web-ui-module}.ts`,
+`src/commands.ts`, `src/tui.ts`, `src/modules/{fleet-types,fleet-module,fleet-socket-probe,tui-module,web-ui-module}.ts`,
 `src/state/{agent-tree-reducer,fleet-tree-aggregator}.ts`, `src/web/panel-data.ts`.
 Behavior is pinned by the `test/headless-*` and `test/fleet-*` suites.
