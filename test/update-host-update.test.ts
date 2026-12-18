@@ -3,18 +3,20 @@ import * as fs from 'node:fs';
 import { mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, unlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import type { HostModeStatus } from '@animalabs/agent-framework';
+import type { HostModeStatus, ModuleContext } from '@animalabs/agent-framework';
 import { handleCommand } from '../src/commands.js';
+import { WebUiModule, __getSharedServerPortForTests, stopWebUiServer } from '../src/modules/web-ui-module.js';
 import {
   appendJournal, copyLabelPath, installPaths, moveCurrent, readMark, realOrResolved, switchQuiesceReason, writeJsonAtomic,
   type CopyLabel,
 } from '../src/update/contract.js';
 import type { InstallOps } from '../src/update/install.js';
 import { RELEASE_HOST } from '../src/update/launcher.js';
-import type { QuiesceFramework, SwitchFleet } from '../src/update/quiesce.js';
-import { HostUpdate, hostUpdate as theHostUpdate, type HostStop, type UpdateSetup } from '../src/update/update.js';
+import type { SwitchFleet } from '../src/update/quiesce.js';
+import { HostUpdate, hostUpdate as theHostUpdate, type HostStop, type SwitchFramework, type UpdateSetup } from '../src/update/update.js';
 import {
-  COMMAND_WAYS, commandFor, goBackLines, noticeLines, statusLines, type HostQuiet, type ReadCheck, type UpdateStatus,
+  COMMAND_WAYS, PAGE_WAYS, TOOL_WAYS, cliWays, commandFor, goBackLines, noticeLines, pageRequest, statusLines,
+  type HostQuiet, type ReadCheck, type UpdateStatus,
   type UpdateWay,
 } from '../src/web/update-text.js';
 
@@ -50,6 +52,7 @@ function placeCopy(root: string, dataDir: string, from: string, mark: string): v
 
 function fakeFramework(options: {
   holders?: string[]; drainAfter?: number; quiesced?: string; quiesceFails?: Error; resumeFails?: Error; held?: Promise<unknown>;
+  servers?: Array<{ id: string; connected: boolean; closedTab: boolean }>;
 } = {}) {
   const calls: string[] = [];
   const timeouts: Array<number | undefined> = [];
@@ -59,11 +62,11 @@ function fakeFramework(options: {
   const status = (): HostModeStatus => {
     const drained = drainedNow || reads >= (options.drainAfter ?? 0);
     return {
-      ...mode, drained, activeTurns: 0, parkedAdmissions: 0, gatedRequests: 0, backgroundScripts: 0, deferredWrites: 0,
+      ...mode, drained, activeTurns: 0, parkedAdmissions: 0, gatedRequests: 0, backgroundScripts: 0,
       activeTurnAgents: drained ? [] : options.holders ?? [],
     } as HostModeStatus;
   };
-  const framework: QuiesceFramework = {
+  const framework: SwitchFramework = {
     quiesce: async (opts = {}) => {
       if (options.held) await options.held;
       if (options.quiesceFails) throw options.quiesceFails;
@@ -79,6 +82,7 @@ function fakeFramework(options: {
       return status();
     },
     getHostModeStatus: () => { reads += 1; return status(); },
+    listMcplServers: () => options.servers ?? [],
   };
   return { framework, calls, timeouts, drain: () => { drainedNow = true; } };
 }
@@ -125,7 +129,7 @@ function manager(): { ops: InstallOps; runs: string[] } {
 }
 
 function hostUpdate(setup: Partial<UpdateSetup> & {
-  root?: string; dataDir?: string; framework?: QuiesceFramework; frameworks?: () => QuiesceFramework; fleet?: SwitchFleet;
+  root?: string; dataDir?: string; framework?: SwitchFramework; frameworks?: () => SwitchFramework; fleet?: SwitchFleet;
 }, stop?: { supervised: boolean }) {
   const log: string[] = [];
   const stops: Array<{ reason: string; farewell: string }> = [];
@@ -215,7 +219,9 @@ describe('the notice', () => {
     expect(noticeLines(check, '0.12.1', true)).toEqual([
       'connectome-host 0.13.0 is out; this host runs 0.12.1.',
       'None of the releases since this one is breaking.',
-      '0.13.0 needs Bun >=1.5.0: upgrade Bun first, and Update installs nothing until then.',
+      '0.13.0 needs Bun >=1.5.0: upgrade Bun first, and /update install installs nothing until then.',
+      "Going back after a switch keeps the newer data only if 0.12.1 can still read it. If it can't, going back means " +
+        '/update back restore, and what was lived since the switch is set aside.',
       'Notes: https://github.com/anima-research/connectome-host/blob/v0.13.0/CHANGELOG.md',
       'To take it: /update install, then /update restart.',
     ]);
@@ -249,7 +255,7 @@ describe('the notice', () => {
     off.startChecks();
     expect(asked).toHaveLength(2);
     expect(off.status().checks).toBe(false);
-    expect(statusLines(off.status())).toContain("This host doesn't read the registry on its own.");
+    expect(statusLines(off.status())).toContain("This host doesn't read the registry on its own: /update reads it.");
   });
 
   test('a newer release seen later is noticed too, and Update installs what the registry offers then', async () => {
@@ -281,13 +287,22 @@ describe('the notice', () => {
 });
 
 describe('Update', () => {
+  test("tells the page, once it has installed, that its Restart switches to the newest release installed", async () => {
+    const { root, dataDir } = install('0.12.1');
+    const { ops } = manager();
+    const { update } = hostUpdate({ root, dataDir, installOps: ops, fetchManifest: registry({ '0.12.1': {}, '0.13.0': field(false, false) }).fetchManifest });
+    expect(await update.install(PAGE_WAYS)).toEqual({ done: true, lines: [
+      '0.13.0 is installed beside 0.12.1, which keeps running. Restart switches to the newest release installed.',
+    ] });
+  });
+
   test('installs the candidate beside the running release, and asks for no switch', async () => {
     const { root, dataDir } = install('0.12.1');
     const { ops, runs } = manager();
     const { update } = hostUpdate({ root, dataDir, installOps: ops, fetchManifest: registry({ '0.12.1': {}, '0.13.0': field(false, false) }).fetchManifest });
     const answer = await update.install();
     expect(answer).toEqual({ done: true, lines: [
-      '0.13.0 is installed beside 0.12.1, which runs on. Restart switches to the newest release installed: /update restart.',
+      '0.13.0 is installed beside 0.12.1, which keeps running. /update restart switches to the newest release installed.',
     ] });
     expect(runs).toEqual(['npm install --save-exact --no-audit --no-fund @animalabs/connectome-host@0.13.0']);
     expect(readMark(root)).toBeNull();
@@ -301,7 +316,7 @@ describe('Update', () => {
     expect(await floor.update.install()).toEqual({ done: false, lines: [expect.stringContaining('0.13.0 needs Bun >=1.4.3, and this host runs on Bun 1.4.2')] });
     const none = hostUpdate({ root, dataDir, installOps: ops, fetchManifest: registry({ '0.12.1': { deprecated: 'use 0.12.2' }, '0.12.2': { deprecated: 'no' } }).fetchManifest });
     expect(await none.update.install()).toEqual({ done: false, lines: [
-      "No release newer than 0.12.1 is offered, so nothing was installed: Update offers final releases that aren't " +
+      "No release newer than 0.12.1 is offered, so nothing was installed. Update offers only final releases that aren't " +
         'deprecated. 0.12.1 is deprecated on npm (use 0.12.2).',
     ] });
     expect(runs).toEqual([]);
@@ -351,10 +366,10 @@ describe('Restart', () => {
     mkdirSync(join(root, 'releases', '0.14.0'));
     placeRelease(root, 'latest');
     const { framework, calls } = fakeFramework();
-    const { update, stops } = hostUpdate({ root, dataDir, framework }, { supervised: true });
+    const { update, stops } = hostUpdate({ root, dataDir, framework, env: { CONNECTOME_SUPERVISED: '1' } }, { supervised: true });
     const answer = await update.restartToInstalled();
     expect(answer).toEqual({ done: true, lines: [
-      'Stopping to switch to 0.13.0: the host\'s next start does it, which a service set up for updates makes by itself.',
+      'Stopping to switch to 0.13.0. The service starts the host again by itself, and that start does it.',
     ] });
     expect(calls).toEqual(['quiesce']);
     expect(readMark(root)).toMatchObject({ v: 1, to: '0.13.0', why: 'update', at: '2026-10-22T12:00:00.000Z' });
@@ -363,11 +378,61 @@ describe('Restart', () => {
     expect(update.status().restart).toMatchObject({ to: '0.13.0', phase: 'stopping' });
   });
 
-  test("an unsupervised host stops as /quit does, and says to start it again", async () => {
+  test('the mark records the MCPL servers the host has connected when it writes it, and not one that failed or a closed tab, for a switch and a Go back alike', async () => {
+    const servers = [
+      { id: 'heartbeat', connected: true, closedTab: false },
+      { id: 'discord', connected: false, closedTab: false },
+      { id: 'notes', connected: false, closedTab: true },
+    ];
     const { root, dataDir } = install('0.12.1', ['0.13.0']);
-    const { update, stops } = hostUpdate({ root, dataDir }, { supervised: false });
+    const { update } = hostUpdate({ root, dataDir, framework: fakeFramework({ servers }).framework }, { supervised: true });
+    expect((await update.restartToInstalled()).done).toBe(true);
+    expect(readMark(root)).toMatchObject({ to: '0.13.0', why: 'update', connected: ['heartbeat'] });
+    const back = install('0.13.0', ['0.12.1']);
+    placeCopy(back.root, back.dataDir, '0.12.1', 'm1');
+    const going = hostUpdate({ root: back.root, dataDir: back.dataDir, framework: fakeFramework({ servers }).framework, running: '0.13.0' }, { supervised: true }).update;
+    expect((await going.goBack(true)).done).toBe(true);
+    expect(readMark(back.root)).toMatchObject({ to: '0.12.1', why: 'go-back', connected: ['heartbeat'] });
+  });
+
+  test('the mark records the servers connected when the host stops, after the wait for turns or at stop now, not those connected when the restart was asked', async () => {
+    for (const stop of ['after the wait', 'stop now'] as const) {
+      const servers = [
+        { id: 'heartbeat', connected: true, closedTab: false },
+        { id: 'discord', connected: false, closedTab: false },
+      ];
+      const { root, dataDir } = install('0.12.1', ['0.13.0']);
+      const { framework, drain } = fakeFramework({ holders: ['alice'], drainAfter: Infinity, servers });
+      const { update } = hostUpdate({ root, dataDir, framework }, { supervised: true });
+      expect((await update.restartToInstalled()).done).toBe(false);
+      servers[0]!.connected = false;
+      servers[1]!.connected = true;
+      if (stop === 'after the wait') {
+        drain();
+        expect((await update.waitLonger()).done).toBe(true);
+      } else {
+        expect((await update.stopNow()).done).toBe(true);
+      }
+      expect(readMark(root)).toMatchObject({ to: '0.13.0', why: 'update', connected: ['discord'] });
+    }
+  });
+
+  test("an unsupervised host stops as /quit does, and says to start it again", async () => {
+    for (const env of [{}, { CONNECTOME_SUPERVISED: '1' }]) {
+      const { root, dataDir } = install('0.12.1', ['0.13.0']);
+      const { update, stops } = hostUpdate({ root, dataDir, env }, { supervised: false });
+      expect((await update.restartToInstalled()).lines).toEqual([
+        'Stopping to switch to 0.13.0. Once the host has stopped, start it again: that start does it.',
+      ]);
+      expect(stops).toHaveLength(1);
+    }
+  });
+
+  test("a headless host started without the service's line says its next start does the switch, which a service set up for updates makes by itself", async () => {
+    const { root, dataDir } = install('0.12.1', ['0.13.0']);
+    const { update, stops } = hostUpdate({ root, dataDir, env: {} }, { supervised: true });
     expect((await update.restartToInstalled()).lines).toEqual([
-      'Stopping to switch to 0.13.0: once it has stopped, start the host again, and that start does it.',
+      'Stopping to switch to 0.13.0. The host\'s next start does it, and a service set up for updates starts the host by itself.',
     ]);
     expect(stops).toHaveLength(1);
   });
@@ -524,14 +589,14 @@ describe('Restart', () => {
     expect(await failing.resume()).toEqual({ done: false, lines: [
       "No restart is waiting, and the switch's quiesce couldn't be ended.",
       expect.stringMatching(/^this host: it stays quiesced, since agent-framework refused its resume \(it would wedge\)/),
-      "For a host still quiesced, /update restart resume tries again, as does the host's next start.",
+      "If a host is still quiesced, /update restart resume tries again, and so does the host's next start.",
     ] });
     const kid: SwitchFleet = { runningChildren: () => [{ name: 'kid' }], requestSwitch: async () => ({ ok: true, data: { resumed: true } }) };
     const partly = hostUpdate({ root, dataDir, framework: stuck.framework, fleet: kid }, { supervised: true }).update;
     expect(await partly.resume()).toEqual({ done: false, lines: [
       "The switch's quiesce is ended on kid, but not on every host.",
       expect.stringMatching(/^this host: it stays quiesced, since agent-framework refused its resume \(it would wedge\)/),
-      "For a host still quiesced, /update restart resume tries again, as does the host's next start.",
+      "If a host is still quiesced, /update restart resume tries again, and so does the host's next start.",
     ] });
     expect(hostUpdate({ framework: stuck.framework }).update.status().switchQuiesceLeft).toBe(false);
   });
@@ -597,7 +662,7 @@ describe('Restart', () => {
           'such as try later or the next start, can succeed once that is resolved.',
         "busy: it's serving, though agent-framework's resume failed after the quiesce ended: EIO.",
         'gone: its socket closed.',
-        "For a host still quiesced, /update restart resume tries again, as does the host's next start.",
+        "If a host is still quiesced, /update restart resume tries again, and so does the host's next start.",
       ],
     });
   });
@@ -618,7 +683,7 @@ describe('Restart', () => {
   test("a mark in place whose sync fails still stops the host, and the farewell names the failed sync", async () => {
     const { root, dataDir } = install('0.12.1', ['0.13.0']);
     const { framework, calls } = fakeFramework();
-    const { update, stops } = hostUpdate({ root, dataDir, framework }, { supervised: true });
+    const { update, stops } = hostUpdate({ root, dataDir, framework, env: { CONNECTOME_SUPERVISED: '1' } }, { supervised: true });
     const spies = failSyncAfterRenameTo(installPaths(root).mark);
     let answer;
     try {
@@ -626,9 +691,8 @@ describe('Restart', () => {
     } finally {
       for (const spy of spies) spy.mockRestore();
     }
-    const farewell = "Stopping to switch to 0.13.0: the host's next start does it, which a service set up for updates makes by " +
-      'itself. The request is written, though syncing it to the disk failed (EIO: i/o error, fsync), so a power cut could ' +
-      'still undo it.';
+    const farewell = 'Stopping to switch to 0.13.0. The service starts the host again by itself, and that start does it. The ' +
+      'request is written, though syncing it to the disk failed (EIO: i/o error, fsync), so a power cut could still undo it.';
     expect(answer).toEqual({ done: true, lines: [farewell] });
     expect(readMark(root)).toMatchObject({ to: '0.13.0', why: 'update' });
     expect(calls).toEqual(['quiesce']);
@@ -669,10 +733,14 @@ describe('Restart', () => {
   test("is refused with nothing newer installed, with no stop to use, before this host's commit, or during an install", async () => {
     const { root, dataDir } = install('0.12.1', ['0.11.0']);
     expect((await hostUpdate({ root, dataDir }, { supervised: true }).update.restartToInstalled()).lines)
-      .toEqual(['No release newer than 0.12.1 is installed: Update installs one first.']);
+      .toEqual(['No release newer than 0.12.1 is installed: /update install installs one first.']);
+    for (const ways of [cliWays('connectome'), TOOL_WAYS]) {
+      expect((await hostUpdate({ root, dataDir }, { supervised: true }).update.restartToInstalled(undefined, ways)).lines)
+        .toEqual([`No release newer than 0.12.1 is installed: ${ways.install} installs one first.`]);
+    }
     placeRelease(root, '0.13.0');
     expect((await hostUpdate({ root, dataDir }).update.restartToInstalled()).lines)
-      .toEqual([expect.stringContaining('This host has no stop a restart can use')]);
+      .toEqual([expect.stringContaining('This host has no stop that a restart can use')]);
     moveCurrent(root, '0.11.0');
     expect((await hostUpdate({ root, dataDir }, { supervised: true }).update.restartToInstalled()).lines)
       .toEqual([expect.stringContaining("This host runs 0.12.1, and the install's data runs on 0.11.0")]);
@@ -752,12 +820,16 @@ describe('Go back', () => {
     expect(update.status().goBack).toEqual({ to: '0.12.1', since: '2026-10-20T10:00:00.000Z' });
     expect(goBackLines(update.status())).toEqual([
       'Going back to 0.12.1, whose data the copy holds as it was at 2026-10-20T10:00:00.000Z. Two ways:',
-      "- /update back keep: 0.12.1 runs on the data as it is now, so residents lose nothing. If 0.12.1 can't read it, " +
-        'its start goes back to 0.13.0 by itself, and /update back restore is the way then.',
-      '- /update back restore: the copy is restored, and everything since 2026-10-20T10:00:00.000Z is set aside, not ' +
-        'deleted. For residents, that is everything they have lived since then. The host comes back quiesced or serving ' +
-        "as the copy holds it, so a quiesce made since then doesn't come back.",
-      'Either way the host quiesces first, as Restart does.',
+      '- /update back keep: 0.12.1 runs on the data as it is now, so residents lose nothing. It comes back as the ' +
+        'host is now: answering new turns, or holding them if its operator quiesced it. But a switch\'s quiesce ' +
+        'that was left behind ends at that start. If 0.12.1 can\'t read the data, its start goes back to 0.13.0 by itself, and ' +
+        '/update back restore is the way then.',
+      '- /update back restore: the copy is restored, and everything since 2026-10-20T10:00:00.000Z is set aside, ' +
+        'not deleted. For residents, that is everything they have lived since then. The host comes back answering ' +
+        'new turns, unless its operator had quiesced it, from the Web UI or through an MCPL server, before the ' +
+        'Restart that took the copy. Then it comes back holding them, and clicking "⏸ quiesced" in the Web UI\'s top bar ' +
+        'lets them through. Whether it\'s quiesced now makes no difference.',
+      'Either way new turns are held first, and turns in progress get up to 2 min to end, as Restart does.',
     ]);
     expect(statusLines(update.status())).toContain('Going back to 0.12.1 is offered, with the copy of its data taken ' +
       '2026-10-20T10:00:00.000Z: /update back says what each way does.');
@@ -784,6 +856,40 @@ describe('Go back', () => {
 describe('the last switch', () => {
   const line = (step: string, outcome: string, extra: Record<string, unknown> = {}) =>
     ({ at: '2026-10-21T09:00:00.000Z', step, from: '0.12.1', to: '0.13.0', outcome, mark: 'm1', ...extra }) as Parameters<typeof appendJournal>[1];
+
+  test('names the agent that asked for the switch, however it ended, and nobody where no agent asked', () => {
+    const { root, dataDir } = install('0.12.1');
+    const lines = () => statusLines(hostUpdate({ root, dataDir }).update.status()).join('\n');
+    appendJournal(root, line('copy', 'ok', { by: 'resident' }));
+    appendJournal(root, line('trial-start', 'ok', { by: 'resident' }));
+    appendJournal(root, { at: '2026-10-21T09:05:00.000Z', step: 'commit', from: '0.12.1', to: '0.13.0', outcome: 'ok' });
+    expect(lines()).toContain('Last switch: 0.12.1 to 0.13.0, committed at 2026-10-21T09:05:00.000Z, asked for by resident.');
+    appendJournal(root, line('children-check', 'refused', { reason: 'fleet children are still running: kid', mark: 'm2', by: 'other' }));
+    expect(lines()).toContain('Last request: to 0.13.0, asked for by other, didn\'t go ahead at 2026-10-21T09:00:00.000Z: ' +
+      'fleet children are still running: kid');
+    appendJournal(root, { at: '2026-10-21T09:10:00.000Z', step: 'fallback', from: '0.13.0', to: '0.12.1', outcome: 'ok',
+      reason: '0.13.0 ended before its commit', mark: 'm3', by: 'resident' });
+    expect(lines()).toContain('Last switch: 0.12.1 came back with its data at 2026-10-21T09:10:00.000Z, from a try of 0.13.0, ' +
+      'asked for by resident: 0.13.0 ended before its commit.');
+    appendJournal(root, line('trial-start', 'ok', { mark: 'm4' }));
+    appendJournal(root, { at: '2026-10-21T09:15:00.000Z', step: 'commit', from: '0.12.1', to: '0.13.0', outcome: 'ok' });
+    expect(lines()).toContain('Last switch: 0.12.1 to 0.13.0, committed at 2026-10-21T09:15:00.000Z.');
+    expect(lines()).not.toContain('asked for by');
+  });
+
+  test("a refused request's reason reaches the agent as the person's to act on, and the person as it is", () => {
+    const { root, dataDir } = install('0.12.1');
+    const reason = "/srv/data can't be read, written and searched by this process (EACCES), and an update changes what's " +
+      'in it, and syncs it. Give this user read, write and search on it';
+    appendJournal(root, line('children-check', 'refused', { reason }));
+    const status = hostUpdate({ root, dataDir }).update.status();
+    const agent = statusLines(status, TOOL_WAYS);
+    const at = agent.findIndex((said) => said.startsWith('Last request:'));
+    expect(agent[at]).toEndWith(reason);
+    expect(agent[at + 1]).toBe("That reason is your host's, written to the person who runs it: what it asks of that person is " +
+      'theirs to do, so pass it on.');
+    expect(statusLines(status, COMMAND_WAYS).join('\n')).not.toContain('pass it on');
+  });
 
   test('is the journal\'s last commit, fallback or refusal', () => {
     const { root, dataDir } = install('0.12.1');
@@ -833,8 +939,8 @@ describe('the last switch', () => {
     expect(status.lastSwitch).toMatchObject({ outcome: 'fell-back', trialLog: ['connecting lost', 'Fatal error: Error: no server'] });
     const lines = statusLines(status);
     const at = lines.indexOf('Last switch: 0.12.1 came back with its data at 2026-10-21T09:00:00.000Z, from a try of ' +
-      '0.13.0: 0.13.0 ended before its commit. What 0.13.0 wrote last, as it kept it (the service\'s log, or the terminal ' +
-      'it was started in, also has what this leaves out, such as an error Bun reported itself):');
+      '0.13.0: 0.13.0 ended before its commit. What 0.13.0 wrote last, as it kept it. The service\'s log, or the terminal ' +
+      'it was started in, also has what this leaves out, such as an error that Bun reported itself:');
     expect(at).toBeGreaterThanOrEqual(0);
     expect(lines.slice(at + 1, at + 3)).toEqual(['  connecting lost', '  Fatal error: Error: no server']);
     writeJsonAtomic(installPaths(root).trialLog, { ...log, v: 2 });
@@ -851,7 +957,7 @@ test('nothing it reads can make the status throw', () => {
   expect(status.lastSwitch).toBeNull();
   expect(status.problems).toEqual([expect.stringContaining("the last switch: Line 1 of the journal")]);
   expect(readFileSync(installPaths(root).journal, 'utf-8')).toBe('not json\n');
-  const framework: QuiesceFramework = { ...fakeFramework().framework, getHostModeStatus: () => { throw new Error('it has stopped'); } };
+  const framework: SwitchFramework = { ...fakeFramework().framework, getHostModeStatus: () => { throw new Error('it has stopped'); } };
   rmSync(join(root, 'releases'), { recursive: true });
   writeFileSync(join(root, 'releases'), '');
   mkdirSync(installPaths(root).copy, { recursive: true });
@@ -869,11 +975,15 @@ test('nothing it reads can make the status throw', () => {
 test("/update's text names an install and a restart under way, and what's installed", () => {
   const base: UpdateStatus = {
     running: '0.12.1', install: true, checks: true, check: null, installing: null, lastInstall: null, installed: null,
-    goBack: null, restart: null, operatorQuiesced: null, switchQuiesceLeft: false, lastSwitch: null, problems: [],
+    goBack: null, restart: null, armed: null, armedDropped: null, operatorQuiesced: null, switchQuiesceLeft: false,
+    lastSwitch: null, problems: [],
   };
-  expect(statusLines(base)).toEqual(['connectome-host 0.12.1.', "The registry hasn't been read yet."]);
+  expect(statusLines(base)).toEqual(['connectome-host 0.12.1.', "The registry hasn't been read yet: /update reads it."]);
   expect(statusLines({ ...base, installing: '0.13.0', installed: '0.12.2' }).slice(2))
-    .toEqual(['Installing 0.13.0.', '0.12.2 is installed: /update restart switches to it.']);
+    .toEqual(['Installing 0.13.0.', '0.12.2 is installed: /update restart switches to it.',
+      "Going back after a switch keeps the newer data only if 0.12.1 can still read it. If it can't, going back means " +
+        '/update back restore, and what was lived since the switch is set aside.',
+      'Notes: https://github.com/anima-research/connectome-host/blob/v0.12.2/CHANGELOG.md']);
   const fellBack = { outcome: 'fell-back', from: '0.12.1', to: '0.12.2', at: '2026-10-24T03:00:00.000Z', reason: '0.12.2 ended before its commit', trialLog: null } as const;
   expect(statusLines({ ...base, installed: '0.12.2', lastSwitch: fellBack })).toContain(
     '0.12.2 is installed, and ended before its commit at its last try: /update restart tries it again.');
@@ -904,10 +1014,11 @@ test("/update's text names an install and a restart under way, and what's instal
 
 describe('/update', () => {
   test('routes each request to its own call, and answers anything else with its usage', async () => {
+    const { fetchManifest, asked } = registry({ '0.12.1': {} });
     theHostUpdate.configure({
       here: null, running: '0.12.1', env: { CONNECTOME_UPDATE_CHECK: '0' },
       host: { framework: () => fakeFramework().framework, fleet: () => null },
-      fetchManifest: registry({ '0.12.1': {} }).fetchManifest, now: () => new Date('2026-10-22T12:00:00.000Z'),
+      fetchManifest, now: () => new Date('2026-10-22T12:00:00.000Z'),
     });
     const app = { framework: {} } as unknown as Parameters<typeof handleCommand>[1];
     const run = async (line: string) => {
@@ -915,11 +1026,16 @@ describe('/update', () => {
       return [...result.lines, ...(result.asyncWork ? (await result.asyncWork).lines : [])].map((l) => l.text);
     };
     const notInstall = expect.stringContaining("wasn't started through an install's entry point");
-    expect(await run('/update')).toEqual([
+    const state = [
       'Reading the registry…', 'connectome-host 0.12.1.',
       "No newer release is offered (read at 2026-10-22T12:00:00.000Z): Update offers final releases that aren't deprecated.",
       notInstall,
-    ]);
+    ];
+    expect(await run('/update')).toEqual(state);
+    const reads = asked.length;
+    expect(await run('/update check')).toEqual(state);
+    expect(asked.length).toBeGreaterThan(reads);
+    expect((await run('/help')).join('\n')).toContain('(subcommands: check | install | restart');
     expect(await run('/update back')).toEqual([notInstall]);
     const answer = { done: false, lines: ['answered'] };
     const calls: string[] = [];
@@ -934,18 +1050,18 @@ describe('/update', () => {
     try {
       const shown: UpdateStatus = {
         running: '0.12.1', install: true, checks: true, check: null, installing: null, lastInstall: null, installed: '0.13.1',
-        goBack: { to: '0.12.0', since: 'then' }, restart: null, operatorQuiesced: null, switchQuiesceLeft: false, lastSwitch: null,
-        problems: [],
+        goBack: { to: '0.12.0', since: 'then' }, restart: null, armed: null, armedDropped: null, operatorQuiesced: null,
+        switchQuiesceLeft: false, lastSwitch: null, problems: [],
       };
-      const ways = (Object.keys(COMMAND_WAYS) as UpdateWay[]).filter((way) => way !== 'back' && way !== 'check');
+      const ways = (Object.keys(COMMAND_WAYS) as UpdateWay[]).filter((way) => !['back', 'check', 'reader'].includes(way));
       for (const way of ways) expect((await run(commandFor(way, shown)!)).at(-1)).toBe('answered');
       expect(calls).toEqual(['install', 'restart 0.13.1', 'wait', 'now', 'resume', 'back true 0.12.0', 'back false 0.12.0']);
       for (const line of ['/update restart', '/update back keep', '/update restart 0.13.1-rc.1', '/update back restore 0.12.0-rc.2']) {
         expect((await run(line)).at(-1)).toBe('answered');
       }
       expect(calls.slice(-4)).toEqual(['restart undefined', 'back true undefined', 'restart 0.13.1-rc.1', 'back false 0.12.0-rc.2']);
-      const usage = 'Usage: /update [install | restart [wait | now | resume | <version>] | back [(keep | restore) [<version>]]]';
-      for (const line of ['/update bogus', '/update install now', '/update restart soon', '/update back later',
+      const usage = 'Usage: /update [check | install | restart [wait | now | resume | <version>] | back [(keep | restore) [<version>]]]';
+      for (const line of ['/update bogus', '/update check now', '/update install now', '/update restart soon', '/update back later',
         '/update restart now please', '/update restart 0.13.1 now', '/update back keep soon', '/update back 0.12.0',
         '/update back keep 0.12.0 now']) {
         expect(await run(line)).toEqual([usage]);
@@ -955,5 +1071,99 @@ describe('/update', () => {
       for (const spy of spies) spy.mockRestore();
     }
   });
+
+  test('an answer that says it didn\'t do what was asked comes back refused, a check that couldn\'t read the registry included, and one that did doesn\'t', async () => {
+    const configure = (fetchManifest: typeof fetch) => theHostUpdate.configure({
+      here: null, running: '0.12.1', env: { CONNECTOME_UPDATE_CHECK: '0' },
+      host: { framework: () => fakeFramework().framework, fleet: () => null },
+      fetchManifest, now: () => new Date('2026-10-22T12:00:00.000Z'),
+    });
+    const app = { framework: {} } as unknown as Parameters<typeof handleCommand>[1];
+    const followUp = (line: string) => handleCommand(line, app).asyncWork!;
+    configure(registry({ '0.12.1': {}, '0.13.0': {} }).fetchManifest);
+    expect((await followUp('/update check')).refused).toBeUndefined();
+    const notInstall = await followUp('/update install');
+    expect(notInstall.refused).toBe(true);
+    expect(notInstall.lines[0]!.text).toContain("wasn't started through an install's entry point");
+    expect(handleCommand('/update bogus', app)).toMatchObject({ refused: true, lines: [{ text: expect.stringContaining('Usage: /update') }] });
+    configure(registry({}, 503).fetchManifest);
+    for (const line of ['/update check', '/update']) {
+      const unread = await followUp(line);
+      expect(unread.refused).toBe(true);
+      expect(unread.lines.map((l) => l.text)).toContainEqual(expect.stringContaining('Reading the registry failed at'));
+    }
+  });
+
+  test('back is refused where it can\'t say whether a Go back is offered, at a host that isn\'t an install too, and not where it says', () => {
+    const { root, dataDir } = install('0.13.0', ['0.12.1']);
+    const configure = (here: UpdateSetup['here']) => theHostUpdate.configure({
+      here, running: '0.13.0', env: { CONNECTOME_UPDATE_CHECK: '0' },
+      host: { framework: () => fakeFramework().framework, fleet: () => null }, fetchManifest: registry({}).fetchManifest,
+    });
+    const app = { framework: {} } as unknown as Parameters<typeof handleCommand>[1];
+    const back = () => handleCommand('/update back', app);
+    configure(null);
+    expect(back()).toMatchObject({ refused: true, lines: [{ text: expect.stringContaining("wasn't started through an install's entry point") }] });
+    configure({ root, release: '0.13.0' });
+    expect(back().refused).toBeUndefined();
+    expect(back().lines[0]!.text).toStartWith('No Go back is offered');
+    placeCopy(root, dataDir, '0.12.1', 'm1');
+    expect(back().refused).toBeUndefined();
+    expect(back().lines[0]!.text).toStartWith('Going back to 0.12.1');
+    writeFileSync(copyLabelPath(installPaths(root).copy), 'not json');
+    expect(back()).toMatchObject({ refused: true, lines: [{ text: expect.stringMatching(/^Whether a Go back is offered can't be told: ./) }] });
+  });
 });
 
+describe("the page's own Update controls", () => {
+  test("a Restart the page sends, with nothing newer installed by then, names the page's Update", async () => {
+    const { root, dataDir } = install('0.12.1', ['0.11.0']);
+    const local = hostUpdate({ root, dataDir }, { supervised: true }).update;
+    const restart = spyOn(theHostUpdate, 'restartToInstalled')
+      .mockImplementation((expected, ways) => local.restartToInstalled(expected, ways));
+    const page = mkdtempSync(join(tmpdir(), 'webui-update-'));
+    dirs.push(page);
+    writeFileSync(join(page, 'index.html'), '<!doctype html><title>t</title>');
+    const module = new WebUiModule({ port: 0, host: '127.0.0.1', basicAuth: { username: 'u', password: 'p' }, staticDir: page });
+    await module.start({} as ModuleContext);
+    const cm = { getAllMessages: () => [], currentBranch: () => ({ id: 'b1', name: 'main' }) };
+    const agent = { name: 'main', model: 'test-model', state: { status: 'idle' }, getContextManager: () => cm };
+    module.setApp({
+      framework: {
+        getAllAgents: () => [agent], getAgent: () => agent, getAllModules: () => [], getModule: () => undefined,
+        getSessionUsage: () => { throw new Error('no usage here'); }, onTrace: () => () => {},
+        getHostModeStatus: () => ({ quiesced: false }),
+      },
+      frameworkSessionId: 's1',
+      sessionManager: { getActiveSession: () => ({ id: 's1', name: 'first', manuallyNamed: true }), findSession: () => undefined },
+      recipe: { name: 'test', agent: { name: 'main' } },
+      branchState: { checkpoints: new Map(), undoStack: [], redoStack: [] },
+      switchSession: async () => {},
+      switching: false,
+    } as never);
+    const port = __getSharedServerPortForTests()!;
+    const ws = new WebSocket(`ws://127.0.0.1:${port}/ws`, {
+      headers: { origin: `http://127.0.0.1:${port}`, authorization: `Basic ${Buffer.from('u:p').toString('base64')}` },
+    } as unknown as undefined);
+    try {
+      const results: Array<{ lines: Array<{ text: string }> }> = [];
+      const done = new Promise<void>((resolve) => ws.addEventListener('message', (event) => {
+        const reply = JSON.parse(String(event.data)) as { type: string; corrId?: string; lines?: Array<{ text: string }> };
+        if (reply.type === 'command-result' && reply.lines) results.push({ lines: reply.lines });
+        if (results.length === 2) resolve();
+      }));
+      await new Promise((resolve) => ws.addEventListener('open', resolve));
+      const shown = { installed: '0.13.0' } as UpdateStatus;
+      ws.send(JSON.stringify(pageRequest('restart', shown)));
+      await done;
+      expect(results[1]!.lines.map((line) => line.text))
+        .toEqual([`No release newer than 0.12.1 is installed: ${PAGE_WAYS.install} installs one first.`]);
+      expect(restart).toHaveBeenCalledTimes(1);
+    } finally {
+      ws.close();
+      restart.mockRestore();
+      await module.stop();
+      await stopWebUiServer();
+    }
+  });
+});
