@@ -228,8 +228,17 @@ export interface ReviewAssemblyScope {
   readonly reads: CompileRead[];
 }
 
-function renderPack(dna: string, tag: string, core: string): string {
-  return dna + '\n# Active Core Memory (' + tag + ')\n\n' + core;
+/**
+ * The memory pack of the system text: the DNA under its heading (prompts.dnaPreamble), then the core files under
+ * theirs (prompts.corePreamble, which a recipe may have name the generation, {tag}), each file under "## core/<path>.md".
+ */
+function renderPack(dna: string, tag: string, core: string, p: ReviewPrompts): string {
+  return renderPackDna(dna, p) + '\n' + p.text('corePreamble', { tag }) + '\n\n' + core;
+}
+
+/** How the pack opens: the DNA under its heading. A formatted request that does not open so carries no verified DNA. */
+function renderPackDna(dna: string, p: ReviewPrompts): string {
+  return p.text('dnaPreamble') + '\n\n' + dna;
 }
 
 /**
@@ -735,7 +744,7 @@ export class BundleMemoryCoordinator {
     if (dna.sha256 !== this.generationDnaSha ||
         core.sha256 !== generation.coreSha256)
       throw this.packError('Snapshot differs from memory generation');
-    return renderPack(dna.text, generation.tag, core.text);
+    return renderPack(dna.text, generation.tag, core.text, this.reviewPrompts);
   }
 
   /**
@@ -800,7 +809,7 @@ export class BundleMemoryCoordinator {
     const dna = this.refreshAndVerifyDna();
     if (!dna.ok) throw new Error('Verified DNA unavailable');
     const expected = this.pack(); // diagnose an unavailable pack before inspecting the request
-    if (typeof text !== 'string' || !text.trimStart().startsWith(dna.text.trim())) {
+    if (typeof text !== 'string' || !text.trimStart().startsWith(renderPackDna(dna.text, this.reviewPrompts).trim())) {
       if (!this.formattedDnaAlertActive) {
         this.formattedDnaAlertActive = true;
         this.notify('bundle-request-dna-missing', this.agentName, 'Refusing inference: verified DNA missing from formatted request');

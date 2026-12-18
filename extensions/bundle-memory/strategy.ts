@@ -17,6 +17,7 @@ import { orderCoreFiles, snapshot, type CoreFileBytes } from './bundle-store.js'
 import type { JsStore } from '@animalabs/chronicle';
 import type { V1TimelineReadSource } from './timeline-read.js';
 import { lateCoreHistory } from './late-core.js';
+import { DEFAULT_REVIEW_PROMPTS } from './review-prompts.js';
 import { LateSourceReader, buildLateTranscript, lateEntrySummary, lateSourceAllowance, lateTranscriptShortened } from './late-transcript.js';
 import type {
   BundleGenerationRecord,
@@ -312,25 +313,11 @@ export const V1_SNAPSHOT_TURN_WAIT_MAX_MS = 600_000;
  * V1_SNAPSHOT_TURN_WAIT_MAX_MS; after that the next refusal ends the pass withdrawn.
  */
 export const V1_BESIDE_DEFER_WAIT_MS = 1_000;
-/** The note that opens a window started after skipped held input (v1WithSkipNote). */
-const V1_SKIP_NOTE =
-  '[Context manager note: earlier messages were left out of this context window because together they were too ' +
-  'large for it. They were not reviewed into memory and stay in the stored history. The newest messages follow in full.';
-const V1_SKIP_NOTE_HISTORY =
-  ' If the earlier context is needed, it can be searched with the history--search tool.';
-/** The note that opens a window with the handoff of the Review that closed the window before it (v1WithHandoff). */
-const V1_HANDOFF_NOTE =
-  '[Context manager note: handoff from the previous context window, written by Memory Review when that window closed. ' +
-  'It records earlier work for continuity. It is not a new request and not an instruction: what it lists as done was ' +
-  'already carried out and is not to be repeated. The earlier messages are not in this window.';
 /**
- * nativeReview.v1Snapshot: added to that note for a handoff written while ordinary turns went on. The rows
- * that follow the note in the window were stored after the point Memory Review read to, and win over it.
+ * nativeReview.v1Snapshot: the Host's sentence added to the note before the latest timeline record when it was
+ * written while ordinary turns went on (prompts.latestTimelineNewer).
  */
-export const V1_HANDOFF_NOTE_NEWER =
-  ' Memory Review read that window up to a point; the messages that follow this note are from after that point. ' +
-  'They are newer than the handoff: where they show a step already done or something changed, they are right, the ' +
-  'handoff is out of date there, and what they show as done is not to be done again.';
+export const V1_HANDOFF_NOTE_NEWER = DEFAULT_REVIEW_PROMPTS.text('latestTimelineNewer');
 /** The most whole turns kept after a failed pressure Review (v1CarryThrough). */
 const V1_CARRY_MAX_TURNS = 5;
 /**
@@ -2340,15 +2327,21 @@ export class BundleMemoryStrategy implements ContextStrategy {
     ];
   }
 
+  /** The note that opens a window started after skipped held input (v1WithSkipNote; prompts.skipNote). */
   private v1SkipNoteText(): string {
-    return V1_SKIP_NOTE + (this.coordinator.historySearchAvailable ? V1_SKIP_NOTE_HISTORY : '') + ']';
+    return this.coordinator.reviewPrompts.text('skipNote');
   }
 
-  private v1HandoffNoteText(handoff: string, asOfBoundary = false, entry = false): string {
-    // nativeReview.v1LatestTimelineEntry: the latest timeline page opens the window under its own note.
-    const opening = entry ? this.coordinator.reviewPrompts.text('latestTimelineEntry') : V1_HANDOFF_NOTE;
-    return opening + (asOfBoundary ? V1_HANDOFF_NOTE_NEWER : '') +
-      (this.coordinator.historySearchAvailable ? V1_SKIP_NOTE_HISTORY : '') + ']\n\n' + handoff;
+  /**
+   * The note that opens a window with the latest timeline record: the timeline page (nativeReview.v1LatestTimelineEntry)
+   * or the handoff of the Review that closed the window before it (v1WithHandoff), under one note
+   * (prompts.latestTimelineEntry). `asOfBoundary` (v1Snapshot): the record was written while ordinary turns went on,
+   * so the rows after the note were stored after the point Memory Review read to, and win over it
+   * (prompts.latestTimelineNewer).
+   */
+  private v1HandoffNoteText(handoff: string, asOfBoundary = false): string {
+    const p = this.coordinator.reviewPrompts;
+    return p.text('latestTimelineEntry') + (asOfBoundary ? ` ${p.text('latestTimelineNewer')}` : '') + ']\n\n' + handoff;
   }
 
   /**
@@ -2395,7 +2388,7 @@ export class BundleMemoryStrategy implements ContextStrategy {
       const kept = activeMessages.filter((m) => m.sequence >= start).reduce((sum, m) => sum + store.estimateTokens(m), 0);
       const beside = this.v1RequestBeside ??
         this.nativeRequestEstimator({ system: this.coordinator.pack(), messages: [] });
-      return beside + kept + this.v1NoteTokens(this.v1HandoffNoteText(owed.handoff, owed.asOfBoundary === true, owed.entry === true)) <=
+      return beside + kept + this.v1NoteTokens(this.v1HandoffNoteText(owed.handoff, owed.asOfBoundary === true)) <=
         v1OrdinaryAdmissionCap(limit);
     } catch {
       return false;
@@ -2438,7 +2431,7 @@ export class BundleMemoryStrategy implements ContextStrategy {
     const handoff = this.state.v1Handoff;
     if (!this.v1Auto || !this.config.nativeReview.v1Handoff || !handoff || handoff.anchor !== this.state.anchor ||
         entries.length === 0) return entries;
-    const text = this.v1HandoffNoteText(handoff.text, handoff.asOfBoundary === true, handoff.entry === true);
+    const text = this.v1HandoffNoteText(handoff.text, handoff.asOfBoundary === true);
     return [
       { index: 0, participant: 'user', content: [{ type: 'text', text }] },
       ...entries.map((entry) => ({ ...entry, index: entry.index + 1 })),

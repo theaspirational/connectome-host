@@ -191,7 +191,7 @@ describe('ownerAdoption: an owner DNA/core edit at stop/start', () => {
     expect(history()).toEqual(before);
     expect(a.coordinator.pack()).toContain('Rule two (owner edit).');
     expect(a.coordinator.pack()).toContain('Owner core v0.');
-    expect(a.coordinator.pack(true)).toContain('(gen.1)');
+    expect(a.coordinator.getPendingGeneration()?.tag).toBe('gen.1');
     expect(a.coordinator.pack(true)).toContain('Owner core v1.');
     // Receipts: stderr and the stored record; the notice reaches a sink only
     // when one is bound before the strategy starts (as here, not at a cold Host start).

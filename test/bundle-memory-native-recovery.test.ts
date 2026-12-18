@@ -766,7 +766,8 @@ describe.if(HAS_SHARED_ROUND)('native Review recovery of a missed window (script
   }, 120_000);
 
   test('a Review request is assembled on the active generation: no pending pack is gathered for it while turns are paused, and an ordinary gather is neither borrowed nor replaced', async () => {
-    const h = await harness();
+    // The pack names its generation only where the recipe's core heading asks for it.
+    const h = await harness({ prompts: { corePreamble: '# Core memory ({tag})\nYou change it only during Memory Review.' } });
     await h.say('We now meet on Thursdays.');
     const active = h.coordinator.getActiveGeneration();
     const pending: PendingGeneration = {

@@ -115,8 +115,9 @@ function extractToolResults(req: ProviderRequest): Array<{ toolUseId: string; is
   return out;
 }
 
-function parseGenerationTag(systemText: string): string | null {
-  const match = systemText.match(/# Active Core Memory \((gen\.\d+)\)/);
+/** The generation tag a request names: a Review states it in its protocol; the ordinary pack carries none. */
+function parseGenerationTag(text: string): string | null {
+  const match = text.match(/Memory Review, generation (gen\.\d+)\./);
   return match ? match[1]! : null;
 }
 
@@ -153,7 +154,7 @@ class ScriptedDirectLaneAdapter implements ProviderAdapter {
       kind,
       index,
       model: request.model,
-      systemGeneration: parseGenerationTag(sys),
+      systemGeneration: parseGenerationTag(sys + serializedMessages),
       systemHasVerifiedDna: sys.trimStart().startsWith(this.expectedDnaPrefix),
       systemHasOriginatingWords: containsAny(sys, ORIGINATING_TOKENS),
       messageCount: request.messages.length,
@@ -448,7 +449,7 @@ describe('Bundle Memory Direct Lane — Offline Rollover & Read-Only Recall', ()
         }) as BundleMemoryModule;
 
         const manifest = readDnaManifest(bundleDir);
-        const adapter = new ScriptedDirectLaneAdapter(manifest.text.trimStart());
+        const adapter = new ScriptedDirectLaneAdapter('# DNA\n\n' + manifest.text.trimStart());
         const history = new HistoryModule();
         const notices = new NoticesModule({
           agentName: 'PilotAgent',
@@ -602,8 +603,8 @@ describe('Bundle Memory Direct Lane — Offline Rollover & Read-Only Recall', ()
         const recallRound1 = adapter.streamRequests[streamsBeforeRecall]!;
         const recallRound1System = systemTextOf(recallRound1);
         const recallRound1Messages = JSON.stringify(recallRound1.messages);
-        expect(recallRound1System.trimStart()).toStartWith(manifest.text.trimStart());
-        expect(recallRound1System).toContain('# Active Core Memory (gen.1)');
+        expect(recallRound1System.trimStart()).toStartWith('# DNA\n\n' + manifest.text.trimStart());
+        expect(recallRound1System).toContain('# Core memory\nYou change it only during Memory Review.');
         expect(containsAny(recallRound1System, ORIGINATING_TOKENS)).toBe(false);
         expect(containsAny(recallRound1Messages, ORIGINATING_TOKENS)).toBe(false);
         expect(recallRound1Messages).toContain(RECALL_TURN_TEXT);

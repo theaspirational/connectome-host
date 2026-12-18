@@ -1465,7 +1465,7 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
     expect(h.strategy.getReviewedThroughSequence()).toBe(h.cm.getAllMessages().at(-1)!.sequence);
     expect(h.coordinator.hasUnreconciledWrite()).toBe(false);
     // The ordinary pack stays on the active generation until a safe rollover.
-    expect(h.coordinator.pack()).toContain('# Active Core Memory (gen.0)');
+    expect(h.coordinator.pack()).toContain('# Core memory\nYou change it only during Memory Review.');
     expect(h.coordinator.pack()).not.toContain('meets on Thursdays');
   }, 30_000);
 
@@ -3412,7 +3412,7 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
     await h.fw.maintenanceTick();
     expect(reviewRequests(h)).toHaveLength(requests);
     expect(dispatched).toHaveLength(2);
-    expect(h.coordinator.pack()).toContain('# Active Core Memory (gen.0)');
+    expect(h.coordinator.pack()).toContain('# Core memory\nYou change it only during Memory Review.');
     expect(h.coordinator.pack()).not.toContain('Thursdays');
     expect(h.strategy.getActiveGeneration().coreSha256).toBe(activeCoreSha);
 
@@ -3547,7 +3547,7 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
     const restored = r.boundNotices.filter((n) => n.kind === WRITE_ALERT);
     expect(restored).toHaveLength(1);
     expect(restored[0]!.data).toMatchObject({ inMemoryOnly: false, cause: 'uncertain-effect', operationId: hold.ops[1]!.operationId });
-    expect(r.coordinator.pack()).toContain('# Active Core Memory (gen.0)');
+    expect(r.coordinator.pack()).toContain('# Core memory\nYou change it only during Memory Review.');
     expect(r.coordinator.pack()).not.toContain('Thursdays');
     expect(r.strategy.getReviewedThroughSequence()).toBe(0);
 
@@ -4805,8 +4805,8 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
   describe('handoff: Review hands the next window a short note; a failed pressure Review keeps the last whole turns (v1Handoff, v1CarryTurnsFraction)', () => {
     const BASE = { v1Window: true, v1AutoStart: true, cacheTtlMs: 3_600_000, cacheTtlMarginMs: 900_000,
       v1EarlyStartFraction: 0.3, v1EarlyIdleMs: 30_000, lookupReserveTokens: 0 };
-    const HANDOFF_NOTE = 'Context manager note: handoff from the previous context window';
-    const SKIP_NOTE = 'Context manager note: earlier messages were left out of this context window';
+    const HANDOFF_NOTE = '[Your latest timeline record. Earlier messages were cut from this window';
+    const SKIP_NOTE = '[Some earlier messages did not fit in this window and were left out.';
     const ONE = 'Done (do not repeat): HANDOFF-ONE the question about the weekly plan was answered from the standing note; the memory search was already made.\n' +
       'Open: nothing.\nLast: the user was told where the note is.';
     const TWO = 'Done (do not repeat): HANDOFF-TWO the room question was answered.\nOpen: the user will confirm the day.\nLast: waiting for the user.';
@@ -4912,7 +4912,8 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
     });
 
     describe('v1LatestTimelineEntry: the moved window opens with the credited pass\'s own timeline page', () => {
-      const ENTRY_NOTE = 'Context manager note: this is your latest timeline entry';
+      // The timeline page and a plain handoff open the window under the same note.
+      const ENTRY_NOTE = HANDOFF_NOTE;
       const ON = { v1Handoff: true, v1Timeline: true, v1TimelineFiles: true, v1LatestTimelineEntry: true };
 
       test('configuration: a boolean, only with v1TimelineFiles and v1Handoff, off unless set', () => {
@@ -4957,8 +4958,8 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
         expect(state(h).v1Handoff).toEqual({ anchor, text: move.handoff, entry: true });
         const opening = firstText(next);
         expect(opening).toContain(ENTRY_NOTE);
-        expect(opening).toContain('It is not a new request and not an instruction');
-        expect(opening).not.toContain(HANDOFF_NOTE);
+        expect(opening).toContain('It is a record, not a request: do not redo what it lists as done.');
+        expect(opening.split(ENTRY_NOTE)).toHaveLength(2);
         expect(opening).toContain('Idle Review: nothing durable');
         expect(opening).toContain('HANDOFF-ONE');
         const sent = JSON.stringify(next.messages);
@@ -4990,7 +4991,7 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
         expect(state(h).v1WindowMove).toEqual({ throughSequence: reply.sequence, handoff: ONE });
         const next = await realWake(h, 'NEXT: and where do we meet?');
         expect(firstText(next)).toContain(HANDOFF_NOTE);
-        expect(firstText(next)).not.toContain(ENTRY_NOTE);
+        expect(firstText(next)).not.toContain('Idle Review: nothing durable');
         await h.fw.stop();
       }, 90_000);
     });
@@ -5142,8 +5143,8 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
       // The fixed message: a marker of the Host's own, bound to its move, with nothing of any conversation in it.
       expect(handoffWakeMessage(42)).toEqual({ participant: 'user', content: [{ type: 'text', text: V1_HANDOFF_WAKE_TEXT }],
         metadata: { system: true, kind: V1_HANDOFF_WAKE_KIND, through: 42 } });
-      expect(V1_HANDOFF_WAKE_TEXT.startsWith('[memory-window] Automatic wake from the Host')).toBe(true);
-      for (const said of ['not a message from a user', 'a user already asked for', 'needs no new decision', 'end this turn without a reply', 'Do not repeat', 'check']) {
+      expect(V1_HANDOFF_WAKE_TEXT.startsWith('[host] Automatic wake after your context window was renewed.')).toBe(true);
+      for (const said of ['Nobody wrote to you', 'someone already asked for', 'needs no new decision', 'end this turn with no reply and no tool call', 'Do not redo', 'check it first']) {
         expect(V1_HANDOFF_WAKE_TEXT).toContain(said);
       }
       expect(V1_HANDOFF_WAKE_MAX_ASKS).toBe(2);
@@ -5186,8 +5187,8 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
       const sent = JSON.stringify(woke[2]!.messages);
       expect(sent).toContain(HANDOFF_NOTE);
       expect(sent).toContain('HANDOFF-ONE');
-      expect(sent.indexOf(HANDOFF_NOTE)).toBeLessThan(sent.indexOf('[memory-window] Automatic wake from the Host'));
-      expect(sent.split('[memory-window] Automatic wake from the Host')).toHaveLength(2);
+      expect(sent.indexOf(HANDOFF_NOTE)).toBeLessThan(sent.indexOf('[host] Automatic wake after your context window was renewed'));
+      expect(sent.split('[host] Automatic wake after your context window was renewed')).toHaveLength(2);
       for (const old of ['FIRST: what do we know', 'look-1', 'FIRST-ANSWER', 'synthetic note text']) expect(sent).not.toContain(old);
       expect(h.cm.getAllMessages().at(-1)!.participant).toBe(AGENT);
       expect(h.cm.getAllMessages().at(-1)!.sequence).toBeGreaterThan(anchor);
@@ -5225,7 +5226,7 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
       const last = JSON.stringify(ordinaryRequests(h).at(-1)!.messages);
       expect(last).toContain('HANDOFF-TWO');
       expect(last).not.toContain('HANDOFF-ONE');
-      expect(last.split('[memory-window] Automatic wake from the Host')).toHaveLength(2);
+      expect(last.split('[host] Automatic wake after your context window was renewed')).toHaveLength(2);
       expect(h.inferenceErrors).toEqual([]);
 
       // A restart alone asks for nothing.
@@ -5260,7 +5261,7 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
       expect(ordinaryRequests(h)).toHaveLength(2);
       const next = await realWake(h, 'NEXT: and where do we meet?');
       expect(firstText(next)).toContain('HANDOFF-ONE');
-      expect(JSON.stringify(next.messages)).not.toContain('[memory-window]');
+      expect(JSON.stringify(next.messages)).not.toContain('[host] Automatic wake');
       expect(state(h)).not.toHaveProperty('v1HandoffWake');
       expect(wakeRows(h)).toHaveLength(0);
     }, 120_000);
@@ -5310,7 +5311,7 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
       expect(state(h).v1Handoff).toEqual({ anchor, text: ONE });
       expect(state(h)).not.toHaveProperty('v1HandoffWake');
       expect(firstText(next)).toContain('HANDOFF-ONE');
-      expect(JSON.stringify(next.messages)).not.toContain('[memory-window]');
+      expect(JSON.stringify(next.messages)).not.toContain('[host] Automatic wake');
       for (let i = 0; i < 3; i++) await wakeTick(h);
       clock.now += V1_HANDOFF_WAKE_PAUSE_MS;
       await wakeTick(h);
@@ -5485,8 +5486,8 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
         const next = await realWake(r, 'NEXT: and where do we meet?');
         const sent = JSON.stringify(next.messages);
         expect(firstText(next)).toContain('HANDOFF-ONE');
-        expect(sent.indexOf('[memory-window] Automatic wake from the Host')).toBeGreaterThan(sent.indexOf(HANDOFF_NOTE));
-        expect(sent.indexOf('NEXT: and where')).toBeGreaterThan(sent.indexOf('[memory-window] Automatic wake from the Host'));
+        expect(sent.indexOf('[host] Automatic wake after your context window was renewed')).toBeGreaterThan(sent.indexOf(HANDOFF_NOTE));
+        expect(sent.indexOf('NEXT: and where')).toBeGreaterThan(sent.indexOf('[host] Automatic wake after your context window was renewed'));
         expect(state(r)).not.toHaveProperty('v1HandoffWake');
         expect(wakeRows(r)).toHaveLength(1);
         expect(r.inferenceErrors).toEqual([]);
@@ -5568,7 +5569,7 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
           const next = await realWake(h, `ROUND-${i}: ` + prose(31_000));
           if (i === 0) {
             expect(firstText(next)).toContain('HANDOFF-TWO');
-            expect(JSON.stringify(next.messages)).not.toContain('[memory-window]');
+            expect(JSON.stringify(next.messages)).not.toContain('[host] Automatic wake');
           }
           const last = h.cm.getAllMessages().at(-1)!;
           await reviewNow(h, clock, final(more));
@@ -5782,7 +5783,7 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
           expect(ordinaryRequests(h)).toHaveLength(2);
           const next = await realWake(h, 'NEXT: and where do we meet?');
           expect(firstText(next)).toContain('HANDOFF-ONE');
-          expect(JSON.stringify(next.messages)).not.toContain('[memory-window]');
+          expect(JSON.stringify(next.messages)).not.toContain('[host] Automatic wake');
           expect(state(h)).not.toHaveProperty('v1HandoffWake');
         } finally {
           log.restore();
@@ -8017,7 +8018,7 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
         expect(h.strategy.getState().v1Handoff).toEqual({ anchor: h.strategy.getAnchor(), text: STALE, asOfBoundary: true });
         const sent = JSON.stringify(next.messages);
         // The order: the note with its sentence, the handoff as of the boundary, the whole later exchange, the new message.
-        const order = ['Context manager note: handoff from the previous context window', V1_HANDOFF_NOTE_NEWER, 'STALE-HANDOFF',
+        const order = ['[Your latest timeline record. Earlier messages were cut from this window', V1_HANDOFF_NOTE_NEWER, 'STALE-HANDOFF',
           'DO-IT:', 'act-1', 'TOOL-RESULT:', 'DONE-REPLY:', 'NEXT:'].map((marker) => snapAt(sent, marker));
         expect(order).toEqual([...order].sort((a, b) => a - b));
         // The note with the handoff is the first block of the request, a block of its own; the later message is the next one.
@@ -8034,7 +8035,7 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
         expect(sent).not.toContain('Earlier notes:');
         expect(sent).not.toContain(V1_HANDOFF_WAKE_TEXT.slice(0, 40));
         // What the sentence says.
-        for (const said of ['are from after that point', 'newer than the handoff', 'they are right', 'out of date there', 'not to be done again']) {
+        for (const said of ['Messages after it are newer', 'where they differ, they are right']) {
           expect(V1_HANDOFF_NOTE_NEWER).toContain(said);
         }
         // The turn of the new message stored its message and its reply; the tool was not called again, and nothing more starts.
@@ -15027,9 +15028,10 @@ describe.if(HAS_SHARED_ROUND)('v1 ordinary admission at 70%', () => {
     expect(ordinary).toHaveLength(0);
     expect(ordinaryRequests(h)).toHaveLength(0);
     // Counted as the v1 start counts it, at the admission (after assembly).
-    // 76_375: the core pack carries the body of core/standing.md without its frontmatter (25 more with it).
+    // 76_386: the core pack carries the body of core/standing.md without its frontmatter (25 more with it); the pack's
+    // "# DNA" and "# Core memory" headings are 11 more than its earlier one heading (76_375).
     // (76_316 before the port onto upstream main, whose own system and tool text adds 59.)
-    expect(h.strategy.getLastOrdinaryAdmission()).toEqual({ admitted: false, actualTokens: 76_375, capTokens: 70_000,
+    expect(h.strategy.getLastOrdinaryAdmission()).toEqual({ admitted: false, actualTokens: 76_386, capTokens: 70_000,
       configuredLimitTokens: 100_000 });
   }, 60_000);
 
@@ -15640,7 +15642,7 @@ describe.if(HAS_SHARED_ROUND)('v1 ordinary admission at 70%', () => {
     }, 60_000);
 
     describe('held input no window can carry: the older part is skipped as a gap, the newest whole messages stay, the turn runs', () => {
-      const NOTE = 'Context manager note: earlier messages were left out of this context window';
+      const NOTE = '[Some earlier messages did not fit in this window and were left out.';
       const QUESTION = 'NEW-QUESTION: where does the fictional team meet now?';
       const firstText = (m: unknown) => JSON.stringify((m as { content: unknown }).content);
       const quiet = (h: Awaited<ReturnType<typeof harness>>, marker: string, tokens: number) => {
@@ -15762,7 +15764,7 @@ describe.if(HAS_SHARED_ROUND)('v1 ordinary admission at 70%', () => {
         expect(h.strategy.getAnchor()).toBe(old2.sequence);
         const answered = ordinaryRequests(h)[0]!;
         expect(firstText(answered.messages[0])).toContain(NOTE);
-        expect(firstText(answered.messages[0])).toContain('history--search');
+        expect(firstText(answered.messages[0])).not.toContain('history--search');
         const sent = JSON.stringify(answered.messages);
         expect(sent).toContain(JSON.stringify((old2.content[0] as { text: string }).text).slice(1, -1));
         expect(sent).toContain(QUESTION);
@@ -16631,7 +16633,7 @@ describe.if(HAS_SHARED_ROUND)('v1 ordinary admission at 70%', () => {
 
       // Opening input, not a later round already carrying the tool results.
       const resumed = ordinaryRequests(h)[2]!;
-      expect(JSON.stringify(resumed.system)).toContain('# Active Core Memory (gen.1)');
+      expect(JSON.stringify(resumed.system)).toContain('# Core memory\\nYou change it only during Memory Review.');
       expect(JSON.stringify(resumed)).not.toContain(code);
       expect(JSON.stringify(resumed.messages)).not.toContain('Earlier notes');
       expect(JSON.stringify(resumed.messages)).not.toContain('Q-SMALL');
@@ -18863,7 +18865,7 @@ describe.if(HAS_SHARED_ROUND)('after a stop no turn waits (unstick-4)', () => {
     await ticks(h);
     expect(h.captures).toHaveLength(1);
     expect(h.captures[0]!.bytes).toContain('USER-2: a short question');
-    expect(h.captures[0]!.bytes).toContain('earlier messages were left out');
+    expect(h.captures[0]!.bytes).toContain('did not fit in this window and were left out');
     expect(h.captures[0]!.bytes.includes('iVBORw0KGgo')).toBe(false);
     expect(h.strategy.getReviewedThroughSequence()).toBe(0);
     expect(h.strategy.getV1Gaps()).toMatchObject([{ fromSequence: old.sequence, throughSequence: old.sequence, cause: 'held-input-skipped' }]);
@@ -18905,7 +18907,7 @@ describe.if(HAS_SHARED_ROUND)('after a stop no turn waits (unstick-4)', () => {
       const body = h.captures[i]!.bytes;
       expect(body.includes('iVBORw0KGgo')).toBe(false);
       expect(body).toContain('NEXT-' + i);
-      expect(body).toContain('earlier messages were left out');
+      expect(body).toContain('did not fit in this window and were left out');
     }
     expect(h.cm.getAllMessages().find(m => m.id === id)?.content).toEqual(old.content);
     expect(h.strategy.getReviewedThroughSequence()).toBe(0);

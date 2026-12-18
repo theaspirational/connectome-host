@@ -106,7 +106,7 @@ type Reply = (req: ProviderRequest) => ContentBlock[];
  */
 function coreIdsInPack(req: ProviderRequest): string[] {
   const pack = systemText(req);
-  const core = pack.slice(pack.indexOf('# Active Core Memory'));
+  const core = pack.slice(pack.indexOf('# Core memory\n'));
   return [...core.matchAll(/^## (core\/[a-z0-9][a-z0-9_\/-]*)\.md$/gm)].map((m) => m[1]!);
 }
 
@@ -343,7 +343,7 @@ describe('native Memory Review core update (pinned OKFy, product recipe path)', 
 
       // Turn 1: the fictional standing decision (ordinary reply only).
       await a.say(DECISION_TURN);
-      expect(systemText(adapter.ordinary[0]!)).toContain('# Active Core Memory (gen.0)');
+      expect(systemText(adapter.ordinary[0]!)).toContain('# Core memory\nYou change it only during Memory Review.');
       expect(systemText(adapter.ordinary[0]!)).toContain(OLD_FACT);
 
       // Turn 2: ordinary tools keep no write authority over core (or anything).
@@ -449,7 +449,7 @@ describe('native Memory Review core update (pinned OKFy, product recipe path)', 
       expect(a.strategy.getAnchor()).toBeGreaterThan(decisionRow.sequence);
       expect(a.strategy.getAnchor()).toBeLessThanOrEqual(firstUnreviewed.sequence);
       const afterCut = systemText(adapter.ordinary.at(-1)!);
-      expect(afterCut).toContain('# Active Core Memory (gen.1)');
+      expect(afterCut).toContain('# Core memory\nYou change it only during Memory Review.');
       expect(afterCut).toContain(NEW_FACT);
       expect(afterCut).not.toContain(OLD_FACT);
       // The rolled-out decision turn is no longer in raw context.
@@ -467,7 +467,7 @@ describe('native Memory Review core update (pinned OKFy, product recipe path)', 
       await b.say(REOPEN_QUESTION);
       // The first ordinary request after reopen, before any lookup, carries the updated core.
       const first = adapter2.ordinary[0]!;
-      expect(systemText(first)).toContain('# Active Core Memory (gen.1)');
+      expect(systemText(first)).toContain('# Core memory\nYou change it only during Memory Review.');
       expect(systemText(first)).toContain(NEW_FACT);
       expect(systemText(first)).not.toContain(OLD_FACT);
       expect(JSON.stringify(first.messages)).not.toContain('tool_use');
@@ -637,7 +637,7 @@ describe('native Memory Review core update (pinned OKFy, product recipe path)', 
       expect(a.strategy.getAnchor()).toBeGreaterThan(0);
       expect(a.strategy.getAnchor()).toBeLessThanOrEqual(firstUnreviewed.sequence);
       const afterCut = systemText(adapter.ordinary.at(-1)!);
-      expect(afterCut).toContain('# Active Core Memory (gen.1)');
+      expect(afterCut).toContain('# Core memory\nYou change it only during Memory Review.');
       expect(afterCut).toContain(NEW_FACT);
       expect(afterCut).not.toContain(OLD_FACT);
 
@@ -782,7 +782,7 @@ describe('native Memory Review core update (pinned OKFy, product recipe path)', 
       expect(adapter2.review).toHaveLength(0);
       expect(b.nativeOutcomes).toEqual([]);
       // Ordinary turns are served from the stored active generation.
-      expect(systemText(adapter2.ordinary[0]!)).toContain('# Active Core Memory (gen.0)');
+      expect(systemText(adapter2.ordinary[0]!)).toContain('# Core memory\nYou change it only during Memory Review.');
       expect(systemText(adapter2.ordinary[0]!)).toContain(OLD_FACT);
       expect(p.git('rev-parse', 'HEAD')).toBe(headLost);
 
@@ -1019,7 +1019,7 @@ describe('native Memory Review core update (pinned OKFy, product recipe path)', 
       expect(anchorOne).toBeGreaterThan(0);
       expect(anchorOne).toBeLessThanOrEqual(rows(a).find((m) => m.sequence > firstSourceEnd)!.sequence);
       const afterCut = systemText(adapter.ordinary.at(-1)!);
-      expect(afterCut).toContain('# Active Core Memory (gen.1)');
+      expect(afterCut).toContain('# Core memory\nYou change it only during Memory Review.');
       expect(afterCut).toContain(NEW_FACT);
       expect(afterCut).toContain(VENUE);
       expect(afterCut).not.toContain(OLD_FACT);
@@ -1215,7 +1215,7 @@ describe('native Memory Review core update (pinned OKFy, product recipe path)', 
       const firstUnreviewed = rows(a).find((m) => m.sequence > thirdSourceEnd);
       if (firstUnreviewed) expect(anchorTwo).toBeLessThanOrEqual(firstUnreviewed.sequence);
       const afterSecondCut = systemText(adapter.ordinary.at(-1)!);
-      expect(afterSecondCut).toContain('# Active Core Memory (gen.2)');
+      expect(afterSecondCut).toContain('# Core memory\nYou change it only during Memory Review.');
       expect(afterSecondCut).toContain('Pier Nine');
       expect(afterSecondCut).toContain(NEW_FACT);
       expect(readFileSync(coreFile, 'utf8')).toContain(NEW_FACT);
@@ -1326,7 +1326,7 @@ describe('native Memory Review core update (pinned OKFy, product recipe path)', 
       expect(JSON.stringify(during!.messages.at(-1))).toContain(WAKE);
       expect(sentDuring).not.toContain(SUFFIX_MARK);
       expect(sentDuring).not.toContain(LOOKUP_MARK);
-      expect(systemText(during!)).toContain('# Active Core Memory (gen.0)');
+      expect(systemText(during!)).toContain('# Core memory\nYou change it only during Memory Review.');
       expect(systemText(during!)).toContain(OLD_FACT);
       const lateEnd = a.cm.getAllMessages().at(-1)!.sequence;
       expect(lateEnd).toBeGreaterThan(reviewedSpanEnd);

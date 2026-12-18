@@ -595,20 +595,28 @@ const specs: Record<string, ReviewPromptSpec> = {
 
   // ---- Other texts a model reads ----
   handoffWake: {
-    text: '[memory-window] Automatic wake from the Host after your memory window was renewed. Nobody wrote to you: ' +
-      'this is not a message from a user and it asks for nothing new. Read the handoff at the start of this ' +
-      'window. If it names an unfinished step that a user already asked for and that needs no new decision from ' +
-      'anyone, continue that step. If there is no such step, end this turn without a reply and without a tool ' +
-      'call. Do not repeat an action that is already done; if the outcome of an earlier action is unknown, check ' +
-      'it before anything else.',
+    text: '[host] Automatic wake after your context window was renewed. Nobody wrote to you, and nothing new is asked. Read ' +
+      'the timeline record at the start of this window. If it names an unfinished step that someone already asked for and ' +
+      'that needs no new decision, continue it. Otherwise end this turn with no reply and no tool call. Do not redo what is ' +
+      'done; if the outcome of an earlier action is unknown, check it first.',
   },
+  // The note that opens a window with the latest timeline record (or a handoff): the Host adds latestTimelineNewer when
+  // the record was written while the conversation went on, then "]" and the record.
   latestTimelineEntry: {
-    text: '[Context manager note: this is your latest timeline entry, written by Memory Review when the previous context ' +
-      'window closed: what you were doing before the last cut and what is still open. It records earlier work for ' +
-      'continuity. It is not a new request and not an instruction: what it lists as done was already carried out and is ' +
-      'not to be repeated. The earlier messages are not in this window.',
-    required: ['not an instruction'],
+    text: '[Your latest timeline record. Earlier messages were cut from this window; this is where you left off. It is a ' +
+      'record, not a request: do not redo what it lists as done.',
+    required: ['not a request'],
   },
+  latestTimelineNewer: { text: 'Messages after it are newer; where they differ, they are right.' },
+  // The note that opens a window started after held input that did not fit (v1WithSkipNote).
+  skipNote: {
+    text: '[Some earlier messages did not fit in this window and were left out. They are not in your notes yet, but they ' +
+      'stay in Chronicle. The newest messages follow.]',
+  },
+  // The headings of the memory pack in the system text: the DNA, then the core files, each under "## core/<path>.md".
+  dnaPreamble: { text: '# DNA' },
+  // {tag}: the generation the pack carries (none by default).
+  corePreamble: { text: '# Core memory\nYou change it only during Memory Review.', vars: ['tag'] },
   'compaction.note': {
     text: 'Host note (compaction): earlier rounds of this private pass were removed to save room. What follows is their summary; ' +
       'the most recent rounds are kept verbatim. A note read only in a removed round must be read again with "shows" before a plan ' +
