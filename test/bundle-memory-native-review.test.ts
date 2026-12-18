@@ -561,7 +561,9 @@ function observeReviewNotices(h: Awaited<ReturnType<typeof harness>>) {
     servers: () => [{ id: 'offline', connected: true, toolPrefix: 'fixture-zulip',
       toolClasses: [{ tool, serverTool: 'send_message' }] }],
     tools: () => [{ name: tool, description: 'offline', inputSchema: { type: 'object',
-      properties: Object.fromEntries(['type', 'to', 'topic', 'content'].map(key => [key, { type: 'string' }])) } }],
+      properties: { ...Object.fromEntries(['type', 'to', 'topic', 'content'].map(key => [key, { type: 'string' }])),
+        attachments: { type: 'array', items: { type: 'object',
+          properties: Object.fromEntries(['data', 'name', 'mime_type'].map(key => [key, { type: 'string' }])) } } } } }],
     async call(call) {
       const input = call.input as { topic: string; content: string };
       if (input.topic === 'incidents') posts.push(input.content);
@@ -3338,7 +3340,7 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
     await operator.settled();
     expect(h.strategy.getV1PressureRecovery()).toBeNull();
     const frame = operator.frames.find(n => n.kind === WRITE_ALERT + '-clear')!;
-    const post = operator.posts.find(s => s.includes('error cleared:** Native Memory Review stopped on an unsettled memory write'))!;
+    const post = operator.posts.find(s => s.includes('Error cleared:** Native Memory Review stopped on an unsettled memory write'))!;
     expect(frame.data).toEqual({ reviewedThroughSequence: 0 });
     for (const message of [frame.message as string, post]) {
       expect(message).toContain('Memory Review and rollover may resume.');
@@ -14306,8 +14308,9 @@ describe.if(HAS_SHARED_ROUND)('v1 ordinary admission at 70%', () => {
     expect(ordinary).toHaveLength(0);
     expect(ordinaryRequests(h)).toHaveLength(0);
     // Counted as the v1 start counts it, at the admission (after assembly).
-    // 76_316: the core pack carries the body of core/standing.md without its frontmatter (76_341 with it).
-    expect(h.strategy.getLastOrdinaryAdmission()).toEqual({ admitted: false, actualTokens: 76_316, capTokens: 70_000,
+    // 76_375: the core pack carries the body of core/standing.md without its frontmatter (25 more with it).
+    // (76_316 before the port onto upstream main, whose own system and tool text adds 59.)
+    expect(h.strategy.getLastOrdinaryAdmission()).toEqual({ admitted: false, actualTokens: 76_375, capTokens: 70_000,
       configuredLimitTokens: 100_000 });
   }, 60_000);
 
@@ -14745,7 +14748,7 @@ describe.if(HAS_SHARED_ROUND)('v1 ordinary admission at 70%', () => {
       expect(post).not.toContain('admission cap');
       // AF's generic refusal of this same held turn is raised, and not posted a second time.
       expect(h.allTraces.some((t) => t.type === 'ops:alert' && (t as { kind?: string }).kind === 'context-refusal')).toBe(true);
-      expect(operator.posts.join('\n')).not.toContain('Context processing refused');
+      expect(operator.posts.join('\n')).not.toContain('context-refusal');
       // Never the legacy block or the error policy.
       expect(h.notices.filter((n) => n.kind === 'bundle-rollover-blocked')).toEqual([]);
       expect(tracesOf(h, 'inference:exhausted')).toHaveLength(0);
@@ -16949,7 +16952,7 @@ describe.if(HAS_SHARED_ROUND)('bounded failure-boundary diagnostics, credit-unpr
     await h.fw.maintenanceTick();
     await observed.settled();
     expect(h.strategy.getReviewedThroughSequence()).toBe(0);
-    expect(observed.posts.join('\n')).not.toContain('Unrecognized warning');
+    expect(observed.posts.join('\n')).not.toContain('unknown-alert-kind');
     expect(observed.posts.some((p) =>
       p.includes('Native Memory Review withheld credit (exposure unproven)') &&
       p.includes('Native Memory Review withheld credit: the pass did not prove every eligible stored row carried whole and verbatim') &&
@@ -16964,7 +16967,7 @@ describe.if(HAS_SHARED_ROUND)('bounded failure-boundary diagnostics, credit-unpr
     await observed.settled();
     expect(h.strategy.getReviewedThroughSequence()).toBe(h.cm.getAllMessages().at(-1)!.sequence);
     expect(observed.posts.some((p) =>
-      p.includes('warning cleared:') && p.includes('Native Memory Review withheld credit (exposure unproven)')
+      p.includes('Warning cleared:') && p.includes('Native Memory Review withheld credit (exposure unproven)')
     )).toBe(true);
   }, 60_000);
 
@@ -17008,7 +17011,7 @@ describe.if(HAS_SHARED_ROUND)('bounded failure-boundary diagnostics, credit-unpr
     expect(h.notices.some((n) => n.kind === 'bundle-native-review-budget-clear')).toBe(true);
     // The Home clear ends the warning without claiming a later pass completed.
     const cleared = observed.posts.filter((p) =>
-      p.includes('warning cleared:') && p.includes('Native Memory Review withheld credit (exposure unproven)'));
+      p.includes('Warning cleared:') && p.includes('Native Memory Review withheld credit (exposure unproven)'));
     expect(cleared).toHaveLength(1);
     expect(cleared[0]).not.toContain('pass completed');
     expect(cleared[0]).toContain('does not by itself mean a later pass was credited');

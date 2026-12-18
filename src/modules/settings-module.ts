@@ -10,6 +10,22 @@ import type {
 } from '@animalabs/agent-framework';
 import { settingsRoute, unknownToolResult } from './unknown-tool.js';
 import { shown } from './shown.js';
+import { hostNoteMetadata } from '../speaker.js';
+
+/** What the host's start gives the module about the resident's own settings (own-settings.ts). */
+export interface OwnSettingsHook {
+  /** The host note for the resident at the start, given at the module's first start in the process. */
+  readonly note: string | undefined;
+  /** The recipe's agent, whose settings these are: the note is for it, and the utility answers it alone. */
+  readonly resident: () => string;
+  /** The answer of the utility `own`, where the recipe has ownSettings. */
+  readonly answer: (() => string) | null;
+}
+
+const OWN_TOOL_DESCRIPTION =
+  'Your own settings, as your operator\'s recipe lets you read and change them: each one\'s value in force and where it ' +
+  'comes from, what it takes, how to change it in your settings file, and what your file changes at the host\'s next ' +
+  'start. It changes nothing.';
 
 export interface ReasoningSettings {
   enabled: boolean;
@@ -47,13 +63,29 @@ export class SettingsModule implements Module {
 
   private ctx: ModuleContext | null = null;
   private readonly warned = new Set<string>();
+  private ownNote: string | undefined;
 
-  constructor(private readonly initialEffort: ReasoningEffort = 'default') {}
+  constructor(
+    private readonly initialEffort: ReasoningEffort = 'default',
+    private readonly own: OwnSettingsHook = { note: undefined, resident: () => '', answer: null },
+  ) {
+    this.ownNote = own.note;
+  }
 
   async start(ctx: ModuleContext): Promise<void> {
     this.ctx = ctx;
+    if (this.ownNote !== undefined) {
+      ctx.addMessage('user', [{ type: 'text', text: this.ownNote }], hostNoteMetadata('own-settings'), { forAgent: this.own.resident() });
+      this.ownNote = undefined;
+    }
   }
 
+  /**
+   * The current branch's reasoning settings, and the effort the agent chose
+   * there, read from module state at each call: a rollback or a checkout
+   * moves to another branch without restarting modules. An undo moves no
+   * branch (agent-framework #291), so it leaves the settings as they are.
+   */
   private current(): { reasoning: ReasoningSettings; effortOverride: ReasoningEffort | undefined } {
     const saved = this.ctx?.getState<{ reasoning?: unknown }>()?.reasoning;
     const baseline = { ...DEFAULTS.reasoning, effort: this.initialEffort };
@@ -68,11 +100,48 @@ export class SettingsModule implements Module {
     return this.current().reasoning;
   }
 
+  /**
+   * Tell an agent, in its context, that an operator changed its settings
+   * (the panel's opt-in notice, notifyAgentOfSettingsChange). The row is
+   * written through this module's context for that agent (`forAgent`), so
+   * it is stamped for it alone and enters its window as any row for it does
+   * (agent-framework #291): at once while no turn of it is alive, and
+   * otherwise at a point of its turn that can carry it, never between rounds
+   * a request didn't carry. No inference is requested. False when the module
+   * isn't started, as between a session's stop and the next start.
+   */
+  noteForAgent(agentName: string, text: string): boolean {
+    if (!this.ctx) return false;
+    this.ctx.addMessage('Context Manager', [{ type: 'text', text }], { system: true }, { forAgent: agentName });
+    return true;
+  }
+
   getTools(): ToolDefinition[] {
     return [];
   }
 
+  getUtilities(): ToolDefinition[] {
+    return this.own.answer
+      ? [{ name: 'own', description: OWN_TOOL_DESCRIPTION, inputSchema: { type: 'object', properties: {} } }]
+      : [];
+  }
+
   async handleToolCall(call: ToolCall): Promise<ToolResult> {
+    if (call.name === 'own' && this.own.answer) {
+      const resident = this.own.resident();
+      if (call.callerAgentName !== resident) {
+        return {
+          success: false,
+          isError: true,
+          error: call.callerAgentName === undefined
+            ? `settings--own shows ${resident}'s own settings, and answers a call that names ${resident} as its caller, and this call ` +
+              `names no caller, so nothing ran. Make the call as ${resident}.`
+            : `settings--own shows ${resident}'s own settings, and answers ${resident} alone, so nothing ran. A call again gives the same; ` +
+              `ask ${resident} for what you need from them.`,
+        };
+      }
+      return { success: true, data: this.own.answer() };
+    }
     return unknownToolResult(
       this,
       call.name,
@@ -107,9 +176,9 @@ export class SettingsModule implements Module {
             "is recorded alongside the signature) or 'omitted' (signature only, slightly faster " +
             'first token; no readable summary is recorded). Either way, when a thinking block is ' +
             'sent back to you, you get your full reasoning, not the summary: this changes only what ' +
-            'is recorded as readable text. On Fable 5/5.1, Mythos 5.1, Opus 5.5 and Sonnet 5.5, the ' +
-            "notes you write between tool calls come back as thinking blocks, so 'omitted' is sent " +
-            "as 'updates' there: your reasoning stays unrecorded, and those notes are kept as text.",
+            'is recorded as readable text. On a model the host knows returns the notes you write ' +
+            "between tool calls as thinking blocks, 'omitted' is sent as 'updates' through " +
+            "Anthropic's API: your reasoning stays unrecorded, and those notes are kept as text.",
         },
         reasoning_effort: {
           type: 'string',

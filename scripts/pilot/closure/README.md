@@ -13,10 +13,10 @@ this directory doesn't change them.
 | Input | Pin | Source |
 | --- | --- | --- |
 | Host | the commit you materialize (`HOST_REV`, default `HEAD`); it must carry this directory, byte for byte | this repository, `git archive` |
-| Agent Framework 0.34.0 | `2ca607ce85ce63b3c93ed9e1dd6bc14da1120658` (tree `85122764…`), branch `bundle-memory`; packed `sha512-4Kz2VE…`, payload digest `d9b08ad7…` | [Agent Framework fork](https://github.com/theaspirational/agent-framework) (npm `0.34.0` is a different commit) |
-| Context Manager | `0.27.0`, `sha512-7keQwf…` | npm registry |
+| Agent Framework 0.37.2 | `b60f1e4e8c4202d7aec7cb29429af471ea897e9e` (tree `4b6cfc18…`), branch `port/bundle-memory-upstream`, on AF main `cd3eec50`; packed `sha512-+o3Omi…`, payload digest `cab225f4…` | [Agent Framework fork](https://github.com/theaspirational/agent-framework) (npm `0.37.2` is a different commit) |
+| Context Manager | `0.30.1`, `sha512-d0IRF7…` | npm registry |
 | Membrane | `0.10.4` (stock), `sha512-Go22o0…` | npm registry |
-| Chronicle | `0.6.0`, `sha512-qKfVoX…`; linux-x64 addon `2ef50d02…` | npm registry |
+| Chronicle | `0.8.1`, `sha512-n+w/3I…`; linux-x64 addon `573c4dc8…` | npm registry |
 | OKFy | `ebb8827d0cfd587c01da666a8ad8864bf9df7d32` (tree `f8b604b3…`), public fork `main` | `https://github.com/theaspirational/okfy` |
 | OKFy Python deps | OKFy's own `adapters/mcp/uv.lock`: 30 requirements active on Linux CPython, hash-checked wheels | PyPI |
 | Tools | Node 22.23.3, npm 10.9.9, Bun 1.4.4, Python 3.12 (enforced); git, Python patch and binary hashes recorded in the receipt, not enforced | caller |
@@ -32,7 +32,7 @@ registry; review their diff when regenerating:
   It records the ranges as resolved when generated, not forever.
 - `host.package-lock.json`: the Host's stock `package-lock.json` with only the
   four stack entries (and the root's dependencies) moved to the pins, AF as
-  the packed tarball. The other 163 entries equal the stock lock.
+  the packed tarball. The other 86 entries equal the stock lock.
 - `okfy-requirements.txt`: from OKFy's `uv.lock` (runtime deps only; OKFy
   itself runs from the pinned archive, as provisioning does with `--okfy-repo`).
 - `pins.json` `agentFramework.tarballIntegrity` and `installedTreeDigest`:
@@ -41,9 +41,9 @@ registry; review their diff when regenerating:
   other versions could gzip differently, so `materialize.sh` refuses tool
   drift unless `PILOT_ALLOW_TOOL_DRIFT=1` (the integrity check still decides).
 
-The stock `package-lock.json`/`bun.lock` are unchanged and still resolve AF
-0.30.0, CM 0.24.0, Membrane 0.8.0 and Chronicle 0.5.0. A stock checkout is not
-this candidate.
+The stock `package-lock.json`/`bun.lock` are upstream's and resolve AF 0.37.2
+from npm (a different commit), CM 0.30.0, Membrane 0.10.4 and Chronicle 0.8.0.
+A stock checkout is not this candidate.
 
 ## Provenance and environment
 
@@ -191,94 +191,49 @@ Kitchen and the Service Home, under their own approval.
 ## Stock Host differential
 
 **This candidate is not compatible with the stock Host, and nothing here
-claims it is.** The whole Host suite (285 files, 4,772 tests) ran on an
-archive of the same Host commit twice: once with the stock lock, once with
-this closure. Both runs used the same Bun, Bun on `PATH`, and an empty HOME;
-the files not identical-pass were rerun with loopback allowed. **18 tests
-pass on stock and fail here.** Two more fail on both and are not attributed
-(`queued explicit prompt and maxTokens precedence survive caller disposal`,
-a 5 s timeout, and `every tag connectome-host's own strings begin with is a
-named tag`). `pins.json` `hostCompatibility` lists the 18 and two controls.
-On every check the `stock-differential` gate runs exactly those 20 cases
-(Bun's `-t` filter) and requires: each listed failure fails and each control
-passes, each reported once; no other case; and one run that ended normally
-(Bun's exit 1 for failing tests) with one complete summary agreeing with
-those counts. An aborted runner, a missing summary or a runner error fails
-it. A change in the outcome of any of these cases fails the check until it
-is reviewed. **What it does not check:** why a listed case fails (a case
-that starts failing for a new reason still matches), and every other test,
-in these files (the run reports some 300 as `filtered out`) or elsewhere.
-A claim about the rest of the suite needs its own stock/candidate comparison,
-as above.
+claims it is.** The whole Host suite (395 files, 8,022 tests) ran on the same
+Host commit twice: once with the stock lock, once with this closure, with the
+same Bun and environment. **4 tests pass on stock and fail here.** 45 fail on
+both, from this environment (no loopback listener, no provider network); one
+long-standing one is listed under `failOnBoth` (`every tag connectome-host's
+own strings begin with is a named tag`). `pins.json` `hostCompatibility` lists
+the 4 and three controls. On every check the `stock-differential` gate runs
+exactly those 7 cases (Bun's `-t` filter) and requires: each listed failure
+fails and each control passes, each reported once; no other case; and one run
+that ended normally (Bun's exit 1 for failing tests) with one complete summary
+agreeing with those counts. An aborted runner, a missing summary or a runner
+error fails it. A change in the outcome of any of these cases fails the check
+until it is reviewed. **What it does not check:** why a listed case fails (a
+case that starts failing for a new reason still matches), and every other
+test. A claim about the rest of the suite needs its own stock/candidate
+comparison, as above.
 
-**Fork inheritance of rows written outside the framework (11).** AF
-`2ca607ce` with CM 0.27 present rows into each agent's window (AF #291). A
-row written straight into a context manager with `addMessage`, outside the
-framework, stays out of the window until the framework presents it at a turn
-start or tool boundary. A fork's dry compile of its parent reads that window.
-These tests write their parent history that way, so the fork doesn't
-inherit it. With the test's own writes presented, all 11 pass unchanged. A
-fork launched from the parent's own turn does carry the parent's history
-(controls, which pass on both stacks, in `subagent-fork-turn-history`):
+**Release-set ranges read the pinned package.json (4).** The materialized
+Host `package.json` takes each stack package at its exact pin and AF as the
+packed tarball (`file:`), so the checks that read the release ranges from it
+fail by construction. The membrane check, whose pin equals the stock release,
+passes on both and is a control.
 
-- carries the parent's history into the child's first request
-- a parent turn whose tool call is no fork sends no child request
+- `dependency-ranges`: takes agent-framework from 0.37.2, the first that admits context-manager 0.30.0: not 0.37.1, which takes only 0.29, nor 0.36.0, the first that takes context-manager 0.29.0 and admits chronicle 0.8.0, nor 0.35.4, nor 0.35.3, the first whose workspace takes outsideMounts, nor 0.35.2, the first whose listMcplServers rows carry each server's serverInfo, nor 0.35.1, the first whose sameRoundSkipReplyTextPolicy 'ask' holds text on the XML tool path and which agent_settings switches, nor 0.35.0, the first with sendSilencing and primaryWaitsForAuxiliary
+- `dependency-ranges`: takes context-manager from 0.30.0, the release the stack runs on, which agent-framework 0.37.2 admits: not main's 0.23.0 or 0.24.0, which have no window APIs, nor 0.25.0 to 0.28.0, which would be a second copy beside the framework's, nor 0.29.0, the release before it
+- `dependency-ranges`: takes chronicle from 0.8.0, the first whose write retries a failed fsync of the log on the same store: not 0.4.0, or the published 0.5.0, which have no batched append, nor 0.6.0 to 0.7.1, the releases before it
+- `dependency-ranges`: declares each @animalabs package agent-framework and context-manager depend on within their range, so an install takes one copy of each
 
-The first identifies the child by a model only the fork uses, and requires
-the parent's next request to come after the child's and carry its answer.
-The second is the same turn with the call renamed to a tool no module
-serves: no request for the child's model may appear, so the first can't
-pass on parent requests alone. They show one sync fork inheriting a
-turn-delivered message, not arbitrary history, queued forks or direct
-writes. The residual risk is Host code that writes to an agent's context
-manager directly while it runs (e.g. `notices-module`, `panel-data`): such
-rows reach a fork only once presented.
+**What the port onto upstream main settled.** The earlier closure (AF
+`2ca607ce`, CM 0.27, Chronicle 0.6) listed 18 stock tests that failed here:
+fork inheritance of rows written outside the framework (11), subagent retry
+classification (2), wording and shape (4) and the Web UI trace table (1).
+On this stack all 18 pass, because the Host and AF they ran against are now
+upstream's, with the Bundle Memory changes carried on top.
 
-- `subagent-unsent-compiles`: a fork compiles its parent's context dry and seeds its stream from that compile; its launch check is a real compile
-- `subagent-allowed-tools`: fork queued acceptance survives ephemeral caller exit and permission mutation
-- `subagent-allowed-tools`: fork retry reuses admission tools after ephemeral caller exit, untouched by what the first attempt and the caller changed
-- `subagent-launch-orientation`: a fork on a model override: receipt and first context state the same launch; the start says what happened
-- `subagent-launch-orientation`: a fork call with no id inherits the whole context, and says why
-- `subagent-launch-orientation`: a fork's seed leaves the parent's stored injections out
-- `subagent-launch-orientation`: structural: the call's exchange keeps its other blocks; later messages are dropped
-- `subagent-launch-orientation`: a parent that has left the framework by the start: the fork still inherits its context, cut at the call, and its tools are not compared
-- `subagent-launch-orientation`: carries the orientation, and its tools are the ones the orientation names
-- `subagent-launch-orientation`: a fork refused for its call is told the way out its caller's own rules allow: a spawn, or its own stream
-- `subagent-launch-orientation`: in XML tool mode, a fork's first request shows no sibling fork, and each result names its tool, so its own is told apart where it leads
+Controls (pass on both):
 
-**Subagent retry classification (2), a behavior change.** AF words a failed
-model call as `the model call failed (<membrane type>[, HTTP <status>])` and
-does not echo the provider's text. The Host retries a subagent on words in
-that text (`overloaded`, `econnreset`, `network`, `timeout`, 5xx, 429). A
-`network`, `timeout`, rate-limit or 5xx-status error is still retried. An
-error Membrane classifies as `unknown`, or as `server` with no status (a bare
-"the provider is overloaded"), is no longer retried, where stock retried it.
-
-- `subagent-lifecycle-tools`: a retry after its run was adopted registers under the adopter, not under the launcher's nearest live ancestor
-- `subagent-lifecycle-tools`: a retry after the caller ended registers under the caller's nearest live ancestor and returns to it
-
-**Wording and shape (4).** Exact-text expectations, with the semantics
-otherwise unchanged. With only its wording assertion removed,
-`subagent-provider-wait` passes all 10 cases here (no restart, no throttle).
-
-- `subagent-lifecycle-tools`: a queued launch whose caller ended and which then fails tells the primary whose run it was (AF failure wording)
-- `subagent-provider-wait`: fails a subagent without a restart on the framework's own error, built as the framework builds it, for a long wait, one that can't be represented and one that isn't a number (AF failure wording)
-- `update-audit-stores`: a store that opened and won't close isn't audited, and every store opened is closed, its answer standing (CM's topology refusal now contains `;`)
-- `autobio-progress-snapshot`: returns the expected shape after branch state is initialized (CM adds `l1WaitingOnTools`, `mergesWaitingOnTools`)
-
-**Web UI trace table (1).** The Web UI's table has no entry for AF's newer
-trace types (`presentation:*`, `inference:held`/`hold_ended`, `gate:*`,
-`message:lost`, …).
-
-- `web-ui-observers`: every trace type the installed agent-framework defines has an entry in the table
+- `subagent-fork-turn-history`: carries the parent's history into the child's first request
+- `subagent-fork-turn-history`: a parent turn whose tool call is no fork sends no child request
+- `dependency-ranges`: takes the membrane the stack runs on
 
 None of these is the native v1 memory cut, write or recall, which the gates
-above exercise. Use the Host's forks and subagent retries on this stack only
-after the next slice (outside this closure) settles them. That slice should
-decide whether Host writes to an agent's context should go through framework
-presentation, classify retries on Membrane's structured type rather than
-words, update the trace table, and bring these tests to assertions that hold
-on both stacks without dropping what they check.
+above exercise.
 
 ## Not covered
 
