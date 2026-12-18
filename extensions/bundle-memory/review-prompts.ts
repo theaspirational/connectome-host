@@ -313,6 +313,32 @@ const specs: Record<string, ReviewPromptSpec> = {
       'page (a create in this plan or a later one) rather than cutting facts you still need',
     vars: ['maxNoteBytes'],
   },
+  'corrections.why.plan-continuation-page': {
+    text: 'a notes/ page it creates is named as a continuation of another page (a last segment such as "part-2", "pt3", ' +
+      '"cont", "more" or "extra", or a number such as "-2" beside the same ID without it). Give each nameable topic its own ' +
+      'page named for that topic. When a page grows too long, split it by subject: the new pages take topic names, and the ' +
+      'old page becomes a short index that links to them (or, where this pass may delete, is deleted with "replacedBy")',
+  },
+  'corrections.why.plan-note-unlinked': {
+    text: 'a notes/ page this idle plan creates is linked neither way: its text links to no other page, and no other page ' +
+      'this plan writes links to it. Link it from the page it belongs under (an index, or the page it was split from) by ' +
+      'updating that page in the same plan, or link from it to the page it belongs with. A link is a Markdown link to the ' +
+      'page file, such as [Dispatch rules](/notes/users/owner/rules/dispatch.md)',
+  },
+  // Ordinary and idle passes: how the notes/ tree is laid out.
+  planScopeStructure: {
+    text: 'Page structure: one page per nameable topic, named for that topic in its last path segment ' +
+      '("notes/users/owner/dispatch-rules"). Never write a "part 2", "-more" or "-2" page: the Host refuses a create named ' +
+      'as a continuation of another page. When a page is split, the new pages take topic names and the old page becomes a ' +
+      'short index that links to them, or, where this pass may delete, it is deleted with "replacedBy". Keep the tree ' +
+      'shallow, two or three levels below notes/, with the topic in the file name rather than in more folders.',
+  },
+  // Idle passes only: a new page is linked from the plan.
+  planScopeIdleLinks: {
+    text: 'In this idle pass every notes/ page the plan creates must be linked: its text links to another page, or another ' +
+      'page this plan writes links to it. A link is a Markdown link to the page file, such as ' +
+      '[Dispatch rules](/notes/users/owner/rules/dispatch.md). The Host refuses a plan with a new page linked neither way.',
+  },
   // v1IdleReview, an idle pass whose memory store can delete (okfy_reorganize "delete" and okfy_links).
   idleDelete: {
     text: [

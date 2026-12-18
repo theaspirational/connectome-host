@@ -1380,6 +1380,34 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
     expect(answer).toContain(inWire({ remainingReadCalls: 3 }).slice(1, -1) + ",");
   }, 30_000);
 
+  test('page structure: a "part 2" create is corrected once, then the page named for its topic is written; repeated, the pass is refused', async () => {
+    const run = async (...plans: string[]) => {
+      const h = await harness({ nativeReview: { startHeadroomTokens: 500_000 } });
+      await h.say('The venue is Pier Seven.');
+      showDiskCore(h);
+      writeToDisk(h);
+      const outcomes: string[] = [];
+      h.coordinator.recordNativeReviewPass = (code) => { outcomes.push(code); };
+      h.review.memory.query = async (q) => ({ query: q, omitted: [], results: [] });
+      h.scripted.completeReplies.push(json({ action: 'lookup', candidates: ['pier seven'], queries: [{ text: 'venue' }] }),
+        ...plans.map((path) => json({ action: 'plan', summary: 'venue', candidates: ['pier seven'],
+          updates: [{ path, mode: 'create', baseSha256: 'absent', content: 'The venue is Pier Seven.' }] })));
+      await h.fw.maintenanceTick();
+      return { h, outcomes };
+    };
+    const fixed = await run('notes/venue-part-2', 'notes/venue');
+    expect(fixed.outcomes).toEqual(['credited']);
+    const requests = reviewRequests(fixed.h);
+    expect(JSON.stringify(requests[0]!.messages)).toContain('Page structure: one page per nameable topic');
+    // An ordinary pass is not told of the idle link rule.
+    expect(JSON.stringify(requests[0]!.messages)).not.toContain('In this idle pass every notes/ page the plan creates must be linked');
+    expect(JSON.stringify(requests[2]!.messages)).toContain('Host refusal (plan-continuation-page)');
+    expect(fixed.h.review.calls.filter((c) => c.op === 'write').map((c) => c.arg)).toEqual(['notes/venue']);
+    const refused = await run('notes/venue-more', 'notes/venue-extra');
+    expect(refused.outcomes).toEqual(['plan-scope-refused']);
+    expect(refused.h.review.calls.some((c) => c.op === 'write')).toBe(false);
+  }, 60_000);
+
   test('maxNoteBytes: a core/ update over the limit is corrected too, then the smaller core page is written', async () => {
     const h = await harness({ nativeReview: { startHeadroomTokens: 500_000, maxNoteBytes: 600 } });
     await h.say('Standing change: the fictional team now meets on Thursdays.');
@@ -9258,6 +9286,31 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
         expect(sent(h, 2)).toContain('name the page that holds what it said in \\"replacedBy\\"');
         expect(h.review.writes).toEqual([]);
         expect(removed).toEqual([]);
+        await h.fw.stop();
+      }, 90_000);
+
+      test('page structure: an idle create linked neither way is corrected once; linked from the page it belongs under, it is written', async () => {
+        const { h, reply } = await scene();
+        const NEW = 'notes/topic-kept/rooms';
+        const look = json({ action: 'lookup', summary: 's', candidates: ['rooms'], queries: [{ text: 'meetings' }],
+          shows: [KEPT, 'notes/meetings', NEW] });
+        const absent = h.review.memory.show.bind(h.review.memory);
+        h.review.memory.show = async (id, options) => (id === NEW ? { id, exists: false, truncated: false } : absent(id, options));
+        const plan = (linked: boolean): CompleteReply => () => text(JSON.stringify({
+          action: 'plan', summary: 'rooms', candidates: ['rooms'],
+          updates: [
+            ...(linked ? [{ path: KEPT, mode: 'update', baseSha256: digest(h.review.noteBody(KEPT)),
+              content: 'Meetings are on Thursdays.\\n\\n- [Rooms](/notes/topic-kept/rooms.md)\\n' }] : []),
+            { path: NEW, mode: 'create', baseSha256: 'absent', content: 'Meetings are in room 4.\\n' },
+          ],
+        }));
+        h.scripted.completeReplies.push(look, plan(false), plan(true));
+        await h.fw.maintenanceTick();
+        await until(() => h.strategy.getReviewedThroughSequence() === reply.sequence, 'the idle pass was not credited', 20_000);
+        await h.fw.runUntilIdle();
+        expect(sent(h, 0)).toContain('In this idle pass every notes/ page the plan creates must be linked');
+        expect(sent(h, 2)).toContain('Host refusal (plan-note-unlinked)');
+        expect(h.review.writes.map((w) => w.id)).toEqual([KEPT, NEW]);
         await h.fw.stop();
       }, 90_000);
 

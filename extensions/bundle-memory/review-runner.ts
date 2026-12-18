@@ -34,6 +34,7 @@ import type { ReviewConfirmedWrites } from '../../src/web/review-start-notice.js
 import type { BundleMemoryCoordinator } from './coordinator.js';
 import { buildAtomicUnits } from './cut-planner.js';
 import { noteId, noteTree } from './notes-scope.js';
+import { continuationCreate, unlinkedCreate } from './notes-structure.js';
 import {
   admitErrorMarks,
   buildNativeReviewSuffix,
@@ -2597,6 +2598,12 @@ export const nativePlanScopeLines = (maxUpdates: number, p: ReviewPrompts = DEFA
 /** The scope lines of an ordinary pass (an idle pass with its own plan size: nativePlanScopeLines). */
 export const NATIVE_PLAN_SCOPE_LINES: readonly string[] = nativePlanScopeLines(MAX_NATIVE_PLAN_UPDATES);
 
+/** The correction for a plan whose page structure the Host refuses (prompts.corrections.why.<code>). */
+export function nativeStructureCorrectionText(code: 'plan-continuation-page' | 'plan-note-unlinked', roundsLeft: number,
+                                              p: ReviewPrompts = DEFAULT_REVIEW_PROMPTS): string {
+  return p.text('corrections.frame', { code, why: p.text(`corrections.why.${code}`), roundsLeft });
+}
+
 /** Fixed lowercase detail for `plan-scope-refused` (no concept IDs or body content). */
 export type PlanScopeRefusalDetail =
   | 'update-count'
@@ -2605,7 +2612,9 @@ export type PlanScopeRefusalDetail =
   | 'duplicate-body'
   | 'core-embeds-dna'
   | 'create-target-exists'
-  | 'note-too-large';
+  | 'note-too-large'
+  | 'continuation-page'
+  | 'note-unlinked';
 
 /**
  * Native plan scope: between one and MAX_NATIVE_PLAN_UPDATES updates, each to
@@ -2622,7 +2631,7 @@ function nativePlanScopeRefusal(
   confirmedCore?: () => readonly string[],
   maxUpdates = MAX_NATIVE_PLAN_UPDATES,
   deleteCount = 0,
-): { detail: Exclude<PlanScopeRefusalDetail, 'create-target-exists' | 'note-too-large'>; reason: string } | null {
+): { detail: Exclude<PlanScopeRefusalDetail, 'create-target-exists' | 'note-too-large' | 'continuation-page' | 'note-unlinked'>; reason: string } | null {
   // An idle plan's deletes count toward its size like its updates.
   if (updates.length + deleteCount < 1 || updates.length + deleteCount > maxUpdates) {
     return {
@@ -2946,6 +2955,8 @@ async function runReadBeforeWriteReview(params: {
           ...protocolLines,
           p.text('lookupTree', { maxTrees: MAX_RBW_TREES, maxDepth: MAX_RBW_TREE_DEPTH, defaultDepth: DEFAULT_RBW_TREE_DEPTH }),
           ...nativePlanScopeLines(planLimit, p),
+          ...p.paragraphs('planScopeStructure'),
+          ...(native.idleReview ? p.paragraphs('planScopeIdleLinks') : []),
           ...(deleteAvailable ? p.paragraphs('idleDelete', { maxUpdates: planLimit }) : []),
           ...(maxNoteBytes !== undefined ? [p.text('planScopeNoteSize', { maxNoteBytes })] : []),
           nativeContentFormatLine(declaredTypes, p),
@@ -3346,6 +3357,31 @@ async function runReadBeforeWriteReview(params: {
     const write: ConfirmedReviewWrite = { path: page.path, mode: 'create', content: page.content, base: 'absent' };
     timelineEntries.set(write, page.entry);
     return write;
+  };
+
+  // Page structure of an ordinary or idle plan (notes-structure.ts): a notes/ create that continues another page
+  // ("part 2", or "-2" beside the same ID without it) is refused; in an idle pass so is a new page linked neither
+  // way within the plan. A page exists when this pass read it, a search returned it, or its file is on disk.
+  const planStructureRefusal = (updates: readonly ReadBeforeWriteUpdate[]):
+      { code: 'plan-continuation-page' | 'plan-note-unlinked'; detail: PlanScopeRefusalDetail; reason: string } | null => {
+    const exists = (id: string): boolean => {
+      if (shownById.get(id)?.exists === true || seenQueryHitIds.has(id)) return true;
+      try {
+        return coordinator.store.conceptFileDigest(id) !== 'absent';
+      } catch {
+        return false;
+      }
+    };
+    const continued = continuationCreate(updates, exists);
+    if (continued >= 0) {
+      return { code: 'plan-continuation-page', detail: 'continuation-page',
+        reason: 'Native Review refused plan: a notes/ create names a continuation of another page' };
+    }
+    if (native?.idleReview && unlinkedCreate(updates) >= 0) {
+      return { code: 'plan-note-unlinked', detail: 'note-unlinked',
+        reason: 'Native Review refused plan: a notes/ page the idle plan creates is linked neither way' };
+    }
+    return null;
   };
 
   // An idle delete rests on this pass's own complete read of the page, at the base it names; what replaces
@@ -4206,6 +4242,15 @@ async function runReadBeforeWriteReview(params: {
           nativeFailureDetail: 'note-too-large',
           reason: `Native Review refused plan: a notes/ or core/ update is over ${maxNoteBytes} bytes`,
         };
+      }
+      // Page structure: no "part 2" of another page, and (idle) no new page that nothing links to.
+      const structure = planStructureRefusal(step.updates);
+      if (structure) {
+        if (correctable(round)) {
+          correct(round, structure.code, responseText, nativeStructureCorrectionText(structure.code, rbw.maxRounds - round, p));
+          continue rounds;
+        }
+        return { ok: false, nativeFailureCode: 'plan-scope-refused', nativeFailureDetail: structure.detail, reason: structure.reason };
       }
       // Unlike ordinary source exposure, the private read results have no
       // stored-row provenance. They are authored in this pass; an alteration

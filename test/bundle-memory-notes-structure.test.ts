@@ -7,6 +7,7 @@ import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { MAX_TREE_ENTRIES, noteTree, scopedRead } from '../extensions/bundle-memory/notes-scope.js';
 import { listMemory, type CallTool } from '../extensions/bundle-memory/okfy.js';
+import { continuationCreate, linkedConceptIds, unlinkedCreate } from '../extensions/bundle-memory/notes-structure.js';
 import {
   MAX_REVIEW_TREE_ENTRIES,
   ReviewDecisionError,
@@ -182,5 +183,48 @@ describe('Review lookup "tree"', () => {
     expect(listing.concepts[1]!.title.length).toBe(121);
     expect(listing.incomplete).toBe('the store could not read every concept');
     await expect(listMemory(async () => JSON.stringify({ error: 'E_X', message: 'no listing' }))).rejects.toThrow('no listing');
+  });
+});
+
+describe('page structure checks', () => {
+  test('links resolve as OKFy resolves them: root-relative, relative to the page folder, decoded, no fragment', () => {
+    const text = [
+      '[a](/notes/users/owner.md)', '[b](rules/dispatch.md#top)', '[c](../projects/q3-2026.md)', '[d](https://x.example/notes/y.md)',
+      '[e](#heading)', '[f](/core/rules.md)', '[g](/meta/purpose.md)', '[h](../../../../outside.md)', '[i](/notes/with%20space.md)',
+      '[j](/notes/users/owner)', '[k](%E0%A4%A.md)', '[l](./same.md)',
+    ].join(' ');
+    expect(linkedConceptIds('notes/users/index', text).sort()).toEqual([
+      'core/rules', 'notes/projects/q3-2026', 'notes/users/owner', 'notes/users/rules/dispatch', 'notes/users/same',
+    ]);
+  });
+
+  test('continuation creates: a continuation word always, a short number only beside the same ID without it', () => {
+    const none = () => false;
+    const create = (path: string) => ({ path, mode: 'create' });
+    for (const path of ['notes/a/venue-part-2', 'notes/a/venue_part2', 'notes/a/venue-pt3', 'notes/a/venue-cont', 'notes/a/venue-continued',
+      'notes/a/venue-more', 'notes/a/extra', 'notes/a/venue-extra-1', 'notes/a/part']) {
+      expect([path, continuationCreate([create(path)], none)]).toEqual([path, 0]);
+    }
+    for (const path of ['notes/projects/q3-2026', 'notes/a/venue-2', 'notes/a/sprint_12', 'notes/a/departure', 'notes/a/account',
+      'notes/timeline/2026-12/part-2', 'notes/a/furthermore-notes']) {
+      expect([path, continuationCreate([create(path)], none)]).toEqual([path, -1]);
+    }
+    // Beside the same ID without the number: on disk, or in the same plan.
+    expect(continuationCreate([create('notes/a/venue-2')], (id) => id === 'notes/a/venue')).toBe(0);
+    expect(continuationCreate([{ path: 'notes/a/venue', mode: 'update' }, create('notes/a/venue_3')], none)).toBe(1);
+    // A four-digit year never counts, even beside the shorter ID; an update is never judged.
+    expect(continuationCreate([create('notes/projects/q3-2026')], () => true)).toBe(-1);
+    expect(continuationCreate([{ path: 'notes/a/venue-part-2', mode: 'update' }], none)).toBe(-1);
+  });
+
+  test('unlinked creates: a new page links out, or another page of the plan links to it', () => {
+    const create = (path: string, content: string) => ({ path, mode: 'create', content });
+    const update = (path: string, content: string) => ({ path, mode: 'update', content });
+    expect(unlinkedCreate([create('notes/a/new', 'no links here')])).toBe(0);
+    expect(unlinkedCreate([create('notes/a/new', 'self [x](/notes/a/new.md) only')])).toBe(0);
+    expect(unlinkedCreate([create('notes/a/new', 'see [parent](/notes/a.md)')])).toBe(-1);
+    expect(unlinkedCreate([update('notes/a', '- [new](a/new.md)'), create('notes/a/new', 'no links')])).toBe(-1);
+    expect(unlinkedCreate([create('notes/a/one', 'x'), create('notes/a/two', 'x [one](one.md)')])).toBe(-1);
+    expect(unlinkedCreate([create('notes/timeline/2026-12/x', 'no links'), update('notes/a', 'no links')])).toBe(-1);
   });
 });
