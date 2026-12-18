@@ -2,6 +2,7 @@ import { For, Show } from 'solid-js';
 import type { CallLedgerRow } from '@conhost/web/protocol';
 import { callFailed, callOriginLabel, callOriginTone } from './call-origin';
 import { healthComposition, lastInferenceLine, latestInferenceError } from './composition-text';
+import { agentActivity, type AgentBudgetHold, type AgentRetrying } from '@conhost/web/agent-activity';
 import { credentialNote, healthEntry, lastActionText, readFailureLine } from '@conhost/web/health-lookup';
 import { quarantineHeld } from '@conhost/web/quarantine-alert';
 import { loadRepairLines, type LoadRepairReport } from '@conhost/web/load-repair-alert';
@@ -18,6 +19,12 @@ export interface OpsAlert {
   count: number;
   actions?: CredentialAction[];
   scope?: string;
+  /** A provider-wait row whose words a health read wrote (not
+   *  agent-framework's own alert): only such a row is rewritten or taken
+   *  away by a later read. */
+  planned?: boolean;
+  /** agent-framework's provider-wait row: the model its trace named. */
+  model?: string;
   /** Set for a classified error (a blocked Review budget) whose kind is not a hard-down kind. */
   tone?: 'error';
 }
@@ -60,6 +67,8 @@ export type LedgerRow = CallLedgerRow;
 
 export interface HealthSnapshot {
   at?: string;
+  /** The session the snapshot was read in (blank to an observer without the ops scope). */
+  sessionId?: string;
   credential?: CredentialInfo;
   update?: UpdateStatus;
   contextComposition?: Record<string, ContextComposition>;
@@ -71,6 +80,16 @@ export interface HealthSnapshot {
   agents?: Array<{
     name: string;
     status?: string;
+    /** A turn of the agent's is alive, whatever `status` says (agent-framework with it). */
+    turnAlive?: boolean;
+    /** The turn's wait for its next try, or null (agent-framework with it). */
+    retrying?: AgentRetrying | null;
+    budgetHold?: AgentBudgetHold | null;
+    /** The provider waits holding the agent now: a provider's stated
+     *  retry-after, which agent-framework keeps across restarts. */
+    providerAdmission?: {
+      providerWaits?: Array<{ model: string; until: string | null; setAt: string; reason?: string }>;
+    } | null;
     consecutiveInferenceFailures?: number;
     lastInference?: {
       startedAt?: number;
@@ -145,7 +164,7 @@ export function CredentialActionButtons(props: {
 }) {
   return (
     <Show when={props.actions && props.actions.length > 0}>
-      <span class="flex items-center gap-1 shrink-0">
+      <span class="flex flex-wrap items-center gap-1 min-w-0">
         <For each={props.actions}>{(act) => (
           <button
             type="button"
@@ -175,7 +194,7 @@ export function OpsAlertStrip(props: {
           <span class={`w-2 h-2 rounded-full shrink-0 ${tone.dot}`} />
           <span class="font-mono font-semibold shrink-0">{a.agent}</span>
           <span class="font-mono text-[10px] uppercase tracking-wider opacity-70 shrink-0">{a.kind}</span>
-          <span class="truncate" title={a.message}>{a.message}</span>
+          <span class="min-w-0 break-words" title={a.message}>{a.message}</span>
           <Show when={props.onAction}>
             <CredentialActionButtons actions={a.actions} onAction={(id) => props.onAction!(a, id)} />
           </Show>
@@ -419,6 +438,9 @@ export function HealthPanel(props: {
   const statusTone = (status?: string): string => {
     switch (status) {
       case 'idle': return 'text-emerald-400';
+      case 'retrying': return 'text-orange-300';
+      case 'waiting for compression':
+      case 'idle+turn-alive': return 'text-amber-300';
       case 'inferring':
       case 'streaming': return 'text-cyan-300';
       case 'waiting_for_tools':
@@ -477,7 +499,19 @@ export function HealthPanel(props: {
           <section class="border border-neutral-800 rounded px-2.5 py-2 space-y-1.5">
             <div class="flex items-center gap-2">
               <span class="text-neutral-100">{a.name}</span>
-              <span class={statusTone(a.status)}>{a.status ?? '?'}</span>
+              {(() => {
+                const activity = agentActivity(a, props.health?.at);
+                return (
+                  <>
+                    <span class={statusTone(activity.word)} title={a.status !== undefined && a.status !== activity.word ? `state: ${a.status}` : undefined}>
+                      {activity.word}
+                    </span>
+                    <Show when={activity.detail}>
+                      <span class="text-neutral-500">{activity.detail}</span>
+                    </Show>
+                  </>
+                );
+              })()}
               <Show when={(a.consecutiveInferenceFailures ?? 0) > 0}>
                 <span class="ml-auto text-rose-400">
                   {a.consecutiveInferenceFailures} consecutive failure{a.consecutiveInferenceFailures === 1 ? '' : 's'}
@@ -498,8 +532,9 @@ export function HealthPanel(props: {
 
             <Show when={quarantine(a.name) && (quarantine(a.name)!.count ?? 0) > 0}>
               <div class="text-rose-300 bg-rose-950/30 border border-rose-900/50 rounded px-2 py-1">
-                ⚠ {quarantineHeld(quarantine(a.name)!)} — raw spans
-                accumulate until the window can't fit. Inspect, then branch, pin, or clear.
+                ⚠ {quarantineHeld(quarantine(a.name)!)} — held spans stay whole and take room in
+                the context budget. docs/DEPLOYMENTS.md, "Compression quarantine", says how to read
+                the status and what the host offers.
                 <Show when={(quarantine(a.name)!.keys?.length ?? 0) > 0}>
                   <div class="text-rose-400/70 truncate" title={quarantine(a.name)!.keys!.join(', ')}>
                     {quarantine(a.name)!.keys!.join(', ')}

@@ -1,4 +1,4 @@
-import { DefaultErrorPolicy, type Agent, type AgentFramework, type ErrorAction } from '@animalabs/agent-framework';
+import { DefaultErrorPolicy, storeOwnRow, type Agent, type AgentFramework, type ErrorAction } from '@animalabs/agent-framework';
 import { isEmptyProviderTurn } from './logging-provider-wrapper.js';
 
 const kind = 'host-empty-response-wake';
@@ -46,10 +46,10 @@ export class EmptyResponseWakePolicy extends DefaultErrorPolicy {
         return { retry: false };
       }
       this.spent.add(agent);
-      const id = cm.addMessage('user', [{ type: 'text', text }], {
+      // The agent's own row, stamped and presented for the retry that follows (storeOwnRow).
+      storeOwnRow(agent, 'user', [{ type: 'text', text }], {
         system: true, kind, audience: [agentName], ownRowOf: agentName,
       });
-      agent.ownRowsStored([id]);
       return { retry: true, delayMs: 1000, retryClass: 'empty_response', maxTries: attempt + 2 };
     } catch {
       console.warn('[host] Could not present the empty response notice. Stopping this turn.');

@@ -7,15 +7,17 @@ import {
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import {
-  ContractError, ITEM_UPDATE_DIR, appendJournal, childrenFilePath, copyLabelPath, goBackListPath, installPaths,
+  ContractError, ENTRY_POINT, ITEM_UPDATE_DIR, appendJournal, childrenFilePath, copyLabelPath, goBackListPath, installPaths,
   itemSetAsideDir, lastCopy,
   moveCurrent, readJournal, readRecord, setAsideDir, writeJsonAtomic, type CopyLabel, type InstallRecord, type Mark,
 } from '../src/update/contract.js';
 import {
   CHILDREN_WAIT_MS, GO_BACK_LOCK_WAIT_MS, HOST_ENTRY, KEEP_DATA_FLAG, LAUNCHER, LockHeld, dataItems, decide,
-  goBackFromShell, goBackLine, goBackOffer, itemStagingDir, linuxMountPoints, machineMountPoints, machineOps,
-  macMountPoints, shellWord, takeLock, type LauncherOps,
+  goBackFromShell, goBackFromStart, goBackLine, goBackOffer, itemStagingDir, linuxMountPoints, machineMountPoints, machineOps,
+  macMountPoints, takeLock, type LauncherOps,
 } from '../src/update/launcher.js';
+import * as installCommandName from '../src/update/install-command-name.js';
+import { shellWord } from '../src/update/install-command-name.js';
 import { copyTree, removeTree, spaceTaken } from '../src/update/data-swap.js';
 
 const ROOM_MARGIN = 256 * 2 ** 20;
@@ -313,12 +315,18 @@ describe('what a switch copies', () => {
   test("a child whose process has ended holds a fallback while its group has a member; the lock goes by its holder alone", async () => {
     mark({ to: '0.11.0', why: 'update' });
     await decide(root, ops());
+    writeFileSync(join(data, 'sessions', 'store.txt'), 'B wrote this');
     child("kid's job", join(dir, 'kid'), 778, boot);
     groups.add(778);
     let waits = 0;
-    const o: LauncherOps = { ...ops(), sleep: (ms) => { clock += ms; if (++waits === 2) groups.delete(778); } };
+    const o: LauncherOps = { ...ops(), sleep: (ms) => {
+      clock += ms;
+      expect(store()).toBe('B wrote this');
+      if (++waits === 2) groups.delete(778);
+    } };
     expect(await decide(root, o)).toEqual({ release: '0.10.2', trial: false });
-    expect(waits).toBe(2);
+    expect(groups.has(778)).toBe(false);
+    expect(store()).toBe('A wrote this');
     writeJsonAtomic(installPaths(root).lock, { v: 1, pid: 4242, bootId: boot, at: 'x' });
     groups.add(4242);
     expect(await decide(root, ops())).toEqual({ release: '0.10.2', trial: false });
@@ -349,6 +357,27 @@ describe('what a switch copies', () => {
 });
 
 describe('a switch', () => {
+  test('each line a switch writes names the agent its mark says asked for it, through its fallback', async () => {
+    mark({ to: '0.11.0', why: 'update', by: 'resident' });
+    await decide(root, ops());
+    await decide(root, ops());
+    expect(readJournal(root).map((l) => `${l.step} ${l.outcome} ${l.by}`))
+      .toEqual(['copy ok resident', 'trial-start ok resident', 'fallback ok resident']);
+  });
+
+  test("a refused switch's line names that agent too, and a mark that names none writes none", async () => {
+    rmSync(data, { recursive: true });
+    mark({ to: '0.11.0', why: 'update', by: 'resident' });
+    await decide(root, ops());
+    expect(readJournal(root).map((l) => `${l.step} ${l.outcome} ${l.by}`)).toEqual(['copy refused resident']);
+    mkdirSync(join(data, 'sessions'), { recursive: true });
+    writeFileSync(join(data, 'sessions', 'store.txt'), 'A wrote this');
+    mark({ id: 'm2', to: '0.11.0', why: 'update' });
+    await decide(root, ops());
+    expect(readJournal(root).filter((l) => l.mark === 'm2').map((l) => `${l.step} ${l.outcome}`)).toEqual(['copy ok', 'trial-start ok']);
+    expect(readJournal(root).filter((l) => l.mark === 'm2').some((l) => 'by' in l)).toBe(false);
+  });
+
   test('takes a copy of the data, kept private, then starts the new release on trial', async () => {
     mark({ to: '0.11.0', why: 'update' });
     expect(await decide(root, ops())).toEqual({ release: '0.11.0', trial: true });
@@ -359,6 +388,29 @@ describe('a switch', () => {
     expect(label.absent!.map((i) => i.path)).toEqual([join(work, 'mcpl-servers.agent.json')]);
     expect(read(join(installPaths(root).copy, label.items[0]!.name, 'sessions', 'store.txt'))).toBe('A wrote this');
     expect(statSync(installPaths(root).copy).mode & 0o777).toBe(0o700);
+  });
+
+  test('says what the trial must connect before its commit: the servers the request records, none, or, with no record, every server', async () => {
+    const says = (asked: string) => `[update] Starting 0.11.0 on trial, from 0.10.2. It commits once it has ${asked}; if it ` +
+      'ends before that, the next start goes back to 0.10.2 and its data.';
+    mark({ to: '0.11.0', why: 'update', connected: ['discord', 'heartbeat'] });
+    await decide(root, ops());
+    expect(reports.at(-1)).toBe(says("opened its stores and connected whichever of discord, heartbeat it's configured " +
+      'with, the servers 0.10.2 had connected when it stopped, closed tabs aside'));
+    for (const [connected, asked] of [
+      [[], 'opened its stores, since 0.10.2 had no server connected when it stopped'],
+      [undefined, 'opened its stores and connected its servers, closed tabs aside'],
+    ] as const) {
+      removeTree(root);
+      mkdirSync(root);
+      release('0.10.2');
+      release('0.11.0');
+      moveCurrent(root, '0.10.2');
+      writeJsonAtomic(installPaths(root).install, { v: 1, dataDir: data, extraState: [] } satisfies InstallRecord);
+      mark({ to: '0.11.0', why: 'update', ...(connected === undefined ? {} : { connected: [...connected] }) });
+      await decide(root, ops());
+      expect(reports.at(-1)).toBe(says(asked));
+    }
   });
 
   test("a trial that ends before its commit: the next start puts the old data back, keeps the trial's aside, and the mark is spent", async () => {
@@ -441,7 +493,8 @@ describe('a switch', () => {
       expect(existsSync(installPaths(root).copy)).toBe(false);
       const said = reports.find((l) => l.includes("didn't go ahead"))!;
       expect(said).toMatch(r.says);
-      expect(said).toContain('The request is dropped: once what refused it has cleared, ask again with /update restart.');
+      expect(said).toContain('The request is dropped: once what refused it has cleared, ask again with ' +
+        `Restart in the Web UI, \`/update restart\` in the host's terminal, or \`${shellWord(join(root, 'connectome'))} update restart\` in a shell.`);
       expect(said).not.toContain('..');
     });
   }
@@ -611,7 +664,7 @@ describe('a switch', () => {
       if (++waits === 8) alive.delete(778);
     } };
     expect(await decide(root, o)).toEqual({ release: '0.10.2', trial: false });
-    expect(waits).toBe(8);
+    expect(alive.has(778)).toBe(false);
     expect(store()).toBe('A wrote this');
   });
 
@@ -1075,6 +1128,15 @@ const failingAfterLine = (): LauncherOps => ({
 });
 
 describe('a Go back', () => {
+  test('each line a Go back writes names the agent its mark says asked for it, through its fallback', async () => {
+    await committedSwitch();
+    mark({ id: 'g1', to: '0.10.2', why: 'go-back', keepData: true, by: 'resident' });
+    await decide(root, ops());
+    await decide(root, ops());
+    expect(readJournal(root).filter((l) => l.mark === 'g1').map((l) => `${l.step} ${l.outcome} ${l.by}`))
+      .toEqual(['go-back ok resident', 'trial-start ok resident', 'fallback ok resident']);
+  });
+
   test("restoring the copy: puts the older release's data in place, keeps the newer aside, and starts the older on trial", async () => {
     await committedSwitch();
     mark({ id: 'g1', to: '0.10.2', why: 'go-back' });
@@ -2381,18 +2443,24 @@ describe('a refused request', () => {
     expect(failed).toBe(true);
     expect(existsSync(installPaths(root).mark)).toBe(false);
     expect(reports.find((l) => l.includes("didn't go ahead"))).toContain('The request is dropped: once what refused it has ' +
-      'cleared, ask again with /update restart. Syncing its removal failed (EIO), so a power cut could bring the mark back, ' +
+      'cleared, ask again with Restart in the Web UI, `/update restart` in the host\'s terminal, or ' +
+      `\`${shellWord(join(root, 'connectome'))} update restart\` in a shell. Syncing its removal failed (EIO), so a power cut could bring the mark back, ` +
       'for the next start to try the request once more.');
   });
 
-  test('a refused Go back names the ways to ask for one again', async () => {
-    await committedSwitch();
-    mark({ to: '0.10.2', why: 'go-back' });
-    free = 1024;
-    await decide(root, ops());
-    expect(reports.find((l) => l.includes("didn't go ahead"))).toContain(
-      'once what refused it has cleared, ask again with /update back, or `--go-back` from a shell.');
-  });
+  for (const keepData of [false, true]) {
+    test(`a refused Go back ${keepData ? 'that keeps the data' : 'that restores the copy'} names each way an install offers to ask again, and the whole command for its own way`, async () => {
+      await committedSwitch();
+      mark({ to: '0.10.2', why: 'go-back', keepData });
+      free = 1024;
+      await decide(root, ops());
+      const said = reports.find((l) => l.includes("didn't go ahead"))!;
+      expect(said).toContain('once what refused it has cleared, ask again with Go back in the Web UI, `/update back` in the ' +
+        `host's terminal, or \`${shellWord(join(root, 'connectome'))} update back\` in a shell. Where the host doesn't stay up, ` +
+        `\`bun ${shellWord(join(root, ENTRY_POINT))} --go-back${keepData ? ' --keep-data' : ''}\` asks its next start to go back.`);
+      expect(said).not.toContain('`--go-back` from a shell');
+    });
+  }
 });
 
 describe('the lock', () => {
@@ -2444,6 +2512,48 @@ describe('the lock', () => {
     expect(readdirSync(dirname(lock)).filter((name) => name.includes('.stale'))).toEqual([]);
   });
 
+  test('a stale lock replaced before it is set aside, and taken again before it can go back, is left where it was set aside, and the start refuses naming both files', () => {
+    const { lock } = installPaths(root);
+    const aside = `${lock}.${process.pid}.stale`;
+    writeJsonAtomic(lock, { v: 1, pid: 4242, bootId: boot, at: '2026-10-20T00:00:00Z' });
+    let raced = false;
+    const racing: LauncherOps = {
+      ...ops(),
+      pidAlive: (pid) => {
+        if (pid === 4242 && !raced) {
+          raced = true;
+          rmSync(lock);
+          writeJsonAtomic(lock, { v: 1, pid: 5151, bootId: boot, at: '2026-10-24T00:00:00Z' });
+          alive.add(5151);
+          return false;
+        }
+        return alive.has(pid);
+      },
+    };
+    const realLink = fs.linkSync;
+    const links = spyOn(fs, 'linkSync').mockImplementation(((from: fs.PathLike, to: fs.PathLike) => {
+      if (String(from) === aside && String(to) === lock) {
+        writeJsonAtomic(lock, { v: 1, pid: 6161, bootId: boot, at: '2026-10-24T00:00:01Z' });
+        alive.add(6161);
+      }
+      realLink(from, to);
+    }) as typeof fs.linkSync);
+    let why = '';
+    try {
+      takeLock(root, racing);
+    } catch (error) {
+      why = (error as Error).message;
+      expect(error).not.toBeInstanceOf(LockHeld);
+    } finally {
+      links.mockRestore();
+    }
+    expect(why).toContain(`moved another process's lock to ${aside}. It couldn't put that lock back, since ${lock} is there again.`);
+    expect(why).toContain('Each of the two files names a process that may be running in this install. Stop each one that ' +
+      'is, and first any service that would start it again. Then remove both files, and run this again.');
+    expect(readRecord<{ v: 1; pid: number }>(aside, 'lock')?.pid).toBe(5151);
+    expect(readRecord<{ v: 1; pid: number }>(lock, 'lock')?.pid).toBe(6161);
+  });
+
   test('a stale lock found alone is taken over', () => {
     const { lock } = installPaths(root);
     writeJsonAtomic(lock, { v: 1, pid: 4242, bootId: boot, at: '2026-10-20T00:00:00Z' });
@@ -2493,17 +2603,65 @@ describe('a Go back from a shell', () => {
     expect(reports.at(-1)).toEndWith('Otherwise stop the service, run this again, and start the service.');
   });
 
-  test('takes the lock a host that keeps exiting gives up, writes the mark, gives the lock up, and the next start goes back', async () => {
+  test("start.js --go-back names the install's own command for a host that holds the lock, as connectome update back does", async () => {
+    await committedSwitch();
+    reports = [];
+    lockOf(4242);
+    alive.add(4242);
+    expect(await goBackFromStart(root, [], ops())).toBe(1);
+    expect(reports.at(-1)).toEndWith(`A host that's up goes back with \`${shellWord(join(root, 'connectome'))} ` +
+      'update back`, which lets its turns end first. Otherwise stop the service, run this again, and start the service.');
+  });
+
+  test("start.js --go-back answers in /update back's words where the install's own command can't be worked out, as where its spelling can't load", async () => {
+    await committedSwitch();
+    reports = [];
+    lockOf(4242);
+    alive.add(4242);
+    const spelling = spyOn(installCommandName, 'installCommandAt').mockImplementation(() => {
+      throw new Error('the working directory was removed');
+    });
+    try {
+      expect(await goBackFromStart(root, [], ops())).toBe(1);
+    } finally {
+      spelling.mockRestore();
+    }
+    expect(reports.at(-1)).toEndWith('A host that\'s up goes back with `/update back`, which ' +
+      'lets its turns end first. Otherwise stop the service, run this again, and start the service.');
+  });
+
+  test('takes the lock a host that keeps exiting gives up, writes the mark with no servers recorded, gives the lock up, and the next start goes back', async () => {
     await committedSwitch();
     lockOf(4242);
     alive.add(4242);
     const exiting: LauncherOps = { ...ops(), sleep: (ms) => { clock += ms; slept += ms; alive.delete(4242); } };
     expect(goBackFromShell(root, [KEEP_DATA_FLAG], exiting)).toBe(0);
     expect(readRecord<Mark>(installPaths(root).mark, 'mark')).toMatchObject({ v: 1, to: '0.10.2', why: 'go-back', keepData: true });
+    expect(readRecord<Mark>(installPaths(root).mark, 'mark')!.connected).toBeUndefined();
     expect(existsSync(installPaths(root).lock)).toBe(false);
     expect(reports.at(-1)).toMatch(/^\[update\] The next start goes back to 0\.10\.2, keeping the newer data\. Start the service/);
     expect(await decide(root, ops())).toEqual({ release: '0.10.2', trial: true });
     expect(store()).toBe('B wrote this');
+  });
+
+  test('with an expected release, asks for nothing when the offer is to another once it holds the lock, which it gives up', async () => {
+    await committedSwitch();
+    release('0.9.0');
+    lockOf(4242);
+    alive.add(4242);
+    const exiting: LauncherOps = { ...ops(), sleep: (ms) => {
+      clock += ms;
+      slept += ms;
+      writeJsonAtomic(copyLabelPath(installPaths(root).copy), { ...lastCopy(root)!, from: '0.9.0' } satisfies CopyLabel);
+      alive.delete(4242);
+    } };
+    expect(goBackFromShell(root, [KEEP_DATA_FLAG], exiting, '0.10.2')).toBe(1);
+    expect(slept).toBeGreaterThan(0);
+    expect(existsSync(installPaths(root).mark)).toBe(false);
+    expect(existsSync(installPaths(root).lock)).toBe(false);
+    expect(reports.at(-1)).toBe('[update] Nothing was asked for: the Go back offered is to 0.9.0, not 0.10.2');
+    expect(goBackFromShell(root, [KEEP_DATA_FLAG], ops(), '0.9.0')).toBe(0);
+    expect(readRecord<Mark>(installPaths(root).mark, 'mark')).toMatchObject({ to: '0.9.0', why: 'go-back', keepData: true });
   });
 
   test('restores the copy without --keep-data, and replaces a mark that stood', async () => {

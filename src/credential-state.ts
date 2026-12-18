@@ -33,7 +33,8 @@ export interface CredentialState {
   until?: number;
   /** Spent window labels (`weekly`, `5h`, …) for `quota-spent`. */
   windows?: string[];
-  /** The source can rotate the credential without operator input. */
+  /** The source can rotate the credential without operator input, which it
+   *  can't while a login is pending. */
   rotatable: boolean;
   /** Epoch ms of the credential's own expiry, when the source knows it. */
   expiresAt?: number;
@@ -42,14 +43,21 @@ export interface CredentialState {
   /** Device-code login in progress (`auth-login-required`). */
   login?: { verificationUrl: string; userCode: string };
   /** Outcome of the last operator action, for the panel. */
-  lastAction?: { id: CredentialActionId; at: number; ok: boolean; message: string };
+  lastAction?: { id: CredentialActionId; at: number; ok: boolean; message: string; said: string };
+  /** While the last write of the credential to its file failed: what the
+   *  `credential-unsaved` alert said. */
+  unsaved?: string;
 }
 
 export interface CredentialSource {
   readonly provider: string;
   canRefresh(): boolean;
   refresh?(): Promise<void>;
+  /** Recovery guidance when this source cannot refresh its credential. */
+  refreshDisabledReason?: string;
   login?(): Promise<void>;
+  /** Recovery guidance for an intentionally unavailable host login action. */
+  loginDisabledReason?: string;
   cancelLogin?(): Promise<boolean>;
   setToken?(token: string): Promise<void> | void;
   expiresAt?(): number | undefined;
@@ -57,7 +65,7 @@ export interface CredentialSource {
    *  429 on the usage endpoint. */
   probe?(): Promise<void>;
   currentToken?(): string | undefined;
-  persistWarning?(): string | undefined;
+  writeBack?(): void;
 }
 
 export interface CredentialMonitorOptions {
@@ -107,8 +115,10 @@ export class CredentialMonitor {
   private unsubMeter: (() => void) | null = null;
   private expiryTimer: ReturnType<typeof setTimeout> | null = null;
   private actionChain: Promise<void> = Promise.resolve();
+  private actionsRunning = 0;
   private loginInFlight = false;
   private disposed = false;
+  private unsaved: string | undefined;
 
   constructor(options: CredentialMonitorOptions) {
     this.source = options.source;
@@ -132,7 +142,21 @@ export class CredentialMonitor {
   }
 
   snapshot(): CredentialState {
-    return { ...this.state, actions: [...this.state.actions] };
+    return {
+      ...this.current(),
+      actions: [...this.state.actions],
+      ...(this.unsaved !== undefined ? { unsaved: this.unsaved } : {}),
+    };
+  }
+
+  private current(): CredentialState {
+    const { expiresAt: _entered, ...state } = this.state;
+    const expiresAt = this.expiry();
+    return {
+      ...state,
+      ...(state.kind === 'auth-login-required' ? {} : { rotatable: this.source.canRefresh() }),
+      ...(expiresAt !== undefined ? { expiresAt } : {}),
+    };
   }
 
   bearer(): string | undefined {
@@ -173,11 +197,15 @@ export class CredentialMonitor {
     const expiresAt = this.expiry();
     const expired = expiresAt !== undefined && expiresAt <= this.now();
     const detail = isRecord(error) && typeof error.message === 'string' ? error.message : 'authentication rejected';
+    const status = isRecord(error) ? error.httpStatus ?? error.status : undefined;
+    const disabledLogin = status !== 401 && status !== 403 && detail === this.source.loginDisabledReason;
     this.transition({
       kind: expired ? 'auth-expired' : 'auth-rejected',
       message: expired
         ? `${this.source.provider} credential expired ${new Date(expiresAt).toISOString()} — the provider rejects it (${trim(detail)})`
-        : `${this.source.provider} rejected the credential (${trim(detail)})`,
+        : disabledLogin
+          ? `${this.source.provider} authentication unavailable: ${detail}`
+          : `${this.source.provider} rejected the credential (${trim(detail)})`,
       rotatable: this.source.canRefresh(),
       ...(expiresAt !== undefined ? { expiresAt } : {}),
       actions: this.authActions(),
@@ -207,9 +235,26 @@ export class CredentialMonitor {
       rotatable: false,
       login: { ...details },
       actions: [
-        { id: 'login', label: 'Restart login', hint: 'Starts a new device-code login and shows a fresh code.' },
+        ...(this.source.login ? [{ id: 'login' as const, label: 'Restart login', hint: 'Starts a new device-code login and shows a fresh code.' }] : []),
         { id: 'recheck', label: 'Re-check' },
       ],
+    });
+  }
+
+  observeWriteBack(file: string, error?: string): void {
+    if (this.disposed) return;
+    const provider = this.source.provider;
+    if (error === undefined) {
+      if (this.unsaved === undefined) return;
+      this.unsaved = undefined;
+      this.emit('credential-unsaved-clear', `${provider} credential written to ${file}`, { provider });
+      return;
+    }
+    const why = error.trim() ? ` (${trim(error)})` : '';
+    this.unsaved = `${provider} credential couldn't be written to ${file}${why} — the credential in use may not be in that file, which is what a restart reads`;
+    this.emit('credential-unsaved', this.unsaved, {
+      provider,
+      actions: [{ id: 'recheck', label: 'Re-check', hint: 'Writes the credential to its file again, then re-checks it.' }],
     });
   }
 
@@ -315,32 +360,41 @@ export class CredentialMonitor {
         void this.source.cancelLogin().catch(() => false);
         queued = { ...params, restart: true };
       } else {
-        this.state = { ...this.state, lastAction: { id, at: this.now(), ok: false, message: 'a login is already in progress — enter the code shown, or wait for it to expire' } };
+        const message = 'a login is already in progress — enter the code shown, or wait for it to expire';
+        this.state = { ...this.state, lastAction: { id, at: this.now(), ok: false, message, said: message } };
         return Promise.resolve(this.snapshot());
       }
     }
     const run = this.actionChain.then(() => this.performAction(id, queued));
-    this.actionChain = run.then(() => undefined, () => undefined);
+    const settled = run.then(() => undefined, () => undefined);
+    this.actionChain = settled;
+    this.actionsRunning++;
+    void settled.then(() => { this.actionsRunning--; });
     return run;
+  }
+
+  /** Whether an action asked for here, from any entry, hasn't settled yet. */
+  actionInFlight(): boolean {
+    return this.actionsRunning > 0;
   }
 
   private async performAction(id: CredentialActionId, params: { token?: string; restart?: boolean }): Promise<CredentialState> {
     const at = this.now();
-    const done = (ok: boolean, message: string): CredentialState => {
-      this.state = { ...this.state, lastAction: { id, at, ok, message } };
+    const done = (ok: boolean, message: string, said = message): CredentialState => {
+      this.state = { ...this.state, lastAction: { id, at, ok, message, said } };
       return this.snapshot();
     };
     try {
       switch (id) {
         case 'refresh': {
           if (!this.source.refresh || !this.source.canRefresh()) {
-            return done(false, `${this.source.provider} credential cannot be refreshed by the host — paste a new token instead`);
+            return done(false, this.source.refreshDisabledReason ?? `${this.source.provider} credential cannot be refreshed by the host — paste a new token instead`);
           }
           await this.source.refresh();
           return done(...(await this.settle('refreshed', id)));
         }
         case 'login': {
-          if (!this.source.login) return done(false, `${this.source.provider} has no interactive login`);
+          if (!this.source.login) return done(false, this.source.loginDisabledReason ?? `${this.source.provider} has no interactive login`);
           if (params.restart && !this.state.kind.startsWith('auth-')) return done(true, 'login no longer needed — the credential is accepted');
           this.loginInFlight = true;
           try {
@@ -358,6 +412,7 @@ export class CredentialMonitor {
           return done(...(await this.settle('token replaced', id)));
         }
         case 'recheck': {
+          if (this.unsaved !== undefined) this.source.writeBack?.();
           await this.meter?.refresh();
           return done(...(await this.settle('re-checked', id)));
         }
@@ -366,25 +421,26 @@ export class CredentialMonitor {
       }
     } catch (err) {
       const reason = err instanceof Error ? err.message : String(err);
-      return done(false, `${id} failed: ${trim(reason)}`);
+      const disabledLogin = isAuthFailure(err) && reason === this.source.loginDisabledReason;
+      if (disabledLogin) this.observeError(err);
+      const message = `${id} failed: ${disabledLogin ? reason : trim(reason)}`;
+      return done(false, message, disabledLogin ? message : `${id} failed`);
     }
   }
 
-  private async settle(what: string, id: CredentialActionId): Promise<[boolean, string]> {
+  private async settle(what: string, id: CredentialActionId): Promise<[boolean, string, string?]> {
     this.armExpiryTimer();
-    const persistWarning = this.source.persistWarning?.();
-    const warn = persistWarning ? `; WARNING: ${persistWarning}` : '';
     if (!this.source.probe) {
       if (id === 'recheck') {
         return [true, `${what}; nothing to verify for ${this.source.provider} (no probe) — state unchanged`];
       }
       if (this.state.kind.startsWith('auth-')) this.settleAfterAuth();
-      return [true, `${what}; not verified (no probe for ${this.source.provider}) — the next call will tell${warn}`];
+      return [true, `${what}; not verified (no probe for ${this.source.provider}) — the next call will tell`];
     }
     try {
       await this.source.probe();
       if (this.state.kind.startsWith('auth-')) this.settleAfterAuth();
-      return [true, `${what}; credential verified${warn}`];
+      return [true, `${what}; credential verified`];
     } catch (err) {
       if (isAuthFailure(err)) {
         const reason = err instanceof Error ? err.message : String(err);
@@ -397,7 +453,7 @@ export class CredentialMonitor {
         return [false, `${what}, but the provider still rejects the credential`];
       }
       const reason = err instanceof Error ? err.message : String(err);
-      return [true, `${what}; verification inconclusive (${trim(reason)})${warn}`];
+      return [true, `${what}; verification inconclusive (${trim(reason)})`, `${what}; verification inconclusive`];
     }
   }
 
