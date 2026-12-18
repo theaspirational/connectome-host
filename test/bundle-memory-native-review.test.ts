@@ -1274,6 +1274,64 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
     expect(h.review.calls.filter((c) => c.op === 'show').map((c) => c.arg)).toEqual(['notes/meetings']);
   }, 30_000);
 
+  test('maxNoteBytes: a plan with an oversized notes/ page gets one correction round, then the smaller page is written', async () => {
+    const h = await harness({ nativeReview: { startHeadroomTokens: 500_000, maxNoteBytes: 600 } });
+    await h.say('The venue is Pier Seven.');
+    showDiskCore(h);
+    writeToDisk(h);
+    const outcomes: string[] = [];
+    h.coordinator.recordNativeReviewPass = (code) => { outcomes.push(code); };
+    h.review.memory.query = async (q) => ({ query: q, omitted: [], results: [] });
+    const big = 'The venue is Pier Seven. ' + 'Older detail. '.repeat(60);
+    expect(Buffer.byteLength(big)).toBeGreaterThan(600);
+    h.scripted.completeReplies.push(
+      json({ action: 'lookup', candidates: ['pier seven'], queries: [{ text: 'venue' }] }),
+      json({ action: 'plan', summary: 'venue', candidates: ['pier seven'],
+        updates: [{ path: 'notes/venue', mode: 'create', baseSha256: 'absent', content: big }] }),
+      json({ action: 'plan', summary: 'venue', candidates: ['pier seven'],
+        updates: [{ path: 'notes/venue', mode: 'create', baseSha256: 'absent', content: 'The venue is Pier Seven.' }] }),
+    );
+    await h.fw.maintenanceTick();
+    expect(outcomes).toEqual(['credited']);
+    const requests = reviewRequests(h);
+    expect(requests).toHaveLength(3);
+    expect(JSON.stringify(requests[0]!.messages)).toContain('A notes/ page is at most 600 bytes');
+    const last = JSON.stringify(requests[2]!.messages);
+    expect(last).toContain('Host refusal (plan-note-too-large)');
+    expect(last).toContain('over 600 bytes');
+    expect(h.review.calls.filter((c) => c.op === 'write').map((c) => c.arg)).toEqual(['notes/venue']);
+  }, 30_000);
+
+  test('maxNoteBytes: a repeated oversized page refuses the pass with no write; without the limit the same page is written', async () => {
+    const big = 'The venue is Pier Seven. ' + 'Older detail. '.repeat(60);
+    const plan = () => json({ action: 'plan', summary: 'venue', candidates: ['pier seven'],
+      updates: [{ path: 'notes/venue', mode: 'create', baseSha256: 'absent', content: big }] });
+    const limited = await harness({ nativeReview: { startHeadroomTokens: 500_000, maxNoteBytes: 600 } });
+    await limited.say('The venue is Pier Seven.');
+    showDiskCore(limited);
+    writeToDisk(limited);
+    const outcomes: string[] = [];
+    limited.coordinator.recordNativeReviewPass = (code) => { outcomes.push(code); };
+    limited.review.memory.query = async (q) => ({ query: q, omitted: [], results: [] });
+    limited.scripted.completeReplies.push(json({ action: 'lookup', queries: [{ text: 'venue' }] }), plan(), plan());
+    await limited.fw.maintenanceTick();
+    expect(outcomes).toEqual(['plan-scope-refused']);
+    expect(limited.review.calls.some((c) => c.op === 'write')).toBe(false);
+    expect(limited.strategy.getReviewedThroughSequence()).toBe(0);
+
+    const open = await harness({ nativeReview: { startHeadroomTokens: 500_000 } });
+    await open.say('The venue is Pier Seven.');
+    showDiskCore(open);
+    writeToDisk(open);
+    const openOutcomes: string[] = [];
+    open.coordinator.recordNativeReviewPass = (code) => { openOutcomes.push(code); };
+    open.review.memory.query = async (q) => ({ query: q, omitted: [], results: [] });
+    open.scripted.completeReplies.push(json({ action: 'lookup', queries: [{ text: 'venue' }] }), plan());
+    await open.fw.maintenanceTick();
+    expect(openOutcomes).toEqual(['credited']);
+    expect(JSON.stringify(reviewRequests(open)[0]!.messages)).not.toContain('A notes/ page is at most');
+  }, 60_000);
+
   test('native core update: one read existing core concept is written, credited and staged as pending gen.1 (not active)', async () => {
     const h = await harness({ nativeReview: { startHeadroomTokens: 500_000 } });
     await h.say('Standing change: the fictional team now meets on Thursdays.');
@@ -18792,5 +18850,17 @@ describe.if(HAS_SHARED_ROUND)('v1 window on the Responses wire: a row holding an
     }
     const once = messagesWire({ type: 'image', source: { type: 'base64', media_type: 'image/png', data: PNG } });
     await expect(inPrivate(once, normalized(image(PNG), image(PNG)))).rejects.toThrow('does not carry a stored image');
+  });
+});
+
+describe('nativeReview.maxNoteBytes: configuration', () => {
+  const base = { bundlePath: '/tmp/b', dnaSha256: 'b'.repeat(64), readBeforeWrite: { enabled: true } };
+  test('omitted leaves no limit; an integer from 512 to 262144 is kept; anything else is refused', () => {
+    expect('maxNoteBytes' in resolveBundleMemoryConfig({ ...base, nativeReview: { enabled: true } }).nativeReview).toBe(false);
+    expect(resolveBundleMemoryConfig({ ...base, nativeReview: { enabled: true, maxNoteBytes: 4096 } }).nativeReview.maxNoteBytes).toBe(4096);
+    for (const bad of [0, 511, 262145, 4096.5, '4096', null]) {
+      expect(() => resolveBundleMemoryConfig({ ...base, nativeReview: { enabled: true, maxNoteBytes: bad } }))
+        .toThrow('bundle-memory nativeReview.maxNoteBytes must be an integer from 512 to 262144');
+    }
   });
 });

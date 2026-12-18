@@ -293,6 +293,17 @@ const specs: Record<string, ReviewPromptSpec> = {
   ...Object.fromEntries(Object.entries(CORRECTION_WHY).map(([code, text]) =>
     [`corrections.why.${code}`, { text, vars: ['maxUpdates'] }])),
   'corrections.whyOther': { text: 'it is not an admissible decision' },
+  'corrections.why.plan-note-too-large': {
+    text: 'an update to a notes/ page is over {maxNoteBytes} bytes (UTF-8, frontmatter included). Keep one current page per ' +
+      'topic under that size: the current answer first, without a trail of corrections. Move a separate subject to its own ' +
+      'page (a create in this plan or a later one) rather than cutting facts you still need',
+    vars: ['maxNoteBytes'],
+  },
+  planScopeNoteSize: {
+    text: 'A notes/ page is at most {maxNoteBytes} bytes (UTF-8, frontmatter included); the Host refuses a plan with a longer ' +
+      'one. Keep one current page per topic and give a separate subject its own page.',
+    vars: ['maxNoteBytes'],
+  },
   'corrections.write': {
     text: 'Host refusal ({code}): the memory store refused the plan\'s first write before any effect because {why}. ' +
       'Nothing was written or credited, and no other update of the plan was sent. {contentFormat} ' +
