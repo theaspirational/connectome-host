@@ -15,6 +15,7 @@ import type { PrivateMainRoundOpenOptions, PrivateMainRoundOpener, PrivateMainRo
 import type { ReviewMemory } from './okfy.js';
 import { V1_TIMELINE_TOOL, V1_TIMELINE_TOOL_NAME, readV1Timeline } from './timeline-read.js';
 import { V1_HANDOFF_WAKE_EVENT, handoffWakeMessage } from './handoff-wake.js';
+import { detectPrivateTailCompactor } from './review-compaction.js';
 /** The AF companion seam, when this AF has it. */
 function privateMainRoundOpenerOf(fw: AgentFramework, agentName: string): { openPrivateMainRound?: PrivateMainRoundOpener } {
   const open = (fw as unknown as {
@@ -202,6 +203,8 @@ export class BundleMemoryModule implements Module {
       // (AF companion seam). Without it the pass declines; the preview plus
       // auxiliary complete() stand-in is retired.
       ...(this.coordinator.config.nativeReview.enabled ? privateMainRoundOpenerOf(fw, agentName) : {}),
+      // nativeReview.compaction: only where the installed framework and context manager can fold a tail.
+      ...(this.coordinator.config.nativeReview.compaction ? { privateTailCompactor: detectPrivateTailCompactor() } : {}),
     });
   }
 

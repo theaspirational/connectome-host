@@ -6,6 +6,7 @@ import type { Sequence } from '@animalabs/context-manager';
 import type { Membrane } from '@animalabs/membrane';
 import type { ProviderRoute, ProviderRouteSpec } from '../../src/provider-route.js';
 import type { CompileRead, PrivateMainRoundOpener } from './native-review.js';
+import type { PrivateTailCompactor } from './review-compaction.js';
 import type {
   BundleGenerationRecord,
   CoreSnapshot,
@@ -200,6 +201,11 @@ export interface BundleRuntimeHooks {
    * without that seam: the native pass then declines (no preview stand-in).
    */
   openPrivateMainRound?: PrivateMainRoundOpener;
+  /**
+   * nativeReview.compaction: AF compactPrivateTail and context-manager compactTranscript, when the installed
+   * packages have both (detectPrivateTailCompactor). Absent or null: no pass folds its tail.
+   */
+  privateTailCompactor?: PrivateTailCompactor | null;
 }
 
 /**
@@ -477,6 +483,11 @@ export class BundleMemoryCoordinator {
   /** Null when no shared private main-round opener is bound (no framework yet, or an AF without the seam). */
   get privateMainRoundOpener(): PrivateMainRoundOpener | null {
     return this.runtimeHooks.openPrivateMainRound ?? null;
+  }
+
+  /** Null when the installed packages cannot fold a private tail (nativeReview.compaction stays off). */
+  get privateTailCompactor(): PrivateTailCompactor | null {
+    return this.runtimeHooks.privateTailCompactor ?? null;
   }
 
   /** Bounded ops notice through the bound framework sink (ops:alert trace, failures.log, webhook). */
