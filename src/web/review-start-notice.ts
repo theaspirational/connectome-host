@@ -118,6 +118,8 @@ export interface ReviewConfirmedWrites {
   notesUpdated: number;
   coreCreated: number;
   coreUpdated: number;
+  /** Notes an idle Review deleted (okfy_reorganize action "delete"); absent when none. */
+  notesDeleted?: number;
 }
 
 const CONFIRMED_WRITE_FIELDS = ['notesCreated', 'notesUpdated', 'coreCreated', 'coreUpdated'] as const;
@@ -155,6 +157,8 @@ function parseConfirmedWrites(data: Record<string, unknown>): ReviewConfirmedWri
     if (v === undefined) return undefined;
     vals[key] = v;
   }
+  const deleted = safeNonNeg(data.notesDeleted);
+  if (deleted !== undefined && deleted > 0) vals.notesDeleted = deleted;
   return vals as ReviewConfirmedWrites;
 }
 
@@ -214,11 +218,12 @@ const isStallCause = (c: ReviewFailedCause | ReviewStallCause): c is ReviewStall
 
 function confirmedWritesClause(c: ReviewConfirmedWrites | undefined): string {
   if (!c) return '';
-  const total = c.notesCreated + c.notesUpdated + c.coreCreated + c.coreUpdated;
+  const total = c.notesCreated + c.notesUpdated + c.coreCreated + c.coreUpdated + (c.notesDeleted ?? 0);
   if (total === 0) return '; no memory writes';
   const parts: string[] = [];
   if (c.notesCreated > 0) parts.push(`${c.notesCreated} note${c.notesCreated === 1 ? '' : 's'} created`);
   if (c.notesUpdated > 0) parts.push(`${c.notesUpdated} note${c.notesUpdated === 1 ? '' : 's'} updated`);
+  if ((c.notesDeleted ?? 0) > 0) parts.push(`${c.notesDeleted} note${c.notesDeleted === 1 ? '' : 's'} deleted`);
   if (c.coreCreated > 0) parts.push(`${c.coreCreated} core created`);
   if (c.coreUpdated > 0) parts.push(`${c.coreUpdated} core updated`);
   return `; confirmed memory writes: ${parts.join(', ')}`;

@@ -7,7 +7,9 @@ import {
   FIRST_REVIEW_WRITE_TRIGGERS, reviewWriteNote, reviewWriteWire, type ReviewWriteOrigin, type ReviewWriteTrigger,
 } from './write-origin.js';
 
-export type CallTool = (tool: 'okfy_query' | 'okfy_show' | 'okfy_write', input: Record<string, unknown>) => Promise<string>;
+export type CallTool = (
+  tool: 'okfy_query' | 'okfy_show' | 'okfy_write' | 'okfy_links' | 'okfy_reorganize', input: Record<string, unknown>,
+) => Promise<string>;
 
 export const writableMemoryId = /^(?:core|notes)(?:\/[a-z0-9][a-z0-9_-]*)+$/;
 
@@ -86,7 +88,7 @@ function clampString(value: unknown, maxChars: number): string {
 }
 
 /** A successful MCP call can carry an OKFy refusal as its JSON text. */
-async function call(callTool: CallTool, tool: 'okfy_query' | 'okfy_show' | 'okfy_write', input: Record<string, unknown>) {
+async function call(callTool: CallTool, tool: Parameters<CallTool>[0], input: Record<string, unknown>) {
   const value = JSON.parse(await callTool(tool, input));
   if (!value || typeof value !== 'object' || Array.isArray(value) || value.error) {
     throw new Error(value?.message ?? value?.error ?? 'missing OKFy result');
@@ -422,6 +424,118 @@ async function writeMemory(callTool: CallTool, id: string, content: string, base
   }
 }
 
+/** An idle Review delete the store will not make, said before anything was sent (a link to the page, no delete action). */
+export class OkfyDeleteRefusedError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'OkfyDeleteRefusedError';
+  }
+}
+
+/** The ids of the pages that link to a page (okfy_links), each a writable id. */
+async function backlinksOf(callTool: CallTool, id: string): Promise<string[]> {
+  const value = await call(callTool, 'okfy_links', { concept_id: id });
+  if (value.id !== id || !Array.isArray(value.backlinks) ||
+      !value.backlinks.every((b: unknown) => typeof b === 'string' && b.length > 0)) {
+    throw new Error(`Review okfy_links returned invalid payload for ${id}`);
+  }
+  return value.backlinks as string[];
+}
+
+/**
+ * The `bases` of an idle Review delete of `id` (okfy_reorganize action "delete"): the page's own base, and,
+ * when `replacedBy` names the page that replaces it, the current sha256 of each other page that links to it,
+ * `replacedBy` too when it does (OKFy rewrites those links to `replacedBy`, and takes exactly the pages it
+ * changes as bases). With no `replacedBy`, a page that still links to `id` refuses the delete here, before
+ * anything is sent; so does a core/ page that links to it, since an idle delete changes notes/ only. Read just
+ * before the request, so the request recorded in the journal is the one sent; OKFy checks every base again.
+ */
+async function deleteBases(callTool: CallTool, id: string, base: string, replacedBy?: string,
+                           writtenFirst: ReadonlySet<string> = new Set()): Promise<Record<string, string>> {
+  // `writtenFirst`: pages the same plan writes before the delete. Before the plan, their links are not yet the
+  // ones the delete will meet, so they are left to the read just before the delete.
+  const linking = (await backlinksOf(callTool, id)).filter(b => b !== id && !writtenFirst.has(b));
+  if (replacedBy === undefined) {
+    if (linking.length > 0) {
+      throw new OkfyDeleteRefusedError(`${linking[0]} links to ${id}; name the page that replaces it`);
+    }
+    return { [id]: base };
+  }
+  const bases: Record<string, string> = { [id]: base };
+  for (const b of [...linking].sort()) {
+    if (!writableMemoryId.test(b) || !b.startsWith('notes/')) {
+      throw new OkfyDeleteRefusedError(`${b} links to ${id} and is not a notes/ page the Review may change`);
+    }
+    const shown = await showMemory(callTool, b, { maxChars: 500 });
+    if (!shown.exists || typeof shown.sha256 !== 'string') throw new Error(`Review could not read ${b}, which links to ${id}`);
+    bases[b] = shown.sha256;
+  }
+  return bases;
+}
+
+/**
+ * The journal's `requestSha256` of an idle Review delete: sha256 of its canonical request (the action, the
+ * page, the page that replaces it and every base, keys sorted). A digest, never the request.
+ */
+export function reviewDeleteRequestSha256(source: string, bases: Record<string, string>, destination?: string): string {
+  const sorted = Object.fromEntries(Object.entries(bases).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)));
+  return digest(JSON.stringify({ action: 'delete', bases: sorted, destination: destination ?? null, source }));
+}
+
+/** The `okfy_reorganize` request of one idle Review delete, from its recorded parts alone. */
+export function okfyDeleteInput(operation: string, id: string, bases: Record<string, string>, replacedBy?: string): Record<string, unknown> {
+  return {
+    action: 'delete', source: id, bases, operation_id: operation, actor: 'memory-review/1',
+    ...(replacedBy !== undefined ? { destination: replacedBy } : {}),
+  };
+}
+
+async function deleteMemory(callTool: CallTool, id: string, bases: Record<string, string>, operationId: string,
+                            replacedBy?: string): Promise<{ commit: string }> {
+  if (!writableMemoryId.test(id) || !id.startsWith('notes/')) throw new Error('Review may delete only a notes/ page');
+  if (!OPERATION_ID_RE.test(operationId)) throw new Error('Review delete operation ID must be a lowercase hyphenated UUID');
+  try {
+    const value = JSON.parse(await callTool('okfy_reorganize', okfyDeleteInput(operationId, id, bases, replacedBy)));
+    if (value && typeof value === 'object' && !Array.isArray(value) &&
+        typeof value.error === 'string' && value.error.length > 0 &&
+        value.error !== 'E_MEMORY_UNCERTAIN' && value.persisted !== true &&
+        (value.effect === undefined || value.effect === 'refused')) {
+      throw new OkfyWriteRefusedError(
+        operationId,
+        typeof value.message === 'string' && value.message ? value.message : value.error,
+        value.effect === 'refused' ? { code: value.error, message: value.message } : undefined,
+      );
+    }
+    if (!value || typeof value !== 'object' || Array.isArray(value) || value.error) {
+      throw new Error(typeof value?.message === 'string' && value.message ? value.message : 'missing OKFy result');
+    }
+    if (value.channel !== 'direct' || value.effect !== 'committed' || value.persisted !== true ||
+        value.operation_id !== operationId || value.bases?.[id] !== bases[id] ||
+        (value.versions && Object.hasOwn(value.versions, id) && value.versions[id] !== 'absent') ||
+        typeof value.commit !== 'string' || !/^[0-9a-f]{40,64}$/.test(value.commit)) {
+      throw new Error('no confirmed OKFy direct delete receipt');
+    }
+    return { commit: value.commit };
+  } catch (err) {
+    if (err instanceof OkfyWriteRefusedError) throw err;
+    throw new OkfyWriteAmbiguousError(operationId, err);
+  }
+}
+
+/**
+ * True when a `tools/list` inventory shows an `okfy_reorganize` that deletes (its description lists the action
+ * `delete`) and an `okfy_links`: an idle Review may then plan a delete. Anything else is false.
+ */
+export function okfyTakesDelete(tools: unknown): boolean {
+  if (!Array.isArray(tools)) return false;
+  const named = (name: string) => tools.find(t => t !== null && typeof t === 'object' && (t as { name?: unknown }).name === name) as
+    { description?: unknown } | undefined;
+  const reorganize = named('okfy_reorganize');
+  const description = typeof reorganize?.description === 'string' ? reorganize.description : '';
+  const actions = /action=([a-z|]+)/.exec(description)?.[1]?.split('|') ?? [];
+  return actions.includes('delete') && named('okfy_links') !== undefined;
+}
+
 export interface ReviewMemory {
   readNote(note: SharedNote): Promise<string>;
   query?(text: string, options?: { n?: number; maxTokens?: number }): Promise<ReviewQueryResult>;
@@ -442,6 +556,15 @@ export interface ReviewMemory {
    * plan, before its journal is saved. Absent, false or failing: the write carries the `note` alone, as before.
    */
   takesOrigin?(trigger?: ReviewWriteTrigger): Promise<boolean>;
+  /** Whether this client's OKFy can delete a page (okfyTakesDelete). Absent or false: no idle Review delete. */
+  takesDelete?(): Promise<boolean>;
+  /**
+   * The `bases` of a delete (deleteBases); throws OkfyDeleteRefusedError when the store would refuse it.
+   * `writtenFirst`: pages the plan writes before the delete, left out of this read (the plan's own check).
+   */
+  deleteBases?(id: string, base: string, replacedBy?: string, writtenFirst?: ReadonlySet<string>): Promise<Record<string, string>>;
+  /** Delete a notes/ page (okfy_reorganize action "delete") with the recorded operation ID and bases. */
+  remove?(id: string, bases: Record<string, string>, operationId: string, replacedBy?: string): Promise<{ commit: string }>;
   /**
    * Close the client. Must resolve only once its OKFy process is confirmed
    * exited, and reject otherwise: reconciliation takes a resolved close as
@@ -479,6 +602,10 @@ export async function openReviewMemory(config: McplServerConfig): Promise<Review
     // "yes": the write goes with the note alone, and the Review is not failed for a label.
     takesOrigin: (trigger) => (tools ??= connection.sendToolsList().then(list => list.tools, () => undefined))
       .then(list => okfyWriteTakesOrigin(list, trigger)),
+    takesDelete: () => (tools ??= connection.sendToolsList().then(list => list.tools, () => undefined))
+      .then(list => okfyTakesDelete(list)),
+    deleteBases: (id, base, replacedBy, writtenFirst) => deleteBases(callTool, id, base, replacedBy, writtenFirst),
+    remove: (id, bases, operationId, replacedBy) => deleteMemory(callTool, id, bases, operationId, replacedBy),
     close: () => connection.close(),
   };
 }

@@ -89,7 +89,9 @@ import {
 import { runMemoryReviewHoldCli } from '../scripts/memory-review-hold.js';
 import { ordinaryMemoryTools } from '../extensions/bundle-memory/notes-scope.js';
 import { isolateMemoryTools } from '../extensions/bundle-memory/dispatch.js';
-import { digest, openReviewMemory, OkfyWriteAmbiguousError, OkfyWriteRefusedError, type ReviewMemory } from '../extensions/bundle-memory/okfy.js';
+import {
+  digest, openReviewMemory, OkfyDeleteRefusedError, OkfyWriteAmbiguousError, OkfyWriteRefusedError, type ReviewMemory,
+} from '../extensions/bundle-memory/okfy.js';
 import { provisionBundleMemory, type ProvisionResult } from '../scripts/pilot/provision-bundle-memory.js';
 import { CodexSubscriptionAdapter } from '../src/codex-subscription-adapter.js';
 import { codexLoginFixture } from './fixtures/codex-login.js';
@@ -9001,6 +9003,118 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
         expect(first).not.toContain(IDLE_REVIEW_GUIDANCE_HEADER.slice(0, 40));
         expect(first).not.toContain(IDLE_TEXT);
         expect(sentText(h, 2)).toContain('Host refusal (invalid-decision-too-many-updates): the reply was refused because the plan carries more than 4 updates.');
+        expect(h.review.writes).toEqual([]);
+        await h.fw.stop();
+      }, 90_000);
+    });
+
+    describe('idle-delete-1: an idle pass may merge two pages, deleting one, where the store can delete', () => {
+      const PROFILE = { instructions: 'Nobody waits: merge what repeats.', maxRounds: 6, maxReadCalls: 8, maxPlanUpdates: 6 };
+      const KEPT = 'notes/topic-kept';
+      const OLD = 'notes/topic-old';
+      const DELETE_LINE = 'This idle pass may also delete a notes/ page';
+      /** The store's side of a delete: the bases it would take, the deletes it made, and the pages that link to each. */
+      function storeDeletes(h: H, linkedFrom: Record<string, string[]> = {}) {
+        const removed: Array<{ id: string; bases: Record<string, string>; operationId: string; replacedBy?: string }> = [];
+        const memory = h.review.memory;
+        memory.takesDelete = async () => true;
+        memory.deleteBases = async (id, base, replacedBy, writtenFirst = new Set()) => {
+          const links = (linkedFrom[id] ?? []).filter((from) => !writtenFirst.has(from));
+          if (!replacedBy && links.length) throw new OkfyDeleteRefusedError(`${links[0]} links to ${id}`);
+          const bases: Record<string, string> = { [id]: base };
+          for (const from of [...links, ...(replacedBy && linkedFrom[id]?.includes(replacedBy) ? [replacedBy] : [])]) {
+            bases[from] = digest(h.review.noteBody(from));
+          }
+          return bases;
+        };
+        memory.remove = async (id, bases, operationId, replacedBy) => {
+          removed.push({ id, bases, operationId, ...(replacedBy !== undefined ? { replacedBy } : {}) });
+          return { commit: 'e'.repeat(40) };
+        };
+        return removed;
+      }
+      async function scene(profile: Record<string, unknown> | undefined = PROFILE) {
+        const { h, clock } = await earlyHarness(profile ? { v1IdleReview: profile } : {}, { readBeforeWrite: { maxRounds: 3, maxReadCalls: 2 } });
+        h.review.seed(KEPT, 'Meetings are on Thursdays.\n');
+        h.review.seed(OLD, 'Meetings are on Thursdays at 10.\n');
+        await realWake(h, HISTORY);
+        const reply = h.cm.getAllMessages().at(-1)!;
+        clock.now += 31_000;
+        return { h, reply };
+      }
+      const lookup = json({ action: 'lookup', summary: 's', candidates: ['meetings'], queries: [{ text: 'meetings' }], shows: [KEPT, OLD] });
+      const merge = (h: H, replacedBy: string | undefined = KEPT): CompleteReply => () => text(JSON.stringify({
+        action: 'plan', summary: 'merged', candidates: ['meetings'],
+        updates: [
+          { path: KEPT, mode: 'update', baseSha256: digest(h.review.noteBody(KEPT)), content: 'Meetings are on Thursdays at 10.\n' },
+          { path: OLD, mode: 'delete', baseSha256: digest(h.review.noteBody(OLD)), ...(replacedBy ? { replacedBy } : {}) },
+        ],
+      }));
+      const sent = (h: H, index: number) => JSON.stringify(reviewRequests(h)[index]!.messages);
+
+      test('the merge: the page that stays is written first, then the other is deleted with its links moved to it; the journal and the notice count the delete', async () => {
+        const { h, reply } = await scene();
+        const removed = storeDeletes(h, { [OLD]: [KEPT] });
+        const journals: Array<{ journal: unknown; state: unknown; sequence: number }> = [];
+        const remove = h.review.memory.remove!.bind(h.review.memory);
+        h.review.memory.remove = async (...args) => {
+          const state = h.strategy.getState();
+          journals.push({ journal: structuredClone(state.reviewWriteJournal ?? null), state, sequence: h.cm.getAllMessages().at(-1)!.sequence });
+          return remove(...args);
+        };
+        h.scripted.completeReplies.push(lookup, merge(h));
+        await h.fw.maintenanceTick();
+        await until(() => h.strategy.getReviewedThroughSequence() === reply.sequence, 'the idle pass was not credited', 20_000);
+        await h.fw.runUntilIdle();
+        expect(sent(h, 0)).toContain(DELETE_LINE);
+        expect(sent(h, 0)).toContain('a delete counts toward the 6 updates of the plan');
+        expect(h.review.writes.map((w) => w.id)).toEqual([KEPT]);
+        expect(h.review.noteBody(KEPT)).toBe('Meetings are on Thursdays at 10.\n');
+        expect(removed).toHaveLength(1);
+        expect(removed[0]).toMatchObject({ id: OLD, replacedBy: KEPT });
+        // The bases name the page and the page that links to it, read after that page was written.
+        expect(removed[0]!.bases).toEqual({ [OLD]: digest('Meetings are on Thursdays at 10.\n'), [KEPT]: digest('Meetings are on Thursdays at 10.\n') });
+        // The journal saved before the delete holds it, with its bases and destination, and is one the Host reads back.
+        const last = journals.at(-1)!;
+        const ops = (last.journal as { ops: Array<Record<string, unknown>> }).ops;
+        expect(ops.map((op) => [op.conceptId, op.mode, op.status])).toEqual([[KEPT, 'update', 'confirmed'], [OLD, 'delete', 'in-flight']]);
+        expect(ops[1]).toMatchObject({ destination: KEPT, bases: removed[0]!.bases, operationId: removed[0]!.operationId });
+        expect(readReviewWriteJournal(last.journal, last.state as never, last.sequence).ok).toBe(true);
+        // A delete without its bases, or replaced by itself, is not a journal the Host reads.
+        const bad = (op: Record<string, unknown>) => ({ ...(last.journal as object), ops: [ops[0], op] });
+        const { bases: _bases, ...noBases } = ops[1]!;
+        expect(readReviewWriteJournal(bad(noBases), last.state as never, last.sequence).ok).toBe(false);
+        expect(readReviewWriteJournal(bad({ ...ops[1], destination: OLD }), last.state as never, last.sequence).ok).toBe(false);
+        const finished = h.notices.filter((n) => n.kind === 'bundle-native-review-finished');
+        expect(finished.map((n) => n.data)).toEqual([expect.objectContaining({ notesUpdated: 1, notesDeleted: 1 })]);
+        expect(finished[0]!.message).toContain('confirmed memory writes: 1 note updated, 1 note deleted');
+        await h.fw.stop();
+      }, 90_000);
+
+      test('a delete with no replacedBy of a page still linked is corrected once, before any write', async () => {
+        const { h, reply } = await scene();
+        const removed = storeDeletes(h, { [OLD]: ['notes/elsewhere'] });
+        h.review.seed('notes/elsewhere', 'See /notes/topic-old.md.\n');
+        h.scripted.completeReplies.push(lookup, merge(h, null as never), NO_CHANGE);
+        await h.fw.maintenanceTick();
+        await until(() => h.strategy.getReviewedThroughSequence() === reply.sequence, 'the idle pass was not credited', 20_000);
+        await h.fw.runUntilIdle();
+        expect(reviewRequests(h)).toHaveLength(3);
+        expect(sent(h, 2)).toContain('Host refusal (plan-delete-linked)');
+        expect(sent(h, 2)).toContain('name the page that holds what it said in \\"replacedBy\\"');
+        expect(h.review.writes).toEqual([]);
+        expect(removed).toEqual([]);
+        await h.fw.stop();
+      }, 90_000);
+
+      test('where the store cannot delete, the pass is not told it may, and a delete is the ordinary refusal', async () => {
+        const { h } = await scene();
+        h.scripted.completeReplies.push(lookup, merge(h), NO_CHANGE);
+        await h.fw.maintenanceTick();
+        await until(() => reviewRequests(h).length === 3, 'the correction was not sent', 20_000);
+        await h.fw.runUntilIdle();
+        expect(sent(h, 0)).not.toContain(DELETE_LINE);
+        expect(sent(h, 2)).toContain('invalid-decision-mode-unsupported');
         expect(h.review.writes).toEqual([]);
         await h.fw.stop();
       }, 90_000);

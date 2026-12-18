@@ -413,14 +413,21 @@ export class BundleStore {
    * of its own, whose appended rows hold exactly one accepted agent-direct
    * receipt for this operation and concept, whose concept blobs before and
    * after equal the receipt's base and version, and which changes only that
-   * concept, `log.md` and the ledger.
+   * concept, `log.md` and the ledger. `alsoChanged`: the other pages the
+   * same operation rewrote (an idle Review delete's backlinks), each with its
+   * own receipt row and transition in that commit; a deleted page's version
+   * is `absent`.
    *  - none: no commit and no committed receipt row names the operation;
    *  - committed: the proof holds;
    *  - invalid: anything else (never read as "not landed").
    */
-  committedDirectWrite(head: string, operationId: string, conceptId: string): CommittedOperationEvidence {
+  committedDirectWrite(head: string, operationId: string, conceptId: string,
+                       alsoChanged: readonly string[] = []): CommittedOperationEvidence {
     if (!OPERATION_RE.test(operationId)) throw new Error('Expected a lowercase hyphenated operation UUID');
     if (!CONCEPT_RE.test(conceptId)) throw new Error('Expected a canonical core/ or notes/ concept ID');
+    if (alsoChanged.some(id => !CONCEPT_RE.test(id) || id === conceptId) || new Set(alsoChanged).size !== alsoChanged.length) {
+      throw new Error('Expected distinct canonical concept IDs beside the operation target');
+    }
     if (!COMMIT_RE.test(head)) throw new Error('Expected a full commit ID');
     const invalid = (reason: string): CommittedOperationEvidence => ({ kind: 'invalid', reason });
     const only = new Set([operationId]);
@@ -450,17 +457,25 @@ export class BundleStore {
       return invalid('receipt ledger is not append-only at the operation commit');
     }
     const rows = parseDirectReceipts(after.subarray(before.length), only);
-    if (rows.length !== 1 || headRows.length !== 1) return invalid('not exactly one committed receipt row');
-    const row = rows[0]!;
-    if (!row.accepted || row.target !== conceptId) return invalid('unexpected receipt target or origin');
-    const relativePath = `${conceptId}.md`;
-    if (this.committedFileDigest(parent, relativePath) !== row.baseSha256 ||
-        this.committedFileDigest(commit, relativePath) !== row.sha256) {
-      return invalid('receipt does not match the committed concept transition');
+    // One row for the target, and one for each page the same operation rewrote (a delete's backlinks).
+    const targets = [conceptId, ...alsoChanged];
+    if (rows.length !== targets.length || headRows.length !== targets.length) {
+      return invalid('not exactly the expected committed receipt rows');
     }
+    let row: DirectReceiptRow | undefined;
+    for (const target of targets) {
+      const own = rows.filter(r => r.target === target);
+      if (own.length !== 1 || !own[0]!.accepted) return invalid('unexpected receipt target or origin');
+      if (this.committedFileDigest(parent, `${target}.md`) !== own[0]!.baseSha256 ||
+          this.committedFileDigest(commit, `${target}.md`) !== own[0]!.sha256) {
+        return invalid('receipt does not match the committed concept transition');
+      }
+      if (target === conceptId) row = own[0]!;
+    }
+    if (!row) return invalid('unexpected receipt target or origin');
     const changed = this.git(['diff-tree', '-r', '--no-renames', '--no-commit-id', '--name-only', '-z', parent, commit])
       .toString('utf8').split('\0').filter(Boolean).sort();
-    const expected = [relativePath, 'log.md', MEMORY_LEDGER].sort();
+    const expected = [...targets.map(target => `${target}.md`), 'log.md', MEMORY_LEDGER].sort();
     if (changed.length !== expected.length || changed.some((path, i) => path !== expected[i])) {
       return invalid('operation commit changes other paths');
     }
@@ -570,7 +585,8 @@ function parseDirectReceipts(bytes: Buffer, operationIds: ReadonlySet<string>): 
     if (typeof id !== 'string') throw new Error(`Memory ledger line ${index + 1} has a malformed receipt`);
     if (!operationIds.has(id)) return;
     const base = r.base_sha256;
-    if (typeof r.target !== 'string' || typeof sha256 !== 'string' || !SHA256_RE.test(sha256) ||
+    // `absent`: the row of a page the operation deleted (okfy_reorganize action "delete").
+    if (typeof r.target !== 'string' || typeof sha256 !== 'string' || !(SHA256_RE.test(sha256) || sha256 === 'absent') ||
         !(base === null || base === undefined || (typeof base === 'string' && SHA256_RE.test(base)))) {
       throw new Error(`Memory ledger line ${index + 1} has a malformed receipt row`);
     }

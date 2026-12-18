@@ -46,7 +46,7 @@ const CORRECTION_WHY: Readonly<Record<string, string>> = {
     'a field has the wrong type or size (summary, candidates, queries, shows, updates, path or rationale)',
   'invalid-decision-path-refused': 'a path or concept ID is not a canonical notes/ or core/ ID, or names dna/',
   'invalid-decision-too-many-updates': 'the plan carries more than {maxUpdates} updates',
-  'invalid-decision-mode-unsupported': 'an update mode is not "create" or "update"',
+  'invalid-decision-mode-unsupported': 'an update mode is not "create" or "update" (or "delete", where this pass may delete)',
   'invalid-decision-content-invalid': 'an update has no non-empty string "content", or its content is too large',
   'invalid-decision-base-invalid':
     'a "baseSha256" is neither "absent" (for a create) nor a 64-hex lowercase digest (for an update)',
@@ -57,6 +57,9 @@ const CORRECTION_WHY: Readonly<Record<string, string>> = {
     'no body repeated under two paths (check active and pending core), no protected DNA text in a core body, and no create of a concept that exists',
   'plan-base-mismatch':
     'a "baseSha256" (or the read state) does not match the version this pass\'s own "shows" returned for that concept',
+  'plan-delete-linked':
+    'a page this plan deletes is still linked from another page: name the page that holds what it said in "replacedBy" ' +
+    '(the Host has the links rewritten to it), or update the linking pages first, or keep the page',
 };
 
 /** The codes the Host may answer with corrections.why.<code> (nativeCorrectionText, lateCorrectionText). */
@@ -298,6 +301,21 @@ const specs: Record<string, ReviewPromptSpec> = {
       'topic under that size: the current answer first, without a trail of corrections. Move a separate subject to its own ' +
       'page (a create in this plan or a later one) rather than cutting facts you still need',
     vars: ['maxNoteBytes'],
+  },
+  // v1IdleReview, an idle pass whose memory store can delete (okfy_reorganize "delete" and okfy_links).
+  idleDelete: {
+    text: [
+      'This idle pass may also delete a notes/ page, which the "no delete" rule above does not cover here: an update entry ' +
+        '{"path":"notes/old-page","mode":"delete","baseSha256":"<64-hex sha256 from show>","replacedBy":"notes/kept-page"} ' +
+        'with no "content". Only notes/ pages, never notes/timeline/ or core/; a delete counts toward the {maxUpdates} updates of the plan.',
+      'Delete a page only after reading it in full with "shows" in this pass, and only when what it says is kept elsewhere or is no longer true. ' +
+        'To merge two pages, update the one that stays with what both say and delete the other with "replacedBy" naming the one that stays. ' +
+        'To split a page, create the new pages, then update the old one to what remains, or delete it with "replacedBy" naming the page that takes its main subject.',
+      '"replacedBy" is a page this pass read or one this plan creates or updates. The Host has every link to the deleted page rewritten to it. ' +
+        'Without "replacedBy" a page that another page still links to is not deleted, and the plan is refused. Move is not available.',
+    ].join(P),
+    vars: ['maxUpdates'],
+    required: ['"mode":"delete"', 'replacedBy'],
   },
   planScopeNoteSize: {
     text: 'A notes/ page is at most {maxNoteBytes} bytes (UTF-8, frontmatter included); the Host refuses a plan with a longer ' +
