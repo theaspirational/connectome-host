@@ -2492,13 +2492,14 @@ function lateReviewSource(options: RunMemoryReviewOptions): ReturnType<typeof co
 }
 
 /** Host scope lines appended to the native (non-itinerary) protocol. Recipe key: prompts.planScope. */
-/** nativeReview.maxNoteBytes: the first notes/ update of a plan over the limit, as its index. */
+/** nativeReview.maxNoteBytes: the first notes/ or core/ update of a plan over the limit, as its index. */
 export function oversizedNoteUpdate(updates: readonly ReadBeforeWriteUpdate[], maxNoteBytes: number | undefined): number {
   if (maxNoteBytes === undefined) return -1;
-  return updates.findIndex(({ path, content }) => path.startsWith('notes/') && Buffer.byteLength(content, 'utf8') > maxNoteBytes);
+  return updates.findIndex(({ path, content }) => (path.startsWith('notes/') || path.startsWith('core/')) &&
+    Buffer.byteLength(content, 'utf8') > maxNoteBytes);
 }
 
-/** nativeReview.maxNoteBytes: the correction for a plan with an oversized notes/ page (prompts.corrections.why.plan-note-too-large). */
+/** nativeReview.maxNoteBytes: the correction for a plan with an oversized notes/ or core/ page (prompts.corrections.why.plan-note-too-large). */
 export function nativeNoteTooLargeText(roundsLeft: number, maxNoteBytes: number, p: ReviewPrompts = DEFAULT_REVIEW_PROMPTS): string {
   const code = 'plan-note-too-large';
   return p.text('corrections.frame', { code, why: p.text(`corrections.why.${code}`, { maxNoteBytes }), roundsLeft });
@@ -4090,7 +4091,7 @@ async function runReadBeforeWriteReview(params: {
           ok: false,
           nativeFailureCode: 'plan-scope-refused',
           nativeFailureDetail: 'note-too-large',
-          reason: `Native Review refused plan: a notes/ update is over ${maxNoteBytes} bytes`,
+          reason: `Native Review refused plan: a notes/ or core/ update is over ${maxNoteBytes} bytes`,
         };
       }
       // Unlike ordinary source exposure, the private read results have no

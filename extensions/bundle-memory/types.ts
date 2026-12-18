@@ -355,11 +355,12 @@ export interface NativeReviewConfig {
   v1GapReviewModel?: string;
   v1GapReviewProvider?: string;
   /**
-   * The most bytes (UTF-8, frontmatter included) one notes/ page may have when an ordinary or idle Review
-   * writes it (positive integer, 512 to 262144; omitted: no limit beyond the Host's 262144). A plan with a
-   * longer notes/ update is refused before any write, with a correction round that asks for one current page
-   * per topic under the limit and the rest moved to its own page. A late (gap) Review, which only appends, and
-   * core/ are not limited. The plan rules the model reads name the limit only when it is set.
+   * The most bytes (UTF-8, frontmatter included) one notes/ or core/ page may have when an ordinary or idle
+   * Review writes it (positive integer, 512 to 262144; omitted: no limit beyond the Host's 262144). A plan with
+   * a longer notes/ or core/ update is refused before any write, with a correction round that asks for one
+   * current page per topic under the limit and the rest moved to its own page. Despite its name the limit covers
+   * core/ pages too. A late (gap) Review, which only appends, is not limited. The plan rules the model reads name
+   * the limit only when it is set.
    */
   maxNoteBytes?: number;
   /**
@@ -701,7 +702,7 @@ export interface ResolvedNativeReviewConfig {
   /** v1GapReview: the late Review's own model and provider (NativeReviewConfig.v1GapReviewModel). */
   v1GapReviewModel?: string;
   v1GapReviewProvider?: string;
-  /** The most UTF-8 bytes of one notes/ page an ordinary or idle Review may write (NativeReviewConfig.maxNoteBytes). */
+  /** The most UTF-8 bytes of one notes/ or core/ page an ordinary or idle Review may write (NativeReviewConfig.maxNoteBytes). */
   maxNoteBytes?: number;
   /** v1Handoff with v1Timeline: the recipe's guidance for the record line (NativeReviewConfig.v1TimelineHandoffInstructions). */
   v1TimelineHandoffInstructions?: string;

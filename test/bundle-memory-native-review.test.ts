@@ -1301,7 +1301,7 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
     expect(outcomes).toEqual(['credited']);
     const requests = reviewRequests(h);
     expect(requests).toHaveLength(3);
-    expect(JSON.stringify(requests[0]!.messages)).toContain('A notes/ page is at most 600 bytes');
+    expect(JSON.stringify(requests[0]!.messages)).toContain('A notes/ or core/ page is at most 600 bytes');
     const last = JSON.stringify(requests[2]!.messages);
     expect(last).toContain('Host refusal (plan-note-too-large)');
     expect(last).toContain('over 600 bytes');
@@ -1335,8 +1335,36 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
     open.scripted.completeReplies.push(json({ action: 'lookup', queries: [{ text: 'venue' }] }), plan());
     await open.fw.maintenanceTick();
     expect(openOutcomes).toEqual(['credited']);
-    expect(JSON.stringify(reviewRequests(open)[0]!.messages)).not.toContain('A notes/ page is at most');
+    expect(JSON.stringify(reviewRequests(open)[0]!.messages)).not.toContain('A notes/ or core/ page is at most');
   }, 60_000);
+
+  test('maxNoteBytes: a core/ update over the limit is corrected too, then the smaller core page is written', async () => {
+    const h = await harness({ nativeReview: { startHeadroomTokens: 500_000, maxNoteBytes: 600 } });
+    await h.say('Standing change: the fictional team now meets on Thursdays.');
+    showDiskCore(h);
+    writeToDisk(h);
+    const outcomes: string[] = [];
+    h.coordinator.recordNativeReviewPass = (code) => { outcomes.push(code); };
+    const before = readFileSync(coreFile(h), 'utf8');
+    const small = before.replace('a fictional test team.', 'a fictional test team that meets on Thursdays.');
+    expect(Buffer.byteLength(small)).toBeLessThanOrEqual(600);
+    const big = small + '\n' + 'Older detail. '.repeat(60);
+    h.scripted.completeReplies.push(
+      json({ action: 'lookup', candidates: ['thursdays'], queries: [{ text: 'meetings' }], shows: [CORE_ID] }),
+      json({ action: 'plan', summary: 'standing change', candidates: ['thursdays'],
+        updates: [{ path: CORE_ID, mode: 'update', baseSha256: digest(before), content: big }] }),
+      json({ action: 'plan', summary: 'standing change', candidates: ['thursdays'],
+        updates: [{ path: CORE_ID, mode: 'update', baseSha256: digest(before), content: small }] }),
+    );
+    await h.fw.maintenanceTick();
+    expect(outcomes).toEqual(['credited']);
+    const requests = reviewRequests(h);
+    expect(requests).toHaveLength(3);
+    expect(JSON.stringify(requests[2]!.messages)).toContain('Host refusal (plan-note-too-large)');
+    expect(JSON.stringify(requests[2]!.messages)).toContain('an update to a notes/ or core/ page is over 600 bytes');
+    expect(h.review.calls.filter((c) => c.op === 'write').map((c) => c.arg)).toEqual([CORE_ID]);
+    expect(readFileSync(coreFile(h), 'utf8')).toContain('meets on Thursdays');
+  }, 30_000);
 
   test('native core update: one read existing core concept is written, credited and staged as pending gen.1 (not active)', async () => {
     const h = await harness({ nativeReview: { startHeadroomTokens: 500_000 } });

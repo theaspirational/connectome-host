@@ -297,7 +297,7 @@ const specs: Record<string, ReviewPromptSpec> = {
     [`corrections.why.${code}`, { text, vars: ['maxUpdates'] }])),
   'corrections.whyOther': { text: 'it is not an admissible decision' },
   'corrections.why.plan-note-too-large': {
-    text: 'an update to a notes/ page is over {maxNoteBytes} bytes (UTF-8, frontmatter included). Keep one current page per ' +
+    text: 'an update to a notes/ or core/ page is over {maxNoteBytes} bytes (UTF-8, frontmatter included). Keep one current page per ' +
       'topic under that size: the current answer first, without a trail of corrections. Move a separate subject to its own ' +
       'page (a create in this plan or a later one) rather than cutting facts you still need',
     vars: ['maxNoteBytes'],
@@ -318,7 +318,7 @@ const specs: Record<string, ReviewPromptSpec> = {
     required: ['"mode":"delete"', 'replacedBy'],
   },
   planScopeNoteSize: {
-    text: 'A notes/ page is at most {maxNoteBytes} bytes (UTF-8, frontmatter included); the Host refuses a plan with a longer ' +
+    text: 'A notes/ or core/ page is at most {maxNoteBytes} bytes (UTF-8, frontmatter included); the Host refuses a plan with a longer ' +
       'one. Keep one current page per topic and give a separate subject its own page.',
     vars: ['maxNoteBytes'],
   },
