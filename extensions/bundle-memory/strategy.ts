@@ -4893,6 +4893,7 @@ export class BundleMemoryStrategy implements ContextStrategy {
       estimateTokens,
       uncertainSequences: initialUncertain,
       writeOrigin: { trigger, ...(sourceFirst !== null ? { fromSequence: sourceFirst } : {}) },
+      ...(this.config.nativeReview.v1TimelineFiles && !this.v1TimelineOff ? { timelineFile: true as const } : {}),
       revalidateBeforeRead: (maxSeq, digest) => revalidateNewEffect(maxSeq, digest),
       ...(native ? {
         native,
@@ -5394,6 +5395,7 @@ export class BundleMemoryStrategy implements ContextStrategy {
         } : {}),
       },
       writeOrigin: { trigger: 'gap', gap: gap.ordinal, fromSequence: gap.fromSequence, throughSequence: gap.throughSequence },
+      ...(this.config.nativeReview.v1TimelineFiles && !this.v1TimelineOff ? { timelineFile: true as const } : {}),
     }).then((outcome): MemoryReviewOutcome | MemoryReviewFailure => {
       corrected = outcome.lateCorrection;
       if (!outcome.ok) {

@@ -315,6 +315,15 @@ export interface NativeReviewConfig {
    */
   v1TimelineTool?: boolean;
   /**
+   * v1Timeline only. `true`: every Review that ends well, a no_change included, also writes one new page
+   * of the timeline into the bundle, `notes/timeline/YYYY-MM/<start>--<end>-<kind>` (timeline-file.ts).
+   * The Host builds the page: its path, `type: timeline`, period_start, period_end, tags and
+   * `folded: false`; the Review's summary gives the title and description and its handoff record the
+   * body. The page is one more write of the pass's own plan, under the same journal, so a pass whose page
+   * is not written is not credited. The bundle must declare the type `timeline`.
+   */
+  v1TimelineFiles?: boolean;
+  /**
    * With v1Timeline: a late Review of the timeline's gaps, one at a time, oldest first, while the resident
    * is idle. It reads the stretch's stored rows as a source the Host builds and shortens for that one
    * request (late-transcript.ts): no resident request, no tool definitions, no shared prefix. It writes
@@ -649,6 +658,8 @@ export interface ResolvedNativeReviewConfig {
   v1Timeline?: true;
   /** v1Timeline: the resident can read the timeline with the module's tool (NativeReviewConfig.v1TimelineTool). */
   v1TimelineTool?: true;
+  /** v1Timeline: each Review also writes its own timeline page into the bundle (NativeReviewConfig.v1TimelineFiles). */
+  v1TimelineFiles?: true;
   /** v1Timeline: gaps of the timeline get a late Review while the resident is idle (NativeReviewConfig.v1GapReview). */
   v1GapReview?: true;
   v1GapCoreReview?: true;
@@ -972,6 +983,7 @@ const NATIVE_REVIEW_KEYS = new Set([
   'v1CarryTurnsPercent',
   'v1Timeline',
   'v1TimelineTool',
+  'v1TimelineFiles',
   'v1TimelineHandoffInstructions',
   'v1IdleReview',
   'compaction',
@@ -1206,6 +1218,12 @@ function resolveNativeReviewConfig(
   if (obj.v1TimelineTool === true && obj.v1Timeline !== true) {
     throw new Error('bundle-memory nativeReview.v1TimelineTool requires v1Timeline: true');
   }
+  if (obj.v1TimelineFiles !== undefined && typeof obj.v1TimelineFiles !== 'boolean') {
+    throw new Error('bundle-memory nativeReview.v1TimelineFiles must be a boolean');
+  }
+  if (obj.v1TimelineFiles === true && obj.v1Timeline !== true) {
+    throw new Error('bundle-memory nativeReview.v1TimelineFiles requires v1Timeline: true');
+  }
   if (obj.v1GapReview !== undefined && typeof obj.v1GapReview !== 'boolean') {
     throw new Error('bundle-memory nativeReview.v1GapReview must be a boolean');
   }
@@ -1293,6 +1311,7 @@ function resolveNativeReviewConfig(
     ...(carry !== undefined ? { v1CarryTurnsFraction: carry } : {}),
     ...(obj.v1Timeline === true ? { v1Timeline: true as const } : {}),
     ...(obj.v1TimelineTool === true ? { v1TimelineTool: true as const } : {}),
+    ...(obj.v1TimelineFiles === true ? { v1TimelineFiles: true as const } : {}),
     ...(obj.v1GapReview === true ? { v1GapReview: true as const } : {}),
     ...(obj.v1GapCoreReview === true ? { v1GapCoreReview: true as const } : {}),
     ...(maxNoteBytes !== undefined ? { maxNoteBytes } : {}),
