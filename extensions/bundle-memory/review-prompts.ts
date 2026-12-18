@@ -63,6 +63,10 @@ const CORRECTION_WHY: Readonly<Record<string, string>> = {
   'plan-move-linked':
     'a page this plan moves is linked from a page the Review may not change (outside notes/), or its new ID is not new: ' +
     'keep the page where it is, or move it to an ID that a "shows" in this pass returned as absent',
+  'plan-fold-refused':
+    'a timeline page this plan lists in "folded" was not read in full with "shows" in this pass, is already folded, or is ' +
+    'not linked from any notes/ page this plan creates or updates: read it in full, carry what still matters into its ' +
+    'topic page with a source line that links to it, or leave it out of "folded"',
 };
 
 /** The codes the Host may answer with corrections.why.<code> (nativeCorrectionText, lateCorrectionText). */
@@ -372,6 +376,31 @@ const specs: Record<string, ReviewPromptSpec> = {
     ].join(P),
     vars: ['maxUpdates'],
     required: ['"mode":"move"', '"destination"'],
+  },
+  // v1IdleReview.fold, an idle pass that writes timeline pages (v1TimelineFiles): folding them into topic pages.
+  idleFold: {
+    text: 'This idle pass also folds the timeline: a plan may carry "folded":["notes/timeline/..."], at most {maxFolded} timeline pages ' +
+      'whose content this plan has carried into topic pages. For each one: read it in full with "shows" in this pass; carry what still ' +
+      'matters into the topic page it belongs to (one current page per topic, the current answer first, no trail of corrections); give ' +
+      'that page a source line that links to the entry, such as Source: [Idle Review](/notes/timeline/2026-12/20261216t141502z--20261216t183000z-idle.md); ' +
+      'then list the entry in "folded". Never update, move or delete a timeline page yourself: once the plan\'s notes writes are confirmed ' +
+      'the Host marks each listed page "folded: true". An entry that was not read in full, is already folded, or that no page this plan ' +
+      'creates or updates links to is refused; an entry with nothing that still matters is folded with a source line on the page it concerns.',
+    vars: ['maxFolded'],
+    required: ['"folded"'],
+  },
+  // v1IdleReview.fold: the lead of the Host's task list at the start of an idle pass, then its two parts.
+  idleFoldTasks: {
+    text: 'Host task list for this idle pass, unfinished work first (the Host\'s own list from the bundle, not memory). ' +
+      'Work through it before anything else, as far as this pass allows:',
+  },
+  idleFoldTasksTimeline: {
+    text: 'Timeline entries not yet folded, oldest first ({count} listed):',
+    vars: ['count'],
+  },
+  idleFoldTasksOversized: {
+    text: 'notes/ pages over {maxNoteBytes} bytes, largest first ({count} listed); split each into topic pages:',
+    vars: ['maxNoteBytes', 'count'],
   },
   planScopeNoteSize: {
     text: 'A notes/ or core/ page is at most {maxNoteBytes} bytes (UTF-8, frontmatter included); the Host refuses a plan with a longer ' +

@@ -223,6 +223,29 @@ export class BundleStore {
     return this.worktreeFileDigest(`${conceptId}.md`);
   }
 
+  /**
+   * nativeReview.v1IdleReview.fold: the head of a notes/ concept's file as it is on disk, up to and including its
+   * frontmatter's closing `---` line, for the idle pass's task list (which timeline pages are folded). Null when the
+   * file is absent, not UTF-8, or has no frontmatter block within the first `maxChars` characters. The body is
+   * never returned. Throws on a symlink, an escape or anything but a regular file.
+   */
+  conceptFrontmatter(conceptId: string, maxChars = 16_384): string | null {
+    if (!/^notes(?:\/[a-z0-9][a-z0-9_-]*)+$/.test(conceptId)) throw new Error('Expected a canonical notes/ concept ID');
+    const bytes = this.regularFileBytes(`${conceptId}.md`);
+    if (bytes === null) return null;
+    const head = bytes.subarray(0, maxChars + 8);
+    const text = head.toString('utf8');
+    if (!text.startsWith('---\n')) return null;
+    const close = text.indexOf('\n---', 3);
+    if (close < 0 || close > maxChars) return null;
+    const end = text.slice(close + 4, close + 5);
+    if (end !== '' && end !== '\n') return null;
+    const front = text.slice(0, close + 4);
+    // Bytes that are not UTF-8 decode as U+FFFD; the block itself must be whole UTF-8.
+    if (front.includes('\uFFFD')) return null;
+    return `${front}\n`;
+  }
+
   /** Bytes of a regular file inside the bundle, or null when it does not exist. Throws on a symlink, an escape or a non-file. */
   private regularFileBytes(relativePath: string): Buffer | null {
     if (!existsSync(this.rootPath)) return null;

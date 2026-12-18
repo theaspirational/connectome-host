@@ -80,7 +80,7 @@ import {
   type ReviewStallCause,
   type ReviewStartReason,
 } from '../../src/web/review-start-notice.js';
-import { MAX_IDLE_REVIEW_PLAN_UPDATES } from './types.js';
+import { MAX_REVIEW_WRITE_JOURNAL_OPS } from './types.js';
 import { compactionWindowTokens, renderCompactionNote, type CompactionSpanMessage, type NativeReviewCompaction } from './review-compaction.js';
 import {
   computeReviewPrefixDigest,
@@ -573,8 +573,9 @@ export function readReviewWriteJournal(
     }
   }
 
-  // The most any plan may carry (an idle pass, v1IdleReview): a journal is read back whatever the recipe says now.
-  if (!Array.isArray(j.ops) || j.ops.length < 1 || j.ops.length > MAX_IDLE_REVIEW_PLAN_UPDATES) {
+  // The most any plan may carry (an idle pass, v1IdleReview: its updates, its timeline page and the timeline pages it
+  // folds): a journal is read back whatever the recipe says now.
+  if (!Array.isArray(j.ops) || j.ops.length < 1 || j.ops.length > MAX_REVIEW_WRITE_JOURNAL_OPS) {
     return bad('malformed operation list');
   }
   const operationIds = new Set<string>([j.planId]);
@@ -599,7 +600,11 @@ export function readReviewWriteJournal(
     if (typeof o.operationId !== 'string' || !OPERATION_ID_RE.test(o.operationId) || operationIds.has(o.operationId)) {
       return bad('malformed or repeated operation ID');
     }
-    if (o.mode !== 'create' && o.mode !== 'update' && o.mode !== 'delete' && o.mode !== 'move') return bad('malformed operation mode');
+    if (o.mode !== 'create' && o.mode !== 'update' && o.mode !== 'delete' && o.mode !== 'move' && o.mode !== 'fold') {
+      return bad('malformed operation mode');
+    }
+    // An idle Review fold (v1IdleReview.fold): the Host's own update of a timeline page, at the base the pass read.
+    if (o.mode === 'fold' && !o.conceptId.startsWith('notes/timeline/')) return bad('malformed fold operation');
     if (moves) {
       // An idle Review move: a notes/ page to a new notes/ ID outside notes/timeline/, its own base and the new ID's
       // `absent` among the bases sent, every other one a notes/ page whose links the move rewrote, and the old ID's
@@ -3954,7 +3959,7 @@ export class BundleMemoryStrategy implements ContextStrategy {
   private v1TimelineCredit(
     prev: PersistedBundleStrategyState,
     outcome: { reviewedThroughSequence: Sequence; summary?: string; handoff?: string;
-      confirmedPaths?: Array<{ path: string; mode: 'create' | 'update' | 'delete' | 'move'; from?: string; commit: string }> },
+      confirmedPaths?: Array<{ path: string; mode: 'create' | 'update' | 'delete' | 'move' | 'fold'; from?: string; commit: string }> },
   ): Array<Omit<V1TimelineCredited, 'version' | 'ordinal'>> {
     if (!this.config.nativeReview.v1Timeline || this.v1TimelineOff) return [];
     const handled = (prev.v1Gaps ?? []).reduce((max, gap) => Math.max(max, gap.throughSequence), prev.reviewedThroughSequence);

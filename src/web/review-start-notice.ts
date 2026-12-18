@@ -122,6 +122,8 @@ export interface ReviewConfirmedWrites {
   notesDeleted?: number;
   /** Notes an idle Review moved to a new ID (okfy_reorganize action "move"); absent when none. */
   notesMoved?: number;
+  /** Timeline pages an idle Review marked `folded: true` (v1IdleReview.fold); absent when none. */
+  timelineFolded?: number;
 }
 
 const CONFIRMED_WRITE_FIELDS = ['notesCreated', 'notesUpdated', 'coreCreated', 'coreUpdated'] as const;
@@ -163,6 +165,8 @@ function parseConfirmedWrites(data: Record<string, unknown>): ReviewConfirmedWri
   if (deleted !== undefined && deleted > 0) vals.notesDeleted = deleted;
   const moved = safeNonNeg(data.notesMoved);
   if (moved !== undefined && moved > 0) vals.notesMoved = moved;
+  const folded = safeNonNeg(data.timelineFolded);
+  if (folded !== undefined && folded > 0) vals.timelineFolded = folded;
   return vals as ReviewConfirmedWrites;
 }
 
@@ -222,13 +226,17 @@ const isStallCause = (c: ReviewFailedCause | ReviewStallCause): c is ReviewStall
 
 function confirmedWritesClause(c: ReviewConfirmedWrites | undefined): string {
   if (!c) return '';
-  const total = c.notesCreated + c.notesUpdated + c.coreCreated + c.coreUpdated + (c.notesDeleted ?? 0) + (c.notesMoved ?? 0);
+  const total = c.notesCreated + c.notesUpdated + c.coreCreated + c.coreUpdated + (c.notesDeleted ?? 0) + (c.notesMoved ?? 0) +
+    (c.timelineFolded ?? 0);
   if (total === 0) return '; no memory writes';
   const parts: string[] = [];
   if (c.notesCreated > 0) parts.push(`${c.notesCreated} note${c.notesCreated === 1 ? '' : 's'} created`);
   if (c.notesUpdated > 0) parts.push(`${c.notesUpdated} note${c.notesUpdated === 1 ? '' : 's'} updated`);
   if ((c.notesDeleted ?? 0) > 0) parts.push(`${c.notesDeleted} note${c.notesDeleted === 1 ? '' : 's'} deleted`);
   if ((c.notesMoved ?? 0) > 0) parts.push(`${c.notesMoved} note${c.notesMoved === 1 ? '' : 's'} moved`);
+  if ((c.timelineFolded ?? 0) > 0) {
+    parts.push(`${c.timelineFolded} timeline ${c.timelineFolded === 1 ? 'entry' : 'entries'} folded`);
+  }
   if (c.coreCreated > 0) parts.push(`${c.coreCreated} core created`);
   if (c.coreUpdated > 0) parts.push(`${c.coreUpdated} core updated`);
   return `; confirmed memory writes: ${parts.join(', ')}`;

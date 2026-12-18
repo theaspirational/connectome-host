@@ -132,3 +132,51 @@ export function buildTimelineFile(input: TimelineFileInput): TimelineFile | null
   const entry = `${title}\n${isoSeconds(start)} to ${isoSeconds(end)}\n\n${body}`;
   return { path, content, entry };
 }
+
+/** The longest frontmatter block the fold helpers read, in characters. */
+export const MAX_TIMELINE_FRONTMATTER_CHARS = 16_384;
+const FOLDED_LINE_RE = /^folded:[ \t]*(\S.*?)?[ \t]*$/;
+
+/** The frontmatter block of a page (between its first two `---` lines, LF only), or null when it has none. */
+function frontmatterLines(text: string): { lines: string[]; end: number } | null {
+  if (!text.startsWith('---\n')) return null;
+  const close = text.indexOf('\n---', 3);
+  if (close < 0 || close > MAX_TIMELINE_FRONTMATTER_CHARS) return null;
+  const after = text.slice(close + 4, close + 5);
+  if (after !== '' && after !== '\n') return null;
+  const front = text.slice(4, close);
+  if (front.includes('\r')) return null;
+  return { lines: front === '' ? [] : front.split('\n'), end: close };
+}
+
+/**
+ * v1IdleReview.fold: what a timeline page's frontmatter says of `folded`. `folded`: `folded: true`; `unfolded`:
+ * `folded: false`, or no such key (a page built before the key existed); null: no frontmatter block the Host can
+ * read, a second `folded` key, or any other value. Only the top-level key counts; nothing else is interpreted.
+ */
+export function timelineFoldState(text: string): 'folded' | 'unfolded' | null {
+  const front = frontmatterLines(text);
+  if (!front) return null;
+  const values = front.lines.map((line) => FOLDED_LINE_RE.exec(line)).filter((m): m is RegExpExecArray => m !== null);
+  if (values.length === 0) return 'unfolded';
+  if (values.length > 1) return null;
+  const value = values[0]![1];
+  if (value === 'true') return 'folded';
+  if (value === 'false') return 'unfolded';
+  return null;
+}
+
+/**
+ * v1IdleReview.fold: the same page with `folded: true` in its frontmatter: the one `folded` line rewritten in
+ * place, or (no such key) added as the last frontmatter line. Every other byte, the body included, is kept. Null
+ * when the page is not one timelineFoldState reads as unfolded.
+ */
+export function foldTimelineText(text: string): string | null {
+  if (timelineFoldState(text) !== 'unfolded') return null;
+  const front = frontmatterLines(text)!;
+  const at = front.lines.findIndex((line) => FOLDED_LINE_RE.test(line));
+  const lines = [...front.lines];
+  if (at >= 0) lines[at] = 'folded: true';
+  else lines.push('folded: true');
+  return `---\n${lines.join('\n')}${text.slice(front.end)}`;
+}
