@@ -2328,6 +2328,18 @@ function lateReviewSource(options: RunMemoryReviewOptions): ReturnType<typeof co
 }
 
 /** Host scope lines appended to the native (non-itinerary) protocol. Recipe key: prompts.planScope. */
+/** nativeReview.maxNoteBytes: the first notes/ update of a plan over the limit, as its index. */
+export function oversizedNoteUpdate(updates: readonly ReadBeforeWriteUpdate[], maxNoteBytes: number | undefined): number {
+  if (maxNoteBytes === undefined) return -1;
+  return updates.findIndex(({ path, content }) => path.startsWith('notes/') && Buffer.byteLength(content, 'utf8') > maxNoteBytes);
+}
+
+/** nativeReview.maxNoteBytes: the correction for a plan with an oversized notes/ page (prompts.corrections.why.plan-note-too-large). */
+export function nativeNoteTooLargeText(roundsLeft: number, maxNoteBytes: number, p: ReviewPrompts = DEFAULT_REVIEW_PROMPTS): string {
+  const code = 'plan-note-too-large';
+  return p.text('corrections.frame', { code, why: p.text(`corrections.why.${code}`, { maxNoteBytes }), roundsLeft });
+}
+
 export const nativePlanScopeLines = (maxUpdates: number, p: ReviewPrompts = DEFAULT_REVIEW_PROMPTS): readonly string[] =>
   p.paragraphs('planScope', { maxUpdates });
 
@@ -2341,7 +2353,8 @@ export type PlanScopeRefusalDetail =
   | 'duplicate-path'
   | 'duplicate-body'
   | 'core-embeds-dna'
-  | 'create-target-exists';
+  | 'create-target-exists'
+  | 'note-too-large';
 
 /**
  * Native plan scope: between one and MAX_NATIVE_PLAN_UPDATES updates, each to
@@ -2357,7 +2370,7 @@ function nativePlanScopeRefusal(
   dnaText: string,
   confirmedCore?: () => readonly string[],
   maxUpdates = MAX_NATIVE_PLAN_UPDATES,
-): { detail: Exclude<PlanScopeRefusalDetail, 'create-target-exists'>; reason: string } | null {
+): { detail: Exclude<PlanScopeRefusalDetail, 'create-target-exists' | 'note-too-large'>; reason: string } | null {
   if (updates.length < 1 || updates.length > maxUpdates) {
     return {
       detail: 'update-count',
@@ -2641,6 +2654,8 @@ async function runReadBeforeWriteReview(params: {
   };
   // v1IdleReview: an idle pass's own plan size (its rounds and read calls are already in `rbw`).
   const planLimit = native?.idleReview && !native.pilotItinerary ? native.idleReview.maxPlanUpdates : MAX_NATIVE_PLAN_UPDATES;
+  // Ordinary and idle passes only: a late pass is append-only, and the pilot itinerary keeps its own rules.
+  const maxNoteBytes = native && !native.pilotItinerary ? coordinator.config.nativeReview.maxNoteBytes : undefined;
   // Late: the fixed label of a failure that has no revalidation code (nothing for any other pass).
   const lateCode = (code: string): { lateFailureCode?: string } => (late ? { lateFailureCode: `late-${code}` } : {});
   // Review plans: the concept types this bundle declares, for the content
@@ -2665,6 +2680,7 @@ async function runReadBeforeWriteReview(params: {
         protocolLines: native.pilotItinerary ? protocolLines : [
           ...protocolLines,
           ...nativePlanScopeLines(planLimit, p),
+          ...(maxNoteBytes !== undefined ? [p.text('planScopeNoteSize', { maxNoteBytes })] : []),
           nativeContentFormatLine(declaredTypes, p),
           ...(native.handoff
             ? [native.handoffRecord ? nativeHandoffRecordLine(native.handoffInstructions, p) : nativeHandoffLine(p),
@@ -3751,6 +3767,18 @@ async function runReadBeforeWriteReview(params: {
           continue rounds;
         }
         return { ok: false, nativeFailureCode: 'plan-scope-refused', nativeFailureDetail: scopeRefusal.detail, reason: scopeRefusal.reason };
+      }
+      if (oversizedNoteUpdate(step.updates, maxNoteBytes) >= 0) {
+        if (correctable(round)) {
+          correct(round, 'plan-note-too-large', responseText, nativeNoteTooLargeText(rbw.maxRounds - round, maxNoteBytes!, p));
+          continue rounds;
+        }
+        return {
+          ok: false,
+          nativeFailureCode: 'plan-scope-refused',
+          nativeFailureDetail: 'note-too-large',
+          reason: `Native Review refused plan: a notes/ update is over ${maxNoteBytes} bytes`,
+        };
       }
       // Unlike ordinary source exposure, the private read results have no
       // stored-row provenance. They are authored in this pass; an alteration

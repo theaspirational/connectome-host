@@ -337,6 +337,14 @@ export interface NativeReviewConfig {
   v1GapReviewModel?: string;
   v1GapReviewProvider?: string;
   /**
+   * The most bytes (UTF-8, frontmatter included) one notes/ page may have when an ordinary or idle Review
+   * writes it (positive integer, 512 to 262144; omitted: no limit beyond the Host's 262144). A plan with a
+   * longer notes/ update is refused before any write, with a correction round that asks for one current page
+   * per topic under the limit and the rest moved to its own page. A late (gap) Review, which only appends, and
+   * core/ are not limited. The plan rules the model reads name the limit only when it is set.
+   */
+  maxNoteBytes?: number;
+  /**
    * Recipe guidance on what to note in the handoff when it is also the
    * record of the stretch: what is worth noting, how to arrange it, when
    * to leave it out. It stands in place of the Host's own guidance inside
@@ -639,6 +647,8 @@ export interface ResolvedNativeReviewConfig {
   /** v1GapReview: the late Review's own model and provider (NativeReviewConfig.v1GapReviewModel). */
   v1GapReviewModel?: string;
   v1GapReviewProvider?: string;
+  /** The most UTF-8 bytes of one notes/ page an ordinary or idle Review may write (NativeReviewConfig.maxNoteBytes). */
+  maxNoteBytes?: number;
   /** v1Handoff with v1Timeline: the recipe's guidance for the record line (NativeReviewConfig.v1TimelineHandoffInstructions). */
   v1TimelineHandoffInstructions?: string;
   /** v1AutoStart: guidance and limits of the idle starts (NativeReviewConfig.v1IdleReview). */
@@ -930,6 +940,10 @@ function resolveReadBeforeWriteConfig(raw: unknown): ResolvedReadBeforeWriteConf
   };
 }
 
+/** nativeReview.maxNoteBytes bounds: room for frontmatter, and the Host's own update limit. */
+export const MIN_NOTE_BYTES = 512;
+export const MAX_NOTE_BYTES = 256 * 1024;
+
 const NATIVE_REVIEW_KEYS = new Set([
   'enabled',
   'suffixReserveTokens',
@@ -956,6 +970,7 @@ const NATIVE_REVIEW_KEYS = new Set([
   'v1GapReview',
   'v1GapCoreReview',
   'v1GapReviewModel',
+  'maxNoteBytes',
   'v1GapReviewProvider',
   'reviewCeilingTokens',
   'signedThinkingWitness',
@@ -1240,6 +1255,14 @@ function resolveNativeReviewConfig(
   if (!readBeforeWrite.enabled) {
     throw new Error('bundle-memory nativeReview requires readBeforeWrite.enabled: true');
   }
+  let maxNoteBytes: number | undefined;
+  if (obj.maxNoteBytes !== undefined) {
+    if (typeof obj.maxNoteBytes !== 'number' || !Number.isSafeInteger(obj.maxNoteBytes) ||
+      obj.maxNoteBytes < MIN_NOTE_BYTES || obj.maxNoteBytes > MAX_NOTE_BYTES) {
+      throw new Error(`bundle-memory nativeReview.maxNoteBytes must be an integer from ${MIN_NOTE_BYTES} to ${MAX_NOTE_BYTES}`);
+    }
+    maxNoteBytes = obj.maxNoteBytes;
+  }
   return {
     enabled: true,
     suffixReserveTokens: suffixReserveTokens ?? DEFAULT_NATIVE_SUFFIX_RESERVE_TOKENS,
@@ -1260,6 +1283,7 @@ function resolveNativeReviewConfig(
     ...(obj.v1TimelineTool === true ? { v1TimelineTool: true as const } : {}),
     ...(obj.v1GapReview === true ? { v1GapReview: true as const } : {}),
     ...(obj.v1GapCoreReview === true ? { v1GapCoreReview: true as const } : {}),
+    ...(maxNoteBytes !== undefined ? { maxNoteBytes } : {}),
     ...(typeof obj.v1GapReviewModel === 'string' ? { v1GapReviewModel: obj.v1GapReviewModel } : {}),
     ...(typeof obj.v1GapReviewProvider === 'string' ? { v1GapReviewProvider: obj.v1GapReviewProvider } : {}),
     ...(v1TimelineHandoffInstructions !== undefined ? { v1TimelineHandoffInstructions } : {}),
