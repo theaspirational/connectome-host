@@ -156,6 +156,17 @@ const specs: Record<string, ReviewPromptSpec> = {
   },
 
   // ---- Native protocol additions ----
+  // Ordinary and idle native passes: a lookup may list branches of the bundle ("tree").
+  lookupTree: {
+    text: 'A lookup may also carry "tree": [{"path":"notes/users","depth":2}], at most {maxTrees} entries beside or instead of ' +
+      '"queries" and "shows". "path" is notes, core or a deeper branch of either (a concept-ID prefix); "depth" is 1 to ' +
+      '{maxDepth} levels (default {defaultDepth}). The answer lists each branch under "trees" as it is on disk now: each folder ' +
+      'with the number of pages beneath it (deeper levels are folded into that count) and each page with its title. Each tree ' +
+      'counts as one read call, like a query or a show. A tree shows where pages are and what they are called; it is not a ' +
+      'read of them: open a page with "shows" before you update it.',
+    vars: ['maxTrees', 'maxDepth', 'defaultDepth'],
+    required: ['"tree"'],
+  },
   planScope: {
     text: [
       'A native plan carries between one and {maxUpdates} independent updates, each to a different notes/ or core/ concept (create or update). Use one update per independent durable change; do not split one fact across updates, repeat a path, or send the same body twice.',

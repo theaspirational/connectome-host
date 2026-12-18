@@ -1338,6 +1338,48 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
     expect(JSON.stringify(reviewRequests(open)[0]!.messages)).not.toContain('A notes/ or core/ page is at most');
   }, 60_000);
 
+  test('lookup tree: a branch of the bundle is listed from the live listing, each tree one read call', async () => {
+    const h = await harness({ readBeforeWrite: { maxReadCalls: 6 }, nativeReview: { startHeadroomTokens: 500_000 } });
+    await h.say('The venue is Pier Seven.');
+    showDiskCore(h);
+    writeToDisk(h);
+    const outcomes: string[] = [];
+    h.coordinator.recordNativeReviewPass = (code) => { outcomes.push(code); };
+    h.review.memory.query = async (q) => ({ query: q, omitted: [], results: [] });
+    let listed = 0;
+    h.review.memory.list = async () => {
+      listed++;
+      return { concepts: [
+        { id: 'notes/users/owner', title: 'Owner' },
+        { id: 'notes/users/owner/rules/dispatch', title: 'Dispatch rules' },
+        { id: 'notes/venue-old', title: 'Old venue' },
+        { id: CORE_ID, title: 'Core' },
+      ] };
+    };
+    h.scripted.completeReplies.push(
+      json({ action: 'lookup', candidates: ['pier seven'], queries: [{ text: 'venue' }],
+        tree: [{ path: 'notes', depth: 1 }, { path: 'notes/users' }] }),
+      json({ action: 'plan', summary: 'venue', candidates: ['pier seven'],
+        updates: [{ path: 'notes/venue', mode: 'create', baseSha256: 'absent', content: 'The venue is Pier Seven.' }] }),
+    );
+    await h.fw.maintenanceTick();
+    expect(outcomes).toEqual(['credited']);
+    expect(listed).toBe(1);
+    const requests = reviewRequests(h);
+    expect(JSON.stringify(requests[0]!.messages)).toContain('A lookup may also carry \\"tree\\"');
+    const answer = JSON.stringify(requests[1]!.messages);
+    const inWire = (value: unknown) => JSON.stringify(JSON.stringify(value)).slice(1, -1);
+    expect(answer).toContain(inWire({ trees: [
+      { path: 'notes', depth: 1, pages: 3, entries: [
+        { path: 'notes/users', kind: 'folder', pages: 2 }, { path: 'notes/venue-old', kind: 'page', title: 'Old venue' }] },
+      { path: 'notes/users', depth: 2, pages: 2, entries: [
+        { path: 'notes/users/owner', kind: 'folder', pages: 1 }, { path: 'notes/users/owner', kind: 'page', title: 'Owner' },
+        { path: 'notes/users/owner/rules', kind: 'folder', pages: 1 }] },
+    ] }).slice(2, -2));
+    // One query and two trees: three of the six read calls.
+    expect(answer).toContain(inWire({ remainingReadCalls: 3 }).slice(1, -1) + ",");
+  }, 30_000);
+
   test('maxNoteBytes: a core/ update over the limit is corrected too, then the smaller core page is written', async () => {
     const h = await harness({ nativeReview: { startHeadroomTokens: 500_000, maxNoteBytes: 600 } });
     await h.say('Standing change: the fictional team now meets on Thursdays.');

@@ -6,6 +6,13 @@ import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { MAX_TREE_ENTRIES, noteTree, scopedRead } from '../extensions/bundle-memory/notes-scope.js';
+import { listMemory, type CallTool } from '../extensions/bundle-memory/okfy.js';
+import {
+  MAX_REVIEW_TREE_ENTRIES,
+  ReviewDecisionError,
+  parseReadBeforeWriteStep,
+  reviewTreeAnswer,
+} from '../extensions/bundle-memory/review-runner.js';
 
 const dirs: string[] = [];
 afterEach(() => {
@@ -105,5 +112,75 @@ describe('ordinary okfy_overview: the tree of a notes/ branch', () => {
     expect(noteTree([{ id: 'core/a' }, { id: 'core/b/c' }, { id: 'notes/x' }], 'core', 1)).toEqual({
       pages: 2, entries: [{ path: 'core/a', kind: 'page' }, { path: 'core/b', kind: 'folder', pages: 1 }],
     });
+  });
+});
+
+describe('Review lookup "tree"', () => {
+  const parse = (value: unknown, options: Record<string, unknown> = { tolerant: true, tree: true }) =>
+    parseReadBeforeWriteStep(JSON.stringify(value), 6, options);
+  const code = (fn: () => unknown) => {
+    try { fn(); } catch (err) { return err instanceof ReviewDecisionError ? `${err.code}${err.detail ? `/${err.detail}` : ''}` : String(err); }
+    return 'accepted';
+  };
+
+  test('a lookup may carry trees alone; depth defaults to 2', () => {
+    expect(parse({ action: 'lookup', tree: [{ path: 'notes/users' }, { path: 'core', depth: 1 }] })).toEqual({
+      action: 'lookup', summary: '', candidates: [], queries: [], shows: [],
+      trees: [{ path: 'notes/users', depth: 2 }, { path: 'core', depth: 1 }],
+    });
+  });
+
+  test('bad trees are refused with a code; without the option a tree is ignored (tolerant) or refused (strict)', () => {
+    expect(code(() => parse({ action: 'lookup', tree: 'notes' }))).toBe('field-invalid/tree:type');
+    expect(code(() => parse({ action: 'lookup', tree: [1] }))).toBe('field-invalid/tree[0]:type');
+    expect(code(() => parse({ action: 'lookup', tree: Array(5).fill({ path: 'notes' }) }))).toBe('field-invalid/tree:5>4');
+    expect(code(() => parse({ action: 'lookup', tree: [{ path: 'dna' }] }))).toBe('path-refused/tree-dna');
+    expect(code(() => parse({ action: 'lookup', tree: [{ path: 'meta' }] }))).toBe('path-refused/tree-root');
+    expect(code(() => parse({ action: 'lookup', tree: [{ path: 'notes/' }] }))).toBe('path-refused/tree-shape');
+    expect(code(() => parse({ action: 'lookup', tree: [{ path: 'notes', depth: 9 }] }))).toBe('field-invalid/tree[0].depth:type');
+    expect(code(() => parse({ action: 'lookup', tree: [{ path: 'notes', depth: 0 }] }))).toBe('field-invalid/tree[0].depth:type');
+    // Strict item keys outside the native lane.
+    expect(code(() => parse({ action: 'lookup', tree: [{ path: 'notes', x: 1 }] }, { tree: true }))).toBe('field-invalid/tree[0]:type');
+    // Where trees are not served: the native lane ignores the key (and an empty lookup is refused); strict refuses it.
+    expect(code(() => parse({ action: 'lookup', tree: [{ path: 'notes' }] }, { tolerant: true }))).toBe('lookup-empty');
+    expect(code(() => parse({ action: 'lookup', tree: [{ path: 'notes' }], queries: [{ text: 'x' }] }, {}))).toBe('unsupported-keys');
+    // A late pass never takes a tree.
+    expect(code(() => parse({ action: 'lookup', tree: [{ path: 'notes' }], queries: [{ text: 'x' }] }, { late: true, tree: true })))
+      .toBe('unsupported-keys');
+  });
+
+  test('a tree answer lists folders and pages with titles; it is capped and says what it lacks', () => {
+    const listing = { concepts: [{ id: 'notes/a', title: 'A' }, { id: 'notes/b/c', title: 'C', bytes: 5 }, { id: 'core/x', title: 'X' }] };
+    expect(reviewTreeAnswer({ path: 'notes', depth: 1 }, listing, null)).toEqual({
+      path: 'notes', depth: 1, pages: 2,
+      entries: [{ path: 'notes/a', kind: 'page', title: 'A' }, { path: 'notes/b', kind: 'folder', pages: 1 }],
+    });
+    expect(reviewTreeAnswer({ path: 'notes/b', depth: 2 }, { ...listing, incomplete: 'x' }, null)).toEqual({
+      path: 'notes/b', depth: 2, pages: 1, entries: [{ path: 'notes/b/c', kind: 'page', bytes: 5, title: 'C' }], incomplete: 'x',
+    });
+    expect(reviewTreeAnswer({ path: 'core', depth: 2 }, null, 'down')).toEqual({ path: 'core', depth: 2, unavailable: 'down' });
+    const many = { concepts: Array.from({ length: MAX_REVIEW_TREE_ENTRIES + 5 }, (_, i) => ({ id: `notes/p${i}`, title: '' })) };
+    const capped = reviewTreeAnswer({ path: 'notes', depth: 1 }, many, null);
+    expect(capped.entries).toHaveLength(MAX_REVIEW_TREE_ENTRIES);
+    expect(capped).toMatchObject({ pages: MAX_REVIEW_TREE_ENTRIES + 5, truncated: true });
+  });
+
+  test('listMemory pages the live listing, keeps core/ and notes/ only, and marks an incomplete scan', async () => {
+    const asked: Array<Record<string, unknown>> = [];
+    const pages = [
+      { concepts: [{ id: 'notes/a', title: 'A', sha256: 'x' }, { id: 'meta/purpose', title: 'P' }, { id: 'dna/x' }], total: 3, next_offset: 500 },
+      { concepts: [{ id: 'core/r', title: 'R'.repeat(200) }, { nope: 1 }], total: 5, unreadable: ['notes/bad'] },
+    ];
+    const callTool: CallTool = async (tool, input) => {
+      expect(tool).toBe('okfy_overview');
+      asked.push(input);
+      return JSON.stringify(pages[asked.length - 1]);
+    };
+    const listing = await listMemory(callTool);
+    expect(asked).toEqual([{ listing: true, max_items: 500, offset: 0 }, { listing: true, max_items: 500, offset: 500 }]);
+    expect(listing.concepts.map((c) => c.id)).toEqual(['notes/a', 'core/r']);
+    expect(listing.concepts[1]!.title.length).toBe(121);
+    expect(listing.incomplete).toBe('the store could not read every concept');
+    await expect(listMemory(async () => JSON.stringify({ error: 'E_X', message: 'no listing' }))).rejects.toThrow('no listing');
   });
 });

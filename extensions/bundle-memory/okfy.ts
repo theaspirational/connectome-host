@@ -8,7 +8,7 @@ import {
 } from './write-origin.js';
 
 export type CallTool = (
-  tool: 'okfy_query' | 'okfy_show' | 'okfy_write' | 'okfy_links' | 'okfy_reorganize', input: Record<string, unknown>,
+  tool: 'okfy_query' | 'okfy_show' | 'okfy_write' | 'okfy_links' | 'okfy_reorganize' | 'okfy_overview', input: Record<string, unknown>,
 ) => Promise<string>;
 
 export const writableMemoryId = /^(?:core|notes)(?:\/[a-z0-9][a-z0-9_-]*)+$/;
@@ -299,6 +299,66 @@ async function showMemory(
   };
 }
 
+/** One core/ or notes/ concept as the live listing shows it (okfy_overview listing=true). */
+export interface ReviewListedConcept {
+  id: string;
+  title: string;
+  /** Size of the page file in bytes, when the listing reports it. */
+  bytes?: number;
+}
+
+/** The core/ and notes/ concepts on disk now, as far as the listing could read them. */
+export interface ReviewListing {
+  concepts: ReviewListedConcept[];
+  /** Set when the listing is not the whole set: a page it could not read, a malformed row, or more than it reads. */
+  incomplete?: string;
+}
+
+/** The most concepts one Review listing reads (in pages of LISTING_PAGE). */
+export const MAX_REVIEW_LISTING_CONCEPTS = 10_000;
+const LISTING_PAGE = 500;
+const MAX_LISTED_TITLE_CHARS = 120;
+
+/**
+ * The live listing of the bundle's core/ and notes/ concepts (okfy_overview listing=true, paged), for a Review
+ * tree. Every other concept (meta/, dna/, protocols/ ...) is dropped. Exported for offline tests with a synthetic
+ * `callTool`.
+ */
+export async function listMemory(callTool: CallTool): Promise<ReviewListing> {
+  const concepts: ReviewListedConcept[] = [];
+  let incomplete: string | undefined;
+  let offset = 0;
+  for (;;) {
+    const value = await call(callTool, 'okfy_overview', { listing: true, max_items: LISTING_PAGE, offset });
+    if (!Array.isArray(value.concepts)) throw new Error('Review okfy_overview listing returned malformed concepts');
+    if (Array.isArray(value.unreadable) && value.unreadable.length > 0) incomplete ??= 'the store could not read every concept';
+    for (const row of value.concepts as Array<Record<string, unknown>>) {
+      if (!row || typeof row !== 'object' || typeof row.id !== 'string') {
+        incomplete ??= 'malformed listing row';
+        continue;
+      }
+      if (!writableMemoryId.test(row.id)) continue;
+      concepts.push({
+        id: row.id,
+        title: clampString(row.title, MAX_LISTED_TITLE_CHARS),
+        ...(typeof row.bytes === 'number' && Number.isSafeInteger(row.bytes) && row.bytes >= 0 ? { bytes: row.bytes } : {}),
+      });
+    }
+    const next = value.next_offset;
+    if (next === undefined || next === null) break;
+    if (typeof next !== 'number' || !Number.isSafeInteger(next) || next <= offset) {
+      incomplete ??= 'malformed listing page';
+      break;
+    }
+    if (next >= MAX_REVIEW_LISTING_CONCEPTS) {
+      incomplete ??= `the bundle holds more than ${MAX_REVIEW_LISTING_CONCEPTS} concepts`;
+      break;
+    }
+    offset = next;
+  }
+  return { concepts, ...(incomplete ? { incomplete } : {}) };
+}
+
 /** The operation ID form the pinned OKFy accepts (`evolution.Operation`). */
 export const OPERATION_ID_RE = /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/;
 
@@ -540,6 +600,8 @@ export interface ReviewMemory {
   readNote(note: SharedNote): Promise<string>;
   query?(text: string, options?: { n?: number; maxTokens?: number }): Promise<ReviewQueryResult>;
   show?(conceptId: string, options?: { maxChars?: number }): Promise<ReviewShowResult>;
+  /** The core/ and notes/ concepts on disk now (listMemory), for a lookup's "tree". Absent: no tree is served. */
+  list?(): Promise<ReviewListing>;
   /**
    * `operationId`: the caller's durably recorded OKFy operation ID for this
    * request (a lowercase UUID). Absent: the client generates one.
@@ -596,6 +658,7 @@ export async function openReviewMemory(config: McplServerConfig): Promise<Review
     readNote: note => readSharedNote(callTool, note),
     query: (text, options) => queryMemory(callTool, text, options),
     show: (conceptId, options) => showMemory(callTool, conceptId, options),
+    list: () => listMemory(callTool),
     write: (id, content, base, evidence, operationId, scope, origin, structured) =>
       writeMemory(callTool, id, content, base, evidence, operationId, scope, origin, structured),
     // One `tools/list` per client, at the first plan that has an origin. A list that fails is not an answer

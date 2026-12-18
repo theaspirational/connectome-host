@@ -8,6 +8,7 @@ import {
   reviewDeleteRequestSha256,
   scopeReviewQueryToNotes,
   writableMemoryId,
+  type ReviewListing,
   type ReviewQueryResult,
   type ReviewShowResult,
 } from './okfy.js';
@@ -32,7 +33,7 @@ import type { GateViolation } from '../../src/private-messages-gate.js';
 import type { ReviewConfirmedWrites } from '../../src/web/review-start-notice.js';
 import type { BundleMemoryCoordinator } from './coordinator.js';
 import { buildAtomicUnits } from './cut-planner.js';
-import { noteId } from './notes-scope.js';
+import { noteId, noteTree } from './notes-scope.js';
 import {
   admitErrorMarks,
   buildNativeReviewSuffix,
@@ -1019,6 +1020,8 @@ export type ReadBeforeWriteStep =
       shows: string[];
       /** Late pass: refs of omitted parts of the source to read on. Absent: none asked. */
       source?: string[];
+      /** Ordinary and idle native passes: branches of the bundle to list as a tree ("tree"). Absent: none asked. */
+      trees?: ReadBeforeWriteTreeRequest[];
     }
   | {
       action: 'plan';
@@ -1032,6 +1035,12 @@ export type ReadBeforeWriteStep =
       incomplete?: true;
     };
 
+/** One entry of a lookup's "tree": a core/ or notes/ branch (or the root of either) and how many levels to list. */
+export interface ReadBeforeWriteTreeRequest {
+  path: string;
+  depth: number;
+}
+
 /** A late pass's final decision may also say that its answer depends on what the source left out. */
 const RBW_LATE_FINAL_KEYS = new Set(['action', 'summary', 'candidates', 'updates', 'handoff', 'incomplete']);
 const RBW_NO_CHANGE_KEYS = new Set(['action', 'summary', 'candidates', 'updates', 'handoff']);
@@ -1041,6 +1050,15 @@ const RBW_QUERY_ITEM_KEYS = new Set(['text']);
 const RBW_UPDATE_ITEM_KEYS = new Set(['path', 'mode', 'baseSha256', 'content', 'rationale']);
 /** A late lookup may also read on what its source shows cut, and a late update names the rows it rests on. */
 const RBW_LATE_LOOKUP_KEYS = new Set([...RBW_LOOKUP_KEYS, 'source']);
+/** An ordinary or idle native lookup may also ask for trees. */
+const RBW_TREE_LOOKUP_KEYS = new Set([...RBW_LOOKUP_KEYS, 'tree']);
+const RBW_TREE_ITEM_KEYS = new Set(['path', 'depth']);
+/** The most trees one lookup asks for, and the levels one may list. */
+export const MAX_RBW_TREES = 4;
+export const MAX_RBW_TREE_DEPTH = 8;
+export const DEFAULT_RBW_TREE_DEPTH = 2;
+/** A branch a tree may start at: `core` or `notes`, or a deeper prefix of either. */
+const TREE_PATH_RE = /^(?:core|notes)(?:\/[a-z0-9][a-z0-9_-]*)*$/;
 const RBW_LATE_UPDATE_ITEM_KEYS = new Set([...RBW_UPDATE_ITEM_KEYS, 'evidence']);
 /** An idle pass that may delete: a delete entry names the page that replaces it. */
 const RBW_DELETE_UPDATE_ITEM_KEYS = new Set([...RBW_UPDATE_ITEM_KEYS, 'replacedBy']);
@@ -1373,7 +1391,7 @@ function carries(value: unknown): boolean {
 export function parseReadBeforeWriteStep(
   rawText: string,
   maxPlanUpdates = 1,
-  options: { tolerant?: boolean; late?: boolean; needWake?: boolean; deletes?: boolean } = {},
+  options: { tolerant?: boolean; late?: boolean; needWake?: boolean; deletes?: boolean; moves?: boolean; tree?: boolean } = {},
 ): ReadBeforeWriteStep {
   const tolerant = options.tolerant === true;
   const late = options.late === true;
@@ -1416,7 +1434,8 @@ export function parseReadBeforeWriteStep(
   }
 
   if (action === 'lookup') {
-    if (!keysAllowed(late ? RBW_LATE_LOOKUP_KEYS : RBW_LOOKUP_KEYS, ['updates'])) {
+    const treesAllowed = options.tree === true && !late;
+    if (!keysAllowed(late ? RBW_LATE_LOOKUP_KEYS : treesAllowed ? RBW_TREE_LOOKUP_KEYS : RBW_LOOKUP_KEYS, ['updates'])) {
       refuse(tolerant ? 'conflicting-fields' : 'unsupported-keys',
         'Memory Review Read-Before-Write "lookup" contains unsupported keys');
     }
@@ -1479,7 +1498,36 @@ export function parseReadBeforeWriteStep(
         source.push(ref as string);
       }
     }
-    if (queries.length === 0 && shows.length === 0 && source.length === 0) {
+    // Ordinary and idle native passes: branches to list as a tree.
+    const trees: ReadBeforeWriteTreeRequest[] = [];
+    if (treesAllowed && parsed.tree !== undefined && parsed.tree !== null) {
+      if (!Array.isArray(parsed.tree)) {
+        refuse('field-invalid', 'Memory Review Read-Before-Write "tree" must be an array of {"path","depth"}', 'tree:type');
+      }
+      const raw = parsed.tree as unknown[];
+      if (raw.length > MAX_RBW_TREES) {
+        refuse('field-invalid', `Memory Review Read-Before-Write supports at most ${MAX_RBW_TREES} trees in one lookup`,
+          fieldOver('tree', raw.length, MAX_RBW_TREES));
+      }
+      for (const [index, item] of raw.entries()) {
+        if (!isPlainObject(item) || (!tolerant && !hasOnlyKeys(item, RBW_TREE_ITEM_KEYS))) {
+          refuse('field-invalid', 'Memory Review Read-Before-Write tree entry must be {"path":"notes/...","depth":N}', `tree[${index}]:type`);
+        }
+        const entry = item as Record<string, unknown>;
+        const path = typeof entry.path === 'string' ? entry.path.trim() : '';
+        if (!TREE_PATH_RE.test(path)) {
+          refuse('path-refused', 'Memory Review Read-Before-Write tree "path" must be core, notes or a canonical branch of either',
+            `tree-${path === '' ? 'shape' : refusedIdShape(path)}`);
+        }
+        const depth = entry.depth === undefined || entry.depth === null ? DEFAULT_RBW_TREE_DEPTH : entry.depth;
+        if (typeof depth !== 'number' || !Number.isSafeInteger(depth) || depth < 1 || depth > MAX_RBW_TREE_DEPTH) {
+          refuse('field-invalid', `Memory Review Read-Before-Write tree "depth" must be an integer from 1 to ${MAX_RBW_TREE_DEPTH}`,
+            `tree[${index}].depth:type`);
+        }
+        trees.push({ path, depth: depth as number });
+      }
+    }
+    if (queries.length === 0 && shows.length === 0 && source.length === 0 && trees.length === 0) {
       refuse('lookup-empty', 'Memory Review Read-Before-Write "lookup" requires at least one query or show');
     }
     return {
@@ -1489,6 +1537,7 @@ export function parseReadBeforeWriteStep(
       queries,
       shows,
       ...(source.length > 0 ? { source } : {}),
+      ...(trees.length > 0 ? { trees } : {}),
     };
   }
 
@@ -2491,6 +2540,43 @@ function lateReviewSource(options: RunMemoryReviewOptions): ReturnType<typeof co
   };
 }
 
+/** The most entries one tree answer lists; the rest are counted, not listed. */
+export const MAX_REVIEW_TREE_ENTRIES = 300;
+
+/** The answer to one "tree" entry of a lookup. */
+export interface ReviewTreeAnswer {
+  path: string;
+  depth: number;
+  /** Pages beneath `path`, at any depth. */
+  pages?: number;
+  entries?: Array<{ path: string; kind: 'folder'; pages: number } | { path: string; kind: 'page'; title?: string; bytes?: number }>;
+  /** More entries than MAX_REVIEW_TREE_ENTRIES: the rest are not listed. */
+  truncated?: true;
+  /** The listing was not the whole bundle: the tree may lack pages. */
+  incomplete?: string;
+  /** No listing could be read: no tree. */
+  unavailable?: string;
+}
+
+/** One tree of a lookup, from the live listing of the bundle (notes-scope noteTree). */
+export function reviewTreeAnswer(request: ReadBeforeWriteTreeRequest, listing: ReviewListing | null,
+                                 unavailable: string | null): ReviewTreeAnswer {
+  if (!listing) return { path: request.path, depth: request.depth, unavailable: unavailable ?? 'no listing' };
+  const tree = noteTree(listing.concepts.map((c) => ({ id: c.id, ...(c.bytes !== undefined ? { size: c.bytes } : {}) })),
+    request.path, request.depth);
+  const titles = new Map(listing.concepts.map((c) => [c.id, c.title]));
+  const entries = tree.entries.slice(0, MAX_REVIEW_TREE_ENTRIES).map((e) => {
+    if (e.kind === 'folder') return e;
+    const title = titles.get(e.path);
+    return { ...e, ...(title ? { title } : {}) };
+  });
+  return {
+    path: request.path, depth: request.depth, pages: tree.pages, entries,
+    ...(tree.entries.length > MAX_REVIEW_TREE_ENTRIES ? { truncated: true as const } : {}),
+    ...(listing.incomplete ? { incomplete: listing.incomplete } : {}),
+  };
+}
+
 /** Host scope lines appended to the native (non-itinerary) protocol. Recipe key: prompts.planScope. */
 /** nativeReview.maxNoteBytes: the first notes/ or core/ update of a plan over the limit, as its index. */
 export function oversizedNoteUpdate(updates: readonly ReadBeforeWriteUpdate[], maxNoteBytes: number | undefined): number {
@@ -2833,6 +2919,8 @@ async function runReadBeforeWriteReview(params: {
       deleteAvailable = false;
     }
   }
+  // Ordinary and idle native passes: a lookup may list branches of the bundle as trees ("tree").
+  const treeAvailable = native !== undefined && !native.pilotItinerary;
   // Late: the fixed label of a failure that has no revalidation code (nothing for any other pass).
   const lateCode = (code: string): { lateFailureCode?: string } => (late ? { lateFailureCode: `late-${code}` } : {});
   // Review plans: the concept types this bundle declares, for the content
@@ -2856,6 +2944,7 @@ async function runReadBeforeWriteReview(params: {
     ? buildNativeReviewSuffix({
         protocolLines: native.pilotItinerary ? protocolLines : [
           ...protocolLines,
+          p.text('lookupTree', { maxTrees: MAX_RBW_TREES, maxDepth: MAX_RBW_TREE_DEPTH, defaultDepth: DEFAULT_RBW_TREE_DEPTH }),
           ...nativePlanScopeLines(planLimit, p),
           ...(deleteAvailable ? p.paragraphs('idleDelete', { maxUpdates: planLimit }) : []),
           ...(maxNoteBytes !== undefined ? [p.text('planScopeNoteSize', { maxNoteBytes })] : []),
@@ -3706,7 +3795,7 @@ async function runReadBeforeWriteReview(params: {
     try {
       step = checking?.plan ?? parseReadBeforeWriteStep(responseText, (native && !native.pilotItinerary) || late ? planLimit : 1,
         { tolerant: native !== undefined, late: late !== undefined, ...(native?.handoff && native.needWake ? { needWake: true } : {}),
-          ...(deleteAvailable ? { deletes: true } : {}) });
+          ...(deleteAvailable ? { deletes: true } : {}), ...(treeAvailable ? { tree: true } : {}) });
     } catch (err) {
       const refusal = err instanceof ReviewDecisionError ? err.code : 'unclassified';
       diagnose(`invalid-decision-${refusal}`);
@@ -3744,7 +3833,7 @@ async function runReadBeforeWriteReview(params: {
     }
 
     if (step.action === 'lookup') {
-      const requestedCalls = step.queries.length + step.shows.length;
+      const requestedCalls = step.queries.length + step.shows.length + (step.trees?.length ?? 0);
       // Which cap refused the lookup, with bounded counts (nothing of it is read).
       const lookupLimit = (limit: NativeLookupLimit['limit']) => ({
         nativeFailureCode: 'lookup-limit' as const,
@@ -3912,6 +4001,29 @@ async function runReadBeforeWriteReview(params: {
         });
       }
 
+      // Ordinary and idle native passes: the trees asked for, from one live listing of the bundle (each tree is
+      // one read call). A listing that fails or is not served is answered per tree, not by ending the pass.
+      let roundTrees: ReviewTreeAnswer[] | null = null;
+      if (step.trees && step.trees.length > 0) {
+        if (step.queries.length > 0 || step.shows.length > 0) {
+          const stop = nativeBeforeCall();
+          if (stop) return stop;
+        }
+        let listing: ReviewListing | null = null;
+        let unavailable: string | null = null;
+        if (typeof reviewMemory.list !== 'function') {
+          unavailable = 'the memory store does not list its pages';
+        } else {
+          try {
+            listing = await reviewMemory.list();
+          } catch (err) {
+            unavailable = `the listing failed: ${err instanceof Error ? err.message : String(err)}`.slice(0, 300);
+          }
+        }
+        roundTrees = step.trees.map((request) => reviewTreeAnswer(request, listing, unavailable));
+        readCallsUsed += step.trees.length;
+      }
+
       // gap-review-5, late: reading on what the source shows cut. The Host serves it from this pass's own
       // source (no OKFy read, not one of the read calls); a ref it does not serve is answered by a fixed word.
       const roundSource = late && step.source
@@ -3938,6 +4050,7 @@ async function runReadBeforeWriteReview(params: {
                 ...(Number.isFinite(rbw.maxReadCalls) ? { remainingReadCalls: rbw.maxReadCalls - readCallsUsed } : {}),
                 queries: roundQueries,
                 shows: roundShows,
+                ...(roundTrees ? { trees: roundTrees } : {}),
                 ...(roundSource ? {
                   source: roundSource,
                   remainingSourceChars: options.lateSource?.remainingChars ?? 0,
