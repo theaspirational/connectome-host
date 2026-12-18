@@ -1842,7 +1842,7 @@ export const V1_GAP_REASONS: readonly V1GapReason[] = ['review-not-started', 're
 /** One bundle write a credited Review confirmed (V1TimelineCredited.writes). */
 export interface V1TimelineWrite {
   path: string;
-  mode: 'create' | 'update';
+  mode: 'create' | 'update' | 'delete';
   /** The bundle commit that write's own receipt named. */
   commit: string;
 }
@@ -1998,13 +1998,21 @@ export type ReviewWriteOpStatus = 'planned' | 'in-flight' | 'confirmed' | 'refus
  */
 export interface ReviewWriteJournalOp {
   conceptId: string;
-  mode: 'create' | 'update';
+  /** delete: an idle Review delete of a notes/ page (okfy_reorganize action "delete"). */
+  mode: 'create' | 'update' | 'delete';
   /** The `operation_id` of the OKFy request (a lowercase UUID), fixed before dispatch. */
   operationId: string;
   /** CAS base sent as `expect_sha256`: a 64-hex digest, or `absent` for a create. */
   baseSha256: string;
-  /** sha256 of the body sent (a digest, never the body). OKFy adds frontmatter, so this is not the stored version. */
+  /**
+   * sha256 of the body sent (a digest, never the body). OKFy adds frontmatter, so this is not the stored version.
+   * A delete: sha256 of its canonical request (reviewDeleteRequestSha256).
+   */
   requestSha256: string;
+  /** delete only: the page that replaces the deleted one; OKFy rewrites the links to it there. */
+  destination?: string;
+  /** delete only: every base sent, the page's own (= baseSha256) and each rewritten backlink's. */
+  bases?: Record<string, string>;
   /**
    * planned: recorded, never dispatched. in-flight: recorded durably, then
    * dispatched; no outcome recorded (a lost process leaves this). confirmed:
@@ -2012,7 +2020,7 @@ export interface ReviewWriteJournalOp {
    * uncertain: dispatched, outcome unknown.
    */
   status: ReviewWriteOpStatus;
-  /** confirmed only: the receipt's commit and stored version digest. */
+  /** confirmed only: the receipt's commit and stored version digest (`absent` for a delete). */
   commit?: string;
   versionSha256?: string;
 }
@@ -2156,7 +2164,7 @@ export interface ReviewWriteHoldView {
   activeGeneration: `gen.${number}`;
   pendingGeneration: `gen.${number}` | null;
   reviewedThroughSequence: Sequence;
-  ops: Array<{ conceptId: string; operationId: string; mode: 'create' | 'update'; status: ReviewWriteOpStatus }>;
+  ops: Array<{ conceptId: string; operationId: string; mode: 'create' | 'update' | 'delete'; status: ReviewWriteOpStatus }>;
 }
 
 export interface CoreFileUpdate {

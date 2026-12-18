@@ -17,7 +17,9 @@ import {
   ReviewDecisionError,
 } from '../extensions/bundle-memory/review-runner.js';
 import { parseDeclaredConceptTypes } from '../extensions/bundle-memory/bundle-store.js';
-import { OkfyWriteRefusedError, queryMemory, type CallTool } from '../extensions/bundle-memory/okfy.js';
+import {
+  OkfyWriteRefusedError, okfyDeleteInput, okfyTakesDelete, queryMemory, reviewDeleteRequestSha256, type CallTool,
+} from '../extensions/bundle-memory/okfy.js';
 import {
   consumePrivateRound,
   nativeReviewRoundDiagnosticLine,
@@ -576,5 +578,83 @@ describe('Review search: page size and verification on a hit', () => {
     const long = await queryMemory(reply({ ...base, bytes: 1.5, expires: 'x'.repeat(500) }), 'garden', { n: 1 });
     expect(long.results[0]!.bytes).toBeUndefined();
     expect(long.results[0]!.expires).toBe(`${"x".repeat(64)}…`);
+  });
+});
+
+describe('idle-delete-1: an idle plan may delete a notes/ page (okfy_reorganize action "delete")', () => {
+  const idle = (raw: string, tolerant = true) =>
+    parseReadBeforeWriteStep(raw, 6, { tolerant, deletes: true });
+  const plan = (...updates: Array<Record<string, unknown>>) => JSON.stringify({ action: 'plan', summary: 's', candidates: ['c'], updates });
+  const keep = { path: 'notes/kept', mode: 'update', baseSha256: SHA, content: 'Both pages, merged.' };
+  const gone = { path: 'notes/old', mode: 'delete', baseSha256: 'b'.repeat(64), replacedBy: 'notes/kept' };
+
+  test('a delete goes to the plan\'s own list, apart from its writes; without the option it is refused as before', () => {
+    expect(idle(plan(keep, gone))).toEqual({
+      action: 'plan', summary: 's', candidates: ['c'],
+      updates: [{ path: 'notes/kept', mode: 'update', baseSha256: SHA, content: 'Both pages, merged.' }],
+      deletes: [{ path: 'notes/old', baseSha256: 'b'.repeat(64), replacedBy: 'notes/kept' }],
+    });
+    // The strict parser takes the one extra key a delete has, and a delete alone is a plan.
+    expect(idle(plan(gone), false)).toMatchObject({ updates: [], deletes: [{ path: 'notes/old' }] });
+    expect(idle(plan({ ...gone, replacedBy: undefined }))).toMatchObject({ deletes: [{ path: 'notes/old', baseSha256: 'b'.repeat(64) }] });
+    expect(codeOf(() => native(plan(keep, gone)))).toBe('mode-unsupported');
+    expect(codeOf(() => legacy(plan(gone)))).toBe('field-invalid');
+    // A late pass never deletes, whatever it is offered.
+    expect(codeOf(() => parseReadBeforeWriteStep(plan(gone), 6, { tolerant: true, late: true, deletes: true }))).toBe('mode-unsupported');
+  });
+
+  test('what a delete may name: a notes/ page outside the timeline, at a read base, with no content, replaced by another such page', () => {
+    for (const path of ['core/rule', 'notes/timeline/2026-12/20261216t141502z--20261216t183000z-idle']) {
+      expect(codeOf(() => idle(plan({ ...gone, path })))).toBe('path-refused');
+    }
+    expect(codeOf(() => idle(plan({ ...gone, path: 'dna/10-fixture' })))).toBe('path-refused');
+    expect(codeOf(() => idle(plan({ ...gone, content: 'Still here.' })))).toBe('content-invalid');
+    expect(codeOf(() => idle(plan({ ...gone, content: '' })))).toBe('content-invalid');
+    for (const baseSha256 of [undefined, 'absent', 'B'.repeat(64)]) {
+      expect(codeOf(() => idle(plan({ ...gone, baseSha256 })))).toBe('base-invalid');
+    }
+    for (const replacedBy of ['notes/old', 'core/rule', 'notes/timeline/2026-12/x', 'notes/Kept.md']) {
+      expect(codeOf(() => idle(plan({ ...gone, replacedBy })))).toBe('path-refused');
+    }
+    expect(codeOf(() => idle(plan({ ...gone, replacedBy: 7 })))).toBe('field-invalid');
+  });
+
+  test('one step for each page: a page is not written and deleted, deleted twice or replaced by a page the plan deletes', () => {
+    expect(codeOf(() => idle(plan({ ...keep, path: 'notes/old' }, gone)))).toBe('conflicting-fields');
+    expect(codeOf(() => idle(plan(gone, gone)))).toBe('conflicting-fields');
+    expect(codeOf(() => idle(plan(gone, { ...gone, path: 'notes/kept', replacedBy: 'notes/other' })))).toBe('conflicting-fields');
+    // Only a delete names what replaces it.
+    expect(codeOf(() => idle(plan({ ...keep, replacedBy: 'notes/other' })))).toBe('conflicting-fields');
+    // Deletes count toward the plan's size like its writes.
+    expect(codeOf(() => parseReadBeforeWriteStep(plan(keep, gone), 1, { tolerant: true, deletes: true }))).toBe('too-many-updates');
+  });
+
+  test('the corrections name it', () => {
+    expect(nativeCorrectionText('plan-delete-linked', 2)).toContain('name the page that holds what it said in "replacedBy"');
+    expect(nativeCorrectionText('invalid-decision-mode-unsupported', 2)).toContain('(or "delete", where this pass may delete)');
+  });
+});
+
+describe('idle-delete-2: the OKFy side of an idle delete', () => {
+  test('okfyTakesDelete: an okfy_reorganize whose actions list delete, beside okfy_links', () => {
+    const reorganize = (actions: string) => ({ name: 'okfy_reorganize', description: `Move or delete a page. action=${actions}. Only split takes extract.` });
+    const links = { name: 'okfy_links', description: 'Links.' };
+    expect(okfyTakesDelete([reorganize('move|split|merge|delete'), links])).toBe(true);
+    expect(okfyTakesDelete([reorganize('move|split|merge'), links])).toBe(false);
+    expect(okfyTakesDelete([reorganize('move|split|merge|delete')])).toBe(false);
+    expect(okfyTakesDelete([links])).toBe(false);
+    expect(okfyTakesDelete(undefined)).toBe(false);
+    expect(okfyTakesDelete([{ name: 'okfy_reorganize', description: 7 }, links])).toBe(false);
+  });
+
+  test('the journal digest of a delete is its canonical request: order of bases does not matter, every part does', () => {
+    const a = reviewDeleteRequestSha256('notes/old', { 'notes/old': SHA, 'notes/b': 'b'.repeat(64) }, 'notes/kept');
+    expect(a).toMatch(/^[0-9a-f]{64}$/);
+    expect(reviewDeleteRequestSha256('notes/old', { 'notes/b': 'b'.repeat(64), 'notes/old': SHA }, 'notes/kept')).toBe(a);
+    expect(reviewDeleteRequestSha256('notes/old', { 'notes/old': SHA, 'notes/b': 'b'.repeat(64) })).not.toBe(a);
+    expect(reviewDeleteRequestSha256('notes/old', { 'notes/old': SHA }, 'notes/kept')).not.toBe(a);
+    expect(okfyDeleteInput('op', 'notes/old', { 'notes/old': SHA })).toEqual({
+      action: 'delete', source: 'notes/old', bases: { 'notes/old': SHA }, operation_id: 'op', actor: 'memory-review/1' });
+    expect(okfyDeleteInput('op', 'notes/old', { 'notes/old': SHA }, 'notes/kept')).toMatchObject({ destination: 'notes/kept' });
   });
 });

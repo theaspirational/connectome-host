@@ -584,8 +584,10 @@ export function readReviewWriteJournal(
     if (!isPlainObject(op)) return bad('malformed operation');
     const o = op as unknown as ReviewWriteJournalOp;
     const confirmed = o.status === 'confirmed';
+    const deletes = o.mode === 'delete';
     if (!exactKeys(op, ['conceptId', 'mode', 'operationId', 'baseSha256', 'requestSha256', 'status',
-      ...(confirmed ? ['commit', 'versionSha256'] : [])])) {
+      ...(confirmed ? ['commit', 'versionSha256'] : []),
+      ...(deletes ? ['bases', ...(o.destination !== undefined ? ['destination'] : [])] : [])])) {
       return bad('operation has missing or unknown fields');
     }
     if (typeof o.conceptId !== 'string' || !CONCEPT_ID_RE.test(o.conceptId) || conceptIds.has(o.conceptId)) {
@@ -594,13 +596,29 @@ export function readReviewWriteJournal(
     if (typeof o.operationId !== 'string' || !OPERATION_ID_RE.test(o.operationId) || operationIds.has(o.operationId)) {
       return bad('malformed or repeated operation ID');
     }
-    if (o.mode !== 'create' && o.mode !== 'update') return bad('malformed operation mode');
+    if (o.mode !== 'create' && o.mode !== 'update' && o.mode !== 'delete') return bad('malformed operation mode');
+    if (deletes) {
+      // An idle Review delete: a notes/ page, its own base among the bases sent, every other one a page whose
+      // links the delete rewrote to its destination (never a core/ page; with no destination, none), and its
+      // version, once confirmed, absent.
+      const bases = o.bases as unknown;
+      if (!o.conceptId.startsWith('notes/') || !isPlainObject(bases) ||
+          (bases as Record<string, unknown>)[o.conceptId] !== o.baseSha256 ||
+          Object.entries(bases as Record<string, unknown>).some(([id, base]) =>
+            !CONCEPT_ID_RE.test(id) || id.startsWith('core/') || typeof base !== 'string' || !SHA256_RE.test(base)) ||
+          (o.destination !== undefined && (typeof o.destination !== 'string' || !CONCEPT_ID_RE.test(o.destination) ||
+            !o.destination.startsWith('notes/') || o.destination === o.conceptId)) ||
+          (o.destination === undefined && Object.keys(bases as Record<string, unknown>).length !== 1) ||
+          (confirmed && o.versionSha256 !== 'absent')) {
+        return bad('malformed delete operation');
+      }
+    }
     if (typeof o.baseSha256 !== 'string' || (o.mode === 'create' ? o.baseSha256 !== 'absent' : !SHA256_RE.test(o.baseSha256))) {
       return bad('operation base does not fit its mode');
     }
     if (typeof o.requestSha256 !== 'string' || !SHA256_RE.test(o.requestSha256)) return bad('malformed request digest');
     if (confirmed && (typeof o.commit !== 'string' || !COMMIT_RE.test(o.commit) ||
-        typeof o.versionSha256 !== 'string' || !SHA256_RE.test(o.versionSha256))) {
+        typeof o.versionSha256 !== 'string' || !(SHA256_RE.test(o.versionSha256) || (deletes && o.versionSha256 === 'absent')))) {
       return bad('malformed confirmed receipt');
     }
     if (o.conceptId.startsWith('core/') && (corePaths.get(`${o.conceptId}.md`) ?? 'absent') !== o.baseSha256) {
@@ -3895,7 +3913,7 @@ export class BundleMemoryStrategy implements ContextStrategy {
   private v1TimelineCredit(
     prev: PersistedBundleStrategyState,
     outcome: { reviewedThroughSequence: Sequence; summary?: string; handoff?: string;
-      confirmedPaths?: Array<{ path: string; mode: 'create' | 'update'; commit: string }> },
+      confirmedPaths?: Array<{ path: string; mode: 'create' | 'update' | 'delete'; commit: string }> },
   ): Array<Omit<V1TimelineCredited, 'version' | 'ordinal'>> {
     if (!this.config.nativeReview.v1Timeline || this.v1TimelineOff) return [];
     const handled = (prev.v1Gaps ?? []).reduce((max, gap) => Math.max(max, gap.throughSequence), prev.reviewedThroughSequence);
@@ -4334,7 +4352,9 @@ export class BundleMemoryStrategy implements ContextStrategy {
       let lastCoreCommit: string | null = null;
       for (const op of journal.ops) {
         const relativePath = `${op.conceptId}.md`;
-        const committed = store.committedDirectWrite(head, op.operationId, op.conceptId);
+        // A delete's commit also rewrote the links of the other pages it named a base for.
+        const committed = store.committedDirectWrite(head, op.operationId, op.conceptId,
+          op.mode === 'delete' ? Object.keys(op.bases ?? {}).filter(id => id !== op.conceptId).sort() : []);
         const atHead = store.committedFileDigest(head, relativePath);
         const onDisk = store.conceptFileDigest(op.conceptId);
         const dispatched = op.status === 'in-flight' || op.status === 'uncertain' || op.status === 'confirmed';
