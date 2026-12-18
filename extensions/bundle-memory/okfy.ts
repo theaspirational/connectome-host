@@ -8,7 +8,7 @@ import {
 } from './write-origin.js';
 
 export type CallTool = (
-  tool: 'okfy_query' | 'okfy_show' | 'okfy_write' | 'okfy_links' | 'okfy_reorganize', input: Record<string, unknown>,
+  tool: 'okfy_query' | 'okfy_show' | 'okfy_write' | 'okfy_links' | 'okfy_reorganize' | 'okfy_overview', input: Record<string, unknown>,
 ) => Promise<string>;
 
 export const writableMemoryId = /^(?:core|notes)(?:\/[a-z0-9][a-z0-9_-]*)+$/;
@@ -299,6 +299,66 @@ async function showMemory(
   };
 }
 
+/** One core/ or notes/ concept as the live listing shows it (okfy_overview listing=true). */
+export interface ReviewListedConcept {
+  id: string;
+  title: string;
+  /** Size of the page file in bytes, when the listing reports it. */
+  bytes?: number;
+}
+
+/** The core/ and notes/ concepts on disk now, as far as the listing could read them. */
+export interface ReviewListing {
+  concepts: ReviewListedConcept[];
+  /** Set when the listing is not the whole set: a page it could not read, a malformed row, or more than it reads. */
+  incomplete?: string;
+}
+
+/** The most concepts one Review listing reads (in pages of LISTING_PAGE). */
+export const MAX_REVIEW_LISTING_CONCEPTS = 10_000;
+const LISTING_PAGE = 500;
+const MAX_LISTED_TITLE_CHARS = 120;
+
+/**
+ * The live listing of the bundle's core/ and notes/ concepts (okfy_overview listing=true, paged), for a Review
+ * tree. Every other concept (meta/, dna/, protocols/ ...) is dropped. Exported for offline tests with a synthetic
+ * `callTool`.
+ */
+export async function listMemory(callTool: CallTool): Promise<ReviewListing> {
+  const concepts: ReviewListedConcept[] = [];
+  let incomplete: string | undefined;
+  let offset = 0;
+  for (;;) {
+    const value = await call(callTool, 'okfy_overview', { listing: true, max_items: LISTING_PAGE, offset });
+    if (!Array.isArray(value.concepts)) throw new Error('Review okfy_overview listing returned malformed concepts');
+    if (Array.isArray(value.unreadable) && value.unreadable.length > 0) incomplete ??= 'the store could not read every concept';
+    for (const row of value.concepts as Array<Record<string, unknown>>) {
+      if (!row || typeof row !== 'object' || typeof row.id !== 'string') {
+        incomplete ??= 'malformed listing row';
+        continue;
+      }
+      if (!writableMemoryId.test(row.id)) continue;
+      concepts.push({
+        id: row.id,
+        title: clampString(row.title, MAX_LISTED_TITLE_CHARS),
+        ...(typeof row.bytes === 'number' && Number.isSafeInteger(row.bytes) && row.bytes >= 0 ? { bytes: row.bytes } : {}),
+      });
+    }
+    const next = value.next_offset;
+    if (next === undefined || next === null) break;
+    if (typeof next !== 'number' || !Number.isSafeInteger(next) || next <= offset) {
+      incomplete ??= 'malformed listing page';
+      break;
+    }
+    if (next >= MAX_REVIEW_LISTING_CONCEPTS) {
+      incomplete ??= `the bundle holds more than ${MAX_REVIEW_LISTING_CONCEPTS} concepts`;
+      break;
+    }
+    offset = next;
+  }
+  return { concepts, ...(incomplete ? { incomplete } : {}) };
+}
+
 /** The operation ID form the pinned OKFy accepts (`evolution.Operation`). */
 export const OPERATION_ID_RE = /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/;
 
@@ -536,10 +596,105 @@ export function okfyTakesDelete(tools: unknown): boolean {
   return actions.includes('delete') && named('okfy_links') !== undefined;
 }
 
+/** An idle Review move the store will not make, said before anything was sent (a page it may not change links to it). */
+export class OkfyMoveRefusedError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'OkfyMoveRefusedError';
+  }
+}
+
+/**
+ * The `bases` of an idle Review move of `id` to the new page `destination` (okfy_reorganize action "move"): the
+ * page's own base, `destination` as `absent` (a move creates it), and the current sha256 of each other page that
+ * links to `id` (OKFy rewrites those links to `destination` and takes exactly the pages it changes as bases). A
+ * page that links to `id` and is not a notes/ page refuses the move here, before anything is sent: an idle Review
+ * changes notes/ only. Read just before the request, as for a delete; OKFy checks every base again.
+ */
+export async function moveBases(callTool: CallTool, id: string, base: string, destination: string,
+                         writtenFirst: ReadonlySet<string> = new Set()): Promise<Record<string, string>> {
+  const linking = (await backlinksOf(callTool, id)).filter(b => b !== id && !writtenFirst.has(b));
+  const bases: Record<string, string> = { [id]: base, [destination]: 'absent' };
+  for (const b of [...linking].sort()) {
+    if (b === destination) throw new OkfyMoveRefusedError(`${destination} already links to ${id} and so is not a new page`);
+    if (!writableMemoryId.test(b) || !b.startsWith('notes/')) {
+      throw new OkfyMoveRefusedError(`${b} links to ${id} and is not a notes/ page the Review may change`);
+    }
+    const shown = await showMemory(callTool, b, { maxChars: 500 });
+    if (!shown.exists || typeof shown.sha256 !== 'string') throw new Error(`Review could not read ${b}, which links to ${id}`);
+    bases[b] = shown.sha256;
+  }
+  return bases;
+}
+
+/** The journal's `requestSha256` of an idle Review move: sha256 of its canonical request (keys sorted). A digest only. */
+export function reviewMoveRequestSha256(source: string, bases: Record<string, string>, destination: string): string {
+  const sorted = Object.fromEntries(Object.entries(bases).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)));
+  return digest(JSON.stringify({ action: 'move', bases: sorted, destination, source }));
+}
+
+/** The `okfy_reorganize` request of one idle Review move, from its recorded parts alone. */
+export function okfyMoveInput(operation: string, id: string, bases: Record<string, string>, destination: string): Record<string, unknown> {
+  return { action: 'move', source: id, destination, bases, operation_id: operation, actor: 'memory-review/1' };
+}
+
+export async function moveMemory(callTool: CallTool, id: string, bases: Record<string, string>, operationId: string,
+                          destination: string): Promise<{ commit: string; sha256: string }> {
+  if (!writableMemoryId.test(id) || !id.startsWith('notes/') || !writableMemoryId.test(destination) ||
+      !destination.startsWith('notes/') || destination === id) {
+    throw new Error('Review may move only a notes/ page to another notes/ page');
+  }
+  if (!OPERATION_ID_RE.test(operationId)) throw new Error('Review move operation ID must be a lowercase hyphenated UUID');
+  try {
+    const value = JSON.parse(await callTool('okfy_reorganize', okfyMoveInput(operationId, id, bases, destination)));
+    if (value && typeof value === 'object' && !Array.isArray(value) &&
+        typeof value.error === 'string' && value.error.length > 0 &&
+        value.error !== 'E_MEMORY_UNCERTAIN' && value.persisted !== true &&
+        (value.effect === undefined || value.effect === 'refused')) {
+      throw new OkfyWriteRefusedError(
+        operationId,
+        typeof value.message === 'string' && value.message ? value.message : value.error,
+        value.effect === 'refused' ? { code: value.error, message: value.message } : undefined,
+      );
+    }
+    if (!value || typeof value !== 'object' || Array.isArray(value) || value.error) {
+      throw new Error(typeof value?.message === 'string' && value.message ? value.message : 'missing OKFy result');
+    }
+    const version = value.versions?.[destination];
+    if (value.channel !== 'direct' || value.effect !== 'committed' || value.persisted !== true ||
+        value.operation_id !== operationId || value.bases?.[id] !== bases[id] ||
+        (value.versions && Object.hasOwn(value.versions, id) && value.versions[id] !== 'absent') ||
+        typeof version !== 'string' || !/^[0-9a-f]{64}$/.test(version) ||
+        typeof value.commit !== 'string' || !/^[0-9a-f]{40,64}$/.test(value.commit)) {
+      throw new Error('no confirmed OKFy direct move receipt');
+    }
+    return { commit: value.commit, sha256: version };
+  } catch (err) {
+    if (err instanceof OkfyWriteRefusedError) throw err;
+    throw new OkfyWriteAmbiguousError(operationId, err);
+  }
+}
+
+/**
+ * True when a `tools/list` inventory shows an `okfy_reorganize` that moves (its description lists the action
+ * `move`) and an `okfy_links`: an idle Review may then plan a move. Anything else is false.
+ */
+export function okfyTakesMove(tools: unknown): boolean {
+  if (!Array.isArray(tools)) return false;
+  const named = (name: string) => tools.find(t => t !== null && typeof t === 'object' && (t as { name?: unknown }).name === name) as
+    { description?: unknown } | undefined;
+  const reorganize = named('okfy_reorganize');
+  const description = typeof reorganize?.description === 'string' ? reorganize.description : '';
+  const actions = /action=([a-z|]+)/.exec(description)?.[1]?.split('|') ?? [];
+  return actions.includes('move') && named('okfy_links') !== undefined;
+}
+
 export interface ReviewMemory {
   readNote(note: SharedNote): Promise<string>;
   query?(text: string, options?: { n?: number; maxTokens?: number }): Promise<ReviewQueryResult>;
   show?(conceptId: string, options?: { maxChars?: number }): Promise<ReviewShowResult>;
+  /** The core/ and notes/ concepts on disk now (listMemory), for a lookup's "tree". Absent: no tree is served. */
+  list?(): Promise<ReviewListing>;
   /**
    * `operationId`: the caller's durably recorded OKFy operation ID for this
    * request (a lowercase UUID). Absent: the client generates one.
@@ -565,6 +720,15 @@ export interface ReviewMemory {
   deleteBases?(id: string, base: string, replacedBy?: string, writtenFirst?: ReadonlySet<string>): Promise<Record<string, string>>;
   /** Delete a notes/ page (okfy_reorganize action "delete") with the recorded operation ID and bases. */
   remove?(id: string, bases: Record<string, string>, operationId: string, replacedBy?: string): Promise<{ commit: string }>;
+  /** Whether this client's OKFy can move a page (okfyTakesMove). Absent or false: no idle Review move. */
+  takesMove?(): Promise<boolean>;
+  /**
+   * The `bases` of a move (moveBases); throws OkfyMoveRefusedError when the store would refuse it.
+   * `writtenFirst`: pages the plan writes before the move, left out of this read.
+   */
+  moveBases?(id: string, base: string, destination: string, writtenFirst?: ReadonlySet<string>): Promise<Record<string, string>>;
+  /** Move a notes/ page to a new notes/ ID (okfy_reorganize action "move"); `sha256` is the new page's version. */
+  move?(id: string, bases: Record<string, string>, operationId: string, destination: string): Promise<{ commit: string; sha256: string }>;
   /**
    * Close the client. Must resolve only once its OKFy process is confirmed
    * exited, and reject otherwise: reconciliation takes a resolved close as
@@ -596,6 +760,7 @@ export async function openReviewMemory(config: McplServerConfig): Promise<Review
     readNote: note => readSharedNote(callTool, note),
     query: (text, options) => queryMemory(callTool, text, options),
     show: (conceptId, options) => showMemory(callTool, conceptId, options),
+    list: () => listMemory(callTool),
     write: (id, content, base, evidence, operationId, scope, origin, structured) =>
       writeMemory(callTool, id, content, base, evidence, operationId, scope, origin, structured),
     // One `tools/list` per client, at the first plan that has an origin. A list that fails is not an answer
@@ -606,6 +771,10 @@ export async function openReviewMemory(config: McplServerConfig): Promise<Review
       .then(list => okfyTakesDelete(list)),
     deleteBases: (id, base, replacedBy, writtenFirst) => deleteBases(callTool, id, base, replacedBy, writtenFirst),
     remove: (id, bases, operationId, replacedBy) => deleteMemory(callTool, id, bases, operationId, replacedBy),
+    takesMove: () => (tools ??= connection.sendToolsList().then(list => list.tools, () => undefined))
+      .then(list => okfyTakesMove(list)),
+    moveBases: (id, base, destination, writtenFirst) => moveBases(callTool, id, base, destination, writtenFirst),
+    move: (id, bases, operationId, destination) => moveMemory(callTool, id, bases, operationId, destination),
     close: () => connection.close(),
   };
 }

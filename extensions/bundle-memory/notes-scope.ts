@@ -24,22 +24,64 @@ function noteFile(root: string, id: string) {
   return { path, size: stat.size };
 }
 
-function noteIds(root: string): string[] {
-  const ids: string[] = [];
+/** Every plain notes/ page with its size in bytes, sorted by ID. */
+function notePages(root: string): Array<{ id: string; size: number }> {
+  const pages: Array<{ id: string; size: number }> = [];
   let visited = 0;
   function visit(id: string) {
     for (const entry of readdirSync(join(root, id), { withFileTypes: true })) {
       if (++visited > MAX_FILES) refuse('notes search/list exceeds pilot scan limit');
       const path = id + '/' + entry.name;
       if (entry.isDirectory() && noteId.test(path)) visit(path);
-      else if (entry.isFile() && path.endsWith('.md') && noteId.test(path.slice(0, -3)) &&
-          lstatSync(join(root, path)).nlink === 1) ids.push(path.slice(0, -3));
+      else if (entry.isFile() && path.endsWith('.md') && noteId.test(path.slice(0, -3))) {
+        const stat = lstatSync(join(root, path));
+        if (stat.nlink === 1) pages.push({ id: path.slice(0, -3), size: stat.size });
+      }
     }
   }
   const dir = lstatSync(join(root, 'notes'), { throwIfNoEntry: false });
   if (dir && !dir.isDirectory()) refuse('not a real notes directory');
   if (dir) visit('notes');
-  return ids.sort();
+  return pages.sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
+}
+
+function noteIds(root: string): string[] {
+  return notePages(root).map(page => page.id);
+}
+
+/** A notes/ branch the tree may start at: `notes` itself or a deeper prefix, with the notes/ ID segment rules. */
+export const notePrefix = /^notes(?:\/[a-z0-9][a-z0-9_-]*)*$/;
+/** The most entries one tree page returns. */
+export const MAX_TREE_ENTRIES = 500;
+
+/** A tree entry. `bytes`: the page's size, where the source of the pages knows it. */
+export type NoteTreeEntry = { path: string; kind: 'folder'; pages: number } | { path: string; kind: 'page'; bytes?: number };
+
+/**
+ * The tree of the pages under `prefix`, `depth` levels down: each folder with the number of pages beneath it (at
+ * any depth: what lies deeper than `depth` is folded into its folder's count) and each page with its size in
+ * bytes. Sorted by path, a folder before a page of the same path. Pure: the caller gives the pages.
+ */
+export function noteTree(pages: ReadonlyArray<{ id: string; size?: number }>, prefix: string, depth: number):
+    { entries: NoteTreeEntry[]; pages: number } {
+  const folders = new Map<string, number>();
+  const leaves: NoteTreeEntry[] = [];
+  let count = 0;
+  for (const page of pages) {
+    if (!page.id.startsWith(prefix + '/')) continue;
+    count++;
+    const rel = page.id.slice(prefix.length + 1).split('/');
+    for (let level = 1; level < rel.length && level <= depth; level++) {
+      const path = prefix + '/' + rel.slice(0, level).join('/');
+      folders.set(path, (folders.get(path) ?? 0) + 1);
+    }
+    if (rel.length <= depth) {
+      leaves.push({ path: page.id, kind: 'page', ...(page.size !== undefined ? { bytes: page.size } : {}) });
+    }
+  }
+  const entries: NoteTreeEntry[] = [...[...folders].map(([path, n]): NoteTreeEntry => ({ path, kind: 'folder', pages: n })), ...leaves];
+  entries.sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : a.kind === b.kind ? 0 : a.kind === 'folder' ? -1 : 1));
+  return { entries, pages: count };
 }
 
 function boundedInt(value: unknown, defaultValue: number, min: number, max: number) {
@@ -66,8 +108,23 @@ export function scopedRead(root: string, name: unknown, input: Record<string, un
     return undefined;
   }
   if (name === 'okfy_overview') {
-    only(input, ['listing', 'max_items', 'offset']);
+    only(input, ['listing', 'max_items', 'offset', 'prefix', 'depth']);
     if (input.listing !== undefined && input.listing !== true) refuse('only notes listing is supported');
+    if (input.prefix !== undefined || input.depth !== undefined) {
+      // The tree of one notes/ branch: folders with their page counts, pages with their sizes.
+      const prefix = input.prefix ?? 'notes';
+      if (typeof prefix !== 'string' || !notePrefix.test(prefix)) refuse('expected a canonical notes/ concept-ID prefix');
+      const depth = boundedInt(input.depth, 2, 1, 8);
+      const limit = boundedInt(input.max_items, 200, 1, MAX_TREE_ENTRIES);
+      const offset = boundedInt(input.offset, 0, 0, 2 * MAX_FILES);
+      const tree = noteTree(notePages(root), prefix, depth);
+      const more = offset + limit < tree.entries.length;
+      return {
+        scope: 'notes', prefix, depth, pages: tree.pages, entries: tree.entries.slice(offset, offset + limit),
+        total: tree.entries.length, ...(more ? { truncated: true, next_offset: offset + limit } : {}),
+        notice: 'A folder counts every page beneath it, deeper levels included; a page shows its size in bytes.',
+      };
+    }
     const limit = boundedInt(input.max_items, 50, 1, 200);
     const offset = boundedInt(input.offset, 0, 0, MAX_FILES);
     const ids = noteIds(root);

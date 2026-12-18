@@ -586,9 +586,11 @@ export function readReviewWriteJournal(
     const o = op as unknown as ReviewWriteJournalOp;
     const confirmed = o.status === 'confirmed';
     const deletes = o.mode === 'delete';
+    const moves = o.mode === 'move';
     if (!exactKeys(op, ['conceptId', 'mode', 'operationId', 'baseSha256', 'requestSha256', 'status',
       ...(confirmed ? ['commit', 'versionSha256'] : []),
-      ...(deletes ? ['bases', ...(o.destination !== undefined ? ['destination'] : [])] : [])])) {
+      ...(deletes ? ['bases', ...(o.destination !== undefined ? ['destination'] : [])] : []),
+      ...(moves ? ['bases', 'destination'] : [])])) {
       return bad('operation has missing or unknown fields');
     }
     if (typeof o.conceptId !== 'string' || !CONCEPT_ID_RE.test(o.conceptId) || conceptIds.has(o.conceptId)) {
@@ -597,7 +599,23 @@ export function readReviewWriteJournal(
     if (typeof o.operationId !== 'string' || !OPERATION_ID_RE.test(o.operationId) || operationIds.has(o.operationId)) {
       return bad('malformed or repeated operation ID');
     }
-    if (o.mode !== 'create' && o.mode !== 'update' && o.mode !== 'delete') return bad('malformed operation mode');
+    if (o.mode !== 'create' && o.mode !== 'update' && o.mode !== 'delete' && o.mode !== 'move') return bad('malformed operation mode');
+    if (moves) {
+      // An idle Review move: a notes/ page to a new notes/ ID outside notes/timeline/, its own base and the new ID's
+      // `absent` among the bases sent, every other one a notes/ page whose links the move rewrote, and the old ID's
+      // version, once confirmed, absent.
+      const bases = o.bases as unknown;
+      const notTimeline = (id: unknown) => typeof id === 'string' && id.startsWith('notes/') && !id.startsWith('notes/timeline/');
+      if (!notTimeline(o.conceptId) || typeof o.destination !== 'string' || !CONCEPT_ID_RE.test(o.destination) ||
+          !notTimeline(o.destination) || o.destination === o.conceptId || !isPlainObject(bases) ||
+          (bases as Record<string, unknown>)[o.conceptId] !== o.baseSha256 ||
+          (bases as Record<string, unknown>)[o.destination] !== 'absent' ||
+          Object.entries(bases as Record<string, unknown>).some(([id, base]) => id !== o.destination &&
+            (!CONCEPT_ID_RE.test(id) || !id.startsWith('notes/') || typeof base !== 'string' || !SHA256_RE.test(base))) ||
+          (confirmed && o.versionSha256 !== 'absent')) {
+        return bad('malformed move operation');
+      }
+    }
     if (deletes) {
       // An idle Review delete: a notes/ page, its own base among the bases sent, every other one a page whose
       // links the delete rewrote to its destination (never a core/ page; with no destination, none), and its
@@ -619,7 +637,7 @@ export function readReviewWriteJournal(
     }
     if (typeof o.requestSha256 !== 'string' || !SHA256_RE.test(o.requestSha256)) return bad('malformed request digest');
     if (confirmed && (typeof o.commit !== 'string' || !COMMIT_RE.test(o.commit) ||
-        typeof o.versionSha256 !== 'string' || !(SHA256_RE.test(o.versionSha256) || (deletes && o.versionSha256 === 'absent')))) {
+        typeof o.versionSha256 !== 'string' || !(SHA256_RE.test(o.versionSha256) || ((deletes || moves) && o.versionSha256 === 'absent')))) {
       return bad('malformed confirmed receipt');
     }
     if (o.conceptId.startsWith('core/') && (corePaths.get(`${o.conceptId}.md`) ?? 'absent') !== o.baseSha256) {
@@ -3936,7 +3954,7 @@ export class BundleMemoryStrategy implements ContextStrategy {
   private v1TimelineCredit(
     prev: PersistedBundleStrategyState,
     outcome: { reviewedThroughSequence: Sequence; summary?: string; handoff?: string;
-      confirmedPaths?: Array<{ path: string; mode: 'create' | 'update' | 'delete'; commit: string }> },
+      confirmedPaths?: Array<{ path: string; mode: 'create' | 'update' | 'delete' | 'move'; from?: string; commit: string }> },
   ): Array<Omit<V1TimelineCredited, 'version' | 'ordinal'>> {
     if (!this.config.nativeReview.v1Timeline || this.v1TimelineOff) return [];
     const handled = (prev.v1Gaps ?? []).reduce((max, gap) => Math.max(max, gap.throughSequence), prev.reviewedThroughSequence);
@@ -3953,7 +3971,8 @@ export class BundleMemoryStrategy implements ContextStrategy {
       summary: outcome.summary ?? '',
       // As the window's own handoff: only one that was asked for (v1Handoff).
       handoff: this.config.nativeReview.v1Handoff && outcome.handoff !== undefined ? outcome.handoff : null,
-      writes: (outcome.confirmedPaths ?? []).map((write) => ({ path: write.path, mode: write.mode, commit: write.commit })),
+      writes: (outcome.confirmedPaths ?? []).map((write) => ({ path: write.path, mode: write.mode,
+        ...(write.from !== undefined ? { from: write.from } : {}), commit: write.commit })),
     }];
   }
 
@@ -4377,7 +4396,7 @@ export class BundleMemoryStrategy implements ContextStrategy {
         const relativePath = `${op.conceptId}.md`;
         // A delete's commit also rewrote the links of the other pages it named a base for.
         const committed = store.committedDirectWrite(head, op.operationId, op.conceptId,
-          op.mode === 'delete' ? Object.keys(op.bases ?? {}).filter(id => id !== op.conceptId).sort() : []);
+          op.mode === 'delete' || op.mode === 'move' ? Object.keys(op.bases ?? {}).filter(id => id !== op.conceptId).sort() : []);
         const atHead = store.committedFileDigest(head, relativePath);
         const onDisk = store.conceptFileDigest(op.conceptId);
         const dispatched = op.status === 'in-flight' || op.status === 'uncertain' || op.status === 'confirmed';
@@ -5561,7 +5580,8 @@ export class BundleMemoryStrategy implements ContextStrategy {
         recordedAt: new Date(this.now()).toISOString(),
         summary: lateEntrySummary(gap.ordinal, outcome.summary ?? '', unreadSaid ? 'unread' : outcome.incomplete === true),
         handoff: outcome.handoff ?? null,
-        writes: (outcome.confirmedPaths ?? []).map((write) => ({ path: write.path, mode: write.mode, commit: write.commit })),
+        writes: (outcome.confirmedPaths ?? []).map((write) => ({ path: write.path, mode: write.mode,
+        ...(write.from !== undefined ? { from: write.from } : {}), commit: write.commit })),
         late,
       }]);
       try {

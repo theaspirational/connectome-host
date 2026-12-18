@@ -79,6 +79,7 @@ const DETAILS = [
   'missing', 'link', 'layout', 'empty', 'hash-mismatch', 'unreadable',
   // PlanScopeRefusalDetail, CreateHitInspectionDetail, create checks
   'update-count', 'path-outside-scope', 'duplicate-path', 'duplicate-body', 'core-embeds-dna', 'create-target-exists', 'note-too-large',
+  'continuation-page', 'note-unlinked',
   'search-incomplete', 'truncated', 'unavailable', 'unopened', 'create-base-not-absent',
   // lookup-limit / lookup-failed
   'max-rounds', 'max-read-calls', 'query-failed', 'show-failed',
