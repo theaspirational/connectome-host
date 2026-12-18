@@ -66,6 +66,7 @@ import { OKFY_WRITE_REFUSAL_DETAILS } from '../../src/web/review-detail-vocabula
 import {
   DEFAULT_REVIEW_PROMPTS, REVIEW_PROMPT_SPECS, REVIEW_WRITE_REFUSAL_CODES, ReviewPrompts,
 } from './review-prompts.js';
+import { buildTimelineFile, timelineFileKind } from './timeline-file.js';
 import { lateCoreCheckPrompt, lateCoreVerdicts, type LateCoreHistory } from './late-core.js';
 import type { LateSourceReader, LateSourceRefusal } from './late-transcript.js';
 import {
@@ -139,6 +140,14 @@ export interface RunMemoryReviewOptions {
    * this pass proposes). Without a first row no bounds are recorded. Absent: nothing is recorded or sent.
    */
   writeOrigin?: { trigger: ReviewWriteTrigger; gap?: number; fromSequence?: Sequence; throughSequence?: Sequence };
+  /**
+   * nativeReview.v1TimelineFiles: a Read-Before-Write pass that ends well, a no_change included, also writes
+   * one new timeline page for its stretch (timeline-file.ts), as the last write of its own plan. Its kind is
+   * `writeOrigin.trigger`'s, its period the stored times of the rows from `writeOrigin.fromSequence` (or
+   * the first reviewed row) through the reviewed frontier. A page whose times cannot be read is not built,
+   * and the pass goes on as without it.
+   */
+  timelineFile?: true;
   /**
    * nativeReview.v1GapReview: a late pass over one old stretch. The request is the Host's own (the memory
    * pack and `late.transcript`: no resident request, no tool definitions), `messages` are the stretch's
@@ -3048,12 +3057,44 @@ async function runReadBeforeWriteReview(params: {
   // Validate one plan against this pass's own reads and apply it. Every
   // update is checked before the first write; a refusal of the first write
   // with nothing landed is reported through `zeroEffectRefusal`.
+  // nativeReview.v1TimelineFiles: the Host's own page for this pass's stretch, or null (not asked, or the
+  // stretch's times are not readable). Created at a path no Review names: a create with no base.
+  const timelinePage = (decision: { summary: string; handoff?: string }): ConfirmedReviewWrite | null => {
+    if (!options.timelineFile) return null;
+    const through = options.writeOrigin?.throughSequence ?? maxSafeSequence;
+    const from = options.writeOrigin?.fromSequence ?? reviewableMessages[0]?.sequence;
+    if (from === undefined || from > through) return null;
+    const rows = options.messages.filter((m) => m.sequence >= from && m.sequence <= through);
+    const timeOf = (m: StoredMessage | undefined): Date | null => {
+      const at: unknown = m?.timestamp;
+      const date = at instanceof Date ? at : typeof at === 'string' || typeof at === 'number' ? new Date(at) : null;
+      return date && Number.isFinite(date.getTime()) ? date : null;
+    };
+    const start = timeOf(rows[0]);
+    const end = timeOf(rows.at(-1));
+    if (!start || !end) {
+      console.warn('[bundle-memory] v1 timeline page not written: the stretch has no readable stored time');
+      return null;
+    }
+    const page = buildTimelineFile({
+      kind: timelineFileKind(options.writeOrigin?.trigger ?? 'unknown'),
+      periodStart: start,
+      periodEnd: end,
+      summary: decision.summary,
+      ...(decision.handoff !== undefined ? { handoff: decision.handoff } : {}),
+    });
+    return page ? { path: page.path, mode: 'create', content: page.content, base: 'absent' } : null;
+  };
+
   const executePlan = async (
     updates: readonly ReadBeforeWriteUpdate[],
     zeroEffectRefusal: { value?: ZeroEffectWriteRefusal },
+    page: ConfirmedReviewWrite | null = null,
   ): Promise<MemoryReviewOutcome | MemoryReviewFailure> => {
+    // A plan with no update of its own carries only the Host's timeline page: no search is needed for it.
+    const pageOnly = updates.length === 0;
     // Host Read-Before-Write enforcement: never allow a blind write without search/read.
-    if (queries.length === 0) {
+    if (queries.length === 0 && !pageOnly) {
       return {
         ok: false,
         ...(native ? { nativeFailureCode: 'plan-search-required' as const } : {}),
@@ -3070,6 +3111,7 @@ async function runReadBeforeWriteReview(params: {
       if ('ok' in resolved) return resolved.lateFailureCode === undefined ? { ...resolved, ...lateCode('plan-target-refused') } : resolved;
       writes.push({ path: update.path, mode: update.mode, content: update.content, base: resolved.base });
     }
+    if (page) writes.push(page);
 
     const finalDna = coordinator.refreshAndVerifyDna();
     if (!finalDna.ok) {
@@ -3745,6 +3787,22 @@ async function runReadBeforeWriteReview(params: {
       }
       nativeOmittedOwnThinkingCount = exposure.ownSignedThinkingOmittedCount ?? 0;
       if (step.action === 'no_change') {
+        // nativeReview.v1TimelineFiles: a no_change still writes its stretch's page, as a plan of that one
+        // write; nothing is credited unless it is confirmed.
+        const page = timelinePage(step);
+        if (page) {
+          const written = await executePlan([], {}, page);
+          if (!written.ok) return written;
+          return {
+            ...written,
+            summary: step.summary,
+            ...(step.handoff !== undefined ? { handoff: step.handoff } : {}),
+            ...(step.needWake ? { needWake: true as const } : {}),
+            ...witnessed,
+            ...(nativeOmittedOwnThinkingCount > 0 ? { ownSignedThinkingOmittedCount: nativeOmittedOwnThinkingCount } : {}),
+            ...truncatedReadEvidence(shownById),
+          };
+        }
         return {
           ok: true,
           reviewedThroughSequence: maxSafeSequence,
@@ -3841,6 +3899,19 @@ async function runReadBeforeWriteReview(params: {
           ...lateCode('candidate-search-required'),
           reason:
             'Read-before-write required: candidate durable facts were identified without searching existing notes via okfy_query',
+        };
+      }
+      const page = timelinePage(step);
+      if (page) {
+        // nativeReview.v1TimelineFiles: the page is this pass's one write (its gate runs before it).
+        const written = await executePlan([], {}, page);
+        if (!written.ok) return written;
+        return {
+          ...written,
+          summary: step.summary,
+          ...(step.handoff !== undefined ? { handoff: step.handoff } : {}),
+          ...(late && step.incomplete ? { incomplete: true as const } : {}),
+          ...truncatedReadEvidence(shownById),
         };
       }
       if (options.revalidateBeforeWrite) {
@@ -3961,6 +4032,11 @@ async function runReadBeforeWriteReview(params: {
         const summary = questions.length ? 'Core changes awaiting clarification.' : 'Superseded core changes skipped.';
         const handoff = (step.incomplete && step.handoff ? step.handoff : questions.join(' ') || summary).slice(0, MAX_RBW_HANDOFF_CHARS);
         const decision = { summary, handoff, ...(questions.length ? { incomplete: true as const } : {}) };
+        const page = kept.length ? null : timelinePage(decision);
+        if (page) {
+          const written = await executePlan([], {}, page);
+          return written.ok ? { ...written, ...decision } : written;
+        }
         if (!kept.length) return {
           ok: true, reviewedThroughSequence: maxSafeSequence, pendingGeneration: coordinator.getPendingGeneration(),
           reviewedCount: reviewableMessages.length, gitCommit: null,
@@ -3971,7 +4047,7 @@ async function runReadBeforeWriteReview(params: {
     }
     // The scope check above bounded the plan and refused same-plan duplicates.
     const refusal: { value?: ZeroEffectWriteRefusal } = {};
-    const applied = await executePlan(step.updates, refusal);
+    const applied = await executePlan(step.updates, refusal, timelinePage(step));
     if (native && !applied.ok && refusal.value) {
       // An explicit OKFy refusal before any effect, of a kind the resident
       // can mend in its own text, gets the pass's one correction: the

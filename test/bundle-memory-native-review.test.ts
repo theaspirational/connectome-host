@@ -77,7 +77,7 @@ import { okfyWriteInput, okfyWriteTakesOrigin } from '../extensions/bundle-memor
 import { reviewWriteOrigin } from '../extensions/bundle-memory/review-runner.js';
 import { LATE_PRIVACY_LINE, readBeforeWriteProtocolLines } from '../extensions/bundle-memory/review-runner.js';
 import { buildAtomicUnits, checkCutAt } from '../extensions/bundle-memory/cut-planner.js';
-import type { V1TimelineEntry } from '../extensions/bundle-memory/types.js';
+import type { V1TimelineCredited, V1TimelineEntry } from '../extensions/bundle-memory/types.js';
 import {
   V1_TIMELINE_PAGE_MAX_CHARS, V1_TIMELINE_PAGE_MAX_ENTRIES, V1_TIMELINE_TOOL, readV1Timeline, type V1TimelineReadSource,
 } from '../extensions/bundle-memory/timeline-read.js';
@@ -9077,6 +9077,67 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
       expect(resolve({ ...base, v1Timeline: false }).v1Timeline).toBeUndefined();
       for (const bad of ['yes', 1, 0, null]) expect(() => resolve({ ...base, v1Timeline: bad })).toThrow('v1Timeline must be a boolean');
       expect(() => resolve({ v1Window: true, v1Timeline: true })).toThrow('v1Timeline requires v1AutoStart');
+    });
+
+    test('configuration: v1TimelineFiles is a boolean, only with v1Timeline, and off unless set', () => {
+      const resolve = (nativeReview: Record<string, unknown>) => resolveBundleMemoryConfig({
+        bundlePath: '/tmp/unused', dnaSha256: 'a'.repeat(64), readBeforeWrite: { enabled: true },
+        nativeReview: { enabled: true, v1Window: true, v1AutoStart: true, ...nativeReview },
+      }).nativeReview;
+      expect(resolve({ v1Timeline: true, v1TimelineFiles: true })).toMatchObject({ v1TimelineFiles: true });
+      expect(resolve({ v1Timeline: true }).v1TimelineFiles).toBeUndefined();
+      expect(resolve({ v1Timeline: true, v1TimelineFiles: false }).v1TimelineFiles).toBeUndefined();
+      expect(() => resolve({ v1Timeline: true, v1TimelineFiles: 'yes' })).toThrow('v1TimelineFiles must be a boolean');
+      expect(() => resolve({ v1TimelineFiles: true })).toThrow('v1TimelineFiles requires v1Timeline');
+    });
+
+    test('v1TimelineFiles: a no_change writes its stretch\'s page and is credited on its receipt; a plan writes the page after its own writes; without it nothing is written', async () => {
+      const { h, clock } = await timelineHarness({ v1Timeline: true, v1TimelineFiles: true });
+      const outcomes = outcomesOf(h);
+      const contents = new Map<string, string>();
+      const write = h.review.memory.write.bind(h.review.memory);
+      h.review.memory.write = (id, content, ...rest) => { contents.set(id, content); return write(id, content, ...rest); };
+      const stamp = (at: unknown) => iso(at).replace(/\.\d{3}Z$/, 'Z').replace(/[-:]/g, '').toLowerCase();
+
+      await realWake(h, 'ONE: ' + prose(31_000));
+      const one = h.cm.getAllMessages();
+      await pass(h, clock, json({ action: 'no_change', summary: 'Settled the CRM setup. Nothing durable.', candidates: [], handoff: NOTE }));
+      expect(outcomes).toEqual(['credited']);
+      const page = `notes/timeline/${iso(one[0]!.timestamp).slice(0, 7)}/${stamp(one[0]!.timestamp)}--${stamp(one.at(-1)!.timestamp)}-idle`;
+      expect(h.review.calls.filter((c) => c.op === 'write')).toEqual([{ op: 'write', arg: page }]);
+      const text = contents.get(page)!;
+      expect(text.startsWith('---\ntype: timeline\ntitle: "Idle Review: Settled the CRM setup"\n')).toBe(true);
+      expect(text).toContain('description: "Settled the CRM setup. Nothing durable."\n');
+      expect(text).toContain(`period_start: ${iso(one[0]!.timestamp).replace(/\.\d{3}Z$/, 'Z')}\n`);
+      expect(text).toContain('review-idle]\n');
+      expect(text).toContain('folded: false\n---\n\n' + NOTE + '\n');
+      expect(h.strategy.getV1Timeline()[0]).toMatchObject({ kind: 'credited', writes: [{ path: page, mode: 'create' }] });
+      expect(h.strategy.getReviewedThroughSequence()).toBe(one.at(-1)!.sequence);
+
+      // A plan: its own write first, the page last, both in the entry.
+      await realWake(h, 'TWO: ' + prose(31_000));
+      clock.now += 31_000;
+      scriptNotePlan(h, 'notes/meetings');
+      await h.fw.maintenanceTick();
+      await h.fw.runUntilIdle();
+      expect(outcomes).toEqual(['credited', 'credited']);
+      const writes = h.review.calls.filter((c) => c.op === 'write').map((c) => c.arg);
+      expect(writes).toHaveLength(3);
+      expect(writes[1]).toBe('notes/meetings');
+      expect(writes[2]).toMatch(/^notes\/timeline\/\d{4}-\d{2}\/\d{8}t\d{6}z--\d{8}t\d{6}z-idle$/);
+      expect(contents.get(writes[2]!)).toContain('title: "Idle Review: record correction"');
+      expect((h.strategy.getV1Timeline()[1] as V1TimelineCredited).writes.map((w) => w.path)).toEqual(['notes/meetings', writes[2]]);
+    });
+
+    test('v1TimelineFiles: a page the store refuses leaves the no_change uncredited', async () => {
+      const { h, clock } = await timelineHarness({ v1Timeline: true, v1TimelineFiles: true });
+      const outcomes = outcomesOf(h);
+      h.review.memory.write = async (_id, _content, _base, _evidence, operationId) => { throw new OkfyWriteRefusedError(operationId!, 'synthetic: type timeline is not declared'); };
+      await realWake(h, 'ONE: ' + prose(31_000));
+      const before = h.strategy.getReviewedThroughSequence();
+      await pass(h, clock, json({ action: 'no_change', summary: 'nothing durable', candidates: [], handoff: NOTE }));
+      expect(outcomes).not.toContain('credited');
+      expect(h.strategy.getReviewedThroughSequence()).toBe(before);
     });
 
     test('a credited Review leaves one entry with its stretch, row times, summary, handoff and confirmed writes; one without a handoff leaves handoff null; a withdrawn pass leaves none; a gap leaves its own kind; every stored row is in exactly one entry; a cold reopen repeats nothing', async () => {
