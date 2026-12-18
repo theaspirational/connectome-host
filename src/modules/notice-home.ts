@@ -17,12 +17,23 @@ import { reviewEpisodeNotice, reviewEpisodeText, reviewStartNotice, reviewStartR
 import { MODEL_NAME, longWait, readWaits, safeStatedReason, statedReason, waitId,
   type StatedReason, type WaitListing } from './notice-home-waits.js';
 
+export const DEFAULT_HOME_SEND_TIMEOUT_MS = 5000;
+
 const MAX_RECORDS = 128;
 const MAX_ACTIVE = 64;
 const MAX_QUEUED = 64;
 const MAX_FILE_BYTES = 2 * 1024 * 1024;
-// No producer-defined labels enter the journal or message. Unknown kinds
-// still get distinct incident keys and can be cleared by the original kind.
+const ATTESTATION = {
+  verification: 'operator-attested/unverified',
+  selfEchoReadiness: 'operator-attested-preflight/not-runtime-verified',
+} as const;
+
+// No producer-defined labels enter the journal or attachment; a refusal
+// category enters only the message text, and only when bounded. Native Memory
+// Review and provider-wait records carry only typed, allowlisted values (fixed
+// codes, whole numbers, a model name, instants and a reason class); their fixed
+// text enters only the message. Unknown kinds still get distinct incident keys
+// and can be cleared by the original kind.
 const ALERT_KINDS = [
   'hard-down', 'quota-spent', 'auth-expired', 'auth-rejected', 'auth-login-required',
   'provider-hold', 'context-refusal', 'mcpl-down', 'quota-unreadable', 'auth-expiring',
@@ -44,33 +55,54 @@ const START_KIND = 'review-started' as const;
 const EPISODE_KINDS = ['review-finished', 'review-failed'] as const;
 /** Home-internal class of a credited no-change pass on incomplete (truncated) reads: an announcement too. */
 const EVIDENCE_KIND = 'review-evidence-incomplete' as const;
-type AlertKind = typeof ALERT_KINDS[number] | typeof BUDGET_KINDS[number] | typeof PASS_KINDS[number] | typeof START_KIND |
+type ReviewKind = typeof BUDGET_KINDS[number] | typeof PASS_KINDS[number] | typeof START_KIND |
   typeof EPISODE_KINDS[number] | typeof EVIDENCE_KIND;
-// AF 0.33 emits completed before reporting refusal and without a stop reason.
-// It signals a successful turn, which closes these kinds as legacy episodes do
-// (AF emits no source clear for them), but not that a main refusal has ended.
-const COMPLETED_CLOSES = ['hard-down', 'refusal-offpath', 'context-maintenance-failed'] as const;
+type AlertKind = typeof ALERT_KINDS[number] | ReviewKind;
+// AF 0.35.1 emits completed before reporting refusal and without a stop reason.
+// It signals a successful turn, which closes these kinds (AF emits no source
+// clear for them), but not that a main refusal has ended. No turn closes
+// `refusal-offpath`: a turn says nothing about a background call, and AF emits
+// completed for a refused turn too.
+const COMPLETED_CLOSES = ['hard-down', 'context-maintenance-failed'] as const;
 const TURN_END_CLOSES = [...COMPLETED_CLOSES, 'context-refusal', 'refusal'] as const;
-const HOME_TRACES = ['ops:alert', 'inference:completed', 'inference:turn_ended', 'mcpl:server-reconnected', 'module:added'] as const;
+const HOME_TRACES = ['ops:alert', 'inference:completed', 'inference:turn_ended', 'mcpl:server-reconnected', 'module:added',
+  'dendrite:agent-ended'] as const;
+/** AF uses `framework` for framework-wide alerts, but agents can use that name
+ * too. Keep these alerts keyed apart from every string subject. */
+const FRAMEWORK_SUBJECT = Object.freeze(['framework-pass'] as const); // Keep the existing pass-scope key.
+/** The shared adapter cannot tell which agent made an off-path call, so its
+ * alert names `host` (offPathRefusalAlert). That process-wide refusal is keyed
+ * apart from every string subject: neither turns nor agent ends match it, even
+ * for an agent named `host`, and repeats count on one incident. */
+const HOST_SUBJECT = Object.freeze(['host-offpath'] as const);
+type Subject = string | null | typeof FRAMEWORK_SUBJECT | typeof HOST_SUBJECT;
 const oneOf = <T extends string>(values: readonly T[], value: unknown): value is T => values.some(v => v === value);
 const digest = (s: string) => createHash('sha256').update(s).digest('hex');
-const incidentKey = (kind: string | null, subject: string | null) => digest(JSON.stringify([kind, subject]));
+const incidentKey = (kind: string | null, subject: Subject) => digest(JSON.stringify([kind, subject]));
+const subjectKey = (subject: Subject) => digest(JSON.stringify(subject));
 /** The classified Review budget decisions' own identity domain: an object digest, never equal to any raw
  * kind's array digest, so an ordinary alert (or clear) of any raw kind cannot coalesce with or close them. */
-const budgetKey = (decision: ReviewBudgetNotice['decision'], subject: string | null) =>
+const budgetKey = (decision: ReviewBudgetNotice['decision'], subject: Subject) =>
   digest(JSON.stringify({ reviewBudget: decision, subject }));
 /** The classified Review pass outcomes' own identity domain (one per failure category, one for the stop),
  * distinct from raw kinds and the budget decisions as budgetKey's is. */
-const passKey = (pass: ReviewPassNotice, subject: string | null) =>
+const passKey = (pass: ReviewPassNotice, subject: Subject) =>
   digest(JSON.stringify({ reviewPass: pass.outcome === 'failed' ? pass.category : pass.outcome, subject }));
 /** The automatic-start announcements' own identity domain, distinct from every other key. */
-const startKey = (start: ReviewStartNotice, subject: string | null) =>
+const startKey = (start: ReviewStartNotice, subject: Subject) =>
   digest(JSON.stringify({ reviewStart: start.reason, subject }));
 /** The pressure episode ends' own identity domain. */
-const episodeKey = (episode: ReviewEpisodeNotice, subject: string | null) =>
+const episodeKey = (episode: ReviewEpisodeNotice, subject: Subject) =>
   digest(JSON.stringify({ reviewEpisode: episode.phase === 'finished' ? episode.phase : episode.outcome, subject }));
 /** The incomplete-evidence announcements' own identity domain. */
-const evidenceKey = (subject: string | null) => digest(JSON.stringify({ reviewEvidence: 'incomplete', subject }));
+const evidenceKey = (subject: Subject) => digest(JSON.stringify({ reviewEvidence: 'incomplete', subject }));
+/** A provider wait's identity: one per agent and model. */
+const waitKey = (agent: string, model: string) => incidentKey('provider-wait', JSON.stringify([agent, model]));
+/** The producer's fixed supersession message (credential monitor). A
+ * superseding clear marks the incident; the successor's alert ends it, not a recovery. */
+export const supersedingClear = (message: unknown): boolean => typeof message === 'string' && /^superseded by /.test(message);
+const successorKind = (message: unknown): string | null =>
+  supersedingClear(message) ? (message as string).slice('superseded by '.length).trim() || null : null;
 const time = (n: number) => Number.isFinite(n) && Math.abs(n) <= 8.64e15;
 export function noticeHomeDirectory(dataDir: string, logicalAgent: string): string {
   return join(dataDir, 'notice-home', digest(logicalAgent));
@@ -87,8 +119,39 @@ export interface HomeRuntime {
 export interface WaitSource { agentName: string; list(all?: boolean): unknown }
 
 interface SourceRef { type: 'startup' | typeof HOME_TRACES[number]; timestamp: number | null }
-interface Tracking { activeIncidentIds: string[]; forgottenActive: number }
-interface ActiveIncident { key: string; id: string; kind: AlertKind }
+/** Delivery-only lines for a refusal alert. Neither enters the journal record or the attachment. */
+interface RefusalNotice { heading: string | null; categoryLine: string }
+
+function refusalNotice(kind: AlertKind, data: Record<string, unknown> | null): RefusalNotice | undefined {
+  if (kind !== 'refusal' && kind !== 'refusal-offpath') return;
+  const category = data?.category;
+  // The token is shown in a code span so Zulip cannot autolink it or read it as
+  // a mention or markup; the character check also keeps backticks out.
+  // Older AF releases (0.36.0 and earlier) substitute 'unknown' for a
+  // main-turn refusal with no category before they alert, so for kind
+  // 'refusal' that value cannot be told apart from a supplied 'unknown'. The
+  // off-path alert passes an absence through.
+  const categoryLine = category == null || category === '' ? 'No provider category supplied.'
+    : typeof category === 'string' && category.length <= 64 && !/[^A-Za-z0-9._-]/.test(category)
+      ? `Provider category: \`${category}\`` + (kind === 'refusal' && category === 'unknown'
+        ? ' (older Agent Framework releases also send this when none was supplied)' : '')
+      : 'Provider category was invalid or too long.';
+  // Only an explicit caller marker in the off-path alert can name the summarizer.
+  const heading = kind !== 'refusal-offpath' ? null
+    : data?.caller === 'summarizer' ? 'Summarizer refused.' : 'Background model request refused.';
+  return { heading, categoryLine };
+}
+/** Known subjects can appear verbatim, including MCP server IDs from the
+ * runtime overlay (see subjectLabel). */
+interface TrackedIncident { id: string; kind: AlertKind; subject: string }
+interface Tracking { activeIncidents: TrackedIncident[]; forgottenActive: number }
+interface ActiveIncident {
+  key: string; id: string; kind: AlertKind; subject: string;
+  /** Digest of the raw subject, so an ended agent's incidents can be found. */
+  subjectKey: string;
+  /** Successor's incident key from a superseding clear; that successor's alert closes this incident. */
+  supersededBy?: string;
+}
 /** One provider wait this home has announced, as last shown. A model name, instants and a reason class: no provider text. */
 interface TrackedWait {
   incidentId: string; key: string; model: string; until: number | null; setAt: number; waitId: string; reason: StatedReason | null;
@@ -105,9 +168,11 @@ interface HomeRecord {
   id: string;
   eventKey: string;
   lastEventKey: string;
-  phase: 'incident' | 'incident-update' | 'recovery-observed' | 'status';
+  /** `incident-update` only for a provider wait whose deadline changed under the same incident. */
+  phase: 'incident' | 'incident-update' | 'recovery-observed' | 'superseded' | 'subject-ended' | 'status';
   incidentId: string | null;
   incidentKey: string | null;
+  subject: string | null; // Null only for status records.
   instanceId: string;
   kind: AlertKind | 'startup-observation' | 'status-change';
   tracking?: Tracking; // Only status records.
@@ -126,7 +191,7 @@ interface HomeRecord {
   outcome: HomeOutcome;
 }
 interface HomeJournal {
-  version: 3;
+  version: 4;
   bindingId: string;
   currentInstance: string;
   retention: { evicted: number; forgottenActive: number };
@@ -136,8 +201,11 @@ interface HomeJournal {
   /** Provider waits announced and still listed; absent until one is. */
   waits?: TrackedWait[];
 }
+/** Journal versions whose `waits` may serve as restart hints: this one, and the
+ * fork's earlier version 3, which kept the same wait shape and keys. */
+const RESTART_HINT_VERSIONS: readonly number[] = [3, 4];
 
-const statusKey = (tracking: Tracking) => digest(JSON.stringify([tracking.activeIncidentIds, tracking.forgottenActive]));
+const statusKey = (tracking: Tracking) => digest(JSON.stringify([tracking.activeIncidents.map(a => a.id), tracking.forgottenActive]));
 
 const anchorsIncident = (r: HomeRecord, a: ActiveIncident): boolean =>
   r.incidentId === a.id && r.phase === 'incident' && r.kind === a.kind && r.incidentKey === a.key;
@@ -172,6 +240,8 @@ export class NoticeHome {
   private dropped = 0;
   private overflowReported = false;
   private observationDeliveryFailed = false;
+  /** Verbatim labels: framework, the host agent name, and known MCP server IDs. */
+  private operatorSubjects = new Set<string>(['framework']);
   private waitSource: WaitSource | null = null;
   /** Hints from the last journal; never proof of a live wait and never replayed on their own. */
   private restartWaits = new Map<string, StatedReason | null>();
@@ -187,20 +257,25 @@ export class NoticeHome {
     validateNoticeHome(binding);
     this.binding = Object.freeze({ ...binding });
     this.runtime = Object.freeze({ ...runtime });
-    this.sendTimeoutMs = runtime.sendTimeoutMs ?? 5000;
+    this.sendTimeoutMs = runtime.sendTimeoutMs ?? DEFAULT_HOME_SEND_TIMEOUT_MS;
     if (!runtime.directory || !runtime.instanceId || runtime.instanceId.length > 256 ||
         /[\x00-\x1f\x7f]/.test(runtime.instanceId)) throw new Error('notice home requires a host directory and current runtime instance identity');
     this.bindingId = digest(homeBindingKey(this.binding));
     this.instanceId = digest(runtime.instanceId);
-    this.journal = { version: 3, bindingId: this.bindingId, currentInstance: this.instanceId,
+    this.journal = { version: 4, bindingId: this.bindingId, currentInstance: this.instanceId,
       retention: { evicted: 0, forgottenActive: 0 }, records: [], active: [], lastStatus: null };
   }
 
-  /** `waits` only when the framework lists provider waits. */
-  bind(backend: HomeBackend, waits?: WaitSource): void {
+  /** `operatorSubjects` includes MCP server IDs loaded from the runtime overlay,
+   * which can come from an agent deployment, not just operator configuration.
+   * `waits` only when the framework lists provider waits. */
+  bind(backend: HomeBackend, operatorSubjects: Iterable<string> = [], waits?: WaitSource): void {
     if (this.bound) return;
     this.bound = true;
     this.waitSource = waits ?? null;
+    for (const s of operatorSubjects) {
+      if (typeof s === 'string' && s && s.length <= 256 && !/[\x00-\x1f\x7f]/.test(s)) this.operatorSubjects.add(s);
+    }
     this.delivery = new ZulipHomeDelivery(this.binding, backend, this.sendTimeoutMs);
     const at = this.now();
     this.enqueue(async () => {
@@ -215,12 +290,14 @@ export class NoticeHome {
   observe(event: Record<string, unknown>): void {
     if (!this.bound || this.shutdownDeadline !== null || this.disabled) return;
     const type = event.type;
-    const subject = typeof event.agentName === 'string' && event.agentName ? event.agentName : null;
-    const mine = subject !== null && subject === this.waitSource?.agentName;
     if (!oneOf(HOME_TRACES, type)) return;
+    const rawSubject = typeof event.agentName === 'string' && event.agentName ? event.agentName : null;
+    const mine = rawSubject !== null && rawSubject === this.waitSource?.agentName;
+    const ended = type === 'dendrite:agent-ended';
+    if (ended && rawSubject === null) return;
     const turnCloses = type === 'inference:completed' ? COMPLETED_CLOSES
       : type === 'inference:turn_ended' ? TURN_END_CLOSES : null;
-    if (turnCloses && subject === null) return;
+    if (turnCloses && rawSubject === null) return;
     const at = this.now();
     const source: SourceRef = { type, timestamp: typeof event.timestamp === 'number' && Number.isFinite(event.timestamp) ? event.timestamp : null };
     // Only fixed fields and digests enter the queue. The trace ID helps
@@ -228,9 +305,11 @@ export class NoticeHome {
     const traceId = typeof event.traceId === 'string' ? event.traceId : null;
     const sourceId = digest(JSON.stringify([source, traceId,
       source.timestamp === null && traceId === null ? randomUUID() : null]));
-    const rawKind = typeof event.kind === 'string' && event.kind ? event.kind : null;
+    // An agent-ended trace's `kind` is the agent's kind, not an alert kind.
+    const rawKind = !ended && typeof event.kind === 'string' && event.kind ? event.kind : null;
     const clear = rawKind?.endsWith('-clear') ?? false;
     const base = clear ? rawKind!.slice(0, -6) : rawKind;
+    const successor = clear ? successorKind(event.message) : null;
     // The Review budget decisions, the ordinary admission hold and exposure-withheld credit by exact selector;
     // any other code of the budget kind stays an ordinary alert.
     const budget = type === 'ops:alert' && !clear ? reviewBudgetNotice(rawKind, event.data) : null;
@@ -251,6 +330,15 @@ export class NoticeHome {
       ? reviewEvidenceNotice(rawKind, event.data) : null;
     const kind: AlertKind = budgetKind ?? passKind ?? (start ? START_KIND : null) ?? episodeKind ??
       (evidence ? EVIDENCE_KIND : null) ?? (oneOf(ALERT_KINDS, base) ? base : 'unknown-alert-kind');
+    const data = event.data && typeof event.data === 'object' ? event.data as Record<string, unknown> : null;
+    // AF 0.35.1 also emits per-agent provider-wait; only the unreadable
+    // wait store uses the all-models marker with no expiration.
+    const frameworkWide = type === 'ops:alert' && (
+      (base === 'context-maintenance-failed' && data?.scope === 'pass') ||
+      (rawSubject === 'framework' && (base === 'recovery-sync' || base === 'deferred-import' ||
+        (base === 'provider-wait' && data?.model === '*' && data.until === null))));
+    const subject: Subject = frameworkWide ? FRAMEWORK_SUBJECT
+      : type === 'ops:alert' && base === 'refusal-offpath' && rawSubject === 'host' ? HOST_SUBJECT : rawSubject;
     const budgetClear = type === 'ops:alert' && rawKind === REVIEW_BUDGET_CLEAR_KIND;
     const passClear = type === 'ops:alert' && rawKind === REVIEW_PASS_FAILED_CLEAR_KIND;
     // The stop's own clear (an explicit operator reconciliation), by exact selector.
@@ -259,20 +347,24 @@ export class NoticeHome {
     const stopKey = passKey({ outcome: 'write-uncertain' }, subject);
     const component = type === 'mcpl:server-reconnected' && typeof event.serverId === 'string' ? event.serverId
       : type === 'module:added' && typeof event.moduleName === 'string' && event.moduleName.startsWith('mcpl:') ? event.moduleName.slice(5) : null;
-    if (type !== 'ops:alert' && !turnCloses && !component) return;
+    if (type !== 'ops:alert' && !turnCloses && !component && !ended) return;
     const boundServerObserved = component === this.binding.serverId;
     // This agent's provider waits are told from the framework's listing, which is looked at when an alert names
     // one, when a turn of the agent ends, and when the destination comes back. Of the alert only typed values are
-    // kept: the model, its deadline and the reason class.
-    const ownWaitAlert = mine && type === 'ops:alert' && base === 'provider-wait' && !clear;
-    const data = (ownWaitAlert && event.data && typeof event.data === 'object' ? event.data : {}) as Record<string, unknown>;
-    const alerted = typeof data.model === 'string' && MODEL_NAME.test(data.model) ? { model: data.model,
-      until: data.until === null ? null : typeof data.until === 'string' && Number.isFinite(Date.parse(data.until)) ? Date.parse(data.until) : undefined,
-      reason: statedReason(event.message, data.model) } : undefined;
+    // kept: the model, its deadline and the reason class. The framework-wide unreadable-store hold is not one.
+    const ownWaitAlert = mine && !frameworkWide && type === 'ops:alert' && base === 'provider-wait' && !clear;
+    const waitData = (ownWaitAlert && data ? data : {}) as Record<string, unknown>;
+    const alerted = typeof waitData.model === 'string' && MODEL_NAME.test(waitData.model) ? { model: waitData.model,
+      until: waitData.until === null ? null : typeof waitData.until === 'string' && Number.isFinite(Date.parse(waitData.until)) ? Date.parse(waitData.until) : undefined,
+      reason: statedReason(event.message, waitData.model) } : undefined;
     const readWaitsNow = ownWaitAlert || (mine && turnCloses !== null) || boundServerObserved;
     const alertKey = type === 'ops:alert' ? (budget ? budgetKey(budget.decision, subject)
       : pass ? passKey(pass, subject) : start ? startKey(start, subject) : episode ? episodeKey(episode, subject)
         : evidence ? evidenceKey(subject) : incidentKey(base, subject)) : null;
+    const refusal = alertKey !== null && !clear ? refusalNotice(kind, data) : undefined;
+    const successorKey = type === 'ops:alert' && successor !== null ? incidentKey(successor, subject) : null;
+    const who = alertKey !== null ? { subject: this.subjectLabel(subject, alertKey), subjectKey: subjectKey(subject) } : null;
+    const endedKey = ended ? subjectKey(subject) : null;
     const passFailedKeys = passClear ? REVIEW_PASS_CATEGORIES.map(category =>
       passKey({ outcome: 'failed', category, code: '' }, subject)) : [];
     // No identity migration: every start archives the prior journal unchanged and begins a fresh one (see
@@ -281,17 +373,18 @@ export class NoticeHome {
     const blockedKey = budgetKey('blocked', subject);
     const heldKey = budgetKey('held', subject);
     const creditUnprovenKey = budgetKey('credit-unproven', subject);
-    if (subject !== null && budget?.decision === 'held' &&
+    if (rawSubject !== null && budget?.decision === 'held' &&
         budget.figures.capTokens !== undefined && budget.figures.actualTokens !== undefined) {
-      this.heldFigures.set(subject, { cap: budget.figures.capTokens, actual: budget.figures.actualTokens });
+      this.heldFigures.set(rawSubject, { cap: budget.figures.capTokens, actual: budget.figures.actualTokens });
     }
     // The framework's generic refusal of the very turn the typed hold names:
     // same agent, same budget and actual. Any other context refusal is posted.
-    const refusalData = type === 'ops:alert' && base === 'context-refusal' && !clear && event.data && typeof event.data === 'object'
-      ? event.data as Record<string, unknown> : null;
-    const heldNow = subject !== null ? this.heldFigures.get(subject) : undefined;
+    const refusalData = type === 'ops:alert' && base === 'context-refusal' && !clear ? data : null;
+    const heldNow = rawSubject !== null ? this.heldFigures.get(rawSubject) : undefined;
     const sameHeldTurn = refusalData !== null && heldNow !== undefined &&
       refusalData.budget === heldNow.cap && refusalData.actual === heldNow.actual;
+    // An ended agent holds no further turn.
+    if (ended && rawSubject !== null) this.heldFigures.delete(rawSubject);
     const recoveries = turnCloses ? turnCloses.map(k => incidentKey(k, subject))
       : component ? [incidentKey('mcpl-down', component)] : [];
     this.enqueue(async () => {
@@ -301,19 +394,18 @@ export class NoticeHome {
       // A turn that ends is no reason to try an undelivered warning again; an alert or the destination's return is.
       const waits = readWaitsNow ? await this.reconcileWaits(source, at, alerted, ownWaitAlert || boundServerObserved) : undefined;
       if (waits?.changed) reportStatus = true;
-      // An alert whose wait the listing shows is told by that wait's own notice, not by a second, bare one.
       if (budget?.decision === 'crossing') {
         // Per pass, no source clear: never tracked as active, so each pass posts and none sticks in status.
-        await this.passWarning(alertKey!, budget, source, sourceId, at);
+        await this.announce(alertKey!, 'review-over-configured-limit', who!.subject, source, sourceId, at, { budget });
       } else if (start) {
         // One post per actual start, no clear, never active: it does not change the status view.
-        await this.startNotice(alertKey!, start, source, sourceId, at);
+        await this.announce(alertKey!, START_KIND, who!.subject, source, sourceId, at, { reviewStart: start });
       } else if (episode && episodeKind) {
         // One post per episode end, no clear, never active: it does not change the status view.
-        await this.episodeNotice(alertKey!, episodeKind, episode, source, sourceId, at);
+        await this.announce(alertKey!, episodeKind, who!.subject, source, sourceId, at, { reviewEpisode: episode });
       } else if (evidence) {
         // One post per such pass, no clear, never active: it does not change the status view.
-        await this.evidenceNotice(alertKey!, evidence, source, sourceId, at);
+        await this.announce(alertKey!, EVIDENCE_KIND, who!.subject, source, sourceId, at, { reviewEvidence: evidence });
       } else if (sameHeldTurn && this.journal.active.some((a) => a.key === heldKey)) {
         // Already told by the typed hold: "Ordinary turn held for Memory Review".
       } else if (budgetClear && this.journal.active.some((a) => a.key === blockedKey || a.key === heldKey || a.key === creditUnprovenKey)) {
@@ -324,7 +416,7 @@ export class NoticeHome {
         }
         if (this.journal.active.some((a) => a.key === heldKey)) {
           reportStatus = await this.alert('review-admission-held', heldKey, true, source, sourceId, at) || reportStatus;
-          if (subject !== null) this.heldFigures.delete(subject);
+          if (rawSubject !== null) this.heldFigures.delete(rawSubject);
         }
         if (this.journal.active.some((a) => a.key === creditUnprovenKey)) {
           reportStatus = await this.alert('review-credit-unproven', creditUnprovenKey, true, source, sourceId, at) || reportStatus;
@@ -340,9 +432,13 @@ export class NoticeHome {
         // Closes the stop this process reported, and nothing else; never an ordinary alert of the raw kind.
         if (this.journal.active.some((a) => a.key === stopKey)) {
           reportStatus = await this.alert('review-write-uncertain', stopKey, true, source, sourceId, at,
-            undefined, stopClearNotice ?? undefined) || reportStatus;
+            { reviewPass: stopClearNotice ?? undefined }) || reportStatus;
         }
-      } else if (alertKey !== null) reportStatus = !(ownWaitAlert && waits?.matched) && await this.alert(kind, alertKey, clear, source, sourceId, at, budget ?? undefined, pass ?? undefined) || reportStatus;
+      } else if (alertKey !== null) {
+        // An alert whose wait the listing shows is told by that wait's own notice, not by a second, bare one.
+        reportStatus = !(ownWaitAlert && waits?.matched) && await this.alert(kind, alertKey, clear, source, sourceId, at,
+          { successorKey, who, refusal, budget: budget ?? undefined, reviewPass: pass ?? undefined }) || reportStatus;
+      } else if (endedKey !== null) reportStatus = await this.endSubject(endedKey, source, sourceId, at) || reportStatus;
       else {
         // A bare provider-wait incident (an alert the listing did not match) has no source clear: a turn of
         // the agent that ends while the listing shows nothing for it closes it.
@@ -354,10 +450,7 @@ export class NoticeHome {
       }
       // Ordinary inference traces are not a status feed. A reconnect or
       // registration of the destination can report a previously unsent view.
-      if (reportStatus || boundServerObserved) {
-        const warning = alertKey !== null && !clear && kind !== 'unknown-alert-kind' ? kind : undefined;
-        await this.status(source, at, warning);
-      }
+      if (reportStatus || boundServerObserved) await this.status(source, at);
     });
   }
 
@@ -372,6 +465,30 @@ export class NoticeHome {
     await this.chain;
   }
 
+  /** Publish known names verbatim; label other nonempty subjects with a
+   * fixed prefix and part of the incident key. */
+  private subjectLabel(subject: Subject, key: string): string {
+    if (subject === FRAMEWORK_SUBJECT) return 'framework';
+    if (subject === HOST_SUBJECT) return 'host';
+    if (subject === null) return 'none';
+    return this.operatorSubjects.has(subject as string) ? subject as string : `unlisted-${key.slice(0, 12)}`;
+  }
+
+  /** An ended agent never completes another turn, so its incidents close here
+   * (one `subject-ended` post each). Framework-wide, `host` off-path and `mcpl-down` incidents stay. */
+  private async endSubject(key: string, source: SourceRef, sourceId: string, at: number): Promise<boolean> {
+    const ending = this.journal.active.filter(a => a.subjectKey === key && a.kind !== 'mcpl-down');
+    if (!ending.length) return false;
+    this.journal.active = this.journal.active.filter(a => !ending.includes(a));
+    // A wait of an ended agent is no longer followed; if the listing still shows it, the next look announces it afresh.
+    if (this.journal.waits) this.journal.waits = this.journal.waits.filter(w => !ending.some(a => a.id === w.incidentId));
+    for (const a of ending) {
+      await this.publish({ phase: 'subject-ended', incidentId: a.id, incidentKey: a.key, kind: a.kind, subject: a.subject, source,
+        eventKey: digest(JSON.stringify([sourceId, a.key, 'subject-ended'])), at });
+    }
+    return true;
+  }
+
   private readonly remainingShutdownMs = () => (this.shutdownDeadline ?? Infinity) - performance.now();
 
   private fail(reason: string, error: unknown): void {
@@ -381,21 +498,22 @@ export class NoticeHome {
       `cause=${cause instanceof Error ? cause.message : String(cause)}. ` +
       (stuck ? 'No old entries were overwritten: check the journal and archives before restarting. '
         : 'Preserve the journal; check permissions and disk. ') +
-      'No fallback/replay. Agent core continues.');
+      'No fallback/replay. ' +
+      (this.shutdownDeadline === null ? 'Agent core continues.' : 'Framework teardown continues.'));
     this.disabled ??= reason;
   }
-  private enqueue(work: () => Promise<void>): Promise<void> {
-    if (this.shutdownDeadline !== null || this.disabled) return Promise.resolve();
+  private enqueue(work: () => Promise<void>): void {
+    if (this.shutdownDeadline !== null || this.disabled) return;
     if (this.queued >= MAX_QUEUED) {
       if (!this.overflowReported) {
         console.error(`[notices:home] queue full; dropping new observations while at capacity. journal=${join(this.runtime.directory, 'journal.json')}`);
       }
       this.overflowReported = true;
       this.dropped = Math.min(Number.MAX_SAFE_INTEGER, this.dropped + 1);
-      return Promise.resolve();
+      return;
     }
     this.queued++;
-    return this.chain = this.chain.then(async () => {
+    this.chain = this.chain.then(async () => {
       try {
         if (!this.disabled) await work();
       }
@@ -417,10 +535,12 @@ export class NoticeHome {
     await this.save();
   }
 
-  /** Only move the two fixed entries. Neither lstat nor rename follows the final component. */
+  /** Only move the two fixed entries. Neither lstat nor rename follows the
+   * final component, so link text and target names never enter a path lookup.
+   * Returns the archived journal.json, if any. */
   private async moveAside(dir: string): Promise<Buffer | null> {
     let moved = false;
-    let previous = null;
+    let previous: Buffer | null = null;
     try {
       for (const name of ['journal.json', 'journal.next']) {
         const path = Buffer.from(join(dir, name));
@@ -444,9 +564,9 @@ export class NoticeHome {
     return previous;
   }
 
-  /** Read only the bounded, committed private journal (not staging, links, or
-   * older archives). Recompute identities, including for journals with old
-   * IDs. No old incident IDs, command records or free text are carried over. */
+  /** Read only the bounded, committed private journal just archived (not staging,
+   * links, or older archives), and from it only provider-wait hints. Recompute
+   * identities. No old incident IDs, records or free text are carried over. */
   private async readRestartWaits(path: Buffer, agent: string): Promise<void> {
     try {
       const file = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
@@ -461,13 +581,13 @@ export class NoticeHome {
           offset += bytesRead;
         }
         const old = JSON.parse(buf.toString('utf8'));
-        if (old?.version !== this.journal.version || old.bindingId !== this.bindingId ||
+        if (!RESTART_HINT_VERSIONS.includes(old?.version) || old.bindingId !== this.bindingId ||
             !Array.isArray(old.waits) || old.waits.length > MAX_ACTIVE) return;
         const instant = (n: unknown): n is number => typeof n === 'number' && Number.isSafeInteger(n) && time(n);
         for (const w of old.waits) {
           if (!w || typeof w.model !== 'string' || !MODEL_NAME.test(w.model) ||
               !instant(w.setAt) || (w.until !== null && !instant(w.until)) ||
-              w.key !== incidentKey('provider-wait', JSON.stringify([agent, w.model]))) continue;
+              w.key !== waitKey(agent, w.model)) continue;
           this.restartWaits.set(waitId(agent, w.model, w.until, w.setAt), safeStatedReason(w.reason));
         }
       } finally { await file.close(); }
@@ -495,12 +615,46 @@ export class NoticeHome {
 
   /** Report status when tracking changes or an earlier unsent incident first delivers. */
   private async alert(kind: AlertKind, key: string, clear: boolean, source: SourceRef, sourceId: string, at: number,
-    budget?: ReviewBudgetNotice, reviewPass?: ReviewPassNotice): Promise<boolean> {
+    { successorKey = null, who = null, refusal, budget, reviewPass }: {
+      successorKey?: string | null; who?: { subject: string; subjectKey: string } | null; refusal?: RefusalNotice;
+      budget?: ReviewBudgetNotice; reviewPass?: ReviewPassNotice;
+    } = {}): Promise<boolean> {
     const eventKey = digest(JSON.stringify([sourceId, key, clear]));
     if (this.journal.records.some((r) => r.eventKey === eventKey || r.lastEventKey === eventKey)) return false;
     let active = this.journal.active.find((a) => a.key === key);
-    const changed = clear ? !!active : !active;
-    if (!clear && !active) active = this.track(key, kind);
+    const subject = active?.subject ?? who?.subject ?? 'none';
+    if (successorKey !== null) {
+      // A superseding clear changes nothing visible: the incident stays tracked
+      // until its successor's alert is processed, which closes it (one status).
+      // If the successor is never admitted, the incident stays open; a further
+      // superseding clear of that successor moves the mark to the next one.
+      // A chain that returns to an incident itself (A -> B dropped -> A) clears
+      // its mark: an incident never supersedes itself, so it stays open as is.
+      for (const a of this.journal.active) {
+        if (a.supersededBy !== key && a !== active) continue;
+        if (a.key === successorKey) delete a.supersededBy; else a.supersededBy = successorKey;
+      }
+      this.journal.records.push({ id: randomUUID(), eventKey, lastEventKey: eventKey, phase: 'superseded',
+        incidentId: active?.id ?? null, incidentKey: key, subject, instanceId: this.instanceId, kind, source, lastSource: source,
+        observedAt: at, lastSeen: at, count: 1, outcome: { state: 'not-dispatched', detail: 'superseded-not-posted' } });
+      await this.save();
+      return false;
+    }
+    let changed = clear ? !!active : !active;
+    // The successor's alert closes what it superseded; its ordinary clear, tracked
+    // or not (its alert may have been dropped), closes it with a recovery post each.
+    const predecessors = this.journal.active.filter((a) => a.supersededBy === key);
+    if (predecessors.length) {
+      this.journal.active = this.journal.active.filter((a) => !predecessors.includes(a));
+      changed = true;
+      if (clear) {
+        for (const p of predecessors) {
+          await this.publish({ phase: 'recovery-observed', incidentId: p.id, incidentKey: p.key, kind: p.kind, subject: p.subject, source, eventKey, at });
+        }
+        if (!active) return true;
+      }
+    }
+    if (!clear && !active) active = this.track(key, kind, subject, who?.subjectKey ?? '');
     if (!clear) {
       const prior = [...this.journal.records].reverse().find((r) => r.incidentId === active!.id && r.phase === 'incident' &&
         r.outcome.state !== 'not-dispatched');
@@ -512,52 +666,29 @@ export class NoticeHome {
         prior.lastSeen = at; prior.lastSource = source; prior.lastEventKey = eventKey;
         this.journal.records.push(prior);
         await this.save();
-        return false;
+        return changed;
       }
     } else if (active) this.journal.active = this.journal.active.filter((a) => a !== active);
     const sent = await this.publish({ phase: clear ? 'recovery-observed' : 'incident', incidentId: active?.id ?? null,
-      incidentKey: key, kind, source, eventKey, at, ...(budget && !clear ? { budget } : {}),
+      incidentKey: key, kind, subject, source, eventKey, at, refusal, ...(budget && !clear ? { budget } : {}),
       ...(reviewPass && (!clear || reviewPass.outcome === 'write-uncertain-clear') ? { reviewPass } : {}) }) === 'sent';
     return changed || (!clear && sent);
   }
 
-  /** One warning post per crossing pass. Only a replay of the same trace is deduplicated. Best effort and
-   * timely, not ordered with the round: it waits its turn in this queue and the Zulip send, so the post's
-   * own timestamp is its delivery and may follow the round's send or the pass's end. The decision's time is
-   * the trace timestamp kept in the journal record's source, not in the post. */
-  private async passWarning(key: string, budget: ReviewBudgetNotice, source: SourceRef, sourceId: string, at: number): Promise<void> {
+  /** One post per Review announcement that is never tracked: a pass crossing the configured limit, an automatic
+   * start, a pressure episode end, a credited pass on incomplete evidence. Only a replay of the same trace is
+   * deduplicated. Best effort and timely, not ordered with the round: it waits its turn in this queue and the
+   * Zulip send, so the post's own timestamp is its delivery and may follow the round's send or the pass's end.
+   * The decision's time is the trace timestamp kept in the journal record's source, not in the post. */
+  private async announce(key: string, kind: AlertKind, subject: string, source: SourceRef, sourceId: string, at: number,
+    detail: Pick<HomeRecord, 'budget' | 'reviewStart' | 'reviewEpisode' | 'reviewEvidence'>): Promise<void> {
     const eventKey = digest(JSON.stringify([sourceId, key, false]));
     if (this.journal.records.some((r) => r.eventKey === eventKey || r.lastEventKey === eventKey)) return;
-    await this.publish({ phase: 'incident', incidentId: null, incidentKey: key, kind: 'review-over-configured-limit',
-      source, eventKey, at, budget });
-  }
-
-  /** One post per automatic start, as passWarning: best effort, only a replay of the same trace is deduplicated. */
-  private async startNotice(key: string, reviewStart: ReviewStartNotice, source: SourceRef, sourceId: string, at: number): Promise<void> {
-    const eventKey = digest(JSON.stringify([sourceId, key, false]));
-    if (this.journal.records.some((r) => r.eventKey === eventKey || r.lastEventKey === eventKey)) return;
-    await this.publish({ phase: 'incident', incidentId: null, incidentKey: key, kind: START_KIND, source, eventKey, at, reviewStart });
-  }
-
-  /** One post per pressure episode end, as startNotice. */
-  private async episodeNotice(key: string, kind: typeof EPISODE_KINDS[number], reviewEpisode: ReviewEpisodeNotice,
-    source: SourceRef, sourceId: string, at: number): Promise<void> {
-    const eventKey = digest(JSON.stringify([sourceId, key, false]));
-    if (this.journal.records.some((r) => r.eventKey === eventKey || r.lastEventKey === eventKey)) return;
-    await this.publish({ phase: 'incident', incidentId: null, incidentKey: key, kind, source, eventKey, at, reviewEpisode });
-  }
-
-  /** One post per credited pass on incomplete evidence, as startNotice. */
-  private async evidenceNotice(key: string, reviewEvidence: ReviewEvidenceNotice, source: SourceRef, sourceId: string,
-    at: number): Promise<void> {
-    const eventKey = digest(JSON.stringify([sourceId, key, false]));
-    if (this.journal.records.some((r) => r.eventKey === eventKey || r.lastEventKey === eventKey)) return;
-    await this.publish({ phase: 'incident', incidentId: null, incidentKey: key, kind: EVIDENCE_KIND, source, eventKey, at,
-      reviewEvidence });
+    await this.publish({ phase: 'incident', incidentId: null, incidentKey: key, kind, subject, source, eventKey, at, ...detail });
   }
 
   /** Starts tracking an identity, forgetting the oldest when the list is full. */
-  private track(key: string, kind: AlertKind): ActiveIncident {
+  private track(key: string, kind: AlertKind, subject: string, subjectDigest: string): ActiveIncident {
     if (this.journal.active.length >= MAX_ACTIVE) {
       const forgotten = this.journal.active.shift()!;
       // Compaction evicts older rows first once the identity is untracked,
@@ -570,7 +701,7 @@ export class NoticeHome {
       // A forgotten wait is no longer followed; if it still binds, the next look announces it afresh.
       if (this.journal.waits) this.journal.waits = this.journal.waits.filter(w => w.incidentId !== forgotten.id);
     }
-    const active = { key, id: randomUUID(), kind };
+    const active: ActiveIncident = { key, id: randomUUID(), kind, subject, subjectKey: subjectDigest };
     this.journal.active.push(active);
     return active;
   }
@@ -599,8 +730,8 @@ export class NoticeHome {
     let matched = false;
     const post = async (phase: 'incident' | 'incident-update' | 'recovery-observed', t: TrackedWait, extra: Pick<WaitDetail, 'previous' | 'ended'>) => {
       const { incidentId, key, unsent: _unsent, ...shown } = t;
-      return await this.publish({ phase, incidentId, incidentKey: key, kind: 'provider-wait', source, eventKey: digest(randomUUID()), at,
-        wait: { ...shown, ...extra } });
+      return await this.publish({ phase, incidentId, incidentKey: key, kind: 'provider-wait', subject: this.subjectLabel(agent, key),
+        source, eventKey: digest(randomUUID()), at, wait: { ...shown, ...extra } });
     };
     for (const w of listing.waits) {
       const named = alerted?.model === w.model;
@@ -616,8 +747,9 @@ export class NoticeHome {
       } else if (!known && !named && !longWait(w) && !this.restartWaits.has(w.id)) continue;
       const previous = known && known.waitId !== w.id ? { until: known.until, waitId: known.waitId } : undefined;
       if (!known) {
-        const key = incidentKey('provider-wait', JSON.stringify([agent, w.model]));
-        known = { incidentId: this.track(key, 'provider-wait').id, key, model: w.model, until: w.until, setAt: w.setAt, waitId: w.id, reason };
+        const key = waitKey(agent, w.model);
+        known = { incidentId: this.track(key, 'provider-wait', this.subjectLabel(agent, key), subjectKey(agent)).id, key,
+          model: w.model, until: w.until, setAt: w.setAt, waitId: w.id, reason };
         this.journal.waits!.push(known);
         changed = true;
       } else if (previous) Object.assign(known, { until: w.until, setAt: w.setAt, waitId: w.id, reason });
@@ -641,18 +773,20 @@ export class NoticeHome {
     return { changed, matched, nothingListed: listing.waits.length === 0 && listing.unnamed === 0 && !listing.everyModel };
   }
 
-  private async status(source: SourceRef, at: number, warning?: AlertKind): Promise<void> {
+  private async status(source: SourceRef, at: number): Promise<void> {
     const startup = source.type === 'startup';
-    const tracking = { activeIncidentIds: this.journal.active.map(a => a.id), forgottenActive: this.journal.retention.forgottenActive };
+    const tracking = { activeIncidents: this.journal.active.map(({ id, kind, subject }) => ({ id, kind, subject })),
+      forgottenActive: this.journal.retention.forgottenActive };
     const key = statusKey(tracking);
     if (!startup && key === this.journal.lastStatus) return;
-    await this.publish({ phase: 'status', incidentId: null, incidentKey: null, kind: startup ? 'startup-observation' : 'status-change',
-      tracking, source, eventKey: digest(randomUUID()), at, statusKey: key, warning });
+    await this.publish({ phase: 'status', incidentId: null, incidentKey: null, subject: null, kind: startup ? 'startup-observation' : 'status-change',
+      tracking, source, eventKey: digest(randomUUID()), at, statusKey: key });
   }
 
-  private async publish(input: Pick<HomeRecord, 'phase' | 'incidentId' | 'incidentKey' | 'kind' | 'source' | 'eventKey' | 'tracking' | 'wait' | 'budget' | 'reviewPass' | 'reviewStart' | 'reviewEpisode' | 'reviewEvidence'> &
-    { at: number; statusKey?: string; warning?: AlertKind }): Promise<HomeOutcome['state']> {
-    const { at, statusKey, warning, ...observation } = input;
+  private async publish(input: Pick<HomeRecord, 'phase' | 'incidentId' | 'incidentKey' | 'subject' | 'kind' | 'source' | 'eventKey' |
+    'tracking' | 'wait' | 'budget' | 'reviewPass' | 'reviewStart' | 'reviewEpisode' | 'reviewEvidence'> &
+    { at: number; statusKey?: string; refusal?: RefusalNotice }): Promise<HomeOutcome['state']> {
+    const { at, statusKey, refusal, ...observation } = input;
     const r: HomeRecord = { ...observation, id: randomUUID(), lastEventKey: input.eventKey, instanceId: this.instanceId,
       lastSource: input.source, observedAt: at, lastSeen: at, count: 1, outcome: { state: 'intent' } };
     this.journal.records.push(r);
@@ -662,15 +796,32 @@ export class NoticeHome {
       r.outcome = { state: 'not-dispatched', detail: 'earlier-delivery-failed-for-this-observation' };
     } else {
       await this.save();
-      const text = renderNotice(r, this.binding, warning);
+      const attachment = JSON.stringify({ ...ATTESTATION, record: r });
+      const notice = noticeText(r);
+      const text = `[host service-home observation; ${ATTESTATION.verification}; self-echo ${ATTESTATION.selfEchoReadiness}]\n` +
+        `${new Date(r.observedAt).toISOString()} ${r.phase}: ${r.kind}${r.subject === null ? '' : `; subject=${r.subject}`}\n` +
+        // The blank line puts the category in its own Markdown paragraph, so a
+        // backtick earlier in the message (e.g. an agent name ending in one)
+        // cannot pair with the category's code span.
+        (refusal ? `${refusal.heading ? `${refusal.heading}\n` : ''}\n${refusal.categoryLine}\n` : '') +
+        // Native Memory Review and provider-wait fixed text, in paragraphs of its
+        // own for the same reason (a wait's model is shown in a code span).
+        (notice ? `\n${notice}\n\n` : '') +
+        `event=${r.id}; incident=${r.incidentId ?? 'not applicable'}; count=${r.count}\n` +
+        (r.tracking ? `Tracked incidents: ${r.tracking.activeIncidents.map(a => `${a.id} ${a.kind} subject=${a.subject}`).join('; ') || 'none'}\n` +
+          `Forgotten: ${r.tracking.forgottenActive}\n` : '') +
+        `Pre-dispatch record: ${r.id}.json. Repeats update the private journal, not this message.`;
       const topic = r.phase === 'status' ? this.binding.statusTopic : this.binding.incidentsTopic;
-      r.outcome = await this.delivery!.send(r.id, topic, text, this.remainingShutdownMs);
+      r.outcome = await this.delivery!.send(r.id, topic, text, attachment, this.remainingShutdownMs);
     }
     if (r.outcome.state !== 'sent') {
       // Suppress only the rest of this observation (e.g. its derived status).
       // Future independent observations may dispatch; old records NEVER replay.
       this.observationDeliveryFailed = true;
-      console.error(`[notices:home] record ${r.id}: ${r.outcome.state}; detail=${r.outcome.detail}; serverId=${this.binding.serverId}; journal=${join(this.runtime.directory, 'journal.json')}; no replay. Agent core continues.`);
+      console.error(`[notices:home] record ${r.id}: ${r.outcome.state}; detail=${r.outcome.detail}; serverId=${this.binding.serverId}; journal=${join(this.runtime.directory, 'journal.json')}; no replay. ` +
+        (this.shutdownDeadline === null ? 'Agent core continues.'
+          : 'Normal shutdown waits for pending journal I/O; failed-setup cleanup has a teardown deadline.' +
+            (r.outcome.state === 'uncertain' ? ' The send deadline does not cancel pending sends; they may complete or be lost.' : '')));
     }
     // An uncertain status may be what Zulip shows, so no baseline is known.
     if (statusKey && r.outcome.state !== 'not-dispatched') this.journal.lastStatus = r.outcome.state === 'sent' ? statusKey : null;
@@ -694,34 +845,7 @@ export class NoticeHome {
   }
 }
 
-const warningLabel: Record<AlertKind, string> = {
-  'hard-down': 'Inference failed',
-  'quota-spent': 'Provider quota exhausted',
-  'auth-expired': 'Provider credentials expired',
-  'auth-rejected': 'Provider rejected the credentials',
-  'auth-login-required': 'Provider sign-in required',
-  'provider-hold': 'Provider requests are on hold',
-  'context-refusal': 'Context processing refused',
-  'mcpl-down': 'Connector unavailable',
-  'quota-unreadable': 'Provider quota could not be read',
-  'auth-expiring': 'Provider credentials are about to expire',
-  'credential-unsaved': 'Provider credentials could not be saved',
-  'refusal-offpath': 'Background model request refused',
-  'context-maintenance-failed': 'Context maintenance failed',
-  'compression-quarantine': 'Context compression quarantined',
-  'instructions-unavailable': 'Instructions unavailable',
-  'refusal': 'Model refused the request',
-  'context-reinit-failed': 'Context could not be reinitialized',
-  'deferred-import': 'Import deferred',
-  'discord-awareness-unresolved': 'Discord awareness could not be resolved',
-  'presentation-legacy': 'Legacy presentation is in use',
-  'provider-wait': 'Provider wait reported',
-  'recovery-sync': 'Recovery state needs attention',
-  'store-held-long': 'Store has been held for a long time',
-  'store-held-lost': 'Held store state was lost',
-  'stream-cancel-failed': 'Response stream could not be cancelled',
-  'thinking-binding-loss': 'Model thinking state could not be preserved',
-  'unknown-alert-kind': 'Unrecognized warning',
+const reviewLabel: Record<ReviewKind, string> = {
   'review-budget-blocked': 'Native Memory Review blocked by its budget ceiling',
   'review-over-configured-limit': 'Native Memory Review crosses the configured context limit',
   'review-admission-held': 'Ordinary turn held for Memory Review',
@@ -733,8 +857,8 @@ const warningLabel: Record<AlertKind, string> = {
   'review-failed': 'Native Memory Review did not complete',
   'review-evidence-incomplete': 'Native Memory Review credited no change on incomplete reads',
 };
-/** Kinds whose incident is an error rather than a warning. */
-const ERROR_KINDS: readonly AlertKind[] = ['review-budget-blocked', 'review-write-uncertain'];
+/** Review kinds whose incident is an error rather than a warning. */
+const ERROR_KINDS: readonly ReviewKind[] = ['review-budget-blocked', 'review-write-uncertain'];
 
 const reasonLabel: Record<StatedReason['type'], string> = {
   rate_limit: 'rate limit', context_length: 'context too long', invalid_request: 'invalid request',
@@ -744,35 +868,23 @@ const reasonLabel: Record<StatedReason['type'], string> = {
 const shortUtc = (ms: number) => `${new Date(ms).toISOString().slice(0, -8).replace('T', ' ')} UTC`;
 const deadline = (until: number | null) => until === null ? 'no usable deadline' : shortUtc(until);
 
-function renderNotice(r: HomeRecord, binding: NoticeHomeConfig, warning?: AlertKind): string {
-  // Only printable identifier characters from operator config enter the heading.
-  // A legacy binding without control can use a logicalAgent that isn't a token.
-  const name = /^[A-Za-z0-9._-]+$/.test(binding.logicalAgent) ? binding.logicalAgent : 'Agent';
-  const agent = name[0]!.toUpperCase() + name.slice(1).replaceAll('_', '\\_');
-  if (r.kind === 'startup-observation' || r.kind === 'status-change') {
-    const startup = r.kind === 'startup-observation';
-    const tracked = r.tracking?.activeIncidentIds.length ?? 0;
-    const forgotten = r.tracking?.forgottenActive ?? 0;
-    const heading = startup ? 'startup recorded' : warning ? `${ERROR_KINDS.includes(warning) ? 'error' : 'warning'}: ${warningLabel[warning]}`
-      : tracked === 0 ? 'no active warnings' : `${tracked} active warning${tracked === 1 ? '' : 's'}`;
-    const lines = [`**${agent} — ${heading}**`];
-    if ((startup && tracked) || warning) lines.push(`**Tracked warnings:** ${tracked || 'none'}`);
-    if (forgotten) lines.push(`**Tracking limit:** ${forgotten} older ${forgotten === 1 ? 'warning' : 'warnings'} dropped from tracking, not confirmed cleared.`);
-    return lines.join('\n\n');
-  }
-
+/** The fixed text a Native Memory Review or provider-wait record adds to its
+ * post, built only from the record's typed fields; null for every other record
+ * (and for a superseded or subject-ended record, whose line says enough). */
+function noticeText(r: HomeRecord): string | null {
+  if (r.phase !== 'incident' && r.phase !== 'incident-update' && r.phase !== 'recovery-observed') return null;
   if (oneOf(EPISODE_KINDS, r.kind)) {
-    return `**${agent} — ${warningLabel[r.kind]}**\n\n` +
+    return `**${reviewLabel[r.kind]}**\n\n` +
       `**Details:** ${r.reviewEpisode ? reviewEpisodeText(r.reviewEpisode) : 'Check the host logs.'}`;
   }
 
   if (r.kind === EVIDENCE_KIND) {
-    return `**${agent} — ${warningLabel[r.kind]}**\n\n` +
+    return `**${reviewLabel[r.kind]}**\n\n` +
       `**Details:** ${r.reviewEvidence ? reviewEvidenceText(r.reviewEvidence) : 'Check the host logs.'}`;
   }
 
   if (r.kind === START_KIND) {
-    return `**${agent} — ${warningLabel[r.kind]}**\n\n` +
+    return `**${reviewLabel[r.kind]}**\n\n` +
       `**Reason:** ${r.reviewStart ? `${reviewStartReasonText(r.reviewStart.reason)}.` : 'Check the host logs.'}`;
   }
 
@@ -780,51 +892,46 @@ function renderNotice(r: HomeRecord, binding: NoticeHomeConfig, warning?: AlertK
     const error = ERROR_KINDS.includes(r.kind);
     if (r.phase === 'recovery-observed') {
       if (r.kind === 'review-admission-held') {
-        return `**${agent} — warning cleared:** ${warningLabel[r.kind]}. The hold ended: the ordinary turn was admitted, ` +
+        return `**Warning cleared:** ${reviewLabel[r.kind]}. The hold ended: the ordinary turn was admitted, ` +
           'or Memory Review recovery settled (see any later Native Memory Review notice).';
       }
       if (r.kind === 'review-credit-unproven') {
         // The budget kind's clear also ends this warning when a pressure episode settles with a recorded gap (no
         // credit), so it claims no completed pass.
-        return `**${agent} — warning cleared:** ${warningLabel[r.kind]}. The warning ended; this clear does not by itself ` +
+        return `**Warning cleared:** ${reviewLabel[r.kind]}. The warning ended; this clear does not by itself ` +
           'mean a later pass was credited (see any later Native Memory Review notice).';
       }
-      return `**${agent} — error cleared:** ${warningLabel[r.kind]}. A later Native Memory Review pass completed.`;
+      return `**Error cleared:** ${reviewLabel[r.kind]}. A later Native Memory Review pass completed.`;
     }
-    return `**${agent} — ${error ? 'error' : 'warning'}: ${warningLabel[r.kind]}**\n\n` +
+    return `**${error ? 'Error' : 'Warning'}: ${reviewLabel[r.kind]}**\n\n` +
       `**Details:** ${r.budget ? reviewBudgetText(r.budget) : 'Check the host logs.'}`;
   }
 
   if (oneOf(PASS_KINDS, r.kind)) {
     const error = ERROR_KINDS.includes(r.kind);
     if (r.phase === 'recovery-observed') {
-      return `**${agent} — ${error ? 'error' : 'warning'} cleared:** ${warningLabel[r.kind]}. ${r.kind === 'review-write-uncertain'
+      return `**${error ? 'Error' : 'Warning'} cleared:** ${reviewLabel[r.kind]}. ${r.kind === 'review-write-uncertain'
         ? reviewWriteUncertainClearText(undefined, r.reviewPass?.outcome === 'write-uncertain-clear' &&
           r.reviewPass.pressureStillHeld === true) : 'A later Native Memory Review pass was credited.'}`;
     }
-    return `**${agent} — ${error ? 'error' : 'warning'}: ${warningLabel[r.kind]}**\n\n` +
+    return `**${error ? 'Error' : 'Warning'}: ${reviewLabel[r.kind]}**\n\n` +
       `**Details:** ${r.reviewPass ? reviewPassText(r.reviewPass) : 'Check the host logs.'}`;
   }
 
   const wait = r.wait;
-  if (!wait) {
-    return r.phase === 'recovery-observed'
-      ? `**${agent} — warning cleared:** ${warningLabel[r.kind]}. This does not confirm overall recovery.`
-      : `**${agent} — ${warningLabel[r.kind]}**\n\n**Details:** ` +
-        (r.kind === 'provider-wait' ? 'No matching wait details were found. Check the host logs.' : 'Check the host logs.');
-  }
+  if (!wait) return null;
 
   const model = `\`${wait.model}\``;
   if (r.phase === 'recovery-observed') {
     const ended = wait.ended === 'deadline-passed' ? `The deadline passed (${deadline(wait.until)})`
       : wait.until === null ? 'The wait was released' : `The wait was released before its deadline (${deadline(wait.until)})`;
-    return `**${agent} — wait cleared** for ${model}. The next call has not been checked yet.\n\n` +
+    return `**Wait cleared** for ${model}. The next call has not been checked yet.\n\n` +
       `**Why:** ${ended}. The provider may set a new wait on the next call.`;
   }
 
   const reason = wait.reason ? reasonLabel[wait.reason.type] + (wait.reason.status === null ? '' : ` (HTTP ${wait.reason.status})`) : null;
   const end = wait.until === null ? 'no usable deadline' : `until ${deadline(wait.until)}`;
-  const summary = r.phase === 'incident-update' ? `${agent} — wait updated for ${model}` : `${agent} is waiting on ${model}`;
+  const summary = r.phase === 'incident-update' ? `Wait updated for ${model}` : `Waiting on ${model}`;
   const lines = [`**${summary}** — ${reason ? reason + (wait.until === null ? '; ' : ' ') : ''}${end}`];
   if (wait.previous) lines.push(`**Previous deadline:** ${deadline(wait.previous.until)}`);
   lines.push('**Impact:** No calls to this model while the wait is in effect.' +
