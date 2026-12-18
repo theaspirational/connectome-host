@@ -524,7 +524,10 @@ describe('materialize.sh runs only the closure its Host commit carries', () => {
     const pins = join(repo, 'scripts/pilot/closure/pins.json');
     const original = readFileSync(pins, 'utf8');
     try {
-      writeFileSync(pins, original.replace('"0.27.0"', '"0.27.1"'));
+      // An edit the closure's own tree no longer matches: the pinned Context Manager version.
+      const cm = `"${JSON.parse(original).npm['@animalabs/context-manager'].version}"`;
+      expect(original).toContain(cm);
+      writeFileSync(pins, original.replace(cm, '"0.0.1"'));
       const r = run({});
       expect(r.stderr).toContain('differs from');
       expect(existsSync(r.out)).toBe(false);

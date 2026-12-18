@@ -129,7 +129,7 @@ describe('kv-unified recipe plumbing', () => {
 
     for (const value of [null, 0, 1, 'true', {}, []]) {
       expect(() => validateRecipe(recipe({ ...config(), hysteresisCertificate: value })))
-        .toThrow(/hysteresisCertificate must be a boolean/);
+        .toThrow(/hysteresisCertificate must be true or false, got /);
     }
   });
 
@@ -156,7 +156,7 @@ describe('kv-unified recipe plumbing', () => {
 
     for (const steps of [-1, 65, 1.5, Number.NaN, '4', null]) {
       expect(() => validateRecipe(recipe({ ...config(), policy: { ...config().policy, ageBandSteps: steps } })))
-        .toThrow(/ageBandSteps must be an integer from 0 to 64/);
+        .toThrow(/ageBandSteps must be a whole number from 0 to 64, got /);
     }
     for (const engine of ['leaf', 'DAG', 'subtree ', null, 0]) {
       expect(() => validateRecipe(recipe({ ...config(), engine }))).toThrow(/engine must be "auto", "subtree" or "dag"/);
@@ -164,6 +164,44 @@ describe('kv-unified recipe plumbing', () => {
     for (const mode of ['joint ', 'Joint', 'both', null, true]) {
       expect(() => validateRecipe(recipe({ ...config(), latentDemandMode: mode })))
         .toThrow(/latentDemandMode must be "individual" or "joint"/);
+    }
+  });
+
+  test('forwards the context-manager 0.30 pressure-merge cap and rejects what is not a whole number of 0 or more', () => {
+    for (const pressureMergeMaxCandidates of [0, 1, 16, 64]) {
+      const withCap = { ...config(), pressureMergeMaxCandidates };
+      const built = buildFrameworkStrategy(validateRecipe(recipe(withCap)), 'model', 'UTC') as unknown as {
+        config: { kvUnified: RecipeKvUnifiedConfig };
+      };
+      expect(built.config.kvUnified).toEqual(withCap);
+    }
+    for (const cap of [-1, 1.5, Number.NaN, '16', null, true]) {
+      expect(() => validateRecipe(recipe({ ...config(), pressureMergeMaxCandidates: cap }))).toThrow(/pressureMergeMaxCandidates/);
+    }
+  });
+
+  test('forwards what a change of layout costs (context-manager 0.25.3) and rejects values it would refuse or read as off', () => {
+    const withKeys = {
+      ...config(),
+      policy: { ...config().policy, rewriteLambda: 500 },
+      thinkingLambda: 2,
+      thinkingHalfLifeTokens: 40_000,
+    };
+    const built = buildFrameworkStrategy(validateRecipe(recipe(withKeys)), 'model', 'UTC') as unknown as {
+      config: { kvUnified: RecipeKvUnifiedConfig };
+    };
+    expect(built.config.kvUnified).toEqual(withKeys);
+    // 0 is each price's "off", and reads as written.
+    expect(() => validateRecipe(recipe({ ...config(), policy: { ...config().policy, rewriteLambda: 0 }, thinkingLambda: 0 }))).not.toThrow();
+    for (const bad of [-1, Number.NaN, Number.POSITIVE_INFINITY, '500', null, true]) {
+      expect(() => validateRecipe(recipe({ ...config(), policy: { ...config().policy, rewriteLambda: bad as never } })))
+        .toThrow(/kvUnified\.policy\.rewriteLambda must be a finite number of 0 or more/);
+      expect(() => validateRecipe(recipe({ ...config(), thinkingLambda: bad as never })))
+        .toThrow(/kvUnified\.thinkingLambda must be a finite number of 0 or more/);
+    }
+    for (const bad of [0, -1, Number.NaN, Number.POSITIVE_INFINITY, '40000', null]) {
+      expect(() => validateRecipe(recipe({ ...config(), thinkingLambda: 2, thinkingHalfLifeTokens: bad as never })))
+        .toThrow(/kvUnified\.thinkingHalfLifeTokens must be a finite number above 0/);
     }
   });
 

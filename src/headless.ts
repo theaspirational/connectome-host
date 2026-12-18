@@ -14,10 +14,16 @@
  * path (parent uses the socket, not pipes).  Bun's console.* writes to file
  * descriptors 1 and 2 directly, not through those methods, so console lines
  * go wherever those descriptors point: for a fleet child, the startup.log
- * its parent opened.  PID lives at {DATA_DIR}/headless.pid for parent-side
- * liveness.
+ * its parent opened.  console.error and console.warn lines are written to
+ * headless.log as well, from the moment the data directory is set up (main() buffers them until the log is
+ * open), since /bug reads a headless host's errors from that file; log,
+ * info and debug go to the descriptors only.  headless.log is rolled over
+ * to headless.log.1 past HEADLESS_LOG_MAX_BYTES, one generation kept.  PID
+ * lives at {DATA_DIR}/headless.pid for parent-side liveness.
  *
- * One client at a time.  Client disconnect does NOT exit the process —
+ * One client at a time.  `connectome quarantine` uses a socket of its own,
+ * {DATA_DIR}/quarantine.sock (src/quarantine-operator.ts), and never takes
+ * the client's place.  Client disconnect does NOT exit the process —
  * children stay up across parent restarts and accept the next connection.
  *
  * See docs/fleet-protocol.md for the protocol reference.
@@ -25,20 +31,31 @@
 
 // Keep this module's imports light: the headless tests start a host per test, many at once.
 import { createServer, type Socket, type Server } from 'node:net';
-import { createWriteStream, mkdirSync, existsSync, unlinkSync, writeFileSync, type WriteStream } from 'node:fs';
-import { sessionMarker } from './session-marker.js';
+import { createWriteStream, mkdirSync, existsSync, unlinkSync, writeFileSync, renameSync, statSync, fstatSync, openSync, type WriteStream } from 'node:fs';
+import { takeBootConsole } from './headless-boot-console.js';
+import { sessionMarker, rolloverNotice } from './session-marker.js';
+import { stopFramework } from './stop-framework.js';
 import { join, resolve } from 'node:path';
+import { format } from 'node:util';
 import type { AppContext } from './index.js';
 import type { TraceEvent } from '@animalabs/agent-framework';
 import { type IncomingCommand, matchesSubscription } from './modules/fleet-types.js';
 import { AgentTreeReducer } from './state/agent-tree-reducer.js';
 import { takeRecipeWarnings } from './recipe-warnings.js';
 import { workspaceReadFields } from './workspace-read-result.js';
+import { VIEWER_SHOWS_MOUNTS, namesOutsideMounts } from './workspace-mounts.js';
 import { SELF_RESTART_EXIT_CODE, selfRestart } from './self-restart.js';
 import { RESTART_EXIT_CODE } from './update/contract.js';
 import { hostUpdate } from './update/update.js';
 import { traceFollower } from './piped-turns.js';
 import { corrIdOf, providerWaitIpc } from './provider-wait-ipc.js';
+import {
+  PANEL_OPS_THAT_CHANGE_THE_SESSION, operatorWorkRunning, refusedWhileSwitchQuiesced, refusedWhileSwitching, switchLeftForStop,
+  trackOperatorWork,
+} from './session-switch.js';
+import { STOPPED_READING_MS, watchForStall } from './client-stall.js';
+import { RELEASE_STOP_WAIT_MS, releasesSettled, releasesSettledWithin, serveQuarantineRequests } from './quarantine-operator.js';
+import { quarantineSocketOf } from './quarantine-socket-path.js';
 
 interface HeadlessOptions {
   socketPath?: string;
@@ -63,24 +80,58 @@ const EXITING_FLUSH_MS = 50;
 
 let activeLog: WriteStream | null = null;
 
-/** process.exit drops a stream's pending writes, so the exits made while
- *  headless.log is open wait for this first. */
-export function endHeadlessLog(): Promise<void> {
-  const stream = activeLog;
-  if (!stream) return Promise.resolve();
+/** headless.log is rolled over to headless.log.1 past this, at a start and
+ *  live: nothing else rotates it, and /bug reads the last 4 MiB of it and,
+ *  after a live rollover, of headless.log.1. */
+export const HEADLESS_LOG_MAX_BYTES = 64 * 1024 * 1024;
+
+/** Move a headless.log at or past the cap aside as headless.log.1 (replacing
+ *  the one before), so the file the stream opens starts near empty. ENOENT
+ *  means the file is already gone (an operator deleted it while the host
+ *  ran): nothing to move, and the caller opens a fresh one. Any other error
+ *  is returned for the caller to say once and back off from. */
+function rollOverIfLarge(logPath: string, size?: number): 'moved' | 'gone' | 'below' | Error {
+  try {
+    const bytes = size ?? statSync(logPath).size;
+    if (bytes < HEADLESS_LOG_MAX_BYTES) return 'below';
+    renameSync(logPath, `${logPath}.1`);
+    return 'moved';
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === 'ENOENT') return size === undefined ? 'below' : 'gone';
+    return err instanceof Error ? err : new Error(String(err));
+  }
+}
+
+/** Streams a live rollover retired, each settled when closed or failed:
+ *  endHeadlessLog waits for them too, since process.exit would drop the
+ *  lines still queued for headless.log.1. */
+const retiring = new Set<Promise<void>>();
+
+/** Wait for a stream's lines to be written, under `limitMs`; false on the limit. */
+function settled(stream: WriteStream, limitMs: number): Promise<boolean> {
   return new Promise((done) => {
-    const limit = setTimeout(() => {
-      // This reaches the process's own stderr: under Bun console.error
-      // writes there directly, and under Node through the redirect, which
-      // sends what's written once the log has ended there.
-      console.error(`[host] headless.log hadn't taken its last lines after ${LOG_FLUSH_LIMIT_MS / 1000} s, so this exit goes ahead without them`);
-      done();
-    }, LOG_FLUSH_LIMIT_MS);
-    stream.end(() => { clearTimeout(limit); done(); });
+    const limit = setTimeout(() => done(false), limitMs);
+    stream.end(() => { clearTimeout(limit); done(true); });
   });
 }
 
-export async function runHeadless(app: AppContext, argv: string[] = []): Promise<void> {
+/** process.exit drops a stream's pending writes, so the exits made while
+ *  headless.log is open wait for this first. */
+export async function endHeadlessLog(): Promise<void> {
+  const stream = activeLog;
+  if (!stream && retiring.size === 0) return;
+  const limit = new Promise<false>((r) => setTimeout(() => r(false), LOG_FLUSH_LIMIT_MS));
+  // The active stream and any a live rollover retired, all under one limit.
+  const all = Promise.all([...retiring, ...(stream ? [settled(stream, LOG_FLUSH_LIMIT_MS)] : [])]).then(() => true as const);
+  if (!(await Promise.race([all, limit]))) {
+    // This reaches the process's own stderr: under Bun console.error
+    // writes there directly, and under Node through the redirect, which
+    // sends what's written once the log has ended there.
+    console.error(`[host] headless.log hadn't taken its last lines after ${LOG_FLUSH_LIMIT_MS / 1000} s, so this exit goes ahead without them`);
+  }
+}
+
+export async function runHeadless(app: AppContext, argv: string[] = [], testing: { stoppedReadingMs?: number; releaseStopWaitMs?: number } = {}): Promise<void> {
   const opts = parseHeadlessArgs(argv);
   const dataDir = resolve(process.env.DATA_DIR || './data');
   const socketPath = opts.socketPath ?? join(dataDir, 'ipc.sock');
@@ -91,27 +142,197 @@ export async function runHeadless(app: AppContext, argv: string[] = []): Promise
   selfRestart.attachHeadless();
 
   // Bun's console.* bypasses these methods and writes to descriptors 1 and 2,
-  // which for a fleet child are its startup.log, so console lines from
-  // framework code land there, not here.
+  // which for a fleet child are its startup.log; console.error and
+  // console.warn are routed here as well, below.
   //
   // Match the real process.stdout.write overload signature so libraries
   // passing (chunk, cb) or (chunk, encoding, cb) for backpressure /
   // flush confirmation don't have their callbacks silently swallowed.
-  const logStream: WriteStream = createWriteStream(logPath, { flags: 'a' });
-  activeLog = logStream;
-  logStream.write(`\n${sessionMarker(new Date())}\n`);
-  type StdWrite = typeof process.stdout.write;
-  // Once endHeadlessLog has ended the stream, such a line goes to the
-  // process's own stderr instead, whichever stream it was written to:
-  // writing it to the ended stream would make the stream error, drop the
-  // lines still pending and, with nothing listening, end the process.
+  const atStart = rollOverIfLarge(logPath);
+  // The file is opened here, synchronously, so the stream has its fd before
+  // anything can rename the path: a stream still opening when a start's own
+  // first lines crossed the cap would open the new headless.log instead and
+  // put this run's marker in the file the rollover moved aside.
+  type OpenLog = { stream: WriteStream; fd: number };
+  const openLog = (): OpenLog | Error => {
+    try {
+      const fd = openSync(logPath, 'a');
+      const stream = createWriteStream(logPath, { fd });
+      // Given an fd, Bun leaves the stream's path unset; set it, so what reads
+      // a stream's path (the shutdown fixtures among them) sees the log's.
+      if (stream.path === undefined) Object.defineProperty(stream, 'path', { value: logPath, configurable: true });
+      return { stream, fd };
+    } catch (err) {
+      return err instanceof Error ? err : new Error(String(err));
+    }
+  };
+  // Once endHeadlessLog has ended the stream, or while the file couldn't be
+  // opened, a line goes to the process's own stderr instead, whichever
+  // stream it was written to: writing it to the ended stream would make the
+  // stream error, drop the lines still pending and, with nothing listening,
+  // end the process.
   const toStderr = process.stderr.write.bind(process.stderr) as (...args: unknown[]) => boolean;
+  // Set while writeLog takes a line the console already printed (the wrapper
+  // below, and the boot replay): with no file open, such a line is counted
+  // toward the reopen and not mirrored to stderr a second time (R5-2).
+  let alreadyPrinted = false;
+  const writeLogPrinted = (text: string): void => {
+    alreadyPrinted = true;
+    try { writeLog(text); } finally { alreadyPrinted = false; }
+  };
+  const RETRY_STEP = 1024 * 1024;
+  // The file the lines go to, or null while there is none: a start whose
+  // open failed (R4-2: a headless.log another user owns, say) runs without
+  // it rather than not at all — fail-fast would make a restart-always
+  // supervisor loop on a file nobody is reading — and tries again a MiB on.
+  let logStream: WriteStream | null = null;
+  let logFd = -1;
+  let logBytes = 0;
+  // Lines the log takes, counted toward the cap: the marker and notices too.
+  const put = (text: string): void => {
+    logBytes += Buffer.byteLength(text);
+    if (logStream) logStream.write(text); else toStderr(text);
+  };
+  const openSession = (): void => { put(`\n${sessionMarker(new Date())}\n`); };
+  // A reopen the log owes (R4-3): the path was moved aside at the cap, or
+  // is no longer the open file (deleted, or moved by something else), or
+  // the start's open failed. Its own state, apart from the rename's
+  // backoff: while set, each RETRY_STEP tries openLog() alone — no rename —
+  // and the notice written on success is the cause's.
+  type Reopen = { cause: 'moved' | 'gone' | 'unopened'; crossedAt: number; said: boolean };
+  let reopen: Reopen | null = null;
+  let retryAt = 0;
+  // After a rename that failed for a reason other than the file being gone,
+  // said once, and tried again only another MiB on: not at every line.
+  let retryRolloverAt = HEADLESS_LOG_MAX_BYTES;
+  // Once a MiB, whether the path is still the open file (R4-4): one an
+  // operator deleted, or a rotator moved, while the host ran is opened anew,
+  // rather than written to under a name that is no longer headless.log.
+  let checkPathAt = RETRY_STEP;
+  /** Whether logPath is the file the stream writes: same device and inode.
+   *  false when the path is gone or another file; a stat that fails otherwise
+   *  counts as ours, rather than reopen on a passing error. */
+  const pathIsOurs = (): boolean => {
+    if (logFd < 0) return false;
+    try {
+      const atPath = statSync(logPath);
+      const open = fstatSync(logFd);
+      return atPath.dev === open.dev && atPath.ino === open.ino;
+    } catch (err) {
+      return (err as NodeJS.ErrnoException).code !== 'ENOENT';
+    }
+  };
+  /** The bytes the open file holds plus what is queued for it: what the count
+   *  would be if nothing had been taken from the file under the host. */
+  const fileBytes = (fd: number, stream: WriteStream | null): number => {
+    try { return fstatSync(fd).size + (stream?.writableLength ?? 0); } catch { return logBytes; }
+  };
+  /** A file truncated under the host (copytruncate, say) is smaller than the
+   *  count says: take the file's word, so the cap and the notices describe the
+   *  file and not the bytes this run has written (R5-1). A truncation is a
+   *  drop of the file's whole size; a few bytes the stream has handed to the
+   *  OS but fstat doesn't show yet are not, so only a gap past a MiB counts. */
+  const resyncCount = (): void => {
+    const real = fileBytes(logFd, logStream);
+    if (logBytes - real > RETRY_STEP) logBytes = real;
+  };
+  /** Retire the open stream once its pending lines are written, which
+   *  endHeadlessLog waits for (retiring): after a live rollover the open
+   *  file keeps its name's new place, headless.log.1. */
+  const retire = (old: WriteStream): void => {
+    const done = new Promise<void>((r) => { old.once('close', r); old.once('error', () => r()); });
+    retiring.add(done); void done.then(() => retiring.delete(done));
+    old.end();
+  };
+  /** Try the open a reopen owes; on failure say so once and try again a MiB on. */
+  const tryReopen = (firstBytes: number): void => {
+    const owed = reopen!;
+    const next = openLog();
+    if (next instanceof Error) {
+      retryAt = logBytes + RETRY_STEP;
+      if (!owed.said) {
+        owed.said = true;
+        const after = owed.cause === 'moved' ? 'it was moved to headless.log.1' : owed.cause === 'gone' ? 'it was deleted or moved' : 'this start';
+        put(`[${new Date().toISOString()}] headless.log couldn't be opened after ${after} (${next.message}); ${logStream ? 'still writing to the old file' : 'writing to stderr'}, trying again every ${RETRY_STEP} bytes\n`);
+      }
+      return;
+    }
+    // What this run wrote while the reopen was owed: on stderr for a start
+    // that never opened the file, which the notice says (R5-3).
+    const before = logBytes - firstBytes;
+    if (logStream) retire(logStream);
+    logStream = next.stream;
+    logFd = next.fd;
+    activeLog = logStream;
+    // The count starts at what the file holds — 0 for a fresh one, the whole
+    // file for one that was unopenable and is back — plus this line.
+    logBytes = fileBytes(logFd, null) + firstBytes;
+    retryRolloverAt = HEADLESS_LOG_MAX_BYTES;
+    checkPathAt = logBytes + RETRY_STEP;
+    reopen = null;
+    openSession();
+    const notice = owed.cause === 'moved' ? rolloverNotice(owed.crossedAt)
+      : owed.cause === 'gone' ? 'headless.log was gone (deleted, or moved by something other than the host) and was opened anew'
+      : `headless.log is open from here; the ${before} bytes of lines before this went to stderr`;
+    put(`[${new Date().toISOString()}] ${notice}\n`);
+  };
+  const first = openLog();
+  if (first instanceof Error) {
+    toStderr(`[host] headless.log couldn't be opened (${first.message}); the host runs with its log lines on stderr and tries the file again every ${RETRY_STEP} bytes\n`);
+    reopen = { cause: 'unopened', crossedAt: 0, said: true };
+    retryAt = RETRY_STEP;
+  } else {
+    logStream = first.stream;
+    logFd = first.fd;
+    activeLog = logStream;
+    logBytes = (() => { try { return fstatSync(logFd).size; } catch { return 0; } })();
+    if (atStart instanceof Error) retryRolloverAt = logBytes + RETRY_STEP;
+    checkPathAt = logBytes + RETRY_STEP;
+  }
+  openSession();
+  type StdWrite = typeof process.stdout.write;
   const writeLog = (
     chunk: string | Uint8Array,
     encodingOrCb?: BufferEncoding | ((err?: Error | null) => void),
     cb?: (err?: Error | null) => void,
   ): boolean => {
-    if (logStream.writableEnded) return toStderr(chunk, encodingOrCb, cb);
+    if (logStream?.writableEnded) return toStderr(chunk, encodingOrCb, cb);
+    const length = typeof chunk === 'string' ? Buffer.byteLength(chunk) : chunk.byteLength;
+    logBytes += length;
+    if (reopen) {
+      if (logBytes >= retryAt) tryReopen(length);
+    } else if (logBytes >= retryRolloverAt) {
+      // At the cap: the host moves the file aside only while the path is
+      // still its own file, so it never renames one a rotator put there;
+      // a path that isn't ours is reopened as a deleted one, no rollover.
+      if (!pathIsOurs()) {
+        reopen = { cause: 'gone', crossedAt: logBytes, said: false };
+        tryReopen(length);
+      } else if ((resyncCount(), logBytes < retryRolloverAt)) {
+        // Truncated under the host since the last check: not at the cap after all.
+      } else {
+        const rolled = rollOverIfLarge(logPath, logBytes);
+        if (rolled === 'moved' || rolled === 'gone') {
+          // A resident up for weeks reaches the cap live: a new file takes
+          // the lines from here, with a marker of its own and a notice /bug
+          // reads headless.log.1 on; the open file is retired at its new name.
+          reopen = { cause: rolled, crossedAt: logBytes, said: false };
+          tryReopen(length);
+        } else if (rolled instanceof Error) {
+          retryRolloverAt = logBytes + RETRY_STEP;
+          put(`[${new Date().toISOString()}] headless.log is past ${HEADLESS_LOG_MAX_BYTES} bytes and couldn't be moved to headless.log.1 (${rolled.message}); trying again in ${RETRY_STEP} bytes\n`);
+        }
+      }
+    } else if (logBytes >= checkPathAt) {
+      checkPathAt = logBytes + RETRY_STEP;
+      if (!pathIsOurs()) {
+        reopen = { cause: 'gone', crossedAt: logBytes, said: false };
+        tryReopen(length);
+      } else {
+        resyncCount();
+      }
+    }
+    if (!logStream) return alreadyPrinted ? true : toStderr(chunk, encodingOrCb, cb);
     return typeof encodingOrCb === 'function'
       ? logStream.write(chunk, encodingOrCb)
       : logStream.write(chunk, encodingOrCb as BufferEncoding, cb);
@@ -126,13 +347,50 @@ export async function runHeadless(app: AppContext, argv: string[] = []): Promise
   } as StdWrite;
   process.stdout.write = makeRedirect();
   process.stderr.write = makeRedirect();
-
   const log = (msg: string): void => {
     writeLog(`[${new Date().toISOString()}] ${msg}\n`);
   };
 
   log(`headless start pid=${process.pid} dataDir=${dataDir} socket=${socketPath}`);
-  for (const warning of takeRecipeWarnings()) log(`warning: ${warning}`);
+  if (atStart === 'moved') log(`headless.log was over ${HEADLESS_LOG_MAX_BYTES} bytes and was moved to headless.log.1`);
+  else if (atStart instanceof Error) log(`headless.log is over ${HEADLESS_LOG_MAX_BYTES} bytes and couldn't be moved to headless.log.1: ${atStart.message}`);
+  const recipeWarnings = takeRecipeWarnings();
+
+  // Bun's console writes to the descriptors itself (above), so what the host
+  // and agent-framework say through console.error and console.warn never
+  // reached this log, and /bug, which reads this log in headless mode for
+  // its host-error tags and shapes, saw none of it. What was said while the
+  // host booted, which main() buffered (headless-boot-console.ts: an MCPL
+  // server that failed to connect, an update audit), is written first, after
+  // the session marker, so /bug counts it as this run's; from here each line
+  // is written as it is said. Each still prints where it went: the
+  // supervisor's stderr, or a fleet child's startup.log, which its parent
+  // quotes on a failed launch. Taking the buffer puts the console methods
+  // back as they were, so `print` here is what they were before the capture.
+  // Once the log has ended, the print alone: writeLog would print it again.
+  const boot = takeBootConsole();
+  // A recipe warning is noted for this log (noteRecipeWarning) and, by most
+  // producers, said through console.warn as the same text, so it is in the
+  // boot buffer too. It is written once, as `warning: …`, where its console
+  // line stands, so the log keeps the order things were said in; one boot
+  // line per noting, so a text said twice and noted once keeps its second
+  // line. A warning noted and never said (one printed through console.log)
+  // is written after the boot lines.
+  const noted = new Map<string, number>();
+  for (const warning of recipeWarnings) noted.set(warning, (noted.get(warning) ?? 0) + 1);
+  for (const line of boot.lines) {
+    const left = noted.get(line) ?? 0;
+    if (left > 0) { noted.set(line, left - 1); log(`warning: ${line}`); } else writeLogPrinted(`${line}\n`);
+  }
+  for (const [warning, left] of noted) for (let i = 0; i < left; i++) log(`warning: ${warning}`);
+  if (boot.dropped > 0) log(`${boot.dropped} more console lines were said while the host booted than the ${boot.lines.length} kept above`);
+  for (const level of ['error', 'warn'] as const) {
+    const print = console[level];
+    console[level] = (...args: unknown[]) => {
+      if (!logStream?.writableEnded) writeLogPrinted(`${format(...args)}\n`);
+      print(...args);
+    };
+  }
 
   // A previous instance that crashed without unlinking its socket would make
   // listen() fail with EADDRINUSE.
@@ -151,9 +409,10 @@ export async function runHeadless(app: AppContext, argv: string[] = []): Promise
     log(`pid file write failed: ${String(err)}`);
   }
 
-  let shuttingDown = false;
-
   let currentClient: Socket | null = null;
+  let stalling: (() => void) | null = null;
+  const superseded = new WeakSet<Socket>();
+  const stoppedReadingMs = testing.stoppedReadingMs ?? STOPPED_READING_MS;
   // Framework events from before the first client connected, sent to it on
   // connect so a parent that attaches after the boot still hears it (the
   // restart notices a re-created tune-out epoch or an ended fork leave).
@@ -179,6 +438,8 @@ export async function runHeadless(app: AppContext, argv: string[] = []): Promise
   let hadAtLeastOneInference = false;
   let idleEmitted = false;
   let idleSince = 0;
+  let turnWorkDoneSince = 0;
+  let turnWorkDoneEmitted = true;
   let exitSince = 0;
 
   const FILTER_EXEMPT = new Set<string>([
@@ -192,6 +453,7 @@ export async function runHeadless(app: AppContext, argv: string[] = []): Promise
     'update-response',
     'provider-wait-response',
     'command-output',
+    'command-done',
   ]);
 
   function emit(event: Record<string, unknown>, direct = false): void {
@@ -201,7 +463,7 @@ export async function runHeadless(app: AppContext, argv: string[] = []): Promise
     const type = typeof event.type === 'string' ? event.type : '';
     if (!direct && !FILTER_EXEMPT.has(type) && !matchesSubscription(type, subscription)) return;
     try {
-      currentClient.write(JSON.stringify({ ...event, ts: Date.now() }) + '\n');
+      if (!currentClient.write(JSON.stringify({ ...event, ts: Date.now() }) + '\n')) stalling?.();
     } catch (err) {
       log(`emit failed for type=${type}: ${String(err)}`);
     }
@@ -218,6 +480,14 @@ export async function runHeadless(app: AppContext, argv: string[] = []): Promise
   seedTree();
   const startedAt = Date.now();
 
+  const primaryAgentName = app.agentName;
+  const subagentModule = () => app.framework.getAllModules().find((m) => m.name === 'subagent') as
+    | { getConcurrencyStatus(): { active: number; queued: number }; isSubagentAgent(name: string): boolean }
+    | undefined;
+  const subagentOf = (event: unknown): boolean => {
+    const agentName = (event as { agentName?: unknown }).agentName;
+    return typeof agentName === 'string' && subagentModule()?.isSubagentAgent(agentName) === true;
+  };
   // The boot comes first: main() holds what create() replays and what
   // start() emitted before this sink existed (registry restore, work a stop
   // cut off, resumed tune-out epochs), so the tree sees the boot whole. No
@@ -236,20 +506,73 @@ export async function runHeadless(app: AppContext, argv: string[] = []): Promise
     }
     emit(event);
   };
+  // agent-framework traces inference:completed also when an end-turn tool
+  // ends a stream after its tool round, traces inference:stream_resumed only
+  // when it gives a live stream its tool results, marks a start `silent`
+  // for a wake that must not surface prose (a silent heartbeat), and traces
+  // an empty text token of its own to discard a refused attempt's text;
+  // membrane's streams give no empty text chunk.
+  let currentSpeech = '';
+  let roundOpen = false;
+  let silentStream = false;
+
+  const idleTrace = (event: unknown): void => {
+    const t = (event as { type?: string }).type;
+    const agentName = (event as { agentName?: string }).agentName;
+
+    if (t === 'process:completed') {
+      textsProcessing.delete((event as { processEvent?: unknown }).processEvent);
+    } else if (t === 'inference:started') {
+      hadAtLeastOneInference = true;
+      idleEmitted = false;
+      idleSince = 0;
+      if (!subagentOf(event)) {
+        turnWorkDoneEmitted = false;
+        turnWorkDoneSince = 0;
+      }
+      exitSince = 0;
+      if (agentName === primaryAgentName) {
+        currentSpeech = '';
+        silentStream = (event as { silent?: unknown }).silent === true;
+        roundOpen = !silentStream;
+      }
+    } else if (t === 'inference:tokens' && agentName === primaryAgentName) {
+      const { content, blockType } = event as { content?: string; blockType?: string };
+      if (blockType === 'text') currentSpeech = content === '' ? '' : currentSpeech + (content ?? '');
+    } else if (t === 'inference:stream_resumed' && agentName === primaryAgentName) {
+      roundOpen = !silentStream;
+    } else if (t === 'inference:tool_calls_yielded' && agentName === primaryAgentName) {
+      currentSpeech = '';
+      roundOpen = false;
+    } else if (t === 'inference:completed' && agentName === primaryAgentName) {
+      if (roundOpen) emit({ type: 'inference:speech', agentName, content: currentSpeech });
+      currentSpeech = '';
+      roundOpen = false;
+    }
+  };
   let traced = app.framework;
   const forwarding = traceFollower(forwardTrace, { replay: true });
+  const idling = traceFollower(idleTrace);
   // The hold stays subscribed to the boot framework, so its traces stop
-  // here once a session switch replaces that framework.
+  // here once a session switch replaces that framework. The idle follower
+  // takes it too, so a turn the framework ran before this sink existed ends
+  // in an idle: agent-framework 0.30.0 starts its event loop, and drops what
+  // create() replays, in start() (src/framework.ts:5110-5127 at v0.30.0), so an
+  // inference:started the hold carries is a turn of this process's own boot.
   const bootFramework = traced;
   if (app.bootTraces) {
-    const lost = app.bootTraces.handOver((traceEvent) => {
-      if (traced === bootFramework) forwardTrace(traceEvent);
+    const { lost, lostStarts } = app.bootTraces.handOver((traceEvent) => {
+      if (traced !== bootFramework) return;
+      forwardTrace(traceEvent);
+      idleTrace(traceEvent);
     });
     bootDropped += lost;
+    for (const start of lostStarts) idleTrace(start);
   } else {
     forwarding.follow(traced);
+    idling.follow(traced);
   }
-  const followers = [forwarding];
+  const followers = [forwarding, idling];
   const followFramework = (): void => {
     if (app.framework === traced) return;
     traced = app.framework;
@@ -353,13 +676,20 @@ export async function runHeadless(app: AppContext, argv: string[] = []): Promise
         hadAtLeastOneInference = true;
         idleEmitted = false;
         idleSince = 0;
+        turnWorkDoneEmitted = false;
+        turnWorkDoneSince = 0;
         exitSince = 0;
         const content = cmd.content;
         const deliver = () => pushText({
           type: 'external-message',
-          // Only an attached interactive terminal receives ordinary prose.
-          // Fleet wakes keep their channel-less IPC delivery note.
-          source: cmd.terminal === true && !app.pilotReviewItinerary ? 'tui' : 'headless',
+          // Only an attached interactive terminal receives ordinary prose, and
+          // a console line comes as batch mode's do. Fleet wakes keep their
+          // channel-less IPC delivery note, as does every text under a Pilot
+          // review itinerary.
+          source: app.pilotReviewItinerary ? 'headless'
+            : cmd.terminal === true ? 'tui'
+            : cmd.from === 'console' ? 'cli'
+            : 'headless',
           content,
           metadata: {},
           triggerInference: true,
@@ -373,28 +703,48 @@ export async function runHeadless(app: AppContext, argv: string[] = []): Promise
       case 'command': {
         if (typeof cmd.command !== 'string') {
           log('command rejected: command must be string');
+          if (typeof cmd.corrId === 'string') reply({ type: 'command-done', corrId: cmd.corrId, error: 'command must be a string' });
           return;
         }
-        const { handleCommand } = await import('./commands.js');
-        const result = handleCommand(cmd.command, app);
-        for (const line of result.lines) {
-          reply({ type: 'command-output', text: line.text, style: line.style ?? null });
-        }
-        if (result.asyncWork) {
-          const followUp = await result.asyncWork;
-          for (const line of followUp.lines) {
-            reply({ type: 'command-output', text: line.text, style: line.style ?? null });
+        const corrId = typeof cmd.corrId === 'string' ? cmd.corrId : undefined;
+        const output = (text: string, style: string | null | undefined): void =>
+          reply({ type: 'command-output', text, style: style ?? null, ...(corrId === undefined ? {} : { corrId }) });
+        let quit = false;
+        let failed: string | undefined;
+        let refused = false;
+        try {
+          const { handleCommand } = await import('./commands.js');
+          // A fleet parent's fleet--command says so; any other comes from a
+          // client of this socket. The operator log names which.
+          const result = handleCommand(cmd.command, app, {
+            requester: { via: cmd.from === 'fleet' ? 'fleet' : 'headless' },
+            typed: typeof cmd.typed === 'string' ? cmd.typed : undefined,
+          });
+          for (const line of result.lines) output(line.text, line.style);
+          refused = result.refused === true;
+          if (result.asyncWork) {
+            const followUp = await result.asyncWork;
+            for (const line of followUp.lines) output(line.text, line.style);
+            refused = followUp.refused === true;
+          }
+          if (result.switchToSessionId) {
+            const switched = await app.switchSession(result.switchToSessionId);
+            output(switched ? 'Session switched.' : switchLeftForStop(app.sessionManager.getActiveSession()), 'system');
+          }
+          quit = result.quit === true;
+        } catch (error) {
+          failed = error instanceof Error ? error.message : String(error);
+          throw error;
+        } finally {
+          if (corrId !== undefined) {
+            reply({ type: 'command-done', corrId, ...(failed === undefined ? {} : { error: failed }), ...(refused ? { refused: true } : {}) });
           }
         }
-        if (result.switchToSessionId) {
-          await app.switchSession(result.switchToSessionId);
-          reply({ type: 'command-output', text: 'Session switched.', style: 'system' });
-        }
-        if (result.quit && requester === terminalClient) {
+        if (quit && requester === terminalClient) {
           requester.end();
           return;
         }
-        if (result.quit) {
+        if (quit) {
           await gracefulShutdown('command:/quit');
         }
         return;
@@ -488,6 +838,10 @@ export async function runHeadless(app: AppContext, argv: string[] = []): Promise
           return;
         }
         const LIMIT = 5000;
+        if (namesOutsideMounts(cmd.path)) {
+          reply({ type: 'workspace-file-snapshot', corrId: cmd.corrId, path: cmd.path, totalLines: 0, fromLine: 1, toLine: 0, content: '', truncated: false, error: VIEWER_SHOWS_MOUNTS });
+          return;
+        }
         try {
           const result = await mod.handleToolCall({
             name: 'read', input: { path: cmd.path, limit: LIMIT }, id: `headless-read-${Date.now()}`,
@@ -516,16 +870,30 @@ export async function runHeadless(app: AppContext, argv: string[] = []): Promise
       }
       case 'panel-request': {
         const op = typeof cmd.op === 'string' ? cmd.op : '';
-        const { runPanelOp } = await import('./web/panel-data.js');
-        const result = await runPanelOp(app, op, cmd.params ?? {});
+        const changes = PANEL_OPS_THAT_CHANGE_THE_SESSION.has(op);
+        const refused = changes ? refusedWhileSwitching(app, op) ?? refusedWhileSwitchQuiesced(app, op) : null;
+        if (refused) {
+          reply({ type: 'panel-response', corrId: cmd.corrId, op, ok: false, error: refused, status: 409 });
+          return;
+        }
+        const running = import('./web/panel-data.js').then(({ runPanelOp }) => runPanelOp(app, op, cmd.params ?? {}));
+        const result = await (changes ? trackOperatorWork(app, op, running) : running);
         reply({ type: 'panel-response', corrId: cmd.corrId, op, ...result });
         return;
       }
       case 'update-request': {
-        const { answerSwitchRequest } = await import('./update/quiesce.js');
+        const asked = (cmd.request as { op?: unknown } | null)?.op;
+        const refused = asked === 'quiesce' ? refusedWhileSwitching(app, "the release switch's quiesce") : null;
+        if (refused) {
+          reply({ type: 'update-response', corrId: cmd.corrId, ok: false, error: refused });
+          return;
+        }
+        const answering = import('./update/quiesce.js').then(({ answerSwitchRequest }) => answerSwitchRequest(app.framework, cmd.request));
         try {
-          const data = await answerSwitchRequest(app.framework, cmd.request);
-          reply({ type: 'update-response', corrId: cmd.corrId, ok: true, data });
+          const data = await (asked === 'quiesce' ? trackOperatorWork(app, "the release switch's quiesce", answering) : answering);
+          const turnWork = data.drained === true && turnWorkInFlight() ? ['turn work'] : [];
+          const inFlight = asked === 'quiesce' ? [...turnWork, ...workBesideTurns()] : [];
+          reply({ type: 'update-response', corrId: cmd.corrId, ok: true, data: inFlight.length > 0 ? { ...data, inFlight } : data });
         } catch (error) {
           reply({ type: 'update-response', corrId: cmd.corrId, ok: false, error: error instanceof Error ? error.message : String(error) });
         }
@@ -562,16 +930,28 @@ export async function runHeadless(app: AppContext, argv: string[] = []): Promise
     }
   }
 
-  const quietButScripts = (): boolean => {
-    if (app.switching || textsProcessing.size > 0) return false;
+  // An agent's status reads idle while its turn assembles and while it waits
+  // to retry (agent-framework 0.30.0), so turn work also reads what the
+  // framework counts as alive.
+  const turnWorkInFlight = (): boolean => {
+    const subagents = subagentModule();
+    const own = (name: string) => !subagents?.isSubagentAgent(name);
+    if (app.framework.getAllAgents().some((a) => own(a.name) && a.state.status !== 'idle')) return true;
     const host = app.framework.getHostModeStatus();
-    if (!host.drained || host.gatedRequests > 0) return false;
-    if (app.framework.getQueueDepth() > 0) return false;
-    const subagents = (app.framework.getAllModules().find((m) => m.name === 'subagent') as
-      | { getConcurrencyStatus(): { active: number; queued: number } }
-      | undefined)?.getConcurrencyStatus();
-    return !subagents || (subagents.active === 0 && subagents.queued === 0);
+    return textsProcessing.size > 0 || host.activeTurnAgents.some(own) || host.parkedAdmissions > 0 ||
+      host.gatedRequests > 0 || app.framework.getQueueDepth() > 0;
   };
+  const workBesideTurns = (): string[] => {
+    const subagents = subagentModule()?.getConcurrencyStatus();
+    return [
+      ...(app.switching ? ['a session switch'] : []),
+      ...(operatorWorkRunning(app) ? ['an operator\'s work'] : []),
+      ...(app.credentials?.actionInFlight() === true ? ['a credential action'] : []),
+      ...(subagents && (subagents.active > 0 || subagents.queued > 0) ? ['subagent runs'] : []),
+    ];
+  };
+  const quietButScripts = (): boolean =>
+    !turnWorkInFlight() && workBesideTurns().length === 0 && app.framework.getHostModeStatus().drained;
   const nothingInFlight = (): boolean =>
     quietButScripts() && app.framework.getHostModeStatus().backgroundScripts === 0;
 
@@ -580,9 +960,14 @@ export async function runHeadless(app: AppContext, argv: string[] = []): Promise
   const server: Server = createServer((socket) => {
     if (currentClient) {
       log('new client connecting; closing previous client');
+      superseded.add(currentClient);
       try { currentClient.end(); } catch { }
     }
     currentClient = socket;
+    stalling = watchForStall(socket, stoppedReadingMs, (unsent) => {
+      log(`${superseded.has(socket) ? 'superseded client' : 'client'} hadn't taken what was queued for it within ${stoppedReadingMs / 1000} s; closed with ${unsent} bytes unsent`);
+      socket.destroy();
+    });
     log('client connected');
 
     subscription = new Set<string>(['*']);
@@ -638,6 +1023,13 @@ export async function runHeadless(app: AppContext, argv: string[] = []): Promise
     // Send ready event as soon as the socket is live.  The framework was
     // already started before runHeadless was invoked, so 'ready' here means
     // the IPC channel is open and the framework is accepting events.
+    const turnWork = turnWorkInFlight();
+    if (turnWork) {
+      turnWorkDoneEmitted = false;
+      turnWorkDoneSince = 0;
+      idleSince = 0;
+      exitSince = 0;
+    }
     if (hadAtLeastOneInference && idleEmitted &&
       !(app.framework.getAllAgents().every((a) => a.state.status === 'idle') && quietButScripts())) {
       // Work in flight that started no turn: the quiet after it is a new idle.
@@ -651,6 +1043,8 @@ export async function runHeadless(app: AppContext, argv: string[] = []): Promise
       dataDir,
       recipe: app.recipe.name,
       idle: hadAtLeastOneInference && idleEmitted,
+      turnWork,
+      agent: primaryAgentName,
     });
 
     // The first client then hears the boot it missed, oldest first and each
@@ -670,6 +1064,13 @@ export async function runHeadless(app: AppContext, argv: string[] = []): Promise
     log(`server error: ${String(err)}`);
   });
 
+  // connectome quarantine's own socket, asked to listen before ipc.sock: its connections never become currentClient.
+  // A --socket-path naming its path keeps it for ipc.sock, as before there was one.
+  const quarantinePath = quarantineSocketOf(dataDir);
+  const closeQuarantineSocket = resolve(quarantinePath) === resolve(socketPath)
+    ? (log(`quarantine socket not opened: --socket-path ${socketPath} is its path, and ipc.sock keeps it`), () => {})
+    : serveQuarantineRequests(app, quarantinePath, { pid: process.pid, recipe: app.recipe.name }, log, stoppedReadingMs);
+
   await new Promise<void>((resolveListen, rejectListen) => {
     server.listen(socketPath, () => {
       log(`socket listening at ${socketPath}`);
@@ -679,23 +1080,41 @@ export async function runHeadless(app: AppContext, argv: string[] = []): Promise
   });
 
   async function gracefulShutdown(reason: string, cleanExitCode = 0): Promise<void> {
-    if (shuttingDown) return;
-    shuttingDown = true;
+    if (app.stopping) return;
+    // The host is stopping: a session switch under way goes no further, and
+    // a bare /newtopic writing its summary stores nothing.
+    app.stopping = true;
     // IPC remains live for the exiting flush. Withdraw Pilot admission and
     // abort its guarded transport before acknowledging any shutdown path.
     app.pilotReviewItinerary?.close();
     app.closePilotPreview?.();
+    const switchUnderWay = app.switching ? app.switchSettled : undefined;
     log(`shutdown: ${reason}`);
     emit({ type: 'lifecycle', phase: 'exiting', reason });
 
     await new Promise((r) => setTimeout(r, EXITING_FLUSH_MS));
 
     let exitCode = cleanExitCode;
-    try { await app.framework.stop(); } catch (err) {
+    if (switchUnderWay) {
+      if (app.switching) log('waiting for the session switch under way to settle, so what it made can be stopped');
+      if ((await switchUnderWay).madeStopFailed) exitCode = 1;
+    }
+    if (releasesSettled(app)) {
+      // Bounded: a release stuck on the compression-state lock mustn't keep the stop from ever stopping the framework.
+      const releaseStopWaitMs = testing.releaseStopWaitMs ?? RELEASE_STOP_WAIT_MS;
+      log('waiting for the quarantine release under way to answer, so the stop doesn\'t cut it off');
+      if (await releasesSettledWithin(app, releaseStopWaitMs) === 'timed-out') {
+        exitCode = 1;
+        log(`quarantine release failed to answer within ${releaseStopWaitMs / 1000} s of the stop; ` +
+          'stopping anyway, so whether it cleared that generation is unknown');
+      }
+    }
+    try { await stopFramework(app.framework); } catch (err) {
       exitCode = 1;
       log(`framework.stop() failed: ${String(err)}`);
     }
     try { server.close(); } catch (err) { log(`server.close() failed: ${String(err)}`); }
+    closeQuarantineSocket();
     try { if (existsSync(socketPath)) unlinkSync(socketPath); } catch (err) { log(`socket unlink failed: ${String(err)}`); }
     try { if (existsSync(pidPath)) unlinkSync(pidPath); } catch (err) { log(`pid unlink failed: ${String(err)}`); }
     selfRestart.recordExit(reason, exitCode);
@@ -708,6 +1127,7 @@ export async function runHeadless(app: AppContext, argv: string[] = []): Promise
   hostUpdate.attachStop({
     supervised: true,
     stop: (reason, farewell) => { log(farewell); void gracefulShutdown(reason, RESTART_EXIT_CODE); },
+    stopping: () => app.stopping === true,
   });
 
   // `lifecycle:idle` fires once quiet follows an inference:started or a text, so the
@@ -717,59 +1137,46 @@ export async function runHeadless(app: AppContext, argv: string[] = []): Promise
   // (agent-framework 0.28.0). --exit-when-idle, and an armed self-restart,
   // which exits 75 instead, also wait for scripts: they shut down once
   // nothing at all has been in flight for the same 500 ms.
-  //
-  // `inference:speech` fires once per "final" inference round — the round
-  // that completed without yielding tool calls.  It carries the accumulated
-  // speech text, letting the parent implement fleet--relay without having
-  // to subscribe to the whole token stream.
   {
     const IDLE_CONFIRM_MS = 500;
-    const primaryAgentName = app.recipe.agent.name ?? 'agent';
+    let lastTryLogged = '';
+    const logTry = (since: string, text: string) => {
+      if (`${since} ${text}` !== lastTryLogged) log(`[update] ${text}`);
+      lastTryLogged = `${since} ${text}`;
+    };
     let windowArmed = false;
 
-    let currentSpeech = '';
-
-    const idleTrace = (event: unknown): void => {
-      const t = (event as { type?: string }).type;
-      const agentName = (event as { agentName?: string }).agentName;
-
-      if (t === 'process:completed') {
-        textsProcessing.delete((event as { processEvent?: unknown }).processEvent);
-      } else if (t === 'inference:started') {
-        hadAtLeastOneInference = true;
-        idleEmitted = false;
-        idleSince = 0;
-        exitSince = 0;
-        if (agentName === primaryAgentName) currentSpeech = '';
-      } else if (t === 'inference:tokens' && agentName === primaryAgentName) {
-        const content = (event as { content?: string }).content;
-        if (content && (event as { blockType?: string }).blockType === 'text') currentSpeech += content;
-      } else if (t === 'inference:tool_calls_yielded' && agentName === primaryAgentName) {
-        currentSpeech = '';
-      } else if (t === 'inference:completed' && agentName === primaryAgentName) {
-        if (currentSpeech) {
-          emit({ type: 'inference:speech', agentName, content: currentSpeech });
-        }
-        currentSpeech = '';
-      }
-    };
-    const idling = traceFollower(idleTrace);
-    idling.follow(traced);
-    followers.push(idling);
-
     const idlePoll = setInterval(() => {
-      if (shuttingDown) { clearInterval(idlePoll); return; }
+      if (app.stopping) { clearInterval(idlePoll); return; }
       const agents = app.framework.getAllAgents();
       const allIdle = agents.every((a) => a.state.status === 'idle');
-      const armed = selfRestart.isArmed();
+      const restartArmed = selfRestart.isArmed();
+      const updateArmed = hostUpdate.armedSwitch() !== null;
+      const armed = restartArmed || updateArmed;
       if (armed) hadAtLeastOneInference = true;
       if (armed !== windowArmed) { windowArmed = armed; idleSince = 0; exitSince = 0; }
-      if (!hadAtLeastOneInference || !allIdle || !quietButScripts()) {
+      const turnWork = turnWorkInFlight();
+      const quiet = !turnWork && hadAtLeastOneInference && allIdle && quietButScripts();
+      const exitQuiet = quiet && (armed || opts.exitWhenIdle) && nothingInFlight();
+      // One reading of the clock, after what it times: idleSince is never earlier than turnWorkDoneSince, so an
+      // idle due at this poll finds its turn-work-done due too, and comes after it. The monotonic clock: these
+      // stamps are only compared with each other, and a wall-clock step back would otherwise hold the
+      // confirmations, and the armed update's next try behind them, for the length of the step.
+      const now = performance.now();
+      if (turnWork) {
+        turnWorkDoneSince = 0;
+        turnWorkDoneEmitted = false;
+      } else if (turnWorkDoneSince === 0) {
+        turnWorkDoneSince = now;
+      } else if (!turnWorkDoneEmitted && now - turnWorkDoneSince >= IDLE_CONFIRM_MS) {
+        turnWorkDoneEmitted = true;
+        emit({ type: 'lifecycle', phase: 'turn-work-done', texts: textsReceived });
+      }
+      if (!quiet) {
         idleSince = 0;
         exitSince = 0;
         return;
       }
-      const now = Date.now();
       if (idleSince === 0) idleSince = now;
       if (!idleEmitted && now - idleSince >= IDLE_CONFIRM_MS) {
         idleEmitted = true;
@@ -777,15 +1184,26 @@ export async function runHeadless(app: AppContext, argv: string[] = []): Promise
         emit({ type: 'lifecycle', phase: 'idle', texts: textsReceived });
       }
       if (!armed && !opts.exitWhenIdle) return;
-      if (!nothingInFlight()) {
+      if (!exitQuiet) {
         exitSince = 0;
         return;
       }
       if (exitSince === 0) { exitSince = now; return; }
       if (now - exitSince < IDLE_CONFIRM_MS || !idleEmitted) return;
-      if (armed) {
+      if (restartArmed) {
         clearInterval(idlePoll);
         void gracefulShutdown('self-restart', SELF_RESTART_EXIT_CODE);
+        return;
+      }
+      if (updateArmed) {
+        const since = hostUpdate.armedSwitch()?.since ?? '';
+        if (hostUpdate.armedDue()) {
+          const quietNow = () => app.framework.getAllAgents().every((a) => a.state.status === 'idle') && nothingInFlight();
+          void hostUpdate.runArmed(quietNow).then(
+            (answer) => { if (!answer.done) logTry(since, answer.lines.join(' ')); },
+            (err) => { logTry(since, `The armed update's try failed: ${String(err)}`); },
+          );
+        }
         return;
       }
       if (opts.exitWhenIdle) {

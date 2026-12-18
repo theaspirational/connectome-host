@@ -77,9 +77,10 @@ test('real Unix ingress: list, refusals, one exact release by the operator scrip
       expect(panel.type).toBe('panel-response'); expect(panel.ok).toBe(false);
     }
     // This host's command answers carry no corrId and no command-done: read its command-output lines.
+    // The typed command exists, but is refused on a headless host's socket: only the console or a full Web UI may release.
     raw.socket.write(JSON.stringify({ type: 'command', command: `/release-provider-wait resident ${MODEL}` }) + '\n');
     await until(() => raw.events.some(e => e.type === 'command-output'), 'the command answer');
-    expect(raw.events.filter(e => e.type === 'command-output').map(e => e.text).join('\n')).toContain('Unknown command');
+    expect(raw.events.filter(e => e.type === 'command-output').map(e => e.text).join('\n')).toContain('/release-provider-wait is refused here (headless)');
     const [same] = await raw.ask({ type: 'provider-wait-request', action: 'list' });
     expect(same.waits).toEqual(listed.waits);
 
