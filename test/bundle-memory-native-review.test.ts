@@ -4148,6 +4148,21 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
     expect(readReviewWriteJournal(good, state, sequence).ok).toBe(true);
 
     const edit = (fn: (j: typeof good) => void) => { const j = structuredClone(good); fn(j); return j; };
+    // The largest plan any pass may write is a journal the Host reads back: an idle plan of
+    // MAX_IDLE_REVIEW_PLAN_UPDATES entries (its moves and deletes count among them), its 20 folds and its own
+    // timeline page.
+    const opId = (n: number) => `00000000-0000-4000-8000-${String(n).padStart(12, '0')}`;
+    const maximal = edit((j) => {
+      const extra = (n: number, fields: Record<string, unknown>) => ({ ...j.ops[2]!, operationId: opId(n), ...fields });
+      j.ops = [
+        j.ops[0]!, j.ops[1]!,
+        ...Array.from({ length: MAX_IDLE_REVIEW_PLAN_UPDATES - 2 }, (_, n) => extra(n, { conceptId: `notes/extra-${n}` })),
+        ...Array.from({ length: 20 }, (_, n) => extra(100 + n, { conceptId: `notes/timeline/2026-11/folded-${n}`, mode: 'fold', baseSha256: 'c'.repeat(64) })),
+        extra(200, { conceptId: 'notes/timeline/2026-12/own-page' }),
+      ];
+    });
+    expect(maximal.ops).toHaveLength(MAX_REVIEW_WRITE_JOURNAL_OPS);
+    expect(readReviewWriteJournal(maximal, state, sequence).ok).toBe(true);
     const without = (key: string) => edit((j) => { delete j[key]; });
     const mutations: Array<[string, unknown]> = [
       ['not an object', 'journal'],
