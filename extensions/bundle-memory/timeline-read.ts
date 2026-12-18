@@ -171,7 +171,7 @@ function render(entry: V1TimelineEntry, lateOf: ReadonlyMap<number, { ordinal: n
   }
   if (entry.summary.trim() !== '') lines.push(`Review summary: ${oneLine(entry.summary, V1_TIMELINE_SUMMARY_MAX_CHARS)}`);
   if (entry.writes.length > 0) {
-    lines.push('Notes written: ' + entry.writes.map((write) => `${write.path} (${write.mode}, commit ${write.commit.slice(0, 12)})`).join('; '));
+    lines.push('Notes written: ' + entry.writes.map((write) => `${write.path} (${write.mode}${write.from !== undefined ? ` from ${write.from}` : ''}, commit ${write.commit.slice(0, 12)})`).join('; '));
   }
   if (entry.handoff !== null) lines.push('Handoff written then:', entry.handoff);
   return lines.join('\n');

@@ -6,7 +6,10 @@ import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { MAX_TREE_ENTRIES, noteTree, scopedRead } from '../extensions/bundle-memory/notes-scope.js';
-import { listMemory, type CallTool } from '../extensions/bundle-memory/okfy.js';
+import {
+  digest, listMemory, moveBases, moveMemory, OkfyMoveRefusedError, okfyMoveInput, okfyTakesMove, reviewMoveRequestSha256,
+  type CallTool,
+} from '../extensions/bundle-memory/okfy.js';
 import { continuationCreate, linkedConceptIds, unlinkedCreate } from '../extensions/bundle-memory/notes-structure.js';
 import {
   MAX_REVIEW_TREE_ENTRIES,
@@ -226,5 +229,115 @@ describe('page structure checks', () => {
     expect(unlinkedCreate([update('notes/a', '- [new](a/new.md)'), create('notes/a/new', 'no links')])).toBe(-1);
     expect(unlinkedCreate([create('notes/a/one', 'x'), create('notes/a/two', 'x [one](one.md)')])).toBe(-1);
     expect(unlinkedCreate([create('notes/timeline/2026-12/x', 'no links'), update('notes/a', 'no links')])).toBe(-1);
+  });
+});
+
+describe('idle move: the plan entry', () => {
+  const SHA = 'a'.repeat(64);
+  const idle = (raw: string, opts: { deletes?: boolean; moves?: boolean; late?: boolean } = { moves: true }) =>
+    parseReadBeforeWriteStep(raw, 6, { tolerant: true, ...opts });
+  const plan = (...updates: Array<Record<string, unknown>>) => JSON.stringify({ action: 'plan', summary: 's', candidates: ['c'], updates });
+  const move = { path: 'notes/old', mode: 'move', destination: 'notes/topic/new', baseSha256: SHA };
+  const codeOf = (fn: () => unknown) => {
+    try { fn(); } catch (err) { return err instanceof ReviewDecisionError ? `${err.code}${err.detail ? `/${err.detail}` : ''}` : String(err); }
+    return 'accepted';
+  };
+
+  test('a move goes to the plan\'s own list; without the option, or in a late pass, it is an unsupported mode', () => {
+    expect(idle(plan(move))).toEqual({ action: 'plan', summary: 's', candidates: ['c'], updates: [],
+      moves: [{ path: 'notes/old', destination: 'notes/topic/new', baseSha256: SHA }] });
+    expect(idle(plan(move, { path: 'notes/x', mode: 'delete', baseSha256: SHA }), { deletes: true, moves: true }))
+      .toMatchObject({ moves: [{ path: 'notes/old' }], deletes: [{ path: 'notes/x' }] });
+    expect(codeOf(() => idle(plan(move), {}))).toBe('mode-unsupported');
+    expect(codeOf(() => idle(plan(move), { deletes: true }))).toBe('mode-unsupported');
+    expect(codeOf(() => idle(plan(move), { moves: true, late: true }))).toBe('mode-unsupported');
+  });
+
+  test('what a move may name: a notes/ page outside the timeline to another such page, at a read base, with no content', () => {
+    expect(codeOf(() => idle(plan({ ...move, path: 'core/rule' })))).toBe('path-refused/path-move-scope');
+    expect(codeOf(() => idle(plan({ ...move, path: 'notes/timeline/2026-12/x' })))).toBe('path-refused/path-move-scope');
+    expect(codeOf(() => idle(plan({ ...move, destination: 'core/rule' })))).toBe('path-refused/destination-move-scope');
+    expect(codeOf(() => idle(plan({ ...move, destination: 'notes/timeline/2026-12/x' })))).toBe('path-refused/destination-move-scope');
+    expect(codeOf(() => idle(plan({ ...move, destination: 'dna/10-fixture' })))).toMatch(/^path-refused\/destination-/);
+    expect(codeOf(() => idle(plan({ ...move, destination: 'notes/old' })))).toBe('path-refused/destination-move-scope');
+    expect(codeOf(() => idle(plan({ ...move, destination: 'notes/New.md' })))).toMatch(/^path-refused\/destination-/);
+    expect(codeOf(() => idle(plan({ ...move, destination: undefined })))).toBe('field-invalid/updates[0].destination:type');
+    expect(codeOf(() => idle(plan({ ...move, content: 'x' })))).toBe('content-invalid');
+    expect(codeOf(() => idle(plan({ ...move, baseSha256: 'absent' })))).toBe('base-invalid');
+  });
+
+  test('one step for each page: a moved page or its new ID is named by no other entry', () => {
+    const write = (path: string) => ({ path, mode: 'update', baseSha256: SHA, content: 'x' });
+    expect(codeOf(() => idle(plan(move, write('notes/old'))))).toBe('conflicting-fields');
+    expect(codeOf(() => idle(plan(move, write('notes/topic/new'))))).toBe('conflicting-fields');
+    expect(codeOf(() => idle(plan(move, { ...move, path: 'notes/other' })))).toBe('conflicting-fields');
+    expect(codeOf(() => idle(plan(move, { path: 'notes/x', mode: 'delete', baseSha256: SHA, replacedBy: 'notes/old' }),
+      { deletes: true, moves: true }))).toBe('conflicting-fields');
+    // A delete's "replacedBy" and a move's "destination" belong to their own modes.
+    expect(codeOf(() => idle(plan({ path: 'notes/x', mode: 'delete', baseSha256: SHA, destination: 'notes/y' }),
+      { deletes: true, moves: true }))).toBe('conflicting-fields');
+    expect(codeOf(() => idle(plan({ ...move, replacedBy: 'notes/y' }), { deletes: true, moves: true }))).toBe('conflicting-fields');
+    // Moves count toward the plan's size like its writes.
+    expect(codeOf(() => parseReadBeforeWriteStep(plan(move, write('notes/z')), 1, { tolerant: true, moves: true }))).toBe('too-many-updates');
+  });
+});
+
+describe('idle move: the OKFy side', () => {
+  const OP = '0f0e0d0c-0b0a-4908-8706-050403020100';
+  const SHA = 'a'.repeat(64);
+
+  test('okfyTakesMove: an okfy_reorganize whose actions list move, beside okfy_links', () => {
+    const reorganize = (actions: string) => ({ name: 'okfy_reorganize', description: `Move or delete a page. action=${actions}. Only split takes extract.` });
+    const links = { name: 'okfy_links', description: 'Links.' };
+    expect(okfyTakesMove([reorganize('move|split|merge|delete'), links])).toBe(true);
+    expect(okfyTakesMove([reorganize('split|merge|delete'), links])).toBe(false);
+    expect(okfyTakesMove([reorganize('move|split')])).toBe(false);
+    expect(okfyTakesMove(undefined)).toBe(false);
+  });
+
+  test('moveBases: the page, its new ID as absent, and each notes/ page linking to it; a page outside notes/ refuses', async () => {
+    const pages: Record<string, string> = { 'notes/a': 'See [old](/notes/old.md).\n', 'core/rule': 'See [old](/notes/old.md).\n' };
+    const tool = (backlinks: string[]): CallTool => async (name, input) => {
+      if (name === 'okfy_links') return JSON.stringify({ id: input.concept_id, backlinks });
+      const id = input.concept_id as string;
+      return JSON.stringify({ id, content: pages[id], sha256: digest(pages[id]!) });
+    };
+    expect(await moveBases(tool(['notes/a', 'notes/old']), 'notes/old', SHA, 'notes/new'))
+      .toEqual({ 'notes/old': SHA, 'notes/new': 'absent', 'notes/a': digest(pages['notes/a']!) });
+    expect(await moveBases(tool(['notes/a']), 'notes/old', SHA, 'notes/new', new Set(['notes/a'])))
+      .toEqual({ 'notes/old': SHA, 'notes/new': 'absent' });
+    await expect(moveBases(tool(['core/rule']), 'notes/old', SHA, 'notes/new')).rejects.toBeInstanceOf(OkfyMoveRefusedError);
+  });
+
+  test('the journal digest and the request of a move', () => {
+    const bases = { 'notes/old': SHA, 'notes/new': 'absent' };
+    const a = reviewMoveRequestSha256('notes/old', bases, 'notes/new');
+    expect(a).toMatch(/^[0-9a-f]{64}$/);
+    expect(reviewMoveRequestSha256('notes/old', { 'notes/new': 'absent', 'notes/old': SHA }, 'notes/new')).toBe(a);
+    expect(reviewMoveRequestSha256('notes/old', bases, 'notes/other')).not.toBe(a);
+    expect(okfyMoveInput(OP, 'notes/old', bases, 'notes/new')).toEqual({
+      action: 'move', source: 'notes/old', destination: 'notes/new', bases, operation_id: OP, actor: 'memory-review/1' });
+  });
+
+  test('moveMemory: only a committed direct receipt with the old ID absent and the new ID\'s version is a move', async () => {
+    const bases = { 'notes/old': SHA, 'notes/new': 'absent' };
+    const receipt = { channel: 'direct', effect: 'committed', persisted: true, operation_id: OP, bases: { ...bases },
+      versions: { 'notes/old': 'absent', 'notes/new': 'b'.repeat(64) }, commit: 'c'.repeat(40) };
+    const answering = (value: unknown): CallTool => async (name, input) => {
+      expect(name).toBe('okfy_reorganize');
+      expect(input).toMatchObject({ action: 'move', source: 'notes/old', destination: 'notes/new' });
+      return JSON.stringify(value);
+    };
+    expect(await moveMemory(answering(receipt), 'notes/old', bases, OP, 'notes/new')).toEqual({ commit: 'c'.repeat(40), sha256: 'b'.repeat(64) });
+    for (const bad of [
+      { ...receipt, versions: { 'notes/old': SHA, 'notes/new': 'b'.repeat(64) } },
+      { ...receipt, versions: { 'notes/old': 'absent' } },
+      { ...receipt, effect: 'no-op' },
+      { ...receipt, operation_id: 'other' },
+    ]) {
+      await expect(moveMemory(answering(bad), 'notes/old', bases, OP, 'notes/new')).rejects.toThrow();
+    }
+    await expect(moveMemory(answering(receipt), 'core/old', bases, OP, 'notes/new')).rejects.toThrow('only a notes/ page');
+    await expect(moveMemory(answering(receipt), 'notes/old', bases, OP, 'notes/old')).rejects.toThrow('only a notes/ page');
   });
 });

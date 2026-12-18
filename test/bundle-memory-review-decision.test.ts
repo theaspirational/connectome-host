@@ -631,7 +631,7 @@ describe('idle-delete-1: an idle plan may delete a notes/ page (okfy_reorganize 
 
   test('the corrections name it', () => {
     expect(nativeCorrectionText('plan-delete-linked', 2)).toContain('name the page that holds what it said in "replacedBy"');
-    expect(nativeCorrectionText('invalid-decision-mode-unsupported', 2)).toContain('(or "delete", where this pass may delete)');
+    expect(nativeCorrectionText('invalid-decision-mode-unsupported', 2)).toContain('(or "delete" or "move", where this pass may delete or move)');
   });
 });
 

@@ -46,7 +46,7 @@ const CORRECTION_WHY: Readonly<Record<string, string>> = {
     'a field has the wrong type or size (summary, candidates, queries, shows, updates, path or rationale)',
   'invalid-decision-path-refused': 'a path or concept ID is not a canonical notes/ or core/ ID, or names dna/',
   'invalid-decision-too-many-updates': 'the plan carries more than {maxUpdates} updates',
-  'invalid-decision-mode-unsupported': 'an update mode is not "create" or "update" (or "delete", where this pass may delete)',
+  'invalid-decision-mode-unsupported': 'an update mode is not "create" or "update" (or "delete" or "move", where this pass may delete or move)',
   'invalid-decision-content-invalid': 'an update has no non-empty string "content", or its content is too large',
   'invalid-decision-base-invalid':
     'a "baseSha256" is neither "absent" (for a create) nor a 64-hex lowercase digest (for an update)',
@@ -60,6 +60,9 @@ const CORRECTION_WHY: Readonly<Record<string, string>> = {
   'plan-delete-linked':
     'a page this plan deletes is still linked from another page: name the page that holds what it said in "replacedBy" ' +
     '(the Host has the links rewritten to it), or update the linking pages first, or keep the page',
+  'plan-move-linked':
+    'a page this plan moves is linked from a page the Review may not change (outside notes/), or its new ID is not new: ' +
+    'keep the page where it is, or move it to an ID that a "shows" in this pass returned as absent',
 };
 
 /** The codes the Host may answer with corrections.why.<code> (nativeCorrectionText, lateCorrectionText). */
@@ -349,10 +352,26 @@ const specs: Record<string, ReviewPromptSpec> = {
         'To merge two pages, update the one that stays with what both say and delete the other with "replacedBy" naming the one that stays. ' +
         'To split a page, create the new pages, then update the old one to what remains, or delete it with "replacedBy" naming the page that takes its main subject.',
       '"replacedBy" is a page this pass read or one this plan creates or updates. The Host has every link to the deleted page rewritten to it. ' +
-        'Without "replacedBy" a page that another page still links to is not deleted, and the plan is refused. Move is not available.',
+        'Without "replacedBy" a page that another page still links to is not deleted, and the plan is refused.{move}',
+    ].join(P),
+    // {move}: idleMoveUnavailable where this pass cannot move, empty where it can (idleMove then follows).
+    vars: ['maxUpdates', 'move'],
+    required: ['"mode":"delete"', 'replacedBy'],
+  },
+  // Joined to the end of idleDelete where the idle pass cannot move.
+  idleMoveUnavailable: { text: ' Move is not available.' },
+  // v1IdleReview, an idle pass whose memory store can move (okfy_reorganize "move").
+  idleMove: {
+    text: [
+      'This idle pass may also move (rename) a notes/ page, which the "no move" rule above does not cover here: an update entry ' +
+        '{"path":"notes/old-page","mode":"move","destination":"notes/new-page","baseSha256":"<64-hex sha256 from show>"} ' +
+        'with no "content". Only from notes/ to notes/, never notes/timeline/, core/ or dna/; a move counts toward the {maxUpdates} updates of the plan.',
+      'Move a page only after reading it in full with "shows" in this pass, and only to a new ID that a "shows" in this pass returned as absent. ' +
+        'The page is moved whole and every link to it is rewritten to the new ID; a page linked from outside notes/ is not moved, and the plan is refused. ' +
+        'Use a move to give a page the name of its topic or to put it in the right folder; to change its text as well, update it at the new ID in a later pass.',
     ].join(P),
     vars: ['maxUpdates'],
-    required: ['"mode":"delete"', 'replacedBy'],
+    required: ['"mode":"move"', '"destination"'],
   },
   planScopeNoteSize: {
     text: 'A notes/ or core/ page is at most {maxNoteBytes} bytes (UTF-8, frontmatter included); the Host refuses a plan with a longer ' +

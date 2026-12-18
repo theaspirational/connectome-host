@@ -80,3 +80,40 @@ describe('idle-delete-3: the committed proof of a delete', () => {
     } finally { notDeleted.cleanup(); }
   });
 });
+
+describe('idle move: the committed proof of a move', () => {
+  test('the old ID gone, the new ID created with the page, and the page whose link was rewritten prove it', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'idle-move-'));
+    try {
+      const git = (...args: string[]) => execFileSync('git', ['-C', dir, '-c', 'user.name=t', '-c', 'user.email=t@t', ...args]).toString().trim();
+      const write = (path: string, text: string) => { mkdirSync(join(dir, path, '..'), { recursive: true }); writeFileSync(join(dir, path), text); };
+      git('init', '-q');
+      write('notes/old.md', OLD);
+      write('notes/linking.md', LINKING);
+      write('log.md', '# Log\n');
+      write('meta/memory.jsonl', '');
+      git('add', '-A');
+      git('commit', '-q', '-m', 'seed');
+      rmSync(join(dir, 'notes/old.md'));
+      write('notes/topic/new.md', OLD);
+      write('notes/linking.md', 'See /notes/topic/new.md.\n');
+      write('log.md', '# Log\n- moved notes/old\n');
+      const rows = [
+        row('notes/old', sha(OLD), 'absent'),
+        { ...row('notes/topic/new', 'unused', sha(OLD)), base_sha256: null },
+        row('notes/linking', sha(LINKING), sha('See /notes/topic/new.md.\n')),
+      ];
+      write('meta/memory.jsonl', rows.map((r) => JSON.stringify(r)).join('\n') + '\n');
+      git('add', '-A');
+      git('commit', '-q', '-m', `move notes/old\n\nOkfy-Operation: ${OP}`);
+      const store = new BundleStore({ bundlePath: dir, coreDir: 'core', notesDir: 'notes', dnaSha256: 'a'.repeat(64) } as never);
+      const head = git('rev-parse', 'HEAD');
+      // The strategy names every base of the move but the page itself (its new ID among them), sorted.
+      expect(store.committedDirectWrite(head, OP, 'notes/old', ['notes/linking', 'notes/topic/new']))
+        .toMatchObject({ kind: 'committed', sha256: 'absent', baseSha256: sha(OLD) });
+      expect(store.committedDirectWrite(head, OP, 'notes/old', ['notes/linking']).kind).toBe('invalid');
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});

@@ -90,7 +90,7 @@ import { runMemoryReviewHoldCli } from '../scripts/memory-review-hold.js';
 import { ordinaryMemoryTools } from '../extensions/bundle-memory/notes-scope.js';
 import { isolateMemoryTools } from '../extensions/bundle-memory/dispatch.js';
 import {
-  digest, openReviewMemory, OkfyDeleteRefusedError, OkfyWriteAmbiguousError, OkfyWriteRefusedError, type ReviewMemory,
+  digest, openReviewMemory, OkfyDeleteRefusedError, OkfyMoveRefusedError, OkfyWriteAmbiguousError, OkfyWriteRefusedError, type ReviewMemory,
 } from '../extensions/bundle-memory/okfy.js';
 import { provisionBundleMemory, type ProvisionResult } from '../scripts/pilot/provision-bundle-memory.js';
 import { CodexSubscriptionAdapter } from '../src/codex-subscription-adapter.js';
@@ -9233,6 +9233,116 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
         ],
       }));
       const sent = (h: H, index: number) => JSON.stringify(reviewRequests(h)[index]!.messages);
+      const MOVE_LINE = 'This idle pass may also move (rename) a notes/ page';
+      const NEW = 'notes/meetings/schedule';
+      /** The store's side of a move: the bases it would take and the moves it made. */
+      function storeMoves(h: H, linkedFrom: Record<string, string[]> = {}) {
+        const moved: Array<{ id: string; bases: Record<string, string>; operationId: string; destination: string }> = [];
+        const memory = h.review.memory;
+        memory.takesMove = async () => true;
+        memory.moveBases = async (id, base, destination, writtenFirst = new Set()) => {
+          const links = (linkedFrom[id] ?? []).filter((from) => !writtenFirst.has(from));
+          const bases: Record<string, string> = { [id]: base, [destination]: 'absent' };
+          for (const from of links) {
+            if (!from.startsWith('notes/')) throw new OkfyMoveRefusedError(`${from} links to ${id} and is not a notes/ page the Review may change`);
+            bases[from] = digest(h.review.noteBody(from));
+          }
+          return bases;
+        };
+        memory.move = async (id, bases, operationId, destination) => {
+          moved.push({ id, bases, operationId, destination });
+          return { commit: 'f'.repeat(40), sha256: digest(h.review.noteBody(id)) };
+        };
+        // The new ID is read as absent.
+        const shown = memory.show!.bind(memory);
+        memory.show = async (id, options) => (id === NEW ? { id, exists: false, truncated: false } : shown(id, options));
+        return moved;
+      }
+      const moveLookup = json({ action: 'lookup', summary: 's', candidates: ['meetings'], queries: [{ text: 'meetings' }], shows: [KEPT, OLD, NEW] });
+      const movePlan = (h: H): CompleteReply => () => text(JSON.stringify({
+        action: 'plan', summary: 'renamed', candidates: ['meetings'],
+        updates: [{ path: OLD, mode: 'move', destination: NEW, baseSha256: digest(h.review.noteBody(OLD)) }],
+      }));
+
+      test('move: a page read in full is moved to a new ID read as absent; the journal and the notice count the move', async () => {
+        const { h, reply } = await scene();
+        storeDeletes(h);
+        const moved = storeMoves(h, { [OLD]: [KEPT] });
+        const journals: Array<{ journal: unknown; state: unknown; sequence: number }> = [];
+        const move = h.review.memory.move!.bind(h.review.memory);
+        h.review.memory.move = async (...args) => {
+          const state = h.strategy.getState();
+          journals.push({ journal: structuredClone(state.reviewWriteJournal ?? null), state, sequence: h.cm.getAllMessages().at(-1)!.sequence });
+          return move(...args);
+        };
+        h.scripted.completeReplies.push(moveLookup, movePlan(h));
+        await h.fw.maintenanceTick();
+        await until(() => h.strategy.getReviewedThroughSequence() === reply.sequence, 'the idle pass was not credited', 20_000);
+        await h.fw.runUntilIdle();
+        expect(sent(h, 0)).toContain(MOVE_LINE);
+        expect(sent(h, 0)).toContain('a move counts toward the 6 updates of the plan');
+        expect(sent(h, 0)).not.toContain('Move is not available.');
+        expect(h.review.writes).toEqual([]);
+        expect(moved).toHaveLength(1);
+        expect(moved[0]).toMatchObject({ id: OLD, destination: NEW });
+        expect(moved[0]!.bases).toEqual({ [OLD]: digest(h.review.noteBody(OLD)), [NEW]: 'absent', [KEPT]: digest(h.review.noteBody(KEPT)) });
+        const last = journals.at(-1)!;
+        const ops = (last.journal as { ops: Array<Record<string, unknown>> }).ops;
+        expect(ops.map((op) => [op.conceptId, op.mode, op.status])).toEqual([[OLD, 'move', 'in-flight']]);
+        expect(ops[0]).toMatchObject({ destination: NEW, bases: moved[0]!.bases, operationId: moved[0]!.operationId });
+        expect(readReviewWriteJournal(last.journal, last.state as never, last.sequence).ok).toBe(true);
+        // A move without its new ID's `absent`, or to itself, or into notes/timeline/, is not a journal the Host reads.
+        const bad = (op: Record<string, unknown>) => ({ ...(last.journal as object), ops: [op] });
+        const { [NEW]: _absent, ...noAbsent } = moved[0]!.bases;
+        expect(readReviewWriteJournal(bad({ ...ops[0], bases: noAbsent }), last.state as never, last.sequence).ok).toBe(false);
+        expect(readReviewWriteJournal(bad({ ...ops[0], destination: OLD }), last.state as never, last.sequence).ok).toBe(false);
+        expect(readReviewWriteJournal(bad({ ...ops[0], destination: 'notes/timeline/x',
+          bases: { ...noAbsent, 'notes/timeline/x': 'absent' } }), last.state as never, last.sequence).ok).toBe(false);
+        const { destination: _d, ...noDestination } = ops[0]!;
+        expect(readReviewWriteJournal(bad(noDestination), last.state as never, last.sequence).ok).toBe(false);
+        const finished = h.notices.filter((n) => n.kind === 'bundle-native-review-finished');
+        expect(finished.map((n) => n.data)).toEqual([expect.objectContaining({ notesMoved: 1 })]);
+        expect(finished[0]!.message).toContain('confirmed memory writes: 1 note moved');
+        await h.fw.stop();
+      }, 90_000);
+
+      test('move: a page linked from outside notes/ is corrected once, before any write', async () => {
+        const { h, reply } = await scene();
+        const moved = storeMoves(h, { [OLD]: ['core/team'] });
+        h.scripted.completeReplies.push(moveLookup, movePlan(h), NO_CHANGE);
+        await h.fw.maintenanceTick();
+        await until(() => h.strategy.getReviewedThroughSequence() === reply.sequence, 'the idle pass was not credited', 20_000);
+        await h.fw.runUntilIdle();
+        expect(reviewRequests(h)).toHaveLength(3);
+        // This store cannot delete: the move text stands alone.
+        expect(sent(h, 0)).toContain(MOVE_LINE);
+        expect(sent(h, 0)).not.toContain(DELETE_LINE);
+        expect(sent(h, 2)).toContain('Host refusal (plan-move-linked)');
+        expect(moved).toEqual([]);
+        expect(h.review.writes).toEqual([]);
+        await h.fw.stop();
+      }, 90_000);
+
+      test('move: a new ID that exists is corrected once; a new ID never read is refused', async () => {
+        const { h, reply } = await scene();
+        const moved = storeMoves(h);
+        const toKept = (): CompleteReply => () => text(JSON.stringify({
+          action: 'plan', summary: 'renamed', candidates: ['meetings'],
+          updates: [{ path: OLD, mode: 'move', destination: KEPT, baseSha256: digest(h.review.noteBody(OLD)) }],
+        }));
+        const unread = (): CompleteReply => () => text(JSON.stringify({
+          action: 'plan', summary: 'renamed', candidates: ['meetings'],
+          updates: [{ path: OLD, mode: 'move', destination: 'notes/never-read', baseSha256: digest(h.review.noteBody(OLD)) }],
+        }));
+        h.scripted.completeReplies.push(moveLookup, toKept(), unread());
+        await h.fw.maintenanceTick();
+        await until(() => reviewRequests(h).length === 3, 'the correction was not sent', 20_000);
+        await h.fw.runUntilIdle();
+        expect(sent(h, 2)).toContain('Host refusal (plan-move-linked)');
+        expect(moved).toEqual([]);
+        expect(h.strategy.getReviewedThroughSequence()).toBeLessThan(reply.sequence);
+        await h.fw.stop();
+      }, 90_000);
 
       test('the merge: the page that stays is written first, then the other is deleted with its links moved to it; the journal and the notice count the delete', async () => {
         const { h, reply } = await scene();
@@ -9250,6 +9360,9 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
         await h.fw.runUntilIdle();
         expect(sent(h, 0)).toContain(DELETE_LINE);
         expect(sent(h, 0)).toContain('a delete counts toward the 6 updates of the plan');
+        // This store cannot move: the delete text says so, as before, and no move text is sent.
+        expect(sent(h, 0)).toContain('and the plan is refused. Move is not available.');
+        expect(sent(h, 0)).not.toContain(MOVE_LINE);
         expect(h.review.writes.map((w) => w.id)).toEqual([KEPT]);
         expect(h.review.noteBody(KEPT)).toBe('Meetings are on Thursdays at 10.\n');
         expect(removed).toHaveLength(1);
@@ -9294,7 +9407,7 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
         const NEW = 'notes/topic-kept/rooms';
         const look = json({ action: 'lookup', summary: 's', candidates: ['rooms'], queries: [{ text: 'meetings' }],
           shows: [KEPT, 'notes/meetings', NEW] });
-        const absent = h.review.memory.show.bind(h.review.memory);
+        const absent = h.review.memory.show!.bind(h.review.memory);
         h.review.memory.show = async (id, options) => (id === NEW ? { id, exists: false, truncated: false } : absent(id, options));
         const plan = (linked: boolean): CompleteReply => () => text(JSON.stringify({
           action: 'plan', summary: 'rooms', candidates: ['rooms'],

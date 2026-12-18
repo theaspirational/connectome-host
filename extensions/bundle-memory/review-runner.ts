@@ -5,7 +5,9 @@ import {
   OkfyDeleteRefusedError,
   OkfyWriteAmbiguousError,
   OkfyWriteRefusedError,
+  OkfyMoveRefusedError,
   reviewDeleteRequestSha256,
+  reviewMoveRequestSha256,
   scopeReviewQueryToNotes,
   writableMemoryId,
   type ReviewListing,
@@ -336,7 +338,8 @@ export interface MemoryReviewOutcome {
    * order they were made, each with the commit its own receipt named (nativeReview.v1Timeline). Absent when
    * the pass wrote nothing.
    */
-  confirmedPaths?: Array<{ path: string; mode: 'create' | 'update' | 'delete'; commit: string }>;
+  /** A move names its new ID as `path` and its old one as `from`. */
+  confirmedPaths?: Array<{ path: string; mode: 'create' | 'update' | 'delete' | 'move'; from?: string; commit: string }>;
   /** Late pass: the final decision said its answer depends on material the source left out. */
   incomplete?: true;
 }
@@ -1004,6 +1007,18 @@ export interface ReadBeforeWriteDelete {
   rationale?: string;
 }
 
+/**
+ * An idle Review move (okfy_reorganize action "move"): a notes/ page outside notes/timeline/, at the base this pass
+ * read, to a new notes/ ID outside notes/timeline/ that this pass read as absent. OKFy moves the page whole and
+ * rewrites every link to it.
+ */
+export interface ReadBeforeWriteMove {
+  path: string;
+  baseSha256: string;
+  destination: string;
+  rationale?: string;
+}
+
 export type ReadBeforeWriteStep =
   | {
       action: 'no_change';
@@ -1031,6 +1046,8 @@ export type ReadBeforeWriteStep =
       updates: ReadBeforeWriteUpdate[];
       /** Idle pass only, where OKFy can delete: the pages this plan deletes, after its notes writes. */
       deletes?: ReadBeforeWriteDelete[];
+      /** Idle pass only, where OKFy can move: the pages this plan moves, after its notes writes and before its deletes. */
+      moves?: ReadBeforeWriteMove[];
       handoff?: string;
       needWake?: true;
       incomplete?: true;
@@ -1063,6 +1080,9 @@ const TREE_PATH_RE = /^(?:core|notes)(?:\/[a-z0-9][a-z0-9_-]*)*$/;
 const RBW_LATE_UPDATE_ITEM_KEYS = new Set([...RBW_UPDATE_ITEM_KEYS, 'evidence']);
 /** An idle pass that may delete: a delete entry names the page that replaces it. */
 const RBW_DELETE_UPDATE_ITEM_KEYS = new Set([...RBW_UPDATE_ITEM_KEYS, 'replacedBy']);
+/** An idle pass that may move: a move entry names its new ID. */
+const RBW_MOVE_UPDATE_ITEM_KEYS = new Set([...RBW_UPDATE_ITEM_KEYS, 'destination']);
+const RBW_REORGANIZE_UPDATE_ITEM_KEYS = new Set([...RBW_DELETE_UPDATE_ITEM_KEYS, 'destination']);
 /** The pages an idle delete may name: notes/, never the Host's own timeline pages. */
 const deletableNoteId = (id: string): boolean => id.startsWith('notes/') && !id.startsWith('notes/timeline/') && writableMemoryId.test(id);
 export const MAX_RBW_SOURCE_REFS = 8;
@@ -1398,6 +1418,8 @@ export function parseReadBeforeWriteStep(
   const late = options.late === true;
   // An idle pass whose OKFy deletes: an update entry may be `"mode": "delete"` (never a late pass).
   const deletesAllowed = options.deletes === true && !late;
+  // An idle pass whose OKFy moves: an update entry may be `"mode": "move"` (never a late pass).
+  const movesAllowed = options.moves === true && !late;
   // Late pass only: `"incomplete": true` on a final decision. Any other value of the key is refused.
   const incompleteOf = (raw: unknown): { incomplete?: true } => {
     if (!late || raw === undefined || raw === false) return {};
@@ -1560,9 +1582,12 @@ export function parseReadBeforeWriteStep(
     }
     const updates: ReadBeforeWriteUpdate[] = [];
     const deletes: ReadBeforeWriteDelete[] = [];
+    const moves: ReadBeforeWriteMove[] = [];
+    const itemKeys = late ? RBW_LATE_UPDATE_ITEM_KEYS
+      : deletesAllowed && movesAllowed ? RBW_REORGANIZE_UPDATE_ITEM_KEYS
+        : deletesAllowed ? RBW_DELETE_UPDATE_ITEM_KEYS : movesAllowed ? RBW_MOVE_UPDATE_ITEM_KEYS : RBW_UPDATE_ITEM_KEYS;
     for (const [updateIndex, raw] of rawUpdates.entries()) {
-      if (!isPlainObject(raw) || (!tolerant && !hasOnlyKeys(raw,
-        late ? RBW_LATE_UPDATE_ITEM_KEYS : deletesAllowed ? RBW_DELETE_UPDATE_ITEM_KEYS : RBW_UPDATE_ITEM_KEYS))) {
+      if (!isPlainObject(raw) || (!tolerant && !hasOnlyKeys(raw, itemKeys))) {
         refuse('field-invalid', 'Memory Review Read-Before-Write update entry must be an object with supported fields only');
       }
       const item = raw as Record<string, unknown>;
@@ -1577,16 +1602,30 @@ export function parseReadBeforeWriteStep(
         refuse('path-refused', 'Expected a writable extensionless memory ID and nonempty body', `path-${refusedIdShape(path)}`);
       }
       if (item.mode === 'delete' && deletesAllowed) {
+        if (movesAllowed && carries(item.destination)) {
+          refuse('conflicting-fields', `Memory Review delete of "${path}" cannot name "destination" (only a move does)`);
+        }
         deletes.push(parseRbwDelete(item, path, updateIndex));
         continue;
       }
+      if (item.mode === 'move' && movesAllowed) {
+        if (deletesAllowed && carries(item.replacedBy)) {
+          refuse('conflicting-fields', `Memory Review move of "${path}" cannot name "replacedBy" (only a delete does)`);
+        }
+        moves.push(parseRbwMove(item, path, updateIndex));
+        continue;
+      }
       if (item.mode !== 'create' && item.mode !== 'update') {
-        refuse('mode-unsupported', deletesAllowed
-          ? `Unsupported update mode "${String(item.mode)}" (only "create", "update" and "delete" are supported)`
+        const modes = ['"create"', '"update"', ...(deletesAllowed ? ['"delete"'] : []), ...(movesAllowed ? ['"move"'] : [])];
+        refuse('mode-unsupported', deletesAllowed || movesAllowed
+          ? `Unsupported update mode "${String(item.mode)}" (only ${modes.slice(0, -1).join(', ')} and ${modes.at(-1)} are supported)`
           : `Unsupported update mode "${String(item.mode)}" (only "create" and "update" are supported; no delete/reorganize)`);
       }
       if (deletesAllowed && carries(item.replacedBy)) {
         refuse('conflicting-fields', `Memory Review ${String(item.mode)} for "${path}" cannot name "replacedBy" (only a delete does)`);
+      }
+      if (movesAllowed && carries(item.destination)) {
+        refuse('conflicting-fields', `Memory Review ${String(item.mode)} for "${path}" cannot name "destination" (only a move does)`);
       }
       const mode = item.mode as 'create' | 'update';
       if (typeof item.content !== 'string' || !item.content.trim()) {
@@ -1647,19 +1686,32 @@ export function parseReadBeforeWriteStep(
         ...(evidence !== undefined ? { evidence } : {}),
       });
     }
-    if (deletes.length > 0) {
+    if (deletes.length > 0 || moves.length > 0) {
       // One step for each page: a deleted page is neither written nor deleted twice, and what replaces it stays.
+      // A moved page and its new ID are named by no other entry of the plan.
       const touched = new Set(updates.map((u) => u.path));
       const deleted = new Set<string>();
+      const moved = new Set<string>();
       for (const d of deletes) {
         if (touched.has(d.path) || deleted.has(d.path)) {
           refuse('conflicting-fields', `Memory Review plan names "${d.path}" more than once`);
         }
         deleted.add(d.path);
       }
+      for (const m of moves) {
+        for (const id of [m.path, m.destination]) {
+          if (touched.has(id) || deleted.has(id) || moved.has(id)) {
+            refuse('conflicting-fields', `Memory Review plan names "${id}" more than once`);
+          }
+          moved.add(id);
+        }
+      }
       for (const d of deletes) {
         if (d.replacedBy !== undefined && deleted.has(d.replacedBy)) {
           refuse('conflicting-fields', `Memory Review delete of "${d.path}" is replaced by "${d.replacedBy}", which the plan also deletes`);
+        }
+        if (d.replacedBy !== undefined && moved.has(d.replacedBy)) {
+          refuse('conflicting-fields', `Memory Review delete of "${d.path}" is replaced by "${d.replacedBy}", which the plan also moves`);
         }
       }
     }
@@ -1670,6 +1722,7 @@ export function parseReadBeforeWriteStep(
       candidates: parseRbwCandidates(parsed.candidates),
       updates,
       ...(deletes.length > 0 ? { deletes } : {}),
+      ...(moves.length > 0 ? { moves } : {}),
       ...(handoff !== undefined ? { handoff } : {}),
       ...needWakeOf(parsed.need_wake),
       ...incompleteOf(parsed.incomplete),
@@ -1716,6 +1769,40 @@ function parseRbwDelete(item: Record<string, unknown>, path: string, index: numb
     }
   }
   return { path, baseSha256, ...(replacedBy !== undefined ? { replacedBy } : {}), ...(rationale !== undefined ? { rationale } : {}) };
+}
+
+/** One `"mode": "move"` entry of an idle plan, already known to name a writable path. */
+function parseRbwMove(item: Record<string, unknown>, path: string, index: number): ReadBeforeWriteMove {
+  if (!deletableNoteId(path)) {
+    refuse('path-refused', `Memory Review may move only a notes/ page outside notes/timeline/`, 'path-move-scope');
+  }
+  if (carries(item.content)) {
+    refuse('content-invalid', `Memory Review move of "${path}" carries no "content"`);
+  }
+  if (typeof item.baseSha256 !== 'string' || !SHA256_HEX_RE.test(item.baseSha256.trim())) {
+    refuse('base-invalid', `Move of "${path}" requires the 64-hex lowercase baseSha256 this pass read`);
+  }
+  const baseSha256 = (item.baseSha256 as string).trim();
+  if (typeof item.destination !== 'string' || !item.destination.trim()) {
+    refuse('field-invalid', `Memory Review move of "${path}" requires a string "destination"`, `updates[${index}].destination:type`);
+  }
+  const destination = (item.destination as string).trim();
+  if (!deletableNoteId(destination) || destination === path) {
+    refuse('path-refused', `Memory Review move of "${path}" must name another notes/ page outside notes/timeline/ as "destination"`,
+      writableMemoryId.test(destination) ? 'destination-move-scope' : `destination-${refusedIdShape(destination)}`);
+  }
+  let rationale: string | undefined;
+  if (item.rationale !== undefined) {
+    if (typeof item.rationale !== 'string') {
+      refuse('field-invalid', `Memory Review move of "${path}" has non-string "rationale"`);
+    }
+    rationale = (item.rationale as string).trim();
+    if (rationale.length > MAX_RBW_RATIONALE_CHARS) {
+      refuse('field-invalid', `Memory Review update rationale exceeds ${MAX_RBW_RATIONALE_CHARS} chars`,
+        fieldOver(`updates[${index}].rationale`, rationale.length, MAX_RBW_RATIONALE_CHARS));
+    }
+  }
+  return { path, baseSha256, destination, ...(rationale !== undefined ? { rationale } : {}) };
 }
 
 function findProjectedReviewableFrontier(
@@ -1840,13 +1927,18 @@ export function findReviewableFrontier(
 
 interface ConfirmedReviewWrite {
   path: string;
-  /** delete: an idle Review delete (okfy_reorganize action "delete"); its content is empty. */
-  mode: 'create' | 'update' | 'delete';
+  /**
+   * delete: an idle Review delete (okfy_reorganize action "delete"); move: an idle Review move (action "move").
+   * Either one's content is empty.
+   */
+  mode: 'create' | 'update' | 'delete' | 'move';
   content: string;
   base: string;
   /** delete only: the page that replaces it. */
   replacedBy?: string;
-  /** delete only: the bases read at the plan (read again just before its dispatch). */
+  /** move only: the page's new ID. */
+  destination?: string;
+  /** delete and move: the bases read at the plan (read again just before its dispatch). */
   bases?: Record<string, string>;
 }
 
@@ -2022,7 +2114,18 @@ async function applyConfirmedReviewWrites(params: {
     writer,
     ...(origin ? { origin } : {}),
     ...(origin && originStructured ? { originStructured: true as const } : {}),
-    ops: writes.map((w): ReviewWriteJournalOp => w.mode === 'delete'
+    ops: writes.map((w): ReviewWriteJournalOp => w.mode === 'move'
+      ? {
+          conceptId: w.path,
+          mode: 'move',
+          operationId: randomUUID(),
+          baseSha256: w.base,
+          requestSha256: reviewMoveRequestSha256(w.path, w.bases ?? { [w.path]: w.base, [w.destination!]: 'absent' }, w.destination!),
+          destination: w.destination!,
+          bases: w.bases ?? { [w.path]: w.base, [w.destination!]: 'absent' },
+          status: 'planned',
+        }
+      : w.mode === 'delete'
       ? {
           conceptId: w.path,
           mode: 'delete',
@@ -2058,6 +2161,7 @@ async function applyConfirmedReviewWrites(params: {
   let notesCreated = 0;
   let notesUpdated = 0;
   let notesDeleted = 0;
+  let notesMoved = 0;
   let coreCreated = 0;
   let coreUpdated = 0;
   let lastConfirmed: { commit: string; sha256: string } | undefined;
@@ -2113,6 +2217,26 @@ async function applyConfirmedReviewWrites(params: {
         break;
       }
     }
+    if (write.mode === 'move') {
+      // As for a delete: the bases are read again now, after the writes before it.
+      try {
+        const memory = coordinator.reviewMemory;
+        if (!memory?.moveBases || !memory.move) throw new Error('memory review cannot move');
+        const bases = await memory.moveBases(write.path, write.base, write.destination!);
+        op.bases = bases;
+        op.requestSha256 = reviewMoveRequestSha256(write.path, bases, write.destination!);
+      } catch (err) {
+        const reason = err instanceof Error ? err.message : String(err);
+        if (err instanceof OkfyMoveRefusedError) {
+          op.status = 'refused';
+          stop = { kind: 'refused', index, reason, operationId: op.operationId };
+        } else {
+          if (confirmedCount === 0) return preflightFailed(reason);
+          stop = { kind: 'stopped', index, reason, operationId: op.operationId };
+        }
+        break;
+      }
+    }
     op.status = 'in-flight';
     if (!save(journal)) {
       // Not dispatched: the exact operation record could not be made durable.
@@ -2123,6 +2247,31 @@ async function applyConfirmedReviewWrites(params: {
       break;
     }
     try {
+      if (write.mode === 'move') {
+        // An idle move: OKFy moves the notes/ page whole to its new ID and rewrites the links to it.
+        const moved = await coordinator.reviewMemory!.move!(write.path, op.bases!, op.operationId, write.destination!);
+        coreSnapshot = coordinator.loadDiskCore(dnaText);
+        if (expected.size !== coreSnapshot.files.length ||
+            coreSnapshot.files.some(f => expected.get(f.relativePath) !== digest(f.content)))
+          throw new Error('Core snapshot does not match the confirmed transition');
+        op.status = 'confirmed';
+        op.commit = moved.commit;
+        op.versionSha256 = 'absent';
+        confirmedCount++;
+        confirmedPaths.push({ path: write.destination!, mode: 'move', from: write.path, commit: moved.commit });
+        notesMoved++;
+        lastConfirmed = { commit: moved.commit, sha256: moved.sha256 };
+        if (lastNote?.id === write.path) lastNote = undefined;
+        if (!save(journal) && index + 1 < writes.length) {
+          stop = {
+            kind: 'stopped', index: index + 1,
+            reason: 'Memory Review write journal could not be saved after a confirmed write',
+            operationId: journal.ops[index + 1]!.operationId,
+          };
+          break;
+        }
+        continue;
+      }
       if (write.mode === 'delete') {
         // An idle delete: OKFy removes the notes/ page (and rewrites the links to it, when it is replaced).
         const removed = await coordinator.reviewMemory!.remove!(write.path, op.bases!, op.operationId, write.replacedBy);
@@ -2324,7 +2473,8 @@ async function applyConfirmedReviewWrites(params: {
     pendingGeneration,
     reviewedCount,
     gitCommit,
-    confirmedWrites: { notesCreated, notesUpdated, coreCreated, coreUpdated, ...(notesDeleted > 0 ? { notesDeleted } : {}) },
+    confirmedWrites: { notesCreated, notesUpdated, coreCreated, coreUpdated, ...(notesDeleted > 0 ? { notesDeleted } : {}),
+      ...(notesMoved > 0 ? { notesMoved } : {}) },
     confirmedPaths,
   };
 }
@@ -2928,6 +3078,16 @@ async function runReadBeforeWriteReview(params: {
       deleteAvailable = false;
     }
   }
+  // An idle pass whose OKFy moves (okfy_reorganize action "move"): its plan may move a notes/ page to a new
+  // notes/ ID. Asked once; no answer is "no".
+  let moveAvailable = false;
+  if (native?.idleReview && !native.pilotItinerary && coordinator.reviewMemory?.takesMove) {
+    try {
+      moveAvailable = (await coordinator.reviewMemory.takesMove()) === true;
+    } catch {
+      moveAvailable = false;
+    }
+  }
   // Ordinary and idle native passes: a lookup may list branches of the bundle as trees ("tree").
   const treeAvailable = native !== undefined && !native.pilotItinerary;
   // Late: the fixed label of a failure that has no revalidation code (nothing for any other pass).
@@ -2957,7 +3117,10 @@ async function runReadBeforeWriteReview(params: {
           ...nativePlanScopeLines(planLimit, p),
           ...p.paragraphs('planScopeStructure'),
           ...(native.idleReview ? p.paragraphs('planScopeIdleLinks') : []),
-          ...(deleteAvailable ? p.paragraphs('idleDelete', { maxUpdates: planLimit }) : []),
+          ...(deleteAvailable
+            ? p.paragraphs('idleDelete', { maxUpdates: planLimit, move: moveAvailable ? '' : p.text('idleMoveUnavailable') })
+            : []),
+          ...(moveAvailable ? p.paragraphs('idleMove', { maxUpdates: planLimit }) : []),
           ...(maxNoteBytes !== undefined ? [p.text('planScopeNoteSize', { maxNoteBytes })] : []),
           nativeContentFormatLine(declaredTypes, p),
           ...(native.handoff
@@ -3441,14 +3604,80 @@ async function runReadBeforeWriteReview(params: {
     }
   };
 
+  // An idle move rests on this pass's own complete read of the page, at the base it names, and on a read of
+  // its new ID that found no page there.
+  const resolveMove = (move: ReadBeforeWriteMove): { base: string } | MemoryReviewFailure => {
+    if (!moveAvailable) {
+      return { ok: false, nativeFailureCode: 'plan-scope-refused', nativeFailureDetail: 'move-unavailable',
+        reason: 'Native Review refused plan: this pass cannot move' };
+    }
+    const shown = shownById.get(move.path);
+    if (!shown || !shown.exists || !shown.sha256) {
+      return { ok: false, nativeFailureCode: 'plan-target-unread',
+        reason: `Read-before-write required: note ${move.path} must be read via okfy_show before moving it` };
+    }
+    if (shown.truncated) {
+      return { ok: false, nativeFailureCode: 'plan-target-truncated',
+        reason: `Read-before-write refused move of truncated note ${move.path}` };
+    }
+    if (move.baseSha256 !== shown.sha256) {
+      return { ok: false, nativeFailureCode: 'plan-base-mismatch',
+        reason: `Read-before-write base version mismatch for move of ${move.path}` };
+    }
+    if (sharedNote?.id === move.path) {
+      return { ok: false, nativeFailureCode: 'plan-scope-refused', nativeFailureDetail: 'move-shared-note',
+        reason: `Native Review refused move of ${move.path}: a pending generation names it` };
+    }
+    const target = shownById.get(move.destination);
+    if (!target) {
+      return { ok: false, nativeFailureCode: 'plan-target-unread',
+        reason: `Read-before-write required: ${move.destination}, the new ID of ${move.path}, must be read via okfy_show and found absent` };
+    }
+    let onDisk: string;
+    try {
+      onDisk = coordinator.store.conceptFileDigest(move.destination);
+    } catch (err) {
+      return { ok: false, nativeFailureCode: 'plan-write-preflight-failed',
+        reason: `Read-before-write could not check ${move.destination} on disk: ${err instanceof Error ? err.message : String(err)}` };
+    }
+    if (target.exists || seenQueryHitIds.has(move.destination) || onDisk !== 'absent') {
+      return { ok: false, nativeFailureCode: 'plan-scope-refused', nativeFailureDetail: 'create-target-exists',
+        reason: `Read-before-write refused move: ${move.destination} exists in bundle` };
+    }
+    return { base: shown.sha256 };
+  };
+  // The bases OKFy needs for a move, read before the plan is journaled; a page outside notes/ that links to
+  // the moved one refuses the plan here, with nothing written.
+  const moveBasesOf = async (
+    move: ReadBeforeWriteMove,
+    base: string,
+    updates: readonly ReadBeforeWriteUpdate[],
+  ): Promise<{ bases: Record<string, string> } | MemoryReviewFailure> => {
+    const memory = coordinator.reviewMemory;
+    if (!memory?.moveBases || !memory.move) {
+      return { ok: false, nativeFailureCode: 'plan-write-preflight-failed', reason: 'memory review cannot move' };
+    }
+    try {
+      // Notes the plan writes come before its moves: their links are read again just before the move.
+      const writtenFirst = new Set(updates.filter((u) => u.path.startsWith('notes/')).map((u) => u.path));
+      return { bases: await memory.moveBases(move.path, base, move.destination, writtenFirst) };
+    } catch (err) {
+      const reason = err instanceof Error ? err.message : String(err);
+      return err instanceof OkfyMoveRefusedError
+        ? { ok: false, nativeFailureCode: 'plan-scope-refused', nativeFailureDetail: 'move-linked', reason: `Native Review refused move: ${reason}` }
+        : { ok: false, nativeFailureCode: 'plan-write-preflight-failed', reason: `Native Review could not read the links of ${move.path}: ${reason}` };
+    }
+  };
+
   const executePlan = async (
     updates: readonly ReadBeforeWriteUpdate[],
     zeroEffectRefusal: { value?: ZeroEffectWriteRefusal },
     page: ConfirmedReviewWrite | null = null,
     deletes: readonly ReadBeforeWriteDelete[] = [],
+    moves: readonly ReadBeforeWriteMove[] = [],
   ): Promise<MemoryReviewOutcome | MemoryReviewFailure> => {
     // A plan with no update of its own carries only the Host's timeline page: no search is needed for it.
-    const pageOnly = updates.length === 0 && deletes.length === 0;
+    const pageOnly = updates.length === 0 && deletes.length === 0 && moves.length === 0;
     // Host Read-Before-Write enforcement: never allow a blind write without search/read.
     if (queries.length === 0 && !pageOnly) {
       return {
@@ -3467,10 +3696,20 @@ async function runReadBeforeWriteReview(params: {
       if ('ok' in resolved) return resolved.lateFailureCode === undefined ? { ...resolved, ...lateCode('plan-target-refused') } : resolved;
       writes.push({ path: update.path, mode: update.mode, content: update.content, base: resolved.base });
     }
-    if (deletes.length > 0) {
-      // The deletes go after the plan's notes writes (what replaces a page is written before it goes, and a
-      // page that links to it can drop the link first) and before its core writes, so that a refused delete
-      // leaves only notes behind.
+    if (deletes.length > 0 || moves.length > 0) {
+      // The moves and deletes go after the plan's notes writes (what replaces a page is written before it goes,
+      // and a page that links to it can drop the link first) and before its core writes, so that a refused move
+      // or delete leaves only notes behind. The moves go first: a delete then reads the links as they are moved.
+      const relocations: ConfirmedReviewWrite[] = [];
+      for (const move of moves) {
+        const resolved = resolveMove(move);
+        if ('ok' in resolved) return resolved;
+        const bases = await moveBasesOf(move, resolved.base, updates);
+        if ('ok' in bases) return bases;
+        relocations.push({
+          path: move.path, mode: 'move', content: '', base: resolved.base, bases: bases.bases, destination: move.destination,
+        });
+      }
       const removals: ConfirmedReviewWrite[] = [];
       for (const removal of deletes) {
         const resolved = resolveDelete(removal, updates);
@@ -3482,10 +3721,11 @@ async function runReadBeforeWriteReview(params: {
           ...(removal.replacedBy !== undefined ? { replacedBy: removal.replacedBy } : {}),
         });
       }
-      // A plan that deletes: its notes writes in their order, then its deletes, then its core writes.
+      // A plan that moves or deletes: its notes writes in their order, then its moves, then its deletes, then
+      // its core writes.
       const notesFirst = writes.filter((w) => !w.path.startsWith('core/'));
       const coreLast = writes.filter((w) => w.path.startsWith('core/'));
-      writes.splice(0, writes.length, ...notesFirst, ...removals, ...coreLast);
+      writes.splice(0, writes.length, ...notesFirst, ...relocations, ...removals, ...coreLast);
     }
     if (page) writes.push(page);
 
@@ -3831,7 +4071,8 @@ async function runReadBeforeWriteReview(params: {
     try {
       step = checking?.plan ?? parseReadBeforeWriteStep(responseText, (native && !native.pilotItinerary) || late ? planLimit : 1,
         { tolerant: native !== undefined, late: late !== undefined, ...(native?.handoff && native.needWake ? { needWake: true } : {}),
-          ...(deleteAvailable ? { deletes: true } : {}), ...(treeAvailable ? { tree: true } : {}) });
+          ...(deleteAvailable ? { deletes: true } : {}), ...(moveAvailable ? { moves: true } : {}),
+          ...(treeAvailable ? { tree: true } : {}) });
     } catch (err) {
       const refusal = err instanceof ReviewDecisionError ? err.code : 'unclassified';
       diagnose(`invalid-decision-${refusal}`);
@@ -4107,7 +4348,7 @@ async function runReadBeforeWriteReview(params: {
 
     // nativeReview.compaction: an update of a note whose read text a fold removed (and no later round
     // showed again) would be written from a summary, not from the note: refused before any write.
-    const evictedTargets = step.action !== 'plan' ? [] : [...new Set([...step.updates, ...(step.deletes ?? [])]
+    const evictedTargets = step.action !== 'plan' ? [] : [...new Set([...step.updates, ...(step.deletes ?? []), ...(step.moves ?? [])]
       .map((u) => u.path).filter((path) => evicted.has(path)))];
     if (evictedTargets.length > 0) {
       if (correctable(round)) {
@@ -4223,7 +4464,8 @@ async function runReadBeforeWriteReview(params: {
           ...truncatedReadEvidence(shownById),
         };
       }
-      const scopeRefusal = nativePlanScopeRefusal(step.updates, dnaText, confirmedCore, planLimit, step.deletes?.length ?? 0);
+      const scopeRefusal = nativePlanScopeRefusal(step.updates, dnaText, confirmedCore, planLimit,
+        (step.deletes?.length ?? 0) + (step.moves?.length ?? 0));
       if (scopeRefusal) {
         if (correctable(round)) {
           correct(round, 'plan-scope-refused', responseText);
@@ -4312,13 +4554,34 @@ async function runReadBeforeWriteReview(params: {
           }
           if ('ok' in bases) break;
         }
+        // An idle move on another base, or one a page outside notes/ links to, gets the same one correction.
+        for (const move of step.moves ?? []) {
+          const resolved = resolveMove(move);
+          if ('ok' in resolved) {
+            if (resolved.nativeFailureCode === 'plan-base-mismatch') {
+              correct(round, 'plan-base-mismatch', responseText);
+              continue rounds;
+            }
+            if (resolved.nativeFailureDetail === 'create-target-exists') {
+              correct(round, 'plan-move-linked', responseText);
+              continue rounds;
+            }
+            break;
+          }
+          const bases = await moveBasesOf(move, resolved.base, step.updates);
+          if ('ok' in bases && bases.nativeFailureDetail === 'move-linked') {
+            correct(round, 'plan-move-linked', responseText);
+            continue rounds;
+          }
+          if ('ok' in bases) break;
+        }
       }
     }
 
     if (lateCore && step.incomplete && !step.handoff?.trim()) {
       step = { ...step, handoff: p.text('gap.deferQuestion', { fromSequence: options.messages[0]!.sequence, throughSequence: options.messages.at(-1)!.sequence }) };
     }
-    if (step.action === 'no_change' || (step.action === 'plan' && step.updates.length === 0 && !step.deletes?.length)) {
+    if (step.action === 'no_change' || (step.action === 'plan' && step.updates.length === 0 && !step.deletes?.length && !step.moves?.length)) {
       if (hadCandidates && queries.length === 0) {
         if (lateCorrectable(round)) {
           correct(round, 'candidate-search-required', responseText,
@@ -4478,7 +4741,7 @@ async function runReadBeforeWriteReview(params: {
     }
     // The scope check above bounded the plan and refused same-plan duplicates.
     const refusal: { value?: ZeroEffectWriteRefusal } = {};
-    const applied = await executePlan(step.updates, refusal, timelinePage(step), step.deletes ?? []);
+    const applied = await executePlan(step.updates, refusal, timelinePage(step), step.deletes ?? [], step.moves ?? []);
     if (native && !applied.ok && refusal.value) {
       // An explicit OKFy refusal before any effect, of a kind the resident
       // can mend in its own text, gets the pass's one correction: the
