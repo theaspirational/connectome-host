@@ -28,6 +28,8 @@
 // First, so its warning about an old Bun prints before the modules below run.
 import './bun-floor-check.js';
 import { hostMembraneRetry } from './membrane-retry.js';
+import { captureBootConsole } from './headless-boot-console.js';
+import { frameworkErrorPolicy } from './framework-error-policy.js';
 import {
   BedrockAdapter,
   Membrane,
@@ -36,7 +38,7 @@ import {
   OpenAICompatibleAdapter,
   OpenRouterAdapter,
 } from '@animalabs/membrane';
-import { LoggingAnthropicAdapter, offPathRefusalAlert } from './logging-adapter.js';
+import { LoggingAnthropicAdapter, createOffPathRefusalCallback } from './logging-adapter.js';
 import { recipeFormatter } from './recipe-formatter.js';
 import { gateOptionsFor } from './gate-options.js';
 import { heartbeatOptionsFor, withoutHeartbeatMcpl } from './heartbeat-options.js';
@@ -44,15 +46,15 @@ import { CredentialMonitor } from './credential-state.js';
 import { fetchModels } from './provider-models.js';
 import { AnthropicOAuthCredentials } from './anthropic-credentials.js';
 import { EmptyResponseWakePolicy } from './empty-response-wake.js';
-import { LoggingProviderAdapter } from './logging-provider-wrapper.js';
+import { LoggingProviderAdapter, isEmptyProviderTurn } from './logging-provider-wrapper.js';
 import { openProviderRoute, type ProviderRoute, type ProviderRouteSpec } from './provider-route.js';
 import { mockAdapterConfig } from './mock-provider.js';
 import { gateTelemetryHeaders, stampedTrigger, type TurnTrigger } from './gate-telemetry.js';
 import { LoggingBedrockAdapter } from './logging-bedrock-adapter.js';
-import { CodexSubscriptionAdapter, codexGateAuth } from './codex-subscription-adapter.js';
+import { CodexSubscriptionAdapter, codexGateAuth, parseCodexRequireExistingLogin } from './codex-subscription-adapter.js';
 import { CallLedger } from './call-ledger.js';
 import { SettingsModule } from './modules/settings-module.js';
-import { AgentFramework, WorkspaceModule, resolveTimeZone, HistoryModule, type Module } from '@animalabs/agent-framework';
+import { AgentFramework, WorkspaceModule, resolveTimeZone, HistoryModule, type ErrorPolicy, type Module } from '@animalabs/agent-framework';
 import { resolve, join, basename } from 'node:path';
 import { appendFile, mkdir, stat, rename } from 'node:fs/promises';
 import { readFileSync, existsSync, mkdirSync } from 'node:fs';
@@ -61,8 +63,10 @@ import { historyModuleOptions, assertSemanticSearchRegistered } from './history-
 import { LessonsModule } from './modules/lessons-module.js';
 import { RetrievalModule } from './modules/retrieval-module.js';
 import { retrievalModuleConfig } from './retrieval-config.js';
+import { FetchModule, fetchModuleConfig } from './modules/fetch-module.js';
 import { TuiModule } from './modules/tui-module.js';
 import { TimeModule } from './modules/time-module.js';
+import { AboutModule } from './modules/about-module.js';
 import { waitToBeListed } from './fleet-begin.js';
 import { FleetModule, type FleetModuleConfig } from './modules/fleet-module.js';
 import { ActivityModule } from './modules/activity-module.js';
@@ -73,34 +77,45 @@ import { SubscriptionGcModule } from './modules/subscription-gc-module.js';
 import { ChannelModeModule } from './modules/channel-mode-module.js';
 import { WebUiModule, stopWebUiServer } from './modules/web-ui-module.js';
 import { ObserversModule } from './modules/observers-module.js';
-import { IdentityModule } from './modules/identity-module.js';
+import { IdentityModule, identityHomesOf, identityHomesForStartCheck, accessHomeFault } from './modules/identity-module.js';
 import { McplAdminModule } from './modules/mcpl-admin-module.js';
 import { LifecycleModule } from './modules/lifecycle-module.js';
+import { REFUSED_TURN, SETUP_MODULE, SetupModule, openingMessage, showsItself, type SecretAsker } from './modules/setup-module.js';
+import { askHidden } from './setup/terminal-secret.js';
+import { speakerOf } from './speaker.js';
 import { TtsRelayModule } from './modules/tts-relay-module.js';
 import { InstructionsModule } from './modules/instructions-module.js';
-import { loadMcplServers, applyAgentOverlay, mergeRecipeServers, composeMcplChildEnv, overlayWarnings, DEFAULT_CONFIG_PATH, DEFAULT_AGENT_OVERLAY_PATH } from './mcpl-config.js';
+import { applyAgentOverlay, operatorServers, composeMcplChildEnv, overlayWarnings, accessHomeRefusal, DEFAULT_CONFIG_PATH, DEFAULT_AGENT_OVERLAY_PATH } from './mcpl-config.js';
 import { toolClassConfig } from './tool-lifecycle-config.js';
 import { batchModeStartNotice, batchTeardownNotice, batchWebUiNotice, batchEchoLine, BATCH_MCPL_LOG_NOTE } from './batch-mode.js';
 import { createPipedTurns, switchFollowing, traceFollower } from './piped-turns.js';
-import { setCallLogPath } from './bug-report.js';
-import { SessionManager } from './session-manager.js';
+import { openReadlineTerminal, type ReadlineTerminal, type ShownPrompt } from './readline-terminal.js';
+import { opsAlertLine, opsAlertOf, type OpsAlertEntry } from './state/ops-alerts.js';
+import { TURN_SETTLED_TRACES } from './state/turn-trace.js';
+import { readHostVersions, setCallLogPath, type HostVersions } from './bug-report.js';
+import { SessionManager, noStoreRefusal } from './session-manager.js';
 import { startFramework } from './start-framework.js';
-import { currentForStart, releaseHere, type ReleaseHere } from './update/host.js';
+import { stopAfterFailedSetup } from './stop-after-failed-setup.js';
+import { stopFramework } from './stop-framework.js';
+import { StartRefusal, currentForStart, releaseHere, type ReleaseHere } from './update/host.js';
+import { installCommandAt } from './update/install-command-name.js';
 import { childrenFilePath, trialPlaces } from './update/contract.js';
 import { hostUpdate, hostVersionOf } from './update/update.js';
 import { armTrialLog } from './update/trial-log.js';
 import { PRIVATE_DIR_MODE } from './update/data-swap.js';
 import { HOST_PACKAGE_JSON } from './bun-floor-check.js';
-import { switchSessionSteps } from './session-switch.js';
+import { switchLeftForStop, switchSessionSteps } from './session-switch.js';
 import { resolveAgentName } from './agent-name.js';
 import { generateSessionName, namingSummary } from './synesthete.js';
 import {
   type LoadedRecipe,
+  adaptiveThinkingRefusal,
   type Recipe,
   DEFAULT_RECIPE,
+  envText,
   loadRecipeDetailed,
   saveRecipe,
-  loadSavedRecipe,
+  loadSavedRecipeDetailed,
   SavedRecipeDirectoryError,
   savedRecipeDirectory,
   savedRecipePath,
@@ -113,15 +128,19 @@ import {
   runningFit,
 } from './recipe.js';
 import { createBranchState, resetBranchState, handleExport, type BranchState } from './commands.js';
-import { buildFrameworkAgentConfig, membraneCachingOverride, autoContinueSupportWarning } from './framework-agent-config.js';
+import { buildFrameworkAgentConfig, membraneCachingOverride, autoContinueSupportWarning, codeExecutionOption, subagentModuleConfig, warnServerBoundModules, warnTransportSettings } from './framework-agent-config.js';
+import { probeAccountBinding } from './thinking-binding-probe.js';
+import { loadModelFacts, modelFacts, refreshModelFacts } from './model-facts.js';
 import { buildFrameworkStrategy, buildConversationsConfig, dendriteCreateOptions } from './framework-strategy.js';
 import { holdBootTraces, type BootTraceHold } from './boot-traces.js';
 import { AUDIT_STORES_FLAG, auditStoresFromEntry, checkActiveStore, placesOnTrial } from './update/audit-stores.js';
-import { buildWorkspaceMounts } from './workspace-mounts.js';
+import { ownSettingsMount, workspaceConfig } from './workspace-mounts.js';
+import { ownSettingsAnswer, startOwnSettings, type OperatorRecipe } from './own-settings.js';
+import { changesSettings } from './own-settings-table.js';
 import { quarantineAlarm, type QuarantineStatus } from './web/quarantine-alert.js';
 import { wireLoadRepairAlert } from './web/load-repair-alert.js';
 import { logKeepaliveEvent } from './cache-keepalive-log.js';
-import { extensionRequestHooks, loadExtensions, withToolIsolation, type ExtensionRegistry } from './extensions.js';
+import { extensionRequestHooks, freshStrategies, loadExtensions, withToolIsolation, type ExtensionRegistry } from './extensions.js';
 import { hostMembraneRegistry, registerPrivateAttemptView } from './private-provider-attempt.js';
 import { supportsPrivateAttemptView } from './private-attempt-view.js';
 import { QuotaMeter, AnthropicOAuthQuotaSource, CodexQuotaSource, quotaProviderHold } from './quota-meter.js';
@@ -138,6 +157,7 @@ export type { AppContext };
 
 const headless = process.argv.includes('--headless');
 const noTui = !headless && (process.argv.includes('--no-tui') || !process.stdin.isTTY);
+const batch = noTui && !process.stdin.isTTY;
 
 const config = {
   apiKey: process.env.ANTHROPIC_API_KEY,
@@ -153,12 +173,14 @@ const config = {
   // used in its place, since the recipe names the endpoint.
   openaiCompatibleApiKey: process.env.OPENAI_COMPATIBLE_API_KEY,
   codexBinary: process.env.CODEX_BINARY,
+  codexRequireExistingLogin: parseCodexRequireExistingLogin(process.env.CODEX_REQUIRE_EXISTING_LOGIN),
   model: process.env.MODEL,
   dataDir: process.env.DATA_DIR || './data',
 };
 
 interface AppContext {
   framework: AgentFramework;
+  frameworkSessionId: string;
   membrane: Membrane;
   sessionManager: SessionManager;
   recipe: Recipe;
@@ -175,18 +197,19 @@ interface AppContext {
   closePilotPreview?: () => void;
   /**
    * Headless only: the framework's traces from create() on, held until
-   * runHeadless attaches the sink that feeds the agent tree and the socket.
-   * create() replays its early traces (registry restore, work a stop cut
-   * off, resumed tune-out epochs) only to a listener attached before
-   * start(), and runHeadless runs after start(); this is that listener
-   * (src/boot-traces.ts).
+   * runHeadless attaches the sink that feeds the agent tree, the socket and
+   * the host's idle. create() replays its early traces (registry restore,
+   * work a stop cut off, resumed tune-out epochs) only to a listener
+   * attached before start(), and runHeadless runs after start(); this is
+   * that listener (src/boot-traces.ts).
    */
   bootTraces?: BootTraceHold;
   stopping?: boolean;
   switching?: boolean;
+  switchSettled?: Promise<{ madeStopFailed: boolean }>;
   onFrameworkReplaced?: () => void;
 
-  switchSession(id: string): Promise<void>;
+  switchSession(id: string): Promise<boolean>;
 }
 
 async function loadExplicitRecipe(source: string, requirePilotItinerary = false): Promise<LoadedRecipe> {
@@ -207,7 +230,7 @@ function persistExplicitRecipe({ recipe, persistable }: LoadedRecipe): void {
   console.log(`Loaded recipe: ${recipe.name}${recipe.description ? ` — ${recipe.description}` : ''}`);
 }
 
-async function resolveRecipe(): Promise<Recipe> {
+async function resolveRecipe(): Promise<OperatorRecipe> {
   const { source, noRecipe } = parseRecipeArg(process.argv);
 
   if (noRecipe) {
@@ -217,19 +240,19 @@ async function resolveRecipe(): Promise<Recipe> {
       stopAtSavedRecipe('clear the saved recipe', err);
     }
     console.log('Starting with default recipe.');
-    return DEFAULT_RECIPE;
+    return { recipe: DEFAULT_RECIPE, origin: { kind: 'literal' } };
   }
 
   if (source) {
     const loaded = await loadExplicitRecipe(source);
     persistExplicitRecipe(loaded);
-    return loaded.recipe;
+    return { recipe: loaded.recipe, origin: { kind: 'authored', document: loaded.persistable } };
   }
 
   try {
-    const saved = await loadSavedRecipe(config.dataDir);
+    const saved = await loadSavedRecipeDetailed(config.dataDir);
     if (saved) {
-      console.log(`Resuming recipe: ${saved.name}`);
+      console.log(`Resuming recipe: ${saved.recipe.name}`);
       return saved;
     }
   } catch (err) {
@@ -243,7 +266,7 @@ async function resolveRecipe(): Promise<Recipe> {
     process.exit(1);
   }
 
-  return DEFAULT_RECIPE;
+  return { recipe: DEFAULT_RECIPE, origin: { kind: 'literal' } };
 }
 
 const SAVED_RECIPE_DIRECTORY_LINE =
@@ -264,10 +287,26 @@ function resolveModel(recipe: Recipe): string {
 }
 
 let noticesRef: NoticesModule | null = null;
-// A process identity, not a fencing token. Single active host per journal.
+// A process identity, not a fencing token. Single active host per journal in v1.
 const noticesRuntimeInstance = randomUUID();
 let instructionsRef: InstructionsModule | null = null;
 let installHere: ReleaseHere | null = null;
+let terminalAsker: SecretAsker | null = null;
+
+let startedWith: HostVersions | null = null;
+
+let serverBoundModulesWarned = false;
+
+/** The empty-response wake for a verified blank turn, and the recipe's own
+ *  turn policy (frameworkErrorPolicy) for every other failure. */
+function withEmptyResponseWake(wake: EmptyResponseWakePolicy, recipe: ErrorPolicy): ErrorPolicy {
+  return {
+    maxRetries: Math.max(wake.maxRetries, recipe.maxRetries),
+    onInferenceError: (error, agentName, attempt) => isEmptyProviderTurn(error)
+      ? wake.onInferenceError(error, agentName, attempt)
+      : recipe.onInferenceError(error, agentName, attempt),
+  };
+}
 
 async function createFramework(
   membrane: Membrane,
@@ -280,6 +319,7 @@ async function createFramework(
   credentials: CredentialMonitor | null,
   subscriptionUnmetered = false,
   extensions?: ExtensionRegistry,
+  onCleanupStopFailed?: () => void,
   pilotReviewItinerary?: PilotReviewItinerary,
   providerRoute?: (spec: ProviderRouteSpec) => ProviderRoute,
 ): Promise<AgentFramework> {
@@ -289,21 +329,14 @@ async function createFramework(
 
   const extensionRegistry = extensions ?? await loadExtensions(recipe);
 
-  const moduleInstances: Module[] = [new TuiModule(), new TimeModule(timeZone), settingsModule];
+  const aboutModule = new AboutModule(startedWith ??= readHostVersions());
+  const moduleInstances: Module[] = [new TuiModule(), new TimeModule(timeZone), settingsModule, aboutModule];
 
   let subagentModule: SubagentModule | null = null;
   if (modules.subagents) {
-    const subagentConfig = typeof modules.subagents === 'object' ? modules.subagents : {};
-    subagentModule = new SubagentModule({
-      parentAgentName: agentName,
-      provider: resolveProvider(recipe),
-      formatter: recipe.agent.formatter,
-      defaultModel: subagentConfig.defaultModel || model,
-      defaultMaxTokens: subagentConfig.defaultMaxTokens,
-      ...(subagentConfig.orientation ? { orientation: subagentConfig.orientation } : {}),
-      ...(subagentConfig.lifecycleReach ? { lifecycleReach: subagentConfig.lifecycleReach } : {}),
-      timeZone,
-    });
+    // The recipe's promptCaching and cacheTtl ride in it, for each
+    // subagent's own config (#339).
+    subagentModule = new SubagentModule(subagentModuleConfig(recipe, agentName, model, timeZone));
     moduleInstances.push(subagentModule);
   }
 
@@ -329,7 +362,7 @@ async function createFramework(
           autoStart: c.autoStart !== false,
         };
         if (c.dataDir !== undefined) entry.dataDir = c.dataDir;
-        if (c.env !== undefined) entry.env = c.env;
+        if (c.env !== undefined) entry.env = envText(c.env);
         if (c.subscription !== undefined) entry.subscription = c.subscription;
         if (c.autoRestart !== undefined) entry.autoRestart = c.autoRestart;
         return entry;
@@ -363,10 +396,15 @@ async function createFramework(
   const gateOptions = gateOptionsFor(pilotReviewItinerary?.zulipGate ?? modules.wake, storePath);
 
   let workspaceModule: WorkspaceModule | null = null;
-  const workspaceMounts = buildWorkspaceMounts(modules.workspace, storePath);
-  if (workspaceMounts) {
-    workspaceModule = new WorkspaceModule({ mounts: workspaceMounts });
+  const workspaceSettings = workspaceConfig(modules.workspace, storePath);
+  if (workspaceSettings && changesSettings(recipe.ownSettings)) workspaceSettings.mounts.push(ownSettingsMount(config.dataDir));
+  if (workspaceSettings) {
+    workspaceModule = new WorkspaceModule(workspaceSettings);
     moduleInstances.push(workspaceModule);
+  }
+
+  if (modules.fetch) {
+    moduleInstances.push(new FetchModule(fetchModuleConfig(membrane, modules.fetch)));
   }
 
   if (modules.instructions) {
@@ -409,16 +447,16 @@ async function createFramework(
     moduleInstances.push(noticesModule);
   }
 
+  let subscriptionGcModule: SubscriptionGcModule | null = null;
   if (modules.subscriptionGc !== false) {
     const gcConfig =
       typeof modules.subscriptionGc === 'object' ? modules.subscriptionGc : {};
-    moduleInstances.push(
-      new SubscriptionGcModule({
-        defaultLimitChars: gcConfig.defaultLimitChars,
-        serverId: gcConfig.serverId,
-        toolPrefix: gcConfig.toolPrefix,
-      }),
-    );
+    subscriptionGcModule = new SubscriptionGcModule({
+      defaultLimitChars: gcConfig.defaultLimitChars,
+      serverId: gcConfig.serverId,
+      toolPrefix: gcConfig.toolPrefix,
+    });
+    moduleInstances.push(subscriptionGcModule);
   }
 
   let channelModeModule: ChannelModeModule | null = null;
@@ -440,23 +478,43 @@ async function createFramework(
     moduleInstances.push(mcplAdminModule);
   }
 
-  if (modules.selfRestart !== undefined && modules.selfRestart !== false) {
+  const selfRestartOn = modules.selfRestart !== undefined && modules.selfRestart !== false;
+  if (selfRestartOn || modules.selfUpdate === true) {
     const srCfg = typeof modules.selfRestart === 'object' ? modules.selfRestart : {};
     moduleInstances.push(new LifecycleModule({
       dataDir: resolve(config.dataDir),
       timeZone,
+      selfRestart: selfRestartOn,
+      selfUpdate: modules.selfUpdate === true,
+      headless,
+      ...(installHere ? { installCommand: installCommandAt(installHere.root) } : {}),
       ...(srCfg.cooldownMinutes !== undefined ? { cooldownMinutes: srCfg.cooldownMinutes } : {}),
     }));
   }
 
   let identityModule: IdentityModule | null = null;
+  if (modules.setup === true) {
+    moduleInstances.push(new SetupModule({
+      dir: process.env.CONNECTOME_SETUP_DIR || process.cwd(), env: process.env, asker: () => terminalAsker,
+      show: (line) => console.log(line),
+    }));
+  }
+
   if (modules.identity !== undefined && modules.identity !== false) {
     const idCfg = typeof modules.identity === 'object' ? modules.identity : {};
-    identityModule = new IdentityModule({
-      keyPath: process.env.IDENTITY_KEY_FILE || resolve(config.dataDir, 'identity-key.pem'),
-      home: idCfg.home ?? process.env.IDENTITY_HOME ?? 'id.animalabs.ai',
-      ...(idCfg.audience ? { defaultAudience: idCfg.audience } : {}),
-    });
+    // The homes the start check read: worked out once (identityHomesOf, whose default is identityHome's).
+    const [home, ...homes] = identityHomesOf(modules.identity, process.env.IDENTITY_HOME)!;
+    try {
+      identityModule = new IdentityModule({
+        keyPath: process.env.IDENTITY_KEY_FILE || resolve(config.dataDir, 'identity-key.pem'),
+        home,
+        ...(homes.length > 0 ? { homes } : {}),
+        ...(idCfg.audience ? { defaultAudience: idCfg.audience } : {}),
+      });
+    } catch (err) {
+      // A home from IDENTITY_HOME is refused as a recipe's is: by its message, with no trace.
+      throw new StartRefusal(err instanceof Error ? err.message : String(err));
+    }
     moduleInstances.push(identityModule);
   }
 
@@ -470,8 +528,8 @@ async function createFramework(
     webUiModule = new WebUiModule({
       port: webuiConfig.port,
       host: webuiConfig.host,
-      basicAuth: webuiConfig.basicAuth,
-      allowedOrigins: webuiConfig.allowedOrigins,
+      basicAuth: webuiConfig.basicAuth ?? undefined,
+      allowedOrigins: webuiConfig.allowedOrigins ?? undefined,
       observersPath,
       ...(callLedger ? { callLedger } : {}),
       ...(quotaMeter ? { quotaMeter } : {}),
@@ -486,22 +544,23 @@ async function createFramework(
     moduleInstances.push(new TtsRelayModule(modules.ttsRelay));
   }
 
+  const strategyFactory = freshStrategies(() => buildFrameworkStrategy(recipe, model, timeZone, extensionRegistry, agentName));
+  const strategy = strategyFactory();
   const extensionModules: Module[] = [];
   for (const entry of extensionRegistry.modules) {
-    const instance = entry.factory({ timeZone, storePath, model, config: entry.config, ...(providerRoute ? { providerRoute } : {}) });
+    const instance = entry.factory({
+      timeZone, storePath, model, agentName, strategyFactory, config: entry.config,
+      ...(providerRoute ? { providerRoute } : {}),
+    });
     extensionModules.push(instance);
     moduleInstances.push(instance);
   }
 
-  const recipeServers = recipe.mcpServers ?? {};
-  const fileServers = loadMcplServers(DEFAULT_CONFIG_PATH);
+  const allServers = operatorServers(recipe);
 
-  const allServers = mergeRecipeServers(
-    recipeServers as unknown as Record<string, Record<string, unknown>>,
-    fileServers as unknown as Array<{ id: string } & Record<string, unknown>>,
-  );
-
-  for (const line of overlayWarnings(allServers, DEFAULT_AGENT_OVERLAY_PATH)) console.warn(line);
+  // The recipe's access grants were checked at main()'s start (accessHomeRefusal);
+  // the agent overlay's are warned of here, since the agent can deploy them again.
+  for (const line of overlayWarnings(allServers, DEFAULT_AGENT_OVERLAY_PATH, identityModule ? (named) => identityModule!.accessFault(named) : undefined)) console.warn(line);
   const finalServers = applyAgentOverlay(allServers, DEFAULT_AGENT_OVERLAY_PATH).map((server) => {
     const withEnv: { id: string; command?: string; url?: string; [k: string]: unknown } = {
       ...server,
@@ -521,7 +580,6 @@ async function createFramework(
     return withEnv;
   });
 
-  const strategy = buildFrameworkStrategy(recipe, model, timeZone, extensionRegistry, agentName);
   if (pilotReviewItinerary) {
     const pilotStrategy = strategy as { bindPilotReviewAdmission?: (ready: () => boolean, send: <T>(run: () => Promise<T>) => Promise<T>) => void } | undefined;
     if (typeof pilotStrategy?.bindPilotReviewAdmission !== 'function' || existsSync(storePath) ||
@@ -548,12 +606,24 @@ async function createFramework(
   if (pilotReviewItinerary?.zulipGate && !isolated?.servers.some(server => server.id === 'zulip')) {
     throw new Error('Pilot Review itinerary requires the resolved zulip connector');
   }
+  if (!serverBoundModulesWarned) {
+    serverBoundModulesWarned = true;
+    warnServerBoundModules(recipe, mcplServers.map((server) => server.id));
+  }
 
   const wakePolicy = !pilotReviewItinerary && ['openai-codex', 'openai-responses'].includes(resolveProvider(recipe))
     ? new EmptyResponseWakePolicy() : undefined;
+  // A Pilot Review itinerary retries nothing; otherwise the recipe's turn
+  // policy, with the empty-response wake in front of it where one runs.
+  const recipeErrorPolicy = frameworkErrorPolicy(recipe.agent.retry).errorPolicy;
+  const errorPolicy: ErrorPolicy | undefined = pilotReviewItinerary
+    ? { maxRetries: 0, onInferenceError: () => ({ retry: false }) }
+    : wakePolicy && recipeErrorPolicy ? withEmptyResponseWake(wakePolicy, recipeErrorPolicy)
+    : wakePolicy ?? recipeErrorPolicy;
   const framework = await AgentFramework.create({
     storePath,
     membrane,
+    ...(errorPolicy ? { errorPolicy } : {}),
     agents: [withToolIsolation(agentConfig, isolated)],
     modules: moduleInstances,
     mcplServers: isolated?.servers ?? mcplServers,
@@ -562,12 +632,10 @@ async function createFramework(
     // doesn't know (and the line after create says so).
     ...(heartbeatOptions !== undefined ? { heartbeat: heartbeatOptions } : {}),
     timeZone,
-    ...(wakePolicy ? { errorPolicy: wakePolicy } : {}),
-    ...(pilotReviewItinerary ? { errorPolicy: { maxRetries: 0, onInferenceError: () => ({ retry: false }) } } : {}),
     // A 429 while a subscription window is spent is a quota, not a throttle:
     // park until it resets instead of retrying into it.
     ...(quotaMeter ? { providerHold: quotaProviderHold(quotaMeter, () => model) } : {}),
-    ...(recipe.codeExecution ? { codeExecution: recipe.codeExecution } : {}),
+    ...codeExecutionOption(recipe),
     ...(conversations ? { conversations } : {}),
     // Tune-out's reader (agent-framework#77, #232) and the Dendrite options
     // (`speech`, `tuneOut`, `dendrite`) — recipe opt-ins, typed against the
@@ -575,85 +643,96 @@ async function createFramework(
     // the one field a recipe cannot state.
     ...dendriteCreateOptions(recipe, model, timeZone, extensionRegistry),
     ...(toolClassConfig(recipe) as object),
+    maintenanceIntervalMs: recipe.maintenanceIntervalMs,
+    inferenceBounds: recipe.inferenceBounds,
+    toolResultInlineMaxChars: recipe.toolResultInlineMaxChars,
   });
 
-  wakePolicy?.bind(framework);
+  try {
+    wakePolicy?.bind(framework);
 
-  // An agent-framework without the heartbeat ignores modules.heartbeat: the
-  // agent then has no heartbeat or reminders at all, which is said here.
-  if (heartbeatOptions && !framework.getAllTools().some((tool) => tool.name.startsWith('heartbeat--'))) {
-    console.warn('[heartbeat] modules.heartbeat is on, but this agent-framework has no heartbeat (it came after 0.27.0), so the '
-      + 'agent has no heartbeat or reminders. Update agent-framework, or turn modules.heartbeat off and run heartbeat-mcpl '
-      + 'under mcpServers.heartbeat.');
-  }
-
-  if (historyModule) {
-    const cm = framework.getAgent(agentName)?.getContextManager();
-    if (cm) {
-      historyModule.bind(cm, framework.channels ?? undefined);
-    }
-  }
-
-  const autoContinueWarning = autoContinueSupportWarning(recipe, framework.getAgent(agentName) ?? undefined);
-  if (autoContinueWarning) console.warn(autoContinueWarning);
-
-  {
-    const alarmCapable = strategy as unknown as {
-      setQuarantineAlarmHandler?: (fn: (status: QuarantineStatus) => void) => void;
-    };
-    const notify = (framework as unknown as {
-      notifyOps?: (kind: string, agent: string, message: string, data?: Record<string, unknown>) => void;
-    }).notifyOps?.bind(framework);
-    if (alarmCapable.setQuarantineAlarmHandler && notify) {
-      alarmCapable.setQuarantineAlarmHandler((status) => {
-        const alert = quarantineAlarm(status);
-        notify(alert.kind, agentName, alert.message, alert.data);
-      });
+    // An agent-framework without the heartbeat ignores modules.heartbeat: the
+    // agent then has no heartbeat or reminders at all, which is said here.
+    if (heartbeatOptions && !framework.getAllTools().some((tool) => tool.name.startsWith('heartbeat--'))) {
+      console.warn('[heartbeat] modules.heartbeat is on, but this agent-framework has no heartbeat (it came after 0.27.0), so the '
+        + 'agent has no heartbeat or reminders. Update agent-framework, or turn modules.heartbeat off and run heartbeat-mcpl '
+        + 'under mcpServers.heartbeat.');
     }
 
-    wireLoadRepairAlert(strategy, framework, agentName, storePath);
-  }
+    if (historyModule) {
+      const cm = framework.getAgent(agentName)?.getContextManager();
+      if (cm) {
+        historyModule.bind(cm, framework.channels ?? undefined);
+      }
+    }
 
-  if (subagentModule) {
-    subagentModule.setFramework(framework);
-  }
+    const autoContinueWarning = autoContinueSupportWarning(recipe, framework.getAgent(agentName) ?? undefined);
+    if (autoContinueWarning) console.warn(autoContinueWarning);
 
-  if (noticesModule) {
-    noticesModule.setKnownServers(finalServers.map((server) => server.id));
-    noticesModule.setFramework(framework);
-  }
-  if (activityModule) {
-    activityModule.setFramework(framework);
-  }
+    {
+      const alarmCapable = strategy as unknown as {
+        setQuarantineAlarmHandler?: (fn: (status: QuarantineStatus) => void) => void;
+      };
+      const notify = (framework as unknown as {
+        notifyOps?: (kind: string, agent: string, message: string, data?: Record<string, unknown>) => void;
+      }).notifyOps?.bind(framework);
+      if (alarmCapable.setQuarantineAlarmHandler && notify) {
+        alarmCapable.setQuarantineAlarmHandler((status) => {
+          const alert = quarantineAlarm(status);
+          notify(alert.kind, agentName, alert.message, alert.data);
+        });
+      }
 
-  if (channelModeModule) {
-    channelModeModule.setFramework(framework);
-  }
+      wireLoadRepairAlert(strategy, framework, agentName, storePath);
+    }
 
-  for (const instance of extensionModules) {
-    const hooked = instance as unknown as { setFramework?: (f: AgentFramework) => void };
-    hooked.setFramework?.(framework);
-  }
+    aboutModule.setFramework(framework);
 
-  if (mcplAdminModule) {
-    mcplAdminModule.setFramework(framework);
-    mcplAdminModule.setOperatorServers(allServers);
-    if (identityModule) mcplAdminModule.setIdentity(identityModule);
-  }
+    if (subagentModule) {
+      subagentModule.setFramework(framework);
+    }
 
-  if (workspaceModule) {
-    workspaceModule.initStore(framework.getStore());
-  }
+    subscriptionGcModule?.setFramework(framework);
+    if (noticesModule) {
+      noticesModule.setKnownServers(finalServers.map((server) => server.id));
+      noticesModule.setFramework(framework);
+    }
+    if (activityModule) {
+      activityModule.setFramework(framework);
+    }
 
-  if (fleetModule) {
-    fleetModule.setStoreSync(() => framework.getStore().sync());
-  }
+    if (channelModeModule) {
+      channelModeModule.setFramework(framework);
+    }
 
-  if (webUiModule) {
-    (framework as unknown as Record<symbol, WebUiModule>)[webUiModuleSymbol] = webUiModule;
-  }
+    for (const instance of extensionModules) {
+      const hooked = instance as unknown as { setFramework?: (f: AgentFramework) => void };
+      hooked.setFramework?.(framework);
+    }
 
-  return framework;
+    if (mcplAdminModule) {
+      mcplAdminModule.setFramework(framework);
+      mcplAdminModule.setOperatorServers(allServers);
+      if (identityModule) mcplAdminModule.setIdentity(identityModule);
+    }
+
+    if (workspaceModule) {
+      workspaceModule.initStore(framework.getStore());
+    }
+
+    if (fleetModule) {
+      fleetModule.setStoreSync(() => framework.getStore().sync());
+    }
+
+    if (webUiModule) {
+      (framework as unknown as Record<symbol, WebUiModule>)[webUiModuleSymbol] = webUiModule;
+    }
+
+    return framework;
+  } catch (error) {
+    await stopAfterFailedSetup(framework, onCleanupStopFailed);
+    throw error;
+  }
 }
 
 const webUiModuleSymbol = Symbol.for('connectome-host:web-ui-module');
@@ -753,26 +832,43 @@ async function runPiped(app: AppContext) {
   const { createInterface } = await import('node:readline');
   const { handleCommand } = await import('./commands.js');
 
+  let say = (line: string): void => { console.error(line); };
+  let endIfFinished = (): void => {};
+  let atPrompt = false;
+  let onAlert: ((event: Record<string, unknown>) => void) | null = null;
+  const setup = app.recipe.modules?.setup === true;
   const turns = createPipedTurns(app.agentName, {
-    write: (text) => { process.stdout.write(text); },
-    log: (line) => { console.log(line); },
-    error: (line) => { console.error(line); },
-  }, failureHint(app.recipe, process.env, app.credentials));
-  const traces = traceFollower((event) => turns.onTrace(event as { type: string; [key: string]: unknown }));
+    write: (text) => { atPrompt = false; process.stdout.write(text); },
+    log: (line) => { atPrompt = false; console.log(line); },
+    error: (line) => { say(line); },
+  }, failureHint(app.recipe, process.env, app.credentials), setup ? showsItself : undefined);
+  const refused = (): boolean =>
+    app.framework.queryInferenceLogs({ agentName: app.agentName, limit: 1 }).entries[0]?.summary?.stopReason === 'refusal';
+  const traces = traceFollower((event) => {
+    const e = event as { type: string; [key: string]: unknown };
+    turns.onTrace(e);
+    if (e.type === 'ops:alert') onAlert?.(e);
+    // agent-framework logs a turn's last inference, with its stop reason, after this trace in the same tick.
+    if (setup && e.type === 'inference:completed' && e.agentName === app.agentName) {
+      queueMicrotask(() => { if (refused()) say(REFUSED_TURN); });
+    }
+    if (setup && TURN_SETTLED_TRACES.has(e.type) && e.agentName === app.agentName) queueMicrotask(() => endIfFinished());
+  });
   traces.follow(app.framework);
+  let afterSwitch = async (): Promise<void> => {};
 
   async function processLine(line: string): Promise<boolean> {
     const trimmed = line.trim();
     if (!trimmed) return false;
     if (trimmed.startsWith('/')) {
-      const result = handleCommand(trimmed, app);
+      const result = handleCommand(trimmed, app, { lineByLine: true });
       if (result.quit) return true;
       for (const l of result.lines) console.log(l.text);
       if (result.asyncWork) {
         try {
           for (const l of (await result.asyncWork).lines) console.log(l.text);
         } catch (error) {
-          console.error(`${trimmed.split(/\s/)[0]} failed: ${error instanceof Error ? error.message : String(error)}`);
+          say(`${trimmed.split(/\s/)[0]} failed: ${error instanceof Error ? error.message : String(error)}`);
         }
       }
       if (result.branchChanged) {
@@ -784,20 +880,21 @@ async function runPiped(app: AppContext) {
       if (result.switchToSessionId) {
         const sessionId = result.switchToSessionId;
         turns.switched();
-        await switchFollowing(traces, () => app.switchSession(sessionId), () => app.framework);
-        console.log('Session switched.');
+        const switched = await switchFollowing(traces, () => app.switchSession(sessionId), () => app.framework);
+        console.log(switched ? 'Session switched.' : switchLeftForStop(app.sessionManager.getActiveSession()));
+        if (switched) await afterSwitch();
       }
     } else {
       app.framework.pushEvent({
         type: 'external-message', source: 'cli',
         content: trimmed, metadata: {}, triggerInference: true,
       });
-      await turns.waitForTurn();
+      await turns.waitForTurn(setup && !batch ? null : undefined);
     }
     return false;
   }
 
-  if (!process.stdin.isTTY) {
+  if (batch) {
     console.log(batchModeStartNotice());
     const lines: string[] = [];
     const rl = createInterface({ input: process.stdin });
@@ -807,6 +904,7 @@ async function runPiped(app: AppContext) {
       console.log(`> ${batchEchoLine(line)}`);
       if (await processLine(line)) break;
     }
+    app.stopping = true;
     console.log('Done.');
     const serverIds = app.framework.listMcplServers().map((s) => s.id);
     console.log(batchTeardownNotice(serverIds));
@@ -817,28 +915,79 @@ async function runPiped(app: AppContext) {
       await mkdir(dir, { recursive: true }).catch(() => {});
       await Promise.all(serverIds.map((id) => appendMcplLogLine(dir, id, now, BATCH_MCPL_LOG_NOTE)));
     }
-    await app.framework.stop();
+    await stopFramework(app.framework);
     const webUiUrl = getWebUiModule(app.framework)?.listeningUrl();
     if (webUiUrl) console.log(batchWebUiNotice(webUiUrl));
     return;
   }
 
   const rl = createInterface({ input: process.stdin, output: process.stdout, prompt: '> ' });
-  let restarting = false;
-  hostUpdate.attachStop({ supervised: false, stop: () => { restarting = true; setTimeout(() => { rl.close(); }, 0); } });
-  console.log('connectome-host (readline mode). Type /help for commands.');
-  rl.prompt();
-  rl.on('line', async (line: string) => {
-    if (await processLine(line)) { rl.close(); return; }
-    rl.prompt();
-  });
-  await new Promise<void>(r => rl.on('close', r));
-  console.log('\nShutting down...');
-  await app.framework.stop();
-  if (restarting) {
-    await stopWebUiServer().catch((error: unknown) => {
-      console.error(`[webui] closing the Web UI's server for the restart failed: ${error instanceof Error ? error.message : String(error)}`);
+  shownPrompt.showing = () => atPrompt;
+  shownPrompt.redraw = () => { rl.prompt(true); };
+  const terminal = earlyTerminal ?? openReadlineTerminal(config.dataDir, shownPrompt);
+  try {
+    say = terminal.say;
+    hostUpdate.attachNotices(terminal.say);
+    const alerts = new Map<string, OpsAlertEntry>();
+    const showAlert = (alert: { kind: string; agent: string; message: string }): void => {
+      const line = opsAlertLine(alerts, alert.kind, alert.agent, alert.message);
+      if (line !== null) terminal.say(line.text);
+    };
+    onAlert = (event) => {
+      const alert = opsAlertOf(event);
+      if (setup && alert.kind === 'refusal' && alert.agent === app.agentName) return;
+      showAlert(alert);
+    };
+    const opening = async (after: 'start' | 'switch'): Promise<void> => {
+      const held = app.framework.getAgent(app.agentName)?.getContextManager()?.queryMessages({}).messages ?? [];
+      const answered = turns.waitForTurn(null);
+      app.framework.pushEvent({
+        type: 'external-message', source: 'system', metadata: {}, triggerInference: true,
+        content: openingMessage(held.some((message) => speakerOf(message.participant, message.metadata).kind !== 'host'), after),
+      });
+      await answered;
+    };
+    afterSwitch = async () => {
+      alerts.clear();
+      if (setup) await opening('switch');
+    };
+    let restarting = false;
+    hostUpdate.attachStop({ supervised: false, stop: () => { restarting = true; setTimeout(() => { rl.close(); }, 0); } });
+    console.log('connectome-host (readline mode). Type /help for commands.');
+    if (terminal.logging()) terminal.say(`Error log: ${terminal.logPath}`);
+    let closed = false;
+    rl.on('close', () => { closed = true; atPrompt = false; terminalAsker = null; });
+    if (setup) {
+      terminalAsker = {
+        ask: (name, purpose) => askHidden(rl, process.stdout, `${name} (${purpose}), typed hidden (Enter alone stores nothing)`),
+      };
+    }
+    const finished = (): boolean => (app.framework.getModule(SETUP_MODULE) as SetupModule | undefined)?.finishRequested === true;
+    endIfFinished = () => { if (!closed && finished()) rl.close(); };
+    const promptOrEnd = (): void => {
+      if (closed || finished()) return;
+      rl.prompt();
+      atPrompt = true;
+    };
+    rl.on('line', async (line: string) => {
+      atPrompt = false;
+      if (await processLine(line)) { rl.close(); return; }
+      promptOrEnd();
     });
+    if (setup) void opening('start').then(promptOrEnd);
+    else promptOrEnd();
+    await new Promise<void>(r => rl.on('close', r));
+    app.stopping = true;
+    console.log('\nShutting down...');
+    await stopFramework(app.framework);
+    if (restarting) {
+      await stopWebUiServer().catch((error: unknown) => {
+        terminal.say(`[webui] closing the Web UI's server for the restart failed: ${error instanceof Error ? error.message : String(error)}`);
+      });
+    }
+  } finally {
+    onAlert = null;
+    terminal.end();
   }
 }
 
@@ -858,6 +1007,9 @@ function countLines(path: string): number {
 
 let beforeFatalExit: (() => Promise<void>) | undefined;
 
+let earlyTerminal: ReadlineTerminal | null = null;
+const shownPrompt: ShownPrompt = { showing: () => false, redraw: () => {} };
+
 async function main() {
   const previewFd = pilotPreviewDescriptor(process.argv.slice(2));
   let previewSource: string | undefined;
@@ -873,9 +1025,11 @@ async function main() {
   if (process.argv[2] === AUDIT_STORES_FLAG) {
     process.exit(await auditStoresFromEntry(process.argv.slice(3)));
   }
+  startedWith = readHostVersions();
   await waitToBeListed();
   installHere = releaseHere();
   if (installHere !== null) armTrialLog(installHere);
+  const modelFactsFile = join(config.dataDir, 'model-facts.json');
   try {
     // mkdirSync's mode applies only to the directories it creates.
     mkdirSync(config.dataDir, { recursive: true, mode: PRIVATE_DIR_MODE });
@@ -891,9 +1045,39 @@ async function main() {
   const freshCaptureStart = !!(captureSource?.source && !captureSource.noRecipe &&
     !/^https?:\/\//i.test(captureSource.source) && headless && process.env.DATA_DIR &&
     emptyPrivatePilotDataDir(config.dataDir));
+  // From here to runHeadless, console.error and console.warn lines (an MCPL
+  // server that fails to connect, an update audit) would reach the
+  // supervisor's stderr alone; runHeadless writes them to headless.log, where
+  // /bug reads a headless host's errors from.
+  if (headless) captureBootConsole();
+  // The recipe loads against the host's own tables alone. The facts come
+  // after: what the last start kept, then what this start's read replaces,
+  // and the fit is decided once on those, below, so a kept file can't refuse
+  // a start that a read would have passed (and the read names what it did).
   // A rejected preview start must not change the recipe a later start resumes.
   const pendingRecipe = previewSource === undefined ? undefined : await loadExplicitRecipe(previewSource, true);
-  const recipe = pendingRecipe?.recipe ?? await resolveRecipe();
+  const operator: OperatorRecipe = pendingRecipe
+    ? { recipe: pendingRecipe.recipe, origin: { kind: 'authored', document: pendingRecipe.persistable } }
+    : await resolveRecipe();
+  const own = startOwnSettings(operator, config.dataDir);
+  for (const line of own.log) console.log(line);
+  const recipe = own.check.recipe;
+  // An access whose home this host has none of is refused here, as soon as
+  // the recipe is known: before the model-facts read, the session migration,
+  // extensions and the binding probe. A supervised restart then costs nothing
+  // but this line. A home spelt wrong (a URL, whitespace) leaves this check out, so that
+  // the module's own refusal of the home speaks, not a right access blamed for it.
+  const identityHomes = identityHomesForStartCheck(recipe.modules?.identity, process.env.IDENTITY_HOME);
+  if (identityHomes !== undefined) {
+    const idCfg = (typeof recipe.modules?.identity === 'object' ? recipe.modules.identity : {}) as { audience?: string };
+    const refusal = accessHomeRefusal(
+      operatorServers(recipe),
+      DEFAULT_AGENT_OVERLAY_PATH,
+      (named) => accessHomeFault(named, identityHomes),
+      idCfg.audience,
+    );
+    if (refusal !== undefined) throw new StartRefusal(refusal);
+  }
   const provider = resolveProvider(recipe);
   const pilotReviewItinerary = wantsPilotReviewItinerary(recipe)
     ? new PilotReviewItinerary(validatePilotReviewItinerary(recipe, headless, provider, resolveModel(recipe)))
@@ -907,8 +1091,43 @@ async function main() {
   }
   const pilotPreview = previewFd === undefined ? undefined : await attachPilotPreview(previewFd);
   if (pendingRecipe) persistExplicitRecipe(pendingRecipe);
+  let factsRead: string[] = [];
+  if (provider === 'anthropic') {
+    loadModelFacts(modelFactsFile);
+    ({ read: factsRead } = await refreshModelFacts({
+      models: [resolveModel(recipe), typeof recipe.modules?.subagents === 'object' ? recipe.modules.subagents.defaultModel : undefined,
+        typeof recipe.modules?.retrieval === 'object' ? recipe.modules.retrieval.model : undefined],
+      stateFile: modelFactsFile,
+      baseURL: process.env.ANTHROPIC_BASE_URL || undefined,
+      apiKey: config.apiKey || undefined,
+      authToken: config.authToken || undefined,
+    }));
+  }
+  /** Where a refusal rests on the kept model-facts file and not this start's read, say so, with the way out. */
+  const keptFactsNote = (model: string): string => {
+    const kept = modelFacts(model);
+    return kept !== undefined && !factsRead.includes(model)
+      ? ` This rests on what ${modelFactsFile} kept from a read at ${kept.readAt}, which this start's read didn't replace; MODEL_FACTS=off starts without that file.`
+      : '';
+  };
   const fit = runningFit(recipe, config.model);
+  if (fit.checked && !fit.fits) {
+    // Decided once, here, with the facts: a load-time refusal saw the tables
+    // alone. Where the facts the refusal rests on are the kept file's and not
+    // this start's read, say so, with the way out.
+    console.error(fit.refusal + keptFactsNote(resolveModel(recipe)));
+    process.exit(1);
+  }
   if (!fit.checked) console.log(fit.line);
+  const adaptiveRefusal = adaptiveThinkingRefusal(recipe, resolveModel(recipe));
+  if (adaptiveRefusal !== undefined) {
+    console.error(adaptiveRefusal + keptFactsNote(resolveModel(recipe)));
+    process.exit(1);
+  }
+  // Once per process, before the runtimes own stderr, and into their logs:
+  // a session switch builds the framework again, and the warning depends on
+  // the recipe alone.
+  warnTransportSettings(recipe);
 
   if (provider === 'openrouter' && !config.openrouterApiKey) {
     console.error('Missing OPENROUTER_API_KEY for recipe provider "openrouter".');
@@ -956,7 +1175,26 @@ async function main() {
     console.error('Fictional Pilot capture disabled: requires the fresh normal private Pilot profile and no other Pilot capture.');
   }
 
-  const settingsModule = new SettingsModule(recipe.agent.thinking?.effort);
+  const settingsModule = new SettingsModule(recipe.agent.thinking?.effort, {
+    note: own.note,
+    resident: () => agentName,
+    answer: operator.recipe.ownSettings === undefined ? null : () => {
+      const framework = appRefForDebt?.framework;
+      const agent = framework?.getAgent(agentName);
+      return ownSettingsAnswer({
+        operator,
+        start: own.check,
+        dataDir: config.dataDir,
+        running: {
+          name: agentName,
+          proseRouting: agent?.proseRouting,
+          restartOffered: headless
+            && (framework?.getAllTools().some((tool) => tool.name === 'lifecycle--restart') ?? false)
+            && (agent?.canUseTool('lifecycle--restart') ?? false),
+        },
+      });
+    },
+  });
 
   // One JSONL call log per process lifetime.
   const llmLogPath = join(
@@ -977,6 +1215,7 @@ async function main() {
   const codexAdapter = provider === 'openai-codex'
     ? new CodexSubscriptionAdapter({
         codexBinary: config.codexBinary,
+        requireExistingLogin: config.codexRequireExistingLogin,
         fastMode: recipe.agent.codex?.fastMode ?? false,
         onLoginRequired: ({ verificationUrl, userCode }) => {
           console.error('\nOpenAI Codex subscription login required.');
@@ -993,6 +1232,7 @@ async function main() {
           : { token: config.authToken }),
         autoRefresh: config.anthropicAutoRefresh,
         baseURL: process.env.ANTHROPIC_BASE_URL || undefined,
+        onWriteBack: (file, error) => credentialsRef?.observeWriteBack(file, error),
       })
     : null;
   // Subscription credentials draw down utilization windows instead of being
@@ -1015,6 +1255,7 @@ async function main() {
   const openrouterAdapter = provider === 'openrouter'
     ? new OpenRouterAdapter({
         apiKey: config.openrouterApiKey!,
+        baseURL: process.env.OPENROUTER_BASE_URL || undefined,
         xTitle: recipe.agent.name ?? recipe.name,
       })
     : undefined;
@@ -1034,7 +1275,7 @@ async function main() {
   const primaryAgent = (): { name: string; agent: unknown } | null => {
     const fw = appRefForDebt?.framework;
     const agents = fw?.getAllAgents() ?? [];
-    const name = (fw as unknown as { primaryAgentName?: string } | undefined)?.primaryAgentName
+    const name = fw?.getPrimaryAgentName()
       ?? (agents.length === 1 ? agents[0]!.name : undefined);
     if (!name) return null;
     const agent = agents.find((a) => a.name === name);
@@ -1161,6 +1402,8 @@ async function main() {
   }
   const agentName = resolved.name;
 
+  // Setup's conversation opens its terminal before extensions load, so their boot lines go to its error log.
+  if (noTui && !batch && recipe.modules?.setup === true) earlyTerminal = openReadlineTerminal(config.dataDir, shownPrompt);
   const extensions = await loadExtensions(recipe);
   const formatter = recipeFormatter(recipe, provider, resolveModel(recipe));
   const membrane = new Membrane(adapter, {
@@ -1206,6 +1449,8 @@ async function main() {
   });
 
   const storePath = sessionManager.getStorePath(activeSession.id);
+  const noStore = noStoreRefusal(storePath, { kind: 'start', session: activeSession });
+  if (noStore !== null) throw new StartRefusal(noStore);
   let placesForTrial: string[] | null = null;
   if (installHere !== null) {
     const install = installHere;
@@ -1245,17 +1490,35 @@ async function main() {
     adapter.onProviderSuccess = () => credentials.observeSuccess();
   }
 
+  // Before any agent config is built: what this account does with thinking
+  // whose earlier conversation changed decides whether agents leave it out.
+  // A guarded host (a Pilot Review itinerary's Gate transport, or an
+  // extension's request guards on this Membrane) sends no request but the
+  // agent's own, so it isn't probed and such thinking is left out.
+  if (pilotReviewItinerary || extensions.requestGuards?.length) {
+    console.error('[thinking-binding] not probed: this host guards every provider request, so a signed thinking block whose earlier conversation changed is left out.');
+  } else {
+    await probeAccountBinding(membrane, {
+      provider,
+      formatter: recipe.agent.formatter,
+      assistant: agentName,
+      models: [resolveModel(recipe), typeof recipe.modules?.subagents === 'object' ? recipe.modules.subagents.defaultModel : undefined],
+      stateFile: join(config.dataDir, 'thinking-binding.json'),
+      route: `${provider} ${process.env.ANTHROPIC_BASE_URL ?? ''}`.trim(),
+    });
+  }
   // A resumed resident may run maintenance before its first ordinary turn.
   // Check for a completed device login outside the private request scope.
   if (codexAdapter && !codexGate && recipe.agent.strategy?.type === 'bundle-memory' &&
     (recipe.extensions?.['bundle-memory']?.config?.nativeReview as { enabled?: unknown } | undefined)?.enabled === true) {
     await codexAdapter.prepareForReview();
   }
-  const framework = await createFramework(membrane, storePath, recipe, agentName, settingsModule, callLedger, quotaMeter, credentials, !!codexGate, extensions, pilotReviewItinerary, providerRoute);
+  const framework = await createFramework(membrane, storePath, recipe, agentName, settingsModule, callLedger, quotaMeter, credentials, !!codexGate, extensions, undefined, pilotReviewItinerary, providerRoute);
   pilotReviewItinerary?.bind(framework, agentName, pilotPreview?.preview);
 
   const app: AppContext = {
     framework,
+    frameworkSessionId: activeSession.id,
     membrane,
     sessionManager,
     recipe,
@@ -1279,17 +1542,19 @@ async function main() {
       if (pilotReviewItinerary || extensions.requestGuards?.length) throw new Error('Restart the guarded host to change sessions');
       fictionalCapture?.invalidate();
       const newStorePath = sessionManager.getStorePath(id);
-      await switchSessionSteps(this, {
+      return switchSessionSteps(this, {
         stopOld: async () => {
           handleExport(this);
           await stopForSessionSwitch(this.framework, id);
         },
-        make: () => {
+        make: (onCleanupStopFailed) => {
           sessionManager.setActiveSession(id);
-          return createFramework(membrane, newStorePath, recipe, this.agentName, settingsModule, callLedger, quotaMeter, credentials, !!codexGate);
+          return createFramework(membrane, newStorePath, recipe, this.agentName, settingsModule, callLedger, quotaMeter,
+            credentials, !!codexGate, undefined, onCleanupStopFailed);
         },
         install: async (next) => {
           this.framework = next;
+          this.frameworkSessionId = id;
           this.onFrameworkReplaced?.();
           await startFramework(next, null);
           this.userMessageCount = 0;
@@ -1307,13 +1572,7 @@ async function main() {
   appForAlerts = app;
 
   if (adapter instanceof LoggingAnthropicAdapter) {
-    adapter.onRefusal = (info) => {
-      const fw = app.framework as unknown as {
-        notifyOpsAlert?: (kind: string, agent: string, msg: string, data?: Record<string, unknown>) => void;
-      };
-      const alert = offPathRefusalAlert(info);
-      fw.notifyOpsAlert?.(alert.kind, app.agentName, alert.message, alert.data);
-    };
+    adapter.onRefusal = createOffPathRefusalCallback(() => app.framework);
   }
 
   // The headless sink attaches inside runHeadless, after start() has
@@ -1326,11 +1585,14 @@ async function main() {
     extensions,
     places: () => placesForTrial ?? (installHere === null ? null : trialPlaces(installHere.root)),
   });
+  const moved = own.moveFile();
+  if (moved !== null) console.log(moved);
   if (!pilotReviewItinerary) setupSynesthete(app);
   setupMcplStderrLog(app, storePath);
   hostUpdate.configure({
     here: installHere,
     running: hostVersionOf(HOST_PACKAGE_JSON),
+    headless,
     host: {
       framework: () => app.framework,
       fleet: () => {
@@ -1339,8 +1601,10 @@ async function main() {
       },
     },
   });
-  if (!pilotReviewItinerary && !(noTui && !process.stdin.isTTY)) hostUpdate.startChecks();
-  getWebUiModule(framework)?.setApp(app);
+  if (!pilotReviewItinerary && !batch) hostUpdate.startChecks();
+  const serve = (): void => { getWebUiModule(app.framework)?.setApp(app); };
+  if (batch) serve();
+  else hostUpdate.whenStopAttached(serve);
   for (const [kind, message, data] of queuedAlerts.splice(0)) {
     (framework as unknown as { notifyOpsAlert?: (k: string, a: string, m: string, d?: Record<string, unknown>) => void })
       .notifyOpsAlert?.(kind, agentName, message, data);
@@ -1370,7 +1634,9 @@ async function main() {
 }
 
 main().catch(async (err) => {
-  console.error('Fatal error:', err);
+  earlyTerminal?.end();
+  if (err instanceof StartRefusal) console.error(err.message);
+  else console.error('Fatal error:', err);
   // Headless, headless.log may still hold lines written just before the
   // failure, such as the server's error; exiting at once would drop them.
   await beforeFatalExit?.();

@@ -29,12 +29,14 @@ const NOT_DISPATCHED = [
   'topic-outside-binding', 'bound-server-missing-or-ambiguous', 'bound-server-unavailable',
   'server-prefix-drift', 'tool-not-owned-by-bound-server', 'observable-realm-mismatch',
   'missing-send-message-or-inline-attachment-capability', 'unsupported-explicit-stream-schema',
+  'missing-inline-attachment-schema', 'superseded-not-posted',
   'backend-inspection-failed: server-list; inspect host MCPL configuration/logs',
   'backend-inspection-failed: tool-list/schema; inspect host MCPL configuration/logs',
 ] as const;
 const UNCERTAIN = [
   'dispatch-timeout; remote send may still complete',
   'no-valid-zulip-acknowledgement', 'dispatch-threw; inspect transport logs',
+  'receipt-attachment-outside-declared-realm',
 ] as const;
 
 export type HomeOutcome =
@@ -45,7 +47,7 @@ export type HomeOutcome =
 
 /** Only a positive Zulip acknowledgement counts as SENT. A transport's success
  * bit alone, an error string, or a late/malformed answer proves nothing. */
-function acknowledgement(result: ToolResult, binding: NoticeHomeConfig, topic: string): HomeMessageId[] | null {
+function acknowledgement(result: ToolResult, binding: NoticeHomeConfig, topic: string): HomeMessageId[] | 'realm-mismatch' | null {
   if (result.success !== true || result.isError) return null;
   let raw = result.structured;
   if (raw === undefined && Array.isArray(result.data) && result.data.length === 1 &&
@@ -63,6 +65,12 @@ function acknowledgement(result: ToolResult, binding: NoticeHomeConfig, topic: s
   }
   const ids = r.ids === undefined ? [r.id] : r.ids;
   if (!validHomeMessageIds(ids) || !ids.includes(r.id)) return null;
+  // The connector builds each uploaded attachment's URL from its own realm,
+  // so the receipt does carry realm evidence: every URL must be on declaredRealm.
+  if (r.attachments !== undefined && !(Array.isArray(r.attachments) && r.attachments.every(a => {
+    const url = (a as { url?: unknown } | null)?.url;
+    try { return typeof url === 'string' && new URL(url).origin === binding.declaredRealm; } catch { return false; }
+  }))) return 'realm-mismatch';
   return ids;
 }
 
@@ -100,21 +108,35 @@ function acceptsObject(schema: unknown, keys: string[]): boolean {
   return keys.every(k => Object.hasOwn(s.properties!, k));
 }
 
+function acceptsAttachment(schema: unknown, attachment: Record<string, string>): boolean {
+  if (!schema || typeof schema !== 'object' || Array.isArray(schema)) return false;
+  const s = schema as Record<string, unknown>;
+  if (s.type !== 'array' || Object.keys(s).some(k => !['type', 'items', 'description', 'title', 'minItems', 'maxItems'].includes(k))) return false;
+  for (const key of ['minItems', 'maxItems']) {
+    if (key in s && (!Number.isSafeInteger(s[key]) || (s[key] as number) < 0)) return false;
+  }
+  if (typeof s.minItems === 'number' && s.minItems > 1 || typeof s.maxItems === 'number' && s.maxItems < 1) return false;
+  if (!acceptsObject(s.items, Object.keys(attachment))) return false;
+  const props = (s.items as { properties: Record<string, unknown> }).properties;
+  return Object.entries(attachment).every(([k, v]) => acceptsString(props[k], v));
+}
+
 export class ZulipHomeDelivery {
   constructor(private readonly binding: NoticeHomeConfig, private readonly backend: HomeBackend,
     private readonly timeoutMs: number) {}
 
-  async send(id: string, topic: string, content: string, remainingShutdownMs: () => number): Promise<Exclude<HomeOutcome, { state: 'intent' }>> {
+  async send(id: string, topic: string, content: string, record: string, remainingShutdownMs: () => number): Promise<Exclude<HomeOutcome, { state: 'intent' }>> {
     if (remainingShutdownMs() <= 0) return { state: 'not-dispatched', detail: SHUTDOWN_BUDGET_EXHAUSTED };
     const b = this.binding;
+    const attachment = { data: Buffer.from(record).toString('base64'), name: `${id}.json`, mime_type: 'application/json' };
     // This check never substitutes another server, prefix, stream or topic.
-    if (![b.statusTopic, b.incidentsTopic].includes(topic)) return { state: 'not-dispatched', detail: 'topic-outside-binding' };
+    if (topic !== b.statusTopic && topic !== b.incidentsTopic) return { state: 'not-dispatched', detail: 'topic-outside-binding' };
     let inspection: 'server-list' | 'tool-list/schema' = 'server-list';
     try {
       const candidates = this.backend.servers();
       const servers = candidates.filter((s) => s.id === b.serverId);
       if (servers.length !== 1) {
-        console.error(`[notices:home] bound serverId=${b.serverId} missing or ambiguous; configured candidates=${JSON.stringify(candidates.map(s => s.id))}; check home.serverId against recipe and runtime MCPL overlay registrations (not a reconnect problem). If the binding changes, stop the host and archive the old private journal directory before restart.`);
+        console.error(`[notices:home] bound serverId=${b.serverId} missing or ambiguous; configured candidates=${JSON.stringify(candidates.map(s => s.id))}; check home.serverId against recipe and runtime MCPL overlay registrations (not a reconnect problem). After correcting it, restart the host; startup moves the old journal aside.`);
         return { state: 'not-dispatched', detail: 'bound-server-missing-or-ambiguous' };
       }
       if (!servers[0]!.connected) return { state: 'not-dispatched', detail: 'bound-server-unavailable' };
@@ -124,22 +146,23 @@ export class ZulipHomeDelivery {
         t.tool === `${b.toolPrefix}--send_message` && t.serverTool === 'send_message')) {
         return { state: 'not-dispatched', detail: 'tool-not-owned-by-bound-server' };
       }
-      // AF 0.33.0 supplies no realm here. If a backend DOES supply it, a
+      // AF 0.35.1 supplies no realm here. If a backend DOES supply it, a
       // mismatch (or malformed value) must never be overridden by attestation.
       if (server.realm !== undefined && server.realm !== b.declaredRealm) return { state: 'not-dispatched', detail: 'observable-realm-mismatch' };
       inspection = 'tool-list/schema';
       const tools = this.backend.tools().filter((t) => t.name === `${b.toolPrefix}--send_message`);
       const schema = tools[0]?.inputSchema as { type?: unknown; properties?: Record<string, unknown> } | undefined;
       const props = schema?.properties;
-      const keys = ['type', 'to', 'topic', 'content'];
-      if (tools.length !== 1 || schema?.type !== 'object' || !props || !keys.every((p) => p in props)) {
-        // Preserve the existing journal/log token for a missing send capability.
+      if (tools.length !== 1 || schema?.type !== 'object' || !props || !['type', 'to', 'topic', 'content', 'attachments'].every((p) => p in props)) {
         return { state: 'not-dispatched', detail: 'missing-send-message-or-inline-attachment-capability' };
       }
-      if (!acceptsObject(schema, keys) ||
+      if (!acceptsObject(schema, ['type', 'to', 'topic', 'content', 'attachments']) ||
           !Object.entries({ type: 'stream', to: b.stream, topic, content })
         .every(([key, value]) => acceptsString(props[key], value))) {
         return { state: 'not-dispatched', detail: 'unsupported-explicit-stream-schema' };
+      }
+      if (!acceptsAttachment(props.attachments, attachment)) {
+        return { state: 'not-dispatched', detail: 'missing-inline-attachment-schema' };
       }
     } catch { return { state: 'not-dispatched', detail: `backend-inspection-failed: ${inspection}; inspect host MCPL configuration/logs` }; }
 
@@ -154,13 +177,18 @@ export class ZulipHomeDelivery {
       const result = await Promise.race([
         new Promise<never>((_, reject) => { timer = setTimeout(() => { timedOut = true; reject(new Error('timeout')); }, Math.ceil(timeoutMs)); }),
         this.backend.call({ id: `notice-home-${id}`, name: `${b.toolPrefix}--send_message`, input: {
-          type: 'stream', to: b.stream, topic, content,
+          type: 'stream', to: b.stream, topic, content, attachments: [attachment],
         } }),
       ]);
       if (remainingShutdownMs() <= 0) {
         return { state: 'uncertain', detail: 'dispatch-timeout; remote send may still complete' };
       }
       const ids = acknowledgement(result, b, topic);
+      if (ids === 'realm-mismatch') {
+        console.error(`[notices:home] serverId=${b.serverId}: the receipt's attachment URLs are not on declaredRealm ${b.declaredRealm}; ` +
+          'the message may have been posted to another realm. Check the connector credentials for this server.');
+        return { state: 'uncertain', detail: 'receipt-attachment-outside-declared-realm' };
+      }
       return ids ? { state: 'sent', messageIds: ids } : { state: 'uncertain', detail: 'no-valid-zulip-acknowledgement' };
     } catch { return { state: 'uncertain', detail: timedOut ? 'dispatch-timeout; remote send may still complete' : 'dispatch-threw; inspect transport logs' }; }
     finally { if (timer !== undefined) clearTimeout(timer); }

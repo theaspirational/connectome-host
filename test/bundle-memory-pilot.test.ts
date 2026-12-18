@@ -38,7 +38,7 @@ import type { StoredMessage } from '@animalabs/context-manager';
 import { loadRecipe } from '../src/recipe.js';
 import { extensionRequestHooks, loadExtensions } from '../src/extensions.js';
 import { buildFrameworkStrategy } from '../src/framework-strategy.js';
-import { buildFrameworkAgentConfig, FOLD_REASONING_LINE } from '../src/framework-agent-config.js';
+import { buildFrameworkAgentConfig } from '../src/framework-agent-config.js';
 import { NoticesModule } from '../src/modules/notices-module.js';
 import { isolateMemoryTools } from '../extensions/bundle-memory/dispatch.js';
 import { readDnaManifest } from '../extensions/bundle-memory/dna-manifest.js';
@@ -244,10 +244,11 @@ describe('Bundle Memory Pilot — Connectome-host worktree slice', () => {
       const strategy = buildFrameworkStrategy(recipe, 'claude-opus-5-5', 'UTC', extensions, 'PilotAgent');
       expect(strategy).toBeInstanceOf(BundleMemoryStrategy);
 
-      // Even on a thinking-binding model (claude-opus-5-5), FOLD_REASONING_LINE is NOT injected!
+      // Even on a thinking-binding model (claude-opus-5-5), nothing is injected:
+      // the strategy owns the effective system prompt (the host no longer adds
+      // a fold paragraph to any agent's prompt).
       const agentCfg = buildFrameworkAgentConfig(recipe, 'PilotAgent', 'claude-opus-5-5', strategy);
       expect(agentCfg.systemPrompt).toBe('');
-      expect(agentCfg.systemPrompt).not.toContain(FOLD_REASONING_LINE);
 
       // Non-empty recipe systemPrompt is explicitly refused when strategy ownsSystemPrompt.
       const badRecipe = structuredClone(recipe);
@@ -685,7 +686,7 @@ describe('Bundle Memory Pilot — Connectome-host worktree slice', () => {
     const isolated = registry.toolIsolation!(recipe, rawServers, storeDir);
     const model = recipe.agent.model!;
     const strategy = buildFrameworkStrategy(recipe, model, 'UTC', registry, 'PilotAgent') as BundleMemoryStrategy;
-    const bundleMod = registry.modules[0]!.factory({ timeZone:'UTC', storePath:storeDir, model, config: registry.modules[0]!.config }) as BundleMemoryModule;
+    const bundleMod = registry.modules[0]!.factory({ timeZone:'UTC', storePath:storeDir, model, config: registry.modules[0]!.config, agentName: 'PilotAgent', strategyFactory: () => buildFrameworkStrategy(recipe, model, 'UTC', registry, 'PilotAgent') }) as BundleMemoryModule;
     const spy = new CapturingProviderAdapter(new MockAdapter({ responseQueue, defaultResponse: 'Acknowledged.' }));
     const history = new HistoryModule();
     const inbox = new TestInboxModule();

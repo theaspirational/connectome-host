@@ -14,22 +14,23 @@
   },
   "agentFramework": {
     "name": "@animalabs/agent-framework",
-    "version": "0.34.0",
-    "commit": "2ca607ce85ce63b3c93ed9e1dd6bc14da1120658",
-    "tree": "85122764a5f0e459a200790b9b361c653720c225",
-    "branch": "bundle-memory",
+    "version": "0.37.2",
+    "commit": "b60f1e4e8c4202d7aec7cb29429af471ea897e9e",
+    "tree": "4b6cfc184ed908b62a0466092a2a7873aae3d7db",
+    "ancestor": "cd3eec50e7e22141a63808e77e7a390c0c0a63bd",
+    "branch": "port/bundle-memory-upstream",
     "source": "https://github.com/theaspirational/agent-framework.git",
     "buildLock": "af-build.package-lock.json",
-    "tarballPath": ".pilot/animalabs-agent-framework-0.34.0.tgz",
-    "tarballIntegrity": "sha512-4Kz2VEkyil7/HimlHPFrzvOAcx4w8pOcNUDtiXO3yc/cwa2K6/am2BnCVpbkZl8QbnuKtglJ2wti5IUFEcLx7A==",
-    "installedTreeDigest": "d9b08ad723374ed36eae923326ed0f9e2a3a0eff8ebc9eef20e28550210437ae"
+    "tarballPath": ".pilot/animalabs-agent-framework-0.37.2.tgz",
+    "tarballIntegrity": "sha512-+o3OmidLKlSq7j265o6OdvGRdxWXMDtIgCQg/M4XyVZpyq/B7pRLEMuudEfW1pS5Q5kLU5lODQGbwyg3qRdrAA==",
+    "installedTreeDigest": "cab225f48f23a1708dbb2b500db6040d03e586cd80d166355018db7c6de1f692"
   },
   "npm": {
     "@animalabs/context-manager": {
-      "version": "0.27.0",
-      "integrity": "sha512-7keQwf/WeKyK4uhvJ46Cf984he82/Xp3QV6RsRAP9zXF/3sxAfUvnJEncYWzhbNkrPLbn4aSXmj7//walEN1VQ==",
-      "gitHead": "5cd5e17d6553fb814875a02eca6945763da65f17",
-      "treeDigest": "dac1a6024803c04b8c31b4ae9cbf50f16c8bdcb1a06e1f94e45abfaf9023f158"
+      "version": "0.30.1",
+      "integrity": "sha512-d0IRF7Bwz59n+ctfe2Xjos4aOXMNtgbSzEDEYbgoGKa5LD0dl7/jSDwA6NCkyTyGgOPIkAXMgoHdVMqiGnhGOw==",
+      "gitHead": "b1caec86bbd90ecdbc3825858efe09ace63f350f",
+      "treeDigest": "1aced003e516204c8779d4ebacc7c525872682cc179ef0745940cc84e6afc88c"
     },
     "@animalabs/membrane": {
       "version": "0.10.4",
@@ -38,11 +39,11 @@
       "treeDigest": "3fb10e98fb2c8e32aa1fdb0134275af24334fc761f27796e8f28543370fcc357"
     },
     "@animalabs/chronicle": {
-      "version": "0.6.0",
-      "integrity": "sha512-qKfVoXkhDqdTHma6PFDeIwxFlyfzKXs3Za4LtwHHLnHFGI1meokivpb3wHdT2boTGMvJBNr+xKEbL/Y/BhHY5A==",
-      "gitHead": "d2e95c558953729692405f1ca6329593180261a8",
-      "treeDigest": "641e04a1125848887223e89d167005f819b4917a1f8357a7d7470ca859446db1",
-      "linuxX64AddonSha256": "2ef50d02648b1ab9bdf7aeb538b6905262abab073c25af2a6b3a7a684fe1977c"
+      "version": "0.8.1",
+      "integrity": "sha512-n+w/3ID+9PBYVktfHjVY3qtSxxcC4hfliM73dv8EFRYC/xOM1ZHh35HA5LIbAhHcPQdUcZHRpYmzf30mxvDn9w==",
+      "gitHead": "4e572fc5b07b37c4f1b3a219bd61c33c581caa7b",
+      "treeDigest": "7570c794f32b8530ec091ff639137caafc1b719ea5e0549c07199a65e7d9e78d",
+      "linuxX64AddonSha256": "573c4dc85b023f45fc84114f5146e9f01cba535ddf139b2a9bb24d3adf33905f"
     }
   },
   "okfy": {
@@ -54,116 +55,32 @@
     "requirements": "okfy-requirements.txt"
   },
   "hostCompatibility": {
-    "claim": "NOT stock-Host-compatible. These stock Host tests pass on the stock lock and fail on this stack, under the same conditions (whole suite, both trees, loopback allowed). check.sh stock-differential runs exactly these and the controls and requires exactly these outcomes from one complete run; it does not compare failure causes or any other test. See README.md \"Stock Host differential\".",
-    "evidence": "Whole Host suite (285 files, 4772 tests) on stock-lock and candidate archives of the pilot revision, then the 39 files not identical-pass rerun with loopback allowed: 18 pass on stock and fail here; 2 fail on both and are not listed.",
+    "claim": "NOT stock-Host-compatible. These stock Host tests pass on the stock lock and fail on this stack, under the same conditions (whole suite, both trees). check.sh stock-differential runs exactly these and the controls and requires exactly these outcomes from one complete run; it does not compare failure causes or any other test. See README.md \"Stock Host differential\".",
+    "evidence": "Whole Host suite (395 files, 8022 tests) on the pilot revision with the stock lock and with this closure, same Bun, same environment: 4 pass on stock and fail here, all four the release-set range checks that read the pinned package.json. 45 fail on both (this environment: no loopback listener, no provider network); one of them is listed under failOnBoth.",
     "knownFailures": [
       {
-        "file": "test/subagent-unsent-compiles.test.ts",
-        "describe": "a peek's and a fork's read of another context are dry; launch checks are real",
-        "test": "a fork compiles its parent's context dry and seeds its stream from that compile; its launch check is a real compile",
-        "cause": "presentation"
+        "file": "test/dependency-ranges.test.ts",
+        "describe": "the host's dependency ranges (#291's release set)",
+        "test": "takes agent-framework from 0.37.2, the first that admits context-manager 0.30.0: not 0.37.1, which takes only 0.29, nor 0.36.0, the first that takes context-manager 0.29.0 and admits chronicle 0.8.0, nor 0.35.4, nor 0.35.3, the first whose workspace takes outsideMounts, nor 0.35.2, the first whose listMcplServers rows carry each server's serverInfo, nor 0.35.1, the first whose sameRoundSkipReplyTextPolicy 'ask' holds text on the XML tool path and which agent_settings switches, nor 0.35.0, the first with sendSilencing and primaryWaitsForAuxiliary",
+        "cause": "pinned package.json"
       },
       {
-        "file": "test/subagent-allowed-tools.test.ts",
-        "describe": "subagent allowed-tools inheritance",
-        "test": "fork queued acceptance survives ephemeral caller exit and permission mutation",
-        "cause": "presentation"
+        "file": "test/dependency-ranges.test.ts",
+        "describe": "the host's dependency ranges (#291's release set)",
+        "test": "takes context-manager from 0.30.0, the release the stack runs on, which agent-framework 0.37.2 admits: not main's 0.23.0 or 0.24.0, which have no window APIs, nor 0.25.0 to 0.28.0, which would be a second copy beside the framework's, nor 0.29.0, the release before it",
+        "cause": "pinned package.json"
       },
       {
-        "file": "test/subagent-allowed-tools.test.ts",
-        "describe": "subagent allowed-tools inheritance",
-        "test": "fork retry reuses admission tools after ephemeral caller exit, untouched by what the first attempt and the caller changed",
-        "cause": "presentation"
+        "file": "test/dependency-ranges.test.ts",
+        "describe": "the host's dependency ranges (#291's release set)",
+        "test": "takes chronicle from 0.8.0, the first whose write retries a failed fsync of the log on the same store: not 0.4.0, or the published 0.5.0, which have no batched append, nor 0.6.0 to 0.7.1, the releases before it",
+        "cause": "pinned package.json"
       },
       {
-        "file": "test/subagent-launch-orientation.test.ts",
-        "describe": "fork orientation",
-        "test": "a fork on a model override: receipt and first context state the same launch; the start says what happened",
-        "cause": "presentation"
-      },
-      {
-        "file": "test/subagent-launch-orientation.test.ts",
-        "describe": "fork orientation",
-        "test": "a fork call with no id inherits the whole context, and says why",
-        "cause": "presentation"
-      },
-      {
-        "file": "test/subagent-launch-orientation.test.ts",
-        "describe": "fork orientation",
-        "test": "a fork's seed leaves the parent's stored injections out",
-        "cause": "presentation"
-      },
-      {
-        "file": "test/subagent-launch-orientation.test.ts",
-        "describe": "a queued launch",
-        "test": "structural: the call's exchange keeps its other blocks; later messages are dropped",
-        "cause": "presentation"
-      },
-      {
-        "file": "test/subagent-launch-orientation.test.ts",
-        "describe": "a queued launch",
-        "test": "a parent that has left the framework by the start: the fork still inherits its context, cut at the call, and its tools are not compared",
-        "cause": "presentation"
-      },
-      {
-        "file": "test/subagent-launch-orientation.test.ts",
-        "describe": "the first request a fork actually sends",
-        "test": "carries the orientation, and its tools are the ones the orientation names",
-        "cause": "presentation"
-      },
-      {
-        "file": "test/subagent-launch-orientation.test.ts",
-        "describe": "what a stream first reads is what its launch promises",
-        "test": "a fork refused for its call is told the way out its caller's own rules allow: a spawn, or its own stream",
-        "cause": "presentation"
-      },
-      {
-        "file": "test/subagent-launch-orientation.test.ts",
-        "describe": "what a stream first reads is what its launch promises",
-        "test": "in XML tool mode, a fork's first request shows no sibling fork, and each result names its tool, so its own is told apart where it leads",
-        "cause": "presentation"
-      },
-      {
-        "file": "test/subagent-lifecycle-tools.test.ts",
-        "describe": "a launch whose caller ends before it registers",
-        "test": "a retry after its run was adopted registers under the adopter, not under the launcher's nearest live ancestor",
-        "cause": "retry classification"
-      },
-      {
-        "file": "test/subagent-lifecycle-tools.test.ts",
-        "describe": "a launch whose caller ends before it registers",
-        "test": "a retry after the caller ended registers under the caller's nearest live ancestor and returns to it",
-        "cause": "retry classification"
-      },
-      {
-        "file": "test/subagent-lifecycle-tools.test.ts",
-        "describe": "a launch whose caller ends before it registers",
-        "test": "a queued launch whose caller ended and which then fails tells the primary whose run it was",
-        "cause": "wording: AF failureWords"
-      },
-      {
-        "file": "test/subagent-provider-wait.test.ts",
-        "describe": "a provider's stated wait that the framework won't sleep",
-        "test": "fails a subagent without a restart on the framework's own error, built as the framework builds it, for a long wait, one that can't be represented and one that isn't a number",
-        "cause": "wording: AF failureWords"
-      },
-      {
-        "file": "test/update-audit-stores.test.ts",
-        "describe": "the store audit",
-        "test": "a store that opened and won't close isn't audited, and every store opened is closed, its answer standing",
-        "cause": "wording: CM topology refusal text"
-      },
-      {
-        "file": "test/autobio-progress-snapshot.test.ts",
-        "describe": "AutobiographicalStrategy.getProgressSnapshot",
-        "test": "returns the expected shape after branch state is initialized",
-        "cause": "shape: CM adds l1WaitingOnTools, mergesWaitingOnTools"
-      },
-      {
-        "file": "test/web-ui-observers.test.ts",
-        "describe": "scope filters",
-        "test": "every trace type the installed agent-framework defines has an entry in the table",
-        "cause": "trace table: AF trace types the Web UI table lacks"
+        "file": "test/dependency-ranges.test.ts",
+        "describe": "the host's dependency ranges (#291's release set)",
+        "test": "declares each @animalabs package agent-framework and context-manager depend on within their range, so an install takes one copy of each",
+        "cause": "pinned package.json"
       }
     ],
     "controls": [
@@ -176,14 +93,14 @@
         "file": "test/subagent-fork-turn-history.test.ts",
         "describe": "a fork from the parent turn",
         "test": "a parent turn whose tool call is no fork sends no child request"
+      },
+      {
+        "file": "test/dependency-ranges.test.ts",
+        "describe": "the host's dependency ranges (#291's release set)",
+        "test": "takes the membrane the stack runs on"
       }
     ],
     "failOnBoth": [
-      {
-        "file": "test/subagent-allowed-tools.test.ts",
-        "test": "queued explicit prompt and maxTokens precedence survive caller disposal",
-        "note": "5 s timeout on both; not attributed"
-      },
       {
         "file": "test/bug-report.test.ts",
         "test": "every tag connectome-host's own strings begin with is a named tag",

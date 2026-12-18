@@ -20,12 +20,12 @@ describe('recipe agent.provider openai-compatible', () => {
 
   test('requires baseUrl', () => {
     expect(() => validateRecipe(recipe({ provider: 'openai-compatible', model: 'm' }))).toThrow(/agent\.baseUrl is required/);
-    expect(() => validateRecipe(recipe({ provider: 'openai-compatible', baseUrl: '   ', model: 'm' }))).toThrow(/agent\.baseUrl is required/);
+    expect(() => validateRecipe(recipe({ provider: 'openai-compatible', baseUrl: '   ', model: 'm' }))).toThrow('Recipe agent.baseUrl must be an absolute http(s) URL, got "   ".');
   });
 
   test('requires an absolute http(s) URL', () => {
     expect(() => validateRecipe(recipe({ provider: 'openai-compatible', baseUrl: 'localhost:11434/v1', model: 'm' }))).toThrow(/absolute http\(s\) URL|http or https/);
-    expect(() => validateRecipe(recipe({ provider: 'openai-compatible', baseUrl: 'ftp://host/v1', model: 'm' }))).toThrow(/http or https/);
+    expect(() => validateRecipe(recipe({ provider: 'openai-compatible', baseUrl: 'ftp://host/v1', model: 'm' }))).toThrow('Recipe agent.baseUrl must be an absolute http(s) URL, got "ftp://host/v1".');
   });
 
   test('requires an explicit model (no default for an arbitrary endpoint)', () => {
@@ -34,8 +34,10 @@ describe('recipe agent.provider openai-compatible', () => {
 
   test('rejects baseUrl with any other provider', () => {
     expect(() => validateRecipe(recipe({ provider: 'anthropic', baseUrl: 'http://x/v1' }))).toThrow(/only applies to agent\.provider 'openai-compatible'/);
+    expect(() => validateRecipe(recipe({ provider: 'openrouter', baseUrl: 'http://x/v1' }))).toThrow(/take their endpoint from .*OPENROUTER_BASE_URL/);
     expect(() => validateRecipe(recipe({ baseUrl: 'http://x/v1' }))).toThrow(/got provider "anthropic"/);
     expect(() => validateRecipe(recipe({ provider: 'openai-codex', baseUrl: 'http://x/v1' }))).toThrow(/got provider "openai-codex"/);
+    expect(() => validateRecipe(recipe({ provider: 'openai-codex', baseUrl: 'http://x/v1' }))).toThrow(/take their endpoint from .*CODEX_BASE_URL/);
   });
 
   test('other providers are untouched', () => {
