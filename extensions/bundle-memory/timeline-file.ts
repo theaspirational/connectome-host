@@ -15,11 +15,12 @@ import type { ReviewWriteTrigger } from './write-origin.js';
 
 export type TimelineFileKind = 'idle' | 'full' | 'gap' | 'manual' | 'review';
 
-/** What started the pass, as the page's kind: the two idle starts are one kind. */
+/** What started the pass, as the page's kind: the three idle starts are one kind. */
 export function timelineFileKind(trigger: ReviewWriteTrigger): TimelineFileKind {
   switch (trigger) {
     case 'early':
     case 'cache-ttl':
+    case 'quiet':
       return 'idle';
     case 'context-full':
       return 'full';

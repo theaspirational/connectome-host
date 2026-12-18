@@ -3,7 +3,9 @@ import { McplServerConnection, McplUnreapedLaunchError, type McplServerConfig } 
 import { noteId } from './notes-scope.js';
 import type { ReviewProvenanceEntry, SharedNote } from './types.js';
 import { compactReviewEvidenceRef, reviewProvenanceView, type ReviewEvidenceScope } from './review-provenance.js';
-import { reviewWriteNote, reviewWriteWire, type ReviewWriteOrigin } from './write-origin.js';
+import {
+  FIRST_REVIEW_WRITE_TRIGGERS, reviewWriteNote, reviewWriteWire, type ReviewWriteOrigin, type ReviewWriteTrigger,
+} from './write-origin.js';
 
 export type CallTool = (tool: 'okfy_query' | 'okfy_show' | 'okfy_write', input: Record<string, unknown>) => Promise<string>;
 
@@ -356,14 +358,22 @@ export function okfyWriteInput(operation: string, id: string, content: string, b
 
 /**
  * True when a `tools/list` inventory shows that `okfy_write` takes the field `write_origin`: the tool's own input
- * schema lists it. Anything else (no such tool, no schema, an inventory that is not a list) is false.
+ * schema lists it. Anything else (no such tool, no schema, an inventory that is not a list) is false. With a
+ * trigger that not every such OKFy knows (write-origin.ts, FIRST_REVIEW_WRITE_TRIGGERS), also only when the tool's
+ * description names it in its list of triggers (`trigger: early|cache-ttl|...`).
  */
-export function okfyWriteTakesOrigin(tools: unknown): boolean {
+export function okfyWriteTakesOrigin(tools: unknown, trigger?: ReviewWriteTrigger): boolean {
   if (!Array.isArray(tools)) return false;
   const tool = tools.find(t => t !== null && typeof t === 'object' && (t as { name?: unknown }).name === 'okfy_write');
   const schema = (tool as { inputSchema?: unknown } | undefined)?.inputSchema;
   const properties = schema !== null && typeof schema === 'object' ? (schema as { properties?: unknown }).properties : undefined;
-  return properties !== null && typeof properties === 'object' && !Array.isArray(properties) && Object.hasOwn(properties, 'write_origin');
+  if (!(properties !== null && typeof properties === 'object' && !Array.isArray(properties) && Object.hasOwn(properties, 'write_origin'))) {
+    return false;
+  }
+  if (trigger === undefined || FIRST_REVIEW_WRITE_TRIGGERS.includes(trigger)) return true;
+  const description = (tool as { description?: unknown }).description;
+  const listed = typeof description === 'string' ? /trigger:\s*([a-z|-]+)/.exec(description)?.[1] : undefined;
+  return listed !== undefined && listed.split('|').includes(trigger);
 }
 
 async function writeMemory(callTool: CallTool, id: string, content: string, base: string,
@@ -428,10 +438,10 @@ export interface ReviewMemory {
     scope?: ReviewEvidenceScope, origin?: ReviewWriteOrigin, structured?: boolean,
   ): Promise<{ commit: string; sha256: string }>;
   /**
-   * Whether this client's OKFy takes the structured `write_origin` of a write. Asked once per plan, before its
-   * journal is saved. Absent, false or failing: the write carries the `note` alone, as before.
+   * Whether this client's OKFy takes the structured `write_origin` of a write with this trigger. Asked once per
+   * plan, before its journal is saved. Absent, false or failing: the write carries the `note` alone, as before.
    */
-  takesOrigin?(): Promise<boolean>;
+  takesOrigin?(trigger?: ReviewWriteTrigger): Promise<boolean>;
   /**
    * Close the client. Must resolve only once its OKFy process is confirmed
    * exited, and reject otherwise: reconciliation takes a resolved close as
@@ -458,7 +468,7 @@ export async function openReviewMemory(config: McplServerConfig): Promise<Review
     }
     return result.content[0].text;
   };
-  let takesOrigin: Promise<boolean> | undefined;
+  let tools: Promise<unknown> | undefined;
   return {
     readNote: note => readSharedNote(callTool, note),
     query: (text, options) => queryMemory(callTool, text, options),
@@ -467,7 +477,8 @@ export async function openReviewMemory(config: McplServerConfig): Promise<Review
       writeMemory(callTool, id, content, base, evidence, operationId, scope, origin, structured),
     // One `tools/list` per client, at the first plan that has an origin. A list that fails is not an answer
     // "yes": the write goes with the note alone, and the Review is not failed for a label.
-    takesOrigin: () => takesOrigin ??= connection.sendToolsList().then(list => okfyWriteTakesOrigin(list.tools), () => false),
+    takesOrigin: (trigger) => (tools ??= connection.sendToolsList().then(list => list.tools, () => undefined))
+      .then(list => okfyWriteTakesOrigin(list, trigger)),
     close: () => connection.close(),
   };
 }

@@ -6,13 +6,19 @@
  * the plan has the same one, and sent to OKFy as the `note` of each write: one fixed line built here from the
  * record alone, so that the same record always gives the same request.
  */
-export const REVIEW_WRITE_TRIGGERS = ['early', 'cache-ttl', 'context-full', 'gap', 'manual', 'proactive', 'unknown'] as const;
+export const REVIEW_WRITE_TRIGGERS = ['early', 'cache-ttl', 'quiet', 'context-full', 'gap', 'manual', 'proactive', 'unknown'] as const;
 export type ReviewWriteTrigger = typeof REVIEW_WRITE_TRIGGERS[number];
+/**
+ * The triggers every OKFy that takes `write_origin` knows. A later one (`quiet`) goes as the structured field only
+ * to an OKFy whose `okfy_write` lists it (okfy.ts, okfyWriteTakesOrigin); to any other, the write carries the
+ * `note` alone, so an older OKFy never refuses the write for a word it does not know.
+ */
+export const FIRST_REVIEW_WRITE_TRIGGERS: readonly ReviewWriteTrigger[] = ['early', 'cache-ttl', 'context-full', 'gap', 'manual', 'proactive', 'unknown'];
 
 export interface ReviewWriteOrigin {
   /**
    * early: idle with the window filling (`idle-window-fill`). cache-ttl: idle before the cache TTL ends
-   * (`idle-cache-ttl`). context-full: the context start, the recovery of a held turn (`context-limit`), or
+   * (`idle-cache-ttl`). quiet: idle after a long quiet (`idle-quiet`, v1IdleReview.quietAfterMs). context-full: the context start, the recovery of a held turn (`context-limit`), or
    * the Review of a rollover that has no safe cut. gap: a late Review of a gap of the timeline. manual: an
    * explicit request. proactive: the Review outside the native pass, started by its own schedule. unknown:
    * none of these could be named.
