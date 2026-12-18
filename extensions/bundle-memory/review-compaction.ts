@@ -62,6 +62,7 @@ export type CompactPrivateTailFn = (
     noteParticipant?: string;
     renderNote?: (summary: string) => ContentBlock[];
     previous?: PrivateTailNote;
+    summarizerContextTokens?: number;
     summaryMaxTokens?: number;
     deterministicSummary?: DeterministicSummary;
     deterministicFallback?: boolean;
@@ -77,6 +78,8 @@ export interface PrivateTailCompactor {
   compactTranscript: unknown;
   /** AF `isContextLengthRefusal`, when AF has it. */
   isContextLengthRefusal?: (error: unknown) => boolean;
+  /** context-manager `knownContextTokens`: the window the provider declares for a model, when known. */
+  knownContextTokens?: (model: string) => number | undefined;
 }
 
 /** The compactor of the installed packages, or null (an older AF or context-manager). */
@@ -88,9 +91,13 @@ export function detectPrivateTailCompactor(
   const compactTranscript = cm.compactTranscript;
   if (typeof compactPrivateTail !== 'function' || typeof compactTranscript !== 'function') return null;
   const isContextLengthRefusal = af.isContextLengthRefusal;
+  const knownContextTokens = cm.knownContextTokens;
   return {
     compactPrivateTail: compactPrivateTail as CompactPrivateTailFn,
     compactTranscript,
+    ...(typeof knownContextTokens === 'function'
+      ? { knownContextTokens: knownContextTokens as (model: string) => number | undefined }
+      : {}),
     ...(typeof isContextLengthRefusal === 'function'
       ? { isContextLengthRefusal: isContextLengthRefusal as (error: unknown) => boolean }
       : {}),
@@ -201,4 +208,26 @@ export interface CompactionRecord {
   roundsFolded: number;
   /** Notes whose read text the fold removed (to be read again before an update). */
   evicted: string[];
+}
+
+/**
+ * The summarizer window of a fold: the window the provider declares for the
+ * pass's model (context-manager `knownContextTokens`, from membrane's limits
+ * table), else the Review ceiling (nativeReview.reviewCeilingTokens, else the
+ * configured context limit). The same model writes the summary as runs the
+ * pass, so the fold reuses the pass's prompt cache.
+ */
+export function compactionWindowTokens(
+  model: string | undefined,
+  known: ((model: string) => number | undefined) | undefined,
+  ceilingTokens: number | undefined,
+): number | undefined {
+  let declared: number | undefined;
+  try {
+    declared = model !== undefined ? known?.(model) : undefined;
+  } catch {
+    declared = undefined;
+  }
+  if (declared !== undefined && Number.isFinite(declared) && declared > 0) return declared;
+  return ceilingTokens !== undefined && Number.isFinite(ceilingTokens) && ceilingTokens > 0 ? ceilingTokens : undefined;
 }

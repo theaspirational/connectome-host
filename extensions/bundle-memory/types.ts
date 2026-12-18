@@ -595,7 +595,12 @@ export interface NativeReviewCompactionConfig {
   maxCompactions?: number;
   /** The summary's output allowance (default 2000). */
   summaryMaxTokens?: number;
-  /** 'model' (default): the pass's own model writes the summary, the pass journal as its fallback. 'ledger': the journal only. */
+  /**
+   * 'model' (default): the pass's own model writes the summary (so the fold reuses the pass's prompt cache),
+   * the pass journal as its fallback. Its window is the one the provider declares for that model
+   * (membrane's limits table), else the Review ceiling (reviewCeilingTokens, else contextBudgetTokens).
+   * 'ledger': the journal only.
+   */
   mode?: 'model' | 'ledger';
 }
 

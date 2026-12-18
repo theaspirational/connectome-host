@@ -17,6 +17,7 @@ import { NATIVE_REVIEW_HOST_PARTICIPANT, type PrivateRoundSend } from '../extens
 import { digest, type ReviewMemory, type ReviewQueryResult, type ReviewShowResult } from '../extensions/bundle-memory/okfy.js';
 import {
   COMPACTION_NOTE_LEAD,
+  compactionWindowTokens,
   detectPrivateTailCompactor,
   joinHostRuns,
   passJournalSummary,
@@ -298,6 +299,21 @@ describe('review-compaction helpers', () => {
     const found = detectPrivateTailCompactor({ compactPrivateTail: fn, isContextLengthRefusal: fn }, { compactTranscript: fn });
     expect(found).not.toBeNull();
     expect(typeof found!.isContextLengthRefusal).toBe('function');
+    expect(found!.knownContextTokens).toBeUndefined();
+    const known = (model: string) => (model === 'm' ? 1_000_000 : undefined);
+    expect(detectPrivateTailCompactor({ compactPrivateTail: fn }, { compactTranscript: fn, knownContextTokens: known })!.knownContextTokens)
+      .toBe(known);
+  });
+
+  test('compactionWindowTokens: the window the provider declares for the model, else the Review ceiling', () => {
+    const known = (model: string) => (model === 'big' ? 1_000_000 : undefined);
+    expect(compactionWindowTokens('big', known, 300_000)).toBe(1_000_000);
+    expect(compactionWindowTokens('unlisted', known, 300_000)).toBe(300_000);
+    expect(compactionWindowTokens(undefined, known, 300_000)).toBe(300_000);
+    expect(compactionWindowTokens('big', undefined, 300_000)).toBe(300_000);
+    expect(compactionWindowTokens('unlisted', known, undefined)).toBeUndefined();
+    expect(compactionWindowTokens('x', () => { throw new Error('no table'); }, 200_000)).toBe(200_000);
+    expect(compactionWindowTokens('x', () => 0, 200_000)).toBe(200_000);
   });
 
   test('joinHostRuns joins only Host neighbours and leaves an ordinary tail as it is', () => {

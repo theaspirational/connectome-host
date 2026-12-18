@@ -80,7 +80,7 @@ import {
   type ReviewStartReason,
 } from '../../src/web/review-start-notice.js';
 import { MAX_IDLE_REVIEW_PLAN_UPDATES } from './types.js';
-import { renderCompactionNote, type CompactionSpanMessage, type NativeReviewCompaction } from './review-compaction.js';
+import { compactionWindowTokens, renderCompactionNote, type CompactionSpanMessage, type NativeReviewCompaction } from './review-compaction.js';
 import {
   computeReviewPrefixDigest,
   findReviewableFrontier,
@@ -3111,7 +3111,7 @@ export class BundleMemoryStrategy implements ContextStrategy {
         const prefix = opening.base;
         // nativeReview.compaction: this pass can fold its private tail only where the installed packages and
         // this opening (its `complete`) allow it. Such a pass needs no lookup reserve at its start.
-        const fold = this.nativeFoldFor(cfg, opening, prefix);
+        const fold = this.nativeFoldFor(cfg, opening, prefix, configuredLimitTokens);
         const lookupReserveTokens = fold ? 0 : cfg.lookupReserveTokens;
         // The content the proof binds to, before any round is sent.
         const openedFingerprint = nativeOpeningFingerprint(prefix.messages, opening.compiled);
@@ -3372,12 +3372,21 @@ export class BundleMemoryStrategy implements ContextStrategy {
     cfg: BundleMemoryCoordinator['config']['nativeReview'],
     opening: Extract<Awaited<ReturnType<NonNullable<BundleMemoryCoordinator['privateMainRoundOpener']>>>, { ok: true }>,
     prefix: NormalizedRequest,
+    configuredLimitTokens: number | null = null,
   ): NativeReviewCompaction | undefined {
     const settings = cfg.compaction;
     const compactor = this.coordinator.privateTailCompactor;
     const complete = opening.complete;
     if (!settings || cfg.pilotItinerary || !compactor || typeof complete !== 'function') return undefined;
     const pass = { base: prefix, complete: complete.bind(opening) };
+    // The summary is written by the pass's own model (its prompt cache stays warm), up to the window the
+    // provider declares for it, else up to the Review ceiling.
+    const ceiling = resolveNativeCeiling(cfg, configuredLimitTokens);
+    const windowTokens = compactionWindowTokens(
+      typeof prefix.config?.model === 'string' ? prefix.config.model : undefined,
+      compactor.knownContextTokens,
+      ceiling.ok ? ceiling.ceilingTokens : undefined,
+    );
     const ledger = async (span: readonly CompactionSpanMessage[], previous: string | undefined, options: {
       deterministicSummary?: (span: readonly CompactionSpanMessage[], previous: string | undefined) => string;
     }) => ({ summary: options.deterministicSummary?.(span, previous) ?? '', method: 'journal', model: null });
@@ -3394,6 +3403,7 @@ export class BundleMemoryStrategy implements ContextStrategy {
         noteParticipant: NATIVE_REVIEW_HOST_PARTICIPANT,
         renderNote: (summary) => renderCompactionNote(summary, this.coordinator.reviewPrompts),
         ...(previous ? { previous } : {}),
+        ...(windowTokens !== undefined ? { summarizerContextTokens: windowTokens } : {}),
         summaryMaxTokens: settings.summaryMaxTokens,
         deterministicSummary: journal,
         deterministicFallback: true,
