@@ -297,6 +297,11 @@ export interface MemoryReviewOutcome {
   handoff?: string;
   /** NativeReviewPassOptions.needWake: the final decision said `"need_wake": true`. Absent: it was not asked, or did not say so. */
   needWake?: true;
+  /**
+   * nativeReview.v1TimelineFiles: the timeline page this pass wrote and had confirmed, as the window after it
+   * shows it (TimelineFile.entry). Absent: no page was written.
+   */
+  timelineEntry?: string;
   /** Native no_change only: the default-held signed-thinking wire witness (local evidence; credits nothing). */
   nativeSignedThinkingWitness?: SignedThinkingWitnessEvidence;
   /** Native: the refusal (a fixed code) the pass's one corrective round answered. */
@@ -3222,6 +3227,7 @@ async function runReadBeforeWriteReview(params: {
   // with nothing landed is reported through `zeroEffectRefusal`.
   // nativeReview.v1TimelineFiles: the Host's own page for this pass's stretch, or null (not asked, or the
   // stretch's times are not readable). Created at a path no Review names: a create with no base.
+  const timelineEntries = new WeakMap<ConfirmedReviewWrite, string>();
   const timelinePage = (decision: { summary: string; handoff?: string }): ConfirmedReviewWrite | null => {
     if (!options.timelineFile) return null;
     const through = options.writeOrigin?.throughSequence ?? maxSafeSequence;
@@ -3246,7 +3252,10 @@ async function runReadBeforeWriteReview(params: {
       summary: decision.summary,
       ...(decision.handoff !== undefined ? { handoff: decision.handoff } : {}),
     });
-    return page ? { path: page.path, mode: 'create', content: page.content, base: 'absent' } : null;
+    if (!page) return null;
+    const write: ConfirmedReviewWrite = { path: page.path, mode: 'create', content: page.content, base: 'absent' };
+    timelineEntries.set(write, page.entry);
+    return write;
   };
 
   // An idle delete rests on this pass's own complete read of the page, at the base it names; what replaces
@@ -3388,7 +3397,7 @@ async function runReadBeforeWriteReview(params: {
       provenance.push({ sourceType: 'bundle-note', id: `${rec.id}@${rec.sha256}` });
     }
 
-    return applyConfirmedReviewWrites({
+    const applied = await applyConfirmedReviewWrites({
       ...(checking && writes.some(w => w.path.startsWith('core/')) ? { checkedHistory: checking.history } : {}),
       zeroEffectRefusal,
       coordinator,
@@ -3403,6 +3412,9 @@ async function runReadBeforeWriteReview(params: {
       writes,
       provenance,
     });
+    // The page is confirmed with the plan's other writes or the plan is not credited at all.
+    const entry = page ? timelineEntries.get(page) : undefined;
+    return applied.ok && entry !== undefined ? { ...applied, timelineEntry: entry } : applied;
   };
 
   // Reserve one of the pass's own rounds. A verifier has no lookup/write action and

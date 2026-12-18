@@ -27,6 +27,7 @@ import type {
   PersistedBundleStrategyState,
   PersistedV1ConfirmedEffects,
   PersistedV1HandoffWake,
+  PersistedV1WindowMove,
   PersistedV1Pressure,
   ResolvedBundleMemoryConfig,
   ReviewWriteHoldReason,
@@ -2320,9 +2321,30 @@ export class BundleMemoryStrategy implements ContextStrategy {
     return V1_SKIP_NOTE + (this.coordinator.historySearchAvailable ? V1_SKIP_NOTE_HISTORY : '') + ']';
   }
 
-  private v1HandoffNoteText(handoff: string, asOfBoundary = false): string {
-    return V1_HANDOFF_NOTE + (asOfBoundary ? V1_HANDOFF_NOTE_NEWER : '') +
+  private v1HandoffNoteText(handoff: string, asOfBoundary = false, entry = false): string {
+    // nativeReview.v1LatestTimelineEntry: the latest timeline page opens the window under its own note.
+    const opening = entry ? this.coordinator.reviewPrompts.text('latestTimelineEntry') : V1_HANDOFF_NOTE;
+    return opening + (asOfBoundary ? V1_HANDOFF_NOTE_NEWER : '') +
       (this.coordinator.historySearchAvailable ? V1_SKIP_NOTE_HISTORY : '') + ']\n\n' + handoff;
+  }
+
+  /**
+   * The owed move a credited v1 window pass saves, with what opens the window it moves to: the pass's
+   * timeline page (nativeReview.v1LatestTimelineEntry, when the pass wrote one), else its handoff
+   * (nativeReview.v1Handoff), else nothing. `snapshot`: ordinary turns could run beside the pass, so what it
+   * leaves may be older than rows after B (v1Snapshot).
+   */
+  private v1MoveAtCredit(outcome: { reviewedThroughSequence: Sequence; handoff?: string; timelineEntry?: string },
+                         snapshot: boolean): PersistedV1WindowMove {
+    const cfg = this.config.nativeReview;
+    const entry = cfg.v1LatestTimelineEntry && outcome.timelineEntry !== undefined;
+    const text = entry ? outcome.timelineEntry : cfg.v1Handoff ? outcome.handoff : undefined;
+    return {
+      throughSequence: outcome.reviewedThroughSequence,
+      ...(text !== undefined ? { handoff: text } : {}),
+      ...(text !== undefined && snapshot ? { asOfBoundary: true as const } : {}),
+      ...(entry ? { entry: true as const } : {}),
+    };
   }
 
   /** What one of these notes adds to an assembled request, by the estimator the ordinary admission uses. */
@@ -2350,7 +2372,8 @@ export class BundleMemoryStrategy implements ContextStrategy {
       const kept = activeMessages.filter((m) => m.sequence >= start).reduce((sum, m) => sum + store.estimateTokens(m), 0);
       const beside = this.v1RequestBeside ??
         this.nativeRequestEstimator({ system: this.coordinator.pack(), messages: [] });
-      return beside + kept + this.v1NoteTokens(this.v1HandoffNoteText(owed.handoff, owed.asOfBoundary === true)) <= v1OrdinaryAdmissionCap(limit);
+      return beside + kept + this.v1NoteTokens(this.v1HandoffNoteText(owed.handoff, owed.asOfBoundary === true, owed.entry === true)) <=
+        v1OrdinaryAdmissionCap(limit);
     } catch {
       return false;
     }
@@ -2392,7 +2415,7 @@ export class BundleMemoryStrategy implements ContextStrategy {
     const handoff = this.state.v1Handoff;
     if (!this.v1Auto || !this.config.nativeReview.v1Handoff || !handoff || handoff.anchor !== this.state.anchor ||
         entries.length === 0) return entries;
-    const text = this.v1HandoffNoteText(handoff.text, handoff.asOfBoundary === true);
+    const text = this.v1HandoffNoteText(handoff.text, handoff.asOfBoundary === true, handoff.entry === true);
     return [
       { index: 0, participant: 'user', content: [{ type: 'text', text }] },
       ...entries.map((entry) => ({ ...entry, index: entry.index + 1 })),
@@ -5107,12 +5130,7 @@ export class BundleMemoryStrategy implements ContextStrategy {
         reviewedThroughSequence: outcome.reviewedThroughSequence,
         pendingGeneration: outcome.pendingGeneration,
         // nativeReview.v1Handoff: the pass's handoff rides with the move, for the window that move opens.
-        ...(v1 && this.v1Auto ? { v1WindowMove: {
-          throughSequence: outcome.reviewedThroughSequence,
-          ...(this.config.nativeReview.v1Handoff && outcome.handoff !== undefined ? { handoff: outcome.handoff } : {}),
-          // nativeReview.v1Snapshot: ordinary turns could run beside this pass, so its handoff may be older than rows after B.
-          ...(this.config.nativeReview.v1Handoff && outcome.handoff !== undefined && native?.snapshot === true ? { asOfBoundary: true as const } : {}),
-        } } : {}),
+        ...(v1 && this.v1Auto ? { v1WindowMove: this.v1MoveAtCredit(outcome, native?.snapshot === true) } : {}),
         // nativeReview.v1HandoffWake: the wake of that move is owed by the same write.
         ...this.v1HandoffWakeAtCredit(v1 === true && this.v1Auto, outcome.handoff, outcome.reviewedThroughSequence, outcome.needWake === true,
           yields),
@@ -6319,7 +6337,8 @@ function withoutPassedV1WindowMove(
   // nativeReview.v1HandoffWake: the wake owed with that move ends with it, in the same state write.
   const { v1WindowMove: _passed, v1HandoffWake: _woken, ...rest } = next;
   return promote && owed.handoff !== undefined
-    ? { ...rest, v1Handoff: { anchor, text: owed.handoff, ...(owed.asOfBoundary === true ? { asOfBoundary: true as const } : {}) } }
+    ? { ...rest, v1Handoff: { anchor, text: owed.handoff, ...(owed.asOfBoundary === true ? { asOfBoundary: true as const } : {}),
+        ...(owed.entry === true ? { entry: true as const } : {}) } }
     : rest;
 }
 
@@ -6353,7 +6372,8 @@ function validV1WindowMove(value: unknown, reviewedThroughSequence: number): boo
   if (value === undefined || value === null) return true;
   if (typeof value !== 'object' || Array.isArray(value)) return false;
   const move = value as Record<string, unknown>;
-  return seqOk(move.throughSequence, reviewedThroughSequence) && (move.handoff === undefined || typeof move.handoff === 'string');
+  return seqOk(move.throughSequence, reviewedThroughSequence) && (move.handoff === undefined || typeof move.handoff === 'string') &&
+    (move.entry === undefined || (move.entry === true && typeof move.handoff === 'string'));
 }
 
 /** A stored handoff wake: absent, null, or exactly a move's boundary, the last row at its credit and a count. */
@@ -6399,7 +6419,7 @@ function validV1Handoff(value: unknown, currentSequence: number): boolean {
   if (value === undefined || value === null) return true;
   if (typeof value !== 'object' || Array.isArray(value)) return false;
   const handoff = value as Record<string, unknown>;
-  return seqOk(handoff.anchor, currentSequence) && typeof handoff.text === 'string';
+  return seqOk(handoff.anchor, currentSequence) && typeof handoff.text === 'string' && (handoff.entry === undefined || handoff.entry === true);
 }
 
 /** A stored generation's tag, for a refusal: `gen.N`, else `unreadable`. */

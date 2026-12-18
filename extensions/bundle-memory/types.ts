@@ -324,6 +324,15 @@ export interface NativeReviewConfig {
    */
   v1TimelineFiles?: boolean;
   /**
+   * v1TimelineFiles and v1Handoff only. `true`: the window a credited Review's move opens begins with that
+   * Review's own timeline page (its title, its period and its body: the handoff record, else the summary)
+   * under the note `latestTimelineEntry` of the recipe prompts, in place of the handoff note. It is the
+   * newest page of the timeline and reaches the cut: the same pass credited the stretch the move drops. A
+   * pass whose page was not built (no readable stored time) opens the window with its handoff as before.
+   * Everything else of the handoff stays: one window only, the admission check, the wake (v1HandoffWake).
+   */
+  v1LatestTimelineEntry?: boolean;
+  /**
    * With v1Timeline: a late Review of the timeline's gaps, one at a time, oldest first, while the resident
    * is idle. It reads the stretch's stored rows as a source the Host builds and shortens for that one
    * request (late-transcript.ts): no resident request, no tool definitions, no shared prefix. It writes
@@ -684,6 +693,8 @@ export interface ResolvedNativeReviewConfig {
   v1TimelineTool?: true;
   /** v1Timeline: each Review also writes its own timeline page into the bundle (NativeReviewConfig.v1TimelineFiles). */
   v1TimelineFiles?: true;
+  /** v1TimelineFiles: the moved window opens with the credited pass's timeline page (NativeReviewConfig.v1LatestTimelineEntry). */
+  v1LatestTimelineEntry?: true;
   /** v1Timeline: gaps of the timeline get a late Review while the resident is idle (NativeReviewConfig.v1GapReview). */
   v1GapReview?: true;
   v1GapCoreReview?: true;
@@ -1008,6 +1019,7 @@ const NATIVE_REVIEW_KEYS = new Set([
   'v1Timeline',
   'v1TimelineTool',
   'v1TimelineFiles',
+  'v1LatestTimelineEntry',
   'v1TimelineHandoffInstructions',
   'v1IdleReview',
   'compaction',
@@ -1277,6 +1289,12 @@ function resolveNativeReviewConfig(
   if (obj.v1TimelineFiles === true && obj.v1Timeline !== true) {
     throw new Error('bundle-memory nativeReview.v1TimelineFiles requires v1Timeline: true');
   }
+  if (obj.v1LatestTimelineEntry !== undefined && typeof obj.v1LatestTimelineEntry !== 'boolean') {
+    throw new Error('bundle-memory nativeReview.v1LatestTimelineEntry must be a boolean');
+  }
+  if (obj.v1LatestTimelineEntry === true && (obj.v1TimelineFiles !== true || obj.v1Handoff !== true)) {
+    throw new Error('bundle-memory nativeReview.v1LatestTimelineEntry requires v1TimelineFiles: true and v1Handoff: true');
+  }
   if (obj.v1GapReview !== undefined && typeof obj.v1GapReview !== 'boolean') {
     throw new Error('bundle-memory nativeReview.v1GapReview must be a boolean');
   }
@@ -1365,6 +1383,7 @@ function resolveNativeReviewConfig(
     ...(obj.v1Timeline === true ? { v1Timeline: true as const } : {}),
     ...(obj.v1TimelineTool === true ? { v1TimelineTool: true as const } : {}),
     ...(obj.v1TimelineFiles === true ? { v1TimelineFiles: true as const } : {}),
+    ...(obj.v1LatestTimelineEntry === true ? { v1LatestTimelineEntry: true as const } : {}),
     ...(obj.v1GapReview === true ? { v1GapReview: true as const } : {}),
     ...(obj.v1GapCoreReview === true ? { v1GapCoreReview: true as const } : {}),
     ...(maxNoteBytes !== undefined ? { maxNoteBytes } : {}),
@@ -1774,6 +1793,8 @@ export interface PersistedV1WindowMove {
    * boundary can be newer than it. Carried to the window's handoff (PersistedV1Handoff.asOfBoundary).
    */
   asOfBoundary?: true;
+  /** nativeReview.v1LatestTimelineEntry: `handoff` is the pass's timeline page (timelineEntryText), not its handoff. */
+  entry?: true;
 }
 
 /** The handoff of the window that starts at `anchor` (PersistedBundleStrategyState.v1Handoff). */
@@ -1782,6 +1803,8 @@ export interface PersistedV1Handoff {
   text: string;
   /** nativeReview.v1Snapshot: the note that opens the window says the rows after it are newer than the handoff. */
   asOfBoundary?: true;
+  /** nativeReview.v1LatestTimelineEntry: `text` is the latest timeline page, opened by its own note. */
+  entry?: true;
 }
 
 /** The wake owed with one window move (PersistedBundleStrategyState.v1HandoffWake). */

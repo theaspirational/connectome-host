@@ -85,6 +85,8 @@ export interface TimelineFileInput {
 export interface TimelineFile {
   path: string;
   content: string;
+  /** The page as the window that follows it shows it (nativeReview.v1LatestTimelineEntry): title, period, body. */
+  entry: string;
 }
 
 /**
@@ -127,5 +129,6 @@ export function buildTimelineFile(input: TimelineFileInput): TimelineFile | null
     body,
     '',
   ].join('\n');
-  return { path, content };
+  const entry = `${title}\n${isoSeconds(start)} to ${isoSeconds(end)}\n\n${body}`;
+  return { path, content, entry };
 }

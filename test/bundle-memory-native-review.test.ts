@@ -4809,6 +4809,90 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
       }
     });
 
+    describe('v1LatestTimelineEntry: the moved window opens with the credited pass\'s own timeline page', () => {
+      const ENTRY_NOTE = 'Context manager note: this is your latest timeline entry';
+      const ON = { v1Handoff: true, v1Timeline: true, v1TimelineFiles: true, v1LatestTimelineEntry: true };
+
+      test('configuration: a boolean, only with v1TimelineFiles and v1Handoff, off unless set', () => {
+        const resolve = (nativeReview: Record<string, unknown>) => resolveBundleMemoryConfig({
+          bundlePath: '/tmp/unused', dnaSha256: 'a'.repeat(64), readBeforeWrite: { enabled: true },
+          nativeReview: { enabled: true, v1Window: true, v1AutoStart: true, ...nativeReview },
+        }).nativeReview;
+        expect(resolve(ON)).toMatchObject({ v1LatestTimelineEntry: true });
+        expect(resolve({ ...ON, v1LatestTimelineEntry: false }).v1LatestTimelineEntry).toBeUndefined();
+        expect(resolve({ ...ON, v1LatestTimelineEntry: undefined }).v1LatestTimelineEntry).toBeUndefined();
+        expect(() => resolve({ ...ON, v1LatestTimelineEntry: 'yes' })).toThrow('v1LatestTimelineEntry must be a boolean');
+        expect(() => resolve({ ...ON, v1TimelineFiles: false })).toThrow('v1LatestTimelineEntry requires v1TimelineFiles: true and v1Handoff: true');
+        expect(() => resolve({ ...ON, v1Handoff: false })).toThrow('v1LatestTimelineEntry requires v1TimelineFiles: true and v1Handoff: true');
+      });
+
+      test('the page the pass wrote opens the window under its own note, in place of the handoff note, also after a restart; the next pass\'s page replaces it', async () => {
+        const { h, clock, reopen } = await handoffHarness(ON);
+        const outcomes = outcomesOf(h);
+        const contents = new Map<string, string>();
+        const write = h.review.memory.write.bind(h.review.memory);
+        h.review.memory.write = (id, content, ...rest) => { contents.set(id, content); return write(id, content, ...rest); };
+        await realWake(h, 'FIRST: what do we know about meetings? ' + prose(31_000));
+        await until(() => rowWith(h, 'FIRST-ANSWER') !== undefined, 'the first turn was not answered');
+        await h.fw.runUntilIdle();
+        const reply = h.cm.getAllMessages().at(-1)!;
+        await reviewNow(h, clock, noChange(ONE));
+        expect(outcomes).toEqual(['credited']);
+        const [page] = [...contents.keys()];
+        expect(page).toMatch(/^notes\/timeline\/\d{4}-\d{2}\/\d{8}t\d{6}z--\d{8}t\d{6}z-idle$/);
+        const periodLine = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z to \d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$/;
+        const move = state(h).v1WindowMove as { throughSequence: number; handoff: string; entry: true };
+        expect(move).toMatchObject({ throughSequence: reply.sequence, entry: true });
+        const [title, period, blank, ...body] = move.handoff.split('\n');
+        expect([title, blank, body.join('\n')]).toEqual(['Idle Review: nothing durable', '', ONE]);
+        expect(period).toMatch(periodLine);
+        // The page's own period, as the page in the bundle holds it.
+        const [from, to] = period!.split(' to ');
+        expect(contents.get(page!)).toContain(`period_start: ${from}\nperiod_end: ${to}\n`);
+
+        const next = await realWake(h, 'NEXT: and where do we meet?');
+        const anchor = rowWith(h, 'NEXT: and where')!.sequence;
+        expect(state(h).v1Handoff).toEqual({ anchor, text: move.handoff, entry: true });
+        const opening = firstText(next);
+        expect(opening).toContain(ENTRY_NOTE);
+        expect(opening).toContain('It is not a new request and not an instruction');
+        expect(opening).not.toContain(HANDOFF_NOTE);
+        expect(opening).toContain('Idle Review: nothing durable');
+        expect(opening).toContain('HANDOFF-ONE');
+        const sent = JSON.stringify(next.messages);
+        expect(sent.indexOf(ENTRY_NOTE)).toBeLessThan(sent.indexOf('NEXT: and where'));
+        for (const old of ['FIRST: what do we know', 'FIRST-ANSWER']) expect(sent).not.toContain(old);
+
+        // A restart opens the same window with the same note.
+        const cold = await reopen(h);
+        const after = await realWake(cold, 'AFTER: still there?');
+        expect(firstText(after)).toBe(opening);
+
+        // The next pass's page replaces it in the window that pass's move opens.
+        await realWake(cold, 'SECOND: ' + prose(31_000));
+        await reviewNow(cold, clock, noChange(TWO));
+        const third = await realWake(cold, 'THIRD: one more.');
+        expect(firstText(third)).toContain(ENTRY_NOTE);
+        expect(firstText(third)).toContain('HANDOFF-TWO');
+        expect(firstText(third)).not.toContain('HANDOFF-ONE');
+        await cold.fw.stop();
+      }, 90_000);
+
+      test('without the option the same pass opens the window with its handoff note', async () => {
+        const { h, clock } = await handoffHarness({ ...ON, v1LatestTimelineEntry: false });
+        await realWake(h, 'FIRST: what do we know about meetings? ' + prose(31_000));
+        await until(() => rowWith(h, 'FIRST-ANSWER') !== undefined, 'the first turn was not answered');
+        await h.fw.runUntilIdle();
+        const reply = h.cm.getAllMessages().at(-1)!;
+        await reviewNow(h, clock, noChange(ONE));
+        expect(state(h).v1WindowMove).toEqual({ throughSequence: reply.sequence, handoff: ONE });
+        const next = await realWake(h, 'NEXT: and where do we meet?');
+        expect(firstText(next)).toContain(HANDOFF_NOTE);
+        expect(firstText(next)).not.toContain(ENTRY_NOTE);
+        await h.fw.stop();
+      }, 90_000);
+    });
+
     test('a credited Review\'s handoff opens the next window: saved with the credit, shown before the new message, the same for every request of that window and after a restart; the old request and its tool call are not there and no tool runs again; the next Review credits that window and its own handoff replaces it; a Review without one opens a window without a note', async () => {
       const { h, clock, reopen } = await handoffHarness({ v1Handoff: true });
       const outcomes = outcomesOf(h);
