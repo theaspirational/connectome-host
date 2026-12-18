@@ -27,6 +27,7 @@ import {
 } from '../../src/web/review-pass-notice.js';
 import { REVIEW_EVIDENCE_INCOMPLETE_KIND, reviewEvidenceText } from '../../src/web/review-evidence-notice.js';
 import { currentPrivateProviderAttempt } from '../../src/private-provider-attempt.js';
+import { DEFAULT_REVIEW_PROMPTS, ReviewPrompts } from './review-prompts.js';
 
 export const DEFAULT_REVIEW_WRITE_ALERT_KIND = 'bundle-review-write-uncertain';
 /** A fixed lowercase stage token (a native pass's failure detail or correction code). */
@@ -313,6 +314,18 @@ export class BundleMemoryCoordinator {
   constructor(config: ResolvedBundleMemoryConfig) {
     this.config = config;
     this.store = new BundleStore(config);
+    // Keys only: the recipe's texts themselves stay out of the log.
+    if (config.prompts) console.log(`[bundle-memory] Review texts from the recipe: ${Object.keys(config.prompts).sort().join(', ')}`);
+  }
+
+  private reviewPromptsCache: ReviewPrompts | null = null;
+
+  /** The Review texts: the recipe's prompts over the Host's defaults. */
+  get reviewPrompts(): ReviewPrompts {
+    if (!this.reviewPromptsCache) {
+      this.reviewPromptsCache = this.config.prompts ? new ReviewPrompts(this.config.prompts) : DEFAULT_REVIEW_PROMPTS;
+    }
+    return this.reviewPromptsCache;
   }
 
   bindRuntime(agentName: string, notifyOps: OpsNotifier | null, hooks?: BundleRuntimeHooks): void {

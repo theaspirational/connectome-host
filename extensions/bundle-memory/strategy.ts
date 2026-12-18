@@ -3349,7 +3349,7 @@ export class BundleMemoryStrategy implements ContextStrategy {
         keepRecentRounds,
         ...(prefix.assistantParticipant ? { roundParticipant: prefix.assistantParticipant } : {}),
         noteParticipant: NATIVE_REVIEW_HOST_PARTICIPANT,
-        renderNote: renderCompactionNote,
+        renderNote: (summary) => renderCompactionNote(summary, this.coordinator.reviewPrompts),
         ...(previous ? { previous } : {}),
         summaryMaxTokens: settings.summaryMaxTokens,
         deterministicSummary: journal,
@@ -5286,6 +5286,7 @@ export class BundleMemoryStrategy implements ContextStrategy {
           entry.ordinal > gap.ordinal && entry.kind === 'credited' && !entry.late && entry.handoff !== null)
         .map((entry) => ({ ordinal: entry.ordinal, fromAt: entry.fromAt, throughAt: entry.throughAt, handoff: entry.handoff })),
       estimateTokens,
+      prompts: this.coordinator.reviewPrompts,
     });
     if (!source.ok) return finish('source-too-large');
     // gap-review-5: what this pass may read on of its own source, and what of it stands unread at the end.

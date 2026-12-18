@@ -22,7 +22,8 @@ export { readRecipeDocument, substituteEnvVars, type RecipeDocument } from './re
 import { recipeFit, type RecipeFit } from './recipe-fit.js';
 import { refuseBundleMemoryGuidanceEnvReferences } from './recipe-bundle-memory.js';
 export {
-  BUNDLE_MEMORY_GUIDANCE_ENV_REFUSAL, refuseBundleMemoryGuidanceEnvReferences, refuseV1AdmissionCapOverOrdinaryRoom,
+  BUNDLE_MEMORY_GUIDANCE_ENV_REFUSAL, BUNDLE_MEMORY_PROMPTS_ENV_REFUSAL, isBundleMemoryExtensionEntry,
+  refuseBundleMemoryGuidanceEnvReferences, refuseV1AdmissionCapOverOrdinaryRoom,
   refuseV1ReviewRoomOverCeiling,
 } from './recipe-bundle-memory.js';
 import { validateRecipe, type Recipe, type RecipeAgent, type RecipeConversations, type RecipeModules, type RecipeOrigin } from './recipe-schema.js';

@@ -16,7 +16,7 @@ import { DEFAULT_NATIVE_SUFFIX_RESERVE_TOKENS, DEFAULT_READ_BEFORE_WRITE_LIMITS,
  * two segments are `bundle-memory/index.ts` or `.js`. Matching is on the raw
  * recipe, before substitution and path resolution.
  */
-function isBundleMemoryExtensionEntry(name: string, entry: Record<string, unknown>): boolean {
+export function isBundleMemoryExtensionEntry(name: string, entry: Record<string, unknown>): boolean {
   return name === 'bundle-memory' ||
     (typeof entry.path === 'string' && /(^|[\\/])bundle-memory[\\/]index\.(ts|js)$/.test(entry.path));
 }
@@ -25,9 +25,20 @@ export const BUNDLE_MEMORY_GUIDANCE_ENV_REFUSAL =
   'bundle-memory reviewInstructions must not contain ${NAME} or ${NAME:-default} environment references: ' +
   'recipe env substitution would put their values into the Memory Review model request. Write the guidance as literal text.';
 
+export const BUNDLE_MEMORY_PROMPTS_ENV_REFUSAL =
+  'bundle-memory prompts must not contain ${NAME} or ${NAME:-default} environment references: ' +
+  'recipe env substitution would put their values into the Memory Review model request. Write each text as literal text.';
+
+/** True when some string in a nested `prompts` value names an env reference. */
+function promptsNameEnvReference(value: unknown): boolean {
+  if (typeof value === 'string') return new RegExp(ENV_REFERENCE).test(value);
+  if (value === null || typeof value !== 'object' || Array.isArray(value)) return false;
+  return Object.values(value as Record<string, unknown>).some(promptsNameEnvReference);
+}
+
 /**
  * Refuses a recognized `${NAME}` or `${NAME:-default}` reference in the raw
- * `config.reviewInstructions` string of a bundle-memory extension entry.
+ * `config.reviewInstructions` string (or any `config.prompts` text) of a bundle-memory extension entry.
  * Runs on the unresolved recipe, before substituteEnvVars: afterwards a
  * substituted value can't be told apart from literal prose. The error is
  * fixed and repeats neither the guidance nor the variable. Every other
@@ -46,6 +57,9 @@ export function refuseBundleMemoryGuidanceEnvReferences(raw: unknown): void {
     const guidance = (config as Record<string, unknown>).reviewInstructions;
     if (typeof guidance === 'string' && new RegExp(ENV_REFERENCE).test(guidance)) {
       throw new Error(BUNDLE_MEMORY_GUIDANCE_ENV_REFUSAL);
+    }
+    if (promptsNameEnvReference((config as Record<string, unknown>).prompts)) {
+      throw new Error(BUNDLE_MEMORY_PROMPTS_ENV_REFUSAL);
     }
   }
 }

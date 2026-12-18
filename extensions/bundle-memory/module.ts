@@ -274,7 +274,10 @@ export class BundleMemoryModule implements Module {
     if (typeof agentName !== 'string' || agentName !== this.coordinator.getAgentName()) return {};
     if (typeof through !== 'number' || !Number.isSafeInteger(through) || through < 0) return {};
     if (!this.coordinator.takeHandoffWake(through)) return {};
-    return { addMessages: [handoffWakeMessage(through)], requestInference: [agentName] };
+    return {
+      addMessages: [handoffWakeMessage(through, this.coordinator.reviewPrompts.text('handoffWake'))],
+      requestInference: [agentName],
+    };
   }
 
   async gatherContext(agentName: string): Promise<ModuleContextInjection[]> {

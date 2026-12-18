@@ -15,6 +15,7 @@
  * the model-free summary and as the fallback when the summary model fails.
  */
 
+import { DEFAULT_REVIEW_PROMPTS, type ReviewPrompts } from './review-prompts.js';
 import * as agentFramework from '@animalabs/agent-framework';
 import * as contextManager from '@animalabs/context-manager';
 import type { ContentBlock, NormalizedMessage, NormalizedRequest, NormalizedResponse } from '@animalabs/membrane';
@@ -122,14 +123,12 @@ export interface NativeReviewCompaction {
 }
 
 /** The fixed lead of the note that replaces folded rounds. */
-export const COMPACTION_NOTE_LEAD =
-  'Host note (compaction): earlier rounds of this private pass were removed to save room. What follows is their summary; ' +
-  'the most recent rounds are kept verbatim. A note read only in a removed round must be read again with "shows" before a plan ' +
-  'updates it: the Host refuses such an update.';
+/** The lead of the note, as the Host words it (prompts.compaction.note, without its summary). */
+export const COMPACTION_NOTE_LEAD = DEFAULT_REVIEW_PROMPTS.text('compaction.note', { summary: '' }).trimEnd();
 
 /** How the runner wraps a summary into the note (one text block). */
-export function renderCompactionNote(summary: string): ContentBlock[] {
-  return [{ type: 'text', text: `${COMPACTION_NOTE_LEAD}\n\n${summary}` }];
+export function renderCompactionNote(summary: string, p: ReviewPrompts = DEFAULT_REVIEW_PROMPTS): ContentBlock[] {
+  return [{ type: 'text', text: p.text('compaction.note', { summary }) }];
 }
 
 /** The most characters the Host's own journal summary carries. */

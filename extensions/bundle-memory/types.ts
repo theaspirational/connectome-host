@@ -1,3 +1,4 @@
+import { resolveReviewPrompts } from './review-prompts.js';
 import { resolvePilotZulip, type PilotZulip } from '../../src/pilot-review-itinerary.js';
 import {
   DEFAULT_NATIVE_SUFFIX_RESERVE_TOKENS,
@@ -723,6 +724,12 @@ export interface BundleMemoryConfig {
    * protocol, read-before-write requirements, limits or write/credit rules.
    * Requires `readBeforeWrite.enabled: true`. Default: none.
    */
+  /**
+   * The recipe's own wording for the Memory Review texts, by key (`bun scripts/bundle-memory-prompts.ts` prints
+   * every key with its default). A key left out keeps the Host's text; an unknown key, an unknown {placeholder}
+   * or a text without its required words refuses the recipe.
+   */
+  prompts?: Record<string, unknown>;
   reviewInstructions?: string;
   /** Opt-in native private Review prototype (default: disabled). See NativeReviewConfig. */
   nativeReview?: NativeReviewConfig | false;
@@ -785,6 +792,8 @@ export interface ResolvedBundleMemoryConfig {
   readBeforeWrite: ResolvedReadBeforeWriteConfig;
   /** Present only when the recipe supplied it (and Read-Before-Write is enabled). */
   reviewInstructions?: string;
+  /** The recipe's Review texts by dotted key; present only when it overrode at least one. */
+  prompts?: Readonly<Record<string, string>>;
   nativeReview: ResolvedNativeReviewConfig;
   ordinaryConnectors: ResolvedOrdinaryConnectors;
   /** Present only when the recipe supplied it. */
@@ -1376,6 +1385,7 @@ export function resolveBundleMemoryConfig(raw: Record<string, unknown>): Resolve
   const proactiveReview = resolveProactiveReviewConfig(raw.proactiveReview);
   const readBeforeWrite = resolveReadBeforeWriteConfig(raw.readBeforeWrite);
   const reviewInstructions = resolveReviewInstructions(raw.reviewInstructions, readBeforeWrite);
+  const prompts = resolveReviewPrompts(raw.prompts);
   const nativeReview = resolveNativeReviewConfig(raw.nativeReview, readBeforeWrite);
   const ordinaryConnectors = resolveOrdinaryConnectors(raw.ordinaryConnectors);
   const ownerAdoption = resolveOwnerAdoption(raw.ownerAdoption, raw.dnaSha256.toLowerCase());
@@ -1405,6 +1415,7 @@ export function resolveBundleMemoryConfig(raw: Record<string, unknown>): Resolve
     proactiveReview,
     readBeforeWrite,
     ...(reviewInstructions !== undefined ? { reviewInstructions } : {}),
+    ...(prompts !== undefined ? { prompts } : {}),
     nativeReview,
     ordinaryConnectors,
     ...(ownerAdoption ? { ownerAdoption } : {}),
