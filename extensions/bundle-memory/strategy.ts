@@ -66,6 +66,7 @@ import type { BundleMemoryCoordinator, NativeReviewPassCode, NativeReviewPassSta
 import { buildAtomicUnits, checkCutAt, findSafeCoherentCut, getToolResultIds, getToolUseIds, type CutAtBlocker } from './cut-planner.js';
 import { isPrivateAttemptViewSupported } from '../../src/private-provider-attempt.js';
 import { effectiveNativeOutputReserveTokens } from '../../src/bundle-memory-review-room.js';
+import { fitLookupLimits, type LookupLimits } from './lookup-room.js';
 import {
   REVIEW_FAILED_KIND,
   REVIEW_FINISHED_KIND,
@@ -421,6 +422,10 @@ export interface NativeReviewAssessment {
   startHeadroomTokens?: number;
   ceilingTokens?: number;
   configuredLimitTokens?: number;
+  /** An idle start: the rounds and read calls its lookup reserve was sized for. */
+  lookupLimits?: { maxRounds: number; maxReadCalls: number };
+  /** An idle start: the wider v1IdleReview limits the room could not hold. */
+  lookupLimitsNarrowedFrom?: { maxRounds: number; maxReadCalls: number };
 }
 
 export class DnaUnavailableError extends Error {
@@ -2762,7 +2767,10 @@ export class BundleMemoryStrategy implements ContextStrategy {
         : reason === 'idle-cache-ttl' ? 'cache-ttl'
         : forced ? forcedTrigger : 'unknown';
       // v1IdleReview: the two idle starts, and no other, run with the recipe's guidance and limits for them.
-      const idleReview = trigger === 'early' || trigger === 'cache-ttl' ? this.config.nativeReview.v1IdleReview : undefined;
+      // Their rounds and read calls are the ones the assessment found room for under the ceiling.
+      const idle = trigger === 'early' || trigger === 'cache-ttl';
+      const configuredIdle = idle ? this.config.nativeReview.v1IdleReview : undefined;
+      const idleReview = configuredIdle && native.lookupLimits ? { ...configuredIdle, ...native.lookupLimits } : configuredIdle;
       const pass: NativeReviewPassOptions = idleReview ? { ...native.pass, idleReview } : native.pass;
       const started = this.executeReviewPass('native', ctx, native.backlogKey, pass, native.source,
         reason ? () => this.announceAutoStart(reason) : undefined, pressureRecovery, trigger);
@@ -2793,6 +2801,8 @@ export class BundleMemoryStrategy implements ContextStrategy {
         due: true; backlogKey: string; pass: NativeReviewPassOptions; source?: NativeReviewSource;
         /** v1AutoStart: the fixed reason to announce once the pass has actually begun. */
         autoStart?: ReviewStartReason;
+        /** An idle start: the lookup limits the pass holds room for (fitLookupLimits). */
+        lookupLimits?: LookupLimits;
       }
   > {
     const gate = this.nativeGate(ctx, false, forced);
@@ -3121,6 +3131,8 @@ export class BundleMemoryStrategy implements ContextStrategy {
         };
         let trigger: NonNullable<NativeReviewAssessment['trigger']> = forced ? 'manual' : 'pressure';
         let autoStart: ReviewStartReason | undefined;
+        // An idle start: the lookup limits its reserve was sized for (fitLookupLimits).
+        let lookupLimits: LookupLimits | undefined;
         if (!view) {
           // v1AutoStart (a whole v1 window only): the agreed split. The
           // assembled ordinary request alone (system, tools, messages; no
@@ -3179,6 +3191,33 @@ export class BundleMemoryStrategy implements ContextStrategy {
             view = smaller;
             continue;
           }
+          if (autoStart === 'idle-window-fill' || autoStart === 'idle-cache-ttl') {
+            // An idle start is optional: it begins only with room for the
+            // lookups it may make. Its reserve is sized from the limits it
+            // runs with (v1IdleReview, else the ordinary ones), and wider
+            // limits are narrowed to what the room under the ceiling holds,
+            // so the pass is not cut off mid-way at round-exceeds-ceiling.
+            // Native Review requires Read-Before-Write (resolveNativeReview), so its caps are set here.
+            const rbw = this.coordinator.config.readBeforeWrite;
+            const fit = rbw.enabled && fitLookupLimits({
+              roomTokens: ceiling.ceilingTokens - startTokens,
+              ordinary: rbw,
+              ordinaryReserveTokens: cfg.lookupReserveTokens,
+              ...(cfg.v1IdleReview ? { widened: cfg.v1IdleReview } : {}),
+            });
+            if (!fit) {
+              // No alert: the context start still reviews this window when it
+              // fills. The same assessment key is not assessed again.
+              record({ due: false, reason: 'idle-lookup-room', ...figures });
+              return { due: false };
+            }
+            Object.assign(figures, {
+              lookupReserveTokens: fit.lookupReserveTokens,
+              lookupLimits: { maxRounds: fit.maxRounds, maxReadCalls: fit.maxReadCalls },
+              ...(fit.narrowedFrom ? { lookupLimitsNarrowedFrom: fit.narrowedFrom } : {}),
+            });
+            lookupLimits = { maxRounds: fit.maxRounds, maxReadCalls: fit.maxReadCalls };
+          }
         } else {
           if (!forced) trigger = pressureView ? 'pressure' : 'recovery';
           if (pressureView) {
@@ -3216,6 +3255,7 @@ export class BundleMemoryStrategy implements ContextStrategy {
           backlogKey: gate.backlogKey,
           ...(source ? { source } : {}),
           ...(autoStart ? { autoStart } : {}),
+          ...(lookupLimits ? { lookupLimits } : {}),
           pass: {
             prefix,
             sendRound: cfg.pilotItinerary && pilotSend

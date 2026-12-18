@@ -67,6 +67,7 @@ import { readDnaManifest } from '../extensions/bundle-memory/dna-manifest.js';
 import { readReviewWriteJournal, validV1HandoffWake } from '../extensions/bundle-memory/strategy.js';
 import { IDLE_REVIEW_GUIDANCE_HEADER, MAX_NATIVE_PLAN_UPDATES } from '../extensions/bundle-memory/review-runner.js';
 import { MAX_IDLE_REVIEW_PLAN_UPDATES, MAX_IDLE_REVIEW_READ_CALLS, MAX_IDLE_REVIEW_ROUNDS, ORDINARY_REVIEW_PLAN_UPDATES } from '../extensions/bundle-memory/types.js';
+import { fitLookupLimits } from '../extensions/bundle-memory/lookup-room.js';
 import {
   V1_HANDOFF_WAKE_EVENT, V1_HANDOFF_WAKE_KIND, V1_HANDOFF_WAKE_MAX_ASKS, V1_HANDOFF_WAKE_PAUSE_MS, V1_HANDOFF_WAKE_TEXT, handoffWakeMessage,
 } from '../extensions/bundle-memory/handoff-wake.js';
@@ -8775,6 +8776,109 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
         expect(first).toContain(guidance);
         await h.fw.stop();
       }, 90_000);
+
+      describe('lookup room: an idle start holds room for the lookups of its own limits', () => {
+        /** What the first round of the early pass in this scene takes: measured once with room to spare. */
+        async function firstRound() {
+          const { h } = await idleScene(PROFILE);
+          h.scripted.completeReplies.push(NO_CHANGE);
+          await h.fw.maintenanceTick();
+          const a = h.strategy.getLastNativeAssessment()!;
+          expect(a).toMatchObject({ due: true, lookupLimits: { maxRounds: 6, maxReadCalls: 8 } });
+          expect(a.lookupLimitsNarrowedFrom).toBeUndefined();
+          await h.fw.runUntilIdle();
+          await h.fw.stop();
+          return {
+            startTokens: a.prefixTokens! + a.suffixReserveTokens! + a.outputReserveTokens!,
+            ordinaryReserve: h.coordinator.config.nativeReview.lookupReserveTokens,
+            idleReserve: a.lookupReserveTokens!,
+          };
+        }
+        /** An explicit ordinary reserve (this scene's recipe sets none): one token short of it fits no lookups at all. */
+        const ORDINARY_RESERVE = 5_000;
+        const ordinaryBounds = (h: H) => {
+          const rbw = h.coordinator.config.readBeforeWrite;
+          if (!rbw.enabled) throw new Error('Read-Before-Write is off');
+          return rbw;
+        };
+
+        test('with full room the reserve is sized for the idle limits, larger than the ordinary one', async () => {
+          const { ordinaryReserve, idleReserve } = await firstRound();
+          expect(idleReserve).toBeGreaterThan(ordinaryReserve);
+        }, 90_000);
+
+        test('less room than the idle limits need: the pass runs with fewer reads and rounds, sized to the room, and is credited', async () => {
+          const { startTokens, ordinaryReserve, idleReserve } = await firstRound();
+          const room = ordinaryReserve + Math.floor((idleReserve - ordinaryReserve) / 2);
+          const tight = await earlyHarness({ v1IdleReview: PROFILE, reviewCeilingTokens: startTokens + room }, { readBeforeWrite: ORDINARY });
+          seedTopics(tight.h);
+          await realWake(tight.h, HISTORY);
+          const last = tight.h.cm.getAllMessages().at(-1)!;
+          tight.clock.now += 31_000;
+          tight.h.scripted.completeReplies.push(NO_CHANGE);
+          await tight.h.fw.maintenanceTick();
+          const a = tight.h.strategy.getLastNativeAssessment()!;
+          const expected = fitLookupLimits({ roomTokens: room, ordinary: ordinaryBounds(tight.h), ordinaryReserveTokens: ordinaryReserve, widened: PROFILE })!;
+          expect(expected.narrowedFrom).toEqual({ maxRounds: 6, maxReadCalls: 8 });
+          expect(a).toMatchObject({
+            due: true,
+            lookupReserveTokens: expected.lookupReserveTokens,
+            lookupLimits: { maxRounds: expected.maxRounds, maxReadCalls: expected.maxReadCalls },
+            lookupLimitsNarrowedFrom: { maxRounds: 6, maxReadCalls: 8 },
+          });
+          await until(() => tight.h.strategy.getReviewedThroughSequence() === last.sequence, 'the narrowed early pass was not credited', 20_000);
+          await tight.h.fw.runUntilIdle();
+          expect(startReasons(tight.h)).toEqual(['idle-window-fill']);
+          const first = sentText(tight.h, 0);
+          expect(first).toContain(budgetLine(expected.maxRounds, expected.maxReadCalls));
+          expect(first).not.toContain(budgetLine(6, 8));
+          // The rest of the idle profile stays: its guidance and its plan size.
+          expect(first).toContain(planLine(6));
+          expect(first).toContain(guidance);
+          expect(tight.h.notices.filter((n) => n.kind === NATIVE_REVIEW_BUDGET_ALERT_KIND)).toEqual([]);
+          await tight.h.fw.stop();
+        }, 120_000);
+
+        test('no room even for the ordinary lookups: no idle start and no alert; nothing is sent, and the same window is not assessed again', async () => {
+          const { startTokens } = await firstRound();
+          const { h, clock, reply } = await (async () => {
+            const made = await earlyHarness(
+              { v1IdleReview: PROFILE, lookupReserveTokens: ORDINARY_RESERVE, reviewCeilingTokens: startTokens + ORDINARY_RESERVE - 1 },
+              { readBeforeWrite: ORDINARY },
+            );
+            seedTopics(made.h);
+            await realWake(made.h, HISTORY);
+            const r = made.h.cm.getAllMessages().at(-1)!;
+            made.clock.now += 31_000;
+            return { ...made, reply: r };
+          })();
+          await h.fw.maintenanceTick();
+          expect(h.strategy.getLastNativeAssessment()).toMatchObject({ due: false, reason: 'idle-lookup-room' });
+          clock.now += 31_000;
+          await h.fw.maintenanceTick();
+          await h.fw.runUntilIdle();
+          expect(reviewRequests(h)).toEqual([]);
+          expect(startReasons(h)).toEqual([]);
+          expect(h.notices.filter((n) => n.kind === NATIVE_REVIEW_BUDGET_ALERT_KIND)).toEqual([]);
+          expect(h.strategy.getReviewedThroughSequence()).toBeLessThan(reply.sequence);
+          await h.fw.stop();
+        }, 120_000);
+
+        test('without v1IdleReview the idle start checks the ordinary reserve the same way', async () => {
+          const { startTokens } = await firstRound();
+          const made = await earlyHarness(
+            { lookupReserveTokens: ORDINARY_RESERVE, reviewCeilingTokens: startTokens + ORDINARY_RESERVE - 1 },
+            { readBeforeWrite: ORDINARY },
+          );
+          await realWake(made.h, HISTORY);
+          made.clock.now += 31_000;
+          await made.h.fw.maintenanceTick();
+          await made.h.fw.runUntilIdle();
+          expect(made.h.strategy.getLastNativeAssessment()).toMatchObject({ due: false, reason: 'idle-lookup-room' });
+          expect(reviewRequests(made.h)).toEqual([]);
+          await made.h.fw.stop();
+        }, 120_000);
+      });
 
       test('a pass asked for at the full context, on the same recipe, has neither the guidance nor the limits', async () => {
         const { h } = await earlyHarness({ v1IdleReview: PROFILE }, { readBeforeWrite: ORDINARY });
