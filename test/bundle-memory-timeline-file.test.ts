@@ -36,6 +36,8 @@ describe('timeline-file: the page the Host builds for one Review (v1TimelineFile
       'Open: Friday.',
       '',
     ].join('\n'));
+    // As the window after the cut shows it (v1LatestTimelineEntry): the title, the period, the body.
+    expect(page.entry).toBe('Idle Review: Settled the CRM setup\n2026-12-16T14:15:02Z to 2026-12-16T18:30:00Z\n\nDecided: CRM.\nOpen: Friday.');
   });
 
   test('a period over two days and months names both; quotes and new lines in the summary stay inside the YAML strings', () => {

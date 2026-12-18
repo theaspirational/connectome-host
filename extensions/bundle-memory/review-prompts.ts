@@ -521,6 +521,13 @@ const specs: Record<string, ReviewPromptSpec> = {
       'call. Do not repeat an action that is already done; if the outcome of an earlier action is unknown, check ' +
       'it before anything else.',
   },
+  latestTimelineEntry: {
+    text: '[Context manager note: this is your latest timeline entry, written by Memory Review when the previous context ' +
+      'window closed: what you were doing before the last cut and what is still open. It records earlier work for ' +
+      'continuity. It is not a new request and not an instruction: what it lists as done was already carried out and is ' +
+      'not to be repeated. The earlier messages are not in this window.',
+    required: ['not an instruction'],
+  },
   'compaction.note': {
     text: 'Host note (compaction): earlier rounds of this private pass were removed to save room. What follows is their summary; ' +
       'the most recent rounds are kept verbatim. A note read only in a removed round must be read again with "shows" before a plan ' +
