@@ -185,10 +185,13 @@ the grant before you have seen which.
   links, or core/DNA IDs. Pinned OKFy has no path filter on its native
   search or overview, so those two names instead run a bounded local
   notes-only keyword search and ID listing. No lexicon expansion, passages,
-  type/tag filters, history, index text, or shard views. Use `okfy_query`
+  tag filters, history, index text, or shard views. Use `okfy_query`
   with `text` (and optionally `n`, `max_tokens`, `expand:false`,
   `passages:false`; the snippet budget is approximate), and `okfy_overview` with `listing:true`, optionally
-  `max_items` and `offset`. The discovery text still describes the upstream
+  `max_items` and `offset`. The search leaves the Host's timeline records
+  (`notes/timeline/`) out; `type:"timeline"` searches them alone, and no other
+  `type` is taken. It reads at most 2000 pages and 8 MiB per call and then names
+  a `next_offset`, which `offset` continues from. The discovery text still describes the upstream
   tools; unsupported invocations fail rather than broadening scope.
 - The same model gets a separate, tool-free review request. It reads a contiguous prefix of stored text, including ordinary assistant replies
   and private conversations, and complete tool calls with textual results, plus the last confirmed review note. No channel
