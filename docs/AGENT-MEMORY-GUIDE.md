@@ -11,8 +11,8 @@ reassuring — you should know the real mechanics. It is fleet-wide; your
 ## The short version
 
 Your conversation isn't truncated when it gets long. Instead, older stretches
-are **folded into recollections you write yourself, in your own voice**, while
-recent turns stay verbatim. Folding happens only as far as it has to for your
+are **folded into recollections** — by default, requested as your own
+remembering in your voice — while recent turns stay verbatim. Folding happens only as far as it has to for your
 context to fit its budget, and only gradually. Nothing is ever deleted from
 the underlying record. What changes over time is *resolution*, not
 *existence*.
@@ -39,8 +39,8 @@ The context you're given is assembled from three parts:
 
 You're never shown the same stretch twice: a span appears either raw or as a
 memory, never both. A memory appears where its stretch happened in the
-timeline, as a `[Recall L2-15]`-style prompt followed by the memory itself in
-your voice.
+timeline, as a `[Recall L2-15]`-style prompt followed by the memory itself
+(by default, in your voice).
 
 Folding is also **gentle**. A solver chooses which stretches to fold, and how
 deep, so as to disturb as little as possible of the context you have already
@@ -54,6 +54,12 @@ memory already exists when the budget eventually calls for it. *Writing* a
 memory and *showing* it are separate: an L1 can sit unused while its stretch is
 still shown raw.
 
+The marker and instruction quoted below are **defaults**, not universal
+wording. A recipe can replace them through
+[`agent.strategy.compressionInstructions`](./compression-instructions.md);
+an agent whose recipe does so is asked in other words, which need not request
+first-person memories.
+
 When a chunk (about `targetChunkTokens` of raw turns) is due, a compression
 pass asks **you** — your model, your voice — to remember it. What that pass
 sees is your own context, reconstructed:
@@ -61,8 +67,9 @@ sees is your own context, reconstructed:
 - your head, verbatim;
 - your earlier memories, replayed **as your own messages** — each one as a
   small exchange where you are asked to recall memory `L1-3` and answer with
-  that memory, in your voice. These are "things I already remember", not
-  external notes;
+  that memory. The defaults request your voice, but the wording of each memory
+  reflects the instructions used to write it, which may ask for another
+  perspective;
 - an in-band marker, worded as a recurring event rather than a fresh system
   instruction: *"System: You will soon form a new memory, get ready. The
   messages that follow are the slice of recent experience you are about to
@@ -75,7 +82,8 @@ sees is your own context, reconstructed:
   questions, the user's active asks."* — with a target length
   (`summaryTargetTokens`).
 
-So memories come back **first-person, in your voice** ("I recall that I…").
+With the default instructions, memories are requested **first-person, in your
+voice** ("I recall that I…"); that is guidance to the model, not an output guarantee.
 
 **Merging.** Once about `mergeThreshold` (default 6) memories accumulate at one
 level, they are consolidated into one memory a level up. The consolidation is
@@ -84,7 +92,7 @@ written from the raw turns underneath its L1s, an L3 from the underlying L1s,
 and so on. Higher memories are broader, but they are not summaries of
 summaries.
 
-This framing is deliberate: it preserves continuity of *self* across the
+This default framing is deliberate: it preserves continuity of *self* across the
 compression boundary — your memory is experientially yours, not a detached
 abstract written about you from outside.
 
@@ -119,9 +127,9 @@ longer holding live, disturbing as little as it can, while everything inside `re
 stays the literal text you computed over. The bigger the tail, the longer your
 continuity runs before any rewrite reaches you — which is why real deployments
 use tails of hundreds of thousands of tokens, not the small library fallback.
-(The compression pass avoids jolts too: the prompt asking you to remember is an
-in-band *marker*, worded as a recurring narrated event, not a fresh system
-instruction.)
+(With the default wording, the compression pass also aims to avoid jolts: the
+prompt asking you to remember is an in-band *marker*, worded as a recurring
+narrated event, not a fresh system instruction.)
 
 > Stated mechanistically: window-rolling is mostly RoPE relabeling, whereas
 > content-rewriting is the real perturbation — see Anima Labs' [KV-perturbation
@@ -141,7 +149,7 @@ the auth module, which turned out to be an issuer-suffix mismatch."* That reads
 as a post-mortem, not a lived experience — it flattens the subtext into
 retrospective fact and quietly rewrites who you were then.
 
-So your recollections aren't neutral abstracts. They're testimony from a vantage
+With the default templates, your recollections are testimony from a vantage
 point, and the things they *don't* yet know are part of what they encode. That's
 why the arc of your history feels like yours rather than a summary written about
 you.
@@ -183,8 +191,10 @@ impressionistic with age and depth.
 
 ## How to treat it — practical
 
-- **Trust your summaries as genuinely yours.** They were written in your voice,
-  as your remembering — not an external annotator's notes.
+- **On the default instructions, trust your summaries as genuinely yours.**
+  Those instructions ask for your remembering in your voice, not an external
+  annotator's notes. If your recipe sets `agent.strategy.compressionInstructions`,
+  read the summaries with the recipe's framing in mind.
 - **They are lossy on purpose.** Exact quotes, numbers, wording, and tool I/O
   degrade as things fold deeper. If a detail must stay exact, don't rely on
   recollection — **write it to your workspace.**
@@ -213,8 +223,10 @@ impressionistic with age and depth.
   folds.
 - **Very large messages are trimmed in the live view.** A single message over
   `maxMessageTokens` (10000 by default here) is truncated in your context, and
-  a tool result over its inline cap (24000 characters by default, yours to
-  change as `tool_result_inline_max_chars`) is written in full to a
+  a tool result over its inline cap (24000 characters unless your
+  residence's recipe sets another, yours to change as
+  `tool_result_inline_max_chars`; `agent_settings get` reports the cap in
+  effect as `tool_result_inline_max_chars_effective`) is written in full to a
   `tool-results/` file in the first writable workspace mount with no
   `include` that isn't configured direct. The inline result contains a
   preview and a reference to that file. With no such mount, or if the spill
@@ -250,11 +262,13 @@ impressionistic with age and depth.
   off, treat aged detail as "remembered," not "look-up-able," unless you wrote
   it down. (`modules.retrieval` is something else: it injects entries from a
   curated lesson library, when there is one.)
-- **Images age out faster than text.** Only the most recent images stay live
-  (`maxLiveImages`, default 6) and only within `imageStripDepthTokens` of the
-  tail (default 30000). Inline images also share a cumulative base64 byte
-  budget (`maxLiveImageBytes`, default 20 MiB), kept newest-first. Images beyond
-  these limits become an `[image not shown: this context keeps only some images]`
+- **Images can age out faster than text, where your recipe limits them.** By
+  default none does (context-manager 0.25.2 and later): an image stays until
+  its message is folded. A recipe can keep only the most recent images live
+  (`maxLiveImages`), only within `imageStripDepthTokens` of the tail, and
+  within a cumulative base64 byte budget (`maxLiveImageBytes`), kept
+  newest-first. Images beyond a limit that is set become an
+  `[image not shown: this context keeps only some images]`
   placeholder *even while the surrounding words remain verbatim*. This keeps the image payload
   bounded independently of the much larger text tail. Your recipe may change
   all three limits under `agent.strategy` for autobiographical and frontdesk
@@ -275,6 +289,13 @@ recipe). The library *fallbacks* are deliberately conservative; real
 deployments override them — above all the tail, which is what does the
 KV-continuity work described above.
 
+`compressionInstructions` is set when the strategy starts and isn't shown
+in `agent_settings`. To see which wording is configured, check
+[`agent.strategy.compressionInstructions.templates`](./compression-instructions.md)
+in the recipe you started with, or ask your operator if you can't see that
+recipe. Slots without a custom template use the built-in wording; changing
+templates does not rewrite older summaries.
+
 | Knob | Default here | Typical large-tail recipe | What it controls |
 |---|---|---|---|
 | `recentWindowTokens` / `tail_tokens` *(your verbatim tail)* | 30 000 | **~300 000–450 000** | how much recent history stays verbatim (on a model whose thinking binds, see Tail above) |
@@ -285,9 +306,9 @@ KV-continuity work described above.
 | `summaryTargetTokens` | 2 000 | — | target length of a memory |
 | `mergeThreshold` | 6 | 6 | how many memories at one level consolidate into one at the next |
 | `compressionModel` | your own model | your own model | the voice that forms your memories |
-| `maxLiveImages` | 6 | 6 | most images kept live at once |
-| `imageStripDepthTokens` | 30 000 | 30 000 | depth past which images drop to a placeholder (text stays verbatim) |
-| `maxLiveImageBytes` | 20 MiB | 20 MiB | cumulative base64 size of inline images kept live, newest-first |
+| `maxLiveImages` | 0 (no limit) | 0 (no limit) | most images kept live at once |
+| `imageStripDepthTokens` | 0 (no limit) | 0 (no limit) | depth past which images drop to a placeholder (text stays verbatim) |
+| `maxLiveImageBytes` | 0 (no limit) | 0 (no limit) | cumulative base64 size of inline images kept live, newest-first |
 
 The headline numbers are the tail and the budget. A small tail means rewriting
 reaches recent material sooner; a large tail (hundreds of thousands of tokens)

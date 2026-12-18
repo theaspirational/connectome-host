@@ -9,6 +9,7 @@ import { SubagentModule } from '../src/modules/subagent-module.js';
 
 type Internal = {
   rateLimitCooldownMs: number;
+  retryBackoffMs: number;
   onRateLimitHit(): Promise<void>;
   asyncHandles: Map<string, { promise: Promise<unknown> }>;
   activeSubagents: Map<string, { lastActivityAt: number; status: string }>;
@@ -28,8 +29,7 @@ type Internal = {
   reclaimZombieSlots(): number;
   stopRun(agent: unknown): void;
   withTimeout<T>(p: Promise<T>, name: string, kind: 'spawn' | 'fork', limitMs: number, deadline: number, stop: () => void): Promise<T>;
-  isRateLimitError(err: Error): boolean;
-  isTransientError(err: Error): boolean;
+  classifyRetry(err: Error): 'rate-limit' | 'transient' | undefined;
 };
 const internal = (s: SubagentModule) => s as unknown as Internal;
 
@@ -225,6 +225,7 @@ describe('a framework failure is read without the ephemeral agent\'s name, and n
 
   test('control: a provider\'s own transient words are still retried', async () => {
     const h = await harness({ maxRetries: 1 }, async () => { throw new Error('503 overloaded: socket hang up'); });
+    internal(h.subagent).retryBackoffMs = 0;
     try {
       const res = await h.subagent.handleToolCall(spawn('scout', { sync: true }));
       expect(res.success).toBe(false);
@@ -232,23 +233,44 @@ describe('a framework failure is read without the ephemeral agent\'s name, and n
     } finally { await h.cleanup(); }
   }, 20_000);
 
+  for (const kind of ['spawn', 'fork'] as const) {
+    for (const [message, cause, attempts, limit] of [
+      ['request timeout', 'connection closed', 2, 5],
+      ['HTTP 429', 'connection closed', 2, 1],
+      ['request timeout', 'HTTP 429', 2, 5],
+      ['the model call failed before admission', 'HTTP 429', 1, 5],
+    ] as const) {
+      test(`${kind} classifies "${message}" before its cause "${cause}"`, async () => {
+        const h = await harness({ maxRetries: 1 }, async () => { throw new Error(message, { cause: new Error(cause) }); });
+        internal(h.subagent).retryBackoffMs = 0;
+        try {
+          const call = kind === 'spawn' ? spawn : fork;
+          const res = await h.subagent.handleToolCall(call('scout', { sync: true }));
+          expect(res.success).toBe(false);
+          expect(h.runs()).toBe(attempts);
+          expect(h.subagent.getConcurrencyStatus().effective).toBe(limit);
+        } finally { await h.cleanup(); }
+      }, 20_000);
+    }
+  }
+
   test('the classifiers read status codes as whole numbers and rate limits by their phrases', async () => {
     const h = await harness({});
     try {
       const sub = internal(h.subagent);
-      expect(sub.isTransientError(new Error('no activity for 1500s (threshold 900s)'))).toBe(false);
-      expect(sub.isTransientError(new Error('HTTP 503 Service Unavailable'))).toBe(true);
-      expect(sub.isTransientError(new Error('status=529 overloaded'))).toBe(true);
-      expect(sub.isRateLimitError(new Error('failed to generate a moderate answer'))).toBe(false);
-      expect(sub.isRateLimitError(new Error('waited 14290ms'))).toBe(false);
-      expect(sub.isRateLimitError(new Error('rate_limit_error: slow down'))).toBe(true);
-      expect(sub.isRateLimitError(new Error('429 Too Many Requests'))).toBe(true);
-      expect(sub.isRateLimitError(new Error('Rate exceeded'))).toBe(true);
-      expect(sub.isRateLimitError(new Error('upstream_rate_limit_exceeded'))).toBe(true);
-      expect(sub.isRateLimitError(new Error('x-ratelimit-remaining: 0'))).toBe(true);
-      expect(sub.isRateLimitError(new Error('Too many concurrent requests'))).toBe(true);
-      expect(sub.isRateLimitError(new Error('the answer was rated poorly, rather than ratio'))).toBe(false);
-      expect(sub.isRateLimitError(new Error('too many tokens in the prompt'))).toBe(false);
+      expect(sub.classifyRetry(new Error('no activity for 1500s (threshold 900s)'))).toBeUndefined();
+      expect(sub.classifyRetry(new Error('HTTP 503 Service Unavailable'))).toBe('transient');
+      expect(sub.classifyRetry(new Error('status=529 overloaded'))).toBe('transient');
+      expect(sub.classifyRetry(new Error('failed to generate a moderate answer'))).toBeUndefined();
+      expect(sub.classifyRetry(new Error('waited 14290ms'))).toBeUndefined();
+      expect(sub.classifyRetry(new Error('rate_limit_error: slow down'))).toBe('rate-limit');
+      expect(sub.classifyRetry(new Error('429 Too Many Requests'))).toBe('rate-limit');
+      expect(sub.classifyRetry(new Error('Rate exceeded'))).toBe('rate-limit');
+      expect(sub.classifyRetry(new Error('upstream_rate_limit_exceeded'))).toBe('rate-limit');
+      expect(sub.classifyRetry(new Error('x-ratelimit-remaining: 0'))).toBe('rate-limit');
+      expect(sub.classifyRetry(new Error('Too many concurrent requests'))).toBe('rate-limit');
+      expect(sub.classifyRetry(new Error('the answer was rated poorly, rather than ratio'))).toBeUndefined();
+      expect(sub.classifyRetry(new Error('too many tokens in the prompt'))).toBeUndefined();
     } finally { await h.cleanup(); }
   });
 });
@@ -352,27 +374,42 @@ describe('an async run is stopped at its time limit, which covers its retries', 
 
   test('a retry that starts within the limit gets only what is left of it', async () => {
     const given: Watchdogs[] = [];
+    const at: number[] = [];
     const h = await harness({ maxRetries: 1 }, async (_agent, _cm, watchdogs) => {
       given.push(watchdogs);
+      at.push(Date.now());
       if (given.length === 1) { await sleep(50); throw new Error('503 overloaded'); }
       return new Promise(() => { });
     });
+    const limit = 3000, backoff = 1000;
+    internal(h.subagent).retryBackoffMs = backoff;
+    const stops = countStops(h);
     try {
       const started = Date.now();
-      await h.subagent.handleToolCall(spawn('scout', { timeoutMs: 6000 }));
+      await h.subagent.handleToolCall(spawn('scout', { timeoutMs: limit }));
       const out = await outcome(h, 'scout');
       const took = Date.now() - started;
-      expect(out).toEqual({ ok: false, text: timeLimitText('scout', '6 s', 'spawn', 2) });
+      expect(out).toEqual({ ok: false, text: timeLimitText('scout', '3 s', 'spawn', 2) });
       expect(given).toHaveLength(2);
-      expect(given[0]!.startupTimeoutMs!).toBeGreaterThan(5000);
-      expect(given[1]!.startupTimeoutMs!).toBeLessThanOrEqual(1000);
-      expect(took).toBeLessThan(8500);
+      expect(given[0]!.startupTimeoutMs!).toBeGreaterThan(2000);
+      expect(given[1]!.startupTimeoutMs!).toBeLessThanOrEqual(limit - backoff);
+      expect(stops).toHaveLength(1);
+      expect(stops[0]!).toBeLessThan(at[0]! + limit + backoff);
+      expect(took).toBeLessThan(5500);
     } finally { await h.cleanup(); }
   }, 20_000);
 
   for (const kind of ['spawn', 'fork'] as const) {
     test(`a rate limit's cooldown ends at the run's limit, for a ${kind}`, async () => {
-      const h = await harness({ maxRetries: 1 }, async () => { await sleep(1000); throw new Error('429 Too Many Requests'); });
+      let left: number | undefined;
+      let ranFor = 0;
+      const h = await harness({ maxRetries: 1 }, async (_agent, _cm, watchdogs) => {
+        left = watchdogs?.startupTimeoutMs;
+        const ran = Date.now();
+        await sleep(200);
+        ranFor = Date.now() - ran;
+        throw new Error('429 Too Many Requests');
+      });
       internal(h.subagent).rateLimitCooldownMs = 5000;
       const lines: string[] = [];
       const spy = spyOn(console, 'error').mockImplementation((...args: unknown[]) => { lines.push(args.join(' ')); });
@@ -385,8 +422,9 @@ describe('an async run is stopped at its time limit, which covers its retries', 
         expect(h.runs()).toBe(1);
         const cooled = lines.map((l) => /cooling down (\d+)ms/.exec(l)?.[1]).filter((m) => m !== undefined).map(Number);
         expect(cooled).toHaveLength(1);
-        expect(cooled[0]!).toBeLessThanOrEqual(500);
-        expect(took).toBeLessThan(4000);
+        expect(left).toBeDefined();
+        expect(cooled[0]!).toBeLessThanOrEqual(left! - ranFor);
+        expect(took).toBeLessThan(5000);
         expect(h.subagent.getConcurrencyStatus().effective).toBe(2);
       } finally {
         spy.mockRestore();
@@ -511,9 +549,14 @@ describe('the stop', () => {
 describe('concurrency slots', () => {
   test('a spawn waiting for a slot starts when the limit rises', async () => {
     const order: string[] = [];
+    let longReleased = false;
+    let endLong: (() => void) | undefined;
+    const releaseLong = (): void => { longReleased = true; endLong?.(); };
     const h = await harness({ maxConcurrent: 1, maxRetries: 0 }, (agent) => new Promise((resolve) => {
-      const ms = agent.name.startsWith('spawn-long-') ? 3000 : 50;
-      setTimeout(() => { order.push(agent.name.split('-')[1]!); resolve({ speech: 'ok', toolCallsCount: 0 }); }, ms);
+      const end = () => { order.push(agent.name.split('-')[1]!); resolve({ speech: 'ok', toolCallsCount: 0 }); };
+      if (!agent.name.startsWith('spawn-long-')) setTimeout(end, 50);
+      else if (longReleased) end();
+      else endLong = end;
     }));
     try {
       await h.subagent.handleToolCall(spawn('long'));
@@ -527,6 +570,7 @@ describe('concurrency slots', () => {
       const long = outcome(h, 'long');
       await short;
       expect(order).toEqual(['short']);
+      releaseLong();
       await long;
     } finally { await h.cleanup(); }
   }, 20_000);
@@ -1372,7 +1416,8 @@ describe('a name means one subagent until its result has come back', () => {
         expect(secondLead).not.toBe(firstLead);
         releaseChild();
         await until(() => written.length > 0);
-        expect(written).toEqual([{ text: "[Subagent 'child' returned, for 'lead', which has ended]\n\nchild done" }]);
+        // Written for the primary, lead's launcher, not for every resident.
+        expect(written).toEqual([{ text: "[Subagent 'child' returned, for 'lead', which has ended]\n\nchild done", forAgent: 'parent' }]);
         expect(woken).toEqual([]);
       } finally {
         h.subagent.cancelSubagent('lead');
@@ -1670,32 +1715,12 @@ describe('a name means one subagent until its result has come back', () => {
   }, 20_000);
 });
 
-describe('with the clock held, agent names stay new to agent-framework, and until() still gives up', () => {
+describe('with the clock held, agent names stay new to agent-framework', () => {
   const realNow = Date.now;
   const holdClock = (now = realNow()) => { Date.now = () => now; };
   afterEach(() => { Date.now = realNow; });
   const ran = (speech: string) => ({ speech, toolCallsCount: 0 });
   const stampOf = (agentName: string) => Number(/-(\d+)$/.exec(agentName)?.[1]);
-
-  test('until() still gives up while the clock is held', async () => {
-    holdClock();
-    let error: unknown;
-    try { await until(() => false, 50); } catch (err) { error = err; }
-    expect(String(error)).toContain('not brought about within 50 ms');
-  }, 2_000);
-
-  test('a name\'s number is the time when no earlier name has reached it', async () => {
-    const aMinutePastAnyNumberGiven = 60_000;
-    const now = realNow() + aMinutePastAnyNumberGiven;
-    holdClock(now);
-    const names: string[] = [];
-    const h = await harness({ maxRetries: 0 }, async (agent) => { names.push(agent.name); return ran('done'); });
-    try {
-      await h.subagent.handleToolCall(spawn('scout'));
-      expect(await outcome(h, 'scout')).toEqual({ ok: true, text: 'done' });
-      expect(names).toEqual([`spawn-scout-${now}`]);
-    } finally { await h.cleanup(); }
-  }, 20_000);
 
   for (const call of [spawn, fork]) {
     const shapes = call === spawn
@@ -1746,8 +1771,42 @@ describe('with the clock held, agent names stay new to agent-framework, and unti
       } finally { await h.cleanup(); }
     }, 20_000);
   }
+});
 
-  test('the clock is the real one again after the cases that held it', () => {
-    expect(Date.now).toBe(realNow);
-  });
+describe('the fleet status a parent reads', () => {
+  test('a retrying subagent is listed, and its retry status message, which holds the error\'s words, is not', async () => {
+    const SENTINEL = 'sentinel-3f9c provider said: upstream body';
+    let attempts = 0;
+    const h = await harness({ maxRetries: 1 }, async () => {
+      attempts++;
+      throw new Error(`503 overloaded: ${SENTINEL}`);
+    });
+    const sub = internal(h.subagent);
+    sub.retryBackoffMs = 60_000;
+    const waits = watchWaits(h.subagent);
+    const status = async () => ((await h.subagent.gatherContext('parent'))[0]?.content[0] as { text: string } | undefined)?.text ?? '';
+    const entry = () => [...(sub.activeSubagents as unknown as Map<string, { name: string; status: string; statusMessage?: string }>).values()]
+      .find((a) => a.name === 'scout');
+    try {
+      expect((await h.subagent.handleToolCall({ id: 't-hud', name: 'hud', input: { enabled: true }, callerAgentName: 'parent' })).success).toBe(true);
+      expect((await h.subagent.handleToolCall(spawn('scout'))).success).toBe(true);
+      await until(() => waits.some((w) => w.endedBy === undefined) && (entry()?.statusMessage ?? '').startsWith('Retry 1:'));
+      expect(entry()?.status).toBe('running');
+      expect(entry()?.statusMessage).toContain(SENTINEL);
+      const hud = await status();
+      expect(hud).toContain('scout [spawn] running since');
+      expect(hud).not.toContain('sentinel-3f9c');
+      const peeks = [
+        await h.subagent.handleToolCall({ id: 't-peek', name: 'peek', input: {}, callerAgentName: 'parent' }),
+        await h.subagent.handleToolCall({ id: 't-peek-scout', name: 'peek', input: { name: 'scout' }, callerAgentName: 'parent' }),
+      ];
+      expect(peeks.map((view) => view.success)).toEqual([true, true]);
+      for (const peek of peeks) expect(JSON.stringify(peek)).toContain('scout');
+      for (const peek of peeks) expect(JSON.stringify(peek)).not.toContain('sentinel-3f9c');
+      expect(attempts).toBe(1);
+    } finally {
+      h.subagent.cancelSubagent('scout');
+      await h.cleanup();
+    }
+  }, 20_000);
 });

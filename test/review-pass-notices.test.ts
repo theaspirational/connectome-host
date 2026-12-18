@@ -412,7 +412,8 @@ async function fixture() {
     getTools: () => [{
       name: 'send_message',
       description: 'offline mock',
-      inputSchema: { type: 'object', properties: { type: { type: 'string' }, to: { type: 'string' }, topic: { type: 'string' }, content: { type: 'string' } } },
+      inputSchema: { type: 'object', properties: { type: { type: 'string' }, to: { type: 'string' }, topic: { type: 'string' }, content: { type: 'string' },
+        attachments: { type: 'array', items: { type: 'object', properties: { data: { type: 'string' }, name: { type: 'string' }, mime_type: { type: 'string' } } } } } },
     }],
     async handleToolCall(call): Promise<ToolResult> {
       posts.push({ call });
@@ -483,6 +484,13 @@ async function fixture() {
 
 const content = (p: { call: ToolCall }) => (p.call.input as { content: string }).content;
 const topic = (p: { call: ToolCall }) => (p.call.input as { topic: string }).topic;
+/** The home posts its attested observation: `<time> <phase>: <kind>; subject=<subject>` on the second line. */
+const observation = (p: { call: ToolCall }) => content(p).split('\n')[1]!.replace(/^\S+ /, '');
+/** A Native Memory Review record's fixed text: its own paragraphs between the observation line and the `event=` line. */
+const notice = (p: { call: ToolCall }) => {
+  const lines = content(p).split('\n');
+  return lines.slice(2, lines.findIndex((l) => l.startsWith('event='))).join('\n').trim();
+};
 
 describe('Native Memory Review pass failures: service home and WebUI ops (offline fixture)', () => {
   test('a real runner failure → fixed-text Home warning + WebUI row; repeats coalesce; a credited pass clears; the uncertain-write stop is an error', async () => {
@@ -500,13 +508,15 @@ describe('Native Memory Review pass failures: service home and WebUI ops (offlin
     const first = f.posts.slice(startup);
     expect(first.map(topic)).toEqual(['agent incidents', 'agent status']);
     const expected = reviewPassText({ outcome: 'failed', category: 'reply-unusable', code: 'invalid-decision' });
-    expect(content(first[0]!)).toBe(`**Pilot — warning: Native Memory Review pass failed**\n\n**Details:** ${expected}`);
+    expect(notice(first[0]!)).toBe(`**Warning: Native Memory Review pass failed**\n\n**Details:** ${expected}`);
     expect(expected).toBe('Native Memory Review pass failed (invalid-decision): the private model round failed or its reply could not ' +
       'be used. No memory write was sent. Nothing was credited; the reviewed frontier is unchanged and raw history is kept. This ' +
       'backlog is not retried automatically in this host process; once newer history becomes reviewable, a later native ' +
       'pass is eligible for reassessment, subject to the remaining Review gates (budget, DNA, ordinary-work priority, ' +
       'quiescence). Check the host logs and the provider route.');
-    expect(content(first[1]!)).toBe('**Pilot — warning: Native Memory Review pass failed**\n\n**Tracked warnings:** 1');
+    // The status lists the warning as tracked.
+    expect(observation(first[1]!)).toBe('status: status-change');
+    expect(content(first[1]!)).toMatch(/^Tracked incidents: \S+ review-pass-failed subject=PilotAgent$/m);
     for (const p of f.posts) {
       expect(p.call.name).toBe('send_message');
       expect(p.call.input).toMatchObject({ type: 'stream', to: 'private-ops' });
@@ -537,7 +547,8 @@ describe('Native Memory Review pass failures: service home and WebUI ops (offlin
     await f.settle();
     expect(f.posts.slice(startup + 2).map(topic)).toEqual(['agent incidents', 'agent status']);
     expect(content(f.posts[startup + 2]!)).toContain('(lookup-unavailable): a private memory lookup failed or reached its limit.');
-    expect(content(f.posts[startup + 3]!)).toContain('**Tracked warnings:** 2');
+    expect(content(f.posts[startup + 3]!)).toMatch(
+      /^Tracked incidents: \S+ review-pass-failed subject=PilotAgent; \S+ review-pass-failed subject=PilotAgent$/m);
     // An unrelated ordinary alert stays tracked through the clear.
     f.coordinator.notice('mcpl-down', 'connector unavailable');
     await f.settle();
@@ -547,8 +558,8 @@ describe('Native Memory Review pass failures: service home and WebUI ops (offlin
     await f.settle();
     const cleared = f.posts.slice(beforeClear);
     expect(cleared.map(topic)).toEqual(['agent incidents', 'agent incidents', 'agent status']);
-    expect(content(cleared[0]!)).toBe('**Pilot — warning cleared:** Native Memory Review pass failed. A later Native Memory Review pass was credited.');
-    expect(content(cleared[2]!)).toBe('**Pilot — 1 active warning**');
+    expect(notice(cleared[0]!)).toBe('**Warning cleared:** Native Memory Review pass failed. A later Native Memory Review pass was credited.');
+    expect(content(cleared[2]!)).toMatch(/^Tracked incidents: \S+ mcpl-down subject=PilotAgent$/m);
     expect(f.journal().active.map((a) => a.kind)).toEqual(['mcpl-down']);
     await f.operator.until('trace', (fr) => (fr.event as { kind?: string }).kind === REVIEW_PASS_FAILED_CLEAR_KIND);
     // A second credited pass is routine: nothing more.
@@ -560,7 +571,8 @@ describe('Native Memory Review pass failures: service home and WebUI ops (offlin
     const rawBefore = f.posts.length;
     f.coordinator.notice(REVIEW_PASS_FAILED_KIND, `raw ${CANARY}`, { code: SECRET });
     await f.settle();
-    expect(content(f.posts[rawBefore]!)).toBe('**Pilot — Unrecognized warning**\n\n**Details:** Check the host logs.');
+    expect(observation(f.posts[rawBefore]!)).toBe('incident: unknown-alert-kind; subject=PilotAgent');
+    expect(notice(f.posts[rawBefore]!)).toBe('');
 
     // (e) The uncertain-write stop: a Home error with fixed text, no note or operation id.
     const stopBefore = f.posts.length;
@@ -571,9 +583,10 @@ describe('Native Memory Review pass failures: service home and WebUI ops (offlin
     await f.settle();
     const stopPosts = f.posts.slice(stopBefore);
     expect(stopPosts.map(topic)).toEqual(['agent incidents', 'agent status']);
-    expect(content(stopPosts[0]!)).toBe('**Pilot — error: Native Memory Review stopped on an unsettled memory write**\n\n**Details:** ' +
+    expect(notice(stopPosts[0]!)).toBe('**Error: Native Memory Review stopped on an unsettled memory write**\n\n**Details:** ' +
       reviewPassText({ outcome: 'write-uncertain', reviewedThroughSequence: 3 }));
-    expect(content(stopPosts[1]!)).toStartWith('**Pilot — error: Native Memory Review stopped on an unsettled memory write**');
+    expect(observation(stopPosts[1]!)).toBe('status: status-change');
+    expect(content(stopPosts[1]!)).toMatch(/^Tracked incidents: .*\S+ review-write-uncertain subject=PilotAgent$/m);
     expect(JSON.stringify(stopPosts.map((p) => p.call))).not.toContain('12345678-1234');
     expect(JSON.stringify(stopPosts.map((p) => p.call))).not.toContain(CANARY.toLowerCase());
     // The WebUI strip gets the same fixed stop text and allowlisted fields: no note or operation id.
@@ -594,7 +607,7 @@ describe('Native Memory Review pass failures: service home and WebUI ops (offlin
     f.coordinator.clearUnreconciledWrite(`Review write stop reconciled explicitly for notes/${CANARY.toLowerCase()} ${SECRET}`);
     await f.settle();
     const clearPosts = f.posts.slice(clearBefore);
-    expect(content(clearPosts[0]!)).toBe('**Pilot — error cleared:** Native Memory Review stopped on an unsettled memory write. ' +
+    expect(notice(clearPosts[0]!)).toBe('**Error cleared:** Native Memory Review stopped on an unsettled memory write. ' +
       reviewPassText({ outcome: 'write-uncertain-clear' }));
     expect(f.journal().active.map((a) => a.kind)).not.toContain('review-write-uncertain');
     expect(f.journal().active.map((a) => a.kind)).toContain('mcpl-down');

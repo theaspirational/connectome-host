@@ -224,7 +224,7 @@ describe('bundle-memory combined offline pilot profile (capture)', () => {
     expect(isolated.servers.map(s => `${s.id}:${s.toolPrefix}`)).toEqual(['memory:memory', 'zulip:zulip', 'shell:shell']);
     const model = recipe.agent.model!;
     const strategy = buildFrameworkStrategy(recipe, model, 'UTC', registry, 'PilotAgent') as BundleMemoryStrategy;
-    const bundleMod = registry.modules[0]!.factory({ timeZone: 'UTC', storePath: storeDir, model, config: registry.modules[0]!.config }) as BundleMemoryModule;
+    const bundleMod = registry.modules[0]!.factory({ timeZone: 'UTC', storePath: storeDir, model, config: registry.modules[0]!.config, agentName: 'PilotAgent', strategyFactory: () => buildFrameworkStrategy(recipe, model, 'UTC', registry, 'PilotAgent') }) as BundleMemoryModule;
     const spy = new CaptureAdapter(new MockAdapter({
       responseQueue: ['Synthetic reply: the decision is that the synthetic team meets Thursdays.',
         'Synthetic reply: work-note.txt is written in the work directory.'],
