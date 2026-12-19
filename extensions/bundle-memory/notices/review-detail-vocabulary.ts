@@ -82,6 +82,8 @@ const DETAILS = [
   'continuation-page', 'note-unlinked', 'frontmatter-date', 'create-base-not-absent',
   // idle folds (v1IdleReview.fold)
   'fold-unavailable', 'fold-unread', 'fold-folded', 'fold-unlinked',
+  // the Host's own timeline page, admitted before the plan's first write (v1TimelineFiles)
+  'timeline-id-invalid', 'timeline-type-undeclared', 'timeline-target-exists',
   // lookup-limit / lookup-failed
   'max-rounds', 'max-read-calls', 'query-failed', 'show-failed',
   // pre-loop and fence checks

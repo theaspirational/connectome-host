@@ -295,11 +295,12 @@ export interface NativeReviewConfig {
   v1TimelineTool?: boolean;
   /**
    * v1Timeline only. `true`: every Review that ends well, a no_change included, also writes one new page
-   * of the timeline into the bundle, `notes/timeline/YYYY-MM/<start>--<end>-<kind>` (timeline-file.ts).
+   * of the timeline into the bundle, `notes/timeline/YYYY-MM/<start>-to-<end>-<kind>-<source key>` (timeline-file.ts).
    * The Host builds the page: its path, `type: timeline`, period_start, period_end, tags and
    * `folded: false`; the Review's summary gives the title and description and its handoff record the
    * body. The page is one more write of the pass's own plan, under the same journal, so a pass whose page
-   * is not written is not credited. The bundle must declare the type `timeline`.
+   * is not written is not credited. The bundle must declare the type `timeline`: the Host does not start
+   * without it (TimelineTypeUndeclaredError), and every plan checks it again before its first write.
    */
   v1TimelineFiles?: boolean;
   /**

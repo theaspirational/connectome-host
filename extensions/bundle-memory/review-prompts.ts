@@ -373,7 +373,7 @@ const specs: Record<string, ReviewPromptSpec> = {
     text: 'This idle pass also folds the timeline: a plan may carry "folded":["notes/timeline/..."], at most {maxFolded} timeline records ' +
       'whose content this plan has carried into topic pages. For each one: read it in full with "shows" in this pass; carry what still ' +
       'matters into the topic page it belongs to (one current page per topic, the current answer first, no trail of corrections); give ' +
-      'that page a source line that links to the record, such as Source: [Idle Review](/notes/timeline/2026-12/20261216t141502z--20261216t183000z-idle.md); ' +
+      'that page a source line that links to the record, such as Source: [Idle Review](/notes/timeline/2026-12/20261216t141502z-to-20261216t183000z-idle-3f9c0a1b2c4d.md); ' +
       'then list the record in "folded". Never update, move or delete a timeline record yourself: once the plan\'s other writes are confirmed ' +
       'the host marks each listed record "folded: true". A record that was not read in full, is already folded, or that no page this plan ' +
       'creates or updates links to is refused; a record with nothing that still matters is folded with a source line on the page it concerns. ' +
@@ -393,6 +393,23 @@ const specs: Record<string, ReviewPromptSpec> = {
   idleFoldTasksOversized: {
     text: 'notes/ pages over {maxNoteBytes} bytes, largest first ({count} listed); split each into topic pages:',
     vars: ['maxNoteBytes', 'count'],
+  },
+  idleFoldTasksScan: {
+    text: 'Timeline records checked for this list: {checked} of {total}; the others were not checked and are not known to be folded.',
+    vars: ['checked', 'total'],
+  },
+  idleFoldTasksSizeScan: {
+    text: 'notes/ page sizes checked for this list: {checked} of {total}; the others were not checked.',
+    vars: ['checked', 'total'],
+  },
+  idleFoldTasksIncomplete: {
+    text: 'The bundle listing was incomplete: pages it left out were not checked for this list.',
+  },
+  idleWork: {
+    text: 'Add "idle_work": true to your final decision ("no_change" or "plan") when its timeline record leaves something for ' +
+      'Idle Review to weigh or finish later: a standing rule or correction that may belong in core memory, or memory work ' +
+      'this pass did not finish. Leave it out otherwise. The host reads this key, not the words of the record.',
+    required: ['"idle_work"'],
   },
   planScopeNoteSize: {
     text: 'A notes/ or core/ page is at most {maxNoteBytes} bytes (UTF-8, frontmatter included); the Host refuses a plan with a longer ' +

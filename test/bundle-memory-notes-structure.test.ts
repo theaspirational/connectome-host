@@ -6,7 +6,7 @@ import { afterEach, describe, expect, test } from 'bun:test';
 import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
-import { MAX_TREE_ENTRIES, noteTree, scopedRead } from '../extensions/bundle-memory/notes-scope.js';
+import { MAX_TREE_ENTRIES, noteTree, ordinaryTool, scopedRead } from '../extensions/bundle-memory/notes-scope.js';
 import {
   digest, listMemory, moveBases, moveMemory, OkfyMoveRefusedError, okfyMoveInput, okfyTakesMove, reviewMoveRequestSha256,
   type CallTool,
@@ -166,9 +166,10 @@ describe('ordinary okfy_query: timeline records and large bundles', () => {
     expect(rest.next_offset).toBeUndefined();
     expect(query(root, { text: 'needle', type: 'timeline' }).results).toHaveLength(10);
     expect(() => query(root, { text: 'needle', offset: -1 })).toThrow('outside pilot bounds');
-    expect(overview(root, { listing: true })).toMatchObject({ total: 2800, next_offset: 50 });
-    expect(overview(root, { depth: 1 })).toMatchObject({ pages: 2800, entries: [{ path: 'notes/n', kind: 'folder', pages: 2500 },
-      { path: 'notes/timeline', kind: 'folder', pages: 300 }] });
+    expect(overview(root, { listing: true })).toMatchObject({ total: 2500, next_offset: 50 });
+    expect(overview(root, { depth: 1 })).toMatchObject({ pages: 2500, entries: [{ path: 'notes/n', kind: 'folder', pages: 2500 }] });
+    expect(overview(root, { prefix: 'notes/timeline' })).toMatchObject({ pages: 300 });
+    expect(overview(root, { prefix: 'notes/timeline/2026-12', max_items: 1 })).toMatchObject({ pages: 300, next_offset: 1 });
   }, 30_000);
 });
 
@@ -527,7 +528,9 @@ describe('idle fold: the Host task list', () => {
     const lines = text.split('\n');
     expect(lines[0]).toContain('Host task list for this idle pass');
     expect(lines[1]).toBe('Timeline records not yet folded, oldest first (10 listed):');
-    expect(lines.slice(2)).toEqual([1, 5, 6, 7, 8, 9, 10, 11, 12, 13].map((d) => `- ${tl(d)}: Day ${d} stretch`));
+    expect(lines.slice(2, 12)).toEqual([1, 5, 6, 7, 8, 9, 10, 11, 12, 13].map((d) => `- ${tl(d)}: Day ${d} stretch`));
+    // The scan stopped at the tenth open page: it says how much of the listing it read.
+    expect(lines.slice(12)).toEqual(['Timeline records checked for this list: 13 of 14; the others were not checked and are not known to be folded.']);
     expect(reads[0]).toBe(tl(1));
     expect(reads).not.toContain(tl(14));
     expect(text).not.toContain('notes/a');
@@ -550,9 +553,68 @@ describe('idle fold: the Host task list', () => {
     const lines = text.split('\n');
     expect(lines[1]).toBe('notes/ pages over 4000 bytes, largest first (10 listed); split each into topic pages:');
     expect(lines.slice(2, 5)).toEqual(['- notes/bigger: 12000 bytes', '- notes/big: 9000 bytes', '- notes/x00: 5000 bytes']);
-    expect(lines).toHaveLength(12);
+    // notes/unsized has no size in the listing and none was read: it is not listed, and the list says so.
+    expect(lines.slice(12)).toEqual(['notes/ page sizes checked for this list: 15 of 16; the others were not checked.']);
+    expect(lines).toHaveLength(13);
+    expect(text).not.toContain('notes/unsized');
     expect(text).not.toContain('core/huge');
     expect(text).not.toContain('notes/small');
     expect(text).not.toContain('Timeline entries');
   });
+});
+
+test('ordinary discovery exposes only scoped read arguments and keeps unrelated server tools unchanged', () => {
+  const keys = (name: string) => {
+    const tool = ordinaryTool({ name, inputSchema: { properties: { shard: {} } } });
+    return Object.keys((tool as { inputSchema: { properties: object } }).inputSchema.properties).sort();
+  };
+  expect(keys('okfy_query')).toEqual(['expand', 'max_tokens', 'n', 'offset', 'passages', 'text', 'type']);
+  expect(keys('okfy_overview')).toEqual(['depth', 'listing', 'max_items', 'offset', 'prefix']);
+  expect(keys('okfy_show')).toEqual(['concept_id', 'max_chars', 'max_tokens', 'outline', 'section']);
+  const other = { name: 'other' };
+  expect(ordinaryTool(other)).toBe(other);
+});
+
+test('default listing skips the timeline branch even when its records would fill the first page', () => {
+  const root = bundle({ 'notes/timeline.md': 'topic', 'notes/z.md': 'last',
+    'notes/timeline-extra/record.md': 'similar name', ...Object.fromEntries(
+      Array.from({ length: 60 }, (_, i) => [`notes/timeline/2026-12/r${i}.md`, 'event'])) });
+  expect(overview(root, {}).concepts).toEqual([{ id: 'notes/timeline' }, { id: 'notes/timeline-extra/record' }, { id: 'notes/z' }]);
+  expect(overview(root, { prefix: 'notes/timeline-extra' }).pages).toBe(1);
+  expect(overview(root, { prefix: 'notes/timeline' }).pages).toBe(60);
+});
+
+test('ordinary stdio changes only tools/list and preserves IDs and single-note reads', async () => {
+  const root = bundle({ 'notes/a.md': 'test note' });
+  const server = join(root, 'server');
+  writeFileSync(server, `#!${process.execPath}
+import { createInterface } from 'node:readline';
+for await (const line of createInterface({ input: process.stdin })) {
+  const { id, params } = JSON.parse(line);
+  const tools = [{ name: 'okfy_query', description: 'raw' }, { name: 'other' }];
+  console.log(JSON.stringify({ jsonrpc: '2.0', id, result: { tools, params } }));
+}`, { mode: 0o700 });
+  const child = Bun.spawn([process.execPath, 'extensions/bundle-memory/read-only-stdio.ts', server, root],
+    { stdin: 'pipe', stdout: 'pipe' });
+  const params = { name: 'okfy_show', arguments: { concept_id: 'notes/a' } };
+  try {
+    for (const request of [{ id: 'list', method: 'tools/list' }, { id: 2, method: 'tools/call', params }]) {
+      child.stdin.write(JSON.stringify({ jsonrpc: '2.0', ...request }) + '\n');
+    }
+    await child.stdin.flush();
+    let data = '';
+    for await (const chunk of child.stdout) {
+      data += new TextDecoder().decode(chunk);
+      if (data.split('\n').length >= 3) break;
+    }
+    const replies = data.trim().split('\n').map(line => JSON.parse(line));
+    expect(replies[0].id).toBe('list');
+    expect(replies[0].result.tools[0].inputSchema.properties.offset.type).toBe('integer');
+    expect(replies[0].result.tools[1]).toEqual({ name: 'other' });
+    expect(replies[1]).toMatchObject({ id: 2, result: { params } });
+    expect(replies[1].result.tools[0].description).toBe('raw');
+  } finally {
+    child.stdin.end();
+    await child.exited;
+  }
 });

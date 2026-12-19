@@ -356,6 +356,11 @@ async function harness(opts: HarnessOptions = {}) {
     writeFileSync(join(bundlePath, 'dna/10-fixture.md'), 'Synthetic native Review DNA.\n');
     writeFileSync(join(bundlePath, 'core/standing.md'),
       '---\ntype: Memory\ntitle: Standing context\ndescription: Synthetic core.\n---\nSynthetic core: a fictional test team.\n');
+    // v1TimelineFiles starts only on a bundle that declares the type of its pages (TimelineTypeUndeclaredError).
+    if (opts.nativeReview?.v1TimelineFiles === true) {
+      mkdirSync(join(bundlePath, 'meta'), { recursive: true });
+      writeFileSync(join(bundlePath, 'meta/extraction-plan.md'), '---\ntype: ExtractionPlan\ntypes: [Memory, timeline]\n---\nSynthetic plan.\n');
+    }
   }
   const config = resolveBundleMemoryConfig({
     bundlePath,
@@ -4982,7 +4987,7 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
         await reviewNow(h, clock, noChange(ONE));
         expect(outcomes).toEqual(['credited']);
         const [page] = [...contents.keys()];
-        expect(page).toMatch(/^notes\/timeline\/\d{4}-\d{2}\/\d{8}t\d{6}z--\d{8}t\d{6}z-idle$/);
+        expect(page).toMatch(/^notes\/timeline\/\d{4}-\d{2}\/\d{8}t\d{6}z-to-\d{8}t\d{6}z-idle-[0-9a-f]{12}$/);
         const periodLine = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z to \d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$/;
         const move = state(h).v1WindowMove as { throughSequence: number; handoff: string; entry: true };
         expect(move).toMatchObject({ throughSequence: reply.sequence, entry: true });
@@ -9570,8 +9575,11 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
       const one = h.cm.getAllMessages();
       await pass(h, clock, json({ action: 'no_change', summary: 'Settled the CRM setup. Nothing durable.', candidates: [], handoff: NOTE }));
       expect(outcomes).toEqual(['credited']);
-      const page = `notes/timeline/${iso(one[0]!.timestamp).slice(0, 7)}/${stamp(one[0]!.timestamp)}--${stamp(one.at(-1)!.timestamp)}-idle`;
-      expect(h.review.calls.filter((c) => c.op === 'write')).toEqual([{ op: 'write', arg: page }]);
+      const pages = h.review.calls.filter((c) => c.op === 'write').map((c) => c.arg);
+      expect(pages).toHaveLength(1);
+      const page = pages[0]!;
+      expect(page.startsWith(`notes/timeline/${iso(one[0]!.timestamp).slice(0, 7)}/${stamp(one[0]!.timestamp)}-to-${stamp(one.at(-1)!.timestamp)}-idle-`)).toBe(true);
+      expect(page).toMatch(/-idle-[0-9a-f]{12}$/);
       const text = contents.get(page)!;
       expect(text.startsWith('---\ntype: timeline\ntitle: "Idle Review: Settled the CRM setup"\n')).toBe(true);
       expect(text).toContain('description: "Settled the CRM setup. Nothing durable."\n');
@@ -9591,7 +9599,7 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
       const writes = h.review.calls.filter((c) => c.op === 'write').map((c) => c.arg);
       expect(writes).toHaveLength(3);
       expect(writes[1]).toBe('notes/meetings');
-      expect(writes[2]).toMatch(/^notes\/timeline\/\d{4}-\d{2}\/\d{8}t\d{6}z--\d{8}t\d{6}z-idle$/);
+      expect(writes[2]).toMatch(/^notes\/timeline\/\d{4}-\d{2}\/\d{8}t\d{6}z-to-\d{8}t\d{6}z-idle-[0-9a-f]{12}$/);
       expect(contents.get(writes[2]!)).toContain('title: "Idle Review: record correction"');
       expect((h.strategy.getV1Timeline()[1] as V1TimelineCredited).writes.map((w) => w.path)).toEqual(['notes/meetings', writes[2]]);
     });
@@ -9653,7 +9661,7 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
         const writes = h.review.calls.filter((c) => c.op === 'write').map((c) => c.arg);
         expect(writes).toHaveLength(3);
         expect(writes.slice(0, 2)).toEqual([TOPIC, TL]);
-        expect(writes[2]).toMatch(/^notes\/timeline\/\d{4}-\d{2}\/\d{8}t\d{6}z--\d{8}t\d{6}z-idle$/);
+        expect(writes[2]).toMatch(/^notes\/timeline\/\d{4}-\d{2}\/\d{8}t\d{6}z-to-\d{8}t\d{6}z-idle-[0-9a-f]{12}$/);
         const folded = TL_TEXT.replace('folded: false', 'folded: true');
         expect(contents.get(TL)).toBe(folded);
         expect(h.review.noteBody(TL)).toBe(folded);
@@ -9782,7 +9790,7 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
         expect(whole.outcomes).toEqual(['credited']);
         const writes = whole.h.review.calls.filter((c) => c.op === 'write').map((c) => c.arg);
         expect(writes.slice(0, 3)).toEqual([TOPIC, CORE, TL]);
-        expect(writes[3]).toMatch(/^notes\/timeline\/\d{4}-\d{2}\/\d{8}t\d{6}z--\d{8}t\d{6}z-idle$/);
+        expect(writes[3]).toMatch(/^notes\/timeline\/\d{4}-\d{2}\/\d{8}t\d{6}z-to-\d{8}t\d{6}z-idle-[0-9a-f]{12}$/);
         expect(tlOnDisk(whole.h)).toBe(TL_TEXT.replace('folded: false', 'folded: true'));
 
         // The core write's acknowledgement lost: the pass stops there, the fold was never sent, the record stays unfolded.
@@ -9880,6 +9888,59 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
         expect(failing).toContain(FOLD_LINE);
       }, 90_000);
 
+      test('the task list gets past 200 folded pages: the scan cursor is kept in the store, and the first pass after a restart lists page 201', async () => {
+        const page = (n: number) => `notes/timeline/2026-10/p${String(n).padStart(4, '0')}-idle`;
+        const { h, clock, reopen } = await timelineHarness(FOLD);
+        for (let n = 1; n <= 201; n++) {
+          mkdirSync(join(h.dir, 'bundle', dirname(page(n))), { recursive: true });
+          writeFileSync(join(h.dir, 'bundle', page(n) + '.md'), `---\ntype: timeline\nfolded: ${n === 201 ? 'false' : 'true'}\n---\n\nBody ${n}.\n`);
+        }
+        const list = async () => ({ concepts: Array.from({ length: 201 }, (_, i) => ({ id: page(i + 1), type: 'note', title: `Day ${i + 1}` })) });
+        h.review.memory.list = list;
+        const outcomes = outcomesOf(h);
+        await realWake(h, 'ONE: ' + prose(31_000));
+        await pass(h, clock, json({ action: 'no_change', summary: 'nothing durable', candidates: [] }));
+        expect(outcomes).toEqual(['credited']);
+        expect(opening(h)).toContain(FOLD_LINE);
+        // 200 heads read, every one folded: nothing to list.
+        expect(opening(h)).not.toContain(TASKS_LINE);
+        expect(h.strategy.getIdleScanCursor()).toEqual({ version: 1, timeline: page(200) });
+
+        const cold = await reopen(h);
+        expect(cold.strategy.getIdleScanCursor()).toEqual({ version: 1, timeline: page(200) });
+        cold.review.memory.list = list;
+        const coldOutcomes = outcomesOf(cold);
+        await realWake(cold, 'TWO: ' + prose(31_000));
+        await pass(cold, clock, json({ action: 'no_change', summary: 'nothing durable', candidates: [] }));
+        expect(coldOutcomes).toEqual(['credited']);
+        const text = opening(cold);
+        expect(text).toContain(TASKS_LINE);
+        expect(text).toContain('Timeline records not yet folded, oldest first (1 listed):');
+        expect(text).toContain(`- ${page(201)}: Day 201`);
+        expect(text).not.toContain('Body 201');
+        expect(text).toContain('Timeline records checked for this list: 200 of 201');
+        await cold.fw.stop();
+      }, 120_000);
+
+      test('"idle_work": true keeps a no_change pass\'s own record open for a later idle pass; the line is offered only with fold on', async () => {
+        const { h, clock, outcomes } = await foldScene();
+        const writes: Array<[string, string]> = [];
+        const write = h.review.memory.write.bind(h.review.memory);
+        h.review.memory.write = (id, content, ...rest) => { writes.push([id, content]); return write(id, content, ...rest); };
+        const own = () => writes.filter(([id]) => id.startsWith('notes/timeline/') && id !== TL).map(([, content]) => content);
+        await pass(h, clock, json({ action: 'no_change', summary: 'Nichts Dauerhaftes.', candidates: [], idle_work: true,
+          handoff: 'Entschieden: nichts.\nOffen: die Notizen zum Treffen sind noch zusammenzuführen.' }));
+        expect(outcomes).toEqual(['credited']);
+        expect(opening(h)).toContain('Add \\"idle_work\\": true to your final decision');
+        expect(own()).toHaveLength(1);
+        expect(timelineFoldState(own()[0]!)).toBe('unfolded');
+        // Without the key the same pass's record is written folded, as before.
+        await realWake(h, 'TWO: ' + prose(31_000));
+        await pass(h, clock, json({ action: 'no_change', summary: 'Nichts.', candidates: [], handoff: 'Entschieden: nichts.' }));
+        expect(outcomes).toEqual(['credited', 'credited']);
+        expect(timelineFoldState(own()[1]!)).toBe('folded');
+      }, 90_000);
+
       test('off: fold false or absent sends byte-identical requests, and a plan that lists "folded" folds nothing', async () => {
         const requestOf = async (idle: Record<string, unknown>) => {
           const { h, clock } = await timelineHarness({ v1Timeline: true, v1TimelineFiles: true, v1IdleReview: idle });
@@ -9902,6 +9963,7 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
         expect(off).toEqual(absent);
         expect(absent.join('')).not.toContain(FOLD_LINE);
         expect(absent.join('')).not.toContain(TASKS_LINE);
+        expect(absent.join('')).not.toContain('idle_work');
       }, 90_000);
     });
 
@@ -10958,12 +11020,40 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
         );
         await idleTick(h, clock);
         expect([label, lateStatus(h).last]).toMatchObject([label, { gap: gap.ordinal, outcome: 'recorded' }]);
-        const pages = writes.filter(([id]) => id.endsWith('-gap'));
+        const pages = writes.filter(([id]) => /-gap-[0-9a-f]{12}$/.test(id));
         expect([label, pages.length]).toEqual([label, 1]);
         expect([label, timelineFoldState(pages[0]![1])]).toEqual([label, state]);
         await h.fw.stop();
       }
     }, 240_000);
+
+    test('v1IdleReview.fold: a Gap Review\'s "idle_work": true, a record in another language and a Markdown "For core:" part keep its record open; it is offered the key', async () => {
+      const FILES = { ...LATE, v1TimelineFiles: true, v1IdleReview: { fold: true } };
+      const HANDOFF = 'Decided: Ada named Tuesdays for the weekly meeting.\nOpen: nothing.\nLast: the meeting day.';
+      for (const [label, more, state] of [
+        ['plain', { handoff: HANDOFF + '\nFor core: none.' }, 'folded'],
+        ['idle_work', { handoff: HANDOFF + '\nFor core: none.', idle_work: true }, 'unfolded'],
+        ['ukrainian', { handoff: 'Вирішено: Ада обрала вівторок.\nВідкрито: нічого.\nДля ядра: Ада сказала «зустрічі по вівторках».' }, 'unfolded'],
+        ['ukrainian idle_work', { handoff: 'Вирішено: Ада обрала вівторок.\nДля ядра: «по вівторках».', idle_work: true }, 'unfolded'],
+        ['markdown for core', { handoff: HANDOFF + '\n**For core:** Ada said "the weekly meeting is on Tuesdays from now on".' }, 'unfolded'],
+      ] as const) {
+        const { h, clock, gap } = await gapScene(FILES);
+        const writes: Array<[string, string]> = [];
+        const write = h.review.memory.write.bind(h.review.memory);
+        h.review.memory.write = (id, content, ...rest) => { writes.push([id, content]); return write(id, content, ...rest); };
+        h.scripted.lateReplies.push(
+          json({ action: 'lookup', candidates: [], queries: [{ text: 'weekly meeting' }], shows: [MEET] }),
+          json({ action: 'no_change', summary: 'Nothing new for the notes.', candidates: [], ...more }),
+        );
+        await idleTick(h, clock);
+        expect([label, lateStatus(h).last]).toMatchObject([label, { gap: gap.ordinal, outcome: 'recorded' }]);
+        const pages = writes.filter(([id]) => /^notes\/timeline\/.*-gap-[0-9a-f]{12}$/.test(id));
+        expect([label, pages.length]).toEqual([label, 1]);
+        expect([label, timelineFoldState(pages[0]![1])]).toEqual([label, state]);
+        expect([label, wireOf(lateRequests(h)[0]!)]).toEqual([label, expect.stringContaining('\\"idle_work\\": true')]);
+        await h.fw.stop();
+      }
+    }, 300_000);
 
     test('late Review, configuration and the decision\'s own field: v1GapReview is a boolean and needs v1Timeline; "incomplete" is read only from a late pass\'s final decision', () => {
       const resolve = (nativeReview: Record<string, unknown>) => resolveBundleMemoryConfig({

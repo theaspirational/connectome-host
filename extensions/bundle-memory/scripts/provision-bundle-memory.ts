@@ -12,8 +12,8 @@ import {
 } from './bundle-memory-git-identity.js';
 
 const SCRIPT_DIR = dirname(fileURLToPath(import.meta.url));
-const REPO_ROOT = resolve(SCRIPT_DIR, '..', '..');
-const SAMPLE_DIR = join(REPO_ROOT, 'recipes', 'pilots', 'bundle-memory');
+const REPO_ROOT = resolve(SCRIPT_DIR, '..', '..', '..');
+const SAMPLE_DIR = resolve(SCRIPT_DIR, '..', 'pilots');
 const SAMPLE_PROFILE_PATH = join(SAMPLE_DIR, 'okfy-memory-profile.sample.json');
 const SAMPLE_RECIPE_PATH = join(SAMPLE_DIR, 'pilot-recipe.sample.json');
 const PYTHON_HELPER_PATH = join(SCRIPT_DIR, 'provision-bundle-okfy.py');

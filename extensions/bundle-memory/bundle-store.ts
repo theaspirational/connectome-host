@@ -1,8 +1,13 @@
 import {
+  closeSync,
+  constants as fsConstants,
   existsSync,
+  fstatSync,
   lstatSync,
+  openSync,
   readdirSync,
   readFileSync,
+  readSync,
   realpathSync,
 } from 'node:fs';
 import { createHash } from 'node:crypto';
@@ -156,6 +161,24 @@ function coreFileText(relativePath: string, bytes: Buffer, normalizedDna: string
   return normalizedDna && content.includes(normalizedDna) ? null : content;
 }
 
+/**
+ * The frontmatter block at the start of a file head (conceptFrontmatter): up to and including the closing `---`
+ * line within the first `maxChars` characters, followed by a line end, or null.
+ */
+function frontmatterOfHead(bytes: Buffer, maxChars: number): string | null {
+  const head = bytes.subarray(0, maxChars + 8);
+  const text = head.toString('utf8');
+  if (!text.startsWith('---\n')) return null;
+  const close = text.indexOf('\n---', 3);
+  if (close < 0 || close > maxChars) return null;
+  const end = text.slice(close + 4, close + 5);
+  if (end !== '' && end !== '\n') return null;
+  const front = text.slice(0, close + 4);
+  // Bytes that are not UTF-8 decode as U+FFFD; the block itself must be whole UTF-8.
+  if (front.includes('\uFFFD')) return null;
+  return `${front}\n`;
+}
+
 export class BundleStore {
   readonly rootPath: string;
   /** The bundle's writable directories: always core/ and notes/. */
@@ -226,27 +249,42 @@ export class BundleStore {
    * nativeReview.v1IdleReview.fold: the head of a notes/ concept's file as it is on disk, up to and including its
    * frontmatter's closing `---` line, for the idle pass's task list (which timeline pages are folded). Null when the
    * file is absent, not UTF-8, or has no frontmatter block within the first `maxChars` characters. The body is
-   * never returned. Throws on a symlink, an escape or anything but a regular file.
+   * never returned, and at most `maxChars + 8` bytes of the file are read (conceptHead). Throws on a symlink, an
+   * escape or anything but a regular file.
    */
   conceptFrontmatter(conceptId: string, maxChars = 16_384): string | null {
-    if (!/^notes(?:\/[a-z0-9][a-z0-9_-]*)+$/.test(conceptId)) throw new Error('Expected a canonical notes/ concept ID');
-    const bytes = this.regularFileBytes(`${conceptId}.md`);
-    if (bytes === null) return null;
-    const head = bytes.subarray(0, maxChars + 8);
-    const text = head.toString('utf8');
-    if (!text.startsWith('---\n')) return null;
-    const close = text.indexOf('\n---', 3);
-    if (close < 0 || close > maxChars) return null;
-    const end = text.slice(close + 4, close + 5);
-    if (end !== '' && end !== '\n') return null;
-    const front = text.slice(0, close + 4);
-    // Bytes that are not UTF-8 decode as U+FFFD; the block itself must be whole UTF-8.
-    if (front.includes('\uFFFD')) return null;
-    return `${front}\n`;
+    return this.conceptHead(conceptId, maxChars)?.frontmatter ?? null;
   }
 
-  /** Bytes of a regular file inside the bundle, or null when it does not exist. Throws on a symlink, an escape or a non-file. */
-  private regularFileBytes(relativePath: string): Buffer | null {
+  /**
+   * nativeReview.v1IdleReview.fold: a notes/ concept's file as the idle task list needs it: its frontmatter as
+   * conceptFrontmatter gives it, and its size in bytes on disk (from the open file's own metadata, never by reading
+   * it). At most `maxChars + 8` bytes are read, however large the file is. Null when the file is absent. Throws on a
+   * symlink, an escape or anything but a regular file.
+   */
+  conceptHead(conceptId: string, maxChars = 16_384): { frontmatter: string | null; bytes: number } | null {
+    if (!/^notes(?:\/[a-z0-9][a-z0-9_-]*)+$/.test(conceptId)) throw new Error('Expected a canonical notes/ concept ID');
+    const file = this.regularFileHead(`${conceptId}.md`, maxChars + 8);
+    if (file === null) return null;
+    return { frontmatter: frontmatterOfHead(file.head, maxChars), bytes: file.size };
+  }
+
+  /**
+   * nativeReview.maxNoteBytes: the size in bytes of a notes/ concept's file on disk, from its metadata alone (no byte
+   * of it is read), for the idle task list's oversized pages where the listing reports no size. Null when the file
+   * is absent. Throws on a symlink, an escape or anything but a regular file.
+   */
+  conceptFileBytes(conceptId: string): number | null {
+    if (!/^notes(?:\/[a-z0-9][a-z0-9_-]*)+$/.test(conceptId)) throw new Error('Expected a canonical notes/ concept ID');
+    const real = this.regularFilePath(`${conceptId}.md`);
+    if (real === null) return null;
+    const stat = lstatSync(real);
+    if (!stat.isFile()) throw new Error(`Bundle path is not a regular file: ${conceptId}.md`);
+    return stat.size;
+  }
+
+  /** The real path of a regular file inside the bundle, or null when it does not exist. Throws on a symlink, an escape or a non-file. */
+  private regularFilePath(relativePath: string): string | null {
     if (!existsSync(this.rootPath)) return null;
     const rootReal = realpathSync(this.rootPath);
     const check = checkNoSymlinkEscape(rootReal, resolve(rootReal, relativePath));
@@ -255,7 +293,38 @@ export class BundleStore {
       throw new Error(`Unsafe path in bundle: ${check.reason}`);
     }
     if (!lstatSync(check.realPath).isFile()) throw new Error(`Bundle path is not a regular file: ${relativePath}`);
-    return readFileSync(check.realPath);
+    return check.realPath;
+  }
+
+  /** Bytes of a regular file inside the bundle, or null when it does not exist. Throws on a symlink, an escape or a non-file. */
+  private regularFileBytes(relativePath: string): Buffer | null {
+    const real = this.regularFilePath(relativePath);
+    return real === null ? null : readFileSync(real);
+  }
+
+  /**
+   * The first `maxBytes` bytes of a regular file inside the bundle and its size (fstat of the same open file), or null
+   * when it does not exist. Opened without following a symlink, so a file swapped for one after the path check is
+   * refused rather than read. Throws on a symlink, an escape or a non-file.
+   */
+  private regularFileHead(relativePath: string, maxBytes: number): { head: Buffer; size: number } | null {
+    const real = this.regularFilePath(relativePath);
+    if (real === null) return null;
+    const fd = openSync(real, fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0));
+    try {
+      const stat = fstatSync(fd);
+      if (!stat.isFile()) throw new Error(`Bundle path is not a regular file: ${relativePath}`);
+      const head = Buffer.alloc(Math.max(0, Math.min(maxBytes, stat.size)));
+      let filled = 0;
+      while (filled < head.length) {
+        const n = readSync(fd, head, filled, head.length - filled, filled);
+        if (n <= 0) break;
+        filled += n;
+      }
+      return { head: head.subarray(0, filled), size: stat.size };
+    } finally {
+      closeSync(fd);
+    }
   }
 
   /** sha256 of a bundle file's working-tree bytes, or `absent`. */

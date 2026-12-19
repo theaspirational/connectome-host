@@ -1,16 +1,28 @@
 /**
  * Ordinary-turn transport for this pilot, intentionally not a general MCP
- * proxy. Preserve pinned OKFy's initialize/list replies and their order; no
+ * proxy. Preserve pinned OKFy's discovery order, describing the scoped reads. No
  * write RPC can reach its tools. AF's real routing and discovery stay in use.
  */
 import { spawn } from 'node:child_process';
 import { createInterface } from 'node:readline';
-import { scopedRead } from './notes-scope.js';
+import { ordinaryTool, scopedRead } from './notes-scope.js';
 
 const [, , command, root] = process.argv;
 if (!command || !root) throw new Error('Missing bundle-memory stdio launcher or root');
 const child = spawn(command, ['serve', root], { stdio: ['pipe', 'pipe', 'inherit'] });
-child.stdout.pipe(process.stdout, { end: false });
+// MCP stdio uses one JSON-RPC message per line. Match list replies by ID
+// so tool results and notifications pass through unchanged.
+const lists = new Set<string | number>();
+createInterface({ input: child.stdout, crlfDelay: Infinity }).on('line', line => {
+  let reply;
+  try { reply = JSON.parse(line); } catch { process.stdout.write(line + '\n'); return; }
+  if (lists.delete(reply?.id) && Array.isArray(reply?.result?.tools)) {
+    reply.result.tools = reply.result.tools.map((tool: unknown) =>
+      tool && typeof tool === 'object' ? ordinaryTool(tool as Record<string, unknown>) : tool);
+    line = JSON.stringify(reply);
+  }
+  process.stdout.write(line + '\n');
+});
 const lines = createInterface({ input: process.stdin, crlfDelay: Infinity });
 let closing = false;
 function stop() {
@@ -46,6 +58,9 @@ for await (const line of lines) {
     case 'notifications/initialized':
     case 'ping':
     case 'tools/list':
+      if (request.method === 'tools/list' && (typeof request.id === 'string' || typeof request.id === 'number')) {
+        lists.add(request.id);
+      }
       child.stdin.write(JSON.stringify(request) + '\n');
       break;
     case 'tools/call': {

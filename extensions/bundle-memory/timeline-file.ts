@@ -5,16 +5,43 @@
  * `folded` come from what the Host knows (the stretch's stored rows, what started the pass and what it decided),
  * so a Review cannot get its period or its name wrong. The Review gives only words: its summary becomes the
  * title and the description, its handoff record the body. `folded: true` from the start (v1IdleReview.fold) marks
- * the record of a pass that changed nothing and left Idle nothing to weigh (timelineRecordNeedsFold).
+ * the record of a pass that changed nothing, did not say `"idle_work": true` and left Idle nothing to weigh
+ * (timelineRecordNeedsFold).
  *
- *   notes/timeline/2026-12/20261216t141502z--20261216t183000z-idle
+ *   notes/timeline/2026-12/20261216t141502z-to-20261216t183000z-idle-3f9c0a1b2c4d
  *
- * Only lower-case letters, digits, `-` and `_` (the notes/ ID rule of notes-scope.ts). The month folder keeps
- * each folder small; the name gives order and keeps two pages apart.
+ * The month folder keeps each folder small; the stamps give order. The last part is the source key
+ * (timelineSourceKey): the same stretch of the same session and branch gives the same ID on every retry and after a
+ * restart, and two stretches never share one, even when their stamps are equal to the second.
  */
+import { createHash } from 'node:crypto';
 import type { ReviewWriteTrigger } from './write-origin.js';
 
-export type TimelineFileKind = 'idle' | 'full' | 'gap' | 'manual' | 'review';
+export const TIMELINE_FILE_KINDS = ['idle', 'full', 'gap', 'manual', 'review'] as const;
+export type TimelineFileKind = typeof TIMELINE_FILE_KINDS[number];
+
+/** The concept type of every page the Host writes; the bundle must declare it (timelineTypeFault). */
+export const TIMELINE_CONCEPT_TYPE = 'timeline';
+
+// The pinned OKFy (d657c0ee0f31667087612d71da72812fa27eaf73) refuses a write target unless every `/` segment is
+// lower-kebab: core/src/okfy/proposals.py _validate_write_id over transcript_lint.py
+// `_SEGMENT = r"[a-z0-9]+(?:-[a-z0-9]+)*"`. No `_`, no `--`, no leading or trailing `-`.
+const OKFY_ID_SEGMENT_RE = /^[a-z0-9]+(?:-[a-z0-9]+)*$/;
+
+/** Whether pinned OKFy accepts `id` as the target of a create (its segment grammar). */
+export function isOkfyWriteId(id: string): boolean {
+  const segments = id.split('/');
+  return segments.length > 1 && segments.every((segment) => OKFY_ID_SEGMENT_RE.test(segment));
+}
+
+/**
+ * v1TimelineFiles: why the bundle cannot take the Host's pages, or null when it can. `declared` is the bundle's
+ * `types` (BundleStore.declaredConceptTypes); null (none, or a declaration the Host cannot read exactly) is refused
+ * too: the page is admitted only by a declaration that names it.
+ */
+export function timelineTypeFault(declared: readonly string[] | null): 'timeline-type-undeclared' | null {
+  return declared?.includes(TIMELINE_CONCEPT_TYPE) ? null : 'timeline-type-undeclared';
+}
 
 /** What started the pass, as the page's kind: the three idle starts are one kind. */
 export function timelineFileKind(trigger: ReviewWriteTrigger): TimelineFileKind {
@@ -72,11 +99,59 @@ function headline(summary: string): string {
   return (sentence ? sentence[1]! : line).replace(/[.!?]$/u, '');
 }
 
+/** One stored row at an end of the stretch: its sequence, its store ID and when it was stored. */
+export interface TimelineSourceRow {
+  sequence: number;
+  id: string;
+  at: Date;
+}
+
+/** The stretch a page records, as the Host's store has it. */
+export interface TimelineSource {
+  /**
+   * The Review state the stretch belongs to: one value per session store, kept across restarts (the strategy gives
+   * its first generation's activation time).
+   */
+  session: string;
+  branch: string;
+  first: TimelineSourceRow;
+  last: TimelineSourceRow;
+}
+
+/** 12 hex digits of sha256 over the source: the same stretch of the same session and branch, the same key. */
+export function timelineSourceKey(source: TimelineSource): string {
+  const row = (r: TimelineSourceRow) => [r.sequence, r.id, r.at.getTime()];
+  const canonical = JSON.stringify(['timeline-source', 1, source.session, source.branch, row(source.first), row(source.last)]);
+  return createHash('sha256').update(canonical).digest('hex').slice(0, 12);
+}
+
+/** The period a source covers (an end before the start is put at the start), or null when a time is not usable. */
+function timelinePeriod(source: TimelineSource): { start: Date; end: Date } | null {
+  const start = source.first.at;
+  const end = source.last.at.getTime() < start.getTime() ? start : source.last.at;
+  return Number.isFinite(start.getTime()) && Number.isFinite(end.getTime()) ? { start, end } : null;
+}
+
+function timelineId(kind: TimelineFileKind, start: Date, end: Date, key: string): string {
+  const month = `${start.toISOString().slice(0, 4)}-${start.toISOString().slice(5, 7)}`;
+  return `notes/timeline/${month}/${timelineStamp(start)}-to-${timelineStamp(end)}-${kind}-${key}`;
+}
+
+/**
+ * Every ID a page for this source can have, one per kind: a retry the Host started another way still finds the page
+ * an earlier attempt wrote. Empty when a time is not usable.
+ */
+export function timelineSourceIds(source: TimelineSource): string[] {
+  const period = timelinePeriod(source);
+  if (!period) return [];
+  const key = timelineSourceKey(source);
+  return TIMELINE_FILE_KINDS.map((kind) => timelineId(kind, period.start, period.end, key));
+}
+
 export interface TimelineFileInput {
   kind: TimelineFileKind;
-  /** When the stretch's first and last stored rows were stored. */
-  periodStart: Date;
-  periodEnd: Date;
+  /** The stretch: its period is when its first and last stored rows were stored. */
+  source: TimelineSource;
   /** The final decision's summary (may be empty). */
   summary: string;
   /** The final decision's handoff record; absent when it carried none. */
@@ -87,36 +162,85 @@ export interface TimelineFileInput {
 
 /** A part of a record that names nothing: "none", "nothing", "n/a", a dash. */
 const NOTHING_PART_RE = /^(?:none|nothing|no|n\/a|-+|—)[.!]?$/i;
-const RECORD_PART_RE = /^[ \t]*(?:Decided|Open|Last|For core):/i;
+// A part label at the start of a line, plain or in Markdown: a heading, quote or list mark before it, emphasis round
+// it, the colon inside or outside the emphasis ("For core:", "- For core:", "**For core:**", "**For core**:",
+// "## For core:"); a heading may leave the colon out ("## For core"). Group 1: the rest of the line.
+const MD_LEAD = String.raw`[ \t]*(?:(?:#{1,6}|>)[ \t]*|(?:[-*•+]|\d+[.)])[ \t]+)*`;
+const MD_EMPH = String.raw`(?:\*\*|__|\*|_)?`;
+const partLabelRe = (label: string): RegExp =>
+  new RegExp(`^(?:${MD_LEAD}${MD_EMPH}(?:${label})${MD_EMPH}[ \\t]*:${MD_EMPH}|[ \\t]*#{1,6}[ \\t]*${MD_EMPH}(?:${label})${MD_EMPH}[ \\t]*$)(.*)$`, 'i');
+const FOR_CORE_LABEL_RE = partLabelRe('For core');
+const RECORD_PART_RE = partLabelRe('Decided|Open|Last|For core');
+
+/** Each "For core:" part of a record: its lines (label line first, up to the next part label) and whether it names something. */
+function forCoreParts(handoff: string): Array<{ from: number; to: number; names: boolean }> {
+  const lines = handoff.replace(/\r\n?/g, '\n').split('\n');
+  const parts: Array<{ from: number; to: number; names: boolean }> = [];
+  for (let i = 0; i < lines.length; i++) {
+    const head = FOR_CORE_LABEL_RE.exec(lines[i]!);
+    if (!head) continue;
+    const part = [head[1] ?? ''];
+    let j = i + 1;
+    for (; j < lines.length && !RECORD_PART_RE.test(lines[j]!); j++) part.push(lines[j]!);
+    const text = part
+      .map((line) => line.replace(/^[ \t]*(?:[-*•+]|\d+[.)])[ \t]+/u, '').replace(/^[\s*_]+|[\s*_]+$/gu, '').trim())
+      .filter(Boolean).join(' ');
+    parts.push({ from: i, to: j, names: text !== '' && !NOTHING_PART_RE.test(text) });
+    i = j - 1;
+  }
+  return parts;
+}
 
 /**
  * Whether a handoff record has a "For core:" part that names something (gap.handoff asks a Gap Review to put each
  * standing rule or correction there for Idle to weigh against core): the text after the label, on its line and on
- * the lines up to the next part label (Decided:, Open:, Last:), list marks taken off, that is not empty and not a
- * word for nothing such as "none".
+ * the lines up to the next part label (Decided:, Open:, Last:), list marks and emphasis taken off, that is not empty
+ * and not a word for nothing such as "none". The label may carry Markdown ("**For core:**", "- For core:", "## For
+ * core").
  */
 export function handoffHasForCore(handoff: string): boolean {
+  return forCoreParts(handoff).some((part) => part.names);
+}
+
+/**
+ * Whether a record speaks of "for core" anywhere but in a "For core:" part that names nothing: a label the Host does
+ * not read as one (in the middle of a line, or in another shape) may still hold a rule for core.
+ */
+function handoffMentionsForCore(handoff: string): boolean {
   const lines = handoff.replace(/\r\n?/g, '\n').split('\n');
-  for (let i = 0; i < lines.length; i++) {
-    const head = /^[ \t]*For core:(.*)$/i.exec(lines[i]!);
-    if (!head) continue;
-    const part = [head[1]!];
-    for (let j = i + 1; j < lines.length && !RECORD_PART_RE.test(lines[j]!); j++) part.push(lines[j]!);
-    const text = part.map((line) => line.replace(/^[ \t]*(?:[-*•]|\d+[.)])[ \t]+/u, '').trim()).filter(Boolean).join(' ');
-    if (text !== '' && !NOTHING_PART_RE.test(text)) return true;
-  }
-  return false;
+  const empty = forCoreParts(handoff).filter((part) => !part.names);
+  const rest = lines.filter((_, i) => !empty.some((part) => i >= part.from && i < part.to));
+  return /for[\s*_]+core/i.test(rest.join('\n'));
+}
+
+/**
+ * Whether a handoff record is written in the Host's record parts at all: some line opens with a part label (Decided:,
+ * Open:, Last:, For core:, plain or in Markdown). Only such a record can be read as having no "For core:" part; any
+ * other (written in another language, or in another shape) cannot, and is left open (timelineRecordNeedsFold).
+ */
+export function handoffHasRecordParts(handoff: string): boolean {
+  return handoff.replace(/\r\n?/g, '\n').split('\n').some((line) => RECORD_PART_RE.test(line));
 }
 
 /**
  * v1IdleReview.fold: whether the record of a pass is left for an idle pass to fold (`folded: false`). A pass that
- * wrote something always leaves it. A pass that changed nothing (no_change, or a plan whose writes all fell away)
- * leaves it only when Idle must still weigh what it says: a Gap Review's record that is `incomplete` or carries a
- * "For core:" part (handoffHasForCore). Every other record of such a pass is written already folded.
+ * wrote something always leaves it. So does one whose final decision said `"idle_work": true` (`idleWork`): the
+ * machine signal of a record that leaves work for Idle, whatever its kind and whatever language its words are in.
+ * Without either, a pass that changed nothing (no_change, or a plan whose writes all fell away) leaves it only when
+ * Idle must still weigh what it says: a Gap Review's record that is `incomplete`, carries a "For core:" part
+ * (handoffHasForCore, Markdown labels included), speaks of "for core" anywhere else (a label the Host does not read
+ * as one, mid-line), or cannot be read as the Host's record parts at all (handoffHasRecordParts: another language,
+ * another shape, or no record), since the Host cannot tell that such a record holds nothing for core. Only a record
+ * in the Host's parts whose every mention of core is a "For core:" part naming nothing is written already folded;
+ * so is every other pass's record that changed nothing.
  */
-export function timelineRecordNeedsFold(input: { kind: TimelineFileKind; changed: boolean; incomplete?: boolean; handoff?: string }): boolean {
-  if (input.changed) return true;
-  return input.kind === 'gap' && (input.incomplete === true || handoffHasForCore(input.handoff ?? ''));
+export function timelineRecordNeedsFold(input: {
+  kind: TimelineFileKind; changed: boolean; incomplete?: boolean; handoff?: string; idleWork?: boolean;
+}): boolean {
+  if (input.changed || input.idleWork === true) return true;
+  if (input.kind !== 'gap') return false;
+  const handoff = input.handoff ?? '';
+  return input.incomplete === true || handoffHasRecordParts(handoff) === false || handoffMentionsForCore(handoff);
 }
 
 export interface TimelineFile {
@@ -131,13 +255,12 @@ export interface TimelineFile {
  * goes on as without v1TimelineFiles). An end before the start is put at the start.
  */
 export function buildTimelineFile(input: TimelineFileInput): TimelineFile | null {
-  const start = input.periodStart;
-  const end = input.periodEnd.getTime() < start.getTime() ? start : input.periodEnd;
-  if (!Number.isFinite(start.getTime()) || !Number.isFinite(end.getTime())) return null;
+  const period = timelinePeriod(input.source);
+  if (!period) return null;
+  const { start, end } = period;
   const startStamp = timelineStamp(start);
   const endStamp = timelineStamp(end);
-  const month = `${start.toISOString().slice(0, 4)}-${start.toISOString().slice(5, 7)}`;
-  const path = `notes/timeline/${month}/${startStamp}--${endStamp}-${input.kind}`;
+  const path = timelineId(input.kind, start, end, timelineSourceKey(input.source));
 
   const kindTitle = KIND_TITLE[input.kind];
   const head = headline(input.summary);
@@ -216,4 +339,19 @@ export function foldTimelineText(text: string): string | null {
   if (at >= 0) lines[at] = 'folded: true';
   else lines.push('folded: true');
   return `---\n${lines.join('\n')}${text.slice(front.end)}`;
+}
+
+const TYPE_LINE_RE = /^type:[ \t]*(\S.*?)?[ \t]*$/;
+
+/**
+ * Whether a page's frontmatter (its file head, as BundleStore.conceptFrontmatter gives it) says `type: timeline` in
+ * exactly one top-level `type` line, plain or quoted as OKFy's serializer may write it.
+ */
+export function isTimelinePageHead(text: string): boolean {
+  const front = frontmatterLines(text);
+  if (!front) return false;
+  const values = front.lines.map((line) => TYPE_LINE_RE.exec(line)).filter((m): m is RegExpExecArray => m !== null);
+  if (values.length !== 1) return false;
+  const value = values[0]![1] ?? '';
+  return value === TIMELINE_CONCEPT_TYPE || value === `'${TIMELINE_CONCEPT_TYPE}'` || value === `"${TIMELINE_CONCEPT_TYPE}"`;
 }

@@ -191,8 +191,9 @@ the grant before you have seen which.
   `max_items` and `offset`. The search leaves the Host's timeline records
   (`notes/timeline/`) out; `type:"timeline"` searches them alone, and no other
   `type` is taken. It reads at most 2000 pages and 8 MiB per call and then names
-  a `next_offset`, which `offset` continues from. The discovery text still describes the upstream
-  tools; unsupported invocations fail rather than broadening scope.
+  a `next_offset`, which `offset` continues from. The ordinary tool schemas describe these scoped reads.
+  Topic lists and trees skip timeline records. Pass `prefix:"notes/timeline"`
+  or a month below it to browse the timeline. Use `depth` from 1 to 8.
 - The same model gets a separate, tool-free review request. It reads a contiguous prefix of stored text, including ordinary assistant replies
   and private conversations, and complete tool calls with textual results, plus the last confirmed review note. No channel
   allowlist or assistant audience metadata is required. One write per pass, using

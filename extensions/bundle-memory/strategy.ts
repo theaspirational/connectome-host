@@ -1,3 +1,4 @@
+import { localReplyStatus } from './local-reply.js';
 import {
   CompressionWithdrawn,
   OverBudgetError,
@@ -17,6 +18,7 @@ import { orderCoreFiles, snapshot, type CoreFileBytes } from './bundle-store.js'
 import type { JsStore } from '@animalabs/chronicle';
 import type { V1TimelineReadSource } from './timeline-read.js';
 import { DEFAULT_REVIEW_PROMPTS } from './review-prompts.js';
+import { timelineTypeFault } from './timeline-file.js';
 import { LateSourceReader, buildLateTranscript, lateEntrySummary, lateSourceAllowance, lateTranscriptShortened } from './late-transcript.js';
 import type {
   BundleGenerationRecord,
@@ -86,6 +88,7 @@ import {
   computeReviewPrefixDigest,
   findReviewableFrontier,
   runMemoryReview,
+  type IdleScanCursor,
   type MemoryReviewFailure,
   type MemoryReviewOutcome,
   type NativeReviewPassOptions,
@@ -429,6 +432,19 @@ export class DnaUnavailableError extends Error {
   }
 }
 
+/**
+ * nativeReview.v1TimelineFiles at start: the bundle does not declare the type of the Host's timeline pages
+ * (timelineTypeFault), so every page would be refused (pinned OKFy E_UNKNOWN_TYPE), after the writes of its plan.
+ */
+export class TimelineTypeUndeclaredError extends Error {
+  readonly code = 'timeline-type-undeclared';
+  constructor() {
+    super('bundle-memory nativeReview.v1TimelineFiles requires the bundle to declare the concept type "timeline" ' +
+      '(types in meta/extraction-plan.md); the Host does not start');
+    this.name = 'TimelineTypeUndeclaredError';
+  }
+}
+
 /** Fixed reason an ordinary select is refused while a v1 window Review runs. */
 export const V1_REVIEW_PAUSE_REASON = 'private Memory Review in progress';
 
@@ -723,6 +739,15 @@ export class BundleMemoryStrategy implements ContextStrategy {
   /** The timeline cannot be written in this process (its state could not be registered): nothing is owed to it. */
   private v1TimelineOff = false;
   /**
+   * v1IdleReview.fold: the snapshot state that keeps where the idle task list's scans stopped (IdleScanCursor), beside
+   * the strategy's own state so that state's shape is unchanged. Registered only with fold on.
+   */
+  private idleScanId = 'bundle-memory:idle-scan';
+  /** The idle scan state is registered in the store; false: the cursor is kept in this process only. */
+  private idleScanStored = false;
+  /** The cursor this process last saved (also when the store refused it); null: read the stored one. */
+  private idleScanMemory: IdleScanCursor | null = null;
+  /**
    * Owed entries numbered below this were found in the timeline, each equal to the item at its number, or
    * appended there, by this process's last walk over the owed list. Null before the first walk.
    */
@@ -945,6 +970,15 @@ export class BundleMemoryStrategy implements ContextStrategy {
     this.storageFault = true;
     const dna = this.coordinator.refreshAndVerifyDna();
     if (!dna.ok) throw new DnaUnavailableError(dna.code, dna.reason);
+    if (this.config.nativeReview.v1TimelineFiles) {
+      let declared: string[] | null;
+      try {
+        declared = this.coordinator.store.declaredConceptTypes();
+      } catch {
+        declared = null;
+      }
+      if (timelineTypeFault(declared) !== null) throw new TimelineTypeUndeclaredError();
+    }
     let alreadyRegistered = false;
     try {
       ctx.store.registerState({ id: this.stateId, strategy: 'snapshot' });
@@ -967,6 +1001,20 @@ export class BundleMemoryStrategy implements ContextStrategy {
           this.v1TimelineOff = true;
           console.warn('[bundle-memory] v1 timeline is off for this process: its state could not be registered');
         }
+      }
+    }
+    this.idleScanId = `${ctx.namespace}/bundle-memory:idle-scan`;
+    this.idleScanStored = false;
+    this.idleScanMemory = null;
+    if (this.config.nativeReview.v1IdleReview?.fold === true) {
+      // Like the timeline: the cursor is a convenience beside the work, never a reason not to start. A store that
+      // refuses the state keeps the cursor in this process; after a restart the scan starts at the first page again.
+      try {
+        ctx.store.registerState({ id: this.idleScanId, strategy: 'snapshot' });
+        this.idleScanStored = true;
+      } catch (err) {
+        if (err instanceof Error && err.message === `State already exists: ${this.idleScanId}`) this.idleScanStored = true;
+        else console.warn('[bundle-memory] idle scan cursor is kept in this process only: its state could not be registered');
       }
     }
     this.loadState(dna, alreadyRegistered);
@@ -1664,6 +1712,8 @@ export class BundleMemoryStrategy implements ContextStrategy {
    *   stored after the opening select and by the time the receipt came,
    *   holding tool results and nothing else, each answering a tool call in
    *   the resident's output of that same span;
+   * - the fixed AF no-channel status immediately after a confirmed local
+   *   terminal reply (localReplyStatus). It stays in the reviewed window;
    * - a row no request carries anything of (only blank text).
    * Any other row is waiting input: stored after the turn or while it ran
    * by anything but the turn itself, left out of that request and visible
@@ -1687,8 +1737,10 @@ export class BundleMemoryStrategy implements ContextStrategy {
         if (!output(m) || !inTurn(m)) continue;
         for (const block of m.content) if (block.type === 'tool_use') turnCalls.add(block.id);
       }
+      const localStatus = localReplyStatus(rows, own, call);
       return rows.some((m) => {
         const read = call.read.get(m.id);
+        if (m === localStatus) return false;
         if (read !== undefined) return compileReadDigest(m) !== read;
         if (output(m)) return false;
         if (m.content.every((block) => block.type === 'text' && (typeof block.text !== 'string' || block.text.trim() === ''))) return false;
@@ -3771,6 +3823,15 @@ export class BundleMemoryStrategy implements ContextStrategy {
     return Array.isArray(stored) ? (stored as V1TimelineEntry[]).map((entry) => ({ ...entry })) : [];
   }
 
+  /**
+   * nativeReview.v1TimelineFiles: the session a timeline page's ID is keyed to (TimelineSource.session). The state's
+   * first generation was activated once, when this store's state was made, and is kept with it across restarts.
+   */
+  private v1TimelineSession(): string {
+    const first = this.state.generations[0] ?? this.state.activeGeneration;
+    return `${first.tag}@${first.activatedAt}`;
+  }
+
   /** The stored rows of a stretch (inclusive), for a timeline entry: how many, and when the first and last were stored. */
   private v1TimelineSpan(fromSequence: Sequence, throughSequence: Sequence): {
     first: Sequence | null; fromAt: string | null; throughAt: string | null; rows: number;
@@ -4835,7 +4896,8 @@ export class BundleMemoryStrategy implements ContextStrategy {
       estimateTokens,
       uncertainSequences: initialUncertain,
       writeOrigin: { trigger, ...(sourceFirst !== null ? { fromSequence: sourceFirst } : {}) },
-      ...(this.config.nativeReview.v1TimelineFiles && !this.v1TimelineOff ? { timelineFile: true as const } : {}),
+      ...(this.config.nativeReview.v1TimelineFiles && !this.v1TimelineOff ? { timelineFile: { session: this.v1TimelineSession(), branch: this.branch ?? '' } } : {}),
+      ...(this.config.nativeReview.v1IdleReview?.fold === true ? { idleScan: this.idleScanSink() } : {}),
       revalidateBeforeRead: (maxSeq, digest) => revalidateNewEffect(maxSeq, digest),
       ...(native ? {
         native,
@@ -5327,7 +5389,7 @@ export class BundleMemoryStrategy implements ContextStrategy {
         transcript: source.text, maxTokens: V1_LATE_MAX_TOKENS, signal: abort.signal,
       },
       writeOrigin: { trigger: 'gap', gap: gap.ordinal, fromSequence: gap.fromSequence, throughSequence: gap.throughSequence },
-      ...(this.config.nativeReview.v1TimelineFiles && !this.v1TimelineOff ? { timelineFile: true as const } : {}),
+      ...(this.config.nativeReview.v1TimelineFiles && !this.v1TimelineOff ? { timelineFile: { session: this.v1TimelineSession(), branch: this.branch ?? '' } } : {}),
     }).then((outcome): MemoryReviewOutcome | MemoryReviewFailure => {
       corrected = outcome.lateCorrection;
       if (!outcome.ok) {
@@ -6095,6 +6157,26 @@ export class BundleMemoryStrategy implements ContextStrategy {
     const ownerAdoptions = [...prior, ...records];
     if (!validOwnerAdoptions(ownerAdoptions, active.gen)) throw refuse('the adoption record would not be valid');
     return { state: { ...state, ownerAdoptions }, records, revalidate: prove };
+  }
+
+  /**
+   * v1IdleReview.fold: where an idle pass reads and keeps its task list's scan cursor (RunMemoryReviewOptions.idleScan).
+   * The cursor this process saved comes first; otherwise the stored one (after a restart). A save keeps the cursor in
+   * this process first, then in the store, and throws when the store refuses it.
+   */
+  private idleScanSink(): { load(): unknown; save(cursor: IdleScanCursor): void } {
+    return {
+      load: () => this.idleScanMemory ?? (this.idleScanStored && this.store ? this.store.getStateJson(this.idleScanId) : null),
+      save: (cursor) => {
+        this.idleScanMemory = { ...cursor };
+        if (this.idleScanStored && this.store) this.store.setStateJson(this.idleScanId, cursor);
+      },
+    };
+  }
+
+  /** v1IdleReview.fold: the idle scan cursor as an idle pass would read it now (for an operator's read and tests). */
+  getIdleScanCursor(): unknown {
+    return this.idleScanSink().load();
   }
 
   private persistState(): void {

@@ -797,6 +797,37 @@ describe('bundle-memory preflight --admission-only: the Host admission on the Co
     expect(run.created).toEqual([]);
   });
 
+  test('full mode: with nativeReview.v1TimelineFiles the bundle must declare the type timeline, as the start requires (bundle-policy)', async () => {
+    const policyFiles = (types: string | null) => {
+      mkdirSync(join(bundleDir, 'protocols'), { recursive: true });
+      mkdirSync(join(bundleDir, 'meta'), { recursive: true });
+      writeFileSync(join(bundleDir, 'protocols/memory.md'), '# Synthetic protocol\n');
+      writeFileSync(join(bundleDir, 'meta/purpose.md'),
+        '---\ntype: Meta\nwrite_policy: proposals\ndirect:\n  prefixes: [core/, notes/]\n---\nSynthetic purpose.\n');
+      rmSync(join(bundleDir, 'meta/extraction-plan.md'), { force: true });
+      if (types !== null) writeFileSync(join(bundleDir, 'meta/extraction-plan.md'), `---\ntype: Meta\n${types}\n---\nSynthetic plan.\n`);
+    };
+    const policy = async (types: string | null, timelineFiles: boolean) => {
+      policyFiles(types);
+      runtimeRecipe(servers => { servers.memory!.command = '/bin/false'; }, (recipe) => {
+        const config = recipe.extensions['bundle-memory']!.config as { nativeReview: Record<string, unknown> };
+        if (timelineFiles) config.nativeReview = { ...config.nativeReview, v1Timeline: true, v1TimelineFiles: true };
+      });
+      const run = await admission({ admissionOnly: false });
+      expect(run.hostIsolation?.ok).toBe(true);
+      return run.result.checks.find(check => check.name === 'bundle-policy')!.code;
+    };
+    expect(await policy('types: [Memory, timeline]', true)).toBe('ok');
+    expect(await policy('types:\n- Memory\n- timeline', true)).toBe('ok');
+    expect(await policy('types: [Memory]', true)).toBe('plan-types-without-timeline');
+    expect(await policy('types: [Memory, Timeline]', true)).toBe('plan-types-without-timeline');
+    expect(await policy(null, true)).toBe('plan-types-without-timeline');
+    expect(await policy('title: no types here', true)).toBe('plan-types-without-timeline');
+    // Controls: without v1TimelineFiles the same bundles pass as before.
+    expect(await policy('types: [Memory]', false)).toBe('ok');
+    expect(await policy(null, false)).toBe('ok');
+  });
+
   // ---- R3: output isolation by child process; codes, counts and booleans only ----
 
   test('(isolation) a build hook writing to fd 1/2, console and process.std* reaches neither stream, in all four invocations', () => {

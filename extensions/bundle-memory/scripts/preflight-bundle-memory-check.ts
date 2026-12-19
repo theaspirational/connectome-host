@@ -15,6 +15,8 @@ import {
 } from '../recipe-checks.js';
 import { hostModule } from './host.js';
 import { readDnaManifest } from '../dna-manifest.js';
+import { parseDeclaredConceptTypes } from '../bundle-store.js';
+import { timelineTypeFault } from '../timeline-file.js';
 import { isolateMemoryTools } from '../dispatch.js';
 import { refuseRemovedReviewModes, resolveBundleMemoryConfig, type ResolvedBundleMemoryConfig } from '../types.js';
 import { checkEffectiveOkfyGitIdentity, formatMissingGitIdentityHint } from './bundle-memory-git-identity.js';
@@ -492,7 +494,7 @@ function parseFrontmatterBlock(text: string): string | null {
   return match?.[1] ?? null;
 }
 
-function checkBundlePolicyFiles(bundleRoot: string): PreflightCheck {
+function checkBundlePolicyFiles(bundleRoot: string, timelineFiles: boolean): PreflightCheck {
   const fail = (code: FailureCode, detail: string): PreflightCheck =>
     ({ name: 'bundle-policy', ok: false, code, detail });
   const protocolPath = join(bundleRoot, 'protocols', 'memory.md');
@@ -526,6 +528,11 @@ function checkBundlePolicyFiles(bundleRoot: string): PreflightCheck {
         return fail('plan-types-without-memory', `${planPath} declares types without Memory (direct Review notes would fail with E_UNKNOWN_TYPE)`);
       }
     }
+  }
+  // The start's own refusal (strategy.ts TimelineTypeUndeclaredError), on the same reading of the declaration.
+  if (timelineFiles && timelineTypeFault(existsSync(planPath) ? parseDeclaredConceptTypes(readFileSync(planPath, 'utf8')) : null) !== null) {
+    return fail('plan-types-without-timeline',
+      `${planPath} does not declare the type timeline, which nativeReview.v1TimelineFiles writes (every page would fail with E_UNKNOWN_TYPE)`);
   }
   return {
     name: 'bundle-policy',
@@ -689,6 +696,7 @@ async function runPreflight(options: PreflightOptions): Promise<PreflightResult>
   let reviewServer: McplServerConfig | undefined;
   let bundleRoot: string;
   let expectedDnaSha: string;
+  let timelineFiles = false;
   let admission: AdmissionContext | undefined;
   try {
     const extEntry = recipe.extensions!['bundle-memory']!;
@@ -700,6 +708,7 @@ async function runPreflight(options: PreflightOptions): Promise<PreflightResult>
       throw new Refusal('bundle-memory-config-invalid', messageOf(err));
     }
     expectedDnaSha = resolvedConfig.dnaSha256;
+    timelineFiles = resolvedConfig.nativeReview.v1TimelineFiles === true;
     const layout = inspectLayout(dataDir);
     if (layout.problem) throw layout.problem;
 
@@ -805,7 +814,7 @@ async function runPreflight(options: PreflightOptions): Promise<PreflightResult>
     checks.push({ name: 'dna-manifest', ok: false, code: refusal.code, ...withFacts(refusal.facts), detail: refusal.message });
   }
 
-  checks.push(checkBundlePolicyFiles(bundleRoot));
+  checks.push(checkBundlePolicyFiles(bundleRoot, timelineFiles));
 
   const gitCheck = checkEffectiveOkfyGitIdentity(bundleRoot, reviewLauncher, timeZone, hostEnv);
   if (gitCheck.ok) {

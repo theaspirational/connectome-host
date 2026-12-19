@@ -1,0 +1,1 @@
+A plain terminal answer without a channel can now start an early or cache-TTL Review. The exact local routing status remains in the reviewed window. Channel failures, other sources, extra input and changed statuses still wait for an ordinary turn.

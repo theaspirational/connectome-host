@@ -10,6 +10,7 @@ import {
   reviewMoveRequestSha256,
   scopeReviewQueryToNotes,
   writableMemoryId,
+  type ReviewListedConcept,
   type ReviewListing,
   type ReviewQueryResult,
   type ReviewShowResult,
@@ -68,7 +69,10 @@ import { OKFY_WRITE_REFUSAL_DETAILS } from './notices/review-detail-vocabulary.j
 import {
   DEFAULT_REVIEW_PROMPTS, REVIEW_PROMPT_SPECS, REVIEW_WRITE_REFUSAL_CODES, ReviewPrompts,
 } from './review-prompts.js';
-import { buildTimelineFile, foldTimelineText, timelineFileKind, timelineFoldState, timelineRecordNeedsFold } from './timeline-file.js';
+import {
+  buildTimelineFile, foldTimelineText, isOkfyWriteId, isTimelinePageHead, timelineFileKind, timelineFoldState, timelineRecordNeedsFold,
+  timelineSourceIds, timelineTypeFault, type TimelineSourceRow,
+} from './timeline-file.js';
 import type { LateSourceReader, LateSourceRefusal } from './late-transcript.js';
 import {
   joinHostRuns,
@@ -146,9 +150,18 @@ export interface RunMemoryReviewOptions {
    * one new timeline page for its stretch (timeline-file.ts), as the last write of its own plan. Its kind is
    * `writeOrigin.trigger`'s, its period the stored times of the rows from `writeOrigin.fromSequence` (or
    * the first reviewed row) through the reviewed frontier. A page whose times cannot be read is not built,
-   * and the pass goes on as without it.
+   * and the pass goes on as without it. `session` and `branch` key the page's ID to the state and branch the
+   * stretch belongs to (TimelineSource). Before the plan's first write the page is admitted (admitTimelinePage): an ID
+   * OKFy takes, the type declared, and no other page where it goes; the page an earlier attempt wrote for the
+   * same source is kept as it is and not written again.
    */
-  timelineFile?: true;
+  timelineFile?: { session: string; branch: string };
+  /**
+   * v1IdleReview.fold: where the idle task list's scans stopped (IdleScanCursor), kept by the caller across passes
+   * and restarts. `load` gives what `save` last stored (or null); `save` must keep it before it returns and throw
+   * when it cannot. Absent: every idle pass scans from the first ID, as one pass does.
+   */
+  idleScan?: { load(): unknown; save(cursor: IdleScanCursor): void };
   /**
    * nativeReview.v1GapReview: a late pass over one old stretch. The request is the Host's own (the memory
    * pack and `late.transcript`: no resident request, no tool definitions), `messages` are the stretch's
@@ -293,9 +306,12 @@ export interface MemoryReviewOutcome {
   needWake?: true;
   /**
    * nativeReview.v1TimelineFiles: the timeline page this pass wrote and had confirmed, as the window after it
-   * shows it (TimelineFile.entry). Absent: no page was written.
+   * shows it (TimelineFile.entry). Absent: no page was written (one an earlier attempt wrote for the same source
+   * was kept: `timelinePageKept`).
    */
   timelineEntry?: string;
+  /** nativeReview.v1TimelineFiles: the page an earlier attempt wrote for this pass's source, kept and not written again. */
+  timelinePageKept?: string;
   /** Native: the refusal (a fixed code) the pass's one corrective round answered. */
   nativeCorrection?: string;
   /** nativeReview.compaction: each fold of the pass's private tail (figures and fixed words only). */
@@ -973,6 +989,8 @@ export type ReadBeforeWriteStep =
       handoff?: string;
       needWake?: true;
       incomplete?: true;
+      /** The idle_work option: the final decision said `"idle_work": true` (its record leaves work for Idle). */
+      idleWork?: true;
     }
   | {
       action: 'lookup';
@@ -1003,6 +1021,8 @@ export type ReadBeforeWriteStep =
       handoff?: string;
       needWake?: true;
       incomplete?: true;
+      /** The idle_work option: the final decision said `"idle_work": true` (its record leaves work for Idle). */
+      idleWork?: true;
     };
 
 /** One entry of a lookup's "tree": a core/ or notes/ branch (or the root of either) and how many levels to list. */
@@ -1369,7 +1389,7 @@ export function parseReadBeforeWriteStep(
   rawText: string,
   maxPlanUpdates = 1,
   options: { tolerant?: boolean; late?: boolean; needWake?: boolean; deletes?: boolean; moves?: boolean; tree?: boolean;
-    folds?: boolean } = {},
+    folds?: boolean; idleWork?: boolean } = {},
 ): ReadBeforeWriteStep {
   const tolerant = options.tolerant === true;
   const late = options.late === true;
@@ -1389,6 +1409,13 @@ export function parseReadBeforeWriteStep(
   // nativeReview.v1HandoffWake "hint" only: `"need_wake": true` on a final decision. Any other value of the
   // key is no hint and never a refusal; a pass that did not ask for the key does not read it.
   const needWakeOf = (raw: unknown): { needWake?: true } => (options.needWake === true && raw === true ? { needWake: true } : {});
+  // v1IdleReview.fold, a pass whose own timeline record may be written folded: `"idle_work": true` on a final decision
+  // keeps that record open for Idle (timelineRecordNeedsFold). The key is a machine signal, read whatever language the
+  // record is in. Any other value is no signal and never a refusal; a pass that was not offered the key does not read
+  // it (a strict late pass refuses it as an unknown key, as before).
+  const idleWorkOf = (raw: unknown): { idleWork?: true } => (options.idleWork === true && raw === true ? { idleWork: true } : {});
+  const withIdleWork = (keys: ReadonlySet<string>): ReadonlySet<string> =>
+    (options.idleWork === true ? new Set([...keys, 'idle_work']) : keys);
   const parsed = locateDecisionObject(rawText, tolerant);
   const keysAllowed = (keys: ReadonlySet<string>, owned: readonly string[]): boolean =>
     tolerant ? !owned.some((k) => carries(parsed[k])) : hasOnlyKeys(parsed, keys);
@@ -1398,7 +1425,7 @@ export function parseReadBeforeWriteStep(
   }
 
   if (action === 'no_change') {
-    if (!keysAllowed(late ? RBW_LATE_FINAL_KEYS : RBW_NO_CHANGE_KEYS, ['queries', 'shows', ...(foldsAllowed ? ['folded'] : [])])) {
+    if (!keysAllowed(withIdleWork(late ? RBW_LATE_FINAL_KEYS : RBW_NO_CHANGE_KEYS), ['queries', 'shows', ...(foldsAllowed ? ['folded'] : [])])) {
       refuse(tolerant ? 'conflicting-fields' : 'unsupported-keys',
         'Memory Review Read-Before-Write "no_change" contains unsupported keys');
     }
@@ -1413,6 +1440,7 @@ export function parseReadBeforeWriteStep(
       ...(handoff !== undefined ? { handoff } : {}),
       ...needWakeOf(parsed.need_wake),
       ...incompleteOf(parsed.incomplete),
+      ...idleWorkOf(parsed.idle_work),
     };
   }
 
@@ -1530,7 +1558,7 @@ export function parseReadBeforeWriteStep(
   }
 
   if (action === 'plan') {
-    if (!keysAllowed(late ? RBW_LATE_FINAL_KEYS : foldsAllowed ? RBW_FOLD_PLAN_KEYS : RBW_PLAN_KEYS, ['queries', 'shows'])) {
+    if (!keysAllowed(withIdleWork(late ? RBW_LATE_FINAL_KEYS : foldsAllowed ? RBW_FOLD_PLAN_KEYS : RBW_PLAN_KEYS), ['queries', 'shows'])) {
       refuse(tolerant ? 'conflicting-fields' : 'unsupported-keys',
         'Memory Review Read-Before-Write "plan" contains unsupported keys');
     }
@@ -1694,6 +1722,7 @@ export function parseReadBeforeWriteStep(
       ...(handoff !== undefined ? { handoff } : {}),
       ...needWakeOf(parsed.need_wake),
       ...incompleteOf(parsed.incomplete),
+      ...idleWorkOf(parsed.idle_work),
     };
   }
 
@@ -2640,15 +2669,182 @@ export interface ReviewTreeAnswer {
 export const IDLE_FOLD_TASK_TIMELINE_PAGES = 10;
 export const IDLE_FOLD_TASK_OVERSIZED_PAGES = 10;
 export const IDLE_FOLD_TASK_MAX_READS = 200;
+/** v1IdleReview.fold with maxNoteBytes: the most notes/ page sizes one task list takes from disk metadata (no byte read). */
+export const IDLE_FOLD_TASK_MAX_SIZE_CHECKS = 500;
 
 /**
- * v1IdleReview.fold: the Host's task list at the start of an idle pass, from the live listing of the bundle, or null
- * when it has nothing to list. First the oldest timeline pages not yet folded (oldest first by ID, which begins
- * with the period's start), each with its title: whether a page is folded is read from the frontmatter of its file
- * on disk (`frontmatterOf`, at most IDLE_FOLD_TASK_MAX_READS heads, oldest first; a head that cannot be read is
- * left out), because the listing carries no frontmatter but type, title and description. Then, when maxNoteBytes
- * is set, the largest notes/ pages outside the timeline over it, with their sizes; only where the listing reports
- * a page's size (the pinned OKFy listing reports none, so that part is empty there). Pure: the caller reads.
+ * v1IdleReview.fold: where the idle task list's scans stopped, kept across passes and restarts
+ * (RunMemoryReviewOptions.idleScan). `timeline`: the last timeline page ID whose head was read; `sizes`: the last
+ * notes/ page ID whose size was taken from disk. The next pass starts after each, in ID order, and wraps to the first
+ * ID past the last, so consecutive passes go round the whole listing and a page that sorts before the cursor (a Gap
+ * Review's page for an old stretch, written late) is reached when the scan wraps. A cursor that names no listed page
+ * still places the scan by its order.
+ */
+export interface IdleScanCursor {
+  version: 1;
+  timeline?: string;
+  sizes?: string;
+}
+
+/** A stored cursor as the Host wrote it, or null (absent, or anything else: the scans then start at the first ID). */
+export function readIdleScanCursor(raw: unknown): IdleScanCursor | null {
+  if (!isPlainObject(raw) || raw.version !== 1) return null;
+  const id = (value: unknown): value is string => typeof value === 'string' && writableMemoryId.test(value);
+  return {
+    version: 1,
+    ...(id(raw.timeline) ? { timeline: raw.timeline } : {}),
+    ...(id(raw.sizes) ? { sizes: raw.sizes } : {}),
+  };
+}
+
+/**
+ * Visit at most `budget` of `sorted` (ascending by ID) once each, starting at the first ID after `after` and wrapping
+ * to the first ID past the end; `visit` returns true to stop early. Deterministic: the same list and cursor visit the
+ * same IDs. Returns how many were visited and the last one (the next cursor), if any.
+ */
+function rotatingScan<T extends { id: string }>(sorted: readonly T[], after: string | undefined, budget: number,
+                                                visit: (item: T) => boolean): { visited: number; last?: string } {
+  if (sorted.length === 0 || budget <= 0) return { visited: 0 };
+  let start = after === undefined ? 0 : sorted.findIndex((item) => item.id > after);
+  if (start < 0) start = 0;
+  let visited = 0;
+  let last: string | undefined;
+  for (let k = 0; k < sorted.length && visited < budget; k++) {
+    const item = sorted[(start + k) % sorted.length]!;
+    visited++;
+    last = item.id;
+    if (visit(item)) break;
+  }
+  return { visited, ...(last !== undefined ? { last } : {}) };
+}
+
+const byId = <T extends { id: string }>(a: T, b: T): number => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0);
+
+/** One idle task list and the scan behind it (planIdleFoldTasks). */
+export interface IdleFoldTaskPlan {
+  /** The list for the pass's opening, or null when it has nothing to list. */
+  text: string | null;
+  /** Where the scans stopped: the cursor the next pass starts from. */
+  cursor: IdleScanCursor;
+  /** Timeline pages in the listing, and how many of their heads this list read (or tried to). */
+  timeline: { total: number; checked: number; open: number; unreadable: number };
+  /** notes/ pages outside the timeline, and how many have a size this list knows (listing or disk). Absent: no maxNoteBytes. */
+  sizes?: { total: number; checked: number; oversized: number };
+  /** The listing said it is not the whole bundle. */
+  incomplete?: string;
+}
+
+/**
+ * v1IdleReview.fold: the Host's task list at the start of an idle pass, from the live listing of the bundle, and the
+ * cursor the next pass starts from. Pure: the caller reads and keeps the cursor.
+ *
+ * Timeline pages: at most IDLE_FOLD_TASK_MAX_READS heads are read (`frontmatterOf`), in ID order from the first ID
+ * after `cursor.timeline` and wrapping round the listing (rotatingScan), until IDLE_FOLD_TASK_TIMELINE_PAGES pages
+ * read as not folded (`folded: false`, or no such key) are found. Those are listed oldest first by ID, which begins
+ * with the period's start, each with its title. A page whose head is folded is left out; one whose head cannot be
+ * read (or fails) is neither: it is left out and counted as unreadable, never taken as folded. The listing carries no
+ * frontmatter but type, title and description, so the head is read on disk. Because the cursor moves on, a bundle of
+ * any size is gone round in passes of at most IDLE_FOLD_TASK_MAX_READS heads: no page waits behind 200 folded ones.
+ *
+ * Oversized pages (only with maxNoteBytes): notes/ pages outside the timeline over it, largest first, at most
+ * IDLE_FOLD_TASK_OVERSIZED_PAGES, with their sizes in bytes. A size is the listing's where it reports one; otherwise,
+ * with `sizeOf`, the file's size on disk from its metadata (no byte of it read), for at most
+ * IDLE_FOLD_TASK_MAX_SIZE_CHECKS pages a pass, from the first ID after `cursor.sizes` and wrapping. A page with no
+ * known size is never listed and never estimated. Without `sizeOf` only listed sizes count (the pinned OKFy listing
+ * reports none).
+ *
+ * When the list is not empty and a scan did not cover the whole listing this pass, or the listing says it is not
+ * the whole bundle, the list says so (idleFoldTasksScan, idleFoldTasksSizeScan, idleFoldTasksIncomplete): what was
+ * not checked is not claimed folded or small.
+ */
+export function planIdleFoldTasks(
+  listing: ReviewListing,
+  frontmatterOf: (id: string) => string | null,
+  maxNoteBytes: number | undefined,
+  p: ReviewPrompts = DEFAULT_REVIEW_PROMPTS,
+  scan: { cursor?: IdleScanCursor | null; sizeOf?: (id: string) => number | null } = {},
+): IdleFoldTaskPlan {
+  const oneLine = (text: string) => text.replace(/\s+/g, ' ').trim();
+  const cursor = scan.cursor ?? null;
+  const timeline = listing.concepts.filter((c) => c.id.startsWith('notes/timeline/')).sort(byId);
+  const open: ReviewListedConcept[] = [];
+  let unreadable = 0;
+  const timelineScan = rotatingScan(timeline, cursor?.timeline, IDLE_FOLD_TASK_MAX_READS, (page) => {
+    let head: string | null;
+    try {
+      head = frontmatterOf(page.id);
+    } catch {
+      head = null;
+    }
+    const state = head === null ? null : timelineFoldState(head);
+    if (state === null) unreadable++;
+    else if (state === 'unfolded') open.push(page);
+    return open.length >= IDLE_FOLD_TASK_TIMELINE_PAGES;
+  });
+  const unfolded = open.sort(byId).map((page) => {
+    const title = oneLine(page.title);
+    return `- ${page.id}${title ? `: ${title}` : ''}`;
+  });
+
+  let sizes: IdleFoldTaskPlan['sizes'];
+  let sizesLast: string | undefined;
+  let oversized: string[] = [];
+  if (maxNoteBytes !== undefined) {
+    const notes = listing.concepts.filter((c) => c.id.startsWith('notes/') && !c.id.startsWith('notes/timeline/')).sort(byId);
+    const known: Array<{ id: string; bytes: number }> = notes.filter((c) => c.bytes !== undefined).map((c) => ({ id: c.id, bytes: c.bytes! }));
+    const unsized = notes.filter((c) => c.bytes === undefined);
+    let checked = known.length;
+    if (scan.sizeOf && unsized.length > 0) {
+      const sizeOf = scan.sizeOf;
+      const sizeScan = rotatingScan(unsized, cursor?.sizes, IDLE_FOLD_TASK_MAX_SIZE_CHECKS, (page) => {
+        let bytes: number | null;
+        try {
+          bytes = sizeOf(page.id);
+        } catch {
+          bytes = null;
+        }
+        if (bytes !== null && Number.isSafeInteger(bytes) && bytes >= 0) {
+          known.push({ id: page.id, bytes });
+          checked++;
+        }
+        return false;
+      });
+      sizesLast = sizeScan.last;
+    }
+    const over = known.filter((c) => c.bytes > maxNoteBytes).sort((a, b) => b.bytes - a.bytes || (a.id < b.id ? -1 : 1));
+    oversized = over.slice(0, IDLE_FOLD_TASK_OVERSIZED_PAGES).map((c) => `- ${c.id}: ${c.bytes} bytes`);
+    sizes = { total: notes.length, checked, oversized: over.length };
+  }
+
+  const nextCursor: IdleScanCursor = {
+    version: 1,
+    ...((timelineScan.last ?? cursor?.timeline) !== undefined ? { timeline: timelineScan.last ?? cursor!.timeline } : {}),
+    ...((sizesLast ?? cursor?.sizes) !== undefined ? { sizes: sizesLast ?? cursor!.sizes } : {}),
+  };
+  const facts = {
+    cursor: nextCursor,
+    timeline: { total: timeline.length, checked: timelineScan.visited, open: open.length, unreadable },
+    ...(sizes ? { sizes } : {}),
+    ...(listing.incomplete ? { incomplete: listing.incomplete } : {}),
+  };
+  if (unfolded.length === 0 && oversized.length === 0) return { text: null, ...facts };
+  return {
+    text: [
+      p.text('idleFoldTasks'),
+      ...(unfolded.length > 0 ? [p.text('idleFoldTasksTimeline', { count: unfolded.length }), ...unfolded] : []),
+      ...(oversized.length > 0 ? [p.text('idleFoldTasksOversized', { maxNoteBytes: maxNoteBytes!, count: oversized.length }), ...oversized] : []),
+      ...(timelineScan.visited < timeline.length
+        ? [p.text('idleFoldTasksScan', { checked: timelineScan.visited, total: timeline.length })] : []),
+      ...(sizes && sizes.checked < sizes.total ? [p.text('idleFoldTasksSizeScan', { checked: sizes.checked, total: sizes.total })] : []),
+      ...(listing.incomplete ? [p.text('idleFoldTasksIncomplete')] : []),
+    ].join('\n'),
+    ...facts,
+  };
+}
+
+/**
+ * v1IdleReview.fold: the task list of one idle pass that keeps no cursor (planIdleFoldTasks from the first ID), or
+ * null when it has nothing to list.
  */
 export function buildIdleFoldTaskList(
   listing: ReviewListing,
@@ -2656,52 +2852,56 @@ export function buildIdleFoldTaskList(
   maxNoteBytes: number | undefined,
   p: ReviewPrompts = DEFAULT_REVIEW_PROMPTS,
 ): string | null {
-  const oneLine = (text: string) => text.replace(/\s+/g, ' ').trim();
-  const timeline = listing.concepts.filter((c) => c.id.startsWith('notes/timeline/'))
-    .sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
-  const unfolded: string[] = [];
-  let reads = 0;
-  for (const page of timeline) {
-    if (unfolded.length >= IDLE_FOLD_TASK_TIMELINE_PAGES || reads >= IDLE_FOLD_TASK_MAX_READS) break;
-    reads++;
-    let head: string | null;
-    try {
-      head = frontmatterOf(page.id);
-    } catch {
-      head = null;
-    }
-    if (head === null || timelineFoldState(head) !== 'unfolded') continue;
-    const title = oneLine(page.title);
-    unfolded.push(`- ${page.id}${title ? `: ${title}` : ''}`);
-  }
-  const oversized = maxNoteBytes === undefined ? [] : listing.concepts
-    .filter((c) => c.id.startsWith('notes/') && !c.id.startsWith('notes/timeline/') && c.bytes !== undefined && c.bytes > maxNoteBytes)
-    .sort((a, b) => b.bytes! - a.bytes! || (a.id < b.id ? -1 : 1))
-    .slice(0, IDLE_FOLD_TASK_OVERSIZED_PAGES)
-    .map((c) => `- ${c.id}: ${c.bytes} bytes`);
-  if (unfolded.length === 0 && oversized.length === 0) return null;
-  return [
-    p.text('idleFoldTasks'),
-    ...(unfolded.length > 0 ? [p.text('idleFoldTasksTimeline', { count: unfolded.length }), ...unfolded] : []),
-    ...(oversized.length > 0 ? [p.text('idleFoldTasksOversized', { maxNoteBytes: maxNoteBytes!, count: oversized.length }), ...oversized] : []),
-  ].join('\n');
+  return planIdleFoldTasks(listing, frontmatterOf, maxNoteBytes, p).text;
 }
 
-/** v1IdleReview.fold: the task list of this idle pass (buildIdleFoldTaskList), or null; a listing that fails is no list. */
+/**
+ * v1IdleReview.fold: the task list of this idle pass (planIdleFoldTasks), or null; a listing that fails is no list.
+ * Heads and sizes come from the local bundle (BundleStore.conceptHead: at most a frontmatter's worth of bytes read;
+ * conceptFileBytes: metadata only). The cursor is read from `idleScan` and the next one saved there before the pass
+ * goes on, whatever the pass then does, so a pass that fails or is withdrawn still moves the scan on and a restart
+ * resumes it. A cursor that cannot be read starts the scans at the first ID; one that cannot be saved leaves the
+ * stored one (a later pass reads those pages again: nothing is skipped).
+ */
 async function idleFoldTaskList(
   coordinator: BundleMemoryCoordinator,
   maxNoteBytes: number | undefined,
   p: ReviewPrompts,
+  idleScan?: RunMemoryReviewOptions['idleScan'],
 ): Promise<string | null> {
   const memory = coordinator.reviewMemory;
   if (!memory?.list) return null;
+  let listing: ReviewListing;
   try {
-    const listing = await memory.list();
-    return buildIdleFoldTaskList(listing, (id) => coordinator.store.conceptFrontmatter(id), maxNoteBytes, p);
+    listing = await memory.list();
   } catch (err) {
     console.warn(`[bundle-memory] idle task list not built: ${err instanceof Error ? err.message : String(err)}`.slice(0, 300));
     return null;
   }
+  let cursor: IdleScanCursor | null = null;
+  try {
+    cursor = readIdleScanCursor(idleScan?.load() ?? null);
+  } catch (err) {
+    console.warn(`[bundle-memory] idle scan cursor not read; the scan starts at the first page: ${err instanceof Error ? err.message : String(err)}`.slice(0, 300));
+  }
+  let plan: IdleFoldTaskPlan;
+  try {
+    plan = planIdleFoldTasks(listing, (id) => coordinator.store.conceptFrontmatter(id), maxNoteBytes, p, {
+      cursor,
+      ...(maxNoteBytes !== undefined ? { sizeOf: (id: string) => coordinator.store.conceptFileBytes(id) } : {}),
+    });
+  } catch (err) {
+    console.warn(`[bundle-memory] idle task list not built: ${err instanceof Error ? err.message : String(err)}`.slice(0, 300));
+    return null;
+  }
+  if (idleScan) {
+    try {
+      idleScan.save(plan.cursor);
+    } catch (err) {
+      console.warn(`[bundle-memory] idle scan cursor not saved; a later pass reads these pages again: ${err instanceof Error ? err.message : String(err)}`.slice(0, 300));
+    }
+  }
+  return plan.text;
 }
 
 /** One tree of a lookup, from the live listing of the bundle (notes-scope noteTree). */
@@ -3083,8 +3283,13 @@ async function runReadBeforeWriteReview(params: {
   }
   // v1IdleReview.fold: an idle pass that writes its own timeline page (v1TimelineFiles, still on for this pass) may
   // fold timeline pages into topic pages, and opens with the Host's task list.
-  const foldAvailable = native?.idleReview?.fold === true && !native.pilotItinerary && options.timelineFile === true;
-  const foldTasks = foldAvailable ? await idleFoldTaskList(coordinator, maxNoteBytes, p) : null;
+  const foldAvailable = native?.idleReview?.fold === true && !native.pilotItinerary && options.timelineFile !== undefined;
+  const foldTasks = foldAvailable ? await idleFoldTaskList(coordinator, maxNoteBytes, p, options.idleScan) : null;
+  // v1IdleReview.fold: a native or late pass that writes its own timeline record may keep that record open for Idle
+  // with `"idle_work": true` (prompt key idleWork); without it the record of a pass that changed nothing is written
+  // already folded unless timelineRecordNeedsFold finds work in it.
+  const idleWorkAvailable = coordinator.config.nativeReview.v1IdleReview?.fold === true && options.timelineFile !== undefined
+    && (late !== undefined || (native !== undefined && !native.pilotItinerary));
   // Ordinary and idle native passes: a lookup may list branches of the bundle as trees ("tree").
   const treeAvailable = native !== undefined && !native.pilotItinerary;
   // Late: the fixed label of a failure that has no revalidation code (nothing for any other pass).
@@ -3126,6 +3331,7 @@ async function runReadBeforeWriteReview(params: {
             ? [native.handoffRecord ? nativeHandoffRecordLine(native.handoffInstructions, p) : nativeHandoffLine(p),
               ...(native.needWake ? [p.text('needWake')] : [])]
             : []),
+          ...(idleWorkAvailable ? [p.text('idleWork')] : []),
         ],
         pilotItinerary: native.pilotItinerary,
         reviewable: reviewableMessages,
@@ -3138,6 +3344,7 @@ async function runReadBeforeWriteReview(params: {
       ? [
           ...protocolLines,
           ...lateReviewLines(p),
+          ...(idleWorkAvailable ? [p.text('idleWork')] : []),
           nativeContentFormatLine(declaredTypes, p),
           '',
           // Only a pending core that differs from the active one: the active core is in the pack already.
@@ -3475,43 +3682,83 @@ async function runReadBeforeWriteReview(params: {
   // with nothing landed is reported through `zeroEffectRefusal`.
   // nativeReview.v1TimelineFiles: the Host's own page for this pass's stretch, or null (not asked, or the
   // stretch's times are not readable). Created at a path no Review names: a create with no base.
-  const timelineEntries = new WeakMap<ConfirmedReviewWrite, string>();
+  const timelinePages = new WeakMap<ConfirmedReviewWrite, { entry: string; sourceIds: readonly string[] }>();
   // `changed`: false for a pass that writes nothing but this page. With v1IdleReview.fold its page is written already
   // folded, unless Idle must still weigh it (timelineRecordNeedsFold); without fold every page is `folded: false`.
-  const timelinePage = (decision: { summary: string; handoff?: string; incomplete?: true }, changed = true): ConfirmedReviewWrite | null => {
+  const timelinePage = (decision: { summary: string; handoff?: string; incomplete?: true; idleWork?: true }, changed = true): ConfirmedReviewWrite | null => {
     if (!options.timelineFile) return null;
     const through = options.writeOrigin?.throughSequence ?? maxSafeSequence;
     const from = options.writeOrigin?.fromSequence ?? reviewableMessages[0]?.sequence;
     if (from === undefined || from > through) return null;
     const rows = options.messages.filter((m) => m.sequence >= from && m.sequence <= through);
-    const timeOf = (m: StoredMessage | undefined): Date | null => {
+    const sourceRow = (m: StoredMessage | undefined): TimelineSourceRow | null => {
       const at: unknown = m?.timestamp;
       const date = at instanceof Date ? at : typeof at === 'string' || typeof at === 'number' ? new Date(at) : null;
-      return date && Number.isFinite(date.getTime()) ? date : null;
+      return m && date && Number.isFinite(date.getTime()) ? { sequence: m.sequence, id: String(m.id), at: date } : null;
     };
-    const start = timeOf(rows[0]);
-    const end = timeOf(rows.at(-1));
-    if (!start || !end) {
+    const first = sourceRow(rows[0]);
+    const last = sourceRow(rows.at(-1));
+    if (!first || !last) {
       console.warn('[bundle-memory] v1 timeline page not written: the stretch has no readable stored time');
       return null;
     }
+    const source = { session: options.timelineFile.session, branch: options.timelineFile.branch, first, last };
     const kind = timelineFileKind(options.writeOrigin?.trigger ?? 'unknown');
     const foldedAtOnce = coordinator.config.nativeReview.v1IdleReview?.fold === true && !timelineRecordNeedsFold({
-      kind, changed, ...(decision.incomplete ? { incomplete: true } : {}),
+      kind, changed, ...(decision.incomplete ? { incomplete: true } : {}), ...(decision.idleWork ? { idleWork: true } : {}),
       ...(decision.handoff !== undefined ? { handoff: decision.handoff } : {}),
     });
     const page = buildTimelineFile({
       kind,
-      periodStart: start,
-      periodEnd: end,
+      source,
       summary: decision.summary,
       ...(decision.handoff !== undefined ? { handoff: decision.handoff } : {}),
       ...(foldedAtOnce ? { folded: true as const } : {}),
     });
     if (!page) return null;
     const write: ConfirmedReviewWrite = { path: page.path, mode: 'create', content: page.content, base: 'absent' };
-    timelineEntries.set(write, page.entry);
+    timelinePages.set(write, { entry: page.entry, sourceIds: timelineSourceIds(source) });
     return write;
+  };
+
+  // nativeReview.v1TimelineFiles: the page is checked before the plan's first write, so that a page the store would
+  // refuse never follows writes that landed. Refused here, with nothing written: an ID outside OKFy's grammar, a
+  // bundle that does not declare the type, a page at any ID of this source that the Host did not write for it, or
+  // one not committed as it is on disk. A committed timeline page at an ID of this source is the page an earlier
+  // attempt wrote for the same stretch (its credit did not finish): it is kept as it is, not written, renamed or
+  // replaced, and the plan goes on without it.
+  const admitTimelinePage = (page: ConfirmedReviewWrite):
+      { write: ConfirmedReviewWrite } | { kept: string } | MemoryReviewFailure => {
+    const refused = (detail: 'timeline-id-invalid' | 'timeline-type-undeclared' | 'timeline-target-exists',
+      reason: string): MemoryReviewFailure => ({
+      ok: false,
+      ...(native ? { nativeFailureCode: 'plan-write-preflight-failed' as const, nativeFailureDetail: detail } : {}),
+      ...lateCode('plan-write-preflight-failed'),
+      reason,
+    });
+    const sourceIds = timelinePages.get(page)?.sourceIds ?? [page.path];
+    if (!sourceIds.every(isOkfyWriteId)) return refused('timeline-id-invalid', `Timeline page ID ${page.path} is not one OKFy takes`);
+    let declared: string[] | null;
+    try {
+      declared = coordinator.store.declaredConceptTypes();
+    } catch {
+      declared = null;
+    }
+    if (timelineTypeFault(declared) !== null) {
+      return refused('timeline-type-undeclared', 'The bundle does not declare the concept type timeline (meta/extraction-plan.md types)');
+    }
+    try {
+      const found = sourceIds.filter((id) => coordinator.store.conceptFileDigest(id) !== 'absent');
+      if (found.length === 0) return { write: page };
+      const id = found[0]!;
+      const front = found.length === 1 ? coordinator.store.conceptFrontmatter(id) : null;
+      const kept = front !== null && isTimelinePageHead(front) &&
+        coordinator.store.committedFileDigest(coordinator.store.gitHead(), `${id}.md`) === coordinator.store.conceptFileDigest(id);
+      if (!kept) return refused('timeline-target-exists', `A page the Host cannot take as this stretch's record stands at ${id}`);
+      return { kept: id };
+    } catch (err) {
+      return refused('timeline-target-exists', `The timeline page's place could not be checked: ${err instanceof Error ? err.message : String(err)}`);
+    }
   };
 
   // Page facts (frontmatter-dates.ts): the first create or update whose verified_at or expires is set and is not an
@@ -3766,7 +4013,13 @@ async function runReadBeforeWriteReview(params: {
       const coreWrites = writes.filter((w) => w.path.startsWith('core/'));
       writes.splice(0, writes.length, ...notesFirst, ...relocations, ...removals, ...coreWrites, ...folds);
     }
-    if (page) writes.push(page);
+    let keptPage: string | undefined;
+    if (page) {
+      const admitted = admitTimelinePage(page);
+      if ('ok' in admitted) return admitted;
+      if ('write' in admitted) writes.push(admitted.write);
+      else keptPage = admitted.kept;
+    }
 
     const finalDna = coordinator.refreshAndVerifyDna();
     if (!finalDna.ok) {
@@ -3779,7 +4032,7 @@ async function runReadBeforeWriteReview(params: {
     }
 
     if (options.revalidateBeforeWrite) {
-      const preWrite = options.revalidateBeforeWrite(maxSafeSequence, sourceDigest, writes[0]!.path);
+      const preWrite = options.revalidateBeforeWrite(maxSafeSequence, sourceDigest, writes[0]?.path);
       if (!preWrite.ok) {
         return {
           ok: false,
@@ -3791,6 +4044,20 @@ async function runReadBeforeWriteReview(params: {
           ...(preWrite.withdrawn ? { withdrawn: true } : {}), ...(preWrite.code ? { revalidationCode: preWrite.code } : {}),
         };
       }
+    }
+
+    if (keptPage !== undefined && writes.length === 0) {
+      // Only the Host's page, which an earlier attempt already wrote for this source: nothing to write; the pass is
+      // credited as a no_change, on the page that stands.
+      return {
+        ok: true,
+        reviewedThroughSequence: maxSafeSequence,
+        pendingGeneration: coordinator.getPendingGeneration(),
+        reviewedCount: reviewableMessages.length,
+        gitCommit: null,
+        confirmedWrites: { notesCreated: 0, notesUpdated: 0, coreCreated: 0, coreUpdated: 0 },
+        timelinePageKept: keptPage,
+      };
     }
 
     // Derive evidence strictly from actual admitted Chronicle rows and verified okfy_show reads.
@@ -3817,8 +4084,9 @@ async function runReadBeforeWriteReview(params: {
       provenance,
     });
     // The page is confirmed with the plan's other writes or the plan is not credited at all.
-    const entry = page ? timelineEntries.get(page) : undefined;
-    return applied.ok && entry !== undefined ? { ...applied, timelineEntry: entry } : applied;
+    if (!applied.ok) return applied;
+    const entry = page && keptPage === undefined ? timelinePages.get(page)?.entry : undefined;
+    return { ...applied, ...(entry !== undefined ? { timelineEntry: entry } : {}), ...(keptPage !== undefined ? { timelinePageKept: keptPage } : {}) };
   };
 
   rounds:
@@ -4093,6 +4361,7 @@ async function runReadBeforeWriteReview(params: {
         { tolerant: native !== undefined, late: late !== undefined, ...(native?.handoff && native.needWake ? { needWake: true } : {}),
           ...(deleteAvailable ? { deletes: true } : {}), ...(moveAvailable ? { moves: true } : {}),
           ...(foldAvailable ? { folds: true } : {}),
+          ...(idleWorkAvailable ? { idleWork: true } : {}),
           ...(treeAvailable ? { tree: true } : {}) });
     } catch (err) {
       const refusal = err instanceof ReviewDecisionError ? err.code : 'unclassified';

@@ -1,12 +1,20 @@
 import './bundle-memory-host.js';
 import { describe, expect, test } from 'bun:test';
 import {
-  buildTimelineFile, handoffHasForCore, timelineFileKind, timelineFoldState, timelineRecordNeedsFold, timelineStamp,
+  TIMELINE_FILE_KINDS, buildTimelineFile, handoffHasForCore, isOkfyWriteId, isTimelinePageHead, timelineFileKind, timelineFoldState,
+  timelineRecordNeedsFold, timelineSourceIds, timelineSourceKey, timelineStamp, timelineTypeFault, type TimelineSource,
 } from '../extensions/bundle-memory/timeline-file.js';
+
+/** A stretch of session `s1` on `main` from row 3 to row 9, stored at `start` and `end`. */
+function sourceOf(start: Date, end: Date, over: Partial<TimelineSource> = {}): TimelineSource {
+  return { session: 'gen.0@1765900000000', branch: 'main', first: { sequence: 3, id: '3', at: start }, last: { sequence: 9, id: '9', at: end }, ...over };
+}
 
 describe('timeline-file: the page the Host builds for one Review (v1TimelineFiles)', () => {
   const start = new Date('2026-12-16T14:15:02.345Z');
   const end = new Date('2026-12-16T18:30:00.000Z');
+  const source = sourceOf(start, end);
+  const KEY = timelineSourceKey(source);
 
   test('kinds: the two idle starts are one kind; an unknown start is a plain review', () => {
     expect(timelineFileKind('early')).toBe('idle');
@@ -20,10 +28,11 @@ describe('timeline-file: the page the Host builds for one Review (v1TimelineFile
 
   test('path and frontmatter come from the period and the kind; the summary gives the title and description, the handoff the body', () => {
     expect(timelineStamp(start)).toBe('20261216t141502z');
-    const page = buildTimelineFile({ kind: 'idle', periodStart: start, periodEnd: end,
+    const page = buildTimelineFile({ kind: 'idle', source,
       summary: 'Settled the CRM setup. Friday plan is open.', handoff: 'Decided: CRM.\nOpen: Friday.' })!;
-    expect(page.path).toBe('notes/timeline/2026-12/20261216t141502z--20261216t183000z-idle');
-    expect(page.path).toMatch(/^notes(?:\/[a-z0-9][a-z0-9_-]*)+$/);
+    expect(KEY).toMatch(/^[0-9a-f]{12}$/);
+    expect(page.path).toBe(`notes/timeline/2026-12/20261216t141502z-to-20261216t183000z-idle-${KEY}`);
+    expect(isOkfyWriteId(page.path)).toBe(true);
     expect(page.content).toBe([
       '---',
       'type: timeline',
@@ -44,9 +53,9 @@ describe('timeline-file: the page the Host builds for one Review (v1TimelineFile
   });
 
   test('a period over two days and months names both; quotes and new lines in the summary stay inside the YAML strings', () => {
-    const page = buildTimelineFile({ kind: 'full', periodStart: new Date('2026-11-30T23:00:00Z'), periodEnd: new Date('2026-12-01T01:00:00Z'),
-      summary: 'Said "yes" to\nthe \\ plan' })!;
-    expect(page.path).toBe('notes/timeline/2026-11/20261130t230000z--20261201t010000z-full');
+    const over = sourceOf(new Date('2026-11-30T23:00:00Z'), new Date('2026-12-01T01:00:00Z'));
+    const page = buildTimelineFile({ kind: 'full', source: over, summary: 'Said "yes" to\nthe \\ plan' })!;
+    expect(page.path).toBe(`notes/timeline/2026-11/20261130t230000z-to-20261201t010000z-full-${timelineSourceKey(over)}`);
     expect(page.content).toContain('tags: [d20261130, d20261201, m202611, m202612, review-full]\n');
     expect(page.content).toContain('title: "Context Full Review: Said \\"yes\\" to"\n');
     expect(page.content).toContain('description: "Said \\"yes\\" to the \\\\ plan"\n');
@@ -55,12 +64,14 @@ describe('timeline-file: the page the Host builds for one Review (v1TimelineFile
   });
 
   test('no summary and no handoff still make a page; an end before the start is put at the start; a bad time makes none; a long summary is cut', () => {
-    const bare = buildTimelineFile({ kind: 'gap', periodStart: end, periodEnd: start, summary: '' })!;
-    expect(bare.path).toBe('notes/timeline/2026-12/20261216t183000z--20261216t183000z-gap');
+    const backwards = sourceOf(end, start);
+    const bare = buildTimelineFile({ kind: 'gap', source: backwards, summary: '' })!;
+    expect(bare.path).toBe(`notes/timeline/2026-12/20261216t183000z-to-20261216t183000z-gap-${timelineSourceKey(backwards)}`);
     expect(bare.content).toContain('title: "Gap Review"\n');
     expect(bare.content.endsWith('---\n\nNo change.\n')).toBe(true);
-    expect(buildTimelineFile({ kind: 'idle', periodStart: new Date(NaN), periodEnd: end, summary: 'x' })).toBeNull();
-    const long = buildTimelineFile({ kind: 'idle', periodStart: start, periodEnd: end, summary: 'word '.repeat(200) })!;
+    expect(buildTimelineFile({ kind: 'idle', source: sourceOf(new Date(NaN), end), summary: 'x' })).toBeNull();
+    expect(timelineSourceIds(sourceOf(new Date(NaN), end))).toEqual([]);
+    const long = buildTimelineFile({ kind: 'idle', source, summary: 'word '.repeat(200) })!;
     const title = /title: "(.*)"\n/.exec(long.content)![1]!;
     const description = /description: "(.*)"\n/.exec(long.content)![1]!;
     expect([...title].length).toBeLessThanOrEqual(120);
@@ -68,8 +79,63 @@ describe('timeline-file: the page the Host builds for one Review (v1TimelineFile
     expect([...description].length).toBeLessThanOrEqual(300);
   });
 
+  test('IDs: every kind is one pinned OKFy takes; the format of before (`--`) and an underscore are not', () => {
+    for (const kind of TIMELINE_FILE_KINDS) {
+      const page = buildTimelineFile({ kind, source, summary: 's' })!;
+      expect(isOkfyWriteId(page.path)).toBe(true);
+      expect(page.path.split('/').every((segment) => /^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(segment))).toBe(true);
+    }
+    expect(isOkfyWriteId('notes/timeline/2026-12/20261216t141502z--20261216t183000z-idle')).toBe(false);
+    expect(isOkfyWriteId('notes/timeline/2026-12/a_b')).toBe(false);
+    expect(isOkfyWriteId('notes/timeline/2026-12/-a')).toBe(false);
+    expect(isOkfyWriteId('notes/timeline/2026-12/a-')).toBe(false);
+    expect(isOkfyWriteId('notes//a')).toBe(false);
+    expect(isOkfyWriteId('notes')).toBe(false);
+    expect(timelineSourceIds(source)).toEqual(TIMELINE_FILE_KINDS.map((kind) =>
+      `notes/timeline/2026-12/20261216t141502z-to-20261216t183000z-${kind}-${KEY}`));
+  });
+
+  test('IDs: the same source gives the same ID on a retry and after a restart (new Date objects, any summary); another boundary, row, session or branch another one, even at the same second', () => {
+    const again = buildTimelineFile({ kind: 'idle', summary: 'A different summary on the retry.',
+      source: sourceOf(new Date(start.getTime()), new Date(end.getTime())) })!;
+    expect(again.path).toBe(buildTimelineFile({ kind: 'idle', source, summary: 'first attempt' })!.path);
+    const sameSecond = new Date(start.getTime() + 300);
+    const variants: TimelineSource[] = [
+      sourceOf(start, end, { last: { sequence: 10, id: '10', at: end } }),
+      sourceOf(start, end, { first: { sequence: 4, id: '4', at: start } }),
+      sourceOf(sameSecond, end),
+      sourceOf(start, end, { session: 'gen.0@1765900000001' }),
+      sourceOf(start, end, { branch: 'other' }),
+    ];
+    const paths = [source, ...variants].map((s) => buildTimelineFile({ kind: 'idle', source: s, summary: 'x' })!.path);
+    expect(new Set(paths).size).toBe(paths.length);
+    // The stamps of all of them are the same to the second: only the source key keeps them apart.
+    for (const path of paths) expect(path.startsWith('notes/timeline/2026-12/20261216t141502z-to-20261216t183000z-idle-')).toBe(true);
+  });
+
+  test('type admission: only a declaration that names timeline admits the pages', () => {
+    expect(timelineTypeFault(['Memory', 'timeline'])).toBeNull();
+    expect(timelineTypeFault(['timeline'])).toBeNull();
+    expect(timelineTypeFault(['Memory'])).toBe('timeline-type-undeclared');
+    expect(timelineTypeFault(['Memory', 'Timeline'])).toBe('timeline-type-undeclared');
+    expect(timelineTypeFault(null)).toBe('timeline-type-undeclared');
+  });
+
+  test('an existing page is a timeline page only by one top-level type line, plain or as OKFy\'s serializer quotes it', () => {
+    const page = buildTimelineFile({ kind: 'idle', source, summary: 's' })!;
+    expect(isTimelinePageHead(page.content)).toBe(true);
+    // As pinned OKFy stores it (frontmatter.serialize: yaml.safe_dump, keys in order, a generated block).
+    expect(isTimelinePageHead("---\ntype: timeline\ntitle: 'Idle Review: s'\nperiod_start: 2026-12-16 14:15:02+00:00\nfolded: false\n" +
+      'generated:\n  by: memory-review\n  at: 2026-12-16T18:31:00Z\n---\n\ns\n')).toBe(true);
+    expect(isTimelinePageHead("---\ntype: 'timeline'\n---\n")).toBe(true);
+    expect(isTimelinePageHead('---\ntype: Memory\ntitle: t\n---\n')).toBe(false);
+    expect(isTimelinePageHead('---\ntype: timeline\ntype: timeline\n---\n')).toBe(false);
+    expect(isTimelinePageHead('---\ntitle: t\n---\n')).toBe(false);
+    expect(isTimelinePageHead('type: timeline\n')).toBe(false);
+  });
+
   test('a page built as already folded says folded: true; nothing else changes', () => {
-    const input = { kind: 'idle' as const, periodStart: start, periodEnd: end, summary: 'Nothing durable.', handoff: 'Decided: nothing.' };
+    const input = { kind: 'idle' as const, source, summary: 'Nothing durable.', handoff: 'Decided: nothing.' };
     const open = buildTimelineFile(input)!;
     const done = buildTimelineFile({ ...input, folded: true })!;
     expect(timelineFoldState(open.content)).toBe('unfolded');
