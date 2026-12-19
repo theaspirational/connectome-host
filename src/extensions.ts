@@ -45,6 +45,7 @@ import type { Recipe, RecipeExtension, RecipeStrategy } from './recipe.js';
 import type { ProviderRoute, ProviderRouteSpec } from './provider-route.js';
 import type { WebNoticeRenderer } from './web/ops-alert-notices.js';
 export type { OpsAlertDisplay, OpsAlertView, WebNotice, WebNoticeRenderer } from './web/ops-alert-notices.js';
+export type { ProviderRoute, ProviderRouteRefusal, ProviderRouteSpec } from './provider-route.js';
 
 export interface StrategyFactoryContext {
   /** The recipe's `agent.strategy` block as the load gives it, with every
