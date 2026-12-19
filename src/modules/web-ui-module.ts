@@ -31,6 +31,7 @@ import { join, resolve, normalize, dirname, sep as pathSep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createHash, timingSafeEqual } from 'node:crypto';
 import type { Recipe } from '../recipe.js';
+import { withWebNotice, type WebNoticeRenderer } from '../web/ops-alert-notices.js';
 import type { SessionManager } from '../session-manager.js';
 import type { BranchState, CommandResult } from '../commands.js';
 import type { CallLedger } from '../call-ledger.js';
@@ -155,6 +156,8 @@ export interface WebUiModuleConfig {
   quotaMeter?: QuotaMeter;
   credentials?: CredentialMonitor;
   subscriptionUnmetered?: boolean;
+  /** Recipe extensions' renderers of ops alerts, by kind (registerWebNotice). */
+  webNotices?: ReadonlyMap<string, WebNoticeRenderer>;
 }
 
 interface WsData {
@@ -447,6 +450,7 @@ interface SharedServerState {
   autoStartRecords: Promise<void> | null;
   bindGeneration: number;
   pendingFleetRequests: Map<string, { clientId: number; kind: string; expiresAt: number }>;
+  webNotices: WebUiModuleConfig['webNotices'];
 }
 
 let sharedServer: SharedServerState | null = null;
@@ -507,6 +511,8 @@ export class WebUiModule implements Module {
 
   async start(_ctx: ModuleContext): Promise<void> {
     if (sharedServer) {
+      // A session switch loaded the extensions again, and with them their notices.
+      sharedServer.webNotices = this.config.webNotices;
       return;
     }
 
@@ -535,6 +541,7 @@ export class WebUiModule implements Module {
       agentPhases: new AgentPhases(),
       callLedgerDetacher: null,
       pendingFleetRequests: new Map(),
+      webNotices: this.config.webNotices,
       childRecipeCache: new Map(),
       autoStartRecords: null,
       bindGeneration: 0,
@@ -860,7 +867,8 @@ export class WebUiModule implements Module {
     if (sharedServer!.clients.size === 0) return;
     this.broadcast({
       type: 'trace',
-      event: event as unknown as { type: string; [k: string]: unknown },
+      // An ops alert of a kind an extension registered reaches clients as it renders it.
+      event: withWebNotice(event as unknown as { type: string; [k: string]: unknown }, sharedServer!.webNotices),
     }, streamEndedFor(event as unknown as { type: string; agentName?: unknown }));
     for (const change of phaseChanges) this.broadcast({ type: 'agent-phase', ...change });
     if (event.type === 'usage:updated') {

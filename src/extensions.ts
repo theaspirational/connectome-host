@@ -42,6 +42,8 @@ import type { ContextStrategy, McplServerConfig, Module } from '@animalabs/agent
 import type { MembraneHooks, NormalizedRequest } from '@animalabs/membrane';
 import type { Recipe, RecipeExtension, RecipeStrategy } from './recipe.js';
 import type { ProviderRoute, ProviderRouteSpec } from './provider-route.js';
+import type { WebNoticeRenderer } from './web/ops-alert-notices.js';
+export type { OpsAlertDisplay, OpsAlertView, WebNotice, WebNoticeRenderer } from './web/ops-alert-notices.js';
 
 export interface StrategyFactoryContext {
   /** The recipe's `agent.strategy` block as the load gives it, with every
@@ -164,6 +166,12 @@ export interface ExtensionApi {
    *  the operator's recipe at start, which a fault refuses, and the recipe with
    *  each of a resident's own settings, which a fault leaves unused. */
   registerRecipeValidator(validate: RecipeValidator): void;
+  /** Show the ops alerts of `kind` (`ops:alert` traces) in the Web UI as
+   *  `render` gives them: its text and data in place of the producer's, and
+   *  whether the ops strip shows a row and in which tone (WebNotice). Each
+   *  kind is rendered by one extension; a `<kind>-clear` alert still clears
+   *  the row. */
+  registerWebNotice(kind: string, render: WebNoticeRenderer): void;
   /** Register a context-strategy factory under a `agent.strategy.type` name.
    *  Built-in names and duplicate registrations are rejected. */
   registerStrategy(type: string, factory: StrategyFactory): void;
@@ -190,6 +198,8 @@ export interface ExtensionRegistry {
   toolIsolation?: { extensionName: string; isolate: ToolIsolation };
   /** In registration order, each with the name of the extension entry that registered it. */
   recipeValidators: Array<{ extensionName: string; validate: RecipeValidator }>;
+  /** By ops alert kind. */
+  webNotices: Map<string, WebNoticeRenderer>;
 }
 
 export const BUILTIN_STRATEGY_TYPES = ['autobiographical', 'passthrough', 'frontdesk'] as const;
@@ -214,7 +224,7 @@ export function freshStrategies(build: () => ContextStrategy): () => ContextStra
 }
 
 export function emptyExtensionRegistry(): ExtensionRegistry {
-  return { strategies: new Map(), modules: [], requestGuards: [], recipeValidators: [] };
+  return { strategies: new Map(), modules: [], requestGuards: [], recipeValidators: [], webNotices: new Map() };
 }
 
 /** Membrane hooks that run the guards `current()` gives, in order, before each
@@ -295,6 +305,18 @@ async function loadOneExtension(
         throw new Error(`extension "${name}": registerRecipeValidator requires a function`);
       }
       registry.recipeValidators.push({ extensionName: name, validate });
+    },
+    registerWebNotice(kind, render) {
+      if (typeof kind !== 'string' || !kind.trim() || kind.endsWith('-clear')) {
+        throw new Error(`extension "${name}": registerWebNotice requires an ops alert kind that doesn't end in "-clear", got ${JSON.stringify(kind)}`);
+      }
+      if (typeof render !== 'function') {
+        throw new Error(`extension "${name}": registerWebNotice("${kind}") requires a render function`);
+      }
+      if (registry.webNotices.has(kind)) {
+        throw new Error(`extension "${name}": a web notice for ops alert kind "${kind}" is already registered`);
+      }
+      registry.webNotices.set(kind, render);
     },
     registerStrategy(type, factory) {
       if (typeof type !== 'string' || !type) {
