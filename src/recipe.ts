@@ -13,7 +13,8 @@
 
 import { modelFacts } from './model-facts.js';
 import { readFileSync, writeFileSync, lstatSync, statSync, mkdirSync, rmSync, chmodSync } from 'node:fs';
-import { isAbsolute, resolve } from 'node:path';
+import { dirname, isAbsolute, resolve } from 'node:path';
+import { parseHandWrittenJson } from './hand-written-json.js';
 import type { ClockConfig } from '@animalabs/agent-framework';
 import { ENV_REFERENCE, readRecipeDocument, substituteEnvVars, type RecipeDocument, type RecipeSourceBase } from './recipe-document.js';
 export { readRecipeDocument, substituteEnvVars, type RecipeDocument } from './recipe-document.js';
@@ -116,6 +117,29 @@ export async function loadRecipeDetailed(source: string, options: { fetchSystemP
   return loadRecipeDocument(await readRecipeDocument(source), source, options);
 }
 
+
+/**
+ * loadRecipeDetailed for a local recipe file whose text a caller has already
+ * read from `source` (a path, resolved against the working directory): the
+ * same parse, substitution, validation and path resolution against the file's
+ * directory, without opening the path again.
+ */
+export async function loadRecipeFileText(source: string, text: string, options: { fetchSystemPrompt?: boolean } = {}):
+  Promise<LoadedRecipe> {
+  const path = resolve(source);
+  let raw: unknown;
+  // A response's json() already skips a leading byte order mark, as
+  // UTF-8 decoding does; a file read as text keeps it.
+  try {
+    raw = parseHandWrittenJson(text);
+  } catch (error) {
+    // The parser's message can quote the file's text, and a recipe can
+    // hold a key inline, so it isn't passed on.
+    if (error instanceof SyntaxError) throw new SyntaxError(`${path} isn't valid JSON`);
+    throw error;
+  }
+  return loadRecipeDocument({ raw, sourceBase: { kind: 'file', dir: dirname(path) } }, source, options);
+}
 
 export async function loadRecipeDocument(document: RecipeDocument, source: string,
   options: { fetchSystemPrompt?: boolean; env?: Record<string, string | undefined> } = {}): Promise<LoadedRecipe> {

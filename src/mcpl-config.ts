@@ -8,15 +8,21 @@ import { parseHandWrittenJson } from './hand-written-json.js';
 import { resolveServerBinding, serverConfigProblems } from '@animalabs/agent-framework';
 import { isServerPresentation, SERVER_PRESENTATIONS_TEXT, type ServerPresentation } from './server-presentation.js';
 
+/** The servers file's name; the Host reads it from its working directory. */
+export const MCPL_SERVERS_FILE_NAME = 'mcpl-servers.json';
+
 /** Default config file path, resolved from cwd. */
-export const DEFAULT_CONFIG_PATH = resolve(process.cwd(), 'mcpl-servers.json');
+export const DEFAULT_CONFIG_PATH = resolve(process.cwd(), MCPL_SERVERS_FILE_NAME);
 
 /**
  * JSON.parse's message can quote a stretch of the text it refuses, and the
  * file can hold a token in an env block.
  */
 function parseServersFile(path: string): unknown {
-  const raw = readFileSync(path, 'utf-8');
+  return parseServersText(path, readFileSync(path, 'utf-8'));
+}
+
+function parseServersText(path: string, raw: string): unknown {
   let parsed: unknown;
   try {
     parsed = parseHandWrittenJson(raw);
@@ -71,8 +77,19 @@ export type LoadedServerConfig = ServerFileEntry & { id: string };
 
 export function loadMcplServers(configPath: string): LoadedServerConfig[] {
   if (!existsSync(configPath)) return [];
+  return loadMcplServersText(configPath, readFileSync(configPath, 'utf-8'));
+}
 
-  const parsed = parseServersFile(configPath) as McplServersFile;
+/**
+ * loadMcplServers on the text of `configPath` a caller has already read
+ * (undefined: the file is absent, as loadMcplServers treats a missing file):
+ * the same parse, ./ and ../ args resolved against the file's directory,
+ * without opening the path again.
+ */
+export function loadMcplServersText(configPath: string, raw: string | undefined): LoadedServerConfig[] {
+  if (raw === undefined) return [];
+
+  const parsed = parseServersText(configPath, raw) as McplServersFile;
   if (!parsed.mcplServers || typeof parsed.mcplServers !== 'object') return [];
 
   const configDir = dirname(resolve(configPath));
@@ -235,7 +252,20 @@ export function readAgentOverlayFile(overlayPath: string): {
   notes: string[];
 } {
   if (!existsSync(overlayPath)) return { servers: {}, otherKeys: [], notes: [] };
-  const raw = readFileSync(overlayPath, 'utf-8');
+  return readAgentOverlayText(overlayPath, readFileSync(overlayPath, 'utf-8'));
+}
+
+/**
+ * readAgentOverlayFile on the text of `overlayPath` a caller has already read
+ * (undefined: the file is absent, as readAgentOverlayFile treats a missing
+ * file), without opening the path again.
+ */
+export function readAgentOverlayText(overlayPath: string, raw: string | undefined): {
+  servers: Record<string, AgentOverlayEntry>;
+  otherKeys: string[];
+  notes: string[];
+} {
+  if (raw === undefined) return { servers: {}, otherKeys: [], notes: [] };
   let parsed: unknown;
   try {
     parsed = parseHandWrittenJson(raw);
