@@ -86,7 +86,6 @@ const CODE_CATEGORY: Readonly<Record<string, ReviewPassCategory>> = Object.freez
   'plan-target-unread': 'plan-refused',
   'plan-target-truncated': 'plan-refused',
   'plan-base-mismatch': 'plan-refused',
-  'plan-hits-uninspected': 'plan-refused',
   'plan-write-preflight-failed': 'plan-refused',
   'write-refused': 'write-refused',
   'dna-unavailable': 'state-check-refused',

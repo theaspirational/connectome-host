@@ -15,8 +15,7 @@
     records".
   - **Corrections:** every correction opens "Your last reply could not be
     used: ..." and no longer names the refusal code (the Host's log still
-    does). The correction after a create past unopened search hits names
-    them as pages the new page may duplicate.
+    does).
   - **What the agent reads:** the memory pack opens with `# DNA` and puts
     the core under `# Core memory` (it no longer names the generation tag);
     one note opens a window with the latest timeline record, whether a page

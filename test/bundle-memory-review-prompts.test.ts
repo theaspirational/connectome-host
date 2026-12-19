@@ -74,6 +74,18 @@ describe('bundle-memory prompts — configuration', () => {
     expect(all).toEqual(Object.fromEntries(Object.entries(REVIEW_PROMPT_SPECS).map(([k, s]) => [k, s.text])));
   });
 
+  test('a retired key still loads and is ignored: the Host no longer sends it, and the dump no longer lists it', () => {
+    const cfg = resolveBundleMemoryConfig({
+      ...base,
+      prompts: { corrections: { hitsUninspected: `${CANARY} {ids} {bogus}`, hitsReadsLeft: 'x', lookupAllowanceNone: 'No reads left.' } },
+    });
+    expect(cfg.prompts).toEqual({ 'corrections.lookupAllowanceNone': 'No reads left.' });
+    expect(resolveReviewPrompts({ corrections: { hitsUninspected: 'x' } })).toBeUndefined();
+    expect(REVIEW_PROMPT_SPECS['corrections.hitsUninspected']).toBeUndefined();
+    expect(REVIEW_PROMPT_SPECS['corrections.hitsReadsLeft']).toBeUndefined();
+    expect(JSON.stringify(nestedReviewPrompts())).not.toContain('hitsUninspected');
+  });
+
   test('refuses unknown keys, wrong shapes, blank, oversize and control characters without echoing content', () => {
     const cases: Array<[unknown, RegExp]> = [
       [[CANARY], /prompts must be an object/],

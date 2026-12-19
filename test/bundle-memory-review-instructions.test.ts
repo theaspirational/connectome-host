@@ -369,12 +369,9 @@ describe('bundle-memory reviewInstructions — Review request shape (offline)', 
     expect(h.reads).toEqual([]);
   });
 
-  test('Host enforcement does not depend on guidance: create past an uninspected hit is refused', async () => {
+  test('a create past a search hit that was never opened reaches the write: the Host no longer requires opening every hit', async () => {
     const h = offlineHarness(
-      {
-        readBeforeWrite: { enabled: true },
-        reviewInstructions: 'Prefer a fresh note over reading existing ones.',
-      },
+      { readBeforeWrite: { enabled: true } },
       [
         JSON.stringify({
           action: 'lookup',
@@ -383,7 +380,7 @@ describe('bundle-memory reviewInstructions — Review request shape (offline)', 
         }),
         JSON.stringify({
           action: 'plan',
-          summary: 'create without inspecting the hit, as guided',
+          summary: 'create without opening the hit',
           candidates: ['Harbor Watch meets Thursdays'],
           updates: [{ path: 'notes/harbor-watch-2', mode: 'create', baseSha256: 'absent', content: '# Harbor Watch\n' }],
         }),
@@ -391,17 +388,14 @@ describe('bundle-memory reviewInstructions — Review request shape (offline)', 
       [{ id: 'notes/harbor-watch', type: 'Memory', title: 'Harbor Watch', description: 'schedule', score: 1 }],
     );
     const rev = await h.run();
+    // The fixture refuses every write, so the pass fails there, past every read-before-write check.
     expect(rev.ok).toBe(false);
-    // The legacy lane keeps its pre-existing reason and is not given a native code or correction.
     if (!rev.ok) {
-      expect(rev.reason).toBe('Read-before-write required: all returned canonical search hits must be fully inspected ' +
-        'via okfy_show before creating a new concept (uninspected: notes/harbor-watch)');
+      expect(rev.reason).not.toMatch(/Read-before-write/);
       expect(rev.nativeFailureCode).toBeUndefined();
-      expect(rev.nativeFailureDetail).toBeUndefined();
-      expect(rev.nativeCorrection).toBeUndefined();
     }
-    expect(h.writes).toEqual([]);
     expect(h.reads).toEqual(['query:Harbor Watch']);
+    expect(h.writes).toEqual(['notes/harbor-watch-2']);
   });
 
   test('legacy lane negative control: blind create of existing note keeps pre-existing reason with no nativeFailureCode/Detail', async () => {

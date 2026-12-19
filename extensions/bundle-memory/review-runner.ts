@@ -372,7 +372,6 @@ export type NativeReviewFailureCode =
   | 'plan-target-unread'
   | 'plan-target-truncated'
   | 'plan-base-mismatch'
-  | 'plan-hits-uninspected'
   | 'plan-write-preflight-failed'
   | 'write-refused';
 
@@ -2586,99 +2585,6 @@ function buildDetailedTranscriptProvenance(reviewableMessages: readonly StoredMe
 }
 
 /**
- * Why a create was refused under the search-hit rule, a fixed lowercase
- * token (the native `plan-hits-uninspected` detail): the pass's search was
- * incomplete, a returned hit's read was truncated at maxShowChars or came
- * back unreadable, or a returned hit was never opened via "shows". Only the
- * last can be mended inside the pass (by opening those IDs); the others are
- * terminal for a create, so they classify a mixed case first.
- */
-export type CreateHitInspectionDetail = 'search-incomplete' | 'truncated' | 'unavailable' | 'unopened';
-
-export interface CreateHitInspectionRefusal {
-  /** The pre-existing Host reason (canonical hit IDs included; legacy lane). */
-  reason: string;
-  detail: CreateHitInspectionDetail;
-  /** Returned canonical hit IDs this pass never opened, sorted (private Review context only). */
-  unopened: string[];
-}
-
-/**
- * Read-before-write for a create: every canonical search hit this pass was
- * shown in "results" (the top maxQueryHits of each query) must have been read
- * in full via "shows". IDs listed only as "omitted" are lower-ranked matches
- * and are not required: in a bundle larger than the hit cap they would make
- * every create impossible. Null when the create may proceed.
- */
-export function createHitInspection(
-  seenQueryHitIds: ReadonlySet<string>,
-  shownById: ReadonlyMap<string, ReviewShowResult>,
-  incompleteQueryReason: string | null,
-): CreateHitInspectionRefusal | null {
-  if (incompleteQueryReason) {
-    return {
-      reason:
-        `Read-before-write refused create: search results were incomplete (${incompleteQueryReason}), ` +
-        `so all candidate existing concepts could not be fully inspected`,
-      detail: 'search-incomplete',
-      unopened: [],
-    };
-  }
-  const uninspected: string[] = [];
-  const truncated: string[] = [];
-  const unreadable: string[] = [];
-  for (const id of [...seenQueryHitIds].sort()) {
-    const shown = shownById.get(id);
-    if (!shown) {
-      uninspected.push(id);
-    } else if (!shown.exists || typeof shown.content !== 'string' || typeof shown.sha256 !== 'string') {
-      unreadable.push(id);
-    } else if (shown.truncated) {
-      truncated.push(id);
-    }
-  }
-  // The detail names the condition that decides the refusal: a truncated or
-  // unreadable hit cannot be read in full again within this pass, so it
-  // outranks an unopened one. The reason keeps its pre-existing order.
-  const detail: CreateHitInspectionDetail | null =
-    truncated.length > 0 ? 'truncated' : unreadable.length > 0 ? 'unavailable' : uninspected.length > 0 ? 'unopened' : null;
-  if (detail === null) return null;
-  let reason: string;
-  if (uninspected.length > 0) {
-    reason =
-      `Read-before-write required: all returned canonical search hits must be fully inspected via okfy_show ` +
-      `before creating a new concept (uninspected: ${uninspected.join(', ')})`;
-  } else if (truncated.length > 0) {
-    reason =
-      `Read-before-write refused create: returned search hit inspection was truncated at maxShowChars ` +
-      `(truncated: ${truncated.join(', ')})`;
-  } else {
-    reason =
-      `Read-before-write refused create: returned search hit could not be fully inspected via okfy_show ` +
-      `(unavailable: ${unreadable.join(', ')})`;
-  }
-  return { reason, detail, unopened: uninspected };
-}
-
-/**
- * The native pass's refusal of a create under the search-hit rule: a fixed
- * code and detail, and a reason with counts only (the hit IDs are named to
- * the resident in the private corrective round alone, never in a Host log,
- * notice or gap record). The legacy lane keeps its pre-existing reason.
- */
-function createHitInspectionFailure(refusal: CreateHitInspectionRefusal, native: boolean): MemoryReviewFailure {
-  if (!native) return { ok: false, reason: refusal.reason };
-  const reason = refusal.detail === 'unopened'
-    ? `Read-before-write required: ${refusal.unopened.length} returned canonical search hit(s) were not opened via okfy_show before a create`
-    : refusal.detail === 'truncated'
-      ? 'Read-before-write refused create: a returned search hit was truncated at maxShowChars'
-      : refusal.detail === 'unavailable'
-        ? 'Read-before-write refused create: a returned search hit could not be fully read via okfy_show'
-        : 'Read-before-write refused create: search results were incomplete';
-  return { ok: false, nativeFailureCode: 'plan-hits-uninspected', nativeFailureDetail: refusal.detail, reason };
-}
-
-/**
  * Header of the recipe Review guidance section. The guidance follows the
  * Host-owned protocol and is subordinate to it; the Host does not interpret it.
  * Recipe key: prompts.guidanceHeader.
@@ -3093,22 +2999,6 @@ export function nativeLookupAllowanceText(requested: number, readsLeft: number, 
 }
 
 /**
- * The Host's text for the one corrective round after a create refused
- * because returned search hits were never opened (`plan-hits-uninspected`,
- * detail `unopened`): fixed sentences, counts, and the canonical hit IDs the
- * pass's own search returned. Private Review context only.
- */
-export function nativeHitInspectionCorrectionText(unopened: readonly string[], readsLeft: number, roundsLeft: number,
-  p: ReviewPrompts = DEFAULT_REVIEW_PROMPTS): string {
-  return p.text('corrections.hitsUninspected', {
-    count: unopened.length,
-    ids: unopened.join(', '),
-    readsNote: Number.isFinite(readsLeft) ? p.text('corrections.hitsReadsLeft', { readsLeft }) : '',
-    roundsLeft,
-  });
-}
-
-/**
  * nativeReview.compaction: the Host's text for the one corrective round after a plan that updates notes
  * whose read text a fold removed from this pass (`plan-read-evicted`): fixed sentences and the IDs the plan
  * itself named. Nothing of it was written or credited.
@@ -3483,9 +3373,6 @@ async function runReadBeforeWriteReview(params: {
             reason: `Read-before-write refused blind create: ${selectedUpdate.path} exists in bundle`,
           };
         }
-        const inspection = createHitInspection(seenQueryHitIds, shownById, incompleteQueryReason);
-        // A malformed search or a failed/truncated read is still a refusal.
-        if (inspection && inspection.detail !== 'unopened') return createHitInspectionFailure(inspection, true);
         base = 'absent';
       } else {
         if (selectedUpdate.mode !== 'create') {
@@ -3506,8 +3393,6 @@ async function runReadBeforeWriteReview(params: {
             reason: `Read-before-write refused blind create: ${selectedUpdate.path} exists in bundle`,
           };
         }
-        const inspection = createHitInspection(seenQueryHitIds, shownById, incompleteQueryReason);
-        if (inspection) return { ...createHitInspectionFailure(inspection, native !== undefined), ...lateCode(`plan-hits-${inspection.detail}`) };
         base = 'absent';
       }
     } else {
@@ -3555,8 +3440,6 @@ async function runReadBeforeWriteReview(params: {
             reason: `Read-before-write refused blind create: ${selectedUpdate.path} already exists (read with okfy_show and update instead)`,
           };
         }
-        const inspection = createHitInspection(seenQueryHitIds, shownById, incompleteQueryReason);
-        if (inspection) return { ...createHitInspectionFailure(inspection, native !== undefined), ...lateCode(`plan-hits-${inspection.detail}`) };
         base = 'absent';
       }
     }
@@ -4471,8 +4354,7 @@ async function runReadBeforeWriteReview(params: {
             incompleteQueryReason = `query "${result.query}" returned a non-canonical hit ID`;
           }
         }
-        // "omitted" IDs are lower-ranked matches listed for information; a
-        // create does not depend on opening them (createHitInspection).
+        // "omitted" IDs are lower-ranked matches listed for information.
         for (const omittedId of result.omitted ?? []) {
           if (!(typeof omittedId === 'string' && noteId.test(omittedId)) && !incompleteQueryReason) {
             incompleteQueryReason = `query "${result.query}" returned a non-canonical omitted hit ID`;
@@ -4791,21 +4673,6 @@ async function runReadBeforeWriteReview(params: {
           if (code === 'plan-base-mismatch' || code === 'plan-scope-refused') {
             correct(round, code, responseText);
             continue rounds;
-          }
-          // A create refused only because returned search hits were never
-          // opened: nothing was written, and the pass can still mend it if
-          // what is left allows opening every one of them (a lookup round
-          // that is not the last, then a round for the decision) within the
-          // read calls left. A truncated or unreadable hit, an incomplete
-          // search, or too little left is not corrected: the refusal stands.
-          if (code === 'plan-hits-uninspected' && resolved.nativeFailureDetail === 'unopened') {
-            const unopened = createHitInspection(seenQueryHitIds, shownById, incompleteQueryReason)?.unopened ?? [];
-            const readsLeft = rbw.maxReadCalls - readCallsUsed;
-            const roundsLeft = rbw.maxRounds - round;
-            if (unopened.length > 0 && roundsLeft >= 2 && unopened.length <= readsLeft) {
-              correct(round, code, responseText, nativeHitInspectionCorrectionText(unopened, readsLeft, roundsLeft, p));
-              continue rounds;
-            }
           }
           break;
         }

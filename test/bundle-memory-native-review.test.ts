@@ -2498,17 +2498,12 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
       ['wrong create base', 'invalid-decision'],
       ['same active rule with different metadata', 'plan-scope-refused'],
       ['two new leaves with identical bodies', 'plan-scope-refused'],
-      ['mixed notes create', 'plan-hits-uninspected'],
-      ['malformed search', 'plan-hits-uninspected'],
     ] as const)('no effect for %s', async (scenario, reason) => {
       const { h, outcomes } = await setup();
-      const q = h.review.memory.query!.bind(h.review.memory);
-      if (scenario === 'malformed search') h.review.memory.query = async (...args) => ({ ...await q(...args), incomplete: true });
       const updates = [scenario === 'occupied path' ? create(CORE_ID)
         : scenario === 'wrong create base' ? { ...create(), baseSha256: 'f'.repeat(64) }
         : scenario === 'same active rule with different metadata' ? create(path, 'Synthetic core: a fictional test team.')
         : create()];
-      if (scenario === 'mixed notes create') updates.push(create('notes/venue', 'Use Pier Seven.'));
       if (scenario === 'two new leaves with identical bodies') updates.push(create('core/calendar/weekly'));
       const ids = scenario === 'missing absence read' ? [] : updates.filter(u => u.path.startsWith('core/')).map(u => u.path);
       h.scripted.completeReplies.push(read(...ids), plan(...updates));
@@ -2516,6 +2511,20 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
       expect(outcomes).toEqual([reason]);
       expect(h.review.calls.filter(c => c.op === 'write')).toHaveLength(0);
       expect(h.strategy.getReviewedThroughSequence()).toBe(0);
+    });
+
+    // The Host does not require opening the notes hits of the pass before a create, nor a complete search.
+    test.each(['mixed notes create', 'incomplete search'] as const)('%s with 15 notes hits unopened is written and credited', async scenario => {
+      const { h, outcomes } = await setup();
+      const q = h.review.memory.query!.bind(h.review.memory);
+      if (scenario === 'incomplete search') h.review.memory.query = async (...args) => ({ ...await q(...args), incomplete: true });
+      const updates = scenario === 'mixed notes create' ? [create(), create('notes/venue', 'Use Pier Seven.')] : [create()];
+      h.scripted.completeReplies.push(read(path), plan(...updates));
+      await h.fw.maintenanceTick();
+      expect(outcomes).toEqual(['credited']);
+      expect(h.review.calls.filter(c => c.op === 'write').map(c => c.arg)).toEqual(updates.map(u => u.path));
+      expect(h.review.calls.filter(c => c.op === 'show').map(c => c.arg)).toEqual([path]);
+      expect(h.strategy.getReviewedThroughSequence()).toBeGreaterThan(0);
     });
 
     test.each(['active', 'pending', 'refine', 'stale'] as const)('existing rule with a pending generation: %s', async scenario => {
@@ -2759,15 +2768,16 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
       expect(h.strategy.getReviewedThroughSequence()).toBe(0);
     }, 30_000);
 
-    // a create refused because returned search hits were never
-    // opened is named (plan-hits-uninspected) and, where what is left allows
-    // opening them, answered with the pass's one correction. The hit IDs are
-    // named to the resident in the private Review context only.
+    // A create does not depend on which search hits of the pass were opened:
+    // the protocol asks the resident to open every page a new page might
+    // duplicate, and the Host no longer refuses a create past a hit that was
+    // never opened (or read only in part, or a search that came back
+    // incomplete). The hit IDs still reach the private Review context only.
     describe('a create past unopened search hits', () => {
       const HIT = 'notes/unopened-canary-hit';
-      // A second shown result: two "results" hits are what the read-before-create rule requires.
+      // A second shown result.
       const HIT2 = 'notes/another-canary-hit';
-      // Listed as "omitted" (lower-ranked): never a required read before a create.
+      // Listed as "omitted" (lower-ranked).
       const OMITTED = 'notes/omitted-canary-hit';
       const NEW = 'notes/thursday-rule';
       const BODY = '---\ntype: Memory\ntitle: Thursday rule\ndescription: Synthetic.\n---\nMeetings are on Thursdays (User).\n';
@@ -2801,7 +2811,7 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
        * Nothing but the private Review rounds carries a hit ID: no log line,
        * notice, stored state or ordinary request. (A credited plan's pending
        * generation keeps its pre-existing provenance of the notes it read,
-       * `id@sha256`; that record is not this refusal's and is left aside.)
+       * `id@sha256`; that record is left aside.)
        */
       async function hitIdsStayPrivate(h: H, lines: string[]) {
         const ordinary = await realWake(h, 'Next question.');
@@ -2817,28 +2827,21 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
         }
       }
 
-      test('lookup, lookup, then a create past unopened hits: one correction names them privately; the resident opens them and the create is written once and credited', async () => {
+      test('a create while no search hit was opened is written once and credited, with no correction', async () => {
         const h = await harness({ nativeReview: { startHeadroomTokens: 500_000 } });
         await h.say('The fictional team now meets on Thursdays.');
         gitBundle(h);
         landingWrites(h);
         hits(h);
         const stages = stagedOf(h);
-        h.scripted.completeReplies.push(search, search, create, open([HIT, HIT2]), create);
+        h.scripted.completeReplies.push(search, create);
         const lines = await warned(() => h.fw.maintenanceTick());
-        expect(stages).toEqual([{ code: 'credited', stage: { correction: 'plan-hits-uninspected' } }]);
+        expect(stages).toEqual([{ code: 'credited', stage: {} }]);
         expect(lines).toEqual([]);
-        expect(reviewRequests(h)).toHaveLength(5);
-        expect(sent(h, 2)).not.toContain('Your last reply could not be used');
-        // The corrective round: the refused plan as the resident's turn, then the Host's text naming the unopened IDs (sorted) and what is left.
-        expect(sent(h, 3)).toContain('Your last reply could not be used: it creates a new notes/ page that may duplicate a page your search returned');
-        expect(sent(h, 3)).toContain(`a page your search returned and you did not open: ${HIT2}, ${HIT}.`);
-        expect(sent(h, 3)).toContain('(2 reads; 6 remain)');
-        expect(sent(h, 3)).toContain('3 rounds left; this is the only correction.');
-        // Nothing of the refused plan was written; the replacement is revalidated and written once.
-        // The omitted ID was never opened: only the hits shown in "results" are required reads.
-        expect(h.review.calls.map((c) => `${c.op}:${c.arg}`)).toEqual(
-          ['query:meetings', 'query:meetings', `show:${HIT}`, `show:${HIT2}`, `write:${NEW}`]);
+        expect(reviewRequests(h)).toHaveLength(2);
+        expect(h.scripted.completeReplies).toHaveLength(0);
+        expect(sent(h, 1)).not.toContain('Your last reply could not be used');
+        expect(h.review.calls.map((c) => `${c.op}:${c.arg}`)).toEqual(['query:meetings', `write:${NEW}`]);
         expect(readFileSync(join(h.dir, 'bundle', NEW + '.md'), 'utf8')).toBe(BODY);
         expect(h.strategy.getReviewedThroughSequence()).toBe(h.cm.getAllMessages().at(-1)!.sequence);
         expect(h.strategy.getState().pendingGeneration).toMatchObject({ gen: 1 });
@@ -2846,56 +2849,20 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
       }, 30_000);
 
       test.each([
-        ['the last round', { maxRounds: 3 }],
-        ['one round left (no room to open the hits and then decide)', { maxRounds: 4 }],
-        ['fewer read calls left than unopened hits', { maxReadCalls: 3 }],
-      ] as const)('no correction with %s: the refusal stands, named plan-hits-uninspected/unopened without the IDs; nothing written or credited', async (_name, readBeforeWrite) => {
-        const h = await harness({ readBeforeWrite, nativeReview: { startHeadroomTokens: 500_000 } });
-        await h.say('The fictional team now meets on Thursdays.');
-        hits(h);
-        const stages = stagedOf(h);
-        h.scripted.completeReplies.push(search, search, create, open([HIT, HIT2]), create);
-        const lines = await warned(() => h.fw.maintenanceTick());
-        expect(stages).toEqual([{ code: 'plan-hits-uninspected', stage: { detail: 'unopened', round: 3 } }]);
-        expect(lines).toEqual([expect.stringMatching(
-          /^\[bundle-memory\] native review pass failed: plan-hits-uninspected detail=unopened round=3 pass=\d+$/)]);
-        expect(reviewRequests(h)).toHaveLength(3);
-        expect(h.scripted.completeReplies).toHaveLength(2);
-        expect(h.review.calls.map((c) => c.op)).toEqual(['query', 'query']);
-        expect(h.notices.find((n) => n.kind === REVIEW_PASS_FAILED_KIND)?.data).toEqual(
-          { code: 'plan-hits-uninspected', category: 'plan-refused', detail: 'unopened' });
-        expect(h.strategy.getReviewedThroughSequence()).toBe(0);
-        expect(h.strategy.getState().pendingGeneration).toBeNull();
-        await hitIdsStayPrivate(h, lines);
-      }, 30_000);
-
-      test('a spent correction is not given again: the create past unopened hits then ends the pass', async () => {
-        const h = await harness({ nativeReview: { startHeadroomTokens: 500_000 } });
-        await h.say('The fictional team now meets on Thursdays.');
-        hits(h);
-        const stages = stagedOf(h);
-        h.scripted.completeReplies.push(() => text('not a decision'), search, create, open([HIT, HIT2]), create);
-        await h.fw.maintenanceTick();
-        expect(stages).toEqual([{ code: 'plan-hits-uninspected',
-          stage: { detail: 'unopened', round: 3, correction: 'invalid-decision-no-json-object' } }]);
-        expect(reviewRequests(h)).toHaveLength(3);
-        expect(sent(h, 2)).not.toContain('plan-hits-uninspected');
-        expect(h.review.calls.map((c) => c.op)).toEqual(['query']);
-        expect(h.strategy.getReviewedThroughSequence()).toBe(0);
-      }, 30_000);
-
-      test.each([
+        ['some-opened', 'one shown result opened, the other never'],
         ['truncated', 'a returned hit read only up to maxShowChars'],
-        ['truncated-and-unopened', 'one hit truncated, the other never opened'],
         ['unavailable', 'a returned hit that shows as missing'],
-        ['search-incomplete', 'a malformed search result, even with every hit and the omitted ID opened'],
-      ] as const)('no correction for %s (%s): the refusal is classified truthfully and stands; nothing written or credited', async (site) => {
+        ['search-incomplete', 'a malformed search result'],
+        ['capped-and-incomplete', 'a capped search that is also malformed'],
+      ] as const)('%s (%s) does not decide a create: it is written once and credited', async (site) => {
         const h = await harness({ nativeReview: { startHeadroomTokens: 500_000 } });
         await h.say('The fictional team now meets on Thursdays.');
-        hits(h, { incomplete: site === 'search-incomplete' });
+        gitBundle(h);
+        landingWrites(h);
+        hits(h, { incomplete: site === 'search-incomplete' || site === 'capped-and-incomplete', capped: site === 'capped-and-incomplete' });
         const show = h.review.memory.show!;
         h.review.memory.show = async (id, o) => {
-          if (id === HIT && site.startsWith('truncated')) {
+          if (id === HIT && site === 'truncated') {
             h.review.calls.push({ op: 'show', arg: id });
             return { id, exists: true, content: 'Synthetic part', sha256: digest('Synthetic whole'), truncated: true };
           }
@@ -2906,40 +2873,20 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
           return show(id, o);
         };
         const stages = stagedOf(h);
-        const shows = site === 'search-incomplete' ? [HIT, HIT2, OMITTED] : site === 'truncated-and-unopened' ? [HIT] : [HIT, HIT2];
-        h.scripted.completeReplies.push(open(shows, true), create, open([HIT2]), create);
+        const shows = site === 'some-opened' ? [HIT] : [HIT, HIT2];
+        h.scripted.completeReplies.push(open(shows, true), create);
         await h.fw.maintenanceTick();
-        const detail = site === 'truncated-and-unopened' ? 'truncated' : site;
-        expect(stages).toEqual([{ code: 'plan-hits-uninspected', stage: { detail, round: 2 } }]);
+        expect(stages).toEqual([{ code: 'credited', stage: {} }]);
         expect(reviewRequests(h)).toHaveLength(2);
-        expect(h.review.calls.some((c) => c.op === 'write')).toBe(false);
-        expect(existsSync(join(h.dir, 'bundle', NEW + '.md'))).toBe(false);
-        expect(h.notices.find((n) => n.kind === REVIEW_PASS_FAILED_KIND)?.data).toEqual(
-          { code: 'plan-hits-uninspected', category: 'plan-refused', detail });
-        expect(h.strategy.getReviewedThroughSequence()).toBe(0);
-      }, 30_000);
-
-      test('after the correction, an unconfirmed write of the replacement halts the pass: dispatched once, never repeated, nothing credited', async () => {
-        const h = await harness({ nativeReview: { startHeadroomTokens: 500_000 } });
-        await h.say('The fictional team now meets on Thursdays.');
-        hits(h);
-        let writes = 0;
-        h.review.memory.write = async () => { writes++; throw new OkfyWriteAmbiguousError('synthetic-op', 'lost receipt'); };
-        const stages = stagedOf(h);
-        h.scripted.completeReplies.push(search, create, open([HIT, HIT2]), create, create);
-        await h.fw.maintenanceTick();
-        expect(stages.map((s) => s.code)).toEqual(['write-unconfirmed']);
-        expect(stages[0]!.stage?.correction).toBe('plan-hits-uninspected');
-        expect(writes).toBe(1);
-        expect(reviewRequests(h)).toHaveLength(4);
-        expect(h.scripted.completeReplies).toHaveLength(1);
-        expect(h.coordinator.hasUnreconciledWrite()).toBe(true);
-        expect(h.strategy.getReviewedThroughSequence()).toBe(0);
-        expect(h.strategy.getState().pendingGeneration).toBeNull();
+        expect(h.review.calls.map((c) => `${c.op}:${c.arg}`)).toEqual(
+          ['query:meetings', ...shows.map((id) => `show:${id}`), `write:${NEW}`]);
+        expect(readFileSync(join(h.dir, 'bundle', NEW + '.md'), 'utf8')).toBe(BODY);
+        expect(h.notices.some((n) => n.kind === REVIEW_PASS_FAILED_KIND)).toBe(false);
+        expect(h.strategy.getReviewedThroughSequence()).toBe(h.cm.getAllMessages().at(-1)!.sequence);
       }, 30_000);
 
       // a capped search is a valid bounded result, not incomplete evidence.
-      test('a capped search: the cap reaches the Review as a caveat; once every shown result is read in full the create is written, the omitted ID never opened', async () => {
+      test('a capped search: the cap reaches the Review as a caveat; the create is written, the omitted ID never opened', async () => {
         const h = await harness({ nativeReview: { startHeadroomTokens: 500_000 } });
         await h.say('The fictional team now meets on Thursdays.');
         gitBundle(h);
@@ -2950,7 +2897,7 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
         await h.fw.maintenanceTick();
         expect(stages).toEqual([{ code: 'credited', stage: {} }]);
         expect(reviewRequests(h)).toHaveLength(2);
-        // The lookup results the Review decided on carry the cap and its caveat; no refusal was needed.
+        // The lookup results the Review decided on carry the cap and its caveat.
         expect(sent(h, 1)).toContain('\\"capped\\":true');
         expect(sent(h, 1)).toContain('synthetic capped note: more matching notes may exist');
         expect(sent(h, 1)).not.toContain('Your last reply could not be used');
@@ -2958,32 +2905,6 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
           ['query:meetings', `show:${HIT}`, `show:${HIT2}`, `write:${NEW}`]);
         expect(readFileSync(join(h.dir, 'bundle', NEW + '.md'), 'utf8')).toBe(BODY);
         expect(h.strategy.getReviewedThroughSequence()).toBe(h.cm.getAllMessages().at(-1)!.sequence);
-      }, 30_000);
-
-      test('a capped search does not lift the rule for shown results: a create with a shown result unopened is refused; nothing written or credited', async () => {
-        const h = await harness({ readBeforeWrite: { maxRounds: 2 }, nativeReview: { startHeadroomTokens: 500_000 } });
-        await h.say('The fictional team now meets on Thursdays.');
-        hits(h, { capped: true });
-        const stages = stagedOf(h);
-        h.scripted.completeReplies.push(open([HIT], true), create);
-        await h.fw.maintenanceTick();
-        expect(stages).toEqual([{ code: 'plan-hits-uninspected', stage: { detail: 'unopened', round: 2 } }]);
-        expect(h.review.calls.map((c) => `${c.op}:${c.arg}`)).toEqual(['query:meetings', `show:${HIT}`]);
-        expect(existsSync(join(h.dir, 'bundle', NEW + '.md'))).toBe(false);
-        expect(h.strategy.getReviewedThroughSequence()).toBe(0);
-      }, 30_000);
-
-      test('a capped search that is also malformed stays incomplete: the create is refused even with every shown result and the omitted ID read', async () => {
-        const h = await harness({ nativeReview: { startHeadroomTokens: 500_000 } });
-        await h.say('The fictional team now meets on Thursdays.');
-        hits(h, { capped: true, incomplete: true });
-        const stages = stagedOf(h);
-        h.scripted.completeReplies.push(open([HIT, HIT2, OMITTED], true), create, create);
-        await h.fw.maintenanceTick();
-        expect(stages).toEqual([{ code: 'plan-hits-uninspected', stage: { detail: 'search-incomplete', round: 2 } }]);
-        expect(h.review.calls.some((c) => c.op === 'write')).toBe(false);
-        expect(existsSync(join(h.dir, 'bundle', NEW + '.md'))).toBe(false);
-        expect(h.strategy.getReviewedThroughSequence()).toBe(0);
       }, 30_000);
     });
 
@@ -18047,9 +17968,9 @@ describe.if(HAS_SHARED_ROUND)('bounded failure-boundary diagnostics, credit-unpr
     offered.scripted.completeReplies.push(
       json({ action: 'lookup', queries: [{ text: 'meetings' }] }), // NOTE returned in results, NOT opened
       json({
-        action: 'plan', summary: 'offered create past unopened hit', candidates: ['gate'],
+        action: 'plan', summary: 'offered create of an existing hit', candidates: ['gate'],
         updates: [
-          { path: 'notes/offered-1', mode: 'create', baseSha256: 'absent', content: 'Offered 1.' },
+          { path: NOTE, mode: 'create', baseSha256: 'absent', content: 'Offered 1.' },
           { path: 'notes/offered-2', mode: 'create', baseSha256: 'absent', content: 'Offered 2.' },
         ],
       }),
