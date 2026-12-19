@@ -24,6 +24,28 @@ have one implementation in Membrane. Authentication retries happen there only
 for HTTP 401, once per request, before any streamed output. A 403 is surfaced
 without forcing a token refresh.
 
+## Codex subscription and native Memory Review
+
+Use the `openai-codex` provider with Fast mode off. For a local subscription,
+complete device login in the agent's own `CODEX_HOME` and leave both
+`CODEX_GATE_TOKEN` and `CODEX_BASE_URL` unset. A fixed Gate token and its
+matching URL remain supported as a separate route.
+
+On startup, when a recipe extension uses private provider attempts (the
+bundle-memory extension's native Review, `nativeReview.enabled`), the Host
+checks for a signed-in ChatGPT account through the app-server without
+prompting. This lets a resumed agent review pending history before the first
+new message. Ordinary calls and operator actions can still log in and
+refresh.
+
+Each private round uses the current access token and account ID together
+from the agent's in-memory snapshot. It never waits for a login, reads a
+credential file or starts a refresh. Account changes, logout, a new
+acquisition and app-server shutdown invalidate the snapshot. Without an
+available snapshot the round fails before sending. A private 401 ends the
+round without replay. Complete login or refresh through the ordinary
+route before trying again. A failed round receives no Review credit.
+
 ## Companion dependency
 
 The shared transport ships in `@animalabs/membrane` 0.5.85
