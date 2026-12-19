@@ -14,9 +14,11 @@ import {
 } from '../extensions/bundle-memory/review-hold-routes.js';
 import type { McplServerConfig } from '@animalabs/agent-framework';
 import {
-  emptyExtensionRegistry, isolateTools, requestGuardHooks, type ExtensionRegistry, type PrivateProviderAttempts, type RequestGuard,
-  type ToolIsolationResult,
+  emptyExtensionRegistry, isolateTools, requestGuardHooks, type ExtensionRegistry, type NoticeHomeClass,
+  type PrivateProviderAttempts, type RequestGuard, type ToolIsolationResult, type WebNoticeRenderer,
 } from '../src/extensions.js';
+import { register } from '../extensions/bundle-memory/index.js';
+import type { ExtensionApi as ExtensionApiCopy } from '../extensions/bundle-memory/host-api.js';
 import { extensionRecipeFault } from '../src/extension-recipe-check.js';
 import { loadRecipeDetailed, loadSavedRecipeDetailed, type Recipe } from '../src/recipe.js';
 import {
@@ -85,6 +87,29 @@ export function isolateWith(registry: ExtensionRegistry, ...args: [Recipe, McplS
   const result = isolateTools(registry, ...args);
   if (!result) throw new Error('the extensions registered no tool isolation');
   return result;
+}
+
+/**
+ * The notices the extension's register() gives the host: its Web UI notices
+ * (as the host keeps them by kind, a `<kind>-clear` key where a renderer takes
+ * its clear too: WebUiModule's `webNotices`) and its service home classes
+ * (NoticesModule's `homeClasses`).
+ */
+export function bundleMemoryNotices(): { webNotices: Map<string, WebNoticeRenderer>; homeClasses: Map<string, NoticeHomeClass> } {
+  const webNotices = new Map<string, WebNoticeRenderer>();
+  const homeClasses = new Map<string, NoticeHomeClass>();
+  const api: ExtensionApiCopy = {
+    registerRequestGuard() {}, registerToolIsolation() {}, registerRecipeValidator() {}, registerStrategy() {}, registerModule() {},
+    registerWebRoute() {},
+    registerWebNotice(kind, render, options) {
+      webNotices.set(kind, render as WebNoticeRenderer);
+      if (options?.clear === true) webNotices.set(`${kind}-clear`, render as WebNoticeRenderer);
+    },
+    registerNoticeHomeClass(kind, homeClass) { homeClasses.set(kind, homeClass as NoticeHomeClass); },
+  };
+  register(api, { bundlePath: '/tmp/bundle', dnaSha256: 'b'.repeat(64), readBeforeWrite: { enabled: true },
+    nativeReview: { enabled: true, v1Window: true, v1AutoStart: true } });
+  return { webNotices, homeClasses };
 }
 
 /**

@@ -14,7 +14,7 @@
 // handed to the coordinator as the strategy does for a non-withdrawn failure.
 // The browser's Solid strip is not rendered: App.tsx's generic ops path shows
 // the frame's message, which the server has already replaced.
-import './bundle-memory-host.js';
+import { bundleMemoryNotices } from './bundle-memory-host.js';
 import { afterEach, describe, expect, test } from 'bun:test';
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
@@ -422,6 +422,8 @@ async function fixture() {
   const notices = new NoticesModule({
     agentName: AGENT, home: binding,
     homeRuntime: { directory: join(dir, 'home'), instanceId: 'fixture-instance', sendTimeoutMs: 30_000 },
+    // The extension's Memory Review classes, as its register() gives them to the host (registerNoticeHomeClass).
+    homeClasses: bundleMemoryNotices().homeClasses,
   });
   const fw = await AgentFramework.create({
     storePath: join(dir, 'store'),
@@ -440,6 +442,8 @@ async function fixture() {
   notices.setFramework(fw);
   const web: ObservedHost = await startObservedHost({
     grants: { watcher: ['messages'] },
+    // The extension's Web UI notices, as its register() gives them to the host (registerWebNotice).
+    config: { webNotices: bundleMemoryNotices().webNotices },
     framework: { onTrace: (l: (e: Record<string, unknown>) => void) => fw.onTrace(l as never) },
   });
   stops.push(() => web.stop());
@@ -492,9 +496,7 @@ const notice = (p: { call: ToolCall }) => {
 };
 
 describe('Native Memory Review pass failures: service home and WebUI ops (offline fixture)', () => {
-  // The service home's own Memory Review classes (src/modules/notice-home.ts on the bundle-memory branch) are not in
-  // this host: no extension hook reaches the notice home yet, so it shows these alerts as any unknown kind.
-  test.skip('a real runner failure → fixed-text Home warning + WebUI row; repeats coalesce; a credited pass clears; the uncertain-write stop is an error', async () => {
+  test('a real runner failure → fixed-text Home warning + WebUI row; repeats coalesce; a credited pass clears; the uncertain-write stop is an error', async () => {
     const f = await fixture();
     await f.settle();
     const startup = f.posts.length;

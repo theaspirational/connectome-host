@@ -11,7 +11,7 @@
 // emitted through the same coordinator with the strategy's code and figure
 // fields. The browser's Solid strip is not rendered: the client side is the
 // shared trace dispatch (applyTrace) and the classifier App.tsx calls.
-import './bundle-memory-host.js';
+import { bundleMemoryNotices } from './bundle-memory-host.js';
 import { afterEach, describe, expect, test } from 'bun:test';
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
@@ -120,6 +120,8 @@ async function fixture() {
   const notices = new NoticesModule({
     agentName: AGENT, home: binding,
     homeRuntime: { directory: join(dir, 'home'), instanceId: 'fixture-instance', sendTimeoutMs: 30_000 },
+    // The extension's Memory Review classes, as its register() gives them to the host (registerNoticeHomeClass).
+    homeClasses: bundleMemoryNotices().homeClasses,
   });
   const fw = await AgentFramework.create({
     storePath: join(dir, 'store'),
@@ -143,6 +145,8 @@ async function fixture() {
   // WebUI: the real module, fed by the real framework's trace stream.
   const web: ObservedHost = await startObservedHost({
     grants: { watcher: ['messages'] },
+    // The extension's Web UI notices, as its register() gives them to the host (registerWebNotice).
+    config: { webNotices: bundleMemoryNotices().webNotices },
     framework: { onTrace: (l: (e: Record<string, unknown>) => void) => fw.onTrace(l as never) },
   });
   stops.push(() => web.stop());
@@ -225,9 +229,7 @@ const notice = (p: { call: ToolCall }) => {
 };
 
 describe('Native Memory Review budget notices: service home and WebUI ops (offline fixture)', () => {
-  // The service home's own Memory Review classes (src/modules/notice-home.ts on the bundle-memory branch) are not in
-  // this host: no extension hook reaches the notice home yet, so it shows these alerts as any unknown kind.
-  test.skip('blocked → fixed-text error (Home incidents + status, WebUI ops); crossing → per-pass Home warning before send; clear and ordinary kinds kept', async () => {
+  test('blocked → fixed-text error (Home incidents + status, WebUI ops); crossing → per-pass Home warning before send; clear and ordinary kinds kept', async () => {
     const f = await fixture();
     await f.settle();
     const startupPosts = f.posts.length; // the home's own startup status
@@ -405,9 +407,7 @@ describe('Native Memory Review budget notices: service home and WebUI ops (offli
 });
 
 describe('Native Memory Review automatic start: service home announcement (offline fixture)', () => {
-  // The service home's own Memory Review classes (src/modules/notice-home.ts on the bundle-memory branch) are not in
-  // this host: no extension hook reaches the notice home yet, so it shows these alerts as any unknown kind.
-  test.skip('each actual automatic start posts once with its fixed reason only (no producer text, no status, nothing active); an unknown reason stays an ordinary alert', async () => {
+  test('each actual automatic start posts once with its fixed reason only (no producer text, no status, nothing active); an unknown reason stays an ordinary alert', async () => {
     const f = await fixture();
     await f.settle();
     const before = f.posts.length;
@@ -442,9 +442,7 @@ describe('Native Memory Review automatic start: service home announcement (offli
 });
 
 describe('Native Memory Review pressure episode end: service home announcement (offline fixture)', () => {
-  // The service home's own Memory Review classes (src/modules/notice-home.ts on the bundle-memory branch) are not in
-  // this host: no extension hook reaches the notice home yet, so it shows these alerts as any unknown kind.
-  test.skip('finished and failed (gap, held) post once each with fixed text and safe numbers only; a mismatched or unknown cause is not classified', async () => {
+  test('finished and failed (gap, held) post once each with fixed text and safe numbers only; a mismatched or unknown cause is not classified', async () => {
     const f = await fixture();
     await f.settle();
     const before = f.posts.length;
@@ -580,9 +578,7 @@ describe('modules.notices.home recipe (notices only)', () => {
 });
 
 describe('v1 ordinary admission hold: service home warning (offline fixture)', () => {
-  // The service home's own Memory Review classes (src/modules/notice-home.ts on the bundle-memory branch) are not in
-  // this host: no extension hook reaches the notice home yet, so it shows these alerts as any unknown kind.
-  test.skip('ordinary-admission-held is a plain warning with the estimate, cap and limit (not "Unrecognized warning"); the budget clear closes it', async () => {
+  test('ordinary-admission-held is a plain warning with the estimate, cap and limit (not "Unrecognized warning"); the budget clear closes it', async () => {
     const f = await fixture();
     await f.settle();
     const before = f.posts.length;
@@ -634,9 +630,7 @@ describe('v1 ordinary admission hold: service home warning (offline fixture)', (
 });
 
 describe('credit-unproven: service home warning and WebUI ops (offline fixture)', () => {
-  // The service home's own Memory Review classes (src/modules/notice-home.ts on the bundle-memory branch) are not in
-  // this host: no extension hook reaches the notice home yet, so it shows these alerts as any unknown kind.
-  test.skip('credit-unproven renders fixed Home warning + WebUI ops text instead of Unrecognized warning, strips content/IDs, and clears on budget-clear', async () => {
+  test('credit-unproven renders fixed Home warning + WebUI ops text instead of Unrecognized warning, strips content/IDs, and clears on budget-clear', async () => {
     const f = await fixture();
     await f.settle();
     const before = f.posts.length;
@@ -726,9 +720,7 @@ describe('credit-unproven: service home warning and WebUI ops (offline fixture)'
 });
 
 describe('Review-finished confirmed effect counts: Home, WebUI and legacy compatibility (offline fixture)', () => {
-  // The service home's own Memory Review classes (src/modules/notice-home.ts on the bundle-memory branch) are not in
-  // this host: no extension hook reaches the notice home yet, so it shows these alerts as any unknown kind.
-  test.skip('distinguishes confirmed writes, confirmed no-change, and unknown/legacy/partial payloads without leaking content or IDs', async () => {
+  test('distinguishes confirmed writes, confirmed no-change, and unknown/legacy/partial payloads without leaking content or IDs', async () => {
     const f = await fixture();
     await f.settle();
     const before = f.posts.length;

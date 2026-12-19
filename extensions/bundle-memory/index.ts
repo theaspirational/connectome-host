@@ -13,6 +13,7 @@ import { REVIEW_HOLDS_ROUTE, REVIEW_RECONCILE_ROUTE, reviewHoldsRoute, reviewRec
 import { REVIEW_BUDGET_KIND, REVIEW_OVER_LIMIT_KIND, reviewBudgetNotice, withReviewBudgetText } from './notices/review-budget-notice.js';
 import { REVIEW_PASS_FAILED_KIND, REVIEW_WRITE_UNCERTAIN_KIND, withReviewPassText } from './notices/review-pass-notice.js';
 import { REVIEW_FAILED_KIND, REVIEW_FINISHED_KIND, REVIEW_STARTED_KIND, withReviewEpisodeText } from './notices/review-start-notice.js';
+import { memoryReviewHomeClasses } from './notices/home-classes.js';
 
 export { BundleMemoryCoordinator, DEFAULT_REVIEW_WRITE_ALERT_KIND, type UnreconciledReviewWrite } from './coordinator.js';
 export {
@@ -84,6 +85,10 @@ export function register(api: ExtensionApi, rawConfig: Record<string, unknown>):
   api.registerWebNotice(REVIEW_WRITE_UNCERTAIN_KIND, (alert) => rendered(alert, withReviewPassText), { clear: true });
   for (const kind of [REVIEW_STARTED_KIND, REVIEW_FINISHED_KIND, REVIEW_FAILED_KIND]) {
     api.registerWebNotice(kind, (alert) => rendered(alert, withReviewEpisodeText));
+  }
+  // The service home tells the same Review alerts under its own Memory Review names, with fixed text.
+  if (typeof api.registerNoticeHomeClass === 'function') {
+    for (const [kind, homeClass] of memoryReviewHomeClasses()) api.registerNoticeHomeClass(kind, homeClass);
   }
 
   api.registerRequestGuard(raw => coordinator.assertProviderPack(raw));

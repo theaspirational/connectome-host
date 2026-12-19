@@ -100,6 +100,47 @@ export type WebNoticeRenderer = (alert: OpsAlertView) => WebNotice | null;
 
 export type WebRouteHandler = (req: Request) => Response | Promise<Response>;
 
+/** An `ops:alert` as a service home class reads it. */
+export interface NoticeHomeAlert {
+  kind: string;
+  agentName: string | null;
+  message: string;
+  data?: Record<string, unknown>;
+}
+
+/** Plain JSON values kept on the service home's record. */
+export type NoticeHomeDetail = string | number | boolean | null | NoticeHomeDetail[] | { [key: string]: NoticeHomeDetail };
+
+/** What an alert of a service home class is. */
+export interface NoticeHomeClassified {
+  name: string;
+  mode: 'incident' | 'announcement';
+  identity?: string;
+  detail?: NoticeHomeDetail;
+}
+
+/** What a `<kind>-clear` alert closes. */
+export interface NoticeHomeClassClear {
+  closes: string[] | '*';
+  detail?: NoticeHomeDetail;
+}
+
+/** A record of a service home class, as its text reads it. */
+export interface NoticeHomeClassRecord {
+  phase: 'incident' | 'recovery-observed';
+  name: string;
+  identity: string;
+  detail?: NoticeHomeDetail;
+}
+
+/** A class of ops alerts for the host's service home (ExtensionApi.registerNoticeHomeClass). */
+export interface NoticeHomeClass {
+  classify(alert: NoticeHomeAlert): NoticeHomeClassified | null;
+  clear?(alert: NoticeHomeAlert): NoticeHomeClassClear | null;
+  covers?(alert: NoticeHomeAlert, incident: NoticeHomeClassRecord): boolean;
+  text(record: NoticeHomeClassRecord): string | null;
+}
+
 /** One private provider attempt, as the host's log wrappers fill it in. */
 export interface PrivateProviderAttempt {
   readonly label: string;
@@ -148,6 +189,8 @@ export interface ExtensionApi {
   registerStrategy(type: string, factory: (ctx: StrategyFactoryContext) => ContextStrategy): void;
   registerModule(factory: (ctx: ModuleFactoryContext) => Module): void;
   registerWebRoute(path: string, handler: WebRouteHandler): void;
+  /** Absent on a host whose service home takes no classes. */
+  registerNoticeHomeClass?(kind: string, homeClass: NoticeHomeClass): void;
   /** Absent on a host that has no private provider attempts. */
   usePrivateProviderAttempts?(): PrivateProviderAttempts;
 }

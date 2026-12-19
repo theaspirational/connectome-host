@@ -40,7 +40,7 @@ function recordingApi() {
   const seen = {
     guards: 0, isolations: 0, validators: [] as Array<(ctx: Ext.RecipeValidatorContext) => string | undefined>,
     notices: new Map<string, { render: Ext.WebNoticeRenderer; clear: boolean }>(), strategies: [] as string[], modules: 0,
-    routes: [] as string[], privateAttempts: 0,
+    routes: [] as string[], privateAttempts: 0, homeClasses: new Map<string, Ext.NoticeHomeClass>(),
   };
   const api: Ext.ExtensionApi = {
     registerRequestGuard: () => { seen.guards++; },
@@ -50,6 +50,7 @@ function recordingApi() {
     registerStrategy: (type) => { seen.strategies.push(type); },
     registerModule: () => { seen.modules++; },
     registerWebRoute: (path) => { seen.routes.push(path); },
+    registerNoticeHomeClass: (kind, homeClass) => { seen.homeClasses.set(kind, homeClass); },
     usePrivateProviderAttempts: () => { seen.privateAttempts++; return hostPrivateAttempts; },
   };
   return { api, seen };
@@ -71,6 +72,25 @@ describe('register: the hooks that replaced the host\'s bundle-memory code', () 
       ['bundle-native-review-finished', false],
       ['bundle-native-review-failed', false],
     ]);
+    // The service home tells the same Review alerts, and the incomplete-evidence credit, under its Memory Review names.
+    expect([...seen.homeClasses.keys()]).toEqual([
+      'bundle-native-review-budget',
+      'bundle-native-review-over-configured-limit',
+      'bundle-native-review-pass-failed',
+      'bundle-review-write-uncertain',
+      'bundle-native-review-started',
+      'bundle-native-review-finished',
+      'bundle-native-review-failed',
+      'bundle-native-review-evidence-incomplete',
+    ]);
+  });
+
+  test('on a host whose service home takes no classes, register() asks for none', () => {
+    const { api, seen } = recordingApi();
+    delete (api as { registerNoticeHomeClass?: unknown }).registerNoticeHomeClass;
+    register(api, CONFIG);
+    expect(seen.homeClasses.size).toBe(0);
+    expect(seen.modules).toBe(1);
   });
 
   test('the Review budget notices show as the Web UI showed them: fixed text and figures, a crossing off the strip, a blocked Review as an error', () => {
