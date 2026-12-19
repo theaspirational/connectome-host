@@ -46,6 +46,8 @@ import { CredentialMonitor } from './credential-state.js';
 import { AnthropicOAuthCredentials } from './anthropic-credentials.js';
 import { LoggingProviderAdapter } from './logging-provider-wrapper.js';
 import { openProviderRoute, type ProviderRoute, type ProviderRouteSpec } from './provider-route.js';
+import { hostMembraneRegistry, registerPrivateAttemptView } from './private-provider-attempt.js';
+import { supportsPrivateAttemptView } from './private-attempt-view.js';
 import { mockAdapterConfig } from './mock-provider.js';
 import { gateTelemetryHeaders, stampedTrigger, type TurnTrigger } from './gate-telemetry.js';
 import { LoggingBedrockAdapter } from './logging-bedrock-adapter.js';
@@ -1305,17 +1307,31 @@ async function main() {
 
   // The extensions loaded above, before the Membrane, which runs their request guards.
   activeRequestGuards = extensions.requestGuards;
+  const formatter = recipeFormatter(recipe, provider, resolveModel(recipe));
   const membrane = new Membrane(adapter, {
     // Only with a guard: membrane reports a hooked round's fidelity as unknown.
     ...(extensions.requestGuards.length > 0 ? requestGuardHooks(() => activeRequestGuards) : {}),
     retry: hostMembraneRetry(recipe.agent.retry),
-    formatter: recipeFormatter(recipe, provider, resolveModel(recipe)),
+    formatter,
     ...membraneCachingOverride(recipe, resolveModel(recipe)),
     // membrane sends this participant's messages as assistant turns for a
     // request that names no assistant participant ('Claude' otherwise), and the
     // API refuses a tool_use block in a user turn.
     assistantParticipant: agentName,
+    // Read only for pricing: answers nothing outside a private provider
+    // attempt (membrane's own pricing and warnings stand), and keeps a
+    // private attempt's served-model string out of the unpriced-model
+    // warning (private-provider-attempt.ts).
+    registry: hostMembraneRegistry(),
   });
+  // Private provider attempts (ExtensionApi.usePrivateProviderAttempts) are
+  // supported on this Membrane's LoggingProviderAdapter path over an adapter
+  // that proves a finished response (Codex / OpenAI Responses) and its
+  // native-formatter LoggingAnthropicAdapter path, whose only request hooks
+  // are the extensions' refusal guards; other paths (Bedrock, Anthropic XML,
+  // openrouter, openai-compatible, mock) decline them before anything is
+  // sent (private-attempt-view.ts).
+  if (supportsPrivateAttemptView(adapter, formatter)) registerPrivateAttemptView(membrane);
   // A second route for an extension module's own requests (provider-route.ts): the same adapter classes and
   // environment credentials as the agent's. The Membrane above is not touched by it.
   const providerRoute = (spec: ProviderRouteSpec): ProviderRoute => openProviderRoute(spec, {
@@ -1331,6 +1347,7 @@ async function main() {
       ...(extensions.requestGuards.length > 0 ? requestGuardHooks(() => activeRequestGuards) : {}),
       retry: hostMembraneRetry(recipe.agent.retry),
       assistantParticipant: agentName,
+      registry: hostMembraneRegistry(),
     }),
   });
 
@@ -1393,6 +1410,10 @@ async function main() {
       route: `${provider} ${process.env.ANTHROPIC_BASE_URL ?? ''}`.trim(),
     });
   }
+  // A resumed agent's extension may run a private provider attempt before
+  // its first ordinary turn, and a private call never logs in or refreshes:
+  // read a completed Codex login now, outside any private attempt.
+  if (codexAdapter && !codexGate && extensions.privateProviderAttempts) await codexAdapter.prepareForReview();
   const framework = await createFramework(membrane, storePath, recipe, agentName, settingsModule, callLedger, quotaMeter, credentials, !!codexGate, extensions,
     undefined, providerRoute);
 

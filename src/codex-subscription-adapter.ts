@@ -11,6 +11,7 @@ import { join } from 'node:path';
 import { createInterface, type Interface as ReadLineInterface } from 'node:readline';
 import { MembraneError, OpenAIResponsesAPIAdapter, type CredentialResolver } from '@animalabs/membrane';
 import type { CredentialSource } from './credential-state.js';
+import { currentPrivateProviderAttempt, declinePrivateRefresh, markPrivateSafe } from './private-provider-attempt.js';
 
 type JsonObject = Record<string, unknown>;
 
@@ -45,6 +46,13 @@ export interface CodexAuthProvider {
   cancelLogin?(): Promise<boolean>;
   gateway?: { baseURL: string };
   dispose?(): void;
+  /**
+   * True when the token is fixed: `getAccessToken` returns it without
+   * starting any work (no app-server, login or refresh), whatever
+   * `forceRefresh` says. Other injected providers cannot be called from
+   * private attempts. The built-in app-server has a separate read-only path.
+   */
+  readonly staticToken?: boolean;
 }
 
 export interface CodexAppServerAuthConfig {
@@ -77,7 +85,10 @@ export class CodexAppServerAuth implements CodexAuthProvider {
   private authPromise: Promise<string> | null = null;
   private authIsRefresh = false;
   private stderrTail = '';
-  private accountId: string | undefined;
+  // Only an ordinary acquisition or Host startup can populate this pair.
+  // Keep the bearer out of object dumps, and never cache a refresh token.
+  #current?: Readonly<{ token: string; accountId?: string }>;
+  #generation = 0;
   private pendingLogin: { loginId: string; abort: (error: Error) => void } | null = null;
 
   constructor(config: CodexAppServerAuthConfig = {}) {
@@ -97,6 +108,7 @@ export class CodexAppServerAuth implements CodexAuthProvider {
       await this.authPromise.catch(() => {});
       return this.getAccessToken(true);
     }
+    this.invalidate();
     this.authIsRefresh = forceRefresh;
     this.authPromise = this.authenticate(forceRefresh).finally(() => {
       this.authPromise = null;
@@ -105,7 +117,37 @@ export class CodexAppServerAuth implements CodexAuthProvider {
   }
 
   getAccountId(): string | undefined {
-    return this.accountId;
+    return this.#current?.accountId;
+  }
+
+  private invalidate(): void {
+    this.#generation++;
+    this.#current = undefined;
+  }
+
+  /** A resumed agent may owe Review before its first ordinary turn. Called
+   * once during startup, before the framework starts. Never begin a login. */
+  async prepareForReview(): Promise<void> {
+    if (this.#current || this.authPromise || currentPrivateProviderAttempt()) return;
+    const generation = this.#generation;
+    try {
+      await this.ensureStarted();
+      const account = await this.readAccount(false);
+      if (account?.type === 'chatgpt' && generation === this.#generation) await this.readAccessToken();
+    } catch {
+      // The first ordinary call owns device login and reports any auth error.
+    }
+  }
+
+  /** Synchronous, without file access, RPCs, or joining another caller's login. */
+  credentialForReview() {
+    if (!this.#current || this.authPromise) {
+      throw markPrivateSafe(new MembraneError({
+        type: 'auth', retryable: false, rawError: undefined,
+        message: 'Codex subscription unavailable for private review; complete an ordinary login or refresh first',
+      }));
+    }
+    return this.#current;
   }
 
   /** Tighten a supplied app-server's policy before the adapter acquires tokens. */
@@ -146,12 +188,13 @@ export class CodexAppServerAuth implements CodexAuthProvider {
   }
 
   async logout(): Promise<void> {
+    this.invalidate();
     this.activeAuthChanges++;
     try {
       await this.ensureStarted();
       await this.request('account/logout', {});
       this.refreshAvailable = false;
-      this.accountId = undefined;
+      this.invalidate();
     } finally {
       this.activeAuthChanges--;
     }
@@ -187,6 +230,7 @@ export class CodexAppServerAuth implements CodexAuthProvider {
   }
 
   dispose(): void {
+    this.invalidate();
     this.lines?.close();
     this.lines = null;
     this.child?.kill();
@@ -210,7 +254,7 @@ export class CodexAppServerAuth implements CodexAuthProvider {
 
     if (account?.type !== 'chatgpt') {
       this.refreshAvailable = false;
-      this.accountId = undefined;
+      this.invalidate();
       if (this.requireExistingLogin) {
         throw new MembraneError({
           type: 'auth',
@@ -257,6 +301,7 @@ export class CodexAppServerAuth implements CodexAuthProvider {
   }
 
   private async readAccessToken(): Promise<string> {
+    const generation = this.#generation;
     const path = join(this.codexHome, 'auth.json');
     let text: string;
     try {
@@ -281,16 +326,16 @@ export class CodexAppServerAuth implements CodexAuthProvider {
     if (typeof token !== 'string' || token.length === 0) {
       throw this.credentialFileError(`Codex credential file ${path} does not contain tokens.access_token`);
     }
-    this.accountId = typeof root.tokens?.account_id === 'string'
-      ? root.tokens.account_id
-      : undefined;
+    if (generation !== this.#generation) throw new Error('Codex account changed during credential acquisition');
+    const accountId = typeof root.tokens?.account_id === 'string' ? root.tokens.account_id : undefined;
+    this.#current = Object.freeze({ token, accountId });
     this.refreshAvailable = typeof root.tokens?.refresh_token === 'string' && root.tokens.refresh_token.length > 0;
     return token;
   }
 
   private credentialFileError(message: string, cause?: unknown): Error {
     this.refreshAvailable = false;
-    this.accountId = undefined;
+    this.invalidate();
     if (this.requireExistingLogin) {
       return new MembraneError({
         type: 'auth', retryable: false, message: this.existingLoginMessage(), rawError: undefined,
@@ -430,6 +475,7 @@ export class CodexAppServerAuth implements CodexAuthProvider {
     }
 
     if (!message.method) return;
+    if (message.method === 'account/updated') this.invalidate();
     const params = message.params ?? {};
     for (const waiter of [...this.waiters]) {
       if (waiter.method === message.method && (!waiter.predicate || waiter.predicate(params))) {
@@ -439,6 +485,7 @@ export class CodexAppServerAuth implements CodexAuthProvider {
   }
 
   private failAll(error: Error): void {
+    this.invalidate();
     this.child = null;
     this.lines?.close();
     this.lines = null;
@@ -468,7 +515,8 @@ export function codexGateAuth(env: NodeJS.ProcessEnv = process.env): CodexAuthPr
       'Point CODEX_BASE_URL at the gate\'s codex leg (e.g. https://gate.animalabs.ai/codex).',
     );
   }
-  return { getAccessToken: async () => token, gateway: { baseURL: env.CODEX_BASE_URL.trim() } };
+  const baseURL = env.CODEX_BASE_URL.trim();
+  return { getAccessToken: async () => token, gateway: { baseURL }, staticToken: true };
 }
 
 export interface CodexSubscriptionAdapterConfig extends CodexAppServerAuthConfig {
@@ -488,8 +536,11 @@ export class CodexSubscriptionAdapter extends OpenAIResponsesAPIAdapter {
     const auth = config.authProvider ?? new CodexAppServerAuth(config);
     if (config.requireExistingLogin && auth instanceof CodexAppServerAuth) auth.enforceExistingLogin();
     const credentials: CredentialResolver = async ({ forceRefresh }) => {
-      const token = await auth.getAccessToken(forceRefresh);
-      const accountId = auth.getAccountId?.();
+      // A private attempt never asks for a refresh (declinePrivateRefresh).
+      declinePrivateRefresh({ forceRefresh });
+      const { token, accountId } = currentPrivateProviderAttempt() && auth instanceof CodexAppServerAuth
+        ? auth.credentialForReview()
+        : { token: await auth.getAccessToken(forceRefresh), accountId: auth.getAccountId?.() };
       return { token, headers: accountId ? { 'ChatGPT-Account-Id': accountId } : undefined };
     };
     super({
@@ -504,6 +555,16 @@ export class CodexSubscriptionAdapter extends OpenAIResponsesAPIAdapter {
     });
     this.auth = auth;
     this.requestedExistingLogin = config.requireExistingLogin ?? false;
+  }
+
+  /** Startup owns the non-interactive check for already authenticated users. */
+  async prepareForReview(): Promise<void> {
+    if (this.auth instanceof CodexAppServerAuth) await this.auth.prepareForReview();
+  }
+
+  /** Neither route enters a shared login or refresh from a private call. */
+  get privateCredentialsBounded(): boolean {
+    return this.auth instanceof CodexAppServerAuth || this.auth.staticToken === true;
   }
 
   async readRateLimits(): Promise<unknown> {

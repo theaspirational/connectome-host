@@ -17,6 +17,7 @@ import { readFileSync, renameSync, openSync, writeSync, closeSync, unlinkSync, f
 import type { CredentialResolver, CredentialContext } from '@animalabs/membrane';
 import type { CredentialSource } from './credential-state.js';
 import { parseHandWrittenJson } from './hand-written-json.js';
+import { declinePrivateRefresh } from './private-provider-attempt.js';
 
 /** Claude Code's public OAuth client id. */
 export const CLAUDE_CODE_OAUTH_CLIENT_ID = '9d1c250a-e61b-44d9-88ed-5944d1962f5e';
@@ -98,6 +99,9 @@ export class AnthropicOAuthCredentials implements CredentialSource {
 
   resolver(): CredentialResolver {
     return async (context: CredentialContext) => {
+      // A private attempt never starts (or waits on) a refresh: it uses the
+      // token as it stands (private-provider-attempt.ts declinePrivateRefresh).
+      declinePrivateRefresh(context);
       if (context.forceRefresh && this.autoRefresh && this.canRefresh()) {
         try {
           await this.refresh();

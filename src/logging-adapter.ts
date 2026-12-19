@@ -50,9 +50,67 @@
 // provider's response as this adapter received it: membrane runs a round's
 // complete calls when the provider stopped it with a literal `end_turn`
 // (membrane#168), and none under any other reason or none.
+//
+// Private provider attempts (private-provider-attempt.ts, an extension
+// module's background private round) are honored on stream() for a native Messages request only
+// (membrane's native formatter and tool mode); an XML-mode request and any
+// complete() call are refused before anything is sent. An honored call is
+// assembled as an ordinary stream call, except an effective adaptive thinking
+// config keeps display 'omitted' and never opts into progress notes (binding,
+// effort and identity unchanged). It is recorded head-only: { type, kind, timestamp,
+// durationMs, private: true }, with no request, summary, ids, response,
+// anomaly or error text; a read the gate failed for an unaccounted field adds
+// only the fixed gateViolation and gateFailureSite codes. Its error observer (onProviderError, the credential
+// monitor) receives only privateSafeProviderError's classification; it
+// reaches no call-ledger observer (onCall), refusal alert or anomaly stderr
+// line, and is not recorded as a cache-keepalive lineage, so no keepalive
+// poke ever replays it.
+//
+// More conditions hold for an honored private call:
+// - Its stream is read through PrivateMessagesGate (private-messages-gate.ts)
+//   on the per-request SDK client membrane 0.8 builds for it
+//   (`credentialSession`, a pinned seam this adapter hooks on itself at
+//   construction): a silent SDK logger at level 'off' for that request
+//   only (ANTHROPIC_LOG and the shared client untouched), and a strict
+//   Messages event grammar whose first violation fails the call with fixed
+//   text before the SDK or membrane sees, or prints anything about, that
+//   event. Its message_delta reaches membrane only after a genuine
+//   message_stop and the end of the stream. A client tool_use block fails
+//   the call at its start. The read is bounded (bytes, line and event size,
+//   block count, an overall and a post-message_stop deadline;
+//   `privateReadLimits`, private-read-bounds.ts). Without the seam a private
+//   attempt is refused before anything is sent.
+// - The response membrane builds must match what the gate read: the same
+//   provider stop_reason and block types in order, and no event membrane
+//   kept as unhandled. Then the attempt's `completion` is set (Anthropic
+//   Messages, the provider's own stop_reason); otherwise the call fails.
+// - Its response's input-transformation report must be one membrane's
+//   round report places (thinking_dropped / thinking_mismatch_allowed, read
+//   from the message_start and message_delta events). Any other kind, or a
+//   report that cannot be read, counts on the attempt (unaccountedInput) and
+//   the round proves no exposure.
 
+import {
+  currentPrivateProviderAttempt,
+  markPrivateSafe,
+  carriesEvery,
+  onlyPlacedInputTransformations,
+  privateCallCause,
+  privateSafeProviderError,
+  reportedInputTransformations,
+  type ReportedInputTransformation,
+  refusePrivateAttempt,
+} from './private-provider-attempt.js';
+import {
+  installPrivateMessagesSessionHook,
+  PrivateMessagesGate,
+  withPrivateMessagesGate,
+  type PrivateMessagesCompletion,
+  type UnaccountedFieldSite,
+} from './private-messages-gate.js';
+import type { PrivateReadLimits } from './private-read-bounds.js';
 import { modelFacts } from './model-facts.js';
-import { AnthropicAdapter, cacheLineageKey } from '@animalabs/membrane';
+import { AnthropicAdapter, cacheLineageKey, MembraneError } from '@animalabs/membrane';
 import type {
   ProviderRequest,
   ProviderResponse,
@@ -507,10 +565,39 @@ export class LoggingAnthropicAdapter extends AnthropicAdapter {
       },
     });
     observeKeepalive = (call) => this.logKeepaliveCall(call);
+    // A private attempt's request is never kept as a lineage snapshot: the
+    // background poke would replay it later, outside the attempt. Membrane
+    // records from within the stream call, in its async context.
+    const keepalive = this.cacheKeepalive;
+    if (keepalive) {
+      const record = keepalive.record.bind(keepalive);
+      keepalive.record = (...args: Parameters<typeof record>): void => {
+        if (currentPrivateProviderAttempt() !== undefined) return;
+        record(...args);
+      };
+    }
+    // A private attempt's stream is read through PrivateMessagesGate on the
+    // per-request client (private-messages-gate.ts); ordinary calls are not
+    // affected.
+    this.privateReaderSeam = installPrivateMessagesSessionHook(this);
     this.logPath = logPath;
     this.getReasoning = getReasoning;
     this.onCall = onCall;
     this.oauthMode = Boolean(config?.authToken);
+  }
+
+  /** Whether the pinned per-request session seam was found (else private attempts are refused before sending). */
+  private readonly privateReaderSeam: boolean;
+
+  /**
+   * Resource bounds for this adapter's private Messages reads (fields not
+   * given keep DEFAULT_PRIVATE_READ_LIMITS, private-read-bounds.ts).
+   */
+  privateReadLimits: Partial<PrivateReadLimits> | undefined;
+
+  /** Whether a private provider attempt can be honored by this adapter (on a native Messages stream). */
+  get supportsPrivateAttempts(): boolean {
+    return this.privateReaderSeam;
   }
 
   private withOAuthIdentity(request: ProviderRequest): ProviderRequest {
@@ -617,6 +704,20 @@ export class LoggingAnthropicAdapter extends AnthropicAdapter {
         ...request.extra,
         thinking: { ...(current ?? { type: 'adaptive' }), display: 'updates' },
       },
+    };
+  }
+
+  /** Private Review needs signed carriers, not progress text. Only change
+   *  the display of an existing adaptive config; legacy/disabled configs
+   *  and explicit beta policy are outside this override. extra wins on the
+   *  wire, just as it does for binding and ordinary progress notes. */
+  private withPrivateThinkingDisplay(request: ProviderRequest): ProviderRequest {
+    const current = ((request.extra as { thinking?: unknown } | undefined)?.thinking
+      ?? request.thinking) as Record<string, unknown> | null | undefined;
+    if (current?.type !== 'adaptive') return request;
+    return {
+      ...request,
+      extra: { ...request.extra, thinking: { ...current, display: 'omitted' } },
     };
   }
 
@@ -987,6 +1088,7 @@ export class LoggingAnthropicAdapter extends AnthropicAdapter {
     request: ProviderRequest,
     options?: ProviderRequestOptions,
   ): Promise<ProviderResponse> {
+    refusePrivateAttempt('LoggingAnthropicAdapter');
     const t0 = Date.now();
     const effective = this.withOAuthIdentity(this.withReasoning(request));
     const sink: { rawRequest: unknown } = { rawRequest: null };
@@ -1007,11 +1109,28 @@ export class LoggingAnthropicAdapter extends AnthropicAdapter {
     callbacks: StreamCallbacks,
     options?: ProviderRequestOptions,
   ): Promise<ProviderResponse> {
+    // Read once, at call time, in the caller's async context.
+    const attempt = currentPrivateProviderAttempt();
+    if (attempt) {
+      const context = options?.requestContext;
+      if (context?.formatterName !== 'native' || context.toolMode !== 'native') {
+        refusePrivateAttempt('LoggingAnthropicAdapter (on a request that is not native Messages)');
+      }
+      if (!this.privateReaderSeam) {
+        refusePrivateAttempt('LoggingAnthropicAdapter (membrane\'s per-request session seam is not available)');
+      }
+      attempt.honored++;
+      attempt.completion = undefined;
+      attempt.reportedInput = undefined;
+      attempt.callCause = undefined;
+    }
     const t0 = Date.now();
+    const bound = this.withBinding(this.withReasoning(request));
     // What the request was shaped by: a refusal is answered from this, not from
     // a verdict another agent's refusal changed while this one was out.
     const sentWithoutControl = accountBinding(request.model) === 'shows';
-    const effective = this.withOAuthIdentity(this.withEffort(this.withProgressNotes(this.withBinding(this.withReasoning(request)))));
+    const displayed = attempt ? this.withPrivateThinkingDisplay(bound) : this.withProgressNotes(bound);
+    const effective = this.withOAuthIdentity(this.withEffort(displayed));
     const sink: { rawRequest: unknown } = { rawRequest: null };
     const wrapped = this.captureRawRequest(options, sink);
     let delivered = false;
@@ -1023,27 +1142,158 @@ export class LoggingAnthropicAdapter extends AnthropicAdapter {
           ...(callbacks.onThinkingSignature ? { onThinkingSignature: (i: number, s: string) => { delivered = true; callbacks.onThinkingSignature!(i, s); } } : {}),
         }
       : callbacks;
-    let response: ProviderResponse;
-    try {
-      response = await super.stream(effective, watched, wrapped);
-    } catch (err) {
-      this.recordCall('stream', request, t0, sink.rawRequest, { error: err });
-      // Sent again only when nothing of it reached the caller, as membrane's own retries.
-      if (!sentWithoutControl || delivered || !isBindingRefusal(err)) throw err;
-      // The account was found at start to show such a block, and this one
-      // refused it: a gateway moved the agent to another account. From here on
-      // the control goes with every request (a 'shows' verdict is kept only
-      // for a model that takes it), so the provider drops such a block instead
-      // of refusing; the refusal came before anything streamed, so the request
-      // is sent again. A restart checks the account again.
-      recordAccountBinding(request.model, 'refuses');
-      console.error(
-        `[thinking-binding] ${request.model}: a signed thinking block whose earlier conversation changed was refused, ` +
-        'though the account was found at start to show such blocks; the drop control goes with every request from now on.',
-      );
-      return this.stream(request, callbacks, options);
+    if (!attempt) {
+      let response: ProviderResponse;
+      try {
+        response = await super.stream(effective, watched, wrapped);
+      } catch (err) {
+        this.recordCall('stream', request, t0, sink.rawRequest, { error: err });
+        // Sent again only when nothing of it reached the caller, as membrane's own retries.
+        if (!sentWithoutControl || delivered || !isBindingRefusal(err)) throw err;
+        // The account was found at start to show such a block, and this one
+        // refused it: a gateway moved the agent to another account. From here on
+        // the control goes with every request (a 'shows' verdict is kept only
+        // for a model that takes it), so the provider drops such a block instead
+        // of refusing; the refusal came before anything streamed, so the request
+        // is sent again. A restart checks the account again.
+        this.noteBindingRefused(request.model);
+        return this.stream(request, callbacks, options);
+      }
+      this.recordCall('stream', request, t0, sink.rawRequest, { response });
+      return response;
     }
-    this.recordCall('stream', request, t0, sink.rawRequest, { response });
+    const gate = new PrivateMessagesGate(this.privateReadLimits);
+    let response: ProviderResponse;
+    let failureReason: 'adapter-error' | 'completion-mismatch' | 'missing-completion' = 'adapter-error';
+    try {
+      try {
+        response = await withPrivateMessagesGate(gate, () => super.stream(effective, callbacks, wrapped));
+      } catch (err) {
+        // The gate's fixed-text failure stands for whatever membrane made of it.
+        throw gate.failure() ?? err;
+      }
+      const completion = gate.completion;
+      if (!completion || !responseMatchesCompletion(response, completion)) {
+        failureReason = completion ? 'completion-mismatch' : 'missing-completion';
+        throw markPrivateSafe(new MembraneError({
+          type: 'unknown',
+          retryable: false,
+          rawError: undefined,
+          message: 'private Messages response does not match the stream read whole; provider text withheld',
+        }));
+      }
+      const reported = anthropicReportedInput(response);
+      if (!reported) attempt.unaccountedInput++;
+      attempt.reportedInput = reported;
+      attempt.completion = { protocol: 'anthropic-messages', token: completion.token };
+    } catch (err) {
+      // The call's fixed cause, decided here where it was read.
+      attempt.callCause = privateCallCause({
+        readerViolation: gate.violation,
+        localCheck: failureReason === 'completion-mismatch' || failureReason === 'missing-completion' ? failureReason : undefined,
+        signalAborted: options?.signal?.aborted === true,
+        error: err,
+      });
+      this.recordPrivateCall('stream', t0, { error: err, fieldSite: gate.unaccountedFieldSite });
+      // A private attempt is never sent again on a binding refusal, nor does
+      // it print the thinking-binding line: the attempt honors one call, and
+      // reaches no stderr line (see the head of this file).
+      throw err;
+    }
+    this.recordPrivateCall('stream', t0, { response });
     return response;
+  }
+
+  /**
+   * A signed thinking block whose earlier conversation changed was refused on
+   * an account found at start to show such blocks: the drop control goes with
+   * every request from now on.
+   */
+  private noteBindingRefused(model: string): void {
+    recordAccountBinding(model, 'refuses');
+    console.error(
+      `[thinking-binding] ${model}: a signed thinking block whose earlier conversation changed was refused, ` +
+      'though the account was found at start to show such blocks; the drop control goes with every request from now on.',
+    );
+  }
+
+  /** A private attempt's row: head fields only; its error observer gets the private-safe form. */
+  private recordPrivateCall(
+    kind: 'stream',
+    t0: number,
+    outcome: { response: ProviderResponse } | { error: unknown; fieldSite?: UnaccountedFieldSite },
+  ): void {
+    try {
+      const failed = 'error' in outcome;
+      try {
+        if (failed) this.onProviderError?.(privateSafeProviderError(outcome.error), kind);
+        else this.onProviderSuccess?.(kind);
+      } catch { }
+      this.log({
+        type: failed ? 'error' : 'call',
+        kind,
+        timestamp: new Date().toISOString(),
+        durationMs: Date.now() - t0,
+        private: true,
+        ...(failed && outcome.fieldSite
+          ? { gateViolation: 'unaccounted-field', gateFailureSite: outcome.fieldSite }
+          : {}),
+      });
+    } catch {
+    }
+  }
+}
+
+/**
+ * The response membrane built is the one the gate read whole: the same
+ * provider stop_reason, the same block types in order, and no provider
+ * event membrane kept as unhandled (provider_events.unhandled /
+ * unhandled_omitted).
+ */
+function responseMatchesCompletion(response: ProviderResponse, completion: PrivateMessagesCompletion): boolean {
+  try {
+    if (response.providerStopReason !== completion.token || response.stopReason !== completion.token) return false;
+    const content = response.content as unknown;
+    if (!Array.isArray(content) || content.length !== completion.blocks.length) return false;
+    if (!content.every((block, i) => (block as { type?: unknown } | null)?.type === completion.blocks[i])) return false;
+    const events = (response.raw as { provider_events?: Record<string, unknown> } | null | undefined)?.provider_events;
+    if (events === null || typeof events !== 'object') return false;
+    return events.unhandled === undefined && events.unhandled_omitted === undefined;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * The input transformations a streamed Messages response reported, when
+ * every one is accounted for; undefined otherwise. Read from the provider's
+ * own events as membrane kept them (raw.provider_events): message_start's
+ * list and a message_delta's list, which membrane takes as replacing it.
+ * Every entry is of a kind the round report places; and every entry of
+ * either list must be carried by the final report (the list membrane
+ * reports and places), so an occurrence a replacement discarded is not
+ * silently lost. An event membrane truncated or could not serialize, or a
+ * response without them, is not accounted for.
+ */
+function anthropicReportedInput(response: ProviderResponse): ReportedInputTransformation[] | undefined {
+  try {
+    const events = (response.raw as { provider_events?: Record<string, unknown> } | null | undefined)?.provider_events;
+    if (events === null || typeof events !== 'object') return undefined;
+    const start = events.message_start as { truncated?: unknown; unserializable?: unknown; message?: unknown } | undefined;
+    const delta = events.message_delta as { truncated?: unknown; unserializable?: unknown; input_transformations?: unknown } | undefined;
+    if (!start || start.truncated || start.unserializable || start.message === null || typeof start.message !== 'object') return undefined;
+    if (delta && (delta.truncated || delta.unserializable)) return undefined;
+    const startListed = (start.message as { input_transformations?: unknown }).input_transformations;
+    if (!onlyPlacedInputTransformations(startListed)) return undefined;
+    if (delta && !onlyPlacedInputTransformations(delta.input_transformations)) return undefined;
+    if (!onlyPlacedInputTransformations(response.inputTransformations)) return undefined;
+    const final = reportedInputTransformations(response.inputTransformations);
+    const fromStart = reportedInputTransformations(startListed);
+    const fromDelta = delta ? reportedInputTransformations(delta.input_transformations) : [];
+    if (!final || !fromStart || !fromDelta) return undefined;
+    if (!carriesEvery(final, fromStart) || !carriesEvery(final, fromDelta)) return undefined;
+    return final;
+  } catch {
+    return undefined;
   }
 }

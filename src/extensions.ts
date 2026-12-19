@@ -44,6 +44,13 @@ import type { MembraneHooks, NormalizedRequest } from '@animalabs/membrane';
 import type { Recipe, RecipeExtension, RecipeStrategy } from './recipe.js';
 import type { ProviderRoute, ProviderRouteSpec } from './provider-route.js';
 import type { WebNoticeRenderer } from './web/ops-alert-notices.js';
+import {
+  currentPrivateProviderAttempt, isPrivateAttemptViewSupported, markPrivateSafe, privateSafeProviderError,
+  runPrivateProviderAttempt, type PrivateProviderAttempt,
+} from './private-provider-attempt.js';
+export type {
+  PrivateCallCause, PrivateCompletionEvidence, PrivateProviderAttempt, ReportedInputTransformation,
+} from './private-provider-attempt.js';
 export type { OpsAlertDisplay, OpsAlertView, WebNotice, WebNoticeRenderer } from './web/ops-alert-notices.js';
 export type { ProviderRoute, ProviderRouteRefusal, ProviderRouteSpec } from './provider-route.js';
 
@@ -154,7 +161,41 @@ export interface RecipeValidatorContext {
  */
 export type RecipeValidator = (ctx: RecipeValidatorContext) => string | undefined;
 
+/**
+ * The host's private provider attempts (private-provider-attempt.ts): a
+ * module's provider calls made inside `run` are recorded head-only by the
+ * host's log wrappers (no request, response or error text), refused before
+ * sending by a wrapper that can't keep them out of its log, and their errors
+ * reach the host's observers only in a private-safe form.
+ */
+export interface PrivateProviderAttempts {
+  /** Run `fn` as one private attempt; the calls it starts (in its async context) are private. */
+  run<T>(label: string, fn: (attempt: PrivateProviderAttempt) => Promise<T>): Promise<T>;
+  /** The attempt the caller runs inside, if any. */
+  current(): PrivateProviderAttempt | undefined;
+  /** Whether the host registered `membrane` as one a private attempt may send through. */
+  supportsView(membrane: unknown): boolean;
+  /** The private-safe form of an attempt's error: its classification, fixed text. */
+  safeError(error: unknown): Error;
+  /** Mark an error whose text is fixed (no provider or private text) as private-safe. */
+  markSafe<E extends Error>(error: E): E;
+}
+
+const PRIVATE_PROVIDER_ATTEMPTS: PrivateProviderAttempts = {
+  run: runPrivateProviderAttempt,
+  current: currentPrivateProviderAttempt,
+  supportsView: isPrivateAttemptViewSupported,
+  safeError: privateSafeProviderError,
+  markSafe: markPrivateSafe,
+};
+
 export interface ExtensionApi {
+  /** The host's private provider attempts, for a module that runs background
+   *  rounds whose content must stay out of the host's logs. Calling it
+   *  declares that the extension runs them: a host on a Codex subscription
+   *  then reads the existing login at start, since a private call never
+   *  starts a login or a refresh. */
+  usePrivateProviderAttempts(): PrivateProviderAttempts;
   /** Run `guard` before every provider request the host sends: the agent's
    *  turns and every other request through its Membrane (subagents, session
    *  naming), and each request through a module's provider route. With a guard registered the host sends no request of its own
@@ -212,6 +253,8 @@ export interface ExtensionRegistry {
   webNotices: Map<string, WebNoticeRenderer>;
   /** By path under `/ext/`; the page loads each one under `scripts/`. */
   webRoutes: Map<string, WebRouteHandler>;
+  /** An extension runs private provider attempts (usePrivateProviderAttempts). */
+  privateProviderAttempts: boolean;
 }
 
 const WEB_ROUTE_PATH = /^(?!scripts\/)[\w-][\w.-]*(\/[\w-][\w.-]*)*$/;
@@ -238,7 +281,10 @@ export function freshStrategies(build: () => ContextStrategy): () => ContextStra
 }
 
 export function emptyExtensionRegistry(): ExtensionRegistry {
-  return { strategies: new Map(), modules: [], requestGuards: [], recipeValidators: [], webNotices: new Map(), webRoutes: new Map() };
+  return {
+    strategies: new Map(), modules: [], requestGuards: [], recipeValidators: [], webNotices: new Map(), webRoutes: new Map(),
+    privateProviderAttempts: false,
+  };
 }
 
 /** Membrane hooks that run the guards `current()` gives, in order, before each
@@ -297,6 +343,10 @@ async function loadOneExtension(
 
   const config = ext.config ?? {};
   const api: ExtensionApi = {
+    usePrivateProviderAttempts() {
+      registry.privateProviderAttempts = true;
+      return PRIVATE_PROVIDER_ATTEMPTS;
+    },
     registerRequestGuard(guard) {
       if (typeof guard !== 'function') {
         throw new Error(`extension "${name}": registerRequestGuard requires a function`);
