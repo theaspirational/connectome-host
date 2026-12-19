@@ -34,8 +34,7 @@ import {
 import { reviewPassNotice, reviewPassText, withReviewPassText } from '../src/web/review-pass-notice.js';
 import { MembraneError, type YieldingStream } from '@animalabs/membrane';
 import { nativeReviewPassSuffix } from '../extensions/bundle-memory/coordinator.js';
-import { createHitInspection, nativeAllowanceNotice, nativeHitInspectionCorrectionText, nativeLookupAllowanceText } from '../extensions/bundle-memory/review-runner.js';
-import type { ReviewShowResult } from '../extensions/bundle-memory/okfy.js';
+import { nativeAllowanceNotice, nativeLookupAllowanceText } from '../extensions/bundle-memory/review-runner.js';
 import { currentPrivateProviderAttempt, markPrivateSafe, privateCallCause } from '../src/private-provider-attempt.js';
 import { GATE_VIOLATIONS } from '../src/private-messages-gate.js';
 
@@ -548,51 +547,6 @@ describe('Review search: a capped result is not incomplete evidence', () => {
     expect(step).toMatchObject({ action: 'lookup', queries: [{ text: 'meeting day', type: 'timeline' }, { text: 'venue' }] });
     expect(legacy(JSON.stringify({ action: 'lookup', queries: [{ text: 'x', type: 'timeline' }] }))).toMatchObject({ queries: [{ text: 'x', type: 'timeline' }] });
     expect(codeOf(() => native(JSON.stringify({ action: 'lookup', queries: [{ text: 'x', type: 'note' }] })))).toBe('field-invalid');
-  });
-
-  test('createHitInspection: a hit only in "omitted" is not a required read; every shown result still is', () => {
-    const whole = (id: string): [string, ReviewShowResult] => [id, { id, exists: true, content: 'Whole.', sha256: 'a'.repeat(64), truncated: false }];
-    // The runner adds only "results" IDs to the seen set; an omitted ID never enters it.
-    expect(createHitInspection(new Set(['notes/shown']), new Map([whole('notes/shown')]), null)).toBeNull();
-    expect(createHitInspection(new Set(['notes/shown', 'notes/shown-2']), new Map([whole('notes/shown')]), null)!.detail).toBe('unopened');
-  });
-});
-
-describe('create past returned search hits: fixed detail, terminal conditions first', () => {
-  const hit = (id: string, over: Partial<ReviewShowResult> = {}): [string, ReviewShowResult] =>
-    [id, { id, exists: true, content: 'Whole.', sha256: 'a'.repeat(64), truncated: false, ...over }];
-  const seen = new Set(['notes/b', 'notes/a', 'notes/c']);
-
-  test('every returned hit read in full: no refusal', () => {
-    expect(createHitInspection(seen, new Map([hit('notes/a'), hit('notes/b'), hit('notes/c')]), null)).toBeNull();
-  });
-
-  test('unopened hits only: detail unopened, IDs sorted; the reason is the pre-existing one', () => {
-    const refusal = createHitInspection(seen, new Map([hit('notes/b')]), null)!;
-    expect(refusal.detail).toBe('unopened');
-    expect(refusal.unopened).toEqual(['notes/a', 'notes/c']);
-    expect(refusal.reason).toBe('Read-before-write required: all returned canonical search hits must be fully inspected ' +
-      'via okfy_show before creating a new concept (uninspected: notes/a, notes/c)');
-  });
-
-  test('a truncated or unreadable hit decides a mixed case (it cannot be read in full again in this pass); an incomplete search decides first', () => {
-    expect(createHitInspection(seen, new Map([hit('notes/b', { truncated: true })]), null)!.detail).toBe('truncated');
-    expect(createHitInspection(seen, new Map([hit('notes/b', { exists: false })]), null)!.detail).toBe('unavailable');
-    const incomplete = createHitInspection(seen, new Map(), 'synthetic cap')!;
-    expect(incomplete).toMatchObject({ detail: 'search-incomplete', unopened: [] });
-  });
-
-  test('the corrective text names the IDs, the read calls and rounds left, and that it is the only correction', () => {
-    const t = nativeHitInspectionCorrectionText(['notes/a', 'notes/c'], 6, 3);
-    expect(t).toStartWith('Your last reply could not be used: it creates a new notes/ page that may duplicate a page your search returned');
-    expect(t).toContain('a page your search returned and you did not open: notes/a, notes/c.');
-    expect(t).toContain('(2 reads; 6 remain)');
-    expect(t).toEndWith('3 rounds left; this is the only correction.');
-  });
-
-  test('the code is a plan refusal for operators, with its detail only', () => {
-    expect(reviewPassNotice('bundle-native-review-pass-failed', { code: 'plan-hits-uninspected', detail: 'unopened' }))
-      .toEqual({ outcome: 'failed', category: 'plan-refused', code: 'plan-hits-uninspected', detail: 'unopened' });
   });
 });
 

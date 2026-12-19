@@ -1951,10 +1951,9 @@ describe('Bundle Memory Read-Before-Write — Pinned Local OKFy Integration', ()
   );
 
   test.if(HAS_PINNED_OKFY)(
-    'a search that reached its hit cap is marked capped, not incomplete: a create past an unopened shown hit is refused; once the shown hits are read it proceeds, and a real duplicate ranked beyond them is a stated risk, not a confirmed absence',
+    'a search that reached its hit cap is marked capped, not incomplete: a create past an unopened shown hit proceeds, and a real duplicate ranked beyond the hits is a stated risk, not a confirmed absence',
     async () => {
       type Seen = { capped?: boolean; cappedNote?: string; incomplete?: boolean; results: string[]; omitted: string[] };
-      let phase: 'create-past-unopened' | 'create-after-shown-read' = 'create-past-unopened';
       const seen: Seen[] = [];
       const DUP = 'notes/beacon-light';
       const NEW = 'notes/harbor-beacon-colour';
@@ -1985,9 +1984,8 @@ describe('Bundle Memory Read-Before-Write — Pinned Local OKFy Integration', ()
             results: q.results.map((h) => h.id),
             omitted: q.omitted,
           });
-          // Phase 1 creates without opening the shown hit; phase 2 opens only the hits in "results".
-          if (phase === 'create-past-unopened') return createPlan;
-          return JSON.stringify({ action: 'lookup', candidates: ['Harbor beacon colour'], shows: q.results.map((h) => h.id) });
+          // The plan creates without opening the shown hit.
+          return createPlan;
         }
         return createPlan;
       });
@@ -2018,30 +2016,22 @@ describe('Bundle Memory Read-Before-Write — Pinned Local OKFy Integration', ()
       await runTurn(pilot.framework, 'Alice', 'The harbor beacon is green.');
       const headBefore = readGitHead(pilot.bundleDir, cleanHome);
 
-      // 1. The cap does not lift the rule for shown hits: a create with the shown hit unopened is refused.
-      const refused = await pilot.strategy.triggerMemoryReview();
-      expect(refused.ok).toBe(false);
-      if (!refused.ok) expect(refused.reason).toMatch(/Read-before-write required: all returned canonical search hits must be fully inspected/);
-      expect(existsSync(join(pilot.bundleDir, 'notes', 'harbor-beacon-colour.md'))).toBe(false);
-      expect(readGitHead(pilot.bundleDir, cleanHome)).toBe(headBefore);
-      expect(pilot.strategy.getReviewedThroughSequence()).toBe(0);
-
-      // 2. Once the shown hit is read in full, the create proceeds; "omitted" IDs were never opened.
-      phase = 'create-after-shown-read';
+      // 1. A create with the shown hit (and every "omitted" ID) unopened proceeds: the Host does not require opening hits.
       const created = await pilot.strategy.triggerMemoryReview();
       expect(created).toMatchObject({ ok: true });
+      expect(readGitHead(pilot.bundleDir, cleanHome)).not.toBe(headBefore);
       expect(readFileSync(join(pilot.bundleDir, 'notes', 'harbor-beacon-colour.md'), 'utf8')).toContain('beacon is green');
       expect(pilot.strategy.getReviewedThroughSequence()).toBe(pilot.cm.queryMessages({}).messages.at(-1)!.sequence);
 
       // The cap stays visible to the Review as a cap with its caveat, and is not reported as an incomplete (invalid) result.
-      expect(seen).toHaveLength(2);
+      expect(seen).toHaveLength(1);
       for (const q of seen) {
         expect(q.capped).toBe(true);
         expect(q.cappedNote).toBe('search reached its hit cap (6); more matching notes may exist beyond the hits listed, so this result does not show that no duplicate exists');
         expect(q.incomplete).toBeUndefined();
         expect(q.results).toHaveLength(1);
       }
-      // 3. Known risk, stated rather than hidden: the real duplicate was not among the hits the Review read,
+      // 2. Known risk, stated rather than hidden: the real duplicate was not among the hits the Review saw,
       //    and some matching notes were in neither "results" nor "omitted". The create was accepted all the same:
       //    the capped search is not an exhaustive no-duplicate result, and both notes now exist.
       const last = seen.at(-1)!;

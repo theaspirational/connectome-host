@@ -452,8 +452,9 @@ context, and a current source fence. Every update is checked against this
 pass's own reads before the first write: a note or core update must rest on a
 complete `okfy_show` read of the target; a core update must also match the
 confirmed core file; a core create needs `okfy_show` to have answered "not
-found" for that ID in this pass, no file on disk and every notes search hit
-inspected, and is written create-only (`expect_sha256: absent`). Two updates
+found" for that ID in this pass and no file on disk, and is written
+create-only (`expect_sha256: absent`). A create, of either kind, does not
+depend on which search hits of the pass were opened. Two updates
 to one path, or the same body under two paths, refuse the whole plan.
 
 The outcome line of a failed pass also names its fixed stage: `detail=` (for
@@ -728,11 +729,7 @@ private lookup tail. For each update, `plan-search-required`,
 `plan-target-unread` (including a core create whose absence was not read in
 this pass), `plan-target-truncated`, and `plan-base-mismatch` (including
 `create-base-not-absent`) identify the failed read-before-write check.
-`plan-hits-uninspected` refuses a create while a returned search hit of this
-pass was not read in full; its detail says why (`unopened`, `truncated`,
-`unavailable`, `search-incomplete`), and only `unopened` can take the pass's
-one correction, which names those hit IDs in the private Review rounds
-alone. `plan-write-preflight-failed` means the Review client, confirmed core
+`plan-write-preflight-failed` means the Review client, confirmed core
 (including `confirmed-core-unavailable` before the loop) or write journal
 was unavailable before the first dispatch. `lookup-failed` names
 `query-failed` or `show-failed`, `dna-unavailable` names the hyphenated DNA

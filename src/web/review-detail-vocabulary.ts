@@ -57,7 +57,7 @@ const CATEGORIES = [
   'dna-unavailable', 'invalid-decision', 'reply-empty', 'itinerary-decision-refused', 'lookup-limit',
   'lookup-unavailable', 'lookup-failed', 'revalidation-refused', 'candidate-search-required', 'plan-scope-refused',
   'plan-read-context-unproven', 'plan-search-required', 'plan-target-unread', 'plan-target-truncated',
-  'plan-base-mismatch', 'plan-hits-uninspected', 'plan-write-preflight-failed', 'write-refused',
+  'plan-base-mismatch', 'plan-write-preflight-failed', 'write-refused',
   // strategy.ts pass codes and v1 pressure causes
   'credit-unproven', 'withdrawn', 'round-exceeds-ceiling', 'pass-failed', 'credit-revalidation-refused',
   'persistence-failed', 'attempt-limit', 'start-exceeds-ceiling', 'not-eligible', 'configured-limit-unknown',
@@ -77,12 +77,11 @@ const DETAILS = [
   'no-text', 'thinking-only',
   // dna-unavailable
   'missing', 'link', 'layout', 'empty', 'hash-mismatch', 'unreadable',
-  // PlanScopeRefusalDetail, CreateHitInspectionDetail, create checks
+  // PlanScopeRefusalDetail, create checks
   'update-count', 'path-outside-scope', 'duplicate-path', 'duplicate-body', 'core-embeds-dna', 'create-target-exists', 'note-too-large',
-  'continuation-page', 'note-unlinked', 'frontmatter-date',
+  'continuation-page', 'note-unlinked', 'frontmatter-date', 'create-base-not-absent',
   // idle folds (v1IdleReview.fold)
   'fold-unavailable', 'fold-unread', 'fold-folded', 'fold-unlinked',
-  'search-incomplete', 'truncated', 'unavailable', 'unopened', 'create-base-not-absent',
   // lookup-limit / lookup-failed
   'max-rounds', 'max-read-calls', 'query-failed', 'show-failed',
   // pre-loop and fence checks

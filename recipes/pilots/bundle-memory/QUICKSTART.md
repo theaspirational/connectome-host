@@ -241,14 +241,11 @@ To opt in, add `readBeforeWrite` under `extensions["bundle-memory"].config` in
   skip search (`okfy_query`), skip reading the target note (`okfy_show`) before
   updating, target a truncated read for full replacement, or fail when the
   private read client is unavailable.
-- Before **creating** a new concept (`mode: "create"`), Host requires full,
-  untruncated `okfy_show` inspection of every canonical writable hit returned by
-  `okfy_query` (including `omitted` hit IDs) within the configured budgets. If
-  query completeness caps, `maxShowChars` truncation, unreadable hits, or
-  `maxReadCalls`/`maxRounds` limits prevent inspecting all returned hits,
-  creation fails closed (no write, no frontier credit). This gate applies to
-  creation only and does not block valid CAS-backed `update` writes against a
-  fully-read target note.
+- Before **creating** a new concept (`mode: "create"`), the protocol asks
+  Review to open in full every page the new one might duplicate; the Host does
+  not check which search hits were opened. It refuses a create of a concept
+  that exists (a hit of the pass, or one `okfy_show` found), and the write is
+  create-only (`expect_sha256: absent`).
 - **Provenance is bounded:** a Review write's frontmatter `evidence.ref` is one
   JSON object of at most 300 characters. It always holds the format tag,
   Chronicle authority and the SHA-256 of the full cited list, which the Host
@@ -344,10 +341,9 @@ to update an existing note versus return `no_change`. Put it next to
   enforces is enforced the same with or without guidance: at least one
   search before any write; a note update needs a full, untruncated show of
   that note, and an update to an existing core file may instead use the
-  confirmed core snapshot (a show of it, if made, must match); a create needs
-  complete search results, and every hit they returned must first be shown in
-  full (no show is needed when the search returned no hits); CAS bases, one
-  write, DNA and frontier credit. Guidance that asks for a blind create still
+  confirmed core snapshot (a show of it, if made, must match); a create may
+  not name a concept that exists; CAS bases, one write, DNA and frontier
+  credit. Guidance that asks for a blind create still
   gets it refused.
 - **Requires `readBeforeWrite.enabled: true`.** With Read-Before-Write
   omitted, `false`, or not enabled, a recipe that sets `reviewInstructions`
@@ -391,6 +387,10 @@ bun scripts/bundle-memory-prompts.ts recipe.json    # what this recipe's Review 
 - **Words the Host relies on:** some texts must keep certain words, such as the
   JSON action names (`"no_change"`, `"plan"`, `"lookup"`) and field names the
   Host parses. A text without them refuses the recipe.
+- **Retired keys:** `corrections.hitsUninspected` and
+  `corrections.hitsReadsLeft` are no longer sent (the Host no longer refuses a
+  create made before every search hit was opened). A recipe that still sets
+  them loads; their texts are ignored.
 - **Checks:** an unknown key, a text where an object is expected (or the other
   way round), a blank text, more than 20000 characters, a control character
   other than newline and tab, or a `${NAME}` / `${NAME:-default}` environment
