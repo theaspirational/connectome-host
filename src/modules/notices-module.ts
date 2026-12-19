@@ -20,6 +20,7 @@ import { unknownToolResult } from './unknown-tool.js';
 import { addressedPush } from './addressed-push.js';
 import { validateNoticeHome, type NoticeHomeConfig } from '../notice-home-config.js';
 import { NoticeHome, supersedingClear, type HomeRuntime } from './notice-home.js';
+import type { NoticeHomeClass } from './notice-home-classes.js';
 
 export type NoticeTier = 'silent' | 'status' | 'reply';
 
@@ -27,6 +28,8 @@ export interface NoticesModuleConfig {
   home?: NoticeHomeConfig;
   /** Host-owned persistence/instance identity, never model-supplied. */
   homeRuntime?: HomeRuntime;
+  /** Recipe extensions' classes of ops alerts for the home, by kind (registerNoticeHomeClass). */
+  homeClasses?: ReadonlyMap<string, NoticeHomeClass>;
   agentName?: string;
   statusChannels?: string[];
   replyIn?: string[];
@@ -290,7 +293,7 @@ export class NoticesModule implements Module {
 
   async start(ctx: ModuleContext): Promise<void> {
     this.ctx = ctx;
-    if (this.config.home) this.home = new NoticeHome(this.config.home, this.config.homeRuntime!, this.now);
+    if (this.config.home) this.home = new NoticeHome(this.config.home, this.config.homeRuntime!, this.now, this.config.homeClasses);
     this.warnUnknownServers(this.config.knownServers);
   }
 

@@ -40,6 +40,11 @@ import { isAbsolute } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import type { ContextStrategy, Module } from '@animalabs/agent-framework';
 import type { Recipe, RecipeExtension, RecipeStrategy } from './recipe.js';
+import type { NoticeHomeClass } from './modules/notice-home-classes.js';
+import { NOTICE_HOME_RESERVED_NAMES } from './modules/notice-home.js';
+export type {
+  NoticeHomeAlert, NoticeHomeClass, NoticeHomeClassClear, NoticeHomeClassified, NoticeHomeClassRecord, NoticeHomeDetail,
+} from './modules/notice-home-classes.js';
 
 export interface StrategyFactoryContext {
   /** The recipe's `agent.strategy` block as the load gives it, with every
@@ -83,6 +88,13 @@ export interface ExtensionApi {
    *  it is called after framework creation (same duck-typed contract the
    *  built-in modules use). */
   registerModule(factory: ModuleFactory): void;
+  /** Tell the ops alerts of `kind` (`ops:alert` traces) in the service home
+   *  (`modules.notices.home`) as `homeClass` classes them: under its own
+   *  name, tracked as an incident or posted once as an announcement, with its
+   *  fixed text; its clear closes them on `<kind>-clear`. An alert it doesn't
+   *  claim is told as an alert of an unknown kind. Each kind is classed by
+   *  one extension; the home's own kinds are not classed. */
+  registerNoticeHomeClass(kind: string, homeClass: NoticeHomeClass): void;
 }
 
 export interface RegisteredModule {
@@ -96,6 +108,8 @@ export interface RegisteredModule {
 export interface ExtensionRegistry {
   strategies: Map<string, StrategyFactory>;
   modules: RegisteredModule[];
+  /** By ops alert kind. */
+  noticeHomeClasses: Map<string, NoticeHomeClass>;
 }
 
 export const BUILTIN_STRATEGY_TYPES = ['autobiographical', 'passthrough', 'frontdesk'] as const;
@@ -120,7 +134,7 @@ export function freshStrategies(build: () => ContextStrategy): () => ContextStra
 }
 
 export function emptyExtensionRegistry(): ExtensionRegistry {
-  return { strategies: new Map(), modules: [] };
+  return { strategies: new Map(), modules: [], noticeHomeClasses: new Map() };
 }
 
 export async function loadExtensions(recipe: Recipe): Promise<ExtensionRegistry> {
@@ -189,6 +203,24 @@ async function loadOneExtension(
         throw new Error(`extension "${name}": registerModule requires a factory function`);
       }
       registry.modules.push({ extensionName: name, factory, config });
+    },
+    registerNoticeHomeClass(kind, homeClass) {
+      if (typeof kind !== 'string' || !kind.trim() || kind.endsWith('-clear')) {
+        throw new Error(`extension "${name}": registerNoticeHomeClass requires an ops alert kind that doesn't end in "-clear", got ${JSON.stringify(kind)}`);
+      }
+      if (NOTICE_HOME_RESERVED_NAMES.includes(kind)) {
+        throw new Error(`extension "${name}": registerNoticeHomeClass("${kind}"): the service home tells that kind itself`);
+      }
+      if (!homeClass || typeof homeClass.classify !== 'function' || typeof homeClass.text !== 'function' ||
+          (homeClass.clear !== undefined && typeof homeClass.clear !== 'function') ||
+          (homeClass.covers !== undefined && typeof homeClass.covers !== 'function')) {
+        throw new Error(`extension "${name}": registerNoticeHomeClass("${kind}") requires a class with classify and text functions ` +
+          '(and clear and covers, if given, as functions)');
+      }
+      if (registry.noticeHomeClasses.has(kind)) {
+        throw new Error(`extension "${name}": a service home class for ops alert kind "${kind}" is already registered`);
+      }
+      registry.noticeHomeClasses.set(kind, homeClass);
     },
   };
 
