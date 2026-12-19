@@ -102,7 +102,6 @@ import {
   type CompileRead,
   resolveNativeCeiling,
   type RequestTokenEstimator,
-  type SignedThinkingWitnessEvidence,
   type PrivateMainRoundOpenOptions,
   type PrivateRoundDeferral,
 } from './native-review.js';
@@ -814,8 +813,6 @@ export class BundleMemoryStrategy implements ContextStrategy {
   private lastNativeAttemptedKey: string | null = null;
   private lastNativeAssessedKey: string | null = null;
   private lastNativeAssessment: NativeReviewAssessment | null = null;
-  /** The last native no_change's default-held signed-thinking wire witness, under the diagnostic opt-in only (local; never alerted or credited). */
-  private lastNativeSignedThinkingWitness: SignedThinkingWitnessEvidence | null = null;
   /**
    * After AF declined the shared round (busy, guard or compile work, a hook
    * grant: often transient, and not always visible in the assessment key),
@@ -3389,7 +3386,6 @@ export class BundleMemoryStrategy implements ContextStrategy {
                 }
               : {}),
             ...(openedFingerprint !== undefined ? { openedFingerprint } : {}),
-            ...(cfg.signedThinkingWitness ? { signedThinkingWitness: true } : {}),
             ...(cfg.v1Handoff && v1Opening
               ? {
                   handoff: true,
@@ -4603,10 +4599,6 @@ export class BundleMemoryStrategy implements ContextStrategy {
     return this.executeReviewPass('overflow', ctx, undefined, undefined, undefined, undefined, false, trigger);
   }
 
-  getLastNativeSignedThinkingWitness(): SignedThinkingWitnessEvidence | null {
-    return this.lastNativeSignedThinkingWitness;
-  }
-
   getLastNativeAssessment(): NativeReviewAssessment | null {
     return this.lastNativeAssessment;
   }
@@ -5014,7 +5006,6 @@ export class BundleMemoryStrategy implements ContextStrategy {
         ? { ...settled, withdrawn: true as const }
         : settled;
       if (mode === 'native' && (outcome.ok || !outcome.withdrawn)) this.nativeWithdrawStreak = 0;
-      if (mode === 'native') this.lastNativeSignedThinkingWitness = outcome.nativeSignedThinkingWitness ?? null;
       if (mode === 'native') {
         nativePassStage = {
           pass: passOrdinal,

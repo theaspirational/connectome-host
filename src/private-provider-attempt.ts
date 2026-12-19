@@ -67,7 +67,6 @@
 // for a stated wait and the host hold policy before the Host runner does).
 
 import { AsyncLocalStorage } from 'node:async_hooks';
-import { createHash } from 'node:crypto';
 import {
   MembraneError,
   OpenAIResponsesAPIAdapter,
@@ -109,23 +108,6 @@ export interface PrivateProviderAttempt {
    * the call proves no finished answer.
    */
   completion: PrivateCompletionEvidence | undefined;
-  /**
-   * Diagnostic opt-in for the signed-thinking wire witness (set when the
-   * attempt is created, never changed). Absent (the default): no request
-   * body is read, parsed or hashed for it, and `signedThinkingWire` stays
-   * undefined.
-   */
-  readonly signedThinkingWitness?: SignedThinkingWitnessLimits;
-  /**
-   * What the serialized request body of the call that stands carried of
-   * signed thinking (SignedThinkingWireWitness): reset when a call starts,
-   * set only by LoggingAnthropicAdapter, only under the diagnostic opt-in,
-   * for a private Messages call its reader proved finished and that made
-   * exactly one fetch whose body the gate read within the limits.
-   * Content-free; never logged or returned by the consumer. Absent: the
-   * call proves nothing about any carrier on the wire.
-   */
-  signedThinkingWire?: SignedThinkingWireWitness | undefined;
   /**
    * How the last call a supporting wrapper honored under this scope failed,
    * as one fixed local token (PrivateCallCause), decided by the wrapper where
@@ -209,113 +191,6 @@ export function privateCallCause(facts: {
 }
 
 /**
- * Bounds of the opt-in witness. A body longer than `maxBodyChars` is not
- * parsed at all; one with more `thinking` blocks than `maxOccurrences` is
- * abandoned. Either way the call itself goes on unchanged and simply
- * witnesses nothing.
- */
-export interface SignedThinkingWitnessLimits {
-  /** Serialized body length (UTF-16 code units) above which it is not inspected. */
-  readonly maxBodyChars: number;
-  /** `thinking` blocks above which the body witnesses nothing. */
-  readonly maxOccurrences: number;
-}
-
-export const DEFAULT_SIGNED_THINKING_WITNESS_LIMITS: SignedThinkingWitnessLimits = Object.freeze({
-  maxBodyChars: 4 * 1024 * 1024,
-  maxOccurrences: 64,
-});
-
-/**
- * What the request body actually handed to transport (the string the SDK
- * passes to fetch, read by PrivateMessagesGate, private-messages-gate.ts)
- * carried of signed thinking. Not the request intent or the SDK params
- * object: the serialized bytes. Holds no text, signature or payload: per
- * occurrence only its position, whether its message is an assistant one,
- * its exact form and a SHA-256 digest of its signature, kept in memory for
- * an identity comparison and never written anywhere.
- */
-export interface SignedThinkingWireWitness {
-  readonly protocol: 'anthropic-messages';
-  /** The body's `thinking.block_binding.prefix_mismatch_behavior` is `drop_block`. */
-  readonly bindingControl: boolean;
-  /** Every `thinking` block of the body's messages, in wire order. */
-  readonly occurrences: readonly WireThinkingOccurrence[];
-}
-
-export interface WireThinkingOccurrence {
-  /** Wire message index and block index within it. */
-  readonly message: number;
-  readonly block: number;
-  /** The wire message's role is exactly 'assistant'. */
-  readonly assistant: boolean;
-  /** Members exactly `type`, `thinking`, `signature` (Anthropic's wire form), `thinking` a string. */
-  readonly exactForm: boolean;
-  /** `thinking` is the empty string (an empty-display carrier: no Host-visible text). */
-  readonly emptyDisplay: boolean;
-  /** SHA-256 (hex) of a non-empty string signature; undefined when unsigned. */
-  readonly signatureDigest: string | undefined;
-}
-
-/** SHA-256 hex of a non-empty string signature, else undefined (in-memory identity only). */
-export function signatureDigest(signature: unknown): string | undefined {
-  return typeof signature === 'string' && signature.length > 0
-    ? createHash('sha256').update(signature, 'utf8').digest('hex')
-    : undefined;
-}
-
-/**
- * The signed-thinking witness of one serialized Messages request body, or
- * undefined when the body is not a JSON string with a `messages` list, is
- * longer than `limits.maxBodyChars` (checked before parsing) or holds more
- * than `limits.maxOccurrences` thinking blocks: nothing is witnessed. Never
- * throws; keeps nothing of the body.
- */
-export function witnessSerializedMessagesBody(
-  body: unknown,
-  limits: SignedThinkingWitnessLimits = DEFAULT_SIGNED_THINKING_WITNESS_LIMITS,
-): SignedThinkingWireWitness | undefined {
-  try {
-    if (typeof body !== 'string' || body.length > limits.maxBodyChars) return undefined;
-    const parsed = JSON.parse(body) as unknown;
-    if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) return undefined;
-    const { messages, thinking } = parsed as { messages?: unknown; thinking?: unknown };
-    if (!Array.isArray(messages)) return undefined;
-    const binding = thinking !== null && typeof thinking === 'object'
-      ? (thinking as { block_binding?: unknown }).block_binding
-      : undefined;
-    const bindingControl = binding !== null && typeof binding === 'object'
-      && (binding as { prefix_mismatch_behavior?: unknown }).prefix_mismatch_behavior === 'drop_block';
-    const occurrences: WireThinkingOccurrence[] = [];
-    for (let m = 0; m < messages.length; m++) {
-      const message: unknown = messages[m];
-      if (message === null || typeof message !== 'object') continue;
-      const { role, content } = message as { role?: unknown; content?: unknown };
-      if (!Array.isArray(content)) continue;
-      for (let b = 0; b < content.length; b++) {
-        const block: unknown = content[b];
-        if (block === null || typeof block !== 'object' || (block as { type?: unknown }).type !== 'thinking') continue;
-        // Over the cap: abandon before hashing anything more.
-        if (occurrences.length >= limits.maxOccurrences) return undefined;
-        const keys = Object.keys(block).sort();
-        const text = (block as { thinking?: unknown }).thinking;
-        occurrences.push({
-          message: m,
-          block: b,
-          assistant: role === 'assistant',
-          exactForm: keys.length === 3 && keys[0] === 'signature' && keys[1] === 'thinking' && keys[2] === 'type' && typeof text === 'string',
-          emptyDisplay: text === '',
-          signatureDigest: signatureDigest((block as { signature?: unknown }).signature),
-        });
-      }
-    }
-    return { protocol: 'anthropic-messages', bindingControl, occurrences };
-  } catch {
-    return undefined;
-  }
-}
-
-/**
  * A finished response's own terminal evidence, bound to the protocol that
  * produced it: Anthropic Messages (`message_delta.stop_reason` followed by a
  * genuine message_stop and the end of the stream, private-messages-gate.ts)
@@ -346,11 +221,9 @@ const scope = new AsyncLocalStorage<PrivateProviderAttempt>();
 export function runPrivateProviderAttempt<T>(
   label: string,
   fn: (attempt: PrivateProviderAttempt) => Promise<T>,
-  options: { signedThinkingWitness?: SignedThinkingWitnessLimits } = {},
 ): Promise<T> {
   const attempt: PrivateProviderAttempt = {
-    label, honored: 0, refused: 0, unaccountedInput: 0, reportedInput: undefined, completion: undefined, signedThinkingWire: undefined,
-    ...(options.signedThinkingWitness ? { signedThinkingWitness: options.signedThinkingWitness } : {}),
+    label, honored: 0, refused: 0, unaccountedInput: 0, reportedInput: undefined, completion: undefined,
   };
   return scope.run(attempt, () => fn(attempt));
 }

@@ -30,7 +30,6 @@ import type {
 } from './types.js';
 import { isReviewWriteOrigin, type ReviewWriteOrigin, type ReviewWriteTrigger } from './write-origin.js';
 import { MAX_IDLE_REVIEW_FOLDED, ORDINARY_REVIEW_PLAN_UPDATES, type ResolvedIdleReviewConfig } from './types.js';
-import { DEFAULT_SIGNED_THINKING_WITNESS_LIMITS } from '../../src/private-provider-attempt.js';
 import type { GateViolation } from '../../src/private-messages-gate.js';
 import type { ReviewConfirmedWrites } from '../../src/web/review-start-notice.js';
 import type { BundleMemoryCoordinator } from './coordinator.js';
@@ -57,7 +56,6 @@ import {
   privateRoundFailureStage,
   proveNativeExposure,
   proveOfferedBoundary,
-  signedThinkingWitness,
   type CompiledForBase,
   type NativeCeiling,
   type NativeExposureProof,
@@ -65,9 +63,7 @@ import {
   type PrivateRoundDeferral,
   type PrivateRoundObservation,
   type PrivateRoundSend,
-  type RoundCarrierEvidence,
   type RoundFidelity,
-  type SignedThinkingWitnessEvidence,
   type RequestTokenEstimator,
 } from './native-review.js';
 import { OKFY_WRITE_REFUSAL_DETAILS } from '../../src/web/review-detail-vocabulary.js';
@@ -243,8 +239,6 @@ export interface NativeReviewPassOptions {
   fenceThrough?: Sequence;
   /** nativeOpeningFingerprint of `prefix.messages` and `compiled`, taken at the opening; absent: no credit. */
   openedFingerprint?: string;
-  /** Diagnostic opt-in (nativeReview.signedThinkingWitness): record the default-held wire witness. Absent: no witness work. */
-  signedThinkingWitness?: boolean;
   /**
    * v1 window (nativeReview.v1Window): credit on the frozen offered boundary
    * (proveOfferedBoundary) instead of the per-row exposure proof, and signed
@@ -307,8 +301,6 @@ export interface MemoryReviewOutcome {
    * shows it (TimelineFile.entry). Absent: no page was written.
    */
   timelineEntry?: string;
-  /** Native no_change only: the default-held signed-thinking wire witness (local evidence; credits nothing). */
-  nativeSignedThinkingWitness?: SignedThinkingWitnessEvidence;
   /** Native: the refusal (a fixed code) the pass's one corrective round answered. */
   nativeCorrection?: string;
   /** nativeReview.compaction: each fold of the pass's private tail (figures and fixed words only). */
@@ -466,8 +458,6 @@ export interface MemoryReviewFailure {
     /** Same-pass exposure proof (bounded figures only). */
     exposure: NativeExposureProof;
   };
-  /** Native no_change only: the default-held signed-thinking wire witness (local evidence; credits nothing). */
-  nativeSignedThinkingWitness?: SignedThinkingWitnessEvidence;
   withdrawnError?: unknown;
 }
 
@@ -3265,14 +3255,6 @@ async function runReadBeforeWriteReview(params: {
   let passFidelity: RoundFidelity | undefined = { established: true, altered: [] };
   // The pass fidelity before the latest round folded in its own.
   let priorFidelity: RoundFidelity | undefined = passFidelity;
-  // Native, diagnostic opt-in only: every round's own signed-thinking wire
-  // evidence, in order (undefined for a round that gave none); local
-  // evidence only. Once a round gave none, no later detail can matter, so
-  // later rounds keep only a placeholder.
-  const witnessing = native?.signedThinkingWitness === true;
-  const witnessLimits = witnessing ? { signedThinkingWitness: DEFAULT_SIGNED_THINKING_WITNESS_LIMITS } : {};
-  const passCarriers: Array<RoundCarrierEvidence | undefined> = [];
-  let carrierLost = false;
 
   // Resolve one update's write base against this pass's own reads (and, for
   // core, the confirmed snapshot and disk). Pure apart from one disk digest:
@@ -4038,7 +4020,7 @@ async function runReadBeforeWriteReview(params: {
         const tail = sentTail();
         const result = await native.sendRound(tail, (stream) => {
           handedOver = true;
-          return consumePrivateRound(stream, `native-review round ${round}`, { ...witnessLimits, ...(observe ? { observe } : {}) });
+          return consumePrivateRound(stream, `native-review round ${round}`, observe ? { observe } : {});
         });
         content = result.kind === 'response' ? result.content : [];
         // A failed tool result sent with membrane's error line stays altered
@@ -4047,11 +4029,6 @@ async function runReadBeforeWriteReview(params: {
           ? admitErrorMarks(result.fidelity, [...native.prefix.messages, ...tail])
           : undefined;
         priorFidelity = passFidelity;
-        if (witnessing) {
-          const carrier = carrierLost ? undefined : roundFidelity?.carrier;
-          if (!carrier?.wire) carrierLost = true;
-          passCarriers.push(carrier);
-        }
         passFidelity =
           passFidelity && roundFidelity && roundFidelity.established && passFidelity.established
             ? { established: true, altered: [...passFidelity.altered, ...roundFidelity.altered] }
@@ -4122,10 +4099,6 @@ async function runReadBeforeWriteReview(params: {
         contextRetryUsed = true;
         if (await foldTail('context-length', round, native.estimateRequestTokens(request) + native.outputReserveTokens)) {
           diagnose('context-length-folded');
-          if (witnessing) {
-            carrierLost = true;
-            passCarriers.push(undefined);
-          }
           round--;
           continue rounds;
         }
@@ -4142,11 +4115,7 @@ async function runReadBeforeWriteReview(params: {
       if (native && cause === READER_TOOL_CALL_CAUSE && stage === READER_TOOL_CALL_CAUSE && correctable(round)) {
         diagnose('tool-call-refused');
         // The refused round carries nothing forward: no fidelity was folded
-        // in (the round threw before it), and no carrier evidence either.
-        if (witnessing) {
-          carrierLost = true;
-          passCarriers.push(undefined);
-        }
+        // in (the round threw before it).
         correct(round, 'tool-call-refused', null);
         continue rounds;
       }
@@ -4514,19 +4483,6 @@ async function runReadBeforeWriteReview(params: {
             branch: native.branch,
             ...(native.openedFingerprint !== undefined ? { openedFingerprint: native.openedFingerprint } : {}),
           });
-      // Default-held: computed beside the proof, never folded into it.
-      const witness = witnessing && step.action === 'no_change'
-        ? signedThinkingWitness({
-            base: native.prefix.messages,
-            compiled: native.compiled,
-            fidelity: passFidelity,
-            rounds: passCarriers,
-            stored: options.messages,
-            branch: native.branch,
-            ...(native.openedFingerprint !== undefined ? { openedFingerprint: native.openedFingerprint } : {}),
-          })
-        : undefined;
-      const witnessed = witness ? { nativeSignedThinkingWitness: witness } : {};
       if (step.action === 'no_change' && hadCandidates && queries.length === 0) {
         return {
           ok: false,
@@ -4553,7 +4509,6 @@ async function runReadBeforeWriteReview(params: {
           ok: false,
           reason: NATIVE_CREDIT_UNPROVEN_REASON,
           nativeCreditWithheld: { finalAction: step.action, rounds: round, readCallsUsed, exposure },
-          ...witnessed,
         };
       }
       nativeOmittedOwnThinkingCount = exposure.ownSignedThinkingOmittedCount ?? 0;
@@ -4569,7 +4524,6 @@ async function runReadBeforeWriteReview(params: {
             summary: step.summary,
             ...(step.handoff !== undefined ? { handoff: step.handoff } : {}),
             ...(step.needWake ? { needWake: true as const } : {}),
-            ...witnessed,
             ...(nativeOmittedOwnThinkingCount > 0 ? { ownSignedThinkingOmittedCount: nativeOmittedOwnThinkingCount } : {}),
             ...truncatedReadEvidence(shownById),
           };
@@ -4584,7 +4538,6 @@ async function runReadBeforeWriteReview(params: {
           summary: step.summary,
           ...(step.handoff !== undefined ? { handoff: step.handoff } : {}),
           ...(step.needWake ? { needWake: true as const } : {}),
-          ...witnessed,
           ...(nativeOmittedOwnThinkingCount > 0 ? { ownSignedThinkingOmittedCount: nativeOmittedOwnThinkingCount } : {}),
           ...truncatedReadEvidence(shownById),
         };

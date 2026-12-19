@@ -435,16 +435,6 @@ export interface NativeReviewConfig {
    */
   reviewCeilingTokens?: number;
   /**
-   * Diagnostic/test opt-in (default false): record the default-held
-   * signed-thinking wire witness (native-review.ts signedThinkingWitness).
-   * When off, no private request body is read, parsed or hashed for it and
-   * no carrier evidence is kept. When on, inspection is bounded
-   * (DEFAULT_SIGNED_THINKING_WITNESS_LIMITS); an absent or over-limit body
-   * just witnesses nothing. It never blocks a call, changes an answer or
-   * credits anything.
-   */
-  signedThinkingWitness?: boolean;
-  /**
    * Opt-in v1 same-context Review window (default false). Only a pass over
    * the whole ordinary request is a v1 window pass; a reduced leading-unit
    * view (blocked window, first round over the ceiling) stays the bounded
@@ -730,8 +720,6 @@ export interface ResolvedNativeReviewConfig {
   /** NativeReviewConfig.compaction, when enabled. */
   compaction?: ResolvedNativeReviewCompactionConfig;
   reviewCeilingTokens?: number;
-  /** Diagnostic opt-in; absent or false: no witness work at all. */
-  signedThinkingWitness?: boolean;
   /** v1 same-context Review window (NativeReviewConfig.v1Window); absent: the prototype semantics. */
   v1Window?: boolean;
   /** With v1Window: the ordinary-start hold's bound (default DEFAULT_V1_HOLD_TIMEOUT_MS). */
@@ -1049,7 +1037,6 @@ const NATIVE_REVIEW_KEYS = new Set([
   'maxNoteBytes',
   'v1GapReviewProvider',
   'reviewCeilingTokens',
-  'signedThinkingWitness',
   'v1Window',
   'v1HoldTimeoutMs',
   'v1AutoStart',
@@ -1057,6 +1044,18 @@ const NATIVE_REVIEW_KEYS = new Set([
   'pilotItinerary',
   'pilotZulip',
 ]);
+
+/**
+ * nativeReview options the Host no longer has. A recipe may still carry one with the value that meant "off"
+ * (listed here): it is accepted and ignored, so an older recipe keeps loading. Any other value asked for the
+ * removed behaviour and is refused with the reason.
+ */
+const RETIRED_NATIVE_REVIEW_KEYS: Readonly<Record<string, { off: readonly unknown[]; refusal: string }>> = {
+  signedThinkingWitness: {
+    off: [false],
+    refusal: 'was removed with the signed-thinking wire witness diagnostic; remove it from the recipe',
+  },
+};
 
 const IDLE_REVIEW_KEYS = new Set(['instructions', 'maxRounds', 'maxReadCalls', 'maxPlanUpdates', 'maxShowChars', 'quietAfterMs', 'quietMinIntervalMs', 'quietHours', 'fold']);
 const COMPACTION_KEYS = new Set(['enabled', 'triggerFraction', 'keepRecentRounds', 'maxCompactions', 'summaryMaxTokens', 'mode']);
@@ -1199,8 +1198,14 @@ function resolveNativeReviewConfig(
   if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) {
     throw new Error('bundle-memory nativeReview must be false or a configuration object');
   }
-  const obj = raw as Record<string, unknown>;
+  const obj = { ...(raw as Record<string, unknown>) };
   for (const key of Object.keys(obj)) {
+    const retired = RETIRED_NATIVE_REVIEW_KEYS[key];
+    if (retired) {
+      if (!retired.off.includes(obj[key])) throw new Error(`bundle-memory nativeReview.${key} ${retired.refusal}`);
+      delete obj[key];
+      continue;
+    }
     if (!NATIVE_REVIEW_KEYS.has(key)) {
       throw new Error(`bundle-memory nativeReview does not accept unknown option "${key}"`);
     }
@@ -1222,9 +1227,6 @@ function resolveNativeReviewConfig(
       throw new Error('bundle-memory nativeReview.idleDelayMs is not available with pilotItinerary');
     }
     idleDelayMs = obj.idleDelayMs;
-  }
-  if (obj.signedThinkingWitness !== undefined && typeof obj.signedThinkingWitness !== 'boolean') {
-    throw new Error('bundle-memory nativeReview.signedThinkingWitness must be a boolean');
   }
   if (obj.v1Window !== undefined && typeof obj.v1Window !== 'boolean') {
     throw new Error('bundle-memory nativeReview.v1Window must be a boolean');
@@ -1419,7 +1421,6 @@ function resolveNativeReviewConfig(
     ...(v1IdleReview !== undefined ? { v1IdleReview } : {}),
     ...(compaction !== undefined && obj.pilotItinerary !== true ? { compaction } : {}),
     ...(reviewCeilingTokens !== undefined ? { reviewCeilingTokens } : {}),
-    ...(obj.signedThinkingWitness === true ? { signedThinkingWitness: true } : {}),
     ...(obj.v1Window === true
       ? { v1Window: true, v1HoldTimeoutMs: (obj.v1HoldTimeoutMs as number | undefined) ?? DEFAULT_V1_HOLD_TIMEOUT_MS }
       : {}),
@@ -1543,8 +1544,8 @@ export function resolveBundleMemoryConfig(raw: Record<string, unknown>): Resolve
   const ordinaryConnectors = resolveOrdinaryConnectors(raw.ordinaryConnectors);
   const ownerAdoption = resolveOwnerAdoption(raw.ownerAdoption, raw.dnaSha256.toLowerCase());
   if (nativeReview.pilotItinerary && (raw.autoReviewOnBlockedRollover !== false || proactiveReview.enabled ||
-    reviewInstructions || nativeReview.signedThinkingWitness)) {
-    throw new Error('bundle-memory pilotItinerary requires legacy Review, review guidance and signed witness off');
+    reviewInstructions)) {
+    throw new Error('bundle-memory pilotItinerary requires legacy Review and review guidance off');
   }
   if (nativeReview.pilotItinerary && (nativeReview.pilotZulip
     ? Object.keys(ordinaryConnectors).length !== 1 || ordinaryConnectors.zulip?.kind !== 'zulip'

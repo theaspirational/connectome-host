@@ -1161,7 +1161,6 @@ export class LoggingAnthropicAdapter extends AnthropicAdapter {
       attempt.honored++;
       attempt.completion = undefined;
       attempt.reportedInput = undefined;
-      attempt.signedThinkingWire = undefined;
       attempt.callCause = undefined;
     }
     const observe = !pilot && !attempt ? this.observeOrdinary('stream', request) : undefined;
@@ -1193,7 +1192,7 @@ export class LoggingAnthropicAdapter extends AnthropicAdapter {
         if (pilot) {
           // On the pinned stack an ordinary read otherwise ends at
           // message_delta. A cut-off stream must not qualify as an exchange.
-          const gate = new PrivateMessagesGate(this.privateReadLimits, undefined, pilotFetch);
+          const gate = new PrivateMessagesGate(this.privateReadLimits, pilotFetch);
           try {
             response = await withPrivateMessagesGate(gate, () => super.stream(effective, callbacks, wrapped));
           } catch (err) {
@@ -1229,7 +1228,7 @@ export class LoggingAnthropicAdapter extends AnthropicAdapter {
       if (!pilot) this.recordCall('stream', request, t0, sink.rawRequest, { response });
       return response;
     }
-    const gate = new PrivateMessagesGate(this.privateReadLimits, attempt.signedThinkingWitness, pilotFetch);
+    const gate = new PrivateMessagesGate(this.privateReadLimits, pilotFetch);
     let response: ProviderResponse;
     let failureReason: PrivateFailureReason = 'adapter-error';
     try {
@@ -1253,7 +1252,6 @@ export class LoggingAnthropicAdapter extends AnthropicAdapter {
       const reported = anthropicReportedInput(response);
       if (!reported) attempt.unaccountedInput++;
       attempt.reportedInput = reported;
-      attempt.signedThinkingWire = gate.signedThinkingWire();
       attempt.completion = { protocol: 'anthropic-messages', token: completion.token };
       pilot?.previewResponse(completion.token, response.content);
       try { observeReview?.(response); } catch { }
