@@ -753,12 +753,6 @@ const MAX_V1_HOLD_TIMEOUT_MS = 2_147_483_647;
 export interface BundleMemoryConfig {
   /** Absolute or recipe-resolved path to the agent's bundle root directory. */
   bundlePath: string;
-  /** Protected DNA directory (only 'dna'). */
-  dnaPath?: string;
-  /** Relative path to writable core directory (default: 'core'). */
-  coreDir?: string;
-  /** Relative path to writable notes directory (default: 'notes'). */
-  notesDir?: string;
   /** Required SHA-256 hex digest of the versioned dna/ manifest. */
   dnaSha256: string;
   /** Target fraction of usable budget to keep after a safe rollover cut (default: 0.5). */
@@ -839,9 +833,6 @@ export interface OwnerAdoptionConfig {
 
 export interface ResolvedBundleMemoryConfig {
   bundlePath: string;
-  dnaPath: string;
-  coreDir: string;
-  notesDir: string;
   dnaSha256: string;
   rolloverKeepRatio: number;
   maxMessageTokens?: number;
@@ -1507,8 +1498,11 @@ export function resolveBundleMemoryConfig(raw: Record<string, unknown>): Resolve
     ? raw.rolloverKeepRatio
     : 0.5;
 
+  // Retired: the bundle's directories are always dna/, core/ and notes/. An older recipe may still name them.
   for (const [key, value] of Object.entries({ dnaPath: 'dna', coreDir: 'core', notesDir: 'notes' })) {
-    if (raw[key] !== undefined && raw[key] !== value) throw new Error(`Expected ${key} = ${value}`);
+    if (raw[key] !== undefined && raw[key] !== value) {
+      throw new Error(`bundle-memory ${key} was removed: the bundle's directory is always "${value}"; remove the option`);
+    }
   }
   if (raw.audiencePolicy !== undefined)
     throw new Error('Remove audiencePolicy: this pilot does not isolate review input by audience');
@@ -1531,7 +1525,7 @@ export function resolveBundleMemoryConfig(raw: Record<string, unknown>): Resolve
     throw new Error('bundle-memory pilotItinerary permits only the zulip ordinary connector with pilotZulip, otherwise none');
   }
   return {
-    bundlePath, dnaPath: 'dna', coreDir: 'core', notesDir: 'notes',
+    bundlePath,
     dnaSha256: raw.dnaSha256.toLowerCase(),
     rolloverKeepRatio,
     ...(typeof raw.maxMessageTokens === 'number' && Number.isFinite(raw.maxMessageTokens) && raw.maxMessageTokens > 0

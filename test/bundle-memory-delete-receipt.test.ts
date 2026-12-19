@@ -36,7 +36,7 @@ function fixture(rows: (bases: { old: string; linking: string }) => Array<Record
   write('meta/memory.jsonl', rows({ old: sha(OLD), linking: sha(LINKING) }).map((r) => JSON.stringify(r)).join('\n') + '\n');
   git('add', '-A');
   git('commit', '-q', '-m', `delete notes/old\n\nOkfy-Operation: ${OP}`);
-  const store = new BundleStore({ bundlePath: dir, coreDir: 'core', notesDir: 'notes', dnaSha256: 'a'.repeat(64) } as never);
+  const store = new BundleStore({ bundlePath: dir, dnaSha256: 'a'.repeat(64) });
   return { store, head: git('rev-parse', 'HEAD'), cleanup: () => rmSync(dir, { recursive: true, force: true }) };
 }
 
@@ -106,7 +106,7 @@ describe('idle move: the committed proof of a move', () => {
       write('meta/memory.jsonl', rows.map((r) => JSON.stringify(r)).join('\n') + '\n');
       git('add', '-A');
       git('commit', '-q', '-m', `move notes/old\n\nOkfy-Operation: ${OP}`);
-      const store = new BundleStore({ bundlePath: dir, coreDir: 'core', notesDir: 'notes', dnaSha256: 'a'.repeat(64) } as never);
+      const store = new BundleStore({ bundlePath: dir, dnaSha256: 'a'.repeat(64) });
       const head = git('rev-parse', 'HEAD');
       // The strategy names every base of the move but the page itself (its new ID among them), sorted.
       expect(store.committedDirectWrite(head, OP, 'notes/old', ['notes/linking', 'notes/topic/new']))

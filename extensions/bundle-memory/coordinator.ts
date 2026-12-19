@@ -715,7 +715,7 @@ export class BundleMemoryCoordinator {
           this.config.dnaAlertKind,
           targetAgent,
           `Ordinary inference blocked: verified DNA could not be loaded (${result.code}: ${result.reason})`,
-          { code: result.code, dnaPath: this.config.dnaPath },
+          { code: result.code, dnaPath: 'dna' },
         );
       }
       return result;

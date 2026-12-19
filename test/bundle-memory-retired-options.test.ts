@@ -24,3 +24,14 @@ describe('retired nativeReview options', () => {
     expect(() => native({ v1EarlyStartFraction: 0.3 })).toThrow('nativeReview.v1EarlyStartFraction was removed: write v1EarlyStartPercent: 30');
   });
 });
+
+describe('retired top-level options', () => {
+  test('dnaPath, coreDir and notesDir are accepted only as the fixed directories, which the resolved config no longer names', () => {
+    const resolved = resolveBundleMemoryConfig({ ...base, dnaPath: 'dna', coreDir: 'core', notesDir: 'notes' }) as unknown as Record<string, unknown>;
+    expect(resolved).toEqual(resolveBundleMemoryConfig(base) as unknown as Record<string, unknown>);
+    for (const key of ['dnaPath', 'coreDir', 'notesDir']) expect(key in resolved).toBe(false);
+    expect(() => resolveBundleMemoryConfig({ ...base, coreDir: 'memory' })).toThrow('bundle-memory coreDir was removed: the bundle\'s directory is always "core"');
+    expect(() => resolveBundleMemoryConfig({ ...base, dnaPath: 'genes' })).toThrow('bundle-memory dnaPath was removed');
+    expect(() => resolveBundleMemoryConfig({ ...base, notesDir: 'notes/' })).toThrow('bundle-memory notesDir was removed');
+  });
+});

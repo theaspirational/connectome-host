@@ -489,7 +489,7 @@ describe('idle fold: the frontmatter of a timeline page', () => {
       'notes/plain.md': 'No frontmatter here.\n',
       'notes/open.md': '---\ntype: x\nnever closed\n',
     });
-    const store = new BundleStore({ bundlePath: root, coreDir: 'core', notesDir: 'notes', dnaSha256: 'a'.repeat(64) } as never);
+    const store = new BundleStore({ bundlePath: root, dnaSha256: 'a'.repeat(64) });
     expect(store.conceptFrontmatter('notes/timeline/2026-11/a')).toBe('---\ntype: timeline\ntitle: "Idle Review"\nfolded: false\n---\n');
     expect(store.conceptFrontmatter('notes/plain')).toBeNull();
     expect(store.conceptFrontmatter('notes/open')).toBeNull();

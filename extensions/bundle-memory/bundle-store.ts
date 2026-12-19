@@ -158,14 +158,13 @@ function coreFileText(relativePath: string, bytes: Buffer, normalizedDna: string
 
 export class BundleStore {
   readonly rootPath: string;
-  readonly coreRelDir: string;
-  readonly notesRelDir: string;
+  /** The bundle's writable directories: always core/ and notes/. */
+  readonly coreRelDir = 'core';
+  readonly notesRelDir = 'notes';
   readonly dnaSha256: string;
 
-  constructor(config: ResolvedBundleMemoryConfig) {
+  constructor(config: Pick<ResolvedBundleMemoryConfig, 'bundlePath' | 'dnaSha256'>) {
     this.rootPath = resolve(config.bundlePath);
-    this.coreRelDir = config.coreDir;
-    this.notesRelDir = config.notesDir;
     this.dnaSha256 = config.dnaSha256;
   }
 
