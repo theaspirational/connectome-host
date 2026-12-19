@@ -49,6 +49,7 @@ import { LoggingProviderAdapter, isEmptyProviderTurn } from './logging-provider-
 import { openProviderRoute, type ProviderRoute, type ProviderRouteSpec } from './provider-route.js';
 import { hostMembraneRegistry, registerPrivateAttemptView } from './private-provider-attempt.js';
 import { supportsPrivateAttemptView } from './private-attempt-view.js';
+import { fetchModels } from './provider-models.js';
 import { mockAdapterConfig } from './mock-provider.js';
 import { gateTelemetryHeaders, stampedTrigger, type TurnTrigger } from './gate-telemetry.js';
 import { LoggingBedrockAdapter } from './logging-bedrock-adapter.js';
@@ -183,6 +184,8 @@ interface AppContext {
   agentName: string;
   branchState: BranchState;
   userMessageCount: number;
+  /** The provider's model catalog for /models, where the provider has one. */
+  readModels?: () => Promise<unknown>;
   codexAdapter?: CodexSubscriptionAdapter;
   callLedger: CallLedger | null;
   quotaMeter: QuotaMeter | null;
@@ -1449,6 +1452,9 @@ async function main() {
     branchState: createBranchState(),
     userMessageCount: 0,
     codexAdapter,
+    readModels: codexAdapter ? () => codexAdapter.readModels()
+      : anthropicCredentials ? () => fetchModels(process.env.ANTHROPIC_BASE_URL || 'https://api.anthropic.com', anthropicCredentials.currentToken(), true)
+      : undefined,
     callLedger,
     quotaMeter,
     credentials,

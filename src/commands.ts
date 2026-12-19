@@ -29,6 +29,7 @@
 
 import { writeFileSync, mkdirSync } from 'node:fs';
 import { join, resolve } from 'node:path';
+import { modelRows } from './provider-models.js';
 import { asOwnRow, OperatorActionError, type Agent, type AgentFramework, type OperatorRequester } from '@animalabs/agent-framework';
 import { type ContextManager, type MessageMetadata } from '@animalabs/context-manager';
 import type { Recipe } from './recipe.js';
@@ -64,6 +65,7 @@ interface AppContext {
   sessionManager: import('./session-manager.js').SessionManager;
   recipe: Recipe;
   branchState: BranchState;
+  readModels?: () => Promise<unknown>;
   codexAdapter?: {
     isFastMode(): boolean;
     setFastMode(enabled: boolean): void;
@@ -390,6 +392,7 @@ function dispatchCommand(command: string, cmd: string, change: string | null, ap
           { text: '  /session delete <name or id> --confirm  Delete a session (irreversible)', style: 'system' },
           { text: '  /recipe                Show current recipe info', style: 'system' },
           { text: '  /newtopic [context]    Reset head window (auto-summarize if empty)', style: 'system' },
+          { text: '  /models                List models reported by this provider', style: 'system' },
           { text: '  /usage                 Show session token usage and costs', style: 'system' },
           { text: '  /bug <text>            Assemble a bug report to file on GitHub: shown first, nothing sent', style: 'system' },
           { text: '  /fleet                 Show / peek / stop / restart cross-process children', style: 'system' },
@@ -475,6 +478,14 @@ function dispatchCommand(command: string, cmd: string, change: string | null, ap
 
     case 'bug':
       return handleBug(command, app);
+
+    case 'models': {
+      const unavailable: CommandResult = { lines: [{ text: 'Provider model list unavailable. Check your plan or enter a model ID during setup.', style: 'system' }] };
+      if (!app.readModels) return unavailable;
+      return { lines: [], asyncWork: app.readModels().then(modelRows).then((models): CommandResult =>
+        models.length ? { lines: models.map(text => ({ text, style: 'system' })) } : unavailable
+      ).catch(() => unavailable) };
+    }
 
     case 'usage':
       return handleUsage(app);

@@ -12,6 +12,7 @@ import { createInterface, type Interface as ReadLineInterface } from 'node:readl
 import { MembraneError, OpenAIResponsesAPIAdapter, type CredentialResolver } from '@animalabs/membrane';
 import type { CredentialSource } from './credential-state.js';
 import { currentPrivateProviderAttempt, declinePrivateRefresh, markPrivateSafe } from './private-provider-attempt.js';
+import { fetchModels } from './provider-models.js';
 
 type JsonObject = Record<string, unknown>;
 
@@ -41,6 +42,8 @@ export interface CodexAuthProvider {
   /** Custom providers own login policy inside this callback. */
   getAccessToken(forceRefresh?: boolean): Promise<string>;
   getAccountId?(): string | undefined;
+  /** The provider's model catalog (the shape /models reads: provider-models.ts). */
+  readModels?(): Promise<unknown>;
   readRateLimits?(): Promise<unknown>;
   logout?(): Promise<void>;
   cancelLogin?(): Promise<boolean>;
@@ -148,6 +151,12 @@ export class CodexAppServerAuth implements CodexAuthProvider {
       }));
     }
     return this.#current;
+  }
+
+  /** The app-server's model catalog (`model/list`), hidden models left out. */
+  async readModels(): Promise<JsonObject> {
+    await this.ensureStarted();
+    return this.request('model/list', { limit: 100, includeHidden: false });
   }
 
   /** Tighten a supplied app-server's policy before the adapter acquires tokens. */
@@ -516,7 +525,8 @@ export function codexGateAuth(env: NodeJS.ProcessEnv = process.env): CodexAuthPr
     );
   }
   const baseURL = env.CODEX_BASE_URL.trim();
-  return { getAccessToken: async () => token, gateway: { baseURL }, staticToken: true };
+  return { getAccessToken: async () => token, gateway: { baseURL }, staticToken: true,
+    readModels: () => fetchModels(baseURL, token, false) };
 }
 
 export interface CodexSubscriptionAdapterConfig extends CodexAppServerAuthConfig {
@@ -565,6 +575,11 @@ export class CodexSubscriptionAdapter extends OpenAIResponsesAPIAdapter {
   /** Neither route enters a shared login or refresh from a private call. */
   get privateCredentialsBounded(): boolean {
     return this.auth instanceof CodexAppServerAuth || this.auth.staticToken === true;
+  }
+
+  /** The model catalog of the account's route, or undefined where the auth provider has none. */
+  async readModels(): Promise<unknown> {
+    return this.auth.readModels?.();
   }
 
   async readRateLimits(): Promise<unknown> {
