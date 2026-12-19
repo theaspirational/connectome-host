@@ -183,7 +183,7 @@ policy before a pilot. No live qualification/activation is part of this slice.
   `context-refusal`; the host also emits clears for credential alerts,
   `instructions-unavailable`, and `compression-quarantine`.
   There is no built-in closer for the `host` `refusal-offpath`,
-  `provider-wait`, `recovery-sync`,
+  `provider-wait` (but see **Provider waits**), `recovery-sync`,
   `deferred-import`, `store-held-long`, `store-held-lost`,
   `stream-cancel-failed`, `thinking-binding-loss`, `presentation-legacy`,
   `discord-awareness-unresolved`, or `context-reinit-failed`. Unknown kinds
@@ -240,6 +240,30 @@ is the local record ID, and upload uses the connector's existing facility. No
 access. Upload can succeed even when delivery is uncertain. The host journal
 records the final known outcome; no attachment cleanup or remote rollback is
 attempted.
+
+### Provider waits
+
+When the framework lists provider waits (`providerWaitSnapshot`, agent
+framework 0.32.0 and later), the home tells the bound agent's waits from that
+listing rather than from the bare `provider-wait` alert. It reads the listing
+at startup, when an alert names a wait of the agent, when a turn of the agent
+ends, and when the bound server comes back. A wait the framework itself alerts
+on (stated for more than an hour, or with no usable deadline), or one an alert
+just named, gets one incident, keyed by agent and model; a changed deadline
+posts one `incident-update` under the same incident; a wait no longer listed
+posts one `recovery-observed`, saying whether its deadline passed or it was
+released before it, and that the next call has not been checked. Shorter waits
+are pacing and are not announced. An alert the listing shows is told by that
+wait's notice, not by a second, bare one. The post adds fixed text built from
+typed values only: the model in a code span, the deadline, the previous one,
+and the reason class with its HTTP status (read from the framework's own alert
+wording, never the provider's words); the journal record keeps the same values
+under `wait`, and the journal keeps the waits it announced under `waits`. A
+listing that can't be read concludes nothing: the alert is told bare and
+nothing is cleared. While the framework holds every model (its recorded waits
+are unreadable) no wait is taken as ended. A bare `provider-wait` incident of
+the agent closes at a turn end that finds nothing listed for it. Without the
+listing, a provider wait is the bare alert it was.
 
 ## Journal, uncertainty and bounded retention
 
@@ -319,7 +343,11 @@ these block core processing.
 On host startup and when a session switch recreates the framework, the host
 renames the existing `journal.json` and `journal.next` entries to distinct
 `journal.archived-<time>-<id>.json` names in the journal directory. This does
-not read journal contents, unlink old entries or replace an existing archive.
+not unlink old entries or replace an existing archive. The only contents read
+are, from the archived `journal.json` alone (a private regular file of at most
+2 MiB, opened without following a link), the provider waits it had announced
+(see **Provider waits**), as hints for the reason class of a wait the listing
+still shows.
 Symlinks, including dangling ones, are archived as links with their original
 bytes. Their targets are never followed or moved by virtue of being targets;
 the two fixed entries are handled independently. If a rename or its sync
