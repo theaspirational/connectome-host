@@ -16,7 +16,6 @@ import { isDeepStrictEqual } from 'node:util';
 import { orderCoreFiles, snapshot, type CoreFileBytes } from './bundle-store.js';
 import type { JsStore } from '@animalabs/chronicle';
 import type { V1TimelineReadSource } from './timeline-read.js';
-import { lateCoreHistory } from './late-core.js';
 import { DEFAULT_REVIEW_PROMPTS } from './review-prompts.js';
 import { LateSourceReader, buildLateTranscript, lateEntrySummary, lateSourceAllowance, lateTranscriptShortened } from './late-transcript.js';
 import type {
@@ -5477,9 +5476,6 @@ export class BundleMemoryStrategy implements ContextStrategy {
       lateSource: sourceReader,
       late: {
         transcript: source.text, maxTokens: V1_LATE_MAX_TOKENS, signal: abort.signal,
-        ...(this.config.nativeReview.v1GapCoreReview ? {
-          coreHistory: (targets, shown) => lateCoreHistory(all, gap, entries, () => this.v1Rows(ctx.messageStore.getAll()), targets, shown, this.coordinator.getAgentName()),
-        } : {}),
       },
       writeOrigin: { trigger: 'gap', gap: gap.ordinal, fromSequence: gap.fromSequence, throughSequence: gap.throughSequence },
       ...(this.config.nativeReview.v1TimelineFiles && !this.v1TimelineOff ? { timelineFile: true as const } : {}),

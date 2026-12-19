@@ -324,13 +324,11 @@ export interface NativeReviewConfig {
    * With v1Timeline: a late Review of the timeline's gaps, one at a time, oldest first, while the resident
    * is idle. It reads the stretch's stored rows as a source the Host builds and shortens for that one
    * request (late-transcript.ts): no resident request, no tool definitions, no shared prefix. It writes
-   * notes/ only unless v1GapCoreReview is enabled, moves no frontier, window or handoff, and after a confirmed outcome adds one timeline
+   * notes/ only, moves no frontier, window or handoff, and after a confirmed outcome adds one timeline
    * entry that names the gap's entry. It yields to the resident: an ordinary turn ends it before its
    * first write. It changes nothing in an ordinary request.
    */
   v1GapReview?: boolean;
-  /** Verify late core changes against the original gap and subsequent history before writing. */
-  v1GapCoreReview?: boolean;
   /**
    * With v1GapReview: the model of the late Review, and with v1GapReviewProvider another provider than the
    * agent's (one of the Host's provider names). Neither set: the agent's own provider and model. The Host
@@ -695,7 +693,6 @@ export interface ResolvedNativeReviewConfig {
   v1LatestTimelineEntry?: true;
   /** v1Timeline: gaps of the timeline get a late Review while the resident is idle (NativeReviewConfig.v1GapReview). */
   v1GapReview?: true;
-  v1GapCoreReview?: true;
   /** v1GapReview: the late Review's own model and provider (NativeReviewConfig.v1GapReviewModel). */
   v1GapReviewModel?: string;
   v1GapReviewProvider?: string;
@@ -1009,7 +1006,6 @@ const NATIVE_REVIEW_KEYS = new Set([
   'v1IdleReview',
   'compaction',
   'v1GapReview',
-  'v1GapCoreReview',
   'v1GapReviewModel',
   'maxNoteBytes',
   'v1GapReviewProvider',
@@ -1031,6 +1027,10 @@ const RETIRED_NATIVE_REVIEW_KEYS: Readonly<Record<string, { off: readonly unknow
   signedThinkingWitness: {
     off: [false],
     refusal: () => 'was removed with the signed-thinking wire witness diagnostic; remove it from the recipe',
+  },
+  v1GapCoreReview: {
+    off: [false, null],
+    refusal: () => 'was removed with the Gap Review of core (a Gap Review writes notes/ only); remove it from the recipe',
   },
   v1EarlyStartFraction: { off: [null], refusal: (value) => percentFormRefusal('v1EarlyStartPercent', value) },
   v1CarryTurnsFraction: { off: [null], refusal: (value) => percentFormRefusal('v1CarryTurnsPercent', value) },
@@ -1300,12 +1300,6 @@ function resolveNativeReviewConfig(
   if (obj.v1GapReview !== undefined && typeof obj.v1GapReview !== 'boolean') {
     throw new Error('bundle-memory nativeReview.v1GapReview must be a boolean');
   }
-  if (obj.v1GapCoreReview !== undefined && typeof obj.v1GapCoreReview !== 'boolean') {
-    throw new Error('bundle-memory nativeReview.v1GapCoreReview must be a boolean');
-  }
-  if (obj.v1GapCoreReview === true && obj.v1GapReview !== true) {
-    throw new Error('bundle-memory nativeReview.v1GapCoreReview requires v1GapReview: true');
-  }
   if (obj.v1GapReview === true && obj.v1Timeline !== true) {
     throw new Error('bundle-memory nativeReview.v1GapReview requires v1Timeline: true');
   }
@@ -1387,7 +1381,6 @@ function resolveNativeReviewConfig(
     ...(obj.v1TimelineFiles === true ? { v1TimelineFiles: true as const } : {}),
     ...(obj.v1LatestTimelineEntry === true ? { v1LatestTimelineEntry: true as const } : {}),
     ...(obj.v1GapReview === true ? { v1GapReview: true as const } : {}),
-    ...(obj.v1GapCoreReview === true ? { v1GapCoreReview: true as const } : {}),
     ...(maxNoteBytes !== undefined ? { maxNoteBytes } : {}),
     ...(typeof obj.v1GapReviewModel === 'string' ? { v1GapReviewModel: obj.v1GapReviewModel } : {}),
     ...(typeof obj.v1GapReviewProvider === 'string' ? { v1GapReviewProvider: obj.v1GapReviewProvider } : {}),

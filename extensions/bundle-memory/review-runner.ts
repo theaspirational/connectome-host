@@ -71,7 +71,6 @@ import {
   DEFAULT_REVIEW_PROMPTS, REVIEW_PROMPT_SPECS, REVIEW_WRITE_REFUSAL_CODES, ReviewPrompts,
 } from './review-prompts.js';
 import { buildTimelineFile, foldTimelineText, timelineFileKind, timelineFoldState, timelineRecordNeedsFold } from './timeline-file.js';
-import { lateCoreCheckPrompt, lateCoreVerdicts, type LateCoreHistory } from './late-core.js';
 import type { LateSourceReader, LateSourceRefusal } from './late-transcript.js';
 import {
   joinHostRuns,
@@ -168,8 +167,6 @@ export interface RunMemoryReviewOptions {
 }
 
 export interface LateReviewPassOptions {
-  /** Supplied only by an opted-in timeline pass. Construct lazily on a core plan. */
-  coreHistory?: (targets: ReadBeforeWriteUpdate[], shown: ReadonlyMap<string, ReviewShowResult>) => LateCoreHistory;
   /** The Host-built source (late-transcript.ts), sent in place of the stored rows' JSON lines. */
   transcript: string;
   /** Output tokens allowed to each round. */
@@ -2080,8 +2077,6 @@ async function applyConfirmedReviewWrites(params: {
   reviewedCount: number;
   writes: readonly ConfirmedReviewWrite[];
   provenance: ReviewProvenanceEntry[];
-  /** Confirm the verifier snapshot again after asynchronous writer negotiation. */
-  checkedHistory?: LateCoreHistory;
   /** Set when the plan ended on an explicit refusal of its first write with no effect left behind. */
   zeroEffectRefusal?: { value?: ZeroEffectWriteRefusal };
 }): Promise<MemoryReviewOutcome | MemoryReviewFailure> {
@@ -2128,9 +2123,6 @@ async function applyConfirmedReviewWrites(params: {
     before = coordinator.confirmedDiskCore();
   } catch (err) {
     return preflightFailed(String(err));
-  }
-  if (params.checkedHistory && !params.checkedHistory.current()) {
-    return { ok: false, withdrawn: true, reason: 'Conversation changed after the late core check', revalidationCode: 'late-core-moved' };
   }
   if (writes.length === 0) return preflightFailed('Memory Review plan has no write');
   const confirmedPaths: NonNullable<MemoryReviewOutcome['confirmedPaths']> = [];
@@ -2225,9 +2217,7 @@ async function applyConfirmedReviewWrites(params: {
       // it passes the same gate as the first (ordinary priority, Host
       // quiescence, stop, state and source). A refusal here keeps what
       // landed; whether a durable partial hold is left is decided below.
-      const gate = write.path.startsWith('core/') && params.checkedHistory && !params.checkedHistory.current()
-        ? { ok: false, withdrawn: true, reason: 'Conversation changed after the late core check', code: 'late-core-moved' }
-        : options.revalidateBeforeWrite?.(maxSafeSequence, sourceDigest, write.path);
+      const gate = options.revalidateBeforeWrite?.(maxSafeSequence, sourceDigest, write.path);
       if (gate && !gate.ok) {
         stop = { kind: 'stopped', index, reason: gate.reason ?? 'Memory Review became stale during its write plan', operationId: op.operationId, gate };
         break;
@@ -2634,32 +2624,20 @@ export const LATE_ID_RULE = DEFAULT_REVIEW_PROMPTS.text('gap.idRule');
  */
 export const LATE_PRIVACY_LINE = DEFAULT_REVIEW_PROMPTS.text('gap.privacy');
 
-export const LATE_REVIEW_LINES: readonly string[] = lateReviewLines(false);
+export const LATE_REVIEW_LINES: readonly string[] = lateReviewLines();
 
-export function lateReviewLines(withCore: boolean, p: ReviewPrompts = DEFAULT_REVIEW_PROMPTS): readonly string[] {
-  if (!withCore) {
-    // In the order of the Gap Review text: what it is, what memory holds, notes, evidence, core, the record, the
-    // shortened source, IDs and privacy.
-    return [
-      p.text('gap.intro'),
-      p.text('gap.history'),
-      p.text('gap.appendOnly'),
-      p.text('gap.evidence', { maxRows: MAX_RBW_EVIDENCE_ROWS }),
-      p.text('gap.planScope', { maxUpdates: MAX_NATIVE_PLAN_UPDATES }),
-      p.text('gap.handoff'),
-      p.text('gap.source', { maxRefs: MAX_RBW_SOURCE_REFS }),
-      p.text('gap.ids', { idRule: p.text('gap.idRule') }),
-      p.text('gap.privacy'),
-    ];
-  }
+export function lateReviewLines(p: ReviewPrompts = DEFAULT_REVIEW_PROMPTS): readonly string[] {
+  // In the order of the Gap Review text: what it is, what memory holds, notes, evidence, core, the record, the
+  // shortened source, IDs and privacy.
   return [
     p.text('gap.intro'),
-    ...p.paragraphs('lateCore.guidance'), ...nativePlanScopeLines(MAX_NATIVE_PLAN_UPDATES, p),
-    p.text('gap.coreDecision'),
+    p.text('gap.history'),
     p.text('gap.appendOnly'),
-    p.text('gap.source', { maxRefs: MAX_RBW_SOURCE_REFS }),
     p.text('gap.evidence', { maxRows: MAX_RBW_EVIDENCE_ROWS }),
-    p.text('gap.handoffCore'),
+    p.text('gap.planScope', { maxUpdates: MAX_NATIVE_PLAN_UPDATES }),
+    p.text('gap.handoff'),
+    p.text('gap.source', { maxRefs: MAX_RBW_SOURCE_REFS }),
+    p.text('gap.ids', { idRule: p.text('gap.idRule') }),
     p.text('gap.privacy'),
   ];
 }
@@ -3010,7 +2988,7 @@ const LATE_ID_SHAPES: ReadonlySet<RefusedIdShape> = new Set<RefusedIdShape>(['dn
  * nativeReview.v1GapReview: the Host's fixed answer to a late reply it refused before reading or writing
  * anything for it. `detail` is the parser's own fixed word for a refused ID (field and kind of fault).
  */
-export function lateCorrectionText(code: string, detail: string | undefined, roundsLeft: number, withCore = false,
+export function lateCorrectionText(code: string, detail: string | undefined, roundsLeft: number,
   p: ReviewPrompts = DEFAULT_REVIEW_PROMPTS): string {
   let why = REVIEW_PROMPT_SPECS[`corrections.lateWhy.${code}`] ? p.text(`corrections.lateWhy.${code}`)
     : correctionWhy(p, code, MAX_NATIVE_PLAN_UPDATES);
@@ -3023,7 +3001,7 @@ export function lateCorrectionText(code: string, detail: string | undefined, rou
       const fault = p.text(`corrections.lateIdFault.${shape}`);
       why = field === 'path' ? p.text('corrections.lateIdPath', { fault }) : p.text('corrections.lateIdShows', { fault });
     }
-    rule = withCore ? ` ${p.text('corrections.lateCoreIdRule')}` : ` ${p.text('gap.idRule')}`;
+    rule = ` ${p.text('gap.idRule')}`;
   }
   if (code === 'invalid-decision-field-invalid' && detail) {
     // The parser's own fixed detail: the field and its numbers, or the word "type". No content.
@@ -3114,7 +3092,6 @@ async function runReadBeforeWriteReview(params: {
   } = params;
   const native = options.native;
   const late = native ? undefined : options.late;
-  const lateCore = coordinator.config.nativeReview.v1GapCoreReview === true && late?.coreHistory !== undefined;
   // The texts the model sees: the recipe's prompts over the Host's defaults.
   const p = coordinator.reviewPrompts;
   const confirmedCore = () => {
@@ -3168,7 +3145,7 @@ async function runReadBeforeWriteReview(params: {
     // gap-review-5: a late pass has the Host's own lines only. The recipe's Review instructions are written
     // for an ordinary Review. Only the late protocol describes its source and later-decision check.
     : readBeforeWriteProtocolLines(currentGen.tag, rbw, late ? undefined : coordinator.config.reviewInstructions,
-        native || late ? planLimit : 1, native !== undefined || lateCore, native?.idleReview?.instructions, p);
+        native || late ? planLimit : 1, native !== undefined, native?.idleReview?.instructions, p);
 
   const initialPrompt = native
     ? buildNativeReviewSuffix({
@@ -3201,7 +3178,7 @@ async function runReadBeforeWriteReview(params: {
     : late
       ? [
           ...protocolLines,
-          ...lateReviewLines(lateCore, p),
+          ...lateReviewLines(p),
           nativeContentFormatLine(declaredTypes, p),
           '',
           // Only a pending core that differs from the active one: the active core is in the pack already.
@@ -3276,14 +3253,14 @@ async function runReadBeforeWriteReview(params: {
         // Native: the pack the resident sees renders core without its exact
         // bytes, so a full replacement must rest on this pass's own complete
         // read of the confirmed file (the same rule as a native note update).
-        if ((native || lateCore) && (!shown || !shown.exists || !shown.sha256)) {
+        if (native && (!shown || !shown.exists || !shown.sha256)) {
           return {
             ok: false,
             nativeFailureCode: 'plan-target-unread',
             reason: `Read-before-write required: target core concept ${selectedUpdate.path} must be read via okfy_show before updating`,
           };
         }
-        if ((native || lateCore) && shown!.truncated) {
+        if (native && shown!.truncated) {
           return {
             ok: false,
             nativeFailureCode: 'plan-target-truncated',
@@ -3305,7 +3282,7 @@ async function runReadBeforeWriteReview(params: {
           };
         }
         base = diskBase;
-      } else if (native || lateCore) {
+      } else if (native) {
         if (selectedUpdate.mode === 'update') {
           return {
             ok: false,
@@ -3867,7 +3844,6 @@ async function runReadBeforeWriteReview(params: {
     }
 
     const applied = await applyConfirmedReviewWrites({
-      ...(checking && writes.some(w => w.path.startsWith('core/')) ? { checkedHistory: checking.history } : {}),
       zeroEffectRefusal,
       coordinator,
       options,
@@ -3886,9 +3862,6 @@ async function runReadBeforeWriteReview(params: {
     return applied.ok && entry !== undefined ? { ...applied, timelineEntry: entry } : applied;
   };
 
-  // Reserve one of the pass's own rounds. A verifier has no lookup/write action and
-  // cannot edit the proposal. It sees a fresh request, not the proposing model's claims.
-  let checking: { plan: Extract<ReadBeforeWriteStep, { action: 'plan' }>; history: LateCoreHistory; prompt: string } | undefined;
   rounds:
   for (let round = 1; round <= (native?.pilotItinerary ? 1 : rbw.maxRounds); round++) {
     progress.round = round;
@@ -3942,9 +3915,7 @@ async function runReadBeforeWriteReview(params: {
     const assemble = (): NormalizedRequest => native
       ? { ...native.prefix, messages: [...native.prefix.messages, ...sentTail()] }
       : {
-          messages: checking
-            ? [{ participant: hostParticipant, content: [{ type: 'text', text: checking.prompt }] }]
-            : conversation,
+          messages: conversation,
           system: coordinator.pack(),
           assistantParticipant,
           config: {
@@ -4159,7 +4130,7 @@ async function runReadBeforeWriteReview(params: {
 
     let step: ReadBeforeWriteStep;
     try {
-      step = checking?.plan ?? parseReadBeforeWriteStep(responseText, (native && !native.pilotItinerary) || late ? planLimit : 1,
+      step = parseReadBeforeWriteStep(responseText, (native && !native.pilotItinerary) || late ? planLimit : 1,
         { tolerant: native !== undefined, late: late !== undefined, ...(native?.handoff && native.needWake ? { needWake: true } : {}),
           ...(deleteAvailable ? { deletes: true } : {}), ...(moveAvailable ? { moves: true } : {}),
           ...(foldAvailable ? { folds: true } : {}),
@@ -4176,7 +4147,7 @@ async function runReadBeforeWriteReview(params: {
       const refusedDetail = err instanceof ReviewDecisionError ? err.detail : undefined;
       const lateLabel = `invalid-decision-${refusal}${refusedDetail ? `/${refusedDetail}` : ''}`;
       if (responseText !== '' && lateCorrectable(round)) {
-        correct(round, lateLabel, responseText, lateCorrectionText(`invalid-decision-${refusal}`, refusedDetail, rbw.maxRounds - round, lateCore, p));
+        correct(round, lateLabel, responseText, lateCorrectionText(`invalid-decision-${refusal}`, refusedDetail, rbw.maxRounds - round, p));
         continue rounds;
       }
       return {
@@ -4427,9 +4398,7 @@ async function runReadBeforeWriteReview(params: {
                   remainingSourceChars: options.lateSource?.remainingChars ?? 0,
                   sourceNotice: p.text('results.sourceNotice'),
                 } : {}),
-                notice: lateCore
-                  ? p.text('results.noticeCore')
-                  : p.text('results.notice') +
+                notice: p.text('results.notice') +
                   (native ? nativeAllowanceNotice(rbw.maxRounds - round, rbw.maxReadCalls - readCallsUsed, p) : ''),
               }),
           },
@@ -4670,14 +4639,11 @@ async function runReadBeforeWriteReview(params: {
       }
     }
 
-    if (lateCore && step.incomplete && !step.handoff?.trim()) {
-      step = { ...step, handoff: p.text('gap.deferQuestion', { fromSequence: options.messages[0]!.sequence, throughSequence: options.messages.at(-1)!.sequence }) };
-    }
     if (step.action === 'no_change' || (step.action === 'plan' && step.updates.length === 0 && !step.deletes?.length && !step.moves?.length)) {
       if (hadCandidates && queries.length === 0) {
         if (lateCorrectable(round)) {
           correct(round, 'candidate-search-required', responseText,
-            lateCorrectionText('candidate-search-required', undefined, rbw.maxRounds - round, false, p));
+            lateCorrectionText('candidate-search-required', undefined, rbw.maxRounds - round, p));
           continue rounds;
         }
         return {
@@ -4728,14 +4694,14 @@ async function runReadBeforeWriteReview(params: {
     // would be refused below, as it always was).
     if (late && queries.length === 0 && lateCorrectable(round)) {
       correct(round, 'plan-search-required', responseText,
-        lateCorrectionText('plan-search-required', undefined, rbw.maxRounds - round, false, p));
+        lateCorrectionText('plan-search-required', undefined, rbw.maxRounds - round, p));
       continue rounds;
     }
-    // By default a late plan can still only add to notes.
+    // A late plan can only add to notes.
     if (late) {
-      const scope = !lateCore && step.updates.some((update) => !update.path.startsWith('notes/'))
+      const scope = step.updates.some((update) => !update.path.startsWith('notes/'))
         ? { reason: 'A late Memory Review writes notes/ only' }
-        : nativePlanScopeRefusal(step.updates, dnaText, lateCore ? confirmedCore : undefined);
+        : nativePlanScopeRefusal(step.updates, dnaText);
       if (scope) return { ok: false, reason: scope.reason, revalidationCode: 'late-plan-scope-refused' };
       if (pageDateUpdate(step.updates) >= 0) {
         if (lateCorrectable(round)) {
@@ -4776,8 +4742,6 @@ async function runReadBeforeWriteReview(params: {
         const anyUnread = open.texts + open.inputs + open.results > 0;
         let fault: { code: LateEvidenceFault; field: string; refs: string[] } | null = null;
         for (const [index, update] of step.updates.entries()) {
-          // A core proposal with incomplete support becomes a timeline question below.
-          if (lateCore && update.path.startsWith('core/')) continue;
           const field = `updates[${index}].evidence`;
           if (!update.evidence) {
             if (anyUnread) fault = { code: 'evidence-required', field, refs: [] };
@@ -4803,45 +4767,6 @@ async function runReadBeforeWriteReview(params: {
       }
     }
 
-    if (lateCore && late && step.updates.some(u => u.path.startsWith('core/'))) {
-      const targets = step.updates.filter(u => u.path.startsWith('core/'));
-      const reader = options.lateSource;
-      const history = checking?.history ?? late.coreHistory!(targets, shownById);
-      const open = reader?.unread();
-      const ready = !step.incomplete && options.writeJournal && options.revalidateBeforeWrite && queries.length &&
-        !incompleteQueryReason && reader && open && !open.texts && !open.inputs &&
-        targets.every(u => u.evidence?.length && u.evidence.every(sequence => history.canCite(sequence)) &&
-          reader.unreadIn(u.evidence).length === 0 && u.baseSha256 && !('ok' in resolveBase(u))) &&
-        [...shownById.values()].every(r => !r.truncated);
-      if (!checking && ready && round < rbw.maxRounds && history.current()) {
-        const prompt = lateCoreCheckPrompt(history, options.messages.at(-1)!.sequence, targets, currentCore.text, p);
-        if (prompt) {
-          checking = { plan: step, history, prompt };
-          continue rounds;
-        }
-      }
-      const verdict = checking && ready && history.current() &&
-        content.every(b => b.type === 'text' || b.type === 'thinking' || b.type === 'redacted_thinking')
-        ? lateCoreVerdicts(responseText, history, targets, p) : null;
-      const questions = verdict?.questions ?? targets.map(u => p.text('lateCore.currentQuestion', { path: u.path.slice(0, 180) }));
-      const kept = step.updates.filter(u => u.path.startsWith('notes/') || verdict?.accepted.has(u.path));
-      if (kept.length !== step.updates.length) {
-        const summary = questions.length ? 'Core changes awaiting clarification.' : 'Superseded core changes skipped.';
-        const handoff = (step.incomplete && step.handoff ? step.handoff : questions.join(' ') || summary).slice(0, MAX_RBW_HANDOFF_CHARS);
-        const decision = { summary, handoff, ...(questions.length ? { incomplete: true as const } : {}) };
-        const page = kept.length ? null : timelinePage(decision, false);
-        if (page) {
-          const written = await executePlan([], {}, page);
-          return written.ok ? { ...written, ...decision } : written;
-        }
-        if (!kept.length) return {
-          ok: true, reviewedThroughSequence: maxSafeSequence, pendingGeneration: coordinator.getPendingGeneration(),
-          reviewedCount: reviewableMessages.length, gitCommit: null,
-          confirmedWrites: { notesCreated: 0, notesUpdated: 0, coreCreated: 0, coreUpdated: 0 }, ...decision,
-        };
-        step = { ...step, ...decision, updates: kept };
-      }
-    }
     // The scope check above bounded the plan and refused same-plan duplicates.
     const refusal: { value?: ZeroEffectWriteRefusal } = {};
     const applied = await executePlan(step.updates, refusal, timelinePage(step), step.deletes ?? [], step.moves ?? [], step.folded ?? []);

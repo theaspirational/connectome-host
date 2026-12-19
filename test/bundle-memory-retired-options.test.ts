@@ -18,6 +18,13 @@ describe('retired nativeReview options', () => {
     expect(() => native({ signedThinkingWitness: 'yes' })).toThrow(/nativeReview\.signedThinkingWitness was removed/);
   });
 
+  test('v1GapCoreReview: false and null are accepted and ignored; true is refused', () => {
+    const late = { v1Timeline: true, v1GapReview: true };
+    expect(native({ ...late, v1GapCoreReview: false }).nativeReview).toEqual(native(late).nativeReview);
+    expect(native({ ...late, v1GapCoreReview: null }).nativeReview).toEqual(native(late).nativeReview);
+    expect(() => native({ ...late, v1GapCoreReview: true })).toThrow(/nativeReview\.v1GapCoreReview was removed/);
+  });
+
   test('v1EarlyStartFraction and v1CarryTurnsFraction: null is accepted and ignored; a value is refused, naming the percent', () => {
     expect(native({ v1EarlyStartFraction: null, v1CarryTurnsFraction: null }).nativeReview).toEqual(native({}).nativeReview);
     expect(() => native({ v1CarryTurnsFraction: 0.1 })).toThrow('nativeReview.v1CarryTurnsFraction was removed: write v1CarryTurnsPercent: 10');
@@ -33,5 +40,12 @@ describe('retired top-level options', () => {
     expect(() => resolveBundleMemoryConfig({ ...base, coreDir: 'memory' })).toThrow('bundle-memory coreDir was removed: the bundle\'s directory is always "core"');
     expect(() => resolveBundleMemoryConfig({ ...base, dnaPath: 'genes' })).toThrow('bundle-memory dnaPath was removed');
     expect(() => resolveBundleMemoryConfig({ ...base, notesDir: 'notes/' })).toThrow('bundle-memory notesDir was removed');
+  });
+});
+
+describe('retired Review texts', () => {
+  test('the Gap Review with core: a recipe text for one of its keys is accepted and ignored', () => {
+    const resolved = resolveBundleMemoryConfig({ ...base, prompts: { lateCore: { check: 'old text' }, gap: { deferQuestion: 'old?' } } });
+    expect(resolved.prompts).toBeUndefined();
   });
 });
