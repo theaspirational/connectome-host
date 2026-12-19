@@ -7,6 +7,8 @@ import { createHash, randomUUID } from 'node:crypto';
 import { homeBindingKey, validateNoticeHome, type NoticeHomeConfig } from '../notice-home-config.js';
 import { SHUTDOWN_BUDGET_EXHAUSTED, ZulipHomeDelivery,
   type HomeBackend, type HomeOutcome } from './notice-home-zulip.js';
+import { MODEL_NAME, longWait, readWaits, safeStatedReason, statedReason, waitId,
+  type StatedReason, type WaitListing } from './notice-home-waits.js';
 
 export const DEFAULT_HOME_SEND_TIMEOUT_MS = 5000;
 
@@ -20,8 +22,10 @@ const ATTESTATION = {
 } as const;
 
 // No producer-defined labels enter the journal or attachment; a refusal
-// category enters only the message text, and only when bounded. Unknown kinds
-// still get distinct incident keys and can be cleared by the original kind.
+// category enters only the message text, and only when bounded. Provider-wait
+// records carry only typed values (a model name, instants and a reason class);
+// their fixed text enters only the message. Unknown kinds still get distinct
+// incident keys and can be cleared by the original kind.
 const ALERT_KINDS = [
   'hard-down', 'quota-spent', 'auth-expired', 'auth-rejected', 'auth-login-required',
   'provider-hold', 'context-refusal', 'mcpl-down', 'quota-unreadable', 'auth-expiring',
@@ -54,6 +58,8 @@ const oneOf = <T extends string>(values: readonly T[], value: unknown): value is
 const digest = (s: string) => createHash('sha256').update(s).digest('hex');
 const incidentKey = (kind: string | null, subject: Subject) => digest(JSON.stringify([kind, subject]));
 const subjectKey = (subject: Subject) => digest(JSON.stringify(subject));
+/** A provider wait's identity: one per agent and model. */
+const waitKey = (agent: string, model: string) => incidentKey('provider-wait', JSON.stringify([agent, model]));
 /** The producer's fixed supersession message (credential monitor). A
  * superseding clear marks the incident; the successor's alert ends it, not a recovery. */
 export const supersedingClear = (message: unknown): boolean => typeof message === 'string' && /^superseded by /.test(message);
@@ -70,6 +76,9 @@ export interface HomeRuntime {
   /** Internal test seam, not recipe/operator policy. */
   sendTimeoutMs?: number;
 }
+/** The framework's provider-wait listing (`providerWaitSnapshot`), for the bound agent or, with `all`, every agent.
+ * Read defensively: anything but a well-formed list is "unknown". */
+export interface WaitSource { agentName: string; list(all?: boolean): unknown }
 
 interface SourceRef { type: 'startup' | typeof HOME_TRACES[number]; timestamp: number | null }
 /** Delivery-only lines for a refusal alert. Neither enters the journal record or the attachment. */
@@ -105,17 +114,31 @@ interface ActiveIncident {
   /** Successor's incident key from a superseding clear; that successor's alert closes this incident. */
   supersededBy?: string;
 }
+/** One provider wait this home has announced, as last shown. A model name, instants and a reason class: no provider text. */
+interface TrackedWait {
+  incidentId: string; key: string; model: string; until: number | null; setAt: number; waitId: string; reason: StatedReason | null;
+  /** Its last notice was not dispatched; the next look at the listing posts it again. */
+  unsent?: true;
+}
+/** Typed details kept on a provider-wait record. */
+interface WaitDetail {
+  model: string; until: number | null; setAt: number; waitId: string; reason: StatedReason | null;
+  previous?: { until: number | null; waitId: string };
+  ended?: 'deadline-passed' | 'released-before-deadline';
+}
 interface HomeRecord {
   id: string;
   eventKey: string;
   lastEventKey: string;
-  phase: 'incident' | 'recovery-observed' | 'superseded' | 'subject-ended' | 'status';
+  /** `incident-update` only for a provider wait whose deadline changed under the same incident. */
+  phase: 'incident' | 'incident-update' | 'recovery-observed' | 'superseded' | 'subject-ended' | 'status';
   incidentId: string | null;
   incidentKey: string | null;
   subject: string | null; // Null only for status records.
   instanceId: string;
   kind: AlertKind | 'startup-observation' | 'status-change';
   tracking?: Tracking; // Only status records.
+  wait?: WaitDetail; // Only provider-wait records read from the framework's listing.
   forgotten?: true; // Only the last incident record of a capacity-forgotten identity.
   source: SourceRef;
   lastSource: SourceRef;
@@ -132,6 +155,8 @@ interface HomeJournal {
   records: HomeRecord[];
   active: ActiveIncident[];
   lastStatus: string | null;
+  /** Provider waits announced and still listed; absent until one is. */
+  waits?: TrackedWait[];
 }
 
 const statusKey = (tracking: Tracking) => digest(JSON.stringify([tracking.activeIncidents.map(a => a.id), tracking.forgottenActive]));
@@ -171,6 +196,9 @@ export class NoticeHome {
   private observationDeliveryFailed = false;
   /** Verbatim labels: framework, the host agent name, and known MCP server IDs. */
   private operatorSubjects = new Set<string>(['framework']);
+  private waitSource: WaitSource | null = null;
+  /** Hints from the last journal; never proof of a live wait and never replayed on their own. */
+  private restartWaits = new Map<string, StatedReason | null>();
 
   constructor(private readonly binding: NoticeHomeConfig, private readonly runtime: HomeRuntime,
     private readonly now: () => number) {
@@ -187,10 +215,12 @@ export class NoticeHome {
   }
 
   /** `operatorSubjects` includes MCP server IDs loaded from the runtime overlay,
-   * which can come from an agent deployment, not just operator configuration. */
-  bind(backend: HomeBackend, operatorSubjects: Iterable<string> = []): void {
+   * which can come from an agent deployment, not just operator configuration.
+   * `waits` only when the framework lists provider waits. */
+  bind(backend: HomeBackend, operatorSubjects: Iterable<string> = [], waits?: WaitSource): void {
     if (this.bound) return;
     this.bound = true;
+    this.waitSource = waits ?? null;
     for (const s of operatorSubjects) {
       if (typeof s === 'string' && s && s.length <= 256 && !/[\x00-\x1f\x7f]/.test(s)) this.operatorSubjects.add(s);
     }
@@ -199,6 +229,8 @@ export class NoticeHome {
     this.enqueue(async () => {
       if (!time(at)) throw new Error('invalid host clock');
       await this.startJournal();
+      // A wait recorded before this start still binds, and the framework raises no alert for it again.
+      await this.reconcileWaits({ type: 'startup', timestamp: at }, at);
       await this.status({ type: 'startup', timestamp: at }, at);
     });
   }
@@ -208,6 +240,7 @@ export class NoticeHome {
     const type = event.type;
     if (!oneOf(HOME_TRACES, type)) return;
     const rawSubject = typeof event.agentName === 'string' && event.agentName ? event.agentName : null;
+    const mine = rawSubject !== null && rawSubject === this.waitSource?.agentName;
     const ended = type === 'dendrite:agent-ended';
     if (ended && rawSubject === null) return;
     const turnCloses = type === 'inference:completed' ? COMPLETED_CLOSES
@@ -239,6 +272,15 @@ export class NoticeHome {
       : type === 'module:added' && typeof event.moduleName === 'string' && event.moduleName.startsWith('mcpl:') ? event.moduleName.slice(5) : null;
     if (type !== 'ops:alert' && !turnCloses && !component && !ended) return;
     const boundServerObserved = component === this.binding.serverId;
+    // This agent's provider waits are told from the framework's listing, which is looked at when an alert names
+    // one, when a turn of the agent ends, and when the destination comes back. Of the alert only typed values are
+    // kept: the model, its deadline and the reason class. The framework-wide unreadable-store hold is not one.
+    const ownWaitAlert = mine && !frameworkWide && type === 'ops:alert' && base === 'provider-wait' && !clear;
+    const waitData = (ownWaitAlert && data ? data : {}) as Record<string, unknown>;
+    const alerted = typeof waitData.model === 'string' && MODEL_NAME.test(waitData.model) ? { model: waitData.model,
+      until: waitData.until === null ? null : typeof waitData.until === 'string' && Number.isFinite(Date.parse(waitData.until)) ? Date.parse(waitData.until) : undefined,
+      reason: statedReason(event.message, waitData.model) } : undefined;
+    const readWaitsNow = ownWaitAlert || (mine && turnCloses !== null) || boundServerObserved;
     const alertKey = type === 'ops:alert' ? incidentKey(base, subject) : null;
     const refusal = alertKey !== null && !clear ? refusalNotice(kind, data) : undefined;
     const successorKey = type === 'ops:alert' && successor !== null ? incidentKey(successor, subject) : null;
@@ -250,9 +292,18 @@ export class NoticeHome {
       if (!time(at)) throw new Error('invalid host clock');
       this.observationDeliveryFailed = false;
       let reportStatus = false;
-      if (alertKey !== null) reportStatus = await this.alert(kind, alertKey, clear, source, sourceId, at, successorKey, who, refusal);
-      else if (endedKey !== null) reportStatus = await this.endSubject(endedKey, source, sourceId, at);
+      // A turn that ends is no reason to try an undelivered warning again; an alert or the destination's return is.
+      const waits = readWaitsNow ? await this.reconcileWaits(source, at, alerted, ownWaitAlert || boundServerObserved) : undefined;
+      if (waits?.changed) reportStatus = true;
+      if (alertKey !== null) {
+        // An alert whose wait the listing shows is told by that wait's own notice, not by a second, bare one.
+        reportStatus = !(ownWaitAlert && waits?.matched) &&
+          await this.alert(kind, alertKey, clear, source, sourceId, at, successorKey, who, refusal) || reportStatus;
+      } else if (endedKey !== null) reportStatus = await this.endSubject(endedKey, source, sourceId, at) || reportStatus;
       else {
+        // A bare provider-wait incident (an alert the listing did not match) has no source clear: a turn of
+        // the agent that ends while the listing shows nothing for it closes it.
+        if (mine && turnCloses && waits?.nothingListed) recoveries.push(incidentKey('provider-wait', subject));
         for (const incident of [...this.journal.active]) {
           if (recoveries.includes(incident.key) &&
               await this.alert(incident.kind, incident.key, true, source, sourceId, at)) reportStatus = true;
@@ -290,6 +341,8 @@ export class NoticeHome {
     const ending = this.journal.active.filter(a => a.subjectKey === key && a.kind !== 'mcpl-down');
     if (!ending.length) return false;
     this.journal.active = this.journal.active.filter(a => !ending.includes(a));
+    // A wait of an ended agent is no longer followed; if the listing still shows it, the next look announces it afresh.
+    if (this.journal.waits) this.journal.waits = this.journal.waits.filter(w => !ending.some(a => a.id === w.incidentId));
     for (const a of ending) {
       await this.publish({ phase: 'subject-ended', incidentId: a.id, incidentKey: a.key, kind: a.kind, subject: a.subject, source,
         eventKey: digest(JSON.stringify([sourceId, a.key, 'subject-ended'])), at });
@@ -338,14 +391,17 @@ export class NoticeHome {
     await mkdir(dir, { recursive: true, mode: 0o700 });
     const d = await lstat(dir);
     if (!d.isDirectory() || d.isSymbolicLink() || (d.mode & 0o077)) throw new Error('private directory required');
-    await this.moveAside(dir);
+    const previous = await this.moveAside(dir);
+    if (previous && this.waitSource) await this.readRestartWaits(previous, this.waitSource.agentName);
     await this.save();
   }
 
   /** Only move the two fixed entries. Neither lstat nor rename follows the
-   * final component, so link text and target names never enter a path lookup. */
-  private async moveAside(dir: string): Promise<void> {
+   * final component, so link text and target names never enter a path lookup.
+   * Returns the archived journal.json, if any. */
+  private async moveAside(dir: string): Promise<Buffer | null> {
     let moved = false;
+    let previous: Buffer | null = null;
     try {
       for (const name of ['journal.json', 'journal.next']) {
         const path = Buffer.from(join(dir, name));
@@ -357,6 +413,7 @@ export class NoticeHome {
           aside = Buffer.from(join(dir, `journal.archived-${new Date().toISOString().replace(/[:.]/g, '-')}-${randomUUID()}.json`));
         } while (await statEntry(aside));
         await rename(path, aside);
+        if (name === 'journal.json') previous = aside;
         console.error(`[notices:home] journal moved aside: ${path} -> ${aside}`);
         await syncDirectory(dir);
         moved = true;
@@ -365,6 +422,37 @@ export class NoticeHome {
       throw new JournalStuck('journal entries could not be moved aside durably', { cause: error });
     }
     if (moved) console.error('[notices:home] starting a fresh journal. Host restart or session switch loses correlation with earlier incidents. No replay.');
+    return previous;
+  }
+
+  /** Read only the bounded, committed private journal just archived (not staging,
+   * links, or older archives), and from it only provider-wait hints. Recompute
+   * identities. No old incident IDs, records or free text are carried over. */
+  private async readRestartWaits(path: Buffer, agent: string): Promise<void> {
+    try {
+      const file = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+      try {
+        const stat = await file.stat();
+        if (!stat.isFile() || (stat.mode & 0o077) || stat.size > MAX_FILE_BYTES) return;
+        const buf = Buffer.alloc(stat.size);
+        let offset = 0;
+        while (offset < buf.length) {
+          const { bytesRead } = await file.read(buf, offset, buf.length - offset, offset);
+          if (!bytesRead) return;
+          offset += bytesRead;
+        }
+        const old = JSON.parse(buf.toString('utf8'));
+        if (old?.version !== this.journal.version || old.bindingId !== this.bindingId ||
+            !Array.isArray(old.waits) || old.waits.length > MAX_ACTIVE) return;
+        const instant = (n: unknown): n is number => typeof n === 'number' && Number.isSafeInteger(n) && time(n);
+        for (const w of old.waits) {
+          if (!w || typeof w.model !== 'string' || !MODEL_NAME.test(w.model) ||
+              !instant(w.setAt) || (w.until !== null && !instant(w.until)) ||
+              w.key !== waitKey(agent, w.model)) continue;
+          this.restartWaits.set(waitId(agent, w.model, w.until, w.setAt), safeStatedReason(w.reason));
+        }
+      } finally { await file.close(); }
+    } catch { /* Unusable old data is not an authority; still read and announce the live listing. */ }
   }
 
   /** Fixed two-file atomic replacement: <= 2 MiB each. No append-only growth,
@@ -425,20 +513,7 @@ export class NoticeHome {
         if (!active) return true;
       }
     }
-    if (!clear && !active) {
-      if (this.journal.active.length >= MAX_ACTIVE) {
-        const forgotten = this.journal.active.shift()!;
-        // Compaction evicts older rows first once the identity is untracked,
-        // so the marker lives at least as long as its earlier incident rows.
-        const anchor = [...this.journal.records].reverse().find(r => anchorsIncident(r, forgotten));
-        if (!anchor) throw new Error('forgotten incident has no anchor');
-        anchor.forgotten = true; // Forget tracking, never claim a recovery.
-        const retention = this.journal.retention;
-        retention.forgottenActive = Math.min(Number.MAX_SAFE_INTEGER, retention.forgottenActive + 1);
-      }
-      active = { key, id: randomUUID(), kind, subject, subjectKey: who?.subjectKey ?? '' };
-      this.journal.active.push(active);
-    }
+    if (!clear && !active) active = this.track(key, kind, subject, who?.subjectKey ?? '');
     if (!clear) {
       const prior = [...this.journal.records].reverse().find((r) => r.incidentId === active!.id && r.phase === 'incident' &&
         r.outcome.state !== 'not-dispatched');
@@ -454,8 +529,94 @@ export class NoticeHome {
       }
     } else if (active) this.journal.active = this.journal.active.filter((a) => a !== active);
     const sent = await this.publish({ phase: clear ? 'recovery-observed' : 'incident', incidentId: active?.id ?? null,
-      incidentKey: key, kind, subject, source, eventKey, at, refusal });
+      incidentKey: key, kind, subject, source, eventKey, at, refusal }) === 'sent';
     return changed || (!clear && sent);
+  }
+
+  /** Starts tracking an identity, forgetting the oldest when the list is full. */
+  private track(key: string, kind: AlertKind, subject: string, subjectDigest: string): ActiveIncident {
+    if (this.journal.active.length >= MAX_ACTIVE) {
+      const forgotten = this.journal.active.shift()!;
+      // Compaction evicts older rows first once the identity is untracked,
+      // so the marker lives at least as long as its earlier incident rows.
+      const anchor = [...this.journal.records].reverse().find(r => anchorsIncident(r, forgotten));
+      if (!anchor) throw new Error('forgotten incident has no anchor');
+      anchor.forgotten = true; // Forget tracking, never claim a recovery.
+      const retention = this.journal.retention;
+      retention.forgottenActive = Math.min(Number.MAX_SAFE_INTEGER, retention.forgottenActive + 1);
+      // A forgotten wait is no longer followed; if it still binds, the next look announces it afresh.
+      if (this.journal.waits) this.journal.waits = this.journal.waits.filter(w => w.incidentId !== forgotten.id);
+    }
+    const active: ActiveIncident = { key, id: randomUUID(), kind, subject, subjectKey: subjectDigest };
+    this.journal.active.push(active);
+    return active;
+  }
+
+  // The framework's listing, read defensively: unknown is null, never "no waits".
+  private listWaits(): WaitListing | null {
+    if (!this.waitSource) return null;
+    try { return readWaits(this.waitSource.list(), this.waitSource.agentName); } catch { return null; }
+  }
+
+  /** Brings the wait notices in line with the framework's listing for the
+   * bound agent. A wait that newly binds gets one incident; a changed deadline
+   * one update under the same incident; a wait no longer listed one recovery.
+   * A blocked request changes nothing in the listing, so it posts nothing.
+   * Announced are the waits the framework alerts on (stated for more than an
+   * hour, or with no usable end) and the model an alert just named
+   * (`alerted`), however short. A warning that was not dispatched is posted
+   * again when `retryUnsent`. Returns undefined when the listing is unknown:
+   * nothing is then concluded and nothing cleared. */
+  private async reconcileWaits(source: SourceRef, at: number, alerted?: { model: string; until: number | null | undefined; reason: StatedReason | null },
+    retryUnsent = true): Promise<{ changed: boolean; matched: boolean; nothingListed: boolean } | undefined> {
+    const listing = this.listWaits();
+    if (!listing) return undefined;
+    const agent = this.waitSource!.agentName;
+    let changed = false;
+    let matched = false;
+    const post = async (phase: 'incident' | 'incident-update' | 'recovery-observed', t: TrackedWait, extra: Pick<WaitDetail, 'previous' | 'ended'>) => {
+      const { incidentId, key, unsent: _unsent, ...shown } = t;
+      return await this.publish({ phase, incidentId, incidentKey: key, kind: 'provider-wait', subject: this.subjectLabel(agent, key),
+        source, eventKey: digest(randomUUID()), at, wait: { ...shown, ...extra } });
+    };
+    for (const w of listing.waits) {
+      const named = alerted?.model === w.model;
+      if (named) matched = true;
+      const reason = (named && alerted!.until === w.until ? alerted!.reason : null) ?? this.restartWaits.get(w.id) ?? null;
+      let known = (this.journal.waits ??= []).find((t) => t.model === w.model);
+      if (known?.waitId === w.id) {
+        if (reason && JSON.stringify(reason) !== JSON.stringify(known.reason)) {
+          known.reason = reason;
+          await this.save(); // A late alert can classify a wait that was already announced.
+        }
+        if (!known.unsent || !retryUnsent) continue;
+      } else if (!known && !named && !longWait(w) && !this.restartWaits.has(w.id)) continue;
+      const previous = known && known.waitId !== w.id ? { until: known.until, waitId: known.waitId } : undefined;
+      if (!known) {
+        const key = waitKey(agent, w.model);
+        known = { incidentId: this.track(key, 'provider-wait', this.subjectLabel(agent, key), subjectKey(agent)).id, key,
+          model: w.model, until: w.until, setAt: w.setAt, waitId: w.id, reason };
+        this.journal.waits!.push(known);
+        changed = true;
+      } else if (previous) Object.assign(known, { until: w.until, setAt: w.setAt, waitId: w.id, reason });
+      const state = await post(previous ? 'incident-update' : 'incident', known, previous ? { previous } : {});
+      if (state === 'not-dispatched') known.unsent = true;
+      else if (known.unsent) { delete known.unsent; changed = true; } // Its status was held back with it.
+    }
+    // An unreadable history may hide a previously shown wait. Don't discard its hint in this case.
+    if (!listing.everyModel) this.restartWaits.clear();
+    // While every model is held (the recorded waits are unreadable), a wait missing from the listing is not known
+    // to have ended. The deadline is compared with the clock now, not with when the observation was queued.
+    const now = this.now();
+    for (const t of listing.everyModel ? [] : [...this.journal.waits ?? []]) {
+      if (listing.waits.some((w) => w.model === t.model)) continue;
+      this.journal.waits = this.journal.waits!.filter((w) => w !== t);
+      this.journal.active = this.journal.active.filter((a) => a.id !== t.incidentId);
+      changed = true;
+      const ended = t.until !== null && t.until <= Math.max(at, now) ? 'deadline-passed' : 'released-before-deadline';
+      await post('recovery-observed', t, { ended });
+    }
+    return { changed, matched, nothingListed: listing.waits.length === 0 && listing.unnamed === 0 && !listing.everyModel };
   }
 
   private async status(source: SourceRef, at: number): Promise<void> {
@@ -468,8 +629,8 @@ export class NoticeHome {
       tracking, source, eventKey: digest(randomUUID()), at, statusKey: key });
   }
 
-  private async publish(input: Pick<HomeRecord, 'phase' | 'incidentId' | 'incidentKey' | 'subject' | 'kind' | 'source' | 'eventKey' | 'tracking'> &
-    { at: number; statusKey?: string; refusal?: RefusalNotice }): Promise<boolean> {
+  private async publish(input: Pick<HomeRecord, 'phase' | 'incidentId' | 'incidentKey' | 'subject' | 'kind' | 'source' | 'eventKey' |
+    'tracking' | 'wait'> & { at: number; statusKey?: string; refusal?: RefusalNotice }): Promise<HomeOutcome['state']> {
     const { at, statusKey, refusal, ...observation } = input;
     const r: HomeRecord = { ...observation, id: randomUUID(), lastEventKey: input.eventKey, instanceId: this.instanceId,
       lastSource: input.source, observedAt: at, lastSeen: at, count: 1, outcome: { state: 'intent' } };
@@ -481,12 +642,16 @@ export class NoticeHome {
     } else {
       await this.save();
       const attachment = JSON.stringify({ ...ATTESTATION, record: r });
+      const notice = waitText(r);
       const text = `[host service-home observation; ${ATTESTATION.verification}; self-echo ${ATTESTATION.selfEchoReadiness}]\n` +
         `${new Date(r.observedAt).toISOString()} ${r.phase}: ${r.kind}${r.subject === null ? '' : `; subject=${r.subject}`}\n` +
         // The blank line puts the category in its own Markdown paragraph, so a
         // backtick earlier in the message (e.g. an agent name ending in one)
         // cannot pair with the category's code span.
         (refusal ? `${refusal.heading ? `${refusal.heading}\n` : ''}\n${refusal.categoryLine}\n` : '') +
+        // A provider wait's fixed text, in paragraphs of its own for the same
+        // reason (its model is shown in a code span).
+        (notice ? `\n${notice}\n\n` : '') +
         `event=${r.id}; incident=${r.incidentId ?? 'not applicable'}; count=${r.count}\n` +
         (r.tracking ? `Tracked incidents: ${r.tracking.activeIncidents.map(a => `${a.id} ${a.kind} subject=${a.subject}`).join('; ') || 'none'}\n` +
           `Forgotten: ${r.tracking.forgottenActive}\n` : '') +
@@ -506,7 +671,7 @@ export class NoticeHome {
     // An uncertain status may be what Zulip shows, so no baseline is known.
     if (statusKey && r.outcome.state !== 'not-dispatched') this.journal.lastStatus = r.outcome.state === 'sent' ? statusKey : null;
     await this.save();
-    return r.outcome.state === 'sent';
+    return r.outcome.state;
   }
 
   /** Oldest records leave the explicit <=128-record dedupe window.
@@ -523,4 +688,38 @@ export class NoticeHome {
       this.journal.retention.evicted = Math.min(Number.MAX_SAFE_INTEGER, this.journal.retention.evicted + 1);
     }
   }
+}
+
+const reasonLabel: Record<StatedReason['type'], string> = {
+  rate_limit: 'rate limit', context_length: 'context too long', invalid_request: 'invalid request',
+  auth: 'authentication error', server: 'server error', network: 'network error', timeout: 'timeout',
+  abort: 'request aborted', safety: 'safety restriction', unsupported: 'unsupported request', unknown: 'unknown reason',
+};
+const shortUtc = (ms: number) => `${new Date(ms).toISOString().slice(0, -8).replace('T', ' ')} UTC`;
+const deadline = (until: number | null) => until === null ? 'no usable deadline' : shortUtc(until);
+
+/** The fixed text a provider-wait record adds to its post, built only from
+ * the record's typed fields; null for every other record (and for a
+ * superseded or subject-ended one, whose line says enough). */
+function waitText(r: HomeRecord): string | null {
+  if (r.phase !== 'incident' && r.phase !== 'incident-update' && r.phase !== 'recovery-observed') return null;
+  const wait = r.wait;
+  if (!wait) return null;
+
+  const model = `\`${wait.model}\``;
+  if (r.phase === 'recovery-observed') {
+    const ended = wait.ended === 'deadline-passed' ? `The deadline passed (${deadline(wait.until)})`
+      : wait.until === null ? 'The wait was released' : `The wait was released before its deadline (${deadline(wait.until)})`;
+    return `**Wait cleared** for ${model}. The next call has not been checked yet.\n\n` +
+      `**Why:** ${ended}. The provider may set a new wait on the next call.`;
+  }
+
+  const reason = wait.reason ? reasonLabel[wait.reason.type] + (wait.reason.status === null ? '' : ` (HTTP ${wait.reason.status})`) : null;
+  const end = wait.until === null ? 'no usable deadline' : `until ${deadline(wait.until)}`;
+  const summary = r.phase === 'incident-update' ? `Wait updated for ${model}` : `Waiting on ${model}`;
+  const lines = [`**${summary}** — ${reason ? reason + (wait.until === null ? '; ' : ' ') : ''}${end}`];
+  if (wait.previous) lines.push(`**Previous deadline:** ${deadline(wait.previous.until)}`);
+  lines.push('**Impact:** No calls to this model while the wait is in effect.' +
+    (!wait.reason ? ' Check failures.log for the reason.' : ''));
+  return lines.join('\n\n');
 }

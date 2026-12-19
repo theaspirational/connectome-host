@@ -19,7 +19,7 @@ import type {
 import { unknownToolResult } from './unknown-tool.js';
 import { addressedPush } from './addressed-push.js';
 import { validateNoticeHome, type NoticeHomeConfig } from '../notice-home-config.js';
-import { NoticeHome, supersedingClear, type HomeRuntime } from './notice-home.js';
+import { NoticeHome, supersedingClear, type HomeRuntime, type WaitSource } from './notice-home.js';
 
 export type NoticeTier = 'silent' | 'status' | 'reply';
 
@@ -321,7 +321,7 @@ export class NoticesModule implements Module {
         servers: () => framework.listMcplServers(),
         tools: () => framework.getAllTools(),
         call: (call) => this.ctx!.callTool(call),
-      }, [this.config.agentName!, ...(this.config.knownServers ?? []), ...this.serverIds]);
+      }, [this.config.agentName!, ...(this.config.knownServers ?? []), ...this.serverIds], this.waitSource(framework));
       // The framework buffers bounded create()-time traces for host sinks.
       this.unsubscribe = framework.onTrace((event: TraceEvent) => this.onTrace(event as unknown as Record<string, unknown>), { replay: true });
       return;
@@ -329,6 +329,16 @@ export class NoticesModule implements Module {
     this.unsubscribe = framework.onTrace((event: TraceEvent) => this.onTrace(event as unknown as Record<string, unknown>));
     for (const ep of this.episodes.values()) this.scheduleStatus(ep);
     if (this.episodes.size > 0 || this.owedLines.size > 0) void this.flushPending();
+  }
+
+  /** The framework's provider-wait listing (`providerWaitSnapshot`). Probed for:
+   *  without it the home tells a provider wait only by the bare alert. */
+  private waitSource(framework: AgentFramework): WaitSource | undefined {
+    type Listing = { providerWaitSnapshot?: (agentName?: string) => unknown };
+    if (typeof (framework as unknown as Listing).providerWaitSnapshot !== 'function') return undefined;
+    const agentName = this.config.agentName!;
+    // Each read takes the framework the module currently holds.
+    return { agentName, list: (all) => ((this.framework ?? framework) as unknown as Required<Listing>).providerWaitSnapshot(all ? undefined : agentName) };
   }
 
   setKnownServers(ids: string[]): void {
