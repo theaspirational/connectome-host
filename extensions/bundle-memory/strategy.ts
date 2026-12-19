@@ -105,7 +105,7 @@ import {
   type PrivateRoundDeferral,
 } from './native-review.js';
 
-type ReviewMode = 'overflow' | 'background' | 'native' | 'late';
+type ReviewMode = 'overflow' | 'native' | 'late';
 
 /** nativeReview.v1GapReview: the pause after a late Review ends, before the next one starts. */
 export const V1_LATE_PAUSE_MS = 60_000;
@@ -805,7 +805,6 @@ export class BundleMemoryStrategy implements ContextStrategy {
   private v1YieldToOrdinary = false;
   /** Committing (not dry-run) selects so far: an ordinary select ran between two readings. */
   private committingSelects = 0;
-  private lastProactiveAttemptedKey: string | null = null;
   private pilotReviewAdmission?: () => boolean;
   private pilotReviewSend?: <T>(send: () => Promise<T>) => Promise<T>;
   private pilotReviewSpent = false;
@@ -963,7 +962,6 @@ export class BundleMemoryStrategy implements ContextStrategy {
     this.lastStrategyCtx = ctx;
     this.detached = false;
     this.lastActivityAt = this.now();
-    this.lastProactiveAttemptedKey = null;
     this.stateId = `${ctx.namespace}/bundle-memory:okfy-state`;
     this.storageFault = true;
     const dna = this.coordinator.refreshAndVerifyDna();
@@ -1257,7 +1255,6 @@ export class BundleMemoryStrategy implements ContextStrategy {
 
   onCompressionHoldsReleased(ctx: StrategyContext): void {
     this.lastStrategyCtx = ctx;
-    this.lastProactiveAttemptedKey = null;
   }
 
   private assertStore(): void {
@@ -1287,40 +1284,8 @@ export class BundleMemoryStrategy implements ContextStrategy {
   }
 
   private willRolloverOnNextSelect(): boolean {
-    if (this.v1WindowBoundary !== null && this.config.nativeReview.v1Window && this.v1WindowRollsOnNextSelect() &&
-        !this.coordinator.hasUnreconciledWrite()) return true;
-    if (this.v1Auto || !this.config.proactiveReview.enabled) return false;
-    if (
-      this.detached ||
-      this.storageFault ||
-      !this.store ||
-      !this.lastStrategyCtx ||
-      this.activeReviewPromise !== null ||
-      this.coordinator.isReviewInFlight() ||
-      this.coordinator.hasUnreconciledWrite() ||
-      this.state.pendingGeneration === null
-    ) {
-      return false;
-    }
-    try {
-      if (this.store.currentBranch().name !== this.branch) return false;
-    } catch {
-      return false;
-    }
-    const usableBudget = this.resolveUsableBudget();
-    if (usableBudget === null || usableBudget <= 0) return false;
-    const store = this.lastStrategyCtx.messageStore;
-    const activeMessages = store.getAll().filter((m) => m.sequence >= this.state.anchor);
-    const totalTokens = activeMessages.reduce((sum, m) => sum + store.estimateTokens(m), 0);
-    if (totalTokens <= usableBudget) return false;
-    const cut = findSafeCoherentCut(activeMessages, {
-      reviewedThroughSequence: this.state.reviewedThroughSequence,
-      usableBudgetTokens: usableBudget,
-      targetKeepTokens: Math.floor(usableBudget * this.config.rolloverKeepRatio),
-      estimateTokens: (m) => store.estimateTokens(m),
-      uncertainSequences: this.effectiveUncertainSequences(store, activeMessages),
-    });
-    return cut.ok;
+    return this.v1WindowBoundary !== null && this.config.nativeReview.v1Window === true && this.v1WindowRollsOnNextSelect() &&
+      !this.coordinator.hasUnreconciledWrite();
   }
 
   /**
@@ -1461,80 +1426,10 @@ export class BundleMemoryStrategy implements ContextStrategy {
     return this.admissionPressure?.stop ? this.admissionPressure.blocker ?? null : null;
   }
 
-  private evaluateProactiveDue(ctx: StrategyContext):
-    | { due: false }
-    | { due: true; trigger: 'pressure' | 'idle'; backlogKey: string; maxSafeSequence: Sequence } {
-    const proactive = this.config.proactiveReview;
-    if (!proactive.enabled) return { due: false };
-    if (
-      this.activeReviewPromise !== null ||
-      this.coordinator.isReviewInFlight() ||
-      this.detached ||
-      this.storageFault ||
-      !this.store ||
-      !ctx.membrane ||
-      this.coordinator.isStopped() ||
-      this.coordinator.hasUnreconciledWrite() ||
-      this.coordinator.isHostQuiesced() ||
-      this.coordinator.isTurnActiveOrParked() ||
-      this.coordinator.isOrdinaryTurnsPaused() ||
-      !this.coordinator.isDnaVerified()
-    ) {
-      return { due: false };
-    }
-    try {
-      if (this.store.currentBranch().name !== this.branch) return { due: false };
-    } catch {
-      return { due: false };
-    }
-    const activeMessages = ctx.messageStore.getAll().filter((m) => m.sequence >= this.state.anchor);
-    if (activeMessages.length === 0) return { due: false };
-    const estimateTokens = (m: StoredMessage) => ctx.messageStore.estimateTokens(m);
-    const totalTokens = activeMessages.reduce((sum, m) => sum + estimateTokens(m), 0);
-    const usableBudget = this.resolveUsableBudget();
-    // Strictly under-budget: overflow owns totalTokens > usableBudget.
-    if (usableBudget !== null && totalTokens > usableBudget) return { due: false };
-
-    const pressureDue =
-      proactive.pressureRatio !== undefined &&
-      usableBudget !== null &&
-      usableBudget > 0 &&
-      totalTokens >= Math.max(1, Math.floor(usableBudget * proactive.pressureRatio));
-    const idleDue =
-      proactive.idleDelayMs !== undefined &&
-      this.lastActivityAt !== null &&
-      this.now() - this.lastActivityAt >= proactive.idleDelayMs;
-
-    if (!pressureDue && !idleDue) return { due: false };
-
-    const uncertain = this.effectiveUncertainSequences(ctx.messageStore, activeMessages);
-    const { reviewableMessages, maxSafeSequence } = findReviewableFrontier(
-      activeMessages,
-      this.state.reviewedThroughSequence,
-      estimateTokens,
-      uncertain,
-    );
-    if (reviewableMessages.length === 0 || maxSafeSequence <= this.state.reviewedThroughSequence) {
-      return { due: false };
-    }
-
-    const backlogKey = `${this.branch}:${this.state.anchor}:${this.state.reviewedThroughSequence}:${maxSafeSequence}:${reviewableMessages.at(-1)!.id}`;
-    if (this.lastProactiveAttemptedKey === backlogKey) {
-      return { due: false };
-    }
-
-    return {
-      due: true,
-      trigger: pressureDue ? 'pressure' : 'idle',
-      backlogKey,
-      maxSafeSequence,
-    };
-  }
-
   /**
-   * Cheap, synchronous gate for the native pass: the same holds as the
-   * proactive pass (no Review, turn, quiesce, stop or ambiguous write; DNA
-   * verified; same branch) and an unreviewed complete frontier.
+   * Cheap, synchronous gate for the native pass: no Review, turn, quiesce,
+   * stop or ambiguous write; DNA verified; same branch; and an unreviewed
+   * complete frontier.
    *
    * An under-budget window is reviewed as the ordinary request (never while
    * ordinary turns are paused for another reason). An over-budget window with
@@ -3674,15 +3569,6 @@ export class BundleMemoryStrategy implements ContextStrategy {
         return { ready: false, description: 'Native Memory Review assessment due' };
       }
     }
-    if (this.config.proactiveReview.enabled && this.lastStrategyCtx) {
-      const due = this.evaluateProactiveDue(this.lastStrategyCtx);
-      if (due.due) {
-        return {
-          ready: false,
-          description: `Proactive Memory Review due (${due.trigger})`,
-        };
-      }
-    }
     // v1HandoffWake: a wake the Host is to ask for now is work (AF ticks only a strategy that reports some).
     if (this.lastStrategyCtx && this.v1HandoffWakeDue()) {
       return { ready: false, description: 'Wake after a Memory Review handoff due' };
@@ -4521,7 +4407,6 @@ export class BundleMemoryStrategy implements ContextStrategy {
       return failed('save-failed', err, report);
     }
     this.coordinator.setPendingGeneration(pendingGeneration);
-    this.lastProactiveAttemptedKey = null;
     this.lastNativeAttemptedKey = null;
     // The held backlog was assessed once already, under the same key, by the
     // pass that stopped. Over a blocked window no ordinary turn can store the
@@ -4619,7 +4504,6 @@ export class BundleMemoryStrategy implements ContextStrategy {
 
   private markAttempted(mode: ReviewMode, backlogKey: string | undefined): void {
     if (!backlogKey) return;
-    if (mode === 'background') this.lastProactiveAttemptedKey = backlogKey;
     if (mode === 'native') this.lastNativeAttemptedKey = backlogKey;
   }
 
@@ -5173,7 +5057,6 @@ export class BundleMemoryStrategy implements ContextStrategy {
         pressure.confirmedEffects = nextPressureEffects;
       }
       this.coordinator.setPendingGeneration(outcome.pendingGeneration);
-      this.lastProactiveAttemptedKey = null;
       this.lastNativeAttemptedKey = null;
       this.nativeBlockedRetry = null;
       if (v1) this.v1WindowBoundary = outcome.reviewedThroughSequence;
@@ -5654,14 +5537,6 @@ export class BundleMemoryStrategy implements ContextStrategy {
       // A competing assessment owns the native slot: nothing else starts under it.
       if (native.busy) return;
     }
-    const due = this.evaluateProactiveDue(ctx);
-    if (due.due) {
-      const outcome = await this.executeReviewPass('background', ctx, due.backlogKey, undefined, undefined, undefined, false, 'proactive');
-      if (!outcome.ok && outcome.withdrawnError instanceof CompressionWithdrawn) {
-        throw outcome.withdrawnError;
-      }
-      return;
-    }
     // Nothing else started: a gap of the timeline may get its late Review.
     await this.startV1LateReview(ctx);
   }
@@ -5783,10 +5658,10 @@ export class BundleMemoryStrategy implements ContextStrategy {
     // inside the room leaves the pass alone and runs on the unchanged window.
     if (this.activeReviewPromise && !dryRun && this.activeReviewYields && totalTokens > usableBudget) this.v1LateYield();
     if (this.activeReviewPromise && !dryRun && !(this.activeReviewYields && totalTokens > usableBudget)) {
-      // Never pause an under-budget ordinary turn just to schedule or run a
-      // proactive background Review. Overflow Review or an over-budget turn
-      // that would need rollover still pauses until Review finishes.
-      if ((this.activeReviewMode !== 'background' && this.activeReviewMode !== 'native' && this.activeReviewMode !== 'late') ||
+      // Never pause an under-budget ordinary turn for a native or late
+      // Review. An overflow Review or an over-budget turn still pauses until
+      // Review finishes.
+      if ((this.activeReviewMode !== 'native' && this.activeReviewMode !== 'late') ||
           totalTokens > usableBudget) {
         this.coordinator.pauseOrdinaryTurns('Memory Review in progress', null);
         throw new Error('Ordinary turn paused until Memory Review finishes');

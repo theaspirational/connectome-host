@@ -43,6 +43,19 @@ describe('retired top-level options', () => {
   });
 });
 
+describe('retired top-level options: proactiveReview', () => {
+  test('false, null or a configuration that is not enabled is accepted and ignored; enabled is refused', () => {
+    const plain = resolveBundleMemoryConfig(base);
+    for (const off of [false, null, {}, { enabled: false }, { enabled: false, pressureRatio: 0.7, idleDelayMs: 60_000 }]) {
+      expect(resolveBundleMemoryConfig({ ...base, proactiveReview: off })).toEqual(plain);
+    }
+    expect('proactiveReview' in (plain as unknown as Record<string, unknown>)).toBe(false);
+    expect(() => resolveBundleMemoryConfig({ ...base, proactiveReview: { enabled: true, idleDelayMs: 60_000 } }))
+      .toThrow('bundle-memory proactiveReview was removed');
+    expect(() => resolveBundleMemoryConfig({ ...base, proactiveReview: true })).toThrow('bundle-memory proactiveReview was removed');
+  });
+});
+
 describe('retired Review texts', () => {
   test('the Gap Review with core: a recipe text for one of its keys is accepted and ignored', () => {
     const resolved = resolveBundleMemoryConfig({ ...base, prompts: { lateCore: { check: 'old text' }, gap: { deferQuestion: 'old?' } } });

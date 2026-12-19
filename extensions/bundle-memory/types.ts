@@ -9,29 +9,6 @@ import {
 import type { Sequence } from '@animalabs/context-manager';
 import { resolveOrdinaryConnectors, type ResolvedOrdinaryConnectors } from './ordinary-connectors.js';
 
-export interface ProactiveReviewConfig {
-  /** Explicitly opt into under-budget proactive background Review (default: false). */
-  enabled?: boolean;
-  /**
-   * Under-budget token-pressure ratio in (0, 1). Triggers background Review via
-   * native maintenance when active window tokens >= Math.floor(usableBudget * pressureRatio)
-   * while still within usable budget and eligible unreviewed complete units exist.
-   */
-  pressureRatio?: number;
-  /**
-   * Explicit idle delay in milliseconds since last activity before triggering
-   * background Review. Omit, false, or 0 to disable idle triggering. Never
-   * inferred from cache TTL.
-   */
-  idleDelayMs?: number | false;
-}
-
-export interface ResolvedProactiveReviewConfig {
-  enabled: boolean;
-  pressureRatio?: number;
-  idleDelayMs?: number;
-}
-
 export interface ReadBeforeWriteConfig {
   /** Explicitly opt into mandatory Read-Before-Write Memory Review (default: false). */
   enabled?: boolean;
@@ -762,8 +739,6 @@ export interface BundleMemoryConfig {
   rolloverAlertKind?: string;
   /** Whether to trigger Memory Review automatically when rollover is blocked (default: true). */
   autoReviewOnBlockedRollover?: boolean;
-  /** Opt-in under-budget proactive background Review (default: disabled / overflow-only). */
-  proactiveReview?: ProactiveReviewConfig | false;
   /** Opt-in mandatory Read-Before-Write Memory Review loop (default: disabled). */
   readBeforeWrite?: ReadBeforeWriteConfig | false;
   /**
@@ -836,7 +811,6 @@ export interface ResolvedBundleMemoryConfig {
   dnaAlertKind: string;
   rolloverAlertKind: string;
   autoReviewOnBlockedRollover: boolean;
-  proactiveReview: ResolvedProactiveReviewConfig;
   readBeforeWrite: ResolvedReadBeforeWriteConfig;
   /** Present only when the recipe supplied it (and Read-Before-Write is enabled). */
   reviewInstructions?: string;
@@ -851,7 +825,6 @@ export interface ResolvedBundleMemoryConfig {
 export const DEFAULT_DNA_ALERT_KIND = 'bundle-dna-unavailable';
 export const DEFAULT_ROLLOVER_ALERT_KIND = 'bundle-rollover-blocked';
 
-const PROACTIVE_REVIEW_KEYS = new Set(['enabled', 'pressureRatio', 'idleDelayMs']);
 const READ_BEFORE_WRITE_KEYS = new Set([
   'enabled',
   'maxReadCalls',
@@ -1421,60 +1394,22 @@ function resolveV1AutoStart(obj: Record<string, unknown>): ResolvedNativeReviewC
   return true;
 }
 
-function resolveProactiveReviewConfig(raw: unknown): ResolvedProactiveReviewConfig {
-  if (raw === undefined || raw === false) {
-    return { enabled: false };
-  }
-  if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) {
-    throw new Error('bundle-memory proactiveReview must be false or a configuration object');
-  }
-  const obj = raw as Record<string, unknown>;
-  for (const key of Object.keys(obj)) {
-    if (!PROACTIVE_REVIEW_KEYS.has(key)) {
-      throw new Error(`bundle-memory proactiveReview does not accept unknown option "${key}"`);
-    }
-  }
-  if (obj.enabled !== undefined && typeof obj.enabled !== 'boolean') {
-    throw new Error('bundle-memory proactiveReview.enabled must be a boolean');
-  }
-  const enabled = obj.enabled === true;
+/**
+ * Top-level options the Host no longer has. A recipe may still carry one with its old "off" value: it is accepted
+ * and ignored, so an older recipe keeps loading. A value that asks for the removed behaviour is refused.
+ */
+const RETIRED_TOP_LEVEL_OPTIONS: Readonly<Record<string, { off: (value: unknown) => boolean; refusal: string }>> = {
+  proactiveReview: {
+    off: (value) => value === false || value === null ||
+      (typeof value === 'object' && !Array.isArray(value) && (value as Record<string, unknown>).enabled !== true),
+    refusal: 'was removed: the native Review starts by itself (nativeReview.v1AutoStart); remove it from the recipe',
+  },
+};
 
-  let pressureRatio: number | undefined;
-  if (obj.pressureRatio !== undefined && obj.pressureRatio !== false) {
-    if (
-      typeof obj.pressureRatio !== 'number' ||
-      !Number.isFinite(obj.pressureRatio) ||
-      obj.pressureRatio <= 0 ||
-      obj.pressureRatio >= 1
-    ) {
-      throw new Error('bundle-memory proactiveReview.pressureRatio must be a finite number strictly between 0 and 1');
-    }
-    pressureRatio = obj.pressureRatio;
+function refuseRetiredTopLevelOptions(raw: Record<string, unknown>): void {
+  for (const [key, retired] of Object.entries(RETIRED_TOP_LEVEL_OPTIONS)) {
+    if (raw[key] !== undefined && !retired.off(raw[key])) throw new Error(`bundle-memory ${key} ${retired.refusal}`);
   }
-
-  let idleDelayMs: number | undefined;
-  if (obj.idleDelayMs !== undefined && obj.idleDelayMs !== false && obj.idleDelayMs !== 0) {
-    if (
-      typeof obj.idleDelayMs !== 'number' ||
-      !Number.isSafeInteger(obj.idleDelayMs) ||
-      obj.idleDelayMs <= 0
-    ) {
-      throw new Error('bundle-memory proactiveReview.idleDelayMs must be a positive safe integer, 0, or false');
-    }
-    idleDelayMs = obj.idleDelayMs;
-  }
-
-  if (!enabled) {
-    return { enabled: false };
-  }
-  if (pressureRatio === undefined && idleDelayMs === undefined) {
-    throw new Error('bundle-memory proactiveReview.enabled requires pressureRatio and/or positive idleDelayMs');
-  }
-  return {
-    enabled: true,
-    ...(pressureRatio !== undefined ? { pressureRatio } : {}),
-    ...(idleDelayMs !== undefined ? { idleDelayMs } : {}),
-  };
 }
 
 export function resolveBundleMemoryConfig(raw: Record<string, unknown>): ResolvedBundleMemoryConfig {
@@ -1501,14 +1436,14 @@ export function resolveBundleMemoryConfig(raw: Record<string, unknown>): Resolve
     throw new Error('Remove audiencePolicy: this pilot does not isolate review input by audience');
   if (typeof raw.dnaSha256 !== 'string' || !/^[a-f0-9]{64}$/i.test(raw.dnaSha256))
     throw new Error('bundle-memory requires a 64-hex dnaSha256 manifest pin');
-  const proactiveReview = resolveProactiveReviewConfig(raw.proactiveReview);
+  refuseRetiredTopLevelOptions(raw);
   const readBeforeWrite = resolveReadBeforeWriteConfig(raw.readBeforeWrite);
   const reviewInstructions = resolveReviewInstructions(raw.reviewInstructions, readBeforeWrite);
   const prompts = resolveReviewPrompts(raw.prompts);
   const nativeReview = resolveNativeReviewConfig(raw.nativeReview, readBeforeWrite);
   const ordinaryConnectors = resolveOrdinaryConnectors(raw.ordinaryConnectors);
   const ownerAdoption = resolveOwnerAdoption(raw.ownerAdoption, raw.dnaSha256.toLowerCase());
-  if (nativeReview.pilotItinerary && (raw.autoReviewOnBlockedRollover !== false || proactiveReview.enabled ||
+  if (nativeReview.pilotItinerary && (raw.autoReviewOnBlockedRollover !== false ||
     reviewInstructions)) {
     throw new Error('bundle-memory pilotItinerary requires legacy Review and review guidance off');
   }
@@ -1531,7 +1466,6 @@ export function resolveBundleMemoryConfig(raw: Record<string, unknown>): Resolve
       ? raw.rolloverAlertKind.trim()
       : DEFAULT_ROLLOVER_ALERT_KIND,
     autoReviewOnBlockedRollover: raw.autoReviewOnBlockedRollover !== false,
-    proactiveReview,
     readBeforeWrite,
     ...(reviewInstructions !== undefined ? { reviewInstructions } : {}),
     ...(prompts !== undefined ? { prompts } : {}),

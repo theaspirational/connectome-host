@@ -43,7 +43,6 @@ import {
   type BundleMemoryCoordinator,
   type BundleMemoryModule,
   type BundleMemoryStrategy,
-  type ProactiveReviewConfig,
   type ReadBeforeWriteConfig,
 } from '../extensions/bundle-memory/index.js';
 import { provisionBundleMemory } from '../scripts/pilot/provision-bundle-memory.js';
@@ -505,7 +504,6 @@ describe('Bundle Memory Read-Before-Write — Pinned Local OKFy Integration', ()
   async function bootPilot(opts: {
     adapter: ScriptedRbwAdapter;
     readBeforeWrite?: ReadBeforeWriteConfig | false;
-    proactiveReview?: ProactiveReviewConfig | false;
     contextBudgetTokens?: number;
     maxTokens?: number;
     now?: () => number;
@@ -535,9 +533,6 @@ describe('Bundle Memory Read-Before-Write — Pinned Local OKFy Integration', ()
     rawRecipe.extensions['bundle-memory'].config.autoReviewOnBlockedRollover = false;
     if (opts.readBeforeWrite !== undefined) {
       rawRecipe.extensions['bundle-memory'].config.readBeforeWrite = opts.readBeforeWrite;
-    }
-    if (opts.proactiveReview !== undefined) {
-      rawRecipe.extensions['bundle-memory'].config.proactiveReview = opts.proactiveReview;
     }
     writeFileSync(recipePath, JSON.stringify(rawRecipe, null, 2) + '\n', 'utf8');
 
@@ -1340,86 +1335,6 @@ describe('Bundle Memory Read-Before-Write — Pinned Local OKFy Integration', ()
       expect(writeCalls).toBe(0);
       expect(readGitHead(pilot.bundleDir, cleanHome)).toBe(headBefore);
       expect(pilot.strategy.getReviewedThroughSequence()).toBe(pilot.cm.queryMessages({}).messages.at(-1)!.sequence);
-    },
-  );
-
-  test.if(HAS_PINNED_OKFY)(
-    'quiesce during background Read-Before-Write lookup halts cleanly and incomplete tool exchanges are never split',
-    async () => {
-      // Part 1: Quiesce during background Read-Before-Write lookup halts cleanly with 0 writes and 0 credit.
-      let nowMs = 1_000_000;
-      let triggerQuiesceOnLookup = true;
-      let frameworkRef: AgentFramework | null = null;
-
-      const bgAdapter = new ScriptedRbwAdapter(async (req) => {
-        const lookup = extractLookupEnvelope(req);
-        if (!lookup) {
-          if (triggerQuiesceOnLookup && frameworkRef) {
-            triggerQuiesceOnLookup = false;
-            await frameworkRef.quiesce({ reason: 'rbw-mid-lookup-quiesce' });
-          }
-          return JSON.stringify({
-            action: 'lookup',
-            candidates: ['Harbor Watch schedule'],
-            queries: [{ text: 'Harbor Watch' }],
-          });
-        }
-        return JSON.stringify({
-          action: 'plan',
-          summary: 'Should never reach write after quiesce',
-          candidates: ['Harbor Watch schedule'],
-          updates: [
-            {
-              path: 'notes/after-quiesce',
-              mode: 'create',
-              baseSha256: 'absent',
-              content: makeNoteMarkdown('After Quiesce', 'Must not land.', 'Body.'),
-            },
-          ],
-        });
-      });
-
-      const bgPilot = await bootPilot({
-        adapter: bgAdapter,
-        readBeforeWrite: { enabled: true },
-        proactiveReview: { enabled: true, idleDelayMs: 50 },
-        now: () => nowMs,
-      });
-      frameworkRef = bgPilot.framework;
-
-      const bgHeadBefore = readGitHead(bgPilot.bundleDir, cleanHome);
-      let bgQueryCalls = 0;
-      const origBgQuery = bgPilot.coordinator.reviewMemory!.query!.bind(bgPilot.coordinator.reviewMemory!);
-      bgPilot.coordinator.reviewMemory!.query = async (...args) => {
-        bgQueryCalls++;
-        return origBgQuery(...args);
-      };
-
-      await runTurn(bgPilot.framework, 'Alice', 'Harbor Watch meets Fridays at Pier Nine.');
-      nowMs += 100;
-      await bgPilot.framework.maintenanceTick();
-
-      // Quiesce blocked the lookup before OKFy read/write and left frontier uncredited.
-      expect(bgQueryCalls).toBe(0);
-      expect(readGitHead(bgPilot.bundleDir, cleanHome)).toBe(bgHeadBefore);
-      expect(bgPilot.strategy.getReviewedThroughSequence()).toBe(0);
-      expect(bgPilot.coordinator.hasUnreconciledWrite()).toBe(false);
-      await bgPilot.framework.resume();
-
-      // Part 2: Incomplete tool exchange is never split or reviewed.
-      const beforeIncompleteSeq = bgPilot.cm.queryMessages({}).messages.at(-1)!.sequence;
-      bgPilot.cm.addMessage('PilotAgent', [
-        { type: 'tool_use', id: 'rbw-pending-call', name: 'memory--okfy_query', input: { text: 'test' } },
-      ]);
-      // Switch responder to zero-change so any admitted contiguous prefix reviews cleanly.
-      bgAdapter.completeResponder = () =>
-        JSON.stringify({ action: 'no_change', summary: 'Reviewed complete prefix only', candidates: [] });
-      const res = await bgPilot.strategy.triggerMemoryReview();
-      expect(res.ok).toBe(true);
-      if (res.ok) {
-        // Only messages strictly BEFORE the incomplete tool_use are credited!
-        expect(res.reviewedThroughSequence).toBe(beforeIncompleteSeq);
-      }
     },
   );
 

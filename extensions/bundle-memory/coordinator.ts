@@ -790,7 +790,7 @@ export class BundleMemoryCoordinator {
       !this.isReviewInFlight() &&
       (this.isOrdinaryTurnsPaused()
         ? (this.pausedPackDecisionFn?.() ?? true)
-        : (this.config.proactiveReview.enabled || this.config.nativeReview.v1Window === true) &&
+        : this.config.nativeReview.v1Window === true &&
           this.willRolloverFn?.() === true)
         ? this.pendingGeneration
         : null;
