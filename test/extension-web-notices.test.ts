@@ -49,6 +49,8 @@ describe('registerWebNotice', () => {
       .rejects.toThrow('registerWebNotice requires an ops alert kind');
     await expect(load({ c: 'export function register(api) { api.registerWebNotice("k", "text"); }' }))
       .rejects.toThrow('extension "c": registerWebNotice("k") requires a render function');
+    const clears = await load({ qc: 'export function register(api) { api.registerWebNotice("quota-low", () => null, { clear: true }); }' });
+    expect([...clears.webNotices.keys()]).toEqual(['quota-low', 'quota-low-clear']);
     const twice = 'export function register(api) { api.registerWebNotice("k", () => null); }';
     await expect(load({ one: twice, two: twice }))
       .rejects.toThrow('extension "two": a web notice for ops alert kind "k" is already registered');
@@ -83,6 +85,13 @@ describe('withWebNotice', () => {
     }
     expect(withWebNotice(alert(), undefined)).toEqual(alert());
     expect(opsAlertDisplay(alert())).toEqual({});
+  });
+
+  test('a renderer registered for its clear renders it too, and the clear keeps its kind', () => {
+    const both = new Map<string, WebNoticeRenderer>([['quota-low', quota], ['quota-low-clear', ({ kind, data }) =>
+      kind === 'quota-low-clear' ? { message: 'Quota recovered.', data: { left: data?.left } } : quota({ kind, agentName: '', message: '', data })]]);
+    expect(withWebNotice(alert('quota-low-clear', { data: { left: 90, query: 'their diagnosis' } }), both))
+      .toEqual({ type: 'ops:alert', kind: 'quota-low-clear', agentName: 'main', timestamp: 1, message: 'Quota recovered.', data: { left: 90 } });
   });
 
   test("the renderer gets a copy of the producer's data; a renderer that throws or returns another shape withholds the producer's text", () => {

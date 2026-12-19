@@ -213,8 +213,10 @@ export interface ExtensionApi {
    *  `render` gives them: its text and data in place of the producer's, and
    *  whether the ops strip shows a row and in which tone (WebNotice). Each
    *  kind is rendered by one extension; a `<kind>-clear` alert still clears
-   *  the row. */
-  registerWebNotice(kind: string, render: WebNoticeRenderer): void;
+   *  the row. With `{ clear: true }`, `render` gets that clear alert too, and
+   *  its text and data reach clients as it renders them (the row still goes);
+   *  otherwise the clear reaches them as its producer sent it. */
+  registerWebNotice(kind: string, render: WebNoticeRenderer, options?: { clear?: boolean }): void;
   /** Register a context-strategy factory under a `agent.strategy.type` name.
    *  Built-in names and duplicate registrations are rejected. */
   registerStrategy(type: string, factory: StrategyFactory): void;
@@ -249,7 +251,7 @@ export interface ExtensionRegistry {
   toolIsolation?: { extensionName: string; isolate: ToolIsolation };
   /** In registration order, each with the name of the extension entry that registered it. */
   recipeValidators: Array<{ extensionName: string; validate: RecipeValidator }>;
-  /** By ops alert kind. */
+  /** By ops alert kind; a `<kind>-clear` key where the renderer takes its clear too. */
   webNotices: Map<string, WebNoticeRenderer>;
   /** By path under `/ext/`; the page loads each one under `scripts/`. */
   webRoutes: Map<string, WebRouteHandler>;
@@ -370,7 +372,7 @@ async function loadOneExtension(
       }
       registry.recipeValidators.push({ extensionName: name, validate });
     },
-    registerWebNotice(kind, render) {
+    registerWebNotice(kind, render, options) {
       if (typeof kind !== 'string' || !kind.trim() || kind.endsWith('-clear')) {
         throw new Error(`extension "${name}": registerWebNotice requires an ops alert kind that doesn't end in "-clear", got ${JSON.stringify(kind)}`);
       }
@@ -381,6 +383,7 @@ async function loadOneExtension(
         throw new Error(`extension "${name}": a web notice for ops alert kind "${kind}" is already registered`);
       }
       registry.webNotices.set(kind, render);
+      if (options?.clear === true) registry.webNotices.set(`${kind}-clear`, render);
     },
     registerStrategy(type, factory) {
       if (typeof type !== 'string' || !type) {
