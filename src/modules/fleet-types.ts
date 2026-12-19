@@ -9,11 +9,16 @@ export type IncomingCommand =
   | import('../provider-wait-ipc.js').ProviderWaitRequest
   /** Set which event types the child emits.  Supports glob: ["tool:*", "lifecycle"]. */
   | { type: 'subscribe'; events: string[] }
+  /** Attach a terminal TUI to the child (answered by `tui-ready`), or
+   *  interrupt the agent's turn from the attached one. */
+  | { type: 'tui-attach' }
+  | { type: 'tui-interrupt' }
   /** Inject a user-like message; equivalent to typing in the child's TUI.
    *  `from: 'console'` sends it as a console line, as batch mode's are, for a
    *  reader at a shell; without it, it comes as the host's IPC line, whose
-   *  note tells the agent a plain-prose reply won't reach the sender. */
-  | { type: 'text'; content: string; from?: 'console' }
+   *  note tells the agent a plain-prose reply won't reach the sender.
+   *  `terminal` marks a message typed in an attached terminal TUI. */
+  | { type: 'text'; content: string; from?: 'console'; terminal?: boolean }
   /** Run a slash command in the child's commands.ts handler. With a corrId,
    *  each output line carries it and a `command-done` ends the answer.
    *  `typed` is how the reader types the install's command in a shell, as

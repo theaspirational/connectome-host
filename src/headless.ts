@@ -591,6 +591,8 @@ export async function runHeadless(app: AppContext, argv: string[] = [], testing:
   };
   app.onFrameworkReplaced = followFramework;
 
+  /** The client that attached a terminal TUI (`tui-attach`), while it stays connected. */
+  let terminalClient: Socket | null = null;
   const droppedCommands = new WeakMap<Socket, number>();
 
   async function dispatchCommand(cmd: IncomingCommand, requester: Socket): Promise<void> {
@@ -627,6 +629,31 @@ export async function runHeadless(app: AppContext, argv: string[] = [], testing:
         reply({ type: 'provider-wait-response', corrId: corrIdOf(cmd.corrId), ...result });
         return;
       }
+      case 'tui-attach': {
+        const name = primaryAgentName;
+        const agent = app.framework.getAgent(name);
+        if (!agent) {
+          log(`tui-attach refused: no agent "${name}" in the framework`);
+          return;
+        }
+        const { terminalHistory } = await import('./terminal-history.js');
+        if (requester !== currentClient) return;
+        terminalClient = requester;
+        subscription = new Set(['inference:*', 'tool:*', 'process:received', 'branches:changed', 'ops:*', 'lifecycle', 'command-output', 'tui-ready']);
+        reply({
+          type: 'tui-ready', version: 1, pid: process.pid,
+          recipe: app.recipe.name, agent: name, session: app.sessionManager?.getActiveSession()?.name,
+          budget: app.recipe.agent.contextBudgetTokens, busy: agent.state.status !== 'idle',
+          history: terminalHistory(name, agent.getContextManager().getAllMessages()),
+        });
+        return;
+      }
+      case 'tui-interrupt':
+        if (requester === terminalClient) {
+          const stopped = app.framework.abortInference(primaryAgentName, 'interrupted from the TUI');
+          if (!stopped) reply({ type: 'command-output', text: 'No active inference to interrupt.' });
+        }
+        return;
       case 'subscribe': {
         if (!Array.isArray(cmd.events)) {
           log('subscribe rejected: events must be array');
@@ -650,7 +677,10 @@ export async function runHeadless(app: AppContext, argv: string[] = [], testing:
         exitSince = 0;
         pushText({
           type: 'external-message',
-          source: cmd.from === 'console' ? 'cli' : 'headless',
+          // Only an attached terminal receives ordinary prose, and a console
+          // line comes as batch mode's do. Fleet wakes keep their channel-less
+          // IPC delivery note.
+          source: cmd.terminal === true ? 'tui' : cmd.from === 'console' ? 'cli' : 'headless',
           content: cmd.content,
           metadata: {},
           triggerInference: true,
@@ -696,6 +726,11 @@ export async function runHeadless(app: AppContext, argv: string[] = [], testing:
           if (corrId !== undefined) {
             reply({ type: 'command-done', corrId, ...(failed === undefined ? {} : { error: failed }), ...(refused ? { refused: true } : {}) });
           }
+        }
+        // An attached terminal's /quit detaches it; the host stays up.
+        if (quit && requester === terminalClient) {
+          requester.end();
+          return;
         }
         if (quit) {
           await gracefulShutdown('command:/quit');
@@ -957,6 +992,7 @@ export async function runHeadless(app: AppContext, argv: string[] = [], testing:
     const release = (): void => {
       if (gone) return;
       gone = true;
+      if (terminalClient === socket) terminalClient = null;
       if (currentClient === socket) {
         currentClient = null;
         log('client disconnected; child stays up');
