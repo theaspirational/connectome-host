@@ -16,6 +16,7 @@ import {
 } from '../extensions/bundle-memory/index.js';
 import { readDnaManifest } from '../extensions/bundle-memory/dna-manifest.js';
 import { CodexSubscriptionAdapter } from '../src/codex-subscription-adapter.js';
+import { EmptyResponseWakePolicy } from '../src/empty-response-wake.js';
 import { extensionRequestHooks } from './bundle-memory-host.js';
 import { buildFrameworkAgentConfig, membraneCachingOverride } from '../src/framework-agent-config.js';
 import { LoggingProviderAdapter } from '../src/logging-provider-wrapper.js';
@@ -214,7 +215,9 @@ async function setupCodexHarness(
     },
   };
 
+  const errorPolicy = new EmptyResponseWakePolicy();
   const fw = await AgentFramework.create({
+    errorPolicy,
     exhaustedTurnRearmMs,
     storePath,
     membrane,
@@ -227,6 +230,7 @@ async function setupCodexHarness(
       },
     ],
   });
+  errorPolicy.bind(fw);
   frameworks.push(fw);
   memoryModule.setFramework(fw);
   const cm = fw.getAgent(agentName)!.getContextManager();
@@ -252,9 +256,7 @@ function countWakes(call: WireBody): number {
 }
 
 describe('Bundle Memory Codex Review admission and rendering', () => {
-  // The host's one wake after a verified blank Codex turn (src/empty-response-wake.ts and the blank-turn check in
-  // logging-provider-wrapper.ts on the bundle-memory branch) is a generic host change of its own, not in this branch.
-  test.skip('an empty completed Codex turn cannot consume a user message as answered', async () => {
+  test('an empty completed Codex turn cannot consume a user message as answered', async () => {
     const h = await setupCodexHarness([
       () => sse([{ type: 'response.completed', response: {
         status: 'completed', output: [], usage: { input_tokens: 80, output_tokens: 0 },
@@ -283,9 +285,7 @@ describe('Bundle Memory Codex Review admission and rendering', () => {
     expect(rows[2]!.content).toMatchObject([{ type: 'text', text: 'Recovered' }]);
   }, 15_000);
 
-  // The host's one wake after a verified blank Codex turn (src/empty-response-wake.ts and the blank-turn check in
-  // logging-provider-wrapper.ts on the bundle-memory branch) is a generic host change of its own, not in this branch.
-  test.skip('one empty continuation ends the turn without delayed re-arms and leaves the next wake runnable', async () => {
+  test('one empty continuation ends the turn without delayed re-arms and leaves the next wake runnable', async () => {
     const blank = () => sse([{ type: 'response.completed', response: {
       status: 'completed', output: [{ type: 'reasoning', encrypted_content: 'fixture' }],
     } }]);
@@ -304,9 +304,7 @@ describe('Bundle Memory Codex Review admission and rendering', () => {
     expect(h.cm.getAllMessages().at(-1)?.content).toMatchObject([{ type: 'text', text: '{"updates":[]}' }]);
   }, 15_000);
 
-  // The host's one wake after a verified blank Codex turn (src/empty-response-wake.ts and the blank-turn check in
-  // logging-provider-wrapper.ts on the bundle-memory branch) is a generic host change of its own, not in this branch.
-  test.skip('a new request gets its own wake even if a transport failure precedes the blank', async () => {
+  test('a new request gets its own wake even if a transport failure precedes the blank', async () => {
     const blank = () => sse([{ type: 'response.completed', response: { status: 'completed', output: [] } }]);
     const h = await setupCodexHarness([
       blank, reviewNoopSse('first'),
@@ -321,9 +319,7 @@ describe('Bundle Memory Codex Review admission and rendering', () => {
     expect(h.cm.getAllMessages().filter(m => m.metadata?.kind === 'host-empty-response-wake')).toHaveLength(2);
   }, 15_000);
 
-  // The host's one wake after a verified blank Codex turn (src/empty-response-wake.ts and the blank-turn check in
-  // logging-provider-wrapper.ts on the bundle-memory branch) is a generic host change of its own, not in this branch.
-  test.skip('unrecognized provider content dropped by the parser does not prompt a wake', async () => {
+  test('unrecognized provider content dropped by the parser does not prompt a wake', async () => {
     const h = await setupCodexHarness([
       () => sse([{ type: 'response.completed', response: { status: 'completed', output: [
         { type: 'message', role: 'assistant', content: [{ type: 'future_text', text: 'Not empty' }] },
@@ -336,9 +332,7 @@ describe('Bundle Memory Codex Review admission and rendering', () => {
     expect(h.wireCalls.map(countWakes)).toEqual([0]);
   }, 15_000);
 
-  // The host's one wake after a verified blank Codex turn (src/empty-response-wake.ts and the blank-turn check in
-  // logging-provider-wrapper.ts on the bundle-memory branch) is a generic host change of its own, not in this branch.
-  test.skip('a visible delta before an empty terminal answer permits no retry or delayed re-arm', async () => {
+  test('a visible delta before an empty terminal answer permits no retry or delayed re-arm', async () => {
     const h = await setupCodexHarness([
       () => sse([
         { type: 'response.output_text.delta', output_index: 0, content_index: 0, delta: 'Already visible' },
@@ -356,9 +350,7 @@ describe('Bundle Memory Codex Review admission and rendering', () => {
     expect(h.wireCalls.map(countWakes)).toEqual([0]);
   }, 15_000);
 
-  // The host's one wake after a verified blank Codex turn (src/empty-response-wake.ts and the blank-turn check in
-  // logging-provider-wrapper.ts on the bundle-memory branch) is a generic host change of its own, not in this branch.
-  test.skip('with prose disabled, recover a blank first turn and never repeat a tool after its result', async () => {
+  test('with prose disabled, recover a blank first turn and never repeat a tool after its result', async () => {
     const h = await setupCodexHarness([
       () => sse([{ type: 'response.completed', response: { status: 'completed', output: [
         { type: 'message', role: 'assistant', content: [{ type: 'output_text', text: '' }] },
