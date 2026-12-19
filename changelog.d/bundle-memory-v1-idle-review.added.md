@@ -1,7 +1,7 @@
 - **bundle-memory, v1 window: guidance and limits of their own for the
   Reviews that start while the conversation is idle
   (`nativeReview.v1IdleReview`).** Opt-in, with `v1AutoStart`. The early
-  start (`v1EarlyStartFraction`) and the start before the prompt cache
+  start (`v1EarlyStartPercent`) and the start before the prompt cache
   expires (`cacheTtlMs`) begin while nobody waits for an answer. A recipe
   can give such a pass more room than the pass that starts at the full
   context: `instructions` (guidance for such a pass only, sent after

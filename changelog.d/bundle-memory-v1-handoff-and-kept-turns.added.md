@@ -1,6 +1,6 @@
 - **bundle-memory, v1 window: Review's handoff opens the next window, and a
   failed pressure Review keeps the last whole turns
-  (`nativeReview.v1Handoff`, `v1CarryTurnsFraction`).** Both opt-in, each on
+  (`nativeReview.v1Handoff`, `v1CarryTurnsPercent`).** Both opt-in, each on
   its own, with `v1AutoStart`. Without the options nothing changes.
 
   `v1Handoff: true`: the Review instruction asks the final decision
@@ -28,7 +28,8 @@
   refused by the admission, the handoff is given up and the turn is
   assembled once more without it.
 
-  `v1CarryTurnsFraction` (above 0, at most 0.25): when a pressure episode's
+  `v1CarryTurnsPercent` (an integer from 1 to 25, a percent of the context
+  limit): when a pressure episode's
   Review failed and the stretch through B is moved past as a gap, the next
   window starts at the oldest of the last one to five whole turns before the
   held input, and the gap ends before them. The move boundary is chosen

@@ -1,10 +1,10 @@
 - **bundle-memory, v1 window: an early Review start that does not hold the
-  agent (`nativeReview.v1EarlyStartFraction`, `v1EarlyIdleMs`).** Opt-in, with
+  agent (`nativeReview.v1EarlyStartPercent`, `v1EarlyIdleMs`).** Opt-in, with
   `v1AutoStart` and the cache TTL estimate. Without the options nothing
   changes.
 
   The start: below the 70% context start, one whole-window pass begins once
-  the measured ordinary request has reached the fraction of the configured
+  the measured ordinary request has reached that percent of the configured
   limit and the last confirmed ordinary turn's answer ended at least
   `v1EarlyIdleMs` ago (the idle time counts from the end of the answer; the
   cache TTL still counts from the start of that turn's last request, which

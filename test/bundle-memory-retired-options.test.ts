@@ -17,4 +17,10 @@ describe('retired nativeReview options', () => {
     expect(() => native({ signedThinkingWitness: true })).toThrow(/nativeReview\.signedThinkingWitness was removed/);
     expect(() => native({ signedThinkingWitness: 'yes' })).toThrow(/nativeReview\.signedThinkingWitness was removed/);
   });
+
+  test('v1EarlyStartFraction and v1CarryTurnsFraction: null is accepted and ignored; a value is refused, naming the percent', () => {
+    expect(native({ v1EarlyStartFraction: null, v1CarryTurnsFraction: null }).nativeReview).toEqual(native({}).nativeReview);
+    expect(() => native({ v1CarryTurnsFraction: 0.1 })).toThrow('nativeReview.v1CarryTurnsFraction was removed: write v1CarryTurnsPercent: 10');
+    expect(() => native({ v1EarlyStartFraction: 0.3 })).toThrow('nativeReview.v1EarlyStartFraction was removed: write v1EarlyStartPercent: 30');
+  });
 });
