@@ -429,6 +429,7 @@ async function createFramework(
           directory: noticeHomeDirectory(resolve(config.dataDir), noticesConfig.home.logicalAgent),
           instanceId: noticesRuntimeInstance,
         } : undefined,
+        ...(extensionRegistry.noticeHomeClasses.size > 0 ? { homeClasses: extensionRegistry.noticeHomeClasses } : {}),
         statusChannels: noticesConfig.statusChannels,
         replyIn: noticesConfig.reply?.in,
         replyNot: noticesConfig.reply?.not,

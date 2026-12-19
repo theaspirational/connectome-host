@@ -53,6 +53,11 @@ export type {
 } from './private-provider-attempt.js';
 export type { OpsAlertDisplay, OpsAlertView, WebNotice, WebNoticeRenderer } from './web/ops-alert-notices.js';
 export type { ProviderRoute, ProviderRouteRefusal, ProviderRouteSpec } from './provider-route.js';
+import type { NoticeHomeClass } from './modules/notice-home-classes.js';
+import { NOTICE_HOME_RESERVED_NAMES } from './modules/notice-home.js';
+export type {
+  NoticeHomeAlert, NoticeHomeClass, NoticeHomeClassClear, NoticeHomeClassified, NoticeHomeClassRecord, NoticeHomeDetail,
+} from './modules/notice-home-classes.js';
 
 export interface StrategyFactoryContext {
   /** The recipe's `agent.strategy` block as the load gives it, with every
@@ -231,6 +236,13 @@ export interface ExtensionApi {
   registerWebRoute(path: string, handler: WebRouteHandler): void;
   /** Load a JavaScript module file, by absolute path, in the operator's Web UI page. */
   registerWebScript(file: string): void;
+  /** Tell the ops alerts of `kind` (`ops:alert` traces) in the service home
+   *  (`modules.notices.home`) as `homeClass` classes them: under its own
+   *  name, tracked as an incident or posted once as an announcement, with its
+   *  fixed text; its clear closes them on `<kind>-clear`. An alert it doesn't
+   *  claim is told as an alert of an unknown kind. Each kind is classed by
+   *  one extension; the home's own kinds are not classed. */
+  registerNoticeHomeClass(kind: string, homeClass: NoticeHomeClass): void;
 }
 
 export type WebRouteHandler = (req: Request) => Response | Promise<Response>;
@@ -257,6 +269,8 @@ export interface ExtensionRegistry {
   webRoutes: Map<string, WebRouteHandler>;
   /** An extension runs private provider attempts (usePrivateProviderAttempts). */
   privateProviderAttempts: boolean;
+  /** By ops alert kind. */
+  noticeHomeClasses: Map<string, NoticeHomeClass>;
 }
 
 const WEB_ROUTE_PATH = /^(?!scripts\/)[\w-][\w.-]*(\/[\w-][\w.-]*)*$/;
@@ -285,7 +299,7 @@ export function freshStrategies(build: () => ContextStrategy): () => ContextStra
 export function emptyExtensionRegistry(): ExtensionRegistry {
   return {
     strategies: new Map(), modules: [], requestGuards: [], recipeValidators: [], webNotices: new Map(), webRoutes: new Map(),
-    privateProviderAttempts: false,
+    privateProviderAttempts: false, noticeHomeClasses: new Map(),
   };
 }
 
@@ -425,6 +439,24 @@ async function loadOneExtension(
       }
       registry.webRoutes.set(`scripts/${registry.webRoutes.size}.js`, async () =>
         new Response(await readFile(file), { headers: { 'content-type': 'text/javascript; charset=utf-8', 'cache-control': 'no-cache' } }));
+    },
+    registerNoticeHomeClass(kind, homeClass) {
+      if (typeof kind !== 'string' || !kind.trim() || kind.endsWith('-clear')) {
+        throw new Error(`extension "${name}": registerNoticeHomeClass requires an ops alert kind that doesn't end in "-clear", got ${JSON.stringify(kind)}`);
+      }
+      if (NOTICE_HOME_RESERVED_NAMES.includes(kind)) {
+        throw new Error(`extension "${name}": registerNoticeHomeClass("${kind}"): the service home tells that kind itself`);
+      }
+      if (!homeClass || typeof homeClass.classify !== 'function' || typeof homeClass.text !== 'function' ||
+          (homeClass.clear !== undefined && typeof homeClass.clear !== 'function') ||
+          (homeClass.covers !== undefined && typeof homeClass.covers !== 'function')) {
+        throw new Error(`extension "${name}": registerNoticeHomeClass("${kind}") requires a class with classify and text functions ` +
+          '(and clear and covers, if given, as functions)');
+      }
+      if (registry.noticeHomeClasses.has(kind)) {
+        throw new Error(`extension "${name}": a service home class for ops alert kind "${kind}" is already registered`);
+      }
+      registry.noticeHomeClasses.set(kind, homeClass);
     },
   };
 

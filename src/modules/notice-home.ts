@@ -9,6 +9,8 @@ import { SHUTDOWN_BUDGET_EXHAUSTED, ZulipHomeDelivery,
   type HomeBackend, type HomeOutcome } from './notice-home-zulip.js';
 import { MODEL_NAME, longWait, readWaits, safeStatedReason, statedReason, waitId,
   type StatedReason, type WaitListing } from './notice-home-waits.js';
+import { checkClassified, checkClear, type NoticeHomeAlert, type NoticeHomeClass, type NoticeHomeClassClear,
+  type NoticeHomeClassified, type NoticeHomeClassRecord, type NoticeHomeDetail } from './notice-home-classes.js';
 
 export const DEFAULT_HOME_SEND_TIMEOUT_MS = 5000;
 
@@ -26,6 +28,8 @@ const ATTESTATION = {
 // records carry only typed values (a model name, instants and a reason class);
 // their fixed text enters only the message. Unknown kinds still get distinct
 // incident keys and can be cleared by the original kind.
+// An extension's class (notice-home-classes.ts) names its own records and
+// keeps its own typed detail on them; its fixed text enters only the message.
 const ALERT_KINDS = [
   'hard-down', 'quota-spent', 'auth-expired', 'auth-rejected', 'auth-login-required',
   'provider-hold', 'context-refusal', 'mcpl-down', 'quota-unreadable', 'auth-expiring',
@@ -36,6 +40,10 @@ const ALERT_KINDS = [
   'unknown-alert-kind',
 ] as const;
 type AlertKind = typeof ALERT_KINDS[number];
+/** The name of an extension class's records (NoticeHomeClassified.name). */
+type ClassName = string & { readonly classNameOf?: never };
+/** The home's own names: never an extension class's. */
+export const NOTICE_HOME_RESERVED_NAMES: readonly string[] = [...ALERT_KINDS, 'startup-observation', 'status-change'];
 // AF 0.35.1 emits completed before reporting refusal and without a stop reason.
 // It signals a successful turn, which closes these kinds (AF emits no source
 // clear for them), but not that a main refusal has ended. No turn closes
@@ -60,6 +68,9 @@ const incidentKey = (kind: string | null, subject: Subject) => digest(JSON.strin
 const subjectKey = (subject: Subject) => digest(JSON.stringify(subject));
 /** A provider wait's identity: one per agent and model. */
 const waitKey = (agent: string, model: string) => incidentKey('provider-wait', JSON.stringify([agent, model]));
+/** An extension class's identities: an object digest, never equal to a raw kind's array digest, so an alert
+ * (or clear) of another kind, or one the class doesn't claim, never coalesces with or closes them. */
+const classKey = (kind: string, identity: string, subject: Subject) => digest(JSON.stringify({ homeClass: kind, identity, subject }));
 /** The producer's fixed supersession message (credential monitor). A
  * superseding clear marks the incident; the successor's alert ends it, not a recovery. */
 export const supersedingClear = (message: unknown): boolean => typeof message === 'string' && /^superseded by /.test(message);
@@ -105,14 +116,18 @@ function refusalNotice(kind: AlertKind, data: Record<string, unknown> | null): R
 }
 /** Known subjects can appear verbatim, including MCP server IDs from the
  * runtime overlay (see subjectLabel). */
-interface TrackedIncident { id: string; kind: AlertKind; subject: string }
+interface TrackedIncident { id: string; kind: AlertKind | ClassName; subject: string }
 interface Tracking { activeIncidents: TrackedIncident[]; forgottenActive: number }
+/** An incident of an extension class: its registered kind, identity and latest detail. */
+interface ClassIncident { kind: string; identity: string; detail?: NoticeHomeDetail }
 interface ActiveIncident {
-  key: string; id: string; kind: AlertKind; subject: string;
+  key: string; id: string; kind: AlertKind | ClassName; subject: string;
   /** Digest of the raw subject, so an ended agent's incidents can be found. */
   subjectKey: string;
   /** Successor's incident key from a superseding clear; that successor's alert closes this incident. */
   supersededBy?: string;
+  /** Only an extension class's incident. */
+  homeClass?: ClassIncident;
 }
 /** One provider wait this home has announced, as last shown. A model name, instants and a reason class: no provider text. */
 interface TrackedWait {
@@ -136,9 +151,10 @@ interface HomeRecord {
   incidentKey: string | null;
   subject: string | null; // Null only for status records.
   instanceId: string;
-  kind: AlertKind | 'startup-observation' | 'status-change';
+  kind: AlertKind | ClassName | 'startup-observation' | 'status-change';
   tracking?: Tracking; // Only status records.
   wait?: WaitDetail; // Only provider-wait records read from the framework's listing.
+  detail?: NoticeHomeDetail; // Only an extension class's records: its typed detail.
   forgotten?: true; // Only the last incident record of a capacity-forgotten identity.
   source: SourceRef;
   lastSource: SourceRef;
@@ -180,6 +196,12 @@ async function syncDirectory(path: string): Promise<void> {
   try { await dir.sync(); } finally { await dir.close(); }
 }
 
+/** A class that failed is told on the host's console, by its kind; the alert is then told as an unknown kind's. */
+function classFailed(kind: string, what: string, error: unknown): void {
+  console.error(`[notices:home] the extension class for ops alert kind ${JSON.stringify(kind.slice(0, 128))} failed in ${what}: ` +
+    `${error instanceof Error ? error.message : String(error)}`);
+}
+
 export class NoticeHome {
   private readonly journal: HomeJournal;
   private chain: Promise<void> = Promise.resolve();
@@ -200,8 +222,9 @@ export class NoticeHome {
   /** Hints from the last journal; never proof of a live wait and never replayed on their own. */
   private restartWaits = new Map<string, StatedReason | null>();
 
+  /** `classes`: extensions' classes of ops alerts, by the kind each was registered for. */
   constructor(private readonly binding: NoticeHomeConfig, private readonly runtime: HomeRuntime,
-    private readonly now: () => number) {
+    private readonly now: () => number, private readonly classes: ReadonlyMap<string, NoticeHomeClass> = new Map()) {
     validateNoticeHome(binding);
     this.binding = Object.freeze({ ...binding });
     this.runtime = Object.freeze({ ...runtime });
@@ -258,8 +281,15 @@ export class NoticeHome {
     const clear = rawKind?.endsWith('-clear') ?? false;
     const base = clear ? rawKind!.slice(0, -6) : rawKind;
     const successor = clear ? successorKind(event.message) : null;
-    const kind = oneOf(ALERT_KINDS, base) ? base : 'unknown-alert-kind';
     const data = event.data && typeof event.data === 'object' ? event.data as Record<string, unknown> : null;
+    // An alert of a kind an extension classes, as its class reads it.
+    const view: NoticeHomeAlert | null = type === 'ops:alert' && rawKind !== null ? {
+      kind: rawKind, agentName: rawSubject, message: typeof event.message === 'string' ? event.message : '',
+      ...(data && !Array.isArray(data) ? { data } : {}),
+    } : null;
+    const classified = view && !clear ? this.classify(view) : null;
+    const classClear = view && clear ? this.classClear(base!, view) : null;
+    const kind: AlertKind | ClassName = classified?.name ?? (oneOf(ALERT_KINDS, base) ? base : 'unknown-alert-kind');
     // AF 0.35.1 also emits per-agent provider-wait; only the unreadable
     // wait store uses the all-models marker with no expiration.
     const frameworkWide = type === 'ops:alert' && (
@@ -281,8 +311,8 @@ export class NoticeHome {
       until: waitData.until === null ? null : typeof waitData.until === 'string' && Number.isFinite(Date.parse(waitData.until)) ? Date.parse(waitData.until) : undefined,
       reason: statedReason(event.message, waitData.model) } : undefined;
     const readWaitsNow = ownWaitAlert || (mine && turnCloses !== null) || boundServerObserved;
-    const alertKey = type === 'ops:alert' ? incidentKey(base, subject) : null;
-    const refusal = alertKey !== null && !clear ? refusalNotice(kind, data) : undefined;
+    const alertKey = type === 'ops:alert' ? (classified ? classKey(rawKind!, classified.identity!, subject) : incidentKey(base, subject)) : null;
+    const refusal = alertKey !== null && !clear && !classified ? refusalNotice(kind as AlertKind, data) : undefined;
     const successorKey = type === 'ops:alert' && successor !== null ? incidentKey(successor, subject) : null;
     const who = alertKey !== null ? { subject: this.subjectLabel(subject, alertKey), subjectKey: subjectKey(subject) } : null;
     const endedKey = ended ? subjectKey(subject) : null;
@@ -295,10 +325,18 @@ export class NoticeHome {
       // A turn that ends is no reason to try an undelivered warning again; an alert or the destination's return is.
       const waits = readWaitsNow ? await this.reconcileWaits(source, at, alerted, ownWaitAlert || boundServerObserved) : undefined;
       if (waits?.changed) reportStatus = true;
-      if (alertKey !== null) {
+      if (classified?.mode === 'announcement') {
+        // One post per alert, no clear, never tracked: it does not change the status view.
+        await this.announce(rawKind!, classified, alertKey!, who!.subject, source, sourceId, at);
+      } else if (classClear) {
+        reportStatus = await this.closeClass(base!, classClear, alertKey!, subject, source, sourceId, at) || reportStatus;
+      } else if (view && !clear && !classified && rawSubject !== null && this.covered(view, subjectKey(subject))) {
+        // Already told by an extension class's tracked incident of the same agent.
+      } else if (alertKey !== null) {
         // An alert whose wait the listing shows is told by that wait's own notice, not by a second, bare one.
         reportStatus = !(ownWaitAlert && waits?.matched) &&
-          await this.alert(kind, alertKey, clear, source, sourceId, at, successorKey, who, refusal) || reportStatus;
+          await this.alert(kind, alertKey, clear, source, sourceId, at, successorKey, who, refusal,
+            classified ? { kind: rawKind!, identity: classified.identity!, detail: classified.detail } : undefined) || reportStatus;
       } else if (endedKey !== null) reportStatus = await this.endSubject(endedKey, source, sourceId, at) || reportStatus;
       else {
         // A bare provider-wait incident (an alert the listing did not match) has no source clear: a turn of
@@ -474,10 +512,11 @@ export class NoticeHome {
     await syncDirectory(this.runtime.directory);
   }
 
-  /** Report status when tracking changes or an earlier unsent incident first delivers. */
-  private async alert(kind: AlertKind, key: string, clear: boolean, source: SourceRef, sourceId: string, at: number,
+  /** Report status when tracking changes or an earlier unsent incident first delivers.
+   * `homeClass` only for an extension class's incident: its detail, or for a clear the clear's. */
+  private async alert(kind: AlertKind | ClassName, key: string, clear: boolean, source: SourceRef, sourceId: string, at: number,
     successorKey: string | null = null, who: { subject: string; subjectKey: string } | null = null,
-    refusal?: RefusalNotice): Promise<boolean> {
+    refusal?: RefusalNotice, homeClass?: ClassIncident): Promise<boolean> {
     const eventKey = digest(JSON.stringify([sourceId, key, clear]));
     if (this.journal.records.some((r) => r.eventKey === eventKey || r.lastEventKey === eventKey)) return false;
     let active = this.journal.active.find((a) => a.key === key);
@@ -513,7 +552,11 @@ export class NoticeHome {
         if (!active) return true;
       }
     }
-    if (!clear && !active) active = this.track(key, kind, subject, who?.subjectKey ?? '');
+    if (!clear && !active) active = this.track(key, kind, subject, who?.subjectKey ?? '', homeClass);
+    else if (!clear && active && homeClass) {
+      // A class's later alert of the same identity: its detail is the latest.
+      active.homeClass = homeClass;
+    }
     if (!clear) {
       const prior = [...this.journal.records].reverse().find((r) => r.incidentId === active!.id && r.phase === 'incident' &&
         r.outcome.state !== 'not-dispatched');
@@ -528,13 +571,15 @@ export class NoticeHome {
         return changed;
       }
     } else if (active) this.journal.active = this.journal.active.filter((a) => a !== active);
-    const sent = await this.publish({ phase: clear ? 'recovery-observed' : 'incident', incidentId: active?.id ?? null,
-      incidentKey: key, kind, subject, source, eventKey, at, refusal }) === 'sent';
+    const phase = clear ? 'recovery-observed' : 'incident';
+    const sent = await this.publish({ phase, incidentId: active?.id ?? null,
+      incidentKey: key, kind, subject, source, eventKey, at, refusal,
+      ...(homeClass ? this.classRecord(homeClass, phase, kind) : {}) }) === 'sent';
     return changed || (!clear && sent);
   }
 
   /** Starts tracking an identity, forgetting the oldest when the list is full. */
-  private track(key: string, kind: AlertKind, subject: string, subjectDigest: string): ActiveIncident {
+  private track(key: string, kind: AlertKind | ClassName, subject: string, subjectDigest: string, homeClass?: ClassIncident): ActiveIncident {
     if (this.journal.active.length >= MAX_ACTIVE) {
       const forgotten = this.journal.active.shift()!;
       // Compaction evicts older rows first once the identity is untracked,
@@ -547,7 +592,7 @@ export class NoticeHome {
       // A forgotten wait is no longer followed; if it still binds, the next look announces it afresh.
       if (this.journal.waits) this.journal.waits = this.journal.waits.filter(w => w.incidentId !== forgotten.id);
     }
-    const active: ActiveIncident = { key, id: randomUUID(), kind, subject, subjectKey: subjectDigest };
+    const active: ActiveIncident = { key, id: randomUUID(), kind, subject, subjectKey: subjectDigest, ...(homeClass ? { homeClass } : {}) };
     this.journal.active.push(active);
     return active;
   }
@@ -619,6 +664,97 @@ export class NoticeHome {
     return { changed, matched, nothingListed: listing.waits.length === 0 && listing.unnamed === 0 && !listing.everyModel };
   }
 
+  /** The class of an alert of a kind an extension classes, checked; null for any other alert, and for one the
+   * class doesn't claim, can't classify (it threw) or classifies into something the home can't keep. */
+  private classify(alert: NoticeHomeAlert): NoticeHomeClassified | null {
+    const homeClass = this.classes.get(alert.kind);
+    if (!homeClass) return null;
+    try {
+      const value = homeClass.classify(structuredClone(alert));
+      if (value === null) return null;
+      const checked = checkClassified(value, NOTICE_HOME_RESERVED_NAMES);
+      if (typeof checked === 'string') throw new Error(checked);
+      return checked;
+    } catch (error) {
+      classFailed(alert.kind, 'classify', error);
+      return null;
+    }
+  }
+
+  /** What a `<kind>-clear` of a kind an extension classes closes, checked; null when the class claims no clear. */
+  private classClear(kind: string, alert: NoticeHomeAlert): NoticeHomeClassClear | null {
+    const homeClass = this.classes.get(kind);
+    if (!homeClass?.clear) return null;
+    try {
+      const value = homeClass.clear(structuredClone(alert));
+      if (value === null) return null;
+      const checked = checkClear(value);
+      if (typeof checked === 'string') throw new Error(checked);
+      return checked;
+    } catch (error) {
+      classFailed(kind, 'clear', error);
+      return null;
+    }
+  }
+
+  /** Whether a tracked incident of an extension class, of the same subject, already tells `alert`. */
+  private covered(alert: NoticeHomeAlert, subjectDigest: string): boolean {
+    for (const incident of this.journal.active) {
+      const homeClass = incident.homeClass && this.classes.get(incident.homeClass.kind);
+      if (!homeClass?.covers || incident.subjectKey !== subjectDigest) continue;
+      try {
+        if (homeClass.covers(structuredClone(alert), structuredClone({ phase: 'incident', name: incident.kind,
+          identity: incident.homeClass!.identity, ...(incident.homeClass!.detail !== undefined ? { detail: incident.homeClass!.detail } : {}) })) === true) return true;
+      } catch (error) {
+        classFailed(incident.homeClass!.kind, 'covers', error);
+      }
+    }
+    return false;
+  }
+
+  /** A class's record fields: its detail, kept, and its fixed text, posted. */
+  private classRecord(homeClass: ClassIncident, phase: NoticeHomeClassRecord['phase'], name: string):
+    { detail?: NoticeHomeDetail; notice?: string } {
+    let notice: string | undefined;
+    try {
+      const text = this.classes.get(homeClass.kind)?.text(structuredClone({ phase, name, identity: homeClass.identity,
+        ...(homeClass.detail !== undefined ? { detail: homeClass.detail } : {}) }));
+      if (text !== null && text !== undefined && typeof text !== 'string') throw new Error('it returned something other than text or null');
+      if (text) notice = text.slice(0, 4000);
+    } catch (error) {
+      classFailed(homeClass.kind, 'text', error);
+      notice = 'The notice for this record could not be built; see the host log.';
+    }
+    return { ...(homeClass.detail !== undefined ? { detail: homeClass.detail } : {}), ...(notice ? { notice } : {}) };
+  }
+
+  /** One post for an announcement of an extension class. Only a replay of the same trace is deduplicated. */
+  private async announce(kind: string, classified: NoticeHomeClassified, key: string, subject: string, source: SourceRef,
+    sourceId: string, at: number): Promise<void> {
+    const eventKey = digest(JSON.stringify([sourceId, key, false]));
+    if (this.journal.records.some((r) => r.eventKey === eventKey || r.lastEventKey === eventKey)) return;
+    await this.publish({ phase: 'incident', incidentId: null, incidentKey: key, kind: classified.name, subject, source, eventKey, at,
+      ...this.classRecord({ kind, identity: classified.identity!, detail: classified.detail }, 'incident', classified.name) });
+  }
+
+  /** A clear an extension class claims: closes the class's tracked incidents it names, of the same subject, and
+   * then an alert of the kind tracked as unknown. Nothing is posted when none of them is tracked. */
+  private async closeClass(kind: string, clear: NoticeHomeClassClear, ordinaryKey: string, subject: Subject,
+    source: SourceRef, sourceId: string, at: number): Promise<boolean> {
+    const subjectDigest = subjectKey(subject);
+    const closing = this.journal.active.filter((a) => a.homeClass?.kind === kind && a.subjectKey === subjectDigest &&
+      (clear.closes === '*' || clear.closes.includes(a.homeClass.identity)));
+    if (!closing.length) return false;
+    let reportStatus = false;
+    for (const incident of closing) {
+      if (await this.alert(incident.kind, incident.key, true, source, sourceId, at, null, null, undefined,
+        { kind, identity: incident.homeClass!.identity, detail: clear.detail })) reportStatus = true;
+    }
+    const ordinary = this.journal.active.find((a) => a.key === ordinaryKey);
+    if (ordinary && await this.alert(ordinary.kind, ordinary.key, true, source, sourceId, at)) reportStatus = true;
+    return reportStatus;
+  }
+
   private async status(source: SourceRef, at: number): Promise<void> {
     const startup = source.type === 'startup';
     const tracking = { activeIncidents: this.journal.active.map(({ id, kind, subject }) => ({ id, kind, subject })),
@@ -630,8 +766,8 @@ export class NoticeHome {
   }
 
   private async publish(input: Pick<HomeRecord, 'phase' | 'incidentId' | 'incidentKey' | 'subject' | 'kind' | 'source' | 'eventKey' |
-    'tracking' | 'wait'> & { at: number; statusKey?: string; refusal?: RefusalNotice }): Promise<HomeOutcome['state']> {
-    const { at, statusKey, refusal, ...observation } = input;
+    'tracking' | 'wait' | 'detail'> & { at: number; statusKey?: string; refusal?: RefusalNotice; notice?: string }): Promise<HomeOutcome['state']> {
+    const { at, statusKey, refusal, notice: classNotice, ...observation } = input;
     const r: HomeRecord = { ...observation, id: randomUUID(), lastEventKey: input.eventKey, instanceId: this.instanceId,
       lastSource: input.source, observedAt: at, lastSeen: at, count: 1, outcome: { state: 'intent' } };
     this.journal.records.push(r);
@@ -642,15 +778,15 @@ export class NoticeHome {
     } else {
       await this.save();
       const attachment = JSON.stringify({ ...ATTESTATION, record: r });
-      const notice = waitText(r);
+      const notice = classNotice ?? waitText(r);
       const text = `[host service-home observation; ${ATTESTATION.verification}; self-echo ${ATTESTATION.selfEchoReadiness}]\n` +
         `${new Date(r.observedAt).toISOString()} ${r.phase}: ${r.kind}${r.subject === null ? '' : `; subject=${r.subject}`}\n` +
         // The blank line puts the category in its own Markdown paragraph, so a
         // backtick earlier in the message (e.g. an agent name ending in one)
         // cannot pair with the category's code span.
         (refusal ? `${refusal.heading ? `${refusal.heading}\n` : ''}\n${refusal.categoryLine}\n` : '') +
-        // A provider wait's fixed text, in paragraphs of its own for the same
-        // reason (its model is shown in a code span).
+        // An extension class's or a provider wait's fixed text, in paragraphs of
+        // its own for the same reason (a wait's model is shown in a code span).
         (notice ? `\n${notice}\n\n` : '') +
         `event=${r.id}; incident=${r.incidentId ?? 'not applicable'}; count=${r.count}\n` +
         (r.tracking ? `Tracked incidents: ${r.tracking.activeIncidents.map(a => `${a.id} ${a.kind} subject=${a.subject}`).join('; ') || 'none'}\n` +

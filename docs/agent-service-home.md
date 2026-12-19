@@ -265,6 +265,31 @@ are unreadable) no wait is taken as ended. A bare `provider-wait` incident of
 the agent closes at a turn end that finds nothing listed for it. Without the
 listing, a provider wait is the bare alert it was.
 
+### Alert kinds a recipe extension classes
+
+A recipe extension can class the ops alerts of a kind of its own for the home
+(`api.registerNoticeHomeClass(kind, homeClass)`, `src/modules/notice-home-classes.ts`);
+the home's own kinds can't be classed. The class reads each alert of that kind
+(its message and data, which never enter a post or the journal) and says what
+it is: a name of its own (shown in the `<phase>: <name>` line, the status and
+the journal, never one of the home's kinds), whether it is an incident or an
+announcement, which incident of the class it is (its identity, for the same
+agent), and a detail of plain JSON values (at most 4 KiB) kept on the record.
+An incident is tracked until the class's clear; another alert of the same
+identity counts on it without a new post. An announcement is posted once for
+each alert, is never tracked and changes no status. The class's identities
+are keyed apart from every raw kind, so an alert named like a class's name is
+an ordinary unknown kind of its own. A `<kind>-clear` the class claims closes
+the identities it names of the same agent, and an alert of the kind told as
+unknown with them; it posts nothing when none of them is tracked. While an
+incident of the class is tracked, the class may say that an alert of another
+kind for the same agent is already told by it, and that alert is not posted.
+The post adds the fixed text the class builds from the record's name,
+identity and detail (a recovery's from the clear's detail). An alert the
+class doesn't claim, and one it fails on or classes into something the home
+can't keep (said on the host's console), is told as an alert of an unknown
+kind.
+
 ## Journal, uncertainty and bounded retention
 
 Host-owned location: `$DATA_DIR/notice-home/<sha256(logicalAgent)>/journal.json`,
