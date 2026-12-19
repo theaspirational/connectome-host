@@ -15,6 +15,13 @@
 //
 // The error text is bounded: a provider can echo the whole rejected request
 // in its error body.
+//
+// Over a Responses adapter, a user-turn stream that completes with no
+// assistant text or tool call is reported as a failure (providerErrorCode
+// `empty_response`, not retryable) instead of a blank answer, with the
+// response kept on its error record. When nothing was streamed and the
+// provider's payload is itself empty, isEmptyProviderTurn tells it apart, so
+// EmptyResponseWakePolicy (empty-response-wake.ts) can continue it once.
 
 import type {
   ProviderAdapter,
@@ -26,6 +33,7 @@ import type {
 import { appendFileSync } from 'node:fs';
 import { describeError } from './logging-error-fields.js';
 import { serializeRecord } from './logging-record.js';
+import { MembraneError, OpenAIResponsesAPIAdapter } from '@animalabs/membrane';
 
 function summarizeRequest(request: ProviderRequest): Record<string, unknown> {
   const msgs = (request.messages ?? []) as Array<{ role?: string; content?: unknown }>;
@@ -66,6 +74,45 @@ function summarizeResponse(response: ProviderResponse, convention: ProviderAdapt
       ...(b?.type === 'tool_use' ? { name: b.name } : {}),
     })),
   };
+}
+
+// A formatter dropping unfamiliar output must not manufacture a wake.
+// Match the actual provider payload as well as the normalized blocks.
+function emptyProviderOutput(raw: unknown): boolean {
+  const r = raw as { status?: unknown; error?: unknown; incomplete_details?: unknown; output?: unknown } | undefined;
+  return r?.status === 'completed' && r.error == null && r.incomplete_details == null &&
+    Array.isArray(r.output) && r.output.every(item =>
+      (item?.status == null || item.status === 'completed') &&
+      (item?.type === 'reasoning' || (item?.type === 'message' && item.role === 'assistant' &&
+        Array.isArray(item.content) && item.content.every((part: { type?: unknown; text?: unknown }) =>
+          part?.type === 'output_text' && typeof part.text === 'string' && !part.text.trim()))));
+}
+
+class EmptyProviderTurn extends MembraneError {}
+
+/** Whether an error is a verified blank Responses turn (no streamed text, an empty completed payload). */
+export function isEmptyProviderTurn(error: Error): boolean {
+  return error instanceof EmptyProviderTurn;
+}
+
+// A successful terminal event can still contain no answer. The framework marks
+// the user's input answered on completion, so report this through its bounded
+// failure policy before it stores a blank assistant row. After a tool result,
+// silence can be deliberate (e.g. the tool already delivered the message).
+function checkResponsesTurn(response: ProviderResponse, streamedText: boolean): void {
+  if (response.stopReason !== 'end_turn' || !Array.isArray(response.content)) return;
+  const empty = response.content.every(block =>
+    block?.type === 'thinking' || block?.type === 'redacted_thinking' ||
+    (block?.type === 'text' && typeof block.text === 'string' && !block.text.trim()));
+  if (!empty) return;
+  const Failure = !streamedText && emptyProviderOutput(response.raw) ? EmptyProviderTurn : MembraneError;
+  throw new Failure({
+    type: 'server', providerErrorCode: 'empty_response', rawError: undefined,
+    message: 'Responses stream ended without assistant text or a tool call',
+    // No generic retries or delayed AF re-arms. Only EmptyResponseWakePolicy
+    // may continue a verified blank once, never a visible partial answer.
+    retryable: false,
+  });
 }
 
 export class LoggingProviderAdapter implements ProviderAdapter {
@@ -175,11 +222,26 @@ export class LoggingProviderAdapter implements ProviderAdapter {
     options?: ProviderRequestOptions,
   ): Promise<ProviderResponse> {
     const started = Date.now();
-    let response: ProviderResponse;
+    let response: ProviderResponse | undefined;
     try {
-      response = await this.inner.stream(request, callbacks, options);
+      if (this.inner instanceof OpenAIResponsesAPIAdapter &&
+          (request.messages.at(-1) as { role?: string } | undefined)?.role === 'user') {
+        let streamedText = false;
+        response = await this.inner.stream(request, {
+          ...callbacks,
+          onChunk(chunk) {
+            if (chunk.trim()) streamedText = true;
+            callbacks.onChunk(chunk);
+          },
+        }, options);
+        checkResponsesTurn(response, streamedText);
+      } else {
+        response = await this.inner.stream(request, callbacks, options);
+      }
     } catch (error) {
-      this.recordSafely('stream', request, started, { error });
+      // A rejected empty answer can still be billed. Keep the provider's
+      // usage and stop reason on its one error record.
+      this.recordSafely('stream', request, started, response ? { response, error } : { error });
       throw error;
     }
     this.recordSafely('stream', request, started, { response });

@@ -6,6 +6,7 @@ import { inspect } from 'node:util';
 import { MembraneError, OpenAIResponsesAPIAdapter, type ProviderRequest } from '@animalabs/membrane';
 import { CodexAppServerAuth, CodexSubscriptionAdapter, codexGateAuth, type CodexAppServerAuthConfig } from '../src/codex-subscription-adapter.js';
 import * as codexSubscription from '../src/codex-subscription-adapter.js';
+import { isEmptyProviderTurn, LoggingProviderAdapter } from '../src/logging-provider-wrapper.js';
 
 const originalFetch = globalThis.fetch;
 const originalBaseURL = process.env.CODEX_BASE_URL;
@@ -18,6 +19,66 @@ const request: ProviderRequest = { model: 'gpt-5.4', messages: [], maxTokens: 10
 const completed = () => new Response('data: {"type":"response.completed","response":{"status":"completed","output":[]}}\n\n');
 
 describe('Codex host integration', () => {
+  for (const prefix of ['', 'already visible']) {
+    test(`blank completion is non-transient, wake only without visible deltas (${prefix || 'none'})`, async () => {
+      const events = [
+        { type: 'response.output_text.delta', output_index: 0, content_index: 0, delta: prefix },
+        { type: 'response.completed', response: {
+          status: 'completed', output: [
+            { type: 'message', role: 'assistant', content: [{ type: 'output_text', text: '  \n' }] },
+          ],
+        } },
+      ];
+      globalThis.fetch = async () => new Response(events.map(e => `data: ${JSON.stringify(e)}\n\n`).join(''));
+      const wrapped = new LoggingProviderAdapter(new CodexSubscriptionAdapter({
+        authProvider: { getAccessToken: async () => 'fixture' },
+      }), '/dev/null');
+      const observed: string[] = [];
+      wrapped.onProviderSuccess = () => observed.push('success');
+      let wakeEligible = false;
+      wrapped.onProviderError = error => {
+        wakeEligible = error instanceof Error && isEmptyProviderTurn(error);
+        observed.push('error');
+      };
+      const turn = { ...request, messages: [{ role: 'user', content: 'Hello' }] };
+      await expect(wrapped.stream(turn, { onChunk: chunk => observed.push(chunk) }))
+        .rejects.toMatchObject({ type: 'server', providerErrorCode: 'empty_response', retryable: false });
+      expect(wakeEligible).toBe(!prefix);
+      expect(observed).toEqual(prefix ? [prefix, 'error'] : ['error']);
+    });
+  }
+
+  test('a skip_reply function call alongside empty text is a deliberate action', async () => {
+    const output = [
+      { type: 'message', role: 'assistant', content: [{ type: 'output_text', text: '' }] },
+      { type: 'function_call', name: 'skip_reply', call_id: 'skip1', arguments: '{}' },
+    ];
+    globalThis.fetch = async () => new Response('data: ' + JSON.stringify({
+      type: 'response.completed', response: { status: 'completed', output },
+    }) + '\n\n');
+    const wrapped = new LoggingProviderAdapter(new CodexSubscriptionAdapter({
+      authProvider: { getAccessToken: async () => 'fixture' },
+    }), '/dev/null');
+    const r = await wrapped.stream({ ...request, messages: [{ role: 'user', content: 'fixture' }] }, { onChunk() {} });
+    expect(r.stopReason).toBe('tool_use');
+    expect(r.content).toContainEqual(expect.objectContaining({ type: 'tool_use', name: 'skip_reply' }));
+  });
+
+  test('a blank answer after a tool result is not checked', async () => {
+    globalThis.fetch = async () => new Response('data: ' + JSON.stringify({
+      type: 'response.completed', response: { status: 'completed', output: [] },
+    }) + '\n\n');
+    const wrapped = new LoggingProviderAdapter(new CodexSubscriptionAdapter({
+      authProvider: { getAccessToken: async () => 'fixture' },
+    }), '/dev/null');
+    const r = await wrapped.stream({ ...request, messages: [
+      { role: 'user', content: 'fixture' },
+      { role: 'assistant', content: [{ type: 'tool_use', id: 't1', name: 'echo', input: {} }] },
+      { role: 'tool', content: [{ type: 'tool_result', tool_use_id: 't1', content: 'done' }] },
+    ] } as ProviderRequest, { onChunk() {} });
+    expect(r.stopReason).toBe('end_turn');
+  });
+
   test('bridges token refresh and the refreshed account ID to Membrane', async () => {
     const flags: boolean[] = [];
     const headers: Headers[] = [];

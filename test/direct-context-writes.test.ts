@@ -188,6 +188,13 @@ const ALLOWED: Array<{ file: string; call: string; count: number; why: string }>
       'else the primary, waking nobody. Only with no agent listed at all is that one written for none.',
   },
   {
+    file: 'src/empty-response-wake.ts',
+    call: 'storeOwnRow',
+    count: 1,
+    why: "The host's one wake after a verified blank provider turn, stored as the agent's own row from the error " +
+      'policy, before the retry of the same turn that carries it: it names its agent (audience, ownRowOf).',
+  },
+  {
     file: 'src/modules/subagent-module.ts',
     call: 'storeOwnRow',
     count: 7,
