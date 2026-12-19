@@ -108,6 +108,7 @@ import { generateSessionName, namingSummary } from './synesthete.js';
 import {
   adaptiveThinkingRefusal,
   type Recipe,
+  type RecipeOrigin,
   DEFAULT_RECIPE,
   envText,
   loadRecipeDetailed,
@@ -140,6 +141,7 @@ import { logKeepaliveEvent } from './cache-keepalive-log.js';
 import {
   freshStrategies, isolateTools, loadExtensions, requestGuardHooks, withToolIsolation, type ExtensionRegistry, type RequestGuard,
 } from './extensions.js';
+import { extensionRecipeFault } from './extension-recipe-check.js';
 import { QuotaMeter, AnthropicOAuthQuotaSource, CodexQuotaSource, quotaProviderHold } from './quota-meter.js';
 import { stopForSessionSwitch } from './session-switch-stop.js';
 import { failureHint } from './failure-hint.js';
@@ -991,13 +993,22 @@ async function main() {
   // and the fit is decided once on those, below, so a kept file can't refuse
   // a start that a read would have passed (and the read names what it did).
   const operator = await resolveRecipe();
-  const own = startOwnSettings(operator, config.dataDir);
+  // The extensions load from the operator's recipe (a resident's own settings
+  // change none of their entries), so their recipe validators check it, and
+  // each own setting, before anything else starts. Setup's conversation opens
+  // its terminal first, so their boot lines go to its error log.
+  if (noTui && !batch && operator.recipe.modules?.setup === true) earlyTerminal = openReadlineTerminal(config.dataDir, shownPrompt);
+  const extensions = await loadExtensions(operator.recipe);
+  const extensionFault = (recipe: Recipe, origin: RecipeOrigin): string | undefined => extensionRecipeFault(extensions, recipe, origin, resolveModel(recipe));
+  const refusedByExtension = extensionFault(operator.recipe, operator.origin);
+  if (refusedByExtension !== undefined) throw new StartRefusal(refusedByExtension);
+  const own = startOwnSettings(operator, config.dataDir, extensions.recipeValidators.length > 0 ? extensionFault : undefined);
   for (const line of own.log) console.log(line);
   const recipe = own.check.recipe;
   // An access whose home this host has none of is refused here, as soon as
-  // the recipe is known: before the model-facts read, the session migration,
-  // extensions and the binding probe. A supervised restart then costs nothing
-  // but this line. A home spelt wrong (a URL, whitespace) leaves this check out, so that
+  // the recipe is known: before the model-facts read, the session migration
+  // and the binding probe (a recipe's extensions have loaded, to check it). A
+  // supervised restart then costs nothing but this line and their import. A home spelt wrong (a URL, whitespace) leaves this check out, so that
   // the module's own refusal of the home speaks, not a right access blamed for it.
   const identityHomes = identityHomesForStartCheck(recipe.modules?.identity, process.env.IDENTITY_HOME);
   if (identityHomes !== undefined) {
@@ -1076,6 +1087,7 @@ async function main() {
         operator,
         start: own.check,
         dataDir: config.dataDir,
+        ...(extensions.recipeValidators.length > 0 ? { more: extensionFault } : {}),
         running: {
           name: agentName,
           proseRouting: agent?.proseRouting,
@@ -1289,10 +1301,7 @@ async function main() {
   }
   const agentName = resolved.name;
 
-  // Loaded before the Membrane, which runs their request guards; setup's
-  // conversation opens its terminal first, so their boot lines go to its error log.
-  if (noTui && !batch && recipe.modules?.setup === true) earlyTerminal = openReadlineTerminal(config.dataDir, shownPrompt);
-  const extensions = await loadExtensions(recipe);
+  // The extensions loaded above, before the Membrane, which runs their request guards.
   activeRequestGuards = extensions.requestGuards;
   const membrane = new Membrane(adapter, {
     // Only with a guard: membrane reports a hooked round's fidelity as unknown.
