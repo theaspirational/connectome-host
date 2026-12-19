@@ -208,6 +208,11 @@ export class BundleMemoryModule implements Module {
     });
   }
 
+  /** The framework this module was given, until it stops (the Memory Review hold routes read the agents through it). */
+  get currentFramework(): AgentFramework | null {
+    return this.framework;
+  }
+
   setFramework(framework: AgentFramework): void {
     this.framework = framework;
     const singleAgent = framework.getAllAgents?.();

@@ -28,8 +28,8 @@ import type {
 } from './types.js';
 import { isReviewWriteOrigin, type ReviewWriteOrigin, type ReviewWriteTrigger } from './write-origin.js';
 import { MAX_IDLE_REVIEW_FOLDED, ORDINARY_REVIEW_PLAN_UPDATES, type ResolvedIdleReviewConfig } from './types.js';
-import type { GateViolation } from '../../src/private-messages-gate.js';
-import type { ReviewConfirmedWrites } from '../../src/web/review-start-notice.js';
+import type { ReviewConfirmedWrites } from './notices/review-start-notice.js';
+import { READER_CLIENT_TOOL_CALL_CAUSE } from './host-private-attempts.js';
 import type { BundleMemoryCoordinator } from './coordinator.js';
 import { buildAtomicUnits } from './cut-planner.js';
 import { noteId, noteTree } from './notes-scope.js';
@@ -64,7 +64,7 @@ import {
   type RoundFidelity,
   type RequestTokenEstimator,
 } from './native-review.js';
-import { OKFY_WRITE_REFUSAL_DETAILS } from '../../src/web/review-detail-vocabulary.js';
+import { OKFY_WRITE_REFUSAL_DETAILS } from './notices/review-detail-vocabulary.js';
 import {
   DEFAULT_REVIEW_PROMPTS, REVIEW_PROMPT_SPECS, REVIEW_WRITE_REFUSAL_CODES, ReviewPrompts,
 } from './review-prompts.js';
@@ -2861,7 +2861,7 @@ function dnaUnavailableDetail(code: 'missing' | 'link' | 'layout' | 'empty' | 'h
  * the private Messages reader refused at its block start: the gate's own
  * fixed code, never a tool name, id or input.
  */
-const READER_TOOL_CALL_CAUSE = `reader-${'client-tool-call' satisfies GateViolation}`;
+const READER_TOOL_CALL_CAUSE = READER_CLIENT_TOOL_CALL_CAUSE;
 
 /** The correction "why" for a fixed code (prompts.corrections.why.<code>), or the Host's general one. */
 function correctionWhy(p: ReviewPrompts, code: string, maxUpdates: number): string {

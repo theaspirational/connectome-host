@@ -4,7 +4,7 @@ import { randomUUID } from 'node:crypto';
 import { writableMemoryId, type ReviewMemory } from './okfy.js';
 import type { Sequence } from '@animalabs/context-manager';
 import type { Membrane } from '@animalabs/membrane';
-import type { ProviderRoute, ProviderRouteSpec } from '../../src/provider-route.js';
+import type { ProviderRoute, ProviderRouteSpec } from './host-api.js';
 import type { CompileRead, PrivateMainRoundOpener } from './native-review.js';
 import type { PrivateTailCompactor } from './review-compaction.js';
 import type {
@@ -25,9 +25,9 @@ import {
   reviewPassCategory,
   reviewPassText,
   type ReviewPassCategory,
-} from '../../src/web/review-pass-notice.js';
-import { REVIEW_EVIDENCE_INCOMPLETE_KIND, reviewEvidenceText } from '../../src/web/review-evidence-notice.js';
-import { currentPrivateProviderAttempt } from '../../src/private-provider-attempt.js';
+} from './notices/review-pass-notice.js';
+import { REVIEW_EVIDENCE_INCOMPLETE_KIND, reviewEvidenceText } from './notices/review-evidence-notice.js';
+import { currentPrivateProviderAttempt } from './host-private-attempts.js';
 import { DEFAULT_REVIEW_PROMPTS, ReviewPrompts } from './review-prompts.js';
 
 export const DEFAULT_REVIEW_WRITE_ALERT_KIND = 'bundle-review-write-uncertain';
@@ -528,7 +528,7 @@ export class BundleMemoryCoordinator {
    * uncertain write). A credited no_change whose latest read of some
    * requested concepts was truncated (`stage.truncatedReads`) is named once,
    * on the Host log and as its own fixed-text notice (counts only:
-   * src/web/review-evidence-notice.ts). Not a provider event or Chronicle
+   * notices/review-evidence-notice.ts). Not a provider event or Chronicle
    * write; not persisted.
    */
   recordNativeReviewPass(

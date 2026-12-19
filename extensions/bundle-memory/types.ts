@@ -1,13 +1,27 @@
 import { resolveReviewPrompts } from './review-prompts.js';
-import { resolvePilotZulip, type PilotZulip } from '../../src/pilot-review-itinerary.js';
 import {
   DEFAULT_NATIVE_SUFFIX_RESERVE_TOKENS,
   DEFAULT_READ_BEFORE_WRITE_LIMITS,
   NATIVE_LOOKUP_ROUND_ALLOWANCE_TOKENS,
   defaultLookupReserveTokens,
-} from '../../src/bundle-memory-review-room.js';
+} from './review-room.js';
 import type { Sequence } from '@animalabs/context-manager';
 import { resolveOrdinaryConnectors, type ResolvedOrdinaryConnectors } from './ordinary-connectors.js';
+
+/** The Pilot Review itinerary's one Zulip stream and topic (nativeReview.pilotZulip). */
+export type PilotZulip = Readonly<{ channelId: string; topic: string }>;
+
+export function resolvePilotZulip(value: unknown): PilotZulip | undefined {
+  if (value === undefined) return;
+  const route = value as Partial<PilotZulip> | null;
+  if (!route || typeof route !== 'object' || Array.isArray(route) || Object.keys(route).length !== 2 ||
+      !Object.hasOwn(route, 'channelId') || !Object.hasOwn(route, 'topic') || typeof route.channelId !== 'string' ||
+      !/^zulip:(?!dm:)[^*\r\n]+$/.test(route.channelId) || route.channelId !== route.channelId.trim() ||
+      typeof route.topic !== 'string' || !route.topic.trim() || route.topic !== route.topic.trim()) {
+    throw new Error('bundle-memory nativeReview.pilotZulip requires a literal Zulip stream channelId and topic');
+  }
+  return { channelId: route.channelId, topic: route.topic };
+}
 
 export interface ReadBeforeWriteConfig {
   /** Explicitly opt into mandatory Read-Before-Write Memory Review (default: false). */
@@ -35,7 +49,7 @@ export type ResolvedReadBeforeWriteConfig =
       maxShowChars: number;
     };
 
-// One definition with the recipe loader's v1 Review-room check (src/recipe.ts).
+// One definition with the recipe validator's v1 Review-room check (recipe-checks.ts).
 export {
   DEFAULT_READ_BEFORE_WRITE_LIMITS,
   DEFAULT_NATIVE_SUFFIX_RESERVE_TOKENS,
@@ -310,7 +324,7 @@ export interface NativeReviewConfig {
    * With v1GapReview: the model of the late Review, and with v1GapReviewProvider another provider than the
    * agent's (one of the Host's provider names). Neither set: the agent's own provider and model. The Host
    * builds the route with its own adapter classes and the credentials of its environment
-   * (src/provider-route.ts). No endpoint can be named here: each provider's endpoint is its own default or
+   * (the host's provider-route.ts, ModuleFactoryContext.providerRoute). No endpoint can be named here: each provider's endpoint is its own default or
    * the one the environment gives beside its key. A route that is not there leaves the gaps open and says
    * why: the agent's own route is never used in its place. Ordinary requests and ordinary Reviews never
    * use this route.
@@ -537,7 +551,7 @@ export interface NativeReviewConfig {
    * row stored after such a stop makes recovery look once more. A recipe whose floor(70%) cap is not below that room
    * (contextBudgetTokens - maxTokens) is refused at load, and so is one whose
    * cap plus the suffix, output (at least the reply allowance) and lookup
-   * reserves exceeds the Review ceiling (src/bundle-memory-review-room.ts).
+   * reserves exceeds the Review ceiling (review-room.ts).
    *
    * Where the pressure view (reviewed rows kept as context) is over the Review
    * ceiling, the episode reviews the unreviewed rows after the credited

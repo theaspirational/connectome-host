@@ -65,8 +65,8 @@ import type { AnsweredRequestReceipt } from '@animalabs/agent-framework';
 import { OPERATION_ID_RE, digest as sha256Text } from './okfy.js';
 import type { BundleMemoryCoordinator, NativeReviewPassCode, NativeReviewPassStage } from './coordinator.js';
 import { buildAtomicUnits, checkCutAt, getToolResultIds, getToolUseIds, type CutAtBlocker } from './cut-planner.js';
-import { isPrivateAttemptViewSupported } from '../../src/private-provider-attempt.js';
-import { effectiveNativeOutputReserveTokens } from '../../src/bundle-memory-review-room.js';
+import { isPrivateAttemptViewSupported } from './host-private-attempts.js';
+import { effectiveNativeOutputReserveTokens } from './review-room.js';
 import { fitLookupLimits, type LookupLimits } from './lookup-room.js';
 import {
   REVIEW_FAILED_KIND,
@@ -79,7 +79,7 @@ import {
   type ReviewFailedCause,
   type ReviewStallCause,
   type ReviewStartReason,
-} from '../../src/web/review-start-notice.js';
+} from './notices/review-start-notice.js';
 import { MAX_REVIEW_WRITE_JOURNAL_OPS } from './types.js';
 import { compactionWindowTokens, renderCompactionNote, type CompactionSpanMessage, type NativeReviewCompaction } from './review-compaction.js';
 import {
@@ -3375,7 +3375,7 @@ export class BundleMemoryStrategy implements ContextStrategy {
 
   /**
    * v1AutoStart: one ops notice per pass that actually began, with its fixed
-   * reason (src/web/review-start-notice.ts). Best effort: not awaited, and
+   * reason (notices/review-start-notice.ts). Best effort: not awaited, and
    * no delivery fault reaches the pass or its result.
    */
   private announceAutoStart(reason: ReviewStartReason): void {

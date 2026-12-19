@@ -23,7 +23,7 @@
  * answer needs whole-span exposure proof (proveNativeExposure). Only a
  * single note plan can proceed to the guarded Read-Before-Write path.
  * Each round runs in
- * a private provider attempt (src/private-provider-attempt.ts), so the Host
+ * a private provider attempt (the host's, host-private-attempts.ts), so the Host
  * provider log records it head-only; a Membrane the Host did not register as
  * a supported view is declined before anything is sent.
  *
@@ -54,7 +54,7 @@ import {
   type PrivateCompletionEvidence,
   type PrivateProviderAttempt,
   type ReportedInputTransformation,
-} from '../../src/private-provider-attempt.js';
+} from './host-private-attempts.js';
 import type { ResolvedNativeReviewConfig } from './types.js';
 
 export const NATIVE_REVIEW_BUDGET_ALERT_KIND = 'bundle-native-review-budget';

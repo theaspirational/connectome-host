@@ -1,4 +1,4 @@
-import type { ExtensionApi } from '../../src/extensions.js';
+import type { ExtensionApi, OpsAlertView, WebNotice } from './host-api.js';
 import type { McplServerConfig } from '@animalabs/agent-framework';
 import { refuseRemovedReviewModes, resolveBundleMemoryConfig } from './types.js';
 import { BundleMemoryCoordinator, resolveLateReviewRoute } from './coordinator.js';
@@ -7,6 +7,12 @@ import { BundleMemoryModule } from './module.js';
 import { isolateMemoryTools } from './dispatch.js';
 import { openReviewMemory } from './okfy.js';
 import { refuseReviewRoundWithoutItsImages } from './native-review.js';
+import { bindHostPrivateAttempts } from './host-private-attempts.js';
+import { bundleMemoryRecipeFault } from './recipe-checks.js';
+import { REVIEW_HOLDS_ROUTE, REVIEW_RECONCILE_ROUTE, reviewHoldsRoute, reviewReconcileRoute, type ReviewHoldFramework } from './review-hold-routes.js';
+import { REVIEW_BUDGET_KIND, REVIEW_OVER_LIMIT_KIND, reviewBudgetNotice, withReviewBudgetText } from './notices/review-budget-notice.js';
+import { REVIEW_PASS_FAILED_KIND, REVIEW_WRITE_UNCERTAIN_KIND, withReviewPassText } from './notices/review-pass-notice.js';
+import { REVIEW_FAILED_KIND, REVIEW_FINISHED_KIND, REVIEW_STARTED_KIND, withReviewEpisodeText } from './notices/review-start-notice.js';
 
 export { BundleMemoryCoordinator, DEFAULT_REVIEW_WRITE_ALERT_KIND, type UnreconciledReviewWrite } from './coordinator.js';
 export {
@@ -58,6 +64,28 @@ export function register(api: ExtensionApi, rawConfig: Record<string, unknown>):
   refuseRemovedReviewModes(resolved);
   const coordinator = new BundleMemoryCoordinator(resolved);
 
+  // The native Review's rounds run as the host's private provider attempts. A host without them
+  // leaves them unbound: no Membrane is then a supported view, and the Review declines before sending.
+  if (resolved.nativeReview.enabled && typeof api.usePrivateProviderAttempts === 'function') {
+    bindHostPrivateAttempts(api.usePrivateProviderAttempts());
+  }
+  api.registerRecipeValidator(bundleMemoryRecipeFault);
+  // Review budget/exposure, pass-failure and episode notices reach the Web UI's clients as fixed text, figures and codes only.
+  for (const kind of [REVIEW_BUDGET_KIND, REVIEW_OVER_LIMIT_KIND]) {
+    api.registerWebNotice(kind, (alert) => {
+      const budget = reviewBudgetNotice(alert.kind, alert.data);
+      // A Review pass crossing the configured limit is the service home's warning, not a strip row;
+      // the ordinary admission hold and exposure-withheld credit are warnings; a blocked Review is an error.
+      return rendered(alert, withReviewBudgetText, budget?.decision === 'crossing' ? { strip: false }
+        : budget?.decision === 'blocked' ? { tone: 'error' } : {});
+    });
+  }
+  api.registerWebNotice(REVIEW_PASS_FAILED_KIND, (alert) => rendered(alert, withReviewPassText));
+  api.registerWebNotice(REVIEW_WRITE_UNCERTAIN_KIND, (alert) => rendered(alert, withReviewPassText), { clear: true });
+  for (const kind of [REVIEW_STARTED_KIND, REVIEW_FINISHED_KIND, REVIEW_FAILED_KIND]) {
+    api.registerWebNotice(kind, (alert) => rendered(alert, withReviewEpisodeText));
+  }
+
   api.registerRequestGuard(raw => coordinator.assertProviderPack(raw));
   api.registerRequestGuard(refuseReviewRoundWithoutItsImages);
   api.registerStrategy('bundle-memory', (ctx) => {
@@ -70,20 +98,53 @@ export function register(api: ExtensionApi, rawConfig: Record<string, unknown>):
   });
 
   let reviewServer: McplServerConfig | undefined;
+  /** The Web UI's configured basicAuth user name, read from the recipe the host runs; undefined where none is configured. */
+  let operatorName: string | undefined;
   api.registerToolIsolation((recipe, servers, storePath) => {
     const { reviewServer: config, ...isolated } = isolateMemoryTools(recipe, servers, resolved.bundlePath, storePath, resolved.ordinaryConnectors);
     reviewServer = config;
     coordinator.historySearchAvailable = Boolean(recipe.modules?.history);
+    const webui = recipe.modules?.webui as { basicAuth?: { username?: unknown } | null } | undefined;
+    operatorName = typeof webui === 'object' && webui !== null && typeof webui.basicAuth?.username === 'string'
+      ? webui.basicAuth.username : undefined;
     return isolated;
   });
+  let module: BundleMemoryModule | undefined;
   api.registerModule((ctx) => {
     // nativeReview.v1GapReviewProvider / v1GapReviewModel: the Host opens the route; without the options it is not asked.
     coordinator.bindLateReviewRoute(resolveLateReviewRoute(resolved.nativeReview, ctx.providerRoute));
-    return new BundleMemoryModule(coordinator, () => {
+    module = new BundleMemoryModule(coordinator, () => {
       if (!reviewServer) throw new Error('bundle-memory requires a validated tool isolation configuration');
       return openReviewMemory(reviewServer);
     });
+    return module;
   });
+  // The operator's Memory Review write-hold workflow (review-hold-routes.ts).
+  const holds = {
+    framework: () => (module?.currentFramework ?? null) as ReviewHoldFramework | null,
+    operatorName: () => operatorName,
+  };
+  api.registerWebRoute(REVIEW_HOLDS_ROUTE, reviewHoldsRoute(holds));
+  api.registerWebRoute(REVIEW_RECONCILE_ROUTE, reviewReconcileRoute(holds));
+}
+
+/**
+ * The Web UI notice for one alert: what `rewrite` makes of it as an `ops:alert` trace (fixed text and
+ * allowlisted data), with `display`; null where `rewrite` leaves it as its producer sent it.
+ */
+function rendered(
+  alert: OpsAlertView,
+  rewrite: <E extends { type: string; [k: string]: unknown }>(event: E) => E,
+  display: Pick<WebNotice, 'tone' | 'strip'> = {},
+): WebNotice | null {
+  const event = { type: 'ops:alert', kind: alert.kind, agentName: alert.agentName, message: alert.message, data: alert.data };
+  const out = rewrite(event);
+  if (out === event) return null;
+  return {
+    message: typeof out.message === 'string' ? out.message : '',
+    ...(out.data !== undefined ? { data: out.data as Record<string, unknown> } : {}),
+    ...display,
+  };
 }
 
 export default register;

@@ -1,9 +1,9 @@
 /**
  * Bundle Memory native Review reserve defaults and the v1 Review-room
- * figures, shared by the recipe loader (src/recipe.ts, before the extension
- * loads) and the bundle-memory extension (extensions/bundle-memory/types.ts
- * re-exports these, and resolves its config with them). One definition, so
- * the load-time check and the runtime assessment cannot drift.
+ * figures, shared by the recipe validator (recipe-checks.ts, which the host
+ * runs at start) and the config resolution (types.ts re-exports these, and
+ * resolves its config with them). One definition, so the start check and the
+ * runtime assessment cannot drift.
  *
  * Pure arithmetic over local configuration. Nothing here reads a provider,
  * a route or a model, and no figure asserts provider capacity: the Review

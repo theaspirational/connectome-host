@@ -9,6 +9,7 @@
   "files": [
     "src",
     "recipes",
+    "extensions/bundle-memory",
     "scripts",
     "docs",
     "dist/web",

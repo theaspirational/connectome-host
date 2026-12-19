@@ -24,7 +24,6 @@
  */
 import { DEFAULT_REVIEW_PROMPTS, type ReviewPrompts } from './review-prompts.js';
 import type { Sequence, StoredMessage } from '@animalabs/context-manager';
-import { boundText } from '../../src/logging-error-fields.js';
 import { buildAtomicUnits } from './cut-planner.js';
 
 /** The most characters of one message text, one call input (as JSON) and one result that are shown. */
@@ -552,4 +551,25 @@ export class LateSourceReader {
     }
     return refs;
   }
+}
+
+/**
+ * `text` cut to at most `max` characters, its middle left out with a marker
+ * that states how much (the form of the host's logged error text,
+ * logging-error-fields.ts boundText).
+ */
+function boundText(text: string, max: number): string {
+  if (text.length <= max) return text;
+  const isLow = (index: number): boolean => {
+    const code = text.charCodeAt(index);
+    return code >= 0xdc00 && code <= 0xdfff;
+  };
+  const marker = ` …[${text.length} of ${text.length} characters omitted]… `.length;
+  const budget = Math.max(0, max - marker);
+  const tail = Math.floor(budget / 4);
+  let headEnd = budget - tail;
+  if (headEnd > 0 && isLow(headEnd)) headEnd--;
+  let tailStart = text.length - tail;
+  if (tailStart < text.length && isLow(tailStart)) tailStart++;
+  return `${text.slice(0, headEnd)} …[${tailStart - headEnd} of ${text.length} characters omitted]… ${text.slice(tailStart)}`;
 }

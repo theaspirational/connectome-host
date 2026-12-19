@@ -2,7 +2,7 @@ import { existsSync, lstatSync, realpathSync } from 'node:fs';
 import { basename, dirname, isAbsolute, join, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { globMatch, type McplServerConfig } from '@animalabs/agent-framework';
-import type { Recipe } from '../../src/recipe.js';
+import type { HostRecipe as Recipe } from './host-api.js';
 import { ordinaryMemoryTools } from './notes-scope.js';
 import { isolateOrdinaryConnector, type ResolvedOrdinaryConnectors } from './ordinary-connectors.js';
 

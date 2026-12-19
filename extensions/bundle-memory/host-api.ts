@@ -1,0 +1,153 @@
+/**
+ * What this extension uses of the connectome-host it runs in, as the host
+ * gives it at run time: the `ExtensionApi` its `register` receives and the
+ * contexts its factories and hooks are called with (the host's
+ * src/extensions.ts). The extension imports nothing from the host's source;
+ * these are structural copies of the parts it uses, and the host's
+ * test/bundle-memory-host-api.test.ts checks that the host's own types
+ * still fit them.
+ */
+import type { ContextStrategy, McplServerConfig, Module } from '@animalabs/agent-framework';
+import type { Membrane, NormalizedRequest } from '@animalabs/membrane';
+
+/** The recipe the host runs, as far as this extension reads it. */
+export interface HostRecipe {
+  name: string;
+  agent: {
+    name?: string;
+    provider?: string | null;
+    model?: string | null;
+    formatter?: string;
+    systemPrompt: string;
+    contextBudgetTokens?: number | null;
+    maxTokens?: number;
+    toolPresentation?: unknown;
+    strategy?: { type: string } & Record<string, unknown>;
+    [key: string]: unknown;
+  };
+  modules?: { [key: string]: unknown };
+  mcpServers?: Record<string, Record<string, unknown>>;
+  extensions?: Record<string, { kind?: string; path: string; config?: Record<string, unknown> }>;
+  conversations?: unknown;
+  subconscious?: unknown;
+  codeExecution?: { enabled?: boolean } & Record<string, unknown>;
+  [key: string]: unknown;
+}
+
+export interface StrategyFactoryContext {
+  config: { type: string } & Record<string, unknown>;
+  model: string;
+  timeZone: string;
+}
+
+export interface ProviderRouteSpec {
+  provider?: string;
+  model?: string;
+}
+
+export type ProviderRouteRefusal =
+  | 'provider-unknown'
+  | 'provider-not-supported'
+  | 'model-missing'
+  | 'credentials-missing'
+  | 'adapter-not-built';
+
+export type ProviderRoute =
+  | { ok: true; provider: string; model: string; membrane: Membrane; ownAdapter: boolean }
+  | { ok: false; provider: string; code: ProviderRouteRefusal };
+
+export interface ModuleFactoryContext {
+  timeZone: string;
+  storePath: string;
+  model: string;
+  config: Record<string, unknown>;
+  agentName: string;
+  strategyFactory: () => ContextStrategy;
+  providerRoute?: (spec: ProviderRouteSpec) => ProviderRoute;
+}
+
+export interface ToolIsolationResult {
+  servers: McplServerConfig[];
+  denyToolsAtDispatch: string[];
+}
+
+export interface RecipeValidatorContext {
+  recipe: HostRecipe;
+  name: string;
+  config: Record<string, unknown>;
+  model: string;
+  maxTokens: number;
+  writtenConfig: unknown;
+}
+
+/** An `ops:alert` as its producer sent it. */
+export interface OpsAlertView {
+  kind: string;
+  agentName: string;
+  message: string;
+  data?: Record<string, unknown>;
+}
+
+/** What the Web UI's clients get of one alert. */
+export interface WebNotice {
+  message: string;
+  data?: Record<string, unknown>;
+  tone?: 'error';
+  strip?: false;
+}
+
+export type WebNoticeRenderer = (alert: OpsAlertView) => WebNotice | null;
+
+export type WebRouteHandler = (req: Request) => Response | Promise<Response>;
+
+/** One private provider attempt, as the host's log wrappers fill it in. */
+export interface PrivateProviderAttempt {
+  readonly label: string;
+  honored: number;
+  refused: number;
+  unaccountedInput: number;
+  reportedInput: readonly ReportedInputTransformation[] | undefined;
+  completion: PrivateCompletionEvidence | undefined;
+  callCause?: PrivateCallCause | undefined;
+  refusedBeforeSend?: 'image-not-carried' | undefined;
+}
+
+export type PrivateCallCause =
+  | `reader-${string}`
+  | 'completion-mismatch'
+  | 'missing-completion'
+  | 'caller-abort'
+  | `classified-${string}`
+  | 'unattributed';
+
+export interface PrivateCompletionEvidence {
+  readonly protocol: 'anthropic-messages' | 'openai-responses';
+  readonly token: string;
+}
+
+export interface ReportedInputTransformation {
+  readonly type: string;
+  readonly path: string;
+}
+
+/** The host's private provider attempts (ExtensionApi.usePrivateProviderAttempts). */
+export interface PrivateProviderAttempts {
+  run<T>(label: string, fn: (attempt: PrivateProviderAttempt) => Promise<T>): Promise<T>;
+  current(): PrivateProviderAttempt | undefined;
+  supportsView(membrane: unknown): boolean;
+  safeError(error: unknown): Error;
+  markSafe<E extends Error>(error: E): E;
+}
+
+/** The parts of the host's ExtensionApi this extension calls. */
+export interface ExtensionApi {
+  registerRequestGuard(guard: (request: unknown, normalized: NormalizedRequest) => void): void;
+  registerToolIsolation(isolate: (recipe: HostRecipe, servers: McplServerConfig[], storePath: string) => ToolIsolationResult): void;
+  registerRecipeValidator(validate: (ctx: RecipeValidatorContext) => string | undefined): void;
+  registerWebNotice(kind: string, render: WebNoticeRenderer, options?: { clear?: boolean }): void;
+  registerStrategy(type: string, factory: (ctx: StrategyFactoryContext) => ContextStrategy): void;
+  registerModule(factory: (ctx: ModuleFactoryContext) => Module): void;
+  registerWebRoute(path: string, handler: WebRouteHandler): void;
+  /** Absent on a host that has no private provider attempts. */
+  usePrivateProviderAttempts?(): PrivateProviderAttempts;
+}
