@@ -1,7 +1,7 @@
 // Recipe options the Host no longer has: an older recipe that still writes one with the value that meant
 // "off" keeps loading (the option is ignored); one that asks for the removed behaviour is refused.
 import { describe, expect, test } from 'bun:test';
-import { resolveBundleMemoryConfig } from '../extensions/bundle-memory/types.js';
+import { refuseRemovedReviewModes, resolveBundleMemoryConfig } from '../extensions/bundle-memory/types.js';
 
 const base = {
   bundlePath: '/tmp/fictional-bundle',
@@ -60,5 +60,14 @@ describe('retired Review texts', () => {
   test('the Gap Review with core: a recipe text for one of its keys is accepted and ignored', () => {
     const resolved = resolveBundleMemoryConfig({ ...base, prompts: { lateCore: { check: 'old text' }, gap: { deferQuestion: 'old?' } } });
     expect(resolved.prompts).toBeUndefined();
+  });
+});
+
+describe('removed Review modes', () => {
+  test('a recipe without Read-Before-Write is refused where it becomes a running extension', () => {
+    for (const readBeforeWrite of [undefined, false, { enabled: false }]) {
+      const resolved = resolveBundleMemoryConfig({ ...base, readBeforeWrite });
+      expect(() => refuseRemovedReviewModes(resolved)).toThrow('bundle-memory requires readBeforeWrite.enabled: true (the one-shot Memory Review was removed)');
+    }
   });
 });

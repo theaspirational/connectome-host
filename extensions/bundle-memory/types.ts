@@ -839,9 +839,7 @@ export const MAX_REVIEW_INSTRUCTIONS_CHARS = 2000;
 
 /**
  * Validates optional recipe Review guidance. Errors never echo the supplied
- * text. Guidance is accepted only with Read-Before-Write enabled: the legacy
- * one-shot Review keeps its exact prompt and has no read step for guidance
- * about update versus no change to act on.
+ * text. Guidance is accepted only with Read-Before-Write enabled.
  */
 function resolveReviewInstructions(raw: unknown, readBeforeWrite: ResolvedReadBeforeWriteConfig): string | undefined {
   if (raw === undefined) return undefined;
@@ -862,7 +860,7 @@ function resolveReviewInstructions(raw: unknown, readBeforeWrite: ResolvedReadBe
   }
   if (!readBeforeWrite.enabled) {
     throw new Error(
-      'bundle-memory reviewInstructions requires readBeforeWrite.enabled: true (the legacy one-shot Review does not accept recipe guidance)',
+      'bundle-memory reviewInstructions requires readBeforeWrite.enabled: true',
     );
   }
   return text;
@@ -1409,6 +1407,17 @@ const RETIRED_TOP_LEVEL_OPTIONS: Readonly<Record<string, { off: (value: unknown)
 function refuseRetiredTopLevelOptions(raw: Record<string, unknown>): void {
   for (const [key, retired] of Object.entries(RETIRED_TOP_LEVEL_OPTIONS)) {
     if (raw[key] !== undefined && !retired.off(raw[key])) throw new Error(`bundle-memory ${key} ${retired.refusal}`);
+  }
+}
+
+/**
+ * The Review modes a recipe may ask for. Every Review reads before it writes (readBeforeWrite.enabled): the
+ * one-shot Review was removed. Checked where a recipe's config becomes a running extension (register) and by the
+ * preflight, after resolveBundleMemoryConfig.
+ */
+export function refuseRemovedReviewModes(config: ResolvedBundleMemoryConfig): void {
+  if (!config.readBeforeWrite.enabled) {
+    throw new Error('bundle-memory requires readBeforeWrite.enabled: true (the one-shot Memory Review was removed)');
   }
 }
 
@@ -2128,19 +2137,6 @@ export interface ReviewWriteHoldView {
   pendingGeneration: `gen.${number}` | null;
   reviewedThroughSequence: Sequence;
   ops: Array<{ conceptId: string; operationId: string; mode: 'create' | 'update' | 'delete' | 'move' | 'fold'; status: ReviewWriteOpStatus }>;
-}
-
-export interface CoreFileUpdate {
-  /** Extensionless concept ID under core/ or notes/. */
-  path: string;
-  /** Full replacement content for the file (or null to delete). */
-  content: string | null;
-}
-
-export interface MemoryReviewProposal {
-  summary: string;
-  updates: CoreFileUpdate[];
-  provenance: ReviewProvenanceEntry[];
 }
 
 export type SafeCutResult =

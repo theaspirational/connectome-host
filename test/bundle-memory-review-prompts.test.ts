@@ -253,14 +253,10 @@ describe('bundle-memory prompts — Review request (offline)', () => {
     }
   });
 
-  test('the legacy one-shot Review takes its texts too', async () => {
-    const plain = offline({}, ['{"updates":[]}']);
-    const custom = offline({ prompts: { legacyOneShot: 'Memory Review: reply {"updates":[]} or one update.' } }, ['{"updates":[]}']);
-    await plain.run();
-    await custom.run();
-    expect(firstText(custom.requests[0]!)).toBe(
-      firstText(plain.requests[0]!).replace(REVIEW_PROMPT_SPECS.legacyOneShot!.text, 'Memory Review: reply {"updates":[]} or one update.'),
-    );
+  test('the texts of the removed one-shot Review are accepted from an older recipe and ignored', () => {
+    expect(REVIEW_PROMPT_SPECS.legacyOneShot).toBeUndefined();
+    expect(REVIEW_PROMPT_SPECS.legacyPriorNote).toBeUndefined();
+    expect(resolveReviewPrompts({ legacyOneShot: 'Memory Review: reply {"updates":[]}.', legacyPriorNote: 'Prior {id}: {text}' })).toBeUndefined();
   });
 });
 

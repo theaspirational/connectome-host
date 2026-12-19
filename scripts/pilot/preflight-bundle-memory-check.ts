@@ -19,7 +19,7 @@ import {
 import { agentOverlayPath } from '../../src/update/agent-overlay-path.js';
 import { readDnaManifest } from '../../extensions/bundle-memory/dna-manifest.js';
 import { isolateMemoryTools } from '../../extensions/bundle-memory/dispatch.js';
-import { resolveBundleMemoryConfig, type ResolvedBundleMemoryConfig } from '../../extensions/bundle-memory/types.js';
+import { refuseRemovedReviewModes, resolveBundleMemoryConfig, type ResolvedBundleMemoryConfig } from '../../extensions/bundle-memory/types.js';
 import { checkEffectiveOkfyGitIdentity, formatMissingGitIdentityHint } from './bundle-memory-git-identity.js';
 import {
   encodeReport, type CheckCode, type CheckName, type FailureCode, type PublicFacts, type PublicReport,
@@ -637,6 +637,7 @@ async function runPreflight(options: PreflightOptions): Promise<PreflightResult>
     let resolvedConfig: ResolvedBundleMemoryConfig;
     try {
       resolvedConfig = resolveBundleMemoryConfig(extEntry.config ?? {});
+      refuseRemovedReviewModes(resolvedConfig);
     } catch (err) {
       throw new Refusal('bundle-memory-config-invalid', messageOf(err));
     }

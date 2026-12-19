@@ -18,9 +18,7 @@ import type { ContentBlock, Membrane, NormalizedMessage, NormalizedRequest } fro
 import { CompressionWithdrawn, type Sequence, type StoredMessage } from '@animalabs/context-manager';
 import type {
   BundleGenerationRecord,
-  CoreFileUpdate,
   CoreSnapshot,
-  MemoryReviewProposal,
   PendingGeneration,
   ResolvedReadBeforeWriteConfig,
   ReviewProvenanceEntry,
@@ -931,45 +929,6 @@ function projectReviewableUnit(rows: readonly StoredMessage[], signedThinking = 
   }
 
   return answered.size === calls.size ? projectedRows : null;
-}
-
-/**
- * Parse a JSON MemoryReviewProposal from the model's response text (accepting
- * either raw JSON or a ```json ... ``` fenced block).
- */
-export function parseReviewProposal(rawText: string): MemoryReviewProposal {
-  const fenced = rawText.match(/```(?:json)?\s*([\s\S]*?)```/i);
-  const candidate = (fenced ? fenced[1]! : rawText).trim();
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(candidate);
-  } catch (err) {
-    throw new Error(
-      `Memory Review output is not valid JSON: ${err instanceof Error ? err.message : String(err)}`,
-    );
-  }
-  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
-    throw new Error('Memory Review output must be a JSON object');
-  }
-  const obj = parsed as Record<string, unknown>;
-  const summary = typeof obj.summary === 'string' ? obj.summary.trim() : '';
-  if (!Array.isArray(obj.updates) || obj.updates.length > 1) throw new Error('Expected updates list with at most one concept per review');
-  const rawUpdates = obj.updates;
-  const updates: CoreFileUpdate[] = [];
-  for (const item of rawUpdates) {
-    if (!item || typeof item !== 'object' || Array.isArray(item)) {
-      throw new Error('Memory Review update entry must be an object');
-    }
-    const rec = item as Record<string, unknown>;
-    if (typeof rec.path !== 'string' || !rec.path.trim()) {
-      throw new Error('Memory Review update entry requires a non-empty string "path"');
-    }
-    if (rec.content !== null && typeof rec.content !== 'string') {
-      throw new Error(`Memory Review update for "${rec.path}" requires string or null "content"`);
-    }
-    updates.push({ path: rec.path.trim(), content: rec.content as string | null });
-  }
-  return { summary, updates, provenance: [] };
 }
 
 export interface ReadBeforeWriteUpdate {
@@ -4982,133 +4941,6 @@ export async function runMemoryReview(
     return result.ok ? { ...result, ...stage } : { ...result, nativeFailureRound: progress.round, ...stage };
   }
 
-  let noteText = '';
-  if (sharedNote) {
-    try {
-      if (!coordinator.reviewMemory) throw new Error('memory review is not connected');
-      noteText = await coordinator.reviewMemory.readNote(sharedNote);
-    } catch (err) {
-      return { ok: false, reason: String(err) };
-    }
-  }
-
-  const reviewUserText = [
-    `Current generation: ${currentGen.tag}`,
-    // Temporary wire contract of this runner, not part of the owner's DNA.
-    ...coordinator.reviewPrompts.paragraphs('legacyOneShot'),
-    '',
-    ...(pending ? [coordinator.reviewPrompts.text('pendingCore', { core: currentCore.text })] : []),
-    ...(sharedNote ? [coordinator.reviewPrompts.text('legacyPriorNote', { id: sharedNote.id, text: noteText })] : []),
-    coordinator.reviewPrompts.text('transcriptHeader'),
-    transcriptLines.join('\n'),
-  ].join('\n\n');
-
-  const request: NormalizedRequest = {
-    messages: [
-      {
-        participant: 'MemoryReview',
-        content: [{ type: 'text', text: reviewUserText }],
-      },
-    ],
-    system: coordinator.pack(),
-    config: {
-      model: options.model,
-      maxTokens: 4096,
-    },
-  };
-
-  let responseText = '';
-  try {
-    const response = await options.membrane.complete(request);
-    responseText = response.content
-      .filter((b): b is { type: 'text'; text: string } => b.type === 'text' && typeof b.text === 'string')
-      .map((b) => b.text)
-      .join('\n')
-      .trim();
-  } catch (err) {
-    if (err instanceof CompressionWithdrawn) {
-      return {
-        ok: false,
-        reason: err.message,
-        withdrawn: true,
-        withdrawnError: err,
-      };
-    }
-    return {
-      ok: false,
-      reason: `Memory Review model call failed: ${err instanceof Error ? err.message : String(err)}`,
-    };
-  }
-
-  // A review response cannot write memory or advance coverage if its DNA
-  // stopped verifying while the provider call was in flight.
-  const currentDna = coordinator.refreshAndVerifyDna();
-  if (!currentDna.ok)
-    return { ok: false, reason: `Memory Review blocked: verified DNA unavailable (${currentDna.reason})` };
-
-  let proposal: MemoryReviewProposal;
-  try {
-    proposal = parseReviewProposal(responseText);
-  } catch (err) {
-    return {
-      ok: false,
-      reason: err instanceof Error ? err.message : String(err),
-    };
-  }
-
-  for (const u of proposal.updates) {
-    if (u.path === 'dna' || u.path.startsWith('dna/')) return { ok: false, reason: 'Refused direct review edit to protected DNA' };
-    if (!writableMemoryId.test(u.path) || !u.content?.trim())
-      return { ok: false, reason: 'Expected a writable extensionless memory ID and nonempty body' };
-  }
-
-  const writtenConceptId = proposal.updates[0]?.path;
-  if (options.revalidateBeforeWrite) {
-    const preWrite = options.revalidateBeforeWrite(maxSafeSequence, sourceDigest, writtenConceptId);
-    if (!preWrite.ok) {
-      return {
-        ok: false,
-        reason: preWrite.reason ?? 'Memory Review became stale before write or credit',
-        ...(preWrite.withdrawn ? { withdrawn: true } : {}), ...(preWrite.code ? { revalidationCode: preWrite.code } : {}),
-      };
-    }
-  }
-
-  // Derive evidence from actual input rows; never trust a source ID supplied by the model.
-  const provenance: ReviewProvenanceEntry[] = reviewableMessages.map(m => ({
-    sourceType: 'chronicle-message', id: m.id, sequence: m.sequence,
-  }));
-
-  if (proposal.updates.length === 0) {
-    return {
-      ok: true,
-      reviewedThroughSequence: maxSafeSequence,
-      pendingGeneration: coordinator.getPendingGeneration(),
-      reviewedCount: reviewableMessages.length,
-      gitCommit: null,
-      confirmedWrites: { notesCreated: 0, notesUpdated: 0, coreCreated: 0, coreUpdated: 0 },
-    };
-  }
-
-  const update = proposal.updates[0]!;
-  const observedFile = currentCore.files.find(f => f.relativePath === update.path + '.md');
-  // Unknown notes have no verified base. A create-only CAS is
-  // safe; a refusal is not permission to fetch a new base and overwrite.
-  const base = observedFile ? digest(observedFile.content)
-    : sharedNote?.id === update.path ? sharedNote.sha256 : 'absent';
-  if (sharedNote) provenance.push({sourceType: 'bundle-note', id: sharedNote.id + '@' + sharedNote.sha256});
-
-  return applyConfirmedReviewWrites({
-    coordinator,
-    options,
-    dnaText: dna.text,
-    currentGen,
-    pending,
-    sharedNote,
-    maxSafeSequence,
-    sourceDigest,
-    reviewedCount: reviewableMessages.length,
-    writes: [{ path: update.path, mode: base === 'absent' ? 'create' : 'update', content: update.content!, base }],
-    provenance,
-  });
+  // The one-shot Review (readBeforeWrite disabled) was removed: every Review reads before it writes.
+  return { ok: false, reason: 'Memory Review requires Read-Before-Write (readBeforeWrite.enabled: true)' };
 }

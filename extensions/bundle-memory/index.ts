@@ -1,6 +1,6 @@
 import type { ExtensionApi } from '../../src/extensions.js';
 import type { McplServerConfig } from '@animalabs/agent-framework';
-import { resolveBundleMemoryConfig } from './types.js';
+import { refuseRemovedReviewModes, resolveBundleMemoryConfig } from './types.js';
 import { BundleMemoryCoordinator, resolveLateReviewRoute } from './coordinator.js';
 import { BundleMemoryStrategy } from './strategy.js';
 import { BundleMemoryModule } from './module.js';
@@ -30,7 +30,6 @@ export { BundleStore } from './bundle-store.js';
 export { findSafeCoherentCut, buildAtomicUnits } from './cut-planner.js';
 export {
   runMemoryReview,
-  parseReviewProposal,
   parseReadBeforeWriteStep,
   findReviewableFrontier,
   type ReadBeforeWriteStep,
@@ -56,6 +55,7 @@ export type * from './types.js';
  */
 export function register(api: ExtensionApi, rawConfig: Record<string, unknown>): void {
   const resolved = resolveBundleMemoryConfig(rawConfig);
+  refuseRemovedReviewModes(resolved);
   const coordinator = new BundleMemoryCoordinator(resolved);
 
   api.registerRequestGuard(raw => coordinator.assertProviderPack(raw));
