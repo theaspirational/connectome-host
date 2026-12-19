@@ -164,6 +164,18 @@ describe('loadExtensions', () => {
     expect(memo).toThrow(/already in use/);
   });
 
+  test('refuses a web route outside its own paths, a duplicate route and a relative script', async () => {
+    let n = 0;
+    const refused = (calls: string) => loadExtensions(validateRecipe(baseRecipe({ extensions: { web: {
+      kind: 'module', path: writeExtension(`web-${n++}.mjs`, `export function register(api) { ${calls} }`),
+    } } })));
+    for (const path of ['', '/a', 'a/', '../x', 'a/./b', 'a b', 'scripts/0.js']) {
+      await expect(refused(`api.registerWebRoute(${JSON.stringify(path)}, () => {});`)).rejects.toThrow('registerWebRoute path');
+    }
+    await expect(refused("api.registerWebRoute('a', () => {}); api.registerWebRoute('a', () => {});")).rejects.toThrow('already registered');
+    await expect(refused("api.registerWebScript('mic.js');")).rejects.toThrow('absolute path');
+  });
+
   test('accepts a default-export register function', async () => {
     const path = writeExtension('default.mjs', `
       export default function (api) {

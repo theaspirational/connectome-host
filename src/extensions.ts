@@ -36,6 +36,7 @@
  * extension may also register a companion module.
  */
 
+import { readFile } from 'node:fs/promises';
 import { isAbsolute } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import type { ContextStrategy, McplServerConfig, Module } from '@animalabs/agent-framework';
@@ -180,7 +181,15 @@ export interface ExtensionApi {
    *  it is called after framework creation (same duck-typed contract the
    *  built-in modules use). */
   registerModule(factory: ModuleFactory): void;
+  /** Serve `handler` at `/ext/<path>` on the Web UI, to the operator only. A
+   *  write must come from the Web UI's own origin; another site can cause a
+   *  GET, so a GET must change nothing. */
+  registerWebRoute(path: string, handler: WebRouteHandler): void;
+  /** Load a JavaScript module file, by absolute path, in the operator's Web UI page. */
+  registerWebScript(file: string): void;
 }
+
+export type WebRouteHandler = (req: Request) => Response | Promise<Response>;
 
 export interface RegisteredModule {
   /** Name of the extension entry that registered this factory. */
@@ -200,7 +209,11 @@ export interface ExtensionRegistry {
   recipeValidators: Array<{ extensionName: string; validate: RecipeValidator }>;
   /** By ops alert kind. */
   webNotices: Map<string, WebNoticeRenderer>;
+  /** By path under `/ext/`; the page loads each one under `scripts/`. */
+  webRoutes: Map<string, WebRouteHandler>;
 }
+
+const WEB_ROUTE_PATH = /^(?!scripts\/)[\w-][\w.-]*(\/[\w-][\w.-]*)*$/;
 
 export const BUILTIN_STRATEGY_TYPES = ['autobiographical', 'passthrough', 'frontdesk'] as const;
 
@@ -224,7 +237,7 @@ export function freshStrategies(build: () => ContextStrategy): () => ContextStra
 }
 
 export function emptyExtensionRegistry(): ExtensionRegistry {
-  return { strategies: new Map(), modules: [], requestGuards: [], recipeValidators: [], webNotices: new Map() };
+  return { strategies: new Map(), modules: [], requestGuards: [], recipeValidators: [], webNotices: new Map(), webRoutes: new Map() };
 }
 
 /** Membrane hooks that run the guards `current()` gives, in order, before each
@@ -342,6 +355,22 @@ async function loadOneExtension(
         throw new Error(`extension "${name}": registerModule requires a factory function`);
       }
       registry.modules.push({ extensionName: name, factory, config });
+    },
+    registerWebRoute(path, handler) {
+      if (!WEB_ROUTE_PATH.test(path)) {
+        throw new Error(`extension "${name}": registerWebRoute path ${JSON.stringify(path)} must be segments of letters, digits, "_", "-" and "." that don't start with ".", outside "scripts/"`);
+      }
+      if (registry.webRoutes.has(path)) {
+        throw new Error(`extension "${name}": web route "${path}" is already registered`);
+      }
+      registry.webRoutes.set(path, handler);
+    },
+    registerWebScript(file) {
+      if (!isAbsolute(file)) {
+        throw new Error(`extension "${name}": registerWebScript requires an absolute path`);
+      }
+      registry.webRoutes.set(`scripts/${registry.webRoutes.size}.js`, async () =>
+        new Response(await readFile(file), { headers: { 'content-type': 'text/javascript; charset=utf-8', 'cache-control': 'no-cache' } }));
     },
   };
 

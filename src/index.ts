@@ -513,6 +513,7 @@ async function createFramework(
       ...(credentials ? { credentials } : {}),
       ...(subscriptionUnmetered ? { subscriptionUnmetered } : {}),
       ...(extensionRegistry.webNotices.size > 0 ? { webNotices: extensionRegistry.webNotices } : {}),
+      extensionRoutes: extensionRegistry.webRoutes,
     });
     moduleInstances.push(webUiModule);
     moduleInstances.push(new ObserversModule({ path: observersPath }));

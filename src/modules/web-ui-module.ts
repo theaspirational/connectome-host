@@ -32,6 +32,7 @@ import { fileURLToPath } from 'node:url';
 import { createHash, timingSafeEqual } from 'node:crypto';
 import type { Recipe } from '../recipe.js';
 import { withWebNotice, type WebNoticeRenderer } from '../web/ops-alert-notices.js';
+import type { ExtensionRegistry } from '../extensions.js';
 import type { SessionManager } from '../session-manager.js';
 import type { BranchState, CommandResult } from '../commands.js';
 import type { CallLedger } from '../call-ledger.js';
@@ -158,6 +159,7 @@ export interface WebUiModuleConfig {
   subscriptionUnmetered?: boolean;
   /** Recipe extensions' renderers of ops alerts, by kind (registerWebNotice). */
   webNotices?: ReadonlyMap<string, WebNoticeRenderer>;
+  extensionRoutes?: ExtensionRegistry['webRoutes'];
 }
 
 interface WsData {
@@ -451,6 +453,7 @@ interface SharedServerState {
   bindGeneration: number;
   pendingFleetRequests: Map<string, { clientId: number; kind: string; expiresAt: number }>;
   webNotices: WebUiModuleConfig['webNotices'];
+  extensionRoutes: WebUiModuleConfig['extensionRoutes'];
 }
 
 let sharedServer: SharedServerState | null = null;
@@ -511,8 +514,9 @@ export class WebUiModule implements Module {
 
   async start(_ctx: ModuleContext): Promise<void> {
     if (sharedServer) {
-      // A session switch loaded the extensions again, and with them their notices.
+      // A session switch loaded the extensions again, and with them their notices and routes.
       sharedServer.webNotices = this.config.webNotices;
+      sharedServer.extensionRoutes = this.config.extensionRoutes;
       return;
     }
 
@@ -542,6 +546,7 @@ export class WebUiModule implements Module {
       callLedgerDetacher: null,
       pendingFleetRequests: new Map(),
       webNotices: this.config.webNotices,
+      extensionRoutes: this.config.extensionRoutes,
       childRecipeCache: new Map(),
       autoStartRecords: null,
       bindGeneration: 0,
@@ -1015,8 +1020,9 @@ export class WebUiModule implements Module {
     }
     const url = new URL(req.url);
 
-    // Every route answers GET and HEAD only; anything else is a 405.
-    if (req.method !== 'GET' && req.method !== 'HEAD') {
+    // Every route but an extension's answers GET and HEAD only; anything else is a 405.
+    const extension = url.pathname.startsWith('/ext/');
+    if (!extension && req.method !== 'GET' && req.method !== 'HEAD') {
       return new Response('Method Not Allowed', { status: 405, headers: { allow: 'GET, HEAD' } });
     }
 
@@ -1066,6 +1072,7 @@ export class WebUiModule implements Module {
       }
       return this.unauthorized();
     }
+    if (extension) return basicOk ? this.serveExtension(req, url) : this.unauthorized();
     const isStatic = !url.pathname.startsWith('/debug/')
       && url.pathname !== '/curve'
       && url.pathname !== '/healthz'
@@ -1209,7 +1216,26 @@ export class WebUiModule implements Module {
     // Bundle assets get real 404s: a browser refuses an HTML page served
     // where it expects a module script.
     const requested = url.pathname === '/' ? '/index.html' : url.pathname;
-    return this.serveStatic(requested, { spaFallback: !url.pathname.startsWith('/assets/') });
+    const page = await this.serveStatic(requested, { spaFallback: !url.pathname.startsWith('/assets/') });
+    // An observer's page isn't given the extensions' scripts: it would be refused each one, and asked for a password.
+    const scripts = basicOk ? [...sharedServer!.extensionRoutes?.keys() ?? []].filter((path) => path.startsWith('scripts/')) : [];
+    if (scripts.length === 0 || !page.headers.get('content-type')?.startsWith('text/html')) return page;
+    const tags = scripts.map((path) => `<script type="module" src="/ext/${path}"></script>`).join('');
+    return new Response((await page.text()).replace('</body>', `${tags}</body>`), { headers: page.headers });
+  }
+
+  private async serveExtension(req: Request, url: URL): Promise<Response> {
+    // A browser names the page's origin on every write, so another site can't write with the operator's credentials.
+    const read = req.method === 'GET' || req.method === 'HEAD';
+    if (!read && (!req.headers.get('origin') || !this.checkOrigin(req))) return new Response('Forbidden', { status: 403 });
+    const handler = sharedServer!.extensionRoutes?.get(url.pathname.slice('/ext/'.length));
+    if (!handler) return Response.json({ error: `Unknown extension route: ${url.pathname}` }, { status: 404 });
+    try {
+      return await handler(req);
+    } catch (err) {
+      console.error(`[webui] extension route ${url.pathname} failed:`, err);
+      return Response.json({ error: 'the extension route failed' }, { status: 500 });
+    }
   }
 
   private panelApp(): PanelAppRef | null {
