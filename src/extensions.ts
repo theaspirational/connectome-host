@@ -74,7 +74,40 @@ export interface ModuleFactoryContext {
 
 export type ModuleFactory = (ctx: ModuleFactoryContext) => Module;
 
+export interface RecipeValidatorContext {
+  /** The recipe the host is about to run (or would run with a resident's own
+   *  setting applied): `${NAME}` references substituted, paths resolved, and
+   *  every field past the host's own checks. */
+  recipe: Recipe;
+  /** The name of the registering extension's entry under `extensions`. */
+  name: string;
+  /** That entry's `config` in `recipe`. */
+  config: Record<string, unknown>;
+  /** The model the agent runs: the environment's MODEL, else the recipe's, else its provider's default. */
+  model: string;
+  /** The max_tokens each of the agent's requests carries: agent.maxTokens, else the host's default for this
+   *  recipe and model. */
+  maxTokens: number;
+  /** That entry's `config` as the recipe's author wrote it, before `${NAME}`
+   *  references were substituted: what it is in the recipe file or the saved
+   *  recipe. Undefined where the host has no written document (the built-in
+   *  recipe). */
+  writtenConfig: unknown;
+}
+
+/**
+ * Checks what only the extension knows about a recipe: its own `config`, and
+ * how that config fits the recipe's other fields. Returns the fault, one or
+ * more sentences that say what is wrong and how to fix it, or undefined when
+ * the recipe is fine. A throw counts as a fault with its message.
+ */
+export type RecipeValidator = (ctx: RecipeValidatorContext) => string | undefined;
+
 export interface ExtensionApi {
+  /** Check each recipe the host would run with this extension (RecipeValidator):
+   *  the operator's recipe at start, which a fault refuses, and the recipe with
+   *  each of a resident's own settings, which a fault leaves unused. */
+  registerRecipeValidator(validate: RecipeValidator): void;
   /** Register a context-strategy factory under a `agent.strategy.type` name.
    *  Built-in names and duplicate registrations are rejected. */
   registerStrategy(type: string, factory: StrategyFactory): void;
@@ -96,6 +129,8 @@ export interface RegisteredModule {
 export interface ExtensionRegistry {
   strategies: Map<string, StrategyFactory>;
   modules: RegisteredModule[];
+  /** In registration order, each with the name of the extension entry that registered it. */
+  recipeValidators: Array<{ extensionName: string; validate: RecipeValidator }>;
 }
 
 export const BUILTIN_STRATEGY_TYPES = ['autobiographical', 'passthrough', 'frontdesk'] as const;
@@ -120,7 +155,7 @@ export function freshStrategies(build: () => ContextStrategy): () => ContextStra
 }
 
 export function emptyExtensionRegistry(): ExtensionRegistry {
-  return { strategies: new Map(), modules: [] };
+  return { strategies: new Map(), modules: [], recipeValidators: [] };
 }
 
 export async function loadExtensions(recipe: Recipe): Promise<ExtensionRegistry> {
@@ -165,6 +200,12 @@ async function loadOneExtension(
 
   const config = ext.config ?? {};
   const api: ExtensionApi = {
+    registerRecipeValidator(validate) {
+      if (typeof validate !== 'function') {
+        throw new Error(`extension "${name}": registerRecipeValidator requires a function`);
+      }
+      registry.recipeValidators.push({ extensionName: name, validate });
+    },
     registerStrategy(type, factory) {
       if (typeof type !== 'string' || !type) {
         throw new Error(`extension "${name}": registerStrategy requires a non-empty type name`);

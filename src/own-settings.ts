@@ -190,6 +190,10 @@ export interface OperatorRecipe {
   readonly origin: RecipeOrigin;
 }
 
+/** Checks of a recipe beyond the schema's (a recipe extension's validators):
+ *  the fault, or undefined. An entry whose recipe has one is not used. */
+export type MoreRecipeChecks = (recipe: Recipe, origin: RecipeOrigin) => string | undefined;
+
 const isPlainObject = (value: unknown): value is Record<string, unknown> =>
   value !== null && typeof value === 'object' && !Array.isArray(value);
 
@@ -219,7 +223,7 @@ export function valueAt(document: unknown, name: string): unknown {
  * without it.
  */
 export function checkOwnSettings(operator: OperatorRecipe, dataDir: string,
-  path = fileForStart(ownSettingsDir(dataDir), operator.recipe.ownSettings)): OwnSettingsCheck {
+  path = fileForStart(ownSettingsDir(dataDir), operator.recipe.ownSettings), more?: MoreRecipeChecks): OwnSettingsCheck {
   const { recipe } = operator;
   const grant = recipe.ownSettings;
   if (!changesSettings(grant)) return { recipe, path, file: { kind: 'none' }, entries: [] };
@@ -238,6 +242,8 @@ export function checkOwnSettings(operator: OperatorRecipe, dataDir: string,
       : origin;
     const checked = checkRecipe(placed(current, path, entry.value), nextOrigin);
     if (!checked.ok) return { ...entry, notUsed: { kind: 'check', fault: checked.fault } };
+    const fault = more?.(checked.recipe, nextOrigin);
+    if (fault !== undefined) return { ...entry, notUsed: { kind: 'check', fault } };
     current = checked.recipe;
     origin = nextOrigin;
     return entry;
@@ -412,7 +418,7 @@ export interface OwnSettingsStart {
  * again), and applies the file that it would then hold (checkOwnSettings).
  * It moves nothing itself (moveFile).
  */
-export function startOwnSettings(operator: OperatorRecipe, dataDir: string): OwnSettingsStart {
+export function startOwnSettings(operator: OperatorRecipe, dataDir: string, more?: MoreRecipeChecks): OwnSettingsStart {
   const grant = operator.recipe.ownSettings;
   const dir = ownSettingsDir(dataDir);
   const own = join(dir, OWN_SETTINGS_FILE);
@@ -434,7 +440,7 @@ export function startOwnSettings(operator: OperatorRecipe, dataDir: string): Own
     warn(`[own-settings] The recipe lets the resident change no setting, and ${own} is not a plain file, so the host leaves it where it is. ` +
       'Each start leaves it and says so again, until it is removed or is a plain file.');
   }
-  const check = checkOwnSettings(operator, dataDir, fileForStart(dir, grant));
+  const check = checkOwnSettings(operator, dataDir, fileForStart(dir, grant), more);
   if (check.path === parked && check.file.kind !== 'unread') {
     move = 'put-back';
     log.push(`[own-settings] The recipe lets the resident change settings again, so the host applies ${parked}, and puts it back ` +
@@ -548,10 +554,11 @@ export function ownSettingsAnswer(input: {
   readonly start: OwnSettingsCheck;
   readonly dataDir: string;
   readonly running: RunningAgent;
+  readonly more?: MoreRecipeChecks;
 }): string {
   const { operator, start, dataDir, running } = input;
   const grant = operator.recipe.ownSettings;
-  const next = checkOwnSettings(operator, dataDir);
+  const next = checkOwnSettings(operator, dataDir, undefined, input.more);
   const readable = OWN_SETTINGS.filter((setting) => mayRead(grant, setting.name));
   const fromFile = (name: string): boolean => start.entries.some((entry) => entry.name === name && entry.notUsed === null);
   const sections: string[] = [];
