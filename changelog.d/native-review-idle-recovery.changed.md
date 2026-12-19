@@ -29,11 +29,9 @@
     outcome is in doubt or the refusal was a local ceiling or proof one;
     then it is marked attempted as before. Elsewhere a failed pass is still
     not repeated for the same backlog.
-  - With `nativeReview.enabled` and `autoReviewOnBlockedRollover: false`,
-    an explicit `triggerMemoryReview()` runs the native pass and reports why
-    it could not start; it no longer runs the non-native Review instead.
-    With `autoReviewOnBlockedRollover: true` the legacy Review keeps a
-    blocked window, as before.
+  - With `nativeReview.enabled`, an explicit `triggerMemoryReview()` runs
+    the native pass and reports why it could not start; it no longer runs
+    the non-native Review instead.
   - A pass over such a bounded source still requires the whole active
     window before it to stay valid: if an already reviewed row that the
     request does not carry becomes held, uncertain, incomplete or changes

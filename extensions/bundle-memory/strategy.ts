@@ -1313,9 +1313,8 @@ export class BundleMemoryStrategy implements ContextStrategy {
    * v1 window: where the next window starts, or null when it cannot start
    * now. It starts at the first unreviewed row, and only where that exact
    * boundary is a safe coherent cut under the current holds, uncertain
-   * effects and atomic units (the same guard every rollover uses,
-   * findSafeCoherentCut): every row dropped is reviewed, complete, certain
-   * and not held, and the kept tail fits. Used by both the pack prediction
+   * effects and atomic units (checkCutAt): every row dropped is reviewed,
+   * complete, certain and not held, and the kept tail fits. Used by both the pack prediction
    * (willRolloverOnNextSelect) and the select itself, so the pending core is
    * never gathered for a window that does not start.
    */
