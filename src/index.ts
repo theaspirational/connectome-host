@@ -136,7 +136,7 @@ import { changesSettings } from './own-settings-table.js';
 import { quarantineAlarm, type QuarantineStatus } from './web/quarantine-alert.js';
 import { wireLoadRepairAlert } from './web/load-repair-alert.js';
 import { logKeepaliveEvent } from './cache-keepalive-log.js';
-import { freshStrategies, loadExtensions, type ExtensionRegistry } from './extensions.js';
+import { freshStrategies, loadExtensions, requestGuardHooks, type ExtensionRegistry, type RequestGuard } from './extensions.js';
 import { QuotaMeter, AnthropicOAuthQuotaSource, CodexQuotaSource, quotaProviderHold } from './quota-meter.js';
 import { stopForSessionSwitch } from './session-switch-stop.js';
 import { failureHint } from './failure-hint.js';
@@ -276,6 +276,10 @@ let startedWith: HostVersions | null = null;
 
 let serverBoundModulesWarned = false;
 
+/** The request guards of the extensions the running framework was made with;
+ *  the host's one Membrane reads them on each request (requestGuardHooks). */
+let activeRequestGuards: readonly RequestGuard[] = [];
+
 async function createFramework(
   membrane: Membrane,
   storePath: string,
@@ -294,6 +298,7 @@ async function createFramework(
   const timeZone = resolveTimeZone(recipe.agent.timezone);
 
   const extensionRegistry = extensions ?? await loadExtensions(recipe);
+  activeRequestGuards = extensionRegistry.requestGuards;
 
   const aboutModule = new AboutModule(startedWith ??= readHostVersions());
   const moduleInstances: Module[] = [new TuiModule(), new TimeModule(timeZone), settingsModule, aboutModule];
@@ -1273,7 +1278,14 @@ async function main() {
   }
   const agentName = resolved.name;
 
+  // Loaded before the Membrane, which runs their request guards; setup's
+  // conversation opens its terminal first, so their boot lines go to its error log.
+  if (noTui && !batch && recipe.modules?.setup === true) earlyTerminal = openReadlineTerminal(config.dataDir, shownPrompt);
+  const extensions = await loadExtensions(recipe);
+  activeRequestGuards = extensions.requestGuards;
   const membrane = new Membrane(adapter, {
+    // Only with a guard: membrane reports a hooked round's fidelity as unknown.
+    ...(extensions.requestGuards.length > 0 ? requestGuardHooks(() => activeRequestGuards) : {}),
     retry: hostMembraneRetry(recipe.agent.retry),
     formatter: recipeFormatter(recipe, provider, resolveModel(recipe)),
     ...membraneCachingOverride(recipe, resolveModel(recipe)),
@@ -1325,18 +1337,23 @@ async function main() {
     adapter.onProviderSuccess = () => credentials.observeSuccess();
   }
 
-  if (noTui && !batch && recipe.modules?.setup === true) earlyTerminal = openReadlineTerminal(config.dataDir, shownPrompt);
-  const extensions = await loadExtensions(recipe);
   // Before any agent config is built: what this account does with thinking
   // whose earlier conversation changed decides whether agents leave it out.
-  await probeAccountBinding(membrane, {
-    provider,
-    formatter: recipe.agent.formatter,
-    assistant: agentName,
-    models: [resolveModel(recipe), typeof recipe.modules?.subagents === 'object' ? recipe.modules.subagents.defaultModel : undefined],
-    stateFile: join(config.dataDir, 'thinking-binding.json'),
-    route: `${provider} ${process.env.ANTHROPIC_BASE_URL ?? ''}`.trim(),
-  });
+  // An extension's request guard may refuse the probe's requests, and a
+  // refusal there would read as the account's answer, so a guarded host
+  // isn't probed and leaves such thinking out.
+  if (extensions.requestGuards.length > 0) {
+    console.error('[thinking-binding] not probed: an extension guards this host\'s provider requests, so a signed thinking block whose earlier conversation changed is left out.');
+  } else {
+    await probeAccountBinding(membrane, {
+      provider,
+      formatter: recipe.agent.formatter,
+      assistant: agentName,
+      models: [resolveModel(recipe), typeof recipe.modules?.subagents === 'object' ? recipe.modules.subagents.defaultModel : undefined],
+      stateFile: join(config.dataDir, 'thinking-binding.json'),
+      route: `${provider} ${process.env.ANTHROPIC_BASE_URL ?? ''}`.trim(),
+    });
+  }
   const framework = await createFramework(membrane, storePath, recipe, agentName, settingsModule, callLedger, quotaMeter, credentials, !!codexGate, extensions);
 
   const app: AppContext = {

@@ -39,6 +39,7 @@
 import { isAbsolute } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import type { ContextStrategy, Module } from '@animalabs/agent-framework';
+import type { MembraneHooks, NormalizedRequest } from '@animalabs/membrane';
 import type { Recipe, RecipeExtension, RecipeStrategy } from './recipe.js';
 
 export interface StrategyFactoryContext {
@@ -74,7 +75,22 @@ export interface ModuleFactoryContext {
 
 export type ModuleFactory = (ctx: ModuleFactoryContext) => Module;
 
+/**
+ * Sees each provider request the host's Membrane is about to send: `request`
+ * is the formatted body of that round, `normalized` the input it was built
+ * from. It refuses one by throwing; the call then fails with that error and
+ * nothing is sent. It must not change either argument, and what it returns
+ * is ignored.
+ */
+export type RequestGuard = (request: unknown, normalized: NormalizedRequest) => void;
+
 export interface ExtensionApi {
+  /** Run `guard` before every provider request the host sends: the agent's
+   *  turns and every other request through its Membrane (subagents, session
+   *  naming). With a guard registered the host sends no request of its own
+   *  at start, so it doesn't probe the account's thinking binding and leaves
+   *  such thinking out. */
+  registerRequestGuard(guard: RequestGuard): void;
   /** Register a context-strategy factory under a `agent.strategy.type` name.
    *  Built-in names and duplicate registrations are rejected. */
   registerStrategy(type: string, factory: StrategyFactory): void;
@@ -96,6 +112,8 @@ export interface RegisteredModule {
 export interface ExtensionRegistry {
   strategies: Map<string, StrategyFactory>;
   modules: RegisteredModule[];
+  /** In registration order. */
+  requestGuards: RequestGuard[];
 }
 
 export const BUILTIN_STRATEGY_TYPES = ['autobiographical', 'passthrough', 'frontdesk'] as const;
@@ -120,7 +138,21 @@ export function freshStrategies(build: () => ContextStrategy): () => ContextStra
 }
 
 export function emptyExtensionRegistry(): ExtensionRegistry {
-  return { strategies: new Map(), modules: [] };
+  return { strategies: new Map(), modules: [], requestGuards: [] };
+}
+
+/** Membrane hooks that run the guards `current()` gives, in order, before each
+ *  request. Read on each request, so a session switch's newly loaded
+ *  extensions guard the Membrane the host keeps. */
+export function requestGuardHooks(current: () => readonly RequestGuard[]): { hooks: MembraneHooks } {
+  return {
+    hooks: {
+      beforeRequest(normalized, formatted) {
+        for (const guard of current()) guard(formatted, normalized);
+        return undefined;
+      },
+    },
+  };
 }
 
 export async function loadExtensions(recipe: Recipe): Promise<ExtensionRegistry> {
@@ -165,6 +197,12 @@ async function loadOneExtension(
 
   const config = ext.config ?? {};
   const api: ExtensionApi = {
+    registerRequestGuard(guard) {
+      if (typeof guard !== 'function') {
+        throw new Error(`extension "${name}": registerRequestGuard requires a function`);
+      }
+      registry.requestGuards.push(guard);
+    },
     registerStrategy(type, factory) {
       if (typeof type !== 'string' || !type) {
         throw new Error(`extension "${name}": registerStrategy requires a non-empty type name`);
