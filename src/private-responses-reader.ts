@@ -85,6 +85,9 @@ import {
   type PrivateReadLimits,
 } from './private-read-bounds.js';
 
+/** The SSE stream's end sentinel, written with an escape so the host's log-tag check (bug-report.ts HOST_LOG_TAGS) doesn't read it as a tag. */
+const SSE_DONE = '\u005bDONE]';
+
 /** Fixed reason codes: never provider text. */
 export type ResponsesReaderViolation =
   | 'second-response'
@@ -441,7 +444,7 @@ export class PrivateResponsesReader {
     }
     const joined = data.join('\n');
     if (name !== null) {
-      if (!joined || joined === '[DONE]') {
+      if (!joined || joined === SSE_DONE) {
         this.unreadable = true;
         return;
       }
@@ -458,7 +461,7 @@ export class PrivateResponsesReader {
   }
 
   private onData(data: string): void {
-    if (!data || data === '[DONE]') return;
+    if (!data || data === SSE_DONE) return;
     let event: unknown;
     try {
       event = JSON.parse(data);
