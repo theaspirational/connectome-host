@@ -5,6 +5,8 @@
  */
 
 export type IncomingCommand =
+  /** Direct Unix-only listing of provider waits and release of exactly one (agent, model). */
+  | import('../provider-wait-ipc.js').ProviderWaitRequest
   /** Set which event types the child emits.  Supports glob: ["tool:*", "lifecycle"]. */
   | { type: 'subscribe'; events: string[] }
   /** Inject a user-like message; equivalent to typing in the child's TUI.
@@ -217,6 +219,7 @@ export type WireEvent =
   | CancelSubagentResultEvent
   | PanelResponseEvent
   | UpdateResponseEvent
+  | (import('../provider-wait-ipc.js').ProviderWaitResult & { type: 'provider-wait-response'; corrId?: string; ts?: number })
   // Arbitrary framework TraceEvent passthrough. The child stamps every emitted
   // event with `ts: Date.now()`, so ts is always present on the wire even when
   // the underlying TraceEvent doesn't declare it.

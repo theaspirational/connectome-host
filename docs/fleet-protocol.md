@@ -173,8 +173,145 @@ Types live in `IncomingCommand` (`src/modules/fleet-types.ts`).
 | `request-workspace-tree` | `mount`, `corrId?` | → `workspace-tree-snapshot` |
 | `request-workspace-file` | `path`, `corrId?` | → `workspace-file-snapshot` (≤5000 lines, with `truncated`, or `error`) |
 | `cancel-subagent` | `name`, `corrId?` | → `cancel-subagent-result`. The only way to stop a subagent that lives inside a child. |
+| `provider-wait-request` | `action` (`list` or `release`); a release also takes `agent`, `model`, `until`; `corrId?` | Direct Unix-only listing of provider waits and release of exactly one (agent, model); → `provider-wait-response`. Not a panel op, slash command or model tool. |
 | `panel-request` | `op`, `params?`, `corrId?` | → `panel-response`, via the same `runPanelOp` the WebUI runs in-process (§3). |
 | `update-request` | `request`, `corrId` | → `update-response`. A switch's request from the install's host (`src/update/quiesce.ts`). `{op: 'quiesce', to, waitMs}` quiesces the child under the switch's reason for `to`. Then it waits up to `waitMs` for the child's turns to end. A `waitMs` under a second still waits up to a second, agent-framework's least. The answer says whether the child drained, which agents hold a turn, and how many scripts run outside a turn. It carries `operatorHold`, with its `reason` if it has one, when the child was already quiesced under another reason. It carries `inFlight` when the child has work in flight beside the framework's drained, and names that work: where the answer reads drained, turn work that the child's own idle check still counts, such as a text the framework refused that it holds for the next; a session switch; an operator's work; a credential action; subagent runs. For a child whose quiesce was ended meanwhile, the answer says that it can't be counted. `{op: 'resume'}` ends the switch's quiesce, and leaves any other. A host also sends `{op: 'resume'}` at its own start to each child that it adopted, since a stop during a switch's try can leave a child holding the switch's quiesce. A request that the child can't read is answered `ok: false`, with why. |
+
+### Provider-wait listing and single release (direct Unix IPC only)
+
+When a provider answers with a retry-after, agent-framework saves it as a
+provider wait for that agent and model, and makes no call to that model for
+that agent until the deadline. The wait is kept in the store, so a restart
+keeps it. This is the operator's way to lift one such wait the provider no
+longer means (a quota restored early): a narrow adapter for agent-framework's
+public `providerWaitSnapshot()` and `releaseProviderWait(agent, model, by)`
+(0.32.0). It needs no inference: it works while the agent's model can't be
+called.
+
+No HTTP/WebUI panel, MCPL/model tool, slash command or chat route is added,
+and no grant: the only ingress is this socket, under its existing local trust
+boundary. The host sets no mode on it, so it takes the host's umask: whoever
+its file and its directory let connect can send this, as they can send
+`text` or `shutdown`. There is no every-model or every-agent form.
+
+**Operator invocation.** On the host's machine, as the host's user or root,
+from the host's checkout (the script imports only `node:net`, and runs under
+`bun` or `node`):
+
+```sh
+bun scripts/provider-wait-ipc.mjs "$DATA_DIR/ipc.sock" list
+bun scripts/provider-wait-ipc.mjs "$DATA_DIR/ipc.sock" release <agent> <model> <until>
+bun scripts/provider-wait-ipc.mjs "$DATA_DIR/ipc.sock" list
+```
+
+`<agent>`, `<model>` and `<until>` are copied **verbatim** from one row of
+the listing; for a row with `"until": null`, write the word `null`. The
+script prints the host's answer as one JSON line and exits 0 for `listed` or
+`released`, 1 for any other answer, 2 when no answer came, 64 for a usage
+error. It makes one connection per run. The lines it sends, for any other
+client (wait for `lifecycle` `ready`, keep reading, correlate by `corrId`):
+
+```json
+{"type":"provider-wait-request","action":"list","corrId":"list-1"}
+{"type":"provider-wait-request","action":"release","agent":"Echo","model":"claude-opus-5-5","until":"2026-11-25T08:00:00.000Z","corrId":"release-1"}
+```
+
+Every answer is `provider-wait-response` (exempt from subscription filters).
+`waits` is every wait binding now, for every agent, read after the action:
+
+```json
+{"type":"provider-wait-response","corrId":"list-1","outcome":"listed","waits":[{"agent":"Echo","model":"claude-opus-5-5","until":"2026-11-25T08:00:00.000Z","setAt":"2026-11-21T08:00:00.000Z"},{"agent":"Foxt","model":"claude-opus-5-5","until":"2026-11-25T08:00:02.000Z","setAt":"2026-11-21T08:00:02.000Z"}],"ts":1795300000000}
+{"type":"provider-wait-response","corrId":"release-1","outcome":"released","agent":"Echo","released":[{"model":"claude-opus-5-5","until":"2026-11-25T08:00:00.000Z","release":"recorded"}],"waits":[{"agent":"Foxt","model":"claude-opus-5-5","until":"2026-11-25T08:00:02.000Z","setAt":"2026-11-21T08:00:02.000Z"}],"ts":1795300000050}
+```
+
+A row is `agent`, `model`, `until` (ISO instant, or `null` for a wait held
+until released) and `setAt`. The provider's own words for the wait are never
+returned; agent-framework prints them where the wait is recorded, on the
+host's stderr.
+
+- `listed`: the waits. A `list` takes no other field; one that carries
+  `agent`, `model` or `until` is refused rather than read as a filter.
+- `released`: agent-framework's release returned normally with **exactly
+  one** lifted wait matching that model and deadline, with kind `recorded`
+  or `pending` (not `in-process override`), and neither that wait nor the
+  unreadable-records sentinel (`*/*`) is listed afterwards. `released` is
+  what agent-framework returned (model, the lifted wait's deadline, and the
+  release kind). **It says the wait was lifted, not that the provider
+  accepts calls or that inference recovered.** Kinds: `recorded`, the
+  release is in the store and a restart keeps it; `pending`, it binds in
+  this process but its record hasn't landed, so a restart before it does
+  brings the wait back. (`in-process override`, a hold standing for
+  unreadable records lifted for this process only, is never counted as
+  `released` and yields `uncertain` instead.)
+- `absent`: no listed wait has exactly that agent and model. Nothing changed
+  and agent-framework's release was not called. `reason` is `unknown-agent`
+  (the framework has no such agent and no wait is listed for the name) or
+  `no-such-wait`. Names are exact: no case folding, prefix or wildcard.
+- `stale`: that agent and model has a wait, but its deadline isn't the
+  `until` sent; `wait` is the one that binds. Nothing changed. The `until`
+  comparison protects against a **different deadline**, not a different
+  issuance with the same deadline (for example, another wait for the same
+  absolute reset instant, or another `null` wait). Never blindly replay a
+  release from shell history or after a lost reply: run `list` again and
+  compare `setAt` as well as `(agent, model, until)` before releasing.
+- `refused`: a fixed reason code, nothing changed. `invalid-action`;
+  `invalid-corrid` (a `corrId` that is present but not a string of at most
+  256 characters; checked before anything is read or released, and the
+  refusal carries no `corrId`; omitting `corrId` is valid);
+  `invalid-target` (a missing, empty, padded, over-long, non-string or `*`
+  agent or model, a missing `until`, or fields on a `list`);
+  `runtime-unavailable` (a session switch or the host's stop is under way);
+  `unreadable-records` (the pre-read listing contains the
+  `*/*` hold standing for unreadable wait records; `list` still shows it,
+  and no release is attempted); `unsupported` or `unavailable` (the
+  framework lacks the two methods, or its listing couldn't be read).
+- `uncertain`: the release was called and threw, or returned anything other
+  than one `recorded` or `pending` release matching that model and deadline
+  (including an `in-process override` if agent-framework reconciled an
+  unreadable journal inside the call), or the wait or `*/*` sentinel is
+  listed afterwards. `released` and `waits` are given when they could be
+  read. Run `list` and read the host's stderr before anything else.
+
+What a release sets off is agent-framework's, unchanged: the turns it held
+for that wait go into one fresh compile, after the framework's own pacing,
+and the release is offered to the context manager's compression lane for the
+same model. The answer reports neither. If the provider states a wait again,
+the framework records a new one (with a new `setAt`, and possibly the same
+`until`, such as the same reset instant or `null`), and the next `list`
+shows it; re-list and compare `setAt` as well as `(agent, model, until)`
+rather than blindly replaying an earlier release command. The hold
+agent-framework lists as agent `*`, model `*` while its recorded waits can't
+be read is shown by `list`, and while it is present any `release` is refused
+(`unreadable-records`) even if explicit rows are also listed. Each release
+attempt is written to `headless.log` with its outcome
+(`provider-wait release: agent="…" model="…" released`), and agent-framework
+names the releaser `connectome-host unix ipc operator` in its record and on
+stderr.
+
+**The connection.** The socket takes one client; connecting closes the one
+that was there (§1). On a host with no client attached, connecting does not
+disturb resident conversation state, history, or web/chat/MCPL connections,
+but it is not free for observability: the host's very first client (even a
+`list`) consumes the one-shot boot replay (§1) and ends boot-event
+buffering, so an operator who attaches before a parent ever has takes those
+boot events from it (a later parent can still `describe` the current tree,
+not recover the consumed stream). On an attached fleet child, connecting
+closes the parent's connection — pending unread commands may be dropped,
+and in-flight work may finish without its caller receiving the reply —
+and an already-ready
+parent connects again at once, which closes the operator's connection: an
+answer the host had already written is still read, and a request the host
+hadn't read yet is dropped, so the script exits 2 with no answer. Running it
+again triggers the parent's 30 s reconnect backoff (§4.2) for normal fleet
+traffic, and the parent takes the socket back at its next `fleet--send`,
+`fleet--command`, `fleet--relay` or `fleet--await` after that (hearing none
+of the child's events in the meantime). **That 30 s backoff is not a
+reservation**: a release switch's requests still reconnect within the bound,
+and a fleet child's launch/readiness handshake does not use it. Do not run
+this command during a fleet launch, a release or session switch, or another
+keyed operation — wait for it to finish first. An exit 2 after a release was
+sent says nothing about whether it was applied: run `list` again and compare
+`setAt` as well as `(agent, model, until)` — never blindly replay.
 
 ### 2.2 Child → parent
 

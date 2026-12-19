@@ -48,6 +48,7 @@ import { SELF_RESTART_EXIT_CODE, selfRestart } from './self-restart.js';
 import { RESTART_EXIT_CODE } from './update/contract.js';
 import { hostUpdate } from './update/update.js';
 import { traceFollower } from './piped-turns.js';
+import { corrIdOf, providerWaitIpc } from './provider-wait-ipc.js';
 import {
   PANEL_OPS_THAT_CHANGE_THE_SESSION, operatorWorkRunning, refusedWhileSwitchQuiesced, refusedWhileSwitching, switchLeftForStop,
   trackOperatorWork,
@@ -449,6 +450,7 @@ export async function runHeadless(app: AppContext, argv: string[] = [], testing:
     'cancel-subagent-result',
     'panel-response',
     'update-response',
+    'provider-wait-response',
     'command-output',
     'command-done',
   ]);
@@ -615,6 +617,16 @@ export async function runHeadless(app: AppContext, argv: string[] = [], testing:
       emit(event);
     };
     switch (cmd.type) {
+      case 'provider-wait-request': {
+        // Direct Unix ingress only: intentionally outside the shared panel dispatcher, commands and tools.
+        const result = providerWait.run(cmd);
+        if (cmd.action === 'release') {
+          const target = result.outcome === 'refused' ? '' : ` agent=${JSON.stringify(cmd.agent)} model=${JSON.stringify(cmd.model)}`;
+          log(`provider-wait release:${target} ${result.outcome}${'reason' in result ? ` (${result.reason})` : ''}`);
+        }
+        reply({ type: 'provider-wait-response', corrId: corrIdOf(cmd.corrId), ...result });
+        return;
+      }
       case 'subscribe': {
         if (!Array.isArray(cmd.events)) {
           log('subscribe rejected: events must be array');
@@ -895,6 +907,8 @@ export async function runHeadless(app: AppContext, argv: string[] = [], testing:
     !turnWorkInFlight() && workBesideTurns().length === 0 && app.framework.getHostModeStatus().drained;
   const nothingInFlight = (): boolean =>
     quietButScripts() && app.framework.getHostModeStatus().backgroundScripts === 0;
+
+  const providerWait = providerWaitIpc(app);
 
   const server: Server = createServer((socket) => {
     if (currentClient) {
