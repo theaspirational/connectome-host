@@ -729,16 +729,10 @@ export interface BundleMemoryConfig {
   bundlePath: string;
   /** Required SHA-256 hex digest of the versioned dna/ manifest. */
   dnaSha256: string;
-  /** Target fraction of usable budget to keep after a safe rollover cut (default: 0.5). */
-  rolloverKeepRatio?: number;
   /** Optional maxMessageTokens forwarded to ContextStrategy.maxMessageTokens. */
   maxMessageTokens?: number;
   /** Ops alert kind emitted when verified DNA cannot be loaded/injected. */
   dnaAlertKind?: string;
-  /** Ops alert kind emitted when rollover cannot find a safe coherent cut. */
-  rolloverAlertKind?: string;
-  /** Whether to trigger Memory Review automatically when rollover is blocked (default: true). */
-  autoReviewOnBlockedRollover?: boolean;
   /** Opt-in mandatory Read-Before-Write Memory Review loop (default: disabled). */
   readBeforeWrite?: ReadBeforeWriteConfig | false;
   /**
@@ -806,11 +800,8 @@ export interface OwnerAdoptionConfig {
 export interface ResolvedBundleMemoryConfig {
   bundlePath: string;
   dnaSha256: string;
-  rolloverKeepRatio: number;
   maxMessageTokens?: number;
   dnaAlertKind: string;
-  rolloverAlertKind: string;
-  autoReviewOnBlockedRollover: boolean;
   readBeforeWrite: ResolvedReadBeforeWriteConfig;
   /** Present only when the recipe supplied it (and Read-Before-Write is enabled). */
   reviewInstructions?: string;
@@ -823,6 +814,7 @@ export interface ResolvedBundleMemoryConfig {
 }
 
 export const DEFAULT_DNA_ALERT_KIND = 'bundle-dna-unavailable';
+/** Ops alert kind emitted while ordinary turns are paused (and its `-clear` when they resume). */
 export const DEFAULT_ROLLOVER_ALERT_KIND = 'bundle-rollover-blocked';
 
 const READ_BEFORE_WRITE_KEYS = new Set([
@@ -1402,6 +1394,18 @@ const RETIRED_TOP_LEVEL_OPTIONS: Readonly<Record<string, { off: (value: unknown)
       (typeof value === 'object' && !Array.isArray(value) && (value as Record<string, unknown>).enabled !== true),
     refusal: 'was removed: the native Review starts by itself (nativeReview.v1AutoStart); remove it from the recipe',
   },
+  rolloverKeepRatio: {
+    off: (value) => value === 0.5,
+    refusal: 'was removed with the plain rollover cut: a window moves only at the boundary its Review credited (v1Window); remove it from the recipe',
+  },
+  autoReviewOnBlockedRollover: {
+    off: (value) => value === false,
+    refusal: 'was removed with the blocked rollover: an over-budget window takes the v1 pressure hold and its Review (v1AutoStart); remove it from the recipe',
+  },
+  rolloverAlertKind: {
+    off: (value) => value === DEFAULT_ROLLOVER_ALERT_KIND,
+    refusal: `was removed: the paused-turns alert is always "${DEFAULT_ROLLOVER_ALERT_KIND}"; remove it from the recipe`,
+  },
 };
 
 function refuseRetiredTopLevelOptions(raw: Record<string, unknown>): void {
@@ -1411,13 +1415,25 @@ function refuseRetiredTopLevelOptions(raw: Record<string, unknown>): void {
 }
 
 /**
- * The Review modes a recipe may ask for. Every Review reads before it writes (readBeforeWrite.enabled): the
- * one-shot Review was removed. Checked where a recipe's config becomes a running extension (register) and by the
- * preflight, after resolveBundleMemoryConfig.
+ * The Review modes a recipe may ask for: Read-Before-Write as a native pass in the v1 window with its automatic
+ * start (nativeReview.enabled, v1Window, v1AutoStart), or the headless Pilot's single pass (pilotItinerary). The
+ * one-shot Review, the Review of a blocked rollover outside the native pass and the native pass without the v1
+ * window were removed. Checked where a recipe's config becomes a running extension (register) and by the
+ * preflight, after resolveBundleMemoryConfig, which still resolves the other shapes for tests that build a
+ * strategy directly.
  */
 export function refuseRemovedReviewModes(config: ResolvedBundleMemoryConfig): void {
   if (!config.readBeforeWrite.enabled) {
     throw new Error('bundle-memory requires readBeforeWrite.enabled: true (the one-shot Memory Review was removed)');
+  }
+  const native = config.nativeReview;
+  if (!native.enabled) {
+    throw new Error('bundle-memory requires nativeReview.enabled: true with v1Window: true and v1AutoStart: true ' +
+      '(the Review of a blocked rollover outside the native pass was removed)');
+  }
+  if (!native.pilotItinerary && (native.v1Window !== true || native.v1AutoStart !== true)) {
+    throw new Error('bundle-memory nativeReview requires v1Window: true and v1AutoStart: true ' +
+      '(the plain rollover cut and the native pass without the v1 window were removed)');
   }
 }
 
@@ -1428,12 +1444,6 @@ export function resolveBundleMemoryConfig(raw: Record<string, unknown>): Resolve
   if (!bundlePath) {
     throw new Error('bundle-memory extension requires a non-empty "bundlePath" string in config');
   }
-  const rolloverKeepRatio = typeof raw.rolloverKeepRatio === 'number'
-    && Number.isFinite(raw.rolloverKeepRatio)
-    && raw.rolloverKeepRatio > 0
-    && raw.rolloverKeepRatio < 1
-    ? raw.rolloverKeepRatio
-    : 0.5;
 
   // Retired: the bundle's directories are always dna/, core/ and notes/. An older recipe may still name them.
   for (const [key, value] of Object.entries({ dnaPath: 'dna', coreDir: 'core', notesDir: 'notes' })) {
@@ -1452,9 +1462,8 @@ export function resolveBundleMemoryConfig(raw: Record<string, unknown>): Resolve
   const nativeReview = resolveNativeReviewConfig(raw.nativeReview, readBeforeWrite);
   const ordinaryConnectors = resolveOrdinaryConnectors(raw.ordinaryConnectors);
   const ownerAdoption = resolveOwnerAdoption(raw.ownerAdoption, raw.dnaSha256.toLowerCase());
-  if (nativeReview.pilotItinerary && (raw.autoReviewOnBlockedRollover !== false ||
-    reviewInstructions)) {
-    throw new Error('bundle-memory pilotItinerary requires legacy Review and review guidance off');
+  if (nativeReview.pilotItinerary && reviewInstructions) {
+    throw new Error('bundle-memory pilotItinerary requires review guidance off');
   }
   if (nativeReview.pilotItinerary && (nativeReview.pilotZulip
     ? Object.keys(ordinaryConnectors).length !== 1 || ordinaryConnectors.zulip?.kind !== 'zulip'
@@ -1464,17 +1473,12 @@ export function resolveBundleMemoryConfig(raw: Record<string, unknown>): Resolve
   return {
     bundlePath,
     dnaSha256: raw.dnaSha256.toLowerCase(),
-    rolloverKeepRatio,
     ...(typeof raw.maxMessageTokens === 'number' && Number.isFinite(raw.maxMessageTokens) && raw.maxMessageTokens > 0
       ? { maxMessageTokens: raw.maxMessageTokens }
       : {}),
     dnaAlertKind: typeof raw.dnaAlertKind === 'string' && raw.dnaAlertKind.trim()
       ? raw.dnaAlertKind.trim()
       : DEFAULT_DNA_ALERT_KIND,
-    rolloverAlertKind: typeof raw.rolloverAlertKind === 'string' && raw.rolloverAlertKind.trim()
-      ? raw.rolloverAlertKind.trim()
-      : DEFAULT_ROLLOVER_ALERT_KIND,
-    autoReviewOnBlockedRollover: raw.autoReviewOnBlockedRollover !== false,
     readBeforeWrite,
     ...(reviewInstructions !== undefined ? { reviewInstructions } : {}),
     ...(prompts !== undefined ? { prompts } : {}),
@@ -2139,18 +2143,3 @@ export interface ReviewWriteHoldView {
   ops: Array<{ conceptId: string; operationId: string; mode: 'create' | 'update' | 'delete' | 'move' | 'fold'; status: ReviewWriteOpStatus }>;
 }
 
-export type SafeCutResult =
-  | {
-      ok: true;
-      cutThroughSequence: Sequence;
-      nextAnchorSequence: Sequence;
-      droppedCount: number;
-      keptCount: number;
-      keptTokens: number;
-    }
-  | {
-      ok: false;
-      blocker: 'unreviewed' | 'tool-exchange' | 'uncertain-effect' | 'single-unit-oversized' | 'no-messages';
-      reason: string;
-      requiredReviewUpToSequence: Sequence | null;
-    };

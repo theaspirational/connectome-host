@@ -16,7 +16,7 @@ export {
   type ReviewQueryResult,
   type ReviewShowResult,
 } from './okfy.js';
-export { BundleMemoryStrategy, DnaUnavailableError, RolloverBlockedError, type NativeReviewAssessment } from './strategy.js';
+export { BundleMemoryStrategy, DnaUnavailableError, type NativeReviewAssessment } from './strategy.js';
 export {
   estimateNativeRequestTokens,
   NATIVE_CREDIT_UNPROVEN_REASON,
@@ -27,7 +27,7 @@ export {
 export { BundleMemoryModule } from './module.js';
 export { SHELL_TOOLS, SHELL_TRUST, ZULIP_TOOLS, type ResolvedOrdinaryConnectors } from './ordinary-connectors.js';
 export { BundleStore } from './bundle-store.js';
-export { findSafeCoherentCut, buildAtomicUnits } from './cut-planner.js';
+export { checkCutAt, buildAtomicUnits } from './cut-planner.js';
 export {
   runMemoryReview,
   parseReadBeforeWriteStep,
@@ -61,7 +61,7 @@ export function register(api: ExtensionApi, rawConfig: Record<string, unknown>):
   api.registerRequestGuard(raw => coordinator.assertProviderPack(raw));
   api.registerRequestGuard(refuseReviewRoundWithoutItsImages);
   api.registerStrategy('bundle-memory', (ctx) => {
-    // Allow strategy-level overrides (e.g. maxMessageTokens, rolloverKeepRatio)
+    // Allow strategy-level overrides (maxMessageTokens)
     // while keeping the shared coordinator from the extension config.
     if (typeof ctx.config.maxMessageTokens === 'number' && ctx.config.maxMessageTokens > 0) {
       coordinator.config.maxMessageTokens = ctx.config.maxMessageTokens;

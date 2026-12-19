@@ -524,7 +524,7 @@ describe('bundle-memory reviewInstructions — Host route (pinned local OKFy)', 
     const raw = JSON.parse(readFileSync(provisioned.recipePath, 'utf8')) as {
       extensions: { 'bundle-memory': { config: Record<string, unknown> } };
     };
-    Object.assign(raw.extensions['bundle-memory'].config, { autoReviewOnBlockedRollover: false, ...config });
+    Object.assign(raw.extensions['bundle-memory'].config, { ...config });
     writeFileSync(provisioned.recipePath, JSON.stringify(raw, null, 2) + '\n', 'utf8');
     return { root, recipePath: provisioned.recipePath };
   }

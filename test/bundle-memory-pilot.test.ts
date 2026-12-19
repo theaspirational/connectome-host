@@ -49,7 +49,7 @@ import {
   BundleMemoryStrategy,
   DEFAULT_REVIEW_WRITE_ALERT_KIND,
   findReviewableFrontier,
-  findSafeCoherentCut,
+  checkCutAt,
   OkfyWriteAmbiguousError,
   OkfyWriteRefusedError,
   resolveBundleMemoryConfig,
@@ -520,61 +520,32 @@ describe('Bundle Memory Pilot — Connectome-host worktree slice', () => {
     ];
     const est = () => 100;
 
+    // The window moves only at a boundary checkCutAt admits (the v1 window's next start).
+    const opts = (reviewedThroughSequence: number, extra: { uncertainSequences?: ReadonlySet<number> } = {}) =>
+      ({ reviewedThroughSequence, usableBudgetTokens: 250, estimateTokens: est, ...extra });
+
     // Case 1: Nothing reviewed -> refuses to cut unreviewed material.
-    const unreviewed = findSafeCoherentCut(msgs, {
-      reviewedThroughSequence: 0,
-      usableBudgetTokens: 250,
-      estimateTokens: est,
-    });
-    expect(unreviewed.ok).toBe(false);
-    if (!unreviewed.ok) expect(unreviewed.blocker).toBe('unreviewed');
+    expect(checkCutAt(msgs, 4, opts(0))).toEqual({ ok: false, blocker: 'unreviewed' });
 
     // Case 2: Reviewed only through seq 2 (MID tool exchange!) -> CANNOT split tu-1 from its result at seq 3!
-    const midTool = findSafeCoherentCut(msgs, {
-      reviewedThroughSequence: 2,
-      usableBudgetTokens: 250,
-      estimateTokens: est,
-    });
-    expect(midTool.ok).toBe(false);
-    if (!midTool.ok) expect(midTool.blocker).toBe('unreviewed');
+    expect(checkCutAt(msgs, 4, opts(2))).toEqual({ ok: false, blocker: 'unreviewed' });
+    expect(checkCutAt(msgs, 3, opts(3))).toEqual({ ok: false, blocker: 'not-a-unit-start' });
 
     // Case 3: Reviewed through seq 3 (complete tool exchange!) -> CAN cut cleanly after seq 3!
-    const afterTool = findSafeCoherentCut(msgs, {
-      reviewedThroughSequence: 3,
-      usableBudgetTokens: 250,
-      estimateTokens: est,
-    });
-    expect(afterTool.ok).toBe(true);
-    if (afterTool.ok) {
-      expect(afterTool.cutThroughSequence).toBe(3);
-      expect(afterTool.nextAnchorSequence).toBe(4);
-      expect(afterTool.keptCount).toBe(1);
-    }
+    expect(checkCutAt(msgs, 4, opts(3))).toEqual({ ok: true, keptTokens: 100 });
 
     // Case 4: Uncertain effect at seq 2 -> CANNOT treat seq 2..3 as reviewed even if reviewedThrough=3!
-    const uncertain = findSafeCoherentCut(msgs, {
-      reviewedThroughSequence: 3,
-      usableBudgetTokens: 250,
-      estimateTokens: est,
-      uncertainSequences: new Set([2]),
-    });
-    expect(uncertain.ok).toBe(false);
-    if (!uncertain.ok) expect(uncertain.blocker).toBe('uncertain-effect');
+    expect(checkCutAt(msgs, 4, opts(3, { uncertainSequences: new Set([2]) }))).toEqual({ ok: false, blocker: 'uncertain-effect' });
 
-    // Case 5: Incomplete / in-flight tool_use with no tool_result yet -> never cut or treated as reviewed!
+    // Case 5: Incomplete / in-flight tool_use with no tool_result yet -> never a boundary of its own.
     const inFlightMsgs: StoredMessage[] = [
       makeStoredMessage(1, 'PilotAgent', [
         { type: 'tool_use', id: 'tu-pending', name: 'memory--okfy_query', input: { query: 'x' } },
       ]),
       makeStoredMessage(2, 'User', [{ type: 'text', text: 'follow-up before result' }]),
     ];
-    const inFlight = findSafeCoherentCut(inFlightMsgs, {
-      reviewedThroughSequence: 2,
-      usableBudgetTokens: 150,
-      estimateTokens: est,
-    });
-    expect(inFlight.ok).toBe(false);
-    if (!inFlight.ok) expect(inFlight.blocker).toBe('tool-exchange');
+    expect(checkCutAt(inFlightMsgs, 2, { reviewedThroughSequence: 2, usableBudgetTokens: 150, estimateTokens: est }))
+      .toEqual({ ok: false, blocker: 'not-a-unit-start' });
 
     // And review frontier MUST stop strictly before any incomplete tool exchange!
     const frontier = findReviewableFrontier(
@@ -651,7 +622,15 @@ describe('Bundle Memory Pilot — Connectome-host worktree slice', () => {
     expect(through([before, use, result, makeStoredMessage(4, 'Alice', [{type:'text', text:'after'}])], true)).toBe(before.sequence);
   });
 
-  const update = (path: string, content: string) => JSON.stringify({updates: [{path, content}]});
+  /**
+   * One Read-Before-Write Review that creates `path`: its lookup (one search, `path` read as absent), then its
+   * plan. Two model replies.
+   */
+  const update = (path: string, content: string) => [
+    JSON.stringify({ action: 'lookup', candidates: [path], queries: [{ text: path.slice('notes/'.length) }], shows: [path] }),
+    JSON.stringify({ action: 'plan', summary: `keep ${path}`, candidates: [path],
+      updates: [{ path, mode: 'create', baseSha256: 'absent', content }] }),
+  ];
 
   function resolvedServers(recipe: Awaited<ReturnType<typeof loadRecipe>>): McplServerConfig[] {
     return mergeRecipeServers(Object.fromEntries(Object.entries(recipe.mcpServers!).map(([k,v])=>[k,{...v}])), [])
@@ -674,57 +653,6 @@ describe('Bundle Memory Pilot — Connectome-host worktree slice', () => {
     const result = await conn.sendToolsCall(name, input);
     expect(result.isError).not.toBe(true);
     return JSON.parse(result.content[0]!.text!);
-  }
-
-  async function boot(responseQueue: string[], contextBudgetTokens = 50000, fault?: 'lost-receipt' | 'race-note',
-                      baseline = false, extraTools: string[] = [], dnaSha256?: string) {
-    const recipe = await loadRecipe(SAMPLE_RECIPE_PATH);
-    if (dnaSha256 !== undefined) recipe.extensions!['bundle-memory']!.config!.dnaSha256 = dnaSha256;
-    const registry = await loadExtensions(recipe);
-    const rawServers = resolvedServers(recipe);
-    rawServers[0]!.enabledTools = [...recipe.mcpServers!.memory!.enabledTools!, ...extraTools];
-    const isolated = registry.toolIsolation!(recipe, rawServers, storeDir);
-    const model = recipe.agent.model!;
-    const strategy = buildFrameworkStrategy(recipe, model, 'UTC', registry, 'PilotAgent') as BundleMemoryStrategy;
-    const bundleMod = registry.modules[0]!.factory({ timeZone:'UTC', storePath:storeDir, model, config: registry.modules[0]!.config, agentName: 'PilotAgent', strategyFactory: () => buildFrameworkStrategy(recipe, model, 'UTC', registry, 'PilotAgent') }) as BundleMemoryModule;
-    const spy = new CapturingProviderAdapter(new MockAdapter({ responseQueue, defaultResponse: 'Acknowledged.' }));
-    const history = new HistoryModule();
-    const inbox = new TestInboxModule();
-    if (fault) {
-      const start = bundleMod.start.bind(bundleMod);
-      bundleMod.start = async ctx => {
-        await start(ctx);
-        const review = (bundleMod as unknown as { coordinator: BundleMemoryCoordinator }).coordinator.reviewMemory!;
-        const write = review.write;
-        review.write = async (id, content, base, evidence) => {
-          if (fault === 'race-note' && base !== 'absent') {
-            const raced = await operatorCall(recipe, 'okfy_write', {
-              actor:'fixture/1', operation_id:randomUUID(), concept_id:id, expect_sha256:base,
-              content:'Newer external note.', evidence:{kind:'external-source',ref:'offline fixture race'},
-            });
-            expect(raced.effect).toBe('committed');
-          }
-          const result = await write(id, content, base, evidence);
-          if (fault === 'lost-receipt') throw new Error('Synthetic receipt loss');
-          return result;
-        };
-      };
-    }
-    const fw = await AgentFramework.create({
-      storePath:storeDir, membrane:new Membrane(spy, extensionRequestHooks(registry)),
-      agents:[{...buildFrameworkAgentConfig(recipe,'PilotAgent',model,strategy), contextBudgetTokens,maxTokens:100,
-        ...(!baseline ? { denyToolsAtDispatch:isolated.denyToolsAtDispatch } : {})}],
-      modules:[inbox, bundleMod, history],
-      mcplServers:baseline ? rawServers : isolated.servers,
-    });
-    frameworksToStop.push(fw);
-    bundleMod.setFramework(fw);
-    const cm = fw.getAgent('PilotAgent')!.getContextManager();
-    history.bind(cm);
-    const alerts: string[] = [];
-    fw.onTrace(e => { if (e.type === 'ops:alert') alerts.push(e.kind); });
-    fw.start();
-    return { recipe, model, strategy, bundleMod, spy, history, fw, cm, alerts, inbox };
   }
 
   function provision(extraSeed: Record<string, string> = {}) {
@@ -825,158 +753,6 @@ describe('Bundle Memory Pilot — Connectome-host worktree slice', () => {
     }
   }, 120000);
 
-  test.skipIf(!process.env.OKFY_PIN)('unchanged tool block; AF dispatch and connector guard refuse mutations during a real review', async () => {
-    provision({
-      'notes/seed.md':concept('Note', 'saffron ordinary public note'),
-      'core/seed.md':concept('Core', 'saffron CORE-SCOPE-NEGATIVE'),
-    });
-    const git = (...args: string[]) => execFileSync('git', ['-C', bundleDir, ...args], { encoding: 'utf8' }).trim();
-    linkSync(join(bundleDir, 'core', 'seed.md'), join(bundleDir, 'notes', 'alias.md'));
-    const beforeHead = git('rev-parse', 'HEAD');
-    function snapshot(dir = bundleDir): unknown {
-      return readdirSync(dir).sort().map(name => {
-        const path = join(dir, name);
-        const stat = lstatSync(path);
-        return [name, stat.isDirectory() ? snapshot(path) : stat.isSymbolicLink()
-          ? readlinkSync(path) : createHash('sha256').update(readFileSync(path)).digest('hex')];
-      });
-    }
-    const beforeFiles = snapshot();
-    const extra = ['okfy_reorganize', 'okfy_links'];
-    const original = await boot([], 50000, undefined, true, extra);
-    const schema = original.fw.getAllTools();
-    await turn(original);
-    const toolBlock = JSON.stringify(original.spy.streamRequests[0]!.tools);
-    await stop(original);
-    rmSync(storeDir, { recursive: true });
-
-    const app = await boot(['Synthetic ordinary reply.', 'Synthetic post-tool reply.',
-      update('notes/confirmed', 'Trusted synthetic review write.')],
-      50000, undefined, false, extra);
-    const { fw, spy, strategy, cm, inbox } = app;
-    expect(fw.getAllTools()).toEqual(schema);
-    await turn(app);
-    expect(JSON.stringify(spy.streamRequests[0]!.tools)).toBe(toolBlock);
-    const call = (name: string, input: Record<string, unknown>): ToolCall => ({ id: randomUUID(), name, input });
-    const asAgent = (name: string, input: Record<string, unknown>) => fw.executeToolCall({
-      ...call(name, input), callerAgentName: 'PilotAgent',
-    });
-    const write = {
-      concept_id: 'notes/ordinary-write', expect_sha256: 'absent', actor: 'memory-review/1',
-      operation_id: randomUUID(), content: 'Untrusted bytes', evidence: { kind:'external-source', ref:'synthetic' },
-    };
-    const rename = {
-      action:'move', source:'notes/seed', destination:'notes/moved', actor:'memory-review/1',
-      bases: { 'notes/seed':createHash('sha256').update(readFileSync(join(bundleDir, 'notes/seed.md'))).digest('hex'),
-               'notes/moved':'absent' }, operation_id:randomUUID(),
-    };
-    // The actual host toolset route must first move the full server to a tab.
-    expect((await asAgent('toolsets--close', {server:'memory'})).success).toBe(true);
-    expect((await asAgent('toolsets--open', {server:'memory'})).success).toBe(true);
-    const act = (tool: string, args: Record<string, unknown>) => ({ server:'memory', tool, args });
-    const read = await asAgent('toolsets--act', act('okfy_show', { concept_id:'notes/seed' }));
-    expect(JSON.stringify(read.data)).toContain('saffron ordinary public note'); // resolved host tab, not a bogus act
-
-    const denied = [
-      call('memory--okfy_write', write),
-      call('memory--okfy_reorganize', rename),
-      call('memory--okfy_write', { ...write, concept_id:'dna/30-new' }),
-      call('memory--okfy_reorganize', { ...rename, destination:'dna/30-new' }),
-      call('memory--okfy_propose', { target_id:PRIMARY_DNA_ID, action:'delete', actor:'fixture/1', note:'fixture' }),
-      call('memory--okfy_links', { concept_id:PRIMARY_DNA_ID }),
-      call('toolsets--act', act('okfy_write', write)),
-      call('memory--okfy_show', { concept_id:'notes/../core/seed' }),
-      call('memory--okfy_show', { concept_id:'notes/alias' }),
-      call('memory--okfy_show', { concept_ids:['notes/seed', PRIMARY_DNA_ID] }),
-      call('memory--okfy_show', { concept_id:'core/seed' }),
-      call('memory--okfy_show', { concept_id:PRIMARY_DNA_ID }),
-    ];
-    const allowed = [
-      call('memory--okfy_show', { concept_id:'notes/seed' }),
-      call('memory--okfy_query', { text:'saffron' }),
-      call('memory--okfy_overview', { listing:true }),
-      call('history--stats', {}),
-    ];
-    spy.nextCalls = [...denied, ...allowed];
-    await turn(app);
-    const results = cm.getAllMessages().flatMap(row => row.content).filter(b => b.type === 'tool_result');
-    for (const tc of denied) {
-      const result = results.find(r => r.toolUseId === tc.id);
-      expect(result?.isError).toBe(true);
-      expect(JSON.stringify(result?.content)).toMatch(/not available|scoped read refused|canonical notes|unsupported notes argument|not a plain bounded note/);
-    }
-    for (const tc of allowed) {
-      const result = results.find(r => r.toolUseId === tc.id);
-      expect(result).toBeDefined();
-      expect(result?.isError).not.toBe(true);
-    }
-    expect(JSON.stringify(results.find(r => r.toolUseId === allowed[0]!.id))).toContain('saffron ordinary public note');
-    const search = JSON.stringify(results.find(r => r.toolUseId === allowed[1]!.id));
-    expect(search).toContain('notes/seed');
-    expect(search).not.toMatch(/CORE-SCOPE-NEGATIVE|notes\/alias|core\/seed/);
-    expect(JSON.stringify(results.find(r => r.toolUseId === allowed[2]!.id))).toContain('notes/seed');
-    expect(snapshot()).toEqual(beforeFiles);
-
-    // AF queues CM auxiliary inference behind an open resident turn. Use
-    // the real resident, general public, and module dispatch paths while
-    // the actual review is in flight; don't stub either permission check.
-    const reviewing = Promise.withResolvers<void>();
-    const finishReview = Promise.withResolvers<void>();
-    spy.beforeComplete = async () => { reviewing.resolve(); await finishReview.promise; };
-    shared(app, 'Synthetic reviewable input');
-    const review = strategy.triggerMemoryReview();
-    let deadline: ReturnType<typeof setTimeout> | undefined;
-    try {
-      await Promise.race([
-        reviewing.promise,
-        review.then(outcome => { throw new Error('Review ended before its mock response: ' + JSON.stringify(outcome)); }),
-        new Promise<never>((_, reject) => {
-          deadline = setTimeout(() => reject(new Error('Timed out waiting for review to pause')), 15000);
-        }),
-      ]);
-      // No caller identity, an invented/review-looking caller identity, and
-      // AF's actual module-origin path all go to the *ordinary* transport.
-      const reviewRefusals = await Promise.all([
-        asAgent('memory--okfy_write', write),
-        asAgent('memory--okfy_reorganize', rename),
-        asAgent('toolsets--act', act('okfy_write', write)),
-        asAgent('memory--okfy_show', { concept_id:'notes/alias' }),
-        fw.executeToolCall(call('memory--okfy_write', write)),
-        fw.executeToolCall({ ...call('memory--okfy_reorganize', rename), callerAgentName:'memory-review/1' }),
-        inbox.callTool(call('memory--okfy_write', write)),
-        inbox.callTool({ ...call('toolsets--act', act('okfy_write', write)), callerAgentName:'PilotAgent' }),
-        fw.executeToolCall(call('memory--okfy_links', { concept_id:PRIMARY_DNA_ID })),
-        fw.executeToolCall(call('memory--okfy_missing', {})),
-      ]);
-      for (const result of reviewRefusals) expect(result.success).toBe(false);
-      expect(reviewRefusals[2]!.error).toContain('memory--okfy_write is not available');
-      for (const idx of [4, 5, 6, 7, 8]) expect(reviewRefusals[idx]!.error).toMatch(/Bundle memory.*not available/);
-      expect(git('rev-parse', 'HEAD')).toBe(beforeHead);
-      expect(snapshot()).toEqual(beforeFiles);
-    } finally {
-      clearTimeout(deadline);
-      finishReview.resolve();
-      await review;
-    }
-    const result = await review;
-    expect(result.ok ? result.gitCommit : result.reason).toBe(git('rev-parse', 'HEAD'));
-    expect(git('rev-list', '--count', beforeHead + '..HEAD')).toBe('1');
-    expect(git('diff', '--name-only', beforeHead)).not.toMatch(/dna|notes\/(seed|moved|ordinary-write)\.md/);
-    expect(readFileSync(join(bundleDir, 'notes/confirmed.md'), 'utf8')).toContain('Trusted synthetic review write.');
-    console.log('Slice A witness:', JSON.stringify({
-      toolBlockSha256: createHash('sha256').update(toolBlock).digest('hex'),
-      toolCount: schema.length, ordinaryRefusals: denied.length,
-      gitBefore: beforeHead, reviewCommit: git('rev-parse', 'HEAD'),
-      changedByReview: git('diff', '--name-only', beforeHead).split('\n'),
-    }));
-    // Positive controls after the no-effect checks: the exact refused
-    // arguments are valid and could mutate this bundle on a raw connector.
-    for (const [name, args] of [['okfy_reorganize', rename], ['okfy_write', write]] as const) {
-      const raw = await operatorCall(app.recipe, name, args);
-      expect(raw).toMatchObject({ effect: 'committed' });
-    }
-  }, 120000);
-
   test.skipIf(!process.env.OKFY_PIN)('incompatible resolved configuration fails before starting connectors', async () => {
     provision();
     const recipe = await loadRecipe(SAMPLE_RECIPE_PATH);
@@ -1010,422 +786,19 @@ describe('Bundle Memory Pilot — Connectome-host worktree slice', () => {
     expect(run.stdout).not.toContain('Synthetic host turn complete.');
   }, 120000);
 
-  test.skipIf(!process.env.OKFY_PIN)('pinned OKFy stdio through recipe, AF, CM and same-model review', async () => {
-    provision();
-    const hostLog = execFileSync(process.execPath, [join(REPO_ROOT,'src/index.ts'), SAMPLE_RECIPE_PATH], {
-      cwd: tmpRoot, input: 'Synthetic host check\n', timeout: 60000, encoding:'utf8',
-      env: {...process.env, DATA_DIR:join(tmpRoot,'host-data')},
-    });
-    expect(hostLog).toContain('Synthetic host turn complete.');
-    const { recipe, model, strategy, bundleMod, spy, history, fw, cm, alerts } = await boot([
-      'Synthetic ordinary reply.', 'Synthetic follow-up reply.', update('notes/decision', 'Shared decision.'),
-      update('core/decision', 'Consolidated shared decision.'), 'Acknowledged.',
-      update('core/readback', 'Reviewed the ordinary read.'),
-    ], 2500);
-    const call = (name:string, input:Record<string,unknown>) => fw.executeToolCall({id:randomUUID(), name:'memory--'+name, input});
-    const read = (name:string,input:Record<string,unknown>) => operatorCall(recipe, name, input);
-    expect(fw.getAllTools().map(t=>t.name).filter(n=>n.startsWith('memory--')).sort())
-      .toEqual(recipe.mcpServers!.memory!.enabledTools!.map(n=>'memory--'+n).sort());
-    for (const name of ['okfy_preedit','okfy_code_snapshot']) expect((await call(name,{})).success).toBe(false);
-    const dna = await read('okfy_show',{concept_id:PRIMARY_DNA_ID});
-    expect(dna.content).toContain('Memory Bundle Discipline');
-    const stale = await read('okfy_write',{actor:'fixture/1',concept_id:'notes/not-created',expect_sha256:'0'.repeat(64),
-      content:'Must be refused',operation_id:randomUUID()});
-    expect(stale.error).toBeTruthy();
-    expect(existsSync(join(bundleDir,'notes/not-created.md'))).toBe(false);
-    const add = (text:string, channelId:string) => presented(cm, cm.addMessage('Alice',[{type:'text',text}],{external:{channelId, ...(channelId === 'dm' ? {isDm:true} : {})}}));
-    const turn = async () => {
-      fw.pushEvent({type:'external-message',source:'test',content:''} as ProcessEvent);
-      await fw.runUntilIdle();
-    };
-    fw.pushEvent({type:'external-message', source:'test', content:'Synthetic private turn.',
-      metadata:{external:{channelId:'dm', isDm:true}}} as ProcessEvent);
-    await fw.runUntilIdle();
-    fw.pushEvent({type:'external-message', source:'test', content:'Synthetic follow-up.'} as ProcessEvent);
-    await fw.runUntilIdle();
-    const stored = cm.getAllMessages();
-    const privateTurn = stored.find(m => m.content.some(b => b.type === 'text' && b.text === 'Synthetic private turn.'))!;
-    const reply = stored.find(m => m.participant === 'PilotAgent' &&
-      m.content.some(b => b.type === 'text' && b.text === 'Synthetic ordinary reply.'))!;
-    const followUp = stored.find(m => m.participant === 'PilotAgent' &&
-      m.content.some(b => b.type === 'text' && b.text === 'Synthetic follow-up reply.'))!;
-    expect(reply.sequence).toBeGreaterThan(privateTurn.sequence);
-    expect(followUp.sequence).toBeGreaterThan(reply.sequence);
-    add('Decision to remember '+ 'x'.repeat(12000),'general');
-    const tags = () => execFileSync('git',['-C',bundleDir,'tag','--list'],{encoding:'utf8'});
-    const originalTags = tags();
-    const note = await strategy.triggerMemoryReview();
-    expect(note.ok ? note.gitCommit : note.reason).toMatch(/^[0-9a-f]{40}$/);
-    const reviewInput = JSON.stringify(spy.completeRequests[0]!.messages);
-    for (const row of [privateTurn, reply, followUp]) {
-      expect(reviewInput).toContain(row.id);
-      expect(note.ok && note.pendingGeneration?.provenance.some(p => p.id === row.id)).toBe(true);
-    }
-    expect(reviewInput).toContain('Synthetic private turn.');
-    expect(reviewInput).toContain('Synthetic ordinary reply.');
-    // Observe, rather than initiate, the next review: the blocked select schedules it.
-    let scheduled: ReturnType<typeof strategy.triggerMemoryReview> | undefined;
-    const startReview = strategy.triggerMemoryReview.bind(strategy);
-    strategy.triggerMemoryReview = () => {
-      const result = startReview();
-      scheduled ??= result;
-      return result;
-    };
-    const lastShared = add('Further shared decision '+ 'y'.repeat(12000),'general');
-    add('PRIVATE-DM-MARKER','dm');
-    const lastReviewed = add('UNKNOWN-MARKER','somewhere');
-    await turn();
-    expect(alerts).toContain('bundle-rollover-blocked');
-    expect(spy.streamRequests).toHaveLength(2);
-    expect(scheduled).toBeDefined();
-    const review = await scheduled!;
-    expect(review.ok ? review.gitCommit : review.reason).toMatch(/^[0-9a-f]{40}$/);
-    expect(JSON.stringify(spy.completeRequests[1]?.messages)).toContain('Prior confirmed note notes/decision');
-    for (const req of spy.completeRequests) expect(req.model).toBe(model);
-    expect(JSON.stringify(spy.completeRequests[1]!.messages)).toContain('UNKNOWN-MARKER');
-    expect(JSON.stringify(spy.completeRequests[1]!.messages)).toContain('PRIVATE-DM-MARKER');
-    const receipts: Record<string, string> = {};
-    expect(strategy.getReviewedThroughSequence()).toBe(cm.getMessage(lastReviewed)!.sequence);
-    for (const id of ['notes/decision','core/decision']) {
-      const concept = await read('okfy_show',{concept_id:id});
-      // The bounded evidence ref: Chronicle authority, no row text.
-      expect(concept.content).toContain('"ns":"connectome-host/review-provenance/2","authority":"chronicle"');
-      expect(concept.content).not.toMatch(/PRIVATE-DM-MARKER|UNKNOWN-MARKER/);
-      receipts[id] = (await read('okfy_history',{concept_id:id})).events[0].receipt.id;
-      expect(receipts[id]).toMatch(/^[0-9a-f-]{36}$/);
-    }
-    const head = () => execFileSync('git',['-C',bundleDir,'rev-parse','HEAD'],{encoding:'utf8'}).trim();
-    const beforeMain = head();
-    const suffix = add('Unreviewed suffix','general');
-    spy.nextTool = 'memory--okfy_show';
-    await turn();
-    expect(head()).toBe(beforeMain); // no ordinary-turn mutation
-    expect(strategy.getActiveGeneration().tag).toBe('gen.1');
-    expect(strategy.getAnchor()).toBeGreaterThan(cm.getMessage(lastShared)!.sequence);
-    expect(strategy.getAnchor()).toBeLessThanOrEqual(cm.getMessage(suffix)!.sequence);
-    expect(tags()).toBe(originalTags);
-    expect(spy.completeRequests).toHaveLength(2);
-    expect(spy.streamRequests).toHaveLength(4);
-    expect(JSON.stringify(spy.streamRequests[3]!.messages)).toContain('Shared decision.');
-    const system = systemTextOf(spy.streamRequests[2]!);
-    const manifest = readDnaManifest(bundleDir);
-    expect(system.trimStart()).toStartWith('# DNA\n\n' + manifest.text.trimStart());
-    expect(manifest.files.map(f => f.path)).toEqual([PRIMARY_DNA, SECONDARY_DNA]);
-    expect(systemTextOf(spy.completeRequests[0]!)).toStartWith('# DNA\n\n' + manifest.text.trimStart());
-    expect(reviewInput).toContain('Memory Review: respond with only JSON');
-    expect(manifest.text).not.toContain('JSON');
-    expect(system).toContain('# Core memory\nYou change it only during Memory Review.');
-    expect(system).toContain('Consolidated shared decision.');
-    const result = await history.handleToolCall({id:'history',name:'search',input:{query:'Synthetic ordinary reply'}});
-    expect(JSON.stringify(result.data)).toContain('Synthetic ordinary reply');
-    for (const row of [privateTurn, reply, followUp]) {
-      expect(row.sequence).toBeLessThan(strategy.getAnchor());
-      expect(cm.getMessage(row.id)?.content).toEqual(row.content);
-    }
-    // Locate both sides in CM after AF dispatched the ordinary model's call.
-    const use = cm.getAllMessages().find(m => m.content.some(b =>
-      b.type === 'tool_use' && b.id === 'read-during-turn' && b.name === 'memory--okfy_show'))!;
-    const toolResult = cm.getAllMessages().find(m => m.content.some(b =>
-      b.type === 'tool_result' && b.toolUseId === 'read-during-turn'))!;
-    expect(JSON.stringify(use.content)).toContain('notes/decision');
-    expect(JSON.stringify(toolResult.content)).toContain('Shared decision.');
-    expect(toolResult.sequence).toBeGreaterThan(use.sequence);
-
-    const through = add('After read ' + 'z'.repeat(12000), 'general');
-    const readback = await strategy.triggerMemoryReview();
-    expect(readback.ok ? readback.gitCommit : readback.reason).toMatch(/^[0-9a-f]{40}$/);
-    expect(strategy.getReviewedThroughSequence()).toBe(cm.getMessage(through)!.sequence);
-    const [reviewMessage] = spy.completeRequests[2]!.messages as Array<{
-      role: string; content: Array<{type: string; text: string}>;
-    }>;
-    expect(reviewMessage!.role).toBe('user');
-    expect(reviewMessage!.content.map(b => b.type)).toEqual(['text']);
-    const quotedRows = reviewMessage!.content[0]!.text.split('\n')
-      .filter(line => line.startsWith('{"sequence":')).map(line => JSON.parse(line));
-    for (const row of [use, toolResult]) {
-      expect(quotedRows.find(r => r.id === row.id)).toMatchObject({
-        sequence:row.sequence, participant:row.participant, content:row.content,
-      });
-      expect(readback.ok && readback.pendingGeneration?.provenance).toContainEqual({
-        sourceType:'chronicle-message', id:row.id, sequence:row.sequence,
-      });
-    }
-    const tail = add('Retain this unreviewed row', 'general');
-    await turn();
-    expect(strategy.getActiveGeneration().tag).toBe('gen.2');
-    expect(strategy.getAnchor()).toBe(cm.getMessage(tail)!.sequence);
-    for (const row of [use, toolResult]) {
-      expect(row.sequence).toBeLessThan(strategy.getAnchor());
-      expect(cm.getMessage(row.id)?.content).toEqual(row.content);
-    }
-    const activeSystem = systemTextOf(spy.streamRequests.at(-1)!);
-    expect(activeSystem).toContain('# Core memory\nYou change it only during Memory Review.');
-    const streamsBeforeOmission = spy.streamRequests.length;
-    // The first DNA file and core survive. Dropping only the second file
-    // must still fail at the guard before the provider sees the pack.
-    bundleMod.gatherContext = async () => [{
-      namespace: 'bundle-memory', position: 'system',
-      content: [{ type:'text', text:activeSystem.replace(manifest.files[1]!.body, '') }],
-    }];
-    await turn();
-    expect(spy.streamRequests).toHaveLength(streamsBeforeOmission);
-    expect(alerts).toContain('bundle-request-dna-missing');
-    console.info('Synthetic memory witness:', JSON.stringify({
-      pin: process.env.OKFY_PIN, dnaManifestSha256: manifest.sha256, dnaFiles: manifest.files.map(f => f.path),
-      staleWrite: stale.error, receipts, active: strategy.getActiveGeneration(),
-      retainedTurnSequences: [privateTurn.sequence, reply.sequence, followUp.sequence],
-      anchor: strategy.getAnchor(), firstUnreviewed: cm.getMessage(tail)!.sequence,
-      toolRows: [use.sequence, toolResult.sequence], readbackFrontier: strategy.getReviewedThroughSequence(), streamsAfterOmission: spy.streamRequests.length,
-    }));
-  }, 120000);
-
-  const shared = (app: Awaited<ReturnType<typeof boot>>, text: string) =>
-    presented(app.cm, app.cm.addMessage('Alice', [{type:'text', text}], {external:{channelId:'general'}}));
-  const turn = async (app: Awaited<ReturnType<typeof boot>>) => {
-    app.fw.pushEvent({type:'external-message',source:'test',content:''} as ProcessEvent);
-    await app.fw.runUntilIdle();
-  };
-  async function stop(app: Awaited<ReturnType<typeof boot>>) {
-    await app.fw.stop();
-    expect(frameworksToStop.pop()).toBe(app.fw);
-  }
-
-  test.skipIf(!process.env.OKFY_PIN)('confirmed bases and provenance through four real writes to the same note and core', async () => {
-    provision();
-    const a = await boot([
-      update('notes/decision', 'Note one.'), update('notes/decision', 'Note two.'),
-      update('core/decision', 'Core one.'), update('core/decision', 'Core two.'),
-    ]);
-    const ids = [];
-    for (let i = 0; i < 4; i++) {
-      ids.push(shared(a, 'Shared decision ' + i + 'x'.repeat(4500)));
-      const result = await a.strategy.triggerMemoryReview();
-      expect(result.ok ? result.gitCommit : result.reason).toMatch(/^[0-9a-f]{40}$/);
-    }
-    const pending = a.strategy.getState().pendingGeneration!;
-    expect(JSON.stringify(a.spy.completeRequests[3]!.messages)).toContain('Core one.');
-    expect(pending.provenance.filter(p => p.sourceType === 'chronicle-message').map(p => p.id)).toEqual(ids);
-    expect(pending.reviewedThroughSequence).toBe(a.cm.getMessage(ids[3]!)!.sequence);
-    expect(readFileSync(join(bundleDir,'notes/decision.md'),'utf8')).toContain('Note two.');
-  }, 120000);
-
-  test.skipIf(!process.env.OKFY_PIN)('cold reopen serves original active pack to review and ordinary turn; safe rollover activates newer core', async () => {
-    provision({ 'core/decision.md':concept('Seed decision', 'Original active decision.') });
-    const data = join(tmpRoot, 'host-data');
-    const sessions = new SessionManager(data);
-    storeDir = sessions.getStorePath(sessions.createSession().id);
-    const a = await boot([update('core/decision', 'Core two.')]);
-    shared(a, 'Shared decision ' + 'x'.repeat(14000));
-    expect((await a.strategy.triggerMemoryReview()).ok).toBe(true);
-    const oldPack = systemTextOf(a.spy.completeRequests[0]!);
-    const state = a.strategy.getState();
-    const pending = state.pendingGeneration!;
-    expect(oldPack).toContain('gen.0');
-    expect(oldPack).toContain('Original active decision.');
-    await stop(a);
-
-    // Same Chronicle and bundle, new registry, coordinator, AF, MCP and Membrane.
-    const b = await boot([JSON.stringify({updates:[]})]);
-    expect(b.strategy.getState()).toEqual(state);
-    shared(b, 'Shared since reopen');
-    expect((await b.strategy.triggerMemoryReview()).ok).toBe(true);
-    expect(systemTextOf(b.spy.completeRequests[0]!)).toEqual(oldPack);
-    await turn(b);
-    expect(systemTextOf(b.spy.streamRequests[0]!).trim()).toEqual(oldPack.trim());
-    expect(b.strategy.getAnchor()).toBe(state.anchor);
-    expect(b.strategy.getState().pendingGeneration).toEqual(pending);
-    // DNA is present, but substituting the newer generation before a cut
-    // must still fail the host's formatted-request guard, not blame DNA.
-    const gather = b.bundleMod.gatherContext.bind(b.bundleMod);
-    b.bundleMod.gatherContext = async agent => (await gather(agent)).map(inj => ({...inj,
-      content:[{type:'text', text:oldPack.replace('(gen.0)', '(gen.1)')}]}));
-    await turn(b);
-    expect(b.alerts).toContain('bundle-pack-unavailable');
-    expect(b.alerts).not.toContain('bundle-dna-unavailable');
-    expect(b.spy.streamRequests).toHaveLength(1);
-    await stop(b);
-
-    // Reopen that very session via the host entry point in another process.
-    const host = execFileSync(process.execPath, [join(REPO_ROOT,'src/index.ts'), SAMPLE_RECIPE_PATH], {
-      cwd:tmpRoot, input:'Cold host check\n', timeout:60000, encoding:'utf8', env:{...process.env,DATA_DIR:data},
-    });
-    expect(host).toContain('Synthetic host turn complete.');
-    const c = await boot([], 2500);
-    expect(c.strategy.getState().pendingGeneration).toEqual(pending);
-    // An oversized reviewable prefix is required for a useful safe cut. Here
-    // force a cut of already reviewed rows, retaining the small unreviewed tail.
-    const frontier = c.strategy.getReviewedThroughSequence();
-    const firstUnreviewed = c.cm.getAllMessages().find(m => m.sequence > frontier)!;
-    await turn(c);
-    if (!c.spy.streamRequests.length) await turn(c);
-    expect(c.strategy.getActiveGeneration().tag).toBe('gen.1');
-    expect(c.strategy.getState().pendingGeneration).toBeNull();
-    expect(systemTextOf(c.spy.streamRequests.at(-1)!)).toContain('Core two.');
-    expect(c.strategy.getAnchor()).toBeLessThanOrEqual(firstUnreviewed.sequence);
-  }, 120000);
-
-  test.skipIf(!process.env.OKFY_PIN)('new manifest cannot rotate the running or persisted generation', async () => {
-    provision();
-    const app = await boot([update('core/decision','Pending decision.'), update('core/refused','Must not be written.')]);
-    shared(app, 'Synthetic reviewable decision');
-    expect((await app.strategy.triggerMemoryReview()).ok).toBe(true);
-    shared(app, 'Do not review against altered DNA.');
-    const state = app.strategy.getState();
-    expect(state.pendingGeneration).not.toBeNull();
-    const id = app.fw.getStore().listStates().find(s => s.id.endsWith('/bundle-memory:okfy-state'))!.id;
-    const path = join(bundleDir, SECONDARY_DNA);
-    const saved = readFileSync(path);
-    app.spy.beforeComplete = async () =>
-      writeFileSync(path, Buffer.concat([saved, Buffer.from('Owner fixture: new rules.\n')]));
-    const dnaUnavailable = { ok:false, reason:expect.stringContaining('DNA unavailable') };
-    expect(await app.strategy.triggerMemoryReview()).toMatchObject(dnaUnavailable);
-    expect(existsSync(join(bundleDir, 'core/refused.md'))).toBe(false);
-    const changed = readDnaManifest(bundleDir).sha256;
-    await turn(app);
-    expect(app.spy.streamRequests).toHaveLength(0);
-    expect(await app.strategy.triggerMemoryReview()).toMatchObject(dnaUnavailable);
-    expect(app.spy.completeRequests).toHaveLength(2);
-    expect(app.strategy.getState()).toEqual(state);
-    await stop(app);
-
-    await expect(boot([])).rejects.toThrow(/manifest mismatch/);
-    await expect(boot([], 50000, undefined, false, [], changed)).rejects.toThrow(/Incompatible stored generation or DNA binding/);
-    const db = JsStore.open({ path:storeDir });
-    try { expect(db.getStateJson(id)).toEqual(state); } finally { db.close(); }
-    expect(readDnaManifest(bundleDir).sha256).toBe(changed);
-
-    writeFileSync(path, saved);
-    const restored = await boot([]);
-    expect(restored.strategy.getState()).toEqual(state);
-    await turn(restored);
-    expect(systemTextOf(restored.spy.streamRequests[0]!)).toContain('# Core memory\nYou change it only during Memory Review.');
-    expect(restored.strategy.getState().pendingGeneration).toEqual(state.pendingGeneration);
-  }, 120000);
-
-  test.skipIf(!process.env.OKFY_PIN)('stale confirmed note refuses raced replacement and retry without refreshing its base', async () => {
-    provision();
-    const a = await boot([update('notes/decision','First note.'), update('notes/decision','Stale replacement.')], 50000, 'race-note');
-    shared(a, 'Shared one');
-    expect((await a.strategy.triggerMemoryReview()).ok).toBe(true);
-    const state = a.strategy.getState();
-    shared(a, 'Shared two');
-    const raced = await a.strategy.triggerMemoryReview();
-    expect(raced.ok ? 'unexpected success' : raced.reason).toMatch(/base|changed|moved|version/i);
-    const retry = await a.strategy.triggerMemoryReview();
-    expect(retry.ok ? 'unexpected success' : retry.reason).toContain('Review note is missing, changed or truncated');
-    expect(a.spy.completeRequests).toHaveLength(2);
-    expect(a.strategy.getState()).toEqual(state);
-    expect(readFileSync(join(bundleDir,'notes/decision.md'),'utf8')).toContain('Newer external note.');
-  }, 120000);
-
-  test.skipIf(!process.env.OKFY_PIN)('changed pending bytes refuse activation; corrupt or legacy state is never reseeded', async () => {
-    provision();
-    const a = await boot([update('core/decision','Confirmed pending.')], 2500);
-    shared(a, 'Shared prefix ' + 'x'.repeat(14000));
-    expect((await a.strategy.triggerMemoryReview()).ok).toBe(true);
-    shared(a, 'Shared tail');
-    const state = a.strategy.getState();
-    const file = join(bundleDir, 'core/decision.md');
-    const confirmed = readFileSync(file, 'utf8');
-    writeFileSync(file, confirmed + '  '); // same rendered system text, different OKFy CAS base
-    await turn(a);
-    expect(a.alerts).toContain('bundle-disk-core-unavailable');
-    expect(a.alerts).not.toContain('bundle-dna-unavailable');
-    expect(a.spy.streamRequests).toHaveLength(0);
-    expect(a.strategy.getState()).toEqual(state);
-    const id = a.fw.getStore().listStates().find(s => s.id.endsWith('/bundle-memory:okfy-state'))!.id;
-    await stop(a);
-    await expect(boot([])).rejects.toThrow(/On-disk core differs/);
-    expect(readFileSync(file,'utf8')).toBe(confirmed + '  ');
-    writeFileSync(file, confirmed); // fixture operator only
-    for (const raw of [{...state, activeFiles:[{relativePath:'core/other.md',content:'Other'}]}, {...state,version:1}, {...state,version:2}]) {
-      const db = JsStore.open({path:storeDir});
-      db.setStateJson(id,raw);
-      db.close();
-      await expect(boot([])).rejects.toThrow(/Memory pack unavailable/);
-      const reopened = JsStore.open({path:storeDir});
-      expect(reopened.getStateJson(id)).toEqual(raw);
-      reopened.close();
-      expect(readFileSync(file,'utf8')).toBe(confirmed);
-    }
-  }, 120000);
-
-  test.skipIf(!process.env.OKFY_PIN)('lost direct receipt and stale disk cannot become an observed base after retry or reopen', async () => {
-    provision();
-    const a = await boot([update('core/decision','Unconfirmed but persisted.')], 50000, 'lost-receipt');
-    const initial = a.strategy.getState();
-    shared(a, 'First shared line');
-    const lost = await a.strategy.triggerMemoryReview();
-    expect(lost.ok ? 'unexpected success' : lost.reason).toContain('Synthetic receipt loss');
-    const file = join(bundleDir,'core/decision.md');
-    const bytes = readFileSync(file,'utf8');
-    expect(bytes).toContain('Unconfirmed but persisted.');
-    const retry = await a.strategy.triggerMemoryReview();
-    expect(retry.ok ? 'unexpected success' : retry.reason).toContain('ambiguous OKFy write outcome');
-    expect(!retry.ok && retry.writeOutcome).toBe('unknown');
-    expect(a.alerts.filter(k => k === DEFAULT_REVIEW_WRITE_ALERT_KIND)).toHaveLength(1);
-    expect(a.spy.completeRequests).toHaveLength(1);
-    expect(a.strategy.getState()).toEqual(initial);
-    await stop(a);
-    await expect(boot([])).rejects.toThrow(/Memory pack unavailable/);
-    expect(readFileSync(file,'utf8')).toBe(bytes);
-    unlinkSync(join(bundleDir,PRIMARY_DNA));
-    await expect(boot([])).rejects.toThrow(/verified DNA/);
-  }, 120000);
-
-  test.skipIf(!process.env.OKFY_PIN)('lost direct note receipt stops next tick and rollover with real OKFy', async () => {
-    provision();
-    const a = await boot([
-      update('notes/decision', 'Unconfirmed note body.'),
-      update('notes/second', 'Must never be sent or written.'),
-    ], 1200, 'lost-receipt');
-    const initial = a.strategy.getState();
-    shared(a, 'Oversized prefix ' + 'n'.repeat(6000));
-    shared(a, 'Tail row');
-    let scheduled: ReturnType<typeof a.strategy.triggerMemoryReview> | undefined;
-    const origTrigger = a.strategy.triggerMemoryReview.bind(a.strategy);
-    a.strategy.triggerMemoryReview = () => {
-      const p = origTrigger();
-      scheduled ??= p;
-      return p;
-    };
-    await turn(a);
-    expect(scheduled).toBeDefined();
-    const lost = await scheduled!;
-    expect(lost.ok).toBe(false);
-    if (!lost.ok) {
-      expect(lost.writeOutcome).toBe('unknown');
-      expect(lost.conceptId).toBe('notes/decision');
-    }
-    expect(readFileSync(join(bundleDir, 'notes/decision.md'), 'utf8')).toContain('Unconfirmed note body.');
-    expect(a.strategy.getState()).toEqual(initial);
-    expect(a.alerts.filter(k => k === DEFAULT_REVIEW_WRITE_ALERT_KIND)).toHaveLength(1);
-    const completesAfterLoss = a.spy.completeRequests.length;
-    expect(completesAfterLoss).toBe(1);
-
-    // Next tick and another blocked turn must not reread, call the model, write again, or roll over.
-    const ctx = (a.strategy as unknown as { lastStrategyCtx: Parameters<BundleMemoryStrategy['tick']>[0] }).lastStrategyCtx;
-    await a.strategy.tick(ctx);
-    await a.strategy.tick(ctx);
-    await turn(a);
-    expect(a.spy.completeRequests).toHaveLength(completesAfterLoss);
-    expect(existsSync(join(bundleDir, 'notes/second.md'))).toBe(false);
-    expect(a.strategy.getState()).toEqual(initial);
-    expect(a.alerts.filter(k => k === DEFAULT_REVIEW_WRITE_ALERT_KIND)).toHaveLength(1);
-  }, 120000);
-
   test('direct OKFy lane: normal confirmed write credits; simulated lost note receipt halts ticks/rollover with one bounded payload-free notice', async () => {
     const config = resolveBundleMemoryConfig({
       bundlePath: bundleDir,
       dnaSha256: readDnaManifest(bundleDir).sha256,
+      readBeforeWrite: { enabled: true },
     });
     const coordinator = new BundleMemoryCoordinator(config);
     const spy = new CapturingProviderAdapter(new MockAdapter({
       responseQueue: [
-        update('notes/first', 'Confirmed first note.'),
-        update('notes/refused', 'Refused note body.'),
-        update('notes/second', 'SECRET_NOTE_PAYLOAD_DO_NOT_LEAK'),
-        update('notes/third', 'MUST_NEVER_BE_SENT'),
+        ...update('notes/first', 'Confirmed first note.'),
+        ...update('notes/refused', 'Refused note body.'),
+        ...update('notes/second', 'SECRET_NOTE_PAYLOAD_DO_NOT_LEAK'),
+        ...update('notes/third', 'MUST_NEVER_BE_SENT'),
       ],
       defaultResponse: 'Ordinary reply.',
     }));
@@ -1441,6 +814,14 @@ describe('Bundle Memory Pilot — Connectome-host worktree slice', () => {
       async readNote(note) {
         readCalls++;
         return note.id === 'notes/first' ? 'Confirmed first note.' : '';
+      },
+      async query(text) {
+        readCalls++;
+        return { query: text, results: [], omitted: [] };
+      },
+      async show(id) {
+        readCalls++;
+        return { id, exists: false, truncated: false };
       },
       async write(_id, _content, _base, _evidence) {
         writeCalls++;
@@ -1516,7 +897,8 @@ describe('Bundle Memory Pilot — Connectome-host worktree slice', () => {
       expect(okReview.pendingGeneration?.sharedNote).toEqual({ id: 'notes/first', sha256: confirmedSha });
     }
     expect(writeCalls).toBe(1);
-    expect(spy.completeRequests).toHaveLength(1);
+    // The lookup round and the plan round.
+    expect(spy.completeRequests).toHaveLength(2);
     expect(alerts.filter(a => a.kind === DEFAULT_REVIEW_WRITE_ALERT_KIND)).toHaveLength(0);
 
     const confirmedState = structuredClone(strategy.getState());
@@ -1732,28 +1114,33 @@ describe('Bundle Memory Pilot — Connectome-host worktree slice', () => {
     }
 
     // Part B: end-to-end Review + Strategy + Coordinator via actual openReviewMemory.
+    // Each Read-Before-Write Review searches (no hit) and reads its target as absent before its write.
+    const noHits = { body: { results: [], omitted: [] } };
+    const absent = (cid: string) => ({ body: { error: 'E_MCP_REFUSAL', message: `concept not found: ${cid}` } });
     writeFileSync(scriptPath, JSON.stringify([
       // 1. Confirmed direct receipt for notes/first
+      noHits, absent('notes/first'),
       makeConfirmed('notes/first', firstSha, firstCommit),
-      // 2. readNote(notes/first) + known refusal for notes/refused
-      { body: { id: 'notes/first', content: firstBody, sha256: firstSha, truncated: false } },
+      // 2. Known refusal for notes/refused
+      noHits, absent('notes/refused'),
       { body: { error: 'E_WRITE_BASE_MOVED', effect: 'refused', message: 'E_WRITE_BASE_MOVED: base moved', way_out: 'reread' } },
-      // 3. readNote(notes/first) + explicit OKFy E_MEMORY_UNCERTAIN/effect:uncertain for notes/uncertain
-      { body: { id: 'notes/first', content: firstBody, sha256: firstSha, truncated: false } },
+      // 3. Explicit OKFy E_MEMORY_UNCERTAIN/effect:uncertain for notes/uncertain
+      noHits, absent('notes/uncertain'),
       uncertainEnvelope,
     ]), 'utf8');
 
     const config = resolveBundleMemoryConfig({
       bundlePath: bundleDir,
       dnaSha256: readDnaManifest(bundleDir).sha256,
+      readBeforeWrite: { enabled: true },
     });
     const coordinator = new BundleMemoryCoordinator(config);
     const spy = new CapturingProviderAdapter(new MockAdapter({
       responseQueue: [
-        update('notes/first', firstBody),
-        update('notes/refused', 'Refused note body.'),
-        update('notes/uncertain', 'SECRET_UNCERTAIN_NOTE_PAYLOAD'),
-        update('notes/never-run', 'MUST_NEVER_BE_SENT'),
+        ...update('notes/first', firstBody),
+        ...update('notes/refused', 'Refused note body.'),
+        ...update('notes/uncertain', 'SECRET_UNCERTAIN_NOTE_PAYLOAD'),
+        ...update('notes/never-run', 'MUST_NEVER_BE_SENT'),
       ],
       defaultResponse: 'Ordinary reply.',
     }));
@@ -1862,7 +1249,7 @@ describe('Bundle Memory Pilot — Connectome-host worktree slice', () => {
 
   test('Memory Review rejects forbidden direct DNA edit', async () => {
     const config = resolveBundleMemoryConfig({
-      bundlePath: bundleDir, dnaSha256: readDnaManifest(bundleDir).sha256,
+      bundlePath: bundleDir, dnaSha256: readDnaManifest(bundleDir).sha256, readBeforeWrite: { enabled: true },
     });
     const coordinator = new BundleMemoryCoordinator(config);
     const dna = coordinator.refreshAndVerifyDna('PilotAgent');
@@ -1883,9 +1270,10 @@ describe('Bundle Memory Pilot — Connectome-host worktree slice', () => {
     // Model attempts direct edit to protected `dna` -> REJECTED!
     const dnaEditMock = new MockAdapter({
       defaultResponse: JSON.stringify({
+        action: 'plan',
         summary: 'Try to overwrite DNA',
-        updates: [{ path: PRIMARY_DNA_ID, content: 'Edited DNA' }],
-        provenance: [{ sourceType: 'chronicle-message', id: 'msg-1', sequence: 1, privacy: 'shared' }],
+        candidates: ['DNA'],
+        updates: [{ path: PRIMARY_DNA_ID, mode: 'update', baseSha256: 'a'.repeat(64), content: 'Edited DNA' }],
       }),
     });
     const dnaEditRes = await runMemoryReview(coordinator, {

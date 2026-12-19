@@ -199,7 +199,6 @@ async function openHarness(opts: E2EOptions = {}) {
   const config = resolveBundleMemoryConfig({
     bundlePath,
     dnaSha256: readDnaManifest(bundlePath).sha256,
-    autoReviewOnBlockedRollover: false,
     ...(opts.ownerAdoption ? { ownerAdoption: opts.ownerAdoption } : {}),
     readBeforeWrite: { enabled: true },
     nativeReview: {

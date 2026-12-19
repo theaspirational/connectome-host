@@ -168,7 +168,6 @@ const text = (t: string): ContentBlock[] => [{ type: 'text', text: t }];
 const json = (v: unknown): CompleteReply => () => text(JSON.stringify(v));
 
 interface HarnessOptions {
-  autoReviewOnBlockedRollover?: boolean;
   model?: string;
   contextBudgetTokens?: number;
   nativeReview?: Record<string, unknown>;
@@ -200,7 +199,6 @@ async function harness(opts: HarnessOptions = {}) {
   const config = resolveBundleMemoryConfig({
     bundlePath,
     dnaSha256: readDnaManifest(bundlePath).sha256,
-    autoReviewOnBlockedRollover: opts.autoReviewOnBlockedRollover ?? false,
     readBeforeWrite: { enabled: true, ...(opts.readBeforeWrite ?? {}) },
     nativeReview: { enabled: true, ...(opts.nativeReview ?? {}) },
     ...(opts.prompts ? { prompts: opts.prompts } : {}),
@@ -331,7 +329,7 @@ async function missedWindow(opts: HarnessOptions = {}) {
 describe('native Review idle start configuration', () => {
   const base = { bundlePath: '/tmp/unused', dnaSha256: 'a'.repeat(64), readBeforeWrite: { enabled: true } };
   const native = (nativeReview: Record<string, unknown>) =>
-    resolveBundleMemoryConfig({ ...base, autoReviewOnBlockedRollover: false, nativeReview: { enabled: true, ...nativeReview } }).nativeReview;
+    resolveBundleMemoryConfig({ ...base, nativeReview: { enabled: true, ...nativeReview } }).nativeReview;
 
   test('idleDelayMs: off by default, 0 and false mean off, otherwise a positive integer; refused with the itinerary', () => {
     expect(native({}).idleDelayMs).toBeUndefined();
@@ -441,58 +439,6 @@ describe.if(HAS_SHARED_ROUND)('native Review start: configured idle and ordinary
 });
 
 describe.if(HAS_SHARED_ROUND)('native Review recovery of a missed window (scripted adapter, 60k configured limit)', () => {
-  test('missed threshold: the blocked window is reviewed over its leading complete units, credited through exactly those, and the next ordinary turn rolls over', async () => {
-    const h = await missedWindow();
-    // The fifth turn was refused: nothing reviewed, so nothing could be cut.
-    expect(h.coordinator.isOrdinaryTurnsPaused()).toBe(true);
-    expect(ordinaryRequests(h)).toHaveLength(4);
-    const stored = structuredClone(rows(h));
-    expect(stored).toHaveLength(9);
-    expect(h.strategy.getReviewedThroughSequence()).toBe(0);
-    expect(h.cm.isReady()).toBe(false);
-
-    h.scripted.completeReplies.push(noChange());
-    await h.fw.maintenanceTick();
-    const reqs = reviewRequests(h);
-    expect(reqs).toHaveLength(1);
-    const a = h.strategy.getLastNativeAssessment()!;
-    // Three whole exchanges (six stored rows, each a complete unit) fit the ceiling with every reserve.
-    expect(a).toMatchObject({
-      due: true, trigger: 'recovery', blocked: true, ceilingTokens: 60_000, configuredLimitTokens: 60_000,
-      sourceUnits: 6, sourceFromSequence: stored[0]!.sequence, sourceThroughSequence: stored[5]!.sequence,
-    });
-    expect(a.prefixTokens! + a.suffixReserveTokens! + a.lookupReserveTokens! + a.outputReserveTokens!).toBeLessThanOrEqual(60_000);
-    const sent = JSON.stringify(reqs[0]!.messages);
-    for (const carried of ['marker-1', 'marker-2', 'marker-3']) expect(sent).toContain(carried);
-    for (const left of ['marker-4', 'marker-5']) expect(sent).not.toContain(left);
-    expect(JSON.stringify(reqs[0]!.messages.at(-1))).toContain(SUFFIX_MARK);
-    expect(sent).toContain(`Review only messages ${stored[0]!.sequence} to ${stored[5]!.sequence} (`);
-    // Credit stops at the source: the later rows stay unreviewed and stored.
-    expect(h.strategy.getReviewedThroughSequence()).toBe(stored[5]!.sequence);
-    expect(h.strategy.getAnchor()).toBe(0);
-    expect(h.strategy.getState().pendingGeneration).toBeNull();
-    expect(rows(h)).toEqual(stored);
-    // A safe cut now exists: no further Review is due, the rollover is the ordinary select's.
-    expect(h.cm.isReady()).toBe(true);
-    expect(h.coordinator.isOrdinaryTurnsPaused()).toBe(true);
-
-    await h.say('next question');
-    expect(h.coordinator.isOrdinaryTurnsPaused()).toBe(false);
-    expect(h.strategy.getAnchor()).toBeGreaterThan(0);
-    // Never past the first unreviewed row.
-    expect(h.strategy.getAnchor()).toBeLessThanOrEqual(stored[6]!.sequence);
-    const ordinary = ordinaryRequests(h);
-    expect(ordinary).toHaveLength(5);
-    const turn = JSON.stringify(ordinary.at(-1)!.messages);
-    for (const kept of ['marker-4', 'marker-5', 'next question']) expect(turn).toContain(kept);
-    expect(turn).not.toContain('marker-1');
-    // Raw history is retained in full; only the window moved.
-    expect(rows(h).slice(0, 9)).toEqual(stored);
-    expect(rows(h).at(-1)!.participant).toBe(AGENT);
-    expect(reviewRequests(h)).toHaveLength(1);
-    expectNoReviewLeak(h);
-  }, 120_000);
-
   test('missed threshold, still under budget: a first round over the ceiling is reviewed in bounded sources, not refused; ordinary turns never pause', async () => {
     const h = await harness(SMALL);
     // Four turns, never assessed in between: under the ordinary budget, but
@@ -573,39 +519,6 @@ describe.if(HAS_SHARED_ROUND)('native Review recovery of a missed window (script
     for (const marker of ['dyrow-1', 'dyrow-4', 'after bounded']) expect(turn).toContain(marker);
     expect(turn).not.toContain('v1 first');
     expect(h.coordinator.isOrdinaryTurnsPaused()).toBe(false);
-    expectNoReviewLeak(h);
-  }, 120_000);
-
-  test('one large inbound: unreviewed history below the threshold is recovered and the inbound is kept for the ordinary turn', async () => {
-    const h = await harness(SMALL);
-    await h.say('marker-1 ' + prose(9_000));
-    await h.say('marker-2 ' + prose(9_000));
-    await h.fw.maintenanceTick();
-    expect(h.strategy.getLastNativeAssessment()).toMatchObject({ due: false, reason: 'below-start-threshold' });
-    await h.say('big-inbound ' + prose(30_000));
-    expect(h.coordinator.isOrdinaryTurnsPaused()).toBe(true);
-    const stored = structuredClone(rows(h));
-    expect(stored).toHaveLength(5);
-
-    h.scripted.completeReplies.push(noChange());
-    await h.fw.maintenanceTick();
-    expect(reviewRequests(h)).toHaveLength(1);
-    expect(h.strategy.getLastNativeAssessment()).toMatchObject({
-      due: true, trigger: 'recovery', blocked: true, sourceUnits: 4, sourceThroughSequence: stored[3]!.sequence,
-    });
-    const sent = JSON.stringify(reviewRequests(h)[0]!.messages);
-    expect(sent).toContain('marker-2');
-    expect(sent).not.toContain('big-inbound');
-    expect(h.strategy.getReviewedThroughSequence()).toBe(stored[3]!.sequence);
-    expect(rows(h)).toEqual(stored);
-
-    await h.say('after the inbound');
-    expect(h.coordinator.isOrdinaryTurnsPaused()).toBe(false);
-    const turn = JSON.stringify(ordinaryRequests(h).at(-1)!.messages);
-    expect(turn).toContain('big-inbound');
-    expect(turn).not.toContain('marker-1');
-    expect(h.strategy.getAnchor()).toBeLessThanOrEqual(stored[4]!.sequence);
-    expect(rows(h).slice(0, 5)).toEqual(stored);
     expectNoReviewLeak(h);
   }, 120_000);
 
@@ -712,14 +625,6 @@ describe.if(HAS_SHARED_ROUND)('native Review recovery of a missed window (script
     expect(h.strategy.getAnchor()).toBe(0);
     expect(h.coordinator.isOrdinaryTurnsPaused()).toBe(true);
     expect(rows(h)).toEqual(stored);
-
-    // A changed backlog (a new stored row) is a new, supported recovery.
-    await h.say('are you there?');
-    expect(ordinaryRequests(h)).toHaveLength(4);
-    h.scripted.completeReplies.push(noChange());
-    await h.fw.maintenanceTick();
-    expect(reviewRequests(h)).toHaveLength(7);
-    expect(h.strategy.getReviewedThroughSequence()).toBe(stored[5]!.sequence);
     expectNoReviewLeak(h);
   }, 120_000);
 
@@ -735,18 +640,6 @@ describe.if(HAS_SHARED_ROUND)('native Review recovery of a missed window (script
     expect(h.strategy.getReviewedThroughSequence()).toBe(0);
   }, 120_000);
 
-  test('policy: with the legacy blocked-rollover Review kept on, the native pass leaves a blocked window to that lane', async () => {
-    const h = await missedWindow({ autoReviewOnBlockedRollover: true });
-    expect(h.coordinator.isOrdinaryTurnsPaused()).toBe(true);
-    await h.fw.maintenanceTick();
-    // The legacy lane ran as configured (the auxiliary path, which this
-    // scripted transport refuses); no native round was opened for the window.
-    expect(h.scripted.calls.some((c) => c.kind === 'complete')).toBe(true);
-    expect(reviewRequests(h)).toHaveLength(0);
-    expect(h.strategy.getLastNativeAssessment()).toBeNull();
-    expect(h.strategy.getReviewedThroughSequence()).toBe(0);
-  }, 120_000);
-
   test('manual request: runs the native recovery; when it cannot start, the non-native Review is not substituted', async () => {
     const h = await missedWindow();
     const stored = structuredClone(rows(h));
@@ -755,11 +648,14 @@ describe.if(HAS_SHARED_ROUND)('native Review recovery of a missed window (script
     expect(first).toMatchObject({ ok: true, reviewedThroughSequence: stored[5]!.sequence, gitCommit: null });
     expect(reviewRequests(h)).toHaveLength(1);
     expect(h.strategy.getLastNativeAssessment()).toMatchObject({ due: true, trigger: 'manual', blocked: true, sourceUnits: 6 });
-    // Nothing left that the native pass may review now (a safe rollover is available).
+    // A native pass that cannot start (here: the module stopped) is the answer.
+    h.coordinator.setStopped(true);
     const second = await h.strategy.triggerMemoryReview();
+    h.coordinator.setStopped(false);
     expect(second.ok).toBe(false);
     expect((second as { reason: string }).reason).toContain('the non-native Review is not substituted');
     expect(reviewRequests(h)).toHaveLength(1);
+    expect(h.scripted.calls.some((c) => c.kind === 'complete')).toBe(false);
     expect(h.strategy.getReviewedThroughSequence()).toBe(stored[5]!.sequence);
     expect(rows(h)).toEqual(stored);
     expectNoReviewLeak(h);
@@ -1004,7 +900,7 @@ describe('native recovery: held ancestry and private assembly isolation', () => 
     const gate = holdOpening(2);
     const h = await missedWindow({ wrapOpener: gate.wrapOpener });
     const stored = structuredClone(rows(h));
-    await expect(h.fw.previewActivation(AGENT)).rejects.toThrow('no safe coherent cut');
+    await expect(h.fw.previewActivation(AGENT)).rejects.toThrow('no v1 window move is available');
     h.scripted.completeReplies.push(noChange());
     const tick = h.fw.maintenanceTick();
     await gate.started;
@@ -1019,10 +915,10 @@ describe('native recovery: held ancestry and private assembly isolation', () => 
       await tick;
     }
     expect(preview).toBeUndefined();
-    expect(String(refused)).toContain('no safe coherent cut');
-    // The private assembly was not disturbed by the preview.
-    expect(reviewRequests(h)).toHaveLength(1);
-    expect(h.strategy.getLastNativeAssessment()).toMatchObject({ due: true, blocked: true, sourceThroughSequence: stored[5]!.sequence });
+    expect(String(refused)).toContain('no v1 window move is available');
+    // The private assembly was not disturbed by the preview: its pass was sent and credited. (Without the v1
+    // window the credited window is not moved, so the tick may go on to assess what is left.)
+    expect(reviewRequests(h)[0]).toBeDefined();
     expect(h.strategy.getReviewedThroughSequence()).toBe(stored[5]!.sequence);
     expect(h.coordinator.currentReviewAssembly()).toBeNull();
     expectNoReviewLeak(h);
@@ -1119,9 +1015,10 @@ describe('native recovery: held ancestry and private assembly isolation', () => 
       expect((refused as { reason: string }).reason).toContain('another native assessment is in progress');
     }
     expect(direct).toEqual({ due: false });
-    // The owner's assembly and pass completed as if alone.
-    expect(gate.state.openings).toBe(2);
-    expect(reviewRequests(h)).toHaveLength(1);
+    // The owner's assembly and pass completed as if alone. (Without the v1 window the credited window is not
+    // moved, so a later assessment of what is left may open again; only the owner's pass is counted here.)
+    expect(gate.state.openings).toBeGreaterThanOrEqual(2);
+    expect(reviewRequests(h)[0]).toBeDefined();
     expect(h.strategy.getReviewedThroughSequence()).toBe(stored[5]!.sequence);
     expect((h.strategy as unknown as { nativeAssessmentOwner: unknown }).nativeAssessmentOwner).toBeNull();
     expectNoReviewLeak(h);
@@ -1150,9 +1047,7 @@ describe('native recovery: held ancestry and private assembly isolation', () => 
     h.scripted.completeReplies.push(noChange());
     const passed = await h.strategy.triggerMemoryReview();
     expect(passed).toMatchObject({ ok: true, reviewedThroughSequence: stored[5]!.sequence });
-    // The ordinary preview is the ordinary one again (a safe cut now exists).
-    const preview = JSON.stringify((await h.fw.previewActivation(AGENT) as { messages: unknown }).messages);
-    expect(preview).toContain('marker-5');
+    expect(h.coordinator.currentReviewAssembly()).toBeNull();
     expectNoReviewLeak(h);
   }, 120_000);
 

@@ -64,7 +64,7 @@ import type { NormalizedRequest } from '@animalabs/membrane';
 import type { AnsweredRequestReceipt } from '@animalabs/agent-framework';
 import { OPERATION_ID_RE, digest as sha256Text } from './okfy.js';
 import type { BundleMemoryCoordinator, NativeReviewPassCode, NativeReviewPassStage } from './coordinator.js';
-import { buildAtomicUnits, checkCutAt, findSafeCoherentCut, getToolResultIds, getToolUseIds, type CutAtBlocker } from './cut-planner.js';
+import { buildAtomicUnits, checkCutAt, getToolResultIds, getToolUseIds, type CutAtBlocker } from './cut-planner.js';
 import { isPrivateAttemptViewSupported } from '../../src/private-provider-attempt.js';
 import { effectiveNativeOutputReserveTokens } from '../../src/bundle-memory-review-room.js';
 import { fitLookupLimits, type LookupLimits } from './lookup-room.js';
@@ -431,27 +431,6 @@ export class DnaUnavailableError extends Error {
 
 /** Fixed reason an ordinary select is refused while a v1 window Review runs. */
 export const V1_REVIEW_PAUSE_REASON = 'private Memory Review in progress';
-
-export class RolloverBlockedError extends Error {
-  readonly blocker: string;
-  readonly requiredReviewUpToSequence: Sequence | null;
-  readonly actualTokens: number;
-  readonly budgetTokens: number;
-  constructor(
-    reason: string,
-    blocker: string,
-    requiredReviewUpToSequence: Sequence | null,
-    actualTokens: number,
-    budgetTokens: number,
-  ) {
-    super(`Ordinary turns paused: no safe coherent cut fits (${blocker}: ${reason})`);
-    this.name = 'RolloverBlockedError';
-    this.blocker = blocker;
-    this.requiredReviewUpToSequence = requiredReviewUpToSequence;
-    this.actualTokens = actualTokens;
-    this.budgetTokens = budgetTokens;
-  }
-}
 
 /** State with the write journal set, or with the key removed for null (so a cleared state equals one that never had it). */
 function withWriteJournal(
@@ -1432,13 +1411,12 @@ export class BundleMemoryStrategy implements ContextStrategy {
    * complete frontier.
    *
    * An under-budget window is reviewed as the ordinary request (never while
-   * ordinary turns are paused for another reason). An over-budget window with
-   * a safe cut is left to the rollover the next ordinary select makes. An
-   * over-budget window with no safe cut is `blocked`: ordinary turns cannot
-   * run until more of it is reviewed, so the pass is assembled over its
+   * ordinary turns are paused for another reason). An over-budget window
+   * whose next v1 window can start is left to the move the next ordinary
+   * select makes. Any other over-budget window is `blocked`: ordinary turns
+   * cannot run until more of it is reviewed, so the pass is assembled over its
    * leading complete unreviewed units instead (assessNativeReview). Never for
-   * the Pilot itinerary, nor where `autoReviewOnBlockedRollover` keeps the
-   * legacy Review responsible for a blocked window.
+   * the Pilot itinerary.
    */
   private nativeGate(ctx: StrategyContext, assessingPilot = false, forced = false):
     | { ok: false }
@@ -1486,20 +1464,9 @@ export class BundleMemoryStrategy implements ContextStrategy {
     const uncertain = this.effectiveUncertainSequences(ctx.messageStore, activeMessages);
     let blocked = false;
     if (usableBudget !== null && totalTokens > usableBudget) {
-      // Not for the Pilot itinerary; and where the recipe keeps the legacy
-      // blocked-rollover Review on, that lane owns a blocked window (tick, select).
-      if (this.config.nativeReview.pilotItinerary || this.config.autoReviewOnBlockedRollover) return { ok: false };
-      // If the next ordinary select can cut, there's nothing to recover.
-      const canCut = this.v1Auto
-        ? this.v1NextWindowStart(ctx.messageStore, activeMessages, usableBudget) !== null
-        : findSafeCoherentCut(activeMessages, {
-            reviewedThroughSequence: this.state.reviewedThroughSequence,
-            usableBudgetTokens: usableBudget,
-            targetKeepTokens: Math.floor(usableBudget * this.config.rolloverKeepRatio),
-            estimateTokens,
-            uncertainSequences: uncertain,
-          }).ok;
-      if (canCut) return { ok: false };
+      if (this.config.nativeReview.pilotItinerary) return { ok: false };
+      // If the next ordinary select starts the next window, there's nothing to recover.
+      if (this.v1Auto && this.v1NextWindowStart(ctx.messageStore, activeMessages, usableBudget) !== null) return { ok: false };
       blocked = true;
     } else if (this.coordinator.isOrdinaryTurnsPaused()) {
       return { ok: false };
@@ -4464,11 +4431,11 @@ export class BundleMemoryStrategy implements ContextStrategy {
     if (!ctx?.membrane) {
       return { ok: false, reason: 'no Membrane instance available for Memory Review' };
     }
-    // With the native pass configured and the legacy blocked-rollover Review
-    // off, an explicit request runs the native pass (the whole window, or a
-    // bounded source when it cannot be). It is never replaced by the
-    // non-native Review: if the native pass cannot start, that is the answer.
-    if (this.config.nativeReview.enabled && !this.config.autoReviewOnBlockedRollover) {
+    // With the native pass configured, an explicit request runs the native
+    // pass (the whole window, or a bounded source when it cannot be). It is
+    // never replaced by the non-native Review: if the native pass cannot
+    // start, that is the answer.
+    if (this.config.nativeReview.enabled) {
       const native = await this.startNativeReview(ctx, true, false, trigger);
       if (!native.started) {
         const why = native.busy
@@ -5517,14 +5484,6 @@ export class BundleMemoryStrategy implements ContextStrategy {
       this.v1AskHandoffWake();
       return;
     }
-    if (
-      this.config.autoReviewOnBlockedRollover &&
-      this.coordinator.isOrdinaryTurnsPaused() &&
-      this.coordinator.getPauseReason() !== 'Pending pack required for rollover'
-    ) {
-      await this.triggerMemoryReview('context-full');
-      return;
-    }
     if (this.config.nativeReview.enabled) {
       const native = await this.startNativeReview(ctx, false);
       if (native.started) {
@@ -5679,7 +5638,7 @@ export class BundleMemoryStrategy implements ContextStrategy {
       return this.toEntries(activeMessages);
     }
 
-    // 2b. Never trigger another Review or activate rollover after an ambiguous
+    // 2b. Never trigger another Review or move the window after an ambiguous
     //     dispatched OKFy write until operator reconciliation + restart.
     const halted = this.coordinator.getUnreconciledWrite();
     if (halted) {
@@ -5689,83 +5648,37 @@ export class BundleMemoryStrategy implements ContextStrategy {
       if (!dryRun) {
         this.coordinator.pauseOrdinaryTurnsSilently(reason);
       }
-      throw new RolloverBlockedError(
-        reason,
-        'uncertain-effect',
-        null,
-        totalTokens,
-        usableBudget,
-      );
+      throw new Error(`Ordinary turns paused: ${reason}`);
     }
 
-    // 3. Active window exceeds usable budget: attempt a SAFE COHERENT CUT.
-    //    NEVER cut unreviewed material, NEVER cross a tool exchange, NEVER
-    //    treat uncertain effects as reviewed.
-    const cut = findSafeCoherentCut(this.v1Rows(activeMessages), {
-      // Review credit only: a recorded v1 gap is not credit.
-      reviewedThroughSequence: this.state.reviewedThroughSequence,
-      usableBudgetTokens: usableBudget,
-      targetKeepTokens: Math.floor(usableBudget * this.config.rolloverKeepRatio),
-      estimateTokens: (m) => store.estimateTokens(m),
-      uncertainSequences: this.effectiveUncertainSequences(store, activeMessages),
-    });
-
-    if (!cut.ok) {
-      if (!dryRun) {
-        if (this.admissionPressure) {
-          // The authorized recompile grew before it could reach assembled
-          // admission. Keep the existing AF budget-hold path, not policy.
-          // Don't opt unrelated raw compile failures into AF's hold (which
-          // retracts unsent injections as part of parking a refused start).
-          this.beginV1Pressure(totalTokens, usableBudget, this.admissionPressure.limit);
-          throw new OverBudgetError({
-            budget: usableBudget, actual: totalTokens, stage: 'Bundle Memory has no safe coherent cut',
-            diagnostics: { headTokens: 0, middleTokens: totalTokens, tailTokens: 0,
-              middleCountUnit: 'raw-messages', middleChunkCount: activeMessages.length, deepestLevel: 0,
-              deepestLevelKind: 'unplanned' },
-          });
-        }
-        const v1Limit = this.v1Auto ? this.coordinator.getConfiguredContextLimitTokens() : null;
-        if (v1Limit !== null) {
-          // v1AutoStart: the window is over the ordinary room with no safe
-          // reviewed cut before the assembled admission ever ran (one large
-          // input, say). It takes the same supported hold and bounded
-          // recovery as an admission refusal, never the legacy rollover
-          // block and its inference failure: the turn waits, its input and
-          // the history are kept as stored, and recovery reviews through B.
-          this.beginV1Pressure(totalTokens, usableBudget, v1Limit, 'ordinary-room');
-          throw new OverBudgetError({
-            budget: usableBudget, actual: totalTokens, stage: 'Bundle Memory has no safe coherent cut',
-            diagnostics: { headTokens: 0, middleTokens: totalTokens, tailTokens: 0,
-              middleCountUnit: 'raw-messages', middleChunkCount: activeMessages.length, deepestLevel: 0,
-              deepestLevelKind: 'unplanned' },
-          });
-        }
-        this.coordinator.pauseOrdinaryTurns(cut.reason, cut.requiredReviewUpToSequence);
-        if (this.config.autoReviewOnBlockedRollover && this.lastStrategyCtx?.membrane && !this.activeReviewPromise) {
-          void this.triggerMemoryReview('context-full');
-        }
-      }
-      throw new RolloverBlockedError(
-        cut.reason,
-        cut.blocker,
-        cut.requiredReviewUpToSequence,
-        totalTokens,
-        usableBudget,
-      );
-    }
-
-    // 4. Safe coherent cut fits! At a real rollover (!dryRun), advance anchor
-    //    and activate gen.N from the updated core.
-    const keptMessages = activeMessages.filter((m) => m.sequence >= cut.nextAnchorSequence);
-
+    // 3. The active window exceeds the usable budget and the next v1 window
+    //    cannot start (above). Nothing is cut here: the window moves only at
+    //    a boundary a Review credited or a pressure episode settled.
     if (!dryRun) {
-      this.activateRollover(cut.nextAnchorSequence);
-      this.lastSelectionCause = 'rollover';
-      this.v1NoteReadingBase(keptMessages);
+      const limit = this.admissionPressure?.limit ?? (this.v1Auto ? this.coordinator.getConfiguredContextLimitTokens() : null);
+      if (limit !== null && limit !== undefined) {
+        // v1AutoStart: the authorized recompile of a held turn grew before it
+        // could reach assembled admission, or the window is over the ordinary
+        // room before the admission ever ran (one large input, say). Either
+        // way the turn takes the supported hold and bounded recovery (AF's
+        // budget hold; don't opt unrelated raw compile failures into it): it
+        // waits, its input and the history are kept as stored, and recovery
+        // reviews through B.
+        this.beginV1Pressure(totalTokens, usableBudget, limit, this.admissionPressure ? undefined : 'ordinary-room');
+        throw new OverBudgetError({
+          budget: usableBudget, actual: totalTokens, stage: 'Bundle Memory window over budget',
+          diagnostics: { headTokens: 0, middleTokens: totalTokens, tailTokens: 0,
+            middleCountUnit: 'raw-messages', middleChunkCount: activeMessages.length, deepestLevel: 0,
+            deepestLevelKind: 'unplanned' },
+        });
+      }
     }
-
-    return this.toEntries(keptMessages);
+    // Without the v1 automatic start (the Pilot itinerary, or no configured
+    // context limit) nothing can move an over-budget window: ordinary turns
+    // stay paused (fail closed).
+    const reason = `window of ${totalTokens} tokens is over the usable budget of ${usableBudget} and no v1 window move is available`;
+    if (!dryRun) this.coordinator.pauseOrdinaryTurns(reason, null);
+    throw new Error(`Ordinary turns paused: ${reason}`);
   }
 
   /** v1AutoStart: a committing select's rows are what the next ordinary call's request carries at least. */

@@ -71,3 +71,40 @@ describe('removed Review modes', () => {
     }
   });
 });
+
+describe('retired top-level options: the old rollover', () => {
+  test('each is accepted only with its old off or default value, and is not in the resolved config', () => {
+    const plain = resolveBundleMemoryConfig(base);
+    const old = resolveBundleMemoryConfig({
+      ...base, rolloverKeepRatio: 0.5, autoReviewOnBlockedRollover: false, rolloverAlertKind: 'bundle-rollover-blocked',
+    });
+    expect(old).toEqual(plain);
+    for (const key of ['rolloverKeepRatio', 'autoReviewOnBlockedRollover', 'rolloverAlertKind']) {
+      expect(key in (plain as unknown as Record<string, unknown>)).toBe(false);
+    }
+    expect(() => resolveBundleMemoryConfig({ ...base, rolloverKeepRatio: 0.3 })).toThrow('bundle-memory rolloverKeepRatio was removed');
+    expect(() => resolveBundleMemoryConfig({ ...base, autoReviewOnBlockedRollover: true }))
+      .toThrow('bundle-memory autoReviewOnBlockedRollover was removed');
+    expect(() => resolveBundleMemoryConfig({ ...base, rolloverAlertKind: 'custom-kind' })).toThrow('bundle-memory rolloverAlertKind was removed');
+  });
+});
+
+describe('removed Review modes: only the native v1 Review or the Pilot itinerary', () => {
+  test('native v1 with its automatic start passes', () => {
+    expect(() => refuseRemovedReviewModes(native({}))).not.toThrow();
+  });
+
+  test('no native Review, or a native Review without the v1 window and its automatic start, is refused', () => {
+    expect(() => refuseRemovedReviewModes(resolveBundleMemoryConfig(base)))
+      .toThrow('bundle-memory requires nativeReview.enabled: true with v1Window: true and v1AutoStart: true');
+    expect(() => refuseRemovedReviewModes(resolveBundleMemoryConfig({ ...base, nativeReview: { enabled: true } })))
+      .toThrow('bundle-memory nativeReview requires v1Window: true and v1AutoStart: true');
+    expect(() => refuseRemovedReviewModes(resolveBundleMemoryConfig({ ...base, nativeReview: { enabled: true, v1Window: true } })))
+      .toThrow('bundle-memory nativeReview requires v1Window: true and v1AutoStart: true');
+  });
+
+  test('the Pilot itinerary (outside the v1 window) passes', () => {
+    const pilot = resolveBundleMemoryConfig({ ...base, nativeReview: { enabled: true, pilotItinerary: true } });
+    expect(() => refuseRemovedReviewModes(pilot)).not.toThrow();
+  });
+});

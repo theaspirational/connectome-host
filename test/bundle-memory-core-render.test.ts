@@ -58,7 +58,7 @@ describe('core snapshot prompt render: Markdown body only, digest over the full 
     writeFileSync(join(bundlePath, 'core/standing.md'), STANDING);
     writeFileSync(join(bundlePath, 'core/meeting-venue.md'), OKFY_CORE);
     const coordinator = new BundleMemoryCoordinator(resolveBundleMemoryConfig({
-      bundlePath, dnaSha256: readDnaManifest(bundlePath).sha256, autoReviewOnBlockedRollover: false,
+      bundlePath, dnaSha256: readDnaManifest(bundlePath).sha256,
     }));
     const dna = coordinator.refreshAndVerifyDna();
     if (!dna.ok) throw new Error(dna.reason);

@@ -148,7 +148,6 @@ async function harness(opts: Options = {}) {
   const config = resolveBundleMemoryConfig({
     bundlePath,
     dnaSha256: readDnaManifest(bundlePath).sha256,
-    autoReviewOnBlockedRollover: false,
     readBeforeWrite: { enabled: true, ...opts.readBeforeWrite },
     nativeReview: { enabled: true, startHeadroomTokens: 64_000, ...opts.nativeReview },
   });

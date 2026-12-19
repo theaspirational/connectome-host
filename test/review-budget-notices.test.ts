@@ -66,7 +66,6 @@ async function fixture() {
   const coordinator = new BundleMemoryCoordinator(resolveBundleMemoryConfig({
     bundlePath,
     dnaSha256: readDnaManifest(bundlePath).sha256,
-    autoReviewOnBlockedRollover: false,
     readBeforeWrite: { enabled: true },
     nativeReview: { enabled: true },
   }));

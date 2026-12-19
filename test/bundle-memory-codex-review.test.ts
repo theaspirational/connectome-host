@@ -67,6 +67,34 @@ function reviewNoopSse(id: string): () => Response {
     ]);
 }
 
+/** A Read-Before-Write Review's final decision with nothing to keep. */
+const NO_CHANGE = JSON.stringify({ action: 'no_change', summary: 'nothing durable', candidates: [] });
+
+function reviewNoChangeSse(id: string): () => Response {
+  return () =>
+    sse([
+      { type: 'response.output_text.delta', output_index: 0, content_index: 0, delta: NO_CHANGE },
+      {
+        type: 'response.completed',
+        response: {
+          id,
+          status: 'completed',
+          model: 'gpt-5.4',
+          output: [
+            {
+              type: 'message',
+              id: `msg_${id}`,
+              role: 'assistant',
+              status: 'completed',
+              content: [{ type: 'output_text', text: NO_CHANGE }],
+            },
+          ],
+          usage: { input_tokens: 50, output_tokens: 4, input_tokens_details: { cached_tokens: 0 } },
+        },
+      },
+    ]);
+}
+
 interface WireBody {
   model: string;
   input: Array<Record<string, unknown>>;
@@ -118,7 +146,7 @@ async function setupCodexHarness(
   const config = resolveBundleMemoryConfig({
     bundlePath,
     dnaSha256: readDnaManifest(bundlePath).sha256,
-    autoReviewOnBlockedRollover: false,
+    readBeforeWrite: { enabled: true },
   });
   const coordinator = new BundleMemoryCoordinator(config);
   const model = 'gpt-5.4';
@@ -372,7 +400,7 @@ describe('Bundle Memory Codex Review admission and rendering', () => {
             },
           },
         ]),
-      reviewNoopSse('rev_plain_reopened'),
+      reviewNoChangeSse('rev_plain_reopened'),
     ];
     const h = await setupCodexHarness(sseQueue);
 
@@ -414,6 +442,8 @@ describe('Bundle Memory Codex Review admission and rendering', () => {
       expect(frontier.reviewableMessages.map((m) => m.sequence)).toEqual(persistedRows.map((m) => m.sequence));
       expect(frontier.maxSafeSequence).toBe(persistedRows[1]!.sequence);
 
+      // The offline Review over the reopened store runs after the framework stopped.
+      h.coordinator.setStopped(false);
       const rev = await runMemoryReview(h.coordinator, {
         messages: persistedRows,
         reviewedThroughSequence: 0,
@@ -428,6 +458,7 @@ describe('Bundle Memory Codex Review admission and rendering', () => {
         reviewedCount: 2,
         gitCommit: null,
         confirmedWrites: { notesCreated: 0, notesUpdated: 0, coreCreated: 0, coreUpdated: 0 },
+        summary: 'nothing durable',
       });
 
       // Exact Review wire payload carries normalized visible text only, no rawItem.
@@ -563,7 +594,7 @@ describe('Bundle Memory Codex Review admission and rendering', () => {
             },
           },
         ]),
-      reviewNoopSse('rev_tool_reopened'),
+      reviewNoChangeSse('rev_tool_reopened'),
     ];
     const h = await setupCodexHarness(sseQueue);
 
@@ -631,6 +662,8 @@ describe('Bundle Memory Codex Review admission and rendering', () => {
       expect(blockedExchange.maxSafeSequence).toBe(userRow!.sequence);
 
       // Full reopened history: all 4 rows admit cleanly!
+      // The offline Review over the reopened store runs after the framework stopped.
+      h.coordinator.setStopped(false);
       const rev = await runMemoryReview(h.coordinator, {
         messages: persistedRows,
         reviewedThroughSequence: 0,
@@ -645,6 +678,7 @@ describe('Bundle Memory Codex Review admission and rendering', () => {
         reviewedCount: 4,
         gitCommit: null,
         confirmedWrites: { notesCreated: 0, notesUpdated: 0, coreCreated: 0, coreUpdated: 0 },
+        summary: 'nothing durable',
       });
 
       const reviewWire = h.wireCalls.at(-1)!;
