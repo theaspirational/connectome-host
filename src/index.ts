@@ -136,7 +136,9 @@ import { changesSettings } from './own-settings-table.js';
 import { quarantineAlarm, type QuarantineStatus } from './web/quarantine-alert.js';
 import { wireLoadRepairAlert } from './web/load-repair-alert.js';
 import { logKeepaliveEvent } from './cache-keepalive-log.js';
-import { freshStrategies, loadExtensions, requestGuardHooks, type ExtensionRegistry, type RequestGuard } from './extensions.js';
+import {
+  freshStrategies, isolateTools, loadExtensions, requestGuardHooks, withToolIsolation, type ExtensionRegistry, type RequestGuard,
+} from './extensions.js';
 import { QuotaMeter, AnthropicOAuthQuotaSource, CodexQuotaSource, quotaProviderHold } from './quota-meter.js';
 import { stopForSessionSwitch } from './session-switch-stop.js';
 import { failureHint } from './failure-hint.js';
@@ -557,7 +559,11 @@ async function createFramework(
   // The framework's heartbeat (heartbeat-options.ts), with heartbeat-mcpl
   // left out beside it.
   const heartbeatOptions = heartbeatOptionsFor(modules.heartbeat, config.dataDir);
-  const mcplServers = heartbeatOptions ? withoutHeartbeatMcpl(finalServers, (line) => console.warn(line)) : finalServers;
+  // An extension's tool isolation sees the whole resolved set, before anything
+  // is left out of it, and decides what the framework connects.
+  const isolated = isolateTools(extensionRegistry, recipe, finalServers, storePath);
+  const connected = isolated?.servers ?? finalServers;
+  const mcplServers = heartbeatOptions ? withoutHeartbeatMcpl(connected, (line) => console.warn(line)) : connected;
   if (!serverBoundModulesWarned) {
     serverBoundModulesWarned = true;
     warnServerBoundModules(recipe, mcplServers.map((server) => server.id));
@@ -567,7 +573,7 @@ async function createFramework(
     storePath,
     membrane,
     ...frameworkErrorPolicy(recipe.agent.retry),
-agents: [agentConfig],
+agents: [withToolIsolation(agentConfig, isolated)],
     modules: moduleInstances,
     mcplServers,
     gate: gateOptions,

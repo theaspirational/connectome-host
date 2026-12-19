@@ -38,7 +38,7 @@
 
 import { isAbsolute } from 'node:path';
 import { pathToFileURL } from 'node:url';
-import type { ContextStrategy, Module } from '@animalabs/agent-framework';
+import type { ContextStrategy, McplServerConfig, Module } from '@animalabs/agent-framework';
 import type { MembraneHooks, NormalizedRequest } from '@animalabs/membrane';
 import type { Recipe, RecipeExtension, RecipeStrategy } from './recipe.js';
 
@@ -84,6 +84,36 @@ export type ModuleFactory = (ctx: ModuleFactoryContext) => Module;
  */
 export type RequestGuard = (request: unknown, normalized: NormalizedRequest) => void;
 
+/** What the agent gets once an extension has isolated its tools. */
+export interface ToolIsolationResult {
+  /** The connector set the framework connects in place of the resolved one. */
+  servers: McplServerConfig[];
+  /** Tools that stay offered to the model but are refused when the agent
+   *  calls them (agent-framework's AgentConfig.denyToolsAtDispatch), added to
+   *  the agent's own. */
+  denyToolsAtDispatch: string[];
+}
+
+/**
+ * Given the recipe, the agent's fully resolved connector set (recipe servers,
+ * mcpl-servers.json and the agent's overlay, with nothing the host would
+ * drop yet taken out) and the session's store path, before the framework
+ * creates or connects anything. It refuses a set by throwing, which stops
+ * the framework's creation.
+ */
+export type ToolIsolation = (recipe: Recipe, servers: McplServerConfig[], storePath: string) => ToolIsolationResult;
+
+/** The agent config the framework gets under a tool isolation: its dispatch
+ *  denials are added to the agent's own, never replacing them; every other
+ *  field passes through untouched. */
+export function withToolIsolation<T extends { denyToolsAtDispatch?: string[] }>(
+  agent: T,
+  isolated: Pick<ToolIsolationResult, 'denyToolsAtDispatch'> | undefined,
+): T {
+  if (!isolated || isolated.denyToolsAtDispatch.length === 0) return agent;
+  return { ...agent, denyToolsAtDispatch: [...new Set([...(agent.denyToolsAtDispatch ?? []), ...isolated.denyToolsAtDispatch])] };
+}
+
 export interface ExtensionApi {
   /** Run `guard` before every provider request the host sends: the agent's
    *  turns and every other request through its Membrane (subagents, session
@@ -91,6 +121,9 @@ export interface ExtensionApi {
    *  at start, so it doesn't probe the account's thinking binding and leaves
    *  such thinking out. */
   registerRequestGuard(guard: RequestGuard): void;
+  /** Decide the agent's connector set and the tools refused at dispatch
+   *  (ToolIsolation). One extension per recipe may register one. */
+  registerToolIsolation(isolate: ToolIsolation): void;
   /** Register a context-strategy factory under a `agent.strategy.type` name.
    *  Built-in names and duplicate registrations are rejected. */
   registerStrategy(type: string, factory: StrategyFactory): void;
@@ -114,6 +147,7 @@ export interface ExtensionRegistry {
   modules: RegisteredModule[];
   /** In registration order. */
   requestGuards: RequestGuard[];
+  toolIsolation?: { extensionName: string; isolate: ToolIsolation };
 }
 
 export const BUILTIN_STRATEGY_TYPES = ['autobiographical', 'passthrough', 'frontdesk'] as const;
@@ -203,6 +237,17 @@ async function loadOneExtension(
       }
       registry.requestGuards.push(guard);
     },
+    registerToolIsolation(isolate) {
+      if (typeof isolate !== 'function') {
+        throw new Error(`extension "${name}": registerToolIsolation requires a function`);
+      }
+      if (registry.toolIsolation) {
+        throw new Error(
+          `extension "${name}": tools are already isolated by extension "${registry.toolIsolation.extensionName}"; only one extension can isolate them`,
+        );
+      }
+      registry.toolIsolation = { extensionName: name, isolate };
+    },
     registerStrategy(type, factory) {
       if (typeof type !== 'string' || !type) {
         throw new Error(`extension "${name}": registerStrategy requires a non-empty type name`);
@@ -239,4 +284,22 @@ async function loadOneExtension(
       { cause: err },
     );
   }
+}
+
+/** The registry's tool isolation applied to `servers`, its result checked:
+ *  undefined when no extension registered one. */
+export function isolateTools(
+  registry: ExtensionRegistry,
+  recipe: Recipe,
+  servers: McplServerConfig[],
+  storePath: string,
+): ToolIsolationResult | undefined {
+  if (!registry.toolIsolation) return undefined;
+  const { extensionName, isolate } = registry.toolIsolation;
+  const result = isolate(recipe, servers, storePath) as Partial<ToolIsolationResult> | undefined;
+  if (!Array.isArray(result?.servers) || !Array.isArray(result.denyToolsAtDispatch) ||
+      !result.denyToolsAtDispatch.every((tool) => typeof tool === 'string')) {
+    throw new Error(`extension "${extensionName}": its tool isolation must return { servers: [...], denyToolsAtDispatch: [...tool names] }`);
+  }
+  return { servers: result.servers, denyToolsAtDispatch: result.denyToolsAtDispatch };
 }
