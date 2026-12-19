@@ -141,35 +141,19 @@ bun /abs/path/to/connectome-host/scripts/pilot/preflight-bundle-memory.ts ./reci
 bun /abs/path/to/connectome-host/src/index.ts ./recipe.json
 ```
 
-## 5. Opt-in proactive background Memory Review & quiesce/stop contract
+## 5. Background Memory Review & quiesce/stop contract
 
-Under-budget proactive background Memory Review is **off by default**
-(overflow-only Review when `proactiveReview` is omitted, `false`, or
-`{"enabled": false}`).
-
-### Configuration keys
-
-To opt in, add `proactiveReview` under
-`extensions["bundle-memory"].config` in `./recipe.json`:
-
-```json
-"proactiveReview": {
-  "enabled": true,
-  "pressureRatio": 0.7,
-  "idleDelayMs": 60000
-}
-```
-
-- `enabled` (`boolean`, default `false`): must be `true` to enable background
-  Review. Enabling requires at least one of `pressureRatio` or a positive
-  `idleDelayMs`. Unknown keys are rejected.
-- `pressureRatio` (`number`, strictly between `0` and `1`): triggers background
-  Review via native AF maintenance when active window tokens reach
-  `Math.floor(usableBudget * pressureRatio)` while still within `usableBudget`
-  (overflow still owns `> usableBudget`).
-- `idleDelayMs` (positive integer ms, or `0` / `false` / omitted to disable):
-  explicit idle delay since the last message or non-dry-run `select()`. Never
-  inferred from provider cache TTL.
+Memory Review runs by itself as the native pass in the v1 window
+(`nativeReview` with `enabled`, `v1Window` and `v1AutoStart` all `true`, and
+`readBeforeWrite.enabled: true`): the pass starts when the assembled ordinary
+request reaches 70% of the configured context limit, and, with the idle
+options, while the conversation is idle. A recipe that asks for any other
+Review is refused at load. The earlier options `proactiveReview` (the
+under-budget background Review), `autoReviewOnBlockedRollover`,
+`rolloverKeepRatio` and `rolloverAlertKind` were removed: a recipe that still
+writes one with its old off or default value (`false`, `false`, `0.5`,
+`"bundle-rollover-blocked"`) keeps loading and the option is ignored; any
+other value is refused.
 
 ### Runtime & operator contract (quiesce, maintain, snapshot, stop)
 
@@ -213,12 +197,13 @@ To opt in, add `proactiveReview` under
   `quiesce → maintain → readback → stop` sequence above when you need no new
   memory effects before stopping.
 
-## 6. Opt-in Read-Before-Write Memory Review
+## 6. Read-Before-Write Memory Review
 
-Read-Before-Write Memory Review is **off by default** (legacy single-shot Review
-when `readBeforeWrite` is omitted, `false`, or `{"enabled": false}`).
+Read-Before-Write Memory Review is **required**: a recipe whose `readBeforeWrite`
+is omitted, `false`, or `{"enabled": false}` is refused at load (the single-shot
+Review was removed), so every recipe writes it out.
 
-To opt in, add `readBeforeWrite` under `extensions["bundle-memory"].config` in
+Set `readBeforeWrite` under `extensions["bundle-memory"].config` in
 `./recipe.json`:
 
 ```json
@@ -305,8 +290,7 @@ to update an existing note versus return `no_change`. Put it next to
 ```
 
 - **Omitted (the default):** Review requests are byte-for-byte what they were
-  before this option existed, in both the legacy one-shot and the
-  Read-Before-Write path.
+  before this option existed.
 - **What it is:** one plain string of trusted operator guidance, trimmed, at
   most 2000 UTF-16 code units after trimming (characters as JavaScript counts
   them, not tokens). Among ASCII control characters (C0 U+0000-U+001F and DEL
@@ -347,10 +331,7 @@ to update an existing note versus return `no_change`. Put it next to
   gets it refused.
 - **Requires `readBeforeWrite.enabled: true`.** With Read-Before-Write
   omitted, `false`, or not enabled, a recipe that sets `reviewInstructions`
-  is refused at load. The legacy one-shot Review has no read step, so advice
-  about updating versus leaving existing notes alone has nothing to act on,
-  and refusing keeps that path exactly unchanged instead of ignoring the
-  setting silently.
+  is refused at load (as is the recipe itself, which needs Read-Before-Write).
 - Invalid values (not a string, blank, too long, a disallowed ASCII control
   character, an environment reference) are refused at load. The error names
   the rule and never repeats the text.
