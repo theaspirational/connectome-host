@@ -30,6 +30,7 @@ import './bun-floor-check.js';
 import { hostMembraneRetry } from './membrane-retry.js';
 import { captureBootConsole } from './headless-boot-console.js';
 import { frameworkErrorPolicy } from './framework-error-policy.js';
+import { EmptyResponseWakePolicy } from './empty-response-wake.js';
 import {
   BedrockAdapter,
   Membrane,
@@ -44,14 +45,14 @@ import { gateOptionsFor } from './gate-options.js';
 import { heartbeatOptionsFor, withoutHeartbeatMcpl } from './heartbeat-options.js';
 import { CredentialMonitor } from './credential-state.js';
 import { AnthropicOAuthCredentials } from './anthropic-credentials.js';
-import { LoggingProviderAdapter } from './logging-provider-wrapper.js';
+import { LoggingProviderAdapter, isEmptyProviderTurn } from './logging-provider-wrapper.js';
 import { mockAdapterConfig } from './mock-provider.js';
 import { gateTelemetryHeaders, stampedTrigger, type TurnTrigger } from './gate-telemetry.js';
 import { LoggingBedrockAdapter } from './logging-bedrock-adapter.js';
 import { CodexSubscriptionAdapter, codexGateAuth, parseCodexRequireExistingLogin } from './codex-subscription-adapter.js';
 import { CallLedger } from './call-ledger.js';
 import { SettingsModule } from './modules/settings-module.js';
-import { AgentFramework, WorkspaceModule, resolveTimeZone, HistoryModule, type Module } from '@animalabs/agent-framework';
+import { AgentFramework, WorkspaceModule, resolveTimeZone, HistoryModule, type ErrorPolicy, type Module } from '@animalabs/agent-framework';
 import { resolve, join, basename } from 'node:path';
 import { appendFile, mkdir, stat, rename } from 'node:fs/promises';
 import { readFileSync, existsSync, mkdirSync } from 'node:fs';
@@ -275,6 +276,17 @@ let terminalAsker: SecretAsker | null = null;
 let startedWith: HostVersions | null = null;
 
 let serverBoundModulesWarned = false;
+
+/** The empty-response wake for a verified blank turn, and the recipe's own
+ *  turn policy (frameworkErrorPolicy) for every other failure. */
+function withEmptyResponseWake(wake: EmptyResponseWakePolicy, recipe: ErrorPolicy): ErrorPolicy {
+  return {
+    maxRetries: Math.max(wake.maxRetries, recipe.maxRetries),
+    onInferenceError: (error, agentName, attempt) => isEmptyProviderTurn(error)
+      ? wake.onInferenceError(error, agentName, attempt)
+      : recipe.onInferenceError(error, agentName, attempt),
+  };
+}
 
 async function createFramework(
   membrane: Membrane,
@@ -558,10 +570,18 @@ async function createFramework(
     warnServerBoundModules(recipe, mcplServers.map((server) => server.id));
   }
 
+  // Over a Responses provider, one wake after a verified blank turn
+  // (empty-response-wake.ts), in front of the recipe's turn policy.
+  const wakePolicy = ['openai-codex', 'openai-responses'].includes(resolveProvider(recipe))
+    ? new EmptyResponseWakePolicy() : undefined;
+  const recipeErrorPolicy = frameworkErrorPolicy(recipe.agent.retry).errorPolicy;
+  const errorPolicy: ErrorPolicy | undefined = wakePolicy && recipeErrorPolicy
+    ? withEmptyResponseWake(wakePolicy, recipeErrorPolicy)
+    : wakePolicy ?? recipeErrorPolicy;
   const framework = await AgentFramework.create({
     storePath,
     membrane,
-    ...frameworkErrorPolicy(recipe.agent.retry),
+    ...(errorPolicy ? { errorPolicy } : {}),
 agents: [agentConfig],
     modules: moduleInstances,
     mcplServers,
@@ -587,6 +607,8 @@ agents: [agentConfig],
   });
 
   try {
+    wakePolicy?.bind(framework);
+
     // An agent-framework without the heartbeat ignores modules.heartbeat: the
     // agent then has no heartbeat or reminders at all, which is said here.
     if (heartbeatOptions && !framework.getAllTools().some((tool) => tool.name.startsWith('heartbeat--'))) {
