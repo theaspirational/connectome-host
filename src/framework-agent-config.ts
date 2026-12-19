@@ -288,11 +288,23 @@ export function buildFrameworkAgentConfig(
     const { effort: _hostEffort, ...providerThinking } = recipe.agent.thinking;
     thinking = providerThinking;
   }
+  const ownsSystemPrompt = Boolean(
+    (strategy as { ownsSystemPrompt?: boolean } | undefined)?.ownsSystemPrompt === true,
+  );
+  if (ownsSystemPrompt && recipe.agent.systemPrompt.trim() !== '') {
+    throw new Error(
+      `Strategy "${strategy?.name ?? 'custom'}" owns the effective system prompt; ` +
+      'recipe agent.systemPrompt must be empty so recipe text is not injected alongside strategy-managed prompt sources.',
+    );
+  }
+  const effectiveSystemPrompt = ownsSystemPrompt
+    ? ''
+    : systemPromptFor(recipe.agent.systemPrompt);
   return {
     name: agentName,
     ...(recipe.agent.toolPresentation ? {toolPresentation: recipe.agent.toolPresentation} : {}),
     model,
-    systemPrompt: systemPromptFor(recipe.agent.systemPrompt),
+    systemPrompt: effectiveSystemPrompt,
     ...(recipe.agent.allowedTools !== undefined
       ? { allowedTools: recipe.agent.allowedTools }
       : {}),
