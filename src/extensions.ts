@@ -41,6 +41,7 @@ import { pathToFileURL } from 'node:url';
 import type { ContextStrategy, Module } from '@animalabs/agent-framework';
 import type { Recipe, RecipeExtension, RecipeStrategy } from './recipe.js';
 import type { ProviderRoute, ProviderRouteSpec } from './provider-route.js';
+export type { ProviderRoute, ProviderRouteRefusal, ProviderRouteSpec } from './provider-route.js';
 
 export interface StrategyFactoryContext {
   /** The recipe's `agent.strategy` block as the load gives it, with every
