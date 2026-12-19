@@ -1264,6 +1264,7 @@ host's session-switch and release-switch refusals.
 | `/recipe` | Show current recipe info |
 | `/status` | Show agent state, branch, queue depth |
 | `/usage` | Show session token usage and costs |
+| `/models` | List the models the provider reports (Codex subscription or gate, Anthropic OAuth); IDs and reasoning efforts only |
 | `/clear` | Clear this client's display (history and context are kept) |
 | `/lessons` | Show lesson library sorted by confidence |
 | `/export` | Export lessons to `./output/` (JSON + markdown) |

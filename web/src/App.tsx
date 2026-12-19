@@ -2538,6 +2538,7 @@ const COMMANDS: CommandHint[] = [
   { name: '/status', blurb: 'agent + branch status' },
   { name: '/recipe', blurb: 'current recipe info' },
   { name: '/usage', blurb: 'session token usage' },
+  { name: '/models', blurb: 'models the provider reports' },
   { name: '/budget', blurb: 'show or set stream token budget' },
   { name: '/branches', blurb: 'list Chronicle branches' },
   { name: '/checkout', blurb: 'switch to named branch' },
