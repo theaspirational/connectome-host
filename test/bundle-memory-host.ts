@@ -1,0 +1,101 @@
+/**
+ * The bundle-memory tests' host: what the host gives the extension's
+ * register() that these tests, which build the extension's strategy and
+ * coordinator directly, give it here.
+ *
+ * Imported for its effect: the extension's native Review runs its rounds as
+ * this host's own private provider attempts (ExtensionApi.usePrivateProviderAttempts),
+ * as it does when the host loads it.
+ */
+import { bindHostPrivateAttempts } from '../extensions/bundle-memory/host-private-attempts.js';
+import { bundleMemoryRecipeFault, isBundleMemoryExtensionEntry } from '../extensions/bundle-memory/recipe-checks.js';
+import {
+  REVIEW_HOLDS_ROUTE, REVIEW_RECONCILE_ROUTE, reviewHoldsRoute, reviewReconcileRoute, type ReviewHoldFramework,
+} from '../extensions/bundle-memory/review-hold-routes.js';
+import type { McplServerConfig } from '@animalabs/agent-framework';
+import {
+  emptyExtensionRegistry, isolateTools, requestGuardHooks, type ExtensionRegistry, type PrivateProviderAttempts, type RequestGuard,
+  type ToolIsolationResult,
+} from '../src/extensions.js';
+import { extensionRecipeFault } from '../src/extension-recipe-check.js';
+import { loadRecipeDetailed, loadSavedRecipeDetailed, type Recipe } from '../src/recipe.js';
+import {
+  currentPrivateProviderAttempt, isPrivateAttemptViewSupported, markPrivateSafe, privateSafeProviderError,
+  runPrivateProviderAttempt,
+} from '../src/private-provider-attempt.js';
+
+export const hostPrivateAttempts: PrivateProviderAttempts = {
+  run: runPrivateProviderAttempt,
+  current: currentPrivateProviderAttempt,
+  supportsView: isPrivateAttemptViewSupported,
+  safeError: privateSafeProviderError,
+  markSafe: markPrivateSafe,
+};
+bindHostPrivateAttempts(hostPrivateAttempts);
+
+/**
+ * The fault the host would refuse `recipe`'s start with for its bundle-memory
+ * entry (the extension's recipe validator, as extension-recipe-check.ts runs
+ * it), or undefined. `document` is the recipe as written, where there is one.
+ */
+export function bundleMemoryStartFault(
+  recipe: Recipe, document?: Record<string, unknown>, model = recipe.agent.model ?? '', name = 'bundle-memory',
+): string | undefined {
+  const registry = emptyExtensionRegistry();
+  registry.recipeValidators.push({ extensionName: name, validate: bundleMemoryRecipeFault as never });
+  return extensionRecipeFault(registry, recipe, document ? { kind: 'authored', document } : { kind: 'literal' }, model);
+}
+
+/** The name of `recipe`'s bundle-memory entry, the one the host would run the extension's validator under. */
+function entryName(recipe: Recipe): string {
+  const entries = Object.entries(recipe.extensions ?? {});
+  return entries.find(([name, entry]) => isBundleMemoryExtensionEntry(name, entry as unknown as Record<string, unknown>))?.[0]
+    ?? entries[0]?.[0] ?? 'bundle-memory';
+}
+
+/** loadRecipeDetailed, then the start's refusal of a fault the extension finds: the load and check a start runs. */
+export async function loadRecipeForStart(source: string): Promise<Recipe> {
+  const { recipe, persistable } = await loadRecipeDetailed(source);
+  const fault = bundleMemoryStartFault(recipe, persistable, undefined, entryName(recipe));
+  if (fault !== undefined) throw new Error(fault);
+  return recipe;
+}
+
+/** loadSavedRecipeDetailed, then the same refusal: a resumed start of the saved recipe. */
+export async function loadSavedRecipeForStart(dataDir: string): Promise<Recipe | null> {
+  const loaded = await loadSavedRecipeDetailed(dataDir, { fetchSystemPrompt: false });
+  if (!loaded) return null;
+  const document = loaded.origin.kind === 'authored' ? loaded.origin.document as Record<string, unknown> : undefined;
+  const fault = bundleMemoryStartFault(loaded.recipe, document, undefined, entryName(loaded.recipe));
+  if (fault !== undefined) throw new Error(fault);
+  return loaded.recipe;
+}
+
+/** The message a start refused for `fault` of the bundle-memory extension's validator shows, under the entry `name`. */
+export const startRefusal = (fault: string, name = 'bundle-memory') => `Recipe extension "${name}" refuses the recipe: ${fault}`;
+
+/** The Membrane hooks the host builds from a registry's request guards (index.ts), or none without a guard. */
+export function extensionRequestHooks(registry: { requestGuards?: RequestGuard[]; modules?: unknown; strategies?: unknown }) {
+  const guards = registry.requestGuards ?? [];
+  return guards.length > 0 ? requestGuardHooks(() => guards) : {};
+}
+
+/** The registry's tool isolation applied as the host applies it at start (isolateTools); it must have one. */
+export function isolateWith(registry: ExtensionRegistry, ...args: [Recipe, McplServerConfig[], string]): ToolIsolationResult {
+  const result = isolateTools(registry, ...args);
+  if (!result) throw new Error('the extensions registered no tool isolation');
+  return result;
+}
+
+/**
+ * The Memory Review hold routes as the extension registers them on the Web
+ * UI (review-hold-routes.ts), over `framework` and a Web UI whose basicAuth
+ * user is `admin`, as WebUiModule's `extensionRoutes`.
+ */
+export function holdRoutes(framework: () => ReviewHoldFramework | null): Map<string, (req: Request) => Response | Promise<Response>> {
+  const host = { framework, operatorName: () => 'admin' };
+  return new Map<string, (req: Request) => Response | Promise<Response>>([
+    [REVIEW_HOLDS_ROUTE, reviewHoldsRoute(host)],
+    [REVIEW_RECONCILE_ROUTE, reviewReconcileRoute(host)],
+  ]);
+}
