@@ -40,6 +40,8 @@ import { isAbsolute } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import type { ContextStrategy, Module } from '@animalabs/agent-framework';
 import type { Recipe, RecipeExtension, RecipeStrategy } from './recipe.js';
+import type { WebNoticeRenderer } from './web/ops-alert-notices.js';
+export type { OpsAlertDisplay, OpsAlertView, WebNotice, WebNoticeRenderer } from './web/ops-alert-notices.js';
 
 export interface StrategyFactoryContext {
   /** The recipe's `agent.strategy` block as the load gives it, with every
@@ -75,6 +77,12 @@ export interface ModuleFactoryContext {
 export type ModuleFactory = (ctx: ModuleFactoryContext) => Module;
 
 export interface ExtensionApi {
+  /** Show the ops alerts of `kind` (`ops:alert` traces) in the Web UI as
+   *  `render` gives them: its text and data in place of the producer's, and
+   *  whether the ops strip shows a row and in which tone (WebNotice). Each
+   *  kind is rendered by one extension; a `<kind>-clear` alert still clears
+   *  the row. */
+  registerWebNotice(kind: string, render: WebNoticeRenderer): void;
   /** Register a context-strategy factory under a `agent.strategy.type` name.
    *  Built-in names and duplicate registrations are rejected. */
   registerStrategy(type: string, factory: StrategyFactory): void;
@@ -96,6 +104,8 @@ export interface RegisteredModule {
 export interface ExtensionRegistry {
   strategies: Map<string, StrategyFactory>;
   modules: RegisteredModule[];
+  /** By ops alert kind. */
+  webNotices: Map<string, WebNoticeRenderer>;
 }
 
 export const BUILTIN_STRATEGY_TYPES = ['autobiographical', 'passthrough', 'frontdesk'] as const;
@@ -120,7 +130,7 @@ export function freshStrategies(build: () => ContextStrategy): () => ContextStra
 }
 
 export function emptyExtensionRegistry(): ExtensionRegistry {
-  return { strategies: new Map(), modules: [] };
+  return { strategies: new Map(), modules: [], webNotices: new Map() };
 }
 
 export async function loadExtensions(recipe: Recipe): Promise<ExtensionRegistry> {
@@ -165,6 +175,18 @@ async function loadOneExtension(
 
   const config = ext.config ?? {};
   const api: ExtensionApi = {
+    registerWebNotice(kind, render) {
+      if (typeof kind !== 'string' || !kind.trim() || kind.endsWith('-clear')) {
+        throw new Error(`extension "${name}": registerWebNotice requires an ops alert kind that doesn't end in "-clear", got ${JSON.stringify(kind)}`);
+      }
+      if (typeof render !== 'function') {
+        throw new Error(`extension "${name}": registerWebNotice("${kind}") requires a render function`);
+      }
+      if (registry.webNotices.has(kind)) {
+        throw new Error(`extension "${name}": a web notice for ops alert kind "${kind}" is already registered`);
+      }
+      registry.webNotices.set(kind, render);
+    },
     registerStrategy(type, factory) {
       if (typeof type !== 'string' || !type) {
         throw new Error(`extension "${name}": registerStrategy requires a non-empty type name`);

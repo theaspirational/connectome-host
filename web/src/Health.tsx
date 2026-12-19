@@ -25,6 +25,8 @@ export interface OpsAlert {
   planned?: boolean;
   /** agent-framework's provider-wait row: the model its trace named. */
   model?: string;
+  /** An extension's notice shows the row as an error, whatever its kind. */
+  tone?: 'error';
 }
 
 export interface CredentialAction {
@@ -143,8 +145,8 @@ const HARD_DOWN_KINDS = new Set([
   'compression-quarantine', 'inference-exhausted', 'hard-down',
   'quota-spent', 'auth-expired', 'auth-rejected', 'auth-login-required',
 ]);
-const alertTone = (kind: string): { row: string; dot: string } =>
-  HARD_DOWN_KINDS.has(kind)
+const alertTone = (kind: string, tone?: 'error'): { row: string; dot: string } =>
+  HARD_DOWN_KINDS.has(kind) || tone === 'error'
     ? { row: 'bg-rose-950/60 border-rose-900 text-rose-200', dot: 'bg-rose-500 animate-pulse' }
     : { row: 'bg-amber-950/60 border-amber-900 text-amber-200', dot: 'bg-amber-500' };
 
@@ -186,7 +188,7 @@ export function OpsAlertStrip(props: {
 }) {
   return (
     <For each={props.alerts}>{(a) => {
-      const tone = alertTone(a.kind);
+      const tone = alertTone(a.kind, a.tone);
       return (
         <div class={`border-b px-4 py-1.5 text-xs flex items-center gap-2 ${tone.row}`}>
           <span class={`w-2 h-2 rounded-full shrink-0 ${tone.dot}`} />

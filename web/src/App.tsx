@@ -55,6 +55,7 @@ import {
   applyStreamEnded, applyTrace, conversationAgentOf, streamEventFor, toolCallState, treesShownFor, WindowFrames,
   type ShownPanels,
 } from '@conhost/web/agent-streams';
+import { opsAlertDisplay } from '@conhost/web/ops-alert-notices';
 import {
   Lightbox,
   MediaView,
@@ -174,10 +175,11 @@ export function App() {
    *  as not the planner's, and a read then keeps its words. `more.model`:
    *  the model agent-framework's provider-wait trace names (a read keeps
    *  it); `more.keepAt`: only the buttons changed, so the row keeps its
-   *  place in the strip. */
+   *  place in the strip; `more.tone`: an extension's notice shows the row
+   *  as an error. */
   const upsertOpsAlert = (
     kind: string, agent: string, message: string, bump = true, actions?: CredentialAction[], planned = false,
-    more: { model?: string; keepAt?: boolean } = {},
+    more: { model?: string; keepAt?: boolean; tone?: 'error' } = {},
   ): void => {
     const key = `${agent}:${kind}`;
     setOpsAlerts((prev) => {
@@ -195,6 +197,7 @@ export function App() {
         ...(actions ? { actions } : existing?.actions ? { actions: existing.actions } : {}),
         ...(planned ? { planned: true } : {}),
         ...(model !== undefined ? { model } : {}),
+        ...(more.tone ? { tone: more.tone } : {}),
       });
       return next;
     });
@@ -220,10 +223,15 @@ export function App() {
     // Release buttons may not name: they go until the next health read.
     // Its model is kept: a read offers that model's waits, and those that
     // alert on their own, on this row.
+    // An extension's notice (registerWebNotice) may keep its alert out of the strip, or show it as an error.
+    const display = opsAlertDisplay(e);
+    if (display.strip === false) return;
     const data = e.data as { actions?: unknown; model?: unknown } | undefined;
     const actions = readActions(data?.actions);
-    upsertOpsAlert(kind, agent, message, true, actions ?? (kind === PROVIDER_WAIT ? [] : undefined), false,
-      kind === PROVIDER_WAIT && typeof data?.model === 'string' ? { model: data.model } : {});
+    upsertOpsAlert(kind, agent, message, true, actions ?? (kind === PROVIDER_WAIT ? [] : undefined), false, {
+      ...(kind === PROVIDER_WAIT && typeof data?.model === 'string' ? { model: data.model } : {}),
+      ...(display.tone ? { tone: display.tone } : {}),
+    });
   };
 
   const readActions = (raw: unknown): CredentialAction[] | undefined => {

@@ -501,6 +501,7 @@ async function createFramework(
       ...(quotaMeter ? { quotaMeter } : {}),
       ...(credentials ? { credentials } : {}),
       ...(subscriptionUnmetered ? { subscriptionUnmetered } : {}),
+      ...(extensionRegistry.webNotices.size > 0 ? { webNotices: extensionRegistry.webNotices } : {}),
     });
     moduleInstances.push(webUiModule);
     moduleInstances.push(new ObserversModule({ path: observersPath }));
