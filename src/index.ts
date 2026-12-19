@@ -45,6 +45,7 @@ import { heartbeatOptionsFor, withoutHeartbeatMcpl } from './heartbeat-options.j
 import { CredentialMonitor } from './credential-state.js';
 import { AnthropicOAuthCredentials } from './anthropic-credentials.js';
 import { LoggingProviderAdapter } from './logging-provider-wrapper.js';
+import { openProviderRoute, type ProviderRoute, type ProviderRouteSpec } from './provider-route.js';
 import { mockAdapterConfig } from './mock-provider.js';
 import { gateTelemetryHeaders, stampedTrigger, type TurnTrigger } from './gate-telemetry.js';
 import { LoggingBedrockAdapter } from './logging-bedrock-adapter.js';
@@ -288,6 +289,7 @@ async function createFramework(
   subscriptionUnmetered = false,
   extensions?: ExtensionRegistry,
   onCleanupStopFailed?: () => void,
+  providerRoute?: (spec: ProviderRouteSpec) => ProviderRoute,
 ): Promise<AgentFramework> {
   const model = resolveModel(recipe);
   const modules = recipe.modules ?? {};
@@ -514,7 +516,10 @@ async function createFramework(
   const strategy = strategyFactory();
   const extensionModules: Module[] = [];
   for (const entry of extensionRegistry.modules) {
-    const instance = entry.factory({ timeZone, storePath, model, agentName, strategyFactory, config: entry.config });
+    const instance = entry.factory({
+      timeZone, storePath, model, agentName, strategyFactory, config: entry.config,
+      ...(providerRoute ? { providerRoute } : {}),
+    });
     extensionModules.push(instance);
     moduleInstances.push(instance);
   }
@@ -1282,6 +1287,21 @@ async function main() {
     // API refuses a tool_use block in a user turn.
     assistantParticipant: agentName,
   });
+  // A second route for an extension module's own requests (provider-route.ts): the same adapter classes and
+  // environment credentials as the agent's. The Membrane above is not touched by it.
+  const providerRoute = (spec: ProviderRouteSpec): ProviderRoute => openProviderRoute(spec, {
+    recipe,
+    provider,
+    model: resolveModel(recipe),
+    adapter,
+    credentials: config,
+    env: process.env,
+    logPath: llmLogPath,
+    membraneOptions: () => ({
+      retry: hostMembraneRetry(recipe.agent.retry),
+      assistantParticipant: agentName,
+    }),
+  });
 
   const storePath = sessionManager.getStorePath(activeSession.id);
   const noStore = noStoreRefusal(storePath, { kind: 'start', session: activeSession });
@@ -1337,7 +1357,8 @@ async function main() {
     stateFile: join(config.dataDir, 'thinking-binding.json'),
     route: `${provider} ${process.env.ANTHROPIC_BASE_URL ?? ''}`.trim(),
   });
-  const framework = await createFramework(membrane, storePath, recipe, agentName, settingsModule, callLedger, quotaMeter, credentials, !!codexGate, extensions);
+  const framework = await createFramework(membrane, storePath, recipe, agentName, settingsModule, callLedger, quotaMeter, credentials, !!codexGate, extensions,
+    undefined, providerRoute);
 
   const app: AppContext = {
     framework,
@@ -1364,7 +1385,7 @@ async function main() {
         make: (onCleanupStopFailed) => {
           sessionManager.setActiveSession(id);
           return createFramework(membrane, newStorePath, recipe, this.agentName, settingsModule, callLedger, quotaMeter,
-            credentials, !!codexGate, undefined, onCleanupStopFailed);
+            credentials, !!codexGate, undefined, onCleanupStopFailed, providerRoute);
         },
         install: async (next) => {
           this.framework = next;
