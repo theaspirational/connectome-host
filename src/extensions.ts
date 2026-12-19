@@ -41,6 +41,7 @@ import { pathToFileURL } from 'node:url';
 import type { ContextStrategy, McplServerConfig, Module } from '@animalabs/agent-framework';
 import type { MembraneHooks, NormalizedRequest } from '@animalabs/membrane';
 import type { Recipe, RecipeExtension, RecipeStrategy } from './recipe.js';
+import type { ProviderRoute, ProviderRouteSpec } from './provider-route.js';
 
 export interface StrategyFactoryContext {
   /** The recipe's `agent.strategy` block as the load gives it, with every
@@ -71,6 +72,12 @@ export interface ModuleFactoryContext {
    *  the agent: for a fork `deriveAgent` makes in its default `shared` mode,
    *  one call per fork. The host's compression alerts don't watch it. */
   strategyFactory: () => ContextStrategy;
+  /** Open a second provider route for the module's own requests, beside the
+   *  agent's (provider-route.ts): the agent's provider with another model, or
+   *  another provider the host holds a credential for. Opening one sends
+   *  nothing; one that can't be built is a refusal with a fixed code. Absent
+   *  where the host opens none (a harness, a test). */
+  providerRoute?: (spec: ProviderRouteSpec) => ProviderRoute;
 }
 
 export type ModuleFactory = (ctx: ModuleFactoryContext) => Module;
