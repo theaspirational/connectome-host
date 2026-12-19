@@ -205,3 +205,56 @@ describe('a host gives extension modules a provider route', () => {
     }
   }, 60_000);
 });
+
+describe("a provider route's requests and the extensions' request guards", () => {
+  test("a guard sees what a module sends through its route, and can refuse it", async () => {
+    const root = mkdtempSync(join(tmpdir(), 'provider-route-guard-'));
+    try {
+      writeFileSync(join(root, 'route.mjs'), `
+import { appendFileSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+export function register(api, config) {
+  api.registerRequestGuard((request) => {
+    appendFileSync(join(config.marks, 'guarded.log'), request.model + '\\n');
+    if (request.model === 'refused-mock') throw new Error('not this model');
+  });
+  api.registerModule((ctx) => ({
+    name: 'route-guard-probe',
+    getTools() { return []; },
+    async start() {
+      const ask = async (model) => {
+        const route = ctx.providerRoute({ model });
+        try {
+          await route.membrane.complete({ messages: [{ participant: 'user', content: [{ type: 'text', text: 'q' }] }], config: { model, maxTokens: 64 } });
+          return 'sent';
+        } catch (err) { return String(err.message ?? err); }
+      };
+      writeFileSync(join(config.marks, 'answers.json'), JSON.stringify([await ask('small-mock'), await ask('refused-mock')]));
+    },
+    async stop() {},
+    async handleToolCall() { return { success: false, error: 'no tools' }; },
+    async onProcess() { return {}; },
+  }));
+}
+`);
+      writeFileSync(join(root, 'recipe.json'), JSON.stringify({
+        name: 'Route Guard Test',
+        agent: { name: 'agent', provider: 'mock', systemPrompt: 'route guard test', retry: { maxRetries: 0 } },
+        modules: { subagents: false, lessons: false, retrieval: false, wake: false, workspace: false },
+        extensions: { route: { kind: 'module', path: join(root, 'route.mjs'), config: { marks: root } } },
+      }));
+      const child = Bun.spawn([process.execPath, join(import.meta.dir, '..', 'src', 'index.ts'), join(root, 'recipe.json')], {
+        cwd: root, env: { ...process.env, DATA_DIR: join(root, 'data') }, stdin: 'pipe', stdout: 'pipe', stderr: 'pipe',
+      });
+      await child.stdin.end();
+      const [code, stderr] = await Promise.all([child.exited, new Response(child.stderr).text()]);
+      if (code !== 0) throw new Error(`the host exited ${code}:\n${stderr}`);
+      const [sent, refused] = JSON.parse(readFileSync(join(root, 'answers.json'), 'utf-8')) as string[];
+      expect(sent).toBe('sent');
+      expect(refused).toContain('not this model');
+      expect(readFileSync(join(root, 'guarded.log'), 'utf-8').split('\n')).toEqual(expect.arrayContaining(['small-mock', 'refused-mock']));
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  }, 60_000);
+});

@@ -1327,6 +1327,8 @@ async function main() {
     env: process.env,
     logPath: llmLogPath,
     membraneOptions: () => ({
+      // A route's requests are the host's too: the extensions' request guards see them.
+      ...(extensions.requestGuards.length > 0 ? requestGuardHooks(() => activeRequestGuards) : {}),
       retry: hostMembraneRetry(recipe.agent.retry),
       assistantParticipant: agentName,
     }),

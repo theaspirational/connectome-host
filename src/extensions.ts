@@ -156,7 +156,7 @@ export type RecipeValidator = (ctx: RecipeValidatorContext) => string | undefine
 export interface ExtensionApi {
   /** Run `guard` before every provider request the host sends: the agent's
    *  turns and every other request through its Membrane (subagents, session
-   *  naming). With a guard registered the host sends no request of its own
+   *  naming), and each request through a module's provider route. With a guard registered the host sends no request of its own
    *  at start, so it doesn't probe the account's thinking binding and leaves
    *  such thinking out. */
   registerRequestGuard(guard: RequestGuard): void;

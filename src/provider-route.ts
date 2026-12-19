@@ -76,8 +76,8 @@ export interface ProviderRouteHost {
   credentials: ProviderRouteCredentials;
   env: Record<string, string | undefined>;
   logPath: string;
-  /** What every Membrane of this host carries beside its formatter (retry, the assistant participant), read
-   *  each time a route is opened. */
+  /** What every Membrane of this host carries beside its formatter (the extensions' request guards, retry,
+   *  the assistant participant), read each time a route is opened. */
   membraneOptions: () => Omit<MembraneConfig, 'formatter'>;
   /** Tests: the adapter of another provider, in place of one built from the credentials. */
   adapterFor?: (provider: RecipeProvider, spec: ProviderRouteSpec) => ProviderAdapter;
