@@ -23,13 +23,14 @@
       "config": {
         "bundlePath": "${MEMORY_BUNDLE_PATH}",
         "dnaSha256": "${MEMORY_DNA_SHA256}",
-        "autoReviewOnBlockedRollover": false,
         "readBeforeWrite": {
           "enabled": true
         },
         "nativeReview": {
           "enabled": true,
-          "startHeadroomTokens": 13500
+          "v1Window": true,
+          "v1AutoStart": true,
+          "reviewCeilingTokens": 96000
         },
         "ordinaryConnectors": {
           "zulip": {

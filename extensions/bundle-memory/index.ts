@@ -1,6 +1,6 @@
 import type { ExtensionApi } from '../../src/extensions.js';
 import type { McplServerConfig } from '@animalabs/agent-framework';
-import { resolveBundleMemoryConfig } from './types.js';
+import { refuseRemovedReviewModes, resolveBundleMemoryConfig } from './types.js';
 import { BundleMemoryCoordinator, resolveLateReviewRoute } from './coordinator.js';
 import { BundleMemoryStrategy } from './strategy.js';
 import { BundleMemoryModule } from './module.js';
@@ -16,7 +16,7 @@ export {
   type ReviewQueryResult,
   type ReviewShowResult,
 } from './okfy.js';
-export { BundleMemoryStrategy, DnaUnavailableError, RolloverBlockedError, type NativeReviewAssessment } from './strategy.js';
+export { BundleMemoryStrategy, DnaUnavailableError, type NativeReviewAssessment } from './strategy.js';
 export {
   estimateNativeRequestTokens,
   NATIVE_CREDIT_UNPROVEN_REASON,
@@ -27,10 +27,9 @@ export {
 export { BundleMemoryModule } from './module.js';
 export { SHELL_TOOLS, SHELL_TRUST, ZULIP_TOOLS, type ResolvedOrdinaryConnectors } from './ordinary-connectors.js';
 export { BundleStore } from './bundle-store.js';
-export { findSafeCoherentCut, buildAtomicUnits } from './cut-planner.js';
+export { checkCutAt, buildAtomicUnits } from './cut-planner.js';
 export {
   runMemoryReview,
-  parseReviewProposal,
   parseReadBeforeWriteStep,
   findReviewableFrontier,
   type ReadBeforeWriteStep,
@@ -56,12 +55,13 @@ export type * from './types.js';
  */
 export function register(api: ExtensionApi, rawConfig: Record<string, unknown>): void {
   const resolved = resolveBundleMemoryConfig(rawConfig);
+  refuseRemovedReviewModes(resolved);
   const coordinator = new BundleMemoryCoordinator(resolved);
 
   api.registerRequestGuard(raw => coordinator.assertProviderPack(raw));
   api.registerRequestGuard(refuseReviewRoundWithoutItsImages);
   api.registerStrategy('bundle-memory', (ctx) => {
-    // Allow strategy-level overrides (e.g. maxMessageTokens, rolloverKeepRatio)
+    // Allow strategy-level overrides (maxMessageTokens)
     // while keeping the shared coordinator from the extension config.
     if (typeof ctx.config.maxMessageTokens === 'number' && ctx.config.maxMessageTokens > 0) {
       coordinator.config.maxMessageTokens = ctx.config.maxMessageTokens;

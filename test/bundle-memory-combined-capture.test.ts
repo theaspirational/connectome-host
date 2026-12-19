@@ -195,7 +195,6 @@ describe('bundle-memory combined offline pilot profile (capture)', () => {
     raw.description = 'Sample-derived offline profile: Zulip and stock shell ordinary connectors, Read-Before-Write Review with recipe guidance.';
     raw.extensions['bundle-memory'].path = join(REPO_ROOT, 'extensions/bundle-memory/index.ts');
     Object.assign(raw.extensions['bundle-memory'].config, {
-      autoReviewOnBlockedRollover: false,
       readBeforeWrite: { enabled: true },
       reviewInstructions: GUIDANCE,
       ordinaryConnectors: { zulip: { kind: 'zulip' }, shell: { kind: 'shell' } },

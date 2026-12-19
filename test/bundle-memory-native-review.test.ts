@@ -358,7 +358,6 @@ async function harness(opts: HarnessOptions = {}) {
   const config = resolveBundleMemoryConfig({
     bundlePath,
     dnaSha256: readDnaManifest(bundlePath).sha256,
-    autoReviewOnBlockedRollover: false,
     readBeforeWrite: { enabled: true, ...(opts.readBeforeWrite ?? {}) },
     nativeReview: { enabled: true, ...(opts.nativeReview ?? {}) },
   });
@@ -4831,9 +4830,9 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
     expect(h.strategy.getReviewedThroughSequence()).toBe(0);
   }, 30_000);
 
-  describe('handoff: Review hands the next window a short note; a failed pressure Review keeps the last whole turns (v1Handoff, v1CarryTurnsFraction)', () => {
+  describe('handoff: Review hands the next window a short note; a failed pressure Review keeps the last whole turns (v1Handoff, v1CarryTurnsPercent)', () => {
     const BASE = { v1Window: true, v1AutoStart: true, cacheTtlMs: 3_600_000, cacheTtlMarginMs: 900_000,
-      v1EarlyStartFraction: 0.3, v1EarlyIdleMs: 30_000, lookupReserveTokens: 0 };
+      v1EarlyStartPercent: 30, v1EarlyIdleMs: 30_000, lookupReserveTokens: 0 };
     const HANDOFF_NOTE = '[Your latest timeline record. Earlier messages were cut from this window';
     const SKIP_NOTE = '[Some earlier messages did not fit in this window and were left out.';
     const ONE = 'Done (do not repeat): HANDOFF-ONE the question about the weekly plan was answered from the standing note; the memory search was already made.\n' +
@@ -4898,23 +4897,23 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
       return ordinaryRequests(h).at(-1)!;
     }
 
-    test('configuration: v1Handoff is a boolean and v1CarryTurnsFraction a fraction up to 0.25, both only with v1AutoStart', () => {
+    test('configuration: v1Handoff is a boolean and v1CarryTurnsPercent a whole percent up to 25, both only with v1AutoStart', () => {
       const resolve = (nativeReview: Record<string, unknown>) => resolveBundleMemoryConfig({
         bundlePath: '/tmp/unused', dnaSha256: 'a'.repeat(64), readBeforeWrite: { enabled: true },
         nativeReview: { enabled: true, ...nativeReview },
       }).nativeReview;
       const base = { v1Window: true, v1AutoStart: true };
-      expect(resolve({ ...base, v1Handoff: true, v1CarryTurnsFraction: 0.1 })).toMatchObject({ v1Handoff: true, v1CarryTurnsFraction: 0.1 });
+      expect(resolve({ ...base, v1Handoff: true, v1CarryTurnsPercent: 10 })).toMatchObject({ v1Handoff: true, v1CarryTurnsFraction: 0.1 });
       expect(resolve(base).v1Handoff).toBeUndefined();
       expect(resolve({ ...base, v1Handoff: false }).v1Handoff).toBeUndefined();
       expect(resolve(base).v1CarryTurnsFraction).toBeUndefined();
-      expect(resolve({ ...base, v1CarryTurnsFraction: 0.25 }).v1CarryTurnsFraction).toBe(0.25);
+      expect(resolve({ ...base, v1CarryTurnsPercent: 25 }).v1CarryTurnsFraction).toBe(0.25);
       for (const bad of ['yes', 1, null]) expect(() => resolve({ ...base, v1Handoff: bad })).toThrow('v1Handoff must be a boolean');
-      for (const bad of [0, -0.1, 0.26, 1, '0.1', Number.NaN]) {
-        expect(() => resolve({ ...base, v1CarryTurnsFraction: bad })).toThrow('v1CarryTurnsFraction must be');
+      for (const bad of [0, -1, 26, 0.1, '10', Number.NaN]) {
+        expect(() => resolve({ ...base, v1CarryTurnsPercent: bad })).toThrow('v1CarryTurnsPercent must be');
       }
       expect(() => resolve({ v1Window: true, v1Handoff: true })).toThrow('v1Handoff requires v1AutoStart');
-      expect(() => resolve({ v1Window: true, v1CarryTurnsFraction: 0.1 })).toThrow('v1CarryTurnsFraction requires v1AutoStart');
+      expect(() => resolve({ v1Window: true, v1CarryTurnsPercent: 10 })).toThrow('v1CarryTurnsPercent requires v1AutoStart');
     });
 
     test('the reply field: optional, never a reason to refuse; trimmed; over the limit it is cut at a line end, or dropped when its first line alone is over it', () => {
@@ -5969,7 +5968,7 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
     }, 90_000);
 
     test('a failed pressure Review keeps the last whole turns: the gap ends before them, the window opens with the note, the kept turn\'s tool call and result stay with its request and answer, the held message is answered and no tool runs again; after a restart the same window; the next Review reads the kept turns', async () => {
-      const { h, clock, gate, reopen } = await handoffHarness({ v1Handoff: true, v1CarryTurnsFraction: 0.1, v1PressureMaxAttempts: 2 });
+      const { h, clock, gate, reopen } = await handoffHarness({ v1Handoff: true, v1CarryTurnsPercent: 10, v1PressureMaxAttempts: 2 });
       await realWake(h, 'OLD-A: ' + prose(40_000));
       const oldA = rowWith(h, 'OLD-A')!;
       const oldReply = h.cm.getAllMessages().at(-1)!;
@@ -6028,7 +6027,7 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
     }, 120_000);
 
     test('the newest turn is over the soft target but fits with the held message: it is kept whole, alone', async () => {
-      const { h, clock, gate } = await handoffHarness({ v1CarryTurnsFraction: 0.1, v1PressureMaxAttempts: 2 });
+      const { h, clock, gate } = await handoffHarness({ v1CarryTurnsPercent: 10, v1PressureMaxAttempts: 2 });
       await realWake(h, 'OLD-A: ' + prose(25_000));
       const oldA = rowWith(h, 'OLD-A')!;
       const oldReply = h.cm.getAllMessages().at(-1)!;
@@ -6046,7 +6045,7 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
     }, 90_000);
 
     test('the newest turn does not fit with the held message under the admission cap: neither its request nor a part of it is kept; the window starts at the held message, with the note', async () => {
-      const { h, clock, gate } = await handoffHarness({ v1CarryTurnsFraction: 0.1, v1PressureMaxAttempts: 2 });
+      const { h, clock, gate } = await handoffHarness({ v1CarryTurnsPercent: 10, v1PressureMaxAttempts: 2 });
       await realWake(h, 'OLD-A: ' + prose(5_000));
       const oldA = rowWith(h, 'OLD-A')!;
       await realWake(h, 'BIG-TURN: ' + prose(31_000));
@@ -6063,7 +6062,7 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
     }, 90_000);
 
     test('the reply at B must be final: when the resident\'s own tool call follows it, the turn is not known to be complete and nothing is kept', async () => {
-      const { h } = await handoffHarness({ v1CarryTurnsFraction: 0.1 });
+      const { h } = await handoffHarness({ v1CarryTurnsPercent: 10 });
       await realWake(h, 'OLD-A: ' + prose(40_000));
       const oldReply = h.cm.getAllMessages().at(-1)!;
       const add = (participant: string, content: ContentBlock[]) => {
@@ -6089,7 +6088,7 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
     }, 60_000);
 
     test('at most five turns are kept, newest first', async () => {
-      const { h, clock, gate } = await handoffHarness({ v1CarryTurnsFraction: 0.1, v1PressureMaxAttempts: 2 });
+      const { h, clock, gate } = await handoffHarness({ v1CarryTurnsPercent: 10, v1PressureMaxAttempts: 2 });
       await realWake(h, 'OLD-A: ' + prose(40_000));
       for (let i = 1; i <= 7; i++) await realWake(h, `TINY-${i}: ` + prose(200));
       const answered = await failedPressure(h, clock, gate, 'WAKE-B: ' + prose(30_000));
@@ -6106,7 +6105,7 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
     }, 90_000);
 
     test('the turn before the held message has no final reply (it ended after its tool call): it is not cut after its tool result; the episode ends before it and the window keeps it whole, from its request through its result (unstick-1)', async () => {
-      const { h, clock, gate } = await handoffHarness({ v1CarryTurnsFraction: 0.1, v1PressureMaxAttempts: 2 });
+      const { h, clock, gate } = await handoffHarness({ v1CarryTurnsPercent: 10, v1PressureMaxAttempts: 2 });
       await realWake(h, 'OLD-A: ' + prose(40_000));
       const oldReply = h.cm.getAllMessages().at(-1)!;
       h.scripted.ordinaryReplies.length = 0;
@@ -6243,7 +6242,7 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
     }, 120_000);
 
     test('kept turns count the note that opens the moved window: a turn that fits with the held message only without that note is not kept; one gap, one hold, and the held message is answered', async () => {
-      const { h, clock, gate } = await handoffHarness({ v1CarryTurnsFraction: 0.1, v1PressureMaxAttempts: 2 });
+      const { h, clock, gate } = await handoffHarness({ v1CarryTurnsPercent: 10, v1PressureMaxAttempts: 2 });
       await realWake(h, 'OLD-A: ' + prose(5_000));
       const oldA = rowWith(h, 'OLD-A')!;
       const body = prose(20_000);
@@ -6267,7 +6266,7 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
       expect(h.inferenceErrors).toEqual([]);
       // The same turn with room for the note, and for AF's own note of the hold, is kept, and its request is
       // admitted in one go.
-      const roomy = await handoffHarness({ v1CarryTurnsFraction: 0.1, v1PressureMaxAttempts: 2 });
+      const roomy = await handoffHarness({ v1CarryTurnsPercent: 10, v1PressureMaxAttempts: 2 });
       await realWake(roomy.h, 'OLD-A: ' + prose(5_000));
       await realWake(roomy.h, 'KEPT-TURN: ' + body);
       roomy.h.fw.getAgent(AGENT)!.contextBudgetTokens = limitForCap(cap + 1_000);
@@ -6277,7 +6276,7 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
       expect(roomy.h.strategy.getV1Gaps()).toHaveLength(1);
       expect(tracesOf(roomy.h, 'inference:held')).toHaveLength(1);
       // Between the two: room for the note about the gap but not for AF's note of the hold. Not kept either.
-      const between = await handoffHarness({ v1CarryTurnsFraction: 0.1, v1PressureMaxAttempts: 2 });
+      const between = await handoffHarness({ v1CarryTurnsPercent: 10, v1PressureMaxAttempts: 2 });
       await realWake(between.h, 'OLD-A: ' + prose(5_000));
       await realWake(between.h, 'KEPT-TURN: ' + body);
       between.h.fw.getAgent(AGENT)!.contextBudgetTokens = limitForCap(cap + 300);
@@ -6289,7 +6288,7 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
     }, 120_000);
 
     test('kept turns need a measured request: before this process assembled one, nothing is kept', async () => {
-      const { h } = await handoffHarness({ v1CarryTurnsFraction: 0.1 });
+      const { h } = await handoffHarness({ v1CarryTurnsPercent: 10 });
       await realWake(h, 'OLD-A: ' + prose(40_000));
       const oldReply = h.cm.getAllMessages().at(-1)!;
       await realWake(h, 'SECOND: thanks.');
@@ -6300,7 +6299,7 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
     }, 60_000);
 
     test('a stored context injection starts no turn and ends none: a turn with an interim reply, a continue note and a tool call is kept from its request on, never from the note', async () => {
-      const { h } = await handoffHarness({ v1CarryTurnsFraction: 0.1 });
+      const { h } = await handoffHarness({ v1CarryTurnsPercent: 10 });
       await realWake(h, 'OLD-A: ' + prose(40_000));
       const oldReply = h.cm.getAllMessages().at(-1)!;
       const carry = (boundary: number) => internals(h).v1CarryThrough({ limit: 100_000 }, boundary);
@@ -6325,7 +6324,9 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
       // Both turns fit the soft target, so both are kept; with a soft target of one token only the newest is,
       // and the gap then ends at the injection before its request.
       expect(carry(status.sequence)).toBe(oldReply.sequence);
-      const tight = await handoffHarness({ v1CarryTurnsFraction: 0.00001 });
+      // A soft target of one token: a fraction below the smallest recipe percent, set on the resolved config.
+      const tight = await handoffHarness({ v1CarryTurnsPercent: 1 });
+      (tight.h.strategy as unknown as { config: { nativeReview: { v1CarryTurnsFraction?: number } } }).config.nativeReview.v1CarryTurnsFraction = 0.00001;
       await realWake(tight.h, 'OLD-A: ' + prose(40_000));
       add(tight.h, 'User', text('DEPLOY-REQ: please deploy.'));
       add(tight.h, AGENT, text('DEPLOY-DONE: it is live.'));
@@ -6381,67 +6382,47 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
       expect(h.inferenceErrors).toEqual([]);
     }, 60_000);
 
-    test('percent forms: v1EarlyStartPercent and v1CarryTurnsPercent resolve to the same configuration as the fractions: sample values, one option in each form, and every whole percent of both ranges', () => {
+    test('percent options: v1EarlyStartPercent and v1CarryTurnsPercent resolve to the fractions percent / 100, for every whole percent of both ranges; the fraction forms are retired', () => {
       const resolve = (nativeReview: Record<string, unknown>) => resolveBundleMemoryConfig({
         bundlePath: '/tmp/unused', dnaSha256: 'a'.repeat(64), readBeforeWrite: { enabled: true },
         nativeReview: { enabled: true, ...nativeReview },
       }).nativeReview as unknown as Record<string, unknown>;
       const base = { v1Window: true, v1AutoStart: true, cacheTtlMs: 3_600_000, cacheTtlMarginMs: 900_000 };
       // Example percentages: 50 and 10 are 0.5 and 0.1.
-      const fractions = resolve({ ...base, v1EarlyStartFraction: 0.5, v1EarlyIdleMs: 60_000, v1Handoff: true, v1CarryTurnsFraction: 0.1 });
       const percents = resolve({ ...base, v1EarlyStartPercent: 50, v1EarlyIdleMs: 60_000, v1Handoff: true, v1CarryTurnsPercent: 10 });
-      expect(fractions).toMatchObject({ v1EarlyStartFraction: 0.5, v1EarlyIdleMs: 60_000, v1Handoff: true, v1CarryTurnsFraction: 0.1 });
-      expect(percents).toEqual(fractions);
-      // The same fields in the same order, and no trace of the form the recipe used.
-      expect(JSON.stringify(percents)).toBe(JSON.stringify(fractions));
+      expect(percents).toMatchObject({ v1EarlyStartFraction: 0.5, v1EarlyIdleMs: 60_000, v1Handoff: true, v1CarryTurnsFraction: 0.1 });
+      // No trace of the percent form in the resolved configuration.
       expect(Object.keys(percents).filter((key) => key.includes('Percent'))).toEqual([]);
-      // One option in each form.
-      expect(resolve({ ...base, v1EarlyStartPercent: 50, v1EarlyIdleMs: 60_000, v1Handoff: true, v1CarryTurnsFraction: 0.1 })).toEqual(fractions);
-      expect(resolve({ ...base, v1EarlyStartFraction: 0.5, v1EarlyIdleMs: 60_000, v1Handoff: true, v1CarryTurnsPercent: 10 })).toEqual(fractions);
-      // Each percent alone.
-      expect(resolve({ ...base, v1CarryTurnsPercent: 10 })).toEqual(resolve({ ...base, v1CarryTurnsFraction: 0.1 }));
-      expect(resolve({ ...base, v1EarlyStartPercent: 50, v1EarlyIdleMs: 60_000 }))
-        .toEqual(resolve({ ...base, v1EarlyStartFraction: 0.5, v1EarlyIdleMs: 60_000 }));
       // Every whole percent is the number its decimal fraction is read as.
       const decimal = (percent: number) => Number(`0.${String(percent).padStart(2, '0')}`);
       expect(decimal(50)).toBe(0.5);
       expect(decimal(7)).toBe(0.07);
       for (let percent = 1; percent <= V1_EARLY_START_MAX_PERCENT; percent++) {
-        const resolved = resolve({ ...base, v1EarlyStartPercent: percent, v1EarlyIdleMs: 60_000 });
-        expect(resolved.v1EarlyStartFraction).toBe(decimal(percent));
-        expect(resolved).toEqual(resolve({ ...base, v1EarlyStartFraction: decimal(percent), v1EarlyIdleMs: 60_000 }));
+        expect(resolve({ ...base, v1EarlyStartPercent: percent, v1EarlyIdleMs: 60_000 }).v1EarlyStartFraction).toBe(decimal(percent));
       }
       for (let percent = 1; percent <= V1_CARRY_TURNS_MAX_PERCENT; percent++) {
-        const resolved = resolve({ ...base, v1CarryTurnsPercent: percent });
-        expect(resolved.v1CarryTurnsFraction).toBe(decimal(percent));
-        expect(resolved).toEqual(resolve({ ...base, v1CarryTurnsFraction: decimal(percent) }));
+        expect(resolve({ ...base, v1CarryTurnsPercent: percent }).v1CarryTurnsFraction).toBe(decimal(percent));
       }
       // The percent ranges are the whole percents of the fraction ranges: below 0.7, and at most 0.25.
       expect(V1_EARLY_START_MAX_PERCENT).toBe(69);
       expect(V1_EARLY_START_MAX_PERCENT / 100).toBeLessThan(V1_CONTEXT_START_FRACTION);
       expect((V1_EARLY_START_MAX_PERCENT + 1) / 100).toBe(V1_CONTEXT_START_FRACTION);
       expect(V1_CARRY_TURNS_MAX_PERCENT / 100).toBe(V1_CARRY_TURNS_MAX_FRACTION);
+      // The retired fraction forms: null (unset) is accepted and ignored; a value is refused, naming the percent to write.
+      expect(resolve({ ...base, v1EarlyStartFraction: null, v1CarryTurnsFraction: null })).toEqual(resolve(base));
+      expect(() => resolve({ ...base, v1EarlyStartFraction: 0.5, v1EarlyIdleMs: 60_000 }))
+        .toThrow('bundle-memory nativeReview.v1EarlyStartFraction was removed: write v1EarlyStartPercent: 50');
+      expect(() => resolve({ ...base, v1CarryTurnsFraction: 0.1 }))
+        .toThrow('bundle-memory nativeReview.v1CarryTurnsFraction was removed: write v1CarryTurnsPercent: 10');
+      expect(() => resolve({ ...base, v1CarryTurnsFraction: '0.1' })).toThrow('v1CarryTurnsFraction was removed: write v1CarryTurnsPercent (');
     });
 
-    test('percent forms: both forms of one option are refused whatever their values; a percent is a whole number inside the range; the fraction\'s other rules hold and name the form that was used', () => {
+    test('percent options: a percent is a whole number inside the range; the early start\'s other rules name the percent', () => {
       const resolve = (nativeReview: Record<string, unknown>) => resolveBundleMemoryConfig({
         bundlePath: '/tmp/unused', dnaSha256: 'a'.repeat(64), readBeforeWrite: { enabled: true },
         nativeReview: { enabled: true, ...nativeReview },
       }).nativeReview;
       const base = { v1Window: true, v1AutoStart: true, cacheTtlMs: 3_600_000, cacheTtlMarginMs: 900_000 };
-      // Both forms: refused when they agree, when they differ, and when either is not valid on its own.
-      for (const [fraction, percent] of [[0.5, 50], [0.3, 50], [0.9, 50], [0.5, 0], [0.5, 70], ['0.5', 50], [0.5, '50'], [null, 50], [0.5, null]]) {
-        expect(() => resolve({ ...base, v1EarlyStartFraction: fraction, v1EarlyStartPercent: percent, v1EarlyIdleMs: 60_000 }))
-          .toThrow('bundle-memory nativeReview.v1EarlyStartPercent and v1EarlyStartFraction are two forms of one option: set only one');
-      }
-      for (const [fraction, percent] of [[0.1, 10], [0.2, 10], [0.5, 10], [0.1, 0], [0.1, 26], ['0.1', 10], [0.1, '10'], [null, 10], [0.1, null]]) {
-        expect(() => resolve({ ...base, v1CarryTurnsFraction: fraction, v1CarryTurnsPercent: percent }))
-          .toThrow('bundle-memory nativeReview.v1CarryTurnsPercent and v1CarryTurnsFraction are two forms of one option: set only one');
-      }
-      // The two options are independent: a conflict in one is not excused by the other.
-      expect(() => resolve({ ...base, v1EarlyStartPercent: 50, v1EarlyIdleMs: 60_000, v1CarryTurnsFraction: 0.1, v1CarryTurnsPercent: 10 }))
-        .toThrow('v1CarryTurnsPercent and v1CarryTurnsFraction are two forms');
-      // A percent is a whole number inside the range.
       for (const bad of [0, -1, -50, 70, 71, 100, 0.5, 50.5, 49.999, '50', null, true, [50], Number.NaN, Number.POSITIVE_INFINITY, 2 ** 53]) {
         expect(() => resolve({ ...base, v1EarlyStartPercent: bad, v1EarlyIdleMs: 60_000 }))
           .toThrow('bundle-memory nativeReview.v1EarlyStartPercent must be an integer from 1 to 69');
@@ -6454,9 +6435,10 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
         expect(resolve({ ...base, v1EarlyStartPercent: edge, v1EarlyIdleMs: 60_000 })).toMatchObject({ v1EarlyStartFraction: edge / 100 });
       }
       for (const edge of [1, 25]) expect(resolve({ ...base, v1CarryTurnsPercent: edge })).toMatchObject({ v1CarryTurnsFraction: edge / 100 });
-      // The fraction's other rules, under the percent form.
       expect(() => resolve({ ...base, v1EarlyStartPercent: 50 }))
         .toThrow('bundle-memory nativeReview.v1EarlyIdleMs must be a positive safe integer, set together with v1EarlyStartPercent');
+      expect(() => resolve({ ...base, v1EarlyIdleMs: 60_000 }))
+        .toThrow('bundle-memory nativeReview.v1EarlyIdleMs must be set together with v1EarlyStartPercent');
       for (const bad of [0, 1.5, -1, '60000']) {
         expect(() => resolve({ ...base, v1EarlyStartPercent: 50, v1EarlyIdleMs: bad })).toThrow('v1EarlyIdleMs must be');
       }
@@ -6465,27 +6447,18 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
         .toThrow('bundle-memory nativeReview.v1EarlyStartPercent requires cacheTtlMs and cacheTtlMarginMs');
       expect(() => resolve({ v1Window: true, v1CarryTurnsPercent: 10 }))
         .toThrow('bundle-memory nativeReview.v1CarryTurnsPercent requires v1AutoStart: true');
-      // The fraction form's own messages are what they were.
-      expect(() => resolve({ ...base, v1EarlyStartFraction: 0.5 }))
-        .toThrow('bundle-memory nativeReview.v1EarlyIdleMs must be a positive safe integer, set together with v1EarlyStartFraction');
-      expect(() => resolve({ ...base, v1EarlyIdleMs: 60_000 }))
-        .toThrow('bundle-memory nativeReview.v1EarlyStartFraction must be a number above 0 and below 0.7 (the context start), set together with v1EarlyIdleMs');
-      expect(() => resolve({ v1Window: true, v1AutoStart: true, v1EarlyStartFraction: 0.5, v1EarlyIdleMs: 60_000 }))
-        .toThrow('bundle-memory nativeReview.v1EarlyStartFraction requires cacheTtlMs and cacheTtlMarginMs');
-      expect(() => resolve({ v1Window: true, v1CarryTurnsFraction: 0.1 }))
-        .toThrow('bundle-memory nativeReview.v1CarryTurnsFraction requires v1AutoStart: true');
       // No other spelling is accepted.
       for (const unknown of ['v1EarlyStartPercentage', 'v1CarryTurnsPercentage', 'v1EarlyStartPct']) {
         expect(() => resolve({ ...base, [unknown]: 50 })).toThrow(`does not accept unknown option "${unknown}"`);
       }
     });
 
-    test('percent forms on the real AF: the same conversation under the fraction forms and under the percent forms gives the same requests, kept turns, gap, early pass and credit; a larger percent moves the early start and nothing else', async () => {
+    test('percent options on the real AF: the kept turns, gap, early pass and credit of one conversation; a larger percent moves the early start and nothing else', async () => {
       /** What a request carries, without the real time AF's own note of a hold says the turn waited. */
       const wire = (messages: unknown) => JSON.stringify(messages).replace(/That turn waited [^.]*\./g, 'That turn waited.');
       /** A failed pressure Review that keeps turns, then the quiet window's early pass, then the next window. */
       const run = async (forms: Record<string, unknown>, reviewed: boolean) => {
-        const { h, clock, gate } = await handoffHarness({ v1EarlyStartFraction: undefined, v1Handoff: true, v1PressureMaxAttempts: 2, ...forms });
+        const { h, clock, gate } = await handoffHarness({ v1EarlyStartPercent: undefined, v1Handoff: true, v1PressureMaxAttempts: 2, ...forms });
         const outcomes = outcomesOf(h);
         await realWake(h, 'OLD-A: ' + prose(40_000));
         await realWake(h, 'FIRST: what do we know about meetings?');
@@ -6519,9 +6492,7 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
         await h.fw.stop();
         return result;
       };
-      const fractions = await run({ v1EarlyStartFraction: 0.3, v1CarryTurnsFraction: 0.1 }, true);
       const percents = await run({ v1EarlyStartPercent: 30, v1CarryTurnsPercent: 10 }, true);
-      expect(percents).toEqual(fractions);
       // What the run was: one early pass on the window with the kept turns, credited, and its handoff opens the next window.
       expect(percents.outcomes).toEqual(['credited']);
       expect(percents.startReasons).toEqual(['idle-window-fill']);
@@ -6544,9 +6515,9 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
     }, 240_000);
   });
 
-  describe('stage A: the early start takes no hold and yields to ordinary turns (v1EarlyStartFraction)', () => {
+  describe('stage A: the early start takes no hold and yields to ordinary turns (v1EarlyStartPercent)', () => {
     const EARLY = { v1Window: true, v1AutoStart: true, cacheTtlMs: 3_600_000, cacheTtlMarginMs: 900_000,
-      v1EarlyStartFraction: 0.3, v1EarlyIdleMs: 30_000, lookupReserveTokens: 0 };
+      v1EarlyStartPercent: 30, v1EarlyIdleMs: 30_000, lookupReserveTokens: 0 };
     const NO_CHANGE = json({ action: 'no_change', summary: 'nothing durable', candidates: [] });
     const LOOKUP = { action: 'lookup', summary: 's', candidates: ['calendar'], queries: [{ text: 'meetings' }], shows: ['notes/meetings'] };
     const startReasons = (h: H) => h.notices.filter((n) => n.kind === 'bundle-native-review-started').map((n) => n.data?.reason);
@@ -6574,27 +6545,27 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
       return { inRound, release };
     }
 
-    test('configuration: the fraction and the idle time are set together, below the 70% start and the cache TTL, and need the cache TTL estimate', () => {
+    test('configuration: the percent and the idle time are set together, below the 70% start and the cache TTL, and need the cache TTL estimate', () => {
       const resolve = (nativeReview: Record<string, unknown>) => resolveBundleMemoryConfig({
         bundlePath: '/tmp/unused', dnaSha256: 'a'.repeat(64), readBeforeWrite: { enabled: true },
         nativeReview: { enabled: true, ...nativeReview },
       }).nativeReview;
       const base = { v1Window: true, v1AutoStart: true, cacheTtlMs: 3_600_000, cacheTtlMarginMs: 900_000 };
-      expect(resolve({ ...base, v1EarlyStartFraction: 0.5, v1EarlyIdleMs: 30_000 }))
+      expect(resolve({ ...base, v1EarlyStartPercent: 50, v1EarlyIdleMs: 30_000 }))
         .toMatchObject({ v1EarlyStartFraction: 0.5, v1EarlyIdleMs: 30_000 });
       expect(resolve(base).v1EarlyStartFraction).toBeUndefined();
       expect(resolve(base).v1EarlyIdleMs).toBeUndefined();
-      for (const bad of [0, 0.7, 0.9, -0.1, '0.5', Number.NaN]) {
-        expect(() => resolve({ ...base, v1EarlyStartFraction: bad, v1EarlyIdleMs: 30_000 })).toThrow('v1EarlyStartFraction must be');
+      for (const bad of [0, 70, 90, -1, '50', Number.NaN]) {
+        expect(() => resolve({ ...base, v1EarlyStartPercent: bad, v1EarlyIdleMs: 30_000 })).toThrow('v1EarlyStartPercent must be');
       }
       for (const bad of [0, 1.5, -1, '30000']) {
-        expect(() => resolve({ ...base, v1EarlyStartFraction: 0.5, v1EarlyIdleMs: bad })).toThrow('v1EarlyIdleMs must be');
+        expect(() => resolve({ ...base, v1EarlyStartPercent: 50, v1EarlyIdleMs: bad })).toThrow('v1EarlyIdleMs must be');
       }
-      expect(() => resolve({ ...base, v1EarlyStartFraction: 0.5 })).toThrow('v1EarlyIdleMs must be');
-      expect(() => resolve({ ...base, v1EarlyIdleMs: 30_000 })).toThrow('v1EarlyStartFraction must be');
-      expect(() => resolve({ ...base, v1EarlyStartFraction: 0.5, v1EarlyIdleMs: 3_600_000 })).toThrow('v1EarlyIdleMs must be below cacheTtlMs');
-      expect(() => resolve({ v1Window: true, v1AutoStart: true, v1EarlyStartFraction: 0.5, v1EarlyIdleMs: 30_000 }))
-        .toThrow('v1EarlyStartFraction requires cacheTtlMs');
+      expect(() => resolve({ ...base, v1EarlyStartPercent: 50 })).toThrow('v1EarlyIdleMs must be');
+      expect(() => resolve({ ...base, v1EarlyIdleMs: 30_000 })).toThrow('v1EarlyIdleMs must be set together with v1EarlyStartPercent');
+      expect(() => resolve({ ...base, v1EarlyStartPercent: 50, v1EarlyIdleMs: 3_600_000 })).toThrow('v1EarlyIdleMs must be below cacheTtlMs');
+      expect(() => resolve({ v1Window: true, v1AutoStart: true, v1EarlyStartPercent: 50, v1EarlyIdleMs: 30_000 }))
+        .toThrow('v1EarlyStartPercent requires cacheTtlMs');
     });
 
     test('below the fraction nothing starts; at it, after the idle time, one whole-window pass starts without the hold and is credited; the next turn opens the next window', async () => {
@@ -7151,7 +7122,7 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
       expect(resolve({ ...EARLY, v1Snapshot: true }).v1Snapshot).toBe(true);
       expect(resolve({ ...EARLY }).v1Snapshot).toBeUndefined();
       expect(resolve({ ...EARLY, v1Snapshot: false }).v1Snapshot).toBeUndefined();
-      const { v1EarlyStartFraction: _f, v1EarlyIdleMs: _i, ...noEarly } = EARLY;
+      const { v1EarlyStartPercent: _f, v1EarlyIdleMs: _i, ...noEarly } = EARLY;
       expect(() => resolve({ ...noEarly, v1Snapshot: true })).toThrow('bundle-memory nativeReview.v1Snapshot requires the early start');
       expect(resolve({ ...noEarly, v1Snapshot: false }).v1Snapshot).toBeUndefined();
       expect(resolve({ ...noEarly, v1EarlyStartPercent: 30, v1EarlyIdleMs: 30_000, v1Snapshot: true }).v1Snapshot).toBe(true);
@@ -8886,7 +8857,7 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
 
     test('with the option the cache TTL start takes no hold either; without it the same start asks for the hold as before', async () => {
       for (const early of [true, false]) {
-        const { h, clock, opened } = await earlyHarness(early ? {} : { v1EarlyStartFraction: undefined, v1EarlyIdleMs: undefined });
+        const { h, clock, opened } = await earlyHarness(early ? {} : { v1EarlyStartPercent: undefined, v1EarlyIdleMs: undefined });
         await realWake(h, 'We now meet on Thursdays.');
         const reply = h.cm.getAllMessages().at(-1)!;
         clock.now += 2_701_000;
@@ -9492,7 +9463,7 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
 
   describe('timeline: every credited stretch and every gap is recorded once (v1Timeline)', () => {
     const BASE = { v1Window: true, v1AutoStart: true, cacheTtlMs: 3_600_000, cacheTtlMarginMs: 900_000,
-      v1EarlyStartFraction: 0.3, v1EarlyIdleMs: 30_000, lookupReserveTokens: 0, v1Handoff: true, v1PressureMaxAttempts: 2 };
+      v1EarlyStartPercent: 30, v1EarlyIdleMs: 30_000, lookupReserveTokens: 0, v1Handoff: true, v1PressureMaxAttempts: 2 };
     const NOTE = 'Done (do not repeat): TIMELINE-ONE the plan question was answered.\nOpen: nothing.\nLast: the user said thanks.';
     const noChange = (handoff?: string) =>
       json({ action: 'no_change', summary: 'nothing durable', candidates: [], ...(handoff !== undefined ? { handoff } : {}) });
@@ -10981,206 +10952,6 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
         await h.fw.stop();
       }
     }, 240_000);
-
-    describe('verified late core', () => {
-      const flags = { ...LATE, v1GapCoreReview: true };
-      test('requires an enabled Gap Review and an explicit boolean', () => {
-        const config = (nativeReview: Record<string, unknown>) => resolveBundleMemoryConfig({
-          bundlePath: '/tmp/test', dnaSha256: '0'.repeat(64), nativeReview: { ...BASE, enabled: true, ...nativeReview },
-          readBeforeWrite: { enabled: true }, autoReviewOnBlockedRollover: false,
-        }).nativeReview;
-        expect(config(LATE).v1GapCoreReview).toBeUndefined();
-        expect(config(flags).v1GapCoreReview).toBe(true);
-        expect(() => config({ ...flags, v1GapReview: false })).toThrow('requires v1GapReview');
-        expect(() => config({ ...LATE, v1GapCoreReview: 1 })).toThrow('must be a boolean');
-      });
-      const rule = 'Before each weekly meeting, send the agenda to Ada and check delivery.';
-      const confirm = 'I still require you to send the agenda to Ada before each weekly meeting and check delivery.';
-      const revoke = 'Cancel the agenda rule. Do not send agendas to Ada.';
-      const leaf = 'core/meetings/agenda';
-      const unsure = 'Does the new agenda process still require delivery to Ada?';
-      async function scene(later: string, mode: 'create' | 'update' = 'create',
-        fault: 'none' | 'missing' | 'bad-reply' | 'no-show' | 'truncated' | 'incomplete' | 'stale' | 'outside' | 'stale-base' | 'oversized' | 'concurrent' | 'no-hits' | 'tool-only' | 'ambiguous' | 'overflow' | 'unrelated' | 'unrelated-large' | 'image' | 'no-source' | 'wrong-confirmation' | 'missing-confirmation' | 'later-replacement' | 'other-speaker' | 'reason' = 'none') {
-        const { h, gap, clock, reopen } = await gapScene(flags, { readBeforeWrite: { maxRounds: 8, maxReadCalls: 16 } },
-          { four: async h => realWake(h, 'FOUR: ' + rule + ' ' + prose(40_000)) });
-        // The large text forced a real window move. Make the lesson a short original
-        // message before starting the late pass, except for the unread-source case.
-        if (fault !== 'truncated') rowWith(h, 'FOUR: ').content = [{ type: 'text', text: 'FOUR: ' + rule }];
-        if (fault === 'reason') rowWith(h, 'FOUR: ').content = [{ type: 'text', text: 'FOUR: ' + rule + ' An acknowledgement alone fails.' }];
-        if (fault === 'no-source') rowWith(h, 'FOUR: ').content = [{ type: 'text', text: 'FOUR: Missing topic.' }];
-        if (fault === 'no-hits') rowWith(h, 'FIVE: ').content = [{ type: 'text', text: 'FIVE: The cafeteria is open.' }];
-        const wake = rowWith(h, 'WAKE: ');
-        if (fault === 'oversized') wake.content = [{ type: 'text', text: rule + 'z'.repeat(5000) }];
-        if (fault === 'unrelated-large') wake.content = [{ type: 'text', text: 'PRIVATE-LARGE ' + 'z'.repeat(401_000) }];
-        if (fault === 'image') wake.content = [{ type: 'image', source: { type: 'base64', mediaType: 'image/png', data: 'opaque' } }];
-        if (fault === 'ambiguous') await realWake(h, 'Cancel that.');
-        if (fault === 'overflow') for (let i = 0; i < 16; ++i) await realWake(h, 'Weekly meeting agenda item ' + i);
-        if (fault === 'unrelated' || fault === 'tool-only') {
-          wake.content = [{ type: 'text', text: 'WAKE: UNRELATED-TEXT the cafe is open.' },
-            { type: 'tool_use', id: 'foreign-1', name: 'other', input: { value: 'UNRELATED-INPUT' } },
-            { type: 'tool_result', toolUseId: 'foreign-1', content: fault === 'tool-only' ? revoke : 'UNRELATED-OUTPUT' } as ContentBlock];
-          await realWake(h, 'UNRELATED-LATEST The train is late.');
-        }
-        if (later) await realWake(h, later);
-        if (fault === 'later-replacement') await realWake(h, indirect);
-        if (fault === 'other-speaker') rowWith(h, confirm).participant = 'Bert';
-        const id = mode === 'create' ? leaf : 'core/standing';
-        const path = join(h.dir, 'bundle', id + '.md');
-        const before = mode === 'create' ? '' : readFileSync(path, 'utf8');
-        const content = (before || FRONT) + rule + (fault === 'reason' ? ' An acknowledgement alone fails.' : '') + '\n';
-        const frontier = h.strategy.getReviewedThroughSequence();
-        const active = h.coordinator.getActiveGeneration();
-        const pending = h.coordinator.getPendingGeneration();
-        showDiskCore(h);
-        writeToDisk(h);
-        let checkWire = '';
-        h.scripted.lateReplies.push(
-          request => text(JSON.stringify({ action: 'lookup', candidates: ['agenda'], queries: [{ text: 'agenda' }],
-            shows: fault === 'no-show' ? [] : [id, MEET], source: fault === 'truncated' ? [] : lateRefs(request) })),
-          () => text(JSON.stringify({ action: 'plan', summary: 'agenda', candidates: ['agenda'],
-            ...(fault === 'incomplete' ? { incomplete: true, handoff: unsure } : {}),
-            updates: [{ path: id, mode, baseSha256: mode === 'create' ? 'absent' : fault === 'stale-base' ? '0'.repeat(64) : digest(before), content,
-              ...(fault === 'missing' ? {} : { evidence: fault === 'outside' ? [99999999] : meetEvidence(h) }) }] })),
-          request => {
-            checkWire = wireOf(request);
-            if (fault === 'concurrent') rowWith(h, 'WAKE: ').content = [{ type: 'text', text: revoke }];
-            const through = Number(checkWire.match(/gapEnd[^0-9]+[0-9]+[^0-9]+through[^0-9]+([0-9]+)/)?.[1]);
-            // Select the answer from the actual original rows on the wire, never from the test mode.
-            const status = checkWire.includes(revoke) ? 'superseded' :
-              checkWire.includes('Ask me about the new agenda process') ? 'uncertain' : 'current';
-            // Even a false "current" with a genuine neutral hit as its citation must fail.
-            const citation = fault === 'wrong-confirmation' || !checkWire.includes(confirm)
-              ? rowWith(h, 'FIVE: ').sequence : rowWith(h, confirm).sequence;
-            return text(JSON.stringify({ through: fault === 'stale' ? through - 1 : through,
-              checks: [{ path: id, status: fault === 'bad-reply' ? 'yes' : status, ...(status === 'current' && fault !== 'missing-confirmation' ? { confirmedBy: citation } : {}),
-                ...(status === 'uncertain' ? { question: unsure } : {}) }] }));
-          });
-        await idleTick(h, clock);
-        expect(h.strategy.getReviewedThroughSequence()).toBe(frontier);
-        expect(h.coordinator.getActiveGeneration()).toEqual(active);
-        expect(h.coordinator.hasUnreconciledWrite()).toBe(false);
-        expect(h.strategy.getState().reviewWriteJournal ?? null).toBeNull();
-        const entry = h.strategy.getV1Timeline().at(-1)!;
-        if (entry.kind !== 'credited' || entry.late?.gap !== gap.ordinal) throw Error(JSON.stringify(lateStatus(h)));
-        return { h, entry, path, id, pending, content, checkWire, reopen };
-      }
-      test.each(['create', 'update'] as const)('restores a still-current missed rule by %s with no companion note', async mode => {
-        const { h, path, id, entry, pending, content, checkWire, reopen } = await scene(confirm, mode);
-        const request = wireOf(lateRequests(h)[1]!);
-        expect(request).toContain('Ask the exact unresolved question');
-        expect(request).toContain('never a history note');
-        expect(request).not.toContain('add the earlier one only as dated history');
-        expect(checkWire).toContain('Independent check before a core write');
-        expect(checkWire).toContain('FOUR: ' + rule);
-        expect(checkWire).toContain('FIVE: Ada corrects herself');
-        expect(entry.writes).toMatchObject([{ path: id, mode }]);
-        expect(readFileSync(path, 'utf8')).toBe(content);
-        expect(h.coordinator.getPendingGeneration()?.coreSha256).not.toBe(pending?.coreSha256);
-        const reopened = await reopen(h);
-        expect(reopened.strategy.getV1Timeline().at(-1)).toEqual(entry);
-      });
-      test('explicit confirmation of the action need not repeat the separate explanation', async () => {
-        const { entry, path } = await scene(confirm, 'create', 'reason');
-        expect(entry.writes).toHaveLength(1);
-        expect(existsSync(path)).toBe(true);
-      });
-      const indirect = 'From now on, the chair handles all advance paperwork. Your sole job is to take minutes.';
-      test('neutral hit then a replacement with no shared terms cannot restore the old rule', async () => {
-        const { h, pending, entry, path, checkWire } = await scene(indirect);
-        expect(checkWire).toContain('FIVE: Ada corrects herself');
-        expect(checkWire).not.toContain(indirect);
-        expect(entry.writes).toEqual([]);
-        expect(entry.late?.incomplete).toBe(true);
-        expect(entry.handoff).toContain('?');
-        expect(existsSync(path)).toBe(false);
-        expect(h.coordinator.getPendingGeneration()).toEqual(pending);
-      });
-      test.each(['', 'We discussed the weekly meeting agenda and delivery yesterday.',
-        'Do I still require you to send the agenda before each weekly meeting and check delivery?',
-        'The weekly meeting rule still applies to attendance.',
-        'We discussed the weekly meeting agenda and delivery. The attendance rule still applies.'])('a mere mention cannot confirm the action: %s', async later => {
-        const { entry, path, checkWire } = await scene(later, 'update');
-        expect(checkWire).toContain('FIVE: Ada corrects herself');
-        expect(entry.writes).toEqual([]);
-        expect(entry.late?.incomplete).toBe(true);
-        expect(entry.handoff).toContain('?');
-        expect(readFileSync(path, 'utf8')).not.toContain(rule);
-      });
-      test.each(['wrong-confirmation', 'missing-confirmation', 'later-replacement', 'other-speaker'] as const)(
-        'current requires the correct later confirmation, without unexamined newer input: %s', async fault => {
-          const { entry, path, checkWire } = await scene(confirm, 'create', fault);
-          expect(checkWire).toContain(confirm);
-          expect(checkWire).not.toContain(indirect);
-          expect(entry.writes).toEqual([]);
-          expect(entry.late?.incomplete).toBe(true);
-          expect(entry.handoff).toContain('?');
-          expect(existsSync(path)).toBe(false);
-        });
-      test('a later cancellation outside the reviewed windows defeats a stale proposal', async () => {
-        const { entry, path, checkWire, h, pending } = await scene(revoke);
-        expect(checkWire).toContain(revoke);
-        expect(entry.writes).toEqual([]);
-        expect(entry.summary).toContain('Superseded');
-        expect(existsSync(path)).toBe(false);
-        expect(h.coordinator.getPendingGeneration()).toEqual(pending);
-      });
-      test.each([confirm, revoke])('only cited text and matching later decisions reach the verifier (%s)', async later => {
-        const { checkWire, entry, path } = await scene(later, 'create', 'unrelated');
-        expect(checkWire).toContain('FOUR: ' + rule);
-        expect(checkWire).toContain('FIVE: Ada corrects herself');
-        for (const marker of ['UNRELATED-TEXT', 'UNRELATED-INPUT', 'UNRELATED-OUTPUT', 'UNRELATED-LATEST', 'bundle-memory--timeline', 'Timeline: entries', 'budget-hold']) {
-          expect(checkWire).not.toContain(marker);
-        }
-        expect(checkWire).toContain(later);
-        expect(entry.writes).toHaveLength(later === revoke ? 0 : 1);
-        expect(existsSync(path)).toBe(later !== revoke);
-      });
-      test('an ungrounded withdrawal in another language prevents a confident verdict', async () => {
-        const { checkWire, entry } = await scene('Попередню домовленість скасовано.');
-        expect(checkWire).toBe('');
-        expect(entry.writes).toEqual([]);
-        expect(entry.late?.incomplete).toBe(true);
-        expect(entry.handoff).toContain('?');
-      });
-      test('large unrelated text never consumes the verifier context', async () => {
-        const { checkWire, entry } = await scene(confirm, 'create', 'unrelated-large');
-        expect(checkWire).not.toContain('PRIVATE-LARGE');
-        expect(checkWire.length).toBeLessThan(8000);
-        expect(entry.writes).toHaveLength(1);
-      });
-      test('a stale base cannot overwrite a core file', async () => {
-        const { entry, path, checkWire } = await scene('', 'update', 'stale-base');
-        expect(checkWire).toBe('');
-        expect(entry.writes).toEqual([]);
-        expect(readFileSync(path, 'utf8')).not.toContain(rule);
-      });
-      test('an incomplete no_change without a handoff leaves the source range as a question', async () => {
-        const { h, gap, clock } = await gapScene(flags);
-        h.scripted.lateReplies.push(json({ action: 'no_change', summary: 'Missing context', candidates: [], incomplete: true }));
-        await idleTick(h, clock);
-        const entry = h.strategy.getV1Timeline().at(-1)!;
-        expect(entry).toMatchObject({ kind: 'credited', late: { incomplete: true }, writes: [] });
-        if (entry.kind !== 'credited') throw Error('missing late outcome');
-        expect(entry.handoff).toContain(String(gap.throughSequence));
-        expect(entry.handoff).toContain('?');
-      });
-      test('a later ambiguity leaves the specific question on the timeline', async () => {
-        const { entry, path } = await scene('Ask me about the new agenda process');
-        expect(entry.handoff).toBe(unsure);
-        expect(entry.late?.incomplete).toBe(true);
-        expect(existsSync(path)).toBe(false);
-      });
-      test.each(['missing', 'bad-reply', 'no-show', 'truncated', 'incomplete', 'stale', 'outside', 'oversized', 'concurrent', 'no-hits', 'tool-only', 'ambiguous', 'overflow', 'image', 'no-source'] as const)('no core write on %s', async fault => {
-        const { entry, path, checkWire } = await scene(['bad-reply', 'stale', 'concurrent'].includes(fault) ? confirm : '', 'create', fault);
-        if (fault === 'incomplete') expect(entry.handoff).toBe(unsure);
-        if (fault === 'concurrent') expect(checkWire).toContain('Independent check');
-        if (!['bad-reply', 'stale', 'concurrent'].includes(fault)) expect(checkWire).toBe('');
-        expect(entry.late?.incomplete).toBe(true);
-        expect(entry.handoff).toContain('?');
-        expect(entry.writes).toEqual([]);
-        expect(existsSync(path)).toBe(false);
-      });
-    });
 
     test('late Review, configuration and the decision\'s own field: v1GapReview is a boolean and needs v1Timeline; "incomplete" is read only from a late pass\'s final decision', () => {
       const resolve = (nativeReview: Record<string, unknown>) => resolveBundleMemoryConfig({

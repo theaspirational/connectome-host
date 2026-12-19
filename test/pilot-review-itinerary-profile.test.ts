@@ -11,7 +11,11 @@ const explicitlyOff = ['workspace', 'wake', 'channelMode', 'subscriptionGc'];
 
 function itineraryRecipe() {
   const raw = structuredClone(sample);
-  raw.extensions['bundle-memory'].config.nativeReview.pilotItinerary = true;
+  const native = raw.extensions['bundle-memory'].config.nativeReview;
+  // The Pilot's single pass runs outside the v1 window.
+  delete native.v1Window;
+  delete native.v1AutoStart;
+  native.pilotItinerary = true;
   Object.assign(raw.agent, { allowedTools: [], autoContinue: false });
   raw.modules = { history: false, ...Object.fromEntries(explicitlyOff.map(name => [name, false])) };
   return raw;

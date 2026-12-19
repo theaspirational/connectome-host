@@ -16,7 +16,6 @@ import { isDeepStrictEqual } from 'node:util';
 import { orderCoreFiles, snapshot, type CoreFileBytes } from './bundle-store.js';
 import type { JsStore } from '@animalabs/chronicle';
 import type { V1TimelineReadSource } from './timeline-read.js';
-import { lateCoreHistory } from './late-core.js';
 import { DEFAULT_REVIEW_PROMPTS } from './review-prompts.js';
 import { LateSourceReader, buildLateTranscript, lateEntrySummary, lateSourceAllowance, lateTranscriptShortened } from './late-transcript.js';
 import type {
@@ -65,7 +64,7 @@ import type { NormalizedRequest } from '@animalabs/membrane';
 import type { AnsweredRequestReceipt } from '@animalabs/agent-framework';
 import { OPERATION_ID_RE, digest as sha256Text } from './okfy.js';
 import type { BundleMemoryCoordinator, NativeReviewPassCode, NativeReviewPassStage } from './coordinator.js';
-import { buildAtomicUnits, checkCutAt, findSafeCoherentCut, getToolResultIds, getToolUseIds, type CutAtBlocker } from './cut-planner.js';
+import { buildAtomicUnits, checkCutAt, getToolResultIds, getToolUseIds, type CutAtBlocker } from './cut-planner.js';
 import { isPrivateAttemptViewSupported } from '../../src/private-provider-attempt.js';
 import { effectiveNativeOutputReserveTokens } from '../../src/bundle-memory-review-room.js';
 import { fitLookupLimits, type LookupLimits } from './lookup-room.js';
@@ -102,12 +101,11 @@ import {
   type CompileRead,
   resolveNativeCeiling,
   type RequestTokenEstimator,
-  type SignedThinkingWitnessEvidence,
   type PrivateMainRoundOpenOptions,
   type PrivateRoundDeferral,
 } from './native-review.js';
 
-type ReviewMode = 'overflow' | 'background' | 'native' | 'late';
+type ReviewMode = 'overflow' | 'native' | 'late';
 
 /** nativeReview.v1GapReview: the pause after a late Review ends, before the next one starts. */
 export const V1_LATE_PAUSE_MS = 60_000;
@@ -433,27 +431,6 @@ export class DnaUnavailableError extends Error {
 
 /** Fixed reason an ordinary select is refused while a v1 window Review runs. */
 export const V1_REVIEW_PAUSE_REASON = 'private Memory Review in progress';
-
-export class RolloverBlockedError extends Error {
-  readonly blocker: string;
-  readonly requiredReviewUpToSequence: Sequence | null;
-  readonly actualTokens: number;
-  readonly budgetTokens: number;
-  constructor(
-    reason: string,
-    blocker: string,
-    requiredReviewUpToSequence: Sequence | null,
-    actualTokens: number,
-    budgetTokens: number,
-  ) {
-    super(`Ordinary turns paused: no safe coherent cut fits (${blocker}: ${reason})`);
-    this.name = 'RolloverBlockedError';
-    this.blocker = blocker;
-    this.requiredReviewUpToSequence = requiredReviewUpToSequence;
-    this.actualTokens = actualTokens;
-    this.budgetTokens = budgetTokens;
-  }
-}
 
 /** State with the write journal set, or with the key removed for null (so a cleared state equals one that never had it). */
 function withWriteJournal(
@@ -807,15 +784,12 @@ export class BundleMemoryStrategy implements ContextStrategy {
   private v1YieldToOrdinary = false;
   /** Committing (not dry-run) selects so far: an ordinary select ran between two readings. */
   private committingSelects = 0;
-  private lastProactiveAttemptedKey: string | null = null;
   private pilotReviewAdmission?: () => boolean;
   private pilotReviewSend?: <T>(send: () => Promise<T>) => Promise<T>;
   private pilotReviewSpent = false;
   private lastNativeAttemptedKey: string | null = null;
   private lastNativeAssessedKey: string | null = null;
   private lastNativeAssessment: NativeReviewAssessment | null = null;
-  /** The last native no_change's default-held signed-thinking wire witness, under the diagnostic opt-in only (local; never alerted or credited). */
-  private lastNativeSignedThinkingWitness: SignedThinkingWitnessEvidence | null = null;
   /**
    * After AF declined the shared round (busy, guard or compile work, a hook
    * grant: often transient, and not always visible in the assessment key),
@@ -967,7 +941,6 @@ export class BundleMemoryStrategy implements ContextStrategy {
     this.lastStrategyCtx = ctx;
     this.detached = false;
     this.lastActivityAt = this.now();
-    this.lastProactiveAttemptedKey = null;
     this.stateId = `${ctx.namespace}/bundle-memory:okfy-state`;
     this.storageFault = true;
     const dna = this.coordinator.refreshAndVerifyDna();
@@ -1261,7 +1234,6 @@ export class BundleMemoryStrategy implements ContextStrategy {
 
   onCompressionHoldsReleased(ctx: StrategyContext): void {
     this.lastStrategyCtx = ctx;
-    this.lastProactiveAttemptedKey = null;
   }
 
   private assertStore(): void {
@@ -1291,40 +1263,8 @@ export class BundleMemoryStrategy implements ContextStrategy {
   }
 
   private willRolloverOnNextSelect(): boolean {
-    if (this.v1WindowBoundary !== null && this.config.nativeReview.v1Window && this.v1WindowRollsOnNextSelect() &&
-        !this.coordinator.hasUnreconciledWrite()) return true;
-    if (this.v1Auto || !this.config.proactiveReview.enabled) return false;
-    if (
-      this.detached ||
-      this.storageFault ||
-      !this.store ||
-      !this.lastStrategyCtx ||
-      this.activeReviewPromise !== null ||
-      this.coordinator.isReviewInFlight() ||
-      this.coordinator.hasUnreconciledWrite() ||
-      this.state.pendingGeneration === null
-    ) {
-      return false;
-    }
-    try {
-      if (this.store.currentBranch().name !== this.branch) return false;
-    } catch {
-      return false;
-    }
-    const usableBudget = this.resolveUsableBudget();
-    if (usableBudget === null || usableBudget <= 0) return false;
-    const store = this.lastStrategyCtx.messageStore;
-    const activeMessages = store.getAll().filter((m) => m.sequence >= this.state.anchor);
-    const totalTokens = activeMessages.reduce((sum, m) => sum + store.estimateTokens(m), 0);
-    if (totalTokens <= usableBudget) return false;
-    const cut = findSafeCoherentCut(activeMessages, {
-      reviewedThroughSequence: this.state.reviewedThroughSequence,
-      usableBudgetTokens: usableBudget,
-      targetKeepTokens: Math.floor(usableBudget * this.config.rolloverKeepRatio),
-      estimateTokens: (m) => store.estimateTokens(m),
-      uncertainSequences: this.effectiveUncertainSequences(store, activeMessages),
-    });
-    return cut.ok;
+    return this.v1WindowBoundary !== null && this.config.nativeReview.v1Window === true && this.v1WindowRollsOnNextSelect() &&
+      !this.coordinator.hasUnreconciledWrite();
   }
 
   /**
@@ -1373,9 +1313,8 @@ export class BundleMemoryStrategy implements ContextStrategy {
    * v1 window: where the next window starts, or null when it cannot start
    * now. It starts at the first unreviewed row, and only where that exact
    * boundary is a safe coherent cut under the current holds, uncertain
-   * effects and atomic units (the same guard every rollover uses,
-   * findSafeCoherentCut): every row dropped is reviewed, complete, certain
-   * and not held, and the kept tail fits. Used by both the pack prediction
+   * effects and atomic units (checkCutAt): every row dropped is reviewed,
+   * complete, certain and not held, and the kept tail fits. Used by both the pack prediction
    * (willRolloverOnNextSelect) and the select itself, so the pending core is
    * never gathered for a window that does not start.
    */
@@ -1465,89 +1404,18 @@ export class BundleMemoryStrategy implements ContextStrategy {
     return this.admissionPressure?.stop ? this.admissionPressure.blocker ?? null : null;
   }
 
-  private evaluateProactiveDue(ctx: StrategyContext):
-    | { due: false }
-    | { due: true; trigger: 'pressure' | 'idle'; backlogKey: string; maxSafeSequence: Sequence } {
-    const proactive = this.config.proactiveReview;
-    if (!proactive.enabled) return { due: false };
-    if (
-      this.activeReviewPromise !== null ||
-      this.coordinator.isReviewInFlight() ||
-      this.detached ||
-      this.storageFault ||
-      !this.store ||
-      !ctx.membrane ||
-      this.coordinator.isStopped() ||
-      this.coordinator.hasUnreconciledWrite() ||
-      this.coordinator.isHostQuiesced() ||
-      this.coordinator.isTurnActiveOrParked() ||
-      this.coordinator.isOrdinaryTurnsPaused() ||
-      !this.coordinator.isDnaVerified()
-    ) {
-      return { due: false };
-    }
-    try {
-      if (this.store.currentBranch().name !== this.branch) return { due: false };
-    } catch {
-      return { due: false };
-    }
-    const activeMessages = ctx.messageStore.getAll().filter((m) => m.sequence >= this.state.anchor);
-    if (activeMessages.length === 0) return { due: false };
-    const estimateTokens = (m: StoredMessage) => ctx.messageStore.estimateTokens(m);
-    const totalTokens = activeMessages.reduce((sum, m) => sum + estimateTokens(m), 0);
-    const usableBudget = this.resolveUsableBudget();
-    // Strictly under-budget: overflow owns totalTokens > usableBudget.
-    if (usableBudget !== null && totalTokens > usableBudget) return { due: false };
-
-    const pressureDue =
-      proactive.pressureRatio !== undefined &&
-      usableBudget !== null &&
-      usableBudget > 0 &&
-      totalTokens >= Math.max(1, Math.floor(usableBudget * proactive.pressureRatio));
-    const idleDue =
-      proactive.idleDelayMs !== undefined &&
-      this.lastActivityAt !== null &&
-      this.now() - this.lastActivityAt >= proactive.idleDelayMs;
-
-    if (!pressureDue && !idleDue) return { due: false };
-
-    const uncertain = this.effectiveUncertainSequences(ctx.messageStore, activeMessages);
-    const { reviewableMessages, maxSafeSequence } = findReviewableFrontier(
-      activeMessages,
-      this.state.reviewedThroughSequence,
-      estimateTokens,
-      uncertain,
-    );
-    if (reviewableMessages.length === 0 || maxSafeSequence <= this.state.reviewedThroughSequence) {
-      return { due: false };
-    }
-
-    const backlogKey = `${this.branch}:${this.state.anchor}:${this.state.reviewedThroughSequence}:${maxSafeSequence}:${reviewableMessages.at(-1)!.id}`;
-    if (this.lastProactiveAttemptedKey === backlogKey) {
-      return { due: false };
-    }
-
-    return {
-      due: true,
-      trigger: pressureDue ? 'pressure' : 'idle',
-      backlogKey,
-      maxSafeSequence,
-    };
-  }
-
   /**
-   * Cheap, synchronous gate for the native pass: the same holds as the
-   * proactive pass (no Review, turn, quiesce, stop or ambiguous write; DNA
-   * verified; same branch) and an unreviewed complete frontier.
+   * Cheap, synchronous gate for the native pass: no Review, turn, quiesce,
+   * stop or ambiguous write; DNA verified; same branch; and an unreviewed
+   * complete frontier.
    *
    * An under-budget window is reviewed as the ordinary request (never while
-   * ordinary turns are paused for another reason). An over-budget window with
-   * a safe cut is left to the rollover the next ordinary select makes. An
-   * over-budget window with no safe cut is `blocked`: ordinary turns cannot
-   * run until more of it is reviewed, so the pass is assembled over its
+   * ordinary turns are paused for another reason). An over-budget window
+   * whose next v1 window can start is left to the move the next ordinary
+   * select makes. Any other over-budget window is `blocked`: ordinary turns
+   * cannot run until more of it is reviewed, so the pass is assembled over its
    * leading complete unreviewed units instead (assessNativeReview). Never for
-   * the Pilot itinerary, nor where `autoReviewOnBlockedRollover` keeps the
-   * legacy Review responsible for a blocked window.
+   * the Pilot itinerary.
    */
   private nativeGate(ctx: StrategyContext, assessingPilot = false, forced = false):
     | { ok: false }
@@ -1595,20 +1463,9 @@ export class BundleMemoryStrategy implements ContextStrategy {
     const uncertain = this.effectiveUncertainSequences(ctx.messageStore, activeMessages);
     let blocked = false;
     if (usableBudget !== null && totalTokens > usableBudget) {
-      // Not for the Pilot itinerary; and where the recipe keeps the legacy
-      // blocked-rollover Review on, that lane owns a blocked window (tick, select).
-      if (this.config.nativeReview.pilotItinerary || this.config.autoReviewOnBlockedRollover) return { ok: false };
-      // If the next ordinary select can cut, there's nothing to recover.
-      const canCut = this.v1Auto
-        ? this.v1NextWindowStart(ctx.messageStore, activeMessages, usableBudget) !== null
-        : findSafeCoherentCut(activeMessages, {
-            reviewedThroughSequence: this.state.reviewedThroughSequence,
-            usableBudgetTokens: usableBudget,
-            targetKeepTokens: Math.floor(usableBudget * this.config.rolloverKeepRatio),
-            estimateTokens,
-            uncertainSequences: uncertain,
-          }).ok;
-      if (canCut) return { ok: false };
+      if (this.config.nativeReview.pilotItinerary) return { ok: false };
+      // If the next ordinary select starts the next window, there's nothing to recover.
+      if (this.v1Auto && this.v1NextWindowStart(ctx.messageStore, activeMessages, usableBudget) !== null) return { ok: false };
       blocked = true;
     } else if (this.coordinator.isOrdinaryTurnsPaused()) {
       return { ok: false };
@@ -3389,7 +3246,6 @@ export class BundleMemoryStrategy implements ContextStrategy {
                 }
               : {}),
             ...(openedFingerprint !== undefined ? { openedFingerprint } : {}),
-            ...(cfg.signedThinkingWitness ? { signedThinkingWitness: true } : {}),
             ...(cfg.v1Handoff && v1Opening
               ? {
                   handoff: true,
@@ -3677,15 +3533,6 @@ export class BundleMemoryStrategy implements ContextStrategy {
       const pending = this.nativeAssessmentPending(this.lastStrategyCtx);
       if (pending) {
         return { ready: false, description: 'Native Memory Review assessment due' };
-      }
-    }
-    if (this.config.proactiveReview.enabled && this.lastStrategyCtx) {
-      const due = this.evaluateProactiveDue(this.lastStrategyCtx);
-      if (due.due) {
-        return {
-          ready: false,
-          description: `Proactive Memory Review due (${due.trigger})`,
-        };
       }
     }
     // v1HandoffWake: a wake the Host is to ask for now is work (AF ticks only a strategy that reports some).
@@ -4526,7 +4373,6 @@ export class BundleMemoryStrategy implements ContextStrategy {
       return failed('save-failed', err, report);
     }
     this.coordinator.setPendingGeneration(pendingGeneration);
-    this.lastProactiveAttemptedKey = null;
     this.lastNativeAttemptedKey = null;
     // The held backlog was assessed once already, under the same key, by the
     // pass that stopped. Over a blocked window no ordinary turn can store the
@@ -4584,11 +4430,11 @@ export class BundleMemoryStrategy implements ContextStrategy {
     if (!ctx?.membrane) {
       return { ok: false, reason: 'no Membrane instance available for Memory Review' };
     }
-    // With the native pass configured and the legacy blocked-rollover Review
-    // off, an explicit request runs the native pass (the whole window, or a
-    // bounded source when it cannot be). It is never replaced by the
-    // non-native Review: if the native pass cannot start, that is the answer.
-    if (this.config.nativeReview.enabled && !this.config.autoReviewOnBlockedRollover) {
+    // With the native pass configured, an explicit request runs the native
+    // pass (the whole window, or a bounded source when it cannot be). It is
+    // never replaced by the non-native Review: if the native pass cannot
+    // start, that is the answer.
+    if (this.config.nativeReview.enabled) {
       const native = await this.startNativeReview(ctx, true, false, trigger);
       if (!native.started) {
         const why = native.busy
@@ -4601,10 +4447,6 @@ export class BundleMemoryStrategy implements ContextStrategy {
       return native.started;
     }
     return this.executeReviewPass('overflow', ctx, undefined, undefined, undefined, undefined, false, trigger);
-  }
-
-  getLastNativeSignedThinkingWitness(): SignedThinkingWitnessEvidence | null {
-    return this.lastNativeSignedThinkingWitness;
   }
 
   getLastNativeAssessment(): NativeReviewAssessment | null {
@@ -4628,7 +4470,6 @@ export class BundleMemoryStrategy implements ContextStrategy {
 
   private markAttempted(mode: ReviewMode, backlogKey: string | undefined): void {
     if (!backlogKey) return;
-    if (mode === 'background') this.lastProactiveAttemptedKey = backlogKey;
     if (mode === 'native') this.lastNativeAttemptedKey = backlogKey;
   }
 
@@ -5014,7 +4855,6 @@ export class BundleMemoryStrategy implements ContextStrategy {
         ? { ...settled, withdrawn: true as const }
         : settled;
       if (mode === 'native' && (outcome.ok || !outcome.withdrawn)) this.nativeWithdrawStreak = 0;
-      if (mode === 'native') this.lastNativeSignedThinkingWitness = outcome.nativeSignedThinkingWitness ?? null;
       if (mode === 'native') {
         nativePassStage = {
           pass: passOrdinal,
@@ -5183,7 +5023,6 @@ export class BundleMemoryStrategy implements ContextStrategy {
         pressure.confirmedEffects = nextPressureEffects;
       }
       this.coordinator.setPendingGeneration(outcome.pendingGeneration);
-      this.lastProactiveAttemptedKey = null;
       this.lastNativeAttemptedKey = null;
       this.nativeBlockedRetry = null;
       if (v1) this.v1WindowBoundary = outcome.reviewedThroughSequence;
@@ -5486,9 +5325,6 @@ export class BundleMemoryStrategy implements ContextStrategy {
       lateSource: sourceReader,
       late: {
         transcript: source.text, maxTokens: V1_LATE_MAX_TOKENS, signal: abort.signal,
-        ...(this.config.nativeReview.v1GapCoreReview ? {
-          coreHistory: (targets, shown) => lateCoreHistory(all, gap, entries, () => this.v1Rows(ctx.messageStore.getAll()), targets, shown, this.coordinator.getAgentName()),
-        } : {}),
       },
       writeOrigin: { trigger: 'gap', gap: gap.ordinal, fromSequence: gap.fromSequence, throughSequence: gap.throughSequence },
       ...(this.config.nativeReview.v1TimelineFiles && !this.v1TimelineOff ? { timelineFile: true as const } : {}),
@@ -5647,14 +5483,6 @@ export class BundleMemoryStrategy implements ContextStrategy {
       this.v1AskHandoffWake();
       return;
     }
-    if (
-      this.config.autoReviewOnBlockedRollover &&
-      this.coordinator.isOrdinaryTurnsPaused() &&
-      this.coordinator.getPauseReason() !== 'Pending pack required for rollover'
-    ) {
-      await this.triggerMemoryReview('context-full');
-      return;
-    }
     if (this.config.nativeReview.enabled) {
       const native = await this.startNativeReview(ctx, false);
       if (native.started) {
@@ -5666,14 +5494,6 @@ export class BundleMemoryStrategy implements ContextStrategy {
       }
       // A competing assessment owns the native slot: nothing else starts under it.
       if (native.busy) return;
-    }
-    const due = this.evaluateProactiveDue(ctx);
-    if (due.due) {
-      const outcome = await this.executeReviewPass('background', ctx, due.backlogKey, undefined, undefined, undefined, false, 'proactive');
-      if (!outcome.ok && outcome.withdrawnError instanceof CompressionWithdrawn) {
-        throw outcome.withdrawnError;
-      }
-      return;
     }
     // Nothing else started: a gap of the timeline may get its late Review.
     await this.startV1LateReview(ctx);
@@ -5796,10 +5616,10 @@ export class BundleMemoryStrategy implements ContextStrategy {
     // inside the room leaves the pass alone and runs on the unchanged window.
     if (this.activeReviewPromise && !dryRun && this.activeReviewYields && totalTokens > usableBudget) this.v1LateYield();
     if (this.activeReviewPromise && !dryRun && !(this.activeReviewYields && totalTokens > usableBudget)) {
-      // Never pause an under-budget ordinary turn just to schedule or run a
-      // proactive background Review. Overflow Review or an over-budget turn
-      // that would need rollover still pauses until Review finishes.
-      if ((this.activeReviewMode !== 'background' && this.activeReviewMode !== 'native' && this.activeReviewMode !== 'late') ||
+      // Never pause an under-budget ordinary turn for a native or late
+      // Review. An overflow Review or an over-budget turn still pauses until
+      // Review finishes.
+      if ((this.activeReviewMode !== 'native' && this.activeReviewMode !== 'late') ||
           totalTokens > usableBudget) {
         this.coordinator.pauseOrdinaryTurns('Memory Review in progress', null);
         throw new Error('Ordinary turn paused until Memory Review finishes');
@@ -5817,7 +5637,7 @@ export class BundleMemoryStrategy implements ContextStrategy {
       return this.toEntries(activeMessages);
     }
 
-    // 2b. Never trigger another Review or activate rollover after an ambiguous
+    // 2b. Never trigger another Review or move the window after an ambiguous
     //     dispatched OKFy write until operator reconciliation + restart.
     const halted = this.coordinator.getUnreconciledWrite();
     if (halted) {
@@ -5827,83 +5647,37 @@ export class BundleMemoryStrategy implements ContextStrategy {
       if (!dryRun) {
         this.coordinator.pauseOrdinaryTurnsSilently(reason);
       }
-      throw new RolloverBlockedError(
-        reason,
-        'uncertain-effect',
-        null,
-        totalTokens,
-        usableBudget,
-      );
+      throw new Error(`Ordinary turns paused: ${reason}`);
     }
 
-    // 3. Active window exceeds usable budget: attempt a SAFE COHERENT CUT.
-    //    NEVER cut unreviewed material, NEVER cross a tool exchange, NEVER
-    //    treat uncertain effects as reviewed.
-    const cut = findSafeCoherentCut(this.v1Rows(activeMessages), {
-      // Review credit only: a recorded v1 gap is not credit.
-      reviewedThroughSequence: this.state.reviewedThroughSequence,
-      usableBudgetTokens: usableBudget,
-      targetKeepTokens: Math.floor(usableBudget * this.config.rolloverKeepRatio),
-      estimateTokens: (m) => store.estimateTokens(m),
-      uncertainSequences: this.effectiveUncertainSequences(store, activeMessages),
-    });
-
-    if (!cut.ok) {
-      if (!dryRun) {
-        if (this.admissionPressure) {
-          // The authorized recompile grew before it could reach assembled
-          // admission. Keep the existing AF budget-hold path, not policy.
-          // Don't opt unrelated raw compile failures into AF's hold (which
-          // retracts unsent injections as part of parking a refused start).
-          this.beginV1Pressure(totalTokens, usableBudget, this.admissionPressure.limit);
-          throw new OverBudgetError({
-            budget: usableBudget, actual: totalTokens, stage: 'Bundle Memory has no safe coherent cut',
-            diagnostics: { headTokens: 0, middleTokens: totalTokens, tailTokens: 0,
-              middleCountUnit: 'raw-messages', middleChunkCount: activeMessages.length, deepestLevel: 0,
-              deepestLevelKind: 'unplanned' },
-          });
-        }
-        const v1Limit = this.v1Auto ? this.coordinator.getConfiguredContextLimitTokens() : null;
-        if (v1Limit !== null) {
-          // v1AutoStart: the window is over the ordinary room with no safe
-          // reviewed cut before the assembled admission ever ran (one large
-          // input, say). It takes the same supported hold and bounded
-          // recovery as an admission refusal, never the legacy rollover
-          // block and its inference failure: the turn waits, its input and
-          // the history are kept as stored, and recovery reviews through B.
-          this.beginV1Pressure(totalTokens, usableBudget, v1Limit, 'ordinary-room');
-          throw new OverBudgetError({
-            budget: usableBudget, actual: totalTokens, stage: 'Bundle Memory has no safe coherent cut',
-            diagnostics: { headTokens: 0, middleTokens: totalTokens, tailTokens: 0,
-              middleCountUnit: 'raw-messages', middleChunkCount: activeMessages.length, deepestLevel: 0,
-              deepestLevelKind: 'unplanned' },
-          });
-        }
-        this.coordinator.pauseOrdinaryTurns(cut.reason, cut.requiredReviewUpToSequence);
-        if (this.config.autoReviewOnBlockedRollover && this.lastStrategyCtx?.membrane && !this.activeReviewPromise) {
-          void this.triggerMemoryReview('context-full');
-        }
-      }
-      throw new RolloverBlockedError(
-        cut.reason,
-        cut.blocker,
-        cut.requiredReviewUpToSequence,
-        totalTokens,
-        usableBudget,
-      );
-    }
-
-    // 4. Safe coherent cut fits! At a real rollover (!dryRun), advance anchor
-    //    and activate gen.N from the updated core.
-    const keptMessages = activeMessages.filter((m) => m.sequence >= cut.nextAnchorSequence);
-
+    // 3. The active window exceeds the usable budget and the next v1 window
+    //    cannot start (above). Nothing is cut here: the window moves only at
+    //    a boundary a Review credited or a pressure episode settled.
     if (!dryRun) {
-      this.activateRollover(cut.nextAnchorSequence);
-      this.lastSelectionCause = 'rollover';
-      this.v1NoteReadingBase(keptMessages);
+      const limit = this.admissionPressure?.limit ?? (this.v1Auto ? this.coordinator.getConfiguredContextLimitTokens() : null);
+      if (limit !== null && limit !== undefined) {
+        // v1AutoStart: the authorized recompile of a held turn grew before it
+        // could reach assembled admission, or the window is over the ordinary
+        // room before the admission ever ran (one large input, say). Either
+        // way the turn takes the supported hold and bounded recovery (AF's
+        // budget hold; don't opt unrelated raw compile failures into it): it
+        // waits, its input and the history are kept as stored, and recovery
+        // reviews through B.
+        this.beginV1Pressure(totalTokens, usableBudget, limit, this.admissionPressure ? undefined : 'ordinary-room');
+        throw new OverBudgetError({
+          budget: usableBudget, actual: totalTokens, stage: 'Bundle Memory window over budget',
+          diagnostics: { headTokens: 0, middleTokens: totalTokens, tailTokens: 0,
+            middleCountUnit: 'raw-messages', middleChunkCount: activeMessages.length, deepestLevel: 0,
+            deepestLevelKind: 'unplanned' },
+        });
+      }
     }
-
-    return this.toEntries(keptMessages);
+    // Without the v1 automatic start (the Pilot itinerary, or no configured
+    // context limit) nothing can move an over-budget window: ordinary turns
+    // stay paused (fail closed).
+    const reason = `window of ${totalTokens} tokens is over the usable budget of ${usableBudget} and no v1 window move is available`;
+    if (!dryRun) this.coordinator.pauseOrdinaryTurns(reason, null);
+    throw new Error(`Ordinary turns paused: ${reason}`);
   }
 
   /** v1AutoStart: a committing select's rows are what the next ordinary call's request carries at least. */

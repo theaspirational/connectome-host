@@ -16,8 +16,6 @@
     "test/bundle-memory-owner-adoption.test.ts",
     "test/bundle-memory-codex-review.test.ts",
     "test/bundle-memory-quickstart.test.ts",
-    "test/bundle-memory-rollover-recall.test.ts",
-    "test/bundle-memory-proactive-review.test.ts",
     "test/bundle-memory-read-before-write.test.ts",
     "test/bundle-memory-ordinary-connectors.test.ts",
     "test/bundle-memory-preflight-admission.test.ts",

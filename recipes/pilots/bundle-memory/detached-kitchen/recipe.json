@@ -23,7 +23,6 @@
       "kind": "strategy",
       "path": "index.ts",
       "config": {
-        "autoReviewOnBlockedRollover": false,
         "readBeforeWrite": {
           "enabled": true
         },

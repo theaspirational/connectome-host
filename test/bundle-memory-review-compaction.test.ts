@@ -68,7 +68,6 @@ function setup(readBeforeWrite: Record<string, unknown> = {}) {
   const config = resolveBundleMemoryConfig({
     bundlePath,
     dnaSha256: readDnaManifest(bundlePath).sha256,
-    autoReviewOnBlockedRollover: false,
     readBeforeWrite: { enabled: true, maxRounds: 12, maxReadCalls: 3, ...readBeforeWrite },
     nativeReview: { enabled: true },
   });

@@ -151,7 +151,9 @@ describe('bundle-memory preflight --admission-only: the Host admission on the Co
           kind: 'strategy',
           path: EXTENSION_PATH,
           config: {
-            bundlePath: bundleDir, dnaPath: 'dna', coreDir: 'core', notesDir: 'notes', dnaSha256: PIN,
+            bundlePath: bundleDir, dnaSha256: PIN,
+            readBeforeWrite: { enabled: true },
+            nativeReview: { enabled: true, v1Window: true, v1AutoStart: true },
             ordinaryConnectors: {
               example_zulip: { kind: 'open' }, heartbeat: { kind: 'open' }, workroom: { kind: 'open' },
               telegram: { kind: 'open' }, shell: { kind: 'shell' },

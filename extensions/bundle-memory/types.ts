@@ -9,29 +9,6 @@ import {
 import type { Sequence } from '@animalabs/context-manager';
 import { resolveOrdinaryConnectors, type ResolvedOrdinaryConnectors } from './ordinary-connectors.js';
 
-export interface ProactiveReviewConfig {
-  /** Explicitly opt into under-budget proactive background Review (default: false). */
-  enabled?: boolean;
-  /**
-   * Under-budget token-pressure ratio in (0, 1). Triggers background Review via
-   * native maintenance when active window tokens >= Math.floor(usableBudget * pressureRatio)
-   * while still within usable budget and eligible unreviewed complete units exist.
-   */
-  pressureRatio?: number;
-  /**
-   * Explicit idle delay in milliseconds since last activity before triggering
-   * background Review. Omit, false, or 0 to disable idle triggering. Never
-   * inferred from cache TTL.
-   */
-  idleDelayMs?: number | false;
-}
-
-export interface ResolvedProactiveReviewConfig {
-  enabled: boolean;
-  pressureRatio?: number;
-  idleDelayMs?: number;
-}
-
 export interface ReadBeforeWriteConfig {
   /** Explicitly opt into mandatory Read-Before-Write Memory Review (default: false). */
   enabled?: boolean;
@@ -153,12 +130,14 @@ export interface NativeReviewConfig {
   cacheTtlMarginMs?: number;
   /**
    * v1AutoStart with `cacheTtlMs` only: the early start. Both figures are
-   * required together: a fraction of the configured ordinary context limit
-   * (above 0, below the 70% context start) and an idle time (positive
-   * integer milliseconds, below `cacheTtlMs`).
+   * required together: a whole percent of the configured ordinary context
+   * limit (`v1EarlyStartPercent`, an integer from 1 to 69: below the 70%
+   * context start; 50 is half the limit) and an idle time (`v1EarlyIdleMs`,
+   * positive integer milliseconds, below `cacheTtlMs`). The resolved config
+   * carries the percent as the fraction `v1EarlyStartFraction` (percent / 100).
    *
    * Below the 70% context start, one whole-window pass begins once the
-   * measured ordinary request has reached the fraction, the last confirmed
+   * measured ordinary request has reached the percent, the last confirmed
    * ordinary turn's answer ended at least the idle time ago, and that
    * turn's last request began less than `cacheTtlMs` ago (the cache TTL
    * counts from the request's start, the idle time from the answer's end:
@@ -182,16 +161,8 @@ export interface NativeReviewConfig {
    * episode, whose pass keeps the hold (a turn already waits for it); a
    * manual pass; what a credited pass covers and how the window moves.
    */
-  v1EarlyStartFraction?: number;
-  v1EarlyIdleMs?: number;
-  /**
-   * `v1EarlyStartFraction` written as a whole percent of the configured
-   * ordinary context limit: an integer from 1 to 69 (50 is the fraction
-   * 0.5). For recipe tools that take only integers. It is resolved to
-   * `v1EarlyStartFraction` (percent / 100) and follows every rule of it.
-   * Setting both forms is refused.
-   */
   v1EarlyStartPercent?: number;
+  v1EarlyIdleMs?: number;
   /**
    * v1AutoStart only. `true`: Review is asked to return, with its final
    * decision (`no_change` or `plan`), an optional short `handoff`: what was
@@ -220,7 +191,7 @@ export interface NativeReviewConfig {
    */
   v1HandoffWake?: 'always' | 'hint';
   /**
-   * v1EarlyStartFraction only. The early pass, which takes no hold, is no longer
+   * v1EarlyStartPercent only. The early pass, which takes no hold, is no longer
    * ended by an ordinary turn that runs beside it. It reviews the window as it was when the pass opened:
    * every round is that same request plus the pass's own private tail, and its credit goes through the
    * last row of that request and no further. Rows stored later are not sent, not reviewed and not
@@ -258,8 +229,9 @@ export interface NativeReviewConfig {
    */
   v1SnapshotBeside?: boolean;
   /**
-   * v1AutoStart only. A fraction of the configured context limit, above 0
-   * and at most 0.25: the soft target for whole turns kept when a pressure
+   * v1AutoStart only. A whole percent of the configured context limit, an
+   * integer from 1 to 25 (10 is a tenth of the limit; the resolved config
+   * carries it as the fraction `v1CarryTurnsFraction`): the soft target for whole turns kept when a pressure
    * episode's Review failed and the stretch through B is moved past as a
    * gap. The next window then starts at the oldest of the last 1-5 whole
    * turns before the held input instead of right after B, and the gap ends
@@ -272,13 +244,6 @@ export interface NativeReviewConfig {
    * within the target. Nothing is kept when the turn before the held input
    * has no final reply, or holds an incomplete or uncertain unit. Such a
    * window opens with the note that earlier messages were left out.
-   */
-  v1CarryTurnsFraction?: number;
-  /**
-   * `v1CarryTurnsFraction` written as a whole percent of the configured
-   * context limit: an integer from 1 to 25 (10 is the fraction 0.1). It is
-   * resolved to `v1CarryTurnsFraction` (percent / 100) and follows every
-   * rule of it. Setting both forms is refused.
    */
   v1CarryTurnsPercent?: number;
   /**
@@ -336,13 +301,11 @@ export interface NativeReviewConfig {
    * With v1Timeline: a late Review of the timeline's gaps, one at a time, oldest first, while the resident
    * is idle. It reads the stretch's stored rows as a source the Host builds and shortens for that one
    * request (late-transcript.ts): no resident request, no tool definitions, no shared prefix. It writes
-   * notes/ only unless v1GapCoreReview is enabled, moves no frontier, window or handoff, and after a confirmed outcome adds one timeline
+   * notes/ only, moves no frontier, window or handoff, and after a confirmed outcome adds one timeline
    * entry that names the gap's entry. It yields to the resident: an ordinary turn ends it before its
    * first write. It changes nothing in an ordinary request.
    */
   v1GapReview?: boolean;
-  /** Verify late core changes against the original gap and subsequent history before writing. */
-  v1GapCoreReview?: boolean;
   /**
    * With v1GapReview: the model of the late Review, and with v1GapReviewProvider another provider than the
    * agent's (one of the Host's provider names). Neither set: the agent's own provider and model. The Host
@@ -377,7 +340,7 @@ export interface NativeReviewConfig {
    */
   v1TimelineHandoffInstructions?: string;
   /**
-   * v1AutoStart: the Review that starts while the conversation is idle (the early start, v1EarlyStartFraction,
+   * v1AutoStart: the Review that starts while the conversation is idle (the early start, v1EarlyStartPercent,
    * and the start before the prompt cache expires, cacheTtlMs) gets guidance and limits of its own.
    * Nobody waits for such a pass, so it may read and change more than the one that
    * starts at the full context. `instructions`: recipe guidance for such a pass only, sent after
@@ -434,16 +397,6 @@ export interface NativeReviewConfig {
    * the ordinary turn budget.
    */
   reviewCeilingTokens?: number;
-  /**
-   * Diagnostic/test opt-in (default false): record the default-held
-   * signed-thinking wire witness (native-review.ts signedThinkingWitness).
-   * When off, no private request body is read, parsed or hashed for it and
-   * no carrier evidence is kept. When on, inspection is bounded
-   * (DEFAULT_SIGNED_THINKING_WITNESS_LIMITS); an absent or over-limit body
-   * just witnesses nothing. It never blocks a call, changes an answer or
-   * credits anything.
-   */
-  signedThinkingWitness?: boolean;
   /**
    * Opt-in v1 same-context Review window (default false). Only a pass over
    * the whole ordinary request is a v1 window pass; a reduced leading-unit
@@ -694,7 +647,7 @@ export interface ResolvedNativeReviewConfig {
   /** v1AutoStart: the estimated cache TTL and the margin before it (NativeReviewConfig.cacheTtlMs); set together. */
   cacheTtlMs?: number;
   cacheTtlMarginMs?: number;
-  /** v1AutoStart + cacheTtlMs: the early, unheld start (NativeReviewConfig.v1EarlyStartFraction); set together. */
+  /** v1AutoStart + cacheTtlMs: the early, unheld start (NativeReviewConfig.v1EarlyStartPercent / 100); set together. */
   v1EarlyStartFraction?: number;
   v1EarlyIdleMs?: number;
   /** v1AutoStart: Review's handoff opens the next window (NativeReviewConfig.v1Handoff). */
@@ -705,7 +658,7 @@ export interface ResolvedNativeReviewConfig {
   v1Snapshot?: true;
   /** v1Snapshot: a round of the pass is sent beside an ordinary turn alive (NativeReviewConfig.v1SnapshotBeside). */
   v1SnapshotBeside?: true;
-  /** v1AutoStart: whole turns kept after a failed pressure Review (NativeReviewConfig.v1CarryTurnsFraction). */
+  /** v1AutoStart: whole turns kept after a failed pressure Review (NativeReviewConfig.v1CarryTurnsPercent / 100). */
   v1CarryTurnsFraction?: number;
   /** v1AutoStart: credited stretches and gaps are recorded in the timeline (NativeReviewConfig.v1Timeline). */
   v1Timeline?: true;
@@ -717,7 +670,6 @@ export interface ResolvedNativeReviewConfig {
   v1LatestTimelineEntry?: true;
   /** v1Timeline: gaps of the timeline get a late Review while the resident is idle (NativeReviewConfig.v1GapReview). */
   v1GapReview?: true;
-  v1GapCoreReview?: true;
   /** v1GapReview: the late Review's own model and provider (NativeReviewConfig.v1GapReviewModel). */
   v1GapReviewModel?: string;
   v1GapReviewProvider?: string;
@@ -730,8 +682,6 @@ export interface ResolvedNativeReviewConfig {
   /** NativeReviewConfig.compaction, when enabled. */
   compaction?: ResolvedNativeReviewCompactionConfig;
   reviewCeilingTokens?: number;
-  /** Diagnostic opt-in; absent or false: no witness work at all. */
-  signedThinkingWitness?: boolean;
   /** v1 same-context Review window (NativeReviewConfig.v1Window); absent: the prototype semantics. */
   v1Window?: boolean;
   /** With v1Window: the ordinary-start hold's bound (default DEFAULT_V1_HOLD_TIMEOUT_MS). */
@@ -742,7 +692,7 @@ export interface ResolvedNativeReviewConfig {
   v1PressureMaxAttempts?: number;
 }
 
-/** The largest soft target for turns kept after a failed pressure Review (nativeReview.v1CarryTurnsFraction). */
+/** The largest soft target for turns kept after a failed pressure Review (nativeReview.v1CarryTurnsPercent / 100). */
 export const V1_CARRY_TURNS_MAX_FRACTION = 0.25;
 
 /** Default bound on a v1 pass's ordinary-start hold (nativeReview.v1HoldTimeoutMs). */
@@ -777,26 +727,12 @@ const MAX_V1_HOLD_TIMEOUT_MS = 2_147_483_647;
 export interface BundleMemoryConfig {
   /** Absolute or recipe-resolved path to the agent's bundle root directory. */
   bundlePath: string;
-  /** Protected DNA directory (only 'dna'). */
-  dnaPath?: string;
-  /** Relative path to writable core directory (default: 'core'). */
-  coreDir?: string;
-  /** Relative path to writable notes directory (default: 'notes'). */
-  notesDir?: string;
   /** Required SHA-256 hex digest of the versioned dna/ manifest. */
   dnaSha256: string;
-  /** Target fraction of usable budget to keep after a safe rollover cut (default: 0.5). */
-  rolloverKeepRatio?: number;
   /** Optional maxMessageTokens forwarded to ContextStrategy.maxMessageTokens. */
   maxMessageTokens?: number;
   /** Ops alert kind emitted when verified DNA cannot be loaded/injected. */
   dnaAlertKind?: string;
-  /** Ops alert kind emitted when rollover cannot find a safe coherent cut. */
-  rolloverAlertKind?: string;
-  /** Whether to trigger Memory Review automatically when rollover is blocked (default: true). */
-  autoReviewOnBlockedRollover?: boolean;
-  /** Opt-in under-budget proactive background Review (default: disabled / overflow-only). */
-  proactiveReview?: ProactiveReviewConfig | false;
   /** Opt-in mandatory Read-Before-Write Memory Review loop (default: disabled). */
   readBeforeWrite?: ReadBeforeWriteConfig | false;
   /**
@@ -863,16 +799,9 @@ export interface OwnerAdoptionConfig {
 
 export interface ResolvedBundleMemoryConfig {
   bundlePath: string;
-  dnaPath: string;
-  coreDir: string;
-  notesDir: string;
   dnaSha256: string;
-  rolloverKeepRatio: number;
   maxMessageTokens?: number;
   dnaAlertKind: string;
-  rolloverAlertKind: string;
-  autoReviewOnBlockedRollover: boolean;
-  proactiveReview: ResolvedProactiveReviewConfig;
   readBeforeWrite: ResolvedReadBeforeWriteConfig;
   /** Present only when the recipe supplied it (and Read-Before-Write is enabled). */
   reviewInstructions?: string;
@@ -885,9 +814,9 @@ export interface ResolvedBundleMemoryConfig {
 }
 
 export const DEFAULT_DNA_ALERT_KIND = 'bundle-dna-unavailable';
+/** Ops alert kind emitted while ordinary turns are paused (and its `-clear` when they resume). */
 export const DEFAULT_ROLLOVER_ALERT_KIND = 'bundle-rollover-blocked';
 
-const PROACTIVE_REVIEW_KEYS = new Set(['enabled', 'pressureRatio', 'idleDelayMs']);
 const READ_BEFORE_WRITE_KEYS = new Set([
   'enabled',
   'maxReadCalls',
@@ -902,9 +831,7 @@ export const MAX_REVIEW_INSTRUCTIONS_CHARS = 2000;
 
 /**
  * Validates optional recipe Review guidance. Errors never echo the supplied
- * text. Guidance is accepted only with Read-Before-Write enabled: the legacy
- * one-shot Review keeps its exact prompt and has no read step for guidance
- * about update versus no change to act on.
+ * text. Guidance is accepted only with Read-Before-Write enabled.
  */
 function resolveReviewInstructions(raw: unknown, readBeforeWrite: ResolvedReadBeforeWriteConfig): string | undefined {
   if (raw === undefined) return undefined;
@@ -925,7 +852,7 @@ function resolveReviewInstructions(raw: unknown, readBeforeWrite: ResolvedReadBe
   }
   if (!readBeforeWrite.enabled) {
     throw new Error(
-      'bundle-memory reviewInstructions requires readBeforeWrite.enabled: true (the legacy one-shot Review does not accept recipe guidance)',
+      'bundle-memory reviewInstructions requires readBeforeWrite.enabled: true',
     );
   }
   return text;
@@ -1027,14 +954,12 @@ const NATIVE_REVIEW_KEYS = new Set([
   'idleDelayMs',
   'cacheTtlMs',
   'cacheTtlMarginMs',
-  'v1EarlyStartFraction',
   'v1EarlyStartPercent',
   'v1EarlyIdleMs',
   'v1Handoff',
   'v1HandoffWake',
   'v1Snapshot',
   'v1SnapshotBeside',
-  'v1CarryTurnsFraction',
   'v1CarryTurnsPercent',
   'v1Timeline',
   'v1TimelineTool',
@@ -1044,12 +969,10 @@ const NATIVE_REVIEW_KEYS = new Set([
   'v1IdleReview',
   'compaction',
   'v1GapReview',
-  'v1GapCoreReview',
   'v1GapReviewModel',
   'maxNoteBytes',
   'v1GapReviewProvider',
   'reviewCeilingTokens',
-  'signedThinkingWitness',
   'v1Window',
   'v1HoldTimeoutMs',
   'v1AutoStart',
@@ -1057,6 +980,30 @@ const NATIVE_REVIEW_KEYS = new Set([
   'pilotItinerary',
   'pilotZulip',
 ]);
+
+/**
+ * nativeReview options the Host no longer has. A recipe may still carry one with the value that meant "off"
+ * (listed here): it is accepted and ignored, so an older recipe keeps loading. Any other value asked for the
+ * removed behaviour and is refused with the reason.
+ */
+const RETIRED_NATIVE_REVIEW_KEYS: Readonly<Record<string, { off: readonly unknown[]; refusal: (value: unknown) => string }>> = {
+  signedThinkingWitness: {
+    off: [false],
+    refusal: () => 'was removed with the signed-thinking wire witness diagnostic; remove it from the recipe',
+  },
+  v1GapCoreReview: {
+    off: [false, null],
+    refusal: () => 'was removed with the Gap Review of core (a Gap Review writes notes/ only); remove it from the recipe',
+  },
+  v1EarlyStartFraction: { off: [null], refusal: (value) => percentFormRefusal('v1EarlyStartPercent', value) },
+  v1CarryTurnsFraction: { off: [null], refusal: (value) => percentFormRefusal('v1CarryTurnsPercent', value) },
+};
+
+/** The fraction forms of the two percent options are gone: say which integer to write instead. */
+function percentFormRefusal(percentKey: string, value: unknown): string {
+  const percent = typeof value === 'number' && Number.isFinite(value) ? Math.round(value * 100) : undefined;
+  return `was removed: write ${percentKey}${percent !== undefined ? `: ${percent}` : ''} (a whole percent of the context limit) instead`;
+}
 
 const IDLE_REVIEW_KEYS = new Set(['instructions', 'maxRounds', 'maxReadCalls', 'maxPlanUpdates', 'maxShowChars', 'quietAfterMs', 'quietMinIntervalMs', 'quietHours', 'fold']);
 const COMPACTION_KEYS = new Set(['enabled', 'triggerFraction', 'keepRecentRounds', 'maxCompactions', 'summaryMaxTokens', 'mode']);
@@ -1199,8 +1146,14 @@ function resolveNativeReviewConfig(
   if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) {
     throw new Error('bundle-memory nativeReview must be false or a configuration object');
   }
-  const obj = raw as Record<string, unknown>;
+  const obj = { ...(raw as Record<string, unknown>) };
   for (const key of Object.keys(obj)) {
+    const retired = RETIRED_NATIVE_REVIEW_KEYS[key];
+    if (retired) {
+      if (obj[key] !== undefined && !retired.off.includes(obj[key])) throw new Error(`bundle-memory nativeReview.${key} ${retired.refusal(obj[key])}`);
+      delete obj[key];
+      continue;
+    }
     if (!NATIVE_REVIEW_KEYS.has(key)) {
       throw new Error(`bundle-memory nativeReview does not accept unknown option "${key}"`);
     }
@@ -1222,9 +1175,6 @@ function resolveNativeReviewConfig(
       throw new Error('bundle-memory nativeReview.idleDelayMs is not available with pilotItinerary');
     }
     idleDelayMs = obj.idleDelayMs;
-  }
-  if (obj.signedThinkingWitness !== undefined && typeof obj.signedThinkingWitness !== 'boolean') {
-    throw new Error('bundle-memory nativeReview.signedThinkingWitness must be a boolean');
   }
   if (obj.v1Window !== undefined && typeof obj.v1Window !== 'boolean') {
     throw new Error('bundle-memory nativeReview.v1Window must be a boolean');
@@ -1252,22 +1202,19 @@ function resolveNativeReviewConfig(
     if (!v1AutoStart) throw new Error('bundle-memory nativeReview.cacheTtlMs requires v1AutoStart: true');
     cacheTtl = { cacheTtlMs: ttl, cacheTtlMarginMs: margin };
   }
-  const earlyFromPercent = v1FractionFromPercent(obj, 'v1EarlyStartPercent', 'v1EarlyStartFraction', V1_EARLY_START_MAX_PERCENT);
-  const earlyName = earlyFromPercent !== undefined ? 'v1EarlyStartPercent' : 'v1EarlyStartFraction';
+  const earlyFraction = v1FractionFromPercent(obj, 'v1EarlyStartPercent', V1_EARLY_START_MAX_PERCENT);
   let early: { v1EarlyStartFraction: number; v1EarlyIdleMs: number } | undefined;
-  if (obj.v1EarlyStartFraction !== undefined || earlyFromPercent !== undefined || obj.v1EarlyIdleMs !== undefined) {
-    const fraction = earlyFromPercent ?? obj.v1EarlyStartFraction;
+  if (earlyFraction !== undefined || obj.v1EarlyIdleMs !== undefined) {
     const idle = obj.v1EarlyIdleMs;
-    if (typeof fraction !== 'number' || !Number.isFinite(fraction) || fraction <= 0 || fraction >= V1_CONTEXT_START_FRACTION) {
-      throw new Error('bundle-memory nativeReview.v1EarlyStartFraction must be a number above 0 and below ' +
-        `${V1_CONTEXT_START_FRACTION} (the context start), set together with v1EarlyIdleMs`);
+    if (earlyFraction === undefined) {
+      throw new Error('bundle-memory nativeReview.v1EarlyIdleMs must be set together with v1EarlyStartPercent');
     }
     if (typeof idle !== 'number' || !Number.isSafeInteger(idle) || idle <= 0) {
-      throw new Error(`bundle-memory nativeReview.v1EarlyIdleMs must be a positive safe integer, set together with ${earlyName}`);
+      throw new Error('bundle-memory nativeReview.v1EarlyIdleMs must be a positive safe integer, set together with v1EarlyStartPercent');
     }
-    if (!cacheTtl) throw new Error(`bundle-memory nativeReview.${earlyName} requires cacheTtlMs and cacheTtlMarginMs`);
+    if (!cacheTtl) throw new Error('bundle-memory nativeReview.v1EarlyStartPercent requires cacheTtlMs and cacheTtlMarginMs');
     if (idle >= cacheTtl.cacheTtlMs) throw new Error('bundle-memory nativeReview.v1EarlyIdleMs must be below cacheTtlMs');
-    early = { v1EarlyStartFraction: fraction, v1EarlyIdleMs: idle };
+    early = { v1EarlyStartFraction: earlyFraction, v1EarlyIdleMs: idle };
   }
   if (obj.v1Handoff !== undefined && typeof obj.v1Handoff !== 'boolean') {
     throw new Error('bundle-memory nativeReview.v1Handoff must be a boolean');
@@ -1281,7 +1228,7 @@ function resolveNativeReviewConfig(
     throw new Error('bundle-memory nativeReview.v1Snapshot must be a boolean');
   }
   if (obj.v1Snapshot === true && !early) {
-    throw new Error('bundle-memory nativeReview.v1Snapshot requires the early start (v1EarlyStartPercent or v1EarlyStartFraction, with v1EarlyIdleMs)');
+    throw new Error('bundle-memory nativeReview.v1Snapshot requires the early start (v1EarlyStartPercent with v1EarlyIdleMs)');
   }
   if (obj.v1SnapshotBeside !== undefined && typeof obj.v1SnapshotBeside !== 'boolean') {
     throw new Error('bundle-memory nativeReview.v1SnapshotBeside must be a boolean');
@@ -1289,16 +1236,8 @@ function resolveNativeReviewConfig(
   if (obj.v1SnapshotBeside === true && obj.v1Snapshot !== true) {
     throw new Error('bundle-memory nativeReview.v1SnapshotBeside requires v1Snapshot: true');
   }
-  const carryFromPercent = v1FractionFromPercent(obj, 'v1CarryTurnsPercent', 'v1CarryTurnsFraction', V1_CARRY_TURNS_MAX_PERCENT);
-  const carryName = carryFromPercent !== undefined ? 'v1CarryTurnsPercent' : 'v1CarryTurnsFraction';
-  const carry = carryFromPercent ?? obj.v1CarryTurnsFraction;
-  if (carry !== undefined) {
-    if (typeof carry !== 'number' || !Number.isFinite(carry) || carry <= 0 || carry > V1_CARRY_TURNS_MAX_FRACTION) {
-      throw new Error('bundle-memory nativeReview.v1CarryTurnsFraction must be a number above 0 and at most ' +
-        `${V1_CARRY_TURNS_MAX_FRACTION}`);
-    }
-    if (!v1AutoStart) throw new Error(`bundle-memory nativeReview.${carryName} requires v1AutoStart: true`);
-  }
+  const carry = v1FractionFromPercent(obj, 'v1CarryTurnsPercent', V1_CARRY_TURNS_MAX_PERCENT);
+  if (carry !== undefined && !v1AutoStart) throw new Error('bundle-memory nativeReview.v1CarryTurnsPercent requires v1AutoStart: true');
   if (obj.v1Timeline !== undefined && typeof obj.v1Timeline !== 'boolean') {
     throw new Error('bundle-memory nativeReview.v1Timeline must be a boolean');
   }
@@ -1323,12 +1262,6 @@ function resolveNativeReviewConfig(
   }
   if (obj.v1GapReview !== undefined && typeof obj.v1GapReview !== 'boolean') {
     throw new Error('bundle-memory nativeReview.v1GapReview must be a boolean');
-  }
-  if (obj.v1GapCoreReview !== undefined && typeof obj.v1GapCoreReview !== 'boolean') {
-    throw new Error('bundle-memory nativeReview.v1GapCoreReview must be a boolean');
-  }
-  if (obj.v1GapCoreReview === true && obj.v1GapReview !== true) {
-    throw new Error('bundle-memory nativeReview.v1GapCoreReview requires v1GapReview: true');
   }
   if (obj.v1GapReview === true && obj.v1Timeline !== true) {
     throw new Error('bundle-memory nativeReview.v1GapReview requires v1Timeline: true');
@@ -1411,7 +1344,6 @@ function resolveNativeReviewConfig(
     ...(obj.v1TimelineFiles === true ? { v1TimelineFiles: true as const } : {}),
     ...(obj.v1LatestTimelineEntry === true ? { v1LatestTimelineEntry: true as const } : {}),
     ...(obj.v1GapReview === true ? { v1GapReview: true as const } : {}),
-    ...(obj.v1GapCoreReview === true ? { v1GapCoreReview: true as const } : {}),
     ...(maxNoteBytes !== undefined ? { maxNoteBytes } : {}),
     ...(typeof obj.v1GapReviewModel === 'string' ? { v1GapReviewModel: obj.v1GapReviewModel } : {}),
     ...(typeof obj.v1GapReviewProvider === 'string' ? { v1GapReviewProvider: obj.v1GapReviewProvider } : {}),
@@ -1419,7 +1351,6 @@ function resolveNativeReviewConfig(
     ...(v1IdleReview !== undefined ? { v1IdleReview } : {}),
     ...(compaction !== undefined && obj.pilotItinerary !== true ? { compaction } : {}),
     ...(reviewCeilingTokens !== undefined ? { reviewCeilingTokens } : {}),
-    ...(obj.signedThinkingWitness === true ? { signedThinkingWitness: true } : {}),
     ...(obj.v1Window === true
       ? { v1Window: true, v1HoldTimeoutMs: (obj.v1HoldTimeoutMs as number | undefined) ?? DEFAULT_V1_HOLD_TIMEOUT_MS }
       : {}),
@@ -1428,21 +1359,16 @@ function resolveNativeReviewConfig(
 }
 
 /**
- * The integer form of a fraction option, for recipe tools whose parser takes only integers: a safe integer
- * from 1 to `max`, returned as percent / 100, which is the same number the decimal fraction is read as. It
- * is never set beside the fraction form. Undefined when the percent form is not set.
+ * A percent option (an integer from 1 to `max` of the configured context limit) as the fraction the Host
+ * works with: percent / 100. Undefined when the option is not set.
  */
 function v1FractionFromPercent(
   obj: Record<string, unknown>,
   percentKey: string,
-  fractionKey: string,
   max: number,
 ): number | undefined {
   const percent = obj[percentKey];
   if (percent === undefined) return undefined;
-  if (obj[fractionKey] !== undefined) {
-    throw new Error(`bundle-memory nativeReview.${percentKey} and ${fractionKey} are two forms of one option: set only one`);
-  }
   if (typeof percent !== 'number' || !Number.isSafeInteger(percent) || percent < 1 || percent > max) {
     throw new Error(`bundle-memory nativeReview.${percentKey} must be an integer from 1 to ${max}`);
   }
@@ -1458,60 +1384,57 @@ function resolveV1AutoStart(obj: Record<string, unknown>): ResolvedNativeReviewC
   return true;
 }
 
-function resolveProactiveReviewConfig(raw: unknown): ResolvedProactiveReviewConfig {
-  if (raw === undefined || raw === false) {
-    return { enabled: false };
-  }
-  if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) {
-    throw new Error('bundle-memory proactiveReview must be false or a configuration object');
-  }
-  const obj = raw as Record<string, unknown>;
-  for (const key of Object.keys(obj)) {
-    if (!PROACTIVE_REVIEW_KEYS.has(key)) {
-      throw new Error(`bundle-memory proactiveReview does not accept unknown option "${key}"`);
-    }
-  }
-  if (obj.enabled !== undefined && typeof obj.enabled !== 'boolean') {
-    throw new Error('bundle-memory proactiveReview.enabled must be a boolean');
-  }
-  const enabled = obj.enabled === true;
+/**
+ * Top-level options the Host no longer has. A recipe may still carry one with its old "off" value: it is accepted
+ * and ignored, so an older recipe keeps loading. A value that asks for the removed behaviour is refused.
+ */
+const RETIRED_TOP_LEVEL_OPTIONS: Readonly<Record<string, { off: (value: unknown) => boolean; refusal: string }>> = {
+  proactiveReview: {
+    off: (value) => value === false || value === null ||
+      (typeof value === 'object' && !Array.isArray(value) && (value as Record<string, unknown>).enabled !== true),
+    refusal: 'was removed: the native Review starts by itself (nativeReview.v1AutoStart); remove it from the recipe',
+  },
+  rolloverKeepRatio: {
+    off: (value) => value === 0.5,
+    refusal: 'was removed with the plain rollover cut: a window moves only at the boundary its Review credited (v1Window); remove it from the recipe',
+  },
+  autoReviewOnBlockedRollover: {
+    off: (value) => value === false,
+    refusal: 'was removed with the blocked rollover: an over-budget window takes the v1 pressure hold and its Review (v1AutoStart); remove it from the recipe',
+  },
+  rolloverAlertKind: {
+    off: (value) => value === DEFAULT_ROLLOVER_ALERT_KIND,
+    refusal: `was removed: the paused-turns alert is always "${DEFAULT_ROLLOVER_ALERT_KIND}"; remove it from the recipe`,
+  },
+};
 
-  let pressureRatio: number | undefined;
-  if (obj.pressureRatio !== undefined && obj.pressureRatio !== false) {
-    if (
-      typeof obj.pressureRatio !== 'number' ||
-      !Number.isFinite(obj.pressureRatio) ||
-      obj.pressureRatio <= 0 ||
-      obj.pressureRatio >= 1
-    ) {
-      throw new Error('bundle-memory proactiveReview.pressureRatio must be a finite number strictly between 0 and 1');
-    }
-    pressureRatio = obj.pressureRatio;
+function refuseRetiredTopLevelOptions(raw: Record<string, unknown>): void {
+  for (const [key, retired] of Object.entries(RETIRED_TOP_LEVEL_OPTIONS)) {
+    if (raw[key] !== undefined && !retired.off(raw[key])) throw new Error(`bundle-memory ${key} ${retired.refusal}`);
   }
+}
 
-  let idleDelayMs: number | undefined;
-  if (obj.idleDelayMs !== undefined && obj.idleDelayMs !== false && obj.idleDelayMs !== 0) {
-    if (
-      typeof obj.idleDelayMs !== 'number' ||
-      !Number.isSafeInteger(obj.idleDelayMs) ||
-      obj.idleDelayMs <= 0
-    ) {
-      throw new Error('bundle-memory proactiveReview.idleDelayMs must be a positive safe integer, 0, or false');
-    }
-    idleDelayMs = obj.idleDelayMs;
+/**
+ * The Review modes a recipe may ask for: Read-Before-Write as a native pass in the v1 window with its automatic
+ * start (nativeReview.enabled, v1Window, v1AutoStart), or the headless Pilot's single pass (pilotItinerary). The
+ * one-shot Review, the Review of a blocked rollover outside the native pass and the native pass without the v1
+ * window were removed. Checked where a recipe's config becomes a running extension (register) and by the
+ * preflight, after resolveBundleMemoryConfig, which still resolves the other shapes for tests that build a
+ * strategy directly.
+ */
+export function refuseRemovedReviewModes(config: ResolvedBundleMemoryConfig): void {
+  if (!config.readBeforeWrite.enabled) {
+    throw new Error('bundle-memory requires readBeforeWrite.enabled: true (the one-shot Memory Review was removed)');
   }
-
-  if (!enabled) {
-    return { enabled: false };
+  const native = config.nativeReview;
+  if (!native.enabled) {
+    throw new Error('bundle-memory requires nativeReview.enabled: true with v1Window: true and v1AutoStart: true ' +
+      '(the Review of a blocked rollover outside the native pass was removed)');
   }
-  if (pressureRatio === undefined && idleDelayMs === undefined) {
-    throw new Error('bundle-memory proactiveReview.enabled requires pressureRatio and/or positive idleDelayMs');
+  if (!native.pilotItinerary && (native.v1Window !== true || native.v1AutoStart !== true)) {
+    throw new Error('bundle-memory nativeReview requires v1Window: true and v1AutoStart: true ' +
+      '(the plain rollover cut and the native pass without the v1 window were removed)');
   }
-  return {
-    enabled: true,
-    ...(pressureRatio !== undefined ? { pressureRatio } : {}),
-    ...(idleDelayMs !== undefined ? { idleDelayMs } : {}),
-  };
 }
 
 export function resolveBundleMemoryConfig(raw: Record<string, unknown>): ResolvedBundleMemoryConfig {
@@ -1521,30 +1444,26 @@ export function resolveBundleMemoryConfig(raw: Record<string, unknown>): Resolve
   if (!bundlePath) {
     throw new Error('bundle-memory extension requires a non-empty "bundlePath" string in config');
   }
-  const rolloverKeepRatio = typeof raw.rolloverKeepRatio === 'number'
-    && Number.isFinite(raw.rolloverKeepRatio)
-    && raw.rolloverKeepRatio > 0
-    && raw.rolloverKeepRatio < 1
-    ? raw.rolloverKeepRatio
-    : 0.5;
 
+  // Retired: the bundle's directories are always dna/, core/ and notes/. An older recipe may still name them.
   for (const [key, value] of Object.entries({ dnaPath: 'dna', coreDir: 'core', notesDir: 'notes' })) {
-    if (raw[key] !== undefined && raw[key] !== value) throw new Error(`Expected ${key} = ${value}`);
+    if (raw[key] !== undefined && raw[key] !== value) {
+      throw new Error(`bundle-memory ${key} was removed: the bundle's directory is always "${value}"; remove the option`);
+    }
   }
   if (raw.audiencePolicy !== undefined)
     throw new Error('Remove audiencePolicy: this pilot does not isolate review input by audience');
   if (typeof raw.dnaSha256 !== 'string' || !/^[a-f0-9]{64}$/i.test(raw.dnaSha256))
     throw new Error('bundle-memory requires a 64-hex dnaSha256 manifest pin');
-  const proactiveReview = resolveProactiveReviewConfig(raw.proactiveReview);
+  refuseRetiredTopLevelOptions(raw);
   const readBeforeWrite = resolveReadBeforeWriteConfig(raw.readBeforeWrite);
   const reviewInstructions = resolveReviewInstructions(raw.reviewInstructions, readBeforeWrite);
   const prompts = resolveReviewPrompts(raw.prompts);
   const nativeReview = resolveNativeReviewConfig(raw.nativeReview, readBeforeWrite);
   const ordinaryConnectors = resolveOrdinaryConnectors(raw.ordinaryConnectors);
   const ownerAdoption = resolveOwnerAdoption(raw.ownerAdoption, raw.dnaSha256.toLowerCase());
-  if (nativeReview.pilotItinerary && (raw.autoReviewOnBlockedRollover !== false || proactiveReview.enabled ||
-    reviewInstructions || nativeReview.signedThinkingWitness)) {
-    throw new Error('bundle-memory pilotItinerary requires legacy Review, review guidance and signed witness off');
+  if (nativeReview.pilotItinerary && reviewInstructions) {
+    throw new Error('bundle-memory pilotItinerary requires review guidance off');
   }
   if (nativeReview.pilotItinerary && (nativeReview.pilotZulip
     ? Object.keys(ordinaryConnectors).length !== 1 || ordinaryConnectors.zulip?.kind !== 'zulip'
@@ -1552,20 +1471,14 @@ export function resolveBundleMemoryConfig(raw: Record<string, unknown>): Resolve
     throw new Error('bundle-memory pilotItinerary permits only the zulip ordinary connector with pilotZulip, otherwise none');
   }
   return {
-    bundlePath, dnaPath: 'dna', coreDir: 'core', notesDir: 'notes',
+    bundlePath,
     dnaSha256: raw.dnaSha256.toLowerCase(),
-    rolloverKeepRatio,
     ...(typeof raw.maxMessageTokens === 'number' && Number.isFinite(raw.maxMessageTokens) && raw.maxMessageTokens > 0
       ? { maxMessageTokens: raw.maxMessageTokens }
       : {}),
     dnaAlertKind: typeof raw.dnaAlertKind === 'string' && raw.dnaAlertKind.trim()
       ? raw.dnaAlertKind.trim()
       : DEFAULT_DNA_ALERT_KIND,
-    rolloverAlertKind: typeof raw.rolloverAlertKind === 'string' && raw.rolloverAlertKind.trim()
-      ? raw.rolloverAlertKind.trim()
-      : DEFAULT_ROLLOVER_ALERT_KIND,
-    autoReviewOnBlockedRollover: raw.autoReviewOnBlockedRollover !== false,
-    proactiveReview,
     readBeforeWrite,
     ...(reviewInstructions !== undefined ? { reviewInstructions } : {}),
     ...(prompts !== undefined ? { prompts } : {}),
@@ -2230,31 +2143,3 @@ export interface ReviewWriteHoldView {
   ops: Array<{ conceptId: string; operationId: string; mode: 'create' | 'update' | 'delete' | 'move' | 'fold'; status: ReviewWriteOpStatus }>;
 }
 
-export interface CoreFileUpdate {
-  /** Extensionless concept ID under core/ or notes/. */
-  path: string;
-  /** Full replacement content for the file (or null to delete). */
-  content: string | null;
-}
-
-export interface MemoryReviewProposal {
-  summary: string;
-  updates: CoreFileUpdate[];
-  provenance: ReviewProvenanceEntry[];
-}
-
-export type SafeCutResult =
-  | {
-      ok: true;
-      cutThroughSequence: Sequence;
-      nextAnchorSequence: Sequence;
-      droppedCount: number;
-      keptCount: number;
-      keptTokens: number;
-    }
-  | {
-      ok: false;
-      blocker: 'unreviewed' | 'tool-exchange' | 'uncertain-effect' | 'single-unit-oversized' | 'no-messages';
-      reason: string;
-      requiredReviewUpToSequence: Sequence | null;
-    };

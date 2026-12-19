@@ -16,6 +16,7 @@ import type {
   ReviewWriteHoldReason,
   ReviewWriterIdentity,
 } from './types.js';
+import { DEFAULT_ROLLOVER_ALERT_KIND } from './types.js';
 import type { NativeLookupLimit, NativeReviewFailureCode } from './review-runner.js';
 import { BundleStore } from './bundle-store.js';
 import {
@@ -715,7 +716,7 @@ export class BundleMemoryCoordinator {
           this.config.dnaAlertKind,
           targetAgent,
           `Ordinary inference blocked: verified DNA could not be loaded (${result.code}: ${result.reason})`,
-          { code: result.code, dnaPath: this.config.dnaPath },
+          { code: result.code, dnaPath: 'dna' },
         );
       }
       return result;
@@ -790,7 +791,7 @@ export class BundleMemoryCoordinator {
       !this.isReviewInFlight() &&
       (this.isOrdinaryTurnsPaused()
         ? (this.pausedPackDecisionFn?.() ?? true)
-        : (this.config.proactiveReview.enabled || this.config.nativeReview.v1Window === true) &&
+        : this.config.nativeReview.v1Window === true &&
           this.willRolloverFn?.() === true)
         ? this.pendingGeneration
         : null;
@@ -1059,7 +1060,7 @@ export class BundleMemoryCoordinator {
     if (!this.rolloverAlertActive || !alreadyPausedSameReason) {
       this.rolloverAlertActive = true;
       this.notify(
-        this.config.rolloverAlertKind,
+        DEFAULT_ROLLOVER_ALERT_KIND,
         this.agentName,
         `Ordinary turns paused pending Memory Review (refusing unsafe unreviewed cut): ${reason}`,
         {
@@ -1081,7 +1082,7 @@ export class BundleMemoryCoordinator {
     if (this.rolloverAlertActive) {
       this.rolloverAlertActive = false;
       this.notify(
-        `${this.config.rolloverAlertKind}-clear`,
+        `${DEFAULT_ROLLOVER_ALERT_KIND}-clear`,
         this.agentName,
         detail ?? `Safe rollover completed on ${this.activeGeneration.tag}; ordinary turns resumed`,
         { activeGeneration: this.activeGeneration.tag },

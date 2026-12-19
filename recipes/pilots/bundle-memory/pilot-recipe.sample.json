@@ -21,13 +21,16 @@
       "path": "../../../extensions/bundle-memory/index.ts",
       "config": {
         "bundlePath": "${MEMORY_BUNDLE_PATH}",
-        "dnaPath": "dna",
-        "coreDir": "core",
-        "notesDir": "notes",
-        "rolloverKeepRatio": 0.5,
         "dnaAlertKind": "bundle-dna-unavailable",
-        "rolloverAlertKind": "bundle-rollover-blocked",
-        "dnaSha256": "83831b3ac50bec4e383a4615b8dbbdbb9b2a19bc4bda559b3840d6101a02df90"
+        "dnaSha256": "83831b3ac50bec4e383a4615b8dbbdbb9b2a19bc4bda559b3840d6101a02df90",
+        "readBeforeWrite": {
+          "enabled": true
+        },
+        "nativeReview": {
+          "enabled": true,
+          "v1Window": true,
+          "v1AutoStart": true
+        }
       }
     }
   },

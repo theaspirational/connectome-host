@@ -68,6 +68,8 @@ export async function openHost(m: HostModules, o: OpenOptions) {
   const config = resolveBundleMemoryConfig({
     bundlePath: o.bundleDir,
     dnaSha256: o.dnaSha256 ?? m.dna.readDnaManifest(o.bundleDir).sha256,
+    // Removed from the Host, which accepts and ignores it as false; a previous release's Host
+    // (generate.ts --host) still needs it off.
     autoReviewOnBlockedRollover: false,
     readBeforeWrite: { enabled: true },
     nativeReview: { ...NATIVE_V1 },

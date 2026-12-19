@@ -81,12 +81,7 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
 import type { PilotFetch } from './pilot-messages-wire.js';
 import { MembraneError } from '@animalabs/membrane';
-import {
-  markPrivateSafe,
-  witnessSerializedMessagesBody,
-  type SignedThinkingWireWitness,
-  type SignedThinkingWitnessLimits,
-} from './private-provider-attempt.js';
+import { markPrivateSafe } from './private-provider-attempt.js';
 import {
   BoundedLines,
   privateReadLimits,
@@ -232,20 +227,12 @@ export class PrivateMessagesGate {
   /** Aborts this call's fetch (headers and body) when the deadline passes. */
   private readonly abort = new AbortController();
   private timer: ReturnType<typeof setTimeout> | undefined;
-  /** Diagnostic opt-in: absent, no body is read for the signed-thinking witness. */
-  private readonly witnessLimits: SignedThinkingWitnessLimits | undefined;
-  /** Fetches this call made (counted only under the opt-in). */
-  private wireFetches = 0;
-  /** The first fetch's witness; dropped (undefined) once a second fetch makes it ambiguous. */
-  private wireWitness: SignedThinkingWireWitness | undefined;
 
   constructor(
     limits?: Partial<PrivateReadLimits>,
-    witnessLimits?: SignedThinkingWitnessLimits,
     readonly pilotFetch?: (inner: typeof fetch) => PilotFetch,
   ) {
     this.limits = privateReadLimits(limits);
-    this.witnessLimits = witnessLimits;
   }
 
   get unaccountedFieldSite(): UnaccountedFieldSite | undefined {
@@ -261,16 +248,6 @@ export class PrivateMessagesGate {
       rawError: undefined,
       message: `private Messages stream not read whole (${this.violation}); provider text withheld`,
     }));
-  }
-
-  /**
-   * The signed-thinking witness of the serialized body this call handed to
-   * transport, under the diagnostic opt-in, when it made exactly one fetch
-   * and that body was read within the limits; undefined otherwise (not
-   * opted in, a retried, unread or over-limit send witnesses nothing).
-   */
-  signedThinkingWire(): SignedThinkingWireWitness | undefined {
-    return this.wireFetches === 1 ? this.wireWitness : undefined;
   }
 
   /** Membrane's per-request session for this call, with the private client in place of its own. */
@@ -358,15 +335,6 @@ export class PrivateMessagesGate {
     // which aborts the request itself, headers and body alike.
     if (!Number.isFinite(this.deadline)) this.deadline = Date.now() + this.limits.overallMs;
     const requestInit = (init ?? {}) as RequestInit;
-    // Opt-in only: the exact body handed to transport (the SDK's serialized
-    // string), read for the content-free signed-thinking witness; it is sent
-    // unchanged whatever the witness makes of it. A second fetch makes the
-    // witness ambiguous: the first one's evidence is dropped and the retry's
-    // body is not read at all.
-    if (this.witnessLimits) {
-      this.wireFetches++;
-      this.wireWitness = this.wireFetches === 1 ? witnessSerializedMessagesBody(requestInit.body, this.witnessLimits) : undefined;
-    }
     const callerSignal = requestInit.signal ?? undefined;
     const remaining = Math.max(0, this.deadline - Date.now());
     clearTimeout(this.timer);

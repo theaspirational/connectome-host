@@ -67,6 +67,9 @@ if variant.startswith("itinerary-"):
     # come from A/B, independent of pressure.
     native = recipe["extensions"]["bundle-memory"]["config"]["nativeReview"]
     native.update(pilotItinerary=True, startHeadroomTokens=64000)
+    # The Pilot's single pass runs outside the v1 window.
+    native.pop("v1Window", None)
+    native.pop("v1AutoStart", None)
 if variant.startswith("itinerary-startup-zulip"):
     recipe["modules"]["wake"] = True
     native["pilotZulip"] = {"channelId": "zulip:general", "topic": "Pilot offline"}

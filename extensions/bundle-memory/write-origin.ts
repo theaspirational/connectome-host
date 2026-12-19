@@ -20,7 +20,8 @@ export interface ReviewWriteOrigin {
    * early: idle with the window filling (`idle-window-fill`). cache-ttl: idle before the cache TTL ends
    * (`idle-cache-ttl`). quiet: idle after a long quiet (`idle-quiet`, v1IdleReview.quietAfterMs). context-full: the context start, the recovery of a held turn (`context-limit`), or
    * the Review of a rollover that has no safe cut. gap: a late Review of a gap of the timeline. manual: an
-   * explicit request. proactive: the Review outside the native pass, started by its own schedule. unknown:
+   * explicit request. proactive: the Review outside the native pass, started by its own schedule (proactiveReview,
+   * removed; kept so a journal written before can still be read). unknown:
    * none of these could be named.
    */
   trigger: ReviewWriteTrigger;

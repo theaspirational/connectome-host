@@ -130,8 +130,6 @@ interface Options {
   formatter?: 'anthropic-xml';
   /** Observe the private provider error (credential monitor), as src/index.ts wires it. */
   credentials?: boolean;
-  /** Diagnostic opt-in: nativeReview.signedThinkingWitness. */
-  witness?: boolean;
   /** More nativeReview options (e.g. v1Window, v1HoldTimeoutMs). */
   nativeReview?: Record<string, unknown>;
   /** More readBeforeWrite options (e.g. maxRounds). */
@@ -150,9 +148,8 @@ async function harness(opts: Options = {}) {
   const config = resolveBundleMemoryConfig({
     bundlePath,
     dnaSha256: readDnaManifest(bundlePath).sha256,
-    autoReviewOnBlockedRollover: false,
     readBeforeWrite: { enabled: true, ...opts.readBeforeWrite },
-    nativeReview: { enabled: true, startHeadroomTokens: 64_000, ...(opts.witness ? { signedThinkingWitness: true } : {}), ...opts.nativeReview },
+    nativeReview: { enabled: true, startHeadroomTokens: 64_000, ...opts.nativeReview },
   });
   const coordinator = new BundleMemoryCoordinator(config);
   const strategy = new BundleMemoryStrategy(coordinator, model);
@@ -531,8 +528,6 @@ describe.if(HAS_SHARED_ROUND)('native Review on the shared main round (stock Ant
     expect(h.strategy.getReviewedThroughSequence()).toBe(before.sequence);
     expect(nativeNotices(h)).toEqual([]);
     expect(h.log()).not.toContain('synthetic-review-reasoning');
-    // The wire witness is a diagnostic opt-in: by default no witness is made at all.
-    expect(h.strategy.getLastNativeSignedThinkingWitness()).toBeNull();
     const sentBefore = h.captures.length;
     h.replies.push(say('rv3', directNoChange));
     await h.fw.maintenanceTick();
@@ -591,7 +586,6 @@ describe.if(HAS_SHARED_ROUND)('native Review on the shared main round (stock Ant
     expect(h.cm.getAllMessages()).toEqual(rows);
     expect(h.toolCalls).toEqual([]);
     expect(nativeNotices(h)).toEqual([]);
-    expect(h.strategy.getLastNativeSignedThinkingWitness()).toBeNull();
     expect(printed).toBe('');
     expect(h.ledger.length).toBe(ledgerBefore);
     const lines = h.logLines();
@@ -658,7 +652,6 @@ describe.if(HAS_SHARED_ROUND)('native Review on the shared main round (stock Ant
     expect(h.review.calls).toEqual([]);
     expect(h.cm.getAllMessages()).toEqual(rows);
     expect(nativeNotices(h)).toEqual([]);
-    expect(h.strategy.getLastNativeSignedThinkingWitness()).toBeNull();
     expect(h.logLines().at(-1)).toEqual({ type: 'call', kind: 'stream', private: true, timestamp: expect.any(String), durationMs: expect.any(Number) });
     expect(h.log().split('\n').filter((l) => l.includes('"private":true')).join('')).not.toContain(SIG);
 
@@ -668,80 +661,6 @@ describe.if(HAS_SHARED_ROUND)('native Review on the shared main round (stock Ant
     await h.fw.maintenanceTick();
     expect(h.strategy.getReviewedThroughSequence()).toBe(before.sequence);
     expect(h.captures.length).toBe(sentBefore);
-  }, 60_000);
-
-  // Empty-display signed carrier: a synthetic placeholder signature, never decoded.
-  const CARRIER_SIG = 'c3ludGhldGljLWNhcnJpZXItcGxhY2Vob2xkZXI=';
-  async function carrierPass(model: string, review: (h: H) => Reply[]) {
-    const h = await snapshot({ model, witness: true }, messages('r1', [
-      { type: 'thinking', thinking: '', signature: CARRIER_SIG },
-      { type: 'text', text: 'Noted: Thursdays.' },
-    ]));
-    const rows = h.cm.getAllMessages();
-    const own = rows.find((r) => r.participant === AGENT && r.content.some((b) => b.type === 'thinking'))!;
-    expect(own.content.find((b) => b.type === 'thinking')).toMatchObject({ thinking: '', signature: CARRIER_SIG });
-    const before = rows.filter((r) => r.sequence < own.sequence).at(-1)!;
-    h.replies.push(...review(h));
-    // The ordinary rounds' own log rows are ordinary logging, unchanged; only what the pass adds is checked.
-    const ordinaryLog = h.log().length;
-    await h.fw.maintenanceTick();
-    const privateLog = () => h.log().slice(ordinaryLog);
-    return { h, own, before, privateLog };
-  }
-  /** Where the stored carrier sits in the request the fake endpoint just received. */
-  const carrierPath = (h: H) => {
-    const sent = h.captures.at(-1)!.body.messages as Array<{ content: Array<{ type?: string; signature?: string }> | string }>;
-    for (let m = 0; m < sent.length; m++) {
-      const content = sent[m]!.content;
-      if (!Array.isArray(content)) continue;
-      const b = content.findIndex((x) => x.type === 'thinking' && x.signature === CARRIER_SIG);
-      if (b >= 0) return `messages.${m}.content.${b}`;
-    }
-    throw new Error('carrier not on the wire');
-  };
-
-  test('witness (default-held): an exact empty-display signed carrier in every round\'s serialized request is witnessed; the frontier and credit are unchanged; nothing of it is logged', async () => {
-    const { h, own, before, privateLog } = await carrierPass('claude-opus-5-5', () => [say('rv1', lookup), say('rv2', noChange)]);
-    const reviews = h.captures.filter(isReview);
-    expect(reviews).toHaveLength(2);
-    for (const rv of reviews) {
-      // The serialized body handed to transport carried the control and the carrier verbatim.
-      expect((rv.body.thinking as Json).block_binding).toEqual({ prefix_mismatch_behavior: 'drop_block' });
-      expect(rv.bytes).toContain(CARRIER_SIG);
-    }
-    expect(h.strategy.getLastNativeSignedThinkingWitness()).toEqual({ credit: 'held', rounds: 2, occurrences: 1, witnessed: 1 });
-    // Default-held: the span still ends before the carrier's row, as on FIX7.
-    expect(h.strategy.getReviewedThroughSequence()).toBe(before.sequence);
-    expect(before.sequence).toBeLessThan(own.sequence);
-    // Local evidence only: no notice, and neither the log nor the evidence holds the carrier.
-    expect(nativeNotices(h)).toEqual([]);
-    expect(privateLog()).not.toContain(CARRIER_SIG);
-    expect(privateLog().trim().split('\n').map((l) => Object.keys(JSON.parse(l) as Json).sort()))
-      .toEqual([0, 1].map(() => ['durationMs', 'kind', 'private', 'timestamp', 'type']));
-    expect(JSON.stringify(h.strategy.getLastNativeSignedThinkingWitness())).not.toContain(CARRIER_SIG);
-  }, 60_000);
-
-  test('witness held: a model whose request carries no binding control (Mythos family)', async () => {
-    const { h, before } = await carrierPass('claude-mythos-5-1', () => [say('rv1', directNoChange)]);
-    const [rv1] = h.captures.filter(isReview);
-    expect(rv1).toBeDefined();
-    expect((rv1!.body.thinking as Json | undefined)?.block_binding).toBeUndefined();
-    expect(h.strategy.getLastNativeSignedThinkingWitness()).toMatchObject({ credit: 'held', witnessed: 0, firstHeld: { code: 'binding-control-absent' } });
-    expect(h.strategy.getReviewedThroughSequence()).toBe(before.sequence);
-  }, 60_000);
-
-  test('witness held: a round that reported the carrier dropped, though a later round carried it cleanly', async () => {
-    const dropped = (h: H): Reply => () => {
-      const events = messageEvents('rv1', [{ type: 'text', text: lookup }]);
-      (events[0]!.message as Json).input_transformations = [{ type: 'thinking_dropped', path: carrierPath(h), reason: 'prefix_mismatch' }];
-      return sse(events);
-    };
-    const { h, before, privateLog } = await carrierPass('claude-opus-5-5', (h) => [dropped(h), say('rv2', noChange)]);
-    expect(h.strategy.getReviewedThroughSequence()).toBeLessThanOrEqual(before.sequence);
-    const w = h.strategy.getLastNativeSignedThinkingWitness();
-    expect(w).toMatchObject({ credit: 'held', witnessed: 0 });
-    expect(w!.firstHeld!.code).toBe('altered');
-    expect(privateLog()).not.toContain(CARRIER_SIG);
   }, 60_000);
 
   test('the XML formatter route is not registered: the pass declines before anything is sent', async () => {

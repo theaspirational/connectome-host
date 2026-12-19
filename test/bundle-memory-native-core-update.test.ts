@@ -258,7 +258,6 @@ describe('native Memory Review core update (pinned OKFy, product recipe path)', 
     const ext = recipe.extensions!['bundle-memory']!;
     ext.config = {
       ...ext.config,
-      autoReviewOnBlockedRollover: false,
       readBeforeWrite: { enabled: true },
       nativeReview: { enabled: true, ...nativeReview },
     };

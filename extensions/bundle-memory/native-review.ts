@@ -54,9 +54,6 @@ import {
   type PrivateCompletionEvidence,
   type PrivateProviderAttempt,
   type ReportedInputTransformation,
-  type SignedThinkingWireWitness,
-  type SignedThinkingWitnessLimits,
-  signatureDigest,
 } from '../../src/private-provider-attempt.js';
 import type { ResolvedNativeReviewConfig } from './types.js';
 
@@ -482,22 +479,6 @@ export interface RoundFidelity {
    * altered until admitErrorMarks checks it against the messages sent.
    */
   errorMarked?: readonly ErrorMark[];
-  /**
-   * What this round's private attempt observed of signed thinking on the
-   * wire (signedThinkingWitness), present only under the diagnostic opt-in.
-   * Local, content-free evidence only: it changes no credit.
-   */
-  carrier?: RoundCarrierEvidence;
-}
-
-/** One round's own signed-thinking wire evidence (from its private attempt). */
-export interface RoundCarrierEvidence {
-  /** The serialized-body witness of the call that stands, on Anthropic Messages only. */
-  readonly wire: SignedThinkingWireWitness | undefined;
-  /** Provider calls the attempt's wrapper honored (1 expected: a retry leaves the witness ambiguous). */
-  readonly calls: number;
-  /** The provider reported, and the round report placed, no input transformation at all. */
-  readonly untransformed: boolean;
 }
 
 /** The most ordinary text of one round the opt-in diagnostic keeps. */
@@ -619,19 +600,15 @@ export function nativeWriteRefusalDiagnosticLine(
 export function consumePrivateRound(
   stream: YieldingStream,
   label: string,
-  /**
-   * signedThinkingWitness: diagnostic opt-in (nativeReview.signedThinkingWitness);
-   * absent: no body is read for a witness. observe: the opt-in local round
-   * diagnostic (PrivateRoundObservation); it changes nothing the round does.
-   */
-  options: { signedThinkingWitness?: SignedThinkingWitnessLimits; observe?: (o: PrivateRoundObservation) => void } = {},
+  /** observe: the opt-in local round diagnostic (PrivateRoundObservation); it changes nothing the round does. */
+  options: { observe?: (o: PrivateRoundObservation) => void } = {},
 ): Promise<PrivateRoundResult> {
   // Every failure leaves here private-safe: the first observer of the throw
   // is AF's auxiliary admission (stated wait, host hold policy), before the
   // Host runner, and a provider's error can quote the private request.
-  const { observe, ...attemptOptions } = options;
+  const { observe } = options;
   const ended: RoundEnd = {};
-  return runPrivateProviderAttempt(label, (attempt) => consumeRound(stream, attempt, observe, ended), attemptOptions).catch((error: unknown) => {
+  return runPrivateProviderAttempt(label, (attempt) => consumeRound(stream, attempt, observe, ended)).catch((error: unknown) => {
     throw withRoundCause(privateSafeProviderError(error), ended.cause);
   });
 }
@@ -887,16 +864,7 @@ function roundFidelity(report: RoundReport, attempt: PrivateProviderAttempt): Ro
   }
   // A message that also lost thinking is altered whatever its error marks say.
   const errorMarked = reportedErrorMarks(report).filter((mark) => !thinkingAltered.has(mark.message));
-  const fidelity: RoundFidelity = { established, altered, ...(errorMarked.length > 0 ? { errorMarked } : {}) };
-  // Diagnostic opt-in only; otherwise the round carries no carrier evidence.
-  if (!attempt.signedThinkingWitness) return fidelity;
-  const carrier: RoundCarrierEvidence = {
-    wire: attempt.completion?.protocol === 'anthropic-messages' ? attempt.signedThinkingWire : undefined,
-    calls: attempt.honored,
-    untransformed: attempt.reportedInput !== undefined && attempt.reportedInput.length === 0 &&
-      reportEntries(report).length === 0 && attempt.unaccountedInput === 0,
-  };
-  return { ...fidelity, carrier };
+  return { established, altered, ...(errorMarked.length > 0 ? { errorMarked } : {}) };
 }
 
 /**
@@ -1738,224 +1706,4 @@ function sanitizerKeeps(block: ContentBlock): boolean {
   if (block.type !== 'text') return true;
   const text = (block as { text?: unknown }).text;
   return typeof text === 'string' && text.trim() !== '';
-}
-
-/** Why an empty-display signed carrier occurrence is not witnessed (fixed codes, never content). */
-export type SignedCarrierHold =
-  | 'no-compile'
-  | 'branch-mismatch'
-  | 'fidelity-unknown'
-  | 'mutated'
-  | 'not-stored'
-  | 'changed'
-  | 'altered'
-  | 'visible-thinking'
-  | 'unsigned'
-  | 'inexact-form'
-  | 'duplicate'
-  | 'no-wire-witness'
-  | 'retried'
-  | 'transformed'
-  | 'binding-control-absent'
-  | 'count-mismatch'
-  | 'order-mismatch'
-  | 'ambiguous';
-
-/**
- * Bounded, content-free figures of the signed-thinking wire witness of one
- * pass (diagnostic opt-in). Default-held: `credit` is always 'held'. The
- * witness says only that an exact empty-display signed carrier stored in a
- * row was carried in the serialized body every round of the pass handed to
- * transport, in the same order among the base's `thinking` blocks and
- * grouped into assistant messages as the base groups them, under the
- * binding control, with nothing reported transformed. It does not locate a
- * carrier by its absolute block position or by its non-thinking neighbours
- * (a sole carrier is not constrained by any other), it does not say the
- * provider read or attended to it, nor that every drop the provider makes
- * is reported, so it moves no frontier and credits nothing (the projection
- * still ends the span before a thinking row).
- */
-export interface SignedThinkingWitnessEvidence {
-  readonly credit: 'held';
-  /** Rounds of the pass the witness was scoped to. */
-  readonly rounds: number;
-  /** Every `thinking` block in the base examined, of any origin (visible, copied or request-only included). */
-  readonly occurrences: number;
-  /** Of those, stored-origin empty-display signed carriers witnessed on every round's wire. */
-  readonly witnessed: number;
-  /**
-   * The first occurrence, in base order, not witnessed, and why (absent when
-   * all are). `sequence` is null when the pass was held before any origin was
-   * resolved (compile, branch, fidelity, wire or fingerprint links).
-   */
-  readonly firstHeld?: { sequence: Sequence | null; code: SignedCarrierHold };
-}
-
-const STORED_CARRIER_KEYS: ReadonlySet<string> = new Set(['type', 'thinking', 'signature', 'tokenEstimate']);
-
-/**
- * The default-held witness of every `thinking` occurrence in a pass's base:
- * per occurrence, in base order, fail closed at the first link that does
- * not hold.
- *
- * - Pass: the same compile and branch as proveNativeExposure, the pass's
- *   folded fidelity established, the opening fingerprint unchanged, and a
- *   round's evidence present for every round of the pass. When some round
- *   gave no wire witness or carried a different number of `thinking`
- *   blocks, nothing can be witnessed: every occurrence is held with that
- *   code (sequence null) and no origin work is done.
- * - Origin: the base message carries a compiled message whole (link 2), the
- *   compiled message is a raw, complete compile of stored rows deeply equal
- *   to their stored content (link 1, checked once per compiled message), and
- *   no round altered it (link 3).
- * - Form: stored members only type, thinking, signature (plus AF's pricing
- *   stamp), a non-empty string signature, and `thinking` the empty string.
- *   Visible thinking is held: it is Host-visible text, never exempt.
- * - Wire, per round: the attempt made one provider call, whose single fetch
- *   body (the serialized request) was read; it carried the binding control;
- *   nothing was reported transformed; its `thinking` occurrences are exactly
- *   the base's, as many, in the same order by signature digest, each in an
- *   assistant message, grouped into wire messages as the base groups them,
- *   each in exact wire form with empty text. A duplicated signature in the
- *   base or on the wire leaves every occurrence ambiguous. This binds the
- *   carrier subsequence and its grouping only, not a block's offset within
- *   its message nor which non-thinking content surrounds it.
- */
-export function signedThinkingWitness(params: {
-  base: readonly NormalizedMessage[];
-  compiled: CompiledForBase | undefined;
-  fidelity: RoundFidelity | undefined;
-  /** Every round of the pass, in order; undefined where a round gave no evidence. */
-  rounds: readonly (RoundCarrierEvidence | undefined)[];
-  stored: readonly Pick<StoredMessage, 'id' | 'sequence' | 'content'>[];
-  branch: { name: string; id?: string };
-  openedFingerprint?: string;
-}): SignedThinkingWitnessEvidence {
-  const { base, compiled, fidelity, rounds, stored, branch } = params;
-  interface Occurrence { j: number; k: number; block: ContentBlock; sequence: Sequence | null; digest: string | undefined; code?: SignedCarrierHold }
-  const found: Occurrence[] = [];
-  base.forEach((message, j) => message.content.forEach((block, k) => {
-    if (block !== null && typeof block === 'object' && block.type === 'thinking') {
-      found.push({ j, k, block, sequence: null, digest: undefined });
-    }
-  }));
-  const result = (): SignedThinkingWitnessEvidence => {
-    const first = found.find((o) => o.code !== undefined);
-    return {
-      credit: 'held',
-      rounds: rounds.length,
-      occurrences: found.length,
-      witnessed: found.filter((o) => o.code === undefined).length,
-      ...(first ? { firstHeld: { sequence: first.sequence, code: first.code! } } : {}),
-    };
-  };
-  // Nothing to witness: no fingerprint, map or hash work.
-  if (found.length === 0) return result();
-  const hold = (o: Occurrence, code: SignedCarrierHold) => { o.code ??= code; };
-  const holdAll = (code: SignedCarrierHold) => { for (const o of found) hold(o, code); };
-
-  // No witness is possible when some round gave no wire evidence or carried
-  // a different number of thinking blocks: hold everything, do nothing more.
-  let impossible: SignedCarrierHold | undefined = rounds.length === 0 ? 'no-wire-witness' : undefined;
-  for (const round of rounds) {
-    if (impossible) break;
-    const wire = round?.wire;
-    if (!round || !wire || wire.protocol !== 'anthropic-messages') impossible = 'no-wire-witness';
-    else if (wire.occurrences.length !== found.length) impossible = 'count-mismatch';
-  }
-
-  const provenance = compiled?.provenance;
-  if (!compiled || !provenance || provenance.messages.length !== compiled.messages.length) holdAll('no-compile');
-  else if (provenance.branch.name !== branch.name || (branch.id !== undefined && provenance.branch.id !== branch.id)) holdAll('branch-mismatch');
-  if (!fidelity || !fidelity.established) holdAll('fidelity-unknown');
-  if (impossible) { holdAll(impossible); return result(); }
-  if (found.every((o) => o.code !== undefined)) return result();
-  if (compiled && (params.openedFingerprint === undefined || nativeOpeningFingerprint(base, compiled) !== params.openedFingerprint)) {
-    holdAll('mutated');
-    return result();
-  }
-
-  for (const o of found) o.digest = signatureDigest((o.block as { signature?: unknown }).signature);
-
-  // Origin and stored form, once per compiled message.
-  if (compiled && provenance && provenance.messages.length === compiled.messages.length) {
-    const compiledAt = new Map<number, number>();
-    for (const [i, j] of carriedMessages(base, compiled)) if (j !== 'ambiguous') compiledAt.set(j, i);
-    const storedById = new Map<string, Pick<StoredMessage, 'id' | 'sequence' | 'content'>>();
-    for (const row of stored) storedById.set(row.id, row);
-    /** Per compiled message: its origin verdict and, when ok, each body's first block offset and sequence. */
-    type Origin = { ok: true; starts: Array<{ at: number; sequence: Sequence }> } | { ok: false; code: SignedCarrierHold };
-    const origins = new Map<number, Origin>();
-    const originOf = (i: number): Origin => {
-      const known = origins.get(i);
-      if (known) return known;
-      const source = provenance.messages[i];
-      let origin: Origin | undefined;
-      if (!source || source.kind !== 'raw') origin = { ok: false, code: 'not-stored' };
-      else {
-        const expected: ContentBlock[] = [];
-        const starts: Array<{ at: number; sequence: Sequence }> = [];
-        for (const body of source.bodies) {
-          const row = storedById.get(body.messageId);
-          if (!row || body.complete !== true) { origin = { ok: false, code: 'not-stored' }; break; }
-          if (body.sequence !== row.sequence) { origin = { ok: false, code: 'changed' }; break; }
-          starts.push({ at: expected.length, sequence: row.sequence });
-          expected.push(...row.content);
-        }
-        origin ??= isDeepStrictEqual(compiled.messages[i]!.content, expected) ? { ok: true, starts } : { ok: false, code: 'changed' };
-      }
-      origins.set(i, origin);
-      return origin;
-    };
-    const altered = new Set(fidelity?.altered ?? []);
-    for (const o of found) {
-      const i = compiledAt.get(o.j);
-      if (i === undefined) { hold(o, 'not-stored'); continue; }
-      const origin = originOf(i);
-      if (!origin.ok) { hold(o, origin.code); continue; }
-      o.sequence = null;
-      for (let n = origin.starts.length - 1; n >= 0; n--) {
-        const start = origin.starts[n]!;
-        if (start.at <= o.k) {
-          o.sequence = start.sequence;
-          break;
-        }
-      }
-      if (altered.has(o.j)) hold(o, 'altered');
-      const { thinking } = o.block as { thinking?: unknown };
-      if (!Object.keys(o.block).every((key) => STORED_CARRIER_KEYS.has(key)) || typeof thinking !== 'string') hold(o, 'inexact-form');
-      if (o.digest === undefined) hold(o, 'unsigned');
-      if (thinking !== '') hold(o, 'visible-thinking');
-    }
-  }
-  const digests = found.map((o) => o.digest);
-  if (new Set(digests).size !== digests.length) holdAll('duplicate');
-
-  // Wire, every round of the pass (each present, with as many occurrences).
-  for (const round of rounds) {
-    const wire = round!.wire!;
-    if (round!.calls !== 1) holdAll('retried');
-    if (!round!.untransformed) holdAll('transformed');
-    if (!wire.bindingControl) holdAll('binding-control-absent');
-    const sent = wire.occurrences;
-    const sentDigests = sent.map((w) => w.signatureDigest);
-    if (new Set(sentDigests).size !== sentDigests.length) holdAll('duplicate');
-    found.forEach((o, n) => {
-      const w = sent[n]!;
-      if (w.signatureDigest === undefined || w.signatureDigest !== o.digest) hold(o, 'order-mismatch');
-      if (!w.assistant) hold(o, 'ambiguous');
-      if (n > 0) {
-        const prev = sent[n - 1]!;
-        const sameBase = found[n - 1]!.j === o.j;
-        const sameWire = prev.message === w.message;
-        if (sameBase !== sameWire || w.message < prev.message || (sameWire && w.block <= prev.block)) {
-          hold(o, 'ambiguous');
-          hold(found[n - 1]!, 'ambiguous');
-        }
-      }
-      if (!w.exactForm || !w.emptyDisplay) hold(o, 'inexact-form');
-    });
-  }
-
-  return result();
 }
