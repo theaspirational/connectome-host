@@ -184,7 +184,7 @@ export function formatOutcome(outcome: IsolatedPreflightOutcome, json: boolean, 
 
 function usage(): string {
   return [
-    'Usage: bun scripts/pilot/preflight-bundle-memory.ts <recipe.json> [--data-dir <dir>] [--admission-only] [--json]',
+    'Usage: bun extensions/bundle-memory/scripts/preflight-bundle-memory.ts <recipe.json> [--data-dir <dir>] [--admission-only] [--json]',
     '',
     'Checks bundle-memory readiness BEFORE model use (read-only, offline, zero provider calls):',
     '  - Recipe load, Host tool isolation, DNA SHA-256 verification',

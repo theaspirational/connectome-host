@@ -22,7 +22,7 @@ export interface HostRecipe {
     contextBudgetTokens?: number | null;
     maxTokens?: number;
     toolPresentation?: unknown;
-    strategy?: { type: string } & Record<string, unknown>;
+    strategy?: { type?: string | null } & Record<string, unknown>;
     [key: string]: unknown;
   };
   modules?: { [key: string]: unknown };
@@ -35,7 +35,7 @@ export interface HostRecipe {
 }
 
 export interface StrategyFactoryContext {
-  config: { type: string } & Record<string, unknown>;
+  config: { type?: string | null } & Record<string, unknown>;
   model: string;
   timeZone: string;
 }

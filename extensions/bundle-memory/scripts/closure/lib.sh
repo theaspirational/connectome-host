@@ -6,10 +6,10 @@ umask 022
 export LC_ALL=C GIT_NO_LAZY_FETCH=1 GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null GIT_TERMINAL_PROMPT=0
 
 CLOSURE_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
-HOST_ROOT=$(cd "$CLOSURE_DIR/../../.." && pwd)
+HOST_ROOT=$(cd "$CLOSURE_DIR/../../../.." && pwd)
 PINS="$CLOSURE_DIR/pins.json"
 # Where this directory sits in the Host; materialize.sh requires the Host commit to carry it.
-CLOSURE_REL=scripts/pilot/closure
+CLOSURE_REL=extensions/bundle-memory/scripts/closure
 
 die() { printf 'pilot-closure: %s\n' "$*" >&2; exit 1; }
 say() { printf 'pilot-closure: %s\n' "$*" >&2; }

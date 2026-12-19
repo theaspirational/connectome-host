@@ -4,7 +4,7 @@
 # TERMINAL_SESSIONS_NODE (absolute node that loads its node-pty) add the actual-shell
 # case, on a disposable loopback daemon this run starts and stops.
 set -eu -o pipefail
-cd "$(dirname "$0")/../.."
+cd "$(dirname "$0")/../../.."
 : "${OKFY_REPO:?local OKFy git object database}" "${OKFY_PYTHON:?absolute Python with OKFy MCP dependencies}"
 bun=$(command -v "${BUN:-bun}")
 pin=ebb8827d0cfd587c01da666a8ad8864bf9df7d32

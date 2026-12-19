@@ -1,6 +1,6 @@
-import { BundleStore } from '../../extensions/bundle-memory/bundle-store.js';
-import { readDnaManifest } from '../../extensions/bundle-memory/dna-manifest.js';
-import { resolveBundleMemoryConfig } from '../../extensions/bundle-memory/types.js';
+import { BundleStore } from '../bundle-store.js';
+import { readDnaManifest } from '../dna-manifest.js';
+import { resolveBundleMemoryConfig } from '../types.js';
 
 // The core snapshot digest the Host compares with a confirmed generation,
 // under the bundle's current DNA (whose copies are left out of the core):
@@ -10,7 +10,7 @@ import { resolveBundleMemoryConfig } from '../../extensions/bundle-memory/types.
 //                           the Host derives from that commit's tree, not from the working tree).
 const args = process.argv.slice(2);
 if (args.length !== 1 && args.length !== 2) {
-  console.error('Usage: bun scripts/pilot/core-digest.ts <bundle-root> [<full commit ID>]');
+  console.error('Usage: bun extensions/bundle-memory/scripts/core-digest.ts <bundle-root> [<full commit ID>]');
   process.exitCode = 1;
 } else {
   try {

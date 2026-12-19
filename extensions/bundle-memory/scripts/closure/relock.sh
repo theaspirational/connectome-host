@@ -6,7 +6,7 @@
 # credentials, nothing is published. Review and disclose the resulting diff: resolution
 # of unpinned transitive packages can move between runs. Clean environment as materialize.sh.
 #   AF_REPO=<git dir with the AF pin> OKFY_REPO=<git dir with the OKFy pin> \
-#   BUN=<bun 1.4.4> PYTHON=<python3.12> scripts/pilot/closure/relock.sh
+#   BUN=<bun 1.4.4> PYTHON=<python3.12> extensions/bundle-memory/scripts/closure/relock.sh
 source "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
 clean_env "$0" "$@"
 : "${AF_REPO:?git object database containing the AF pin}" "${OKFY_REPO:?git object database containing the OKFy pin}"

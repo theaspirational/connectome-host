@@ -3,7 +3,7 @@ import { spawnSync } from 'node:child_process';
 import { dirname, isAbsolute, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { resolveTimeZone } from '@animalabs/agent-framework';
-import { readDnaManifest } from '../../extensions/bundle-memory/dna-manifest.js';
+import { readDnaManifest } from '../dna-manifest.js';
 import {
   DEFAULT_BUNDLE_GIT_EMAIL,
   DEFAULT_BUNDLE_GIT_NAME,
@@ -267,7 +267,7 @@ export function provisionBundleMemory(options: ProvisionOptions): ProvisionResul
 
 function usage(): string {
   return [
-    'Usage: bun scripts/pilot/provision-bundle-memory.ts --dir <new-agent-dir> --okfy-python <abs-python> [--okfy-repo <abs-okfy-git-repo>] [--name <AgentName>]',
+    'Usage: bun extensions/bundle-memory/scripts/provision-bundle-memory.ts --dir <new-agent-dir> --okfy-python <abs-python> [--okfy-repo <abs-okfy-git-repo>] [--name <AgentName>]',
     '',
     'Creates a new managed Connectome bundle-memory agent directory using the existing Host sample',
     'and pinned OKFy ebb8827d0cfd587c01da666a8ad8864bf9df7d32. Pass --okfy-repo to extract and verify',

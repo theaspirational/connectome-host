@@ -4,7 +4,12 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import * as agentFramework from '@animalabs/agent-framework';
 import type { McplServerConfig } from '@animalabs/agent-framework';
-import { composeMcplChildEnv } from '../../src/mcpl-config.js';
+import { hostModule } from './host.js';
+
+/** The host's own child environment for an MCPL server (its mcpl-config.ts). */
+const { composeMcplChildEnv } = await hostModule('src/mcpl-config.ts') as {
+  composeMcplChildEnv(env: Record<string, string> | undefined, timeZone: string): Record<string, string>;
+};
 
 /**
  * Mirrors `@animalabs/agent-framework`'s `CHILD_ENV_ALLOWLIST` in

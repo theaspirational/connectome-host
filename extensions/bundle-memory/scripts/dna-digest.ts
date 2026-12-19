@@ -1,7 +1,7 @@
-import { readDnaManifest } from '../../extensions/bundle-memory/dna-manifest.js';
+import { readDnaManifest } from '../dna-manifest.js';
 
 if (process.argv.length !== 3) {
-  console.error('Usage: bun scripts/pilot/dna-digest.ts <bundle-root>');
+  console.error('Usage: bun extensions/bundle-memory/scripts/dna-digest.ts <bundle-root>');
   process.exitCode = 1;
 } else {
   try {

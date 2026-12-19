@@ -12,6 +12,17 @@ import {
   DEFAULT_NATIVE_SUFFIX_RESERVE_TOKENS, DEFAULT_READ_BEFORE_WRITE_LIMITS, defaultLookupReserveTokens, v1ReviewRoom,
 } from './review-room.js';
 
+/**
+ * An `extensions` entry read as this extension in a raw recipe (a tool that
+ * reads a recipe file itself): keyed `bundle-memory` (the documented key), or
+ * with a raw `path` whose last two segments are `bundle-memory/index.ts` or
+ * `.js`.
+ */
+export function isBundleMemoryExtensionEntry(name: string, entry: Record<string, unknown>): boolean {
+  return name === 'bundle-memory' ||
+    (typeof entry.path === 'string' && /(^|[\\/])bundle-memory[\\/]index\.(ts|js)$/.test(entry.path));
+}
+
 /** A `${NAME}` or `${NAME:-default}` reference, as the host's recipe substitution reads one (recipe-document.ts). */
 const ENV_REFERENCE = String.raw`\$\{([A-Za-z_][A-Za-z0-9_]*)(?::-([^}]*))?\}`;
 

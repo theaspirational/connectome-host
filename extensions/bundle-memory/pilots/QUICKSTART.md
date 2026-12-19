@@ -35,7 +35,7 @@ Run from the `connectome-host` checkout directory (recommended verified-source
 path with `--okfy-repo`):
 
 ```bash
-bun scripts/pilot/provision-bundle-memory.ts \
+bun extensions/bundle-memory/scripts/provision-bundle-memory.ts \
   --dir "$HOME/my-bundle-agent" \
   --okfy-repo "$HOME/okfy" \
   --okfy-python "$HOME/okfy-venv/bin/python3"
@@ -86,7 +86,7 @@ Review require a Git committer identity visible to the child process.
 
 ```bash
 cd "$HOME/my-bundle-agent"
-bun /abs/path/to/connectome-host/scripts/pilot/preflight-bundle-memory.ts ./recipe.json
+bun /abs/path/to/connectome-host/extensions/bundle-memory/scripts/preflight-bundle-memory.ts ./recipe.json
 ```
 
 Preflight is read-only and makes zero model or network calls. It verifies the
@@ -137,7 +137,7 @@ Re-run preflight, then start interactively:
 
 ```bash
 cd "$HOME/my-bundle-agent"
-bun /abs/path/to/connectome-host/scripts/pilot/preflight-bundle-memory.ts ./recipe.json
+bun /abs/path/to/connectome-host/extensions/bundle-memory/scripts/preflight-bundle-memory.ts ./recipe.json
 bun /abs/path/to/connectome-host/src/index.ts ./recipe.json
 ```
 
@@ -349,8 +349,8 @@ recipe may give its own wording for any of them under
 `extensions["bundle-memory"].config.prompts`, nested by the dots in the key. To see every key with the Host's text:
 
 ```sh
-bun scripts/bundle-memory-prompts.ts                # the Host's texts
-bun scripts/bundle-memory-prompts.ts recipe.json    # what this recipe's Review gets
+bun extensions/bundle-memory/scripts/bundle-memory-prompts.ts                # the Host's texts
+bun extensions/bundle-memory/scripts/bundle-memory-prompts.ts recipe.json    # what this recipe's Review gets
 ```
 
 ```json

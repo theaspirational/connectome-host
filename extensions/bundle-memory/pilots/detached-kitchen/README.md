@@ -1,5 +1,10 @@
 # Detached Zulip Pilot Kitchen handoff
 
+> This recipe runs the Pilot Review itinerary (`pilotItinerary: true`), whose
+> host transport is on the fork's `bundle-memory` branch only: a host built
+> from upstream with the extension hooks refuses it at start (see the pilot
+> README, "Normal Haiku Zulip Pilot").
+
 **Prepare and verify only. Do not launch this candidate.** The pinned stock
 Kitchen builds and verifies it, but Cook leaves `sourceMeta: { "external": true }`
 on the runtime `zulip` entry and Host d13749 rejects that field before AF
@@ -35,7 +40,7 @@ for this check, not a live path or a credential. The composer records only
 the literal reference; it does not need the file.
 
 ```sh
-D="$PWD/recipes/pilots/bundle-memory/detached-kitchen"
+D="$PWD/extensions/bundle-memory/pilots/detached-kitchen"
 CANDIDATE="$HOME/.pilot-detached-zulip"
 python3 "$D/compose.py" "$CANDIDATE" \
   --objects "$INPUT_ROOT/host/source/fixture-home/inputs/objects" \

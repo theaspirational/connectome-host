@@ -19,7 +19,7 @@
   "extensions": {
     "bundle-memory": {
       "kind": "strategy",
-      "path": "../../../extensions/bundle-memory/index.ts",
+      "path": "../index.ts",
       "config": {
         "bundlePath": "${MEMORY_BUNDLE_PATH}",
         "dnaSha256": "${MEMORY_DNA_SHA256}",

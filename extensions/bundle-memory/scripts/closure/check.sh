@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Check a tree made by materialize.sh. Offline: no install, network or provider.
-#   BUN=<bun 1.4.4> scripts/pilot/closure/check.sh <materialized-dir> [gate ...]
+#   BUN=<bun 1.4.4> extensions/bundle-memory/scripts/closure/check.sh <materialized-dir> [gate ...]
 # Optional, both or neither: TERMINAL_SESSIONS_ROOT=<terminal-sessions-mcp 1.7.3 closure>
 #   TERMINAL_SESSIONS_NODE=<absolute node that loads its node-pty> add pilot-provision's
 #   actual-shell case (otherwise it is skipped, and reported as skipped).
@@ -27,7 +27,7 @@
 #   native-controls  v1 assembly / held wake / cannot-start gap and release / restart while held / provider measure
 #   native-okfy   joined native v1 write -> cut -> read-only recall with pinned OKFy and real Chronicle;
 #                 pinned OKFy's undeclared-type refusal answered by the one correction, then written
-#   pilot-provision  scripts/pilot/check-bundle-memory.sh (provision, preflight, connectors)
+#   pilot-provision  extensions/bundle-memory/scripts/check-bundle-memory.sh (provision, preflight, connectors)
 #   stock-differential  the listed stock Host tests fail here and the controls pass, from one
 #                 complete runner result (pins.json hostCompatibility); nothing else is compared
 # No gate names: every gate. With names: admission, then the named execution gates; the last
@@ -215,7 +215,7 @@ gate_pilot-provision() {
   local shell_env=()
   (( shell_case )) && shell_env=(TERMINAL_SESSIONS_ROOT="$TERMINAL_SESSIONS_ROOT" TERMINAL_SESSIONS_NODE="$TERMINAL_SESSIONS_NODE")
   (cd "$host" && counted $((34 + shell_case)) $((1 - shell_case)) "${clean[@]}" OKFY_REPO="$okfy_repo" OKFY_PYTHON="$VENV_PYTHON" \
-    BUN="$BUN" "${shell_env[@]}" bash scripts/pilot/check-bundle-memory.sh)
+    BUN="$BUN" "${shell_env[@]}" bash extensions/bundle-memory/scripts/check-bundle-memory.sh)
   (( shell_case )) || say "actual-shell case skipped (TERMINAL_SESSIONS_ROOT/TERMINAL_SESSIONS_NODE not given): not established by this run"
 }
 

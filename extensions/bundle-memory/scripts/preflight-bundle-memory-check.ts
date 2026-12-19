@@ -9,18 +9,74 @@ import {
   resolveTimeZone,
   type McplServerConfig,
 } from '@animalabs/agent-framework';
+import type { HostRecipe as Recipe, ToolIsolationResult } from '../host-api.js';
 import {
-  BUNDLE_MEMORY_GUIDANCE_ENV_REFUSAL, loadRecipeFileText, resolveProvider, runningFit, type Recipe,
-} from '../../src/recipe.js';
-import { loadExtensions } from '../../src/extensions.js';
-import {
-  composeMcplChildEnv, composeOverlay, loadMcplServersText, mergeRecipeServers, MCPL_SERVERS_FILE_NAME, readAgentOverlayText,
-} from '../../src/mcpl-config.js';
-import { agentOverlayPath } from '../../src/update/agent-overlay-path.js';
-import { readDnaManifest } from '../../extensions/bundle-memory/dna-manifest.js';
-import { isolateMemoryTools } from '../../extensions/bundle-memory/dispatch.js';
-import { refuseRemovedReviewModes, resolveBundleMemoryConfig, type ResolvedBundleMemoryConfig } from '../../extensions/bundle-memory/types.js';
+  BUNDLE_MEMORY_GUIDANCE_ENV_REFUSAL, bundleMemoryRecipeFault, isBundleMemoryExtensionEntry, refuseGuidanceEnvReferences,
+} from '../recipe-checks.js';
+import { hostModule } from './host.js';
+import { readDnaManifest } from '../dna-manifest.js';
+import { isolateMemoryTools } from '../dispatch.js';
+import { refuseRemovedReviewModes, resolveBundleMemoryConfig, type ResolvedBundleMemoryConfig } from '../types.js';
 import { checkEffectiveOkfyGitIdentity, formatMissingGitIdentityHint } from './bundle-memory-git-identity.js';
+
+// The host's own loaders, from the tree this extension sits in (host.ts): the start's own reads.
+const { loadRecipeFileText, resolveProvider, runningFit } = await hostModule('src/recipe.ts') as {
+  loadRecipeFileText(source: string, text: string, options?: { fetchSystemPrompt?: boolean }): Promise<{ recipe: Recipe }>;
+  resolveProvider(recipe: Recipe): string;
+  runningFit(recipe: Recipe, model?: string): { checked: boolean; fits: boolean; refusal: string };
+};
+const { effectiveMaxTokens } = await hostModule('src/recipe-fit.ts') as {
+  effectiveMaxTokens(recipe: Recipe, model: string): number;
+};
+const { isolateTools, loadExtensions } = await hostModule('src/extensions.ts') as {
+  loadExtensions(recipe: Recipe): Promise<{ toolIsolation?: unknown }>;
+  isolateTools(registry: unknown, recipe: Recipe, servers: McplServerConfig[], storePath: string): ToolIsolationResult | undefined;
+};
+const {
+  composeMcplChildEnv, composeOverlay, loadMcplServersText, mergeRecipeServers, MCPL_SERVERS_FILE_NAME, readAgentOverlayText,
+} = await hostModule('src/mcpl-config.ts') as {
+  composeMcplChildEnv(env: Record<string, string> | undefined, timeZone: string): Record<string, string>;
+  composeOverlay(servers: unknown, overlay: unknown): Array<{ id: string; env?: Record<string, string> } & Record<string, unknown>>;
+  loadMcplServersText(path: string, text: string | undefined): unknown[];
+  mergeRecipeServers(...args: unknown[]): unknown;
+  MCPL_SERVERS_FILE_NAME: string;
+  readAgentOverlayText(path: string, text: string | undefined): { servers: unknown };
+};
+const { agentOverlayPath } = await hostModule('src/update/agent-overlay-path.ts') as {
+  agentOverlayPath(cwd: string, env: NodeJS.ProcessEnv): string;
+};
+const { parseHandWrittenJson } = await hostModule('src/hand-written-json.ts') as { parseHandWrittenJson(text: string): unknown };
+
+/**
+ * The extension's refusal of `${NAME}` references in its review texts, on the
+ * recipe as written (its recipe validator reads the written config at start),
+ * before the loader substitutes them. Text that doesn't parse is left to the
+ * loader, which refuses it.
+ */
+function refuseWrittenGuidance(text: string): void {
+  let raw: unknown;
+  try {
+    raw = parseHandWrittenJson(text);
+  } catch {
+    return;
+  }
+  const extensions = (raw as { extensions?: unknown } | null)?.extensions;
+  if (!extensions || typeof extensions !== 'object' || Array.isArray(extensions)) return;
+  for (const [name, entry] of Object.entries(extensions as Record<string, unknown>)) {
+    if (!entry || typeof entry !== 'object' || Array.isArray(entry)) continue;
+    if (isBundleMemoryExtensionEntry(name, entry as Record<string, unknown>)) refuseGuidanceEnvReferences((entry as { config?: unknown }).config);
+  }
+}
+
+/** The extension's recipe validator over the loaded recipe, as the Host runs it at start. */
+function refuseRecipeFault(recipe: Recipe): void {
+  const model = process.env.MODEL || (typeof recipe.agent.model === 'string' ? recipe.agent.model : '');
+  const fault = bundleMemoryRecipeFault({
+    recipe, name: 'bundle-memory', config: recipe.extensions?.['bundle-memory']?.config ?? {},
+    model, maxTokens: effectiveMaxTokens(recipe, model), writtenConfig: undefined,
+  });
+  if (fault !== undefined) throw new Error(fault);
+}
 import {
   encodeReport, type CheckCode, type CheckName, type FailureCode, type PublicFacts, type PublicReport,
 } from './preflight-bundle-memory-report.js';
@@ -111,7 +167,7 @@ const withFacts = (facts: PreflightFacts | undefined) => facts && Object.keys(fa
  * tree this script belongs to. In a Cook build that is
  * <build>/app/extensions/bundle-memory/index.ts, beside <build>/app/scripts.
  */
-const BUILD_EXTENSION_ENTRY = fileURLToPath(new URL('../../extensions/bundle-memory/index.ts', import.meta.url));
+const BUILD_EXTENSION_ENTRY = fileURLToPath(new URL('../index.ts', import.meta.url));
 
 /**
  * One of the three files the start reads by path (the recipe, mcpl-servers.json
@@ -599,7 +655,9 @@ async function runPreflight(options: PreflightOptions): Promise<PreflightResult>
     // The Host's loader on the text read above (it does not open the path
     // again), without its system-prompt fetch; a URL-valued prompt is refused
     // below as non-empty, never dereferenced.
+    refuseWrittenGuidance(recipeFile.text);
     recipe = (await loadRecipeFileText(recipePath, recipeFile.text, { fetchSystemPrompt: false })).recipe;
+    refuseRecipeFault(recipe);
     if (recipe.agent.strategy?.type !== 'bundle-memory') {
       throw new Refusal('recipe-strategy',
         `recipe strategy is ${JSON.stringify(recipe.agent.strategy?.type ?? null)}, expected "bundle-memory"`);
@@ -620,7 +678,7 @@ async function runPreflight(options: PreflightOptions): Promise<PreflightResult>
   }
 
   const provider = resolveProvider(recipe);
-  const timeZone = resolveTimeZone(recipe.agent.timezone ?? hostEnv.AGENT_TIMEZONE);
+  const timeZone = resolveTimeZone((recipe.agent.timezone as string | undefined) ?? hostEnv.AGENT_TIMEZONE);
   // As the Host: DATA_DIR, else ./data, from the working directory.
   const dataDir = resolve(options.dataDir ?? (hostEnv.DATA_DIR || './data'));
   // The Host protects its active session's store, <DATA_DIR>/sessions/<id>.
@@ -665,7 +723,7 @@ async function runPreflight(options: PreflightOptions): Promise<PreflightResult>
     // The verdict: the function the recipe's extension registered, which the
     // Host calls at start (src/index.ts) with the same servers. It applies the
     // recipe's ordinaryConnectors opt-ins itself and only validates config.
-    const admitted = extensions.toolIsolation(recipe, servers, storePath);
+    const admitted = isolateTools(extensions, recipe, servers, storePath)!;
     if (!options.admissionOnly) {
       // The checks below need the Review launcher, which the registered
       // function does not return; this Host tree derives it. A refusal here,

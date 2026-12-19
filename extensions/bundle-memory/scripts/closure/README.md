@@ -48,12 +48,12 @@ A stock checkout is not this candidate.
 ## Provenance and environment
 
 - **One closure per Host commit.** `materialize.sh` refuses unless this
-  directory equals `HOST_REV:scripts/pilot/closure` file for file, so the
+  directory equals `HOST_REV:extensions/bundle-memory/scripts/closure` file for file, so the
   scripts, pins and locks used are the Host commit's own. The receipt
   records the Host commit and tree, the closure tree and every closure file's
   blob ID (`closure.ls-tree`). `check.sh` refuses a tree another closure
   made: run the check of the commit that made it (any checkout of that commit,
-  or `$OUT/host/scripts/pilot/closure/check.sh`).
+  or `$OUT/host/extensions/bundle-memory/scripts/closure/check.sh`).
 - **Clean environment.** All three scripts re-run themselves under `env -i`
   with `PATH` and only: `AF_REPO OKFY_REPO BUN PYTHON HOST_REV PILOT_CACHE
   PILOT_OFFLINE PILOT_ALLOW_TOOL_DRIFT TERMINAL_SESSIONS_ROOT
@@ -85,10 +85,10 @@ H=/path/to/connectome-host            # a clean checkout of the candidate commit
 OUT="$HOME/pilot-candidate"           # must not exist
 export AF_REPO=/path/to/agent-framework BUN=/path/to/bun-1.4.4 PYTHON=python3.12
 export PILOT_CACHE="$H/tmp-pilot-cache"
-"$H/scripts/pilot/closure/materialize.sh" "$OUT"    # fresh: fills PILOT_CACHE from the network
-"$H/scripts/pilot/closure/check.sh" "$OUT"          # RESULT <gate> pass|FAIL, exit 0 only if all pass
+"$H/extensions/bundle-memory/scripts/closure/materialize.sh" "$OUT"    # fresh: fills PILOT_CACHE from the network
+"$H/extensions/bundle-memory/scripts/closure/check.sh" "$OUT"          # RESULT <gate> pass|FAIL, exit 0 only if all pass
 # Cache-only: no network at all, from the same PILOT_CACHE, into a new OUT
-PILOT_OFFLINE=1 "$H/scripts/pilot/closure/materialize.sh" "$OUT-offline"
+PILOT_OFFLINE=1 "$H/extensions/bundle-memory/scripts/closure/materialize.sh" "$OUT-offline"
 ```
 
 Two materializations of one commit from one set of pins have the same
@@ -135,7 +135,7 @@ it ends `RESULT partial check passes (…): not the candidate verdict`.
 **Optional actual shell.** `pilot-provision` has one case that drives the
 stock terminal-sessions shell (`theaspirational/terminal-sessions-mcp`
 `4d4f879`, package 1.7.3, see
-[recipes/pilots/bundle-memory/README.md](../../../recipes/pilots/bundle-memory/README.md)).
+[extensions/bundle-memory/pilots/README.md](../../../extensions/bundle-memory/pilots/README.md)).
 This closure does not pin or build that closure. To run the case, give
 `check.sh` both `TERMINAL_SESSIONS_ROOT=/absolute/built-closure` and
 `TERMINAL_SESSIONS_NODE=/absolute/node` (one that loads its `node-pty`); the
@@ -150,10 +150,10 @@ A disposable agent from the materialized tree, offline, mock provider:
 ```sh
 OKFY_REPO=$(node -p 'require(process.argv[1]).okfy.repo' "$OUT/receipt.json")
 cd "$OUT/host"
-"$BUN" --no-install scripts/pilot/provision-bundle-memory.ts --dir "$OUT/agent" \
+"$BUN" --no-install extensions/bundle-memory/scripts/provision-bundle-memory.ts --dir "$OUT/agent" \
   --okfy-repo "$OKFY_REPO" --okfy-python "$OUT/okfy-venv/bin/python"
 cd "$OUT/agent"
-"$BUN" --no-install "$OUT/host/scripts/pilot/preflight-bundle-memory.ts" ./recipe.json
+"$BUN" --no-install "$OUT/host/extensions/bundle-memory/scripts/preflight-bundle-memory.ts" ./recipe.json
 printf 'Hello synthetic smoke.\n' | "$BUN" --no-install "$OUT/host/src/index.ts" ./recipe.json
 ```
 

@@ -3,9 +3,9 @@
 # materialized Host tree, then run a candidate tree on disposable copies of it.
 #
 #   BUN=/path/to/bun-1.4.4 OKFY_REPO=/path/to/okfy.git \
-#     scripts/pilot/compat/run.sh <PREV_OUT> <CAND_OUT> <WORK (must not exist)>
+#     extensions/bundle-memory/scripts/compat/run.sh <PREV_OUT> <CAND_OUT> <WORK (must not exist)>
 #
-# PREV_OUT / CAND_OUT are closure materializations (scripts/pilot/closure/materialize.sh):
+# PREV_OUT / CAND_OUT are closure materializations (extensions/bundle-memory/scripts/closure/materialize.sh):
 # each has host/, okfy-venv/ and receipt.json. Offline; synthetic; touches nothing outside WORK.
 # Exit 0 when both variants pass (known failures are reported, not counted).
 set -euo pipefail

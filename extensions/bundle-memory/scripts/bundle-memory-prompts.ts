@@ -7,8 +7,8 @@
  * default uses, and some texts must keep certain words (the Host refuses the
  * recipe otherwise).
  *
- *   bun scripts/bundle-memory-prompts.ts                 the Host's texts
- *   bun scripts/bundle-memory-prompts.ts recipe.json     the texts that recipe's
+ *   bun extensions/bundle-memory/scripts/bundle-memory-prompts.ts                 the Host's texts
+ *   bun extensions/bundle-memory/scripts/bundle-memory-prompts.ts recipe.json     the texts that recipe's
  *                                                        bundle-memory entry gets
  *
  * With a recipe it reads the file only: it starts nothing, substitutes no
@@ -18,12 +18,12 @@
  * Exit status: 0 printed; 2 usage; 3 the recipe's prompts are refused.
  */
 import { readFileSync } from 'node:fs';
-import { isBundleMemoryExtensionEntry } from '../src/recipe.js';
+import { isBundleMemoryExtensionEntry } from '../recipe-checks.js';
 import {
   REVIEW_PROMPT_SPECS,
   nestedReviewPrompts,
   resolveReviewPrompts,
-} from '../extensions/bundle-memory/review-prompts.js';
+} from '../review-prompts.js';
 
 function recipePrompts(path: string): unknown {
   const raw = JSON.parse(readFileSync(path, 'utf8')) as Record<string, unknown>;
@@ -40,7 +40,7 @@ function recipePrompts(path: string): unknown {
 
 const args = process.argv.slice(2);
 if (args.length > 1 || args[0] === '--help' || args[0] === '-h') {
-  console.error('usage: bun scripts/bundle-memory-prompts.ts [recipe.json]');
+  console.error('usage: bun extensions/bundle-memory/scripts/bundle-memory-prompts.ts [recipe.json]');
   process.exit(2);
 }
 

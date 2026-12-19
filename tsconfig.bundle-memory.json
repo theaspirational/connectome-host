@@ -2,6 +2,29 @@
   "extends": "./tsconfig.json",
   "compilerOptions": { "rootDir": ".", "noEmit": true },
   "include": [
-    "extensions/bundle-memory"
+    "extensions/bundle-memory",
+    "test/bundle-memory-host.ts",
+    "test/bundle-memory-extension-api.test.ts",
+    "test/bundle-memory-pilot.test.ts",
+    "test/bundle-memory-review-prompts.test.ts",
+    "test/bundle-memory-pack-alert.test.ts",
+    "test/bundle-memory-owner-adoption.test.ts",
+    "test/bundle-memory-codex-review.test.ts",
+    "test/bundle-memory-quickstart.test.ts",
+    "test/bundle-memory-read-before-write.test.ts",
+    "test/bundle-memory-ordinary-connectors.test.ts",
+    "test/bundle-memory-preflight-admission.test.ts",
+    "test/bundle-memory-review-instructions.test.ts",
+    "test/bundle-memory-combined-capture.test.ts",
+    "test/bundle-memory-native-review.test.ts",
+    "test/bundle-memory-native-core-update.test.ts",
+    "test/bundle-memory-native-recovery.test.ts",
+    "test/bundle-memory-bounded-provenance.test.ts",
+    "test/bundle-memory-thinking-binding-exposure.test.ts",
+    "test/bundle-memory-review-compaction.test.ts"
+  ],
+  "exclude": [
+    "extensions/bundle-memory/scripts/compat",
+    "extensions/bundle-memory/pilots"
   ]
 }

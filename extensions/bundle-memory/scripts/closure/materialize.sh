@@ -11,12 +11,12 @@
 #   BUN=<bun 1.4.4>  PYTHON=<python3.12>  HOST_REV=<commit, default HEAD>
 #   PILOT_CACHE=<npm/pip/git cache, default <host>/tmp-pilot-cache>
 #   PILOT_OFFLINE=1  use only PILOT_CACHE (and the given repos): no network at all
-#   scripts/pilot/closure/materialize.sh <new-dir>
+#   extensions/bundle-memory/scripts/closure/materialize.sh <new-dir>
 #
 # The script runs in a clean environment: PATH, the variables above, PILOT_ALLOW_TOOL_DRIFT
 # and the proxy variables (lib.sh PILOT_ENV_ALLOW); nothing else the caller exports is seen.
 # It is the closure committed in HOST_REV: run from a checkout whose
-# scripts/pilot/closure equals HOST_REV's, or it refuses (the receipt names one closure).
+# extensions/bundle-memory/scripts/closure equals HOST_REV's, or it refuses (the receipt names one closure).
 source "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
 clean_env "$0" "$@"
 caller_env=$(allowed_env_names | paste -sd, -) # before this script sets any of them
@@ -143,7 +143,7 @@ const receipt = {
     "and not stock-Host-compatible: see README.md \"Stock Host differential\".",
   host: { commit: hostRev, tree: sh("git", ["-C", hostRoot, "rev-parse", `${hostRev}^{tree}`]),
     branchesAtMaterialization: sh("git", ["-C", hostRoot, "branch", "--format=%(refname:short)", "--points-at", hostRev]).split("\n").filter(Boolean) },
-  closure: { path: `${hostRev}:scripts/pilot/closure`, tree: closureTree, files: closureFiles,
+  closure: { path: `${hostRev}:extensions/bundle-memory/scripts/closure`, tree: closureTree, files: closureFiles,
     note: "materialize.sh, check.sh, pins.json and the derived locks used, verified equal to the Host commit's own (closure.ls-tree)" },
   agentFramework: { commit: pins.agentFramework.commit, tree: pins.agentFramework.tree, tarballIntegrity: pins.agentFramework.tarballIntegrity,
     installedTreeDigest: pins.agentFramework.installedTreeDigest },

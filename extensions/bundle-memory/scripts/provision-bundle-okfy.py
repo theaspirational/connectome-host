@@ -25,7 +25,7 @@ from okfy.validate import direct_policy, validate_conformance, validate_integrit
 def main() -> int:
     parser = argparse.ArgumentParser(description="Provision a new bundle-memory OKFy bundle.")
     parser.add_argument("bundle_dir", type=Path, help="Target path for the new bundle (must not exist)")
-    parser.add_argument("sample_dir", type=Path, help="Path to recipes/pilots/bundle-memory")
+    parser.add_argument("sample_dir", type=Path, help="Path to extensions/bundle-memory/pilots")
     parser.add_argument("expected_okfy_pin", help="Expected okfySourcePin from sample profile")
     parser.add_argument(
         "--require-pythonpath",

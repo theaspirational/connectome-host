@@ -47,7 +47,7 @@ mkdirSync(out);
 const env = childEnv(out);
 mkdirSync(env.HOME); mkdirSync(env.TMPDIR);
 const m = await loadHost(host);
-const { provisionBundleMemory } = await import(join(host, 'scripts/pilot/provision-bundle-memory.ts'));
+const { provisionBundleMemory } = await import(join(host, 'extensions/bundle-memory/scripts/provision-bundle-memory.ts'));
 const agentDir = join(out, 'agent');
 const bundle = provisionBundleMemory({ targetDir: agentDir, okfyPython: resolve(a['okfy-python']!), okfyRepo: resolve(a['okfy-repo']!), hostEnv: env });
 log(`provisioned ${agentDir} okfyPin=${bundle.okfyPin} dna=${bundle.dnaSha256}`);

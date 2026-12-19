@@ -11,13 +11,13 @@ migration tool and not an upgrade approval.
 
 ## Run
 
-Both trees are `scripts/pilot/closure/materialize.sh` outputs. The previous tree
+Both trees are `extensions/bundle-memory/scripts/closure/materialize.sh` outputs. The previous tree
 is materialized at the previous Host commit; the candidate tree at the candidate
 commit. Each has `host/`, `okfy-venv/` and `receipt.json`.
 
 ```sh
 BUN=/path/to/bun-1.4.4 OKFY_REPO=/path/to/okfy.git \
-  scripts/pilot/compat/run.sh "$PREV_OUT" "$CAND_OUT" "$WORK"   # WORK must not exist
+  extensions/bundle-memory/scripts/compat/run.sh "$PREV_OUT" "$CAND_OUT" "$WORK"   # WORK must not exist
 ```
 
 `run.sh` took about 70 seconds here. It writes, all under `$WORK`:

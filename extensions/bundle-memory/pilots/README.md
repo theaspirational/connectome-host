@@ -12,7 +12,7 @@ Run from the host checkout, with its locked JS dependencies installed:
 ```sh
 OKFY_REPO=/absolute/local/okfy-checkout \
 OKFY_PYTHON=/absolute/path/to/mcp-venv/bin/python \
-BUN=/absolute/path/to/bun scripts/pilot/check-bundle-memory.sh
+BUN=/absolute/path/to/bun extensions/bundle-memory/scripts/check-bundle-memory.sh
 ```
 
 The runner extracts the specified OKFy **Git object**, not the checkout's
@@ -48,7 +48,7 @@ prompt and is not replaced by the DNA or by the review runner's JSON format.
 Commit the synthetic baseline. Set the recipe's `dnaSha256` to the output of:
 
 ```sh
-bun scripts/pilot/dna-digest.ts /absolute/canonical/bundle-root
+bun extensions/bundle-memory/scripts/dna-digest.ts /absolute/canonical/bundle-root
 ```
 
 The manifest accepts a flat, nonempty `dna/` directory with names like
@@ -115,8 +115,8 @@ last check. Chronicle itself is opened by one Host only.
    A refused start names each of these; the grant never overwrites or
    carries one along.
 2. Record `from` and `generation` from that settled state: `bun
-   scripts/pilot/dna-digest.ts <bundle-root>` and `bun
-   scripts/pilot/core-digest.ts <bundle-root>` (at the confirmed state these
+   extensions/bundle-memory/scripts/dna-digest.ts <bundle-root>` and `bun
+   extensions/bundle-memory/scripts/core-digest.ts <bundle-root>` (at the confirmed state these
    are the stored values; a refused start also prints the stored digests and
    the active generation).
 3. Edit and commit the bundle. `core/` on disk must be exactly the files
@@ -124,7 +124,7 @@ last check. Chronicle itself is opened by one Host only.
    dot-named file under it, including files the core pack leaves out (such
    as a copy of the DNA). Record `commit` (`git rev-parse HEAD`), DNA `to`
    (`dna-digest.ts`, which is also the new `dnaSha256`) and core `to` with
-   `bun scripts/pilot/core-digest.ts <bundle-root> <commit>`: the Host
+   `bun extensions/bundle-memory/scripts/core-digest.ts <bundle-root> <commit>`: the Host
    derives that digest from the commit's tree under the new verified DNA,
    never from the working tree.
 4. Start once. Name every part whose stored binding differs from the
@@ -232,6 +232,18 @@ local observations, not provider delivery or inference success.
 
 ## Normal Haiku Zulip Pilot: screened local HTML
 
+> **Not in this host.** The screened and fictional HTML captures, the review
+> text scratch, the Pilot Review itinerary (`nativeReview.pilotItinerary`)
+> and its preview descriptor ran on host code of the fork's `bundle-memory`
+> branch (`src/screened-pilot-html.ts`, `src/fictional-pilot-capture.ts`,
+> `src/pilot-*.ts`, their wiring in `src/index.ts`, `src/headless.ts` and
+> `src/logging-adapter.ts`), which no extension hook carries. On a host built
+> from upstream with the extension hooks, the `CONNECTOME_*_PILOT_*`
+> variables do nothing, and the extension's recipe validator refuses a
+> recipe with `pilotItinerary: true` at start. Use a host built from the
+> fork's `bundle-memory` branch for them; this section and those below that
+> name them describe that host.
+
 Use [haiku-native-zulip-recipe.sample.json](haiku-native-zulip-recipe.sample.json)
 with the ordinary Host entrypoint and stock legacy Zulip connector. This is
 not the detached Kitchen recipe, the itinerary, or the inherited preview FD.
@@ -295,7 +307,7 @@ preview does not request either one.
    ```sh
    CONNECTOME_SCREENED_PILOT_MANIFEST=/private/pilot-capture/fictional.json \
    CONNECTOME_SCREENED_PILOT_HTML=/private/pilot-capture/screened.html \
-     /absolute/path/to/bun-1.4.3 src/index.ts recipes/pilots/bundle-memory/haiku-native-zulip-recipe.sample.json --headless
+     /absolute/path/to/bun-1.4.3 src/index.ts extensions/bundle-memory/pilots/haiku-native-zulip-recipe.sample.json --headless
    ```
 
 4. Have one human actor send ordinary messages with explicit personal mentions
@@ -551,14 +563,15 @@ on-disk core already holds a landed write) and repeats the
 replayed.
 
 Resuming is explicit and never dispatches a write or credits anything. Both
-steps below are Web UI socket messages accepted only from a session
-authenticated with the Web UI's configured `basicAuth` credentials; an
-observer (whatever its scopes) or an uncredentialed loopback session is
-refused, and there is deliberately no slash command for either (slash
-commands are reachable by a parent agent's fleet tool).
+steps below are the extension's Web UI routes, served only to a request
+authenticated with the Web UI's configured `basicAuth` credentials (a write
+also only from the console's own origin); an observer (whatever its scopes)
+or a Web UI without `basicAuth` is refused, and there is deliberately no
+slash command for either (slash commands are reachable by a parent agent's
+fleet tool).
 
-1. **Discover** (read-only): `request-memory-review-holds` is answered by
-   `memory-review-holds`, one entry per agent that has a durable hold: the
+1. **Discover** (read-only): `GET /ext/bundle-memory/review-holds` answers
+   `{ holds, truncated }`, one entry per agent that has a durable hold: the
    exact agent name, the bundle's pinned DNA manifest digest, the hold's one
    open operation ID, the plan ID, state and cause, whether the plan's writer
    was launched by this running Host process, the generations and reviewed
@@ -568,8 +581,9 @@ commands are reachable by a parent agent's fleet tool).
    listed as `readable: false` with no operation. At most 16 holds and 8
    operations per hold are listed. The read is not written to the operator
    log.
-2. **Reconcile**: `memory-review-reconcile` (`agent`, `bundleDnaSha256`,
-   `operationId`) is answered by `memory-review-reconcile-result`. The three
+2. **Reconcile**: `POST /ext/bundle-memory/review-reconcile` with the JSON
+   body `{ agent, bundleDnaSha256, operationId }` answers the result (its
+   `code`, fixed `text`, `resolved` and the operations' outcomes). The three
    values must name, exactly, the runtime agent, the bundle and the hold's
    **current** open operation (also the operation ID the
    `bundle-review-write-uncertain` notice carries); anything else is refused
@@ -577,14 +591,14 @@ commands are reachable by a parent agent's fleet tool).
    `BundleMemoryStrategy.reconcileReviewWriteHold(binding)` on the live
    agent.
 
-The working operator procedure is the client `scripts/memory-review-hold.ts`,
+The working operator procedure is the client `extensions/bundle-memory/scripts/memory-review-hold.ts`,
 run on a machine that can reach the Web UI, with the credentials in the
 environment (never in arguments):
 
 ```sh
 export WEBUI_URL=http://127.0.0.1:7340 WEBUI_USER=... WEBUI_PASS=...
-bun scripts/memory-review-hold.ts list
-bun scripts/memory-review-hold.ts reconcile \
+bun extensions/bundle-memory/scripts/memory-review-hold.ts list
+bun extensions/bundle-memory/scripts/memory-review-hold.ts reconcile \
   --agent <exact agent name> \
   --bundle-dna-sha256 <the pinned DNA manifest digest from your recipe> \
   --operation <operation ID from the notice>
@@ -1047,7 +1061,7 @@ from the Host tree of that build:
 
 ```bash
 cd "$DATA_DIR"   # the directory the service starts in
-bun <build>/app/scripts/pilot/preflight-bundle-memory.ts <cook-recipe.json> --admission-only --json
+bun <build>/app/extensions/bundle-memory/scripts/preflight-bundle-memory.ts <cook-recipe.json> --admission-only --json
 ```
 
 Run it as its own process, started in the directory the service starts in (a
@@ -1059,7 +1073,7 @@ resolves a relative recipe path, `DATA_DIR` and an overlay entry's `./` and
 `../` args against it; from anywhere else, or with another environment, it
 checks other files and values. There is no option to point it at another
 directory, and calling `runBundleMemoryPreflight` (in
-`scripts/pilot/preflight-bundle-memory-check.ts`) in-process with another
+`extensions/bundle-memory/scripts/preflight-bundle-memory-check.ts`) in-process with another
 working directory or a substitute `hostEnv` does not simulate a service: the
 verdict matches start only for the CLI run as above. `--data-dir` overrides
 `DATA_DIR` (default `./data`, from the working directory).

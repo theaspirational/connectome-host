@@ -145,12 +145,12 @@ def main():
     dna_files = ["dna/10-discipline.md", "dna/20-disclosure.md"]
     (skeleton / "dna").mkdir()
     for rel in dna_files:
-        blob = f'{host["commit"]}:recipes/pilots/bundle-memory/{rel}'
+        blob = f'{host["commit"]}:extensions/bundle-memory/pilots/{rel}'
         (skeleton / rel).write_bytes(git_bytes("-C", ROOT, "show", blob))
 
     bun = out / "inputs" / "objects" / pins["bun"]["sha256"] / pins["bun"]["input"]
     dna = subprocess.check_output(
-        [bun, "--no-env-file", ROOT / "scripts/pilot/dna-digest.ts", skeleton],
+        [bun, "--no-env-file", ROOT / "extensions/bundle-memory/scripts/dna-digest.ts", skeleton],
         env={"PATH": "/usr/bin:/bin", "HOME": str(out),
              "BUN_RUNTIME_TRANSPILER_CACHE_PATH": "0"}, text=True).strip()
     # One public scaffolding commit, zero prior memory rows or bundle history.

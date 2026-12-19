@@ -1,18 +1,19 @@
 #!/usr/bin/env bun
 /**
  * Operator client for a durable native Memory Review write hold
- * (bundle-memory). It is a client of the running Host's existing Web UI
- * socket and nothing else: it authenticates with that Web UI's configured
- * `basicAuth` credentials, reads the holds the Host lists, and (only when
- * asked, and only for the exact hold the operator named) sends the one
- * `memory-review-reconcile` action. It reads no bundle, store or state file,
- * starts nothing and writes nothing.
+ * (bundle-memory). It is a client of the running Host's Web UI and nothing
+ * else: it authenticates with that Web UI's configured `basicAuth`
+ * credentials, reads the holds the Host lists (GET
+ * /ext/bundle-memory/review-holds), and (only when asked, and only for the
+ * exact hold the operator named) sends the one reconciliation (POST
+ * /ext/bundle-memory/review-reconcile). It reads no bundle, store or state
+ * file, starts nothing and writes nothing.
  *
  *   WEBUI_URL=http://127.0.0.1:7340 WEBUI_USER=... WEBUI_PASS=... \
- *     bun scripts/memory-review-hold.ts list
+ *     bun extensions/bundle-memory/scripts/memory-review-hold.ts list
  *
  *   WEBUI_URL=... WEBUI_USER=... WEBUI_PASS=... \
- *     bun scripts/memory-review-hold.ts reconcile \
+ *     bun extensions/bundle-memory/scripts/memory-review-hold.ts reconcile \
  *       --agent <exact agent name> \
  *       --bundle-dna-sha256 <the recipe's pinned DNA manifest digest> \
  *       --operation <operation ID from the bundle-review-write-uncertain notice>
@@ -27,16 +28,17 @@
  * hold is not the current one: nothing was sent); 4 no connection, refused
  * credentials, or no answer. No answer is not an outcome: run `list` again.
  */
-import { randomUUID } from 'node:crypto';
 import {
   MEMORY_REVIEW_OP_OUTCOMES,
   MEMORY_REVIEW_OP_STATUSES,
   MEMORY_REVIEW_RECONCILE_TEXT,
+  REVIEW_HOLDS_ROUTE,
+  REVIEW_RECONCILE_ROUTE,
   type MemoryReviewHoldWire,
-  type MemoryReviewHoldsMessage,
+  type MemoryReviewHoldsAnswer,
   type MemoryReviewReconcileCode,
-  type MemoryReviewReconcileResultMessage,
-} from '../src/web/protocol.js';
+  type MemoryReviewReconcileResult,
+} from '../review-hold-routes.js';
 
 const SHA256_RE = /^[0-9a-f]{64}$/;
 const UUID_RE = /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/;
@@ -45,11 +47,9 @@ const DEFAULT_ANSWER_TIMEOUT_MS = 120_000;
 
 export class MemoryReviewClientError extends Error {}
 
-type Frame = Record<string, unknown>;
-
 export interface MemoryReviewHoldClient {
-  listHolds(): Promise<MemoryReviewHoldsMessage>;
-  reconcile(binding: { agent: string; bundleDnaSha256: string; operationId: string }): Promise<MemoryReviewReconcileResultMessage>;
+  listHolds(): Promise<MemoryReviewHoldsAnswer>;
+  reconcile(binding: { agent: string; bundleDnaSha256: string; operationId: string }): Promise<MemoryReviewReconcileResult>;
   close(): void;
 }
 
@@ -59,9 +59,8 @@ function shown(value: unknown, max = 128): string {
 }
 
 /**
- * Open one authenticated operator session on the Web UI socket. Rejects with
- * a fixed message when the socket cannot be opened or the session is not a
- * full (credentialed) one.
+ * A client of the Web UI's Memory Review routes as one authenticated
+ * operator. Rejects with a fixed message when the URL is not an http(s) one.
  */
 export async function openMemoryReviewHoldClient(opts: {
   url: string;
@@ -79,78 +78,61 @@ export async function openMemoryReviewHoldClient(opts: {
     throw new MemoryReviewClientError('WEBUI_URL must be an http or https URL');
   }
   const answerTimeoutMs = opts.answerTimeoutMs ?? DEFAULT_ANSWER_TIMEOUT_MS;
-  const wsUrl = `${base.protocol === 'https:' ? 'wss:' : 'ws:'}//${base.host}/ws`;
   const authorization = `Basic ${Buffer.from(`${opts.username}:${opts.password}`).toString('base64')}`;
-  const ws = new WebSocket(wsUrl, { headers: { origin: base.origin, authorization } } as never);
-  const frames: Frame[] = [];
-  let failure: string | null = null;
-  let wake: (() => void) | null = null;
-  const signal = () => { wake?.(); wake = null; };
-  ws.addEventListener('message', (event) => {
+  const aborts = new Set<AbortController>();
+
+  /** One request to an extension route; the JSON answer, or a fixed error. A timeout is not an answer. */
+  async function ask(route: string, init: { method: 'GET' | 'POST'; body?: unknown }): Promise<Record<string, unknown>> {
+    const abort = new AbortController();
+    aborts.add(abort);
+    const timer = setTimeout(() => abort.abort(), answerTimeoutMs);
+    let response: Response;
     try {
-      const frame = JSON.parse(String(event.data)) as unknown;
-      if (frame && typeof frame === 'object' && !Array.isArray(frame)) frames.push(frame as Frame);
-    } catch {
-      // Not a frame of this protocol.
-    }
-    signal();
-  });
-  ws.addEventListener('error', () => { failure ??= 'the Web UI socket could not be opened (wrong address, or the credentials were refused)'; signal(); });
-  ws.addEventListener('close', () => { failure ??= 'the Web UI socket closed'; signal(); });
-
-  /** The first frame the predicate accepts. A timeout or a closed socket rejects: neither is an answer. */
-  async function until(match: (frame: Frame) => boolean, scanned = 0): Promise<Frame> {
-    const deadline = Date.now() + answerTimeoutMs;
-    for (;;) {
-      for (; scanned < frames.length; scanned++) {
-        if (match(frames[scanned]!)) return frames[scanned]!;
-      }
-      if (failure) throw new MemoryReviewClientError(failure);
-      const left = deadline - Date.now();
-      if (left <= 0) throw new MemoryReviewClientError('no answer from the Host in time; that is not an outcome: list the holds again');
-      await new Promise<void>((resolve) => {
-        const timer = setTimeout(resolve, Math.min(left, 250));
-        wake = () => { clearTimeout(timer); resolve(); };
+      response = await fetch(new URL(`/ext/${route}`, base.origin), {
+        method: init.method,
+        // A write names the console's own origin, as the Web UI requires of one.
+        headers: {
+          authorization,
+          ...(init.method === 'POST' ? { origin: base.origin, 'content-type': 'application/json' } : {}),
+        },
+        ...(init.body !== undefined ? { body: JSON.stringify(init.body) } : {}),
+        signal: abort.signal,
+        redirect: 'error',
       });
+    } catch {
+      throw new MemoryReviewClientError(abort.signal.aborted
+        ? 'no answer from the Host in time; that is not an outcome: list the holds again'
+        : 'the Web UI could not be reached (wrong address, or the connection failed)');
+    } finally {
+      clearTimeout(timer);
+      aborts.delete(abort);
     }
-  }
-
-  let first: Frame;
-  try {
-    first = await until((f) => f.type === 'welcome' || f.type === 'observer-auth-required');
-  } catch (err) {
-    ws.close();
-    throw err;
-  }
-  if (first.type !== 'welcome') {
-    ws.close();
-    throw new MemoryReviewClientError('the Web UI did not accept the credentials as an operator session');
-  }
-
-  async function ask(message: Frame, answerType: string): Promise<Frame> {
-    const corrId = randomUUID();
-    const scanned = frames.length;
-    ws.send(JSON.stringify({ ...message, corrId }));
-    const answer = await until((f) => f.corrId === corrId && (f.type === answerType || f.type === 'error'), scanned);
-    if (answer.type === 'error') {
-      throw new MemoryReviewClientError(`the Host refused the request: ${shown(answer.message, 240).replace(/\?/g, ' ')}`);
+    if (response.status === 401) throw new MemoryReviewClientError('the Web UI did not accept the credentials as an operator session');
+    let answer: unknown;
+    try {
+      answer = await response.json();
+    } catch {
+      throw new MemoryReviewClientError('the Host answered with an unexpected shape');
     }
-    return answer;
+    const record = answer && typeof answer === 'object' && !Array.isArray(answer) ? answer as Record<string, unknown> : null;
+    if (!record) throw new MemoryReviewClientError('the Host answered with an unexpected shape');
+    if (!response.ok) {
+      throw new MemoryReviewClientError(`the Host refused the request: ${shown(record.error ?? response.status, 240).replace(/\?/g, ' ')}`);
+    }
+    return record;
   }
 
   return {
     async listHolds() {
-      const answer = await ask({ type: 'request-memory-review-holds' }, 'memory-review-holds');
+      const answer = await ask(REVIEW_HOLDS_ROUTE, { method: 'GET' });
       if (!Array.isArray(answer.holds)) throw new MemoryReviewClientError('the Host answered with an unexpected shape');
-      return answer as unknown as MemoryReviewHoldsMessage;
+      return answer as unknown as MemoryReviewHoldsAnswer;
     },
     async reconcile(binding) {
-      const answer = await ask({ type: 'memory-review-reconcile', ...binding }, 'memory-review-reconcile-result');
-      return answer as unknown as MemoryReviewReconcileResultMessage;
+      return await ask(REVIEW_RECONCILE_ROUTE, { method: 'POST', body: binding }) as unknown as MemoryReviewReconcileResult;
     },
     close() {
-      failure ??= 'the Web UI socket closed';
-      ws.close();
+      for (const abort of aborts) abort.abort();
     },
   };
 }
@@ -178,7 +160,7 @@ export function renderHold(hold: MemoryReviewHoldWire): string[] {
   return lines;
 }
 
-export function renderResult(result: MemoryReviewReconcileResultMessage): string[] {
+export function renderResult(result: MemoryReviewReconcileResult): string[] {
   const code: MemoryReviewReconcileCode =
     typeof result.code === 'string' && Object.hasOwn(MEMORY_REVIEW_RECONCILE_TEXT, result.code) ? result.code : 'unclassified';
   const resolved = result.resolved === true && code === 'reconciled';
