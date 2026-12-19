@@ -1,0 +1,74 @@
+/**
+ * Ordinary-turn transport for this pilot, intentionally not a general MCP
+ * proxy. Preserve pinned OKFy's initialize/list replies and their order; no
+ * write RPC can reach its tools. AF's real routing and discovery stay in use.
+ */
+import { spawn } from 'node:child_process';
+import { createInterface } from 'node:readline';
+import { scopedRead } from './notes-scope.js';
+
+const [, , command, root] = process.argv;
+if (!command || !root) throw new Error('Missing bundle-memory stdio launcher or root');
+const child = spawn(command, ['serve', root], { stdio: ['pipe', 'pipe', 'inherit'] });
+child.stdout.pipe(process.stdout, { end: false });
+const lines = createInterface({ input: process.stdin, crlfDelay: Infinity });
+let closing = false;
+function stop() {
+  if (closing) return;
+  closing = true;
+  lines.close();
+  process.stdin.pause();
+  child.stdin.end();
+  child.kill('SIGTERM');
+  const timer = setTimeout(() => child.kill('SIGKILL'), 1000);
+  timer.unref();
+}
+process.once('SIGTERM', stop);
+process.once('SIGINT', stop);
+lines.once('close', stop);
+child.stdin.on('error', stop);
+child.once('error', () => { process.exitCode = 1; stop(); });
+child.once('close', code => { if (!closing) process.exitCode = code || 1; stop(); });
+
+function reply(id: unknown, text: string, isError = false) {
+  if (id !== undefined) process.stdout.write(JSON.stringify({
+    jsonrpc: '2.0', id, result: { isError, content: [{ type: 'text', text }] },
+  }) + '\n');
+}
+
+for await (const line of lines) {
+  if (closing) break;
+  let request;
+  try { request = JSON.parse(line); } catch { continue; }
+  if (!request || request.jsonrpc !== '2.0') continue;
+  switch (request.method) {
+    case 'initialize':
+    case 'notifications/initialized':
+    case 'ping':
+    case 'tools/list':
+      child.stdin.write(JSON.stringify(request) + '\n');
+      break;
+    case 'tools/call': {
+      try {
+        const { name, arguments: input = {} } = request.params ?? {};
+        if (!input || typeof input !== 'object' || Array.isArray(input)) throw new Error('Expected object arguments');
+        const result = scopedRead(root, name, input);
+        if (result === undefined) {
+          // Pass only the one checked read, never an extra state/instance
+          // field or model-provided authorization.
+          child.stdin.write(JSON.stringify({
+            jsonrpc: '2.0', id: request.id, method: 'tools/call', params: { name: 'okfy_show', arguments: input },
+          }) + '\n');
+        } else reply(request.id, JSON.stringify(result));
+      } catch (error) {
+        reply(request.id, error instanceof Error && error.message.startsWith('Bundle memory:')
+          ? error.message : 'Bundle memory: scoped read refused; no bundle operation was dispatched', true);
+      }
+      break;
+    }
+    default:
+      if (request.id !== undefined) process.stdout.write(JSON.stringify({
+        jsonrpc: '2.0', id: request.id, error: { code: -32601, message: 'Not available through the bundle-memory pilot' },
+      }) + '\n');
+  }
+}

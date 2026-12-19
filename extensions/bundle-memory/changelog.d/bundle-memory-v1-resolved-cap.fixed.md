@@ -1,0 +1,1 @@
+- Bundle Memory v1 now enforces the pressure attempt cap when constructed directly from resolved config: an omitted cap uses the same local fallback as a recipe, and invalid values are rejected. Clearing a Review write stop now reports when ordinary admission pressure still holds the turn.

@@ -1,0 +1,79 @@
+/**
+ * Why the Memory Review that makes a write started: the Host's own fact, fixed at the start of the pass.
+ * Never the model's words, and never guessed: a start the Host cannot name is `unknown`.
+ *
+ * Kept once in the write journal of a plan (types.ts, ReviewWriteJournal.origin), so that every operation of
+ * the plan has the same one, and sent to OKFy as the `note` of each write: one fixed line built here from the
+ * record alone, so that the same record always gives the same request.
+ */
+export const REVIEW_WRITE_TRIGGERS = ['early', 'cache-ttl', 'quiet', 'context-full', 'gap', 'manual', 'proactive', 'unknown'] as const;
+export type ReviewWriteTrigger = typeof REVIEW_WRITE_TRIGGERS[number];
+/**
+ * The triggers every OKFy that takes `write_origin` knows. A later one (`quiet`) goes as the structured field only
+ * to an OKFy whose `okfy_write` lists it (okfy.ts, okfyWriteTakesOrigin); to any other, the write carries the
+ * `note` alone, so an older OKFy never refuses the write for a word it does not know.
+ */
+export const FIRST_REVIEW_WRITE_TRIGGERS: readonly ReviewWriteTrigger[] = ['early', 'cache-ttl', 'context-full', 'gap', 'manual', 'proactive', 'unknown'];
+
+export interface ReviewWriteOrigin {
+  /**
+   * early: idle with the window filling (`idle-window-fill`). cache-ttl: idle before the cache TTL ends
+   * (`idle-cache-ttl`). quiet: idle after a long quiet (`idle-quiet`, v1IdleReview.quietAfterMs). context-full: the context start, the recovery of a held turn (`context-limit`), or
+   * the Review of a rollover that has no safe cut. gap: a late Review of a gap of the timeline. manual: an
+   * explicit request. proactive: the Review outside the native pass, started by its own schedule (proactiveReview,
+   * removed; kept so a journal written before can still be read). unknown:
+   * none of these could be named.
+   */
+  trigger: ReviewWriteTrigger;
+  /** `gap` only, and always then: the number of the timeline entry. */
+  gap?: number;
+  /**
+   * The bounds of the source: the first and last sequence of the stretch of Chronicle the pass is about (for
+   * a gap, the gap's own bounds). Not a claim that every row between them was read: a late pass may read its
+   * stretch shortened. Both or neither; left out when the Host has no reliable bounds.
+   */
+  fromSequence?: number;
+  throughSequence?: number;
+}
+
+const whole = (value: unknown): value is number => Number.isSafeInteger(value) && (value as number) >= 0;
+
+/**
+ * True for a record this Host could have written: a trigger of the closed list; `gap` exactly when the
+ * trigger is `gap`; the bounds both or neither, whole numbers, first not after last; no other field.
+ */
+export function isReviewWriteOrigin(value: unknown): value is ReviewWriteOrigin {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
+  const o = value as Record<string, unknown>;
+  if (typeof o.trigger !== 'string' || !(REVIEW_WRITE_TRIGGERS as readonly string[]).includes(o.trigger)) return false;
+  const gap = o.trigger === 'gap';
+  const bounds = 'fromSequence' in o || 'throughSequence' in o;
+  const allowed = ['trigger', ...(gap ? ['gap'] : []), ...(bounds ? ['fromSequence', 'throughSequence'] : [])];
+  const keys = Object.keys(o);
+  if (keys.length !== allowed.length || !allowed.every(key => keys.includes(key))) return false;
+  if (gap && !whole(o.gap)) return false;
+  return !bounds || (whole(o.fromSequence) && whole(o.throughSequence) && o.fromSequence <= o.throughSequence);
+}
+
+/**
+ * The record as OKFy's `okfy_write` takes it in its field `write_origin` (OKFy's okfy-label-2): OKFy checks it
+ * against its own closed list and forms the commit subject from it (`memory(cache-ttl): ...`,
+ * `memory(gap #3): ...`), with the bounds in a trailer. From the record alone; undefined for no record or
+ * one that is not valid. Sent only to an OKFy that lists the field (okfy.ts, okfyWriteTakesOrigin).
+ */
+export function reviewWriteWire(origin: ReviewWriteOrigin | undefined): Record<string, unknown> | undefined {
+  if (origin === undefined || !isReviewWriteOrigin(origin)) return undefined;
+  return {
+    kind: 'memory-review',
+    trigger: origin.trigger,
+    ...(origin.gap !== undefined ? { gap: origin.gap } : {}),
+    ...(origin.fromSequence !== undefined ? { seq: [origin.fromSequence, origin.throughSequence] } : {}),
+  };
+}
+
+/** The fixed `note` line of a write, from its record alone; undefined for no record or one that is not valid. */
+export function reviewWriteNote(origin: ReviewWriteOrigin | undefined): string | undefined {
+  if (origin === undefined || !isReviewWriteOrigin(origin)) return undefined;
+  const label = origin.trigger === 'gap' ? `gap#${origin.gap}` : origin.trigger;
+  return `review=${label}` + (origin.fromSequence !== undefined ? ` seq=${origin.fromSequence}-${origin.throughSequence}` : '');
+}

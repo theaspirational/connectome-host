@@ -1,0 +1,639 @@
+import {
+  existsSync,
+  lstatSync,
+  readdirSync,
+  readFileSync,
+  realpathSync,
+} from 'node:fs';
+import { createHash } from 'node:crypto';
+import { spawnSync } from 'node:child_process';
+import { isUtf8 } from 'node:buffer';
+import { isAbsolute, join, normalize, relative, resolve, sep } from 'node:path';
+import { DnaLayoutError, readDnaManifest } from './dna-manifest.js';
+import type {
+  CoreSnapshot,
+  DnaVerificationResult,
+  ResolvedBundleMemoryConfig,
+} from './types.js';
+
+function sha256Hex(text: string): string {
+  return createHash('sha256').update(text, 'utf8').digest('hex');
+}
+
+function isWithinRoot(rootReal: string, candidateReal: string): boolean {
+  const rel = relative(rootReal, candidateReal);
+  return rel === '' || (!rel.startsWith('..') && !isAbsolute(rel));
+}
+
+function normalizeRelativePath(p: string): string {
+  return normalize(p).replace(/\\/g, '/').replace(/^\/+/, '');
+}
+
+/**
+ * Check every path segment from bundleRoot down to targetPath to reject
+ * symlinks and path traversal escapes.
+ */
+function checkNoSymlinkEscape(
+  bundleRootReal: string,
+  targetAbs: string,
+): { ok: true; realPath: string } | { ok: false; code: 'missing' | 'symlink' | 'escape'; reason: string } {
+  const rel = relative(bundleRootReal, targetAbs);
+  if (rel.startsWith('..') || isAbsolute(rel)) {
+    return { ok: false, code: 'escape', reason: `path "${targetAbs}" escapes bundle root "${bundleRootReal}"` };
+  }
+  const segments = rel ? rel.split(sep).filter(Boolean) : [];
+  let cursor = bundleRootReal;
+  for (const seg of segments) {
+    cursor = join(cursor, seg);
+    if (!existsSync(cursor)) {
+      return { ok: false, code: 'missing', reason: `path "${rel}" does not exist in bundle` };
+    }
+    const lst = lstatSync(cursor);
+    if (lst.isSymbolicLink()) {
+      return { ok: false, code: 'symlink', reason: `path "${rel}" traverses a symbolic link at "${seg}"` };
+    }
+  }
+  const realPath = realpathSync(targetAbs);
+  if (!isWithinRoot(bundleRootReal, realPath)) {
+    return { ok: false, code: 'escape', reason: `resolved path "${realPath}" escapes bundle root` };
+  }
+  return { ok: true, realPath };
+}
+
+function collectFilesSorted(
+  bundleRootReal: string,
+  dirAbs: string,
+): Array<{ absPath: string; relativePath: string }> {
+  const out: Array<{ absPath: string; relativePath: string }> = [];
+  if (!existsSync(dirAbs)) return out;
+  const check = checkNoSymlinkEscape(bundleRootReal, dirAbs);
+  if (!check.ok) {
+    throw new Error(`Unsafe directory in bundle: ${check.reason}`);
+  }
+  const entries = readdirSync(dirAbs, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name));
+  for (const entry of entries) {
+    if (entry.name === '.git' || entry.name.startsWith('.')) continue;
+    const childAbs = join(dirAbs, entry.name);
+    const lst = lstatSync(childAbs);
+    if (lst.isSymbolicLink()) {
+      throw new Error(`Refusing symbolic link inside bundle: ${relative(bundleRootReal, childAbs)}`);
+    }
+    if (lst.isDirectory()) {
+      out.push(...collectFilesSorted(bundleRootReal, childAbs));
+    } else if (lst.isFile()) {
+      const real = realpathSync(childAbs);
+      if (!isWithinRoot(bundleRootReal, real)) {
+        throw new Error(`File escapes bundle root: ${childAbs}`);
+      }
+      out.push({
+        absPath: childAbs,
+        relativePath: normalizeRelativePath(relative(bundleRootReal, childAbs)),
+      });
+    }
+  }
+  return out;
+}
+
+/**
+ * Order core files as `loadCoreSnapshot` reads them from disk (each directory
+ * level by name), so a snapshot rebuilt from a file list has the digest the
+ * same files have when read from the bundle.
+ */
+export function orderCoreFiles<T extends { relativePath: string }>(files: readonly T[]): T[] {
+  return [...files].sort((a, b) => {
+    const left = a.relativePath.split('/');
+    const right = b.relativePath.split('/');
+    for (let i = 0; i < Math.min(left.length, right.length); i++) {
+      const order = left[i]!.localeCompare(right[i]!);
+      if (order !== 0) return order;
+    }
+    return left.length - right.length;
+  });
+}
+
+/**
+ * The Markdown body of a concept file, split exactly where pinned OKFy's
+ * `frontmatter.parse` splits it: a file that starts with `---\n` ends its
+ * frontmatter at the first `\n---\n` (or a final `\n---`). A file without
+ * that shape is returned whole, so nothing is dropped that OKFy would not
+ * read as metadata. The YAML itself is not parsed or judged here.
+ */
+export function conceptBody(content: string): string {
+  if (!content.startsWith('---\n')) return content;
+  const end = content.indexOf('\n---\n', 4);
+  if (end !== -1) return content.slice(end + 5);
+  return content.replace(/\n+$/, '').endsWith('\n---') ? '' : content;
+}
+
+/**
+ * Bind paths and untrimmed contents, not just the lossy prompt rendering:
+ * the digest is over every file's full bytes (frontmatter included), while
+ * the prompt text carries each concept's heading and Markdown body only.
+ * OKFy's frontmatter (type, title, description, identity, generated,
+ * evidence) stays on disk and in the digest, and is read in full by an
+ * exact-ID show; it is not repeated into every ordinary request.
+ */
+export function snapshot(files: CoreSnapshot['files']): CoreSnapshot {
+  const text = files.map(f => `## ${f.relativePath}\n${conceptBody(f.content).replace(/^\n+/, '').trimEnd()}`).join('\n\n');
+  const sha256 = sha256Hex(JSON.stringify(files.map(f => [f.relativePath, f.content])));
+  return { text, sha256, files };
+}
+
+/** One file under the core directory as raw bytes (path relative to the bundle root). */
+export interface CoreFileBytes {
+  relativePath: string;
+  bytes: Buffer;
+}
+
+/**
+ * A core file's text as the core snapshot holds it, or null when the file is
+ * a copy of the verified DNA (never duplicated inside core injection).
+ * Throws on invalid UTF-8.
+ */
+function coreFileText(relativePath: string, bytes: Buffer, normalizedDna: string | undefined): string | null {
+  if (!isUtf8(bytes)) throw new Error(`Invalid UTF-8 in ${relativePath}`);
+  const content = bytes.toString('utf8');
+  return normalizedDna && content.includes(normalizedDna) ? null : content;
+}
+
+export class BundleStore {
+  readonly rootPath: string;
+  /** The bundle's writable directories: always core/ and notes/. */
+  readonly coreRelDir = 'core';
+  readonly notesRelDir = 'notes';
+  readonly dnaSha256: string;
+
+  constructor(config: Pick<ResolvedBundleMemoryConfig, 'bundlePath' | 'dnaSha256'>) {
+    this.rootPath = resolve(config.bundlePath);
+    this.dnaSha256 = config.dnaSha256;
+  }
+
+  loadVerifiedDna(): DnaVerificationResult {
+    try {
+      const manifest = readDnaManifest(this.rootPath);
+      if (manifest.sha256 !== this.dnaSha256) {
+        return {
+          ok: false,
+          code: 'hash_mismatch',
+          reason: `protected DNA manifest mismatch (expected ${this.dnaSha256}, got ${manifest.sha256})`,
+        };
+      }
+      return { ok: true, ...manifest };
+    } catch (err) {
+      const code = err instanceof DnaLayoutError ? err.code
+        : (err as NodeJS.ErrnoException)?.code === 'ENOENT' ? 'missing' : 'unreadable';
+      return { ok: false, code, reason: err instanceof Error ? err.message : String(err) };
+    }
+  }
+
+  /**
+   * Load the current `core/` hierarchy deterministically.
+   * Omit accidental copies of the full verified DNA text from the core pack.
+   */
+  loadCoreSnapshot(verifiedDnaText?: string): CoreSnapshot {
+    if (!existsSync(this.rootPath)) {
+      return snapshot([]);
+    }
+    const rootReal = realpathSync(this.rootPath);
+    const coreAbs = resolve(rootReal, this.coreRelDir);
+    if (!existsSync(coreAbs)) {
+      return snapshot([]);
+    }
+    const collected = collectFilesSorted(rootReal, coreAbs);
+    const files: Array<{ relativePath: string; content: string }> = [];
+    const normalizedDna = verifiedDnaText?.trim();
+
+    for (const f of collected) {
+      const content = coreFileText(f.relativePath, readFileSync(f.absPath), normalizedDna);
+      if (content !== null) files.push({ relativePath: f.relativePath, content });
+    }
+    return snapshot(files);
+  }
+
+  /**
+   * sha256 of a writable concept's file bytes as they are on disk, or
+   * `absent`. A digest only: reconciliation never reads a note's text into
+   * the Host. Throws on a symlink, an escape or anything but a regular file.
+   */
+  conceptFileDigest(conceptId: string): string {
+    if (!/^(?:core|notes)(?:\/[a-z0-9][a-z0-9_-]*)+$/.test(conceptId)) {
+      throw new Error('Expected a canonical core/ or notes/ concept ID');
+    }
+    return this.worktreeFileDigest(`${conceptId}.md`);
+  }
+
+  /**
+   * nativeReview.v1IdleReview.fold: the head of a notes/ concept's file as it is on disk, up to and including its
+   * frontmatter's closing `---` line, for the idle pass's task list (which timeline pages are folded). Null when the
+   * file is absent, not UTF-8, or has no frontmatter block within the first `maxChars` characters. The body is
+   * never returned. Throws on a symlink, an escape or anything but a regular file.
+   */
+  conceptFrontmatter(conceptId: string, maxChars = 16_384): string | null {
+    if (!/^notes(?:\/[a-z0-9][a-z0-9_-]*)+$/.test(conceptId)) throw new Error('Expected a canonical notes/ concept ID');
+    const bytes = this.regularFileBytes(`${conceptId}.md`);
+    if (bytes === null) return null;
+    const head = bytes.subarray(0, maxChars + 8);
+    const text = head.toString('utf8');
+    if (!text.startsWith('---\n')) return null;
+    const close = text.indexOf('\n---', 3);
+    if (close < 0 || close > maxChars) return null;
+    const end = text.slice(close + 4, close + 5);
+    if (end !== '' && end !== '\n') return null;
+    const front = text.slice(0, close + 4);
+    // Bytes that are not UTF-8 decode as U+FFFD; the block itself must be whole UTF-8.
+    if (front.includes('\uFFFD')) return null;
+    return `${front}\n`;
+  }
+
+  /** Bytes of a regular file inside the bundle, or null when it does not exist. Throws on a symlink, an escape or a non-file. */
+  private regularFileBytes(relativePath: string): Buffer | null {
+    if (!existsSync(this.rootPath)) return null;
+    const rootReal = realpathSync(this.rootPath);
+    const check = checkNoSymlinkEscape(rootReal, resolve(rootReal, relativePath));
+    if (!check.ok) {
+      if (check.code === 'missing') return null;
+      throw new Error(`Unsafe path in bundle: ${check.reason}`);
+    }
+    if (!lstatSync(check.realPath).isFile()) throw new Error(`Bundle path is not a regular file: ${relativePath}`);
+    return readFileSync(check.realPath);
+  }
+
+  /** sha256 of a bundle file's working-tree bytes, or `absent`. */
+  worktreeFileDigest(relativePath: string): string {
+    const bytes = this.regularFileBytes(relativePath);
+    return bytes === null ? 'absent' : createHash('sha256').update(bytes).digest('hex');
+  }
+
+  /**
+   * The concept types the bundle declares (`types` in the frontmatter of
+   * `meta/extraction-plan.md`, the declaration pinned OKFy enforces as
+   * E_UNKNOWN_TYPE), or null when there is no such declaration or it is not
+   * in the plain form read here. Read for Review guidance only; OKFy stays
+   * the authority on every write.
+   */
+  declaredConceptTypes(): string[] | null {
+    const bytes = this.regularFileBytes(EXTRACTION_PLAN);
+    if (bytes === null || bytes.length > 256 * 1024 || !isUtf8(bytes)) return null;
+    return parseDeclaredConceptTypes(bytes.toString('utf8'));
+  }
+
+  /**
+   * OKFy's direct-write receipt rows for the given operation IDs in the
+   * WORKING-TREE ledger (`meta/memory.jsonl`). A row here is not proof of a
+   * commit: reconciliation uses it only to detect an uncommitted effect.
+   * An unreadable or malformed ledger throws, so that a caller never reads
+   * "no receipt" from a ledger it could not read.
+   */
+  readDirectReceipts(operationIds: ReadonlySet<string>): DirectReceiptRow[] {
+    const bytes = this.regularFileBytes(MEMORY_LEDGER);
+    return bytes === null ? [] : parseDirectReceipts(bytes, operationIds);
+  }
+
+  /**
+   * Read-only git plumbing in the bundle's own repository. No index or
+   * working-tree command, no hooks, no external diff, no user or system
+   * configuration, no optional locks. Any failure throws.
+   */
+  private git(args: readonly string[]): Buffer {
+    const rootReal = realpathSync(this.rootPath);
+    const marker = lstatSync(join(rootReal, '.git'), { throwIfNoEntry: false });
+    if (!marker || marker.isSymbolicLink() || !marker.isDirectory()) {
+      throw new Error('The bundle is not a standalone git repository');
+    }
+    const result = spawnSync('git', [
+      '--no-replace-objects', '--no-optional-locks',
+      '-c', 'core.fsmonitor=false', '-c', 'log.showSignature=false',
+      '-C', rootReal, ...args,
+    ], {
+      env: {
+        PATH: process.env.PATH ?? '/usr/bin:/bin',
+        GIT_CONFIG_NOSYSTEM: '1',
+        GIT_CONFIG_GLOBAL: '/dev/null',
+        GIT_OPTIONAL_LOCKS: '0',
+        GIT_TERMINAL_PROMPT: '0',
+        LC_ALL: 'C',
+      },
+      timeout: 15_000,
+      maxBuffer: 256 * 1024 * 1024,
+      windowsHide: true,
+    });
+    if (result.error || result.status !== 0) {
+      throw new Error(`git ${args[0]} failed in the bundle repository`);
+    }
+    return result.stdout;
+  }
+
+  /** The bundle repository's committed HEAD (a full object ID). Throws when the bundle is not its own repository. */
+  gitHead(): string {
+    const rootReal = realpathSync(this.rootPath);
+    const top = this.git(['rev-parse', '--show-toplevel']).toString('utf8').replace(/\n$/, '');
+    if (top !== rootReal) throw new Error('The bundle is not the top level of its own git repository');
+    const head = this.git(['rev-parse', '--verify', 'HEAD^{commit}']).toString('ascii').trim();
+    if (!COMMIT_RE.test(head)) throw new Error('The bundle repository has no readable HEAD commit');
+    return head;
+  }
+
+  /**
+   * Every file the tree of `commit` holds under the core directory, with its
+   * blob bytes: the complete committed inventory, dot files and copies of the
+   * DNA included (they are filtered only by `committedCoreSnapshot`). Read
+   * from the immutable commit, never from the working tree. Throws on a
+   * symlink, a submodule or anything but a regular-file blob.
+   */
+  committedCoreFiles(commit: string): CoreFileBytes[] {
+    if (!COMMIT_RE.test(commit)) throw new Error('Expected a full commit ID');
+    const dir = normalizeRelativePath(this.coreRelDir).replace(/\/+$/, '');
+    const listed = this.git(['ls-tree', '-r', '-z', '--full-tree', commit, '--', `${dir}/`]).toString('utf8')
+      .split('\0').filter(Boolean);
+    return listed.map(line => {
+      const match = /^(100644|100755) blob ([0-9a-f]{40,64})\t(.+)$/.exec(line);
+      if (!match || !match[3]!.startsWith(`${dir}/`)) throw new Error('The committed core holds an entry that is not a regular file');
+      return { relativePath: match[3]!, bytes: this.git(['cat-file', 'blob', match[2]!]) };
+    });
+  }
+
+  /**
+   * The core snapshot the Host would read from disk if the working tree were
+   * exactly `files` (as `committedCoreFiles` gives them): dot names below the
+   * core directory left out, UTF-8 required, copies of the verified DNA left
+   * out, in disk order.
+   */
+  coreSnapshotOfFiles(files: readonly CoreFileBytes[], verifiedDnaText?: string): CoreSnapshot {
+    const dir = normalizeRelativePath(this.coreRelDir).replace(/\/+$/, '');
+    const normalizedDna = verifiedDnaText?.trim();
+    const kept: Array<{ relativePath: string; content: string }> = [];
+    for (const f of files) {
+      if (!f.relativePath.startsWith(`${dir}/`)) throw new Error(`Not a core file: ${f.relativePath}`);
+      // As collectFilesSorted: any dot name below the core directory is skipped.
+      if (f.relativePath.slice(dir.length + 1).split('/').some(seg => seg.startsWith('.'))) continue;
+      const content = coreFileText(f.relativePath, f.bytes, normalizedDna);
+      if (content !== null) kept.push({ relativePath: f.relativePath, content });
+    }
+    return snapshot(orderCoreFiles(kept));
+  }
+
+  /**
+   * sha256 of every regular file on disk under the core directory, keyed by
+   * bundle-relative path: the complete raw inventory, including dot files,
+   * untracked or ignored files and copies of the DNA that the core snapshot
+   * leaves out. Empty when the directory does not exist. Throws on a
+   * symlink, an escape or anything but a directory or regular file.
+   */
+  rawCoreInventory(): Map<string, string> {
+    const out = new Map<string, string>();
+    if (!existsSync(this.rootPath)) return out;
+    const rootReal = realpathSync(this.rootPath);
+    const coreAbs = resolve(rootReal, this.coreRelDir);
+    if (!existsSync(coreAbs)) return out;
+    const check = checkNoSymlinkEscape(rootReal, coreAbs);
+    if (!check.ok) throw new Error(`Unsafe core directory: ${check.reason}`);
+    const walk = (dirAbs: string): void => {
+      for (const entry of readdirSync(dirAbs, { withFileTypes: true })) {
+        const childAbs = join(dirAbs, entry.name);
+        const rel = normalizeRelativePath(relative(rootReal, childAbs));
+        const lst = lstatSync(childAbs);
+        if (lst.isSymbolicLink()) throw new Error(`Symbolic link in core: ${rel}`);
+        if (lst.isDirectory()) walk(childAbs);
+        else if (lst.isFile()) out.set(rel, createHash('sha256').update(readFileSync(childAbs)).digest('hex'));
+        else throw new Error(`Not a regular file in core: ${rel}`);
+      }
+    };
+    if (!lstatSync(coreAbs).isDirectory()) throw new Error('The core path is not a directory');
+    walk(coreAbs);
+    return out;
+  }
+
+  /** Bytes of a regular-file blob at a commit, or null when the tree has no such entry. */
+  private committedBlob(commit: string, relativePath: string): Buffer | null {
+    if (!COMMIT_RE.test(commit)) throw new Error('Expected a full commit ID');
+    const entry = this.git(['ls-tree', '-z', commit, '--', relativePath]).toString('utf8');
+    if (entry === '') return null;
+    const match = /^(100644|100755) blob ([0-9a-f]{40,64})\t([^\0]+)\0$/.exec(entry);
+    if (!match || match[3] !== relativePath) throw new Error(`Committed ${relativePath} is not a regular file`);
+    return this.git(['cat-file', 'blob', match[2]!]);
+  }
+
+  /** sha256 of a file's bytes as committed at `commit`, or `absent`. */
+  committedFileDigest(commit: string, relativePath: string): string {
+    const bytes = this.committedBlob(commit, relativePath);
+    return bytes === null ? 'absent' : createHash('sha256').update(bytes).digest('hex');
+  }
+
+  /** UTF-8 text of a regular file as committed at `commit`, or null when the tree has no such entry. Throws on anything else. */
+  committedFileText(commit: string, relativePath: string): string | null {
+    const bytes = this.committedBlob(commit, relativePath);
+    if (bytes === null) return null;
+    if (!isUtf8(bytes)) throw new Error('A committed bundle file is not valid UTF-8');
+    return bytes.toString('utf8');
+  }
+
+  /**
+   * Committed proof of one direct write, read from first-parent history of
+   * `head` only (never from working-tree bytes). It is the proof the pinned
+   * OKFy itself verifies (`evolution.Operation.verify`): exactly one commit
+   * carrying `Okfy-Operation: <id>`, whose single parent's ledger is a prefix
+   * of its own, whose appended rows hold exactly one accepted agent-direct
+   * receipt for this operation and concept, whose concept blobs before and
+   * after equal the receipt's base and version, and which changes only that
+   * concept, `log.md` and the ledger. `alsoChanged`: the other pages the
+   * same operation rewrote (an idle Review delete's backlinks), each with its
+   * own receipt row and transition in that commit; a deleted page's version
+   * is `absent`.
+   *  - none: no commit and no committed receipt row names the operation;
+   *  - committed: the proof holds;
+   *  - invalid: anything else (never read as "not landed").
+   */
+  committedDirectWrite(head: string, operationId: string, conceptId: string,
+                       alsoChanged: readonly string[] = []): CommittedOperationEvidence {
+    if (!OPERATION_RE.test(operationId)) throw new Error('Expected a lowercase hyphenated operation UUID');
+    if (!CONCEPT_RE.test(conceptId)) throw new Error('Expected a canonical core/ or notes/ concept ID');
+    if (alsoChanged.some(id => !CONCEPT_RE.test(id) || id === conceptId) || new Set(alsoChanged).size !== alsoChanged.length) {
+      throw new Error('Expected distinct canonical concept IDs beside the operation target');
+    }
+    if (!COMMIT_RE.test(head)) throw new Error('Expected a full commit ID');
+    const invalid = (reason: string): CommittedOperationEvidence => ({ kind: 'invalid', reason });
+    const only = new Set([operationId]);
+    const headLedger = this.committedBlob(head, MEMORY_LEDGER);
+    const headRows = headLedger === null ? [] : parseDirectReceipts(headLedger, only);
+    const commits = this.git(['rev-list', '--first-parent', '--fixed-strings',
+      `--grep=Okfy-Operation: ${operationId}`, head]).toString('ascii').split('\n').filter(Boolean);
+    if (commits.length === 0) {
+      return headRows.length === 0 ? { kind: 'none' } : invalid('a committed receipt row has no operation commit');
+    }
+    if (commits.length !== 1 || !COMMIT_RE.test(commits[0]!)) return invalid('ambiguous operation commits');
+    const commit = commits[0]!;
+    const raw = this.git(['cat-file', 'commit', commit]).toString('utf8');
+    const split = raw.indexOf('\n\n');
+    if (split < 0) return invalid('unreadable operation commit');
+    const parents = raw.slice(0, split).split('\n').filter(line => line.startsWith('parent '));
+    if (parents.length !== 1) return invalid('operation commit does not have exactly one parent');
+    const parent = parents[0]!.slice('parent '.length);
+    if (!COMMIT_RE.test(parent)) return invalid('unreadable operation commit parent');
+    const markers = raw.slice(split + 2).split('\n').filter(line => line.startsWith('Okfy-Operation:'));
+    if (markers.length !== 1 || markers[0] !== `Okfy-Operation: ${operationId}`) {
+      return invalid('operation marker does not identify a unique receipt');
+    }
+    const before = this.committedBlob(parent, MEMORY_LEDGER) ?? Buffer.alloc(0);
+    const after = this.committedBlob(commit, MEMORY_LEDGER);
+    if (after === null || after.length <= before.length || !after.subarray(0, before.length).equals(before)) {
+      return invalid('receipt ledger is not append-only at the operation commit');
+    }
+    const rows = parseDirectReceipts(after.subarray(before.length), only);
+    // One row for the target, and one for each page the same operation rewrote (a delete's backlinks).
+    const targets = [conceptId, ...alsoChanged];
+    if (rows.length !== targets.length || headRows.length !== targets.length) {
+      return invalid('not exactly the expected committed receipt rows');
+    }
+    let row: DirectReceiptRow | undefined;
+    for (const target of targets) {
+      const own = rows.filter(r => r.target === target);
+      if (own.length !== 1 || !own[0]!.accepted) return invalid('unexpected receipt target or origin');
+      if (this.committedFileDigest(parent, `${target}.md`) !== own[0]!.baseSha256 ||
+          this.committedFileDigest(commit, `${target}.md`) !== own[0]!.sha256) {
+        return invalid('receipt does not match the committed concept transition');
+      }
+      if (target === conceptId) row = own[0]!;
+    }
+    if (!row) return invalid('unexpected receipt target or origin');
+    const changed = this.git(['diff-tree', '-r', '--no-renames', '--no-commit-id', '--name-only', '-z', parent, commit])
+      .toString('utf8').split('\0').filter(Boolean).sort();
+    const expected = [...targets.map(target => `${target}.md`), 'log.md', MEMORY_LEDGER].sort();
+    if (changed.length !== expected.length || changed.some((path, i) => path !== expected[i])) {
+      return invalid('operation commit changes other paths');
+    }
+    return { kind: 'committed', commit, parent, baseSha256: row.baseSha256, sha256: row.sha256 };
+  }
+
+}
+
+const MEMORY_LEDGER = 'meta/memory.jsonl';
+const EXTRACTION_PLAN = 'meta/extraction-plan.md';
+const CONCEPT_TYPE_RE = /^[A-Za-z][A-Za-z0-9_-]{0,63}$/;
+const MAX_DECLARED_TYPES = 32;
+
+/**
+ * `types` of a frontmatter block, in the two shapes OKFy accepts: a list
+ * (flow `[A, B]` or block `- A`) or a mapping of type name to extraction
+ * rule (its keys). Conservative: a value it cannot read exactly (another
+ * YAML form, a repeated key, a name outside the plain type form, too many
+ * names) gives null, never a guessed set.
+ */
+export function parseDeclaredConceptTypes(text: string): string[] | null {
+  const lines = text.replace(/^\uFEFF/, '').split(/\r?\n/);
+  if (lines[0]?.trimEnd() !== '---') return null;
+  const end = lines.findIndex((line, i) => i > 0 && /^(?:---|\.\.\.)\s*$/.test(line));
+  if (end < 0) return null;
+  const front = lines.slice(1, end);
+  const at = front.flatMap((line, i) => (/^types\s*:/.test(line) ? [i] : []));
+  if (at.length !== 1) return null;
+  const name = (raw: string): string | null => {
+    const t = raw.trim().replace(/^(['"])(.*)\1$/, '$2');
+    return CONCEPT_TYPE_RE.test(t) ? t : null;
+  };
+  const done = (names: Array<string | null>): string[] | null => {
+    if (names.length === 0 || names.length > MAX_DECLARED_TYPES || names.some((n) => n === null)) return null;
+    const unique = [...new Set(names as string[])];
+    return unique.length === names.length ? unique : null;
+  };
+  const inline = front[at[0]!]!.replace(/^types\s*:/, '').replace(/\s+#.*$/, '').trim();
+  if (inline !== '') {
+    const flow = /^\[(.*)\]$/.exec(inline);
+    return flow ? done(flow[1]!.split(',').filter((part, i, all) => part.trim() !== '' || i < all.length - 1).map(name)) : null;
+  }
+  const names: Array<string | null> = [];
+  let indent = -1;
+  let shape: 'list' | 'map' | null = null;
+  for (const line of front.slice(at[0]! + 1)) {
+    if (line.trim() === '' || /^\s*#/.test(line)) continue;
+    const lead = /^ */.exec(line)![0].length;
+    // A block sequence may sit at the key's own column (PyYAML, and so
+    // OKFy's serializer, writes `types:` then `- Memory`); a mapping may not,
+    // and one sequence does not change its column.
+    if (lead === 0 && /^-\s/.test(line) && (shape === 'map' || indent > 0)) return null;
+    if (lead === 0 && !/^-\s/.test(line)) break;
+    if (indent < 0) indent = lead;
+    if (lead < indent) return null;
+    if (lead > indent) {
+      if (shape === 'map') continue; // a rule body under a type name
+      return null;
+    }
+    const item = line.slice(lead);
+    const entry = /^-\s+(.+)$/.exec(item);
+    const key = /^([^:#\s][^:#]*?)\s*:(?:\s.*)?$/.exec(item);
+    if (entry && shape !== 'map') {
+      shape = 'list';
+      names.push(name(entry[1]!.replace(/\s+#.*$/, '')));
+    } else if (key && shape !== 'list') {
+      shape = 'map';
+      names.push(name(key[1]!));
+    } else {
+      return null;
+    }
+  }
+  return done(names);
+}
+
+const COMMIT_RE = /^[0-9a-f]{40,64}$/;
+const SHA256_RE = /^[0-9a-f]{64}$/;
+const OPERATION_RE = /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/;
+const CONCEPT_RE = /^(?:core|notes)(?:\/[a-z0-9][a-z0-9_-]*)+$/;
+
+/**
+ * Receipt rows of the given operations in ledger bytes. Strict: a line that
+ * is not a JSON object, a non-object `receipt`, or a matching row whose
+ * target, base or version is not of the exact expected type throws.
+ */
+function parseDirectReceipts(bytes: Buffer, operationIds: ReadonlySet<string>): DirectReceiptRow[] {
+  if (!isUtf8(bytes)) throw new Error('Memory ledger is not valid UTF-8');
+  const out: DirectReceiptRow[] = [];
+  bytes.toString('utf8').split('\n').forEach((line, index) => {
+    if (!line.trim()) return;
+    let row: unknown;
+    try {
+      row = JSON.parse(line);
+    } catch {
+      throw new Error(`Memory ledger line ${index + 1} is not valid JSON`);
+    }
+    if (!row || typeof row !== 'object' || Array.isArray(row)) {
+      throw new Error(`Memory ledger line ${index + 1} is not an object`);
+    }
+    const r = row as Record<string, unknown>;
+    const receipt = r.receipt;
+    if (receipt === undefined || receipt === null) return;
+    if (typeof receipt !== 'object' || Array.isArray(receipt)) {
+      throw new Error(`Memory ledger line ${index + 1} has a malformed receipt`);
+    }
+    const { id, sha256 } = receipt as Record<string, unknown>;
+    if (typeof id !== 'string') throw new Error(`Memory ledger line ${index + 1} has a malformed receipt`);
+    if (!operationIds.has(id)) return;
+    const base = r.base_sha256;
+    // `absent`: the row of a page the operation deleted (okfy_reorganize action "delete").
+    if (typeof r.target !== 'string' || typeof sha256 !== 'string' || !(SHA256_RE.test(sha256) || sha256 === 'absent') ||
+        !(base === null || base === undefined || (typeof base === 'string' && SHA256_RE.test(base)))) {
+      throw new Error(`Memory ledger line ${index + 1} has a malformed receipt row`);
+    }
+    out.push({
+      operationId: id,
+      target: r.target,
+      accepted: r.event === 'accept' && r.origin === 'agent-direct',
+      baseSha256: typeof base === 'string' ? base : 'absent',
+      sha256,
+    });
+  });
+  return out;
+}
+
+export type CommittedOperationEvidence =
+  | { kind: 'none' }
+  /** `parent`: the operation commit's single parent, whose tree holds the concept's bytes before the write. */
+  | { kind: 'committed'; commit: string; parent: string; baseSha256: string; sha256: string }
+  | { kind: 'invalid'; reason: string };
+
+export interface DirectReceiptRow {
+  operationId: string;
+  target: string;
+  /** An `accept` row of origin `agent-direct` (the only shape a direct write records). */
+  accepted: boolean;
+  baseSha256: string;
+  sha256: string;
+}

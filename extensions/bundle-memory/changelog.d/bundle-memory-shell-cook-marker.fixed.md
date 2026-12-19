@@ -1,0 +1,1 @@
+A bundle-memory agent whose terminal (`kind: "shell"`) connector was built by Cook now starts: Cook's build-only `sourceMeta: {"external": true}` on the recipe's own shell entry is ignored, as it already was for the stock Zulip connector. All other shell checks are unchanged.

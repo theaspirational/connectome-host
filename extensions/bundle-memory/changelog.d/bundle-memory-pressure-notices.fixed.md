@@ -1,0 +1,1 @@
+- Native Memory Review notices in WebUI and the service Home distinguish a reconciled write from an ordinary turn still held by pressure recovery, and explain when a failed pressure attempt may be retried within the existing limit.

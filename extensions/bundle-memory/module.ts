@@ -1,0 +1,298 @@
+import type {
+  AgentFramework,
+  EventResponse,
+  Module,
+  ModuleContext,
+  ModuleContextInjection,
+  ProcessEvent,
+  ProcessState,
+  ToolCall,
+  ToolDefinition,
+  ToolResult,
+} from '@animalabs/agent-framework';
+import type { BundleMemoryCoordinator } from './coordinator.js';
+import type { PrivateMainRoundOpenOptions, PrivateMainRoundOpener, PrivateMainRoundOpening } from './native-review.js';
+import type { ReviewMemory } from './okfy.js';
+import { V1_TIMELINE_TOOL, V1_TIMELINE_TOOL_NAME, readV1Timeline } from './timeline-read.js';
+import { V1_HANDOFF_WAKE_EVENT, handoffWakeMessage } from './handoff-wake.js';
+import { detectPrivateTailCompactor } from './review-compaction.js';
+/** The AF companion seam, when this AF has it. */
+function privateMainRoundOpenerOf(fw: AgentFramework, agentName: string): { openPrivateMainRound?: PrivateMainRoundOpener } {
+  const open = (fw as unknown as {
+    openPrivateMainRound?: (name: string, options?: PrivateMainRoundOpenOptions) => Promise<PrivateMainRoundOpening>;
+  }).openPrivateMainRound;
+  // Options only when asked for: an ordinary (non-hold) opening calls AF exactly as before.
+  return typeof open === 'function'
+    ? { openPrivateMainRound: (options) => (options ? open.call(fw, agentName, options) : open.call(fw, agentName)) }
+    : {};
+}
+
+/**
+ * BundleMemoryModule — verifies and injects protected DNA and active `gen.N`
+ * `core/` into the effective system prompt via `gatherContext()`.
+ *
+ * Ordering invariant:
+ *   1. The verified `dna/` bodies are injected FIRST, in manifest order.
+ *      The recipe contributes no `systemPrompt` text.
+ *   2. Active `gen.N` `core/` is injected AFTER DNA.
+ *
+ * Fail-closed invariant:
+ *   If verified DNA cannot be loaded, this module notifies the configured
+ *   service channel (`notifyOps`) and marks DNA unverified on the shared
+ *   coordinator; `BundleMemoryStrategy.select()` then fails closed and blocks
+ *   ordinary inference before any provider call is made.
+ *
+ * Tooling posture:
+ *   Exposes no tools, except with nativeReview.v1TimelineTool the one read
+ *   of the agent's own timeline (timeline-read.ts). The private review
+ *   client is not an AF tool route.
+ */
+export class BundleMemoryModule implements Module {
+  readonly name = 'bundle-memory';
+  readonly contextTimeoutMs = 5000;
+
+  private ctx: ModuleContext | null = null;
+  private framework: AgentFramework | null = null;
+  /**
+   * endHeldTurn: AF's account of the hold of an `abortInference` call whose outcome is not known (the call
+   * threw, or it answered that it stopped a turn while that hold still stood). Kept for the module's life:
+   * the runtime hooks are bound anew at every turn start and context preview (gatherContext), and this record
+   * must outlive that. Cleared when the module stops.
+   */
+  private unsettledEnd: { isSameHold(): boolean } | null = null;
+
+  constructor(
+    private readonly coordinator: BundleMemoryCoordinator,
+    private readonly openReview?: () => Promise<ReviewMemory>,
+  ) {}
+
+  private bindCoordinator(agentName: string): void {
+    const fw = this.framework;
+    const notify = (kind: string, name: string, message: string, data?: Record<string, unknown>) => {
+      if (this.framework?.notifyOps) {
+        this.framework.notifyOps(kind, name, message, data);
+      } else {
+        this.ctx?.notifyOps?.(kind, name, message, data);
+      }
+    };
+    if (!fw) {
+      this.coordinator.bindRuntime(agentName, notify);
+      return;
+    }
+    this.coordinator.bindRuntime(agentName, notify, {
+      isHostQuiesced: () => {
+        try {
+          return fw.getHostModeStatus().quiesced === true;
+        } catch {
+          return true;
+        }
+      },
+      isTurnActiveOrParked: () => {
+        try {
+          const status = fw.getHostModeStatus();
+          return status.activeTurns > 0 || status.parkedAdmissions > 0;
+        } catch {
+          return true;
+        }
+      },
+      isWakeWaiting: () => {
+        try {
+          const status = fw.getHostModeStatus();
+          return status.quiesced === true || status.drained !== true || status.gatedRequests > 0;
+        } catch {
+          return true;
+        }
+      },
+      askHandoffWake: (through: number) => {
+        try {
+          // The module's own context: the event comes back to onProcess below, in the framework's order.
+          if (!this.ctx) return false;
+          this.ctx.pushEvent({ type: V1_HANDOFF_WAKE_EVENT, agentName, through } as unknown as ProcessEvent);
+          return true;
+        } catch {
+          return false;
+        }
+      },
+      heldTurn: () => {
+        try {
+          if (typeof fw.getBudgetHoldWitness !== 'function') return { kind: 'unknown' };
+          const witness = fw.getBudgetHoldWitness(agentName);
+          if (!witness) return { kind: 'none' };
+          // Positive evidence only: AF fills this list for an initial ordinary start refused at the
+          // admission. Absent or null, or any own row, is no account that the turn sent nothing.
+          if (!Array.isArray(witness.initialAssembledWakeRows) || witness.continuedOwnRows.length > 0) return { kind: 'other' };
+          return { kind: 'initial', same: () => { try { return witness.isSameHold(); } catch { return false; } } };
+        } catch {
+          return { kind: 'unknown' };
+        }
+      },
+      endHeldTurn: (reason: string) => {
+        try {
+          if (typeof fw.abortInference !== 'function' || typeof fw.getBudgetHoldWitness !== 'function') return false;
+          // Only a turn that waits is ever ended. With a turn alive (running, in its hooks or compile, on
+          // its way to its start) or parked on admission, nothing is stopped and nothing was tried.
+          const status = fw.getHostModeStatus();
+          if (status.activeTurns !== 0 || status.parkedAdmissions !== 0) return false;
+          // The turn to end is the one AF keeps in a budget hold, by AF's own account of that hold. Without
+          // that account nothing is stopped: `abortInference` also ends a continuation or a retry that
+          // waits elsewhere.
+          const before = fw.getBudgetHoldWitness(agentName);
+          if (!before) return false;
+          if (this.unsettledEnd) {
+            // After a call with an unknown outcome, another call is made only for the same hold. Where AF
+            // cannot say whether it still stands, nothing more is stopped in this process. A hold that is
+            // gone leaves nothing unsettled: the hold that stands now is looked at as any other.
+            let same: boolean | null;
+            try {
+              same = this.unsettledEnd.isSameHold() === true;
+            } catch {
+              same = null;
+            }
+            if (same === null) return false;
+            if (!same) this.unsettledEnd = null;
+          }
+          let stopped: boolean;
+          try {
+            stopped = fw.abortInference(agentName, reason) === true;
+          } catch {
+            this.unsettledEnd = before;
+            return false;
+          }
+          // AF stopped nothing: a known outcome, and nothing changed.
+          if (!stopped) return false;
+          // The hold that was looked at must be gone: one that still stands is not an ended turn. A hold
+          // that began meanwhile (new input) is another one.
+          let gone: boolean;
+          try {
+            gone = before.isSameHold() !== true;
+          } catch {
+            gone = false;
+          }
+          this.unsettledEnd = gone ? null : before;
+          return gone;
+        } catch {
+          return false;
+        }
+      },
+      getUsableBudgetTokens: () => {
+        try {
+          const agent = fw.getAgent(agentName) ?? fw.getAllAgents?.()?.[0] ?? null;
+          if (!agent) return null;
+          const budget = agent.contextBudgetTokens;
+          if (typeof budget !== 'number' || !Number.isFinite(budget) || budget <= 0) {
+            return null;
+          }
+          const reserve = typeof agent.maxTokens === 'number' && Number.isFinite(agent.maxTokens) && agent.maxTokens >= 0
+            ? agent.maxTokens
+            : 0;
+          return Math.max(0, budget - reserve);
+        } catch {
+          return null;
+        }
+      },
+      getConfiguredContextLimitTokens: () => {
+        try {
+          const agent = fw.getAgent(agentName) ?? fw.getAllAgents?.()?.[0] ?? null;
+          const budget = agent?.contextBudgetTokens;
+          return typeof budget === 'number' && Number.isFinite(budget) && budget > 0 ? budget : null;
+        } catch {
+          return null;
+        }
+      },
+      // Native Review prototype only: the shared private main-round opener
+      // (AF companion seam). Without it the pass declines; the preview plus
+      // auxiliary complete() stand-in is retired.
+      ...(this.coordinator.config.nativeReview.enabled ? privateMainRoundOpenerOf(fw, agentName) : {}),
+      // nativeReview.compaction: only where the installed framework and context manager can fold a tail.
+      ...(this.coordinator.config.nativeReview.compaction ? { privateTailCompactor: detectPrivateTailCompactor() } : {}),
+    });
+  }
+
+  setFramework(framework: AgentFramework): void {
+    this.framework = framework;
+    const singleAgent = framework.getAllAgents?.();
+    const resolvedName = singleAgent?.length === 1 && singleAgent[0]?.name ? singleAgent[0].name : 'agent';
+    this.bindCoordinator(resolvedName);
+  }
+
+  async start(ctx: ModuleContext): Promise<void> {
+    this.ctx = ctx;
+    this.coordinator.setStopped(false);
+    this.coordinator.reviewOpener = this.openReview;
+    this.coordinator.reviewMemory = await this.openReview?.();
+    const singleAgent = this.framework?.getAllAgents?.();
+    const resolvedName = singleAgent?.length === 1 && singleAgent[0]?.name ? singleAgent[0].name : 'agent';
+    this.bindCoordinator(resolvedName);
+  }
+
+  async stop(): Promise<void> {
+    this.coordinator.setStopped(true);
+    this.coordinator.reviewOpener = undefined;
+    this.ctx = null;
+    this.framework = null;
+    this.unsettledEnd = null;
+    this.coordinator.bindRuntime('agent', null, {});
+    // Resolves only once the Review writer process is confirmed exited.
+    await this.coordinator.closeReviewWriter();
+  }
+
+  getTools(): ToolDefinition[] {
+    return this.coordinator.config.nativeReview.v1TimelineTool ? [V1_TIMELINE_TOOL] : [];
+  }
+
+  async handleToolCall(call: ToolCall): Promise<ToolResult> {
+    if (call.name === V1_TIMELINE_TOOL_NAME && this.coordinator.config.nativeReview.v1TimelineTool) {
+      // The timeline read is the bound strategy's own (coordinator.readTimeline); no argument chooses it.
+      // Only a call the framework names this agent for is answered: it names the caller of every model
+      // call, so one without a name did not come that way.
+      if (call.callerAgentName !== this.coordinator.getAgentName()) {
+        return { success: false, isError: true, error: 'timeline: only the agent this memory belongs to can read its timeline' };
+      }
+      try {
+        const source = this.coordinator.readTimeline();
+        if (!source) return { success: false, isError: true, error: 'timeline: there is no timeline to read now' };
+        const read = readV1Timeline(source, call.input);
+        return read.ok ? { success: true, data: read.text } : { success: false, isError: true, error: read.error };
+      } catch {
+        return { success: false, isError: true, error: 'timeline: the timeline could not be read' };
+      }
+    }
+    return {
+      success: false,
+      isError: true,
+      error: `bundle-memory module exposes no direct tools (unexpected call: ${call.name})`,
+    };
+  }
+
+  async onProcess(event: ProcessEvent, _state: ProcessState): Promise<EventResponse> {
+    // nativeReview.v1HandoffWake: the one event this module answers. The row is stored and the turn asked
+    // for only when the bound strategy says this is the wake it asked for and nobody took it yet, so an
+    // event that names another move, comes twice, comes from elsewhere or comes with the option off
+    // stores nothing.
+    if ((event.type as string) !== V1_HANDOFF_WAKE_EVENT) return {};
+    const { agentName, through } = event as unknown as { agentName?: unknown; through?: unknown };
+    if (typeof agentName !== 'string' || agentName !== this.coordinator.getAgentName()) return {};
+    if (typeof through !== 'number' || !Number.isSafeInteger(through) || through < 0) return {};
+    if (!this.coordinator.takeHandoffWake(through)) return {};
+    return {
+      addMessages: [handoffWakeMessage(through, this.coordinator.reviewPrompts.text('handoffWake'))],
+      requestInference: [agentName],
+    };
+  }
+
+  async gatherContext(agentName: string): Promise<ModuleContextInjection[]> {
+    this.bindCoordinator(agentName);
+
+    const dna = this.coordinator.refreshAndVerifyDna(agentName);
+    if (!dna.ok) {
+      // Fail-closed: BundleMemoryStrategy.select() checks coordinator.isDnaVerified()
+      // and throws DnaUnavailableError before any provider call is sent.
+      return [];
+    }
+
+    // Gather precedes select. Prepare the pending pack on a blocked rollover;
+    // the final provider guard accepts it only if select activated that generation.
+    return [{ namespace: 'bundle-memory', position: 'system',
+      content: [{ type: 'text', text: this.coordinator.gatherPack() }] }];
+  }
+}

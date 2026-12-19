@@ -1,0 +1,1 @@
+- The opt-in native Review outcome line distinguishes note update read-before-write failures, write preflight failures, and explicit OKFy refusals without logging their details.

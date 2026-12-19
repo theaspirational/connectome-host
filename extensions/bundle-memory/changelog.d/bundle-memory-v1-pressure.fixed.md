@@ -1,0 +1,1 @@
+- Bound opt-in Bundle Memory v1 context-pressure Review with `nativeReview.v1PressureMaxAttempts`. A failed or partial Review no longer releases an ordinary hold just because a private request ran. An uncertain write is never replayed.
