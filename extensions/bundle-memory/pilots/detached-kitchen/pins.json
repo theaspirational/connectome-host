@@ -1,0 +1,85 @@
+{
+  "pins": {
+    "node": {
+      "version": "24.14.0",
+      "sha256": "e237a2839d0cbdc9a9a2adda1a184afc0f5b20306ffbe923af5686550472d8a8"
+    },
+    "bun": {
+      "input": "bun",
+      "sha256": "7ce7d6b654eddeec20afddf2396317fba6dc19ab52788a27e894e1806bf8f24b",
+      "version": "1.4.3"
+    },
+    "cook": {
+      "input": "cook.bundle",
+      "sha256": "6d39c4bfa49e80f5e5b3f98b87e69c2ba53f0750135d164d61ca94f64fcd6a07",
+      "commit": "33ca46392867c7ca0841786cadb522b561f87ab6"
+    },
+    "host": {
+      "input": "host.bundle",
+      "commit": "d13749c0f5acf643e8a9d037abf8a2747c49e11b"
+    },
+    "packages": {
+      "agent-framework": {
+        "input": "animalabs-agent-framework-0.34.0-private-main-round-ustar.tgz",
+        "sha256": "135300f741c89751670df91712765797aec4eb96a29e8c2c48999aa471f9cef3",
+        "version": "0.34.0",
+        "name": "@animalabs/agent-framework"
+      },
+      "chronicle": {
+        "input": "animalabs-chronicle-0.6.0.tgz",
+        "sha256": "81c28926de6da7d60bad5bcbed985a3154f4322b22545b9ebfd2487d2fedad14",
+        "version": "0.6.0",
+        "name": "@animalabs/chronicle"
+      },
+      "context-manager": {
+        "input": "animalabs-context-manager-0.27.0.tgz",
+        "sha256": "3da65136f04ee2d0c453a369c343f407783353c220ca2f476032aa722687258e",
+        "version": "0.27.0",
+        "name": "@animalabs/context-manager"
+      },
+      "membrane": {
+        "input": "animalabs-membrane-0.10.4-pilot-direct-transport.tgz",
+        "sha256": "fe1594af7daf15133c283850c71327b298142bcd9937498b501ea6105978e1ad",
+        "version": "0.10.4",
+        "name": "@animalabs/membrane"
+      }
+    }
+  },
+  "externals": {
+    "memory": {
+      "command": "/opt/connectome-connectors/okfy-ebb8827d/bin/okfy-mcp",
+      "sha256": "14acfa3c737acfaf1fb7719d9fc2e8641be1c007fb4ccfd0d1f58a089f5836bd",
+      "commit": "ebb8827d0cfd587c01da666a8ad8864bf9df7d32",
+      "data": "pack"
+    },
+    "zulip": {
+      "command": "/opt/node-v22.23.3-linux-x64/bin/node",
+      "script": "/opt/connectome-connectors/zulip-04d78976de17/build/index.js",
+      "sha256": "3993013d127d93bccada12fd6b9b3bd1a69ce661a0901c5b9b6cf2f26d6405c1",
+      "commit": "04d78976de175968de4cb85179bfe76ce156b681"
+    }
+  },
+  "plugin": {
+    "input": "bundle-memory.mjs",
+    "sha256": "8272dd41f81bf3cef5617ff46db9d6a9f3a4c72730c385e580698e0ca1043fba",
+    "capabilities": [
+      "check"
+    ]
+  },
+  "kitchen": {
+    "commit": "3e84459a04a46f489f81d25809223cc125ffd09e",
+    "input": "kitchen.mjs",
+    "sha256": "14adbac02ea93db8a4256066ab3add5e176756f77423f276a7370afee8169a87"
+  },
+  "extension": {
+    "commit": "750699d6499aa68b41afd9b849ea3b5f21c96f63",
+    "tree": "bea7be376d0071322e10357ecdcbe731a11f18f2",
+    "targetTree": "af19d352112256ecd1cc4dd58121cd2ca9cbe2e3"
+  },
+  "sdk": {
+    "name": "@anthropic-ai/sdk",
+    "version": "0.52.0"
+  },
+  "hostTree": "02673905d87733d1fe06574a50ff1d108c964d0e",
+  "zulipNodeSha256": "fde6a4bf8d0562f7751d1a2d6cb9b417c4cfe107bbcb0aa3e9a24e125e348f48"
+}

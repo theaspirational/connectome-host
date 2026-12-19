@@ -1,0 +1,839 @@
+import {
+  accessSync, closeSync, constants, existsSync, fstatSync, lstatSync, openSync, readdirSync, readFileSync, realpathSync, writeSync,
+} from 'node:fs';
+import { join, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import {
+  McplServerConnection,
+  McplUnreapedLaunchError,
+  resolveTimeZone,
+  type McplServerConfig,
+} from '@animalabs/agent-framework';
+import {
+  BUNDLE_MEMORY_GUIDANCE_ENV_REFUSAL, loadRecipeFileText, resolveProvider, runningFit, type Recipe,
+} from '../../src/recipe.js';
+import { loadExtensions } from '../../src/extensions.js';
+import {
+  composeMcplChildEnv, composeOverlay, loadMcplServersText, mergeRecipeServers, MCPL_SERVERS_FILE_NAME, readAgentOverlayText,
+} from '../../src/mcpl-config.js';
+import { agentOverlayPath } from '../../src/update/agent-overlay-path.js';
+import { readDnaManifest } from '../../extensions/bundle-memory/dna-manifest.js';
+import { isolateMemoryTools } from '../../extensions/bundle-memory/dispatch.js';
+import { refuseRemovedReviewModes, resolveBundleMemoryConfig, type ResolvedBundleMemoryConfig } from '../../extensions/bundle-memory/types.js';
+import { checkEffectiveOkfyGitIdentity, formatMissingGitIdentityHint } from './bundle-memory-git-identity.js';
+import {
+  encodeReport, type CheckCode, type CheckName, type FailureCode, type PublicFacts, type PublicReport,
+} from './preflight-bundle-memory-report.js';
+
+/**
+ * The bundle-memory preflight, in process. The public CLI
+ * (preflight-bundle-memory.ts) runs this module as a separate child process
+ * and prints only the child's closed-schema report (fixed codes, counts and
+ * booleans); this in-process API also returns free-text details.
+ */
+
+export type PreflightFacts = PublicFacts;
+
+export interface PreflightCheck {
+  readonly name: CheckName;
+  readonly ok: boolean;
+  /** A fixed code ("ok" when the check passed). */
+  readonly code: CheckCode;
+  /** Counts and booleans only (the CLI prints these). */
+  readonly facts?: PreflightFacts;
+  /**
+   * Free text for an in-process caller: names, paths and messages. It can
+   * quote values the recipe's `${VAR}`s take from the environment, connector
+   * and session names and other on-disk names, so the CLI never prints it.
+   */
+  readonly detail: string;
+}
+
+/**
+ * The in-process result. `bundlePath`, `provider`, `gitCommitterIdent` and
+ * `dnaSha256` can come from (or be steered by) a recipe `${VAR}`; the CLI
+ * prints none of them (nor `recipePath`), only {@link preflightReport}.
+ */
+export interface PreflightResult {
+  readonly ok: boolean;
+  readonly recipePath: string;
+  readonly bundlePath?: string;
+  readonly dnaSha256?: string;
+  readonly gitCommitterIdent?: string;
+  readonly provider?: string;
+  readonly checks: PreflightCheck[];
+}
+
+/**
+ * There is no working-directory option. Like the Host, the preflight reads
+ * mcpl-servers.json and the agent overlay from, and resolves a relative recipe
+ * path, DATA_DIR and an overlay's relative args against, this process's own
+ * working directory; the recipe's ${VAR}s (and MODEL) come from this
+ * process's environment. The supported form is the CLI, started as a separate
+ * process in the service's directory (a Kitchen service: its DATA_DIR) with
+ * the service's environment. Called in-process with another working directory
+ * or a `hostEnv` that is not this process's environment, it does not simulate
+ * that service and promises no parity with its start.
+ */
+export interface PreflightOptions {
+  readonly recipePath: string;
+  readonly dataDir?: string;
+  /**
+   * Read for DATA_DIR, AGENT_TIMEZONE, MCPL_AGENT_OVERLAY_FILE and the
+   * provider check (default process.env). Not used for recipe substitution.
+   */
+  readonly hostEnv?: NodeJS.ProcessEnv;
+  /**
+   * Stop after the Host's connector admission (checks `recipe` and
+   * `host-isolation`): no DNA, bundle-policy, git, OKFy handshake or provider
+   * check, so no child process, no network and nothing written by the
+   * preflight. It does import and register the build's bundle-memory
+   * extension: this checks a trusted build, it is not a sandbox for
+   * arbitrary extension code.
+   */
+  readonly admissionOnly?: boolean;
+}
+
+/** A refusal with its fixed code and count/boolean facts; its message is detail only. */
+class Refusal extends Error {
+  constructor(readonly code: FailureCode, message: string, readonly facts?: PreflightFacts) {
+    super(message);
+  }
+}
+
+const messageOf = (err: unknown) => err instanceof Error ? err.message : String(err);
+const isRecord = (value: unknown): value is Record<string, unknown> =>
+  value !== null && typeof value === 'object' && !Array.isArray(value);
+const withFacts = (facts: PreflightFacts | undefined) => facts && Object.keys(facts).length ? { facts } : {};
+
+/**
+ * The one extension admission imports: the bundle-memory extension of the Host
+ * tree this script belongs to. In a Cook build that is
+ * <build>/app/extensions/bundle-memory/index.ts, beside <build>/app/scripts.
+ */
+const BUILD_EXTENSION_ENTRY = fileURLToPath(new URL('../../extensions/bundle-memory/index.ts', import.meta.url));
+
+/**
+ * One of the three files the start reads by path (the recipe, mcpl-servers.json
+ * and the agent overlay), as read here: the type is checked on the descriptor
+ * the text is read from, and the Host's loaders are handed that text, so they
+ * never open the path themselves.
+ */
+type InputFile =
+  | { readonly state: 'regular'; readonly text: string; readonly dev: number; readonly ino: number }
+  | { readonly state: 'absent' }
+  | { readonly state: 'not-regular' }
+  | { readonly state: 'unreadable'; readonly message: string };
+
+/**
+ * Open `path` with O_RDONLY|O_NOFOLLOW|O_NONBLOCK, fstat that descriptor and
+ * read it only if it is a regular file. A FIFO (with or without a writer), a
+ * directory, a device or a socket is refused without a blocking read; a
+ * symlink as the last path component fails the open (ELOOP), and a socket
+ * fails it with ENXIO. Absent (ENOENT, ENOTDIR) is what existsSync, which the
+ * Host's loaders test first, reports as missing.
+ */
+function readInputFile(path: string): InputFile {
+  let fd: number;
+  try {
+    fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+  } catch (err) {
+    const code = (err as { code?: unknown }).code;
+    if (code === 'ENOENT' || code === 'ENOTDIR') return { state: 'absent' };
+    if (code === 'ELOOP' || code === 'ENXIO') return { state: 'not-regular' };
+    return { state: 'unreadable', message: `${path} cannot be opened: ${messageOf(err)}` };
+  }
+  try {
+    const st = fstatSync(fd);
+    if (!st.isFile()) return { state: 'not-regular' };
+    return { state: 'regular', text: readFileSync(fd, 'utf8'), dev: st.dev, ino: st.ino };
+  } catch (err) {
+    return { state: 'unreadable', message: `${path} cannot be read: ${messageOf(err)}` };
+  } finally {
+    closeSync(fd);
+  }
+}
+
+/** The same file, read the same way, with the same text (or both absent). */
+const sameInput = (a: InputFile, b: InputFile) =>
+  a.state === 'absent' ? b.state === 'absent'
+    : a.state === 'regular' && b.state === 'regular' && a.text === b.text && a.dev === b.dev && a.ino === b.ino;
+
+/** A fixed code for a refusal of the recipe; the message only selects among codes. */
+function classifyRecipeError(err: unknown): { code: FailureCode; facts?: PreflightFacts } {
+  if (err instanceof Refusal) return { code: err.code, facts: err.facts };
+  if (err instanceof SyntaxError) return { code: 'recipe-invalid-json' };
+  const message = messageOf(err);
+  if (message.startsWith('Recipe file not found')) return { code: 'recipe-not-found' };
+  if (message === BUNDLE_MEMORY_GUIDANCE_ENV_REFUSAL) return { code: 'recipe-guidance-env-reference' };
+  if (/references environment variable \$\{[A-Za-z_][A-Za-z0-9_]*\} which is not set/.test(message)) return { code: 'recipe-env-unset' };
+  return { code: 'recipe-invalid' };
+}
+
+/**
+ * Refuse, before any extension code is imported, a recipe whose extensions are
+ * anything but this build's bundle-memory extension. The Host refuses a
+ * companion extension too, but only after loadExtensions has imported and
+ * registered every extension the recipe names. Returns the canonical path
+ * that was checked, which is then the path imported.
+ */
+function agreedExtensionEntry(recipe: Recipe): string {
+  const refuse = (code: FailureCode, why: string, facts?: PreflightFacts): never => {
+    throw new Refusal(code, `admission loads only the bundle-memory extension of this build (${BUILD_EXTENSION_ENTRY}) ` +
+      `and imports no extension code before checking that: ${why}`, facts);
+  };
+  const entries = Object.entries(recipe.extensions ?? {});
+  if (entries.length !== 1 || entries[0]![0] !== 'bundle-memory') {
+    refuse('recipe-extensions', `the recipe declares ${entries.length ? 'extensions ' + entries.map(([name]) => JSON.stringify(name)).join(', ') : 'no extension'}` +
+      ' (companion extensions are refused, not imported)', { extensions: entries.length });
+  }
+  const ext = entries[0]![1];
+  if (ext.kind !== 'strategy') refuse('recipe-extension-kind', 'extensions["bundle-memory"].kind must be "strategy"');
+  const real = (path: string) => { try { return realpathSync(path); } catch { return undefined; } };
+  const agreed = real(BUILD_EXTENSION_ENTRY);
+  if (agreed === undefined) return refuse('build-extension-missing', 'this build has no such file');
+  if (real(ext.path) !== agreed) refuse('recipe-extension-path', `extensions["bundle-memory"].path names ${ext.path}`);
+  return agreed;
+}
+
+const isPlainComponent = (id: unknown): id is string =>
+  typeof id === 'string' && id !== '' && id !== '.' && id !== '..' && !/[/\\\0]/.test(id);
+
+/**
+ * The text of the sessions index, read only if it is a regular file: lstat
+ * first (a symlink, FIFO, socket, device or directory is refused without
+ * being opened), then opened with O_NOFOLLOW and O_NONBLOCK (so an entry
+ * swapped for a FIFO in between does not block the open) and accepted only if
+ * fstat shows the same regular file.
+ */
+function readRegularIndex(indexPath: string, st: ReturnType<typeof lstatSync> & object):
+  { text: string } | { problem: Refusal } {
+  const notRegular = () => ({ problem: new Refusal('session-index-not-regular', `${indexPath} is not a regular file`) });
+  if (!st.isFile()) return notRegular();
+  let fd: number;
+  try {
+    fd = openSync(indexPath, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+  } catch (err) {
+    if ((err as { code?: unknown }).code === 'ELOOP') return notRegular();
+    return { problem: new Refusal('session-index-unreadable', `${indexPath} cannot be opened: ${messageOf(err)}`) };
+  }
+  try {
+    const opened = fstatSync(fd);
+    if (!opened.isFile() || opened.ino !== st.ino || opened.dev !== st.dev) return notRegular();
+    return { text: readFileSync(fd, 'utf8') };
+  } catch (err) {
+    return { problem: new Refusal('session-index-unreadable', `${indexPath} cannot be read: ${messageOf(err)}`) };
+  } finally {
+    closeSync(fd);
+  }
+}
+
+/**
+ * The supported service layout: no legacy <DATA_DIR>/store (whose migration
+ * the Host would perform at start, renaming it into sessions/), a sessions.json
+ * that is absent or a regular file whose session ids are single plain path
+ * components, and <DATA_DIR>/sessions a plain directory, resolving where it is,
+ * with only plain directories and regular files below it: no symlink, FIFO,
+ * socket, device or other special file at any depth (lstat, links not
+ * followed, nothing below it opened) and no other filesystem mounted inside.
+ * Only then does the whole-tree store check cover every store the Host can
+ * open. Nothing is created, migrated or followed. The snapshot is compared
+ * again after admission; any observed difference refuses.
+ */
+function inspectLayout(dataDir: string): { problem?: Refusal; snapshot: string } {
+  const problem = (code: FailureCode, message: string, facts?: PreflightFacts) => ({ problem: new Refusal(code, message, facts), snapshot: '' });
+  const why = 'the supported layout is plain directories and regular files under DATA_DIR/sessions, with no symlink and no legacy store';
+  const indexPath = join(dataDir, 'sessions.json');
+  const storePath = join(dataDir, 'store');
+  if (lstatSync(storePath, { throwIfNoEntry: false })) {
+    // SessionManager.migrateIfNeeded: no index and an existing store (followed) is renamed into sessions/<new id>.
+    const migrationPending = !existsSync(indexPath) && existsSync(storePath);
+    return problem('legacy-store', `${storePath} exists` +
+      (migrationPending ? ' and the Host would migrate it into sessions/ at start' : '') + `; ${why}`, { migrationPending });
+  }
+  let indexText = '';
+  const indexStat = lstatSync(indexPath, { throwIfNoEntry: false });
+  if (indexStat) {
+    const read = readRegularIndex(indexPath, indexStat);
+    if ('problem' in read) return { problem: read.problem, snapshot: '' };
+    indexText = read.text;
+    let index: unknown;
+    try {
+      index = JSON.parse(indexText);
+    } catch (err) {
+      return problem('session-index-unreadable', `${indexPath} is not JSON: ${messageOf(err)}`);
+    }
+    if (!isRecord(index) || !isRecord(index.sessions) ||
+        (index.activeSessionId !== undefined && typeof index.activeSessionId !== 'string')) {
+      return problem('session-index-unreadable', `${indexPath} is not a sessions index the Host can use`);
+    }
+    // The Host's store is sessions/<sessions[activeSessionId].id>; every id is checked.
+    const ids = [
+      ...(index.activeSessionId ? [index.activeSessionId] : []),
+      ...Object.keys(index.sessions),
+      ...Object.values(index.sessions).map(meta => isRecord(meta) ? meta.id : undefined),
+    ];
+    const bad = ids.filter(id => !isPlainComponent(id)).length;
+    if (bad) return problem('session-id-not-plain', `${indexPath} has ${bad} session id(s) that are not single plain path components`, { sessionIds: bad });
+  }
+  const sessions = join(dataDir, 'sessions');
+  const stat = lstatSync(sessions, { throwIfNoEntry: false });
+  if (!stat) return { snapshot: `${indexText}\0absent` };
+  if (stat.isSymbolicLink()) return problem('sessions-symlink', `${sessions} is a symlink; ${why}`);
+  if (!stat.isDirectory()) return problem('sessions-not-directory', `${sessions} is not a directory; ${why}`);
+  const expected = join(realpathSync(dataDir), 'sessions');
+  const actual = realpathSync(sessions);
+  if (actual !== expected) return problem('sessions-outside', `${sessions} resolves to ${actual}, not ${expected}; ${why}`);
+  const entries: string[] = [];
+  const pending = [''];
+  while (pending.length) {
+    const rel = pending.pop()!;
+    for (const name of readdirSync(join(sessions, rel)).sort()) {
+      const childRel = rel ? join(rel, name) : name;
+      const path = join(sessions, childRel);
+      const st = lstatSync(path, { throwIfNoEntry: false });
+      if (!st) return problem('sessions-changed', `${path} disappeared while the layout was read`);
+      if (st.isSymbolicLink()) return problem('sessions-symlink-inside', `${path} is a symlink; ${why}`);
+      if (!st.isDirectory() && !st.isFile()) return problem('sessions-special-file', `${path} is not a directory or regular file; ${why}`);
+      if (st.dev !== stat.dev) return problem('sessions-mount-point', `${path} is on another filesystem; ${why}`);
+      entries.push(`${childRel}\0${st.ino}\0${st.isDirectory() ? 'd' : 'f'}`);
+      if (st.isDirectory()) pending.push(childRel);
+    }
+  }
+  return { snapshot: [indexText, ...entries.sort()].join('\n') };
+}
+
+/** mcpl-servers.json and the agent overlay of the working directory, as read for the check. */
+interface ServerFiles {
+  readonly serversPath: string;
+  readonly servers: InputFile;
+  readonly overlayPath: string;
+  readonly overlay: InputFile;
+}
+
+/**
+ * Read the two optional server files from the process's working directory:
+ * mcpl-servers.json (src/index.ts loadMcplServers(DEFAULT_CONFIG_PATH), absent
+ * is no servers: src/mcpl-config.ts loadMcplServers) and the agent overlay
+ * (MCPL_AGENT_OVERLAY_FILE, else mcpl-servers.agent.json; absent is no
+ * entries: readAgentOverlayFile). Either one present but not a regular file
+ * is refused.
+ */
+function readServerFiles(hostEnv: NodeJS.ProcessEnv): ServerFiles {
+  const serversPath = resolve(MCPL_SERVERS_FILE_NAME);
+  const overlayPath = agentOverlayPath(process.cwd(), hostEnv);
+  const files = { serversPath, servers: readInputFile(serversPath), overlayPath, overlay: readInputFile(overlayPath) };
+  for (const [file, notRegular, label] of [
+    [files.servers, 'server-file-not-regular', serversPath],
+    [files.overlay, 'overlay-not-regular', overlayPath],
+  ] as const) {
+    if (file.state === 'not-regular') {
+      throw new Refusal(notRegular, `${label} is not a regular file (a symlink, FIFO, socket, device or directory is refused, not read)`);
+    }
+    if (file.state === 'unreadable') throw new Refusal('server-files-invalid', file.message);
+  }
+  return files;
+}
+
+const textOf = (file: InputFile) => file.state === 'regular' ? file.text : undefined;
+
+/**
+ * The server set src/index.ts hands the registered toolIsolation at start:
+ * recipe servers merged with mcpl-servers.json, then the agent overlay, each
+ * with the Host's child env, from the text read by readServerFiles (the
+ * Host's loaders given that text, not the path). Reading the files starts
+ * nothing. (The start path also attaches an identity accessProvider to a
+ * server declaring `access`; that is not a field admission accepts on a closed
+ * kind, and `open` admits any field, so the verdict is the same without it.)
+ */
+function startServerSet(recipe: Recipe, files: ServerFiles, timeZone: string): McplServerConfig[] {
+  const merged = mergeRecipeServers(
+    (recipe.mcpServers ?? {}) as unknown as Record<string, Record<string, unknown>>,
+    loadMcplServersText(files.serversPath, textOf(files.servers)) as unknown as Array<{ id: string } & Record<string, unknown>>,
+  );
+  // As applyAgentOverlay: an overlay entry's ./ and ../ args resolve against
+  // process.cwd(), as at start: one more reason there is no cwd option.
+  return composeOverlay(merged, readAgentOverlayText(files.overlayPath, textOf(files.overlay)).servers).map((server) => ({
+    ...server,
+    env: composeMcplChildEnv(server.env as Record<string, string> | undefined, timeZone),
+  })) as unknown as McplServerConfig[];
+}
+
+/** Context for turning an admission refusal into a code and counts. */
+interface AdmissionContext {
+  readonly servers: readonly McplServerConfig[];
+  readonly optIns: ResolvedBundleMemoryConfig['ordinaryConnectors'];
+}
+
+const PILOT_REFUSAL = 'bundle-memory does not support this pilot configuration: ';
+
+/** The extension's fixed refusal reasons (extensions/bundle-memory/dispatch.ts), by code. */
+const ADMISSION_REASONS: ReadonlyArray<readonly [RegExp, FailureCode]> = [
+  [/^requires the bundle-memory strategy and no companion extensions/, 'companion-extensions'],
+  [/^explicitly disable modules\.workspace/, 'workspace-module-enabled'],
+  [/^agent\.toolPresentation requires/, 'tool-presentation'],
+  [/^modules\.[A-Za-z_]\w*$/, 'module-not-supported'],
+  [/^conversations, subconscious readers and codeExecution/, 'incompatible-features'],
+  [/^requires exactly one resolved connector/, 'connector-set'],
+  [/^recipe mcpServers\.\S+ sets "id"/, 'connector-embedded-id'],
+  [/^two resolved connectors share the id/, 'duplicate-connector-id'],
+  [/^requires an absolute, operator-pinned legacy stdio launcher: serve/, 'memory-launcher'],
+  [/^connector and bundlePath must name the same directory/, 'memory-bundle-mismatch'],
+  [/^requires one OKFy bundle in a standalone Git checkout/, 'bundle-not-standalone'],
+  [/^the Host session store and bundle must not overlap/, 'store-bundle-overlap'],
+  [/^requires literal enabledTools including unmasked/, 'memory-enabled-tools'],
+  [/^two resolved connectors share the toolPrefix/, 'duplicate-tool-prefix'],
+];
+
+/** The fixed reasons for an ordinary connector (extensions/bundle-memory/ordinary-connectors.ts). */
+const CONNECTOR_REASONS: ReadonlyArray<readonly [RegExp, FailureCode]> = [
+  [/^has unsupported fields: /, 'connector-unsupported-fields'],
+  [/^requires an explicit literal toolPrefix/, 'connector-tool-prefix'],
+  [/^requires an absolute, operator-pinned legacy MCPL stdio launcher/, 'connector-launcher'],
+  [/^requires literal enabledTools/, 'connector-enabled-tools'],
+  [/^must not name a path inside the bundle or the Host session store/, 'connector-protected-path'],
+  [/^requires args \[/, 'shell-frontend-args'],
+  [/^requires the pinned /, 'shell-frontend-package'],
+  [/^sets env other than the frontend's own options: /, 'shell-env'],
+  [/^must reach a local session daemon/, 'shell-daemon-address'],
+  [/^must not set ZULIP_UPLOAD_ROOTS/, 'zulip-upload-roots'],
+  [/^writes under [A-Z_]+, which resolves to the relative path/, 'zulip-relative-state-path'],
+  [/^writes under [A-Z_]+, which is inside/, 'connector-protected-path'],
+  [/^names its state files after a session id/, 'zulip-session-id'],
+];
+
+/**
+ * A fixed code and counts for a refusal of the extension's admission. The
+ * message only selects among fixed codes; the only counts (connector-set) come
+ * from the server set, never from the message. Nothing of the message, and no
+ * name, is copied.
+ */
+function classifyAdmission(err: unknown, ctx: AdmissionContext): { code: FailureCode; facts?: PreflightFacts } {
+  if (err instanceof Refusal) return { code: err.code, facts: err.facts };
+  const message = messageOf(err);
+  if (!message.startsWith(PILOT_REFUSAL)) return { code: 'admission-refused' };
+  const reason = message.slice(PILOT_REFUSAL.length);
+  const connector = /^ordinary (?:zulip|shell|open) connector "[^"]*" ([\s\S]*)$/.exec(reason);
+  if (connector) {
+    const why = connector[1]!;
+    return { code: CONNECTOR_REASONS.find(([pattern]) => pattern.test(why))?.[1] ?? 'connector-refused' };
+  }
+  const code = ADMISSION_REASONS.find(([pattern]) => pattern.test(reason))?.[1] ?? 'admission-refused';
+  if (code === 'connector-set') {
+    // Computed from the server set, not the message.
+    const facts: PreflightFacts = {
+      notOptedIn: ctx.servers.filter(s => s.id !== 'memory' && !Object.hasOwn(ctx.optIns, s.id)).length,
+    };
+    const memory = ctx.servers.filter(s => s.id === 'memory').length;
+    if (memory !== 1) facts.memoryConnectors = memory;
+    return { code, facts };
+  }
+  return { code };
+}
+
+function parseFrontmatterBlock(text: string): string | null {
+  const match = text.match(/^---\r?\n([\s\S]*?)\r?\n---(?:\r?\n|$)/);
+  return match?.[1] ?? null;
+}
+
+function checkBundlePolicyFiles(bundleRoot: string): PreflightCheck {
+  const fail = (code: FailureCode, detail: string): PreflightCheck =>
+    ({ name: 'bundle-policy', ok: false, code, detail });
+  const protocolPath = join(bundleRoot, 'protocols', 'memory.md');
+  if (!existsSync(protocolPath)) {
+    return fail('protocol-missing', `missing packaged protocol file ${protocolPath}`);
+  }
+  const purposePath = join(bundleRoot, 'meta', 'purpose.md');
+  if (!existsSync(purposePath)) return fail('purpose-missing', `missing ${purposePath}`);
+  const purposeFm = parseFrontmatterBlock(readFileSync(purposePath, 'utf8'));
+  if (!purposeFm) return fail('purpose-no-frontmatter', `${purposePath} has no YAML frontmatter`);
+  if (!/^write_policy:\s*proposals\s*$/m.test(purposeFm)) {
+    return fail('purpose-write-policy', `${purposePath} must declare write_policy: proposals`);
+  }
+  const directBlock = purposeFm.match(/^direct:\s*\r?\n((?:[ \t]+[^\r\n]*\r?\n?)*)/m)?.[1] ?? '';
+  const hasPrefixes =
+    /^\s+prefixes:\s*\[[^\]]*['"]?core\/['"]?[^\]]*\]/m.test(directBlock) &&
+    /^\s+prefixes:\s*\[[^\]]*['"]?notes\/['"]?[^\]]*\]/m.test(directBlock)
+      ? true
+      : /^\s+prefixes:\s*\r?\n(?:\s+-\s+[^\r\n]+\r?\n)*\s+-\s+['"]?core\/['"]?\s*(?:\r?\n|$)/m.test(directBlock) &&
+        /^\s+prefixes:\s*\r?\n(?:\s+-\s+[^\r\n]+\r?\n)*\s+-\s+['"]?notes\/['"]?\s*(?:\r?\n|$)/m.test(directBlock);
+  if (!hasPrefixes || /^\s+types:/m.test(directBlock)) {
+    return fail('purpose-direct-prefixes', `${purposePath} must configure direct.prefixes with core/ and notes/ (without direct.types)`);
+  }
+  const planPath = join(bundleRoot, 'meta', 'extraction-plan.md');
+  if (existsSync(planPath)) {
+    const planFm = parseFrontmatterBlock(readFileSync(planPath, 'utf8'));
+    if (planFm && /^types:\s*(?:\[.*\]|\s*$)/m.test(planFm)) {
+      const hasInlineMemory = /^types:\s*\[[^\]]*['"]?Memory['"]?[^\]]*\]/m.test(planFm);
+      const hasBlockMemory = /^types:\s*\r?\n(?:\s*-\s+[^\r\n]+\r?\n)*\s*-\s+['"]?Memory['"]?\s*(?:\r?\n|$)/m.test(planFm);
+      if (!hasInlineMemory && !hasBlockMemory) {
+        return fail('plan-types-without-memory', `${planPath} declares types without Memory (direct Review notes would fail with E_UNKNOWN_TYPE)`);
+      }
+    }
+  }
+  return {
+    name: 'bundle-policy',
+    ok: true,
+    code: 'ok',
+    detail: 'write_policy=proposals, direct.prefixes=[core/, notes/], protocols/memory.md present',
+  };
+}
+
+function checkProviderPresence(recipe: Recipe, hostEnv: NodeJS.ProcessEnv): PreflightCheck {
+  const provider = resolveProvider(recipe);
+  // The provider name can come from a ${VAR}: the CLI prints only the code.
+  const credentials = (present: boolean, envNames: string[], label: string): PreflightCheck => ({
+    name: 'provider',
+    ok: present,
+    code: present ? 'ok' : 'provider-credentials-missing',
+    detail: present ? `${label} present (not read)` : `missing ${envNames.join(' / ')}`,
+  });
+  if (provider === 'mock') {
+    return { name: 'provider', ok: true, code: 'ok', detail: 'mock (offline; no API key or network required)' };
+  }
+  if (provider === 'anthropic') {
+    return credentials(Boolean(hostEnv.ANTHROPIC_API_KEY || hostEnv.ANTHROPIC_AUTH_TOKEN || hostEnv.ANTHROPIC_OAUTH_CREDENTIALS_FILE),
+      ['ANTHROPIC_API_KEY', 'ANTHROPIC_AUTH_TOKEN', 'ANTHROPIC_OAUTH_CREDENTIALS_FILE'], 'anthropic credentials variable');
+  }
+  if (provider === 'openai-responses') {
+    return credentials(Boolean(hostEnv.OPENAI_API_KEY), ['OPENAI_API_KEY'], 'openai-responses OPENAI_API_KEY');
+  }
+  if (provider === 'openrouter') {
+    return credentials(Boolean(hostEnv.OPENROUTER_API_KEY), ['OPENROUTER_API_KEY'], 'openrouter OPENROUTER_API_KEY');
+  }
+  if (provider === 'bedrock') {
+    return credentials(Boolean(hostEnv.AWS_ACCESS_KEY_ID && hostEnv.AWS_SECRET_ACCESS_KEY),
+      ['AWS_ACCESS_KEY_ID', 'AWS_SECRET_ACCESS_KEY'], 'bedrock AWS credential variables');
+  }
+  if (provider === 'openai-codex') {
+    return {
+      name: 'provider',
+      ok: true,
+      code: 'ok',
+      detail: 'openai-codex (interactive subscription login or Codex gate checked at runtime)',
+    };
+  }
+  return { name: 'provider', ok: true, code: 'ok', detail: `${provider} (configured in recipe)` };
+}
+
+const OKFY_REQUIRED_TOOLS = ['okfy_show', 'okfy_query', 'okfy_write'] as const;
+
+async function probeOkfyStdioLauncher(reviewServer: McplServerConfig): Promise<PreflightCheck> {
+  try {
+    accessSync(reviewServer.command!, constants.X_OK);
+  } catch (err) {
+    return {
+      name: 'okfy-launcher',
+      ok: false,
+      code: 'launcher-not-executable',
+      detail: `launcher is not executable (${reviewServer.command}): ${messageOf(err)}`,
+    };
+  }
+
+  let connection: McplServerConnection | null = null;
+  try {
+    connection = await McplServerConnection.connect(reviewServer, { version: '0.5.0' });
+    const { tools } = await connection.sendToolsList();
+    const names = new Set(tools.map((tool) => tool.name));
+    const missing = OKFY_REQUIRED_TOOLS.filter((name) => !names.has(name));
+    if (missing.length > 0) {
+      return {
+        name: 'okfy-launcher',
+        ok: false,
+        code: 'launcher-missing-tools',
+        facts: { missing: missing.length },
+        detail: `OKFy MCP launcher missing required tools: ${missing.join(', ')}`,
+      };
+    }
+    return {
+      name: 'okfy-launcher',
+      ok: true,
+      code: 'ok',
+      facts: { tools: tools.length },
+      detail: `stdio handshake OK (${tools.length} tools advertised, including okfy_show/okfy_query/okfy_write)`,
+    };
+  } catch (err) {
+    if (err instanceof McplUnreapedLaunchError) {
+      await err.connection.close().catch(() => {});
+    }
+    return {
+      name: 'okfy-launcher',
+      ok: false,
+      code: 'launcher-probe-failed',
+      detail: `OKFy stdio launcher probe failed: ${messageOf(err)}`,
+    };
+  } finally {
+    await connection?.close().catch(() => {});
+  }
+}
+
+export async function runBundleMemoryPreflight(options: PreflightOptions): Promise<PreflightResult> {
+  if (Object.hasOwn(options, 'cwd')) {
+    // Removed: an emulated cwd checked other files than the start would
+    // (an overlay's relative args still resolved against process.cwd()).
+    throw new Error('runBundleMemoryPreflight takes no cwd option: run the preflight CLI in the service directory');
+  }
+  return runPreflight(options);
+}
+
+async function runPreflight(options: PreflightOptions): Promise<PreflightResult> {
+  const hostEnv = options.hostEnv ?? process.env;
+  const recipePath = resolve(options.recipePath);
+  const checks: PreflightCheck[] = [];
+  const isUrl = /^[a-z][a-z0-9+.-]*:\/\//i.test(options.recipePath);
+
+  let recipe: Recipe;
+  let agreedEntry: string;
+  let recipeFile: InputFile;
+  try {
+    if (isUrl) {
+      throw new Refusal('recipe-url', 'the recipe must be a local file (the Cook runtime recipe), not a URL; nothing was fetched');
+    }
+    // The recipe is required (the loader: "Recipe file not found").
+    recipeFile = readInputFile(recipePath);
+    if (recipeFile.state === 'absent') throw new Refusal('recipe-not-found', `Recipe file not found: ${recipePath}`);
+    if (recipeFile.state === 'not-regular') {
+      throw new Refusal('recipe-not-regular', `${recipePath} is not a regular file (a symlink, FIFO, socket, device or directory is refused, not read)`);
+    }
+    if (recipeFile.state === 'unreadable') throw new Refusal('recipe-unreadable', recipeFile.message);
+    // The Host's loader on the text read above (it does not open the path
+    // again), without its system-prompt fetch; a URL-valued prompt is refused
+    // below as non-empty, never dereferenced.
+    recipe = (await loadRecipeFileText(recipePath, recipeFile.text, { fetchSystemPrompt: false })).recipe;
+    if (recipe.agent.strategy?.type !== 'bundle-memory') {
+      throw new Refusal('recipe-strategy',
+        `recipe strategy is ${JSON.stringify(recipe.agent.strategy?.type ?? null)}, expected "bundle-memory"`);
+    }
+    if ((recipe.agent.systemPrompt ?? '') !== '') {
+      throw new Refusal('recipe-system-prompt',
+        'bundle-memory requires an empty agent.systemPrompt (DNA owns the system prompt; a URL is refused, not fetched)');
+    }
+    // The loader's own context-fit refusal, which it skips without the fetch.
+    const fit = runningFit(recipe, process.env.MODEL || undefined);
+    if (fit.checked && !fit.fits) throw new Refusal('recipe-context-unfit', fit.refusal);
+    agreedEntry = agreedExtensionEntry(recipe);
+    checks.push({ name: 'recipe', ok: true, code: 'ok', detail: `${recipe.name} (${recipePath})` });
+  } catch (err) {
+    const { code, facts } = classifyRecipeError(err);
+    checks.push({ name: 'recipe', ok: false, code, ...withFacts(facts), detail: messageOf(err) });
+    return { ok: false, recipePath, checks };
+  }
+
+  const provider = resolveProvider(recipe);
+  const timeZone = resolveTimeZone(recipe.agent.timezone ?? hostEnv.AGENT_TIMEZONE);
+  // As the Host: DATA_DIR, else ./data, from the working directory.
+  const dataDir = resolve(options.dataDir ?? (hostEnv.DATA_DIR || './data'));
+  // The Host protects its active session's store, <DATA_DIR>/sessions/<id>.
+  // Which session will be active is not known here, so the whole sessions
+  // tree is protected: stricter than start, never looser. Nothing is created.
+  const storePath = join(dataDir, 'sessions');
+
+  let reviewServer: McplServerConfig | undefined;
+  let bundleRoot: string;
+  let expectedDnaSha: string;
+  let admission: AdmissionContext | undefined;
+  try {
+    const extEntry = recipe.extensions!['bundle-memory']!;
+    let resolvedConfig: ResolvedBundleMemoryConfig;
+    try {
+      resolvedConfig = resolveBundleMemoryConfig(extEntry.config ?? {});
+      refuseRemovedReviewModes(resolvedConfig);
+    } catch (err) {
+      throw new Refusal('bundle-memory-config-invalid', messageOf(err));
+    }
+    expectedDnaSha = resolvedConfig.dnaSha256;
+    const layout = inspectLayout(dataDir);
+    if (layout.problem) throw layout.problem;
+
+    const serverFiles = readServerFiles(hostEnv);
+    let servers: McplServerConfig[];
+    try {
+      servers = startServerSet(recipe, serverFiles, timeZone);
+    } catch (err) {
+      throw new Refusal('server-files-invalid', messageOf(err));
+    }
+    admission = { servers, optIns: resolvedConfig.ordinaryConnectors };
+
+    // Only this build's bundle-memory extension (checked above, before
+    // import), imported by the canonical path that was checked.
+    extEntry.path = agreedEntry;
+    const extensions = await loadExtensions(recipe);
+    if (!extensions.toolIsolation) {
+      throw new Refusal('extension-no-tool-isolation', 'bundle-memory extension did not register toolIsolation');
+    }
+
+    // The verdict: the function the recipe's extension registered, which the
+    // Host calls at start (src/index.ts) with the same servers. It applies the
+    // recipe's ordinaryConnectors opt-ins itself and only validates config.
+    const admitted = extensions.toolIsolation(recipe, servers, storePath);
+    if (!options.admissionOnly) {
+      // The checks below need the Review launcher, which the registered
+      // function does not return; this Host tree derives it. A refusal here,
+      // after the extension admitted the recipe, means the script and the
+      // extension come from different builds.
+      try {
+        reviewServer = isolateMemoryTools(recipe, servers, resolvedConfig.bundlePath, storePath,
+          resolvedConfig.ordinaryConnectors).reviewServer;
+      } catch (err) {
+        throw new Refusal('host-tree-disagrees', 'the recipe\'s extension admits this recipe but the Host tree beside this script does not ' +
+          `(run the preflight from the build that will start): ${messageOf(err)}`);
+      }
+    }
+    bundleRoot = realpathSync(resolvedConfig.bundlePath);
+
+    // A snapshot of stable files: fail closed on any difference observed
+    // since the checks above.
+    const again = inspectLayout(dataDir);
+    if (again.problem || again.snapshot !== layout.snapshot) {
+      throw new Refusal('layout-changed', `${dataDir} changed while the preflight ran`);
+    }
+    if (!sameInput(readInputFile(recipePath), recipeFile)) {
+      throw new Refusal('recipe-changed', `${recipePath} changed while the preflight ran`);
+    }
+    const filesAgain = readServerFiles(hostEnv);
+    if (!sameInput(filesAgain.servers, serverFiles.servers) || !sameInput(filesAgain.overlay, serverFiles.overlay)) {
+      throw new Refusal('server-files-changed', 'mcpl-servers.json or the agent overlay changed while the preflight ran');
+    }
+    if (realpathSync(BUILD_EXTENSION_ENTRY) !== agreedEntry) {
+      throw new Refusal('build-changed', `${BUILD_EXTENSION_ENTRY} changed while the preflight ran`);
+    }
+
+    const ordinary = admitted.servers.filter(server => server.id !== 'memory');
+    checks.push({
+      name: 'host-isolation',
+      ok: true,
+      code: 'ok',
+      facts: { connectors: ordinary.length },
+      detail: `stdio memory connector -> ${bundleRoot} (data dir ${dataDir}, sessions tree protected)` +
+        (ordinary.length
+          ? `; admitted ordinary connectors: ${ordinary.map(({ id }) => `${id} (${resolvedConfig.ordinaryConnectors[id]?.kind ?? 'unknown kind'})`).join(', ')}`
+          : '; no ordinary connectors'),
+    });
+  } catch (err) {
+    const { code, facts } = admission
+      ? classifyAdmission(err, admission)
+      : err instanceof Refusal ? { code: err.code, facts: err.facts } : { code: 'admission-error' as const, facts: undefined };
+    checks.push({ name: 'host-isolation', ok: false, code, ...withFacts(facts), detail: messageOf(err) });
+    return { ok: false, recipePath, provider, checks };
+  }
+
+  if (options.admissionOnly) {
+    return { ok: true, recipePath, bundlePath: bundleRoot, provider, checks };
+  }
+  // Set above whenever admission passed outside admission-only mode.
+  const reviewLauncher = reviewServer!;
+
+  let dnaSha256: string | undefined;
+  try {
+    let manifest: ReturnType<typeof readDnaManifest>;
+    try {
+      manifest = readDnaManifest(bundleRoot);
+    } catch (err) {
+      throw new Refusal('dna-manifest-unreadable', messageOf(err));
+    }
+    if (manifest.sha256 !== expectedDnaSha) {
+      throw new Refusal('dna-mismatch', `DNA digest mismatch: disk=${manifest.sha256}, recipe=${expectedDnaSha}`);
+    }
+    dnaSha256 = manifest.sha256;
+    checks.push({
+      name: 'dna-manifest',
+      ok: true,
+      code: 'ok',
+      facts: { files: manifest.files.length },
+      detail: `${manifest.files.length} file(s) match dnaSha256 ${dnaSha256}`,
+    });
+  } catch (err) {
+    const refusal = err instanceof Refusal ? err : new Refusal('dna-manifest-unreadable', messageOf(err));
+    checks.push({ name: 'dna-manifest', ok: false, code: refusal.code, ...withFacts(refusal.facts), detail: refusal.message });
+  }
+
+  checks.push(checkBundlePolicyFiles(bundleRoot));
+
+  const gitCheck = checkEffectiveOkfyGitIdentity(bundleRoot, reviewLauncher, timeZone, hostEnv);
+  if (gitCheck.ok) {
+    checks.push({
+      name: 'git-committer-identity',
+      ok: true,
+      code: 'ok',
+      detail: `usable in effective OKFy child context: ${gitCheck.ident}`,
+    });
+  } else {
+    checks.push({
+      name: 'git-committer-identity',
+      ok: false,
+      code: 'git-identity-missing',
+      detail: `${gitCheck.reason}\n${formatMissingGitIdentityHint(bundleRoot)}`,
+    });
+  }
+
+  checks.push(await probeOkfyStdioLauncher(reviewLauncher));
+  checks.push(checkProviderPresence(recipe, hostEnv));
+
+  const ok = checks.every((check) => check.ok);
+  return {
+    ok,
+    recipePath,
+    bundlePath: bundleRoot,
+    dnaSha256,
+    gitCommitterIdent: gitCheck.ident,
+    provider,
+    checks,
+  };
+}
+
+/**
+ * The CLI's report: per check its name, result, fixed code and count/boolean
+ * facts. No free text, no path (not even the recipe path), no name, whether
+ * the preflight passed or failed.
+ */
+export function preflightReport(result: PreflightResult): PublicReport {
+  return {
+    ok: result.ok,
+    checks: result.checks.map(({ name, ok, code, facts }) => ({ name, ok, code, ...withFacts(facts) })),
+  };
+}
+
+/**
+ * The check child the CLI parent starts:
+ *   bun preflight-bundle-memory-check.ts --report-file <file> <recipe.json> [--data-dir <dir>] [--admission-only]
+ * It runs in the parent's working directory and environment, with stdin,
+ * stdout and stderr /dev/null (the parent reads none of them). It writes
+ * exactly one encoded report to <file>, which must not exist yet (created
+ * 0600, O_EXCL, O_NOFOLLOW), and exits 0; on any unexpected error it exits
+ * non-zero without a report.
+ */
+async function childMain(argv: string[]): Promise<never> {
+  const die = () => process.exit(70);
+  process.on('uncaughtException', die);
+  process.on('unhandledRejection', die);
+  let reportFile: string | undefined;
+  let recipePath: string | undefined;
+  let dataDir: string | undefined;
+  let admissionOnly = false;
+  for (let i = 0; i < argv.length; i++) {
+    const arg = argv[i]!;
+    if (arg === '--report-file') reportFile = argv[++i];
+    else if (arg === '--data-dir') dataDir = argv[++i];
+    else if (arg === '--admission-only') admissionOnly = true;
+    else if (!arg.startsWith('-') && recipePath === undefined) recipePath = arg;
+    else die();
+  }
+  if (!reportFile || !recipePath) die();
+  let encoded: string;
+  try {
+    encoded = encodeReport(preflightReport(await runBundleMemoryPreflight({ recipePath: recipePath!, dataDir, admissionOnly })));
+  } catch {
+    return die();
+  }
+  try {
+    const fd = openSync(reportFile!, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW, 0o600);
+    const bytes = Buffer.from(encoded, 'utf8');
+    for (let off = 0; off < bytes.length;) off += writeSync(fd, bytes, off);
+    closeSync(fd);
+  } catch {
+    return die();
+  }
+  return process.exit(0);
+}
+
+if (import.meta.main) await childMain(process.argv.slice(2));

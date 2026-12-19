@@ -1,0 +1,9 @@
+{
+  "okfySourcePin": "ebb8827d0cfd587c01da666a8ad8864bf9df7d32",
+  "direct": {
+    "prefixes": [
+      "core/",
+      "notes/"
+    ]
+  }
+}

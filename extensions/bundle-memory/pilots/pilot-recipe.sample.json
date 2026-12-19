@@ -1,0 +1,80 @@
+{
+  "name": "Bundle Memory Pilot (Sample New-Agent Recipe)",
+  "description": "Sample config artifact for the new-agent-only bundle memory pilot. Keep core/dna conventions isolated to pilot config; manager places agent-specific profiles in deployment repo.",
+  "agent": {
+    "name": "PilotAgent",
+    "model": "mock-model",
+    "systemPrompt": "",
+    "strategy": {
+      "type": "bundle-memory",
+      "maxMessageTokens": 10000
+    },
+    "provider": "mock",
+    "mock": {
+      "echoMode": false,
+      "defaultResponse": "Synthetic host turn complete."
+    }
+  },
+  "extensions": {
+    "bundle-memory": {
+      "kind": "strategy",
+      "path": "../../../extensions/bundle-memory/index.ts",
+      "config": {
+        "bundlePath": "${MEMORY_BUNDLE_PATH}",
+        "dnaAlertKind": "bundle-dna-unavailable",
+        "dnaSha256": "83831b3ac50bec4e383a4615b8dbbdbb9b2a19bc4bda559b3840d6101a02df90",
+        "readBeforeWrite": {
+          "enabled": true
+        },
+        "nativeReview": {
+          "enabled": true,
+          "v1Window": true,
+          "v1AutoStart": true
+        }
+      }
+    }
+  },
+  "modules": {
+    "history": true,
+    "notices": {
+      "statusChannels": [
+        "ops-service"
+      ],
+      "kinds": {
+        "bundle-dna-unavailable": "status",
+        "bundle-pack-unavailable": "status",
+        "bundle-disk-core-unavailable": "status",
+        "bundle-request-dna-missing": "status",
+        "bundle-rollover-blocked": "status",
+        "bundle-review-write-uncertain": "status"
+      }
+    },
+    "workspace": false,
+    "instructions": false,
+    "subscriptionGc": false
+  },
+  "mcpServers": {
+    "memory": {
+      "command": "${OKFY_MEMORY_COMMAND}",
+      "args": [
+        "serve",
+        "${MEMORY_BUNDLE_PATH}"
+      ],
+      "toolPrefix": "memory",
+      "enabledTools": [
+        "okfy_show",
+        "okfy_overview",
+        "okfy_query",
+        "okfy_write",
+        "okfy_propose",
+        "okfy_history"
+      ],
+      "disabledTools": [
+        "okfy_preedit",
+        "*preedit*",
+        "*snapshot*",
+        "*code_snapshot*"
+      ]
+    }
+  }
+}
