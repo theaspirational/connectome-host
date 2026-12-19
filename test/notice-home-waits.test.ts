@@ -2,7 +2,7 @@
 // notice-home-waits.ts): told from the framework's own listing
 // (providerWaitSnapshot), never from the provider's words.
 import { afterEach, describe, expect, test } from 'bun:test';
-import { mkdtemp, readFile, rm } from 'node:fs/promises';
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { ModuleContext, ToolCall } from '@animalabs/agent-framework';
@@ -190,6 +190,31 @@ describe('provider waits in the service home', () => {
     expect(second.calls.map(second.observation)).toEqual(['incident: provider-wait; subject=worker', 'status: startup-observation']);
     expect(second.notice(second.calls[0]!)).toContain('rate limit (HTTP 429) until 2026-12-05 08:00 UTC');
   });
+
+  // The fork's bundle-memory host wrote version 3 journals with the same wait shape and keys: a host started over
+  // one keeps its waits as restart hints. Any other version's waits are not read.
+  for (const [version, hinted] of [[3, true], [2, false]] as const) {
+    test(`a restart over a version ${version} journal ${hinted ? 'keeps' : 'does not take'} its waits as hints`, async () => {
+      const first = await harness();
+      const until = NOW + 96 * HOUR;
+      await first.start();
+      first.set([row(until)]);
+      await first.emit({ type: 'ops:alert', kind: 'provider-wait', message: alertMessage(until), data: { model: MODEL, until: new Date(until).toISOString() } });
+      await running.pop()!.stop();
+      const old = await first.journal();
+      expect(old.waits).toHaveLength(1);
+      await writeFile(join(first.dir, 'journal.json'), JSON.stringify({ ...old, version }));
+      const second = await harness({ dir: first.dir });
+      await second.start([row(until)]);
+      const reason = 'rate limit (HTTP 429) until 2026-12-05 08:00 UTC';
+      if (hinted) {
+        expect(second.calls.map(second.observation)).toEqual(['incident: provider-wait; subject=worker', 'status: startup-observation']);
+        expect(second.notice(second.calls[0]!)).toContain(reason);
+      } else {
+        expect(second.calls.map(c => second.notice(c)).join('\n')).not.toContain(reason);
+      }
+    });
+  }
 });
 
 describe('the listing and the alert, read', () => {

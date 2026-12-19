@@ -175,6 +175,10 @@ interface HomeJournal {
   waits?: TrackedWait[];
 }
 
+/** Journal versions whose `waits` may serve as restart hints: this one, and the
+ * fork's earlier version 3 (its bundle-memory host), which kept the same wait shape and keys. */
+const RESTART_HINT_VERSIONS: readonly number[] = [3, 4];
+
 const statusKey = (tracking: Tracking) => digest(JSON.stringify([tracking.activeIncidents.map(a => a.id), tracking.forgottenActive]));
 
 const anchorsIncident = (r: HomeRecord, a: ActiveIncident): boolean =>
@@ -480,7 +484,7 @@ export class NoticeHome {
           offset += bytesRead;
         }
         const old = JSON.parse(buf.toString('utf8'));
-        if (old?.version !== this.journal.version || old.bindingId !== this.bindingId ||
+        if (!RESTART_HINT_VERSIONS.includes(old?.version) || old.bindingId !== this.bindingId ||
             !Array.isArray(old.waits) || old.waits.length > MAX_ACTIVE) return;
         const instant = (n: unknown): n is number => typeof n === 'number' && Number.isSafeInteger(n) && time(n);
         for (const w of old.waits) {
