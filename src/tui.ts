@@ -15,7 +15,7 @@ import {
 import { createWriteStream, mkdirSync } from 'node:fs';
 import { sessionMarker } from './session-marker.js';
 import type { AgentFramework, SessionUsage } from '@animalabs/agent-framework';
-import { continuesBody, type AutobiographicalStrategy, type StoredMessage } from '@animalabs/context-manager';
+import type { AutobiographicalStrategy, StoredMessage } from '@animalabs/context-manager';
 import type { Membrane, NormalizedRequest } from '@animalabs/membrane';
 import type { SubagentModule, ActiveSubagent } from './modules/subagent-module.js';
 import { FleetTreeAggregator } from './state/fleet-tree-aggregator.js';
@@ -24,28 +24,30 @@ import { emptyUsage, foldUsageSample, type UsageCounts, type UsageSample } from 
 import { retractionMarksRows, STREAM_END_TRACES, TURN_RUNNING_TRACES, traceError } from './state/turn-trace.js';
 import { createFailureLines, createTurnFailures, turnEndedLine, type FailureStep } from './state/turn-failures.js';
 import { credentialActionHint, opsAlertLine, opsAlertOf, type OpsAlertEntry } from './state/ops-alerts.js';
-import { failureHint } from './failure-hint.js';
 import { TurnInterrupts, interruptSubagents } from './state/turn-interrupt.js';
 import { switchFollowing, traceFollower } from './piped-turns.js';
 import { type FleetModule } from './modules/fleet-module.js';
 import type { WireEvent } from './modules/fleet-types.js';
 import { parseFleetRoute } from './modules/fleet-types.js';
-import { handleCommand, resetBranchState } from './commands.js';
 import { refusedWhileSwitching, trackOperatorWork } from './session-switch.js';
 import { formatQuotaReadout } from './quota-meter.js';
 import { consoleMethods, routeConsoleToLog } from './tui-console-log.js';
-import { recipeModel } from './recipe.js';
 import { takeRecipeWarnings } from './recipe-warnings.js';
 import { bunFloorNotice } from './bun-floor-check.js';
 import { hostUpdate } from './update/update.js';
-import { effectiveContextBudgetTokens } from './recipe-fit.js';
-import { audienceOf, storedInjectionMarkOf } from '@animalabs/agent-framework';
-import { storedInjectionLabel } from './stored-injection.js';
-import { speakerOf, type Speaker } from './speaker.js';
+import type { Speaker } from './speaker.js';
 import { stopFramework } from './stop-framework.js';
 
 import { fmtTokens } from './format-tokens.js';
 export { fmtTokens };
+
+// History formatters are synchronous, including when called outside runTui.
+// Keep their framework dependencies out of the attached client's imports.
+type LocalTools = typeof import('./tui-local.js');
+let local: LocalTools | undefined;
+function localTools(): LocalTools {
+  return local ??= require('./tui-local.js') as LocalTools;
+}
 
 export function fmtElapsed(seconds: number): string {
   if (seconds < 60) return `${seconds}s`;
@@ -90,13 +92,14 @@ export function historyUserLine(
   msg: { participant: string; metadata?: unknown },
   text: string,
 ): { text: string; speaker: Speaker['kind'] } {
-  const speaker = speakerOf(msg.participant, msg.metadata);
+  const speaker = localTools().speakerOf(msg.participant, msg.metadata);
   return { text: `${speaker.kind === 'you' ? 'You' : speaker.label}: ${text}`, speaker: speaker.kind };
 }
 
 export function historyInjectionLine(
   msg: { content: ReadonlyArray<{ type: string; text?: unknown }>; metadata?: unknown; shardIndex?: number },
 ): string | null | undefined {
+  const { storedInjectionMarkOf, storedInjectionLabel } = localTools();
   const mark = storedInjectionMarkOf(msg.metadata);
   if (!mark) return undefined;
   if (typeof msg.shardIndex === 'number' && msg.shardIndex > 0) return null;
@@ -356,6 +359,7 @@ export interface AttachedTerminal {
 export async function runTui(context: AppContext | AttachedTerminal): Promise<void> {
   const app = 'framework' in context ? context : undefined;
   const terminal = 'ready' in context ? context : undefined;
+  if (app) localTools(); // Resolve foreground imports before taking over the terminal.
   const membrane = app?.membrane;
 
   const logDir = process.env.DATA_DIR || './data';
@@ -435,7 +439,7 @@ export async function runTui(context: AppContext | AttachedTerminal): Promise<vo
   const subagentPhase = new Map<string, SubagentPhase>();
   const subagentFailureShown = new Set<string>();
   let turnFailures = createTurnFailures();
-  const failedTurnHint = app ? failureHint(app.recipe, process.env, app.credentials) : () => undefined;
+  const failedTurnHint = app ? localTools().failureHint(app.recipe, process.env, app.credentials) : () => undefined;
   const failureLines = createFailureLines();
   const PHASE_COLOR: Record<SubagentPhase, string> = {
     sending: YELLOW,
@@ -657,7 +661,7 @@ export async function runTui(context: AppContext | AttachedTerminal): Promise<vo
       if (typeof live === 'number' && live > 0) return live;
     } catch { }
     return name === rootAgentName && app.recipe
-      ? effectiveContextBudgetTokens(app.recipe, recipeModel(app.recipe, process.env.MODEL))
+      ? localTools().effectiveContextBudgetTokens(app.recipe, localTools().recipeModel(app.recipe, process.env.MODEL))
       : undefined;
   }
 
@@ -1083,7 +1087,7 @@ export async function runTui(context: AppContext | AttachedTerminal): Promise<vo
     for (let at = 0; at < rows.length; at++) {
       const first = rows[at]!;
       let end = at;
-      while (end + 1 < rows.length && continuesBody(rows[end], rows[end + 1])) end++;
+      while (end + 1 < rows.length && localTools().continuesBody(rows[end], rows[end + 1])) end++;
       if (end === at) {
         bodies.push({ msg: first, ids: [first.id], at });
         continue;
@@ -1134,7 +1138,7 @@ export async function runTui(context: AppContext | AttachedTerminal): Promise<vo
     const stored = cm.getMessageWindow(from, total - from, { resolveBlobs: false }).messages;
     const bodies = storedBodies(stored);
     const link = ({ msg, ids }: StoredBody): void => {
-      const stamp = audienceOf(msg.metadata);
+      const stamp = localTools().audienceOf(msg.metadata);
       if (stamp && !stamp.audience.includes(rootAgentName)) return;
       const taken = takeStreamedLines(msg);
       const cleared = taken.some((l) => l.parts.length === 0 || l.parts.some((part) => part.line.isDestroyed));
@@ -2383,7 +2387,7 @@ export async function runTui(context: AppContext | AttachedTerminal): Promise<vo
         const source = event.source as string;
 
         if (branchEvent === 'switched') {
-          if (app) resetBranchState(app.branchState);
+          if (app) localTools().resetBranchState(app.branchState);
           refreshFromStore();
           addEvent(`Branch switched: ${previous ?? '?'} → ${branch} (via ${source})`, CYAN);
         } else if (branchEvent === 'created') {
@@ -2899,7 +2903,7 @@ export async function runTui(context: AppContext | AttachedTerminal): Promise<vo
         terminal?.send({ type: 'command', command: text });
         return;
       }
-      const result: import('./commands.js').CommandResult = app ? handleCommand(text, app) : { lines: [] };
+      const result: import('./commands.js').CommandResult = app ? localTools().handleCommand(text, app) : { lines: [] };
       if (result.quit) {
         if (promptQuitConfirmIfNeeded()) return;
         cleanup();
