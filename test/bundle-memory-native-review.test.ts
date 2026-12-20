@@ -337,6 +337,13 @@ interface HarnessOptions {
   lateRoute?: 'stand-in' | 'host';
   /** The body of the synthetic memory tool's result (default: a short fixed text). */
   toolResultText?: (call: { name: string; input: unknown }) => string;
+  /** The recipe's agent.proseRouting (default: left out, AF's own default). */
+  proseRouting?: 'locus' | 'explicit' | 'hybrid' | 'disabled';
+  /**
+   * One configured MCPL server whose process cannot start (AF connects fail-open). Configuring any MCPL
+   * server gives AF its channel registry, without which no turn-end routing or delivery receipt runs.
+   */
+  absentMcplServer?: boolean;
 }
 
 /** The Host request hooks, with an observer of the normalized request ahead of them (test only). */
@@ -385,6 +392,7 @@ async function harness(opts: HarnessOptions = {}) {
     name: 'native-review-prototype',
     agent: { name: AGENT, model, ...(opts.maxStreamTokens ? { maxStreamTokens: opts.maxStreamTokens } : {}),
       provider: opts.provider ?? (opts.codex ? 'openai-codex' : 'anthropic'), systemPrompt: '', clock: false,
+      ...(opts.proseRouting ? { proseRouting: opts.proseRouting } : {}),
       ...(opts.okfy ? { strategy: { type: 'bundle-memory' } } : {}) },
     ...(opts.okfy ? {
       modules: { workspace: false },
@@ -522,6 +530,7 @@ async function harness(opts: HarnessOptions = {}) {
       : {}),
     modules: [memoryModule, inbox, ...(isolated ? [] : [memoryFixture]), history],
     ...(isolated ? { mcplServers: isolated.servers } : {}),
+    ...(opts.absentMcplServer && !isolated ? { mcplServers: [{ id: 'absent', command: join(dir, 'no-such-mcpl-server') }] } : {}),
     agents: [withToolIsolation(
       { ...buildFrameworkAgentConfig(recipe, AGENT, model, strategy), contextBudgetTokens: opts.contextBudgetTokens ?? 500_000 },
       { denyToolsAtDispatch },
@@ -14561,6 +14570,117 @@ describe.if(HAS_SHARED_ROUND)('v1 automatic Review start (scripted adapter)', ()
       expect(started(h).map((n) => n.data)).toEqual([{ reason: 'idle-cache-ttl' }]);
       expect(h.inferenceErrors).toEqual([]);
     }, 60_000);
+
+    describe('proseRouting=disabled: AF\'s terminal no-channel delivery receipt (rc.3, pinned AF)', () => {
+      const RECEIPT = '[delivered] plain speech → no channel — 2 plain-speech segment(s) kept in the transcript ' +
+        '(proseRouting=disabled — post to a channel only with an explicit send tool)';
+      const REJECTED = 'memory--okfy_write is not available to PilotAgent';
+
+      // A rejected tool call (denied at dispatch), a successful one, then end_turn. AF writes the
+      // receipt itself at the turn's end. Its channel registry exists only with a configured MCPL server.
+      async function disabledTurn(lastStop?: ProviderResponse['stopReason']) {
+        let clock = 1_000_000;
+        const h = await harness({ now: () => clock, nativeReview: ttl, proseRouting: 'disabled', absentMcplServer: true });
+        const order: string[] = [];
+        const strategy = h.strategy as unknown as {
+          noteAnsweredRequest?: (receipt: unknown) => void;
+          v1LastOrdinaryCall: { through: number; end: number } | null;
+        };
+        const answered = strategy.noteAnsweredRequest!;
+        strategy.noteAnsweredRequest = (receipt) => {
+          order.push(`answered:${Math.max(...h.cm.getAllMessages().map((m) => m.sequence))}`);
+          answered(receipt);
+        };
+        h.fw.onTrace((ev) => {
+          if (ev.type === 'message:added' && (ev as { source?: string }).source === 'delivery-receipt') order.push('delivery-receipt');
+        });
+        h.scripted.ordinaryReplies.push(
+          () => { clock += 10_000; return [{ type: 'text', text: 'Let me write that down.' }, { type: 'tool_use', id: 'write-1', name: 'memory--okfy_write', input: { id: 'n' } }] as ContentBlock[]; },
+          () => { clock += 10_000; return [{ type: 'tool_use', id: 'look-1', name: 'memory--okfy_query', input: { query: 'meetings' } }] as ContentBlock[]; },
+          () => { clock += 10_000; return text('Found the standing note.'); },
+        );
+        if (lastStop) h.scripted.ordinaryStops.push('tool_use', 'tool_use', lastStop);
+        const began = clock;
+        await h.say('What do we know about meetings?');
+        // The last request began 20 s after the first.
+        return { h, order, call: () => strategy.v1LastOrdinaryCall, at: (ms: number) => { clock = began + 20_000 + ms; } };
+      }
+
+      test('the receipt is stored after the answered receipt fixed the turn\'s end; it no longer holds the cache TTL start, and Review reads it and the rejected first attempt as stored', async () => {
+        const { h, order, call, at } = await disabledTurn();
+        const rows = h.cm.getAllMessages();
+        const answer = rows.at(-2)!;
+        const receipt = rows.at(-1)!;
+        const rejected = rows.find((m) => m.content.some((b) => b.type === 'tool_result' && b.toolUseId === 'write-1'))!;
+        // AF's order: the answered receipt sets call.end at the reply; the delivery receipt comes after it.
+        expect(order).toEqual([`answered:${answer.sequence}`, 'delivery-receipt']);
+        expect(call()).toMatchObject({ end: answer.sequence });
+        expect(receipt.sequence).toBeGreaterThan(answer.sequence);
+        expect(answer.content).toEqual(text('Found the standing note.'));
+        expect(receipt.participant).toBe('user');
+        expect(receipt.content).toEqual(text(RECEIPT));
+        expect(receipt.metadata).toEqual({ system: true, kind: 'delivery-receipt', audience: [AGENT], ownRowOf: AGENT });
+        expect(rejected.content).toEqual([{ type: 'tool_result', toolUseId: 'write-1', toolName: 'memory--okfy_write', content: REJECTED, isError: true }]);
+        expect(h.toolCalls).toEqual(['okfy_query']);
+        const stored = structuredClone(rows);
+        at(239_000);
+        await h.fw.maintenanceTick();
+        expect(h.strategy.getV1IdleStartFact()).toBe('cache-ttl-pending');
+        at(241_000);
+        expect(h.strategy.getV1IdleStartFact()).toBe('cache-ttl-due');
+        h.scripted.completeReplies.push(NO_CHANGE);
+        await h.fw.maintenanceTick();
+        await until(() => h.strategy.getReviewedThroughSequence() === receipt.sequence, 'the pass was not credited', 20_000);
+        await h.fw.runUntilIdle();
+        expect(started(h).map((n) => n.data)).toEqual([{ reason: 'idle-cache-ttl' }]);
+        const reviews = reviewRequests(h);
+        expect(reviews).toHaveLength(1);
+        const wire = reviews[0]!.messages as Array<{ role: string; content: Array<Record<string, unknown>> }>;
+        // The failed first attempt keeps its failure marker, and the receipt reaches Review word for word.
+        expect(wire.flatMap((m) => m.content).filter((b) => b.type === 'tool_result'))
+          .toEqual([
+            { type: 'tool_result', tool_use_id: 'write-1', content: REJECTED, is_error: true },
+            { type: 'tool_result', tool_use_id: 'look-1', content: '{"result":"synthetic note text"}' },
+          ]);
+        expect(wire.at(-1)!.content[0]).toEqual({ type: 'text', text: `user: ${RECEIPT}` });
+        // The stored history is unchanged.
+        expect(h.cm.getAllMessages().slice(0, stored.length)).toEqual(stored);
+        expect(h.inferenceErrors).toEqual([]);
+      }, 60_000);
+
+      test('red control kept: human input after the receipt still holds the start, and the estimated TTL is missed', async () => {
+        const { h, at } = await disabledTurn();
+        at(200_000);
+        h.cm.presentRows([h.cm.addMessage('User', text('LATE-ROW: the room is the north one.'))]);
+        await h.fw.maintenanceTick();
+        at(241_000);
+        h.scripted.completeReplies.push(NO_CHANGE);
+        expect(h.strategy.getV1IdleStartFact()).toBe('cache-ttl-input-waiting');
+        await h.fw.maintenanceTick();
+        at(300_001);
+        await h.fw.maintenanceTick();
+        expect(h.strategy.getV1IdleStartFact()).toBe('cache-ttl-passed');
+        expect(reviewRequests(h)).toHaveLength(0);
+        expect(started(h)).toEqual([]);
+      }, 60_000);
+
+      test('a human row imitating the receipt is waiting input', async () => {
+        const { h, at } = await disabledTurn();
+        h.cm.presentRows([h.cm.addMessage('user', text(RECEIPT))]);
+        at(241_000);
+        expect(h.strategy.getV1IdleStartFact()).toBe('cache-ttl-input-waiting');
+      }, 60_000);
+
+      test('a turn that did not end naturally arms no count, even with AF\'s receipt after it', async () => {
+        const { h, call, at } = await disabledTurn('max_tokens');
+        expect(h.cm.getAllMessages().at(-1)!.content).toEqual(text(RECEIPT));
+        expect(call()).toBeNull();
+        at(241_000);
+        expect(h.strategy.getV1IdleStartFact()).toBe('cache-ttl-no-request');
+        await h.fw.maintenanceTick();
+        expect(reviewRequests(h)).toHaveLength(0);
+      }, 60_000);
+    });
 
     test('input stored after the answered turn, which no ordinary request has carried, defers the early start; the next ordinary turn reads it and the count starts again from that turn', async () => {
       let clock = 1_000_000;

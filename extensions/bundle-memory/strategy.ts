@@ -1,4 +1,4 @@
-import { localReplyStatus } from './local-reply.js';
+import { disabledProseReceipt, localReplyStatus } from './local-reply.js';
 import {
   CompressionWithdrawn,
   OverBudgetError,
@@ -1714,6 +1714,9 @@ export class BundleMemoryStrategy implements ContextStrategy {
    *   the resident's output of that same span;
    * - the fixed AF no-channel status immediately after a confirmed local
    *   terminal reply (localReplyStatus). It stays in the reviewed window;
+   * - AF's proseRouting=disabled `[delivered]` receipt saying nothing was posted, stored
+   *   directly after that turn's confirmed last reply (disabledProseReceipt). It also
+   *   stays in the reviewed window;
    * - a row no request carries anything of (only blank text).
    * Any other row is waiting input: stored after the turn or while it ran
    * by anything but the turn itself, left out of that request and visible
@@ -1738,9 +1741,10 @@ export class BundleMemoryStrategy implements ContextStrategy {
         for (const block of m.content) if (block.type === 'tool_use') turnCalls.add(block.id);
       }
       const localStatus = localReplyStatus(rows, own, call);
+      const receipt = disabledProseReceipt(rows, own, call);
       return rows.some((m) => {
         const read = call.read.get(m.id);
-        if (m === localStatus) return false;
+        if (m === localStatus || m === receipt) return false;
         if (read !== undefined) return compileReadDigest(m) !== read;
         if (output(m)) return false;
         if (m.content.every((block) => block.type === 'text' && (typeof block.text !== 'string' || block.text.trim() === ''))) return false;
