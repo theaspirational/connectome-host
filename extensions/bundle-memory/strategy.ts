@@ -63,7 +63,7 @@ import {
 import { isReviewWriteOrigin, type ReviewWriteTrigger } from './write-origin.js';
 import { V1_HANDOFF_WAKE_MAX_ASKS, V1_HANDOFF_WAKE_PAUSE_MS } from './handoff-wake.js';
 import type { NormalizedRequest } from '@animalabs/membrane';
-import type { AnsweredRequestReceipt } from '@animalabs/agent-framework';
+import { storedBodyDigest, type AnsweredRequestReceipt } from '@animalabs/agent-framework';
 import { OPERATION_ID_RE, digest as sha256Text } from './okfy.js';
 import type { BundleMemoryCoordinator, NativeReviewPassCode, NativeReviewPassStage } from './coordinator.js';
 import { buildAtomicUnits, checkCutAt, getToolResultIds, getToolUseIds, type CutAtBlocker } from './cut-planner.js';
@@ -897,7 +897,7 @@ export class BundleMemoryStrategy implements ContextStrategy {
    */
   private v1LastOrdinaryCall: {
     anchor: Sequence; branch: string; at: number; answeredAt: number; through: Sequence; end: Sequence;
-    read: ReadonlyMap<string, string>; ttlStartUsed: boolean;
+    read: ReadonlyMap<string, string>; notices: ReadonlyMap<string, string>; ttlStartUsed: boolean;
   } | null = null;
   /**
    * AF's answered-request receipt hook (answered-request.ts). Present only
@@ -1717,7 +1717,13 @@ export class BundleMemoryStrategy implements ContextStrategy {
    * - AF's proseRouting=disabled `[delivered]` receipt saying nothing was posted, stored
    *   directly after that turn's confirmed last reply (disabledProseReceipt). It also
    *   stays in the reviewed window;
-   * - a row no request carries anything of (only blank text).
+   * - a row no request carries anything of (only blank text);
+   * - AF's own `opened-by-reply` channel notice that the receipt names as
+   *   carried by that turn's continuation (v1ReceiptNotices): stored during
+   *   the turn, addressed to the resident, naming the channel the turn's
+   *   confirmed send reached, and still stored as it was when the receipt
+   *   came (same digest). It stays in the reviewed window. It is kept apart
+   *   from what the opening request read, and nothing else is credited by it.
    * Any other row is waiting input: stored after the turn or while it ran
    * by anything but the turn itself, left out of that request and visible
    * now, changed since, mixed with a tool result, a tool result from
@@ -1726,7 +1732,9 @@ export class BundleMemoryStrategy implements ContextStrategy {
    * none of this; only the receipt's list and AF's stamp do. A store that
    * cannot be read counts as holding waiting input.
    */
-  private v1InputWaiting(call: { through: Sequence; end: Sequence; read: ReadonlyMap<string, string> }): boolean {
+  private v1InputWaiting(call: {
+    through: Sequence; end: Sequence; read: ReadonlyMap<string, string>; notices: ReadonlyMap<string, string>;
+  }): boolean {
     try {
       const rows = this.lastStrategyCtx?.messageStore.getAll().filter((m) => m.sequence >= this.state.anchor);
       if (!rows) return true;
@@ -1746,6 +1754,8 @@ export class BundleMemoryStrategy implements ContextStrategy {
         const read = call.read.get(m.id);
         if (m === localStatus || m === receipt) return false;
         if (read !== undefined) return compileReadDigest(m) !== read;
+        const notice = call.notices.get(m.id);
+        if (notice !== undefined) return compileReadDigest(m) !== notice;
         if (output(m)) return false;
         if (m.content.every((block) => block.type === 'text' && (typeof block.text !== 'string' || block.text.trim() === ''))) return false;
         return !(turnStored(m) && inTurn(m) &&
@@ -1785,12 +1795,14 @@ export class BundleMemoryStrategy implements ContextStrategy {
     if (open.anchor !== this.state.anchor || open.branch !== (this.branch ?? '') || receipt.branch.name !== open.branch) return;
     // The receipt comes after the stream's last reply is stored: the stream's own rows end here.
     let end: Sequence | undefined;
+    let rows: readonly StoredMessage[] | undefined;
     try {
-      end = this.lastStrategyCtx?.messageStore.getAll().reduce<Sequence>((max, m) => Math.max(max, m.sequence), open.through);
+      rows = this.lastStrategyCtx?.messageStore.getAll();
+      end = rows?.reduce<Sequence>((max, m) => Math.max(max, m.sequence), open.through);
     } catch {
       end = undefined;
     }
-    if (end === undefined) return;
+    if (end === undefined || rows === undefined) return;
     const read = new Map<string, string>();
     for (const body of receipt.carried) {
       if (!open.selected.has(body.messageId) || body.sequence > open.through || body.sequence < open.anchor) return;
@@ -1798,8 +1810,52 @@ export class BundleMemoryStrategy implements ContextStrategy {
       // A row whose content could not be digested is never known to be unchanged.
       if (digest !== undefined) read.set(body.messageId, digest);
     }
+    const notices = this.v1ReceiptNotices(receipt, rows, open.through, end, read);
     this.v1LastOrdinaryCall = { anchor: open.anchor, branch: open.branch, at: open.requestAt, answeredAt: this.now(),
-      through: open.through, end, read, ttlStartUsed: false };
+      through: open.through, end, read, notices, ttlStartUsed: false };
+  }
+
+  /**
+   * The receipt's `openedByReply` notices that this window holds as AF said:
+   * each a row stored after the turn's opening select and by the time the
+   * receipt came, at the sequence the receipt names, not one the opening
+   * request read, AF's `channel-notice` for an `opened-by-reply` open of
+   * exactly the channel the receipt names, addressed to this resident and no
+   * one's own row, and stored now exactly as AF's digest says (AF's
+   * `storedBodyDigest`, the body AF handed to the continuation: a missing,
+   * unreadable or different digest leaves the claim out). Each is then kept
+   * with the Host's own digest of it now, so a later change makes it waiting
+   * input again. One that does not fit is left out, and
+   * stays waiting input; the rest of the receipt is unaffected. A receipt for
+   * another agent names none.
+   */
+  private v1ReceiptNotices(
+    receipt: AnsweredRequestReceipt, rows: readonly StoredMessage[], through: Sequence, end: Sequence,
+    read: ReadonlyMap<string, string>,
+  ): Map<string, string> {
+    const notices = new Map<string, string>();
+    const own = this.coordinator.getAgentName();
+    if (receipt.agentName !== own) return notices;
+    for (const notice of receipt.openedByReply ?? []) {
+      const row = rows.find((m) => m.id === notice.messageId);
+      if (!row || row.sequence !== notice.sequence || row.sequence <= through || row.sequence > end || read.has(row.id)) continue;
+      const meta = row.metadata as Record<string, unknown> | undefined;
+      const passOn = meta?.passOn as { notice?: unknown; cause?: unknown; serverId?: unknown; channels?: unknown } | undefined;
+      const channels = Array.isArray(passOn?.channels) ? passOn.channels as Array<{ channelId?: unknown }> : [];
+      const audience = meta?.audience;
+      if (meta?.kind !== 'channel-notice' || meta.system !== true || meta.ownRowOf !== undefined
+        || !Array.isArray(audience) || !audience.includes(own)
+        || passOn?.notice !== 'channel-opened' || passOn.cause !== 'opened-by-reply' || passOn.serverId !== notice.serverId
+        || channels.length !== 1 || channels[0]?.channelId !== notice.channelId) continue;
+      try {
+        if (typeof notice.digest !== 'string' || notice.digest === '' || storedBodyDigest([row]) !== notice.digest) continue;
+      } catch {
+        continue;
+      }
+      const digest = compileReadDigest(row);
+      if (digest !== undefined) notices.set(row.id, digest);
+    }
+    return notices;
   }
 
   private nativeAssessmentPending(ctx: StrategyContext): boolean {

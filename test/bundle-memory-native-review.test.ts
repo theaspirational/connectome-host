@@ -14667,6 +14667,144 @@ describe.if(HAS_SHARED_ROUND)('v1 automatic Review start (scripted adapter)', ()
       expect(h.inferenceErrors).toEqual([]);
     }, 60_000);
 
+    describe('AF\'s opened-by-reply notice the receipt names as carried by the continuation (openedByReply)', () => {
+      // A synthetic notice row shaped as AF stores one, written while the ordinary turn runs (after its opening
+      // select, before its receipt). The receipt is the real one AF gives for the natural end, with only
+      // `openedByReply` set by the test: what AF claims, with AF's own storedBodyDigest of the row as claimed,
+      // which the Host must check on its own.
+      const NOTICE = '[channels] Now open: zulip:training: your own message into the closed channel opened it.';
+      const noticeMeta = (over: Record<string, unknown> = {}) => ({
+        system: true, kind: 'channel-notice', audience: [AGENT],
+        passOn: { notice: 'channel-opened', serverId: 'zulip', cause: 'opened-by-reply', channels: [{ channelId: 'zulip:training' }] },
+        ...over,
+      });
+      type H = Awaited<ReturnType<typeof harness>>;
+      type Claim = { messageId: string; sequence: number; digest: string; serverId: string; channelId: string };
+      const claimOf = (h: H, id: string, over: Partial<Claim> = {}): Claim => {
+        const row = h.cm.getAllMessages().find((m: StoredMessage) => m.id === id)!;
+        return { messageId: id, sequence: row.sequence, digest: afExports.storedBodyDigest([row]), serverId: 'zulip', channelId: 'zulip:training', ...over };
+      };
+      async function noticeTurn(opts: {
+        during?: (h: H) => string[];
+        claim?: (h: H, ids: string[]) => Claim[];
+        agentName?: string;
+        /** Runs after the claim is made and before the Host reads the receipt. */
+        atHandoff?: (h: H, ids: string[]) => void;
+        after?: (h: H, ids: string[]) => void;
+      }) {
+        let clock = 1_000_000;
+        const h = await harness({ now: () => clock, nativeReview: ttl });
+        let ids: string[] = [];
+        h.scripted.ordinaryReplies.push(() => { ids = opts.during?.(h) ?? []; return text('Posted it in training.'); });
+        const strategy = h.strategy as unknown as { noteAnsweredRequest?: (receipt: Record<string, unknown>) => void };
+        const answered = strategy.noteAnsweredRequest!;
+        const receipts: Record<string, unknown>[] = [];
+        strategy.noteAnsweredRequest = (receipt) => {
+          const given = { ...receipt, ...(opts.agentName ? { agentName: opts.agentName } : {}),
+            ...(opts.claim ? { openedByReply: opts.claim(h, ids) } : {}) };
+          opts.atHandoff?.(h, ids);
+          receipts.push(given);
+          answered(given);
+        };
+        await h.say('Give the result in training.');
+        expect(receipts.map((r) => r.stopReason)).toEqual(['end_turn']);
+        opts.after?.(h, ids);
+        clock += 241_000;
+        return { h, fact: h.strategy.getV1IdleStartFact(), ids, tick: async () => { await h.fw.maintenanceTick(); await h.fw.runUntilIdle(); } };
+      }
+      const addNotice = (h: H, over: Record<string, unknown> = {}, body = NOTICE) => {
+        const id = h.cm.addMessage('user', text(body), noticeMeta(over) as never);
+        h.cm.presentRows([id]);
+        return id;
+      };
+
+      test('control: the notice the receipt names, stored as it was, is not waiting input, and stays in the Review window', async () => {
+        const run = await noticeTurn({ during: (h) => [addNotice(h)], claim: (h, [id]) => [claimOf(h, id!)] });
+        expect(run.fact).toBe('cache-ttl-due');
+        run.h.scripted.completeReplies.push(NO_CHANGE);
+        await run.tick();
+        const reviews = reviewRequests(run.h);
+        expect(reviews).toHaveLength(1);
+        expect(JSON.stringify(reviews[0]!.messages)).toContain(NOTICE);
+        expect(started(run.h).map((n) => n.data)).toEqual([{ reason: 'idle-cache-ttl' }]);
+        expect(run.h.cm.getAllMessages().some((m: StoredMessage) => m.id === run.ids[0])).toBe(true);
+      }, 60_000);
+
+      test('the same notice with no claim in the receipt is waiting input (unchanged behavior)', async () => {
+        const run = await noticeTurn({ during: (h) => [addNotice(h)] });
+        expect(run.fact).toBe('cache-ttl-input-waiting');
+      }, 60_000);
+
+      test('a claim naming a human row (not AF\'s notice) leaves it waiting input', async () => {
+        const run = await noticeTurn({
+          during: (h) => { const id = h.cm.addMessage('User', text(NOTICE)); h.cm.presentRows([id]); return [id]; },
+          claim: (h, [id]) => [claimOf(h, id!)],
+        });
+        expect(run.fact).toBe('cache-ttl-input-waiting');
+      }, 60_000);
+
+      test('a notice-shaped row whose metadata names another cause, or only system text, is waiting input though claimed', async () => {
+        for (const over of [
+          { passOn: { notice: 'channel-opened', serverId: 'zulip', cause: 'opened-by-delivery', channels: [{ channelId: 'zulip:training' }] } },
+          { passOn: undefined },
+          { kind: 'routing-notice' },
+          { audience: ['Other'] },
+          { ownRowOf: AGENT },
+        ]) {
+          const run = await noticeTurn({ during: (h) => [addNotice(h, over)], claim: (h, [id]) => [claimOf(h, id!)] });
+          expect(run.fact).toBe('cache-ttl-input-waiting');
+        }
+      }, 120_000);
+
+      test('a claim for another channel, server, sequence or agent leaves the notice waiting input', async () => {
+        for (const claim of [{ channelId: 'zulip:other' }, { serverId: 'other' }, { sequence: 1 }] as Partial<Claim>[]) {
+          const run = await noticeTurn({ during: (h) => [addNotice(h)], claim: (h, [id]) => [claimOf(h, id!, claim)] });
+          expect(run.fact).toBe('cache-ttl-input-waiting');
+        }
+        const other = await noticeTurn({ during: (h) => [addNotice(h)], claim: (h, [id]) => [claimOf(h, id!)], agentName: 'Other' });
+        expect(other.fact).toBe('cache-ttl-input-waiting');
+      }, 120_000);
+
+      test('a real human input stored beside the claimed notice is still waiting input', async () => {
+        const run = await noticeTurn({
+          during: (h) => { const id = addNotice(h); h.cm.presentRows([h.cm.addMessage('User', text('Another question.'))]); return [id]; },
+          claim: (h, [id]) => [claimOf(h, id!)],
+        });
+        expect(run.fact).toBe('cache-ttl-input-waiting');
+      }, 60_000);
+
+      test('a claim whose AF digest is absent, empty, zero, unreadable or another body\'s leaves the notice waiting input', async () => {
+        for (const digest of [undefined, '', '0', '0'.repeat(64), 42, 'af-digest', afExports.storedBodyDigest([{ id: 'x', participant: 'user', content: text(NOTICE) }])]) {
+          const run = await noticeTurn({
+            during: (h) => [addNotice(h)],
+            claim: (h, [id]) => [{ ...claimOf(h, id!), digest } as unknown as Claim],
+          });
+          expect(run.fact).toBe('cache-ttl-input-waiting');
+        }
+      }, 120_000);
+
+      test('the same id changed between the claim and the Host (metadata kept) is waiting input: not the body AF sent', async () => {
+        for (const body of [NOTICE + ' (edited)', 'Another question.']) {
+          const run = await noticeTurn({
+            during: (h) => [addNotice(h)], claim: (h, [id]) => [claimOf(h, id!)],
+            atHandoff: (h, [id]) => h.cm.editMessage(id!, text(body)),
+          });
+          const row = run.h.cm.getAllMessages().find((m: StoredMessage) => m.id === run.ids[0])!;
+          expect(row.metadata?.kind).toBe('channel-notice');
+          expect(JSON.stringify(row.content)).toContain(body);
+          expect(run.fact).toBe('cache-ttl-input-waiting');
+        }
+      }, 120_000);
+
+      test('a claimed notice changed after the receipt is waiting input again', async () => {
+        const run = await noticeTurn({
+          during: (h) => [addNotice(h)], claim: (h, [id]) => [claimOf(h, id!)],
+          after: (h, [id]) => h.cm.editMessage(id!, text(NOTICE + ' (edited)')),
+        });
+        expect(run.fact).toBe('cache-ttl-input-waiting');
+      }, 60_000);
+    });
+
     describe('proseRouting=disabled: AF\'s terminal no-channel delivery receipt (rc.3, pinned AF)', () => {
       const RECEIPT = '[delivered] plain speech → no channel — 2 plain-speech segment(s) kept in the transcript ' +
         '(proseRouting=disabled — post to a channel only with an explicit send tool)';
