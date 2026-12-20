@@ -9069,6 +9069,102 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
         await h.fw.stop();
       }, 90_000);
 
+      describe('an idle plan before any search: the one correction before any write, only with room to search and decide again', () => {
+        /** The cache TTL pass over seeded topics; every pass outcome is recorded. */
+        async function ttlScene() {
+          const { h, clock } = await earlyHarness({ v1IdleReview: PROFILE }, { readBeforeWrite: ORDINARY });
+          seedTopics(h);
+          await realWake(h, 'We now meet on Thursdays.');
+          const reply = h.cm.getAllMessages().at(-1)!;
+          const outcomes: string[] = [];
+          const record = h.coordinator.recordNativeReviewPass.bind(h.coordinator);
+          h.coordinator.recordNativeReviewPass = (code, pressure, stage) => { outcomes.push(code); record(code, pressure, stage); };
+          clock.now += 2_701_000;
+          return { h, reply, outcomes };
+        }
+        async function run(h: H, outcomes: string[]) {
+          await h.fw.maintenanceTick();
+          await until(() => outcomes.length > 0, 'the cache TTL pass did not end', 20_000);
+          await h.fw.runUntilIdle();
+          expect(startReasons(h)).toEqual(['idle-cache-ttl']);
+        }
+        /** One candidate and two shows, no queries. */
+        const SHOWS_ONLY = json({ action: 'lookup', summary: 's', candidates: ['topics'], queries: [], shows: TOPICS.slice(0, 2) });
+        const correction = (roundsLeft: number) => JSON.stringify(lateCorrectionText('plan-search-required', undefined, roundsLeft)).slice(1, -1);
+
+        test('corrected once: the refused plan is not written; a lookup with queries, then a fresh plan, is written and credited', async () => {
+          const { h, reply, outcomes } = await ttlScene();
+          let writesAtCorrection = -1;
+          h.scripted.completeReplies.push(SHOWS_ONLY, planTopics(h, 2), () => {
+            writesAtCorrection = h.review.writes.length;
+            return text(JSON.stringify({ action: 'lookup', summary: 's', candidates: ['topics'], queries: [{ text: 'topics' }], shows: [] }));
+          }, planTopics(h, 2));
+          await run(h, outcomes);
+          expect(outcomes).toEqual(['credited']);
+          expect(reviewRequests(h)).toHaveLength(4);
+          expect(sentText(h, 2)).toContain(correction(4));
+          expect(writesAtCorrection).toBe(0);
+          expect(h.review.calls.filter((c) => c.op === 'query').map((c) => c.arg)).toEqual(['topics']);
+          expect(h.review.writes.map((w) => w.id)).toEqual(TOPICS.slice(0, 2));
+          for (const id of TOPICS.slice(0, 2)) expect(h.review.noteBody(id)).toBe(`Body of ${id}.\nTidied.\n`);
+          expect(h.strategy.getReviewedThroughSequence()).toBe(reply.sequence);
+          await h.fw.stop();
+        }, 90_000);
+
+        test('the plan repeated without a search after the correction: plan-search-required, nothing written or credited', async () => {
+          const { h, reply, outcomes } = await ttlScene();
+          h.scripted.completeReplies.push(SHOWS_ONLY, planTopics(h, 2), planTopics(h, 2));
+          await run(h, outcomes);
+          expect(outcomes).toEqual(['plan-search-required']);
+          expect(reviewRequests(h)).toHaveLength(3);
+          expect(sentText(h, 2)).toContain(correction(4));
+          expect(h.review.calls.filter((c) => c.op === 'query')).toEqual([]);
+          expect(h.review.writes).toEqual([]);
+          expect(h.strategy.getReviewedThroughSequence()).toBeLessThan(reply.sequence);
+          await h.fw.stop();
+        }, 90_000);
+
+        test('the correction already used (an oversized plan): plan-search-required, nothing written or credited', async () => {
+          const { h, reply, outcomes } = await ttlScene();
+          h.scripted.completeReplies.push(SHOWS_ONLY, planTopics(h, 7), planTopics(h, 2));
+          await run(h, outcomes);
+          expect(outcomes).toEqual(['plan-search-required']);
+          expect(reviewRequests(h)).toHaveLength(3);
+          expect(sentText(h, 2)).toContain('Your last reply could not be used: the plan carries more than 6 updates.');
+          expect(sentText(h, 2)).not.toContain(correction(4));
+          expect(h.review.writes).toEqual([]);
+          expect(h.strategy.getReviewedThroughSequence()).toBeLessThan(reply.sequence);
+          await h.fw.stop();
+        }, 90_000);
+
+        test('no room to search and decide again (one round left, or no read left): plan-search-required, no correction, nothing written or credited', async () => {
+          const showsOf = (ids: readonly string[]) => json({ action: 'lookup', summary: 's', candidates: ['topics'], queries: [], shows: [...ids] });
+          for (const scene of ['rounds', 'reads'] as const) {
+            const { h, reply, outcomes } = await ttlScene();
+            // rounds: four lookups, then the plan in round 5 of 6. reads: all 8 read calls used, then the plan in round 3.
+            const lookups = scene === 'rounds' ? TOPICS.slice(0, 4).map((id) => showsOf([id])) : [showsOf(TOPICS), showsOf(['notes/absent'])];
+            h.scripted.completeReplies.push(...lookups, planTopics(h, 2));
+            await run(h, outcomes);
+            expect(outcomes).toEqual(['plan-search-required']);
+            expect(reviewRequests(h)).toHaveLength(lookups.length + 1);
+            expect(h.review.writes).toEqual([]);
+            expect(h.strategy.getReviewedThroughSequence()).toBeLessThan(reply.sequence);
+            await h.fw.stop();
+          }
+        }, 120_000);
+
+        test('a no_change needs no search: credited with no correction round', async () => {
+          const { h, reply, outcomes } = await ttlScene();
+          h.scripted.completeReplies.push(json({ action: 'lookup', summary: 's', candidates: [], queries: [], shows: TOPICS.slice(0, 2) }), NO_CHANGE);
+          await run(h, outcomes);
+          expect(outcomes).toEqual(['credited']);
+          expect(reviewRequests(h)).toHaveLength(2);
+          expect(h.review.writes).toEqual([]);
+          expect(h.strategy.getReviewedThroughSequence()).toBe(reply.sequence);
+          await h.fw.stop();
+        }, 90_000);
+      });
+
       describe('maxShowChars: an idle pass can read a long page whole', () => {
         /** The early pass's page reads, with the amount each asked for. */
         async function reads(profile: Record<string, unknown> | undefined) {

@@ -4812,6 +4812,18 @@ async function runReadBeforeWriteReview(params: {
           reason: 'Native Review write requires the current source fence',
         };
       }
+      // v1IdleReview: an idle plan that writes, before any search of this pass, would be refused below
+      // (plan-search-required). It gets the pass's one correction only while a round is left for a lookup
+      // with "queries" and one more for a fresh decision, and a read call is left for that search. Nothing
+      // of the refused plan is written or kept; the next reply is decided and checked again in full.
+      const planWrites = step.updates.length > 0 || (step.deletes?.length ?? 0) > 0 || (step.moves?.length ?? 0) > 0 ||
+        (step.folded?.length ?? 0) > 0;
+      if (native.idleReview && queries.length === 0 && planWrites && correctable(round) &&
+        rbw.maxRounds - round >= 2 && readCallsUsed < rbw.maxReadCalls) {
+        correct(round, 'plan-search-required', responseText,
+          lateCorrectionText('plan-search-required', undefined, rbw.maxRounds - round, p));
+        continue rounds;
+      }
       // A plan outside scope or on a base other than this pass's own reads
       // is answered with the one correction, before anything is written. Every
       // other refusal stands where the checks below the loop make it.
