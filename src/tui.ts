@@ -44,11 +44,8 @@ import { storedInjectionLabel } from './stored-injection.js';
 import { speakerOf, type Speaker } from './speaker.js';
 import { stopFramework } from './stop-framework.js';
 
-export function fmtTokens(n: number): string {
-  if (n >= 1_000_000) return (n / 1_000_000).toFixed(1) + 'M';
-  if (n >= 1_000) return (n / 1_000).toFixed(1) + 'k';
-  return String(n);
-}
+import { fmtTokens } from './format-tokens.js';
+export { fmtTokens };
 
 export function fmtElapsed(seconds: number): string {
   if (seconds < 60) return `${seconds}s`;
