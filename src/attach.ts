@@ -1,23 +1,81 @@
 /** Terminal-only entry point. Never run index.ts or construct a second framework. */
 import { lstatSync, realpathSync } from 'node:fs';
-import { createConnection } from 'node:net';
+import { createConnection, type Socket } from 'node:net';
 import { join } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { runTui, type AttachedTerminal } from './tui.js';
 
 type Envelope = Record<string, unknown>;
 
-export async function attach(dir: string, pid: number, render = runTui): Promise<void> {
+/** How long a Host that is still starting may take to accept on its socket. */
+export const SOCKET_WAIT_MS = 60_000;
+const POLL_MS = 100;
+
+/** Throws unless `pid` names a live process of this user: the Host being waited for. */
+function expectHostRunning(pid: number): void {
+  try { process.kill(pid, 0); }
+  catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code === 'ESRCH') throw new Error('The selected Host process is not running.');
+    if (code === 'EPERM') throw new Error('The selected Host process belongs to another user.');
+    throw error;
+  }
+}
+
+/** One connect; resolves the connected socket, or the error it failed with. Nothing is written. */
+function connectOnce(file: string): Promise<Socket | NodeJS.ErrnoException> {
+  return new Promise(resolve => {
+    const socket = createConnection(file);
+    socket.setEncoding('utf8');
+    const connected = () => { socket.off('error', failed); resolve(socket); };
+    const failed = (error: Error) => { socket.off('connect', connected); socket.destroy(); resolve(error); };
+    socket.once('connect', connected);
+    socket.once('error', failed);
+  });
+}
+
+/**
+ * Initial readiness only. A Host still starting has no socket yet, and Bun can
+ * create the socket's path a moment before it accepts there, so a missing path
+ * or a refused or vanished connect is waited out, at most `waitMs`, and only
+ * while `pid` lives. The path's type and owner are checked on every attempt;
+ * any other failure rejects at once. Once connected this is never re-entered.
+ */
+async function connectWhenReady(file: string, pid: number, uid: number, waitMs: number): Promise<Socket> {
+  const deadline = performance.now() + waitMs;
+  for (;;) {
+    const stat = lstatSync(file, { throwIfNoEntry: false });
+    let refused: NodeJS.ErrnoException | undefined;
+    if (stat) {
+      if (!stat.isSocket() || stat.uid !== uid) throw new Error('The Host socket is unavailable.');
+      const result = await connectOnce(file);
+      if (!(result instanceof Error)) return result;
+      if (result.code !== 'ECONNREFUSED' && result.code !== 'ENOENT') throw result;
+      refused = result;
+    }
+    expectHostRunning(pid);
+    const left = deadline - performance.now();
+    if (left <= 0) {
+      const waited = `${Math.round(waitMs / 1000)} s`;
+      throw refused
+        ? new Error(`The Host socket still refused connections after ${waited}: ${refused.message}`, { cause: refused })
+        : new Error(`The Host socket did not appear within ${waited} while the Host process ran.`);
+    }
+    await sleep(Math.min(POLL_MS, left));
+  }
+}
+
+export async function attach(
+  dir: string, pid: number, render = runTui, { socketWaitMs = SOCKET_WAIT_MS }: { socketWaitMs?: number } = {},
+): Promise<void> {
+  if (!Number.isSafeInteger(pid) || pid <= 0) throw new Error('Expected the PID of the running Host.');
   const file = join(dir, 'ipc.sock');
   const uid = process.getuid!();
   const parent = lstatSync(dir);
   if (!parent.isDirectory() || parent.uid !== uid || (parent.mode & 0o022) || realpathSync(dir) !== dir)
     throw new Error('Expected the private data directory of the running Host.');
-  for (let i = 0; i < 100 && !lstatSync(file, { throwIfNoEntry: false }); ++i) await sleep(100);
-  const stat = lstatSync(file, { throwIfNoEntry: false });
-  if (!stat?.isSocket() || stat.uid !== uid) throw new Error('The Host socket is unavailable.');
+  const socket = await connectWhenReady(file, pid, uid, socketWaitMs);
 
-  const socket = createConnection(file);
   const send: AttachedTerminal['send'] = command => {
     if (!socket.destroyed && !socket.writableEnded) socket.write(JSON.stringify(command) + '\n');
   };
@@ -29,7 +87,6 @@ export async function attach(dir: string, pid: number, render = runTui): Promise
     let pending = '', greeted = false;
     let receive: ((event: Envelope) => void) | undefined;
     const queued: Envelope[] = [];
-    socket.setEncoding('utf8');
     for await (const chunk of socket) {
       pending += String(chunk);
       for (;;) {
