@@ -407,7 +407,7 @@ function dispatchCommand(command: string, cmd: string, change: string | null, ap
       return { lines: [{ text: '(display cleared on clients; history and context are kept)', style: 'system' }] };
 
     case 'status':
-      return handleStatus(framework);
+      return handleStatus(framework, OPERATOR_SURFACES.has(requester.via) ? app.agentName : undefined);
 
     case 'lessons':
       return handleLessons(framework);
@@ -1156,7 +1156,20 @@ function handleUsage(app: AppContext): CommandResult {
 
 type AgentHealth = { name: string; status?: string; turnAlive?: boolean; retrying?: AgentRetrying | null; budgetHold?: AgentBudgetHold | null };
 
-function handleStatus(framework: AgentFramework): CommandResult {
+/** Only the optional strategy's operator line, never its raw state or error. */
+function idleReviewLine(agent: Agent): string | undefined {
+  try {
+    const strategy = agent.getContextManager()?.getStrategy?.() as {
+      getV1IdleReviewStatus?(): { text: string } | null;
+    } | undefined;
+    const text = strategy?.getV1IdleReviewStatus?.()?.text;
+    return typeof text === 'string' && !/[\p{Cc}\u2028\u2029]/u.test(text) ? text : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+function handleStatus(framework: AgentFramework, operatorAgentName?: string): CommandResult {
   const agents = framework.getAllAgents();
   const lines: Line[] = [{ text: '--- Status ---', style: 'system' }];
   const snapshot = framework as unknown as { healthSnapshot?: () => { at?: string; agents?: AgentHealth[] } };
@@ -1166,6 +1179,11 @@ function handleStatus(framework: AgentFramework): CommandResult {
     const entry = health?.agents?.find((a) => a.name === agent.name);
     const { word, detail } = agentActivity(entry ?? { status: agent.state.status }, health?.at);
     lines.push({ text: `  ${agent.name}: ${detail ? `${word} · ${detail}` : word} (${agent.model})`, style: 'system' });
+    // Unlike the shared branch below, this read must never fall back to the first agent.
+    if (operatorAgentName && agent.name === operatorAgentName) {
+      const text = idleReviewLine(agent);
+      if (text) lines.push({ text: `    ${text}`, style: 'system' });
+    }
   }
 
   const cm = getAgentCM(framework);
