@@ -19,6 +19,7 @@ import {
   type TraceEvent,
 } from '@animalabs/agent-framework';
 import * as afExports from '@animalabs/agent-framework';
+import { JsStore } from '@animalabs/chronicle';
 import type { StoredMessage } from '@animalabs/context-manager';
 import {
   Membrane,
@@ -304,6 +305,8 @@ interface HarnessOptions {
   omitResolvedPressureCap?: boolean;
   readBeforeWrite?: Record<string, unknown>;
   showChars?: number;
+  /** Observe the fake client's calls even if startup refuses before harness returns. */
+  reviewStub?: ReturnType<typeof fakeReviewMemory>;
   codex?: boolean | CodexSubscriptionAdapter;
   /** Register the Membrane as a supported private-attempt view (default true). */
   registerView?: boolean;
@@ -387,7 +390,7 @@ async function harness(opts: HarnessOptions = {}) {
     ? (kind, name, message, data) => { boundNotices.push({ kind, message, ...(data ? { data } : {}) }); notifyOps(kind, name, message, data); }
     : null, hooks);
   const strategy = new BundleMemoryStrategy(coordinator, model, opts.now);
-  const review = fakeReviewMemory(opts.showChars);
+  const review = opts.reviewStub ?? fakeReviewMemory(opts.showChars);
 
   const recipe = validateRecipe({
     name: 'native-review-prototype',
@@ -3728,6 +3731,122 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
     expect(h.strategy.getReviewWriteHold()!.ops.map((op) => op.status)).toEqual(['uncertain']);
     return { h, sent: sent[0]!, outcomes, noteBase };
   }
+
+  describe('v3 reader cold reopen', () => {
+    const nativeReview = { startHeadroomTokens: 500_000 };
+    const open = (dir: string) => harness({ nativeReview, reuseDir: dir });
+
+    // Compare logical records, not Chronicle files (a reopen can checkpoint).
+    // Only touch this fixture's stopped store, including after a refused start.
+    function storeImage(dir: string, patch?: Json) {
+      const store = JsStore.open({ path: join(dir, 'store') });
+      try {
+        const id = `agents/${AGENT}/bundle-memory:okfy-state`;
+        if (patch) store.setStateJson(id, { ...(store.getStateJson(id) as Json), ...patch });
+        const messages = store.getStateJson('messages');
+        expect(messages).toHaveLength(2);
+        return { state: store.getStateJson(id), messages };
+      } finally { store.close(); }
+    }
+
+    test.each(['clean', 'extra top-level field'])('%s: accepts the saved frontier without another pass', async (shape) => {
+      const h = await harness({ nativeReview });
+      await h.say('The fictional team met at the harbor.');
+      h.scripted.completeReplies.push(json({ action: 'no_change', summary: 'nothing durable', candidates: [] }));
+      await h.fw.maintenanceTick();
+      const credit = h.strategy.getReviewedThroughSequence();
+      expect(credit).toBeGreaterThan(0);
+      expect(h.strategy.getState().version).toBe(3);
+      await h.fw.stop();
+      const before = storeImage(h.dir, shape === 'clean' ? undefined : { extra: 'fixture' });
+      if (shape !== 'clean') expect(before.state).toMatchObject({ extra: 'fixture' });
+      const r = await open(h.dir);
+      await r.fw.maintenanceTick();
+      expect(r.strategy.getState()).toEqual(before.state);
+      expect(r.strategy.getReviewedThroughSequence()).toBe(credit);
+      expect(r.strategy.describeReviewWriteHold()).toBeNull();
+      expect(r.coordinator.hasUnreconciledWrite()).toBe(false);
+      expect(r.boundNotices.filter(n => n.kind === WRITE_ALERT)).toEqual([]);
+      await r.fw.stop();
+      expect(reviewRequests(r)).toEqual([]);
+      expect(r.review.writes).toEqual([]);
+      expect(storeImage(h.dir)).toEqual(before);
+    }, 30_000);
+
+    // v3 is the outer strategy state; the native journal inside it is v2.
+    // Keep the old writer shape explicit even if the producer later changes.
+    // The extra fields are opaque probes, not a proposed format. Acceptance
+    // here says nothing about retention across a later migration or rewrite.
+    test.each([
+      ['legacy writer', 'readable'],
+      ['extra writer.proc', 'unreadable'],
+      ['extra journal field', 'unreadable'],
+      ['extra top-level field', 'readable'],
+      ['future outer v4', 'refused'],
+    ] as const)(
+      '%s over an uncertain write: %s, never replay or credit', async (shape, expected) => {
+        const { h, sent } = await singleNotePlan(async (_h, w) => {
+          throw new OkfyWriteAmbiguousError(w.operationId, 'synthetic lost acknowledgement');
+        });
+        const state = h.strategy.getState();
+        expect(state).toMatchObject({ version: 3, reviewedThroughSequence: 0, pendingGeneration: null });
+        const journal = state.reviewWriteJournal!;
+        expect(journal.version).toBe(2);
+        expect(journal.proposedThroughSequence).toBeGreaterThan(0);
+        const { host, epoch } = journal.writer;
+        const writer = shape === 'extra writer.proc' ? { host, epoch, proc: 'fixture' } : { host, epoch };
+        const patch = {
+          ...(shape === 'future outer v4' ? { version: 4 } : {}),
+          ...(shape === 'extra top-level field' ? { extra: 'fixture' } : {}),
+          reviewWriteJournal: { ...journal, writer, ...(shape === 'extra journal field' ? { extra: 'fixture' } : {}) },
+        };
+        await h.fw.stop();
+        expect(storeImage(h.dir).state).toEqual(state);
+        const before = storeImage(h.dir, patch);
+        expect(before.state).toEqual({ ...state, ...patch });
+        if (expected === 'refused') {
+          const reviewStub = fakeReviewMemory();
+          await expect(harness({ nativeReview, reuseDir: h.dir, reviewStub }))
+            .rejects.toThrow('Incompatible stored generation or DNA binding');
+          expect(reviewStub.writes).toEqual([]);
+          expect(storeImage(h.dir)).toEqual(before);
+          return;
+        }
+
+        const r = await open(h.dir);
+        const readable = expected === 'readable';
+        const conceptId = readable ? sent.id : 'unknown';
+        const cause = readable ? 'uncertain-effect' : 'process-lost';
+        const stop = r.coordinator.getUnreconciledWrite();
+        expect(stop).toMatchObject({ durable: true, conceptId, cause });
+        expect(stop?.operationId).toBe(readable ? sent.operationId : undefined);
+        expect(r.strategy.describeReviewWriteHold()).toMatchObject(readable
+          ? { readable: true, writerOfThisHost: false, openOperationId: sent.operationId, state: 'blocked' }
+          : { readable: false, ops: [] });
+        const notices = r.boundNotices.filter(n => n.kind === WRITE_ALERT);
+        expect(notices).toHaveLength(1);
+        expect(notices[0]!.data).toMatchObject({ conceptId, cause, reconciliationRequired: true, inMemoryOnly: false });
+        expect(notices[0]!.data?.operationId).toBe(readable ? sent.operationId : undefined);
+
+        await r.fw.maintenanceTick();
+        expect(await r.strategy.triggerMemoryReview()).toMatchObject({ ok: false, writeOutcome: 'unknown', conceptId });
+        expect(r.strategy.getState()).toEqual(before.state);
+        // Even explicitly naming the operation cannot prove a previous writer
+        // exited, or authorize a journal the reader cannot parse.
+        const result = await r.strategy.reconcileReviewWriteHold(bindingOf(r, { operationId: sent.operationId }));
+        expect(result).toMatchObject(readable
+          ? { resolved: false, code: 'writer-foreign', ops: [{ outcome: 'writer-unsettled' }] }
+          : { resolved: false, code: 'journal-unreadable', ops: [] });
+        await r.fw.maintenanceTick();
+        expect(r.coordinator.getUnreconciledWrite()).toEqual(stop);
+        expect(r.strategy.getReviewedThroughSequence()).toBe(0);
+        expect(r.strategy.getState()).toEqual(before.state);
+        await r.fw.stop();
+        expect(reviewRequests(r)).toEqual([]);
+        expect(r.review.writes).toEqual([]);
+        expect(storeImage(h.dir)).toEqual(before);
+      }, 30_000);
+  });
 
   /**
    * A genuine durable hold while a generation is pending: a first plan (a
