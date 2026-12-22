@@ -16,7 +16,7 @@ import {
   planIdleFoldTasks,
   readIdleScanCursor,
 } from '../extensions/bundle-memory/review-runner.js';
-import { BundleStore } from '../extensions/bundle-memory/bundle-store.js';
+import { BundleStore, coreTextBytes, snapshot } from '../extensions/bundle-memory/bundle-store.js';
 import { DEFAULT_REVIEW_PROMPTS, resolveReviewPrompts, ReviewPrompts } from '../extensions/bundle-memory/review-prompts.js';
 import { handoffHasForCore, handoffHasRecordParts, timelineRecordNeedsFold } from '../extensions/bundle-memory/timeline-file.js';
 import type { ReviewListing } from '../extensions/bundle-memory/okfy.js';
@@ -249,6 +249,46 @@ describe('idle task list: oversized pages from honest sizes', () => {
     expect(store.conceptFrontmatter('notes/timeline/2026-11/huge')).toBe(front);
     expect(store.conceptHead('notes/timeline/2026-11/huge')).toEqual({ frontmatter: front, bytes: 2 ** 40 });
     expect(store.conceptFileBytes('notes/timeline/2026-11/huge')).toBe(2 ** 40);
+  });
+});
+
+describe('idle task list: the size of the core text the request carries', () => {
+  const NOTE = ' its "## core/..." headings included. For information, not a task or a limit; it is not a file size or a token count.';
+  const activeLine = (bytes: number, tag = 'gen.0') => `Core memory text in this request (active generation ${tag}): ${bytes} bytes (UTF-8),${NOTE}`;
+  const pendingLine = (bytes: number, tag = 'gen.1') =>
+    `Pending core text also in this request (generation ${tag}, not yet active): ${bytes} bytes (UTF-8), counted the same way.`;
+  const front = '---\ntype: Memory\ntitle: A long title that no request carries\n---\n';
+
+  test('coreTextBytes counts UTF-8 bytes of the assembled text: file headings and separators in, frontmatter and trimmed blank lines out', () => {
+    // Two-, three- and four-byte characters: neither UTF-16 units nor characters.
+    const body = 'Привіт, Ünï — 会議 🗓️';
+    const one = snapshot([{ relativePath: 'core/a.md', content: `${front}\n${body}\n\n\n` }]);
+    expect(one.text).toBe(`## core/a.md\n${body}`);
+    expect(coreTextBytes(one)).toBe(new TextEncoder().encode(`## core/a.md\n${body}`).length);
+    expect(coreTextBytes(one)).toBeGreaterThan(one.text.length);
+    expect(coreTextBytes(one)).toBeLessThan(Buffer.byteLength(one.files[0]!.content) + '## core/a.md\n'.length);
+    // The same body without frontmatter has the same size.
+    expect(coreTextBytes(snapshot([{ relativePath: 'core/a.md', content: body }]))).toBe(coreTextBytes(one));
+    // Two files: each under its heading, one blank line (two bytes) between them.
+    const b = { relativePath: 'core/b.md', content: 'x' };
+    const two = snapshot([one.files[0]!, b]);
+    expect(coreTextBytes(two)).toBe(coreTextBytes(one) + 2 + coreTextBytes(snapshot([b])));
+    expect(coreTextBytes(snapshot([]))).toBe(0);
+  });
+
+  test('the list ends with the active size, then the pending one; an empty core is 0 bytes', () => {
+    const { listing, frontmatterOf } = scene([tl(1)], new Set([tl(1)]));
+    const without = planIdleFoldTasks(listing, frontmatterOf, undefined);
+    const active = planIdleFoldTasks(listing, frontmatterOf, undefined, DEFAULT_REVIEW_PROMPTS, { core: { active: { tag: 'gen.0', bytes: 0 } } });
+    expect(active).toEqual({ ...without, text: `${without.text}\n${activeLine(0)}` });
+    const both = planIdleFoldTasks(listing, frontmatterOf, undefined, DEFAULT_REVIEW_PROMPTS,
+      { core: { active: { tag: 'gen.0', bytes: 41 }, pending: { tag: 'gen.1', bytes: 1234 } } });
+    expect(both.text).toBe(`${without.text}\n${activeLine(41)}\n${pendingLine(1234)}`);
+  });
+
+  test('with no work to list the size stands alone, without the lead that asks for work', () => {
+    const plan = planIdleFoldTasks({ concepts: [] }, () => null, 4000, DEFAULT_REVIEW_PROMPTS, { core: { active: { tag: 'gen.0', bytes: 70_000 } } });
+    expect(plan.text).toBe(activeLine(70_000));
   });
 });
 

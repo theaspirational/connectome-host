@@ -10186,6 +10186,71 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
         expect(failing).toContain(FOLD_LINE);
       }, 90_000);
 
+      test('the task list gives the UTF-8 size of the core text its own request carries: the active one from the system text, a pending one from the suffix; no ordinary request and no stored state carries it', async () => {
+        const CORE = 'core/standing';
+        const activeLine = (tag: string, bytes: number) => `Core memory text in this request (active generation ${tag}): ${bytes} bytes (UTF-8),`;
+        const pendingLine = (tag: string, bytes: number) => `Pending core text also in this request (generation ${tag}, not yet active): ${bytes} bytes (UTF-8),`;
+        const PREAMBLE = '# Core memory\nYou change it only during Memory Review.\n\n';
+        type Sent = { system?: unknown; messages: unknown };
+        /** The core text of a request, cut from its own system text, not from the Host's snapshot. */
+        const coreSent = (req: Sent) => {
+          const system = Array.isArray(req.system) ? req.system.map((b: { text?: string }) => b.text ?? '').join('') : String(req.system);
+          expect(system.split(PREAMBLE)).toHaveLength(2);
+          return system.split(PREAMBLE)[1]!;
+        };
+        const bytes = (value: string) => new TextEncoder().encode(value).length;
+        const { h, clock } = await foldScene();
+        h.review.memory.list = async () => ({ concepts: [{ id: 'notes/meetings', type: 'note', title: 'T' }] });
+        const file = join(h.dir, 'bundle', CORE + '.md');
+        const coreText = readFileSync(file, 'utf8');
+        h.review.seed(CORE, coreText);
+        const write = h.review.memory.write.bind(h.review.memory);
+        h.review.memory.write = (id, content, base, evidence, operationId) => {
+          if (id === CORE) { landOnDisk(h, id, content, base, operationId); return Promise.resolve({ commit: 'e'.repeat(40), sha256: digest(content) }); }
+          return write(id, content, base, evidence, operationId);
+        };
+        const next = coreText + 'Постійне правило: зустріч щочетверга 🗓️.\n';
+        await pass(h, clock, json({ action: 'lookup', candidates: ['meetings'], queries: [{ text: 'meetings' }], shows: [CORE] }),
+          json({ action: 'plan', summary: 'standing rule', candidates: ['meetings'], updates: [{ path: CORE, mode: 'update', baseSha256: digest(coreText), content: next }] }));
+        const first = reviewRequests(h)[0]! as Sent;
+        const activeText = coreSent(first);
+        expect(activeText).toBe('## core/standing.md\nSynthetic core: a fictional test team.');
+        // Nothing to fold or split: the size alone, without the list's lead.
+        expect(JSON.stringify(first.messages)).toContain(activeLine('gen.0', bytes(activeText)));
+        expect(JSON.stringify(first.messages)).not.toContain('Pending core text also');
+        expect(JSON.stringify(first.messages)).not.toContain(TASKS_LINE);
+
+        // The core write is confirmed but not active: a held row keeps the window where it is through the next turn.
+        expect(h.strategy.getState().pendingGeneration).toMatchObject({ tag: 'gen.1' });
+        const row = h.cm.getAllMessages()[0]!;
+        h.strategy.markUncertainSequence(row.sequence);
+        await realWake(h, 'TWO: ' + prose(31_000));
+        h.strategy.clearUncertainSequence(row.sequence);
+        const sentBefore = reviewRequests(h).length;
+        await pass(h, clock, json({ action: 'no_change', summary: 'nothing durable', candidates: [] }));
+        const second = reviewRequests(h)[sentBefore]! as Sent;
+        const suffix = JSON.stringify(second.messages);
+        const pendingText = `${activeText}\nПостійне правило: зустріч щочетверга 🗓️.`;
+        expect(coreSent(second)).toBe(activeText);
+        expect(suffix).toContain(JSON.stringify(`Confirmed pending core (not yet active):\n${pendingText}`).slice(1, -1));
+        expect(suffix).toContain(activeLine('gen.0', bytes(activeText)));
+        expect(suffix).toContain(pendingLine('gen.1', bytes(pendingText)));
+
+        // Active from the next window on: the size is the new text's, and no pending line is left.
+        await realWake(h, 'THREE: ' + prose(31_000));
+        expect(h.strategy.getActiveGeneration().coreSha256).toBe(h.coordinator.confirmedDiskCore().sha256);
+        const sentThen = reviewRequests(h).length;
+        await pass(h, clock, json({ action: 'no_change', summary: 'nothing durable', candidates: [] }));
+        const third = reviewRequests(h)[sentThen]! as Sent;
+        expect(coreSent(third)).toBe(pendingText);
+        expect(JSON.stringify(third.messages)).toContain(activeLine(h.strategy.getActiveGeneration().tag, bytes(pendingText)));
+        expect(JSON.stringify(third.messages)).not.toContain('Pending core text also');
+
+        // Only the Idle pass is told: no ordinary request and no stored state carries the line.
+        expect(JSON.stringify(ordinaryRequests(h))).not.toContain('Core memory text in this request');
+        expect(JSON.stringify(h.strategy.getState())).not.toContain('coreBytes');
+      }, 120_000);
+
       test('the task list gets past 200 folded pages: the scan cursor is kept in the store, and the first pass after a restart lists page 201', async () => {
         const page = (n: number) => `notes/timeline/2026-10/p${String(n).padStart(4, '0')}-idle`;
         const { h, clock, reopen } = await timelineHarness(FOLD);

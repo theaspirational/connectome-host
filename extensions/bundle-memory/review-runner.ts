@@ -31,6 +31,7 @@ import { isReviewWriteOrigin, type ReviewWriteOrigin, type ReviewWriteTrigger } 
 import { MAX_IDLE_REVIEW_FOLDED, ORDINARY_REVIEW_PLAN_UPDATES, type ResolvedIdleReviewConfig } from './types.js';
 import type { ReviewConfirmedWrites } from './notices/review-start-notice.js';
 import { READER_CLIENT_TOOL_CALL_CAUSE } from './host-private-attempts.js';
+import { coreTextBytes } from './bundle-store.js';
 import type { BundleMemoryCoordinator } from './coordinator.js';
 import { buildAtomicUnits } from './cut-planner.js';
 import { noteId, noteTree } from './notes-scope.js';
@@ -2720,9 +2721,17 @@ function rotatingScan<T extends { id: string }>(sorted: readonly T[], after: str
 
 const byId = <T extends { id: string }>(a: T, b: T): number => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0);
 
+/** The core text an idle pass's request carries, by generation, in UTF-8 bytes (coreTextBytes): sizes only, no text. */
+export interface IdleCoreSizes {
+  /** The core in the request's system text. */
+  active: { tag: string; bytes: number };
+  /** The confirmed core that is not active yet, which the request carries after the task list. */
+  pending?: { tag: string; bytes: number };
+}
+
 /** One idle task list and the scan behind it (planIdleFoldTasks). */
 export interface IdleFoldTaskPlan {
-  /** The list for the pass's opening, or null when it has nothing to list. */
+  /** The list for the pass's opening (the core sizes alone when there is no work to list), or null when it has nothing. */
   text: string | null;
   /** Where the scans stopped: the cursor the next pass starts from. */
   cursor: IdleScanCursor;
@@ -2756,13 +2765,16 @@ export interface IdleFoldTaskPlan {
  * When the list is not empty and a scan did not cover the whole listing this pass, or the listing says it is not
  * the whole bundle, the list says so (idleFoldTasksScan, idleFoldTasksSizeScan, idleFoldTasksIncomplete): what was
  * not checked is not claimed folded or small.
+ *
+ * With `core`, the text ends with the size of the core the request carries (idleFoldTasksCore, and
+ * idleFoldTasksPendingCore for a pending one). With no work to list it is those lines alone, without the list's lead.
  */
 export function planIdleFoldTasks(
   listing: ReviewListing,
   frontmatterOf: (id: string) => string | null,
   maxNoteBytes: number | undefined,
   p: ReviewPrompts = DEFAULT_REVIEW_PROMPTS,
-  scan: { cursor?: IdleScanCursor | null; sizeOf?: (id: string) => number | null } = {},
+  scan: { cursor?: IdleScanCursor | null; sizeOf?: (id: string) => number | null; core?: IdleCoreSizes } = {},
 ): IdleFoldTaskPlan {
   const oneLine = (text: string) => text.replace(/\s+/g, ' ').trim();
   const cursor = scan.cursor ?? null;
@@ -2827,7 +2839,12 @@ export function planIdleFoldTasks(
     ...(sizes ? { sizes } : {}),
     ...(listing.incomplete ? { incomplete: listing.incomplete } : {}),
   };
-  if (unfolded.length === 0 && oversized.length === 0) return { text: null, ...facts };
+  const core = scan.core ? [
+    p.text('idleFoldTasksCore', { generationTag: scan.core.active.tag, coreBytes: scan.core.active.bytes }),
+    ...(scan.core.pending
+      ? [p.text('idleFoldTasksPendingCore', { generationTag: scan.core.pending.tag, coreBytes: scan.core.pending.bytes })] : []),
+  ] : [];
+  if (unfolded.length === 0 && oversized.length === 0) return { text: core.length > 0 ? core.join('\n') : null, ...facts };
   return {
     text: [
       p.text('idleFoldTasks'),
@@ -2837,6 +2854,7 @@ export function planIdleFoldTasks(
         ? [p.text('idleFoldTasksScan', { checked: timelineScan.visited, total: timeline.length })] : []),
       ...(sizes && sizes.checked < sizes.total ? [p.text('idleFoldTasksSizeScan', { checked: sizes.checked, total: sizes.total })] : []),
       ...(listing.incomplete ? [p.text('idleFoldTasksIncomplete')] : []),
+      ...core,
     ].join('\n'),
     ...facts,
   };
@@ -2867,6 +2885,7 @@ async function idleFoldTaskList(
   coordinator: BundleMemoryCoordinator,
   maxNoteBytes: number | undefined,
   p: ReviewPrompts,
+  core: IdleCoreSizes,
   idleScan?: RunMemoryReviewOptions['idleScan'],
 ): Promise<string | null> {
   const memory = coordinator.reviewMemory;
@@ -2888,6 +2907,7 @@ async function idleFoldTaskList(
   try {
     plan = planIdleFoldTasks(listing, (id) => coordinator.store.conceptFrontmatter(id), maxNoteBytes, p, {
       cursor,
+      core,
       ...(maxNoteBytes !== undefined ? { sizeOf: (id: string) => coordinator.store.conceptFileBytes(id) } : {}),
     });
   } catch (err) {
@@ -3284,7 +3304,14 @@ async function runReadBeforeWriteReview(params: {
   // v1IdleReview.fold: an idle pass that writes its own timeline page (v1TimelineFiles, still on for this pass) may
   // fold timeline pages into topic pages, and opens with the Host's task list.
   const foldAvailable = native?.idleReview?.fold === true && !native.pilotItinerary && options.timelineFile !== undefined;
-  const foldTasks = foldAvailable ? await idleFoldTaskList(coordinator, maxNoteBytes, p, options.idleScan) : null;
+  // Its core sizes are of the texts this request carries: the active core pack() rendered into its system text, and the
+  // pending core the suffix quotes below.
+  const foldTasks = foldAvailable
+    ? await idleFoldTaskList(coordinator, maxNoteBytes, p, {
+        active: { tag: currentGen.tag, bytes: coordinator.activeCoreTextBytes() },
+        ...(pending ? { pending: { tag: pending.tag, bytes: coreTextBytes(currentCore) } } : {}),
+      }, options.idleScan)
+    : null;
   // v1IdleReview.fold: a native or late pass that writes its own timeline record may keep that record open for Idle
   // with `"idle_work": true` (prompt key idleWork); without it the record of a pass that changed nothing is written
   // already folded unless timelineRecordNeedsFold finds work in it.
