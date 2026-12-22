@@ -1427,7 +1427,7 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
     expect(h.review.calls.filter((c) => c.op === 'write')).toEqual([]);
   }, 30_000);
 
-  test('maxNoteBytes: a repeated oversized page refuses the pass with no write; without the limit the same page is written', async () => {
+  test('maxNoteBytes: a repeated oversized page refuses the pass with no write; under the default limit the same page is written', async () => {
     const big = 'The venue is Pier Seven. ' + 'Older detail. '.repeat(60);
     const plan = () => json({ action: 'plan', summary: 'venue', candidates: ['pier seven'],
       updates: [{ path: 'notes/venue', mode: 'create', baseSha256: 'absent', content: big }] });
@@ -1454,7 +1454,25 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
     open.scripted.completeReplies.push(json({ action: 'lookup', queries: [{ text: 'venue' }] }), plan());
     await open.fw.maintenanceTick();
     expect(openOutcomes).toEqual(['credited']);
-    expect(JSON.stringify(reviewRequests(open)[0]!.messages)).not.toContain('A notes/ or core/ page is at most');
+    expect(JSON.stringify(reviewRequests(open)[0]!.messages)).toContain('A notes/ or core/ page is at most 8192 bytes');
+  }, 60_000);
+
+  test('maxNoteBytes omitted: a page of 8193 bytes is corrected, one of 8192 is written', async () => {
+    const page = (bytes: number) => 'The venue is Pier Seven. '.padEnd(bytes, 'x');
+    const plan = (bytes: number) => json({ action: 'plan', summary: 'venue', candidates: ['pier seven'],
+      updates: [{ path: 'notes/venue', mode: 'create', baseSha256: 'absent', content: page(bytes) }] });
+    const h = await harness({ nativeReview: { startHeadroomTokens: 500_000 } });
+    await h.say('The venue is Pier Seven.');
+    showDiskCore(h);
+    writeToDisk(h);
+    const outcomes: string[] = [];
+    h.coordinator.recordNativeReviewPass = (code) => { outcomes.push(code); };
+    h.review.memory.query = async (q) => ({ query: q, omitted: [], results: [] });
+    h.scripted.completeReplies.push(json({ action: 'lookup', queries: [{ text: 'venue' }] }), plan(8193), plan(8192));
+    await h.fw.maintenanceTick();
+    expect(outcomes).toEqual(['credited']);
+    expect(h.review.calls.filter((c) => c.op === 'write')).toHaveLength(1);
+    expect(JSON.stringify(reviewRequests(h)[2]!.messages)).toContain('over 8192 bytes');
   }, 60_000);
 
   test('lookup tree: a branch of the bundle is listed from the live listing, each tree one read call', async () => {
@@ -8991,11 +9009,11 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
         for (const bad of [3, 17, 1, 4.5]) {
           expect(() => resolve({ ...base, v1IdleReview: { maxPlanUpdates: bad } })).toThrow('nativeReview.v1IdleReview.maxPlanUpdates must be an integer between 4 and 16');
         }
-        // fold: a boolean, on only beside v1TimelineFiles; false (or absent) leaves nothing in the resolved configuration.
+        // fold: a boolean, on only beside v1TimelineFiles, and there by default; false leaves nothing in the resolved configuration.
         const files = { ...base, v1Timeline: true, v1TimelineFiles: true };
         expect(resolve({ ...files, v1IdleReview: { fold: true } }).v1IdleReview).toEqual({ maxRounds: 6, maxReadCalls: 8, maxPlanUpdates: 4, fold: true });
         expect(resolve({ ...files, v1IdleReview: { fold: false } }).v1IdleReview).toEqual({ maxRounds: 6, maxReadCalls: 8, maxPlanUpdates: 4 });
-        expect(resolve({ ...files, v1IdleReview: { fold: false, maxPlanUpdates: 6 } }).v1IdleReview)
+        expect(resolve({ ...files, v1IdleReview: { fold: true, maxPlanUpdates: 6 } }).v1IdleReview)
           .toEqual(resolve({ ...files, v1IdleReview: { maxPlanUpdates: 6 } }).v1IdleReview!);
         expect(() => resolve({ ...base, v1IdleReview: { fold: true } }))
           .toThrow('nativeReview.v1IdleReview.fold requires v1TimelineFiles: true');
@@ -10068,8 +10086,8 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
         expect(timelineFoldState(own()[1]!)).toBe('folded');
       }, 90_000);
 
-      test('off: fold false or absent sends byte-identical requests, and a plan that lists "folded" folds nothing', async () => {
-        const requestOf = async (idle: Record<string, unknown>) => {
+      test('fold omitted sends the requests of fold true and folds; with fold false nothing of it is sent, and a plan that lists "folded" folds nothing', async () => {
+        const requestOf = async (idle: Record<string, unknown>, folds: boolean) => {
           const { h, clock } = await timelineHarness({ v1Timeline: true, v1TimelineFiles: true, v1IdleReview: idle });
           h.review.seed(TL, TL_TEXT);
           h.review.seed(TOPIC, TOPIC_TEXT);
@@ -10079,18 +10097,28 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
           await pass(h, clock, lookup, foldPlan(h));
           expect(outcomes).toEqual(['credited']);
           expect(h.review.calls.filter((c) => c.op === 'write').map((c) => c.arg).slice(0, 1)).toEqual([TOPIC]);
-          expect(h.review.calls.filter((c) => c.op === 'write').map((c) => c.arg)).not.toContain(TL);
-          expect(h.review.noteBody(TL)).toBe(TL_TEXT);
-          expect(h.notices.filter((n) => n.kind === 'bundle-native-review-finished')[0]!.data).not.toHaveProperty('timelineFolded');
+          const written = h.review.calls.filter((c) => c.op === 'write').map((c) => c.arg);
+          const finished = h.notices.filter((n) => n.kind === 'bundle-native-review-finished')[0]!.data;
+          if (folds) {
+            expect(written).toContain(TL);
+            expect(finished).toHaveProperty('timelineFolded', 1);
+          } else {
+            expect(written).not.toContain(TL);
+            expect(h.review.noteBody(TL)).toBe(TL_TEXT);
+            expect(finished).not.toHaveProperty('timelineFolded');
+          }
           return reviewRequests(h).map((r) => JSON.stringify(r).split(h.dir).join('<dir>'));
         };
-        const absent = await requestOf({ maxPlanUpdates: 6 });
-        const off = await requestOf({ maxPlanUpdates: 6, fold: false });
+        const absent = await requestOf({ maxPlanUpdates: 6 }, true);
+        const on = await requestOf({ maxPlanUpdates: 6, fold: true }, true);
+        const off = await requestOf({ maxPlanUpdates: 6, fold: false }, false);
         expect(absent).toHaveLength(2);
-        expect(off).toEqual(absent);
-        expect(absent.join('')).not.toContain(FOLD_LINE);
-        expect(absent.join('')).not.toContain(TASKS_LINE);
-        expect(absent.join('')).not.toContain('idle_work');
+        expect(absent).toEqual(on);
+        expect(absent.join('')).toContain(FOLD_LINE);
+        expect(off).toHaveLength(2);
+        expect(off.join('')).not.toContain(FOLD_LINE);
+        expect(off.join('')).not.toContain(TASKS_LINE);
+        expect(off.join('')).not.toContain('idle_work');
       }, 90_000);
     });
 
@@ -20145,8 +20173,8 @@ describe.if(HAS_SHARED_ROUND)('v1 window on the Responses wire: a row holding an
 
 describe('nativeReview.maxNoteBytes: configuration', () => {
   const base = { bundlePath: '/tmp/b', dnaSha256: 'b'.repeat(64), readBeforeWrite: { enabled: true } };
-  test('omitted leaves no limit; an integer from 512 to 262144 is kept; anything else is refused', () => {
-    expect('maxNoteBytes' in resolveBundleMemoryConfig({ ...base, nativeReview: { enabled: true } }).nativeReview).toBe(false);
+  test('omitted is 8192; an integer from 512 to 262144 is kept; anything else is refused', () => {
+    expect(resolveBundleMemoryConfig({ ...base, nativeReview: { enabled: true } }).nativeReview.maxNoteBytes).toBe(8192);
     expect(resolveBundleMemoryConfig({ ...base, nativeReview: { enabled: true, maxNoteBytes: 4096 } }).nativeReview.maxNoteBytes).toBe(4096);
     for (const bad of [0, 511, 262145, 4096.5, '4096', null]) {
       expect(() => resolveBundleMemoryConfig({ ...base, nativeReview: { enabled: true, maxNoteBytes: bad } }))
