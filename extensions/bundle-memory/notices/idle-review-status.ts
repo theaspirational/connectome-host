@@ -8,6 +8,7 @@
  * no content, no IDs. Nothing here is announced, and nothing here decides a start (v1TtlStart does).
  */
 import { idleReviewLabel } from './review-start-notice.js';
+import type { TimelinePageMissingReason } from '../review-runner.js';
 
 export const UNKNOWN = 'unknown';
 export type Known<T> = T | typeof UNKNOWN;
@@ -56,13 +57,22 @@ function duration(ms: Known<number>): string {
   return parts.filter(([n]) => n > 0).map(([n, unit]) => `${n}${unit}`).join('') || '0s';
 }
 
+/** Only the last saved Review (a credit or recorded Gap Review), not necessarily an idle start. */
+const MISSING_PAGE: Record<TimelinePageMissingReason, string> = {
+  'source-period-unavailable': 'source period unavailable',
+  'invalid-start': 'source start time missing or invalid',
+  'invalid-end': 'source end time missing or invalid',
+  'invalid-start-and-end': 'source start and end times missing or invalid',
+};
+
 /** One fixed line for an operator. `state` is where the start stands (strategy.ts, V1IdleStartFact). */
-export function idleReviewStatusText(window: IdleReviewCacheWindow, state: string): string {
+export function idleReviewStatusText(window: IdleReviewCacheWindow, state: string, missing?: TimelinePageMissingReason): string {
   const opens = duration(window.opensAfterMs);
   const closes = duration(window.closesAfterMs);
   const estimate = opens === UNKNOWN || closes === UNKNOWN ? UNKNOWN : `[${opens}, ${closes}) after the anchor`;
   const anchor = anchorDate(window.anchorAt)?.toISOString() ?? UNKNOWN;
   return `${idleReviewLabel('idle-cache-ttl')}: state ${state}; Host scheduling estimate [TTL - margin, TTL): ${estimate} ` +
     `(configured TTL ${duration(window.ttlMs)}, margin ${duration(window.marginMs)}); ` +
-    `anchor (last confirmed ordinary request began) ${anchor}; actual provider TTL ${UNKNOWN}.`;
+    `anchor (last confirmed ordinary request began) ${anchor}; actual provider TTL ${UNKNOWN}.` +
+    (missing && Object.hasOwn(MISSING_PAGE, missing) ? ` Last recorded Review — Timeline page not written: ${MISSING_PAGE[missing]}.` : '');
 }
