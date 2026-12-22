@@ -422,7 +422,7 @@ describe('Native Memory Review automatic start: service home announcement (offli
     const started = f.posts.slice(before);
     expect(started.map(topic)).toEqual(['agent incidents', 'agent incidents', 'agent incidents']);
     expect(started.map(notice)).toEqual([
-      '**Native Memory Review started automatically**\n\n**Reason:** idle + approaching cache TTL.',
+      '**Native Memory Review started automatically**\n\n**Reason:** Idle Review · trigger=cache-ttl.',
       '**Native Memory Review started automatically**\n\n**Reason:** approaching context limit.',
       '**Native Memory Review started automatically**\n\n**Reason:** approaching context limit.',
     ]);
