@@ -425,6 +425,16 @@ const specs: Record<string, ReviewPromptSpec> = {
   idleFoldTasksIncomplete: {
     text: 'The bundle listing was incomplete: pages it left out were not checked for this list.',
   },
+  // The size of the core text this request carries, and of the pending core text it carries beside it, if any.
+  idleFoldTasksCore: {
+    text: 'Core memory text in this request (active generation {generationTag}): {coreBytes} bytes (UTF-8), its "## core/..." ' +
+      'headings included. For information, not a task or a limit; it is not a file size or a token count.',
+    vars: ['generationTag', 'coreBytes'],
+  },
+  idleFoldTasksPendingCore: {
+    text: 'Pending core text also in this request (generation {generationTag}, not yet active): {coreBytes} bytes (UTF-8), counted the same way.',
+    vars: ['generationTag', 'coreBytes'],
+  },
   idleWork: {
     text: 'Add "idle_work": true to your final decision ("no_change" or "plan") when its timeline record leaves something for ' +
       'Idle Review to weigh or finish later: a standing rule or correction that may belong in core memory, or memory work ' +
