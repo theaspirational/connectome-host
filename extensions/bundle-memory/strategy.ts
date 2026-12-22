@@ -94,6 +94,7 @@ import {
   type MemoryReviewOutcome,
   type NativeReviewPassOptions,
   type ReviewPreWriteRevalidation,
+  type TimelinePageMissingReason,
 } from './review-runner.js';
 import {
   estimateNativeRequestTokens,
@@ -739,6 +740,8 @@ export class BundleMemoryStrategy implements ContextStrategy {
   private timelineId = 'bundle-memory:v1-timeline';
   /** The timeline cannot be written in this process (its state could not be registered): nothing is owed to it. */
   private v1TimelineOff = false;
+  /** Operator diagnostic for the last successfully saved Review in this process only, never a journal or timeline field. */
+  private v1TimelinePageMissing?: TimelinePageMissingReason;
   /**
    * v1IdleReview.fold: the snapshot state that keeps where the idle task list's scans stopped (IdleScanCursor), beside
    * the strategy's own state so that state's shape is unchanged. Registered only with fold on.
@@ -965,7 +968,7 @@ export class BundleMemoryStrategy implements ContextStrategy {
     // The two states with no turn of this window to count from.
     const anchored = state !== 'cache-expiry-unknown' && state !== 'cache-ttl-no-request';
     const cacheWindow = idleReviewCacheWindow(cacheTtlMs, cacheTtlMarginMs, anchored ? this.v1LastOrdinaryCall?.at : undefined);
-    return { state, cacheWindow, text: idleReviewStatusText(cacheWindow, state) };
+    return { state, cacheWindow, text: idleReviewStatusText(cacheWindow, state, this.v1TimelinePageMissing) };
   }
 
   /** Bound only by the fresh Host headless Pilot, never by startup history. */
@@ -1074,6 +1077,7 @@ export class BundleMemoryStrategy implements ContextStrategy {
 
   /** In-memory v1 window and pressure state; the persisted episode is read back by restoreV1Pressure. */
   private resetV1Memory(): void {
+    this.v1TimelinePageMissing = undefined;
     if (this.v1Auto) this.v1WindowBoundary = null;
     this.v1MoveThrough = null;
     this.v1MoveRelaxed = null;
@@ -4113,7 +4117,10 @@ export class BundleMemoryStrategy implements ContextStrategy {
    * nativeReview.v1Timeline: where the timeline stands, for an operator and for tests. Counts, numbers and
    * fixed codes only.
    */
-  getV1TimelineStatus(): { next: number; owed: number; skipped: number; verified: number | null; fault: V1TimelineFault | null } {
+  getV1TimelineStatus(): {
+    next: number; owed: number; skipped: number; verified: number | null; fault: V1TimelineFault | null;
+    timelinePageMissing?: TimelinePageMissingReason;
+  } {
     const saved = this.state.v1Timeline;
     return {
       next: saved?.next ?? 0,
@@ -4121,6 +4128,7 @@ export class BundleMemoryStrategy implements ContextStrategy {
       skipped: saved?.skipped?.count ?? 0,
       verified: this.v1TimelineVerified,
       fault: this.v1TimelineFault ? { ...this.v1TimelineFault } : null,
+      ...(this.v1TimelinePageMissing ? { timelinePageMissing: this.v1TimelinePageMissing } : {}),
     };
   }
 
@@ -5152,6 +5160,7 @@ export class BundleMemoryStrategy implements ContextStrategy {
         }
         throw err;
       }
+      this.v1TimelinePageMissing = outcome.timelinePageMissing;
       this.flushV1Timeline();
       // v1HandoffWake "hint": what the Review said of this handoff, as a fixed label (nothing of its text).
       if (this.config.nativeReview.v1HandoffWake === 'hint' && v1 === true && this.v1Auto && outcome.handoff !== undefined) {
@@ -5564,6 +5573,7 @@ export class BundleMemoryStrategy implements ContextStrategy {
         finish('failed', 'persistence-failed');
         return { ok: false, reason: String(err) };
       }
+      this.v1TimelinePageMissing = outcome.timelinePageMissing;
       this.flushV1Timeline();
       this.coordinator.setPendingGeneration(outcome.pendingGeneration);
       finish('recorded');
