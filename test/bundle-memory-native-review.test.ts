@@ -4856,6 +4856,14 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
     expect(h.strategy.getReviewedThroughSequence()).toBe(0);
   }, 30_000);
 
+  /** The stored rows, not the strategy's synthetic clock, date each page in UTC. */
+  function expectedTimelineTitle(rows: readonly StoredMessage[], topic: string): string {
+    const day = (row: StoredMessage) => row.timestamp.toISOString().slice(0, 10);
+    const first = day(rows[0]!);
+    const last = day(rows.at(-1)!);
+    return first === last ? `${first}: ${topic}` : `${first} – ${last}: ${topic}`;
+  }
+
   describe('handoff: Review hands the next window a short note; a failed pressure Review keeps the last whole turns (v1Handoff, v1CarryTurnsPercent)', () => {
     const BASE = { v1Window: true, v1AutoStart: true, cacheTtlMs: 3_600_000, cacheTtlMarginMs: 900_000,
       v1EarlyStartPercent: 30, v1EarlyIdleMs: 30_000, lookupReserveTokens: 0 };
@@ -4992,6 +5000,7 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
         await realWake(h, 'FIRST: what do we know about meetings? ' + prose(31_000));
         await until(() => rowWith(h, 'FIRST-ANSWER') !== undefined, 'the first turn was not answered');
         await h.fw.runUntilIdle();
+        const firstTitle = expectedTimelineTitle(h.cm.getAllMessages(), 'nothing durable');
         const reply = h.cm.getAllMessages().at(-1)!;
         await reviewNow(h, clock, noChange(ONE));
         expect(outcomes).toEqual(['credited']);
@@ -5001,7 +5010,8 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
         const move = state(h).v1WindowMove as { throughSequence: number; handoff: string; entry: true };
         expect(move).toMatchObject({ throughSequence: reply.sequence, entry: true });
         const [title, period, blank, ...body] = move.handoff.split('\n');
-        expect([title, blank, body.join('\n')]).toEqual(['Idle Review: nothing durable', '', ONE]);
+        expect([title, blank, body.join('\n')]).toEqual([firstTitle, '', ONE]);
+        expect(contents.get(page!)).toContain(`title: "${firstTitle}"\n`);
         expect(period).toMatch(periodLine);
         // The page's own period, as the page in the bundle holds it.
         const [from, to] = period!.split(' to ');
@@ -5014,7 +5024,7 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
         expect(opening).toContain(ENTRY_NOTE);
         expect(opening).toContain('It is a record, not a request: do not redo what it lists as done.');
         expect(opening.split(ENTRY_NOTE)).toHaveLength(2);
-        expect(opening).toContain('Idle Review: nothing durable');
+        expect(opening).toContain(firstTitle);
         expect(opening).toContain('HANDOFF-ONE');
         const sent = JSON.stringify(next.messages);
         expect(sent.indexOf(ENTRY_NOTE)).toBeLessThan(sent.indexOf('NEXT: and where'));
@@ -5027,11 +5037,19 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
 
         // The next pass's page replaces it in the window that pass's move opens.
         await realWake(cold, 'SECOND: ' + prose(31_000));
-        await reviewNow(cold, clock, noChange(TWO));
+        const secondRows = cold.cm.getAllMessages().filter((row) => row.sequence >= anchor);
+        const secondTitle = expectedTimelineTitle(secondRows, 'Room confirmed');
+        const summary = 'Room confirmed. ' + 'Details for the page only. '.repeat(20).trim();
+        await reviewNow(cold, clock, json({ action: 'no_change', summary, candidates: [], handoff: TWO }));
         const third = await realWake(cold, 'THIRD: one more.');
-        expect(firstText(third)).toContain(ENTRY_NOTE);
-        expect(firstText(third)).toContain('HANDOFF-TWO');
-        expect(firstText(third)).not.toContain('HANDOFF-ONE');
+        const replacement = firstText(third);
+        expect(replacement).toContain(ENTRY_NOTE);
+        expect(replacement).toContain(secondTitle);
+        expect(replacement).toContain('HANDOFF-TWO');
+        const messages = JSON.stringify(third.messages);
+        expect(messages).not.toContain(firstTitle);
+        expect(messages).not.toContain('HANDOFF-ONE');
+        expect(messages).not.toContain('Details for the page only.');
         await cold.fw.stop();
       }, 90_000);
 
@@ -5040,12 +5058,14 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
         await realWake(h, 'FIRST: what do we know about meetings? ' + prose(31_000));
         await until(() => rowWith(h, 'FIRST-ANSWER') !== undefined, 'the first turn was not answered');
         await h.fw.runUntilIdle();
+        const title = expectedTimelineTitle(h.cm.getAllMessages(), 'nothing durable');
         const reply = h.cm.getAllMessages().at(-1)!;
         await reviewNow(h, clock, noChange(ONE));
         expect(state(h).v1WindowMove).toEqual({ throughSequence: reply.sequence, handoff: ONE });
         const next = await realWake(h, 'NEXT: and where do we meet?');
         expect(firstText(next)).toContain(HANDOFF_NOTE);
-        expect(firstText(next)).not.toContain('Idle Review: nothing durable');
+        expect(firstText(next)).toContain('HANDOFF-ONE');
+        expect(JSON.stringify(next.messages)).not.toContain(title);
         await h.fw.stop();
       }, 90_000);
     });
@@ -9686,7 +9706,8 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
       expect(page.startsWith(`notes/timeline/${iso(one[0]!.timestamp).slice(0, 7)}/${stamp(one[0]!.timestamp)}-to-${stamp(one.at(-1)!.timestamp)}-idle-`)).toBe(true);
       expect(page).toMatch(/-idle-[0-9a-f]{12}$/);
       const text = contents.get(page)!;
-      expect(text.startsWith('---\ntype: timeline\ntitle: "Idle Review: Settled the CRM setup"\n')).toBe(true);
+      const title = expectedTimelineTitle(one, 'Settled the CRM setup');
+      expect(text.startsWith(`---\ntype: timeline\ntitle: "${title}"\n`)).toBe(true);
       expect(text).toContain('description: "Settled the CRM setup. Nothing durable."\n');
       expect(text).toContain(`period_start: ${iso(one[0]!.timestamp).replace(/\.\d{3}Z$/, 'Z')}\n`);
       expect(text).toContain('review-idle]\n');
@@ -9696,6 +9717,7 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
 
       // A plan: its own write first, the page last, both in the entry.
       await realWake(h, 'TWO: ' + prose(31_000));
+      const two = h.cm.getAllMessages().filter((row) => row.sequence > one.at(-1)!.sequence);
       clock.now += 31_000;
       scriptNotePlan(h, 'notes/meetings');
       await h.fw.maintenanceTick();
@@ -9705,7 +9727,7 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
       expect(writes).toHaveLength(3);
       expect(writes[1]).toBe('notes/meetings');
       expect(writes[2]).toMatch(/^notes\/timeline\/\d{4}-\d{2}\/\d{8}t\d{6}z-to-\d{8}t\d{6}z-idle-[0-9a-f]{12}$/);
-      expect(contents.get(writes[2]!)).toContain('title: "Idle Review: record correction"');
+      expect(contents.get(writes[2]!)).toContain(`title: "${expectedTimelineTitle(two, 'record correction')}"\n`);
       expect((h.strategy.getV1Timeline()[1] as V1TimelineCredited).writes.map((w) => w.path)).toEqual(['notes/meetings', writes[2]]);
     });
 

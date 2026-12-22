@@ -3,8 +3,9 @@
  *
  * The Host builds the page, not the model: its path, `type: timeline`, the period, the tags and
  * `folded` come from what the Host knows (the stretch's stored rows, what started the pass and what it decided),
- * so a Review cannot get its period or its name wrong. The Review gives only words: its summary becomes the
- * title and the description, its handoff record the body. `folded: true` from the start (v1IdleReview.fold) marks
+ * so a Review cannot get its period or its name wrong. The summary gives the dated title its topic and supplies
+ * the description. The page keeps the whole summary beside the handoff; only the short record goes to the next
+ * window. `folded: true` from the start (v1IdleReview.fold) marks
  * the record of a pass that changed nothing, did not say `"idle_work": true` and left Idle nothing to weigh
  * (timelineRecordNeedsFold).
  *
@@ -61,15 +62,7 @@ export function timelineFileKind(trigger: ReviewWriteTrigger): TimelineFileKind 
   }
 }
 
-const KIND_TITLE: Record<TimelineFileKind, string> = {
-  idle: 'Idle Review',
-  full: 'Context Full Review',
-  gap: 'Gap Review',
-  manual: 'Manual Review',
-  review: 'Review',
-};
-
-/** The longest title the Host writes, in characters, the kind's own words included. */
+/** The longest title the Host writes, in characters, the dates included. */
 export const MAX_TIMELINE_TITLE_CHARS = 120;
 /** The longest description the Host writes, in characters. */
 export const MAX_TIMELINE_DESCRIPTION_CHARS = 300;
@@ -85,18 +78,26 @@ function isoSeconds(at: Date): string {
   return `${at.toISOString().slice(0, 19)}Z`;
 }
 
-/** One line, inner whitespace folded, cut to `max` characters with an ellipsis. */
+/** Cut only between whitespace-delimited tokens, never inside a word, emoji sequence or note ID.
+ * If even the first token won't fit, let the caller supply a label rather than a misleading fragment. */
 function oneLine(text: string, max: number): string {
-  const folded = text.replace(/\s+/g, ' ').trim();
+  // Sanitize only the YAML fields. In Unicode mode Cs matches lone surrogates, never a valid pair.
+  const folded = text.replace(/[\s\p{Cc}]+/gu, ' ').replace(/[\p{Cs}\ufffe\uffff]/gu, '\ufffd').trim();
   const chars = [...folded];
-  return chars.length <= max ? folded : `${chars.slice(0, max - 1).join('').trimEnd()}…`;
+  if (chars.length <= max) return folded;
+  const cut = chars.lastIndexOf(' ', max - 1);
+  return cut < 0 ? '' : `${chars.slice(0, cut).join('')}…`;
 }
 
-/** The first sentence or line of the summary, for the title. */
+/** The first sentence or line of the summary, skipping Markdown dividers and heading marks. */
 function headline(summary: string): string {
-  const line = summary.trim().split(/\r?\n/, 1)[0] ?? '';
-  const sentence = /^(.+?[.!?])(\s|$)/u.exec(line);
-  return (sentence ? sentence[1]! : line).replace(/[.!?]$/u, '');
+  for (const raw of summary.split(/[\n\u0085\u2028\u2029]/u)) {
+    const line = raw.trim().replace(/^#{1,6}\s+/u, '');
+    if (!line || /^(?:-{3,}|\*{3,}|_{3,})$/u.test(line)) continue;
+    const sentence = /^(.+?[.!?])(\s|$)/u.exec(line);
+    return (sentence ? sentence[1]! : line).replace(/[.!?]$/u, '');
+  }
+  return '';
 }
 
 /** One stored row at an end of the stretch: its sequence, its store ID and when it was stored. */
@@ -246,7 +247,7 @@ export function timelineRecordNeedsFold(input: {
 export interface TimelineFile {
   path: string;
   content: string;
-  /** The page as the window that follows it shows it (nativeReview.v1LatestTimelineEntry): title, period, body. */
+  /** The next window (nativeReview.v1LatestTimelineEntry): title, period, handoff or short summary. */
   entry: string;
 }
 
@@ -262,10 +263,17 @@ export function buildTimelineFile(input: TimelineFileInput): TimelineFile | null
   const endStamp = timelineStamp(end);
   const path = timelineId(input.kind, start, end, timelineSourceKey(input.source));
 
-  const kindTitle = KIND_TITLE[input.kind];
-  const head = headline(input.summary);
-  const title = head ? oneLine(`${kindTitle}: ${head}`, MAX_TIMELINE_TITLE_CHARS) : kindTitle;
-  const description = oneLine(input.summary, MAX_TIMELINE_DESCRIPTION_CHARS) || `${kindTitle} of this stretch, with no summary.`;
+  const summary = input.summary.trim().replace(/\r\n?/g, '\n');
+  const handoff = input.handoff?.trim().replace(/\r\n?/g, '\n');
+  const periodStart = isoSeconds(start);
+  const periodEnd = isoSeconds(end);
+  const firstDay = periodStart.slice(0, 10);
+  const lastDay = periodEnd.slice(0, 10);
+  const prefix = firstDay === lastDay ? `${firstDay}: ` : `${firstDay} – ${lastDay}: `;
+  const topic = oneLine(headline(summary), MAX_TIMELINE_TITLE_CHARS - prefix.length);
+  const title = prefix + (topic || (summary ? 'Conversation' : 'No summary'));
+  const description = oneLine(summary, MAX_TIMELINE_DESCRIPTION_CHARS)
+    || (summary ? 'Full summary on the timeline page.' : 'No summary.');
 
   const tags: string[] = [];
   const add = (tag: string) => { if (!tags.includes(tag)) tags.push(tag); };
@@ -273,7 +281,9 @@ export function buildTimelineFile(input: TimelineFileInput): TimelineFile | null
   for (const stamp of [startStamp, endStamp]) add(`m${stamp.slice(0, 6)}`);
   add(`review-${input.kind}`);
 
-  const body = (input.handoff?.trim() || input.summary.trim() || 'No change.').replace(/\r\n?/g, '\n');
+  const body = handoff && summary && summary !== handoff
+    ? `${handoff}\n\n## Summary\n\n${summary}`
+    : handoff || summary || 'No change.';
   // A JSON string is a YAML double-quoted scalar: quotes, backslashes and control characters stay safe.
   const content = [
     '---',
@@ -281,15 +291,16 @@ export function buildTimelineFile(input: TimelineFileInput): TimelineFile | null
     `title: ${JSON.stringify(title)}`,
     `description: ${JSON.stringify(description)}`,
     `tags: [${tags.join(', ')}]`,
-    `period_start: ${isoSeconds(start)}`,
-    `period_end: ${isoSeconds(end)}`,
+    `period_start: ${periodStart}`,
+    `period_end: ${periodEnd}`,
     `folded: ${input.folded ? 'true' : 'false'}`,
     '---',
     '',
     body,
     '',
   ].join('\n');
-  const entry = `${title}\n${isoSeconds(start)} to ${isoSeconds(end)}\n\n${body}`;
+  const record = handoff || (summary.length > MAX_TIMELINE_DESCRIPTION_CHARS ? description : body);
+  const entry = `${title}\n${periodStart} to ${periodEnd}\n\n${record}`;
   return { path, content, entry };
 }
 
