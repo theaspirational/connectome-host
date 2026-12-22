@@ -124,6 +124,31 @@ describe('selectIdleFolds: which', () => {
     expect(result.oldestOf).toBe('scanned');
   });
 
+  test('turns: the oldest third of the places stays, the rest follow the cursor and wrap; resumeAfter passes over no page', () => {
+    const open = pages(range(1, 20));
+    const at = (after: string) => selectIdleFolds(scan(open, { rotation: { after } }));
+    expect(ids(at('').selected)).toEqual(range(1, 10).map(tl));
+    expect(at('').resumeAfter).toBe(tl(10));
+    expect(ids(at(tl(10)).selected)).toEqual([1, 2, 3, ...range(11, 7)].map(tl));
+    expect(at(tl(10)).resumeAfter).toBe(tl(17));
+    expect(ids(at(tl(17)).selected)).toEqual([...range(1, 7), 18, 19, 20].map(tl));
+    expect(at(tl(17)).resumeAfter).toBe(tl(7));
+    expect(ids(at(tl(20)).selected)).toEqual(range(1, 10).map(tl));
+    // Two classes: the cursor stops at the end that comes first, here the others' (3 turns), not the 4th of the first class.
+    const both = selectIdleFolds(scan([...pages(range(1, 20)), ...pages(range(21, 20), true)], { rotation: { after: '' } }));
+    expect(both.resumeAfter).toBe(tl(4));
+    // Nothing waits: no place to resume from.
+    expect(selectIdleFolds(scan(pages(range(1, 10)), { rotation: { after: tl(4) } })).resumeAfter).toBeNull();
+  });
+
+  test('turns by number: the same places, no resumeAfter, any number', () => {
+    const turn = (n: number) => selectIdleFolds(scan(pages(range(1, 20)), { rotation: { turn: n } }));
+    expect(ids(turn(0).selected)).toEqual(range(1, 10).map(tl));
+    expect(ids(turn(7).selected)).toEqual([1, 2, 3, ...range(11, 7)].map(tl));
+    expect(ids(turn(7 + 17).selected)).toEqual(ids(turn(7).selected));
+    expect(turn(7).resumeAfter).toBeNull();
+  });
+
   test('the input is not changed', () => {
     const candidates = Object.freeze([...pages([2, 1]), ...pages([3], true)].map((page) => Object.freeze(page)));
     selectIdleFolds({ candidates, complete: true, order: 'unknown' });
