@@ -78,15 +78,32 @@ function isoSeconds(at: Date): string {
   return `${at.toISOString().slice(0, 19)}Z`;
 }
 
-/** Cut only between whitespace-delimited tokens, never inside a word, emoji sequence or note ID.
- * If even the first token won't fit, let the caller supply a label rather than a misleading fragment. */
+const KANA = /[\p{Script=Hiragana}\p{Script=Katakana}]/u;
+const CJK = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}]/u;
+
+/** Permit word boundaries in unspaced Chinese and Japanese too. Don't take
+ * the segmenter's breaks at punctuation inside a note ID or release tag. */
+function cjkCut(text: string, budget: number): number {
+  const words = new Intl.Segmenter(KANA.test(text) ? 'ja' : 'zh', { granularity: 'word' });
+  let end = 0;
+  let cut = 0;
+  for (const { segment, isWordLike } of words.segment(text)) {
+    end += [...segment].length;
+    if (end > budget) break;
+    if ((isWordLike && CJK.test(segment)) || /^[。！？、，]$/u.test(segment)) cut = end;
+  }
+  return cut;
+}
+
+/** If even the first token won't fit, supply a label rather than a misleading fragment. */
 function oneLine(text: string, max: number): string {
   // Sanitize only the YAML fields. In Unicode mode Cs matches lone surrogates, never a valid pair.
   const folded = text.replace(/[\s\p{Cc}]+/gu, ' ').replace(/[\p{Cs}\ufffe\uffff]/gu, '\ufffd').trim();
   const chars = [...folded];
   if (chars.length <= max) return folded;
-  const cut = chars.lastIndexOf(' ', max - 1);
-  return cut < 0 ? '' : `${chars.slice(0, cut).join('')}…`;
+  const space = chars.lastIndexOf(' ', max - 1);
+  const cut = CJK.test(folded) ? Math.max(space, cjkCut(folded, max - 1)) : space;
+  return cut <= 0 ? '' : `${chars.slice(0, cut).join('')}…`;
 }
 
 /** The first sentence or line of the summary, skipping Markdown dividers and heading marks. */
@@ -94,8 +111,8 @@ function headline(summary: string): string {
   for (const raw of summary.split(/[\n\u0085\u2028\u2029]/u)) {
     const line = raw.trim().replace(/^#{1,6}\s+/u, '');
     if (!line || /^(?:-{3,}|\*{3,}|_{3,})$/u.test(line)) continue;
-    const sentence = /^(.+?[.!?])(\s|$)/u.exec(line);
-    return (sentence ? sentence[1]! : line).replace(/[.!?]$/u, '');
+    const sentence = /^(.+?)(?:[.!?](?=\s|$)|[。！？])/u.exec(line);
+    return sentence ? sentence[1]! : line;
   }
   return '';
 }

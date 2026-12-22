@@ -1,5 +1,6 @@
 import './bundle-memory-host.js';
 import { describe, expect, test } from 'bun:test';
+import { conceptBody } from '../extensions/bundle-memory/bundle-store.js';
 import {
   MAX_TIMELINE_DESCRIPTION_CHARS, MAX_TIMELINE_TITLE_CHARS, TIMELINE_FILE_KINDS, buildTimelineFile, foldTimelineText,
   handoffHasForCore, isOkfyWriteId, isTimelinePageHead, timelineFileKind, timelineFoldState,
@@ -109,6 +110,49 @@ describe('timeline-file: the page the Host builds for one Review (v1TimelineFile
       const page = buildTimelineFile({ kind: 'manual', source, summary, handoff })!;
       expect(page.content.endsWith('---\n\n' + handoff + '\n')).toBe(true);
       expect(page.entry.split('\n\n')[1]).toBe(handoff);
+    }
+  });
+
+  test('body controls in valid Unicode survive JSON, UTF-8, the Host body split and folding', () => {
+    const summary = 'Start\u0000\u0007\u001b[0m\u007f\u009fend.\n\tNext line.';
+    const page = buildTimelineFile({ kind: 'manual', source, summary })!;
+    const content = Buffer.from(JSON.parse(JSON.stringify(page)).content, 'utf8').toString('utf8');
+    expect(content).toBe(page.content);
+    expect(conceptBody(content)).toBe('\n' + summary + '\n');
+    expect(content).toContain('description: "Start [0m end. Next line."\n');
+    expect(foldTimelineText(content)!.endsWith('---\n\n' + summary + '\n')).toBe(true);
+    expect(page.entry.endsWith('\n\n' + summary)).toBe(true);
+  });
+
+  for (const phrase of ['今天讨论了项目进度和下次会议安排。', '会議で次の計画と担当者を確認しました。', 'カタカナカタカナカタカナ']) {
+    test(`long unspaced summary keeps useful text in both fields and the short entry: ${phrase}`, () => {
+      const summary = phrase.repeat(30);
+      const page = buildTimelineFile({ kind: 'manual', source, summary })!;
+      const title = JSON.parse(/^title: (.+)$/m.exec(page.content)![1]!);
+      const description = JSON.parse(/^description: (.+)$/m.exec(page.content)![1]!);
+      expect(title.startsWith('2026-12-16: ' + phrase.replace(/。$/, ''))).toBe(true);
+      expect([...title].length).toBeLessThanOrEqual(MAX_TIMELINE_TITLE_CHARS);
+      expect(description.startsWith(phrase)).toBe(true);
+      expect(description.endsWith('…')).toBe(true);
+      expect([...description].length).toBeLessThanOrEqual(MAX_TIMELINE_DESCRIPTION_CHARS);
+      expect(page.entry).toBe(title + '\n2026-12-16T14:15:02Z to 2026-12-16T18:30:00Z\n\n' + description);
+      expect(page.content.endsWith('---\n\n' + summary + '\n')).toBe(true);
+    });
+  }
+
+  test('unspaced text never cuts through an adjacent ID, combining sequence or emoji', () => {
+    for (const [token, room] of [['notes/clients/kyiv', 8], ['CRM-12345', 5], ['か\u3099', 1], ['👩🏽‍💻', 2]] as const) {
+      for (const [field, lead, limit] of [
+        ['title', '2026-12-16: ', MAX_TIMELINE_TITLE_CHARS], ['description', '', MAX_TIMELINE_DESCRIPTION_CHARS],
+      ] as const) {
+        const before = '会'.repeat(limit - lead.length - room - 1);
+        const summary = before + token + '続きです';
+        const page = buildTimelineFile({ kind: 'idle', source, summary })!;
+        const value = JSON.parse(new RegExp('^' + field + ': (.+)$', 'm').exec(page.content)![1]!);
+        expect(value.startsWith(lead + '会')).toBe(true);
+        expect(value).toMatch(/会…$/);
+        expect(page.content.endsWith('\n\n' + summary + '\n')).toBe(true);
+      }
     }
   });
 

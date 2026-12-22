@@ -1177,12 +1177,16 @@ schema: the check names in
 their order, codes from a fixed list (`ok` exactly when a check passed), and
 facts that are only counts or booleans, from a fixed list of names. The
 check has 120 seconds; it runs in its own process group, which the parent
-stops (`SIGKILL`) on time-out or when the CLI is interrupted. No report, a malformed,
-over-size or extra-data report, a time-out, a signal or a non-zero exit gives
-one fixed refusal code instead (`preflight-no-report`,
-`preflight-report-invalid`, `preflight-report-too-large`,
-`preflight-timeout`, `preflight-child-failed`, `preflight-error`); the parent
-never prints anything the child wrote other than the validated report.
+stops (`SIGKILL`) on time-out or when the CLI is interrupted. The parent
+reads the report only after an uninterrupted exit zero with no signal.
+Otherwise it returns a fixed refusal code: `preflight-child-exit` for a
+non-zero exit, `preflight-child-signal` for a signal, `preflight-timeout` for
+a time-out, `preflight-child-failed` for a CLI interruption (even if the
+child exited zero) or an unknown outcome, and `preflight-error` if it could
+not run the check. A missing, over-size or invalid report gives
+`preflight-no-report`, `preflight-report-too-large` or
+`preflight-report-invalid` respectively. The parent never prints anything
+the child wrote other than the validated report.
 
 These checks on the report file are a format check, not authentication. Code
 running in the child knows the file's name and could write a valid report of

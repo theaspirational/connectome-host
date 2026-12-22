@@ -1,6 +1,8 @@
+import { isIsoPageDate } from './frontmatter-dates.js';
+
 /** Ordinary turns only. No store, filesystem or cross-request state: one ranker per bounded read. */
 export const MAX_QUERY_TERMS = 48;
-/** What a spelling alternation adds to a term's score, as a share of an exact stem. */
+/** What a spelling alternation or compound part adds, as a share of an exact stem. */
 const ALTERNATE_WEIGHT = 0.25;
 
 // Keep version strings and IDs whole. U+02BC is itself a Unicode letter: normalize before
@@ -30,6 +32,22 @@ function stem(word: string) {
   if (base.length < 3 || base === word) return word;
   // пам’яттю / пам’ять, рішення / рішень
   return base.replace(/([дтзсцлнжчш])\1$/, '$1');
+}
+
+// Letter-only compounds and pairs of alternatives. Keep versions, numbered IDs,
+// paths (including a one-segment notes/ ID) and machine spellings intact.
+function proseCompound(word: string) {
+  return /^\p{L}+(?:-\p{L}+)+$/u.test(word) ||
+    (/^\p{L}+\/\p{L}+$/u.test(word) && !/^(?:notes|core|dna|meta)\//i.test(word));
+}
+
+// WORD stops at the first colon of an ISO timestamp. Check the actual date/time
+// before exposing day and month aliases; never prefix-match a longer ID or year.
+function isoDay(raw: string, text: string, position: number) {
+  if (!/^\d{4}-\d{2}-\d{2}(?:T\d{2})?$/.test(raw)) return;
+  // At most YYYY-MM-DDTHH:mm:ss.fffffffff+HH:mm, followed by a field boundary.
+  const value = raw.length === 10 ? raw : /^[\dT:+.Z-]+(?=$|[\s'",)\]])/.exec(text.slice(position, position + 36))?.[0];
+  if (value && isIsoPageDate(value)) return raw.slice(0, 10);
 }
 
 // Generate only in the marked direction, on both query and page. Never chain guesses or
@@ -84,11 +102,23 @@ type Page = {
 export function noteSearch(terms: string[], chars: number) {
   const strong = new Map<string, number>();
   const weak = new Map<string, number>();
+  const compounds = new Map<string, Set<number>>();
   for (const term of terms) {
     const base = stem(term);
     if (!strong.has(base)) strong.set(base, strong.size);
-    for (const other of alternates(term, base)) weak.set(other, strong.get(base)!);
+    const index = strong.get(base)!;
+    for (const other of alternates(term, base)) weak.set(other, index);
+    // Parts share the original term's df and saturation, not extra query slots.
+    // A part can belong to several compounds but never generates further guesses.
+    if (proseCompound(term)) {
+      for (const part of term.split(/[-/]/)) {
+        const key = stem(part);
+        if (!compounds.has(key)) compounds.set(key, new Set());
+        compounds.get(key)!.add(index);
+      }
+    }
   }
+  const dates = terms.some(term => /^\d{4}-\d{2}(?:-\d{2})?$/.test(term));
 
   function alternateIndex(word: string, base: string) {
     const queryGuess = weak.get(base);
@@ -116,35 +146,53 @@ export function noteSearch(terms: string[], chars: number) {
     let best = 0;
     let start = 0;
     let width = 0;
-    function count(raw: string, position: number) {
+    function hit(index: number, direct: boolean, position: number, size: number) {
+      while (range < ranges.length && position >= ranges[range]!.to) range++;
+      const weight = range < ranges.length && position >= ranges[range]!.from ? 3 : 1;
+      if (!exact[index] && !alternate[index]) df[index]++;
+      const counts = direct ? exact : alternate;
+      counts[index] += weight;
+      // Center on a direct hit before a guess; within each group prefer a boosted field.
+      const priority = (direct ? 3 : 0) + weight;
+      if (priority > best) {
+        best = priority;
+        start = position;
+        width = size;
+      }
+    }
+    function count(raw: string, position: number, prose = true, whole?: number) {
       const word = normalized(raw);
       const base = stem(word);
       const direct = strong.get(base);
       const index = direct ?? alternateIndex(word, base);
-      if (index === undefined) return;
-      while (range < ranges.length && position >= ranges[range]!.to) range++;
-      const weight = range < ranges.length && position >= ranges[range]!.from ? 3 : 1;
-      if (!exact[index] && !alternate[index]) df[index]++;
-      const counts = direct !== undefined ? exact : alternate;
-      counts[index] += weight;
-      // Center on a direct hit before a guess; within each group prefer a boosted field.
-      const priority = (direct !== undefined ? 3 : 0) + weight;
-      if (priority > best) {
-        best = priority;
-        start = position;
-        width = raw.length;
+      if (index !== undefined) hit(index, direct !== undefined, position, raw.length);
+      const parts = prose && compounds.get(base);
+      if (parts) {
+        for (const parent of parts) {
+          // Don't credit a whole match again via its parts.
+          if (parent !== whole) hit(parent, false, position, raw.length);
+        }
       }
+      return direct;
     }
     for (const token of words(text)) {
       length++;
       const raw = token[0];
-      count(raw, token.index);
+      const whole = count(raw, token.index);
       // Also allow a plain keyword in a compound (e.g. "call" in "on-call"), but
       // never split a query ID into OR terms. A release tag can follow a semver.
       if (/[._/-]/.test(raw)) {
-        for (const part of raw.matchAll(/[\p{L}\p{N}]+/gu)) count(part[0], token.index + part.index);
+        const prose = compounds.size > 0 && proseCompound(raw);
+        for (const part of raw.matchAll(/[\p{L}\p{N}]+/gu)) count(part[0], token.index + part.index, prose, whole);
         const tag = /-rc\.\d+$/i.exec(raw);
         if (tag) count(tag[0].slice(1), token.index + tag.index + 1);
+        if (dates) {
+          const day = isoDay(raw, text, token.index);
+          if (day) {
+            if (raw !== day) count(day, token.index);
+            count(day.slice(0, 7), token.index);
+          }
+        }
       }
     }
     pages++;

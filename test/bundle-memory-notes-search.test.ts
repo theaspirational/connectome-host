@@ -33,6 +33,35 @@ function query(root: string, input: Record<string, unknown>) {
 describe('ordinary okfy_query: timeline records and large bundles', () => {
   const TL = 'notes/timeline/2026-12/20261216t090000z--20261216t100000z-idle';
 
+  test('a UTF-8 timeline body containing controls remains searchable past NUL and round-trips in JSON', () => {
+    const content = '---\ntype: timeline\n---\n\nBefore\u0000\u0007\u001b[0m\u007f\u009fafter\n';
+    const root = bundle({ [`${TL}.md`]: content });
+    const result = query(root, { text: 'after', type: 'timeline' });
+    expect(JSON.parse(JSON.stringify(result)).results[0].description).toBe(content);
+  });
+
+  for (const text of ['2026-12', '2026-12-15']) {
+    test(`ISO ${text} finds old Timeline period fields, not loose numbers, ID fragments or neighbouring dates`, () => {
+      const record = (field: string) => '---\ntype: timeline\ntitle: Timeline\n' + field + '\n---\n\nEarlier review.';
+      const root = bundle({
+        'notes/topic.md': '2026-12-15',
+        'notes/timeline/a.md': record('period_start: 2026-12-15T10:00:00Z'),
+        'notes/timeline/b.md': record('period_end: "2026-12-15T22:30:01.123+02:00"'),
+        'notes/timeline/c.md': record('period_end: 2026-12-15 10:00:00+00:00'),
+        'notes/timeline/d.md': record('period_start: 2026-12-16T10:00:00Z'),
+        'notes/timeline/e.md': record('period_start: 2026-11-15T12:00:00Z'),
+        'notes/timeline/f.md': record('period_start: 2025-12-15T10:00:00Z'),
+        'notes/timeline/g.md': '2026 12 15 task-2026-12-15 2026-12-150 2026-12-15T10x 2026-12-32T10:00:00Z',
+        'notes/timeline/h.md': '2026-12-15T10:00:00Zextra 2026-12-15T26:00:00Z 2026-12-15T10:99Z',
+      });
+      const hits = query(root, { text, type: 'timeline', max_tokens: 400 }).results;
+      expect(hits.map(hit => hit.id).sort()).toEqual((text === '2026-12' ? ['a', 'b', 'c', 'd'] : ['a', 'b', 'c'])
+        .map(id => 'notes/timeline/' + id));
+      for (const hit of hits) expect(hit.description).toContain(text);
+      expect(query(root, { text }).results.map(hit => hit.id)).toEqual(['notes/topic']);
+    });
+  }
+
   test('a search leaves the timeline records out; type "timeline" searches them alone; another type is refused', () => {
     const root = bundle({
       'notes/meetings.md': 'The weekly meeting is on Thursdays.',
@@ -167,6 +196,51 @@ describe('ordinary okfy_query: per-slice ranking', () => {
 });
 
 describe('ordinary okfy_query: terms', () => {
+  for (const [text, prose] of [
+    ['memory-search', 'Memory search'], ['follow-up', 'follow up'], ['веб-сервер', 'веб-сервера'],
+    ['бізнес-план', 'бізнес-плану'], ['Slack/Zulip', 'Слак і Zulip'],
+  ] as const) {
+    test(`compound ${text} finds ${prose} below the whole term`, () => {
+      const root = bundle({
+        'notes/exact.md': text,
+        'notes/prose.md': prose,
+        'notes/other.md': 'unfollow upper memories searching вебінар серветка бізнесмен планета Slackers Zulips',
+      });
+      const hits = query(root, { text }).results;
+      expect(hits.map(hit => hit.id)).toEqual(['notes/exact', 'notes/prose']);
+      expect(hits[1]!.score).toBeLessThan(hits[0]!.score);
+    });
+  }
+
+  test('compound fallback shares a bounded term score and anchors on the original part, preferring a whole match', () => {
+    const root = bundle({
+      'notes/a.md': '---\ntitle: Memory search\n---\n' + 'x '.repeat(60) + 'memory-search.',
+      'notes/b.md': '---\ntitle: Memory search\n---\n' + 'search '.repeat(60),
+      'notes/c.md': 'x '.repeat(60) + 'Memory search.',
+      'notes/d.md': 'outside',
+    });
+    const text = 'memory-search';
+    const hits = query(root, { text, n: 3, max_tokens: 120 }).results;
+    expect(hits[0]!.description).toContain('memory-search');
+    expect(hits.find(hit => hit.id === 'notes/c')!.description).toContain('Memory search');
+    const full = text + ' ' + Array.from({ length: 47 }, (_, i) => 'term' + i).join(' ');
+    expect(query(root, { text: full }).notice).not.toContain('truncated');
+    expect(query(root, { text: full + ' only-outside' }).results).toEqual(query(root, { text }).results);
+  });
+
+  test('parts match prose stems, not fragments of IDs; a whole compound is not also counted by its parts', () => {
+    const root = bundle({
+      'notes/exact.md': 'memory-search', 'notes/part.md': 'memory',
+      'notes/ids.md': 'notes/search MEMORY-123',
+    });
+    const hits = query(root, { text: 'memory-search' }).results;
+    expect(hits.map(hit => hit.id)).toEqual(['notes/exact', 'notes/part']);
+    expect(hits[1]!.score / hits[0]!.score).toBeCloseTo(0.25, 8);
+    const inflected = bundle({ 'notes/both.md': 'веб-сервера', 'notes/one.md': 'веб-сайт' });
+    expect(ids(inflected, 'веб-сервер')).toEqual(['notes/both', 'notes/one']);
+    expect(ids(inflected, 'тест-сервер')).toEqual(['notes/both']);
+  });
+
   test('apostrophes are normalized before tokenization, not split into noisy fragments', () => {
     const root = bundle({
       'notes/a.md': 'пам ять яті яттю', 'notes/b.md': 'пам’ятник пам’ятка',
@@ -278,6 +352,17 @@ describe('ordinary okfy_query: terms', () => {
     }
     expect(ids(root, 'rc.7')).toEqual([]);
     expect(ids(root, 'releases')).toEqual(['notes/b']);
+  });
+
+  test('versions, numbered identifiers and note paths never fall back to their parts', () => {
+    const root = bundle({
+      'notes/exact.md': 'v0.32.0-rc.4 TASK-123 notes/search notes/team/search',
+      'notes/parts.md': 'v0 32 0 rc 4 task 123 notes team search',
+      'notes/near.md': 'v0.32.0-rc.40 TASK-1234 OTHER-123 notes/team/searching',
+    });
+    for (const text of ['rc.4', 'v0.32.0-rc.4', 'TASK-123', 'notes/search', 'notes/team/search']) {
+      expect(ids(root, text)).toEqual(['notes/exact']);
+    }
   });
 
   test('48 distinct terms in order, explicit truncation only on overflow, original text bound', () => {
