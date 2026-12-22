@@ -44,6 +44,7 @@ import {
 } from '../extensions/bundle-memory/index.js';
 import { resolveLateReviewRoute, type NativeReviewPassStage } from '../extensions/bundle-memory/coordinator.js';
 import { openProviderRoute } from '../src/provider-route.js';
+import { handleCommand } from '../src/commands.js';
 import { admitErrorMarks, refuseReviewRoundWithoutItsImages } from '../extensions/bundle-memory/native-review.js';
 import {
   MAX_RBW_HANDOFF_CHARS, NATIVE_HANDOFF_LINE, NATIVE_HANDOFF_RECORD_CLOSING, NATIVE_HANDOFF_RECORD_GUIDANCE_HEADER,
@@ -14609,6 +14610,10 @@ describe.if(HAS_SHARED_ROUND)('v1 automatic Review start (scripted adapter)', ()
       expect(started(r)).toEqual([]);
     }, 60_000);
 
+    function operatorStatus(fw: AgentFramework) {
+      return handleCommand('/status', { framework: fw, agentName: AGENT } as never).lines.filter(l => l.text.includes('Idle Review'));
+    }
+
     test('operator status: the estimated window counts from the last confirmed ordinary request; reading it starts, stores and announces nothing', async () => {
       let clock = 1_000_000;
       const h = await harness({ now: () => clock, nativeReview: ttl });
@@ -14628,6 +14633,9 @@ describe.if(HAS_SHARED_ROUND)('v1 automatic Review start (scripted adapter)', ()
         expect(status.state).toBe(h.strategy.getV1IdleStartFact()!);
         expect(status.cacheWindow).toEqual({ ...before.cacheWindow, anchorAt: 1_000_000 });
         expect(status.text).not.toContain('Thursdays');
+        expect(operatorStatus(h.fw)).toEqual([{ style: 'system', text: `    ${status.text}` }]);
+        expect(status.text).toContain('[4m, 5m) after the anchor');
+        expect(status.text).toEndWith('1970-01-01T00:16:40.000Z; actual provider TTL unknown.');
       }
       expect(h.cm.getAllMessages()).toHaveLength(rows);
       expect(h.notices).toHaveLength(notices);
@@ -14640,8 +14648,10 @@ describe.if(HAS_SHARED_ROUND)('v1 automatic Review start (scripted adapter)', ()
       await h.say('We now meet on Thursdays.');
       expect(h.strategy.getV1IdleReviewStatus()).toMatchObject({ state: 'cache-expiry-unknown', cacheWindow: { ttlMs: 'unknown', marginMs: 'unknown',
         opensAfterMs: 'unknown', closesAfterMs: 'unknown', anchorAt: 'unknown', providerTtl: 'unknown' } });
+      expect(operatorStatus(h.fw)[0]?.text).toContain('Host scheduling estimate [TTL - margin, TTL): unknown');
       const off = await harness({ nativeReview: { v1Window: true } });
       expect(off.strategy.getV1IdleReviewStatus()).toBeNull();
+      expect(operatorStatus(off.fw)).toEqual([]);
     }, 60_000);
 
     test('a TTL of an hour with a margin of fifteen minutes: nothing at 44 minutes of quiet, one pass at 45', async () => {

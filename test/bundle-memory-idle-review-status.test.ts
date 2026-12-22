@@ -1,6 +1,7 @@
 // How the three idle starts of Memory Review are told, and the operator's line on the estimated cache window: fixed
 // text only. The starts themselves run in bundle-memory-native-review.test.ts.
 import { describe, expect, test } from 'bun:test';
+import { handleCommand } from '../src/commands.js';
 import { memoryReviewHomeClasses } from '../extensions/bundle-memory/notices/home-classes.js';
 import { idleReviewCacheWindow, idleReviewStatusText } from '../extensions/bundle-memory/notices/idle-review-status.js';
 import { REVIEW_FINISHED_KIND, REVIEW_START_REASONS, REVIEW_STARTED_KIND, reviewStartNotice, reviewStartReasonText,
@@ -46,9 +47,9 @@ describe('the estimated cache window', () => {
   const at = Date.UTC(2026, 11, 22, 9, 0, 0);
 
   test.each([
-    [5 * MIN, 30_000, 270_000, '4m30s to 5m', 'TTL 5m, margin 30s'],
-    [60 * MIN, 15 * MIN, 45 * MIN, '45m to 1h', 'TTL 1h, margin 15m'],
-    [30 * MIN, 5 * MIN, 25 * MIN, '25m to 30m', 'TTL 30m, margin 5m'],
+    [5 * MIN, 30_000, 270_000, '[4m30s, 5m)', 'TTL 5m, margin 30s'],
+    [60 * MIN, 15 * MIN, 45 * MIN, '[45m, 1h)', 'TTL 1h, margin 15m'],
+    [30 * MIN, 5 * MIN, 25 * MIN, '[25m, 30m)', 'TTL 30m, margin 5m'],
   ])('TTL %d, margin %d', (ttl, margin, opens, range, configured) => {
     const { nativeReview } = resolveBundleMemoryConfig({ bundlePath: '/tmp/unused', dnaSha256: 'a'.repeat(64), readBeforeWrite: { enabled: true },
       nativeReview: { enabled: true, v1Window: true, v1AutoStart: true, cacheTtlMs: ttl, cacheTtlMarginMs: margin } });
@@ -56,7 +57,7 @@ describe('the estimated cache window', () => {
     expect(window).toEqual({ basis: 'host-scheduling-estimate', ttlMs: ttl, marginMs: margin,
       opensAfterMs: opens, closesAfterMs: ttl, anchorAt: at, providerTtl: 'unknown' });
     expect(idleReviewStatusText(window, 'cache-ttl-pending')).toBe(
-      `Idle Review · trigger=cache-ttl: state cache-ttl-pending; Host scheduling estimate window ${range} after the anchor ` +
+      `Idle Review · trigger=cache-ttl: state cache-ttl-pending; Host scheduling estimate [TTL - margin, TTL): ${range} after the anchor ` +
       `(configured ${configured}); anchor (last confirmed ordinary request began) 2026-12-22T09:00:00.000Z; actual provider TTL unknown.`);
   });
 
@@ -65,9 +66,62 @@ describe('the estimated cache window', () => {
     expect(none).toEqual({ basis: 'host-scheduling-estimate', ttlMs: 'unknown', marginMs: 'unknown', opensAfterMs: 'unknown',
       closesAfterMs: 'unknown', anchorAt: 'unknown', providerTtl: 'unknown' });
     expect(idleReviewStatusText(none, 'cache-expiry-unknown')).toBe(
-      'Idle Review · trigger=cache-ttl: state cache-expiry-unknown; Host scheduling estimate window unknown ' +
+      'Idle Review · trigger=cache-ttl: state cache-expiry-unknown; Host scheduling estimate [TTL - margin, TTL): unknown ' +
       '(configured TTL unknown, margin unknown); anchor (last confirmed ordinary request began) unknown; actual provider TTL unknown.');
     // One figure alone gives no window.
     expect(idleReviewCacheWindow(5 * MIN, undefined, at)).toMatchObject({ ttlMs: 5 * MIN, marginMs: 'unknown', opensAfterMs: 'unknown', closesAfterMs: 'unknown' });
+  });
+
+  test('an invalid or out-of-range anchor stays unknown without losing the configured interval', () => {
+    for (const anchor of [NaN, Infinity, Number.MAX_SAFE_INTEGER, 'not a timestamp', null]) {
+      const window = idleReviewCacheWindow(5 * MIN, 30_000, anchor as number);
+      expect(window.anchorAt).toBe('unknown');
+      const text = idleReviewStatusText({ ...window, anchorAt: anchor as number }, 'cache-ttl-pending');
+      expect(text).toContain('[4m30s, 5m) after the anchor');
+      expect(text).toEndWith('anchor (last confirmed ordinary request began) unknown; actual provider TTL unknown.');
+    }
+  });
+});
+
+describe('/status Idle Review line', () => {
+  const ordinary = ['--- Status ---', '  first: idle (model)', '  selected: idle (model)', '  Branch: main (head: 1)', '  Queue depth: 0'];
+  const text = idleReviewStatusText(idleReviewCacheWindow(5 * MIN, 30_000, undefined), 'cache-ttl-no-request');
+
+  function fixture(strategy: object = { getV1IdleReviewStatus: () => ({ text, private: 'not for display' }) }) {
+    const reads: string[] = [];
+    const agents = ['first', 'selected'].map(name => ({
+      name, model: 'model', state: { status: 'idle' },
+      getContextManager: () => ({
+        currentBranch: () => ({ name: 'main', head: 1 }),
+        getStrategy: () => { reads.push(name); return strategy; },
+      }),
+    }));
+    const framework = { getAllAgents: () => agents, getQueueDepth: () => 0 };
+    const status = (via?: string, agentName = 'selected') => handleCommand('/status', { framework, agentName } as never,
+      via ? { requester: { via } } : {}).lines.map(l => l.text);
+    return { status, reads };
+  }
+
+  test('only the resolved agent, under its own row, on the console and full Web UI', () => {
+    const { status, reads } = fixture();
+    const expected = [...ordinary.slice(0, 3), `    ${text}`, ...ordinary.slice(3)];
+    expect(status()).toEqual(expected);
+    expect(status('webui')).toEqual(expected);
+    expect(status('webui', 'missing')).toEqual(ordinary);
+    expect(reads).toEqual(['selected', 'selected']);
+  });
+
+  test('other requesters neither read the strategy nor receive its line', () => {
+    const { status, reads } = fixture();
+    for (const via of ['headless', 'fleet', 'webui-observer', 'unknown']) expect(status(via)).toEqual(ordinary);
+    expect(reads).toEqual([]);
+  });
+
+  test('an absent, inactive or broken diagnostic leaves ordinary status alone', () => {
+    for (const strategy of [{}, { getV1IdleReviewStatus: () => null },
+      { getV1IdleReviewStatus: () => { throw new Error('not for display'); } },
+      { getV1IdleReviewStatus: () => ({ text: 'extra\nline' }) }]) {
+      expect(fixture(strategy).status()).toEqual(ordinary);
+    }
   });
 });
