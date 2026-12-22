@@ -41,6 +41,24 @@ describe('ordinary okfy_query: timeline records and large bundles', () => {
   });
 
   for (const text of ['2026-12', '2026-12-15']) {
+    test(`ISO ${text} recognizes Markdown and sentence boundaries, not timestamp extensions`, () => {
+      const stamp = '2026-12-15T10:00:00Z';
+      const longest = '2026-12-15T10:00:00.123456789+02:00';
+      const root = bundle({
+        'notes/code.md': '`' + stamp + '`',
+        'notes/end.md': stamp + '. Next sentence.',
+        'notes/offset.md': longest + '.',
+        'notes/question.md': stamp + '?',
+        'notes/exclamation.md': stamp + '!',
+        'notes/list.md': stamp + ';next',
+        'notes/table.md': '|' + stamp + '|next|',
+        'notes/extended.md': ['extra', '-id', '_id', '.id', '/log', '.4'].map(suffix => stamp + suffix).join(' '),
+        'notes/long-id.md': longest + '.extra',
+      });
+      expect(ids(root, text).sort()).toEqual(['notes/code', 'notes/end', 'notes/exclamation', 'notes/list',
+        'notes/offset', 'notes/question', 'notes/table']);
+    });
+
     test(`ISO ${text} finds old Timeline period fields, not loose numbers, ID fragments or neighbouring dates`, () => {
       const record = (field: string) => '---\ntype: timeline\ntitle: Timeline\n' + field + '\n---\n\nEarlier review.';
       const root = bundle({
@@ -108,6 +126,39 @@ describe('ordinary okfy_query: timeline records and large bundles', () => {
 const ids = (root: string, text: string, n = 10) => query(root, { text, n }).results.map(hit => hit.id);
 
 describe('ordinary okfy_query: per-slice ranking', () => {
+  for (const [text, compound, other, part] of [
+    ['client follow-up', 'follow-up', 'client', 'up'],
+    ['on-call rotation', 'on-call', 'rotation', 'on'],
+  ] as const) {
+    for (const fillers of [0, 7, 14, 27]) {
+      test(`${text}: literal compound stays first with ${fillers} part-only pages`, () => {
+        const files: Record<string, string> = { 'notes/exact.md': compound };
+        for (let i = 0; i < 39; i++) files[`notes/p${i}.md`] = i < 12 ? other : i < 12 + fillers ? part : 'outside';
+        const hits = query(bundle(files), { text, n: 40 }).results;
+        // All 40 documents have one token, so the exact score is just IDF with df = 1.
+        expect(hits[0]!.id).toBe('notes/exact');
+        expect(hits[0]!.score).toBeCloseTo(Math.log(1 + 39.5 / 1.5), 8);
+        expect(hits).toHaveLength(13 + fillers);
+        if (fillers) {
+          expect(hits.find(hit => hit.description === part)!.score)
+            .toBeCloseTo(0.25 * Math.log(1 + (40.5 - fillers) / (fillers + 0.5)), 8);
+        }
+      });
+    }
+  }
+
+  test('a rare part cannot outweigh a common compound or add to a page already matching it', () => {
+    const root = bundle({
+      'notes/a.md': 'follow-up other', 'notes/b.md': 'up follow-up', 'notes/c.md': 'follow-up up',
+      'notes/d.md': 'up other',
+    });
+    const hits = query(root, { text: 'follow-up' }).results;
+    expect(hits.map(hit => hit.id)).toEqual(['notes/a', 'notes/b', 'notes/c', 'notes/d']);
+    const idf = Math.log(1 + 1.5 / 3.5);
+    for (const hit of hits.slice(0, 3)) expect(hit.score).toBeCloseTo(idf, 8);
+    expect(hits[3]!.score).toBeCloseTo(idf * 0.25, 8);
+  });
+
   test('mixed Ukrainian and release query: top three against partial and near-match distractors', () => {
     const root = bundle({
       'notes/release.md': '---\ntitle: Пам’ять rc.4\ndescription: Пошук нотаток\n---\nЗміни сховища',
@@ -196,6 +247,23 @@ describe('ordinary okfy_query: per-slice ranking', () => {
 });
 
 describe('ordinary okfy_query: terms', () => {
+  for (const [text, examples, misses] of [
+    ['memory-search', ['notes/memory-search', 'memory-search.md', 'notes/memory-search.md'],
+      ['notes/memory-searching', 'memory-searches.md']],
+    ['follow-up', ['follow-up/call'], ['follow-upper/call']],
+    ['TASK-123', ['TASK-123.md', 'TASK-123/log'], ['TASK-1234.md', 'TASK-1234/log', 'OTHER-123/log', 'TASK-123.4']],
+    ['rc.4', ['rc.4.md', 'notes/rc.4', 'notes/v0.32.0-rc.4.md'], ['rc.40.md', 'notes/rc.40', 'v0.32.0-rc.40', 'rc.4.0']],
+  ] as const) {
+    test(`${text} matches a whole path component or Markdown basename exactly once`, () => {
+      const pages = [text, ...examples];
+      const root = bundle(Object.fromEntries([...pages, ...misses].map((word, i) => [`notes/p${i}.md`, word])));
+      const hits = query(root, { text }).results;
+      expect(hits.map(hit => hit.description)).toEqual(pages);
+      const idf = Math.log(1 + (misses.length + 0.5) / (pages.length + 0.5));
+      for (const hit of hits) expect(hit.score).toBeCloseTo(idf, 8);
+    });
+  }
+
   for (const [text, prose] of [
     ['memory-search', 'Memory search'], ['follow-up', 'follow up'], ['веб-сервер', 'веб-сервера'],
     ['бізнес-план', 'бізнес-плану'], ['Slack/Zulip', 'Слак і Zulip'],

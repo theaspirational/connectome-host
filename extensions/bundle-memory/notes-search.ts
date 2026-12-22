@@ -45,8 +45,10 @@ function proseCompound(word: string) {
 // before exposing day and month aliases; never prefix-match a longer ID or year.
 function isoDay(raw: string, text: string, position: number) {
   if (!/^\d{4}-\d{2}-\d{2}(?:T\d{2})?$/.test(raw)) return;
-  // At most YYYY-MM-DDTHH:mm:ss.fffffffff+HH:mm, followed by a field boundary.
-  const value = raw.length === 10 ? raw : /^[\dT:+.Z-]+(?=$|[\s'",)\]])/.exec(text.slice(position, position + 36))?.[0];
+  // Allow a sentence period only at a boundary, not in an ID like ...Z.extra.
+  // Look past the longest timestamp (35 characters) and a possible final period.
+  const value = raw.length === 10 ? raw : /^[\dT:+.Z-]+(?=$|[\s'"`,;)\]!?|])/
+    .exec(text.slice(position, position + 37))?.[0].replace(/\.$/, '');
   if (value && isIsoPageDate(value)) return raw.slice(0, 10);
 }
 
@@ -102,19 +104,21 @@ type Page = {
 export function noteSearch(terms: string[], chars: number) {
   const strong = new Map<string, number>();
   const weak = new Map<string, number>();
-  const compounds = new Map<string, Set<number>>();
+  const compoundIndices = new Set<number>();
+  const parentsByPart = new Map<string, Set<number>>();
   for (const term of terms) {
     const base = stem(term);
     if (!strong.has(base)) strong.set(base, strong.size);
     const index = strong.get(base)!;
     for (const other of alternates(term, base)) weak.set(other, index);
-    // Parts share the original term's df and saturation, not extra query slots.
+    // Parts are a fallback for one query slot, not additional terms.
     // A part can belong to several compounds but never generates further guesses.
     if (proseCompound(term)) {
+      compoundIndices.add(index);
       for (const part of term.split(/[-/]/)) {
         const key = stem(part);
-        if (!compounds.has(key)) compounds.set(key, new Set());
-        compounds.get(key)!.add(index);
+        if (!parentsByPart.has(key)) parentsByPart.set(key, new Set());
+        parentsByPart.get(key)!.add(index);
       }
     }
   }
@@ -131,6 +135,7 @@ export function noteSearch(terms: string[], chars: number) {
   }
 
   const df = new Uint32Array(strong.size);
+  const partDf = new Uint32Array(strong.size);
   const hits: Page[] = [];
   let pages = 0;
   let totalLength = 0;
@@ -149,7 +154,6 @@ export function noteSearch(terms: string[], chars: number) {
     function hit(index: number, direct: boolean, position: number, size: number) {
       while (range < ranges.length && position >= ranges[range]!.to) range++;
       const weight = range < ranges.length && position >= ranges[range]!.from ? 3 : 1;
-      if (!exact[index] && !alternate[index]) df[index]++;
       const counts = direct ? exact : alternate;
       counts[index] += weight;
       // Center on a direct hit before a guess; within each group prefer a boosted field.
@@ -166,7 +170,7 @@ export function noteSearch(terms: string[], chars: number) {
       const direct = strong.get(base);
       const index = direct ?? alternateIndex(word, base);
       if (index !== undefined) hit(index, direct !== undefined, position, raw.length);
-      const parts = prose && compounds.get(base);
+      const parts = prose && parentsByPart.get(base);
       if (parts) {
         for (const parent of parts) {
           // Don't credit a whole match again via its parts.
@@ -182,10 +186,17 @@ export function noteSearch(terms: string[], chars: number) {
       // Also allow a plain keyword in a compound (e.g. "call" in "on-call"), but
       // never split a query ID into OR terms. A release tag can follow a semver.
       if (/[._/-]/.test(raw)) {
-        const prose = compounds.size > 0 && proseCompound(raw);
+        const prose = parentsByPart.size > 0 && proseCompound(raw);
         for (const part of raw.matchAll(/[\p{L}\p{N}]+/gu)) count(part[0], token.index + part.index, prose, whole);
-        const tag = /-rc\.\d+$/i.exec(raw);
-        if (tag) count(tag[0].slice(1), token.index + tag.index + 1);
+        // A path component or Markdown basename can itself be a whole term.
+        // Plain words were counted above; don't split dotted IDs at arbitrary dots.
+        for (const component of raw.matchAll(/[^/]+/g)) {
+          const name = component[0].replace(/\.md$/i, '');
+          const position = token.index + component.index;
+          if (name !== raw && /[._-]/.test(name)) count(name, position, false);
+          const tag = /-rc\.\d+$/i.exec(name);
+          if (tag) count(tag[0].slice(1), position + tag.index + 1);
+        }
         if (dates) {
           const day = isoDay(raw, text, token.index);
           if (day) {
@@ -197,12 +208,24 @@ export function noteSearch(terms: string[], chars: number) {
     }
     pages++;
     totalLength += length;
-    if (best) hits.push({ id, description: snippet(text, start, width, chars), length, exact, alternate });
+    if (best) {
+      // Only after the whole page do we know whether a part was the only hit.
+      // Spelling alternations still share their exact stem's document frequency.
+      for (let i = 0; i < df.length; i++) {
+        if (!exact[i] && !alternate[i]) continue;
+        if (!exact[i] && compoundIndices.has(i)) partDf[i]++;
+        else df[i]++;
+      }
+      hits.push({ id, description: snippet(text, start, width, chars), length, exact, alternate });
+    }
   }
 
   function results(limit: number) {
     if (!hits.length) return [];
-    const idf = Array.from(df, count => Math.log(1 + (pages - count + 0.5) / (count + 0.5)));
+    const rarity = (count: number) => Math.log(1 + (pages - count + 0.5) / (count + 0.5));
+    const idf = Array.from(df, rarity);
+    // Discount common parts independently, but never give rare parts a higher IDF than the whole.
+    const partIdf = Array.from(partDf, (count, i) => rarity(Math.max(count, df[i])));
     const average = totalLength / pages;
     const k1 = 1.2;
     const b = 0.75;
@@ -211,6 +234,10 @@ export function noteSearch(terms: string[], chars: number) {
       const tf = (count: number) => count * (k1 + 1) / (count + norm);
       let score = 0;
       for (let i = 0; i < idf.length; i++) {
+        if (compoundIndices.has(i)) {
+          score += exact[i] ? idf[i] * tf(exact[i]) : partIdf[i] * ALTERNATE_WEIGHT * tf(alternate[i]);
+          continue;
+        }
         // Discount the marginal contribution after saturation: repeating only an
         // alternation can't earn the full weight of repeated exact stems.
         const direct = tf(exact[i]);
