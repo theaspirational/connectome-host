@@ -127,6 +127,19 @@ describe('bundle-memory prompts — configuration', () => {
   });
 });
 
+describe('bundle-memory prompts — notes lookup', () => {
+  test('only the two lookup steps ask for other word forms, without naming a search algorithm', () => {
+    const line = 'A search may not match every form of a word: also try other forms.';
+    const keys = Object.entries(REVIEW_PROMPT_SPECS).filter(([, spec]) => /forms? of a word|other forms/.test(spec.text)).map(([key]) => key);
+    expect(keys).toEqual(['protocolStep2', 'protocolStep2Core']);
+    for (const key of keys) {
+      expect(REVIEW_PROMPT_SPECS[key]!.text).toContain(line);
+      // Review searches with OKFy, not with the ordinary turn's ranker.
+      expect(REVIEW_PROMPT_SPECS[key]!.text).not.toMatch(/BM25|Ukrainian|inflection/);
+    }
+  });
+});
+
 describe('bundle-memory prompts — filling', () => {
   test('a value is put in once and never read again for placeholders', () => {
     const p = new ReviewPrompts({ 'corrections.frame': 'Refused {code} because {why}; rounds {roundsLeft}.' });

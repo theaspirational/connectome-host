@@ -1,0 +1,176 @@
+/** Ordinary turns only. No store, filesystem or cross-request state: one ranker per bounded read. */
+export const MAX_QUERY_TERMS = 48;
+/** What a spelling alternation adds to a term's score, as a share of an exact stem. */
+const ALTERNATE_WEIGHT = 0.25;
+
+// Keep version strings and IDs whole. U+02BC is itself a Unicode letter: normalize before
+// tokenizing, using it only inside Ukrainian words. All replacements preserve source offsets.
+const WORD = /[\p{L}\p{N}]+(?:(?:[./]|[-_]+)[\p{L}\p{N}]+)*/gu;
+function words(text: string) {
+  return text.replace(/[’‘ʼʻ`´]/g, "'").replace(/(?<=[а-яіїєґ])'(?=[а-яіїєґ])/giu, 'ʼ').matchAll(WORD);
+}
+
+function normalized(word: string) {
+  return word.toLowerCase().replaceAll('ʼ', '');
+}
+
+export function queryTerms(text: string) {
+  const distinct = new Set<string>();
+  for (const [word] of words(text)) distinct.add(normalized(word));
+  return { terms: [...distinct].slice(0, MAX_QUERY_TERMS), truncated: distinct.size > MAX_QUERY_TERMS };
+}
+
+// One common noun/adjective ending, never a sequence of suffixes or a general prefix match.
+// Leave short roots, mixed identifiers and non-Ukrainian alphabets alone.
+const UKRAINIAN = /^[а-щьюяіїєґ]+$/;
+const ENDING = /(?:і?ями|ами|ими|іми|ь?ого|ь?ому|ь?ої|ою|ею|і?єю|ом|ем|єм|ів|їв|ей|ах|і?ях|ам|і?ям|ий|ій|их|іх|им|ім|ія|ію|ії|[аиіїуоеєюяь])$/;
+function stem(word: string) {
+  if (word.length < 4 || !UKRAINIAN.test(word)) return word;
+  const base = word.replace(ENDING, '');
+  if (base.length < 3 || base === word) return word;
+  // пам’яттю / пам’ять, рішення / рішень
+  return base.replace(/([дтзсцлнжчш])\1$/, '$1');
+}
+
+// Generate only in the marked direction, on both query and page. Never chain guesses or
+// match one guess to another (e.g. о and е are not interchangeable just because both can give і).
+function alternates(word: string, base: string): string[] {
+  if (base.length < 3 || !UKRAINIAN.test(base)) return [];
+  const variants: string[] = [];
+  const vowel = /і(?:ст|[бвгґджзклмнпрстфхцчшщ])$/.exec(base);
+  if (vowel) {
+    const start = base.slice(0, vowel.index);
+    const last = base.slice(vowel.index + 1);
+    variants.push(start + 'о' + last, start + 'е' + last); // стіл / столу, піч / печі, міст / мосту
+  }
+  if (base.length > 3 && base.endsWith('ок')) variants.push(base.slice(0, -2) + 'к'); // зв'язок / зв'язку
+  if (word.endsWith('зі')) variants.push(base.slice(0, -1) + 'г'); // книга / книзі
+  if (word.endsWith('ці')) variants.push(base.slice(0, -1) + 'к');
+  if (word.endsWith('сі')) variants.push(base.slice(0, -1) + 'х');
+  return variants;
+}
+
+/** Source ranges of top-level title/description values in a closed frontmatter block. */
+function boostedRanges(text: string) {
+  if (!/^---\r?\n/.test(text)) return [];
+  const end = text.indexOf('\n---', 3);
+  if (end < 0 || !/^---\r?(?:\n|$)/.test(text.slice(end + 1))) return [];
+  const ranges = [];
+  for (const match of text.slice(0, end).matchAll(/^(title|description):[^\r\n]*(?:\r?\n[ \t][^\r\n]*)*/gm)) {
+    ranges.push({ from: match.index + match[1]!.length + 1, to: match.index + match[0].length });
+  }
+  return ranges;
+}
+
+function snippet(text: string, start: number, length: number, chars: number) {
+  if (text.length <= chars) return text;
+  const left = Math.max(0, Math.floor((chars - length) / 2));
+  let from = Math.max(0, Math.min(start - left, text.length - chars));
+  let to = from + chars;
+  // Don't return half a surrogate pair at a budget boundary.
+  if (/[\uDC00-\uDFFF]/.test(text.charAt(from))) from++;
+  if (/[\uD800-\uDBFF]/.test(text.charAt(to - 1))) to--;
+  return text.slice(from, to);
+}
+
+type Page = {
+  id: string;
+  description: string;
+  length: number;
+  exact: Uint32Array;
+  alternate: Uint32Array;
+};
+
+export function noteSearch(terms: string[], chars: number) {
+  const strong = new Map<string, number>();
+  const weak = new Map<string, number>();
+  for (const term of terms) {
+    const base = stem(term);
+    if (!strong.has(base)) strong.set(base, strong.size);
+    for (const other of alternates(term, base)) weak.set(other, strong.get(base)!);
+  }
+
+  function alternateIndex(word: string, base: string) {
+    const queryGuess = weak.get(base);
+    if (queryGuess !== undefined) return queryGuess;
+    for (const other of alternates(word, base)) {
+      const index = strong.get(other);
+      if (index !== undefined) return index;
+    }
+    return undefined;
+  }
+
+  const df = new Uint32Array(strong.size);
+  const hits: Page[] = [];
+  let pages = 0;
+  let totalLength = 0;
+
+  // Collect just the query frequencies and one bounded snippet per hit. Non-hits also
+  // contribute to the slice's document count and mean length. No second read for scoring.
+  function add(id: string, text: string) {
+    const exact = new Uint32Array(strong.size);
+    const alternate = new Uint32Array(strong.size);
+    const ranges = boostedRanges(text);
+    let range = 0;
+    let length = 0;
+    let best = 0;
+    let start = 0;
+    let width = 0;
+    function count(raw: string, position: number) {
+      const word = normalized(raw);
+      const base = stem(word);
+      const direct = strong.get(base);
+      const index = direct ?? alternateIndex(word, base);
+      if (index === undefined) return;
+      while (range < ranges.length && position >= ranges[range]!.to) range++;
+      const weight = range < ranges.length && position >= ranges[range]!.from ? 3 : 1;
+      if (!exact[index] && !alternate[index]) df[index]++;
+      const counts = direct !== undefined ? exact : alternate;
+      counts[index] += weight;
+      // Center on a direct hit before a guess; within each group prefer a boosted field.
+      const priority = (direct !== undefined ? 3 : 0) + weight;
+      if (priority > best) {
+        best = priority;
+        start = position;
+        width = raw.length;
+      }
+    }
+    for (const token of words(text)) {
+      length++;
+      const raw = token[0];
+      count(raw, token.index);
+      // Also allow a plain keyword in a compound (e.g. "call" in "on-call"), but
+      // never split a query ID into OR terms. A release tag can follow a semver.
+      if (/[._/-]/.test(raw)) {
+        for (const part of raw.matchAll(/[\p{L}\p{N}]+/gu)) count(part[0], token.index + part.index);
+        const tag = /-rc\.\d+$/i.exec(raw);
+        if (tag) count(tag[0].slice(1), token.index + tag.index + 1);
+      }
+    }
+    pages++;
+    totalLength += length;
+    if (best) hits.push({ id, description: snippet(text, start, width, chars), length, exact, alternate });
+  }
+
+  function results(limit: number) {
+    if (!hits.length) return [];
+    const idf = Array.from(df, count => Math.log(1 + (pages - count + 0.5) / (count + 0.5)));
+    const average = totalLength / pages;
+    const k1 = 1.2;
+    const b = 0.75;
+    return hits.map(({ id, description, length, exact, alternate }) => {
+      const norm = k1 * (1 - b + b * length / average);
+      const tf = (count: number) => count * (k1 + 1) / (count + norm);
+      let score = 0;
+      for (let i = 0; i < idf.length; i++) {
+        // Discount the marginal contribution after saturation: repeating only an
+        // alternation can't earn the full weight of repeated exact stems.
+        const direct = tf(exact[i]);
+        score += idf[i] * (direct + ALTERNATE_WEIGHT * (tf(exact[i] + alternate[i]) - direct));
+      }
+      return { id, score, description };
+    }).sort((a, b) => b.score - a.score || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0)).slice(0, limit);
+  }
+
+  return { add, results };
+}
