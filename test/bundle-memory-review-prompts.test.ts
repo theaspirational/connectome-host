@@ -268,6 +268,23 @@ describe('bundle-memory prompts — Review request (offline)', () => {
     }
   });
 
+  test('a Review outside the native pass is refused a reserved timeline page or type before any write; an ordinary page reaches the store', async () => {
+    const lookup = JSON.stringify({ action: 'lookup', candidates: ['c'], queries: [{ text: 'Harbor Watch' }] });
+    const plan = (path: string, type: string) => JSON.stringify({ action: 'plan', summary: 's', candidates: ['c'],
+      updates: [{ path, mode: 'create', baseSha256: 'absent', content: `---\ntype: ${type}\ntitle: t\n---\n\ntype: timeline\n` }] });
+    const attempt = async (path: string, type: string) => {
+      const o = offline(rbw, [lookup, plan(path, type)]);
+      let writes = 0;
+      o.coordinator.reviewMemory!.write = async () => { writes++; throw new Error('fixture refuses writes'); };
+      const outcome = await o.run();
+      return { writes, requests: o.requests.length, reason: outcome.ok ? '' : outcome.reason };
+    };
+    for (const [path, type] of [['notes/harbor', 'timeline'], ['notes/timeline/2026-12/x', 'Memory']] as const) {
+      expect(await attempt(path, type)).toEqual({ writes: 0, requests: 2, reason: expect.stringContaining('written by the Host only') });
+    }
+    expect((await attempt('notes/harbor', 'Memory')).reason).not.toContain('written by the Host only');
+  });
+
   test('the texts of the removed one-shot Review are accepted from an older recipe and ignored', () => {
     expect(REVIEW_PROMPT_SPECS.legacyOneShot).toBeUndefined();
     expect(REVIEW_PROMPT_SPECS.legacyPriorNote).toBeUndefined();

@@ -1,8 +1,8 @@
 import './bundle-memory-host.js';
 import { describe, expect, test } from 'bun:test';
 import {
-  MAX_TIMELINE_DESCRIPTION_CHARS, MAX_TIMELINE_TITLE_CHARS, TIMELINE_FILE_KINDS, buildTimelineFile, foldTimelineText,
-  handoffHasForCore, isOkfyWriteId, isTimelinePageHead, timelineFileKind, timelineFoldState,
+  MAX_TIMELINE_DESCRIPTION_CHARS, MAX_TIMELINE_TITLE_CHARS, TIMELINE_FILE_KINDS, buildTimelineFile, declaresTimelineType, foldTimelineText,
+  handoffHasForCore, isOkfyWriteId, isTimelinePageHead, reservedTimelineUpdate, timelineFileKind, timelineFoldState,
   timelineRecordNeedsFold, timelineSourceIds, timelineSourceKey, timelineStamp, timelineTypeFault, type TimelineSource,
 } from '../extensions/bundle-memory/timeline-file.js';
 
@@ -221,6 +221,45 @@ describe('timeline-file: the page the Host builds for one Review (v1TimelineFile
     expect(isTimelinePageHead('---\ntype: timeline\ntype: timeline\n---\n')).toBe(false);
     expect(isTimelinePageHead('---\ntitle: t\n---\n')).toBe(false);
     expect(isTimelinePageHead('type: timeline\n')).toBe(false);
+  });
+
+  test('reserved type: a frontmatter that declares timeline counts in any YAML spelling; body text and other fields never do', () => {
+    for (const front of [
+      'type: timeline', "type: 'timeline'", 'type: "timeline"', 'type: timeline # note', '"type": timeline', 'type : timeline', 'type:\ttimeline',
+      'type: "time\\x6cine"', 'type: >-\n  timeline', 'type:\n  timeline', '{title: t, type: timeline}', '? type\n: timeline',
+      'kind: &t timeline\ntype: *t', 'type: !!str timeline', 'title: t\ntype: timeline',
+      // Not readable as YAML here, or the key repeated: the plain line still counts.
+      'title: a: b\ntype: timeline', 'type: timeline\ntype: Memory', 'type: Memory\ntype: timeline',
+    ]) {
+      expect([front, declaresTimelineType(`---\n${front}\n---\n\nBody.\n`)]).toEqual([front, true]);
+      expect([front, declaresTimelineType(`---\n${front}\n---\n\nBody.\n`.replaceAll('\n', '\r\n'))]).toEqual([front, true]);
+    }
+    expect(declaresTimelineType(buildTimelineFile({ kind: 'idle', source, summary: 's' })!.content)).toBe(true);
+    for (const content of [
+      'type: timeline\n', 'Body.\n\n---\ntype: timeline\n---\n', '---\ntype: Memory\n---\n\ntype: timeline\n',
+      '---\ntype: Memory\n---\n\n---\ntype: timeline\n---\n', '---\ntype: Memory\n---\n\n```yaml\n---\ntype: timeline\n---\n```\n',
+      '---\ntype: Memory\ndescription: |\n  type: timeline\n---\n', '---\ntype: Memory\ntitle: "type: timeline"\n---\n',
+      '---\ntype: Memory\nsource:\n  type: timeline\n---\n', '---\ntype: Memory\n# type: timeline\n---\n',
+      '---\ntype: Timeline\n---\n', '---\ntype: timeline-notes\n---\n', '---\nsubtype: timeline\n---\n', '---\ntitle: t\n---\n',
+      '---\n---\ntype: timeline\n', '---\ntype: timeline\n', '', '---',
+    ]) expect([content, declaresTimelineType(content)]).toEqual([content, false]);
+  });
+
+  test('reserved updates: by path, by type and by the page\'s present type; a plain page beside the folder is free', () => {
+    const page = (type: string) => `---\ntype: ${type}\ntitle: t\n---\n\ntype: timeline\n`;
+    const now = (path: string) => (path === 'notes/old' ? page('timeline') : path === 'notes/plain' ? page('Memory') : undefined);
+    const at = (...updates: Array<[string, string, string]>) =>
+      reservedTimelineUpdate(updates.map(([path, mode, content]) => ({ path, mode, content })), now);
+    expect(at(['notes/plain', 'update', page('Memory')], ['notes/new', 'create', page('Memory')], ['core/rule', 'create', page('Memory')])).toBe(-1);
+    expect(at(['notes/timeline', 'create', page('Memory')], ['notes/timeline-of-moves', 'create', page('Memory')])).toBe(-1);
+    expect(at(['notes/plain', 'update', page('Memory')], ['notes/timeline/2026-12/x', 'create', page('Memory')])).toBe(1);
+    expect(at(['notes/timeline/2026-12/x', 'update', page('Memory')])).toBe(0);
+    expect(at(['notes/new', 'create', page('timeline')])).toBe(0);
+    expect(at(['core/rule', 'create', page('timeline')])).toBe(0);
+    // A page that has the type now: neither kept nor retyped in place.
+    expect(at(['notes/old', 'update', page('timeline')])).toBe(0);
+    expect(at(['notes/old', 'update', page('Memory')])).toBe(0);
+    expect(at()).toBe(-1);
   });
 
   test('a page built as already folded says folded: true; nothing else changes', () => {

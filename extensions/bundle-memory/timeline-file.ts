@@ -366,3 +366,55 @@ export function isTimelinePageHead(text: string): boolean {
   const value = values[0]![1] ?? '';
   return value === TIMELINE_CONCEPT_TYPE || value === `'${TIMELINE_CONCEPT_TYPE}'` || value === `"${TIMELINE_CONCEPT_TYPE}"`;
 }
+
+/** The folder of the Host's timeline pages: no Review creates, updates, moves or deletes a page in it. */
+export const TIMELINE_NAMESPACE = 'notes/timeline/';
+
+/** A top-level `type` line whose plain or quoted value is exactly the reserved type, with or without a comment. */
+const RESERVED_TYPE_LINE_RE = /^(?:type|'type'|"type")[ \t]*:[ \t]+(?:timeline|'timeline'|"timeline")[ \t]*(?:[ \t]#.*)?$/;
+
+/**
+ * Whether a file a Review wrote or read declares the reserved type in its frontmatter: the block between a first
+ * line `---` and the next `---` line, never the body. The block is read as YAML, so a quoted, escaped, folded or
+ * aliased value counts and a `type: timeline` inside another field's text does not. A top-level line that says it
+ * plainly also counts, for a block the YAML reader here cannot read or that repeats the key. No block, or one not
+ * closed: false (OKFy judges those). The type is compared exactly, as OKFy compares it: `Timeline` is another type.
+ */
+export function declaresTimelineType(content: string): boolean {
+  const lines = content.replace(/^\uFEFF/, '').split(/\r?\n/);
+  const fence = (line: string): boolean => /^---[ \t]*$/.test(line);
+  if (!fence(lines[0]!)) return false;
+  const close = lines.findIndex((line, i) => i > 0 && fence(line));
+  if (close < 0) return false;
+  const front = lines.slice(1, close);
+  if (front.some((line) => RESERVED_TYPE_LINE_RE.test(line))) return true;
+  if (typeof Bun === 'undefined') return false;
+  try {
+    const parsed: unknown = Bun.YAML.parse(front.join('\n'));
+    const type = parsed !== null && typeof parsed === 'object' ? (parsed as { type?: unknown }).type : undefined;
+    return typeof type === 'string' && type.trim() === TIMELINE_CONCEPT_TYPE;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * The first create or update of a Review plan that writes what is the Host's alone, as its index (-1: none): a page
+ * under notes/timeline/, a page whose content declares the reserved type, or an update of a page that has that type
+ * now (`current`: its text as this pass read it), whatever type the update gives it: OKFy refuses a retype.
+ */
+export function reservedTimelineUpdate(
+  updates: ReadonlyArray<{ path: string; mode: string; content: string }>,
+  current: (path: string) => string | undefined,
+): number {
+  return updates.findIndex(({ path, mode, content }) => {
+    if (path.startsWith(TIMELINE_NAMESPACE) || declaresTimelineType(content)) return true;
+    const before = mode === 'update' ? current(path) : undefined;
+    return before !== undefined && declaresTimelineType(before);
+  });
+}
+
+/** The declared concept types a Review may write: all but the Host's own (null: the Host could not read them). */
+export function reviewConceptTypes(declared: readonly string[] | null): readonly string[] {
+  return (declared ?? []).filter((type) => type !== TIMELINE_CONCEPT_TYPE);
+}

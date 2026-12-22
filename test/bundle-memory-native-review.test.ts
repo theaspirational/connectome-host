@@ -1428,6 +1428,88 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
     expect(h.review.calls.filter((c) => c.op === 'write')).toEqual([]);
   }, 30_000);
 
+  describe('the Host\'s timeline pages and their type are reserved (plan-timeline-reserved)', () => {
+    type H = Awaited<ReturnType<typeof harness>>;
+    const VENUE = 'notes/venue';
+    const page = (type: string, body = 'The venue is Pier Seven.') => `---\ntype: ${type}\ntitle: Venue\ndescription: Where.\n---\n\n${body}\n`;
+    const create = (path: string, content: string) => ({ path, mode: 'create', baseSha256: 'absent', content });
+    const planOf = (...updates: unknown[]) => json({ action: 'plan', summary: 'venue', candidates: ['pier seven'], updates });
+    const lookup = (...shows: string[]) => json({ action: 'lookup', candidates: ['pier seven'], queries: [{ text: 'venue' }], shows });
+    const REFUSED = 'Your last reply could not be used: it writes what only the Host writes';
+    async function run(replies: Array<(req: ProviderRequest, h: H) => ReturnType<CompleteReply>>, options: Partial<HarnessOptions> = {}, seed: Record<string, string> = {}) {
+      const h = await harness({ nativeReview: { startHeadroomTokens: 500_000 }, ...options });
+      await h.say('The venue is Pier Seven.');
+      showDiskCore(h);
+      writeToDisk(h);
+      const outcomes: Array<{ code: string; detail?: string }> = [];
+      h.coordinator.recordNativeReviewPass = (code, _pressure, stage) => {
+        outcomes.push({ code, ...(stage?.detail ? { detail: stage.detail } : {}) });
+      };
+      const types: Array<string | undefined> = [];
+      h.review.memory.query = async (q, o) => { types.push(o?.type); return { query: q, omitted: [], results: [] }; };
+      for (const [id, content] of Object.entries(seed)) h.review.seed(id, content);
+      h.scripted.completeReplies.push(...replies.map((reply): CompleteReply => (req) => reply(req, h)));
+      await h.fw.maintenanceTick();
+      return { h, outcomes, types, sent: (i: number) => JSON.stringify(reviewRequests(h)[i]!.messages),
+        written: () => h.review.calls.filter((c) => c.op === 'write').map((c) => c.arg) };
+    }
+
+    for (const [label, bad] of [
+      ['the type alone', create('notes/other', page('timeline'))],
+      ['the type alone, escaped', create('notes/other', page('"time\\x6cine"'))],
+      ['the path alone', create('notes/timeline/2026-12/mine', page('Memory', 'Other text.'))],
+      ['an update in the folder', { path: 'notes/timeline/2026-12/mine', mode: 'update', baseSha256: 'a'.repeat(64), content: page('Memory', 'Other text.') }],
+    ] as const) {
+      test(`${label}: a mixed plan writes nothing, gets one correction, and the corrected plan is written`, async () => {
+        const good = create(VENUE, page('Memory', 'The venue is Pier Seven. type: timeline'));
+        let before = -1;
+        const r = await run([lookup(), planOf(good, bad), (req, h) => { before = h.review.calls.filter((c) => c.op === 'write').length; return planOf(good)(req); }]);
+        expect(before).toBe(0);
+        expect(r.outcomes).toEqual([{ code: 'credited' }]);
+        expect(reviewRequests(r.h)).toHaveLength(3);
+        expect(r.sent(2)).toContain(REFUSED);
+        expect(r.sent(2)).toContain('leave it as it is and put what is new in a page of another type');
+        expect(r.written()).toEqual([VENUE]);
+      }, 30_000);
+    }
+
+    test('repeated, or with no round left: refused as plan-scope-refused/timeline-reserved with no write', async () => {
+      const bad = () => planOf(create(VENUE, page('Memory')), create('notes/other', page('timeline', 'Other text.')));
+      const twice = await run([lookup(), bad(), bad()]);
+      expect(twice.outcomes).toEqual([{ code: 'plan-scope-refused', detail: 'timeline-reserved' }]);
+      expect(reviewRequests(twice.h)).toHaveLength(3);
+      expect(twice.written()).toEqual([]);
+      const last = await run([lookup(), bad()], { readBeforeWrite: { maxRounds: 2 } });
+      expect(last.outcomes).toEqual([{ code: 'plan-scope-refused', detail: 'timeline-reserved' }]);
+      expect(reviewRequests(last.h)).toHaveLength(2);
+      expect(last.written()).toEqual([]);
+    }, 60_000);
+
+    test('a page outside the folder that has the type already is neither updated nor retyped in place', async () => {
+      const old = page('timeline', 'Old text.');
+      const update = (type: string) => planOf({ path: VENUE, mode: 'update', baseSha256: digest(old), content: page(type) });
+      const r = await run([lookup(VENUE), update('Memory'), update('timeline')], {}, { [VENUE]: old });
+      expect(r.outcomes).toEqual([{ code: 'plan-scope-refused', detail: 'timeline-reserved' }]);
+      expect(r.sent(2)).toContain('was misclassified; it cannot be updated or given another type in place');
+      expect(r.written()).toEqual([]);
+      expect(r.h.review.noteBody(VENUE)).toBe(old);
+    }, 30_000);
+
+    test('an ordinary page is updated after an ordinary and a timeline search and a read of a timeline record', async () => {
+      const TL = 'notes/timeline/2026-12/20261216t141502z-to-20261216t183000z-idle-3f9c0a1b2c4d';
+      const old = page('Memory', 'The venue is Pier Six.');
+      const now = page('Memory', `The venue is Pier Seven.\n\ntype: timeline\n\nSource: [Review](/${TL}.md)`);
+      const r = await run([
+        json({ action: 'lookup', candidates: ['pier seven'], queries: [{ text: 'venue' }, { text: 'venue', type: 'timeline' }], shows: [VENUE, TL] }),
+        planOf({ path: VENUE, mode: 'update', baseSha256: digest(old), content: now }),
+      ], {}, { [VENUE]: old, [TL]: page('timeline', 'Decided: Pier Seven.') });
+      expect(r.outcomes).toEqual([{ code: 'credited' }]);
+      expect(r.types).toEqual([undefined, 'timeline']);
+      expect(r.sent(1)).toContain('Decided: Pier Seven.');
+      expect(r.written()).toEqual([VENUE]);
+    }, 30_000);
+  });
+
   test('maxNoteBytes: a repeated oversized page refuses the pass with no write; under the default limit the same page is written', async () => {
     const big = 'The venue is Pier Seven. ' + 'Older detail. '.repeat(60);
     const plan = () => json({ action: 'plan', summary: 'venue', candidates: ['pier seven'],
@@ -9608,6 +9690,52 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
         await h.fw.stop();
       }, 90_000);
 
+      test('a page misclassified as timeline: no retype in place; the one correction names the replacement, which is written first, then the old page goes with its links moved', async () => {
+        const { h, reply } = await scene();
+        const FRESH = 'notes/meeting-day';
+        const WRONG = '---\ntype: timeline\ntitle: Meetings\n---\n\nMeetings are on Thursdays at 10.\n';
+        h.review.seed(OLD, WRONG);
+        const removed = storeDeletes(h, { [OLD]: [KEPT] });
+        const body = '---\ntype: Memory\ntitle: Meeting day\n---\n\nMeetings are on Thursdays at 10. See [topic](/notes/topic-kept.md).\n';
+        const plan = (updates: unknown[]): CompleteReply => json({ action: 'plan', summary: 'reclassified', candidates: ['meetings'], updates });
+        let writesBefore = -1;
+        h.scripted.completeReplies.push(lookup,
+          plan([{ path: OLD, mode: 'update', baseSha256: digest(WRONG), content: WRONG.replace('type: timeline', 'type: Memory') }]),
+          (req) => {
+            writesBefore = h.review.writes.length + removed.length;
+            return plan([{ path: FRESH, mode: 'create', baseSha256: 'absent', content: body },
+              { path: OLD, mode: 'delete', baseSha256: digest(WRONG), replacedBy: FRESH }])(req);
+          });
+        await h.fw.maintenanceTick();
+        await until(() => h.strategy.getReviewedThroughSequence() === reply.sequence, 'the idle pass was not credited', 20_000);
+        await h.fw.runUntilIdle();
+        expect(sent(h, 0)).toContain('A page outside notes/timeline/ that has this type was misclassified');
+        expect(sent(h, 2)).toContain('Your last reply could not be used: it writes what only the Host writes');
+        expect(sent(h, 2)).toContain('naming the new page (the Host checks the links to the old page and has them rewritten)');
+        expect(writesBefore).toBe(0);
+        expect(h.review.writes.map((w) => w.id)).toEqual([FRESH]);
+        expect(removed).toHaveLength(1);
+        expect(removed[0]).toMatchObject({ id: OLD, replacedBy: FRESH });
+        expect(removed[0]!.bases).toEqual({ [OLD]: digest(WRONG), [KEPT]: digest(h.review.noteBody(KEPT)) });
+        await h.fw.stop();
+      }, 90_000);
+
+      test('a move into notes/timeline/ moves and writes nothing, also beside an ordinary update', async () => {
+        const { h, reply } = await scene();
+        const moved = storeMoves(h);
+        const into = (): CompleteReply => () => text(JSON.stringify({ action: 'plan', summary: 'renamed', candidates: ['meetings'], updates: [
+          { path: KEPT, mode: 'update', baseSha256: digest(h.review.noteBody(KEPT)), content: 'Meetings are on Thursdays at 10.\n' },
+          { path: OLD, mode: 'move', destination: 'notes/timeline/2026-12/topic', baseSha256: digest(h.review.noteBody(OLD)) }] }));
+        h.scripted.completeReplies.push(moveLookup, into(), into());
+        await h.fw.maintenanceTick();
+        await until(() => reviewRequests(h).length === 3, 'the correction was not sent', 20_000);
+        await h.fw.runUntilIdle();
+        expect(moved).toEqual([]);
+        expect(h.review.writes).toEqual([]);
+        expect(h.strategy.getReviewedThroughSequence()).toBeLessThan(reply.sequence);
+        await h.fw.stop();
+      }, 90_000);
+
       test('where the store cannot delete, the pass is not told it may, and a delete is the ordinary refusal', async () => {
         const { h } = await scene();
         h.scripted.completeReplies.push(lookup, merge(h), NO_CHANGE);
@@ -11564,6 +11692,52 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
       expect(filtered.text).toContain('NOT CLOSED: this Review said its answer depends on material that was left out of its source.');
       expect(filtered.text).toContain('NOT CLOSED: a late Review read it ([h3])');
       expect(h.inferenceErrors).toEqual([]);
+      await h.fw.stop();
+    }, 240_000);
+
+    test('Gap Review: a reserved timeline page or type is corrected once before any write; repeated, the gap fails and is not tried again; the corrected plan and the Host\'s own page are written', async () => {
+      const { h, clock, gap, timeline } = await gapScene({ ...LATE, v1TimelineFiles: true });
+      const writes = () => h.review.calls.filter((c) => c.op === 'write').map((c) => c.arg);
+      const start = writes().length;
+      const good = () => ({ path: MEET, mode: 'update', baseSha256: digest(h.review.noteBody(MEET)), content: CORRECTED + 'History: Tuesdays, earlier.\n', evidence: meetEvidence(h) });
+      const mixed = (path: string, type: string): CompleteReply => () => text(JSON.stringify({ action: 'plan', summary: 's', candidates: ['c'], updates: [
+        good(), { path, mode: 'create', baseSha256: 'absent', content: `---\ntype: ${type}\ntitle: t\n---\n\nTuesdays.\n`, evidence: meetEvidence(h) }] }));
+      h.scripted.lateReplies.push(lookupMeet, mixed('notes/meeting-history', 'timeline'), mixed('notes/timeline/2026-12/mine', 'Memory'));
+      await idleTick(h, clock);
+      expect(lateStatus(h)).toEqual({ last: expect.objectContaining({ gap: gap.ordinal, outcome: 'failed', code: 'late-plan-timeline-reserved' }), tried: [gap.ordinal] });
+      expect(lateRequests(h)).toHaveLength(3);
+      expect(JSON.stringify(lateRequests(h)[2]!.messages)).toContain('Your last reply could not be used: it writes what only the Host writes');
+      expect(writes()).toHaveLength(start);
+      expect(h.review.noteBody(MEET)).toBe(CORRECTED);
+      expect(h.strategy.getV1Timeline()).toEqual(timeline);
+      expect(h.strategy.getState().reviewWriteJournal ?? null).toBeNull();
+      await idleTick(h, clock);
+      expect(lateRequests(h)).toHaveLength(3);
+
+      // The same gap, offered again by the test: the corrected plan lands, then the Host's own page.
+      (h.strategy as unknown as { v1LateTried: Set<number> }).v1LateTried.clear();
+      let before = -1;
+      h.scripted.lateReplies.push(lookupMeet, mixed('notes/timeline/2026-12/mine', 'Memory'), (req) => {
+        before = writes().length;
+        return json({ action: 'plan', summary: 'history kept', candidates: ['c'], handoff: 'Decided: Tuesdays, later corrected.', updates: [good()] })(req);
+      });
+      await idleTick(h, clock);
+      expect(before).toBe(start);
+      expect(lateStatus(h).last).toMatchObject({ gap: gap.ordinal, outcome: 'recorded' });
+      expect(writes().slice(start)).toEqual([MEET, expect.stringMatching(/^notes\/timeline\/.*-gap-[0-9a-f]{12}$/)]);
+      await h.fw.stop();
+    }, 240_000);
+
+    test('Gap Review: with no round left, a reserved write is refused without another request or any write', async () => {
+      const { h, clock, gap } = await gapScene(LATE, { readBeforeWrite: { maxRounds: 2 } });
+      const writes = () => h.review.calls.filter((c) => c.op === 'write').length;
+      const start = writes();
+      h.scripted.lateReplies.push(lookupMeet, () => text(JSON.stringify({ action: 'plan', summary: 's', candidates: ['c'], updates: [
+        { path: 'notes/meeting-history', mode: 'create', baseSha256: 'absent', content: '---\ntype: timeline\n---\n\nTuesdays.\n', evidence: meetEvidence(h) }] })));
+      await idleTick(h, clock);
+      expect(lateStatus(h).last).toMatchObject({ gap: gap.ordinal, outcome: 'failed', code: 'late-plan-timeline-reserved' });
+      expect(lateRequests(h)).toHaveLength(2);
+      expect(writes()).toBe(start);
       await h.fw.stop();
     }, 240_000);
 

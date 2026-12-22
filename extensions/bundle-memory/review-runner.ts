@@ -70,7 +70,7 @@ import {
   DEFAULT_REVIEW_PROMPTS, REVIEW_PROMPT_SPECS, REVIEW_WRITE_REFUSAL_CODES, ReviewPrompts,
 } from './review-prompts.js';
 import {
-  buildTimelineFile, foldTimelineText, isOkfyWriteId, isTimelinePageHead, timelineFileKind, timelineFoldState, timelineRecordNeedsFold,
+  buildTimelineFile, foldTimelineText, isOkfyWriteId, isTimelinePageHead, reservedTimelineUpdate, reviewConceptTypes, timelineFileKind, timelineFoldState, timelineRecordNeedsFold,
   timelineSourceIds, timelineTypeFault, type TimelineSourceRow,
 } from './timeline-file.js';
 import type { LateSourceReader, LateSourceRefusal } from './late-transcript.js';
@@ -2963,6 +2963,16 @@ export function nativeStructureCorrectionText(code: 'plan-continuation-page' | '
   return p.text('corrections.frame', { code, why: p.text(`corrections.why.${code}`), roundsLeft });
 }
 
+/**
+ * The correction for a plan that writes a Host timeline page or its type (prompts.corrections.why.plan-timeline-reserved).
+ * `canReplace`: this pass may delete, so it can replace a page that was given the type by mistake.
+ */
+export function timelineReservedCorrectionText(roundsLeft: number, canReplace: boolean, p: ReviewPrompts = DEFAULT_REVIEW_PROMPTS): string {
+  const code = 'plan-timeline-reserved';
+  const misclassified = p.text(canReplace ? 'corrections.timelineMisclassifiedReplace' : 'corrections.timelineMisclassifiedKeep');
+  return p.text('corrections.frame', { code, why: p.text(`corrections.why.${code}`, { misclassified }), roundsLeft });
+}
+
 /** Fixed lowercase detail for `plan-scope-refused` (no concept IDs or body content). */
 export type PlanScopeRefusalDetail =
   | 'update-count'
@@ -2974,7 +2984,8 @@ export type PlanScopeRefusalDetail =
   | 'note-too-large'
   | 'continuation-page'
   | 'note-unlinked'
-  | 'frontmatter-date';
+  | 'frontmatter-date'
+  | 'timeline-reserved';
 
 /**
  * Native plan scope: between one and MAX_NATIVE_PLAN_UPDATES updates, each to
@@ -2991,7 +3002,7 @@ function nativePlanScopeRefusal(
   confirmedCore?: () => readonly string[],
   maxUpdates = MAX_NATIVE_PLAN_UPDATES,
   deleteCount = 0,
-): { detail: Exclude<PlanScopeRefusalDetail, 'create-target-exists' | 'note-too-large' | 'continuation-page' | 'note-unlinked' | 'frontmatter-date'>; reason: string } | null {
+): { detail: Exclude<PlanScopeRefusalDetail, 'create-target-exists' | 'note-too-large' | 'continuation-page' | 'note-unlinked' | 'frontmatter-date' | 'timeline-reserved'>; reason: string } | null {
   // An idle plan's deletes count toward its size like its updates.
   if (updates.length + deleteCount < 1 || updates.length + deleteCount > maxUpdates) {
     return {
@@ -3051,6 +3062,10 @@ function nativePlanScopeRefusal(
   return null;
 }
 
+/** Why a plan with a reserved timeline write was refused, for the operator (no path, no content). */
+const TIMELINE_RESERVED_REASON =
+  'Memory Review refused plan: notes/timeline/ and the concept type timeline are written by the Host only';
+
 /** Fixed hyphenated lowercase token for a `dna-unavailable` failure detail. */
 function dnaUnavailableDetail(code: 'missing' | 'link' | 'layout' | 'empty' | 'hash_mismatch' | 'unreadable'): string {
   return code.replace(/_/g, '-');
@@ -3072,12 +3087,14 @@ function correctionWhy(p: ReviewPrompts, code: string, maxUpdates: number): stri
 /**
  * The update content format the memory store accepts, for the native
  * protocol: one concept file, Markdown with YAML frontmatter, its `type`
- * taken from the bundle's own declared types when the Host could read them.
+ * taken from the bundle's own declared types when the Host could read them,
+ * without the type of the Host's own timeline pages (reviewConceptTypes).
  * Recipe keys: prompts.contentFormat, contentFormatTypes, contentFormatTypesUnknown.
  */
 export function nativeContentFormatLine(declaredTypes: readonly string[] | null, p: ReviewPrompts = DEFAULT_REVIEW_PROMPTS): string {
-  const typeRule = declaredTypes && declaredTypes.length > 0
-    ? p.text('contentFormatTypes', { types: declaredTypes.join(', ') })
+  const types = reviewConceptTypes(declaredTypes);
+  const typeRule = types.length > 0
+    ? p.text('contentFormatTypes', { types: types.join(', ') })
     : p.text('contentFormatTypesUnknown');
   return p.text('contentFormat', { typeRule });
 }
@@ -3094,9 +3111,10 @@ const OKFY_CORRECTABLE_WRITE_REFUSALS: ReadonlySet<string> = new Set(REVIEW_WRIT
 /** The Host's text for the one corrective round after an explicit OKFy write refusal (fixed sentences and the bundle's declared types only). */
 export function nativeWriteCorrectionText(okfyCode: string, roundsLeft: number, declaredTypes: readonly string[] | null,
   p: ReviewPrompts = DEFAULT_REVIEW_PROMPTS): string {
+  const types = reviewConceptTypes(declaredTypes);
   const why = !OKFY_CORRECTABLE_WRITE_REFUSALS.has(okfyCode) ? p.text('corrections.writeWhyOther')
-    : okfyCode === 'E_UNKNOWN_TYPE' && !(declaredTypes && declaredTypes.length > 0) ? p.text('corrections.writeWhy.E_UNKNOWN_TYPE_UNDECLARED')
-    : p.text(`corrections.writeWhy.${okfyCode}`, { types: (declaredTypes ?? []).join(', ') });
+    : okfyCode === 'E_UNKNOWN_TYPE' && types.length === 0 ? p.text('corrections.writeWhy.E_UNKNOWN_TYPE_UNDECLARED')
+    : p.text(`corrections.writeWhy.${okfyCode}`, { types: types.join(', ') });
   const code = `write-refused-${okfyRefusalDetail(okfyCode) ?? 'okfy'}`;
   return p.text('corrections.write', { code, why, contentFormat: nativeContentFormatLine(declaredTypes, p), roundsLeft });
 }
@@ -3761,6 +3779,14 @@ async function runReadBeforeWriteReview(params: {
     }
   };
 
+  // The Host's own timeline pages and their type (reservedTimelineUpdate): whether a plan writes one, or updates a
+  // page that has the type now.
+  const writesReservedTimeline = (updates: readonly ReadBeforeWriteUpdate[]): boolean =>
+    reservedTimelineUpdate(updates, (path) => {
+      const shown = shownById.get(path);
+      return shown?.exists && typeof shown.content === 'string' ? shown.content : undefined;
+    }) >= 0;
+
   // Page facts (frontmatter-dates.ts): the first create or update whose verified_at or expires is set and is not an
   // ISO date, as its index; -1 when there is none. A line the page already had, as this pass read it, is kept.
   const pageDateUpdate = (updates: readonly ReadBeforeWriteUpdate[]): number =>
@@ -3951,6 +3977,16 @@ async function runReadBeforeWriteReview(params: {
     moves: readonly ReadBeforeWriteMove[] = [],
     folded: readonly string[] = [],
   ): Promise<MemoryReviewOutcome | MemoryReviewFailure> => {
+    // Every kind of pass: no write of a plan is sent when one of its updates is a Host timeline page or has its type.
+    // (The pass's own page comes from the Host as `page`, its folds as `folded`; neither is an update.)
+    if (writesReservedTimeline(updates)) {
+      return {
+        ok: false,
+        ...(native ? { nativeFailureCode: 'plan-scope-refused' as const, nativeFailureDetail: 'timeline-reserved' as const } : {}),
+        ...lateCode('plan-timeline-reserved'),
+        reason: TIMELINE_RESERVED_REASON,
+      };
+    }
     // A plan with no update of its own carries only the Host's timeline page: no search is needed for it.
     const pageOnly = updates.length === 0 && deletes.length === 0 && moves.length === 0 && folded.length === 0;
     // Host Read-Before-Write enforcement: never allow a blind write without search/read.
@@ -4739,8 +4775,16 @@ async function runReadBeforeWriteReview(params: {
           ...truncatedReadEvidence(shownById),
         };
       }
+      // The Host's own timeline pages and their type: one correction, before anything else of the plan is judged.
+      if (writesReservedTimeline(step.updates)) {
+        if (correctable(round)) {
+          correct(round, 'plan-timeline-reserved', responseText, timelineReservedCorrectionText(rbw.maxRounds - round, deleteAvailable, p));
+          continue rounds;
+        }
+        return { ok: false, nativeFailureCode: 'plan-scope-refused', nativeFailureDetail: 'timeline-reserved', reason: TIMELINE_RESERVED_REASON };
+      }
       // v1IdleReview.fold: a fold the Host would not make (a page not read in full, already folded, or carried into no
-      // page this plan writes) gets the one correction before anything else of the plan is judged.
+      // page this plan writes) gets the one correction before the rest of the plan is judged.
       for (const id of step.folded ?? []) {
         const resolved = resolveFold(id, step.updates);
         if (!('ok' in resolved)) continue;
@@ -4943,6 +4987,13 @@ async function runReadBeforeWriteReview(params: {
         ? { reason: 'A late Memory Review writes notes/ only' }
         : nativePlanScopeRefusal(step.updates, dnaText);
       if (scope) return { ok: false, reason: scope.reason, revalidationCode: 'late-plan-scope-refused' };
+      if (writesReservedTimeline(step.updates)) {
+        if (lateCorrectable(round)) {
+          correct(round, 'plan-timeline-reserved', responseText, timelineReservedCorrectionText(rbw.maxRounds - round, false, p));
+          continue rounds;
+        }
+        return { ok: false, reason: TIMELINE_RESERVED_REASON, revalidationCode: 'late-plan-timeline-reserved' };
+      }
       if (pageDateUpdate(step.updates) >= 0) {
         if (lateCorrectable(round)) {
           correct(round, 'plan-frontmatter-date', responseText);
