@@ -478,7 +478,7 @@ async function harness(opts: HarnessOptions = {}) {
     async start() {},
     async stop() {},
     async onProcess() { return {}; },
-    getTools: () => SAMPLE_MEMORY_TOOLS.map((name) => ({
+    getTools: () => SAMPLE_MEMORY_TOOLS.filter(name => name !== 'okfy_write').map((name) => ({
       name,
       description: `Synthetic ${name} definition`,
       inputSchema: { type: 'object', properties: { id: { type: 'string' }, query: { type: 'string' } } as Record<string, { type: string }> },
@@ -764,12 +764,13 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
     expect(a.prefixTokens! + a.suffixReserveTokens! + a.lookupReserveTokens! + a.outputReserveTokens!).toBeGreaterThanOrEqual(500_000);
     const [req] = reviewRequests(h);
     expect(req).toBeDefined();
-    // Same system pack, same tools in the same order (denied write included), suffix last.
+    // Same system pack, same tools in the same order, suffix last.
     expect(req!.system).toEqual(h.scripted.calls[0]!.request.system);
     // The Review round is sent through the same opener (streamYielding) as an
     // ordinary round, so the tool declarations are identical, the stream
     // path's cache_control mark on the last tool included.
     expect(req!.tools).toEqual(ordinaryTools);
+    expect((ordinaryTools as Json[]).map(t => t.name)).not.toContain('memory--okfy_write');
     expect((ordinaryTools as Json[]).at(-1)!.cache_control).toBeDefined();
     expect(containsSuffix(req!)).toBe(true);
     expect(JSON.stringify(req!.messages.at(-1))).toContain(SUFFIX_MARK);
@@ -13712,7 +13713,8 @@ describe.if(HAS_SHARED_ROUND)('native Review offline capture (stock Codex Respon
     expect(summary.fieldOrder.review).toEqual(summary.fieldOrder.ordinary);
     expect(summary.headersEqual).toBe(true);
     expect(summary.promptCacheKey.review).toBe(summary.promptCacheKey.ordinary as string);
-    expect(summary.tools).toContain('memory--okfy_write:strict=false');
+    expect(summary.tools).toContain('memory--okfy_query:strict=false');
+    expect((rv2!.body.tools as Json[]).map(t => t.name)).not.toContain('memory--okfy_write');
     // Input: the whole ordinary history through the agent's last reply is a
     // common item prefix. Nothing is removed from the assembled request, so
     // the trailing [Continue] (AF's request-only cue here, indistinguishable

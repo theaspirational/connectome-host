@@ -225,7 +225,7 @@ async function harness(opts: Options = {}) {
     async start() {},
     async stop() {},
     async onProcess() { return {}; },
-    getTools: () => SAMPLE_MEMORY_TOOLS.map((name) => ({
+    getTools: () => SAMPLE_MEMORY_TOOLS.filter(name => name !== 'okfy_write').map((name) => ({
       name,
       description: `Synthetic ${name} definition`,
       inputSchema: { type: 'object', properties: { id: { type: 'string' }, query: { type: 'string' } } as Record<string, { type: string }> },
@@ -384,6 +384,9 @@ describe.if(HAS_SHARED_ROUND)('native Review on the shared main round (stock Ant
     expect(Object.keys(rv1!.body)).toEqual(Object.keys(ordinary.body));
     expect(without(rv1!.body, 'messages')).toEqual(without(ordinary.body, 'messages'));
     expect(without(rv2!.body, 'messages')).toEqual(without(rv1!.body, 'messages'));
+    const names = (ordinary.body.tools as Json[]).map(t => t.name);
+    expect(names).toContain('memory--okfy_show');
+    expect(names).not.toContain('memory--okfy_write');
     expect(rv1!.body.stream).toBe(true);
 
     // Ordinary prefix through the agent's own last reply, then one user turn
