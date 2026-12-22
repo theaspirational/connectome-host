@@ -2681,14 +2681,12 @@ export const IDLE_FOLD_TASK_MAX_READS = MAX_IDLE_FOLD_CANDIDATES;
 export const IDLE_FOLD_TASK_MAX_SIZE_CHECKS = 500;
 
 /**
- * v1IdleReview.fold: where the idle task list's scans stopped, kept across passes and restarts
- * (RunMemoryReviewOptions.idleScan). `timeline`: the last timeline page ID whose head was read or, when one pass reads
- * every listed head and more are open than it may list, the last one that had its turn on the list
- * (IdleFoldSelection.resumeAfter); every head is read again next pass, so none is skipped. `sizes`: the last
- * notes/ page ID whose size was taken from disk. The next pass starts after each, in ID order, and wraps to the first
- * ID past the last, so consecutive passes go round the whole listing and a page that sorts before the cursor (a Gap
- * Review's page for an old stretch, written late) is reached when the scan wraps. A cursor that names no listed page
- * still places the scan by its order.
+ * v1IdleReview.fold: resume boundaries kept across passes and restarts (RunMemoryReviewOptions.idleScan).
+ * When one pass can read every listed timeline head, `timeline` keeps the common turn boundary of both classes
+ * (IdleFoldSelection.resumeAfter), or the last read ID if nothing waits. For a longer listing it is the last ID
+ * of the scan's forward step (timelineStride), which can be short of the last read ID. The next scan starts after
+ * that boundary, rereading the overlap. `sizes` is the last notes/ page ID checked on disk. Both scans wrap in ID
+ * order, reaching late pages that sort before the cursor. An ID no longer listed still places a scan by its order.
  */
 export interface IdleScanCursor {
   version: 1;
@@ -2710,7 +2708,7 @@ export function readIdleScanCursor(raw: unknown): IdleScanCursor | null {
 /**
  * Visit at most `budget` of `sorted` (ascending by ID) once each, starting at the first ID after `after` and wrapping
  * to the first ID past the end. Returns how many were visited, the index it started at, and the last ID visited (the
- * next cursor), if any.
+ * default cursor), if any.
  */
 function rotatingScan<T extends { id: string }>(sorted: readonly T[], after: string | undefined, budget: number,
                                                 visit: (item: T) => void): { visited: number; start: number; last?: string } {
@@ -2728,15 +2726,14 @@ function rotatingScan<T extends { id: string }>(sorted: readonly T[], after: str
 }
 
 /**
- * How many pages the next timeline scan reads again, once this one reached the end of a listing too long for one pass.
- * Whole passes over a total that shares a factor with the pass size would start at the same few pages for ever (0 and
- * 200 of 400) and so give the same turns; a few pages more (at most 3 for passes of 200) make every page a start.
+ * Advance by the same step on every long scan, including exact ends and wraps. A step coprime to the actual
+ * listing length visits every start before repeating. Never step past a head we did not read.
  */
-function rescanAtEnd(total: number, budget: number): number {
+function timelineStride(total: number): number {
   const gcd = (a: number, b: number): number => (b === 0 ? a : gcd(b, a % b));
-  let again = 0;
-  while (gcd(total + again, budget) !== 1) again++;
-  return again;
+  let step = IDLE_FOLD_TASK_MAX_READS;
+  while (gcd(total, step) !== 1) step--;
+  return step;
 }
 
 const byId = <T extends { id: string }>(a: T, b: T): number => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0);
@@ -2762,7 +2759,7 @@ export interface IdleFoldTaskPlan {
  * cursor the next pass starts from. Pure: the caller reads and keeps the cursor.
  *
  * Timeline pages: at most IDLE_FOLD_TASK_MAX_READS heads are read (`frontmatterOf`), in ID order. A complete listing of
- * no more than that is read whole from its first page, so its open pages are counted exactly wherever the cursor is.
+ * no more than that is read whole from its first page. Its count is exact only if every head is verified.
  * Any other is read from the first ID after `cursor.timeline`, wrapping round (rotatingScan). Only then does
  * selectIdleFolds choose up to IDLE_FOLD_TASK_TIMELINE_PAGES open records, giving priority to those marked as needing notes. A folded page is
  * left out. A head that cannot be read as a timeline record is counted as unreadable, never as folded. The listing carries no
@@ -2771,8 +2768,8 @@ export interface IdleFoldTaskPlan {
  *
  * When more are open than are listed, some places stay with the oldest and the others go round (selectIdleFolds), so
  * pages that cannot be folded do not keep later ones off the list. Where one pass reads every listed head the cursor
- * keeps the turns, and each page gets one. A longer listing needs the cursor for its scan; where that scan starts then
- * picks the turn, which varies from pass to pass but promises no page a place within a given number of them.
+ * keeps the turns. On a longer static listing of distinct IDs, every page starts a scan within one cycle and an
+ * open starting page is always offered. A change to the listing can change the cycle.
  *
  * Oversized pages (only with maxNoteBytes): notes/ pages outside the timeline over it, largest first, at most
  * IDLE_FOLD_TASK_OVERSIZED_PAGES, with their sizes in bytes. A size is the listing's where it reports one; otherwise,
@@ -2822,17 +2819,20 @@ export function planIdleFoldTasks(
   });
   // After a wrap, ID order comes back where it is the order of age or of the turns. Otherwise keep scan order.
   const dated = open.every(({ id }) => hasTimelineStartStamp(id));
+  // A long scan normally varies turns by start index. If a wrap sorts the opening head behind older pages,
+  // give it the first turn after the cursor instead. In scan order it already has a reserved place.
+  const startsOpen = open.length > 0 && open[0]!.id === scannable[timelineScan.start]!.id;
+  const wrapped = timelineScan.start + timelineScan.visited > scannable.length;
   const selection = selectIdleFolds({
     candidates: dated || readsAll ? open.sort(byId) : open,
     order: dated ? 'oldest-first' : 'unknown',
     complete: listing.incomplete === undefined && timelineScan.visited === timeline.length && unreadable === 0,
-    rotation: readsAll ? { after: cursor?.timeline ?? '' } : { turn: timelineScan.start },
+    rotation: readsAll || (dated && wrapped && startsOpen) ? { after: cursor?.timeline ?? '' } : { turn: timelineScan.start },
   });
-  let timelineNext = selection.resumeAfter ?? timelineScan.last ?? cursor?.timeline;
-  if (!readsAll && timelineScan.start + timelineScan.visited >= scannable.length) {
-    const next = timelineScan.start + timelineScan.visited - 1 - rescanAtEnd(scannable.length, IDLE_FOLD_TASK_MAX_READS);
-    timelineNext = scannable[next % scannable.length]!.id;
-  }
+  // Only a scan that reads every head can spend its cursor on the selection rather than on head coverage.
+  const timelineNext = readsAll
+    ? selection.resumeAfter ?? timelineScan.last ?? cursor?.timeline
+    : scannable[(timelineScan.start + timelineStride(scannable.length) - 1) % scannable.length]!.id;
   const priority = selection.selected.filter((page) => page.needsNotes).length;
   const unfolded = selection.selected.map((page) => {
     const title = oneLine(titles.get(page.id)!);

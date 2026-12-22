@@ -84,14 +84,17 @@ describe('idle task list: the timeline scan goes round the whole listing', () =>
     expect(second.text).toContain('Timeline records checked for this list: 200 of 201; the others were not checked and are not known to be folded.');
   });
 
-  test('a restart in between: the stored cursor round-trips and the next pass resumes where the last one stopped', () => {
+  test('a restart in between: the stored cursor round-trips and the next pass rereads the overlap', () => {
     const ids = Array.from({ length: 450 }, (_, n) => tl(n + 1));
-    const { listing, frontmatterOf } = scene(ids, new Set([tl(430)]));
+    const { listing, frontmatterOf, reads } = scene(ids, new Set([tl(430)]));
     const before = passes(() => listing, frontmatterOf, 2);
     expect(before.plans.map((p) => p.text)).toEqual([null, null]);
-    expect(before.stored).toEqual({ version: 1, timeline: tl(400) });
+    // 450 and 200 share a factor, so each pass reads 200 but advances 199.
+    expect(reads[399]).toBe(tl(399));
+    expect(before.stored).toEqual({ version: 1, timeline: tl(398) });
     // A cold start: only the stored JSON is left.
     const after = passes(() => listing, frontmatterOf, 1, JSON.parse(JSON.stringify(before.stored)));
+    expect(reads[400]).toBe(tl(399));
     expect(listed(after.plans[0]!.text)).toEqual([tl(430)]);
   });
 
@@ -113,13 +116,13 @@ describe('idle task list: the timeline scan goes round the whole listing', () =>
     let listing: ReviewListing = { concepts: ids.map((id) => concept(id)) };
     const first = planIdleFoldTasks(listing, frontmatterOf, undefined);
     expect(first.text).toBeNull();
-    expect(first.cursor.timeline).toBe(tl(200));
+    expect(first.cursor.timeline).toBe(tl(199));
     // The late page sorts before every page read so far.
     listing = { concepts: [concept(late), ...ids.map((id) => concept(id))] };
     reads.length = 0;
     const second = planIdleFoldTasks(listing, frontmatterOf, undefined, DEFAULT_REVIEW_PROMPTS, { cursor: first.cursor });
     expect(listed(second.text)).toEqual([late]);
-    expect(reads.slice(0, 61)).toEqual([...ids.slice(200), late]);
+    expect(reads.slice(0, 62)).toEqual([...ids.slice(199), late]);
   });
 
   test.each([9, 10, 11])('%i open: only proven excess asks for a fold or explanation, even on a partial listing', (count) => {
@@ -290,7 +293,7 @@ describe('idle task list: pages that cannot be folded do not keep later ones off
   const listingOf = (ids: string[]): ReviewListing => ({ concepts: ids.map((id) => concept(id)) });
   const offered = (plans: Array<ReturnType<typeof planIdleFoldTasks>>) => new Set(plans.flatMap((plan) => listed(plan.text)));
 
-  test('30 open and none ever folded: four complete passes list all 30, the oldest three every time, each count exact', () => {
+  test('30 ordinary open and none ever folded: four complete passes list all 30, the oldest three every time, each count exact', () => {
     const ids = pages(30);
     const { plans } = passes(() => listingOf(ids), () => head('false'), 4);
     expect(listed(plans[0]!.text)).toEqual(ids.slice(0, 10));
@@ -305,7 +308,7 @@ describe('idle task list: pages that cannot be folded do not keep later ones off
     }
   });
 
-  test.each([[15, 15], [20, 11], [7, 23], [3, 27], [27, 3], [100, 100]])(
+  test.each([[15, 15], [6, 24], [20, 11], [7, 23], [3, 27], [27, 3], [100, 100]])(
     '%i needing notes and %i others, none folded: six and four places a pass, and every page of both gets a turn', (needing, ordinary) => {
       const ids = pages(needing + ordinary);
       // Mixed by age as far as the numbers go, so one cursor passes both classes at different speeds.
@@ -367,6 +370,61 @@ describe('idle task list: pages that cannot be folded do not keep later ones off
       expect(plan.text).toContain('Known open timeline records: 200.');
       expect(plan.text).toContain('the total is unknown');
     }
+  });
+
+  test('398 static pages from cursor 197: empty passes still advance and both classes get past the blocked ten', () => {
+    const ids = pages(398);
+    const open = new Set(ids.slice(200, 230));
+    const priority = new Set([...ids.slice(200, 206), ...ids.slice(210, 215)]);
+    const { listing, frontmatterOf, reads } = scene(ids, open);
+    // No writes. The old wrap rule saved 396, then 197 on an empty pass, repeating the same ten offers.
+    const { plans } = passes(() => listing, (id) => {
+      const ordinary = frontmatterOf(id);
+      return priority.has(id) ? priorityHead : ordinary;
+    }, 20, { version: 1, timeline: ids[197] });
+    expect(reads.slice(0, 200)).toEqual(ids.slice(198));
+    expect(listed(plans[0]!.text)).toEqual(ids.slice(200, 210));
+    expect(plans[1]!.text).toBeNull();
+    expect(offered(plans.slice(0, 3)).size).toBeGreaterThan(10);
+    expect(plans.slice(0, 2).map((plan) => plan.cursor.timeline)).toEqual([ids[394], ids[193]]);
+    expect(new Set(reads.slice(0, 600))).toEqual(new Set(ids));
+    expect(offered(plans)).toEqual(open);
+    for (const plan of plans) {
+      expect(plan.timeline.checked).toBe(200);
+      expect(plan.selection.complete).toBe(false);
+      if (plan.text === null) continue;
+      const list = listed(plan.text);
+      expect(list).toHaveLength(10);
+      expect(list.filter((id) => priority.has(id!))).toHaveLength(6);
+      expect(list).toContain(ids[200]);
+      expect(list).toContain(ids[201]);
+      expect(list).toContain(ids[206]);
+      expect(plan.text).toContain('the total is unknown');
+    }
+  });
+
+  test('a static mixed listing gives every page a scan start and offers it even when the scan wraps', () => {
+    const ids = pages(398);
+    const priority = new Set(ids.filter((_, n) => n % 2 === 0));
+    const listing = listingOf(ids);
+    const starts = new Set<string>();
+    let cursor = readIdleScanCursor({ version: 1, timeline: ids[197] });
+    for (let pass = 0; pass < ids.length; pass++) {
+      const reads: string[] = [];
+      const plan = planIdleFoldTasks(listing, (id) => {
+        reads.push(id);
+        return priority.has(id) ? priorityHead : head('false');
+      }, undefined, DEFAULT_REVIEW_PROMPTS, { cursor });
+      expect(reads).toHaveLength(200);
+      starts.add(reads[0]!);
+      const list = listed(plan.text);
+      expect(list).toContain(reads[0]);
+      expect(list.filter((id) => priority.has(id!))).toHaveLength(6);
+      expect(list.filter((id) => !priority.has(id!))).toHaveLength(4);
+      cursor = plan.cursor;
+    }
+    expect(starts).toEqual(new Set(ids));
+    expect(cursor?.timeline).toBe(ids[197]);
   });
 
   test.each([201, 230, 400, 401, 600])('%i pages, the newest 30 open and none folded: every head is still read each round, and all 30 are listed in time', (total) => {

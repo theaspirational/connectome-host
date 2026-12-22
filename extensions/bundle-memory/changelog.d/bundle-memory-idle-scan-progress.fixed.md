@@ -1,16 +1,17 @@
 - **bundle-memory:** `nativeReview.v1IdleReview.fold`: the idle task list no longer stops at the first 200
   timeline pages. Before, every idle pass read the heads of the oldest 200 pages from the start, so a bundle whose
   first 200 pages were folded never listed page 201 or any page after it. Now each pass still reads at most 200
-  heads, but it starts after the last page the previous pass read and wraps round to the oldest page. Passes therefore
-  go round the whole listing in ID order, and nothing is skipped. A Gap Review page written late, whose ID sorts
-  before pages already read, is reached when the scan wraps. The cursor (`{version: 1, timeline?, sizes?}`) is saved
-  in its own snapshot state, `<namespace>/bundle-memory:idle-scan`, before the pass goes on. A pass that fails or is
-  withdrawn still moves the scan on, and a restart resumes it. If the store refuses the state, the cursor is kept in
-  the process only.
-  - The list stays oldest first. A head that cannot be read is neither listed nor counted as folded. When the scan did
-    not cover the whole listing, the list says how much it checked (`idleFoldTasksScan`). An incomplete listing (over
-    10,000 concepts, or unreadable rows) says so too (`idleFoldTasksIncomplete`). What was not checked is never
-    claimed folded.
+  heads. For longer listings the scan advances by the largest step up to 200 coprime to the number of scannable
+  pages. It saves the last ID of that step, not necessarily the last ID read. The next pass starts after the saved
+  ID, rereading any overlap and wrapping in ID order. A Gap Review page written late, whose ID sorts before pages
+  already read, is reached when the scan wraps. The cursor (`{version: 1, timeline?, sizes?}`) is saved in its own
+  snapshot state, `<namespace>/bundle-memory:idle-scan`, before the pass goes on. A pass that fails or is withdrawn
+  still moves the scan on, and a restart resumes it. If the store refuses the state, the cursor is kept in the
+  process only.
+  - Older dated pages keep places alongside rotating offers. An unreadable head is neither listed nor counted as
+    folded. When the scan did not cover the whole listing, the list says how much it checked (`idleFoldTasksScan`).
+    An incomplete listing (over 10,000 concepts, or unreadable rows) says so too (`idleFoldTasksIncomplete`). What
+    was not checked is never claimed folded.
   - Oversized `notes/` pages (with `maxNoteBytes`): where the listing reports no size, as with pinned OKFy, the size
     now comes from the file's own metadata on disk. No byte of the file is read, and nothing is estimated. At most 500
     pages are sized per pass, with their own cursor (`idleFoldTasksSizeScan`). Before, that part of the list was always

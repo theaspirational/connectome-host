@@ -379,13 +379,14 @@ export interface NativeReviewConfig {
    * A restart forgets when the last quiet start was, so the first one after it waits only for quietAfterMs.
    * Its start notice carries the reason `idle-quiet`, and its writes the trigger `quiet`.
    *
-   * `fold` (on by default beside v1TimelineFiles: true; an explicit true requires it) makes the idle pass the cleaner of the timeline: its opening text
-   * carries a short Host-built task list (the oldest timeline pages not yet `folded: true`, and, where the listing
-   * reports sizes, notes/ pages over maxNoteBytes), and its plan may list in `"folded"` up to
-   * MAX_IDLE_REVIEW_FOLDED timeline pages it read in full and carried into topic pages that link to them. Once the
-   * plan's other writes (notes, moves, deletes and core) are confirmed the Host rewrites each with `folded: true` in
-   * its frontmatter, at the base the pass read (read again first where a move or delete of the plan rewrote its
-   * links), before the pass's own timeline page. A pass that changes nothing (no_change) writes its own timeline page
+   * `fold` (on by default beside v1TimelineFiles: true; an explicit true requires it) makes the idle pass the cleaner
+   * of the timeline. Its opening lists open timeline pages from the scan, reserving places for pages needing notes
+   * and mixing the oldest with turns for later pages. It also lists notes/ pages over maxNoteBytes where sizes are
+   * known. The plan may name in `"folded"` up to MAX_IDLE_REVIEW_FOLDED timeline pages it read in full and carried
+   * into topic pages that link to them. Once the plan's other writes (notes, moves, deletes and core) are confirmed,
+   * the Host rewrites each with `folded: true` in its frontmatter, at the base the pass read (read again first where
+   * a move or delete of the plan rewrote its links), before the pass's own timeline page. A pass that changes
+   * nothing (no_change) writes its own timeline page
    * already `folded: true`, unless it is a Gap Review whose record is `incomplete` or carries a "For core:" part, which
    * an idle pass must still weigh. False, or absent without v1TimelineFiles: nothing of it is sent or accepted, every
    * timeline page is written `folded: false`, and every request is as without it.
