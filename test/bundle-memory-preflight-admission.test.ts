@@ -889,9 +889,8 @@ describe('bundle-memory preflight --admission-only: the Host admission on the Co
     }
   }, 120_000);
 
-  test('(isolation) how the child ended maps to one fixed code; only exit status 0 without a signal is not a failure', () => {
+  test('(isolation) how the child ended maps to one fixed code; only an uninterrupted clean exit passes', () => {
     expect(childExitFailure({ code: 0, signal: null })).toBeUndefined();
-    expect(childExitFailure({ code: 0, signal: null, stopped: true })).toBeUndefined();
     for (const code of [1, 3, 137, 255]) expect(childExitFailure({ code, signal: null }), String(code)).toBe('preflight-child-exit');
     for (const signal of ['SIGKILL', 'SIGTERM', 'SIGSEGV', 'SIGABRT'] as const) {
       expect(childExitFailure({ code: null, signal }), signal).toBe('preflight-child-signal');
@@ -905,6 +904,11 @@ describe('bundle-memory preflight --admission-only: the Host admission on the Co
       { code: null, signal: null }, { code: 0, signal: 'SIGKILL' }, { code: 1, signal: 'SIGKILL' },
       { code: Number.NaN, signal: null }, { code: undefined, signal: undefined }, { code: '0', signal: null },
     ]) expect(childExitFailure(exit as never), JSON.stringify(exit)).toBe('preflight-child-failed');
+  });
+
+  test('(isolation) an interrupted CLI refuses even if the child already exited zero', () => {
+    // The parent can handle the interrupt before receiving the child's exit event.
+    expect(childExitFailure({ code: 0, signal: null, stopped: true })).toBe('preflight-child-failed');
   });
 
   test('(isolation) an interrupted CLI stops its check and refuses with the generic code', async () => {

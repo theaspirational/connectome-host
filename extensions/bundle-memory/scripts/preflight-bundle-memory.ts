@@ -57,8 +57,8 @@ export type IsolatedPreflightOutcome =
 let stopActiveChild: (() => void) | undefined;
 
 /**
- * How the child ended. `stopped`: this parent killed it because the CLI was
- * interrupted, so a signal there says nothing about the check itself.
+ * How the child ended. `stopped`: the CLI was interrupted and tried to stop
+ * the child, which may have already exited before its exit event arrived.
  */
 export type ChildExit =
   | { readonly code: number | null; readonly signal: NodeJS.Signals | null; readonly stopped?: boolean }
@@ -66,15 +66,15 @@ export type ChildExit =
 
 /**
  * The fixed refusal code for a child that did not end normally, or undefined
- * for exit status 0 with no signal: the only end after which a report is read.
+ * for an uninterrupted exit status 0 with no signal: only then is a report read.
  * Neither the status nor the signal's name is part of the outcome.
  */
 export function childExitFailure(exit: ChildExit): RunFailureCode | undefined {
   if (exit === 'timeout') return 'preflight-timeout';
   if (exit === 'spawn-error') return 'preflight-error';
   const { code, signal } = exit;
-  if (code === 0 && signal === null) return undefined;
   if (exit.stopped) return 'preflight-child-failed';
+  if (code === 0 && signal === null) return undefined;
   if (code === null && typeof signal === 'string') return 'preflight-child-signal';
   if (signal === null && typeof code === 'number' && Number.isInteger(code)) return 'preflight-child-exit';
   return 'preflight-child-failed';
