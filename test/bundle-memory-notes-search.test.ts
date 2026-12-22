@@ -198,8 +198,73 @@ describe('ordinary okfy_query: terms', () => {
     });
     for (const text of ['стіл', 'книгами', 'звʼязок', 'міст', 'піч']) expect(ids(root, text)).toEqual(['notes/b', 'notes/a']);
     for (const text of ['столу', 'книзі', "зв'язків", 'мостом', 'печі']) expect(ids(root, text)).toEqual(['notes/a', 'notes/b']);
-    const [exact, alternate] = query(root, { text: 'стіл' }).results;
-    expect(alternate!.score).toBeCloseTo(exact!.score * 0.4, 8);
+  });
+
+  test('an alternation adds a quarter of an exact stem: equal length and idf, both directions, repeated, boosted and mixed', () => {
+    // One query term, so one idf for every page; every page has the same number of words, so one length norm.
+    const root = bundle({
+      'notes/exact.md': 'стіл дах', 'notes/other.md': 'столу дах',
+      'notes/exact2.md': 'стіл стіл', 'notes/other2.md': 'столу столом', 'notes/mixed.md': 'стіл столу',
+      'notes/none.md': 'вода дах',
+    });
+    const score = (text: string) => Object.fromEntries(query(root, { text }).results.map(r => [r.id.slice(6), r.score]));
+    const idf = Math.log(1 + 1.5 / 5.5);
+    const tf = (count: number) => count * 2.2 / (count + 1.2);
+    const forward = score('стіл');
+    expect(forward.exact).toBeCloseTo(idf * tf(1), 8);
+    expect(forward.other).toBeCloseTo(idf * tf(1) * 0.25, 8);
+    expect(forward.other2! / forward.exact2!).toBeCloseTo(0.25, 8);
+    // Beside an exact hit, only what the alternation adds after saturation is discounted.
+    expect(forward.mixed).toBeCloseTo(idf * (tf(1) + 0.25 * (tf(2) - tf(1))), 8);
+    const back = score('столу');
+    expect(back.exact! / back.other!).toBeCloseTo(0.25, 8);
+    expect(back.exact2! / back.other2!).toBeCloseTo(0.25, 8);
+    expect(forward.none).toBeUndefined();
+
+    const titled = query(bundle({
+      'notes/exact.md': '---\ntitle: стіл\n---\nдах', 'notes/other.md': '---\ntitle: столу\n---\nдах',
+    }), { text: 'стіл' }).results;
+    expect(titled.map(r => r.id)).toEqual(['notes/exact', 'notes/other']);
+    expect(titled[1]!.score / titled[0]!.score).toBeCloseTo(0.25, 8);
+
+    // Control: two inflections of one stem are not alternations and score alike.
+    const inflected = query(bundle({ 'notes/a.md': 'запис', 'notes/b.md': 'записами' }), { text: 'запис' }).results;
+    expect(inflected[1]!.score).toBe(inflected[0]!.score);
+  });
+
+  test('the three apostrophes U+0027, U+2019 and U+02BC match one another with the same score', () => {
+    const marks = ['\u0027', '\u2019', '\u02BC'];
+    const root = bundle({
+      ...Object.fromEntries(marks.map((mark, i) => [`notes/m${i}.md`, `пам${mark}ять`])), 'notes/split.md': 'пам ять',
+    });
+    for (const mark of marks) {
+      const { results } = query(root, { text: `пам${mark}ять` });
+      expect(results.map(r => r.id)).toEqual(['notes/m0', 'notes/m1', 'notes/m2']);
+      expect(new Set(results.map(r => r.score)).size).toBe(1);
+    }
+  });
+
+  test('price and year: every listed form finds the others; look-alikes do not match', () => {
+    const others = ['цінність', 'оцінка', 'цінник', 'ціль', 'рука', 'річка', 'урок', 'строк', 'роковий'];
+    const pages = (forms: string[]) => bundle(Object.fromEntries([...forms, ...others].map((word, i) => [`notes/w${i}.md`, word])));
+    const found = (root: string, text: string) => query(root, { text, n: 50 }).results.map(r => r.description).sort();
+
+    const price = ['ціна', 'ціни', 'ціні', 'ціну', 'ціною', 'цін', 'цінам', 'цінами', 'цінах'];
+    const prices = pages(price);
+    for (const text of price) expect(found(prices, text)).toEqual([...price].sort());
+
+    // рік / року is a vowel alternation: found, at a quarter of the exact stem.
+    const year = ['рік', 'року', 'роки', 'років', 'роком', 'рокам', 'роками', 'роках'];
+    const years = pages(year);
+    for (const text of year) expect(found(years, text)).toEqual([...year].sort());
+    const ranked = query(years, { text: 'рік' }).results;
+    expect(ranked[0]!.description).toBe('рік');
+    expect(ranked[1]!.score / ranked[0]!.score).toBeCloseTo(0.25, 8);
+
+    // A known miss, and why the description asks for other forms: two guesses are never chained.
+    const locative = bundle({ 'notes/a.md': 'році' });
+    expect(ids(locative, 'рік')).toEqual([]);
+    expect(ids(locative, 'року')).toEqual(['notes/a']);
   });
 
   test('English words remain exact and case-insensitive; version and ID parts alone are not hits', () => {
@@ -229,5 +294,6 @@ describe('ordinary okfy_query: terms', () => {
     expect(() => ids(root, '...')).toThrow('query terms');
     const descriptor = ordinaryTool({ name: 'okfy_query' }) as { description: string };
     for (const word of ['48', 'BM25', 'Ukrainian', 'timeline', 'next_offset']) expect(descriptor.description).toContain(word);
+    expect(descriptor.description).toContain('Not every word form matches: also try other forms of a word.');
   });
 });

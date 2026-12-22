@@ -1,5 +1,7 @@
 /** Ordinary turns only. No store, filesystem or cross-request state: one ranker per bounded read. */
 export const MAX_QUERY_TERMS = 48;
+/** What a spelling alternation adds to a term's score, as a share of an exact stem. */
+const ALTERNATE_WEIGHT = 0.25;
 
 // Keep version strings and IDs whole. U+02BC is itself a Unicode letter: normalize before
 // tokenizing, using it only inside Ukrainian words. All replacements preserve source offsets.
@@ -164,7 +166,7 @@ export function noteSearch(terms: string[], chars: number) {
         // Discount the marginal contribution after saturation: repeating only an
         // alternation can't earn the full weight of repeated exact stems.
         const direct = tf(exact[i]);
-        score += idf[i] * (direct + 0.4 * (tf(exact[i] + alternate[i]) - direct));
+        score += idf[i] * (direct + ALTERNATE_WEIGHT * (tf(exact[i] + alternate[i]) - direct));
       }
       return { id, score, description };
     }).sort((a, b) => b.score - a.score || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0)).slice(0, limit);

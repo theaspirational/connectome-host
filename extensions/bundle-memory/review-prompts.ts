@@ -142,11 +142,13 @@ const specs: Record<string, ReviewPromptSpec> = {
   },
   protocolStep2: {
     text: 'Step 2. Search your notes for each candidate: {"action":"lookup","candidates":["..."],"queries":[{"text":"..."}],"shows":["notes/..."]}. ' +
+      'A search may not match every form of a word: also try other forms. ' +
       'Open in full every page you may change, and every page a new page might duplicate.',
     required: ['"lookup"'],
   },
   protocolStep2Core: {
     text: 'Step 2. Search your notes for each candidate: {"action":"lookup","candidates":["..."],"queries":[{"text":"..."}],"shows":["notes/..."]}. ' +
+      'A search may not match every form of a word: also try other forms. ' +
       'Open in full every page you may change, and every page a new page might duplicate.',
     required: ['"lookup"'],
   },
