@@ -1,7 +1,7 @@
 /**
- * Ordinary-turn transport for this pilot, intentionally not a general MCP
- * proxy. Preserve pinned OKFy's discovery order, describing the scoped reads. No
- * write RPC can reach its tools. AF's real routing and discovery stay in use.
+ * Model-facing transport shared by ordinary turns and native Review. Omit
+ * okfy_write, preserving discovery order and the scoped read schemas. The
+ * Host's private Review writer discovers tools directly from pinned OKFy.
  */
 import { spawn } from 'node:child_process';
 import { createInterface } from 'node:readline';
@@ -17,8 +17,9 @@ createInterface({ input: child.stdout, crlfDelay: Infinity }).on('line', line =>
   let reply;
   try { reply = JSON.parse(line); } catch { process.stdout.write(line + '\n'); return; }
   if (lists.delete(reply?.id) && Array.isArray(reply?.result?.tools)) {
-    reply.result.tools = reply.result.tools.map((tool: unknown) =>
-      tool && typeof tool === 'object' ? ordinaryTool(tool as Record<string, unknown>) : tool);
+    reply.result.tools = reply.result.tools
+      .filter((tool: { name?: unknown } | null) => tool?.name !== 'okfy_write')
+      .map((tool: unknown) => tool && typeof tool === 'object' ? ordinaryTool(tool as Record<string, unknown>) : tool);
     line = JSON.stringify(reply);
   }
   process.stdout.write(line + '\n');

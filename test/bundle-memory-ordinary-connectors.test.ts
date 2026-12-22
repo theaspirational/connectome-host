@@ -27,6 +27,7 @@ const SAMPLE = join(REPO_ROOT, 'extensions/bundle-memory/pilots');
 const SAMPLE_RECIPE_PATH = join(SAMPLE, 'pilot-recipe.sample.json');
 const FAKE_ZULIP = join(REPO_ROOT, 'test/fixtures/fake-zulip-mcpl-server.mjs');
 const MEMORY_TOOLS = ['okfy_show', 'okfy_overview', 'okfy_query', 'okfy_write', 'okfy_propose', 'okfy_history'];
+const MEMORY_OFFERED = MEMORY_TOOLS.filter(n => n !== 'okfy_write').map(n => 'memory--' + n).sort();
 const MEMORY_DENIED = ['memory--okfy_history', 'memory--okfy_propose', 'memory--okfy_write'];
 const PIN = '83831b3ac50bec4e383a4615b8dbbdbb9b2a19bc4bda559b3840d6101a02df90';
 
@@ -618,9 +619,9 @@ describe('bundle-memory ordinary connectors (Zulip and shell opt-in)', () => {
     const events = () => existsSync(zulipLog)
       ? readFileSync(zulipLog, 'utf8').trim().split('\n').filter(Boolean).map(l => JSON.parse(l)) : [];
 
-    // Discovery: memory names are unchanged; Zulip spoof names are filtered by its literal allowlist.
+    // Discovery hides the private writer; Zulip spoof names are filtered by its literal allowlist.
     const offered = fw.getAllTools().map(t => t.name);
-    expect(offered.filter(n => n.startsWith('memory--')).sort()).toEqual(MEMORY_TOOLS.map(n => 'memory--' + n).sort());
+    expect(offered.filter(n => n.startsWith('memory--')).sort()).toEqual(MEMORY_OFFERED);
     expect(offered.filter(n => n.startsWith('zulip--')).sort()).toEqual(['zulip--list_streams', 'zulip--send_message']);
     await waitFor('grant', () => events().some(e => e.event === 'grant'));
     const grant = events().find(e => e.event === 'grant').params;
@@ -803,7 +804,7 @@ describe('bundle-memory ordinary connectors (Zulip and shell opt-in)', () => {
     await waitFor('shell tools', () => fw.getAllTools().some(t => t.name === 'shell--runCommand'));
     const offered = fw.getAllTools().map(t => t.name);
     expect(offered.filter(n => n.startsWith('shell--')).sort()).toEqual(SHELL_ENABLED.map(n => 'shell--' + n).sort());
-    expect(offered.filter(n => n.startsWith('memory--')).sort()).toEqual(MEMORY_TOOLS.map(n => 'memory--' + n).sort());
+    expect(offered.filter(n => n.startsWith('memory--')).sort()).toEqual(MEMORY_OFFERED);
     await waitFor('grant', () => events().some(e => e.event === 'grant'));
 
     const command = "printf 'synthetic work file\\n' > work-note.txt && cat work-note.txt";

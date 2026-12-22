@@ -418,6 +418,11 @@ describe('native Memory Review core update (pinned OKFy, product recipe path)', 
       expect(a.nativeOutcomes).toEqual(['credited']);
       expect(adapter.review).toHaveLength(2);
       expect(systemText(adapter.review[0]!)).toBe(systemText(adapter.ordinary.at(-1)!));
+      const tools = adapter.ordinary.at(-1)!.tools;
+      const names = (tools as Array<{ name: string }>).map(tool => tool.name);
+      expect(names).toContain('memory--okfy_show');
+      expect(names).not.toContain('memory--okfy_write');
+      for (const round of adapter.review) expect(round.tools).toEqual(tools);
       expect(JSON.stringify(adapter.review[0]!.messages)).toContain('Update an existing core/ concept only after reading it in full');
       expect(shownSha).toBe(digest(seeded));
 
