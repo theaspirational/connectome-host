@@ -81,7 +81,8 @@ function isoSeconds(at: Date): string {
 /** Cut only between whitespace-delimited tokens, never inside a word, emoji sequence or note ID.
  * If even the first token won't fit, let the caller supply a label rather than a misleading fragment. */
 function oneLine(text: string, max: number): string {
-  const folded = text.replace(/[\s\u007f-\u009f]+/gu, ' ').trim();
+  // Sanitize only the YAML fields. In Unicode mode Cs matches lone surrogates, never a valid pair.
+  const folded = text.replace(/[\s\p{Cc}]+/gu, ' ').replace(/[\p{Cs}\ufffe\uffff]/gu, '\ufffd').trim();
   const chars = [...folded];
   if (chars.length <= max) return folded;
   const cut = chars.lastIndexOf(' ', max - 1);

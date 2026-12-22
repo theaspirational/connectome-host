@@ -93,6 +93,16 @@ describe('timeline-file: the page the Host builds for one Review (v1TimelineFile
     }
   });
 
+  test('metadata folds controls and replaces lone surrogates and YAML noncharacters, not valid pairs or the body', () => {
+    const raw = 'CRM-42\u0000\u0007ready\u001f\u007f\u009f🚀 \ud800x\udc00\ufffe\uffff';
+    const clean = 'CRM-42 ready 🚀 \ufffdx\ufffd\ufffd\ufffd';
+    const summary = raw + '.\u0085Next\u2028line.';
+    const page = buildTimelineFile({ kind: 'idle', source, summary, handoff: 'Last: ready.' })!;
+    expect(page.content).toContain('title: "2026-12-16: ' + clean + '"\ndescription: "' + clean + '. Next line."\n');
+    expect(page.content.endsWith('---\n\nLast: ready.\n\n## Summary\n\n' + summary + '\n')).toBe(true);
+    expect(page.entry).toBe('2026-12-16: ' + clean + '\n2026-12-16T14:15:02Z to 2026-12-16T18:30:00Z\n\nLast: ready.');
+  });
+
   test('identical normalized summary and handoff appear only once in the body; blank summary adds nothing', () => {
     const handoff = 'Decided: yes.\nOpen: when?';
     for (const summary of ['  ', ' Decided: yes.\r\nOpen: when?\n']) {
@@ -130,6 +140,15 @@ describe('timeline-file: the page the Host builds for one Review (v1TimelineFile
       expect(description.endsWith('обговорили…')).toBe(true);
       expect(page.entry).toBe(title + '\n2026-12-16T14:15:02Z to 2026-12-16T18:30:00Z\n\n' + (handoff || description));
     }
+  });
+
+  test('without a handoff, the short record stops before a domain ID crossing the description limit', () => {
+    const lead = 'Ready. ' + 'Details '.repeat(35) + 'see';
+    const summary = lead + '\u0000notes/clients/kyiv-CRM-12345 for the next steps.';
+    const page = buildTimelineFile({ kind: 'idle', source, summary })!;
+    expect(page.content.endsWith('---\n\n' + summary + '\n')).toBe(true);
+    expect(page.content).toContain('description: "' + lead + '…"\n');
+    expect(page.entry).toBe('2026-12-16: Ready\n2026-12-16T14:15:02Z to 2026-12-16T18:30:00Z\n\n' + lead + '…');
   });
 
   test('a lone oversized ID gets a label rather than a partial ID, and is preserved verbatim on the page', () => {

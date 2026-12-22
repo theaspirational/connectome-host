@@ -304,7 +304,8 @@ describe.skipIf(!HAS_PIN)(`v1TimelineFiles on pinned OKFy ${OKFY_PIN.slice(0, 8)
         expect(rounds).toBe(1);
         expect(done.reviewedThroughSequence).toBe(4);
         expect(done.confirmedPaths?.map((w) => [w.path, w.mode])).toEqual([[page, 'create']]);
-        expect(done.timelineEntry).toContain('Idle Review: Nothing durable in this stretch');
+        expect(done.timelineEntry).toBe('2026-12-16: Nothing durable in this stretch\n' +
+          '2026-12-16T14:15:02Z to 2026-12-16T14:15:05Z\n\nNothing durable in this stretch.');
         expect(commitsSince(pack, before)).toEqual([changed(page)]);
         expect(pack.ledger()).toEqual([...ledgerBefore, { target: page, action: 'create' }]);
         expect(readFileSync(join(pack.bundle, `${page}.md`), 'utf8')).toMatch(/^---\ntype: timeline\n/);
