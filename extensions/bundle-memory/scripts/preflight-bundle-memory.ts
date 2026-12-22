@@ -56,7 +56,29 @@ export type IsolatedPreflightOutcome =
 /** Stops the running child's process group (set while one runs). */
 let stopActiveChild: (() => void) | undefined;
 
-type ChildExit = { code: number | null; signal: NodeJS.Signals | null } | 'timeout' | 'spawn-error';
+/**
+ * How the child ended. `stopped`: this parent killed it because the CLI was
+ * interrupted, so a signal there says nothing about the check itself.
+ */
+export type ChildExit =
+  | { readonly code: number | null; readonly signal: NodeJS.Signals | null; readonly stopped?: boolean }
+  | 'timeout' | 'spawn-error';
+
+/**
+ * The fixed refusal code for a child that did not end normally, or undefined
+ * for exit status 0 with no signal: the only end after which a report is read.
+ * Neither the status nor the signal's name is part of the outcome.
+ */
+export function childExitFailure(exit: ChildExit): RunFailureCode | undefined {
+  if (exit === 'timeout') return 'preflight-timeout';
+  if (exit === 'spawn-error') return 'preflight-error';
+  const { code, signal } = exit;
+  if (code === 0 && signal === null) return undefined;
+  if (exit.stopped) return 'preflight-child-failed';
+  if (code === null && typeof signal === 'string') return 'preflight-child-signal';
+  if (signal === null && typeof code === 'number' && Number.isInteger(code)) return 'preflight-child-exit';
+  return 'preflight-child-failed';
+}
 
 function runChild(args: string[], timeoutMs: number): Promise<ChildExit> {
   return new Promise((resolveExit) => {
@@ -69,6 +91,7 @@ function runChild(args: string[], timeoutMs: number): Promise<ChildExit> {
       return;
     }
     let timedOut = false;
+    let stopped = false;
     let settled = false;
     // Only while the child has not exited (its pid, the group id, is still ours).
     const stopGroup = () => {
@@ -87,9 +110,9 @@ function runChild(args: string[], timeoutMs: number): Promise<ChildExit> {
       resolveExit(exit);
     };
     const timer = setTimeout(() => { timedOut = true; stopGroup(); }, timeoutMs);
-    stopActiveChild = stopGroup;
+    stopActiveChild = () => { stopped = true; stopGroup(); };
     child.on('error', () => settle('spawn-error'));
-    child.on('exit', (code, signal) => settle(timedOut ? 'timeout' : { code, signal }));
+    child.on('exit', (code, signal) => settle(timedOut ? 'timeout' : { code, signal, stopped }));
   });
 }
 
@@ -148,9 +171,8 @@ export async function runIsolatedPreflight(options: IsolatedPreflightOptions): P
       ...(admissionOnly ? ['--admission-only'] : []),
       options.recipePath,
     ], options.timeoutMs ?? DEFAULT_CHILD_TIMEOUT_MS);
-    if (exit === 'timeout') return { failure: 'preflight-timeout' };
-    if (exit === 'spawn-error') return { failure: 'preflight-error' };
-    if (exit.code !== 0 || exit.signal !== null) return { failure: 'preflight-child-failed' };
+    const failure = childExitFailure(exit);
+    if (failure !== undefined) return { failure };
     return readReport(dir, reportFile, admissionOnly);
   } finally {
     rmSync(dir, { recursive: true, force: true });
