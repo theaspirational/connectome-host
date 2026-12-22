@@ -479,12 +479,13 @@ describe('idle fold: the Host task list', () => {
       }, undefined)!;
     const lines = text.split('\n');
     expect(lines[0]).toContain('Host task list for this idle pass');
-    expect(lines[1]).toBe('Timeline records not yet folded, oldest first (10 listed):');
-    expect(lines.slice(2, 12)).toEqual([1, 5, 6, 7, 8, 9, 10, 11, 12, 13].map((d) => `- ${tl(d)}: Day ${d} stretch`));
-    // The scan stopped at the tenth open page: it says how much of the listing it read.
-    expect(lines.slice(12)).toEqual(['Timeline records checked for this list: 13 of 14; the others were not checked and are not known to be folded.']);
+    expect(lines[1]).toContain('Known open timeline records: 11.');
+    expect(lines[1]).toContain('the total is unknown');
+    expect(lines[2]).toContain('More than 10 records are open.');
+    expect(lines[3]).toBe('Timeline records not yet folded (10 listed):');
+    expect(lines.slice(4)).toEqual([1, 5, 6, 7, 8, 9, 10, 11, 12, 13].map((d) => `- ${tl(d)}: Day ${d} stretch`));
     expect(reads[0]).toBe(tl(1));
-    expect(reads).not.toContain(tl(14));
+    expect(reads.at(-1)).toBe(tl(14));
     expect(text).not.toContain('notes/a');
   });
 

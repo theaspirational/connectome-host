@@ -1,7 +1,6 @@
 /**
  * v1IdleReview.fold: which open timeline pages one idle pass is asked to fold, and what may be said of how many are
- * open before and after it. Pure: no read, no cursor, no clock. Not wired in yet; planIdleFoldTasks still makes its
- * own list.
+ * open before and after it. Pure: no read, no cursor, no clock.
  *
  * The caller scans (a bounded number of page heads) and passes every page it read as open. It must collect them all
  * before it asks for a selection: a scan that stops at the tenth open page has already chosen by ID, and a page that
@@ -28,7 +27,7 @@ export interface IdleFoldScan {
   candidates: readonly IdleFoldCandidate[];
   /**
    * The scan read the head of every timeline page of a whole listing. False when a page was not visited, a head
-   * could not be read, or the listing said it is incomplete.
+   * could not be read, the listing said it is incomplete or the caller cannot certify a whole scan (rotation).
    */
   complete: boolean;
   /**

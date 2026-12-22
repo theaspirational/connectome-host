@@ -389,9 +389,27 @@ const specs: Record<string, ReviewPromptSpec> = {
       'Work through it before anything else, as far as this pass allows:',
   },
   idleFoldTasksTimeline: {
-    text: 'Timeline records not yet folded, oldest first ({count} listed):',
+    text: 'Timeline records not yet folded ({count} listed):',
     vars: ['count'],
   },
+  idleFoldTasksOpen: {
+    text: 'Open timeline records at the start of this pass: {count}.',
+    vars: ['count'],
+  },
+  idleFoldTasksPartial: {
+    text: 'Known open timeline records: {count}. The scan was partial or rotated; the total is unknown.',
+    vars: ['count'],
+  },
+  idleFoldTasksOver: {
+    text: 'More than {limit} records are open. Fold what you can this pass or explain in your summary why you cannot. ' +
+      'Never list a record as folded just to reduce the count.',
+    vars: ['limit'],
+  },
+  idleFoldTasksPriority: {
+    text: 'Priority records needing notes (listed first): {count}.',
+    vars: ['count'],
+  },
+  idleFoldTasksOrder: { text: 'Oldest first within each priority group.' },
   idleFoldTasksOversized: {
     text: 'notes/ pages over {maxNoteBytes} bytes, largest first ({count} listed); split each into topic pages:',
     vars: ['maxNoteBytes', 'count'],

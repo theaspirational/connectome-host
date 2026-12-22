@@ -10,7 +10,6 @@ import {
   reviewMoveRequestSha256,
   scopeReviewQueryToNotes,
   writableMemoryId,
-  type ReviewListedConcept,
   type ReviewListing,
   type ReviewQueryResult,
   type ReviewShowResult,
@@ -36,6 +35,10 @@ import { buildAtomicUnits } from './cut-planner.js';
 import { noteId, noteTree } from './notes-scope.js';
 import { continuationCreate, linkedConceptIds, unlinkedCreate } from './notes-structure.js';
 import { pageDateFault } from './frontmatter-dates.js';
+import {
+  IDLE_FOLD_SELECTION_LIMIT, MAX_IDLE_FOLD_CANDIDATES, selectIdleFolds, settleIdleFolds,
+  type IdleFoldCandidate, type IdleFoldSelection,
+} from './idle-fold-selection.js';
 import {
   admitErrorMarks,
   buildNativeReviewSuffix,
@@ -70,8 +73,8 @@ import {
   DEFAULT_REVIEW_PROMPTS, REVIEW_PROMPT_SPECS, REVIEW_WRITE_REFUSAL_CODES, ReviewPrompts,
 } from './review-prompts.js';
 import {
-  buildTimelineFile, foldTimelineText, isOkfyWriteId, isTimelinePageHead, timelineFileKind, timelineFoldState, timelineRecordNeedsFold,
-  timelineSourceIds, timelineTypeFault, type TimelineSourceRow,
+  buildTimelineFile, foldTimelineText, hasTimelineStartStamp, isOkfyWriteId, isTimelinePageHead, timelineFileKind, timelineFoldState,
+  timelineNeedsNotes, timelineRecordNeedsFold, timelineSourceIds, timelineTypeFault, type TimelineSourceRow,
 } from './timeline-file.js';
 import type { LateSourceReader, LateSourceRefusal } from './late-transcript.js';
 import {
@@ -87,6 +90,8 @@ export interface ReviewProgress {
   round: number;
   correction: string | null;
   compactions?: CompactionRecord[];
+  /** Opening scan, kept only until this pass settles. */
+  idleFolds?: IdleFoldSelection;
 }
 
 export interface ReviewPreWriteRevalidation {
@@ -335,6 +340,9 @@ export interface MemoryReviewOutcome {
    * explicit `no_change`; never counts offered, refused, or uncertain writes).
    */
   confirmedWrites?: ReviewConfirmedWrites;
+  /** Idle only: confirmed folds of records known open at the scan. Excludes this pass's new record.
+   * A partial or rotated scan gives no remaining count. Not persisted. */
+  idleFolds?: { knownOpen: number; confirmed: number; remaining: number | null };
   /** The final decision's summary, as parsed (nativeReview.v1Timeline). */
   summary?: string;
   /**
@@ -2666,9 +2674,9 @@ export interface ReviewTreeAnswer {
 }
 
 /** v1IdleReview.fold: the most entries of each part of the idle task list, and the most page heads read for it. */
-export const IDLE_FOLD_TASK_TIMELINE_PAGES = 10;
+export const IDLE_FOLD_TASK_TIMELINE_PAGES = IDLE_FOLD_SELECTION_LIMIT;
 export const IDLE_FOLD_TASK_OVERSIZED_PAGES = 10;
-export const IDLE_FOLD_TASK_MAX_READS = 200;
+export const IDLE_FOLD_TASK_MAX_READS = MAX_IDLE_FOLD_CANDIDATES;
 /** v1IdleReview.fold with maxNoteBytes: the most notes/ page sizes one task list takes from disk metadata (no byte read). */
 export const IDLE_FOLD_TASK_MAX_SIZE_CHECKS = 500;
 
@@ -2699,23 +2707,22 @@ export function readIdleScanCursor(raw: unknown): IdleScanCursor | null {
 
 /**
  * Visit at most `budget` of `sorted` (ascending by ID) once each, starting at the first ID after `after` and wrapping
- * to the first ID past the end; `visit` returns true to stop early. Deterministic: the same list and cursor visit the
- * same IDs. Returns how many were visited and the last one (the next cursor), if any.
+ * to the first ID past the end. Returns how many were visited, whether we started partway through the list,
+ * and the last ID visited (the next cursor), if any.
  */
 function rotatingScan<T extends { id: string }>(sorted: readonly T[], after: string | undefined, budget: number,
-                                                visit: (item: T) => boolean): { visited: number; last?: string } {
-  if (sorted.length === 0 || budget <= 0) return { visited: 0 };
+                                                visit: (item: T) => void): { visited: number; rotated: boolean; last?: string } {
+  if (sorted.length === 0 || budget <= 0) return { visited: 0, rotated: false };
   let start = after === undefined ? 0 : sorted.findIndex((item) => item.id > after);
   if (start < 0) start = 0;
-  let visited = 0;
+  const visited = Math.min(sorted.length, budget);
   let last: string | undefined;
-  for (let k = 0; k < sorted.length && visited < budget; k++) {
+  for (let k = 0; k < visited; k++) {
     const item = sorted[(start + k) % sorted.length]!;
-    visited++;
     last = item.id;
-    if (visit(item)) break;
+    visit(item);
   }
-  return { visited, ...(last !== undefined ? { last } : {}) };
+  return { visited, rotated: start !== 0, ...(last !== undefined ? { last } : {}) };
 }
 
 const byId = <T extends { id: string }>(a: T, b: T): number => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0);
@@ -2728,6 +2735,8 @@ export interface IdleFoldTaskPlan {
   cursor: IdleScanCursor;
   /** Timeline pages in the listing, and how many of their heads this list read (or tried to). */
   timeline: { total: number; checked: number; open: number; unreadable: number };
+  /** All distinct known open records and the bounded priority list drawn from them. */
+  selection: IdleFoldSelection;
   /** notes/ pages outside the timeline, and how many have a size this list knows (listing or disk). Absent: no maxNoteBytes. */
   sizes?: { total: number; checked: number; oversized: number };
   /** The listing said it is not the whole bundle. */
@@ -2739,10 +2748,9 @@ export interface IdleFoldTaskPlan {
  * cursor the next pass starts from. Pure: the caller reads and keeps the cursor.
  *
  * Timeline pages: at most IDLE_FOLD_TASK_MAX_READS heads are read (`frontmatterOf`), in ID order from the first ID
- * after `cursor.timeline` and wrapping round the listing (rotatingScan), until IDLE_FOLD_TASK_TIMELINE_PAGES pages
- * read as not folded (`folded: false`, or no such key) are found. Those are listed oldest first by ID, which begins
- * with the period's start, each with its title. A page whose head is folded is left out; one whose head cannot be
- * read (or fails) is neither: it is left out and counted as unreadable, never taken as folded. The listing carries no
+ * after `cursor.timeline` and wrapping round the listing (rotatingScan). Only then does selectIdleFolds choose up to
+ * IDLE_FOLD_TASK_TIMELINE_PAGES open records, giving priority to those marked as needing notes. A folded page is
+ * left out. A head that cannot be read as a timeline record is counted as unreadable, never as folded. The listing carries no
  * frontmatter but type, title and description, so the head is read on disk. Because the cursor moves on, a bundle of
  * any size is gone round in passes of at most IDLE_FOLD_TASK_MAX_READS heads: no page waits behind 200 folded ones.
  *
@@ -2766,23 +2774,40 @@ export function planIdleFoldTasks(
 ): IdleFoldTaskPlan {
   const oneLine = (text: string) => text.replace(/\s+/g, ' ').trim();
   const cursor = scan.cursor ?? null;
-  const timeline = listing.concepts.filter((c) => c.id.startsWith('notes/timeline/')).sort(byId);
-  const open: ReviewListedConcept[] = [];
+  const timeline = listing.concepts.filter((c) => c.id.startsWith('notes/timeline/'));
+  // Only writable IDs may reach the file reader or become cursors. A rejected row still prevents a whole scan.
+  const scannable = timeline.filter((c) => foldableTimelineId(c.id)).sort(byId);
+  const open: IdleFoldCandidate[] = [];
+  const titles = new Map<string, string>();
   let unreadable = 0;
-  const timelineScan = rotatingScan(timeline, cursor?.timeline, IDLE_FOLD_TASK_MAX_READS, (page) => {
+  const timelineScan = rotatingScan(scannable, cursor?.timeline, IDLE_FOLD_TASK_MAX_READS, (page) => {
     let head: string | null;
     try {
       head = frontmatterOf(page.id);
     } catch {
       head = null;
     }
-    const state = head === null ? null : timelineFoldState(head);
+    if (head === null || !isTimelinePageHead(head)) {
+      unreadable++;
+      return;
+    }
+    const state = timelineFoldState(head);
     if (state === null) unreadable++;
-    else if (state === 'unfolded') open.push(page);
-    return open.length >= IDLE_FOLD_TASK_TIMELINE_PAGES;
+    else if (state === 'unfolded') {
+      open.push({ id: page.id, needsNotes: timelineNeedsNotes(head) });
+      titles.set(page.id, page.title);
+    }
   });
-  const unfolded = open.sort(byId).map((page) => {
-    const title = oneLine(page.title);
+  // Restore chronological order after wrapping only when IDs establish it. Otherwise keep scan order.
+  const dated = open.every(({ id }) => hasTimelineStartStamp(id));
+  const selection = selectIdleFolds({
+    candidates: dated && timelineScan.rotated ? open.sort(byId) : open,
+    order: dated ? 'oldest-first' : 'unknown',
+    complete: listing.incomplete === undefined && timelineScan.visited === timeline.length && unreadable === 0 && !timelineScan.rotated,
+  });
+  const priority = selection.selected.filter((page) => page.needsNotes).length;
+  const unfolded = selection.selected.map((page) => {
+    const title = oneLine(titles.get(page.id)!);
     return `- ${page.id}${title ? `: ${title}` : ''}`;
   });
 
@@ -2807,7 +2832,6 @@ export function planIdleFoldTasks(
           known.push({ id: page.id, bytes });
           checked++;
         }
-        return false;
       });
       sizesLast = sizeScan.last;
     }
@@ -2823,7 +2847,8 @@ export function planIdleFoldTasks(
   };
   const facts = {
     cursor: nextCursor,
-    timeline: { total: timeline.length, checked: timelineScan.visited, open: open.length, unreadable },
+    timeline: { total: timeline.length, checked: timelineScan.visited, open: selection.openIds.length, unreadable },
+    selection,
     ...(sizes ? { sizes } : {}),
     ...(listing.incomplete ? { incomplete: listing.incomplete } : {}),
   };
@@ -2831,7 +2856,15 @@ export function planIdleFoldTasks(
   return {
     text: [
       p.text('idleFoldTasks'),
-      ...(unfolded.length > 0 ? [p.text('idleFoldTasksTimeline', { count: unfolded.length }), ...unfolded] : []),
+      ...(unfolded.length > 0 || !selection.complete
+        ? [p.text(selection.complete ? 'idleFoldTasksOpen' : 'idleFoldTasksPartial', { count: selection.openIds.length })] : []),
+      ...(unfolded.length > 0 ? [
+        ...(selection.overLimit === 'over' ? [p.text('idleFoldTasksOver', { limit: IDLE_FOLD_TASK_TIMELINE_PAGES })] : []),
+        ...(priority > 0 ? [p.text('idleFoldTasksPriority', { count: priority })] : []),
+        ...(selection.oldestOf === 'all-open' ? [p.text('idleFoldTasksOrder')] : []),
+        p.text('idleFoldTasksTimeline', { count: unfolded.length }),
+        ...unfolded,
+      ] : []),
       ...(oversized.length > 0 ? [p.text('idleFoldTasksOversized', { maxNoteBytes: maxNoteBytes!, count: oversized.length }), ...oversized] : []),
       ...(timelineScan.visited < timeline.length
         ? [p.text('idleFoldTasksScan', { checked: timelineScan.visited, total: timeline.length })] : []),
@@ -2856,19 +2889,19 @@ export function buildIdleFoldTaskList(
 }
 
 /**
- * v1IdleReview.fold: the task list of this idle pass (planIdleFoldTasks), or null; a listing that fails is no list.
+ * v1IdleReview.fold: the task plan of this idle pass, or null if no listing or plan was available.
  * Heads and sizes come from the local bundle (BundleStore.conceptHead: at most a frontmatter's worth of bytes read;
  * conceptFileBytes: metadata only). The cursor is read from `idleScan` and the next one saved there before the pass
  * goes on, whatever the pass then does, so a pass that fails or is withdrawn still moves the scan on and a restart
  * resumes it. A cursor that cannot be read starts the scans at the first ID; one that cannot be saved leaves the
  * stored one (a later pass reads those pages again: nothing is skipped).
  */
-async function idleFoldTaskList(
+async function idleFoldTaskPlan(
   coordinator: BundleMemoryCoordinator,
   maxNoteBytes: number | undefined,
   p: ReviewPrompts,
   idleScan?: RunMemoryReviewOptions['idleScan'],
-): Promise<string | null> {
+): Promise<IdleFoldTaskPlan | null> {
   const memory = coordinator.reviewMemory;
   if (!memory?.list) return null;
   let listing: ReviewListing;
@@ -2901,7 +2934,7 @@ async function idleFoldTaskList(
       console.warn(`[bundle-memory] idle scan cursor not saved; a later pass reads these pages again: ${err instanceof Error ? err.message : String(err)}`.slice(0, 300));
     }
   }
-  return plan.text;
+  return plan;
 }
 
 /** One tree of a lookup, from the live listing of the bundle (notes-scope noteTree). */
@@ -3284,7 +3317,8 @@ async function runReadBeforeWriteReview(params: {
   // v1IdleReview.fold: an idle pass that writes its own timeline page (v1TimelineFiles, still on for this pass) may
   // fold timeline pages into topic pages, and opens with the Host's task list.
   const foldAvailable = native?.idleReview?.fold === true && !native.pilotItinerary && options.timelineFile !== undefined;
-  const foldTasks = foldAvailable ? await idleFoldTaskList(coordinator, maxNoteBytes, p, options.idleScan) : null;
+  const foldPlan = foldAvailable ? await idleFoldTaskPlan(coordinator, maxNoteBytes, p, options.idleScan) : null;
+  if (foldPlan) progress.idleFolds = foldPlan.selection;
   // v1IdleReview.fold: a native or late pass that writes its own timeline record may keep that record open for Idle
   // with `"idle_work": true` (prompt key idleWork); without it the record of a pass that changed nothing is written
   // already folded unless timelineRecordNeedsFold finds work in it.
@@ -3324,7 +3358,7 @@ async function runReadBeforeWriteReview(params: {
             : []),
           ...(moveAvailable ? p.paragraphs('idleMove', { maxUpdates: planLimit }) : []),
           ...(foldAvailable ? p.paragraphs('idleFold', { maxFolded: MAX_IDLE_REVIEW_FOLDED }) : []),
-          ...(foldTasks !== null ? [foldTasks] : []),
+          ...(foldPlan?.text ? [foldPlan.text] : []),
           ...(maxNoteBytes !== undefined ? [p.text('planScopeNoteSize', { maxNoteBytes })] : []),
           nativeContentFormatLine(declaredTypes, p),
           ...(native.handoff
@@ -5219,7 +5253,17 @@ export async function runMemoryReview(
       ...(progress.correction ? { nativeCorrection: progress.correction } : {}),
       ...(progress.compactions?.length ? { nativeCompactions: progress.compactions } : {}),
     };
-    return result.ok ? { ...result, ...stage } : { ...result, nativeFailureRound: progress.round, ...stage };
+    if (!result.ok) return { ...result, nativeFailureRound: progress.round, ...stage };
+    if (progress.idleFolds) {
+      // Only a successful pass has verified paths. Neither the requested list nor the model's plan is a receipt.
+      const settled = settleIdleFolds(progress.idleFolds, (result.confirmedPaths ?? [])
+        .filter((write) => write.mode === 'fold')
+        .map((write) => ({ id: write.path, status: 'confirmed' as const })));
+      return { ...result, ...stage, idleFolds: {
+        knownOpen: progress.idleFolds.openIds.length, confirmed: settled.foldedIds.length, remaining: settled.remaining,
+      } };
+    }
+    return { ...result, ...stage };
   }
 
   // The one-shot Review (readBeforeWrite disabled) was removed: every Review reads before it writes.

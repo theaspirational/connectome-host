@@ -30,6 +30,8 @@ afterEach(() => {
 const tl = (n: number, month = '2026-11') => `notes/timeline/${month}/p${String(n).padStart(5, '0')}-idle`;
 const concept = (id: string, title = `Title ${id.slice(-12)}`, bytes?: number) => ({ id, title, ...(bytes !== undefined ? { bytes } : {}) });
 const head = (folded: 'true' | 'false' | null) => (folded === null ? '---\ntype: timeline\n---\n' : `---\ntype: timeline\nfolded: ${folded}\n---\n`);
+const priorityHead = '---\ntype: timeline\nfolded: false\nneeds_notes: true\n---\n';
+const dated = (day: number) => `notes/timeline/2026-11/202611${String(day).padStart(2, '0')}t100000z-to-20261130t110000z-idle-0123456789ab`;
 
 /** A bundle of timeline pages: `open` holds the IDs whose head reads `folded: false`; every other is folded. */
 function scene(ids: string[], open: ReadonlySet<string>) {
@@ -120,21 +122,117 @@ describe('idle task list: the timeline scan goes round the whole listing', () =>
     expect(reads.slice(0, 61)).toEqual([...ids.slice(200), late]);
   });
 
-  test('at most ten open pages a pass, oldest first; the next pass goes on after the last page read', () => {
-    const ids = Array.from({ length: 30 }, (_, n) => tl(n + 1));
-    const { listing, frontmatterOf } = scene(ids, new Set(ids));
-    const { plans } = passes(() => listing, frontmatterOf, 4);
-    expect(plans.map((p) => listed(p.text))).toEqual([ids.slice(0, 10), ids.slice(10, 20), ids.slice(20, 30), ids.slice(0, 10)]);
-    expect(plans[0]!.timeline).toEqual({ total: 30, checked: 10, open: IDLE_FOLD_TASK_TIMELINE_PAGES, unreadable: 0 });
+  test.each([9, 10, 11])('%i open: only proven excess asks for a fold or explanation, even on a partial listing', (count) => {
+    const ids = Array.from({ length: count }, (_, n) => dated(n + 1));
+    for (const partial of [false, true]) {
+      const { listing, frontmatterOf } = scene([...ids].reverse(), new Set(ids));
+      if (partial) listing.incomplete = 'missing rows';
+      const plan = planIdleFoldTasks(listing, frontmatterOf, undefined);
+      expect(plan.timeline).toEqual({ total: count, checked: count, open: count, unreadable: 0 });
+      expect(plan.selection).toMatchObject({
+        complete: !partial, overLimit: count > 10 ? 'over' : partial ? 'unknown' : 'not-over',
+        oldestOf: partial ? 'scanned' : 'all-open',
+      });
+      expect(listed(plan.text)).toEqual(ids.slice(0, IDLE_FOLD_TASK_TIMELINE_PAGES));
+      expect(plan.text).toContain(partial ? `Known open timeline records: ${count}.` : `Open timeline records at the start of this pass: ${count}.`);
+      expect(plan.text!.includes('the total is unknown')).toBe(partial);
+      expect(plan.text!.includes('Oldest first')).toBe(!partial);
+      expect(plan.text!.includes('Fold what you can this pass or explain')).toBe(count > 10);
+      expect(plan.cursor).toEqual({ version: 1, timeline: ids.at(-1)! });
+    }
   });
 
-  test('a wrapped list is still oldest first', () => {
-    const ids = Array.from({ length: 12 }, (_, n) => tl(n + 1));
-    const { listing, frontmatterOf } = scene(ids, new Set([tl(2), tl(11)]));
-    const plan = planIdleFoldTasks(listing, frontmatterOf, undefined, DEFAULT_REVIEW_PROMPTS, { cursor: { version: 1, timeline: tl(8) } });
-    expect(listed(plan.text)).toEqual([tl(2), tl(11)]);
-    // The whole listing was read: no coverage line.
+  test('a rotated scan sorts the dated records it saw but does not claim global order or an exact count', () => {
+    const ids = Array.from({ length: 12 }, (_, n) => dated(n + 1));
+    const { listing, frontmatterOf, reads } = scene(ids, new Set([dated(2), dated(11)]));
+    const plan = planIdleFoldTasks(listing, frontmatterOf, undefined, DEFAULT_REVIEW_PROMPTS, { cursor: { version: 1, timeline: dated(8) } });
+    expect(reads).toEqual([...ids.slice(8), ...ids.slice(0, 8)]);
+    expect(listed(plan.text)).toEqual([dated(2), dated(11)]);
+    expect(plan.selection).toMatchObject({ complete: false, oldestOf: 'scanned', overLimit: 'unknown' });
+    expect(plan.text).toContain('the total is unknown');
+    expect(plan.text).not.toMatch(/oldest|remaining/i);
     expect(plan.text).not.toContain('checked for this list');
+  });
+
+  test('a bad stamp or mismatched month keeps scan order, without an age claim', () => {
+    for (const bad of [dated(31), dated(4).replace('2026-11/', '2026-12/'), tl(1)]) {
+      const ids = [dated(1), dated(2), bad];
+      const { listing, frontmatterOf, reads } = scene(ids, new Set(ids));
+      const plan = planIdleFoldTasks(listing, frontmatterOf, undefined, DEFAULT_REVIEW_PROMPTS,
+        { cursor: { version: 1, timeline: dated(1) } });
+      expect(listed(plan.text)).toEqual(reads);
+      expect(plan.selection.oldestOf).toBe('unknown');
+      expect(plan.text).not.toMatch(/oldest/i);
+    }
+  });
+
+  test('an unsafe listing row cannot enter a read or a cursor, nor make a complete scan', () => {
+    const ids = [tl(1), 'notes/timeline/zzz/../escape'];
+    const { listing, frontmatterOf, reads } = scene(ids, new Set(ids));
+    const plan = planIdleFoldTasks(listing, frontmatterOf, undefined);
+    expect(reads).toEqual([tl(1)]);
+    expect(plan.cursor).toEqual({ version: 1, timeline: tl(1) });
+    expect(plan.selection).toMatchObject({ complete: false, overLimit: 'unknown' });
+    expect(plan.text).not.toContain('escape');
+  });
+
+  test('priority at the end of 200 open heads wins six places; ordinary retains four and the cursor advances past all 200', () => {
+    const ids = Array.from({ length: 201 }, (_, n) => tl(n + 1));
+    const { listing, frontmatterOf, reads } = scene(ids, new Set(ids));
+    const plan = planIdleFoldTasks(listing, (id) => {
+      const ordinary = frontmatterOf(id);
+      return id >= tl(191) ? priorityHead : ordinary;
+    }, undefined);
+    expect(reads).toEqual(ids.slice(0, 200));
+    expect(plan.timeline.open).toBe(200);
+    expect(plan.cursor).toEqual({ version: 1, timeline: tl(200) });
+    expect(plan.selection).toMatchObject({ complete: false, oldestOf: 'unknown', overLimit: 'over' });
+    expect(plan.text).toContain('Known open timeline records: 200.');
+    expect(plan.text).toContain('Priority records needing notes (listed first): 6.');
+    expect(plan.text).not.toMatch(/oldest|remaining/i);
+    expect(listed(plan.text)).toEqual([...ids.slice(190, 196), ...ids.slice(0, 4)]);
+    planIdleFoldTasks(listing, frontmatterOf, undefined, DEFAULT_REVIEW_PROMPTS, { cursor: plan.cursor });
+    expect(reads[200]).toBe(tl(201));
+  });
+
+  test('only an explicit boolean in a Timeline head gets priority; legacy and lookalikes backfill as ordinary', () => {
+    const heads = [
+      head(null) + 'needs_notes: true\nFor core: deferred work.',
+      ...['false', '"true"', "'true'", 'yes', '1', 'true\nneeds_notes: false'].map((value) =>
+        priorityHead.replace('needs_notes: true', `needs_notes: ${value}`)),
+      priorityHead.replace('needs_notes:', 'extra:\n  needs_notes:'),
+      head('false'),
+      head('false'),
+      priorityHead,
+      priorityHead.replace('type: timeline', 'type: note'),
+      priorityHead.replace('folded: false', 'folded: true'),
+    ];
+    const byId = new Map(heads.map((front, n) => [tl(n + 1), front]));
+    const concepts = [...byId.keys(), 'notes/topic', 'core/rule'].map((id) => concept(id));
+    const plan = planIdleFoldTasks({ concepts }, (id) => byId.get(id) ?? priorityHead, undefined);
+    expect(plan.timeline).toEqual({ total: 13, checked: 13, open: 11, unreadable: 1 });
+    expect(plan.selection.selected.filter((page) => page.needsNotes)).toEqual([{ id: tl(11), needsNotes: true }]);
+    expect(listed(plan.text)).toEqual([tl(11), ...Array.from({ length: 9 }, (_, i) => tl(i + 1))]);
+    expect(plan.text).not.toContain('For core');
+  });
+
+  test('duplicate rows cannot prove excess, and undated records have no age claim even on a complete scan', () => {
+    const ids = Array.from({ length: 10 }, (_, n) => tl(n + 1));
+    const { listing, frontmatterOf } = scene([...ids, tl(1)], new Set(ids));
+    const plan = planIdleFoldTasks(listing, frontmatterOf, undefined);
+    expect(plan.timeline.open).toBe(10);
+    expect(plan.selection).toMatchObject({ complete: true, oldestOf: 'unknown', overLimit: 'not-over' });
+    expect(listed(plan.text)).toEqual(ids);
+    expect(plan.text).not.toMatch(/oldest|or explain/i);
+  });
+
+  test('ordinary places backfill with priority records, oldest within each group on a dated scan', () => {
+    const ids = Array.from({ length: 12 }, (_, n) => dated(n + 1));
+    const listing = { concepts: [...ids].reverse().map((id) => concept(id)) };
+    const plan = planIdleFoldTasks(listing, (id) => id <= dated(2) ? head(null) : priorityHead, undefined);
+    expect(listed(plan.text)).toEqual([...ids.slice(2, 10), ...ids.slice(0, 2)]);
+    expect(plan.text).toContain('Priority records needing notes (listed first): 8.');
+    expect(plan.text).toContain('Oldest first within each priority group.');
   });
 
   test('closed, open and unreadable stay apart: an unreadable head is neither listed nor taken as folded, and the scan goes on past it', () => {
@@ -149,6 +247,8 @@ describe('idle task list: the timeline scan goes round the whole listing', () =>
     }, undefined);
     expect(listed(plan.text)).toEqual([tl(4), tl(6)]);
     expect(plan.timeline).toEqual({ total: 6, checked: 6, open: 2, unreadable: 3 });
+    expect(plan.selection).toMatchObject({ complete: false, overLimit: 'unknown' });
+    expect(plan.text).toContain('the total is unknown');
   });
 
   test('an incomplete listing says so; a cursor naming a page no longer listed still places the scan', () => {

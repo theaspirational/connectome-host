@@ -16,6 +16,7 @@
  * restart, and two stretches never share one, even when their stamps are equal to the second.
  */
 import { createHash } from 'node:crypto';
+import { isIsoPageDate } from './frontmatter-dates.js';
 import type { ReviewWriteTrigger } from './write-origin.js';
 
 export const TIMELINE_FILE_KINDS = ['idle', 'full', 'gap', 'manual', 'review'] as const;
@@ -153,6 +154,14 @@ function timelinePeriod(source: TimelineSource): { start: Date; end: Date } | nu
 function timelineId(kind: TimelineFileKind, start: Date, end: Date, key: string): string {
   const month = `${start.toISOString().slice(0, 4)}-${start.toISOString().slice(5, 7)}`;
   return `notes/timeline/${month}/${timelineStamp(start)}-to-${timelineStamp(end)}-${kind}-${key}`;
+}
+
+/** ID order gives start order only with a real start stamp in its matching month folder. */
+export function hasTimelineStartStamp(id: string): boolean {
+  const stamp = /^notes\/timeline\/(\d{4})-(\d{2})\/\1\2(\d{2})t(\d{2})(\d{2})(\d{2})z-/.exec(id);
+  if (!stamp) return false;
+  const [, year, month, day, hour, minute, second] = stamp;
+  return isIsoPageDate(`${year}-${month}-${day}T${hour}:${minute}:${second}Z`);
 }
 
 /**
@@ -352,6 +361,12 @@ export function timelineFoldState(text: string): 'folded' | 'unfolded' | null {
   if (value === 'true') return 'folded';
   if (value === 'false') return 'unfolded';
   return null;
+}
+
+/** Only a single, explicit top-level boolean in a timeline head gives priority. Legacy pages are ordinary. */
+export function timelineNeedsNotes(text: string): boolean {
+  const keys = frontmatterLines(text)?.lines.filter((line) => line.startsWith('needs_notes:'));
+  return keys?.length === 1 && /^needs_notes:[ \t]+true[ \t]*$/.test(keys[0]!);
 }
 
 /**
