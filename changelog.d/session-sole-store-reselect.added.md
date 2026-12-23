@@ -1,7 +1,12 @@
 - A Host that starts with no `sessions.json` beside exactly one session store
   now selects that store again, if it is whole, stopped and shows no unfinished
-  work. A reply sent to a channel counts as finished once its receipt confirms
-  it; one that failed, wasn't confirmed or is held as a draft doesn't. The Host
+  work. On a Host with MCPL servers, the last reply counts as finished once the
+  store says that it reached its channel, had none to go to, or was only for
+  the transcript (`proseRouting: "disabled"`), whether a channel or the console
+  asked. One that failed, wasn't confirmed, is held as a draft or has no such
+  record doesn't, and is never sent again. With `proseRouting: "explicit"` the
+  framework records no delivery, so after a reply such a resident needs its old
+  `sessions.json` back. The Host
   lists the store under its own id, says on stderr, in an ops alert (which the
   TUI shows) and in `/session` that the index was missing, and doesn't claim that the
   session was the latest. Otherwise it still refuses to start, and now names

@@ -776,7 +776,8 @@ while a clone installs from its tag's `bun.lock`. So:
     Host's own release once: it lists a sole store again if it is whole and
     shows no unfinished work ("A missing session index" in
     [`ARCHITECTURE.md`](../ARCHITECTURE.md#a-missing-session-index)), and
-    otherwise says what stops it.
+    otherwise says what stops it. It can't do so after a reply of a resident
+    with `proseRouting: "explicit"`, so keep that resident's `sessions.json`.
     Otherwise, each line that says `refused`, or that starts `Couldn't audit`,
     names a store or a directory that the new version didn't open, and why. Then
     go back, below, which restores the copy. A store that lies outside its data

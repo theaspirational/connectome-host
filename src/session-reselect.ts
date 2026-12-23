@@ -88,16 +88,27 @@ type Row = ReturnType<ContextManager['getPresentedMessages']>[number];
 const metadataOf = (row: Row): Json => isRecord(row.metadata) ? row.metadata : {};
 const holds = (row: Row, type: string): boolean => row.content.some(block => block.type === type);
 
-/** Whether a receipt says only that plain speech reached channels: each part
- *  after the arrow is a channel, as `#label (name)` or a bare name. The
- *  framework puts anything held, unconfirmed, suppressed or kept private in
- *  the same line, in words, and names the drafts in the metadata. */
-function confirmsDelivery(row: Row): boolean {
+/** What a receipt says when routing is disabled: nothing was to be posted. The
+ *  framework's exact words, which a note of anything else would add to. */
+const keptInTranscript = new RegExp('^no channel — [1-9][0-9]* plain-speech segment\\(s\\) kept in the transcript ' +
+  '\\(proseRouting=disabled — post to a channel only with an explicit send tool\\)$');
+
+/** Whether a receipt accounts for all of a turn's plain speech: it reached
+ *  channels, each part after the arrow being one, as `#label (name)` or a
+ *  bare name, or it was only ever for the transcript. The framework puts
+ *  anything held, unconfirmed, suppressed or kept private in the same line,
+ *  in words, and names the drafts in the metadata. */
+function accountsForSpeech(row: Row): boolean {
   const [block, ...rest] = row.content;
   const said = /^\[delivered\] plain speech → ([^\n]+)$/.exec(block?.type === 'text' ? block.text : '')?.[1];
   return !rest.length && said !== undefined && metadataOf(row).draftIds === undefined
-    && said.split(' · ').every(part => /^(#.+ \(\S+\)|\S+)$/.test(part));
+    && (keptInTranscript.test(said) || said.split(' · ').every(part => /^(#.+ \(\S+\)|\S+)$/.test(part)));
 }
+
+/** The length of a reply as the framework routes it, which a failed one's
+ *  row gives too. */
+const speechLength = (row: Row): number =>
+  row.content.flatMap(block => block.type === 'text' ? [block.text] : []).join('\n').trim().length;
 
 /** What the framework stored of a reply that reached no channel: one it was
  *  to send to a channel may have been posted all the same, or is missed
@@ -106,29 +117,39 @@ const failedReply = (metadata: Json): 'to a channel' | 'nowhere' | undefined =>
   metadata.system !== true || metadata.kind !== 'discord-send-failed' ? undefined
     : metadata.channelId === '' && metadata.outcome !== 'unknown' ? 'nowhere' : 'to a channel';
 
+/** What the store says of where its residents' plain speech could go. */
+interface Routing {
+  /** The framework had channels to route to, or a server that could add some. */
+  channels: boolean;
+  /** The resident named each destination itself, of which no row tells. */
+  explicit: boolean;
+}
+
 /**
  * Whether the last turn on record for a resident is finished: it ends with
- * the resident's own words, and they reached the channel that asked, if one
- * did. `rows` are its window's, in the order its requests carry them: input
- * that came during a turn stands after that turn's reply there, though the
- * record has it before. `startedAt` is that window's length when the last
- * turn started, which also shows a turn whose input an earlier one had read.
+ * the resident's own words, and a row says what became of them, if there were
+ * channels they could go to. What the turn was asked doesn't show that: a
+ * turn at the console can speak to a channel. `rows` are its window's, in the
+ * order its requests carry them: input that came during a turn stands after
+ * that turn's reply there, though the record has it before. `startedAt` is
+ * that window's length when the last turn started, which also shows a turn
+ * whose input an earlier one had read.
  *
  * A resident can also stay silent on purpose; the record doesn't tell that
  * from a turn that was cut off, so it counts as unfinished.
  */
-function lastTurn(rows: Row[], name: string, startedAt: number, at: (row: Row) => number | undefined, remarks: string[]): string | undefined {
+function lastTurn(rows: Row[], name: string, startedAt: number, at: (row: Row) => number | undefined, routing: Routing, remarks: string[]): string | undefined {
   const uncertain = `ends with a reply of ${name}'s that isn't confirmed to have reached its channel`;
   const finished = (row: Row) => row.participant === name && !holds(row, 'tool_use');
   let receipt = false;
-  let nowhere = false;
+  let nowhere = 0;
   let last = rows.length - 1;
   for (; last >= 0; last--) {
     const metadata = metadataOf(rows[last]!);
     if (metadata.system === true && metadata.kind === 'delivery-receipt') {
-      if (!confirmsDelivery(rows[last]!)) return uncertain;
+      if (!accountsForSpeech(rows[last]!)) return uncertain;
       receipt = true;
-    } else if (failedReply(metadata) === 'nowhere') nowhere = true;
+    } else if (failedReply(metadata) === 'nowhere') nowhere += Number(metadata.textLen);
     else if (failedReply(metadata)) return uncertain;
     else if (!asksNothing(metadata)) break;
   }
@@ -139,7 +160,7 @@ function lastTurn(rows: Row[], name: string, startedAt: number, at: (row: Row) =
   }
   if (startedAt > 0 && !(reply && (at(reply) ?? -1) >= startedAt)) return `shows a turn of ${name}'s that started and has no reply`;
   // The rest of that turn, and what it was asked, back to the reply before.
-  let asked = false;
+  let asked = routing.channels;
   for (let i = last - 1; i >= 0; i--) {
     const row = rows[i]!;
     const metadata = metadataOf(row);
@@ -147,8 +168,13 @@ function lastTurn(rows: Row[], name: string, startedAt: number, at: (row: Row) =
     if (failedReply(metadata) === 'to a channel') return uncertain;
     if (metadata.system !== true && row.participant !== name && typeof metadata.channelId === 'string' && metadata.channelId) asked = true;
   }
-  if (asked && !receipt) return uncertain;
-  if (nowhere) remarks.push(`${name}'s last reply had no channel to go to, and is only in the history.`);
+  // A part that had no channel says nothing of the parts after it.
+  if (reply && asked && !receipt && !(nowhere > 0 && nowhere === speechLength(reply))) {
+    return `ends with a reply of ${name}'s that may or may not have reached a channel: nothing in the store says which` +
+      `${routing.explicit ? ', as explicit routing records no delivery' : ''}. It wasn't sent again. Look for it in the channel; ` +
+      'only a restored sessions.json selects this session';
+  }
+  if (nowhere) remarks.push(`${receipt ? `Part of ${name}'s last reply` : `${name}'s last reply`} had no channel to go to, and is only in the history.`);
   return undefined;
 }
 
@@ -296,6 +322,11 @@ async function inTheStore(copy: JsStore, recovery: string, configured: string, c
     return found.includes(configured) ? undefined : `doesn't list ${configured}, the agent this Host runs`;
   });
   settled("the framework's drafts", blockers, () => openDrafts(copy));
+  // The framework makes this state as it makes its channel registry, before
+  // any channel is known. The mode is the last one it told a resident of.
+  const channels = states.has('mcpl/channel-lifecycle');
+  const kept = state('framework/state');
+  const modes = isRecord(kept) && isRecord(kept.proseRoutingPrimed) ? kept.proseRoutingPrimed : {};
   for (const name of residents) {
     let why: string | undefined;
     try {
@@ -305,7 +336,8 @@ async function inTheStore(copy: JsStore, recovery: string, configured: string, c
         // resident was shown isn't known.
         if (manager.windowMode() === 'presented') {
           const rows = manager.getPresentedMessages();
-          why = lastTurn(rows, name, lastStart(copy, states, name, manager.currentBranch().name), row => manager.ordinalOf(row.id), remarks);
+          why = lastTurn(rows, name, lastStart(copy, states, name, manager.currentBranch().name), row => manager.ordinalOf(row.id),
+            { channels, explicit: modes[name] === 'explicit' }, remarks);
         }
       } finally { manager.close(); }
     } catch (error) { why = `can't be read (${messageOf(error)})`; }

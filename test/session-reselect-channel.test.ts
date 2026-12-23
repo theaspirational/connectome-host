@@ -11,10 +11,11 @@ import { MARKER, NOTICE, Place, until } from './fixtures/reselect-host.js';
 const UNCONFIRMED = "a reply of agent's that isn't confirmed to have reached its channel";
 type Row = { id: string; participant: string; content: Array<{ text?: string }>; metadata: Record<string, unknown> };
 
-function recipe(at: Place, { mock = {}, publish = '' } = {}) {
+const UNKNOWN = "a reply of agent's that may or may not have reached a channel: nothing in the store says which";
+function recipe(at: Place, { mock = {}, publish = '', agent = {}, top = {} }: { mock?: object; publish?: string; agent?: object; top?: object } = {}) {
   at.write('recipe.json', {
-    name: 'Fictional', description: 'Channel fixture',
-    agent: { name: 'agent', provider: 'mock', systemPrompt: 'No inference.', mock },
+    name: 'Fictional', description: 'Channel fixture', ...top,
+    agent: { name: 'agent', provider: 'mock', systemPrompt: 'No inference.', mock, ...agent },
     modules: { subagents: false, retrieval: false, wake: false, webui: false },
     mcpServers: { zulip: {
       command: process.execPath, args: ['--no-install', '--no-env-file', join(import.meta.dir, 'fixtures/fake-zulip-mcpl-server.mjs')],
@@ -138,6 +139,125 @@ test('a turn at the console of a Host with channels is settled, and the notice s
   } finally { other.remove(); }
 }, 40_000);
 
+const says = (defaultResponse: string) => ({ mock: { echoMode: false, defaultResponse } });
+/** A turn for the channel, then one at the console of the same Host, which
+ *  stops cleanly, or is killed as the channel's server leaves it waiting. */
+async function thenConsole(at: Place, cut: boolean) {
+  const child = Bun.spawn({ cmd: at.command('src/index.ts', 'recipe.json', '--no-tui'), cwd: at.root, env: at.env,
+    stdin: 'pipe', stdout: 'ignore', stderr: 'ignore', timeout: 25_000, killSignal: 'SIGKILL' });
+  try {
+    await until('the channel', () => at.read('log').includes('"channels/register"'));
+    arrives(at, 'm1', MARKER);
+    await until('the first reply', () => published(at) === 1);
+    await Bun.sleep(300); // Explicit routing leaves nothing on record to wait for.
+    child.stdin.write('A fictional question at the console\n');
+    await child.stdin.end();
+    await until('the second reply', () => published(at) === 2);
+    if (cut) await Bun.sleep(300); else expect(await child.exited).toBe(0);
+  } finally { child.kill('SIGKILL'); }
+  await child.exited;
+  fs.rmSync(at.index);
+  const last = rows(at).filter(row => !row.metadata.system).slice(-2);
+  expect(last.map(row => [row.participant, row.metadata.channelId])).toEqual([['user', undefined], ['agent', undefined]]);
+}
+
+/** The Host itself refuses, and sends nothing again. */
+async function startRefused(at: Place, ...whys: string[]) {
+  const sent = published(at);
+  await refused(at, whys[0]!);
+  const start = await at.host();
+  expect(start.code).toBe(1);
+  for (const why of whys) expect(start.err).toContain(why);
+  expect(fs.existsSync(at.index)).toBe(false);
+  expect(published(at)).toBe(sent);
+}
+
+for (const [mode, options] of Object.entries({
+  'latest-inbound': { top: { speech: { locus: 'latest-inbound' } } },
+  hybrid: { agent: { proseRouting: 'hybrid' }, ...says('>>>#general Fictional answer') },
+  locked: { agent: { proseRouting: 'locked', proseLock: 'zulip:stream:general' } },
+  explicit: { agent: { proseRouting: 'explicit' }, ...says('>>#general Fictional answer') },
+})) {
+  test(`a console turn's reply to a channel is settled by its receipt alone, with ${mode} routing`, async () => {
+    for (const cut of [false, true]) {
+      const other = new Place();
+      try {
+        recipe(other, { ...options, publish: cut ? 'once' : '' });
+        await thenConsole(other, cut);
+        fs.rmSync(join(other.root, 'commands'));
+        if (cut || mode === 'explicit') {
+          await startRefused(other, UNKNOWN, "It wasn't sent again", 'only a restored sessions.json selects this session');
+          expect((await other.host()).err.includes('as explicit routing records no delivery')).toBe(mode === 'explicit');
+        } else {
+          expect(await reselect(other)).toContain(NOTICE);
+        }
+      } finally { other.remove(); }
+    }
+  }, 60_000);
+}
+
+test('with explicit routing, a reply that reached its channel is refused too, since nothing on record says that it did', async () => {
+  const other = new Place();
+  try {
+    recipe(other, { agent: { proseRouting: 'explicit' }, ...says('>>#general Fictional answer') });
+    const child = other.headless();
+    try {
+      await until('the channel', () => other.read('log').includes('"channels/register"'));
+      arrives(other, 'm1', MARKER);
+      await until('the reply', () => published(other) === 1);
+      await Bun.sleep(300);
+    } finally { child.kill('SIGTERM'); }
+    expect(await child.exited).toBe(0);
+    fs.rmSync(other.index);
+    await startRefused(other, UNKNOWN + ', as explicit routing records no delivery');
+  } finally { other.remove(); }
+}, 40_000);
+
+test('a part of a reply that had no channel to go to says nothing of the part sent to one', async () => {
+  for (const cut of [false, true]) {
+    const other = new Place();
+    try {
+      recipe(other, { agent: { proseRouting: 'hybrid' }, ...says('For no channel.\n\n>>>#general For this one.'), publish: cut ? 'silent' : '' });
+      const child = Bun.spawn({ cmd: other.command('src/index.ts', 'recipe.json', '--no-tui'), cwd: other.root, env: other.env,
+        stdin: Buffer.from(MARKER + '\n'), stdout: 'ignore', stderr: 'ignore', timeout: 25_000, killSignal: 'SIGKILL' });
+      try {
+        await until('the reply', () => published(other) === 1);
+        if (cut) await Bun.sleep(300); else expect(await child.exited).toBe(0);
+      } finally { child.kill('SIGKILL'); }
+      await child.exited;
+      fs.rmSync(other.index);
+      expect(rows(other).filter(row => row.metadata.kind === 'discord-send-failed').map(row => row.metadata.channelId)).toEqual(['']);
+      if (cut) await startRefused(other, UNKNOWN);
+      else expect(await reselect(other)).toContain("Part of agent's last reply had no channel to go to");
+    } finally { other.remove(); }
+  }
+}, 40_000);
+
+test('with routing disabled, a reply is only for the transcript, and its session is selected again', async () => {
+  for (const from of ['channel', 'console']) {
+    const other = new Place();
+    try {
+      recipe(other, { agent: { proseRouting: 'disabled' } });
+      if (from === 'channel') await turn(other, '(proseRouting=disabled');
+      else {
+        expect((await other.host(MARKER)).code).toBe(0);
+        fs.rmSync(other.index);
+      }
+      const before = rows(other);
+      expect(before.at(-1)!.metadata.kind).toBe('delivery-receipt');
+      fs.rmSync(join(other.root, 'commands'), { force: true });
+      for (let run = 0; run < 2; run++) {
+        const { code, err } = await other.host();
+        expect(code, err).toBe(0);
+        expect(err.includes(NOTICE)).toBe(run === 0);
+      }
+      expect(rows(other).slice(0, before.length)).toEqual(before);
+      expect(rows(other).slice(before.length).filter(row => row.participant === 'agent')).toEqual([]);
+      expect(published(other)).toBe(0);
+    } finally { other.remove(); }
+  }
+}, 40_000);
+
 const text = (value: string) => [{ type: 'text' as const, text: value }];
 /** Edit the store as its agent's framework would. */
 async function edit(change: (manager: ContextManager, store: JsStore) => void) {
@@ -149,7 +269,8 @@ const own = { system: true, audience: ['agent'], ownRowOf: 'agent' };
 const add = (manager: ContextManager, who: string, what: string, metadata: object) =>
   manager.presentRows([manager.addMessage(who, text(what), metadata as never)]);
 
-test('only a receipt that says nothing but where speech arrived settles a turn', async () => {
+const KEPT = '1 plain-speech segment(s) kept in the transcript (proseRouting=disabled — post to a channel only with an explicit send tool)';
+test('only a receipt that says where all speech arrived, or that none was to be sent, settles a turn', async () => {
   const good = new Place(at);
   const receipts: Array<[string, object, boolean]> = [
     ['[delivered] plain speech → #general (zulip:stream:general)', {}, true],
@@ -158,6 +279,10 @@ test('only a receipt that says nothing but where speech arrived settles a turn',
     ['[delivered] plain speech → #general (c1)', { draftOwner: 'agent', draftIds: ['d-abcdefg'] }, false],
     ['[delivered] nothing confirmed — draft d-abcdefg is unconfirmed: it may have been posted', { draftIds: ['d-abcdefg'] }, false],
     ['[delivered] plain speech → #general (c1) · 1 plain-speech segment(s) suppressed', {}, false],
+    [`[delivered] plain speech → no channel — ${KEPT}`, {}, true],
+    [`[delivered] plain speech → no channel — ${KEPT}`, { draftOwner: 'agent', draftIds: ['d-abcdefg'] }, false],
+    [`[delivered] plain speech → no channel — 1 plain-speech segment(s) kept private (skip_reply, a drafts call or a private think) · ${KEPT}`, {}, false],
+    [`[delivered] plain speech → #general (c1) · ${KEPT}`, {}, false],
     ['[delivered] plain speech → no channel — 1 plain-speech segment(s) kept in the transcript', {}, false],
     ['[closed channel] That channel is closed.', {}, false],
   ];
@@ -173,12 +298,19 @@ test('only a receipt that says nothing but where speech arrived settles a turn',
       fs.rmSync(at.data, { recursive: true });
       fs.cpSync(good.data, at.data, { recursive: true });
     }
-    // No receipt at all: the Host may have been cut off before it sent the reply.
-    await edit(manager => {
-      add(manager, 'user', 'And this?', { channelId: 'c1', serverId: 'zulip' });
-      add(manager, 'agent', 'Done.', { audience: ['agent'], ownRowOf: 'agent' });
-    });
-    await refused(at, UNCONFIRMED);
+    // No receipt at all: the Host may have been cut off before it sent the
+    // reply, whether a channel or the console asked.
+    for (const [asked, sent] of [[{ channelId: 'c1', serverId: 'zulip' }, undefined], [{}, undefined], [{}, 4]] as const) {
+      await edit(manager => {
+        add(manager, 'user', 'And this?', asked);
+        add(manager, 'agent', 'Done.', { audience: ['agent'], ownRowOf: 'agent' });
+        // A marker for less than the reply leaves the rest unknown.
+        if (sent) add(manager, 'user', '[send-undeliverable]', { ...own, kind: 'discord-send-failed', channelId: '', textLen: sent, outcome: 'failed' });
+      });
+      await refused(at, UNKNOWN);
+      fs.rmSync(at.data, { recursive: true });
+      fs.cpSync(good.data, at.data, { recursive: true });
+    }
   } finally { good.remove(); }
 }, 30_000);
 

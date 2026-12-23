@@ -525,19 +525,40 @@ damaged or empty, or a sign of unfinished work:
   last turn with no reply, or a tool round it never went on from. This goes by
   the order of the resident's own window, where input that came during a turn
   follows that turn's reply, and by the recorded start of its last turn. A
-  resident that stayed silent on purpose looks the same, and is refused too;
-- a reply to a channel without a receipt that says only where it arrived: one
-  that failed, wasn't confirmed, or was partly held or suppressed, or for
-  which no receipt was written. A reply that had no channel to go to, such as
-  one at the console, is finished, and the notice says so;
-- speech held as a draft, or that may have been posted, until its resident
-  delivers or dismisses it;
+  resident that stayed silent on purpose looks the same, and is refused too.
+  So does a message that came after the last reply and woke nobody, such as
+  ambient chatter behind a wake gate, which can be how a busy channel rests;
+- a last reply that may have gone to a channel, unless the store says what
+  became of it (below);
+- speech held as a draft, until its resident delivers or dismisses it. A draft
+  whose sending has no known outcome may have been posted, so dismissing it
+  doesn't settle it; only a delivery does;
 - undelivered results, interrupted agents or subagents, a tune-out,
   coalesced pushes, deferred writes, a quiesced host, or an unknown recovery
   file;
 - `headless.pid`, `self-restart.json`, or a fleet child that may still run;
 - an agent registry that doesn't list the agent the recipe runs, a state the
   check doesn't know, or a release on its trial.
+
+What the last turn was asked doesn't show where its reply went: a turn at the
+console can speak to a channel too. So on a store whose framework ever had an
+MCPL server, and for any turn that a channel asked, a row has to say what
+became of the reply:
+
+| Routing (`agent.proseRouting`) | What settles the last reply |
+|---|---|
+| `locus`, `hybrid`, `locked` | A `[delivered]` receipt that names only channels, or a `[send-undeliverable]` row for the whole reply, which had no channel to go to. The notice says so of the latter. |
+| `disabled` | The `[delivered]` receipt that says its plain speech was kept in the transcript, and nothing else. |
+| `explicit` | Nothing. The framework records no delivery in this mode, only failures and held drafts, so a reply that arrived looks like one cut off on its way. |
+
+A reply that failed, wasn't confirmed, or was partly held or suppressed is
+refused, and so is one with no such row: the Host may have died while it sent
+it. The refusal says that the reply may or may not have arrived. Nothing is
+sent again; look for it in the channel. Keep a copy of `sessions.json` for a
+resident with explicit routing: once its last turn ended in a reply, only that
+file selects its session. The same goes for a silent heartbeat's last words,
+which get no receipt, and for a console turn on a Host whose MCPL servers were
+all removed.
 
 An extension's state is known only if the extension is loaded and vouches for
 it (`registerStoreCheck` in `src/extensions.ts`). Bundle-memory does
