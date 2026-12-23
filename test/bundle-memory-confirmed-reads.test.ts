@@ -3,7 +3,7 @@
 // generation is pending: no provider, OKFy, network or credentials.
 import './bundle-memory-host.js';
 import { afterEach, beforeEach, describe, expect, test } from 'bun:test';
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import {
   chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, symlinkSync,
@@ -11,6 +11,7 @@ import {
 } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
+import { deflateSync } from 'node:zlib';
 import { JsStore } from '@animalabs/chronicle';
 import { BundleStore } from '../extensions/bundle-memory/bundle-store.js';
 import {
@@ -311,6 +312,79 @@ describe('confirmed reads: no answer is not absence', () => {
     // The remote does have it: without the Host's own limit Git gets it.
     expect(git('cat-file', 'blob', id)).toContain('Tea v1.');
     expect(bindConfirmedReads(bundleStore(), version).status).toBe('bound');
+  });
+
+  describe('a malformed tree that fits its ID', () => {
+    /** A loose object of these exact bytes, which Git's own commands would not write. */
+    function put(type: string, body: Buffer): string {
+      const bytes = Buffer.concat([Buffer.from(`${type} ${body.length}\0`), body]);
+      const id = createHash('sha1').update(bytes).digest('hex');
+      mkdirSync(dirname(objectPath(id)), { recursive: true });
+      if (!existsSync(objectPath(id))) writeFileSync(objectPath(id), deflateSync(bytes), { mode: 0o444 });
+      return id;
+    }
+    const entry = (mode: string, name: string | Buffer, id: string) =>
+      Buffer.concat([Buffer.from(`${mode} `), Buffer.from(name), Buffer.from([0]), Buffer.from(id, 'hex')]);
+    const version = (tree: string) => ({ tree, commit: put('commit', Buffer.from(
+      `tree ${tree}\nauthor Fixture <fixture@invalid> 0 +0000\ncommitter Fixture <fixture@invalid> 0 +0000\n\nsynthetic\n`)) });
+    /** `body` as the root tree, as notes/ and as a folder below it. */
+    function versions(body: Buffer) {
+      const id = put('tree', body);
+      const notes = put('tree', entry('40000', 'deep', id));
+      return [id, put('tree', entry('40000', 'notes', id)), put('tree', entry('40000', 'notes', notes))].map(version);
+    }
+    /** In a child that is killed when it does not end: a loop in the reader would stop this process's own timeouts too. */
+    function boundInChild(asked: unknown): unknown {
+      const module = (name: string) => JSON.stringify(join(import.meta.dir, '../extensions/bundle-memory', name));
+      const child = spawnSync(process.execPath, ['--no-install', '--no-env-file', '-e', `
+        import { BundleStore } from ${module('bundle-store.ts')};
+        import { bindConfirmedReads } from ${module('confirmed-reads.ts')};
+        const [bundlePath, dnaSha256, asked] = JSON.parse(await Bun.stdin.text());
+        const bundle = new BundleStore({ bundlePath, dnaSha256 });
+        console.log(JSON.stringify(asked.map(version => {
+          const bound = bindConfirmedReads(bundle, version);
+          return bound.status === 'bound' ? bound.reads.read('okfy_show', { concept_id: 'notes/tea' }) : bound;
+        })));`], { input: JSON.stringify([bundle, pin, asked]), env: { PATH: gitEnv.PATH, HOME: root, TMPDIR: root }, encoding: 'utf8',
+        timeout: 10_000, killSignal: 'SIGKILL', maxBuffer: 1024 * 1024 });
+      expect([child.signal, child.status, child.stderr]).toEqual([null, 0, '']);
+      return JSON.parse(child.stdout);
+    }
+
+    const blob = 'c'.repeat(40);
+    const good = entry('100644', 'ok.md', blob);
+    const shapes: Array<[string, Buffer]> = [
+      ['no space and no end of name', Buffer.alloc(40, 'x')],
+      ['no space', Buffer.from('100644\0' + 'x'.repeat(40))],
+      ['no end of name', Buffer.from('100644 tea.md' + 'x'.repeat(40))],
+      ['no end of name after a good entry', Buffer.concat([good, Buffer.from('100644 tea.md' + 'x'.repeat(40))])],
+      ['an ID cut short', Buffer.concat([good, entry('100644', 'tea.md', blob).subarray(0, -1)])],
+      ['no ID', Buffer.from('100644 tea.md\0')],
+      ['an empty mode', entry('', 'tea.md', blob)],
+      ['a mode that is no number', entry('10x644', 'tea.md', blob)],
+      ['a folder mode with a leading zero', entry('040000', 'log', blob)],
+      ['an empty name', entry('100644', '', blob)],
+      ['a name with a slash', entry('100644', 'log/first.md', blob)],
+      ['a name twice', Buffer.concat([good, good])],
+    ];
+    test.each(shapes)('%s: unavailable, in bounded time, and the valid version still reads', (_shape, body) => {
+      const asked = [...versions(body), at()];
+      const before = fingerprint(bundle);
+      const malformed = { status: 'unavailable', reason: expect.stringMatching(/tree [0-9a-f]{40} is malformed\); this does not say that a note is absent$/) };
+      expect(boundInChild(asked)).toEqual([malformed, malformed, malformed,
+        { status: 'answered', answer: expect.objectContaining({ content: 'Tea v1. Back to the [hub](hub.md).\n' }) }]);
+      expect(fingerprint(bundle)).toBe(before);
+    }, 20_000);
+
+    test('an empty tree, an early mode and different names that are not UTF-8 are not malformed', () => {
+      const tea = git('rev-parse', 'HEAD:notes/tea.md');
+      const notes = put('tree', Buffer.concat([entry('100664', 'early.md', tea), entry('40000', 'empty', put('tree', Buffer.alloc(0))),
+        entry('100644', 'tea.md', tea), entry('100644', Buffer.from([0xfe]), tea), entry('100644', Buffer.from([0xff]), tea)]));
+      const reads = bind(version(put('tree', entry('40000', 'notes', notes))));
+      expect(ids(reads)).toEqual(['notes/tea']);
+      expect(note(reads, 'notes/tea').content).toContain('Tea v1.');
+      expect(show(reads, 'notes/early').status).toBe('refused');
+      expect(show(reads, 'notes/empty/page').status).toBe('absent');
+    });
   });
 
   test('a version that is not fully stated or whose parts do not belong together is refused', () => {

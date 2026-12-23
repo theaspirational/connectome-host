@@ -6,8 +6,8 @@
   their IDs, so a moving `main`, the index and the working tree have no effect.
   The path rules, budgets and answers of the list, tree and search are the
   existing ones. A page is `absent` only when the confirmed tree does not have
-  it; a missing, unreadable or damaged object is `unavailable`, and nothing is
-  read from disk instead. `core/` and `dna/` are not served, so a pending core
+  it; a missing, unreadable or damaged object, or a malformed tree (also one
+  that fits its ID), is `unavailable`, and nothing is read from disk instead. `core/` and `dna/` are not served, so a pending core
   is never shown. `section`, `outline` and `max_tokens` of `okfy_show` are
   refused for now.
 - Bundle Memory: the Host's read-only Git calls in the bundle allow no

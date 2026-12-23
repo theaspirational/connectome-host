@@ -20,8 +20,8 @@
  *  3. Every object is found by its ID and checked against it, from the commit
  *     down to the page, so an answer is the confirmed version's bytes or none.
  *  4. `absent` is said only of a page the confirmed tree was read for and does
- *     not have. `unavailable`: a needed object is missing, unreadable or
- *     damaged, so nothing is known about the page. The caller must tell the
+ *     not have. `unavailable`: a needed object is missing, unreadable, damaged
+ *     or a malformed tree, so nothing is known about the page. The caller must tell the
  *     agent that memory cannot be read now; it may not answer from disk,
  *     another commit, or as if the page did not exist. `refused`: the path or
  *     argument rules of notes-scope.ts, unchanged, or an entry that is not a
@@ -141,6 +141,8 @@ function noAnswer(err: unknown): NoConfirmedAnswer {
 const ID_RE = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/;
 const FOLDER = '40000';
 const PLAIN = new Set(['100644', '100755']);
+/** Every mode Git accepts in a tree: the above, a link, a submodule, and 100664 of early versions. */
+const MODES = new Set([FOLDER, ...PLAIN, '120000', '160000', '100664']);
 
 interface TreeEntry { mode: string; id: string }
 
@@ -154,14 +156,14 @@ class CommittedNotes implements NoteSource {
   constructor(private readonly bundle: BundleStore, commit: string, tree: string) {
     const named = /^tree ([0-9a-f]+)\n/.exec(this.objects('commit', [commit]).get(commit)!.toString('latin1'))?.[1];
     if (named !== tree) refuse('the confirmed commit does not have the confirmed tree');
-    this.top = parseTree(this.objects('tree', [tree]).get(tree)!, tree.length / 2).get('notes');
+    this.top = parseTree(tree, this.objects('tree', [tree]).get(tree)!).get('notes');
     let level = this.top?.mode === FOLDER ? [{ path: 'notes', id: this.top.id }] : [];
     const pages: string[] = [];
     while (level.length) {
       const trees = this.objects('tree', level.map(folder => folder.id));
       const below: typeof level = [];
       for (const { path, id } of level) {
-        const entries = parseTree(trees.get(id)!, tree.length / 2);
+        const entries = parseTree(id, trees.get(id)!);
         this.folders.set(path, entries);
         for (const [name, entry] of entries) {
           const at = `${path}/${name}`;
@@ -280,17 +282,30 @@ function objectSize(header: string | undefined, id: string, type: string): numbe
   return Number(size);
 }
 
-/** The entries of a raw tree object, in Git's order. */
-function parseTree(bytes: Buffer, idBytes: number): Map<string, TreeEntry> {
+/**
+ * The entries of a raw tree object, in Git's order. A tree can fit its ID and still be malformed: it is unavailable
+ * as a whole, since what it holds is not known. Each round ends in a throw or behind the entry it read.
+ *
+ * Read here and not by `git ls-tree`, as bundle-store.ts does: these are the bytes that were checked against the ID,
+ * all folders of a level come from one Git process, and `ls-tree` passes repeated names and names with a slash.
+ */
+function parseTree(id: string, bytes: Buffer): Map<string, TreeEntry> {
+  const idBytes = id.length / 2;
   const entries = new Map<string, TreeEntry>();
+  // By raw bytes: different names that are not UTF-8 can decode to the same text.
+  const names = new Set<string>();
   for (let at = 0; at < bytes.length;) {
     const space = bytes.indexOf(0x20, at);
-    const end = bytes.indexOf(0, space);
-    entries.set(bytes.toString('utf8', space + 1, end), {
-      mode: bytes.toString('latin1', at, space),
-      id: bytes.toString('hex', end + 1, end + 1 + idBytes),
-    });
-    at = end + 1 + idBytes;
+    const end = space < 0 ? -1 : bytes.indexOf(0, space);
+    const next = end + 1 + idBytes;
+    const mode = bytes.toString('latin1', at, Math.max(at, space));
+    const raw = bytes.toString('latin1', space + 1, Math.max(space + 1, end));
+    if (end < 0 || next > bytes.length || !MODES.has(mode) || !raw || raw.includes('/') || names.has(raw)) {
+      throw new Unavailable(`tree ${id} is malformed`);
+    }
+    names.add(raw);
+    entries.set(bytes.toString('utf8', space + 1, end), { mode, id: bytes.toString('hex', end + 1, next) });
+    at = next;
   }
   return entries;
 }
