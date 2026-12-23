@@ -13718,7 +13718,10 @@ describe.if(HAS_SHARED_ROUND)('the request estimate on the Responses wire', () =
     return { h, sized };
   }
   const price = (value: unknown) => defaultTokenEstimator(JSON.stringify(value));
-  const inputPrice = (capture: { body: Json }) => (capture.body.input as unknown[]).reduce<number>((sum, item) => sum + price(item), 0);
+  /** Each item of the body as JSON, its encrypted reasoning at 5.4 characters a token. */
+  const inputPrice = (capture: { body: Json }) => (capture.body.input as Json[]).reduce<number>((sum, item) => sum +
+    (typeof item.encrypted_content === 'string'
+      ? price({ ...item, encrypted_content: '' }) + Math.ceil(item.encrypted_content.length / 5.4) : price(item)), 0);
   const withSuffix = (r: Sized['request']) => JSON.stringify(r.messages).includes(SUFFIX_MARK);
   const holding = (r: Sized['request'], id: string) => JSON.stringify(r.messages).includes(`Question ${id}`);
 
@@ -13737,7 +13740,7 @@ describe.if(HAS_SHARED_ROUND)('the request estimate on the Responses wire', () =
     // The second round adds its lookup exchange, text only, to the first.
     const added = rounds[1]!.request.messages.slice(rounds[0]!.request.messages.length);
     expect(added).toHaveLength(2);
-    expect(rounds[1]!.tokens - rounds[0]!.tokens).toBe(estimateNativeRequestTokens({ messages: added }));
+    expect(rounds[1]!.tokens - rounds[0]!.tokens).toBe(estimateNativeRequestTokens({ messages: added }, { responsesInput: true }));
     // The assessment's base is the rounds' request without the suffix.
     const base = { ...rounds[0]!.request, messages: rounds[0]!.request.messages.slice(0, -1) };
     expect(h.strategy.getLastNativeAssessment()).toMatchObject({ due: true,
