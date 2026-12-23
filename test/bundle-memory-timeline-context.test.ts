@@ -2,7 +2,7 @@
 import { describe, expect, test } from 'bun:test';
 import { DEFAULT_REVIEW_PROMPTS } from '../extensions/bundle-memory/review-prompts.js';
 import {
-  keepTimelineRecords, oldestOutstanding, precedingTimeline, recoverTimelineRecords, timelineContextText, timelineRecordAtCredit,
+  keepTimelineRecords, oldestOutstanding, precedingTimeline, recoverTimelineRecords, stretchContextText, timelineContextText, timelineRecordAtCredit,
   validRecovery, validTimelineRecords,
 } from '../extensions/bundle-memory/timeline-context.js';
 import { parseRecordOnly, writeMissingRecord } from '../extensions/bundle-memory/record-recovery.js';
@@ -150,7 +150,7 @@ describe('recovery of a missing Timeline record', () => {
 
   test('a record over a source with a cut text is taken only once that text was read to its end; a stop before or after a request ends the pass', async () => {
     const cut = { ref: 's3.0', kind: 'text' as const, stretch: true, rows: [3], text: 'x'.repeat(40) + 'EXCEPTION' + 'x'.repeat(40), from: 10, to: 80 };
-    const run = async (replies: string[], options: { total?: number; stopAt?: number } = {}) => {
+    const run = async (replies: string[], options: { total?: number; stopAt?: number; most?: number } = {}) => {
       const requests: string[] = [];
       let asked = 0;
       const total = options.total ?? 1_000;
@@ -161,6 +161,7 @@ describe('recovery of a missing Timeline record', () => {
         } } as unknown as Membrane,
         model: 'm', system: 'pack', prompt: 'P', reader: new LateSourceReader([cut], { pageChars: total, totalChars: total }), rows: [3], maxTokens: 10,
         signal: new AbortController().signal, prompts: DEFAULT_REVIEW_PROMPTS,
+        fits: (request) => JSON.stringify(request.messages).length <= (options.most ?? Number.MAX_SAFE_INTEGER),
         gate: () => (++asked === options.stopAt ? { code: 'ordinary-priority', withdrawn: true } : null),
       });
       return { outcome, requests };
@@ -175,12 +176,51 @@ describe('recovery of a missing Timeline record', () => {
     const before = await run(['{"handoff":"R"}'], { stopAt: 1 });
     expect([before.outcome, before.requests.length]).toEqual([{ ok: false, code: 'ordinary-priority', withdrawn: true }, 0]);
     expect((await run(['{"source":["s3.0@10"]}', '{"handoff":"R"}'], { stopAt: 4 })).outcome).toEqual({ ok: false, code: 'ordinary-priority', withdrawn: true });
+
+    // The ceiling, by characters here. The first request alone would fit; with what must be read of the cut it does not: nothing is sent.
+    const size = (request: string) => JSON.stringify((JSON.parse(request) as { messages: unknown }).messages).length;
+    const first = size(read.requests[0]!);
+    const doomed = await run(['{"source":["s3.0@10"]}', '{"handoff":"R"}'], { most: first + 60 });
+    expect([doomed.outcome, doomed.requests.length]).toEqual([{ ok: false, code: 'record-over-ceiling' }, 0]);
+    // What must be read fits, and the round that reads it is at the ceiling exactly: taken. One less: that round is not sent.
+    const exact = await run(['{"source":["s3.0@10"]}', '{"handoff":"R"}']);
+    const reading = size(exact.requests[1]!);
+    expect((await run(['{"source":["s3.0@10"]}', '{"handoff":"R"}'], { most: reading })).outcome).toEqual({ ok: true, record: 'R', pages: 1 });
+    const over = await run(['{"source":["s3.0@10"]}', '{"handoff":"R"}'], { most: reading - 1 });
+    expect([over.outcome, over.requests.length]).toEqual([{ ok: false, code: 'record-reading-over-ceiling' }, 1]);
+    // Any later round as well: a long refused reply, before the correction.
+    const long = await run(['no ' + 'x'.repeat(5_000), '{"handoff":"R"}'], { most: reading });
+    expect([long.outcome, long.requests.length]).toEqual([{ ok: false, code: 'record-reading-over-ceiling' }, 1]);
+  });
+
+  test('a recovered record keeps the ID of the page its Review wrote, and says that the page does not hold it; from the state or from the stored timeline alone', () => {
+    const page = 'notes/timeline/2026-12/a';
+    const own = entry(8, { handoff: null, writes: [{ path: 'notes/plan', mode: 'update', commit: 'c' }, { path: page, mode: 'create', commit: 'c' }] });
+    expect(walk({ entries: () => [own] })).toMatchObject({ need: 'record', page });
+    expect(walk({ records: [{ ...summary(8), page }] })).toMatchObject({ need: 'record', page });
+    // No page of its own: none is named, whatever page an older stretch has.
+    expect(walk({ records: [{ ...record(2), page }, summary(8)] })!.page).toBeUndefined();
+    // A Gap Review that closed its gap without a record left the page too; one that left it open did not.
+    const at = (late: Record<string, unknown>) => walk({ gaps: [gap(1, 8)], reviewedThroughSequence: 0,
+      entries: () => [gapEntry(0, gap(1, 8)), { ...own, ordinal: 1, late: { gap: 0, model: 'm', ...late } } as V1TimelineEntry] });
+    expect(at({})).toMatchObject({ need: 'record', page });
+    expect(at({ incomplete: true })!.page).toBeUndefined();
+
+    const kept = { throughSequence: 8, text: 'R', page, pageWithoutRecord: true as const };
+    const recovered = entry(8, { ordinal: 1, handoff: 'R', recovered: { entry: 0, model: 'm', page } });
+    const stored = precedingTimeline({ rowsBefore: [1, 8], records: [], gaps: [], entries: () => [own, recovered] });
+    expect(stored).toEqual({ kind: 'preceded', record: kept });
+    const said = timelineContextText({ kind: 'preceded', record: kept }, false, DEFAULT_REVIEW_PROMPTS);
+    expect(said).toContain(`Its Timeline page is ${page}; that page was written before this record and does not hold it.`);
+    expect(stretchContextText({ kind: 'preceded', record: kept }, DEFAULT_REVIEW_PROMPTS)).toContain(`${page}; that page was written before this record`);
+    expect(validTimelineRecords([kept], 8)).toBe(true);
+    for (const bad of [{ ...kept, page: undefined }, { ...kept, pageWithoutRecord: false }]) expect(validTimelineRecords([bad], 8)).toBe(false);
   });
 
   test('stored account: absent is valid; a malformed one is not', () => {
     const attempt = { fromSequence: 1, throughSequence: 4, beforeWindow: 4, attempts: 1, notBefore: 5.5 };
-    for (const good of [undefined, null, {}, { attempt: null, wrote: [] }, { attempt, wrote: [4] }]) expect(validRecovery(good, 8)).toBe(true);
-    for (const bad of [[], 4, { wrote: 4 }, { wrote: [9] }, { attempt: { ...attempt, attempts: -1 } }, { attempt: { ...attempt, fromSequence: 5 } },
-      { attempt: { ...attempt, notBefore: null } }]) expect(validRecovery(bad, 8)).toBe(false);
+    for (const good of [undefined, null, {}, { tries: [], wrote: [] }, { tries: [attempt, { ...attempt, throughSequence: 7 }], wrote: [4] }]) expect(validRecovery(good, 8)).toBe(true);
+    for (const bad of [[], 4, { wrote: 4 }, { wrote: [9] }, { tries: attempt }, { tries: [null] }, { tries: [attempt, attempt] },
+      { tries: [{ ...attempt, attempts: -1 }] }, { tries: [{ ...attempt, fromSequence: 5 }] }, { tries: [{ ...attempt, notBefore: null }] }]) expect(validRecovery(bad, 8)).toBe(false);
   });
 });

@@ -27,14 +27,22 @@
     reviewed with no new message, and the timeline adds an entry and changes
     none.
   - A stretch gets 5 tries for each window, with pauses from 2 minutes to
-    1 hour. Tries are saved before each request, so a restart does not reset
-    them; one that a held turn ended does not count. When recovery stops, the
-    alert `timeline-recovery-stopped` says why.
+    1 hour. Each stretch has its own tries. They are saved before each request,
+    so a restart does not reset them; one that a held turn ended does not
+    count. While the oldest stretch without a record waits or has spent its
+    tries, no other record is recovered, also with `v1GapReview`. When recovery
+    stops, the alert `timeline-recovery-stopped` says why.
+  - A pass that writes only a record sends no request that is over the
+    configured context limit, or over a lower `reviewCeilingTokens`, with its
+    output counted. A stretch whose cut parts cannot be read within it is not
+    sent at all (`record-over-ceiling`).
+  - A recovered record keeps the ID of the Timeline page its Review wrote. The
+    next Review is told that this page does not hold the record.
   - **Known limit:** a gap whose Gap Review sent a note write and did not close
     the gap is never reviewed again by the Host, so no note is written twice.
     Its record stays missing, later stretches are not taken in its place, and
     windows after it stay unreviewed. The same holds while a stretch is too
-    large to be read whole, or while a configured `v1GapReviewProvider` or
+    large to be read whole within the limit, or while a configured `v1GapReviewProvider` or
     `v1GapReviewModel` route is not available.
   - **Cost:** turning `v1Handoff` on over a history without records recovers
     every stretch since the last complete one, at most one a minute.

@@ -557,6 +557,12 @@ export class LateSourceReader {
     return count;
   }
 
+  /** What still has to be read of the message texts and call inputs cut in the stretch, one text for each. Nothing is served by it. */
+  unreadSaid(): string[] {
+    return [...this.byRef.values()].filter((cut) => cut.stretch && cut.kind !== 'result' && !this.isRead(cut))
+      .map((cut) => cut.text.slice(this.readThrough(cut), cut.to));
+  }
+
   /**
    * The refs of the omitted parts that stand unread in the exchanges of these stored rows (stretch or context).
    * `saidOnly`: message texts and call inputs, not results.

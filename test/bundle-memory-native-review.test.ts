@@ -6794,6 +6794,139 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
         expect(again.inferenceErrors).toEqual([]);
       }, 120_000);
 
+      test('recovery with v1GapReview on, two older stretches without a record, each before a gap, and the present window has its own: every try fails, and only the oldest is tried, 5 times with its growing pauses, across restarts; the next window gives new tries; each stretch has its own, and a recovered record keeps its page ID', async () => {
+        const { h, clock, gate, reopen } = await handoffHarness({ ...PAGES, v1GapReview: true, v1PressureMaxAttempts: 2 });
+        const quiet = h.strategy as unknown as { v1LateNotBefore: number };
+        quiet.v1LateNotBefore = Number.MAX_SAFE_INTEGER;
+        // As an earlier Host left it: a stretch after a gap was credited though the gap had no record. One is supplied for the credit.
+        const credited = async (reply: CompleteReply) => {
+          const at = h.strategy.getV1Gaps().at(-1)!.throughSequence;
+          const own = (one: unknown) => (one as { throughSequence: number }).throughSequence === at;
+          saveState(h, (raw) => { raw.v1TimelineRecords = [...raw.v1TimelineRecords as unknown[], { throughSequence: at, text: 'SUPPLIED' }]; });
+          const before = h.strategy.getReviewedThroughSequence();
+          await reviewNow(h, clock, reply);
+          expect(h.strategy.getReviewedThroughSequence()).toBeGreaterThan(before);
+          saveState(h, (raw) => { raw.v1TimelineRecords = (raw.v1TimelineRecords as unknown[]).filter((one) => !own(one)); });
+        };
+        await realWake(h, 'STRETCH-ONE: ' + prose(31_000));
+        await reviewNow(h, clock, noChange());
+        await realWake(h, 'GAP-ONE: ' + prose(40_000));
+        await failedPressure(h, clock, gate, 'STRETCH-MID: ' + prose(35_000));
+        // A complete record between the two: what lacks before the second gap does not reach back to the first stretch.
+        await credited(noChange('RECORD-MID'));
+        await realWake(h, 'STRETCH-TWO: ' + prose(31_000));
+        await reviewNow(h, clock, noChange());
+        await realWake(h, 'GAP-TWO: ' + prose(40_000));
+        await failedPressure(h, clock, gate, 'STRETCH-THREE: ' + prose(35_000));
+        await credited(noChange('RECORD-THREE'));
+        expect(h.strategy.getV1Timeline().map((e) => [e.kind, e.kind === 'credited' ? e.handoff : null]))
+          .toEqual([['credited', null], ['gap', null], ['credited', 'RECORD-MID'], ['credited', null], ['gap', null], ['credited', 'RECORD-THREE']]);
+        expect(standing(h)).toBeNull();
+        expect(late(h)).toEqual([]);
+        const [one, , , two] = h.strategy.getV1Timeline();
+        const page = (one as V1TimelineCredited).writes.find((write) => write.path.startsWith('notes/timeline/'))!.path;
+        const tries = (g: H) => ((state(g).v1Recovery as { tries?: Array<{ throughSequence: number; attempts: number }> } | undefined)?.tries ?? [])
+          .map((each) => [each.throughSequence, each.attempts]);
+
+        // One tick a minute. No try is answered with a record: some get none, some an invalid one twice.
+        quiet.v1LateNotBefore = 0;
+        const started: number[] = [];
+        const minutes = async (g: H, count: number) => {
+          for (let i = 0; i < count; i++) {
+            const asked = late(g).length;
+            await tickLater(g, clock, 61_000, ...(started.length % 2 ? [json({ handoff: 7 }), json({ handoff: 7 })] : []));
+            g.scripted.lateReplies.length = 0;
+            if (late(g).length > asked) started.push(clock.now);
+          }
+          const asked = late(g).map(wireOf);
+          expect(asked.filter((request) => !request.includes(RECORD_ONLY_MARK) || !request.includes('STRETCH-ONE: '))).toHaveLength(0);
+        };
+        await minutes(h, 8);
+        expect(started).toHaveLength(3);
+        expect(tries(h)).toEqual([[one!.throughSequence, 3]]);
+        const r = await reopen(h);
+        await minutes(r, 40);
+        expect(tries(r)).toEqual([[one!.throughSequence, V1_RECOVERY_ATTEMPTS]]);
+        const again = await reopen(r);
+        await minutes(again, 20);
+        expect(late(again)).toEqual([]);
+        expect(started).toHaveLength(V1_RECOVERY_ATTEMPTS);
+        started.slice(1).forEach((at, i) => expect(at - started[i]!).toBeGreaterThanOrEqual(V1_RECOVERY_PAUSE_MS * 2 ** i));
+        expect([h, r, again].flatMap((g) => g.notices).filter((n) => n.data?.code === 'timeline-recovery-stopped'))
+          .toMatchObject([{ data: { recovery: 'attempts-used', fromSequence: one!.fromSequence, throughSequence: one!.throughSequence } }]);
+
+        // The next window: its own tries for the oldest. One fails, then its record is kept with the page of its Review.
+        const from = late(again).length;
+        await realWake(again, 'NEXT-WINDOW: ' + prose(31_000));
+        await reviewNow(again, clock, noChange('RECORD-FOUR'));
+        await realWake(again, 'AFTER-MOVE: hello.');
+        expect(tries(again)).toEqual([[one!.throughSequence, 1]]);
+        await tickLater(again, clock, V1_RECOVERY_PAUSE_MAX_MS, ...recordOnlyReplies('RECORD-ONE'));
+        expect(tries(again)).toEqual([]);
+        expect(again.strategy.getV1Timeline().at(-1)).toMatchObject({ handoff: 'RECORD-ONE', writes: [], recovered: { entry: 0, page } });
+        // The gap after it now has its record before it, and is told that the page is not that record.
+        await tickLater(again, clock, 61_000, ...closingGapReplies('RECORD-GAP-ONE'));
+        const gapRequest = wireOf(late(again).at(-1)!);
+        expect(times(gapRequest, 'RECORD-ONE')).toBeGreaterThan(0);
+        expect(gapRequest).toContain(`Its Timeline page is ${page}; that page was written before this record and does not hold it.`);
+        // Only then the second stretch, with tries of its own.
+        for (const request of late(again).slice(from).map(wireOf)) {
+          if (request.includes(RECORD_ONLY_MARK)) expect(request).not.toContain('STRETCH-TWO: ');
+        }
+        await tickLater(again, clock, 61_000);
+        expect(tries(again)).toEqual([[two!.throughSequence, 1]]);
+        expect(wireOf(late(again).at(-1)!)).toContain('STRETCH-TWO: ');
+        expect(again.inferenceErrors).toEqual([]);
+      }, 120_000);
+
+      test('recovery, a stretch over the configured context limit: no request over it with its output is sent, in no round; where the cut parts that must be read cannot fit, none at all; where they fit, they are read', async () => {
+        const { h, clock } = await handoffHarness(PAGES);
+        const limit = (tokens: number) => { h.fw.getAgent(AGENT)!.contextBudgetTokens = tokens; };
+        const OUTPUT = 16_384;
+        const held = h.strategy as unknown as { v1LateNotBefore: number };
+        held.v1LateNotBefore = Number.MAX_SAFE_INTEGER;
+        await realWake(h, `FIRST-TURN: ${RULE} ` + prose(40_000) + ` ${EXCEPTION} ` + prose(3_000));
+        await reviewNow(h, clock, noChange());
+        const page = records(h)[0]!.page!;
+        held.v1LateNotBefore = 0;
+        await tickLater(h, clock, 0);
+        // The whole stretch uncut, as it is sent where there is room.
+        const whole = estimateNativeRequestTokens(late(h)[0]!) + OUTPUT;
+        expect(whole).toBeLessThan(100_000);
+        expect(late(h)).toHaveLength(1);
+
+        // Over the configured limit; over a lower Review ceiling; no limit known (no Review starts then either).
+        const cfg = (h.strategy as unknown as { config: { nativeReview: { reviewCeilingTokens?: number } } }).config.nativeReview;
+        for (const [configured, ceiling, cause] of [[whole - 2_000, undefined, 'record-over-ceiling'], [100_000, whole - 2_000, 'record-over-ceiling'],
+          [whole - 2_000, 1_000_000, 'record-over-ceiling'], [undefined, undefined, 'configured-limit-unknown']] as const) {
+          limit(configured as number);
+          cfg.reviewCeilingTokens = ceiling;
+          // The same notice is given once while it stands; each case here is to give its own.
+          (h.strategy as unknown as { nativeAlertCode: string | null }).nativeAlertCode = null;
+          saveState(h, (raw) => { delete raw.v1Recovery; });
+          await tickLater(h, clock, V1_RECOVERY_PAUSE_MAX_MS, ...recordOnlyReplies('OVER-RECORD'));
+          expect([configured, ceiling, late(h).length]).toEqual([configured, ceiling, 1]);
+          expect(standing(h)).toMatchObject({ need: 'record', standing: 'attempts-used' });
+          expect(h.notices.filter((n) => n.data?.code === 'timeline-recovery-stopped').at(-1)?.data).toMatchObject({ cause });
+          expect(JSON.stringify(state(h))).not.toContain('OVER-RECORD');
+          h.scripted.lateReplies.length = 0;
+        }
+        delete cfg.reviewCeilingTokens;
+
+        // Room for the stretch and what is read on of it, not for the Host's reserve beside the uncut one.
+        limit(whole + 4_000);
+        saveState(h, (raw) => { delete raw.v1Recovery; });
+        await tickLater(h, clock, V1_RECOVERY_PAUSE_MAX_MS,
+          (request) => text(JSON.stringify({ source: cutRefs(request) })), json({ handoff: 'READ-RECORD' }));
+        const sent = late(h).slice(1);
+        expect(sent).toHaveLength(2);
+        expect(wireOf(sent[0]!)).toContain('characters omitted');
+        for (const request of sent) expect(estimateNativeRequestTokens(request) + OUTPUT).toBeLessThanOrEqual(whole + 4_000);
+        expect(records(h)).toEqual([{ throughSequence: h.strategy.getReviewedThroughSequence(), text: 'READ-RECORD', page, pageWithoutRecord: true }]);
+        expect(standing(h)).toBeNull();
+        expect(h.inferenceErrors).toEqual([]);
+      }, 120_000);
+
       test('recovery that is interrupted: a Host that ends inside the request has spent the try, keeps nothing of it and takes the stretch again only after the pause; a message is answered beside a pass; a held message ends it, and that try does not count; a record that cannot be saved is not kept', async () => {
         const { h, clock, reopen } = await handoffHarness({ v1Handoff: true, v1Timeline: true });
         await realWake(h, 'FIRST-TURN: ' + prose(31_000));
@@ -6809,7 +6942,7 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
         void h.fw.maintenanceTick().catch(() => {});
         await inRound;
         // The try is in the stored state before the request is answered.
-        expect(state(h).v1Recovery).toMatchObject({ attempt: { attempts: 1, notBefore: clock.now + V1_RECOVERY_PAUSE_MS } });
+        expect(state(h).v1Recovery).toMatchObject({ tries: [{ attempts: 1, notBefore: clock.now + V1_RECOVERY_PAUSE_MS }] });
         // The stored state as it was then is what a process that died there leaves.
         const died = structuredClone(state(h).v1Recovery);
         await realWake(h, 'BESIDE: a short question.');
@@ -6837,7 +6970,7 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
         await r.fw.maintenanceTick();
         await until(() => wireOf(ordinaryRequests(r).at(-1)!).includes('WAKE-FULL: ') && lastRow(r).participant === AGENT, 'the held message was not answered', 20_000);
         await r.fw.runUntilIdle();
-        expect((state(r).v1Recovery as { attempt: { attempts: number } }).attempt.attempts).toBe(1);
+        expect((state(r).v1Recovery as { tries: Array<{ attempts: number }> }).tries.map((one) => one.attempts)).toEqual([1]);
         expect(state(r).v1TimelineRecords).toMatchObject([{ summaryOnly: true }]);
 
         // The one state write of the record fails: the state is as before, and the stretch still stands.

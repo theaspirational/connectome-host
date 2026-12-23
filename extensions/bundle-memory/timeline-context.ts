@@ -104,8 +104,13 @@ function recordOfEntry(entry: V1TimelineEntry): PersistedTimelineRecord[] {
     throughSequence: entry.throughSequence,
     text: entry.handoff ?? entry.summary.trim(),
     ...(entry.handoff === null ? { summaryOnly: true as const } : {}),
-    ...(page !== undefined ? { page } : {}),
+    ...(page !== undefined ? { page } : recoveredPage(entry.recovered?.page)),
   }];
+}
+
+/** The page fields of a recovered record: the page its Review wrote for the stretch, which does not hold the record. */
+export function recoveredPage(page: string | undefined): Pick<PersistedTimelineRecord, 'page' | 'pageWithoutRecord'> {
+  return page !== undefined ? { page, pageWithoutRecord: true } : {};
 }
 
 /**
@@ -134,7 +139,8 @@ export function precedingTimeline(input: {
   // A window that opened with this record already holds it: its text is kept as shown, so that it is not sent a second
   // time, and the entry adds the page ID. A page as shown is a record only where the entry proves the text in it.
   if (opening && opening.text.trim() !== '' && (opening.entry ? entry !== undefined && opening.text.includes(entry.text) : true)) {
-    return { kind: 'preceded', record: { throughSequence: last, text: opening.text, ...(entry?.page !== undefined ? { page: entry.page } : {}) } };
+    return { kind: 'preceded', record: { throughSequence: last, text: opening.text,
+      ...(entry?.page !== undefined ? { page: entry.page } : {}), ...(entry?.pageWithoutRecord ? { pageWithoutRecord: true } : {}) } };
   }
   if (entry) return { kind: 'preceded', record: entry };
   const left: MissingTimelineLeft = [...kept, ...stored].some((record) => record.text.trim() !== '') ? 'summary-only'
@@ -158,6 +164,8 @@ export interface OutstandingStretch {
   entry?: number;
   /** `record`: what its Review said of itself, and the pages it wrote. */
   done?: { summary: string; writes: string[] };
+  /** `record`: the Timeline page its Review wrote, which holds no record. */
+  page?: string;
   /**
    * Why the Host does not take it by itself. `not-closed`: its Gap Review wrote notes and did not close it, and a pass
    * that changed notes is never repeated. `unaccounted`: neither a credit nor a gap covers its last row.
@@ -208,6 +216,11 @@ function stretchEndingAt(at: Sequence, rows: readonly Sequence[], stored: {
     const writes = (entry?.writes ?? []).map((write) => write.path);
     return summary !== '' || writes.length > 0 ? { done: { summary, writes } } : {};
   };
+  const pageAt = (through: Sequence) => {
+    const page = [...entries.flatMap(recordOfEntry), ...records]
+      .filter((record) => record.throughSequence === through && record.page !== undefined).at(-1)?.page;
+    return page !== undefined ? { page } : {};
+  };
   const gap = gaps.filter((one) => one.fromSequence <= at && at <= one.throughSequence).at(-1);
   if (gap) {
     const own = entries.find((entry) => entry.kind === 'gap' && entry.fromSequence === gap.fromSequence && entry.throughSequence === gap.throughSequence);
@@ -215,7 +228,9 @@ function stretchEndingAt(at: Sequence, rows: readonly Sequence[], stored: {
     const closed = late.find((entry) => !leftOpen(entry));
     const base = { fromSequence: gap.fromSequence, throughSequence: gap.throughSequence, ...(own ? { entry: own.ordinal } : {}) };
     // Something kept at a gap's end is what the Gap Review that closed it left.
-    if (closed || records.some((record) => record.throughSequence === gap.throughSequence)) return { need: 'record', ...base, ...doneBy(closed) };
+    if (closed || records.some((record) => record.throughSequence === gap.throughSequence)) {
+      return { need: 'record', ...base, ...doneBy(closed), ...pageAt(gap.throughSequence) };
+    }
     const wrote = late.some((entry) => entry.writes.some((write) => !write.path.startsWith('notes/timeline/')));
     return { need: 'review', ...base, ...(wrote ? { blocked: 'not-closed' as const } : {}) };
   }
@@ -224,16 +239,21 @@ function stretchEndingAt(at: Sequence, rows: readonly Sequence[], stored: {
   const boundary = Math.max(-1, ...[...gaps, ...entries, ...records].map((one) => one.throughSequence).filter((through) => through < at));
   const fromSequence = own?.fromSequence ?? rows.find((row) => row > boundary) ?? at;
   return {
-    need: 'record', fromSequence, throughSequence: at, ...(own ? { entry: own.ordinal } : {}), ...doneBy(own),
+    need: 'record', fromSequence, throughSequence: at, ...(own ? { entry: own.ordinal } : {}), ...doneBy(own), ...pageAt(at),
     ...(at > stored.reviewedThroughSequence ? { blocked: 'unaccounted' as const } : {}),
   };
+}
+
+function pageText(record: PersistedTimelineRecord, p: ReviewPrompts): string {
+  if (record.page === undefined) return '';
+  return p.text(record.pageWithoutRecord ? 'timelineContext.pageWithoutRecord' : 'timelineContext.page', { page: record.page });
 }
 
 /** The Host's statement of what precedes the window, for the Review's opening message. `inWindow`: the request already holds the record. */
 export function timelineContextText(context: Exclude<PrecedingTimeline, { kind: 'missing' }>, inWindow: boolean, p: ReviewPrompts): string {
   if (context.kind === 'first') return p.text('timelineContext.first');
   const { record } = context;
-  const page = record.page !== undefined ? p.text('timelineContext.page', { page: record.page }) : '';
+  const page = pageText(record, p);
   return [
     p.text('timelineContext.continuity'),
     inWindow ? p.text('timelineContext.inWindow', { page }) : p.text('timelineContext.record', { page, record: record.text }),
@@ -243,10 +263,7 @@ export function timelineContextText(context: Exclude<PrecedingTimeline, { kind: 
 /** The same for a stretch that is recovered: the complete record before it, or the start of the conversation. */
 export function stretchContextText(context: OutstandingStretch['preceding'], p: ReviewPrompts): string {
   if (context.kind === 'first') return p.text('gap.precedingFirst');
-  const { record } = context;
-  return p.text('gap.precedingRecord', {
-    page: record.page !== undefined ? p.text('timelineContext.page', { page: record.page }) : '', record: record.text,
-  });
+  return p.text('gap.precedingRecord', { page: pageText(context.record, p), record: context.record.text });
 }
 
 /**
@@ -260,7 +277,8 @@ export function validTimelineRecords(value: unknown, handledThroughSequence: num
     const record = raw as Record<string, unknown>;
     return Number.isSafeInteger(record.throughSequence) && (record.throughSequence as number) >= 0 &&
       (record.throughSequence as number) <= handledThroughSequence && typeof record.text === 'string' &&
-      (record.page === undefined || typeof record.page === 'string') && (record.summaryOnly === undefined || record.summaryOnly === true);
+      (record.page === undefined || typeof record.page === 'string') && (record.summaryOnly === undefined || record.summaryOnly === true) &&
+      (record.pageWithoutRecord === undefined || (record.pageWithoutRecord === true && record.page !== undefined));
   });
 }
 
@@ -269,10 +287,15 @@ export function validRecovery(value: unknown, currentSequence: number): boolean 
   if (value === undefined || value === null) return true;
   if (typeof value !== 'object' || Array.isArray(value)) return false;
   const seq = (n: unknown): n is number => Number.isSafeInteger(n) && (n as number) >= 0 && (n as number) <= currentSequence;
-  const { attempt, wrote } = value as { attempt?: unknown; wrote?: unknown };
+  const { tries, wrote } = value as { tries?: unknown; wrote?: unknown };
   if (wrote !== undefined && (!Array.isArray(wrote) || !wrote.every(seq))) return false;
-  if (attempt === undefined || attempt === null) return true;
-  if (typeof attempt !== 'object' || Array.isArray(attempt)) return false;
-  const a = attempt as Record<string, unknown>;
-  return seq(a.fromSequence) && seq(a.throughSequence) && a.fromSequence <= a.throughSequence && seq(a.beforeWindow) && Number.isSafeInteger(a.attempts) && (a.attempts as number) >= 0 && Number.isFinite(a.notBefore);
+  if (tries === undefined) return true;
+  // One account for each stretch: with two, which one bounds it would be open.
+  return Array.isArray(tries) && new Set(tries.map((one: { throughSequence?: unknown } | null) => one?.throughSequence)).size === tries.length &&
+    tries.every((raw: unknown) => {
+      if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return false;
+      const a = raw as Record<string, unknown>;
+      return seq(a.fromSequence) && seq(a.throughSequence) && a.fromSequence <= a.throughSequence && seq(a.beforeWindow) &&
+        Number.isSafeInteger(a.attempts) && (a.attempts as number) >= 0 && Number.isFinite(a.notBefore);
+    });
 }

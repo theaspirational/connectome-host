@@ -1793,20 +1793,32 @@ export interface PersistedTimelineRecord {
   summaryOnly?: true;
   /** nativeReview.v1TimelineFiles: the ID of the stretch's Timeline page in the bundle. */
   page?: string;
+  /** The record was recovered after its Review wrote `page`: the page is the stretch's, but does not hold this text. */
+  pageWithoutRecord?: true;
 }
 
 /** Automatic recovery of missing Timeline records (PersistedBundleStrategyState.v1Recovery). */
 export interface PersistedV1Recovery {
   /**
-   * The tries of the stretch taken last. Saved before each request, so a process that ends inside one has spent it.
-   * `beforeWindow`: the last row before the window they are counted in; a later window gives the stretch new tries. `notBefore`: the Host's clock.
+   * The tries of each stretch that was taken and still lacks its record; one stretch's tries never replace another's.
+   * Saved before each request, so a process that ends inside one has spent it. `beforeWindow`: the last row before the
+   * window they are counted in; a later window gives the stretch new tries. `notBefore`: the Host's clock.
    */
-  attempt?: { fromSequence: Sequence; throughSequence: Sequence; beforeWindow: Sequence; attempts: number; notBefore: number } | null;
+  tries?: PersistedV1RecoveryTries[];
   /**
    * The ends of gaps whose Gap Review sent a write and did not close them. Saved with the write journal, before the
    * write. The Host never takes such a gap again by itself, whatever came of the write.
    */
   wrote?: Sequence[];
+}
+
+/** The tries of one stretch (PersistedV1Recovery.tries). */
+export interface PersistedV1RecoveryTries {
+  fromSequence: Sequence;
+  throughSequence: Sequence;
+  beforeWindow: Sequence;
+  attempts: number;
+  notBefore: number;
 }
 
 /** The wake owed with one window move (PersistedBundleStrategyState.v1HandoffWake). */
@@ -1906,9 +1918,10 @@ export interface V1TimelineCredited extends V1TimelineStretch {
   /**
    * nativeReview.v1Handoff: this entry holds only the Timeline record of a stretch whose Review left none, written
    * later from the whole stretch (record-recovery.ts). It is no credit and no Review. `entry`: the number of the
-   * stretch's own entry, which is never changed; absent where the timeline has none.
+   * stretch's own entry, which is never changed; absent where the timeline has none. `page`: the Timeline page that
+   * Review wrote for the stretch; this pass wrote no page, and that one does not hold this record.
    */
-  recovered?: { entry?: number; model: string; provider?: string };
+  recovered?: { entry?: number; model: string; provider?: string; page?: string };
 }
 
 /** nativeReview.v1GapReviewProvider: the Host's provider names (src/recipe.ts, agent.provider). Which of them the Host opens as a second route is its own answer. */
