@@ -12,11 +12,11 @@ const UNCONFIRMED = "a reply of agent's that isn't confirmed to have reached its
 type Row = { id: string; participant: string; content: Array<{ text?: string }>; metadata: Record<string, unknown> };
 
 const UNKNOWN = "a reply of agent's that may or may not have reached a channel: nothing in the store says which";
-function recipe(at: Place, { mock = {}, publish = '', agent = {}, top = {} }: { mock?: object; publish?: string; agent?: object; top?: object } = {}) {
+function recipe(at: Place, { mock = {}, publish = '', agent = {}, top = {}, modules = {} }: { mock?: object; publish?: string; agent?: object; top?: object; modules?: object } = {}) {
   at.write('recipe.json', {
     name: 'Fictional', description: 'Channel fixture', ...top,
     agent: { name: 'agent', provider: 'mock', systemPrompt: 'No inference.', mock, ...agent },
-    modules: { subagents: false, retrieval: false, wake: false, webui: false },
+    modules: { subagents: false, retrieval: false, wake: false, webui: false, ...modules },
     mcpServers: { zulip: {
       command: process.execPath, args: ['--no-install', '--no-env-file', join(import.meta.dir, 'fixtures/fake-zulip-mcpl-server.mjs')],
       channelSubscription: 'auto', toolPrefix: 'zulip',
@@ -52,14 +52,31 @@ async function refused(at: Place, why: string) {
   expect(fs.readdirSync(at.scratch)).toEqual([]);
 }
 
+const HEARTBEAT = { modules: { heartbeat: { defaults: { intervalSeconds: 60, deliveryMode: 'silent' } } } };
+/** The next Host's heartbeat is overdue, so it fires once the start's ten seconds of grace are over. */
+function heartbeatDue(at: Place) {
+  at.write('data/heartbeat.json', { v: 1, settings: { intervalSeconds: 60, paused: false, deliveryMode: 'silent' }, nextFireAt: 1, reminders: [] });
+  fs.rmSync(join(at.root, 'commands'), { force: true });
+}
+const heartbeatFired = (at: Place) => JSON.parse(at.read('data/heartbeat.json')).nextFireAt > 1;
+
 let made: Place;
+/** The same store after one more run, in which only a silent heartbeat woke the resident. */
+let ticked: Place;
 let at: Place;
 beforeAll(async () => {
   made = new Place();
   recipe(made);
   await turn(made, '[delivered] plain speech');
-}, 30_000);
-afterAll(() => made.remove());
+  ticked = new Place(made);
+  recipe(ticked, HEARTBEAT);
+  heartbeatDue(ticked);
+  const child = ticked.headless();
+  try { await until('the silent heartbeat', () => recorded(ticked, 'silentHeartbeat'), 20_000); } finally { child.kill('SIGTERM'); }
+  expect(await child.exited).toBe(0);
+  fs.rmSync(ticked.index);
+}, 60_000);
+afterAll(() => { made.remove(); ticked?.remove(); });
 beforeEach(() => { at = new Place(made); recipe(at); });
 afterEach(() => at.remove());
 
@@ -186,7 +203,7 @@ for (const [mode, options] of Object.entries({
         await thenConsole(other, cut);
         fs.rmSync(join(other.root, 'commands'));
         if (cut || mode === 'explicit') {
-          await startRefused(other, UNKNOWN, "It wasn't sent again", 'only a restored sessions.json selects this session');
+          await startRefused(other, UNKNOWN, 'Nothing was sent again', 'only a restored sessions.json selects this session');
           expect((await other.host()).err.includes('as explicit routing records no delivery')).toBe(mode === 'explicit');
         } else {
           expect(await reselect(other)).toContain(NOTICE);
@@ -268,6 +285,126 @@ async function edit(change: (manager: ContextManager, store: JsStore) => void) {
 const own = { system: true, audience: ['agent'], ownRowOf: 'agent' };
 const add = (manager: ContextManager, who: string, what: string, metadata: object) =>
   manager.presentRows([manager.addMessage(who, text(what), metadata as never)]);
+
+const stamp = (agentName: string) => ({ silentHeartbeat: { eventId: 'heartbeat_1', serverId: 'heartbeat', agentName } });
+const failed = { ...own, kind: 'discord-send-failed', channelId: 'zulip:stream:general', serverId: 'zulip', textLen: 5, outcome: 'failed' };
+const ONLY_TICKS = 'agent has only spoken in silent heartbeats since';
+
+test("a silent heartbeat's last words were never to be posted, so the session is selected again, and sends nothing", async () => {
+  at.remove();
+  at = new Place(ticked);
+  const before = rows(at);
+  const last = before.at(-1)!;
+  expect([last.participant, last.metadata.silentHeartbeat]).toMatchObject(['agent', { agentName: 'agent', serverId: 'heartbeat' }]);
+  expect(last.content.some(block => block.text?.trim())).toBe(true);
+  expect(before.filter(row => row.metadata.kind === 'delivery-receipt').length).toBe(1);
+  for (let run = 0; run < 3; run++) {
+    const { code, err } = await at.host();
+    expect(code, err).toBe(0);
+    expect(err.includes(NOTICE)).toBe(run === 0);
+  }
+  expect(rows(at).slice(0, before.length)).toEqual(before);
+  expect(rows(at).slice(before.length).filter(row => row.participant === 'agent')).toEqual([]);
+  expect(published(at)).toBe(1);
+}, 40_000);
+
+test("a silent heartbeat settles only its own resident's words, and nothing said, failed or held before it", async () => {
+  const says = (manager: ContextManager, metadata: object = {}) => add(manager, 'agent', 'Done.', { audience: ['agent'], ownRowOf: 'agent', ...metadata });
+  const cases: Array<[string, (manager: ContextManager, store: JsStore) => void, string | null]> = [
+    ['another of its own', manager => { says(manager, stamp('agent')); }, null],
+    ["another resident's stamp", manager => { says(manager, stamp('other')); }, UNKNOWN],
+    ['a stamp of another form', manager => { says(manager, { silentHeartbeat: { agentName: 'agent' } }); }, UNKNOWN],
+    ['a reply before it with nothing on record', manager => { says(manager); says(manager, stamp('agent')); says(manager, stamp('agent')); }, ONLY_TICKS],
+    ['a reply before it that failed', manager => { says(manager); add(manager, 'user', '[send-failed]', failed); says(manager, stamp('agent')); }, UNCONFIRMED],
+    ['a failure after it', manager => { says(manager, stamp('agent')); add(manager, 'user', '[send-failed]', failed); }, UNCONFIRMED],
+    ['a reply before it that is held', manager => {
+      says(manager);
+      add(manager, 'user', '[delivered] nothing confirmed — draft d-abcdefg is unconfirmed: it may have been posted', { ...own, kind: 'delivery-receipt', draftIds: ['d-abcdefg'] });
+      says(manager, stamp('agent'));
+    }, UNCONFIRMED],
+    ['a draft', (_, store) => {
+      store.appendJson('framework/prose-draft', { op: 'held', draft: { agent: 'agent', id: 'd-abcdefg', text: 'Unsent', reason: 'explicit-send', heldAt: 1 } });
+    }, "hold speech that wasn't sent"],
+    ['input after it', manager => { add(manager, 'user', 'And this?', { channelId: 'c1', serverId: 'zulip' }); }, 'input that agent never answered'],
+  ];
+  for (const [what, change, why] of cases) {
+    at.remove();
+    at = new Place(ticked);
+    await edit(change);
+    if (why === null) expect(await reselect(at), what).toContain(NOTICE);
+    else if (what.startsWith('another')) await startRefused(at, why);
+    else await refused(at, why);
+  }
+  at.remove();
+  at = new Place(ticked);
+  await edit(manager => {
+    says(manager);
+    add(manager, 'user', '[send-undeliverable]', { ...own, kind: 'discord-send-failed', channelId: '', textLen: 5, outcome: 'failed' });
+    says(manager, stamp('agent'));
+  });
+  expect(await reselect(at)).toContain("agent's last reply before a silent heartbeat had no channel to go to");
+}, 40_000);
+
+test('a message that comes in with a silent heartbeat makes an ordinary turn, whose reply needs its receipt', async () => {
+  const mixed = async (cut: boolean) => {
+    const other = new Place(made);
+    try {
+      // A reply takes about five seconds: a few chunks, with a second between them.
+      recipe(other, { ...HEARTBEAT, mock: { echoMode: false, defaultResponse: 'Fictional words. '.repeat(3), streamChunkDelayMs: 1000 }, publish: cut ? 'once' : '' });
+      heartbeatDue(other);
+      const child = other.headless();
+      try {
+        await until('the channel', () => other.read('log').split('"channels/register"').length === 3);
+        await Bun.sleep(7000);
+        arrives(other, 'a', 'First fictional question');
+        // Both wakes come during that turn, the heartbeat's first, so one turn takes them together.
+        await until('the heartbeat', () => heartbeatFired(other));
+        expect(published(other)).toBe(1);
+        arrives(other, 'b', 'Second fictional question');
+        await until('the second reply', () => published(other) === 3, 15_000);
+        await Bun.sleep(300);
+      } finally { child.kill(cut ? 'SIGKILL' : 'SIGTERM'); }
+      await child.exited;
+      fs.rmSync(other.index);
+      fs.rmSync(join(other.data, 'headless.pid'), { force: true });
+      const said = rows(other).filter(row => row.participant === 'agent');
+      expect(said.length).toBe(3);
+      expect(said.filter(row => row.metadata.silentHeartbeat)).toEqual([]);
+      if (cut) await startRefused(other, UNKNOWN); else expect(await reselect(other)).toContain(NOTICE);
+    } finally { other.remove(); }
+  };
+  await Promise.all([mixed(false), mixed(true)]);
+}, 60_000);
+
+test('a reply that a Host was cut off sending stays unknown after another start and its silent heartbeat', async () => {
+  recipe(at, { ...HEARTBEAT, publish: 'silent' });
+  fs.rmSync(join(at.root, 'commands'));
+  const cut = at.headless();
+  try {
+    await until('the channel', () => at.read('log').split('"channels/register"').length === 3);
+    arrives(at, 'a', 'First fictional question');
+    await until('the reply', () => published(at) === 2);
+    await Bun.sleep(300);
+  } finally { cut.kill('SIGKILL'); }
+  await cut.exited;
+  fs.rmSync(join(at.data, 'headless.pid'));
+  heartbeatDue(at);
+  const child = at.headless(); // Its index is still there, so it starts as ever.
+  try { await until('the silent heartbeat', () => recorded(at, 'silentHeartbeat'), 20_000); } finally { child.kill('SIGTERM'); }
+  expect(await child.exited).toBe(0);
+  fs.rmSync(at.index);
+  expect(rows(at).filter(row => row.participant === 'agent').map(row => !!row.metadata.silentHeartbeat)).toEqual([false, false, true]);
+  expect(published(at)).toBe(2);
+  await startRefused(at, UNKNOWN, ONLY_TICKS);
+}, 40_000);
+
+test('a reply with no words is refused in words that fit it, since the turn may have spoken before it', async () => {
+  await edit(manager => {
+    add(manager, 'user', 'And this?', {});
+    manager.presentRows([manager.addMessage('agent', [{ type: 'thinking', thinking: 'Nothing to add.' }] as never, { audience: ['agent'], ownRowOf: 'agent' } as never)]);
+  });
+  await refused(at, "a reply of agent's that has no words, and anything the same turn said before it may or may not have reached a channel");
+}, 20_000);
 
 const KEPT = '1 plain-speech segment(s) kept in the transcript (proseRouting=disabled — post to a channel only with an explicit send tool)';
 test('only a receipt that says where all speech arrived, or that none was to be sent, settles a turn', async () => {

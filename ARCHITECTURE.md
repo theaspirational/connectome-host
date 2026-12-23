@@ -551,14 +551,26 @@ became of the reply:
 | `disabled` | The `[delivered]` receipt that says its plain speech was kept in the transcript, and nothing else. |
 | `explicit` | Nothing. The framework records no delivery in this mode, only failures and held drafts, so a reply that arrived looks like one cut off on its way. |
 
+A silent heartbeat's turn posts none of its plain speech in any mode, and gets
+no receipt. Its rows carry `silentHeartbeat` with the resident's own name, only
+if nothing but silent heartbeats woke it, so its last words are settled as they
+are. The resident's last words before those heartbeats still need a row of
+their own, as above: a reply that a Host was cut off sending stays unknown,
+however many heartbeats follow it. A turn that a message woke too is an
+ordinary one.
+
 A reply that failed, wasn't confirmed, or was partly held or suppressed is
 refused, and so is one with no such row: the Host may have died while it sent
 it. The refusal says that the reply may or may not have arrived. Nothing is
-sent again; look for it in the channel. Keep a copy of `sessions.json` for a
-resident with explicit routing: once its last turn ended in a reply, only that
-file selects its session. The same goes for a silent heartbeat's last words,
-which get no receipt, and for a console turn on a Host whose MCPL servers were
-all removed.
+sent again; if it could have gone to a channel, look for it there. Keep a copy
+of `sessions.json` for a resident with explicit routing: once it has replied,
+only that file selects its session, and silent heartbeats since don't change
+that.
+
+Two more refusals are for want of a record, not a sign that something was
+lost. A last reply with no words gets no row, and the same turn may have
+spoken before it. And a console turn on a Host whose MCPL servers were all
+removed gets no row either, while the store still shows that there were some.
 
 An extension's state is known only if the extension is loaded and vouches for
 it (`registerStoreCheck` in `src/extensions.ts`). Bundle-memory does

@@ -16,7 +16,7 @@
 import fs from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { residentContextOptions } from '@animalabs/agent-framework';
+import { residentContextOptions, silentHeartbeatOf } from '@animalabs/agent-framework';
 import type { JsStore } from '@animalabs/chronicle';
 import { ContextManager } from '@animalabs/context-manager';
 import type { StoreCheck } from './extensions.js';
@@ -117,6 +117,13 @@ const failedReply = (metadata: Json): 'to a channel' | 'nowhere' | undefined =>
   metadata.system !== true || metadata.kind !== 'discord-send-failed' ? undefined
     : metadata.channelId === '' && metadata.outcome !== 'unknown' ? 'nowhere' : 'to a channel';
 
+/** Whether a row is what the resident said in a silent heartbeat's turn. The
+ *  framework stamps such a turn's rows with the resident's own name, and only
+ *  if nothing but silent heartbeats woke it. It posts none of the turn's plain
+ *  speech, so it writes no receipt either. */
+const saidInSilence = (row: Row, name: string): boolean =>
+  row.participant === name && silentHeartbeatOf(row.metadata)?.agentName === name;
+
 /** What the store says of where its residents' plain speech could go. */
 interface Routing {
   /** The framework had channels to route to, or a server that could add some. */
@@ -135,23 +142,32 @@ interface Routing {
  * that window's length when the last turn started, which also shows a turn
  * whose input an earlier one had read.
  *
+ * What a silent heartbeat's turn said was never to be posted, so there the
+ * question goes to the resident's last words before it. A reply that a Host
+ * was cut off sending stays unknown, however many heartbeats follow it.
+ *
  * A resident can also stay silent on purpose; the record doesn't tell that
  * from a turn that was cut off, so it counts as unfinished.
  */
 function lastTurn(rows: Row[], name: string, startedAt: number, at: (row: Row) => number | undefined, routing: Routing, remarks: string[]): string | undefined {
-  const uncertain = `ends with a reply of ${name}'s that isn't confirmed to have reached its channel`;
+  const uncertain = `holds a reply of ${name}'s that isn't confirmed to have reached its channel`;
   const finished = (row: Row) => row.participant === name && !holds(row, 'tool_use');
   let receipt = false;
   let nowhere = 0;
+  // Takes in what a row says of a reply before it: whether that leaves the
+  // reply settled, or undefined for a row that isn't about one.
+  const settles = (row: Row): boolean | undefined => {
+    const metadata = metadataOf(row);
+    if (metadata.system === true && metadata.kind === 'delivery-receipt') return accountsForSpeech(row) && (receipt = true);
+    const failed = failedReply(metadata);
+    if (failed === 'nowhere') nowhere += Number(metadata.textLen);
+    return failed ? failed === 'nowhere' : undefined;
+  };
   let last = rows.length - 1;
   for (; last >= 0; last--) {
-    const metadata = metadataOf(rows[last]!);
-    if (metadata.system === true && metadata.kind === 'delivery-receipt') {
-      if (!accountsForSpeech(rows[last]!)) return uncertain;
-      receipt = true;
-    } else if (failedReply(metadata) === 'nowhere') nowhere += Number(metadata.textLen);
-    else if (failedReply(metadata)) return uncertain;
-    else if (!asksNothing(metadata)) break;
+    const known = settles(rows[last]!);
+    if (known === false) return uncertain;
+    if (known === undefined && !asksNothing(metadataOf(rows[last]!))) break;
   }
   const reply = rows[last];
   if (reply && !finished(reply)) {
@@ -159,9 +175,19 @@ function lastTurn(rows: Row[], name: string, startedAt: number, at: (row: Row) =
     return holds(reply, 'tool_result') ? `ends with a tool result that ${name} never went on from` : `ends with input that ${name} never answered`;
   }
   if (startedAt > 0 && !(reply && (at(reply) ?? -1) >= startedAt)) return `shows a turn of ${name}'s that started and has no reply`;
+  const silent = reply !== undefined && saidInSilence(reply, name);
+  let spoken = last;
+  if (silent) {
+    for (; spoken >= 0; spoken--) {
+      const row = rows[spoken]!;
+      if (row.participant === name && !saidInSilence(row, name) && speechLength(row) > 0) break;
+      if (settles(row) === false) return uncertain;
+    }
+  }
+  const said = rows[spoken];
   // The rest of that turn, and what it was asked, back to the reply before.
   let asked = routing.channels;
-  for (let i = last - 1; i >= 0; i--) {
+  for (let i = spoken - 1; i >= 0; i--) {
     const row = rows[i]!;
     const metadata = metadataOf(row);
     if (finished(row) && (at(row) ?? -1) < startedAt) break;
@@ -169,12 +195,18 @@ function lastTurn(rows: Row[], name: string, startedAt: number, at: (row: Row) =
     if (metadata.system !== true && row.participant !== name && typeof metadata.channelId === 'string' && metadata.channelId) asked = true;
   }
   // A part that had no channel says nothing of the parts after it.
-  if (reply && asked && !receipt && !(nowhere > 0 && nowhere === speechLength(reply))) {
-    return `ends with a reply of ${name}'s that may or may not have reached a channel: nothing in the store says which` +
-      `${routing.explicit ? ', as explicit routing records no delivery' : ''}. It wasn't sent again. Look for it in the channel; ` +
+  if (said && asked && !receipt && !(nowhere > 0 && nowhere === speechLength(said))) {
+    const why = `nothing in the store says which${routing.explicit ? ', as explicit routing records no delivery' : ''}`;
+    const which = silent ? `holds a reply of ${name}'s that may or may not have reached a channel: ${why}. ${name} has only spoken in silent heartbeats since`
+      : speechLength(said) ? `ends with a reply of ${name}'s that may or may not have reached a channel: ${why}`
+        : `ends with a reply of ${name}'s that has no words, and anything the same turn said before it may or may not have reached a channel: ${why}`;
+    return `${which}. Nothing was sent again. If it could have gone to a channel, look for it there; ` +
       'only a restored sessions.json selects this session';
   }
-  if (nowhere) remarks.push(`${receipt ? `Part of ${name}'s last reply` : `${name}'s last reply`} had no channel to go to, and is only in the history.`);
+  if (nowhere) {
+    const whose = `${name}'s last reply${silent ? ' before a silent heartbeat' : ''}`;
+    remarks.push(`${receipt ? `Part of ${whose}` : whose} had no channel to go to, and is only in the history.`);
+  }
   return undefined;
 }
 
