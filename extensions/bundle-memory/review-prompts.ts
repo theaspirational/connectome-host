@@ -602,6 +602,12 @@ const specs: Record<string, ReviewPromptSpec> = {
       'time, or decide without it. Rounds left, this one included: {roundsLeft}; the last one must be no_change or plan.',
     vars: ['roundsLeft'],
   },
+  'compaction.unseenSource': {
+    text: 'Host note (compaction): these parts of the source were removed before you saw them and count as unread: {refs}. ' +
+      'Ask for them again with "source", one at a time, if you need them.',
+    vars: ['refs'],
+    required: ['{refs}'],
+  },
 };
 
 export const REVIEW_PROMPT_SPECS: Readonly<Record<string, ReviewPromptSpec>> = Object.freeze(specs);

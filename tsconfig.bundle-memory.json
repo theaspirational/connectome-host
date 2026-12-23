@@ -22,6 +22,7 @@
     "test/bundle-memory-bounded-provenance.test.ts",
     "test/bundle-memory-thinking-binding-exposure.test.ts",
     "test/bundle-memory-review-compaction.test.ts",
+    "test/bundle-memory-gap-review-budget.test.ts",
     "test/bundle-memory-timeline-file.test.ts",
     "test/bundle-memory-timeline-okfy.test.ts",
     "test/bundle-memory-local-reply.test.ts",

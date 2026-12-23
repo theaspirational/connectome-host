@@ -329,6 +329,12 @@ export interface NativeReviewConfig {
    * the one the environment gives beside its key. A route that is not there leaves the gaps open and says
    * why: the agent's own route is never used in its place. Ordinary requests and ordinary Reviews never
    * use this route.
+   *
+   * Its requests have a ceiling of their own (late-budget.ts): the smaller of the Review ceiling (reviewCeilingTokens,
+   * else the agent's context limit) and the window known for the route's model. Another route whose window is not
+   * known runs only with reviewCeilingTokens set: without it nothing is sent, the gaps stay pending (code
+   * route-budget-unknown, one notice), and they are taken once it is set. The ceiling is a local bound: set it to a
+   * size the route really takes, since a provider may refuse a request under it.
    */
   v1GapReviewModel?: string;
   v1GapReviewProvider?: string;
@@ -400,7 +406,10 @@ export interface NativeReviewConfig {
    * check at load still asks for the whole lookup reserve: the installed packages may not be able to fold.
    * Used only where the installed framework and context manager have both functions; elsewhere the option
    * changes nothing. `mode: "ledger"` writes the summary from the Host's pass journal without a model.
-   * Absent or `enabled: false`: every pass as before.
+   * A late Review (v1GapReview) folds its own rounds the same way, by its own route and under its own ceiling; its
+   * opening message, the whole source, is never folded or shortened, and a held turn ends a fold. Its trigger is a share
+   * of the room above that message. A part of the source folded away before it was sent counts as unread.
+   * Absent or `enabled: false`: no pass folds.
    */
   compaction?: NativeReviewCompactionConfig;
   /**

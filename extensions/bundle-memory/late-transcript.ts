@@ -488,7 +488,8 @@ export class LateSourceReader {
   get chars(): number { return this.servedChars; }
   get remainingChars(): number { return Math.max(0, this.limits.totalChars - this.servedChars); }
 
-  page(ref: unknown): { ok: true; page: LateSourcePage } | { ok: false; why: LateSourceRefusal } {
+  /** `maxChars`: the room the caller has for this page, when less than the reader's own limits leave. */
+  page(ref: unknown, maxChars = Number.POSITIVE_INFINITY): { ok: true; page: LateSourcePage } | { ok: false; why: LateSourceRefusal } {
     const match = typeof ref === 'string' ? /^(s\d{1,15}\.\d{1,6})@(\d{1,9})$/.exec(ref) : null;
     if (!match) return { ok: false, why: 'malformed' };
     const cut = this.byRef.get(match[1]!);
@@ -496,7 +497,7 @@ export class LateSourceReader {
     let from = Number(match[2]);
     // Only the omitted part: what is before and after it is in the source already.
     if (from < cut.from || from >= cut.to) return { ok: false, why: 'outside' };
-    const room = Math.min(this.limits.pageChars, this.limits.totalChars - this.servedChars);
+    const room = Math.min(this.limits.pageChars, this.limits.totalChars - this.servedChars, Math.floor(maxChars));
     if (room <= 0) return { ok: false, why: 'limit' };
     if (from > cut.from && isLowSurrogate(cut.text, from)) from--;
     let through = Math.min(cut.to, from + room);
@@ -513,6 +514,19 @@ export class LateSourceReader {
         ...(through < cut.to ? { next: `${cut.ref}@${through}` } : {}),
       },
     };
+  }
+
+  /**
+   * Take back a page that was served and then removed from the pass before the Review was sent it: it was not
+   * read, so it counts neither as evidence nor against what the pass may read. Another serving of it stands.
+   */
+  withdraw(page: LateSourcePage): void {
+    const spans = this.served.get(page.ref.slice(0, page.ref.indexOf('@'))) ?? [];
+    const at = spans.findIndex(([from, through]) => from === page.from && through === page.through);
+    if (at < 0) return;
+    spans.splice(at, 1);
+    this.servedChars -= page.through - page.from;
+    this.pagesServed--;
   }
 
   /** The first character of the omitted part that was not served yet (`cut.to` when all of it was). */

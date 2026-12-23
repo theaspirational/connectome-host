@@ -20,6 +20,8 @@ import * as agentFramework from '@animalabs/agent-framework';
 import * as contextManager from '@animalabs/context-manager';
 import type { ContentBlock, NormalizedMessage, NormalizedRequest, NormalizedResponse } from '@animalabs/membrane';
 import type { ReviewQueryResult, ReviewShowResult } from './okfy.js';
+import type { LateSourcePage } from './late-transcript.js';
+import type { ResolvedNativeReviewCompactionConfig } from './types.js';
 
 /** A message of the folded span, as the compaction chain sees it. */
 export interface CompactionSpanMessage {
@@ -150,6 +152,49 @@ export function foldKeepCounts(rounds: number, keepRecentRounds: number, fits: (
   return counts.length <= MAX_FOLD_ATTEMPTS ? counts : [...counts.slice(0, MAX_FOLD_ATTEMPTS - 1), counts[counts.length - 1]!];
 }
 
+/** The window context-manager knows for a model (membrane's limits table), whether or not a pass can fold. */
+export function knownModelWindowTokens(model: string): number | undefined {
+  const known = (contextManager as unknown as Record<string, unknown>).knownContextTokens;
+  return typeof known === 'function' ? (known as (model: string) => number | undefined)(model) : undefined;
+}
+
+/** The fold of one pass, native or late: AF compactPrivateTail over the pass's own `complete`, as the recipe set it. */
+export function privateTailFold(input: {
+  settings: ResolvedNativeReviewCompactionConfig;
+  compactor: PrivateTailCompactor;
+  pass: Parameters<CompactPrivateTailFn>[0];
+  /** The participant of the pass's own replies, and of the Host. */
+  roundParticipant?: string;
+  noteParticipant: string;
+  windowTokens?: number;
+  prompts: ReviewPrompts;
+}): NativeReviewCompaction {
+  const { settings, compactor, pass, roundParticipant, noteParticipant, windowTokens, prompts } = input;
+  const ledger = async (span: readonly CompactionSpanMessage[], previous: string | undefined, options: {
+    deterministicSummary?: DeterministicSummary;
+  }) => ({ summary: options.deterministicSummary?.(span, previous) ?? '', method: 'journal', model: null });
+  return {
+    triggerFraction: settings.triggerFraction,
+    keepRecentRounds: settings.keepRecentRounds,
+    maxCompactions: settings.maxCompactions,
+    isContextLengthRefusal: (error) => compactor.isContextLengthRefusal?.(error) ?? false,
+    fold: (tail, { keepRecentRounds, previous, journal, signal }) => compactor.compactPrivateTail(pass, tail, {
+      compact: settings.mode === 'ledger' ? ledger : compactor.compactTranscript,
+      keepHead: 1,
+      keepRecentRounds,
+      ...(roundParticipant ? { roundParticipant } : {}),
+      noteParticipant,
+      renderNote: (summary) => renderCompactionNote(summary, prompts),
+      ...(previous ? { previous } : {}),
+      ...(windowTokens !== undefined ? { summarizerContextTokens: windowTokens } : {}),
+      summaryMaxTokens: settings.summaryMaxTokens,
+      deterministicSummary: journal,
+      deterministicFallback: true,
+      ...(signal ? { signal } : {}),
+    }),
+  };
+}
+
 /** The fixed lead of the note that replaces folded rounds. */
 /** The lead of the note, as the Host words it (prompts.compaction.note, without its summary). */
 export const COMPACTION_NOTE_LEAD = DEFAULT_REVIEW_PROMPTS.text('compaction.note', { summary: '' }).trimEnd();
@@ -173,6 +218,8 @@ export function passJournalSummary(entries: {
   evicted: ReadonlySet<string>;
   /** Pages whose latest read found nothing and was removed before the model saw it. */
   unseenAbsent?: ReadonlySet<string>;
+  /** Late pass: the parts of its source read on in the removed rounds; `seen`: a request the model answered carried it. */
+  source?: ReadonlyArray<{ page: LateSourcePage; seen: boolean }>;
   previous?: string;
   maxChars?: number;
 }): string {
@@ -191,7 +238,11 @@ export function passJournalSummary(entries: {
       `${s.exists && entries.evicted.has(s.id) ? '; its text was removed: read it again before updating it' : ''}` +
       `${!s.exists && entries.unseenAbsent?.has(s.id) ? '; you did not see this read: make it again before a plan that needs it' : ''}`);
   }
-  if (entries.queries.length === 0 && entries.shows.length === 0) lines.push('- no searches or reads');
+  for (const { page, seen } of entries.source ?? []) {
+    lines.push(`- source ${page.ref}: characters ${page.from} to ${page.through} of ${page.characters}` +
+      `${seen ? ' read' : '; you did not see this read: ask for it again if you need it'}${page.next ? `; the rest: ${page.next}` : ''}`);
+  }
+  if (entries.queries.length === 0 && entries.shows.length === 0 && !entries.source?.length) lines.push('- no searches or reads');
   const text = lines.join('\n');
   return text.length <= maxChars ? text : `${text.slice(0, maxChars - 1)}…`;
 }

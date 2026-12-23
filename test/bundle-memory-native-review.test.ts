@@ -12784,7 +12784,8 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
     }, 300_000);
 
     // ---- gap-review-1, the late Review's own model and provider.
-    const OTHER = { ...LATE, v1GapReviewProvider: 'openrouter', v1GapReviewModel: 'late-model' };
+    // The window of 'late-model' is in no table: such a route runs only under an explicit Review ceiling.
+    const OTHER = { ...LATE, v1GapReviewProvider: 'openrouter', v1GapReviewModel: 'late-model', reviewCeilingTokens: 100_000 };
     const ROUTE_NOTICE = 'bundle-late-review-route-unavailable';
 
     // gap-review-5: what a late Review is given to read.
@@ -13432,7 +13433,7 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
     }, 240_000);
 
     test('late Review with another model of the agent\'s own provider: the agent\'s own adapter, and the chosen model on the late requests only', async () => {
-      const { h, clock, gap } = await gapScene({ ...LATE, v1GapReviewModel: 'small-model' }, { lateRoute: 'host' });
+      const { h, clock, gap } = await gapScene({ ...LATE, v1GapReviewModel: 'small-model', reviewCeilingTokens: 100_000 }, { lateRoute: 'host' });
       h.scripted.lateReplies.push(json({ action: 'no_change', summary: 'already in the notes', candidates: [] }));
       await idleTick(h, clock);
       expect(lateStatus(h).last).toEqual({ gap: gap.ordinal, outcome: 'recorded' });
@@ -13443,6 +13444,94 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
         late: { gap: gap.ordinal, model: 'small-model', provider: 'anthropic' } });
       expect(h.inferenceErrors).toEqual([]);
       await h.fw.stop();
+    }, 240_000);
+
+    test('late Review on a route of unknown window: nothing is sent and the gap stays pending, untried, with one notice that says what to set; replies go on; a Review ceiling set later is enough', async () => {
+      const { reviewCeilingTokens, ...unbounded } = OTHER;
+      const { h, clock, gap, timeline } = await gapScene(unbounded, { lateRoute: 'stand-in' });
+      const before = h.scripted.calls.length;
+      for (let i = 0; i < 3; i++) await idleTick(h, clock);
+      expect(lateStatus(h)).toEqual({ last: { gap: gap.ordinal, outcome: 'route-unavailable', code: 'route-budget-unknown' }, tried: [] });
+      expect(h.scriptedLate.calls).toEqual([]);
+      expect(h.scripted.calls).toHaveLength(before);
+      expect(h.strategy.getV1Timeline()).toEqual(timeline);
+      const notices = h.boundNotices.filter((n) => n.kind === ROUTE_NOTICE);
+      expect(notices).toHaveLength(1);
+      expect(notices[0]).toMatchObject({ data: { provider: 'openrouter', code: 'route-budget-unknown' } });
+      expect(notices[0]!.message).toContain('Set nativeReview.reviewCeilingTokens');
+      const answered = await realWake(h, 'SIX: an ordinary question while the gap waits.');
+      expect(JSON.stringify(answered.messages)).toContain('SIX: ');
+      expect(h.inferenceErrors).toEqual([]);
+      // The figure is set: the same gap is taken, with nothing cleared by hand.
+      h.coordinator.config.nativeReview.reviewCeilingTokens = reviewCeilingTokens;
+      h.scriptedLate.lateReplies.push(json({ action: 'no_change', summary: 'already in the notes', candidates: [], handoff: 'Ada named Tuesdays.' }));
+      await idleTick(h, clock);
+      expect(lateStatus(h)).toEqual({ last: { gap: gap.ordinal, outcome: 'recorded' }, tried: [gap.ordinal] });
+      expect(h.scriptedLate.calls).toHaveLength(1);
+      expect(h.boundNotices.filter((n) => n.kind === ROUTE_NOTICE)).toHaveLength(1);
+      await h.fw.stop();
+    }, 240_000);
+
+    test('late Review under the known lower window of its own route: a first request over it is not sent, though the configured Review ceiling is far above', async () => {
+      const lower = { ...LATE, v1GapReviewModel: 'claude-haiku-4-5', reviewCeilingTokens: 900_000, outputReserveTokens: 199_000, lookupReserveTokens: 0 };
+      const { h, clock, gap, timeline } = await gapScene(lower, { lateRoute: 'host' });
+      await idleTick(h, clock);
+      expect(lateStatus(h).last).toEqual({ gap: gap.ordinal, outcome: 'failed', code: 'late-source-over-ceiling' });
+      expect(lateRequests(h)).toEqual([]);
+      expect(h.strategy.getV1Timeline()).toEqual(timeline);
+      await h.fw.stop();
+    }, 240_000);
+
+    test('late Review with nativeReview.compaction: over the ceiling of its route it folds its own rounds and goes on in the same pass, every request measured; without the option it stops there, unwritten, and the gap stays open', async () => {
+      const seen: NormalizedRequest[] = [];
+      const observeNormalized = (r: unknown) => { if (JSON.stringify(r).includes(inWire(LATE_REVIEW_LINES[0]!))) seen.push(structuredClone(r) as NormalizedRequest); };
+      const sizes = () => seen.map((r) => estimateNativeRequestTokens(r) + 16_384);
+      const BIG = ['one', 'two', 'three', 'four', 'five'].map((n) => `notes/big-${n}`);
+      const kept = CORRECTED + 'History: earlier Ada said Tuesdays; she corrected it later.\n';
+      let first = 0;
+      for (const [enabled, outcome] of [[false, 'failed'], [true, 'recorded']] as const) {
+        const { h, clock, gap, timeline } = await gapScene({ ...LATE, compaction: { enabled, mode: 'ledger', maxCompactions: 8 } }, { observeNormalized, readBeforeWrite: { maxRounds: 12 } }, {
+          // The fact in a message of its own; the long one beside it is cut and stays unread.
+          four: async (scene) => {
+            await realWake(scene, 'FOUR: Ada says the weekly meeting is on Tuesdays from now on.');
+            await realWake(scene, 'FILL: ' + prose(40_000));
+          },
+        });
+        for (const id of BIG) h.review.seed(id, FRONT + prose(2_800));
+        const writes = h.review.writes.length;
+        if (first === 0) {
+          // The size of the first request, asked under the ordinary ceiling and answered by a failure: the gap is taken again.
+          h.scripted.lateReplies.push(() => { throw new Error('synthetic failure'); });
+          await idleTick(h, clock);
+          first = sizes()[0]!;
+          clock.now += V1_LATE_REQUEST_PAUSE_MS;
+        }
+        seen.length = 0;
+        const ceiling = first + 12_000;
+        h.coordinator.config.nativeReview.reviewCeilingTokens = ceiling;
+        h.scripted.lateReplies.splice(0, h.scripted.lateReplies.length,
+          ...BIG.map((id) => json({ action: 'lookup', summary: 's', candidates: [], queries: [{ text: id }], shows: [id] })),
+          json({ action: 'lookup', summary: 's', candidates: [], queries: [{ text: 'weekly meeting' }], shows: [MEET] }), planMeet(h, kept));
+        await idleTick(h, clock);
+        h.scripted.lateReplies.length = 0;
+        expect(lateStatus(h).last).toEqual({ gap: gap.ordinal, outcome, ...(enabled ? {} : { code: 'late-round-exceeds-ceiling' }) });
+        for (const size of sizes()) expect(size).toBeLessThanOrEqual(ceiling);
+        const added = h.review.writes.slice(writes);
+        if (enabled) {
+          expect(seen.length).toBeGreaterThan(5);
+          expect(JSON.stringify(seen.at(-1)!.messages)).toContain('earlier rounds of this private pass were removed');
+          expect(added.map((w) => w.id)).toEqual([MEET]);
+          expect(h.review.noteBody(MEET)).toBe(kept);
+          const entry = h.strategy.getV1Timeline().at(-1)!;
+          expect(entry).toMatchObject({ late: { gap: gap.ordinal, incomplete: true, unread: { texts: 1 } } });
+          expect(entry.kind === 'credited' && entry.summary).toContain('NOT CLOSED');
+        } else {
+          expect(added).toEqual([]);
+          expect(h.strategy.getV1Timeline()).toEqual(timeline);
+        }
+        expect(h.inferenceErrors).toEqual([]);
+        await h.fw.stop();
+      }
     }, 240_000);
 
     test('late Review whose configured route is not there: no request to any provider, the gap stays open with the reason in the status and in one notice, nothing goes by the agent\'s route in its place, and the resident works as before', async () => {

@@ -83,7 +83,10 @@ import {
   type ReviewStartReason,
 } from './notices/review-start-notice.js';
 import { MAX_REVIEW_WRITE_JOURNAL_OPS } from './types.js';
-import { compactionWindowTokens, renderCompactionNote, type CompactionSpanMessage, type NativeReviewCompaction } from './review-compaction.js';
+import { compactionWindowTokens, knownModelWindowTokens, privateTailFold, type NativeReviewCompaction } from './review-compaction.js';
+import {
+  LATE_BUDGET_UNKNOWN, LATE_REVIEW_ASSISTANT_PARTICIPANT, lateFoldComplete, lateRouteWindowTokens, resolveLateCeiling,
+} from './late-budget.js';
 import {
   computeReviewPrefixDigest,
   findReviewableFrontier,
@@ -3426,29 +3429,15 @@ export class BundleMemoryStrategy implements ContextStrategy {
       compactor.knownContextTokens,
       ceiling.ok ? ceiling.ceilingTokens : undefined,
     );
-    const ledger = async (span: readonly CompactionSpanMessage[], previous: string | undefined, options: {
-      deterministicSummary?: (span: readonly CompactionSpanMessage[], previous: string | undefined) => string;
-    }) => ({ summary: options.deterministicSummary?.(span, previous) ?? '', method: 'journal', model: null });
-    return {
-      triggerFraction: settings.triggerFraction,
-      keepRecentRounds: settings.keepRecentRounds,
-      maxCompactions: settings.maxCompactions,
-      isContextLengthRefusal: (error) => compactor.isContextLengthRefusal?.(error) ?? false,
-      fold: (tail, { keepRecentRounds, previous, journal, signal }) => compactor.compactPrivateTail(pass, tail, {
-        compact: settings.mode === 'ledger' ? ledger : compactor.compactTranscript,
-        keepHead: 1,
-        keepRecentRounds,
-        ...(prefix.assistantParticipant ? { roundParticipant: prefix.assistantParticipant } : {}),
-        noteParticipant: NATIVE_REVIEW_HOST_PARTICIPANT,
-        renderNote: (summary) => renderCompactionNote(summary, this.coordinator.reviewPrompts),
-        ...(previous ? { previous } : {}),
-        ...(windowTokens !== undefined ? { summarizerContextTokens: windowTokens } : {}),
-        summaryMaxTokens: settings.summaryMaxTokens,
-        deterministicSummary: journal,
-        deterministicFallback: true,
-        ...(signal ? { signal } : {}),
-      }),
-    };
+    return privateTailFold({
+      settings,
+      compactor,
+      pass,
+      ...(prefix.assistantParticipant ? { roundParticipant: prefix.assistantParticipant } : {}),
+      noteParticipant: NATIVE_REVIEW_HOST_PARTICIPANT,
+      ...(windowTokens !== undefined ? { windowTokens } : {}),
+      prompts: this.coordinator.reviewPrompts,
+    });
   }
 
   /**
@@ -5301,6 +5290,9 @@ export class BundleMemoryStrategy implements ContextStrategy {
    *   finished (a plan cut short would stop Memory Review for reconciliation).
    * - Its rounds by the agent's own route still wait at the framework's gate while the resident's provider
    *   request is in flight (AF's auxiliary admission); a round already sent is not touched.
+   * - Every request of it, a fold's summary calls included, is measured with its output reserve against the
+   *   ceiling of its own route right before it is sent, and one over it is not sent (late-budget.ts). A route
+   *   nothing bounds gets no request: the gap stays pending, untried, until a figure is configured.
    * - Its writes meet the resident's own only in OKFy: each carries the digest the pass read as its base,
    *   and OKFy refuses one whose note has moved. Such a pass records nothing and sends that write never
    *   again; the gap is taken again later (V1_LATE_CONFLICT_ATTEMPTS), by a new pass that reads and decides
@@ -5330,6 +5322,20 @@ export class BundleMemoryStrategy implements ContextStrategy {
     }
     const membrane = route.kind === 'own' ? route.membrane : ctx.membrane;
     const model = route.kind === 'own' ? route.model : this.model;
+    // What this route may be sent (late-budget.ts). Not known: nothing is sent and no attempt is counted; the gap
+    // stays pending and is looked at again after the pause, so a configured figure is enough to go on.
+    const ceilingTokens = resolveLateCeiling({
+      agentRoute: route.kind === 'agent' || (route.ownAdapter === true && model === this.model),
+      ...(this.config.nativeReview.reviewCeilingTokens !== undefined ? { reviewCeilingTokens: this.config.nativeReview.reviewCeilingTokens } : {}),
+      configuredLimitTokens: this.coordinator.getConfiguredContextLimitTokens(),
+      routeWindowTokens: lateRouteWindowTokens(route, model, knownModelWindowTokens),
+    });
+    if (ceilingTokens === null) {
+      this.v1LateLast = { gap: gap.ordinal, outcome: 'route-unavailable', code: LATE_BUDGET_UNKNOWN };
+      this.v1LateNotBefore = startedAt + V1_LATE_PAUSE_MS;
+      this.coordinator.reportLateReviewBudgetUnknown(route.kind === 'own' ? route.provider : 'the agent\'s provider', LATE_BUDGET_UNKNOWN);
+      return;
+    }
     let entries: V1TimelineEntry[];
     let all: StoredMessage[];
     try {
@@ -5432,6 +5438,24 @@ export class BundleMemoryStrategy implements ContextStrategy {
       return { ok: true };
     };
 
+    // nativeReview.compaction: the pass folds its own later rounds by its own route, under the same ceiling and gate.
+    const settings = this.config.nativeReview.compaction;
+    const compactor = this.coordinator.privateTailCompactor;
+    const compaction = settings && compactor ? privateTailFold({
+      settings,
+      compactor,
+      pass: {
+        base: { messages: [], assistantParticipant: LATE_REVIEW_ASSISTANT_PARTICIPANT, config: { model, maxTokens: V1_LATE_MAX_TOKENS } },
+        complete: lateFoldComplete({
+          membrane, signal: abort.signal, ceilingTokens, estimateRequestTokens: this.nativeRequestEstimator, proceed: () => gate(true).ok,
+        }),
+      },
+      roundParticipant: LATE_REVIEW_ASSISTANT_PARTICIPANT,
+      noteParticipant: NATIVE_REVIEW_HOST_PARTICIPANT,
+      windowTokens: ceilingTokens,
+      prompts: this.coordinator.reviewPrompts,
+    }) : undefined;
+
     let written: string | undefined;
     let pause = V1_LATE_PAUSE_MS;
     this.v1LateAbort = abort;
@@ -5461,6 +5485,10 @@ export class BundleMemoryStrategy implements ContextStrategy {
       lateSource: sourceReader,
       late: {
         transcript: source.text, maxTokens: V1_LATE_MAX_TOKENS, signal: abort.signal,
+        ceilingTokens,
+        outputReserveTokens: effectiveNativeOutputReserveTokens(this.config.nativeReview.outputReserveTokens, V1_LATE_MAX_TOKENS),
+        estimateRequestTokens: this.nativeRequestEstimator,
+        ...(compaction ? { compaction } : {}),
       },
       writeOrigin: { trigger: 'gap', gap: gap.ordinal, fromSequence: gap.fromSequence, throughSequence: gap.throughSequence },
       ...(this.config.nativeReview.v1TimelineFiles && !this.v1TimelineOff ? { timelineFile: { session: this.v1TimelineSession(), branch: this.branch ?? '' } } : {}),

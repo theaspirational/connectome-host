@@ -1,0 +1,18 @@
+- `nativeReview.v1GapReview`: a late Review measures every request it assembles, with its output reserve, against the
+  ceiling of its own route before it sends it, and never sends one over it. The ceiling is the smaller of the Review
+  ceiling (`nativeReview.reviewCeilingTokens`, else `contextBudgetTokens`) and the window known for the route's model.
+  Before, nothing was measured. A source that does not fit is not shortened for it: the pass ends with
+  `late-source-over-ceiling`, a later round with `late-round-exceeds-ceiling`, and the gap stays open.
+- **Compatibility**: with `v1GapReviewProvider` or `v1GapReviewModel` naming a route whose window the Host does not know
+  (any provider but Anthropic's own API, or a model outside membrane's table), a recipe must now set
+  `nativeReview.reviewCeilingTokens`. Without it no late Review runs: the agent's own limit does not stand in for the
+  route's. One notice says so (`route-budget-unknown`), ordinary replies go on, no attempt is counted, and the gaps are
+  taken once the figure is set. The option also bounds the ordinary Reviews. It is a local bound and no proof that the
+  provider takes a request of that size.
+- `nativeReview.compaction` (off unless a recipe enables it) now covers the late Review: it folds its own later rounds by
+  its own route and goes on in the same pass, and sends a round the provider refused as too long again once. Its opening
+  message stays whole. A held turn ends a fold, and nothing of it is used. Parts of the source it read stay read when
+  they are folded later; a part or a search folded away before it was sent counts as not read, so no write rests on it
+  and the gap is not closed on it. Its read-call cap then counts each lookup.
+- A late Review's page of cut source text is no longer than the ceiling has room for; its `next` names the rest. New review
+  text: `compaction.unseenSource`.
