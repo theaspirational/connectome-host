@@ -12,6 +12,8 @@ export interface SessionMeta {
   createdAt: string;
   lastAccessedAt: string;
   messageCount?: number;
+  /** Only between first selection and installation, never a second selection. */
+  pendingCreation?: { kind: 'first-chronicle-v1'; sha256: string };
 }
 
 export interface SessionIndex {
@@ -65,7 +67,7 @@ function noStoreWords(dir: string, look: StoreLook, reason: string): string {
   switch (look.kind) {
     case 'start':
       return `Session "${look.session.name}" [${look.session.id}] wasn't started: its store directory, ${dir}, ` +
-        `${found} ${ways('start again', 'the session is to begin empty', 'begins that session with no past')}`;
+        `${found} Check the mount and restore the store before starting again.`;
     case 'switch':
       return `Session "${look.session.name}" [${look.session.id}] wasn't switched to, and the session that runs goes ` +
         `on: its store directory, ${dir}, ${found} ` +
@@ -224,9 +226,21 @@ export class SessionManager {
     return randomBytes(4).toString('hex');
   }
 
+  // Reserve IDs even for interrupted, *unselected* creations. A sidecar
+  // alone also owns its name: never inherit its import identity.
+  unusedId(index: SessionIndex): string {
+    for (let attempt = 0; attempt < 32; attempt++) {
+      const id = this.generateId();
+      if (!Object.hasOwn(index.sessions, id) && !Object.values(index.sessions).some(meta => meta.id === id)
+        && [id, `.new-${id}`, `${id}.import-source.json`].every(name =>
+          !lstatSync(join(this.sessionsDir, name), { throwIfNoEntry: false }))) return id;
+    }
+    throw new Error('Could not allocate an unused session ID');
+  }
+
   createSession(name?: string, { select = true } = {}): SessionMeta {
     const index = this.forChange();
-    const id = this.generateId();
+    const id = this.unusedId(index);
     const now = new Date().toISOString();
 
     const session: SessionMeta = {
@@ -342,7 +356,7 @@ export class SessionManager {
     const refused = noStoreRefusal(legacyStorePath, { kind: 'legacy' });
     if (refused !== null) throw new StartRefusal(refused);
 
-    const id = this.generateId();
+    const id = this.unusedId(this.load());
     const now = new Date().toISOString();
 
     mkdirSync(this.sessionsDir, { recursive: true, mode: PRIVATE_DIR_MODE });

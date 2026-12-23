@@ -59,7 +59,7 @@ import { SettingsModule } from './modules/settings-module.js';
 import { AgentFramework, WorkspaceModule, resolveTimeZone, HistoryModule, type ErrorPolicy, type Module } from '@animalabs/agent-framework';
 import { resolve, join, basename } from 'node:path';
 import { appendFile, mkdir, stat, rename } from 'node:fs/promises';
-import { readFileSync, existsSync, mkdirSync } from 'node:fs';
+import { readFileSync, existsSync } from 'node:fs';
 import { SubagentModule } from './modules/subagent-module.js';
 import { historyModuleOptions, assertSemanticSearchRegistered } from './history-semantic.js';
 import { LessonsModule } from './modules/lessons-module.js';
@@ -95,7 +95,8 @@ import { openReadlineTerminal, type ReadlineTerminal, type ShownPrompt } from '.
 import { opsAlertLine, opsAlertOf, type OpsAlertEntry } from './state/ops-alerts.js';
 import { TURN_SETTLED_TRACES } from './state/turn-trace.js';
 import { readHostVersions, setCallLogPath, type HostVersions } from './bug-report.js';
-import { SessionManager, noStoreRefusal } from './session-manager.js';
+import type { SessionManager } from './session-manager.js';
+import { prepareDataDirectory, startSession } from './session-start.js';
 import { startFramework } from './start-framework.js';
 import { stopAfterFailedSetup } from './stop-after-failed-setup.js';
 import { stopFramework } from './stop-framework.js';
@@ -104,7 +105,6 @@ import { installCommandAt } from './update/install-command-name.js';
 import { childrenFilePath, trialPlaces } from './update/contract.js';
 import { hostUpdate, hostVersionOf } from './update/update.js';
 import { armTrialLog } from './update/trial-log.js';
-import { PRIVATE_DIR_MODE } from './update/data-swap.js';
 import { HOST_PACKAGE_JSON } from './bun-floor-check.js';
 import { switchLeftForStop, switchSessionSteps } from './session-switch.js';
 import { resolveAgentName } from './agent-name.js';
@@ -1021,8 +1021,7 @@ async function main() {
   if (installHere !== null) armTrialLog(installHere);
   const modelFactsFile = join(config.dataDir, 'model-facts.json');
   try {
-    // mkdirSync's mode applies only to the directories it creates.
-    mkdirSync(config.dataDir, { recursive: true, mode: PRIVATE_DIR_MODE });
+    prepareDataDirectory(config.dataDir, installHere !== null || process.env.CONNECTOME_SUPERVISED === '1');
   } catch (err) {
     console.error(`The host can't make its data directory ${resolve(config.dataDir)}, so it stops: ${err instanceof Error ? err.message : String(err)}`);
     console.error('Set DATA_DIR to a path where this user has or can make a directory, or fix what the error names.');
@@ -1322,13 +1321,20 @@ async function main() {
         (record) => callLedger!.record(record),
       );
 
-  const sessionManager = new SessionManager(config.dataDir);
-  sessionManager.migrateIfNeeded();
-
-  let activeSession = sessionManager.getActiveSession();
-  if (!activeSession) {
-    activeSession = sessionManager.createSession();
+  // Establish the trial boundary before any Chronicle create, probe or
+  // legacy migration, not just before the framework's open.
+  let placesForTrial: string[] | null = null;
+  let checkStore = (_path: string): void => {};
+  if (installHere !== null) {
+    const install = installHere;
+    const current = currentForStart(install.root);
+    if (current !== null && current !== install.release) {
+      const places = placesOnTrial(current, () => trialPlaces(install.root));
+      placesForTrial = places;
+      checkStore = path => checkActiveStore(path, current, places);
+    }
   }
+  const { manager: sessionManager, session: activeSession } = startSession(config.dataDir, checkStore);
 
   const resolved = resolveAgentName({
     explicit: recipe.agent.name,
@@ -1393,17 +1399,6 @@ async function main() {
   });
 
   const storePath = sessionManager.getStorePath(activeSession.id);
-  const noStore = noStoreRefusal(storePath, { kind: 'start', session: activeSession });
-  if (noStore !== null) throw new StartRefusal(noStore);
-  let placesForTrial: string[] | null = null;
-  if (installHere !== null) {
-    const install = installHere;
-    const current = currentForStart(install.root);
-    if (current !== null && current !== install.release) {
-      placesForTrial = placesOnTrial(current, () => trialPlaces(install.root));
-      checkActiveStore(storePath, current, placesForTrial);
-    }
-  }
   let appForAlerts: AppContext | null = null;
   const queuedAlerts: Array<[string, string, Record<string, unknown>]> = [];
   const credentialSource = anthropicCredentials ?? codexAdapter?.credentialSource() ?? null;

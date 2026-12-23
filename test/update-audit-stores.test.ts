@@ -966,7 +966,7 @@ describe('the store audit', () => {
     expect(first.status).toBe(0);
     expect(first.lines).toEqual([
       `${stores[0]} (agents/agent): opens`,
-      `${stores[1]} (agents/agent): the index lists its session, and no store is there; a start makes an empty one`,
+      `${stores[1]} (agents/agent): the index lists its session, and no store is there`,
     ]);
     const manager = new SessionManager(dir);
     const index = manager.load();
@@ -2445,7 +2445,7 @@ describe('which stores an audit opens, by where they lie', () => {
       const { status, lines } = await audit([linked], options);
       expect(status, lines.join('\n')).toBe(0);
       expect(lines.sort()).toEqual([
-        `${missing} (agents/agent): the index lists its session, and no store is there; a start makes an empty one`,
+        `${missing} (agents/agent): the index lists its session, and no store is there`,
         `${present} (agents/agent): opens`,
       ].sort());
     }

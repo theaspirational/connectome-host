@@ -81,9 +81,7 @@ function makeUsedStore(dir: string): void {
 
 const startWords = (session: { name: string; id: string }, dir: string, reason: string) =>
   `Session "${session.name}" [${session.id}] wasn't started: its store directory, ${dir}, is there, and no store ` +
-  `opened in it (${reason}). Nothing was written there. If that directory is on a volume, check that the volume ` +
-  'is mounted, and start again. If no store is there and the session is to begin empty, remove that directory, ' +
-  'and start again: the resident then begins that session with no past.';
+  `opened in it (${reason}). Nothing was written there. Check the mount and restore the store before starting again.`;
 
 const switchWords = (session: { name: string; id: string }, dir: string, reason: string) =>
   `Session "${session.name}" [${session.id}] wasn't switched to, and the session that runs goes on: its store ` +
@@ -162,7 +160,7 @@ describe('a start', () => {
     }, 60_000);
   }
 
-  test('on a new data directory, again on its store, and on an indexed session with no directory, starts', async () => {
+  test('starts on a new data directory and again on its store; refuses a missing indexed store', async () => {
     const data = join(root, 'data');
     const first = await start(data);
     expect(first.reachedSocket).toBe(true);
@@ -175,8 +173,8 @@ describe('a start', () => {
     const fresh = sessions.createSession();
     const freshDir = sessions.getStorePath(fresh.id);
     expect(existsSync(freshDir)).toBe(false);
-    expect((await start(data)).reachedSocket).toBe(true);
-    expect(existsSync(join(freshDir, 'MANIFEST'))).toBe(true);
+    expect((await start(data)).reachedSocket).toBe(false);
+    expect(existsSync(freshDir)).toBe(false);
   }, 120_000);
 
   test("on a session whose store path can't be looked at, since sessions/ is a file, is refused, and nothing is written there", async () => {
@@ -186,11 +184,9 @@ describe('a start', () => {
     const dir = sessions.getStorePath(session.id);
     rmSync(join(data, 'sessions'), { recursive: true });
     writeFileSync(join(data, 'sessions'), 'not a directory');
-    const reason = chronicleReason(dir);
-
     const { exitCode, stderr, reachedSocket } = await start(data);
 
-    expect(stderr).toBe(`${startWords(session, dir, reason)}\n`);
+    expect(stderr).toContain("isn't a plain directory");
     expect(exitCode).toBe(1);
     expect(reachedSocket).toBe(false);
     expect(readFileSync(join(data, 'sessions'), 'utf8')).toBe('not a directory');

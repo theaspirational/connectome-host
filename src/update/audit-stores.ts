@@ -36,6 +36,7 @@ import { fleetChildDataDir, fleetChildEnv, spawnErrorText } from '../modules/fle
 import { checkOwnSettings, type OperatorRecipe } from '../own-settings.js';
 import { DEFAULT_RECIPE, envText, loadRecipeDetailed, loadSavedRecipeDetailed, recipeModel, savedRecipePath, type Recipe } from '../recipe.js';
 import { SessionManager } from '../session-manager.js';
+import { checkAuditLayout } from '../session-start.js';
 import {
   childrenFilePath, isChildEntry, ITEM_UPDATE_DIR, readRecord, realOrResolved, writeJsonAtomic, type ChildrenFile,
 } from './contract.js';
@@ -237,6 +238,7 @@ interface Directory {
   stores: string[];
   names: string[];
   indexed: boolean;
+  active?: string;
   as: (name: string) => Resident;
 }
 
@@ -345,8 +347,12 @@ export async function auditStores(dataDirs: string[], say: Say, options: AuditOp
           } else if (outcome.unaudited !== undefined) {
             tell(`Couldn't audit ${store}: ${outcome.unaudited}`, true);
           } else if (outcome.absent) {
-            const listed = resident.indexed ? 'the index lists its session, and ' : '';
-            tell(`${store} (${here.namespace}): ${listed}no store is there; a start makes an empty one`);
+            if (store === resident.active) {
+              tell(`Couldn't audit ${store}: the selected store is missing; check the mount and restore it`, true);
+            } else {
+              const reason = resident.indexed ? 'the index lists its session, and no store is there' : 'no legacy store is there';
+              tell(`${store} (${here.namespace}): ${reason}`);
+            }
             break;
           } else {
             tell(`${store} (${here.namespace}): opens`);
@@ -920,6 +926,7 @@ async function residentOf(dataDir: string, read: RecipeRead, loaded?: ExtensionR
   } catch (error) {
     throw new Error(`its session index, sessions.json, can't be read: ${oneLine(error)}`);
   }
+  checkAuditLayout(dataDir, index, indexed);
   const nameOf = (id?: string): string => resolveAgentName({
     explicit: recipe.agent.name,
     sidecar: id === undefined ? undefined : sessions.getImportSource(id)?.agentName,
@@ -940,6 +947,7 @@ async function residentOf(dataDir: string, read: RecipeRead, loaded?: ExtensionR
     stores,
     names,
     indexed,
+    active: indexed && index.activeSessionId ? sessions.getStorePath(index.activeSessionId) : undefined,
     as: (name) => {
       const options = residentContextOptions(name);
       // Under the persistent reader, the subconscious's own namespace, with

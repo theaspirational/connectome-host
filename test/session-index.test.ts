@@ -65,6 +65,7 @@ function seed() {
   const next = sessions.createSession('Next 👋');
   const old = sessions.createSession('Old');
   JsStore.openOrCreate({ path: sessions.getStorePath(next.id) }).close();
+  JsStore.openOrCreate({ path: sessions.getStorePath(old.id) }).close();
   const original = sessions.load();
   original.sessions[next.id]!.lastAccessedAt = '2000-01-01T00:00:00.000Z';
   original.sessions[old.id]!.messageCount = 42;
@@ -335,14 +336,16 @@ test('fresh allocation: after rename a restart takes that exact session', async 
   const interrupted = await host('/session', 'after:rename');
   expect(interrupted.signal).toBe('SIGKILL');
   expect(interrupted.err).toContain('index-step after:rename');
-  const bytes = read();
+  const pending = sessions.load();
   const active = sessions.getActiveSession()!;
+  expect(active.pendingCreation?.kind).toBe('first-chronicle-v1');
   expect(active.name).toBe('Session 1');
   expect(sessions.listSessions()).toHaveLength(1);
   const restart = await host('/session');
   expect(restart.code, restart.err).toBe(0);
   expect(restart.out).toContain('ID: ' + active.id);
-  expect(read()).toBe(bytes);
+  delete pending.sessions[active.id]!.pendingCreation;
+  expect(read()).toBe(encoded(pending));
 }, 25_000);
 
 test('explicit data path: new, rename, switch by name and delete leave only the selected session', async () => {
