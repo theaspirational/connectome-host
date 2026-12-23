@@ -141,9 +141,10 @@ function jsonTokens(value: unknown): number {
  * `responsesInput`: the request goes out through membrane's
  * OpenAIResponsesFormatter (coordinator.responsesInput). Tool declarations
  * and messages are then counted as that formatter sends them, each part at
- * the pinned rate of its kind (responsesToolTokens, responsesMessageTokens).
- * What it does not send, or sends in a form with no measured rate (an image,
- * an unknown item), is counted as without it.
+ * the pinned rate of its kind (responsesToolTokens, responsesMessageTokens):
+ * no part lowers the rate of the one beside it. What it does not send, or
+ * sends in a form with no measured rate (an image, an unknown item), is
+ * counted no lower than without it.
  */
 export function estimateNativeRequestTokens(
   request: Pick<NormalizedRequest, 'system' | 'tools' | 'messages'>,
@@ -192,25 +193,36 @@ function sentStringTokens(text: string, pinned: (text: string) => number): numbe
 
 /**
  * One Responses input item: its framing as JSON and the string it carries at
- * the rate of its kind, or the whole item as JSON where that is less (prose
- * in a tool result) or the item is of another kind.
+ * the rate of its kind; an item of another kind, whole as JSON. A call's
+ * arguments and a tool's output are at the JSON rate whatever they hold, as
+ * in the store: the estimator's probe reads the first 2,000 characters only,
+ * and prose there says nothing of the rows after it.
  */
 function responsesItemTokens(item: unknown): number {
-  const whole = jsonTokens(item);
-  const { type, encrypted_content: cipher, arguments: args, output, content } = item as Record<string, unknown>;
+  const { type, encrypted_content: cipher, arguments: args, output, content } = (item ?? {}) as Record<string, unknown>;
   const framing = (blanked: object) => jsonTokens({ ...(item as object), ...blanked });
-  let parts = whole;
   if (type === 'reasoning' && typeof cipher === 'string' && BASE64.test(cipher)) {
-    parts = framing({ encrypted_content: '' }) + Math.ceil(cipher.length / REASONING_CIPHER_CHARS_PER_TOKEN);
-  } else if (type === 'function_call' && typeof args === 'string') {
-    parts = framing({ arguments: '' }) + sentStringTokens(args, jsonTokenEstimator);
-  } else if (type === 'function_call_output' && typeof output === 'string') {
-    parts = framing({ output: '' }) + sentStringTokens(output, jsonTokenEstimator);
-  } else if (type === 'message' && Array.isArray(content) && content.every(isTextPart)) {
-    parts = content.reduce<number>((sum, part) => sum + sentStringTokens(part.text, defaultTokenEstimator),
-      framing({ content: content.map((part) => ({ ...part, text: '' })) }));
+    return framing({ encrypted_content: '' }) + Math.ceil(cipher.length / REASONING_CIPHER_CHARS_PER_TOKEN);
   }
-  return Math.min(parts, whole);
+  if (type === 'function_call' && typeof args === 'string') {
+    return framing({ arguments: '' }) + sentStringTokens(args, jsonTokenEstimator);
+  }
+  if (type === 'function_call_output' && typeof output === 'string') {
+    return framing({ output: '' }) + sentStringTokens(output, jsonTokenEstimator);
+  }
+  if (type === 'message' && Array.isArray(content) && content.every(isTextPart)) {
+    return textTokens(content) + framing({ content: blankText(content) });
+  }
+  return jsonTokens(item);
+}
+
+/** Each text at the rate of its own content. */
+function textTokens(parts: ReadonlyArray<{ text: string }>): number {
+  return parts.reduce((sum, { text }) => sum + sentStringTokens(text, defaultTokenEstimator), 0);
+}
+
+function blankText<T extends { text: string }>(parts: readonly T[]): T[] {
+  return parts.map((part) => ({ ...part, text: '' }));
 }
 
 function isTextPart(part: unknown): part is { type: string; text: string } {
@@ -232,46 +244,60 @@ function sentWhole(message: NormalizedMessage, block: ContentBlock): boolean {
   }
 }
 
+/** A text block with no provider item of its own. */
+function isPlainText(block: ContentBlock): block is Extract<ContentBlock, { type: 'text' }> {
+  return block.type === 'text' && typeof block.text === 'string' && !(block as { rawItem?: unknown }).rawItem;
+}
+
 /**
  * One message as the Responses formatter sends it: the formatter's own items
  * for the blocks it sends whole (responsesItemTokens). An item several blocks
  * share goes out, and is counted, once a message; the participant and the
  * metadata do not go out. A message's other blocks (an image, thinking, an
- * unknown block) are counted as serialized JSON with the message's framing,
- * and a message that replays imported items from its metadata is counted
- * whole that way. Never more than the whole message as JSON.
+ * unknown block), and a message that replays imported items from its metadata,
+ * are counted as serialized JSON (fallbackTokens).
+ *
+ * The parts add up: none is capped by the JSON of the whole message, whose
+ * one rate is that of its opening. Only the framing of a message of plain
+ * text is, at the message's own where that is shorter than the item's.
  */
 function responsesMessageTokens(message: NormalizedMessage): number {
-  const whole = jsonTokens(message);
-  const sent = Array.isArray(message.metadata?.[OPENAI_RESPONSES_ITEMS_METADATA_KEY])
-    ? []
-    : message.content.filter((block) => sentWhole(message, block));
-  if (sent.length === 0) return whole;
+  const imported = message.metadata?.[OPENAI_RESPONSES_ITEMS_METADATA_KEY];
+  if (Array.isArray(imported)) {
+    return Math.max(jsonTokens(message), imported.reduce<number>((sum, item) => sum + responsesItemTokens(item), 0));
+  }
+  const { content } = message;
+  const sent = content.filter((block) => sentWhole(message, block));
+  if (sent.length === 0) return fallbackTokens(message);
   let tokens = 0;
   for (const item of responsesItems(message, sent)) tokens += responsesItemTokens(item);
-  if (sent.length < message.content.length) {
-    const counted = new Set(sent);
-    tokens += jsonTokens({ ...message, content: message.content.filter((block) => !counted.has(block)) });
+  if (content.every(isPlainText)) {
+    return Math.min(tokens, textTokens(content) + jsonTokens({ ...message, content: blankText(content) }));
   }
-  return Math.min(tokens, whole);
+  const rest = content.filter((block) => !sent.includes(block));
+  return rest.length === 0 ? tokens : tokens + fallbackTokens({ ...message, content: rest });
 }
 
 /**
- * Tool declarations as the Responses formatter and adapter send them: every
- * description at the rate of its own content, the rest of the declaration at
- * the JSON rate. How the provider shows the model a declaration is not
- * visible here, so its JSON, escaping included, stays counted in full. Never
- * more than the whole list as JSON.
+ * Blocks with no measured rate: the message as JSON, at the rate of its
+ * opening, or each block (each part of a tool result) at the rate of its own
+ * where that is more: dense content is not discounted for prose before it.
+ */
+function fallbackTokens(message: NormalizedMessage): number {
+  const parts = message.content.flatMap((block): unknown[] =>
+    block.type === 'tool_result' && Array.isArray(block.content) ? block.content : [block]);
+  return Math.max(jsonTokens(message), parts.reduce<number>((sum, part) => sum + jsonTokens(part), 0));
+}
+
+/**
+ * Tool declarations as the Responses formatter and adapter send them, all of
+ * it at the JSON rate, descriptions too: how the provider shows the model a
+ * declaration is not visible here, nothing measured gives its descriptions a
+ * rate of their own, and the store prices tool definitions the same way.
  */
 function responsesToolTokens(tools: NonNullable<NormalizedRequest['tools']>): number {
   const sent = responsesFormatter.buildMessages([], { participantMode: 'multiuser', assistantParticipant: '', tools }).nativeTools ?? [];
-  let descriptions = 0;
-  const declarations = JSON.stringify(sent.map((tool) => ({ ...(tool as object), strict: false })), (key, value: unknown) => {
-    if (key !== 'description' || typeof value !== 'string') return value;
-    descriptions += defaultTokenEstimator(JSON.stringify(value).slice(1, -1));
-    return '';
-  });
-  return Math.min(jsonTokenEstimator(declarations) + descriptions, jsonTokens(tools));
+  return jsonTokenEstimator(JSON.stringify(sent.map((tool) => ({ ...(tool as object), strict: false }))));
 }
 
 export type RequestTokenEstimator = (request: Pick<NormalizedRequest, 'system' | 'tools' | 'messages'>) => number;

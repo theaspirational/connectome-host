@@ -2,9 +2,10 @@
  * The bundle-memory request estimate (estimateNativeRequestTokens) against
  * membrane's own formatters: over a Responses provider each item the
  * formatter sends is counted once, its string at the pinned rate of its kind
- * (reasoning at a rate of its own), tool declarations likewise; every other
- * route, and everything the formatter does not send or that has no measured
- * rate, is counted as whole serialized JSON. Fictional text only.
+ * (reasoning at a rate of its own), tool declarations likewise, whatever
+ * stands beside it; every other route is counted as whole serialized JSON, and
+ * what the formatter does not send or that has no measured rate, no lower.
+ * Fictional text only.
  */
 import { afterEach, describe, expect, test } from 'bun:test';
 import { mkdirSync, mkdtempSync, rmSync } from 'node:fs';
@@ -45,13 +46,11 @@ const reasoning = { type: 'redacted_thinking', data: CIPHER, rawItem: reasoningI
 const reply = { type: 'text', text: PROSE, rawItem: textItem };
 const call = { type: 'tool_use', id: 'call_1', name: 'lookup', input: { q: PROSE }, rawItem: callItem };
 
-/** What each item counts: its framing as JSON, and its string at the rate of its kind; prose at 2.9 either way. */
-const textPrice = (item: typeof textItem) => Math.min(price(item),
-  price({ ...item, content: item.content.map((part) => ({ ...part, text: '' })) }) +
-    item.content.reduce((sum, { text }) => sum + defaultTokenEstimator(text), 0));
+/** What each item counts: its framing as JSON, and its string at the rate of its kind; a call's at the JSON rate, prose or not. */
+const textPrice = (item: typeof textItem) => price({ ...item, content: item.content.map((part) => ({ ...part, text: '' })) }) +
+  item.content.reduce((sum, { text }) => sum + defaultTokenEstimator(text), 0);
 const reasoningPrice = price({ ...reasoningItem, encrypted_content: '' }) + cipherPrice(CIPHER);
-/** A call's prose arguments: as JSON at the prose rate, less than at the JSON rate. */
-const callPrice = price(callItem);
+const callPrice = price({ ...callItem, arguments: '' }) + jsonTokenEstimator(callItem.arguments);
 
 describe('a message whose blocks carry Responses items', () => {
   const cases: Array<[string, NormalizedMessage, unknown[], number]> = [
@@ -136,12 +135,21 @@ describe('what the wire carries a string in is not counted as the string', () =>
     expect(responses(own({ ...call, input, rawItem: item }))).toBe(price({ ...item, arguments: '' }) + jsonTokenEstimator(item.arguments));
   });
 
-  test('prose, in a message or a tool result, stays at the prose rate; participant and metadata are not sent', () => {
-    expect(responses(asUser({ type: 'text', text: PROSE }))).toBeWithin(defaultTokenEstimator(PROSE), whole(asUser({ type: 'text', text: PROSE })) + 1);
-    expect(responses(result(PROSE))).toBeWithin(defaultTokenEstimator(PROSE), whole(result(PROSE)) + 1);
+  test('prose in a message stays at the prose rate; participant and metadata are not sent', () => {
+    // The framing is the message's own, the shorter, at the JSON rate.
+    const framing = price(asUser({ type: 'text', text: '' }));
+    for (const text of [PROSE, 'yes', '']) {
+      expect(responses(asUser({ type: 'text', text }))).toBe(defaultTokenEstimator(text) + framing);
+      expect(responses(asUser({ type: 'text', text }))).toBeWithin(whole(asUser({ type: 'text', text })) - 1, whole(asUser({ type: 'text', text })) + 8);
+    }
     const message = { ...asUser({ type: 'text', text: 'yes' }), metadata: { note: DENSE } };
     // Its item's framing, counted as an assistant's, the longer.
-    expect(responses(message)).toBe(price({ type: 'message', role: 'assistant', content: [{ type: 'output_text', text: 'yes' }] }));
+    expect(responses(message)).toBe(price({ type: 'message', role: 'assistant', content: [{ type: 'output_text', text: '' }] }) + defaultTokenEstimator('yes'));
+  });
+
+  test('prose in a tool result or a call is at the JSON rate, the one the store has for tool input and output', () => {
+    expect(responses(result(PROSE))).toBe(price(outputItem('')) + jsonTokenEstimator(PROSE));
+    expect(responses(own(call))).toBe(callPrice);
   });
 
   test('unicode is not discounted, and control characters keep their escapes', () => {
@@ -154,6 +162,86 @@ describe('what the wire carries a string in is not counted as the string', () =>
     for (const text of ['\u001b[32mok\u001b[0m\u0000 '.repeat(100), '\ud800'.repeat(500)]) {
       expect(responses(result(text))).toBeGreaterThan(0.95 * whole(result(text)));
     }
+  });
+});
+
+/** What context-manager's store counts for the block: the rates this estimate has to hold to. */
+function storePrice(block: Record<string, unknown>): number {
+  switch (block.type) {
+    case 'text': return defaultTokenEstimator(block.text as string);
+    case 'thinking': return defaultTokenEstimator(block.thinking as string);
+    case 'tool_use': return jsonTokenEstimator(JSON.stringify(block.input)) + 20;
+    case 'tool_result': return typeof block.content === 'string' ? jsonTokenEstimator(block.content)
+      : (block.content as Array<Record<string, unknown>>).reduce((sum, part) => sum + storePrice(part), 0);
+    default: return 0;
+  }
+}
+
+describe('dense content is not discounted for the prose beside it', () => {
+  const ROWS = JSON.stringify(Array.from({ length: 1_000 }, (_, i) => ({ id: `ax-${i}-9f3c`, path: `/srv/fiction/${i}.json`, note: 'low water at the north pier, two boats out, back by the evening bell' })));
+  const OPENING = PROSE.repeat(2); // more than the 2,000 characters the estimator's probe reads
+  const rows = { type: 'tool_result', toolUseId: 'call_1', content: ROWS };
+  const proseItem = { type: 'text', text: OPENING, rawItem: messageItem('msg_9', OPENING) };
+  const plain = { type: 'text', text: OPENING };
+  const thinking = { type: 'thinking', thinking: OPENING };
+  /** The estimate before parts were counted apart (5bee699f3): provider items each as JSON, the other blocks together. */
+  const base = (...blocks: Array<{ rawItem?: unknown }>) => price(own(...blocks.filter((b) => !b.rawItem))) +
+    blocks.reduce((sum, b) => sum + (b.rawItem ? price(b.rawItem) : 0), 0);
+
+  test('a prose provider item and a dense tool result, in both orders: the sum of the two, not the whole message at the prose rate', () => {
+    const [item, dense] = [responses(own(proseItem)), responses(own(rows))];
+    for (const blocks of [[proseItem, rows], [rows, proseItem]]) {
+      expect(wire(own(...blocks))).toHaveLength(2);
+      expect(responses(own(...blocks))).toBe(item + dense);
+      // Above the store's rates; under the base figure only by the escaping of the result's quotes, which is not sent (and rounding).
+      expect(responses(own(...blocks))).toBeGreaterThan(jsonTokenEstimator(ROWS) + storePrice(proseItem));
+      expect(base(...blocks) - responses(own(...blocks))).toBeLessThanOrEqual(jsonTokenEstimator(JSON.stringify(ROWS)) - jsonTokenEstimator(ROWS) + 2);
+    }
+    // What this replaced: the whole message as JSON, item first, is under the result's own rate.
+    expect(price(own(proseItem, rows))).toBeLessThan(jsonTokenEstimator(ROWS) + storePrice(proseItem));
+  });
+
+  test('adding prose to a dense result adds to the count: an item, plain text, reasoning or thinking, before it or after', () => {
+    for (const more of [proseItem, plain, reasoning, thinking]) {
+      for (const blocks of [[more, rows], [rows, more]]) {
+        expect(responses(own(...blocks))).toBeGreaterThan(responses(own(rows)));
+        expect(responses(own(...blocks))).toBeGreaterThanOrEqual(jsonTokenEstimator(ROWS) + storePrice(more));
+      }
+    }
+  });
+
+  test('prose at the start of a result, a call\'s arguments or a result\'s text blocks does not set the rate of the rows after it', () => {
+    const text = `${OPENING}\n${ROWS}`;
+    expect(defaultTokenEstimator(text)).toBeLessThan(jsonTokenEstimator(ROWS));
+    expect(responses(result(text))).toBeGreaterThan(jsonTokenEstimator(text));
+    const input = { note: OPENING, rows: ROWS };
+    for (const more of [{}, { rawItem: { ...callItem, arguments: JSON.stringify(input) } }]) {
+      const block = { type: 'tool_use', id: 'call_1', name: 'lookup', input, ...more };
+      expect(responses(own(block))).toBeGreaterThan(storePrice(block));
+    }
+    const blocks = [plain, { type: 'text', text: ROWS }];
+    expect(responses(result(blocks))).toBeGreaterThan(jsonTokenEstimator(JSON.stringify(blocks)));
+  });
+
+  test('nor does a prose text block set the rate of a dense one after it, plain or in one item', () => {
+    const [prose, dense] = [OPENING, ROWS].map((text) => ({ type: 'text', text })) as [object, object];
+    const item = messageItem('msg_9', OPENING, ROWS);
+    for (const message of [asUser(prose, dense), asUser(dense, prose), own(...item.content.map(({ text }) => ({ type: 'text', text, rawItem: item })))]) {
+      expect(responses(message)).toBeGreaterThan(jsonTokenEstimator(ROWS) + defaultTokenEstimator(OPENING));
+    }
+  });
+
+  test('nor does prose before it set the rate of a result counted as JSON (beside an image), or of an imported item', () => {
+    const shown = result([plain, { type: 'text', text: ROWS }, IMAGE]).content[0]!;
+    for (const message of [own(shown), own(thinking, shown), own(proseItem, thinking, shown)]) {
+      expect(responses(message)).toBeGreaterThan(jsonTokenEstimator(ROWS));
+      expect(responses(message)).toBeGreaterThanOrEqual(price({ ...message, content: message.content.filter((b) => !(b as { rawItem?: unknown }).rawItem) }));
+    }
+    const imported = (items: unknown[]) => ({ ...own({ type: 'text', text: '' }), metadata: { openaiResponsesItems: items } }) as NormalizedMessage;
+    const items = [messageItem('msg_9', OPENING), { type: 'function_call_output', call_id: 'call_1', output: `${OPENING}\n${ROWS}` }];
+    expect(wire(imported(items))).toEqual(items);
+    expect(responses(imported(items))).toBeGreaterThan(jsonTokenEstimator(`${OPENING}\n${ROWS}`));
+    expect(responses(imported(items))).toBeGreaterThanOrEqual(price(imported(items)));
   });
 });
 
@@ -184,19 +272,21 @@ describe('tool declarations', () => {
   const count = (tools: unknown, responsesInput = true) =>
     estimateNativeRequestTokens({ tools: tools as NormalizedRequest['tools'], messages: [] }, { responsesInput });
 
-  test('descriptions at the rate of their content, every other character of the declaration as sent at the JSON rate', () => {
+  /** The declarations as the adapter sends them. */
+  const declared = (tools: Array<ReturnType<typeof tool>>) =>
+    JSON.stringify(tools.map(({ name, description, inputSchema }) => ({ type: 'function', name, description, parameters: inputSchema, strict: false })));
+
+  test('the whole declaration as sent, descriptions too, at the JSON rate: never under the list as JSON', () => {
     const tools = [tool(0), tool(1)];
-    const blank = tools.map(({ name, inputSchema }) => ({ type: 'function', name, description: '', parameters: { ...inputSchema,
-      properties: Object.fromEntries(Object.entries(inputSchema.properties).map(([k, v]) => [k, 'description' in v ? { ...v, description: '' } : v])) }, strict: false }));
-    const descriptions = 2 * (defaultTokenEstimator(PROSE.slice(0, 213)) + Array.from({ length: 20 }, (_, n) => defaultTokenEstimator(field(n).description)).reduce((a, b) => a + b, 0));
-    expect(count(tools)).toBe(jsonTokenEstimator(JSON.stringify(blank)) + descriptions);
-    expect(count(tools)).toBeLessThan(count(tools, false));
+    expect(count(tools)).toBe(jsonTokenEstimator(declared(tools)));
+    expect(count(tools)).toBeGreaterThanOrEqual(count(tools, false));
+    expect(count([])).toBe(0);
   });
 
-  test('never above the whole list as JSON, which counts at the prose rate where a long description comes first', () => {
+  test('a long prose description first does not lower the rate of the schemas after it', () => {
     const tools = [tool(0, PROSE.repeat(4)), tool(1), tool(2)];
-    expect(count(tools)).toBe(count(tools, false));
-    expect(count([])).toBe(0);
+    expect(count(tools, false)).toBeLessThan(jsonTokenEstimator(JSON.stringify(tools)));
+    expect(count(tools)).toBe(jsonTokenEstimator(declared(tools)));
   });
 });
 
