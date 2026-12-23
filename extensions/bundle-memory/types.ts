@@ -344,6 +344,11 @@ export interface NativeReviewConfig {
    * (positive integer). It bounds the late Review only: ordinary turns, ordinary Reviews and the room check at load
    * do not read it, so it may be smaller than reviewCeilingTokens may be. It only lowers the late ceiling, never
    * lifts it. A gap whose source does not fit under it is not sent and stays open (late-source-over-ceiling).
+   *
+   * Output floor: the reserve is never less than the late Review's own reply allowance, 16384 tokens
+   * (V1_LATE_MAX_TOKENS, strategy.ts), and is outputReserveTokens where that is more. A smaller figure is taken at
+   * load, but under it nothing can be sent. A useful one is the floor, plus the instructions and the source of a
+   * gap, plus room for its lookups.
    */
   v1GapReviewCeilingTokens?: number;
   /**

@@ -8,14 +8,20 @@
   (any provider but Anthropic's own API, or a model outside membrane's table), a recipe must now set
   `nativeReview.v1GapReviewCeilingTokens` or `nativeReview.reviewCeilingTokens`. Without either no late Review runs: the
   agent's own limit does not stand in for the route's. One notice says so (`route-budget-unknown`), ordinary replies go
-  on, no attempt is counted, and the gaps are taken once a figure is set. `v1GapReviewCeilingTokens` bounds the late Review only and may be as small as its route
-  needs; `reviewCeilingTokens` also bounds the ordinary Reviews, and a recipe that gives those too little room is refused
-  at load. Each is a local bound and no proof that the provider takes a request of that size.
+  on, no attempt is counted, and the gaps are taken once a figure is set. `v1GapReviewCeilingTokens` bounds the late
+  Review only; `reviewCeilingTokens` also bounds the ordinary Reviews, and a recipe that gives those too little room is
+  refused at load. Each is a local bound and no proof that the provider takes a request of that size.
+- Output floor of `v1GapReviewCeilingTokens`: each late request reserves 16,384 tokens for its reply, or
+  `nativeReview.outputReserveTokens` where that is more. A ceiling must hold that, the instructions, the gap's source and
+  its lookups. A smaller one is accepted at load, but no late request fits under it: the gaps stay open with
+  `late-source-over-ceiling`.
 - `nativeReview.compaction` (off unless a recipe enables it) now covers the late Review: it folds its own later rounds by
   its own route and goes on in the same pass, and sends a round the provider refused as too long again once. Its opening
   message stays whole. A held turn ends a fold, and nothing of it is used. Parts of the source it read stay read when
   they are folded later; a part or a search folded away before it was sent counts as not read, so no write rests on it
   and the gap is not closed on it. Its read-call cap then counts each lookup.
 - A late Review's page of cut source text is no longer than the ceiling has room for; its `next` names the rest.
+  Without `nativeReview.compaction` the pages also leave room for one more lookup (a search and a note at their
+  `readBeforeWrite` caps), or three quarters of a smaller room, so that a note can still be read and written after them.
   With no room for any of it the Review is told so, not that its reading allowance is used up. New review texts:
   `compaction.unseenSource`, `corrections.sourceRefused.noRoom`.

@@ -49,6 +49,8 @@ interface Scene {
   longText?: string;
   /** What the pass may read on of its source (default 200 000 characters). */
   sourceChars?: number;
+  /** readBeforeWrite.maxReadCalls (default 4). */
+  maxReadCalls?: number;
   mode?: 'ledger' | 'model' | 'off';
   keepRecentRounds?: number;
   /** Wraps the installed fold. */
@@ -65,7 +67,7 @@ async function late(scene: Scene) {
   writeFileSync(join(bundlePath, 'core/standing.md'), '---\ntype: Memory\ntitle: Standing\ndescription: Synthetic core.\n---\nSynthetic core.\n');
   const coordinator = new BundleMemoryCoordinator(resolveBundleMemoryConfig({
     bundlePath, dnaSha256: readDnaManifest(bundlePath).sha256,
-    readBeforeWrite: { enabled: true, maxRounds: 8, maxReadCalls: 4 }, nativeReview: { enabled: true },
+    readBeforeWrite: { enabled: true, maxRounds: 8, maxReadCalls: scene.maxReadCalls ?? 4 }, nativeReview: { enabled: true },
   }));
   const dna = coordinator.refreshAndVerifyDna();
   if (!dna.ok) throw new Error('fixture DNA unverified');
@@ -295,11 +297,51 @@ describe('late Gap Review: every request is measured before it is sent', () => {
     const scene = { room: 3_000, longText: filler(40_000), replies: [readFirst, noChange] };
     const off = await late({ ...scene, mode: 'off' });
     expect([off.result.ok, off.reader.pages]).toEqual([true, 1]);
-    expect(off.reader.chars).toBeGreaterThan(2_000);
+    expect(off.reader.chars).toBeGreaterThan(1_000);
     const on = await late(scene);
     expect([on.result.ok, on.reader.pages]).toEqual([true, 0]);
     expect(on.wire[1]!.text).toContain(NO_ROOM);
     expect(on.wire[1]!.text).not.toContain(ALLOWANCE_USED);
+  });
+
+  // Without compaction a page leaves room for the note that is read after it. `none`: a page took all the room that was
+  // left (822c05eb6). `fixed`: a page left 4 000 tokens, and none was served in less (e5ed418fb).
+  const thenNote = (size: number, further = 0): Reply[] =>
+    [readFirst, ...Array.from({ length: further }, (): Reply => (sent) => lookup([], [nextRef(sent)!])), lookup(['notes/a']), add('notes/a', size)];
+
+  test('without compaction, page, note, write: the note still fits after the page and is written once, where a page that took all the room ended the pass', async () => {
+    // [note characters, room]: each ended unwritten under `none`.
+    for (const [size, room] of [[1_000, 1_750], [3_000, 3_000], [6_000, 5_000], [8_000, 5_000], [8_000, 8_000], [8_000, 10_000]] as const) {
+      const r = await late({ room, noteChars: size, mode: 'off', longText: filler(120_000), replies: thenNote(size) });
+      expect([size, room, r.result.ok, r.writes, r.wire.length]).toEqual([size, room, true, ['write notes/a'], 3]);
+      expect(r.reader.pages).toBe(1);
+      expect(r.reader.unread().texts).toBe(1);
+    }
+  });
+
+  test('without compaction, page, note, write in less room than a fold note takes: a page is served and the note written, where the fixed figure served none', async () => {
+    for (const [size, room] of [[1_000, 1_750], [2_000, 2_500], [3_000, 3_000]] as const) {
+      const r = await late({ room, noteChars: size, mode: 'off', longText: filler(120_000), replies: thenNote(size) });
+      expect([size, room, r.result.ok, r.writes, r.reader.pages]).toEqual([size, room, true, ['write notes/a'], 1]);
+      expect(r.wire[1]!.text).not.toContain(NO_ROOM);
+      expect(r.reader.chars).toBeGreaterThan(300);
+    }
+  });
+
+  test('without compaction, pages read on one after another do not use up the room the first one left for a note', async () => {
+    for (const further of [1, 2]) for (const room of [8_000, 12_000, 30_000]) {
+      const r = await late({ room, noteChars: 8_000, maxReadCalls: 8, mode: 'off', longText: filler(120_000), replies: thenNote(8_000, further) });
+      expect([further, room, r.result.ok, r.writes, r.wire.length]).toEqual([further, room, true, ['write notes/a'], 3 + further]);
+      // A third page may find no room but the room held for the note: it is refused, and the note still fits.
+      expect(r.reader.pages).toBeGreaterThanOrEqual(2);
+    }
+  });
+
+  test('without compaction, a note too long for what is left is not sent: the pass ends unwritten and nothing is credited', async () => {
+    const r = await late({ room: 3_000, noteChars: 8_000, mode: 'off', longText: filler(120_000), replies: thenNote(8_000) });
+    expect(r.result).toMatchObject({ ok: false, lateFailureCode: 'late-round-exceeds-ceiling' });
+    expect(r.wire).toHaveLength(2);
+    expect(r.writes).toEqual([]);
   });
 
   test('text that grows as it is serialized is served in pages the ceiling holds', async () => {
