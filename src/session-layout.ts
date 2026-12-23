@@ -92,7 +92,7 @@ export function selectedSession(data: string, index: SessionIndex, purpose: 'sta
   return index.sessions[id]!;
 }
 
-const files = ['LOCK', 'MANIFEST', 'branches.bin', 'records.log', 'state-indexes.bin', 'state.bin'];
+export const STORE_FILES = ['LOCK', 'MANIFEST', 'branches.bin', 'records.log', 'state-indexes.bin', 'state.bin'];
 export const FIRST_STORE_KIND = 'first-chronicle-v1';
 
 // Chronicle 0.8's empty, closed inventory. Never ask Chronicle to open a
@@ -101,9 +101,9 @@ export function fingerprint(path: string, session: SessionMeta, prepare?: (fd: n
   const root = fs.lstatSync(path);
   const invalid = () => refuse(`not a pristine first store: ${path}`);
   if (!root.isDirectory() || (root.mode & 0o7777) !== PRIVATE_DIR_MODE || root.uid !== process.getuid!()
-    || root.dev !== fs.statSync(dirname(path)).dev || fs.readdirSync(path).length !== files.length + 1) invalid();
+    || root.dev !== fs.statSync(dirname(path)).dev || fs.readdirSync(path).length !== STORE_FILES.length + 1) invalid();
   const hash = createHash('sha256').update(JSON.stringify([FIRST_STORE_KIND, session.id, session.createdAt]));
-  for (const name of [...files, 'blobs']) {
+  for (const name of [...STORE_FILES, 'blobs']) {
     const entry = join(path, name);
     const info = fs.lstatSync(entry);
     const blobs = name === 'blobs';
