@@ -265,12 +265,15 @@ export interface AuditOptions {
   extensions?: ExtensionRegistry;
 }
 
+const ABSENT_INACTIVE = 'the index lists its session, and no store is there';
+const ABSENT_LEGACY = 'no legacy store is there';
+
 /**
  * Audit every store of each data directory, and of each fleet child its
  * recipe names whose directory exists, saying a line for each store under each
  * agent name, or one for a store it doesn't open or that isn't there. Returns 0
- * when no store was refused and every one that's there was audited, and 1
- * otherwise, or when a directory couldn't be audited.
+ * if every selected store is present and all stores there passed the audit.
+ * Returns 1 on refusal or when a directory couldn't be audited.
  */
 export async function auditStores(dataDirs: string[], say: Say, options: AuditOptions = {}): Promise<number> {
   if (dataDirs.length === 0 || ((options.recipe !== undefined || options.fleetChild) && dataDirs.length !== 1)) return usage(say);
@@ -357,7 +360,7 @@ export async function auditStores(dataDirs: string[], say: Say, options: AuditOp
               tell(`Couldn't audit ${store}: the selected store is missing; check the mount and restore it if lost. ` +
                 'An older Host may never have created it.', true);
             } else {
-              const reason = resident.indexed ? 'the index lists its session, and no store is there' : 'no legacy store is there';
+              const reason = resident.indexed ? ABSENT_INACTIVE : ABSENT_LEGACY;
               tell(`${store} (${here.namespace}): ${reason}`);
             }
             break;
@@ -682,7 +685,7 @@ const HOST_ENTRY = join(import.meta.dir, '..', 'index.ts');
 
 function failureLine(line: string): boolean {
   if (line.startsWith("Couldn't audit")) return true;
-  if (line.endsWith('): opens') || line.endsWith('no store is there; a start makes an empty one')) return false;
+  if (line.endsWith('): opens') || line.endsWith('): ' + ABSENT_INACTIVE) || line.endsWith('): ' + ABSENT_LEGACY)) return false;
   return line.includes('): refused: ');
 }
 

@@ -510,6 +510,35 @@ function importTwo(fault?: string) {
     '--out', data, '--no-interactive'], '', fault);
 }
 
+test('pending first selection refuses imports and unrelated index writes until the Host finishes', async () => {
+  const interrupted = await host('/session', 'after:rename');
+  expect(interrupted.signal).toBe('SIGKILL');
+  const bytes = read();
+  const index = sessions.load();
+  const id = index.activeSessionId;
+  expect(index.sessions[id]!.pendingCreation).toBeDefined();
+  const refused = await importTwo();
+  expect(refused.code, refused.err).toBe(1);
+  expect(refused.err).toContain('pending first session');
+  expect(() => sessions.checkReplaceable()).toThrow('pending first session');
+  expect(() => sessions.retireFirstSession(index)).toThrow('at startup');
+  expect(() => sessions.createSession('Other')).toThrow('pending first session');
+  expect(() => sessions.renameSession(id, 'Other')).toThrow('pending first session');
+  expect(() => sessions.setActiveSession(id)).toThrow('pending first session');
+  expect(() => sessions.updateMessageCount(id, 4)).toThrow('pending first session');
+  delete index.sessions[id]!.pendingCreation;
+  expect(() => sessions.save(index)).toThrow('pending first session');
+  expect(read()).toBe(bytes);
+  expect(fs.readdirSync(join(data, 'sessions'))).toEqual(['.new-' + id]);
+  const restarted = await host('/session');
+  expect(restarted.code, restarted.err).toBe(0);
+  expect(restarted.out).toContain('ID: ' + id);
+  const imported = await importTwo();
+  expect(imported.code, imported.err).toBe(0);
+  expect(imported.out).toContain('2/2 imported');
+  expect(sessions.getActiveSession()?.id).toBe(id);
+}, 45_000);
+
 for (const fault of ['once:rename:2', 'once:rename:3', 'fail:parent-sync']) {
   test('importer stops with the resident still selected: ' + fault, async () => {
     const { old, original } = seed();

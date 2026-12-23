@@ -48,7 +48,7 @@ const { agentOverlayPath } = await hostModule('src/update/agent-overlay-path.ts'
   agentOverlayPath(cwd: string, env: NodeJS.ProcessEnv): string;
 };
 const { checkPreflightLayout } = await hostModule('src/session-layout.ts') as {
-  checkPreflightLayout(data: string, index?: unknown): void;
+  checkPreflightLayout(data: string, index: unknown, indexText: string): void;
 };
 const { parseHandWrittenJson } = await hostModule('src/hand-written-json.ts') as { parseHandWrittenJson(text: string): unknown };
 
@@ -296,9 +296,10 @@ function readRegularIndex(indexPath: string, st: ReturnType<typeof lstatSync> & 
  * components, and <DATA_DIR>/sessions a plain directory, resolving where it is,
  * with only plain directories and regular files below it: no symlink, FIFO,
  * socket, device or other special file at any depth (lstat, links not
- * followed, nothing below it opened) and no other filesystem mounted inside.
- * Only then does the whole-tree store check cover every store the Host can
- * open. Nothing is created, migrated or followed. The snapshot is compared
+ * followed; only a pending first store needs file contents checked) and no
+ * other filesystem mounted inside. Only then does the whole-tree store
+ * check cover every store the Host can open. Nothing is created, migrated
+ * or followed. The snapshot is compared
  * again after admission; any observed difference refuses.
  */
 function inspectLayout(dataDir: string): { problem?: Refusal; snapshot: string } {
@@ -343,7 +344,7 @@ function inspectLayout(dataDir: string): { problem?: Refusal; snapshot: string }
   // index by path. Keep the more specific tree diagnostics below.
   const checked = (snapshot: string) => {
     try {
-      checkPreflightLayout(dataDir, index);
+      checkPreflightLayout(dataDir, index, indexText);
       return { snapshot };
     } catch (error) {
       return problem('session-layout-refused', messageOf(error));

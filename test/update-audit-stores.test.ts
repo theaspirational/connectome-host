@@ -950,6 +950,21 @@ describe('the store audit', () => {
     });
   }
 
+  test('an absent legacy store is informational, but an absent selected store fails the restore check', async () => {
+    const dir = join(root, 'data');
+    mkdirSync(dir);
+    const fresh = await audit([dir]);
+    expect(fresh.status).toBe(0);
+    expect(fresh.lines).toEqual([`${join(dir, 'store')} (agents/agent): no legacy store is there`]);
+    const manager = new SessionManager(dir);
+    const selected = manager.createSession();
+    const missing = manager.getStorePath(selected.id);
+    const result = await audit([dir]);
+    expect(result.status).toBe(1);
+    expect(result.failed).toEqual([expect.stringContaining(`Couldn't audit ${missing}: the selected store is missing`)]);
+    expect(existsSync(missing)).toBe(false);
+  });
+
   test("a listed session with no store is said, and a store the audit can't reach is not audited", async () => {
     const { dir, stores } = await makeDataDir('data', [
       { namespace: 'agents/agent', crossed: false },

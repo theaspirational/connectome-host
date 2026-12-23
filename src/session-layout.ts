@@ -1,7 +1,9 @@
 // Read-only layout checks shared by startup, audit and bundle preflight.
 // In particular, never open a Chronicle just to identify a pending install.
 import fs from 'node:fs';
-import { join } from 'node:path';
+import { createHash } from 'node:crypto';
+import { dirname, join } from 'node:path';
+import { PRIVATE_DIR_MODE } from './update/data-swap.js';
 import type { SessionIndex, SessionMeta } from './session-manager.js';
 import { StartRefusal } from './update/host.js';
 
@@ -33,8 +35,11 @@ function checkFresh(data: string): void {
   for (const name of fs.readdirSync(data)) {
     const path = join(data, name);
     if (name === 'own-settings') {
-      if (fs.lstatSync(path).isDirectory() && !fs.readdirSync(path).length) continue;
-    } else if (['.recipe.json', 'model-facts.json', 'readline-error.log'].includes(name)
+      // Settings may be supplied before the first start. Their contents
+      // and the availability of the readline diagnostic log say nothing
+      // about whether this resident has a history.
+      if (fs.lstatSync(path).isDirectory()) continue;
+    } else if (['.recipe.json', 'model-facts.json'].includes(name)
       || /^sessions\.json\.[a-f0-9]{32}\.tmp$/.test(name)) {
       const file = fs.lstatSync(path);
       if (file.isFile() && file.nlink === 1) continue;
@@ -87,11 +92,85 @@ export function selectedSession(data: string, index: SessionIndex, purpose: 'sta
   return index.sessions[id]!;
 }
 
-export function checkPreflightLayout(data: string, index?: SessionIndex): void {
+const files = ['LOCK', 'MANIFEST', 'branches.bin', 'records.log', 'state-indexes.bin', 'state.bin'];
+export const FIRST_STORE_KIND = 'first-chronicle-v1';
+
+// Chronicle 0.8's empty, closed inventory. Never ask Chronicle to open a
+// candidate to validate it: even an open can repair or rewrite the store.
+export function fingerprint(path: string, session: SessionMeta, prepare?: (fd: number, mode: number) => void): string {
+  const root = fs.lstatSync(path);
+  const invalid = () => refuse(`not a pristine first store: ${path}`);
+  if (!root.isDirectory() || (root.mode & 0o7777) !== PRIVATE_DIR_MODE || root.uid !== process.getuid!()
+    || root.dev !== fs.statSync(dirname(path)).dev || fs.readdirSync(path).length !== files.length + 1) invalid();
+  const hash = createHash('sha256').update(JSON.stringify([FIRST_STORE_KIND, session.id, session.createdAt]));
+  for (const name of [...files, 'blobs']) {
+    const entry = join(path, name);
+    const info = fs.lstatSync(entry);
+    const blobs = name === 'blobs';
+    if (info.dev !== root.dev || info.uid !== root.uid) invalid();
+    if (blobs) {
+      if (!info.isDirectory() || fs.readdirSync(entry).length) invalid();
+    } else if (!info.isFile() || info.nlink !== 1 || info.size > 65536
+      || (info.size === 0) !== (name === 'records.log' || name === 'LOCK')) invalid();
+    const mode = blobs ? PRIVATE_DIR_MODE : 0o600;
+    const fd = fs.openSync(entry, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK);
+    try {
+      const opened = fs.fstatSync(fd);
+      if (opened.dev !== info.dev || opened.ino !== info.ino || opened.size !== info.size
+        || opened.mode !== info.mode || opened.nlink !== info.nlink || opened.uid !== info.uid) invalid();
+      if (prepare) prepare(fd, mode);
+      else if ((opened.mode & 0o7777) !== mode) invalid();
+      hash.update(JSON.stringify([name, mode, blobs ? null : fs.readFileSync(fd).toString('hex')]));
+    } finally { fs.closeSync(fd); }
+  }
+  return hash.digest('hex');
+}
+
+export function firstSession(id: string, now: string): SessionMeta {
+  return { id, name: 'Session 1', manuallyNamed: false, createdAt: now, lastAccessedAt: now };
+}
+
+// Only startup supplies a trial boundary. Both callers must have the
+// exact selecting bytes, not just equivalent parsed metadata.
+export function checkPending(data: string, session: SessionMeta, indexText: string, check?: (path: string) => void) {
+  const { id, createdAt, pendingCreation } = session;
+  if (!pendingCreation || !/^[a-f0-9]{8}$/.test(id) || !Number.isFinite(Date.parse(createdAt))
+    || new Date(createdAt).toISOString() !== createdAt || !/^[a-f0-9]{64}$/.test(pendingCreation.sha256)) {
+    refuse('invalid first session binding');
+  }
+  const dir = join(data, 'sessions');
+  const stage = join(dir, '.new-' + id);
+  const final = join(dir, id);
+  const expected = {
+    version: 1, activeSessionId: id,
+    sessions: {
+      [id]: { ...firstSession(id, createdAt), pendingCreation: { kind: FIRST_STORE_KIND, sha256: pendingCreation.sha256 } },
+    },
+  };
+  if (indexText !== JSON.stringify(expected, null, 2) + '\n') {
+    refuse('invalid first session selection');
+  }
+  const staged = !!entryAt(stage);
+  if (staged === !!entryAt(final)) refuse(`ambiguous or missing first store for ${id}`);
+  checkRemnants(dir, id);
+  if (staged) check?.(stage);
+  // A cut just after the directory rename also has the pending binding.
+  if (fingerprint(staged ? stage : final, session) !== pendingCreation.sha256) {
+    refuse(`first store does not match sessions.json for ${id}`);
+  }
+  return { dir, stage, final, staged };
+}
+
+export function checkPreflightLayout(data: string, index: SessionIndex | undefined, indexText: string): void {
   const layout = checkLayout(data, !!index);
   if (layout === 'legacy') refuse('legacy store');
   if (!index) return;
-  const { id } = selectedSession(data, index, 'settled');
+  const session = selectedSession(data, index, 'start');
+  if (session.pendingCreation !== undefined) {
+    checkPending(data, session, indexText);
+    return;
+  }
+  const { id } = session;
   const path = join(data, 'sessions', id);
   if (!entryAt(path)?.isDirectory() || !entryAt(join(path, 'MANIFEST'))?.isFile()) {
     refuse(`expected a selected store at ${path}; check the mount and session data`);

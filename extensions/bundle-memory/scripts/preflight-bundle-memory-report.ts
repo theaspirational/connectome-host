@@ -60,7 +60,7 @@ export const CODE_TEXT = {
   'build-extension-missing': 'this build has no extensions/bundle-memory/index.ts',
   'bundle-memory-config-invalid': 'the bundle-memory extension config is invalid',
   'legacy-store': 'a legacy DATA_DIR/store exists (migrationPending: the Host would move it into sessions/ at start); not a supported layout',
-  'session-layout-refused': 'Host session layout is ambiguous, incomplete or pending; check mounts and the selection before admission',
+  'session-layout-refused': 'Host session layout is ambiguous, incomplete or inconsistent; check mounts and the selection before admission',
   'session-index-not-regular': 'DATA_DIR/sessions.json is not a single-link regular file (a symlink, FIFO, socket, device or directory is refused, not opened)',
   'session-index-unreadable': 'DATA_DIR/sessions.json is not a sessions index the Host can use',
   'session-id-not-plain': 'DATA_DIR/sessions.json has a session id that is not a single plain path component',

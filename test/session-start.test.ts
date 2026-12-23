@@ -48,8 +48,9 @@ async function host(cut?: string, audit = false, input = '/session') {
 }
 
 const syncFiles = ['LOCK', 'MANIFEST', 'branches.bin', 'records.log', 'state-indexes.bin', 'state.bin', 'blobs'];
-const before = ['sessions', 'stage', 'closing', 'closed', ...syncFiles.map(name => 'sync-' + name),
-  'sync-stage', 'sync-sessions', 'sync-data', 'sync-parent'];
+const staging = ['stage', 'closing', 'closed', ...syncFiles.map(name => 'sync-' + name),
+  'sync-stage', 'sync-sessions', 'sync-data'];
+const before = ['sync-parent', 'sessions', ...staging];
 const after = ['selected', 'sync-selected', 'sync-data', 'renamed', 'installed', 'retired', 'sync-retired', 'framework'];
 
 test('default ./data: the closed store and its parents precede selection, installation and retirement precede framework', async () => {
@@ -76,7 +77,8 @@ for (const cut of ['sessions', 'stage', 'closing', 'closed', 'sync-MANIFEST', 's
     await interrupt(cut);
     const selected = manager.getActiveSession();
     expect(!!selected).toBe(!before.includes(cut));
-    const stages = fs.readdirSync(dir).filter(name => name.startsWith('.new-'));
+    expect(fs.existsSync(dir)).toBe(cut !== 'sync-parent');
+    const stages = (fs.existsSync(dir) ? fs.readdirSync(dir) : []).filter(name => name.startsWith('.new-'));
     const stage = stages[0] && join(dir, stages[0]);
     const inode = stage ? fs.statSync(stage).ino : undefined;
     if (selected) {
@@ -305,6 +307,58 @@ for (const layout of ['Kitchen', 'fleet', 'setup']) {
   }, 35_000);
 }
 
+test('failure syncing a newly provisioned data directory into its parent stops before staging', async () => {
+  const result = await host('fail:sync-parent');
+  expect(result.code, result.err).toBe(1);
+  expect(result.err).toContain('injected sync-parent');
+  expect(result.steps).toEqual(['sync-parent']);
+  expect(fs.readdirSync(data)).toEqual([]);
+}, 20_000);
+
+test('a provisioned data directory needs only traversal of its parent on first start, /session new and restart', async () => {
+  const parent = join(root, 'traverse');
+  target(join(parent, 'data'));
+  fs.mkdirSync(data, { recursive: true });
+  fs.chmodSync(parent, 0o311);
+  try {
+    if (process.getuid?.() !== 0) expect(() => fs.readdirSync(parent)).toThrow('EACCES');
+    const first = await host();
+    expect(first.code, first.err).toBe(0);
+    expect(first.steps).toEqual(['sessions', ...staging, ...after]);
+    const old = manager.getActiveSession()!.id;
+    const switched = await host(undefined, false, '/session new Garden');
+    expect(switched.code, switched.err).toBe(0);
+    expect(switched.out).toContain('Session switched.');
+    expect(switched.steps).not.toContain('sync-parent');
+    const next = manager.getActiveSession()!;
+    expect(next.name).toBe('Garden');
+    expect(next.id).not.toBe(old);
+    expect(fs.readdirSync(dir).sort()).toEqual([old, next.id].sort());
+    const reopened = await host();
+    expect(reopened.code, reopened.err).toBe(0);
+    expect(reopened.out).toContain('ID: ' + next.id);
+  } finally { fs.chmodSync(parent, 0o700); }
+}, 50_000);
+
+test('settings and an unusable diagnostic log do not mask evidence of a lost resident', () => {
+  const settings = join(data, 'own-settings', 'own.json');
+  fs.mkdirSync(join(data, 'own-settings'), { recursive: true });
+  fs.writeFileSync(settings, '{}');
+  fs.mkdirSync(join(data, 'readline-error.log'));
+  for (const name of ['lessons.json', 'heartbeat.json', 'records.log', 'llm-calls.2026-01-01.jsonl']) {
+    const marker = join(data, name);
+    fs.writeFileSync(marker, 'fictional history');
+    expect(() => startSession(data, () => {})).toThrow("can't identify a first install");
+    expect(fs.existsSync(index)).toBe(false);
+    expect(fs.existsSync(dir)).toBe(false);
+    expect(fs.readFileSync(marker, 'utf8')).toBe('fictional history');
+    fs.unlinkSync(marker);
+  }
+  const started = startSession(data, () => {});
+  expect(manager.getActiveSession()).toEqual(started.session);
+  expect(fs.readFileSync(settings, 'utf8')).toBe('{}');
+});
+
 test('setgid parent: private stage, unchanged parent, same pending binding after a cut', async () => {
   fs.mkdirSync(data);
   fs.chmodSync(data, 0o2770);
@@ -340,7 +394,7 @@ for (const cut of ['stage', 'closed', 'sync-stage', 'renamed', 'installed',
     const inode = fs.statSync(path).ino;
     if (next) {
       expect(result.steps.slice(result.steps.indexOf('stage'), result.steps.indexOf('new-listed') + 1))
-        .toEqual([...before.slice(1), 'renamed', 'installed', 'new-listed']);
+        .toEqual([...staging, 'renamed', 'installed', 'new-listed']);
       expect(next.pendingCreation).toBeUndefined();
       expect(entry).toBe(next.id);
       expect(fs.readdirSync(path).sort()).toEqual([...syncFiles].sort());
@@ -418,7 +472,9 @@ test('an explicit switch can still start an absent inactive session; cold start 
   expect(reopened.code, reopened.err).toBe(0);
   expect(reopened.out).toContain('ID: ' + inactive.id);
   const missing = manager.createSession('Never opened');
-  for (let attempt = 0; attempt < 2; attempt++) {
+  for (let attempt = 0; attempt < 3; attempt++) {
+    // Even an import sidecar cannot stand in for the selected Chronicle.
+    if (attempt === 2) fs.writeFileSync(join(dir, missing.id + '.import-source.json'), '{"agentName":"Fictional"}');
     const refused = await host();
     expect(refused.code, refused.err).toBe(1);
     expect(refused.err).toContain('may never have created it');

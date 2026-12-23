@@ -144,7 +144,7 @@ export class SessionManager {
   private readonly sessionsDir: string;
   private uncertain?: Buffer;
   // An existing index can only be edited from a matching, settled snapshot.
-  private snapshots = new WeakMap<SessionIndex, Buffer>();
+  private snapshots = new WeakMap<SessionIndex, { bytes: Buffer; pending: boolean }>();
 
   constructor(dataDir: string, private readonly installStore?: (session: SessionMeta, index: SessionIndex) => void) {
     this.dataDir = dataDir;
@@ -164,7 +164,11 @@ export class SessionManager {
     if (!this.indexFile()) return { version: 1, activeSessionId: '', sessions: {} };
     const bytes = readFileSync(this.indexPath);
     const index = JSON.parse(bytes.toString('utf8')) as SessionIndex;
-    if (!this.uncertain) this.snapshots.set(index, bytes);
+    if (!this.uncertain) {
+      // Remember the original state even if a caller edits the returned object.
+      const pending = Object.values(index.sessions ?? {}).some(meta => meta?.pendingCreation !== undefined);
+      this.snapshots.set(index, { bytes, pending });
+    }
     return index;
   }
 
@@ -191,22 +195,45 @@ export class SessionManager {
 
   private forChange(): SessionIndex {
     this.reconcile();
-    return this.load();
+    const index = this.load();
+    this.requireSettled(index);
+    return index;
+  }
+
+  private requireSettled(index: SessionIndex): void {
+    if (this.snapshots.get(index)?.pending) {
+      throw new SessionIndexSaveError(false, new Error('pending first session; restart the same Host bundle first'));
+    }
   }
 
   checkReplaceable(): void {
-    this.reconcile();
+    this.forChange();
     replaceIndex(this.indexPath, this.indexFile());
   }
 
   save(index: SessionIndex): void {
+    this.requireSettled(index);
+    this.publish(index);
+  }
+
+  // Startup alone retires a checked binding, after installing and syncing.
+  retireFirstSession(index: SessionIndex): void {
+    const base = this.snapshots.get(index);
+    if (!this.installStore || !base?.pending || base.bytes.toString('utf8') !== JSON.stringify(index, null, 2) + '\n') {
+      throw new Error('Expected the unmodified pending first session at startup');
+    }
+    delete index.sessions[index.activeSessionId]!.pendingCreation;
+    this.publish(index);
+  }
+
+  private publish(index: SessionIndex): void {
     this.reconcile();
     let bytes: Buffer;
     try {
       mkdirSync(this.dataDir, { recursive: true, mode: PRIVATE_DIR_MODE });
       const file = this.indexFile();
       const base = this.snapshots.get(index);
-      if (file ? !base?.equals(readFileSync(this.indexPath)) : base !== undefined) {
+      if (file ? !base?.bytes.equals(readFileSync(this.indexPath)) : base !== undefined) {
         throw new Error('Stale session index; load a fresh snapshot');
       }
       bytes = Buffer.from(JSON.stringify(index, null, 2) + '\n');

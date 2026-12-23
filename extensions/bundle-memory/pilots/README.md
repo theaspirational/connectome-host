@@ -1117,9 +1117,9 @@ refused with a fixed code, never followed or repaired:
 - `<DATA_DIR>/sessions` is a plain directory that resolves inside
   `DATA_DIR`, and everything below it is a plain directory or regular file:
   no symlink, FIFO, socket, device or other special file at any depth
-  (checked with `lstat`; links are not followed and nothing below
-  `sessions/` is opened, so a FIFO there cannot block the check) and no
-  other filesystem mounted inside (`sessions-symlink`, `sessions-not-directory`,
+  (checked with `lstat`; links are not followed and a FIFO cannot block
+  the check) and no other filesystem mounted inside
+  (`sessions-symlink`, `sessions-not-directory`,
   `sessions-symlink-inside`, `sessions-special-file`,
   `sessions-mount-point`, `sessions-outside`).
 - There is no legacy `<DATA_DIR>/store` (file, directory or symlink). With no
@@ -1137,13 +1137,17 @@ refused with a fixed code, never followed or repaired:
   select a store with a plain `MANIFEST` and every key must match its entry.
   The check refuses unindexed session data other than reserved staging
   directories, resident state without its session roots, collisions and
-  pending installation (`session-layout-refused`). Finish a pending first
-  start with the same Host bundle. This is a layout check, not a store open.
+  invalid pending installations (`session-layout-refused`). For a pending
+  first selection only, the check compares the exact index text and verifies
+  the pristine files in **either** the bound stage **or** the renamed store,
+  never both. It reads those files without following links or blocking and
+  never opens a Chronicle or finishes the install. Start the same Host
+  bundle after admission to finish it; the store audit still refuses until then.
 
 The verdict is a snapshot of stable files of an immutable prepared build. It
 re-reads the layout (the index text and the inode and type of every entry
-under `sessions/`, not file contents), the recipe file, `mcpl-servers.json`,
-the agent overlay and the build's extension entry after admission and
+under `sessions/`, plus the pending fingerprint if any), the recipe file,
+`mcpl-servers.json`, the agent overlay and the build's extension entry after admission and
 refuses the differences it observes (`layout-changed`, `recipe-changed`,
 `server-files-changed`, `build-changed`), and it imports the
 extension by the canonical path it checked. It does not protect against

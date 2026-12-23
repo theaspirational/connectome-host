@@ -1,12 +1,13 @@
 import fs from 'node:fs';
-import { createHash } from 'node:crypto';
 import { dirname, join, relative, resolve, sep } from 'node:path';
 import { dlopen } from 'bun:ffi';
 import { JsStore } from '@animalabs/chronicle';
 import { SessionManager, noStoreRefusal, type SessionIndex, type SessionMeta } from './session-manager.js';
 import { PRIVATE_DIR_MODE } from './update/data-swap.js';
 import { StartRefusal } from './update/host.js';
-import { checkLayout, checkRemnants, entryAt, refuse, selectedSession } from './session-layout.js';
+import {
+  checkLayout, checkPending, checkRemnants, entryAt, fingerprint, firstSession, FIRST_STORE_KIND, refuse, selectedSession,
+} from './session-layout.js';
 
 // A supervised or installed Host must find its provisioned data directory.
 // Standalone runs may also bootstrap a private tree under their working
@@ -33,6 +34,9 @@ export function prepareDataDirectory(path: string, provisioned: boolean): void {
     }
   }
   fs.mkdirSync(path, { mode: PRIVATE_DIR_MODE });
+  // Persist our new entry before staging. An already provisioned directory
+  // only requires traversal of its parent, not permission to read it.
+  syncDirectory(parent);
 }
 
 // rename(2) can silently replace an empty directory. Never emulate exclusive
@@ -66,44 +70,6 @@ function syncDirectory(path: string): void {
   try { fs.fsyncSync(fd); } finally { fs.closeSync(fd); }
 }
 
-const files = ['LOCK', 'MANIFEST', 'branches.bin', 'records.log', 'state-indexes.bin', 'state.bin'];
-const kind = 'first-chronicle-v1';
-
-// Chronicle 0.8's empty, closed inventory. Never ask Chronicle to open a
-// candidate to validate it: even an open can repair or rewrite the store.
-function fingerprint(path: string, session: SessionMeta, creating: boolean): string {
-  const root = fs.lstatSync(path);
-  const invalid = () => refuse(`not a pristine first store: ${path}`);
-  if (!root.isDirectory() || (root.mode & 0o7777) !== PRIVATE_DIR_MODE || root.uid !== process.getuid!()
-    || root.dev !== fs.statSync(dirname(path)).dev || fs.readdirSync(path).length !== files.length + 1) invalid();
-  const hash = createHash('sha256').update(JSON.stringify([kind, session.id, session.createdAt]));
-  for (const name of [...files, 'blobs']) {
-    const entry = join(path, name);
-    const info = fs.lstatSync(entry);
-    const blobs = name === 'blobs';
-    if (info.dev !== root.dev || info.uid !== root.uid) invalid();
-    if (blobs) {
-      if (!info.isDirectory() || fs.readdirSync(entry).length) invalid();
-    } else if (!info.isFile() || info.nlink !== 1 || info.size > 65536
-      || (info.size === 0) !== (name === 'records.log' || name === 'LOCK')) invalid();
-    const mode = blobs ? PRIVATE_DIR_MODE : 0o600;
-    const fd = fs.openSync(entry, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW);
-    try {
-      if (creating) {
-        fs.fchmodSync(fd, mode);
-        fs.fsyncSync(fd);
-      } else if ((info.mode & 0o7777) !== mode) invalid();
-      hash.update(JSON.stringify([name, mode, blobs ? null : fs.readFileSync(fd).toString('hex')]));
-    } finally { fs.closeSync(fd); }
-  }
-  if (creating) syncDirectory(path);
-  return hash.digest('hex');
-}
-
-function first(id: string, now: string): SessionMeta {
-  return { id, name: 'Session 1', manuallyNamed: false, createdAt: now, lastAccessedAt: now };
-}
-
 type Check = (path: string) => void;
 
 function stageStore(data: string, session: SessionMeta, check: Check, firstStart: boolean): string {
@@ -118,10 +84,13 @@ function stageStore(data: string, session: SessionMeta, check: Check, firstStart
   fs.chmodSync(stage, PRIVATE_DIR_MODE);
   const store = JsStore.create({ path: stage });
   try { store.sync(); } finally { store.close(); }
-  const digest = fingerprint(stage, session, true);
+  const digest = fingerprint(stage, session, (fd, mode) => {
+    fs.fchmodSync(fd, mode);
+    fs.fsyncSync(fd);
+  });
+  syncDirectory(stage);
   syncDirectory(dir);
   syncDirectory(data);
-  syncDirectory(dirname(fs.realpathSync(data)));
   return digest;
 }
 
@@ -142,8 +111,8 @@ function begin(manager: SessionManager, data: string, check: Check): void {
   const dir = join(data, 'sessions');
   const index = manager.load();
   const id = manager.unusedId(index);
-  const session = first(id, new Date().toISOString());
-  session.pendingCreation = { kind, sha256: stageStore(data, session, check, true) };
+  const session = firstSession(id, new Date().toISOString());
+  session.pendingCreation = { kind: FIRST_STORE_KIND, sha256: stageStore(data, session, check, true) };
   checkRemnants(dir);
   index.sessions[id] = session;
   index.activeSessionId = id;
@@ -151,34 +120,11 @@ function begin(manager: SessionManager, data: string, check: Check): void {
 }
 
 function finish(manager: SessionManager, data: string, index: SessionIndex, session: SessionMeta, check: Check): void {
-  const { id, createdAt, pendingCreation } = session;
-  if (!pendingCreation || !/^[a-f0-9]{8}$/.test(id) || !Number.isFinite(Date.parse(createdAt))
-    || new Date(createdAt).toISOString() !== createdAt || !/^[a-f0-9]{64}$/.test(pendingCreation.sha256)) {
-    refuse('invalid first session binding');
-  }
-  const dir = join(data, 'sessions');
-  const stage = join(dir, '.new-' + id);
-  const final = manager.getStorePath(id);
-  const expected = {
-    version: 1, activeSessionId: id,
-    sessions: { [id]: { ...first(id, createdAt), pendingCreation: { kind, sha256: pendingCreation.sha256 } } },
-  };
-  if (fs.readFileSync(join(data, 'sessions.json'), 'utf8') !== JSON.stringify(expected, null, 2) + '\n') {
-    refuse('invalid first session selection');
-  }
-  const staged = !!entryAt(stage);
-  if (staged === !!entryAt(final)) refuse(`ambiguous or missing first store for ${id}`);
-  checkRemnants(dir, id);
-  if (staged) check(stage);
-  // A cut just after the directory rename also has the pending binding.
-  if (fingerprint(staged ? stage : final, session, false) !== pendingCreation.sha256) {
-    refuse(`first store does not match sessions.json for ${id}`);
-  }
+  const { dir, stage, final, staged } = checkPending(data, session, fs.readFileSync(join(data, 'sessions.json'), 'utf8'), check);
   syncDirectory(data); // the selecting rename may have been the last operation
   if (staged) installExclusive(stage, final);
   syncDirectory(dir);
-  delete session.pendingCreation;
-  manager.save(index); // retire the binding before any framework open
+  manager.retireFirstSession(index); // retire the binding before any framework open
 }
 
 export function startSession(data: string, check: Check): { manager: SessionManager; session: SessionMeta } {

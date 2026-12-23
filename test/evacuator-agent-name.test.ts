@@ -2,6 +2,7 @@ import { describe, expect, test } from 'bun:test';
 import { existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
+import { JsStore } from '@animalabs/chronicle';
 import { SessionManager, type SessionMeta } from '../src/session-manager.js';
 import { validateRecipe, type Recipe } from '../src/recipe.js';
 import { FleetModule } from '../src/modules/fleet-module.js';
@@ -96,6 +97,7 @@ async function observeHostSwitch(recipe: Recipe, importedName: string) {
     const native = sessions.createSession('Native');
     const imported = sessions.createSession('Imported');
     writeFileSync(join(dataDir, 'sessions', imported.id + '.import-source.json'), JSON.stringify({ agentName: importedName }));
+    for (const { id } of [native, imported]) JsStore.create({ path: sessions.getStorePath(id) }).close();
     sessions.setActiveSession(native.id);
     writeFileSync(extension, `
       import { appendFileSync } from 'node:fs';

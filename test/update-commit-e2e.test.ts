@@ -20,7 +20,7 @@ const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 
 const RECIPE = {
   name: 'Update commit',
-  agent: { name: 'commit', systemPrompt: 'never asked to infer in this test' },
+  agent: { name: 'commit', provider: 'mock', systemPrompt: 'never asked to infer in this test' },
   modules: { subagents: false, lessons: false, retrieval: false, wake: false, workspace: false },
 };
 
@@ -64,7 +64,7 @@ function startHost(
   const recipe = kid ? join(dir, 'kid.json') : join(dir, 'recipe.json');
   if (!kid) writeFileSync(recipe, JSON.stringify({ ...RECIPE, ...recipeFields, modules: { ...RECIPE.modules, ...modules } }));
   const env: Record<string, string | undefined> = {
-    ...process.env, ANTHROPIC_API_KEY: 'sk-test-update-commit', DATA_DIR: kid ? join(dir, 'data', 'kid') : join(dir, 'data'), ...more,
+    ...process.env, DATA_DIR: kid ? join(dir, 'data', 'kid') : join(dir, 'data'), ...more,
   };
   if (root !== null) env.CONNECTOME_INSTALL_ROOT = root;
   else delete env.CONNECTOME_INSTALL_ROOT;
@@ -124,6 +124,7 @@ function install(): { dir: string; root: string; index: string; fleet: Record<st
   const dir = mkdtempSync(join(tmpdir(), 'update-commit-e2e-'));
   dirs.push(dir);
   const root = join(dir, 'install');
+  mkdirSync(join(dir, 'data')); // provisioned by the installer, not by a release on trial
   mkdirSync(join(root, 'releases', '9.9.8'), { recursive: true });
   symlinkSync(REPO_ROOT, join(root, 'releases', '9.9.9'));
   moveCurrent(root, '9.9.8');
@@ -288,6 +289,19 @@ describe('a host started from an install', () => {
     host.kill('SIGTERM');
     expect(await exit).toBe(0);
   }, 60_000);
+
+  test('a release on trial cannot recreate a missing provisioned data directory or commit', async () => {
+    const { dir, root, index } = install();
+    onTrial(dir, root);
+    const data = join(dir, 'data');
+    rmSync(data, { recursive: true });
+    const { stderr, exit } = startHost(dir, index, root);
+    expect(await exit).toBe(1);
+    expect(stderr()).toContain('expected data directory ' + data + ' is missing; check the mount');
+    expect(existsSync(data)).toBe(false);
+    expect(readCurrent(root)).toBe('9.9.8');
+    expect(readJournal(root).map(({ step }) => step)).toEqual(['trial-start']);
+  }, 30_000);
 
   test('an install with no current stops the start with a plain line too', async () => {
     const { dir, root, index } = install();
@@ -518,7 +532,7 @@ describe("a host's update, on a real start", () => {
       const recipe = join(dir, 'recipe.json');
       writeFileSync(recipe, JSON.stringify({ ...RECIPE, modules: { ...RECIPE.modules, webui: { host: '127.0.0.1', port: 0 } } }));
       const env: Record<string, string | undefined> = {
-        ...process.env, ANTHROPIC_API_KEY: 'sk-test-update-commit', DATA_DIR: join(dir, 'data'), CONNECTOME_INSTALL_ROOT: root,
+        ...process.env, DATA_DIR: join(dir, 'data'), CONNECTOME_INSTALL_ROOT: root,
       };
       delete env.NO_UPDATE_NOTIFIER;
       const quote = (word: string) => `'${word.replace(/'/g, `'\\''`)}'`;
@@ -552,7 +566,7 @@ describe('a slash command in batch mode', () => {
     } });
     try {
       const env: Record<string, string | undefined> = {
-        ...process.env, ANTHROPIC_API_KEY: 'sk-test-update-commit', DATA_DIR: join(dir, 'data'),
+        ...process.env, DATA_DIR: join(dir, 'data'),
         CONNECTOME_UPDATE_CHECK: '1', npm_config_registry: `http://127.0.0.1:${registry.port}`,
       };
       delete env.CONNECTOME_INSTALL_ROOT;
