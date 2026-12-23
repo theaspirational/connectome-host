@@ -19,7 +19,7 @@ function target(path: string) {
   manager = new SessionManager(data);
 }
 beforeEach(() => {
-  root = fs.mkdtempSync(join(tmpdir(), 'first-'));
+  root = fs.realpathSync(fs.mkdtempSync(join(tmpdir(), 'first-')));
   target(join(root, 'fictional data'));
   fs.writeFileSync(join(root, 'recipe.json'), JSON.stringify({
     name: 'Fictional', description: 'First session fixture',
@@ -50,7 +50,8 @@ async function host(cut?: string, audit = false, input = '/session') {
 const syncFiles = ['LOCK', 'MANIFEST', 'branches.bin', 'records.log', 'state-indexes.bin', 'state.bin', 'blobs'];
 const staging = ['stage', 'closing', 'closed', ...syncFiles.map(name => 'sync-' + name),
   'sync-stage', 'sync-sessions', 'sync-data'];
-const before = ['sync-parent', 'sessions', ...staging];
+const parentSync = ['open-parent', 'sync-parent'];
+const before = ['mkdir-data', ...parentSync, ...parentSync, 'sessions', ...staging];
 const after = ['selected', 'sync-selected', 'sync-data', 'renamed', 'installed', 'retired', 'sync-retired', 'framework'];
 
 test('default ./data: the closed store and its parents precede selection, installation and retirement precede framework', async () => {
@@ -71,13 +72,13 @@ async function interrupt(cut: string) {
   if (cut !== 'framework') expect(result.steps).not.toContain('framework');
 }
 
-for (const cut of ['sessions', 'stage', 'closing', 'closed', 'sync-MANIFEST', 'sync-stage', 'sync-parent',
+for (const cut of ['mkdir-data', 'sync-parent', 'sessions', 'stage', 'closing', 'closed', 'sync-MANIFEST', 'sync-stage',
   'selected', 'sync-selected', 'renamed', 'installed', 'retired', 'sync-retired', 'framework']) {
   test('cold start after ' + cut + ' and two reopens without intervention', async () => {
     await interrupt(cut);
     const selected = manager.getActiveSession();
     expect(!!selected).toBe(!before.includes(cut));
-    expect(fs.existsSync(dir)).toBe(cut !== 'sync-parent');
+    expect(fs.existsSync(dir)).toBe(!['mkdir-data', 'sync-parent'].includes(cut));
     const stages = (fs.existsSync(dir) ? fs.readdirSync(dir) : []).filter(name => name.startsWith('.new-'));
     const stage = stages[0] && join(dir, stages[0]);
     const inode = stage ? fs.statSync(stage).ino : undefined;
@@ -95,6 +96,10 @@ for (const cut of ['sessions', 'stage', 'closing', 'closed', 'sync-MANIFEST', 's
       const note = 'Fictional orchard ' + cut;
       const result = await host(undefined, false, '/session\n' + (run === 0 ? note : '/history'));
       expect(result.code, result.err).toBe(0);
+      if (!selected && run === 0) {
+        expect(result.steps.slice(0, 2)).toEqual(parentSync);
+        expect(result.steps).toContain('selected');
+      } else expect(result.steps).not.toContain('open-parent');
       if (run > 0) expect(result.out).toContain(note);
       expect(result.steps.at(-1)).toBe('framework');
       const active = manager.getActiveSession()!;
@@ -299,21 +304,38 @@ for (const layout of ['Kitchen', 'fleet', 'setup']) {
     for (const [file, value] of Object.entries(files)) fs.writeFileSync(join(data, file), value);
     const start = await host();
     expect(start.code, start.err).toBe(0);
+    expect(start.steps).toEqual([...parentSync, 'sessions', ...staging, ...after]);
     const id = manager.getActiveSession()!.id;
     const restart = await host();
     expect(restart.code, restart.err).toBe(0);
+    expect(restart.steps).not.toContain('open-parent');
     expect(restart.out).toContain('ID: ' + id);
     for (const [file, value] of Object.entries(files)) expect(fs.readFileSync(join(data, file), 'utf8')).toBe(value);
   }, 35_000);
 }
 
-test('failure syncing a newly provisioned data directory into its parent stops before staging', async () => {
-  const result = await host('fail:sync-parent');
-  expect(result.code, result.err).toBe(1);
-  expect(result.err).toContain('injected sync-parent');
-  expect(result.steps).toEqual(['sync-parent']);
+test('a failed provisioning sync is repeated before first selection', async () => {
+  const failed = await host('EIO:sync-parent');
+  expect(failed.code, failed.err).toBe(1);
+  expect(failed.err).toContain('injected EIO at sync-parent');
+  expect(failed.steps).toEqual(['mkdir-data', 'open-parent']);
   expect(fs.readdirSync(data)).toEqual([]);
-}, 20_000);
+  const retry = await host();
+  expect(retry.code, retry.err).toBe(0);
+  expect(retry.steps).toEqual([...parentSync, 'sessions', ...staging, ...after]);
+}, 35_000);
+
+test('parent I/O and post-open permission failures stop before staging even if DATA_DIR exists', async () => {
+  fs.mkdirSync(data);
+  for (const fault of ['EIO:open-parent', 'EIO:sync-parent', 'EACCES:sync-parent', 'EACCES:close-parent']) {
+    const result = await host(fault);
+    expect(result.code, result.err).toBe(1);
+    expect(result.err).toContain('injected ' + fault.replace(':', ' at '));
+    expect(result.steps).not.toContain('sessions');
+    expect(fs.existsSync(dir)).toBe(false);
+    expect(fs.existsSync(index)).toBe(false);
+  }
+}, 65_000);
 
 test('a provisioned data directory needs only traversal of its parent on first start, /session new and restart', async () => {
   const parent = join(root, 'traverse');
@@ -324,21 +346,38 @@ test('a provisioned data directory needs only traversal of its parent on first s
     if (process.getuid?.() !== 0) expect(() => fs.readdirSync(parent)).toThrow('EACCES');
     const first = await host();
     expect(first.code, first.err).toBe(0);
-    expect(first.steps).toEqual(['sessions', ...staging, ...after]);
+    const barrier = process.getuid?.() === 0 ? parentSync : ['open-parent'];
+    expect(first.steps).toEqual([...barrier, 'sessions', ...staging, ...after]);
     const old = manager.getActiveSession()!.id;
     const switched = await host(undefined, false, '/session new Garden');
     expect(switched.code, switched.err).toBe(0);
     expect(switched.out).toContain('Session switched.');
-    expect(switched.steps).not.toContain('sync-parent');
+    expect(switched.steps).not.toContain('open-parent');
     const next = manager.getActiveSession()!;
     expect(next.name).toBe('Garden');
     expect(next.id).not.toBe(old);
     expect(fs.readdirSync(dir).sort()).toEqual([old, next.id].sort());
     const reopened = await host();
     expect(reopened.code, reopened.err).toBe(0);
+    expect(reopened.steps).not.toContain('open-parent');
     expect(reopened.out).toContain('ID: ' + next.id);
   } finally { fs.chmodSync(parent, 0o700); }
 }, 50_000);
+
+test('standalone bootstrap under a writable, traversal-only parent succeeds on the first attempt', async () => {
+  const parent = join(root, 'traverse');
+  target(join(parent, 'data'));
+  fs.mkdirSync(parent);
+  fs.chmodSync(parent, 0o311);
+  try {
+    const first = await host();
+    expect(first.code, first.err).toBe(0);
+    expect(first.steps.slice(0, 2)).toEqual(['mkdir-data', 'open-parent']);
+    if (process.getuid?.() !== 0) expect(first.steps).not.toContain('sync-parent');
+    expect(first.steps).toContain('selected');
+    expect(fs.statSync(data).mode & 0o777).toBe(0o700);
+  } finally { fs.chmodSync(parent, 0o700); }
+}, 20_000);
 
 test('settings and an unusable diagnostic log do not mask evidence of a lost resident', () => {
   const settings = join(data, 'own-settings', 'own.json');
@@ -382,6 +421,7 @@ for (const cut of ['stage', 'closed', 'sync-stage', 'renamed', 'installed',
     fs.writeFileSync(reminders, '{"reminders":["fictional"]}');
     const result = await host(cut, false, '/session new Garden');
     expect(result.signal, result.err).toBe('SIGKILL');
+    expect(result.steps).not.toContain('open-parent');
     expect(result.steps.at(-1)).toBe(cut);
     const next = manager.findSession('Garden');
     const selected = ['new-selected', 'sync-new-selected', 'replacement'].includes(cut);

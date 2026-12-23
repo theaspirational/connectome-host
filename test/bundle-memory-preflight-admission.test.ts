@@ -2,7 +2,7 @@ import './bundle-memory-host.js';
 import { afterEach, beforeEach, describe, expect, setDefaultTimeout, spyOn, test } from 'bun:test';
 import * as childProcess from 'node:child_process';
 import * as net from 'node:net';
-import {
+import fs, {
   copyFileSync, existsSync, linkSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -744,6 +744,22 @@ describe('bundle-memory preflight --admission-only: the Host admission on the Co
     expect((await admission()).result.ok).toBe(true);
     writeFileSync(join(dataDir, 'heartbeat.json'), '{}');
     await refused(); // state without its session roots
+  });
+
+  test('(layout) admission leaves a provisioned but unselected directory untouched, including parent sync', async () => {
+    runtimeRecipe();
+    rmSync(join(dataDir, 'sessions.json'));
+    rmSync(join(dataDir, 'sessions'), { recursive: true });
+    const before = lstatSync(dataDir);
+    const sync = spyOn(fs, 'fsyncSync');
+    try {
+      const run = await admission();
+      expectNothingStarted(run);
+      expect(run.result.ok).toBe(true);
+      expect(sync).not.toHaveBeenCalled();
+      expect(tree(dataDir)).toEqual([]);
+      expect(lstatSync(dataDir).ctimeMs).toBe(before.ctimeMs);
+    } finally { sync.mockRestore(); }
   });
 
   function pendingFirstStart(cut: string) {

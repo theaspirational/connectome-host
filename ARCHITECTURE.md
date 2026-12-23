@@ -468,6 +468,18 @@ don't simulate power loss. Crash durability depends on successful syncs
 and storage honoring them; the save doesn't sync ancestors of a newly made
 data directory.
 
+On a fresh start the Host separately syncs the immediate parent of
+`DATA_DIR` before staging the first session. It does this even if the
+directory already exists: provisioning may have stopped between mkdir and
+sync, or another process may have created it. Standalone creation also
+syncs that entry before saving the recipe. A parent that allows traversal
+but denies opening for read (`EACCES` or `EPERM`) is supported; other open
+errors and all sync or close failures stop selection. With traversal alone
+the Host **cannot** make the `DATA_DIR` entry durable. For power-loss
+durability, provision and sync that entry externally in this case, and
+ensure the ancestor chain and any symlink targets are already durable.
+Neither normal restart nor `/session new` repeats this provisioning step.
+
 A save failure through rename reports no replacement. On a parent open,
 sync or close failure **after rename**, the manager synchronously re-reads
 the file. Only an exact byte match permits republication of those same

@@ -34,9 +34,8 @@ export function prepareDataDirectory(path: string, provisioned: boolean): void {
     }
   }
   fs.mkdirSync(path, { mode: PRIVATE_DIR_MODE });
-  // Persist our new entry before staging. An already provisioned directory
-  // only requires traversal of its parent, not permission to read it.
-  syncDirectory(parent);
+  // Persist the new entry before the Host saves its recipe.
+  syncDirectory(parent, { allowTraversalOnly: true });
 }
 
 // rename(2) can silently replace an empty directory. Never emulate exclusive
@@ -65,8 +64,16 @@ export function installExclusive(stage: string, final: string): void {
   if (result !== 0) refuse(`could not exclusively rename ${stage} to ${final}`);
 }
 
-function syncDirectory(path: string): void {
-  const fd = fs.openSync(path, fs.constants.O_RDONLY | fs.constants.O_DIRECTORY);
+function syncDirectory(path: string, { allowTraversalOnly = false } = {}): void {
+  let fd: number;
+  try {
+    fd = fs.openSync(path, fs.constants.O_RDONLY | fs.constants.O_DIRECTORY);
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    if (allowTraversalOnly && (code === 'EACCES' || code === 'EPERM')) return;
+    throw error;
+  }
+  // Once open, even a permission error is a failed barrier.
   try { fs.fsyncSync(fd); } finally { fs.closeSync(fd); }
 }
 
@@ -77,7 +84,12 @@ function stageStore(data: string, session: SessionMeta, check: Check, firstStart
   const stage = join(dir, '.new-' + session.id);
   check(stage);
   check(join(dir, session.id));
-  if (firstStart && !entryAt(dir)) fs.mkdirSync(dir, { mode: PRIVATE_DIR_MODE });
+  if (firstStart) {
+    // Finding DATA_DIR doesn't prove its mkdir was synced. Repeat this on
+    // every unselected start, including retries with an orphaned stage.
+    syncDirectory(dirname(fs.realpathSync(data)), { allowTraversalOnly: true });
+    if (!entryAt(dir)) fs.mkdirSync(dir, { mode: PRIVATE_DIR_MODE });
+  }
   fs.mkdirSync(stage, { mode: PRIVATE_DIR_MODE });
   // mkdir inherits setgid from a shared parent. Normalize only our own
   // exclusive new directory, never a recovery candidate or its parent.
