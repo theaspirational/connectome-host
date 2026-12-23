@@ -127,7 +127,8 @@ function textOf(system: unknown): string {
 export function estimateNativeRequestTokens(request: Pick<NormalizedRequest, 'system' | 'tools' | 'messages'>): number {
   let tokens = defaultTokenEstimator(textOf(request.system));
   if (request.tools && request.tools.length > 0) tokens += defaultTokenEstimator(JSON.stringify(request.tools));
-  for (const message of request.messages) tokens += defaultTokenEstimator(JSON.stringify(message));
+  // A cache marker is not input: marking a message doesn't change its estimate.
+  for (const { cacheBreakpoint: _marker, ...message } of request.messages) tokens += defaultTokenEstimator(JSON.stringify(message));
   return tokens;
 }
 
