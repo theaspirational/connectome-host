@@ -5938,42 +5938,9 @@ export class BundleMemoryStrategy implements ContextStrategy {
     if (raw.version !== 3 || !Array.isArray(raw.activeFiles))
       throw this.coordinator.packError('Incompatible stored generation or DNA binding');
     if (raw.dnaSha256 !== dna.sha256 && !this.config.ownerAdoption?.dna) throw this.unadoptedDnaError(raw, dna);
-    if (!raw.activeFiles.every(f => f && typeof f.relativePath === 'string' && typeof f.content === 'string'))
-      throw this.coordinator.packError('Malformed stored active core');
+    const fault = storedStateFault(raw, this.store.currentSequence());
+    if (fault !== null) throw this.coordinator.packError(fault);
     const active = snapshot(raw.activeFiles);
-    if (active.sha256 !== raw.activeGeneration?.coreSha256)
-      throw this.coordinator.packError('Stored active core digest mismatch');
-    if (!Number.isSafeInteger(raw.anchor) || raw.anchor < 0 || raw.anchor > this.store.currentSequence() ||
-        !Number.isSafeInteger(raw.reviewedThroughSequence) || raw.reviewedThroughSequence < 0 ||
-        raw.reviewedThroughSequence > this.store.currentSequence() ||
-        !Array.isArray(raw.generations) ||
-        !Number.isSafeInteger(raw.activeGeneration.gen) || raw.activeGeneration.gen < 0 ||
-        raw.activeGeneration.tag !== `gen.${raw.activeGeneration.gen}` ||
-        raw.generations.at(-1)?.coreSha256 !== active.sha256 ||
-        raw.generations.at(-1)?.gen !== raw.activeGeneration.gen)
-      throw this.coordinator.packError('Invalid stored memory frontier');
-    const pending = raw.pendingGeneration;
-    if (pending !== null && (!pending || pending.gen !== raw.activeGeneration.gen + 1 ||
-        pending.tag !== `gen.${pending.gen}` || !Array.isArray(pending.provenance) ||
-        !Number.isSafeInteger(pending.reviewedThroughSequence) ||
-        // Equal only for core effects staged without credit (an explicit
-        // reconciliation or an owner adoption), which never advance the frontier.
-        pending.reviewedThroughSequence < raw.activeGeneration.reviewedThroughSequence ||
-        pending.reviewedThroughSequence > raw.reviewedThroughSequence))
-      throw this.coordinator.packError('Invalid pending generation');
-    if (!validV1Pressure(raw.v1Pressure, this.store.currentSequence()) || !validV1Gaps(raw.v1Gaps, this.store.currentSequence()))
-      throw this.coordinator.packError('Invalid stored v1 pressure episode or gap record');
-    // An owed v1 move is never past the credit it was saved with.
-    if (!validV1WindowMove(raw.v1WindowMove, raw.reviewedThroughSequence))
-      throw this.coordinator.packError('Invalid stored v1 window move');
-    if (!validV1Handoff(raw.v1Handoff, this.store.currentSequence()))
-      throw this.coordinator.packError('Invalid stored v1 window handoff');
-    if (!validV1HandoffWake(raw.v1HandoffWake, this.store.currentSequence()))
-      throw this.coordinator.packError('Invalid stored v1 handoff wake record');
-    if (!validV1Timeline(raw.v1Timeline))
-      throw this.coordinator.packError('Invalid stored v1 timeline record');
-    if (!validOwnerAdoptions(raw.ownerAdoptions, raw.activeGeneration.gen))
-      throw this.coordinator.packError('Invalid stored owner adoption record');
     const journal: unknown = raw.reviewWriteJournal;
     const plan = this.planOwnerAdoption(raw, dna, journal !== undefined && journal !== null);
     const state = plan?.state ?? raw;
@@ -6280,6 +6247,45 @@ const seqOk = (v: unknown, max: number): v is number => Number.isSafeInteger(v) 
 const countOk = (v: unknown): v is number => Number.isSafeInteger(v) && (v as number) >= 0;
 
 /** A stored v1 pressure episode: absent, null, or exactly the persisted shape. */
+/**
+ * What is wrong with a stored state of version 3 by itself, whatever the
+ * bundle and the recipe say now, or null. The start (loadState) and the look
+ * at a store with no session index (settled-state.ts) read it alike.
+ */
+export function storedStateFault(raw: PersistedBundleStrategyState, currentSequence: Sequence): string | null {
+  if (!raw.activeFiles.every(f => f && typeof f.relativePath === 'string' && typeof f.content === 'string'))
+    return 'Malformed stored active core';
+  const active = snapshot(raw.activeFiles);
+  if (active.sha256 !== raw.activeGeneration?.coreSha256) return 'Stored active core digest mismatch';
+  if (!Number.isSafeInteger(raw.anchor) || raw.anchor < 0 || raw.anchor > currentSequence ||
+      !Number.isSafeInteger(raw.reviewedThroughSequence) || raw.reviewedThroughSequence < 0 ||
+      raw.reviewedThroughSequence > currentSequence ||
+      !Array.isArray(raw.generations) ||
+      !Number.isSafeInteger(raw.activeGeneration.gen) || raw.activeGeneration.gen < 0 ||
+      raw.activeGeneration.tag !== `gen.${raw.activeGeneration.gen}` ||
+      raw.generations.at(-1)?.coreSha256 !== active.sha256 ||
+      raw.generations.at(-1)?.gen !== raw.activeGeneration.gen)
+    return 'Invalid stored memory frontier';
+  const pending = raw.pendingGeneration;
+  if (pending !== null && (!pending || pending.gen !== raw.activeGeneration.gen + 1 ||
+      pending.tag !== `gen.${pending.gen}` || !Array.isArray(pending.provenance) ||
+      !Number.isSafeInteger(pending.reviewedThroughSequence) ||
+      // Equal only for core effects staged without credit (an explicit
+      // reconciliation or an owner adoption), which never advance the frontier.
+      pending.reviewedThroughSequence < raw.activeGeneration.reviewedThroughSequence ||
+      pending.reviewedThroughSequence > raw.reviewedThroughSequence))
+    return 'Invalid pending generation';
+  if (!validV1Pressure(raw.v1Pressure, currentSequence) || !validV1Gaps(raw.v1Gaps, currentSequence))
+    return 'Invalid stored v1 pressure episode or gap record';
+  // An owed v1 move is never past the credit it was saved with.
+  if (!validV1WindowMove(raw.v1WindowMove, raw.reviewedThroughSequence)) return 'Invalid stored v1 window move';
+  if (!validV1Handoff(raw.v1Handoff, currentSequence)) return 'Invalid stored v1 window handoff';
+  if (!validV1HandoffWake(raw.v1HandoffWake, currentSequence)) return 'Invalid stored v1 handoff wake record';
+  if (!validV1Timeline(raw.v1Timeline)) return 'Invalid stored v1 timeline record';
+  if (!validOwnerAdoptions(raw.ownerAdoptions, raw.activeGeneration.gen)) return 'Invalid stored owner adoption record';
+  return null;
+}
+
 function validV1ConfirmedEffects(value: unknown): boolean {
   if (value === undefined) return true;
   if (!value || typeof value !== 'object' || Array.isArray(value)) return false;

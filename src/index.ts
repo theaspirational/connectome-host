@@ -1340,6 +1340,7 @@ async function main() {
   const reselected = await reselectSoleStore(config.dataDir, {
     trialOver,
     agentName: (sidecar) => resolveAgentName({ explicit: recipe.agent.name, sidecar, default: 'agent' }).name,
+    storeChecks: extensions.storeChecks,
     say: (line) => console.warn(`[session] ${line}`),
   });
   const { manager: sessionManager, session: activeSession } = startSession(config.dataDir, checkStore);
@@ -1558,10 +1559,15 @@ async function main() {
   const serve = (): void => { getWebUiModule(app.framework)?.setApp(app); };
   if (batch) serve();
   else hostUpdate.whenStopAttached(serve);
-  for (const [kind, message, data] of queuedAlerts.splice(0)) {
-    (framework as unknown as { notifyOpsAlert?: (k: string, a: string, m: string, d?: Record<string, unknown>) => void })
-      .notifyOpsAlert?.(kind, agentName, message, data);
-  }
+  const sendQueuedAlerts = (): void => {
+    for (const [kind, message, data] of queuedAlerts.splice(0)) {
+      (framework as unknown as { notifyOpsAlert?: (k: string, a: string, m: string, d?: Record<string, unknown>) => void })
+        .notifyOpsAlert?.(kind, agentName, message, data);
+    }
+  };
+  // The TUI hides stderr and only draws alerts sent once it follows the
+  // framework, so it asks for these itself.
+  if (headless || noTui) sendQueuedAlerts();
 
   try {
     if (headless) {
@@ -1576,7 +1582,7 @@ async function main() {
       await runPiped(app);
     } else {
       const { runTui } = await import('./tui.js');
-      await runTui(app);
+      await runTui(app, sendQueuedAlerts);
     }
   } finally {
     if ((!headless && !noTui) || app.selectionFailure) {

@@ -38,7 +38,7 @@ const CONFIG = {
 
 function recordingApi() {
   const seen = {
-    guards: 0, isolations: 0, validators: [] as Array<(ctx: Ext.RecipeValidatorContext) => string | undefined>,
+    guards: 0, isolations: 0, storeChecks: 0, validators: [] as Array<(ctx: Ext.RecipeValidatorContext) => string | undefined>,
     notices: new Map<string, { render: Ext.WebNoticeRenderer; clear: boolean }>(), strategies: [] as string[], modules: 0,
     routes: [] as string[], privateAttempts: 0, homeClasses: new Map<string, Ext.NoticeHomeClass>(),
   };
@@ -46,6 +46,7 @@ function recordingApi() {
     registerRequestGuard: () => { seen.guards++; },
     registerToolIsolation: () => { seen.isolations++; },
     registerRecipeValidator: (validate) => { seen.validators.push(validate); },
+    registerStoreCheck: () => { seen.storeChecks++; },
     registerWebNotice: (kind, render, options) => { seen.notices.set(kind, { render, clear: options?.clear === true }); },
     registerStrategy: (type) => { seen.strategies.push(type); },
     registerModule: () => { seen.modules++; },
@@ -57,10 +58,10 @@ function recordingApi() {
 }
 
 describe('register: the hooks that replaced the host\'s bundle-memory code', () => {
-  test('one strategy and module, two request guards, a tool isolation, a recipe validator, the Memory Review notices and hold routes', () => {
+  test('one strategy and module, two request guards, a tool isolation, a recipe validator, a store check, the Memory Review notices and hold routes', () => {
     const { api, seen } = recordingApi();
     register(api, CONFIG);
-    expect(seen).toMatchObject({ guards: 2, isolations: 1, strategies: ['bundle-memory'], modules: 1, privateAttempts: 1 });
+    expect(seen).toMatchObject({ guards: 2, isolations: 1, storeChecks: 1, strategies: ['bundle-memory'], modules: 1, privateAttempts: 1 });
     expect(seen.validators).toHaveLength(1);
     expect(seen.routes).toEqual([REVIEW_HOLDS_ROUTE, REVIEW_RECONCILE_ROUTE]);
     expect([...seen.notices].map(([kind, { clear }]) => [kind, clear])).toEqual([

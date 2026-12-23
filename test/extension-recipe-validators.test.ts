@@ -52,6 +52,11 @@ describe('registerRecipeValidator', () => {
     await expect(hostWith({}, { odd: '"no"' })).rejects.toThrow('extension "odd": registerRecipeValidator requires a function');
   });
 
+  test('refuses a store check that is not a function, naming the extension', async () => {
+    await expect(hostWith({}, { odd: '() => undefined); api.registerStoreCheck("no"' }))
+      .rejects.toThrow('extension "odd": registerStoreCheck requires a function');
+  });
+
   test("a validator gets the recipe, its entry's name, its config as loaded and as written", async () => {
     const seen: RecipeValidatorContext[] = [];
     (globalThis as { seenByValidator?: RecipeValidatorContext[] }).seenByValidator = seen;

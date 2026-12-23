@@ -228,8 +228,10 @@ function usage(): string {
     '',
     '  --data-dir <dir>   DATA_DIR (default: $DATA_DIR, else ./data), relative to the working directory',
     '  --admission-only   stop after recipe and host-isolation: the CLI starts only its check child, and',
-    '                     the check starts no connector, OKFy launcher or git, opens no Chronicle, makes no',
-    '                     network call and writes nothing but its private report file (then removed)',
+    '                     the check starts no connector, OKFy launcher or git, makes no network call and',
+    '                     writes nothing but its private report file (then removed). It opens no Chronicle,',
+    '                     but with sessions.json missing beside one store: then it copies that store to its',
+    '                     private directory under TMPDIR, opens the copy, and removes it',
     '  --json             print the result as one JSON document',
   ].join('\n');
 }

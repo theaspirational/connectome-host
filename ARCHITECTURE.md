@@ -522,15 +522,30 @@ the index, a store that is held, incomplete, repaired by its first open,
 damaged or empty, or a sign of unfinished work:
 
 - input no resident was shown, or whose showing isn't on record; a resident's
-  last turn with no reply, or a tool round it never went on from. A resident
-  that stayed silent on purpose looks the same, and is refused too;
+  last turn with no reply, or a tool round it never went on from. This goes by
+  the order of the resident's own window, where input that came during a turn
+  follows that turn's reply, and by the recorded start of its last turn. A
+  resident that stayed silent on purpose looks the same, and is refused too;
+- a reply to a channel without a receipt that says only where it arrived: one
+  that failed, wasn't confirmed, or was partly held or suppressed, or for
+  which no receipt was written. A reply that had no channel to go to, such as
+  one at the console, is finished, and the notice says so;
+- speech held as a draft, or that may have been posted, until its resident
+  delivers or dismisses it;
 - undelivered results, interrupted agents or subagents, a tune-out,
   coalesced pushes, deferred writes, a quiesced host, or an unknown recovery
   file;
 - `headless.pid`, `self-restart.json`, or a fleet child that may still run;
 - an agent registry that doesn't list the agent the recipe runs, a state the
-  check doesn't know (an extension's, such as bundle-memory's), or a release
-  on its trial.
+  check doesn't know, or a release on its trial.
+
+An extension's state is known only if the extension is loaded and vouches for
+it (`registerStoreCheck` in `src/extensions.ts`). Bundle-memory does
+(`extensions/bundle-memory/settled-state.ts`) for a state that is sound, that
+matches the recipe's DNA and the bundle's `core/` on disk, and that owes
+nothing: no Review write in doubt, generation waiting to become active, turn
+held back, window move, wake or timeline entry, and no `ownerAdoption` in the
+recipe.
 
 Finding none doesn't prove that every outside action was settled. Reminders
 and due heartbeats aren't checked or changed: they go on as after any start.
@@ -540,11 +555,15 @@ store's lock, if nothing changed since the look. A cut before the rename
 leaves no index, and the next start does it all again; after it, the next
 start is an ordinary one. The entry has the store's own id, a name made from
 it, `reselectedAt`, and no `createdAt`. A notice on stderr (or in
-`headless.log`), an ops alert and `/session` say that the index was missing.
+`headless.log`), an ops alert, which the TUI draws, and `/session` say that
+the index was missing.
 They don't say that this session was the latest or the only one.
 
-The store audit and bundle preflight stay read-only: they refuse a store
-with no index and select nothing. Start the Host first.
+The store audit refuses a store with no index. The bundle-memory preflight
+asks `checkSoleStore()`, the same check on a private copy, whether the Host
+would select the store: it passes with `reselects`, or refuses with
+`session-not-reselectable`. Both select nothing and write nothing in the data
+directory.
 
 ## Scripts
 

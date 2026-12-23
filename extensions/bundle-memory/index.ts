@@ -9,6 +9,7 @@ import { openReviewMemory } from './okfy.js';
 import { refuseReviewRoundWithoutItsImages } from './native-review.js';
 import { bindHostPrivateAttempts } from './host-private-attempts.js';
 import { bundleMemoryRecipeFault } from './recipe-checks.js';
+import { bundleMemoryStoreCheck } from './settled-state.js';
 import { REVIEW_HOLDS_ROUTE, REVIEW_RECONCILE_ROUTE, reviewHoldsRoute, reviewReconcileRoute, type ReviewHoldFramework } from './review-hold-routes.js';
 import { REVIEW_BUDGET_KIND, REVIEW_OVER_LIMIT_KIND, reviewBudgetNotice, withReviewBudgetText } from './notices/review-budget-notice.js';
 import { REVIEW_PASS_FAILED_KIND, REVIEW_WRITE_UNCERTAIN_KIND, withReviewPassText } from './notices/review-pass-notice.js';
@@ -71,6 +72,7 @@ export function register(api: ExtensionApi, rawConfig: Record<string, unknown>):
     bindHostPrivateAttempts(api.usePrivateProviderAttempts());
   }
   api.registerRecipeValidator(bundleMemoryRecipeFault);
+  api.registerStoreCheck?.(bundleMemoryStoreCheck(resolved));
   // Review budget/exposure, pass-failure and episode notices reach the Web UI's clients as fixed text, figures and codes only.
   for (const kind of [REVIEW_BUDGET_KIND, REVIEW_OVER_LIMIT_KIND]) {
     api.registerWebNotice(kind, (alert) => {

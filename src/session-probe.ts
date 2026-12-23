@@ -420,7 +420,7 @@ async function examine(copy: string, { id, recoveryFiles }: Survey, inspect?: In
     const branch = store.currentBranch().name;
     const branches = store.listBranches().length;
     const unpresented = await unpresentedRows(store, states, messages);
-    inspect?.(store, id);
+    await inspect?.(store, id);
     return { kind: 'complete', id, records, messages, branch, branches, pending: { unpresented, recoveryFiles } };
   } catch (thrown) {
     return refused(id, copy, thrown, { changed, truncated });
@@ -435,7 +435,7 @@ function within(parent: string, path: string): boolean {
 }
 
 /** Reads more of a complete store from its open copy, which is thrown away. */
-export type Inspect = (copy: JsStore, id: string) => void;
+export type Inspect = (copy: JsStore, id: string) => void | Promise<void>;
 
 // What each finding was made of, to tell later whether it still holds.
 const surveyed = new WeakMap<SoleStoreProbe, { root: string; before: Survey }>();

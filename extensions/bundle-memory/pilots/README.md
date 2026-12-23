@@ -1143,6 +1143,17 @@ refused with a fixed code, never followed or repaired:
   never both. It reads those files without following links or blocking and
   never opens a Chronicle or finishes the install. Start the same Host
   bundle after admission to finish it; the store audit still refuses until then.
+- With no `sessions.json` beside exactly one store, the preflight asks the
+  Host's own check whether a start would select that store again
+  ("A missing session index" in `ARCHITECTURE.md`). It passes with the fact
+  `reselects`, or refuses with `session-not-reselectable`; then a start of the
+  Host refuses too, changes nothing and names what stops it. The Host must be
+  stopped. This check opens a Chronicle, but only a private copy, made in the
+  CLI's own directory under `TMPDIR` (which needs room for the store) and
+  removed with it. The memory must be settled: a state that is sound, matches
+  the recipe's DNA and the bundle's `core/`, and has no Review write in doubt,
+  generation waiting to become active, held turn, window move, wake or
+  timeline entry owed. Otherwise restore `sessions.json`.
 
 The verdict is a snapshot of stable files of an immutable prepared build. It
 re-reads the layout (the index text and the inode and type of every entry
@@ -1158,9 +1169,9 @@ filesystem looks like a plain directory). It is not a sandbox.
 
 `--admission-only` runs the `recipe` and `host-isolation` checks only. The
 CLI starts only its check child (below); the check starts no connector, no
-OKFy launcher and no `git`, opens no Chronicle, makes no network call and
-writes nothing (the check child writes only its report file, below, which
-the CLI removes); it exits 1 when the Host would refuse. It shows that the Host admits the configuration, not that
+OKFy launcher and no `git`, opens no Chronicle but the private copy above,
+makes no network call and writes nothing else (the check child writes only its
+report file, below, which the CLI removes); it exits 1 when the Host would refuse. It shows that the Host admits the configuration, not that
 any connector connects or authenticates. Without the flag the preflight goes
 on to the DNA, bundle-policy, Git identity, OKFy launcher handshake (which
 starts the OKFy launcher) and provider checks.

@@ -10,13 +10,16 @@
  * start to do again; after it, the next start is an ordinary one.
  *
  * One Host per data directory, as for every start: the caller is that Host,
- * before it has opened anything there.
+ * before it has opened anything there. checkSoleStore() alone writes nothing
+ * there, so a preflight can ask it what such a start would decide.
  */
 import fs from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { audienceOf, residentContextOptions } from '@animalabs/agent-framework';
+import { residentContextOptions } from '@animalabs/agent-framework';
 import type { JsStore } from '@animalabs/chronicle';
+import { ContextManager } from '@animalabs/context-manager';
+import type { StoreCheck } from './extensions.js';
 import { entryAt, refuse, STORE_ID } from './session-layout.js';
 import { SessionManager } from './session-manager.js';
 import { actIfUnchanged, probeSoleStore, type SoleStoreProbe } from './session-probe.js';
@@ -81,27 +84,143 @@ function residentsOf(registry: unknown): string[] | string {
 const asksNothing = (metadata: Json): boolean =>
   metadata.kind === 'clock' || ['session-start', 'restart', 'own-settings'].includes(metadata.hostNote as string);
 
-/** Whether the last thing on record for a resident is its own finished turn.
- *  A resident can also stay silent on purpose; the record doesn't tell that
- *  from a turn that was cut off, so it counts as unfinished. */
-function lastTurn(rows: unknown[], name: string): string | undefined {
-  const sees = residentContextOptions(name).viewFilter!;
-  for (const row of [...rows].reverse()) {
-    if (!isRecord(row) || typeof row.participant !== 'string' || !Array.isArray(row.content)) return 'holds a row of another form';
-    if (!sees(row as unknown as Parameters<typeof sees>[0])) continue;
-    const stamp = audienceOf(row.metadata as Parameters<typeof audienceOf>[0]);
-    const own = row.participant === name;
-    if (!own && stamp && stamp.ownRowOf !== name && !stamp.audience.includes(name)) continue;
-    if (asksNothing(isRecord(row.metadata) ? row.metadata : {})) continue;
-    const has = (type: string) => (row.content as unknown[]).some(block => isRecord(block) && block.type === type);
-    if (own) return has('tool_use') ? `ends with a tool call of ${name}'s that has no result` : undefined;
-    return has('tool_result') ? `ends with a tool result that ${name} never went on from` : `ends with input that ${name} never answered`;
+type Row = ReturnType<ContextManager['getPresentedMessages']>[number];
+const metadataOf = (row: Row): Json => isRecord(row.metadata) ? row.metadata : {};
+const holds = (row: Row, type: string): boolean => row.content.some(block => block.type === type);
+
+/** Whether a receipt says only that plain speech reached channels: each part
+ *  after the arrow is a channel, as `#label (name)` or a bare name. The
+ *  framework puts anything held, unconfirmed, suppressed or kept private in
+ *  the same line, in words, and names the drafts in the metadata. */
+function confirmsDelivery(row: Row): boolean {
+  const [block, ...rest] = row.content;
+  const said = /^\[delivered\] plain speech → ([^\n]+)$/.exec(block?.type === 'text' ? block.text : '')?.[1];
+  return !rest.length && said !== undefined && metadataOf(row).draftIds === undefined
+    && said.split(' · ').every(part => /^(#.+ \(\S+\)|\S+)$/.test(part));
+}
+
+/** What the framework stored of a reply that reached no channel: one it was
+ *  to send to a channel may have been posted all the same, or is missed
+ *  there; one that had no channel to go to was never on its way. */
+const failedReply = (metadata: Json): 'to a channel' | 'nowhere' | undefined =>
+  metadata.system !== true || metadata.kind !== 'discord-send-failed' ? undefined
+    : metadata.channelId === '' && metadata.outcome !== 'unknown' ? 'nowhere' : 'to a channel';
+
+/**
+ * Whether the last turn on record for a resident is finished: it ends with
+ * the resident's own words, and they reached the channel that asked, if one
+ * did. `rows` are its window's, in the order its requests carry them: input
+ * that came during a turn stands after that turn's reply there, though the
+ * record has it before. `startedAt` is that window's length when the last
+ * turn started, which also shows a turn whose input an earlier one had read.
+ *
+ * A resident can also stay silent on purpose; the record doesn't tell that
+ * from a turn that was cut off, so it counts as unfinished.
+ */
+function lastTurn(rows: Row[], name: string, startedAt: number, at: (row: Row) => number | undefined, remarks: string[]): string | undefined {
+  const uncertain = `ends with a reply of ${name}'s that isn't confirmed to have reached its channel`;
+  const finished = (row: Row) => row.participant === name && !holds(row, 'tool_use');
+  let receipt = false;
+  let nowhere = false;
+  let last = rows.length - 1;
+  for (; last >= 0; last--) {
+    const metadata = metadataOf(rows[last]!);
+    if (metadata.system === true && metadata.kind === 'delivery-receipt') {
+      if (!confirmsDelivery(rows[last]!)) return uncertain;
+      receipt = true;
+    } else if (failedReply(metadata) === 'nowhere') nowhere = true;
+    else if (failedReply(metadata)) return uncertain;
+    else if (!asksNothing(metadata)) break;
   }
+  const reply = rows[last];
+  if (reply && !finished(reply)) {
+    if (reply.participant === name) return `ends with a tool call of ${name}'s that has no result`;
+    return holds(reply, 'tool_result') ? `ends with a tool result that ${name} never went on from` : `ends with input that ${name} never answered`;
+  }
+  if (startedAt > 0 && !(reply && (at(reply) ?? -1) >= startedAt)) return `shows a turn of ${name}'s that started and has no reply`;
+  // The rest of that turn, and what it was asked, back to the reply before.
+  let asked = false;
+  for (let i = last - 1; i >= 0; i--) {
+    const row = rows[i]!;
+    const metadata = metadataOf(row);
+    if (finished(row) && (at(row) ?? -1) < startedAt) break;
+    if (failedReply(metadata) === 'to a channel') return uncertain;
+    if (metadata.system !== true && row.participant !== name && typeof metadata.channelId === 'string' && metadata.channelId) asked = true;
+  }
+  if (asked && !receipt) return uncertain;
+  if (nowhere) remarks.push(`${name}'s last reply had no channel to go to, and is only in the history.`);
   return undefined;
 }
 
+/** The window length at which a resident's last turn started, 0 if none did. */
+function lastStart(copy: JsStore, states: Set<string>, name: string, branch: string): number {
+  const tree = 'framework/turn-checkpoints/tree';
+  const entry = states.has(tree) ? copy.treeGet(tree, name) : null;
+  if (!entry) {
+    const old = states.has('framework/turn-checkpoints') ? copy.getStateJson('framework/turn-checkpoints') : null;
+    if (isRecord(old) && !isEmpty(old[name])) throw new Error(`the last turn of ${name}'s was recorded by an older release`);
+    return 0;
+  }
+  const kept: unknown = JSON.parse(copy.getBlob(entry.blobHash)?.toString() ?? 'null');
+  if (!Array.isArray(kept)) throw new Error(`the turns of ${name}'s aren't a list`);
+  if (!kept.length) return 0;
+  const start: unknown = kept.at(-1);
+  if (!isRecord(start) || start.windowBranch !== branch || !Number.isSafeInteger(start.indexLengthBefore)) {
+    throw new Error(`the last turn of ${name}'s has another form, or is on another branch`);
+  }
+  return start.indexLengthBefore as number;
+}
+
+/** Plain speech the framework holds as a draft, which only its resident may
+ *  send, or that may have been posted. It is kept in records that no state
+ *  lists: a checkpoint of all drafts, then what became of each since. */
+function openDrafts(copy: JsStore): string | undefined {
+  const type = 'framework/prose-draft';
+  const newest = (ids: string[]) => ids.map(BigInt).sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+  const read = (id: bigint): Json => {
+    const value: unknown = JSON.parse(Buffer.from(copy.getRecord(String(id))!.payload).toString('utf8'));
+    if (!isRecord(value)) throw new Error('a record of another form');
+    return value;
+  };
+  const checkpoint = newest(copy.getRecordIdsByType(`${type}/checkpoint`)).at(-1);
+  const base = checkpoint === undefined ? undefined : read(checkpoint);
+  const snapshot = base?.snapshot ?? { drafts: [] };
+  if (!isRecord(snapshot) || !Array.isArray(snapshot.drafts)) throw new Error('a checkpoint of another form');
+  // By attempt, whether it is known to have posted nothing.
+  interface Kept { id: string; delivered: boolean; dismissed: boolean; risk: boolean; attempts: Map<unknown, boolean> }
+  const drafts = new Map<string, Kept>();
+  const key = (agent: unknown, id: unknown) => JSON.stringify([agent, id]);
+  const outcome = (draft: Kept, attempt: unknown, result: unknown) => {
+    const status = isRecord(result) ? result.status : undefined;
+    if (status === 'delivered') draft.delivered = true;
+    draft.attempts.set(attempt, status !== undefined && status !== 'unknown');
+  };
+  const add = (draft: unknown) => {
+    if (!isRecord(draft) || typeof draft.id !== 'string') throw new Error('a draft of another form');
+    const kept: Kept = { id: draft.id, delivered: false, dismissed: draft.dismissedAt !== undefined, risk: draft.inheritedRisk !== undefined, attempts: new Map() };
+    for (const attempt of (draft.attempts ?? []) as Json[]) outcome(kept, attempt.attemptId, attempt.outcome);
+    drafts.set(key(draft.agent, draft.id), kept);
+  };
+  snapshot.drafts.forEach(add);
+  const through = BigInt((base?.through as string | undefined) ?? 0);
+  for (const id of newest(copy.getRecordIdsByType(type))) {
+    if (id <= through) continue;
+    const entry = read(id);
+    if (entry.op === 'held') { add(entry.draft); continue; }
+    const draft = drafts.get(key(entry.agent, entry.id));
+    if (entry.op === 'attempt') draft?.attempts.set(entry.attemptId, false);
+    else if (entry.op === 'outcome') { if (draft) outcome(draft, entry.attemptId, entry.outcome); }
+    else if (entry.op === 'dismissed') { if (draft) draft.dismissed = true; }
+    else if (entry.op !== 'noticed') throw new Error('an entry of another form');
+  }
+  const open = [...drafts.values()].filter(draft => !draft.delivered
+    && (!draft.dismissed || draft.risk || [...draft.attempts.values()].includes(false))).map(draft => draft.id);
+  return open.length ? `hold speech that wasn't sent, or may have been (${open.join(', ')})` : undefined;
+}
+
 // States that hold no unfinished outside work, or whose work is checked
-// below. Anything else that holds a value, such as an extension's, is unknown.
+// below. Anything else that holds a value is unknown, unless the extension
+// that keeps it is loaded and has looked at it (StoreCheck).
 const known = [
   /^messages$/, /^workspace\//, /^mcpl\//,
   /^framework\/(state|dendrite|dendrite\/ended|deferred-writes|inference-log|process-log|tool-result-guard|conversation-router|turn-checkpoints(\/tree)?)$/,
@@ -111,11 +230,25 @@ const known = [
 
 /** What the store, by its open copy, and its recovery files say of work left
  *  unfinished, and whether it is the configured agent's. */
-function inTheStore(copy: JsStore, recovery: string, configured: string, blockers: string[]): void {
+async function inTheStore(copy: JsStore, recovery: string, configured: string, checks: readonly StoreCheck[],
+  blockers: string[], remarks: string[]): Promise<void> {
   const states = new Set(copy.listStates().map(state => state.id));
   const state = (id: string): unknown => states.has(id) ? copy.getStateJson(id) : null;
+  const looked = new Set<string>();
+  for (const check of checks) {
+    settled("an extension's record", blockers, () => {
+      const { covers, unsettled } = check({
+        namespace: residentContextOptions(configured).namespace!, ids: [...states], sequence: copy.currentSequence(), read: state,
+      });
+      for (const id of covers) looked.add(id);
+      blockers.push(...unsettled);
+      return undefined;
+    });
+  }
   for (const id of states) {
-    if (!known.some(pattern => pattern.test(id)) && !isEmpty(state(id))) blockers.push(`the state ${id} isn't one this check can read`);
+    if (!looked.has(id) && !known.some(pattern => pattern.test(id)) && !isEmpty(state(id))) {
+      blockers.push(`the state ${id} isn't one this check can read`);
+    }
   }
 
   const files = entryAt(recovery) ? fs.readdirSync(recovery).sort() : [];
@@ -162,15 +295,22 @@ function inTheStore(copy: JsStore, recovery: string, configured: string, blocker
     residents = found;
     return found.includes(configured) ? undefined : `doesn't list ${configured}, the agent this Host runs`;
   });
-  settled('the history', blockers, () => {
-    const rows = state('messages') ?? [];
-    if (!Array.isArray(rows)) return "isn't a list of messages";
-    for (const name of residents) {
-      const why = lastTurn(rows, name);
-      if (why) return why;
-    }
-    return undefined;
-  });
+  settled("the framework's drafts", blockers, () => openDrafts(copy));
+  for (const name of residents) {
+    let why: string | undefined;
+    try {
+      const manager = await ContextManager.open({ store: copy, ...residentContextOptions(name) });
+      try {
+        // Without a written window, the probe has already said that what the
+        // resident was shown isn't known.
+        if (manager.windowMode() === 'presented') {
+          const rows = manager.getPresentedMessages();
+          why = lastTurn(rows, name, lastStart(copy, states, name, manager.currentBranch().name), row => manager.ordinalOf(row.id), remarks);
+        }
+      } finally { manager.close(); }
+    } catch (error) { why = `can't be read (${messageOf(error)})`; }
+    if (why) blockers.push(`the history ${why}`);
+  }
 }
 
 function whyNot(found: SoleStoreProbe): string {
@@ -190,45 +330,57 @@ export interface ReselectOptions {
   trialOver: string | null;
   /** The agent this Host runs, given the name in an import's sidecar. */
   agentName(sidecar?: string): string;
+  /** The loaded extensions' own looks at what they keep in a store. */
+  storeChecks?: readonly StoreCheck[];
   say(line: string): void;
   /** Where the private copy goes; the system's temporary directory by default. */
   scratch?: string;
 }
 
+export interface CheckedStore {
+  found: SoleStoreProbe & { kind: 'complete' };
+  /** What the operator should know of a store that can be selected. */
+  remarks: string[];
+}
+
+const blocked = (data: string, why: string): never => refuse(`sessions.json is missing from ${data}, and no session was selected: ${why}. ` +
+  'Nothing was changed there. Stop anything that uses that directory and restore sessions.json, or settle what this names');
+
 /**
- * Select the sole store of a data directory whose sessions.json is missing.
+ * Whether a start would select the sole store of a data directory whose
+ * sessions.json is missing. Writes nothing there.
  *
- * @returns The notice for the operator, or null when there is an index, or no
- *   store under sessions/ to select: startSession then decides, as before.
- * @throws StartRefusal naming what stops it, with nothing changed.
+ * @returns The store, or null when there is an index, or no store under
+ *   sessions/ to select: startSession then decides, as before.
+ * @throws StartRefusal naming what stops it.
  */
-export async function reselectSoleStore(data: string, options: ReselectOptions): Promise<string | null> {
+export async function checkSoleStore(data: string, options: ReselectOptions): Promise<CheckedStore | null> {
   const dir = join(data, 'sessions');
   if (entryAt(join(data, 'sessions.json')) || entryAt(join(data, 'store')) || !entryAt(dir)?.isDirectory()) return null;
   const stores = fs.readdirSync(dir).filter(name => STORE_ID.test(name));
   if (!stores.length) return null;
-  const blocked = (why: string): never => refuse(`sessions.json is missing from ${data}, and no session was selected: ${why}. ` +
-    'Nothing was changed there. Stop anything that uses that directory and restore sessions.json, or settle what this names');
-  if (stores.length > 1) blocked(`${dir} holds more than one store (${stores.join(', ')}), and nothing says which was in use`);
-  if (options.trialOver !== null) blocked(`this release is on trial over ${options.trialOver}; start that release first`);
+  if (stores.length > 1) blocked(data, `${dir} holds more than one store (${stores.join(', ')}), and nothing says which was in use`);
+  if (options.trialOver !== null) blocked(data, `this release is on trial over ${options.trialOver}; start that release first`);
 
   const scratch = options.scratch ?? tmpdir();
   options.say(`sessions.json is missing from ${data}. Checking the one store there, ${stores[0]}, on a private copy in ${scratch}.`);
   const manager = new SessionManager(data);
   const blockers: string[] = [];
+  const remarks: string[] = [];
   let found: SoleStoreProbe;
   try {
     found = await probeSoleStore(data, {
       writer: 'stopped', scratch,
-      inspect: (copy, id) => {
+      inspect: async (copy, id) => {
         besideTheStore(data, blockers);
-        inTheStore(copy, join(dir, id, 'recovery'), options.agentName(manager.getImportSource(id)?.agentName), blockers);
+        await inTheStore(copy, join(dir, id, 'recovery'), options.agentName(manager.getImportSource(id)?.agentName),
+          options.storeChecks ?? [], blockers, remarks);
       },
     });
   } catch (error) {
-    return blocked(`the store ${stores[0]} couldn't be checked (${messageOf(error)}); TMPDIR names where its copy goes`);
+    return blocked(data, `the store ${stores[0]} couldn't be checked (${messageOf(error)}); TMPDIR names where its copy goes`);
   }
-  if (found.kind !== 'complete') return blocked(whyNot(found));
+  if (found.kind !== 'complete') return blocked(data, whyNot(found));
   const { id, pending } = found;
   if (pending.unpresented === null) blockers.push("it isn't known whether the store holds input that no resident was shown");
   else if (pending.unpresented) blockers.push(`the store holds ${pending.unpresented} row(s) of input that no resident was shown`);
@@ -239,8 +391,22 @@ export async function reselectSoleStore(data: string, options: ReselectOptions):
       blockers.push(`${join(data, name)} may be a copy of the missing index`);
     }
   }
-  if (blockers.length) blocked(`the store ${id} is whole, but ${blockers.join('; ')}`);
+  if (blockers.length) blocked(data, `the store ${id} is whole, but ${blockers.join('; ')}`);
+  return { found, remarks };
+}
 
+/**
+ * Select the sole store of a data directory whose sessions.json is missing.
+ *
+ * @returns The notice for the operator, or null as checkSoleStore() does.
+ * @throws StartRefusal naming what stops it, with nothing changed.
+ */
+export async function reselectSoleStore(data: string, options: ReselectOptions): Promise<string | null> {
+  const checked = await checkSoleStore(data, options);
+  if (!checked) return null;
+  const { found, remarks } = checked;
+  const { id } = found;
+  const manager = new SessionManager(data);
   const changed = actIfUnchanged(found, () => {
     const index = manager.load();
     const now = new Date().toISOString();
@@ -248,12 +414,12 @@ export async function reselectSoleStore(data: string, options: ReselectOptions):
     index.sessions[id] = { id, name: `Session ${id}`, manuallyNamed: false, lastAccessedAt: now, reselectedAt: now };
     manager.save(index);
   });
-  if (changed !== null) blocked(changed);
+  if (changed !== null) blocked(data, changed);
 
-  const notice = `sessions.json was missing from ${data}. The only session store there, ${id} (branch ${found.branch}, ` +
+  const notice = [`sessions.json was missing from ${data}. The only session store there, ${id} (branch ${found.branch}, ` +
     `${found.messages} messages), was selected again, and a new sessions.json lists it. The session's old name and creation ` +
-    'time are unknown, as is whether there were other sessions or a later one. No earlier work was run again. If the old ' +
-    'sessions.json or another store turns up, stop the Host before you put it back.';
+    'time are unknown, as is whether there were other sessions or a later one. No earlier work was run again.', ...remarks,
+    'If the old sessions.json or another store turns up, stop the Host before you put it back.'].join(' ');
   options.say(notice);
   return notice;
 }
