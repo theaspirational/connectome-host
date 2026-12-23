@@ -1212,7 +1212,11 @@ export async function runHeadless(app: AppContext, argv: string[] = [], testing:
   }
 
   try {
-    await new Promise<never>((_, reject) => { app.onSelectionFailure = reject; });
+    await new Promise<never>((_, reject) => {
+      app.onSelectionFailure = reject;
+      // A switch can fail after IPC sends ready but before the listen callback runs.
+      if (app.selectionFailure) reject(app.selectionFailure);
+    });
   } finally {
     // The switch already stopped the framework. Give the command's error
     // reply the normal exit flush window, even if the client isn't reading.

@@ -1,11 +1,32 @@
 // Loaded only in the fixture process. Observe the real Host's synchronous
 // filesystem calls, not a second implementation of /session or save().
 import fs from 'node:fs';
+import { Server } from 'node:net';
 import { join } from 'node:path';
 
 const index = join(process.env.DATA_DIR!, 'sessions.json');
-const fault = process.env.INDEX_FAULT;
+const early = process.env.INDEX_FAULT === 'early:rename';
+const fault = early ? 'fail:rename' : process.env.INDEX_FAULT;
 const { openSync, fstatSync, writeSync, fchmodSync, fsyncSync, closeSync, renameSync } = fs;
+
+// Accept IPC normally, but run the listen callback only after the synchronous
+// rename failure has unwound through select(). No timing race with the client.
+let releaseListen: (() => void) | undefined;
+if (early) {
+  const gate = new Promise<void>(resolve => { releaseListen = resolve; });
+  const listen = Server.prototype.listen;
+  Server.prototype.listen = function (this: Server, ...args: unknown[]) {
+    const callback = args.at(-1);
+    if (args[0] === join(process.env.DATA_DIR!, 'ipc.sock') && typeof callback === 'function') {
+      args[args.length - 1] = () => gate.then(() => {
+        writeSync(2, 'listen callback after rename\n');
+        callback.call(this);
+      });
+    }
+    return listen.apply(this, args as Parameters<typeof listen>);
+  } as typeof listen;
+}
+
 let attempt = 0;
 let probe: number | undefined;
 let temporary: number | undefined;
@@ -88,6 +109,7 @@ fs.closeSync = (fd) => {
 };
 fs.renameSync = (from, to) => {
   if (to !== index) return renameSync(from, to);
+  releaseListen?.();
   step('rename', () => renameSync(from, to));
   renamed = true;
 };
