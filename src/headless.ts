@@ -1072,7 +1072,10 @@ export async function runHeadless(app: AppContext, argv: string[] = [], testing:
     server.once('error', rejectListen);
   });
 
-  const flushExit = () => new Promise<void>((done) => setTimeout(done, EXITING_FLUSH_MS));
+  // A client can request shutdown before the listen callback above runs.
+  function flushExit(): Promise<void> {
+    return new Promise((done) => setTimeout(done, EXITING_FLUSH_MS));
+  }
 
   function closeIpc(): void {
     try { server.close(); } catch (err) { log(`server.close() failed: ${String(err)}`); }
