@@ -502,7 +502,49 @@ including on failure. With no prior selection it still selects each import.
 This boundary is one save, not a transaction with framework start or store
 changes. A legacy move precedes publication; deletion removes the store
 only after publication and parent sync. An interruption can thus leave
-an unindexed store. There is no new recovery policy for a missing index.
+an unindexed store.
+
+### A missing session index
+
+A start that finds no `sessions.json`, no legacy `store` and exactly one
+store under `sessions/` can select that store again
+(`src/session-reselect.ts`). The one-writer rule above is what makes this
+safe: stop everything else that uses the directory, and start the bundle
+that last ran it. `src/session-probe.ts` reads the original, and opens only
+a private copy of it, under the system's temporary directory (`TMPDIR`),
+which needs room for the whole store. The copy is removed afterwards; a Host
+killed meanwhile leaves it there, as `store-probe-*`, mode 0700.
+
+The store must have a known layout and format, held still, and open with
+nothing to recover. The start is refused, naming what it found and changing
+nothing, if there is more than one store, another layout, a possible copy of
+the index, a store that is held, incomplete, repaired by its first open,
+damaged or empty, or a sign of unfinished work:
+
+- input no resident was shown, or whose showing isn't on record; a resident's
+  last turn with no reply, or a tool round it never went on from. A resident
+  that stayed silent on purpose looks the same, and is refused too;
+- undelivered results, interrupted agents or subagents, a tune-out,
+  coalesced pushes, deferred writes, a quiesced host, or an unknown recovery
+  file;
+- `headless.pid`, `self-restart.json`, or a fleet child that may still run;
+- an agent registry that doesn't list the agent the recipe runs, a state the
+  check doesn't know (an extension's, such as bundle-memory's), or a release
+  on its trial.
+
+Finding none doesn't prove that every outside action was settled. Reminders
+and due heartbeats aren't checked or changed: they go on as after any start.
+
+The Host then publishes `sessions.json` by the save above, holding the
+store's lock, if nothing changed since the look. A cut before the rename
+leaves no index, and the next start does it all again; after it, the next
+start is an ordinary one. The entry has the store's own id, a name made from
+it, `reselectedAt`, and no `createdAt`. A notice on stderr (or in
+`headless.log`), an ops alert and `/session` say that the index was missing.
+They don't say that this session was the latest or the only one.
+
+The store audit and bundle preflight stay read-only: they refuse a store
+with no index and select nothing. Start the Host first.
 
 ## Scripts
 
@@ -532,6 +574,8 @@ Claude Code transcripts are ingested by the procedure in
 | `src/extensions.ts`, `src/workspace-mounts.ts`, `src/retrieval-config.ts`, `src/agent-name.ts` | Recipe helpers shared by runtime and validation. |
 | `src/mcpl-config.ts` | Server registry, agent overlay, child env. |
 | `src/session-manager.ts`, `src/synesthete.ts` | Sessions; auto-naming (after the third user message). |
+| `src/session-start.ts`, `src/session-layout.ts` | First session and selected store at start; layout checks shared with audit and preflight. |
+| `src/session-reselect.ts`, `src/session-probe.ts` | A start with a sole store and no index: the read-only probe, and the selection. |
 | `src/logging-adapter.ts`, `src/logging-bedrock-adapter.ts`, `src/logging-provider-wrapper.ts` | Wire logging per provider. |
 | `src/codex-subscription-adapter.ts` | ChatGPT-subscription transport. |
 | `src/call-ledger.ts`, `src/call-pricing.ts`, `src/quota-meter.ts` | Cost, cache verdicts, subscription quota. |

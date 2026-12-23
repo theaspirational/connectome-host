@@ -1,7 +1,7 @@
 /**
  * What a data directory whose sessions.json is missing holds, when it holds
- * one session's store. Nothing calls this yet: it classifies, and selects,
- * publishes, repairs and starts nothing.
+ * one session's store. It classifies, and selects, publishes, repairs and
+ * starts nothing: session-reselect.ts decides on what it finds.
  *
  * Opening a Chronicle can truncate its log or create missing files, after
  * which the next open looks clean. So the original is only ever read: a
@@ -22,7 +22,7 @@ import { dlopen } from 'bun:ffi';
 import { audienceOf, residentContextOptions } from '@animalabs/agent-framework';
 import { JsStore } from '@animalabs/chronicle';
 import { ContextManager } from '@animalabs/context-manager';
-import { STORE_FILES } from './session-layout.js';
+import { STORE_FILES, STORE_ID } from './session-layout.js';
 import { PRIVATE_DIR_MODE } from './update/data-swap.js';
 
 type Recovery = ReturnType<JsStore['recovery']>;
@@ -112,7 +112,6 @@ interface Survey {
   identity: string;
 }
 
-const storeId = /^[a-f0-9]{8}$/;
 const reserved = /^\.new-[a-f0-9]{8}$/;
 const importSource = /^[a-f0-9]{8}\.import-source\.json$/;
 // What a killed process can leave of a checkpoint or blob it was saving.
@@ -164,7 +163,7 @@ function survey(data: string): Survey {
     } else if (importSource.test(name)) {
       file(join(dir, name));
       sources.push(name);
-    } else if (storeId.test(name)) ids.push(name);
+    } else if (STORE_ID.test(name)) ids.push(name);
     else stop('ambiguous', `unexpected entry ${join(dir, name)}`);
   }
   if (ids.length > 1) stop('ambiguous', `more than one store in ${dir}: ${ids.join(', ')}`);
@@ -406,7 +405,7 @@ async function unpresentedRows(store: JsStore, states: string[], messages: numbe
   return rows.size;
 }
 
-async function examine(copy: string, { id, recoveryFiles }: Survey): Promise<StoreFinding> {
+async function examine(copy: string, { id, recoveryFiles }: Survey, inspect?: Inspect): Promise<StoreFinding> {
   const { store, error, recovery, changed, truncated } = firstOpen(copy);
   if (!store) return refused(id, copy, error, { changed, truncated });
   try {
@@ -421,6 +420,7 @@ async function examine(copy: string, { id, recoveryFiles }: Survey): Promise<Sto
     const branch = store.currentBranch().name;
     const branches = store.listBranches().length;
     const unpresented = await unpresentedRows(store, states, messages);
+    inspect?.(store, id);
     return { kind: 'complete', id, records, messages, branch, branches, pending: { unpresented, recoveryFiles } };
   } catch (thrown) {
     return refused(id, copy, thrown, { changed, truncated });
@@ -434,27 +434,62 @@ function within(parent: string, path: string): boolean {
   return way !== '..' && !way.startsWith('..' + sep);
 }
 
+/** Reads more of a complete store from its open copy, which is thrown away. */
+export type Inspect = (copy: JsStore, id: string) => void;
+
+// What each finding was made of, to tell later whether it still holds.
+const surveyed = new WeakMap<SoleStoreProbe, { root: string; before: Survey }>();
+
+/**
+ * Do `act` if the data directory still is as it was when `found` was made,
+ * holding the store's lock so that no Chronicle opens it meanwhile. Otherwise
+ * nothing is done, and what stopped it is returned. What `act` throws is
+ * thrown as it is.
+ */
+export function actIfUnchanged(found: SoleStoreProbe, act: () => void): string | null {
+  const from = surveyed.get(found);
+  if (!from) throw new TypeError('Not a finding of a known store');
+  let release: (() => void) | undefined;
+  try {
+    release = holdLock(join(from.before.store, 'LOCK'));
+    checkUnchanged(from.root, from.before);
+  } catch (error) {
+    release?.();
+    if (error instanceof Stop && 'reason' in error.finding) return error.finding.reason;
+    throw error;
+  }
+  try { act(); } finally { release(); }
+  return null;
+}
+
 /**
  * Classify the one store of a data directory with no sessions.json.
  *
  * @param options.writer The caller's word that nothing writes to `data`.
  * @param options.scratch A directory outside `data` with room for a copy of
  *   the store, which is private to this user and removed before returning.
+ * @param options.inspect Called once, for a complete store only.
  * @throws When the probe itself can't work, e.g. in `scratch`. That says
  *   nothing about the store.
  */
-export async function probeSoleStore(data: string, options: { writer: 'stopped'; scratch: string }): Promise<SoleStoreProbe> {
+export async function probeSoleStore(data: string, options: { writer: 'stopped'; scratch: string; inspect?: Inspect }): Promise<SoleStoreProbe> {
   if (options?.writer !== 'stopped') throw new TypeError('Only a data directory whose writer is stopped can be probed');
   const scratch = fs.realpathSync(options.scratch);
   let found: Survey | undefined;
+  let from = '';
   let own: string | undefined;
-  const result = (finding: StoreFinding): SoleStoreProbe =>
-    found ? { ...finding, orphans: found.orphans, indexRemnants: found.indexRemnants } : finding;
+  const result = (finding: StoreFinding): SoleStoreProbe => {
+    if (!found) return finding;
+    const probe = { ...finding, orphans: found.orphans, indexRemnants: found.indexRemnants };
+    surveyed.set(probe, { root: from, before: found });
+    return probe;
+  };
   try {
     if (!reading(data, () => fs.lstatSync(data, { throwIfNoEntry: false }))) stop('absent', `${data} is missing; check the mount`);
     const root = reading(data, () => fs.realpathSync(data));
     if (within(root, scratch)) throw new Error(`The scratch directory ${scratch} is inside the data directory`);
     const before = found = survey(root);
+    from = root;
     const release = before.entries.has('LOCK') ? holdLock(join(before.store, 'LOCK')) : () => {};
     let copy: string;
     try {
@@ -472,7 +507,7 @@ export async function probeSoleStore(data: string, options: { writer: 'stopped';
         if (held.get(name) !== expected) throw new Error(`The copy of ${name} in ${scratch} isn't what was written`);
       }
     } finally { release(); }
-    return result(await examine(copy, before));
+    return result(await examine(copy, before, options.inspect));
   } catch (error) {
     if (error instanceof Stop) return result(error.finding);
     throw error;

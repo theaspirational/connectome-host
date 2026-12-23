@@ -60,6 +60,11 @@ export function checkLayout(data: string, indexed: boolean): 'legacy' | 'fresh' 
     return 'legacy';
   }
   if (!indexed) {
+    const stores = root ? fs.readdirSync(dir).filter(name => STORE_ID.test(name)) : [];
+    if (stores.length) {
+      refuse(`sessions.json is missing from ${data}, and ${dir} holds ${stores.join(', ')}. This check selects none. ` +
+        'Restore sessions.json, or, for one store, start the Host once: it selects that store again if its own checks pass');
+    }
     if (root) checkRemnants(dir);
     checkFresh(data);
     return 'fresh';
@@ -92,6 +97,7 @@ export function selectedSession(data: string, index: SessionIndex, purpose: 'sta
   return index.sessions[id]!;
 }
 
+export const STORE_ID = /^[a-f0-9]{8}$/;
 export const STORE_FILES = ['LOCK', 'MANIFEST', 'branches.bin', 'records.log', 'state-indexes.bin', 'state.bin'];
 export const FIRST_STORE_KIND = 'first-chronicle-v1';
 
@@ -134,7 +140,7 @@ export function firstSession(id: string, now: string): SessionMeta {
 // exact selecting bytes, not just equivalent parsed metadata.
 export function checkPending(data: string, session: SessionMeta, indexText: string, check?: (path: string) => void) {
   const { id, createdAt, pendingCreation } = session;
-  if (!pendingCreation || !/^[a-f0-9]{8}$/.test(id) || !Number.isFinite(Date.parse(createdAt))
+  if (!pendingCreation || !STORE_ID.test(id) || createdAt === undefined || !Number.isFinite(Date.parse(createdAt))
     || new Date(createdAt).toISOString() !== createdAt || !/^[a-f0-9]{64}$/.test(pendingCreation.sha256)) {
     refuse('invalid first session binding');
   }

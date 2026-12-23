@@ -901,10 +901,13 @@ function handleSessionInfo(app: AppContext): CommandResult {
     { text: '--- Current Session ---', style: 'system' },
     { text: `  Name: ${session.name}${session.manuallyNamed ? '' : ' (auto)'}`, style: 'system' },
     { text: `  ID: ${session.id}`, style: 'system' },
-    { text: `  Created: ${session.createdAt}`, style: 'system' },
+    { text: `  Created: ${session.createdAt ?? 'unknown'}`, style: 'system' },
     { text: `  Last accessed: ${session.lastAccessedAt}`, style: 'system' },
   ];
 
+  if (session.reselectedAt !== undefined) {
+    lines.push({ text: `  Listed anew: ${session.reselectedAt}, because sessions.json was missing`, style: 'system' });
+  }
   if (session.messageCount !== undefined) {
     lines.push({ text: `  Messages: ${session.messageCount}`, style: 'system' });
   }
