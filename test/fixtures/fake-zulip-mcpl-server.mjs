@@ -146,6 +146,7 @@ rl.on('line', (line) => {
       return;
     case 'tools/call':
       log('tools/call', { name: msg.params?.name, arguments: msg.params?.arguments });
+      if (process.env.FAKE_ZULIP_TOOLS === 'silent') return; // Takes the call and never answers.
       reply(msg.id, { content: [{ type: 'text', text: JSON.stringify({ result: 'success', id: 4242 }) }] });
       return;
     case 'channels/open':

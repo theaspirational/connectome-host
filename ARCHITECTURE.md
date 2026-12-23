@@ -554,9 +554,14 @@ became of the reply:
 A silent heartbeat's turn posts none of its plain speech in any mode, and gets
 no receipt. Its rows carry `silentHeartbeat` with the resident's own name, only
 if nothing but silent heartbeats woke it, so its last words are settled as they
-are. The resident's last words before those heartbeats still need a row of
-their own, as above: a reply that a Host was cut off sending stays unknown,
-however many heartbeats follow it. A turn that a message woke too is an
+are. It answers nobody, so it settles nothing before it either: the check looks
+at the store as it was before the finished silent heartbeats at its end. Input
+that was never answered, a tool round that was cut off, a reply with no words
+and a reply that a Host was cut off sending are refused as they would be
+without those heartbeats. So is an earlier heartbeat that was itself cut off,
+or that ended with a tool call and no words after it. A turn that left no row
+at all shows only by its start, and the framework keeps the last 20 of those:
+after 20 heartbeats it no longer shows. A turn that a message woke too is an
 ordinary one.
 
 A reply that failed, wasn't confirmed, or was partly held or suppressed is

@@ -12,7 +12,7 @@ const UNCONFIRMED = "a reply of agent's that isn't confirmed to have reached its
 type Row = { id: string; participant: string; content: Array<{ text?: string }>; metadata: Record<string, unknown> };
 
 const UNKNOWN = "a reply of agent's that may or may not have reached a channel: nothing in the store says which";
-function recipe(at: Place, { mock = {}, publish = '', agent = {}, top = {}, modules = {} }: { mock?: object; publish?: string; agent?: object; top?: object; modules?: object } = {}) {
+function recipe(at: Place, { mock = {}, publish = '', tools = '', agent = {}, top = {}, modules = {} }: { mock?: object; publish?: string; tools?: string; agent?: object; top?: object; modules?: object } = {}) {
   at.write('recipe.json', {
     name: 'Fictional', description: 'Channel fixture', ...top,
     agent: { name: 'agent', provider: 'mock', systemPrompt: 'No inference.', mock, ...agent },
@@ -20,7 +20,7 @@ function recipe(at: Place, { mock = {}, publish = '', agent = {}, top = {}, modu
     mcpServers: { zulip: {
       command: process.execPath, args: ['--no-install', '--no-env-file', join(import.meta.dir, 'fixtures/fake-zulip-mcpl-server.mjs')],
       channelSubscription: 'auto', toolPrefix: 'zulip',
-      env: { FAKE_ZULIP_LOG: join(at.root, 'log'), FAKE_ZULIP_COMMANDS: join(at.root, 'commands'), FAKE_ZULIP_PUBLISH: publish },
+      env: { FAKE_ZULIP_LOG: join(at.root, 'log'), FAKE_ZULIP_COMMANDS: join(at.root, 'commands'), FAKE_ZULIP_PUBLISH: publish, FAKE_ZULIP_TOOLS: tools },
     } },
   });
 }
@@ -58,6 +58,16 @@ function heartbeatDue(at: Place) {
   at.write('data/heartbeat.json', { v: 1, settings: { intervalSeconds: 60, paused: false, deliveryMode: 'silent' }, nextFireAt: 1, reminders: [] });
   fs.rmSync(join(at.root, 'commands'), { force: true });
 }
+/** One more start and clean stop, in which only a silent heartbeat wakes the resident. */
+async function tick(at: Place) {
+  heartbeatDue(at);
+  const before = at.read('data/heartbeat.json');
+  const child = at.headless();
+  try {
+    await until('the silent heartbeat', () => at.read('data/heartbeat.json') !== before && recorded(at, 'silentHeartbeat'), 20_000);
+  } finally { child.kill('SIGTERM'); }
+  expect(await child.exited).toBe(0);
+}
 const heartbeatFired = (at: Place) => JSON.parse(at.read('data/heartbeat.json')).nextFireAt > 1;
 
 let made: Place;
@@ -70,10 +80,7 @@ beforeAll(async () => {
   await turn(made, '[delivered] plain speech');
   ticked = new Place(made);
   recipe(ticked, HEARTBEAT);
-  heartbeatDue(ticked);
-  const child = ticked.headless();
-  try { await until('the silent heartbeat', () => recorded(ticked, 'silentHeartbeat'), 20_000); } finally { child.kill('SIGTERM'); }
-  expect(await child.exited).toBe(0);
+  await tick(ticked);
   fs.rmSync(ticked.index);
 }, 60_000);
 afterAll(() => { made.remove(); ticked?.remove(); });
@@ -388,15 +395,122 @@ test('a reply that a Host was cut off sending stays unknown after another start 
   } finally { cut.kill('SIGKILL'); }
   await cut.exited;
   fs.rmSync(join(at.data, 'headless.pid'));
-  heartbeatDue(at);
-  const child = at.headless(); // Its index is still there, so it starts as ever.
-  try { await until('the silent heartbeat', () => recorded(at, 'silentHeartbeat'), 20_000); } finally { child.kill('SIGTERM'); }
-  expect(await child.exited).toBe(0);
+  await tick(at); // Its index is still there, so it starts as ever.
   fs.rmSync(at.index);
   expect(rows(at).filter(row => row.participant === 'agent').map(row => !!row.metadata.silentHeartbeat)).toEqual([false, false, true]);
   expect(published(at)).toBe(2);
   await startRefused(at, UNKNOWN, ONLY_TICKS);
 }, 40_000);
+
+const CALL = '<function_calls>\n<invoke name="zulip--send_message">\n<parameter name="content">Fictional send</parameter>\n</invoke>\n</function_calls>';
+for (const [what, before, options] of [
+  ['while the model answered', true, { mock: { streamChunkDelayMs: 60_000 } }],
+  ['while the model answered its first message', false, { mock: { streamChunkDelayMs: 60_000 } }],
+  ['inside a send of unknown outcome', true, { agent: { formatter: 'anthropic-xml' }, mock: { echoMode: false, defaultResponse: CALL }, tools: 'silent' }],
+] as const) {
+  test(`a turn cut off ${what} is as unfinished after another start and its silent heartbeat`, async () => {
+    const other = before ? new Place(made) : new Place();
+    try {
+      recipe(other, options);
+      fs.rmSync(join(other.root, 'commands'), { force: true });
+      const cut = other.headless();
+      const hooks = () => other.read('log').split('context-hook').length;
+      const [from, calls] = [hooks(), () => other.read('log').split('"event":"tools/call"').length - 1];
+      try {
+        await until('the channel', () => other.read('log').split('"channels/register"').length === (before ? 3 : 2));
+        arrives(other, 'a', 'First fictional question');
+        await until('the turn', () => recorded(other, 'First fictional question') && ('tools' in options ? calls() === 1 : hooks() > from));
+        await Bun.sleep(300);
+      } finally { cut.kill('SIGKILL'); }
+      await cut.exited;
+      fs.rmSync(join(other.data, 'headless.pid'));
+      const index = fs.readFileSync(other.index);
+      fs.rmSync(other.index);
+      await refused(other, 'ends with input that agent never answered');
+      fs.writeFileSync(other.index, index);
+      recipe(other, HEARTBEAT);
+      await tick(other);
+      fs.rmSync(other.index);
+      expect(rows(other).filter(row => row.participant === 'agent').map(row => !!row.metadata.silentHeartbeat)).toEqual(before ? [false, true] : [true]);
+      const sent = other.read('log');
+      await startRefused(other, 'holds input that agent never answered', ONLY_TICKS);
+      expect(other.read('log')).toBe(sent);
+      expect([published(other), calls()]).toEqual([before ? 1 : 0, 'tools' in options ? 1 : 0]);
+    } finally { other.remove(); }
+  }, 60_000);
+}
+
+test('silent heartbeats leave whatever came before them as it was, finished or not', async () => {
+  const mine = { audience: ['agent'], ownRowOf: 'agent' };
+  let count = 0;
+  /** A turn's start on record, as the framework writes it. */
+  const start = (manager: ContextManager, store: JsStore) => {
+    const name = 'framework/turn-checkpoints/tree';
+    const kept = JSON.parse(store.getBlob(store.treeGet(name, 'agent')!.blobHash)!.toString());
+    const bytes = Buffer.from(JSON.stringify([...kept, { ...kept.at(-1), turnIndex: kept.length, indexLengthBefore: manager.indexLength() }].slice(-20)));
+    store.treeSet(name, 'agent', { blobHash: store.storeBlob(bytes, 'application/json'), size: bytes.length, mode: 0o644 });
+  };
+  const put = (manager: ContextManager, who: string, content: object[], metadata: object) =>
+    manager.presentRows([manager.addMessage(who, content as never, metadata as never)]);
+  /** A round of tools, with its results. */
+  const round = (manager: ContextManager, metadata: object) => {
+    const id = `call_${++count}`;
+    put(manager, 'agent', [{ type: 'tool_use', id, name: 'zulip--send_message', input: {} }], { ...mine, ...metadata });
+    put(manager, 'user', [{ type: 'tool_result', toolUseId: id, content: 'ok' }], { ...mine, ...metadata });
+  };
+  const beat = (manager: ContextManager, store: JsStore, { ends = true, during = () => {} } = {}) => {
+    start(manager, store);
+    const metadata = { silentHeartbeat: { eventId: `heartbeat_x${++count}`, serverId: 'heartbeat', agentName: 'agent' } };
+    put(manager, 'system_context:fictional', text('Fictional context.'), { ...own, kind: 'context-injection',
+      contextInjection: { agent: 'agent', namespace: 'fictional', contentHash: `h${count}`, part: 0, parts: 1 } });
+    round(manager, metadata);
+    during();
+    if (ends) put(manager, 'agent', text('All quiet.'), { ...mine, ...metadata });
+  };
+  const asked = { channelId: 'c1', serverId: 'zulip' };
+  const cases: Array<[string, (manager: ContextManager, store: JsStore) => void, string | null]> = [
+    ['a delivered reply', () => {}, null],
+    ['input', manager => { add(manager, 'user', 'And this?', asked); }, 'input that agent never answered'],
+    ['a start with no row', start, "a turn of agent's that started and has no reply"],
+    ['a tool result', (manager, store) => { add(manager, 'user', 'And this?', asked); start(manager, store); round(manager, {}); }, 'a tool result that agent never went on from'],
+    ['a tool call', (manager, store) => {
+      add(manager, 'user', 'And this?', asked);
+      start(manager, store);
+      put(manager, 'agent', [{ type: 'tool_use', id: 'call_open', name: 'zulip--send_message', input: {} }], mine);
+    }, "a tool call of agent's that has no result"],
+    ['a reply with no words', (manager, store) => {
+      add(manager, 'user', 'And this?', asked);
+      start(manager, store);
+      put(manager, 'agent', [{ type: 'thinking', thinking: 'Nothing to add.' }], mine);
+    }, "a reply of agent's that has no words"],
+    ['a heartbeat that was cut off', (manager, store) => { beat(manager, store, { ends: false }); }, 'a tool result that agent never went on from'],
+    ['input during a heartbeat', (manager, store) => {
+      beat(manager, store, { during: () => { add(manager, 'user', 'And this?', asked); } });
+    }, 'input that agent never answered'],
+    ['a message that was answered', (manager, store) => {
+      add(manager, 'user', 'And this?', asked);
+      start(manager, store);
+      add(manager, 'agent', 'Done.', mine);
+      add(manager, 'user', '[delivered] plain speech → #general (c1)', { ...own, kind: 'delivery-receipt' });
+    }, null],
+  ];
+  for (const [what, change, why] of cases) {
+    // The framework keeps only 20 starts; after that, a turn's rows alone tell of it.
+    for (const beats of what === 'a start with no row' ? [0, 1, 3] : [0, 1, 3, 25]) {
+      at.remove();
+      at = new Place(made);
+      await edit((manager, store) => {
+        change(manager, store);
+        for (let i = 0; i < beats; i++) beat(manager, store);
+      });
+      if (why === null) expect(await reselect(at), `${what}, ${beats}`).toContain(NOTICE);
+      else {
+        await refused(at, why);
+        if (beats) await refused(at, ONLY_TICKS);
+      }
+    }
+  }
+}, 120_000);
 
 test('a reply with no words is refused in words that fit it, since the turn may have spoken before it', async () => {
   await edit(manager => {

@@ -16,7 +16,7 @@
 import fs from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { residentContextOptions, silentHeartbeatOf } from '@animalabs/agent-framework';
+import { residentContextOptions, silentHeartbeatOf, storedInjectionMarkOf } from '@animalabs/agent-framework';
 import type { JsStore } from '@animalabs/chronicle';
 import { ContextManager } from '@animalabs/context-manager';
 import type { StoreCheck } from './extensions.js';
@@ -117,12 +117,72 @@ const failedReply = (metadata: Json): 'to a channel' | 'nowhere' | undefined =>
   metadata.system !== true || metadata.kind !== 'discord-send-failed' ? undefined
     : metadata.channelId === '' && metadata.outcome !== 'unknown' ? 'nowhere' : 'to a channel';
 
-/** Whether a row is what the resident said in a silent heartbeat's turn. The
- *  framework stamps such a turn's rows with the resident's own name, and only
- *  if nothing but silent heartbeats woke it. It posts none of the turn's plain
- *  speech, so it writes no receipt either. */
-const saidInSilence = (row: Row, name: string): boolean =>
-  row.participant === name && silentHeartbeatOf(row.metadata)?.agentName === name;
+/** Which silent heartbeat's turn of the resident's stored a row, if one did.
+ *  The framework stamps the replies and tool results of such a turn with the
+ *  resident's own name, and only if nothing but silent heartbeats woke it. It
+ *  posts none of the turn's plain speech, so it writes no receipt either. */
+function tickOf(row: Row, name: string): string | undefined {
+  const stamp = silentHeartbeatOf(row.metadata);
+  return stamp?.agentName === name ? JSON.stringify([stamp.serverId, stamp.eventId]) : undefined;
+}
+
+/** Whether a row is a receipt, or a failure, of a reply before it. */
+const tellsOfReply = (metadata: Json): boolean =>
+  metadata.system === true && (metadata.kind === 'delivery-receipt' || failedReply(metadata) !== undefined);
+
+interface BeforeTicks {
+  rows: Row[];
+  /** The window's length when the last turn left started, 0 if none is on record. */
+  startedAt: number;
+  /** A row before this length is of an earlier turn than the last one left. */
+  since: number;
+  /** Whether any turn was taken away. */
+  ticked: boolean;
+}
+
+/**
+ * A resident's window as it was before the silent heartbeats at its end. Such
+ * a turn answers nobody, so it settles nothing before it: input, a tool round
+ * or a start that a Host was cut off in must look as it did without it.
+ *
+ * Only a finished one is taken away, with its own start. One that was itself
+ * cut off stays, and so does a start that left no row: that can be a send
+ * whose tool never answered. What others stored during the turn stays too.
+ *
+ * The framework keeps the last 20 starts, so after that many heartbeats only
+ * the rows tell of the turn before them.
+ */
+function beforeTicks(all: Row[], name: string, starts: Array<() => number>, at: (row: Row) => number | undefined): BeforeTicks {
+  const place = (row: Row) => at(row) ?? -1;
+  const rows = [...all];
+  const left = [...starts];
+  let since: number | undefined;
+  let ticked = false;
+  for (;;) {
+    const startedAt = left.at(-1)?.() ?? 0;
+    let last = rows.length - 1;
+    while (last >= 0 && (tellsOfReply(metadataOf(rows[last]!)) || asksNothing(metadataOf(rows[last]!)))) last--;
+    const reply = rows[last];
+    const tick = reply && tickOf(reply, name);
+    if (!reply || !tick || reply.participant !== name || holds(reply, 'tool_use') || place(reply) < startedAt) {
+      return { rows, startedAt, since: left.length ? startedAt : since ?? 0, ticked };
+    }
+    // Back to the turn's first row, then over the context its start stored.
+    let first = last;
+    for (let i = last - 1; i >= 0 && place(rows[i]!) >= startedAt; i--) {
+      const of = tickOf(rows[i]!, name);
+      if (of === tick) first = i; else if (of || rows[i]!.participant === name) break;
+    }
+    const itsContext = (row: Row) => storedInjectionMarkOf(row.metadata)?.agent === name;
+    while (first > 0 && (itsContext(rows[first - 1]!) || asksNothing(metadataOf(rows[first - 1]!)))) first--;
+    rows.push(...rows.splice(first).filter(row => tickOf(row, name) !== tick && !itsContext(row)));
+    ticked = true;
+    if (left.length && !rows.some(row => (row.participant === name || tickOf(row, name)) && place(row) >= startedAt)) {
+      since = startedAt;
+      left.pop();
+    }
+  }
+}
 
 /** What the store says of where its residents' plain speech could go. */
 interface Routing {
@@ -138,18 +198,20 @@ interface Routing {
  * channels they could go to. What the turn was asked doesn't show that: a
  * turn at the console can speak to a channel. `rows` are its window's, in the
  * order its requests carry them: input that came during a turn stands after
- * that turn's reply there, though the record has it before. `startedAt` is
- * that window's length when the last turn started, which also shows a turn
- * whose input an earlier one had read.
+ * that turn's reply there, though the record has it before. `starts` are that
+ * window's lengths as its turns started, which also show a turn whose input an
+ * earlier one had read.
  *
- * What a silent heartbeat's turn said was never to be posted, so there the
- * question goes to the resident's last words before it. A reply that a Host
- * was cut off sending stays unknown, however many heartbeats follow it.
+ * What a silent heartbeat's turn said was never to be posted, and it answers
+ * nobody. So the last turn is the one before any such turns at the end.
  *
  * A resident can also stay silent on purpose; the record doesn't tell that
  * from a turn that was cut off, so it counts as unfinished.
  */
-function lastTurn(rows: Row[], name: string, startedAt: number, at: (row: Row) => number | undefined, routing: Routing, remarks: string[]): string | undefined {
+function lastTurn(all: Row[], name: string, starts: Array<() => number>, at: (row: Row) => number | undefined, routing: Routing, remarks: string[]): string | undefined {
+  const { rows, startedAt, since, ticked } = beforeTicks(all, name, starts, at);
+  const only = ticked ? `. ${name} has only spoken in silent heartbeats since` : '';
+  const ends = ticked ? 'holds' : 'ends with';
   const uncertain = `holds a reply of ${name}'s that isn't confirmed to have reached its channel`;
   const finished = (row: Row) => row.participant === name && !holds(row, 'tool_use');
   let receipt = false;
@@ -171,62 +233,52 @@ function lastTurn(rows: Row[], name: string, startedAt: number, at: (row: Row) =
   }
   const reply = rows[last];
   if (reply && !finished(reply)) {
-    if (reply.participant === name) return `ends with a tool call of ${name}'s that has no result`;
-    return holds(reply, 'tool_result') ? `ends with a tool result that ${name} never went on from` : `ends with input that ${name} never answered`;
+    if (reply.participant === name) return `${ends} a tool call of ${name}'s that has no result${only}`;
+    return (holds(reply, 'tool_result') ? `${ends} a tool result that ${name} never went on from` : `${ends} input that ${name} never answered`) + only;
   }
-  if (startedAt > 0 && !(reply && (at(reply) ?? -1) >= startedAt)) return `shows a turn of ${name}'s that started and has no reply`;
-  const silent = reply !== undefined && saidInSilence(reply, name);
-  let spoken = last;
-  if (silent) {
-    for (; spoken >= 0; spoken--) {
-      const row = rows[spoken]!;
-      if (row.participant === name && !saidInSilence(row, name) && speechLength(row) > 0) break;
-      if (settles(row) === false) return uncertain;
-    }
-  }
-  const said = rows[spoken];
+  if (startedAt > 0 && !(reply && (at(reply) ?? -1) >= startedAt)) return `shows a turn of ${name}'s that started and has no reply${only}`;
   // The rest of that turn, and what it was asked, back to the reply before.
   let asked = routing.channels;
-  for (let i = spoken - 1; i >= 0; i--) {
+  for (let i = last - 1; i >= 0; i--) {
     const row = rows[i]!;
     const metadata = metadataOf(row);
-    if (finished(row) && (at(row) ?? -1) < startedAt) break;
+    if (finished(row) && (at(row) ?? -1) < since) break;
     if (failedReply(metadata) === 'to a channel') return uncertain;
     if (metadata.system !== true && row.participant !== name && typeof metadata.channelId === 'string' && metadata.channelId) asked = true;
   }
   // A part that had no channel says nothing of the parts after it.
-  if (said && asked && !receipt && !(nowhere > 0 && nowhere === speechLength(said))) {
+  if (reply && asked && !receipt && !(nowhere > 0 && nowhere === speechLength(reply))) {
     const why = `nothing in the store says which${routing.explicit ? ', as explicit routing records no delivery' : ''}`;
-    const which = silent ? `holds a reply of ${name}'s that may or may not have reached a channel: ${why}. ${name} has only spoken in silent heartbeats since`
-      : speechLength(said) ? `ends with a reply of ${name}'s that may or may not have reached a channel: ${why}`
-        : `ends with a reply of ${name}'s that has no words, and anything the same turn said before it may or may not have reached a channel: ${why}`;
-    return `${which}. Nothing was sent again. If it could have gone to a channel, look for it there; ` +
+    const which = speechLength(reply) ? `${ends} a reply of ${name}'s that may or may not have reached a channel: ${why}`
+      : `${ends} a reply of ${name}'s that has no words, and anything the same turn said before it may or may not have reached a channel: ${why}`;
+    return `${which}${only}. Nothing was sent again. If it could have gone to a channel, look for it there; ` +
       'only a restored sessions.json selects this session';
   }
   if (nowhere) {
-    const whose = `${name}'s last reply${silent ? ' before a silent heartbeat' : ''}`;
+    const whose = `${name}'s last reply${ticked ? ' before a silent heartbeat' : ''}`;
     remarks.push(`${receipt ? `Part of ${whose}` : whose} had no channel to go to, and is only in the history.`);
   }
   return undefined;
 }
 
-/** The window length at which a resident's last turn started, 0 if none did. */
-function lastStart(copy: JsStore, states: Set<string>, name: string, branch: string): number {
+/** The window lengths at which a resident's turns on record started. Each is
+ *  read only when asked for: one of another form matters if it is the last. */
+function turnStarts(copy: JsStore, states: Set<string>, name: string, branch: string): Array<() => number> {
   const tree = 'framework/turn-checkpoints/tree';
   const entry = states.has(tree) ? copy.treeGet(tree, name) : null;
   if (!entry) {
     const old = states.has('framework/turn-checkpoints') ? copy.getStateJson('framework/turn-checkpoints') : null;
     if (isRecord(old) && !isEmpty(old[name])) throw new Error(`the last turn of ${name}'s was recorded by an older release`);
-    return 0;
+    return [];
   }
   const kept: unknown = JSON.parse(copy.getBlob(entry.blobHash)?.toString() ?? 'null');
   if (!Array.isArray(kept)) throw new Error(`the turns of ${name}'s aren't a list`);
-  if (!kept.length) return 0;
-  const start: unknown = kept.at(-1);
-  if (!isRecord(start) || start.windowBranch !== branch || !Number.isSafeInteger(start.indexLengthBefore)) {
-    throw new Error(`the last turn of ${name}'s has another form, or is on another branch`);
-  }
-  return start.indexLengthBefore as number;
+  return kept.map((start: unknown) => () => {
+    if (!isRecord(start) || start.windowBranch !== branch || !Number.isSafeInteger(start.indexLengthBefore)) {
+      throw new Error(`the last turn of ${name}'s has another form, or is on another branch`);
+    }
+    return start.indexLengthBefore as number;
+  });
 }
 
 /** Plain speech the framework holds as a draft, which only its resident may
@@ -368,7 +420,7 @@ async function inTheStore(copy: JsStore, recovery: string, configured: string, c
         // resident was shown isn't known.
         if (manager.windowMode() === 'presented') {
           const rows = manager.getPresentedMessages();
-          why = lastTurn(rows, name, lastStart(copy, states, name, manager.currentBranch().name), row => manager.ordinalOf(row.id),
+          why = lastTurn(rows, name, turnStarts(copy, states, name, manager.currentBranch().name), row => manager.ordinalOf(row.id),
             { channels, explicit: modes[name] === 'explicit' }, remarks);
         }
       } finally { manager.close(); }
