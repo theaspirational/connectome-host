@@ -160,6 +160,8 @@ export function buildNativeReviewSuffix(params: {
   projected: readonly ContentBlock[][];
   maxSafeSequence: Sequence;
   pendingCoreText?: string;
+  /** nativeReview.v1Handoff: what precedes the window (timelineContextText). */
+  timelineContext?: string;
   /** The recipe's texts over the Host's (prompts.suffix.*, prompts.pendingCore). */
   prompts?: ReviewPrompts;
 }): string {
@@ -179,6 +181,7 @@ export function buildNativeReviewSuffix(params: {
   return [
     p.text('suffix.frame', { tools: p.text(params.pilotItinerary ? 'suffix.toolsPilot' : 'suffix.tools') }),
     ...protocolLines,
+    ...(params.timelineContext !== undefined ? [params.timelineContext] : []),
     span,
     ...(pendingCoreText !== undefined ? [p.text('pendingCore', { core: pendingCoreText })] : []),
   ].join('\n\n');

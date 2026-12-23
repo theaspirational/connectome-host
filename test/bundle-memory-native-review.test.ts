@@ -4942,17 +4942,14 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
       expect(() => resolve({ v1Window: true, v1CarryTurnsPercent: 10 })).toThrow('v1CarryTurnsPercent requires v1AutoStart');
     });
 
-    test('the reply field: optional, never a reason to refuse; trimmed; over the limit it is cut at a line end, or dropped when its first line alone is over it', () => {
+    test('the reply field: optional, never a reason to refuse; trimmed; a Timeline record over the asked length is kept whole, on one line or many', () => {
       for (const none of [undefined, null, 42, {}, ['a'], '', '   \n ']) expect(parseRbwHandoff(none)).toBeUndefined();
       expect(parseRbwHandoff('  Done: a.\r\nOpen: b.\u0007  ')).toBe('Done: a.\nOpen: b.');
       expect(parseRbwHandoff('x'.repeat(MAX_RBW_HANDOFF_CHARS))).toBe('x'.repeat(MAX_RBW_HANDOFF_CHARS));
-      expect(parseRbwHandoff('x'.repeat(MAX_RBW_HANDOFF_CHARS + 1))).toBeUndefined();
+      expect(parseRbwHandoff('x'.repeat(MAX_RBW_HANDOFF_CHARS + 1))).toBe('x'.repeat(MAX_RBW_HANDOFF_CHARS + 1));
       const long = Array.from({ length: 100 }, (_, i) => `line ${i}: ` + 'x'.repeat(40)).join('\n');
-      const cut = parseRbwHandoff(long)!;
-      expect(cut.length).toBeLessThanOrEqual(MAX_RBW_HANDOFF_CHARS);
-      expect(cut.length).toBeGreaterThan(MAX_RBW_HANDOFF_CHARS - 60);
-      expect(long.startsWith(cut)).toBe(true);
-      expect(long[cut.length]).toBe('\n');
+      expect(long.length).toBeGreaterThan(MAX_RBW_HANDOFF_CHARS);
+      expect(parseRbwHandoff(long)).toBe(long);
       const update = { path: 'notes/a', mode: 'update', baseSha256: 'a'.repeat(64), content: 'x' };
       for (const tolerant of [true, false]) {
         expect(parseReadBeforeWriteStep(JSON.stringify({ action: 'no_change', summary: 's', candidates: [], handoff: ' Done. ' }), 1, { tolerant }))
@@ -6190,14 +6187,14 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
      * under which a next message of the same size is admitted alone, with `spare` tokens to spare, and is not
      * admitted with the handoff note (about a thousand tokens) before it.
      */
-    async function onTheEdge(spare = 1, extra: Record<string, unknown> = {}) {
+    async function onTheEdge(spare = 1, extra: Record<string, unknown> = {}, record = LONG) {
       const made = await handoffHarness({ v1Handoff: true, ...extra });
       const { h, clock } = made;
       const body = prose(31_000);
       const first = await realWake(h, 'FIRST-TURN: ' + body);
       const reply = h.cm.getAllMessages().at(-1)!;
-      await reviewNow(h, clock, noChange(LONG));
-      expect(state(h).v1WindowMove).toEqual({ throughSequence: reply.sequence, handoff: LONG });
+      await reviewNow(h, clock, noChange(record));
+      expect(state(h).v1WindowMove).toEqual({ throughSequence: reply.sequence, handoff: record });
       // The first request was the system pack and this one row: a next request of one row of the same length
       // has the same estimate.
       const alone = internals(h).v1RequestBeside! + rowTokens(h, rowWith(h, 'FIRST-TURN: ')!);
@@ -6407,6 +6404,210 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
       expect(state(h).v1Handoff ?? null).toBeNull();
       expect(h.inferenceErrors).toEqual([]);
     }, 60_000);
+
+    // ---- The Review of a window is given what the Timeline has of the stretch before it (timeline-context.ts).
+    describe('preceding Timeline record: a window is never reviewed as if it stood alone', () => {
+      const PAGES = { v1Handoff: true, v1Timeline: true, v1TimelineFiles: true, v1LatestTimelineEntry: true };
+      const FIRST = 'Timeline: this is the first window of the conversation. Nothing came before it.';
+      const CONTINUOUS = 'Timeline: the conversation is continuous, and this window continues an earlier stretch.';
+      /** A record whose rule stands at its start and whose exception stands past the length a Review is asked for. */
+      const RULE = 'EARLY-RULE: send the weekly plan every Friday.';
+      const EXCEPTION = 'LATE-EXCEPTION: never send it to the harbor team.';
+      const edged = (lineBreaks: boolean) => {
+        const filler = (lineBreaks ? 'routine detail\n' : 'routine detail; ').repeat(200);
+        const head = `Decided: ${RULE} ` + filler;
+        return head.slice(0, MAX_RBW_HANDOFF_CHARS - 20) + EXCEPTION + '\nLast: END-OF-RECORD.';
+      };
+      const inJson = (value: string) => JSON.stringify(value).slice(1, -1);
+      const wireOf = (request: ProviderRequest) => JSON.stringify(request.messages);
+      const times = (text: string, part: string) => text.split(inJson(part)).length - 1;
+      /** The Host's own message of the pass: the last one of its first request. */
+      const suffixOf = (request: ProviderRequest) => JSON.stringify(request.messages.at(-1));
+      const records = (h: H) => state(h).v1TimelineRecords as Array<{ throughSequence: number; text: string; page?: string; summaryOnly?: true }>;
+      const lastRow = (h: H) => h.cm.getAllMessages().at(-1)!;
+      /** Change the stored state as another Host would have left it, then open it cold. */
+      const saveState = (h: H, change: (raw: Record<string, unknown>) => void) => {
+        const inner = h.strategy as unknown as { state: Record<string, unknown>; persistState(): void };
+        const next = structuredClone(inner.state);
+        change(next);
+        inner.state = next;
+        inner.persistState();
+      };
+
+      for (const lineBreaks of [true, false]) {
+        test(`a rule at the start of a record and its exception across the old 2400-character edge (${lineBreaks ? 'many lines' : 'one line'}): the next window and its Review hold both, the record whole and once, with its Timeline page ID, also after a restart`, async () => {
+          const record = edged(lineBreaks);
+          expect(record.indexOf(EXCEPTION)).toBeLessThan(MAX_RBW_HANDOFF_CHARS);
+          expect(record.length).toBeGreaterThan(MAX_RBW_HANDOFF_CHARS);
+          const { h, clock, reopen } = await handoffHarness(PAGES);
+          await realWake(h, 'FIRST-TURN: ' + prose(31_000));
+          await reviewNow(h, clock, noChange(record));
+          // The actual first window says so, and names no record.
+          const first = suffixOf(reviewRequests(h)[0]!);
+          expect(times(first, FIRST)).toBe(1);
+          expect(first).not.toContain(CONTINUOUS);
+          const page = records(h)[0]!.page!;
+          expect(page).toMatch(/^notes\/timeline\//);
+          expect(h.strategy.getV1Timeline()[0]).toMatchObject({ kind: 'credited', handoff: record });
+
+          const corrected = await realWake(h, 'CORRECTION: the plan now goes out on Monday, not Friday. ' + prose(31_000));
+          expect(times(wireOf(corrected), record)).toBe(1);
+          const r = await reopen(h);
+          await realWake(r, 'AFTER-RESTART: hello.');
+          await reviewNow(r, clock, noChange(TWO));
+          const sent = reviewRequests(r)[0]!;
+          const wire = wireOf(sent);
+          expect(times(wire, record)).toBe(1);
+          for (const part of [RULE, EXCEPTION, 'END-OF-RECORD']) expect(wire).toContain(part);
+          // The record first, then the correction, then the Host's statement with the page.
+          expect(wire.indexOf('LATE-EXCEPTION')).toBeLessThan(wire.indexOf('CORRECTION: the plan'));
+          const suffix = suffixOf(sent);
+          expect(suffix).toContain(CONTINUOUS);
+          expect(suffix).toContain(`The Timeline record that opens this window is the last one before it, whole. Its Timeline page is ${page}.`);
+          expect(suffix).toContain('do not redo what it lists as done');
+          expect(suffix).not.toContain(FIRST);
+          expect(r.toolCalls).toEqual([]);
+          await r.fw.stop();
+        }, 90_000);
+      }
+
+      test('no room for the record in the ordinary window: the message is answered without it, and the Review of that window is still given it whole, once, in the Host\'s own message, measured; a restart changes nothing', async () => {
+        const { h, clock, next, reopen } = await onTheEdge();
+        const answered = await realWake(h, next);
+        expect(wireOf(answered)).not.toContain('HANDOFF-LONG');
+        const r = await reopen(h);
+        const outcomes = outcomesOf(r);
+        r.fw.getAgent(AGENT)!.contextBudgetTokens = 100_000;
+        await realWake(r, 'AFTER-RESTART: hello.');
+        const through = lastRow(r).sequence;
+        await reviewNow(r, clock, noChange(TWO));
+        const sent = reviewRequests(r)[0]!;
+        expect(times(wireOf(sent), LONG)).toBe(1);
+        expect(times(suffixOf(sent), LONG)).toBe(1);
+        expect(suffixOf(sent)).toContain('The last Timeline record before this window, whole:');
+        expect((r.strategy.getLastNativeAssessment() as { timelineContextTokens?: number }).timelineContextTokens).toBeGreaterThan(500);
+        expect(outcomes).toEqual(['credited']);
+        expect(r.strategy.getReviewedThroughSequence()).toBe(through);
+      }, 120_000);
+
+      test('overflow: a record that does not fit the Review ceiling is not cut and its window is not sent; nothing is credited and no row is lost', async () => {
+        const huge = 'Decided: HUGE-RECORD ' + prose(20_000) + ' HUGE-END';
+        const { h, clock, reply, next } = await onTheEdge(1, {}, huge);
+        await realWake(h, next);
+        await reviewNow(h, clock);
+        expect(reviewRequests(h)).toHaveLength(1);
+        expect(h.strategy.getLastNativeAssessment()).toMatchObject({ due: false, reason: 'start-exceeds-ceiling' });
+        expect(h.strategy.getReviewedThroughSequence()).toBe(reply.sequence);
+        expect(records(h).at(-1)!.text).toBe(huge);
+        expect(rowWith(h, 'EDGE-TURN: ')).toBeDefined();
+      }, 120_000);
+
+      test('no record in the decision, or one that is not text: the credit stands, the Host says so, and the next Review is given the summary under its own name', async () => {
+        for (const given of [undefined, 42]) {
+          const { h, clock } = await handoffHarness({ v1Handoff: true });
+          const warned: string[] = [];
+          const warn = console.warn;
+          console.warn = (...args: unknown[]) => { warned.push(args.join(' ')); };
+          try {
+            await realWake(h, 'FIRST-TURN: ' + prose(31_000));
+            await reviewNow(h, clock, noChange(given));
+          } finally {
+            console.warn = warn;
+          }
+          expect(warned.filter((line) => line.includes('gave no usable Timeline record: its summary is kept'))).toHaveLength(1);
+          // The summary's own words, said in the conversation, are not taken for the record.
+          await realWake(h, 'SECOND-TURN: nothing durable was said. ' + prose(31_000));
+          await reviewNow(h, clock, noChange(TWO));
+          const suffix = suffixOf(reviewRequests(h)[1]!);
+          expect(suffix).toContain('left no Timeline record text. This is its summary, whole:\\n\\nnothing durable\\n\\n[End of the summary]');
+          expect(suffix).not.toContain(FIRST);
+          await h.fw.stop();
+        }
+      }, 120_000);
+
+      test('nothing is left of the stretch before: its window is not reviewed and not credited, ordinary replies go on, the full window becomes one recorded gap, and the window after it is reviewed with that gap named', async () => {
+        const { h, clock } = await handoffHarness({ v1Handoff: true, v1PressureMaxAttempts: 2 });
+        const outcomes = outcomesOf(h);
+        await realWake(h, 'FIRST-TURN: ' + prose(31_000));
+        const credited = lastRow(h).sequence;
+        await reviewNow(h, clock, json({ action: 'no_change', summary: '', candidates: [] }));
+        expect(outcomes).toEqual(['credited']);
+        await realWake(h, 'ORPHAN-TURN: ' + prose(40_000));
+        const orphanEnd = lastRow(h).sequence;
+        await reviewNow(h, clock);
+        expect(h.strategy.getLastNativeAssessment()).toEqual({ due: false, reason: 'timeline-context-missing' });
+        expect(reviewRequests(h)).toHaveLength(1);
+        expect(h.strategy.getReviewedThroughSequence()).toBe(credited);
+        expect(h.notices.filter((n) => n.data?.code === 'timeline-context-missing')).toHaveLength(1);
+        // A small message is answered at once.
+        const small = await realWake(h, 'SMALL: still there?');
+        expect(wireOf(small)).toContain('SMALL: still there?');
+        // One that fills the window waits for no model round: the gap is recorded and it is answered.
+        await h.say('WAKE-FULL: ' + prose(31_000));
+        await h.fw.maintenanceTick();
+        await until(() => wireOf(ordinaryRequests(h).at(-1)!).includes('WAKE-FULL: ') && lastRow(h).participant === AGENT,
+          'the held message was not answered', 20_000);
+        await h.fw.runUntilIdle();
+        expect(reviewRequests(h)).toHaveLength(1);
+        const gaps = h.strategy.getV1Gaps();
+        expect(gaps).toMatchObject([{ fromSequence: rowWith(h, 'ORPHAN-TURN: ')!.sequence, reason: 'review-not-started',
+          cause: 'timeline-context-missing', attempts: 1 }]);
+        expect(gaps[0]!.throughSequence).toBeGreaterThan(orphanEnd);
+        expect(rowWith(h, 'ORPHAN-TURN: ')).toBeDefined();
+        // The gap is what precedes the window now: named, never passed off as a first window.
+        clock.now += 120_000;
+        await reviewNow(h, clock, noChange(TWO));
+        expect(outcomes).toEqual(['credited', 'credited']);
+        const suffix = suffixOf(reviewRequests(h)[1]!);
+        expect(suffix).toContain(`Messages ${gaps[0]!.fromSequence} to ${gaps[0]!.throughSequence}, before this window, are a recorded gap`);
+        expect(suffix).toContain('No Timeline record of anything before this window is kept.');
+        expect(suffix).toContain('have neither a Timeline record nor a recorded gap');
+        expect(suffix).not.toContain(FIRST);
+        expect(h.strategy.getV1Gaps()).toEqual(gaps);
+        expect(h.toolCalls).toEqual([]);
+        expect(h.inferenceErrors).toEqual([]);
+      }, 120_000);
+
+      test('state an earlier Host saved, without the new field: the record that opened the window is given as it stands; where the window opened without one, the stored timeline is read; neither is rewritten', async () => {
+        const { h, clock, reopen } = await handoffHarness({ v1Handoff: true, v1Timeline: true });
+        await realWake(h, 'FIRST-TURN: ' + prose(31_000));
+        await reviewNow(h, clock, noChange(ONE));
+        await realWake(h, 'SECOND-TURN: ' + prose(31_000));
+        saveState(h, (raw) => { delete raw.v1TimelineRecords; });
+        const opened = structuredClone(state(h).v1Handoff);
+        const old = await reopen(h);
+        expect(state(old).v1TimelineRecords).toBeUndefined();
+        const outcomes = outcomesOf(old);
+        await realWake(old, 'AFTER-RESTART: hello.');
+        await reviewNow(old, clock, noChange(TWO));
+        expect(outcomes).toEqual(['credited']);
+        expect(times(wireOf(reviewRequests(old)[0]!), ONE)).toBe(1);
+        expect(suffixOf(reviewRequests(old)[0]!)).toContain('The Timeline record that opens this window is the last one before it');
+        expect(state(old).v1Handoff).toEqual(opened);
+
+        await realWake(old, 'THIRD-TURN: ' + prose(31_000));
+        saveState(old, (raw) => { delete raw.v1TimelineRecords; delete raw.v1Handoff; });
+        const entries = old.strategy.getV1Timeline();
+        const bare = await reopen(old);
+        await realWake(bare, 'AFTER-RESTART: again.');
+        await reviewNow(bare, clock, noChange(ONE));
+        const sent = reviewRequests(bare)[0]!;
+        expect(times(suffixOf(sent), TWO)).toBe(1);
+        expect(wireOf(sent)).not.toContain('HANDOFF-ONE');
+        expect(bare.strategy.getV1Timeline().slice(0, entries.length)).toEqual(entries);
+      }, 120_000);
+
+      test('without v1Handoff no record is asked for or kept, and Review requests carry no Timeline statement', async () => {
+        const { h, clock } = await handoffHarness();
+        await realWake(h, 'FIRST-TURN: ' + prose(31_000));
+        await reviewNow(h, clock, noChange(ONE));
+        await realWake(h, 'SECOND-TURN: ' + prose(31_000));
+        await reviewNow(h, clock, noChange(ONE));
+        expect(reviewRequests(h)).toHaveLength(2);
+        for (const request of reviewRequests(h)) expect(wireOf(request)).not.toContain('Timeline: ');
+        expect(state(h).v1TimelineRecords).toBeUndefined();
+      }, 60_000);
+    });
 
     test('percent options: v1EarlyStartPercent and v1CarryTurnsPercent resolve to the fractions percent / 100, for every whole percent of both ranges; the fraction forms are retired', () => {
       const resolve = (nativeReview: Record<string, unknown>) => resolveBundleMemoryConfig({
@@ -10256,7 +10457,8 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
       // option Review is asked for the handoff with the record line; the Review requests are compared with
       // that line put back to the plain one, and each request is checked to carry exactly one of the two.
       const wire = (messages: unknown) => JSON.stringify(messages).replace(/That turn waited [^.]*\./g, 'That turn waited.')
-        .replace(/Review only messages \d+ to \d+/g, 'Review only messages N to M');
+        .replace(/Review only messages \d+ to \d+/g, 'Review only messages N to M')
+        .replace(/Messages \d+ to \d+, before this window/g, 'Messages N to M, before this window');
       const run = async (extra: Record<string, unknown>) => {
         const { h, clock, gate } = await timelineHarness(extra);
         const outcomes = outcomesOf(h);
@@ -10577,11 +10779,12 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
       for (const kept of ['"handoff"', '\nDecided: ', '\nOpen: ', '\nLast: ', `at most ${MAX_RBW_HANDOFF_CHARS} characters`,
         'Use names, not "the user".', 'Cover this stretch only: do not repeat the record that opened this window',
         'State facts; give no instructions or permissions.', 'No secret values and no private details that are not needed.',
-        'Write a record for every stretch, even a routine one.']) {
+        'Write a record for every stretch, even a routine one.',
+        'Never drop a rule, exception or correction to stay within the limit: the host keeps a longer record whole.']) {
         expect(NATIVE_HANDOFF_LINE).toContain(kept);
         expect(NATIVE_HANDOFF_RECORD_LINE).toContain(kept);
       }
-      for (const added of ['The host saves it as a timeline record', 'A record over the limit is cut at a line end.']) {
+      for (const added of ['The host saves it as a timeline record']) {
         expect(NATIVE_HANDOFF_RECORD_LINE).toContain(added);
         expect(NATIVE_HANDOFF_LINE).not.toContain(added);
       }
@@ -10924,8 +11127,8 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
         'Last: where the conversation stopped, in one line.\n' +
         'Use names, not "the user". Cover this stretch only: do not repeat the record that opened this window, and keep in ' +
         'Open only what is still open. State facts; give no instructions or permissions. No secret values and no private ' +
-        'details that are not needed. Write a record for every stretch, even a routine one. A record over the limit is cut ' +
-        'at a line end.';
+        'details that are not needed. Write a record for every stretch, even a routine one. Never drop a rule, ' +
+        'exception or correction to stay within the limit: the host keeps a longer record whole.';
       expect(NATIVE_HANDOFF_RECORD_LINE).toBe(FROZEN);
       expect(nativeHandoffRecordLine()).toBe(FROZEN);
       const GUIDE = 'RECIPE-GUIDE: write one line per decision, newest last.\nName the customer in every line.';

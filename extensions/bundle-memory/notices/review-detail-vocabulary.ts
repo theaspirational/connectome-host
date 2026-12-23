@@ -60,7 +60,7 @@ const CATEGORIES = [
   'plan-base-mismatch', 'plan-write-preflight-failed', 'write-refused',
   // strategy.ts pass codes and v1 pressure causes
   'credit-unproven', 'withdrawn', 'round-exceeds-ceiling', 'pass-failed', 'credit-revalidation-refused',
-  'persistence-failed', 'attempt-limit', 'start-exceeds-ceiling', 'not-eligible', 'configured-limit-unknown',
+  'persistence-failed', 'attempt-limit', 'start-exceeds-ceiling', 'timeline-context-missing', 'not-eligible', 'configured-limit-unknown',
   'shared-round-unavailable', 'shared-round-declined', 'private-view-unsupported', 'assembly-failed',
   'below-start-threshold', 'incomplete-write-plan', 'uncertain-write', 'held-input-skipped', 'unknown',
 ] as const;

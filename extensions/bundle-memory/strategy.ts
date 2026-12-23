@@ -107,6 +107,9 @@ import {
   type PrivateMainRoundOpenOptions,
   type PrivateRoundDeferral,
 } from './native-review.js';
+import {
+  keepTimelineRecords, precedingTimeline, timelineContextText, timelineRecordAtCredit, validTimelineRecords,
+} from './timeline-context.js';
 
 type ReviewMode = 'overflow' | 'native' | 'late';
 
@@ -272,6 +275,7 @@ interface V1PressureEpisode {
 /** Assessment reasons that no retry can change: the episode records its gap at once. */
 const V1_PRESSURE_TERMINAL_NO_START = new Set([
   'configured-limit-unknown', 'shared-round-unavailable', 'private-view-unsupported', 'start-exceeds-ceiling',
+  'timeline-context-missing',
 ]);
 /** Fixed lowercase codes only ever enter a gap record. */
 const GAP_CAUSE_RE = /^[a-z][a-z0-9-]{0,63}$/;
@@ -405,6 +409,8 @@ export interface NativeReviewAssessment {
   prefixTokens?: number;
   /** v1AutoStart: the provider-based measure the start compared (only when a reading of this window exists). */
   measuredTokens?: number;
+  /** nativeReview.v1Handoff: the Timeline record sent beside a request that does not hold it. */
+  timelineContextTokens?: number;
   suffixReserveTokens?: number;
   lookupReserveTokens?: number;
   outputReserveTokens?: number;
@@ -2332,6 +2338,35 @@ export class BundleMemoryStrategy implements ContextStrategy {
     };
   }
 
+  /**
+   * nativeReview.v1Handoff: the credited pass's Timeline record, whole, for the Review of the window after it
+   * (timeline-context.ts), in the credit's own state write. A Review that gave no usable record text is said here.
+   */
+  private v1RecordsAtCredit(
+    prev: PersistedBundleStrategyState, outcome: Parameters<typeof timelineRecordAtCredit>[0], shown: string | undefined,
+  ): Pick<PersistedBundleStrategyState, 'v1TimelineRecords'> {
+    if (!this.config.nativeReview.v1Handoff) return {};
+    const record = timelineRecordAtCredit(outcome, shown);
+    if (record.summaryOnly) {
+      console.warn(`[bundle-memory] Memory Review through sequence ${record.throughSequence} gave no usable Timeline record` +
+        (record.text.trim() !== '' ? ': its summary is kept for the next Review' : ' and no summary: the window after it cannot be reviewed'));
+    }
+    return { v1TimelineRecords: keepTimelineRecords(prev.v1TimelineRecords ?? undefined, prev.anchor, record) };
+  }
+
+  /** nativeReview.v1Handoff: what precedes the window that stands now (precedingTimeline). */
+  private v1Preceding(ctx: StrategyContext): ReturnType<typeof precedingTimeline> {
+    const anchor = this.state.anchor;
+    const opening = this.state.v1Handoff;
+    return precedingTimeline({
+      rowsBefore: this.v1Rows(ctx.messageStore.getAll()).filter((m) => m.sequence < anchor).map((m) => m.sequence),
+      records: this.state.v1TimelineRecords ?? [],
+      ...(opening && opening.anchor === anchor ? { opening: opening.text } : {}),
+      gaps: this.state.v1Gaps ?? [],
+      entries: () => this.getV1Timeline(),
+    });
+  }
+
   /** What one of these notes adds to an assembled request, by the estimator the ordinary admission uses. */
   private v1NoteTokens(text: string): number {
     return this.nativeRequestEstimator({ messages: [{ participant: 'user', content: [{ type: 'text', text }] }] });
@@ -2890,6 +2925,22 @@ export class BundleMemoryStrategy implements ContextStrategy {
       }
     };
 
+    // nativeReview.v1Handoff: a window that continues an earlier stretch is reviewed only with what the Timeline
+    // has of that stretch. Where nothing is left of it, the window is not sent as if it stood alone.
+    const preceding = this.v1Auto && cfg.v1Handoff && !cfg.pilotItinerary ? this.v1Preceding(ctx) : null;
+    if (preceding?.kind === 'missing') {
+      record({ due: false, reason: 'timeline-context-missing' });
+      this.lastNativeAttemptedKey = gate.backlogKey;
+      this.nativeAlert(
+        'timeline-context-missing',
+        `Native Memory Review not started: this window continues a stretch that ends at sequence ${preceding.beforeSequence}, ` +
+          'and no Timeline record, summary or recorded gap covers it. The window is not reviewed on its own; nothing sent, ' +
+          'written or credited. Ordinary turns go on, and when the window is full it is recorded as an unreviewed gap',
+        { reviewedThroughSequence: this.state.reviewedThroughSequence },
+      );
+      return { due: false };
+    }
+
     const configuredLimitTokens = this.coordinator.getConfiguredContextLimitTokens();
     if (configuredLimitTokens === null) {
       const refused = resolveNativeCeiling(cfg, null);
@@ -3155,8 +3206,19 @@ export class BundleMemoryStrategy implements ContextStrategy {
             ? requestAllowance
             : undefined;
         const outputReserveTokens = effectiveNativeOutputReserveTokens(cfg.outputReserveTokens, responseAllowanceTokens);
+        // The Timeline record goes into the Review's own opening message where the request does not already hold it
+        // whole, and is measured on top of the suffix reserve. It holds it only where the window opened with this very
+        // record: the same words said in the conversation are not the record.
+        const recordText = preceding?.kind === 'preceded' ? preceding.record?.text : undefined;
+        const opened = this.state.v1Handoff;
+        const recordInWindow = recordText !== undefined && opened?.anchor === this.state.anchor && opened.text === recordText && prefix.messages.some((message) =>
+          message.content.some((block) => block.type === 'text' && block.text.includes(recordText)));
+        const timelineContext = preceding ? timelineContextText(preceding, recordInWindow, this.coordinator.reviewPrompts) : undefined;
+        const timelineContextTokens = timelineContext !== undefined && recordText !== undefined && !recordInWindow
+          ? this.v1NoteTokens(timelineContext) : 0;
         const figures = {
           prefixTokens,
+          ...(timelineContextTokens > 0 ? { timelineContextTokens } : {}),
           ...(responseAllowanceTokens !== undefined ? { responseAllowanceTokens } : {}),
           suffixReserveTokens: cfg.suffixReserveTokens,
           lookupReserveTokens,
@@ -3173,7 +3235,7 @@ export class BundleMemoryStrategy implements ContextStrategy {
         };
         // What the first round needs (it is refused above the ceiling), and
         // that plus room for the lookup rounds.
-        const startTokens = prefixTokens + cfg.suffixReserveTokens + outputReserveTokens;
+        const startTokens = prefixTokens + timelineContextTokens + cfg.suffixReserveTokens + outputReserveTokens;
         const fullTokens = startTokens + lookupReserveTokens;
         const refuseStart = (): { due: false } => {
           record({ due: false, reason: 'start-exceeds-ceiling', ...figures });
@@ -3184,7 +3246,8 @@ export class BundleMemoryStrategy implements ContextStrategy {
               ? pressureView
                 ? `ordinary context through the boundary (sequence ${view.startSequence} through ${view.endSequence}, sent whole or not at all)`
                 : `request over the first ${view.count} complete unreviewed unit(s) (sequence ${view.startSequence} through ${view.endSequence})`
-              : wholeOnly ? 'ordinary request (sent whole or not at all)' : 'ordinary request'} ~${prefixTokens} tokens + suffix reserve ` +
+              : wholeOnly ? 'ordinary request (sent whole or not at all)' : 'ordinary request'} ~${prefixTokens} tokens + ` +
+              (timelineContextTokens > 0 ? `the whole Timeline record of the stretch before it ~${timelineContextTokens} + ` : '') + `suffix reserve ` +
               `${cfg.suffixReserveTokens} + output reserve ${outputReserveTokens} exceeds the Review ceiling ` +
               `${ceiling.ceilingTokens}; nothing sent, written or credited; raw history and reviewed frontier ` +
               `${this.state.reviewedThroughSequence} preserved (${gate.blocked
@@ -3358,6 +3421,7 @@ export class BundleMemoryStrategy implements ContextStrategy {
                 }
               : {}),
             ...(openedFingerprint !== undefined ? { openedFingerprint } : {}),
+            ...(timelineContext !== undefined ? { timelineContext } : {}),
             ...(cfg.v1Handoff && v1Opening
               ? {
                   handoff: true,
@@ -5103,13 +5167,14 @@ export class BundleMemoryStrategy implements ContextStrategy {
       // A v1 window pass's owed move is saved in the same write (v1AutoStart),
       // so a restart before the next ordinary select does not lose it.
       // nativeReview.v1Timeline: the credited stretch's entry is owed by this same write.
+      const move = this.v1MoveAtCredit(outcome, native?.snapshot === true);
       this.state = this.withV1Timeline({
         ...withWriteJournal(prevState, null),
         ...pressureUpdate,
         reviewedThroughSequence: outcome.reviewedThroughSequence,
         pendingGeneration: outcome.pendingGeneration,
         // nativeReview.v1Handoff: the pass's handoff rides with the move, for the window that move opens.
-        ...(v1 && this.v1Auto ? { v1WindowMove: this.v1MoveAtCredit(outcome, native?.snapshot === true) } : {}),
+        ...(v1 && this.v1Auto ? { v1WindowMove: move, ...this.v1RecordsAtCredit(prevState, outcome, move.handoff) } : {}),
         // nativeReview.v1HandoffWake: the wake of that move is owed by the same write.
         ...this.v1HandoffWakeAtCredit(v1 === true && this.v1Auto, outcome.handoff, outcome.reviewedThroughSequence, outcome.needWake === true,
           yields),
@@ -5722,7 +5787,13 @@ export class BundleMemoryStrategy implements ContextStrategy {
         (this.v1MoveThrough !== null || !this.coordinator.hasUnreconciledWrite())) {
       const start = this.v1NextWindowStart(store, this.v1Rows(activeMessages), usableBudget);
       if (start !== null) {
-        this.v1StartWindow(start, this.v1HandoffOpens(store, activeMessages, start));
+        const opens = this.v1HandoffOpens(store, activeMessages, start);
+        if (!opens && this.state.v1WindowMove?.handoff !== undefined) {
+          console.warn(`[bundle-memory] the window at sequence ${start} opens without the Timeline record through ` +
+            `${this.state.v1WindowMove.throughSequence}: no room beside its messages, or the record does not end right before it; ` +
+            'the next Memory Review is given it whole');
+        }
+        this.v1StartWindow(start, opens);
         this.lastSelectionCause = 'rollover';
         const kept = activeMessages.filter((m) => m.sequence >= start);
         this.v1NoteReadingBase(kept);
@@ -5968,6 +6039,8 @@ export class BundleMemoryStrategy implements ContextStrategy {
       throw this.coordinator.packError('Invalid stored v1 window move');
     if (!validV1Handoff(raw.v1Handoff, this.store.currentSequence()))
       throw this.coordinator.packError('Invalid stored v1 window handoff');
+    if (!validTimelineRecords(raw.v1TimelineRecords, raw.reviewedThroughSequence))
+      throw this.coordinator.packError('Invalid stored Timeline records');
     if (!validV1HandoffWake(raw.v1HandoffWake, this.store.currentSequence()))
       throw this.coordinator.packError('Invalid stored v1 handoff wake record');
     if (!validV1Timeline(raw.v1Timeline))

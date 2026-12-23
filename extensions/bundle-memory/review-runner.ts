@@ -204,6 +204,11 @@ export interface NativeReviewPassOptions {
   /** nativeReview.v1Handoff: ask the final decision for the optional `handoff` (NATIVE_HANDOFF_LINE). */
   handoff?: boolean;
   /**
+   * nativeReview.v1Handoff: the Host's statement of what precedes the window (timelineContextText): the first
+   * window, or the whole Timeline record of the stretch before it. Sent in the opening message, never cut.
+   */
+  timelineContext?: string;
+  /**
    * nativeReview.v1Timeline, with `handoff`: the handoff is also kept as the record of the stretch, so it is
    * asked for with NATIVE_HANDOFF_RECORD_LINE instead.
    */
@@ -1068,7 +1073,7 @@ const SOURCE_REF_RE = /^s\d{1,15}\.\d{1,6}@\d{1,9}$/;
 const MAX_RBW_CANDIDATES = 32;
 const MAX_RBW_CANDIDATE_CHARS = 300;
 const MAX_RBW_SUMMARY_CHARS = 1000;
-/** The longest handoff a final decision may carry into the next window; a longer one is cut at a line end. */
+/** The length a Review is asked to keep its Timeline record to. A longer record is kept whole: nothing is cut. */
 export const MAX_RBW_HANDOFF_CHARS = 2400;
 const MAX_RBW_RATIONALE_CHARS = 500;
 const MAX_RBW_QUERY_CHARS = 500;
@@ -1119,21 +1124,15 @@ function parseRbwCandidates(raw: unknown): string[] {
 }
 
 /**
- * The optional handoff of a final decision (`no_change` or `plan`), for the
- * resident's next context window. Never a reason to refuse the reply: a
- * value that is not text, or is empty, is no handoff; one over the limit is
- * cut at its last line end within the limit (no handoff when its first line
- * alone is over it). Control characters other than a line end and a tab are removed.
+ * The optional Timeline record of a final decision (`no_change` or `plan`; its field is named `handoff`). Never a
+ * reason to refuse the reply: a value that is not text, or is empty, is no record, and the credit says so
+ * (timelineRecordAtCredit). A record is never cut, whatever its length. Control characters other than a line end
+ * and a tab are removed.
  */
 export function parseRbwHandoff(raw: unknown): string | undefined {
   if (typeof raw !== 'string') return undefined;
   // eslint-disable-next-line no-control-regex
-  let text = raw.replace(/\r\n?/g, '\n').replace(/[\u0000-\u0008\u000b-\u001f\u007f]/g, '').trim();
-  if (text.length > MAX_RBW_HANDOFF_CHARS) {
-    const cut = text.lastIndexOf('\n', MAX_RBW_HANDOFF_CHARS);
-    if (cut <= 0) return undefined;
-    text = text.slice(0, cut).trimEnd();
-  }
+  const text = raw.replace(/\r\n?/g, '\n').replace(/[\u0000-\u0008\u000b-\u001f\u007f]/g, '').trim();
   return text.length > 0 ? text : undefined;
 }
 
@@ -1164,7 +1163,7 @@ export const NATIVE_HANDOFF_LINE = nativeHandoffLine();
 export const NATIVE_HANDOFF_RECORD_OPENING = DEFAULT_REVIEW_PROMPTS.text('handoffRecord.opening', { maxChars: MAX_RBW_HANDOFF_CHARS });
 /** The record line's rules: what a handoff may hold and what it is not. */
 export const NATIVE_HANDOFF_RECORD_RULES = DEFAULT_REVIEW_PROMPTS.text('handoffRecord.rules');
-/** The record line's closing: how a missing or an overlong handoff is taken. */
+/** The record line's closing: a longer Timeline record is kept whole. */
 export const NATIVE_HANDOFF_RECORD_CLOSING = DEFAULT_REVIEW_PROMPTS.text('handoffRecord.closing');
 /**
  * What stands before a recipe's guidance in the record line (nativeReview.v1TimelineHandoffInstructions).
@@ -3337,6 +3336,7 @@ async function runReadBeforeWriteReview(params: {
         reviewable: reviewableMessages,
         projected: params.projectedContents,
         maxSafeSequence,
+        ...(native.timelineContext !== undefined ? { timelineContext: native.timelineContext } : {}),
         ...(pending ? { pendingCoreText: currentCore.text } : {}),
         prompts: p,
       })

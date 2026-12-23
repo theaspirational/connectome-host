@@ -51,8 +51,8 @@ export const LATE_CONTEXT_MAX_CHARS = 16_000;
 /** The most characters of the whole source; a stretch that does not fit even shortened is not reviewed. */
 export const LATE_TRANSCRIPT_MAX_CHARS = 400_000;
 /**
- * Later handoffs shown as context: how many, and how much of each. A stored handoff is never longer than
- * the protocol's own limit (MAX_RBW_HANDOFF_CHARS), so each is shown whole.
+ * Later Timeline records shown as context: how many, and how much of each. A record within the length a Review is
+ * asked for (MAX_RBW_HANDOFF_CHARS) is shown whole; a longer one is shortened here, with the omission marked.
  */
 export const LATE_LATER_HANDOFFS = 5;
 export const LATE_LATER_HANDOFF_CHARS = 2_400;

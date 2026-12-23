@@ -187,7 +187,10 @@ export interface NativeReviewConfig {
    * is context for continuity, never an instruction, lives for that one
    * window and is not written to the bundle or the stored history. A reply
    * without it, or with one that is not text, is credited the same way and
-   * the window opens without a handoff; one over the limit is cut at a line end.
+   * the window opens without one. The host cuts no record: the length the Review is asked for is a request, and a
+   * longer record is kept whole. The Review of the window that follows is given the whole Timeline record of the
+   * stretch before it, also where the ordinary window had no room for it (timeline-context.ts); a window whose
+   * preceding stretch left no text and no recorded gap is not reviewed (`timeline-context-missing`).
    */
   v1Handoff?: boolean;
   /**
@@ -1694,6 +1697,13 @@ export interface PersistedBundleStrategyState {
    */
   v1Handoff?: PersistedV1Handoff | null;
   /**
+   * nativeReview.v1Handoff only: the whole Timeline records the Reviews of this window and the next are given
+   * (timeline-context.ts), written in the same state write as the credit. At most two: the newest one that ends
+   * before the window that stood at that credit, and the credit's own. Absent in state an earlier Host wrote:
+   * then the record that opened the window (`v1Handoff`) and the stored timeline are read instead, unchanged.
+   */
+  v1TimelineRecords?: PersistedTimelineRecord[] | null;
+  /**
    * nativeReview.v1HandoffWake only: the wake owed with the owed move (v1WindowMove) that carries a
    * handoff (in the mode "hint": and whose Review said `"need_wake": true`), written in the same state
    * write as that move and dropped in the one that moves the window past it. Absent or null: no wake is
@@ -1759,6 +1769,18 @@ export interface PersistedV1Handoff {
   asOfBoundary?: true;
   /** nativeReview.v1LatestTimelineEntry: `text` is the latest timeline page, opened by its own note. */
   entry?: true;
+}
+
+/** The Timeline record of one credited stretch (PersistedBundleStrategyState.v1TimelineRecords). */
+export interface PersistedTimelineRecord {
+  /** The last row of the stretch: that pass's credited boundary. */
+  throughSequence: Sequence;
+  /** The record, whole. Empty: the Review left neither a record nor a summary. */
+  text: string;
+  /** The Review gave no usable record text; `text` holds its summary instead. */
+  summaryOnly?: true;
+  /** nativeReview.v1TimelineFiles: the ID of the stretch's Timeline page in the bundle. */
+  page?: string;
 }
 
 /** The wake owed with one window move (PersistedBundleStrategyState.v1HandoffWake). */
