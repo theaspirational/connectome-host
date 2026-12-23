@@ -120,7 +120,10 @@ export type FoldPrivateTail = (
 export interface NativeReviewCompaction {
   /** Fold when the next round's request plus output reserve passes this share of the ceiling. */
   triggerFraction: number;
-  /** Rounds kept verbatim at the end of the tail; fewer when the request does not fit the ceiling with them. */
+  /**
+   * Rounds kept verbatim at the end of the tail; fewer when the request does not fit the ceiling with them, or when
+   * a fold that keeps them leaves a request the provider refused no smaller.
+   */
   keepRecentRounds: number;
   /** Most folds in one pass. */
   maxCompactions: number;
@@ -129,11 +132,14 @@ export interface NativeReviewCompaction {
   isContextLengthRefusal: (error: unknown) => boolean;
 }
 
-/** Most folds tried for one round (each may be a model call) before the pass goes on to its ceiling check. */
+/**
+ * Most folds tried at one crossing or refusal (each may be a model call) before the pass goes on to its ceiling check
+ * or ends. Tries of a fold, not sends: a refused request is sent again once, whatever the first usable fold saved.
+ */
 export const MAX_FOLD_ATTEMPTS = 3;
 
 /**
- * The kept-round counts to try for a request over the ceiling, most rounds first: `keepRecentRounds`, then fewer
+ * The kept-round counts to try for a request over the ceiling or refused as too long, most rounds first: `keepRecentRounds`, then fewer
  * down to none, at most MAX_FOLD_ATTEMPTS of them and the fewest always among them. A count that would fold
  * nothing (no more rounds than that) is left out, and so is one whose kept rounds alone are over the ceiling
  * (`fits`), which no summary could mend.
@@ -165,6 +171,8 @@ export function passJournalSummary(entries: {
   queries: readonly ReviewQueryResult[];
   shows: readonly ReviewShowResult[];
   evicted: ReadonlySet<string>;
+  /** Pages whose latest read found nothing and was removed before the model saw it. */
+  unseenAbsent?: ReadonlySet<string>;
   previous?: string;
   maxChars?: number;
 }): string {
@@ -180,7 +188,8 @@ export function passJournalSummary(entries: {
   for (const s of entries.shows) {
     const state = !s.exists ? 'does not exist' : s.truncated ? 'read (truncated)' : 'read in full';
     lines.push(`- ${s.id}: ${state}${s.sha256 ? ` sha256 ${s.sha256.slice(0, 12)}` : ''}` +
-      `${entries.evicted.has(s.id) ? '; its text was removed: read it again before updating it' : ''}`);
+      `${s.exists && entries.evicted.has(s.id) ? '; its text was removed: read it again before updating it' : ''}` +
+      `${!s.exists && entries.unseenAbsent?.has(s.id) ? '; you did not see this read: make it again before a plan that needs it' : ''}`);
   }
   if (entries.queries.length === 0 && entries.shows.length === 0) lines.push('- no searches or reads');
   const text = lines.join('\n');

@@ -15,7 +15,7 @@ import { Membrane, type ContentBlock, type NormalizedMessage, type NormalizedReq
 import { BundleMemoryCoordinator } from '../extensions/bundle-memory/coordinator.js';
 import { readDnaManifest } from '../extensions/bundle-memory/dna-manifest.js';
 import { resolveBundleMemoryConfig } from '../extensions/bundle-memory/index.js';
-import { NATIVE_REVIEW_HOST_PARTICIPANT, type PrivateRoundSend } from '../extensions/bundle-memory/native-review.js';
+import { NATIVE_REVIEW_HOST_PARTICIPANT, nativeOpeningFingerprint, type PrivateRoundSend } from '../extensions/bundle-memory/native-review.js';
 import { digest, type ReviewMemory, type ReviewQueryResult, type ReviewShowResult } from '../extensions/bundle-memory/okfy.js';
 import {
   COMPACTION_NOTE_LEAD,
@@ -241,7 +241,7 @@ describe('nativeReview.compaction', () => {
     expect(decision(result)).toBe('no_change');
     expect(result).toMatchObject({ nativeCorrection: 'plan-read-evicted' });
     const refusal = JSON.stringify(sent.at(-2));
-    expect(refusal).toContain('Your last reply could not be used: the plan updates 1 pages whose text you read only in rounds');
+    expect(refusal).toContain('Your last reply could not be used: the plan rests on reads of 1 pages that the host has since removed to save room: notes/a. Nothing was written.');
     expect(refusal).toContain('notes/a');
     expect((result as { nativeCompactions: Array<{ evicted: string[] }> }).nativeCompactions.flatMap((r) => r.evicted)).toContain('notes/a');
 
@@ -553,6 +553,138 @@ describe('nativeReview.compaction: an early crossing', () => {
       idleReview: { maxRounds: 12, maxReadCalls: 3, maxPlanUpdates: 4 } });
     expect(result).toMatchObject({ ok: false, nativeCorrection: 'plan-read-evicted', nativeFailureCode: 'plan-read-evicted' });
     expect(removed).toEqual([]);
+  }, 30_000);
+
+  /** A pass whose exposure is proven, so that a plan reaches its writes; `pages` gives each read (undefined: no such page). */
+  async function writingPass(replies: Array<string | Error>, room: number, page: (id: string, nth: number) => string | undefined,
+    over: Partial<NativeReviewPassOptions> = {}) {
+    const s = setup({}, SIZE);
+    const reads = new Map<string, number>();
+    const evidence: Array<{ id: string; notes: string[] }> = [];
+    const moved: string[] = [];
+    Object.assign(s.fake.memory, {
+      show: async (id: string): Promise<ReviewShowResult> => {
+        const nth = (reads.get(id) ?? 0) + 1;
+        reads.set(id, nth);
+        const content = page(id, nth);
+        return content === undefined ? { id, exists: false, truncated: false } : { id, exists: true, content, sha256: digest(content), truncated: false };
+      },
+      write: async (id: string, _content: string, _base: string, sources: Array<{ sourceType: string; id: string }>) => {
+        evidence.push({ id, notes: sources.filter((e) => e.sourceType === 'bundle-note').map((e) => e.id) });
+        return { commit: 'c'.repeat(40), sha256: 'd'.repeat(64) };
+      },
+      takesMove: async () => true, moveBases: async () => ({}),
+      move: async (id: string) => { moved.push(id); return { commit: 'c'.repeat(40), sha256: 'd'.repeat(64) }; },
+    });
+    const prefix = s.messages.map((m) => ({ participant: m.participant, content: m.content })) as NormalizedMessage[];
+    const compiled = {
+      messages: prefix,
+      provenance: { branch: { name: 'main' }, messages: s.messages.map((m) => ({ kind: 'raw', bodies: [{ messageId: m.id, sequence: m.sequence, complete: true }] })) },
+    } as unknown as NonNullable<NativeReviewPassOptions['compiled']>;
+    const { send, sent } = scripted(replies);
+    const ceiling = await firstRequestTokens() + estimate({ messages: prefix } as NormalizedRequest) + OUTPUT + room;
+    const options = early(send, ceiling, keep2(frameworkFold(), { maxCompactions: 8 }));
+    const result = await runMemoryReview(s.coordinator, {
+      messages: s.messages, reviewedThroughSequence: 0, membrane, model: 'mock', estimateTokens: () => 10,
+      revalidateBeforeWrite: () => ({ ok: true }), writeJournal: { save: () => {} },
+      native: { ...options, prefix: { ...options.prefix, messages: prefix }, compiled, openedFingerprint: nativeOpeningFingerprint(prefix, compiled), ...over },
+    });
+    return { result, sent, evidence, moved };
+  }
+  const create = (path: string) => JSON.stringify({ action: 'plan', summary: 'new page', candidates: ['meetings'],
+    updates: [{ path, mode: 'create', baseSha256: 'absent', content: '---\ntype: Memory\ntitle: Venue\ndescription: Synthetic.\n---\nThe hall.\n' }] });
+  const BIG = 'x'.repeat(20_000);
+
+  test('a page folded away before it was sent is no evidence of a write; one that was seen is', async () => {
+    const { sent, evidence } = await writingPass([show('notes/big'), show('notes/meetings'), create('notes/venue')], 1_900,
+      (id) => (id === 'notes/big' ? BIG : 'Meetings are on Tuesdays.'));
+    expect(JSON.stringify(sent)).not.toContain(BIG);
+    expect(JSON.stringify(sent[1])).toContain(UNSEEN);
+    expect(evidence).toEqual([{ id: 'notes/venue', notes: [`notes/meetings@${digest('Meetings are on Tuesdays.')}`] }]);
+  }, 30_000);
+
+  test('a version the model saw stays the evidence when it is folded later, and when a newer read of the page is folded unseen', async () => {
+    const { result, sent, evidence } = await writingPass([lookup('notes/a', 'notes/b'), lookup('notes/a', 'notes/big'), create('notes/venue')], 1_900,
+      (id, nth) => (id === 'notes/big' ? BIG : `Text ${nth} of ${id}.`));
+    expect(compactionsOf(result)).toMatchObject([{ round: 3, roundsFolded: 2, evicted: ['notes/a', 'notes/b', 'notes/big'] }]);
+    expect(JSON.stringify(sent[1])).toContain('Text 1 of notes/a.');
+    expect(JSON.stringify(sent)).not.toContain('Text 2 of notes/a.');
+    expect(evidence).toEqual([{ id: 'notes/venue',
+      notes: [`notes/a@${digest('Text 1 of notes/a.')}`, `notes/b@${digest('Text 1 of notes/b.')}`] }]);
+  }, 30_000);
+
+  test('a read that found no page counts for a core create only once the model saw it, also when that read is folded later', async () => {
+    const page = (id: string) => (id === 'core/venue' ? undefined : BIG);
+    const wide = lookup('core/venue', 'notes/big');
+    // Unseen: corrected, read again and seen, then written. Asked twice without the read: refused, nothing written.
+    const again = await writingPass([wide, create('core/venue'), show('core/venue'), create('core/venue')], 1_900, page);
+    expect(again.result).toMatchObject({ nativeCorrection: 'plan-read-evicted' });
+    expect(JSON.stringify(again.sent[1])).toContain('core/venue: does not exist; you did not see this read: make it again before a plan that needs it');
+    expect(JSON.stringify(again.sent[2])).toContain('the plan rests on reads of 1 pages that the host has since removed to save room: core/venue.');
+    expect(again.evidence).toEqual([{ id: 'core/venue', notes: [] }]);
+    const refused = await writingPass([wide, create('core/venue'), create('core/venue')], 1_900, page);
+    expect(refused.result).toMatchObject({ ok: false, nativeFailureCode: 'plan-read-evicted' });
+    expect(refused.evidence).toEqual([]);
+    // Seen first, folded with the next lookup: the absence stands. A notes create needs no such read.
+    const seen = await writingPass([show('core/venue'), show('notes/big'), create('core/venue')], 1_900, page);
+    expect(compactionsOf(seen.result)).toMatchObject([{ round: 3, roundsFolded: 2 }]);
+    expect(seen.result).not.toHaveProperty('nativeCorrection');
+    expect(seen.evidence.map((e) => e.id)).toEqual(['core/venue']);
+    const note = await writingPass([lookup('notes/venue', 'notes/big'), create('notes/venue')], 1_900, (id) => (id === 'notes/venue' ? undefined : BIG));
+    expect(note.evidence).toEqual([{ id: 'notes/venue', notes: [] }]);
+  }, 30_000);
+
+  test('a move to an ID whose absence the model did not see is refused until it is read again', async () => {
+    const move = JSON.stringify({ action: 'plan', summary: 'move', candidates: ['meetings'],
+      updates: [{ path: 'notes/a', mode: 'move', baseSha256: digest('Short.'), destination: 'notes/team/a' }] });
+    const page = (id: string) => (id === 'notes/team/a' ? undefined : id === 'notes/a' ? 'Short.' : BIG);
+    const idle = { idleReview: { maxRounds: 12, maxReadCalls: 3, maxPlanUpdates: 4 } };
+    const unseen = [lookup('notes/team/a', 'notes/big'), show('notes/a'), move];
+    const refused = await writingPass([...unseen, move], 1_900, page, idle);
+    expect(refused.result).toMatchObject({ ok: false, nativeCorrection: 'plan-read-evicted', nativeFailureCode: 'plan-read-evicted' });
+    expect(JSON.stringify(refused.sent[3])).toContain('removed to save room: notes/team/a.');
+    expect(refused.moved).toEqual([]);
+    const again = await writingPass([...unseen, show('notes/team/a'), move], 1_900, page, idle);
+    expect(again.moved).toEqual(['notes/a']);
+  }, 30_000);
+
+  test('results the model answered with a refused tool call were seen: a fold of them does not say otherwise, and they stay evidence', async () => {
+    const toolUse = { type: 'tool_use', id: 't1', name: 'memory--okfy_show', input: {} } as unknown as ContentBlock;
+    const script = async (room: number) => {
+      const tails: NormalizedMessage[][] = [];
+      const inner = [show('notes/a'), '', create('notes/venue')];
+      const send = (async (tail: readonly NormalizedMessage[]) => {
+        tails.push([...tail]);
+        return { kind: 'response', content: tails.length === 2 ? [toolUse] : text(inner[tails.length - 1]!), fidelity: { established: true, altered: [] } };
+      }) as unknown as PrivateRoundSend;
+      return { tails, ...await writingPass([], room, () => noteText('notes/a', SIZE), { sendRound: send }) };
+    };
+    // A ceiling the results fit and the results with the correction do not.
+    const roomy = await script(20_000);
+    const first = sentTokens(roomy.tails[0]!);
+    const { result, tails, evidence } = await script(sentTokens(roomy.tails[1]!) - first + 20);
+    expect(compactionsOf(result)).toMatchObject([{ round: 3, roundsFolded: 1, evicted: ['notes/a'] }]);
+    expect(JSON.stringify(tails[1])).toContain(noteText('notes/a', SIZE));
+    expect(JSON.stringify(tails[2])).toContain('Your last reply could not be used');
+    expect(JSON.stringify(tails[2])).not.toContain(UNSEEN);
+    expect(evidence).toEqual([{ id: 'notes/venue', notes: [`notes/a@${digest(noteText('notes/a', SIZE))}`] }]);
+  }, 30_000);
+
+  test('after a refusal the first smaller request is sent once: still too long for the provider, the pass ends with no lower count tried', async () => {
+    const s = setup({}, SIZE);
+    Object.assign(s.fake.memory, { show: async (id: string) => {
+      const content = id === 'notes/small' ? 'Short. '.repeat(100) : noteText(id, SIZE);
+      return { id, exists: true, content, sha256: digest(content), truncated: false };
+    } });
+    const keeps: number[] = [];
+    const { send, sent } = scripted([show('notes/small'), show('notes/large'), new Error('prompt is too long'), new Error('prompt is too long'), noChange]);
+    const result = await run(s, early(send, 10_000_000, keep2(frameworkFold(keeps))));
+    expect(result).toMatchObject({ ok: false, nativeFailureCode: 'round-failed' });
+    expect(keeps).toEqual([1]);
+    expect(sent).toHaveLength(4);
+    expect(sentTokens(sent[3]!)).toBeLessThan(sentTokens(sent[2]!));
+    expect(JSON.stringify(sent[3])).toContain(noteText('notes/large', SIZE));
+    expect(compactionsOf(result)).toMatchObject([{ round: 3, reason: 'context-length', roundsFolded: 1 }]);
   }, 30_000);
 });
 

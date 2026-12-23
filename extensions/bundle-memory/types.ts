@@ -582,7 +582,10 @@ export interface NativeReviewCompactionConfig {
   triggerFraction?: number;
   /**
    * Rounds kept verbatim at the end of the tail (default 2). A request that is over the ceiling with these kept
-   * is folded with fewer, down to none, before the pass stops.
+   * is folded with fewer, down to none, before the pass stops. A request the provider refuses as too long is folded
+   * and sent again once a pass, with the most rounds whose fold leaves it smaller and under the ceiling: the
+   * provider's own limit is not known, so that request may be refused too, and then the pass ends (`round-failed`)
+   * with no further fold.
    */
   keepRecentRounds?: number;
   /** Most folds in one pass (default 3). */

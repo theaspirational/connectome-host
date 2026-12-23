@@ -3138,8 +3138,8 @@ export function nativeLookupPerRoundText(requested: number, maxReads: number, ro
 }
 
 /**
- * nativeReview.compaction: the Host's text for the one corrective round after a plan that updates notes
- * whose read text a fold removed from this pass (`plan-read-evicted`): fixed sentences and the IDs the plan
+ * nativeReview.compaction: the Host's text for the one corrective round after a plan that rests on page
+ * reads a fold removed from this pass (`plan-read-evicted`): fixed sentences and the IDs the plan
  * itself named. Nothing of it was written or credited.
  */
 export function nativeEvictedCorrectionText(evicted: readonly string[], roundsLeft: number, p: ReviewPrompts = DEFAULT_REVIEW_PROMPTS): string {
@@ -3400,6 +3400,10 @@ async function runReadBeforeWriteReview(params: {
   const seenQueryHitIds = new Set<string>();
   let incompleteQueryReason: string | null = null;
   const shownById = new Map<string, ReviewShowResult>();
+  // The latest read of each page that a round the model answered carried. A fold may remove a read before it was
+  // ever sent: that one is no evidence for anything the pass writes, and an earlier version the model did see
+  // stays the evidence (also once folded away). Without a fold this is shownById at every decision.
+  const seenById = new Map<string, ReviewShowResult>();
   // nativeReview.compaction: the folds of this pass's private tail. Each Host results message is mapped to
   // what its round searched and read (the pass journal), so a fold knows which reads it removes: a note
   // whose read text was folded away is `evicted` until it is shown again, and a plan may not update it.
@@ -3408,7 +3412,22 @@ async function runReadBeforeWriteReview(params: {
   let lastFold: PrivateTailNote | undefined;
   let lastFoldRound = -1;
   let contextRetryUsed = false;
-  const roundReads = new Map<NormalizedMessage, { queries: ReviewQueryResult[]; shows: ReviewShowResult[] }>();
+  type RoundReads = { queries: ReviewQueryResult[]; shows: ReviewShowResult[] };
+  const roundReads = new Map<NormalizedMessage, RoundReads>();
+  const seenReads = new Set<RoundReads>();
+  // The model answered the conversation as it stands (a reply, or a tool call the Host refused).
+  const markSeen = (): void => {
+    for (const message of conversation) {
+      const reads = roundReads.get(message);
+      if (!reads || seenReads.has(reads)) continue;
+      seenReads.add(reads);
+      for (const shown of reads.shows) seenById.set(shown.id, shown);
+    }
+  };
+  // The page's latest read found nothing there, and the model never saw that: a plan that must have read the page
+  // as absent (a core create, a move's new ID) has not.
+  const absenceUnseen = (id: string): boolean =>
+    shownById.get(id)?.exists === false && seenById.get(id)?.exists !== false;
   // The Host's text of the pass's one correction: a fold that removes it before it was sent puts it back.
   let correctionNote: ContentBlock | undefined;
   const evicted = new Set<string>();
@@ -3627,18 +3646,21 @@ async function runReadBeforeWriteReview(params: {
     { ...native!.prefix, messages: [...native!.prefix.messages, ...joinHostRuns(tail, hostParticipant)] },
   ) + native!.outputReserveTokens;
   // A fold that keeps no round removes the last Host message before it was ever sent. What the next round must
-  // still know of it: a correction word for word, and that the results of a lookup were not seen.
+  // still know of it: a correction word for word, and that the results of a lookup were not seen (if they were not).
   const unsentAfterFullFold = (round: number): NormalizedMessage[] => {
     const last = conversation[conversation.length - 1]!;
+    const reads = roundReads.get(last);
     const content: ContentBlock[] = [
-      ...(roundReads.has(last) ? [{ type: 'text' as const, text: p.text('compaction.unseen', { roundsLeft: rbw.maxRounds - round + 1 }) }] : []),
+      ...(reads && !seenReads.has(reads) ? [{ type: 'text' as const, text: p.text('compaction.unseen', { roundsLeft: rbw.maxRounds - round + 1 }) }] : []),
       ...(correctionNote && last.content.includes(correctionNote) ? [correctionNote] : []),
     ];
     return content.length > 0 ? [{ participant: hostParticipant, content }] : [];
   };
   // The kept-round counts to try for this round (empty: there is nothing to fold). A request that still fits is
   // folded only as configured. One over the ceiling, or refused by the provider as too long, may keep fewer
-  // rounds, none at the last, rather than end the pass.
+  // rounds, none at the last, rather than end the pass. After a refusal the Host knows no limit of the provider's:
+  // the first count whose result is smaller than the refused request, and under the Host's own ceiling, is the one
+  // that is sent, and it is sent once. It may still be too long, and no lower count is sent after it.
   const foldPlan = (reason: CompactionRecord['reason'], round: number, tokensBefore: number): number[] => {
     if (!native || !compaction) return [];
     const starts = conversation.flatMap((m, i) => (m.participant === assistantParticipant ? [i] : []));
@@ -3681,7 +3703,9 @@ async function runReadBeforeWriteReview(params: {
           ...(lastFold ? { previous: lastFold } : {}),
           journal: (span, previous) => {
             const spanSet = new Set(span as readonly NormalizedMessage[]);
-            return passJournalSummary({ ...readsOf(spanSet), evicted: removedReads(spanSet), ...(previous !== undefined ? { previous } : {}) });
+            const reads = readsOf(spanSet);
+            return passJournalSummary({ ...reads, evicted: removedReads(spanSet),
+              unseenAbsent: new Set(reads.shows.map((r) => r.id).filter(absenceUnseen)), ...(previous !== undefined ? { previous } : {}) });
           },
         });
       } catch {
@@ -4122,9 +4146,9 @@ async function runReadBeforeWriteReview(params: {
       };
     }
 
-    // Derive evidence strictly from actual admitted Chronicle rows and verified okfy_show reads.
+    // Derive evidence strictly from actual admitted Chronicle rows and verified okfy_show reads the model saw.
     const provenance = buildDetailedTranscriptProvenance(reviewableMessages);
-    const inspectedNotes = [...shownById.values()]
+    const inspectedNotes = [...seenById.values()]
       .filter((rec): rec is ReviewShowResult & { sha256: string } => rec.exists && typeof rec.sha256 === 'string')
       .sort((a, b) => a.id.localeCompare(b.id));
     for (const rec of inspectedNotes) {
@@ -4302,6 +4326,7 @@ async function runReadBeforeWriteReview(params: {
           ? await options.membrane.complete(request, { signal: late.signal })
           : await options.membrane.complete(request)).content;
       }
+      markSeen();
       if (native && !names && hasNativeToolUse(content)) {
         names = content
           .filter((b): b is Extract<ContentBlock, { type: 'tool_use' }> => b.type === 'tool_use')
@@ -4354,7 +4379,8 @@ async function runReadBeforeWriteReview(params: {
       const stage = native ? privateRoundFailureStage(err) : undefined;
       const cause = native ? privateRoundFailureCause(err) : undefined;
       // nativeReview.compaction: a round the provider refused as too long for the model generated nothing;
-      // it is folded and sent again, once a pass, after every check of the round is made again.
+      // it is folded and sent again, once a pass, after every check of the round is made again. A second refusal
+      // ends the pass, though fewer rounds could still be kept.
       if (
         native && compaction && !contextRetryUsed && compactions.length < compaction.maxCompactions &&
         (cause === 'classified-context-length' || compaction.isContextLengthRefusal(err))
@@ -4379,7 +4405,8 @@ async function runReadBeforeWriteReview(params: {
       if (native && cause === READER_TOOL_CALL_CAUSE && stage === READER_TOOL_CALL_CAUSE && correctable(round)) {
         diagnose('tool-call-refused');
         // The refused round carries nothing forward: no fidelity was folded
-        // in (the round threw before it).
+        // in (the round threw before it). The model had its request, though.
+        markSeen();
         correct(round, 'tool-call-refused', null);
         continue rounds;
       }
@@ -4719,10 +4746,13 @@ async function runReadBeforeWriteReview(params: {
 
     // nativeReview.compaction: an update of a note whose read text a fold removed (and no later round
     // showed again) would be written from a summary, not from the note: refused before any write. So is a
-    // delete in favour of such a page.
+    // delete in favour of such a page, and a core create or a move that must have read its page as absent when
+    // the fold removed that read before the model saw it.
     const evictedTargets = step.action !== 'plan' ? [] : [...new Set([...step.updates, ...(step.deletes ?? []), ...(step.moves ?? [])]
       .map((u) => u.path).concat(step.folded ?? [], (step.deletes ?? []).flatMap((d) => d.replacedBy ?? []))
-      .filter((path) => evicted.has(path)))];
+      .filter((path) => evicted.has(path))
+      .concat([...step.updates.filter((u) => u.mode === 'create' && u.path.startsWith('core/')).map((u) => u.path),
+        ...(step.moves ?? []).map((m) => m.destination)].filter(absenceUnseen)))];
     if (evictedTargets.length > 0) {
       if (correctable(round)) {
         correct(round, 'plan-read-evicted', responseText, nativeEvictedCorrectionText(evictedTargets, rbw.maxRounds - round, p));
@@ -4731,7 +4761,7 @@ async function runReadBeforeWriteReview(params: {
       return {
         ok: false,
         nativeFailureCode: 'plan-read-evicted',
-        reason: `Native Review plan updates ${evictedTargets.length} note(s) whose read text the pass folded away and did not read again; nothing was written or credited`,
+        reason: `Native Review plan rests on ${evictedTargets.length} page read(s) the pass folded away and did not make again; nothing was written or credited`,
       };
     }
 

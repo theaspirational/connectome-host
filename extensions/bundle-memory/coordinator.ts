@@ -84,7 +84,7 @@ export function nativeReviewPassSuffix(stage: NativeReviewPassStage): string {
   if (pass) parts.push(`pass=${pass}`);
   if (cause) parts.push(`cause=${cause}`);
   const limit = stage.lookupLimit;
-  if (limit && (limit.limit === 'max-rounds' || limit.limit === 'max-read-calls')) {
+  if (limit && (limit.limit === 'max-rounds' || limit.limit === 'max-read-calls' || limit.limit === 'max-reads-per-lookup')) {
     const n = {
       round: count(limit.round), maxRounds: count(limit.maxRounds), used: count(limit.readCallsUsed),
       requested: count(limit.readCallsRequested), maxReads: count(limit.maxReadCalls),
