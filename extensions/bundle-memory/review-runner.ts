@@ -3257,6 +3257,16 @@ function sourceLookupHeadroomTokens(rbw: PassReadLimits, roomTokens: number): nu
   return Math.min(lookup, Math.ceil(Math.max(0, roomTokens) * SOURCE_HELD_SHARE));
 }
 
+/**
+ * Late, without compaction: what such a page still leaves free once no first note is to follow it, while another lookup
+ * may. It is one round without a search or a note, so that the Review can follow the page's `next` and be answered, if
+ * only that no room is left. Without it that request is over the ceiling and the pass ends unrecorded.
+ * It does not hold a second note's room.
+ */
+function sourceContinuationTokens(roomTokens: number): number {
+  return Math.min(NATIVE_LOOKUP_ROUND_ALLOWANCE_TOKENS, Math.ceil(Math.max(0, roomTokens) * SOURCE_HELD_SHARE));
+}
+
 /** The Read-Before-Write limits of one pass; `maxReadsPerLookup` only for a pass that can fold (nativeReview.compaction). */
 type PassReadLimits = Extract<ResolvedReadBeforeWriteConfig, { enabled: true }> & { maxReadsPerLookup?: number };
 
@@ -4834,9 +4844,11 @@ async function runReadBeforeWriteReview(params: {
       // where a fold can still give those back, over the opening message.
       // Without compaction a page that ends its cut text comes first: it is served whole wherever the request, as
       // assembled, holds it, also in the room a later note would need. No write may cite that row, and no gap closes,
-      // on less. A page that cannot end its cut leaves one lookup's room (sourceLookupHeadroomTokens), but only while
-      // the pass has been shown no note and may still open one. With compaction the room of a fold's note is left free,
-      // also once its folds are used up. Text that grows as it is serialized is measured, and served shorter.
+      // on less. A page that cannot end its cut leaves one lookup's room (sourceLookupHeadroomTokens) while the pass has
+      // been shown no note and may still open one, and after that a bare round's (sourceContinuationTokens): a source
+      // lookup is no read call, so its "next" may be followed with none left. Only the last lookup leaves nothing.
+      // With compaction the room of a fold's note is left free, also once its folds are used up. Text that grows as it
+      // is serialized is measured, and served shorter.
       let resultsMessage = resultsWith(null);
       if (late && step.source) {
         const refs = step.source;
@@ -4859,10 +4871,13 @@ async function runReadBeforeWriteReview(params: {
           }
         }
         const free = whole.size > 0 ? freeTokens(resultsWith([...whole.values()])) : freeBefore;
-        const noteMayFollow = round + 1 < rbw.maxRounds && readCallsUsed < rbw.maxReadCalls &&
+        const lookupMayFollow = round + 1 < rbw.maxRounds;
+        const firstNoteMayFollow = lookupMayFollow && readCallsUsed < rbw.maxReadCalls &&
           ![...shownById.values()].some((shown) => shown.exists);
+        const roomTokens = freeBefore + sourcePageTokens;
         const heldTokens = compaction ? Math.ceil(JOURNAL_MAX_CHARS / SOURCE_CHARS_PER_TOKEN)
-          : noteMayFollow ? sourceLookupHeadroomTokens(rbw, freeBefore + sourcePageTokens) : 0;
+          : firstNoteMayFollow ? sourceLookupHeadroomTokens(rbw, roomTokens)
+          : lookupMayFollow ? sourceContinuationTokens(roomTokens) : 0;
         let roomChars = Math.max(0, (free - heldTokens) * SOURCE_CHARS_PER_TOKEN);
         for (let attempt = 1; ; attempt++) {
           resultsMessage = resultsWith(readSource(refs, roomChars, whole));

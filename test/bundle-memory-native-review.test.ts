@@ -13497,6 +13497,53 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
       }
     }, 240_000);
 
+    // Four ceilings the cut text does not fit under and one it does. 4618aaa18 ended the "one lookup" order at 30 000 to 60 000,
+    // and "note first" at 30 000 and 40 000, as late-round-exceeds-ceiling, with no record.
+    for (const ceiling of [30_000, 40_000, 50_000, 60_000, 66_000]) {
+      test(`late Review under a late-only ceiling of ${ceiling}: after a note was shown, "next" is followed until none is named or one round is left, and the pass ends in its record${ceiling === 66_000 ? ', CLOSED, with a write that cites the paged row' : ', NOT CLOSED'}`, async () => {
+        const LAST = json({ action: 'no_change', summary: 'nothing to add', candidates: [], handoff: 'Ada named a day.' });
+        const kept = CORRECTED + 'History: earlier Ada said Tuesdays.\n';
+        const closed = ceiling === 66_000;
+        const noteOnly = json({ action: 'lookup', summary: 's', candidates: ['weekly meeting day'], queries: [{ text: 'weekly meeting' }], shows: [MEET] });
+        for (const [order, first] of [['one lookup', [lookupMeet]], ['note first', [noteOnly, readSource]]] as const) {
+          const { h, clock, gap } = await gapScene({ ...OTHER, v1GapReviewCeilingTokens: ceiling }, { lateRoute: 'stand-in' });
+          let followed = 0;
+          let finalWire = '';
+          let lastRound = false;
+          const step: CompleteReply = (request) => {
+            finalWire = JSON.stringify(request.messages);
+            const last = finalWire.slice(finalWire.lastIndexOf('remainingRounds'));
+            const next = /next\W+(s\d+\.\d+@\d+)/.exec(last)?.[1];
+            // The Host says how many rounds remain: a lookup in the last one ends the pass (max-rounds) at any ceiling.
+            lastRound = /^remainingRounds\W+1\D/.test(last);
+            if (!next || lastRound) return (closed ? planMeet(h, kept, { handoff: 'Ada named a day.' }) : LAST)(request);
+            followed++;
+            return text(JSON.stringify({ action: 'lookup', summary: 's', candidates: [], source: [next] }));
+          };
+          h.scriptedLate.lateReplies.push(...first, step, step, step, step, step);
+          await idleTick(h, clock);
+          expect([order, lateStatus(h).last]).toEqual([order, { gap: gap.ordinal, outcome: 'recorded' }]);
+          expect(h.review.noteBody(MEET)).toBe(closed ? kept : CORRECTED);
+          const entry = h.strategy.getV1Timeline().at(-1)! as unknown as { summary: string; late: Record<string, unknown> };
+          expect(entry.summary.startsWith('NOT CLOSED')).toBe(!closed);
+          if (closed) {
+            expect(followed).toBe(0);
+            expect(entry).toMatchObject({ kind: 'credited', writes: [{ path: MEET, mode: 'update' }] });
+            for (const key of ['unread', 'incomplete']) expect(entry.late).not.toHaveProperty(key);
+          } else {
+            expect(followed).toBeGreaterThan(0);
+            // It decided because it was told that no room is left, or because the rounds were used up.
+            expect(lastRound || finalWire.includes('no room is left for it')).toBe(true);
+            expect(entry.late).toMatchObject({ incomplete: true, unread: { texts: 1, inputs: 0, results: 0 } });
+          }
+          for (const { request } of h.scriptedLate.calls) {
+            expect(estimateNativeRequestTokens(request as unknown as NormalizedRequest) + 16_384).toBeLessThanOrEqual(ceiling);
+          }
+          await h.fw.stop();
+        }
+      }, 240_000);
+    }
+
     test('late Review under a late-only ceiling far below the ordinary Review room: its request over it is not sent and the gap stays open, while the ordinary Review of the same recipe runs above that figure', async () => {
       const LATE_ONLY = 17_000;
       const { h, clock, gap, timeline } = await gapScene({ ...OTHER, v1GapReviewCeilingTokens: LATE_ONLY }, { lateRoute: 'stand-in' });

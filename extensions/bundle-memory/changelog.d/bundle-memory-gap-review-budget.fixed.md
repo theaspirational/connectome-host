@@ -24,9 +24,13 @@
   Without `nativeReview.compaction` a page that can end its cut text under the ceiling does so: no write may cite that
   message, and no gap closes, on less. A page that cannot end it leaves room for one more lookup (a search and a note at
   their `readBeforeWrite` caps), or three quarters of a smaller room, so that a note can still be read and written after
-  it; not once a note was shown, nor when no round or read call is left for one.
-  The cost: a Review that reads its source first and opens a note later may find that the source took the note's room.
-  It then ends unwritten (`late-round-exceeds-ceiling`) and the gap stays open. A lookup that asks for the note and the
-  source together does not meet this, nor does a ceiling that holds both.
+  it. Once a note was shown, or no read call is left, it leaves 1,024 tokens (or three quarters of a smaller room): enough
+  to follow its `next` and be told that no room is left, so that the pass still ends in its record. Only the page of the
+  last lookup leaves nothing.
+  The cost: a Review that reads its source first and opens a note later may find that the source took the note's room;
+  so may one that opens a second note after a page, for which those 1,024 tokens are not enough, or one that asks for
+  another cut text after a page that ended its own and left less than such a request takes.
+  It then ends unwritten (`late-round-exceeds-ceiling`) and the gap stays open. A lookup that asks for all its notes
+  together with the source does not meet this, nor does a ceiling that holds everything it reads.
   With no room for any of it the Review is told so, not that its reading allowance is used up. New review texts:
   `compaction.unseenSource`, `corrections.sourceRefused.noRoom`.

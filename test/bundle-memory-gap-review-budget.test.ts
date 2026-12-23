@@ -398,6 +398,60 @@ describe('late Gap Review: every request is measured before it is sent', () => {
     for (const r of [lastRound, noCalls, noted]) expect(r.reader.chars).toBeGreaterThan(held.reader.chars + 10_000);
   });
 
+  /** A lookup of the source alone: no read call. */
+  const sourceOnly = (ref: string) => JSON.stringify({ action: 'lookup', summary: 's', candidates: [], source: [ref] });
+  /** `first`, then a source-only lookup for as long as the last results name a rest, then `end`. */
+  const followNext = (first: Reply[], end: Reply): Reply[] => {
+    const opening = [...first];
+    const step: Reply = async (sent) => {
+      const reply = opening.shift() ?? (nextRef(sent) ? sourceOnly(nextRef(sent)!) : end);
+      return typeof reply === 'function' ? reply(sent) : reply as string;
+    };
+    return Array.from({ length: 8 }, () => step);
+  };
+  const sourceFirst: Reply = (sent) => sourceOnly(/s\d+\.\d+@\d+/.exec(sent)![0]);
+
+  test('without compaction, "next" is followed to the end of the pass, also after a note was shown and with no read call left: the Review is told that no room is left, and the pass ends as it decides', async () => {
+    // 4618aaa18 left nothing after such a page: each of these ended late-round-exceeds-ceiling.
+    const long = { mode: 'off' as const, noteChars: 1_000, longText: filler(120_000) };
+    for (const room of [2_000, 3_000, 6_000, 12_000, 30_000]) {
+      for (const [order, maxReadCalls, first] of [
+        ['one lookup', 8, [withNote]], ['note first', 8, [lookup(['notes/a']), sourceFirst]],
+        ['no call left, note shown', 2, [withNote]], ['no call left, no note', 1, [readFirst]],
+      ] as const) {
+        const r = await late({ ...long, room, maxReadCalls, replies: followNext([...first], noChange) });
+        expect([order, room, r.result.ok, r.reader.unread().texts]).toEqual([order, room, true, 1]);
+        expect(r.wire.length).toBeGreaterThan(first.length + 1);
+        expect(r.wire.at(-1)!.text).toContain(NO_ROOM);
+      }
+      // What was not read is still no evidence; a row shown whole is, and the write is made once.
+      const shown = await late({ ...long, room, maxReadCalls: 8, replies: followNext([withNote], add('notes/a', 1_000, [10])) });
+      expect([room, shown.result.ok, shown.writes, shown.reader.unread().texts]).toEqual([room, true, ['write notes/a'], 1]);
+    }
+  });
+
+  test('without compaction, a page that cannot end its cut leaves nothing only in the last lookup', async () => {
+    const scene = { room: 12_000, noteChars: 1_000, mode: 'off' as const, longText: filler(120_000) };
+    const last = await late({ ...scene, maxRounds: 2, replies: [withNote, noChange] });
+    const another = await late({ ...scene, maxRounds: 3, replies: [withNote, (sent) => sourceOnly(nextRef(sent)!), noChange] });
+    const stopped = await late({ ...scene, maxRounds: 3, replies: [withNote, noChange] });
+    for (const r of [last, another, stopped]) expect(r.result.ok).toBe(true);
+    // One round of 1 024 tokens, at two characters a token.
+    expect(last.reader.chars - stopped.reader.chars).toBeGreaterThan(2_000);
+    expect(last.reader.chars - stopped.reader.chars).toBeLessThanOrEqual(2_048);
+  });
+
+  test('without compaction, a second note may still not fit after a page: only a bare round is left for it, and that pass ends unwritten', async () => {
+    const scene = { noteChars: 8_000, mode: 'off' as const, longText: filler(120_000), maxReadCalls: 8 };
+    const second = () => [withNote, lookup(['notes/b']), add('notes/b', 8_000)];
+    const without = await late({ ...scene, room: 8_000, replies: second() });
+    expect(without.result).toMatchObject({ ok: false, lateFailureCode: 'late-round-exceeds-ceiling' });
+    expect(without.writes).toEqual([]);
+    // Both notes before the page: written in the same room.
+    const notesFirst = await late({ ...scene, room: 8_000, replies: [lookup(['notes/a', 'notes/b']), sourceFirst, add('notes/b', 8_000)] });
+    expect([notesFirst.result.ok, notesFirst.writes]).toEqual([true, ['write notes/b']]);
+  });
+
   test('without compaction, page first: a page that can end its cut may take the room of a note opened later. That pass ends unwritten; one that asks for both together, or for no note, does not', async () => {
     const scene = { room: 5_500, noteChars: 8_000, mode: 'off' as const, longText: filler(20_000) };
     const pageFirst = await late({ ...scene, replies: thenNote(8_000) });
