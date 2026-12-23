@@ -44,6 +44,16 @@ export {
   type InitialBaselineResult,
   type InitialBaselineState,
 } from './initial-baseline.js';
+// Dormant too: made by nothing in the Host (publication-journal.ts states the interface).
+export {
+  PublicationJournal,
+  PublicationJournalError,
+  publicationRecordType,
+  type PublicationAttempt,
+  type PublicationIntent,
+  type PublicationOutcome,
+  type PublicationPrefix,
+} from './publication-journal.js';
 export { checkCutAt, buildAtomicUnits } from './cut-planner.js';
 export {
   runMemoryReview,
