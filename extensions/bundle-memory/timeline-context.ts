@@ -10,10 +10,15 @@
  *   Review's summary (also inside a Timeline page the Host built from it), a recorded gap, or nothing.
  *
  * Nothing here cuts a text. A record that does not fit the Review ceiling stops the start (start-exceeds-ceiling).
+ *
+ * A missing record is recovered by the Host itself, whatever `v1GapReview` says: the stretches that stand between the
+ * last complete record and the window are taken one at a time, oldest first (oldestOutstanding), each read whole with
+ * the complete record before it. A stretch a Review credited gets its record and nothing else (record-recovery.ts); a
+ * gap gets its Gap Review. One that cannot be recovered stands, and nothing after it is taken in its place.
  */
 import type { Sequence } from '@animalabs/context-manager';
 import type { ReviewPrompts } from './review-prompts.js';
-import type { PersistedTimelineRecord, V1TimelineEntry, V1UnreviewedGap } from './types.js';
+import type { PersistedTimelineRecord, V1TimelineCredited, V1TimelineEntry, V1UnreviewedGap } from './types.js';
 
 /** What stands right before a window where no complete Timeline record does. */
 export type MissingTimelineLeft = 'summary-only' | 'gap' | 'nothing';
@@ -50,12 +55,30 @@ export function timelineRecordAtCredit(
   };
 }
 
-/** The records kept by a credit: the one that precedes the window that stands now, and the new one. */
+/**
+ * The records kept by a credit: the newest complete one that ends before the window that stands now, what later
+ * stretches before that window left instead of one (they are recovered from there), and the new one.
+ */
 export function keepTimelineRecords(
   prior: readonly PersistedTimelineRecord[] | undefined, anchor: Sequence, next: PersistedTimelineRecord,
 ): PersistedTimelineRecord[] {
-  const before = newest((prior ?? []).filter((record) => record.throughSequence < anchor));
-  return before ? [before, next] : [next];
+  return [...sinceComplete((prior ?? []).filter((record) => record.throughSequence < anchor)), next];
+}
+
+/** The records kept once the stretch that ends at `next` has its own: it takes the place of what stood there. */
+export function recoverTimelineRecords(
+  prior: readonly PersistedTimelineRecord[] | undefined, anchor: Sequence, next: PersistedTimelineRecord,
+): PersistedTimelineRecord[] {
+  const all = [...(prior ?? []).filter((record) => record.throughSequence !== next.throughSequence), next]
+    .sort((a, b) => a.throughSequence - b.throughSequence);
+  return [...sinceComplete(all.filter((record) => record.throughSequence < anchor)),
+    ...all.filter((record) => record.throughSequence >= anchor)];
+}
+
+/** The newest complete record and everything after it; all of them where none is complete. */
+function sinceComplete(records: readonly PersistedTimelineRecord[]): PersistedTimelineRecord[] {
+  const base = newest(records.filter(complete));
+  return records.filter((record) => base === undefined || record === base || record.throughSequence > base.throughSequence);
 }
 
 function newest(records: readonly PersistedTimelineRecord[]): PersistedTimelineRecord | undefined {
@@ -66,11 +89,16 @@ function newest(records: readonly PersistedTimelineRecord[]): PersistedTimelineR
 /** Whether a kept entry holds the record text its Review gave. */
 const complete = (record: PersistedTimelineRecord): boolean => record.summaryOnly !== true && record.text.trim() !== '';
 
+/** Whether a late Review's entry says that it did not close its gap (NOT CLOSED). */
+function leftOpen(entry: V1TimelineCredited): boolean {
+  const unread = entry.late?.unread;
+  return entry.late !== undefined && (entry.late.incomplete === true || (unread !== undefined && unread.texts + unread.inputs > 0));
+}
+
 /** A stored timeline entry as kept at a credit. A gap, a marker, and a late Review that left its gap open are none. */
 function recordOfEntry(entry: V1TimelineEntry): PersistedTimelineRecord[] {
   if (entry.kind !== 'credited') return [];
-  const unread = entry.late?.unread;
-  if (entry.late && (entry.late.incomplete || (unread && unread.texts + unread.inputs > 0))) return [];
+  if (leftOpen(entry)) return [];
   const page = timelinePageOf(entry.writes);
   return [{
     throughSequence: entry.throughSequence,
@@ -114,6 +142,93 @@ export function precedingTimeline(input: {
   return { kind: 'missing', beforeSequence: last, left };
 }
 
+/** The oldest stretch before a window that has no complete Timeline record. */
+export interface OutstandingStretch {
+  /**
+   * `record`: a Review credited the stretch, or a Gap Review closed it, and left no record; only the record is written.
+   * `review`: it is a recorded gap that no Gap Review closed.
+   */
+  need: 'record' | 'review';
+  /** Its first and last stored row. For a gap `throughSequence` is the gap's own. */
+  fromSequence: Sequence;
+  throughSequence: Sequence;
+  /** The complete record right before it, or the start of the conversation. */
+  preceding: Exclude<PrecedingTimeline, { kind: 'missing' }>;
+  /** The number of its own timeline entry, where the timeline has one. */
+  entry?: number;
+  /** `record`: what its Review said of itself, and the pages it wrote. */
+  done?: { summary: string; writes: string[] };
+  /**
+   * Why the Host does not take it by itself. `not-closed`: its Gap Review wrote notes and did not close it, and a pass
+   * that changed notes is never repeated. `unaccounted`: neither a credit nor a gap covers its last row.
+   */
+  blocked?: 'not-closed' | 'unaccounted';
+  /** How many stretches stand without a complete record, this one included. */
+  outstanding: number;
+  /** The last row before the window: names that window, whether or not it has started. */
+  beforeWindow: Sequence;
+}
+
+/**
+ * Walks back from the last row before a window, stretch by stretch, to the nearest complete record or the start of the
+ * conversation, and gives the stretch right after it. Null: the window has its record, or is the first.
+ */
+export function oldestOutstanding(input: Parameters<typeof precedingTimeline>[0] & {
+  reviewedThroughSequence: Sequence;
+}): OutstandingStretch | null {
+  const { gaps, records } = input;
+  let entries: readonly V1TimelineEntry[] | undefined;
+  const read = () => (entries ??= input.entries());
+  let rows = input.rowsBefore;
+  let opening = input.opening;
+  let found: StretchFound | null = null;
+  for (let outstanding = 0; ; outstanding++) {
+    const preceding = precedingTimeline({ rowsBefore: rows, records, gaps, entries: read, ...(opening ? { opening } : {}) });
+    if (preceding.kind !== 'missing') return found && { ...found, preceding, outstanding, beforeWindow: input.rowsBefore.at(-1)! };
+    // Only the window itself opened with a record; the stretches before it have what is stored.
+    opening = undefined;
+    const at = preceding.beforeSequence;
+    const stretch = stretchEndingAt(at, rows, { gaps, records, entries: read(), reviewedThroughSequence: input.reviewedThroughSequence });
+    found = stretch;
+    rows = rows.filter((row) => row < stretch.fromSequence);
+  }
+}
+
+type StretchFound = Omit<OutstandingStretch, 'preceding' | 'outstanding' | 'beforeWindow'>;
+
+function stretchEndingAt(at: Sequence, rows: readonly Sequence[], stored: {
+  gaps: readonly V1UnreviewedGap[]; records: readonly PersistedTimelineRecord[]; entries: readonly V1TimelineEntry[];
+  reviewedThroughSequence: Sequence;
+}): StretchFound {
+  const { gaps, records, entries } = stored;
+  const credited = entries.filter((entry): entry is V1TimelineCredited => entry.kind === 'credited' && entry.throughSequence === at);
+  const said = newest(records.filter((record) => record.throughSequence === at));
+  const doneBy = (entry: V1TimelineCredited | undefined) => {
+    const summary = (entry?.summary ?? said?.text ?? '').trim();
+    const writes = (entry?.writes ?? []).map((write) => write.path);
+    return summary !== '' || writes.length > 0 ? { done: { summary, writes } } : {};
+  };
+  const gap = gaps.filter((one) => one.fromSequence <= at && at <= one.throughSequence).at(-1);
+  if (gap) {
+    const own = entries.find((entry) => entry.kind === 'gap' && entry.fromSequence === gap.fromSequence && entry.throughSequence === gap.throughSequence);
+    const late = own ? entries.filter((entry): entry is V1TimelineCredited => entry.kind === 'credited' && entry.late?.gap === own.ordinal) : [];
+    const closed = late.find((entry) => !leftOpen(entry));
+    const base = { fromSequence: gap.fromSequence, throughSequence: gap.throughSequence, ...(own ? { entry: own.ordinal } : {}) };
+    // Something kept at a gap's end is what the Gap Review that closed it left.
+    if (closed || records.some((record) => record.throughSequence === gap.throughSequence)) return { need: 'record', ...base, ...doneBy(closed) };
+    const wrote = late.some((entry) => entry.writes.some((write) => !write.path.startsWith('notes/timeline/')));
+    return { need: 'review', ...base, ...(wrote ? { blocked: 'not-closed' as const } : {}) };
+  }
+  const own = credited.find((entry) => !entry.late && !entry.recovered);
+  // Where no entry names the stretch, it starts after the nearest boundary known.
+  const boundary = Math.max(-1, ...[...gaps, ...entries, ...records].map((one) => one.throughSequence).filter((through) => through < at));
+  const fromSequence = own?.fromSequence ?? rows.find((row) => row > boundary) ?? at;
+  return {
+    need: 'record', fromSequence, throughSequence: at, ...(own ? { entry: own.ordinal } : {}), ...doneBy(own),
+    ...(at > stored.reviewedThroughSequence ? { blocked: 'unaccounted' as const } : {}),
+  };
+}
+
 /** The Host's statement of what precedes the window, for the Review's opening message. `inWindow`: the request already holds the record. */
 export function timelineContextText(context: Exclude<PrecedingTimeline, { kind: 'missing' }>, inWindow: boolean, p: ReviewPrompts): string {
   if (context.kind === 'first') return p.text('timelineContext.first');
@@ -125,14 +240,39 @@ export function timelineContextText(context: Exclude<PrecedingTimeline, { kind: 
   ].join('\n\n');
 }
 
-/** Stored records (PersistedBundleStrategyState.v1TimelineRecords): absent, null, or exactly the persisted shape. */
-export function validTimelineRecords(value: unknown, reviewedThroughSequence: number): boolean {
+/** The same for a stretch that is recovered: the complete record before it, or the start of the conversation. */
+export function stretchContextText(context: OutstandingStretch['preceding'], p: ReviewPrompts): string {
+  if (context.kind === 'first') return p.text('gap.precedingFirst');
+  const { record } = context;
+  return p.text('gap.precedingRecord', {
+    page: record.page !== undefined ? p.text('timelineContext.page', { page: record.page }) : '', record: record.text,
+  });
+}
+
+/**
+ * Stored records (PersistedBundleStrategyState.v1TimelineRecords): absent, null, or exactly the persisted shape, each
+ * ending where a credit or a recorded gap does or before it (`handledThroughSequence`).
+ */
+export function validTimelineRecords(value: unknown, handledThroughSequence: number): boolean {
   if (value === undefined || value === null) return true;
   return Array.isArray(value) && value.every((raw: unknown) => {
     if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return false;
     const record = raw as Record<string, unknown>;
     return Number.isSafeInteger(record.throughSequence) && (record.throughSequence as number) >= 0 &&
-      (record.throughSequence as number) <= reviewedThroughSequence && typeof record.text === 'string' &&
+      (record.throughSequence as number) <= handledThroughSequence && typeof record.text === 'string' &&
       (record.page === undefined || typeof record.page === 'string') && (record.summaryOnly === undefined || record.summaryOnly === true);
   });
+}
+
+/** Stored recovery accounts (PersistedBundleStrategyState.v1Recovery): absent, null, or exactly the persisted shape. */
+export function validRecovery(value: unknown, currentSequence: number): boolean {
+  if (value === undefined || value === null) return true;
+  if (typeof value !== 'object' || Array.isArray(value)) return false;
+  const seq = (n: unknown): n is number => Number.isSafeInteger(n) && (n as number) >= 0 && (n as number) <= currentSequence;
+  const { attempt, wrote } = value as { attempt?: unknown; wrote?: unknown };
+  if (wrote !== undefined && (!Array.isArray(wrote) || !wrote.every(seq))) return false;
+  if (attempt === undefined || attempt === null) return true;
+  if (typeof attempt !== 'object' || Array.isArray(attempt)) return false;
+  const a = attempt as Record<string, unknown>;
+  return seq(a.fromSequence) && seq(a.throughSequence) && a.fromSequence <= a.throughSequence && seq(a.beforeWindow) && Number.isSafeInteger(a.attempts) && (a.attempts as number) >= 0 && Number.isFinite(a.notBefore);
 }

@@ -18,15 +18,31 @@
     the alert says what stands there instead). Ordinary turns go on, and a
     full window becomes one recorded gap. The Review that left no record is
     still credited, and the Host logs it.
-  - **Known limit:** after a gap, or a Review that left no record, ordinary
-    Reviews start again only when a Gap Review (`v1GapReview`) leaves a
-    complete record for the gap right before the window, and then with the next
-    message. Without `v1GapReview` they do not start again, and each full
-    window adds a gap. A record too large for the Review ceiling has the same
-    effect.
+  - The Host recovers a missing record by itself, with or without
+    `v1GapReview`, while ordinary turns go on. Stretches are taken one at a
+    time, the oldest first, each read from its stored messages with the
+    complete record before it. A stretch a Review credited gets its record and
+    nothing else: that pass has no notes, core memory, searches or tools, and
+    moves no credit. A gap gets its Gap Review. The window that waited is then
+    reviewed with no new message, and the timeline adds an entry and changes
+    none.
+  - A stretch gets 5 tries for each window, with pauses from 2 minutes to
+    1 hour. Tries are saved before each request, so a restart does not reset
+    them; one that a held turn ended does not count. When recovery stops, the
+    alert `timeline-recovery-stopped` says why.
+  - **Known limit:** a gap whose Gap Review sent a note write and did not close
+    the gap is never reviewed again by the Host, so no note is written twice.
+    Its record stays missing, later stretches are not taken in its place, and
+    windows after it stay unreviewed. The same holds while a stretch is too
+    large to be read whole, or while a configured `v1GapReviewProvider` or
+    `v1GapReviewModel` route is not available.
+  - **Cost:** turning `v1Handoff` on over a history without records recovers
+    every stretch since the last complete one, at most one a minute.
   - **Operators:** saved state is read as it is and not rewritten. For a window
     an earlier Host opened, the record it opened with, or the stored timeline,
     is used, and is not sent a second time beside the window that holds it.
     Text an earlier Host already cut cannot be brought back. A recipe that
     overrides `prompts.handoff` or `prompts.handoffRecord.closing` keeps its
-    own words about the limit. New prompt keys: `prompts.timelineContext.*`.
+    own words about the limit. New prompt keys: `prompts.timelineContext.*`,
+    `prompts.recordOnly.*`, `prompts.gap.precedingFirst`,
+    `prompts.gap.precedingRecord`.

@@ -2,8 +2,12 @@
 import { describe, expect, test } from 'bun:test';
 import { DEFAULT_REVIEW_PROMPTS } from '../extensions/bundle-memory/review-prompts.js';
 import {
-  keepTimelineRecords, precedingTimeline, timelineContextText, timelineRecordAtCredit, validTimelineRecords,
+  keepTimelineRecords, oldestOutstanding, precedingTimeline, recoverTimelineRecords, timelineContextText, timelineRecordAtCredit,
+  validRecovery, validTimelineRecords,
 } from '../extensions/bundle-memory/timeline-context.js';
+import { parseRecordOnly, writeMissingRecord } from '../extensions/bundle-memory/record-recovery.js';
+import { LateSourceReader } from '../extensions/bundle-memory/late-transcript.js';
+import type { Membrane } from '@animalabs/membrane';
 import type { PersistedTimelineRecord, V1TimelineEntry, V1UnreviewedGap } from '../extensions/bundle-memory/types.js';
 
 const record = (throughSequence: number, text = `record-${throughSequence}`): PersistedTimelineRecord => ({ throughSequence, text });
@@ -85,5 +89,98 @@ describe('preceding Timeline record', () => {
   test('stored shape: absent is valid; a record past the credit, or malformed, is not', () => {
     for (const good of [undefined, null, [], [{ ...record(4), page: 'p', summaryOnly: true }]]) expect(validTimelineRecords(good, 4)).toBe(true);
     for (const bad of [{}, [null], [record(5)], [{ throughSequence: 1 }], [{ ...record(1), page: 7 }]]) expect(validTimelineRecords(bad, 4)).toBe(false);
+  });
+});
+
+describe('recovery of a missing Timeline record', () => {
+  const summary = (throughSequence: number, text = 'S'): PersistedTimelineRecord => ({ throughSequence, text, summaryOnly: true });
+  const walk = (input: Partial<Parameters<typeof oldestOutstanding>[0]>) =>
+    oldestOutstanding({ rowsBefore: [1, 2, 3, 4, 5, 6, 7, 8], records: [], gaps: [], entries: () => [], reviewedThroughSequence: 8, ...input });
+  const gapEntry = (ordinal: number, one: V1UnreviewedGap) => ({ version: 1, ordinal, kind: 'gap', fromSequence: one.fromSequence,
+    throughSequence: one.throughSequence, fromAt: null, throughAt: null, rows: 1, recordedAt: one.at, reason: one.reason, cause: one.cause, attempts: 2 }) as V1TimelineEntry;
+
+  test('nothing is outstanding before a first window or behind a complete record; without one the oldest stretch after the last complete record is taken, never the nearest', () => {
+    expect(walk({ rowsBefore: [] })).toBeNull();
+    expect(walk({ records: [record(8)], gaps: [gap(1, 4)] })).toBeNull();
+    // Kept in the state alone: credited to 2 with a record, to 4 without, then two gaps.
+    const input = { records: [record(2), summary(4)], gaps: [gap(5, 6), gap(7, 8)], reviewedThroughSequence: 4 };
+    expect(walk(input)).toEqual({ need: 'record', fromSequence: 3, throughSequence: 4, preceding: { kind: 'preceded', record: record(2) },
+      done: { summary: 'S', writes: [] }, outstanding: 3, beforeWindow: 8 });
+    const records = recoverTimelineRecords(input.records, 9, record(4, 'R'));
+    expect(records).toEqual([record(4, 'R')]);
+    expect(walk({ ...input, records })).toMatchObject({ need: 'review', fromSequence: 5, throughSequence: 6, outstanding: 2,
+      preceding: { record: record(4, 'R') } });
+    // The first window of a conversation: nothing precedes it, and that is said.
+    expect(walk({ records: [summary(8)] })).toMatchObject({ need: 'record', fromSequence: 1, throughSequence: 8, preceding: { kind: 'first' } });
+  });
+
+  test('a gap is closed only by an entry that says so; one left open after notes were written is not taken again, and nothing later is; a gap closed without a record lacks only that', () => {
+    const gaps = [gap(1, 4), gap(5, 8)];
+    const own = gaps.map((one, i) => gapEntry(i, one));
+    const late = (extra: Record<string, unknown>, writes: unknown[] = []) => entry(4, { ordinal: 2, late: { gap: 0, ...extra }, writes });
+    const page = { path: 'notes/timeline/2026-12/a', mode: 'create', commit: 'c' };
+    const note = { path: 'notes/plan', mode: 'update', commit: 'c' };
+    const at = (one: V1TimelineEntry) => walk({ gaps, entries: () => [...own, one], reviewedThroughSequence: 0 });
+    expect(at(late({ incomplete: true }, [page]))).toMatchObject({ need: 'review', throughSequence: 4, entry: 0, outstanding: 2 });
+    expect(at(late({ incomplete: true }, [page]))!.blocked).toBeUndefined();
+    expect(at(late({ unread: { texts: 1, inputs: 0, results: 0 } }, [note, page]))).toMatchObject({ need: 'review', throughSequence: 4, blocked: 'not-closed', outstanding: 2 });
+    expect(at(late({}))).toMatchObject({ need: 'review', throughSequence: 8, entry: 1, outstanding: 1 });
+    expect(at({ ...late({}, [note]), handoff: null } as V1TimelineEntry)).toMatchObject({ need: 'record', fromSequence: 1, throughSequence: 4, done: { summary: 'S', writes: ['notes/plan'] } });
+    // Rows that neither a credit nor a gap covers are not taken for reviewed ones.
+    expect(walk({ reviewedThroughSequence: 3 })).toMatchObject({ blocked: 'unaccounted' });
+  });
+
+  test('a credit keeps what stands outstanding, and the last complete record before it', () => {
+    const kept = keepTimelineRecords([record(2), summary(4)], 5, summary(8));
+    expect(kept).toEqual([record(2), summary(4), summary(8)]);
+    expect(recoverTimelineRecords(kept, 9, record(4, 'R'))).toEqual([record(4, 'R'), summary(8)]);
+    // The window that stands keeps its own record beside it.
+    expect(recoverTimelineRecords([record(2), summary(4), record(8)], 5, record(4, 'R'))).toEqual([record(4, 'R'), record(8)]);
+  });
+
+  test('a reply is a record, a request to read on, or refused whole: no field of a decision is accepted beside it', () => {
+    expect(parseRecordOnly('{"handoff":"R"}')).toEqual({ kind: 'record', record: 'R', incomplete: false });
+    expect(parseRecordOnly('{"handoff":"R","incomplete":true}')).toEqual({ kind: 'record', record: 'R', incomplete: true });
+    expect(parseRecordOnly('{"source":["s1.0@5"]}')).toEqual({ kind: 'source', refs: ['s1.0@5'] });
+    for (const bad of ['', 'R', '{}', '{"handoff":""}', '{"handoff":4}', '{"source":[]}', '{"handoff":"R","source":["s1.0@5"]}',
+      '{"action":"no_change","handoff":"R"}', '{"handoff":"R","updates":[]}', '{"handoff":"R","incomplete":"no"}']) {
+      expect([bad, parseRecordOnly(bad)]).toEqual([bad, { kind: 'refused' }]);
+    }
+  });
+
+  test('a record over a source with a cut text is taken only once that text was read to its end; a stop before or after a request ends the pass', async () => {
+    const cut = { ref: 's3.0', kind: 'text' as const, stretch: true, rows: [3], text: 'x'.repeat(40) + 'EXCEPTION' + 'x'.repeat(40), from: 10, to: 80 };
+    const run = async (replies: string[], options: { total?: number; stopAt?: number } = {}) => {
+      const requests: string[] = [];
+      let asked = 0;
+      const total = options.total ?? 1_000;
+      const outcome = await writeMissingRecord({
+        membrane: { complete: async (request: unknown) => {
+          requests.push(JSON.stringify(request));
+          return { content: [{ type: 'text', text: replies.shift() ?? '' }] };
+        } } as unknown as Membrane,
+        model: 'm', system: 'pack', prompt: 'P', reader: new LateSourceReader([cut], { pageChars: total, totalChars: total }), rows: [3], maxTokens: 10,
+        signal: new AbortController().signal, prompts: DEFAULT_REVIEW_PROMPTS,
+        gate: () => (++asked === options.stopAt ? { code: 'ordinary-priority', withdrawn: true } : null),
+      });
+      return { outcome, requests };
+    };
+    const read = await run(['{"handoff":"EARLY"}', '{"source":["s3.0@10"]}', '{"handoff":"R"}']);
+    expect(read.outcome).toEqual({ ok: true, record: 'R', pages: 1 });
+    expect(read.requests[1]).toContain('s3.0@10');
+    expect(read.requests[1]).not.toContain('EXCEPTION');
+    expect(read.requests[2]).toContain('EXCEPTION');
+    expect((await run(['{"source":["s3.0@10"]}', '{"handoff":"R"}'], { total: 20 })).outcome).toEqual({ ok: false, code: 'record-source-unread' });
+    expect((await run(['no', 'no'])).outcome).toEqual({ ok: false, code: 'record-reply-invalid' });
+    const before = await run(['{"handoff":"R"}'], { stopAt: 1 });
+    expect([before.outcome, before.requests.length]).toEqual([{ ok: false, code: 'ordinary-priority', withdrawn: true }, 0]);
+    expect((await run(['{"source":["s3.0@10"]}', '{"handoff":"R"}'], { stopAt: 4 })).outcome).toEqual({ ok: false, code: 'ordinary-priority', withdrawn: true });
+  });
+
+  test('stored account: absent is valid; a malformed one is not', () => {
+    const attempt = { fromSequence: 1, throughSequence: 4, beforeWindow: 4, attempts: 1, notBefore: 5.5 };
+    for (const good of [undefined, null, {}, { attempt: null, wrote: [] }, { attempt, wrote: [4] }]) expect(validRecovery(good, 8)).toBe(true);
+    for (const bad of [[], 4, { wrote: 4 }, { wrote: [9] }, { attempt: { ...attempt, attempts: -1 } }, { attempt: { ...attempt, fromSequence: 5 } },
+      { attempt: { ...attempt, notBefore: null } }]) expect(validRecovery(bad, 8)).toBe(false);
   });
 });

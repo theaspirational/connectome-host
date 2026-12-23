@@ -1310,7 +1310,7 @@ const DECISION_KEY_RE = /"action"\s*:/;
  * differ refuse the reply (`multiple-decisions`): the Host never picks one
  * of competing plans. A lone object without `action` is `action-missing`.
  */
-function locateDecisionObject(rawText: string, tolerant: boolean): Record<string, unknown> {
+export function locateDecisionObject(rawText: string, tolerant: boolean): Record<string, unknown> {
   const trimmed = rawText.trim();
   const fenced = trimmed.match(/^```(?:json)?\s*([\s\S]*?)\s*```$/i);
   const candidate = (fenced ? fenced[1]! : trimmed).trim();

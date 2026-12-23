@@ -191,7 +191,14 @@ export interface NativeReviewConfig {
    * longer record is kept whole. The Review of the window that follows is given the whole Timeline record of the
    * stretch before it, also where the ordinary window had no room for it (timeline-context.ts). A window right
    * before which no complete record ends (a summary alone, a recorded gap, nothing) is not reviewed
-   * (`timeline-context-missing`).
+   * (`timeline-context-missing`) until that record is there.
+   *
+   * The Host recovers such records by itself, whether or not v1GapReview is set, while ordinary turns go on: the
+   * stretches without one, oldest first, one at a time, each read whole with the complete record before it. A
+   * stretch a Review credited gets its record only: that pass has no read, note, core or tool in it, and moves no
+   * credit. A gap gets its Gap Review. The tries are bounded for each window and saved (V1_RECOVERY_ATTEMPTS). A
+   * gap whose Gap Review sent a write and did not close it is not taken again: it stands, no later stretch is
+   * taken in its place, and windows after it stay unreviewed.
    */
   v1Handoff?: boolean;
   /**
@@ -318,7 +325,8 @@ export interface NativeReviewConfig {
   v1LatestTimelineEntry?: boolean;
   /**
    * With v1Timeline: a late Review of the timeline's gaps, one at a time, oldest first, while the resident
-   * is idle. It reads the stretch's stored rows as a source the Host builds and shortens for that one
+   * is idle. With v1Handoff the gaps the present window waits for are reviewed without this option too (v1Handoff);
+   * it adds the older ones. It reads the stretch's stored rows as a source the Host builds and shortens for that one
    * request (late-transcript.ts): no resident request, no tool definitions, no shared prefix. It writes
    * notes/ only, moves no frontier, window or handoff, and after a confirmed outcome adds one timeline
    * entry that names the gap's entry. It yields to the resident: an ordinary turn ends it before its
@@ -1699,11 +1707,14 @@ export interface PersistedBundleStrategyState {
   v1Handoff?: PersistedV1Handoff | null;
   /**
    * nativeReview.v1Handoff only: the whole Timeline records the Reviews of this window and the next are given
-   * (timeline-context.ts), written in the same state write as the credit. At most two: the newest one that ends
-   * before the window that stood at that credit, and the credit's own. Absent in state an earlier Host wrote:
+   * (timeline-context.ts), written in the same state write as the credit: the newest complete one that ends
+   * before the window that stood at that credit, what later stretches left in place of one (until their records
+   * are recovered), and the credit's own. Absent in state an earlier Host wrote:
    * then the record that opened the window (`v1Handoff`) and the stored timeline are read instead, unchanged.
    */
   v1TimelineRecords?: PersistedTimelineRecord[] | null;
+  /** nativeReview.v1Handoff only: the account of the automatic recovery of missing Timeline records (timeline-context.ts). */
+  v1Recovery?: PersistedV1Recovery | null;
   /**
    * nativeReview.v1HandoffWake only: the wake owed with the owed move (v1WindowMove) that carries a
    * handoff (in the mode "hint": and whose Review said `"need_wake": true`), written in the same state
@@ -1782,6 +1793,20 @@ export interface PersistedTimelineRecord {
   summaryOnly?: true;
   /** nativeReview.v1TimelineFiles: the ID of the stretch's Timeline page in the bundle. */
   page?: string;
+}
+
+/** Automatic recovery of missing Timeline records (PersistedBundleStrategyState.v1Recovery). */
+export interface PersistedV1Recovery {
+  /**
+   * The tries of the stretch taken last. Saved before each request, so a process that ends inside one has spent it.
+   * `beforeWindow`: the last row before the window they are counted in; a later window gives the stretch new tries. `notBefore`: the Host's clock.
+   */
+  attempt?: { fromSequence: Sequence; throughSequence: Sequence; beforeWindow: Sequence; attempts: number; notBefore: number } | null;
+  /**
+   * The ends of gaps whose Gap Review sent a write and did not close them. Saved with the write journal, before the
+   * write. The Host never takes such a gap again by itself, whatever came of the write.
+   */
+  wrote?: Sequence[];
 }
 
 /** The wake owed with one window move (PersistedBundleStrategyState.v1HandoffWake). */
@@ -1878,6 +1903,12 @@ export interface V1TimelineCredited extends V1TimelineStretch {
   writes: V1TimelineWrite[];
   /** nativeReview.v1GapReview: set on the entry of a late Review; absent on a Review made when the stretch happened. */
   late?: V1TimelineLate;
+  /**
+   * nativeReview.v1Handoff: this entry holds only the Timeline record of a stretch whose Review left none, written
+   * later from the whole stretch (record-recovery.ts). It is no credit and no Review. `entry`: the number of the
+   * stretch's own entry, which is never changed; absent where the timeline has none.
+   */
+  recovered?: { entry?: number; model: string; provider?: string };
 }
 
 /** nativeReview.v1GapReviewProvider: the Host's provider names (src/recipe.ts, agent.provider). Which of them the Host opens as a second route is its own answer. */
