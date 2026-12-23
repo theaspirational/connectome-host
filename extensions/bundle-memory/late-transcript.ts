@@ -549,6 +549,13 @@ export class LateSourceReader {
     return this.readThrough(cut) >= cut.to;
   }
 
+  /** Whether the whole omitted part of the block a ref names was served. A ref of no such block: false. */
+  isReadToEnd(ref: string): boolean {
+    const at = ref.indexOf('@');
+    const cut = at > 0 ? this.byRef.get(ref.slice(0, at)) : undefined;
+    return cut !== undefined && this.isRead(cut);
+  }
+
   /** Cuts of the stretch whose omitted part was not read to its end, by kind. Counts only. */
   unread(): { texts: number; inputs: number; results: number } {
     const count = { texts: 0, inputs: 0, results: 0 };

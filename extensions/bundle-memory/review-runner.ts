@@ -3245,9 +3245,10 @@ const SOURCE_SIZE_ATTEMPTS = 5;
 const SOURCE_HELD_SHARE = 3 / 4;
 
 /**
- * Late, without compaction: what source pages leave free for the pass to go on in. It is one more lookup, a search and
- * a note read at their caps and the step that asks for them, so that a note can still be read and then written after a
- * page. Where that is more than SOURCE_HELD_SHARE of `roomTokens`, it is that share: a small room still serves a page.
+ * Late, without compaction: what a page that cannot end its cut text leaves free for the pass to go on in, while the
+ * pass may still open its first note. It is one more lookup, a search and a note read at their caps and the step that
+ * asks for them, so that a note can still be read and then written after a page. Where that is more than
+ * SOURCE_HELD_SHARE of `roomTokens`, it is that share: a small room still serves a page.
  * `roomTokens` is what the ceiling leaves beside everything but the source pages of this pass, those of earlier rounds
  * included, so that pages asked for one after another do not use up what the first one left.
  */
@@ -4785,10 +4786,13 @@ async function runReadBeforeWriteReview(params: {
       // gap-review-5, late: reading on what the source shows cut. The Host serves it from this pass's own
       // source (no OKFy read, not one of the read calls); a ref it does not serve is answered by a fixed word.
       // A page is no longer than the ceiling has room for beside this lookup's other results; its "next" names the rest.
+      // `whole`: the pages, by their place in the lookup, that were served already and end their cut text.
       const roundPages: LateSourcePage[] = [];
-      const readSource = (refs: readonly string[], roomChars: number) => {
+      const readSource = (refs: readonly string[], roomChars: number, whole: ReadonlyMap<number, LateSourcePage> = new Map()) => {
         let room = roomChars;
-        return refs.map((ref) => {
+        return refs.map((ref, index) => {
+          const done = whole.get(index);
+          if (done) return done;
           const read = options.lateSource ? options.lateSource.page(ref, room) : { ok: false as const, why: 'unknown' as const };
           if (!read.ok) return { ref, refused: lateSourceRefused(read.why, p) };
           room -= read.page.text.length;
@@ -4827,26 +4831,47 @@ async function runReadBeforeWriteReview(params: {
         ],
       });
       // The room for source pages is what the ceiling leaves beside this lookup without them, over the rounds so far or,
-      // where a fold can still give those back, over the opening message. Part of it stays free for the pass to go on in:
-      // with compaction the room of a fold's note, also once its folds are used up; without it, one lookup's
-      // (sourceLookupHeadroomTokens). Text that grows as it is serialized is measured, and served shorter.
+      // where a fold can still give those back, over the opening message.
+      // Without compaction a page that ends its cut text comes first: it is served whole wherever the request, as
+      // assembled, holds it, also in the room a later note would need. No write may cite that row, and no gap closes,
+      // on less. A page that cannot end its cut leaves one lookup's room (sourceLookupHeadroomTokens), but only while
+      // the pass has been shown no note and may still open one. With compaction the room of a fold's note is left free,
+      // also once its folds are used up. Text that grows as it is serialized is measured, and served shorter.
       let resultsMessage = resultsWith(null);
       if (late && step.source) {
+        const refs = step.source;
+        const reader = options.lateSource;
         const folds = compaction !== undefined && compactions.length < compaction.maxCompactions;
         const kept = folds ? conversation.slice(0, 1) : conversation;
         const freeTokens = (results: NormalizedMessage): number => late.ceilingTokens - tailTokens([...kept, replyMessage, results]);
-        const free = freeTokens(resultsWith([]));
-        const heldTokens = compaction
-          ? Math.ceil(JOURNAL_MAX_CHARS / SOURCE_CHARS_PER_TOKEN)
-          : sourceLookupHeadroomTokens(rbw, free + sourcePageTokens);
+        const freeBefore = freeTokens(resultsWith([]));
+        const whole = new Map<number, LateSourcePage>();
+        if (!compaction && reader) {
+          for (const [index, ref] of refs.entries()) {
+            if (reader.isReadToEnd(ref)) continue;
+            const read = reader.page(ref);
+            if (!read.ok) continue;
+            whole.set(index, read.page);
+            // Measured with a refusal in the place of every other ref (no room: nothing more is served here).
+            if (reader.isReadToEnd(ref) && freeTokens(resultsWith(readSource(refs, 0, whole))) >= 0) continue;
+            whole.delete(index);
+            reader.withdraw(read.page);
+          }
+        }
+        const free = whole.size > 0 ? freeTokens(resultsWith([...whole.values()])) : freeBefore;
+        const noteMayFollow = round + 1 < rbw.maxRounds && readCallsUsed < rbw.maxReadCalls &&
+          ![...shownById.values()].some((shown) => shown.exists);
+        const heldTokens = compaction ? Math.ceil(JOURNAL_MAX_CHARS / SOURCE_CHARS_PER_TOKEN)
+          : noteMayFollow ? sourceLookupHeadroomTokens(rbw, freeBefore + sourcePageTokens) : 0;
         let roomChars = Math.max(0, (free - heldTokens) * SOURCE_CHARS_PER_TOKEN);
         for (let attempt = 1; ; attempt++) {
-          resultsMessage = resultsWith(readSource(step.source, roomChars));
+          resultsMessage = resultsWith(readSource(refs, roomChars, whole));
           if (attempt === SOURCE_SIZE_ATTEMPTS || roundPages.length === 0 || freeTokens(resultsMessage) >= heldTokens) break;
-          for (const page of roundPages.splice(0)) options.lateSource?.withdraw(page);
+          for (const page of roundPages.splice(0)) reader?.withdraw(page);
           roomChars = Math.floor(roomChars / 2);
         }
-        sourcePageTokens += Math.max(0, free - freeTokens(resultsMessage));
+        roundPages.push(...whole.values());
+        sourcePageTokens += Math.max(0, freeBefore - freeTokens(resultsMessage));
       }
       conversation.push(replyMessage, resultsMessage);
       roundReads.set(resultsMessage, { queries: roundQueries, shows: roundShown, ...(roundPages.length > 0 ? { source: roundPages } : {}) });

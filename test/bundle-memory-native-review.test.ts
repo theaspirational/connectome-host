@@ -13474,6 +13474,29 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
       }
     }, 240_000);
 
+    test('late Review under a late-only ceiling, its record: the gap is closed, and a write cites its paged row, from the ceiling that holds the whole cut text; under it the record says NOT CLOSED and nothing is written', async () => {
+      const LAST = json({ action: 'no_change', summary: 'nothing to add', candidates: [], handoff: 'Ada named a day.' });
+      const kept = CORRECTED + 'History: earlier Ada said Tuesdays.\n';
+      // 66 000 holds the cut text and the note; aa951ac4c closed this gap from 87 000 and 822c05eb6 from 80 000.
+      for (const [ceiling, closed] of [[60_000, false], [66_000, true]] as const) for (const write of [false, true]) {
+        const { h, clock, gap } = await gapScene({ ...OTHER, v1GapReviewCeilingTokens: ceiling }, { lateRoute: 'stand-in' });
+        h.scriptedLate.lateReplies.push(...(write ? [lookupMeet, planMeet(h, kept), LAST] : [readSource, LAST]));
+        await idleTick(h, clock);
+        const refused = write && !closed;
+        expect(lateStatus(h).last).toEqual({ gap: gap.ordinal, outcome: 'recorded', ...(refused ? { corrected: 'evidence-unread' } : {}) });
+        expect(h.review.noteBody(MEET)).toBe(write && closed ? kept : CORRECTED);
+        const entry = h.strategy.getV1Timeline().at(-1)! as unknown as { summary: string; late: Record<string, unknown> };
+        expect(entry.summary.startsWith('NOT CLOSED')).toBe(!closed);
+        if (closed) for (const key of ['unread', 'incomplete']) expect(entry.late).not.toHaveProperty(key);
+        else expect(entry.late).toMatchObject({ incomplete: true, unread: { texts: 1, inputs: 0, results: 0 } });
+        // Either way the gap has its one late Review: nothing is sent for it again.
+        const sent = h.scriptedLate.calls.length;
+        await idleTick(h, clock);
+        expect(h.scriptedLate.calls).toHaveLength(sent);
+        await h.fw.stop();
+      }
+    }, 240_000);
+
     test('late Review under a late-only ceiling far below the ordinary Review room: its request over it is not sent and the gap stays open, while the ordinary Review of the same recipe runs above that figure', async () => {
       const LATE_ONLY = 17_000;
       const { h, clock, gap, timeline } = await gapScene({ ...OTHER, v1GapReviewCeilingTokens: LATE_ONLY }, { lateRoute: 'stand-in' });

@@ -21,7 +21,12 @@
   they are folded later; a part or a search folded away before it was sent counts as not read, so no write rests on it
   and the gap is not closed on it. Its read-call cap then counts each lookup.
 - A late Review's page of cut source text is no longer than the ceiling has room for; its `next` names the rest.
-  Without `nativeReview.compaction` the pages also leave room for one more lookup (a search and a note at their
-  `readBeforeWrite` caps), or three quarters of a smaller room, so that a note can still be read and written after them.
+  Without `nativeReview.compaction` a page that can end its cut text under the ceiling does so: no write may cite that
+  message, and no gap closes, on less. A page that cannot end it leaves room for one more lookup (a search and a note at
+  their `readBeforeWrite` caps), or three quarters of a smaller room, so that a note can still be read and written after
+  it; not once a note was shown, nor when no round or read call is left for one.
+  The cost: a Review that reads its source first and opens a note later may find that the source took the note's room.
+  It then ends unwritten (`late-round-exceeds-ceiling`) and the gap stays open. A lookup that asks for the note and the
+  source together does not meet this, nor does a ceiling that holds both.
   With no room for any of it the Review is told so, not that its reading allowance is used up. New review texts:
   `compaction.unseenSource`, `corrections.sourceRefused.noRoom`.

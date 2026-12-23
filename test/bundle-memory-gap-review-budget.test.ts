@@ -51,6 +51,10 @@ interface Scene {
   sourceChars?: number;
   /** readBeforeWrite.maxReadCalls (default 4). */
   maxReadCalls?: number;
+  /** readBeforeWrite.maxRounds (default 8). */
+  maxRounds?: number;
+  /** The text of the message after the long one (default short). */
+  nextText?: string;
   mode?: 'ledger' | 'model' | 'off';
   keepRecentRounds?: number;
   /** Wraps the installed fold. */
@@ -67,7 +71,7 @@ async function late(scene: Scene) {
   writeFileSync(join(bundlePath, 'core/standing.md'), '---\ntype: Memory\ntitle: Standing\ndescription: Synthetic core.\n---\nSynthetic core.\n');
   const coordinator = new BundleMemoryCoordinator(resolveBundleMemoryConfig({
     bundlePath, dnaSha256: readDnaManifest(bundlePath).sha256,
-    readBeforeWrite: { enabled: true, maxRounds: 8, maxReadCalls: scene.maxReadCalls ?? 4 }, nativeReview: { enabled: true },
+    readBeforeWrite: { enabled: true, maxRounds: scene.maxRounds ?? 8, maxReadCalls: scene.maxReadCalls ?? 4 }, nativeReview: { enabled: true },
   }));
   const dna = coordinator.refreshAndVerifyDna();
   if (!dna.ok) throw new Error('fixture DNA unverified');
@@ -87,7 +91,7 @@ async function late(scene: Scene) {
 
   const row = (sequence: number, participant: string, text: string) =>
     ({ id: `m${sequence}`, sequence, participant, content: [{ type: 'text', text }], timestamp: new Date(sequence * 60_000), metadata: {} }) as unknown as StoredMessage;
-  const rows = [row(10, 'Ada', 'We meet on Thursdays.'), row(11, 'Ada', scene.longText ?? filler(60_000)), row(12, 'Bo', 'Agreed.')];
+  const rows = [row(10, 'Ada', 'We meet on Thursdays.'), row(11, 'Ada', scene.longText ?? filler(60_000)), row(12, 'Bo', scene.nextText ?? 'Agreed.')];
   const source = buildLateTranscript({
     ordinal: 1, fromSequence: 10, throughSequence: 12, fromAt: null, throughAt: null, rows, before: [row(9, 'Bo', PREDECESSOR)], after: [], later: [],
     estimateTokens: () => 10,
@@ -342,6 +346,90 @@ describe('late Gap Review: every request is measured before it is sent', () => {
     expect(r.result).toMatchObject({ ok: false, lateFailureCode: 'late-round-exceeds-ceiling' });
     expect(r.wire).toHaveLength(2);
     expect(r.writes).toEqual([]);
+  });
+
+  // A write that cites the long message (row 11) rests on its cut text read to the end, and so does a closed gap.
+  /** Reads on while the results name a rest, then goes on with `after`. */
+  const readOn = (after: Reply[]): Reply[] => {
+    let started = false;
+    const step: Reply = (sent) => {
+      const ref = started ? nextRef(sent) : /s\d+\.\d+@\d+/.exec(sent)![0];
+      started = true;
+      if (ref) return lookup([], [ref]);
+      const next = after.shift()!;
+      return typeof next === 'function' ? next(sent) : next as string;
+    };
+    return Array.from({ length: 7 }, () => step);
+  };
+  const withNote: Reply = (sent) => lookup(['notes/a'], [/s\d+\.\d+@\d+/.exec(sent)![0]]);
+
+  test('without compaction, a write that cites the paged row: a page that can end its cut does, page first, note first or both in one lookup, and the gap has nothing unread', async () => {
+    // [long message, note, room]: aa951ac4c held a note's room back in each and ended with no write.
+    for (const [long, size, room] of [[20_000, 1_000, 4_250], [20_000, 8_000, 6_750], [40_000, 1_000, 11_250], [40_000, 8_000, 13_750]] as const) {
+      for (const [order, replies] of [
+        ['page first', readOn([lookup(['notes/a']), add('notes/a', size, [11])])],
+        ['note first', [lookup(['notes/a']), ...readOn([add('notes/a', size, [11])])]],
+        ['one lookup', [withNote, add('notes/a', size, [11])]],
+      ] as const) {
+        const r = await late({ room, noteChars: size, mode: 'off', maxReadCalls: 8, longText: filler(long), replies: [...replies] });
+        expect([order, long, size, r.result.ok, r.writes, r.reader.pages]).toEqual([order, long, size, true, ['write notes/a'], 1]);
+        expect(r.reader.unread()).toEqual({ texts: 0, inputs: 0, results: 0 });
+      }
+    }
+  });
+
+  test('without compaction, a pass that only reads its source, also in its last lookup, reads it to its end in the room that holds it; in less the part stays unread', async () => {
+    for (const maxRounds of [2, 8]) for (const [long, room] of [[20_000, 3_500], [40_000, 10_500]] as const) {
+      const r = await late({ room, maxRounds, mode: 'off', longText: filler(long), replies: [readFirst, noChange] });
+      expect([maxRounds, long, r.result.ok, r.reader.pages, r.reader.unread().texts]).toEqual([maxRounds, long, true, 1, 0]);
+      // Ended ok, and still not closed.
+      const less = await late({ room: room - 1_000, maxRounds, mode: 'off', longText: filler(long), replies: [readFirst, noChange] });
+      expect([maxRounds, long, less.result.ok, less.reader.pages, less.reader.unread().texts]).toEqual([maxRounds, long, true, 1, 1]);
+    }
+  });
+
+  test('without compaction, a page that cannot end its cut leaves a lookup\'s room only while a first note may still be opened', async () => {
+    const scene = { room: 12_000, noteChars: 1_000, mode: 'off' as const, longText: filler(120_000) };
+    const held = await late({ ...scene, replies: [readFirst, noChange] });
+    const lastRound = await late({ ...scene, maxRounds: 2, replies: [readFirst, noChange] });
+    const noCalls = await late({ ...scene, maxReadCalls: 1, replies: [readFirst, noChange] });
+    const noted = await late({ ...scene, replies: [withNote, noChange] });
+    for (const r of [held, lastRound, noCalls, noted]) expect([r.result.ok, r.reader.pages, r.reader.unread().texts]).toEqual([true, 1, 1]);
+    for (const r of [lastRound, noCalls, noted]) expect(r.reader.chars).toBeGreaterThan(held.reader.chars + 10_000);
+  });
+
+  test('without compaction, page first: a page that can end its cut may take the room of a note opened later. That pass ends unwritten; one that asks for both together, or for no note, does not', async () => {
+    const scene = { room: 5_500, noteChars: 8_000, mode: 'off' as const, longText: filler(20_000) };
+    const pageFirst = await late({ ...scene, replies: thenNote(8_000) });
+    expect(pageFirst.result).toMatchObject({ ok: false, lateFailureCode: 'late-round-exceeds-ceiling' });
+    expect([pageFirst.wire.length, pageFirst.writes]).toEqual([2, []]);
+    const alone = await late({ ...scene, replies: [readFirst, noChange] });
+    expect([alone.result.ok, alone.reader.unread().texts]).toEqual([true, 0]);
+    const together = await late({ ...scene, room: 6_250, replies: [withNote, add('notes/a', 8_000, [11])] });
+    expect([together.result.ok, together.writes, together.reader.unread().texts]).toEqual([true, ['write notes/a'], 0]);
+  });
+
+  test('without compaction, a second note after a page: written on the paged row where all of it fits; where the source cannot, on a row shown whole only, and the gap stays open', async () => {
+    const whole = await late({ room: 10_000, noteChars: 8_000, mode: 'off', longText: filler(20_000), replies: [
+      lookup(['notes/a']), readFirst, lookup(['notes/b']), add('notes/b', 8_000, [11]),
+    ], maxReadCalls: 8 });
+    expect([whole.result.ok, whole.writes, whole.reader.unread().texts]).toEqual([true, ['write notes/b'], 0]);
+    const cut = { room: 9_000, noteChars: 1_000, mode: 'off' as const, longText: filler(40_000), maxReadCalls: 8 };
+    const second = [lookup(['notes/a']), readFirst, lookup(['notes/b'])];
+    const shown = await late({ ...cut, replies: [...second, add('notes/b', 1_000, [10])] });
+    expect([shown.result.ok, shown.writes, shown.reader.unread().texts]).toEqual([true, ['write notes/b'], 1]);
+    const paged = await late({ ...cut, replies: [...second, add('notes/b', 1_000, [11]), add('notes/b', 1_000, [11])] });
+    expect(paged.result).toMatchObject({ ok: false, revalidationCode: 'late-evidence-unread', lateCorrection: 'evidence-unread' });
+    expect(paged.writes).toEqual([]);
+  });
+
+  test('without compaction, two cut texts in one lookup: the one that fits is read to its end, also behind one that does not, and only it is evidence', async () => {
+    const both: Reply = (sent) => lookup(['notes/a'], [/s11\.\d+@\d+/.exec(sent)![0], /s12\.\d+@\d+/.exec(sent)![0]]);
+    const scene = { room: 6_000, noteChars: 1_000, mode: 'off' as const, longText: filler(120_000), nextText: filler(20_000) };
+    const r = await late({ ...scene, replies: [both, add('notes/a', 1_000, [12])] });
+    expect([r.result.ok, r.writes, r.reader.unread().texts]).toEqual([true, ['write notes/a'], 1]);
+    const other = await late({ ...scene, replies: [both, add('notes/a', 1_000, [11]), noChange] });
+    expect([other.result.ok, other.writes, other.result.lateCorrection]).toEqual([true, [], 'evidence-unread']);
   });
 
   test('text that grows as it is serialized is served in pages the ceiling holds', async () => {
