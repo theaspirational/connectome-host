@@ -12,6 +12,7 @@ export async function switchSessionSteps<F extends FailedSetupFramework>(
   app: { stopping?: boolean; switching?: boolean; switchSettled?: Promise<{ madeStopFailed: boolean }> },
   steps: {
     stopOld(): Promise<void>;
+    select?(): void;
     make(onCleanupStopFailed: () => void): Promise<F>;
     install(next: F): Promise<void> | void;
     stopServer(): Promise<void>;
@@ -27,6 +28,9 @@ export async function switchSessionSteps<F extends FailedSetupFramework>(
   try {
     await steps.stopOld();
     if (app.stopping) return false;
+    // A fatal selection error must reach the command's caller with its
+    // server still open. No replacement framework has been made yet.
+    steps.select?.();
     let next: F;
     try {
       next = await steps.make(() => { madeStopFailed = true; });

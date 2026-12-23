@@ -29,17 +29,24 @@ function host(input: string, fault?: string) {
   return run([join(import.meta.dir, '../src/index.ts'), join(root, 'recipe.json'), '--no-tui'], input, fault);
 }
 
-function start(command: string[], input: string, fault?: string) {
+function fixture(command: string[], fault?: string) {
   const preload = join(import.meta.dir, 'fixtures/session-index-preload.ts');
   const args = fault ? ['--preload', preload] : [];
-  return Bun.spawn([process.execPath, '--no-install', '--no-env-file', ...args, ...command], {
+  return {
+    cmd: [process.execPath, '--no-install', '--no-env-file', ...args, ...command],
     cwd: root,
     env: {
       HOME: root, TMPDIR: root, XDG_CONFIG_HOME: root, XDG_CACHE_HOME: root, XDG_DATA_HOME: root,
       XDG_STATE_HOME: root, XDG_RUNTIME_DIR: root, DATA_DIR: data, MODEL_FACTS: 'off', CONNECTOME_UPDATE_CHECK: '0',
       INDEX_FAULT: fault,
     },
-    stdin: Buffer.from(input + '\n'), stdout: 'pipe', stderr: 'pipe', timeout: 10_000, killSignal: 'SIGKILL',
+    timeout: 10_000, killSignal: 'SIGKILL' as const,
+  };
+}
+
+function start(command: string[], input: string, fault?: string) {
+  return Bun.spawn({
+    ...fixture(command, fault), stdin: Buffer.from(input + '\n'), stdout: 'pipe', stderr: 'pipe',
   });
 }
 
@@ -82,13 +89,55 @@ function checkIndex(original: SessionIndex, expectedId: string) {
   expect(fs.existsSync(join(root, 'data'))).toBe(false);
 }
 
-// Exercise the attached-terminal path (no corrId). The process timeout
-// bounds the socket read as well, including a live but stopped Host.
-async function headless(command: string, fault: string, reply?: string) {
+for (const mode of ['TUI', 'readline']) {
+  test(mode + ' restores the terminal and shows a failed switch before exiting', async () => {
+    const { command, old, original } = seed();
+    const args = [join(import.meta.dir, '../src/index.ts'), join(root, 'recipe.json')];
+    if (mode === 'readline') args.push('--no-tui');
+    const options = fixture(args, 'fail:rename');
+    let screen = '';
+    let sent = false;
+    const decoder = new TextDecoder();
+    const terminal = new Bun.Terminal({
+      cols: 160, rows: 40,
+      data(tty, bytes) {
+        screen += decoder.decode(bytes, { stream: true });
+        if (!sent && screen.includes('Type /help')) {
+          sent = true;
+          tty.write(command + '\r');
+        }
+      },
+    });
+    const child = Bun.spawn({ ...options, env: { ...options.env, TERM: 'xterm-256color' }, terminal });
+    try {
+      expect(await child.exited, screen.slice(-1000)).toBe(1);
+      expect(child.signalCode).toBeNull();
+      expect(screen).toContain('Session switch failed: sessions.json was not replaced: injected rename');
+      expect(screen).not.toContain('Session switched.');
+      if (mode === 'TUI') {
+        // Alternate screen and mouse reporting must be off before the diagnostic.
+        for (const code of ['1049', '1000', '1002', '1003', '1006']) {
+          const enabled = screen.lastIndexOf('\x1b[?' + code + 'h');
+          const disabled = screen.lastIndexOf('\x1b[?' + code + 'l');
+          expect(enabled).toBeGreaterThanOrEqual(0);
+          expect(disabled).toBeGreaterThan(enabled);
+          expect(screen.indexOf('Session switch failed:')).toBeGreaterThan(disabled);
+        }
+      }
+      checkIndex(original, old.id);
+    } finally {
+      if (!terminal.closed) terminal.close();
+    }
+  }, 15_000);
+}
+
+// The process timeout bounds the socket read too, including a live but stopped Host.
+async function headless(command: string, fault: string, reply?: string, corrId?: string) {
   const child = start([join(import.meta.dir, '../src/index.ts'), join(root, 'recipe.json'), '--headless'], '', fault);
   const stderr = child.stderr.text();
   const stdout = child.stdout.text();
   const output: string[] = [];
+  const done: { corrId: string; error?: string }[] = [];
   let session: string | undefined;
   let answered = false;
   try {
@@ -97,10 +146,13 @@ async function headless(command: string, fault: string, reply?: string) {
     const send = (frame: object) => socket.write(JSON.stringify(frame) + '\n');
     try {
       let attached = false;
-      send({ type: 'tui-attach' });
+      if (corrId) send({ type: 'command', command, corrId });
+      else send({ type: 'tui-attach' });
       for await (const line of lines) {
         const event = JSON.parse(line);
-        if (event.type === 'tui-ready' && !attached) {
+        if (event.type === 'command-done') {
+          done.push({ corrId: event.corrId, error: event.error });
+        } else if (event.type === 'tui-ready' && !attached) {
           attached = true;
           send({ type: 'command', command });
         } else if (event.type === 'command-output') {
@@ -119,7 +171,7 @@ async function headless(command: string, fault: string, reply?: string) {
       socket.destroy();
     }
     const code = await child.exited;
-    return { code, err: await stderr, output, session, answered };
+    return { code, err: await stderr, output, session, answered, done };
   } finally {
     if (child.exitCode === null && child.signalCode === null) child.kill('SIGKILL');
     await Promise.all([child.exited, stdout, stderr]);
@@ -143,9 +195,27 @@ test('headless switch with persistent uncertainty exits rather than staying up i
   const result = await headless(command, 'fail:parent-sync');
   expect(result.code, result.err).toBe(1);
   expect(result.err).toContain('durability is uncertain');
+  expect(result.output.join('\n')).toContain('Session switch failed: sessions.json was replaced, but durability is uncertain');
   expect(result.output).not.toContain('Session switched.');
   checkIndex(original, next.id);
 }, 15_000);
+
+for (const [step, reason] of [
+  ['rename', 'sessions.json was not replaced: injected rename'],
+  ['parent-sync', 'sessions.json was replaced, but durability is uncertain: injected parent-sync'],
+] as const) {
+  test('headless failed switch at ' + step + ' answers the correlated command before nonzero exit', async () => {
+    const { command, old, next, original } = seed();
+    const result = await headless(command, 'fail:' + step, undefined, 'switch-1');
+    expect(result.code, result.err).toBe(1);
+    expect(result.done).toEqual([{ corrId: 'switch-1', error: reason }]);
+    expect(result.output).not.toContain('Session switched.');
+    expect(fs.readFileSync(join(data, 'headless.log'), 'utf8')).toContain('Session switch failed: ' + reason);
+    expect(fs.existsSync(join(data, 'ipc.sock'))).toBe(false);
+    expect(fs.existsSync(join(data, 'headless.pid'))).toBe(false);
+    checkIndex(original, step === 'rename' ? old.id : next.id);
+  }, 15_000);
+}
 
 test('attached terminal sees a delete failure and can still use the agent', async () => {
   const { next, old } = seed();

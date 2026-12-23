@@ -204,6 +204,10 @@ interface AppContext {
   switching?: boolean;
   switchSettled?: Promise<{ madeStopFailed: boolean }>;
   onFrameworkReplaced?: () => void;
+  /** Selection failed after stopOld. End the active interface, even when
+   *  another interface (the Web UI) issued the command. */
+  selectionFailure?: Error;
+  onSelectionFailure?: (error: Error) => void;
 
   switchSession(id: string): Promise<boolean>;
 }
@@ -957,12 +961,19 @@ async function runPiped(app: AppContext) {
     };
     rl.on('line', async (line: string) => {
       atPrompt = false;
-      if (await processLine(line)) { rl.close(); return; }
+      try {
+        if (await processLine(line)) { rl.close(); return; }
+      } catch (error) {
+        if (app.selectionFailure && error === app.selectionFailure.cause) return; // Reported after terminal.end().
+        throw error;
+      }
       promptOrEnd();
     });
+    app.onSelectionFailure = () => rl.close();
     if (setup) void opening('start').then(promptOrEnd);
     else promptOrEnd();
     await new Promise<void>(r => rl.on('close', r));
+    if (app.selectionFailure) throw app.selectionFailure;
     app.stopping = true;
     console.log('\nShutting down...');
     await stopFramework(app.framework);
@@ -992,6 +1003,8 @@ function countLines(path: string): number {
 }
 
 let beforeFatalExit: (() => Promise<void>) | undefined;
+
+class SessionSwitchFailure extends Error {}
 
 let earlyTerminal: ReadlineTerminal | null = null;
 const shownPrompt: ShownPrompt = { showing: () => false, redraw: () => {} };
@@ -1463,22 +1476,27 @@ async function main() {
     credentials,
     subscriptionUnmetered: !!codexGate,
 
-    async switchSession(id: string) {
+    switchSession(id: string) {
       const newStorePath = sessionManager.getStorePath(id);
       return switchSessionSteps(this, {
         stopOld: async () => {
           handleExport(this);
           await stopForSessionSwitch(this.framework, id);
         },
-        make: (onCleanupStopFailed) => {
+        select: () => {
           try {
             sessionManager.setActiveSession(id);
           } catch (error) {
-            // The old framework is down. Merely rejecting the command here
-            // would leave a headless supervisor watching a live, inert Host.
+            // Reject the command for its requester AND end the mode that
+            // owns the process. A rejected command alone leaves an inert Host.
+            const reason = error instanceof Error ? error.message : String(error);
             this.stopping = true;
-            return fatalExit(error);
+            this.selectionFailure = new SessionSwitchFailure(`Session switch failed: ${reason}`, { cause: error });
+            this.onSelectionFailure?.(this.selectionFailure);
+            throw error;
           }
+        },
+        make: (onCleanupStopFailed) => {
           return createFramework(membrane, newStorePath, recipe, this.agentName, settingsModule, callLedger, quotaMeter,
             credentials, !!codexGate, undefined, onCleanupStopFailed, providerRoute);
         },
@@ -1545,19 +1563,23 @@ async function main() {
       const { runHeadless, endHeadlessLog } = await import('./headless.js');
       beforeFatalExit = endHeadlessLog;
       await runHeadless(app, process.argv.slice(2));
+    } else if (batch) {
+      // The Web UI can also switch while batch is waiting for input.
+      const failed = new Promise<never>((_, reject) => { app.onSelectionFailure = reject; });
+      await Promise.race([runPiped(app), failed]);
     } else if (noTui) {
       await runPiped(app);
     } else {
       const { runTui } = await import('./tui.js');
-      try {
-        await runTui(app);
-      } finally {
-        await stopWebUiServer().catch((error: unknown) => {
-          console.error(`[webui] the TUI has ended, and closing the Web UI's server failed: ${error instanceof Error ? error.message : String(error)}`);
-        });
-      }
+      await runTui(app);
     }
   } finally {
+    if ((!headless && !noTui) || app.selectionFailure) {
+      await stopWebUiServer().catch((error: unknown) => {
+        const when = app.selectionFailure ? 'the session switch failed' : 'the TUI has ended';
+        console.error(`[webui] ${when}, and closing the Web UI's server failed: ${error instanceof Error ? error.message : String(error)}`);
+      });
+    }
     credentials?.dispose();
     codexAdapter?.dispose();
   }
@@ -1565,7 +1587,7 @@ async function main() {
 
 async function fatalExit(err: unknown): Promise<never> {
   earlyTerminal?.end();
-  if (err instanceof StartRefusal) console.error(err.message);
+  if (err instanceof StartRefusal || err instanceof SessionSwitchFailure) console.error(err.message);
   else console.error('Fatal error:', err);
   // Headless, headless.log may still hold lines written just before the
   // failure, such as the server's error; exiting at once would drop them.
