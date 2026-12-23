@@ -14,7 +14,8 @@ import {
 } from '@animalabs/context-manager';
 import { createHash } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
-import { orderCoreFiles, snapshot, type CoreFileBytes } from './bundle-store.js';
+import { inventoryDifference, orderCoreFiles, snapshot } from './bundle-store.js';
+import type { InitialBaselineState } from './initial-baseline.js';
 import type { JsStore } from '@animalabs/chronicle';
 import type { V1TimelineReadSource } from './timeline-read.js';
 import { DEFAULT_REVIEW_PROMPTS } from './review-prompts.js';
@@ -685,6 +686,68 @@ export const REVIEW_WRITE_RECONCILE_TEXT: Readonly<Record<ReviewWriteReconcileCo
   'save-failed': 'Reconciled state could not be saved; the hold stays',
 });
 
+/** The snapshot state a resident's memory state is stored under. */
+export function memoryStateId(namespace: string): string {
+  return `${namespace}/bundle-memory:okfy-state`;
+}
+
+/** The stored memory state exactly as the store holds it, and whether it was ever registered. Throws when the store cannot answer. */
+export function readStoredMemoryState(
+  store: Pick<JsStore, 'listStates' | 'getStateJson' | 'currentSequence'>,
+  stateId: string,
+): { registered: boolean; value: unknown; currentSequence: Sequence } {
+  return {
+    registered: store.listStates().some(s => s.id === stateId),
+    value: store.getStateJson(stateId) ?? null,
+    currentSequence: store.currentSequence(),
+  };
+}
+
+/**
+ * What is structurally wrong with a stored version 3 state (its DNA binding
+ * and write journal aside), or null. Used by every start and by
+ * initial-baseline.ts.
+ */
+export function storedStateFault(raw: PersistedBundleStrategyState, currentSequence: Sequence): string | null {
+  if (!raw.activeFiles.every(f => f && typeof f.relativePath === 'string' && typeof f.content === 'string'))
+    return 'Malformed stored active core';
+  const active = snapshot(raw.activeFiles);
+  if (active.sha256 !== raw.activeGeneration?.coreSha256)
+    return 'Stored active core digest mismatch';
+  if (!Number.isSafeInteger(raw.anchor) || raw.anchor < 0 || raw.anchor > currentSequence ||
+      !Number.isSafeInteger(raw.reviewedThroughSequence) || raw.reviewedThroughSequence < 0 ||
+      raw.reviewedThroughSequence > currentSequence ||
+      !Array.isArray(raw.generations) ||
+      !Number.isSafeInteger(raw.activeGeneration.gen) || raw.activeGeneration.gen < 0 ||
+      raw.activeGeneration.tag !== `gen.${raw.activeGeneration.gen}` ||
+      raw.generations.at(-1)?.coreSha256 !== active.sha256 ||
+      raw.generations.at(-1)?.gen !== raw.activeGeneration.gen)
+    return 'Invalid stored memory frontier';
+  const pending = raw.pendingGeneration;
+  if (pending !== null && (!pending || pending.gen !== raw.activeGeneration.gen + 1 ||
+      pending.tag !== `gen.${pending.gen}` || !Array.isArray(pending.provenance) ||
+      !Number.isSafeInteger(pending.reviewedThroughSequence) ||
+      // Equal only for core effects staged without credit (an explicit
+      // reconciliation or an owner adoption), which never advance the frontier.
+      pending.reviewedThroughSequence < raw.activeGeneration.reviewedThroughSequence ||
+      pending.reviewedThroughSequence > raw.reviewedThroughSequence))
+    return 'Invalid pending generation';
+  if (!validV1Pressure(raw.v1Pressure, currentSequence) || !validV1Gaps(raw.v1Gaps, currentSequence))
+    return 'Invalid stored v1 pressure episode or gap record';
+  // An owed v1 move is never past the credit it was saved with.
+  if (!validV1WindowMove(raw.v1WindowMove, raw.reviewedThroughSequence))
+    return 'Invalid stored v1 window move';
+  if (!validV1Handoff(raw.v1Handoff, currentSequence))
+    return 'Invalid stored v1 window handoff';
+  if (!validV1HandoffWake(raw.v1HandoffWake, currentSequence))
+    return 'Invalid stored v1 handoff wake record';
+  if (!validV1Timeline(raw.v1Timeline))
+    return 'Invalid stored v1 timeline record';
+  if (!validOwnerAdoptions(raw.ownerAdoptions, raw.activeGeneration.gen))
+    return 'Invalid stored owner adoption record';
+  return null;
+}
+
 function defaultState(core: CoreSnapshot, dnaSha256: string): PersistedBundleStrategyState {
   const gen0: BundleGenerationRecord = {
     gen: 0,
@@ -966,7 +1029,7 @@ export class BundleMemoryStrategy implements ContextStrategy {
     this.lastStrategyCtx = ctx;
     this.detached = false;
     this.lastActivityAt = this.now();
-    this.stateId = `${ctx.namespace}/bundle-memory:okfy-state`;
+    this.stateId = memoryStateId(ctx.namespace);
     this.storageFault = true;
     const dna = this.coordinator.refreshAndVerifyDna();
     if (!dna.ok) throw new DnaUnavailableError(dna.code, dna.reason);
@@ -4129,6 +4192,33 @@ export class BundleMemoryStrategy implements ContextStrategy {
     return this.state.activeGeneration;
   }
 
+  /**
+   * This running strategy's stored state for `acceptInitialBaseline`
+   * (initial-baseline.ts). Dormant: nothing in the Host calls it. A write stop
+   * can stand in this process with no durable record, so what only this
+   * process knows is asked as well as the store.
+   */
+  initialBaselineState(): InitialBaselineState {
+    return {
+      expect: 'existing',
+      read: () => {
+        this.assertStore();
+        return readStoredMemoryState(this.store!, this.stateId);
+      },
+      unsettled: (stored) => {
+        if (this.activeReviewPromise !== null || this.coordinator.isReviewInFlight()) return 'a Memory Review pass is running';
+        if (this.reconcilingWriteHold) return 'a write hold is being reconciled';
+        if (this.coordinator.hasUnreconciledWrite()) return 'a Review write is not reconciled in this Host process';
+        const plain = (v: unknown): unknown => JSON.parse(JSON.stringify(v ?? null));
+        const same = (a: unknown, b: unknown) => isDeepStrictEqual(plain(a), plain(b));
+        return same(this.state, stored) &&
+          same(this.coordinator.getActiveGeneration(), this.state.activeGeneration) &&
+          same(this.coordinator.getPendingGeneration(), this.state.pendingGeneration)
+          ? null : 'the running memory state is not the stored one';
+      },
+    };
+  }
+
   /** True if a review, pending generation, or unreconciled write is unresolved on this strategy/coordinator. */
   hasPendingWork(): boolean {
     return (
@@ -5938,42 +6028,9 @@ export class BundleMemoryStrategy implements ContextStrategy {
     if (raw.version !== 3 || !Array.isArray(raw.activeFiles))
       throw this.coordinator.packError('Incompatible stored generation or DNA binding');
     if (raw.dnaSha256 !== dna.sha256 && !this.config.ownerAdoption?.dna) throw this.unadoptedDnaError(raw, dna);
-    if (!raw.activeFiles.every(f => f && typeof f.relativePath === 'string' && typeof f.content === 'string'))
-      throw this.coordinator.packError('Malformed stored active core');
+    const fault = storedStateFault(raw, this.store.currentSequence());
+    if (fault) throw this.coordinator.packError(fault);
     const active = snapshot(raw.activeFiles);
-    if (active.sha256 !== raw.activeGeneration?.coreSha256)
-      throw this.coordinator.packError('Stored active core digest mismatch');
-    if (!Number.isSafeInteger(raw.anchor) || raw.anchor < 0 || raw.anchor > this.store.currentSequence() ||
-        !Number.isSafeInteger(raw.reviewedThroughSequence) || raw.reviewedThroughSequence < 0 ||
-        raw.reviewedThroughSequence > this.store.currentSequence() ||
-        !Array.isArray(raw.generations) ||
-        !Number.isSafeInteger(raw.activeGeneration.gen) || raw.activeGeneration.gen < 0 ||
-        raw.activeGeneration.tag !== `gen.${raw.activeGeneration.gen}` ||
-        raw.generations.at(-1)?.coreSha256 !== active.sha256 ||
-        raw.generations.at(-1)?.gen !== raw.activeGeneration.gen)
-      throw this.coordinator.packError('Invalid stored memory frontier');
-    const pending = raw.pendingGeneration;
-    if (pending !== null && (!pending || pending.gen !== raw.activeGeneration.gen + 1 ||
-        pending.tag !== `gen.${pending.gen}` || !Array.isArray(pending.provenance) ||
-        !Number.isSafeInteger(pending.reviewedThroughSequence) ||
-        // Equal only for core effects staged without credit (an explicit
-        // reconciliation or an owner adoption), which never advance the frontier.
-        pending.reviewedThroughSequence < raw.activeGeneration.reviewedThroughSequence ||
-        pending.reviewedThroughSequence > raw.reviewedThroughSequence))
-      throw this.coordinator.packError('Invalid pending generation');
-    if (!validV1Pressure(raw.v1Pressure, this.store.currentSequence()) || !validV1Gaps(raw.v1Gaps, this.store.currentSequence()))
-      throw this.coordinator.packError('Invalid stored v1 pressure episode or gap record');
-    // An owed v1 move is never past the credit it was saved with.
-    if (!validV1WindowMove(raw.v1WindowMove, raw.reviewedThroughSequence))
-      throw this.coordinator.packError('Invalid stored v1 window move');
-    if (!validV1Handoff(raw.v1Handoff, this.store.currentSequence()))
-      throw this.coordinator.packError('Invalid stored v1 window handoff');
-    if (!validV1HandoffWake(raw.v1HandoffWake, this.store.currentSequence()))
-      throw this.coordinator.packError('Invalid stored v1 handoff wake record');
-    if (!validV1Timeline(raw.v1Timeline))
-      throw this.coordinator.packError('Invalid stored v1 timeline record');
-    if (!validOwnerAdoptions(raw.ownerAdoptions, raw.activeGeneration.gen))
-      throw this.coordinator.packError('Invalid stored owner adoption record');
     const journal: unknown = raw.reviewWriteJournal;
     const plan = this.planOwnerAdoption(raw, dna, journal !== undefined && journal !== null);
     const state = plan?.state ?? raw;
@@ -6365,21 +6422,6 @@ function shownGeneration(value: unknown): string {
 /** A digest as stored, for a refusal: lowercase 64-hex, else `unreadable`. */
 function shownDigest(value: unknown): string {
   return typeof value === 'string' && /^[0-9a-f]{64}$/.test(value) ? value : 'unreadable';
-}
-
-/**
- * The first difference between a commit's core files and the raw on-disk
- * inventory, or null when they are exactly the same paths and bytes.
- */
-function inventoryDifference(committed: readonly CoreFileBytes[], disk: ReadonlyMap<string, string>): string | null {
-  const want = new Map(committed.map(f => [f.relativePath, createHash('sha256').update(f.bytes).digest('hex')]));
-  for (const [path, sha] of want) {
-    const have = disk.get(path);
-    if (have === undefined) return `${path} is missing`;
-    if (have !== sha) return `${path} differs`;
-  }
-  for (const path of disk.keys()) if (!want.has(path)) return `${path} is not committed`;
-  return null;
 }
 
 /** Stored v1 gap records: absent, or an array of exactly the persisted shape. */

@@ -34,6 +34,16 @@ export {
 export { BundleMemoryModule } from './module.js';
 export { SHELL_TOOLS, SHELL_TRUST, ZULIP_TOOLS, type ResolvedOrdinaryConnectors } from './ordinary-connectors.js';
 export { BundleStore } from './bundle-store.js';
+// Dormant: called by nothing in the Host (initial-baseline.ts states the interface).
+export {
+  acceptInitialBaseline,
+  storedBaselineState,
+  type BaselineGeneration,
+  type ConfirmedMainPrior,
+  type InitialBaseline,
+  type InitialBaselineResult,
+  type InitialBaselineState,
+} from './initial-baseline.js';
 export { checkCutAt, buildAtomicUnits } from './cut-planner.js';
 export {
   runMemoryReview,

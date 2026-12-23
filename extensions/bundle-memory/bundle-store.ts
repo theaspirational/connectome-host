@@ -150,6 +150,24 @@ export interface CoreFileBytes {
   bytes: Buffer;
 }
 
+/** Git gave no usable answer about the bundle repository (not started, timed out, or an error exit). */
+export class BundleGitError extends Error {}
+
+/**
+ * The first difference between a commit's files and the raw on-disk
+ * inventory, or null when they are exactly the same paths and bytes.
+ */
+export function inventoryDifference(committed: readonly CoreFileBytes[], disk: ReadonlyMap<string, string>): string | null {
+  const want = new Map(committed.map(f => [f.relativePath, createHash('sha256').update(f.bytes).digest('hex')]));
+  for (const [path, sha] of want) {
+    const have = disk.get(path);
+    if (have === undefined) return `${path} is missing`;
+    if (have !== sha) return `${path} differs`;
+  }
+  for (const path of disk.keys()) if (!want.has(path)) return `${path} is not committed`;
+  return null;
+}
+
 /**
  * A core file's text as the core snapshot holds it, or null when the file is
  * a copy of the verified DNA (never duplicated inside core injection).
@@ -364,6 +382,16 @@ export class BundleStore {
    * configuration, no optional locks. Any failure throws.
    */
   private git(args: readonly string[]): Buffer {
+    const result = this.gitAnswer(args);
+    if (result.status !== 0) throw new BundleGitError(`git ${args[0]} failed in the bundle repository`);
+    return result.stdout;
+  }
+
+  /**
+   * As `git`, for a read-only command whose exit status or stderr is part of
+   * its answer (initial-baseline.ts). Throws when git did not run to an exit.
+   */
+  gitAnswer(args: readonly string[], input = ''): { status: number; stdout: Buffer; stderr: string } {
     const rootReal = realpathSync(this.rootPath);
     const marker = lstatSync(join(rootReal, '.git'), { throwIfNoEntry: false });
     if (!marker || marker.isSymbolicLink() || !marker.isDirectory()) {
@@ -382,14 +410,15 @@ export class BundleStore {
         GIT_TERMINAL_PROMPT: '0',
         LC_ALL: 'C',
       },
+      input,
       timeout: 15_000,
       maxBuffer: 256 * 1024 * 1024,
       windowsHide: true,
     });
-    if (result.error || result.status !== 0) {
-      throw new Error(`git ${args[0]} failed in the bundle repository`);
+    if (result.error || result.status === null) {
+      throw new BundleGitError(`git ${args[0]} failed in the bundle repository`);
     }
-    return result.stdout;
+    return { status: result.status, stdout: result.stdout, stderr: result.stderr.toString('utf8') };
   }
 
   /** The bundle repository's committed HEAD (a full object ID). Throws when the bundle is not its own repository. */
@@ -410,13 +439,17 @@ export class BundleStore {
    * symlink, a submodule or anything but a regular-file blob.
    */
   committedCoreFiles(commit: string): CoreFileBytes[] {
+    return this.committedFiles(commit, 'core');
+  }
+
+  /** As `committedCoreFiles`, for the core or the DNA directory. */
+  committedFiles(commit: string, dir: 'core' | 'dna'): CoreFileBytes[] {
     if (!COMMIT_RE.test(commit)) throw new Error('Expected a full commit ID');
-    const dir = normalizeRelativePath(this.coreRelDir).replace(/\/+$/, '');
     const listed = this.git(['ls-tree', '-r', '-z', '--full-tree', commit, '--', `${dir}/`]).toString('utf8')
       .split('\0').filter(Boolean);
     return listed.map(line => {
       const match = /^(100644|100755) blob ([0-9a-f]{40,64})\t(.+)$/.exec(line);
-      if (!match || !match[3]!.startsWith(`${dir}/`)) throw new Error('The committed core holds an entry that is not a regular file');
+      if (!match || !match[3]!.startsWith(`${dir}/`)) throw new Error(`The committed ${dir} holds an entry that is not a regular file`);
       return { relativePath: match[3]!, bytes: this.git(['cat-file', 'blob', match[2]!]) };
     });
   }
@@ -449,26 +482,31 @@ export class BundleStore {
    * symlink, an escape or anything but a directory or regular file.
    */
   rawCoreInventory(): Map<string, string> {
+    return this.rawInventory('core');
+  }
+
+  /** As `rawCoreInventory`, for the core or the DNA directory. */
+  rawInventory(dir: 'core' | 'dna'): Map<string, string> {
     const out = new Map<string, string>();
     if (!existsSync(this.rootPath)) return out;
     const rootReal = realpathSync(this.rootPath);
-    const coreAbs = resolve(rootReal, this.coreRelDir);
-    if (!existsSync(coreAbs)) return out;
-    const check = checkNoSymlinkEscape(rootReal, coreAbs);
-    if (!check.ok) throw new Error(`Unsafe core directory: ${check.reason}`);
+    const topAbs = resolve(rootReal, dir);
+    if (!existsSync(topAbs)) return out;
+    const check = checkNoSymlinkEscape(rootReal, topAbs);
+    if (!check.ok) throw new Error(`Unsafe ${dir} directory: ${check.reason}`);
     const walk = (dirAbs: string): void => {
       for (const entry of readdirSync(dirAbs, { withFileTypes: true })) {
         const childAbs = join(dirAbs, entry.name);
         const rel = normalizeRelativePath(relative(rootReal, childAbs));
         const lst = lstatSync(childAbs);
-        if (lst.isSymbolicLink()) throw new Error(`Symbolic link in core: ${rel}`);
+        if (lst.isSymbolicLink()) throw new Error(`Symbolic link in ${dir}: ${rel}`);
         if (lst.isDirectory()) walk(childAbs);
         else if (lst.isFile()) out.set(rel, createHash('sha256').update(readFileSync(childAbs)).digest('hex'));
-        else throw new Error(`Not a regular file in core: ${rel}`);
+        else throw new Error(`Not a regular file in ${dir}: ${rel}`);
       }
     };
-    if (!lstatSync(coreAbs).isDirectory()) throw new Error('The core path is not a directory');
-    walk(coreAbs);
+    if (!lstatSync(topAbs).isDirectory()) throw new Error(`The ${dir} path is not a directory`);
+    walk(topAbs);
     return out;
   }
 
@@ -575,7 +613,7 @@ export class BundleStore {
 
 }
 
-const MEMORY_LEDGER = 'meta/memory.jsonl';
+export const MEMORY_LEDGER = 'meta/memory.jsonl';
 const EXTRACTION_PLAN = 'meta/extraction-plan.md';
 const CONCEPT_TYPE_RE = /^[A-Za-z][A-Za-z0-9_-]{0,63}$/;
 const MAX_DECLARED_TYPES = 32;
