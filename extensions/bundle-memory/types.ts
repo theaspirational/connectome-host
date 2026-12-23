@@ -330,14 +330,22 @@ export interface NativeReviewConfig {
    * why: the agent's own route is never used in its place. Ordinary requests and ordinary Reviews never
    * use this route.
    *
-   * Its requests have a ceiling of their own (late-budget.ts): the smaller of the Review ceiling (reviewCeilingTokens,
-   * else the agent's context limit) and the window known for the route's model. Another route whose window is not
-   * known runs only with reviewCeilingTokens set: without it nothing is sent, the gaps stay pending (code
-   * route-budget-unknown, one notice), and they are taken once it is set. The ceiling is a local bound: set it to a
-   * size the route really takes, since a provider may refuse a request under it.
+   * Its requests have a ceiling of their own (late-budget.ts): the smallest of v1GapReviewCeilingTokens, the Review
+   * ceiling (reviewCeilingTokens, else the agent's context limit) and the window known for the route's model. Another
+   * route whose window is not known runs only with v1GapReviewCeilingTokens or reviewCeilingTokens set: without either
+   * nothing is sent, the gaps stay pending (code route-budget-unknown, one notice), and they are taken once one is
+   * set. The ceiling is a local bound: set it to a size the route really takes, since a provider may refuse a request
+   * under it.
    */
   v1GapReviewModel?: string;
   v1GapReviewProvider?: string;
+  /**
+   * With v1GapReview: the most tokens one request of the late Review may have, its output reserve included
+   * (positive integer). It bounds the late Review only: ordinary turns, ordinary Reviews and the room check at load
+   * do not read it, so it may be smaller than reviewCeilingTokens may be. It only lowers the late ceiling, never
+   * lifts it. A gap whose source does not fit under it is not sent and stays open (late-source-over-ceiling).
+   */
+  v1GapReviewCeilingTokens?: number;
   /**
    * The most bytes (UTF-8, frontmatter included) one notes/ or core/ page may have when an ordinary or idle
    * Review writes it (positive integer, 512 to 262144; omitted: no limit beyond the Host's 262144). A plan with
@@ -705,6 +713,8 @@ export interface ResolvedNativeReviewConfig {
   /** v1GapReview: the late Review's own model and provider (NativeReviewConfig.v1GapReviewModel). */
   v1GapReviewModel?: string;
   v1GapReviewProvider?: string;
+  /** v1GapReview: the late Review's own request ceiling (NativeReviewConfig.v1GapReviewCeilingTokens). */
+  v1GapReviewCeilingTokens?: number;
   /** The most UTF-8 bytes of one notes/ or core/ page an ordinary or idle Review may write (NativeReviewConfig.maxNoteBytes). */
   maxNoteBytes?: number;
   /** v1Handoff with v1Timeline: the recipe's guidance for the record line (NativeReviewConfig.v1TimelineHandoffInstructions). */
@@ -1004,6 +1014,7 @@ const NATIVE_REVIEW_KEYS = new Set([
   'v1GapReviewModel',
   'maxNoteBytes',
   'v1GapReviewProvider',
+  'v1GapReviewCeilingTokens',
   'reviewCeilingTokens',
   'v1Window',
   'v1HoldTimeoutMs',
@@ -1198,6 +1209,7 @@ function resolveNativeReviewConfig(
   const outputReserveTokens = optionalTokenOption(obj.outputReserveTokens, 'nativeReview.outputReserveTokens', 1);
   const startHeadroomTokens = optionalTokenOption(obj.startHeadroomTokens, 'nativeReview.startHeadroomTokens', 0);
   const reviewCeilingTokens = optionalTokenOption(obj.reviewCeilingTokens, 'nativeReview.reviewCeilingTokens', 1);
+  const v1GapReviewCeilingTokens = optionalTokenOption(obj.v1GapReviewCeilingTokens, 'nativeReview.v1GapReviewCeilingTokens', 1);
   let idleDelayMs: number | undefined;
   if (obj.idleDelayMs !== undefined && obj.idleDelayMs !== false && obj.idleDelayMs !== 0) {
     if (typeof obj.idleDelayMs !== 'number' || !Number.isSafeInteger(obj.idleDelayMs) || obj.idleDelayMs <= 0) {
@@ -1307,6 +1319,9 @@ function resolveNativeReviewConfig(
     }
     if (obj.v1GapReview !== true) throw new Error(`bundle-memory nativeReview.${key} requires v1GapReview: true`);
   }
+  if (v1GapReviewCeilingTokens !== undefined && obj.v1GapReview !== true) {
+    throw new Error('bundle-memory nativeReview.v1GapReviewCeilingTokens requires v1GapReview: true');
+  }
   if (obj.v1GapReviewProvider !== undefined && !(V1_GAP_REVIEW_PROVIDERS as readonly string[]).includes(obj.v1GapReviewProvider as string)) {
     throw new Error(`bundle-memory nativeReview.v1GapReviewProvider must be one of: ${V1_GAP_REVIEW_PROVIDERS.join(', ')}`);
   }
@@ -1379,6 +1394,7 @@ function resolveNativeReviewConfig(
     ...(maxNoteBytes !== undefined ? { maxNoteBytes } : {}),
     ...(typeof obj.v1GapReviewModel === 'string' ? { v1GapReviewModel: obj.v1GapReviewModel } : {}),
     ...(typeof obj.v1GapReviewProvider === 'string' ? { v1GapReviewProvider: obj.v1GapReviewProvider } : {}),
+    ...(v1GapReviewCeilingTokens !== undefined ? { v1GapReviewCeilingTokens } : {}),
     ...(v1TimelineHandoffInstructions !== undefined ? { v1TimelineHandoffInstructions } : {}),
     ...(v1IdleReview !== undefined ? { v1IdleReview } : {}),
     ...(compaction !== undefined && obj.pilotItinerary !== true ? { compaction } : {}),

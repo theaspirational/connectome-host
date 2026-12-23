@@ -152,6 +152,17 @@ describe('v1 admission cap plus Review reserves vs the Review ceiling at recipe 
       .toBe(v1OrdinaryAdmissionCap(99_999));
   });
 
+  test('the late-only ceiling may be smaller than the ordinary Review room, and neither tightens nor eases this check', () => {
+    const late = { v1Timeline: true, v1GapReview: true, v1GapReviewProvider: 'openrouter', v1GapReviewModel: 'm' };
+    for (const [contextBudgetTokens, shared, small] of [[200_000, 300_000, 128_000], [70_000, 120_000, 32_000]] as const) {
+      const agent = { contextBudgetTokens, maxTokens: 16_000 };
+      expect(refusal(v1(agent, { ...late, reviewCeilingTokens: small }))).toContain(`exceeds the Review ceiling ${small}`);
+      expect(refusal(v1(agent, { ...late, reviewCeilingTokens: shared, v1GapReviewCeilingTokens: small }))).toBe('');
+      const tight = refusal(v1(agent, { ...late, reviewCeilingTokens: small }));
+      expect(refusal(v1(agent, { ...late, reviewCeilingTokens: small, v1GapReviewCeilingTokens: 900_000 }))).toBe(tight);
+    }
+  });
+
   test('unaffected: legacy and non-automatic native Review, no configured budget, and figures the extension itself refuses', () => {
     const tight = { reviewCeilingTokens: 50_000, lookupReserveTokens: 10_000 };
     for (const native of [undefined, { enabled: true, ...tight }, { enabled: true, v1Window: true, ...tight },

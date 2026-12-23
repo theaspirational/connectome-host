@@ -460,8 +460,11 @@ export interface LateSourcePage {
   next?: string;
 }
 
-/** Why a ref is not read: fixed words, never the ref's own text. */
-export type LateSourceRefusal = 'malformed' | 'unknown' | 'outside' | 'limit';
+/**
+ * Why a ref is not read: fixed words, never the ref's own text. `limit`: the pass has read all it may of its
+ * source. `noRoom`: it may read more, but the caller has no room for a page now.
+ */
+export type LateSourceRefusal = 'malformed' | 'unknown' | 'outside' | 'limit' | 'noRoom';
 
 /**
  * Reading on what one late pass's source shows cut. It serves only the omitted part of a block of that
@@ -497,8 +500,10 @@ export class LateSourceReader {
     let from = Number(match[2]);
     // Only the omitted part: what is before and after it is in the source already.
     if (from < cut.from || from >= cut.to) return { ok: false, why: 'outside' };
-    const room = Math.min(this.limits.pageChars, this.limits.totalChars - this.servedChars, Math.floor(maxChars));
-    if (room <= 0) return { ok: false, why: 'limit' };
+    const allowed = Math.min(this.limits.pageChars, this.limits.totalChars - this.servedChars);
+    if (allowed <= 0) return { ok: false, why: 'limit' };
+    const room = Math.min(allowed, Math.floor(maxChars));
+    if (room <= 0) return { ok: false, why: 'noRoom' };
     if (from > cut.from && isLowSurrogate(cut.text, from)) from--;
     let through = Math.min(cut.to, from + room);
     if (through < cut.to && through - from > 1 && isLowSurrogate(cut.text, through)) through--;

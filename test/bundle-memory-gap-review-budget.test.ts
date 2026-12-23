@@ -20,7 +20,7 @@ import {
   LATE_REVIEW_ASSISTANT_PARTICIPANT, lateFoldComplete, lateRouteWindowTokens, resolveLateCeiling,
 } from '../extensions/bundle-memory/late-budget.js';
 import { buildLateTranscript, LateSourceReader, type LateSourcePage } from '../extensions/bundle-memory/late-transcript.js';
-import { estimateNativeRequestTokens, NATIVE_REVIEW_HOST_PARTICIPANT } from '../extensions/bundle-memory/native-review.js';
+import { estimateNativeRequestTokens, NATIVE_REVIEW_HOST_PARTICIPANT, resolveNativeCeiling } from '../extensions/bundle-memory/native-review.js';
 import { digest, type ReviewMemory } from '../extensions/bundle-memory/okfy.js';
 import { DEFAULT_REVIEW_PROMPTS } from '../extensions/bundle-memory/review-prompts.js';
 import {
@@ -47,6 +47,8 @@ interface Scene {
   noteChars?: number;
   /** Characters of the one long message of the stretch. */
   longText?: string;
+  /** What the pass may read on of its source (default 200 000 characters). */
+  sourceChars?: number;
   mode?: 'ledger' | 'model' | 'off';
   keepRecentRounds?: number;
   /** Wraps the installed fold. */
@@ -89,7 +91,7 @@ async function late(scene: Scene) {
     estimateTokens: () => 10,
   });
   if (!source.ok) throw new Error('fixture source refused');
-  const reader = new LateSourceReader(source.cuts, { pageChars: 200_000, totalChars: 200_000 });
+  const reader = new LateSourceReader(source.cuts, { pageChars: scene.sourceChars ?? 200_000, totalChars: scene.sourceChars ?? 200_000 });
 
   // As the provider adapter is handed them, and as measured: the normalized request of the same send.
   const wire: Array<{ kind: 'round' | 'summary'; text: string; model: string }> = [];
@@ -184,6 +186,34 @@ describe('late Gap Review: the ceiling of its own route', () => {
     expect(resolveLateCeiling({ agentRoute: true, configuredLimitTokens: null })).toBeNull();
   });
 
+  test('resolveLateCeiling: the late-only ceiling opens a route of unknown window by itself, and only ever lowers the ceiling', () => {
+    const own = { agentRoute: false, configuredLimitTokens: 70_000, lateCeilingTokens: 32_000 };
+    expect(resolveLateCeiling(own)).toBe(32_000);
+    expect(resolveLateCeiling({ ...own, agentRoute: true })).toBe(32_000);
+    expect(resolveLateCeiling({ ...own, reviewCeilingTokens: 128_000, routeWindowTokens: 200_000 })).toBe(32_000);
+    // A lower limit that is known holds: the route's window, the shared Review ceiling, the agent's own limit.
+    expect(resolveLateCeiling({ ...own, routeWindowTokens: 16_000 })).toBe(16_000);
+    expect(resolveLateCeiling({ ...own, reviewCeilingTokens: 20_000 })).toBe(20_000);
+    expect(resolveLateCeiling({ ...own, lateCeilingTokens: 500_000 })).toBe(70_000);
+    expect(resolveLateCeiling({ ...own, configuredLimitTokens: null })).toBe(32_000);
+  });
+
+  test('v1GapReviewCeilingTokens: a positive integer that needs v1GapReview, and no ordinary Review ceiling', () => {
+    const resolve = (nativeReview: Record<string, unknown>) => resolveBundleMemoryConfig({
+      bundlePath: '/tmp/unused', dnaSha256: 'a'.repeat(64), readBeforeWrite: { enabled: true },
+      nativeReview: { enabled: true, v1Window: true, v1AutoStart: true, v1Timeline: true, ...nativeReview },
+    }).nativeReview;
+    const set = resolve({ v1GapReview: true, v1GapReviewCeilingTokens: 32_000 });
+    expect(set.v1GapReviewCeilingTokens).toBe(32_000);
+    expect(set).not.toHaveProperty('reviewCeilingTokens');
+    expect(resolveNativeCeiling(set, 100_000)).toEqual(resolveNativeCeiling(resolve({ v1GapReview: true }), 100_000));
+    expect(resolve({ v1GapReview: true })).not.toHaveProperty('v1GapReviewCeilingTokens');
+    expect(() => resolve({ v1GapReviewCeilingTokens: 32_000 })).toThrow('v1GapReviewCeilingTokens requires v1GapReview: true');
+    for (const bad of [0, -1, 1.5, '32000', null]) {
+      expect(() => resolve({ v1GapReview: true, v1GapReviewCeilingTokens: bad })).toThrow('v1GapReviewCeilingTokens must be an integer of at least 1');
+    }
+  });
+
   test('lateRouteWindowTokens: the table is Anthropic\'s own API; the same ID at another provider is unknown', () => {
     const route = (provider: string) => ({ kind: 'own' as const, provider, model: 'm', membrane: null as unknown as Membrane });
     expect(lateRouteWindowTokens(route('anthropic'), 'm', () => 200_000)).toBe(200_000);
@@ -234,12 +264,42 @@ describe('late Gap Review: every request is measured before it is sent', () => {
     expect(r.writes).toEqual(['write notes/a']);
   });
 
-  test('with no fold left a source page is refused before the last room is gone: the pass still ends, with the part unread', async () => {
-    const first: Reply = (sent) => lookup([], [sent.match(/s\d+\.\d+@\d+/)![0]]);
-    const r = await late({ room: 5_000, mode: 'off', noteChars: 3_000, longText: filler(40_000), replies: [lookup(['notes/a']), first, noChange] });
-    expect(r.wire[2]!.text).toContain('as much of its source as one pass may');
+  const NO_ROOM = 'no room is left for it';
+  const ALLOWANCE_USED = 'as much of its source as one pass may';
+  const readFirst: Reply = (sent) => lookup([], [sent.match(/s\d+\.\d+@\d+/)![0]]);
+
+  test('a source page with no room left for it is refused as that, not as a used-up allowance: the pass still ends, with the part unread', async () => {
+    // Two parts in one lookup, without compaction: the first page takes the room that is left.
+    const two: Reply = (sent) => {
+      const [, block, at] = /(s\d+\.\d+)@(\d+)/.exec(sent)!;
+      return lookup([], [`${block}@${at}`, `${block}@${Number(at) + 15_000}`]);
+    };
+    const r = await late({ room: 2_500, mode: 'off', longText: filler(40_000), replies: [two, noChange] });
+    expect(r.wire[1]!.text).toContain(NO_ROOM);
+    expect(r.wire[1]!.text).not.toContain(ALLOWANCE_USED);
     expect(r.result.ok).toBe(true);
-    expect([r.reader.pages, r.reader.unread().texts]).toEqual([0, 1]);
+    expect(r.reader.remainingChars).toBeGreaterThan(100_000);
+    expect([r.reader.pages, r.reader.unread().texts]).toEqual([1, 1]);
+  });
+
+  test('a used-up source allowance is still refused as that, with room left', async () => {
+    const r = await late({ room: 20_000, mode: 'off', longText: filler(40_000), sourceChars: 500, replies: [
+      readFirst, (sent) => lookup([], [nextRef(sent)!]), noChange,
+    ] });
+    expect(r.wire[2]!.text).toContain(ALLOWANCE_USED);
+    expect(r.wire[2]!.text).not.toContain(NO_ROOM);
+    expect([r.result.ok, r.reader.pages, r.reader.remainingChars]).toEqual([true, 1, 0]);
+  });
+
+  test('the room of a fold note is held back only with compaction: without it a page is served in less than that', async () => {
+    const scene = { room: 3_000, longText: filler(40_000), replies: [readFirst, noChange] };
+    const off = await late({ ...scene, mode: 'off' });
+    expect([off.result.ok, off.reader.pages]).toEqual([true, 1]);
+    expect(off.reader.chars).toBeGreaterThan(2_000);
+    const on = await late(scene);
+    expect([on.result.ok, on.reader.pages]).toEqual([true, 0]);
+    expect(on.wire[1]!.text).toContain(NO_ROOM);
+    expect(on.wire[1]!.text).not.toContain(ALLOWANCE_USED);
   });
 
   test('text that grows as it is serialized is served in pages the ceiling holds', async () => {
@@ -327,4 +387,12 @@ test('LateSourceReader.withdraw takes back one serving; an earlier serving of th
   reader.withdraw(seen);
   expect(reader.unread().texts).toBe(1);
   expect([reader.pages, reader.chars, reader.remainingChars]).toEqual([1, 50, 4_950]);
+});
+
+test('LateSourceReader.page: no room is told apart from a used-up allowance, which goes first', () => {
+  const text = filler(1_000);
+  const reader = new LateSourceReader([{ ref: 's1.0', rows: [1], stretch: true, kind: 'text', from: 100, to: 900, text }] as never, { pageChars: 50, totalChars: 50 });
+  for (const none of [0, 0.5, -1]) expect(reader.page('s1.0@100', none)).toEqual({ ok: false, why: 'noRoom' });
+  expect(reader.page('s1.0@100', 50).ok).toBe(true);
+  for (const room of [0, 1_000]) expect(reader.page('s1.0@150', room)).toEqual({ ok: false, why: 'limit' });
 });

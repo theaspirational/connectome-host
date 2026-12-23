@@ -5326,6 +5326,7 @@ export class BundleMemoryStrategy implements ContextStrategy {
     // stays pending and is looked at again after the pause, so a configured figure is enough to go on.
     const ceilingTokens = resolveLateCeiling({
       agentRoute: route.kind === 'agent' || (route.ownAdapter === true && model === this.model),
+      ...(this.config.nativeReview.v1GapReviewCeilingTokens !== undefined ? { lateCeilingTokens: this.config.nativeReview.v1GapReviewCeilingTokens } : {}),
       ...(this.config.nativeReview.reviewCeilingTokens !== undefined ? { reviewCeilingTokens: this.config.nativeReview.reviewCeilingTokens } : {}),
       configuredLimitTokens: this.coordinator.getConfiguredContextLimitTokens(),
       routeWindowTokens: lateRouteWindowTokens(route, model, knownModelWindowTokens),

@@ -2,11 +2,12 @@
  * nativeReview.v1GapReview: what one late Review may send on the route it really uses.
  *
  * A late Review builds its own request and may go to another provider or model than the agent's, so its
- * ceiling is its own: the smaller of the configured Review ceiling and the window known for that route.
+ * ceiling is its own: the smallest of the late-only ceiling (v1GapReviewCeilingTokens), the configured Review
+ * ceiling and the window known for that route.
  * Every request of the pass (each round, a round sent again, each summary call of a fold) is measured as
  * assembled, with its output reserve, against it right before it is sent; one over it is not sent.
  *
- * The configured ceiling is a local operator bound. It says nothing of what a provider accepts: a request
+ * A configured ceiling is a local operator bound. It says nothing of what a provider accepts: a request
  * under it can still be refused.
  */
 import type { Membrane, NormalizedRequest, NormalizedResponse } from '@animalabs/membrane';
@@ -36,18 +37,21 @@ export function lateRouteWindowTokens(
 /**
  * The ceiling of one late pass, or null when nothing bounds its route: the agent's context limit is a figure
  * for the agent's own route and model only. For another route it still caps the pass, but does not stand in
- * for a missing one; an explicit Review ceiling (reviewCeilingTokens) or a known window does.
+ * for a missing one; an explicit ceiling (v1GapReviewCeilingTokens, reviewCeilingTokens) or a known window does.
+ * Every figure only lowers the ceiling: the late-only one never lifts it over another.
  */
 export function resolveLateCeiling(input: {
   /** The pass goes by the agent's own adapter, with the agent's own model. */
   agentRoute: boolean;
+  /** The late Review's own (v1GapReviewCeilingTokens): it may be smaller than an ordinary Review has room in. */
+  lateCeilingTokens?: number;
   reviewCeilingTokens?: number;
   configuredLimitTokens: number | null;
   routeWindowTokens?: number;
 }): number | null {
-  const { agentRoute, reviewCeilingTokens, configuredLimitTokens, routeWindowTokens } = input;
-  if (reviewCeilingTokens === undefined && routeWindowTokens === undefined && !agentRoute) return null;
-  const figures = [reviewCeilingTokens ?? configuredLimitTokens ?? undefined, routeWindowTokens]
+  const { agentRoute, lateCeilingTokens, reviewCeilingTokens, configuredLimitTokens, routeWindowTokens } = input;
+  if (lateCeilingTokens === undefined && reviewCeilingTokens === undefined && routeWindowTokens === undefined && !agentRoute) return null;
+  const figures = [lateCeilingTokens, reviewCeilingTokens ?? configuredLimitTokens ?? undefined, routeWindowTokens]
     .filter((figure): figure is number => figure !== undefined);
   return figures.length > 0 ? Math.min(...figures) : null;
 }

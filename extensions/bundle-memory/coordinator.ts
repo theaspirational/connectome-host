@@ -704,7 +704,7 @@ export class BundleMemoryCoordinator {
     if (this.lateBudgetNoticeSent) return;
     this.lateBudgetNoticeSent = true;
     const message = `Late Review of timeline gaps waits: the context window of its route (${provider}) is not known (${code}), and the ` +
-      'agent\'s own limit is not used in its place. Set nativeReview.reviewCeilingTokens to a size that route accepts. ' +
+      'agent\'s own limit is not used in its place. Set nativeReview.v1GapReviewCeilingTokens to a size that route accepts. ' +
       'The gaps stay pending; nothing was sent.';
     console.warn(`[bundle-memory] ${message}`);
     this.notify('bundle-late-review-route-unavailable', this.agentName, message, { provider, code });

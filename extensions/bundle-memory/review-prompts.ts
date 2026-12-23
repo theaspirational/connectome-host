@@ -114,6 +114,7 @@ const SOURCE_REFUSED: Readonly<Record<string, string>> = {
   unknown: 'not a cut block of this source',
   outside: 'that part is shown in the source already; a ref names the omitted part only',
   limit: 'this pass has read on as much of its source as one pass may',
+  noRoom: 'no room is left for it beside what this pass holds now; it was not read',
 };
 
 const LATE_ID_RULE =

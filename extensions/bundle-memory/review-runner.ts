@@ -4809,14 +4809,16 @@ async function runReadBeforeWriteReview(params: {
         ],
       });
       // The room for source pages is what the ceiling leaves beside this lookup without them, over the rounds so far or,
-      // where a fold can still give those back, over the opening message, less the room of a fold's note: with no fold
-      // left that much stays free for the pass to end in. Text that grows as it is serialized is measured, and served shorter.
+      // where a fold can still give those back, over the opening message. With compaction the room of a fold's note is
+      // left free, also once its folds are used up, for the pass to end in; without it no note comes, and none is.
+      // Text that grows as it is serialized is measured, and served shorter.
       let resultsMessage = resultsWith(null);
       if (late && step.source) {
+        const foldNoteTokens = compaction ? Math.ceil(JOURNAL_MAX_CHARS / SOURCE_CHARS_PER_TOKEN) : 0;
         const folds = compaction !== undefined && compactions.length < compaction.maxCompactions;
         const kept = folds ? conversation.slice(0, 1) : conversation;
         const roomTokens = (results: NormalizedMessage): number => late.ceilingTokens - tailTokens([...kept, replyMessage, results]) -
-          Math.ceil(JOURNAL_MAX_CHARS / SOURCE_CHARS_PER_TOKEN);
+          foldNoteTokens;
         let roomChars = Math.max(0, roomTokens(resultsWith([])) * SOURCE_CHARS_PER_TOKEN);
         for (let attempt = 1; ; attempt++) {
           resultsMessage = resultsWith(readSource(step.source, roomChars));
