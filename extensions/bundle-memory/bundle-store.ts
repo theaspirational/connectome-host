@@ -408,6 +408,8 @@ export class BundleStore {
         GIT_CONFIG_GLOBAL: '/dev/null',
         GIT_OPTIONAL_LOCKS: '0',
         GIT_TERMINAL_PROMPT: '0',
+        // No transport: in a partial clone Git would ask a remote for an object that is not here.
+        GIT_ALLOW_PROTOCOL: '',
         LC_ALL: 'C',
       },
       input,
