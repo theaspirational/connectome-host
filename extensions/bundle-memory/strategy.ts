@@ -2349,7 +2349,7 @@ export class BundleMemoryStrategy implements ContextStrategy {
     const record = timelineRecordAtCredit(outcome, shown);
     if (record.summaryOnly) {
       console.warn(`[bundle-memory] Memory Review through sequence ${record.throughSequence} gave no usable Timeline record` +
-        (record.text.trim() !== '' ? ': its summary is kept for the next Review' : ' and no summary: the window after it cannot be reviewed'));
+        `${record.text.trim() !== '' ? '; its summary does not stand in for one' : ' and no summary'}: the window after it is not reviewed`);
     }
     return { v1TimelineRecords: keepTimelineRecords(prev.v1TimelineRecords ?? undefined, prev.anchor, record) };
   }
@@ -2361,7 +2361,7 @@ export class BundleMemoryStrategy implements ContextStrategy {
     return precedingTimeline({
       rowsBefore: this.v1Rows(ctx.messageStore.getAll()).filter((m) => m.sequence < anchor).map((m) => m.sequence),
       records: this.state.v1TimelineRecords ?? [],
-      ...(opening && opening.anchor === anchor ? { opening: opening.text } : {}),
+      ...(opening && opening.anchor === anchor ? { opening } : {}),
       gaps: this.state.v1Gaps ?? [],
       entries: () => this.getV1Timeline(),
     });
@@ -2925,8 +2925,8 @@ export class BundleMemoryStrategy implements ContextStrategy {
       }
     };
 
-    // nativeReview.v1Handoff: a window that continues an earlier stretch is reviewed only with what the Timeline
-    // has of that stretch. Where nothing is left of it, the window is not sent as if it stood alone.
+    // nativeReview.v1Handoff: a window that continues an earlier stretch is reviewed only with the complete Timeline
+    // record of that stretch. A summary, a Timeline page without a record in it, or a gap does not stand in for one.
     const preceding = this.v1Auto && cfg.v1Handoff && !cfg.pilotItinerary ? this.v1Preceding(ctx) : null;
     if (preceding?.kind === 'missing') {
       record({ due: false, reason: 'timeline-context-missing' });
@@ -2934,9 +2934,10 @@ export class BundleMemoryStrategy implements ContextStrategy {
       this.nativeAlert(
         'timeline-context-missing',
         `Native Memory Review not started: this window continues a stretch that ends at sequence ${preceding.beforeSequence}, ` +
-          'and no Timeline record, summary or recorded gap covers it. The window is not reviewed on its own; nothing sent, ' +
-          'written or credited. Ordinary turns go on, and when the window is full it is recorded as an unreviewed gap',
-        { reviewedThroughSequence: this.state.reviewedThroughSequence },
+          `and there is no complete Timeline record of it (${preceding.left === 'summary-only' ? 'its Review left only a summary'
+            : preceding.left === 'gap' ? 'it is a recorded unreviewed gap' : 'nothing is kept'}). The window is not reviewed on its own; ` +
+          'nothing sent, written or credited. Ordinary turns go on, and when the window is full it is recorded as an unreviewed gap',
+        { reviewedThroughSequence: this.state.reviewedThroughSequence, left: preceding.left },
       );
       return { due: false };
     }
@@ -3209,7 +3210,7 @@ export class BundleMemoryStrategy implements ContextStrategy {
         // The Timeline record goes into the Review's own opening message where the request does not already hold it
         // whole, and is measured on top of the suffix reserve. It holds it only where the window opened with this very
         // record: the same words said in the conversation are not the record.
-        const recordText = preceding?.kind === 'preceded' ? preceding.record?.text : undefined;
+        const recordText = preceding?.kind === 'preceded' ? preceding.record.text : undefined;
         const opened = this.state.v1Handoff;
         const recordInWindow = recordText !== undefined && opened?.anchor === this.state.anchor && opened.text === recordText && prefix.messages.some((message) =>
           message.content.some((block) => block.type === 'text' && block.text.includes(recordText)));

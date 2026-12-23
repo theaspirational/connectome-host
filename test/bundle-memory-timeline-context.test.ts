@@ -18,34 +18,49 @@ const look = (input: Partial<Parameters<typeof precedingTimeline>[0]>) =>
 describe('preceding Timeline record', () => {
   test('a first window has no row before it; a row before it with nothing kept is missing, not first', () => {
     expect(look({ rowsBefore: [], records: [record(9)] })).toEqual({ kind: 'first' });
-    expect(look({})).toEqual({ kind: 'missing', beforeSequence: 4 });
+    expect(look({})).toEqual({ kind: 'missing', beforeSequence: 4, left: 'nothing' });
     // An empty record is no record, and an older one does not stand in for the stretch right before the window.
-    expect(look({ records: [record(2), record(4, '')] })).toEqual({ kind: 'missing', beforeSequence: 4 });
+    expect(look({ records: [record(2), record(4, '')] })).toEqual({ kind: 'missing', beforeSequence: 4, left: 'nothing' });
   });
 
   test('the record that ends right before the window is taken without reading the timeline; a later one never is', () => {
     const entries = () => { throw new Error('not read'); };
     expect(look({ records: [record(2), record(4), record(7)], entries }))
-      .toEqual({ kind: 'preceded', record: record(4), gaps: [], unrecorded: false });
+      .toEqual({ kind: 'preceded', record: record(4) });
   });
 
-  test('a gap right before the window is named with the last record before it; reviewed rows with neither are said', () => {
-    expect(look({ records: [record(2)], gaps: [gap(3, 4)] })).toEqual({ kind: 'preceded', record: record(2), gaps: [gap(3, 4)], unrecorded: false });
-    expect(look({ records: [record(1)], gaps: [gap(3, 4)] })).toMatchObject({ kind: 'preceded', unrecorded: true });
-    expect(look({ gaps: [gap(3, 4)] })).toMatchObject({ kind: 'preceded', record: null, unrecorded: true });
-    // Older gaps that a later record follows are not repeated.
-    expect(look({ records: [record(4)], gaps: [gap(1, 2)] })).toMatchObject({ gaps: [] });
+  test('a summary or a gap right before the window is no record, whatever complete record is older', () => {
+    const summary = { ...record(4, 'S'), summaryOnly: true as const };
+    expect(look({ records: [record(2), summary] })).toEqual({ kind: 'missing', beforeSequence: 4, left: 'summary-only' });
+    expect(look({ entries: () => [entry(4, { handoff: null })] })).toMatchObject({ kind: 'missing', left: 'summary-only' });
+    expect(look({ records: [record(2)], gaps: [gap(3, 4)] })).toEqual({ kind: 'missing', beforeSequence: 4, left: 'gap' });
+    expect(look({ gaps: [gap(1, 4)] })).toMatchObject({ kind: 'missing', left: 'gap' });
+    // A record that ends right before the window stands on its own: the older gap keeps its own entry.
+    expect(look({ records: [record(4)], gaps: [gap(1, 2)] })).toEqual({ kind: 'preceded', record: record(4) });
   });
 
-  test('stored entries: the late Review of a gap closes it only when it left nothing open; the page ID is taken from its writes', () => {
+  test('stored entries: only a late Review that closed the gap right before the window leaves its record; the page ID is taken from its writes', () => {
     const page = 'notes/timeline/2026-12/a';
     const late = { gap: 0 };
     expect(look({ gaps: [gap(3, 4)], entries: () => [entry(4, { late, writes: [{ path: page, mode: 'create', commit: 'c' }] })] }))
-      .toEqual({ kind: 'preceded', record: { throughSequence: 4, text: 'entry-4', page }, gaps: [], unrecorded: false });
+      .toEqual({ kind: 'preceded', record: { throughSequence: 4, text: 'entry-4', page } });
     for (const open of [{ ...late, incomplete: true }, { ...late, unread: { texts: 1, inputs: 0, results: 0 } }]) {
-      expect(look({ gaps: [gap(3, 4)], entries: () => [entry(4, { late: open })] })).toMatchObject({ record: null, gaps: [gap(3, 4)] });
+      expect(look({ gaps: [gap(3, 4)], entries: () => [entry(4, { late: open })] })).toMatchObject({ kind: 'missing', left: 'gap' });
     }
-    expect(look({ entries: () => [entry(4, { handoff: null })] })).toMatchObject({ record: { text: 'S', summaryOnly: true } });
+    // The late record of an older gap says nothing of the stretch right before the window.
+    expect(look({ gaps: [gap(1, 2)], entries: () => [entry(2, { late })] })).toMatchObject({ kind: 'missing' });
+  });
+
+  test('what the window opened with: a page as shown is a record only where the entry holds the text in it; it then keeps its own text and takes the page ID', () => {
+    const path = 'notes/timeline/2026-12/a';
+    const writes = [{ path, mode: 'create', commit: 'c' }];
+    const shown = { text: 'Review: S\n2026\n\nentry-4', entry: true as const };
+    expect(look({ opening: shown, entries: () => [entry(4, { writes })] })).toEqual({ kind: 'preceded', record: { throughSequence: 4, text: shown.text, page: path } });
+    expect(look({ opening: { ...shown, text: 'Review\n2026\n\nNo change.' }, entries: () => [entry(4, { handoff: null, summary: '', writes })] }))
+      .toMatchObject({ kind: 'missing', left: 'nothing' });
+    expect(look({ opening: shown })).toMatchObject({ kind: 'missing' });
+    // The record text itself, as a window without a page opened with it.
+    expect(look({ opening: { text: 'R' } })).toEqual({ kind: 'preceded', record: { throughSequence: 4, text: 'R' } });
   });
 
   test('a credit keeps the record of the window that stands and its own; a second credit of the same window does not lose the first', () => {
@@ -55,16 +70,15 @@ describe('preceding Timeline record', () => {
     expect(keepTimelineRecords(two, 5, record(9))).toEqual([record(4), record(9)]);
     expect(keepTimelineRecords(two, 9, record(12))).toEqual([record(8), record(12)]);
     expect(timelineRecordAtCredit({ reviewedThroughSequence: 4, handoff: 'H', summary: 'S' }, 'page text')).toEqual(record(4, 'page text'));
-    expect(timelineRecordAtCredit({ reviewedThroughSequence: 4 }, undefined)).toEqual({ throughSequence: 4, text: '', summaryOnly: true });
+    expect(timelineRecordAtCredit({ reviewedThroughSequence: 4, summary: ' S ' }, 'Review: S\n2026\n\nS')).toEqual({ throughSequence: 4, text: 'S', summaryOnly: true });
+    expect(timelineRecordAtCredit({ reviewedThroughSequence: 4 }, 'Review\n2026\n\nNo change.')).toEqual({ throughSequence: 4, text: '', summaryOnly: true });
   });
 
   test('the statement holds a record whole and as written, placeholders in it included', () => {
     const text = 'RULE {page} {record}\n' + 'x'.repeat(9_000) + '\nEXCEPTION';
-    const said = timelineContextText({ kind: 'preceded', record: { ...record(4, text), page: 'notes/timeline/a' }, gaps: [gap(5, 6)], unrecorded: false },
-      false, DEFAULT_REVIEW_PROMPTS);
+    const said = timelineContextText({ kind: 'preceded', record: { ...record(4, text), page: 'notes/timeline/a' } }, false, DEFAULT_REVIEW_PROMPTS);
     expect(said.split(text)).toHaveLength(2);
     expect(said).toContain('Its Timeline page is notes/timeline/a.');
-    expect(said).toContain('Messages 5 to 6, before this window, are a recorded gap');
     expect(said.toLowerCase()).not.toContain('handoff');
   });
 

@@ -2,13 +2,12 @@
  * nativeReview.v1Handoff: what came before the window a Memory Review reads.
  *
  * A conversation is continuous, so a window that starts further on is never reviewed as if it stood alone. Its
- * Review is given the whole Timeline record of the stretch before it, and every recorded gap between that record
- * and the window. Three cases are told apart:
+ * Review is given the whole Timeline record of the stretch that ends right before it. Three cases are told apart:
  *
  * - `first`: no stored row precedes the window. Nothing is missing.
- * - `preceded`: the row directly before the window is covered, by a Timeline record or by a recorded gap.
- *   `unrecorded`: some earlier row after that record is covered by neither, and the Review is told so.
- * - `missing`: that row was reviewed, or moved past, and no text about it is left. The window is not sent.
+ * - `preceded`: a complete Timeline record ends at the row directly before the window.
+ * - `missing`: none does. The window is not sent. `left` says what stands there instead; none of it is a record: a
+ *   Review's summary (also inside a Timeline page the Host built from it), a recorded gap, or nothing.
  *
  * Nothing here cuts a text. A record that does not fit the Review ceiling stops the start (start-exceeds-ceiling).
  */
@@ -16,10 +15,13 @@ import type { Sequence } from '@animalabs/context-manager';
 import type { ReviewPrompts } from './review-prompts.js';
 import type { PersistedTimelineRecord, V1TimelineEntry, V1UnreviewedGap } from './types.js';
 
+/** What stands right before a window where no complete Timeline record does. */
+export type MissingTimelineLeft = 'summary-only' | 'gap' | 'nothing';
+
 export type PrecedingTimeline =
   | { kind: 'first' }
-  | { kind: 'preceded'; record: PersistedTimelineRecord | null; gaps: V1UnreviewedGap[]; unrecorded: boolean }
-  | { kind: 'missing'; beforeSequence: Sequence };
+  | { kind: 'preceded'; record: PersistedTimelineRecord }
+  | { kind: 'missing'; beforeSequence: Sequence; left: MissingTimelineLeft };
 
 /** The bundle page of a stretch, by the pages its Review wrote. */
 export function timelinePageOf(writes: ReadonlyArray<{ path: string; mode: string }> | undefined): string | undefined {
@@ -27,22 +29,23 @@ export function timelinePageOf(writes: ReadonlyArray<{ path: string; mode: strin
 }
 
 /**
- * The record a credited Review leaves, for the Review of the window after it. Without a usable record text the
- * Review's summary stands in, named as such; with neither, `text` is empty and the stretch has no record.
+ * What a credited Review leaves for the Review of the window after it. Only the record text the Review itself gave
+ * makes a record; `shown`, the text the next ordinary window opens with, is then kept as it is shown (the Timeline
+ * page holds the record under its title and period). Without that text the entry is marked `summaryOnly` and is no
+ * record, whatever page the Host built from the summary or from nothing.
  */
 export function timelineRecordAtCredit(
   outcome: {
     reviewedThroughSequence: Sequence; summary?: string; handoff?: string; timelineEntry?: string; timelinePageKept?: string;
     confirmedPaths?: ReadonlyArray<{ path: string; mode: string }>;
   },
-  /** The text the next ordinary window opens with, when there is one. */
   shown: string | undefined,
 ): PersistedTimelineRecord {
   const page = timelinePageOf(outcome.confirmedPaths) ?? outcome.timelinePageKept;
   return {
     throughSequence: outcome.reviewedThroughSequence,
-    text: shown ?? outcome.handoff ?? outcome.summary?.trim() ?? '',
-    ...(outcome.handoff === undefined ? { summaryOnly: true as const } : {}),
+    ...(outcome.handoff !== undefined ? { text: shown ?? outcome.handoff }
+      : { text: outcome.summary?.trim() ?? '', summaryOnly: true as const }),
     ...(page !== undefined ? { page } : {}),
   };
 }
@@ -60,7 +63,10 @@ function newest(records: readonly PersistedTimelineRecord[]): PersistedTimelineR
     (best, record) => (best === undefined || record.throughSequence >= best.throughSequence ? record : best), undefined);
 }
 
-/** A stored timeline entry as a record. A gap, a marker, and a late Review that left its gap open are none. */
+/** Whether a kept entry holds the record text its Review gave. */
+const complete = (record: PersistedTimelineRecord): boolean => record.summaryOnly !== true && record.text.trim() !== '';
+
+/** A stored timeline entry as kept at a credit. A gap, a marker, and a late Review that left its gap open are none. */
 function recordOfEntry(entry: V1TimelineEntry): PersistedTimelineRecord[] {
   if (entry.kind !== 'credited') return [];
   const unread = entry.late?.unread;
@@ -75,46 +81,47 @@ function recordOfEntry(entry: V1TimelineEntry): PersistedTimelineRecord[] {
 }
 
 /**
- * What precedes the window at `anchor`. `rowsBefore`: the stored rows before it, in order. The state's own
- * records come first; `opening` (the record a window opened with, as an earlier Host saved it) and the stored
- * timeline are read only where they do not reach that row. Stored data is only read, never rewritten.
+ * What precedes the window. `rowsBefore`: the stored rows before it, in order. The state's own records come first.
+ * Where none of them ends at the last of those rows (state an earlier Host saved, or a gap a late Review closed
+ * since), `opening` and the stored timeline are read. Stored data is only read, never rewritten.
  */
 export function precedingTimeline(input: {
   rowsBefore: readonly Sequence[];
   records: readonly PersistedTimelineRecord[];
-  opening?: string;
+  /** What this window opened with. `entry`: a Timeline page as shown, which can hold a summary or "No change." alone. */
+  opening?: { text: string; entry?: true };
   gaps: readonly V1UnreviewedGap[];
   entries: () => readonly V1TimelineEntry[];
 }): PrecedingTimeline {
   const last = input.rowsBefore.at(-1);
   if (last === undefined) return { kind: 'first' };
-  const usable = (records: readonly PersistedTimelineRecord[]) =>
-    newest(records.filter((record) => record.throughSequence <= last && record.text.trim() !== ''));
-  let record = usable(input.records);
-  if (record?.throughSequence !== last) {
-    const opening = input.opening !== undefined ? [{ throughSequence: last, text: input.opening }] : [];
-    // On a tie the entry wins: it also names the page.
-    record = usable([...(record ? [record] : []), ...opening, ...input.entries().flatMap(recordOfEntry)]);
+  const endsHere = (record: PersistedTimelineRecord) => record.throughSequence === last;
+  const kept = input.records.filter(endsHere);
+  const own = newest(kept.filter(complete));
+  if (own) return { kind: 'preceded', record: own };
+
+  const stored = input.entries().flatMap(recordOfEntry).filter(endsHere);
+  const entry = newest(stored.filter(complete));
+  const { opening } = input;
+  // A window that opened with this record already holds it: its text is kept as shown, so that it is not sent a second
+  // time, and the entry adds the page ID. A page as shown is a record only where the entry proves the text in it.
+  if (opening && opening.text.trim() !== '' && (opening.entry ? entry !== undefined && opening.text.includes(entry.text) : true)) {
+    return { kind: 'preceded', record: { throughSequence: last, text: opening.text, ...(entry?.page !== undefined ? { page: entry.page } : {}) } };
   }
-  const after = record?.throughSequence ?? -1;
-  const gaps = input.gaps.filter((gap) => gap.throughSequence > after && gap.fromSequence <= last);
-  const covered = (row: Sequence) => row <= after || gaps.some((gap) => gap.fromSequence <= row && gap.throughSequence >= row);
-  if (!covered(last)) return { kind: 'missing', beforeSequence: last };
-  return { kind: 'preceded', record: record ?? null, gaps, unrecorded: !input.rowsBefore.every(covered) };
+  if (entry) return { kind: 'preceded', record: entry };
+  const left: MissingTimelineLeft = [...kept, ...stored].some((record) => record.text.trim() !== '') ? 'summary-only'
+    : input.gaps.some((gap) => gap.fromSequence <= last && gap.throughSequence >= last) ? 'gap' : 'nothing';
+  return { kind: 'missing', beforeSequence: last, left };
 }
 
 /** The Host's statement of what precedes the window, for the Review's opening message. `inWindow`: the request already holds the record. */
 export function timelineContextText(context: Exclude<PrecedingTimeline, { kind: 'missing' }>, inWindow: boolean, p: ReviewPrompts): string {
   if (context.kind === 'first') return p.text('timelineContext.first');
-  const { record, gaps, unrecorded } = context;
-  const page = record?.page !== undefined ? p.text('timelineContext.page', { page: record.page }) : '';
+  const { record } = context;
+  const page = record.page !== undefined ? p.text('timelineContext.page', { page: record.page }) : '';
   return [
     p.text('timelineContext.continuity'),
-    !record ? p.text('timelineContext.noRecord')
-      : inWindow ? p.text('timelineContext.inWindow', { page })
-      : p.text(record.summaryOnly ? 'timelineContext.summary' : 'timelineContext.record', { page, record: record.text }),
-    ...(unrecorded ? [p.text('timelineContext.unrecorded')] : []),
-    ...gaps.map((gap) => p.text('timelineContext.gap', { fromSequence: gap.fromSequence, throughSequence: gap.throughSequence })),
+    inWindow ? p.text('timelineContext.inWindow', { page }) : p.text('timelineContext.record', { page, record: record.text }),
   ].join('\n\n');
 }
 

@@ -189,8 +189,9 @@ export interface NativeReviewConfig {
    * without it, or with one that is not text, is credited the same way and
    * the window opens without one. The host cuts no record: the length the Review is asked for is a request, and a
    * longer record is kept whole. The Review of the window that follows is given the whole Timeline record of the
-   * stretch before it, also where the ordinary window had no room for it (timeline-context.ts); a window whose
-   * preceding stretch left no text and no recorded gap is not reviewed (`timeline-context-missing`).
+   * stretch before it, also where the ordinary window had no room for it (timeline-context.ts). A window right
+   * before which no complete record ends (a summary alone, a recorded gap, nothing) is not reviewed
+   * (`timeline-context-missing`).
    */
   v1Handoff?: boolean;
   /**
@@ -1775,9 +1776,9 @@ export interface PersistedV1Handoff {
 export interface PersistedTimelineRecord {
   /** The last row of the stretch: that pass's credited boundary. */
   throughSequence: Sequence;
-  /** The record, whole. Empty: the Review left neither a record nor a summary. */
+  /** The record, whole. With `summaryOnly`: no record, the Review's summary, or empty. */
   text: string;
-  /** The Review gave no usable record text; `text` holds its summary instead. */
+  /** The Review gave no usable record text. Such an entry never stands in for a Timeline record. */
   summaryOnly?: true;
   /** nativeReview.v1TimelineFiles: the ID of the stretch's Timeline page in the bundle. */
   page?: string;
