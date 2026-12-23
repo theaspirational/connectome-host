@@ -1251,13 +1251,13 @@ describe('the store audit', () => {
     }
   });
 
-  test('an index that is a link to nothing is no index, as for a start, which then takes the legacy store', async () => {
+  test('a dangling index link is refused as at start, not taken for an absent index', async () => {
     const dir = join(root, 'legacy');
     await copyStore(join(dir, 'store'), 'agents/agent', true);
     symlinkSync(join(root, 'nowhere.json'), join(dir, 'sessions.json'));
     const { status, failed } = await audit([dir]);
     expect(status).toBe(1);
-    expect(failed[0]).toStartWith(`${join(dir, 'store')} (agents/agent): refused: `);
+    expect(failed[0]).toContain("sessions.json, can't be read: sessions.json must be a regular file");
   });
 
   test('a legacy store, from before sessions, is audited where a start would find it, and no index is made', async () => {

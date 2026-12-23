@@ -752,6 +752,8 @@ function setupSynesthete(app: AppContext): void {
       if (name) {
         app.sessionManager.renameSession(session.id, name, false);
       }
+    }).catch((error) => {
+      console.error('[session] automatic naming failed:', error);
     });
   });
 }

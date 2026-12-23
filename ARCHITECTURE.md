@@ -433,6 +433,50 @@ Relative to the CWD: `mcpl-servers.json`, `mcpl-servers.agent.json`,
 `sleep-privileged.json`, `logs/failures.log`, the default workspace mounts
 `./input` and `./output`, fleet children's `./data/<name>`.
 
+### Session index publication
+
+`SessionManager.save` is the one writer of `$DATA_DIR/sessions.json`. Creation
+(including first start and `/session new`), selection, manual and automatic
+renaming, message counts, deletion, legacy migration and both conversation
+importers go through it. The file is still v1 JSON, indented by two spaces
+with a final newline. No sibling is read as an index.
+
+Use **one writer** per data directory; stop the Host before importing. A
+save replaces a snapshot, not a merge or a lock. Use a private, stable
+directory on a local filesystem with atomic same-directory rename and
+working file and directory fsync. Parent paths are resolved normally (no
+protection against retargeting a directory or tampering with its entries).
+The index itself must be absent or a single-link regular file. The manager
+refuses even dangling symlinks, hard links and special files rather than
+following or breaking links. Replacing an index requires write access,
+ordinary permission bits and the same owner and group as a newly created
+sibling. Existing rwx bits are preserved; a new index gets 0600. Inode
+identity, ACLs and extended attributes aren't preserved; don't depend on
+them or on inherited ACLs to restrict access.
+
+Each save exclusively creates a random sibling at most 0600, writes all
+UTF-8 bytes, sets the final mode, syncs and closes the file, renames it over
+the index, then syncs and closes the parent. For a process kill the name
+still identifies the complete old file (or is absent on first creation)
+until rename, then the complete new file. A kill can leave a sensitive
+`sessions.json.<random>.tmp`; saves never sweep leftovers. SIGKILL tests
+don't simulate power loss. Crash durability depends on successful syncs
+and storage honoring them; the save doesn't sync ancestors of a newly made
+data directory.
+
+A save failure through rename reports no replacement. A parent open, sync
+or close failure **after rename** reports a visible replacement with
+uncertain durability, not success. That manager refuses further index
+operations. Stop, inspect the index and stores, and resolve the storage
+problem before restarting. Don't retry a stale snapshot or roll back the
+selection. A failed switch may already have stopped the old framework.
+
+This boundary is one save, not a transaction with framework start or store
+changes. `/session new` selects on creation before the switch updates access
+time. A legacy move precedes publication; deletion removes the store only
+after publication and parent sync. An interruption can thus leave an
+unindexed store. There is no new recovery policy for a missing index.
+
 ## Scripts
 
 | Script | Purpose |

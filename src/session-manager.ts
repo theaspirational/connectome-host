@@ -1,5 +1,5 @@
-import { existsSync, lstatSync, mkdirSync, readFileSync, writeFileSync, renameSync, rmSync } from 'node:fs';
-import { join } from 'node:path';
+import fs, { existsSync, lstatSync, mkdirSync, readFileSync, renameSync, rmSync } from 'node:fs';
+import { dirname, join } from 'node:path';
 import { randomBytes } from 'node:crypto';
 import { JsStore } from '@animalabs/chronicle';
 import { PRIVATE_DIR_MODE } from './update/data-swap.js';
@@ -80,10 +80,56 @@ function noStoreWords(dir: string, look: StoreLook, reason: string): string {
   }
 }
 
+export class SessionIndexSaveError extends Error {
+  constructor(readonly published: boolean, cause: unknown) {
+    const outcome = published
+      ? 'sessions.json was replaced, but durability is uncertain. Stop and inspect the index before restarting; do not retry'
+      : 'sessions.json was not replaced';
+    super(`${outcome}: ${cause instanceof Error ? cause.message : String(cause)}`, { cause });
+    this.name = 'SessionIndexSaveError';
+  }
+}
+
+// Unlike the updater's fixed-name staging file, a sibling left by an
+// interrupted save is never ours to remove. Only clean up after our own
+// exclusive open, and only until rename succeeds.
+function replaceIndex(path: string, previous: fs.Stats | undefined, bytes: Buffer): void {
+  if (previous) {
+    fs.accessSync(path, fs.constants.W_OK);
+    if (previous.mode & 0o7000) throw new Error('sessions.json has special permission bits');
+  }
+  const tmp = `${path}.${randomBytes(16).toString('hex')}.tmp`;
+  const fd = fs.openSync(tmp, 'wx', 0o600);
+  try {
+    try {
+      if (previous) {
+        const created = fs.fstatSync(fd);
+        if (created.uid !== previous.uid || created.gid !== previous.gid) {
+          throw new Error('Cannot preserve sessions.json owner and group');
+        }
+      }
+      for (let offset = 0; offset < bytes.length;) {
+        const n = fs.writeSync(fd, bytes, offset, bytes.length - offset);
+        if (n === 0) throw new Error('No progress writing sessions.json');
+        offset += n;
+      }
+      fs.fchmodSync(fd, previous ? previous.mode & 0o777 : 0o600);
+      fs.fsyncSync(fd);
+    } finally {
+      fs.closeSync(fd);
+    }
+    fs.renameSync(tmp, path);
+  } catch (error) {
+    try { fs.unlinkSync(tmp); } catch { /* Leave a remnant rather than mask the failure. */ }
+    throw error;
+  }
+}
+
 export class SessionManager {
   private readonly dataDir: string;
   private readonly indexPath: string;
   private readonly sessionsDir: string;
+  private uncertain?: SessionIndexSaveError;
 
   constructor(dataDir: string) {
     this.dataDir = dataDir;
@@ -91,8 +137,17 @@ export class SessionManager {
     this.sessionsDir = join(dataDir, 'sessions');
   }
 
+  private indexFile(): fs.Stats | undefined {
+    if (this.uncertain) throw this.uncertain;
+    const file = lstatSync(this.indexPath, { throwIfNoEntry: false });
+    if (file && (!file.isFile() || file.nlink !== 1)) {
+      throw new Error('sessions.json must be a regular file with no symbolic or hard links');
+    }
+    return file;
+  }
+
   load(): SessionIndex {
-    if (!existsSync(this.indexPath)) {
+    if (!this.indexFile()) {
       return { version: 1, activeSessionId: '', sessions: {} };
     }
     const raw = readFileSync(this.indexPath, 'utf-8');
@@ -100,8 +155,22 @@ export class SessionManager {
   }
 
   save(index: SessionIndex): void {
-    mkdirSync(this.dataDir, { recursive: true, mode: PRIVATE_DIR_MODE });
-    writeFileSync(this.indexPath, JSON.stringify(index, null, 2) + '\n');
+    if (this.uncertain) throw this.uncertain;
+    try {
+      mkdirSync(this.dataDir, { recursive: true, mode: PRIVATE_DIR_MODE });
+      replaceIndex(this.indexPath, this.indexFile(), Buffer.from(JSON.stringify(index, null, 2) + '\n'));
+    } catch (error) {
+      throw new SessionIndexSaveError(false, error);
+    }
+    try {
+      const parent = fs.openSync(dirname(this.indexPath), fs.constants.O_RDONLY | fs.constants.O_DIRECTORY);
+      try { fs.fsyncSync(parent); } finally { fs.closeSync(parent); }
+    } catch (error) {
+      // The visible selection may no longer be the running framework's.
+      // Don't let a caller retry a stale snapshot or report it as running.
+      this.uncertain = new SessionIndexSaveError(true, error);
+      throw this.uncertain;
+    }
   }
 
   private generateId(): string {
@@ -141,13 +210,16 @@ export class SessionManager {
       throw new Error('Cannot delete the active session');
     }
 
-    const storePath = this.getStorePath(id);
-    if (existsSync(storePath)) {
-      rmSync(storePath, { recursive: true, force: true });
-    }
-
     delete index.sessions[id];
     this.save(index);
+
+    // A failed save must not leave the old index pointing to a removed store.
+    const storePath = this.getStorePath(id);
+    try {
+      rmSync(storePath, { recursive: true, force: true });
+    } catch (error) {
+      throw new Error(`Session "${id}" removed from sessions.json, but store cleanup failed: ${error}`, { cause: error });
+    }
   }
 
   renameSession(id: string, name: string, manual = true): void {
@@ -215,7 +287,7 @@ export class SessionManager {
   }
 
   migrateIfNeeded(): void {
-    if (existsSync(this.indexPath)) return;
+    if (this.indexFile()) return;
 
     const legacyStorePath = join(this.dataDir, 'store');
     if (!isThere(legacyStorePath)) return;

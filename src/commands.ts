@@ -47,7 +47,7 @@ import {
   HOST_STOPPING, refusedForAnotherSession, refusedWhileSwitchQuiesced, refusedWhileSwitching, sessionChangesRunning,
   trackOperatorWork,
 } from './session-switch.js';
-import { noStoreRefusal } from './session-manager.js';
+import { noStoreRefusal, SessionIndexSaveError } from './session-manager.js';
 import { hostUpdate, type UpdateAnswer } from './update/update.js';
 import {
   COMMAND_WAYS, PAGE_WAYS, cliWays, goBackLines, goBackUnread, statusLines, type UpdateWays,
@@ -1018,6 +1018,7 @@ function handleSessionDelete(app: AppContext, args: string[]): CommandResult {
     app.sessionManager.deleteSession(session.id);
     return { lines: [{ text: `Deleted session "${session.name}" [${session.id}].`, style: 'system' }] };
   } catch (err) {
+    if (err instanceof SessionIndexSaveError) throw err;
     return { lines: [{ text: `Delete failed: ${err instanceof Error ? err.message : err}`, style: 'system' }] };
   }
 }

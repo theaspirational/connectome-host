@@ -43,7 +43,7 @@ import { join, resolve } from 'node:path';
 import { JsStore } from '@animalabs/chronicle';
 import { ContextManager } from '@animalabs/context-manager';
 import type { ContentBlock } from '@animalabs/membrane';
-import { SessionManager } from '../src/session-manager.js';
+import { SessionIndexSaveError, SessionManager } from '../src/session-manager.js';
 import { createLineReader } from './lib/line-reader.js';
 
 interface Opts {
@@ -601,15 +601,15 @@ async function main() {
       succeeded++;
       if (res.branched) branchedCount++;
     } catch (err) {
+      // Do not continue importing or restore an earlier selection over a
+      // publication whose durability we couldn't establish.
+      if (err instanceof SessionIndexSaveError) throw err;
       console.error(`  FAIL  ${conv.name}: ${(err as Error).message}`);
     }
   }
 
   if (preImportActive && !opts.dryRun) {
-    try {
-      sessionMgr.setActiveSession(preImportActive);
-    } catch {
-    }
+    sessionMgr.setActiveSession(preImportActive);
   }
 
   console.log(
