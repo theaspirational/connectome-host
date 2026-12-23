@@ -109,6 +109,7 @@ export function register(api: ExtensionApi, rawConfig: Record<string, unknown>):
     const { reviewServer: config, ...isolated } = isolateMemoryTools(recipe, servers, resolved.bundlePath, storePath, resolved.ordinaryConnectors);
     reviewServer = config;
     coordinator.historySearchAvailable = Boolean(recipe.modules?.history);
+    coordinator.responsesInput = recipe.agent.provider === 'openai-responses' || recipe.agent.provider === 'openai-codex';
     const webui = recipe.modules?.webui as { basicAuth?: { username?: unknown } | null } | undefined;
     operatorName = typeof webui === 'object' && webui !== null && typeof webui.basicAuth?.username === 'string'
       ? webui.basicAuth.username : undefined;

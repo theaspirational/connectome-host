@@ -923,8 +923,9 @@ export class BundleMemoryStrategy implements ContextStrategy {
   /** Validated once, including for callers that supply a resolved config directly. */
   private readonly v1PressureMaxAttempts: number;
   private lastOrdinaryAdmission: OrdinaryAdmissionRecord | null = null;
-  /** The pinned context-manager estimator over the assembled request. */
-  private readonly nativeRequestEstimator: RequestTokenEstimator = estimateNativeRequestTokens;
+  /** The pinned context-manager estimator over the assembled request, as the recipe's provider is sent it. */
+  private readonly nativeRequestEstimator: RequestTokenEstimator = (request) =>
+    estimateNativeRequestTokens(request, { responsesInput: this.coordinator.responsesInput });
   private uncertainSequences = new Set<Sequence>();
   private readonly now: () => number;
 

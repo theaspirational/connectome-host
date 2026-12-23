@@ -19,11 +19,12 @@ import {
   type TraceEvent,
 } from '@animalabs/agent-framework';
 import * as afExports from '@animalabs/agent-framework';
-import type { StoredMessage } from '@animalabs/context-manager';
+import { defaultTokenEstimator, type StoredMessage } from '@animalabs/context-manager';
 import {
   Membrane,
   MembraneError,
   type ContentBlock,
+  type NormalizedMessage,
   type ProviderAdapter,
   type ProviderRequest,
   type ProviderResponse,
@@ -385,6 +386,8 @@ async function harness(opts: HarnessOptions = {}) {
   coordinator.bindRuntime = (agentName, notifyOps, hooks) => bindRuntime(agentName, notifyOps
     ? (kind, name, message, data) => { boundNotices.push({ kind, message, ...(data ? { data } : {}) }); notifyOps(kind, name, message, data); }
     : null, hooks);
+  // As the extension sets it at tool isolation from the recipe's provider.
+  coordinator.responsesInput = Boolean(opts.codex);
   const strategy = new BundleMemoryStrategy(coordinator, model, opts.now);
   const review = fakeReviewMemory(opts.showChars);
 
@@ -13674,6 +13677,83 @@ describe.if(HAS_SHARED_ROUND)('native Review offline capture (stock Codex Respon
     expect(((inputR.at(-2) as Json).content as Json[])[0]!.text).toBe('[Continue]');
     expect(summary.firstStructural).toBe(`$.input[${inputR.length - 2}].content[0].text`);
     expect(summary.rv1VsOrdinary2SharedItems).toBe((rv1!.body.input as unknown[]).length - 2);
+  }, 60_000);
+});
+
+// The estimate every budget check reads, against the body the stock Codex
+// adapter sends for the same request: ordinary admission, the pass's
+// assembled base, and each of its rounds (suffix, then the lookup tail).
+describe.if(HAS_SHARED_ROUND)('the request estimate on the Responses wire', () => {
+  const PROSE = 'the fictional team keeps a shared calendar and meets in the north room. '.repeat(17);
+  /** A reply of encrypted reasoning and one message item with three text parts, as the service streams it. */
+  const richReply = (id: string) => () => sse([
+    { type: 'response.output_item.done', output_index: 0, item: {
+      type: 'reasoning', id: `rs_${id}`, summary: [], encrypted_content: 'Zm9v'.repeat(500),
+    } },
+    { type: 'response.output_item.done', output_index: 1, item: {
+      type: 'message', id: `msg_${id}`, role: 'assistant', status: 'completed',
+      content: ['one', 'two', 'three'].map((n) => ({ type: 'output_text', text: `${n} ${id}: ${PROSE}`, annotations: [] })),
+    } },
+    { type: 'response.completed', response: { id, status: 'completed', model: 'gpt-5.4', output: [], usage } },
+  ]);
+  type Sized = { request: { messages: NormalizedMessage[] }; tokens: number };
+
+  async function run(responsesInput: boolean) {
+    const h = await harness({ codex: true, contextBudgetTokens: 200_000,
+      nativeReview: { startHeadroomTokens: 200_000, v1Window: true, v1AutoStart: true } });
+    h.coordinator.responsesInput = responsesInput;
+    const sized: Sized[] = [];
+    const s = h.strategy as unknown as { nativeRequestEstimator: (request: Sized['request']) => number };
+    const estimate = s.nativeRequestEstimator;
+    s.nativeRequestEstimator = (request) => { const tokens = estimate(request); sized.push({ request, tokens }); return tokens; };
+    for (const id of ['r1', 'r2', 'r3']) {
+      h.sseReplies.push(richReply(id));
+      await h.say(`Question ${id}: when do we meet?`);
+    }
+    const lookup = JSON.stringify({ action: 'lookup', summary: 's', candidates: ['weekly rhythm'], queries: [{ text: 'weekly rhythm' }], shows: [] });
+    h.sseReplies.push(sseText('rv1', lookup), sseText('rv2', '{"action":"no_change","summary":"nothing durable","candidates":[]}'));
+    expect((await h.strategy.triggerMemoryReview()).ok).toBe(true);
+    // Three ordinary starts, then the pass's two rounds.
+    expect(h.captures).toHaveLength(5);
+    return { h, sized };
+  }
+  const price = (value: unknown) => defaultTokenEstimator(JSON.stringify(value));
+  const inputPrice = (capture: { body: Json }) => (capture.body.input as unknown[]).reduce<number>((sum, item) => sum + price(item), 0);
+  const withSuffix = (r: Sized['request']) => JSON.stringify(r.messages).includes(SUFFIX_MARK);
+  const holding = (r: Sized['request'], id: string) => JSON.stringify(r.messages).includes(`Question ${id}`);
+
+  test('ordinary starts, the base, and the rounds with suffix and lookups are counted as sent', async () => {
+    const { h, sized } = await run(true);
+    const rounds = sized.filter((x) => withSuffix(x.request));
+    expect(rounds).toHaveLength(2);
+    const ordinary = sized.find((x) => !withSuffix(x.request) && holding(x.request, 'r3'))!;
+    for (const [{ request, tokens }, capture] of [[ordinary, h.captures[2]!], [rounds[0]!, h.captures[3]!], [rounds[1]!, h.captures[4]!]] as const) {
+      const messages = estimateNativeRequestTokens({ messages: request.messages }, { responsesInput: true });
+      expect(tokens).toBe(estimateNativeRequestTokens(request, { responsesInput: true }));
+      // Each message's own framing apart, what the wire carries at the same rates; counted whole it is far more.
+      expect(Math.abs(messages - inputPrice(capture))).toBeLessThan(25 * request.messages.length);
+      expect(estimateNativeRequestTokens({ messages: request.messages })).toBeGreaterThan(1.8 * inputPrice(capture));
+    }
+    // The second round adds its lookup exchange, text only, to the first.
+    const added = rounds[1]!.request.messages.slice(rounds[0]!.request.messages.length);
+    expect(added).toHaveLength(2);
+    expect(rounds[1]!.tokens - rounds[0]!.tokens).toBe(estimateNativeRequestTokens({ messages: added }));
+    // The assessment's base is the rounds' request without the suffix.
+    const base = { ...rounds[0]!.request, messages: rounds[0]!.request.messages.slice(0, -1) };
+    expect(h.strategy.getLastNativeAssessment()).toMatchObject({ due: true,
+      prefixTokens: estimateNativeRequestTokens(base, { responsesInput: true }) });
+  }, 60_000);
+
+  test('the estimate changes nothing that is sent, nor the reserves and ceiling', async () => {
+    const [once, whole] = [await run(true), await run(false)];
+    const sent = ({ h }: typeof once) => h.captures.map((c) => ({ input: c.body.input, instructions: c.body.instructions, tools: c.body.tools }));
+    expect(sent(once)).toEqual(sent(whole));
+    const { prefixTokens: a, ...onceFigures } = once.h.strategy.getLastNativeAssessment()!;
+    const { prefixTokens: b, ...wholeFigures } = whole.h.strategy.getLastNativeAssessment()!;
+    expect(a!).toBeLessThan(b!);
+    for (const key of ['suffixReserveTokens', 'lookupReserveTokens', 'outputReserveTokens', 'ceilingTokens', 'configuredLimitTokens'] as const) {
+      expect(onceFigures[key]).toBe(wholeFigures[key]!);
+    }
   }, 60_000);
 });
 

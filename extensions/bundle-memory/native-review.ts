@@ -43,7 +43,16 @@ import { DEFAULT_REVIEW_PROMPTS, type ReviewPrompts } from './review-prompts.js'
 import { createHash } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 import { CompressionWithdrawn, defaultTokenEstimator, type CompileProvenance, type Sequence, type StoredMessage } from '@animalabs/context-manager';
-import type { ContentBlock, NormalizedMessage, NormalizedRequest, NormalizedResponse, RoundReport, YieldingStream } from '@animalabs/membrane';
+import {
+  OPENAI_RESPONSES_ITEMS_METADATA_KEY,
+  OpenAIResponsesFormatter,
+  type ContentBlock,
+  type NormalizedMessage,
+  type NormalizedRequest,
+  type NormalizedResponse,
+  type RoundReport,
+  type YieldingStream,
+} from '@animalabs/membrane';
 import {
   carriesEvery,
   currentPrivateProviderAttempt,
@@ -123,11 +132,53 @@ function textOf(system: unknown): string {
  * Estimated input tokens of an assembled request: system text, tool
  * declarations and every message as serialized JSON, each through the pinned
  * context-manager estimator (prose or dense rate by content).
+ *
+ * `responsesInput`: the request goes out through membrane's
+ * OpenAIResponsesFormatter (coordinator.responsesInput). A block's provider
+ * item then goes out in place of the block's own fields, and once a message
+ * however many blocks share it, so it is counted that way
+ * (responsesMessageTokens). Everything else is counted as without it.
  */
-export function estimateNativeRequestTokens(request: Pick<NormalizedRequest, 'system' | 'tools' | 'messages'>): number {
+export function estimateNativeRequestTokens(
+  request: Pick<NormalizedRequest, 'system' | 'tools' | 'messages'>,
+  options: { responsesInput?: boolean } = {},
+): number {
   let tokens = defaultTokenEstimator(textOf(request.system));
   if (request.tools && request.tools.length > 0) tokens += defaultTokenEstimator(JSON.stringify(request.tools));
-  for (const message of request.messages) tokens += defaultTokenEstimator(JSON.stringify(message));
+  for (const message of request.messages) {
+    tokens += options.responsesInput ? responsesMessageTokens(message) : defaultTokenEstimator(JSON.stringify(message));
+  }
+  return tokens;
+}
+
+const responsesFormatter = new OpenAIResponsesFormatter();
+
+/** The input items membrane's Responses formatter sends for one message holding `content`. */
+function responsesItems(message: NormalizedMessage, content: ContentBlock[]): unknown[] {
+  return responsesFormatter.buildMessages([{ ...message, content }], {
+    participantMode: 'multiuser',
+    assistantParticipant: message.participant,
+  }).messages;
+}
+
+/**
+ * One message as the Responses formatter sends it, as far as its blocks carry
+ * provider items: the formatter's own items for those blocks, each at its own
+ * rate, and the rest of the message (its framing, and every block the
+ * formatter does not send as its item) as serialized JSON. A message that
+ * replays imported items from its metadata is counted whole.
+ */
+function responsesMessageTokens(message: NormalizedMessage): number {
+  const carriers = Array.isArray(message.metadata?.[OPENAI_RESPONSES_ITEMS_METADATA_KEY])
+    ? []
+    : message.content.filter((block) => {
+        const rawItem = (block as { rawItem?: unknown }).rawItem;
+        return typeof rawItem === 'object' && rawItem !== null && responsesItems(message, [block])[0] === rawItem;
+      });
+  if (carriers.length === 0) return defaultTokenEstimator(JSON.stringify(message));
+  const sent = new Set(carriers);
+  let tokens = defaultTokenEstimator(JSON.stringify({ ...message, content: message.content.filter((block) => !sent.has(block)) }));
+  for (const item of responsesItems(message, carriers)) tokens += defaultTokenEstimator(JSON.stringify(item));
   return tokens;
 }
 

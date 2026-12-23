@@ -254,6 +254,12 @@ export class BundleMemoryCoordinator {
   /** Whether the recipe enables the history module, so the agent has `history--search` (set at tool isolation). */
   historySearchAvailable = false;
   /**
+   * Whether the resident's requests go out through membrane's OpenAIResponsesFormatter: the recipe's provider
+   * is one the host always builds it for (set at tool isolation). False while unknown: a block's provider item
+   * is then counted beside the block's own fields (estimateNativeRequestTokens).
+   */
+  responsesInput = false;
+  /**
    * Random identity of this running Host instance, never persisted except
    * inside a plan's journal. A journal naming another one was written by an
    * instance (an earlier process) that no longer holds its writer.

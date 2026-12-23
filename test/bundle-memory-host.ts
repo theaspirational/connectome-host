@@ -112,6 +112,17 @@ export function bundleMemoryNotices(): { webNotices: Map<string, WebNoticeRender
   return { webNotices, homeClasses };
 }
 
+/** The tool isolation and the strategy factory the extension's register() gives the host for `config`. */
+export function loadExtensionApi(config: Record<string, unknown>) {
+  let isolate: Parameters<ExtensionApiCopy['registerToolIsolation']>[0] | undefined;
+  let strategy: Parameters<ExtensionApiCopy['registerStrategy']>[1] | undefined;
+  register({
+    registerRequestGuard() {}, registerToolIsolation(fn) { isolate = fn; }, registerRecipeValidator() {},
+    registerStrategy(_type, factory) { strategy = factory; }, registerModule() {}, registerWebRoute() {}, registerWebNotice() {},
+  }, config);
+  return { isolate: isolate!, strategy: strategy! };
+}
+
 /**
  * The Memory Review hold routes as the extension registers them on the Web
  * UI (review-hold-routes.ts), over `framework` and a Web UI whose basicAuth
