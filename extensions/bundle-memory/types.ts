@@ -508,6 +508,13 @@ export interface NativeReviewConfig {
    * assembled request's estimate is used. The pass's rounds are measured
    * the same way, on the reading held when it opened.
    *
+   * So after a Claude turn that called a tool, the next start and any Review
+   * before it are measured wholly at context-manager's price: the turn's last
+   * call reports its input, but the messages of that call are not shown to
+   * the guard, and an earlier call's reading does not stand in for it. The
+   * next turn's opening call gives a reading again, which holds if that turn
+   * calls no tool.
+   *
    * Ordinary admission (with an AF that asks a strategy's
    * `admitAssembledRequest`): an ordinary turn start measured over
    * floor(70%) of the configured limit is refused before transport; AF parks

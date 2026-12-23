@@ -13927,6 +13927,9 @@ describe.if(HAS_SHARED_ROUND)('a request measured on the last ordinary provider 
     await h.say('And now?');
     expect(starts.at(-1)!.basis).toBeUndefined();
     expect(starts.at(-1)!.actualTokens).toBe(price(h, starts.at(-1)!.request));
+    // That turn called no tool: its call is a reading again.
+    await h.say('Thanks.');
+    expect(starts.at(-1)!.basis).toBe('provider');
   }, 60_000);
 
   test('nothing sent, reserved or capped depends on the measure', async () => {

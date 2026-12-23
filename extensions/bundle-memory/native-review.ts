@@ -138,16 +138,20 @@ export type RequestPricer = Pick<MessageStoreView, 'estimateTokens' | 'getAll'>;
  * What context-manager gives nothing for (a provider item carried as empty
  * text, a block type it does not know, imported provider items) is priced as
  * the text of its JSON, as it prices a tool list (unpricedTokens).
+ *
+ * `stored` is storedReasoning's lookup, which walks the whole history. A
+ * caller that prices many messages against one store state in one go makes it
+ * once and passes it; it is never kept beyond that, as a row may be edited.
  */
 export function estimateNativeRequestTokens(
   request: Readonly<Partial<Pick<NormalizedRequest, 'system' | 'tools' | 'messages'>>>,
   store: RequestPricer,
+  stored: ReadonlyMap<string, ContentBlock> = storedReasoning(request.messages ?? [], store),
 ): number {
   const messages = request.messages ?? [];
   const beside: ContentBlock[] = [];
   if (request.system) beside.push({ type: 'text', text: request.system });
   if (request.tools && request.tools.length > 0) beside.push({ type: 'text', text: JSON.stringify(request.tools) });
-  const stored = storedReasoning(messages, store);
   let tokens = priceOf(beside, store);
   for (const message of messages) {
     const content = message.content.map((block) => stored.get(reasoningCarrier(block) ?? '') ?? block);
@@ -167,10 +171,21 @@ function jsonPrice(value: unknown, store: RequestPricer): number {
   return priceOf([{ type: 'text', text: JSON.stringify(value) }], store);
 }
 
-/** The price of what context-manager counts as nothing in `block` (its parts, for a tool result) though it is sent. */
+/**
+ * The price of what context-manager counts as nothing in `block` (its parts,
+ * for a tool result) though it is sent. A result whose content is neither text
+ * nor a list of blocks (a bare object) breaks the block's type, and
+ * context-manager stores none, but membrane sends one that a request holds,
+ * as its JSON on the OpenAI routes. context-manager prices it at 0 and exports
+ * no mend for it, so its store is asked for the price of the same result with
+ * that JSON as its text: context-manager's own rate for a text result.
+ */
 function unpricedTokens(block: ContentBlock, store: RequestPricer): number {
   if (block.type === 'tool_result') {
-    return Array.isArray(block.content) ? block.content.reduce((sum, part) => sum + unpricedTokens(part, store), 0) : 0;
+    const content: unknown = block.content;
+    if (Array.isArray(content)) return content.reduce<number>((sum, part) => sum + unpricedTokens(part, store), 0);
+    return content == null || typeof content === 'string' ? 0
+      : priceOf([{ ...block, content: JSON.stringify(content) }], store);
   }
   const empty = block.type === 'text' && block.text === '' && !(block as { rawItem?: unknown }).rawItem;
   return empty || priceOf([block], store) > 0 ? 0 : jsonPrice(block, store);
@@ -188,7 +203,7 @@ function reasoningCarrier(block: ContentBlock): string | undefined {
  * the stored block with the tokens its call was billed and leaves the stamp
  * out of the request; context-manager's price of the row is the stamped one.
  */
-function storedReasoning(messages: readonly NormalizedMessage[], store: RequestPricer): ReadonlyMap<string, ContentBlock> {
+export function storedReasoning(messages: readonly NormalizedMessage[], store: RequestPricer): ReadonlyMap<string, ContentBlock> {
   const found = new Map<string, ContentBlock>();
   if (!messages.some((message) => message.content.some((block) => reasoningCarrier(block) !== undefined))) return found;
   for (const row of store.getAll()) {

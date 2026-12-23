@@ -104,6 +104,7 @@ import {
   nativeOpeningFingerprint,
   type CompileRead,
   resolveNativeCeiling,
+  storedReasoning,
   type RequestTokenEstimator,
   type PrivateMainRoundOpenOptions,
   type PrivateRoundDeferral,
@@ -3831,6 +3832,8 @@ export class BundleMemoryStrategy implements ContextStrategy {
       // request material stay beside the rows.
       const copies = new Map(request.messages.map(m => [m.content[0], m]));
       const extras = new WeakMap<StoredMessage, number>();
+      // One walk of the history for all the rows, not one per row; dropped with this call.
+      const reasoning = storedReasoning(request.messages, store);
       for (const row of rows) {
         const first = row.content[0];
         if (!first) continue;
@@ -3838,7 +3841,7 @@ export class BundleMemoryStrategy implements ContextStrategy {
         if (!copy || copy.participant !== row.participant || copy.content.length !== row.content.length ||
             !row.content.every((block, i) => copy.content[i] === block)) continue;
         copies.delete(first);
-        const delta = this.nativeRequestEstimator({ messages: [copy] }) - store.estimateTokens(row);
+        const delta = estimateNativeRequestTokens({ messages: [copy] }, store, reasoning) - store.estimateTokens(row);
         if (delta > 0) extras.set(row, delta);
       }
       this.v1RowExtra = extras;

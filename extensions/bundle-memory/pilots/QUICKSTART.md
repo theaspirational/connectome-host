@@ -147,9 +147,13 @@ Memory Review runs by itself as the native pass in the v1 window
 (`nativeReview` with `enabled`, `v1Window` and `v1AutoStart` all `true`, and
 `readBeforeWrite.enabled: true`): the pass starts when the assembled ordinary
 request reaches 70% of the configured context limit, and, with the idle
-options, while the conversation is idle. A recipe that asks for any other
-Review is refused at load. The earlier options `proactiveReview` (the
-under-budget background Review), `autoReviewOnBlockedRollover`,
+options, while the conversation is idle. The request is measured as the
+provider's reported input for the last ordinary call plus context-manager's
+estimate of what follows it, or, where that reading can't be used, as
+context-manager's estimate of the whole. On Claude, the whole is estimated
+after every turn that called a tool, until a turn is answered without one. A
+recipe that asks for any other Review is refused at load. The earlier options
+`proactiveReview` (the under-budget background Review), `autoReviewOnBlockedRollover`,
 `rolloverKeepRatio` and `rolloverAlertKind` were removed: a recipe that still
 writes one with its old off or default value (`false`, `false`, `0.5`,
 `"bundle-rollover-blocked"`) keeps loading and the option is ignored; any
