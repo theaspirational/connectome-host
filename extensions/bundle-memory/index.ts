@@ -44,6 +44,14 @@ export {
   type InitialBaselineResult,
   type InitialBaselineState,
 } from './initial-baseline.js';
+// Dormant as well (confirmed-reads.ts states the interface, the intended callsites and the deferred routes).
+export {
+  bindConfirmedReads,
+  type ConfirmedNote,
+  type ConfirmedRead,
+  type ConfirmedReads,
+  type NoConfirmedAnswer,
+} from './confirmed-reads.js';
 export { checkCutAt, buildAtomicUnits } from './cut-planner.js';
 export {
   runMemoryReview,
