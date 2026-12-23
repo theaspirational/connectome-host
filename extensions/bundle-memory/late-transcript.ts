@@ -557,10 +557,9 @@ export class LateSourceReader {
     return count;
   }
 
-  /** What still has to be read of the message texts and call inputs cut in the stretch, one text for each. Nothing is served by it. */
-  unreadSaid(): string[] {
-    return [...this.byRef.values()].filter((cut) => cut.stretch && cut.kind !== 'result' && !this.isRead(cut))
-      .map((cut) => cut.text.slice(this.readThrough(cut), cut.to));
+  /** A reader of the same source and bounds that has served nothing: what it serves is not read here. */
+  fresh(): LateSourceReader {
+    return new LateSourceReader([...this.byRef.values()], this.limits);
   }
 
   /**

@@ -116,7 +116,7 @@ import {
   keepTimelineRecords, oldestOutstanding, precedingTimeline, recoveredPage, recoverTimelineRecords, stretchContextText, timelineContextText,
   timelinePageOf, timelineRecordAtCredit, validRecovery, validTimelineRecords, type OutstandingStretch,
 } from './timeline-context.js';
-import { RECORD_OVER_CEILING, recordOnlyPrompt, writeMissingRecord } from './record-recovery.js';
+import { RECORD_OVER_CEILING, RECORD_SOURCE_UNREAD, recordOnlyOpening, recordOnlyPrompt, writeMissingRecord } from './record-recovery.js';
 
 type ReviewMode = 'overflow' | 'native' | 'late';
 
@@ -2448,8 +2448,8 @@ export class BundleMemoryStrategy implements ContextStrategy {
   }
 
   /**
-   * nativeReview.v1Handoff: the oldest stretch without a complete record before the window that stands, or before the
-   * one an owed move starts. Read again only when something it rests on changed. Null: there is none.
+   * nativeReview.v1Handoff: the oldest stretch without a complete record in the chain of the window that stands, or of
+   * the one an owed move starts (OutstandingStretch). Read again only when something it rests on changed. Null: there is none.
    */
   private v1Outstanding(ctx: StrategyContext): OutstandingStretch | null {
     if (!this.v1Continuous) return null;
@@ -5566,8 +5566,8 @@ export class BundleMemoryStrategy implements ContextStrategy {
 
   /**
    * nativeReview.v1GapReview: the oldest gap to review beside the recovery. `outstanding`: a stretch the recovery is
-   * stopped at. Where the record before a gap is missing, that is recovered first, oldest first here too: while the
-   * oldest such stretch waits or has spent its tries, no other one is started. A gap that has its record is still reviewed.
+   * stopped at. Where the record before a gap is missing, that is recovered first, the oldest of that gap's chain: while
+   * the first such stretch waits or has spent its tries, no other one is started. A gap that has its record is still reviewed.
    */
   private v1LateGapDue(ctx: StrategyContext, outstanding: OutstandingStretch | null): V1LateTarget | null {
     if (this.v1TimelineOff || this.v1TimelineFault || this.state.v1Timeline?.skipped) return null;
@@ -5928,10 +5928,11 @@ export class BundleMemoryStrategy implements ContextStrategy {
   }
 
   /**
-   * The source of a late pass. One that recovers a record is given what was said in the stretch uncut wherever the
-   * request then fits the configured context limit, whatever the size a background Gap Review keeps to; else, and for
-   * any other pass, the stretch as late-transcript.ts shortens it. Of that a recovery may read on all the source's own
-   * bound leaves (LATE_TRANSCRIPT_MAX_CHARS): what was said must be read to its end, or there is no record.
+   * The source of a Gap Review. One that recovers a record is given what was said in the stretch uncut wherever the
+   * request then fits the configured context limit, with room for the notes it reads, whatever the size a background Gap
+   * Review keeps to; else, and for any other, the stretch as late-transcript.ts shortens it. Of that a recovery may
+   * read on all the source's own bound leaves (LATE_TRANSCRIPT_MAX_CHARS): what was said must be read to its end, or
+   * there is no record.
    */
   private v1LateSource(input: LateTranscriptInput, recovery: boolean): { source: LateTranscript; allowance: number } {
     const limit = recovery ? this.coordinator.getConfiguredContextLimitTokens() : null;
@@ -5975,13 +5976,6 @@ export class BundleMemoryStrategy implements ContextStrategy {
     };
     if (rows.length === 0) return failed('rows-missing', 'all');
     const span = this.v1TimelineSpan(target.fromSequence, target.throughSequence);
-    const { source, allowance } = this.v1LateSource({
-      ordinal: target.ordinal, fromSequence: target.fromSequence, throughSequence: target.throughSequence,
-      fromAt: span.fromAt, throughAt: span.throughAt, rows, before: [], after: [], later: [], alone: true,
-      preceding: stretchContextText(recovery.preceding, p),
-      estimateTokens: (row) => ctx.messageStore.estimateTokens(row), prompts: p,
-    }, true);
-    if (!source.ok) return failed('source-too-large', 'all');
     // Every request of the pass, with its whole output, stays within the configured context limit, and within a Review
     // ceiling set below it. Where no limit is known no Review starts either.
     const cfg = this.config.nativeReview;
@@ -5989,6 +5983,24 @@ export class BundleMemoryStrategy implements ContextStrategy {
     if (!ceiling.ok) return failed(ceiling.code, 'all');
     const most = Math.min(ceiling.ceilingTokens, ceiling.configuredLimitTokens) -
       effectiveNativeOutputReserveTokens(cfg.outputReserveTokens, V1_LATE_MAX_TOKENS);
+    const fits = (request: Parameters<RequestTokenEstimator>[0]): boolean => this.nativeRequestEstimator(request) <= most;
+    const system = this.coordinator.pack();
+    const instructions = cfg.v1Timeline ? cfg.v1TimelineHandoffInstructions : undefined;
+    const promptOver = (transcript: string): string => recordOnlyPrompt({ transcript, prompts: p,
+      ...(recovery.done ? { done: recovery.done } : {}), ...(instructions !== undefined ? { instructions } : {}) });
+    const input: LateTranscriptInput = {
+      ordinal: target.ordinal, fromSequence: target.fromSequence, throughSequence: target.throughSequence,
+      fromAt: span.fromAt, throughAt: span.throughAt, rows, before: [], after: [], later: [], alone: true,
+      preceding: stretchContextText(recovery.preceding, p),
+      estimateTokens: (row) => ctx.messageStore.estimateTokens(row), prompts: p,
+    };
+    // What was said is cut only where the request that holds all of it does not pass the check every request is sent
+    // by. What is then cut must all be read on, up to the source's own bound (LATE_TRANSCRIPT_MAX_CHARS).
+    const whole = buildLateTranscript({ ...input, whole: true, maxChars: Number.MAX_SAFE_INTEGER });
+    const uncut = whole.ok && fits({ system, messages: [recordOnlyOpening(promptOver(whole.text))] });
+    const source = uncut ? whole : buildLateTranscript(input);
+    if (!source.ok) return failed('source-too-large', 'all');
+    const allowance = lateSourceAllowance(source.text.length, undefined, uncut ? undefined : LATE_TRANSCRIPT_MAX_CHARS);
     const reader = new LateSourceReader(source.cuts, { pageChars: allowance, totalChars: allowance });
     const branch = this.branch;
     const abort = new AbortController();
@@ -6012,18 +6024,14 @@ export class BundleMemoryStrategy implements ContextStrategy {
     this.activeReviewHold = null;
     this.activeReviewYields = true;
     this.coordinator.setReviewInFlight(true);
-    const instructions = this.config.nativeReview.v1Timeline ? this.config.nativeReview.v1TimelineHandoffInstructions : undefined;
     const pass = async (): Promise<void> => {
       const outcome = await writeMissingRecord({
-        membrane: route.membrane, model: route.model, system: this.coordinator.pack(),
-        prompt: recordOnlyPrompt({ transcript: source.text, prompts: p, ...(recovery.done ? { done: recovery.done } : {}),
-          ...(instructions !== undefined ? { instructions } : {}) }),
-        reader, rows: rows.map((row) => row.sequence), maxTokens: V1_LATE_MAX_TOKENS, signal: abort.signal, prompts: p, gate,
-        fits: (request) => this.nativeRequestEstimator(request) <= most,
+        membrane: route.membrane, model: route.model, system, prompt: promptOver(source.text),
+        reader, rows: rows.map((row) => row.sequence), maxTokens: V1_LATE_MAX_TOKENS, signal: abort.signal, prompts: p, gate, fits,
       });
       if (!outcome.ok) {
         return failed(outcome.code, outcome.withdrawn ? 'none'
-          : outcome.code === 'record-source-unread' || outcome.code === RECORD_OVER_CEILING ? 'all' : 'one');
+          : outcome.code === RECORD_SOURCE_UNREAD || outcome.code === RECORD_OVER_CEILING ? 'all' : 'one');
       }
       // Taken only while the stretch still lacks it.
       if (precedingTimeline(this.v1BeforeRow(ctx, target.throughSequence + 1)).kind !== 'missing') return failed('record-already-there', 'none');

@@ -148,7 +148,10 @@ export function precedingTimeline(input: {
   return { kind: 'missing', beforeSequence: last, left };
 }
 
-/** The oldest stretch before a window that has no complete Timeline record. */
+/**
+ * The oldest stretch without a complete Timeline record in a window's chain: back from the window to the last complete
+ * record. One that stands before that record is not in the chain, however old it is.
+ */
 export interface OutstandingStretch {
   /**
    * `record`: a Review credited the stretch, or a Gap Review closed it, and left no record; only the record is written.

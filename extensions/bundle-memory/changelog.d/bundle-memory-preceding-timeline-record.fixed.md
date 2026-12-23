@@ -19,9 +19,12 @@
     full window becomes one recorded gap. The Review that left no record is
     still credited, and the Host logs it.
   - The Host recovers a missing record by itself, with or without
-    `v1GapReview`, while ordinary turns go on. Stretches are taken one at a
-    time, the oldest first, each read from its stored messages with the
-    complete record before it. A stretch a Review credited gets its record and
+    `v1GapReview`, while ordinary turns go on. It takes the window's chain:
+    the stretches without a record between the last complete record and the
+    window, one at a time, the oldest of them first, each read from its
+    stored messages with the complete record before it. A stretch without a
+    record before that last complete one is not in the chain, and the window
+    does not wait for it. A stretch a Review credited gets its record and
     nothing else: that pass has no notes, core memory, searches or tools, and
     moves no credit. A gap gets its Gap Review. The window that waited is then
     reviewed with no new message, and the timeline adds an entry and changes
@@ -29,13 +32,16 @@
   - A stretch gets 5 tries for each window, with pauses from 2 minutes to
     1 hour. Each stretch has its own tries. They are saved before each request,
     so a restart does not reset them; one that a held turn ended does not
-    count. While the oldest stretch without a record waits or has spent its
-    tries, no other record is recovered, also with `v1GapReview`. When recovery
-    stops, the alert `timeline-recovery-stopped` says why.
+    count. While the oldest stretch of the window's chain waits or has spent
+    its tries, no other record is recovered, also with `v1GapReview`. When
+    recovery stops, the alert `timeline-recovery-stopped` says why.
   - A pass that writes only a record sends no request that is over the
     configured context limit, or over a lower `reviewCeilingTokens`, with its
-    output counted. A stretch whose cut parts cannot be read within it is not
-    sent at all (`record-over-ceiling`).
+    output counted. What was said is sent uncut wherever that request fits.
+    Only otherwise is it cut, and the cut parts read on. Where even the
+    shortest such reading does not fit, counted as it would be sent, nothing
+    is sent and the stretch is not tried again in that window (`record-over-ceiling`; or
+    `record-source-unread` where the cut parts are more than one pass may read).
   - A recovered record keeps the ID of the Timeline page its Review wrote. The
     next Review is told that this page does not hold the record.
   - **Known limit:** a gap whose Gap Review sent a note write and did not close

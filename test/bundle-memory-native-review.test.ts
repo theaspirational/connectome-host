@@ -6619,6 +6619,13 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
 
       const late = (h: H) => h.scripted.calls.filter((c) => c.kind === 'late').map((c) => c.request);
       const standing = (h: H) => h.strategy.getV1RecoveryStatus();
+      /** The Host's own estimate of a pass's first request, as it assembled it: without what Membrane puts around it for the provider. */
+      const assembledTokens = (h: H, request: ProviderRequest) => {
+        const [block] = (request.messages as Array<{ content: Array<{ text: string }> }>)[0]!.content;
+        expect(block!.text.startsWith('MemoryReview: ')).toBe(true);
+        return estimateNativeRequestTokens({ system: h.coordinator.pack(),
+          messages: [{ participant: 'MemoryReview', content: [{ type: 'text', text: block!.text.slice('MemoryReview: '.length) }] }] });
+      };
       const operations = (h: H) => h.review.calls.length;
       /** One tick later, with what a recovery pass answers to the next requests. */
       const tickLater = async (h: H, clock: { now: number }, ms: number, ...replies: CompleteReply[]) => {
@@ -6879,7 +6886,7 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
         expect(again.inferenceErrors).toEqual([]);
       }, 120_000);
 
-      test('recovery, a stretch over the configured context limit: no request over it with its output is sent, in no round; where the cut parts that must be read cannot fit, none at all; where they fit, they are read', async () => {
+      test('recovery, a stretch over the configured context limit: no request over it with its output is sent, not one; at the limit exactly the stretch is sent uncut, and its record kept', async () => {
         const { h, clock } = await handoffHarness(PAGES);
         const limit = (tokens: number) => { h.fw.getAgent(AGENT)!.contextBudgetTokens = tokens; };
         const OUTPUT = 16_384;
@@ -6891,13 +6898,14 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
         held.v1LateNotBefore = 0;
         await tickLater(h, clock, 0);
         // The whole stretch uncut, as it is sent where there is room.
-        const whole = estimateNativeRequestTokens(late(h)[0]!) + OUTPUT;
+        const whole = assembledTokens(h, late(h)[0]!) + OUTPUT;
         expect(whole).toBeLessThan(100_000);
         expect(late(h)).toHaveLength(1);
 
         // Over the configured limit; over a lower Review ceiling; no limit known (no Review starts then either).
         const cfg = (h.strategy as unknown as { config: { nativeReview: { reviewCeilingTokens?: number } } }).config.nativeReview;
-        for (const [configured, ceiling, cause] of [[whole - 2_000, undefined, 'record-over-ceiling'], [100_000, whole - 2_000, 'record-over-ceiling'],
+        for (const [configured, ceiling, cause] of [[whole - 1, undefined, 'record-over-ceiling'], [100_000, whole - 1, 'record-over-ceiling'],
+          [whole - 2_000, undefined, 'record-over-ceiling'], [100_000, whole - 2_000, 'record-over-ceiling'],
           [whole - 2_000, 1_000_000, 'record-over-ceiling'], [undefined, undefined, 'configured-limit-unknown']] as const) {
           limit(configured as number);
           cfg.reviewCeilingTokens = ceiling;
@@ -6913,19 +6921,74 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
         }
         delete cfg.reviewCeilingTokens;
 
-        // Room for the stretch and what is read on of it, not for the Host's reserve beside the uncut one.
-        limit(whole + 4_000);
+        // Room for the uncut request and its output, and not a token more.
+        limit(whole);
         saveState(h, (raw) => { delete raw.v1Recovery; });
-        await tickLater(h, clock, V1_RECOVERY_PAUSE_MAX_MS,
-          (request) => text(JSON.stringify({ source: cutRefs(request) })), json({ handoff: 'READ-RECORD' }));
+        await tickLater(h, clock, V1_RECOVERY_PAUSE_MAX_MS, json({ handoff: 'READ-RECORD' }));
         const sent = late(h).slice(1);
-        expect(sent).toHaveLength(2);
-        expect(wireOf(sent[0]!)).toContain('characters omitted');
-        for (const request of sent) expect(estimateNativeRequestTokens(request) + OUTPUT).toBeLessThanOrEqual(whole + 4_000);
+        expect(sent).toHaveLength(1);
+        expect(wireOf(sent[0]!)).toBe(wireOf(late(h)[0]!));
+        expect(wireOf(sent[0]!)).not.toContain('characters omitted');
         expect(records(h)).toEqual([{ throughSequence: h.strategy.getReviewedThroughSequence(), text: 'READ-RECORD', page, pageWithoutRecord: true }]);
         expect(standing(h)).toBeNull();
         expect(h.inferenceErrors).toEqual([]);
       }, 120_000);
+
+      for (const shape of ['log lines in a message', 'log lines in a call input', 'code in a message'] as const) {
+        test(`recovery close to the limit, ${shape}, after a record that is itself long and quoted: under the uncut request with its output nothing is sent and the stretch is not tried again; from there on one request holds the stretch uncut and the whole record before it`, async () => {
+          const OUTPUT = 16_384;
+          const line = shape === 'code in a message' ? (i: number) => `const total${i} = items.filter((item) => item.kind === ${i}).length;\n`
+            : (i: number) => JSON.stringify({ level: 'info', at: i, path: 'C:\\work\\notes', said: 'the "weekly" plan' }) + '\n';
+          // The message of log lines is the whole stretch; the others have prose beside them, which the estimator prices otherwise.
+          const lines = Array.from({ length: shape === 'log lines in a message' ? 1_000 : 500 }, (_, i) => line(i)).join('') + EXCEPTION;
+          const before = `Decided: ${RULE} ` + 'She said "Friday", in C:\\plans. '.repeat(200) + 'END-OF-PREDECESSOR';
+          for (const extra of [0, 1_000, 4_000]) {
+            const { h, clock } = await handoffHarness(PAGES);
+            const limit = (tokens: number) => { h.fw.getAgent(AGENT)!.contextBudgetTokens = tokens; };
+            const held = h.strategy as unknown as { v1LateNotBefore: number };
+            await realWake(h, 'FIRST-TURN: ' + prose(31_000));
+            await reviewNow(h, clock, noChange(before));
+            held.v1LateNotBefore = Number.MAX_SAFE_INTEGER;
+            if (shape === 'log lines in a call input') {
+              h.scripted.ordinaryReplies.unshift(() => [{ type: 'tool_use', id: 'save-1', name: 'files--save', input: { text: lines } }] as ContentBlock[]);
+              await realWake(h, 'SAVE: ' + prose(20_000));
+            } else {
+              await realWake(h, lines);
+              if (shape === 'code in a message') await realWake(h, 'AFTER: ' + prose(20_000));
+            }
+            await reviewNow(h, clock, noChange());
+            expect(standing(h)).toMatchObject({ need: 'record', attempts: 0 });
+            // Measured where there is room; that try gets no answer.
+            held.v1LateNotBefore = 0;
+            await tickLater(h, clock, 0);
+            expect(late(h)).toHaveLength(1);
+            const full = late(h)[0]!;
+            const whole = assembledTokens(h, full) + OUTPUT;
+            expect(times(wireOf(full), before)).toBeGreaterThan(0);
+            expect(wireOf(full)).toContain('LATE-EXCEPTION');
+            expect(wireOf(full)).not.toContain('characters omitted');
+
+            for (const under of extra === 0 ? [1, 250, 2_000] : []) {
+              limit(whole - under);
+              saveState(h, (raw) => { delete raw.v1Recovery; });
+              // Not on the next ticks either.
+              for (let i = 0; i < 3; i++) await tickLater(h, clock, V1_RECOVERY_PAUSE_MAX_MS);
+              expect([under, late(h).length, standing(h)?.standing]).toEqual([under, 1, 'attempts-used']);
+              expect(state(h).v1Recovery).toMatchObject({ tries: [{ attempts: V1_RECOVERY_ATTEMPTS }] });
+            }
+
+            limit(whole + extra);
+            saveState(h, (raw) => { delete raw.v1Recovery; });
+            await tickLater(h, clock, V1_RECOVERY_PAUSE_MAX_MS, json({ handoff: 'CLOSE-RECORD' }));
+            expect([extra, late(h).length]).toEqual([extra, 2]);
+            expect(wireOf(late(h)[1]!)).toBe(wireOf(full));
+            expect(records(h).at(-1)).toMatchObject({ text: 'CLOSE-RECORD' });
+            expect(standing(h)).toBeNull();
+            expect(h.inferenceErrors).toEqual([]);
+            await h.fw.stop();
+          }
+        }, 120_000);
+      }
 
       test('recovery that is interrupted: a Host that ends inside the request has spent the try, keeps nothing of it and takes the stretch again only after the pause; a message is answered beside a pass; a held message ends it, and that try does not count; a record that cannot be saved is not kept', async () => {
         const { h, clock, reopen } = await handoffHarness({ v1Handoff: true, v1Timeline: true });

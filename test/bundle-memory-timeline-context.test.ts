@@ -6,7 +6,7 @@ import {
   validRecovery, validTimelineRecords,
 } from '../extensions/bundle-memory/timeline-context.js';
 import { parseRecordOnly, writeMissingRecord } from '../extensions/bundle-memory/record-recovery.js';
-import { LateSourceReader } from '../extensions/bundle-memory/late-transcript.js';
+import { LateSourceReader, type LateSourceCut } from '../extensions/bundle-memory/late-transcript.js';
 import type { Membrane } from '@animalabs/membrane';
 import type { PersistedTimelineRecord, V1TimelineEntry, V1UnreviewedGap } from '../extensions/bundle-memory/types.js';
 
@@ -150,7 +150,7 @@ describe('recovery of a missing Timeline record', () => {
 
   test('a record over a source with a cut text is taken only once that text was read to its end; a stop before or after a request ends the pass', async () => {
     const cut = { ref: 's3.0', kind: 'text' as const, stretch: true, rows: [3], text: 'x'.repeat(40) + 'EXCEPTION' + 'x'.repeat(40), from: 10, to: 80 };
-    const run = async (replies: string[], options: { total?: number; stopAt?: number; most?: number } = {}) => {
+    const run = async (replies: string[], options: { total?: number; stopAt?: number; most?: number; cuts?: LateSourceCut[] } = {}) => {
       const requests: string[] = [];
       let asked = 0;
       const total = options.total ?? 1_000;
@@ -159,7 +159,7 @@ describe('recovery of a missing Timeline record', () => {
           requests.push(JSON.stringify(request));
           return { content: [{ type: 'text', text: replies.shift() ?? '' }] };
         } } as unknown as Membrane,
-        model: 'm', system: 'pack', prompt: 'P', reader: new LateSourceReader([cut], { pageChars: total, totalChars: total }), rows: [3], maxTokens: 10,
+        model: 'm', system: 'pack', prompt: 'P', reader: new LateSourceReader(options.cuts ?? [cut], { pageChars: total, totalChars: total }), rows: [3], maxTokens: 10,
         signal: new AbortController().signal, prompts: DEFAULT_REVIEW_PROMPTS,
         fits: (request) => JSON.stringify(request.messages).length <= (options.most ?? Number.MAX_SAFE_INTEGER),
         gate: () => (++asked === options.stopAt ? { code: 'ordinary-priority', withdrawn: true } : null),
@@ -171,7 +171,10 @@ describe('recovery of a missing Timeline record', () => {
     expect(read.requests[1]).toContain('s3.0@10');
     expect(read.requests[1]).not.toContain('EXCEPTION');
     expect(read.requests[2]).toContain('EXCEPTION');
-    expect((await run(['{"source":["s3.0@10"]}', '{"handoff":"R"}'], { total: 20 })).outcome).toEqual({ ok: false, code: 'record-source-unread' });
+    // More than the pass may read on: no request, whatever the replies would be.
+    const short = await run(['{"source":["s3.0@10"]}', '{"handoff":"R"}'], { total: 69 });
+    expect([short.outcome, short.requests.length]).toEqual([{ ok: false, code: 'record-source-unread' }, 0]);
+    expect((await run(['{"source":["s3.0@10"]}', '{"handoff":"R"}'], { total: 70 })).outcome).toEqual({ ok: true, record: 'R', pages: 1 });
     expect((await run(['no', 'no'])).outcome).toEqual({ ok: false, code: 'record-reply-invalid' });
     const before = await run(['{"handoff":"R"}'], { stopAt: 1 });
     expect([before.outcome, before.requests.length]).toEqual([{ ok: false, code: 'ordinary-priority', withdrawn: true }, 0]);
@@ -182,15 +185,33 @@ describe('recovery of a missing Timeline record', () => {
     const first = size(read.requests[0]!);
     const doomed = await run(['{"source":["s3.0@10"]}', '{"handoff":"R"}'], { most: first + 60 });
     expect([doomed.outcome, doomed.requests.length]).toEqual([{ ok: false, code: 'record-over-ceiling' }, 0]);
-    // What must be read fits, and the round that reads it is at the ceiling exactly: taken. One less: that round is not sent.
+    // What must be read fits, and the round that reads it is at the ceiling exactly: taken. One less: nothing is sent.
     const exact = await run(['{"source":["s3.0@10"]}', '{"handoff":"R"}']);
     const reading = size(exact.requests[1]!);
     expect((await run(['{"source":["s3.0@10"]}', '{"handoff":"R"}'], { most: reading })).outcome).toEqual({ ok: true, record: 'R', pages: 1 });
     const over = await run(['{"source":["s3.0@10"]}', '{"handoff":"R"}'], { most: reading - 1 });
-    expect([over.outcome, over.requests.length]).toEqual([{ ok: false, code: 'record-reading-over-ceiling' }, 1]);
+    expect([over.outcome, over.requests.length]).toEqual([{ ok: false, code: 'record-over-ceiling' }, 0]);
     // Any later round as well: a long refused reply, before the correction.
     const long = await run(['no ' + 'x'.repeat(5_000), '{"handoff":"R"}'], { most: reading });
     expect([long.outcome, long.requests.length]).toEqual([{ ok: false, code: 'record-reading-over-ceiling' }, 1]);
+
+    // The least reading is counted as its rounds are sent: quotes and backslashes escaped twice, one envelope for each page, 8 refs a round.
+    const many = (count: number, unit: string): LateSourceCut[] => Array.from({ length: count }, (_, i) =>
+      ({ ref: `s3.${i}`, kind: i % 2 ? 'input' as const : 'text' as const, stretch: true, rows: [3], text: unit.repeat(20), from: 4, to: unit.length * 20 - 4 }));
+    const asks = (count: number) => [...Array.from({ length: Math.ceil(count / 8) }, (_, round) =>
+      JSON.stringify({ source: Array.from({ length: Math.min(8, count - round * 8) }, (_, i) => `s3.${round * 8 + i}@4`) })), '{"handoff":"R"}'];
+    for (const [count, unit] of [[1, '{"a":"\\\\b"}\n'], [8, '\\"'], [9, '{"a":"\\\\b"}\n'], [72, 'plain words ']] as const) {
+      const cuts = many(count, unit);
+      const free = await run(asks(count), { total: 100_000, cuts });
+      expect([count, free.outcome, free.requests.length]).toEqual([count, { ok: true, record: 'R', pages: count }, Math.ceil(count / 8) + 1]);
+      const last = size(free.requests.at(-1)!);
+      expect((await run(asks(count), { total: 100_000, cuts, most: last })).outcome).toEqual(free.outcome);
+      const under = await run(asks(count), { total: 100_000, cuts, most: last - 1 });
+      expect([count, under.outcome, under.requests.length]).toEqual([count, { ok: false, code: 'record-over-ceiling' }, 0]);
+    }
+    // One part more than the rounds of a pass can ask for.
+    const rounds = await run(asks(73), { total: 100_000, cuts: many(73, 'plain words ') });
+    expect([rounds.outcome, rounds.requests.length]).toEqual([{ ok: false, code: 'record-source-unread' }, 0]);
   });
 
   test('a recovered record keeps the ID of the page its Review wrote, and says that the page does not hold it; from the state or from the stored timeline alone', () => {

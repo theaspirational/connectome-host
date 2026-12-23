@@ -6,8 +6,9 @@
  * (late-transcript.ts), after the complete record of the stretch before it. A cut part of what was said must be read to
  * its end first, by the same reader a Gap Review has; otherwise there is no record.
  *
- * No request over the ceiling is sent (`fits`), in any round. Each round holds everything before it, so where the cut
- * parts that must be read do not fit beside the first request, not even that one is sent.
+ * No request over the ceiling is sent (`fits`), in any round. Each round holds everything before it, so the reading that
+ * cannot be avoided is laid out first exactly as its rounds would send it (`leastConversation`): where that does not fit,
+ * or cannot reach the end of the cut parts, not even the first request is sent.
  */
 import type { Membrane, NormalizedMessage, NormalizedRequest } from '@animalabs/membrane';
 import type { LateSourceReader } from './late-transcript.js';
@@ -19,6 +20,8 @@ import type { Sequence } from '@animalabs/context-manager';
 export const RECORD_ONLY_MAX_ROUNDS = 10;
 /** The stretch does not fit the ceiling, whatever the replies are: nothing was sent, and another try ends the same way. */
 export const RECORD_OVER_CEILING = 'record-over-ceiling';
+/** What was said cannot be read to its end within the pass's own bounds (characters, rounds), whatever the replies are. */
+export const RECORD_SOURCE_UNREAD = 'record-source-unread';
 const RECORD_ONLY_KEYS = new Set(['handoff', 'incomplete', 'source']);
 
 export type RecordOnlyOutcome =
@@ -49,6 +52,41 @@ export function recordOnlyPrompt(input: {
   ].join('\n\n');
 }
 
+/** The first message of the pass, as it is sent. */
+export function recordOnlyOpening(prompt: string): NormalizedMessage {
+  return { participant: 'MemoryReview', content: [{ type: 'text', text: prompt }] };
+}
+
+/** One reply and what the Host answers, as every later request holds them. */
+function exchange(reply: string, said: string): NormalizedMessage[] {
+  return [{ participant: 'MemoryReviewAssistant', content: [{ type: 'text', text: reply || '(no text)' }] },
+    { participant: 'MemoryReview', content: [{ type: 'text', text: said }] }];
+}
+
+/** The answer to a reply that asks for cut parts. */
+function readAnswer(reader: LateSourceReader, refs: readonly unknown[], p: ReviewPrompts): string {
+  const pages = refs.map((ref) => {
+    const read = reader.page(ref);
+    return JSON.stringify(read.ok ? read.page : { ref: String(ref).slice(0, 80), refused: p.text(`corrections.sourceRefused.${read.why}`) });
+  });
+  return p.text('recordOnly.read', { pages: pages.join('\n') });
+}
+
+/**
+ * The last request of the shortest pass that reads every cut part of what was said to its end: the shortest replies, as
+ * many refs in each as one may hold. Null where the reader's characters or the rounds end before that. `reader` serves nothing.
+ */
+function leastConversation(prompt: string, reader: LateSourceReader, rows: readonly Sequence[], p: ReviewPrompts): NormalizedMessage[] | null {
+  const trial = reader.fresh();
+  const conversation = [recordOnlyOpening(prompt)];
+  for (let round = 1; ; round++) {
+    const refs = trial.unreadIn(rows, true).slice(0, MAX_RBW_SOURCE_REFS);
+    if (refs.length === 0) return conversation;
+    if (round === RECORD_ONLY_MAX_ROUNDS || trial.remainingChars === 0) return null;
+    conversation.push(...exchange(JSON.stringify({ source: refs }), readAnswer(trial, refs, p)));
+  }
+}
+
 export async function writeMissingRecord(options: {
   membrane: Membrane;
   model: string;
@@ -66,14 +104,13 @@ export async function writeMissingRecord(options: {
   gate: () => { code: string; withdrawn: boolean } | null;
 }): Promise<RecordOnlyOutcome> {
   const { reader, prompts: p } = options;
-  const conversation: NormalizedMessage[] = [{ participant: 'MemoryReview', content: [{ type: 'text', text: options.prompt }] }];
+  const conversation: NormalizedMessage[] = [recordOnlyOpening(options.prompt)];
   const stopped = (): RecordOnlyOutcome | null => {
     const stop = options.gate();
     return stop && { ok: false, code: stop.code, ...(stop.withdrawn ? { withdrawn: true as const } : {}) };
   };
-  const unread = reader.unreadSaid();
-  const least: NormalizedMessage[] = unread.length === 0 ? conversation
-    : [...conversation, { participant: 'MemoryReview', content: [{ type: 'text', text: unread.join('\n') }] }];
+  const least = leastConversation(options.prompt, reader, options.rows, p);
+  if (!least) return stopped() ?? { ok: false, code: RECORD_SOURCE_UNREAD };
   if (!options.fits({ messages: least, system: options.system })) return stopped() ?? { ok: false, code: RECORD_OVER_CEILING };
   let corrected = false;
   for (let round = 1; round <= RECORD_ONLY_MAX_ROUNDS; round++) {
@@ -93,8 +130,7 @@ export async function writeMissingRecord(options: {
     const ended = stopped();
     if (ended) return ended;
     const answer = (said: string): void => {
-      conversation.push({ participant: 'MemoryReviewAssistant', content: [{ type: 'text', text: text || '(no text)' }] },
-        { participant: 'MemoryReview', content: [{ type: 'text', text: said }] });
+      conversation.push(...exchange(text, said));
     };
     const reply = parseRecordOnly(text);
     if (reply.kind === 'refused') {
@@ -104,18 +140,14 @@ export async function writeMissingRecord(options: {
       continue;
     }
     if (reply.kind === 'source') {
-      const pages = reply.refs.map((ref) => {
-        const read = reader.page(ref);
-        return JSON.stringify(read.ok ? read.page : { ref: String(ref).slice(0, 80), refused: p.text(`corrections.sourceRefused.${read.why}`) });
-      });
-      answer(p.text('recordOnly.read', { pages: pages.join('\n') }));
+      answer(readAnswer(reader, reply.refs, p));
       continue;
     }
     if (reply.incomplete) return { ok: false, code: 'record-incomplete' };
     // The Host's own fact, whatever the reply says: a record is of the whole stretch or it is none.
     const left = reader.unread();
     if (left.texts + left.inputs > 0) {
-      if (reader.remainingChars === 0) return { ok: false, code: 'record-source-unread' };
+      if (reader.remainingChars === 0) return { ok: false, code: RECORD_SOURCE_UNREAD };
       answer(p.text('recordOnly.unread', { refs: reader.unreadIn(options.rows, true).slice(0, MAX_RBW_SOURCE_REFS).join(', ') }));
       continue;
     }

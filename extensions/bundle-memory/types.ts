@@ -194,7 +194,8 @@ export interface NativeReviewConfig {
    * (`timeline-context-missing`) until that record is there.
    *
    * The Host recovers such records by itself, whether or not v1GapReview is set, while ordinary turns go on: the
-   * stretches without one, oldest first, one at a time, each read whole with the complete record before it. A
+   * stretches without one in the window's chain (back from the window to the last complete record), oldest first, one
+   * at a time, each read whole with the complete record before it. What stands before that record is not in it. A
    * stretch a Review credited gets its record only: that pass has no read, note, core or tool in it, and moves no
    * credit. A gap gets its Gap Review. The tries are bounded for each window and saved (V1_RECOVERY_ATTEMPTS). A
    * gap whose Gap Review sent a write and did not close it is not taken again: it stands, no later stretch is
