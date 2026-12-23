@@ -394,8 +394,10 @@ export interface NativeReviewConfig {
    * A native pass whose private rounds outgrow the room under the Review ceiling folds its older rounds into
    * one note (agent-framework compactPrivateTail with context-manager's compactTranscript), instead of
    * ending at round-exceeds-ceiling, and a round the provider refuses as too long is folded and sent once
-   * more. A note read only in a folded round must be read again before a plan updates it. Such a pass has
-   * no read-call cap and no lookup reserve at its start: maxRounds, the plan size and the ceiling bound it.
+   * more. A note read only in a folded round must be read again before a plan updates it. For such a pass the
+   * read-call cap (maxReadCalls) counts each lookup, not the whole pass, and its start holds room for one such
+   * lookup (oneRoundLookupReserveTokens); maxRounds, the plan size and the ceiling bound the rest. The recipe
+   * check at load still asks for the whole lookup reserve: the installed packages may not be able to fold.
    * Used only where the installed framework and context manager have both functions; elsewhere the option
    * changes nothing. `mode: "ledger"` writes the summary from the Host's pass journal without a model.
    * Absent or `enabled: false`: every pass as before.
@@ -578,7 +580,10 @@ export interface NativeReviewCompactionConfig {
   enabled?: boolean;
   /** Fold when the next round's request plus output reserve passes this share of the ceiling (default 0.85). */
   triggerFraction?: number;
-  /** Rounds kept verbatim at the end of the tail (default 2). */
+  /**
+   * Rounds kept verbatim at the end of the tail (default 2). A request that is over the ceiling with these kept
+   * is folded with fewer, down to none, before the pass stops.
+   */
   keepRecentRounds?: number;
   /** Most folds in one pass (default 3). */
   maxCompactions?: number;

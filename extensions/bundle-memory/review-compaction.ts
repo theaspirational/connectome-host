@@ -120,13 +120,28 @@ export type FoldPrivateTail = (
 export interface NativeReviewCompaction {
   /** Fold when the next round's request plus output reserve passes this share of the ceiling. */
   triggerFraction: number;
-  /** Rounds kept verbatim at the end of the tail. */
+  /** Rounds kept verbatim at the end of the tail; fewer when the request does not fit the ceiling with them. */
   keepRecentRounds: number;
   /** Most folds in one pass. */
   maxCompactions: number;
   fold: FoldPrivateTail;
   /** Whether a failed round was the provider refusing the request as too long. */
   isContextLengthRefusal: (error: unknown) => boolean;
+}
+
+/** Most folds tried for one round (each may be a model call) before the pass goes on to its ceiling check. */
+export const MAX_FOLD_ATTEMPTS = 3;
+
+/**
+ * The kept-round counts to try for a request over the ceiling, most rounds first: `keepRecentRounds`, then fewer
+ * down to none, at most MAX_FOLD_ATTEMPTS of them and the fewest always among them. A count that would fold
+ * nothing (no more rounds than that) is left out, and so is one whose kept rounds alone are over the ceiling
+ * (`fits`), which no summary could mend.
+ */
+export function foldKeepCounts(rounds: number, keepRecentRounds: number, fits: (keep: number) => boolean): number[] {
+  const counts: number[] = [];
+  for (let keep = Math.min(keepRecentRounds, rounds - 1); keep >= 0; keep--) if (fits(keep)) counts.push(keep);
+  return counts.length <= MAX_FOLD_ATTEMPTS ? counts : [...counts.slice(0, MAX_FOLD_ATTEMPTS - 1), counts[counts.length - 1]!];
 }
 
 /** The fixed lead of the note that replaces folded rounds. */

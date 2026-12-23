@@ -9,6 +9,7 @@ import { afterEach, describe, expect, test } from 'bun:test';
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { compactPrivateTail } from '@animalabs/agent-framework';
 import type { StoredMessage } from '@animalabs/context-manager';
 import { Membrane, type ContentBlock, type NormalizedMessage, type NormalizedRequest, type ProviderAdapter } from '@animalabs/membrane';
 import { BundleMemoryCoordinator } from '../extensions/bundle-memory/coordinator.js';
@@ -20,13 +21,16 @@ import {
   COMPACTION_NOTE_LEAD,
   compactionWindowTokens,
   detectPrivateTailCompactor,
+  foldKeepCounts,
   joinHostRuns,
+  MAX_FOLD_ATTEMPTS,
   passJournalSummary,
   renderCompactionNote,
   type CompactedTail,
   type FoldPrivateTail,
   type NativeReviewCompaction,
 } from '../extensions/bundle-memory/review-compaction.js';
+import { defaultLookupReserveTokens, DEFAULT_READ_BEFORE_WRITE_LIMITS, oneRoundLookupReserveTokens } from '../extensions/bundle-memory/review-room.js';
 import { runMemoryReview, type NativeReviewPassOptions } from '../extensions/bundle-memory/review-runner.js';
 
 const AGENT = 'PilotAgent';
@@ -35,7 +39,9 @@ afterEach(() => {
   for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true });
 });
 
-function fakeMemory() {
+const noteText = (id: string, size = 370) => `Synthetic note ${id}. ${'x'.repeat(size)}`;
+
+function fakeMemory(size = 370) {
   const calls: Array<{ op: string; arg: string }> = [];
   const memory: ReviewMemory = {
     async readNote() { return ''; },
@@ -45,7 +51,7 @@ function fakeMemory() {
     },
     async show(id): Promise<ReviewShowResult> {
       calls.push({ op: 'show', arg: id });
-      const content = `Synthetic note ${id}. ${'x'.repeat(370)}`;
+      const content = noteText(id, size);
       return { id, exists: true, content, sha256: digest(content), truncated: false };
     },
     async takesOrigin() { return false; },
@@ -58,7 +64,7 @@ function fakeMemory() {
   return { memory, calls };
 }
 
-function setup(readBeforeWrite: Record<string, unknown> = {}) {
+function setup(readBeforeWrite: Record<string, unknown> = {}, size = 370) {
   const dir = mkdtempSync(join(tmpdir(), 'bm-compaction-'));
   dirs.push(dir);
   const bundlePath = join(dir, 'bundle');
@@ -73,7 +79,7 @@ function setup(readBeforeWrite: Record<string, unknown> = {}) {
     nativeReview: { enabled: true },
   });
   const coordinator = new BundleMemoryCoordinator(config);
-  const fake = fakeMemory();
+  const fake = fakeMemory(size);
   coordinator.reviewMemory = fake.memory;
   // The disk core is the confirmed generation's.
   const dna = coordinator.refreshAndVerifyDna();
@@ -203,7 +209,7 @@ describe('nativeReview.compaction', () => {
       expect(r).toMatchObject({ reason: 'ceiling', method: 'journal', summarySha256: expect.stringMatching(/^[0-9a-f]{64}$/) });
       expect(r.tokensAfter as number).toBeLessThan(r.tokensBefore as number);
     }
-    // Five shows on a read-call cap of 3: a pass that can fold has no read-call cap.
+    // Five shows on a read-call cap of 3: for a pass that can fold the cap counts each lookup.
     expect(s.fake.calls.filter((c) => c.op === 'show')).toHaveLength(5);
     // Every round as sent: the opening prompt first, never two Host messages in a row, and no request over the ceiling.
     for (const tail of sent) {
@@ -217,9 +223,9 @@ describe('nativeReview.compaction', () => {
     const lastTail = sent.at(-1)!;
     expect(JSON.stringify(lastTail[0])).toContain(COMPACTION_NOTE_LEAD.slice(0, 40));
     if (folds.length > 1) expect(folds[1]!.previous).toContain('Pass journal');
-    // No read-call count is offered once the cap is gone.
+    // The cap counts each lookup, and no count of reads left in the pass is offered.
     expect(JSON.stringify(lastTail)).not.toContain('remainingReadCalls');
-    expect(JSON.stringify(sent[0])).toContain('Budget: 12 rounds, 5 hits per search,');
+    expect(JSON.stringify(sent[0])).toContain('Budget: 12 rounds, 3 reads per lookup, 5 hits per search,');
     expect(JSON.stringify(sent[0])).not.toContain(' reads, ');
   }, 30_000);
 
@@ -291,7 +297,290 @@ describe('nativeReview.compaction', () => {
   });
 });
 
+/** Agent-framework's own fold as the strategy binds it, with the Host's journal for its summary. */
+function frameworkFold(calls: number[] = [], summary?: (keep: number) => string): FoldPrivateTail {
+  return async (tail, { keepRecentRounds, previous, journal }) => {
+    calls.push(keepRecentRounds);
+    return await compactPrivateTail(
+      { base: { messages: [], config: { model: 'mock', maxTokens: 64 } } as unknown as NormalizedRequest, complete: async () => { throw new Error('no model call'); } },
+      tail,
+      {
+        compact: async (span, before) => ({ summary: summary?.(keepRecentRounds) ?? journal(span, before), method: 'journal', model: null }),
+        keepHead: 1, keepRecentRounds, roundParticipant: AGENT, noteParticipant: NATIVE_REVIEW_HOST_PARTICIPANT,
+        renderNote: (text) => renderCompactionNote(text),
+        ...(previous ? { previous } : {}),
+      },
+    ) as CompactedTail | null;
+  };
+}
+
+describe('nativeReview.compaction: an early crossing', () => {
+  /** Notes of about 1500 tokens: one lookup round is most of what these ceilings hold beside the opening prompt. */
+  const SIZE = 6_000;
+  const OUTPUT = 500;
+  const UNSEEN = 'were removed before you saw them';
+  const show = (id: string) => lookup(id);
+  const early = (send: PrivateRoundSend, ceiling: number, compaction?: NativeReviewCompaction): NativeReviewPassOptions =>
+    ({ ...native(send, ceiling, compaction), outputReserveTokens: OUTPUT });
+  const compactionsOf = (result: unknown) =>
+    (result as { nativeCompactions?: Array<{ round: number; reason: string; tokensBefore: number; tokensAfter: number; roundsFolded: number; evicted: string[] }> }).nativeCompactions;
+  const sentTokens = (tail: NormalizedMessage[]) => estimate({ messages: tail } as NormalizedRequest) + OUTPUT;
+  const keep2 = (fold: FoldPrivateTail, over: Partial<NativeReviewCompaction> = {}) => compactionOf(fold, { keepRecentRounds: 2, ...over });
+
+  test('two rounds already over the ceiling: fewer rounds are kept, the pass reads on and decides, and no request passes the ceiling with its output reserve', async () => {
+    const ceiling = await firstRequestTokens() + OUTPUT + 2_900;
+    const script = () => [show('notes/a'), show('notes/b'), show('notes/c'), show('notes/d'), noChange];
+    // Without a fold the same script ends at the third request.
+    const plain = scripted(script());
+    expect(await run(setup({ maxReadCalls: 16 }, SIZE), early(plain.send, ceiling))).toMatchObject({ ok: false, nativeBudgetStop: true });
+    expect(plain.sent).toHaveLength(2);
+
+    const s = setup({}, SIZE);
+    const keeps: number[] = [];
+    const { send, sent } = scripted(script());
+    const result = await run(s, early(send, ceiling, keep2(frameworkFold(keeps))));
+    expect(decision(result)).toBe('no_change');
+    expect(s.fake.calls.filter((c) => c.op === 'show').map((c) => c.arg)).toEqual(['notes/a', 'notes/b', 'notes/c', 'notes/d']);
+    // Rounds 3, 4 and 5 fold once each, one round kept; the two configured rounds are never tried, as they cannot fit.
+    expect(keeps).toEqual([1, 1, 1]);
+    expect(compactionsOf(result)!.map((c) => [c.round, c.roundsFolded])).toEqual([[3, 1], [4, 1], [5, 1]]);
+    for (const c of compactionsOf(result)!) {
+      expect(c.tokensBefore).toBeGreaterThan(ceiling);
+      expect(c.tokensAfter).toBe(sentTokens(sent[c.round - 1]!));
+    }
+    for (const tail of sent) expect(sentTokens(tail)).toBeLessThanOrEqual(ceiling);
+    // The newest results reached the model whole, and the opening prompt stands first and unchanged.
+    expect(JSON.stringify(sent[4])).toContain(noteText('notes/d', SIZE));
+    expect(JSON.stringify(sent)).not.toContain(UNSEEN);
+    for (const tail of sent) expect(tail[0]!.content[0]).toEqual(sent[0]![0]!.content[0]!);
+  }, 30_000);
+
+  test('the assembled conversation before the private rounds is sent and left as it was', async () => {
+    const ceiling = await firstRequestTokens() + OUTPUT + 2_950;
+    const s = setup({}, SIZE);
+    const { send } = scripted([show('notes/a'), show('notes/b'), show('notes/c'), noChange]);
+    const options = early(send, ceiling, keep2(frameworkFold()));
+    const frozen: NormalizedMessage[] = [{ participant: 'Owner', content: text('TIMELINE-ENTRY: Thursdays.') }];
+    Object.freeze(frozen[0]!.content); Object.freeze(frozen[0]); Object.freeze(frozen);
+    options.prefix = { ...options.prefix, messages: frozen };
+    const estimated: NormalizedMessage[] = [];
+    options.estimateRequestTokens = (r) => { estimated.push(r.messages[0]!); return estimate(r); };
+    expect((compactionsOf(await run(s, options)) ?? []).length).toBeGreaterThan(0);
+    expect(estimated.every((m) => m === frozen[0])).toBe(true);
+    expect(frozen).toEqual([{ participant: 'Owner', content: text('TIMELINE-ENTRY: Thursdays.') }]);
+  }, 30_000);
+
+  test('one round already over the ceiling: it is folded, the next request says its results were not seen, and a plan on them is refused until they are read', async () => {
+    const ceiling = await firstRequestTokens() + OUTPUT + 1_900;
+    const s = setup({}, SIZE);
+    const keeps: number[] = [];
+    // The first lookup reads two notes, more than fits; read alone, each does.
+    const { send, sent } = scripted([lookup('notes/a', 'notes/b'), update('notes/a'), show('notes/a'), noChange]);
+    const result = await run(s, early(send, ceiling, keep2(frameworkFold(keeps))));
+    expect(keeps[0]).toBe(0);
+    expect(compactionsOf(result)![0]).toMatchObject({ round: 2, reason: 'ceiling', roundsFolded: 1, evicted: ['notes/a', 'notes/b'] });
+    const second = JSON.stringify(sent[1]);
+    expect(sent[1]).toHaveLength(1);
+    expect(second).toContain(UNSEEN);
+    expect(second).toContain('Rounds left, this one included: 11;');
+    expect(second).not.toContain('x'.repeat(100));
+    // Never shown to the model: no write rests on it.
+    expect(result).toMatchObject({ nativeCorrection: 'plan-read-evicted' });
+    expect(s.fake.calls.some((c) => c.op === 'write')).toBe(false);
+    expect(decision(result)).toBe('no_change');
+    for (const tail of sent) expect(sentTokens(tail)).toBeLessThanOrEqual(ceiling);
+  }, 30_000);
+
+  test('a request that still fits is folded only as configured, and a pass under its trigger is sent as without the option', async () => {
+    const roomy = await firstRequestTokens() + OUTPUT + 20_000;
+    const script = () => [show('notes/a'), show('notes/b'), noChange];
+    const without = scripted(script());
+    await run(setup({ maxReadCalls: 16 }, SIZE), early(without.send, roomy));
+    // Past the trigger from the first round on, under the ceiling, with no more than the two kept rounds: nothing to fold.
+    const keeps: number[] = [];
+    const past = scripted(script());
+    const result = await run(setup({}, SIZE), early(past.send, roomy, keep2(frameworkFold(keeps), { triggerFraction: 0.01 })));
+    expect(decision(result)).toBe('no_change');
+    expect(keeps).toEqual([]);
+    expect(compactionsOf(result)).toBeUndefined();
+    expect(past.sent.map((t) => t.length)).toEqual(without.sent.map((t) => t.length));
+    expect(JSON.stringify(past.sent)).toContain(noteText('notes/a', SIZE));
+  }, 30_000);
+
+  test('a fold is measured as assembled: a summary that leaves the request over the ceiling is not used, the tries are bounded, and the pass stops with nothing written', async () => {
+    const ceiling = await firstRequestTokens() + OUTPUT + 5_500;
+    const script = () => [show('notes/a'), show('notes/b'), show('notes/c'), show('notes/d'), noChange];
+    // Too long a summary beside three kept rounds, a short one beside two.
+    const keeps: number[] = [];
+    const { send, sent } = scripted(script());
+    const s = setup({}, SIZE);
+    const result = await run(s, early(send, ceiling, keep2(frameworkFold(keeps, (keep) => (keep === 3 ? 'y'.repeat(9_000) : 'short')), { keepRecentRounds: 3 })));
+    expect(decision(result)).toBe('no_change');
+    expect(keeps).toEqual([3, 2]);
+    expect(compactionsOf(result)).toHaveLength(1);
+    expect(compactionsOf(result)![0]!.roundsFolded).toBe(2);
+    expect(JSON.stringify(sent)).not.toContain('yyyy');
+
+    // Never short enough: at most MAX_FOLD_ATTEMPTS tries for the round, none applied, the ceiling stop as before.
+    const all: number[] = [];
+    const stopped = scripted(script());
+    const t = setup({}, SIZE);
+    const refused = await run(t, early(stopped.send, ceiling, keep2(frameworkFold(all, () => 'y'.repeat(60_000)), { keepRecentRounds: 8 })));
+    expect(refused).toMatchObject({ ok: false, nativeBudgetStop: true });
+    expect(compactionsOf(refused)).toBeUndefined();
+    expect(all).toEqual([3, 2, 0]);
+    expect(all).toHaveLength(MAX_FOLD_ATTEMPTS);
+    expect(t.fake.calls.some((c) => c.op === 'write')).toBe(false);
+  }, 30_000);
+
+  test('an opening request over the ceiling is refused with no fold tried, and maxCompactions still ends the pass', async () => {
+    const first = await firstRequestTokens() + OUTPUT;
+    const keeps: number[] = [];
+    const over = scripted([noChange]);
+    expect(await run(setup({}, SIZE), early(over.send, first - 1, keep2(frameworkFold(keeps))))).toMatchObject({ ok: false, nativeBudgetStop: true });
+    expect(keeps).toEqual([]);
+    expect(over.sent).toEqual([]);
+
+    const s = setup({}, SIZE);
+    const { send, sent } = scripted([...['a', 'b', 'c', 'd', 'e', 'f'].map((n) => show(`notes/${n}`)), noChange]);
+    const result = await run(s, early(send, first + 2_900, keep2(frameworkFold(keeps))));
+    expect(result).toMatchObject({ ok: false, nativeBudgetStop: true });
+    expect(compactionsOf(result)).toHaveLength(3);
+    expect(sent).toHaveLength(5);
+    expect(s.fake.calls.some((c) => c.op === 'write')).toBe(false);
+  }, 30_000);
+
+  test('every check of the round is made again after a fold, used or not: a pass refused meanwhile sends nothing more', async () => {
+    const ceiling = await firstRequestTokens() + OUTPUT + 2_900;
+    for (const summary of ['short', 'y'.repeat(60_000)]) {
+      const s = setup({}, SIZE);
+      let folding = false;
+      const fold = frameworkFold([], () => { folding = true; return summary; });
+      const { send, sent } = scripted([show('notes/a'), show('notes/b'), noChange]);
+      const result = await runMemoryReview(s.coordinator, {
+        messages: s.messages, reviewedThroughSequence: 0, membrane, model: 'mock', estimateTokens: () => 10,
+        revalidateBeforeRead: () => (folding ? { ok: false, reason: 'an ordinary turn waits', withdrawn: true } : { ok: true }),
+        revalidateBeforeWrite: () => ({ ok: true }),
+        native: early(send, ceiling, keep2(fold)),
+      });
+      expect(result).toMatchObject({ ok: false, withdrawn: true, nativeFailureCode: 'revalidation-refused' });
+      expect(sent).toHaveLength(2);
+      expect(s.fake.calls.filter((c) => c.op === 'show')).toHaveLength(2);
+    }
+  }, 30_000);
+
+  test('a second round the provider refuses as too long keeps fewer rounds and is sent again once', async () => {
+    const s = setup({}, SIZE);
+    const { send, sent } = scripted([show('notes/a'), new Error('prompt is too long'), noChange]);
+    const result = await run(s, early(send, 10_000_000, keep2(frameworkFold())));
+    expect(decision(result)).toBe('no_change');
+    expect(compactionsOf(result)).toMatchObject([{ round: 2, reason: 'context-length', roundsFolded: 1 }]);
+    expect(sent).toHaveLength(3);
+    expect(JSON.stringify(sent[2])).toContain(UNSEEN);
+
+    const again = scripted([show('notes/a'), new Error('prompt is too long'), new Error('prompt is too long'), noChange]);
+    expect(await run(setup({}, SIZE), early(again.send, 10_000_000, keep2(frameworkFold())))).toMatchObject({ ok: false, nativeFailureCode: 'round-failed' });
+    expect(again.sent).toHaveLength(3);
+  }, 30_000);
+
+  test('a correction folded away before it was sent is sent all the same', async () => {
+    const first = await firstRequestTokens() + OUTPUT;
+    const s = setup({}, SIZE);
+    // A long reply with no decision in it: its own text is what passes the ceiling.
+    const bad = `Here is what I think. ${'z'.repeat(9_000)}`;
+    const { send, sent } = scripted([show('notes/a'), bad, noChange]);
+    const result = await run(s, early(send, first + 2_400, keep2(frameworkFold())));
+    expect(decision(result)).toBe('no_change');
+    expect((result as { nativeCorrection?: string }).nativeCorrection).toBeString();
+    expect(compactionsOf(result)).toMatchObject([{ round: 3, roundsFolded: 2 }]);
+    const last = JSON.stringify(sent[2]);
+    expect(last).toContain('Your last reply could not be used');
+    expect(last).not.toContain('zzzz');
+    // The lookup's own results were seen in round 2.
+    expect(last).not.toContain(UNSEEN);
+    expect(s.fake.calls.some((c) => c.op === 'write')).toBe(false);
+  }, 30_000);
+
+  test('a lookup asks for at most the reads its room was held for: refused before any read and corrected once', async () => {
+    const wide = lookup('notes/a', 'notes/b', 'notes/c');
+    const s = setup();
+    const { send, sent } = scripted([wide, lookup('notes/a', 'notes/b'), lookup('notes/c', 'notes/d'), noChange]);
+    const result = await run(s, native(send, 10_000_000, keep2(frameworkFold())));
+    expect(decision(result)).toBe('no_change');
+    expect(result).toMatchObject({ nativeCorrection: 'lookup-over-allowance' });
+    expect(JSON.stringify(sent[1])).toContain('the lookup asked for 4 reads, but one lookup may make at most 3 in this pass');
+    // Two lookups of three reads each on a cap of 3.
+    expect(s.fake.calls).toHaveLength(6);
+
+    const t = setup();
+    const twice = scripted([wide, wide]);
+    expect(await run(t, native(twice.send, 10_000_000, keep2(frameworkFold())))).toMatchObject({
+      ok: false, nativeFailureCode: 'lookup-limit', nativeFailureDetail: 'max-reads-per-lookup',
+      nativeLookupLimit: { readCallsUsed: 0, readCallsRequested: 4, maxReadCalls: 3 },
+    });
+    expect(t.fake.calls).toEqual([]);
+  }, 30_000);
+
+  test('a page read in a round that also carries a correction is still known as removed when that round is folded', async () => {
+    const ceiling = await firstRequestTokens() + OUTPUT + 3_100;
+    const s = setup({}, SIZE);
+    const toolUse = { type: 'tool_use', id: 't1', name: 'memory--okfy_show', input: {} } as unknown as ContentBlock;
+    const inner = scripted([show('notes/a'), show('notes/b'), show('notes/c'), update('notes/a')]);
+    let rounds = 0;
+    const send = (async (tail: readonly NormalizedMessage[], consume: never) => {
+      // Round 2 answers the results of notes/a with a tool call: its correction joins those results.
+      if (++rounds === 2) return { kind: 'response', content: [toolUse], fidelity: { established: true, altered: [] } };
+      return inner.send(tail, consume);
+    }) as unknown as PrivateRoundSend;
+    const result = await run(s, early(send, ceiling, keep2(frameworkFold(), { maxCompactions: 8 })));
+    expect(result).toMatchObject({ ok: false, nativeCorrection: 'tool-call-refused', nativeFailureCode: 'plan-read-evicted' });
+    expect(compactionsOf(result)!.flatMap((c) => c.evicted)).toContain('notes/a');
+    expect(s.fake.calls.some((c) => c.op === 'write')).toBe(false);
+  }, 30_000);
+
+  test('an idle delete in favour of a page whose text was folded away is refused', async () => {
+    const ceiling = await firstRequestTokens() + OUTPUT + 6_000;
+    const s = setup({}, SIZE);
+    const removed: string[] = [];
+    Object.assign(s.fake.memory, {
+      takesDelete: async () => true, deleteBases: async () => ({}),
+      remove: async (id: string) => { removed.push(id); return { commit: 'c'.repeat(40) }; },
+    });
+    const plan = JSON.stringify({ action: 'plan', summary: 'merge', candidates: ['meetings'],
+      updates: [{ path: 'notes/d', mode: 'delete', baseSha256: digest(noteText('notes/d', SIZE)), replacedBy: 'notes/a' }] });
+    const { send } = scripted([show('notes/a'), show('notes/b'), show('notes/c'), show('notes/d'), plan, plan]);
+    const result = await run(s, { ...early(send, ceiling, keep2(frameworkFold(), { maxCompactions: 8 })),
+      idleReview: { maxRounds: 12, maxReadCalls: 3, maxPlanUpdates: 4 } });
+    expect(result).toMatchObject({ ok: false, nativeCorrection: 'plan-read-evicted', nativeFailureCode: 'plan-read-evicted' });
+    expect(removed).toEqual([]);
+  }, 30_000);
+});
+
 describe('review-compaction helpers', () => {
+  test('foldKeepCounts: the configured rounds, then fewer, bounded, the fewest always tried', () => {
+    const all = () => true;
+    expect(foldKeepCounts(5, 2, all)).toEqual([2, 1, 0]);
+    expect(foldKeepCounts(2, 2, all)).toEqual([1, 0]);
+    expect(foldKeepCounts(1, 2, all)).toEqual([0]);
+    expect(foldKeepCounts(0, 2, all)).toEqual([]);
+    expect(foldKeepCounts(20, 8, all)).toEqual([8, 7, 0]);
+    expect(foldKeepCounts(5, 3, (keep) => keep < 2)).toEqual([1, 0]);
+    expect(foldKeepCounts(5, 3, () => false)).toEqual([]);
+  });
+
+  test('oneRoundLookupReserveTokens: one lookup at its read cap, never more than the reserve the recipe check asks for', () => {
+    const rbw = DEFAULT_READ_BEFORE_WRITE_LIMITS;
+    const whole = defaultLookupReserveTokens(rbw);
+    expect(whole).toBe(37_120);
+    expect(oneRoundLookupReserveTokens(rbw, whole)).toBe(8 * 4000 + 1024);
+    expect(oneRoundLookupReserveTokens(rbw, 5_000)).toBe(5_000);
+    expect(oneRoundLookupReserveTokens(rbw, 0)).toBe(0);
+    for (const maxRounds of [1, 2, 6, 32]) {
+      const reserve = defaultLookupReserveTokens({ ...rbw, maxRounds });
+      expect(oneRoundLookupReserveTokens(rbw, reserve)).toBeLessThanOrEqual(reserve);
+    }
+  });
+
   test('detectPrivateTailCompactor needs both package functions', () => {
     const fn = () => null;
     expect(detectPrivateTailCompactor({}, {})).toBeNull();

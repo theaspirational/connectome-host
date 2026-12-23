@@ -68,7 +68,7 @@ import { OPERATION_ID_RE, digest as sha256Text } from './okfy.js';
 import type { BundleMemoryCoordinator, NativeReviewPassCode, NativeReviewPassStage } from './coordinator.js';
 import { buildAtomicUnits, checkCutAt, getToolResultIds, getToolUseIds, type CutAtBlocker } from './cut-planner.js';
 import { isPrivateAttemptViewSupported } from './host-private-attempts.js';
-import { effectiveNativeOutputReserveTokens } from './review-room.js';
+import { effectiveNativeOutputReserveTokens, oneRoundLookupReserveTokens } from './review-room.js';
 import { fitLookupLimits, type LookupLimits } from './lookup-room.js';
 import {
   REVIEW_FAILED_KIND,
@@ -413,7 +413,7 @@ export interface NativeReviewAssessment {
   startHeadroomTokens?: number;
   ceilingTokens?: number;
   configuredLimitTokens?: number;
-  /** An idle start: the rounds and read calls its lookup reserve was sized for. */
+  /** An idle start: the rounds and read calls its lookup reserve was sized for (with `compaction`: read calls of each lookup). */
   lookupLimits?: { maxRounds: number; maxReadCalls: number };
   /** An idle start: the wider v1IdleReview limits the room could not hold. */
   lookupLimitsNarrowedFrom?: { maxRounds: number; maxReadCalls: number };
@@ -3136,9 +3136,13 @@ export class BundleMemoryStrategy implements ContextStrategy {
         // only the compile's provenance can, see proveNativeExposure).
         const prefix = opening.base;
         // nativeReview.compaction: this pass can fold its private tail only where the installed packages and
-        // this opening (its `complete`) allow it. Such a pass needs no lookup reserve at its start.
+        // this opening (its `complete`) allow it. Such a pass gets back the room of earlier lookups, so it holds
+        // room for one lookup at a time; any other pass holds room for all of them.
         const fold = this.nativeFoldFor(cfg, opening, prefix, configuredLimitTokens);
-        const lookupReserveTokens = fold ? 0 : cfg.lookupReserveTokens;
+        const readLimits = this.coordinator.config.readBeforeWrite;
+        const lookupReserveTokens = fold && readLimits.enabled
+          ? oneRoundLookupReserveTokens(readLimits, cfg.lookupReserveTokens)
+          : cfg.lookupReserveTokens;
         // The content the proof binds to, before any round is sent.
         const openedFingerprint = nativeOpeningFingerprint(prefix.messages, opening.compiled);
         // Review ceiling: the configured limit, or the recipe's explicit
@@ -3261,21 +3265,31 @@ export class BundleMemoryStrategy implements ContextStrategy {
             view = smaller;
             continue;
           }
-          if ((autoStart === 'idle-window-fill' || autoStart === 'idle-cache-ttl' || autoStart === 'idle-quiet') && !fold) {
+          if ((autoStart === 'idle-window-fill' || autoStart === 'idle-cache-ttl' || autoStart === 'idle-quiet')) {
             // An idle start is optional: it begins only with room for the
             // lookups it may make. Its reserve is sized from the limits it
             // runs with (v1IdleReview, else the ordinary ones), and wider
             // limits are narrowed to what the room under the ceiling holds,
             // so the pass is not cut off mid-way at round-exceeds-ceiling.
+            // A pass that can fold (nativeReview.compaction) is sized the same way for one lookup: its read
+            // calls are those of each lookup, and its rounds need no room of their own, so they stay as asked.
             // Native Review requires Read-Before-Write (resolveNativeReview), so its caps are set here.
-            const rbw = this.coordinator.config.readBeforeWrite;
-            const fit = rbw.enabled && fitLookupLimits({
+            const rbw = readLimits;
+            const wide = cfg.v1IdleReview;
+            const sized = rbw.enabled && fitLookupLimits({
               roomTokens: ceiling.ceilingTokens - startTokens,
-              ordinary: rbw,
-              ordinaryReserveTokens: cfg.lookupReserveTokens,
-              ...(cfg.v1IdleReview ? { widened: cfg.v1IdleReview } : {}),
-              ...(cfg.v1IdleReview?.maxShowChars !== undefined ? { widenedShowChars: cfg.v1IdleReview.maxShowChars } : {}),
+              ordinary: fold ? { ...rbw, maxRounds: 2 } : rbw,
+              ordinaryReserveTokens: lookupReserveTokens,
+              ...(wide ? { widened: fold ? { ...wide, maxRounds: 2 } : wide } : {}),
+              ...(wide?.maxShowChars !== undefined ? { widenedShowChars: wide.maxShowChars } : {}),
             });
+            const passRounds = rbw.enabled ? (wide ?? rbw).maxRounds : 0;
+            const fit = sized && fold
+              ? {
+                  ...sized, maxRounds: passRounds,
+                  ...(sized.narrowedFrom ? { narrowedFrom: { ...sized.narrowedFrom, maxRounds: passRounds } } : {}),
+                }
+              : sized;
             if (!fit) {
               // No alert: the context start still reviews this window when it
               // fills. The same assessment key is not assessed again.

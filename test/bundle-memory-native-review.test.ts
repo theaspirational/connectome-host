@@ -2480,6 +2480,19 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
       .toEqual(['released']);
   }, 60_000);
 
+  test('nativeReview.compaction: the assessment holds one lookup of the ordinary read cap, or the smaller configured reserve; without it, all of them', async () => {
+    for (const [nativeReview, reserve] of [[{}, 37_120], [{ compaction: { enabled: true, mode: 'ledger' } }, 33_024],
+      [{ compaction: { enabled: true, mode: 'ledger' }, lookupReserveTokens: 5_000 }, 5_000]] as const) {
+      const h = await harness({ nativeReview });
+      await h.say('We now meet on Thursdays.');
+      h.scripted.completeReplies.push(json({ action: 'no_change', summary: 'nothing durable', candidates: [] }));
+      await h.strategy.triggerMemoryReview();
+      await h.fw.runUntilIdle();
+      expect(h.strategy.getLastNativeAssessment()).toMatchObject({ due: true, trigger: 'manual', lookupReserveTokens: reserve });
+      await h.fw.stop();
+    }
+  }, 60_000);
+
   describe('native core creation with unrelated notes hits', () => {
     const path = 'core/meetings/schedule';
     const candidate = 'Weekly meeting schedule';
@@ -9311,6 +9324,54 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
         }, 120_000);
       });
 
+      describe('nativeReview.compaction: an idle start holds room for one lookup, and reads what that room was sized for', () => {
+        const COMPACTION = { enabled: true, mode: 'ledger' };
+        /** One lookup of `reads` calls at `showChars` a page, as the ordinary caps size it. */
+        const oneLookup = (reads: number, showChars: number = DEFAULT_READ_BEFORE_WRITE_LIMITS.maxShowChars) => reads * Math.ceil(showChars / 2) + 1024;
+        async function start(extra: Record<string, unknown>) {
+          const { h, clock } = await earlyHarness({ lookupReserveTokens: undefined, v1IdleReview: PROFILE, ...extra }, { readBeforeWrite: ORDINARY });
+          seedTopics(h);
+          await realWake(h, HISTORY);
+          clock.now += 31_000;
+          const asked: Array<number | undefined> = [];
+          const show = h.review.memory.show!.bind(h.review.memory);
+          h.review.memory.show = async (id, opts) => { asked.push(opts?.maxChars); return show(id, opts); };
+          h.scripted.completeReplies.push(lookupTopics(1), NO_CHANGE);
+          await h.fw.maintenanceTick();
+          await h.fw.runUntilIdle();
+          const a = h.strategy.getLastNativeAssessment()!;
+          await h.fw.stop();
+          return { h, a, asked, startTokens: (a.prefixTokens ?? 0) + (a.suffixReserveTokens ?? 0) + (a.outputReserveTokens ?? 0) };
+        }
+
+        test('with room, the idle rounds stay and its reads count each lookup; with less, fewer reads a lookup; one token short of the ordinary lookup, no start', async () => {
+          const full = await start({ compaction: COMPACTION, reviewCeilingTokens: 200_000 });
+          expect(full.a).toMatchObject({ due: true, compaction: true, lookupReserveTokens: oneLookup(8), lookupLimits: { maxRounds: 6, maxReadCalls: 8 } });
+          expect(full.a.lookupLimitsNarrowedFrom).toBeUndefined();
+          expect(sentText(full.h, 0)).toContain('Budget: 6 rounds, 8 reads per lookup,');
+
+          const [some, least, short] = await Promise.all([oneLookup(5) + 100, oneLookup(2), oneLookup(2) - 1].map((room) =>
+            start({ compaction: COMPACTION, reviewCeilingTokens: full.startTokens + room })));
+          expect(some!.a).toMatchObject({ due: true, lookupReserveTokens: oneLookup(5), lookupLimits: { maxRounds: 6, maxReadCalls: 5 },
+            lookupLimitsNarrowedFrom: { maxRounds: 6, maxReadCalls: 8 } });
+          expect(sentText(some!.h, 0)).toContain('Budget: 6 rounds, 5 reads per lookup,');
+          expect(least!.a).toMatchObject({ due: true, lookupReserveTokens: oneLookup(2), lookupLimits: { maxRounds: 6, maxReadCalls: 2 } });
+          expect(short!.a).toMatchObject({ due: false, reason: 'idle-lookup-room' });
+          expect(reviewRequests(short!.h)).toEqual([]);
+          expect(short!.h.notices.filter((n) => n.kind === NATIVE_REVIEW_BUDGET_ALERT_KIND)).toEqual([]);
+        }, 120_000);
+
+        test('the wider page read is used only where its lookup has room', async () => {
+          const wide = { compaction: COMPACTION, v1IdleReview: { ...PROFILE, maxShowChars: 32_000 } };
+          const full = await start({ ...wide, reviewCeilingTokens: 300_000 });
+          expect(full.asked).toEqual([32_000]);
+          expect(full.a).toMatchObject({ lookupShowChars: 32_000, lookupReserveTokens: oneLookup(8, 32_000) });
+          const tight = await start({ ...wide, reviewCeilingTokens: full.startTokens + oneLookup(2, 32_000) - 1 });
+          expect(tight.asked).toEqual([DEFAULT_READ_BEFORE_WRITE_LIMITS.maxShowChars]);
+          expect(tight.a).toMatchObject({ due: true, lookupShowChars: 8_000, lookupShowCharsNarrowedFrom: 32_000 });
+        }, 120_000);
+      });
+
       test('a pass asked for at the full context, on the same recipe, has neither the guidance nor the limits', async () => {
         const { h } = await earlyHarness({ v1IdleReview: PROFILE }, { readBeforeWrite: ORDINARY });
         seedTopics(h);
@@ -9708,6 +9769,53 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
       expect(contents.get(writes[2]!)).toContain('title: "Idle Review: record correction"');
       expect((h.strategy.getV1Timeline()[1] as V1TimelineCredited).writes.map((w) => w.path)).toEqual(['notes/meetings', writes[2]]);
     });
+
+    test('nativeReview.compaction: an idle pass whose third request crosses the ceiling folds and is credited once; the ordinary context it opened with and the earlier timeline entry stay as they were', async () => {
+      const topics = [1, 2, 3, 4].map((n) => `notes/topic-${n}`);
+      const lookups = topics.map((id) => json({ action: 'lookup', summary: 's', candidates: ['topics'], queries: [{ text: 'topics' }], shows: [id] }));
+      const scene = async (extra: Record<string, unknown>, ...replies: CompleteReply[]) => {
+        const { h, clock } = await timelineHarness({ v1Timeline: true, ...extra });
+        const outcomes = outcomesOf(h);
+        for (const id of topics) h.review.seed(id, `Body of ${id}. ${'y '.repeat(12_000)}\n`);
+        await realWake(h, 'ONE: ' + prose(31_000));
+        await pass(h, clock, noChange(NOTE));
+        const earlier = structuredClone(h.strategy.getV1Timeline());
+        await realWake(h, 'TWO: ' + prose(31_000));
+        const first = reviewRequests(h).length;
+        await pass(h, clock, ...replies);
+        const a = h.strategy.getLastNativeAssessment()!;
+        return { h, outcomes, earlier, sent: reviewRequests(h).slice(first), last: h.cm.getAllMessages().at(-1)!,
+          startTokens: a.prefixTokens! + a.suffixReserveTokens! + a.outputReserveTokens! };
+      };
+      const { startTokens, h: measured } = await scene({}, noChange(NOTE));
+      await measured.fw.stop();
+      const ceiling = { reviewCeilingTokens: startTokens + 10_000 };
+
+      // Without the fold the same pass ends before its third request.
+      const plain = await scene(ceiling, ...lookups, noChange(NOTE));
+      expect(plain.outcomes).toHaveLength(2);
+      expect(plain.outcomes[1]).not.toBe('credited');
+      expect(plain.sent).toHaveLength(2);
+      await plain.h.fw.stop();
+
+      const { h, outcomes, earlier, sent, last } = await scene({ ...ceiling, compaction: { enabled: true, mode: 'ledger', maxCompactions: 4 } }, ...lookups, noChange(NOTE));
+      expect(outcomes).toEqual(['credited', 'credited']);
+      expect(sent).toHaveLength(5);
+      expect(JSON.stringify(sent[2])).toContain('Host note (compaction)');
+      expect(h.review.calls.filter((c) => c.op === 'show').map((c) => c.arg)).toEqual(topics);
+      // The base: everything before the Review prompt, which is the last message of the first request.
+      const base = (r: ProviderRequest) => JSON.stringify((r.messages as unknown[]).slice(0, (sent[0]!.messages as unknown[]).length - 1));
+      for (const r of sent) expect(base(r)).toBe(base(sent[0]!));
+      expect(base(sent[0]!)).toContain('TIMELINE-ONE');
+      const timeline = h.strategy.getV1Timeline();
+      expect(timeline).toHaveLength(2);
+      expect(timeline.slice(0, 1)).toEqual(earlier);
+      expectTiled(h);
+      expect(h.strategy.getReviewedThroughSequence()).toBe(last.sequence);
+      expect(h.review.writes).toEqual([]);
+      expect(h.notices.filter((n) => n.kind === NATIVE_REVIEW_BUDGET_ALERT_KIND)).toEqual([]);
+      await h.fw.stop();
+    }, 120_000);
 
     test('v1TimelineFiles: a page the store refuses leaves the no_change uncredited', async () => {
       const { h, clock } = await timelineHarness({ v1Timeline: true, v1TimelineFiles: true });

@@ -40,6 +40,20 @@ export function defaultLookupReserveTokens(rbw: {
 }
 
 /**
+ * nativeReview.compaction: the lookup reserve of a pass that can fold its private rounds. Folding gives back
+ * the room of earlier lookups, so the pass holds room for one lookup at a time: `maxReadCalls` reads (such a
+ * pass's cap per lookup) and one echoed step. Never more than the reserve the pass would hold without folding
+ * (`lookupReserveTokens`, as configured or derived), which is the figure the recipe validator checks: a recipe
+ * it admits always holds this one too.
+ */
+export function oneRoundLookupReserveTokens(
+  rbw: { maxReadCalls: number; maxQueryTokens: number; maxShowChars: number },
+  lookupReserveTokens: number,
+): number {
+  return Math.min(lookupReserveTokens, defaultLookupReserveTokens({ ...rbw, maxRounds: 2 }));
+}
+
+/**
  * The output reserve a native pass holds, as the strategy computes it: never
  * below the request's own reply allowance (its maxTokens, sent unchanged); a
  * larger configured reserve adds headroom; without an allowance the

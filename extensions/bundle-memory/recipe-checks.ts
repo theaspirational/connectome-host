@@ -113,7 +113,9 @@ const plainTokenFigure = (value: unknown): value is number =>
  *   own reply allowance, agent.maxTokens (else the Host default), as the
  *   strategy computes it;
  * - lookup: nativeReview.lookupReserveTokens, else derived from the
- *   Read-Before-Write caps;
+ *   Read-Before-Write caps. With nativeReview.compaction too: a pass that
+ *   folds holds a part of it (oneRoundLookupReserveTokens), one that cannot
+ *   (the installed packages decide, at runtime) holds all of it;
  * - ceiling: nativeReview.reviewCeilingTokens, else contextBudgetTokens.
  *
  * Equal fits. A recipe over it is refused at load, naming every figure.

@@ -432,6 +432,11 @@ const specs: Record<string, ReviewPromptSpec> = {
       `Nothing was read or written. {what}, as the protocol says: ${NO_PROSE} ${ROUNDS_LEFT}`,
     vars: ['requested', 'readsLeft', 'what', 'roundsLeft'],
   },
+  'corrections.lookupPerRound': {
+    text: `${COULD_NOT}the lookup asked for {requested} reads, but one lookup may make at most {readsLeft} in this pass. ` +
+      `Nothing was read or written. {what}, as the protocol says: ${NO_PROSE} ${ROUNDS_LEFT}`,
+    vars: ['requested', 'readsLeft', 'what', 'roundsLeft'],
+  },
   'corrections.lookupAllowanceSome': {
     text: `${REPLY_JSON}: a lookup of at most {readsLeft} reads in all (queries and shows together), or no_change or plan`,
     vars: ['readsLeft'],
@@ -589,6 +594,12 @@ const specs: Record<string, ReviewPromptSpec> = {
       'updates it: the Host refuses such an update.\n\n{summary}',
     vars: ['summary'],
     required: ['{summary}'],
+  },
+  'compaction.unseen': {
+    text: 'Host note (compaction): the results of your last lookup did not fit in this pass and were removed before you saw them; ' +
+      'the summary above only lists what it searched and read. Ask again for what you still need, fewer pages at a time, or decide ' +
+      'without it. Rounds left, this one included: {roundsLeft}; the last one must be no_change or plan.',
+    vars: ['roundsLeft'],
   },
 };
 
