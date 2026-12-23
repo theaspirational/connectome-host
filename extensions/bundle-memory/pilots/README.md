@@ -1126,13 +1126,19 @@ refused with a fixed code, never followed or repaired:
   `sessions.json` the Host would migrate it into `sessions/<new id>` at
   start; the preflight refuses it (`legacy-store`, `migrationPending`) and
   migrates nothing.
-- `sessions.json` is absent, or a regular file (a symlink, FIFO, socket,
-  device or directory is refused without being opened or followed:
+- `sessions.json` is absent on a fresh install, or a single-link regular file
+  (a symlink, hard link, FIFO, socket, device or directory is refused
+  without being opened or followed:
   `session-index-not-regular`; it is opened with `O_NOFOLLOW` and
   `O_NONBLOCK` and accepted only if `fstat` shows the same regular file),
   and a readable index whose session ids (the active one, the keys and each
   entry's `id`) are single plain path components
-  (`session-index-unreadable`, `session-id-not-plain`).
+  (`session-index-unreadable`, `session-id-not-plain`). The index must
+  select a store with a plain `MANIFEST` and every key must match its entry.
+  The check refuses unindexed session data other than reserved staging
+  directories, resident state without its session roots, collisions and
+  pending installation (`session-layout-refused`). Finish a pending first
+  start with the same Host bundle. This is a layout check, not a store open.
 
 The verdict is a snapshot of stable files of an immutable prepared build. It
 re-reads the layout (the index text and the inode and type of every entry

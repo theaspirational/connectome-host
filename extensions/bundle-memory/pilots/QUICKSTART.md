@@ -109,7 +109,9 @@ regular file (the last two may be absent); a FIFO, symlink, directory, device
 or socket there is refused at once, not read. It refuses a data directory
 outside the supported layout: plain directories and regular files under
 `sessions/` (no symlink, FIFO, socket or device; nothing there is opened),
-`sessions.json` absent or a regular file, no legacy `store`.
+no legacy `store`, and either a fresh install or a single-link regular
+`sessions.json` with matching ids and an installed selected store. Finish
+any pending first start with the same Host bundle before preflight.
 
 ## 3. Offline smoke run (zero cost, no API keys)
 

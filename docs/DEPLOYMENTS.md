@@ -133,6 +133,15 @@ wake or a user turn.
 
 **Moving a resident off heartbeat-mcpl.** The heartbeat is now part of agent-framework, as `modules.heartbeat`. A recipe that turns it on can't also name `mcpServers.heartbeat`. The host refuses such a recipe at load, since both would wake the agent, and their tools share the names `heartbeat--…`. To move a resident over, replace its `mcpServers.heartbeat` with `"heartbeat": { "importFrom": { "configPath": "<its HEARTBEAT_CONFIG_FILE>", "remindersPath": "<its HEARTBEAT_REMINDERS_FILE>" } }` under `modules`. The first start that finds no heartbeat state of the framework's own then brings the server's schedule and reminders along. Once the framework has kept its own state, it reads that state and imports nothing. The resident's wake rules for `source: "heartbeat"` keep applying, since the framework's ticks and reminders reach the gate as the server's pushes did ([ATTENTION-AND-GATING.md](./ATTENTION-AND-GATING.md)).
 
+**Session storage.** Provision `DATA_DIR` for installed or supervised starts.
+A standalone Host can create its own data directory and, under its working
+directory, private missing parents. Use plain directories for `sessions/`
+and the active store, not symlinks. Check mounts before starting: the Host
+refuses unindexed session data or signs of a prior resident such as
+`heartbeat.json` without session roots, but cannot distinguish a completely
+missing resident from a new install. Recipes, launch logs and unrelated
+service files alone do not prevent a first start.
+
 **Logs and observability** (below, `data/` is `DATA_DIR`, by default `./data`
 under the working directory):
 - The discord-mcpl debug log is `data/discord-mcpl-debug.log`. It holds incoming
@@ -752,10 +761,17 @@ while a clone installs from its tag's `bun.lock`. So:
     installs its closed Chronicle from a reserved `sessions/.new-<id>`
     directory. Only a pending creation in `sessions.json` authorizes that
     move; an interrupted start can leave other such directories, which the
-    Host neither opens nor removes. Mount the store's volume if it isn't
-    mounted. The copy that you took before the audit doesn't hold the store on
-    that volume. So copy what each agent keeps again, and then run the audit
-    again. Restore a missing selected store before starting.
+    Host neither opens nor removes. For `/session new` the old selection
+    stays in force while the Host stages and installs the new store, then
+    lists it as inactive. Only the switch selects it. Interruption can leave
+    an unlisted store under its final name too; it isn't adopted or reused.
+    An older Host could select a session before making its store. With no
+    pending binding the Host cannot tell this from loss, so it refuses both.
+    It also refuses conflicting ids rather than choosing between an index
+    key and its entry. Mount the store's volume if it isn't mounted. The copy
+    that you took before the audit doesn't hold the store on that volume.
+    So copy what each agent keeps again, and then run the audit again.
+    Restore a missing selected store before starting.
     Otherwise, each line that says `refused`, or that starts `Couldn't audit`,
     names a store or a directory that the new version didn't open, and why. Then
     go back, below, which restores the copy. A store that lies outside its data

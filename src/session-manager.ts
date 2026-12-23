@@ -146,7 +146,7 @@ export class SessionManager {
   // An existing index can only be edited from a matching, settled snapshot.
   private snapshots = new WeakMap<SessionIndex, Buffer>();
 
-  constructor(dataDir: string) {
+  constructor(dataDir: string, private readonly installStore?: (session: SessionMeta, index: SessionIndex) => void) {
     this.dataDir = dataDir;
     this.indexPath = join(dataDir, 'sessions.json');
     this.sessionsDir = join(dataDir, 'sessions');
@@ -251,9 +251,14 @@ export class SessionManager {
       lastAccessedAt: now,
     };
 
-    // Not the store directory itself: a start refuses a store directory that
-    // is there and holds no store (noStoreRefusal).
-    mkdirSync(this.sessionsDir, { recursive: true, mode: PRIVATE_DIR_MODE });
+    // The running Host installs a closed store before publishing this
+    // entry. Importers manage their own stores and only need the parent.
+    if (this.installStore) {
+      try { this.installStore(session, index); }
+      catch (error) { throw new SessionIndexSaveError(false, error); }
+    } else {
+      mkdirSync(this.sessionsDir, { recursive: true, mode: PRIVATE_DIR_MODE });
+    }
 
     index.sessions[id] = session;
     if (select) index.activeSessionId = id;

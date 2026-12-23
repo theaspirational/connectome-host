@@ -47,6 +47,9 @@ const {
 const { agentOverlayPath } = await hostModule('src/update/agent-overlay-path.ts') as {
   agentOverlayPath(cwd: string, env: NodeJS.ProcessEnv): string;
 };
+const { checkPreflightLayout } = await hostModule('src/session-layout.ts') as {
+  checkPreflightLayout(data: string, index?: unknown): void;
+};
 const { parseHandWrittenJson } = await hostModule('src/hand-written-json.ts') as { parseHandWrittenJson(text: string): unknown };
 
 /**
@@ -266,8 +269,8 @@ const isPlainComponent = (id: unknown): id is string =>
  */
 function readRegularIndex(indexPath: string, st: ReturnType<typeof lstatSync> & object):
   { text: string } | { problem: Refusal } {
-  const notRegular = () => ({ problem: new Refusal('session-index-not-regular', `${indexPath} is not a regular file`) });
-  if (!st.isFile()) return notRegular();
+  const notRegular = () => ({ problem: new Refusal('session-index-not-regular', `${indexPath} is not a single-link regular file`) });
+  if (!st.isFile() || st.nlink !== 1) return notRegular();
   let fd: number;
   try {
     fd = openSync(indexPath, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
@@ -277,7 +280,7 @@ function readRegularIndex(indexPath: string, st: ReturnType<typeof lstatSync> & 
   }
   try {
     const opened = fstatSync(fd);
-    if (!opened.isFile() || opened.ino !== st.ino || opened.dev !== st.dev) return notRegular();
+    if (!opened.isFile() || opened.nlink !== 1 || opened.ino !== st.ino || opened.dev !== st.dev) return notRegular();
     return { text: readFileSync(fd, 'utf8') };
   } catch (err) {
     return { problem: new Refusal('session-index-unreadable', `${indexPath} cannot be read: ${messageOf(err)}`) };
@@ -310,12 +313,12 @@ function inspectLayout(dataDir: string): { problem?: Refusal; snapshot: string }
       (migrationPending ? ' and the Host would migrate it into sessions/ at start' : '') + `; ${why}`, { migrationPending });
   }
   let indexText = '';
+  let index: unknown;
   const indexStat = lstatSync(indexPath, { throwIfNoEntry: false });
   if (indexStat) {
     const read = readRegularIndex(indexPath, indexStat);
     if ('problem' in read) return { problem: read.problem, snapshot: '' };
     indexText = read.text;
-    let index: unknown;
     try {
       index = JSON.parse(indexText);
     } catch (err) {
@@ -336,7 +339,17 @@ function inspectLayout(dataDir: string): { problem?: Refusal; snapshot: string }
   }
   const sessions = join(dataDir, 'sessions');
   const stat = lstatSync(sessions, { throwIfNoEntry: false });
-  if (!stat) return { snapshot: `${indexText}\0absent` };
+  // Use only the snapshot read through readRegularIndex, never reopen the
+  // index by path. Keep the more specific tree diagnostics below.
+  const checked = (snapshot: string) => {
+    try {
+      checkPreflightLayout(dataDir, index);
+      return { snapshot };
+    } catch (error) {
+      return problem('session-layout-refused', messageOf(error));
+    }
+  };
+  if (!stat) return checked(`${indexText}\0absent`);
   if (stat.isSymbolicLink()) return problem('sessions-symlink', `${sessions} is a symlink; ${why}`);
   if (!stat.isDirectory()) return problem('sessions-not-directory', `${sessions} is not a directory; ${why}`);
   const expected = join(realpathSync(dataDir), 'sessions');
@@ -358,7 +371,7 @@ function inspectLayout(dataDir: string): { problem?: Refusal; snapshot: string }
       if (st.isDirectory()) pending.push(childRel);
     }
   }
-  return { snapshot: [indexText, ...entries.sort()].join('\n') };
+  return checked([indexText, ...entries.sort()].join('\n'));
 }
 
 /** mcpl-servers.json and the agent overlay of the working directory, as read for the check. */

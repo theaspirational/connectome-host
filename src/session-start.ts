@@ -1,29 +1,38 @@
 import fs from 'node:fs';
 import { createHash } from 'node:crypto';
-import { dirname, join } from 'node:path';
+import { dirname, join, relative, resolve, sep } from 'node:path';
 import { dlopen } from 'bun:ffi';
 import { JsStore } from '@animalabs/chronicle';
 import { SessionManager, noStoreRefusal, type SessionIndex, type SessionMeta } from './session-manager.js';
 import { PRIVATE_DIR_MODE } from './update/data-swap.js';
 import { StartRefusal } from './update/host.js';
+import { checkLayout, checkRemnants, entryAt, refuse, selectedSession } from './session-layout.js';
 
-const stageName = /^\.new-[a-f0-9]{8}$/;
-const entryAt = (path: string) => fs.lstatSync(path, { throwIfNoEntry: false });
-
-function refuse(reason: string): never {
-  throw new StartRefusal(`Session startup refused: ${reason}`);
-}
-
-// An installed or supervised Host expects a provisioned directory. A
-// standalone first run can make its leaf, not reconstruct missing parents.
+// A supervised or installed Host must find its provisioned data directory.
+// Standalone runs may also bootstrap a private tree under their working
+// directory. Don't reconstruct missing external parents (e.g. a mount).
 export function prepareDataDirectory(path: string, provisioned: boolean): void {
   if (entryAt(path)) {
-    if (!fs.statSync(path).isDirectory()) refuse(`${path} isn't a directory`);
-  } else if (provisioned) {
-    refuse(`expected data directory ${path} is missing; check the mount`);
-  } else {
-    fs.mkdirSync(path, { mode: PRIVATE_DIR_MODE });
+    if (!fs.statSync(path).isDirectory()) throw new Error(`ENOTDIR: ${path} isn't a directory`);
+    return;
   }
+  if (provisioned) refuse(`expected data directory ${path} is missing; check the mount`);
+  const parent = dirname(resolve(path));
+  if (!entryAt(parent)) {
+    const local = relative(process.cwd(), parent);
+    if (local === '..' || local.startsWith('..' + sep)) refuse(`missing parent ${parent}; check the mount`);
+    let dir = process.cwd();
+    for (const part of local.split(sep)) {
+      const child = join(dir, part);
+      const existing = entryAt(child);
+      if (!existing) {
+        fs.mkdirSync(child, { mode: PRIVATE_DIR_MODE });
+        syncDirectory(dir);
+      } else if (!existing.isDirectory()) refuse(`${child} isn't a plain directory`);
+      dir = child;
+    }
+  }
+  fs.mkdirSync(path, { mode: PRIVATE_DIR_MODE });
 }
 
 // rename(2) can silently replace an empty directory. Never emulate exclusive
@@ -91,54 +100,50 @@ function fingerprint(path: string, session: SessionMeta, creating: boolean): str
   return hash.digest('hex');
 }
 
-function checkRemnants(dir: string, installed?: string): void {
-  for (const name of fs.readdirSync(dir)) {
-    if (name === installed) continue;
-    const path = join(dir, name);
-    // Never descend into, remove or reuse an orphan, even a complete one.
-    if (!stageName.test(name) || !fs.lstatSync(path).isDirectory()) refuse(`unexpected entry ${path}`);
-  }
-}
-
-function checkFresh(data: string): void {
-  // Files the Host itself can make before selection; don't assume an
-  // arbitrary directory whose session roots disappeared is a first install.
-  for (const name of fs.readdirSync(data)) {
-    if (name === 'sessions') continue;
-    const path = join(data, name);
-    const file = fs.lstatSync(path);
-    if (['.recipe.json', 'model-facts.json', 'readline-error.log'].includes(name)
-      || /^sessions\.json\.[a-f0-9]{32}\.tmp$/.test(name)) {
-      if (file.isFile() && file.nlink === 1) continue;
-    }
-    if (name === 'own-settings' && file.isDirectory() && !fs.readdirSync(path).length) continue;
-    refuse(`can't identify a first install with ${path} present`);
-  }
-}
-
 function first(id: string, now: string): SessionMeta {
   return { id, name: 'Session 1', manuallyNamed: false, createdAt: now, lastAccessedAt: now };
 }
 
 type Check = (path: string) => void;
 
-function begin(manager: SessionManager, data: string, check: Check): void {
+function stageStore(data: string, session: SessionMeta, check: Check, firstStart: boolean): string {
   const dir = join(data, 'sessions');
-  checkFresh(data);
-  const index = manager.load();
-  const id = manager.unusedId(index);
-  const stage = join(dir, '.new-' + id);
+  const stage = join(dir, '.new-' + session.id);
   check(stage);
-  check(manager.getStorePath(id));
-  if (!entryAt(dir)) fs.mkdirSync(dir, { mode: PRIVATE_DIR_MODE });
+  check(join(dir, session.id));
+  if (firstStart && !entryAt(dir)) fs.mkdirSync(dir, { mode: PRIVATE_DIR_MODE });
   fs.mkdirSync(stage, { mode: PRIVATE_DIR_MODE });
-  const session = first(id, new Date().toISOString());
+  // mkdir inherits setgid from a shared parent. Normalize only our own
+  // exclusive new directory, never a recovery candidate or its parent.
+  fs.chmodSync(stage, PRIVATE_DIR_MODE);
   const store = JsStore.create({ path: stage });
   try { store.sync(); } finally { store.close(); }
-  session.pendingCreation = { kind, sha256: fingerprint(stage, session, true) };
+  const digest = fingerprint(stage, session, true);
   syncDirectory(dir);
   syncDirectory(data);
   syncDirectory(dirname(fs.realpathSync(data)));
+  return digest;
+}
+
+// An ordinary /session new already has a durable running selection. Install
+// before even listing the inactive session: a cut can leave an unreferenced
+// stage or final, never a reserved stage colliding with an indexed id.
+function installNew(data: string, index: SessionIndex, session: SessionMeta, check: Check): void {
+  const dir = join(data, 'sessions');
+  checkLayout(data, true);
+  const current = selectedSession(data, index, 'settled');
+  if (!entryAt(join(dir, current.id))?.isDirectory()) refuse('expected running store is missing; check the mount');
+  stageStore(data, session, check, false);
+  installExclusive(join(dir, '.new-' + session.id), join(dir, session.id));
+  syncDirectory(dir);
+}
+
+function begin(manager: SessionManager, data: string, check: Check): void {
+  const dir = join(data, 'sessions');
+  const index = manager.load();
+  const id = manager.unusedId(index);
+  const session = first(id, new Date().toISOString());
+  session.pendingCreation = { kind, sha256: stageStore(data, session, check, true) };
   checkRemnants(dir);
   index.sessions[id] = session;
   index.activeSessionId = id;
@@ -176,41 +181,8 @@ function finish(manager: SessionManager, data: string, index: SessionIndex, sess
   manager.save(index); // retire the binding before any framework open
 }
 
-// A store audit can itself write a store. It must not be the first opener
-// while an installation is pending (even if the final name is visible).
-export function checkAuditLayout(data: string, index: SessionIndex, indexed: boolean): void {
-  checkLayout(data, indexed);
-  if (!indexed) return;
-  const names = new Set(fs.readdirSync(join(data, 'sessions')));
-  for (const [key, meta] of Object.entries(index.sessions)) {
-    if (meta.pendingCreation !== undefined || [key, meta.id].some(id =>
-      id.split('/').some(part => part.startsWith('.new-')) || names.has('.new-' + id))) {
-      refuse('pending or conflicting first session; start this Host before auditing');
-    }
-  }
-}
-
-function checkLayout(data: string, indexed: boolean): 'legacy' | 'fresh' | 'indexed' {
-  const dir = join(data, 'sessions');
-  const root = entryAt(dir);
-  if (root && !root.isDirectory()) refuse(`${dir} isn't a plain directory`);
-  const legacy = entryAt(join(data, 'store'));
-  if (legacy) {
-    if (indexed || (root && fs.readdirSync(dir).length)) refuse('legacy store alongside session data');
-    if (legacy.isSymbolicLink() && fs.existsSync(join(data, 'store'))) refuse('legacy store cannot be a symbolic link');
-    return 'legacy';
-  }
-  if (!indexed) {
-    if (root) checkRemnants(dir);
-    return 'fresh';
-  }
-  if (!root) refuse(`expected sessions directory ${dir} is missing; check the mount`);
-  return 'indexed';
-}
-
 export function startSession(data: string, check: Check): { manager: SessionManager; session: SessionMeta } {
-  const manager = new SessionManager(data);
-  const dir = join(data, 'sessions');
+  const manager = new SessionManager(data, (session, index) => installNew(data, index, session, check));
   const layout = checkLayout(data, !!entryAt(join(data, 'sessions.json')));
   if (layout === 'legacy') {
     check(join(data, 'store'));
@@ -219,26 +191,15 @@ export function startSession(data: string, check: Check): { manager: SessionMana
     begin(manager, data, check);
   }
   const index = manager.load();
-  const id = index.activeSessionId;
-  if (index.version !== 1 || typeof id !== 'string' || !id || !index.sessions
-    || !Object.hasOwn(index.sessions, id) || Array.isArray(index.sessions)) {
-    refuse('sessions.json does not select a session');
-  }
-  for (const [key, meta] of Object.entries(index.sessions)) {
-    if (!/^[a-zA-Z0-9_-]+$/.test(key) || meta?.id !== key || (key !== id && meta.pendingCreation !== undefined)) {
-      refuse('invalid session identity in sessions.json');
-    }
-    if (meta.pendingCreation === undefined && entryAt(join(dir, '.new-' + key))) {
-      refuse(`reserved stage collides with session ${key}`);
-    }
-  }
-  const session = index.sessions[id]!;
+  const session = selectedSession(data, index, 'start');
+  const { id } = session;
   const path = manager.getStorePath(id);
   check(path);
   if (session.pendingCreation !== undefined) finish(manager, data, index, session, check);
   else syncDirectory(data); // a previous start may have died just after retiring
   const store = entryAt(path);
-  if (!store) refuse(`selected store ${path} is missing; check the mount and restore the store`);
+  if (!store) refuse(`selected store ${path} is missing; check the mount and restore the store if lost. ` +
+    'An older Host may never have created it. This Host cannot safely tell the difference.');
   if (store.isSymbolicLink() && fs.existsSync(path)) refuse(`selected store ${path} cannot be a symbolic link`);
   const reason = noStoreRefusal(path, { kind: 'start', session });
   if (reason !== null) throw new StartRefusal(reason);

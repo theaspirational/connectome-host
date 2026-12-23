@@ -17,6 +17,7 @@ function step(name: string) {
 const paths = new Map<number, string>();
 let publication = '';
 let stage = '';
+let running = false;
 fs.mkdirSync = ((path, ...args) => {
   const result = Reflect.apply(mkdirSync, fs, [path, ...args]);
   const absolute = resolve(String(path));
@@ -35,7 +36,7 @@ JsStore.prototype.close = function () {
   return result;
 };
 fs.openSync = (path, flags, mode) => {
-  if (typeof path === 'string' && resolve(path) === dir && fs.existsSync(index)) step('renamed');
+  if (typeof path === 'string' && resolve(path) === dir && fs.existsSync(index) && !fs.existsSync(stage)) step('renamed');
   const fd = openSync(path, flags, mode);
   if (typeof path === 'string') paths.set(fd, resolve(path));
   return fd;
@@ -50,7 +51,7 @@ fs.fsyncSync = fd => {
   if (!path) return;
   if (stage && dirname(path) === stage) step('sync-' + basename(path));
   if (path === stage) step('sync-stage');
-  if (path === dir) step(fs.existsSync(index) ? 'installed' : 'sync-sessions');
+  if (path === dir) step(fs.existsSync(stage) ? 'sync-sessions' : 'installed');
   if (path === data) {
     step(publication ? 'sync-' + publication : 'sync-data');
     publication = '';
@@ -61,12 +62,15 @@ fs.renameSync = (from, to) => {
   renameSync(from, to);
   if (resolve(String(to)) !== index) return;
   const { sessions, activeSessionId } = JSON.parse(fs.readFileSync(index, 'utf8'));
-  publication = sessions[activeSessionId].pendingCreation ? 'selected' : 'retired';
+  publication = running && stage
+    ? ('.new-' + activeSessionId === basename(stage) ? 'new-selected' : 'new-listed')
+    : sessions[activeSessionId].pendingCreation ? 'selected' : 'retired';
   step(publication);
-  if (publication === 'retired') stage = '';
+  if (publication === 'retired' || publication === 'new-selected') stage = '';
 };
 const create = AgentFramework.create;
 AgentFramework.create = function (...args) {
-  step('framework');
+  step(running ? 'replacement' : 'framework');
+  running = true;
   return create.apply(this, args);
 };

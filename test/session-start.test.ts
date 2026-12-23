@@ -30,7 +30,7 @@ beforeEach(() => {
 afterEach(() => fs.rmSync(root, { force: true, recursive: true }));
 
 async function host(cut?: string, audit = false, input = '/session') {
-  const recipe = join(root, 'recipe.json');
+  const recipe = data === root ? './recipe.json' : join(root, 'recipe.json');
   const child = Bun.spawn({
     cmd: [process.execPath, '--no-install', '--no-env-file',
       '--preload', join(import.meta.dir, 'fixtures/session-start-preload.ts'), join(import.meta.dir, '../src/index.ts'),
@@ -39,7 +39,7 @@ async function host(cut?: string, audit = false, input = '/session') {
     env: {
       HOME: root, TMPDIR: root, XDG_CONFIG_HOME: root, XDG_CACHE_HOME: root, XDG_DATA_HOME: root,
       XDG_STATE_HOME: root, XDG_RUNTIME_DIR: root, MODEL_FACTS: 'off', CONNECTOME_UPDATE_CHECK: '0',
-      START_CUT: cut, ...(data === join(root, 'data') ? {} : { DATA_DIR: data }),
+      START_CUT: cut, ...(data === join(root, 'data') ? {} : { DATA_DIR: data === root ? '.' : data }),
     },
     stdin: Buffer.from(input + '\n'), stdout: 'pipe', stderr: 'pipe', timeout: 15_000, killSignal: 'SIGKILL',
   });
@@ -275,3 +275,154 @@ test('allocation skips reserved, final, sidecar and indexed names even on repeat
     expect(manager.listSessions()).toHaveLength(2);
   } finally { generate.mockRestore(); }
 });
+
+for (const layout of ['Kitchen', 'fleet', 'setup']) {
+  test(layout + ' launch files survive first start and a restart', async () => {
+    let files: Record<string, string>;
+    if (layout === 'Kitchen') {
+      target(root); // DATA_DIR=. with the recipe beside it
+      fs.mkdirSync(join(data, 'lost+found'));
+      fs.mkdirSync(join(data, 'extension-state'));
+      files = {
+        'mcpl-servers.agent.json': '{"mcplServers":{}}', 'launchd-stdout.log': 'starting',
+        'launchd-stderr.log': '', '.DS_Store': '', 'model-facts.json.tmp': 'partial', 'run.sh': '# service',
+      };
+    } else {
+      target(join(root, layout === 'setup' ? '.setup' : 'child'));
+      fs.mkdirSync(data);
+      files = layout === 'fleet'
+        ? { 'startup.log': '--- launch', 'mcpl-servers.agent.child.json': '{"mcplServers":{}}' }
+        : { 'made-by-connectome-setup': '' };
+    }
+    for (const [file, value] of Object.entries(files)) fs.writeFileSync(join(data, file), value);
+    const start = await host();
+    expect(start.code, start.err).toBe(0);
+    const id = manager.getActiveSession()!.id;
+    const restart = await host();
+    expect(restart.code, restart.err).toBe(0);
+    expect(restart.out).toContain('ID: ' + id);
+    for (const [file, value] of Object.entries(files)) expect(fs.readFileSync(join(data, file), 'utf8')).toBe(value);
+  }, 35_000);
+}
+
+test('setgid parent: private stage, unchanged parent, same pending binding after a cut', async () => {
+  fs.mkdirSync(data);
+  fs.chmodSync(data, 0o2770);
+  await interrupt('selected');
+  const id = manager.getActiveSession()!.id;
+  expect(fs.statSync(data).mode & 0o7777).toBe(0o2770);
+  expect(fs.statSync(join(dir, '.new-' + id)).mode & 0o7777).toBe(0o700);
+  const started = await host();
+  expect(started.code, started.err).toBe(0);
+  expect(fs.readdirSync(dir)).toEqual([id]);
+  expect(fs.statSync(manager.getStorePath(id)).mode & 0o7777).toBe(0o700);
+}, 35_000);
+
+for (const cut of ['stage', 'closed', 'sync-stage', 'renamed', 'installed',
+  'new-listed', 'sync-new-listed', 'new-selected', 'sync-new-selected', 'replacement']) {
+  test('/session new killed at ' + cut + ': keep the published choice and reopen twice', async () => {
+    const start = await host(undefined, false, 'Fictional first garden');
+    expect(start.code, start.err).toBe(0);
+    const old = manager.getActiveSession()!.id;
+    const reminders = join(data, 'heartbeat.json');
+    fs.writeFileSync(reminders, '{"reminders":["fictional"]}');
+    const result = await host(cut, false, '/session new Garden');
+    expect(result.signal, result.err).toBe('SIGKILL');
+    expect(result.steps.at(-1)).toBe(cut);
+    const next = manager.findSession('Garden');
+    const selected = ['new-selected', 'sync-new-selected', 'replacement'].includes(cut);
+    expect(!!next).toBe(selected || cut.endsWith('new-listed'));
+    const active = selected ? next!.id : old;
+    expect(manager.getActiveSession()!.id).toBe(active);
+    const [entry] = fs.readdirSync(dir).filter(name => name !== old);
+    expect(entry).toBeDefined();
+    const path = join(dir, entry!);
+    const inode = fs.statSync(path).ino;
+    if (next) {
+      expect(result.steps.slice(result.steps.indexOf('stage'), result.steps.indexOf('new-listed') + 1))
+        .toEqual([...before.slice(1), 'renamed', 'installed', 'new-listed']);
+      expect(next.pendingCreation).toBeUndefined();
+      expect(entry).toBe(next.id);
+      expect(fs.readdirSync(path).sort()).toEqual([...syncFiles].sort());
+    }
+    for (let run = 0; run < 3; run++) {
+      const note = 'Fictional reopened garden';
+      const reopened = await host(undefined, false, '/session\n/history' + (run === 0 ? '\n' + note : ''));
+      expect(reopened.code, reopened.err).toBe(0);
+      expect(reopened.out).toContain('ID: ' + active);
+      if (run) expect(reopened.out).toContain(note);
+      if (!selected) expect(reopened.out).toContain('Fictional first garden');
+      expect(fs.statSync(path).ino).toBe(inode);
+      expect(fs.readFileSync(reminders, 'utf8')).toBe('{"reminders":["fictional"]}');
+    }
+  }, 80_000);
+}
+
+test('failed ordinary installation leaves the running selection and reports no switch', async () => {
+  expect((await host()).code).toBe(0);
+  const previous = fs.readFileSync(index);
+  const result = await host('fail:sync-stage', false, '/session new Garden\n/session');
+  expect(result.code, result.err).toBe(0);
+  expect(result.out).toContain('injected sync-stage');
+  expect(result.out).toContain('ID: ' + manager.getActiveSession()!.id);
+  expect(result.out).not.toContain('Session switched.');
+  expect(result.steps).not.toContain('replacement');
+  expect(fs.readFileSync(index)).toEqual(previous);
+}, 35_000);
+
+test('startup and audit reject the same ambiguous identity or missing resident roots', async () => {
+  fs.mkdirSync(data);
+  const marker = join(data, 'heartbeat.json');
+  fs.writeFileSync(marker, '{}');
+  const refused = async (why: string) => {
+    for (const audit of [false, true]) {
+      const result = await host(undefined, audit);
+      expect(result.code, result.err).toBe(1);
+      expect(result.err).toContain(why);
+      expect(result.steps).not.toContain('framework');
+    }
+  };
+  await refused("can't identify a first install");
+  expect(fs.existsSync(index)).toBe(false);
+  fs.unlinkSync(marker);
+  expect((await host()).code).toBe(0);
+  const selection = manager.load();
+  const active = selection.sessions[selection.activeSessionId]!;
+  active.id = 'different';
+  manager.save(selection);
+  await refused('key and entry id disagree');
+  expect(manager.load()).toEqual(selection);
+}, 80_000);
+
+test('ordinary creation cannot reconstruct a missing index, sessions root or running store', () => {
+  fs.mkdirSync(data);
+  const started = startSession(data, () => {});
+  for (const path of [index, dir, manager.getStorePath(started.session.id)]) {
+    const aside = join(root, 'aside');
+    fs.renameSync(path, aside);
+    expect(() => started.manager.createSession('Garden', { select: false })).toThrow('sessions.json was not replaced');
+    expect(fs.existsSync(path)).toBe(false);
+    fs.renameSync(aside, path);
+    expect(manager.listSessions()).toEqual([started.session]);
+    expect(fs.readdirSync(dir)).toEqual([started.session.id]);
+  }
+});
+
+test('an explicit switch can still start an absent inactive session; cold start never guesses one', async () => {
+  expect((await host()).code).toBe(0);
+  const inactive = manager.createSession('Other', { select: false });
+  const result = await host(undefined, false, '/session switch Other\n/session');
+  expect(result.code, result.err).toBe(0);
+  expect(result.out).toContain('ID: ' + inactive.id);
+  const reopened = await host();
+  expect(reopened.code, reopened.err).toBe(0);
+  expect(reopened.out).toContain('ID: ' + inactive.id);
+  const missing = manager.createSession('Never opened');
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const refused = await host();
+    expect(refused.code, refused.err).toBe(1);
+    expect(refused.err).toContain('may never have created it');
+    expect(manager.getActiveSession()).toEqual(missing);
+    expect(fs.existsSync(manager.getStorePath(missing.id))).toBe(false);
+  }
+}, 80_000);

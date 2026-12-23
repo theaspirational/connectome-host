@@ -1,7 +1,13 @@
-- **Host operators:** a first start installs a closed Chronicle before running
-  the session. Restart the same bundle to finish an interrupted selection.
-  Startup no longer makes a blank store for a missing selected session or
-  guesses a selection from conflicting session data. Check mounts and restore
-  missing data. Provision the data directory for a supervised Host, and its
-  parent for a standalone Host. Use plain session directories, not symlinks.
-  Ordinary `/session new` is unchanged.
+- **Host operators:** use plain directories for `sessions/` and the selected
+  store, not symlinks. Provision `DATA_DIR` before an installed or supervised
+  start. Standalone runs can create a private tree under their working
+  directory; elsewhere provision the parent first. Check mounts before
+  starting. An absent selected store (even one an older Host may never have
+  opened), conflicting session data or an index key that disagrees with its
+  entry's id now stops startup and audit. Restore lost stores; don't remove
+  the index to start over.
+- The Host installs a closed Chronicle before running its first session.
+  Restart the **same bundle** to finish an interrupted first selection before
+  auditing, running bundle-memory preflight or updating. Ordinary
+  `/session new` installs the closed store before listing it; the switch
+  still selects it. Session commands and shared reminders are unchanged.

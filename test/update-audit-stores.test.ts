@@ -915,46 +915,40 @@ describe('the store audit', () => {
     expect(lines).toContain(`${stores[0]} (agents/Claude): opens`);
   });
 
-  test("an active session the index doesn't list gives no name, since a start makes a new session in its place, which a switch opens each store from", async () => {
-    const { dir, stores } = await makeDataDir('data', [{ namespace: 'agents/agent', crossed: true }]);
-    const { name: _name, ...agent } = DEFAULT_RECIPE.agent;
-    saveRecipe(dir, { ...DEFAULT_RECIPE, agent });
-    const manager = new SessionManager(dir);
-    const index = manager.load();
-    const listed = index.activeSessionId!;
-    index.activeSessionId = 'deadbeef';
-    manager.save(index);
-    writeFileSync(join(dir, 'sessions', 'deadbeef.import-source.json'), JSON.stringify({ agentName: 'Bob' }));
-    writeFileSync(join(dir, 'sessions', `${listed}.import-source.json`), JSON.stringify({ agentName: 'Claude' }));
-    const { status, failed, lines } = await audit([dir]);
-    expect(status).toBe(1);
-    expect(failed.map((line) => line.slice(0, line.indexOf(': ')))).toEqual([`${stores[0]} (agents/agent)`]);
-    expect(lines).toContain(`${stores[0]} (agents/Claude): opens`);
-    expect(lines.some((line) => line.includes('agents/Bob'))).toBe(false);
-  });
-
-  test("a session's store is found by the id its entry holds, as a start finds the active one's and its import record, and by its key", async () => {
-    const { dir, stores } = await makeDataDir('data', [
-      { namespace: 'agents/Claude', crossed: true },
-      { namespace: 'agents/Claude', crossed: true },
-    ]);
-    const { name: _name, ...agent } = DEFAULT_RECIPE.agent;
-    saveRecipe(dir, { ...DEFAULT_RECIPE, agent });
-    const manager = new SessionManager(dir);
-    const index = manager.load();
-    const [first, second] = Object.keys(index.sessions);
-    index.sessions['other-key'] = index.sessions[first!]!;
-    delete index.sessions[first!];
-    index.activeSessionId = 'other-key';
-    writeFileSync(join(dir, 'sessions', `${first}.import-source.json`), JSON.stringify({ agentName: 'Claude' }));
-    index.sessions[second!] = { ...index.sessions[second!]!, id: 'names-no-store' };
-    manager.save(index);
-    writeFileSync(join(dir, 'sessions', 'names-no-store.import-source.json'), JSON.stringify({ agentName: 'Dana' }));
-    const { status, failed, lines } = await audit([dir]);
-    expect(lines).toContain(`${stores[1]} (agents/Dana): opens`);
-    expect(status).toBe(1);
-    expect(failed.map((line) => line.slice(0, line.indexOf(': '))).sort()).toEqual([`${stores[0]} (agents/Claude)`, `${stores[1]} (agents/Claude)`].sort());
-  });
+  for (const mismatch of ['unlisted', 'active', 'inactive', 'aliased']) {
+    test(`an ${mismatch} session identity conflict refuses audit before opening either candidate`, async () => {
+      const { dir } = await makeDataDir('data', [
+        { namespace: 'agents/Claude', crossed: true },
+        { namespace: 'agents/Claude', crossed: false },
+      ]);
+      const manager = new SessionManager(dir);
+      const index = manager.load();
+      const [first, second] = Object.keys(index.sessions);
+      if (mismatch === 'unlisted') index.activeSessionId = 'deadbeef';
+      else if (mismatch === 'active') index.sessions[first!]!.id = second!;
+      else if (mismatch === 'inactive') index.sessions[second!]!.id = 'names-no-store';
+      else {
+        // Both candidate names have sidecars, and the active entry's key
+        // alone is missing on disk. Neither id nor key is authoritative.
+        index.sessions['other-key'] = index.sessions[first!]!;
+        delete index.sessions[first!];
+        index.activeSessionId = 'other-key';
+        index.sessions[second!]!.id = 'names-no-store';
+        writeFileSync(join(dir, 'sessions', `${first}.import-source.json`), JSON.stringify({ agentName: 'Claude' }));
+        writeFileSync(join(dir, 'sessions', 'names-no-store.import-source.json'), JSON.stringify({ agentName: 'Dana' }));
+      }
+      manager.save(index);
+      const opening = spyOn(JsStore, 'open');
+      try {
+        const { status, failed, lines } = await audit([dir]);
+        expect(status).toBe(1);
+        expect(lines).toEqual(failed);
+        expect(failed).toHaveLength(1);
+        expect(failed[0]).toContain(mismatch === 'unlisted' ? 'does not select a session' : 'key and entry id disagree');
+        expect(opening).not.toHaveBeenCalled();
+      } finally { opening.mockRestore(); }
+    });
+  }
 
   test("a listed session with no store is said, and a store the audit can't reach is not audited", async () => {
     const { dir, stores } = await makeDataDir('data', [
