@@ -16,6 +16,9 @@ import { createHash } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 import { inventoryDifference, orderCoreFiles, snapshot } from './bundle-store.js';
 import type { InitialBaselineState } from './initial-baseline.js';
+import { acceptInitialBaseline } from './initial-baseline.js';
+import { PublicationJournal, type PublicationContradiction } from './publication-journal.js';
+import { settlePublications } from './publication-link.js';
 import type { JsStore } from '@animalabs/chronicle';
 import type { V1TimelineReadSource } from './timeline-read.js';
 import { DEFAULT_REVIEW_PROMPTS } from './review-prompts.js';
@@ -449,6 +452,10 @@ export class TimelineTypeUndeclaredError extends Error {
 /** Fixed reason an ordinary select is refused while a v1 window Review runs. */
 export const V1_REVIEW_PAUSE_REASON = 'private Memory Review in progress';
 
+/** gitPublication: how long after a settling that did not close everything it is tried again, doubled each time. */
+const PUBLICATION_RETRY_MS = 15_000;
+const MAX_PUBLICATION_RETRY_MS = 600_000;
+
 /** State with the write journal set, or with the key removed for null (so a cleared state equals one that never had it). */
 function withWriteJournal(
   state: PersistedBundleStrategyState,
@@ -683,6 +690,9 @@ export const REVIEW_WRITE_RECONCILE_TEXT: Readonly<Record<ReviewWriteReconcileCo
   'recorded-core-unbound':
     'The journal\'s recorded core file list is not the confirmed generation\'s core; the hold stays',
   'head-moved': 'The bundle HEAD moved during reconciliation; the hold stays',
+  'publication-unsettled':
+    'A Git publication is not settled: a writer is not excluded, or the evidence is missing, damaged or unreadable; the hold stays',
+  'main-not-validated': 'The bundle\'s current main could not be validated as the confirmed memory; the hold stays',
   'save-failed': 'Reconciled state could not be saved; the hold stays',
 });
 
@@ -1089,9 +1099,18 @@ export class BundleMemoryStrategy implements ContextStrategy {
     this.coordinator.bindTimelineReader(() => this.v1TimelineSource());
     this.coordinator.bindHandoffWakeTaker((through) => this.v1TakeHandoffWake(through));
     this.storageFault = false;
+    if (this.config.gitPublication) {
+      this.coordinator.publications = new PublicationJournal(ctx.store, ctx.namespace);
+      this.coordinator.releasePublications = () => this.releasePublications();
+      this.stopForPublications();
+      // With no Review client yet, the module asks once it has opened one.
+      if (this.coordinator.reviewMemory) void this.releasePublications();
+    }
   }
 
   detach(): void {
+    this.coordinator.publications = null;
+    this.coordinator.releasePublications = null;
     this.resetV1Memory();
     this.detached = true;
     this.v1LateYield();
@@ -4285,8 +4304,11 @@ export class BundleMemoryStrategy implements ContextStrategy {
   }
 
   /**
-   * Explicit operator reconciliation of a durable write stop. Never called by
-   * the Host itself and never dispatches a write (no replay, no credit).
+   * Explicit operator reconciliation of a durable write stop. Never dispatches
+   * a write (no replay, no credit). The Host calls it itself in one case only:
+   * gitPublication, for a hold whose every dispatched write is a recorded
+   * publication attempt (`releasePublications`); those attempts are settled
+   * first, by OKFy and from the stored intents.
    *
    * Binding: the caller names the runtime agent, the bundle (its pinned DNA
    * manifest digest) and the hold's one open operation, exactly.
@@ -4302,6 +4324,8 @@ export class BundleMemoryStrategy implements ContextStrategy {
    *    in the working tree, AND no writer of it can still commit: it was
    *    never dispatched, OKFy stated a refusal, or its writer process is one
    *    this Host process launched and has confirmed exited;
+   *  - unclear (gitPublication): `publication.recover` found contradictory
+   *    evidence while it excluded every earlier writer;
    *  - writer-unsettled: as not-landed, except that the writer's exit is not
    *    proven (for example it belonged to an earlier Host process). Never
    *    settled: a snapshot of absence does not bind a writer still running;
@@ -4422,6 +4446,32 @@ export class BundleMemoryStrategy implements ContextStrategy {
     const dna = this.coordinator.refreshAndVerifyDna();
     if (!dna.ok) return blocked('dna-unavailable', { planId: journal.planId });
 
+    const publications = this.coordinator.publications;
+    let contradicted: ReadonlyMap<string, PublicationContradiction> = new Map();
+    if (publications) {
+      try {
+        // An earlier writer of this Host first: its exit is the framework's verdict. Any other is excluded by OKFy's lock.
+        if (this.coordinator.isOwnReviewWriter(journal.writer) && !this.coordinator.isReviewWriterReaped(journal.writer)) {
+          await this.coordinator.closeReviewWriter();
+        }
+        contradicted = await this.settleStoredPublications(publications);
+      } catch (err) {
+        return failed('publication-unsettled', err, { planId: journal.planId });
+      }
+      if (reviewRunning() || this.state.reviewWriteJournal !== stored || !this.store) {
+        return blocked('state-changed', { planId: journal.planId });
+      }
+      if (publications.fault !== null || publications.outstanding().some(a => !contradicted.has(a.attempt))) {
+        return blocked('publication-unsettled', { planId: journal.planId });
+      }
+    }
+    /** What the recorded attempts prove of an operation beyond the commits. */
+    const attempted = (operationId: string): 'never' | 'unclear' | null => {
+      const attempts = publications?.of(operationId) ?? [];
+      if (attempts.some(a => a.unclear !== undefined || contradicted.has(a.attempt))) return 'unclear';
+      return attempts.length > 0 && attempts.every(a => a.withdrawn || a.intent?.outcome === 'not-published') ? 'never' : null;
+    };
+
     const store = this.coordinator.store;
     type Evidence = {
       head: string;
@@ -4473,6 +4523,9 @@ export class BundleMemoryStrategy implements ContextStrategy {
             (!ledgerCommitted && dispatched)) {
           // Working-tree bytes are not a commit, whichever way they point.
           outcome = 'uncommitted';
+        } else if (attempted(op.operationId) === 'never') {
+          // Proven, whatever the page has become since.
+          outcome = 'not-landed';
         } else if (op.status === 'confirmed') {
           outcome = 'diverged';
         } else if (op.status === 'planned' || op.status === 'refused') {
@@ -4483,6 +4536,9 @@ export class BundleMemoryStrategy implements ContextStrategy {
         } else {
           outcome = writerExited ? 'not-landed' : 'writer-unsettled';
         }
+        // Not where the page has bytes nobody committed.
+        if ((outcome === 'diverged' || outcome === 'writer-unsettled' || outcome === 'not-landed') && onDisk === atHead &&
+            attempted(op.operationId) === 'unclear') outcome = 'unclear';
         ops.push({ conceptId: op.conceptId, operationId: op.operationId, recorded: op.status, outcome });
       }
       const core = this.coordinator.loadDiskCore(dna.text);
@@ -4575,14 +4631,23 @@ export class BundleMemoryStrategy implements ContextStrategy {
       return failed('evidence-unreadable', err, { planId: journal.planId });
     }
     const prev = this.state;
-    this.state = { ...withWriteJournal(prev, null), pendingGeneration };
+    let next: PersistedBundleStrategyState = { ...withWriteJournal(prev, null), pendingGeneration };
+    if (ops.some(op => op.outcome === 'unclear')) {
+      // Nobody knows what became of the write, so what main holds now is checked afresh before anything may follow it.
+      const refused = this.mainFault(evidence.head, next);
+      if (refused !== null) return failed('main-not-validated', refused, report);
+      next = this.withUnclearGap(next, journal.proposedThroughSequence);
+    }
     try {
+      for (const [attempt, reason] of contradicted) publications!.unclear(attempt, reason);
+      this.state = next;
       this.persistState();
       this.store!.sync();
     } catch (err) {
       this.state = prev;
       return failed('save-failed', err, report);
     }
+    this.flushV1Timeline();
     this.coordinator.setPendingGeneration(pendingGeneration);
     this.lastNativeAttemptedKey = null;
     // The held backlog was assessed once already, under the same key, by the
@@ -4593,7 +4658,9 @@ export class BundleMemoryStrategy implements ContextStrategy {
     this.nativeBlockedRetry = null;
     const pressureStillHeld = this.admissionPressureStands();
     this.coordinator.clearUnreconciledWrite(
-      `Review write stop reconciled explicitly (${ops.filter(op => op.outcome === 'landed').length} of ${ops.length} recorded writes landed); ` +
+      `Review write stop reconciled ${this.releasingPublications ? 'from the recorded publications' : 'explicitly'} ` +
+      `(${ops.filter(op => op.outcome === 'landed').length} of ${ops.length} recorded writes landed` +
+      `${ops.some(op => op.outcome === 'unclear') ? ', one closed as unclear and recorded as a gap' : ''}); ` +
       `frontier unchanged at ${this.state.reviewedThroughSequence}.` +
       (pressureStillHeld ? ' The ordinary turn remains held by v1 pressure recovery.' : ''),
       pressureStillHeld,
@@ -4605,6 +4672,124 @@ export class BundleMemoryStrategy implements ContextStrategy {
       ...(landedCore.size > 0 && pendingGeneration ? { pendingGeneration: pendingGeneration.tag } : {}),
       reviewedThroughSequence: this.state.reviewedThroughSequence,
     };
+  }
+
+  /** gitPublication: `settlePublications` over the open Review client, opened again when it was drained. */
+  private async settleStoredPublications(journal: PublicationJournal): Promise<Map<string, PublicationContradiction>> {
+    if (!this.coordinator.reviewMemory) await this.coordinator.reopenReviewWriter();
+    const client = this.coordinator.reviewMemory?.publications;
+    return client ? settlePublications(journal, client) : new Map();
+  }
+
+  /** Why main at `head` is not the memory `state` confirms (initial-baseline.ts), or null. */
+  private mainFault(head: string, state: PersistedBundleStrategyState): string | null {
+    const store = this.coordinator.store;
+    const tree = store.gitAnswer(['rev-parse', '--verify', `${head}^{tree}`]).stdout.toString('ascii').trim();
+    const result = acceptInitialBaseline({
+      // OKFy's earlier writers are excluded and this Host's is idle. A person at the repository is not, and need not
+      // be: the check reads everything twice, and OKFy checks each later write against its own bases under its lock.
+      prior: { branch: 'main', commit: head, tree, writersExcluded: true },
+      bundle: store,
+      state: { expect: 'existing', read: () => ({ registered: true, value: state, currentSequence: this.store!.currentSequence() }) },
+    });
+    return result.status === 'accepted' ? null : `${result.status}:${result.code}`;
+  }
+
+  /** The state with the stretch of an unclear plan as a gap, as far as no credit or gap covers it already. */
+  private withUnclearGap(state: PersistedBundleStrategyState, through: Sequence): PersistedBundleStrategyState {
+    const handled = (state.v1Gaps ?? []).reduce((max, gap) => Math.max(max, gap.throughSequence), state.reviewedThroughSequence);
+    if (handled >= through) return state;
+    const from = this.v1Rows(this.lastStrategyCtx?.messageStore.getAll() ?? []).find(m => m.sequence > handled)?.sequence ?? handled + 1;
+    if (from > through) return state;
+    const gap: V1UnreviewedGap = {
+      fromSequence: from, throughSequence: through, reason: 'write-unconfirmed', cause: 'publication-unclear',
+      at: new Date(this.now()).toISOString(), attempts: 1,
+    };
+    return { ...state, v1Gaps: [...(state.v1Gaps ?? []), gap], ...this.v1TimelineOwing([gap]) };
+  }
+
+  private releasingPublications: Promise<void> | null = null;
+  private publicationRetry = { at: 0, delayMs: PUBLICATION_RETRY_MS };
+  private publicationsHeldCode: string | null = null;
+
+  /** gitPublication: stop Review and rollover while an attempt is not settled, or nothing can be recorded. Ordinary turns go on. */
+  private stopForPublications(unsupported = false): void {
+    const journal = this.coordinator.publications;
+    const open = journal?.outstanding()[0];
+    if (!journal || (journal.fault === null && !open && !unsupported) || this.coordinator.hasUnreconciledWrite()) return;
+    this.coordinator.recordUnreconciledWrite({
+      conceptId: 'unknown', operationId: open?.operationId, reviewedThroughSequence: this.state.reviewedThroughSequence,
+      anchor: this.state.anchor, durable: true, cause: 'process-lost',
+    });
+  }
+
+  /**
+   * gitPublication: settle what an interruption left, and lift the stop that
+   * belongs to it, without an operator. Runs at start, after a pass, and from
+   * the tick while something is held. The hold of a plan is released only when
+   * each of its dispatched writes is a recorded attempt; any other hold stays
+   * for the operator. What cannot be settled stays stopped, and is said once.
+   */
+  releasePublications(): Promise<void> {
+    if (this.releasingPublications) return this.releasingPublications;
+    const run = this.releaseSettledPublications().catch(err => {
+      this.coordinator.recordReconcileDiagnostic('publication-unsettled', err);
+      return 'publication-unsettled';
+    }).then(code => {
+      if (code === null) {
+        this.publicationRetry = { at: 0, delayMs: PUBLICATION_RETRY_MS };
+      } else {
+        const { delayMs } = this.publicationRetry;
+        this.publicationRetry = { at: this.now() + delayMs, delayMs: Math.min(delayMs * 2, MAX_PUBLICATION_RETRY_MS) };
+        if (code !== this.publicationsHeldCode) {
+          this.coordinator.notice('bundle-publication-held', `Memory Review writes stay stopped (${code}): ` +
+            `${REVIEW_WRITE_RECONCILE_TEXT[code as ReviewWriteReconcileCode] ?? 'the connected OKFy does not publish by Git refs'}. ` +
+            'Ordinary turns continue');
+        }
+      }
+      this.publicationsHeldCode = code;
+    }).finally(() => { this.releasingPublications = null; });
+    this.releasingPublications = run;
+    return run;
+  }
+
+  /** Null: nothing of a publication is held any more (or nothing can be done yet). Otherwise the code of what stands. */
+  private async releaseSettledPublications(): Promise<string | null> {
+    const journal = this.coordinator.publications;
+    if (!journal || !this.store || this.activeReviewPromise || this.coordinator.isStopped()) return null;
+    // Before any await, so that no Review starts beside what is not settled.
+    this.stopForPublications();
+    const client = this.coordinator.reviewMemory?.publications;
+    const supported = !client || await client.supported();
+    if (this.coordinator.publications !== journal || this.activeReviewPromise) return null;
+    if (!supported) {
+      this.stopForPublications(true);
+      return 'adapter-unsupported';
+    }
+    if (!this.coordinator.hasUnreconciledWrite()) return null;
+
+    const hold = this.describeReviewWriteHold();
+    if (hold) {
+      const recorded = hold.readable && hold.ops.every(op => op.status === 'planned' || op.status === 'refused' ||
+        journal.of(op.operationId).length > 0);
+      if (!recorded) return null;
+      const result = await this.reconcileReviewWriteHold({
+        agentName: hold.agentName, bundleDnaSha256: hold.bundleDnaSha256, operationId: hold.openOperationId!,
+      });
+      return result.resolved ? null : result.code;
+    }
+    // No plan is on record beside the attempt (a store cut back to an earlier point keeps the attempt alone).
+    const contradicted = await this.settleStoredPublications(journal);
+    if (this.coordinator.publications !== journal || !this.store) return null;
+    if (journal.fault !== null || journal.outstanding().some(a => !contradicted.has(a.attempt))) return 'publication-unsettled';
+    if (contradicted.size > 0) {
+      const refused = this.mainFault(this.coordinator.store.gitHead(), this.state);
+      if (refused !== null) return 'main-not-validated';
+      for (const [attempt, reason] of contradicted) journal.unclear(attempt, reason);
+    }
+    this.coordinator.clearUnreconciledWrite('Recorded publications are settled; ' +
+      `${contradicted.size} closed as unclear; no plan was on record beside them, nothing is credited`, this.admissionPressureStands());
+    return null;
   }
 
   /**
@@ -5266,6 +5451,7 @@ export class BundleMemoryStrategy implements ContextStrategy {
       // episode's recovery starts at the next tick, on its own bounded attempts.
       if (yields && this.admissionPressure) this.nativeDeclineRetryAt = null;
       if (mode === 'native') this.coordinator.recordNativeReviewPass(nativePassCode, pressureRecovery, nativePassStage);
+      void this.releasePublications();
     });
 
     this.activeReviewPromise = run;
@@ -5653,6 +5839,7 @@ export class BundleMemoryStrategy implements ContextStrategy {
       this.v1LateAbort = null;
       this.v1LateWriting = false;
       this.v1LateNotBefore = this.now() + pause;
+      void this.releasePublications();
     });
     this.activeReviewPromise = run;
     await run;
@@ -5660,6 +5847,9 @@ export class BundleMemoryStrategy implements ContextStrategy {
 
   async tick(ctx: StrategyContext): Promise<void> {
     this.lastStrategyCtx = ctx;
+    if (this.coordinator.publications && this.publicationRetry.at > 0 && this.now() >= this.publicationRetry.at) {
+      void this.releasePublications();
+    }
     this.v1StallCheck();
     // v1Snapshot: no turn is alive, so the one that was alive at a credit has ended.
     if (this.v1MoveTurnAlive && !this.coordinator.isTurnActiveOrParked()) this.v1MoveTurnAlive = false;

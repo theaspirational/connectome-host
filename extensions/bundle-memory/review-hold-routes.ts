@@ -56,6 +56,9 @@ export const MEMORY_REVIEW_RECONCILE_TEXT = Object.freeze({
   'recorded-core-unbound':
     'The journal\'s recorded core file list is not the confirmed generation\'s core; the hold stays',
   'head-moved': 'The bundle HEAD moved during reconciliation; the hold stays',
+  'publication-unsettled':
+    'A Git publication is not settled: a writer is not excluded, or the evidence is missing, damaged or unreadable; the hold stays',
+  'main-not-validated': 'The bundle\'s current main could not be validated as the confirmed memory; the hold stays',
   'save-failed': 'Reconciled state could not be saved; the hold stays',
   'internal-error': 'The reconciliation failed inside the Host; the hold stays (see the Host\'s own log)',
   'unclassified': 'The Host returned a result this Web UI does not know; treat the hold as kept',
@@ -64,7 +67,7 @@ export const MEMORY_REVIEW_RECONCILE_TEXT = Object.freeze({
 export type MemoryReviewReconcileCode = keyof typeof MEMORY_REVIEW_RECONCILE_TEXT;
 
 export const MEMORY_REVIEW_OP_STATUSES = ['planned', 'in-flight', 'confirmed', 'refused', 'uncertain'] as const;
-export const MEMORY_REVIEW_OP_OUTCOMES = ['landed', 'not-landed', 'uncommitted', 'writer-unsettled', 'diverged'] as const;
+export const MEMORY_REVIEW_OP_OUTCOMES = ['landed', 'not-landed', 'unclear', 'uncommitted', 'writer-unsettled', 'diverged'] as const;
 /** Bounds of one answer: holds listed, and operations shown per hold or result. */
 export const MEMORY_REVIEW_MAX_HOLDS = 16;
 export const MEMORY_REVIEW_MAX_OPS = 8;

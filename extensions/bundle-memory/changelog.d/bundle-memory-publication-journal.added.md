@@ -5,5 +5,5 @@
   `log.md`; no content) on disk before a ref may move, and the outcome, an
   unpublished one included. They are plain records in the resident's Chronicle
   store, found again on every branch after a reopen. What is not settled stays
-  held, and an unreadable record stops further writes. Dormant: nothing in the
-  Host calls it.
+  held, and an unreadable record stops further writes. Used only with
+  `gitPublication`.

@@ -228,6 +228,8 @@ export class BundleMemoryModule implements Module {
     const singleAgent = this.framework?.getAllAgents?.();
     const resolvedName = singleAgent?.length === 1 && singleAgent[0]?.name ? singleAgent[0].name : 'agent';
     this.bindCoordinator(resolvedName);
+    // Not waited for: the stop it may lift holds Review only, and the resident can speak meanwhile.
+    void this.coordinator.releasePublications?.();
   }
 
   async stop(): Promise<void> {

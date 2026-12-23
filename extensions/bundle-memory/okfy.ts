@@ -1,6 +1,12 @@
 import { createHash, randomUUID } from 'node:crypto';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { McplServerConnection, McplUnreapedLaunchError, type McplServerConfig } from '@animalabs/agent-framework';
 import { noteId } from './notes-scope.js';
+import {
+  linkPublications, okfyTakesPublication, PUBLICATION_SCRATCH_ENV, type PublicationClient, type PublicationJournalSource,
+} from './publication-link.js';
 import type { ReviewProvenanceEntry, SharedNote } from './types.js';
 import { compactReviewEvidenceRef, reviewProvenanceView, type ReviewEvidenceScope } from './review-provenance.js';
 import {
@@ -759,6 +765,8 @@ export interface ReviewMemory {
   moveBases?(id: string, base: string, destination: string, writtenFirst?: ReadonlySet<string>): Promise<Record<string, string>>;
   /** Move a notes/ page to a new notes/ ID (okfy_reorganize action "move"); `sha256` is the new page's version. */
   move?(id: string, bases: Record<string, string>, operationId: string, destination: string): Promise<{ commit: string; sha256: string }>;
+  /** `gitPublication`: every write of this client is published by Git refs (publication-link.ts). Absent: OKFy commits in place. */
+  publications?: PublicationClient;
   /**
    * Close the client. Must resolve only once its OKFy process is confirmed
    * exited, and reject otherwise: reconciliation takes a resolved close as
@@ -769,8 +777,30 @@ export interface ReviewMemory {
 
 /** This client is owned by the review module, never registered in AF's
  * connector registry. It is not reachable by tool name (or a caller claim).
- * The closure only lends the bounded operations of the review runner. */
-export async function openReviewMemory(config: McplServerConfig): Promise<ReviewMemory> {
+ * The closure only lends the bounded operations of the review runner.
+ * `publications`: write only by Git refs, each attempt recorded there; the
+ * child then gets a private scratch directory, removed once it has exited. */
+export async function openReviewMemory(config: McplServerConfig, publications?: PublicationJournalSource): Promise<ReviewMemory> {
+  if (!publications) return connectReviewMemory(config);
+  const scratch = mkdtempSync(join(tmpdir(), 'okfy-publication-'));
+  try {
+    const memory = await connectReviewMemory({
+      ...config, allowHostCommands: true, env: { ...config.env, [PUBLICATION_SCRATCH_ENV]: scratch },
+    }, publications);
+    return {
+      ...memory,
+      close: async () => {
+        await memory.close();
+        rmSync(scratch, { recursive: true, force: true });
+      },
+    };
+  } catch (error) {
+    rmSync(scratch, { recursive: true, force: true });
+    throw error;
+  }
+}
+
+async function connectReviewMemory(config: McplServerConfig, publications?: PublicationJournalSource): Promise<ReviewMemory> {
   let connection: McplServerConnection;
   try {
     connection = await McplServerConnection.connect(config, { version: '0.5.0' });
@@ -778,21 +808,28 @@ export async function openReviewMemory(config: McplServerConfig): Promise<Review
     if (error instanceof McplUnreapedLaunchError) await error.connection.close();
     throw error;
   }
-  const callTool: CallTool = async (tool, input) => {
+  const callAny = async (tool: string, input: Record<string, unknown>): Promise<string> => {
     const result = await connection.sendToolsCall(tool, input);
     if (result.isError || result.content[0]?.type !== 'text' || typeof result.content[0].text !== 'string') {
       throw new Error('Review OKFy MCP call failed');
     }
     return result.content[0].text;
   };
+  const callTool: CallTool = callAny;
   let tools: Promise<unknown> | undefined;
+  // With publications there is no other way to write: an OKFy without them is refused, never written to directly.
+  const link = publications && linkPublications(connection, callAny,
+    async () => okfyTakesPublication(await (tools ??= connection.sendToolsList().then(list => list.tools, () => undefined))),
+    publications);
+  const callWrite = link?.write ?? callTool;
   return {
+    ...(link ? { publications: link.client } : {}),
     readNote: note => readSharedNote(callTool, note),
     query: (text, options) => queryMemory(callTool, text, options),
     show: (conceptId, options) => showMemory(callTool, conceptId, options),
     list: () => listMemory(callTool),
     write: (id, content, base, evidence, operationId, scope, origin, structured) =>
-      writeMemory(callTool, id, content, base, evidence, operationId, scope, origin, structured),
+      writeMemory(callWrite, id, content, base, evidence, operationId, scope, origin, structured),
     // One `tools/list` per client, at the first plan that has an origin. A list that fails is not an answer
     // "yes": the write goes with the note alone, and the Review is not failed for a label.
     takesOrigin: (trigger) => (tools ??= connection.sendToolsList().then(list => list.tools, () => undefined))
@@ -800,11 +837,11 @@ export async function openReviewMemory(config: McplServerConfig): Promise<Review
     takesDelete: () => (tools ??= connection.sendToolsList().then(list => list.tools, () => undefined))
       .then(list => okfyTakesDelete(list)),
     deleteBases: (id, base, replacedBy, writtenFirst) => deleteBases(callTool, id, base, replacedBy, writtenFirst),
-    remove: (id, bases, operationId, replacedBy) => deleteMemory(callTool, id, bases, operationId, replacedBy),
+    remove: (id, bases, operationId, replacedBy) => deleteMemory(callWrite, id, bases, operationId, replacedBy),
     takesMove: () => (tools ??= connection.sendToolsList().then(list => list.tools, () => undefined))
       .then(list => okfyTakesMove(list)),
     moveBases: (id, base, destination, writtenFirst) => moveBases(callTool, id, base, destination, writtenFirst),
-    move: (id, bases, operationId, destination) => moveMemory(callTool, id, bases, operationId, destination),
+    move: (id, bases, operationId, destination) => moveMemory(callWrite, id, bases, operationId, destination),
     close: () => connection.close(),
   };
 }

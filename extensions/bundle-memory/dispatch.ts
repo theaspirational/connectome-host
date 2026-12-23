@@ -4,6 +4,7 @@ import { fileURLToPath } from 'node:url';
 import { globMatch, type McplServerConfig } from '@animalabs/agent-framework';
 import type { HostRecipe as Recipe } from './host-api.js';
 import { ordinaryMemoryTools } from './notes-scope.js';
+import { PUBLICATION_SCRATCH_ENV } from './publication-link.js';
 import { isolateOrdinaryConnector, type ResolvedOrdinaryConnectors } from './ordinary-connectors.js';
 
 const SAFE_MODULES = new Set(['history', 'notices', 'activity', 'subscriptionGc', 'wake', 'channelMode']);
@@ -78,7 +79,8 @@ export function isolateMemoryTools(
       (server.protocol !== undefined && server.protocol !== 'legacy') ||
       (server.presentation !== undefined && server.presentation !== 'full') || server.toolHints === true ||
       server.args?.length !== 2 || server.args[0] !== 'serve' || !isAbsolute(server.args[1]!) ||
-      !isAbsolute(bundlePath) || server.env?.OKFY_MCP_JOURNAL !== undefined) {
+      !isAbsolute(bundlePath) || server.env?.OKFY_MCP_JOURNAL !== undefined ||
+      server.env?.[PUBLICATION_SCRATCH_ENV] !== undefined) {
     refuse('requires an absolute, operator-pinned legacy stdio launcher: serve <bundle>, no journal, grants or server options');
   }
   const root = realpathSync(bundlePath);

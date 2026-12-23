@@ -1,0 +1,163 @@
+"""A scripted stand-in for OKFy's MCP adapter over the REAL okfy core (PYTHONPATH), fictional data only.
+
+`provision <bundle> <sample dir>` makes a synthetic pack. `serve <bundle>` speaks the publication contract
+(extensions/bundle-memory/publication-link.ts) on stdio, one JSON object a line. The file named by FAULT_FILE
+says where the next publication is interrupted; it is removed when it is used.
+"""
+import json
+import os
+import queue
+import signal
+import sys
+import threading
+import time
+from pathlib import Path
+from shutil import copytree
+
+from okfy import evolution, frontmatter, proposals, publication
+from okfy.archetype import load_archetype
+from okfy.bundle import Bundle
+from okfy.gitenv import run_git
+
+verb, root = sys.argv[1], Path(sys.argv[2])
+
+
+def provision(sample):
+    from okfy.init import init_bundle
+    from okfy.package import package
+    corpus = root.parent / "empty"
+    corpus.mkdir()
+    init_bundle(root, corpus)
+    purpose = root / "meta/purpose.md"
+    meta, body = frontmatter.parse(purpose.read_text())
+    meta["direct"] = json.loads((sample / "okfy-memory-profile.sample.json").read_text())["direct"]
+    meta["test_queries"] = ["Which rules govern this synthetic agent?"]
+    (root / "meta/extraction-plan.md").write_text(frontmatter.serialize({
+        "type": "Meta", "title": "Fixture plan", "description": "No extraction from live sources.",
+        "archetype": "decision-support", "archetype_version": 1, "types": ["Memory"]}, "Synthetic operator seed only."))
+    purpose.write_text(frontmatter.serialize(meta, body))
+    copytree(sample / "dna", root / "dna")
+    for rel, title in (("core/identity", "Identity"), ("notes/tea", "Tea"), ("notes/draft", "Draft")):
+        path = root / f"{rel}.md"
+        path.parent.mkdir(exist_ok=True)
+        path.write_text(f"---\ntype: Memory\ntitle: {title}\ndescription: Synthetic.\n---\nFictional {title}.\n")
+    package(Bundle(root), load_archetype("decision-support"))
+    run_git(root, "branch", "-M", "main", check=True)
+    run_git(root, "add", "-A", check=True)
+    run_git(root, "commit", "--no-verify", "-qm", "Synthetic seed", check=True)
+
+
+if verb == "provision":
+    provision(Path(sys.argv[3]))
+    sys.exit()
+
+out_lock, answers, next_id = threading.Lock(), {}, 0
+scratch = os.environ.get("OKFY_PUBLICATION_SCRATCH")
+bare = os.environ.get("NO_PUBLICATION") == "1"
+
+
+def fault(name):
+    path = Path(os.environ["FAULT_FILE"])
+    if path.exists() and path.read_text() == name:
+        path.unlink()
+        return True
+    return False
+
+
+def die():
+    os.kill(os.getpid(), signal.SIGKILL)
+
+
+def send(value):
+    with out_lock:
+        sys.stdout.write(json.dumps(value) + "\n")
+        sys.stdout.flush()
+
+
+class Host:
+    def __init__(self, attempt):
+        self.attempt, self.scratch, self.calls = attempt, Path(scratch), 0
+
+    def record(self, intent):
+        global next_id
+        self.calls += 1
+        if self.calls == 1 and fault("before-intent"):
+            die()
+        if self.calls == 2 and fault("before-outcome"):
+            die()
+        if self.calls == 2 and fault("outcome-unrecorded"):
+            raise RuntimeError("fixture: the outcome was not sent")
+        ident, next_id = next_id, next_id + 1       # from 0: these IDs may equal the Host's own
+        waiting = answers[ident] = queue.Queue()
+        send({"jsonrpc": "2.0", "id": ident, "method": "host/command",
+              "params": {"command": "okfy/publication-record", "intent": intent}})
+        answer = waiting.get(timeout=20)
+        if answer.get("result") != {"stored": True}:
+            raise RuntimeError("the Host did not store the intent")
+        if self.calls == 1 and fault("after-intent"):
+            die()
+
+
+transact = publication._transaction
+
+
+def _transaction(bundle, lock, message, *lines):
+    if message.startswith("okfy publish") and fault("stall-before-refs"):
+        time.sleep(3)
+    transact(bundle, lock, message, *lines)
+    if message.startswith("okfy publish") and fault("after-refs"):
+        die()
+
+
+publication._transaction = _transaction
+
+
+def call(name, a):
+    bundle = Bundle(root)
+    if name == "okfy_publication_recover":
+        return publication.recover(bundle, a["intent"])
+    host = Host(a["attempt"]) if a.get("attempt") else None
+    if name == "okfy_write":
+        if fault("ignore-attempt"):
+            host = None
+        return proposals.write_direct(
+            bundle, a["concept_id"], actor=a["actor"], expect_sha256=a["expect_sha256"], text=a["content"],
+            note=a.get("note", ""), evidence=a.get("evidence"), operation_id=a["operation_id"], host=host,
+            archetype=lambda: load_archetype("decision-support"))
+    if name == "okfy_reorganize":
+        return evolution.reorganize(
+            bundle, action=a["action"], source=a["source"], destination=a.get("destination"), bases=a["bases"],
+            actor=a["actor"], operation_id=a["operation_id"], archetype=lambda: load_archetype("decision-support"), host=host)
+    raise ValueError(f"E_FIXTURE: no tool {name}")
+
+
+def tool(ident, name, arguments):
+    try:
+        out = call(name, arguments)
+    except ValueError as exc:
+        code, _, _ = str(exc).partition(":")
+        out = {"error": code, "message": str(exc), "effect": "refused"}
+    if fault("lose-answer"):
+        die()
+    send({"jsonrpc": "2.0", "id": ident, "result": {"content": [{"type": "text", "text": json.dumps(out)}]}})
+
+
+attempt = {"attempt": {"type": "string"}} if scratch and not bare else {}
+TOOLS = [{"name": n, "description": "fixture", "inputSchema": {"type": "object", "properties": attempt}}
+         for n in ("okfy_write", "okfy_reorganize")]
+if attempt:
+    TOOLS.append({"name": "okfy_publication_recover", "description": "fixture", "inputSchema": {"type": "object"}})
+
+for line in sys.stdin:
+    message = json.loads(line)
+    ident, method = message.get("id"), message.get("method")
+    if method is None:
+        answers[ident].put(message)
+    elif method == "initialize":
+        send({"jsonrpc": "2.0", "id": ident, "result": {
+            "protocolVersion": message["params"]["protocolVersion"], "capabilities": {"tools": {}},
+            "serverInfo": {"name": "okfy-publication-fixture", "version": "0"}}})
+    elif method == "tools/list":
+        send({"jsonrpc": "2.0", "id": ident, "result": {"tools": TOOLS}})
+    elif method == "tools/call":
+        threading.Thread(target=tool, args=(ident, message["params"]["name"], message["params"]["arguments"])).start()

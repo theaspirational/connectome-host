@@ -782,6 +782,12 @@ export interface BundleMemoryConfig {
    * (a stored DNA binding or confirmed core that differs is refused).
    */
   ownerAdoption?: OwnerAdoptionConfig;
+  /**
+   * Review writes only by OKFy's Git publication (publication-link.ts): each attempt is recorded in the resident's
+   * store before a ref moves, and an interrupted one is settled from that record without an operator. It needs an
+   * OKFy adapter that offers it; with one that does not, Review writes nothing. Default false.
+   */
+  gitPublication?: boolean;
 }
 
 /**
@@ -826,6 +832,8 @@ export interface ResolvedBundleMemoryConfig {
   ordinaryConnectors: ResolvedOrdinaryConnectors;
   /** Present only when the recipe supplied it. */
   ownerAdoption?: OwnerAdoptionConfig;
+  /** Present only when the recipe turned it on. */
+  gitPublication?: true;
 }
 
 export const DEFAULT_DNA_ALERT_KIND = 'bundle-dna-unavailable';
@@ -1477,6 +1485,9 @@ export function resolveBundleMemoryConfig(raw: Record<string, unknown>): Resolve
   const nativeReview = resolveNativeReviewConfig(raw.nativeReview, readBeforeWrite);
   const ordinaryConnectors = resolveOrdinaryConnectors(raw.ordinaryConnectors);
   const ownerAdoption = resolveOwnerAdoption(raw.ownerAdoption, raw.dnaSha256.toLowerCase());
+  if (raw.gitPublication !== undefined && typeof raw.gitPublication !== 'boolean') {
+    throw new Error('bundle-memory gitPublication must be true or false');
+  }
   if (nativeReview.pilotItinerary && reviewInstructions) {
     throw new Error('bundle-memory pilotItinerary requires review guidance off');
   }
@@ -1500,6 +1511,7 @@ export function resolveBundleMemoryConfig(raw: Record<string, unknown>): Resolve
     nativeReview,
     ordinaryConnectors,
     ...(ownerAdoption ? { ownerAdoption } : {}),
+    ...(raw.gitPublication === true ? { gitPublication: true as const } : {}),
   };
 }
 
@@ -2072,9 +2084,11 @@ export interface ReviewWriteJournal {
  * version. not-landed: no trace, and no writer of it can still commit.
  * uncommitted: working-tree bytes without committed proof. writer-unsettled:
  * no trace, but the writer it was dispatched to is not proven to have exited.
- * diverged: anything else. Only landed and not-landed settle an operation.
+ * unclear (gitPublication): every writer is excluded and the evidence
+ * contradicts itself, so nothing can say which it was; a gap says so.
+ * diverged: anything else. Only landed, not-landed and unclear settle an operation.
  */
-export type ReviewWriteReconciledOutcome = 'landed' | 'not-landed' | 'uncommitted' | 'writer-unsettled' | 'diverged';
+export type ReviewWriteReconciledOutcome = 'landed' | 'not-landed' | 'unclear' | 'uncommitted' | 'writer-unsettled' | 'diverged';
 
 /**
  * What an operator must name, exactly, to reconcile one hold: the runtime
@@ -2115,6 +2129,8 @@ export type ReviewWriteReconcileCode =
   | 'core-not-confirmed'
   | 'recorded-core-unbound'
   | 'head-moved'
+  | 'publication-unsettled'
+  | 'main-not-validated'
   | 'save-failed';
 
 export interface ReviewWriteReconciliation {

@@ -7,6 +7,7 @@ import type { Membrane } from '@animalabs/membrane';
 import type { ProviderRoute, ProviderRouteSpec } from './host-api.js';
 import type { CompileRead, PrivateMainRoundOpener } from './native-review.js';
 import type { PrivateTailCompactor } from './review-compaction.js';
+import type { PublicationJournal } from './publication-journal.js';
 import type {
   BundleGenerationRecord,
   CoreSnapshot,
@@ -251,6 +252,9 @@ export class BundleMemoryCoordinator {
   readonly store: BundleStore;
   /** Opens a fresh private Review client (bound by the module); used only to reopen after a writer drain. */
   reviewOpener?: () => Promise<ReviewMemory>;
+  /** gitPublication: the open store's attempts, and the strategy's settling of them (both bound by the strategy). */
+  publications: PublicationJournal | null = null;
+  releasePublications: (() => Promise<void>) | null = null;
   /** Whether the recipe enables the history module, so the agent has `history--search` (set at tool isolation). */
   historySearchAvailable = false;
   /**

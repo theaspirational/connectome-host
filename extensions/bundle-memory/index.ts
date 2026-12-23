@@ -44,12 +44,13 @@ export {
   type InitialBaselineResult,
   type InitialBaselineState,
 } from './initial-baseline.js';
-// Dormant too: made by nothing in the Host (publication-journal.ts states the interface).
+// Used only with the `gitPublication` option.
 export {
   PublicationJournal,
   PublicationJournalError,
   publicationRecordType,
   type PublicationAttempt,
+  type PublicationContradiction,
   type PublicationIntent,
   type PublicationOutcome,
   type PublicationPrefix,
@@ -140,7 +141,7 @@ export function register(api: ExtensionApi, rawConfig: Record<string, unknown>):
     coordinator.bindLateReviewRoute(resolveLateReviewRoute(resolved.nativeReview, ctx.providerRoute));
     module = new BundleMemoryModule(coordinator, () => {
       if (!reviewServer) throw new Error('bundle-memory requires a validated tool isolation configuration');
-      return openReviewMemory(reviewServer);
+      return openReviewMemory(reviewServer, resolved.gitPublication ? () => coordinator.publications : undefined);
     });
     return module;
   });

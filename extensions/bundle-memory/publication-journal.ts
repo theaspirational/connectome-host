@@ -2,9 +2,9 @@
  * The Host's durable side of an OKFy publication (EQN70 A4): the `Host` of
  * OKFy's `publication.py` (112e89c3), kept in the resident's Chronicle store.
  *
- * DORMANT: no Host start, recipe option, tool or route makes one. It starts no
- * process and reads no bundle; how an intent travels between OKFy and this
- * object is the integration's, and so is the `scratch` directory.
+ * Made only under the extension's `gitPublication` option (off by default). It
+ * starts no process and reads no bundle; how an intent travels between OKFy and
+ * this object is publication-link.ts.
  *
  * What is Chronicle's: the records themselves (`appendJson`), their order and
  * checksums, `sync()`, the one-process lock, and finding them again by type
@@ -32,7 +32,11 @@
  *     will.
  *
  * An attempt is held until its own evidence settles it: `published` and
- * `settled`, `not-published` and `fenced`, or withdrawn. No time limit, later
+ * `settled`, `not-published` and `fenced`, or withdrawn. `unclear` is the one
+ * other end: OKFy, with every earlier writer excluded, found evidence that
+ * contradicts itself, so no later look can settle it. It says neither
+ * "published" nor "not published", keeps the intent as it was, and its
+ * operation is never opened again. No time limit, later
  * attempt or restart ends a hold, and every attempt, unpublished ones included,
  * stays readable. A stored record that is not understood, or a write whose fate
  * is not known, stops all writes here (`fault`); a storage fault ends with a
@@ -80,14 +84,24 @@ export interface PublicationAttempt {
   readonly intent: Readonly<PublicationIntent> | null;
   /** Closed before any intent. */
   readonly withdrawn: boolean;
+  /** Closed for good on evidence that contradicts itself; `intent` stays as it was last recorded. */
+  readonly unclear?: PublicationContradiction;
 }
+
+/** What contradicted what, as a closed set: never OKFy's text. */
+export const PUBLICATION_CONTRADICTIONS = [
+  'commit-named-but-absent', 'epoch-names-other-commit', 'commit-without-epoch', 'commit-of-fenced-attempt',
+  'ambiguous-receipts', 'base-left-history', 'epoch-history-broken', 'outcome-changed',
+] as const;
+export type PublicationContradiction = typeof PUBLICATION_CONTRADICTIONS[number];
 
 /** One Chronicle record. `plan` binds a result to the whole intent it belongs to. */
 type PublicationRecord =
   | { kind: 'open'; attempt: string; operationId: string }
   | { kind: 'intent'; intent: PublicationIntent }
   | ({ kind: 'result'; attempt: string; plan: string } & PublicationOutcome)
-  | { kind: 'withdrawn'; attempt: string };
+  | { kind: 'withdrawn'; attempt: string }
+  | { kind: 'unclear'; attempt: string; plan: string; reason: PublicationContradiction };
 
 type PublicationStore = Pick<JsStore, 'appendJson' | 'getRecordIdsByType' | 'getRecords' | 'sync'>;
 
@@ -161,16 +175,22 @@ function readRecord(value: unknown): PublicationRecord {
   const kind = (value as { kind?: unknown } | null)?.kind;
   if (kind === 'intent') return { kind, intent: readIntent(shape(value, ['kind', 'intent']).intent) };
   const fields = kind === 'open' ? ['operationId'] : kind === 'result' ? ['plan', 'phase', 'outcome']
-    : kind === 'withdrawn' ? [] : refuse('unknown record');
+    : kind === 'withdrawn' ? [] : kind === 'unclear' ? ['plan', 'reason'] : refuse('unknown record');
   const v = shape(value, ['kind', 'attempt', ...fields]);
   const attempt = text(v.attempt, OPERATION_ID_RE, 'attempt ID');
   if (kind === 'open') return { kind, attempt, operationId: text(v.operationId, OPERATION_ID_RE, 'operation ID') };
   if (kind === 'result') return { kind, attempt, plan: text(v.plan, SHA256_RE, 'plan digest'), ...outcomeOf(v) };
+  if (kind === 'unclear') {
+    if (!(PUBLICATION_CONTRADICTIONS as readonly unknown[]).includes(v.reason)) refuse('unknown reason');
+    return { kind, attempt, plan: text(v.plan, SHA256_RE, 'plan digest'), reason: v.reason as PublicationContradiction };
+  }
   return { kind: 'withdrawn', attempt };
 }
 
 /** Nobody knows yet whether this attempt moved the refs, or still can. */
-const unresolved = (a: PublicationAttempt) => !a.withdrawn && (a.intent === null || a.intent.outcome === 'unknown');
+const unresolved = (a: PublicationAttempt) => !a.withdrawn && !a.unclear && (a.intent === null || a.intent.outcome === 'unknown');
+/** Not closed yet: unresolved, or published with files that are still due. OKFy's own "outstanding". */
+const outstanding = (a: PublicationAttempt) => unresolved(a) || (!a.unclear && a.intent?.phase === 'pending');
 
 /** The attempt after `record`, or a throw. The only rule for what may follow what. */
 function step(attempts: ReadonlyMap<string, PublicationAttempt>, record: PublicationRecord): PublicationAttempt {
@@ -181,6 +201,7 @@ function step(attempts: ReadonlyMap<string, PublicationAttempt>, record: Publica
     for (const other of attempts.values()) {
       const same = other.operationId === record.operationId;
       if (same && other.intent?.outcome === 'published') refuse('the operation is already published');
+      if (same && other.unclear) refuse('the operation is closed as unclear');
       // OKFy allows a new attempt of the SAME operation beside one whose intent is held: at most one publishes.
       if (unresolved(other) && !(same && other.intent)) refuse('an earlier attempt is not settled');
     }
@@ -188,14 +209,21 @@ function step(attempts: ReadonlyMap<string, PublicationAttempt>, record: Publica
   }
   if (!was) return refuse('the attempt was not opened');
   if (was.withdrawn) return refuse('the attempt was withdrawn');
+  if (was.unclear) return refuse('the attempt is closed as unclear');
   if (record.kind === 'withdrawn') return was.intent ? refuse('the attempt has an intent') : { ...was, withdrawn: true };
   if (record.kind === 'intent') {
     if (was.intent) refuse('the attempt already has an intent');
     if (record.intent.outcome !== 'unknown') refuse('an outcome without its intent');
     if (record.intent.operation_id !== was.operationId) refuse('the intent is for another operation');
+    for (const other of attempts.values()) {
+      if (other.operationId === was.operationId && other.intent && other.intent.request !== record.intent.request) {
+        refuse('the operation was announced with another request');
+      }
+    }
     return { ...was, intent: record.intent };
   }
   if (!was.intent || record.plan !== was.intent.plan) return refuse('the result is for another intent');
+  if (record.kind === 'unclear') return outstanding(was) ? { ...was, unclear: record.reason } : refuse('the attempt is settled');
   // What is known is never replaced by "unknown" or by its opposite; a published attempt's settlement may change.
   if (record.outcome === 'unknown' || (was.intent.outcome !== 'unknown' && was.intent.outcome !== record.outcome)) {
     refuse('the result contradicts the stored one');
@@ -235,7 +263,17 @@ export class PublicationJournal {
 
   /** Every attempt that is not settled, oldest first. */
   held(): PublicationAttempt[] {
-    return [...this.attempts.values()].filter(a => unresolved(a) || (a.intent?.outcome === 'published' && a.intent.phase !== 'settled'));
+    return [...this.attempts.values()].filter(a => outstanding(a) || (!a.unclear && a.intent?.phase === 'diverged'));
+  }
+
+  /** The held attempts that `publication.recover` may still close, oldest first. A diverged one is not: its files are somebody else's. */
+  outstanding(): PublicationAttempt[] {
+    return [...this.attempts.values()].filter(outstanding);
+  }
+
+  /** Every attempt of one operation, oldest first. */
+  of(operationId: string): PublicationAttempt[] {
+    return [...this.attempts.values()].filter(a => a.operationId === operationId);
   }
 
   /** Store a fresh attempt ID for an operation, before OKFy is asked. */
@@ -259,6 +297,12 @@ export class PublicationJournal {
   /** Close an attempt that has announced no intent; OKFy can no longer record one, so it can move no ref. */
   withdraw(attempt: string): void {
     this.write({ kind: 'withdrawn', attempt });
+  }
+
+  /** Close an outstanding attempt whose evidence contradicts itself. The caller has every earlier writer of it excluded. */
+  unclear(attempt: string, reason: PublicationContradiction): void {
+    const plan = this.attempts.get(attempt)?.intent?.plan ?? refuse('the attempt has no intent');
+    this.write({ kind: 'unclear', attempt, plan, reason });
   }
 
   private writable(): void {

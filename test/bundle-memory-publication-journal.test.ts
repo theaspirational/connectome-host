@@ -184,7 +184,9 @@ describe('publication journal: what is refused', () => {
     refused(() => journal.open(uuid(4), op(4)), 'not settled');
     // The same operation may be sent again beside its held intent; both stay on record.
     journal.open(uuid(4), op(3));
-    journal.record(uuid(4), intentOf(4, { operation_id: op(3) }));
+    // It is the same write only with the same request.
+    refused(() => journal.record(uuid(4), intentOf(4, { operation_id: op(3) })), 'another request');
+    journal.record(uuid(4), intentOf(4, { operation_id: op(3), request: intentOf(3).request }));
     expect(journal.held().map(a => a.attempt)).toEqual([uuid(3), uuid(4)]);
   });
 

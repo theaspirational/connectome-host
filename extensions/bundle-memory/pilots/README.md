@@ -624,7 +624,8 @@ one sentence (`reconciled`, `binding-mismatch`, `operation-mismatch`,
 `journal-unreadable`, `evidence-unreadable`, `writer-foreign`,
 `writer-exit-unconfirmed`, `diverged`, `uncommitted`, `writer-unsettled`,
 `core-uncommitted`, `core-not-confirmed`, `recorded-core-unbound`,
-`head-moved`, `save-failed` and the other refusals), plus per-operation
+`head-moved`, `publication-unsettled`, `main-not-validated`, `save-failed` and
+the other refusals), plus per-operation
 identifiers, recorded status and outcome of exact shape. The Web UI rebuilds
 the answer field by field: a code it does not know is shown as
 `unclassified` and an exception inside the Host as `internal-error`, both
@@ -657,7 +658,22 @@ bundle `HEAD` that must not move meanwhile. Per recorded operation:
   exit), reads the evidence again, and opens a fresh client afterwards.
 - *writer-unsettled*: as *not-landed*, but the writer's exit is not proven.
   The hold stays.
+- *unclear* (only with `gitPublication`): OKFy excluded every earlier writer and
+  its evidence contradicts itself. The attempt is closed with a fixed reason,
+  the operation is never sent again, nothing is credited, and the stretch is
+  recorded as a gap. The hold goes only after the current `main` was validated
+  afresh as the confirmed memory (`main-not-validated` otherwise).
 - *diverged*: anything else. The hold stays.
+
+With `gitPublication: true` (default off) Review writes only through OKFy's Git
+publication, and each attempt and OKFy's intent are in Chronicle before a ref
+moves. A hold whose every dispatched write is such a recorded attempt is then
+reconciled by the Host itself, at start and again with a growing pause, by the
+same checks. Damaged evidence, or a writer that is not excluded, keeps Review
+writes stopped (notice `bundle-publication-held`, with the code) while ordinary
+turns continue. Any other hold still needs the operator. An OKFy adapter that
+does not offer the publication contract (`publication-link.ts`) gets no writes;
+there is no fallback to direct ones.
 
 The journal's recorded core file list is then bound to evidence the journal
 does not supply, before it is used. The trusted value is the confirmed
