@@ -19,6 +19,7 @@ import fs from 'node:fs';
 import { createHash } from 'node:crypto';
 import { join, relative, sep } from 'node:path';
 import { dlopen } from 'bun:ffi';
+import { audienceOf, residentContextOptions } from '@animalabs/agent-framework';
 import { JsStore } from '@animalabs/chronicle';
 import { ContextManager } from '@animalabs/context-manager';
 import { STORE_FILES } from './session-layout.js';
@@ -29,8 +30,10 @@ type Recovery = ReturnType<JsStore['recovery']>;
 /** Work that may be waiting, for an operator to settle before a start. None
  *  found doesn't prove that every outside action was settled. */
 export interface PendingInput {
-  /** Rows on the current branch that some resident was never shown. Null
-   *  when the store doesn't say. */
+  /** Rows on the current branch that are meant for a resident, by the
+   *  framework's own rules, and that it was never shown. Null when the store
+   *  doesn't say. What a tune-out holds back isn't counted, nor what another
+   *  kind of reader, such as the subconscious, has yet to see. */
   unpresented: number | null;
   /** Names in the store's recovery directory, not read. */
   recoveryFiles: string[];
@@ -53,7 +56,12 @@ export type StoreFinding =
   /** A whole store with no records. It doesn't show that anyone asked for a
    *  new resident here: that takes the operator's word. */
   | { kind: 'empty'; id: string; pending: PendingInput }
-  // The next three are evidence of loss or of an interrupted write.
+  /** A whole store with blobs and no records, as a Host leaves that stored a
+   *  blob and nothing else. It doesn't show that records were lost, nor, any
+   *  more than an empty one, that a new resident may be made here. */
+  | { kind: 'blobs-only'; id: string; blobs: number; pending: PendingInput }
+  // The next three are evidence of loss or of an interrupted write, given
+  // only for a known layout and format that held still.
   | { kind: 'incomplete'; id: string; missing: string[] }
   | { kind: 'recovered'; id: string; recovery: Recovery } & FirstOpenEffects
   | { kind: 'damaged'; id: string; reason: string } & FirstOpenEffects
@@ -96,6 +104,8 @@ interface Survey {
   orphans: string[];
   indexRemnants: string[];
   recoveryFiles: string[];
+  /** Chronicle's own entries that aren't there. */
+  missing: string[];
   /** Chronicle's own entries, by path in the store: what the copy holds. */
   entries: Map<string, fs.BigIntStats>;
   /** Everything looked at, to tell whether it changed since. */
@@ -184,8 +194,7 @@ function survey(data: string): Survey {
     } else stop('unsupported', `${path} isn't part of a known store`);
   }
   const missing = [...STORE_FILES, 'blobs'].filter(name => !names.includes(name));
-  if (missing.length) throw new Stop({ kind: 'incomplete', id, missing });
-  for (const shard of list(join(store, 'blobs'))) {
+  for (const shard of names.includes('blobs') ? list(join(store, 'blobs')) : []) {
     const path = join(store, 'blobs', shard);
     if (unsaved.test(shard)) {
       add(join('blobs', shard), file(path));
@@ -201,7 +210,18 @@ function survey(data: string): Survey {
     }
   }
   seen.push(recoveryFiles);
-  return { id, store, orphans, indexRemnants, recoveryFiles, entries, identity: JSON.stringify(seen) };
+  return { id, store, orphans, indexRemnants, recoveryFiles, missing, entries, identity: JSON.stringify(seen) };
+}
+
+/** Whatever else a second look finds, the first was of something else. */
+function checkUnchanged(data: string, before: Survey): void {
+  let identity: string | undefined;
+  try {
+    identity = survey(data).identity;
+  } catch (error) {
+    if (!(error instanceof Stop) || error.finding.kind === 'unreadable') throw error;
+  }
+  if (identity !== before.identity) stop('busy', `${before.store} or its surroundings changed while the store was read`);
 }
 
 function openPlain(path: string): number {
@@ -224,6 +244,19 @@ function holdLock(path: string): () => void {
     }
     return () => fs.closeSync(fd);
   } finally { libc.close(); }
+}
+
+// A MANIFEST is a magic, a version and, from version 2, a word of features.
+function checkFormat(path: string): void {
+  const start = Buffer.alloc(13);
+  const fd = openPlain(path);
+  let length: number;
+  try { length = reading(path, () => fs.readSync(fd, start, 0, start.length, 0)); } finally { fs.closeSync(fd); }
+  if (length < 5 || start.toString('latin1', 0, 4) !== 'RST\0') return;
+  const version = start[4]!;
+  if (version > 2 || (version === 2 && length === start.length && start.readBigUInt64LE(5) !== 1n)) {
+    stop('unsupported', `${path} is of a newer format`);
+  }
 }
 
 const CHUNK = 1 << 20;
@@ -310,47 +343,64 @@ export function firstOpen(copy: string): FirstOpenEffects & { store?: JsStore; e
   }
 }
 
-// A MANIFEST is a magic, a version and, from version 2, a word of features.
-function newerFormat(copy: string): boolean {
-  const manifest = fs.readFileSync(join(copy, 'MANIFEST'));
-  if (manifest.length < 5 || manifest.toString('latin1', 0, 4) !== 'RST\0') return false;
-  const version = manifest[4]!;
-  return version > 2 || (version === 2 && manifest.length >= 13 && manifest.readBigUInt64LE(5) !== 1n);
-}
-
 const damage = new Set([
   'Corruption', 'ChecksumMismatch', 'HashMismatch', 'InvalidFormat', 'Deserialization', 'RecordNotFound', 'BlobNotFound',
 ]);
 
-// The copy holds the original's exact bytes, so what Chronicle finds wrong in
-// it is wrong in the original, while a failure of the system is the copy's.
-function refused(id: string, copy: string, error: unknown, effects: FirstOpenEffects): StoreFinding {
-  const { code, message } = error as { code?: string; message?: string };
-  const reason = `${code ?? 'Error'}: ${(message ?? String(error)).replaceAll(copy, 'the copy')}`;
-  if (code === 'InvalidFormat' && newerFormat(copy)) return { kind: 'unsupported', reason };
-  // An I/O error with no error number is a file that ends too soon.
-  if (effects.changed.length || damage.has(code ?? '') || (code === 'Io' && !/\(os error \d+\)/.test(reason))) {
-    return { kind: 'damaged', id, reason, truncated: effects.truncated, changed: effects.changed };
+// An I/O error of a file that ends too soon is of its bytes.
+const endsTooSoon = (code?: string, message = '') => code === 'Io' && /failed to fill whole buffer|unexpected end of file/.test(message);
+
+// Whether the system, the disk or another process failed the copy, and not
+// the bytes in it. Chronicle ends a system error with its number, whatever it
+// was reading; context-manager may wrap one.
+function ofTheScratch(error: unknown): boolean {
+  for (let at = error; at instanceof Error; at = at.cause) {
+    const { code, message, errno } = at as NodeJS.ErrnoException;
+    if (errno !== undefined || /\(os error \d+\)/.test(message)) return true;
+    if (code === 'DurabilityLost' || code === 'Locked' || (code === 'Io' && !endsTooSoon(code, message))) return true;
   }
+  return false;
+}
+
+// The copy holds the original's exact bytes, so what Chronicle finds wrong in
+// them is wrong in the original. A failure of the copy says nothing of them,
+// whatever the open had changed by then, nor does a failure of the probe itself.
+function refused(id: string, copy: string, error: unknown, { truncated, changed }: FirstOpenEffects): StoreFinding {
+  const { code, message } = error as { code?: string; message?: string };
+  if (ofTheScratch(error) || !code) throw error;
+  const reason = `${code}: ${(message ?? '').replaceAll(copy, 'the copy')}`;
+  if (changed.length || damage.has(code) || endsTooSoon(code, message)) return { kind: 'damaged', id, reason, truncated, changed };
   return { kind: 'unreadable', reason };
 }
 
-// Every resident reads the shared rows through its own window. A window not
-// yet written down can't tell a row that arrived from one that was shown.
+// Every resident reads the shared rows through its own view and window. A
+// window not yet written down can't tell a row that arrived from one that was
+// shown.
 async function unpresentedRows(store: JsStore, states: string[], messages: number): Promise<number | null> {
   if (messages === 0) return 0;
-  const residents = new Set(states.flatMap(state => /^(agents\/[^/]+)\/(?:context|window)$/.exec(state)?.[1] ?? []));
+  const residents = new Set(states.flatMap(state => /^agents\/(.+)\/(?:context|window)$/.exec(state)?.[1] ?? []));
   if (!residents.size) return null;
   const rows = new Set<string>();
   try {
-    for (const namespace of residents) {
-      const manager = await ContextManager.open({ store, namespace });
+    for (const name of residents) {
+      const options = residentContextOptions(name);
+      const manager = await ContextManager.open({ store, ...options });
       try {
         if (manager.windowMode() !== 'presented') return null;
-        for (const row of manager.getUnpresentedMessages()) rows.add(row.id);
+        for (const row of manager.getUnpresentedMessages()) {
+          if (!options.viewFilter!(row)) continue;
+          // As the framework presents rows: one with no stamp is for every
+          // resident, and one with a stamp for those it names. Another's own
+          // row is for this one only if it is configured to observe the other,
+          // which the store doesn't say.
+          const stamp = audienceOf(row.metadata);
+          if (stamp?.ownRowOf !== undefined && stamp.ownRowOf !== name) return null;
+          if (!stamp || stamp.ownRowOf === name || stamp.audience.includes(name)) rows.add(row.id);
+        }
       } finally { manager.close(); }
     }
-  } catch {
+  } catch (error) {
+    if (ofTheScratch(error)) throw error;
     return null;
   }
   return rows.size;
@@ -363,8 +413,8 @@ async function examine(copy: string, { id, recoveryFiles }: Survey): Promise<Sto
     if (recovery !== null || changed.length) return { kind: 'recovered', id, recovery, truncated, changed };
     const { recordCount: records, blobCount } = store.stats();
     if (records === 0) {
-      if (blobCount) return { kind: 'damaged', id, reason: 'blobs are there, and no record is', truncated, changed };
-      return { kind: 'empty', id, pending: { unpresented: 0, recoveryFiles } };
+      const pending = { unpresented: 0, recoveryFiles };
+      return blobCount ? { kind: 'blobs-only', id, blobs: blobCount, pending } : { kind: 'empty', id, pending };
     }
     const states = store.listStates().map(state => state.id);
     const messages = states.includes('messages') ? store.getStateLen('messages') ?? 0 : 0;
@@ -405,13 +455,18 @@ export async function probeSoleStore(data: string, options: { writer: 'stopped';
     const root = reading(data, () => fs.realpathSync(data));
     if (within(root, scratch)) throw new Error(`The scratch directory ${scratch} is inside the data directory`);
     const before = found = survey(root);
-    const release = holdLock(join(before.store, 'LOCK'));
+    const release = before.entries.has('LOCK') ? holdLock(join(before.store, 'LOCK')) : () => {};
     let copy: string;
     try {
+      if (before.entries.has('MANIFEST')) checkFormat(join(before.store, 'MANIFEST'));
+      if (before.missing.length) {
+        checkUnchanged(root, before);
+        throw new Stop({ kind: 'incomplete', id: before.id, missing: before.missing });
+      }
       own = fs.mkdtempSync(join(scratch, 'store-probe-'));
       copy = join(own, 'store');
       const copied = copyStore(before, copy);
-      if (survey(root).identity !== before.identity) stop('busy', `${before.store} or its surroundings changed while the store was read`);
+      checkUnchanged(root, before);
       const held = contents(copy);
       for (const [name, expected] of copied) {
         if (held.get(name) !== expected) throw new Error(`The copy of ${name} in ${scratch} isn't what was written`);

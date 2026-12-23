@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import { createHash } from 'node:crypto';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { asOwnRow, withAudience } from '@animalabs/agent-framework';
 import { JsStore } from '@animalabs/chronicle';
 import { ContextManager } from '@animalabs/context-manager';
 import { firstOpen, probeSoleStore } from '../src/session-probe.js';
@@ -120,7 +121,7 @@ test('rows whose presentation was never written down are unknown, not zero', asy
   expect(await probe()).toMatchObject({ kind: 'complete', messages: 1, pending: { unpresented: null } });
 });
 
-test('a whole store with no records is empty, unless it has blobs', async () => {
+test('a whole store with no records is empty, or holds blobs only, which is no sign of loss', async () => {
   JsStore.create({ path: store }).close();
   expect(await probe()).toEqual({
     kind: 'empty', id: ID, pending: { unpresented: 0, recoveryFiles: [] }, orphans: [], indexRemnants: [], opens: 1,
@@ -128,8 +129,55 @@ test('a whole store with no records is empty, unless it has blobs', async () => 
   const made = JsStore.open({ path: store });
   made.storeBlob(Buffer.from('Fictional picture'), 'text/plain');
   made.close();
-  expect(await probe()).toMatchObject({ kind: 'damaged', truncated: false });
+  expect(await probe()).toEqual({
+    kind: 'blobs-only', id: ID, blobs: 1, pending: { unpresented: 0, recoveryFiles: [] }, orphans: [], indexRemnants: [], opens: 1,
+  });
 });
+
+type Metadata = Parameters<ContextManager['addMessage']>[2];
+
+/** Two residents of one store, whose windows are written down before the
+ *  rows are stored; `shown` are the residents each row is presented to. */
+async function residents(rows: Array<{ metadata?: Metadata; shown?: string[] }>) {
+  const made = JsStore.create({ path: store });
+  const managers = new Map<string, ContextManager>();
+  for (const name of ['amber', 'birch']) {
+    const manager = await ContextManager.open({ store: made, namespace: `agents/${name}` });
+    if (!managers.size) manager.addMessage('user', say('Before windows'));
+    managers.set(name, manager);
+  }
+  for (const manager of managers.values()) manager.presentRows([]);
+  for (const { metadata, shown = [] } of rows) {
+    const id = managers.get('amber')!.addMessage('user', say('Fictional row'), metadata);
+    for (const name of shown) managers.get(name)!.presentRows([id]);
+  }
+  for (const manager of managers.values()) manager.close();
+  made.close();
+}
+
+const injection = (agent: string) => asOwnRow({
+  system: true, kind: 'context-injection',
+  contextInjection: { agent, namespace: 'fictional', contentHash: '0', part: 0, parts: 1 },
+}, agent);
+const held = { tuneOut: { epochId: 'fictional' } };
+for (const [what, rows, unpresented] of [
+  ['context injections each shown to its owner', [
+    { metadata: injection('amber'), shown: ['amber'] }, { metadata: injection('birch'), shown: ['birch'] },
+  ], 0],
+  ['a resident\'s own injection that it was never shown', [{ metadata: injection('amber') }], 1],
+  ['mail shown to the one it names', [{ metadata: withAudience({}, ['birch']), shown: ['birch'] }], 0],
+  ['mail not shown to the one it names', [{ metadata: withAudience({}, ['birch']), shown: ['amber'] }], 1],
+  ['a row for both that one was shown', [{ metadata: withAudience({}, ['amber', 'birch']), shown: ['amber'] }], 1],
+  ['a row without a stamp that neither was shown', [{}], 1],
+  ['a row that a tune-out holds back', [{ metadata: withAudience(held, []) }, { metadata: held }], 0],
+  // Amber's turn is Birch's to see only if Birch is configured to observe it.
+  ['another resident\'s own turn', [{ metadata: asOwnRow({}, 'amber'), shown: ['amber'] }], null],
+] as Array<[string, Parameters<typeof residents>[0], number | null]>) {
+  test(`with two residents, ${what}: ${unpresented ?? 'unknown'} unpresented`, async () => {
+    await residents(rows);
+    expect(await probe()).toMatchObject({ kind: 'complete', messages: 1 + rows.length, pending: { unpresented } });
+  });
+}
 
 test('a torn tail that the next open no longer reports is still found, every time', async () => {
   plain();
@@ -197,6 +245,40 @@ for (const name of ['LOCK', 'MANIFEST', 'branches.bin', 'records.log', 'state-in
   });
 }
 
+test('a store with a part missing is incomplete only if the rest is known and held still', async () => {
+  await resident();
+  fs.renameSync(join(store, 'branches.bin'), join(root, 'branches.bin'));
+  const manifest = fs.readFileSync(join(store, 'MANIFEST'));
+  for (const newer of ['5253540003', '52535400020300000000000000']) {
+    fs.writeFileSync(join(store, 'MANIFEST'), Buffer.from(newer, 'hex'));
+    expect(await probe(), newer).toMatchObject({ kind: 'unsupported', opens: 0 });
+  }
+  fs.writeFileSync(join(store, 'MANIFEST'), manifest);
+  for (const foreign of ['foreign-format', 'ab/foreign']) {
+    fs.mkdirSync(join(store, 'blobs', foreign), { recursive: true });
+    expect(await probe(), foreign).toMatchObject({ kind: 'unsupported', opens: 0 });
+    fs.rmSync(join(store, 'blobs', foreign.split('/')[0]!), { recursive: true });
+  }
+  expect(await probe()).toMatchObject({ kind: 'incomplete', missing: ['branches.bin'], opens: 0 });
+
+  // What is missing turns up between the two looks.
+  const read = fs.readSync;
+  const during = spyOn(fs, 'readSync').mockImplementation(((...args: Parameters<typeof read>) => {
+    if (fs.existsSync(join(root, 'branches.bin'))) fs.renameSync(join(root, 'branches.bin'), join(store, 'branches.bin'));
+    return read(...args);
+  }) as typeof read);
+  try {
+    expect(await probeSoleStore(data, { writer: 'stopped', scratch })).toMatchObject({ kind: 'busy' });
+  } finally { during.mockRestore(); }
+
+  // Held by a process, though a part is missing.
+  const running = JsStore.open({ path: store });
+  try {
+    fs.rmSync(join(store, 'branches.bin'));
+    expect(await probe()).toMatchObject({ kind: 'busy', opens: 0 });
+  } finally { running.close(); }
+});
+
 test('damaged records and checkpoints are damage', async () => {
   await resident(3);
   const good = join(root, 'good');
@@ -230,7 +312,7 @@ test('a newer format is unsupported, not damaged', async () => {
   await resident();
   for (const manifest of ['5253540003', '52535400020300000000000000']) {
     fs.writeFileSync(join(store, 'MANIFEST'), Buffer.from(manifest, 'hex'));
-    expect(await probe()).toMatchObject({ kind: 'unsupported', opens: 1 });
+    expect(await probe()).toMatchObject({ kind: 'unsupported', opens: 0 });
   }
 });
 
@@ -342,6 +424,38 @@ test('a store that changes while it is copied is busy', async () => {
   } finally { during.mockRestore(); open.mockRestore(); }
 });
 
+test('a store that loses a part, or gains a foreign one, once it is copied is busy', async () => {
+  await resident();
+  for (const change of [
+    () => fs.rmSync(join(store, 'branches.bin')),
+    () => fs.writeFileSync(join(store, 'foreign'), ''),
+    () => fs.writeFileSync(join(data, 'sessions.json'), '{}'),
+  ]) {
+    const good = join(root, 'good');
+    fs.cpSync(data, good, { recursive: true });
+    // Every entry is in the copy by the time its size is checked.
+    const stat = fs.fstatSync;
+    const sizes = fs.readdirSync(store, { recursive: true, withFileTypes: true })
+      .filter(entry => entry.isFile() && !entry.parentPath.includes('recovery')).length;
+    let checked = 0;
+    const during = spyOn(fs, 'fstatSync').mockImplementation(((...args: Parameters<typeof stat>) => {
+      const info = stat(...args);
+      // Each file is looked at twice: the original, and then its copy.
+      if (++checked === 2 * sizes) change();
+      return info;
+    }) as typeof stat);
+    const open = spyOn(JsStore, 'open');
+    try {
+      expect(await probeSoleStore(data, { writer: 'stopped', scratch })).toMatchObject({ kind: 'busy' });
+      expect(checked).toBe(2 * sizes);
+      expect(open).not.toHaveBeenCalled();
+      expect(fs.readdirSync(scratch)).toEqual([]);
+    } finally { during.mockRestore(); open.mockRestore(); }
+    fs.rmSync(data, { recursive: true });
+    fs.renameSync(good, data);
+  }
+});
+
 test('the copy is private, by bytes, and has no links to the original', async () => {
   const made = JsStore.create({ path: store });
   // Both longer than one chunk of the copy.
@@ -378,6 +492,45 @@ test('a probe that can\'t work throws instead of finding anything', async () => 
   await expect(probing({ writer: 'stopped', scratch: store })).rejects.toThrow('inside the data directory');
   fs.chmodSync(scratch, 0o500);
   try { await expect(probing({ writer: 'stopped', scratch })).rejects.toThrow('EACCES'); } finally { fs.chmodSync(scratch, 0o700); }
+});
+
+test('a failure of the copy is thrown, and never a finding of the original', async () => {
+  await resident(1);
+  const before = tree(data);
+  const probing = () => probeSoleStore(data, { writer: 'stopped', scratch });
+  const open = JsStore.open;
+  const failing = (message: string, code: string) => Object.assign(new Error(message), { code });
+  const opens: Array<[string, (config: Parameters<typeof open>[0]) => JsStore]> = [
+    // Chronicle's own error, from the file system.
+    ['os error 13', config => {
+      fs.chmodSync(join(config.path, 'LOCK'), 0o400);
+      return open.call(JsStore, config);
+    }],
+    // Simulated: the disk fills up once the open has cut the log.
+    ['os error 28', config => {
+      fs.truncateSync(join(config.path, 'records.log'), 10);
+      throw failing('IO error: No space left on device (os error 28)', 'Io');
+    }],
+    ['os error 5', () => { throw failing('IO error while reading data: Input/output error (os error 5)', 'Corruption'); }],
+    ['whole buffer', () => { throw failing('IO error: failed to write whole buffer', 'Io'); }],
+    ['Durability lost', () => { throw failing('Durability lost: fsync failed', 'DurabilityLost'); }],
+  ];
+  for (const [message, fail] of opens) {
+    const during = spyOn(JsStore, 'open').mockImplementation(fail);
+    try { await expect(probing(), message).rejects.toThrow(message); } finally { during.mockRestore(); }
+    expect(fs.readdirSync(scratch)).toEqual([]);
+  }
+
+  // The same once the store is open, while its residents are read.
+  const during = spyOn(ContextManager, 'open');
+  try {
+    during.mockRejectedValueOnce(new Error('Not opened', { cause: failing('IO error: No space left on device (os error 28)', 'Io') }));
+    await expect(probing()).rejects.toThrow('Not opened');
+    during.mockRejectedValueOnce(new Error('store topology rejected: fictional'));
+    expect(await probing()).toMatchObject({ kind: 'complete', pending: { unpresented: null } });
+  } finally { during.mockRestore(); }
+  expect(tree(data)).toEqual(before);
+  expect(fs.readdirSync(scratch)).toEqual([]);
 });
 
 async function host(input: string) {
