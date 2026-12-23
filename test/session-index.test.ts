@@ -133,7 +133,7 @@ for (const mode of ['TUI', 'readline']) {
 }
 
 // The process timeout bounds the socket read too, including a live but stopped Host.
-async function headless(command: string, fault: string, reply?: string, corrId?: string) {
+async function headless(command: string, fault?: string, reply?: string, corrId?: string) {
   const child = start([join(import.meta.dir, '../src/index.ts'), join(root, 'recipe.json'), '--headless'], '', fault);
   const stderr = child.stderr.text();
   const stdout = child.stdout.text();
@@ -172,23 +172,32 @@ async function headless(command: string, fault: string, reply?: string, corrId?:
       socket.destroy();
     }
     const code = await child.exited;
-    return { code, err: await stderr, output, session, answered, done };
+    return { code, signal: child.signalCode, err: await stderr, output, session, answered, done };
   } finally {
     if (child.exitCode === null && child.signalCode === null) child.kill('SIGKILL');
     await Promise.all([child.exited, stdout, stderr]);
   }
 }
 
-test('headless switch recovers one parent sync failure and the new agent answers', async () => {
+async function successfulHeadlessSwitch(fault?: string) {
   const { command, next, original } = seed();
-  const result = await headless(command, 'once:parent-sync:1', 'Session switched.');
+  const result = await headless(command, fault, 'Session switched.');
   expect(result.code, result.err).toBe(0);
   expect(result.output.filter(line => line === 'Session switched.')).toHaveLength(1);
   expect(result.session).toBe(next.name);
   expect(result.answered).toBe(true);
+  checkIndex(original, next.id);
+  return result;
+}
+
+test('headless switch without faults keeps serving the new session until shutdown', async () => {
+  await successfulHeadlessSwitch();
+}, 15_000);
+
+test('headless switch recovers one parent sync failure and the new agent answers', async () => {
+  const result = await successfulHeadlessSwitch('once:parent-sync:1');
   const sequence = Array.from(result.err.matchAll(/^index-step (.+)$/gm), m => m[1]);
   expect(sequence).toEqual([...points.filter(p => p !== 'after:parent-sync'), ...points]);
-  checkIndex(original, next.id);
 }, 15_000);
 
 test('headless switch with persistent uncertainty exits rather than staying up inert', async () => {
@@ -201,20 +210,24 @@ test('headless switch with persistent uncertainty exits rather than staying up i
   checkIndex(original, next.id);
 }, 15_000);
 
-for (const [step, reason] of [
-  ['rename', 'sessions.json was not replaced: injected rename'],
-  ['parent-sync', 'sessions.json was replaced, but durability is uncertain: injected parent-sync'],
+for (const [step, fault, reason] of [
+  ['rename', 'fail:rename', 'sessions.json was not replaced: injected rename'],
+  ['rename before the listen callback', 'early:rename', 'sessions.json was not replaced: injected rename'],
+  ['parent-sync', 'fail:parent-sync', 'sessions.json was replaced, but durability is uncertain: injected parent-sync'],
 ] as const) {
   test('headless failed switch at ' + step + ' answers the correlated command before nonzero exit', async () => {
     const { command, old, next, original } = seed();
-    const result = await headless(command, 'fail:' + step, undefined, 'switch-1');
-    expect(result.code, result.err).toBe(1);
+    const result = await headless(command, fault, undefined, 'switch-1');
+    if (fault === 'early:rename') expect(result.err).toContain('index-step before:rename\nlisten callback after rename');
     expect(result.done).toEqual([{ corrId: 'switch-1', error: reason }]);
     expect(result.output).not.toContain('Session switched.');
+    checkIndex(original, step === 'parent-sync' ? next.id : old.id);
+    expect(result.signal, result.err).toBeNull();
+    expect(result.code, result.err).toBe(1);
     expect(fs.readFileSync(join(data, 'headless.log'), 'utf8')).toContain('Session switch failed: ' + reason);
     expect(fs.existsSync(join(data, 'ipc.sock'))).toBe(false);
+    expect(fs.existsSync(join(data, 'quarantine.sock'))).toBe(false);
     expect(fs.existsSync(join(data, 'headless.pid'))).toBe(false);
-    checkIndex(original, step === 'rename' ? old.id : next.id);
   }, 15_000);
 }
 
