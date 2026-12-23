@@ -35,13 +35,27 @@
     count. While the oldest stretch of the window's chain waits or has spent
     its tries, no other record is recovered, also with `v1GapReview`. When
     recovery stops, the alert `timeline-recovery-stopped` says why.
-  - A pass that writes only a record sends no request that is over the
-    configured context limit, or over a lower `reviewCeilingTokens`, with its
-    output counted. What was said is sent uncut wherever that request fits.
+  - The recovery goes by the late Review's route and under its ceiling, by the
+    Host's own estimate of each request with its output counted, also where
+    `v1GapReview` is off (then the agent's route, and `reviewCeilingTokens`).
+    A pass that writes only a record keeps within the configured context limit
+    as well. On a route nothing bounds (`route-budget-unknown`) nothing is
+    sent and no try is spent, until a figure is set.
+  - For a pass that writes only a record, what was said is sent uncut wherever that request fits.
     Only otherwise is it cut, and the cut parts read on. Where even the
     shortest such reading does not fit, counted as it would be sent, nothing
     is sent and the stretch is not tried again in that window (`record-over-ceiling`; or
     `record-source-unread` where the cut parts are more than one pass may read).
+    A Gap Review whose first request does not fit is not sent or tried again
+    in that window either (`late-source-over-ceiling`). Tool results are not
+    shortened further to make a stretch fit, and a ceiling raised afterwards
+    counts from the next window on.
+  - A gap that does not fit the ceiling uncut has to be read on in parts. With
+    `nativeReview.compaction` one pass can fold what it has read and close the
+    gap. Without it no pass under that ceiling can: each of the 5 tries of a
+    window sends its requests, adds a timeline entry marked NOT CLOSED, and
+    credits nothing. Set the ceiling above the largest gap with its output and
+    about 8,000 tokens for notes, or turn compaction on.
   - A recovered record keeps the ID of the Timeline page its Review wrote. The
     next Review is told that this page does not hold the record.
   - **Known limit:** a gap whose Gap Review sent a note write and did not close

@@ -85,7 +85,7 @@ const DETAILS = [
   // the Host's own timeline page, admitted before the plan's first write (v1TimelineFiles)
   'timeline-id-invalid', 'timeline-type-undeclared', 'timeline-target-exists',
   // lookup-limit / lookup-failed
-  'max-rounds', 'max-read-calls', 'query-failed', 'show-failed',
+  'max-rounds', 'max-read-calls', 'max-reads-per-lookup', 'query-failed', 'show-failed',
   // pre-loop and fence checks
   'source-fence-missing', 'opening-span-missing', 'opening-span-changed', 'rbw-disabled',
   'assistant-participant-missing', 'no-reviewable-prefix', 'confirmed-core-unavailable',

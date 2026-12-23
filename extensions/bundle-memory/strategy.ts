@@ -73,7 +73,7 @@ import { OPERATION_ID_RE, digest as sha256Text } from './okfy.js';
 import type { BundleMemoryCoordinator, NativeReviewPassCode, NativeReviewPassStage } from './coordinator.js';
 import { buildAtomicUnits, checkCutAt, getToolResultIds, getToolUseIds, type CutAtBlocker } from './cut-planner.js';
 import { isPrivateAttemptViewSupported } from './host-private-attempts.js';
-import { effectiveNativeOutputReserveTokens } from './review-room.js';
+import { effectiveNativeOutputReserveTokens, oneRoundLookupReserveTokens } from './review-room.js';
 import { fitLookupLimits, type LookupLimits } from './lookup-room.js';
 import {
   REVIEW_FAILED_KIND,
@@ -88,7 +88,10 @@ import {
   type ReviewStartReason,
 } from './notices/review-start-notice.js';
 import { MAX_REVIEW_WRITE_JOURNAL_OPS } from './types.js';
-import { compactionWindowTokens, renderCompactionNote, type CompactionSpanMessage, type NativeReviewCompaction } from './review-compaction.js';
+import { compactionWindowTokens, knownModelWindowTokens, privateTailFold, type NativeReviewCompaction } from './review-compaction.js';
+import {
+  LATE_BUDGET_UNKNOWN, LATE_REVIEW_ASSISTANT_PARTICIPANT, lateFoldComplete, lateRouteWindowTokens, resolveLateCeiling,
+} from './late-budget.js';
 import {
   computeReviewPrefixDigest,
   findReviewableFrontier,
@@ -478,7 +481,7 @@ export interface NativeReviewAssessment {
   startHeadroomTokens?: number;
   ceilingTokens?: number;
   configuredLimitTokens?: number;
-  /** An idle start: the rounds and read calls its lookup reserve was sized for. */
+  /** An idle start: the rounds and read calls its lookup reserve was sized for (with `compaction`: read calls of each lookup). */
   lookupLimits?: { maxRounds: number; maxReadCalls: number };
   /** An idle start: the wider v1IdleReview limits the room could not hold. */
   lookupLimitsNarrowedFrom?: { maxRounds: number; maxReadCalls: number };
@@ -3400,9 +3403,13 @@ export class BundleMemoryStrategy implements ContextStrategy {
         // only the compile's provenance can, see proveNativeExposure).
         const prefix = opening.base;
         // nativeReview.compaction: this pass can fold its private tail only where the installed packages and
-        // this opening (its `complete`) allow it. Such a pass needs no lookup reserve at its start.
+        // this opening (its `complete`) allow it. Such a pass gets back the room of earlier lookups, so it holds
+        // room for one lookup at a time; any other pass holds room for all of them.
         const fold = this.nativeFoldFor(cfg, opening, prefix, configuredLimitTokens);
-        const lookupReserveTokens = fold ? 0 : cfg.lookupReserveTokens;
+        const readLimits = this.coordinator.config.readBeforeWrite;
+        const lookupReserveTokens = fold && readLimits.enabled
+          ? oneRoundLookupReserveTokens(readLimits, cfg.lookupReserveTokens)
+          : cfg.lookupReserveTokens;
         // The content the proof binds to, before any round is sent.
         const openedFingerprint = nativeOpeningFingerprint(prefix.messages, opening.compiled);
         // Review ceiling: the configured limit, or the recipe's explicit
@@ -3537,21 +3544,31 @@ export class BundleMemoryStrategy implements ContextStrategy {
             view = smaller;
             continue;
           }
-          if ((autoStart === 'idle-window-fill' || autoStart === 'idle-cache-ttl' || autoStart === 'idle-quiet') && !fold) {
+          if ((autoStart === 'idle-window-fill' || autoStart === 'idle-cache-ttl' || autoStart === 'idle-quiet')) {
             // An idle start is optional: it begins only with room for the
             // lookups it may make. Its reserve is sized from the limits it
             // runs with (v1IdleReview, else the ordinary ones), and wider
             // limits are narrowed to what the room under the ceiling holds,
             // so the pass is not cut off mid-way at round-exceeds-ceiling.
+            // A pass that can fold (nativeReview.compaction) is sized the same way for one lookup: its read
+            // calls are those of each lookup, and its rounds need no room of their own, so they stay as asked.
             // Native Review requires Read-Before-Write (resolveNativeReview), so its caps are set here.
-            const rbw = this.coordinator.config.readBeforeWrite;
-            const fit = rbw.enabled && fitLookupLimits({
+            const rbw = readLimits;
+            const wide = cfg.v1IdleReview;
+            const sized = rbw.enabled && fitLookupLimits({
               roomTokens: ceiling.ceilingTokens - startTokens,
-              ordinary: rbw,
-              ordinaryReserveTokens: cfg.lookupReserveTokens,
-              ...(cfg.v1IdleReview ? { widened: cfg.v1IdleReview } : {}),
-              ...(cfg.v1IdleReview?.maxShowChars !== undefined ? { widenedShowChars: cfg.v1IdleReview.maxShowChars } : {}),
+              ordinary: fold ? { ...rbw, maxRounds: 2 } : rbw,
+              ordinaryReserveTokens: lookupReserveTokens,
+              ...(wide ? { widened: fold ? { ...wide, maxRounds: 2 } : wide } : {}),
+              ...(wide?.maxShowChars !== undefined ? { widenedShowChars: wide.maxShowChars } : {}),
             });
+            const passRounds = rbw.enabled ? (wide ?? rbw).maxRounds : 0;
+            const fit = sized && fold
+              ? {
+                  ...sized, maxRounds: passRounds,
+                  ...(sized.narrowedFrom ? { narrowedFrom: { ...sized.narrowedFrom, maxRounds: passRounds } } : {}),
+                }
+              : sized;
             if (!fit) {
               // No alert: the context start still reviews this window when it
               // fills. The same assessment key is not assessed again.
@@ -3689,29 +3706,15 @@ export class BundleMemoryStrategy implements ContextStrategy {
       compactor.knownContextTokens,
       ceiling.ok ? ceiling.ceilingTokens : undefined,
     );
-    const ledger = async (span: readonly CompactionSpanMessage[], previous: string | undefined, options: {
-      deterministicSummary?: (span: readonly CompactionSpanMessage[], previous: string | undefined) => string;
-    }) => ({ summary: options.deterministicSummary?.(span, previous) ?? '', method: 'journal', model: null });
-    return {
-      triggerFraction: settings.triggerFraction,
-      keepRecentRounds: settings.keepRecentRounds,
-      maxCompactions: settings.maxCompactions,
-      isContextLengthRefusal: (error) => compactor.isContextLengthRefusal?.(error) ?? false,
-      fold: (tail, { keepRecentRounds, previous, journal, signal }) => compactor.compactPrivateTail(pass, tail, {
-        compact: settings.mode === 'ledger' ? ledger : compactor.compactTranscript,
-        keepHead: 1,
-        keepRecentRounds,
-        ...(prefix.assistantParticipant ? { roundParticipant: prefix.assistantParticipant } : {}),
-        noteParticipant: NATIVE_REVIEW_HOST_PARTICIPANT,
-        renderNote: (summary) => renderCompactionNote(summary, this.coordinator.reviewPrompts),
-        ...(previous ? { previous } : {}),
-        ...(windowTokens !== undefined ? { summarizerContextTokens: windowTokens } : {}),
-        summaryMaxTokens: settings.summaryMaxTokens,
-        deterministicSummary: journal,
-        deterministicFallback: true,
-        ...(signal ? { signal } : {}),
-      }),
-    };
+    return privateTailFold({
+      settings,
+      compactor,
+      pass,
+      ...(prefix.assistantParticipant ? { roundParticipant: prefix.assistantParticipant } : {}),
+      noteParticipant: NATIVE_REVIEW_HOST_PARTICIPANT,
+      ...(windowTokens !== undefined ? { windowTokens } : {}),
+      prompts: this.coordinator.reviewPrompts,
+    });
   }
 
   /**
@@ -5612,6 +5615,9 @@ export class BundleMemoryStrategy implements ContextStrategy {
    *   finished (a plan cut short would stop Memory Review for reconciliation).
    * - Its rounds by the agent's own route still wait at the framework's gate while the resident's provider
    *   request is in flight (AF's auxiliary admission); a round already sent is not touched.
+   * - Every request of it, a fold's summary calls included, is measured with its output reserve against the
+   *   ceiling of its own route right before it is sent, and one over it is not sent (late-budget.ts). A route
+   *   nothing bounds gets no request: the gap stays pending, untried, until a figure is configured.
    * - Its writes meet the resident's own only in OKFy: each carries the digest the pass read as its base,
    *   and OKFy refuses one whose note has moved. Such a pass records nothing and sends that write never
    *   again; the gap is taken again later (V1_LATE_CONFLICT_ATTEMPTS), by a new pass that reads and decides
@@ -5643,6 +5649,22 @@ export class BundleMemoryStrategy implements ContextStrategy {
     }
     const membrane = route.kind === 'own' ? route.membrane : ctx.membrane;
     const model = route.kind === 'own' ? route.model : this.model;
+    // What this route may be sent (late-budget.ts), by any late pass: a background Gap Review, and a recovery's Gap
+    // Review or record. Not known: nothing is sent and no attempt is counted, those a recovery saves included; the
+    // stretch stays pending and is looked at again after the pause, so a configured figure is enough to go on.
+    const ceilingTokens = resolveLateCeiling({
+      agentRoute: route.kind === 'agent' || (route.ownAdapter === true && model === this.model),
+      ...(this.config.nativeReview.v1GapReviewCeilingTokens !== undefined ? { lateCeilingTokens: this.config.nativeReview.v1GapReviewCeilingTokens } : {}),
+      ...(this.config.nativeReview.reviewCeilingTokens !== undefined ? { reviewCeilingTokens: this.config.nativeReview.reviewCeilingTokens } : {}),
+      configuredLimitTokens: this.coordinator.getConfiguredContextLimitTokens(),
+      routeWindowTokens: lateRouteWindowTokens(route, model, knownModelWindowTokens),
+    });
+    if (ceilingTokens === null) {
+      this.v1LateLast = { gap: target.ordinal, outcome: 'route-unavailable', code: LATE_BUDGET_UNKNOWN };
+      this.v1LateNotBefore = startedAt + V1_LATE_PAUSE_MS;
+      this.coordinator.reportLateReviewBudgetUnknown(route.kind === 'own' ? route.provider : 'the agent\'s provider', LATE_BUDGET_UNKNOWN);
+      return;
+    }
     let entries: V1TimelineEntry[];
     let all: StoredMessage[];
     try {
@@ -5658,7 +5680,7 @@ export class BundleMemoryStrategy implements ContextStrategy {
       return;
     }
     if (target.need === 'record') {
-      return this.startV1RecordRecovery(ctx, target, all, { membrane, model, ...(route.kind === 'own' ? { provider: route.provider } : {}) });
+      return this.startV1RecordRecovery(ctx, target, all, { membrane, model, ceilingTokens, ...(route.kind === 'own' ? { provider: route.provider } : {}) });
     }
     const span = this.v1TimelineSpan(target.fromSequence, target.throughSequence);
     const gap = { ordinal: target.ordinal, fromSequence: target.fromSequence, throughSequence: target.throughSequence,
@@ -5671,7 +5693,8 @@ export class BundleMemoryStrategy implements ContextStrategy {
       if (recovery) {
         if (outcome !== 'recorded') {
           this.v1RecoveryFailed(recovery, code ?? outcome, outcome === 'withdrawn' && code !== 'write-conflict' ? 'none'
-            : outcome === 'rows-missing' || outcome === 'source-too-large' ? 'all' : 'one');
+            // Over the ceiling before the first request: nothing was sent, and the same rows do not fit the next time either.
+            : outcome === 'rows-missing' || outcome === 'source-too-large' || code === 'late-source-over-ceiling' ? 'all' : 'one');
         }
       } else if (!again) this.v1LateTried.add(gap.ordinal);
       // Fixed words, codes and numbers only.
@@ -5700,7 +5723,7 @@ export class BundleMemoryStrategy implements ContextStrategy {
         .map((entry) => ({ ordinal: entry.ordinal, fromAt: entry.fromAt, throughAt: entry.throughAt, handoff: entry.handoff })),
       estimateTokens,
       prompts: this.coordinator.reviewPrompts,
-    }, recovery !== undefined);
+    }, recovery ? ceilingTokens : null);
     if (!source.ok) return finish('source-too-large');
     // gap-review-5: what this pass may read on of its own source, and what of it stands unread at the end.
     // It reads on no more than its source left free under the source's own bound.
@@ -5760,6 +5783,24 @@ export class BundleMemoryStrategy implements ContextStrategy {
       return { ok: true };
     };
 
+    // nativeReview.compaction: the pass folds its own later rounds by its own route, under the same ceiling and gate.
+    const settings = this.config.nativeReview.compaction;
+    const compactor = this.coordinator.privateTailCompactor;
+    const compaction = settings && compactor ? privateTailFold({
+      settings,
+      compactor,
+      pass: {
+        base: { messages: [], assistantParticipant: LATE_REVIEW_ASSISTANT_PARTICIPANT, config: { model, maxTokens: V1_LATE_MAX_TOKENS } },
+        complete: lateFoldComplete({
+          membrane, signal: abort.signal, ceilingTokens, estimateRequestTokens: this.nativeRequestEstimator, proceed: () => gate(true).ok,
+        }),
+      },
+      roundParticipant: LATE_REVIEW_ASSISTANT_PARTICIPANT,
+      noteParticipant: NATIVE_REVIEW_HOST_PARTICIPANT,
+      windowTokens: ceilingTokens,
+      prompts: this.coordinator.reviewPrompts,
+    }) : undefined;
+
     let written: string | undefined;
     let pause = V1_LATE_PAUSE_MS;
     this.v1LateAbort = abort;
@@ -5790,6 +5831,10 @@ export class BundleMemoryStrategy implements ContextStrategy {
       lateSource: sourceReader,
       late: {
         transcript: source.text, maxTokens: V1_LATE_MAX_TOKENS, signal: abort.signal,
+        ceilingTokens,
+        outputReserveTokens: effectiveNativeOutputReserveTokens(this.config.nativeReview.outputReserveTokens, V1_LATE_MAX_TOKENS),
+        estimateRequestTokens: this.nativeRequestEstimator,
+        ...(compaction ? { compaction } : {}),
       },
       writeOrigin: { trigger: 'gap', gap: gap.ordinal, fromSequence: gap.fromSequence, throughSequence: gap.throughSequence },
       ...(this.config.nativeReview.v1TimelineFiles && !this.v1TimelineOff ? { timelineFile: { session: this.v1TimelineSession(), branch: this.branch ?? '' } } : {}),
@@ -5928,17 +5973,19 @@ export class BundleMemoryStrategy implements ContextStrategy {
   }
 
   /**
-   * The source of a Gap Review. One that recovers a record is given what was said in the stretch uncut wherever the
-   * request then fits the configured context limit, with room for the notes it reads, whatever the size a background Gap
-   * Review keeps to; else, and for any other, the stretch as late-transcript.ts shortens it. Of that a recovery may
+   * The source of a Gap Review. One that recovers a record (`recoveryCeiling`: what its route may be sent) is given what
+   * was said in the stretch uncut wherever the request then fits that ceiling and the configured context limit, with room
+   * for the notes it reads, whatever the size a background Gap Review keeps to; else, and for any other, the stretch as late-transcript.ts shortens it. Of that a recovery may
    * read on all the source's own bound leaves (LATE_TRANSCRIPT_MAX_CHARS): what was said must be read to its end, or
    * there is no record.
    */
-  private v1LateSource(input: LateTranscriptInput, recovery: boolean): { source: LateTranscript; allowance: number } {
-    const limit = recovery ? this.coordinator.getConfiguredContextLimitTokens() : null;
-    if (limit !== null) {
+  private v1LateSource(input: LateTranscriptInput, recoveryCeiling: number | null): { source: LateTranscript; allowance: number } {
+    const recovery = recoveryCeiling !== null;
+    const configured = this.coordinator.getConfiguredContextLimitTokens();
+    if (recovery && configured !== null) {
+      const limit = Math.min(configured, recoveryCeiling);
       const beside = this.nativeRequestEstimator({ system: this.coordinator.pack(), messages: [] }) +
-        V1_LATE_MAX_TOKENS + V1_RECOVERY_PROTOCOL_TOKENS;
+        effectiveNativeOutputReserveTokens(this.config.nativeReview.outputReserveTokens, V1_LATE_MAX_TOKENS) + V1_RECOVERY_PROTOCOL_TOKENS;
       const whole = buildLateTranscript({ ...input, whole: true, maxChars: Number.MAX_SAFE_INTEGER });
       if (whole.ok && this.v1NoteTokens(whole.text) + beside <= limit) {
         return { source: whole, allowance: lateSourceAllowance(whole.text.length) };
@@ -5964,7 +6011,7 @@ export class BundleMemoryStrategy implements ContextStrategy {
    */
   private async startV1RecordRecovery(
     ctx: StrategyContext, target: V1LateTarget, all: readonly StoredMessage[],
-    route: { membrane: Membrane; model: string; provider?: string },
+    route: { membrane: Membrane; model: string; ceilingTokens: number; provider?: string },
   ): Promise<void> {
     const recovery = target.recovery!;
     const p = this.coordinator.reviewPrompts;
@@ -5976,12 +6023,12 @@ export class BundleMemoryStrategy implements ContextStrategy {
     };
     if (rows.length === 0) return failed('rows-missing', 'all');
     const span = this.v1TimelineSpan(target.fromSequence, target.throughSequence);
-    // Every request of the pass, with its whole output, stays within the configured context limit, and within a Review
-    // ceiling set below it. Where no limit is known no Review starts either.
+    // Every request of the pass, with its whole output, stays within the ceiling of its own route (late-budget.ts), and
+    // within the configured context limit and a Review ceiling set below it. Where no limit is known no Review starts either.
     const cfg = this.config.nativeReview;
     const ceiling = resolveNativeCeiling(cfg, this.coordinator.getConfiguredContextLimitTokens());
     if (!ceiling.ok) return failed(ceiling.code, 'all');
-    const most = Math.min(ceiling.ceilingTokens, ceiling.configuredLimitTokens) -
+    const most = Math.min(route.ceilingTokens, ceiling.ceilingTokens, ceiling.configuredLimitTokens) -
       effectiveNativeOutputReserveTokens(cfg.outputReserveTokens, V1_LATE_MAX_TOKENS);
     const fits = (request: Parameters<RequestTokenEstimator>[0]): boolean => this.nativeRequestEstimator(request) <= most;
     const system = this.coordinator.pack();

@@ -417,6 +417,10 @@ describe('private call and round causes: fixed tokens, no provider attribution t
       detail: 'max-read-calls', round: 3, pass: 1, correction: 'lookup-over-allowance',
       lookupLimit: { limit: 'max-read-calls', round: 3, maxRounds: 6, readCallsUsed: 8, readCallsRequested: 1, maxReadCalls: 8 },
     })).toBe(' detail=max-read-calls round=3 pass=1 limit=max-read-calls rounds=3/6 reads-used=8 reads-requested=1 reads-max=8 correction=lookup-over-allowance');
+    expect(nativeReviewPassSuffix({
+      detail: 'max-reads-per-lookup', round: 2, pass: 1,
+      lookupLimit: { limit: 'max-reads-per-lookup', round: 2, maxRounds: 12, readCallsUsed: 0, readCallsRequested: 4, maxReadCalls: 3 },
+    })).toBe(' detail=max-reads-per-lookup round=2 pass=1 limit=max-reads-per-lookup rounds=2/12 reads-used=0 reads-requested=4 reads-max=3');
     expect(nativeReviewPassSuffix({ detail: 'SECRET TEXT', cause: 'Provider said: no', round: -1, pass: 1.5 })).toBe('');
     expect(nativeReviewPassSuffix({ lookupLimit: { limit: 'max-rounds', round: 2, maxRounds: 2, readCallsUsed: -1, readCallsRequested: 1, maxReadCalls: 8 } })).toBe('');
     expect(nativeReviewPassSuffix({})).toBe('');

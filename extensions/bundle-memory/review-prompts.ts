@@ -114,6 +114,7 @@ const SOURCE_REFUSED: Readonly<Record<string, string>> = {
   unknown: 'not a cut block of this source',
   outside: 'that part is shown in the source already; a ref names the omitted part only',
   limit: 'this pass has read on as much of its source as one pass may',
+  noRoom: 'no room is left for it beside what this pass holds now; it was not read',
 };
 
 const LATE_ID_RULE =
@@ -461,6 +462,11 @@ const specs: Record<string, ReviewPromptSpec> = {
       `Nothing was read or written. {what}, as the protocol says: ${NO_PROSE} ${ROUNDS_LEFT}`,
     vars: ['requested', 'readsLeft', 'what', 'roundsLeft'],
   },
+  'corrections.lookupPerRound': {
+    text: `${COULD_NOT}the lookup asked for {requested} reads, but one lookup may make at most {readsLeft} in this pass. ` +
+      `Nothing was read or written. {what}, as the protocol says: ${NO_PROSE} ${ROUNDS_LEFT}`,
+    vars: ['requested', 'readsLeft', 'what', 'roundsLeft'],
+  },
   'corrections.lookupAllowanceSome': {
     text: `${REPLY_JSON}: a lookup of at most {readsLeft} reads in all (queries and shows together), or no_change or plan`,
     vars: ['readsLeft'],
@@ -469,8 +475,8 @@ const specs: Record<string, ReviewPromptSpec> = {
     text: 'No reads remain in this pass. Reply with only the JSON object of your final decision (no_change or plan)',
   },
   'corrections.evicted': {
-    text: `${COULD_NOT}the plan updates {count} pages whose text you read only in rounds the host has since removed to ` +
-      `save room: {ids}. Nothing was written. ${REPLY_JSON}: a lookup whose "shows" lists those pages, then a plan in the ` +
+    text: `${COULD_NOT}the plan rests on reads of {count} pages that the host has since removed to save room: {ids}. ` +
+      `Nothing was written. ${REPLY_JSON}: a lookup whose "shows" lists those pages, then a plan in the ` +
       `round after it; or a plan that leaves them out; or no_change, as the protocol says: ${NO_PROSE} ${ROUNDS_LEFT}`,
     vars: ['count', 'ids', 'roundsLeft'],
   },
@@ -663,10 +669,23 @@ const specs: Record<string, ReviewPromptSpec> = {
   corePreamble: { text: '# Core memory\nYou change it only during Memory Review.', vars: ['tag'] },
   'compaction.note': {
     text: 'Host note (compaction): earlier rounds of this private pass were removed to save room. What follows is their summary; ' +
-      'the most recent rounds are kept verbatim. A note read only in a removed round must be read again with "shows" before a plan ' +
+      'any rounds after it are kept verbatim. A note read only in a removed round must be read again with "shows" before a plan ' +
       'updates it: the Host refuses such an update.\n\n{summary}',
     vars: ['summary'],
     required: ['{summary}'],
+  },
+  'compaction.unseen': {
+    text: 'Host note (compaction): the results of your last lookup were removed before you saw them, to save room. The summary ' +
+      'above does not count as reading them: read a page again before a plan updates, deletes or moves it, and also one it names as ' +
+      'not existing before a plan creates it under core/ or moves a page there. Ask again for what you still need, fewer pages at a ' +
+      'time, or decide without it. Rounds left, this one included: {roundsLeft}; the last one must be no_change or plan.',
+    vars: ['roundsLeft'],
+  },
+  'compaction.unseenSource': {
+    text: 'Host note (compaction): these parts of the source were removed before you saw them and count as unread: {refs}. ' +
+      'Ask for them again with "source", one at a time, if you need them.',
+    vars: ['refs'],
+    required: ['{refs}'],
   },
 };
 

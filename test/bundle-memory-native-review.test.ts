@@ -2526,6 +2526,19 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
       .toEqual(['released']);
   }, 60_000);
 
+  test('nativeReview.compaction: the assessment holds one lookup of the ordinary read cap, or the smaller configured reserve; without it, all of them', async () => {
+    for (const [nativeReview, reserve] of [[{}, 37_120], [{ compaction: { enabled: true, mode: 'ledger' } }, 33_024],
+      [{ compaction: { enabled: true, mode: 'ledger' }, lookupReserveTokens: 5_000 }, 5_000]] as const) {
+      const h = await harness({ nativeReview });
+      await h.say('We now meet on Thursdays.');
+      h.scripted.completeReplies.push(json({ action: 'no_change', summary: 'nothing durable', candidates: [] }));
+      await h.strategy.triggerMemoryReview();
+      await h.fw.runUntilIdle();
+      expect(h.strategy.getLastNativeAssessment()).toMatchObject({ due: true, trigger: 'manual', lookupReserveTokens: reserve });
+      await h.fw.stop();
+    }
+  }, 60_000);
+
   describe('native core creation with unrelated notes hits', () => {
     const path = 'core/meetings/schedule';
     const candidate = 'Weekly meeting schedule';
@@ -4929,7 +4942,7 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
       return text('Acknowledged.');
     };
     /** 100k configured limit: the early start at 30k, the admission cap at 70k, the soft target for kept turns at 10k. */
-    async function handoffHarness(extra: Record<string, unknown> = {}) {
+    async function handoffHarness(extra: Record<string, unknown> = {}, more: Partial<HarnessOptions> = {}) {
       const clock = { now: 1_000_000 };
       const gate = { decline: false };
       const options: HarnessOptions = {
@@ -4937,6 +4950,7 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
         nativeReview: { ...BASE, ...extra },
         wrapOpener: (open) => async (name, opts) =>
           gate.decline ? { ok: false, declined: 'synthetic: the round is busy' } : open(name, opts),
+        ...more,
       };
       const scripted = (h: H) => { for (let i = 0; i < 24; i++) h.scripted.ordinaryReplies.push(policy); return h; };
       const h = scripted(await harness(options));
@@ -6902,12 +6916,12 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
         expect(whole).toBeLessThan(100_000);
         expect(late(h)).toHaveLength(1);
 
-        // Over the configured limit; over a lower Review ceiling; no limit known (no Review starts then either).
+        // Over the configured limit; over a lower Review ceiling.
         const cfg = (h.strategy as unknown as { config: { nativeReview: { reviewCeilingTokens?: number } } }).config.nativeReview;
         for (const [configured, ceiling, cause] of [[whole - 1, undefined, 'record-over-ceiling'], [100_000, whole - 1, 'record-over-ceiling'],
           [whole - 2_000, undefined, 'record-over-ceiling'], [100_000, whole - 2_000, 'record-over-ceiling'],
-          [whole - 2_000, 1_000_000, 'record-over-ceiling'], [undefined, undefined, 'configured-limit-unknown']] as const) {
-          limit(configured as number);
+          [whole - 2_000, 1_000_000, 'record-over-ceiling']] as const) {
+          limit(configured);
           cfg.reviewCeilingTokens = ceiling;
           // The same notice is given once while it stands; each case here is to give its own.
           (h.strategy as unknown as { nativeAlertCode: string | null }).nativeAlertCode = null;
@@ -6920,6 +6934,13 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
           h.scripted.lateReplies.length = 0;
         }
         delete cfg.reviewCeilingTokens;
+
+        // No limit known: nothing bounds the route (late-budget.ts), so nothing is sent and no try is spent.
+        limit(undefined as unknown as number);
+        saveState(h, (raw) => { delete raw.v1Recovery; });
+        await tickLater(h, clock, V1_RECOVERY_PAUSE_MAX_MS);
+        expect(late(h)).toHaveLength(1);
+        expect(standing(h)).toMatchObject({ need: 'record', attempts: 0, standing: 'due' });
 
         // Room for the uncut request and its output, and not a token more.
         limit(whole);
@@ -7159,6 +7180,254 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
         expect(late(h)).toHaveLength(3);
         expect(times(suffixOf(reviewRequests(h).at(-1)!), 'GAP-RECORD')).toBe(1);
         expect(h.strategy.getV1Gaps()).toEqual([gap!]);
+      }, 120_000);
+
+      // ---- The recovery under the late route's own ceiling (late-budget.ts), with the background Gap Review off and on.
+      /** Off: the agent's route under reviewCeilingTokens. On: a route of its own under v1GapReviewCeilingTokens. */
+      const byRoute = (background: boolean, ceiling?: number): [Record<string, unknown>, Partial<HarnessOptions>] => {
+        const base = { v1Handoff: true, v1Timeline: true, v1PressureMaxAttempts: 2 };
+        return background
+          ? [{ ...base, v1GapReview: true, v1GapReviewProvider: 'openrouter', v1GapReviewModel: 'late-model',
+            ...(ceiling !== undefined ? { v1GapReviewCeilingTokens: ceiling } : {}) }, { lateRoute: 'stand-in' }]
+          : [{ ...base, ...(ceiling !== undefined ? { reviewCeilingTokens: ceiling } : {}) }, {}];
+      };
+      const portOf = (h: H, background: boolean) => (background ? h.scriptedLate : h.scripted);
+      const lateBy = (h: H, background: boolean) => {
+        // Nothing of a pass goes by the other route.
+        expect(portOf(h, !background).calls.filter((c) => c.kind === 'late')).toEqual([]);
+        return portOf(h, background).calls.filter((c) => c.kind === 'late').map((c) => c.request);
+      };
+      const tickBy = async (h: H, background: boolean, clock: { now: number }, ms: number, ...replies: CompleteReply[]) => {
+        clock.now += ms;
+        portOf(h, background).lateReplies.push(...replies);
+        await h.fw.maintenanceTick();
+        await h.fw.runUntilIdle();
+      };
+      const holdLate = (h: H, held: boolean) => { (h.strategy as unknown as { v1LateNotBefore: number }).v1LateNotBefore = held ? Number.MAX_SAFE_INTEGER : 0; };
+      const within = (requests: readonly ProviderRequest[], ceiling: number) => {
+        for (const request of requests) expect(estimateNativeRequestTokens(request as unknown as NormalizedRequest) + 16_384).toBeLessThanOrEqual(ceiling);
+      };
+      const kinds = (h: H) => h.strategy.getV1Timeline().map((e) => e.kind === 'gap' ? 'gap' : e.kind !== 'credited' ? e.kind
+        : e.recovered ? 'record' : e.late ? `${e.late.incomplete ? 'leaves' : 'closes'} ${e.late.gap}` : 'credited');
+      /** A first window with `record` (null: its Review left none), then a gap that names a correction, then a second gap. */
+      const chain = async (made: Awaited<ReturnType<typeof handoffHarness>>, record: string | null) => {
+        const { h, clock, gate } = made;
+        holdLate(h, true);
+        await realWake(h, `FIRST-TURN: ${RULE} ` + prose(31_000));
+        await reviewNow(h, clock, record === null ? noChange() : noChange(record));
+        await realWake(h, 'GAP-ONE: from now on the weekly plan goes out on Monday, not Friday. ' + prose(40_000));
+        await failedPressure(h, clock, gate, 'WAKE-ONE: ' + prose(40_000));
+        await fills(h, 'WAKE-TWO: ');
+        expect(h.strategy.getV1Gaps()).toHaveLength(2);
+        return h.strategy.getV1Gaps();
+      };
+      const NOTE_ID = 'notes/meetings';
+
+      for (const background of [false, true]) {
+        const mode = background ? 'background Gap Review on, by a route of its own' : 'background Gap Review off';
+
+        test(`recovery under a ceiling below the agent's limit, ${mode}: oldest first across restarts, each request within the ceiling and with the whole record before it, the note written once, one credit, and nothing taken again`, async () => {
+          // Room for the uncut stretch, its record before it and the 8 000 tokens the Host leaves for the notes a Review reads.
+          const CEILING = 76_000;
+          const made = await handoffHarness(...byRoute(background, CEILING));
+          const { h, clock, reopen } = made;
+          const gaps = await chain(made, null);
+          const credited = h.strategy.getReviewedThroughSequence();
+          const A = `Decided: ${RULE} ` + 'She said "Friday", in C:\\plans. '.repeat(120) + EXCEPTION + '\nLast: RECORD-A.';
+          const B = 'Decided: CORRECTED, the weekly plan goes out on Monday, not Friday.\nLast: RECORD-B.';
+          const C = 'Decided: nothing new. The Monday correction stands.\nLast: RECORD-C.';
+
+          const r = await reopen(h);
+          await realWake(r, 'AFTER-RESTART: hello.');
+          expect(standing(r)).toMatchObject({ need: 'record', outstanding: 3, attempts: 0, throughSequence: credited });
+          await tickBy(r, background, clock, 61_000, ...recordOnlyReplies(A));
+          expect(standing(r)).toMatchObject({ need: 'review', outstanding: 2, attempts: 0, throughSequence: gaps[0]!.throughSequence });
+          const row = rowWith(r, 'GAP-ONE: ')!.sequence;
+          const body = r.review.noteBody(NOTE_ID);
+          await tickBy(r, background, clock, 61_000,
+            json({ action: 'lookup', summary: 's', candidates: ['weekly plan'], queries: [{ text: 'weekly plan' }], shows: [NOTE_ID] }),
+            json({ action: 'plan', summary: 'corrected', candidates: ['weekly plan'], handoff: B, updates: [{ path: NOTE_ID, mode: 'update',
+              baseSha256: digest(body), content: body + '\nThe weekly plan goes out on Monday.', evidence: [row] }] }));
+          expect(standing(r)).toMatchObject({ need: 'review', outstanding: 1, attempts: 0, throughSequence: gaps[1]!.throughSequence });
+          expect(r.review.writes.map((w) => w.id)).toEqual([NOTE_ID]);
+          expect(r.strategy.getReviewedThroughSequence()).toBe(credited);
+
+          const last = await reopen(r);
+          const outcomes = outcomesOf(last);
+          await realWake(last, 'AFTER-SECOND-RESTART: hello.');
+          const through = lastRow(last).sequence;
+          last.scripted.completeReplies.push(noChange(TWO));
+          await tickBy(last, background, clock, 61_000, ...closingGapReplies(C));
+          expect(standing(last)).toBeNull();
+          await tickBy(last, background, clock, 31_000);
+          expect(outcomes).toEqual(['credited']);
+          expect(last.strategy.getReviewedThroughSequence()).toBe(through);
+          expect(times(suffixOf(reviewRequests(last)[0]!), C)).toBe(1);
+
+          // Each pass was given the whole record before its stretch, once, and nothing of a later stretch.
+          const [first, second] = [lateBy(r, background), lateBy(last, background)];
+          expect([lateBy(h, background).length, first.length, second.length]).toEqual([0, 3, 2]);
+          expect(wireOf(first[0]!)).toContain(RECORD_ONLY_MARK);
+          expect(wireOf(first[0]!)).not.toContain('GAP-ONE: ');
+          for (const request of first.slice(1)) expect(times(wireOf(request), preceding(A))).toBe(1);
+          for (const request of second) expect(times(wireOf(request), preceding(B))).toBe(1);
+          within([...first, ...second], CEILING);
+
+          // Later ticks send nothing, write nothing and add no entry, also in the background's own turn.
+          const [entries, writes] = [last.strategy.getV1Timeline(), last.review.writes.length];
+          expect(kinds(last)).toEqual(['credited', 'gap', 'gap', 'record', 'closes 1', 'closes 2', 'credited']);
+          for (let i = 0; i < 3; i++) await tickBy(last, background, clock, V1_RECOVERY_PAUSE_MAX_MS);
+          expect(lateBy(last, background)).toHaveLength(2);
+          expect([writes, last.review.writes.length]).toEqual([0, 0]);
+          expect(last.strategy.getV1Timeline()).toEqual(entries);
+          expect(last.strategy.getV1Gaps()).toEqual(gaps);
+          expect([...h.inferenceErrors, ...r.inferenceErrors, ...last.inferenceErrors]).toEqual([]);
+        }, 120_000);
+
+        test(`recovery of a gap that does not fit its ceiling uncut, ${mode}: with nativeReview.compaction one pass reads it to its end and closes it; without, no try closes it, five are spent across a restart, and no credit, record or write comes of it while replies go on`, async () => {
+          const CEILING = 50_000;
+          for (const enabled of [true, false]) {
+            const [extra, more] = byRoute(background, 100_000);
+            const made = await handoffHarness({ ...extra, compaction: { enabled, mode: 'ledger', maxCompactions: 8 } },
+              { ...more, readBeforeWrite: { maxRounds: 12 } });
+            const { h, clock, reopen } = made;
+            const gaps = await chain(made, ONE);
+            const credited = h.strategy.getReviewedThroughSequence();
+            const lower = (g: H) => { g.coordinator.config.nativeReview[background ? 'v1GapReviewCeilingTokens' : 'reviewCeilingTokens'] = CEILING; };
+            /** Reads the stretch on, page after page, and decides when no page names more. */
+            const reading = (): CompleteReply => {
+              let asked: string | undefined;
+              return (request) => {
+                const wire = JSON.stringify(request.messages);
+                const next = asked === undefined ? cutRefs(request)[0] : /next\W+(s\d+\.\d+@\d+)/.exec(wire.slice(wire.lastIndexOf('remainingRounds')))?.[1];
+                if (next === undefined || next === asked) return json({ action: 'no_change', summary: 'read', candidates: [], handoff: 'GAP-RECORD' })(request);
+                asked = next;
+                return text(JSON.stringify({ action: 'lookup', summary: 's', candidates: [], source: [next],
+                  ...(wire.includes('"queries') ? {} : { queries: [{ text: 'weekly plan' }] }) }));
+              };
+            };
+            const pass = () => { const step = reading(); return Array.from({ length: 12 }, () => step); };
+            const tick = async (g: H) => {
+              portOf(g, background).lateReplies.length = 0;
+              await tickBy(g, background, clock, V1_RECOVERY_PAUSE_MAX_MS, ...pass());
+              portOf(g, background).lateReplies.length = 0;
+            };
+            lower(h);
+            holdLate(h, false);
+            await tick(h);
+            const seen = [...lateBy(h, background)];
+            expect(seen.length).toBeGreaterThan(1);
+            if (enabled) {
+              expect(kinds(h).at(-1)).toBe('closes 1');
+              expect(records(h).at(-1)).toMatchObject({ throughSequence: gaps[0]!.throughSequence, text: 'GAP-RECORD' });
+              expect(standing(h)).toMatchObject({ need: 'review', outstanding: 1, throughSequence: gaps[1]!.throughSequence });
+              expect(JSON.stringify(seen.at(-1)!.messages)).toContain('earlier rounds of this private pass were removed');
+            } else {
+              await tick(h);
+              seen.splice(0, seen.length, ...lateBy(h, background));
+              expect(standing(h)).toMatchObject({ need: 'review', outstanding: 2, attempts: 2, standing: 'waiting' });
+              const r = await reopen(h);
+              lower(r);
+              for (let i = 0; i < 6; i++) await tick(r);
+              expect(standing(r)).toMatchObject({ need: 'review', outstanding: 2, attempts: V1_RECOVERY_ATTEMPTS, standing: 'attempts-used' });
+              expect(kinds(r).slice(3)).toEqual(Array(V1_RECOVERY_ATTEMPTS).fill('leaves 1'));
+              expect(JSON.stringify(state(r).v1TimelineRecords)).not.toContain('GAP-RECORD');
+              await realWake(r, 'STILL-ANSWERED: hello.');
+              await withheld(r, clock, 'gap');
+              expect(r.strategy.getReviewedThroughSequence()).toBe(credited);
+              expect([...h.review.writes, ...r.review.writes]).toEqual([]);
+              expect(r.inferenceErrors).toEqual([]);
+              seen.push(...lateBy(r, background));
+              await r.fw.stop();
+            }
+            // Every request, folded or not: within the ceiling, with the whole record before the stretch.
+            within(seen, CEILING);
+            for (const request of seen) expect(times(wireOf(request), preceding(ONE))).toBe(1);
+            expect(h.strategy.getReviewedThroughSequence()).toBe(credited);
+            expect(h.review.writes).toEqual([]);
+            if (enabled) await h.fw.stop();
+          }
+        }, 120_000);
+
+        test(`recovery whose route never answers, ${mode}: five tries of the oldest stretch, counted across a restart, then none; nothing is recorded, written or credited, and replies go on`, async () => {
+          const made = await handoffHarness(...byRoute(background, 72_000));
+          const { h, clock, reopen } = made;
+          const gaps = await chain(made, ONE);
+          const [credited, entries] = [h.strategy.getReviewedThroughSequence(), h.strategy.getV1Timeline()];
+          holdLate(h, false);
+          for (let i = 0; i < 3; i++) await tickBy(h, background, clock, V1_RECOVERY_PAUSE_MAX_MS);
+          expect(standing(h)).toMatchObject({ need: 'review', throughSequence: gaps[0]!.throughSequence, attempts: 3 });
+          const r = await reopen(h);
+          for (let i = 0; i < 5; i++) await tickBy(r, background, clock, V1_RECOVERY_PAUSE_MAX_MS);
+          expect([lateBy(h, background).length, lateBy(r, background).length]).toEqual([3, 2]);
+          for (const request of [...lateBy(h, background), ...lateBy(r, background)]) expect(wireOf(request)).toContain('GAP-ONE: ');
+          expect(standing(r)).toMatchObject({ attempts: V1_RECOVERY_ATTEMPTS, standing: 'attempts-used', outstanding: 2 });
+          await realWake(r, 'STILL-ANSWERED: hello.');
+          await withheld(r, clock, 'gap');
+          expect(r.strategy.getReviewedThroughSequence()).toBe(credited);
+          expect(r.strategy.getV1Timeline()).toEqual(entries);
+          expect([...h.review.writes, ...r.review.writes]).toEqual([]);
+          expect(r.inferenceErrors).toEqual([]);
+        }, 120_000);
+      }
+
+      test('recovery by a route whose own ceiling is below the Review ceiling: one token under the uncut request nothing is sent, for a record or for a gap, and the tries are spent, also after a restart; at it the record is recovered', async () => {
+        const made = await handoffHarness(...byRoute(true, 100_000));
+        const { h, clock, reopen } = made;
+        const gaps = await chain(made, null);
+        holdLate(h, false);
+        // Measured where there is room; that try gets no answer.
+        await tickBy(h, true, clock, 0);
+        expect(lateBy(h, true)).toHaveLength(1);
+        const whole = assembledTokens(h, lateBy(h, true)[0]!) + 16_384;
+        const ceiling = (g: H, tokens: number) => { g.coordinator.config.nativeReview.v1GapReviewCeilingTokens = tokens; };
+        ceiling(h, whole - 1);
+        saveState(h, (raw) => { delete raw.v1Recovery; });
+        for (let i = 0; i < 2; i++) await tickBy(h, true, clock, V1_RECOVERY_PAUSE_MAX_MS);
+        expect(standing(h)).toMatchObject({ need: 'record', attempts: V1_RECOVERY_ATTEMPTS, standing: 'attempts-used' });
+        const r = await reopen(h);
+        ceiling(r, whole - 1);
+        for (let i = 0; i < 2; i++) await tickBy(r, true, clock, V1_RECOVERY_PAUSE_MAX_MS);
+        expect([lateBy(h, true).length, lateBy(r, true).length]).toEqual([1, 0]);
+        ceiling(r, whole);
+        saveState(r, (raw) => { delete raw.v1Recovery; });
+        await tickBy(r, true, clock, V1_RECOVERY_PAUSE_MAX_MS, ...recordOnlyReplies(ONE));
+        expect(lateBy(r, true)).toHaveLength(1);
+        expect(wireOf(lateBy(r, true)[0]!)).toBe(wireOf(lateBy(h, true)[0]!));
+        // The gap after it, under a ceiling not even its cut source fits: not sent, and not looked at five times.
+        ceiling(r, 18_000);
+        await tickBy(r, true, clock, V1_RECOVERY_PAUSE_MAX_MS);
+        expect(lateBy(r, true)).toHaveLength(1);
+        expect(standing(r)).toMatchObject({ need: 'review', throughSequence: gaps[0]!.throughSequence, attempts: V1_RECOVERY_ATTEMPTS, standing: 'attempts-used' });
+        expect(r.notices.filter((n) => n.data?.code === 'timeline-recovery-stopped').at(-1)?.data).toMatchObject({ cause: 'late-source-over-ceiling' });
+        expect(r.review.writes).toEqual([]);
+      }, 120_000);
+
+      test('recovery by a route of unknown window with no ceiling set: a record and a gap both stay pending with no try spent, also after a restart, with one notice; replies go on; each is taken once a figure is set', async () => {
+        const made = await handoffHarness(...byRoute(true));
+        const { h, clock, reopen } = made;
+        const gaps = await chain(made, null);
+        const r = await reopen(h);
+        const cfg = r.coordinator.config.nativeReview;
+        const waits = async (need: string) => {
+          const sent = lateBy(r, true).length;
+          for (let i = 0; i < 3; i++) await tickBy(r, true, clock, V1_RECOVERY_PAUSE_MAX_MS);
+          expect(lateBy(r, true)).toHaveLength(sent);
+          expect(standing(r)).toMatchObject({ need, attempts: 0, standing: 'due' });
+          expect(r.strategy.getV1LateReviewStatus()).toMatchObject({ last: { outcome: 'route-unavailable', code: 'route-budget-unknown' }, tried: [] });
+        };
+        await waits('record');
+        await realWake(r, 'STILL-ANSWERED: hello.');
+        cfg.v1GapReviewCeilingTokens = 72_000;
+        await tickBy(r, true, clock, 61_000, ...recordOnlyReplies(ONE));
+        delete cfg.v1GapReviewCeilingTokens;
+        await waits('review');
+        cfg.v1GapReviewCeilingTokens = 72_000;
+        await tickBy(r, true, clock, 61_000, ...closingGapReplies(TWO));
+        expect(standing(r)).toMatchObject({ need: 'review', outstanding: 1, throughSequence: gaps[1]!.throughSequence });
+        expect(r.boundNotices.filter((n) => n.kind === 'bundle-late-review-route-unavailable')).toHaveLength(1);
+        expect(r.review.writes).toEqual([]);
+        expect(r.inferenceErrors).toEqual([]);
       }, 120_000);
 
       test('state an earlier Host saved, its window opened with a Timeline page: the Review is sent the record once, with its page ID, and nothing more is measured for it; a page built from a summary is no record', async () => {
@@ -10139,6 +10408,54 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
         }, 120_000);
       });
 
+      describe('nativeReview.compaction: an idle start holds room for one lookup, and reads what that room was sized for', () => {
+        const COMPACTION = { enabled: true, mode: 'ledger' };
+        /** One lookup of `reads` calls at `showChars` a page, as the ordinary caps size it. */
+        const oneLookup = (reads: number, showChars: number = DEFAULT_READ_BEFORE_WRITE_LIMITS.maxShowChars) => reads * Math.ceil(showChars / 2) + 1024;
+        async function start(extra: Record<string, unknown>) {
+          const { h, clock } = await earlyHarness({ lookupReserveTokens: undefined, v1IdleReview: PROFILE, ...extra }, { readBeforeWrite: ORDINARY });
+          seedTopics(h);
+          await realWake(h, HISTORY);
+          clock.now += 31_000;
+          const asked: Array<number | undefined> = [];
+          const show = h.review.memory.show!.bind(h.review.memory);
+          h.review.memory.show = async (id, opts) => { asked.push(opts?.maxChars); return show(id, opts); };
+          h.scripted.completeReplies.push(lookupTopics(1), NO_CHANGE);
+          await h.fw.maintenanceTick();
+          await h.fw.runUntilIdle();
+          const a = h.strategy.getLastNativeAssessment()!;
+          await h.fw.stop();
+          return { h, a, asked, startTokens: (a.prefixTokens ?? 0) + (a.suffixReserveTokens ?? 0) + (a.outputReserveTokens ?? 0) };
+        }
+
+        test('with room, the idle rounds stay and its reads count each lookup; with less, fewer reads a lookup; one token short of the ordinary lookup, no start', async () => {
+          const full = await start({ compaction: COMPACTION, reviewCeilingTokens: 200_000 });
+          expect(full.a).toMatchObject({ due: true, compaction: true, lookupReserveTokens: oneLookup(8), lookupLimits: { maxRounds: 6, maxReadCalls: 8 } });
+          expect(full.a.lookupLimitsNarrowedFrom).toBeUndefined();
+          expect(sentText(full.h, 0)).toContain('Budget: 6 rounds, 8 reads per lookup,');
+
+          const [some, least, short] = await Promise.all([oneLookup(5) + 100, oneLookup(2), oneLookup(2) - 1].map((room) =>
+            start({ compaction: COMPACTION, reviewCeilingTokens: full.startTokens + room })));
+          expect(some!.a).toMatchObject({ due: true, lookupReserveTokens: oneLookup(5), lookupLimits: { maxRounds: 6, maxReadCalls: 5 },
+            lookupLimitsNarrowedFrom: { maxRounds: 6, maxReadCalls: 8 } });
+          expect(sentText(some!.h, 0)).toContain('Budget: 6 rounds, 5 reads per lookup,');
+          expect(least!.a).toMatchObject({ due: true, lookupReserveTokens: oneLookup(2), lookupLimits: { maxRounds: 6, maxReadCalls: 2 } });
+          expect(short!.a).toMatchObject({ due: false, reason: 'idle-lookup-room' });
+          expect(reviewRequests(short!.h)).toEqual([]);
+          expect(short!.h.notices.filter((n) => n.kind === NATIVE_REVIEW_BUDGET_ALERT_KIND)).toEqual([]);
+        }, 120_000);
+
+        test('the wider page read is used only where its lookup has room', async () => {
+          const wide = { compaction: COMPACTION, v1IdleReview: { ...PROFILE, maxShowChars: 32_000 } };
+          const full = await start({ ...wide, reviewCeilingTokens: 300_000 });
+          expect(full.asked).toEqual([32_000]);
+          expect(full.a).toMatchObject({ lookupShowChars: 32_000, lookupReserveTokens: oneLookup(8, 32_000) });
+          const tight = await start({ ...wide, reviewCeilingTokens: full.startTokens + oneLookup(2, 32_000) - 1 });
+          expect(tight.asked).toEqual([DEFAULT_READ_BEFORE_WRITE_LIMITS.maxShowChars]);
+          expect(tight.a).toMatchObject({ due: true, lookupShowChars: 8_000, lookupShowCharsNarrowedFrom: 32_000 });
+        }, 120_000);
+      });
+
       test('a pass asked for at the full context, on the same recipe, has neither the guidance nor the limits', async () => {
         const { h } = await earlyHarness({ v1IdleReview: PROFILE }, { readBeforeWrite: ORDINARY });
         seedTopics(h);
@@ -10538,6 +10855,53 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
       expect(contents.get(writes[2]!)).toContain('title: "Idle Review: record correction"');
       expect((h.strategy.getV1Timeline()[1] as V1TimelineCredited).writes.map((w) => w.path)).toEqual(['notes/meetings', writes[2]]);
     });
+
+    test('nativeReview.compaction: an idle pass whose third request crosses the ceiling folds and is credited once; the ordinary context it opened with and the earlier timeline entry stay as they were', async () => {
+      const topics = [1, 2, 3, 4].map((n) => `notes/topic-${n}`);
+      const lookups = topics.map((id) => json({ action: 'lookup', summary: 's', candidates: ['topics'], queries: [{ text: 'topics' }], shows: [id] }));
+      const scene = async (extra: Record<string, unknown>, ...replies: CompleteReply[]) => {
+        const { h, clock } = await timelineHarness({ v1Timeline: true, ...extra });
+        const outcomes = outcomesOf(h);
+        for (const id of topics) h.review.seed(id, `Body of ${id}. ${'y '.repeat(12_000)}\n`);
+        await realWake(h, 'ONE: ' + prose(31_000));
+        await pass(h, clock, noChange(NOTE));
+        const earlier = structuredClone(h.strategy.getV1Timeline());
+        await realWake(h, 'TWO: ' + prose(31_000));
+        const first = reviewRequests(h).length;
+        await pass(h, clock, ...replies);
+        const a = h.strategy.getLastNativeAssessment()!;
+        return { h, outcomes, earlier, sent: reviewRequests(h).slice(first), last: h.cm.getAllMessages().at(-1)!,
+          startTokens: a.prefixTokens! + a.suffixReserveTokens! + a.outputReserveTokens! };
+      };
+      const { startTokens, h: measured } = await scene({}, noChange(NOTE));
+      await measured.fw.stop();
+      const ceiling = { reviewCeilingTokens: startTokens + 10_000 };
+
+      // Without the fold the same pass ends before its third request.
+      const plain = await scene(ceiling, ...lookups, noChange(NOTE));
+      expect(plain.outcomes).toHaveLength(2);
+      expect(plain.outcomes[1]).not.toBe('credited');
+      expect(plain.sent).toHaveLength(2);
+      await plain.h.fw.stop();
+
+      const { h, outcomes, earlier, sent, last } = await scene({ ...ceiling, compaction: { enabled: true, mode: 'ledger', maxCompactions: 4 } }, ...lookups, noChange(NOTE));
+      expect(outcomes).toEqual(['credited', 'credited']);
+      expect(sent).toHaveLength(5);
+      expect(JSON.stringify(sent[2])).toContain('Host note (compaction)');
+      expect(h.review.calls.filter((c) => c.op === 'show').map((c) => c.arg)).toEqual(topics);
+      // The base: everything before the Review prompt, which is the last message of the first request.
+      const base = (r: ProviderRequest) => JSON.stringify((r.messages as unknown[]).slice(0, (sent[0]!.messages as unknown[]).length - 1));
+      for (const r of sent) expect(base(r)).toBe(base(sent[0]!));
+      expect(base(sent[0]!)).toContain('TIMELINE-ONE');
+      const timeline = h.strategy.getV1Timeline();
+      expect(timeline).toHaveLength(2);
+      expect(timeline.slice(0, 1)).toEqual(earlier);
+      expectTiled(h);
+      expect(h.strategy.getReviewedThroughSequence()).toBe(last.sequence);
+      expect(h.review.writes).toEqual([]);
+      expect(h.notices.filter((n) => n.kind === NATIVE_REVIEW_BUDGET_ALERT_KIND)).toEqual([]);
+      await h.fw.stop();
+    }, 120_000);
 
     test('v1TimelineFiles: a page the store refuses leaves the no_change uncredited', async () => {
       const { h, clock } = await timelineHarness({ v1Timeline: true, v1TimelineFiles: true });
@@ -13424,7 +13788,9 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
         expect(h.strategy.getV1PressureRecovery()).toBeNull();
         expect(lateRequests(h)).toHaveLength(1);
         expect(h.coordinator.hasUnreconciledWrite()).toBe(false);
-        // The records the present window waits for come first.
+        // The records the present window waits for come first. The heaviest stretch is read whole only under a higher
+        // limit: with its output one request over it does not fit the scene's 100 000.
+        h.fw.getAgent(AGENT)!.contextBudgetTokens = 200_000;
         await recoverAll(h, clock);
         const others = [lateRequests(h).length, lateEntries(h).length];
         // The gap again, once nothing stands in the way and the pause has passed.
@@ -13541,7 +13907,8 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
     }, 300_000);
 
     // ---- gap-review-1, the late Review's own model and provider.
-    const OTHER = { ...LATE, v1GapReviewProvider: 'openrouter', v1GapReviewModel: 'late-model' };
+    // The window of 'late-model' is in no table: such a route runs only under an explicit Review ceiling.
+    const OTHER = { ...LATE, v1GapReviewProvider: 'openrouter', v1GapReviewModel: 'late-model', reviewCeilingTokens: 100_000 };
     const ROUTE_NOTICE = 'bundle-late-review-route-unavailable';
 
     // gap-review-5: what a late Review is given to read.
@@ -14189,7 +14556,7 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
     }, 240_000);
 
     test('late Review with another model of the agent\'s own provider: the agent\'s own adapter, and the chosen model on the late requests only', async () => {
-      const { h, clock, gap } = await gapScene({ ...LATE, v1GapReviewModel: 'small-model' }, { lateRoute: 'host' });
+      const { h, clock, gap } = await gapScene({ ...LATE, v1GapReviewModel: 'small-model', reviewCeilingTokens: 100_000 }, { lateRoute: 'host' });
       h.scripted.lateReplies.push(json({ action: 'no_change', summary: 'already in the notes', candidates: [] }));
       await idleTick(h, clock);
       expect(lateStatus(h).last).toEqual({ gap: gap.ordinal, outcome: 'recorded' });
@@ -14200,6 +14567,184 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
         late: { gap: gap.ordinal, model: 'small-model', provider: 'anthropic' } });
       expect(h.inferenceErrors).toEqual([]);
       await h.fw.stop();
+    }, 240_000);
+
+    test('late Review on a route of unknown window: nothing is sent and the gap stays pending, untried, with one notice that says what to set; replies go on; a ceiling set later, the late-only one or the shared one, is enough', async () => {
+      const { reviewCeilingTokens, ...unbounded } = OTHER;
+      for (const figure of [{ v1GapReviewCeilingTokens: 60_000 }, { reviewCeilingTokens }]) {
+        const { h, clock, gap, timeline } = await gapScene(unbounded, { lateRoute: 'stand-in' });
+        const before = h.scripted.calls.length;
+        for (let i = 0; i < 3; i++) await idleTick(h, clock);
+        expect(lateStatus(h)).toEqual({ last: { gap: gap.ordinal, outcome: 'route-unavailable', code: 'route-budget-unknown' }, tried: [] });
+        expect(h.scriptedLate.calls).toEqual([]);
+        expect(h.scripted.calls).toHaveLength(before);
+        expect(h.strategy.getV1Timeline()).toEqual(timeline);
+        const notices = h.boundNotices.filter((n) => n.kind === ROUTE_NOTICE);
+        expect(notices).toHaveLength(1);
+        expect(notices[0]).toMatchObject({ data: { provider: 'openrouter', code: 'route-budget-unknown' } });
+        expect(notices[0]!.message).toContain('Set nativeReview.v1GapReviewCeilingTokens');
+        const answered = await realWake(h, 'SIX: an ordinary question while the gap waits.');
+        expect(JSON.stringify(answered.messages)).toContain('SIX: ');
+        expect(h.inferenceErrors).toEqual([]);
+        // The figure is set: the same gap is taken, with nothing cleared by hand.
+        Object.assign(h.coordinator.config.nativeReview, figure);
+        h.scriptedLate.lateReplies.push(json({ action: 'no_change', summary: 'already in the notes', candidates: [], handoff: 'Ada named Tuesdays.' }));
+        await idleTick(h, clock);
+        expect(lateStatus(h)).toEqual({ last: { gap: gap.ordinal, outcome: 'recorded' }, tried: [gap.ordinal] });
+        expect(h.scriptedLate.calls).toHaveLength(1);
+        expect(h.boundNotices.filter((n) => n.kind === ROUTE_NOTICE)).toHaveLength(1);
+        await h.fw.stop();
+      }
+    }, 240_000);
+
+    test('late Review under a late-only ceiling, its record: the gap is closed, and a write cites its paged row, from the ceiling that holds the whole cut text; under it the record says NOT CLOSED and nothing is written', async () => {
+      const LAST = json({ action: 'no_change', summary: 'nothing to add', candidates: [], handoff: 'Ada named a day.' });
+      const kept = CORRECTED + 'History: earlier Ada said Tuesdays.\n';
+      // 66 000 holds the cut text and the note; aa951ac4c closed this gap from 87 000 and 822c05eb6 from 80 000.
+      for (const [ceiling, closed] of [[60_000, false], [66_000, true]] as const) for (const write of [false, true]) {
+        const { h, clock, gap } = await gapScene({ ...OTHER, v1GapReviewCeilingTokens: ceiling }, { lateRoute: 'stand-in' });
+        h.scriptedLate.lateReplies.push(...(write ? [lookupMeet, planMeet(h, kept), LAST] : [readSource, LAST]));
+        await idleTick(h, clock);
+        const refused = write && !closed;
+        expect(lateStatus(h).last).toEqual({ gap: gap.ordinal, outcome: 'recorded', ...(refused ? { corrected: 'evidence-unread' } : {}) });
+        expect(h.review.noteBody(MEET)).toBe(write && closed ? kept : CORRECTED);
+        const entry = h.strategy.getV1Timeline().at(-1)! as unknown as { summary: string; late: Record<string, unknown> };
+        expect(entry.summary.startsWith('NOT CLOSED')).toBe(!closed);
+        if (closed) for (const key of ['unread', 'incomplete']) expect(entry.late).not.toHaveProperty(key);
+        else expect(entry.late).toMatchObject({ incomplete: true, unread: { texts: 1, inputs: 0, results: 0 } });
+        // Either way the gap has its one late Review: nothing is sent for it again.
+        const sent = h.scriptedLate.calls.length;
+        await idleTick(h, clock);
+        expect(h.scriptedLate.calls).toHaveLength(sent);
+        await h.fw.stop();
+      }
+    }, 240_000);
+
+    // Four ceilings the cut text does not fit under and one it does. 4618aaa18 ended the "one lookup" order at 30 000 to 60 000,
+    // and "note first" at 30 000 and 40 000, as late-round-exceeds-ceiling, with no record.
+    for (const ceiling of [30_000, 40_000, 50_000, 60_000, 66_000]) {
+      test(`late Review under a late-only ceiling of ${ceiling}: after a note was shown, "next" is followed until none is named or one round is left, and the pass ends in its record${ceiling === 66_000 ? ', CLOSED, with a write that cites the paged row' : ', NOT CLOSED'}`, async () => {
+        const LAST = json({ action: 'no_change', summary: 'nothing to add', candidates: [], handoff: 'Ada named a day.' });
+        const kept = CORRECTED + 'History: earlier Ada said Tuesdays.\n';
+        const closed = ceiling === 66_000;
+        const noteOnly = json({ action: 'lookup', summary: 's', candidates: ['weekly meeting day'], queries: [{ text: 'weekly meeting' }], shows: [MEET] });
+        for (const [order, first] of [['one lookup', [lookupMeet]], ['note first', [noteOnly, readSource]]] as const) {
+          const { h, clock, gap } = await gapScene({ ...OTHER, v1GapReviewCeilingTokens: ceiling }, { lateRoute: 'stand-in' });
+          let followed = 0;
+          let finalWire = '';
+          let lastRound = false;
+          const step: CompleteReply = (request) => {
+            finalWire = JSON.stringify(request.messages);
+            const last = finalWire.slice(finalWire.lastIndexOf('remainingRounds'));
+            const next = /next\W+(s\d+\.\d+@\d+)/.exec(last)?.[1];
+            // The Host says how many rounds remain: a lookup in the last one ends the pass (max-rounds) at any ceiling.
+            lastRound = /^remainingRounds\W+1\D/.test(last);
+            if (!next || lastRound) return (closed ? planMeet(h, kept, { handoff: 'Ada named a day.' }) : LAST)(request);
+            followed++;
+            return text(JSON.stringify({ action: 'lookup', summary: 's', candidates: [], source: [next] }));
+          };
+          h.scriptedLate.lateReplies.push(...first, step, step, step, step, step);
+          await idleTick(h, clock);
+          expect([order, lateStatus(h).last]).toEqual([order, { gap: gap.ordinal, outcome: 'recorded' }]);
+          expect(h.review.noteBody(MEET)).toBe(closed ? kept : CORRECTED);
+          const entry = h.strategy.getV1Timeline().at(-1)! as unknown as { summary: string; late: Record<string, unknown> };
+          expect(entry.summary.startsWith('NOT CLOSED')).toBe(!closed);
+          if (closed) {
+            expect(followed).toBe(0);
+            expect(entry).toMatchObject({ kind: 'credited', writes: [{ path: MEET, mode: 'update' }] });
+            for (const key of ['unread', 'incomplete']) expect(entry.late).not.toHaveProperty(key);
+          } else {
+            expect(followed).toBeGreaterThan(0);
+            // It decided because it was told that no room is left, or because the rounds were used up.
+            expect(lastRound || finalWire.includes('no room is left for it')).toBe(true);
+            expect(entry.late).toMatchObject({ incomplete: true, unread: { texts: 1, inputs: 0, results: 0 } });
+          }
+          for (const { request } of h.scriptedLate.calls) {
+            expect(estimateNativeRequestTokens(request as unknown as NormalizedRequest) + 16_384).toBeLessThanOrEqual(ceiling);
+          }
+          await h.fw.stop();
+        }
+      }, 240_000);
+    }
+
+    test('late Review under a late-only ceiling far below the ordinary Review room: its request over it is not sent and the gap stays open, while the ordinary Review of the same recipe runs above that figure', async () => {
+      const LATE_ONLY = 17_000;
+      const { h, clock, gap, timeline } = await gapScene({ ...OTHER, v1GapReviewCeilingTokens: LATE_ONLY }, { lateRoute: 'stand-in' });
+      const reviewed = reviewRequests(h).length;
+      expect(reviewed).toBeGreaterThan(0);
+      await idleTick(h, clock);
+      expect(lateStatus(h).last).toEqual({ gap: gap.ordinal, outcome: 'failed', code: 'late-source-over-ceiling' });
+      expect(h.scriptedLate.calls).toEqual([]);
+      expect(h.strategy.getV1Timeline()).toEqual(timeline);
+      await realWake(h, 'SIX: an ordinary question after it. ' + prose(31_000));
+      await pass(h, clock, noChange());
+      expect(reviewRequests(h).length).toBeGreaterThan(reviewed);
+      expect(estimateNativeRequestTokens(reviewRequests(h).at(-1)! as unknown as NormalizedRequest)).toBeGreaterThan(LATE_ONLY);
+      expect(h.strategy.getV1Timeline().at(-1)).toMatchObject({ kind: 'credited', fromSequence: rowWith(h, 'SIX: ').sequence });
+      expect(h.inferenceErrors).toEqual([]);
+      await h.fw.stop();
+    }, 240_000);
+
+    test('late Review under the known lower window of its own route: a first request over it is not sent, though the configured Review ceiling is far above', async () => {
+      const lower = { ...LATE, v1GapReviewModel: 'claude-haiku-4-5', reviewCeilingTokens: 900_000, outputReserveTokens: 199_000, lookupReserveTokens: 0 };
+      const { h, clock, gap, timeline } = await gapScene(lower, { lateRoute: 'host' });
+      await idleTick(h, clock);
+      expect(lateStatus(h).last).toEqual({ gap: gap.ordinal, outcome: 'failed', code: 'late-source-over-ceiling' });
+      expect(lateRequests(h)).toEqual([]);
+      expect(h.strategy.getV1Timeline()).toEqual(timeline);
+      await h.fw.stop();
+    }, 240_000);
+
+    test('late Review with nativeReview.compaction: over the ceiling of its route it folds its own rounds and goes on in the same pass, every request measured; without the option it stops there, unwritten, and the gap stays open', async () => {
+      const seen: NormalizedRequest[] = [];
+      const observeNormalized = (r: unknown) => { if (JSON.stringify(r).includes(inWire(LATE_REVIEW_LINES[0]!))) seen.push(structuredClone(r) as NormalizedRequest); };
+      const sizes = () => seen.map((r) => estimateNativeRequestTokens(r) + 16_384);
+      const BIG = ['one', 'two', 'three', 'four', 'five'].map((n) => `notes/big-${n}`);
+      const kept = CORRECTED + 'History: earlier Ada said Tuesdays; she corrected it later.\n';
+      let first = 0;
+      for (const [enabled, outcome] of [[false, 'failed'], [true, 'recorded']] as const) {
+        const { h, clock, gap, timeline } = await gapScene({ ...LATE, compaction: { enabled, mode: 'ledger', maxCompactions: 8 } }, { observeNormalized, readBeforeWrite: { maxRounds: 12 } }, {
+          // The fact in a message of its own; the long one beside it is cut and stays unread.
+          four: async (scene) => {
+            await realWake(scene, 'FOUR: Ada says the weekly meeting is on Tuesdays from now on.');
+            await realWake(scene, 'FILL: ' + prose(40_000));
+          },
+        });
+        for (const id of BIG) h.review.seed(id, FRONT + prose(2_800));
+        const writes = h.review.writes.length;
+        if (first === 0) {
+          // The size of the first request, asked under the ordinary ceiling and answered by a failure: the gap is taken again.
+          h.scripted.lateReplies.push(() => { throw new Error('synthetic failure'); });
+          await idleTick(h, clock);
+          first = sizes()[0]!;
+          clock.now += V1_LATE_REQUEST_PAUSE_MS;
+        }
+        seen.length = 0;
+        const ceiling = first + 12_000;
+        h.coordinator.config.nativeReview.reviewCeilingTokens = ceiling;
+        h.scripted.lateReplies.splice(0, h.scripted.lateReplies.length,
+          ...BIG.map((id) => json({ action: 'lookup', summary: 's', candidates: [], queries: [{ text: id }], shows: [id] })),
+          json({ action: 'lookup', summary: 's', candidates: [], queries: [{ text: 'weekly meeting' }], shows: [MEET] }), planMeet(h, kept));
+        await idleTick(h, clock);
+        h.scripted.lateReplies.length = 0;
+        expect(lateStatus(h).last).toEqual({ gap: gap.ordinal, outcome, ...(enabled ? {} : { code: 'late-round-exceeds-ceiling' }) });
+        for (const size of sizes()) expect(size).toBeLessThanOrEqual(ceiling);
+        const added = h.review.writes.slice(writes);
+        if (enabled) {
+          expect(seen.length).toBeGreaterThan(5);
+          expect(JSON.stringify(seen.at(-1)!.messages)).toContain('earlier rounds of this private pass were removed');
+          expect(added.map((w) => w.id)).toEqual([MEET]);
+          expect(h.review.noteBody(MEET)).toBe(kept);
+          const entry = h.strategy.getV1Timeline().at(-1)!;
+          expect(entry).toMatchObject({ late: { gap: gap.ordinal, incomplete: true, unread: { texts: 1 } } });
+          expect(entry.kind === 'credited' && entry.summary).toContain('NOT CLOSED');
+        } else {
+          expect(added).toEqual([]);
+          expect(h.strategy.getV1Timeline()).toEqual(timeline);
+        }
+        expect(h.inferenceErrors).toEqual([]);
+        await h.fw.stop();
+      }
     }, 240_000);
 
     test('late Review whose configured route is not there: no request to any provider, the gap stays open with the reason in the status and in one notice, nothing goes by the agent\'s route in its place, and the resident works as before', async () => {

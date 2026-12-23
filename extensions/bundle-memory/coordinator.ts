@@ -84,7 +84,7 @@ export function nativeReviewPassSuffix(stage: NativeReviewPassStage): string {
   if (pass) parts.push(`pass=${pass}`);
   if (cause) parts.push(`cause=${cause}`);
   const limit = stage.lookupLimit;
-  if (limit && (limit.limit === 'max-rounds' || limit.limit === 'max-read-calls')) {
+  if (limit && (limit.limit === 'max-rounds' || limit.limit === 'max-read-calls' || limit.limit === 'max-reads-per-lookup')) {
     const n = {
       round: count(limit.round), maxRounds: count(limit.maxRounds), used: count(limit.readCallsUsed),
       requested: count(limit.readCallsRequested), maxReads: count(limit.maxReadCalls),
@@ -132,7 +132,7 @@ export type V1HeldTurn =
  */
 export type LateReviewRoute =
   | { kind: 'agent' }
-  | { kind: 'own'; provider: string; model: string; membrane: Membrane }
+  | { kind: 'own'; provider: string; model: string; membrane: Membrane; /** It sends through the agent's own adapter. */ ownAdapter?: true }
   | { kind: 'unavailable'; provider: string; code: string };
 
 /** The route the configuration asks for, opened through the Host (ModuleFactoryContext.providerRoute). */
@@ -153,7 +153,7 @@ export function resolveLateReviewRoute(
     return { kind: 'unavailable', provider: named, code: 'route-not-built' };
   }
   return route.ok
-    ? { kind: 'own', provider: route.provider, model: route.model, membrane: route.membrane }
+    ? { kind: 'own', provider: route.provider, model: route.model, membrane: route.membrane, ...(route.ownAdapter ? { ownAdapter: true as const } : {}) }
     : { kind: 'unavailable', provider: route.provider, code: route.code };
 }
 
@@ -320,6 +320,7 @@ export class BundleMemoryCoordinator {
   private handoffWakeTakerFn: ((through: Sequence) => boolean) | null = null;
   private lateRoute: LateReviewRoute | null = null;
   private lateRouteNoticeSent = false;
+  private lateBudgetNoticeSent = false;
 
   constructor(config: ResolvedBundleMemoryConfig) {
     this.config = config;
@@ -693,6 +694,20 @@ export class BundleMemoryCoordinator {
       `Late Review of timeline gaps is off: its configured route (${provider}) is not available (${code}). The gaps stay open; the agent's own route is not used in its place.`,
       { provider, code },
     );
+  }
+
+  /**
+   * One notice per process: nothing says how large a request the late Review's route takes, so none is sent. The
+   * gaps stay pending and are looked at again; a restart with the figure set is enough. Fixed words and codes only.
+   */
+  reportLateReviewBudgetUnknown(provider: string, code: string): void {
+    if (this.lateBudgetNoticeSent) return;
+    this.lateBudgetNoticeSent = true;
+    const message = `Late Review of timeline gaps waits: the context window of its route (${provider}) is not known (${code}), and the ` +
+      'agent\'s own limit is not used in its place. Set nativeReview.v1GapReviewCeilingTokens to a size that route accepts. ' +
+      'The gaps, and Timeline records that are missing, stay pending; nothing was sent.';
+    console.warn(`[bundle-memory] ${message}`);
+    this.notify('bundle-late-review-route-unavailable', this.agentName, message, { provider, code });
   }
 
   bindRolloverPredictor(fn: (() => boolean) | null): void {

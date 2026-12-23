@@ -73,14 +73,18 @@ import {
   buildTimelineFile, foldTimelineText, isOkfyWriteId, isTimelinePageHead, timelineFileKind, timelineFoldState, timelineRecordNeedsFold,
   timelineSourceIds, timelineTypeFault, type TimelineSourceRow,
 } from './timeline-file.js';
-import type { LateSourceReader, LateSourceRefusal } from './late-transcript.js';
+import type { LateSourcePage, LateSourceReader, LateSourceRefusal } from './late-transcript.js';
+import { LATE_REVIEW_ASSISTANT_PARTICIPANT } from './late-budget.js';
 import {
   joinHostRuns,
   passJournalSummary,
+  foldKeepCounts,
+  JOURNAL_MAX_CHARS,
   type CompactionRecord,
   type NativeReviewCompaction,
   type PrivateTailNote,
 } from './review-compaction.js';
+import { NATIVE_LOOKUP_ROUND_ALLOWANCE_TOKENS } from './review-room.js';
 
 /** The pass's stage, read by the caller: the last round begun, the corrective round's refusal, the folds. */
 export interface ReviewProgress {
@@ -182,8 +186,17 @@ export interface LateReviewPassOptions {
   transcript: string;
   /** Output tokens allowed to each round. */
   maxTokens: number;
-  /** Ends a model round in flight (the resident has priority); never passed to a write. */
+  /** Ends a model round in flight (the resident has priority), or a fold; never passed to a write. */
   signal?: AbortSignal;
+  /**
+   * The ceiling of this pass's own route (late-budget.ts). Each request as assembled, with `outputReserveTokens`, is
+   * measured against it right before it is sent, the first included; one over it is not sent, and the pass ends.
+   */
+  ceilingTokens: number;
+  outputReserveTokens: number;
+  estimateRequestTokens: RequestTokenEstimator;
+  /** nativeReview.compaction by this pass's own route: only its rounds are folded, never its opening message. */
+  compaction?: NativeReviewCompaction;
 }
 
 export interface NativeReviewPassOptions {
@@ -228,8 +241,8 @@ export interface NativeReviewPassOptions {
   /**
    * nativeReview.compaction, where the installed framework and context manager can fold a private tail:
    * older rounds of the pass are folded into one note instead of the pass ending at the ceiling, and a
-   * round the provider refuses as too long is folded and sent again once. With it the pass has no
-   * read-call cap (only maxRounds, the plan size and the ceiling). Absent: the pass runs as before.
+   * round the provider refuses as too long is folded and sent again once. With it the read-call cap
+   * counts each lookup, not the whole pass. Absent: the pass runs as before.
    */
   compaction?: NativeReviewCompaction;
   ceiling: Extract<NativeCeiling, { ok: true }>;
@@ -387,10 +400,12 @@ export type NativeReviewFailureCode =
  * Which cap refused a native lookup (`lookup-limit`): `max-rounds`, a lookup
  * answered in the pass's last round (no round would be left for its results),
  * or `max-read-calls`, a lookup asking for more query/show calls than the
- * pass has left. Counts only.
+ * pass has left, or `max-reads-per-lookup` (nativeReview.compaction), one asking
+ * for more than a single lookup may make (`maxReadCalls` is then that cap).
+ * Counts only.
  */
 export interface NativeLookupLimit {
-  limit: 'max-rounds' | 'max-read-calls';
+  limit: 'max-rounds' | 'max-read-calls' | 'max-reads-per-lookup';
   /** The round whose reply asked for the lookup. */
   round: number;
   maxRounds: number;
@@ -2576,7 +2591,7 @@ export const IDLE_REVIEW_GUIDANCE_HEADER = DEFAULT_REVIEW_PROMPTS.text('idleGuid
  */
 export function readBeforeWriteProtocolLines(
   generationTag: string,
-  rbw: Extract<ResolvedReadBeforeWriteConfig, { enabled: true }>,
+  rbw: PassReadLimits,
   reviewInstructions: string | undefined,
   maxPlanUpdates = 1,
   nativeCore = false,
@@ -2589,7 +2604,8 @@ export function readBeforeWriteProtocolLines(
       step2: p.text(nativeCore ? 'protocolStep2Core' : 'protocolStep2'),
       updateLimit: maxPlanUpdates === 1 ? p.text('protocolUpdateLimitOne') : p.text('protocolUpdateLimit', { maxUpdates: maxPlanUpdates }),
       fieldLimits: readBeforeWriteFieldLimitsLine(p),
-      loopBudget: `${rbw.maxRounds} rounds, ${Number.isFinite(rbw.maxReadCalls) ? `${rbw.maxReadCalls} reads, ` : ''}` +
+      loopBudget: `${rbw.maxRounds} rounds, ${rbw.maxReadsPerLookup !== undefined ? `${rbw.maxReadsPerLookup} reads per lookup, `
+        : `${rbw.maxReadCalls} reads, `}` +
         `${rbw.maxQueryHits} hits per search, ${rbw.maxShowChars} characters per page`,
     }),
     ...(reviewInstructions !== undefined ? [`${p.text('guidanceHeader')}\n${reviewInstructions}`] : []),
@@ -3124,9 +3140,17 @@ export function nativeLookupAllowanceText(requested: number, readsLeft: number, 
   return p.text('corrections.lookupAllowance', { requested, readsLeft, what, roundsLeft });
 }
 
+/** nativeReview.compaction: the same, for a lookup over the reads one lookup may make. Nothing of it was read. */
+export function nativeLookupPerRoundText(requested: number, maxReads: number, roundsLeft: number,
+  p: ReviewPrompts = DEFAULT_REVIEW_PROMPTS): string {
+  return p.text('corrections.lookupPerRound', {
+    requested, readsLeft: maxReads, what: p.text('corrections.lookupAllowanceSome', { readsLeft: maxReads }), roundsLeft,
+  });
+}
+
 /**
- * nativeReview.compaction: the Host's text for the one corrective round after a plan that updates notes
- * whose read text a fold removed from this pass (`plan-read-evicted`): fixed sentences and the IDs the plan
+ * nativeReview.compaction: the Host's text for the one corrective round after a plan that rests on page
+ * reads a fold removed from this pass (`plan-read-evicted`): fixed sentences and the IDs the plan
  * itself named. Nothing of it was written or credited.
  */
 export function nativeEvictedCorrectionText(evicted: readonly string[], roundsLeft: number, p: ReviewPrompts = DEFAULT_REVIEW_PROMPTS): string {
@@ -3211,15 +3235,56 @@ function lateStage(
   return { ...result, ...(labelled ? {} : { lateFailureCode: 'late-unlabelled' }), ...stage };
 }
 
-/** nativeReview.compaction: a pass that can fold its private tail runs with no read-call cap. */
-function withCompactionLimits<T extends { maxReadCalls: number }>(native: NativeReviewPassOptions | undefined, rbw: T): T {
-  return native?.compaction && !native.pilotItinerary ? { ...rbw, maxReadCalls: Number.POSITIVE_INFINITY } : rbw;
+/** Late: characters of a source page counted as one token when the page is sized to its room (below the estimator's dense rate). */
+const SOURCE_CHARS_PER_TOKEN = 2;
+/** Late: how often the pages of one lookup are measured, each time at half the length, before they stand as they are. */
+const SOURCE_SIZE_ATTEMPTS = 5;
+
+/** Late, without compaction: the share of a small room that source pages leave free. */
+const SOURCE_HELD_SHARE = 3 / 4;
+
+/**
+ * Late, without compaction: what a page that cannot end its cut text leaves free for the pass to go on in, while the
+ * pass may still open its first note. It is one more lookup, a search and a note read at their caps and the step that
+ * asks for them, so that a note can still be read and then written after a page. Where that is more than
+ * SOURCE_HELD_SHARE of `roomTokens`, it is that share: a small room still serves a page.
+ * `roomTokens` is what the ceiling leaves beside everything but the source pages of this pass, those of earlier rounds
+ * included, so that pages asked for one after another do not use up what the first one left.
+ */
+function sourceLookupHeadroomTokens(rbw: PassReadLimits, roomTokens: number): number {
+  const lookup = rbw.maxQueryTokens + Math.ceil(rbw.maxShowChars / SOURCE_CHARS_PER_TOKEN) + NATIVE_LOOKUP_ROUND_ALLOWANCE_TOKENS;
+  return Math.min(lookup, Math.ceil(Math.max(0, roomTokens) * SOURCE_HELD_SHARE));
+}
+
+/**
+ * Late, without compaction: what such a page still leaves free once no first note is to follow it, while another lookup
+ * may. It is one round without a search or a note, so that the Review can follow the page's `next` and be answered, if
+ * only that no room is left. Without it that request is over the ceiling and the pass ends unrecorded.
+ * It does not hold a second note's room.
+ */
+function sourceContinuationTokens(roomTokens: number): number {
+  return Math.min(NATIVE_LOOKUP_ROUND_ALLOWANCE_TOKENS, Math.ceil(Math.max(0, roomTokens) * SOURCE_HELD_SHARE));
+}
+
+/** The Read-Before-Write limits of one pass; `maxReadsPerLookup` only for a pass that can fold (nativeReview.compaction). */
+type PassReadLimits = Extract<ResolvedReadBeforeWriteConfig, { enabled: true }> & { maxReadsPerLookup?: number };
+
+/**
+ * nativeReview.compaction: a pass that can fold its private tail gets back the room of its earlier lookups, so
+ * its read-call cap counts each lookup, not the whole pass. That is the lookup its start holds room for.
+ */
+function withCompactionLimits(
+  pass: Pick<NativeReviewPassOptions, 'compaction' | 'pilotItinerary'> | undefined, rbw: PassReadLimits,
+): PassReadLimits {
+  return pass?.compaction && !pass.pilotItinerary
+    ? { ...rbw, maxReadCalls: Number.POSITIVE_INFINITY, maxReadsPerLookup: rbw.maxReadCalls }
+    : rbw;
 }
 
 async function runReadBeforeWriteReview(params: {
   coordinator: BundleMemoryCoordinator;
   options: RunMemoryReviewOptions;
-  rbw: Extract<ResolvedReadBeforeWriteConfig, { enabled: true }>;
+  rbw: PassReadLimits;
   dnaText: string;
   currentCore: CoreSnapshot;
   currentGen: BundleGenerationRecord;
@@ -3364,7 +3429,7 @@ async function runReadBeforeWriteReview(params: {
   // participant), so its private rounds render as the resident's turns after
   // the Host suffix; the legacy pass keeps its own participant names.
   const hostParticipant = native ? NATIVE_REVIEW_HOST_PARTICIPANT : 'MemoryReview';
-  const assistantParticipant = native ? native.prefix.assistantParticipant! : 'MemoryReviewAssistant';
+  const assistantParticipant = native ? native.prefix.assistantParticipant! : LATE_REVIEW_ASSISTANT_PARTICIPANT;
 
   const conversation: NormalizedMessage[] = [
     {
@@ -3380,15 +3445,58 @@ async function runReadBeforeWriteReview(params: {
   const seenQueryHitIds = new Set<string>();
   let incompleteQueryReason: string | null = null;
   const shownById = new Map<string, ReviewShowResult>();
+  // The latest read of each page that a round the model answered carried. A fold may remove a read before it was
+  // ever sent: that one is no evidence for anything the pass writes, and an earlier version the model did see
+  // stays the evidence (also once folded away). Without a fold this is shownById at every decision.
+  const seenById = new Map<string, ReviewShowResult>();
   // nativeReview.compaction: the folds of this pass's private tail. Each Host results message is mapped to
   // what its round searched and read (the pass journal), so a fold knows which reads it removes: a note
   // whose read text was folded away is `evicted` until it is shown again, and a plan may not update it.
-  const compaction = native && !native.pilotItinerary ? native.compaction : undefined;
+  const compaction = native ? (native.pilotItinerary ? undefined : native.compaction) : late?.compaction;
+  // What each request of a native or late pass is measured against, as assembled and with the output reserve.
+  const bound = native
+    ? { ceilingTokens: native.ceiling.ceilingTokens, outputReserveTokens: native.outputReserveTokens, estimate: native.estimateRequestTokens }
+    : late
+      ? { ceilingTokens: late.ceilingTokens, outputReserveTokens: late.outputReserveTokens, estimate: late.estimateRequestTokens }
+      : undefined;
+  // The request a round would send over a tail (joinHostRuns: a fold's note joins the opening prompt; unchanged without a fold).
+  // The pack is the one taken after the round's own DNA check, so that measuring a tail later in the round cannot fail on it.
+  let roundPack = '';
+  const requestOver = (tail: readonly NormalizedMessage[]): NormalizedRequest => native
+    ? { ...native.prefix, messages: [...native.prefix.messages, ...joinHostRuns(tail, hostParticipant)] }
+    : {
+        messages: joinHostRuns(tail, hostParticipant),
+        system: roundPack,
+        assistantParticipant,
+        config: {
+          model: options.model,
+          maxTokens: late ? late.maxTokens : 4096,
+        },
+      };
+  // Late, without compaction: what the source pages of the rounds so far take of the ceiling.
+  let sourcePageTokens = 0;
   const compactions: CompactionRecord[] = [];
   let lastFold: PrivateTailNote | undefined;
   let lastFoldRound = -1;
   let contextRetryUsed = false;
-  const roundReads = new Map<NormalizedMessage, { queries: ReviewQueryResult[]; shows: ReviewShowResult[] }>();
+  type RoundReads = { queries: ReviewQueryResult[]; shows: ReviewShowResult[]; source?: LateSourcePage[] };
+  const roundReads = new Map<NormalizedMessage, RoundReads>();
+  const seenReads = new Set<RoundReads>();
+  // The model answered the conversation as it stands (a reply, or a tool call the Host refused).
+  const markSeen = (): void => {
+    for (const message of conversation) {
+      const reads = roundReads.get(message);
+      if (!reads || seenReads.has(reads)) continue;
+      seenReads.add(reads);
+      for (const shown of reads.shows) seenById.set(shown.id, shown);
+    }
+  };
+  // The page's latest read found nothing there, and the model never saw that: a plan that must have read the page
+  // as absent (a core create, a move's new ID) has not.
+  const absenceUnseen = (id: string): boolean =>
+    shownById.get(id)?.exists === false && seenById.get(id)?.exists !== false;
+  // The Host's text of the pass's one correction: a fold that removes it before it was sent puts it back.
+  let correctionNote: ContentBlock | undefined;
   const evicted = new Set<string>();
   // Native: the request fidelity of every round of the pass so far, folded:
   // established only while each round reported it, with every round's
@@ -3582,6 +3690,7 @@ async function runReadBeforeWriteReview(params: {
   const correct = (round: number, code: string, refusedReply: string | null, text?: string): void => {
     progress.correction = code;
     const note: ContentBlock = { type: 'text', text: text ?? nativeCorrectionText(code, rbw.maxRounds - round, planLimit, p) };
+    correctionNote = note;
     if (refusedReply !== null) {
       conversation.push({ participant: assistantParticipant, content: [{ type: 'text', text: refusedReply }] });
       conversation.push({ participant: hostParticipant, content: [note] });
@@ -3591,65 +3700,132 @@ async function runReadBeforeWriteReview(params: {
       // refusal joins the Host's own last private message, so the tail
       // never holds two Host turns in a row for a serializer to merge.
       const last = conversation[conversation.length - 1]!;
-      conversation[conversation.length - 1] = { ...last, content: [...last.content, note] };
+      const joined = { ...last, content: [...last.content, note] };
+      conversation[conversation.length - 1] = joined;
+      // nativeReview.compaction: the new message still carries what the old one showed (or the note of a fold).
+      const reads = roundReads.get(last);
+      if (reads) roundReads.set(joined, reads);
+      if (lastFold?.note === last) lastFold = { ...lastFold, note: joined };
     }
   };
-  // nativeReview.compaction: fold the older rounds of the tail into one note (AF compactPrivateTail with
-  // the context manager's chain; the Host's pass journal is its model-free summary). False: nothing was
-  // folded (too few rounds, or the fold failed), and the round goes on to its ceiling check as before.
-  const foldTail = async (reason: CompactionRecord['reason'], round: number, tokensBefore: number): Promise<boolean> => {
-    if (!native || !compaction) return false;
+  // nativeReview.compaction: the assembled request over a tail, as a round would send it, with the output reserve.
+  const tailTokens = (tail: readonly NormalizedMessage[]): number => bound!.estimate(requestOver(tail)) + bound!.outputReserveTokens;
+  // Past this a round folds first. Late: a share of the room above the opening message, which no fold can shorten and
+  // which may itself be most of the ceiling; a share of the whole would then use up the folds on every round.
+  const foldTrigger = (fraction: number): number => {
+    const opening = late ? tailTokens(conversation.slice(0, 1)) : 0;
+    return opening + fraction * (bound!.ceilingTokens - opening);
+  };
+  // A fold that keeps no round removes the last Host message before it was ever sent. What the next round must
+  // still know of it: a correction word for word, and that the results of a lookup were not seen (if they were not).
+  const unsentAfterFullFold = (round: number): NormalizedMessage[] => {
+    const last = conversation[conversation.length - 1]!;
+    const reads = roundReads.get(last);
+    const content: ContentBlock[] = [
+      ...(reads && !seenReads.has(reads) ? [{ type: 'text' as const, text: p.text('compaction.unseen', { roundsLeft: rbw.maxRounds - round + 1 }) }] : []),
+      ...(reads?.source?.length && !seenReads.has(reads)
+        ? [{ type: 'text' as const, text: p.text('compaction.unseenSource', { refs: reads.source.map((page) => page.ref).join(', ') }) }] : []),
+      ...(correctionNote && last.content.includes(correctionNote) ? [correctionNote] : []),
+    ];
+    return content.length > 0 ? [{ participant: hostParticipant, content }] : [];
+  };
+  // The kept-round counts to try for this round (empty: there is nothing to fold). A request that still fits is
+  // folded only as configured. One over the ceiling, or refused by the provider as too long, may keep fewer
+  // rounds, none at the last, rather than end the pass. After a refusal the Host knows no limit of the provider's:
+  // the first count whose result is smaller than the refused request, and under the Host's own ceiling, is the one
+  // that is sent, and it is sent once. It may still be too long, and no lower count is sent after it.
+  const foldPlan = (reason: CompactionRecord['reason'], round: number, tokensBefore: number): number[] => {
+    if (!bound || !compaction) return [];
+    const starts = conversation.flatMap((m, i) => (m.participant === assistantParticipant ? [i] : []));
+    if (reason === 'ceiling' && tokensBefore <= bound.ceilingTokens) {
+      return starts.length > compaction.keepRecentRounds ? [compaction.keepRecentRounds] : [];
+    }
+    return foldKeepCounts(starts.length, compaction.keepRecentRounds, (keep) => tailTokens([
+      conversation[0]!, ...(keep > 0 ? conversation.slice(starts[starts.length - keep]!) : unsentAfterFullFold(round)),
+    ]) <= bound.ceilingTokens);
+  };
+  // Fold the older rounds of the tail into one note (AF compactPrivateTail with the context manager's chain; the
+  // Host's pass journal is its model-free summary), at the first count of `keeps` whose result, measured as
+  // assembled with the output reserve, is smaller and fits the ceiling. Until then the tail is left as it is.
+  // False: nothing was folded, and the round goes on to its ceiling check.
+  const foldTail = async (
+    reason: CompactionRecord['reason'], round: number, tokensBefore: number, keeps: readonly number[],
+  ): Promise<boolean> => {
+    if (!bound || !compaction) return false;
+    lastFoldRound = round;
     const readsOf = (messages: Iterable<NormalizedMessage>) => {
       const queriesRun: ReviewQueryResult[] = [];
       const shown: ReviewShowResult[] = [];
+      const source: Array<{ page: LateSourcePage; seen: boolean }> = [];
       for (const message of messages) {
         const reads = roundReads.get(message);
-        if (reads) { queriesRun.push(...reads.queries); shown.push(...reads.shows); }
+        if (!reads) continue;
+        queriesRun.push(...reads.queries);
+        shown.push(...reads.shows);
+        for (const page of reads.source ?? []) source.push({ page, seen: seenReads.has(reads) });
       }
-      return { queries: queriesRun, shows: shown };
+      return { queries: queriesRun, shows: shown, source };
     };
     // Reads the span removes and no message left in the tail shows again.
     const removedReads = (span: ReadonlySet<NormalizedMessage>): Set<string> => {
       const kept = new Set(readsOf(conversation.filter((m) => !span.has(m))).shows.map((r) => r.id));
       return new Set(readsOf(span).shows.filter((r) => r.exists && !kept.has(r.id)).map((r) => r.id));
     };
-    let folded;
-    try {
-      folded = await compaction.fold(conversation, {
-        keepRecentRounds: compaction.keepRecentRounds,
-        ...(lastFold ? { previous: lastFold } : {}),
-        journal: (span, previous) => {
-          const spanSet = new Set(span as readonly NormalizedMessage[]);
-          return passJournalSummary({ ...readsOf(spanSet), evicted: removedReads(spanSet), ...(previous !== undefined ? { previous } : {}) });
-        },
+    for (const keepRecentRounds of keeps) {
+      if (coordinator.isStopped() || late?.signal?.aborted) return false;
+      let folded;
+      try {
+        folded = await compaction.fold(conversation, {
+          keepRecentRounds,
+          ...(lastFold ? { previous: lastFold } : {}),
+          ...(late?.signal ? { signal: late.signal } : {}),
+          journal: (span, previous) => {
+            const spanSet = new Set(span as readonly NormalizedMessage[]);
+            const reads = readsOf(spanSet);
+            return passJournalSummary({ ...reads, evicted: removedReads(spanSet),
+              unseenAbsent: new Set(reads.shows.map((r) => r.id).filter(absenceUnseen)), ...(previous !== undefined ? { previous } : {}) });
+          },
+        });
+      } catch {
+        return false;
+      }
+      // Late: the resident took priority while the summary was written. Nothing of the fold is used.
+      if (late?.signal?.aborted) return false;
+      if (!folded) continue;
+      const tail = [...folded.tail, ...(keepRecentRounds === 0 ? unsentAfterFullFold(round) : [])];
+      const tokensAfter = tailTokens(tail);
+      if (tokensAfter >= tokensBefore || tokensAfter > bound.ceilingTokens) continue;
+      const replaced = new Set(conversation.slice(folded.replaced.from, folded.replaced.to));
+      const removed = removedReads(replaced);
+      let roundsFolded = 0;
+      for (const message of replaced) if (message.participant === assistantParticipant) roundsFolded++;
+      // Late: what the fold removes before the Review was sent it was not read. A part of the source counts as unread
+      // again (a gap closes on what was read), and a search whose hits were never seen is no search before a write.
+      if (late) {
+        for (const message of replaced) {
+          const reads = roundReads.get(message);
+          if (!reads || seenReads.has(reads)) continue;
+          for (const page of reads.source ?? []) options.lateSource?.withdraw(page);
+          for (const query of reads.queries) queries.splice(queries.indexOf(query), 1);
+        }
+      }
+      conversation.splice(0, conversation.length, ...tail);
+      for (const id of removed) evicted.add(id);
+      lastFold = folded.compaction;
+      compactions.push({
+        round,
+        reason,
+        tokensBefore,
+        tokensAfter,
+        method: folded.outcome.method,
+        summarySha256: createHash('sha256').update(folded.compaction.summary).digest('hex'),
+        roundsFolded,
+        evicted: [...removed].sort(),
       });
-    } catch {
-      return false;
+      progress.compactions = compactions;
+      return true;
     }
-    if (!folded) return false;
-    const replaced = new Set(conversation.slice(folded.replaced.from, folded.replaced.to));
-    const removed = removedReads(replaced);
-    let roundsFolded = 0;
-    for (const message of replaced) if (message.participant === assistantParticipant) roundsFolded++;
-    conversation.splice(0, conversation.length, ...folded.tail);
-    for (const id of removed) evicted.add(id);
-    lastFold = folded.compaction;
-    lastFoldRound = round;
-    const tokensAfter = native.estimateRequestTokens(
-      { ...native.prefix, messages: [...native.prefix.messages, ...joinHostRuns(conversation, hostParticipant)] },
-    ) + native.outputReserveTokens;
-    compactions.push({
-      round,
-      reason,
-      tokensBefore,
-      tokensAfter,
-      method: folded.outcome.method,
-      summarySha256: createHash('sha256').update(folded.compaction.summary).digest('hex'),
-      roundsFolded,
-      evicted: [...removed].sort(),
-    });
-    progress.compactions = compactions;
-    return true;
+    return false;
   };
   // Late (nativeReview.v1GapReview): the same single corrective round, for a reply the Host refused before
   // it read or wrote anything for it: a decision the parser refuses, a lookup over the read calls left, a
@@ -4060,9 +4236,9 @@ async function runReadBeforeWriteReview(params: {
       };
     }
 
-    // Derive evidence strictly from actual admitted Chronicle rows and verified okfy_show reads.
+    // Derive evidence strictly from actual admitted Chronicle rows and verified okfy_show reads the model saw.
     const provenance = buildDetailedTranscriptProvenance(reviewableMessages);
-    const inspectedNotes = [...shownById.values()]
+    const inspectedNotes = [...seenById.values()]
       .filter((rec): rec is ReviewShowResult & { sha256: string } => rec.exists && typeof rec.sha256 === 'string')
       .sort((a, b) => a.id.localeCompare(b.id));
     for (const rec of inspectedNotes) {
@@ -4138,36 +4314,40 @@ async function runReadBeforeWriteReview(params: {
     }
 
     // Native: the tail as sent (joinHostRuns: a fold's note joins the opening prompt; unchanged without a fold).
-    const sentTail = (): NormalizedMessage[] => native ? joinHostRuns(conversation, hostParticipant) : conversation;
-    const assemble = (): NormalizedRequest => native
-      ? { ...native.prefix, messages: [...native.prefix.messages, ...sentTail()] }
-      : {
-          messages: conversation,
-          system: coordinator.pack(),
-          assistantParticipant,
-          config: {
-            model: options.model,
-            maxTokens: late ? late.maxTokens : 4096,
-          },
-        };
-    const request = assemble();
+    const sentTail = (): NormalizedMessage[] => joinHostRuns(conversation, hostParticipant);
+    if (!native) roundPack = coordinator.pack();
+    const request = requestOver(conversation);
 
-    if (native) {
-      // Every round: the actual assembled request (prefix, suffix and every
-      // lookup result so far) plus the output reserve, against the ceiling.
-      const requestTokens = native.estimateRequestTokens(request);
-      const totalTokens = requestTokens + native.outputReserveTokens;
+    // Every round: the actual assembled request (prefix, suffix and every
+    // lookup result so far) plus the output reserve, against the ceiling.
+    const requestTokens = bound ? bound.estimate(request) : 0;
+    const totalTokens = requestTokens + (bound?.outputReserveTokens ?? 0);
+    if (bound) {
       // nativeReview.compaction: past the trigger, fold the older rounds (once a round, at most
-      // maxCompactions a pass), then make every check of the round again: the fold awaited a model call,
-      // and nothing may be awaited between the checks and the send.
+      // maxCompactions a pass), then make every check of the round again, folded or not: the fold awaited a
+      // model call, and nothing may be awaited between the checks and the send.
       if (
         compaction && compactions.length < compaction.maxCompactions && lastFoldRound !== round &&
-        totalTokens > compaction.triggerFraction * native.ceiling.ceilingTokens &&
-        await foldTail('ceiling', round, totalTokens)
+        totalTokens > foldTrigger(compaction.triggerFraction)
       ) {
-        round--;
-        continue rounds;
+        const keeps = foldPlan('ceiling', round, totalTokens);
+        if (keeps.length > 0) {
+          await foldTail('ceiling', round, totalTokens, keeps);
+          round--;
+          continue rounds;
+        }
       }
+      // Late: not sent. The opening message is never shortened to fit, so a first round over the ceiling ends here too.
+      if (late && totalTokens > bound.ceilingTokens) {
+        return {
+          ok: false,
+          ...lateCode(round === 1 ? 'source-over-ceiling' : 'round-exceeds-ceiling'),
+          reason: `Late Memory Review stopped before round ${round}: assembled request ~${requestTokens} tokens + output reserve ` +
+            `${bound.outputReserveTokens} exceeds the ceiling ${bound.ceilingTokens} of its route; nothing written or credited`,
+        };
+      }
+    }
+    if (native) {
       const figures = {
         round,
         requestTokens,
@@ -4237,6 +4417,7 @@ async function runReadBeforeWriteReview(params: {
           ? await options.membrane.complete(request, { signal: late.signal })
           : await options.membrane.complete(request)).content;
       }
+      markSeen();
       if (native && !names && hasNativeToolUse(content)) {
         names = content
           .filter((b): b is Extract<ContentBlock, { type: 'tool_use' }> => b.type === 'tool_use')
@@ -4289,13 +4470,15 @@ async function runReadBeforeWriteReview(params: {
       const stage = native ? privateRoundFailureStage(err) : undefined;
       const cause = native ? privateRoundFailureCause(err) : undefined;
       // nativeReview.compaction: a round the provider refused as too long for the model generated nothing;
-      // it is folded and sent again, once a pass, after every check of the round is made again.
+      // it is folded and sent again, once a pass, after every check of the round is made again. A second refusal
+      // ends the pass, though fewer rounds could still be kept.
       if (
-        native && compaction && !contextRetryUsed && compactions.length < compaction.maxCompactions &&
+        bound && compaction && !contextRetryUsed && !late?.signal?.aborted && compactions.length < compaction.maxCompactions &&
         (cause === 'classified-context-length' || compaction.isContextLengthRefusal(err))
       ) {
         contextRetryUsed = true;
-        if (await foldTail('context-length', round, native.estimateRequestTokens(request) + native.outputReserveTokens)) {
+        const refusedTokens = bound.estimate(request) + bound.outputReserveTokens;
+        if (await foldTail('context-length', round, refusedTokens, foldPlan('context-length', round, refusedTokens))) {
           diagnose('context-length-folded');
           round--;
           continue rounds;
@@ -4313,7 +4496,8 @@ async function runReadBeforeWriteReview(params: {
       if (native && cause === READER_TOOL_CALL_CAUSE && stage === READER_TOOL_CALL_CAUSE && correctable(round)) {
         diagnose('tool-call-refused');
         // The refused round carries nothing forward: no fidelity was folded
-        // in (the round threw before it).
+        // in (the round threw before it). The model had its request, though.
+        markSeen();
         correct(round, 'tool-call-refused', null);
         continue rounds;
       }
@@ -4406,7 +4590,8 @@ async function runReadBeforeWriteReview(params: {
         nativeFailureCode: 'lookup-limit' as const,
         nativeFailureDetail: limit,
         nativeLookupLimit: {
-          limit, round, maxRounds: rbw.maxRounds, readCallsUsed, readCallsRequested: requestedCalls, maxReadCalls: rbw.maxReadCalls,
+          limit, round, maxRounds: rbw.maxRounds, readCallsUsed, readCallsRequested: requestedCalls,
+          maxReadCalls: limit === 'max-reads-per-lookup' ? rbw.maxReadsPerLookup! : rbw.maxReadCalls,
         },
       });
       if (round >= rbw.maxRounds) {
@@ -4415,6 +4600,20 @@ async function runReadBeforeWriteReview(params: {
           ...(native ? lookupLimit('max-rounds') : {}),
           ...lateCode('lookup-limit-max-rounds'),
           reason: `Read-before-write exceeded maximum rounds (${rbw.maxRounds}) without returning a final plan or no_change`,
+        };
+      }
+      // nativeReview.compaction: one lookup reads at most what the pass held room for, refused and corrected alike.
+      if (rbw.maxReadsPerLookup !== undefined && requestedCalls > rbw.maxReadsPerLookup) {
+        if (correctable(round) || lateCorrectable(round)) {
+          correct(round, 'lookup-over-allowance', responseText,
+            nativeLookupPerRoundText(requestedCalls, rbw.maxReadsPerLookup, rbw.maxRounds - round, p));
+          continue rounds;
+        }
+        return {
+          ok: false,
+          ...(native ? lookupLimit('max-reads-per-lookup') : {}),
+          ...lateCode('lookup-limit-max-reads-per-lookup'),
+          reason: `Read-before-write exceeded maximum read calls of one lookup (${rbw.maxReadsPerLookup})`,
         };
       }
       if (readCallsUsed + requestedCalls > rbw.maxReadCalls) {
@@ -4596,18 +4795,27 @@ async function runReadBeforeWriteReview(params: {
 
       // gap-review-5, late: reading on what the source shows cut. The Host serves it from this pass's own
       // source (no OKFy read, not one of the read calls); a ref it does not serve is answered by a fixed word.
-      const roundSource = late && step.source
-        ? step.source.map((ref) => {
-            const read = options.lateSource ? options.lateSource.page(ref) : { ok: false as const, why: 'unknown' as const };
-            return read.ok ? read.page : { ref, refused: lateSourceRefused(read.why, p) };
-          })
-        : null;
+      // A page is no longer than the ceiling has room for beside this lookup's other results; its "next" names the rest.
+      // `whole`: the pages, by their place in the lookup, that were served already and end their cut text.
+      const roundPages: LateSourcePage[] = [];
+      const readSource = (refs: readonly string[], roomChars: number, whole: ReadonlyMap<number, LateSourcePage> = new Map()) => {
+        let room = roomChars;
+        return refs.map((ref, index) => {
+          const done = whole.get(index);
+          if (done) return done;
+          const read = options.lateSource ? options.lateSource.page(ref, room) : { ok: false as const, why: 'unknown' as const };
+          if (!read.ok) return { ref, refused: lateSourceRefused(read.why, p) };
+          room -= read.page.text.length;
+          roundPages.push(read.page);
+          return read.page;
+        });
+      };
 
-      conversation.push({
+      const replyMessage: NormalizedMessage = {
         participant: assistantParticipant,
         content: [{ type: 'text', text: responseText }],
-      });
-      const resultsMessage: NormalizedMessage = {
+      };
+      const resultsWith = (roundSource: ReturnType<typeof readSource> | null): NormalizedMessage => ({
         participant: hostParticipant,
         content: [
           {
@@ -4631,25 +4839,79 @@ async function runReadBeforeWriteReview(params: {
               }),
           },
         ],
-      };
-      conversation.push(resultsMessage);
-      roundReads.set(resultsMessage, { queries: roundQueries, shows: roundShown });
+      });
+      // The room for source pages is what the ceiling leaves beside this lookup without them, over the rounds so far or,
+      // where a fold can still give those back, over the opening message.
+      // Without compaction a page that ends its cut text comes first: it is served whole wherever the request, as
+      // assembled, holds it, also in the room a later note would need. No write may cite that row, and no gap closes,
+      // on less. A page that cannot end its cut leaves one lookup's room (sourceLookupHeadroomTokens) while the pass has
+      // been shown no note and may still open one, and after that a bare round's (sourceContinuationTokens): a source
+      // lookup is no read call, so its "next" may be followed with none left. Only the last lookup leaves nothing.
+      // With compaction the room of a fold's note is left free, also once its folds are used up. Text that grows as it
+      // is serialized is measured, and served shorter.
+      let resultsMessage = resultsWith(null);
+      if (late && step.source) {
+        const refs = step.source;
+        const reader = options.lateSource;
+        const folds = compaction !== undefined && compactions.length < compaction.maxCompactions;
+        const kept = folds ? conversation.slice(0, 1) : conversation;
+        const freeTokens = (results: NormalizedMessage): number => late.ceilingTokens - tailTokens([...kept, replyMessage, results]);
+        const freeBefore = freeTokens(resultsWith([]));
+        const whole = new Map<number, LateSourcePage>();
+        if (!compaction && reader) {
+          for (const [index, ref] of refs.entries()) {
+            if (reader.isReadToEnd(ref)) continue;
+            const read = reader.page(ref);
+            if (!read.ok) continue;
+            whole.set(index, read.page);
+            // Measured with a refusal in the place of every other ref (no room: nothing more is served here).
+            if (reader.isReadToEnd(ref) && freeTokens(resultsWith(readSource(refs, 0, whole))) >= 0) continue;
+            whole.delete(index);
+            reader.withdraw(read.page);
+          }
+        }
+        const free = whole.size > 0 ? freeTokens(resultsWith([...whole.values()])) : freeBefore;
+        const lookupMayFollow = round + 1 < rbw.maxRounds;
+        const firstNoteMayFollow = lookupMayFollow && readCallsUsed < rbw.maxReadCalls &&
+          ![...shownById.values()].some((shown) => shown.exists);
+        const roomTokens = freeBefore + sourcePageTokens;
+        const heldTokens = compaction ? Math.ceil(JOURNAL_MAX_CHARS / SOURCE_CHARS_PER_TOKEN)
+          : firstNoteMayFollow ? sourceLookupHeadroomTokens(rbw, roomTokens)
+          : lookupMayFollow ? sourceContinuationTokens(roomTokens) : 0;
+        let roomChars = Math.max(0, (free - heldTokens) * SOURCE_CHARS_PER_TOKEN);
+        for (let attempt = 1; ; attempt++) {
+          resultsMessage = resultsWith(readSource(refs, roomChars, whole));
+          if (attempt === SOURCE_SIZE_ATTEMPTS || roundPages.length === 0 || freeTokens(resultsMessage) >= heldTokens) break;
+          for (const page of roundPages.splice(0)) reader?.withdraw(page);
+          roomChars = Math.floor(roomChars / 2);
+        }
+        roundPages.push(...whole.values());
+        sourcePageTokens += Math.max(0, freeBefore - freeTokens(resultsMessage));
+      }
+      conversation.push(replyMessage, resultsMessage);
+      roundReads.set(resultsMessage, { queries: roundQueries, shows: roundShown, ...(roundPages.length > 0 ? { source: roundPages } : {}) });
       continue;
     }
 
     // nativeReview.compaction: an update of a note whose read text a fold removed (and no later round
-    // showed again) would be written from a summary, not from the note: refused before any write.
+    // showed again) would be written from a summary, not from the note: refused before any write. So is a
+    // delete in favour of such a page, and a core create or a move that must have read its page as absent when
+    // the fold removed that read before the model saw it.
     const evictedTargets = step.action !== 'plan' ? [] : [...new Set([...step.updates, ...(step.deletes ?? []), ...(step.moves ?? [])]
-      .map((u) => u.path).concat(step.folded ?? []).filter((path) => evicted.has(path)))];
+      .map((u) => u.path).concat(step.folded ?? [], (step.deletes ?? []).flatMap((d) => d.replacedBy ?? []))
+      .filter((path) => evicted.has(path))
+      .concat([...step.updates.filter((u) => u.mode === 'create' && u.path.startsWith('core/')).map((u) => u.path),
+        ...(step.moves ?? []).map((m) => m.destination)].filter(absenceUnseen)))];
     if (evictedTargets.length > 0) {
-      if (correctable(round)) {
+      if (correctable(round) || lateCorrectable(round)) {
         correct(round, 'plan-read-evicted', responseText, nativeEvictedCorrectionText(evictedTargets, rbw.maxRounds - round, p));
         continue rounds;
       }
       return {
         ok: false,
-        nativeFailureCode: 'plan-read-evicted',
-        reason: `Native Review plan updates ${evictedTargets.length} note(s) whose read text the pass folded away and did not read again; nothing was written or credited`,
+        ...(native ? { nativeFailureCode: 'plan-read-evicted' as const } : {}),
+        ...lateCode('plan-read-evicted'),
+        reason: `${native ? 'Native' : 'Late'} Review plan rests on ${evictedTargets.length} page read(s) the pass folded away and did not make again; nothing was written or credited`,
       };
     }
 
@@ -5191,9 +5453,8 @@ export async function runMemoryReview(
       coordinator,
       options,
       // v1IdleReview: an idle pass has its own rounds and read calls; every other limit is the ordinary one.
-      // nativeReview.compaction: a pass that can fold its tail has no read-call cap; its rounds, its plan
-      // size and the ceiling still bound it.
-      rbw: withCompactionLimits(options.native, options.native?.idleReview && !options.native.pilotItinerary
+      // nativeReview.compaction: a pass that can fold its tail has its read-call cap per lookup.
+      rbw: withCompactionLimits(options.native ?? options.late, options.native?.idleReview && !options.native.pilotItinerary
         ? { ...coordinator.config.readBeforeWrite, maxRounds: options.native.idleReview.maxRounds,
             maxReadCalls: options.native.idleReview.maxReadCalls,
             ...(options.native.idleReview.maxShowChars !== undefined
