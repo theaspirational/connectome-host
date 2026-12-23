@@ -91,7 +91,7 @@ export function register(api: ExtensionApi, rawConfig: Record<string, unknown>):
     for (const [kind, homeClass] of memoryReviewHomeClasses()) api.registerNoticeHomeClass(kind, homeClass);
   }
 
-  api.registerRequestGuard(raw => coordinator.assertProviderPack(raw));
+  api.registerRequestGuard((raw, normalized) => coordinator.assertProviderPack(raw, normalized));
   api.registerRequestGuard(refuseReviewRoundWithoutItsImages);
   api.registerStrategy('bundle-memory', (ctx) => {
     // Allow strategy-level overrides (maxMessageTokens)
@@ -109,7 +109,8 @@ export function register(api: ExtensionApi, rawConfig: Record<string, unknown>):
     const { reviewServer: config, ...isolated } = isolateMemoryTools(recipe, servers, resolved.bundlePath, storePath, resolved.ordinaryConnectors);
     reviewServer = config;
     coordinator.historySearchAvailable = Boolean(recipe.modules?.history);
-    coordinator.responsesInput = recipe.agent.provider === 'openai-responses' || recipe.agent.provider === 'openai-codex';
+    // The host's own default where the recipe names none (resolveProvider).
+    coordinator.provider = recipe.agent.provider ?? 'anthropic';
     const webui = recipe.modules?.webui as { basicAuth?: { username?: unknown } | null } | undefined;
     operatorName = typeof webui === 'object' && webui !== null && typeof webui.basicAuth?.username === 'string'
       ? webui.basicAuth.username : undefined;

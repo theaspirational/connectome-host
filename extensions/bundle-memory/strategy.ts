@@ -70,6 +70,7 @@ import { buildAtomicUnits, checkCutAt, getToolResultIds, getToolUseIds, type Cut
 import { isPrivateAttemptViewSupported } from './host-private-attempts.js';
 import { effectiveNativeOutputReserveTokens } from './review-room.js';
 import { fitLookupLimits, type LookupLimits } from './lookup-room.js';
+import { messagesAfter, requestHead, sentRequest, type SentRequest } from './request-prefix.js';
 import {
   REVIEW_FAILED_KIND,
   REVIEW_FINISHED_KIND,
@@ -184,13 +185,20 @@ export type OrdinaryAdmissionVerdict =
   | { admitted: true }
   | { admitted: false; reason: string; budget: number; actual: number };
 
+/** The provider's reported input of one ordinary request, and the request it is of. */
+interface V1ProviderReading { anchor: Sequence; branch: string; sent: SentRequest; tokens: number }
+
+/** A request's size, and what it rests on (v1Measure). */
+interface V1Measured { tokens: number; basis: 'provider' | 'estimate' }
+
 /** v1AutoStart diagnostics: the last ordinary start admission decided (getLastOrdinaryAdmission). */
 export interface OrdinaryAdmissionRecord {
   admitted: boolean;
   /**
    * The size measured: the assembled request's estimate (system, tools,
-   * messages), or with `basis: 'provider'` the last ordinary provider
-   * reading of this window plus the estimate of rows stored since.
+   * messages), or with `basis: 'provider'` the input reported for the last
+   * ordinary request, which this one opens with, plus the estimate of the
+   * messages after it.
    */
   actualTokens: number;
   /** floor(70%) of the configured limit; absent without a configured limit (admitted, no cap). */
@@ -866,11 +874,18 @@ export class BundleMemoryStrategy implements ContextStrategy {
    * settled pressure episode's move does not read it. In memory only: a restarted Host has no turn alive.
    */
   private v1MoveTurnAlive = false;
+  /** What the last admitted ordinary start holds beside its messages (requestHead); null when it can't be told. */
+  private v1OrdinaryHead: string | null = null;
+  /** Requests the guard has seen: one seen again is a stream's continuation round. Weak keys keep none alive. */
+  private v1SeenRequests = new WeakSet<object>();
+  /** The last ordinary request handed to the adapter, as digests, until its usage arrives; null when it can't be told. */
+  private v1SentRequest: { anchor: Sequence; branch: string; sent: SentRequest } | null = null;
   /**
-   * The last ordinary provider reading of this window (AF reportRealInputTokens):
-   * the call's real input and the last row its request could have carried.
+   * The provider reading of the last ordinary request (AF reportRealInputTokens):
+   * its real input, and the request it was. None from the moment a later one
+   * is sent. In memory only: a restarted Host has none.
    */
-  private v1Reading: { anchor: Sequence; branch: string; through: Sequence; tokens: number } | null = null;
+  private v1Reading: V1ProviderReading | null = null;
   /**
    * The ordinary stream now open on this window (cacheTtlMs only): the rows
    * its opening compile selected, each with its digest as that select read
@@ -905,8 +920,6 @@ export class BundleMemoryStrategy implements ContextStrategy {
    * without the option nothing reads one.
    */
   noteAnsweredRequest?: (receipt: AnsweredRequestReceipt) => void;
-  /** What the next ordinary provider call's request carries at least (set by a committing select, then per call). */
-  private v1ReadingBase: { anchor: Sequence; through: Sequence } | null = null;
   /** Review model rounds a pressure pass handed to transport (no model start vs a failed model round). */
   private v1PressureRoundsSent = 0;
 
@@ -923,9 +936,12 @@ export class BundleMemoryStrategy implements ContextStrategy {
   /** Validated once, including for callers that supply a resolved config directly. */
   private readonly v1PressureMaxAttempts: number;
   private lastOrdinaryAdmission: OrdinaryAdmissionRecord | null = null;
-  /** The pinned context-manager estimator over the assembled request, as the recipe's provider is sent it. */
-  private readonly nativeRequestEstimator: RequestTokenEstimator = (request) =>
-    estimateNativeRequestTokens(request, { responsesInput: this.coordinator.responsesInput });
+  /** An assembled request at context-manager's price. Without a context there is no price: it throws. */
+  private readonly nativeRequestEstimator: RequestTokenEstimator = (request) => {
+    const store = this.lastStrategyCtx?.messageStore;
+    if (!store) throw new Error('the memory strategy has no message store to price a request with');
+    return estimateNativeRequestTokens(request, store);
+  };
   private uncertainSequences = new Set<Sequence>();
   private readonly now: () => number;
 
@@ -1023,7 +1039,7 @@ export class BundleMemoryStrategy implements ContextStrategy {
     this.restoreV1Pressure();
     this.coordinator.bindRolloverPredictor(() => this.willRolloverOnNextSelect());
     this.coordinator.bindPausedPackDecision(() => this.v1PausedPackDecision());
-    this.coordinator.bindOrdinaryRequestObserver(() => this.v1NoteOrdinaryRequest());
+    this.coordinator.bindOrdinaryRequestObserver((raw, normalized) => this.v1NoteOrdinaryRequest(raw, normalized));
     this.coordinator.bindTimelineReader(() => this.v1TimelineSource());
     this.coordinator.bindHandoffWakeTaker((through) => this.v1TakeHandoffWake(through));
     this.storageFault = false;
@@ -1068,7 +1084,8 @@ export class BundleMemoryStrategy implements ContextStrategy {
     this.v1RequestBeside = null;
     this.v1FixedTokens = undefined;
     this.v1RowExtra = new WeakMap();
-    this.v1ReadingBase = null;
+    this.v1OrdinaryHead = null;
+    this.v1SentRequest = null;
     this.v1OpenStream = null;
     this.v1LastOrdinaryCall = null;
     this.admissionPressure = null;
@@ -1684,12 +1701,12 @@ export class BundleMemoryStrategy implements ContextStrategy {
    * differences: the wait is `v1EarlyIdleMs` counted from the end of that
    * turn's answer (its receipt), not from the start of its last request,
    * which stays the cache TTL's point; and the ordinary request, as
-   * admission measures it (v1Measured over `estimateTokens`, the assembled
-   * request's estimate), has reached the fraction of the configured limit.
+   * admission measures it (`measuredTokens`, v1Measure), has reached the
+   * fraction of the configured limit.
    */
-  private v1EarlyStartDue(estimateTokens: number | undefined): boolean {
+  private v1EarlyStartDue(measuredTokens: number | undefined): boolean {
     const { v1EarlyStartFraction: fraction, v1EarlyIdleMs: idle, cacheTtlMs: ttl } = this.config.nativeReview;
-    if (fraction === undefined || idle === undefined || ttl === undefined || estimateTokens === undefined) return false;
+    if (fraction === undefined || idle === undefined || ttl === undefined || measuredTokens === undefined) return false;
     const limit = this.coordinator.getConfiguredContextLimitTokens();
     if (limit === null) return false;
     const call = this.v1LastOrdinaryCall;
@@ -1697,7 +1714,7 @@ export class BundleMemoryStrategy implements ContextStrategy {
     const now = this.now();
     // Quiet since the answer ended; the cache estimate still runs from the start of its request.
     if (now - call.answeredAt < idle || now - call.at >= ttl) return false;
-    if (this.v1Measured(estimateTokens).tokens < Math.ceil(limit * fraction)) return false;
+    if (measuredTokens < Math.ceil(limit * fraction)) return false;
     return !this.v1InputWaiting(call);
   }
 
@@ -1767,14 +1784,38 @@ export class BundleMemoryStrategy implements ContextStrategy {
     }
   }
 
-  /** An ordinary request of the open stream passed the pack guard: its start, as near as the Host sees it. */
-  private v1NoteOrdinaryRequest(): void {
+  /**
+   * A request that is no private round passed the pack guard: the input its
+   * usage will be the reading of, and, of the open stream, its start, as near
+   * as the Host sees it.
+   */
+  private v1NoteOrdinaryRequest(raw: unknown, normalized?: NormalizedRequest): void {
+    // Until this request is known, the usage that comes next belongs to none.
+    this.v1SentRequest = null;
     const open = this.v1OpenStream;
     // A yielding pass takes no hold: a request seen beside it is an ordinary turn's (a private round is not reported).
-    if (!open || this.detached ||
+    if (this.detached ||
         ((this.activeReviewPromise || this.coordinator.isReviewInFlight()) && !this.activeReviewYields)) return;
+    this.v1NoteSentRequest(raw, normalized);
+    if (!open) return;
     if (open.anchor !== this.state.anchor || open.branch !== (this.branch ?? '')) return;
     open.requestAt = this.now();
+  }
+
+  /**
+   * Keep what an ordinary request holds, for its reading. Only one with the
+   * head of the last ordinary start asked for admission: a late Review's
+   * request passes the same guard and is none, so it leaves the reading.
+   */
+  private v1NoteSentRequest(raw: unknown, normalized: NormalizedRequest | undefined): void {
+    if (!this.v1Auto || !normalized) return;
+    const opening = !this.v1SeenRequests.has(normalized);
+    this.v1SeenRequests.add(normalized);
+    const { provider } = this.coordinator;
+    if (this.v1OrdinaryHead === null || requestHead(provider, normalized) !== this.v1OrdinaryHead) return;
+    this.v1Reading = null;
+    const sent = sentRequest(provider, raw, normalized, opening);
+    if (sent) this.v1SentRequest = { anchor: this.state.anchor, branch: this.branch ?? '', sent };
   }
 
   /**
@@ -3146,7 +3187,10 @@ export class BundleMemoryStrategy implements ContextStrategy {
         // Review-only maximum (a local operator bound; no route evidence).
         const ceiling = resolveNativeCeiling(cfg, configuredLimitTokens);
         if (!ceiling.ok) return this.refuseNativeCeiling(gate.backlogKey, record, ceiling);
-        const prefixTokens = this.nativeRequestEstimator(prefix);
+        // Fixed here for the whole pass: an ordinary turn beside it leaves another reading, not of this base.
+        const measureRequest = this.v1Measure(ctx.messageStore);
+        const measuredPrefix = measureRequest(prefix);
+        const prefixTokens = measuredPrefix.tokens;
         // Reserve at least the response allowance the request actually carries
         // (sent unchanged); a configured reserve can only add headroom. This is
         // planning headroom, not a guaranteed cap (see native-review.ts).
@@ -3211,13 +3255,11 @@ export class BundleMemoryStrategy implements ContextStrategy {
           if (auto) {
             const contextStartTokens = Math.ceil(ceiling.configuredLimitTokens * V1_CONTEXT_START_FRACTION);
             Object.assign(figures, { contextStartTokens });
-            // Measured as admission measures: the last ordinary provider
-            // reading of this window plus later rows, else this estimate.
-            const measured = this.v1Measured(prefixTokens);
-            if (measured.basis === 'provider') Object.assign(figures, { measuredTokens: measured.tokens });
+            // Measured as admission measures (v1Measure).
+            if (measuredPrefix.basis === 'provider') Object.assign(figures, { measuredTokens: prefixTokens });
             // An ordinary start the admission refused over floor(70%) is the
             // approaching context limit itself, whatever this assembly measures.
-            if (!cfg.pilotItinerary && !forced && measured.tokens < contextStartTokens && !this.admissionPressureStands()) {
+            if (!cfg.pilotItinerary && !forced && prefixTokens < contextStartTokens && !this.admissionPressureStands()) {
               // Below the context start: the early start (v1EarlyStartFraction),
               // else the other reason, idle + approaching cache TTL, on the
               // operator's estimate only.
@@ -3345,7 +3387,7 @@ export class BundleMemoryStrategy implements ContextStrategy {
             ...(cfg.pilotItinerary ? { pilotItinerary: true } : {}),
             ceiling,
             outputReserveTokens,
-            estimateRequestTokens: this.nativeRequestEstimator,
+            estimateRequestTokens: (request) => measureRequest(request).tokens,
             ...(opening.compiled ? { compiled: opening.compiled } : {}),
             branch: { name: this.branch!, ...(typeof branchId === 'string' ? { id: branchId } : {}) },
             fence,
@@ -3672,48 +3714,39 @@ export class BundleMemoryStrategy implements ContextStrategy {
   /**
    * AF's per-call real input (fresh + cache write + cache read) of an
    * ordinary provider call, reported once its usage arrives. v1AutoStart
-   * only: kept as this window's reading, paired with the last row that
-   * call's request could have carried. Calls while a Review pass is in flight
+   * only: kept as the reading of the request the guard saw last. A call that
+   * reported no input leaves none. Calls while a Review pass is in flight
    * are not taken (a private round, or an ordinary call beside it, is not a
    * reading of the ordinary window).
    */
   reportRealInputTokens(realTotal: number): void {
-    if (!this.v1Auto || this.detached || !this.store ||
+    const sent = this.v1SentRequest;
+    this.v1SentRequest = null;
+    if (!sent || this.detached || !this.store ||
         ((this.activeReviewPromise || this.coordinator.isReviewInFlight()) && !this.activeReviewYields)) return;
-    const base = this.v1ReadingBase;
-    if (!base || base.anchor !== this.state.anchor || !Number.isSafeInteger(realTotal) || realTotal <= 0) return;
-    this.v1Reading = { anchor: base.anchor, branch: this.branch ?? '', through: base.through, tokens: realTotal };
-    // A later call of the same stream carries at least what is stored now.
-    try {
-      const tail = this.v1Rows(this.lastStrategyCtx?.messageStore.getAll() ?? []).at(-1)?.sequence;
-      if (tail !== undefined && tail > base.through) this.v1ReadingBase = { anchor: base.anchor, through: tail };
-    } catch {
-      // Keep the earlier base: it only makes the next measure larger.
-    }
+    if (!Number.isSafeInteger(realTotal) || realTotal <= 0) return;
+    this.v1Reading = { ...sent, tokens: realTotal };
   }
 
   /**
-   * v1AutoStart: the ordinary request's size as measured for the start and
-   * for admission. The last provider reading of this window (same anchor
-   * and branch) plus the estimate of every active row stored after the last
-   * row its request could have carried; without such a reading, `estimate`
-   * (the assembled request's estimate).
+   * How requests are measured from here on, for a start, for admission and
+   * for a pass's rounds: a request that opens with the last ordinary one,
+   * whole and unchanged (messagesAfter), is that one's provider reading plus
+   * context-manager's price of the messages after it; any other is
+   * context-manager's price of the whole. The reading is the one held now,
+   * of this window (same anchor and branch); a later one does not change
+   * what this function gives.
    */
-  private v1Measured(estimate: number): { tokens: number; basis: 'provider' | 'estimate' } {
-    const reading = this.v1Reading;
-    const ctx = this.lastStrategyCtx;
-    if (!this.v1Auto || !reading || !ctx || reading.anchor !== this.state.anchor || reading.branch !== (this.branch ?? '')) {
-      return { tokens: estimate, basis: 'estimate' };
-    }
-    try {
-      const store = ctx.messageStore;
-      const added = store.getAll()
-        .filter((m) => m.sequence > reading.through && m.sequence >= this.state.anchor)
-        .reduce((sum, m) => sum + store.estimateTokens(m), 0);
-      return { tokens: reading.tokens + added, basis: 'provider' };
-    } catch {
-      return { tokens: estimate, basis: 'estimate' };
-    }
+  private v1Measure(store: MessageStoreView): (request: Readonly<Partial<NormalizedRequest>>) => V1Measured {
+    const { provider } = this.coordinator;
+    const held = this.v1Reading;
+    const reading = held && held.anchor === this.state.anchor && held.branch === (this.branch ?? '') ? held : null;
+    return (request) => {
+      const after = reading && messagesAfter(reading.sent, provider, request);
+      return after
+        ? { tokens: reading.tokens + estimateNativeRequestTokens({ messages: after }, store), basis: 'provider' }
+        : { tokens: estimateNativeRequestTokens(request, store), basis: 'estimate' };
+    };
   }
 
   /**
@@ -3721,8 +3754,8 @@ export class BundleMemoryStrategy implements ContextStrategy {
    * per ordinary turn start, after its request is assembled and before its
    * stream opens; never for private Review rounds, auxiliary calls, previews
    * or later rounds of a tool loop). Under nativeReview.v1AutoStart only:
-   * a request measured (v1Measured: the last ordinary provider reading of
-   * this window plus later rows, else the assembled estimate) over floor(70%)
+   * a request measured (v1Measure: the provider reading of the last ordinary
+   * request it opens with plus what follows, else the assembled estimate) over floor(70%)
    * of the configured ordinary limit is refused, so AF parks the turn before
    * transport with its wake kept, and the pressure episode stands until its
    * settled recompile is admitted. Equal to floor(70%) fits. Without
@@ -3730,7 +3763,7 @@ export class BundleMemoryStrategy implements ContextStrategy {
    * request is admitted as before.
    */
   admitAssembledRequest(
-    request: Readonly<Pick<NormalizedRequest, 'system' | 'tools' | 'messages'>>,
+    request: Readonly<Pick<NormalizedRequest, 'system' | 'tools' | 'messages'> & Partial<NormalizedRequest>>,
     _context?: { agentName: string },
   ): OrdinaryAdmissionVerdict {
     const cfg = this.config.nativeReview;
@@ -3738,7 +3771,8 @@ export class BundleMemoryStrategy implements ContextStrategy {
     const limit = this.coordinator.getConfiguredContextLimitTokens();
     const estimate = this.nativeRequestEstimator(request);
     this.v1NoteRequestBeside(estimate, request, limit);
-    const measured = this.v1Measured(estimate);
+    const measured = this.v1Measure(this.lastStrategyCtx!.messageStore)(request);
+    this.v1OrdinaryHead = requestHead(this.coordinator.provider, request);
     const actual = measured.tokens;
     const basis = measured.basis === 'provider' ? { basis: 'provider' as const, estimateTokens: estimate } : {};
     if (limit === null && !this.admissionPressure) {
@@ -3791,9 +3825,10 @@ export class BundleMemoryStrategy implements ContextStrategy {
       this.v1RequestBeside = Math.max(0, estimate - stored);
       if (limit === null || estimate <= v1OrdinaryAdmissionCap(limit)) return;
       this.v1FixedTokens = this.nativeRequestEstimator({ system: request.system, tools: request.tools, messages: [] });
-      // The store prices content blocks. Admission prices serialized messages.
-      // Attribute only the difference for one-to-one, unchanged copies. Tools,
-      // system and any unrecognized request material stay beside the rows.
+      // The store gives nothing for content it does not know; admission prices
+      // that too (estimateNativeRequestTokens). Attribute only the difference,
+      // for one-to-one, unchanged copies. Tools, system and any unrecognized
+      // request material stay beside the rows.
       const copies = new Map(request.messages.map(m => [m.content[0], m]));
       const extras = new WeakMap<StoredMessage, number>();
       for (const row of rows) {
@@ -5726,7 +5761,7 @@ export class BundleMemoryStrategy implements ContextStrategy {
         this.v1StartWindow(start, this.v1HandoffOpens(store, activeMessages, start));
         this.lastSelectionCause = 'rollover';
         const kept = activeMessages.filter((m) => m.sequence >= start);
-        this.v1NoteReadingBase(kept);
+        this.v1NoteOpenStream(kept);
         return this.toEntries(kept);
       }
     }
@@ -5747,7 +5782,7 @@ export class BundleMemoryStrategy implements ContextStrategy {
         this.coordinator.pauseOrdinaryTurns('Memory Review in progress', null);
         throw new Error('Ordinary turn paused until Memory Review finishes');
       }
-      this.v1NoteReadingBase(activeMessages);
+      this.v1NoteOpenStream(activeMessages);
       return this.toEntries(activeMessages);
     }
 
@@ -5756,7 +5791,7 @@ export class BundleMemoryStrategy implements ContextStrategy {
       if (!dryRun && this.coordinator.isOrdinaryTurnsPaused() && !this.coordinator.hasUnreconciledWrite()) {
         this.coordinator.resumeOrdinaryTurns();
       }
-      if (!dryRun) this.v1NoteReadingBase(activeMessages);
+      if (!dryRun) this.v1NoteOpenStream(activeMessages);
       return this.toEntries(activeMessages);
     }
 
@@ -5803,16 +5838,12 @@ export class BundleMemoryStrategy implements ContextStrategy {
     throw new Error(`Ordinary turns paused: ${reason}`);
   }
 
-  /** v1AutoStart: a committing select's rows are what the next ordinary call's request carries at least. */
-  private v1NoteReadingBase(rows: readonly StoredMessage[]): void {
-    if (!this.v1Auto) return;
+  /** cacheTtlMs: the stream a committing select opens (a later select replaces it; only AF's receipt confirms it). */
+  private v1NoteOpenStream(rows: readonly StoredMessage[]): void {
+    if (!this.v1Auto || !this.noteAnsweredRequest) return;
     const through = rows.reduce((max, m) => Math.max(max, m.sequence), this.state.anchor - 1);
-    this.v1ReadingBase = { anchor: this.state.anchor, through };
-    // The stream this select opens (a later select replaces it; only AF's receipt confirms it).
-    if (this.noteAnsweredRequest) {
-      this.v1OpenStream = { anchor: this.state.anchor, branch: this.branch ?? '', through, requestAt: null,
-        selected: new Map(rows.map((m) => [m.id, compileReadDigest(m)])) };
-    }
+    this.v1OpenStream = { anchor: this.state.anchor, branch: this.branch ?? '', through, requestAt: null,
+      selected: new Map(rows.map((m) => [m.id, compileReadDigest(m)])) };
   }
 
   /**

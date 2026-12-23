@@ -31,9 +31,11 @@
  * pending guard or receipt work, a changed injection to store, an observing
  * hook server), the pass is not started: no preview stand-in is sent.
  *
- * Budget: every figure is measured over the assembled request itself at the
- * pinned context-manager rates (estimateNativeRequestTokens: an estimate of
- * the request text, not provider tokenization). No figure is derived from a row count.
+ * Budget: every figure is measured over the assembled request itself: at
+ * context-manager's price (estimateNativeRequestTokens), or, where the
+ * request opens with the last ordinary one unchanged (request-prefix.ts,
+ * v1AutoStart), the input the provider reported for that one and
+ * context-manager's price of the messages after it.
  * The response reserve is never below the request's own response allowance
  * (`maxTokens`), which the pass sends unchanged. That is planning headroom,
  * not a guaranteed cap: the Codex subscription serializer strips
@@ -42,10 +44,9 @@
 import { DEFAULT_REVIEW_PROMPTS, type ReviewPrompts } from './review-prompts.js';
 import { createHash } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
-import { CompressionWithdrawn, defaultTokenEstimator, jsonTokenEstimator, type CompileProvenance, type Sequence, type StoredMessage } from '@animalabs/context-manager';
+import { CompressionWithdrawn, type CompileProvenance, type MessageStoreView, type Sequence, type StoredMessage } from '@animalabs/context-manager';
 import {
   OPENAI_RESPONSES_ITEMS_METADATA_KEY,
-  OpenAIResponsesFormatter,
   type ContentBlock,
   type NormalizedMessage,
   type NormalizedRequest,
@@ -123,184 +124,83 @@ export function resolveNativeCeiling(
   };
 }
 
-function textOf(system: unknown): string {
-  if (typeof system === 'string') return system;
-  return system === undefined || system === null ? '' : JSON.stringify(system);
-}
-
-/** A JSON value at the pinned context-manager estimator (prose or dense rate by content). */
-function jsonTokens(value: unknown): number {
-  return defaultTokenEstimator(JSON.stringify(value));
-}
+/** What context-manager's store gives the estimate: its price of content blocks, and the rows holding AF's stamps. */
+export type RequestPricer = Pick<MessageStoreView, 'estimateTokens' | 'getAll'>;
 
 /**
- * Estimated input tokens of an assembled request: system text, tool
- * declarations and every message as serialized JSON, each through the pinned
- * context-manager estimator (prose or dense rate by content).
+ * Estimated input tokens of an assembled request at context-manager's own
+ * price, the one its store gives every row (`MessageStoreView.estimateTokens`,
+ * calibration included). The Host has no rate of its own. The system text and
+ * the tool list are the two text blocks context-manager's
+ * `requestOverheadContent` makes of them; that function is not exported, so
+ * the blocks are made here and priced there.
  *
- * `responsesInput`: the request goes out through membrane's
- * OpenAIResponsesFormatter (coordinator.responsesInput). Tool declarations
- * and messages are then counted as that formatter sends them, each part at
- * the pinned rate of its kind (responsesToolTokens, responsesMessageTokens):
- * no part lowers the rate of the one beside it. What it does not send, or
- * sends in a form with no measured rate (an image, an unknown item), is
- * counted no lower than without it.
+ * What context-manager gives nothing for (a provider item carried as empty
+ * text, a block type it does not know, imported provider items) is priced as
+ * the text of its JSON, as it prices a tool list (unpricedTokens).
  */
 export function estimateNativeRequestTokens(
-  request: Pick<NormalizedRequest, 'system' | 'tools' | 'messages'>,
-  options: { responsesInput?: boolean } = {},
+  request: Readonly<Partial<Pick<NormalizedRequest, 'system' | 'tools' | 'messages'>>>,
+  store: RequestPricer,
 ): number {
-  let tokens = defaultTokenEstimator(textOf(request.system));
-  if (request.tools && request.tools.length > 0) {
-    tokens += options.responsesInput ? responsesToolTokens(request.tools) : jsonTokens(request.tools);
-  }
-  for (const message of request.messages) {
-    tokens += options.responsesInput ? responsesMessageTokens(message) : jsonTokens(message);
+  const messages = request.messages ?? [];
+  const beside: ContentBlock[] = [];
+  if (request.system) beside.push({ type: 'text', text: request.system });
+  if (request.tools && request.tools.length > 0) beside.push({ type: 'text', text: JSON.stringify(request.tools) });
+  const stored = storedReasoning(messages, store);
+  let tokens = priceOf(beside, store);
+  for (const message of messages) {
+    const content = message.content.map((block) => stored.get(reasoningCarrier(block) ?? '') ?? block);
+    const priced = content.reduce((sum, block) => sum + unpricedTokens(block, store), priceOf(content, store));
+    // Provider items imported with a message stand in for its content on a Responses route.
+    const imported = message.metadata?.[OPENAI_RESPONSES_ITEMS_METADATA_KEY];
+    tokens += Array.isArray(imported) ? Math.max(priced, jsonPrice(imported, store)) : priced;
   }
   return tokens;
 }
 
-const responsesFormatter = new OpenAIResponsesFormatter();
+function priceOf(content: ContentBlock[], store: RequestPricer): number {
+  return content.length > 0 ? store.estimateTokens({ content } as unknown as StoredMessage) : 0;
+}
 
-/** The input items membrane's Responses formatter sends for one message holding `content`. */
-function responsesItems(message: NormalizedMessage, content: ContentBlock[]): unknown[] {
-  return responsesFormatter.buildMessages([{ ...message, content }], {
-    participantMode: 'multiuser',
-    assistantParticipant: message.participant,
-  }).messages;
+function jsonPrice(value: unknown, store: RequestPricer): number {
+  return priceOf([{ type: 'text', text: JSON.stringify(value) }], store);
+}
+
+/** The price of what context-manager counts as nothing in `block` (its parts, for a tool result) though it is sent. */
+function unpricedTokens(block: ContentBlock, store: RequestPricer): number {
+  if (block.type === 'tool_result') {
+    return Array.isArray(block.content) ? block.content.reduce((sum, part) => sum + unpricedTokens(part, store), 0) : 0;
+  }
+  const empty = block.type === 'text' && block.text === '' && !(block as { rawItem?: unknown }).rawItem;
+  return empty || priceOf([block], store) > 0 ? 0 : jsonPrice(block, store);
+}
+
+/** The provider's opaque string that names one reasoning block, whichever copy holds it. */
+function reasoningCarrier(block: ContentBlock): string | undefined {
+  const carrier = block.type === 'redacted_thinking' ? (block as { data?: unknown }).data
+    : block.type === 'thinking' ? (block as { signature?: unknown }).signature : undefined;
+  return typeof carrier === 'string' && carrier !== '' ? carrier : undefined;
 }
 
 /**
- * Characters of `reasoning.encrypted_content` a billed token. context-manager
- * measured 5.4 to 8.6 over 12 production Responses calls and prices the
- * carrier at the median (MessageStore.ENCRYPTED_CARRIER_CHARS_PER_TOKEN, 6).
- * This is the densest of them: no sampled call was billed more.
+ * The stored blocks of the reasoning `messages` replay, by carrier. AF stamps
+ * the stored block with the tokens its call was billed and leaves the stamp
+ * out of the request; context-manager's price of the row is the stamped one.
  */
-const REASONING_CIPHER_CHARS_PER_TOKEN = 5.4;
-const BASE64 = /^[A-Za-z0-9+/_-]+=*$/;
-
-/** Control characters (tab and line breaks apart) and lone surrogates: one can cost a token or more, so their escapes stay counted. */
-const COSTLY_CHARACTERS = /[\u0000-\u0008\u000b\u000c\u000e-\u001f]|[\ud800-\udbff](?![\udc00-\udfff])|(?<![\ud800-\udbff])[\udc00-\udfff]/g;
-
-/**
- * A string the model is given decoded, at the rate context-manager's store
- * has for its kind: the escaping that carries it in the request's JSON is
- * not part of it.
- */
-function sentStringTokens(text: string, pinned: (text: string) => number): number {
-  return pinned(text.replace(COSTLY_CHARACTERS, (c) => JSON.stringify(c).slice(1, -1)));
-}
-
-/**
- * One Responses input item: its framing as JSON and the string it carries at
- * the rate of its kind; an item of another kind, whole as JSON. A call's
- * arguments and a tool's output are at the JSON rate whatever they hold, as
- * in the store: the estimator's probe reads the first 2,000 characters only,
- * and prose there says nothing of the rows after it.
- */
-function responsesItemTokens(item: unknown): number {
-  const { type, encrypted_content: cipher, arguments: args, output, content } = (item ?? {}) as Record<string, unknown>;
-  const framing = (blanked: object) => jsonTokens({ ...(item as object), ...blanked });
-  if (type === 'reasoning' && typeof cipher === 'string' && BASE64.test(cipher)) {
-    return framing({ encrypted_content: '' }) + Math.ceil(cipher.length / REASONING_CIPHER_CHARS_PER_TOKEN);
+function storedReasoning(messages: readonly NormalizedMessage[], store: RequestPricer): ReadonlyMap<string, ContentBlock> {
+  const found = new Map<string, ContentBlock>();
+  if (!messages.some((message) => message.content.some((block) => reasoningCarrier(block) !== undefined))) return found;
+  for (const row of store.getAll()) {
+    for (const block of row.content) {
+      const carrier = reasoningCarrier(block);
+      if (carrier !== undefined) found.set(carrier, block);
+    }
   }
-  if (type === 'function_call' && typeof args === 'string') {
-    return framing({ arguments: '' }) + sentStringTokens(args, jsonTokenEstimator);
-  }
-  if (type === 'function_call_output' && typeof output === 'string') {
-    return framing({ output: '' }) + sentStringTokens(output, jsonTokenEstimator);
-  }
-  if (type === 'message' && Array.isArray(content) && content.every(isTextPart)) {
-    return textTokens(content) + framing({ content: blankText(content) });
-  }
-  return jsonTokens(item);
+  return found;
 }
 
-/** Each text at the rate of its own content. */
-function textTokens(parts: ReadonlyArray<{ text: string }>): number {
-  return parts.reduce((sum, { text }) => sum + sentStringTokens(text, defaultTokenEstimator), 0);
-}
-
-function blankText<T extends { text: string }>(parts: readonly T[]): T[] {
-  return parts.map((part) => ({ ...part, text: '' }));
-}
-
-function isTextPart(part: unknown): part is { type: string; text: string } {
-  const { type, text } = (part ?? {}) as { type?: unknown; text?: unknown };
-  return (type === 'input_text' || type === 'output_text') && typeof text === 'string';
-}
-
-/** Whether the formatter sends the whole block, as its provider item or as an item of text, a call, a text result or reasoning. */
-function sentWhole(message: NormalizedMessage, block: ContentBlock): boolean {
-  const rawItem = (block as { rawItem?: unknown }).rawItem;
-  if (typeof rawItem === 'object' && rawItem !== null) return responsesItems(message, [block])[0] === rawItem;
-  switch (block.type) {
-    case 'text': return typeof block.text === 'string';
-    case 'tool_use': return true;
-    case 'redacted_thinking': return typeof (block as { data?: unknown }).data === 'string';
-    case 'tool_result': return typeof block.content === 'string' ||
-      (Array.isArray(block.content) && block.content.every((part) => part?.type === 'text' && typeof part.text === 'string'));
-    default: return false;
-  }
-}
-
-/** A text block with no provider item of its own. */
-function isPlainText(block: ContentBlock): block is Extract<ContentBlock, { type: 'text' }> {
-  return block.type === 'text' && typeof block.text === 'string' && !(block as { rawItem?: unknown }).rawItem;
-}
-
-/**
- * One message as the Responses formatter sends it: the formatter's own items
- * for the blocks it sends whole (responsesItemTokens). An item several blocks
- * share goes out, and is counted, once a message; the participant and the
- * metadata do not go out. A message's other blocks (an image, thinking, an
- * unknown block), and a message that replays imported items from its metadata,
- * are counted as serialized JSON (fallbackTokens).
- *
- * The parts add up: none is capped by the JSON of the whole message, whose
- * one rate is that of its opening. Only the framing of a message of plain
- * text is, at the message's own where that is shorter than the item's.
- */
-function responsesMessageTokens(message: NormalizedMessage): number {
-  const imported = message.metadata?.[OPENAI_RESPONSES_ITEMS_METADATA_KEY];
-  if (Array.isArray(imported)) {
-    return Math.max(jsonTokens(message), imported.reduce<number>((sum, item) => sum + responsesItemTokens(item), 0));
-  }
-  const { content } = message;
-  const sent = content.filter((block) => sentWhole(message, block));
-  if (sent.length === 0) return fallbackTokens(message);
-  let tokens = 0;
-  for (const item of responsesItems(message, sent)) tokens += responsesItemTokens(item);
-  if (content.every(isPlainText)) {
-    return Math.min(tokens, textTokens(content) + jsonTokens({ ...message, content: blankText(content) }));
-  }
-  const rest = content.filter((block) => !sent.includes(block));
-  return rest.length === 0 ? tokens : tokens + fallbackTokens({ ...message, content: rest });
-}
-
-/**
- * Blocks with no measured rate: the message as JSON, at the rate of its
- * opening, or each block (each part of a tool result) at the rate of its own
- * where that is more: dense content is not discounted for prose before it.
- */
-function fallbackTokens(message: NormalizedMessage): number {
-  const parts = message.content.flatMap((block): unknown[] =>
-    block.type === 'tool_result' && Array.isArray(block.content) ? block.content : [block]);
-  return Math.max(jsonTokens(message), parts.reduce<number>((sum, part) => sum + jsonTokens(part), 0));
-}
-
-/**
- * Tool declarations as the Responses formatter and adapter send them, all of
- * it at the JSON rate, descriptions too: how the provider shows the model a
- * declaration is not visible here, nothing measured gives its descriptions a
- * rate of their own, and the store prices tool definitions the same way.
- */
-function responsesToolTokens(tools: NonNullable<NormalizedRequest['tools']>): number {
-  const sent = responsesFormatter.buildMessages([], { participantMode: 'multiuser', assistantParticipant: '', tools }).nativeTools ?? [];
-  return jsonTokenEstimator(JSON.stringify(sent.map((tool) => ({ ...(tool as object), strict: false }))));
-}
-
-export type RequestTokenEstimator = (request: Pick<NormalizedRequest, 'system' | 'tools' | 'messages'>) => number;
+export type RequestTokenEstimator = (request: Readonly<Partial<NormalizedRequest>>) => number;
 
 function excerpt(content: readonly ContentBlock[]): string {
   for (const block of content) {
@@ -1432,7 +1332,7 @@ function ownSignedReasoningOmittedVisible(
 }
 
 /** JSON with object keys sorted at every depth; throws on a value JSON can't carry. */
-function canonicalJson(value: unknown): string {
+export function canonicalJson(value: unknown): string {
   if (value === null || typeof value === 'string' || typeof value === 'boolean') return JSON.stringify(value);
   if (typeof value === 'number') {
     if (!Number.isFinite(value)) throw new TypeError('non-finite number');

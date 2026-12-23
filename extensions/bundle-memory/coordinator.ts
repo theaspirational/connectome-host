@@ -3,7 +3,7 @@ import { AsyncLocalStorage } from 'node:async_hooks';
 import { randomUUID } from 'node:crypto';
 import { writableMemoryId, type ReviewMemory } from './okfy.js';
 import type { Sequence } from '@animalabs/context-manager';
-import type { Membrane } from '@animalabs/membrane';
+import type { Membrane, NormalizedRequest } from '@animalabs/membrane';
 import type { ProviderRoute, ProviderRouteSpec } from './host-api.js';
 import type { CompileRead, PrivateMainRoundOpener } from './native-review.js';
 import type { PrivateTailCompactor } from './review-compaction.js';
@@ -254,11 +254,10 @@ export class BundleMemoryCoordinator {
   /** Whether the recipe enables the history module, so the agent has `history--search` (set at tool isolation). */
   historySearchAvailable = false;
   /**
-   * Whether the resident's requests go out through membrane's OpenAIResponsesFormatter: the recipe's provider
-   * is one the host always builds it for (set at tool isolation). False while unknown: a block's provider item
-   * is then counted beside the block's own fields (estimateNativeRequestTokens).
+   * The recipe's provider (set at tool isolation): the route a provider reading belongs to, and which form of a
+   * request the wire carries (request-prefix.ts). While unknown, no reading is used.
    */
-  responsesInput = false;
+  provider?: string;
   /**
    * Random identity of this running Host instance, never persisted except
    * inside a plan's journal. A journal naming another one was written by an
@@ -321,7 +320,7 @@ export class BundleMemoryCoordinator {
   private stopped = false;
   private willRolloverFn: (() => boolean) | null = null;
   private pausedPackDecisionFn: (() => boolean | null) | null = null;
-  private ordinaryRequestFn: (() => void) | null = null;
+  private ordinaryRequestFn: ((raw: unknown, normalized?: NormalizedRequest) => void) | null = null;
   private timelineReaderFn: (() => V1TimelineReadSource | null) | null = null;
   private handoffWakeTakerFn: ((through: Sequence) => boolean) | null = null;
   private lateRoute: LateReviewRoute | null = null;
@@ -655,9 +654,10 @@ export class BundleMemoryCoordinator {
   /**
    * The strategy's observer of an ordinary provider request that passed
    * assertProviderPack, so one that goes to transport next (a private Review
-   * round is not reported).
+   * round is not reported): the request as handed to the adapter, and as
+   * assembled where the guard was given it.
    */
-  bindOrdinaryRequestObserver(fn: (() => void) | null): void {
+  bindOrdinaryRequestObserver(fn: ((raw: unknown, normalized?: NormalizedRequest) => void) | null): void {
     this.ordinaryRequestFn = fn;
   }
 
@@ -810,7 +810,7 @@ export class BundleMemoryCoordinator {
     return this.gatheredPending === pending;
   }
 
-  assertProviderPack(raw: unknown): void {
+  assertProviderPack(raw: unknown, normalized?: NormalizedRequest): void {
     const system = (raw as {system?: unknown})?.system;
     const text = Array.isArray(system) ? system.map(b => b?.type === 'text' ? b.text : '\0').join('') : system;
     const dna = this.refreshAndVerifyDna();
@@ -836,7 +836,7 @@ export class BundleMemoryCoordinator {
     // The request carries this window's verified pack and goes to transport
     // next. An observer never refuses it.
     if (this.ordinaryRequestFn && currentPrivateProviderAttempt() === undefined) {
-      try { this.ordinaryRequestFn(); } catch { /* observation only */ }
+      try { this.ordinaryRequestFn(raw, normalized); } catch { /* observation only */ }
     }
   }
 
