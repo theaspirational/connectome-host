@@ -2,8 +2,10 @@ import { afterEach, beforeEach, expect, spyOn, test } from 'bun:test';
 import fs from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { createInterface } from 'node:readline';
 import { JsStore } from '@animalabs/chronicle';
 import { SessionIndexSaveError, SessionManager, type SessionIndex } from '../src/session-manager.js';
+import { connectWhenAccepting } from './ipc-connect.js';
 
 let root: string;
 let data: string;
@@ -27,10 +29,10 @@ function host(input: string, fault?: string) {
   return run([join(import.meta.dir, '../src/index.ts'), join(root, 'recipe.json'), '--no-tui'], input, fault);
 }
 
-async function run(command: string[], input: string, fault?: string) {
+function start(command: string[], input: string, fault?: string) {
   const preload = join(import.meta.dir, 'fixtures/session-index-preload.ts');
   const args = fault ? ['--preload', preload] : [];
-  const child = Bun.spawn([process.execPath, '--no-install', '--no-env-file', ...args, ...command], {
+  return Bun.spawn([process.execPath, '--no-install', '--no-env-file', ...args, ...command], {
     cwd: root,
     env: {
       HOME: root, TMPDIR: root, XDG_CONFIG_HOME: root, XDG_CACHE_HOME: root, XDG_DATA_HOME: root,
@@ -39,6 +41,10 @@ async function run(command: string[], input: string, fault?: string) {
     },
     stdin: Buffer.from(input + '\n'), stdout: 'pipe', stderr: 'pipe', timeout: 10_000, killSignal: 'SIGKILL',
   });
+}
+
+async function run(command: string[], input: string, fault?: string) {
+  const child = start(command, input, fault);
   const [code, out, err] = await Promise.all([child.exited, child.stdout.text(), child.stderr.text()]);
   return { code, out, err, signal: child.signalCode };
 }
@@ -74,6 +80,100 @@ function checkIndex(original: SessionIndex, expectedId: string) {
   expect(fs.statSync(index).mode & 0o777).toBe(0o640);
   expect(fs.readFileSync(index + '.tmp', 'utf8')).toBe('unrelated');
   expect(fs.existsSync(join(root, 'data'))).toBe(false);
+}
+
+// Exercise the attached-terminal path (no corrId). The process timeout
+// bounds the socket read as well, including a live but stopped Host.
+async function headless(command: string, fault: string, reply?: string) {
+  const child = start([join(import.meta.dir, '../src/index.ts'), join(root, 'recipe.json'), '--headless'], '', fault);
+  const stderr = child.stderr.text();
+  const stdout = child.stdout.text();
+  const output: string[] = [];
+  let session: string | undefined;
+  let answered = false;
+  try {
+    const socket = await connectWhenAccepting(join(data, 'ipc.sock'), { timeoutMs: 5000 });
+    const lines = createInterface({ input: socket });
+    const send = (frame: object) => socket.write(JSON.stringify(frame) + '\n');
+    try {
+      let attached = false;
+      send({ type: 'tui-attach' });
+      for await (const line of lines) {
+        const event = JSON.parse(line);
+        if (event.type === 'tui-ready' && !attached) {
+          attached = true;
+          send({ type: 'command', command });
+        } else if (event.type === 'command-output') {
+          output.push(event.text);
+          if (reply && event.text.includes(reply)) send({ type: 'tui-attach' });
+        } else if (event.type === 'tui-ready') {
+          session = event.session;
+          send({ type: 'text', terminal: true, content: 'hello fixture' });
+        } else if (event.type === 'inference:completed') {
+          answered = true;
+          send({ type: 'shutdown' });
+        }
+      }
+    } finally {
+      lines.close();
+      socket.destroy();
+    }
+    const code = await child.exited;
+    return { code, err: await stderr, output, session, answered };
+  } finally {
+    if (child.exitCode === null && child.signalCode === null) child.kill('SIGKILL');
+    await Promise.all([child.exited, stdout, stderr]);
+  }
+}
+
+test('headless switch recovers one parent sync failure and the new agent answers', async () => {
+  const { command, next, original } = seed();
+  const result = await headless(command, 'once:parent-sync:1', 'Session switched.');
+  expect(result.code, result.err).toBe(0);
+  expect(result.output.filter(line => line === 'Session switched.')).toHaveLength(1);
+  expect(result.session).toBe(next.name);
+  expect(result.answered).toBe(true);
+  const sequence = Array.from(result.err.matchAll(/^index-step (.+)$/gm), m => m[1]);
+  expect(sequence).toEqual([...points.filter(p => p !== 'after:parent-sync'), ...points]);
+  checkIndex(original, next.id);
+}, 15_000);
+
+test('headless switch with persistent uncertainty exits rather than staying up inert', async () => {
+  const { command, next, original } = seed();
+  const result = await headless(command, 'fail:parent-sync');
+  expect(result.code, result.err).toBe(1);
+  expect(result.err).toContain('durability is uncertain');
+  expect(result.output).not.toContain('Session switched.');
+  checkIndex(original, next.id);
+}, 15_000);
+
+test('attached terminal sees a delete failure and can still use the agent', async () => {
+  const { next, old } = seed();
+  const result = await headless('/session delete ' + next.id + ' --confirm', 'fail:rename', 'Delete failed:');
+  expect(result.code, result.err).toBe(0);
+  expect(result.session).toBe(old.name);
+  expect(result.answered).toBe(true);
+}, 15_000);
+
+test('a recovered rename allows another terminal attach with the new name', async () => {
+  seed();
+  const result = await headless('/session rename Later', 'once:parent-sync:1', 'Session renamed');
+  expect(result.code, result.err).toBe(0);
+  expect(result.session).toBe('Later');
+  expect(result.answered).toBe(true);
+}, 15_000);
+
+for (const fault of ['foreign-owner', 'foreign-group']) {
+  test('refuses ' + fault + ' before stopping the running agent', async () => {
+    const { command, old, original } = seed();
+    const result = await headless(command, fault, 'Cannot preserve sessions.json owner and group');
+    expect(result.code, result.err).toBe(0);
+    expect(result.session).toBe(old.name);
+    expect(result.answered).toBe(true);
+    expect(result.err).not.toContain('index-step');
+    expect(fs.readdirSync(data).some(name => name.endsWith('.probe'))).toBe(false);
+    checkIndex(original, old.id);
+  }, 15_000);
 }
 
 test('ordinary /session switch publishes all bytes in order, even after a short write', async () => {
@@ -185,23 +285,119 @@ test('explicit data path: new, rename, switch by name and delete leave only the 
   expect(fs.existsSync(join(root, 'data'))).toBe(false);
 }, 15_000);
 
-test('the uncertain manager refuses stale snapshots and further operations, even after the fault clears', () => {
-  const { original, next, old } = seed();
+test('a transient sync fault republishes identical bytes, not the creation action', () => {
+  seed();
+  const published: string[] = [];
   const sync = fs.fsyncSync;
   const fault = spyOn(fs, 'fsyncSync').mockImplementation(fd => {
-    if (fs.fstatSync(fd).isDirectory()) throw new Error('injected');
-    return sync(fd);
+    if (fs.fstatSync(fd).isDirectory()) {
+      published.push(read());
+      if (published.length === 1) throw new Error('injected');
+    }
+    sync(fd);
   });
-  let error: unknown;
-  try { sessions.setActiveSession(next.id); } catch (e) { error = e; } finally { fault.mockRestore(); }
-  expect(error).toBeInstanceOf(SessionIndexSaveError);
-  expect(error).toHaveProperty('published', true);
-  expect(() => sessions.save(original)).toThrow('durability is uncertain');
-  expect(() => sessions.setActiveSession(old.id)).toThrow('durability is uncertain');
-  expect(() => sessions.getActiveSession()).toThrow('durability is uncertain');
-  expect(new SessionManager(data).getActiveSession()?.id).toBe(next.id);
-  checkIndex(original, next.id);
+  try {
+    const created = sessions.createSession('Just once');
+    expect(published).toEqual([read(), read()]);
+    expect(sessions.listSessions()).toHaveLength(3);
+    expect(sessions.getActiveSession()?.id).toBe(created.id);
+  } finally { fault.mockRestore(); }
 });
+
+test('persistent uncertainty allows reads, refuses stale saves and recovers before the next change', () => {
+  const { original, next, old } = seed();
+  const stale = sessions.load();
+  const sync = fs.fsyncSync;
+  let attempts = 0;
+  let uncertain: SessionIndex;
+  const fault = spyOn(fs, 'fsyncSync').mockImplementation(fd => {
+    if (fs.fstatSync(fd).isDirectory()) {
+      attempts++;
+      throw new Error('injected');
+    }
+    sync(fd);
+  });
+  try {
+    let error: unknown;
+    try { sessions.setActiveSession(next.id); } catch (e) { error = e; }
+    expect(error).toBeInstanceOf(SessionIndexSaveError);
+    expect(error).toHaveProperty('published', true);
+    expect(attempts).toBe(2);
+    expect(sessions.getActiveSession()?.id).toBe(next.id);
+    expect(sessions.listSessions()).toHaveLength(2);
+    uncertain = sessions.load();
+    expect(attempts).toBe(2);
+    expect(() => sessions.setActiveSession(old.id)).toThrow('durability is uncertain');
+    expect(attempts).toBe(3);
+    checkIndex(original, next.id);
+  } finally { fault.mockRestore(); }
+  expect(() => sessions.save(stale)).toThrow('Stale');
+  expect(() => sessions.save(uncertain)).toThrow('Stale');
+  checkIndex(original, next.id);
+  sessions.renameSession(next.id, 'Recovered');
+  expect(sessions.getActiveSession()?.name).toBe('Recovered');
+});
+
+test('even equivalent JSON with different bytes blocks recovery and further mutations', () => {
+  const { next } = seed();
+  const sync = fs.fsyncSync;
+  const fault = spyOn(fs, 'fsyncSync').mockImplementation(fd => {
+    if (fs.fstatSync(fd).isDirectory()) {
+      fs.appendFileSync(index, ' ');
+      throw new Error('injected');
+    }
+    sync(fd);
+  });
+  try {
+    expect(() => sessions.setActiveSession(next.id)).toThrow('no longer matches');
+  } finally { fault.mockRestore(); }
+  const changed = read();
+  expect(changed).toEndWith(' ');
+  expect(() => sessions.createSession('Not made')).toThrow('no longer matches');
+  expect(read()).toBe(changed);
+  expect(sessions.getActiveSession()?.id).toBe(next.id);
+  fs.unlinkSync(index);
+  expect(() => sessions.createSession('Still not made')).toThrow('no longer matches');
+  expect(fs.existsSync(index)).toBe(false);
+});
+
+test('a failed republication is still uncertain; the next mutation recovers without replaying deletion', () => {
+  const { next, old } = seed();
+  const sync = fs.fsyncSync;
+  let published = false;
+  const fault = spyOn(fs, 'fsyncSync').mockImplementation(fd => {
+    if (fs.fstatSync(fd).isDirectory()) published = true;
+    if (published) throw new Error('injected');
+    sync(fd);
+  });
+  try {
+    expect(() => sessions.deleteSession(next.id)).toThrow('durability is uncertain');
+  } finally { fault.mockRestore(); }
+  const removed = read();
+  const publications: string[] = [];
+  const observe = spyOn(fs, 'fsyncSync').mockImplementation(fd => {
+    if (fs.fstatSync(fd).isDirectory()) publications.push(read());
+    sync(fd);
+  });
+  try {
+    sessions.renameSession(old.id, 'Later');
+  } finally { observe.mockRestore(); }
+  expect(publications).toEqual([removed, read()]);
+  expect(sessions.getActiveSession()?.name).toBe('Later');
+  expect(sessions.findSession(next.id)).toBeNull();
+  expect(fs.existsSync(sessions.getStorePath(next.id))).toBe(true);
+});
+
+test('new: a persistent error during creation leaves the running selection and reports no switch', async () => {
+  const { old } = seed();
+  const result = await host('/session new Added\n/session', 'fail:parent-sync');
+  expect(result.code, result.err).toBe(0);
+  expect(result.out).toContain('durability is uncertain');
+  expect(result.out).not.toContain('Session switched.');
+  expect(result.out).toContain('ID: ' + old.id);
+  expect(sessions.findSession('Added')).not.toBeNull();
+  expect(sessions.getActiveSession()?.id).toBe(old.id);
+}, 15_000);
 
 test('failed publication on delete leaves the store; ordinary metadata edits preserve the selected id', () => {
   const { original, next, old } = seed();
@@ -218,31 +414,53 @@ test('failed publication on delete leaves the store; ordinary metadata edits pre
   expect(sessions.getActiveSession()?.id).toBe(old.id);
 });
 
-test('delete reports uncertainty and keeps the store when parent sync fails', async () => {
-  const { next } = seed();
-  const store = sessions.getStorePath(next.id);
-  const result = await host('/session delete ' + next.id + ' --confirm', 'fail:parent-sync');
-  expect(result.code, result.err).toBe(1);
-  expect(result.err).toContain('durability is uncertain');
-  expect(result.out).not.toContain('Deleted session');
-  expect(sessions.findSession(next.id)).toBeNull();
-  expect(fs.existsSync(store)).toBe(true);
-}, 15_000);
+for (const step of ['rename', 'parent-sync']) {
+  test('delete reports ' + step + ' failure, keeps the store and runs the next command', async () => {
+    const { old, next } = seed();
+    const result = await host('/session delete ' + next.id + ' --confirm\n/session', 'fail:' + step);
+    expect(result.code, result.err).toBe(0);
+    expect(result.out).toContain('Delete failed:');
+    expect(result.out).toContain(step === 'rename' ? 'was not replaced' : 'durability is uncertain');
+    expect(result.out).not.toContain('Deleted session');
+    expect(result.out).toContain('ID: ' + old.id);
+    expect(!!sessions.findSession(next.id)).toBe(step === 'rename');
+    expect(fs.existsSync(sessions.getStorePath(next.id))).toBe(true);
+  }, 15_000);
+}
 
-test('the importer stops on uncertainty without continuing or restoring its old selection', async () => {
-  seed();
+function importTwo(fault?: string) {
   fs.writeFileSync(join(root, 'conversations.json'), JSON.stringify(['First', 'Second'].map(name => ({
     name, uuid: name,
     chat_messages: [{ uuid: 'm', parent_message_uuid: '00000000-0000-4000-8000-000000000000', sender: 'human', text: 'Hi' }],
   }))));
-  const result = await run([join(import.meta.dir, '../scripts/import-claudeai-export.ts'), root,
-    '--out', data, '--no-interactive'], '', 'fail:parent-sync');
-  expect(result.code, result.err).toBe(1);
-  expect(result.err).toContain('durability is uncertain');
-  expect(sessions.getActiveSession()?.name).toBe('First');
-  expect(sessions.findSession('Second')).toBeNull();
-  expect(result.out).not.toContain('imported.');
-}, 15_000);
+  return run([join(import.meta.dir, '../scripts/import-claudeai-export.ts'), root,
+    '--out', data, '--no-interactive'], '', fault);
+}
+
+for (const fault of ['once:rename:2', 'once:rename:3', 'fail:parent-sync']) {
+  test('importer stops with the resident still selected: ' + fault, async () => {
+    const { old, original } = seed();
+    const result = await importTwo(fault);
+    expect(result.code, result.err).toBe(1);
+    expect(result.err).toContain(fault.includes('rename') ? 'was not replaced' : 'durability is uncertain');
+    expect(result.err).toContain('Selected session: Old [' + old.id + ']');
+    expect(sessions.getActiveSession()).toEqual(original.sessions[old.id]);
+    expect(sessions.findSession('First')).not.toBeNull();
+    expect(sessions.findSession('Second')).toBeNull();
+    expect(result.out).not.toContain('imported.');
+  }, 15_000);
+}
+
+for (const resident of [true, false]) {
+  test('import continues after a recovered sync error, existing resident: ' + resident, async () => {
+    if (resident) seed();
+    const result = await importTwo('once:parent-sync:1');
+    expect(result.code, result.err).toBe(0);
+    expect(result.out).toContain('2/2 imported');
+    expect(sessions.listSessions()).toHaveLength(resident ? 4 : 2);
+    expect(sessions.getActiveSession()?.name).toBe(resident ? 'Old' : 'Second');
+  }, 15_000);
+}
 
 for (const kind of ['symlink', 'dangling', 'hardlink', 'directory']) {
   test('refuses ' + kind + ' at the index without replacing it, writing through it or moving a legacy store', () => {

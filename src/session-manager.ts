@@ -83,7 +83,7 @@ function noStoreWords(dir: string, look: StoreLook, reason: string): string {
 export class SessionIndexSaveError extends Error {
   constructor(readonly published: boolean, cause: unknown) {
     const outcome = published
-      ? 'sessions.json was replaced, but durability is uncertain. Stop and inspect the index before restarting; do not retry'
+      ? 'sessions.json was replaced, but durability is uncertain'
       : 'sessions.json was not replaced';
     super(`${outcome}: ${cause instanceof Error ? cause.message : String(cause)}`, { cause });
     this.name = 'SessionIndexSaveError';
@@ -93,13 +93,16 @@ export class SessionIndexSaveError extends Error {
 // Unlike the updater's fixed-name staging file, a sibling left by an
 // interrupted save is never ours to remove. Only clean up after our own
 // exclusive open, and only until rename succeeds.
-function replaceIndex(path: string, previous: fs.Stats | undefined, bytes: Buffer): void {
+// With no bytes, probe replaceability before a switch stops the framework.
+// Use an actual sibling: the directory may determine the group.
+function replaceIndex(path: string, previous: fs.Stats | undefined, bytes?: Buffer): void {
   if (previous) {
     fs.accessSync(path, fs.constants.W_OK);
     if (previous.mode & 0o7000) throw new Error('sessions.json has special permission bits');
   }
-  const tmp = `${path}.${randomBytes(16).toString('hex')}.tmp`;
+  const tmp = `${path}.${randomBytes(16).toString('hex')}.${bytes ? 'tmp' : 'probe'}`;
   const fd = fs.openSync(tmp, 'wx', 0o600);
+  let renamed = false;
   try {
     try {
       if (previous) {
@@ -108,6 +111,7 @@ function replaceIndex(path: string, previous: fs.Stats | undefined, bytes: Buffe
           throw new Error('Cannot preserve sessions.json owner and group');
         }
       }
+      if (!bytes) return;
       for (let offset = 0; offset < bytes.length;) {
         const n = fs.writeSync(fd, bytes, offset, bytes.length - offset);
         if (n === 0) throw new Error('No progress writing sessions.json');
@@ -119,17 +123,26 @@ function replaceIndex(path: string, previous: fs.Stats | undefined, bytes: Buffe
       fs.closeSync(fd);
     }
     fs.renameSync(tmp, path);
-  } catch (error) {
-    try { fs.unlinkSync(tmp); } catch { /* Leave a remnant rather than mask the failure. */ }
-    throw error;
+    renamed = true;
+  } finally {
+    if (!renamed) {
+      try { fs.unlinkSync(tmp); } catch { /* Leave a remnant rather than mask the failure. */ }
+    }
   }
+}
+
+function syncParent(path: string): void {
+  const parent = fs.openSync(dirname(path), fs.constants.O_RDONLY | fs.constants.O_DIRECTORY);
+  try { fs.fsyncSync(parent); } finally { fs.closeSync(parent); }
 }
 
 export class SessionManager {
   private readonly dataDir: string;
   private readonly indexPath: string;
   private readonly sessionsDir: string;
-  private uncertain?: SessionIndexSaveError;
+  private uncertain?: Buffer;
+  // An existing index can only be edited from a matching, settled snapshot.
+  private snapshots = new WeakMap<SessionIndex, Buffer>();
 
   constructor(dataDir: string) {
     this.dataDir = dataDir;
@@ -138,7 +151,6 @@ export class SessionManager {
   }
 
   private indexFile(): fs.Stats | undefined {
-    if (this.uncertain) throw this.uncertain;
     const file = lstatSync(this.indexPath, { throwIfNoEntry: false });
     if (file && (!file.isFile() || file.nlink !== 1)) {
       throw new Error('sessions.json must be a regular file with no symbolic or hard links');
@@ -147,29 +159,64 @@ export class SessionManager {
   }
 
   load(): SessionIndex {
-    if (!this.indexFile()) {
-      return { version: 1, activeSessionId: '', sessions: {} };
+    if (!this.indexFile()) return { version: 1, activeSessionId: '', sessions: {} };
+    const bytes = readFileSync(this.indexPath);
+    const index = JSON.parse(bytes.toString('utf8')) as SessionIndex;
+    if (!this.uncertain) this.snapshots.set(index, bytes);
+    return index;
+  }
+
+  // One writer per directory. Keep compare and full republication synchronous;
+  // never replay a caller's action, even if the second rename also needs a sync.
+  private reconcile(justPublished?: Buffer): void {
+    if (justPublished) this.uncertain = justPublished;
+    const bytes = this.uncertain;
+    if (!bytes) return;
+    try {
+      const file = this.indexFile();
+      if (!file || !readFileSync(this.indexPath).equals(bytes)) {
+        throw new Error('sessions.json no longer matches the published bytes');
+      }
+      replaceIndex(this.indexPath, file, bytes);
+      syncParent(this.indexPath);
+      this.uncertain = undefined;
+    } catch (error) {
+      const failure = new SessionIndexSaveError(true, error);
+      if (!justPublished) failure.message = `No new change made. Earlier save: ${failure.message}`;
+      throw failure;
     }
-    const raw = readFileSync(this.indexPath, 'utf-8');
-    return JSON.parse(raw) as SessionIndex;
+  }
+
+  private forChange(): SessionIndex {
+    this.reconcile();
+    return this.load();
+  }
+
+  checkReplaceable(): void {
+    this.reconcile();
+    replaceIndex(this.indexPath, this.indexFile());
   }
 
   save(index: SessionIndex): void {
-    if (this.uncertain) throw this.uncertain;
+    this.reconcile();
+    let bytes: Buffer;
     try {
       mkdirSync(this.dataDir, { recursive: true, mode: PRIVATE_DIR_MODE });
-      replaceIndex(this.indexPath, this.indexFile(), Buffer.from(JSON.stringify(index, null, 2) + '\n'));
+      const file = this.indexFile();
+      const base = this.snapshots.get(index);
+      if (file ? !base?.equals(readFileSync(this.indexPath)) : base !== undefined) {
+        throw new Error('Stale session index; load a fresh snapshot');
+      }
+      bytes = Buffer.from(JSON.stringify(index, null, 2) + '\n');
+      replaceIndex(this.indexPath, file, bytes);
     } catch (error) {
       throw new SessionIndexSaveError(false, error);
     }
+    this.snapshots = new WeakMap();
     try {
-      const parent = fs.openSync(dirname(this.indexPath), fs.constants.O_RDONLY | fs.constants.O_DIRECTORY);
-      try { fs.fsyncSync(parent); } finally { fs.closeSync(parent); }
-    } catch (error) {
-      // The visible selection may no longer be the running framework's.
-      // Don't let a caller retry a stale snapshot or report it as running.
-      this.uncertain = new SessionIndexSaveError(true, error);
-      throw this.uncertain;
+      syncParent(this.indexPath);
+    } catch {
+      this.reconcile(bytes);
     }
   }
 
@@ -177,8 +224,8 @@ export class SessionManager {
     return randomBytes(4).toString('hex');
   }
 
-  createSession(name?: string): SessionMeta {
-    const index = this.load();
+  createSession(name?: string, { select = true } = {}): SessionMeta {
+    const index = this.forChange();
     const id = this.generateId();
     const now = new Date().toISOString();
 
@@ -195,14 +242,14 @@ export class SessionManager {
     mkdirSync(this.sessionsDir, { recursive: true, mode: PRIVATE_DIR_MODE });
 
     index.sessions[id] = session;
-    index.activeSessionId = id;
+    if (select) index.activeSessionId = id;
     this.save(index);
 
     return session;
   }
 
   deleteSession(id: string): void {
-    const index = this.load();
+    const index = this.forChange();
     if (!index.sessions[id]) {
       throw new Error(`Session "${id}" not found`);
     }
@@ -223,7 +270,7 @@ export class SessionManager {
   }
 
   renameSession(id: string, name: string, manual = true): void {
-    const index = this.load();
+    const index = this.forChange();
     const session = index.sessions[id];
     if (!session) {
       throw new Error(`Session "${id}" not found`);
@@ -259,7 +306,7 @@ export class SessionManager {
   }
 
   setActiveSession(id: string): void {
-    const index = this.load();
+    const index = this.forChange();
     if (!index.sessions[id]) {
       throw new Error(`Session "${id}" not found`);
     }
@@ -287,6 +334,7 @@ export class SessionManager {
   }
 
   migrateIfNeeded(): void {
+    this.reconcile();
     if (this.indexFile()) return;
 
     const legacyStorePath = join(this.dataDir, 'store');
@@ -320,7 +368,7 @@ export class SessionManager {
   }
 
   updateMessageCount(id: string, count: number): void {
-    const index = this.load();
+    const index = this.forChange();
     const session = index.sessions[id];
     if (session) {
       session.messageCount = count;

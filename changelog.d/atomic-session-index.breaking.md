@@ -1,7 +1,12 @@
-- **Operators using links at `sessions.json`:** the Host now refuses a
-  symlink (even dangling) or multiply linked file there. With the Host
-  stopped, put the verified index there as a private, writable regular
-  file owned like a new file in the data directory. The format is unchanged.
-  Saves now replace the index atomically, so interrupting a session switch
-  can't leave a partial index. If the replacement is visible but its
-  durability is uncertain, stop and inspect the index before restarting.
+- **All operators:** use one writer per data directory on a local filesystem
+  supporting atomic rename and file and directory fsync. Stop the Host
+  before importing. With the Host stopped, make sure `sessions.json`, if
+  present, is a private writable regular file with ordinary permission bits
+  and the same owner and group as a new file in that directory. Replace
+  symlinks (even dangling ones) or hard links with a verified private copy.
+  The v1 format and existing rwx bits are unchanged; ACLs and extended
+  attributes don't carry over. Saves now replace the index atomically.
+  After a directory sync error the Host checks and republishes only matching
+  bytes. If selection fails after the running agent stops, the Host exits
+  nonzero. Fix persistent storage faults before restarting. An interrupted
+  `/session new` can leave a new entry without switching to it.

@@ -5,7 +5,9 @@ import { join } from 'node:path';
 
 const index = join(process.env.DATA_DIR!, 'sessions.json');
 const fault = process.env.INDEX_FAULT;
-const { openSync, writeSync, fchmodSync, fsyncSync, closeSync, renameSync } = fs;
+const { openSync, fstatSync, writeSync, fchmodSync, fsyncSync, closeSync, renameSync } = fs;
+let attempt = 0;
+let probe: number | undefined;
 let temporary: number | undefined;
 let directory: number | undefined;
 let renamed = false;
@@ -19,7 +21,7 @@ function step<T>(name: string, operation: () => T): T {
   }
   mark('before');
   // Report close errors after consuming the descriptor. Never retry close.
-  const fail = fault === 'fail:' + name;
+  const fail = fault === 'fail:' + name || fault === `once:${name}:${attempt}`;
   if (fail && !name.endsWith('close')) throw new Error('injected ' + name);
   const result = operation();
   if (fail) throw new Error('injected ' + name);
@@ -28,7 +30,11 @@ function step<T>(name: string, operation: () => T): T {
 }
 
 fs.openSync = (path, flags, mode) => {
+  if (typeof path === 'string' && path.startsWith(index + '.') && path.endsWith('.probe')) {
+    return probe = openSync(path, flags, mode);
+  }
   if (typeof path === 'string' && path.startsWith(index + '.') && path.endsWith('.tmp')) {
+    attempt++;
     if (fault === 'collision') fs.writeFileSync(path, 'not ours', { flag: 'wx' });
     firstWrite = true;
     return temporary = step('open', () => openSync(path, flags, mode));
@@ -38,6 +44,15 @@ fs.openSync = (path, flags, mode) => {
   }
   return openSync(path, flags, mode);
 };
+
+fs.fstatSync = ((fd: number, ...args: any[]) => {
+  const stat = Reflect.apply(fstatSync, fs, [fd, ...args]);
+  if (fd === temporary || fd === probe) {
+    if (fault === 'foreign-group') stat.gid++;
+    if (fault === 'foreign-owner') stat.uid++;
+  }
+  return stat;
+}) as typeof fstatSync;
 
 fs.writeSync = ((fd: number, ...args: any[]) => {
   if (fd !== temporary) return Reflect.apply(writeSync, fs, [fd, ...args]);
@@ -59,6 +74,7 @@ fs.fsyncSync = (fd) => {
   fsyncSync(fd);
 };
 fs.closeSync = (fd) => {
+  if (fd === probe) probe = undefined;
   if (fd === temporary) {
     temporary = undefined;
     return step('close', () => closeSync(fd));

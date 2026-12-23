@@ -93,6 +93,7 @@ const app = {
   sessionManager: {
     getActiveSession: () => { if (stopSignalled) activeAfterStop++; return null; },
     findSession: (name: string) => (name === 'other' ? { id: 'other-id', name: 'other' } : undefined),
+    checkReplaceable: () => {},
     getStorePath: (id: string) => join(import.meta.dir, 'absent-session-stores', id),
   },
   framework: framework as ReturnType<typeof mockFramework>,

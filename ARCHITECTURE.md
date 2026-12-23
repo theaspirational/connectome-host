@@ -441,11 +441,15 @@ renaming, message counts, deletion, legacy migration and both conversation
 importers go through it. The file is still v1 JSON, indented by two spaces
 with a final newline. No sibling is read as an index.
 
-Use **one writer** per data directory; stop the Host before importing. A
-save replaces a snapshot, not a merge or a lock. Use a private, stable
-directory on a local filesystem with atomic same-directory rename and
-working file and directory fsync. Parent paths are resolved normally (no
-protection against retargeting a directory or tampering with its entries).
+Use **one writer** (one manager) per data directory; stop the Host before
+importing. Writer exclusion is operational, not a filesystem lock. A save
+of an existing file requires a fresh snapshot from that manager's `load`;
+the manager checks its original bytes and invalidates outstanding snapshots
+on publication. This is not a merge or protection against a racing writer.
+Use a private, stable directory on a local filesystem with atomic
+same-directory rename and working file and directory fsync. Parent paths
+are resolved normally (no protection against retargeting a directory or
+tampering with its entries).
 The index itself must be absent or a single-link regular file. The manager
 refuses even dangling symlinks, hard links and special files rather than
 following or breaking links. Replacing an index requires write access,
@@ -464,18 +468,29 @@ don't simulate power loss. Crash durability depends on successful syncs
 and storage honoring them; the save doesn't sync ancestors of a newly made
 data directory.
 
-A save failure through rename reports no replacement. A parent open, sync
-or close failure **after rename** reports a visible replacement with
-uncertain durability, not success. That manager refuses further index
-operations. Stop, inspect the index and stores, and resolve the storage
-problem before restarting. Don't retry a stale snapshot or roll back the
-selection. A failed switch may already have stopped the old framework.
+A save failure through rename reports no replacement. On a parent open,
+sync or close failure **after rename**, the manager synchronously re-reads
+the file. Only an exact byte match permits republication of those same
+bytes through the full sequence above. Success lets the operation continue
+without replaying it. On mismatch, absence or another failure, the manager
+reports a visible publication with uncertain durability. Reads remain
+available; before a later change it tries the same check once more and
+blocks that change unless recovery succeeds. It never writes an older
+snapshot back. This state is in memory only; restart uses the visible
+index as before. Resolve persistent storage faults before restarting.
+
+Before stopping the old framework, `/session switch` checks replaceability
+with an empty exclusive sibling (`.probe`); the actual save repeats the
+checks. If selection fails after stop, the Host exits nonzero rather than
+accepting work with no running framework. `/session new` first saves the
+new entry **without** changing selection; only the switch selects it.
+The claude.ai importer likewise leaves an existing selection in place,
+including on failure. With no prior selection it still selects each import.
 
 This boundary is one save, not a transaction with framework start or store
-changes. `/session new` selects on creation before the switch updates access
-time. A legacy move precedes publication; deletion removes the store only
-after publication and parent sync. An interruption can thus leave an
-unindexed store. There is no new recovery policy for a missing index.
+changes. A legacy move precedes publication; deletion removes the store
+only after publication and parent sync. An interruption can thus leave
+an unindexed store. There is no new recovery policy for a missing index.
 
 ## Scripts
 

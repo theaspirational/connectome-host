@@ -1471,7 +1471,14 @@ async function main() {
           await stopForSessionSwitch(this.framework, id);
         },
         make: (onCleanupStopFailed) => {
-          sessionManager.setActiveSession(id);
+          try {
+            sessionManager.setActiveSession(id);
+          } catch (error) {
+            // The old framework is down. Merely rejecting the command here
+            // would leave a headless supervisor watching a live, inert Host.
+            this.stopping = true;
+            return fatalExit(error);
+          }
           return createFramework(membrane, newStorePath, recipe, this.agentName, settingsModule, callLedger, quotaMeter,
             credentials, !!codexGate, undefined, onCleanupStopFailed, providerRoute);
         },
@@ -1556,12 +1563,13 @@ async function main() {
   }
 }
 
-main().catch(async (err) => {
+async function fatalExit(err: unknown): Promise<never> {
   earlyTerminal?.end();
   if (err instanceof StartRefusal) console.error(err.message);
   else console.error('Fatal error:', err);
   // Headless, headless.log may still hold lines written just before the
   // failure, such as the server's error; exiting at once would drop them.
-  await beforeFatalExit?.();
-  process.exit(1);
-});
+  try { await beforeFatalExit?.(); } finally { process.exit(1); }
+}
+
+main().catch(fatalExit);

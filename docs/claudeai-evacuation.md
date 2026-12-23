@@ -91,7 +91,7 @@ Useful flags:
 | `--no-interactive` | Skip the picker; import everything (after `--filter`) |
 | `--interactive` | Force the picker on even when stdin isn't a terminal |
 
-After import you'll see one line per conversation showing the new session id, message count, and any branched-path note. A sidecar `<id>.import-source.json` is written alongside each session dir with provenance metadata (original UUID, timestamps, branch flag). The pre-import active session is restored at the end, so a bulk import won't silently steal your working session.
+After import you'll see one line per conversation showing the new session id, message count, and any branched-path note. A sidecar `<id>.import-source.json` is written alongside each session dir with provenance metadata (original UUID, timestamps, branch flag). The importer leaves an existing active session selected throughout, even if an index save fails. Stop the Host before importing; only one writer may use the data directory at a time.
 
 ### Stage 2 — Compose the revival recipe
 

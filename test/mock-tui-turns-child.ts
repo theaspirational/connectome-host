@@ -167,6 +167,7 @@ const app = {
   sessionManager: {
     getActiveSession: () => active,
     findSession: (nameOrId: string) => sessions.find(s => s.id === nameOrId || s.name === nameOrId) ?? null,
+    checkReplaceable: () => {},
     getStorePath: (id: string) => join(import.meta.dir, 'absent-session-stores', id),
   },
   framework: first as ReturnType<typeof fakeFramework>,
