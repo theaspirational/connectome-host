@@ -84,8 +84,13 @@ async function startHost() {
   };
   const ready = (await next()).ready as Seen;
   const send = async <T = Seen>(command: string, rest: object = {}): Promise<T> => {
-    child.stdin.write(`${JSON.stringify({ command, ...rest })}\n`);
-    child.stdin.flush();
+    try {
+      child.stdin.write(`${JSON.stringify({ command, ...rest })}\n`);
+      await child.stdin.flush();
+    } catch (error) {
+      // The Host ended before its output did: `next` says so (HostLost), once that has ended too.
+      if ((error as { code?: string }).code !== 'EPIPE') throw error;
+    }
     const answer = await next();
     if (answer.error) throw new Error(answer.error);
     return answer.ok as T;
