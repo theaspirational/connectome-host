@@ -129,6 +129,11 @@ export interface RunMemoryReviewOptions {
     sourceDigest: string,
     writtenConceptId?: string,
   ) => ReviewPreWriteRevalidation;
+  /**
+   * gitPublication: the same question again for one write of the plan, after the wait for the memory ledger and with
+   * nothing awaited before the write is sent. Absent: `revalidateBeforeWrite` is asked.
+   */
+  revalidateAtDispatch?: RunMemoryReviewOptions['revalidateBeforeWrite'];
   /** Opt-in native private pass (Read-Before-Write only). Absent: the legacy Review request. */
   native?: NativeReviewPassOptions;
   /**
@@ -2053,6 +2058,19 @@ export function reviewWriteOrigin(
   return isReviewWriteOrigin(origin) ? origin : undefined;
 }
 
+/** The failure of a pass whose gate refused before any write of its plan was sent. */
+function revalidationRefused(gate: ReviewPreWriteRevalidation, native: boolean): MemoryReviewFailure {
+  return {
+    ok: false,
+    reason: gate.reason ?? 'Memory Review became stale before write',
+    ...(native ? {
+      nativeFailureCode: 'revalidation-refused' as const,
+      ...(gate.code ? { nativeFailureDetail: gate.code } : {}),
+    } : {}),
+    ...(gate.withdrawn ? { withdrawn: true } : {}), ...(gate.code ? { revalidationCode: gate.code } : {}),
+  };
+}
+
 async function applyConfirmedReviewWrites(params: {
   coordinator: BundleMemoryCoordinator;
   options: RunMemoryReviewOptions;
@@ -2294,10 +2312,21 @@ async function applyConfirmedReviewWrites(params: {
     }
     /** OKFy answered this write as committed; what fails from here on is the Host's own check. */
     let answered = false;
+    /** The pass was withdrawn while the client waited ahead of the send: this write was not sent. */
+    const unsent: { gate?: ReviewPreWriteRevalidation } = {};
+    const mayStillSend = (): boolean => {
+      try {
+        const gate = (options.revalidateAtDispatch ?? options.revalidateBeforeWrite)?.(maxSafeSequence, sourceDigest, write.path);
+        if (gate && !gate.ok) unsent.gate = gate;
+      } catch (err) {
+        unsent.gate = { ok: false, reason: `Memory Review could not be revalidated before its write was sent: ${err}` };
+      }
+      return unsent.gate === undefined;
+    };
     try {
       if (write.mode === 'move') {
         // An idle move: OKFy moves the notes/ page whole to its new ID and rewrites the links to it.
-        const moved = await coordinator.reviewMemory!.move!(write.path, op.bases!, op.operationId, write.destination!);
+        const moved = await coordinator.reviewMemory!.move!(write.path, op.bases!, op.operationId, write.destination!, mayStillSend);
         answered = true;
         coreSnapshot = coordinator.loadDiskCore(dnaText);
         if (expected.size !== coreSnapshot.files.length ||
@@ -2323,7 +2352,7 @@ async function applyConfirmedReviewWrites(params: {
       }
       if (write.mode === 'delete') {
         // An idle delete: OKFy removes the notes/ page (and rewrites the links to it, when it is replaced).
-        const removed = await coordinator.reviewMemory!.remove!(write.path, op.bases!, op.operationId, write.replacedBy);
+        const removed = await coordinator.reviewMemory!.remove!(write.path, op.bases!, op.operationId, write.replacedBy, mayStillSend);
         answered = true;
         coreSnapshot = coordinator.loadDiskCore(dnaText);
         if (expected.size !== coreSnapshot.files.length ||
@@ -2349,7 +2378,7 @@ async function applyConfirmedReviewWrites(params: {
       }
       // The origin sent is the recorded one, read from the plan's own journal.
       const confirmed = await coordinator.reviewMemory!.write(write.path, content, base, provenance, op.operationId,
-        options.native ? { branch: options.native.branch.name } : undefined, journal.origin, journal.originStructured === true);
+        options.native ? { branch: options.native.branch.name } : undefined, journal.origin, journal.originStructured === true, mayStillSend);
       answered = true;
       coreSnapshot = coordinator.loadDiskCore(dnaText);
       if (write.path.startsWith('core/')) expected.set(write.path + '.md', confirmed.sha256);
@@ -2374,7 +2403,11 @@ async function applyConfirmedReviewWrites(params: {
       // A fold marks a timeline page; the note the next generation names stays the last topic page written.
       if (write.path.startsWith('notes/') && write.mode !== 'fold') lastNote = { id: write.path, sha256: confirmed.sha256 };
     } catch (err) {
-      if (err instanceof OkfyWriteRefusedError) {
+      if (unsent.gate) {
+        op.status = 'planned';
+        stop = { kind: 'stopped', index, reason: unsent.gate.reason ?? 'Memory Review became stale before its write was sent',
+          operationId: op.operationId, gate: unsent.gate };
+      } else if (err instanceof OkfyWriteRefusedError) {
         op.status = 'refused';
         stop = {
           kind: 'refused', index, reason: err.message, operationId: op.operationId,
@@ -2408,6 +2441,8 @@ async function applyConfirmedReviewWrites(params: {
       // Nothing landed and nothing is unknown: no effect to reconcile. The
       // journal is removed; if even that cannot be saved the stop is kept.
       if (save(null)) {
+        // As a refusal of the gate before the plan: nothing of it was sent.
+        if (stop.gate) return revalidationRefused(stop.gate, options.native !== undefined);
         if (stop.kind !== 'refused') return preflightFailed(stop.reason);
         const detail = okfyRefusalDetail(stop.okfyCode);
         if (params.zeroEffectRefusal && stop.operationId) {
@@ -4044,15 +4079,7 @@ async function runReadBeforeWriteReview(params: {
     if (options.revalidateBeforeWrite) {
       const preWrite = options.revalidateBeforeWrite(maxSafeSequence, sourceDigest, writes[0]?.path);
       if (!preWrite.ok) {
-        return {
-          ok: false,
-          reason: preWrite.reason ?? 'Memory Review became stale before write',
-          ...(native ? {
-            nativeFailureCode: 'revalidation-refused' as const,
-            ...(preWrite.code ? { nativeFailureDetail: preWrite.code } : {}),
-          } : {}),
-          ...(preWrite.withdrawn ? { withdrawn: true } : {}), ...(preWrite.code ? { revalidationCode: preWrite.code } : {}),
-        };
+        return revalidationRefused(preWrite, native !== undefined);
       }
     }
 

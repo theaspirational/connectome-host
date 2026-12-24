@@ -14,9 +14,15 @@
   incomplete last row out of it or completes one that was cut short, also when
   that happened after the publication was settled, or to another OKFy client
   while the Host was up: the Host looks before each Review and ahead of each of
-  its writes. An interrupted command that was not recorded, and tracked proposal
-  files that are missing, are told by notice; none is restored. It needs an OKFy
-  adapter that offers the publication contract (`publication-link.ts`).
+  its writes, and there waits up to 5 seconds for a client that is only busy. A
+  Review that was withdrawn during that wait does not send the write. A write that
+  still meets such a row stops its plan; if OKFy says so by its code
+  (`E_PUBLICATION_LEDGER_UNREADABLE`, which 1cb44a8a does not have yet), the Host
+  lifts that stop by itself once it is proven that no write of the plan had any
+  effect. An
+  interrupted command that was not recorded, and tracked proposal files that are
+  missing, are told by notice; none is restored. It needs an OKFy adapter that
+  offers the publication contract (`publication-link.ts`).
   With `v1Window` and `v1AutoStart`, a stop for a publication does not end the
   conversation: only when a turn no longer fits, the window moves past the older
   rows as an ordinary unreviewed gap (cause `publication-unsettled`, or the code

@@ -26,6 +26,11 @@
  *     first part of HEAD's the rest of it, or moves a fragment at its end into
  *     log.md, and names what was not recorded. Asked only once no attempt is
  *     outstanding (`recover` first). It restores no proposal.
+ *  6. A write or reorganize with an `attempt` that finds, before any intent, that
+ *     the uncommitted rows of the ledger cannot be read answers `{ error:
+ *     'E_PUBLICATION_LEDGER_UNREADABLE', effect: 'uncertain', operation_id,
+ *     message, way_out }`. An OKFy without this code (1cb44a8a) is still used; such
+ *     a write is then the operator's to settle.
  *
  * `host/command` is agent-framework's existing server-to-host request; its
  * authority (`allowHostCommands`) is given to this private connection alone,
@@ -49,7 +54,6 @@
 import { createHash, randomUUID } from 'node:crypto';
 import type { McplServerConnection } from '@animalabs/agent-framework';
 import { MEMORY_LEDGER, type BundleStore } from './bundle-store.js';
-import type { CallTool } from './okfy.js';
 import type { PublicationContradiction, PublicationIntent, PublicationJournal } from './publication-journal.js';
 
 export const PUBLICATION_RECORD_COMMAND = 'okfy/publication-record';
@@ -66,6 +70,12 @@ export type PublicationJournalSource = () => PublicationJournal | null;
  * Another OKFy client may have been killed in the middle of a row since the last look, also during this Review.
  */
 export type LedgerBeforeWrite = () => Promise<string | null>;
+
+/**
+ * A mutating tool's call. `mayStillSend`: asked once, after everything that is waited for ahead of the write, and with
+ * nothing awaited between its answer and the send. False: nothing is sent and no attempt is opened.
+ */
+export type PublishingCall = (tool: string, input: Record<string, unknown>, mayStillSend?: () => boolean) => Promise<string>;
 
 /** OKFy answered a write without an error, and the Host's own check of that answer failed: no interruption. */
 export class AnswerCheckError extends Error {}
@@ -260,6 +270,20 @@ export function epochFault(git: Pick<BundleStore, 'gitAnswer'>): 'epoch-stale' |
   }
 }
 
+/**
+ * OKFy's code, to a write with an `attempt` only, for: before anything was planned or announced, the uncommitted end of
+ * the ledger could not be read. Later than 1cb44a8a, which says E_MEMORY_UNCERTAIN for it, as for everything else: that
+ * stays the operator's, and no text is read to tell it apart.
+ */
+const LEDGER_UNREADABLE = 'E_PUBLICATION_LEDGER_UNREADABLE';
+
+/** Whether the answer is that code, for this very operation, in its whole form. Its texts are never compared. */
+function metUnreadableRow(said: Fields | null, operationId: string): boolean {
+  return hasExactly(said, ['error', 'effect', 'operation_id', 'message', 'way_out']) && said.error === LEDGER_UNREADABLE &&
+    said.effect === 'uncertain' && said.operation_id === operationId &&
+    typeof said.message === 'string' && typeof said.way_out === 'string';
+}
+
 /** True when a `tools/list` inventory shows the publication contract. */
 export function okfyTakesPublication(tools: unknown): boolean {
   if (!Array.isArray(tools)) return false;
@@ -284,7 +308,7 @@ export function linkPublications(
   listTools: () => Promise<unknown>,
   journalOf: PublicationJournalSource,
   ledgerBeforeWrite: LedgerBeforeWrite = async () => null,
-): { write: CallTool; client: PublicationClient } {
+): { write: PublishingCall; client: PublicationClient } {
   const supported = async () => okfyTakesPublication(await listTools());
   /** The attempts this client was given; an intent for any other is not stored. */
   const mine = new Set<string>();
@@ -311,7 +335,7 @@ export function linkPublications(
   /** A definite refusal with no OKFy code (okfy.ts reads one without `effect` as uncoded). */
   const nothingPublished = (message: string) => JSON.stringify({ error: 'not-published', message });
 
-  const write: CallTool = async (tool, input) => {
+  const write: PublishingCall = async (tool, input, mayStillSend = () => true) => {
     const operationId = String(input.operation_id);
     const journal = journalOf();
     if (!journal) return nothingPublished('the memory store is not open; nothing was sent');
@@ -323,6 +347,8 @@ export function linkPublications(
     }
     if (!takes) return nothingPublished('the connected OKFy does not publish by Git refs; nothing was sent');
     const stands = await ledgerBeforeWrite().catch(() => 'ledger-unknown');
+    // The look may have waited for seconds. From here to the send nothing is awaited.
+    if (stands === null && !mayStillSend()) return nothingPublished('the Review was withdrawn ahead of this write; nothing was sent');
     const attempt = randomUUID();
     try {
       journal.open(attempt, operationId);
@@ -355,14 +381,17 @@ export function linkPublications(
       let said: Fields | null = null;
       try { said = fields(JSON.parse(answer)); } catch { /* no answer at all: uncertain */ }
       const { error, effect, persisted, message } = said ?? {};
-      const refused = typeof error === 'string' && error !== '' && error !== 'E_MEMORY_UNCERTAIN' && persisted !== true &&
-        (effect === undefined || effect === 'refused');
+      const refused = typeof error === 'string' && error !== '' && error !== 'E_MEMORY_UNCERTAIN' && error !== LEDGER_UNREADABLE &&
+        persisted !== true && (effect === undefined || effect === 'refused');
       if (refused || (said && !error && effect === 'no-op')) {
         journal.withdraw(attempt);
         return refused ? answer : nothingPublished('the page is already as requested');
       }
       // About the bundle, not about this attempt: it still stops the plan.
-      journal.withdraw(attempt, error === 'E_MEMORY_UNCERTAIN' && EPOCH_REFUSALS.includes(String(message)) ? 'epoch-stale' : 'uncertain');
+      journal.withdraw(attempt, error === 'E_MEMORY_UNCERTAIN' && EPOCH_REFUSALS.includes(String(message)) ? 'epoch-stale'
+        : metUnreadableRow(said, operationId) ? 'ledger-met' : 'uncertain');
+      // Also in a form that is not the known one, that code is no refusal.
+      if (error === LEDGER_UNREADABLE) throw new Error('OKFy could not read the uncommitted end of the memory ledger');
       if (error) return answer;
       throw new Error('OKFy reported a write that it did not announce');
     }

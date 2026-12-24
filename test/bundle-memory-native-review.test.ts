@@ -11106,6 +11106,49 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
       return { h, clock, reopen, gap, timeline };
     }
 
+    for (const withdrawal of ['none', 'quiesce', 'over-budget turn'] as const) {
+      test(`gitPublication, late Review: ${withdrawal === 'none' ? 'nothing happens' : withdrawal} while its first write waits for the memory ledger`, async () => {
+        const { h, clock, gap } = await gapScene();
+        // The client stands in for the one of publication-link.ts: it waits, asks, and only then sends.
+        const { memory } = h.review;
+        const send = memory.write.bind(memory);
+        const quiesced = h.coordinator.isHostQuiesced.bind(h.coordinator);
+        const asked: boolean[] = [];
+        let first = true;
+        memory.publications = { supported: async () => true, lost: () => false } as unknown as NonNullable<typeof memory.publications>;
+        memory.write = async (...args) => {
+          await new Promise((r) => setTimeout(r, 50));
+          if (first && withdrawal === 'quiesce') h.coordinator.isHostQuiesced = () => true;
+          // What select() does for a turn whose window needs the Review slot.
+          if (first && withdrawal === 'over-budget turn') (h.strategy as unknown as { v1LateYield(): void }).v1LateYield();
+          first = false;
+          asked.push(args[8]!());
+          if (!asked.at(-1)) throw new OkfyWriteRefusedError(args[4]!, 'nothing was sent');
+          return send(...args);
+        };
+        const LATER = CORRECTED + 'Before that Ada had named Tuesdays.\n';
+        const before = h.review.writes.length;
+        const plan = () => h.scripted.lateReplies.push(lookupMeet, planMeet(h, LATER, { handoff: 'Ada named Tuesdays; corrected later.' }));
+        plan();
+        await idleTick(h, clock);
+        if (withdrawal !== 'none') {
+          expect([asked, h.review.writes.length, h.review.noteBody(MEET)]).toEqual([[false], before, CORRECTED]);
+          expect(lateStatus(h)).toEqual({ last: { gap: gap.ordinal, outcome: 'withdrawn',
+            code: withdrawal === 'quiesce' ? 'host-quiesced' : 'ordinary-priority' }, tried: [] });
+          expect([h.coordinator.hasUnreconciledWrite(), h.strategy.getState().reviewWriteJournal ?? null]).toEqual([false, null]);
+          expect(h.strategy.getV1Timeline().some((e) => e.kind === 'credited' && e.late !== undefined)).toBe(false);
+          h.coordinator.isHostQuiesced = quiesced;
+          plan();
+          clock.now += 1_000_000;
+          await idleTick(h, clock);
+        }
+        // Sent once, by a pass that nothing withdrew, and recorded.
+        expect([asked.at(-1), h.review.writes.length, h.review.noteBody(MEET)]).toEqual([true, before + 1, LATER]);
+        expect(lateStatus(h).last).toEqual({ gap: gap.ordinal, outcome: 'recorded' });
+        await h.fw.stop();
+      }, 120_000);
+    }
+
     test('v1IdleReview.fold: a Gap Review that changes nothing writes its record already folded, unless it carries a "For core:" part or is incomplete', async () => {
       const FILES = { ...LATE, v1TimelineFiles: true, v1IdleReview: { fold: true } };
       const HANDOFF = 'Decided: Ada named Tuesdays for the weekly meeting.\nOpen: nothing.\nLast: the meeting day.';
