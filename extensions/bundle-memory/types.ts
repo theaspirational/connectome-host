@@ -333,7 +333,8 @@ export interface NativeReviewConfig {
   v1GapReviewModel?: string;
   v1GapReviewProvider?: string;
   /**
-   * The most bytes (UTF-8, frontmatter included) one notes/ or core/ page may have when an ordinary or idle
+   * The most bytes (UTF-8, frontmatter included, the okf_id, generated and Review evidence fields OKFy adds
+   * excepted: note-size.ts) one notes/ or core/ page may have when an ordinary or idle
    * Review writes it (positive integer, 512 to 262144; omitted: no limit beyond the Host's 262144). A plan with
    * a longer notes/ or core/ update is refused before any write, with a correction round that asks for one
    * current page per topic under the limit and the rest moved to its own page. Despite its name the limit covers

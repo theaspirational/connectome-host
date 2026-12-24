@@ -37,6 +37,7 @@ import type { BundleMemoryCoordinator } from './coordinator.js';
 import { buildAtomicUnits } from './cut-planner.js';
 import { noteId, noteTree } from './notes-scope.js';
 import { continuationCreate, linkedConceptIds, unlinkedCreate } from './notes-structure.js';
+import { noteBytes } from './note-size.js';
 import { noteSplitFault } from './note-split.js';
 import { pageDateFault } from './frontmatter-dates.js';
 import {
@@ -2909,7 +2910,7 @@ export interface ReviewTreeAnswer {
 export const IDLE_FOLD_TASK_TIMELINE_PAGES = 10;
 export const IDLE_FOLD_TASK_OVERSIZED_PAGES = 10;
 export const IDLE_FOLD_TASK_MAX_READS = 200;
-/** v1IdleReview.fold with maxNoteBytes: the most notes/ page sizes one task list takes from disk metadata (no byte read). */
+/** v1IdleReview.fold with maxNoteBytes: the most notes/ pages one task list measures on disk (metadata; a head when over the limit). */
 export const IDLE_FOLD_TASK_MAX_SIZE_CHECKS = 500;
 
 /**
@@ -2989,11 +2990,11 @@ export interface IdleFoldTaskPlan {
  * any size is gone round in passes of at most IDLE_FOLD_TASK_MAX_READS heads: no page waits behind 200 folded ones.
  *
  * Oversized pages (only with maxNoteBytes): notes/ pages outside the timeline over it, largest first, at most
- * IDLE_FOLD_TASK_OVERSIZED_PAGES, with their sizes in bytes. A size is the listing's where it reports one; otherwise,
- * with `sizeOf`, the file's size on disk from its metadata (no byte of it read), for at most
- * IDLE_FOLD_TASK_MAX_SIZE_CHECKS pages a pass, from the first ID after `cursor.sizes` and wrapping. A page with no
- * known size is never listed and never estimated. Without `sizeOf` only listed sizes count (the pinned OKFy listing
- * reports none).
+ * IDLE_FOLD_TASK_OVERSIZED_PAGES, with their sizes in bytes. A listed size is of the raw file, so it only settles a
+ * page within the limit. With `sizeOf` (the size as the limit counts it, note-size.ts) every other page, unsized or
+ * listed over the limit, is measured by it, at most IDLE_FOLD_TASK_MAX_SIZE_CHECKS pages a pass, from the first ID
+ * after `cursor.sizes` and wrapping. A page with no known size is never listed and never estimated. Without `sizeOf`
+ * the listed sizes are taken as given (the pinned OKFy listing reports none).
  *
  * When the list is not empty and a scan did not cover the whole listing this pass, or the listing says it is not
  * the whole bundle, the list says so (idleFoldTasksScan, idleFoldTasksSizeScan, idleFoldTasksIncomplete): what was
@@ -3034,12 +3035,13 @@ export function planIdleFoldTasks(
   let listed: string[] = [];
   if (maxNoteBytes !== undefined) {
     const notes = listing.concepts.filter((c) => c.id.startsWith('notes/') && !c.id.startsWith('notes/timeline/')).sort(byId);
-    const known: Array<{ id: string; bytes: number }> = notes.filter((c) => c.bytes !== undefined).map((c) => ({ id: c.id, bytes: c.bytes! }));
-    const unsized = notes.filter((c) => c.bytes === undefined);
+    const settled = (c: ReviewListedConcept) => c.bytes !== undefined && (!scan.sizeOf || c.bytes <= maxNoteBytes);
+    const known: Array<{ id: string; bytes: number }> = notes.filter(settled).map((c) => ({ id: c.id, bytes: c.bytes! }));
+    const unsettled = notes.filter((c) => !settled(c));
     let checked = known.length;
-    if (scan.sizeOf && unsized.length > 0) {
+    if (scan.sizeOf && unsettled.length > 0) {
       const sizeOf = scan.sizeOf;
-      const sizeScan = rotatingScan(unsized, cursor?.sizes, IDLE_FOLD_TASK_MAX_SIZE_CHECKS, (page) => {
+      const sizeScan = rotatingScan(unsettled, cursor?.sizes, IDLE_FOLD_TASK_MAX_SIZE_CHECKS, (page) => {
         let bytes: number | null;
         try {
           bytes = sizeOf(page.id);
@@ -3103,7 +3105,7 @@ export function buildIdleFoldTaskList(
 /**
  * v1IdleReview.fold: the task list of this idle pass (planIdleFoldTasks), or null; a listing that fails is no list.
  * Heads and sizes come from the local bundle (BundleStore.conceptHead: at most a frontmatter's worth of bytes read;
- * conceptFileBytes: metadata only). The cursor is read from `idleScan` and the next one saved there before the pass
+ * conceptNoteBytes: metadata, and such a head for a page over the limit on disk). The cursor is read from `idleScan` and the next one saved there before the pass
  * goes on, whatever the pass then does, so a pass that fails or is withdrawn still moves the scan on and a restart
  * resumes it. A cursor that cannot be read starts the scans at the first ID; one that cannot be saved leaves the
  * stored one (a later pass reads those pages again: nothing is skipped).
@@ -3133,7 +3135,7 @@ async function idleFoldTaskList(
   try {
     plan = planIdleFoldTasks(listing, (id) => coordinator.store.conceptFrontmatter(id), maxNoteBytes, p, {
       cursor,
-      ...(maxNoteBytes !== undefined ? { sizeOf: (id: string) => coordinator.store.conceptFileBytes(id) } : {}),
+      ...(maxNoteBytes !== undefined ? { sizeOf: (id: string) => coordinator.store.conceptNoteBytes(id, maxNoteBytes) } : {}),
     });
   } catch (err) {
     console.warn(`[bundle-memory] idle task list not built: ${err instanceof Error ? err.message : String(err)}`.slice(0, 300));
@@ -3175,9 +3177,10 @@ function splitCorrectionText(code: string, fault: string | undefined, roundsLeft
 
 /** Host scope lines appended to the native (non-itinerary) protocol. Recipe key: prompts.planScope. */
 /**
- * nativeReview.maxNoteBytes: the first notes/ or core/ update of a plan over the limit, as its index. An update of a
+ * nativeReview.maxNoteBytes: the first notes/ or core/ update of a plan over the limit, as its index; bytes are counted
+ * without the fields OKFy adds (note-size.ts). An update of a
  * page that is already over the limit is let through when it makes the page smaller than it is now (`currentBytes`:
- * the page's size as this pass read it whole, or undefined), so a long page can be cut down in steps; one that keeps
+ * the page's size as this pass read it whole, counted the same way, or undefined), so a long page can be cut down in steps; one that keeps
  * its size or grows it, and every create, keeps the limit.
  */
 export function oversizedNoteUpdate(
@@ -3188,7 +3191,7 @@ export function oversizedNoteUpdate(
   if (maxNoteBytes === undefined) return -1;
   return updates.findIndex(({ path, mode, content }) => {
     if (!(path.startsWith('notes/') || path.startsWith('core/'))) return false;
-    const bytes = Buffer.byteLength(content, 'utf8');
+    const bytes = noteBytes(content);
     if (bytes <= maxNoteBytes) return false;
     const before = mode === 'update' ? currentBytes?.(path) : undefined;
     return !(before !== undefined && bytes < before);
@@ -5072,7 +5075,7 @@ async function runReadBeforeWriteReview(params: {
       // A page already over the limit may shrink: its size is the one this pass read whole with "shows".
       const shownBytes = (path: string): number | undefined => {
         const shown = shownById.get(path);
-        return shown?.exists && !shown.truncated && typeof shown.content === 'string' ? Buffer.byteLength(shown.content, 'utf8') : undefined;
+        return shown?.exists && !shown.truncated && typeof shown.content === 'string' ? noteBytes(shown.content) : undefined;
       };
       if (oversizedNoteUpdate(step.updates, maxNoteBytes, shownBytes) >= 0) {
         if (correctable(round)) {

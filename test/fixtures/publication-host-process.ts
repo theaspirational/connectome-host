@@ -211,7 +211,7 @@ passes.startReviewPass = (mode, ctx, ...rest) => startReviewPass(mode, untimed =
   },
 }) }, ...rest);
 /** The model of one Review pass: it reads each page it will write, then plans from what it was shown. No updates: nothing durable. */
-function script(updates: Update[]) {
+function script(updates: Update[], skipped?: { page: string; reason: string }) {
   if (updates.length === 0) {
     adapter.reviewReplies.push(() => [{ type: 'text', text: JSON.stringify({ action: 'no_change', summary: 'Nothing durable.', candidates: [] }) }]);
     return;
@@ -228,7 +228,7 @@ function script(updates: Update[]) {
         const shown = shows.find(s => s.id === u.path)!;
         if ('destination' in u) return { ...u, mode: 'move', baseSha256: shown.sha256 };
         return shown.exists ? { ...u, mode: 'update', baseSha256: shown.sha256 } : { ...u, mode: 'create', baseSha256: 'absent' };
-      }) }) }];
+      }), ...(skipped ? { split_skipped: skipped } : {}) }) }];
     },
   );
 }
@@ -253,7 +253,7 @@ const commands: Record<string, (c: any) => Promise<unknown>> = {
   /** Arms `point`. */
   at: async ({ statuses, act, file }) => { point = { statuses, act, file }; return null; },
   /** What the model says in the next Review, whoever starts it: for a Host whose AF timer runs (PUBLICATION_HOST_MAINTENANCE_MS). */
-  arm: async ({ updates }) => { script(updates); return null; },
+  arm: async ({ updates, skipped }) => { script(updates, skipped); return null; },
   untime: async ({ at }) => { untimed = at; return null; },
   say: async ({ text }) => { adapter.full = true; fw.pushEvent({ type: 'external-message', source: 'test', content: text } as unknown as ProcessEvent); await fw.runUntilIdle(); return observe(); },
   /** One maintenance tick, as the framework's timer makes it, with what the model says if a Review starts. */

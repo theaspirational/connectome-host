@@ -162,7 +162,7 @@ export function parseLegacyReviewProvenanceRef(ref: string): ReviewProvenanceEnt
  * the single space PyYAML broke the line at; `''` is one quote. Anything
  * else (a blank line, a tab, text after the closing quote) is null.
  */
-function decodeSingleQuoted(first: string, continuation: readonly string[]): string | null {
+export function decodeSingleQuoted(first: string, continuation: readonly string[]): string | null {
   let raw = first;
   for (const line of continuation) {
     const t = line.replace(/^ +/, '');
@@ -235,7 +235,7 @@ const UNSAFE_FRONTMATTER_CHAR = /[\t\r\u0085\u2028\u2029\ufeff]/;
  * and a mapping it dumps cannot repeat a key); pinned OKFy's own reader
  * refuses a duplicate key outright.
  */
-function emittedTopLevelKeys(lines: readonly string[]): { key: string; line: number }[] | null {
+export function emittedTopLevelKeys(lines: readonly string[]): { key: string; line: number }[] | null {
   const keys: { key: string; line: number }[] = [];
   const seen = new Set<string>();
   let open: "'" | '"' | null = null;

@@ -10,6 +10,7 @@ import {
   readSync,
   realpathSync,
 } from 'node:fs';
+import { okfyAddedBytes } from './note-size.js';
 import { createHash } from 'node:crypto';
 import { spawnSync } from 'node:child_process';
 import { isUtf8 } from 'node:buffer';
@@ -299,6 +300,19 @@ export class BundleStore {
     const stat = lstatSync(real);
     if (!stat.isFile()) throw new Error(`Bundle path is not a regular file: ${conceptId}.md`);
     return stat.size;
+  }
+
+  /**
+   * nativeReview.maxNoteBytes: a notes/ concept's size as that limit counts it (note-size.ts). A file within `limit`
+   * on disk gives its disk size, from metadata alone. A larger one has its head read (conceptHead's bound, never the
+   * file) and the fields OKFy added taken off; a head with no whole frontmatter block takes nothing off. Null when the
+   * file is absent. Throws as conceptHead does.
+   */
+  conceptNoteBytes(conceptId: string, limit: number): number | null {
+    const size = this.conceptFileBytes(conceptId);
+    if (size === null || size <= limit) return size;
+    const head = this.conceptHead(conceptId);
+    return head === null ? null : head.bytes - okfyAddedBytes(head.frontmatter ?? '');
   }
 
   /** The real path of a regular file inside the bundle, or null when it does not exist. Throws on a symlink, an escape or a non-file. */

@@ -9896,6 +9896,9 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
           const s = await foldScene({ ...FOLD, maxNoteBytes: limit });
           const { h } = s;
           h.review.seed(PAGE, BEFORE);
+          // The list takes a listed size over the limit again from the file (note-size.ts), so the page is on disk too.
+          mkdirSync(join(h.dir, 'bundle', 'notes'), { recursive: true });
+          writeFileSync(join(h.dir, 'bundle', `${PAGE}.md`), BEFORE);
           h.review.memory.list = async () => ({ concepts: [{ id: PAGE, title: 'Harbor', bytes: Buffer.byteLength(h.review.noteBody(PAGE)) }] });
           const show = h.review.memory.show.bind(h.review.memory);
           h.review.memory.show = async (id, o) => (id === TIDES ? { id, exists: false, truncated: false } : show(id, o));

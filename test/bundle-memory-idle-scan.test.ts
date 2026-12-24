@@ -188,12 +188,16 @@ describe('idle task list: oversized pages from honest sizes', () => {
     expect(lines[1]).toBe('notes/ pages over 4000 bytes, largest first (3 listed); split each into topic pages:');
     expect(lines.slice(2, 5)).toEqual([`- ${notes(4)}: 12000 bytes`, `- ${notes(1)}: 9000 bytes`, `- ${notes(3)}: 4001 bytes`]);
     expect(lines[5]).toBe('notes/ page sizes checked for this list: 4 of 6; the others were not checked.');
-    // The timeline is never sized; a listed size is used as it is.
+    // The timeline is never sized.
     expect(asked).not.toContain(tl(1));
     expect(plan.sizes).toEqual({ total: 6, checked: 4, oversized: 3 });
-    const listedSize = planIdleFoldTasks({ concepts: [concept(notes(1), 'x', 5000)] }, () => null, 4000, DEFAULT_REVIEW_PROMPTS,
+    // A listed size is of the raw file: within the limit it settles the page, over it the page is measured (note-size.ts).
+    const within = planIdleFoldTasks({ concepts: [concept(notes(1), 'x', 4000)] }, () => null, 4000, DEFAULT_REVIEW_PROMPTS,
       { sizeOf: () => { throw new Error('not asked'); } });
-    expect(listedSize.text).toContain(`- ${notes(1)}: 5000 bytes`);
+    expect(within.sizes).toEqual({ total: 1, checked: 1, oversized: 0 });
+    const over = planIdleFoldTasks({ concepts: [concept(notes(1), 'x', 5000)] }, () => null, 4000, DEFAULT_REVIEW_PROMPTS,
+      { sizeOf: () => 4500 });
+    expect(over.text).toContain(`- ${notes(1)}: 4500 bytes`);
   });
 
   test('size checks are bounded a pass and go round the listing with their own cursor', () => {

@@ -8,6 +8,7 @@
  * the lines, blank lines or code fences, the heading a line now stands under, what a pronoun or "see above" now
  * points at, added lines, or links into the old page's #sections from other pages.
  */
+import { noteBytes } from './note-size.js';
 import { linkedConceptIds } from './notes-structure.js';
 
 /** One page of a plan. `before`: its text as this pass read it in full; null for a page the plan creates. */
@@ -79,7 +80,7 @@ export function noteSplitFault(oversized: readonly SplitPage[], written: readonl
     counts(lacking(parts(page.after).body, page.before === null ? [] : parts(page.before).body))]));
   for (const page of oversized) {
     if (page.before === null) return `${page.id} was not read in full`;
-    if (Buffer.byteLength(page.after, 'utf8') >= Buffer.byteLength(page.before, 'utf8')) return `${page.id} does not get smaller`;
+    if (noteBytes(page.after) >= noteBytes(page.before)) return `${page.id} does not get smaller`;
     const before = parts(page.before);
     const after = parts(page.after);
     const front = lacking(keptFront(before.front), after.front).length;

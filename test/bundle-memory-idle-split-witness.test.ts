@@ -128,6 +128,22 @@ describe.skipIf(!HAS_OKFY)('Idle split of an oversized note, real Host, Chronicl
     await host.stop();
   }, 180_000);
 
+  test('at a limit between the planned and the stored sizes, the next pass lists neither split page', async () => {
+    const limit = 1_600;
+    w.env.PUBLICATION_HOST_NATIVE = JSON.stringify({ ...JSON.parse(w.env.PUBLICATION_HOST_NATIVE!), maxNoteBytes: limit });
+    const host = await w.startHost({ idle: true });
+    let seen = await w.review(host, 'harbor', SPLIT) as Observed;
+    expect(seen).toMatchObject({ outcomes: ['credited'], stop: null, planHeld: false });
+    const stored = [w.read(`${PAGE}.md`), w.read(`${TIDES}.md`)].map(text => Buffer.byteLength(text));
+    console.log(`limit ${limit}: planned ${Buffer.byteLength(AFTER)} and ${Buffer.byteLength(NEW_PAGE)}, on disk ${stored}`);
+    for (const planned of [AFTER, NEW_PAGE]) expect(Buffer.byteLength(planned)).toBeLessThanOrEqual(limit);
+    for (const bytes of stored) expect(bytes).toBeGreaterThan(limit);
+    seen = await w.review(host, 'again', []) as Observed;
+    expect(seen).toMatchObject({ outcomes: ['credited', 'credited'], stop: null, planHeld: false });
+    expect(seen.oversized).toEqual([`- ${PAGE}: ${Buffer.byteLength(BEFORE)} bytes`]);
+    await host.stop();
+  }, 180_000);
+
   test('the Host lost after the first staged step: nothing of the split, no credit, and after the restart it lands once', async () => {
     let host: Host = await w.startHost({ idle: true });
     const ready = host.ready as Observed;
@@ -185,6 +201,46 @@ describe.skipIf(!HAS_OKFY)('Idle split of an oversized note, real Host, Chronicl
     expect(seen.attempts.map(a => a.operationId)).toEqual([op]);
     // One published operation in all of the repository's history: nothing of the lost plan was sent again.
     expect(lines(w.git('log', '--all', '--format=%(trailers:key=Okfy-Operation,valueonly)')).filter(Boolean)).toEqual([op]);
+    await host.stop();
+  }, 180_000);
+
+  test('a split that fits only without the fields OKFy adds is not listed again, and its page can still be written', async () => {
+    // Multibyte text, and body lines that look like the added fields: all of it is the pages' own.
+    const extra = (name: string) => [`Fictional café — naïve 🦆 ${name} ledger.`, 'okf_id: 00000000-0000-4000-8000-000000000000',
+      'generated:', '  by: memory-review/1', 'evidence:'];
+    const moved = [...MOVED, ...extra('tide')];
+    const before = [...KEPT, ...extra('berth'), '', ...moved].join('\n');
+    const after = doc('harbor', [...KEPT, ...extra('berth'), '', 'Tides are on [their own page](harbor-tides.md).'].join('\n'));
+    const added = doc('harbor-tides', moved.join('\n'));
+    const limit = Math.max(Buffer.byteLength(after), Buffer.byteLength(added)) + 8;
+    // The control: its own text is over the limit.
+    const reef = 'notes/reef';
+    w.seed({ [PAGE]: before, [reef]: Array.from({ length: 60 }, (_, n) => `Fictional reef record ${n + 1}: 🪸 ${extra('reef')[1]}`).join('\n') });
+    w.env.PUBLICATION_HOST_NATIVE = JSON.stringify({ ...JSON.parse(w.env.PUBLICATION_HOST_NATIVE!), maxNoteBytes: limit });
+    const listed = (id: string) => `- ${id}: ${Buffer.byteLength(w.read(`${id}.md`))} bytes`;
+    const first = [listed(PAGE), listed(reef)].sort();
+
+    const host = await w.startHost({ idle: true });
+    let seen = await w.review(host, 'harbor', [{ path: PAGE, content: after }, { path: TIDES, content: added }]) as Observed;
+    expect(seen).toMatchObject({ outcomes: ['credited'], stop: null, planHeld: false });
+    expect([...seen.oversized].sort()).toEqual(first);
+    const stored = [w.read(`${PAGE}.md`), w.read(`${TIDES}.md`)];
+    holds(stored[0]!, after);
+    holds(stored[1]!, added);
+    console.log(`near limit ${limit}: planned ${Buffer.byteLength(after)} and ${Buffer.byteLength(added)}, on disk ${stored.map(t => Buffer.byteLength(t))}`);
+    for (const text of stored) expect(Buffer.byteLength(text)).toBeGreaterThan(limit);
+
+    // The next pass writes a split page back as it is stored, added fields and all, and says why the control stays.
+    const changed = stored[1]!.replace('06:10', '06:20');
+    await host.send('arm', { updates: [{ path: TIDES, content: changed }], skipped: { page: reef, reason: 'Synthetic control.' } });
+    await host.say('again');
+    await host.reviewed(2);
+    seen = await host.settled() as Observed;
+    console.log(`next pass: outcomes ${JSON.stringify(seen.outcomes)}; listed over both passes ${JSON.stringify(seen.oversized)}`);
+    // Each line once: a second list naming a split page would have added a line.
+    expect([...seen.oversized].sort()).toEqual(first);
+    expect(seen).toMatchObject({ outcomes: ['credited', 'credited'], stop: null, planHeld: false });
+    expect(bodyOf(w.read(`${TIDES}.md`))).toBe(bodyOf(changed));
     await host.stop();
   }, 180_000);
 });
