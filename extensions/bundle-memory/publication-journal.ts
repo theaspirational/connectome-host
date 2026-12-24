@@ -298,6 +298,9 @@ export class PublicationJournal {
 
   get(attempt: string): PublicationAttempt | undefined { return this.attempts.get(attempt); }
 
+  /** Whether OKFy ever announced a publication of this session, whatever became of it. */
+  announced(): boolean { return [...this.attempts.values()].some(a => a.intent !== null); }
+
   /** The latest attempt opened. */
   last(): PublicationAttempt | undefined { return [...this.attempts.values()].at(-1); }
 

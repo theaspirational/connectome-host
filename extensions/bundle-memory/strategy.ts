@@ -15,7 +15,7 @@ import {
 import { createHash } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 import { inventoryDifference, MEMORY_LEDGER, orderCoreFiles, snapshot } from './bundle-store.js';
-import type { InitialBaselineState } from './initial-baseline.js';
+import type { InitialBaselineResult, InitialBaselineState } from './initial-baseline.js';
 import { acceptInitialBaseline } from './initial-baseline.js';
 import { planRequestSha256, PublicationJournal, type PublicationAttempt, type PublicationContradiction } from './publication-journal.js';
 import {
@@ -811,7 +811,15 @@ export function storedStateFault(raw: PersistedBundleStrategyState, currentSeque
     return 'Invalid stored v1 timeline record';
   if (!validOwnerAdoptions(raw.ownerAdoptions, raw.activeGeneration.gen))
     return 'Invalid stored owner adoption record';
+  if (!validConfirmedMain(raw.confirmedMain))
+    return 'Invalid stored first confirmed version';
   return null;
+}
+
+function validConfirmedMain(value: unknown): boolean {
+  if (value === undefined) return true;
+  return isPlainObject(value) && exactKeys(value, ['branch', 'commit', 'tree']) && typeof value.branch === 'string' && value.branch !== '' &&
+    [value.commit, value.tree].every(id => typeof id === 'string' && /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(id));
 }
 
 function defaultState(core: CoreSnapshot, dnaSha256: string): PersistedBundleStrategyState {
@@ -5058,11 +5066,87 @@ export class BundleMemoryStrategy implements ContextStrategy {
    */
   private async ledgerHold(gone: () => boolean): Promise<PublicationHoldCode | null> {
     if (!this.coordinator.reviewMemory?.publications) return this.liftLedgerStop();
-    const left = await this.settleLedger(gone, fault => { this.stopForPublications(fault); });
+    let left = await this.settleLedger(gone, fault => { this.stopForPublications(fault); });
     if (gone()) return null;
+    if (left === null && this.beforeFirstPublication()) {
+      left = await this.confirmFirstMain(gone);
+      if (gone()) return null;
+    }
     if (left === null) return this.liftLedgerStop();
     this.stopForPublications(left);
     return left;
+  }
+
+  /** No publication of this session was ever announced: only the first confirmed version says which memory it goes on from. */
+  private beforeFirstPublication(): boolean {
+    return this.coordinator.publications?.announced() === false;
+  }
+
+  /**
+   * gitPublication, ahead of the first publication, with no hold and a settled ledger: the bundle as this session finds it is
+   * validated whole (initial-baseline.ts) and noted once as its first confirmed version (`confirmedMain`). Nothing else of the
+   * state and no byte of the bundle changes. A Host that ends before the note is stored does the same at its next start.
+   * Null: it is confirmed. Otherwise nothing is noted, and Review writes stay stopped until a later look finds it valid.
+   */
+  private async confirmFirstMain(gone: () => boolean): Promise<PublicationHoldCode | null> {
+    const store = this.coordinator.store;
+    let ledger: PublicationLedger | null = null;
+    if (this.state.confirmedMain === undefined) {
+      ledger = await this.observeLedger();
+      if (gone()) return null;
+      if (!ledger) return 'ledger-unknown';
+    }
+    let first: NonNullable<PersistedBundleStrategyState['confirmedMain']>;
+    try {
+      const fault = this.firstMainFault();
+      if (fault !== null) throw new Error(fault);
+      if (this.state.confirmedMain !== undefined) return null;
+      const result = this.validateMain(this.checkedOutBranch(), store.gitHead(), this.state, ledger);
+      if (result.status !== 'accepted') throw new Error(`${result.status}:${result.code}`);
+      const { branch, commit, tree } = result.baseline;
+      first = { branch, commit, tree };
+    } catch (err) {
+      this.coordinator.recordReconcileDiagnostic('main-not-validated', err);
+      return 'main-not-validated';
+    }
+    const prev = this.state;
+    try {
+      this.state = { ...prev, confirmedMain: first };
+      this.persistState();
+      this.store!.sync();
+      return null;
+    } catch (err) {
+      this.state = prev;
+      this.coordinator.recordReconcileDiagnostic('save-failed', err);
+      return 'save-failed';
+    }
+  }
+
+  /** The branch the bundle's symbolic HEAD names; throws where it names none. */
+  private checkedOutBranch(): string {
+    const { status, stdout } = this.coordinator.store.gitAnswer(['symbolic-ref', '-q', 'HEAD']);
+    const ref = stdout.toString('utf8').replace(/\n$/, '');
+    if (status !== 0 || !ref.startsWith('refs/heads/')) throw new Error('refused:not-on-branch');
+    return ref.slice('refs/heads/'.length);
+  }
+
+  /**
+   * What contradicts a first confirmed version before this session published anything, or null: a publication in the bundle
+   * that this session did not make, or, once the version is noted, a branch that is another one or lost that commit.
+   * Later commits on top of it are no contradiction: OKFy checks each write against what is there.
+   */
+  private firstMainFault(): string | null {
+    const store = this.coordinator.store;
+    const read = (...args: string[]): string => {
+      const { status, stdout, stderr } = store.gitAnswer(args);
+      if (status !== 0 || stderr !== '') throw new Error('unavailable:git-unavailable');
+      return stdout.toString('utf8').trim();
+    };
+    if (read('for-each-ref', '--format=%(objectname)', 'refs/okfy/epoch') !== '') return 'refused:published-by-another';
+    const noted = this.state.confirmedMain;
+    if (noted === undefined) return null;
+    if (this.checkedOutBranch() !== noted.branch) return 'refused:not-on-branch';
+    return read('rev-list', '--first-parent', 'HEAD').split('\n').includes(noted.commit) ? null : 'refused:main-diverged';
   }
 
   /** What of the ledger is left against a write, after OKFy settled what it can: at most two requests, a second only where the first changed nothing. */
@@ -5098,9 +5182,14 @@ export class BundleMemoryStrategy implements ContextStrategy {
     const ledger = await this.observeLedger(wait);
     if (gone()) return 'ledger-unknown';
     const fault = ledgerFault(ledger);
-    if (fault === null || !isLedgerMendable(fault)) return fault;
-    const left = await this.settleLedger(gone, () => {}, wait);
-    return gone() ? 'ledger-unknown' : left;
+    if (fault !== null && !isLedgerMendable(fault)) return fault;
+    if (fault !== null) {
+      const left = await this.settleLedger(gone, () => {}, wait);
+      if (gone()) return 'ledger-unknown';
+      if (left !== null) return left;
+    }
+    // The look before the Review confirms it; no plan is the first publication without that.
+    return this.beforeFirstPublication() && this.state.confirmedMain === undefined ? 'main-not-validated' : null;
   }
 
   /** The end of a look: the ledger was the last thing to stand against writes, unless main was rewritten while it was read. */
@@ -5123,19 +5212,25 @@ export class BundleMemoryStrategy implements ContextStrategy {
    */
   private mainFault(head: string, attempts: readonly string[], state: PersistedBundleStrategyState,
     ledger: PublicationLedger | null): string | null {
-    const store = this.coordinator.store;
     const [ref, ...others] = new Set(attempts.map(a => this.coordinator.publications?.get(a)?.intent?.ref));
     if (!ref?.startsWith('refs/heads/') || others.length > 0) return 'refused:branch-unproven';
+    const result = this.validateMain(ref.slice('refs/heads/'.length), head, state, ledger);
+    return result.status === 'accepted' ? null : `${result.status}:${result.code}`;
+  }
+
+  /** `branch` at `head`, with the ledger OKFy answered for, against the DNA pin, the working tree and `state` (initial-baseline.ts). Read-only. */
+  private validateMain(branch: string, head: string, state: PersistedBundleStrategyState,
+    ledger: PublicationLedger | null): InitialBaselineResult {
+    const store = this.coordinator.store;
     const tree = store.gitAnswer(['rev-parse', '--verify', `${head}^{tree}`]).stdout.toString('ascii').trim();
-    const result = acceptInitialBaseline({
+    return acceptInitialBaseline({
       // OKFy's earlier writers are excluded and this Host's is idle. A person at the repository is not, and need not
       // be: the check reads everything twice, and OKFy checks each later write against its own bases under its lock.
-      prior: { branch: ref.slice('refs/heads/'.length), commit: head, tree, writersExcluded: true },
+      prior: { branch, commit: head, tree, writersExcluded: true },
       bundle: store,
       state: { expect: 'existing', read: () => ({ registered: true, value: state, currentSequence: this.store!.currentSequence() }) },
       ledgerAnswered: commit => ledger !== null && ledgerIsOf(ledger, commit, store),
     });
-    return result.status === 'accepted' ? null : `${result.status}:${result.code}`;
   }
 
   /** The state with the stretch of an unclear plan as a gap, as far as no credit or gap covers it already. */

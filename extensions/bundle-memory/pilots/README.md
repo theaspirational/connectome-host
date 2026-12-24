@@ -689,6 +689,16 @@ clones that a killed process left there, and none whose lock is still held. The 
 copies of the memory. Before each plan, and again before it is published, the Host has OKFy
 settle a ledger row that a killed client left incomplete.
 
+Before a session's first publication, at the start with this option and again if that did not finish,
+the Host validates the branch that `HEAD` names as it finds it: the commit and its tree, the DNA pin,
+`core/` and the ledger on disk, and every stored generation against the branch's history. It then notes that
+version once in the stored memory state (`confirmedMain`: branch, commit, tree) and changes nothing else; an
+active and a different pending core, credit and gaps stay as they are, and no Review is run or repeated for
+it. Until it is noted no plan is sent. A detached `HEAD`, an unfinished Git operation, a generation outside
+the branch's history, a publication by another session, or later another branch or one that lost the noted
+commit keeps Review writes stopped (`main-not-validated`; the Host's stderr has the exact check) and is never
+reset or adopted; it is looked at again with a growing pause. Commits on top of the noted one are allowed.
+
 The hold of an interrupted publication is then reconciled by the Host
 itself, at start, before each Review, and again with a growing pause, by the same checks; a child that
 ended or did not answer is drained and replaced. Interruptions that repeat with

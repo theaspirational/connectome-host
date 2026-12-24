@@ -69,13 +69,14 @@ interface HostRun {
   look: { ahead: (() => Promise<unknown>) | null };
 }
 
-async function start(over: { env?: Record<string, string>; rows?: number; timeoutMs?: number } = {}): Promise<HostRun> {
+async function start(over: { env?: Record<string, string>; rows?: number; timeoutMs?: number; unlooked?: true } = {}): Promise<HostRun> {
   const coordinator = new BundleMemoryCoordinator(resolveBundleMemoryConfig({
     bundlePath: bundle, dnaSha256: readDnaManifest(bundle).sha256, gitPublication: true }));
   const notices: string[] = [];
   coordinator.bindRuntime('Synthetic', (kind, _agent, message) => { notices.push(`${kind}: ${message}`); });
   const strategy = new BundleMemoryStrategy(coordinator, 'synthetic-model');
-  const store = existsSync(storePath) ? JsStore.open({ path: storePath }) : JsStore.create({ path: storePath });
+  const first = !existsSync(storePath);
+  const store = first ? JsStore.create({ path: storePath }) : JsStore.open({ path: storePath });
   for (let i = 0; i < (over.rows ?? 0); i++) store.appendJson('synthetic-message', { text: `row ${i}` });
   const look: HostRun['look'] = { ahead: null };
   coordinator.reviewOpener = () => openReviewMemory({
@@ -88,6 +89,12 @@ async function start(over: { env?: Record<string, string>; rows?: number; timeou
   } });
   await strategy.initialize({ store, namespace: NS, messageStore: messages(store) } as never);
   coordinator.reviewMemory = await coordinator.reviewOpener();
+  // The first start of a session confirms the bundle ahead of any plan, as the module's start does. A later start looks where its case says so.
+  if (first && !over.unlooked) {
+    await strategy.releasePublications();
+    // That look's own request for a whole ledger is none of the case's.
+    rmSync(join(root, 'reconciliations'), { force: true });
+  }
   let stopped = false;
   const stop = async () => {
     if (stopped) return;
@@ -540,7 +547,7 @@ describe.skipIf(!HAS_OKFY)('gitPublication: evidence that does not settle it', (
   }, 60_000);
 
   test('a tools/list that fails once: refused as such, nothing sent, no stop, and the next plan goes through', async () => {
-    const h = await start();
+    const h = await start({ unlooked: true });
     interruptAt('list-fails');
     const refused = await reviewWrite(h, NOTE, page('Thursdays.'));
     expect(refused.effect).toBe('refused');

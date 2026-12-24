@@ -73,6 +73,8 @@ export async function startHost(w: World, over: { env?: Record<string, string>; 
   }, { journal: () => coordinator.publications, scratch: join(w.root, 'scratch'), ledgerBeforeWrite: async () => await coordinator.ledgerBeforeWrite?.() ?? null });
   await strategy.initialize({ store, namespace: 'plan', messageStore: { getAll: () => [] } } as never);
   coordinator.reviewMemory = await coordinator.reviewOpener();
+  // As the module does once the client is open: the first look, which confirms the bundle ahead of any plan.
+  await strategy.releasePublications();
   const inner = strategy as unknown as { saveReviewWriteJournal(j: ReviewWriteJournal | null): void; publicationRetry: { at: number } };
   let stopped = false;
   return {

@@ -2,8 +2,9 @@
  * Acceptance of a bundle's existing `main` as the initial confirmed baseline
  * (EQN70 A4.3).
  *
- * DORMANT: no Host start, recipe option, tool or route calls this. It is a
- * read-only check that returns a value. It writes no bundle byte, ref or
+ * Called only under `gitPublication` (strategy.ts, validateMain): at a start
+ * ahead of the session's first publication, and before a contradictory attempt
+ * is closed. It is a read-only check that returns a value. It writes no bundle byte, ref or
  * index, no memory state and no new store, and it activates, stages or
  * credits nothing: the active and the pending generation stay as stored, and
  * a pending one is still activated only by a real rollover.

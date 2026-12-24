@@ -4,7 +4,7 @@
 // Commands are JSON lines on stdin, answers are lines that start with "@@" on stdout. No provider, no network.
 import { extensionRequestHooks, isolateWith } from '../bundle-memory-host.js';
 import { createInterface } from 'node:readline';
-import { existsSync, writeFileSync } from 'node:fs';
+import { existsSync, readFileSync, unlinkSync, writeFileSync } from 'node:fs';
 import {
   AgentFramework, HistoryModule, resolveTimeZone, type Module, type ModuleContext, type ProcessEvent,
 } from '@animalabs/agent-framework';
@@ -88,7 +88,9 @@ const recipe = await loadRecipe(recipePath!);
 recipe.agent.provider = 'anthropic';
 recipe.agent.model = MODEL;
 const ext = recipe.extensions!['bundle-memory']!;
-ext.config = { ...ext.config, gitPublication: true, readBeforeWrite: { enabled: true },
+/** The Host as it was before Git publication: OKFy commits each write in place, and nothing of the new format is stored. */
+const IN_PLACE = process.env.PUBLICATION_HOST_IN_PLACE === '1';
+ext.config = { ...ext.config, gitPublication: !IN_PLACE, readBeforeWrite: { enabled: true },
   nativeReview: { enabled: true, v1Window: true, v1AutoStart: true, startHeadroomTokens: 500_000,
     ...(IDLE_REVIEWS ? { cacheTtlMs: 600_000, cacheTtlMarginMs: 1_000, v1EarlyStartPercent: 1, v1EarlyIdleMs: 200, v1IdleReview: { maxPlanUpdates: 8 } } : {}),
     ...JSON.parse(process.env.PUBLICATION_HOST_NATIVE ?? '{}') as object } };
@@ -108,6 +110,26 @@ const membrane = new Membrane(new LoggingProviderAdapter(adapter, `${storeDir}-c
   assistantParticipant: AGENT, registry: hostMembraneRegistry(),
 });
 registerPrivateAttemptView(membrane);
+/** This Host is lost (SIGKILL) at one point of noting the first confirmed version, the first time only: the file named here says which. */
+const lostAt = process.env.PUBLICATION_HOST_LOST_AT;
+if (lostAt && existsSync(lostAt)) {
+  const at = readFileSync(lostAt, 'utf8');
+  const lose = () => { writeFileSync(`${lostAt}.hit`, at); unlinkSync(lostAt); process.kill(process.pid, 'SIGKILL'); };
+  const inner = strategy as unknown as { persistState(): void; confirmFirstMain(gone: () => boolean): Promise<unknown>; state: { confirmedMain?: unknown } };
+  const [persist, confirm] = [inner.persistState.bind(strategy), inner.confirmFirstMain.bind(strategy)];
+  inner.persistState = () => {
+    const noting = inner.state.confirmedMain !== undefined;
+    if (noting && at === 'before-save') lose();
+    persist();
+    if (noting && at === 'before-sync') lose();
+  };
+  inner.confirmFirstMain = async gone => {
+    if (at === 'before-check') lose();
+    const answer = await confirm(gone);
+    if (at === 'after-sync') lose();
+    return answer;
+  };
+}
 const history = new HistoryModule();
 const coordinator = (bundleMod as unknown as { coordinator: BundleMemoryCoordinator }).coordinator;
 const outcomes: string[] = [];
@@ -208,12 +230,13 @@ function script(updates: Update[]) {
   );
 }
 const observe = () => {
-  const journal = coordinator.publications!;
+  // Null in place of Git publication (IN_PLACE).
+  const journal = coordinator.publications;
   const state = strategy.getState();
   return {
     pid: process.pid, outcomes, notices, reviews: adapter.reviews, ordinary: adapter.ordinary,
-    attempts: [...(journal as unknown as { attempts: Map<string, unknown> }).attempts.values()],
-    outstanding: journal.outstanding().length, fault: journal.fault,
+    attempts: journal ? [...(journal as unknown as { attempts: Map<string, unknown> }).attempts.values()] : [],
+    outstanding: journal?.outstanding().length ?? 0, fault: journal?.fault ?? null,
     stop: coordinator.getUnreconciledWrite(), planHeld: (state.reviewWriteJournal ?? null) !== null, paused: coordinator.isOrdinaryTurnsPaused(),
     reviewed: state.reviewedThroughSequence, gaps: state.v1Gaps ?? [], last: cm.getAllMessages().at(-1)?.sequence ?? 0,
     plan: state.reviewWriteJournal?.ops.map(op => ({ operationId: op.operationId, conceptId: op.conceptId, status: op.status })) ?? [],
@@ -253,6 +276,7 @@ const commands: Record<string, (c: any) => Promise<unknown>> = {
     return null;
   },
   observe: async () => observe(),
+  state: async () => strategy.getState(),
   stop: async () => { await fw.stop(); return null; },
 };
 const say = (value: unknown) => process.stdout.write(`@@${JSON.stringify(value)}\n`);

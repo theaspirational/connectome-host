@@ -1728,6 +1728,12 @@ export interface PersistedBundleStrategyState {
    * oldest first. Append-only audit; absent until the first adoption.
    */
   ownerAdoptions?: OwnerAdoptionRecord[];
+  /**
+   * gitPublication only: the bundle's first confirmed version, noted once, before this session's first publication, when
+   * the checked-out branch was validated as the memory this state confirms. Never advanced: later versions are in the
+   * publication records. It is no credit and names no operation. Absent: not validated yet, or published before it was noted.
+   */
+  confirmedMain?: { branch: string; commit: string; tree: string };
 }
 
 /**
