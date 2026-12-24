@@ -29,6 +29,13 @@ export type PrecedingTimeline =
   | { kind: 'preceded'; record: PersistedTimelineRecord }
   | { kind: 'missing'; beforeSequence: Sequence; left: MissingTimelineLeft };
 
+/**
+ * What a Review is told precedes what it reads. `unreviewed`: the rows right before it that no complete record holds
+ * and nothing waits for any more; `record` or `first` is then what precedes those.
+ */
+export type PrecedingContext = Exclude<PrecedingTimeline, { kind: 'missing' }> &
+  { unreviewed?: { fromSequence: Sequence; throughSequence: Sequence } };
+
 /** The bundle page of a stretch, by the pages its Review wrote. */
 export function timelinePageOf(writes: ReadonlyArray<{ path: string; mode: string }> | undefined): string | undefined {
   return writes?.find((write) => write.mode === 'create' && write.path.startsWith('notes/timeline/'))?.path;
@@ -253,8 +260,16 @@ function pageText(record: PersistedTimelineRecord, p: ReviewPrompts): string {
   return p.text(record.pageWithoutRecord ? 'timelineContext.pageWithoutRecord' : 'timelineContext.page', { page: record.page });
 }
 
+/** The Host's notice of an unreviewed range, and what precedes it. */
+function unreviewedText(context: PrecedingContext & Required<Pick<PrecedingContext, 'unreviewed'>>, p: ReviewPrompts): string {
+  const notice = p.text('timelineContext.unreviewed', { ...context.unreviewed });
+  if (context.kind === 'first') return `${notice}\n\n${p.text('timelineContext.noneBeforeUnreviewed')}`;
+  return `${notice}\n\n${p.text('timelineContext.beforeUnreviewed', { page: pageText(context.record, p), record: context.record.text })}`;
+}
+
 /** The Host's statement of what precedes the window, for the Review's opening message. `inWindow`: the request already holds the record. */
-export function timelineContextText(context: Exclude<PrecedingTimeline, { kind: 'missing' }>, inWindow: boolean, p: ReviewPrompts): string {
+export function timelineContextText(context: PrecedingContext, inWindow: boolean, p: ReviewPrompts): string {
+  if (context.unreviewed) return unreviewedText({ ...context, unreviewed: context.unreviewed }, p);
   if (context.kind === 'first') return p.text('timelineContext.first');
   const { record } = context;
   const page = pageText(record, p);
@@ -265,7 +280,8 @@ export function timelineContextText(context: Exclude<PrecedingTimeline, { kind: 
 }
 
 /** The same for a stretch that is recovered: the complete record before it, or the start of the conversation. */
-export function stretchContextText(context: OutstandingStretch['preceding'], p: ReviewPrompts): string {
+export function stretchContextText(context: PrecedingContext, p: ReviewPrompts): string {
+  if (context.unreviewed) return unreviewedText({ ...context, unreviewed: context.unreviewed }, p);
   if (context.kind === 'first') return p.text('gap.precedingFirst');
   return p.text('gap.precedingRecord', { page: pageText(context.record, p), record: context.record.text });
 }

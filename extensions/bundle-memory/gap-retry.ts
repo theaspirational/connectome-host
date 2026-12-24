@@ -2,10 +2,10 @@
  * nativeReview.v1GapReview: whether a gap may be given a Gap Review by the Host itself, and when
  * (PersistedV1Recovery.gaps). Each gap has one account: how many long retries it had, one time and one fixed word.
  *
- * The first pass over a gap with an account is taken on the account alone. A long retry, and any pass over a gap
- * with no account (recorded by an earlier Host, which may have had a pass that wrote and left nothing behind), is
- * taken only where the bundle's history also proves that no note was changed (BundleStore.gapRetryProof);
- * otherwise it is `history-unproven`.
+ * No pass is taken over a gap the bundle's history has a note change for (BundleStore.gapHistory): the account can
+ * be older than that history, as after a fork of the Chronicle. A long retry, and any pass over a gap with no account
+ * (recorded by an earlier Host, which may have had a pass that wrote and left nothing behind), is taken only where
+ * the history also shows that no note was changed; otherwise it is `history-unproven`.
  */
 import type { PersistedV1GapRetry, Sequence, V1GapReason } from './types.js';
 
@@ -19,9 +19,7 @@ export const V1_GAP_RETRY_REASONS = ['not-tried', 'started', 'no-effect', 'notes
 export type V1GapRetryReason = typeof V1_GAP_RETRY_REASONS[number];
 
 /** Why the Host does not take a gap by itself again (fixed words). */
-export type V1GapHeld = 'history-unproven' | 'interrupted' | 'notes-written' | 'write-unknown'
-  /** A recorded gap range the timeline has no gap entry for: a late pass has no number to name it by. */
-  | 'not-in-timeline';
+export type V1GapHeld = 'history-unproven' | 'interrupted' | 'notes-written' | 'write-unknown';
 
 /** The account a gap starts with, in the state write that records it. A gap whose Review may have written gets none to try. */
 export function newGapAccount(gap: { throughSequence: Sequence; reason: V1GapReason }, now: number): PersistedV1GapRetry {
@@ -49,6 +47,12 @@ export function gapDueAt(account: PersistedV1GapRetry): number {
  */
 export function gapRetriesSpent(accounts: readonly PersistedV1GapRetry[], now: number): boolean {
   return accounts.filter((one) => one.attempts > 0 && now - one.at < V1_GAP_RETRY_MS).length >= V1_GAP_RETRIES_PER_DAY;
+}
+
+/** From when the day allows another long retry: the past (0) while it does now. */
+export function gapRetryFreeAt(accounts: readonly PersistedV1GapRetry[], now: number): number {
+  const recent = accounts.filter((one) => one.attempts > 0 && now - one.at < V1_GAP_RETRY_MS).map((one) => one.at).sort((a, b) => a - b);
+  return recent.length < V1_GAP_RETRIES_PER_DAY ? 0 : recent[recent.length - V1_GAP_RETRIES_PER_DAY]! + V1_GAP_RETRY_MS;
 }
 
 export function validGapAccounts(value: unknown, isSequence: (n: unknown) => boolean): boolean {

@@ -34,11 +34,10 @@ function bundle() {
     const marks = [...(trailers.op ? [`Okfy-Operation: op-${n}`] : []), ...(trailers.seq ? [`Okfy-Review-Seq: ${trailers.seq}`] : [])];
     git(at, 'commit', '-q', '-m', subject, ...(marks.length ? ['-m', marks.join('\n')] : []));
   };
-  const proof = (gap: number, from: number, through: number, root = dir) => {
-    const store = new BundleStore({ bundlePath: root, dnaSha256: '0'.repeat(64) });
-    return store.gapRetryProof(store.gitHead(), gap, from, through, RECORDED);
-  };
-  return { dir, git, commit, proof };
+  const history = (gap: number | undefined, from: number, through: number, root = dir) =>
+    new BundleStore({ bundlePath: root, dnaSha256: '0'.repeat(64) }).gapHistory(gap, from, through, RECORDED);
+  const proof = (gap: number, from: number, through: number, root = dir) => history(gap, from, through, root) === 'clean';
+  return { dir, git, commit, history, proof };
 }
 
 const review = (seq: string) => ({ op: true, seq });
@@ -81,4 +80,30 @@ test('no proof: no anchor before the gap, an operation with no rows after it, a 
   execFileSync('git', ['clone', '-q', '--depth', '1', `file://${whole.dir}`, shallow], { env: { PATH: process.env.PATH ?? '', GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null' } });
   expect(whole.proof(3, 100, 199)).toBe(true);
   expect(whole.proof(3, 100, 199, shallow)).toBe(false);
+});
+
+test('a matching commit is found anywhere in the history: before the anchor, on a merged side branch, by rows alone; no repository and an unknown-trigger commit give no anchor', () => {
+  const early = bundle();
+  early.commit(BEFORE, 'memory(gap #3): write: notes/g', 'notes/g.md', review('100-199'));
+  early.commit(BEFORE, 'memory(early): write: notes/a', 'notes/a.md', review('1-50'));
+  expect(early.history(3, 100, 199)).toBe('wrote');
+  expect(early.history(undefined, 150, 160)).toBe('wrote');
+  expect(early.history(undefined, 300, 399)).toBe('clean');
+
+  const side = bundle();
+  side.commit(BEFORE, 'memory(early): write: notes/a', 'notes/a.md', review('1-50'));
+  side.git(AFTER, 'checkout', '-q', '-b', 'side');
+  side.commit(BEFORE, 'memory(gap #3): write: notes/g', 'notes/g.md', review('100-199'));
+  side.git(AFTER, 'checkout', '-q', 'main');
+  side.commit(AFTER, 'a person writes', 'notes/p.md');
+  side.git(AFTER, 'merge', '-q', '--no-ff', '-m', 'merge side', 'side');
+  expect(side.history(3, 100, 199)).toBe('wrote');
+
+  const unknown = bundle();
+  unknown.commit(BEFORE, 'memory(unknown): write: notes/a', 'notes/a.md', review('1-50'));
+  expect(unknown.history(3, 100, 199)).toBe('unanchored');
+
+  const bare = mkdtempSync(join(tmpdir(), 'gap-none-'));
+  dirs.push(bare);
+  expect(unknown.history(3, 100, 199, bare)).toBe('no-repository');
 });

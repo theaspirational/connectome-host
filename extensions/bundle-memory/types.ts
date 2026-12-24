@@ -190,16 +190,18 @@ export interface NativeReviewConfig {
    * the window opens without one. The host cuts no record: the length the Review is asked for is a request, and a
    * longer record is kept whole. The Review of the window that follows is given the whole Timeline record of the
    * stretch before it, also where the ordinary window had no room for it (timeline-context.ts). A window right
-   * before which no complete record ends (a summary alone, a recorded gap, nothing) is not reviewed
-   * (`timeline-context-missing`) until that record is there.
+   * before which no complete record ends (a summary alone, a recorded gap, nothing) waits for that record
+   * (`timeline-context-missing`) while the Host still has a short try for it.
    *
    * The Host recovers such records by itself, whether or not v1GapReview is set, while ordinary turns go on: the
    * stretches without one in the window's chain (back from the window to the last complete record), oldest first, one
    * at a time, each read whole with the complete record before it. What stands before that record is not in it. A
    * stretch a Review credited gets its record only: that pass has no read, note, core or tool in it, and moves no
-   * credit. A gap gets its Gap Review. The tries are bounded for each window and saved (V1_RECOVERY_ATTEMPTS). A
-   * gap whose Gap Review sent a write and did not close it is not taken again: it stands, no later stretch is
-   * taken in its place, and windows after it stay unreviewed.
+   * credit. A gap gets its Gap Review. The short tries are bounded for each window and saved (V1_RECOVERY_ATTEMPTS);
+   * a Gap Review that ended and changed nothing has no more of them but those of an unanswered request or a moved
+   * note. Once no short try is left, the window and what follows the stretch are reviewed with the last complete
+   * record before it and a notice that names the range without one as unreviewed; nothing credits that range. A gap
+   * then waits for its long retry alone (gap-retry.ts). A gap whose Gap Review sent a note write is never taken again.
    */
   v1Handoff?: boolean;
   /**
