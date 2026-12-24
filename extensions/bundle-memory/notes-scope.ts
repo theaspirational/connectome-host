@@ -29,6 +29,8 @@ export function refuse(reason: string): never {
  * commit (confirmed-reads.ts). The rules, budgets and answers below are the same for both.
  */
 export interface NoteSource {
+  /** The commit the pages are of, which a next page must give beside its offset. */
+  readonly commit?: string;
   /** What the tree has at a canonical notes/ path; `other`: anything but a real directory. */
   folder(path: string): 'folder' | 'absent' | 'other';
   /** The entries of a folder. `size`: a plain file's bytes, null when the file may not be served. */
@@ -174,16 +176,17 @@ function only(input: Record<string, unknown>, keys: readonly string[]) {
 // Pin discovery to the operations this transport actually implements. Review
 // connects directly to the server and still sees its full input schemas.
 // `readMain`: as main-reads.ts serves them, which has no rendering by OKFy and
-// takes the commit a next page continues.
+// serves a next page only with the commit of the page before.
 export function ordinaryTool(tool: Record<string, unknown>, readMain = false) {
   const integer = (minimum: number, maximum: number) => ({ type: 'integer', minimum, maximum });
   const describe = (description: string, properties: object, required: string[] = []) => ({
     name: tool.name, description, inputSchema: { type: 'object', additionalProperties: false, properties, required },
   });
   const commit = readMain
-    ? { commit: { type: 'string', pattern: '^(?:[0-9a-f]{40}|[0-9a-f]{64})$', description: 'Only with offset: the commit of the page before.' } }
+    ? { commit: { type: 'string', pattern: '^(?:[0-9a-f]{40}|[0-9a-f]{64})$', description: 'Required with an offset above 0: the commit of the page before.' } }
     : {};
-  const samePages = readMain ? ' With offset, also give the commit of the page before, so that all pages are of one version.' : '';
+  const samePages = readMain ? ' With offset, also give the commit of the page before. ' +
+    'If the answer has status "restart", the notes have changed or commit was left out: start again without offset and commit.' : '';
   switch (tool.name) {
     case 'okfy_query':
       return describe('Search notes by 1–24 keywords. Set type to timeline for timeline records only. ' +
@@ -298,7 +301,7 @@ export function notesAnswer(source: NoteSource, name: unknown, input: Record<str
       ...(timeline ? ['Search of the timeline records (notes/timeline/) only.']
         : listed.timelineLeftOut ? ['Timeline records (notes/timeline/) are left out; give type "timeline" to search them alone.'] : []),
       ...(more ? [`This search read ${searched} of ${listed.pages.length} pages from offset ${offset}; call again with the ` +
-        `same text and offset ${next} to search the rest (each call ranks its own pages).`] : []),
+        `same text${source.commit ? `, offset ${next} and commit ${source.commit}` : ` and offset ${next}`} to search the rest (each call ranks its own pages).`] : []),
       ...(listed.incomplete ? [`The notes/ folder has more than ${MAX_SCAN_ENTRIES} entries: pages past them are not searched.`] : []),
     ];
     return { scope: 'notes', results: hits.sort((a, b) => b.score - a.score).slice(0, limit),

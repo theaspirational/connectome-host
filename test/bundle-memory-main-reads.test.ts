@@ -133,11 +133,17 @@ test('the offered schemas name what is served, and only that', async () => {
     okfy_query: ['commit', 'expand', 'max_tokens', 'n', 'offset', 'passages', 'text', 'type'],
     okfy_overview: ['commit', 'depth', 'listing', 'max_items', 'offset', 'prefix'],
   });
+  for (const { name, description, inputSchema } of tools.slice(1) as Answer[]) {
+    expect([name, description]).toEqual([name, expect.stringContaining('also give the commit of the page before') as never]);
+    expect(description).toContain('status "restart"');
+    expect(inputSchema.properties.commit.description).toBe('Required with an offset above 0: the commit of the page before.');
+  }
   const r = reader();
   for (const more of [{ section: 'x' }, { outline: true }, { max_tokens: 9 }, { commit: git('rev-parse', 'main') }]) {
     expect(await r.no('okfy_show', { concept_id: 'notes/a', ...more })).toContain('unsupported notes argument');
   }
   expect(await r.no('okfy_write', { concept_id: 'notes/a' })).toContain('not available');
+  expect(await r.no('okfy_write', { offset: 1 })).toContain('not available');
   expect(await r.no(...show('core/identity'))).toContain('notes/');
 });
 
@@ -193,53 +199,92 @@ test('while main moves all the time every answer is whole: its list, links and t
 }, 60_000);
 
 describe('the next page', () => {
-  test('with the commit of the page before stays on that version while main moves; without it, it is of the new main', async () => {
+  /** Exactly this, and no error: no text, list or ID of a note, no count and no commit to go on with. */
+  const restarts = async (r: ReturnType<typeof reader>, tool: string, args: object, reason: string) => {
+    const answer = await r.ok(tool, args);
+    expect(answer).toEqual({ scope: 'notes', status: 'restart', reason, epoch: { status: 'none' }, notice: expect.any(String) });
+    expect(answer.notice).toContain('start again from the first page: the same call without offset and commit');
+    expect(answer.notice).toContain('says nothing about which notes exist');
+  };
+  const calls = [['okfy_overview', { max_items: 2 }], ['okfy_overview', { depth: 1, max_items: 2 }], ['okfy_query', { text: 'v1' }]] as const;
+
+  test('is served with the commit of the page before, while main still names it', async () => {
     const r = reader();
     const first = await r.ok('okfy_overview', { max_items: 2 });
     expect(first).toMatchObject({ next_offset: 2, total: 4 });
-    git('rm', '-q', 'notes/a.md');
-    write('notes/c.md', 'Page c v2.\n');
-    const v2 = commit('v2');
     const next = { offset: first.next_offset, commit: first.commit };
-    expect(await r.ok('okfy_overview', { max_items: 2, ...next })).toMatchObject({
-      concepts: [{ id: 'notes/c' }, { id: 'notes/d' }], total: 4, commit: first.commit, main: v2 });
-    expect(await r.ok('okfy_overview', { depth: 1, ...next })).toMatchObject({ total: 4, commit: first.commit });
+    const second = await r.ok('okfy_overview', { max_items: 2, ...next });
+    expect(second).toMatchObject({ commit: first.commit, total: 4 });
+    expect([...names(first), ...names(second)]).toEqual(['notes/a', 'notes/b', 'notes/c', 'notes/d']);
+    expect(await r.ok('okfy_overview', { depth: 1, max_items: 2, ...next })).toMatchObject({ commit: first.commit,
+      entries: [{ path: 'notes/c' }, { path: 'notes/d' }] });
     expect((await r.ok('okfy_query', { text: 'v1', ...next })).results.map((x: Answer) => x.id)).toEqual(['notes/c', 'notes/d']);
-    const moved = await r.ok('okfy_overview', { max_items: 2, offset: 2 });
-    expect([names(moved), moved.commit, moved.main]).toEqual([['notes/d'], v2, undefined]);
-    // main itself, by its ID, is a next page as well.
-    expect((await r.ok('okfy_overview', { offset: 2, commit: v2 })).main).toBeUndefined();
+    // Offset 0 is the first page, with or without commit.
+    for (const args of [{ offset: 0 }, { offset: 0, commit: first.commit }]) expect((await r.ok('okfy_overview', args)).total).toBe(4);
   });
 
-  test('of a commit that is unpublished, dangling, rewritten away, gone or no commit: start again; no such text is shown', async () => {
+  test('of an earlier main: start again, and a note deleted since is not shown', async () => {
+    const r = reader();
+    const { commit: v1 } = await r.ok('okfy_overview', { max_items: 2 });
+    git('rm', '-q', 'notes/d.md');
+    const v2 = commit('delete d');
+    for (const [tool, args] of calls) {
+      for (const offset of [0, 2]) await restarts(r, tool, { ...args, offset, commit: v1 }, 'commit-not-current');
+    }
+    expect(await r.no(...show('notes/d'))).toContain(`there is no note notes/d in commit ${v2} of main`);
+    // The guidance works.
+    const first = await r.ok('okfy_overview', { max_items: 2 });
+    expect([names(first), first.commit]).toEqual([['notes/a', 'notes/b'], v2]);
+    expect(names(await r.ok('okfy_overview', { max_items: 2, offset: first.next_offset, commit: v2 }))).toEqual(['notes/c']);
+    expect((await r.ok('okfy_query', { text: 'v1' })).results.map((x: Answer) => x.id)).toEqual(['notes/a', 'notes/b', 'notes/c']);
+  });
+
+  test('without commit: start again, whether or not main moved', async () => {
+    const r = reader();
+    for (const [tool, args] of calls) await restarts(r, tool, { ...args, offset: 2 }, 'commit-missing');
+    write('notes/e.md', 'Page e v1.\n');
+    commit('e');
+    for (const [tool, args] of calls) await restarts(r, tool, { ...args, offset: 2 }, 'commit-missing');
+    // An offset that is none is still an argument error.
+    for (const offset of [-1, '2', null]) expect(await r.no('okfy_overview', { offset })).toContain('outside pilot bounds');
+  });
+
+  test('of any other ID gets the same answer whether the object is there, unpublished, damaged or not there', async () => {
     const r = reader();
     const v1 = git('rev-parse', 'main');
+    write('notes/a.md', 'Page a v2.\n');
+    commit('v2');
     const secret = gitIn('unpublished words\n', 'hash-object', '-w', '--stdin');
     const notes = gitIn(`100644 blob ${secret}\tsecret.md\n`, 'mktree');
     const dangling = git('commit-tree', gitIn(`040000 tree ${notes}\tnotes\n`, 'mktree'), '-p', v1, '-m', 'dangling');
-    git('branch', 'draft', dangling);
     git('tag', '-a', '-m', 'tag', 'v1', v1);
-    const other = [dangling, git('rev-parse', 'v1'), `${v1.slice(0, -1)}${v1.endsWith('0') ? '1' : '0'}`, git('rev-parse', 'main^{tree}'), 'f'.repeat(64)];
-    for (const id of other) {
-      for (const [tool, args] of [['okfy_overview', {}], ['okfy_query', { text: 'unpublished words' }]] as const) {
-        const said = await r.no(tool, { ...args, offset: 0, commit: id });
-        // The same words whether the object exists or not.
-        expect(said).toBe(`Bundle memory: commit ${id} is not in main now, so its next page cannot be given; start again from the first page, without offset and commit`);
+    const ids = [v1, dangling, git('rev-parse', 'v1'), git('rev-parse', 'main^{tree}'), 'e'.repeat(40), 'f'.repeat(64)];
+    const all = async () => {
+      for (const id of ids) {
+        await restarts(r, 'okfy_overview', { offset: 1, commit: id }, 'commit-not-current');
+        await restarts(r, 'okfy_query', { text: 'unpublished words', offset: 1, commit: id }, 'commit-not-current');
       }
-    }
-    expect((await r.ok('okfy_overview', { offset: 1, commit: v1 })).commit).toBe(v1);
-    // main is rewritten: first the old commit still exists, then it does not.
-    git('checkout', '-q', '--orphan', 'again');
-    commit('again');
-    git('branch', '-M', 'main');
-    expect(await r.no('okfy_overview', { offset: 1, commit: v1 })).toContain('start again from the first page');
-    git('tag', '-d', 'v1');
-    git('branch', '-D', 'draft');
-    git('reflog', 'expire', '--expire=now', '--all');
-    git('gc', '-q', '--prune=now');
-    expect(await r.no('okfy_overview', { offset: 1, commit: v1 })).toContain('start again from the first page');
-    expect((await r.ok('okfy_overview', {})).commit).toBe(git('rev-parse', 'main'));
+    };
+    await all();
+    // The earlier commit is damaged, then gone: it is not looked up, so nothing changes.
+    const path = join(bundle, '.git/objects', v1.slice(0, 2), v1.slice(2));
+    rmSync(path);
+    writeFileSync(path, 'damaged');
+    await all();
+    rmSync(path);
+    await all();
   });
+
+  test('of a search that stopped at its page limit: the notice gives the offset and the commit to go on with', async () => {
+    for (let i = 0; i < 2000; i++) write(`notes/m/p${String(i).padStart(4, '0')}.md`, 'filler\n');
+    write('notes/z.md', 'needle\n');
+    const v = commit('many');
+    const r = reader();
+    const first = await r.ok('okfy_query', { text: 'needle' });
+    expect(first).toMatchObject({ results: [], next_offset: 2000, commit: v });
+    expect(first.notice).toContain(`call again with the same text, offset 2000 and commit ${v} to search the rest`);
+    expect((await r.ok('okfy_query', { text: 'needle', offset: 2000, commit: v })).results.map((x: Answer) => x.id)).toEqual(['notes/z']);
+  }, 30_000);
 
   test('only a full commit ID, and only beside offset', async () => {
     const r = reader();
@@ -260,7 +305,8 @@ describe('main cannot be read', () => {
     const path = (id: string) => join(bundle, '.git/objects', id.slice(0, 2), id.slice(2));
     const said = expect.stringContaining('does not say that a note is absent') as never;
     const unavailable = async () => {
-      for (const [tool, args] of [show('notes/b'), show('notes/none'), ['okfy_overview', {}], ['okfy_query', { text: 'v1' }]] as const) {
+      for (const [tool, args] of [show('notes/b'), show('notes/none'), ['okfy_overview', {}], ['okfy_query', { text: 'v1' }],
+        ['okfy_overview', { offset: 1, commit: v2 }]] as const) {
         expect([tool, args, await r.no(tool, args)]).toEqual([tool, args, said]);
       }
     };
@@ -274,11 +320,11 @@ describe('main cannot be read', () => {
       writeFileSync(path(id), bytes);
     }
     expect((await r.ok(...show('notes/b'))).commit).toBe(v2);
-    // A hole in the history says nothing about what main contains: neither "start again" nor a page.
+    // A hole in the history: only the epoch, which asks for it, is unclear.
     write('notes/b.md', 'Page b v3.\n');
     const v3 = commit('v3');
     renameSync(path(v2), join(root, 'v2'));
-    expect(await r.no('okfy_overview', { offset: 1, commit: v1 })).toEqual(said);
+    expect(await r.ok('okfy_overview', { offset: 1, commit: v3 })).toMatchObject({ total: 4, commit: v3 });
     setEpoch(epochRecord('published', v1));
     expect(await r.ok(...show('notes/b'))).toMatchObject({ commit: v3, epoch: { status: 'unverified' } });
     renameSync(join(root, 'v2'), path(v2));
@@ -307,7 +353,8 @@ test("OKFy's epoch is reported beside the read, and no state of it stops or chan
   const looks = async (epoch: object) => {
     expect(await r.ok(...show('notes/a'))).toMatchObject({ commit: v2, content: 'Page a v2.\n', epoch });
     expect(await r.ok('okfy_overview', {})).toMatchObject({ commit: v2, total: 4, epoch });
-    expect((await r.ok('okfy_overview', { offset: 1, commit: v1 })).epoch).toEqual(epoch as never);
+    expect(await r.ok('okfy_overview', { offset: 1, commit: v2 })).toMatchObject({ commit: v2, total: 4, epoch });
+    expect(await r.ok('okfy_overview', { offset: 1, commit: v1 })).toMatchObject({ status: 'restart', epoch });
   };
   await looks({ status: 'none' });
   setEpoch(epochRecord('published', v2));

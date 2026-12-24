@@ -161,7 +161,7 @@ class CommittedNotes implements NoteSource {
   private readonly sizes: ReadonlyMap<string, number>;
   private readonly top: TreeEntry | undefined;
 
-  constructor(private readonly bundle: BundleStore, commit: string, tree: string) {
+  constructor(private readonly bundle: BundleStore, readonly commit: string, tree: string) {
     const named = /^tree ([0-9a-f]+)\n/.exec(this.objects('commit', [commit]).get(commit)!.toString('latin1'))?.[1];
     if (named !== tree) refuse('the confirmed commit does not have the confirmed tree');
     this.top = parseTree(tree, this.objects('tree', [tree]).get(tree)!).get('notes');

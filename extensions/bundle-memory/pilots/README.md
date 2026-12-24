@@ -678,9 +678,12 @@ there is no fallback to direct ones.
 The same option takes the ordinary notes reads from Git (`main-reads.ts`): each
 call resolves `main` once, answers from that commit alone and names it
 (`commit`). A commit on `main` is seen by the next call; an uncommitted note or
-another branch is not. To page through one version while `main` moves, the agent
-gives `commit` beside `offset`; if that commit is not in the history of `main`
-(any more), it is told to start again from the first page. If `main` or an object
+another branch is not. Only the version `main` names now is served, so a deleted
+note does not come back through an older commit. For a next page the agent gives
+the `commit` of the page before beside `offset`. If `main` has moved since, or
+`commit` is left out with an `offset` above 0, the call succeeds without contents
+or a list: `status` is `restart`, `reason` is `commit-not-current` or
+`commit-missing`, and `notice` says to start again from the first page. If `main` or an object
 it needs cannot be read, the tools say that the notes cannot be read now; they do
 not fall back to disk. This also holds when `notes/` has more than 100,000 entries,
 counted once for each path, or folders more than 32 deep. `epoch` in an answer

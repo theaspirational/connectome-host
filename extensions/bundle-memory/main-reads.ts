@@ -10,13 +10,16 @@
  *     holds (pages, list, search, links) is that commit's, read by
  *     confirmed-reads.ts, and the answer names it (`commit`). The next call
  *     resolves `main` again: two calls can be of two versions, and say so.
- *  2. The next page of a list, tree or search may give the `commit` of the
- *     page before, beside `offset`, and is then of that version. The commit
- *     must be in the history of `main` as this call found it. Any other,
- *     whether it was never published or `main` was rewritten, is answered with
- *     a request to start again from the first page; whether such an object
- *     exists is not said. The answer names `main` too when it has moved on.
- *  3. Nothing is kept between calls: no pin, file or state.
+ *  2. Only the version `main` names now is served. A next page (`offset` above
+ *     0) must give the `commit` of the page before, and is served only when
+ *     that is still the commit of `main`. When it is another commit or none is
+ *     given, the call succeeds with `status: "restart"`, a `reason` and the
+ *     request to start again from the first page. It holds no contents and no
+ *     empty list, which could be taken for "nothing found". The given ID is
+ *     only compared: Git is never asked about it, so an older version, which
+ *     can have notes deleted since, is not shown.
+ *  3. Nothing is kept between calls: no pin, file or state, and no count of
+ *     restarts.
  *
  * When `main` cannot be read the notes are unavailable, never absent, and there
  * is no other source to fall back to.
@@ -45,6 +48,16 @@ const MAX_EPOCH_BYTES = 4096;
 export type EpochStatus = { status: 'on-main' | 'mismatch'; commit: string } | { status: 'none' | 'unverified' };
 
 const failed = (text: string) => ({ text: `Bundle memory: ${text}`, isError: true });
+/** A next page that cannot be served. It does not name the commit of `main`: only a first page gives one to go on with. */
+const restart = (reason: 'commit-not-current' | 'commit-missing', epoch: EpochStatus) => ({
+  text: JSON.stringify({
+    scope: 'notes', status: 'restart', reason, epoch,
+    notice: `${reason === 'commit-missing' ? 'A next page needs the commit of the page before'
+      : 'The notes are at another commit than the page before'}, so this page is not given; that says nothing about which notes exist. ` +
+      'Drop the pages read so far and start again from the first page: the same call without offset and commit.',
+  }),
+  isError: false,
+});
 const notNow = (why: string) => failed(`the notes cannot be read now (${why}); this does not say that a note is absent`);
 
 export class MainReads {
@@ -56,9 +69,10 @@ export class MainReads {
   }
 
   call(tool: string, input: Record<string, unknown>): { text: string; isError: boolean } {
+    const paged = tool === 'okfy_overview' || tool === 'okfy_query';
     let args = input;
     let asked: string | undefined;
-    if (tool !== 'okfy_show' && input.commit !== undefined) {
+    if (paged && input.commit !== undefined) {
       const { commit, ...rest } = input;
       if (typeof commit !== 'string' || !ID_RE.test(commit) || rest.offset === undefined) {
         return failed('commit must be the full commit ID of the page before, given with its next offset');
@@ -66,7 +80,8 @@ export class MainReads {
       asked = commit;
       args = rest;
     }
-    let main: string;
+    const { offset } = args;
+    const nextPage = paged && typeof offset === 'number' && offset > 0;
     let commit: string;
     let tree: string;
     let epoch: EpochStatus;
@@ -74,26 +89,22 @@ export class MainReads {
       const refs = this.refs();
       const found = refs.get(MAIN);
       if (!found) return notNow('the bundle has no readable main');
-      main = found;
-      commit = asked ?? main;
+      commit = found;
       const at = this.treeOf(commit);
-      const known = at !== null && (commit === main || this.contains(main, commit));
-      if (known === null) return notNow("main's history cannot be read");
-      if (at === null || !known) {
-        return commit === main ? notNow('the commit of main is missing or unreadable')
-          : failed(`commit ${commit} is not in main now, so its next page cannot be given; start again from the first page, without offset and commit`);
-      }
+      if (at === null) return notNow('the commit of main is missing or unreadable');
       tree = at;
-      epoch = this.epoch(refs.get(EPOCH), main);
+      epoch = this.epoch(refs.get(EPOCH), commit);
     } catch {
       return notNow('the bundle repository gave no answer');
     }
+    if (asked !== undefined && asked !== commit) return restart('commit-not-current', epoch);
+    if (asked === undefined && nextPage) return restart('commit-missing', epoch);
     const bound = bindConfirmedReads(this.bundle, { commit, tree });
     if (bound.status !== 'bound') return { text: bound.reason, isError: true };
     const read = bound.reads.read(tool, args);
     bound.reads.end();
     if (read.status === 'answered') {
-      return { text: JSON.stringify({ ...read.answer, commit, ...(commit !== main ? { main } : {}), epoch }), isError: false };
+      return { text: JSON.stringify({ ...read.answer, commit, epoch }), isError: false };
     }
     if (read.status === 'absent') return failed(`there is no note ${read.id} in commit ${commit} of main (epoch: ${epoch.status})`);
     return { text: read.reason, isError: true };
