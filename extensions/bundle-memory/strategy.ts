@@ -617,7 +617,8 @@ function isPlainObject(value: unknown): value is Record<string, unknown> {
   return !!value && typeof value === 'object' && !Array.isArray(value);
 }
 
-const overlaps = (a: Pick<V1UnreviewedGap, 'fromSequence' | 'throughSequence'>, b: typeof a): boolean =>
+type GapRows = Pick<V1UnreviewedGap, 'fromSequence' | 'throughSequence'>;
+const overlaps = (a: GapRows, b: GapRows): boolean =>
   a.fromSequence <= b.throughSequence && a.throughSequence >= b.fromSequence;
 
 /** Every attempt that can have published an operation of this plan: the plan's own, and in a record of an earlier Host each write's. */
@@ -4677,34 +4678,46 @@ export class BundleMemoryStrategy implements ContextStrategy {
     if (this.config.nativeReview.v1Timeline !== true && this.config.nativeReview.v1Handoff !== true) return {};
     const ends = new Set(records.map((one) => one.throughSequence));
     const others = (this.state.v1Recovery?.gaps ?? []).filter((one) => !ends.has(one.throughSequence));
-    const unsettled = this.v1UnsettledStretch();
+    const unsettled = this.v1UnsettledStretches();
     const account = (one: V1UnreviewedGap): PersistedV1GapRetry => ({ ...newGapAccount(one, this.now()),
-      ...(unsettled ? { reason: overlaps(one, unsettled) ? 'write-unknown' as const : 'not-tried' as const } : {}) });
+      ...(unsettled.length > 0 ? { reason: unsettled.some((rows) => overlaps(one, rows)) ? 'write-unknown' as const : 'not-tried' as const } : {}) });
     return { v1Recovery: { ...this.state.v1Recovery, gaps: [...others, ...records.map(account)] } };
   }
 
   /**
-   * gitPublication: the rows whose Review has a write nobody has settled yet, or null. A gap recorded meanwhile that
+   * gitPublication: the rows whose Review has a write nobody has settled yet. A gap recorded meanwhile that
    * holds any of them is never taken by the Host itself, whatever reason it is recorded for; the rows around them are a
    * gap like any other, though the same stop is their reason (v1GapsAroundPlan). Without the plan, or its bounds, the
-   * attempt still says after which row it can have written about none.
+   * attempt still says after which row it can have written about none; so does one of another plan than the recorded one.
    */
-  private v1UnsettledStretch(): Pick<V1UnreviewedGap, 'fromSequence' | 'throughSequence'> | null {
+  private v1UnsettledStretches(): GapRows[] {
     const publications = this.coordinator.publications;
-    if (!publications || !this.store) return null;
+    if (!publications || !this.store) return [];
     const plan = this.state.reviewWriteJournal;
     const { fromSequence, throughSequence } = plan?.origin ?? {};
-    if (fromSequence !== undefined && throughSequence !== undefined) return { fromSequence, throughSequence };
+    if (fromSequence !== undefined && throughSequence !== undefined) return [{ fromSequence, throughSequence }, ...this.v1UnplannedStretch()];
     const open = publications.outstanding().map((one) => one.attempt);
-    return open.length > 0 ? { fromSequence: 0, throughSequence: this.openedBefore(open) }
-      : plan ? { fromSequence: 0, throughSequence: this.store.currentSequence() } : null;
+    return open.length > 0 ? [{ fromSequence: 0, throughSequence: this.openedBefore(open) }]
+      : plan ? [{ fromSequence: 0, throughSequence: this.store.currentSequence() }] : [];
   }
 
-  /** gitPublication, for a write closed as unclear: the recorded gaps it may have been about are not taken again either. */
-  private v1HoldUnclearGaps(gaps: readonly V1UnreviewedGap[]): Pick<PersistedBundleStrategyState, 'v1Recovery'> {
-    const unsettled = this.v1UnsettledStretch();
-    if (!unsettled || (this.config.nativeReview.v1Timeline !== true && this.config.nativeReview.v1Handoff !== true)) return {};
-    const held = gaps.filter((gap) => overlaps(gap, unsettled)).flatMap((gap): PersistedV1GapRetry[] => {
+  /**
+   * gitPublication: the rows that the unsettled attempts of no recorded plan can be about; none without such an attempt.
+   * A store cut back to an earlier point keeps the attempts, but has no plan on record, or an earlier Review's.
+   */
+  private v1UnplannedStretch(): GapRows[] {
+    const publications = this.coordinator.publications;
+    if (!publications || !this.store) return [];
+    const plan = readReviewWriteJournal(this.state.reviewWriteJournal, this.state, this.store.currentSequence());
+    const planned = new Set(plan.ok ? attemptsOfPlan(publications, plan.journal).map((one) => one.attempt) : []);
+    const open = publications.outstanding().map((one) => one.attempt).filter((one) => !planned.has(one));
+    return open.length > 0 ? [{ fromSequence: 0, throughSequence: this.openedBefore(open) }] : [];
+  }
+
+  /** gitPublication: the recorded gaps that a write over `unsettled` may have been about are not taken again either. */
+  private v1HoldUnclearGaps(gaps: readonly V1UnreviewedGap[], unsettled = this.v1UnsettledStretches()): Pick<PersistedBundleStrategyState, 'v1Recovery'> {
+    if (this.config.nativeReview.v1Timeline !== true && this.config.nativeReview.v1Handoff !== true) return {};
+    const held = gaps.filter((gap) => unsettled.some((rows) => overlaps(gap, rows))).flatMap((gap): PersistedV1GapRetry[] => {
       const account = this.v1GapAccount(gap.throughSequence) ?? newGapAccount(gap, this.now());
       return account.reason === 'closed' || gapHeld(this.v1GapAccount(gap.throughSequence)) !== null ? [] : [{ ...account, reason: 'write-unknown' }];
     });
@@ -5613,10 +5626,17 @@ export class BundleMemoryStrategy implements ContextStrategy {
     };
   }
 
-  /** gitPublication: `settlePublications` over the open Review client, opened again when it was drained. */
+  /**
+   * gitPublication: `settlePublications` over the open Review client, opened again when it was drained. It settles every
+   * attempt, also one of no recorded plan. The accounts of the recorded gaps do not know of such a write, and nothing says
+   * which gap it was for: those it can be about are held on disk first, so that no crash in between lets one be taken
+   * again. Ordinary Review goes on. Throws, with nothing settled, when that cannot be saved.
+   */
   private async settleStoredPublications(journal: PublicationJournal): Promise<Map<string, PublicationContradiction>> {
     if (!this.coordinator.reviewMemory) await this.coordinator.reopenReviewWriter();
     const client = this.coordinator.reviewMemory?.publications;
+    const holds = this.v1HoldUnclearGaps(this.state.v1Gaps ?? [], this.v1UnplannedStretch()).v1Recovery;
+    if (holds && !this.v1SaveRecovery(holds)) throw new Error('the gaps an unsettled publication may be about could not be held');
     return client ? settlePublications(journal, client, this.publicationEvidence) : new Map();
   }
 
@@ -6117,11 +6137,7 @@ export class BundleMemoryStrategy implements ContextStrategy {
       this.stopForPublications(this.publicationFault() ?? 'ledger-unknown');
       return this.publicationFault() ?? await this.ledgerHold(gone);
     }
-    // No plan is on record beside the attempts (a store cut back to an earlier point keeps them alone), so an account of
-    // that point does not know of the write, and nothing says which gap it was for. Its open gaps are held before the
-    // attempts are settled, so that no crash in between lets one be taken again; ordinary Review goes on.
-    const holds = this.v1HoldUnclearGaps(this.state.v1Gaps ?? []).v1Recovery;
-    if (holds && !this.v1SaveRecovery(holds)) return 'publication-unsettled';
+    // No plan is on record beside the attempts (a store cut back to an earlier point keeps them alone).
     const contradicted = await this.settleStoredPublications(journal);
     if (gone()) return null;
     if (journal.fault !== null || journal.outstanding().some(a => !contradicted.has(a.attempt))) {

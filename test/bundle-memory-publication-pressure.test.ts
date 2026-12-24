@@ -669,7 +669,7 @@ describe('gitPublication and the retry of Gap Reviews', () => {
   const lateCreates = (h: Host, ...ids: string[]) => h.adapter.lateReplies.push(
     JSON.stringify({ action: 'lookup', summary: 's', candidates: ['a fact'], queries: [{ text: 'meetings' }], shows: ids }),
     JSON.stringify({ action: 'plan', summary: 'new notes', candidates: ['a fact'], handoff: 'h',
-      updates: ids.map(path => ({ path, mode: 'create', baseSha256: 'absent', content: page(`Fictional ${path}.`), evidence: [h.gaps()[0]!.throughSequence] })) }));
+      updates: ids.map(path => ({ path, mode: 'create', baseSha256: 'absent', content: page(`Fictional ${path}.`), evidence: [h.gaps().at(-1)!.throughSequence] })) }));
   /** An ordinary gap: every Review of the first exchange fails before any write, and the window moves past it. */
   async function plainGap(h: Host, late: () => void = () => {}) {
     const early = h.strategy as unknown as { v1LateNotBefore: number };
@@ -829,6 +829,98 @@ describe('gitPublication and the retry of Gap Reviews', () => {
       expect([h.adapter.late, okfy.writes, commits()]).toEqual([0, 1, landed ? 2 : 1]);
       expect(account(h, through)).toBe('write-unknown');
       await ordinaryWrites(h, 'notes/b');
+    }, 60_000);
+  }
+
+  /**
+   * An ordinary Review whose publication is interrupted, with its plan on record while the window moves past it; the plan is
+   * settled; the Gap Review of the rows after it is interrupted in its own publication. Then the Chronicle goes back to a row
+   * stored while the first plan was on record: that plan is there again, beside the attempt of the second.
+   */
+  async function backToEarlierPlan(first: 'after-refs' | 'before-refs', second: string[], byOperator = false) {
+    let h = await boot({ v1GapReview: true });
+    const late = h.strategy as unknown as { v1LateNotBefore: number };
+    late.v1LateNotBefore = Number.MAX_SAFE_INTEGER;
+    await h.say(long('HISTORY'));
+    const through = h.cm.getAllMessages().at(-1)!.sequence;
+    okfy.locked = true;
+    okfy.faults = [first];
+    h.adapter.creates('notes/a');
+    expect(await reviews(h)).toMatchObject({ ok: false, writeOutcome: 'unknown' });
+    const { planId } = planOf(h);
+    // What the Host itself leaves to the operator.
+    if (byOperator) (h.strategy as unknown as { saveReviewWriteJournal(j: unknown): void })
+      .saveReviewWriteJournal({ ...planOf(h), state: 'blocked', blockedReason: 'credit-not-finalized' });
+    await h.say('SMALL-1: still room.');
+    const last = h.cm.getAllMessages().at(-1)!.sequence;
+    await h.say(long('WAKE'));
+    expect([account(h, through), account(h, last)]).toEqual(['write-unknown', 'not-tried']);
+    const back = h.cm.branchAt(h.cm.getAllMessages().at(-1)!.id);
+    okfy.locked = false;
+    if (byOperator) expect(await reconciles(h)).toMatchObject({ resolved: true });
+    await settles(h);
+    expect(h.journal.outstanding()).toEqual([]);
+
+    okfy.locked = true;
+    okfy.faults = second as never;
+    lateCreates(h, 'notes/late');
+    late.v1LateNotBefore = 0;
+    await until(() => h.held() && account(h, last) === 'write-unknown', 'the Gap Review was interrupted', () => { clock += 10_000; });
+    expect([okfy.writes, h.journal.outstanding().length, h.journal.of(planId).length]).toEqual([2, 1, 1]);
+    await h.cm.switchBranch(back);
+    await h.stop();
+    h = await boot({ v1GapReview: true });
+    expect([planOf(h).planId, h.journal.outstanding().map(a => a.operationId === planId)]).toEqual([planId, [false]]);
+    return { h, through, last, landed: commits() };
+  }
+  const reconciles = (h: Host) => {
+    const hold = h.strategy.describeReviewWriteHold()!;
+    return h.strategy.reconcileReviewWriteHold({ agentName: hold.agentName, bundleDnaSha256: hold.bundleDnaSha256, operationId: hold.openOperationId! });
+  };
+  /** Everything is settled; the gap is not taken again, whatever a second pass would answer, and ordinary Review goes on. */
+  async function notRepeated(h: Host, last: number, landed: number) {
+    lateCreates(h, 'notes/again');
+    await weeks();
+    expect([h.held(), h.journal.outstanding().length]).toEqual([false, 0]);
+    expect([h.adapter.late, okfy.writes, commits(), account(h, last)]).toEqual([0, 2, landed, 'write-unknown']);
+    await ordinaryWrites(h, 'notes/b');
+    await h.stop();
+    h = await boot({ v1GapReview: true });
+    await weeks();
+    expect([h.adapter.late, account(h, last)]).toEqual([0, 'write-unknown']);
+  }
+
+  for (const first of ['after-refs', 'before-refs'] as const) {
+    for (const second of [['after-refs'], ['before-refs'], ['before-refs', 'contradicts']]) {
+      test(`a Chronicle fork back to the plan of an earlier Review (${first}), beside the unsettled publication of a later Gap Review (${second.join(', ')}): the Host settles both, and the gap is not taken again`, async () => {
+        const { h, last, landed } = await backToEarlierPlan(first, second);
+        // Held on disk while nothing is settled yet.
+        await until(() => account(h, last) === 'write-unknown', 'the gap was held', () => { clock += 1_000; });
+        expect([h.held(), h.journal.outstanding().length, h.adapter.late]).toEqual([true, 1, 0]);
+        // A gap recorded meanwhile: held as far as the later attempt can be about it, a row stored since is not.
+        const st = h.strategy as unknown as { v1GapAccounts(r: object[]): { v1Recovery: { gaps: Account[] } } };
+        const opened = h.journal.openedAt(h.journal.outstanding()[0]!.attempt)!;
+        const made = [last - 1, opened + 1].map(at => ({ fromSequence: at, throughSequence: at, reason: 'write-unconfirmed', cause: 'uncertain-write', at: new Date(0).toISOString(), attempts: 1 }));
+        expect(st.v1GapAccounts(made).v1Recovery.gaps.slice(-2).map(one => one.reason)).toEqual(['write-unknown', 'not-tried']);
+        await settles(h);
+        await notRepeated(h, last, landed);
+      }, 60_000);
+    }
+
+    test(`the same fork (${first}) with a hold only the operator may settle: nothing is settled before the gap is held, and it is not taken again`, async () => {
+      const { h, last, landed } = await backToEarlierPlan(first, [first], true);
+      okfy.locked = false;
+      await weeks();
+      expect([h.held(), h.journal.outstanding().length, account(h, last), h.adapter.late]).toEqual([true, 1, 'not-tried', 0]);
+      const st = h.strategy as unknown as { v1SaveRecovery?: () => boolean };
+      st.v1SaveRecovery = () => false;
+      expect(await reconciles(h)).toMatchObject({ resolved: false, code: 'publication-unsettled' });
+      expect([h.held(), h.journal.outstanding().length]).toEqual([true, 1]);
+      delete st.v1SaveRecovery;
+      expect(await reconciles(h)).toMatchObject({ resolved: true });
+      expect(account(h, last)).toBe('write-unknown');
+      await settles(h);
+      await notRepeated(h, last, landed);
     }, 60_000);
   }
 });
