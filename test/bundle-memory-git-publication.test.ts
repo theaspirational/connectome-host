@@ -1350,6 +1350,8 @@ class Scripted implements ProviderAdapter, DeclaresPrivateCompletionEvidence {
   duringTurn: (() => void) | null = null;
   /** Runs while a Review with a plan waits for its last scripted reply: after the look before it, ahead of its writes. */
   duringReview: (() => void) | null = null;
+  /** While set, every Review with no scripted reply creates this page, however many of them are withdrawn first. */
+  standing: string | null = null;
   [PRIVATE_COMPLETION_EVIDENCE](response: ProviderResponse): PrivateCompletionEvidence | undefined {
     return typeof response.providerStopReason === 'string' ? { protocol: 'anthropic-messages', token: response.providerStopReason } : undefined;
   }
@@ -1360,8 +1362,10 @@ class Scripted implements ProviderAdapter, DeclaresPrivateCompletionEvidence {
     let reply = 'Acknowledged.';
     if (JSON.stringify(request.messages).includes('[Memory Review: private pass]')) {
       this.reviews++;
-      if (this.plans.length === 1) this.duringReview?.();
-      reply = this.plans.shift() ?? JSON.stringify({ action: 'no_change', summary: 'nothing durable', candidates: [] });
+      if (this.plans.length === 1 || (this.plans.length === 0 && this.standing !== null &&
+        JSON.stringify(request.messages).includes('Private OKFy read-only lookup results'))) this.duringReview?.();
+      reply = this.plans.shift() ?? (this.standing === null ? JSON.stringify({ action: 'no_change', summary: 'nothing durable', candidates: [] })
+        : Scripted.create(this.standing)[JSON.stringify(request.messages).includes('Private OKFy read-only lookup results') ? 1 : 0]!);
     } else {
       this.ordinary++;
       this.duringTurn?.();
@@ -1372,10 +1376,13 @@ class Scripted implements ProviderAdapter, DeclaresPrivateCompletionEvidence {
   }
   /** One Review that creates `id`: its read of the page, then its plan. */
   creates(id: string): void {
-    this.plans.push(
+    this.plans.push(...Scripted.create(id));
+  }
+  static create(id: string): string[] {
+    return [
       JSON.stringify({ action: 'lookup', queries: [{ text: 'meetings' }], shows: [id] }),
       JSON.stringify({ action: 'plan', summary: 'a new note', candidates: ['a fact'],
-        updates: [{ path: id, mode: 'create', baseSha256: 'absent', content: page(`Fictional ${id}.`) }] }));
+        updates: [{ path: id, mode: 'create', baseSha256: 'absent', content: page(`Fictional ${id}.`) }] })];
   }
 }
 
@@ -1466,10 +1473,11 @@ describe.skipIf(!HAS_OKFY)('gitPublication: looked at again by the framework\'s 
   };
   /** An independent Review write, started by maintenance over new history, credited. */
   async function writes(h: Booted, id: string) {
-    h.adapter.creates(id);
+    h.adapter.standing = id;
     const before = h.strategy.getReviewedThroughSequence();
     await h.say(`Something fictional about ${id}.`);
-    await until(() => h.strategy.getReviewedThroughSequence() > before);
+    await until(() => h.strategy.getReviewedThroughSequence() > before && git('ls-tree', '--name-only', 'main', `${id}.md`) !== '');
+    h.adapter.standing = null;
     expect(git('show', `main:${id}.md`)).toContain(`Fictional ${id}.`);
     expect(isHeld(h)).toBe(false);
   }
