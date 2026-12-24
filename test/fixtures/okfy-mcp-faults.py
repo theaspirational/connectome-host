@@ -5,6 +5,8 @@ wrapped only to stop before or after them. Only the private publication connecti
 JSON {at, act, hostPid, seconds}; it is removed when it is used and `<fault file>.hit` says so.
 act: `child` this process ends; `host` the Host process ends first, then this one; `orphan` the Host process ends
 and this one goes on after `seconds`; `stall` only waits. Ends are SIGKILL: no handler, flush or close runs.
+`hostPid` 0 is the parent. On any other connection only `propose-row` is armed: the append of the ledger row stops
+after `bytes` bytes, and this process ends there.
 """
 import json
 import os
@@ -29,7 +31,7 @@ def at(point):
     hit.with_suffix(".tmp").write_text(json.dumps({"at": point, "act": act, "pid": os.getpid()}))
     hit.with_suffix(".tmp").rename(hit)
     if act in ("host", "orphan"):
-        os.kill(fault["hostPid"], signal.SIGKILL)
+        os.kill(fault["hostPid"] or os.getppid(), signal.SIGKILL)
     if act in ("host", "child"):
         os.kill(os.getpid(), signal.SIGKILL)
     time.sleep(fault.get("seconds", 0))
@@ -64,6 +66,28 @@ if "OKFY_PUBLICATION_SCRATCH" in os.environ:
     around(publication, "_transaction", after="after-refs", when=lambda b, lock, message, *r: message.startswith("okfy publish"))
     around(publication, "_forward", after="page-forwarded", when=lambda b, intent, rel: rel not in ("log.md", "meta/memory.jsonl"))
     around(publication, "_forward_index", before="files-forwarded", after="index-forwarded")
+    around(publication, "_salvage", before="salvage-begun")
+    # In log.md and synced, still in the ledger; then out of the ledger, and not answered.
+    around(publication, "_sync", after="salvage-saved", when=lambda path: Path(path).is_dir())
+    around(publication, "_sync", before="salvage-cut", when=lambda path: Path(path).name == "memory.jsonl")
+else:
+    from okfy import memory
+
+    class TornAppend:
+        def __getattr__(self, name):
+            return getattr(os, name)
+
+        def write(self, fd, data):
+            try:
+                fault = json.loads(FAULT.read_text())
+            except FileNotFoundError:
+                return os.write(fd, data)
+            if fault["at"] != "propose-row":
+                return os.write(fd, data)
+            FAULT.unlink()
+            os.write(fd, data[:fault["bytes"]])
+            os.kill(os.getpid(), signal.SIGKILL)
+    memory.os = TornAppend()
 
 from okfy_mcp.__main__ import main
 

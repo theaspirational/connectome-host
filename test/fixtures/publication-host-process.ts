@@ -110,7 +110,7 @@ const notices: string[] = [];
 const notice = coordinator.notice.bind(coordinator);
 coordinator.notice = (kind, message, data) => { notices.push(`${kind}: ${message}`); notice(kind, message, data); };
 const fw = await AgentFramework.create({
-  storePath: storeDir!, membrane, maintenanceIntervalMs: 0,
+  storePath: storeDir!, membrane, maintenanceIntervalMs: Number(process.env.PUBLICATION_HOST_MAINTENANCE_MS ?? 0),
   errorPolicy: { maxRetries: 0, onInferenceError: () => ({ retry: false }) },
   agents: [{ ...buildFrameworkAgentConfig(recipe, AGENT, MODEL, strategy), contextBudgetTokens: 60_000, maxTokens: 100,
     denyToolsAtDispatch: isolated.denyToolsAtDispatch }],
@@ -155,6 +155,8 @@ const observe = () => {
   };
 };
 const commands: Record<string, (c: any) => Promise<unknown>> = {
+  /** What the model says in the next Review, whoever starts it: for a Host whose AF timer runs (PUBLICATION_HOST_MAINTENANCE_MS). */
+  arm: async ({ updates }) => { script(updates); return null; },
   say: async ({ text }) => { adapter.full = true; fw.pushEvent({ type: 'external-message', source: 'test', content: text } as unknown as ProcessEvent); await fw.runUntilIdle(); return observe(); },
   /** One maintenance tick, as the framework's timer makes it, with what the model says if a Review starts. */
   tick: async ({ updates }) => { if (updates) script(updates); adapter.full = false; await fw.maintenanceTick(); return observe(); },

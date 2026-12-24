@@ -7,7 +7,7 @@ import { afterEach, beforeEach, describe, expect, test } from 'bun:test';
 import { execFileSync } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 import {
-  chmodSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, symlinkSync, unlinkSync, writeFileSync,
+  chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, symlinkSync, unlinkSync, writeFileSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
@@ -560,7 +560,15 @@ describe('initial baseline: the checked-out branch, whatever its name', () => {
           const client = () => ({
             close: async () => {},
             publications: { supported: async () => true, lost: () => false, recover: async () => ({ error: 'E_MEMORY_UNCERTAIN',
-              operation_id: operationId, message: 'mixed refs: the branch has the commit, the epoch does not' }) },
+              operation_id: operationId, message: 'mixed refs: the branch has the commit, the epoch does not' }),
+              // What OKFy says of a ledger with nothing pending: the branch, not the ledger, is what these cases are about.
+              ledger: async () => {
+                const file = join(bundle, 'meta/memory.jsonl');
+                const text = existsSync(file) ? readFileSync(file, 'utf8') : '';
+                const all = { length: Buffer.byteLength(text), sha256: digest(text) };
+                return { version: 1, path: 'meta/memory.jsonl', state: 'valid', reason: null, head: git('rev-parse', 'HEAD'),
+                  file: all, committed: all, pending: { length: 0, sha256: digest(''), rows: 0 }, torn: null };
+              } },
           }) as unknown as ReviewMemory;
           coordinator.reviewOpener = async () => client();
           coordinator.reviewMemory = client();
