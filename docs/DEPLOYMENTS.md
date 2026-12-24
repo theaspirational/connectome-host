@@ -125,6 +125,65 @@ holds it open. So if you delete a log while its service runs, nothing writes to
 it again until the next load. To cut a log, stop the service with its stop line,
 move or delete the log, and then start the service with its start line.
 
+**Stopping only when idle.** A maintenance job, such as one that copies the
+data directory while the host is down, can ask a headless host to stop only if
+it is idle at that moment:
+`connectome stop-if-idle` (an install's own command), or
+`connectome-host stop-if-idle --data-dir <absolute data dir>` from the package.
+The host listens for this only when its service environment sets
+`CONNECTOME_IDLE_STOP=1`; it then opens `idle-stop.sock` in its data directory,
+which only its user can connect to. Anyone who runs as that user can stop the
+service this way, so don't set it where an untrusted program, such as a tool
+the agent runs, shares the user.
+
+The host checks once, when it reads the request. If anything is in flight (a
+turn or its retry, a text or command it is still reading or handling, an event
+it is processing, a queued, gated or parked wake, a wake the wake gate holds on
+a timer such as a debounced batch or a `skip_reply` self-wake, a background
+script, a subagent, a session switch, an operator's work, a quarantine release,
+an update or an armed restart, a notice being posted, context maintenance, or
+less than 500 ms of quiet), it answers `busy` with the first
+thing it found and keeps serving: nothing is armed for later. Otherwise it
+starts its ordinary stop in the same step, refuses texts and commands from
+then on, and answers `closed` only after the framework has stopped and its
+store is closed, then exits 0. A stop that fails answers `failed` and exits 1.
+On a usage error the command prints help on stderr and exits 2
+without asking the host. Otherwise it prints one JSON line and exits 0 once
+the host answered `closed` and its process has gone, 3 when the host was busy,
+and 1 otherwise. It waits at most 180 s, never retries and never kills.
+Exit 1 after the request was sent can still mean the host is stopping: ask its
+supervisor. The host refuses this path when it runs with `--exit-when-idle`,
+a fleet, the Web UI, a notices home, recipe extensions or `conversations`;
+stop those the ordinary way. A host whose wake rules include a `judge` rule, or that runs an
+MCPL heartbeat server, always answers `busy` (docs/fleet-protocol.md §1.2). A
+host whose framework, while it was created, emitted more traces than it keeps
+for replay and queued events answers `busy` (`processing-unseen`) until the
+framework has completed an event that isn't an `external-message` and was
+queued after `create()` returned, so that the host saw its `process:received`
+(a `tool-result` counts). A pending `sleep` isn't counted: it is
+lost by this stop, as by a restart. Two short windows aren't seen yet, as
+§1.2 says: a coalesced message or push the modules are still handling, and
+the 2 s a mention in a tuned-out channel waits before the subconscious's
+reader starts.
+
+Under the service that `connectome service install` writes, exit 0 means the
+service stays down (`Restart=on-failure`; launchd's `SuccessfulExit` false),
+so the job starts it again when it is done. Never answer `busy` with
+`systemctl --user stop`: skip the run instead.
+
+Any other supervisor that restarts on a clean exit starts the host again at
+once: a systemd unit with `Restart=always`, a container with `restart: always`
+or `unless-stopped`. The command has already exited 0 by then, so a job that
+copies the data directory next would copy a live store. So have the job
+check that the service is down before it copies (for example, that
+`systemctl --user is-active <unit>` says `inactive`, or that the container is
+stopped), and skip the copy when it isn't.
+
+For a [supervised offline backup](./OFFLINE.md#backup-when-idle), prevent
+competing starts throughout the job. A single check that the service is down
+doesn't reserve it. Confirm the original process exited cleanly and arrange
+to restart safe originals even if the backup fails.
+
 A restart can make auxiliary model calls before any user message:
 agent-framework at once drains the compression and merge debt of the restored
 Context Manager. This happens only when the store has pending maintenance. The
@@ -153,8 +212,9 @@ under the working directory):
   `journalctl --user -u <unit>`. Those file names are conventions of the plist
   or the unit, and the host does not create them. `--headless` sends
   `process.stdout.write` and `process.stderr.write` to `data/headless.log`,
-  beside `headless.pid` and `ipc.sock`. But Bun's `console.*` bypasses those
-  methods. So `console.error` and `console.log` lines, such as
+  beside `headless.pid` and `ipc.sock`. But `console.*`, which in headless
+  mode is the host's own, bypasses those methods and writes to the
+  descriptors itself. So `console.error` and `console.log` lines, such as
   `[inference-failed]`, `[routeSpeech]` and `[webui] listening …`, still reach
   the supervisor's stdout and stderr. `console.error` and `console.warn` lines
   are written to `headless.log` as well, from the moment the data directory
@@ -273,7 +333,7 @@ A new resident runs on the host's defaults, and the section "The recipe" of [AGE
 The autobiographical strategy fills the context up to `contextBudgetTokens` less `maxTokens`, which it keeps for the reply. The system prompt and the tools' definitions come on top. If that prompt is over the model's context window, every reply fails ("prompt is too long") once the conversation fills the budget. Compression calls, whose contexts are small, still succeed. So the resident seems to think but not speak.
 - **The hard limit:** `(contextBudgetTokens − maxTokens) × (1 + overBudgetGraceRatio) + system prompt + tools < model window`. A compile aims at `contextBudgetTokens − maxTokens`, but it refuses only past a grace, `overBudgetGraceRatio` (0.02 unless set). So any layout can come out up to that much over.
 - **The working rule** leaves room for the reply too: `contextBudgetTokens + system prompt + tools ≤ model window`. A long turn's tool results add to the prompt between compiles. So a budget over the working rule leaves a turn less room before the API refuses its prompt. `maxStreamTokens` counts uncached input only, so with prompt caching on, it doesn't bound a turn.
-- **What the host checks:** on Anthropic's API, the host knows the window of some models. For such a model, a recipe that sets no budget gets the smaller of two values: its set's budget ("The defaults", next), or the window less the system prompt and 32k for the tools. Loading refuses three things, naming the numbers: a budget whose prompt, without the tools, would pass the window; a budget that leaves too little room for the head and the verbatim tail once `maxTokens` is kept for the reply; and a `maxTokens` over the model's maximum output. On any other provider, or for a model whose window the host doesn't know, the host says once at start that it didn't check the fit (a line that starts `[fit] Not checked`). The rules are then yours to keep.
+- **What the host checks:** on Anthropic's API, the host knows the window of some models. For such a model, a recipe that sets no budget gets the smaller of two values: its set's budget ("The defaults", next), or the window less the system prompt and 32k for the tools. Loading refuses three things, naming the numbers: a budget whose prompt, without the tools, would pass the window; a budget that leaves too little room for the head and the verbatim tail once `maxTokens` is kept for the reply; and a `maxTokens` over the model's maximum output. On any other provider, or for a model whose window the host doesn't know, the host says once at start that it didn't check the fit (a `[fit] Not checked` line). The rules are then yours to keep.
 - **The defaults,** for what a recipe leaves out, come in two sets, and the model picks one (`src/memory-defaults.ts`). A model that binds a reply's thinking to its request loses the thinking behind every reply after a fold's first change, on an account that enforces the binding ("Refusals and signed thinking", below, names the models; a Claude model that the host doesn't list counts as one). Its set folds seldom, and far each time: the budget is 830k, `maxTokens` is 32,000 where the recipe leaves the budget out too, `recentWindowTokens` is 40% of the budget up to 100k, and the standard solver block holds the layout while recent thinking is live ("The folding solver", below). A recipe on such a model that sets a budget of its own and no `maxTokens` gets 16,384, so that budget keeps the room it had. Every other model keeps its thinking across a fold: OpenAI's and Gemini's, and Claude up to Fable 5 and Opus 5. Its set folds a little at a time: the budget is 300k, `maxTokens` is 16,384, and `recentWindowTokens` is 40% of the budget. The model alone picks the set, not what the account does with a changed block, so a resident gets the same set at every start. In either set, the window holds the budget lower as above, and where the host can't check the window the budget is 300k. `headWindowTokens` is 4,000. Where the head and that tail wouldn't fit beside `maxTokens` within the grace, the tail is 40% of the budget less `maxTokens`, and on a model that binds, no more than the same 100k. Once the conversation is that long, a request under the larger budget carries about 800k tokens of it, with the system prompt and the tools on top. With prompt caching on, nearly all of that is read from the cache. `maxStreamTokens` is the budget plus 20k when the budget is left out too, else 150k. The host works that tail out once, from the recipe's budget. So if you lower the budget at runtime on a recipe without a tail of its own, lower `tailTokens` with it. Otherwise compiles fail once the history fills the tail.
 - **Watching it:** `/debug/context/makeup` ([debug-context-api.md](./debug-context-api.md)) counts the next request as its preview builds it, without what modules add at each turn. That total with `maxTokens` must stay under the window, with room for what modules add. The view gives no total when it can't get the count ("Compression and token counts", below). Trim the budget or `recentWindowTokens` before the total gets there.
 
@@ -634,12 +694,14 @@ errors or reasons either.
 - **A release that ends before its commit** is undone at the next start. The
   copy is restored, what the new release changed is kept aside, and the release
   before it starts. `/update` then says why. It shows the last 40 lines that the
-  new release wrote through console's `log`, `info`, `warn`, `error` and
-  `debug`, and to its stdout and stderr. The release kept those lines itself, in
-  `trial-log.json` in the install root. What those lines leave out is in the
-  service's log, or in the terminal of a host started by hand: console's other
-  methods, an error that Bun reported itself, and what the release's servers'
-  processes wrote. So is everything from a release that a signal ended (a stop,
+  new release wrote through the console and to its stdout and stderr: for a
+  headless release, every console method, each line with the time it was
+  written, as the service's log has it; for one in a terminal, console's
+  `log`, `info`, `warn`, `error` and `debug`, untimed. The release kept those
+  lines itself, in `trial-log.json` in the install root. What those lines
+  leave out is in the service's log, or in the terminal of a host started by
+  hand: in a terminal, console's other methods; an error that Bun reported
+  itself; and what the release's servers' processes wrote. So is everything from a release that a signal ended (a stop,
   or the OOM killer), or whose code didn't load.
 - **What each update copies:** the data directory, each fleet child's data
   directory, the MCPL settings file in the working directory, the agent overlay

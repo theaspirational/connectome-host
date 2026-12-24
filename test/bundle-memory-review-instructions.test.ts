@@ -565,6 +565,7 @@ describe('bundle-memory reviewInstructions — Host route (pinned local OKFy)', 
       model,
       config: registry.modules[0]!.config,
       agentName: 'PilotAgent',
+      denyTools: [],
       strategyFactory: () => buildFrameworkStrategy(recipe, model, timeZone, registry, 'PilotAgent'),
     }) as BundleMemoryModule;
     const framework = await AgentFramework.create({

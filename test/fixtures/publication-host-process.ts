@@ -106,7 +106,7 @@ const servers = mergeRecipeServers((recipe.mcpServers ?? {}) as unknown as Recor
 const isolated = isolateWith(registry, recipe, servers, storeDir!);
 const strategy = buildFrameworkStrategy(recipe, MODEL, timeZone, registry, AGENT) as BundleMemoryStrategy;
 const bundleMod = registry.modules[0]!.factory({
-  timeZone, storePath: storeDir!, model: MODEL, config: registry.modules[0]!.config, agentName: AGENT,
+  timeZone, storePath: storeDir!, model: MODEL, config: registry.modules[0]!.config, agentName: AGENT, denyTools: [],
   strategyFactory: () => buildFrameworkStrategy(recipe, MODEL, timeZone, registry, AGENT),
 }) as BundleMemoryModule;
 const adapter = new ScriptedAdapter();

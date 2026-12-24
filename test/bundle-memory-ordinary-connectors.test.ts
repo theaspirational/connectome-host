@@ -600,7 +600,7 @@ describe('bundle-memory ordinary connectors (Zulip and shell opt-in)', () => {
     const isolated = isolateWith(registry, recipe, servers, storeDir);
     const model = recipe.agent.model!;
     const strategy = buildFrameworkStrategy(recipe, model, 'UTC', registry, 'PilotAgent') as BundleMemoryStrategy;
-    const bundleMod = registry.modules[0]!.factory({ timeZone: 'UTC', storePath: storeDir, model, config: registry.modules[0]!.config, agentName: 'PilotAgent', strategyFactory: () => buildFrameworkStrategy(recipe, model, 'UTC', registry, 'PilotAgent') }) as BundleMemoryModule;
+    const bundleMod = registry.modules[0]!.factory({ timeZone: 'UTC', storePath: storeDir, model, config: registry.modules[0]!.config, agentName: 'PilotAgent', denyTools: [], strategyFactory: () => buildFrameworkStrategy(recipe, model, 'UTC', registry, 'PilotAgent') }) as BundleMemoryModule;
     const spy = new CapturingProviderAdapter(new MockAdapter({
       responseQueue: ['Synthetic ordinary Zulip reply.', 'Synthetic published reply.', JSON.stringify({ updates: [{ path: 'notes/zulip-ask', content: 'Synthetic Zulip ask reviewed.' }] })],
       defaultResponse: 'Acknowledged.',
@@ -781,7 +781,7 @@ describe('bundle-memory ordinary connectors (Zulip and shell opt-in)', () => {
     expect(isolated.servers.map(s => `${s.id}:${s.toolPrefix}`)).toEqual(['memory:memory', 'zulip:zulip', 'shell:shell']);
     const model = recipe.agent.model!;
     const strategy = buildFrameworkStrategy(recipe, model, 'UTC', registry, 'PilotAgent') as BundleMemoryStrategy;
-    const bundleMod = registry.modules[0]!.factory({ timeZone: 'UTC', storePath: storeDir, model, config: registry.modules[0]!.config, agentName: 'PilotAgent', strategyFactory: () => buildFrameworkStrategy(recipe, model, 'UTC', registry, 'PilotAgent') }) as BundleMemoryModule;
+    const bundleMod = registry.modules[0]!.factory({ timeZone: 'UTC', storePath: storeDir, model, config: registry.modules[0]!.config, agentName: 'PilotAgent', denyTools: [], strategyFactory: () => buildFrameworkStrategy(recipe, model, 'UTC', registry, 'PilotAgent') }) as BundleMemoryModule;
     const spy = new CapturingProviderAdapter(new MockAdapter({
       responseQueue: ['Synthetic ordinary shell reply.', JSON.stringify({ updates: [{ path: 'notes/shell-work', content: 'Synthetic shell work reviewed.' }] })],
       defaultResponse: 'Acknowledged.',

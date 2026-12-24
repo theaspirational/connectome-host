@@ -38,7 +38,7 @@ function fixture(command: string[], fault?: string) {
     env: {
       HOME: root, TMPDIR: root, XDG_CONFIG_HOME: root, XDG_CACHE_HOME: root, XDG_DATA_HOME: root,
       XDG_STATE_HOME: root, XDG_RUNTIME_DIR: root, DATA_DIR: data, MODEL_FACTS: 'off', CONNECTOME_UPDATE_CHECK: '0',
-      INDEX_FAULT: fault,
+      CONNECTOME_IDLE_STOP: '1', INDEX_FAULT: fault,
     },
     timeout: 10_000, killSignal: 'SIGKILL' as const,
   };
@@ -225,6 +225,8 @@ for (const [step, fault, reason] of [
     expect(result.signal, result.err).toBeNull();
     expect(result.code, result.err).toBe(1);
     expect(fs.readFileSync(join(data, 'headless.log'), 'utf8')).toContain('Session switch failed: ' + reason);
+    expect(fs.readFileSync(join(data, 'headless.log'), 'utf8')).toContain('idle-stop socket listening at');
+    expect(fs.existsSync(join(data, 'idle-stop.sock'))).toBe(false);
     expect(fs.existsSync(join(data, 'ipc.sock'))).toBe(false);
     expect(fs.existsSync(join(data, 'quarantine.sock'))).toBe(false);
     expect(fs.existsSync(join(data, 'headless.pid'))).toBe(false);
