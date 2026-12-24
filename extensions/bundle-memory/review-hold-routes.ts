@@ -61,6 +61,7 @@ export const MEMORY_REVIEW_RECONCILE_TEXT = Object.freeze({
   'ledger-unknown': 'OKFy could not say whether the memory ledger holds only committed rows and pending proposals; the hold stays',
   'ledger-changed': 'Committed rows of the memory ledger are altered or missing on disk or in the index; the hold stays',
   'ledger-invalid': 'The memory ledger holds an uncommitted row that is not a pending proposal; the hold stays',
+  'ledger-short': 'The memory ledger is shorter than the committed one, and OKFy has not confirmed that it was completed; the hold stays',
   'ledger-fragment': 'The memory ledger ends in an incomplete row, and OKFy has not confirmed that it was set aside; the hold stays',
   'main-not-validated': 'The bundle\'s current main could not be validated as the confirmed memory; the hold stays',
   'save-failed': 'Reconciled state could not be saved; the hold stays',

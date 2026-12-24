@@ -5,7 +5,8 @@ import { join } from 'node:path';
 import { McplServerConnection, McplUnreapedLaunchError, type McplServerConfig } from '@animalabs/agent-framework';
 import { noteId } from './notes-scope.js';
 import {
-  AnswerCheckError, linkPublications, PUBLICATION_SCRATCH_ENV, type PublicationClient, type PublicationJournalSource,
+  AnswerCheckError, linkPublications, PUBLICATION_SCRATCH_ENV, type LedgerBeforeWrite, type PublicationClient,
+  type PublicationJournalSource,
 } from './publication-link.js';
 import type { ReviewProvenanceEntry, SharedNote } from './types.js';
 import { compactReviewEvidenceRef, reviewProvenanceView, type ReviewEvidenceScope } from './review-provenance.js';
@@ -782,14 +783,17 @@ export interface ReviewMemory {
  * connector registry. It is not reachable by tool name (or a caller claim).
  * The closure only lends the bounded operations of the review runner.
  * `publications`: write only by Git refs, each attempt recorded there; the
- * child then gets a private scratch directory, removed once it has exited. */
-export async function openReviewMemory(config: McplServerConfig, publications?: PublicationJournalSource): Promise<ReviewMemory> {
+ * child then gets a private scratch directory, removed once it has exited.
+ * `ledgerBeforeWrite`: asked ahead of each such write. */
+export async function openReviewMemory(
+  config: McplServerConfig, publications?: PublicationJournalSource, ledgerBeforeWrite?: LedgerBeforeWrite,
+): Promise<ReviewMemory> {
   if (!publications) return connectReviewMemory(config);
   const scratch = mkdtempSync(join(tmpdir(), 'okfy-publication-'));
   try {
     const memory = await connectReviewMemory({
       ...config, allowHostCommands: true, env: { ...config.env, [PUBLICATION_SCRATCH_ENV]: scratch },
-    }, publications);
+    }, publications, ledgerBeforeWrite);
     return {
       ...memory,
       close: async () => {
@@ -803,7 +807,9 @@ export async function openReviewMemory(config: McplServerConfig, publications?: 
   }
 }
 
-async function connectReviewMemory(config: McplServerConfig, publications?: PublicationJournalSource): Promise<ReviewMemory> {
+async function connectReviewMemory(
+  config: McplServerConfig, publications?: PublicationJournalSource, ledgerBeforeWrite?: LedgerBeforeWrite,
+): Promise<ReviewMemory> {
   let connection: McplServerConnection;
   try {
     connection = await McplServerConnection.connect(config, { version: '0.5.0' });
@@ -827,7 +833,7 @@ async function connectReviewMemory(config: McplServerConfig, publications?: Publ
   });
   // With publications there is no other way to write: an OKFy without them is refused, never written to directly.
   const link = publications && linkPublications(connection, callAny,
-    listTools, publications);
+    listTools, publications, ledgerBeforeWrite);
   const callWrite = link?.write ?? callTool;
   return {
     ...(link ? { publications: link.client } : {}),

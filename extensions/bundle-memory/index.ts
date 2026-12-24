@@ -141,7 +141,8 @@ export function register(api: ExtensionApi, rawConfig: Record<string, unknown>):
     coordinator.bindLateReviewRoute(resolveLateReviewRoute(resolved.nativeReview, ctx.providerRoute));
     module = new BundleMemoryModule(coordinator, () => {
       if (!reviewServer) throw new Error('bundle-memory requires a validated tool isolation configuration');
-      return openReviewMemory(reviewServer, resolved.gitPublication ? () => coordinator.publications : undefined);
+      if (!resolved.gitPublication) return openReviewMemory(reviewServer);
+      return openReviewMemory(reviewServer, () => coordinator.publications, async () => await coordinator.ledgerBeforeWrite?.() ?? null);
     });
     return module;
   });

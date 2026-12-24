@@ -20,10 +20,12 @@
  *     `publication.recover(bundle, intent)` as it is.
  *  4. `okfy_publication_ledger` `{}` answers `publication.ledger_state(bundle)`
  *     as it is (a35033eb).
- *  5. Optional: `okfy_publication_salvage` `{ expected }` takes one complete,
- *     unmodified answer of (4) that says `torn` with a `fragment`, and moves that
- *     fragment out of the ledger, into log.md (d2745b79). It answers `{ version: 1, effect, replayed,
- *     reason, fragment, ledger }`; anything but `salvaged` leaves the hold.
+ *  5. `okfy_publication_reconcile` `{ expected }` answers
+ *     `publication.reconcile(bundle, expected)` as it is (1cb44a8a). `expected` is one
+ *     complete, unmodified answer of (4). It gives a ledger that is only a shorter
+ *     first part of HEAD's the rest of it, or moves a fragment at its end into
+ *     log.md, and names what was not recorded. Asked only once no attempt is
+ *     outstanding (`recover` first). It restores no proposal.
  *
  * `host/command` is agent-framework's existing server-to-host request; its
  * authority (`allowHostCommands`) is given to this private connection alone,
@@ -53,18 +55,24 @@ import type { PublicationContradiction, PublicationIntent, PublicationJournal } 
 export const PUBLICATION_RECORD_COMMAND = 'okfy/publication-record';
 export const PUBLICATION_RECOVER_TOOL = 'okfy_publication_recover';
 export const PUBLICATION_LEDGER_TOOL = 'okfy_publication_ledger';
-export const PUBLICATION_SALVAGE_TOOL = 'okfy_publication_salvage';
+export const PUBLICATION_RECONCILE_TOOL = 'okfy_publication_reconcile';
 export const PUBLICATION_SCRATCH_ENV = 'OKFY_PUBLICATION_SCRATCH';
 
 /** The open store's journal, or null while no store is open. */
 export type PublicationJournalSource = () => PublicationJournal | null;
+
+/**
+ * Asked ahead of every write: the code of what in the ledger stands against it, after OKFy settled what it can, or null.
+ * Another OKFy client may have been killed in the middle of a row since the last look, also during this Review.
+ */
+export type LedgerBeforeWrite = () => Promise<string | null>;
 
 /** OKFy answered a write without an error, and the Host's own check of that answer failed: no interruption. */
 export class AnswerCheckError extends Error {}
 
 /** What a Review client that publishes by Git refs offers the reconciliation. */
 export interface PublicationClient {
-  /** Whether the connected OKFy adapter does the things above that are not optional. Rejects when it could not be asked. */
+  /** Whether the connected OKFy adapter does the things above. Rejects when it could not be asked. */
   supported(): Promise<boolean>;
   /** The connection ended, or a write got no answer: the child is to be drained and replaced. */
   lost(): boolean;
@@ -73,16 +81,27 @@ export interface PublicationClient {
   /** `publication.ledger_state`: read-only. Rejects when there is no answer of the known form. */
   ledger(): Promise<PublicationLedger>;
   /**
-   * Have OKFy take the fragment of this very answer out of the ledger. True only when it says that it did, or had
-   * done it already. False: refused, not offered, or not known; look again (`ledger`) before anything is asked again.
+   * `publication.reconcile` for this very answer. `refused`: this request changed nothing. Rejects when it is not known
+   * what it did; look again (`ledger`) before anything is asked again, also the same.
    */
-  salvage(expected: PublicationLedger): Promise<boolean>;
+  reconcile(expected: PublicationLedger): Promise<LedgerReconciliation | 'refused'>;
 }
+
+/** What OKFy did to the ledger, and what it names as not recorded: a path and a status, never any text. */
+export interface LedgerReconciliation {
+  effect: 'completed' | 'salvaged' | 'unchanged';
+  /** The ledger as OKFy left it. */
+  ledger: PublicationLedger;
+  /** Proposal files that HEAD has and the working tree lacks. Not why: a file somebody deleted looks the same. */
+  missingProposals: ReadonlyArray<{ path: string; decision: MissingProposalDecision }>;
+}
+const MISSING_PROPOSAL_DECISIONS = ['not-recorded', 'recorded', 'unknown'] as const;
+type MissingProposalDecision = typeof MISSING_PROPOSAL_DECISIONS[number];
 
 /** A stretch of the ledger, in bytes. */
 interface LedgerExtent { length: number; sha256: string }
 
-/** OKFy's answer about `meta/memory.jsonl`, field for field and never changed here: a salvage sends it back whole. */
+/** OKFy's answer about `meta/memory.jsonl`, field for field and never changed here: a reconciliation sends it back whole. */
 export type PublicationLedger = Readonly<{ version: 1; path: typeof MEMORY_LEDGER }> & (
   | { state: 'valid'; reason: null; head: string; file: LedgerExtent; committed: LedgerExtent; pending: LedgerExtent & { rows: number }; torn: null }
   | { state: 'torn'; reason: string; head: string; file: LedgerExtent; committed: LedgerExtent; pending: LedgerExtent & { rows: number };
@@ -139,11 +158,19 @@ export function readPublicationLedger(value: unknown): PublicationLedger {
  * ends the line with its next append. Null for `ledger`: there is no answer that
  * fits the bundle as it is now.
  */
-export function ledgerFault(ledger: PublicationLedger | null): 'ledger-unknown' | 'ledger-changed' | 'ledger-invalid' | 'ledger-fragment' | null {
+export function ledgerFault(
+  ledger: PublicationLedger | null,
+): 'ledger-unknown' | 'ledger-changed' | 'ledger-invalid' | 'ledger-short' | 'ledger-fragment' | null {
   if (!ledger || ledger.state === 'unknown') return 'ledger-unknown';
+  // Whether it is a first part of HEAD's, byte for byte, OKFy checks before it completes it.
+  if (ledger.state === 'changed' && ledger.file.length < ledger.committed.length) return 'ledger-short';
   if (ledger.state === 'torn') return { proposal: null, fragment: 'ledger-fragment' as const, other: 'ledger-invalid' as const }[ledger.torn.kind];
   return ledger.state === 'valid' ? null : `ledger-${ledger.state}`;
 }
+
+/** The faults OKFy can end itself (`reconcile`). Every other is the owner's, or asked about again. */
+export const isLedgerMendable = (fault: string | null): fault is 'ledger-short' | 'ledger-fragment' =>
+  fault === 'ledger-short' || fault === 'ledger-fragment';
 
 /** Whether the answer is about the bundle as it is at `head` and on disk now. */
 export function ledgerIsOf(ledger: PublicationLedger, head: string, bundle: Pick<BundleStore, 'worktreeFileDigest' | 'committedFileDigest'>): boolean {
@@ -152,14 +179,55 @@ export function ledgerIsOf(ledger: PublicationLedger, head: string, bundle: Pick
     same(bundle.worktreeFileDigest(MEMORY_LEDGER), ledger.file);
 }
 
-/** Whether a salvage answer says that exactly the fragment of `expected` is out, and the ledger valid. */
-function salvaged(answer: unknown, expected: PublicationLedger): boolean {
-  const v = fields(answer);
-  if (!hasExactly(v, ['version', 'effect', 'replayed', 'reason', 'fragment', 'ledger']) || v.version !== 1 ||
-      v.effect !== 'salvaged' || typeof v.replayed !== 'boolean') return false;
-  const fragment = extent(v.fragment);
-  return fragment !== null && fragment.length === expected.torn?.length && fragment.sha256 === expected.torn.sha256 &&
-    readPublicationLedger(v.ledger).state === 'valid';
+/** The answer of `okfy_publication_reconcile` to `expected`, or a throw when it does not say what became of exactly that. */
+export function readLedgerReconciliation(value: unknown, expected: PublicationLedger): LedgerReconciliation | 'refused' {
+  const v = fields(value);
+  // Only OKFy's own refusal says that nothing was written.
+  if (v?.version === 1 && v.error === 'E_LEDGER_RECONCILE' && v.effect === 'refused') return 'refused';
+  const interrupted = fields(v?.interrupted);
+  const missing = interrupted?.missing_proposals;
+  const fault = ledgerFault(expected);
+  const effect = fault === 'ledger-short' ? 'completed' : fault === 'ledger-fragment' ? 'salvaged' : 'unchanged';
+  const known = (): boolean => {
+    if (!hasExactly(v, ['version', 'effect', 'replayed', 'reason', 'completed', 'fragment', 'ledger', 'interrupted']) || v.version !== 1 ||
+        v.effect !== effect || typeof v.replayed !== 'boolean' || (effect === 'unchanged' && v.replayed) || v.reason !== null) return false;
+    const completed = extent(v.completed);
+    if (effect === 'completed' ? completed?.length !== expected.committed!.length - expected.file!.length : v.completed !== null) return false;
+    const fragment = extent(v.fragment);
+    if (effect === 'salvaged' ? fragment?.length !== expected.torn!.length || fragment.sha256 !== expected.torn!.sha256
+      : v.fragment !== null) return false;
+    const ledger = readPublicationLedger(v.ledger);
+    const pending = expected.pending ?? { length: 0, sha256: EMPTY_SHA256, rows: 0 };
+    return ledger.state === 'valid' && ledger.head === expected.head &&
+      ledger.committed.length === expected.committed!.length && ledger.committed.sha256 === expected.committed!.sha256 &&
+      ledger.pending.length === pending.length && ledger.pending.sha256 === pending.sha256 && ledger.pending.rows === pending.rows &&
+      hasExactly(interrupted, ['command', 'missing_proposals']) && interrupted.command === (effect === 'salvaged' ? 'not-recorded' : null) &&
+      Array.isArray(missing) && missing.every(item => hasExactly(fields(item), ['path', 'decision']) &&
+        typeof item.path === 'string' && (MISSING_PROPOSAL_DECISIONS as readonly unknown[]).includes(item.decision));
+  };
+  if (!known()) throw new Error('OKFy gave no answer of the known form about the ledger it was asked to reconcile');
+  return { effect, ledger: v!.ledger as PublicationLedger, missingProposals: missing as LedgerReconciliation['missingProposals'] };
+}
+
+/** One path OKFy named, as a notice may show it: its file name comes from the bundle, so only a plain one is shown. */
+const shownProposal = (path: string) => /^proposals\/[A-Za-z0-9][A-Za-z0-9._-]{0,119}\.md$/.test(path) ? path : 'proposals/(name not shown)';
+const MAX_SHOWN_PROPOSALS = 8;
+const DECISION_TEXT: Record<MissingProposalDecision, string> = {
+  'not-recorded': 'no decision recorded', recorded: 'a decision is recorded', unknown: 'the ledger cannot say whether it was decided',
+};
+
+/**
+ * What a person is to know of tracked proposal files that are gone, or null: a file whose decision is recorded is as it
+ * should be. It says what is there and what is not, and no cause.
+ */
+export function missingProposalsText(missing: LedgerReconciliation['missingProposals']): string | null {
+  if (missing.every(item => item.decision === 'recorded')) return null;
+  // Those that need a look first; the rest is counted.
+  const order = [...missing.filter(item => item.decision !== 'recorded'), ...missing.filter(item => item.decision === 'recorded')];
+  const shown = order.slice(0, MAX_SHOWN_PROPOSALS).map(item => `${shownProposal(item.path)} (${DECISION_TEXT[item.decision]})`);
+  const more = order.length - shown.length;
+  return `Proposal files that the bundle's HEAD has are missing in its working tree: ${shown.join(', ')}${more > 0 ? ` and ${more} more` : ''}. ` +
+    'Why is not known. None was restored and no decision was made up; the owner looks at the file in HEAD and restores it, or decides anew';
 }
 
 const EPOCH = 'refs/okfy/epoch';
@@ -201,7 +269,7 @@ export function okfyTakesPublication(tools: unknown): boolean {
     return properties !== null && Object.hasOwn(properties, 'attempt');
   };
   return takesAttempt('okfy_write') && takesAttempt('okfy_reorganize') &&
-    named(PUBLICATION_RECOVER_TOOL) !== null && named(PUBLICATION_LEDGER_TOOL) !== null;
+    [PUBLICATION_RECOVER_TOOL, PUBLICATION_LEDGER_TOOL, PUBLICATION_RECONCILE_TOOL].every(name => named(name) !== null);
 }
 
 /**
@@ -215,6 +283,7 @@ export function linkPublications(
   callTool: (tool: string, input: Fields) => Promise<string>,
   listTools: () => Promise<unknown>,
   journalOf: PublicationJournalSource,
+  ledgerBeforeWrite: LedgerBeforeWrite = async () => null,
 ): { write: CallTool; client: PublicationClient } {
   const supported = async () => okfyTakesPublication(await listTools());
   /** The attempts this client was given; an intent for any other is not stored. */
@@ -253,12 +322,18 @@ export function linkPublications(
       return nothingPublished('OKFy could not be asked for its tools; nothing was sent');
     }
     if (!takes) return nothingPublished('the connected OKFy does not publish by Git refs; nothing was sent');
+    const stands = await ledgerBeforeWrite().catch(() => 'ledger-unknown');
     const attempt = randomUUID();
     try {
       journal.open(attempt, operationId);
     } catch (err) {
       // Nothing was sent. What stands in the way is in the journal, and stops the next Review (strategy.ts).
       return nothingPublished(`${err instanceof Error ? err.message : err}; nothing was sent`);
+    }
+    if (stands !== null) {
+      // On record, so that a plan stopped here in the middle is settled like an interrupted one, not by the operator.
+      journal.withdraw(attempt, 'ledger-held');
+      return nothingPublished(`the memory ledger stands against a write (${stands}); nothing was sent`);
     }
     mine.add(attempt);
     let answer: string | undefined;
@@ -306,19 +381,16 @@ export function linkPublications(
       lost: () => lost,
       recover: async intent => JSON.parse(await callTool(PUBLICATION_RECOVER_TOOL, { intent })) as unknown,
       ledger: async () => readPublicationLedger(JSON.parse(await callTool(PUBLICATION_LEDGER_TOOL, {}))),
-      salvage: async expected => {
-        if (ledgerFault(expected) !== 'ledger-fragment') return false;
-        const tools = await listTools();
-        if (!Array.isArray(tools) || !tools.some(t => fields(t)?.name === PUBLICATION_SALVAGE_TOOL)) return false;
+      reconcile: async expected => {
         let answer: string;
         try {
-          answer = await callTool(PUBLICATION_SALVAGE_TOOL, { expected });
+          answer = await callTool(PUBLICATION_RECONCILE_TOOL, { expected });
         } catch (err) {
           // The child may still be at work on it: drained and replaced before anything is asked again.
           lost = true;
           throw err;
         }
-        return salvaged(JSON.parse(answer), expected);
+        return readLedgerReconciliation(JSON.parse(answer), expected);
       },
     },
   };
@@ -382,4 +454,17 @@ export async function settlePublications(
     if (known) contradicted.set(attempt, known[1]);
   }
   return contradicted;
+}
+
+/**
+ * After OKFy completed the ledger: ask it again about the last attempt whose files it had found `diverged`. A ledger
+ * that was cut short is one reason for that, a page somebody edited is another; only OKFy's own answer replaces the
+ * stored one. It is only looked at: `recover` moves no file for an attempt recorded as diverged. An earlier attempt
+ * needs no look, because no publication starts before the ledger is whole.
+ */
+export async function reviewDivergedPublication(journal: PublicationJournal, client: PublicationClient): Promise<void> {
+  const last = journal.held().filter(a => a.intent?.phase === 'diverged').at(-1);
+  if (!last || journal.fault !== null) return;
+  const answer = fields(await client.recover(last.intent!));
+  if (answer?.outcome === 'published') journal.record(last.attempt, answer.intent);
 }

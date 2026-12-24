@@ -261,6 +261,8 @@ export class BundleMemoryCoordinator {
   /** gitPublication: the open store's attempts, and the strategy's settling of them (both bound by the strategy). */
   publications: PublicationJournal | null = null;
   releasePublications: (() => Promise<void>) | null = null;
+  /** gitPublication: what in the memory ledger stands against a write that is about to be sent, or null (bound by the strategy). */
+  ledgerBeforeWrite: (() => Promise<string | null>) | null = null;
   /** Whether the recipe enables the history module, so the agent has `history--search` (set at tool isolation). */
   historySearchAvailable = false;
   /**

@@ -625,7 +625,7 @@ one sentence (`reconciled`, `binding-mismatch`, `operation-mismatch`,
 `writer-exit-unconfirmed`, `diverged`, `uncommitted`, `writer-unsettled`,
 `core-uncommitted`, `core-not-confirmed`, `recorded-core-unbound`,
 `head-moved`, `publication-unsettled`, `ledger-unknown`, `ledger-changed`,
-`ledger-invalid`, `ledger-fragment`, `main-not-validated`, `save-failed` and
+`ledger-invalid`, `ledger-short`, `ledger-fragment`, `main-not-validated`, `save-failed` and
 the other refusals), plus per-operation
 identifiers, recorded status and outcome of exact shape. The Web UI rebuilds
 the answer field by field: a code it does not know is shown as
@@ -683,21 +683,49 @@ gets no writes; there is no fallback to direct ones.
 Under `gitPublication` the ledger need not equal the one at `HEAD`. Once the
 attempts are settled the Host asks OKFy (`okfy_publication_ledger`) what the file
 holds beyond `HEAD`, and takes the answer only for the same `HEAD` and the same
-bytes; every other check above stays. An adapter without that call gets no writes.
+bytes; every other check above stays. An adapter without that call, or without
+`okfy_publication_reconcile`, gets no writes.
 
 - Pending proposals do not hold the settlement up. They are neither committed nor
   counted by it, and the next Review write takes them along. The same goes for a
   whole proposal that lacks only its final line end.
-- `ledger-fragment`: the last row is incomplete. If nothing else stands against the
-  settlement, the Host asks OKFy once to take exactly that fragment out
-  (`okfy_publication_salvage`, where the adapter offers it; OKFy keeps the fragment in
-  `log.md`) and reads everything again. Without OKFy's confirmation the hold stays, and
-  the next look starts with the publications and a new answer.
+- `ledger-fragment`: the last row is incomplete. `ledger-short`: the file is shorter than
+  the one at `HEAD`. If nothing else stands against the settlement, the Host asks OKFy
+  once (`okfy_publication_reconcile`, with OKFy's own complete answer) to settle exactly
+  that. OKFy moves the fragment to `log.md`, or appends the missing bytes from `HEAD` when
+  the file is a first part of it, byte for byte. Without OKFy's confirmation the hold
+  stays, and nothing is asked again before the next look has read the ledger anew.
+  Beside contradictory evidence nothing is completed from `HEAD`.
 - `ledger-invalid`: an uncommitted row is not a proposal. `ledger-changed`: committed
   rows are altered or missing. Both are the owner's to settle.
 - `ledger-unknown`: OKFy could not say, or its answer did not fit. The Host asks again.
 
-The Host itself never writes the ledger.
+The Host itself never writes the ledger. It looks at it also when no publication is
+held, so a ledger that was cut after its publication was settled is found before the
+next Review. It looks again ahead of each write of a Review: another OKFy client may
+have been killed in the middle of a row meanwhile, and a write that met such a row would
+leave a stop for the operator (`okfy-uncertain`, which the Host never lifts itself). If
+the ledger cannot be settled then, the write is not sent. What is left is a client that
+dies in the moment between that look and OKFy taking its lock. A repair credits nothing
+and moves no frontier. An attempt recorded as `diverged` becomes `settled` only when
+OKFy says so when asked again.
+
+Two notices say what was not recorded. Neither stops writes, and neither has any text of
+a page, a proposal or a row:
+
+- `bundle-ledger-row-incomplete`: a command was interrupted while it wrote its row.
+  What it was to record does not count as done, whatever the fragment in `log.md` says.
+- `bundle-proposal-missing`: proposal files that `HEAD` has are missing in the working
+  tree, with their paths and whether the ledger has a decision about them (`-clear` when
+  that ends). The cause is not known: an interrupted decision and a file deleted by hand
+  look the same. The Host restores none. Look at `git show HEAD:<path>`, restore it with
+  `git restore --source=HEAD -- <path>` if it is still wanted, and decide anew.
+
+Limits: a proposal that was never committed is not named when it is missing, so no notice
+does not prove that none is. While the ledger ends in a whole proposal without its line
+end, OKFy is not asked (it would refuse), so nothing is named until a later write has
+ended that line. If the Host also ends after OKFy cut a fragment and before the Host had
+the answer, `bundle-ledger-row-incomplete` is not sent; the bytes are in `log.md`.
 
 The Host looks at start, before each Review, and while something is held again
 from agent-framework's maintenance pass, between ordinary turns. So with `maintenanceIntervalMs: 0` only a maintenance pass asked for by
