@@ -2134,6 +2134,7 @@ export type ReviewWriteReconcileCode =
   | 'ledger-unknown'
   | 'ledger-changed'
   | 'ledger-invalid'
+  | 'ledger-short'
   | 'ledger-fragment'
   | 'main-not-validated'
   | 'save-failed';

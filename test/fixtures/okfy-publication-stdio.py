@@ -3,11 +3,9 @@
 `provision <bundle> <sample dir>` makes a synthetic pack. `serve <bundle>` speaks the publication contract
 (extensions/bundle-memory/publication-link.ts) on stdio, one JSON object a line. The file named by FAULT_FILE
 says where the next publication is interrupted; it is removed when it is used. `propose <bundle> <name>` files a
-fictional pending proposal, as any other session would.
+fictional pending proposal, as any other session would; `propose-killed` is one killed in the middle of its ledger row.
 
-`okfy_publication_salvage` is a stand-in by its contract only (the core used here, a35033eb, has none), and does not keep
-the fragment in log.md as OKFy does: SALVAGE=1 offers it, and
-SALVAGE_LOG gets a line for each request.
+RECONCILE_LOG gets a line for each `okfy_publication_reconcile` request, and NO_RECONCILE=1 does not offer the tool.
 """
 import json
 import os
@@ -20,7 +18,7 @@ import time
 from pathlib import Path
 from shutil import copytree
 
-from okfy import evolution, frontmatter, proposals, publication
+from okfy import evolution, frontmatter, memory, proposals, publication
 from okfy.archetype import load_archetype
 from okfy.bundle import Bundle
 from okfy.gitenv import run_git
@@ -70,6 +68,19 @@ if verb == "provision":
 if verb == "propose":
     propose(sys.argv[3])
     sys.exit()
+
+if verb == "propose-killed":
+    class HalfWrite:
+        def __getattr__(self, name):
+            return getattr(os, name)
+
+        def write(self, fd, line):
+            os.write(fd, line[:len(line) // 2])
+            os.kill(os.getpid(), signal.SIGKILL)
+
+    memory.os = HalfWrite()
+    propose(sys.argv[3])
+    sys.exit("the row was not written by okfy.memory")
 
 out_lock, answers, next_id = threading.Lock(), {}, 0
 scratch = os.environ.get("OKFY_PUBLICATION_SCRATCH")
@@ -140,24 +151,25 @@ def _transaction(bundle, lock, message, *lines):
 publication._transaction = _transaction
 
 
-def salvage(bundle, expected):
-    with open(os.environ["SALVAGE_LOG"], "a") as log:
+def reconcile(bundle, expected):
+    with open(os.environ["RECONCILE_LOG"], "a") as log:
         log.write(json.dumps(expected) + "\n")
-    if fault("salvage-refused"):
-        return {"error": "E_LEDGER_SALVAGE", "effect": "refused", "message": "fixture"}
-    if fault("salvage-uncertain"):
-        return {"error": "E_MEMORY_UNCERTAIN", "effect": "uncertain", "message": "fixture"}
-    if expected != publication.ledger_state(bundle) or (expected["torn"] or {}).get("kind") != "fragment":
-        return {"error": "E_LEDGER_SALVAGE", "effect": "refused", "message": "not the ledger as it is"}
-    ledger = root / "meta/memory.jsonl"
-    ledger.write_bytes(ledger.read_bytes()[:-expected["torn"]["length"]])
-    if fault("salvage-lost"):
+    if fault("reconcile-refused"):
+        return publication.reconcile(bundle, {})
+    if fault("reconcile-uncertain"):
+        return {"version": 1, "error": "E_MEMORY_UNCERTAIN", "effect": "uncertain", "reason": "fixture"}
+    if fault("reconcile-partial"):
+        ledger = root / "meta/memory.jsonl"
+        rest = publication.blob(bundle, "HEAD", "meta/memory.jsonl")[ledger.stat().st_size:]
+        with ledger.open("ab") as out:
+            out.write(rest[:len(rest) // 2])
         die()
-    fragment = {key: expected["torn"][key] for key in ("length", "sha256")}
-    if fault("salvage-other"):
-        fragment["length"] += 1
-    return {"version": 1, "effect": "salvaged", "replayed": False, "reason": None, "fragment": fragment,
-            "ledger": publication.ledger_state(bundle)}
+    answer = publication.reconcile(bundle, expected)
+    if fault("reconcile-lost"):
+        die()
+    if fault("reconcile-other"):
+        return {**answer, "extra": 1}
+    return answer
 
 
 def call(name, a):
@@ -170,8 +182,8 @@ def call(name, a):
             propose("meanwhile")
             return stale
         return publication.ledger_state(bundle)
-    if name == "okfy_publication_salvage":
-        return salvage(bundle, a["expected"])
+    if name == "okfy_publication_reconcile":
+        return reconcile(bundle, a["expected"])
     if name == "okfy_publication_recover":
         return publication.recover(bundle, a["intent"])
     if fault("uncertain"):
@@ -198,9 +210,10 @@ def tool(ident, name, arguments):
     except ValueError as exc:
         code, _, _ = str(exc).partition(":")
         out = {"error": code, "message": str(exc), "effect": "refused"}
-    if fault("lose-answer"):
+    writes = not name.startswith("okfy_publication_")      # the Host asks those by itself, at any time
+    if writes and fault("lose-answer"):
         die()
-    if fault("wrong-commit"):
+    if writes and fault("wrong-commit"):
         out = {**out, "commit": "0" * 40}
     send({"jsonrpc": "2.0", "id": ident, "result": {"content": [{"type": "text", "text": json.dumps(out)}]}})
 
@@ -210,7 +223,7 @@ TOOLS = [{"name": n, "description": "fixture", "inputSchema": {"type": "object",
          for n in ("okfy_write", "okfy_reorganize")]
 if attempt:
     TOOLS += [{"name": f"okfy_publication_{n}", "description": "fixture", "inputSchema": {"type": "object"}}
-              for n in ("recover", "ledger", *(["salvage"] if os.environ.get("SALVAGE") == "1" else []))]
+              for n in ("recover", "ledger", *([] if os.environ.get("NO_RECONCILE") == "1" else ["reconcile"]))]
 
 for line in sys.stdin:
     message = json.loads(line)

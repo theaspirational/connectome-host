@@ -94,8 +94,9 @@ export interface PublicationAttempt {
  * `lost`: the call ended without an answer. `epoch-stale`: OKFy refuses every
  * write until its epoch and the branch agree. `uncertain`: any other answer
  * that is not a definite refusal, which nobody but the operator can settle.
+ * `ledger-held`: the Host did not send the write, because the memory ledger stood against any.
  */
-export const PUBLICATION_WITHDRAWALS = ['lost', 'epoch-stale', 'uncertain'] as const;
+export const PUBLICATION_WITHDRAWALS = ['lost', 'epoch-stale', 'uncertain', 'ledger-held'] as const;
 export type PublicationWithdrawal = typeof PUBLICATION_WITHDRAWALS[number];
 
 /** What contradicted what, as a closed set: never OKFy's text. */

@@ -18,7 +18,10 @@ import { inventoryDifference, MEMORY_LEDGER, orderCoreFiles, snapshot } from './
 import type { InitialBaselineState } from './initial-baseline.js';
 import { acceptInitialBaseline } from './initial-baseline.js';
 import { PublicationJournal, type PublicationContradiction } from './publication-journal.js';
-import { epochFault, ledgerFault, ledgerIsOf, settlePublications, type PublicationLedger } from './publication-link.js';
+import {
+  epochFault, isLedgerMendable, ledgerFault, ledgerIsOf, missingProposalsText, reviewDivergedPublication, settlePublications,
+  type LedgerReconciliation, type PublicationLedger,
+} from './publication-link.js';
 import type { JsStore } from '@animalabs/chronicle';
 import type { V1TimelineReadSource } from './timeline-read.js';
 import { DEFAULT_REVIEW_PROMPTS } from './review-prompts.js';
@@ -713,6 +716,7 @@ export const REVIEW_WRITE_RECONCILE_TEXT: Readonly<Record<ReviewWriteReconcileCo
   'ledger-unknown': 'OKFy could not say whether the memory ledger holds only committed rows and pending proposals; the hold stays',
   'ledger-changed': 'Committed rows of the memory ledger are altered or missing on disk or in the index; the hold stays',
   'ledger-invalid': 'The memory ledger holds an uncommitted row that is not a pending proposal; the hold stays',
+  'ledger-short': 'The memory ledger is shorter than the committed one, and OKFy has not confirmed that it was completed; the hold stays',
   'ledger-fragment': 'The memory ledger ends in an incomplete row, and OKFy has not confirmed that it was set aside; the hold stays',
   'main-not-validated': 'The bundle\'s current main could not be validated as the confirmed memory; the hold stays',
   'save-failed': 'Reconciled state could not be saved; the hold stays',
@@ -1124,6 +1128,7 @@ export class BundleMemoryStrategy implements ContextStrategy {
     if (this.config.gitPublication) {
       this.coordinator.publications = new PublicationJournal(ctx.store, ctx.namespace);
       this.coordinator.releasePublications = () => this.releasePublications();
+      this.coordinator.ledgerBeforeWrite = () => this.ledgerBeforeWrite();
       this.stopForPublications();
       // With no Review client yet, the module asks once it has opened one.
       if (this.coordinator.reviewMemory) void this.releasePublications();
@@ -1133,6 +1138,7 @@ export class BundleMemoryStrategy implements ContextStrategy {
   detach(): void {
     this.coordinator.publications = null;
     this.coordinator.releasePublications = null;
+    this.coordinator.ledgerBeforeWrite = null;
     this.resetV1Memory();
     this.detached = true;
     this.v1LateYield();
@@ -4355,7 +4361,7 @@ export class BundleMemoryStrategy implements ContextStrategy {
    *    ledger differing from HEAD) with no such commit. Never settled.
    *    With gitPublication OKFy says what the ledger holds beyond HEAD, after
    *    the attempts are settled: pending proposals do not stand in the way, and
-   *    a fragment at its end is taken out by OKFy, when nothing else does;
+   *    a cut end or a fragment at its end is settled by OKFy, when nothing else does;
    *  - not-landed: no commit, no receipt row, concept at its base at HEAD and
    *    in the working tree, AND no writer of it can still commit: it was
    *    never dispatched, OKFy stated a refusal, or its writer process is one
@@ -4576,7 +4582,7 @@ export class BundleMemoryStrategy implements ContextStrategy {
             lastCoreCommit = committed.commit;
           }
         } else if (onDisk !== atHead || dirtyRows.some(row => row.operationId === op.operationId) ||
-            (ledger !== null && ledger !== 'ledger-fragment' && dispatched)) {
+            (ledger !== null && !isLedgerMendable(ledger) && dispatched)) {
           // Working-tree bytes are not a commit, whichever way they point.
           outcome = 'uncommitted';
         } else if (attempted(op.operationId) === 'never') {
@@ -4624,7 +4630,7 @@ export class BundleMemoryStrategy implements ContextStrategy {
       return failed('evidence-unreadable', err, { planId: journal.planId });
     }
     if (changed()) return blocked('state-changed', { planId: journal.planId });
-    if (evidence.ops.some(op => op.outcome === 'writer-unsettled') && (evidence.ledger === null || evidence.ledger === 'ledger-fragment') &&
+    if (evidence.ops.some(op => op.outcome === 'writer-unsettled') && (evidence.ledger === null || isLedgerMendable(evidence.ledger)) &&
         evidence.ops.every(op => op.outcome !== 'diverged' && op.outcome !== 'uncommitted')) {
       // Absence alone settles nothing while the writer may still commit. The
       // only writer this Host can fence is one it launched itself: close its
@@ -4649,10 +4655,10 @@ export class BundleMemoryStrategy implements ContextStrategy {
       if (changed()) return blocked('state-changed', { planId: journal.planId });
     }
     const reportOf = ({ ops, head }: Evidence) => ({ planId: journal.planId, ops, bundleHead: head });
-    /** What stands against the settlement, a fragment at the end of the ledger last. */
+    /** What stands against the settlement, an end of the ledger that OKFy can settle last. */
     const refusal = ({ ops, ledger, coreCommitted, coreBefore }: Evidence): Exclude<ReviewWriteReconcileCode, 'reconciled'> | null => {
       if (ops.some(op => op.outcome === 'diverged')) return 'diverged';
-      if (ledger !== null && ledger !== 'ledger-fragment') return ledger;
+      if (ledger !== null && !isLedgerMendable(ledger)) return ledger;
       if (ops.some(op => op.outcome === 'uncommitted')) return 'uncommitted';
       if (ops.some(op => op.outcome === 'writer-unsettled')) return 'writer-unsettled';
       if (!coreCommitted) return 'core-uncommitted';
@@ -4675,10 +4681,11 @@ export class BundleMemoryStrategy implements ContextStrategy {
       return ledger;
     };
     let refused = refusal(evidence);
-    if (refused === 'ledger-fragment') {
-      // All else is settled. OKFy takes out exactly the fragment it described, once; then everything is read again.
+    // Beside contradictory evidence the ledger gets nothing from a HEAD that is itself in question.
+    if (refused === 'ledger-fragment' || (refused === 'ledger-short' && contradicted.size === 0)) {
+      // All else is settled. OKFy settles exactly the ledger it described, once; then everything is read again.
       try {
-        if (!await this.salvageLedger(answered)) return blocked(refused, reportOf(evidence));
+        if (!answered || await this.reconcileLedger(answered) !== 'confirmed') return blocked(refused, reportOf(evidence));
         if (changed()) return blocked('state-changed', { planId: journal.planId });
         evidence = await observe();
       } catch (err) {
@@ -4780,6 +4787,8 @@ export class BundleMemoryStrategy implements ContextStrategy {
   private async observeLedger(): Promise<PublicationLedger | null> {
     try {
       for (let i = 0; i < 3; i++) {
+        // Another session may be filing a proposal: it has the lock, or the file, for a moment only.
+        if (i > 0) await new Promise(resolve => setTimeout(resolve, 100 * i));
         const ledger = await this.coordinator.reviewMemory?.publications?.ledger();
         if (!ledger) break;
         if (ledgerIsOf(ledger, this.coordinator.store.gitHead(), this.coordinator.store)) return ledger;
@@ -4790,14 +4799,120 @@ export class BundleMemoryStrategy implements ContextStrategy {
     return null;
   }
 
-  /** One request to OKFy, never repeated here: whatever else than "salvaged" comes back, the next look begins anew. */
-  private async salvageLedger(ledger: PublicationLedger | null): Promise<boolean> {
+  /**
+   * gitPublication: the ledger answer a reconciliation was asked for with, while it is not known what that did. In this
+   * process only: when the Host ends too, a row that OKFy had cut already is not told any more. Its bytes are in log.md.
+   */
+  private unconfirmedLedger: PublicationLedger | null = null;
+  /** The missing proposals as last told, so that a look before each Review does not say the same again. */
+  private missingProposalsTold: string | null = null;
+
+  /**
+   * gitPublication, after the attempts are settled (or their evidence contradicts itself for good): one request to OKFy
+   * for the ledger as just observed. `moved`: OKFy refused and changed nothing, or the bundle is another again by now; observe anew.
+   * `unconfirmed`: nobody knows what it did, so nothing is asked before the next look has observed the ledger again.
+   * What OKFy names as not recorded is told here. Nothing is credited, sent again or restored for it.
+   */
+  private async reconcileLedger(ledger: PublicationLedger): Promise<'confirmed' | 'moved' | 'unconfirmed'> {
+    const client = this.coordinator.reviewMemory?.publications;
+    if (!client) return 'unconfirmed';
+    // The ledger is whole after a request whose answer was lost: the same request again changes no byte that it changed
+    // already, and lets OKFy say whether it was that request, and what was not recorded.
+    const prior = this.unconfirmedLedger;
+    const expected = prior && ledgerFault(ledger) === null && prior.head === ledger.head ? prior : ledger;
+    this.unconfirmedLedger = null;
+    let result: LedgerReconciliation | 'refused';
     try {
-      return ledger !== null && await this.coordinator.reviewMemory?.publications?.salvage(ledger) === true;
+      result = await client.reconcile(expected);
     } catch (err) {
-      this.coordinator.recordReconcileDiagnostic('ledger-fragment', err);
-      return false;
+      this.unconfirmedLedger = expected;
+      this.coordinator.recordReconcileDiagnostic(ledgerFault(expected) ?? 'ledger-unknown', err);
+      return 'unconfirmed';
     }
+    if (result === 'refused') return 'moved';
+    if (result.effect === 'salvaged') {
+      this.coordinator.notice('bundle-ledger-row-incomplete',
+        'The memory ledger ended in an incomplete row: a command was interrupted, and what it was to record is not recorded and does not ' +
+        'count as done. OKFy moved the row to log.md. Nothing was credited or done again for it');
+    }
+    const missing = missingProposalsText(result.missingProposals);
+    if (missing !== this.missingProposalsTold) {
+      this.missingProposalsTold = missing;
+      if (missing === null) this.coordinator.notice('bundle-proposal-missing-clear', 'No proposal file of HEAD is missing without a recorded decision');
+      else this.coordinator.notice('bundle-proposal-missing', missing);
+    }
+    const journal = this.coordinator.publications;
+    if (result.effect === 'completed' && journal) {
+      try {
+        await reviewDivergedPublication(journal, client);
+      } catch (err) {
+        // It stays recorded as diverged.
+        this.coordinator.recordReconcileDiagnostic('publication-unsettled', err);
+      }
+    }
+    const store = this.coordinator.store;
+    return ledgerIsOf(result.ledger, store.gitHead(), store) ? 'confirmed' : 'moved';
+  }
+
+  /**
+   * gitPublication, the last step of a look, with no attempt outstanding and no other stop: whether the ledger stands
+   * against a new write, with what OKFy can settle of it settled. Raises the stop for what does, before any request
+   * that changes the ledger, and lifts it, with any other stop of the publications, once nothing does.
+   */
+  private async ledgerHold(gone: () => boolean): Promise<PublicationHoldCode | null> {
+    if (!this.coordinator.reviewMemory?.publications) return this.liftLedgerStop();
+    const left = await this.settleLedger(gone, fault => { this.stopForPublications(fault); });
+    if (gone()) return null;
+    if (left === null) return this.liftLedgerStop();
+    this.stopForPublications(left);
+    return left;
+  }
+
+  /** What of the ledger is left against a write, after OKFy settled what it can: at most two requests, a second only where the first changed nothing. */
+  private async settleLedger(gone: () => boolean, found: (fault: PublicationHoldCode) => void): Promise<PublicationHoldCode | null> {
+    for (let again = false; ; again = true) {
+      const ledger = await this.observeLedger();
+      if (gone()) return null;
+      const fault = ledgerFault(ledger);
+      // A whole proposal without its LF: a filed one. OKFy keeps it, ends its line with the next append, and has nothing to settle.
+      if (ledger?.state === 'torn' && fault === null) return null;
+      if (fault !== null) found(fault);
+      if (!ledger || (fault !== null && !isLedgerMendable(fault))) return fault;
+      const result = await this.reconcileLedger(ledger);
+      if (gone() || result === 'confirmed') return null;
+      if (again || result === 'unconfirmed') return fault ?? 'ledger-unknown';
+    }
+  }
+
+  /**
+   * gitPublication, ahead of every write, also within a running Review: another OKFy client may have been killed in the
+   * middle of a row since the last look. Such a ledger, met by the write itself, would end in a stop only the operator
+   * can lift. Null: the write may go. Otherwise nothing is sent, and the look after the pass holds it and goes on.
+   */
+  private async ledgerBeforeWrite(): Promise<PublicationHoldCode | null> {
+    const journal = this.coordinator.publications;
+    if (!journal || !this.store) return 'ledger-unknown';
+    // `recover` comes first, and that is not for the middle of a pass.
+    if (journal.fault !== null || journal.outstanding().length > 0) return 'publication-unsettled';
+    const ledger = await this.observeLedger();
+    const fault = ledgerFault(ledger);
+    if (fault === null || !isLedgerMendable(fault)) return fault;
+    const gone = () => this.coordinator.publications !== journal || !this.store;
+    const left = await this.settleLedger(gone, () => {});
+    return gone() ? 'ledger-unknown' : left;
+  }
+
+  /** The end of a look: the ledger was the last thing to stand against writes, unless main was rewritten while it was read. */
+  private liftLedgerStop(): PublicationHoldCode | null {
+    const left = this.publicationFault();
+    if (left !== null) {
+      this.stopForPublications(left);
+      return left;
+    }
+    if (this.coordinator.getUnreconciledWrite()?.publication) {
+      this.coordinator.clearUnreconciledWrite('Recorded publications are settled', this.admissionPressureStands());
+    }
+    return null;
   }
 
   /**
@@ -4958,9 +5073,10 @@ export class BundleMemoryStrategy implements ContextStrategy {
     // process knows it, because the blocked record could not be saved).
     if ([blockedReason, this.coordinator.getUnreconciledWrite()?.cause].includes('credit-not-finalized')) return 'operator';
     if (blockedReason === 'incomplete-plan') {
-      // Stopped by a refusal or a gate. An interruption only if the attempt itself was lost or fenced.
+      // Stopped by a refusal or a gate. An interruption only if the attempt itself was lost or fenced, or was not sent
+      // because of what another interrupted client left in the ledger.
       const last = journal.of(openReviewWriteOperation(read.journal).operationId).at(-1);
-      if (last?.because !== 'lost' && last?.intent?.outcome !== 'not-published') return 'operator';
+      if (last?.because !== 'lost' && last?.because !== 'ledger-held' && last?.intent?.outcome !== 'not-published') return 'operator';
     }
     return null;
   }
@@ -5010,7 +5126,7 @@ export class BundleMemoryStrategy implements ContextStrategy {
       if (last && last.attempt !== this.publicationRepeats.last && last.intent?.phase === 'settled') {
         this.publicationRepeats = { count: 0, at: 0, last: null };
       }
-      return null;
+      return await this.ledgerHold(gone);
     }
 
     const hold = this.describeReviewWriteHold();
@@ -5027,7 +5143,9 @@ export class BundleMemoryStrategy implements ContextStrategy {
       });
       if (!result.resolved) return result.code;
       this.publicationRepeats = { count: this.publicationRepeats.count + 1, at: 0, last: journal.last()?.attempt ?? null };
-      return this.publicationFault();
+      // The plan's own stop is gone. No write before the ledger was looked at as well.
+      this.stopForPublications(this.publicationFault() ?? 'ledger-unknown');
+      return this.publicationFault() ?? await this.ledgerHold(gone);
     }
     // No plan is on record beside the attempts (a store cut back to an earlier point keeps them alone).
     const contradicted = await this.settleStoredPublications(journal);
@@ -5044,9 +5162,10 @@ export class BundleMemoryStrategy implements ContextStrategy {
           const ledger = await this.observeLedger();
           if (gone()) return null;
           const fault = ledgerFault(ledger);
+          // Not `ledger-short`: nothing is completed from a HEAD that is itself in question.
           if (fault !== null && fault !== 'ledger-fragment') return fault;
           if (this.mainFault(this.coordinator.store.gitHead(), [...contradicted.keys()], this.state, ledger) !== null) return 'main-not-validated';
-          if (fault === null || salvaged || !await this.salvageLedger(ledger)) return fault;
+          if (fault === null || salvaged || await this.reconcileLedger(ledger!) !== 'confirmed') return fault;
         }
       };
       const fault = await held();
@@ -5073,8 +5192,7 @@ export class BundleMemoryStrategy implements ContextStrategy {
       this.stopForPublications(left);
       return left;
     }
-    this.coordinator.clearUnreconciledWrite('Recorded publications are settled', this.admissionPressureStands());
-    return null;
+    return await this.ledgerHold(gone);
   }
 
   /**
