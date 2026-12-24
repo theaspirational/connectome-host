@@ -26,6 +26,7 @@ import {
   reviewPassCategory,
   reviewPassText,
   type ReviewPassCategory,
+  type ReviewWriteSettlement,
 } from './notices/review-pass-notice.js';
 import { REVIEW_EVIDENCE_INCOMPLETE_KIND, reviewEvidenceText } from './notices/review-evidence-notice.js';
 import { currentPrivateProviderAttempt } from './host-private-attempts.js';
@@ -1035,7 +1036,7 @@ export class BundleMemoryCoordinator {
    * Clear the stop after an explicit reconciliation settled every recorded
    * operation (strategy-owned: the durable journal is already cleared).
    */
-  clearUnreconciledWrite(detail: string, pressureStillHeld = false): void {
+  clearUnreconciledWrite(detail: string, pressureStillHeld = false, settlement: ReviewWriteSettlement = {}): void {
     const record = this.unreconciledWrite;
     if (!record) return;
     this.unreconciledWrite = null;
@@ -1048,6 +1049,7 @@ export class BundleMemoryCoordinator {
         activeGeneration: this.activeGeneration.tag,
         reviewedThroughSequence: record.reviewedThroughSequence,
         ...(pressureStillHeld ? { pressureStillHeld: true } : {}),
+        ...settlement,
       });
     }
   }

@@ -18,6 +18,7 @@ import { readDnaManifest } from '../extensions/bundle-memory/dna-manifest.js';
 import { BundleMemoryModule } from '../extensions/bundle-memory/module.js';
 import { digest, OkfyWriteAmbiguousError, type ReviewMemory } from '../extensions/bundle-memory/okfy.js';
 import { estimateNativeRequestTokens } from '../extensions/bundle-memory/native-review.js';
+import { REVIEW_WRITE_UNCERTAIN_CLEAR_KIND, reviewPassNotice, reviewPassText } from '../extensions/bundle-memory/notices/review-pass-notice.js';
 import type { PublicationIntent } from '../extensions/bundle-memory/publication-journal.js';
 import { readReviewWriteJournal, BundleMemoryStrategy } from '../extensions/bundle-memory/strategy.js';
 import { resolveBundleMemoryConfig, type ReviewWriteJournal, type V1TimelineCredited } from '../extensions/bundle-memory/types.js';
@@ -246,6 +247,7 @@ async function interrupted(h: Host, faults: typeof okfy.faults, ids = ['notes/a'
   await h.say(long('WAKE'));
   return { from: h.row('HISTORY').sequence, through: reply.sequence };
 }
+const toldTimeline = (h: Host) => JSON.stringify(readV1Timeline({ entries: h.timeline(), paused: null }, { from: '2020-01-01T00:00:00Z', to: '2100-01-01T00:00:00Z' }));
 const planOf = (h: Host) => h.strategy.getReviewWriteHold() as ReviewWriteJournal;
 
 beforeEach(() => {
@@ -282,8 +284,12 @@ describe('gitPublication under context pressure', () => {
     expect(h.strategy.getReviewedThroughSequence()).toBe(0);
     expect(h.cm.getMessage(history.id)).toEqual(history);
     expect(h.errors).toEqual([]);
-    const source = planOf(h).source!;
-    expect(source).toMatchObject({ fromSequence: from, throughSequence: through, model: 'gpt-5.4' });
+    // The open plan: the bounds of its origin and one digest beside them; no second bounds, model or text.
+    const sha256 = planOf(h).sourceSha256!;
+    expect(sha256).toMatch(/^[0-9a-f]{64}$/);
+    expect(planOf(h).origin).toMatchObject({ fromSequence: from, throughSequence: through });
+    expect(planOf(h)).not.toHaveProperty('source');
+    expect(JSON.stringify(planOf(h))).not.toMatch(/gpt-5\.4|HISTORY|fictional team/);
 
     // It was the 70% admission of the assembled request that found no room.
     expect(h.strategy.getLastOrdinaryAdmission()).toMatchObject({ capTokens: 70_000 });
@@ -299,7 +305,7 @@ describe('gitPublication under context pressure', () => {
     await passes();
     expect([h.held(), h.journal.outstanding().length, h.credited().length]).toEqual([true, 1, 0]);
     await h.say('SMALL: a question while the stop stands.');
-    expect(planOf(h).source).toEqual(source);
+    expect(planOf(h).sourceSha256).toBe(sha256);
     const plan = structuredClone(planOf(h));
 
     await settles(h);
@@ -307,7 +313,24 @@ describe('gitPublication under context pressure', () => {
     const gap = h.timeline().find(e => e.kind === 'gap')!;
     expect(h.credited()).toMatchObject([{ fromSequence: from, throughSequence: through, handoff: null,
       writes: [{ path: 'notes/a', mode: 'create', commit: git(['rev-parse', 'main']) }],
-      late: { gap: gap.ordinal, model: 'gpt-5.4', settled: true } }]);
+      late: { gap: gap.ordinal, settled: true } }]);
+    // The model is not recorded, and none is put in its place; the digest went with the plan.
+    expect(h.credited()[0]!.late).not.toHaveProperty('model');
+    expect(JSON.stringify([h.strategy.getState(), h.timeline(), h.notices])).not.toContain(sha256);
+    expect(h.strategy.getReviewWriteHold()).toBeNull();
+    // What the operator and the resident read says what happened: the Host's own settlement, no new Review.
+    const cleared = h.notices.filter(n => n.kind === REVIEW_WRITE_UNCERTAIN_CLEAR_KIND);
+    expect(cleared.map(n => n.data)).toMatchObject([{ byHost: true, stretch: 'credited' }]);
+    const told = reviewPassText(reviewPassNotice(cleared[0]!.kind, cleared[0]!.data)!);
+    expect(told).toContain('settled by the host itself');
+    expect(told).toContain('no new Review was made');
+    expect(told).toContain('credits exactly the stretch');
+    expect(told).not.toMatch(/operator reconciliation|nothing was credited|reviewed again/);
+    const read = toldTimeline(h);
+    expect(read).toContain('its Review had been made, but its writes were not proven published. They were proven later: see [h1].');
+    expect(read).toContain('reviewed before the window moved past it, credited later');
+    expect(read).toContain('by a model that is not recorded (unknown)');
+    expect(read).not.toMatch(/gpt-5\.4|NOT REVIEWED|reviewed late|reviewed later|Late Review/);
     expect(h.timeline()).toHaveLength(2);
     // The gap stays as recorded, the frontier did not jump, nothing was sent again, and no late Review was paid for it.
     expect(h.gaps()).toHaveLength(1);
@@ -369,8 +392,7 @@ describe('gitPublication under context pressure', () => {
     const [head, first] = git(['rev-list', 'main']).split('\n');
     expect(h.credited()).toMatchObject([{ fromSequence: from, throughSequence: through,
       writes: [{ path: 'notes/a', commit: first }, { path: 'core/added', commit: head }] }]);
-    const lines = readV1Timeline({ entries: h.timeline(), paused: null }, { from: '2020-01-01T00:00:00Z', to: '2100-01-01T00:00:00Z' });
-    expect(JSON.stringify(lines)).toContain('the publication of its writes was interrupted and proven later');
+    expect(toldTimeline(h)).toContain('the publication of its writes was interrupted and proven later');
     expect(h.strategy.getState()).toMatchObject({ reviewedThroughSequence: 0, activeGeneration: { gen: 0 },
       pendingGeneration: { gen: 1, gitCommit: head, reviewedThroughSequence: 0 } });
     // The next turn is answered in the same window.
@@ -391,6 +413,10 @@ describe('gitPublication under context pressure', () => {
       await passes();
       expect(h.timeline().map(e => e.kind)).toEqual(['gap']);
       expect(commits()).toBe(1 + landed);
+      const clear = h.notices.find(n => n.kind === REVIEW_WRITE_UNCERTAIN_CLEAR_KIND)!;
+      expect(clear.data).toMatchObject({ byHost: true, stretch: 'gap' });
+      expect(reviewPassText(reviewPassNotice(clear.kind, clear.data)!)).toMatch(/nothing was credited.*stays stored as a recorded gap/);
+      expect(toldTimeline(h)).toContain('NOT REVIEWED (write-unconfirmed');
       expect(okfy.writes).toBe(faults.length);
     }, 60_000);
   }
@@ -405,19 +431,42 @@ describe('gitPublication under context pressure', () => {
     expect(h.timeline().map(e => e.kind)).toEqual(['gap']);
   }, 60_000);
 
-  test('a plan without its source on record: no credit; a source that is not the plan\'s own makes the record unreadable', async () => {
+  test('a plan without the verified digest: no credit from the bounds alone; a digest without the plan\'s own bounds makes the record unreadable', async () => {
     const h = await boot();
     await interrupted(h, ['after-refs']);
     const plan = planOf(h);
-    const read = (source: unknown) => readReviewWriteJournal({ ...plan, source }, h.strategy.getState() as never, 1_000_000).ok;
-    expect(read(plan.source)).toBe(true);
-    for (const change of [{ throughSequence: plan.source!.throughSequence - 1 }, { fromSequence: 0 }, { sha256: 'x' }, { model: '' }, { more: 1 }]) {
-      expect(read({ ...plan.source, ...change })).toBe(false);
+    const read = (change: object) => readReviewWriteJournal({ ...plan, ...change }, h.strategy.getState() as never, 1_000_000).ok;
+    const origin = plan.origin!;
+    expect(read({})).toBe(true);
+    for (const change of [{ sourceSha256: 'x' }, { sourceSha256: undefined }, { origin: { trigger: origin.trigger } },
+      { origin: { ...origin, throughSequence: origin.throughSequence! - 1 } }, { origin: { ...origin, fromSequence: 0 } },
+      { origin: { ...origin, trigger: 'gap', gap: 1 } }, { source: { sha256: plan.sourceSha256 } }]) {
+      expect([change, read(change)]).toEqual([change, false]);
     }
-    const { source: _none, ...without } = plan;
+    const { sourceSha256: _none, ...without } = plan;
+    expect(without.origin).toEqual(origin);
     (h.strategy as unknown as { saveReviewWriteJournal(j: unknown): void }).saveReviewWriteJournal(without);
     await settles(h);
     expect(h.timeline().map(e => e.kind)).toEqual(['gap']);
+  }, 60_000);
+
+  test('kept turns: a gap shorter than the plan\'s stretch is never credited, also not in part', async () => {
+    const h = await boot({ v1CarryTurnsPercent: 25 });
+    await h.say(long('HISTORY'));
+    await h.say('SMALL: a short exchange that is kept.');
+    const through = h.cm.getAllMessages().at(-1)!.sequence;
+    okfy.locked = true;
+    okfy.faults.push('after-refs');
+    h.adapter.creates('notes/a');
+    await h.say(long('WAKE'));
+    expect(planOf(h).origin!.throughSequence).toBe(through);
+    expect(h.gaps()).toHaveLength(1);
+    expect(h.gaps()[0]!.throughSequence).toBeLessThan(through);
+    expect(h.strategy.getAnchor()).toBeLessThanOrEqual(h.row('SMALL').sequence);
+    await settles(h);
+    await passes();
+    expect(h.timeline().map(e => e.kind)).toEqual(['gap']);
+    expect(okfy.writes).toBe(1);
   }, 60_000);
 
   test('a stop because the Host itself refused the credit: the operator\'s, and no credit from it either', async () => {

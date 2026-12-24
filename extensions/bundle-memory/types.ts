@@ -1884,8 +1884,8 @@ export interface V1TimelineLate {
    * interrupted, the window moved past it as this gap, and all its writes were proven published afterwards.
    */
   settled?: true;
-  /** The model that read the stretch. */
-  model: string;
+  /** The model that read the stretch. Absent with `settled`: the plan does not record it, so it is unknown; never the present one. */
+  model?: string;
   /** The provider, when the late Review went by its own route (v1GapReviewProvider / v1GapReviewModel). Absent: the agent's own route. */
   provider?: string;
   /**
@@ -2082,23 +2082,13 @@ export interface ReviewWriteJournal {
    * Recorded so that the request of an operation is given by the journal alone. Absent: the `note` alone.
    */
   originStructured?: true;
-  /** gitPublication, a native v1 pass only: what its Review read. Absent: the plan can never be credited afterwards. */
-  source?: ReviewWriteSource;
-}
-
-/**
- * The exact stretch a plan's Review read, fixed before its first dispatch and only while the stored rows were still
- * the ones it read. So a plan whose publications are proven complete later can be credited for these rows, and no
- * others (BundleMemoryStrategy.publishedCredit).
- */
-export interface ReviewWriteSource {
-  /** The first row no credit or gap covered then, and the frontier the plan proposed (inclusive). */
-  fromSequence: Sequence;
-  throughSequence: Sequence;
-  /** Digest of every stored row of the stretch: sequence, ID, participant and content. */
-  sha256: string;
-  /** The model that read it. */
-  model: string;
+  /**
+   * gitPublication, a native v1 pass only: SHA256 of the stored rows (sequence, ID, participant, content) within
+   * the bounds of `origin`, saved before the first dispatch and only when they were verified to be the rows its
+   * Review read. A plan whose publications are proven complete later can be credited for exactly these rows
+   * (BundleMemoryStrategy.publishedCredit). Absent: not verified, and never credited. Goes with the plan.
+   */
+  sourceSha256?: string;
 }
 
 /**

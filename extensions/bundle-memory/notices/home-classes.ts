@@ -93,7 +93,7 @@ const passClass: NoticeHomeClass = {
   },
 };
 
-/** The stop on an unsettled memory write: an error, closed only by its own clear (an explicit reconciliation). */
+/** The stop on an unsettled memory write: an error, closed only by its own clear (a reconciliation). */
 const writeStopClass: NoticeHomeClass = {
   classify({ kind, data }) {
     const pass = reviewPassNotice(kind, data);
@@ -107,8 +107,8 @@ const writeStopClass: NoticeHomeClass = {
   text(record) {
     const pass = record.detail as ReviewPassNotice | undefined;
     if (record.phase === 'recovery-observed') {
-      return `**Error cleared:** ${label['review-write-uncertain']}. ${reviewWriteUncertainClearText(undefined,
-        pass?.outcome === 'write-uncertain-clear' && pass.pressureStillHeld === true)}`;
+      return `**Error cleared:** ${label['review-write-uncertain']}. ${pass?.outcome === 'write-uncertain-clear'
+        ? reviewWriteUncertainClearText(undefined, pass.pressureStillHeld === true, pass) : reviewWriteUncertainClearText()}`;
     }
     return `**Error: ${label['review-write-uncertain']}**\n\n${details(pass ? reviewPassText(pass) : null)}`;
   },

@@ -19,4 +19,7 @@
   of the stop), with a notice, the rows kept, nothing credited, and the attempt
   still held. If all writes of that plan are later proven published and the rows
   its Review read are unchanged, the timeline (`v1Timeline`) credits exactly that
-  stretch once, without a late Review; a partial plan never is.
+  stretch once, without a late Review; a partial plan never is, nor one whose
+  stretch the moved window kept in part (`v1CarryTurnsPercent`). For that the open
+  plan has the digest of the verified rows (`sourceSha256`), which rc.3 does not
+  read: settle open plans before going back to it (`pilots/README.md`).

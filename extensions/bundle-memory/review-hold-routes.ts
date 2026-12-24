@@ -331,7 +331,8 @@ export function reviewHoldsRoute(host: ReviewHoldRouteHost): (req: Request) => R
  * exact agent/bundle/operation binding (the named operation must be the
  * hold's current open one), committed evidence only, and a confirmed exit of
  * the host's own writer before any not-landed verdict; otherwise the hold
- * stays. Nothing is written to the bundle and nothing is credited. The
+ * stays. Nothing is written to the bundle and no new Review is made; at most
+ * the plan's own stretch is credited in the timeline (publishedCredit). The
  * operator log (readable by `ops` observers) carries no concept ID: the code,
  * outcome counts and the request's own binding.
  */
