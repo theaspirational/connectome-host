@@ -43,6 +43,8 @@ import {
   type ReviewQueryResult,
   type ReviewShowResult,
 } from '../extensions/bundle-memory/index.js';
+import { CompressionWithdrawn } from '@animalabs/context-manager';
+import { currentPrivateProviderAttempt } from '../src/private-provider-attempt.js';
 import { resolveLateReviewRoute, type NativeReviewPassStage } from '../extensions/bundle-memory/coordinator.js';
 import { openProviderRoute } from '../src/provider-route.js';
 import { hostMembraneRetry } from '../src/membrane-retry.js';
@@ -9857,11 +9859,12 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
       }, 90_000);
     }
 
-    for (const how of ['the provider fails the round', 'a typed refusal comes after the round was handed over'] as const) {
+    for (const how of ['the provider fails the round', 'the provider answers the round with a transient 503', 'a typed refusal comes after the round was handed over'] as const) {
       test(`beside-1, a round that reached its transport is not sent again; ${how}: the pass ends, round 2 was sent once`, async () => {
         // The second case: an error of the framework's refusal class thrown after the round's stream was consumed.
         let sends = 0;
-        const { h, clock } = await earlyHarness(BESIDE, how === 'the provider fails the round' ? {} : {
+        // The 503 is one a pass without the option sends again; the retry is quick, so a resend would show.
+        const { h, clock } = await earlyHarness(BESIDE, how !== 'a typed refusal comes after the round was handed over' ? { retry: { retryDelayMs: 1 } } : {
           wrapOpener: (open) => async (name, options) => {
             const opening = await open(name, options) as B1Open | { ok: false; declined: string };
             if (!opening.ok) return opening;
@@ -9880,6 +9883,8 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
         h.scripted.completeReplies.push(json(LOOKUP));
         if (how === 'the provider fails the round') {
           h.scripted.completeReplies.push(() => { throw new MembraneError({ type: 'timeout', retryable: true, message: 'synthetic timeout', rawError: undefined }); });
+        } else if (how === 'the provider answers the round with a transient 503') {
+          h.scripted.completeReplies.push(() => { throw new MembraneError({ type: 'server', httpStatus: 503, retryable: true, message: 'synthetic outage', rawError: undefined }); });
         } else {
           h.scripted.completeReplies.push(json(b1Plan(h)));
         }
@@ -15018,6 +15023,47 @@ describe.if(HAS_SHARED_ROUND)('private Review rounds: bounded retry of a transie
     }, 60_000);
   }
 
+  const nextLook = json({ action: 'lookup', summary: 's', candidates: ['thursdays'], queries: [{ text: 'calendar' }], shows: [NOTE_ID] });
+
+  test('two resends in different rounds of one pass, within its round cap: each round is sent again, no read or write is repeated', async () => {
+    const { h, outcomes, count } = await scene({ readBeforeWrite: { maxRounds: 2 } });
+    h.scripted.completeReplies.push(down(), look, down(), plan(h));
+    await h.fw.maintenanceTick();
+    const sent = reviewRequests(h);
+    expect(sent).toHaveLength(4);
+    expect(sent[1]!.messages).toEqual(sent[0]!.messages);
+    expect(sent[3]!.messages).toEqual(sent[2]!.messages);
+    expect([count('query'), count('show'), count('write')]).toEqual([1, 1, 1]);
+    expect(outcomes).toEqual(['credited']);
+  }, 60_000);
+
+  test('the pass has two resends over all its rounds: a failure in a third round is not sent again', async () => {
+    const { h, outcomes, count } = await scene();
+    h.scripted.completeReplies.push(down(), look, down(), nextLook, down(), plan(h));
+    await h.fw.maintenanceTick();
+    expect(reviewRequests(h)).toHaveLength(5);
+    expect(h.scripted.completeReplies).toHaveLength(1);
+    expect([count('query'), count('write')]).toEqual([2, 0]);
+    expect(h.strategy.getReviewedThroughSequence()).toBe(0);
+    expect(outcomes).toEqual(['round-failed']);
+  }, 60_000);
+
+  for (const [label, retry, sends] of [
+    ['rate limits count against the pass\'s two resends, though membrane allows a rate limit more', { retryDelayMs: 1 }, 3],
+    ['membrane\'s policy may allow fewer resends than the pass does', { maxRetries: 2, retryDelayMs: 1 }, 2],
+  ] as const) {
+    test(label, async () => {
+      const { h, outcomes, count } = await scene({ retry });
+      // membrane gives a rate limit at least five sends whatever maxRetries says; the second case is a 503.
+      const limited = () => down(sends === 3 ? { type: 'rate_limit', httpStatus: 429 } : {});
+      h.scripted.completeReplies.push(limited(), limited(), limited(), limited(), limited());
+      await h.fw.maintenanceTick();
+      expect(reviewRequests(h)).toHaveLength(sends);
+      expect(count('write')).toBe(0);
+      expect(outcomes).toEqual(['round-failed']);
+    }, 60_000);
+  }
+
   test('exhausted: three sends of the round, then the pass fails with nothing written or credited', async () => {
     const { h, outcomes, count } = await scene();
     h.scripted.completeReplies.push(down(), down(), down(), down());
@@ -15046,6 +15092,40 @@ describe.if(HAS_SHARED_ROUND)('private Review rounds: bounded retry of a transie
       expect(reviewRequests(h)).toHaveLength(1);
       expect(count('write')).toBe(0);
       expect(outcomes).toEqual(['round-failed']);
+    }, 60_000);
+  }
+
+  /** The pass's `nth` private send is refused before its transport, as the framework refuses one at admission. */
+  const refusedAtAdmission = (nth: number, counter: { sends: number }): NonNullable<HarnessOptions['wrapOpener']> =>
+    (open) => async (name, options) => {
+      const opening = await open(name, options) as { ok: boolean; send(tail: unknown, consume: unknown): Promise<unknown> };
+      if (!opening.ok) return opening;
+      const send = opening.send.bind(opening);
+      return { ...opening, send: (tail: unknown, consume: unknown) => ++counter.sends === nth
+        ? Promise.reject(new CompressionWithdrawn('private round withdrawn: provider admission would wait'))
+        : send(tail, consume) };
+    };
+  /** The Host's Messages reader refuses the reply at a client tool call's block start (its fixed cause). */
+  const readerRefusal: CompleteReply = () => {
+    const attempt = currentPrivateProviderAttempt()!;
+    Object.defineProperty(attempt, 'callCause', { get: () => 'reader-client-tool-call', set: () => {} });
+    throw new Error('synthetic reader refusal');
+  };
+  for (const [label, more, replies, nth] of [
+    ['a refused tool call corrected', {}, [down(), readerRefusal], 3],
+    ['a context-length refusal folded', { nativeReview: { startHeadroomTokens: 500_000, compaction: { enabled: true, mode: 'ledger' } } },
+      [look, down(), down({ type: 'context_length', httpStatus: 400, retryable: false })], 4],
+  ] as const) {
+    test(`a 503 sent again, then ${label}, then the next send refused at admission: withdrawn, not reported as the earlier 503`, async () => {
+      const counter = { sends: 0 };
+      const { h, outcomes, count } = await scene({ ...more, wrapOpener: refusedAtAdmission(nth, counter) });
+      h.scripted.completeReplies.push(...replies);
+      await h.fw.maintenanceTick();
+      expect(counter.sends).toBe(nth);
+      expect(reviewRequests(h)).toHaveLength(nth - 1);
+      expect(outcomes).toEqual(['withdrawn']);
+      expect(count('write')).toBe(0);
+      expect(h.strategy.getReviewedThroughSequence()).toBe(0);
     }, 60_000);
   }
 
@@ -15397,6 +15477,10 @@ describe.if(HAS_SHARED_ROUND)('native Review on the shared main round (stock Cod
     return sse(events);
   };
   const codexNoChange = '{"action":"no_change","summary":"nothing durable","candidates":[]}';
+  /** The terminal cases below that membrane types as transient, so their round is sent again. */
+  const TRANSIENT_TERMINALS = new Set<string>([
+    'no terminal event (EOF)', 'a late error event after response.completed', 'response.failed in place of completed',
+  ]);
   for (const [label, edit] of [
     // Only the event kind changes: the response object still reads completed.
     ['response.incomplete carrying a completed-status response', (ev: Json[]) => { ev.at(-1)!.type = 'response.incomplete'; }],
@@ -15422,6 +15506,21 @@ describe.if(HAS_SHARED_ROUND)('native Review on the shared main round (stock Cod
       h.sseReplies.push(codexReply(codexNoChange, edit));
       await h.fw.maintenanceTick();
       expect(h.captures.filter((c) => c.bytes.includes('Memory Review: private pass'))).toHaveLength(1);
+      expect(h.strategy.getReviewedThroughSequence()).toBe(0);
+      expect(h.cm.getAllMessages()).toEqual(rows);
+      expect(h.review.calls).toEqual([]);
+    }, 60_000);
+
+    test(`terminal evidence (real Codex reader), default attempts: ${label} on every send is never an answer; nothing credited`, async () => {
+      // membrane's default attempt count; only its wait is shortened.
+      const h = await snapshot({ retry: { retryDelayMs: 1 } });
+      const rows = structuredClone(h.cm.getAllMessages());
+      for (let i = 0; i < 5; i++) h.sseReplies.push(codexReply(codexNoChange, edit));
+      await h.fw.maintenanceTick();
+      const sends = h.captures.filter((c) => c.bytes.includes('Memory Review: private pass'));
+      expect(sends).toHaveLength(TRANSIENT_TERMINALS.has(label) ? 3 : 1);
+      // A resend is the same round, not a new one.
+      for (const c of sends) expect(c.body.input).toEqual(sends[0]!.body.input);
       expect(h.strategy.getReviewedThroughSequence()).toBe(0);
       expect(h.cm.getAllMessages()).toEqual(rows);
       expect(h.review.calls).toEqual([]);

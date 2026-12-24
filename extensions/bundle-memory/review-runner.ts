@@ -44,6 +44,7 @@ import {
   isOwnSignedReasoningBlock,
   type CompileRead,
   NativeReviewRoundRefusal,
+  PRIVATE_ROUND_MAX_RESENDS,
   privateRoundRetryDelay,
   privateRoundRetrySettings,
   NATIVE_REVIEW_BUDGET_ALERT_KIND,
@@ -4275,9 +4276,14 @@ async function runReadBeforeWriteReview(params: {
     return { ...applied, ...(entry !== undefined ? { timelineEntry: entry } : {}), ...(keptPage !== undefined ? { timelinePageKept: keptPage } : {}) };
   };
 
-  // Native: the sends of the round now tried that reached their consumer and failed, and the last such failure.
-  const retrySettings = native && !native.pilotItinerary ? privateRoundRetrySettings(coordinator.reviewRetry) : null;
+  // Native: a failed round may be sent again, unless the pass is a pilot's or promises that a round which reached
+  // its transport is not sent again (v1SnapshotBeside, deferredRound). Counted: the failed sends of the round now
+  // tried, and the resends of the whole pass (PRIVATE_ROUND_MAX_RESENDS).
+  const retrySettings = native && !native.pilotItinerary && !native.deferredRound
+    ? privateRoundRetrySettings(coordinator.reviewRetry) : null;
   let roundSends = { round: 0, failed: 0 };
+  let resends = 0;
+  // The failure a resend answers, until that resend's stream reaches its consumer.
   let resentFailure: unknown;
   rounds:
   for (let round = 1; round <= (native?.pilotItinerary ? 1 : rbw.maxRounds); round++) {
@@ -4412,6 +4418,8 @@ async function runReadBeforeWriteReview(params: {
         const tail = sentTail();
         const result = await native.sendRound(tail, (stream) => {
           handedOver = true;
+          // The resend reached its transport: from here the round ends by its own outcome, not the earlier one.
+          resentFailure = undefined;
           return consumePrivateRound(stream, `native-review round ${round}`, observe ? { observe } : {});
         });
         content = result.kind === 'response' ? result.content : [];
@@ -4431,7 +4439,6 @@ async function runReadBeforeWriteReview(params: {
           ? await options.membrane.complete(request, { signal: late.signal })
           : await options.membrane.complete(request)).content;
       }
-      resentFailure = undefined;
       markSeen();
       if (native && !names && hasNativeToolUse(content)) {
         names = content
@@ -4466,7 +4473,8 @@ async function runReadBeforeWriteReview(params: {
       // v1SnapshotBeside: the framework refused this round at admission, before its opener was called, so
       // nothing of it was sent. The same round is tried again after a wait, and the loop makes every
       // check of the round again before it sends (the stop, the DNA, the priority, the cut, the ceiling).
-      // No other failure of a send comes here: a round that reached its transport is not sent again.
+      // No other failure of a send comes here: under deferredRound a round that reached its transport is not
+      // sent again, whatever its failure (the provider-failure retry below is off).
       // Two witnesses, both needed: the framework's typed refusal, and the Host's own account that the
       // round's stream was never handed to its consumer.
       const deferral = native?.deferredRound && !handedOver ? privateRoundDeferral(err) : null;
@@ -4476,7 +4484,7 @@ async function runReadBeforeWriteReview(params: {
       }
       // A retry the framework did not let through (a provider wait or host hold the failure itself armed): nothing
       // was sent, and the pass ends as that failure would have ended it.
-      if (resentFailure !== undefined && !handedOver) err = resentFailure;
+      if (resentFailure !== undefined) err = resentFailure;
       if (err instanceof CompressionWithdrawn) {
         diagnose('withdrawn');
         return {
@@ -4522,14 +4530,15 @@ async function runReadBeforeWriteReview(params: {
       }
       if (stage) diagnose(stage);
       // Native: a transient provider failure of this round's send. Nothing came of it (no reply, read or write),
-      // so the same round, and it alone, is sent again, a bounded number of times, after membrane's wait. The loop
-      // makes every check of the round again before it sends (the stop, the DNA, the priority, the ceiling).
-      if (retrySettings && handedOver) {
+      // so the same round, and it alone, is sent again after membrane's wait, while membrane's policy and the
+      // pass's PRIVATE_ROUND_MAX_RESENDS allow. The loop makes every check of the round again before it sends (the stop, the DNA, the priority, the ceiling).
+      if (retrySettings && handedOver && resends < PRIVATE_ROUND_MAX_RESENDS) {
         if (roundSends.round !== round) roundSends = { round, failed: 0 };
         const delayMs = privateRoundRetryDelay(err, ++roundSends.failed, retrySettings);
         if (delayMs !== null) {
           console.warn(`[bundle-memory] private Review round ${round} failed (${stage}); sent again in ${Math.round(delayMs)}ms`);
           resentFailure = err;
+          resends++;
           await waitForResend(delayMs, () => coordinator.isStopped() || native?.hold?.signal.aborted === true);
           round--;
           continue rounds;

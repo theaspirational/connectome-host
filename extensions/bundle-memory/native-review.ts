@@ -444,7 +444,7 @@ function withRoundCause<E extends Error>(error: E, cause: string | undefined): E
  * The retry schedules of a private Review round: membrane's, from the recipe's agent.retry over membrane's
  * defaults, with the overloaded schedule off unless the recipe sets it, as for the host's other calls
  * (src/membrane-retry.ts). The framework opens these rounds with membrane's own retry off, and a Gap Review's
- * requests go through membrane.complete, which retries them itself.
+ * requests go through membrane.complete, which retries them itself (a separate bound).
  */
 export function privateRoundRetrySettings(retry: MembraneConfig['retry']): RetrySettings {
   const { overloaded, ...base } = retry ?? {};
@@ -454,6 +454,14 @@ export function privateRoundRetrySettings(retry: MembraneConfig['retry']): Retry
     overloaded: { ...DEFAULT_RETRY_CONFIG.overloaded, maxRetries: 0, ...overloaded },
   });
 }
+
+/**
+ * The most times one pass sends a failed private round again, all its rounds together, rate limits included.
+ * membrane's policy may allow fewer. Resends spend none of the pass's maxRounds. This bounds these resends only:
+ * not a Gap Review request's own retry inside membrane.complete, the framework's provider waits and holds, or
+ * the Host's later passes and Gap Review tries.
+ */
+export const PRIVATE_ROUND_MAX_RESENDS = 2;
 
 /**
  * How long to wait before a failed private round is sent again, after `tries` sends of it; null when it is not.
