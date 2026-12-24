@@ -43,7 +43,12 @@ import { DEFAULT_REVIEW_PROMPTS, type ReviewPrompts } from './review-prompts.js'
 import { createHash } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 import { CompressionWithdrawn, defaultTokenEstimator, type CompileProvenance, type Sequence, type StoredMessage } from '@animalabs/context-manager';
-import type { ContentBlock, NormalizedMessage, NormalizedRequest, NormalizedResponse, RoundReport, YieldingStream } from '@animalabs/membrane';
+import {
+  DEFAULT_RETRY_CONFIG,
+  type ContentBlock, type MembraneConfig, type NormalizedMessage, type NormalizedRequest, type NormalizedResponse, type RoundReport,
+  type YieldingStream,
+} from '@animalabs/membrane';
+import { classifyFailure, membraneRetrySettings, retryDecision, type RetrySettings } from '@animalabs/membrane/retry';
 import {
   carriesEvery,
   currentPrivateProviderAttempt,
@@ -433,6 +438,39 @@ function withRoundCause<E extends Error>(error: E, cause: string | undefined): E
     }
   }
   return error;
+}
+
+/**
+ * The retry schedules of a private Review round: membrane's, from the recipe's agent.retry over membrane's
+ * defaults, with the overloaded schedule off unless the recipe sets it, as for the host's other calls
+ * (src/membrane-retry.ts). The framework opens these rounds with membrane's own retry off, and a Gap Review's
+ * requests go through membrane.complete, which retries them itself.
+ */
+export function privateRoundRetrySettings(retry: MembraneConfig['retry']): RetrySettings {
+  const { overloaded, ...base } = retry ?? {};
+  return membraneRetrySettings({
+    ...DEFAULT_RETRY_CONFIG,
+    ...base,
+    overloaded: { ...DEFAULT_RETRY_CONFIG.overloaded, maxRetries: 0, ...overloaded },
+  });
+}
+
+/**
+ * How long to wait before a failed private round is sent again, after `tries` sends of it; null when it is not.
+ * Only a failure membrane typed (cause `classified-...`: not the Host's reader, its checks or a cancel) is asked
+ * about, and membrane decides. A timeout is taken as a spent deadline: the private-safe error no longer says
+ * which of the two it was. A failure with a stated wait is not sent again: the framework records that wait as a
+ * provider wait of its own, and the pass leaves it to that hold.
+ */
+export function privateRoundRetryDelay(error: unknown, tries: number, settings: RetrySettings): number | null {
+  if (!privateRoundFailureCause(error)?.startsWith('classified-')) return null;
+  const { name, retryable, type, httpStatus, message, retryAfterMs } = error as {
+    name?: string; retryable?: boolean; type?: string; httpStatus?: number; message?: string; retryAfterMs?: number;
+  };
+  if (name !== 'MembraneError' || retryAfterMs !== undefined) return null;
+  const cls = classifyFailure({ retryable: retryable === true, type, httpStatus, message, deadline: type === 'timeout' });
+  const decision = retryDecision(cls, tries, undefined, settings);
+  return decision.retry ? decision.delayMs : null;
 }
 
 /**

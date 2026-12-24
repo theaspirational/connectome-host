@@ -36,6 +36,7 @@ import {
   NATIVE_CREDIT_UNPROVEN_REASON,
   NATIVE_REVIEW_BUDGET_ALERT_KIND,
   NATIVE_REVIEW_OVER_LIMIT_ALERT_KIND,
+  register,
   resolveBundleMemoryConfig,
   resolveNativeCeiling,
   runMemoryReview,
@@ -44,6 +45,7 @@ import {
 } from '../extensions/bundle-memory/index.js';
 import { resolveLateReviewRoute, type NativeReviewPassStage } from '../extensions/bundle-memory/coordinator.js';
 import { openProviderRoute } from '../src/provider-route.js';
+import { hostMembraneRetry } from '../src/membrane-retry.js';
 import { admitErrorMarks, refuseReviewRoundWithoutItsImages } from '../extensions/bundle-memory/native-review.js';
 import {
   MAX_RBW_HANDOFF_CHARS, NATIVE_HANDOFF_LINE, NATIVE_HANDOFF_RECORD_CLOSING, NATIVE_HANDOFF_RECORD_GUIDANCE_HEADER,
@@ -275,6 +277,8 @@ class ScriptedAdapter implements ProviderAdapter, DeclaresPrivateCompletionEvide
   ordinaryInput: (estimate: number) => number = (estimate) => estimate;
   /** How the next ordinary calls end, one per call (default: `tool_use` with a tool call, else `end_turn`). Usage is reported either way. */
   readonly ordinaryStops: Array<ProviderResponse['stopReason']> = [];
+  /** How the next Review and late Review calls end, one per call (default: by their content). */
+  readonly reviewStops: Array<ProviderResponse['stopReason']> = [];
   supportsModel(): boolean { return true; }
   async complete(request: ProviderRequest, options?: Parameters<ProviderAdapter['complete']>[1]): Promise<ProviderResponse> {
     options?.onRequest?.(request);
@@ -291,8 +295,9 @@ class ScriptedAdapter implements ProviderAdapter, DeclaresPrivateCompletionEvide
         signal?.addEventListener('abort', () => reject(new Error('synthetic transport: request cancelled')), { once: true });
       });
       const content = await Promise.race([Promise.resolve(next(request)), cancelled]);
+      const stop = this.reviewStops.shift() ?? 'end_turn';
       return {
-        content, stopReason: 'end_turn', providerStopReason: 'end_turn',
+        content, stopReason: stop, providerStopReason: stop,
         usage: { inputTokens: 10, outputTokens: 10 }, model: request.model, rawRequest: request, raw: {},
       };
     }
@@ -309,7 +314,7 @@ class ScriptedAdapter implements ProviderAdapter, DeclaresPrivateCompletionEvide
       for (const b of content) if (b.type === 'text') callbacks.onChunk?.(b.text);
       // The provider's own stop token, as a real adapter reports it (the
       // private consumer requires an affirmative end of turn).
-      const stopReason = content.some((b) => b.type === 'tool_use') ? 'tool_use' : 'end_turn';
+      const stopReason = this.reviewStops.shift() ?? (content.some((b) => b.type === 'tool_use') ? 'tool_use' : 'end_turn');
       return {
         content, stopReason, providerStopReason: stopReason,
         usage: { inputTokens: 10, outputTokens: 10 }, model: request.model, rawRequest: request, raw: {},
@@ -367,6 +372,8 @@ interface HarnessOptions {
   noRetries?: boolean;
   /** The agent's `maxStreamTokens`: a stream over it restarts, and the turn's continuation compiles anew. */
   maxStreamTokens?: number;
+  /** The recipe's agent.retry, for the Membrane and the private Review rounds (default: left out). */
+  retry?: Record<string, number>;
   /** AF's host provider-hold policy hook. */
   providerHold?: (error: Error, agentName: string, context?: { model?: string }) => { holdMs: number; reason: string } | undefined;
   /** The inbox's afterUser context injections, one per start, each once (a module's stored injection). */
@@ -422,6 +429,7 @@ async function harness(opts: HarnessOptions = {}) {
   });
   if (opts.omitResolvedPressureCap) delete config.nativeReview.v1PressureMaxAttempts;
   const coordinator = new BundleMemoryCoordinator(config);
+  if (opts.retry) coordinator.reviewRetry = opts.retry;
   // Every notice the coordinator hands to whichever sink is bound, from the
   // first binding on (a stop restored at startup is announced before the
   // framework-level capture below exists).
@@ -489,6 +497,7 @@ async function harness(opts: HarnessOptions = {}) {
       (normalized) => { scripted.lastNormalized = normalized; opts.observeNormalized?.(normalized); }),
     formatter,
     ...membraneCachingOverride(recipe, model),
+    ...(opts.retry ? { retry: hostMembraneRetry(opts.retry) } : {}),
     assistantParticipant: AGENT,
     registry: hostMembraneRegistry(),
   });
@@ -14880,7 +14889,217 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
       expect(h.coordinator.hasUnreconciledWrite()).toBe(true);
       await h.fw.stop();
     }, 240_000);
+
+    // ---- A Gap Review request's transient provider failure: its Membrane's own retry, and no other layer.
+    const FAST = { retryDelayMs: 1 };
+    const down = (info: { type?: 'server' | 'invalid_request'; httpStatus?: number; retryable?: boolean } = {}): CompleteReply => () => {
+      throw new MembraneError({ type: 'server', httpStatus: 503, retryable: true, message: 'synthetic outage', rawError: undefined, ...info });
+    };
+    const writesOf = (h: H) => h.review.calls.filter((c) => c.op === 'write').length;
+
+    test('Gap Review retry: a transient failure is sent again by its Membrane, and the note is written once', async () => {
+      const { h, clock } = await gapScene(LATE, { retry: FAST });
+      const before = writesOf(h);
+      h.scripted.lateReplies.push(lookupMeet, down(), planMeet(h, CORRECTED + 'History: earlier Ada said Tuesdays.\n'));
+      await idleTick(h, clock);
+      expect(lateRequests(h)).toHaveLength(3);
+      expect(lateRequests(h)[2]!.messages).toEqual(lateRequests(h)[1]!.messages);
+      expect(writesOf(h)).toBe(before + 1);
+      expect(lateStatus(h).last).toMatchObject({ outcome: 'recorded' });
+    }, 120_000);
+
+    for (const [label, replies, sends] of [
+      ['exhausted: three sends, no more', [down(), down(), down(), down()], 3],
+      ['a non-retryable failure is sent once', [down({ type: 'invalid_request', httpStatus: 400, retryable: false }), down()], 1],
+    ] as const) {
+      test(`Gap Review retry ${label}, nothing written`, async () => {
+        const { h, clock } = await gapScene(LATE, { retry: FAST });
+        const before = writesOf(h);
+        h.scripted.lateReplies.push(...replies);
+        await idleTick(h, clock);
+        expect(lateRequests(h)).toHaveLength(sends);
+        expect(writesOf(h)).toBe(before);
+        expect(lateStatus(h).last).toMatchObject({ outcome: 'failed', code: 'request-failed' });
+      }, 120_000);
+    }
+
+    test('Gap Review retry: a provider refusal is not sent again as the same request', async () => {
+      const { h, clock } = await gapScene(LATE, { retry: FAST });
+      const before = writesOf(h);
+      h.scripted.reviewStops.push('refusal', 'refusal');
+      h.scripted.lateReplies.push(() => text(''), () => text(''), () => text(''));
+      await idleTick(h, clock);
+      const sent = lateRequests(h).map((r) => JSON.stringify(r.messages));
+      expect(new Set(sent).size).toBe(sent.length);
+      expect(writesOf(h)).toBe(before);
+      expect(lateStatus(h).last).toMatchObject({ outcome: 'failed' });
+    }, 120_000);
+
+    test('Gap Review retry: cancelled in its wait, it is not sent again and writes nothing', async () => {
+      const { h, clock } = await gapScene(LATE, { retry: { retryDelayMs: 20_000 } });
+      const before = writesOf(h);
+      h.scripted.lateReplies.push(() => {
+        setTimeout(() => (h.strategy as unknown as { v1LateAbort: AbortController }).v1LateAbort.abort(), 100);
+        return down()({} as never);
+      }, down());
+      const started = Date.now();
+      await idleTick(h, clock);
+      expect(Date.now() - started).toBeLessThan(10_000);
+      expect(lateRequests(h)).toHaveLength(1);
+      expect(writesOf(h)).toBe(before);
+      expect(lateStatus(h).last).toMatchObject({ outcome: 'withdrawn' });
+    }, 120_000);
   });
+});
+
+describe.if(HAS_SHARED_ROUND)('private Review rounds: bounded retry of a transient provider failure', () => {
+  const NOTE_ID = 'notes/meetings';
+  type H = Awaited<ReturnType<typeof harness>>;
+  const look = json({ action: 'lookup', summary: 's', candidates: ['thursdays'], queries: [{ text: 'meetings' }], shows: [NOTE_ID] });
+  const plan = (h: H): CompleteReply => () => text(JSON.stringify({ action: 'plan', summary: 'meeting day', candidates: ['thursdays'],
+    updates: [{ path: NOTE_ID, mode: 'update', baseSha256: digest(h.review.noteBody(NOTE_ID)), content: h.review.noteBody(NOTE_ID) + '\nThursdays.' }] }));
+  type Failure = { type?: 'server' | 'invalid_request' | 'auth' | 'abort' | 'timeout' | 'rate_limit' | 'network'; httpStatus?: number; retryable?: boolean; retryAfterMs?: number };
+  const down = (info: Failure = {}): CompleteReply => () => {
+    throw new MembraneError({ type: 'server', httpStatus: 503, retryable: true, message: 'synthetic outage', rawError: undefined, ...info });
+  };
+  async function scene(more: Partial<HarnessOptions> = {}) {
+    const h = await harness({ nativeReview: { startHeadroomTokens: 500_000 }, retry: { retryDelayMs: 1 }, ...more });
+    await h.say('We now meet on Thursdays.');
+    const outcomes: string[] = [];
+    h.coordinator.recordNativeReviewPass = (code) => { outcomes.push(code); };
+    const count = (op: string) => h.review.calls.filter((c) => c.op === op).length;
+    return { h, outcomes, count };
+  }
+
+  test('the extension takes the recipe\'s agent.retry for its Review rounds', () => {
+    const dir = mkdtempSync(join(process.cwd(), 'tmp-native-review-'));
+    dirs.push(dir);
+    const bundlePath = join(dir, 'bundle');
+    for (const sub of ['dna', 'core', 'notes']) mkdirSync(join(bundlePath, sub), { recursive: true });
+    writeFileSync(join(bundlePath, 'dna/10-fixture.md'), 'Synthetic native Review DNA.\n');
+    execFileSync('git', ['-C', bundlePath, 'init', '-q']);
+    let isolate: Function | undefined;
+    let strategyOf: ((ctx: unknown) => unknown) | undefined;
+    const api = new Proxy({}, { get: (_t, name) => name === 'registerToolIsolation' ? (f: Function) => { isolate = f; }
+      : name === 'registerStrategy' ? (_type: string, f: (ctx: unknown) => unknown) => { strategyOf = f; }
+        : name === 'usePrivateProviderAttempts' ? undefined : () => {} });
+    register(api as never, { bundlePath, dnaSha256: readDnaManifest(bundlePath).sha256, readBeforeWrite: { enabled: true },
+      nativeReview: { enabled: true, v1Window: true, v1AutoStart: true } });
+    const recipe = validateRecipe({ name: 'retry-wiring', agent: { name: AGENT, model: 'gpt-5.4', systemPrompt: '',
+      retry: { maxRetries: 1 }, strategy: { type: 'bundle-memory' } }, modules: { workspace: false },
+      extensions: { 'bundle-memory': { kind: 'strategy', path: './extensions/bundle-memory/index.ts', config: {} } } });
+    isolate!(recipe, [{ id: 'memory', toolPrefix: 'memory', command: join(dir, 'no-such-launcher'),
+      args: ['serve', bundlePath], env: {}, enabledTools: SAMPLE_MEMORY_TOOLS }], join(dir, 'store'));
+    const strategy = strategyOf!({ config: {}, model: 'gpt-5.4' }) as { coordinator: BundleMemoryCoordinator };
+    expect(strategy.coordinator.reviewRetry).toEqual({ maxRetries: 1 });
+  });
+
+  test('transient then success: the failed round alone is sent again, no read is repeated, one write', async () => {
+    const { h, outcomes, count } = await scene();
+    h.scripted.completeReplies.push(look, down(), plan(h));
+    await h.fw.maintenanceTick();
+    const sent = reviewRequests(h);
+    expect(sent).toHaveLength(3);
+    expect(sent[2]!.messages).toEqual(sent[1]!.messages);
+    expect([count('query'), count('show'), count('write')]).toEqual([1, 1, 1]);
+    expect(outcomes).toEqual(['credited']);
+  }, 60_000);
+
+  for (const [label, failure] of [
+    ['a connection failure', { type: 'network', httpStatus: undefined }],
+    ['a rate limit with no stated wait', { type: 'rate_limit', httpStatus: 429 }],
+  ] as const) {
+    test(`${label} is retried too`, async () => {
+      const { h, count } = await scene();
+      h.scripted.completeReplies.push(down(failure), look, plan(h));
+      await h.fw.maintenanceTick();
+      expect(reviewRequests(h)).toHaveLength(3);
+      expect(count('write')).toBe(1);
+    }, 60_000);
+  }
+
+  test('exhausted: three sends of the round, then the pass fails with nothing written or credited', async () => {
+    const { h, outcomes, count } = await scene();
+    h.scripted.completeReplies.push(down(), down(), down(), down());
+    await h.fw.maintenanceTick();
+    expect(reviewRequests(h)).toHaveLength(3);
+    expect(h.scripted.completeReplies).toHaveLength(1);
+    expect(count('write')).toBe(0);
+    expect(h.strategy.getReviewedThroughSequence()).toBe(0);
+    expect(outcomes).toEqual(['round-failed']);
+  }, 60_000);
+
+  for (const [label, failure, more] of [
+    ['a non-retryable request error', { type: 'invalid_request', httpStatus: 400, retryable: false }, {}],
+    ['an authentication failure', { type: 'auth', httpStatus: 401, retryable: false }, {}],
+    ['an aborted call', { type: 'abort', httpStatus: undefined, retryable: false }, {}],
+    ['a timeout, which may be a spent deadline', { type: 'timeout', httpStatus: undefined }, {}],
+    ['a short stated wait, which is the framework\'s provider wait', { type: 'rate_limit', httpStatus: 429, retryAfterMs: 50 }, {}],
+    ['a long stated wait', { type: 'rate_limit', httpStatus: 429, retryAfterMs: 3_600_000 }, {}],
+    ['a recipe that allows one send', {}, { retry: { maxRetries: 1, retryDelayMs: 1 } }],
+    ['a host hold the failure armed', {}, { providerHold: () => ({ holdMs: 60_000, reason: 'synthetic hold' }) }],
+  ] as const) {
+    test(`not sent again: ${label}`, async () => {
+      const { h, outcomes, count } = await scene(more);
+      h.scripted.completeReplies.push(down(failure), look, plan(h));
+      await h.fw.maintenanceTick();
+      expect(reviewRequests(h)).toHaveLength(1);
+      expect(count('write')).toBe(0);
+      expect(outcomes).toEqual(['round-failed']);
+    }, 60_000);
+  }
+
+  test('not sent again: a provider refusal', async () => {
+    const { h, outcomes, count } = await scene();
+    h.scripted.reviewStops.push('refusal');
+    h.scripted.completeReplies.push(look, look, plan(h));
+    await h.fw.maintenanceTick();
+    expect(reviewRequests(h)).toHaveLength(1);
+    expect(count('write')).toBe(0);
+    expect(outcomes).toEqual(['round-failed']);
+  }, 60_000);
+
+  test('a wake during the backoff: the pass is withdrawn and its failed round is not sent again', async () => {
+    const { h, outcomes, count } = await scene({ retry: { retryDelayMs: 1_000 } });
+    h.scripted.completeReplies.push(() => {
+      h.fw.pushEvent({ type: 'external-message', source: 'fixture', content: 'Quick question.' } as ProcessEvent);
+      return down()({} as never);
+    }, look, plan(h));
+    await h.fw.maintenanceTick();
+    await h.fw.runUntilIdle();
+    // A later pass over the new backlog may follow; it is not the failed round sent again.
+    expect(outcomes[0]).toBe('withdrawn');
+    const sent = reviewRequests(h).map((r) => JSON.stringify(r.messages));
+    expect(sent.filter((m) => m === sent[0])).toHaveLength(1);
+    expect(count('write')).toBeLessThanOrEqual(1);
+  }, 60_000);
+
+  test('a stopped module ends the retry wait at once; nothing more is sent', async () => {
+    const { h, count } = await scene({ retry: { retryDelayMs: 25_000 } });
+    h.scripted.completeReplies.push(() => {
+      setTimeout(() => h.coordinator.setStopped(true), 100);
+      return down()({} as never);
+    }, look, plan(h));
+    const started = Date.now();
+    await h.fw.maintenanceTick();
+    expect(Date.now() - started).toBeLessThan(10_000);
+    expect(reviewRequests(h)).toHaveLength(1);
+    expect(count('write')).toBe(0);
+  }, 60_000);
+
+  test('a framework stop during the backoff: nothing more is sent', async () => {
+    const { h, count } = await scene({ retry: { retryDelayMs: 1_500 } });
+    let stopped: Promise<unknown> | undefined;
+    h.scripted.completeReplies.push(() => {
+      setTimeout(() => { stopped = h.fw.stop(); }, 100);
+      return down()({} as never);
+    }, look, plan(h));
+    await h.fw.maintenanceTick().catch(() => undefined);
+    await stopped;
+    expect(stopped).toBeDefined();
+    expect(reviewRequests(h)).toHaveLength(1);
+    expect(count('write')).toBe(0);
+  }, 60_000);
 });
 
 // ---------------------------------------------------------------------------
@@ -15197,7 +15416,8 @@ describe.if(HAS_SHARED_ROUND)('native Review on the shared main round (stock Cod
     }],
   ] as const) {
     test(`terminal evidence (real Codex reader): ${label} is not an answer; nothing credited`, async () => {
-      const h = await snapshot();
+      // One send allowed: membrane types some of these as transient, and this is about what one such reply buys.
+      const h = await snapshot({ retry: { maxRetries: 1 } });
       const rows = structuredClone(h.cm.getAllMessages());
       h.sseReplies.push(codexReply(codexNoChange, edit));
       await h.fw.maintenanceTick();
