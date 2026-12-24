@@ -1,7 +1,15 @@
-// The Review writer over OKFy's Git publication (publication-link.ts, `gitPublication`), interrupted and restarted.
-// A fictional bundle in a real Git repository, a real Chronicle store, the Host's own Review client, and a scripted
-// stdio child that runs the real okfy core. Runs only with OKFY_CORE_SRC (the `core/src` of OKFy 1cb44a8a) given.
-// No provider, network or credentials. A "Host start" is a fresh coordinator and strategy over the reopened store.
+// The Review writer over OKFy's Git publication (publication-plan.ts, publication-link.ts, `gitPublication`), interrupted and
+// restarted. A fictional bundle in a real Git repository, a real Chronicle store, the Host's own Review client and plan
+// runner, and OKFy's real MCP adapter over private stdio (fixtures/okfy-publication-stdio.py only interrupts it).
+// Runs only with OKFY_PUBLICATION_PYTHON: an executable that runs Python with the core/src and adapters/mcp/src of OKFy
+// f3c5eafd and the adapter's locked dependencies on its path. No provider, network or credentials.
+//
+// Known to fail on Host c902f766, and left failing until the Host is corrected: a client killed in the middle of a ledger row
+// while a Review is under way, or since the last look (2 cases, "another client killed in the middle of a proposal ..."). The
+// Host settles the ledger only ahead of `okfy_plan_publish`; OKFy refuses such a ledger at `okfy_plan_begin` already, so the
+// plan is refused instead of published. Nothing is lost or held, but its Review is not credited and not run again by itself.
+//
+// A "Host start" is a fresh coordinator and strategy over the reopened store.
 import { extensionRequestHooks } from './bundle-memory-host.js';
 import { afterEach, beforeEach, describe, expect, test } from 'bun:test';
 import { execFileSync } from 'node:child_process';
@@ -15,11 +23,12 @@ import { Membrane, type ProviderAdapter, type ProviderRequest, type ProviderResp
 import { BundleMemoryCoordinator } from '../extensions/bundle-memory/coordinator.js';
 import { readDnaManifest } from '../extensions/bundle-memory/dna-manifest.js';
 import { BundleMemoryModule } from '../extensions/bundle-memory/module.js';
-import { digest, OkfyWriteRefusedError, openReviewMemory, type ReviewMemory } from '../extensions/bundle-memory/okfy.js';
+import { digest, openReviewMemory, type ReviewMemory } from '../extensions/bundle-memory/okfy.js';
 import {
   ledgerFault, missingProposalsText, readLedgerReconciliation, readPublicationLedger, settlePublications, type PublicationLedger,
 } from '../extensions/bundle-memory/publication-link.js';
 import { PublicationJournal, type PublicationIntent } from '../extensions/bundle-memory/publication-journal.js';
+import { applyConfirmedReviewWrites, type ConfirmedReviewWrite, type RunMemoryReviewOptions } from '../extensions/bundle-memory/review-runner.js';
 import { BundleMemoryStrategy } from '../extensions/bundle-memory/strategy.js';
 import { resolveBundleMemoryConfig, type PersistedBundleStrategyState, type ReviewWriteJournal } from '../extensions/bundle-memory/types.js';
 import { buildFrameworkAgentConfig } from '../src/framework-agent-config.js';
@@ -31,12 +40,9 @@ import {
 import { recipeFormatter } from '../src/recipe-formatter.js';
 import { validateRecipe } from '../src/recipe.js';
 
-const CORE = process.env.OKFY_CORE_SRC ?? '';
-// TODO(A4 B, at the combined build): these cases drive a publication for each write through the removed per-write API. The Host
-// publishes whole plans only, so they cannot pass with any OKFy until they are ported to plans; until then they do not run.
-// The Host's side of plans is covered with a scripted child in bundle-memory-publication-plan.test.ts.
-const PORTED_TO_PLANS = false;
-const HAS_CORE = PORTED_TO_PLANS && CORE !== '' && existsSync(join(CORE, 'okfy/publication.py'));
+const PYTHON = process.env.OKFY_PUBLICATION_PYTHON ?? '';
+const HAS_OKFY = PYTHON !== '';
+if (HAS_OKFY && !existsSync(PYTHON)) throw new Error('OKFY_PUBLICATION_PYTHON names no file');
 const SERVER = join(import.meta.dir, 'fixtures/okfy-publication-stdio.py');
 const SAMPLE = resolve(import.meta.dir, '../extensions/bundle-memory/pilots');
 const NS = 'git-publication';
@@ -59,6 +65,8 @@ const text = (id: string) => readFileSync(join(bundle, `${id}.md`), 'utf8');
 interface HostRun {
   coordinator: BundleMemoryCoordinator; strategy: BundleMemoryStrategy; store: JsStore; notices: string[];
   journal: PublicationJournal; stop: () => Promise<void>;
+  /** Runs ahead of the Host's look at the ledger, when its plan is staged and not yet published. */
+  look: { ahead: (() => Promise<unknown>) | null };
 }
 
 async function start(over: { env?: Record<string, string>; rows?: number; timeoutMs?: number } = {}): Promise<HostRun> {
@@ -69,9 +77,15 @@ async function start(over: { env?: Record<string, string>; rows?: number; timeou
   const strategy = new BundleMemoryStrategy(coordinator, 'synthetic-model');
   const store = existsSync(storePath) ? JsStore.open({ path: storePath }) : JsStore.create({ path: storePath });
   for (let i = 0; i < (over.rows ?? 0); i++) store.appendJson('synthetic-message', { text: `row ${i}` });
+  const look: HostRun['look'] = { ahead: null };
   coordinator.reviewOpener = () => openReviewMemory({
-    id: 'memory', command: '/usr/bin/python3', args: ['-B', SERVER, 'serve', bundle], env: { ...env, ...over.env }, requestTimeoutMs: over.timeoutMs ?? 30_000,
-  }, { journal: () => coordinator.publications, scratch: join(root, 'scratch'), ledgerBeforeWrite: async () => await coordinator.ledgerBeforeWrite?.() ?? null });
+    id: 'memory', command: PYTHON, args: ['-B', SERVER, 'serve', bundle], env: { ...env, ...over.env }, requestTimeoutMs: over.timeoutMs ?? 30_000,
+  }, { journal: () => coordinator.publications, scratch: join(root, 'scratch'), ledgerBeforeWrite: async () => {
+    const { ahead } = look;
+    look.ahead = null;
+    await ahead?.();
+    return await coordinator.ledgerBeforeWrite?.() ?? null;
+  } });
   await strategy.initialize({ store, namespace: NS, messageStore: messages(store) } as never);
   coordinator.reviewMemory = await coordinator.reviewOpener();
   let stopped = false;
@@ -85,7 +99,7 @@ async function start(over: { env?: Record<string, string>; rows?: number; timeou
     store.close();
   };
   open.push(stop);
-  return { coordinator, strategy, store, notices, journal: coordinator.publications!, stop };
+  return { coordinator, strategy, store, notices, journal: coordinator.publications!, stop, look };
 }
 
 const stored = (h: HostRun) => h.store.getStateJson(STATE_ID) as PersistedBundleStrategyState;
@@ -94,43 +108,38 @@ const stored = (h: HostRun) => h.store.getStateJson(STATE_ID) as PersistedBundle
 const messages = (store: JsStore) => ({ getAll: () => store.getRecordIdsByType('synthetic-message').map((id, i) => ({
   id, sequence: i + 1, participant: 'Owner', content: [], timestamp: new Date(0) })) });
 
-/** One Review write as the runner makes it: its plan's journal saved first, then the client's write, then the hold on failure. */
-async function reviewWrite(h: HostRun, id: string, content: string, base = 'absent', later: string[] = []) {
-  const state = stored(h);
-  const core = h.coordinator.confirmedDiskCore();
-  const op = (conceptId: string, status: 'in-flight' | 'planned') => ({ conceptId, mode: base === 'absent' ? 'create' as const : 'update' as const,
-    operationId: randomUUID(), baseSha256: base, requestSha256: digest(content), status });
-  const journal: ReviewWriteJournal = {
-    version: 2, planId: randomUUID(), createdAt: Date.now(), activeGeneration: state.activeGeneration.tag,
-    reviewedThroughSequence: state.reviewedThroughSequence, proposedThroughSequence: h.store.currentSequence(),
-    coreBefore: core.files.map(f => ({ relativePath: f.relativePath, sha256: digest(f.content) })), coreBeforeSha256: core.sha256,
-    writer: h.coordinator.reviewWriterIdentity()!, state: 'writing',
-    ops: [op(id, 'in-flight'), ...later.map(conceptId => op(conceptId, 'planned'))],
-  };
-  const save = (value: ReviewWriteJournal | null) =>
-    (h.strategy as unknown as { saveReviewWriteJournal(j: ReviewWriteJournal | null): void }).saveReviewWriteJournal(value);
-  save(journal);
-  const operationId = journal.ops[0]!.operationId;
-  try {
-    const receipt = await h.coordinator.reviewMemory!.write(id, content, base, [], operationId);
-    save(null);
-    return { operationId, receipt, error: null };
-  } catch (error) {
-    if (error instanceof OkfyWriteRefusedError) save(null);
-    else {
-      journal.ops[0]!.status = 'uncertain';
-      save({ ...journal, state: 'blocked', blockedReason: 'uncertain-effect' });
-      h.coordinator.recordUnreconciledWrite({ conceptId: id, operationId, reviewedThroughSequence: state.reviewedThroughSequence,
-        durable: true, cause: 'uncertain-effect' });
-    }
-    return { operationId, receipt: null, error: error as Error };
-  }
+const saveJournal = (h: HostRun, journal: ReviewWriteJournal | null) =>
+  (h.strategy as unknown as { saveReviewWriteJournal(j: ReviewWriteJournal | null): void }).saveReviewWriteJournal(journal);
+
+/**
+ * One plan as the runner applies it once its writes are resolved. `effect`: `landed`, `refused` (nothing was published, and
+ * nothing is held), or `unknown` (held). A plan that landed is taken off the record as its caller does, with no credit for it.
+ * `planId` and `operationId` (of its first write) are '' where the plan ended before its record was made.
+ */
+async function review(h: HostRun, writes: ConfirmedReviewWrite[], options: Partial<RunMemoryReviewOptions> = {}) {
+  const dna = h.coordinator.refreshAndVerifyDna();
+  if (!dna.ok) throw new Error(dna.reason);
+  let [planId, operationId] = ['', ''];
+  const outcome = await applyConfirmedReviewWrites({
+    coordinator: h.coordinator, dnaText: dna.text, currentGen: h.coordinator.getActiveGeneration(), pending: h.coordinator.getPendingGeneration(),
+    sharedNote: undefined, maxSafeSequence: h.store.currentSequence(), sourceDigest: digest('source'), reviewedCount: 1, writes, provenance: [],
+    zeroEffectRefusal: {}, options: { messages: [], reviewedThroughSequence: h.strategy.getReviewedThroughSequence(), anchor: 0,
+      membrane: null as never, model: 'synthetic-model', estimateTokens: () => 1,
+      writeJournal: { save: (journal) => { if (journal) [planId, operationId] = [journal.planId, journal.ops[0]!.operationId]; saveJournal(h, journal); } }, ...options },
+  });
+  if (outcome.ok) saveJournal(h, null);
+  return { planId, operationId, outcome, effect: outcome.ok ? 'landed' as const : outcome.writeOutcome ?? 'refused' as const, reason: outcome.ok ? '' : outcome.reason };
 }
+const wanted = (id: string, content: string, base = 'absent'): ConfirmedReviewWrite =>
+  ({ path: id, mode: base === 'absent' ? 'create' : 'update', content, base });
+/** A plan of one page. */
+const reviewWrite = (h: HostRun, id: string, content: string, base = 'absent', options?: Partial<RunMemoryReviewOptions>) =>
+  review(h, [wanted(id, content, base)], options);
 /** Another client of the bundle, killed after half of its proposal's ledger row. */
 function killedProposal(name: string): void {
   let signal: unknown;
   try {
-    execFileSync('/usr/bin/python3', ['-B', SERVER, 'propose-killed', bundle, name], { env, stdio: ['ignore', 'ignore', 'inherit'] });
+    execFileSync(PYTHON, ['-B', SERVER, 'propose-killed', bundle, name], { env, stdio: ['ignore', 'ignore', 'inherit'] });
   } catch (err) {
     signal = (err as { signal?: unknown }).signal;
   }
@@ -148,7 +157,9 @@ async function nextLook(h: HostRun) {
   await h.strategy.releasePublications();
 }
 const held = (h: HostRun, code: string) => h.notices.filter(n => n.startsWith('bundle-publication-held:') && n.includes(`(${code})`)).length;
-const attemptOf = (h: HostRun, operationId: string) => h.journal.of(operationId)[0]!;
+const attemptOf = (h: HostRun, planId: string) => h.journal.of(planId)[0]!;
+/** What the Host answered this OKFy, in order: `ready`, `stored` or `refused`. */
+const answered = () => existsSync(env.HOST_LOG!) ? readFileSync(env.HOST_LOG!, 'utf8').trim().split('\n') : [];
 
 /** Another OKFy client that has the review lock and does nothing wrong, for `ms`. */
 async function busy(ms: number) {
@@ -162,48 +173,54 @@ async function busy(ms: number) {
 }
 
 beforeEach(() => {
-  if (!HAS_CORE) return;
+  if (!HAS_OKFY) return;
   root = realpathSync(mkdtempSync(join(tmpdir(), 'bm-git-publication-')));
   bundle = join(root, 'pack', 'bundle');
   storePath = join(root, 'store');
   for (const dir of ['home', 'tmp', 'pack']) mkdirSync(join(root, dir));
   env = {
-    PATH: '/usr/bin:/bin', HOME: join(root, 'home'), TMPDIR: join(root, 'tmp'), LANG: 'C.UTF-8', PYTHONPATH: CORE, PYTHONDONTWRITEBYTECODE: '1',
-    GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null', FAULT_FILE: join(root, 'fault'), RECONCILE_LOG: join(root, 'reconciliations'),
+    PATH: '/usr/bin:/bin', HOME: join(root, 'home'), TMPDIR: join(root, 'tmp'), LANG: 'C.UTF-8', PYTHONDONTWRITEBYTECODE: '1',
+    GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null', FAULT_FILE: join(root, 'fault'), RECONCILE_LOG: join(root, 'reconciliations'), HOST_LOG: join(root, 'answers'),
     GIT_AUTHOR_NAME: 'Fixture', GIT_AUTHOR_EMAIL: 'fixture@example.invalid',
     GIT_COMMITTER_NAME: 'Fixture', GIT_COMMITTER_EMAIL: 'fixture@example.invalid',
   };
-  execFileSync('/usr/bin/python3', ['-B', SERVER, 'provision', bundle, SAMPLE], { env, stdio: ['ignore', 'ignore', 'inherit'] });
+  execFileSync(PYTHON, ['-B', SERVER, 'provision', bundle, SAMPLE], { env, stdio: ['ignore', 'ignore', 'inherit'] });
 });
 afterEach(async () => {
   while (open.length) await open.pop()!();
   if (root) rmSync(root, { recursive: true, force: true });
 });
 
-describe.skipIf(!HAS_CORE)('gitPublication: a write', () => {
+describe.skipIf(!HAS_OKFY)('gitPublication: a write', () => {
   test('is announced and recorded twice, settled, and answered with its receipt; core, an update, a delete and a move go the same way', async () => {
     const h = await start();
     const first = await reviewWrite(h, NOTE, page('Thursdays.'));
-    expect(first.error).toBeNull();
-    expect(attemptOf(h, first.operationId).intent).toMatchObject({ outcome: 'published', phase: 'settled', new: main(), ref: 'refs/heads/main' });
-    expect(first.receipt).toEqual({ commit: main(), sha256: digest(text(NOTE)) });
+    expect(first.effect).toBe('landed');
+    expect(answered()).toEqual(['ready', 'stored', 'stored']);
+    expect(attemptOf(h, first.planId).intent).toMatchObject({ outcome: 'published', phase: 'settled', new: main(), ref: 'refs/heads/main' });
+    expect(first.outcome).toMatchObject({ ok: true, gitCommit: main(), pendingGeneration: { sharedNote: { id: NOTE, sha256: digest(text(NOTE)) } } });
     expect(git('status', '--porcelain')).toBe('');
-    const memory = h.coordinator.reviewMemory!;
-    await memory.write(NOTE, page('Fridays.'), digest(text(NOTE)), [], randomUUID());
-    await memory.move!('notes/tea', { 'notes/tea': digest(text('notes/tea')), 'notes/drinks': 'absent' }, randomUUID(), 'notes/drinks');
-    await memory.remove!('notes/draft', { 'notes/draft': digest(text('notes/draft')) }, randomUUID());
+    const before = commits();
+    const second = await review(h, [
+      wanted('core/identity', page('A new fictional identity.'), digest(text('core/identity'))), wanted(NOTE, page('Fridays.'), digest(text(NOTE))),
+      { path: 'notes/tea', mode: 'move', content: '', base: digest(text('notes/tea')), destination: 'notes/drinks' },
+      { path: 'notes/draft', mode: 'delete', content: '', base: digest(text('notes/draft')) },
+    ]);
+    // All four in one commit, under one attempt.
+    expect([second.effect, commits(), h.journal.of(second.planId).length]).toEqual(['landed', before + 1, 1]);
+    expect([text('core/identity').includes('A new fictional identity.'), text(NOTE).includes('Fridays.')]).toEqual([true, true]);
     expect(h.journal.held()).toEqual([]);
     expect(git('status', '--porcelain')).toBe('');
     expect(git('ls-tree', '-r', '--name-only', 'main', 'notes/').split('\n')).toEqual(['notes/drinks.md', `${NOTE}.md`]);
     // Nothing of the page is in what the store keeps for it.
-    expect(JSON.stringify(h.journal.of(first.operationId))).not.toContain('Thursdays');
+    expect(JSON.stringify(h.journal.of(first.planId))).not.toContain('Thursdays');
   }, 60_000);
 
   test('an adapter without the contract gets no write at all, and Review stops visibly', async () => {
     const h = await start({ env: { NO_PUBLICATION: '1' } });
     const before = main();
     const result = await reviewWrite(h, NOTE, page('Thursdays.'));
-    expect(result.error).toBeInstanceOf(OkfyWriteRefusedError);
+    expect(result.effect).toBe('refused');
     expect(main()).toBe(before);
     expect(existsSync(join(bundle, `${NOTE}.md`))).toBe(false);
     await h.strategy.releasePublications();
@@ -215,13 +232,14 @@ describe.skipIf(!HAS_CORE)('gitPublication: a write', () => {
   test('a refusal by OKFy is final and leaves no hold; a page somebody edits is not touched', async () => {
     const h = await start();
     const moved = await reviewWrite(h, 'notes/tea', page('Coffee.'), digest('another base'));
-    expect(moved.error).toBeInstanceOf(OkfyWriteRefusedError);
-    expect(attemptOf(h, moved.operationId)).toMatchObject({ withdrawn: true, intent: null });
+    expect(moved.effect).toBe('refused');
+    // Refused as a step: OKFy asked for no attempt, and nothing is held.
+    expect([h.journal.last(), h.coordinator.hasUnreconciledWrite(), stored(h).reviewWriteJournal ?? null]).toEqual([undefined, false, null]);
     appendFileSync(join(bundle, 'notes/draft.md'), 'A draft nobody committed.\n');
     git('add', 'notes/draft.md');
     const draft = text('notes/draft');
     // The staged draft of another page stays staged through a publication.
-    expect((await reviewWrite(h, NOTE, page('Thursdays.'))).error).toBeNull();
+    expect((await reviewWrite(h, NOTE, page('Thursdays.'))).effect).toBe('landed');
     expect(text('notes/draft')).toBe(draft);
     expect(git('diff', '--cached', '--name-only')).toBe('notes/draft.md');
   }, 60_000);
@@ -230,27 +248,29 @@ describe.skipIf(!HAS_CORE)('gitPublication: a write', () => {
     const h = await start();
     interruptAt('ignore-attempt');
     const result = await reviewWrite(h, NOTE, page('Thursdays.'));
-    expect(result.error).not.toBeInstanceOf(OkfyWriteRefusedError);
-    expect(result.error?.message).toContain('did not announce');
+    expect(result.effect).toBe('unknown');
+    expect(result.reason).toContain('did not announce');
     // The commit is there without an attempt that says so: nothing is taken as landed by the Host itself.
     for (let i = 0; i < 2; i++) await h.strategy.releasePublications();
-    expect(h.coordinator.hasUnreconciledWrite()).toBe(true);
-    expect(held(h, 'okfy-uncertain')).toBe(1);
+    expect([h.coordinator.hasUnreconciledWrite(), h.journal.last()]).toEqual([true, undefined]);
+    // There is no attempt that could settle it: the stop is the operator's, and told once as such.
+    expect(h.notices.filter(n => n.startsWith('bundle-review-write-uncertain:'))).toHaveLength(1);
+    expect(h.notices.some(n => n.includes('-clear'))).toBe(false);
   }, 60_000);
 });
 
-describe.skipIf(!HAS_CORE)('gitPublication: interrupted', () => {
+describe.skipIf(!HAS_OKFY)('gitPublication: interrupted', () => {
   test('before the intent: the write is refused as proven without effect, no hold', async () => {
     const h = await start();
     const before = main();
     interruptAt('before-intent');
     const result = await reviewWrite(h, NOTE, page('Thursdays.'));
-    expect(result.error).toBeInstanceOf(OkfyWriteRefusedError);
-    expect(attemptOf(h, result.operationId)).toMatchObject({ withdrawn: true, intent: null, because: 'lost' });
+    expect(result.effect).toBe('refused');
+    expect(attemptOf(h, result.planId)).toMatchObject({ withdrawn: true, intent: null, because: 'lost' });
     expect(main()).toBe(before);
     // The child is replaced after the pass, so later plans work; nothing is held.
-    expect((await laterWrite(h)).error).toBeNull();
-    expect((await laterWrite(h, 'notes/garden')).error).toBeNull();
+    expect((await laterWrite(h)).effect).toBe('landed');
+    expect((await laterWrite(h, 'notes/garden')).effect).toBe('landed');
     expect(h.notices).toEqual([]);
   }, 60_000);
 
@@ -269,22 +289,22 @@ describe.skipIf(!HAS_CORE)('gitPublication: interrupted', () => {
     (h.strategy as unknown as { publicationReopen: { at: number } }).publicationReopen.at = 1;
     await nextLook(h);
     expect(h.coordinator.reviewWriterIdentity()?.epoch).toBe(3);
-    expect((await laterWrite(h)).error).toBeNull();
+    expect((await laterWrite(h)).effect).toBe('landed');
   }, 60_000);
 
   test('a call that got no answer is not taken as cancelled: its late intent is refused, no ref moves, and the child is replaced', async () => {
-    const acks = join(root, 'acks');
-    const h = await start({ timeoutMs: 1_500, env: { ACK_LOG: acks } });
+    const h = await start({ timeoutMs: 8_000 });
     const before = main();
     interruptAt('stall-before-intent');
     const result = await reviewWrite(h, NOTE, page('Thursdays.'));
-    expect(result.error).toBeInstanceOf(OkfyWriteRefusedError);
-    expect(attemptOf(h, result.operationId)).toMatchObject({ withdrawn: true, because: 'lost' });
-    for (let i = 0; i < 100 && !existsSync(acks); i++) await Bun.sleep(50);
-    expect(readFileSync(acks, 'utf8')).toBe('"refused"\n');
-    expect(attemptOf(h, result.operationId).intent).toBeNull();
-    expect((await laterWrite(h)).error).toBeNull();
-    expect(readFileSync(acks, 'utf8').split('\n').slice(1, 3)).toEqual(['{"stored": true}', '{"stored": true}']);
+    expect(result.effect).toBe('refused');
+    expect(attemptOf(h, result.planId)).toMatchObject({ withdrawn: true, because: 'lost' });
+    writeFileSync(`${env.FAULT_FILE}.go`, '');
+    for (let i = 0; i < 100 && answered().length < 2; i++) await Bun.sleep(50);
+    expect(answered()).toEqual(['ready', 'refused']);
+    expect(attemptOf(h, result.planId).intent).toBeNull();
+    expect((await laterWrite(h)).effect).toBe('landed');
+    expect(answered().slice(2)).toEqual(['ready', 'stored', 'stored']);
     expect(git('rev-parse', 'main^')).toBe(before);
     expect(existsSync(join(bundle, `${NOTE}.md`))).toBe(false);
   }, 60_000);
@@ -305,7 +325,7 @@ describe.skipIf(!HAS_CORE)('gitPublication: interrupted', () => {
     repeats.publicationRepeats.at = 1;
     await nextLook(h);
     expect(h.coordinator.hasUnreconciledWrite()).toBe(false);
-    expect((await laterWrite(h)).error).toBeNull();
+    expect((await laterWrite(h)).effect).toBe('landed');
     await h.strategy.releasePublications();
     expect(repeats.publicationRepeats.count).toBe(0);
     repeats.publicationRepeats.count = 5;
@@ -316,7 +336,7 @@ describe.skipIf(!HAS_CORE)('gitPublication: interrupted', () => {
     const hold = h.strategy.describeReviewWriteHold()!;
     expect(await h.strategy.reconcileReviewWriteHold({ agentName: hold.agentName, bundleDnaSha256: hold.bundleDnaSha256,
       operationId: hold.openOperationId! })).toMatchObject({ resolved: true });
-    expect((await laterWrite(h, 'notes/d')).error).toBeNull();
+    expect((await laterWrite(h, 'notes/d')).effect).toBe('landed');
   }, 60_000);
 
   // Where the child dies, and what the evidence then says.
@@ -331,8 +351,7 @@ describe.skipIf(!HAS_CORE)('gitPublication: interrupted', () => {
         const before = commits();
         interruptAt(at);
         const result = await reviewWrite(h, NOTE, page('Thursdays.'));
-        expect(result.error).not.toBeNull();
-        expect(result.error).not.toBeInstanceOf(OkfyWriteRefusedError);
+        expect(result.effect).toBe('unknown');
         expect(h.coordinator.hasUnreconciledWrite()).toBe(true);
         if (restart) {
           await h.stop();
@@ -343,7 +362,7 @@ describe.skipIf(!HAS_CORE)('gitPublication: interrupted', () => {
         await h.strategy.releasePublications();
         expect(h.coordinator.hasUnreconciledWrite()).toBe(false);
         expect(stored(h).reviewWriteJournal ?? null).toBeNull();
-        expect(attemptOf(h, result.operationId).intent).toMatchObject(lands
+        expect(attemptOf(h, result.planId).intent).toMatchObject(lands
           ? { phase: 'settled', outcome: 'published' } : { phase: 'fenced', outcome: 'not-published' });
         expect(commits()).toBe(before + (lands ? 1 : 0));
         expect(existsSync(join(bundle, `${NOTE}.md`))).toBe(lands);
@@ -351,50 +370,47 @@ describe.skipIf(!HAS_CORE)('gitPublication: interrupted', () => {
         expect(stored(h)).toMatchObject({ reviewedThroughSequence: 0 });
         expect(stored(h).v1Gaps ?? []).toEqual([]);
         // A client is open again, and the next plan goes through.
-        expect((await reviewWrite(h, 'notes/room', page('North room.'))).error).toBeNull();
+        expect((await reviewWrite(h, 'notes/room', page('North room.'))).effect).toBe('landed');
       }, 60_000);
     }
   }
 
-  test('a plan whose later writes were never sent, and a landed core write: staged, not credited', async () => {
+  test('a plan of a core page and a note, interrupted once the refs moved: both are there in one commit, the core is staged, not credited', async () => {
     const h = await start();
+    const before = commits();
     interruptAt('after-refs');
-    await reviewWrite(h, 'core/identity', page('A new fictional identity.'), digest(text('core/identity')), [NOTE]);
-    // Both operations of this plan share the base here, so the note's is not a create the reader accepts: rebuild it.
-    const state = stored(h);
-    state.reviewWriteJournal!.ops[1] = { ...state.reviewWriteJournal!.ops[1]!, mode: 'create', baseSha256: 'absent' };
-    (h.strategy as unknown as { saveReviewWriteJournal(j: unknown): void }).saveReviewWriteJournal(state.reviewWriteJournal);
+    expect((await review(h, [wanted('core/identity', page('A new fictional identity.'), digest(text('core/identity'))), wanted(NOTE, page('Thursdays.'))])).effect)
+      .toBe('unknown');
     await h.stop();
     const again = await start();
     await again.strategy.releasePublications();
     expect(again.coordinator.hasUnreconciledWrite()).toBe(false);
     expect(stored(again).pendingGeneration).toMatchObject({ gen: 1, gitCommit: main(), reviewedThroughSequence: 0 });
     expect(stored(again).activeGeneration.gen).toBe(0);
-    expect(existsSync(join(bundle, `${NOTE}.md`))).toBe(false);
+    expect([commits(), text(NOTE).includes('Thursdays.'), text('core/identity').includes('A new fictional identity.')]).toEqual([before + 1, true, true]);
   }, 60_000);
 
   test('a hold that is not a publication stays for the operator', async () => {
     const h = await start();
     interruptAt('after-intent');
-    const { operationId } = await reviewWrite(h, NOTE, page('Thursdays.'));
+    const { planId } = await reviewWrite(h, NOTE, page('Thursdays.'));
     const journal = stored(h).reviewWriteJournal!;
-    journal.ops[0]!.operationId = randomUUID();
-    (h.strategy as unknown as { saveReviewWriteJournal(j: unknown): void }).saveReviewWriteJournal(journal);
+    journal.planId = randomUUID();
+    saveJournal(h, journal);
     await h.strategy.releasePublications();
     expect(h.coordinator.hasUnreconciledWrite()).toBe(true);
     expect(stored(h).reviewWriteJournal).toEqual(journal);
-    expect(h.journal.of(operationId)).toHaveLength(1);
+    expect(h.journal.of(planId)).toHaveLength(1);
   }, 60_000);
 
   test('a stop the publications did not raise is never lifted, though the attempts are settled', async () => {
     const h = await start();
     interruptAt('after-refs');
-    const { operationId } = await reviewWrite(h, NOTE, page('Thursdays.'));
-    const inMemory = h.strategy as unknown as { saveReviewWriteJournal(j: null): void };
+    const { planId, operationId } = await reviewWrite(h, NOTE, page('Thursdays.'));
     // As a non-native Review leaves it: a stop in memory alone, first beside an open attempt, then beside none.
-    inMemory.saveReviewWriteJournal(null);
+    saveJournal(h, null);
     for (let i = 0; i < 3; i++) await h.strategy.releasePublications();
-    expect(attemptOf(h, operationId).intent?.phase).toBe('settled');
+    expect(attemptOf(h, planId).intent?.phase).toBe('settled');
     expect(h.coordinator.getUnreconciledWrite()).toMatchObject({ operationId });
     expect(h.coordinator.getUnreconciledWrite()?.publication).toBeUndefined();
     expect(h.notices.some(n => n.includes('-clear'))).toBe(false);
@@ -403,44 +419,25 @@ describe.skipIf(!HAS_CORE)('gitPublication: interrupted', () => {
   test('a stop for an incomplete plan recorded beside a settled publication stays for the operator', async () => {
     const h = await start();
     const done = await reviewWrite(h, 'core/identity', page('A new fictional identity.'), digest(text('core/identity')));
-    expect(done.error).toBeNull();
+    expect(done.effect).toBe('landed');
     h.coordinator.recordUnreconciledWrite({ conceptId: 'core/identity', operationId: done.operationId, reviewedThroughSequence: 0, cause: 'incomplete-plan' });
     for (let i = 0; i < 2; i++) await h.strategy.releasePublications();
     expect(h.coordinator.getUnreconciledWrite()).toMatchObject({ cause: 'incomplete-plan' });
   }, 60_000);
 
   for (const lost of [true, false]) {
-    test(`a durable plan stopped after its core write, ${lost ? 'by a lost child: settled, the core staged, no credit' : 'by a plain refusal: the operator\'s'}`, async () => {
+    test(`a plan stopped after its core step, ${lost ? 'by a lost child' : 'by a plain refusal'}: nothing of it is there, nothing is staged, credited or held`, async () => {
       const h = await start();
-      const base = digest(text('core/identity'));
-      const save = (journal: unknown) => (h.strategy as unknown as { saveReviewWriteJournal(j: unknown): void }).saveReviewWriteJournal(journal);
-      const before = h.coordinator.confirmedDiskCore();
-      const writer = h.coordinator.reviewWriterIdentity()!;
-      const first = await reviewWrite(h, 'core/identity', page('A new fictional identity.'), base);
+      const [at, core] = [main(), text('core/identity')];
       if (lost) interruptAt('before-intent');
-      const second = randomUUID();
-      const noteBase = lost ? 'absent' : digest('another base');
-      expect(await h.coordinator.reviewMemory!.write(NOTE, page('Thursdays.'), noteBase, [], second).catch(err => err)).toBeInstanceOf(OkfyWriteRefusedError);
-      const state = stored(h);
-      // The one journal the runner would have kept for both writes.
-      save({
-        version: 2, planId: randomUUID(), createdAt: Date.now(), activeGeneration: state.activeGeneration.tag,
-        reviewedThroughSequence: 0, proposedThroughSequence: h.store.currentSequence(),
-        coreBefore: before.files.map(f => ({ relativePath: f.relativePath, sha256: digest(f.content) })), coreBeforeSha256: before.sha256,
-        writer, state: 'blocked', blockedReason: 'incomplete-plan',
-        ops: [
-          { conceptId: 'core/identity', mode: 'update', operationId: first.operationId, baseSha256: base,
-            requestSha256: digest(page('A new fictional identity.')), status: 'confirmed', commit: first.receipt!.commit, versionSha256: first.receipt!.sha256 },
-          { conceptId: NOTE, mode: lost ? 'create' : 'update', operationId: second, baseSha256: noteBase, requestSha256: digest(page('Thursdays.')), status: 'refused' },
-        ],
-      });
-      expect(h.strategy.describeReviewWriteHold()).toMatchObject({ readable: true });
-      h.coordinator.recordUnreconciledWrite({ conceptId: NOTE, operationId: second, reviewedThroughSequence: 0, durable: true, cause: 'incomplete-plan' });
+      const result = await review(h, [wanted('core/identity', page('A new fictional identity.'), digest(core)),
+        wanted(NOTE, page('Thursdays.'), lost ? 'absent' : digest('another base'))]);
+      expect(result.effect).toBe('refused');
       for (let i = 0; i < 2; i++) await h.strategy.releasePublications();
-      expect(h.coordinator.hasUnreconciledWrite()).toBe(!lost);
-      expect(stored(h).pendingGeneration?.gitCommit ?? null).toBe(lost ? first.receipt!.commit : null);
+      expect([h.coordinator.hasUnreconciledWrite(), stored(h).reviewWriteJournal ?? null, stored(h).pendingGeneration]).toEqual([false, null, null]);
+      expect([main(), text('core/identity'), existsSync(join(bundle, `${NOTE}.md`))]).toEqual([at, core, false]);
       expect(stored(h).reviewedThroughSequence).toBe(0);
-      if (lost) expect((await laterWrite(h)).error).toBeNull();
+      expect((await laterWrite(h)).effect).toBe('landed');
     }, 60_000);
   }
 
@@ -459,21 +456,21 @@ describe.skipIf(!HAS_CORE)('gitPublication: interrupted', () => {
   test('a store cut back past the plan still knows the attempt, stops Review at once, and settles it', async () => {
     const h = await start();
     interruptAt('after-refs');
-    const { operationId } = await reviewWrite(h, NOTE, page('Thursdays.'));
-    (h.strategy as unknown as { saveReviewWriteJournal(j: null): void }).saveReviewWriteJournal(null);
+    const { planId } = await reviewWrite(h, NOTE, page('Thursdays.'));
+    saveJournal(h, null);
     await h.stop();
     const again = await start();
-    expect(again.coordinator.getUnreconciledWrite()).toMatchObject({ operationId, durable: true });
+    expect(again.coordinator.getUnreconciledWrite()).toMatchObject({ operationId: planId, durable: true });
     await again.strategy.releasePublications();
     expect(again.coordinator.hasUnreconciledWrite()).toBe(false);
-    expect(attemptOf(again, operationId).intent?.phase).toBe('settled');
+    expect(attemptOf(again, planId).intent?.phase).toBe('settled');
     expect(existsSync(join(bundle, `${NOTE}.md`))).toBe(true);
   }, 60_000);
 
   test('while another writer holds the lock nothing is decided; the tick settles it later', async () => {
     let h = await start();
     interruptAt('after-intent');
-    const { operationId } = await reviewWrite(h, NOTE, page('Thursdays.'));
+    const { planId } = await reviewWrite(h, NOTE, page('Thursdays.'));
     await h.stop();
     const lock = join(bundle, execFileSync('git', ['-C', bundle, 'ls-files', '-o'], { encoding: 'utf8', env })
       .split('\n').find(name => name.endsWith('review.lock'))!);
@@ -485,7 +482,7 @@ describe.skipIf(!HAS_CORE)('gitPublication: interrupted', () => {
       h = await start();
       await h.strategy.releasePublications();
       expect(h.coordinator.hasUnreconciledWrite()).toBe(true);
-      expect(attemptOf(h, operationId).intent?.outcome).toBe('unknown');
+      expect(attemptOf(h, planId).intent?.outcome).toBe('unknown');
       expect(h.notices.join('\n')).toContain('(publication-unsettled)');
       expect(h.coordinator.isOrdinaryTurnsPaused()).toBe(false);
     } finally {
@@ -499,16 +496,17 @@ describe.skipIf(!HAS_CORE)('gitPublication: interrupted', () => {
   }, 60_000);
 });
 
-describe.skipIf(!HAS_CORE)('gitPublication: evidence that does not settle it', () => {
+describe.skipIf(!HAS_OKFY)('gitPublication: evidence that does not settle it', () => {
   test('main rewritten below the last publication: one write fails, then Review stays stopped until main has the commit again', async () => {
     let h = await start();
-    expect((await reviewWrite(h, NOTE, page('Thursdays.'))).error).toBeNull();
+    expect((await reviewWrite(h, NOTE, page('Thursdays.'))).effect).toBe('landed');
     const published = main();
     git('commit', '--no-verify', '-q', '--amend', '-m', 'Rewritten by the owner');
     const at = main();
     const result = await reviewWrite(h, 'notes/room', page('North room.'));
-    expect(result.error).not.toBeInstanceOf(OkfyWriteRefusedError);
-    expect(attemptOf(h, result.operationId)).toMatchObject({ withdrawn: true, because: 'epoch-stale' });
+    expect(result.effect).toBe('refused');
+    // OKFy opens no plan over such a main, so there is no attempt of it.
+    expect(h.journal.of(result.planId)).toEqual([]);
     for (let i = 0; i < 3; i++) await nextLook(h);
     expect(h.coordinator.getUnreconciledWrite()).toMatchObject({ publication: 'epoch-stale' });
     expect(held(h, 'epoch-stale')).toBe(1);
@@ -521,42 +519,47 @@ describe.skipIf(!HAS_CORE)('gitPublication: evidence that does not settle it', (
     expect(held(h, 'epoch-stale')).toBe(1);
     git('reset', '-q', '--hard', published);
     await nextLook(h);
-    expect((await laterWrite(h)).error).toBeNull();
+    expect((await laterWrite(h)).effect).toBe('landed');
   }, 60_000);
 
-  test('an uncertain answer about the bundle that is not the epoch: the stop is durable and the operator\'s', async () => {
+  test('an uncertain answer about the bundle that is not the epoch: OKFy opened no attempt, so nothing is held, also after a restart, and the bytes stay', async () => {
     let h = await start();
-    interruptAt('uncertain');
-    const { operationId } = await reviewWrite(h, NOTE, page('Thursdays.'));
+    const [at, log] = [main(), text('log')];
+    // Bytes in log.md that nobody committed: OKFy calls that uncertain, and says nothing of an earlier write by it.
+    appendFileSync(join(bundle, 'log.md'), 'Somebody\'s own line.\n');
+    const result = await reviewWrite(h, NOTE, page('Thursdays.'));
+    expect(result.effect).toBe('refused');
+    expect(result.reason).toContain('log.md differs from committed bytes');
     await h.strategy.releasePublications();
     await h.stop();
     h = await start();
     for (let i = 0; i < 2; i++) await nextLook(h);
-    expect(h.coordinator.getUnreconciledWrite()).toMatchObject({ operationId });
-    expect(held(h, 'okfy-uncertain')).toBe(1);
+    expect([h.coordinator.hasUnreconciledWrite(), h.journal.last(), main(), text('log')]).toEqual([false, undefined, at, `${log}Somebody's own line.\n`]);
+    writeFileSync(join(bundle, 'log.md'), log);
+    expect((await laterWrite(h)).effect).toBe('landed');
   }, 60_000);
 
   test('a tools/list that fails once: refused as such, nothing sent, no stop, and the next plan goes through', async () => {
     const h = await start();
     interruptAt('list-fails');
     const refused = await reviewWrite(h, NOTE, page('Thursdays.'));
-    expect(refused.error).toBeInstanceOf(OkfyWriteRefusedError);
-    expect(refused.error?.message).toContain('could not be asked');
-    expect(h.journal.of(refused.operationId)).toEqual([]);
+    expect(refused.effect).toBe('refused');
+    expect(refused.reason).toContain('could not be asked');
+    expect(h.journal.last()).toBeUndefined();
     interruptAt('list-fails');
     await h.strategy.releasePublications();
     expect(h.coordinator.getUnreconciledWrite()).toMatchObject({ publication: 'adapter-unknown' });
     expect(h.notices).toEqual([expect.stringContaining('(adapter-unknown): the connected OKFy could not be asked')]);
     await nextLook(h);
     expect(h.coordinator.hasUnreconciledWrite()).toBe(false);
-    expect((await laterWrite(h)).error).toBeNull();
+    expect((await laterWrite(h)).effect).toBe('landed');
   }, 60_000);
 
   test('a core write whose commit is there against the epoch: not staged as core, and main without it is not validated', async () => {
     let h = await start({ rows: 5 });
     interruptAt('after-intent');
-    const { operationId } = await reviewWrite(h, 'core/identity', page('A new fictional identity.'), digest(text('core/identity')));
-    const intent = attemptOf(h, operationId).intent!;
+    const { planId } = await reviewWrite(h, 'core/identity', page('A new fictional identity.'), digest(text('core/identity')));
+    const intent = attemptOf(h, planId).intent!;
     await h.stop();
     git('update-ref', 'refs/heads/main', intent.new);
     git('reset', '-q', '--hard', 'main');
@@ -565,16 +568,16 @@ describe.skipIf(!HAS_CORE)('gitPublication: evidence that does not settle it', (
     expect(h.coordinator.hasUnreconciledWrite()).toBe(true);
     expect(stored(h).pendingGeneration).toBeNull();
     expect(stored(h).reviewWriteJournal).toBeDefined();
-    expect(attemptOf(h, operationId).intent).toEqual(intent);
+    expect(attemptOf(h, planId).intent).toEqual(intent);
     expect(held(h, 'core-not-confirmed')).toBe(1);
   }, 60_000);
 
   test('contradicted with no plan on record: closed with the stretch up to its attempt as the gap', async () => {
     let h = await start({ rows: 5 });
     interruptAt('after-intent');
-    const { operationId } = await reviewWrite(h, NOTE, page('Thursdays.'));
-    const intent = attemptOf(h, operationId).intent!;
-    (h.strategy as unknown as { saveReviewWriteJournal(j: null): void }).saveReviewWriteJournal(null);
+    const { planId } = await reviewWrite(h, NOTE, page('Thursdays.'));
+    const intent = attemptOf(h, planId).intent!;
+    saveJournal(h, null);
     const opened = h.journal.openedAt(intent.attempt)!;
     await h.stop();
     git('update-ref', 'refs/heads/main', intent.new);
@@ -582,17 +585,17 @@ describe.skipIf(!HAS_CORE)('gitPublication: evidence that does not settle it', (
     h = await start();
     expect(h.journal.openedAt(intent.attempt)).toBe(opened);
     await h.strategy.releasePublications();
-    expect(attemptOf(h, operationId).unclear).toBe('commit-without-epoch');
+    expect(attemptOf(h, planId).unclear).toBe('commit-without-epoch');
     expect(stored(h).v1Gaps).toMatchObject([{ fromSequence: 1, throughSequence: opened, cause: 'publication-unclear' }]);
     expect(stored(h)).toMatchObject({ reviewedThroughSequence: 0, pendingGeneration: null });
-    expect((await laterWrite(h)).error).toBeNull();
+    expect((await laterWrite(h)).effect).toBe('landed');
   }, 60_000);
 
   test('contradictory evidence closes the attempt as unclear: a gap, no credit, no replay, the intent kept; a new plan may follow', async () => {
     let h = await start({ rows: 5 });
     interruptAt('after-intent');
-    const { operationId } = await reviewWrite(h, NOTE, page('Thursdays.'));
-    const intent = attemptOf(h, operationId).intent!;
+    const { planId } = await reviewWrite(h, NOTE, page('Thursdays.'));
+    const intent = attemptOf(h, planId).intent!;
     const proposed = stored(h).reviewWriteJournal!.proposedThroughSequence;
     await h.stop();
     // The branch gets the commit, the epoch does not: what a torn ref transaction would leave.
@@ -603,24 +606,24 @@ describe.skipIf(!HAS_CORE)('gitPublication: evidence that does not settle it', (
     // The commit is on main, and still nothing is credited for it: the stretch is a gap.
     await h.strategy.releasePublications();
     expect(h.coordinator.hasUnreconciledWrite()).toBe(false);
-    expect(attemptOf(h, operationId)).toMatchObject({ intent: { outcome: 'unknown' }, unclear: 'commit-without-epoch' });
+    expect(attemptOf(h, planId)).toMatchObject({ intent: { outcome: 'unknown' }, unclear: 'commit-without-epoch' });
     expect(stored(h)).toMatchObject({ reviewedThroughSequence: 0, pendingGeneration: null });
     expect(stored(h).v1Gaps).toMatchObject([{ fromSequence: 1, throughSequence: proposed, cause: 'publication-unclear' }]);
     expect(h.notices.join('\n')).toContain('0 of 1 recorded writes landed, one closed as unclear');
     expect(main()).toBe(at);
     expect(proposed).toBeGreaterThan(0);
-    expect(() => h.journal.open(randomUUID(), operationId)).toThrow('closed as unclear');
-    expect((await reviewWrite(h, 'notes/room', page('North room.'))).error).toBeNull();
+    expect(() => h.journal.open(randomUUID(), planId)).toThrow('closed as unclear');
+    expect((await reviewWrite(h, 'notes/room', page('North room.'))).effect).toBe('landed');
   }, 60_000);
 
   test('a main without the attempt\'s base: unclear with the stretch as a gap, and it stays so after a restart', async () => {
     let h = await start({ rows: 5 });
-    expect((await reviewWrite(h, 'notes/room', page('North room.'))).error).toBeNull();
+    expect((await reviewWrite(h, 'notes/room', page('North room.'))).effect).toBe('landed');
     const published = main();
     interruptAt('after-intent');
-    const { operationId } = await reviewWrite(h, NOTE, page('Thursdays.'));
+    const { planId } = await reviewWrite(h, NOTE, page('Thursdays.'));
     const proposed = stored(h).reviewWriteJournal!.proposedThroughSequence;
-    const { intent } = attemptOf(h, operationId);
+    const { intent } = attemptOf(h, planId);
     await h.stop();
     // The owner rewrote the last commit, and Git dropped the unpublished one.
     git('commit', '--no-verify', '-q', '--amend', '-m', 'Rewritten by the owner');
@@ -629,12 +632,12 @@ describe.skipIf(!HAS_CORE)('gitPublication: evidence that does not settle it', (
     const at = main();
     h = await start();
     await h.strategy.releasePublications();
-    const closed = attemptOf(h, operationId);
+    const closed = attemptOf(h, planId);
     if (!closed.unclear) {
       // Whatever OKFy says of it, nothing is credited and nothing written.
       throw new Error(`not closed: ${h.notices.join(' | ')}`);
     }
-    expect(closed).toEqual({ attempt: closed.attempt, operationId, intent, withdrawn: false, unclear: 'base-left-history' });
+    expect(closed).toEqual({ attempt: closed.attempt, operationId: planId, intent, withdrawn: false, unclear: 'base-left-history' });
     expect(stored(h).v1Gaps).toMatchObject([{ fromSequence: 1, throughSequence: proposed, reason: 'write-unconfirmed', cause: 'publication-unclear' }]);
     expect(stored(h).reviewedThroughSequence).toBe(0);
     expect(main()).toBe(at);
@@ -649,7 +652,7 @@ describe.skipIf(!HAS_CORE)('gitPublication: evidence that does not settle it', (
     expect(await h.strategy.triggerMemoryReview()).toMatchObject({ ok: false, reason: expect.stringContaining('epoch-stale') });
     for (let i = 0; i < 3; i++) await nextLook(h);
     expect(held(h, 'epoch-stale')).toBe(1);
-    expect(attemptOf(h, operationId).unclear).toBe('base-left-history');
+    expect(attemptOf(h, planId).unclear).toBe('base-left-history');
     expect(stored(h).v1Gaps).toHaveLength(1);
     expect([main(), git('rev-parse', 'refs/okfy/epoch')]).toEqual([at, epoch]);
     // The owner brings the published commit back into main: the next look resumes writes by itself.
@@ -657,15 +660,15 @@ describe.skipIf(!HAS_CORE)('gitPublication: evidence that does not settle it', (
     await nextLook(h);
     expect(h.coordinator.hasUnreconciledWrite()).toBe(false);
     expect(h.notices.some(n => n.startsWith('bundle-publication-held-clear'))).toBe(true);
-    expect((await laterWrite(h, 'notes/garden')).error).toBeNull();
+    expect((await laterWrite(h, 'notes/garden')).effect).toBe('landed');
   }, 60_000);
 
   test('the same with an uncommitted core edit: main is not validated, so nothing is closed, released or overwritten', async () => {
     let h = await start({ rows: 5 });
-    expect((await reviewWrite(h, 'notes/room', page('North room.'))).error).toBeNull();
+    expect((await reviewWrite(h, 'notes/room', page('North room.'))).effect).toBe('landed');
     interruptAt('after-intent');
-    const { operationId } = await reviewWrite(h, NOTE, page('Thursdays.'));
-    const { intent } = attemptOf(h, operationId);
+    const { planId } = await reviewWrite(h, NOTE, page('Thursdays.'));
+    const { intent } = attemptOf(h, planId);
     await h.stop();
     git('commit', '--no-verify', '-q', '--amend', '-m', 'Rewritten by the owner');
     git('reflog', 'expire', '--expire=now', '--all');
@@ -674,21 +677,21 @@ describe.skipIf(!HAS_CORE)('gitPublication: evidence that does not settle it', (
     h = await start();
     await h.strategy.releasePublications();
     expect(h.coordinator.hasUnreconciledWrite()).toBe(true);
-    expect(attemptOf(h, operationId).unclear).toBeUndefined();
+    expect(attemptOf(h, planId).unclear).toBeUndefined();
     expect(h.notices.join('\n')).toContain('(main-not-validated)');
     expect(readFileSync(join(bundle, 'core/.owner-draft.md'), 'utf8')).toBe('An owner draft.\n');
     // The owner settles the draft; the next look closes it.
     rmSync(join(bundle, 'core/.owner-draft.md'));
     await h.strategy.releasePublications();
-    expect(attemptOf(h, operationId).unclear).toBe('base-left-history');
+    expect(attemptOf(h, planId).unclear).toBe('base-left-history');
     expect(h.coordinator.getUnreconciledWrite()).toMatchObject({ publication: 'epoch-stale' });
   }, 60_000);
 
   test('damaged Git: writes stay stopped with a reason, ordinary turns go on, nothing is guessed', async () => {
     let h = await start();
     interruptAt('after-refs');
-    const { operationId } = await reviewWrite(h, NOTE, page('Thursdays.'));
-    const { intent } = attemptOf(h, operationId);
+    const { planId } = await reviewWrite(h, NOTE, page('Thursdays.'));
+    const { intent } = attemptOf(h, planId);
     await h.stop();
     const object = join(bundle, '.git/objects', intent!.new.slice(0, 2), intent!.new.slice(2));
     rmSync(object, { force: true });
@@ -697,7 +700,7 @@ describe.skipIf(!HAS_CORE)('gitPublication: evidence that does not settle it', (
     await h.strategy.releasePublications();
     expect(h.coordinator.hasUnreconciledWrite()).toBe(true);
     expect(h.coordinator.isOrdinaryTurnsPaused()).toBe(false);
-    expect(attemptOf(h, operationId)).toEqual({ attempt: intent!.attempt, operationId, intent, withdrawn: false });
+    expect(attemptOf(h, planId)).toEqual({ attempt: intent!.attempt, operationId: planId, intent, withdrawn: false });
     expect(h.notices.filter(n => n.startsWith('bundle-publication-held'))).toHaveLength(1);
     await h.strategy.releasePublications();
     expect(h.notices.filter(n => n.startsWith('bundle-publication-held'))).toHaveLength(1);
@@ -705,10 +708,10 @@ describe.skipIf(!HAS_CORE)('gitPublication: evidence that does not settle it', (
   }, 60_000);
 });
 
-describe.skipIf(!HAS_CORE)('gitPublication: what the ledger holds beyond main', () => {
+describe.skipIf(!HAS_OKFY)('gitPublication: what the ledger holds beyond main', () => {
   const LEDGER = 'meta/memory.jsonl';
   const ledger = () => readFileSync(join(bundle, LEDGER), 'utf8');
-  const propose = (name: string) => execFileSync('/usr/bin/python3', ['-B', SERVER, 'propose', bundle, name], { env, stdio: ['ignore', 'ignore', 'inherit'] });
+  const propose = (name: string) => execFileSync(PYTHON, ['-B', SERVER, 'propose', bundle, name], { env, stdio: ['ignore', 'ignore', 'inherit'] });
   /** How often the proposal of `name` is in ledger bytes. */
   const filed = (bytes: string, name: string) => bytes.split('\n').filter(line => {
     try { const row = JSON.parse(line); return row.event === 'propose' && row.target === `notes/${name}`; } catch { return false; }
@@ -723,19 +726,19 @@ describe.skipIf(!HAS_CORE)('gitPublication: what the ledger holds beyond main', 
     const h = await start({ rows: 5 });
     before();
     interruptAt('after-refs');
-    const { operationId } = await reviewWrite(h, id, content, base);
+    const { planId } = await reviewWrite(h, id, content, base);
     await h.stop();
-    return operationId;
+    return planId;
   }
   /** OKFy has put the lost publication's rows in place, and `tail` is then left at the end of the ledger. */
   async function lostWithTail(tail: string) {
-    const operationId = await lost();
+    const planId = await lost();
     // The files go forward, as at a first look that was cut off, so that the tail comes after the published rows.
     const h = await start();
     await settlePublications(h.journal, h.coordinator.reviewMemory!.publications!);
     await h.stop();
     appendFileSync(join(bundle, LEDGER), tail);
-    return { operationId, bytes: ledger() };
+    return { planId, bytes: ledger() };
   }
   const nothingCredited = (h: HostRun) => {
     expect(stored(h).reviewedThroughSequence).toBe(0);
@@ -754,35 +757,36 @@ describe.skipIf(!HAS_CORE)('gitPublication: what the ledger holds beyond main', 
     { at: 'propose-after-refs', lands: true, names: ['before', 'during', 'after'] },
     { at: 'propose-after-intent', lands: false, names: ['before', 'during', 'after'] },
   ]) {
-    test(`proposals filed ${names.join(', ')} an interruption (${at}) hold nothing up and are each there once, also in the next write`, async () => {
+    test(`proposals filed ${names.join(', ')} an interruption (${at}) hold nothing up and are each there once, pending still after the next write`, async () => {
       let h = await start({ rows: 5 });
       propose('before');
       const before = commits();
       interruptAt(at);
-      const { operationId, error } = await reviewWrite(h, NOTE, page('Thursdays.'));
-      expect(error).not.toBeNull();
+      const { planId, effect } = await reviewWrite(h, NOTE, page('Thursdays.'));
+      expect(effect).toBe('unknown');
       for (let i = 0; i < 200 && names.includes('during') && filed(ledger(), 'during') === 0; i++) await Bun.sleep(50);
       await h.stop();
       propose('after');
       h = await start();
       await h.strategy.releasePublications();
       expect(h.coordinator.hasUnreconciledWrite()).toBe(false);
-      expect(attemptOf(h, operationId).intent).toMatchObject(lands ? { phase: 'settled' } : { phase: 'fenced' });
+      expect(attemptOf(h, planId).intent).toMatchObject(lands ? { phase: 'settled' } : { phase: 'fenced' });
       expect(commits()).toBe(before + (lands ? 1 : 0));
       nothingCredited(h);
       for (const name of names) expect([name, filed(ledger(), name)]).toEqual([name, 1]);
       // Not committed by the recovery.
       expect(git('diff', '--no-ext-diff', 'HEAD', '--', LEDGER) !== '' || git('ls-files', '-o', '--', LEDGER) !== '').toBe(true);
-      expect((await laterWrite(h)).error).toBeNull();
+      expect((await laterWrite(h)).effect).toBe('landed');
       expect(commits()).toBe(before + (lands ? 2 : 1));
-      expect(git('diff', '--name-only', 'HEAD', '--', LEDGER)).toBe('');
-      for (const name of names) expect([name, filed(ledger(), name)]).toEqual([name, 1]);
+      // Nor by the publication: the rows follow the committed ones in the file, and only there.
+      for (const name of names) expect([name, filed(ledger(), name), filed(git('show', `main:${LEDGER}`), name)]).toEqual([name, 1, 0]);
+      expect(ledger().startsWith(`${git('show', `main:${LEDGER}`)}\n`)).toBe(true);
       expect(git('status', '--porcelain', '--', 'proposals').split('\n')).toHaveLength(1);
     }, 60_000);
   }
 
   for (const interrupted of [true, false]) {
-    test(`a whole proposal that lacks only its LF, ${interrupted ? 'after an interruption' : 'with nothing interrupted'}: no request for it, no stop, and the next write ends its line`, async () => {
+    test(`a whole proposal that lacks only its LF, ${interrupted ? 'after an interruption' : 'with nothing interrupted'}: no request for it, no stop, the next write keeps it, and the next proposal ends its line`, async () => {
       if (interrupted) await lost();
       propose('torn');
       const bytes = ledger().replace(/\n$/, '');
@@ -793,8 +797,10 @@ describe.skipIf(!HAS_CORE)('gitPublication: what the ledger holds beyond main', 
       expect([h.coordinator.hasUnreconciledWrite(), h.notices.filter(n => n.startsWith('bundle-publication-held')), requests()]).toEqual([false, [], []]);
       expect(ledger().endsWith('\n')).toBe(false);
       expect(filed(ledger(), 'torn')).toBe(1);
-      expect((await laterWrite(h)).error).toBeNull();
-      expect(filed(git('show', `main:${LEDGER}`), 'torn')).toBe(1);
+      expect((await laterWrite(h)).effect).toBe('landed');
+      expect([filed(ledger(), 'torn'), filed(git('show', `main:${LEDGER}`), 'torn')]).toEqual([1, 0]);
+      propose('next');
+      expect([filed(ledger(), 'torn'), filed(ledger(), 'next'), ledger().endsWith('\n')]).toEqual([1, 1, true]);
       expect(mends()).toEqual([]);
       nothingCredited(h);
     }, 60_000);
@@ -819,9 +825,9 @@ describe.skipIf(!HAS_CORE)('gitPublication: what the ledger holds beyond main', 
     test(`contradictory evidence beside pending proposals, ${plan ? 'with the plan' : 'with no plan on record'}: closed as unclear with its gap, the proposals kept`, async () => {
       let h = await start({ rows: 5 });
       interruptAt('after-intent');
-      const { operationId } = await reviewWrite(h, NOTE, page('Thursdays.'));
-      if (!plan) (h.strategy as unknown as { saveReviewWriteJournal(j: null): void }).saveReviewWriteJournal(null);
-      const intent = attemptOf(h, operationId).intent!;
+      const { planId } = await reviewWrite(h, NOTE, page('Thursdays.'));
+      if (!plan) saveJournal(h, null);
+      const intent = attemptOf(h, planId).intent!;
       await h.stop();
       git('update-ref', 'refs/heads/main', intent.new);
       git('reset', '-q', '--hard', 'main');
@@ -830,11 +836,11 @@ describe.skipIf(!HAS_CORE)('gitPublication: what the ledger holds beyond main', 
       h = await start();
       await h.strategy.releasePublications();
       expect(h.coordinator.hasUnreconciledWrite()).toBe(false);
-      expect(attemptOf(h, operationId).unclear).toBe('commit-without-epoch');
+      expect(attemptOf(h, planId).unclear).toBe('commit-without-epoch');
       expect(stored(h)).toMatchObject({ reviewedThroughSequence: 0, pendingGeneration: null, v1Gaps: [{ cause: 'publication-unclear' }] });
       expect(mends()).toHaveLength(plan ? 0 : 1);
-      expect((await laterWrite(h)).error).toBeNull();
-      expect(filed(git('show', `main:${LEDGER}`), 'after')).toBe(1);
+      expect((await laterWrite(h)).effect).toBe('landed');
+      expect([filed(ledger(), 'after'), filed(git('show', `main:${LEDGER}`), 'after')]).toEqual([1, 0]);
     }, 60_000);
   }
 
@@ -857,7 +863,7 @@ describe.skipIf(!HAS_CORE)('gitPublication: what the ledger holds beyond main', 
     expect(ledger()).toBe(bytes.slice(0, -15));
     expect(told(h, 'bundle-ledger-row-incomplete')).toEqual([expect.stringContaining('is not recorded and does not count as done')]);
     expect(h.notices.join('\n')).not.toContain('"cre');
-    expect((await laterWrite(h)).error).toBeNull();
+    expect((await laterWrite(h)).effect).toBe('landed');
     nothingCredited(h);
   }, 60_000);
 
@@ -880,7 +886,7 @@ describe.skipIf(!HAS_CORE)('gitPublication: what the ledger holds beyond main', 
       expect(told(h, 'bundle-ledger-row-incomplete')).toHaveLength(1);
       // Kept once, by OKFy, however often it was asked.
       expect(readFileSync(join(bundle, 'log.md'), 'utf8').split('%22cre')).toHaveLength(2);
-      expect((await laterWrite(h)).error).toBeNull();
+      expect((await laterWrite(h)).effect).toBe('landed');
       nothingCredited(h);
     }, 60_000);
   }
@@ -903,16 +909,16 @@ describe.skipIf(!HAS_CORE)('gitPublication: what the ledger holds beyond main', 
   /** One write that went through, and then a ledger of which only the first `keep` bytes are left. The Host is stopped. */
   async function settledThenCut(keep: (length: number) => number) {
     const h = await start({ rows: 5 });
-    const { operationId } = await reviewWrite(h, NOTE, page('Thursdays.'));
-    expect(attemptOf(h, operationId).intent?.phase).toBe('settled');
+    const { planId } = await reviewWrite(h, NOTE, page('Thursdays.'));
+    expect(attemptOf(h, planId).intent?.phase).toBe('settled');
     await h.stop();
     const whole = ledger();
     writeFileSync(join(bundle, LEDGER), whole.slice(0, keep(whole.length)));
-    return { operationId, whole };
+    return { planId, whole };
   }
   for (const [what, keep] of [['in its last row', (n: number) => n - 20], ['to nothing', () => 0]] as const) {
     test(`a settled publication and a ledger cut ${what} afterwards: completed from HEAD before any write, no commit, no credit`, async () => {
-      const { operationId, whole } = await settledThenCut(keep);
+      const { planId, whole } = await settledThenCut(keep);
       const at = main();
       const h = await start();
       const answer = await h.coordinator.reviewMemory!.publications!.ledger();
@@ -920,15 +926,15 @@ describe.skipIf(!HAS_CORE)('gitPublication: what the ledger holds beyond main', 
       expect(ledger()).toBe(whole);
       expect(mends()).toEqual([answer]);
       expect([main(), h.coordinator.hasUnreconciledWrite(), h.notices]).toEqual([at, false, []]);
-      expect(attemptOf(h, operationId).intent?.phase).toBe('settled');
+      expect(attemptOf(h, planId).intent?.phase).toBe('settled');
       nothingCredited(h);
-      expect((await laterWrite(h)).error).toBeNull();
+      expect((await laterWrite(h)).effect).toBe('landed');
     }, 60_000);
   }
 
   test('a cut that happens while the Host runs is found by the look before the next Review', async () => {
     const h = await start({ rows: 5 });
-    expect((await reviewWrite(h, NOTE, page('Thursdays.'))).error).toBeNull();
+    expect((await reviewWrite(h, NOTE, page('Thursdays.'))).effect).toBe('landed');
     const whole = ledger();
     writeFileSync(join(bundle, LEDGER), whole.slice(0, -20));
     await h.strategy.triggerMemoryReview().catch(() => {});
@@ -937,13 +943,13 @@ describe.skipIf(!HAS_CORE)('gitPublication: what the ledger holds beyond main', 
 
   test('another client killed in the middle of a proposal while the Host is up and holds nothing: the next write settles the ledger first and goes through', async () => {
     const h = await start({ rows: 5 });
-    expect((await reviewWrite(h, NOTE, page('Thursdays.'))).error).toBeNull();
+    expect((await reviewWrite(h, NOTE, page('Thursdays.'))).effect).toBe('landed');
     killedProposal('garden');
     expect(ledger().endsWith('\n')).toBe(false);
     const at = main();
     const result = await reviewWrite(h, 'notes/room', page('North room.'));
-    expect(result.error).toBeNull();
-    expect(attemptOf(h, result.operationId).intent?.phase).toBe('settled');
+    expect(result.effect).toBe('landed');
+    expect(attemptOf(h, result.planId).intent?.phase).toBe('settled');
     expect(git('rev-parse', 'main^')).toBe(at);
     expect(mends()).toHaveLength(1);
     expect(told(h, 'bundle-ledger-row-incomplete')).toHaveLength(1);
@@ -952,157 +958,128 @@ describe.skipIf(!HAS_CORE)('gitPublication: what the ledger holds beyond main', 
     nothingCredited(h);
   }, 60_000);
 
-  /** A write whose OKFy finds the row of a client that was killed after the Host's look and before OKFy had the lock. */
-  async function met(h: HostRun, because: 'ledger-met' | 'uncertain' = 'ledger-met') {
+  /** A plan whose OKFy finds the row of a client that was killed after the Host's look and before OKFy had the lock. */
+  async function met(h: HostRun, writes: ConfirmedReviewWrite[] = [wanted('notes/room', page('North room.'))]) {
+    const last = h.journal.last();
     interruptAt('killed-ahead-of-lock');
-    const result = await reviewWrite(h, 'notes/room', page('North room.'));
-    expect(result.error).not.toBeNull();
-    expect(result.error).not.toBeInstanceOf(OkfyWriteRefusedError);
-    expect(attemptOf(h, result.operationId)).toMatchObject({ withdrawn: true, because, intent: null });
-    expect([h.coordinator.hasUnreconciledWrite(), ledger().endsWith('\n'), mends()]).toEqual([true, false, []]);
+    const result = await review(h, writes);
+    // OKFy found it before it asked for an attempt: that alone proves that nothing was published, so nothing is held.
+    expect(result).toMatchObject({ effect: 'refused', reason: expect.stringContaining('unreadable') });
+    expect([h.journal.last(), h.coordinator.hasUnreconciledWrite(), stored(h).reviewWriteJournal ?? null]).toEqual([last, false, null]);
+    expect([ledger().endsWith('\n'), mends()]).toEqual([false, []]);
     return result;
   }
   for (const restart of [false, true]) {
     test(`a client killed between the look and OKFy's lock, ${restart ? 'cold' : 'same Host'}: proven without effect, settled with no operator, not sent again; a later write lands`, async () => {
-      env.LEDGER_CODE = '{}';
       let h = await start({ rows: 5 });
-      expect((await reviewWrite(h, NOTE, page('Thursdays.'))).error).toBeNull();
+      expect((await reviewWrite(h, NOTE, page('Thursdays.'))).effect).toBe('landed');
       const at = main();
-      const { operationId } = await met(h);
+      await met(h);
       if (restart) {
         await h.stop();
         h = await start();
-        expect(h.coordinator.hasUnreconciledWrite()).toBe(true);
       }
       await h.strategy.releasePublications();
       expect([h.coordinator.hasUnreconciledWrite(), held(h, 'okfy-uncertain'), main()]).toEqual([false, 0, at]);
+      // At this start, or by the look that the end of the first Host makes.
       expect(mends()).toHaveLength(1);
       expect(told(h, 'bundle-ledger-row-incomplete')).toHaveLength(1);
-      expect(h.journal.of(operationId)).toHaveLength(1);
       expect(existsSync(join(bundle, 'notes/room.md'))).toBe(false);
       nothingCredited(h);
-      expect((await laterWrite(h, 'notes/garden')).error).toBeNull();
+      expect((await laterWrite(h, 'notes/garden')).effect).toBe('landed');
       expect(git('rev-parse', 'main^')).toBe(at);
     }, 60_000);
   }
 
-  test('the same beside uncommitted bytes of the page: nothing proves the write had no effect, so the stop stays and no byte is changed', async () => {
-    env.LEDGER_CODE = '{}';
+  test('the same beside uncommitted bytes of the page: they are not needed as proof and not touched, and a plan for that page is refused while they are there', async () => {
     const h = await start({ rows: 5 });
     await met(h);
-    writeFileSync(join(bundle, 'notes/room.md'), page('Somebody\'s own text.'));
-    const bytes = ledger();
+    const own = page('Somebody\'s own text.');
+    writeFileSync(join(bundle, 'notes/room.md'), own);
     for (let i = 0; i < 2; i++) await nextLook(h);
-    isStopped(h, 'uncommitted');
-    expect([mends(), ledger()]).toEqual([[], bytes]);
+    expect([h.coordinator.hasUnreconciledWrite(), mends().length, text('notes/room')]).toEqual([false, 1, own]);
+    const at = main();
+    expect((await reviewWrite(h, 'notes/room', page('North room.'))).effect).toBe('refused');
+    expect([main(), text('notes/room'), h.coordinator.hasUnreconciledWrite()]).toEqual([at, own, false]);
+    expect((await laterWrite(h, 'notes/garden')).effect).toBe('landed');
+    expect(text('notes/room')).toBe(own);
+    nothingCredited(h);
   }, 60_000);
-
-  test('the same in a plan of which another write was announced: the operator\'s stop, also after a restart', async () => {
-    env.LEDGER_CODE = '{}';
-    let h = await start({ rows: 5 });
-    const first = await reviewWrite(h, NOTE, page('Thursdays.'));
-    await met(h);
-    const plan = stored(h).reviewWriteJournal as ReviewWriteJournal;
-    const { sha256, commit } = first.receipt!;
-    (h.strategy as unknown as { saveReviewWriteJournal(j: ReviewWriteJournal): void }).saveReviewWriteJournal({ ...plan, ops: [
-      { ...plan.ops[0]!, conceptId: NOTE, operationId: first.operationId, status: 'confirmed', commit, versionSha256: sha256 }, plan.ops[0]!] });
-    for (const restart of [false, true]) {
-      if (restart) { await h.stop(); h = await start(); }
-      for (let i = 0; i < 2; i++) await nextLook(h);
-      expect([h.coordinator.hasUnreconciledWrite(), held(h, 'okfy-uncertain'), mends()]).toEqual([true, 1, []]);
-    }
-  }, 60_000);
-
-  // `null`: the real answer of 1cb44a8a, which has no code for it. The others are the fixture's.
-  for (const [what, code] of [
-    ['OKFy 1cb44a8a, whose text says it but which has no code for it', null], ['the code about another operation', { operation_id: randomUUID() }],
-    ['the code with one more field', { persisted: false }], ['the code without its way out', { way_out: null }],
-    ['the code as a refusal', { effect: 'refused' }], ['the code without its effect', { effect: null }],
-    ['an unknown code', { error: 'E_PUBLICATION_LEDGER_OTHER' }], ['the general code with the text of the old one', { error: 'E_MEMORY_UNCERTAIN', message: 'unsettled ledger: unreadable rows' }],
-  ] as const) {
-    test(`the same answered by ${what}: the operator's stop, also after a restart, and nothing is mended`, async () => {
-      if (code) env.LEDGER_CODE = JSON.stringify(code);
-      let h = await start({ rows: 5 });
-      const at = main();
-      const { operationId } = await met(h, 'uncertain');
-      for (const restart of [false, true]) {
-        if (restart) { await h.stop(); h = await start(); }
-        for (let i = 0; i < 2; i++) await nextLook(h);
-        expect([h.coordinator.hasUnreconciledWrite(), held(h, 'okfy-uncertain'), mends(), main()]).toEqual([true, 1, [], at]);
-      }
-      expect(h.journal.of(operationId)).toHaveLength(1);
-      nothingCredited(h);
-    }, 60_000);
-  }
 
   for (const verb of ['move', 'remove'] as const) {
-    test(`a ${verb} asks right before it is sent too: withdrawn during the wait nothing is sent; with the code it is met like a write`, async () => {
-      env.LEDGER_CODE = '{}';
+    test(`a ${verb} asks right before it is published too: withdrawn during the wait nothing is published; a killed client's row is met like by a write`, async () => {
       const h = await start({ rows: 5 });
       // The first write makes the lock's file.
-      expect((await reviewWrite(h, NOTE, page('Thursdays.'))).error).toBeNull();
-      const [at, bases] = [main(), { 'notes/draft': digest(text('notes/draft')) }];
-      const send = (operationId: string, mayStillSend?: () => boolean) => verb === 'move'
-        ? h.coordinator.reviewMemory!.move!('notes/draft', { ...bases, 'notes/moved': 'absent' }, operationId, 'notes/moved', mayStillSend)
-        : h.coordinator.reviewMemory!.remove!('notes/draft', bases, operationId, undefined, mayStillSend);
-      const [withdrawn, met] = [randomUUID(), randomUUID()];
-      const [holder, asked] = [await busy(800), [] as Array<number | null>];
-      const refused = await send(withdrawn, () => { asked.push(holder.exitCode); return false; }).catch((err: unknown) => err);
-      expect(refused).toBeInstanceOf(OkfyWriteRefusedError);
+      expect((await reviewWrite(h, NOTE, page('Thursdays.'))).effect).toBe('landed');
+      const [at, last] = [main(), h.journal.last()];
+      const write: ConfirmedReviewWrite = { path: 'notes/draft', content: '', base: digest(text('notes/draft')),
+        ...(verb === 'move' ? { mode: 'move' as const, destination: 'notes/moved' } : { mode: 'delete' as const }) };
+      const asked: Array<number | null> = [];
+      const lock: { holder?: Awaited<ReturnType<typeof busy>> } = {};
+      h.look.ahead = async () => { lock.holder = await busy(800); };
+      const withdrawn = await review(h, [write], { revalidateAtDispatch: () => {
+        asked.push(lock.holder!.exitCode);
+        return { ok: false, reason: 'the resident goes first', withdrawn: true, code: 'ordinary-priority' };
+      } });
+      expect(withdrawn).toMatchObject({ effect: 'refused', outcome: { withdrawn: true } });
       // Asked once, with the lock free again.
-      expect([asked, h.journal.of(withdrawn)]).toEqual([[0], []]);
-      interruptAt('killed-ahead-of-lock');
-      const uncertain = await send(met).catch((err: unknown) => err);
-      expect(uncertain).toBeInstanceOf(Error);
-      expect(uncertain).not.toBeInstanceOf(OkfyWriteRefusedError);
-      expect(attemptOf(h, met)).toMatchObject({ withdrawn: true, because: 'ledger-met', intent: null });
-      expect([main(), existsSync(join(bundle, 'notes/draft.md'))]).toEqual([at, true]);
+      expect([asked, h.journal.last()]).toEqual([[0], last]);
+      await met(h, [write]);
+      expect([main(), existsSync(join(bundle, 'notes/draft.md')), existsSync(join(bundle, 'notes/moved.md'))]).toEqual([at, true, false]);
     }, 60_000);
   }
 
   for (const ms of [800, 2_000]) {
     test(`a healthy client that has the lock for ${ms} ms ahead of a write is waited for: the write is sent once and lands`, async () => {
       const h = await start({ rows: 5 });
-      expect((await reviewWrite(h, NOTE, page('Thursdays.'))).error).toBeNull();
+      expect((await reviewWrite(h, NOTE, page('Thursdays.'))).effect).toBe('landed');
       const at = main();
-      const holder = await busy(ms);
+      const lock: { holder?: Awaited<ReturnType<typeof busy>> } = {};
+      h.look.ahead = async () => { lock.holder = await busy(ms); };
       const result = await reviewWrite(h, 'notes/room', page('North room.'));
-      expect([result.error, holder.exitCode]).toEqual([null, 0]);
-      expect(h.journal.of(result.operationId)).toHaveLength(1);
+      expect([result.effect, lock.holder!.exitCode]).toEqual(['landed', 0]);
+      expect(h.journal.of(result.planId)).toHaveLength(1);
       expect([git('rev-parse', 'main^'), h.notices]).toEqual([at, []]);
     }, 60_000);
   }
 
   test('one that keeps the lock is waited for only so long: nothing is sent, and a later write lands once it is gone', async () => {
     const h = await start({ rows: 5 });
-    expect((await reviewWrite(h, NOTE, page('Thursdays.'))).error).toBeNull();
-    const [at, holder, from] = [main(), await busy(50_000), performance.now()];
+    expect((await reviewWrite(h, NOTE, page('Thursdays.'))).effect).toBe('landed');
+    const at = main();
+    const lock: { holder?: Awaited<ReturnType<typeof busy>>; from: number } = { from: 0 };
+    h.look.ahead = async () => { lock.holder = await busy(50_000); lock.from = performance.now(); };
+    const last = h.journal.last();
     const result = await reviewWrite(h, 'notes/room', page('North room.'));
-    expect(result.error).toBeInstanceOf(OkfyWriteRefusedError);
-    expect(performance.now() - from).toBeWithin(4_500, 9_000);
-    expect(attemptOf(h, result.operationId)).toMatchObject({ withdrawn: true, because: 'ledger-held', intent: null });
-    expect(main()).toBe(at);
-    holder.kill('SIGKILL');
-    await holder.exited;
+    const waited = performance.now() - lock.from;
+    expect(result.effect).toBe('refused');
+    expect(waited).toBeWithin(4_500, 9_000);
+    // No attempt was opened for it.
+    expect([h.journal.last(), main(), lock.holder!.exitCode]).toEqual([last, at, null]);
+    lock.holder!.kill('SIGKILL');
+    await lock.holder!.exited;
     await nextLook(h);
-    expect((await laterWrite(h)).error).toBeNull();
+    expect((await laterWrite(h)).effect).toBe('landed');
   }, 60_000);
 
   test('a ledger only the owner can settle, met ahead of a write: nothing is sent, the stop says so, and it goes by itself afterwards', async () => {
     const h = await start({ rows: 5 });
-    expect((await reviewWrite(h, NOTE, page('Thursdays.'))).error).toBeNull();
+    expect((await reviewWrite(h, NOTE, page('Thursdays.'))).effect).toBe('landed');
     const [bytes, at] = [ledger(), main()];
-    appendFileSync(join(bundle, LEDGER), '{"action": "cre\n');
+    const last = h.journal.last();
+    // After OKFy has opened the plan, or it would refuse that already.
+    h.look.ahead = async () => { appendFileSync(join(bundle, LEDGER), '{"action": "cre\n'); };
     const refused = await reviewWrite(h, 'notes/room', page('North room.'));
-    expect(refused.error).toBeInstanceOf(OkfyWriteRefusedError);
-    expect(attemptOf(h, refused.operationId)).toMatchObject({ withdrawn: true, because: 'ledger-held', intent: null });
+    expect(refused.effect).toBe('refused');
+    expect(refused.reason).toContain('(ledger-invalid); nothing was sent');
+    expect(h.journal.last()).toEqual(last);
     expect(new PublicationJournal(h.store, NS).fault).toBeNull();
     await h.strategy.releasePublications();
     expect(h.coordinator.getUnreconciledWrite()).toMatchObject({ publication: 'ledger-invalid' });
     expect([main(), mends()]).toEqual([at, []]);
     writeFileSync(join(bundle, LEDGER), bytes);
     await nextLook(h);
-    expect((await laterWrite(h)).error).toBeNull();
+    expect((await laterWrite(h)).effect).toBe('landed');
   }, 60_000);
 
   test('a shorter ledger that is no first part of HEAD\'s: refused, the stop stays with a reason, no byte changed', async () => {
@@ -1116,7 +1093,7 @@ describe.skipIf(!HAS_CORE)('gitPublication: what the ledger holds beyond main', 
     expect(await h.strategy.triggerMemoryReview()).toMatchObject({ ok: false, reason: expect.stringContaining('ledger-short') });
     writeFileSync(join(bundle, LEDGER), whole);
     await nextLook(h);
-    expect((await laterWrite(h)).error).toBeNull();
+    expect((await laterWrite(h)).effect).toBe('landed');
   }, 60_000);
 
   test('a completion that died halfway is read again first, and the rest is asked for with the new answer', async () => {
@@ -1135,14 +1112,14 @@ describe.skipIf(!HAS_CORE)('gitPublication: what the ledger holds beyond main', 
 
   test('an outstanding publication whose ledger was cut below its base: diverged, completed, and settled only on OKFy\'s new answer', async () => {
     const first = await start({ rows: 5 });
-    expect((await reviewWrite(first, 'notes/room', page('North room.'))).error).toBeNull();
+    expect((await reviewWrite(first, 'notes/room', page('North room.'))).effect).toBe('landed');
     await first.stop();
-    const operationId = await lost();
+    const planId = await lost();
     writeFileSync(join(bundle, LEDGER), ledger().slice(0, 10));
     let h = await start();
     const phases: string[] = [];
     const record = h.journal.record.bind(h.journal);
-    h.journal.record = (attempt, value) => { record(attempt, value); phases.push(`${attemptOf(h, operationId).intent!.phase}/${mends().length}`); };
+    h.journal.record = (attempt, value) => { record(attempt, value); phases.push(`${attemptOf(h, planId).intent!.phase}/${mends().length}`); };
     await h.strategy.releasePublications();
     expect(phases).toEqual(['diverged/0', 'settled/1']);
     expect(h.coordinator.hasUnreconciledWrite()).toBe(false);
@@ -1150,20 +1127,20 @@ describe.skipIf(!HAS_CORE)('gitPublication: what the ledger holds beyond main', 
     nothingCredited(h);
     await h.stop();
     h = await start();
-    expect(attemptOf(h, operationId).intent?.phase).toBe('settled');
+    expect(attemptOf(h, planId).intent?.phase).toBe('settled');
   }, 60_000);
 
   test('the same beside a page somebody edited: it stays diverged and stopped, and the ledger is not asked about', async () => {
     const first = await start({ rows: 5 });
-    expect((await reviewWrite(first, NOTE, page('Wednesdays.'))).error).toBeNull();
+    expect((await reviewWrite(first, NOTE, page('Wednesdays.'))).effect).toBe('landed');
     await first.stop();
-    const operationId = await lost(() => {}, NOTE, page('Thursdays.'), digest(text(NOTE)));
+    const planId = await lost(() => {}, NOTE, page('Thursdays.'), digest(text(NOTE)));
     writeFileSync(join(bundle, `${NOTE}.md`), page('The owner\'s own text.'));
     writeFileSync(join(bundle, LEDGER), ledger().slice(0, 10));
     const h = await start();
     await h.strategy.releasePublications();
     isStopped(h, 'diverged');
-    expect(attemptOf(h, operationId).intent?.phase).toBe('diverged');
+    expect(attemptOf(h, planId).intent?.phase).toBe('diverged');
     expect([mends(), ledger().length]).toEqual([[], 10]);
   }, 60_000);
 
@@ -1175,14 +1152,14 @@ describe.skipIf(!HAS_CORE)('gitPublication: what the ledger holds beyond main', 
     expect(requests()).toEqual([]);
     await h.stop();
     writeFileSync(join(bundle, LEDGER), whole);
-    const operationId = await lost(() => {}, 'notes/room');
+    const planId = await lost(() => {}, 'notes/room');
     writeFileSync(join(bundle, LEDGER), whole.slice(0, -20));
     const asked = requests().length;
     h = await start();
     h.coordinator.reviewMemory!.publications!.recover = async () => { throw new Error('no answer'); };
     await h.strategy.releasePublications();
     isStopped(h, 'publication-unsettled');
-    expect(attemptOf(h, operationId).intent?.outcome).toBe('unknown');
+    expect(attemptOf(h, planId).intent?.outcome).toBe('unknown');
     expect(requests()).toHaveLength(asked);
     expect(ledger()).toBe(whole.slice(0, -20));
   }, 60_000);
@@ -1190,8 +1167,8 @@ describe.skipIf(!HAS_CORE)('gitPublication: what the ledger holds beyond main', 
   test('contradictory evidence beside a cut ledger: nothing is completed from a HEAD in question', async () => {
     let h = await start({ rows: 5 });
     interruptAt('after-intent');
-    const { operationId } = await reviewWrite(h, NOTE, page('Thursdays.'));
-    const intent = attemptOf(h, operationId).intent!;
+    const { planId } = await reviewWrite(h, NOTE, page('Thursdays.'));
+    const intent = attemptOf(h, planId).intent!;
     await h.stop();
     git('update-ref', 'refs/heads/main', intent.new);
     git('reset', '-q', '--hard', 'main');
@@ -1199,7 +1176,7 @@ describe.skipIf(!HAS_CORE)('gitPublication: what the ledger holds beyond main', 
     h = await start();
     await h.strategy.releasePublications();
     isStopped(h, 'ledger-short');
-    expect([requests(), attemptOf(h, operationId).unclear]).toEqual([[], undefined]);
+    expect([requests(), attemptOf(h, planId).unclear]).toEqual([[], undefined]);
   }, 60_000);
 
   test('a tracked proposal that is gone is named with its status only: once, no text, no restoration; its return is told', async () => {
@@ -1219,7 +1196,7 @@ describe.skipIf(!HAS_CORE)('gitPublication: what the ledger holds beyond main', 
     expect(existsSync(join(bundle, file))).toBe(false);
     // It stops no write: other pages can be written.
     expect(h.coordinator.hasUnreconciledWrite()).toBe(false);
-    expect((await laterWrite(h)).error).toBeNull();
+    expect((await laterWrite(h)).effect).toBe('landed');
     writeFileSync(join(bundle, file), body);
     await h.strategy.releasePublications();
     expect(told(h, 'bundle-proposal-missing-clear')).toHaveLength(1);
@@ -1271,17 +1248,17 @@ describe.skipIf(!HAS_CORE)('gitPublication: what the ledger holds beyond main', 
     git('branch', '-M', 'main', 'master');
     const at = () => git('rev-parse', 'refs/heads/master');
     let h = await start({ rows: 5 });
-    expect((await reviewWrite(h, 'notes/room', page('North room.'))).error).toBeNull();
+    expect((await reviewWrite(h, 'notes/room', page('North room.'))).effect).toBe('landed');
     interruptAt('after-refs');
-    const { operationId } = await reviewWrite(h, NOTE, page('Thursdays.'));
+    const { planId } = await reviewWrite(h, NOTE, page('Thursdays.'));
     await h.stop();
     propose('after');
     h = await start();
     await h.strategy.releasePublications();
     expect(h.coordinator.hasUnreconciledWrite()).toBe(false);
-    expect(attemptOf(h, operationId).intent).toMatchObject({ ref: 'refs/heads/master', new: at(), phase: 'settled' });
-    expect((await laterWrite(h, 'notes/garden')).error).toBeNull();
-    expect(filed(git('show', `master:${LEDGER}`), 'after')).toBe(1);
+    expect(attemptOf(h, planId).intent).toMatchObject({ ref: 'refs/heads/master', new: at(), phase: 'settled' });
+    expect((await laterWrite(h, 'notes/garden')).effect).toBe('landed');
+    expect([filed(ledger(), 'after'), filed(git('show', `master:${LEDGER}`), 'after')]).toEqual([1, 0]);
   }, 60_000);
 });
 
@@ -1403,7 +1380,7 @@ class Scripted implements ProviderAdapter, DeclaresPrivateCompletionEvidence {
 }
 
 // Nothing below calls the strategy's tick or releasePublications: only agent-framework's own maintenance does.
-describe.skipIf(!HAS_CORE)('gitPublication: looked at again by the framework\'s maintenance', () => {
+describe.skipIf(!HAS_OKFY)('gitPublication: looked at again by the framework\'s maintenance', () => {
   let clock = 0;
   const AGENT = 'Synthetic';
   /** A whole Host over `storePath`: the framework, the module that opens the Review client, and native Review. */
@@ -1418,25 +1395,21 @@ describe.skipIf(!HAS_CORE)('gitPublication: looked at again by the framework\'s 
     const tick = strategy.tick.bind(strategy);
     strategy.tick = ctx => { ticks++; return tick(ctx); };
     const module = new BundleMemoryModule(coordinator, async (): Promise<ReviewMemory> => {
-      const memory = await openReviewMemory({ id: 'memory', command: '/usr/bin/python3', args: ['-B', SERVER, 'serve', bundle],
+      const memory = await openReviewMemory({ id: 'memory', command: PYTHON, args: ['-B', SERVER, 'serve', bundle],
         env, requestTimeoutMs: 30_000 }, { journal: () => coordinator.publications, scratch: join(root, 'scratch'), ledgerBeforeWrite: async () => {
         await look.ahead?.();
         return await coordinator.ledgerBeforeWrite?.() ?? null;
       } });
       return {
         ...memory,
-        // The fixture child has the write tools only.
-        takesOrigin: async () => false, takesDelete: async () => false, takesMove: async () => false,
-        readNote: async () => '',
-        query: async asked => ({ query: asked, results: [], omitted: [] }),
-        show: async id => {
-          const exists = existsSync(join(bundle, `${id}.md`));
-          return exists ? { id, exists, content: text(id), sha256: digest(text(id)), truncated: false } : { id, exists };
-        },
-        write: async (...args) => {
-          const receipt = await memory.write(...args);
-          over.afterWrite?.();
-          return receipt;
+        openPlan: async (...args) => {
+          const plan = await memory.openPlan!(...args);
+          const publish: typeof plan.publish = async (...how) => {
+            const published = await plan.publish(...how);
+            over.afterWrite?.();
+            return published;
+          };
+          return Object.create(plan, { publish: { value: publish } }) as typeof plan;
         },
       };
     });
@@ -1516,8 +1489,7 @@ describe.skipIf(!HAS_CORE)('gitPublication: looked at again by the framework\'s 
     }, 60_000);
   }
 
-  test('another client killed between the look and OKFy\'s lock, in a Review: the stop goes by itself, and an independent Review write lands once', async () => {
-    env.LEDGER_CODE = '{}';
+  test('another client killed between the look and OKFy\'s lock, in a Review: nothing is held for it, and an independent Review write lands once', async () => {
     const h = await boot();
     await writes(h, 'notes/a');
     const at = commits();
@@ -1527,7 +1499,7 @@ describe.skipIf(!HAS_CORE)('gitPublication: looked at again by the framework\'s 
     await h.say('We meet on Thursdays.');
     await until(() => h.notices.some(n => n.startsWith('bundle-ledger-row-incomplete:')));
     await lifted(h);
-    expect(h.notices.filter(n => n.startsWith('bundle-review-write-uncertain:'))).toHaveLength(1);
+    expect(h.notices.filter(n => n.startsWith('bundle-review-write-uncertain:'))).toEqual([]);
     expect(heldAs(h, 'okfy-uncertain')).toBe(false);
     expect([commits(), existsSync(join(bundle, 'notes/b.md'))]).toEqual([at, false]);
     await writes(h, 'notes/c');
@@ -1555,11 +1527,10 @@ describe.skipIf(!HAS_CORE)('gitPublication: looked at again by the framework\'s 
       await until(() => h.coordinator.isHostQuiesced());
     } }],
   ];
-  /** The next look waits for another client's lock, and `event` is over before that lock is free. `skip`: looks let through first. */
-  function duringTheWait(h: Booted, ms: number, event: () => Promise<void>, skip = 0) {
+  /** The next look waits for another client's lock, and `event` is over before that lock is free. */
+  function duringTheWait(h: Booted, ms: number, event: () => Promise<void>) {
     const seen: { free: boolean | null } = { free: null };
     h.look.ahead = async () => {
-      if (skip-- > 0) return;
       h.look.ahead = null;
       const holder = await busy(ms);
       void event().then(() => { seen.free = holder.exitCode !== null; });
@@ -1605,27 +1576,23 @@ describe.skipIf(!HAS_CORE)('gitPublication: looked at again by the framework\'s 
     expect([seen.free, commits(), stops(h)]).toEqual([false, at + 1, []]);
   }, LONG);
 
-  for (const [ids, stopped] of [[['notes/a', 'notes/b'], false], [['core/a', 'notes/b'], true]] as const) {
-    test(`withdrawn while the second write of a plan waits, after ${ids[0]} landed: the second is not sent, ${
-      stopped ? 'and the incomplete plan stays the operator\'s' : 'the note is kept, nothing is credited or held'}`, async () => {
+  for (const ids of [['notes/a', 'notes/b'], ['core/a', 'notes/b']]) {
+    test(`withdrawn while a plan of ${ids.join(' and ')} waits: neither is published, nothing is staged, credited or held, and a later Review's write lands`, async () => {
       const h = await boot();
       const at = commits();
-      plans(h, [...ids]);
+      plans(h, ids);
       const reviewed = h.strategy.getReviewedThroughSequence();
       let atEnd: number | null = null;
       const inFlight = h.coordinator.setReviewInFlight.bind(h.coordinator);
       h.coordinator.setReviewInFlight = on => { inFlight(on); if (!on && atEnd === null) atEnd = h.strategy.getReviewedThroughSequence(); };
-      const seen = duringTheWait(h, 2_000, () => h.say('A question while the lock is held.'), 1);
+      const seen = duringTheWait(h, 2_000, () => h.say('A question while the lock is held.'));
       void h.fw.pushEvent({ type: 'external-message', source: 'fixture', content: 'We meet on Thursdays.' } as ProcessEvent);
       await until(() => seen.free !== null);
       await settledPass(h);
       expect([seen.free, atEnd]).toEqual([false, reviewed]);
-      expect([commits(), git('ls-tree', '--name-only', 'main', `${ids[0]}.md`) !== '', existsSync(join(bundle, 'notes/b.md'))]).toEqual([at + 1, true, false]);
-      expect(isHeld(h)).toBe(stopped);
-      if (stopped) {
-        for (let i = 0; i < 5; i++) { clock += 700_000; await passes(); }
-        expect(h.coordinator.getUnreconciledWrite()).toMatchObject({ conceptId: 'notes/b', cause: 'incomplete-plan' });
-      } else await writes(h, 'notes/c');
+      expect([commits(), attempts(h), ...ids.map(id => existsSync(join(bundle, `${id}.md`)))]).toEqual([at, undefined, false, false]);
+      expect([isHeld(h), h.strategy.getState().reviewWriteJournal ?? null, h.strategy.getState().pendingGeneration, stops(h)]).toEqual([false, null, null, []]);
+      await writes(h, 'notes/c');
     }, LONG);
   }
 
@@ -1720,23 +1687,53 @@ describe.skipIf(!HAS_CORE)('gitPublication: looked at again by the framework\'s 
     await until(() => !isHeld(h));
   }, 60_000);
 
-  for (const [what, spoil] of [['the core on disk is not the confirmed one', null], ['the answer names another commit', 'wrong-commit']] as const) {
-    test(`a write that OKFy answered and the Host's own check refused (${what}) stays for the operator, also after a restart`, async () => {
+  for (const restart of [false, true]) {
+    test(`a write that OKFy answered and the Host's own check refused (the core on disk is not the confirmed one) stays while it is another one${restart ? ', also after a restart' : ''}; once exactly the published core is back the Host lifts it with no operator, no credit and no replay`, async () => {
       const stray = join(bundle, 'core/stray.md');
-      let h = await boot({ afterWrite: () => { if (!spoil) writeFileSync(stray, page('A stray fictional file.')); } });
+      // Once: the next publication meets the core as it is.
+      let drifts = true;
+      let h = await boot({ afterWrite: () => { if (drifts) writeFileSync(stray, page('A stray fictional file.')); drifts = false; } });
       h.adapter.creates('notes/a');
-      if (spoil) interruptAt(spoil);
+      await h.say('We meet on Thursdays.');
+      await until(() => isHeld(h));
+      expect(h.coordinator.getUnreconciledWrite()).toMatchObject({ durable: true, cause: 'credit-not-finalized' });
+      const [at, count] = [main(), commits()];
+      if (restart) { await h.stop(); h = await boot(); }
+      const { reviews } = h.adapter;
+      for (let i = 0; i < 3; i++) { clock += 6 * 3_600_000; await passes(); }
+      expect(isHeld(h)).toBe(true);
+      expect(h.strategy.describeReviewWriteHold()).toMatchObject({ state: 'blocked', blockedReason: 'credit-not-finalized', ops: [{ status: 'confirmed' }] });
+      // The Review that maintenance starts by itself once the stop is gone: its write is the next independent one.
+      h.adapter.creates('notes/b');
+      rmSync(stray);
+      await lifted(h);
+      expect([h.strategy.getReviewedThroughSequence(), main(), h.strategy.getState().reviewWriteJournal ?? null]).toEqual([0, at, null]);
+      await until(() => h.strategy.getReviewedThroughSequence() > 0);
+      await passes();
+      expect([h.adapter.reviews, h.adapter.plans.length, isHeld(h)]).toEqual([reviews + 2, 0, false]);
+      expect([git('rev-parse', 'main^'), commits()]).toEqual([at, count + 1]);
+      expect(git('diff', '--name-only', at, 'main', '--', 'notes', 'core')).toBe('notes/b.md');
+      // Two plans asked to publish, ever.
+      expect(answered().filter(answer => answer === 'ready')).toHaveLength(2);
+    }, 60_000);
+  }
+
+  for (const [what, spoil] of [['the answer names another commit', 'wrong-commit']] as const) {
+    test(`a write that OKFy answered and the Host's own check refused (${what}) stays for the operator, also after a restart`, async () => {
+      let h = await boot();
+      h.adapter.creates('notes/a');
+      interruptAt(spoil);
       await h.say('We meet on Thursdays.');
       await until(() => isHeld(h));
       expect(h.coordinator.getUnreconciledWrite()).toMatchObject({ durable: true, cause: 'credit-not-finalized' });
       const at = main();
-      rmSync(stray, { force: true });
       for (let i = 0; i < 3; i++) { clock += 6 * 3_600_000; await passes(); }
       expect(isHeld(h)).toBe(true);
       await h.stop();
       h = await boot();
       for (let i = 0; i < 3; i++) { clock += 6 * 3_600_000; await passes(); }
-      expect(h.strategy.describeReviewWriteHold()).toMatchObject({ blockedReason: 'credit-not-finalized', ops: [{ status: 'uncertain' }] });
+      // `in-flight` since its attempt was durable; the one attempt, and not this status, says what became of the plan.
+      expect(h.strategy.describeReviewWriteHold()).toMatchObject({ state: 'blocked', blockedReason: 'credit-not-finalized', ops: [{ status: 'in-flight' }] });
       expect([h.adapter.reviews, main()]).toEqual([0, at]);
       expect(await reconcile(h)).toMatchObject({ resolved: true, ops: [{ outcome: 'landed' }] });
       expect(h.strategy.getReviewedThroughSequence()).toBe(0);

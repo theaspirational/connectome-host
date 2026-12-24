@@ -6,6 +6,9 @@
 // A row torn while no publication of the Host is interrupted is settled by OKFy, at the Host's request, before the next
 // Review writes (OKFy 1cb44a8a): that Review itself publishes and is credited, and nobody is asked.
 //
+// A Review publishes its whole plan as one commit (OKFy 213d8aee). Pending proposals are not part of it: their rows follow it in
+// the live ledger, each once and byte for byte. The salvage record of a torn row in log.md does go along.
+//
 // Runs only with OKFY_PUBLICATION_PYTHON (see there). All data is fictional. No provider, network or credentials.
 import './bundle-memory-host.js';
 import { afterEach, beforeEach, describe, expect, test } from 'bun:test';
@@ -19,11 +22,7 @@ import type { V1UnreviewedGap } from '../extensions/bundle-memory/types.js';
 import { provisionBundleMemory } from '../extensions/bundle-memory/scripts/provision-bundle-memory.js';
 
 const PYTHON = process.env.OKFY_PUBLICATION_PYTHON ?? '';
-// TODO(A4 B, at the combined build): these cases drive a publication for each write through the removed per-write API. The Host
-// publishes whole plans only, so they cannot pass with any OKFy until they are ported to plans; until then they do not run.
-// The Host's side of plans is covered with a scripted child in bundle-memory-publication-plan.test.ts.
-const PORTED_TO_PLANS = false;
-const HAS_OKFY = PORTED_TO_PLANS && PYTHON !== '' && existsSync(PYTHON);
+const HAS_OKFY = PYTHON !== '' && existsSync(PYTHON);
 const FAULTS = join(import.meta.dir, 'fixtures/okfy-mcp-faults.py');
 const HOST = join(import.meta.dir, 'fixtures/publication-host-process.ts');
 const LEDGER = 'meta/memory.jsonl';
@@ -53,7 +52,7 @@ const times = (text: string, part: string) => text.split(part).length - 1;
 interface Seen {
   outcomes: string[]; notices: string[]; rows: string[]; reviews: number; ordinary: number; attempts: PublicationAttempt[]; outstanding: number;
   fault: string | null; stop: { publication?: string } | null; planHeld: boolean; paused: boolean; reviewed: number; gaps: V1UnreviewedGap[];
-  last: number; reader: { command: string; args: string[] };
+  last: number; active: unknown; pending: unknown; reader: { command: string; args: string[] };
 }
 const isHeld = (seen: Seen) => seen.stop !== null || seen.outstanding > 0 || seen.planHeld;
 const heldCodes = (seen: Seen) => seen.notices.filter(n => n.startsWith('bundle-publication-held:')).map(n => /\(([a-z-]+)\)/.exec(n)![1]!);
@@ -208,8 +207,23 @@ async function readsTheTip(seen: Seen) {
   expect([...new Set(text.match(/notes\/[a-z0-9-]+(?=")/g) ?? [])].sort()).toEqual(notes);
 }
 
-/** `names` were published on the branch since `from`, each once and in this order, and nothing else was. */
-function coherent(from: string, names: string[], seen: Seen) {
+/** Another start over what is on disk now: nothing is held, asked of the model or written, and what is stored is the same. */
+async function reopens(seen: Seen) {
+  const were = everything();
+  const host = await startHost();
+  const again = await host.settled();
+  expect(again).toMatchObject({ stop: null, planHeld: false, outstanding: 0, fault: null, reviews: 0 });
+  expect({ attempts: again.attempts, reviewed: again.reviewed, gaps: again.gaps, active: again.active, pending: again.pending })
+    .toEqual({ attempts: seen.attempts, reviewed: seen.reviewed, gaps: seen.gaps, active: seen.active, pending: seen.pending });
+  expect(everything()).toEqual(were);
+  await host.stop();
+}
+
+/**
+ * `names` were published on the branch since `from`, each once and in this order, and nothing else was. `pending`: the
+ * proposals' rows, exactly what the live ledger has after the committed one; `end` is the last one's line end, if it has one.
+ */
+function coherent(from: string, names: string[], seen: Seen, pending: string[] = [], end = '\n') {
   const ops = lines(git('log', '--reverse', '--first-parent', '--format=%(trailers:key=Okfy-Operation,valueonly,separator=%x2C)', `${from}..${branch}`));
   expect(ops).toEqual(seen.attempts.filter(a => a.unclear !== undefined || a.intent?.outcome === 'published').map(a => a.operationId));
   expect(lines(git('log', '--reverse', '--first-parent', '--diff-filter=A', '--name-only', '--format=', `${from}..${branch}`, '--', 'notes')))
@@ -220,7 +234,12 @@ function coherent(from: string, names: string[], seen: Seen) {
   }
   const committed = `${git('show', `${branch}:${LEDGER}`)}\n`;
   for (const op of ops) expect(lines(committed.trimEnd()).filter(row => row.includes(op))).toHaveLength(1);
-  expect(read(LEDGER)).toBe(committed);
+  expect(read(LEDGER)).toBe(committed + (pending.length > 0 ? pending.join('\n') + end : ''));
+  for (const row of pending) expect(committed).not.toContain(row);
+  expect(git('ls-tree', '-r', '--name-only', branch, 'proposals/')).toBe(git('ls-tree', '-r', '--name-only', from, 'proposals/'));
+  expect(git('symbolic-ref', 'HEAD')).toBe(`refs/heads/${branch}`);
+  // No case here writes core: it is the seed's, live and committed.
+  expect([read('core/standing.md'), `${git('show', `${branch}:core/standing.md`)}\n`]).toEqual(Array(2).fill(`${git('show', `${from}:core/standing.md`)}\n`));
   // Nothing of a publication is left staged or missing in the index: the owner's draft alone.
   expect(git('diff', '--cached', '--name-only')).toBe('notes/draft.md');
   expect(epoch()).toMatchObject({ outcome: 'published', commit: tip() });
@@ -348,7 +367,9 @@ describe.skipIf(!HAS_OKFY)('an ordinary loss, with only AF\'s own timer', () => 
           coherent(from, ['one', ...(lands ? ['four'] : []), 'five'], seen);
           kept();
           await readsTheTip(seen);
+          seen = await host.send('observe');
           await host.stop();
+          await reopens(seen);
         }, 120_000);
       }
     }
@@ -358,7 +379,7 @@ describe.skipIf(!HAS_OKFY)('an ordinary loss, with only AF\'s own timer', () => 
 describe.skipIf(!HAS_OKFY)('pending proposals at a loss, with only AF\'s own timer', () => {
   for (const [at, lands] of POINTS.filter(([at]) => ['before-intent', 'after-intent', 'after-refs', 'files-forwarded', 'index-forwarded'].includes(at))) {
     for (const end of ['whole', 'without its LF']) {
-      test(`${at}: two before and two after it, the last ${end}, are kept byte for byte, and the next write takes each along once`, async () => {
+      test(`${at}: two before and two after it, the last ${end}, are kept byte for byte, and stay pending once each after the next write`, async () => {
         const rows: string[] = [];
         const { from, before } = await lost(at, async () => { rows.push(await propose('idea-one'), await propose('idea-two')); });
         rows.push(await propose('idea-three'), await propose('idea-four'));
@@ -367,13 +388,13 @@ describe.skipIf(!HAS_OKFY)('pending proposals at a loss, with only AF\'s own tim
         const host = await startHost();
         let seen = await host.settled();
         expect(seen).toMatchObject({ stop: null, planHeld: false, outstanding: 0, reviewed: before.reviewed, reviews: 0, gaps: [] });
-        // A write takes along the rows that were pending when it was prepared: what landed has the first two.
-        expect(read(LEDGER)).toBe(`${git('show', `${branch}:${LEDGER}`)}\n${rows.slice(lands ? 2 : 0).join('\n')}${end === 'whole' ? '\n' : ''}`);
+        // No plan takes a pending row along, whether it landed or not, and whether the row was there before it or not.
+        const last = end === 'whole' ? '\n' : '';
+        expect(read(LEDGER)).toBe(`${git('show', `${branch}:${LEDGER}`)}\n${rows.join('\n')}${last}`);
         kept();
         seen = await publish(host, 'five');
         expect(seen.outcomes).toEqual(['credited']);
-        coherent(from, ['one', ...(lands ? ['four'] : []), 'five'], seen);
-        for (const row of rows) expect(lines(git('show', `${branch}:${LEDGER}`)).filter(r => r === row)).toHaveLength(1);
+        coherent(from, ['one', ...(lands ? ['four'] : []), 'five'], seen, rows, last);
         expect(read('log.md')).not.toContain('salvage:');
         kept();
         await host.stop();
@@ -382,16 +403,16 @@ describe.skipIf(!HAS_OKFY)('pending proposals at a loss, with only AF\'s own tim
   }
 });
 
-/** The fragment is in log.md, whole and once, also in the last commit; the rows before it are committed once each. */
+/** The fragment is in log.md, whole and once, also in the last commit; the rows before it are whole, once each, and still pending. */
 function salvagedOnce(fragment: string, rows: string[]) {
   const encoded = [...Buffer.from(fragment)].map(b => /[A-Za-z0-9_.~-]/.test(String.fromCharCode(b)) ? String.fromCharCode(b) : `%${b.toString(16).toUpperCase().padStart(2, '0')}`).join('');
   for (const log of [read('log.md'), git('show', `${branch}:log.md`)]) {
     expect(times(log, 'salvage: torn last row')).toBe(1);
     expect(times(log, `fragment sha256 ${sha256(fragment)}, percent-encoded: \`${encoded}\``)).toBe(1);
   }
-  const committed = lines(git('show', `${branch}:${LEDGER}`));
-  for (const row of rows) expect(committed.filter(r => r === row)).toHaveLength(1);
-  expect(committed.every(row => { JSON.parse(row); return true; })).toBe(true);
+  const [live, committed] = [lines(read(LEDGER).trimEnd()), lines(git('show', `${branch}:${LEDGER}`))];
+  for (const row of rows) expect([live, committed].map(all => all.filter(r => r === row).length)).toEqual([1, 0]);
+  expect([...live, ...committed].every(row => { JSON.parse(row); return true; })).toBe(true);
 }
 
 /**
@@ -443,7 +464,7 @@ describe.skipIf(!HAS_OKFY)('a proposal row that OKFy was killed over, with only 
       kept();
       seen = await publish(host, 'five');
       expect(seen.outcomes).toEqual(['credited']);
-      coherent(from, ['one', ...(lands ? ['four'] : []), 'five'], seen);
+      coherent(from, ['one', ...(lands ? ['four'] : []), 'five'], seen, rows);
       salvagedOnce(fragment, rows);
       kept();
       await host.stop();
@@ -480,7 +501,7 @@ describe.skipIf(!HAS_OKFY)('a proposal row that OKFy was killed over, with only 
         kept();
         seen = await publish(host, 'five');
         expect(seen.outcomes).toEqual(['credited']);
-        coherent(from, ['one', 'four', 'five'], seen);
+        coherent(from, ['one', 'four', 'five'], seen, rows);
         salvagedOnce(fragment, rows);
         kept();
         await host.stop();
@@ -511,13 +532,13 @@ describe.skipIf(!HAS_OKFY)('a proposal row that OKFy was killed over, with only 
     expect(git('rev-list', '--count', `${old}..${branch}`)).toBe('1');
     expect(seen.reviewed).toBeGreaterThan(before.reviewed);
     expect(seen.reviewed).toBeGreaterThanOrEqual(Number(seen.rows.find(row => row.includes('news about notes/five'))!.split(' ')[0]));
-    coherent(from, ['one', 'five'], seen);
+    coherent(from, ['one', 'five'], seen, rows);
     salvagedOnce(fragment, rows);
     kept();
     seen = await publish(host, 'six');
     expect(seen).toMatchObject({ outcomes: ['credited', 'credited', 'credited'], stop: null, outstanding: 0, gaps: [] });
     expect(seen.attempts).toHaveLength(3);
-    coherent(from, ['one', 'five', 'six'], seen);
+    coherent(from, ['one', 'five', 'six'], seen, rows);
     salvagedOnce(fragment, rows);
     kept();
     await readsTheTip(seen);
@@ -547,8 +568,7 @@ describe.skipIf(!HAS_OKFY)('a proposal row that OKFy was killed over, with only 
     writeFileSync(join(bundle, LEDGER), settled);
     seen = await resumed(host, before);
     expect(seen.gaps).toEqual([]);
-    coherent(from, ['one', 'four', 'five'], seen);
-    for (const row of rows) expect(lines(git('show', `${branch}:${LEDGER}`)).filter(r => r === row)).toHaveLength(1);
+    coherent(from, ['one', 'four', 'five'], seen, rows);
     expect(holders(root)).toEqual([]);
     kept();
     await host.stop();
@@ -647,7 +667,7 @@ describe.skipIf(!HAS_OKFY)('a HEAD that names no branch, or another one, with on
       expect(seen.attempts[1]).toMatchObject({ unclear: 'commit-without-epoch' });
       expect(seen.gaps).toHaveLength(1);
       expect(seen.gaps[0]).toMatchObject({ reason: 'write-unconfirmed', cause: 'publication-unclear' });
-      coherent(from, ['one', 'four', 'five'], seen);
+      coherent(from, ['one', 'four', 'five'], seen, rows);
       if (torn) salvagedOnce(fragment, rows);
       expect(git('rev-parse', 'other')).toBe(git('rev-parse', `${branch}^`)); // never written to
       kept();

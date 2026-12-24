@@ -4,28 +4,24 @@
 // in a real Git repository. After every loss a new Host starts over what is on disk, and nobody repairs anything: the only
 // things that happen to it are ordinary turns and the framework's own maintenance tick.
 //
-// Known to fail on Host 21c543fc with OKFy e5f92670, and left failing until the Host is corrected:
-//  - a proposal that is not committed yet (4 of 5 cases): the Host holds Review as `uncommitted`, after a restart and for an operator too;
-//  - a first look that cannot settle (a late OKFy, a foreign lock: 3 cases): no tick looks again, only one more start does.
+// A Review publishes its whole plan as one commit (OKFy 213d8aee). Pending proposals are not part of that commit: their rows
+// follow it in the live ledger, each once, however often a Review publishes.
 //
 // Runs only with OKFY_PUBLICATION_PYTHON: an executable that runs Python with OKFy's core/src, adapters/mcp/src and the
 // adapter's locked dependencies on its path. No provider, network or credentials.
 import './bundle-memory-host.js';
 import { afterEach, beforeEach, describe, expect, test } from 'bun:test';
 import { execFileSync } from 'node:child_process';
-import { appendFileSync, chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { appendFileSync, chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { basename, join } from 'node:path';
 import type { PublicationAttempt } from '../extensions/bundle-memory/publication-journal.js';
-import type { V1UnreviewedGap } from '../extensions/bundle-memory/types.js';
+import type { V1TimelineEntry, V1UnreviewedGap } from '../extensions/bundle-memory/types.js';
+import { publicationScratchPath } from '../extensions/bundle-memory/okfy.js';
 import { provisionBundleMemory } from '../extensions/bundle-memory/scripts/provision-bundle-memory.js';
 
 const PYTHON = process.env.OKFY_PUBLICATION_PYTHON ?? '';
-// TODO(A4 B, at the combined build): these cases drive a publication for each write through the removed per-write API. The Host
-// publishes whole plans only, so they cannot pass with any OKFy until they are ported to plans; until then they do not run.
-// The Host's side of plans is covered with a scripted child in bundle-memory-publication-plan.test.ts.
-const PORTED_TO_PLANS = false;
-const HAS_OKFY = PORTED_TO_PLANS && PYTHON !== '' && existsSync(PYTHON);
+const HAS_OKFY = PYTHON !== '' && existsSync(PYTHON);
 const FAULTS = join(import.meta.dir, 'fixtures/okfy-mcp-faults.py');
 const HOST = join(import.meta.dir, 'fixtures/publication-host-process.ts');
 const BUN = [process.execPath, '--no-install', '--no-env-file'];
@@ -45,7 +41,7 @@ const main = () => git('rev-parse', 'refs/heads/main');
 const read = (rel: string) => readFileSync(join(bundle, rel), 'utf8');
 const doc = (title: string, body: string) => `---\ntype: Memory\ntitle: ${title}\ndescription: Synthetic.\n---\n${body}\n`;
 const epoch = () => JSON.parse(git('cat-file', 'blob', 'refs/okfy/epoch')) as { attempt: string; outcome: string; commit: string | null };
-/** The operations main has since `from`, oldest first: one trailer a published write. */
+/** The operations main has since `from`, oldest first: one trailer a published plan. */
 const operations = (from: string) => lines(git('log', '--reverse', '--first-parent', '--format=%(trailers:key=Okfy-Operation,valueonly,separator=%x2C)', `${from}..main`));
 
 /** JSON-RPC over the stdio of a child, one line a message. */
@@ -83,7 +79,8 @@ function rpc(command: string[], extra: Record<string, string> = {}) {
 interface Seen {
   pid: number; outcomes: string[]; notices: string[]; rows: string[]; reviews: number; ordinary: number; attempts: PublicationAttempt[]; outstanding: number;
   fault: string | null; stop: { publication?: string } | null; planHeld: boolean; paused: boolean; reviewed: number; gaps: V1UnreviewedGap[];
-  last: number; writer: { epoch: number } | null; reader: { command: string; args: string[] };
+  timeline: { timelinePageMissing?: string; fault: unknown }; entries: V1TimelineEntry[];
+  last: number; writer: { epoch: number } | null; active: unknown; pending: unknown; reader: { command: string; args: string[] };
 }
 /** Why the Host says Review writes stay stopped. */
 const heldCodes = (seen: Seen) => seen.notices.filter(n => n.startsWith('bundle-publication-held:')).map(n => /\(([a-z-]+)\)/.exec(n)![1]!);
@@ -173,7 +170,7 @@ async function settledOrRestarted(host: Host): Promise<{ host: Host; seen: Seen;
   return { host, seen, starts: 1 };
 }
 
-type Point = 'before-intent' | 'after-intent' | 'after-refs' | 'page-forwarded' | 'files-forwarded' | 'index-forwarded' | 'before-outcome' | 'after-outcome';
+type Point = 'before-publish' | 'before-intent' | 'after-intent' | 'after-refs' | 'page-forwarded' | 'files-forwarded' | 'index-forwarded' | 'before-outcome' | 'after-outcome';
 type Act = 'host' | 'child' | 'orphan' | 'stall';
 const interrupt = (host: Host, at: Point, act: Act, seconds = 0) => writeFileSync(faultFile, JSON.stringify({ at, act, hostPid: host.pid, seconds }));
 const wasHit = () => existsSync(`${faultFile}.hit`);
@@ -222,11 +219,34 @@ async function readVersion(reader: { command: string; args: string[] }) {
   expect(stale).toMatchObject({ status: 'restart', reason: 'commit-not-current' });
   return { commit: first.commit as string, epoch: first.epoch as { status: string }, text: JSON.stringify([first, next]), same: next.commit === first.commit };
 }
+/** What that reader answers for one page. */
+async function shows(reader: { command: string; args: string[] }, concept_id: string) {
+  const client = rpc([reader.command, '--no-install', ...reader.args]);
+  await client.initialize();
+  const answer = await client.call('okfy_show', { concept_id });
+  await client.end();
+  return String(answer.content);
+}
 /** The notes of one commit, by Git alone. */
 const notesAt = (commit: string) => lines(git('ls-tree', '-r', '--name-only', commit, 'notes/')).map(p => p.slice(0, -3)).sort();
 const idsIn = (text: string) => [...new Set(text.match(/notes\/[a-z0-9-]+(?=")/g) ?? [])].sort();
 
-/** The bundle holds what main says for the published pages, and each operation once. */
+/** Another start over what is on disk now: nothing is held, asked of the model or written, and what is stored is the same. */
+async function reopens(seen: Seen) {
+  const refs = git('for-each-ref');
+  const ledger = read(LEDGER);
+  const host = await startHost();
+  const again = await host.settled();
+  expect(again).toMatchObject({ stop: null, planHeld: false, outstanding: 0, fault: null, reviews: 0 });
+  expect({ attempts: again.attempts, reviewed: again.reviewed, gaps: again.gaps, active: again.active, pending: again.pending })
+    .toEqual({ attempts: seen.attempts, reviewed: seen.reviewed, gaps: seen.gaps, active: seen.active, pending: seen.pending });
+  expect([git('for-each-ref'), read(LEDGER)]).toEqual([refs, ledger]);
+  await host.stop();
+}
+
+/** The notes and timeline pages that one commit changed, sorted. */
+const changed = (commit: string) => lines(git('diff-tree', '-r', '--no-commit-id', '--name-only', commit, '--', 'notes/')).sort();
+/** The bundle holds what main says for the published pages, and each operation once. `rows`: the pending proposals, in order. */
 function coherent(from: string, count: number, published: string[], rows: string[] = []) {
   const ops = operations(from);
   expect(ops).toHaveLength(count);
@@ -237,9 +257,19 @@ function coherent(from: string, count: number, published: string[], rows: string
     expect(git('diff', '--cached', '--name-only', '--', `${id}.md`)).toBe('');
   }
   const committed = `${git('show', `main:${LEDGER}`)}\n`;
-  // Every receipt once, and after the committed ledger only the rows nobody has committed yet.
-  for (const op of ops) expect(lines(committed.trimEnd()).filter(row => row.includes(op))).toHaveLength(1);
+  // One receipt for each page that the plan's commit changed, and after the committed ledger only the rows nobody has committed yet.
+  const plans = lines(git('rev-list', '--reverse', '--first-parent', `${from}..main`));
+  for (const [i, op] of ops.entries()) {
+    const targets = lines(committed.trimEnd()).filter(row => row.includes(op)).map(row => `${(JSON.parse(row) as { target: string }).target}.md`);
+    expect(targets.length).toBeGreaterThan(0);
+    expect(targets.sort()).toEqual(changed(plans[i]!));
+  }
   expect(read(LEDGER)).toBe(committed + rows.map(row => `${row}\n`).join(''));
+  for (const row of rows) expect(committed).not.toContain(row);
+  expect(git('ls-tree', '-r', '--name-only', 'main', 'proposals/')).toBe(git('ls-tree', '-r', '--name-only', from, 'proposals/'));
+  expect(git('symbolic-ref', 'HEAD')).toBe('refs/heads/main');
+  // No case here writes core: it is the seed's, live and committed.
+  expect([read('core/standing.md'), `${git('show', 'main:core/standing.md')}\n`]).toEqual(Array(2).fill(`${git('show', `${from}:core/standing.md`)}\n`));
   expect(epoch()).toMatchObject({ outcome: 'published', commit: main() });
   git('fsck', '--no-dangling');
   return ops;
@@ -354,12 +384,14 @@ describe.skipIf(!HAS_OKFY)('an interrupted publication, real Host, Chronicle, OK
           expect(JSON.stringify(own.content)).toContain(main());
           expect(JSON.stringify(own.content)).toContain('Fictional five.');
         }
+        seen = await host.send('observe');
         await host.stop();
+        await reopens(seen);
       }, 120_000);
     }
   }
 
-  // OKFy keeps a proposal as an uncommitted row at the end of the live ledger until the next direct commit takes it along.
+  // OKFy keeps a proposal as an uncommitted row at the end of the live ledger. No published plan takes it along.
   for (const { at, when } of [
     { at: 'before-intent', when: 'before' }, { at: 'after-intent', when: 'before' }, { at: 'after-refs', when: 'before' }, { at: 'after-refs', when: 'after' },
     { at: 'index-forwarded', when: 'after' },
@@ -392,8 +424,9 @@ describe.skipIf(!HAS_OKFY)('an interrupted publication, real Host, Chronicle, OK
       expect(verdict).toEqual({ attempt: lands ? 'settled' : at === 'before-intent' ? 'withdrawn' : 'fenced', planHeld: false, held: [], later: [], operator: '' });
       seen = await host.write(page('five'));
       expect(seen.outcomes).toEqual(['credited']);
-      coherent(from, lands ? 5 : 4, ['notes/five', ...(lands ? ['notes/four'] : [])]);
-      expect(lines(git('show', `main:${LEDGER}`)).filter(r => r === row)).toHaveLength(1);
+      // `coherent`: the row is in no commit, and in the live ledger once, whole, after the rows of every plan.
+      coherent(from, lands ? 5 : 4, ['notes/five', ...(lands ? ['notes/four'] : [])], [row]);
+      expect(readdirSync(join(bundle, 'proposals'), { recursive: true }).map(String).sort()).toEqual(files);
       await host.stop();
     }, 120_000);
   }
@@ -477,18 +510,27 @@ describe.skipIf(!HAS_OKFY)('an interrupted publication, real Host, Chronicle, OK
     await client.initialize();
     const { tools } = (await client.send('tools/list', {})).result as { tools: Array<{ name: string }> };
     expect(tools.map(t => t.name)).not.toContain('okfy_publication_recover');
-    expect(JSON.stringify(tools)).not.toContain('"attempt"');
-    for (const [name, input] of [['okfy_write', args], ['okfy_publication_recover', { intent: seen.attempts[0]!.intent }]] as const) {
+    expect(tools.map(t => t.name).filter(name => /^okfy_(plan|publication)_/.test(name))).toEqual([]);
+    for (const word of ['"attempt"', '"plan_id"']) expect(JSON.stringify(tools)).not.toContain(word);
+    const { attempt: _, ...change } = args;
+    const plan_id = crypto.randomUUID();
+    for (const [name, input] of [['okfy_write', args], ['okfy_write', change], ['okfy_write', { ...change, plan_id }],
+      ['okfy_plan_begin', { plan_id, actor: 'resident/1' }], ['okfy_plan_publish', { plan_id, steps: [args.operation_id] }],
+      ['okfy_publication_recover', { intent: seen.attempts[0]!.intent }]] as const) {
       await expect(client.call(name, input)).rejects.toThrow(); // a refusal in plain words, no OKFy answer
     }
     await client.end();
     expect(main()).toBe(tip);
     expect((await host.send('observe')).attempts).toHaveLength(3);
-    const scratch = () => readdirSync(join(root, 'tmp')).filter(name => name.startsWith('okfy-publication-'));
-    expect(scratch()).toHaveLength(1);
-    expect(readdirSync(join(root, 'tmp', scratch()[0]!))).toEqual([]);
+    // The one private directory of the clones is in the Host's temporary directory, not in the session store, and outlives the
+    // Host; no clone is left in it, or beside it.
+    const name = basename(publicationScratchPath(bundle));
+    const scratch = join(root, 'tmp', name);
+    const clones = () => [statSync(scratch).mode & 0o7777, readdirSync(scratch), readdirSync(join(root, 'tmp')).filter(entry => entry.startsWith('okfy-')),
+      existsSync(join(root, 'store/okfy-publication'))];
+    expect(clones()).toEqual([0o700, [], [name], false]);
     await host.stop();
-    expect(scratch()).toEqual([]);
+    expect(clones()).toEqual([0o700, [], [name], false]);
     coherent(from, 3, []);
   }, 120_000);
 });
@@ -607,4 +649,150 @@ describe.skipIf(!HAS_OKFY)('injected ref states', () => {
     await host.stop();
     expect({ furtherStartsNeeded: end.starts }).toEqual({ furtherStartsNeeded: 0 });
   }, 120_000);
+});
+
+/**
+ * The nine cases of A3 (c3c960dc), written when every write of a plan was a commit of its own, over whole plans. Their names stay.
+ *
+ *  - "a page is published with its plan ...": the note and its page were two commits; they are one, and nothing is between them.
+ *  - "... of a plan that has no page", after-intent and after-refs: was the first and only write of the plan, is the plan's one
+ *    publication. The same moment: the intent is stored and no ref has moved; the refs have moved and no file has.
+ *  - "... of the page itself", after-intent and after-refs: was the page's own write, reached alone by a `no_change` Review. Such a
+ *    Review still publishes a plan of that one page, so the moment is the same.
+ *  - The page's write as the second of a plan, with the note published before it, cannot be reached any more: there is one
+ *    publication for both. In its place are the cases "of a note and its page", also with both staged and nothing announced
+ *    (before-publish), and with the refs moved and one of the two files not there yet (page-forwarded).
+ */
+describe.skipIf(!HAS_OKFY)('v1TimelineFiles over Git publication, real Host, Chronicle, OKFy MCP and Git: why a Review left no timeline page', () => {
+  const pages = () => lines(git('ls-tree', '-r', '--name-only', 'main', 'notes/timeline/'));
+  const credits = (seen: Seen) => seen.entries.filter(e => e.kind === 'credited');
+  /** What the Review connections asked OKFy for so far. */
+  const calls = (name: string) => existsSync(`${faultFile}.calls`) ? lines(readFileSync(`${faultFile}.calls`, 'utf8').trimEnd()).filter(call => call === name).length : 0;
+  beforeEach(() => {
+    env.PUBLICATION_HOST_NATIVE = JSON.stringify({ v1Timeline: true, v1TimelineFiles: true });
+    const plan = join(bundle, 'meta/extraction-plan.md');
+    const before = readFileSync(plan, 'utf8');
+    if (/^- timeline$/m.test(before)) return;
+    writeFileSync(plan, before.replace(/^types:\n/m, 'types:\n- timeline\n'));
+    git('commit', '--no-verify', '-qam', 'Synthetic: declare the timeline type');
+  });
+
+  test('a page is published with its plan and says nothing is missing; without a readable time only the plan is; a restart forgets the reason', async () => {
+    let host = await startHost();
+    const from = main();
+    let seen = await host.write(page('one'));
+    expect(seen).toMatchObject({ outcomes: ['credited'], stop: null, planHeld: false, outstanding: 0, reviewed: seen.last });
+    expect(seen.timeline).not.toHaveProperty('timelinePageMissing');
+    expect(pages()).toHaveLength(1);
+    expect(credits(seen).at(-1)!.writes.map(w => `${w.path}.md`)).toEqual(['notes/one.md', ...pages()]);
+    // Both in the one commit of the one plan.
+    coherent(from, 1, ['notes/one', pages()[0]!.slice(0, -3)]);
+    expect(changed(main())).toEqual(['notes/one.md', ...pages()]);
+    expect(git('rev-parse', 'main^')).toBe(from);
+    expect(seen.attempts).toMatchObject([{ intent: { phase: 'settled', outcome: 'published', old: from, new: main() } }]);
+
+    // A plan and a no_change, each with one unreadable end: credited as they are, and no page or commit for the time.
+    await host.send('untime', { at: 'end' });
+    seen = await host.write(page('two'));
+    expect(seen).toMatchObject({ outcomes: ['credited', 'credited'], stop: null, planHeld: false, outstanding: 0, reviewed: seen.last,
+      timeline: { timelinePageMissing: 'invalid-end', fault: null } });
+    expect(credits(seen).at(-1)!.writes.map(w => w.path)).toEqual(['notes/two']);
+    expect(changed(main())).toEqual(['notes/two.md']);
+    const two = main();
+    await host.send('untime', { at: 'start' });
+    seen = await host.write([]);
+    expect(seen).toMatchObject({ outcomes: Array(3).fill('credited'), reviewed: seen.last, timeline: { timelinePageMissing: 'invalid-start' } });
+    expect(credits(seen).at(-1)!.writes).toEqual([]);
+    expect(pages()).toHaveLength(1);
+    expect([main(), seen.attempts.length]).toEqual([two, 2]);
+    coherent(from, 2, ['notes/one', 'notes/two']);
+    expect(JSON.stringify([seen.notices, seen.entries, seen.attempts])).not.toMatch(/invalid-(start|end)|timelinePageMissing/);
+
+    const { reviewed } = seen;
+    await host.stop();
+    host = await startHost();
+    expect(host.ready).toMatchObject({ reviewed, stop: null });
+    expect(host.ready.timeline).not.toHaveProperty('timelinePageMissing');
+    seen = await host.write([]);
+    expect(seen.timeline).not.toHaveProperty('timelinePageMissing');
+    expect(pages()).toHaveLength(2);
+    coherent(from, 3, pages().map(p => p.slice(0, -3)));
+  }, 120_000);
+
+  const LOST = [
+    { of: 'a plan that has no page', note: true, paged: false, points: [['after-intent', 0], ['after-refs', 1]] },
+    { of: 'the page itself', note: false, paged: true, points: [['after-intent', 0], ['after-refs', 1]] },
+    { of: 'a note and its page', note: true, paged: true, points: [['before-publish', 0], ['after-intent', 0], ['after-refs', 1], ['page-forwarded', 1]] },
+  ] as const;
+  for (const act of ['host', 'child'] as const) {
+    for (const { of, note, paged, points } of LOST) {
+      for (const [at, landed] of points) {
+        test(`${act === 'host' ? 'Host and OKFy' : 'OKFy alone'} lost ${at} of ${of}: no credit and no reason, until a Review is saved`, async () => {
+          let host = await startHost();
+          const from = main();
+          const { reviewed, reader } = host.ready;
+          if (!paged) await host.send('untime', { at: 'start' });
+          interrupt(host, at, act);
+          let seen: Seen;
+          if (act === 'host') {
+            await expect(host.write(note ? page('one') : [])).rejects.toBeInstanceOf(HostLost);
+            await host.exited;
+            // With nobody running: the files are the old ones, or some of the new, but main and every reader have all of the plan or none.
+            const tip = main();
+            expect(lines(git('rev-list', `${from}..main`))).toHaveLength(landed);
+            const live = [existsSync(join(bundle, 'notes/one.md')), existsSync(join(bundle, 'notes/timeline'))];
+            if (at === 'page-forwarded') expect(live.filter(Boolean)).toHaveLength(1);
+            else expect(live).toEqual([false, false]);
+            const version = await readVersion(reader);
+            expect(version).toMatchObject({ commit: tip, same: true });
+            expect(idsIn(version.text)).toEqual(['notes/draft', ...(note && landed ? ['notes/one'] : []), 'notes/tea']);
+            // The listing leaves the timeline out; asked for by its name the page is there, though its file may not be.
+            expect(pages()).toHaveLength(paged ? landed : 0);
+            for (const rel of pages()) expect(await shows(reader, rel.slice(0, -3))).toContain('type: timeline');
+            host = await startHost();
+          } else {
+            seen = await host.write(note ? page('one') : []);
+            // Before the announcement nothing can have been published, and the Review says so by itself.
+            expect(seen.outcomes[0]).toBe(at === 'before-publish' ? 'write-refused' : 'write-unconfirmed');
+          }
+          expect(wasHit()).toBe(true);
+          seen = await host.settled();
+          expect(seen).toMatchObject({ stop: null, planHeld: false, outstanding: 0, fault: null, gaps: [], reviewed });
+          expect(seen.timeline).not.toHaveProperty('timelinePageMissing');
+          expect(credits(seen)).toEqual([]);
+          expect(operations(from)).toHaveLength(landed);
+          expect(pages()).toHaveLength(paged ? landed : 0);
+          // All of the plan is live, by one commit, or nothing of it; settled from the stored intent, and never sent again.
+          const plan = landed ? [...(note ? ['notes/one.md'] : []), ...pages()] : [];
+          expect(landed ? changed(main()) : []).toEqual(plan);
+          expect(existsSync(join(bundle, 'notes/one.md'))).toBe(note && landed === 1);
+          expect(existsSync(join(bundle, 'notes/timeline'))).toBe(paged && landed === 1);
+          expect(git('status', '--porcelain')).toBe('');
+          if (at === 'before-publish') expect(seen.attempts).toEqual([]);
+          else expect(seen.attempts).toMatchObject([{ intent: landed ? { phase: 'settled', outcome: 'published', old: from, new: main() }
+            : { phase: 'fenced', outcome: 'not-published', old: from } }]);
+          expect([calls('publish'), calls('recover')]).toEqual([1, at === 'before-publish' ? 0 : 1]);
+          const tip = main();
+
+          // The next Review reads the open stretch and is the first to be saved: what it reports is its own. (The same
+          // Host's pressure Review stops before the newest row, so there the start is the end that can be spoiled.)
+          const spoiled = act === 'host' ? 'end' : 'start';
+          await host.send('untime', { at: paged ? null : spoiled });
+          const before = pages();
+          seen = await host.write(page('two'));
+          expect(seen).toMatchObject({ stop: null, planHeld: false, outstanding: 0 });
+          expect(seen.reviewed).toBeGreaterThan(reviewed);
+          expect(seen.outcomes.at(-1)).toBe('credited');
+          expect(credits(seen)).toHaveLength(1);
+          expect(seen.timeline.timelinePageMissing).toBe(paged ? undefined : `invalid-${spoiled}`);
+          expect(pages()).toHaveLength(paged ? landed + 1 : 0);
+          // One commit on top, with this Review's own pages alone.
+          expect([git('rev-parse', 'main^'), calls('publish')]).toEqual([tip, 2]);
+          expect(changed(main())).toEqual([...pages().filter(p => !before.includes(p)), 'notes/two.md'].sort());
+          coherent(from, landed + 1, ['notes/two', ...(note && landed ? ['notes/one'] : []), ...pages().map(p => p.slice(0, -3))]);
+          await host.stop();
+        }, 120_000);
+      }
+    }
+  }
 });

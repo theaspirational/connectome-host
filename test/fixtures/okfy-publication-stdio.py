@@ -1,28 +1,27 @@
-"""A scripted stand-in for OKFy's MCP adapter over the REAL okfy core (PYTHONPATH), fictional data only.
+"""OKFy's REAL MCP adapter over its real core (PYTHONPATH), that can be interrupted at one point. Fictional data only.
 
-`provision <bundle> <sample dir>` makes a synthetic pack. `serve <bundle>` speaks the publication contract
-(extensions/bundle-memory/publication-link.ts) on stdio, one JSON object a line. The file named by FAULT_FILE
-says where the next publication is interrupted; it is removed when it is used. `propose <bundle> <name>` files a
-fictional pending proposal, as any other session would; `propose-killed` is one killed in the middle of its ledger row.
+`serve <bundle>` is `okfy-mcp serve <bundle>`, started by its own `main`. Functions of it are wrapped only to end, delay or
+lose something before or after them; `ignore-attempt`, `wrong-commit`, `ledger-malformed`, `reconcile-other` and
+`reconcile-uncertain` stand for an OKFy that breaks the contract. The file named by FAULT_FILE says where the next
+interruption is; it is removed when it is used. `provision <bundle> <sample dir>` makes a synthetic pack. `propose <bundle>
+<name>` files a fictional pending proposal, as any other session would; `propose-killed` is one killed in the middle of its
+ledger row.
 
-The core this runs over (1cb44a8a) answers E_MEMORY_UNCERTAIN to a write that meets unreadable pending rows, and does
-so here too. LEDGER_CODE makes the FIXTURE, not OKFy, give the later code E_PUBLICATION_LEDGER_UNREADABLE instead: a JSON
-object laid over that answer (`{}` as agreed; a null takes a key out). It stands in for an OKFy that has the code.
-
-RECONCILE_LOG gets a line for each `okfy_publication_reconcile` request, and NO_RECONCILE=1 does not offer the tool.
+HOST_LOG gets a line for each answer of the Host to this adapter: `ready`, `stored` or `refused`. RECONCILE_LOG gets one for
+each `okfy_publication_reconcile` request, and NO_RECONCILE=1 does not offer that tool. NO_PUBLICATION=1 is the adapter
+started without its publication side, as one that lacks the contract.
 """
 import json
 import os
-import queue
 import signal
 import subprocess
 import sys
-import threading
 import time
+import uuid
 from pathlib import Path
 from shutil import copytree
 
-from okfy import evolution, frontmatter, memory, proposals, publication
+from okfy import frontmatter, memory, proposals, publication
 from okfy.archetype import load_archetype
 from okfy.bundle import Bundle
 from okfy.gitenv import run_git
@@ -86,15 +85,21 @@ if verb == "propose-killed":
     propose(sys.argv[3])
     sys.exit("the row was not written by okfy.memory")
 
-out_lock, answers, next_id = threading.Lock(), {}, 0
-scratch = os.environ.get("OKFY_PUBLICATION_SCRATCH")
-bare = os.environ.get("NO_PUBLICATION") == "1"
+if verb != "serve":
+    sys.exit(f"unknown verb {verb}")
+if os.environ.get("NO_PUBLICATION") == "1":
+    del os.environ["OKFY_PUBLICATION_SCRATCH"]
+
+from mcp.server.fastmcp import FastMCP      # noqa: E402  (only `serve` needs the adapter)
+from okfy_mcp import publication_host, server       # noqa: E402
+from okfy_mcp.__main__ import main      # noqa: E402
+
+FAULT = Path(os.environ["FAULT_FILE"])
 
 
 def fault(name):
-    path = Path(os.environ["FAULT_FILE"])
-    if path.exists() and path.read_text() == name:
-        path.unlink()
+    if FAULT.exists() and FAULT.read_text() == name:
+        FAULT.unlink()
         return True
     return False
 
@@ -103,47 +108,68 @@ def die():
     os.kill(os.getpid(), signal.SIGKILL)
 
 
-def send(value):
-    with out_lock:
-        sys.stdout.write(json.dumps(value) + "\n")
-        sys.stdout.flush()
+def log(variable, line):
+    if variable in os.environ:
+        with open(os.environ[variable], "a") as out:
+            out.write(line + "\n")
 
 
-class Host:
-    def __init__(self, attempt):
-        self.attempt, self.scratch, self.calls = attempt, Path(scratch), 0
+# --- what the adapter asks the Host
+
+ask, record = publication_host.StdioHost._ask, publication_host.StdioHost.record
+
+
+async def _ask(self, params):
+    try:
+        answer = await ask(self, params)
+    except Exception:
+        log("HOST_LOG", "refused")
+        raise
+    log("HOST_LOG", "ready" if "ready" in params else "stored")
+    return answer
+
+
+def _record(self, intent):
+    first = intent["outcome"] == "unknown"
+    if first and fault("before-intent"):
+        die()
+    if first and fault("stall-before-intent"):
+        go = Path(f"{FAULT}.go")
+        for _ in range(1200):
+            if go.exists():
+                break
+            time.sleep(0.05)
+    if not first and fault("before-outcome"):
+        die()
+    if not first and fault("outcome-unrecorded"):
+        raise RuntimeError("fixture: the outcome was not sent")
+    record(self, intent)
+    if first and fault("after-intent"):
+        die()
+    if first and fault("propose-after-intent"):
+        propose_beside("during")
+        die()
+
+
+publication_host.StdioHost._ask, publication_host.StdioHost.record = _ask, _record
+
+
+# --- the publication of a plan
+
+class Unasked:
+    """In place of the Host: OKFy then publishes without having announced it."""
+
+    def ready(self, announcement):
+        return str(uuid.uuid4())
 
     def record(self, intent):
-        global next_id
-        self.calls += 1
-        if self.calls == 1 and fault("before-intent"):
-            die()
-        if self.calls == 1 and fault("stall-before-intent"):
-            time.sleep(3)
-        if self.calls == 2 and fault("before-outcome"):
-            die()
-        if self.calls == 2 and fault("outcome-unrecorded"):
-            raise RuntimeError("fixture: the outcome was not sent")
-        ident, next_id = next_id, next_id + 1       # from 0: these IDs may equal the Host's own
-        waiting = answers[ident] = queue.Queue()
-        send({"jsonrpc": "2.0", "id": ident, "method": "host/command",
-              "params": {"command": "okfy/publication-record", "intent": intent}})
-        answer = waiting.get(timeout=20)
-        if answer.get("result") != {"stored": True}:
-            raise RuntimeError("the Host did not store the intent")
-        if self.calls == 1 and fault("after-intent"):
-            die()
-        if self.calls == 1 and fault("propose-after-intent"):
-            propose_beside("during")
-            die()
+        pass
 
 
-transact = publication._transaction
+transact, publish = publication._transaction, publication_host.Plans.publish
 
 
 def _transaction(bundle, lock, message, *lines):
-    if message.startswith("okfy publish") and fault("stall-before-refs"):
-        time.sleep(3)
     transact(bundle, lock, message, *lines)
     if message.startswith("okfy publish") and fault("propose-after-refs"):
         propose_beside("during")
@@ -152,39 +178,38 @@ def _transaction(bundle, lock, message, *lines):
         die()
 
 
-publication._transaction = _transaction
+def _publish(self, plan_id, steps, host):
+    if fault("killed-ahead-of-lock"):       # after the Host's look, before this publication has the review lock
+        subprocess.run([sys.executable, "-B", __file__, "propose-killed", str(root), "garden"],
+                       stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=20)
+    out = publish(self, plan_id, steps, Unasked() if fault("ignore-attempt") else host)
+    if fault("lose-answer"):
+        die()
+    return {**out, "commit": "0" * 40} if fault("wrong-commit") else out
 
 
-met = threading.local()
-pending_rows = evolution.pending_rows
+publication._transaction, publication_host.Plans.publish = _transaction, _publish
 
 
-def _pending_rows(data):
-    rows, reason = pending_rows(data)
-    try:
-        evolution._rows(data)
-    except ValueError:
-        met.unreadable = True
-    return rows, reason
+# --- the ledger
+
+ledger_state, reconcile = publication.ledger_state, publication.reconcile
 
 
-evolution.pending_rows = _pending_rows
+def _ledger_state(bundle):
+    if fault("ledger-malformed"):
+        return {**ledger_state(bundle), "extra": 1}
+    if fault("ledger-stale"):
+        stale = ledger_state(bundle)
+        propose("meanwhile")
+        return stale
+    return ledger_state(bundle)
 
 
-def ledger_code(out, host, operation_id):
-    """LEDGER_CODE's answer in place of `out`, only where the core met unreadable pending rows before any intent."""
-    if "LEDGER_CODE" not in os.environ or not met.unreadable or host is None or host.calls or out.get("effect") != "uncertain":
-        return out
-    out = {"error": "E_PUBLICATION_LEDGER_UNREADABLE", "effect": "uncertain", "operation_id": operation_id,
-           "message": "fixture words that no Host compares", "way_out": "fixture", **json.loads(os.environ["LEDGER_CODE"])}
-    return {key: value for key, value in out.items() if value is not None}
-
-
-def reconcile(bundle, expected):
-    with open(os.environ["RECONCILE_LOG"], "a") as log:
-        log.write(json.dumps(expected) + "\n")
+def _reconcile(bundle, expected):
+    log("RECONCILE_LOG", json.dumps(expected))
     if fault("reconcile-refused"):
-        return publication.reconcile(bundle, {})
+        return reconcile(bundle, {})
     if fault("reconcile-uncertain"):
         return {"version": 1, "error": "E_MEMORY_UNCERTAIN", "effect": "uncertain", "reason": "fixture"}
     if fault("reconcile-partial"):
@@ -193,87 +218,33 @@ def reconcile(bundle, expected):
         with ledger.open("ab") as out:
             out.write(rest[:len(rest) // 2])
         die()
-    answer = publication.reconcile(bundle, expected)
+    answer = reconcile(bundle, expected)
     if fault("reconcile-lost"):
         die()
-    if fault("reconcile-other"):
-        return {**answer, "extra": 1}
-    return answer
+    return {**answer, "extra": 1} if fault("reconcile-other") else answer
 
 
-def call(name, a):
-    bundle = Bundle(root)
-    if name == "okfy_publication_ledger":
-        if fault("ledger-malformed"):
-            return {**publication.ledger_state(bundle), "extra": 1}
-        if fault("ledger-stale"):
-            stale = publication.ledger_state(bundle)
-            propose("meanwhile")
-            return stale
-        return publication.ledger_state(bundle)
-    if name == "okfy_publication_reconcile":
-        return reconcile(bundle, a["expected"])
-    if name == "okfy_publication_recover":
-        return publication.recover(bundle, a["intent"])
-    if fault("uncertain"):
-        return {"error": "E_MEMORY_UNCERTAIN", "effect": "uncertain", "operation_id": a["operation_id"],
-                "message": "notes/room changed during planning"}
-    host = Host(a["attempt"]) if a.get("attempt") else None
-    if fault("killed-ahead-of-lock"):       # after the Host's look, before this write has the review lock
-        subprocess.run([sys.executable, "-B", __file__, "propose-killed", str(root), "garden"],
-                       stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=20)
-    met.unreadable = False
-    if name == "okfy_write":
-        if fault("ignore-attempt"):
-            host = None
-        return ledger_code(proposals.write_direct(
-            bundle, a["concept_id"], actor=a["actor"], expect_sha256=a["expect_sha256"], text=a["content"],
-            note=a.get("note", ""), evidence=a.get("evidence"), operation_id=a["operation_id"], host=host,
-            archetype=lambda: load_archetype("decision-support")), host, a["operation_id"])
-    if name == "okfy_reorganize":
-        return ledger_code(evolution.reorganize(
-            bundle, action=a["action"], source=a["source"], destination=a.get("destination"), bases=a["bases"],
-            actor=a["actor"], operation_id=a["operation_id"], archetype=lambda: load_archetype("decision-support"), host=host),
-            host, a["operation_id"])
-    raise ValueError(f"E_FIXTURE: no tool {name}")
+publication.ledger_state, publication.reconcile = _ledger_state, _reconcile
 
 
-def tool(ident, name, arguments):
-    try:
-        out = call(name, arguments)
-    except ValueError as exc:
-        code, _, _ = str(exc).partition(":")
-        out = {"error": code, "message": str(exc), "effect": "refused"}
-    writes = not name.startswith("okfy_publication_")      # the Host asks those by itself, at any time
-    if writes and fault("lose-answer"):
-        die()
-    if writes and fault("wrong-commit"):
-        out = {**out, "commit": "0" * 40}
-    send({"jsonrpc": "2.0", "id": ident, "result": {"content": [{"type": "text", "text": json.dumps(out)}]}})
+# --- the tools
+
+list_tools, build_server = FastMCP.list_tools, server.build_server
 
 
-attempt = {"attempt": {"anyOf": [{"type": "string"}, {"type": "null"}], "default": None}} if scratch and not bare else {}
-TOOLS = [{"name": n, "description": "fixture", "inputSchema": {"type": "object", "properties": attempt}}
-         for n in ("okfy_write", "okfy_reorganize")]
-if attempt:
-    TOOLS += [{"name": f"okfy_publication_{n}", "description": "fixture", "inputSchema": {"type": "object"}}
-              for n in ("recover", "ledger", *([] if os.environ.get("NO_RECONCILE") == "1" else ["reconcile"]))]
+async def _list_tools(self):
+    if fault("list-fails"):
+        raise RuntimeError("fixture: not now")
+    return await list_tools(self)
 
-for line in sys.stdin:
-    message = json.loads(line)
-    ident, method = message.get("id"), message.get("method")
-    if method is None:
-        answers[ident].put(message)
-        if os.environ.get("ACK_LOG"):
-            with open(os.environ["ACK_LOG"], "a") as log:
-                log.write(json.dumps(message.get("result") or "refused") + "\n")
-    elif method == "initialize":
-        send({"jsonrpc": "2.0", "id": ident, "result": {
-            "protocolVersion": message["params"]["protocolVersion"], "capabilities": {"tools": {}},
-            "serverInfo": {"name": "okfy-publication-fixture", "version": "0"}}})
-    elif method == "tools/list" and fault("list-fails"):
-        send({"jsonrpc": "2.0", "id": ident, "error": {"code": -32000, "message": "fixture: not now"}})
-    elif method == "tools/list":
-        send({"jsonrpc": "2.0", "id": ident, "result": {"tools": TOOLS}})
-    elif method == "tools/call":
-        threading.Thread(target=tool, args=(ident, message["params"]["name"], message["params"]["arguments"])).start()
+
+def _build_server(*args, **options):
+    mcp = build_server(*args, **options)
+    if os.environ.get("NO_RECONCILE") == "1":
+        mcp.remove_tool("okfy_publication_reconcile")
+    return mcp
+
+
+FastMCP.list_tools, server.build_server = _list_tools, _build_server
+
+sys.exit(main(["serve", str(root)]))

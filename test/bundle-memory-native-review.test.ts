@@ -79,7 +79,7 @@ import { reviewWriteOrigin } from '../extensions/bundle-memory/review-runner.js'
 import { LATE_PRIVACY_LINE, readBeforeWriteProtocolLines } from '../extensions/bundle-memory/review-runner.js';
 import { buildAtomicUnits, checkCutAt } from '../extensions/bundle-memory/cut-planner.js';
 import type { V1TimelineCredited, V1TimelineEntry } from '../extensions/bundle-memory/types.js';
-import { timelineFileKind, timelineFoldState } from '../extensions/bundle-memory/timeline-file.js';
+import { buildTimelineFile, timelineFileKind, timelineFoldState } from '../extensions/bundle-memory/timeline-file.js';
 import {
   V1_TIMELINE_PAGE_MAX_CHARS, V1_TIMELINE_PAGE_MAX_ENTRIES, V1_TIMELINE_TOOL, readV1Timeline, type V1TimelineReadSource,
 } from '../extensions/bundle-memory/timeline-read.js';
@@ -9709,6 +9709,129 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
       expect((h.strategy.getV1Timeline()[1] as V1TimelineCredited).writes.map((w) => w.path)).toEqual(['notes/meetings', writes[2]]);
     });
 
+    // Alter only the strategy's view of the synthetic rows, not their content or the compiled request.
+    function reviewRows(h: H, change: (rows: StoredMessage[]) => StoredMessage[]) {
+      type Context = Parameters<typeof h.strategy.tick>[0];
+      const st = h.strategy as unknown as { lastStrategyCtx: Context };
+      const ctx = st.lastStrategyCtx;
+      const messageStore = new Proxy(ctx.messageStore, {
+        get: (target, key) => key === 'getAll' ? () => change(target.getAll()) : Reflect.get(target, key),
+      });
+      st.lastStrategyCtx = { ...ctx, messageStore };
+      return st.lastStrategyCtx;
+    }
+
+    test('v1TimelineFiles: invalid start on no_change is credited without a page; only the timeline status reports why until the next credit', async () => {
+      const { h } = await timelineHarness({ v1Timeline: true, v1TimelineFiles: true, v1LatestTimelineEntry: true });
+      await realWake(h, 'Synthetic start');
+      const rows = h.cm.getAllMessages();
+      reviewRows(h, all => all.map(m => m.sequence === rows[0]!.sequence ? { ...m, timestamp: new Date(NaN) } : m));
+      h.scripted.completeReplies.push(noChange(NOTE));
+      const result = await h.strategy.triggerMemoryReview();
+      expect(result).toMatchObject({ ok: true, timelinePageMissing: 'invalid-start', gitCommit: null, handoff: NOTE,
+        confirmedWrites: { notesCreated: 0, notesUpdated: 0, coreCreated: 0, coreUpdated: 0 } });
+      expect(result).not.toHaveProperty('timelineEntry');
+      expect(result).not.toHaveProperty('timelinePageKept');
+      expect(h.review.writes).toEqual([]);
+      expect(h.strategy.getReviewedThroughSequence()).toBe(rows.at(-1)!.sequence);
+      expect(h.strategy.getV1Timeline()).toMatchObject([{ kind: 'credited', fromAt: null, writes: [] }]);
+      expect(h.strategy.getV1TimelineStatus()).toMatchObject({ timelinePageMissing: 'invalid-start', fault: null });
+      expect(JSON.stringify([h.notices, h.traces, h.strategy.getState(), h.strategy.getV1Timeline()])).not.toMatch(/invalid-start|timelinePageMissing/);
+
+      const next = await realWake(h, 'Another stretch');
+      expect(JSON.stringify(next.messages)).toContain('TIMELINE-ONE');
+      h.scripted.completeReplies.push(noChange());
+      const written = await h.strategy.triggerMemoryReview();
+      expect(written).toHaveProperty('timelineEntry');
+      expect(written).not.toHaveProperty('timelinePageMissing');
+      expect(h.review.writes).toHaveLength(1);
+      expect(h.strategy.getV1TimelineStatus()).not.toHaveProperty('timelinePageMissing');
+    });
+
+    test('v1TimelineFiles: invalid end leaves exactly one confirmed plan effect; the diagnostic does not survive a restart', async () => {
+      const { h, reopen } = await timelineHarness({ v1Timeline: true, v1TimelineFiles: true });
+      await realWake(h, 'Synthetic end');
+      const last = h.cm.getAllMessages().at(-1)!.sequence;
+      reviewRows(h, all => all.map(m => m.sequence === last ? { ...m, timestamp: new Date(NaN) } : m));
+      scriptNotePlan(h, 'notes/meetings');
+      const result = await h.strategy.triggerMemoryReview();
+      expect(result).toMatchObject({ ok: true, timelinePageMissing: 'invalid-end', reviewedThroughSequence: last,
+        confirmedWrites: { notesCreated: 0, notesUpdated: 1, coreCreated: 0, coreUpdated: 0 } });
+      expect(result).not.toHaveProperty('timelineEntry');
+      expect(result).not.toHaveProperty('timelinePageKept');
+      expect(h.review.writes.map(w => w.id)).toEqual(['notes/meetings']);
+      expect(storedJournal(h)).toBeNull();
+      expect(h.strategy.getV1Timeline()).toMatchObject([{ throughAt: null, writes: [{ path: 'notes/meetings' }] }]);
+      expect(h.strategy.getV1TimelineStatus()).toMatchObject({ timelinePageMissing: 'invalid-end' });
+      const cold = await reopen(h);
+      expect(cold.strategy.getReviewedThroughSequence()).toBe(last);
+      expect(cold.strategy.getV1TimelineStatus()).not.toHaveProperty('timelinePageMissing');
+      expect(cold.review.writes).toEqual([]);
+    });
+
+    for (const enabled of [true, false]) test(`v1TimelineFiles: missing times with files=${enabled}; disabled stays neutral`, async () => {
+      const { h } = await timelineHarness({ v1Timeline: true, v1TimelineFiles: enabled });
+      await realWake(h, 'Missing times');
+      reviewRows(h, all => all.map((m, i) => ({ ...m, timestamp: (i ? 'BAD-TIME-PRIVATE' : undefined) as never })));
+      h.scripted.completeReplies.push(noChange());
+      const result = await h.strategy.triggerMemoryReview();
+      expect(result.ok).toBe(true);
+      const status = h.strategy.getV1TimelineStatus();
+      if (enabled) {
+        expect(result).toHaveProperty('timelinePageMissing', 'invalid-start-and-end');
+        expect(status).toMatchObject({ timelinePageMissing: 'invalid-start-and-end' });
+      } else {
+        expect(result).not.toHaveProperty('timelinePageMissing');
+        expect(status).not.toHaveProperty('timelinePageMissing');
+      }
+      expect(JSON.stringify(status)).not.toContain('BAD-TIME-PRIVATE');
+      expect(h.review.writes).toEqual([]);
+    });
+
+    test('v1TimelineFiles: a failed credit does not publish a missing page as the last recorded Review', async () => {
+      const { h } = await timelineHarness({ v1Timeline: true, v1TimelineFiles: true });
+      await realWake(h, 'Cannot save');
+      const before = h.strategy.getReviewedThroughSequence();
+      reviewRows(h, all => all.map(m => ({ ...m, timestamp: new Date(NaN) })));
+      failingStateSaves(h, () => true);
+      h.scripted.completeReplies.push(noChange());
+      const result = await h.strategy.triggerMemoryReview();
+      expect(result.ok).toBe(false);
+      expect(result).not.toHaveProperty('timelinePageMissing');
+      expect(h.strategy.getReviewedThroughSequence()).toBe(before);
+      expect(h.strategy.getV1TimelineStatus()).not.toHaveProperty('timelinePageMissing');
+      expect(h.review.writes).toEqual([]);
+    });
+
+    test('v1TimelineFiles: a retry keeps the committed page across triggers; another same-second stretch gets its own ID', async () => {
+      const { h } = await timelineHarness({ v1Timeline: true, v1TimelineFiles: true });
+      const at = new Date('2026-12-01T10:00:00Z');
+      const sameSecond = (rows: StoredMessage[]) => rows.map(m => ({ ...m, timestamp: at }));
+      await realWake(h, 'First stretch');
+      const rows = reviewRows(h, sameSecond).messageStore.getAll();
+      const gen = h.strategy.getState().generations[0]!;
+      const row = (m: StoredMessage) => ({ sequence: m.sequence, id: String(m.id), at });
+      const prior = buildTimelineFile({ kind: 'idle', summary: 'Earlier attempt.', source: {
+        session: `${gen.tag}@${gen.activatedAt}`, branch: h.cm.currentBranch().name, first: row(rows[0]!), last: row(rows.at(-1)!),
+      } })!;
+      gitBundle(h);
+      landOnDisk(h, prior.path, prior.content, 'absent', 'synthetic');
+      h.scripted.completeReplies.push(noChange());
+      const kept = await h.strategy.triggerMemoryReview();
+      expect(kept).toMatchObject({ ok: true, timelinePageKept: prior.path, gitCommit: null });
+      expect(kept).not.toHaveProperty('timelinePageMissing');
+      expect(h.review.writes).toEqual([]);
+
+      await realWake(h, 'Second stretch');
+      reviewRows(h, sameSecond);
+      h.scripted.completeReplies.push(noChange());
+      const next = await h.strategy.triggerMemoryReview();
+      expect(next).toHaveProperty('timelineEntry');
+      expect(h.review.writes).toHaveLength(1);
+      expect(h.review.writes[0]!.id).toMatch(/20261201t100000z-to-20261201t100000z-manual-[0-9a-f]{12}$/);
+      expect(h.review.writes[0]!.id.slice(-12)).not.toBe(prior.path.slice(-12));
+    });
+
     test('v1TimelineFiles: a page the store refuses leaves the no_change uncredited', async () => {
       const { h, clock } = await timelineHarness({ v1Timeline: true, v1TimelineFiles: true });
       const outcomes = outcomesOf(h);
@@ -11161,6 +11284,20 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
         await h.fw.stop();
       }, 120_000);
     }
+
+    test('v1TimelineFiles: late no_change with a missing boundary reports an unavailable period instead of dating the page from an interior row', async () => {
+      const { h, clock, gap } = await gapScene({ ...LATE, v1TimelineFiles: true });
+      const frontier = h.strategy.getReviewedThroughSequence();
+      const before = h.review.writes.length;
+      const ctx = reviewRows(h, all => all.filter(m => m.sequence !== gap.fromSequence));
+      h.scripted.lateReplies.push(noChange());
+      clock.now += 130_000;
+      await h.strategy.tick(ctx);
+      expect(lateStatus(h).last).toMatchObject({ outcome: 'recorded' });
+      expect(h.strategy.getV1TimelineStatus()).toMatchObject({ timelinePageMissing: 'source-period-unavailable' });
+      expect(h.strategy.getReviewedThroughSequence()).toBe(frontier);
+      expect(h.review.writes).toHaveLength(before);
+    });
 
     test('v1IdleReview.fold: a Gap Review that changes nothing writes its record already folded, unless it carries a "For core:" part or is incomplete', async () => {
       const FILES = { ...LATE, v1TimelineFiles: true, v1IdleReview: { fold: true } };

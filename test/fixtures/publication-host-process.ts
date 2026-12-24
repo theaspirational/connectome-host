@@ -4,6 +4,7 @@
 // Commands are JSON lines on stdin, answers are lines that start with "@@" on stdout. No provider, no network.
 import { extensionRequestHooks, isolateWith } from '../bundle-memory-host.js';
 import { createInterface } from 'node:readline';
+import { existsSync, writeFileSync } from 'node:fs';
 import {
   AgentFramework, HistoryModule, resolveTimeZone, type Module, type ModuleContext, type ProcessEvent,
 } from '@animalabs/agent-framework';
@@ -26,6 +27,8 @@ const [, , recipePath, storeDir] = process.argv;
 const AGENT = 'PilotAgent';
 const MODEL = 'claude-haiku-5-5';
 const REVIEW = '[Memory Review: private pass]';
+/** Every Review of this start is the idle one (the product's early start), whose plan may also move and delete notes. */
+const IDLE_REVIEWS = process.env.PUBLICATION_HOST_IDLE_REVIEWS === '1';
 const LOOKUP = 'Private OKFy read-only lookup results';
 
 type Reply = (req: ProviderRequest) => ContentBlock[];
@@ -37,8 +40,12 @@ class ScriptedAdapter implements ProviderAdapter, DeclaresPrivateCompletionEvide
   /** An ordinary window at 75% of its limit, so that the v1 automatic start (70%) finds a Review due; a turn that a Review let go on is not. */
   full = true;
   ordinary = 0;
+  /** What an ordinary request is said to have used: 75% of the window, or, for idle Reviews, less than the 70% that ends idleness. */
+  readonly ordinaryTokens = IDLE_REVIEWS ? 30_000 : 45_000;
   readonly ordinaryReplies: Reply[] = [];
   readonly reviewReplies: Reply[] = [];
+  /** For each Review request, which of the test's turns (`say`) it showed the model. */
+  readonly asked: string[][] = [];
   [PRIVATE_COMPLETION_EVIDENCE](response: ProviderResponse): PrivateCompletionEvidence | undefined {
     return typeof response.providerStopReason === 'string' ? { protocol: 'anthropic-messages', token: response.providerStopReason } : undefined;
   }
@@ -49,15 +56,17 @@ class ScriptedAdapter implements ProviderAdapter, DeclaresPrivateCompletionEvide
     options?.onRequest?.(request);
     const review = JSON.stringify(request.messages).includes(REVIEW);
     if (review) this.reviews++; else this.ordinary++;
+    if (review) this.asked.push([...new Set(JSON.stringify(request.messages).match(/(?<=news about )notes\/[a-z]+/g) ?? [])]);
     const next = (review ? this.reviewReplies : this.ordinaryReplies).shift();
-    const content: ContentBlock[] = next ? next(request) : [{ type: 'text', text: 'Acknowledged.' }];
+    // Before an idle Review the resident says nothing: AF would answer a reply without a channel, and that row is unread input.
+    const content: ContentBlock[] = next ? next(request) : IDLE_REVIEWS && !review ? [{ type: 'text', text: ' ' }] : [{ type: 'text', text: 'Acknowledged.' }];
     content.forEach((b, i) => {
       if (b.type === 'text') callbacks.onChunk(b.text);
       callbacks.onContentBlock?.(i, b);
     });
     const stopReason = content.some(b => b.type === 'tool_use') ? 'tool_use' : 'end_turn';
     return { content, stopReason, providerStopReason: stopReason, // An ordinary window at 75% of its limit, so that the v1 automatic start (70%) finds a Review due.
-      usage: { inputTokens: review ? 10 : 45_000, outputTokens: 10 },
+      usage: { inputTokens: review ? 10 : this.ordinaryTokens, outputTokens: 10 },
       model: request.model, rawRequest: request, raw: {} } as ProviderResponse;
   }
 }
@@ -80,7 +89,9 @@ recipe.agent.provider = 'anthropic';
 recipe.agent.model = MODEL;
 const ext = recipe.extensions!['bundle-memory']!;
 ext.config = { ...ext.config, gitPublication: true, readBeforeWrite: { enabled: true },
-  nativeReview: { enabled: true, v1Window: true, v1AutoStart: true, startHeadroomTokens: 500_000 } };
+  nativeReview: { enabled: true, v1Window: true, v1AutoStart: true, startHeadroomTokens: 500_000,
+    ...(IDLE_REVIEWS ? { cacheTtlMs: 600_000, cacheTtlMarginMs: 1_000, v1EarlyStartPercent: 1, v1EarlyIdleMs: 200, v1IdleReview: { maxPlanUpdates: 8 } } : {}),
+    ...JSON.parse(process.env.PUBLICATION_HOST_NATIVE ?? '{}') as object } };
 const registry = await loadExtensions(recipe);
 const timeZone = resolveTimeZone(recipe.agent.timezone);
 const servers = mergeRecipeServers((recipe.mcpServers ?? {}) as unknown as Record<string, Record<string, unknown>>, [])
@@ -109,6 +120,11 @@ coordinator.recordNativeReviewPass = ((code: string, ...rest: never[]) => {
 const notices: string[] = [];
 const notice = coordinator.notice.bind(coordinator);
 coordinator.notice = (kind, message, data) => { notices.push(`${kind}: ${message}`); notice(kind, message, data); };
+/** Everything the coordinator tells the operator, also what does not go through `notice` (a stop and its end). */
+const ops: string[] = [];
+const told = coordinator as unknown as { notify(kind: string, agent: string, message: string, data?: unknown): void };
+const notify = told.notify.bind(coordinator);
+told.notify = (kind, agent, message, data) => { ops.push(`${kind}: ${message}`); notify(kind, agent, message, data); };
 const fw = await AgentFramework.create({
   storePath: storeDir!, membrane, maintenanceIntervalMs: Number(process.env.PUBLICATION_HOST_MAINTENANCE_MS ?? 0),
   errorPolicy: { maxRetries: 0, onInferenceError: () => ({ retry: false }) },
@@ -121,13 +137,63 @@ const cm = fw.getAgent(AGENT)!.getContextManager();
 history.bind(cm);
 fw.start();
 
+/**
+ * One point within a plan, once: right after the real strategy has stored the plan's record with exactly these statuses,
+ * and before anything else runs. `kill`: this Host ends there by SIGKILL. `stand`: it stands still, synchronously, until
+ * `<file>.go` exists (`<file>` says that it does), then goes on as it would have. Nothing it decides or stores is changed.
+ */
+let point: { statuses: string[]; act: 'kill' | 'stand'; file: string } | null = null;
+const ledgerAnswers: string[] = [];
+const journaled = strategy as unknown as { saveReviewWriteJournal(journal: { ops: Array<{ status: string }> } | null): void };
+const saveJournal = journaled.saveReviewWriteJournal.bind(strategy);
+journaled.saveReviewWriteJournal = journal => {
+  saveJournal(journal);
+  if (!point || journal?.ops.map(op => op.status).join() !== point.statuses.join()) return;
+  const { act, file } = point;
+  point = null;
+  if (act === 'stand') {
+    // From here on only: what OKFy answers when the Host asks about the ledger ahead of the send.
+    const client = coordinator.reviewMemory!.publications!;
+    const ledger = client.ledger;
+    client.ledger = async () => {
+      const answer = await ledger();
+      ledgerAnswers.push(`${answer.state}: ${answer.reason}`);
+      return answer;
+    };
+  }
+  writeFileSync(file, act);
+  if (act === 'kill') process.kill(process.pid, 'SIGKILL');
+  while (!existsSync(`${file}.go`)) Bun.sleepSync(5);
+};
+
 type Shown = { id: string; exists: boolean; sha256?: string; content?: string };
-interface Update { path: string; content: string }
-/** The model of one Review pass: it reads each page it will write, then plans from what it was shown. */
+/** A page to write or, in an idle Review, one to move whole. */
+type Update = { path: string; content: string } | { path: string; destination: string };
+/** The end of the unreviewed stretch whose stored time a Review cannot read (the row itself is there), or null. */
+let untimed: 'start' | 'end' | null = null;
+type Rows = { getAll(): Array<{ sequence: number }> };
+const passes = strategy as unknown as { startReviewPass(mode: string, ctx: { messageStore: Rows }, ...rest: unknown[]): unknown };
+const startReviewPass = passes.startReviewPass.bind(strategy);
+passes.startReviewPass = (mode, ctx, ...rest) => startReviewPass(mode, untimed === null ? ctx : { ...ctx, messageStore: new Proxy(ctx.messageStore, {
+  get: (target, key) => {
+    const value = Reflect.get(target, key);
+    if (key !== 'getAll') return typeof value === 'function' ? value.bind(target) : value;
+    return () => {
+      const rows = target.getAll();
+      const at = untimed === 'end' ? rows.at(-1) : rows.find(m => m.sequence > strategy.getReviewedThroughSequence());
+      return rows.map(m => m === at ? { ...m, timestamp: new Date(NaN) } : m);
+    };
+  },
+}) }, ...rest);
+/** The model of one Review pass: it reads each page it will write, then plans from what it was shown. No updates: nothing durable. */
 function script(updates: Update[]) {
+  if (updates.length === 0) {
+    adapter.reviewReplies.push(() => [{ type: 'text', text: JSON.stringify({ action: 'no_change', summary: 'Nothing durable.', candidates: [] }) }]);
+    return;
+  }
   adapter.reviewReplies.push(
     () => [{ type: 'text', text: JSON.stringify({ action: 'lookup', summary: 'read', candidates: ['fictional'],
-      queries: [{ text: 'fictional harbor' }], shows: updates.map(u => u.path) }) }],
+      queries: [{ text: 'fictional harbor' }], shows: updates.flatMap(u => 'destination' in u ? [u.path, u.destination] : [u.path]) }) }],
     req => {
       const texts = req.messages.flatMap(m => Array.isArray(m.content) ? m.content : [])
         .map(b => b && typeof b === 'object' && 'text' in b ? String((b as { text: unknown }).text) : '');
@@ -135,6 +201,7 @@ function script(updates: Update[]) {
       const { shows } = JSON.parse(last.slice(last.indexOf('{'))) as { shows: Shown[] };
       return [{ type: 'text', text: JSON.stringify({ action: 'plan', summary: 'write', candidates: ['fictional'], updates: updates.map(u => {
         const shown = shows.find(s => s.id === u.path)!;
+        if ('destination' in u) return { ...u, mode: 'move', baseSha256: shown.sha256 };
         return shown.exists ? { ...u, mode: 'update', baseSha256: shown.sha256 } : { ...u, mode: 'create', baseSha256: 'absent' };
       }) }) }];
     },
@@ -149,14 +216,19 @@ const observe = () => {
     outstanding: journal.outstanding().length, fault: journal.fault,
     stop: coordinator.getUnreconciledWrite(), planHeld: (state.reviewWriteJournal ?? null) !== null, paused: coordinator.isOrdinaryTurnsPaused(),
     reviewed: state.reviewedThroughSequence, gaps: state.v1Gaps ?? [], last: cm.getAllMessages().at(-1)?.sequence ?? 0,
+    plan: state.reviewWriteJournal?.ops.map(op => ({ operationId: op.operationId, conceptId: op.conceptId, status: op.status })) ?? [],
+    ledgerAnswers, ops, asked: adapter.asked,
     pending: state.pendingGeneration, active: state.activeGeneration, writer: coordinator.reviewWriterIdentity(),
-    assessment: strategy.getLastNativeAssessment(),
+    assessment: strategy.getLastNativeAssessment(), timeline: strategy.getV1TimelineStatus(), entries: strategy.getV1Timeline(),
     rows: cm.getAllMessages().map(m => `${m.sequence} ${m.participant} ${JSON.stringify(m.content).slice(0, 90)}`), reader: isolated.servers[0],
   };
 };
 const commands: Record<string, (c: any) => Promise<unknown>> = {
+  /** Arms `point`. */
+  at: async ({ statuses, act, file }) => { point = { statuses, act, file }; return null; },
   /** What the model says in the next Review, whoever starts it: for a Host whose AF timer runs (PUBLICATION_HOST_MAINTENANCE_MS). */
   arm: async ({ updates }) => { script(updates); return null; },
+  untime: async ({ at }) => { untimed = at; return null; },
   say: async ({ text }) => { adapter.full = true; fw.pushEvent({ type: 'external-message', source: 'test', content: text } as unknown as ProcessEvent); await fw.runUntilIdle(); return observe(); },
   /** One maintenance tick, as the framework's timer makes it, with what the model says if a Review starts. */
   tick: async ({ updates }) => { if (updates) script(updates); adapter.full = false; await fw.maintenanceTick(); return observe(); },
@@ -172,6 +244,13 @@ const commands: Record<string, (c: any) => Promise<unknown>> = {
   reconcile: async () => {
     const hold = strategy.describeReviewWriteHold()!;
     return strategy.reconcileReviewWriteHold({ agentName: hold.agentName, bundleDnaSha256: hold.bundleDnaSha256, operationId: hold.openOperationId! });
+  },
+  /** Records as another version of this extension left them in the store, for the next start to find. */
+  forge: async ({ records }) => {
+    const { store, type } = coordinator.publications as unknown as { store: { appendJson(type: string, value: unknown): void; sync(): void }; type: string };
+    for (const record of records) store.appendJson(type, record);
+    store.sync();
+    return null;
   },
   observe: async () => observe(),
   stop: async () => { await fw.stop(); return null; },

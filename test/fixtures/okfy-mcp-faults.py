@@ -4,8 +4,8 @@
 wrapped only to stop before or after them. Only the private publication connection is armed. The fault file is
 JSON {at, act, hostPid, seconds}; it is removed when it is used and `<fault file>.hit` says so.
 act: `child` this process ends; `host` the Host process ends first, then this one; `orphan` the Host process ends
-and this one goes on after `seconds`; `stall` only waits. Ends are SIGKILL: no handler, flush or close runs.
-`hostPid` 0 is the parent. On any other connection only `propose-row` is armed: the append of the ledger row stops
+and this one goes on after `seconds`; `stall` only waits; `wait` waits until `<fault file>.go` exists, a minute at most. Ends are SIGKILL: no handler, flush or close runs.
+`hostPid` 0 is the parent. `<fault file>.calls` gets a line for each call that opens, publishes or settles something. On any other connection only `propose-row` is armed: the append of the ledger row stops
 after `bytes` bytes, and this process ends there.
 """
 import json
@@ -35,6 +35,9 @@ def at(point):
     if act in ("host", "child"):
         os.kill(os.getpid(), signal.SIGKILL)
     time.sleep(fault.get("seconds", 0))
+    end = time.monotonic() + 60
+    while act == "wait" and not Path(f"{FAULT}.go").exists() and time.monotonic() < end:
+        time.sleep(0.01)
 
 
 def around(owner, name, before=None, after=None, when=lambda *a: True):
@@ -52,7 +55,7 @@ def around(owner, name, before=None, after=None, when=lambda *a: True):
 
 
 if "OKFY_PUBLICATION_SCRATCH" in os.environ:
-    from okfy import publication
+    from okfy import plan, publication
     from okfy_mcp import publication_host
 
     record = publication_host.StdioHost.record
@@ -63,6 +66,33 @@ if "OKFY_PUBLICATION_SCRATCH" in os.environ:
         record(self, intent)
         at(f"after-{which}")
     publication_host.StdioHost.record = recorded
+    ready, step = publication_host.StdioHost.ready, plan.Plan._step
+
+    def readied(self, announcement):
+        at("before-ready")
+        attempt = ready(self, announcement)
+        at("after-ready")
+        return attempt
+
+    def stepped(self, *args):
+        out = step(self, *args)
+        at(f"step-{len(self.steps)}")       # staged, and not answered yet
+        return out
+    publication_host.StdioHost.ready, plan.Plan._step = readied, stepped
+
+    def called(owner, name):
+        real = getattr(owner, name)
+
+        def wrapped(*args, **kw):
+            with open(f"{FAULT}.calls", "a") as calls:
+                calls.write(f"{name}\n")
+            at(f"before-{name}")
+            return real(*args, **kw)
+        setattr(owner, name, wrapped)
+    for name in ("recover", "status", "reconcile"):
+        called(publication, name)
+    for name in ("begin", "publish", "discard"):
+        called(publication_host.Plans, name)
     around(publication, "_transaction", after="after-refs", when=lambda b, lock, message, *r: message.startswith("okfy publish"))
     around(publication, "_forward", after="page-forwarded", when=lambda b, intent, rel: rel not in ("log.md", "meta/memory.jsonl"))
     around(publication, "_forward_index", before="files-forwarded", after="index-forwarded")

@@ -295,6 +295,56 @@ describe('gitPublication under context pressure', () => {
     expect([okfy.writes, commits(), h.adapter.late]).toEqual([1, 2, 0]);
   }, 60_000);
 
+  // `credited` false: published, but another live core was met, so the later proof credits nothing and the last saved Review is still the earlier one.
+  for (const { paged, credited, name } of [
+    { paged: true, credited: true, name: 'a plan with its page, credited by its later proof: the reason an earlier Review left is not told of it' },
+    { paged: false, credited: true, name: 'a plan without its page, credited by its later proof: the reason an earlier Review left is not told of it' },
+    { paged: true, credited: false, name: 'a published plan whose stop is lifted without credit: the reason stays the one of the last saved Review' },
+  ]) {
+    test(`v1TimelineFiles: ${name}`, async () => {
+      mkdirSync(join(bundle, 'meta'), { recursive: true });
+      writeFileSync(join(bundle, 'meta/extraction-plan.md'), '---\ntype: Meta\ntypes:\n- Memory\n- timeline\n---\nSynthetic.\n');
+      git(['add', '-A']);
+      git(['commit', '-qm', 'Synthetic: declare the timeline type']);
+      const h = await boot({ v1TimelineFiles: true });
+      // What a Review is given alone: no stored time can be read, as long as `untimed`.
+      let untimed = true;
+      type Rows = { getAll(): object[] };
+      const st = h.strategy as unknown as { startReviewPass(mode: string, ctx: { messageStore: Rows }, ...rest: unknown[]): unknown };
+      const startReviewPass = st.startReviewPass.bind(h.strategy);
+      st.startReviewPass = (mode, ctx, ...rest) => startReviewPass(mode, !untimed ? ctx : { ...ctx, messageStore: new Proxy(ctx.messageStore, {
+        get: (target, key) => {
+          const value = Reflect.get(target, key);
+          return key === 'getAll' ? () => target.getAll().map(m => ({ ...m, timestamp: new Date(NaN) }))
+            : typeof value === 'function' ? value.bind(target) : value;
+        } }) }, ...rest);
+      const missing = () => h.strategy.getV1TimelineStatus().timelinePageMissing;
+      await h.say('SMALL: a first question.');
+      expect(await reviews(h)).toMatchObject({ ok: true, timelinePageMissing: 'invalid-start-and-end' });
+      expect(missing()).toBe('invalid-start-and-end');
+
+      untimed = !paged;
+      const { from, through } = await interrupted(h, [credited ? 'after-refs' : 'core-drifts']); // one publication, with or without the page
+      expect(h.gaps()).toMatchObject([{ fromSequence: from, throughSequence: through, cause: credited ? 'publication-unsettled' : 'uncertain-write' }]);
+      // Not settled: the last saved Review is still the first one, and nothing more is credited.
+      expect([missing(), h.credited().length]).toEqual(['invalid-start-and-end', 1]);
+      if (!credited) git(['checkout', '-q', 'HEAD', '--', 'core']);
+      await settles(h);
+      await passes();
+      expect([okfy.writes, commits()]).toEqual([1, 3]);
+      expect(h.errors).toEqual([]);
+      if (!credited) {
+        expect([missing(), h.credited().length, h.gaps().length]).toEqual(['invalid-start-and-end', 1, 1]);
+        return;
+      }
+      expect(h.credited()).toHaveLength(2);
+      const { writes, late } = h.credited()[1]!;
+      expect(late).toMatchObject({ settled: true });
+      expect(writes.map(w => w.path.replace(/^notes\/timeline\/.*/, 'the page'))).toEqual(paged ? ['notes/a', 'the page'] : ['notes/a']);
+      expect(missing()).toBeUndefined();
+    }, 60_000);
+  }
+
   test('nothing moves while there is room; under pressure only the plan\'s own stretch is credited later, the rows after it stay a gap', async () => {
     const h = await boot();
     await h.say(long('HISTORY'));

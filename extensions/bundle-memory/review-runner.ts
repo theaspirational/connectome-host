@@ -157,10 +157,10 @@ export interface RunMemoryReviewOptions {
    * one new timeline page for its stretch (timeline-file.ts), as the last write of its own plan. Its kind is
    * `writeOrigin.trigger`'s, its period the stored times of the rows from `writeOrigin.fromSequence` (or
    * the first reviewed row) through the reviewed frontier. A page whose times cannot be read is not built,
-   * and the pass goes on as without it. `session` and `branch` key the page's ID to the state and branch the
-   * stretch belongs to (TimelineSource). Before the plan's first write the page is admitted (admitTimelinePage): an ID
-   * OKFy takes, the type declared, and no other page where it goes; the page an earlier attempt wrote for the
-   * same source is kept as it is and not written again.
+   * and the pass goes on as without it, reporting `timelinePageMissing`. `session` and `branch` key the page's ID
+   * to the stretch's state and branch (TimelineSource). Before the plan's first write the page is admitted
+   * (admitTimelinePage): an ID OKFy takes, the type declared, and no other page where it goes; the page an
+   * earlier attempt wrote for the same source is kept as it is and not written again.
    */
   timelineFile?: { session: string; branch: string };
   /**
@@ -299,6 +299,8 @@ export interface NativeReviewPassOptions {
   hold?: PrivatePassHold;
 }
 
+export type TimelinePageMissingReason = 'source-period-unavailable' | 'invalid-start' | 'invalid-end' | 'invalid-start-and-end';
+
 export interface MemoryReviewOutcome {
   ok: true;
   /** Late pass only (nativeReview.v1GapReview): the refusal (a fixed code) the pass's one corrective round answered. */
@@ -313,12 +315,13 @@ export interface MemoryReviewOutcome {
   needWake?: true;
   /**
    * nativeReview.v1TimelineFiles: the timeline page this pass wrote and had confirmed, as the window after it
-   * shows it (TimelineFile.entry). Absent: no page was written (one an earlier attempt wrote for the same source
-   * was kept: `timelinePageKept`).
+   * shows it (TimelineFile.entry). Absent when disabled, kept (`timelinePageKept`) or missing (`timelinePageMissing`).
    */
   timelineEntry?: string;
   /** nativeReview.v1TimelineFiles: the page an earlier attempt wrote for this pass's source, kept and not written again. */
   timelinePageKept?: string;
+  /** A page was requested but its source period was unusable. Not a write, a kept page or a credit failure. */
+  timelinePageMissing?: TimelinePageMissingReason;
   /** Native: the refusal (a fixed code) the pass's one corrective round answered. */
   nativeCorrection?: string;
   /** nativeReview.compaction: each fold of the pass's private tail (figures and fixed words only). */
@@ -2749,7 +2752,7 @@ function buildDetailedTranscriptProvenance(reviewableMessages: readonly StoredMe
   return reviewableMessages.map((m) => {
     const ts =
       m.timestamp instanceof Date
-        ? m.timestamp.toISOString()
+        ? m.timestamp.toJSON() ?? undefined // Invalid Date: untimed, not a reason to lose the plan.
         : typeof m.timestamp === 'string' && m.timestamp
           ? m.timestamp
           : undefined;
@@ -3899,27 +3902,31 @@ async function runReadBeforeWriteReview(params: {
   // Validate one plan against this pass's own reads and apply it. Every
   // update is checked before the first write; a refusal of the first write
   // with nothing landed is reported through `zeroEffectRefusal`.
-  // nativeReview.v1TimelineFiles: the Host's own page for this pass's stretch, or null (not asked, or the
-  // stretch's times are not readable). Created at a path no Review names: a create with no base.
+  // nativeReview.v1TimelineFiles: distinguish not requested from a missing page. Keep the reason local to
+  // this decision: a refused plan can still be corrected and only the final outcome should carry it.
   const timelinePages = new WeakMap<ConfirmedReviewWrite, { entry: string; sourceIds: readonly string[] }>();
   // `changed`: false for a pass that writes nothing but this page. With v1IdleReview.fold its page is written already
   // folded, unless Idle must still weigh it (timelineRecordNeedsFold); without fold every page is `folded: false`.
-  const timelinePage = (decision: { summary: string; handoff?: string; incomplete?: true; idleWork?: true }, changed = true): ConfirmedReviewWrite | null => {
-    if (!options.timelineFile) return null;
+  const timelinePage = (decision: { summary: string; handoff?: string; incomplete?: true; idleWork?: true }, changed = true):
+      { page: ConfirmedReviewWrite | null; timelinePageMissing?: TimelinePageMissingReason } => {
+    if (!options.timelineFile) return { page: null };
     const through = options.writeOrigin?.throughSequence ?? maxSafeSequence;
     const from = options.writeOrigin?.fromSequence ?? reviewableMessages[0]?.sequence;
-    if (from === undefined || from > through) return null;
-    const rows = options.messages.filter((m) => m.sequence >= from && m.sequence <= through);
-    const sourceRow = (m: StoredMessage | undefined): TimelineSourceRow | null => {
-      const at: unknown = m?.timestamp;
+    // Never substitute an interior row's time or identity for a missing boundary.
+    const start = options.messages.find(m => m.sequence === from);
+    const end = options.messages.find(m => m.sequence === through);
+    if (!start || !end || start.sequence > end.sequence) return { page: null, timelinePageMissing: 'source-period-unavailable' };
+    const sourceRow = (m: StoredMessage): TimelineSourceRow | null => {
+      const at: unknown = m.timestamp;
       const date = at instanceof Date ? at : typeof at === 'string' || typeof at === 'number' ? new Date(at) : null;
-      return m && date && Number.isFinite(date.getTime()) ? { sequence: m.sequence, id: String(m.id), at: date } : null;
+      return date && Number.isFinite(date.getTime()) ? { sequence: m.sequence, id: String(m.id), at: date } : null;
     };
-    const first = sourceRow(rows[0]);
-    const last = sourceRow(rows.at(-1));
+    const first = sourceRow(start);
+    const last = sourceRow(end);
     if (!first || !last) {
-      console.warn('[bundle-memory] v1 timeline page not written: the stretch has no readable stored time');
-      return null;
+      const timelinePageMissing = first ? 'invalid-end' : last ? 'invalid-start' : 'invalid-start-and-end';
+      console.warn('[bundle-memory] v1 timeline page not written: cannot read both source times');
+      return { page: null, timelinePageMissing };
     }
     const source = { session: options.timelineFile.session, branch: options.timelineFile.branch, first, last };
     const kind = timelineFileKind(options.writeOrigin?.trigger ?? 'unknown');
@@ -3934,10 +3941,10 @@ async function runReadBeforeWriteReview(params: {
       ...(decision.handoff !== undefined ? { handoff: decision.handoff } : {}),
       ...(foldedAtOnce ? { folded: true as const } : {}),
     });
-    if (!page) return null;
+    if (!page) return { page: null, timelinePageMissing: 'source-period-unavailable' };
     const write: ConfirmedReviewWrite = { path: page.path, mode: 'create', content: page.content, base: 'absent' };
     timelinePages.set(write, { entry: page.entry, sourceIds: timelineSourceIds(source) });
-    return write;
+    return { page: write };
   };
 
   // nativeReview.v1TimelineFiles: the page is checked before the plan's first write, so that a page the store would
@@ -4923,7 +4930,7 @@ async function runReadBeforeWriteReview(params: {
       if (step.action === 'no_change') {
         // nativeReview.v1TimelineFiles: a no_change still writes its stretch's page, as a plan of that one
         // write; nothing is credited unless it is confirmed.
-        const page = timelinePage(step, false);
+        const { page, ...timelineOutcome } = timelinePage(step, false);
         if (page) {
           const written = await executePlan([], {}, page);
           if (!written.ok) return written;
@@ -4938,6 +4945,7 @@ async function runReadBeforeWriteReview(params: {
         }
         return {
           ok: true,
+          ...timelineOutcome,
           reviewedThroughSequence: maxSafeSequence,
           pendingGeneration: coordinator.getPendingGeneration(),
           reviewedCount: reviewableMessages.length,
@@ -5104,7 +5112,7 @@ async function runReadBeforeWriteReview(params: {
             'Read-before-write required: candidate durable facts were identified without searching existing notes via okfy_query',
         };
       }
-      const page = timelinePage(step, false);
+      const { page, ...timelineOutcome } = timelinePage(step, false);
       if (page) {
         // nativeReview.v1TimelineFiles: the page is this pass's one write (its gate runs before it).
         const written = await executePlan([], {}, page);
@@ -5129,6 +5137,7 @@ async function runReadBeforeWriteReview(params: {
       }
       return {
         ok: true,
+        ...timelineOutcome,
         reviewedThroughSequence: maxSafeSequence,
         pendingGeneration: coordinator.getPendingGeneration(),
         reviewedCount: reviewableMessages.length,
@@ -5220,7 +5229,8 @@ async function runReadBeforeWriteReview(params: {
 
     // The scope check above bounded the plan and refused same-plan duplicates.
     const refusal: { value?: ZeroEffectWriteRefusal } = {};
-    const applied = await executePlan(step.updates, refusal, timelinePage(step), step.deletes ?? [], step.moves ?? [], step.folded ?? []);
+    const { page, ...timelineOutcome } = timelinePage(step);
+    const applied = await executePlan(step.updates, refusal, page, step.deletes ?? [], step.moves ?? [], step.folded ?? []);
     if (native && !applied.ok && refusal.value) {
       // An explicit OKFy refusal before any effect, of a kind the resident
       // can mend in its own text, gets the pass's one correction: the
@@ -5244,6 +5254,7 @@ async function runReadBeforeWriteReview(params: {
     }
     return {
       ...applied,
+      ...timelineOutcome,
       summary: step.summary,
       ...(step.handoff !== undefined ? { handoff: step.handoff } : {}),
       ...(step.needWake ? { needWake: true as const } : {}),
@@ -5388,7 +5399,7 @@ export async function runMemoryReview(
   const sharedNote = pending?.sharedNote ?? currentGen.sharedNote;
 
   const transcriptLines = (options.late ? [] : reviewableMessages).map((m, idx) => {
-    const ts = m.timestamp instanceof Date ? m.timestamp.toISOString() : String(m.timestamp ?? '');
+    const ts = m.timestamp instanceof Date ? m.timestamp.toJSON() ?? '' : String(m.timestamp ?? '');
     // Preserve the recorded channel as context, not as an authorization claim.
     const external = m.metadata?.external as {channelId?: unknown} | undefined;
     const channel = external?.channelId ?? m.metadata?.channelId;
