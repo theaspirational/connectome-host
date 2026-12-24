@@ -224,6 +224,14 @@ describe('bounded Review evidence.ref (offline)', () => {
     for (const [name, text] of Object.entries(cases)) {
       expect({ name, view: reviewProvenanceView(text) }).toEqual({ name, view: { text, compacted: null } });
     }
+    // A plain scalar PyYAML folded is still recognised; a second evidence key after one is still refused.
+    const folded = base.replace('title: Harbor roster', "title: Harbor roster for the crew of\n  'Pier Seven' and [the tea page](tea.md)");
+    expect(folded).not.toBe(base);
+    expect(reviewProvenanceView(folded).compacted).not.toBeNull();
+    for (const second of ['evidence: other', '"evidence": other']) {
+      const text = folded.replace(`\n---\n${body}`, `\n${second}\n---\n${body}`);
+      expect(reviewProvenanceView(text)).toEqual({ text, compacted: null });
+    }
   });
 });
 

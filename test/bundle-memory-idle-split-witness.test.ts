@@ -5,6 +5,7 @@ import './bundle-memory-host.js';
 import { afterEach, beforeEach, describe, expect, test } from 'bun:test';
 import { readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { dirname, join, posix } from 'node:path';
+import { noteBytes } from '../extensions/bundle-memory/note-size.js';
 import { doc, HAS_OKFY, HostLost, lines, makeWorld, type Host, type Seen, type World } from './fixtures/publication-world.js';
 
 const PAGE = 'notes/harbor';
@@ -238,6 +239,50 @@ describe.skipIf(!HAS_OKFY)('Idle split of an oversized note, real Host, Chronicl
     seen = await host.settled() as Observed;
     console.log(`next pass: outcomes ${JSON.stringify(seen.outcomes)}; listed over both passes ${JSON.stringify(seen.oversized)}`);
     // Each line once: a second list naming a split page would have added a line.
+    expect([...seen.oversized].sort()).toEqual(first);
+    expect(seen).toMatchObject({ outcomes: ['credited', 'credited'], stop: null, planHeld: false });
+    expect(bodyOf(w.read(`${TIDES}.md`))).toBe(bodyOf(changed));
+    await host.stop();
+  }, 180_000);
+
+  test('a long description that OKFy folds over lines does not make the added fields count', async () => {
+    // Plain one-line descriptions as planned; the fold puts a quote or a link at the start of the second stored line.
+    const described = (name: string, then: string, body: string) =>
+      doc(name, body).replace('description: Synthetic.', `description: ${`Fictional ${name} chart `.padEnd(70, 'x')} ${then} and no one else.`);
+    const moved = MOVED.join('\n');
+    const after = described('harbor', "'Pier Seven' by night", KEPT_BODY);
+    const added = described('harbor-tides', '[Pier Seven](tea.md) by day', moved);
+    const limit = Math.max(Buffer.byteLength(after), Buffer.byteLength(added)) + 90;
+    // The control: its own text is over the limit, under a folded description too.
+    const reef = 'notes/reef';
+    w.seed({ [reef]: 'Fictional reef.' });
+    writeFileSync(join(w.bundle, `${reef}.md`), described('reef', "'Pier Seven' at dusk",
+      Array.from({ length: 80 }, (_, n) => `Fictional reef record ${n + 1}: 🪸 coral.`).join('\n')));
+    w.git('commit', '--no-verify', '-qam', 'Synthetic reef');
+    w.env.PUBLICATION_HOST_NATIVE = JSON.stringify({ ...JSON.parse(w.env.PUBLICATION_HOST_NATIVE!), maxNoteBytes: limit });
+    const listed = (id: string) => `- ${id}: ${noteBytes(w.read(`${id}.md`))} bytes`;
+    const first = [`- ${PAGE}: ${Buffer.byteLength(BEFORE)} bytes`, listed(reef)].sort();
+
+    const host = await w.startHost({ idle: true });
+    let seen = await w.review(host, 'harbor', [{ path: PAGE, content: after }, { path: TIDES, content: added }]) as Observed;
+    expect(seen).toMatchObject({ outcomes: ['credited'], stop: null, planHeld: false });
+    expect([...seen.oversized].sort()).toEqual(first);
+    const stored = [w.read(`${PAGE}.md`), w.read(`${TIDES}.md`)];
+    expect(stored[0]).toMatch(/^description: .*\n  'Pier Seven' by night/m);
+    expect(stored[1]).toMatch(/^description: .*\n  \[Pier Seven\]\(tea\.md\) by day/m);
+    console.log(`folded, limit ${limit}: planned ${[after, added].map(t => Buffer.byteLength(t))}, on disk ${stored.map(t => Buffer.byteLength(t))}, ` +
+      `counted ${stored.map(noteBytes)}`);
+    for (const text of stored) expect(Buffer.byteLength(text)).toBeGreaterThan(limit);
+    // Counted: the planned page and the 2 bytes of its one fold.
+    expect(stored.map(noteBytes)).toEqual([after, added].map(t => Buffer.byteLength(t) + 2));
+
+    const changed = stored[1]!.replace('06:10', '06:20');
+    await host.send('arm', { updates: [{ path: TIDES, content: changed }], skipped: { page: reef, reason: 'Synthetic control.' } });
+    await host.say('again');
+    await host.reviewed(2);
+    seen = await host.settled() as Observed;
+    console.log(`next pass: listed over both passes ${JSON.stringify(seen.oversized)}`);
+    // The next list names the control again and neither split page: each line once.
     expect([...seen.oversized].sort()).toEqual(first);
     expect(seen).toMatchObject({ outcomes: ['credited', 'credited'], stop: null, planHeld: false });
     expect(bodyOf(w.read(`${TIDES}.md`))).toBe(bodyOf(changed));

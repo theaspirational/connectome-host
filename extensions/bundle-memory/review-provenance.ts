@@ -234,6 +234,12 @@ const UNSAFE_FRONTMATTER_CHAR = /[\t\r\u0085\u2028\u2029\ufeff]/;
  * writes only empty flow collections, never anchors a tree it dumps once,
  * and a mapping it dumps cannot repeat a key); pinned OKFy's own reader
  * refuses a duplicate key outright.
+ *
+ * PyYAML folds a long plain scalar at a space, so a continuation line may
+ * start with anything (`'Pier Seven'`, `[a link](a.md)`). A line indented
+ * past the key (or `-`) of the plain scalar above it is that scalar's text.
+ * PyYAML never folds in a blank line, and a plain scalar holds no `: `, ` #`
+ * or final `:`, so such a line that does, or starts with `#`, gives null.
  */
 export function emittedTopLevelKeys(lines: readonly string[]): { key: string; line: number }[] | null {
   const keys: { key: string; line: number }[] = [];
@@ -242,6 +248,8 @@ export function emittedTopLevelKeys(lines: readonly string[]): { key: string; li
   // Whether the last top-level key has an empty value, the one place
   // PyYAML writes a column-0 sequence item (`tags:` then `- a`).
   let topItems = false;
+  // The column a plain scalar's continuation lines are indented past, -1 when none may follow.
+  let plainIndent = -1;
   for (let n = 0; n < lines.length; n++) {
     const line = lines[n]!;
     if (open) {
@@ -253,9 +261,18 @@ export function emittedTopLevelKeys(lines: readonly string[]): { key: string; li
       if (line.slice(end).trim() !== '') return null;
       continue;
     }
-    if (line === '') continue;
+    if (line === '') {
+      plainIndent = -1;
+      continue;
+    }
     let pos = 0;
     while (line[pos] === ' ') pos++;
+    if (plainIndent !== -1 && pos > plainIndent) {
+      const text = line.slice(pos);
+      if (text.startsWith('#') || /: |:$| #/.test(text) || UNSAFE_FRONTMATTER_CHAR.test(text)) return null;
+      continue;
+    }
+    plainIndent = -1;
     if (pos === 0) {
       const top = TOP_LEVEL_PLAIN_KEY.exec(line);
       if (top) {
@@ -268,11 +285,15 @@ export function emittedTopLevelKeys(lines: readonly string[]): { key: string; li
       }
     }
     // Sequence item indicators (`- `, `- - `), as PyYAML writes them.
+    let dash = -1;
     while (line.startsWith('- ', pos) || (line[pos] === '-' && pos === line.length - 1)) {
+      dash = pos;
       pos += 2;
       while (line[pos] === ' ') pos++;
     }
     let value = line.slice(pos);
+    // The column of what holds a plain scalar on this line: its key, else its sequence item's `-`.
+    let holder = pos;
     if (value.startsWith("'") || value.startsWith('"')) {
       // A quoted key (`'a: b': x`) or a quoted scalar.
       const quote = value[0] as "'" | '"';
@@ -290,7 +311,9 @@ export function emittedTopLevelKeys(lines: readonly string[]): { key: string; li
       // its line or an indented continuation.
       if (/^[?[{|>&*!%@`#]/.test(value) && value !== '[]' && value !== '{}') return null;
       const sep = value.indexOf(': ');
-      value = sep === -1 ? '' : value.slice(sep + 2);
+      if (sep !== -1) value = value.slice(sep + 2);
+      else if (dash !== -1 && !value.endsWith(':')) holder = dash;
+      else value = '';
     }
     value = value.replace(/^ +/, '');
     if (value.startsWith("'") || value.startsWith('"')) {
@@ -304,6 +327,8 @@ export function emittedTopLevelKeys(lines: readonly string[]): { key: string; li
       // Flow collections, block scalars, anchors, aliases, tags, comments, a
       // second key on the line: not what PyYAML writes for OKFy metadata.
       return null;
+    } else if (value !== '' && value !== '[]' && value !== '{}' && !value.includes(' #')) {
+      plainIndent = holder;
     }
   }
   return open ? null : keys;

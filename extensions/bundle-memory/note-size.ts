@@ -8,7 +8,10 @@
  * - `generated:` with `by` and `at` and nothing else;
  * - `evidence:` of `kind: external-source` whose `ref` is this Host's Review provenance (compact or legacy form).
  * Every other byte counts: other keys, other evidence, body lines that look like these, and all of a frontmatter
- * outside the subset OKFy writes (emittedTopLevelKeys). It changes no page and no hash.
+ * outside the subset OKFy writes (emittedTopLevelKeys). That includes the bytes OKFy's formatting adds: each fold of
+ * a long line adds 2 (a description planned in a 1670-byte page and folded once counts 1672). The idle list reads only
+ * a bounded head (BundleStore.conceptHead), so a page whose frontmatter does not close within it counts at its size on
+ * disk. It changes no page and no hash.
  */
 import {
   MAX_REVIEW_EVIDENCE_REF_CHARS, REVIEW_PROVENANCE_NS, decodeSingleQuoted, emittedTopLevelKeys, parseLegacyReviewProvenanceRef,

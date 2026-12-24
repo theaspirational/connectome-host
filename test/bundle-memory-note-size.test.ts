@@ -42,6 +42,31 @@ describe('noteBytes', () => {
     for (const text of [BODY, page(OKF_ID).replaceAll('\n', '\r\n'), `---\n${OKF_ID}`]) expect(noteBytes(text)).toBe(size(text));
   });
 
+  test('a long plain scalar folded as PyYAML writes it does not make the added fields count', () => {
+    const added = GENERATED + OKF_ID + EVIDENCE;
+    for (const folded of [
+      "  'Pier Seven' by night.", '  [Pier Seven](tea.md) by day.', '  "Pier Seven" by day.', "  'Pier Seven", '  - and more.',
+      '  {one} & *two* | > ! % @ `three` ?', "  the crew of the\n  'Pier Seven' by night.", '  evidence:kind and a#b.',
+    ]) for (const own of [
+      `note: Fictional notes for the crew of\n${folded}\n`,
+      `aliases:\n- Fictional notes for the crew of\n${folded}\n`,
+      `origin:\n  note: Fictional notes for the crew of\n  ${folded.replaceAll('\n', '\n  ')}\n`,
+      `origin:\n- note: Fictional notes for the crew of\n  ${folded.replaceAll('\n', '\n  ')}\n  by: hand\n`,
+    ]) expect(okfyAddedBytes(page(own + added))).toBe(size(added));
+    // A continuation under an added field is not the block OKFy writes: that field counts.
+    expect(okfyAddedBytes(page(`${OKF_ID}  more\n`))).toBe(0);
+  });
+
+  test('what PyYAML would not fold that way leaves the whole frontmatter counted', () => {
+    const open = 'note: Fictional notes for the crew of\n';
+    for (const own of [
+      `${open}  evidence:\n`, `${open}  kind: external-source\n`, `${open}  # comment\n`, `${open}  text # comment\n`,
+      `${open}'Pier Seven' by night.\n`, `${open}\n  'Pier Seven' by night.\n`, `${open}  Pier Seven.\nokf_id: harbor\n`,
+      `${open}  Pier Seven.\nnote: again\n`, `origin:\n  note: Fictional\n  'Pier Seven' by night.\n`,
+      'note: []\n  \'Pier Seven\' by night.\n',
+    ]) expect(okfyAddedBytes(page(own + OKF_ID))).toBe(0);
+  });
+
   test('the plan check and its shrink comparison count the same way', () => {
     const stored = page(GENERATED + OKF_ID + EVIDENCE);
     const limit = size(page());
