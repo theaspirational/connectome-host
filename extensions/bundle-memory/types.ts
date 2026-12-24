@@ -2191,7 +2191,7 @@ export interface ReviewWriteHoldView {
     attempt: string;
     /** `opened`: no intent was announced. */
     phase: 'opened' | 'intent' | 'pending' | 'diverged' | 'settled' | 'fenced';
-    evidence: 'not-asked' | 'no-answer' | 'mixed' | 'uncertain';
+    evidence: 'not-asked' | 'no-answer' | 'mixed' | 'uncertain' | 'old-version';
     contradiction?: string;
     /** Leftover Git lock files, relative to the Git directory. The Host removes none. */
     locks: string[];

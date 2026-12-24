@@ -206,7 +206,8 @@ const SYNTHETIC_ADDRESS_TOKEN = 'synthetic-admission-check';
 export function isolateOrdinaryConnector(
   server: McplServerConfig,
   kind: OrdinaryConnectorKind,
-  protectedRoots: { bundleRoot: string; storePath: string },
+  /** `scratch`: OKFy's private clones of the memory (gitPublication). */
+  protectedRoots: { bundleRoot: string; storePath: string; scratch?: string },
 ): McplServerConfig {
   const refuse = (reason: string): never => {
     throw new Error(`bundle-memory does not support this pilot configuration: ordinary ${kind} connector "${server.id}" ${reason}`);
@@ -234,13 +235,14 @@ export function isolateOrdinaryConnector(
   const env = server.env ?? {};
   const bundle = canonical(resolve(protectedRoots.bundleRoot));
   const store = canonical(resolve(protectedRoots.storePath));
+  const { scratch } = protectedRoots;
   const protectedPath = (value: string) => {
     const path = canonical(value);
-    return within(path, bundle) || within(path, store);
+    return within(path, bundle) || within(path, store) || (scratch !== undefined && within(path, scratch));
   };
   for (const value of [server.command, ...(server.args ?? []), ...Object.values(env)]) {
     if (typeof value !== 'string' || !isAbsolute(value)) continue;
-    if (protectedPath(value)) refuse('must not name a path inside the bundle or the Host session store');
+    if (protectedPath(value)) refuse('must not name a path inside the bundle or the Host session store, or in the private clones of its publications');
   }
   if (kind === 'shell') {
     const args = server.args ?? [];

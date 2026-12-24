@@ -2583,18 +2583,16 @@ async function publishReviewPlan(params: Parameters<typeof applyConfirmedReviewW
   let index = 0;
   let plan: ReviewWritePlan | undefined;
 
-  /** The hold of a plan whose effect, or whose record, is not settled. */
+  /** The hold of a plan whose effect, or whose record, is not settled. Durable only where its record is saved as such. */
   const held = (cause: ReviewWriteHoldReason, reason: string, unknown: boolean): MemoryReviewFailure => {
-    if (unknown) {
-      if (journal.ops[0]!.status === 'planned') journal.ops[0]!.status = 'uncertain';
-      journal.state = 'blocked';
-      journal.blockedReason = cause;
-    }
-    // Where the save fails, the record made before the publication stands.
-    if (unknown) save(journal);
+    if (unknown && journal.ops[0]!.status === 'planned') journal.ops[0]!.status = 'uncertain';
+    journal.state = 'blocked';
+    journal.blockedReason = cause;
+    const sink = options.writeJournal;
+    const durable = sink !== undefined && save(journal);
     const halted = coordinator.recordUnreconciledWrite({
       conceptId: journal.ops[0]!.conceptId, operationId: journal.ops[0]!.operationId,
-      reviewedThroughSequence: options.reviewedThroughSequence, anchor: options.anchor, durable: true, cause,
+      reviewedThroughSequence: options.reviewedThroughSequence, anchor: options.anchor, ...(sink ? { durable, cause } : {}),
     });
     return { ok: false, reason, writeOutcome: unknown ? 'unknown' : 'partial', conceptId: halted.conceptId,
       ...(halted.operationId ? { operationId: halted.operationId } : {}) };

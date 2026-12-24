@@ -7,6 +7,8 @@
  * What OKFy's MCP adapter must do, and only when it is started with
  * `OKFY_PUBLICATION_SCRATCH` (an absolute private directory of mode 0700 outside the bundle, the same after a restart):
  *
+ *  0. `okfy_plan_begin` first removes each clone of this bundle that a killed process left there, and none that somebody
+ *     still holds by its lock. It refuses a ledger that a killed client left in the middle of a row.
  *  1. Every change is a step of one open plan, and a plan is published as one
  *     commit (publication-plan.ts). There is no write outside a plan on this
  *     connection. One plan at a time.
@@ -49,7 +51,7 @@
  *
  * No request is kept or sent again: recovery needs the stored intent only.
  */
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import type { McplServerConnection } from '@animalabs/agent-framework';
 import { MEMORY_LEDGER, type BundleStore } from './bundle-store.js';
 import { OkfyWriteRefusedError } from './okfy.js';
@@ -68,10 +70,12 @@ export const PUBLICATION_SCRATCH_ENV = 'OKFY_PUBLICATION_SCRATCH';
 export type PublicationJournalSource = () => PublicationJournal | null;
 
 /**
- * Asked ahead of every publication: the code of what in the ledger stands against it, after OKFy settled what it can, or null.
+ * Asked ahead of every plan and again ahead of its publication: the code of what in the ledger stands against it, after OKFy settled what it can, or null.
  * Another OKFy client may have been killed in the middle of a row since the last look, also during this Review.
  */
 export type LedgerBeforeWrite = () => Promise<string | null>;
+
+export const ledgerStandsText = (code: string): string => `the memory ledger stands against a publication (${code}); nothing was sent`;
 
 /** What a Review client that publishes by Git refs offers the reconciliation. */
 export interface PublicationClient {
@@ -90,6 +94,11 @@ export interface PublicationClient {
    * what it did; look again (`ledger`) before anything is asked again, also the same.
    */
   reconcile(expected: PublicationLedger): Promise<LedgerReconciliation | 'refused'>;
+  /**
+   * Once for this client, and only where a clone is there: have OKFy remove what killed processes left in its private
+   * directory. OKFy does that at the start of a plan, so an empty one is begun and discarded. Never rejects.
+   */
+  removeLeftClones?(): Promise<void>;
 }
 
 /** What OKFy did to the ledger, and what it names as not recorded: a path and a status, never any text. */
@@ -278,6 +287,7 @@ export function linkPublications(
   listTools: () => Promise<unknown>,
   journalOf: PublicationJournalSource,
   ledgerBeforeWrite: LedgerBeforeWrite = async () => null,
+  clonesLeft: () => boolean = () => false,
 ): { openPlan(planId: string, input: Fields): Promise<PublicationPlan>; ledgerBeforePublication: LedgerBeforeWrite; client: PublicationClient } {
   const supported = async () => okfyTakesPublication(await listTools());
   /** The one plan of this connection that may still be published. */
@@ -318,6 +328,18 @@ export function linkPublications(
   });
   connection.ready();
 
+  const ledgerBeforePublication = () => ledgerBeforeWrite().catch(() => 'ledger-unknown');
+  const plansOn = { call: callTool, journal: journalOf, lost: () => { lost = true; } };
+  /** Its plan has OKFy's review lock: whatever else of this client needs the lock, or a plan, waits for it. */
+  let cleaning: Promise<void> | undefined;
+  const callLocked = async (tool: string, input: Fields) => { await cleaning; return callTool(tool, input); };
+  const removeLeftClones = async (): Promise<void> => {
+    try {
+      if (!clonesLeft() || !await supported()) return;
+      await (await PublicationPlan.begin(randomUUID(), { actor: 'memory-review/1' }, plansOn)).discard();
+    } catch { /* refused, or the client is lost: the next plan or the next client does it */ }
+  };
+
   const openPlan = async (planId: string, input: Fields): Promise<PublicationPlan> => {
     const refused = (why: string) => new OkfyWriteRefusedError(planId, `${why}; nothing was sent`);
     if (!journalOf()) throw refused('the memory store is not open');
@@ -328,22 +350,28 @@ export function linkPublications(
       throw refused('OKFy could not be asked for its tools');
     }
     if (!takes) throw refused('the connected OKFy does not publish by Git refs');
-    return current = await PublicationPlan.begin(planId, input, { call: callTool, journal: journalOf, lost: () => { lost = true; } });
+    // One plan at a time on this connection.
+    await cleaning;
+    // OKFy refuses the plan itself, not only its publication, over what a killed client left in the ledger.
+    const stands = await ledgerBeforePublication();
+    if (stands !== null) throw new OkfyWriteRefusedError(planId, ledgerStandsText(stands));
+    return current = await PublicationPlan.begin(planId, input, plansOn);
   };
 
   return {
     openPlan,
-    ledgerBeforePublication: () => ledgerBeforeWrite().catch(() => 'ledger-unknown'),
+    ledgerBeforePublication,
     client: {
+      removeLeftClones: () => cleaning ??= removeLeftClones(),
       supported,
       lost: () => lost,
-      recover: async intent => JSON.parse(await callTool(PUBLICATION_RECOVER_TOOL, { intent })) as unknown,
-      status: async intent => JSON.parse(await callTool(PUBLICATION_STATUS_TOOL, { intent })) as unknown,
-      ledger: async () => readPublicationLedger(JSON.parse(await callTool(PUBLICATION_LEDGER_TOOL, {}))),
+      recover: async intent => JSON.parse(await callLocked(PUBLICATION_RECOVER_TOOL, { intent })) as unknown,
+      status: async intent => JSON.parse(await callLocked(PUBLICATION_STATUS_TOOL, { intent })) as unknown,
+      ledger: async () => readPublicationLedger(JSON.parse(await callLocked(PUBLICATION_LEDGER_TOOL, {}))),
       reconcile: async expected => {
         let answer: string;
         try {
-          answer = await callTool(PUBLICATION_RECONCILE_TOOL, { expected });
+          answer = await callLocked(PUBLICATION_RECONCILE_TOOL, { expected });
         } catch (err) {
           // The child may still be at work on it: drained and replaced before anything is asked again.
           lost = true;

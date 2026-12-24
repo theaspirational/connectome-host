@@ -4,6 +4,7 @@ import { fileURLToPath } from 'node:url';
 import { globMatch, type McplServerConfig } from '@animalabs/agent-framework';
 import type { HostRecipe as Recipe } from './host-api.js';
 import { ordinaryMemoryTools, READ_MAIN } from './notes-scope.js';
+import { publicationScratchPath } from './okfy.js';
 import { PUBLICATION_SCRATCH_ENV } from './publication-link.js';
 import { isolateOrdinaryConnector, type ResolvedOrdinaryConnectors } from './ordinary-connectors.js';
 
@@ -119,7 +120,8 @@ export function isolateMemoryTools(
       Object.getPrototypeOf(sourceMeta) === Object.prototype &&
       Reflect.ownKeys(sourceMeta).length === 1 && Object.hasOwn(sourceMeta, 'external') &&
       (sourceMeta as { external: unknown }).external === true;
-    return isolateOrdinaryConnector(cookMarker ? runtime : other, kind, { bundleRoot: root, storePath: store });
+    return isolateOrdinaryConnector(cookMarker ? runtime : other, kind, {
+      bundleRoot: root, storePath: store, ...(readMain ? { scratch: publicationScratchPath(root) } : {}) });
   });
   // Validated prefixes are literal (no "-"), so two meet (AF prefixesMeet) only
   // when equal: one connector's tools would be offered under another's names.

@@ -173,9 +173,13 @@ describe('nothing published', () => {
   test('a ledger only its owner can settle: the plan is given up unsent, and Review stops with that reason until it is gone', async () => {
     const h = await start();
     const at = w.head();
-    appendFileSync(join(w.bundle, 'meta/memory.jsonl'), '{"event": "forged"}\n');
-    expect(await h.review(plan())).toMatchObject({ ok: false });
-    expect([called('okfy_plan_publish'), called('okfy_plan_discard'), h.plan()]).toEqual([0, 1, null]);
+    const forge = () => appendFileSync(join(w.bundle, 'meta/memory.jsonl'), '{"event": "forged"}\n');
+    // Met while the plan is staged, by the look ahead of its publication.
+    expect(await h.review(plan(), { revalidateBeforeWrite: () => { forge(); return { ok: true }; } })).toMatchObject({ ok: false });
+    expect([called('okfy_plan_begin'), called('okfy_plan_publish'), called('okfy_plan_discard'), h.plan()]).toEqual([1, 0, 1, null]);
+    // Met before: no plan is begun, and nobody asks for an attempt.
+    expect(await h.review(plan())).toMatchObject({ ok: false, reason: expect.stringContaining('(ledger-invalid); nothing was sent') });
+    expect([called('okfy_plan_begin'), asked('ready').length, h.attempts(), h.plan()]).toEqual([1, 0, [], null]);
     await h.look();
     expect(h.coordinator.getUnreconciledWrite()).toMatchObject({ publication: 'ledger-invalid' });
     writeFileSync(join(w.bundle, 'meta/memory.jsonl'), '');
@@ -355,6 +359,42 @@ describe('a Host that is killed', () => {
     const ledger = readFileSync(join(w.bundle, 'meta/memory.jsonl'), 'utf8');
     expect([ledger.endsWith(row), ledger.split(row).length]).toEqual([true, 2]);
     expect(w.git('show', 'main:meta/memory.jsonl')).not.toContain('fictional');
+  }, 30_000);
+});
+
+describe('a stop is told as durable only where its record is', () => {
+  const writes = () => [create('notes/a', 'A.')];
+  test('saved, not saved, and with no journal at all', async () => {
+    const h = await start();
+    const inner = h.strategy as unknown as { saveReviewWriteJournal(j: unknown): void };
+    w.faults('after-refs');
+    // No journal (a Review that is not native): the stop is this process's alone, and no record is made up for it.
+    expect(await h.review(writes(), { writeJournal: undefined })).toMatchObject({ ok: false, writeOutcome: 'unknown', conceptId: 'notes/a' });
+    const alone = h.coordinator.getUnreconciledWrite()!;
+    expect([alone.durable, alone.cause, h.plan()]).toEqual([undefined, undefined, null]);
+    expect(h.notices.at(-1)).toContain('in-memory stop only');
+    await h.stop();
+    // The publication itself has its attempt in Chronicle, and the next Host settles it.
+    const next = await start();
+    await next.look();
+    expect([next.held(), next.journal.held(), w.exists('notes/a')]).toEqual([false, [], true]);
+    await next.stop();
+    const at = await start();
+    const save = (at.strategy as unknown as typeof inner);
+    w.faults('after-refs');
+    expect(await at.review([create('notes/b', 'B.')], { writeJournal: { save: (j) => {
+      if ((j as { state?: string } | null)?.state === 'blocked') throw new Error('fixture: disk');
+      save.saveReviewWriteJournal(j);
+    } } })).toMatchObject({ ok: false, writeOutcome: 'unknown' });
+    const unsaved = at.coordinator.getUnreconciledWrite()!;
+    expect([unsaved.durable, unsaved.cause]).toEqual([undefined, 'uncertain-effect']);
+    expect(at.notices.at(-1)).toContain('in-memory stop only');
+    await at.look();
+    expect(at.held()).toBe(false);
+    w.faults('after-refs');
+    expect(await at.review([create('notes/c', 'C.')])).toMatchObject({ ok: false, writeOutcome: 'unknown' });
+    expect([at.coordinator.getUnreconciledWrite()!.durable, at.plan()!.state, at.plan()!.blockedReason]).toEqual([true, 'blocked', 'uncertain-effect']);
+    expect(at.notices.at(-1)).toContain('recorded durably');
   }, 30_000);
 });
 

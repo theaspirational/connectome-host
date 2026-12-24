@@ -1,9 +1,11 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { lstatSync, mkdirSync } from 'node:fs';
+import { closeSync, constants, fchmodSync, fstatSync, lstatSync, mkdirSync, openSync, readdirSync, realpathSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join, sep } from 'node:path';
 import { McplServerConnection, McplUnreapedLaunchError, type McplServerConfig } from '@animalabs/agent-framework';
 import { noteId } from './notes-scope.js';
 import {
-  linkPublications, PUBLICATION_SCRATCH_ENV, type LedgerBeforeWrite, type PublicationClient, type PublicationJournalSource,
+  ledgerStandsText, linkPublications, PUBLICATION_SCRATCH_ENV, type LedgerBeforeWrite, type PublicationClient, type PublicationJournalSource,
 } from './publication-link.js';
 import { AnswerCheckError, type PublicationPlan, type StagedCorePage } from './publication-plan.js';
 import type { ReviewProvenanceEntry, SharedNote } from './types.js';
@@ -781,7 +783,7 @@ function reviewWritePlan(plan: PublicationPlan, ledgerBeforePublication: LedgerB
     },
     publish: async (authorize, opened) => {
       const stands = await ledgerBeforePublication();
-      if (stands !== null) throw new OkfyWriteRefusedError(plan.id, `the memory ledger stands against a publication (${stands}); nothing was sent`);
+      if (stands !== null) throw new OkfyWriteRefusedError(plan.id, ledgerStandsText(stands));
       try {
         return await plan.publish(authorize, opened);
       } catch (err) {
@@ -853,28 +855,61 @@ export interface ReviewMemory {
 export async function openReviewMemory(config: McplServerConfig, publications?: ReviewPublications): Promise<ReviewMemory> {
   if (!publications) return connectReviewMemory(config);
   const { scratch } = publications;
-  // Parents too: the session store may be new. An existing directory is taken as it is, or not at all.
-  mkdirSync(scratch, { recursive: true, mode: 0o700 });
-  const found = lstatSync(scratch);
-  if (!found.isDirectory() || found.uid !== process.getuid?.() || (found.mode & 0o7777) !== 0o700) {
-    throw new Error('the scratch directory of memory publications must be a directory of this user with mode 0700');
-  }
+  preparePublicationScratch(scratch);
   return connectReviewMemory({
     ...config, allowHostCommands: true, env: { ...config.env, [PUBLICATION_SCRATCH_ENV]: scratch },
   }, publications);
 }
+
+/**
+ * OKFy's private directory for the clones of one bundle's open plans, in the system's temporary directory: a clone holds the
+ * whole memory and is worth nothing afterwards, so it is not in the session store, which is backed up. The same path for the
+ * same user and bundle after every restart.
+ */
+export function publicationScratchPath(bundlePath: string): string {
+  const [bundle, temp] = [realpathSync(bundlePath), realpathSync(tmpdir())];
+  if (temp === bundle || temp.startsWith(bundle + sep)) throw new Error('the system\'s temporary directory is inside the bundle');
+  return join(temp, `okfy-publication-${process.getuid?.() ?? 'user'}-${digest(bundle).slice(0, 32)}`);
+}
+
+/** Make the directory, or take the one that is there as it is; one that is not this user's own with mode 0700 is refused, never changed. */
+function preparePublicationScratch(scratch: string): void {
+  let made = true;
+  try {
+    mkdirSync(scratch, { mode: 0o700 });
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code !== 'EEXIST') throw err;
+    made = false;
+  }
+  if (made) {
+    // A parent with setgid hands that bit on. Taken off the directory just made, through its own descriptor.
+    const fd = openSync(scratch, constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW);
+    try {
+      if (fstatSync(fd).uid === process.getuid?.()) fchmodSync(fd, 0o700);
+    } finally {
+      closeSync(fd);
+    }
+  }
+  const found = lstatSync(scratch);
+  if (!found.isDirectory() || found.uid !== process.getuid?.() || (found.mode & 0o7777) !== 0o700) {
+    throw new Error(`the scratch directory of memory publications must be a directory of this user with mode 0700: ${scratch}`);
+  }
+}
+
+/** Whether a clone of OKFy's naming is there. Whose it is, and whether somebody works in it, only OKFy says. */
+const clonesLeft = (scratch: string): boolean => readdirSync(scratch).some(name => /^okfy-plan-[0-9a-f]{32}$/.test(name));
 
 /** `gitPublication`: what a Review client needs to publish. */
 export interface ReviewPublications {
   /** Where the attempts are recorded. */
   journal: PublicationJournalSource;
   /**
-   * OKFy's private directory for the clones of open plans: absolute, outside the bundle, made here with mode 0700 when it
-   * is not there. The same one after every restart, and never emptied here: a clone that a killed child left is removed by
-   * the next one, which proves that it is of this bundle and that nobody works in it.
+   * OKFy's private directory for the clones of open plans (publicationScratchPath): absolute, outside the bundle, made here
+   * with mode 0700 when it is not there. The same one after every restart, and never emptied here: a clone that a killed
+   * child left is removed by OKFy (PublicationClient.removeLeftClones), which proves that nobody works in it.
    */
   scratch: string;
-  /** Asked ahead of each publication. */
+  /** Asked ahead of each plan, and again ahead of its publication. */
   ledgerBeforeWrite?: LedgerBeforeWrite;
 }
 
@@ -902,7 +937,7 @@ async function connectReviewMemory(config: McplServerConfig, publications?: Revi
   });
   // With publications there is no other way to write: an OKFy without them is refused, never written to directly.
   const link = publications && linkPublications(connection, callAny,
-    listTools, publications?.journal, publications?.ledgerBeforeWrite);
+    listTools, publications.journal, publications.ledgerBeforeWrite, () => clonesLeft(publications.scratch));
   const callWrite: CallTool = link
     ? async (_tool, input) => { throw new OkfyWriteRefusedError(String(input.operation_id), 'over Git publication a change is a step of a plan; nothing was sent'); }
     : callTool;

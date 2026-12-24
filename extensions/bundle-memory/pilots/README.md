@@ -676,9 +676,14 @@ Only when OKFy holds its writer lock with the finished commit does the Host ask 
 more whether the Review may write, and open the one attempt of the plan. Until then
 nothing is durable or live, so a refusal, a moved branch, a withdrawal or a killed
 process leaves the old memory, holds nothing, and the stretch is reviewed again.
-The private clones are in `okfy-publication` in the Host's session store: one directory
-with mode 0700, the same after every restart, from which OKFy itself removes what a
-killed child left. Do not make it readable to others; it holds copies of the memory.
+The private clones are in the system's temporary directory (`TMPDIR`), not in the session
+store and so not in its backup: `okfy-publication-<uid>-<digest of the bundle path>`, one
+directory with mode 0700 for this user and bundle, the same after every restart. The Host
+makes it, and refuses one that is a link, another user's or open to others; it never
+changes such a one. Once publications are settled after a start, OKFy itself removes the
+clones that a killed process left there, and none whose lock is still held. The clones are
+copies of the memory. Before each plan, and again before it is published, the Host has OKFy
+settle a ledger row that a killed client left incomplete.
 
 The hold of an interrupted publication is then reconciled by the Host
 itself, at start, before each Review, and again with a growing pause, by the same checks; a child that

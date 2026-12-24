@@ -5219,6 +5219,11 @@ export class BundleMemoryStrategy implements ContextStrategy {
         if (this.publicationsHeldCode !== null && !this.coordinator.hasUnreconciledWrite()) {
           this.coordinator.notice('bundle-publication-held-clear', 'Memory Review writes may go on; nothing was sent again');
         }
+        // Everything is settled: a clone that a killed child or Host left holds the memory and is needed by nobody. Not
+        // waited for here; the next plan of this client waits for it.
+        if (!this.coordinator.hasUnreconciledWrite() && !this.activeReviewPromise && !this.coordinator.isStopped()) {
+          void this.coordinator.reviewMemory?.publications?.removeLeftClones?.();
+        }
       } else {
         const { delayMs } = this.publicationRetry;
         this.publicationRetry = { at: this.now() + delayMs, delayMs: Math.min(delayMs * 2, MAX_PUBLICATION_RETRY_MS) };
