@@ -412,6 +412,9 @@ describe.skipIf(!HAS_OKFY)('an interrupted publication, real Host, Chronicle, OK
       if (lands) expect(locked()).toBe(false);
       seen = await host.write(page('five'));
       expect(seen.outcomes).toEqual(['credited']);
+      // That write itself took the lock, so the late child has none. The Host's own OKFy takes it again for a moment, to look
+      // at the ledger after the Review: it is free once that look is over.
+      for (const end = Date.now() + 2_000; locked() && Date.now() < end;) await Bun.sleep(50);
       expect(locked()).toBe(false);
       expect(seen.attempts).toHaveLength(5);
       expect(seen.attempts[3]).toMatchObject(lands ? { intent: { phase: 'settled', outcome: 'published' } } : { withdrawn: true, because: 'lost', intent: null });
