@@ -412,10 +412,11 @@ describe.skipIf(!HAS_OKFY)('an interrupted publication, real Host, Chronicle, OK
       if (lands) expect(locked()).toBe(false);
       seen = await host.write(page('five'));
       expect(seen.outcomes).toEqual(['credited']);
-      // That write itself took the lock, so the late child has none. The Host's own OKFy takes it again for a moment, to look
-      // at the ledger after the Review: it is free once that look is over.
-      for (const end = Date.now() + 2_000; locked() && Date.now() < end;) await Bun.sleep(50);
-      expect(locked()).toBe(false);
+      // That write itself took the lock, so the late child has none. The Host's own OKFy takes it again, for moments, to look
+      // at the ledger after the Review: between those, or after them, it is seen free. Once is enough, and is asked only once.
+      let free = !locked();
+      for (const end = Date.now() + 2_000; !free && Date.now() < end; free = !locked()) await Bun.sleep(50);
+      expect(free).toBe(true);
       expect(seen.attempts).toHaveLength(5);
       expect(seen.attempts[3]).toMatchObject(lands ? { intent: { phase: 'settled', outcome: 'published' } } : { withdrawn: true, because: 'lost', intent: null });
       const ops = coherent(from, lands ? 5 : 4, ['notes/five', ...(lands ? ['notes/four'] : [])]);
