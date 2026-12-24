@@ -20,7 +20,8 @@
   again ahead of the plan's publication, and there waits up to 5 seconds for a
   client that is only busy. OKFy's private clones are in the system's temporary
   directory, one directory with mode 0700 for each user and bundle and not in the
-  session store; after a start OKFy removes those that a killed process left. A
+  session store; after a start OKFy removes those that a killed process left. The
+  Host makes the directory again before a plan if it was cleaned away meanwhile. A
   Review that was withdrawn during that wait does not send the write. A write that
   still meets such a row stops its plan; if OKFy says so by its code
   (`E_PUBLICATION_LEDGER_UNREADABLE`, which 1cb44a8a does not have yet), the Host

@@ -679,8 +679,12 @@ process leaves the old memory, holds nothing, and the stretch is reviewed again.
 The private clones are in the system's temporary directory (`TMPDIR`), not in the session
 store and so not in its backup: `okfy-publication-<uid>-<digest of the bundle path>`, one
 directory with mode 0700 for this user and bundle, the same after every restart. The Host
-makes it, and refuses one that is a link, another user's or open to others; it never
-changes such a one. Once publications are settled after a start, OKFy itself removes the
+makes it at the start, and again before a plan if it is gone by then, and refuses one that
+is a link, another user's or open to others; it never changes such a one. The clone goes
+with its plan. The directory itself stays, empty: another process of this user may be about
+to use it, and no lock would tell. If it is lost while a plan is staged, nothing is
+published or credited and the stretch is reviewed again; once an attempt is open, only the
+attempt and OKFy's evidence say what became of it. Once publications are settled after a start, OKFy itself removes the
 clones that a killed process left there, and none whose lock is still held. The clones are
 copies of the memory. Before each plan, and again before it is published, the Host has OKFy
 settle a ledger row that a killed client left incomplete.

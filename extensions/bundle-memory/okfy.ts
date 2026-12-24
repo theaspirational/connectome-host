@@ -872,7 +872,15 @@ export function publicationScratchPath(bundlePath: string): string {
   return join(temp, `okfy-publication-${process.getuid?.() ?? 'user'}-${digest(bundle).slice(0, 32)}`);
 }
 
-/** Make the directory, or take the one that is there as it is; one that is not this user's own with mode 0700 is refused, never changed. */
+/**
+ * Make the directory, or take the one that is there as it is; one that is not this user's own with mode 0700 is refused, never
+ * changed. Asked when a client is opened and again ahead of each plan, because whoever cleans the temporary directory may take
+ * an idle one away. It says nothing about any plan: what became of one, only its attempt and OKFy tell.
+ *
+ * The empty directory stays after a plan; OKFy removed the clone itself. Emptiness is no proof that nobody is about to use
+ * it: another Host or OKFy of this user looks at it when it starts and at each `begin`, before it has any lock, and makes its
+ * clone only afterwards. An rmdir in between would end that one's plan or start, and no lock covers both.
+ */
 function preparePublicationScratch(scratch: string): void {
   let made = true;
   try {
@@ -905,7 +913,7 @@ export interface ReviewPublications {
   journal: PublicationJournalSource;
   /**
    * OKFy's private directory for the clones of open plans (publicationScratchPath): absolute, outside the bundle, made here
-   * with mode 0700 when it is not there. The same one after every restart, and never emptied here: a clone that a killed
+   * with mode 0700 when it is not there, also between two plans. The same one after every restart, and never emptied or removed here: a clone that a killed
    * child left is removed by OKFy (PublicationClient.removeLeftClones), which proves that nobody works in it.
    */
   scratch: string;
@@ -937,7 +945,8 @@ async function connectReviewMemory(config: McplServerConfig, publications?: Revi
   });
   // With publications there is no other way to write: an OKFy without them is refused, never written to directly.
   const link = publications && linkPublications(connection, callAny,
-    listTools, publications.journal, publications.ledgerBeforeWrite, () => clonesLeft(publications.scratch));
+    listTools, publications.journal, publications.ledgerBeforeWrite, () => clonesLeft(publications.scratch),
+    () => preparePublicationScratch(publications.scratch));
   const callWrite: CallTool = link
     ? async (_tool, input) => { throw new OkfyWriteRefusedError(String(input.operation_id), 'over Git publication a change is a step of a plan; nothing was sent'); }
     : callTool;

@@ -280,6 +280,7 @@ export function okfyTakesPublication(tools: unknown): boolean {
 /**
  * Bind one Review client. `openPlan` is the only way to change anything over it (PublicationPlan); it, and every call of
  * the plan before its publication, throws OkfyWriteRefusedError where it fails: nothing was published.
+ * `prepareScratch`: makes OKFy's private directory where it is gone, ahead of each plan, and throws over one that is not to be used.
  */
 export function linkPublications(
   connection: Pick<McplServerConnection, 'on' | 'ready'>,
@@ -288,6 +289,7 @@ export function linkPublications(
   journalOf: PublicationJournalSource,
   ledgerBeforeWrite: LedgerBeforeWrite = async () => null,
   clonesLeft: () => boolean = () => false,
+  prepareScratch: () => void = () => {},
 ): { openPlan(planId: string, input: Fields): Promise<PublicationPlan>; ledgerBeforePublication: LedgerBeforeWrite; client: PublicationClient } {
   const supported = async () => okfyTakesPublication(await listTools());
   /** The one plan of this connection that may still be published. */
@@ -355,6 +357,12 @@ export function linkPublications(
     // OKFy refuses the plan itself, not only its publication, over what a killed client left in the ledger.
     const stands = await ledgerBeforePublication();
     if (stands !== null) throw new OkfyWriteRefusedError(planId, ledgerStandsText(stands));
+    // Last, with nothing awaited before the plan is sent: a temporary directory is cleaned while the Host runs.
+    try {
+      prepareScratch();
+    } catch (err) {
+      throw refused(err instanceof Error ? err.message : String(err));
+    }
     return current = await PublicationPlan.begin(planId, input, plansOn);
   };
 
