@@ -176,6 +176,13 @@ function saveState(h: { strategy: unknown }, change: (raw: Record<string, unknow
 
 const HAS_SHARED_ROUND = typeof (AgentFramework.prototype as unknown as { openPrivateMainRound?: unknown }).openPrivateMainRound === 'function';
 
+/** Gives a stretch new recovery tries, and keeps the gaps' retry accounts. */
+function dropTries(raw: Record<string, unknown>): void {
+  const gaps = (raw.v1Recovery as { gaps?: unknown } | undefined)?.gaps;
+  if (gaps) raw.v1Recovery = { gaps };
+  else delete raw.v1Recovery;
+}
+
 type Json = Record<string, unknown>;
 const dirs: string[] = [];
 const frameworks: AgentFramework[] = [];
@@ -1238,6 +1245,21 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
     bundleGit(h.dir, 'init', '-q', '-b', 'main');
     bundleGit(h.dir, 'add', '-A');
     bundleGit(h.dir, 'commit', '-q', '-m', 'synthetic baseline');
+  }
+  /** An OKFy bundle's history that proves a gap untouched: one ordinary Review commit before it was recorded. */
+  function provenBundle(h: Awaited<ReturnType<typeof harness>>, gap: { fromSequence: number; recordedAt: string }) {
+    if (existsSync(join(h.dir, 'bundle/.git'))) return;
+    gitBundle(h);
+    // The Host's clock of a test may stand near the epoch, so the date is given in seconds.
+    const at = `@${Math.floor(Date.parse(gap.recordedAt) / 1000) - 1} +0000`;
+    execFileSync('git', ['-C', join(h.dir, 'bundle'), 'commit', '-q', '--allow-empty', '-m', 'memory(manual): write: notes/meetings', '-m',
+      `Okfy-Operation: synthetic-anchor\nOkfy-Review-Seq: 0-${gap.fromSequence - 1}`], {
+      env: {
+        PATH: process.env.PATH ?? '', GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null',
+        GIT_AUTHOR_NAME: 'Synthetic', GIT_AUTHOR_EMAIL: 'synthetic@example.invalid',
+        GIT_COMMITTER_NAME: 'Synthetic', GIT_COMMITTER_EMAIL: 'synthetic@example.invalid', GIT_COMMITTER_DATE: at,
+      },
+    });
   }
   /**
    * What the fake OKFy does for one direct write, in the pinned OKFy's order:
@@ -6713,6 +6735,16 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
         expect(records(r).at(-1)!.text).toBe(huge);
         expect(r.strategy.getV1Gaps()).toEqual([gap]);
         expect(rowWith(r, 'EDGE-TURN: ')).toBeDefined();
+        // A gap with no retry account (an earlier Host's) is not taken by the recovery either.
+        const account = structuredClone(state(r).v1Recovery);
+        saveState(r, (raw) => { delete raw.v1Recovery; });
+        expect(r.strategy.getV1RecoveryStatus()).toMatchObject({ need: 'review', standing: 'history-unproven' });
+        const sentBefore = late(r).length;
+        (r.strategy as unknown as { v1LateNotBefore: number }).v1LateNotBefore = 0;
+        await r.fw.maintenanceTick();
+        await r.fw.runUntilIdle();
+        expect(late(r)).toHaveLength(sentBefore);
+        saveState(r, (raw) => { raw.v1Recovery = account; });
         r.scripted.completeReplies.push(noChange(TWO));
         expect(await recoverAll(r, clock)).toBe(1);
         expect(times(wireOf(late(r)[0]!), 'HUGE-RECORD ')).toBe(1);
@@ -7049,7 +7081,7 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
           cfg.reviewCeilingTokens = ceiling;
           // The same notice is given once while it stands; each case here is to give its own.
           (h.strategy as unknown as { nativeAlertCode: string | null }).nativeAlertCode = null;
-          saveState(h, (raw) => { delete raw.v1Recovery; });
+          saveState(h, (raw) => { dropTries(raw); });
           await tickLater(h, clock, V1_RECOVERY_PAUSE_MAX_MS, ...recordOnlyReplies('OVER-RECORD'));
           expect([configured, ceiling, late(h).length]).toEqual([configured, ceiling, 1]);
           expect(standing(h)).toMatchObject({ need: 'record', standing: 'attempts-used' });
@@ -7061,14 +7093,14 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
 
         // No limit known: nothing bounds the route (late-budget.ts), so nothing is sent and no try is spent.
         limit(undefined as unknown as number);
-        saveState(h, (raw) => { delete raw.v1Recovery; });
+        saveState(h, (raw) => { dropTries(raw); });
         await tickLater(h, clock, V1_RECOVERY_PAUSE_MAX_MS);
         expect(late(h)).toHaveLength(1);
         expect(standing(h)).toMatchObject({ need: 'record', attempts: 0, standing: 'due' });
 
         // Room for the uncut request and its output, and not a token more.
         limit(whole);
-        saveState(h, (raw) => { delete raw.v1Recovery; });
+        saveState(h, (raw) => { dropTries(raw); });
         await tickLater(h, clock, V1_RECOVERY_PAUSE_MAX_MS, json({ handoff: 'READ-RECORD' }));
         const sent = late(h).slice(1);
         expect(sent).toHaveLength(1);
@@ -7115,7 +7147,7 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
 
             for (const under of extra === 0 ? [1, 250, 2_000] : []) {
               limit(whole - under);
-              saveState(h, (raw) => { delete raw.v1Recovery; });
+              saveState(h, (raw) => { dropTries(raw); });
               // Not on the next ticks either.
               for (let i = 0; i < 3; i++) await tickLater(h, clock, V1_RECOVERY_PAUSE_MAX_MS);
               expect([under, late(h).length, standing(h)?.standing]).toEqual([under, 1, 'attempts-used']);
@@ -7123,7 +7155,7 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
             }
 
             limit(whole + extra);
-            saveState(h, (raw) => { delete raw.v1Recovery; });
+            saveState(h, (raw) => { dropTries(raw); });
             await tickLater(h, clock, V1_RECOVERY_PAUSE_MAX_MS, json({ handoff: 'CLOSE-RECORD' }));
             expect([extra, late(h).length]).toEqual([extra, 2]);
             expect(wireOf(late(h)[1]!)).toBe(wireOf(full));
@@ -7506,7 +7538,7 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
         const whole = assembledTokens(h, lateBy(h, true)[0]!) + 16_384;
         const ceiling = (g: H, tokens: number) => { g.coordinator.config.nativeReview.v1GapReviewCeilingTokens = tokens; };
         ceiling(h, whole - 1);
-        saveState(h, (raw) => { delete raw.v1Recovery; });
+        saveState(h, (raw) => { dropTries(raw); });
         for (let i = 0; i < 2; i++) await tickBy(h, true, clock, V1_RECOVERY_PAUSE_MAX_MS);
         expect(standing(h)).toMatchObject({ need: 'record', attempts: V1_RECOVERY_ATTEMPTS, standing: 'attempts-used' });
         const r = await reopen(h);
@@ -7514,7 +7546,7 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
         for (let i = 0; i < 2; i++) await tickBy(r, true, clock, V1_RECOVERY_PAUSE_MAX_MS);
         expect([lateBy(h, true).length, lateBy(r, true).length]).toEqual([1, 0]);
         ceiling(r, whole);
-        saveState(r, (raw) => { delete raw.v1Recovery; });
+        saveState(r, (raw) => { dropTries(raw); });
         await tickBy(r, true, clock, V1_RECOVERY_PAUSE_MAX_MS, ...recordOnlyReplies(ONE));
         expect(lateBy(r, true)).toHaveLength(1);
         expect(wireOf(lateBy(r, true)[0]!)).toBe(wireOf(lateBy(h, true)[0]!));
@@ -12487,8 +12519,165 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
         raw.v1TimelineRecords = (raw.v1TimelineRecords as Array<{ throughSequence: number }>).filter((one) => one.throughSequence !== gap.throughSequence);
       });
       lateStart.v1LateNotBefore = 0;
-      return { h, clock, reopen, gap, timeline };
+      return { h, clock, gate, reopen, gap, timeline };
     }
+
+    // ---- The bounded durable retry of a Gap Review (gap-retry.ts).
+    const RETRY_DAY = 86_400_000;
+    type Account = { throughSequence: number; attempts: number; at: number; reason: string };
+    const accounts = (h: H) => ((state(h).v1Recovery as { gaps?: Account[] } | undefined)?.gaps ?? []);
+    const saveAccounts = (h: H, change: (all: Account[]) => Account[]) =>
+      saveState(h, (raw) => { raw.v1Recovery = { ...(raw.v1Recovery as object), gaps: change(accounts(h)) }; });
+    const retryStatus = (h: H) => h.strategy.getV1GapRetryStatus();
+    /** A plan refused by the Host before anything is written: it would drop text of the note. */
+    const rejected = (h: H) => [lookupMeet, planMeet(h, FRONT + 'Only Tuesdays.\n', { handoff: 'h' })];
+    /** One idle tick with the clock at `at` exactly; the number of late requests it sent. */
+    async function tickAt(h: H, clock: { now: number }, at: number, ...replies: CompleteReply[]) {
+      const sent = lateRequests(h).length;
+      (h.strategy as unknown as { v1LateNotBefore: number }).v1LateNotBefore = 0;
+      clock.now = at;
+      h.scripted.lateReplies.push(...replies);
+      await h.fw.maintenanceTick();
+      await h.fw.runUntilIdle();
+      return lateRequests(h).length - sent;
+    }
+    async function failedOnce(extra: Record<string, unknown> = LATE) {
+      const scene = await gapScene(extra);
+      provenBundle(scene.h, scene.gap);
+      await tickAt(scene.h, scene.clock, scene.clock.now + 130_000, ...rejected(scene.h));
+      expect(accounts(scene.h)).toMatchObject([{ attempts: 0, reason: 'no-effect' }]);
+      return { ...scene, failedAt: accounts(scene.h)[0]!.at };
+    }
+
+    test('gap retry, a plan refused before any write: long retries at 24 h to the millisecond, 24 h after that and then 7 days, the same after a restart; a clock set back starts nothing', async () => {
+      const { h, clock, reopen, gap, failedAt } = await failedOnce();
+      const r = await reopen(h);
+      expect(await tickAt(r, clock, failedAt - 3 * RETRY_DAY)).toBe(0);
+      expect(await tickAt(r, clock, failedAt + RETRY_DAY - 1)).toBe(0);
+      expect(retryStatus(r)).toEqual([{ gap: gap.ordinal, attempts: 0, reason: 'no-effect', held: false, dueAt: failedAt + RETRY_DAY }]);
+      const first = failedAt + RETRY_DAY;
+      expect(await tickAt(r, clock, first, ...rejected(r))).toBe(2);
+      expect(accounts(r)).toMatchObject([{ attempts: 1, at: first, reason: 'no-effect' }]);
+      expect(await tickAt(r, clock, first - 2 * RETRY_DAY)).toBe(0);
+      expect(await tickAt(r, clock, first + RETRY_DAY - 1)).toBe(0);
+      const second = first + RETRY_DAY;
+      expect(await tickAt(r, clock, second, ...rejected(r))).toBe(2);
+      expect(await tickAt(r, clock, second + 7 * RETRY_DAY - 1)).toBe(0);
+      expect(await tickAt(r, clock, second + 7 * RETRY_DAY, ...rejected(r))).toBe(2);
+      expect(accounts(r)).toMatchObject([{ attempts: 3, at: second + 7 * RETRY_DAY, reason: 'no-effect' }]);
+      expect(r.review.writes).toEqual([]);
+      await r.fw.stop();
+    }, 180_000);
+
+    test('gap retry, at most four long retries in 24 h: four recent ones, successful ones too, hold a due gap after a restart until the oldest is 24 h old', async () => {
+      const { h, clock, reopen, failedAt } = await failedOnce();
+      const due = failedAt + RETRY_DAY;
+      saveAccounts(h, (own) => [...own, ...[0, 1, 2, 3].map((i) => ({ throughSequence: i, attempts: 1, at: due - RETRY_DAY + 1 + i, reason: 'closed' }))]);
+      const r = await reopen(h);
+      expect(await tickAt(r, clock, due)).toBe(0);
+      expect(await tickAt(r, clock, due + 1, ...rejected(r))).toBe(2);
+      await r.fw.stop();
+    }, 180_000);
+
+    test('gap retry, the gap due first is taken first; a gap with no account (an earlier Host) is never taken, says why, and does not hold back a later one', async () => {
+      const { h, clock, gate, reopen, gap } = await gapScene();
+      const lateStart = h.strategy as unknown as { v1LateNotBefore: number };
+      lateStart.v1LateNotBefore = Number.MAX_SAFE_INTEGER;
+      await realWake(h, 'SIX: ' + prose(40_000));
+      await h.fw.runUntilIdle();
+      gate.decline = true;
+      await h.say('WAKE2: ' + prose(35_000));
+      await h.fw.maintenanceTick();
+      clock.now += 120_000;
+      await h.fw.maintenanceTick();
+      await until(() => h.strategy.getV1Gaps().length === 2, 'no second gap', 20_000);
+      await h.fw.runUntilIdle();
+      gate.decline = false;
+      const [older, later] = h.strategy.getV1Gaps();
+      // Both allowed: the one that is due first is taken first, though it is the later gap.
+      const both = (first: number) => saveAccounts(h, (all) => all.map((one) => ({ ...one, reason: 'no-effect',
+        at: one.throughSequence === later!.throughSequence ? first : first + 1 })));
+      provenBundle(h, gap);
+      const taken = (from: H) => JSON.stringify(lateRequests(from).at(-2)!.messages);
+      both(clock.now);
+      expect(await tickAt(h, clock, clock.now + 2 * RETRY_DAY, ...rejected(h))).toBe(2);
+      expect(taken(h)).toContain(`messages ${later!.fromSequence} to ${later!.throughSequence}`);
+      // The older gap has no account, and a commit of it changed a note: it is held, and the later one is still taken.
+      writeFileSync(join(h.dir, 'bundle/notes/meetings.md'), h.review.noteBody(MEET) + 'A line an earlier pass left.\n');
+      bundleGit(h.dir, 'commit', '-q', '-am', `memory(gap #${gap.ordinal}): write: ${MEET}`);
+      saveAccounts(h, (all) => all.filter((one) => one.throughSequence !== older!.throughSequence));
+      const r = await reopen(h);
+      expect(await tickAt(r, clock, clock.now + 30 * RETRY_DAY, ...rejected(r))).toBe(2);
+      expect(taken(r)).toContain(`messages ${later!.fromSequence} to ${later!.throughSequence}`);
+      expect(retryStatus(r)[0]).toEqual({ gap: gap.ordinal, attempts: 0, reason: 'history-unproven', held: true });
+      await r.fw.stop();
+    }, 240_000);
+
+    test('gap retry, a gap with no account (an earlier Host) on a history that proves it untouched: taken a day after it was recorded, counted as a long retry', async () => {
+      const { h, clock, reopen, gap } = await gapScene();
+      provenBundle(h, gap);
+      saveState(h, (raw) => { delete raw.v1Recovery; });
+      const r = await reopen(h);
+      const due = Date.parse(gap.recordedAt) + RETRY_DAY;
+      expect(await tickAt(r, clock, due - 1)).toBe(0);
+      expect(await tickAt(r, clock, due, ...rejected(r))).toBe(2);
+      expect(accounts(r)).toMatchObject([{ attempts: 1, at: due, reason: 'no-effect' }]);
+      await r.fw.stop();
+    }, 180_000);
+
+    test('gap retry, a review-not-started range the timeline has no entry for: not taken, and reported by its rows', async () => {
+      const { h, clock, gap } = await gapScene();
+      provenBundle(h, gap);
+      // Fictional: a range an earlier Host recorded in its state alone.
+      const range = { fromSequence: 0, throughSequence: 0, reason: 'review-not-started', cause: 'declined', at: gap.recordedAt, attempts: 0 };
+      saveState(h, (raw) => { raw.v1Gaps = [range, ...raw.v1Gaps as unknown[]]; });
+      expect(await tickAt(h, clock, clock.now + 30 * RETRY_DAY, ...rejected(h))).toBe(2);
+      expect(JSON.stringify(lateRequests(h)[0]!.messages)).toContain(`messages ${gap.fromSequence} to ${gap.throughSequence}`);
+      expect(retryStatus(h)[0]).toEqual({ gap: null, throughSequence: 0, attempts: 0, reason: 'not-in-timeline', held: true });
+      await h.fw.stop();
+    }, 180_000);
+
+    test('gap retry, a process that ended inside a pass, and a Review whose own writes were unconfirmed: no retry after a restart', async () => {
+      const { h, clock, reopen, gap } = await failedOnce();
+      for (const reason of ['started', 'write-unknown', 'notes-written']) {
+        saveAccounts(h, (all) => all.map((one) => ({ ...one, reason })));
+        expect(await tickAt(h, clock, clock.now + 30 * RETRY_DAY)).toBe(0);
+        expect(retryStatus(h)).toMatchObject([{ gap: gap.ordinal, held: true }]);
+      }
+      const r = await reopen(h);
+      expect(await tickAt(r, clock, clock.now + 30 * RETRY_DAY)).toBe(0);
+      await r.fw.stop();
+    }, 180_000);
+
+    test('gap retry, the bundle history forbids it: a commit labelled for the gap holds a gap whose account allows it', async () => {
+      const { h, clock, gap, failedAt } = await failedOnce();
+      writeFileSync(join(h.dir, 'bundle/notes/meetings.md'), h.review.noteBody(MEET) + 'A line an earlier pass left.\n');
+      bundleGit(h.dir, 'commit', '-q', '-am', `memory(gap #${gap.ordinal}): write: ${MEET}`);
+      expect(await tickAt(h, clock, failedAt + RETRY_DAY)).toBe(0);
+      expect(retryStatus(h)).toEqual([{ gap: gap.ordinal, attempts: 0, reason: 'history-unproven', held: true }]);
+      await h.fw.stop();
+    }, 180_000);
+
+    test('gap retry, an incomplete answer: with only the timeline page written it is retried after 24 h; with a note written it never is', async () => {
+      for (const notes of [false, true]) {
+        const { h, clock, gap } = await gapScene({ ...LATE, v1TimelineFiles: true });
+        provenBundle(h, gap);
+        const answer: CompleteReply = notes
+          ? planMeet(h, CORRECTED + 'History: Tuesdays, earlier.\n', { handoff: 'h', incomplete: true })
+          : () => text(JSON.stringify({ action: 'no_change', summary: 'part', candidates: [], handoff: 'h', incomplete: true }));
+        expect(await tickAt(h, clock, clock.now + 130_000, lookupMeet, answer)).toBe(2);
+        expect(lateStatus(h).last).toEqual({ gap: gap.ordinal, outcome: 'recorded' });
+        const [{ at, reason }] = accounts(h) as [Account];
+        expect(reason).toBe(notes ? 'notes-written' : 'no-effect');
+        expect(await tickAt(h, clock, at + RETRY_DAY - 1)).toBe(0);
+        expect(await tickAt(h, clock, at + RETRY_DAY, lookupMeet, () => text(JSON.stringify({ action: 'no_change', summary: 'covered', candidates: [], handoff: 'h' })))).toBe(notes ? 0 : 2);
+        if (!notes) {
+          expect(accounts(h)).toMatchObject([{ attempts: 1, at: at + RETRY_DAY }]);
+          h.scripted.lateReplies.length = 0;
+        }
+        await h.fw.stop();
+      }
+    }, 240_000);
 
     test('v1IdleReview.fold: a Gap Review that changes nothing writes its record already folded, unless it carries a "For core:" part or is incomplete', async () => {
       const FILES = { ...LATE, v1TimelineFiles: true, v1IdleReview: { fold: true } };
@@ -12864,7 +13053,12 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
       expect(lateRequests(h)).toHaveLength(2);
 
       // 2. (The same gap, offered again by the test.) A plan that touches core/ is refused whole.
-      const retry = () => (h.strategy as unknown as { v1LateTried: Set<number> }).v1LateTried.clear();
+      // A failed Gap Review is offered again only when its long retry is due (24 h, then 7 days).
+      const retry = () => {
+        clock.now += 8 * 86_400_000;
+        // A long retry reads the bundle's history first.
+        provenBundle(h, gap);
+      };
       retry();
       h.scripted.lateReplies.push(lookupMeet, () => text(JSON.stringify({ action: 'plan', summary: 's', candidates: ['c'], updates: [
         { path: MEET, mode: 'update', baseSha256: digest(h.review.noteBody(MEET)), content: CORRECTED + 'History: Tuesdays, earlier.\n' },
@@ -13012,7 +13206,12 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
     test('gap-review-3, a late pass that fails says why: the same refused ID after the correction, a reply with no text, and an update of a note this pass never read each leave a fixed label in the status and in one log line, with no ID, query or text; nothing is read or written for a refused reply and the gap is not tried again by this process', async () => {
       const { h, clock, gap, timeline } = await gapScene();
       const before = { query: lateOps(h, 'query'), show: lateOps(h, 'show'), write: lateOps(h, 'write') };
-      const retry = () => (h.strategy as unknown as { v1LateTried: Set<number> }).v1LateTried.clear();
+      // A failed Gap Review is offered again only when its long retry is due (24 h, then 7 days).
+      const retry = () => {
+        clock.now += 8 * 86_400_000;
+        // A long retry reads the bundle's history first.
+        provenBundle(h, gap);
+      };
       const warned: string[] = [];
       const warn = console.warn;
       console.warn = (...args: unknown[]) => { warned.push(args.map(String).join(' ')); };
@@ -13063,7 +13262,12 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
     test('gap-review-3, a reply refused before any search or read: a plan with no lookup and a lookup over the read calls left are each answered once, and a second one fails with its label and no read or write; candidates with no lookup are answered once and the pass goes on to its record', async () => {
       const { h, clock, gap, timeline } = await gapScene();
       const before = { query: lateOps(h, 'query'), show: lateOps(h, 'show'), write: lateOps(h, 'write') };
-      const retry = () => (h.strategy as unknown as { v1LateTried: Set<number> }).v1LateTried.clear();
+      // A failed Gap Review is offered again only when its long retry is due (24 h, then 7 days).
+      const retry = () => {
+        clock.now += 8 * 86_400_000;
+        // A long retry reads the bundle's history first.
+        provenBundle(h, gap);
+      };
       const counts = () => [lateOps(h, 'query'), lateOps(h, 'show'), lateOps(h, 'write')];
       const kept = CORRECTED + 'History: earlier Ada said the weekly meeting was on Tuesdays.\n';
 

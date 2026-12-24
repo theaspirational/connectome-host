@@ -1,0 +1,84 @@
+/** The history proof of a Gap Review retry (BundleStore.gapRetryProof), on fictional git bundles. */
+import { afterEach, expect, test } from 'bun:test';
+import { execFileSync } from 'node:child_process';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { dirname, join } from 'node:path';
+import { BundleStore } from '../extensions/bundle-memory/bundle-store.js';
+
+const dirs: string[] = [];
+afterEach(() => { while (dirs.length) rmSync(dirs.pop()!, { recursive: true, force: true }); });
+
+const RECORDED = Date.parse('2026-12-10T12:00:00Z');
+const BEFORE = '2026-12-10T10:00:00Z';
+const AFTER = '2026-12-11T10:00:00Z';
+const PAGE = 'notes/timeline/2026-12/page.md';
+
+function bundle() {
+  const dir = mkdtempSync(join(tmpdir(), 'gap-proof-'));
+  dirs.push(dir);
+  const git = (at: string, ...args: string[]) => execFileSync('git', ['-C', dir, ...args], {
+    encoding: 'utf8',
+    env: {
+      PATH: process.env.PATH ?? '', GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null',
+      GIT_AUTHOR_NAME: 'Synthetic', GIT_AUTHOR_EMAIL: 'synthetic@example.invalid', GIT_AUTHOR_DATE: at,
+      GIT_COMMITTER_NAME: 'Synthetic', GIT_COMMITTER_EMAIL: 'synthetic@example.invalid', GIT_COMMITTER_DATE: at,
+    },
+  }).trim();
+  git(BEFORE, 'init', '-q', '-b', 'main');
+  let n = 0;
+  const commit = (at: string, subject: string, path: string, trailers: { op?: boolean; seq?: string } = {}) => {
+    mkdirSync(dirname(join(dir, path)), { recursive: true });
+    writeFileSync(join(dir, path), `change ${++n}\n`);
+    git(at, 'add', '-A');
+    const marks = [...(trailers.op ? [`Okfy-Operation: op-${n}`] : []), ...(trailers.seq ? [`Okfy-Review-Seq: ${trailers.seq}`] : [])];
+    git(at, 'commit', '-q', '-m', subject, ...(marks.length ? ['-m', marks.join('\n')] : []));
+  };
+  const proof = (gap: number, from: number, through: number, root = dir) => {
+    const store = new BundleStore({ bundlePath: root, dnaSha256: '0'.repeat(64) });
+    return store.gapRetryProof(store.gitHead(), gap, from, through, RECORDED);
+  };
+  return { dir, git, commit, proof };
+}
+
+const review = (seq: string) => ({ op: true, seq });
+
+test('a fully labelled history: gaps #87, #122, #167 and #172 are allowed, five gaps with a note change are denied', () => {
+  const { commit, proof } = bundle();
+  commit(BEFORE, 'memory(early): write: notes/a', 'notes/a.md', review('1-90'));
+  commit(AFTER, 'a person tidies a page by hand', 'notes/a.md');
+  // Timeline-only commits of an allowed gap, and ordinary later Reviews.
+  commit(AFTER, 'memory(gap #87): write: page', PAGE, review('100-199'));
+  commit(AFTER, 'memory(quiet): write: notes/a', 'notes/a.md', review('5000-5100'));
+  const denied = [[11, 1000, 1099], [12, 1100, 1199], [13, 1200, 1299], [14, 1300, 1399], [15, 1400, 1499]] as const;
+  for (const [gap, from, through] of denied.slice(0, 3)) commit(AFTER, `memory(gap #${gap}): write: notes/g`, `notes/g${gap}.md`, review(`${from}-${through}`));
+  commit(AFTER, 'memory(manual): write: notes/g', 'notes/g14.md', review('1350-1360'));
+  commit(AFTER, 'memory(context-full): write: core/x', 'core/x.md', review('1499-1600'));
+  for (const [gap, from, through] of [[87, 100, 199], [122, 200, 299], [167, 300, 399], [172, 400, 499]] as const) {
+    expect([gap, proof(gap, from, through)]).toEqual([gap, true]);
+  }
+  for (const [gap, from, through] of denied) expect([gap, proof(gap, from, through)]).toEqual([gap, false]);
+});
+
+test('no proof: no anchor before the gap, an operation with no rows after it, a malformed mark, a shallow history', () => {
+  const none = bundle();
+  none.commit(BEFORE, 'baseline', 'notes/a.md');
+  expect(none.proof(3, 100, 199)).toBe(false);
+  none.commit(AFTER, 'memory(early): write: notes/a', 'notes/a.md', review('1-50'));
+  expect(none.proof(3, 100, 199)).toBe(false); // made after the gap was recorded
+  for (const trailers of [{ op: true }, { seq: '7' }]) {
+    const b = bundle();
+    b.commit(BEFORE, 'memory(early): write: notes/a', 'notes/a.md', review('1-50'));
+    expect(b.proof(3, 100, 199)).toBe(true);
+    b.commit(AFTER, 'write: notes/b', 'notes/b.md', trailers);
+    expect(b.proof(3, 100, 199)).toBe(false);
+  }
+  const whole = bundle();
+  whole.commit(BEFORE, 'memory(early): write: notes/a', 'notes/a.md', review('1-50'));
+  whole.commit(BEFORE, 'memory(early): write: notes/a', 'notes/a.md', review('51-60'));
+  const shallow = join(whole.dir, '..', `${whole.dir.split('/').at(-1)}-shallow`);
+  dirs.push(shallow);
+  execFileSync('git', ['clone', '-q', '--depth', '1', `file://${whole.dir}`, shallow], { env: { PATH: process.env.PATH ?? '', GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null' } });
+  expect(whole.proof(3, 100, 199)).toBe(true);
+  expect(whole.proof(3, 100, 199, shallow)).toBe(false);
+});

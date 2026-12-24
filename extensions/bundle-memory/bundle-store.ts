@@ -497,6 +497,44 @@ export class BundleStore {
   }
 
   /**
+   * Whether the history reachable from `head` proves that no Review of one gap changed anything but the timeline.
+   * All of these must hold:
+   *  - the history is whole (not shallow, not grafted);
+   *  - no commit of this gap (OKFy's subject `memory(gap #N):`), and none whose rows (`Okfy-Review-Seq`) overlap
+   *    its stretch, changed a path other than notes/timeline/, log.md and the receipt ledger;
+   *  - there is an anchor: a commit of an ordinary Review whose rows end before the stretch, made before the gap
+   *    was recorded (`recordedAt`), so that every later pass over the gap comes after it;
+   *  - no commit after the anchor carries `Okfy-Operation` without `Okfy-Review-Seq`: what made it is not known.
+   * A commit without `Okfy-Operation` (a person's) does not disqualify. Throws when git does.
+   */
+  gapRetryProof(head: string, gap: number, fromSequence: number, throughSequence: number, recordedAt: number): boolean {
+    if (!COMMIT_RE.test(head)) throw new Error('Expected a full commit ID');
+    if (this.git(['rev-parse', '--is-shallow-repository']).toString('ascii').trim() !== 'false') return false;
+    if (lstatSync(join(realpathSync(this.rootPath), '.git', 'info', 'grafts'), { throwIfNoEntry: false })) return false;
+    const log = this.git(['log', '--topo-order', '--diff-merges=first-parent', '--no-renames', '--name-only',
+      '--format=%x01%H%x02%ct%x02%B%x02', head]).toString('utf8');
+    let anchor: string | undefined;
+    const unlabelled = new Set<string>();
+    for (const commit of log.split('\x01').slice(1)) {
+      const [hash = '', time = '', message = '', paths = ''] = commit.split('\x02');
+      const operation = /^Okfy-Operation:/m.test(message);
+      const marks = message.match(/^Okfy-Review-Seq:.*$/gm) ?? [];
+      const rows = marks.map((line) => /^Okfy-Review-Seq: (\d+)-(\d+)$/.exec(line));
+      if (rows.some((m) => m === null)) return false;
+      const ofGap = message.startsWith(`memory(gap #${gap}):`) ||
+        rows.some((m) => Number(m![1]) <= throughSequence && Number(m![2]) >= fromSequence);
+      if (ofGap && paths.split('\n').some((path) => path !== '' && !path.startsWith('notes/timeline/') &&
+          path !== 'log.md' && path !== MEMORY_LEDGER)) return false;
+      if (operation && rows.length === 0) unlabelled.add(hash);
+      if (anchor === undefined && operation && rows.length > 0 && message.startsWith('memory(') &&
+          !message.startsWith('memory(gap') && rows.every((m) => Number(m![2]) < fromSequence) &&
+          Number(time) * 1000 < recordedAt) anchor = hash;
+    }
+    if (anchor === undefined) return false;
+    return !this.git(['rev-list', `${anchor}..${head}`]).toString('ascii').split('\n').some((hash) => unlabelled.has(hash));
+  }
+
+  /**
    * Committed proof of one direct write, read from first-parent history of
    * `head` only (never from working-tree bytes). It is the proof the pinned
    * OKFy itself verifies (`evolution.Operation.verify`): exactly one commit

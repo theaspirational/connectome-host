@@ -1850,6 +1850,17 @@ export interface PersistedV1Recovery {
    * write. The Host never takes such a gap again by itself, whatever came of the write.
    */
   wrote?: Sequence[];
+  /** nativeReview.v1GapReview: one account for each gap the Host may review by itself (gap-retry.ts). */
+  gaps?: PersistedV1GapRetry[];
+}
+
+/** PersistedV1Recovery.gaps: the gap (by its last row), its long retries, one time and one fixed word. */
+export interface PersistedV1GapRetry {
+  throughSequence: Sequence;
+  attempts: number;
+  /** The Host's clock: the last long retry's start; before the first one, when the gap was recorded or last failed. */
+  at: number;
+  reason: import('./gap-retry.js').V1GapRetryReason;
 }
 
 /** The tries of one stretch (PersistedV1Recovery.tries). */

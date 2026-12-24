@@ -16,6 +16,7 @@
  * the complete record before it. A stretch a Review credited gets its record and nothing else (record-recovery.ts); a
  * gap gets its Gap Review. One that cannot be recovered stands, and nothing after it is taken in its place.
  */
+import { validGapAccounts } from './gap-retry.js';
 import type { Sequence } from '@animalabs/context-manager';
 import type { ReviewPrompts } from './review-prompts.js';
 import type { PersistedTimelineRecord, V1TimelineCredited, V1TimelineEntry, V1UnreviewedGap } from './types.js';
@@ -90,7 +91,7 @@ function newest(records: readonly PersistedTimelineRecord[]): PersistedTimelineR
 const complete = (record: PersistedTimelineRecord): boolean => record.summaryOnly !== true && record.text.trim() !== '';
 
 /** Whether a late Review's entry says that it did not close its gap (NOT CLOSED). */
-function leftOpen(entry: V1TimelineCredited): boolean {
+export function leftOpen(entry: V1TimelineCredited): boolean {
   const unread = entry.late?.unread;
   return entry.late !== undefined && (entry.late.incomplete === true || (unread !== undefined && unread.texts + unread.inputs > 0));
 }
@@ -290,7 +291,8 @@ export function validRecovery(value: unknown, currentSequence: number): boolean 
   if (value === undefined || value === null) return true;
   if (typeof value !== 'object' || Array.isArray(value)) return false;
   const seq = (n: unknown): n is number => Number.isSafeInteger(n) && (n as number) >= 0 && (n as number) <= currentSequence;
-  const { tries, wrote } = value as { tries?: unknown; wrote?: unknown };
+  const { tries, wrote, gaps } = value as { tries?: unknown; wrote?: unknown; gaps?: unknown };
+  if (!validGapAccounts(gaps, seq)) return false;
   if (wrote !== undefined && (!Array.isArray(wrote) || !wrote.every(seq))) return false;
   if (tries === undefined) return true;
   // One account for each stretch: with two, which one bounds it would be open.
