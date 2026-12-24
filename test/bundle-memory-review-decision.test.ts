@@ -327,6 +327,16 @@ describe('explicit OKFy write refusal: code, declared types and the fixed correc
     }
   });
 
+  test('the Host\'s own timeline type is never suggested to a Review, in the format line or after E_UNKNOWN_TYPE', () => {
+    expect(nativeContentFormatLine(['Memory', 'timeline', 'Decision'])).toBe(nativeContentFormatLine(['Memory', 'Decision']));
+    expect(nativeWriteCorrectionText('E_UNKNOWN_TYPE', 3, ['timeline', 'Memory'])).toBe(nativeWriteCorrectionText('E_UNKNOWN_TYPE', 3, ['Memory']));
+    // Nothing else declared: the wording for types the Host cannot name.
+    expect(nativeContentFormatLine(['timeline'])).toBe(nativeContentFormatLine(null));
+    expect(nativeWriteCorrectionText('E_UNKNOWN_TYPE', 3, ['timeline'])).toBe(nativeWriteCorrectionText('E_UNKNOWN_TYPE', 3, null));
+    // Another type of a like name stays.
+    expect(nativeContentFormatLine(['Memory', 'Timeline'])).toContain('must be one of: Memory, Timeline.');
+  });
+
   test('the opt-in refusal line is screened, bounded and one line', () => {
     const line = nativeWriteRefusalDiagnosticLine(2, 'E_UNKNOWN_TYPE',
       `E_UNKNOWN_TYPE: type 'note'\nkey sk-ant-synthetic0123456789 ${'z'.repeat(1000)}`, true);

@@ -397,6 +397,23 @@ const specs: Record<string, ReviewPromptSpec> = {
       'updating that page in the same plan, or link from it to the page it belongs with. A link is a Markdown link to the ' +
       'page file, such as [Dispatch rules](/notes/users/owner/rules/dispatch.md)',
   },
+  // A plan that writes a Host timeline page or its type. {misclassified}: one of the two texts after it, for a page
+  // outside notes/timeline/ that has the type already.
+  'corrections.why.plan-timeline-reserved': {
+    text: 'it writes what only the Host writes: a page under notes/timeline/ or a page of type "timeline". Give each page you ' +
+      'write another type this bundle declares and a path outside notes/timeline/. A page outside notes/timeline/ that ' +
+      'already has the type "timeline" was misclassified; it cannot be updated or given another type in place: {misclassified}',
+    vars: ['misclassified'],
+  },
+  // An idle pass that may delete.
+  'corrections.timelineMisclassifiedReplace': {
+    text: 'read it in full, create a page of another type at a new path with what still holds, and in the same plan delete ' +
+      'the old one with "replacedBy" naming the new page (the Host checks the links to the old page and has them rewritten)',
+  },
+  // Every other pass.
+  'corrections.timelineMisclassifiedKeep': {
+    text: 'leave it as it is and put what is new in a page of another type; an Idle Review can replace the old page later',
+  },
   // Ordinary and idle passes: how the notes/ tree is laid out.
   planScopeStructure: {
     text: 'Page structure: one page per nameable topic, named for that topic in its last path segment ' +
@@ -420,6 +437,9 @@ const specs: Record<string, ReviewPromptSpec> = {
       'Delete a page only after reading it in full with "shows" in this pass, and only when what it says is kept elsewhere or is no longer true. ' +
         'To merge two pages, update the one that stays with what both say and delete the other with "replacedBy" naming the one that stays. ' +
         'To split a page, create the new pages, then update the old one to what remains, or delete it with "replacedBy" naming the page that takes its main subject.',
+      'Only the Host writes pages of type "timeline". A page outside notes/timeline/ that has this type was misclassified and cannot be ' +
+        'updated or given another type in place. To correct it, create a page of another type at a new path with what still holds, and ' +
+        'delete the old one in the same plan with "replacedBy" naming the new page.',
       '"replacedBy" is a page this pass read or one this plan creates or updates. The Host has every link to the deleted page rewritten to it. ' +
         'Without "replacedBy" a page that another page still links to is not deleted, and the plan is refused.{move}',
     ].join(P),
