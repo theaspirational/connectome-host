@@ -2,6 +2,7 @@ import { disabledProseReceipt, localReplyStatus } from './local-reply.js';
 import {
   CompressionWithdrawn,
   OverBudgetError,
+  planCacheMarkers,
   type ContextEntry,
   type ContextLogView,
   type ContextStrategy,
@@ -988,6 +989,8 @@ export class BundleMemoryStrategy implements ContextStrategy {
   private v1LastQuietStartAt: number | null = null;
   private state!: PersistedBundleStrategyState;
   private lastSelectionCause: string | undefined;
+  /** The last committed request's cache keys (withCacheMarkers): in memory only, null before the first one. */
+  private prevCacheKeys: string[] | null = null;
   private activeReviewPromise: Promise<MemoryReviewOutcome | MemoryReviewFailure> | null = null;
   private reconcilingWriteHold = false;
   private activeReviewMode: ReviewMode | null = null;
@@ -1213,6 +1216,7 @@ export class BundleMemoryStrategy implements ContextStrategy {
 
   async initialize(ctx: StrategyContext): Promise<void> {
     this.resetV1Memory();
+    this.prevCacheKeys = null;
     this.store = ctx.store;
     this.branch = ctx.store.currentBranch().name;
     this.lastStrategyCtx = ctx;
@@ -7275,7 +7279,25 @@ export class BundleMemoryStrategy implements ContextStrategy {
       for (const id of ambiguous) read.delete(id);
       assembly.reads.push(read);
     }
-    return entries;
+    // A Review's request is marked though its select is a dry run: it is
+    // sent. Any other dry run is a preview, unmarked as context-manager's
+    // own windowed strategy leaves it.
+    if (opts?.dryRun === true && !assembly) return entries;
+    return this.withCacheMarkers(entries, assembly === null);
+  }
+
+  /**
+   * The final entries with the cache markers context-manager's windowed
+   * strategy would place (planCacheMarkers): the end of the prefix shared
+   * with the last committed request, and the end of this one. Only a
+   * committing select is what the next plan compares with, so a private
+   * Review leaves the ordinary turns' markers as they were. A marked entry
+   * is a copy; `entries` is not written to.
+   */
+  private withCacheMarkers(entries: ContextEntry[], commit: boolean): ContextEntry[] {
+    const { keys, markers } = planCacheMarkers(entries, this.prevCacheKeys);
+    if (commit) this.prevCacheKeys = keys;
+    return entries.map((entry, i) => (markers.includes(i) ? { ...entry, cacheMarker: true } : entry));
   }
 
   private selectEntries(

@@ -342,6 +342,8 @@ class ScriptedAdapter implements ProviderAdapter, DeclaresPrivateCompletionEvide
 }
 
 const text = (t: string): ContentBlock[] => [{ type: 'text', text: t }];
+/** Request content without cache markers (their placement follows the request's end). */
+const unmarked = (v: unknown): unknown => JSON.parse(JSON.stringify(v, (k, x) => (k === 'cache_control' ? undefined : x)));
 const json = (v: unknown): CompleteReply => () => text(JSON.stringify(v));
 
 /** ~34.5k tokens: answered first, under the cap with system and tools (~42k). */
@@ -837,11 +839,12 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
     // Same system pack, same tools in the same order, suffix last.
     expect(req!.system).toEqual(h.scripted.calls[0]!.request.system);
     // The Review round is sent through the same opener (streamYielding) as an
-    // ordinary round, so the tool declarations are identical, the stream
-    // path's cache_control mark on the last tool included.
+    // ordinary round, so the tool declarations are identical. Neither marks
+    // them: the cache markers are on the conversation (withCacheMarkers).
     expect(req!.tools).toEqual(ordinaryTools);
     expect((ordinaryTools as Json[]).map(t => t.name)).not.toContain('memory--okfy_write');
-    expect((ordinaryTools as Json[]).at(-1)!.cache_control).toBeDefined();
+    expect((ordinaryTools as Json[]).at(-1)!.cache_control).toBeUndefined();
+    for (const { messages } of [h.scripted.calls[0]!.request, req!]) expect(JSON.stringify(messages)).toContain('"cache_control"');
     expect(containsSuffix(req!)).toBe(true);
     expect(JSON.stringify(req!.messages.at(-1))).toContain(SUFFIX_MARK);
     // Response reserve is at least the allowance the request carries, which is sent unchanged.
@@ -5300,7 +5303,7 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
       json({ action: 'no_change', summary: 'nothing durable', candidates: [], ...(handoff !== undefined ? { handoff } : {}) });
     const tracesOf = (h: H, type: string) => h.allTraces.filter((t) => t.type === type);
     const rowWith = (h: H, marker: string) => h.cm.getAllMessages().find((m) => JSON.stringify(m.content).includes(marker));
-    const firstText = (request: ProviderRequest) => JSON.stringify((request.messages[0] as { content: unknown }).content);
+    const firstText = (request: ProviderRequest) => JSON.stringify(unmarked((request.messages[0] as { content: unknown }).content));
     const state = (h: H) => h.strategy.getState() as unknown as Record<string, unknown>;
     /**
      * The resident searches memory once for FIRST, answers it, and acknowledges everything else. A request that
@@ -5545,7 +5548,7 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
       expect(r.strategy.getAnchor()).toBe(anchor);
       expect(state(r).v1Handoff).toEqual({ anchor, text: ONE });
       const after = await realWake(r, 'AFTER-RESTART: ' + prose(31_000));
-      expect(after.messages[0]).toEqual(next.messages[0]);
+      expect(unmarked(after.messages[0])).toEqual(unmarked(next.messages[0]));
       expect(JSON.stringify(after.messages)).toContain('AGAIN: thank you.');
       expect(r.toolCalls).toEqual([]);
       // The Review of the window that opens with the note: proven and credited; its handoff replaces the first.
@@ -8101,7 +8104,7 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
       const reviews = reviewRequests(h);
       expect(reviews).toHaveLength(1);
       // The whole window: the last ordinary request, its reply and the Review instruction.
-      expect(reviews[0]!.messages.slice(0, lastOrdinary.messages.length)).toEqual(lastOrdinary.messages);
+      expect(unmarked(reviews[0]!.messages.slice(0, lastOrdinary.messages.length))).toEqual(unmarked(lastOrdinary.messages));
       expect(reviews[0]!.messages).toHaveLength(lastOrdinary.messages.length + 2);
       expect(startReasons(h)).toEqual(['idle-window-fill']);
       expect(h.notices.filter((n) => n.kind === 'bundle-native-review-finished').map((n) => n.data?.reason)).toEqual(['idle-window-fill']);
@@ -18024,7 +18027,7 @@ describe.if(HAS_SHARED_ROUND)('v1 automatic Review start (scripted adapter)', ()
             { type: 'tool_result', tool_use_id: 'write-1', content: REJECTED, is_error: true },
             { type: 'tool_result', tool_use_id: 'look-1', content: '{"result":"synthetic note text"}' },
           ]);
-        expect(wire.at(-1)!.content[0]).toEqual({ type: 'text', text: `user: ${RECEIPT}` });
+        expect(unmarked(wire.at(-1)!.content[0])).toEqual({ type: 'text', text: `user: ${RECEIPT}` });
         // The stored history is unchanged.
         expect(h.cm.getAllMessages().slice(0, stored.length)).toEqual(stored);
         expect(h.inferenceErrors).toEqual([]);
@@ -18108,7 +18111,7 @@ describe.if(HAS_SHARED_ROUND)('v1 automatic Review start (scripted adapter)', ()
       await h.fw.runUntilIdle();
       const reviews = reviewRequests(h);
       expect(reviews).toHaveLength(1);
-      expect(reviews[0]!.messages.slice(0, lastOrdinary.messages.length)).toEqual(lastOrdinary.messages);
+      expect(unmarked(reviews[0]!.messages.slice(0, lastOrdinary.messages.length))).toEqual(unmarked(lastOrdinary.messages));
       expect(reviews[0]!.messages).toHaveLength(lastOrdinary.messages.length + 2);
       expect(started(h).map((n) => n.data)).toEqual([{ reason: 'idle-cache-ttl' }]);
       expect(h.inferenceErrors).toEqual([]);
@@ -18223,7 +18226,7 @@ describe.if(HAS_SHARED_ROUND)('v1 automatic Review start (scripted adapter)', ()
       await h.fw.runUntilIdle();
       const reviews = reviewRequests(h);
       expect(reviews).toHaveLength(1);
-      expect(reviews[0]!.messages.slice(0, lastOrdinary.messages.length)).toEqual(lastOrdinary.messages);
+      expect(unmarked(reviews[0]!.messages.slice(0, lastOrdinary.messages.length))).toEqual(unmarked(lastOrdinary.messages));
       expect(h.inferenceErrors).toEqual([]);
     }, 90_000);
 
@@ -19310,7 +19313,7 @@ describe.if(HAS_SHARED_ROUND)('v1 ordinary admission at 70%', () => {
         await until(() => ordinaryRequests(r).length === 2, 'the later message was not answered', 20_000);
         await r.fw.runUntilIdle();
         const later = reviewRequests(r)[0]!;
-        expect(later.messages.slice(0, answered.messages.length)).toEqual(answered.messages);
+        expect(unmarked(later.messages.slice(0, answered.messages.length))).toEqual(unmarked(answered.messages));
         expect(r.strategy.getReviewedThroughSequence()).toBe(answer.sequence);
         expect(r.strategy.getV1Gaps()).toHaveLength(1);
         // The next window has another row before it: no note.
@@ -20535,9 +20538,9 @@ describe.if(HAS_SHARED_ROUND)('v1AutoStart: Review reads the window whole or is 
     expect(reviews).toHaveLength(1);
     const review = reviews[0]!;
     // The last ordinary request's messages, unchanged and first; then the one reply it got; then the Review suffix. Nothing else.
-    expect(review.messages.slice(0, lastOrdinary.messages.length)).toEqual(lastOrdinary.messages);
+    expect(unmarked(review.messages.slice(0, lastOrdinary.messages.length))).toEqual(unmarked(lastOrdinary.messages));
     expect(review.messages).toHaveLength(lastOrdinary.messages.length + 2);
-    expect((review.messages.at(-2) as { content: unknown }).content).toEqual(replyD.content);
+    expect(unmarked((review.messages.at(-2) as { content: unknown }).content)).toEqual(unmarked(replyD.content));
     expect(JSON.stringify(review.messages.at(-1))).toContain(SUFFIX_MARK);
     expect(review.system).toEqual(lastOrdinary.system);
     expect(review.tools).toEqual(lastOrdinary.tools);
@@ -20669,10 +20672,10 @@ describe.if(HAS_SHARED_ROUND)('v1AutoStart: Review reads the window whole or is 
     const reviews = reviewRequests(h);
     expect(reviews).toHaveLength(1);
     const review = reviews[0]!;
-    expect(review.messages.slice(0, lastOrdinary.messages.length)).toEqual(lastOrdinary.messages);
+    expect(unmarked(review.messages.slice(0, lastOrdinary.messages.length))).toEqual(unmarked(lastOrdinary.messages));
     // The held input was stored after the last ordinary request: it is not in the Review request.
     expect(review.messages).toHaveLength(lastOrdinary.messages.length + 2);
-    expect((review.messages.at(-2) as { content: unknown }).content).toEqual(replyD.content);
+    expect(unmarked((review.messages.at(-2) as { content: unknown }).content)).toEqual(unmarked(replyD.content));
     expect(JSON.stringify(review.messages.at(-1))).toContain(SUFFIX_MARK);
     expect(position(review, 'WAKE-D')).toBeGreaterThan(position(review, 'HISTORY-A'));
     expect(position(review, 'HISTORY-A')).toBeGreaterThan(-1);
@@ -20725,7 +20728,7 @@ describe.if(HAS_SHARED_ROUND)('v1AutoStart: Review reads the window whole or is 
       const reviews = reviewRequests(h);
       expect(reviews).toHaveLength(1);
       const review = reviews[0]!;
-      expect(review.messages.slice(0, lastOrdinary.messages.length)).toEqual(lastOrdinary.messages);
+      expect(unmarked(review.messages.slice(0, lastOrdinary.messages.length))).toEqual(unmarked(lastOrdinary.messages));
       expect(imagesIn(review)).toEqual([PNG]);
       expect(position(review, 'HISTORY-A')).toBeGreaterThan(-1);
       expect(position(review, 'MIDDLE-ROW')).toBeGreaterThan(position(review, 'HISTORY-A'));
