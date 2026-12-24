@@ -30,7 +30,7 @@ export const REVIEW_RECONCILE_ROUTE = 'bundle-memory/review-reconcile';
  * sent to a client or written to the operator log.
  */
 export const MEMORY_REVIEW_RECONCILE_TEXT = Object.freeze({
-  'reconciled': 'The hold is reconciled: no write dispatched, nothing credited',
+  'reconciled': 'The hold is reconciled: no write dispatched, the reviewed frontier not moved',
   'already-running': 'A reconciliation of this hold is already running',
   'binding-required': 'Reconciliation requires the exact agent, bundle DNA digest and open operation ID',
   'review-running': 'A Memory Review pass is running',

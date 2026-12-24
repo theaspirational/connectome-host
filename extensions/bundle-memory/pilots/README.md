@@ -680,6 +680,21 @@ answered while the Host's own check of it failed (`credit-not-finalized`). An
 OKFy adapter that does not offer the publication contract (`publication-link.ts`)
 gets no writes; there is no fallback to direct ones.
 
+Under `v1Window` and `v1AutoStart` such a stop does not end the conversation.
+While a turn fits, nothing moves. When one no longer fits, the window moves past
+the older rows as an ordinary unreviewed gap (`write-unconfirmed` with the cause
+`publication-unsettled`, or `review-not-started` with the code of the stop), with
+the notice of any gap. The rows stay stored, nothing is credited, and the attempt
+and its plan stay held. A plan records the stretch its Review read (`source`:
+bounds, a digest of the rows, the model). That stretch is a gap of its own. If
+every write of the plan is later proven published and settled, the rows are
+unchanged and no Review answered for the gap, the reconciliation adds one
+timeline entry that credits exactly this stretch (`v1Timeline` needed; no late
+Review is made for it). The reviewed frontier does not move. A plan with a write
+that did not land, or without `source`, is never credited. A plan with `source`
+is not readable by an earlier version of the extension: settle holds before going
+back to one.
+
 Under `gitPublication` the ledger need not equal the one at `HEAD`. Once the
 attempts are settled the Host asks OKFy (`okfy_publication_ledger`) what the file
 holds beyond `HEAD`, and takes the answer only for the same `HEAD` and the same

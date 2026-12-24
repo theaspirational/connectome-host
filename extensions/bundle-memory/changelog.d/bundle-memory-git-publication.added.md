@@ -17,3 +17,10 @@
   its writes. An interrupted command that was not recorded, and tracked proposal
   files that are missing, are told by notice; none is restored. It needs an OKFy
   adapter that offers the publication contract (`publication-link.ts`).
+  With `v1Window` and `v1AutoStart`, a stop for a publication does not end the
+  conversation: only when a turn no longer fits, the window moves past the older
+  rows as an ordinary unreviewed gap (cause `publication-unsettled`, or the code
+  of the stop), with a notice, the rows kept, nothing credited, and the attempt
+  still held. If all writes of that plan are later proven published and the rows
+  its Review read are unchanged, the timeline (`v1Timeline`) credits exactly that
+  stretch once, without a late Review; a partial plan never is.

@@ -151,7 +151,9 @@ function render(entry: V1TimelineEntry, lateOf: ReadonlyMap<number, { ordinal: n
     (entry.handoff === null ? ': no handoff text.' : '')];
   if (entry.late) {
     const cut = entry.late.shortened;
-    lines.push(`Late Review of the stretch of [h${entry.late.gap}], which got no Review when it happened` +
+    lines.push((entry.late.settled
+      ? `The Review of the stretch of [h${entry.late.gap}], made when it happened; the publication of its writes was interrupted and proven later`
+      : `Late Review of the stretch of [h${entry.late.gap}], which got no Review when it happened`) +
       (cut
         ? `. It read a shortened source: ${cut.callsLeftOut} tool calls left out with their results, ` +
           `${cut.resultsCut + cut.inputsCut + cut.textsCut} texts cut, ${cut.blocksNotShown} blocks not shown.`

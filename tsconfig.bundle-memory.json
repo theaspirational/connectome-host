@@ -14,6 +14,7 @@
     "test/bundle-memory-git-publication.test.ts",
     "test/bundle-memory-confirmed-reads.test.ts",
     "test/bundle-memory-main-reads.test.ts",
+    "test/bundle-memory-publication-pressure.test.ts",
     "test/bundle-memory-codex-review.test.ts",
     "test/bundle-memory-quickstart.test.ts",
     "test/bundle-memory-read-before-write.test.ts",
