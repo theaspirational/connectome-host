@@ -933,8 +933,19 @@ const hostStopping: CommandResult = {
   lines: [{ text: `${HOST_STOPPING[0]!.toUpperCase()}${HOST_STOPPING.slice(1)}.`, style: 'system' }],
 };
 
+/** One memory bundle belongs to one session, so a host that runs the Bundle Memory strategy makes no second one. */
+const oneBundleOneSession: CommandResult = {
+  lines: [{
+    text: 'A second chat can\'t be created: this agent uses Bundle Memory, and one memory bundle supports only one ' +
+      'session. Nothing changed; the current session goes on.',
+    style: 'system',
+  }],
+  refused: true,
+};
+
 function handleSessionNew(app: AppContext, name?: string): CommandResult {
   if (app.stopping) return hostStopping;
+  if (app.recipe.agent?.strategy?.type === 'bundle-memory') return oneBundleOneSession;
   const running = stillRunning(app);
   if (running) return running;
   const session = app.sessionManager.createSession(name);
