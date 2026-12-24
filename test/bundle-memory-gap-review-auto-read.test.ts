@@ -547,6 +547,76 @@ describe('late Gap Review: text the Review asked for itself, beside text the Hos
     expect(r.result.ok).toBe(false);
   });
 
+  // What was folded away before the Host first read on, by then credited as read, is no evidence for a later plan either.
+  const DEFAULTS = { keepRecentRounds: 2, triggerFraction: 0.85, folds: 3 };
+  const early = filler(2_000) + EXCEPTION + filler(20_000);
+  const blocks = (host: string) => autoJson(host).source.map((page) => String(page.ref).split('@')[0]!);
+  /** Reads the first row's result to its end, page by page; then plans on the second row only; then on both. */
+  const readThenOther = (seen: string[], supplied: string[][]): Reply => {
+    const step = decide([2, 4], seen) as (h: string, a: string) => string;
+    let first = true;
+    return (host, all) => {
+      const next = /"next":"(s\d+\.\d+@\d+)"/.exec(host)?.[1];
+      if (first && next) return ask([next]);
+      if (first) { first = false; return add('Other.', [4]); }
+      if (host.includes(AUTO)) supplied.push(blocks(host));
+      return step(host, all);
+    };
+  };
+
+  for (const [name, how, room, written] of [
+    ['1 kept, trigger 1: too long for one request', { keepRecentRounds: 1, triggerFraction: 1, folds: 3 }, 7_000, false],
+    ['the default settings: too long for one request', DEFAULTS, 8_500, false],
+    ['1 kept, trigger 1: ample room', { keepRecentRounds: 1, triggerFraction: 1, folds: 3 }, 200_000, true],
+    ['the default settings: ample room', DEFAULTS, 200_000, true],
+  ] as const) {
+    test(`read to its end by the Review, its first page folded away before the Host read on for another row, named only then; ${name}`, async () => {
+      const seen: string[] = [];
+      const supplied: string[][] = [];
+      const r = await late({ rows: [...exchange(2, early), ...exchange(4, filler(4_600))], room, ...how, maxRounds: 12,
+        replies: [search, manual('s3.0'), ...Array<Reply>(12).fill(readThenOther(seen, supplied))] });
+      expect(supplied[0]).toEqual(['s5.0']);
+      expect(seen[0]!.includes(EXCEPTION)).toBe(written);
+      expect([r.result.ok, r.writes.map((w) => w.content.includes(FRESH))]).toEqual(written ? [true, [true]] : [false, []]);
+      if (!written) expect(r.result).toMatchObject({ revalidationCode: 'late-evidence-unread' });
+    });
+  }
+
+  // The refused 35 rows fold away, whole, the lookup that carried the first exchange's text; the corrected plan names
+  // it and an unread one. The text is the result of the call named, or the input of the call whose result is named last.
+  const over = Array.from({ length: 33 }, (_, i) => 6 + i);
+  for (const [keepRecentRounds, room, supplies] of [
+    [1, 9_000, null], [1, 14_000, [['s5.0'], ['A', 's5.0']]],
+    // With no round kept the first text the Host supplies is folded away before it is sent.
+    [0, 11_000, [['A', 's5.0']]],
+  ] as Array<[number, number, string[][] | null]>) for (const [side, block, exchanged, evidence] of [
+    ['the result of the call named', 's3.0', exchange(2, hidden(8_000)), [2, 4]],
+    ['the input of the call whose result is named, after the other row', 's2.0', exchange(2, 'ok', { note: hidden(20_000) }), [4, 3]],
+  ] as const) {
+    test(`35 rows named: the correction folds away what the Review had read, ${side}, then the Host reads on for another row; ${keepRecentRounds} kept, room ${room}: ${supplies ? 'both are supplied together, and only then written' : 'not written'}`, async () => {
+      const supplied: string[][] = [];
+      const step = decide([...evidence], []) as (h: string, a: string) => string;
+      const cited = [...exchanged, ...exchange(4, filler(8_000)), ...over.map((n) => said(n, `Fact ${n}.`))];
+      const r = await late({ rows: cited, room, folds: 3, keepRecentRounds, triggerFraction: 0.3, maxRounds: 12, replies: [search, manual(block),
+        add(FRESH, [...evidence, ...over]), ...many((host, all) => { if (host.includes(AUTO)) supplied.push(blocks(host)); return step(host, all); })] });
+      expect(r.result).toMatchObject({ lateCorrection: 'invalid-decision-field-invalid/updates[0].evidence:35>32' });
+      expect(supplied).toEqual(supplies ? supplies.map((parts) => parts.map((part) => (part === 'A' ? block : part))) : [['s5.0']]);
+      expect([r.result.ok, r.writes.map((w) => w.content.includes(FRESH))]).toEqual(supplies ? [true, [true]] : [false, []]);
+      if (supplies) expect(r.requests.at(-1)).toContain(EXCEPTION);
+      else expect(r.result).toMatchObject({ revalidationCode: 'late-evidence-unread' });
+    });
+  }
+
+  test('the same fold in a pass where the Host reads nothing on: what the Review had read keeps its credit, and the plan is written at once', async () => {
+    const cited = [...exchange(2, hidden(8_000)), ...exchange(4, 'ok'), ...over.map((n) => said(n, `Fact ${n}.`))];
+    for (const keepRecentRounds of [0, 1]) {
+      const r = await late({ rows: cited, room: 10_000, folds: 3, keepRecentRounds, triggerFraction: 0.3, replies: [search, manual('s3.0'), add(FRESH, [2, 4, ...over]), add(FRESH, [2, 4])] });
+      expect(r.requests.at(-1)).not.toContain(EXCEPTION);
+      expect(r.requests.some((q) => q.includes(AUTO))).toBe(false);
+      expect([r.result.ok, r.requests.length, r.writes.length, r.reader.unread().results]).toEqual([true, 4, 1, 0]);
+    }
+  });
+
   test('named by the plan before the fold, then dropped: the row counts as unread for the pass, whatever is written', async () => {
     const call = [...exchange(2, 'ok', { note: hidden(20_000) }), ...exchange(4, filler(24_000))];
     const r = await late({ rows: call, room: 17_000, folds: 3, triggerFraction: 0.3, replies: [search, manual('s2.0'), add(FRESH, [2, 4]), noChange] });
