@@ -9870,6 +9870,146 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
         return { h, clock, outcomes };
       }
 
+      describe('oversized notes: split one or say why (maxNoteBytes)', () => {
+        const PAGE = 'notes/harbor';
+        const TIDES = 'notes/harbor-tides';
+        const head = '---\ntype: Memory\ntitle: Harbor\ndescription: Fictional harbor.\n---\n';
+        const KEPT = ['# Harbor', 'The fictional harbor master is Ада Ünal — 港の管理人.'];
+        const MOVED = ['## Tides', 'High tide at Pier Seven is at 06:10, per the [tide table](https://example.invalid/tides?d=1#am).',
+          'Tea is served after it, see [tea](tea.md).', 'DRAFT: maybe move the ferry to Fridays — не вирішено.',
+          ...Array.from({ length: 8 }, (_, n) => `Fictional tide record ${n + 1}: the water stood at ${n + 3} marks ⚓.`)];
+        const BEFORE = head + [...KEPT, '', ...MOVED].join('\n') + '\n';
+        const kept = head + [...KEPT, '', 'Tides are on [their own page](/notes/harbor-tides.md).'].join('\n') + '\n';
+        const tides = (lines: string[] = MOVED) => head.replace('title: Harbor', 'title: Harbor tides') + lines.join('\n') + '\n';
+        const look = json({ action: 'lookup', candidates: ['harbor'], queries: [{ text: 'harbor' }], shows: [PAGE, 'notes/meetings'] });
+        const split = (after = kept, moved = tides()) => json({ action: 'plan', summary: 'Split the harbor page', candidates: ['harbor'],
+          updates: [{ path: PAGE, mode: 'update', baseSha256: digest(BEFORE), content: after },
+            { path: TIDES, mode: 'create', baseSha256: 'absent', content: moved }] });
+        const nothing = (more: Record<string, unknown> = {}) => json({ action: 'no_change', summary: 'Nothing new.', candidates: [], ...more });
+        const WHY = 'The owner is editing the tide records today.';
+
+        /** `whole`: the store publishes a plan whole or not at all (staged here, applied only by publish). */
+        async function splitScene(whole = true, fail?: 'step' | 'publish') {
+          // Both halves of the split fit; the page as it is does not.
+          const limit = Buffer.byteLength(tides()) + 20;
+          expect(Buffer.byteLength(BEFORE)).toBeGreaterThan(limit);
+          const s = await foldScene({ ...FOLD, maxNoteBytes: limit });
+          const { h } = s;
+          h.review.seed(PAGE, BEFORE);
+          h.review.memory.list = async () => ({ concepts: [{ id: PAGE, title: 'Harbor', bytes: Buffer.byteLength(h.review.noteBody(PAGE)) }] });
+          const show = h.review.memory.show.bind(h.review.memory);
+          h.review.memory.show = async (id, o) => (id === TIDES ? { id, exists: false, truncated: false } : show(id, o));
+          const published: string[][] = [];
+          if (whole) {
+            h.review.memory.publications = {} as never;
+            h.review.memory.openPlan = async () => {
+              const staged = new Map<string, string>();
+              const core = readFileSync(join(h.dir, 'bundle', 'core/standing.md'), 'utf8');
+              return {
+                core: [{ path: 'core/standing.md', sha256: digest(core), content: core }],
+                version: (id) => (staged.has(id) ? digest(staged.get(id)!) : undefined),
+                write: async (id, content) => {
+                  if (fail === 'step' && staged.size === 1) throw new OkfyWriteRefusedError('synthetic refusal of a later step');
+                  staged.set(id, content);
+                  return true;
+                },
+                publish: async (authorize) => {
+                  if (fail === 'publish' || !authorize()) throw new OkfyWriteRefusedError('synthetic refusal to publish');
+                  for (const [id, content] of staged) h.review.seed(id, content);
+                  published.push([...staged.keys()]);
+                  return { commit: 'e'.repeat(40) };
+                },
+                discard: async () => {},
+              } as Partial<ReviewWritePlan> as ReviewWritePlan;
+            };
+          }
+          const written: Array<[string, string]> = [];
+          const write = h.review.memory.write.bind(h.review.memory);
+          h.review.memory.write = (id, content, ...rest) => { written.push([id, content]); return write(id, content, ...rest); };
+          /** The pass's own timeline record, from whichever way the store wrote it. */
+          const record = () => written.concat(published.flat().map((id) => [id, h.review.noteBody(id)] as [string, string]))
+            .filter(([id]) => id.startsWith('notes/timeline/') && id !== TL).map(([, content]) => content).join('\n');
+          return { ...s, published, record };
+        }
+
+        test('the task list names the page; a split that keeps every line and link is published as one plan', async () => {
+          const { h, clock, outcomes, published } = await splitScene();
+          await pass(h, clock, look, split());
+          expect(outcomes).toEqual(['credited']);
+          expect(opening(h)).toContain(`- ${PAGE}: ${Buffer.byteLength(BEFORE)} bytes`);
+          expect(opening(h)).toContain('split_skipped');
+          expect(published).toHaveLength(1);
+          expect(published[0]!.slice(0, 2)).toEqual([PAGE, TIDES]);
+          expect([h.review.noteBody(PAGE), h.review.noteBody(TIDES)]).toEqual([kept, tides()]);
+        }, 60_000);
+
+        test('no_change without a reason is corrected once; a reason that names the page ends the pass and is recorded', async () => {
+          const { h, clock, outcomes, record } = await splitScene();
+          await pass(h, clock, look, nothing(), nothing({ split_skipped: { page: PAGE, reason: WHY } }));
+          expect(outcomes).toEqual(['credited']);
+          expect(allSent(h)).toContain('splits none of the oversized pages');
+          expect(record()).toContain(`Not split: ${PAGE}: ${WHY}`);
+          expect(h.review.noteBody(PAGE)).toBe(BEFORE);
+        }, 60_000);
+
+        for (const [label, reply] of [
+          ['no reason twice', nothing()],
+          ['a reason for a page that was not listed', nothing({ split_skipped: { page: 'notes/other', reason: WHY } })],
+          ['an empty reason', nothing({ split_skipped: { page: PAGE, reason: '  ' } })],
+          ['a plan that only drops the lines', json({ action: 'plan', summary: 's', candidates: ['harbor'],
+            updates: [{ path: PAGE, mode: 'update', baseSha256: digest(BEFORE), content: kept }] })],
+          ['a split that loses a fact', split(kept, tides(MOVED.slice(0, -1)))],
+          ['a split that changes a link', split(kept, tides(MOVED.map((l) => l.replace('tea.md', 'coffee.md'))))],
+          ['a split that changes non-ASCII bytes', split(kept, tides(MOVED.map((l) => l.replace('не вирішено', 'вирішено'))))],
+        ] as Array<[string, CompleteReply]>) {
+          test(`${label}: refused after one correction, nothing written or credited`, async () => {
+            const { h, clock, outcomes, published } = await splitScene();
+            await pass(h, clock, look, reply, reply);
+            expect(outcomes).not.toContain('credited');
+            expect(published).toEqual([]);
+            expect(h.review.noteBody(PAGE)).toBe(BEFORE);
+          }, 60_000);
+        }
+
+        test('a receiving page whose read was cut takes no line: what it had already cannot stand for a moved one', async () => {
+          const { h, clock, outcomes, published } = await splitScene();
+          h.review.seed(TIDES, tides());
+          const show = h.review.memory.show.bind(h.review.memory);
+          h.review.memory.show = async (id, o) => (id === TIDES
+            ? { id, exists: true, content: h.review.noteBody(TIDES), sha256: digest(h.review.noteBody(TIDES)), truncated: false,
+              provenanceCompacted: { storedRefChars: 9000 } }
+            : show(id, o));
+          const both = json({ action: 'lookup', candidates: ['harbor'], queries: [{ text: 'harbor' }], shows: [PAGE, TIDES, 'notes/meetings'] });
+          const reply = json({ action: 'plan', summary: 'Split the harbor page', candidates: ['harbor'],
+            updates: [{ path: PAGE, mode: 'update', baseSha256: digest(BEFORE), content: kept },
+              { path: TIDES, mode: 'update', baseSha256: digest(tides()), content: tides() }] });
+          await pass(h, clock, both, reply, reply);
+          expect(outcomes).not.toContain('credited');
+          expect(published).toEqual([]);
+          expect(h.review.noteBody(PAGE)).toBe(BEFORE);
+        }, 60_000);
+
+        for (const fail of ['step', 'publish'] as const) {
+          test(`a split interrupted at the ${fail} publishes nothing of it`, async () => {
+            const { h, clock, outcomes, published } = await splitScene(true, fail);
+            await pass(h, clock, look, split(), nothing({ split_skipped: { page: PAGE, reason: WHY } }));
+            expect(outcomes).not.toContain('credited');
+            expect(published).toEqual([]);
+            expect(h.review.noteBody(PAGE)).toBe(BEFORE);
+          }, 60_000);
+        }
+
+        test('a store without whole-plan publication: the split is refused and the Host records why', async () => {
+          const { h, clock, outcomes, record } = await splitScene(false);
+          await pass(h, clock, look, split(), nothing());
+          expect(outcomes).toEqual(['credited']);
+          expect(opening(h)).toContain('cannot publish a split');
+          expect(h.review.calls.filter((c) => c.op === 'write').map((c) => c.arg)).not.toContain(PAGE);
+          expect(h.review.noteBody(PAGE)).toBe(BEFORE);
+          expect(record()).toContain('Oversized notes not split (1 listed): whole-plan publication');
+        }, 60_000);
+      });
+
       test('a plan folds a timeline page it read in full and carried into a topic page: the topic first, then the page with only "folded: true" changed, then the pass\'s own page; journaled, counted and recorded', async () => {
         const { h, clock, outcomes } = await foldScene();
         const contents = new Map<string, string>();

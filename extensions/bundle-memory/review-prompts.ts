@@ -311,6 +311,20 @@ const specs: Record<string, ReviewPromptSpec> = {
       'facts you still need',
     vars: ['maxNoteBytes'],
   },
+  'corrections.why.plan-split-missing': {
+    text: 'it splits none of the oversized pages of the task list and gives no reason: split one, or add ' +
+      '"split_skipped": {"page": "<a listed page>", "reason": "<the concrete reason, at most 300 characters>"} to your final decision',
+    required: ['"split_skipped"'],
+  },
+  'corrections.why.plan-split-refused': {
+    text: 'its change to a listed oversized page is not a split that keeps the page\'s text ({fault}): move lines byte for byte ' +
+      'to topic pages this plan writes and link to them, delete no listed page, or leave the page as it is and say why in "split_skipped"',
+    vars: ['fault'],
+  },
+  'corrections.why.plan-split-unsupported': {
+    text: 'it updates or deletes a listed oversized page, and this memory store cannot publish a split as one whole plan: ' +
+      'leave the listed pages as they are',
+  },
   'corrections.why.plan-continuation-page': {
     text: 'a notes/ page it creates is named as a continuation of another page (a last segment such as "part-2", "pt3", ' +
       '"cont", "more" or "extra", or a number such as "-2" beside the same ID without it). Give each nameable topic its own ' +
@@ -393,6 +407,20 @@ const specs: Record<string, ReviewPromptSpec> = {
   idleFoldTasksOversized: {
     text: 'notes/ pages over {maxNoteBytes} bytes, largest first ({count} listed); split each into topic pages:',
     vars: ['maxNoteBytes', 'count'],
+  },
+  // nativeReview.maxNoteBytes, an idle pass whose task list names oversized pages (note-split.ts).
+  idleSplit: {
+    text: 'This pass splits at least one of the listed oversized pages, or says why not. To split a page: read it in full ' +
+      'with "shows", then in one plan update it to a shorter page and create or update topic pages that take the other ' +
+      'lines. Copy every line you move byte for byte (a link to a page file may be written from the root, as /notes/x.md); ' +
+      'rewrite, merge and drop nothing. Keep every frontmatter line except title and description, link from the shortened ' +
+      'page to each page that takes its lines, and keep a draft mark on those pages. If you split none, add ' +
+      '"split_skipped": {"page": "<a listed page>", "reason": "<the concrete reason>"} to your final decision.',
+    required: ['"split_skipped"'],
+  },
+  idleSplitUnavailable: {
+    text: 'This memory store cannot publish a split as one whole plan, so no listed oversized page can be split in this ' +
+      'pass: do not update or delete any of them. The Host records why.',
   },
   idleFoldTasksScan: {
     text: 'Timeline records checked for this list: {checked} of {total}; the others were not checked and are not known to be folded.',

@@ -82,6 +82,8 @@ const DETAILS = [
   'missing', 'link', 'layout', 'empty', 'hash-mismatch', 'unreadable',
   // PlanScopeRefusalDetail, create checks
   'update-count', 'path-outside-scope', 'duplicate-path', 'duplicate-body', 'core-embeds-dna', 'create-target-exists', 'note-too-large',
+  // idle splits of oversized pages (note-split.ts)
+  'split-missing', 'split-unsafe', 'split-unsupported',
   'continuation-page', 'note-unlinked', 'frontmatter-date', 'create-base-not-absent',
   // idle folds (v1IdleReview.fold)
   'fold-unavailable', 'fold-unread', 'fold-folded', 'fold-unlinked',

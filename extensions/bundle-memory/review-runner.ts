@@ -37,6 +37,7 @@ import type { BundleMemoryCoordinator } from './coordinator.js';
 import { buildAtomicUnits } from './cut-planner.js';
 import { noteId, noteTree } from './notes-scope.js';
 import { continuationCreate, linkedConceptIds, unlinkedCreate } from './notes-structure.js';
+import { noteSplitFault } from './note-split.js';
 import { pageDateFault } from './frontmatter-dates.js';
 import {
   admitErrorMarks,
@@ -1001,6 +1002,7 @@ export type ReadBeforeWriteStep =
       incomplete?: true;
       /** The idle_work option: the final decision said `"idle_work": true` (its record leaves work for Idle). */
       idleWork?: true;
+      splitSkipped?: { page: string; reason: string };
     }
   | {
       action: 'lookup';
@@ -1033,6 +1035,7 @@ export type ReadBeforeWriteStep =
       incomplete?: true;
       /** The idle_work option: the final decision said `"idle_work": true` (its record leaves work for Idle). */
       idleWork?: true;
+      splitSkipped?: { page: string; reason: string };
     };
 
 /** One entry of a lookup's "tree": a core/ or notes/ branch (or the root of either) and how many levels to list. */
@@ -1043,6 +1046,8 @@ export interface ReadBeforeWriteTreeRequest {
 
 /** A late pass's final decision may also say that its answer depends on what the source left out. */
 const RBW_LATE_FINAL_KEYS = new Set(['action', 'summary', 'candidates', 'updates', 'handoff', 'incomplete']);
+/** The most characters of the reason an idle pass gives for splitting no oversized page. */
+const MAX_SPLIT_REASON_CHARS = 300;
 const RBW_NO_CHANGE_KEYS = new Set(['action', 'summary', 'candidates', 'updates', 'handoff']);
 const RBW_LOOKUP_KEYS = new Set(['action', 'summary', 'candidates', 'queries', 'shows']);
 const RBW_PLAN_KEYS = new Set(['action', 'summary', 'candidates', 'updates', 'handoff']);
@@ -1399,7 +1404,7 @@ export function parseReadBeforeWriteStep(
   rawText: string,
   maxPlanUpdates = 1,
   options: { tolerant?: boolean; late?: boolean; needWake?: boolean; deletes?: boolean; moves?: boolean; tree?: boolean;
-    folds?: boolean; idleWork?: boolean } = {},
+    folds?: boolean; idleWork?: boolean; split?: boolean } = {},
 ): ReadBeforeWriteStep {
   const tolerant = options.tolerant === true;
   const late = options.late === true;
@@ -1426,6 +1431,17 @@ export function parseReadBeforeWriteStep(
   const idleWorkOf = (raw: unknown): { idleWork?: true } => (options.idleWork === true && raw === true ? { idleWork: true } : {});
   const withIdleWork = (keys: ReadonlySet<string>): ReadonlySet<string> =>
     (options.idleWork === true ? new Set([...keys, 'idle_work']) : keys);
+  // An idle pass whose task list names oversized pages: `"split_skipped": {"page", "reason"}` on a final decision.
+  // Anything else under the key is no reason (the Host then asks for one), and a pass not offered it does not read it.
+  const splitSkippedOf = (raw: unknown): { splitSkipped?: { page: string; reason: string } } => {
+    if (options.split !== true || !isPlainObject(raw)) return {};
+    const { page, reason } = raw as Record<string, unknown>;
+    if (typeof page !== 'string' || typeof reason !== 'string') return {};
+    const said = reason.replace(/\s+/g, ' ').trim();
+    return said && said.length <= MAX_SPLIT_REASON_CHARS ? { splitSkipped: { page: page.trim(), reason: said } } : {};
+  };
+  const withSplit = (keys: ReadonlySet<string>): ReadonlySet<string> =>
+    (options.split === true ? new Set([...keys, 'split_skipped']) : keys);
   const parsed = locateDecisionObject(rawText, tolerant);
   const keysAllowed = (keys: ReadonlySet<string>, owned: readonly string[]): boolean =>
     tolerant ? !owned.some((k) => carries(parsed[k])) : hasOnlyKeys(parsed, keys);
@@ -1435,7 +1451,7 @@ export function parseReadBeforeWriteStep(
   }
 
   if (action === 'no_change') {
-    if (!keysAllowed(withIdleWork(late ? RBW_LATE_FINAL_KEYS : RBW_NO_CHANGE_KEYS), ['queries', 'shows', ...(foldsAllowed ? ['folded'] : [])])) {
+    if (!keysAllowed(withSplit(withIdleWork(late ? RBW_LATE_FINAL_KEYS : RBW_NO_CHANGE_KEYS)), ['queries', 'shows', ...(foldsAllowed ? ['folded'] : [])])) {
       refuse(tolerant ? 'conflicting-fields' : 'unsupported-keys',
         'Memory Review Read-Before-Write "no_change" contains unsupported keys');
     }
@@ -1451,6 +1467,7 @@ export function parseReadBeforeWriteStep(
       ...needWakeOf(parsed.need_wake),
       ...incompleteOf(parsed.incomplete),
       ...idleWorkOf(parsed.idle_work),
+      ...splitSkippedOf(parsed.split_skipped),
     };
   }
 
@@ -1568,7 +1585,7 @@ export function parseReadBeforeWriteStep(
   }
 
   if (action === 'plan') {
-    if (!keysAllowed(withIdleWork(late ? RBW_LATE_FINAL_KEYS : foldsAllowed ? RBW_FOLD_PLAN_KEYS : RBW_PLAN_KEYS), ['queries', 'shows'])) {
+    if (!keysAllowed(withSplit(withIdleWork(late ? RBW_LATE_FINAL_KEYS : foldsAllowed ? RBW_FOLD_PLAN_KEYS : RBW_PLAN_KEYS)), ['queries', 'shows'])) {
       refuse(tolerant ? 'conflicting-fields' : 'unsupported-keys',
         'Memory Review Read-Before-Write "plan" contains unsupported keys');
     }
@@ -1733,6 +1750,7 @@ export function parseReadBeforeWriteStep(
       ...needWakeOf(parsed.need_wake),
       ...incompleteOf(parsed.incomplete),
       ...idleWorkOf(parsed.idle_work),
+      ...splitSkippedOf(parsed.split_skipped),
     };
   }
 
@@ -2946,6 +2964,8 @@ const byId = <T extends { id: string }>(a: T, b: T): number => (a.id < b.id ? -1
 export interface IdleFoldTaskPlan {
   /** The list for the pass's opening, or null when it has nothing to list. */
   text: string | null;
+  /** The IDs of the oversized pages the list names. */
+  listed: string[];
   /** Where the scans stopped: the cursor the next pass starts from. */
   cursor: IdleScanCursor;
   /** Timeline pages in the listing, and how many of their heads this list read (or tried to). */
@@ -3011,6 +3031,7 @@ export function planIdleFoldTasks(
   let sizes: IdleFoldTaskPlan['sizes'];
   let sizesLast: string | undefined;
   let oversized: string[] = [];
+  let listed: string[] = [];
   if (maxNoteBytes !== undefined) {
     const notes = listing.concepts.filter((c) => c.id.startsWith('notes/') && !c.id.startsWith('notes/timeline/')).sort(byId);
     const known: Array<{ id: string; bytes: number }> = notes.filter((c) => c.bytes !== undefined).map((c) => ({ id: c.id, bytes: c.bytes! }));
@@ -3034,6 +3055,7 @@ export function planIdleFoldTasks(
       sizesLast = sizeScan.last;
     }
     const over = known.filter((c) => c.bytes > maxNoteBytes).sort((a, b) => b.bytes - a.bytes || (a.id < b.id ? -1 : 1));
+    listed = over.slice(0, IDLE_FOLD_TASK_OVERSIZED_PAGES).map((c) => c.id);
     oversized = over.slice(0, IDLE_FOLD_TASK_OVERSIZED_PAGES).map((c) => `- ${c.id}: ${c.bytes} bytes`);
     sizes = { total: notes.length, checked, oversized: over.length };
   }
@@ -3045,6 +3067,7 @@ export function planIdleFoldTasks(
   };
   const facts = {
     cursor: nextCursor,
+    listed,
     timeline: { total: timeline.length, checked: timelineScan.visited, open: open.length, unreadable },
     ...(sizes ? { sizes } : {}),
     ...(listing.incomplete ? { incomplete: listing.incomplete } : {}),
@@ -3090,7 +3113,7 @@ async function idleFoldTaskList(
   maxNoteBytes: number | undefined,
   p: ReviewPrompts,
   idleScan?: RunMemoryReviewOptions['idleScan'],
-): Promise<string | null> {
+): Promise<IdleFoldTaskPlan | null> {
   const memory = coordinator.reviewMemory;
   if (!memory?.list) return null;
   let listing: ReviewListing;
@@ -3123,7 +3146,7 @@ async function idleFoldTaskList(
       console.warn(`[bundle-memory] idle scan cursor not saved; a later pass reads these pages again: ${err instanceof Error ? err.message : String(err)}`.slice(0, 300));
     }
   }
-  return plan.text;
+  return plan;
 }
 
 /** One tree of a lookup, from the live listing of the bundle (notes-scope noteTree). */
@@ -3143,6 +3166,11 @@ export function reviewTreeAnswer(request: ReadBeforeWriteTreeRequest, listing: R
     ...(tree.entries.length > MAX_REVIEW_TREE_ENTRIES ? { truncated: true as const } : {}),
     ...(listing.incomplete ? { incomplete: listing.incomplete } : {}),
   };
+}
+
+/** The correction for an idle split fault (prompts.corrections.why.plan-split-*). */
+function splitCorrectionText(code: string, fault: string | undefined, roundsLeft: number, p: ReviewPrompts): string {
+  return p.text('corrections.frame', { code, why: p.text(`corrections.why.${code}`, { fault: fault ?? '' }), roundsLeft });
 }
 
 /** Host scope lines appended to the native (non-itinerary) protocol. Recipe key: prompts.planScope. */
@@ -3194,6 +3222,9 @@ export type PlanScopeRefusalDetail =
   | 'core-embeds-dna'
   | 'create-target-exists'
   | 'note-too-large'
+  | 'split-missing'
+  | 'split-unsafe'
+  | 'split-unsupported'
   | 'continuation-page'
   | 'note-unlinked'
   | 'frontmatter-date';
@@ -3213,7 +3244,7 @@ function nativePlanScopeRefusal(
   confirmedCore?: () => readonly string[],
   maxUpdates = MAX_NATIVE_PLAN_UPDATES,
   deleteCount = 0,
-): { detail: Exclude<PlanScopeRefusalDetail, 'create-target-exists' | 'note-too-large' | 'continuation-page' | 'note-unlinked' | 'frontmatter-date'>; reason: string } | null {
+): { detail: Exclude<PlanScopeRefusalDetail, 'create-target-exists' | 'note-too-large' | 'split-missing' | 'split-unsafe' | 'split-unsupported' | 'continuation-page' | 'note-unlinked' | 'frontmatter-date'>; reason: string } | null {
   // An idle plan's deletes count toward its size like its updates.
   if (updates.length + deleteCount < 1 || updates.length + deleteCount > maxUpdates) {
     return {
@@ -3506,7 +3537,12 @@ async function runReadBeforeWriteReview(params: {
   // v1IdleReview.fold: an idle pass that writes its own timeline page (v1TimelineFiles, still on for this pass) may
   // fold timeline pages into topic pages, and opens with the Host's task list.
   const foldAvailable = native?.idleReview?.fold === true && !native.pilotItinerary && options.timelineFile !== undefined;
-  const foldTasks = foldAvailable ? await idleFoldTaskList(coordinator, maxNoteBytes, p, options.idleScan) : null;
+  const taskList = foldAvailable ? await idleFoldTaskList(coordinator, maxNoteBytes, p, options.idleScan) : null;
+  const foldTasks = taskList?.text ?? null;
+  // The oversized pages this pass is to split one of, or say why not. A split is published only by a store that
+  // publishes a whole plan or nothing of it.
+  const toSplit = new Set(taskList?.listed ?? []);
+  const splitAtomic = Boolean(coordinator.reviewMemory?.publications);
   // v1IdleReview.fold: a native or late pass that writes its own timeline record may keep that record open for Idle
   // with `"idle_work": true` (prompt key idleWork); without it the record of a pass that changed nothing is written
   // already folded unless timelineRecordNeedsFold finds work in it.
@@ -3547,6 +3583,7 @@ async function runReadBeforeWriteReview(params: {
           ...(moveAvailable ? p.paragraphs('idleMove', { maxUpdates: planLimit }) : []),
           ...(foldAvailable ? p.paragraphs('idleFold', { maxFolded: MAX_IDLE_REVIEW_FOLDED }) : []),
           ...(foldTasks !== null ? [foldTasks] : []),
+          ...(toSplit.size > 0 ? [p.text(splitAtomic ? 'idleSplit' : 'idleSplitUnavailable')] : []),
           ...(maxNoteBytes !== undefined ? [p.text('planScopeNoteSize', { maxNoteBytes })] : []),
           nativeContentFormatLine(declaredTypes, p),
           ...(native.handoff
@@ -4169,6 +4206,50 @@ async function runReadBeforeWriteReview(params: {
     return { base: shown.sha256, content };
   };
 
+  // Idle splits (note-split.ts): a final decision of a pass whose task list names oversized pages splits one of them
+  // or names why not, and changes none of them any other way. `record`: the line for the pass's timeline record.
+  const resolveSplit = (step: Extract<ReadBeforeWriteStep, { action: 'no_change' | 'plan' }>):
+      { record: string | null } | { code: string; fault?: string; failure: MemoryReviewFailure } => {
+    if (toSplit.size === 0) return { record: null };
+    const refused = (code: string, detail: PlanScopeRefusalDetail, reason: string, fault?: string) => ({ code, ...(fault ? { fault } : {}),
+      failure: { ok: false as const, nativeFailureCode: 'plan-scope-refused' as const, nativeFailureDetail: detail, reason } });
+    const updates = step.action === 'plan' ? step.updates : [];
+    const changed = updates.filter((u) => toSplit.has(u.path));
+    const deleted = step.action === 'plan' ? (step.deletes ?? []).filter((d) => toSplit.has(d.path)) : [];
+    if (!splitAtomic) {
+      if (changed.length > 0 || deleted.length > 0) {
+        return refused('plan-split-unsupported', 'split-unsupported',
+          'Native Review refused plan: a split needs whole-plan publication (gitPublication), which this memory store does not have');
+      }
+      return { record: `Oversized notes not split (${toSplit.size} listed): whole-plan publication (gitPublication) is off, ` +
+        'so a split could be published in part.' };
+    }
+    const read = (id: string): string | null => {
+      const shown = shownById.get(id);
+      return shown?.exists && !shown.truncated && !shown.provenanceCompacted && typeof shown.content === 'string' ? shown.content : null;
+    };
+    const page = (u: ReadBeforeWriteUpdate) => ({ id: u.path, before: u.mode === 'update' ? read(u.path) : null, after: u.content });
+    const fault = deleted.length > 0 ? `${deleted[0]!.path} is deleted, not split`
+      : noteSplitFault(changed.map(page),
+          // An update of a page not read in full takes no line: what it gains cannot be told from what it had.
+          updates.filter((u) => u.path.startsWith('notes/') && !u.path.startsWith('notes/timeline/') &&
+            (u.mode === 'create' || read(u.path) !== null)).map(page));
+    if (fault !== null) {
+      return refused('plan-split-refused', 'split-unsafe', `Native Review refused split: ${fault}`, fault);
+    }
+    if (changed.length > 0) return { record: null };
+    const skipped = step.splitSkipped;
+    if (skipped && toSplit.has(skipped.page)) return { record: `Not split: ${skipped.page}: ${skipped.reason}` };
+    return refused('plan-split-missing', 'split-missing',
+      'Native Review refused decision: no listed oversized page is split and no reason is given for one');
+  };
+  /** Put the split line into the words the pass's own timeline record is made of. */
+  const recordSplit = (decision: { summary: string; handoff?: string }, record: string | null): void => {
+    if (record === null) return;
+    decision.summary = decision.summary ? `${decision.summary}\n${record}` : record;
+    if (decision.handoff !== undefined) decision.handoff = `${decision.handoff}\n${record}`;
+  };
+
   const executePlan = async (
     updates: readonly ReadBeforeWriteUpdate[],
     zeroEffectRefusal: { value?: ZeroEffectWriteRefusal },
@@ -4580,6 +4661,7 @@ async function runReadBeforeWriteReview(params: {
           ...(deleteAvailable ? { deletes: true } : {}), ...(moveAvailable ? { moves: true } : {}),
           ...(foldAvailable ? { folds: true } : {}),
           ...(idleWorkAvailable ? { idleWork: true } : {}),
+          ...(toSplit.size > 0 && splitAtomic ? { split: true } : {}),
           ...(treeAvailable ? { tree: true } : {}) });
     } catch (err) {
       const refusal = err instanceof ReviewDecisionError ? err.code : 'unclassified';
@@ -4928,6 +5010,15 @@ async function runReadBeforeWriteReview(params: {
       }
       nativeOmittedOwnThinkingCount = exposure.ownSignedThinkingOmittedCount ?? 0;
       if (step.action === 'no_change') {
+        const split = resolveSplit(step);
+        if ('failure' in split) {
+          if (correctable(round)) {
+            correct(round, split.code, responseText, splitCorrectionText(split.code, split.fault, rbw.maxRounds - round, p));
+            continue rounds;
+          }
+          return split.failure;
+        }
+        recordSplit(step, split.record);
         // nativeReview.v1TimelineFiles: a no_change still writes its stretch's page, as a plan of that one
         // write; nothing is credited unless it is confirmed.
         const { page, ...timelineOutcome } = timelinePage(step, false);
@@ -5017,6 +5108,15 @@ async function runReadBeforeWriteReview(params: {
         }
         return { ok: false, nativeFailureCode: 'plan-scope-refused', nativeFailureDetail: structure.detail, reason: structure.reason };
       }
+      const split = resolveSplit(step);
+      if ('failure' in split) {
+        if (correctable(round)) {
+          correct(round, split.code, responseText, splitCorrectionText(split.code, split.fault, rbw.maxRounds - round, p));
+          continue rounds;
+        }
+        return split.failure;
+      }
+      recordSplit(step, split.record);
       // Unlike ordinary source exposure, the private read results have no
       // stored-row provenance. They are authored in this pass; an alteration
       // anywhere in that tail leaves the plan's read context unproven.
