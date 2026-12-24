@@ -1083,6 +1083,12 @@ const RBW_REORGANIZE_UPDATE_ITEM_KEYS = new Set([...RBW_DELETE_UPDATE_ITEM_KEYS,
 const deletableNoteId = (id: string): boolean => id.startsWith('notes/') && !id.startsWith('notes/timeline/') && writableMemoryId.test(id);
 export const MAX_RBW_SOURCE_REFS = 8;
 export const MAX_RBW_EVIDENCE_ROWS = 32;
+/**
+ * Late: how many rounds of one pass the Host may answer a plan with the unread cut text its evidence names, and how
+ * many omitted parts it may read on in each. They are rounds of the pass as any other (maxRounds).
+ */
+export const MAX_LATE_AUTO_READS = 3;
+export const MAX_LATE_AUTO_READ_REFS = MAX_RBW_EVIDENCE_ROWS;
 /** A ref as the late source prints it: row, block and the first omitted character. */
 const SOURCE_REF_RE = /^s\d{1,15}\.\d{1,6}@\d{1,9}$/;
 const MAX_RBW_CANDIDATES = 32;
@@ -3189,7 +3195,9 @@ export function lateCorrectionText(code: string, detail: string | undefined, rou
     // The parser's own fixed detail: the field and its numbers, or the word "type". No content.
     const size = /^([A-Za-z]+(?:\[\d+\])?(?:\.[A-Za-z]+)?):(\d+)>(\d+)$/.exec(detail);
     const type = /^([A-Za-z]+(?:\[\d+\])?(?:\.[A-Za-z]+)?):type$/.exec(detail);
-    if (size) why = p.text('corrections.lateFieldOver', { field: size[1]!, got: size[2]!, limit: size[3]! });
+    if (size && /^updates\[\d+\]\.evidence$/.test(size[1]!)) {
+      why = p.text('corrections.lateEvidenceOver', { field: size[1]!, got: size[2]!, limit: size[3]! });
+    } else if (size) why = p.text('corrections.lateFieldOver', { field: size[1]!, got: size[2]!, limit: size[3]! });
     else if (type) why = p.text('corrections.lateFieldType', { field: type[1]! });
   }
   return p.text('corrections.late', { code, why, rule, roundsLeft });
@@ -3827,6 +3835,127 @@ async function runReadBeforeWriteReview(params: {
     }
     return false;
   };
+  // gap-review-5, late: reading on what the source shows cut. The Host serves it from this pass's own
+  // source (no OKFy read, not one of the read calls); a ref it does not serve is answered by a fixed word.
+  // A page is no longer than the ceiling has room for beside the message's other content; its "next" names the rest.
+  // The room for source pages is what the ceiling leaves beside this lookup without them, over the rounds so far or,
+  // where a fold can still give those back, over the opening message.
+  // Without compaction a page that ends its cut text comes first: it is served whole wherever the request, as
+  // assembled, holds it, also in the room a later note would need. No write may cite that row, and no gap closes,
+  // on less. A page that cannot end its cut leaves one lookup's room (sourceLookupHeadroomTokens) while the pass has
+  // been shown no note and may still open one, and after that a bare round's (sourceContinuationTokens): a source
+  // lookup is no read call, so its "next" may be followed with none left. Only the last lookup leaves nothing.
+  // With compaction the room of a fold's note is left free, also once its folds are used up. Text that grows as it
+  // is serialized is measured, and served shorter.
+  // `wholeOnly`: without compaction, only pages that end their cut text (every other ref: no room).
+  type SourceAnswer = LateSourcePage | { ref: string; refused: string };
+  const serveSource = (
+    round: number, refs: readonly string[], replyMessage: NormalizedMessage,
+    resultsWith: (source: readonly SourceAnswer[]) => NormalizedMessage, wholeOnly = false,
+  ): { message: NormalizedMessage; pages: LateSourcePage[]; freeTokens: number } => {
+    const reader = options.lateSource;
+    const roundPages: LateSourcePage[] = [];
+    // `whole`: the pages, by their place in the lookup, that were served already and end their cut text.
+    const readSource = (roomChars: number, whole: ReadonlyMap<number, LateSourcePage>): SourceAnswer[] => {
+      let room = roomChars;
+      return refs.map((ref, index) => {
+        const done = whole.get(index);
+        if (done) return done;
+        const read = reader ? reader.page(ref, room) : { ok: false as const, why: 'unknown' as const };
+        if (!read.ok) return { ref, refused: lateSourceRefused(read.why, p) };
+        room -= read.page.text.length;
+        roundPages.push(read.page);
+        return read.page;
+      });
+    };
+    const folds = compaction !== undefined && compactions.length < compaction.maxCompactions;
+    const kept = folds ? conversation.slice(0, 1) : conversation;
+    const freeTokens = (results: NormalizedMessage): number => bound!.ceilingTokens - tailTokens([...kept, replyMessage, results]);
+    const freeBefore = freeTokens(resultsWith([]));
+    const whole = new Map<number, LateSourcePage>();
+    if (!compaction && reader) {
+      for (const [index, ref] of refs.entries()) {
+        if (reader.isReadToEnd(ref)) continue;
+        const read = reader.page(ref);
+        if (!read.ok) continue;
+        whole.set(index, read.page);
+        // Measured with a refusal in the place of every other ref (no room: nothing more is served here).
+        if (reader.isReadToEnd(ref) && freeTokens(resultsWith(readSource(0, whole))) >= 0) continue;
+        whole.delete(index);
+        reader.withdraw(read.page);
+      }
+    }
+    const free = whole.size > 0 ? freeTokens(resultsWith([...whole.values()])) : freeBefore;
+    const lookupMayFollow = round + 1 < rbw.maxRounds;
+    const firstNoteMayFollow = lookupMayFollow && readCallsUsed < rbw.maxReadCalls &&
+      ![...shownById.values()].some((shown) => shown.exists);
+    const roomTokens = freeBefore + sourcePageTokens;
+    const heldTokens = compaction ? Math.ceil(JOURNAL_MAX_CHARS / SOURCE_CHARS_PER_TOKEN)
+      : firstNoteMayFollow ? sourceLookupHeadroomTokens(rbw, roomTokens)
+      : lookupMayFollow ? sourceContinuationTokens(roomTokens) : 0;
+    let roomChars = wholeOnly && !compaction ? 0 : Math.max(0, (free - heldTokens) * SOURCE_CHARS_PER_TOKEN);
+    let message: NormalizedMessage;
+    for (let attempt = 1; ; attempt++) {
+      message = resultsWith(readSource(roomChars, whole));
+      if (attempt === SOURCE_SIZE_ATTEMPTS || roundPages.length === 0 || freeTokens(message) >= heldTokens) break;
+      for (const page of roundPages.splice(0)) reader?.withdraw(page);
+      roomChars = Math.floor(roomChars / 2);
+    }
+    roundPages.push(...whole.values());
+    sourcePageTokens += Math.max(0, freeBefore - freeTokens(message));
+    return { message, pages: roundPages, freeTokens: freeTokens(message) };
+  };
+  // Late: a plan whose evidence names cut text this pass has not read is answered with that text, before any write,
+  // instead of being told to ask for it. The plan is not kept: the next reply is a new decision, checked again in full.
+  // It is not the pass's one correction, so it may come before or after it. False: nothing was served, and the plan is
+  // refused as before. That is so when its rounds are used up, when no round is left to decide in, when the request
+  // would be over the ceiling, and when no part could be read to its end by it (or, where a fold can still make room,
+  // read on in a further round).
+  let autoReads = 0;
+  const autoReadEvidence = (round: number, responseText: string, field: string, unread: readonly string[]): boolean => {
+    const reader = options.lateSource;
+    if (!late || !reader || autoReads >= MAX_LATE_AUTO_READS || round >= rbw.maxRounds) return false;
+    // Only parts the pass may still read to their end: characters spent on another would be evidence for nothing.
+    let allowance = reader.remainingChars;
+    const refs: string[] = [];
+    for (const ref of unread) {
+      const chars = reader.unreadChars(ref);
+      if (refs.length === MAX_LATE_AUTO_READ_REFS || chars > allowance) continue;
+      allowance -= chars;
+      refs.push(ref);
+    }
+    if (refs.length === 0) return false;
+    const stillUnread = unread.filter((ref) => !refs.includes(ref));
+    const replyMessage: NormalizedMessage = { participant: assistantParticipant, content: [{ type: 'text', text: responseText }] };
+    const tokensBefore = sourcePageTokens;
+    const { message, pages, freeTokens } = serveSource(round, refs, replyMessage,
+      (source) => ({
+        participant: hostParticipant,
+        content: [{
+          type: 'text',
+          text: `${p.text('results.autoSource', { field })}\n` + JSON.stringify({
+            round,
+            remainingRounds: rbw.maxRounds - round,
+            ...(Number.isFinite(rbw.maxReadCalls) ? { remainingReadCalls: rbw.maxReadCalls - readCallsUsed } : {}),
+            source,
+            ...(stillUnread.length > 0 ? { stillUnread: stillUnread.slice(0, MAX_RBW_SOURCE_REFS), stillUnreadCount: stillUnread.length } : {}),
+            remainingSourceChars: reader.remainingChars,
+            sourceNotice: p.text('results.sourceNotice'),
+          }),
+        }],
+      }), true);
+    const foldMayFollow = compaction !== undefined && compactions.length < compaction.maxCompactions && round + 1 < rbw.maxRounds;
+    if (freeTokens < 0 || !pages.some((page) => page.next === undefined || foldMayFollow)) {
+      for (const page of pages) reader.withdraw(page);
+      sourcePageTokens = tokensBefore;
+      return false;
+    }
+    autoReads++;
+    conversation.push(replyMessage, message);
+    roundReads.set(message, { queries: [], shows: [], source: pages });
+    return true;
+  };
+
   // Late (nativeReview.v1GapReview): the same single corrective round, for a reply the Host refused before
   // it read or wrote anything for it: a decision the parser refuses, a lookup over the read calls left, a
   // final decision with candidates or updates before any search. Every check stands as it was; the
@@ -4793,29 +4922,11 @@ async function runReadBeforeWriteReview(params: {
         readCallsUsed += step.trees.length;
       }
 
-      // gap-review-5, late: reading on what the source shows cut. The Host serves it from this pass's own
-      // source (no OKFy read, not one of the read calls); a ref it does not serve is answered by a fixed word.
-      // A page is no longer than the ceiling has room for beside this lookup's other results; its "next" names the rest.
-      // `whole`: the pages, by their place in the lookup, that were served already and end their cut text.
-      const roundPages: LateSourcePage[] = [];
-      const readSource = (refs: readonly string[], roomChars: number, whole: ReadonlyMap<number, LateSourcePage> = new Map()) => {
-        let room = roomChars;
-        return refs.map((ref, index) => {
-          const done = whole.get(index);
-          if (done) return done;
-          const read = options.lateSource ? options.lateSource.page(ref, room) : { ok: false as const, why: 'unknown' as const };
-          if (!read.ok) return { ref, refused: lateSourceRefused(read.why, p) };
-          room -= read.page.text.length;
-          roundPages.push(read.page);
-          return read.page;
-        });
-      };
-
       const replyMessage: NormalizedMessage = {
         participant: assistantParticipant,
         content: [{ type: 'text', text: responseText }],
       };
-      const resultsWith = (roundSource: ReturnType<typeof readSource> | null): NormalizedMessage => ({
+      const resultsWith = (roundSource: readonly SourceAnswer[] | null): NormalizedMessage => ({
         participant: hostParticipant,
         content: [
           {
@@ -4840,54 +4951,9 @@ async function runReadBeforeWriteReview(params: {
           },
         ],
       });
-      // The room for source pages is what the ceiling leaves beside this lookup without them, over the rounds so far or,
-      // where a fold can still give those back, over the opening message.
-      // Without compaction a page that ends its cut text comes first: it is served whole wherever the request, as
-      // assembled, holds it, also in the room a later note would need. No write may cite that row, and no gap closes,
-      // on less. A page that cannot end its cut leaves one lookup's room (sourceLookupHeadroomTokens) while the pass has
-      // been shown no note and may still open one, and after that a bare round's (sourceContinuationTokens): a source
-      // lookup is no read call, so its "next" may be followed with none left. Only the last lookup leaves nothing.
-      // With compaction the room of a fold's note is left free, also once its folds are used up. Text that grows as it
-      // is serialized is measured, and served shorter.
-      let resultsMessage = resultsWith(null);
-      if (late && step.source) {
-        const refs = step.source;
-        const reader = options.lateSource;
-        const folds = compaction !== undefined && compactions.length < compaction.maxCompactions;
-        const kept = folds ? conversation.slice(0, 1) : conversation;
-        const freeTokens = (results: NormalizedMessage): number => late.ceilingTokens - tailTokens([...kept, replyMessage, results]);
-        const freeBefore = freeTokens(resultsWith([]));
-        const whole = new Map<number, LateSourcePage>();
-        if (!compaction && reader) {
-          for (const [index, ref] of refs.entries()) {
-            if (reader.isReadToEnd(ref)) continue;
-            const read = reader.page(ref);
-            if (!read.ok) continue;
-            whole.set(index, read.page);
-            // Measured with a refusal in the place of every other ref (no room: nothing more is served here).
-            if (reader.isReadToEnd(ref) && freeTokens(resultsWith(readSource(refs, 0, whole))) >= 0) continue;
-            whole.delete(index);
-            reader.withdraw(read.page);
-          }
-        }
-        const free = whole.size > 0 ? freeTokens(resultsWith([...whole.values()])) : freeBefore;
-        const lookupMayFollow = round + 1 < rbw.maxRounds;
-        const firstNoteMayFollow = lookupMayFollow && readCallsUsed < rbw.maxReadCalls &&
-          ![...shownById.values()].some((shown) => shown.exists);
-        const roomTokens = freeBefore + sourcePageTokens;
-        const heldTokens = compaction ? Math.ceil(JOURNAL_MAX_CHARS / SOURCE_CHARS_PER_TOKEN)
-          : firstNoteMayFollow ? sourceLookupHeadroomTokens(rbw, roomTokens)
-          : lookupMayFollow ? sourceContinuationTokens(roomTokens) : 0;
-        let roomChars = Math.max(0, (free - heldTokens) * SOURCE_CHARS_PER_TOKEN);
-        for (let attempt = 1; ; attempt++) {
-          resultsMessage = resultsWith(readSource(refs, roomChars, whole));
-          if (attempt === SOURCE_SIZE_ATTEMPTS || roundPages.length === 0 || freeTokens(resultsMessage) >= heldTokens) break;
-          for (const page of roundPages.splice(0)) reader?.withdraw(page);
-          roomChars = Math.floor(roomChars / 2);
-        }
-        roundPages.push(...whole.values());
-        sourcePageTokens += Math.max(0, freeBefore - freeTokens(resultsMessage));
-      }
+      const served = late && step.source ? serveSource(round, step.source, replyMessage, resultsWith) : null;
+      const resultsMessage = served?.message ?? resultsWith(null);
+      const roundPages = served?.pages ?? [];
       conversation.push(replyMessage, resultsMessage);
       roundReads.set(resultsMessage, { queries: roundQueries, shows: roundShown, ...(roundPages.length > 0 ? { source: roundPages } : {}) });
       continue;
@@ -5236,13 +5302,16 @@ async function runReadBeforeWriteReview(params: {
       // text, input or result whose omitted part was not read to its end refuses the plan, and so does an
       // update with no rows named while such cuts stand in the stretch. The Host checks the rows the
       // Review named; it cannot know of a row the Review used and did not name. (A plan before any search
-      // of this pass is refused below as it always was; it is not judged here.)
+      // of this pass is refused below as it always was; it is not judged here.) The unread parts are read on for the
+      // Review where they fit (autoReadEvidence); otherwise the plan is answered with the correction, or refused.
       const reader = options.lateSource;
       if (reader && queries.length > 0) {
         const stretch = new Set<number>(options.messages.map((row) => row.sequence));
         const open = reader.unread();
         const anyUnread = open.texts + open.inputs + open.results > 0;
         let fault: { code: LateEvidenceFault; field: string; refs: string[] } | null = null;
+        // Every update's unread parts, once each; a fault only the Review can mend is answered before any of them is read.
+        const unreadRefs = new Set<string>();
         for (const [index, update] of step.updates.entries()) {
           const field = `updates[${index}].evidence`;
           if (!update.evidence) {
@@ -5251,10 +5320,12 @@ async function runReadBeforeWriteReview(params: {
             fault = { code: 'evidence-outside', field, refs: [] };
           } else {
             const refs = reader.unreadIn(update.evidence);
-            if (refs.length > 0) fault = { code: 'evidence-unread', field, refs };
+            for (const ref of refs) unreadRefs.add(ref);
+            if (refs.length > 0 && !fault) fault = { code: 'evidence-unread', field, refs };
           }
-          if (fault) break;
+          if (fault && fault.code !== 'evidence-unread') break;
         }
+        if (fault?.code === 'evidence-unread' && autoReadEvidence(round, responseText, fault.field, [...unreadRefs])) continue rounds;
         if (fault) {
           if (lateCorrectable(round)) {
             correct(round, fault.code, responseText, lateEvidenceCorrectionText(fault.code, fault.field, fault.refs, rbw.maxRounds - round, p));

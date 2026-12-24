@@ -564,6 +564,13 @@ export class LateSourceReader {
     return this.readThrough(cut) >= cut.to;
   }
 
+  /** How many characters of the omitted part a ref names are left from the first one not served on. A ref of no such block: 0. */
+  unreadChars(ref: string): number {
+    const at = ref.indexOf('@');
+    const cut = at > 0 ? this.byRef.get(ref.slice(0, at)) : undefined;
+    return cut === undefined ? 0 : cut.to - this.readThrough(cut);
+  }
+
   /** Whether the whole omitted part of the block a ref names was served. A ref of no such block: false. */
   isReadToEnd(ref: string): boolean {
     const at = ref.indexOf('@');
