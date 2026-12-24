@@ -358,7 +358,8 @@ export interface AttachedTerminal {
   detach(): void;
 }
 
-export async function runTui(context: AppContext | AttachedTerminal): Promise<void> {
+/** @param following Called once the TUI draws what the framework reports. */
+export async function runTui(context: AppContext | AttachedTerminal, following?: () => void): Promise<void> {
   const app = 'framework' in context ? context : undefined;
   const terminal = 'ready' in context ? context : undefined;
   if (app) localTools(); // Resolve foreground imports before taking over the terminal.
@@ -3201,6 +3202,7 @@ export async function runTui(context: AppContext | AttachedTerminal): Promise<vo
       if (event.type === 'command-output' && typeof event.text === 'string') addLine(event.text, GRAY);
       else onTrace(event);
     }, cleanup);
+    following?.();
   });
 }
 

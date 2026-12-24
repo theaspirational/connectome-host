@@ -113,7 +113,10 @@ no legacy `store`, and either a fresh install or a single-link regular
 `sessions.json` with matching ids and an installed selected store or a
 verifiable pending first installation. Preflight reads the pending files
 without opening a Chronicle or changing them. After admission, start the
-same Host bundle to finish the installation.
+same Host bundle to finish the installation. If `sessions.json` is missing
+beside exactly one store, the preflight checks a private copy of that store
+under `TMPDIR`, and passes with `reselects=true` when a start would select the
+store again; stop the Host first.
 
 ## 3. Offline smoke run (zero cost, no API keys)
 

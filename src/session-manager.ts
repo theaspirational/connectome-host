@@ -9,8 +9,11 @@ export interface SessionMeta {
   id: string;
   name: string;
   manuallyNamed: boolean;
-  createdAt: string;
+  /** Absent where sessions.json was lost, and with it when this was. */
+  createdAt?: string;
   lastAccessedAt: string;
+  /** When a start found the store with no sessions.json and listed it anew. */
+  reselectedAt?: string;
   messageCount?: number;
   /** Only between first selection and installation, never a second selection. */
   pendingCreation?: { kind: 'first-chronicle-v1'; sha256: string };

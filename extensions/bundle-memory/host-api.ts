@@ -80,6 +80,18 @@ export interface RecipeValidatorContext {
   writtenConfig: unknown;
 }
 
+/** A session store as the host reads it for a StoreCheck, from a private copy. */
+export interface StoredStates {
+  namespace: string;
+  ids: readonly string[];
+  sequence: number;
+  read(id: string): unknown;
+  records(type: string): ReadonlyArray<{ sequence: number; payload: Buffer } | null>;
+}
+
+/** What the extension says of its states in a store with no session index. */
+export type StoreCheck = (stored: StoredStates) => { covers: readonly string[]; unsettled: readonly string[] };
+
 /** An `ops:alert` as its producer sent it. */
 export interface OpsAlertView {
   kind: string;
@@ -189,6 +201,8 @@ export interface ExtensionApi {
   registerStrategy(type: string, factory: (ctx: StrategyFactoryContext) => ContextStrategy): void;
   registerModule(factory: (ctx: ModuleFactoryContext) => Module): void;
   registerWebRoute(path: string, handler: WebRouteHandler): void;
+  /** Absent on a host that never selects a store without its index. */
+  registerStoreCheck?(check: StoreCheck): void;
   /** Absent on a host whose service home takes no classes. */
   registerNoticeHomeClass?(kind: string, homeClass: NoticeHomeClass): void;
   /** Absent on a host that has no private provider attempts. */

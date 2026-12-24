@@ -60,6 +60,11 @@ export function checkLayout(data: string, indexed: boolean): 'legacy' | 'fresh' 
     return 'legacy';
   }
   if (!indexed) {
+    const stores = root ? fs.readdirSync(dir).filter(name => STORE_ID.test(name)) : [];
+    if (stores.length) {
+      refuse(`sessions.json is missing from ${data}, and ${dir} holds ${stores.join(', ')}. This check selects none. ` +
+        'Restore sessions.json, or, for one store, start the Host once: it selects that store again if its own checks pass');
+    }
     if (root) checkRemnants(dir);
     checkFresh(data);
     return 'fresh';
@@ -92,7 +97,8 @@ export function selectedSession(data: string, index: SessionIndex, purpose: 'sta
   return index.sessions[id]!;
 }
 
-const files = ['LOCK', 'MANIFEST', 'branches.bin', 'records.log', 'state-indexes.bin', 'state.bin'];
+export const STORE_ID = /^[a-f0-9]{8}$/;
+export const STORE_FILES = ['LOCK', 'MANIFEST', 'branches.bin', 'records.log', 'state-indexes.bin', 'state.bin'];
 export const FIRST_STORE_KIND = 'first-chronicle-v1';
 
 // Chronicle 0.8's empty, closed inventory. Never ask Chronicle to open a
@@ -101,9 +107,9 @@ export function fingerprint(path: string, session: SessionMeta, prepare?: (fd: n
   const root = fs.lstatSync(path);
   const invalid = () => refuse(`not a pristine first store: ${path}`);
   if (!root.isDirectory() || (root.mode & 0o7777) !== PRIVATE_DIR_MODE || root.uid !== process.getuid!()
-    || root.dev !== fs.statSync(dirname(path)).dev || fs.readdirSync(path).length !== files.length + 1) invalid();
+    || root.dev !== fs.statSync(dirname(path)).dev || fs.readdirSync(path).length !== STORE_FILES.length + 1) invalid();
   const hash = createHash('sha256').update(JSON.stringify([FIRST_STORE_KIND, session.id, session.createdAt]));
-  for (const name of [...files, 'blobs']) {
+  for (const name of [...STORE_FILES, 'blobs']) {
     const entry = join(path, name);
     const info = fs.lstatSync(entry);
     const blobs = name === 'blobs';
@@ -134,7 +140,7 @@ export function firstSession(id: string, now: string): SessionMeta {
 // exact selecting bytes, not just equivalent parsed metadata.
 export function checkPending(data: string, session: SessionMeta, indexText: string, check?: (path: string) => void) {
   const { id, createdAt, pendingCreation } = session;
-  if (!pendingCreation || !/^[a-f0-9]{8}$/.test(id) || !Number.isFinite(Date.parse(createdAt))
+  if (!pendingCreation || !STORE_ID.test(id) || createdAt === undefined || !Number.isFinite(Date.parse(createdAt))
     || new Date(createdAt).toISOString() !== createdAt || !/^[a-f0-9]{64}$/.test(pendingCreation.sha256)) {
     refuse('invalid first session binding');
   }

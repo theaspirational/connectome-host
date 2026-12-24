@@ -293,6 +293,12 @@ export class PublicationJournal {
     }
   }
 
+  /** The attempts in records already read, for a look that writes nothing: every write throws. */
+  static stored(records: ReturnType<PublicationStore['getRecords']>, namespace: string): PublicationJournal {
+    const refused = (): never => refuse('this look writes nothing');
+    return new PublicationJournal({ getRecordIdsByType: () => [], getRecords: () => records, appendJson: refused, sync: refused }, namespace);
+  }
+
   /** Why nothing may be written, or null. */
   get fault(): string | null { return this.faultReason; }
 

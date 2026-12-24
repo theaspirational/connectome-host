@@ -1,7 +1,7 @@
 import {
   accessSync, closeSync, constants, existsSync, fstatSync, lstatSync, openSync, readdirSync, readFileSync, realpathSync, writeSync,
 } from 'node:fs';
-import { join, resolve } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
   McplServerConnection,
@@ -31,7 +31,7 @@ const { effectiveMaxTokens } = await hostModule('src/recipe-fit.ts') as {
   effectiveMaxTokens(recipe: Recipe, model: string): number;
 };
 const { isolateTools, loadExtensions } = await hostModule('src/extensions.ts') as {
-  loadExtensions(recipe: Recipe): Promise<{ toolIsolation?: unknown }>;
+  loadExtensions(recipe: Recipe): Promise<{ toolIsolation?: unknown; storeChecks: readonly unknown[] }>;
   isolateTools(registry: unknown, recipe: Recipe, servers: McplServerConfig[], storePath: string): ToolIsolationResult | undefined;
 };
 const {
@@ -47,8 +47,21 @@ const {
 const { agentOverlayPath } = await hostModule('src/update/agent-overlay-path.ts') as {
   agentOverlayPath(cwd: string, env: NodeJS.ProcessEnv): string;
 };
-const { checkPreflightLayout } = await hostModule('src/session-layout.ts') as {
+const { checkPreflightLayout, STORE_ID } = await hostModule('src/session-layout.ts') as {
   checkPreflightLayout(data: string, index: unknown, indexText: string): void;
+  STORE_ID: RegExp;
+};
+const { checkSoleStore } = await hostModule('src/session-reselect.ts') as {
+  checkSoleStore(data: string, options: {
+    trialOver: string | null; agentName(sidecar?: string): string; storeChecks: readonly unknown[]; say(line: string): void; scratch?: string;
+  }): Promise<object | null>;
+};
+const { resolveAgentName } = await hostModule('src/agent-name.ts') as {
+  resolveAgentName(names: { explicit?: string; sidecar?: string; default: string }): { name: string };
+};
+const { currentForStart, releaseHere } = await hostModule('src/update/host.ts') as {
+  currentForStart(root: string): string | null;
+  releaseHere(env: NodeJS.ProcessEnv): { root: string; release: string } | null;
 };
 const { parseHandWrittenJson } = await hostModule('src/hand-written-json.ts') as { parseHandWrittenJson(text: string): unknown };
 
@@ -148,11 +161,18 @@ export interface PreflightOptions {
    * Stop after the Host's connector admission (checks `recipe` and
    * `host-isolation`): no DNA, bundle-policy, git, OKFy handshake or provider
    * check, so no child process, no network and nothing written by the
-   * preflight. It does import and register the build's bundle-memory
-   * extension: this checks a trusted build, it is not a sandbox for
-   * arbitrary extension code.
+   * preflight, but for the private copy that `scratchDir` tells of. It does
+   * import and register the build's bundle-memory extension: this checks a
+   * trusted build, it is not a sandbox for arbitrary extension code.
    */
   readonly admissionOnly?: boolean;
+  /**
+   * Where a private copy of the store goes when sessions.json is missing
+   * beside exactly one store: the Host's own check of whether it would select
+   * that store again opens the copy, never the store. It is removed before
+   * the preflight returns. Default: the system's temporary directory.
+   */
+  readonly scratchDir?: string;
 }
 
 /** A refusal with its fixed code and count/boolean facts; its message is detail only. */
@@ -298,11 +318,12 @@ function readRegularIndex(indexPath: string, st: ReturnType<typeof lstatSync> & 
  * socket, device or other special file at any depth (lstat, links not
  * followed; only a pending first store needs file contents checked) and no
  * other filesystem mounted inside. Only then does the whole-tree store
- * check cover every store the Host can open. Nothing is created, migrated
- * or followed. The snapshot is compared
+ * check cover every store the Host can open. With no index beside exactly one
+ * store, `soleStore` leaves the verdict to the Host's own check of that store
+ * (checkReselection). Nothing is created, migrated or followed. The snapshot is compared
  * again after admission; any observed difference refuses.
  */
-function inspectLayout(dataDir: string): { problem?: Refusal; snapshot: string } {
+function inspectLayout(dataDir: string): { problem?: Refusal; snapshot: string; soleStore?: boolean } {
   const problem = (code: FailureCode, message: string, facts?: PreflightFacts) => ({ problem: new Refusal(code, message, facts), snapshot: '' });
   const why = 'the supported layout is plain directories and regular files under DATA_DIR/sessions, with no symlink and no legacy store';
   const indexPath = join(dataDir, 'sessions.json');
@@ -343,6 +364,7 @@ function inspectLayout(dataDir: string): { problem?: Refusal; snapshot: string }
   // Use only the snapshot read through readRegularIndex, never reopen the
   // index by path. Keep the more specific tree diagnostics below.
   const checked = (snapshot: string) => {
+    if (!indexStat && stat && readdirSync(sessions).filter(name => STORE_ID.test(name)).length === 1) return { snapshot, soleStore: true };
     try {
       checkPreflightLayout(dataDir, index, indexText);
       return { snapshot };
@@ -373,6 +395,26 @@ function inspectLayout(dataDir: string): { problem?: Refusal; snapshot: string }
     }
   }
   return checked([indexText, ...entries.sort()].join('\n'));
+}
+
+/**
+ * With no sessions.json beside one store, a start selects that store again
+ * only if it is whole and settled. This asks the Host's own check the same,
+ * with the store checks of the extension the start would load, and selects
+ * nothing.
+ */
+async function checkReselection(dataDir: string, recipe: Recipe, storeChecks: readonly unknown[], hostEnv: NodeJS.ProcessEnv, scratch?: string) {
+  try {
+    const here = releaseHere(hostEnv);
+    const current = here && currentForStart(here.root);
+    await checkSoleStore(dataDir, {
+      trialOver: current && current !== here!.release ? current : null,
+      agentName: sidecar => resolveAgentName({ explicit: recipe.agent.name, sidecar, default: 'agent' }).name,
+      storeChecks, say: () => {}, ...(scratch ? { scratch } : {}),
+    });
+  } catch (error) {
+    throw new Refusal('session-not-reselectable', messageOf(error));
+  }
 }
 
 /** mcpl-servers.json and the agent overlay of the working directory, as read for the check. */
@@ -761,6 +803,7 @@ async function runPreflight(options: PreflightOptions): Promise<PreflightResult>
       }
     }
     bundleRoot = realpathSync(resolvedConfig.bundlePath);
+    if (layout.soleStore) await checkReselection(dataDir, recipe, extensions.storeChecks, hostEnv, options.scratchDir);
 
     // A snapshot of stable files: fail closed on any difference observed
     // since the checks above.
@@ -784,11 +827,12 @@ async function runPreflight(options: PreflightOptions): Promise<PreflightResult>
       name: 'host-isolation',
       ok: true,
       code: 'ok',
-      facts: { connectors: ordinary.length },
+      facts: { connectors: ordinary.length, ...(layout.soleStore ? { reselects: true } : {}) },
       detail: `stdio memory connector -> ${bundleRoot} (data dir ${dataDir}, sessions tree protected)` +
         (ordinary.length
           ? `; admitted ordinary connectors: ${ordinary.map(({ id }) => `${id} (${resolvedConfig.ordinaryConnectors[id]?.kind ?? 'unknown kind'})`).join(', ')}`
-          : '; no ordinary connectors'),
+          : '; no ordinary connectors') +
+        (layout.soleStore ? '; sessions.json is missing, and a start would select the one store there again' : ''),
     });
   } catch (err) {
     const { code, facts } = admission
@@ -902,7 +946,11 @@ async function childMain(argv: string[]): Promise<never> {
   if (!reportFile || !recipePath) die();
   let encoded: string;
   try {
-    encoded = encodeReport(preflightReport(await runBundleMemoryPreflight({ recipePath: recipePath!, dataDir, admissionOnly })));
+    encoded = encodeReport(preflightReport(await runBundleMemoryPreflight({
+      recipePath: recipePath!, dataDir, admissionOnly,
+      // The parent's private directory, which it removes even if this process is killed.
+      scratchDir: dirname(reportFile!),
+    })));
   } catch {
     return die();
   }

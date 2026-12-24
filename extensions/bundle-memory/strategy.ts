@@ -840,8 +840,9 @@ export function readStoredMemoryState(
 
 /**
  * What is structurally wrong with a stored version 3 state (its DNA binding
- * and write journal aside), or null. Used by every start and by
- * initial-baseline.ts.
+ * and write journal aside), or null. Read alike by every start (loadState),
+ * initial-baseline.ts and the look at a store with no session index
+ * (settled-state.ts).
  */
 export function storedStateFault(raw: PersistedBundleStrategyState, currentSequence: Sequence): string | null {
   if (!raw.activeFiles.every(f => f && typeof f.relativePath === 'string' && typeof f.content === 'string'))

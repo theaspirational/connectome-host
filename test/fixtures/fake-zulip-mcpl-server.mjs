@@ -25,6 +25,7 @@ let processed = 0;
 let granted = false;
 let opened = false;
 let lastTopic;
+let publishes = 0;
 const pending = new Map();
 
 function request(method, params) {
@@ -145,6 +146,7 @@ rl.on('line', (line) => {
       return;
     case 'tools/call':
       log('tools/call', { name: msg.params?.name, arguments: msg.params?.arguments });
+      if (process.env.FAKE_ZULIP_TOOLS === 'silent') return; // Takes the call and never answers.
       reply(msg.id, { content: [{ type: 'text', text: JSON.stringify({ result: 'success', id: 4242 }) }] });
       return;
     case 'channels/open':
@@ -160,7 +162,12 @@ rl.on('line', (line) => {
       return;
     case 'channels/publish':
       log('publish', { channelId: msg.params?.channelId, content: msg.params?.content, ...(pilot ? { topic: lastTopic } : {}) });
-      if (msg.id !== undefined && msg.id !== null) reply(msg.id, { delivered: true, messageId: 'sent-1' });
+      if (msg.id !== undefined && msg.id !== null) {
+        // FAKE_ZULIP_PUBLISH: `refused` posts nothing and says so; `unconfirmed` answers with no valid receipt; `silent` never answers, `once` only the first.
+        const answers = { silent: 0, once: 1 }[process.env.FAKE_ZULIP_PUBLISH] ?? Infinity;
+        if (++publishes <= answers) reply(msg.id, process.env.FAKE_ZULIP_PUBLISH === 'refused' ? { delivered: false }
+          : process.env.FAKE_ZULIP_PUBLISH === 'unconfirmed' ? {} : { delivered: true, messageId: 'sent-1' });
+      }
       return;
     default:
       if (msg.id !== undefined && msg.id !== null) reply(msg.id, {});

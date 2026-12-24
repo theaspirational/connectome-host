@@ -502,7 +502,106 @@ including on failure. With no prior selection it still selects each import.
 This boundary is one save, not a transaction with framework start or store
 changes. A legacy move precedes publication; deletion removes the store
 only after publication and parent sync. An interruption can thus leave
-an unindexed store. There is no new recovery policy for a missing index.
+an unindexed store.
+
+### A missing session index
+
+A start that finds no `sessions.json`, no legacy `store` and exactly one
+store under `sessions/` can select that store again
+(`src/session-reselect.ts`). The one-writer rule above is what makes this
+safe: stop everything else that uses the directory, and start the bundle
+that last ran it. `src/session-probe.ts` reads the original, and opens only
+a private copy of it, under the system's temporary directory (`TMPDIR`),
+which needs room for the whole store. The copy is removed afterwards; a Host
+killed meanwhile leaves it there, as `store-probe-*`, mode 0700.
+
+The store must have a known layout and format, held still, and open with
+nothing to recover. The start is refused, naming what it found and changing
+nothing, if there is more than one store, another layout, a possible copy of
+the index, a store that is held, incomplete, repaired by its first open,
+damaged or empty, or a sign of unfinished work:
+
+- input no resident was shown, or whose showing isn't on record; a resident's
+  last turn with no reply, or a tool round it never went on from. This goes by
+  the order of the resident's own window, where input that came during a turn
+  follows that turn's reply, and by the recorded start of its last turn. A
+  resident that stayed silent on purpose looks the same, and is refused too.
+  So does a message that came after the last reply and woke nobody, such as
+  ambient chatter behind a wake gate, which can be how a busy channel rests;
+- a last reply that may have gone to a channel, unless the store says what
+  became of it (below);
+- speech held as a draft, until its resident delivers or dismisses it. A draft
+  whose sending has no known outcome may have been posted, so dismissing it
+  doesn't settle it; only a delivery does;
+- undelivered results, interrupted agents or subagents, a tune-out,
+  coalesced pushes, deferred writes, a quiesced host, or an unknown recovery
+  file;
+- `headless.pid`, `self-restart.json`, or a fleet child that may still run;
+- an agent registry that doesn't list the agent the recipe runs, a state the
+  check doesn't know, or a release on its trial.
+
+What the last turn was asked doesn't show where its reply went: a turn at the
+console can speak to a channel too. So on a store whose framework ever had an
+MCPL server, and for any turn that a channel asked, a row has to say what
+became of the reply:
+
+| Routing (`agent.proseRouting`) | What settles the last reply |
+|---|---|
+| `locus`, `hybrid`, `locked` | A `[delivered]` receipt that names only channels, or a `[send-undeliverable]` row for the whole reply, which had no channel to go to. The notice says so of the latter. |
+| `disabled` | The `[delivered]` receipt that says its plain speech was kept in the transcript, and nothing else. |
+| `explicit` | Nothing. The framework records no delivery in this mode, only failures and held drafts, so a reply that arrived looks like one cut off on its way. |
+
+A silent heartbeat's turn posts none of its plain speech in any mode, and gets
+no receipt. Its rows carry `silentHeartbeat` with the resident's own name, only
+if nothing but silent heartbeats woke it, so its last words are settled as they
+are. It answers nobody, so it settles nothing before it either: the check looks
+at the store as it was before the finished silent heartbeats at its end. Input
+that was never answered, a tool round that was cut off, a reply with no words
+and a reply that a Host was cut off sending are refused as they would be
+without those heartbeats. So is an earlier heartbeat that was itself cut off,
+or that ended with a tool call and no words after it. A turn that left no row
+at all shows only by its start, and the framework keeps the last 20 of those:
+after 20 heartbeats it no longer shows. A turn that a message woke too is an
+ordinary one.
+
+A reply that failed, wasn't confirmed, or was partly held or suppressed is
+refused, and so is one with no such row: the Host may have died while it sent
+it. The refusal says that the reply may or may not have arrived. Nothing is
+sent again; if it could have gone to a channel, look for it there. Keep a copy
+of `sessions.json` for a resident with explicit routing: once it has replied,
+only that file selects its session, and silent heartbeats since don't change
+that.
+
+Two more refusals are for want of a record, not a sign that something was
+lost. A last reply with no words gets no row, and the same turn may have
+spoken before it. And a console turn on a Host whose MCPL servers were all
+removed gets no row either, while the store still shows that there were some.
+
+An extension's state is known only if the extension is loaded and vouches for
+it (`registerStoreCheck` in `src/extensions.ts`). Bundle-memory does
+(`extensions/bundle-memory/settled-state.ts`) for a state that is sound, that
+matches the recipe's DNA and the bundle's `core/` on disk, and that owes
+nothing: no Review write in doubt, generation waiting to become active, turn
+held back, window move, wake or timeline entry, and no `ownerAdoption` in the
+recipe.
+
+Finding none doesn't prove that every outside action was settled. Reminders
+and due heartbeats aren't checked or changed: they go on as after any start.
+
+The Host then publishes `sessions.json` by the save above, holding the
+store's lock, if nothing changed since the look. A cut before the rename
+leaves no index, and the next start does it all again; after it, the next
+start is an ordinary one. The entry has the store's own id, a name made from
+it, `reselectedAt`, and no `createdAt`. A notice on stderr (or in
+`headless.log`), an ops alert, which the TUI draws, and `/session` say that
+the index was missing.
+They don't say that this session was the latest or the only one.
+
+The store audit refuses a store with no index. The bundle-memory preflight
+asks `checkSoleStore()`, the same check on a private copy, whether the Host
+would select the store: it passes with `reselects`, or refuses with
+`session-not-reselectable`. Both select nothing and write nothing in the data
+directory.
 
 ## Scripts
 
@@ -532,6 +631,8 @@ Claude Code transcripts are ingested by the procedure in
 | `src/extensions.ts`, `src/workspace-mounts.ts`, `src/retrieval-config.ts`, `src/agent-name.ts` | Recipe helpers shared by runtime and validation. |
 | `src/mcpl-config.ts` | Server registry, agent overlay, child env. |
 | `src/session-manager.ts`, `src/synesthete.ts` | Sessions; auto-naming (after the third user message). |
+| `src/session-start.ts`, `src/session-layout.ts` | First session and selected store at start; layout checks shared with audit and preflight. |
+| `src/session-reselect.ts`, `src/session-probe.ts` | A start with a sole store and no index: the read-only probe, and the selection. |
 | `src/logging-adapter.ts`, `src/logging-bedrock-adapter.ts`, `src/logging-provider-wrapper.ts` | Wire logging per provider. |
 | `src/codex-subscription-adapter.ts` | ChatGPT-subscription transport. |
 | `src/call-ledger.ts`, `src/call-pricing.ts`, `src/quota-meter.ts` | Cost, cache verdicts, subscription quota. |

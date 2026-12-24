@@ -97,6 +97,7 @@ import { TURN_SETTLED_TRACES } from './state/turn-trace.js';
 import { readHostVersions, setCallLogPath, type HostVersions } from './bug-report.js';
 import type { SessionManager } from './session-manager.js';
 import { prepareDataDirectory, startSession } from './session-start.js';
+import { reselectSoleStore } from './session-reselect.js';
 import { startFramework } from './start-framework.js';
 import { stopAfterFailedSetup } from './stop-after-failed-setup.js';
 import { stopFramework } from './stop-framework.js';
@@ -1325,15 +1326,23 @@ async function main() {
   // legacy migration, not just before the framework's open.
   let placesForTrial: string[] | null = null;
   let checkStore = (_path: string): void => {};
+  let trialOver: string | null = null;
   if (installHere !== null) {
     const install = installHere;
     const current = currentForStart(install.root);
     if (current !== null && current !== install.release) {
+      trialOver = current;
       const places = placesOnTrial(current, () => trialPlaces(install.root));
       placesForTrial = places;
       checkStore = path => checkActiveStore(path, current, places);
     }
   }
+  const reselected = await reselectSoleStore(config.dataDir, {
+    trialOver,
+    agentName: (sidecar) => resolveAgentName({ explicit: recipe.agent.name, sidecar, default: 'agent' }).name,
+    storeChecks: extensions.storeChecks,
+    say: (line) => console.warn(`[session] ${line}`),
+  });
   const { manager: sessionManager, session: activeSession } = startSession(config.dataDir, checkStore);
 
   const resolved = resolveAgentName({
@@ -1401,6 +1410,8 @@ async function main() {
   const storePath = sessionManager.getStorePath(activeSession.id);
   let appForAlerts: AppContext | null = null;
   const queuedAlerts: Array<[string, string, Record<string, unknown>]> = [];
+  // stderr alone would be lost behind the TUI, and isn't in the Web UI.
+  if (reselected !== null) queuedAlerts.push(['session-index-missing', reselected, { session: activeSession.id }]);
   const credentialSource = anthropicCredentials ?? codexAdapter?.credentialSource() ?? null;
   const credentials = credentialSource
     ? new CredentialMonitor({
@@ -1548,10 +1559,15 @@ async function main() {
   const serve = (): void => { getWebUiModule(app.framework)?.setApp(app); };
   if (batch) serve();
   else hostUpdate.whenStopAttached(serve);
-  for (const [kind, message, data] of queuedAlerts.splice(0)) {
-    (framework as unknown as { notifyOpsAlert?: (k: string, a: string, m: string, d?: Record<string, unknown>) => void })
-      .notifyOpsAlert?.(kind, agentName, message, data);
-  }
+  const sendQueuedAlerts = (): void => {
+    for (const [kind, message, data] of queuedAlerts.splice(0)) {
+      (framework as unknown as { notifyOpsAlert?: (k: string, a: string, m: string, d?: Record<string, unknown>) => void })
+        .notifyOpsAlert?.(kind, agentName, message, data);
+    }
+  };
+  // The TUI hides stderr and only draws alerts sent once it follows the
+  // framework, so it asks for these itself.
+  if (headless || noTui) sendQueuedAlerts();
 
   try {
     if (headless) {
@@ -1566,7 +1582,7 @@ async function main() {
       await runPiped(app);
     } else {
       const { runTui } = await import('./tui.js');
-      await runTui(app);
+      await runTui(app, sendQueuedAlerts);
     }
   } finally {
     if ((!headless && !noTui) || app.selectionFailure) {

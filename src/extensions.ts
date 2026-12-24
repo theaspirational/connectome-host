@@ -194,6 +194,31 @@ const PRIVATE_PROVIDER_ATTEMPTS: PrivateProviderAttempts = {
   markSafe: markPrivateSafe,
 };
 
+/** A session store as a StoreCheck reads it, from a private copy. */
+export interface StoredStates {
+  /** The namespace of the recipe's agent, which its strategy's states start with. */
+  namespace: string;
+  /** Every state the store has. */
+  ids: readonly string[];
+  /** The store's last sequence. */
+  sequence: number;
+  /** A state's value, or null when it has none. */
+  read(id: string): unknown;
+  /** The store's own records of a type, of every branch, in order; null for one that is gone. */
+  records(type: string): ReadonlyArray<{ sequence: number; payload: Buffer } | null>;
+}
+
+/**
+ * What an extension says of its own states in a store whose sessions.json is
+ * missing, before the Host selects that store again (session-reselect.ts) and
+ * in a preflight. `covers` are the ids it knows and has looked at: the Host
+ * refuses any other state it doesn't know. `unsettled` says what stops the
+ * selection, each as a clause ("the memory state owes a window move"): work
+ * the next start would go on with, and anything that isn't known. It must
+ * change nothing anywhere. A throw also stops the selection.
+ */
+export type StoreCheck = (stored: StoredStates) => { covers: readonly string[]; unsettled: readonly string[] };
+
 export interface ExtensionApi {
   /** The host's private provider attempts, for a module that runs background
    *  rounds whose content must stay out of the host's logs. Calling it
@@ -214,6 +239,8 @@ export interface ExtensionApi {
    *  the operator's recipe at start, which a fault refuses, and the recipe with
    *  each of a resident's own settings, which a fault leaves unused. */
   registerRecipeValidator(validate: RecipeValidator): void;
+  /** Look at the extension's own states in a store the host may select again (StoreCheck). */
+  registerStoreCheck(check: StoreCheck): void;
   /** Show the ops alerts of `kind` (`ops:alert` traces) in the Web UI as
    *  `render` gives them: its text and data in place of the producer's, and
    *  whether the ops strip shows a row and in which tone (WebNotice). Each
@@ -263,6 +290,8 @@ export interface ExtensionRegistry {
   toolIsolation?: { extensionName: string; isolate: ToolIsolation };
   /** In registration order, each with the name of the extension entry that registered it. */
   recipeValidators: Array<{ extensionName: string; validate: RecipeValidator }>;
+  /** In registration order. */
+  storeChecks: StoreCheck[];
   /** By ops alert kind; a `<kind>-clear` key where the renderer takes its clear too. */
   webNotices: Map<string, WebNoticeRenderer>;
   /** By path under `/ext/`; the page loads each one under `scripts/`. */
@@ -298,7 +327,7 @@ export function freshStrategies(build: () => ContextStrategy): () => ContextStra
 
 export function emptyExtensionRegistry(): ExtensionRegistry {
   return {
-    strategies: new Map(), modules: [], requestGuards: [], recipeValidators: [], webNotices: new Map(), webRoutes: new Map(),
+    strategies: new Map(), modules: [], requestGuards: [], recipeValidators: [], storeChecks: [], webNotices: new Map(), webRoutes: new Map(),
     privateProviderAttempts: false, noticeHomeClasses: new Map(),
   };
 }
@@ -385,6 +414,12 @@ async function loadOneExtension(
         throw new Error(`extension "${name}": registerRecipeValidator requires a function`);
       }
       registry.recipeValidators.push({ extensionName: name, validate });
+    },
+    registerStoreCheck(check) {
+      if (typeof check !== 'function') {
+        throw new Error(`extension "${name}": registerStoreCheck requires a function`);
+      }
+      registry.storeChecks.push(check);
     },
     registerWebNotice(kind, render, options) {
       if (typeof kind !== 'string' || !kind.trim() || kind.endsWith('-clear')) {
