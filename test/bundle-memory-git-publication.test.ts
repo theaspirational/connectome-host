@@ -57,7 +57,7 @@ interface HostRun {
   journal: PublicationJournal; stop: () => Promise<void>;
 }
 
-async function start(over: { env?: Record<string, string>; rows?: number; timeoutMs?: number; blindWrites?: boolean } = {}): Promise<HostRun> {
+async function start(over: { env?: Record<string, string>; rows?: number; timeoutMs?: number } = {}): Promise<HostRun> {
   const coordinator = new BundleMemoryCoordinator(resolveBundleMemoryConfig({
     bundlePath: bundle, dnaSha256: readDnaManifest(bundle).sha256, gitPublication: true }));
   const notices: string[] = [];
@@ -67,7 +67,7 @@ async function start(over: { env?: Record<string, string>; rows?: number; timeou
   for (let i = 0; i < (over.rows ?? 0); i++) store.appendJson('synthetic-message', { text: `row ${i}` });
   coordinator.reviewOpener = () => openReviewMemory({
     id: 'memory', command: '/usr/bin/python3', args: ['-B', SERVER, 'serve', bundle], env: { ...env, ...over.env }, requestTimeoutMs: over.timeoutMs ?? 30_000,
-  }, () => coordinator.publications, over.blindWrites ? undefined : async () => await coordinator.ledgerBeforeWrite?.() ?? null);
+  }, () => coordinator.publications, async () => await coordinator.ledgerBeforeWrite?.() ?? null);
   await strategy.initialize({ store, namespace: NS, messageStore: messages(store) } as never);
   coordinator.reviewMemory = await coordinator.reviewOpener();
   let stopped = false;
@@ -920,33 +920,118 @@ describe.skipIf(!HAS_CORE)('gitPublication: what the ledger holds beyond main', 
     expect(ledger()).toBe(whole);
   }, 60_000);
 
-  for (const blind of [false, true]) {
-    test(`another client killed in the middle of a proposal while the Host is up and holds nothing: ${blind
-      ? 'a write without the look ahead of it ends in the operator\'s stop, which no look lifts or repairs beside'
-      : 'the next write settles the ledger first and goes through'}`, async () => {
-      const h = await start({ rows: 5, blindWrites: blind });
+  test('another client killed in the middle of a proposal while the Host is up and holds nothing: the next write settles the ledger first and goes through', async () => {
+    const h = await start({ rows: 5 });
+    expect((await reviewWrite(h, NOTE, page('Thursdays.'))).error).toBeNull();
+    killedProposal('garden');
+    expect(ledger().endsWith('\n')).toBe(false);
+    const at = main();
+    const result = await reviewWrite(h, 'notes/room', page('North room.'));
+    expect(result.error).toBeNull();
+    expect(attemptOf(h, result.operationId).intent?.phase).toBe('settled');
+    expect(git('rev-parse', 'main^')).toBe(at);
+    expect(mends()).toHaveLength(1);
+    expect(told(h, 'bundle-ledger-row-incomplete')).toHaveLength(1);
+    expect(h.coordinator.hasUnreconciledWrite()).toBe(false);
+    expect(filed(ledger(), 'garden')).toBe(0);
+    nothingCredited(h);
+  }, 60_000);
+
+  /** A write whose OKFy finds the row of a client that was killed after the Host's look and before OKFy had the lock. */
+  async function met(h: HostRun) {
+    interruptAt('killed-ahead-of-lock');
+    const result = await reviewWrite(h, 'notes/room', page('North room.'));
+    expect(result.error).not.toBeNull();
+    expect(result.error).not.toBeInstanceOf(OkfyWriteRefusedError);
+    expect(attemptOf(h, result.operationId)).toMatchObject({ withdrawn: true, because: 'ledger-met', intent: null });
+    expect([h.coordinator.hasUnreconciledWrite(), ledger().endsWith('\n'), mends()]).toEqual([true, false, []]);
+    return result;
+  }
+  for (const restart of [false, true]) {
+    test(`a client killed between the look and OKFy's lock, ${restart ? 'cold' : 'same Host'}: proven without effect, settled with no operator, not sent again; a later write lands`, async () => {
+      let h = await start({ rows: 5 });
       expect((await reviewWrite(h, NOTE, page('Thursdays.'))).error).toBeNull();
-      killedProposal('garden');
-      const bytes = ledger();
-      expect(bytes.endsWith('\n')).toBe(false);
       const at = main();
-      const result = await reviewWrite(h, 'notes/room', page('North room.'));
-      if (blind) {
-        for (let i = 0; i < 2; i++) await nextLook(h);
-        expect(attemptOf(h, result.operationId)).toMatchObject({ withdrawn: true, because: 'uncertain' });
-        expect([held(h, 'okfy-uncertain'), h.coordinator.hasUnreconciledWrite(), mends(), ledger(), main()]).toEqual([1, true, [], bytes, at]);
-        return;
+      const { operationId } = await met(h);
+      if (restart) {
+        await h.stop();
+        h = await start();
+        expect(h.coordinator.hasUnreconciledWrite()).toBe(true);
       }
-      expect(result.error).toBeNull();
-      expect(attemptOf(h, result.operationId).intent?.phase).toBe('settled');
-      expect(git('rev-parse', 'main^')).toBe(at);
+      await h.strategy.releasePublications();
+      expect([h.coordinator.hasUnreconciledWrite(), held(h, 'okfy-uncertain'), main()]).toEqual([false, 0, at]);
       expect(mends()).toHaveLength(1);
       expect(told(h, 'bundle-ledger-row-incomplete')).toHaveLength(1);
-      expect(h.coordinator.hasUnreconciledWrite()).toBe(false);
-      expect(filed(ledger(), 'garden')).toBe(0);
+      expect(h.journal.of(operationId)).toHaveLength(1);
+      expect(existsSync(join(bundle, 'notes/room.md'))).toBe(false);
       nothingCredited(h);
+      expect((await laterWrite(h, 'notes/garden')).error).toBeNull();
+      expect(git('rev-parse', 'main^')).toBe(at);
     }, 60_000);
   }
+
+  test('the same beside uncommitted bytes of the page: nothing proves the write had no effect, so the stop stays and no byte is changed', async () => {
+    const h = await start({ rows: 5 });
+    await met(h);
+    writeFileSync(join(bundle, 'notes/room.md'), page('Somebody\'s own text.'));
+    const bytes = ledger();
+    for (let i = 0; i < 2; i++) await nextLook(h);
+    isStopped(h, 'uncommitted');
+    expect([mends(), ledger()]).toEqual([[], bytes]);
+  }, 60_000);
+
+  test('the same in a plan of which another write was announced: the operator\'s stop, also after a restart', async () => {
+    let h = await start({ rows: 5 });
+    const first = await reviewWrite(h, NOTE, page('Thursdays.'));
+    await met(h);
+    const plan = stored(h).reviewWriteJournal as ReviewWriteJournal;
+    const { sha256, commit } = first.receipt!;
+    (h.strategy as unknown as { saveReviewWriteJournal(j: ReviewWriteJournal): void }).saveReviewWriteJournal({ ...plan, ops: [
+      { ...plan.ops[0]!, conceptId: NOTE, operationId: first.operationId, status: 'confirmed', commit, versionSha256: sha256 }, plan.ops[0]!] });
+    for (const restart of [false, true]) {
+      if (restart) { await h.stop(); h = await start(); }
+      for (let i = 0; i < 2; i++) await nextLook(h);
+      expect([h.coordinator.hasUnreconciledWrite(), held(h, 'okfy-uncertain'), mends()]).toEqual([true, 1, []]);
+    }
+  }, 60_000);
+
+  /** Another OKFy client that has the review lock and does nothing wrong, for `ms`. */
+  async function busy(ms: number) {
+    const lock = join(bundle, git('ls-files', '-o').split('\n').find(name => name.endsWith('review.lock'))!);
+    const holder = Bun.spawn(['/usr/bin/python3', '-Ic',
+      'import fcntl, sys, time; f = open(sys.argv[1], "a"); fcntl.flock(f, fcntl.LOCK_EX); print("held", flush=True); time.sleep(float(sys.argv[2]))',
+      lock, String(ms / 1000)], { env, stdin: 'ignore', stdout: 'pipe' });
+    open.push(async () => { holder.kill('SIGKILL'); await holder.exited; });
+    await holder.stdout.getReader().read();
+    return holder;
+  }
+  for (const ms of [800, 2_000]) {
+    test(`a healthy client that has the lock for ${ms} ms ahead of a write is waited for: the write is sent once and lands`, async () => {
+      const h = await start({ rows: 5 });
+      expect((await reviewWrite(h, NOTE, page('Thursdays.'))).error).toBeNull();
+      const at = main();
+      const holder = await busy(ms);
+      const result = await reviewWrite(h, 'notes/room', page('North room.'));
+      expect([result.error, holder.exitCode]).toEqual([null, 0]);
+      expect(h.journal.of(result.operationId)).toHaveLength(1);
+      expect([git('rev-parse', 'main^'), h.notices]).toEqual([at, []]);
+    }, 60_000);
+  }
+
+  test('one that keeps the lock is waited for only so long: nothing is sent, and a later write lands once it is gone', async () => {
+    const h = await start({ rows: 5 });
+    expect((await reviewWrite(h, NOTE, page('Thursdays.'))).error).toBeNull();
+    const [at, holder, from] = [main(), await busy(50_000), performance.now()];
+    const result = await reviewWrite(h, 'notes/room', page('North room.'));
+    expect(result.error).toBeInstanceOf(OkfyWriteRefusedError);
+    expect(performance.now() - from).toBeWithin(4_500, 9_000);
+    expect(attemptOf(h, result.operationId)).toMatchObject({ withdrawn: true, because: 'ledger-held', intent: null });
+    expect(main()).toBe(at);
+    holder.kill('SIGKILL');
+    await holder.exited;
+    await nextLook(h);
+    expect((await laterWrite(h)).error).toBeNull();
+  }, 60_000);
 
   test('a ledger only the owner can settle, met ahead of a write: nothing is sent, the stop says so, and it goes by itself afterwards', async () => {
     const h = await start({ rows: 5 });
@@ -1370,6 +1455,23 @@ describe.skipIf(!HAS_CORE)('gitPublication: looked at again by the framework\'s 
       expect(readFileSync(join(bundle, 'log.md'), 'utf8')).toContain('percent-encoded');
     }, 60_000);
   }
+
+  test('another client killed between the look and OKFy\'s lock, in a Review: the stop goes by itself, and an independent Review write lands once', async () => {
+    const h = await boot();
+    await writes(h, 'notes/a');
+    const at = commits();
+    h.adapter.creates('notes/b');
+    // Its last reply is on the way: the look before the Review is over.
+    h.adapter.duringReview = () => { h.adapter.duringReview = null; interruptAt('killed-ahead-of-lock'); };
+    await h.say('We meet on Thursdays.');
+    await until(() => h.notices.some(n => n.startsWith('bundle-ledger-row-incomplete:')));
+    await lifted(h);
+    expect(h.notices.filter(n => n.startsWith('bundle-review-write-uncertain:'))).toHaveLength(1);
+    expect(heldAs(h, 'okfy-uncertain')).toBe(false);
+    expect([commits(), existsSync(join(bundle, 'notes/b.md'))]).toEqual([at, false]);
+    await writes(h, 'notes/c');
+    expect(commits()).toBe(at + 1);
+  }, 60_000);
 
   test('two interruptions in a row: the second waits, chat goes on, then the stop goes by itself and an independent write lands', async () => {
     const h = await boot();

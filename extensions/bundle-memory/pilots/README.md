@@ -702,11 +702,21 @@ bytes; every other check above stays. An adapter without that call, or without
 
 The Host itself never writes the ledger. It looks at it also when no publication is
 held, so a ledger that was cut after its publication was settled is found before the
-next Review. It looks again ahead of each write of a Review: another OKFy client may
-have been killed in the middle of a row meanwhile, and a write that met such a row would
-leave a stop for the operator (`okfy-uncertain`, which the Host never lifts itself). If
-the ledger cannot be settled then, the write is not sent. What is left is a client that
-dies in the moment between that look and OKFy taking its lock. A repair credits nothing
+next Review. It looks again ahead of each write of a Review, because another OKFy client
+may have been killed in the middle of a row meanwhile. While another client is only busy
+with the ledger, that look waits, up to 5 seconds in all. If the ledger cannot be settled
+by then, the write is not sent and that Review's plan is dropped: nothing is credited, and
+the same history is reviewed again with a later Review, not at once. The Host never sends
+a write a second time.
+
+A client can still die in the moment between that look and OKFy taking its lock. OKFy
+then answers, before it plans anything, that the ledger has an unreadable row. The plan
+stops, and the Host settles that stop itself, as for an interrupted publication: only
+when OKFy announced no publication for any write of the plan, no commit names the write,
+its page has no uncommitted bytes, and OKFy settled the ledger. A plan of which another
+write was announced, and every other uncertain answer of OKFy, stays for the operator
+(`okfy-uncertain`). Until the ledger is settled OKFy refuses new proposals too
+(`E_MEMORY_LINE`). A repair credits nothing
 and moves no frontier. An attempt recorded as `diverged` becomes `settled` only when
 OKFy says so when asked again.
 
@@ -724,8 +734,12 @@ a page, a proposal or a row:
 Limits: a proposal that was never committed is not named when it is missing, so no notice
 does not prove that none is. While the ledger ends in a whole proposal without its line
 end, OKFy is not asked (it would refuse), so nothing is named until a later write has
-ended that line. If the Host also ends after OKFy cut a fragment and before the Host had
-the answer, `bundle-ledger-row-incomplete` is not sent; the bytes are in `log.md`.
+ended that line. `bundle-ledger-row-incomplete` can be lost when OKFy cut a fragment and
+its answer did not reach the Host. It is not sent if the Host then ends too, or if the
+ledger or `HEAD` changes before the Host's next look, for example because another client
+filed a proposal: OKFy can then no longer match the Host's earlier question. The bytes are
+in `log.md` in each case (`salvage: torn last row`), so no such notice does not prove that
+no row was cut. The Host keeps no record of this.
 
 The Host looks at start, before each Review, and while something is held again
 from agent-framework's maintenance pass, between ordinary turns. So with `maintenanceIntervalMs: 0` only a maintenance pass asked for by

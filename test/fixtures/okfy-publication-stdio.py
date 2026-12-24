@@ -190,6 +190,9 @@ def call(name, a):
         return {"error": "E_MEMORY_UNCERTAIN", "effect": "uncertain", "operation_id": a["operation_id"],
                 "message": "notes/room changed during planning"}
     host = Host(a["attempt"]) if a.get("attempt") else None
+    if fault("killed-ahead-of-lock"):       # after the Host's look, before this write has the review lock
+        subprocess.run([sys.executable, "-B", __file__, "propose-killed", str(root), "garden"],
+                       stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=20)
     if name == "okfy_write":
         if fault("ignore-attempt"):
             host = None

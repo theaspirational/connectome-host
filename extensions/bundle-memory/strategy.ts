@@ -458,6 +458,8 @@ export const V1_REVIEW_PAUSE_REASON = 'private Memory Review in progress';
 /** gitPublication: how long after a settling that did not close everything it is tried again, doubled each time. */
 const PUBLICATION_RETRY_MS = 15_000;
 const MAX_PUBLICATION_RETRY_MS = 600_000;
+/** gitPublication: how long a write that is about to be sent waits, in all, for a ledger that another OKFy client is busy with. */
+const LEDGER_BUSY_WAIT_MS = 5_000;
 /** gitPublication: stops lifted by the Host itself in a row, with no Review write that went through between them. */
 const MAX_PUBLICATION_REPEATS = 4;
 
@@ -473,6 +475,8 @@ const PUBLICATION_HOLD_TEXT = {
   'publication-repeated': 'Review writes were interrupted again and again; the next one waits, and after several only ' +
     'explicit reconciliation or a restart resumes them',
 } as const;
+/** Until when (`performance.now()`) a busy ledger is waited for, and whether nobody needs the answer any more. */
+interface LedgerWait { until: number; gone: () => boolean }
 type PublicationHoldCode = keyof typeof PUBLICATION_HOLD_TEXT | ReviewWriteReconcileCode;
 const publicationHoldText = (code: string): string =>
   (PUBLICATION_HOLD_TEXT as Record<string, string>)[code] ?? REVIEW_WRITE_RECONCILE_TEXT[code as ReviewWriteReconcileCode] ?? code;
@@ -4780,13 +4784,14 @@ export class BundleMemoryStrategy implements ContextStrategy {
 
   /**
    * gitPublication, after the attempts are settled: OKFy's answer about the ledger, for HEAD and the file as they are
-   * now. Null when it gives none that fits; a proposal filed meanwhile is asked about again at once.
+   * now. Null when it gives none that fits; a proposal filed meanwhile is asked about again at once. `wait`: ask until
+   * then (`performance.now()`), not three times. It only reads, however often it asks.
    */
-  private async observeLedger(): Promise<PublicationLedger | null> {
+  private async observeLedger(wait?: LedgerWait): Promise<PublicationLedger | null> {
     try {
-      for (let i = 0; i < 3; i++) {
+      for (let i = 0; wait ? i === 0 || (performance.now() < wait.until && !wait.gone()) : i < 3; i++) {
         // Another session may be filing a proposal: it has the lock, or the file, for a moment only.
-        if (i > 0) await new Promise(resolve => setTimeout(resolve, 100 * i));
+        if (i > 0) await new Promise(resolve => setTimeout(resolve, Math.min(100 * i, 250)));
         const ledger = await this.coordinator.reviewMemory?.publications?.ledger();
         if (!ledger) break;
         if (ledgerIsOf(ledger, this.coordinator.store.gitHead(), this.coordinator.store)) return ledger;
@@ -4799,7 +4804,8 @@ export class BundleMemoryStrategy implements ContextStrategy {
 
   /**
    * gitPublication: the ledger answer a reconciliation was asked for with, while it is not known what that did. In this
-   * process only: when the Host ends too, a row that OKFy had cut already is not told any more. Its bytes are in log.md.
+   * process only. A row that OKFy had cut already is not told any more when the Host ends too, or when the ledger or HEAD
+   * changed before the next look (another client filed a proposal): OKFy then refuses this answer. Its bytes are in log.md.
    */
   private unconfirmedLedger: PublicationLedger | null = null;
   /** The missing proposals as last told, so that a look before each Review does not say the same again. */
@@ -4867,9 +4873,9 @@ export class BundleMemoryStrategy implements ContextStrategy {
   }
 
   /** What of the ledger is left against a write, after OKFy settled what it can: at most two requests, a second only where the first changed nothing. */
-  private async settleLedger(gone: () => boolean, found: (fault: PublicationHoldCode) => void): Promise<PublicationHoldCode | null> {
+  private async settleLedger(gone: () => boolean, found: (fault: PublicationHoldCode) => void, wait?: LedgerWait): Promise<PublicationHoldCode | null> {
     for (let again = false; ; again = true) {
-      const ledger = await this.observeLedger();
+      const ledger = await this.observeLedger(wait);
       if (gone()) return null;
       const fault = ledgerFault(ledger);
       // A whole proposal without its LF: a filed one. OKFy keeps it, ends its line with the next append, and has nothing to settle.
@@ -4884,19 +4890,22 @@ export class BundleMemoryStrategy implements ContextStrategy {
 
   /**
    * gitPublication, ahead of every write, also within a running Review: another OKFy client may have been killed in the
-   * middle of a row since the last look. Such a ledger, met by the write itself, would end in a stop only the operator
-   * can lift. Null: the write may go. Otherwise nothing is sent, and the look after the pass holds it and goes on.
+   * middle of a row since the last look, and a write that meets such a ledger costs its plan. A client that is only busy
+   * with the ledger is waited for, up to LEDGER_BUSY_WAIT_MS. Null: the write may go. Otherwise nothing is sent, and the
+   * look after the pass holds it and goes on.
    */
   private async ledgerBeforeWrite(): Promise<PublicationHoldCode | null> {
     const journal = this.coordinator.publications;
     if (!journal || !this.store) return 'ledger-unknown';
     // `recover` comes first, and that is not for the middle of a pass.
     if (journal.fault !== null || journal.outstanding().length > 0) return 'publication-unsettled';
-    const ledger = await this.observeLedger();
+    const gone = () => this.coordinator.publications !== journal || !this.store;
+    const wait = { until: performance.now() + LEDGER_BUSY_WAIT_MS, gone: () => gone() || this.coordinator.isStopped() };
+    const ledger = await this.observeLedger(wait);
+    if (gone()) return 'ledger-unknown';
     const fault = ledgerFault(ledger);
     if (fault === null || !isLedgerMendable(fault)) return fault;
-    const gone = () => this.coordinator.publications !== journal || !this.store;
-    const left = await this.settleLedger(gone, () => {});
+    const left = await this.settleLedger(gone, () => {}, wait);
     return gone() ? 'ledger-unknown' : left;
   }
 
@@ -5059,7 +5068,11 @@ export class BundleMemoryStrategy implements ContextStrategy {
     const { ops, blockedReason } = read.journal;
     const dispatched = (status: ReviewWriteOpStatus) => status !== 'planned' && status !== 'refused';
     if (ops.some(op => dispatched(op.status) && journal.of(op.operationId).length === 0)) return 'operator';
-    if (ops.some(op => journal.of(op.operationId).some(a => a.because === 'uncertain'))) return 'okfy-uncertain';
+    const attempts = ops.flatMap(op => journal.of(op.operationId));
+    if (attempts.some(a => a.because === 'uncertain')) return 'okfy-uncertain';
+    // OKFy met an unreadable row before it planned anything. That is no effect of this write, but it says nothing about
+    // another one: a plan that announced any publication stays for the operator. `reconcileWriteHold` proves the rest.
+    if (attempts.some(a => a.because === 'ledger-met') && attempts.some(a => a.intent !== null)) return 'okfy-uncertain';
     // OKFy answered, and what the Host checked afterwards failed: nothing was interrupted (also where only this
     // process knows it, because the blocked record could not be saved).
     if ([blockedReason, this.coordinator.getUnreconciledWrite()?.cause].includes('credit-not-finalized')) return 'operator';

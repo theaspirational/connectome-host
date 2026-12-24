@@ -260,6 +260,16 @@ export function epochFault(git: Pick<BundleStore, 'gitAnswer'>): 'epoch-stale' |
   }
 }
 
+/**
+ * Whether OKFy's answer to a write is the one its `Operation` gives while it is made, before it plans or changes
+ * anything: the uncommitted end of the ledger cannot be read. Exact form and text of 1cb44a8a, which has no code for it.
+ * An answer after planning, or about a page, a receipt or the committed rows, is another one.
+ */
+function metUnreadableRow(said: Fields | null, operationId: string): boolean {
+  return hasExactly(said, ['error', 'effect', 'operation_id', 'message', 'way_out']) && said.error === 'E_MEMORY_UNCERTAIN' &&
+    said.effect === 'uncertain' && said.operation_id === operationId && said.message === 'unsettled ledger: unreadable rows';
+}
+
 /** True when a `tools/list` inventory shows the publication contract. */
 export function okfyTakesPublication(tools: unknown): boolean {
   if (!Array.isArray(tools)) return false;
@@ -362,7 +372,8 @@ export function linkPublications(
         return refused ? answer : nothingPublished('the page is already as requested');
       }
       // About the bundle, not about this attempt: it still stops the plan.
-      journal.withdraw(attempt, error === 'E_MEMORY_UNCERTAIN' && EPOCH_REFUSALS.includes(String(message)) ? 'epoch-stale' : 'uncertain');
+      journal.withdraw(attempt, error === 'E_MEMORY_UNCERTAIN' && EPOCH_REFUSALS.includes(String(message)) ? 'epoch-stale'
+        : metUnreadableRow(said, operationId) ? 'ledger-met' : 'uncertain');
       if (error) return answer;
       throw new Error('OKFy reported a write that it did not announce');
     }
