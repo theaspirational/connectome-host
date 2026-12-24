@@ -4719,8 +4719,10 @@ export class BundleMemoryStrategy implements ContextStrategy {
     const unclear = ops.some(op => op.outcome === 'unclear');
     if (unclear || contradicted.size > 0) {
       // Nobody knows what became of the write, so what main holds now is checked afresh before anything may follow it.
-      const unvalidated = this.mainFault(evidence.head, next, answered);
-      if (unvalidated !== null) return failed('main-not-validated', unvalidated, report);
+      const attempts = [...contradicted.keys(), ...journal.ops.flatMap(op => publications!.of(op.operationId))
+        .filter(a => a.unclear !== undefined).map(a => a.attempt)];
+      const refused = this.mainFault(evidence.head, attempts, next, answered);
+      if (refused !== null) return failed('main-not-validated', refused, report);
       const planned = new Set(journal.ops.map(op => op.operationId));
       next = this.withUnclearGap(next, Math.max(unclear ? journal.proposedThroughSequence : 0,
         this.openedBefore([...contradicted.keys()].filter(a => !planned.has(publications!.get(a)!.operationId)))));
@@ -4798,14 +4800,21 @@ export class BundleMemoryStrategy implements ContextStrategy {
     }
   }
 
-  /** Why main at `head`, with the ledger OKFy answered for, is not the memory `state` confirms (initial-baseline.ts), or null. */
-  private mainFault(head: string, state: PersistedBundleStrategyState, ledger: PublicationLedger | null): string | null {
+  /**
+   * Why main at `head`, with the ledger OKFy answered for, is not the memory `state` confirms (initial-baseline.ts),
+   * or null. The branch is the one the intents of these `attempts` name, not whichever is checked out by now: that one
+   * must be the same.
+   */
+  private mainFault(head: string, attempts: readonly string[], state: PersistedBundleStrategyState,
+    ledger: PublicationLedger | null): string | null {
     const store = this.coordinator.store;
+    const [ref, ...others] = new Set(attempts.map(a => this.coordinator.publications?.get(a)?.intent?.ref));
+    if (!ref?.startsWith('refs/heads/') || others.length > 0) return 'refused:branch-unproven';
     const tree = store.gitAnswer(['rev-parse', '--verify', `${head}^{tree}`]).stdout.toString('ascii').trim();
     const result = acceptInitialBaseline({
       // OKFy's earlier writers are excluded and this Host's is idle. A person at the repository is not, and need not
       // be: the check reads everything twice, and OKFy checks each later write against its own bases under its lock.
-      prior: { branch: 'main', commit: head, tree, writersExcluded: true },
+      prior: { branch: ref.slice('refs/heads/'.length), commit: head, tree, writersExcluded: true },
       bundle: store,
       state: { expect: 'existing', read: () => ({ registered: true, value: state, currentSequence: this.store!.currentSequence() }) },
       ledgerAnswered: commit => ledger !== null && ledgerIsOf(ledger, commit, store),
@@ -5036,7 +5045,7 @@ export class BundleMemoryStrategy implements ContextStrategy {
           if (gone()) return null;
           const fault = ledgerFault(ledger);
           if (fault !== null && fault !== 'ledger-fragment') return fault;
-          if (this.mainFault(this.coordinator.store.gitHead(), this.state, ledger) !== null) return 'main-not-validated';
+          if (this.mainFault(this.coordinator.store.gitHead(), [...contradicted.keys()], this.state, ledger) !== null) return 'main-not-validated';
           if (fault === null || salvaged || !await this.salvageLedger(ledger)) return fault;
         }
       };

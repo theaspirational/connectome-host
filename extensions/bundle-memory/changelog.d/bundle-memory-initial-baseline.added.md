@@ -1,5 +1,6 @@
 - Bundle Memory: `acceptInitialBaseline` (`initial-baseline.ts`) checks that a
-  bundle's existing `main` is the confirmed prior its caller names, for a
+  bundle's checked-out branch, whatever its name (`main` below), is the
+  confirmed prior its caller names, for a
   resident with a stored memory state or for a fresh one. Dormant: nothing in
   the Host calls it, and it writes nothing. It requires `main` checked out at
   exactly the named commit and tree, the pinned DNA in the commit, on disk and

@@ -8,10 +8,13 @@
  * credits nothing: the active and the pending generation stay as stored, and
  * a pending one is still activated only by a real rollover.
  *
+ * `main` below is the bundle's own branch, whatever its name: the local branch
+ * HEAD names (as OKFy takes it), which must be the one the prior names.
+ *
  * Interface for the caller (A4.2)
  *
- *  1. The caller supplies the confirmed prior: the commit and tree of `main`
- *     it already holds as confirmed. This module never picks, repairs or
+ *  1. The caller supplies the confirmed prior: the branch, and the commit and
+ *     tree of it that it already holds as confirmed. This module never picks, repairs or
  *     advances it. A prior that is not exactly what `main` is now is refused.
  *  2. The caller excludes every other writer of the bundle repository, its
  *     working tree and the memory state from before it read the prior until it
@@ -50,7 +53,8 @@ import type { BundleGenerationRecord, PendingGeneration, PersistedBundleStrategy
 
 /** What the caller already holds as confirmed (interface, points 1 and 2). */
 export interface ConfirmedMainPrior {
-  branch: 'main';
+  /** The branch without `refs/heads/`, exactly as Git has it. */
+  branch: string;
   /** Full object IDs. */
   commit: string;
   tree: string;
@@ -90,7 +94,7 @@ export interface BaselineGeneration {
 
 export interface InitialBaseline {
   version: 1;
-  branch: 'main';
+  branch: string;
   commit: string;
   tree: string;
   dnaSha256: string;
@@ -117,23 +121,23 @@ export interface InitialBaseline {
 
 const TEXT = {
   refused: {
-    'prior-invalid': 'The confirmed prior is not main with a full commit and tree ID and writers excluded',
+    'prior-invalid': 'The confirmed prior is not a branch with a full commit and tree ID and writers excluded',
     'repository-ambiguous': 'The bundle repository can show other history than its own (grafts, shallow, partial or shared objects)',
     'repository-busy': 'A Git operation is unfinished in the bundle repository',
-    'not-on-main': 'The bundle repository does not have main checked out',
-    'main-moved': 'main has commits after the confirmed prior',
-    'main-diverged': 'main does not contain the confirmed prior',
+    'not-on-branch': 'The bundle repository does not have the confirmed branch checked out',
+    'main-moved': 'The branch has commits after the confirmed prior',
+    'main-diverged': 'The branch does not contain the confirmed prior',
     'tree-mismatch': 'The confirmed commit does not have the confirmed tree',
     'bundle-invalid': 'The bundle holds an entry that cannot be part of a baseline',
     'dna-invalid': 'The DNA on disk is not the pinned DNA',
     'dna-mismatch': 'The committed DNA or the stored DNA binding is not the pinned DNA',
-    'core-mismatch': 'The core on disk or of the confirmed generation is not the core main holds',
+    'core-mismatch': 'The core on disk or of the confirmed generation is not the core the branch holds',
     'ledger-uncommitted': 'The memory ledger on disk is not the committed one',
     'state-present': 'A fresh baseline was asked for and a memory state exists',
     'state-invalid': 'The stored memory state is malformed',
     'state-unsettled': 'The running Host has unsettled memory work',
     'unresolved-write': 'A Review write is recorded as unresolved; reconcile it first',
-    'generation-unproven': 'A stored generation is not proven by the history of main',
+    'generation-unproven': 'A stored generation is not proven by the history of the branch',
     'changed': 'An input changed during the check; the writers were not excluded',
   },
   unavailable: {
@@ -142,7 +146,7 @@ const TEXT = {
     'state-unavailable': 'The memory state store could not be read',
   },
   lost: {
-    'main-lost': 'The bundle repository is readable and has no main branch',
+    'main-lost': 'The bundle repository is readable and does not have the confirmed branch',
     'commit-lost': 'The bundle repository is readable and a confirmed commit, or part of its tree, is not in it',
     'state-lost': 'The memory state store is readable and the state that must exist is not in it',
   },
@@ -186,13 +190,13 @@ export function acceptInitialBaseline(request: {
 }): InitialBaselineResult {
   const { prior, bundle, state } = request;
   try {
-    if (!isObject(prior) || prior.branch !== 'main' || prior.writersExcluded !== true ||
+    if (!isObject(prior) || typeof prior.branch !== 'string' || prior.branch === '' || prior.writersExcluded !== true ||
         typeof prior.commit !== 'string' || !ID_RE.test(prior.commit) ||
         typeof prior.tree !== 'string' || !ID_RE.test(prior.tree) || prior.tree.length !== prior.commit.length) {
       stop('refused', 'prior-invalid');
     }
-    const { commit, tree } = prior;
-    const repo = new MainHistory(bundle);
+    const { branch, commit, tree } = prior;
+    const repo = new MainHistory(bundle, branch);
     const before = readMutable(bundle, repo, state);
     const history = repo.confirm(before.main, commit, tree);
 
@@ -225,7 +229,7 @@ export function acceptInitialBaseline(request: {
       status: 'accepted',
       baseline: deepFreeze({
         version: 1,
-        branch: 'main',
+        branch,
         commit,
         tree,
         dnaSha256: dna.sha256,
@@ -343,7 +347,7 @@ function acceptState(
     const at = depth.get(g.gitCommit);
     if (at === undefined) {
       repo.requireCommit(g.gitCommit, 'generation-unproven');
-      return stop('refused', 'generation-unproven', `${g.tag} records a commit outside main`);
+      return stop('refused', 'generation-unproven', `${g.tag} records a commit outside the branch`);
     }
     if (at > newestAllowed) stop('refused', 'generation-unproven', `${g.tag} records an older commit than the one before it`);
     newestAllowed = at;
@@ -354,7 +358,7 @@ function acceptState(
   const found = (g: BundleGenerationRecord | PendingGeneration, within: () => readonly string[]): BaselineGeneration => {
     const at = g.gitCommit !== null ? (coreAt(g.gitCommit) === g.coreSha256 ? g.gitCommit : undefined)
       : within().find(commit => coreAt(commit) === g.coreSha256);
-    if (at === undefined) stop('refused', 'generation-unproven', `the core of ${g.tag} is not in main's history where it must be`);
+    if (at === undefined) stop('refused', 'generation-unproven', `the core of ${g.tag} is not in the branch's history where it must be`);
     return { gen: g.gen, tag: g.tag, coreSha256: g.coreSha256, reviewedThroughSequence: g.reviewedThroughSequence,
       gitCommit: g.gitCommit, coreFoundAt: at };
   };
@@ -377,7 +381,10 @@ function validGeneration(g: unknown, index: number): boolean {
 /** Read-only questions about `main`, each told apart from "no answer". */
 class MainHistory {
   private readonly gitDir: string;
-  constructor(private readonly bundle: BundleStore) {
+  /** The full name of `main`. */
+  private readonly ref: string;
+  constructor(private readonly bundle: BundleStore, branch: string) {
+    this.ref = `refs/heads/${branch}`;
     this.gitDir = join(resolve(bundle.rootPath), '.git');
   }
 
@@ -385,20 +392,22 @@ class MainHistory {
   readMain(): string {
     this.requireOwnHistory();
     for (const name of ['MERGE_HEAD', 'CHERRY_PICK_HEAD', 'REVERT_HEAD', 'rebase-merge', 'rebase-apply',
-      'index.lock', 'HEAD.lock', 'packed-refs.lock', 'refs/heads/main.lock']) {
+      'index.lock', 'HEAD.lock', 'packed-refs.lock']) {
       if (!isMissing(join(this.gitDir, name))) stop('refused', 'repository-busy', name);
     }
     const top = this.lines(['rev-parse', '--show-toplevel'])[0];
     if (top !== realpathSync(this.bundle.rootPath)) stop('unavailable', 'git-unavailable');
     const head = this.bundle.gitAnswer(['symbolic-ref', '-q', 'HEAD']);
-    if (head.status === 1 && head.stderr === '') stop('refused', 'not-on-main', 'detached');
+    if (head.status === 1 && head.stderr === '') stop('refused', 'not-on-branch', 'detached');
     if (head.status !== 0) stop('unavailable', 'git-unavailable');
-    if (head.stdout.toString('utf8') !== 'refs/heads/main\n') stop('refused', 'not-on-main');
-    const main = this.bundle.gitAnswer(['rev-parse', '-q', '--verify', 'refs/heads/main']);
+    // As bytes: a name that is not UTF-8 is no name the caller can have stated.
+    if (!head.stdout.equals(Buffer.from(`${this.ref}\n`))) stop('refused', 'not-on-branch');
+    if (!isMissing(join(this.gitDir, `${this.ref}.lock`))) stop('refused', 'repository-busy', `${this.ref}.lock`);
+    const main = this.bundle.gitAnswer(['rev-parse', '-q', '--verify', this.ref]);
     const id = main.stdout.toString('ascii').trim();
     if (main.status === 0 && ID_RE.test(id)) return id;
     // No main: lost only when both places a ref can be were read and do not have it.
-    if (main.stderr !== '' || !isMissing(join(this.gitDir, 'refs/heads/main')) || !isMissing(join(this.gitDir, 'reftable'))) {
+    if (main.stderr !== '' || !isMissing(join(this.gitDir, this.ref)) || !isMissing(join(this.gitDir, 'reftable'))) {
       stop('unavailable', 'git-unavailable');
     }
     readdirSync(join(this.gitDir, 'refs/heads'));
@@ -414,7 +423,7 @@ class MainHistory {
     if (main !== commit) {
       const contained = this.bundle.gitAnswer(['merge-base', '--is-ancestor', commit, main]);
       if (contained.status > 1) stop('unavailable', 'git-unavailable');
-      stop('refused', contained.status === 0 ? 'main-moved' : 'main-diverged', `main is ${main}`);
+      stop('refused', contained.status === 0 ? 'main-moved' : 'main-diverged', `the branch is at ${main}`);
     }
     if (this.lines(['rev-parse', '--verify', `${commit}^{tree}`])[0] !== tree) stop('refused', 'tree-mismatch');
     this.requireWhole(commit);
