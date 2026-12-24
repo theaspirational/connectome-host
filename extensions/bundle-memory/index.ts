@@ -139,6 +139,7 @@ export function register(api: ExtensionApi, rawConfig: Record<string, unknown>):
       resolved.ordinaryConnectors, resolved.gitPublication === true);
     reviewServer = config;
     coordinator.historySearchAvailable = Boolean(recipe.modules?.history);
+    coordinator.reviewRetry = recipe.agent.retry as typeof coordinator.reviewRetry;
     const webui = recipe.modules?.webui as { basicAuth?: { username?: unknown } | null } | undefined;
     operatorName = typeof webui === 'object' && webui !== null && typeof webui.basicAuth?.username === 'string'
       ? webui.basicAuth.username : undefined;

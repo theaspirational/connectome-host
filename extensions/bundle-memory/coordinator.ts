@@ -3,7 +3,7 @@ import { AsyncLocalStorage } from 'node:async_hooks';
 import { randomUUID } from 'node:crypto';
 import { writableMemoryId, type ReviewMemory } from './okfy.js';
 import type { Sequence } from '@animalabs/context-manager';
-import type { Membrane } from '@animalabs/membrane';
+import type { Membrane, MembraneConfig } from '@animalabs/membrane';
 import type { ProviderRoute, ProviderRouteSpec } from './host-api.js';
 import type { CompileRead, PrivateMainRoundOpener } from './native-review.js';
 import type { PrivateTailCompactor } from './review-compaction.js';
@@ -267,6 +267,8 @@ export class BundleMemoryCoordinator {
   ledgerBeforeWrite: (() => Promise<string | null>) | null = null;
   /** Whether the recipe enables the history module, so the agent has `history--search` (set at tool isolation). */
   historySearchAvailable = false;
+  /** The recipe's agent.retry, for the private Review rounds (privateRoundRetrySettings). */
+  reviewRetry: MembraneConfig['retry'];
   /**
    * Random identity of this running Host instance, never persisted except
    * inside a plan's journal. A journal naming another one was written by an
