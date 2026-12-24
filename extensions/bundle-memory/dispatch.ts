@@ -3,7 +3,7 @@ import { basename, dirname, isAbsolute, join, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { globMatch, type McplServerConfig } from '@animalabs/agent-framework';
 import type { HostRecipe as Recipe } from './host-api.js';
-import { ordinaryMemoryTools } from './notes-scope.js';
+import { ordinaryMemoryTools, READ_MAIN } from './notes-scope.js';
 import { PUBLICATION_SCRATCH_ENV } from './publication-link.js';
 import { isolateOrdinaryConnector, type ResolvedOrdinaryConnectors } from './ordinary-connectors.js';
 
@@ -26,6 +26,8 @@ export function isolateMemoryTools(
   bundlePath: string,
   storePath: string,
   ordinaryConnectors: ResolvedOrdinaryConnectors = {},
+  /** gitPublication: the ordinary reader answers from the commit `main` names (main-reads.ts), not from the working tree. */
+  readMain = false,
 ) {
   function refuse(reason: string): never {
     throw new Error('bundle-memory does not support this pilot configuration: ' + reason);
@@ -130,7 +132,8 @@ export function isolateMemoryTools(
     servers: [{
       ...reviewServer,
       command: process.execPath,
-      args: ['--no-env-file', fileURLToPath(new URL('./read-only-stdio.ts', import.meta.url)), server.command, root],
+      args: ['--no-env-file', fileURLToPath(new URL('./read-only-stdio.ts', import.meta.url)), server.command, root,
+        ...(readMain ? [READ_MAIN] : [])],
     }, ...ordinary],
     // AF's fast pre-dispatch path for resident calls (including resolved acts).
     // The connector facade is authoritative: AF exempts unknown public callers

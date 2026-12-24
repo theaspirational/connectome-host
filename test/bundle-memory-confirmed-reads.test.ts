@@ -15,7 +15,7 @@ import { deflateSync } from 'node:zlib';
 import { JsStore } from '@animalabs/chronicle';
 import { BundleStore } from '../extensions/bundle-memory/bundle-store.js';
 import {
-  bindConfirmedReads, type ConfirmedNote, type ConfirmedRead, type ConfirmedReads,
+  bindConfirmedReads, MAX_EXPANDED_PATHS, MAX_FOLDER_DEPTH, type ConfirmedNote, type ConfirmedRead, type ConfirmedReads,
 } from '../extensions/bundle-memory/confirmed-reads.js';
 import { BundleMemoryCoordinator } from '../extensions/bundle-memory/coordinator.js';
 import { readDnaManifest } from '../extensions/bundle-memory/dna-manifest.js';
@@ -384,6 +384,34 @@ describe('confirmed reads: no answer is not absence', () => {
       expect(note(reads, 'notes/tea').content).toContain('Tea v1.');
       expect(show(reads, 'notes/early').status).toBe('refused');
       expect(show(reads, 'notes/empty/page').status).toBe('absent');
+    });
+
+    /** `levels` trees, each naming the next one `width` times, around `inner`. */
+    const nested = (inner: string, levels: number, width = 1) => {
+      let id = inner;
+      for (let i = 0; i < levels; i++) id = put('tree', Buffer.concat(Array.from({ length: width }, (_, n) => entry('40000', `d${n}`, id))));
+      return version(put('tree', entry('40000', 'notes', id)));
+    };
+    const page = () => put('tree', entry('100644', 'page.md', git('rev-parse', 'HEAD:notes/tea.md')));
+    const past = (text: string) => ({ status: 'unavailable', reason: expect.stringContaining(text) });
+
+    test('shared trees that name exponentially many paths are unavailable, in bounded time; shared trees within the limit read', () => {
+      // 26 small objects, 10^24 paths; the last one is as wide as the limit alone.
+      const asked = [nested(page(), 24, 10), nested(page(), MAX_FOLDER_DEPTH, 2), nested(page(), 1, MAX_EXPANDED_PATHS + 1), at()];
+      const started = performance.now();
+      expect(boundInChild(asked)).toEqual([...Array(3).fill(past(`more than ${MAX_EXPANDED_PATHS} entries`)),
+        expect.objectContaining({ status: 'answered' })]);
+      expect(performance.now() - started).toBeLessThan(8000);
+      const reads = bind(nested(page(), 3, 10));
+      expect(answered<{ total: number }>(reads.read('okfy_overview', {})).total).toBe(1000);
+      expect(note(reads, 'notes/d1/d2/d3/page').content).toContain('Tea v1.');
+      expect(show(reads, 'notes/d1/d2/d3/other').status).toBe('absent');
+    }, 20_000);
+
+    test('folders to the depth limit read; one more is unavailable, not absent', () => {
+      const reads = bind(nested(page(), MAX_FOLDER_DEPTH));
+      expect(note(reads, `notes/${'d0/'.repeat(MAX_FOLDER_DEPTH)}page`).content).toContain('Tea v1.');
+      expect(bindConfirmedReads(bundleStore(), nested(page(), MAX_FOLDER_DEPTH + 1))).toEqual(past(`more than ${MAX_FOLDER_DEPTH} deep`) as never);
     });
   });
 

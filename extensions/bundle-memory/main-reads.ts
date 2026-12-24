@@ -1,0 +1,152 @@
+/**
+ * The ordinary notes reads under the extension's `gitPublication` option
+ * (EQN70 A4.4): read-only-stdio.ts answers okfy_show, okfy_query and
+ * okfy_overview here, from Git alone. Neither OKFy nor the working tree is
+ * asked, so a draft, the index or a write that is under way is never shown.
+ *
+ * One request is one tool call
+ *
+ *  1. `refs/heads/main` is resolved once, to a commit. All that the answer
+ *     holds (pages, list, search, links) is that commit's, read by
+ *     confirmed-reads.ts, and the answer names it (`commit`). The next call
+ *     resolves `main` again: two calls can be of two versions, and say so.
+ *  2. The next page of a list, tree or search may give the `commit` of the
+ *     page before, beside `offset`, and is then of that version. The commit
+ *     must be in the history of `main` as this call found it. Any other,
+ *     whether it was never published or `main` was rewritten, is answered with
+ *     a request to start again from the first page; whether such an object
+ *     exists is not said. The answer names `main` too when it has moved on.
+ *  3. Nothing is kept between calls: no pin, file or state.
+ *
+ * When `main` cannot be read the notes are unavailable, never absent, and there
+ * is no other source to fall back to.
+ *
+ * OKFy's epoch (`epoch` in an answer) is information beside the read
+ *
+ *  `refs/okfy/epoch` names a blob with the last attempt and the commit it
+ *  published (OKFy `publication.py`, b6ed8e2f). It never decides what is read or
+ *  whether. `on-main`: that commit is in the history of `main`, which may have
+ *  gone on since. `mismatch`: it is not. `none`: nothing was published this way.
+ *  `unverified`: the last attempt was fenced (which says nothing about `main`),
+ *  or the record or the history cannot be read. The two refs are not read in one
+ *  instant, so a publication that lands meanwhile can show a mismatch once. This is no
+ *  recovery check: publication-link.ts settles attempts, by OKFy's own.
+ *
+ * A module of its own, so that the reader process loads neither the framework nor the store.
+ */
+import { BundleStore } from './bundle-store.js';
+import { bindConfirmedReads, ID_RE } from './confirmed-reads.js';
+
+const MAIN = 'refs/heads/main';
+const EPOCH = 'refs/okfy/epoch';
+/** Far above any epoch record. */
+const MAX_EPOCH_BYTES = 4096;
+
+export type EpochStatus = { status: 'on-main' | 'mismatch'; commit: string } | { status: 'none' | 'unverified' };
+
+const failed = (text: string) => ({ text: `Bundle memory: ${text}`, isError: true });
+const notNow = (why: string) => failed(`the notes cannot be read now (${why}); this does not say that a note is absent`);
+
+export class MainReads {
+  private readonly bundle: BundleStore;
+
+  constructor(root: string) {
+    // The DNA is neither read nor served here.
+    this.bundle = new BundleStore({ bundlePath: root, dnaSha256: '' });
+  }
+
+  call(tool: string, input: Record<string, unknown>): { text: string; isError: boolean } {
+    let args = input;
+    let asked: string | undefined;
+    if (tool !== 'okfy_show' && input.commit !== undefined) {
+      const { commit, ...rest } = input;
+      if (typeof commit !== 'string' || !ID_RE.test(commit) || rest.offset === undefined) {
+        return failed('commit must be the full commit ID of the page before, given with its next offset');
+      }
+      asked = commit;
+      args = rest;
+    }
+    let main: string;
+    let commit: string;
+    let tree: string;
+    let epoch: EpochStatus;
+    try {
+      const refs = this.refs();
+      const found = refs.get(MAIN);
+      if (!found) return notNow('the bundle has no readable main');
+      main = found;
+      commit = asked ?? main;
+      const at = this.treeOf(commit);
+      const known = at !== null && (commit === main || this.contains(main, commit));
+      if (known === null) return notNow("main's history cannot be read");
+      if (at === null || !known) {
+        return commit === main ? notNow('the commit of main is missing or unreadable')
+          : failed(`commit ${commit} is not in main now, so its next page cannot be given; start again from the first page, without offset and commit`);
+      }
+      tree = at;
+      epoch = this.epoch(refs.get(EPOCH), main);
+    } catch {
+      return notNow('the bundle repository gave no answer');
+    }
+    const bound = bindConfirmedReads(this.bundle, { commit, tree });
+    if (bound.status !== 'bound') return { text: bound.reason, isError: true };
+    const read = bound.reads.read(tool, args);
+    bound.reads.end();
+    if (read.status === 'answered') {
+      return { text: JSON.stringify({ ...read.answer, commit, ...(commit !== main ? { main } : {}), epoch }), isError: false };
+    }
+    if (read.status === 'absent') return failed(`there is no note ${read.id} in commit ${commit} of main (epoch: ${epoch.status})`);
+    return { text: read.reason, isError: true };
+  }
+
+  /** `main` and the epoch by their exact names, in one look. Git leaves out a ref it cannot read, and warns. */
+  private refs(): Map<string, string> {
+    const { stdout, stderr } = this.bundle.gitAnswer(['for-each-ref', '--format=%(refname) %(objectname)', MAIN, EPOCH]);
+    const refs = new Map(stdout.toString('latin1').split('\n').map(line => line.split(' ') as [string, string])
+      .filter(([, id]) => id !== undefined && ID_RE.test(id)));
+    // There, but not readable: not the same as none.
+    if (!refs.has(EPOCH) && stderr.includes(EPOCH)) refs.set(EPOCH, '');
+    return refs;
+  }
+
+  /** Whether the history of `main` has this existing commit; null when Git cannot say. */
+  private contains(main: string, commit: string): boolean | null {
+    const { status, stderr } = this.bundle.gitAnswer(['merge-base', '--is-ancestor', commit, main]);
+    // Git also exits with 1 when it could not read a commit on the way, and then says so.
+    return status === 0 ? true : status === 1 && stderr === '' ? false : null;
+  }
+
+  private treeOf(commit: string): string | null {
+    // Of a commit only: `^{tree}` would also follow a tag.
+    if (this.object(commit)?.type !== 'commit') return null;
+    const tree = this.object(`${commit}^{tree}`);
+    return tree?.type === 'tree' ? tree.id : null;
+  }
+
+  private object(name: string): { id: string; type: string; size: number } | null {
+    const { status, stdout } = this.bundle.gitAnswer(['cat-file', '--batch-check'], `${name}\n`);
+    const [id, type, size] = stdout.toString('latin1').trimEnd().split(' ');
+    return status === 0 && id && ID_RE.test(id) && type && /^\d+$/.test(size ?? '') ? { id, type, size: Number(size) } : null;
+  }
+
+  private epoch(id: string | undefined, main: string): EpochStatus {
+    const unverified = { status: 'unverified' } as const;
+    try {
+      if (id === undefined) return { status: 'none' };
+      const blob = this.object(id);
+      if (blob?.type !== 'blob' || blob.size > MAX_EPOCH_BYTES) return unverified;
+      const answer = this.bundle.gitAnswer(['cat-file', 'blob', id]);
+      const record = JSON.parse(answer.stdout.toString('utf8')) as Record<string, unknown> | null;
+      if (answer.status !== 0 || record === null || Object.keys(record).sort().join() !== 'attempt,commit,epoch,outcome') return unverified;
+      const { outcome, commit } = record;
+      if (outcome !== 'published' || typeof commit !== 'string' || !ID_RE.test(commit)) return unverified;
+      if (commit === main) return { status: 'on-main', commit };
+      // A commit Git does not have (pruned, or damage) proves nothing here.
+      if (this.object(commit)?.type !== 'commit') return unverified;
+      const on = this.contains(main, commit);
+      return on === null ? unverified : { status: on ? 'on-main' : 'mismatch', commit };
+    } catch {
+      return unverified;
+    }
+  }
+}

@@ -2,15 +2,17 @@
  * The agent's notes/ reads of one Host request, bound to one confirmed commit
  * of the bundle (EQN70 A4.4).
  *
- * DORMANT: no Host start, recipe option, tool or route calls this. It reads
- * Git objects and returns values; it writes nothing and picks no version.
+ * Used only under the extension's `gitPublication` option, by the ordinary
+ * reader process (main-reads.ts: one request is one tool call, and the version
+ * is the commit `main` names then). It reads Git objects and returns values;
+ * it writes nothing and picks no version.
  *
  * Interface for the caller
  *
  *  1. The caller supplies the version it holds as confirmed: the commit and
  *     tree of an accepted `InitialBaseline` (initial-baseline.ts), or those of
- *     a later write it confirmed itself. `main`, HEAD, the index and the
- *     working tree are never looked at, so nothing that moves or edits them
+ *     a later write it confirmed itself, or the commit it found on `main`.
+ *     Here `main`, HEAD, the index and the working tree are never looked at, so nothing that moves or edits them
  *     changes an answer, and whether the version is still the newest is not
  *     asked here.
  *  2. One `bindConfirmedReads` per request, at its first notes read; every
@@ -32,18 +34,18 @@
  *     its active core and the verified DNA from the system pack alone; nothing
  *     here activates, stages or shows a pending generation.
  *
- * Intended callsites (none is wired here)
+ * Limits
  *
- *  - read-only-stdio.ts, `tools/call`: the one place every ordinary
- *    okfy_show, okfy_query and okfy_overview passes. `read` takes the place of
- *    `scopedRead(root, ...)` and of forwarding okfy_show to OKFy. That process
- *    knows only the bundle path, and AF's `sendToolsCall` for an agent's call
- *    names no turn, so the request and its version must first reach it from
- *    the Host, never from the model's arguments.
- *  - or module.ts, `handleToolCall`: a module's tool call carries
- *    `callerTurnId`, which identifies the request, if the three reads are
- *    served by the Host itself.
- *  - The confirmed version comes from the owner of the baseline (A4.2).
+ *  Folders are walked by path, and one tree object can be at many paths, so a
+ *  few small objects can name exponentially many. Binding therefore stops at
+ *  MAX_EXPANDED_PATHS entries, counted once for each path below notes/ that
+ *  has them, and at folders more than MAX_FOLDER_DEPTH below notes/. A version
+ *  past either limit is unavailable as a whole: a part of it could not say that
+ *  a page is absent. Each tree object is read and parsed once. The limit of an
+ *  answer (MAX_SCAN_ENTRIES of notes-scope.ts) is lower and unchanged.
+ *
+ * Callsite: read-only-stdio.ts, `tools/call`, the one place every ordinary
+ * okfy_show, okfy_query and okfy_overview passes.
  *
  * Deferred: these keep reading what they read today
  *
@@ -138,7 +140,13 @@ function noAnswer(err: unknown): NoConfirmedAnswer {
   throw err;
 }
 
-const ID_RE = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/;
+/** The most entries, over all paths, of the folders below notes/ (see Limits). */
+export const MAX_EXPANDED_PATHS = 100_000;
+/** The most folders between notes/ and a page. */
+export const MAX_FOLDER_DEPTH = 32;
+
+/** A full object ID. */
+export const ID_RE = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/;
 const FOLDER = '40000';
 const PLAIN = new Set(['100644', '100755']);
 /** Every mode Git accepts in a tree: the above, a link, a submodule, and 100664 of early versions. */
@@ -159,11 +167,19 @@ class CommittedNotes implements NoteSource {
     this.top = parseTree(tree, this.objects('tree', [tree]).get(tree)!).get('notes');
     let level = this.top?.mode === FOLDER ? [{ path: 'notes', id: this.top.id }] : [];
     const pages: string[] = [];
-    while (level.length) {
-      const trees = this.objects('tree', level.map(folder => folder.id));
+    const parsed = new Map<string, ReadonlyMap<string, TreeEntry>>();
+    let expanded = 0;
+    for (let depth = 0; level.length; depth++) {
+      if (depth > MAX_FOLDER_DEPTH) throw new Unavailable(`notes/ has folders more than ${MAX_FOLDER_DEPTH} deep`);
+      for (const [id, bytes] of this.objects('tree', level.map(folder => folder.id).filter(id => !parsed.has(id)))) {
+        parsed.set(id, parseTree(id, bytes));
+      }
       const below: typeof level = [];
       for (const { path, id } of level) {
-        const entries = parseTree(id, trees.get(id)!);
+        const entries = parsed.get(id)!;
+        // Before the entries are walked, so that no more paths than the limit are ever made.
+        expanded += entries.size;
+        if (expanded > MAX_EXPANDED_PATHS) throw new Unavailable(`notes/ has more than ${MAX_EXPANDED_PATHS} entries`);
         this.folders.set(path, entries);
         for (const [name, entry] of entries) {
           const at = `${path}/${name}`;

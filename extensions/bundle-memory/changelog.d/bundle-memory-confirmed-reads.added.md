@@ -1,7 +1,9 @@
 - Bundle Memory: `bindConfirmedReads` (`confirmed-reads.ts`) serves the notes
   reads of one request (`okfy_show`, `okfy_query`, `okfy_overview`) from one
-  confirmed commit and tree. Dormant: nothing in the Host calls it; the file
-  names the intended callsites and the reads that stay as they are. Every page,
+  confirmed commit and tree. Used only with `gitPublication`; the file names
+  the reads that stay as they are. A version with more than 100,000 entries
+  over all paths below `notes/`, or folders more than 32 deep, is unavailable,
+  so shared trees cannot cause exponential work. Every page,
   list, search and link of the request comes from Git objects checked against
   their IDs, so a moving `main`, the index and the working tree have no effect.
   The path rules, budgets and answers of the list, tree and search are the

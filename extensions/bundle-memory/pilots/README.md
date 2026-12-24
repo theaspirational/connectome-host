@@ -675,6 +675,19 @@ turns continue. Any other hold still needs the operator. An OKFy adapter that
 does not offer the publication contract (`publication-link.ts`) gets no writes;
 there is no fallback to direct ones.
 
+The same option takes the ordinary notes reads from Git (`main-reads.ts`): each
+call resolves `main` once, answers from that commit alone and names it
+(`commit`). A commit on `main` is seen by the next call; an uncommitted note or
+another branch is not. To page through one version while `main` moves, the agent
+gives `commit` beside `offset`; if that commit is not in the history of `main`
+(any more), it is told to start again from the first page. If `main` or an object
+it needs cannot be read, the tools say that the notes cannot be read now; they do
+not fall back to disk. This also holds when `notes/` has more than 100,000 entries,
+counted once for each path, or folders more than 32 deep. `epoch` in an answer
+compares OKFy's last publication record with `main` (`on-main`, `mismatch`,
+`none`, `unverified`) and never stops a read. `okfy_show` takes only
+`concept_id` and `max_chars`.
+
 The journal's recorded core file list is then bound to evidence the journal
 does not supply, before it is used. The trusted value is the confirmed
 generation's snapshot digest in the stored state (the pending generation's,

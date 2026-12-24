@@ -785,7 +785,8 @@ export interface BundleMemoryConfig {
   /**
    * Review writes only by OKFy's Git publication (publication-link.ts): each attempt is recorded in the resident's
    * store before a ref moves, and an interrupted one is settled from that record without an operator. It needs an
-   * OKFy adapter that offers it; with one that does not, Review writes nothing. Default false.
+   * OKFy adapter that offers it; with one that does not, Review writes nothing. Each ordinary notes read is then
+   * answered from the one commit `main` names when it is asked (main-reads.ts). Default false.
    */
   gitPublication?: boolean;
 }
