@@ -3,8 +3,8 @@
 // (on `main`, and on the `master` that provisioning leaves): a detached HEAD, another branch checked out, several pending
 // proposals, a last row without its LF, a row that OKFy was killed over while it appended it, and a salvage lost midway.
 //
-// Known to fail with OKFy 5c3d668a, and left failing: a row torn while no publication of the Host is interrupted. OKFy
-// answers the next write as uncertain, though it wrote nothing, and the Host leaves that hold to an operator.
+// A row torn while no publication of the Host is interrupted is settled by OKFy, at the Host's request, before the next
+// Review writes (OKFy 1cb44a8a): that Review itself publishes and is credited, and nobody is asked.
 //
 // Runs only with OKFY_PUBLICATION_PYTHON (see there). All data is fictional. No provider, network or credentials.
 import './bundle-memory-host.js';
@@ -479,27 +479,39 @@ describe.skipIf(!HAS_OKFY)('a proposal row that OKFy was killed over, with only 
     }
   }
 
-  test('with no loss of the Host: no false credit, and a later Review writes once', async () => {
-    let host = await startHost();
+  test('with no loss of the Host: OKFy moves the fragment to log.md before the next Review, which writes once and is credited for that alone; so is a later one', async () => {
+    const host = await startHost();
     const from = tip();
     const before = await publish(host, 'one');
     makeDrafts();
+    const old = tip();
     const rows = [await propose('idea-one'), await propose('idea-two')];
-    const were = everything();
     const fragment = await tear('idea-torn');
     const kept = keeps();
-    await host.arm('five', 'five');
+    await host.arm('five');
     await host.say('five');
-    expect(await host.reviewed(2)).toMatchObject({ reviewed: before.reviewed, gaps: [] });
-    const end = await goesOn(host, 2, () => {
-      // Truthful at least: nothing written, moved or lost.
-      expect([git('for-each-ref'), read(LEDGER), read('log.md')]).toEqual([were[0], were[2] + fragment, were[3]]);
-    });
-    host = end.host;
-    kept();
-    coherent(from, ['one', 'five'], end.seen);
+    await host.reviewed(2);
+    let seen = await host.settled();
+    // No stop was needed on the way, and nothing was refused, sent twice or closed as unclear.
+    expect(seen).toMatchObject({ outcomes: ['credited', 'credited'], reviews: 4, stop: null, planHeld: false, outstanding: 0, fault: null, paused: false, gaps: [] });
+    expect(heldCodes(seen)).toEqual([]);
+    expect(seen.notices.filter(n => n.startsWith('bundle-ledger-row-incomplete:'))).toHaveLength(1);
+    // The credit is no false one: it stands for exactly one write, on the branch and settled, and for the rows read for it.
+    expect(seen.attempts).toHaveLength(2);
+    expect(seen.attempts[1]).toMatchObject({ withdrawn: false, intent: { ref: `refs/heads/${branch}`, phase: 'settled', outcome: 'published', old, new: tip() } });
+    expect(git('rev-list', '--count', `${old}..${branch}`)).toBe('1');
+    expect(seen.reviewed).toBeGreaterThan(before.reviewed);
+    expect(seen.reviewed).toBeGreaterThanOrEqual(Number(seen.rows.find(row => row.includes('news about notes/five'))!.split(' ')[0]));
+    coherent(from, ['one', 'five'], seen);
     salvagedOnce(fragment, rows);
-    expect(end.verdict).toEqual(ITSELF);
+    kept();
+    seen = await publish(host, 'six');
+    expect(seen).toMatchObject({ outcomes: ['credited', 'credited', 'credited'], stop: null, outstanding: 0, gaps: [] });
+    expect(seen.attempts).toHaveLength(3);
+    coherent(from, ['one', 'five', 'six'], seen);
+    salvagedOnce(fragment, rows);
+    kept();
+    await readsTheTip(seen);
     await host.stop();
   }, 120_000);
 
