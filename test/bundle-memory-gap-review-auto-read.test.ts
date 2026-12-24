@@ -464,6 +464,113 @@ describe('late Gap Review: what the Host supplied is evidence only while the req
   });
 });
 
+describe('late Gap Review: text the Review asked for itself, beside text the Host reads on', () => {
+  const LOST = 'The rounds read a deploy log. Build 412 was deployed.';
+  const add = (text: string, evidence: number[]) => JSON.stringify({ action: 'plan', summary: 's', candidates: ['c'], updates: [update([text, evidence], 'notes/new')] });
+  const ask = (refs: string[]) => JSON.stringify({ action: 'lookup', summary: 's', candidates: ['c'], queries: [{ text: 'deploys' }], shows: [], source: refs });
+  /** Asks for the block as the source names it. */
+  const manual = (block: string): Reply => (_h, all) => ask([new RegExp(`${block.replace('.', '\\.')}@\\d+`).exec(all)![0]]);
+  /** Right only where the exception is in the request it answers; follows a correction by asking for what it names. */
+  const decide = (evidence: number[], seen: string[]): Reply => (host, all) => {
+    const listed = /The omitted parts: (s\d+\.\d+@\d+(?:, s\d+\.\d+@\d+)*)/.exec(host)?.[1];
+    if (listed) return ask(listed.split(', '));
+    seen.push(all);
+    return add(all.includes(EXCEPTION) ? FRESH : STALE, evidence);
+  };
+  const many = (reply: Reply) => Array.from({ length: 6 }, () => reply);
+  /** Written once with the exception in the request that decided, or not at all. */
+  const sound = (r: Awaited<ReturnType<typeof late>>, seen: string[], written: boolean) => {
+    // Its first plan was right; then a fold took the exception from it: the state that used to be written.
+    expect(seen[0]).toContain(EXCEPTION);
+    expect(seen.some((all) => !all.includes(EXCEPTION))).toBe(true);
+    for (const w of r.writes) expect(w.content).toContain(FRESH);
+    expect([r.result.ok, r.writes.length]).toEqual(written ? [true, 1] : [false, 0]);
+    if (written) expect(seen.at(-1)).toContain(EXCEPTION);
+    else expect(r.result).toMatchObject({ revalidationCode: 'late-evidence-unread' });
+  };
+  const rows = (a: number, b: number) => [...exchange(2, hidden(a)), ...exchange(4, filler(b))];
+
+  // The first four: one request cannot hold both texts beside a fold's note, so no plan may rest on both.
+  for (const [a, b, room, keepRecentRounds, summary, triggerFraction] of [
+    [14_000, 24_000, 12_500, 1, undefined, 1], [14_000, 24_000, 12_500, 2, undefined, 1], [14_000, 24_000, 12_500, 1, LOST, 1], [3_000, 24_000, 9_250, 2, undefined, 1],
+    [14_000, 24_000, 17_000, 1, undefined, 0.3], [14_000, 24_000, 17_000, 1, LOST, 0.3], [3_000, 24_000, 14_000, 1, undefined, 0.3],
+  ] as const) {
+    const fits = triggerFraction < 1;
+    test(`two rows, ${a} asked for and ${b} read on, room ${room}, ${keepRecentRounds} kept, ${summary ? 'model' : 'ledger'}: what the Host's round pushed out ${fits ? 'is supplied again with it, and only then written' : 'does not fit with it: not written'}`, async () => {
+      const seen: string[] = [];
+      const r = await late({ rows: rows(a, b), room, folds: 3, keepRecentRounds, triggerFraction, ...(summary ? { summary } : {}), replies: [search, manual('s3.0'), ...many(decide([2, 4], seen))] });
+      sound(r, seen, fits);
+      if (fits) expect(r.result).not.toHaveProperty('lateCorrection');
+    });
+  }
+
+  test('one exchange: the result asked for, the input of its call read on, too long together: not written', async () => {
+    const seen: string[] = [];
+    const r = await late({ rows: exchange(2, hidden(14_000), { note: filler(20_000) }), room: 7_500, folds: 3, keepRecentRounds: 2,
+      replies: [search, manual('s3.0'), ...many(decide([2], seen))] });
+    sound(r, seen, false);
+  });
+
+  test('a replacement plan that names the row only after its text was folded away is held to the same rule', async () => {
+    const seen: string[] = [];
+    // The first plan rests on the second row only, with the first row's text in sight.
+    const r = await late({ rows: rows(14_000, 24_000), room: 17_000, folds: 3, triggerFraction: 0.3, replies: [search, manual('s3.0'),
+      (_h, all) => { seen.push(all); return add('Other.', [4]); }, ...many(decide([2, 4], seen))] });
+    sound(r, seen, true);
+  });
+
+  test('so is a row whose text the Review asked for only after the Host had read on', async () => {
+    const seen: string[] = [];
+    const three = [...exchange(2, hidden(14_000)), ...exchange(4, filler(6_000)), ...exchange(6, filler(24_000))];
+    const r = await late({ rows: three, room: 17_000, folds: 3, triggerFraction: 0.3, maxRounds: 10, replies: [search, add('Other.', [4]), manual('s3.0'),
+      (h, all) => { seen.push(all); return (manual('s7.0') as (h: string, a: string) => string)(h, all); }, ...many(decide([2, 6], seen))] });
+    sound(r, seen, true);
+  });
+
+  test('a part the Review had begun and the Host finished: its first page, folded away, is not read by the rest', async () => {
+    const seen: string[] = [];
+    const long = filler(2_000) + EXCEPTION + filler(38_000);
+    const r = await late({ rows: exchange(2, long), room: 9_000, folds: 3, replies: [search, manual('s3.0'), ...many(decide([2], seen))] });
+    sound(r, seen, false);
+  });
+
+  test('a part the Review read to its end over folded rounds, its last page still in the request when the Host reads on: held whole, not by that page', async () => {
+    const seen: string[] = [];
+    const next = (host: string) => /"next":"(s\d+\.\d+@\d+)"/.exec(host)?.[1];
+    const step = decide([2, 4], seen);
+    const pages: Reply = (host, all) => { const ref = next(host); return ref ? ask([ref]) : (step as (h: string, a: string) => string)(host, all); };
+    const long = filler(2_000) + EXCEPTION + filler(38_000);
+    const r = await late({ rows: [...exchange(2, long), ...exchange(4, filler(6_000))], room: 9_000, folds: 3, maxRounds: 12, replies: [search, manual('s3.0'), ...many(pages), ...many(pages)] });
+    expect(r.requests.some((q) => q.includes(AUTO))).toBe(true);
+    expect(seen.some((all) => !all.includes(EXCEPTION))).toBe(true);
+    expect(r.writes).toEqual([]);
+    expect(r.result.ok).toBe(false);
+  });
+
+  test('named by the plan before the fold, then dropped: the row counts as unread for the pass, whatever is written', async () => {
+    const call = [...exchange(2, 'ok', { note: hidden(20_000) }), ...exchange(4, filler(24_000))];
+    const r = await late({ rows: call, room: 17_000, folds: 3, triggerFraction: 0.3, replies: [search, manual('s2.0'), add(FRESH, [2, 4]), noChange] });
+    expect(r.requests[2]).toContain(EXCEPTION);
+    expect(r.requests.at(-1)).not.toContain(EXCEPTION);
+    expect([r.result.ok, r.writes, r.reader.unread().inputs]).toEqual([true, [], 1]);
+  });
+
+  test('a part refused for room: without a fold to come the Review is told it cannot be read, with one that it may be', async () => {
+    const two = [...exchange(2, hidden(6_000)), ...exchange(4, filler(60_000))];
+    for (const folds of [undefined, 3]) {
+      let words = '';
+      await late({ rows: two, room: 9_000, ...(folds ? { folds } : {}), replies: [search, plan([STALE, [2, 4]]), (host) => {
+        expect(host).toContain(AUTO);
+        words = host.slice(0, host.indexOf('\n{"round"'));
+        return noChange;
+      }] });
+      expect(words).toContain('refused because this pass has read as much as it may, cannot be read on in this pass');
+      expect(words.includes('do not ask for it again')).toBe(!folds);
+      expect(words.includes('may fit in a later round')).toBe(!!folds);
+    }
+  });
+});
+
 describe('late Gap Review: more unread parts than one automatic round carries', () => {
   // 20 exchanges, the input and the result of each cut: 40 parts.
   const rows = Array.from({ length: 20 }, (_, i) => exchange(100 + 2 * i, filler(1_500) + `RESULT-${i};` + (i === 19 ? EXCEPTION : '') + filler(1_500),

@@ -3492,11 +3492,16 @@ async function runReadBeforeWriteReview(params: {
   const seenReads = new Set<RoundReads>();
   // Late: the blocks of the source the Host itself read on for a plan (autoReadEvidence). Such a block counts as read only by
   // pages the request still holds: a fold that removes one makes it unread again, and it is in `autoLost` until it is
-  // supplied again. A block only the Review asked for keeps its credit once seen, also when folded away; one that was
-  // folded away so (`askedFolded`) is not begun by the Host, which would show the Review only the rest of it.
+  // supplied again. The same holds for every block of the plan's evidence that the request showed when the Host read on,
+  // whoever asked for it: the Host's own text may be what pushes it out. In a pass where the Host has not read on, a block
+  // the Review asked for keeps its credit once seen, also when folded away; one that was folded away so (`askedFolded`) is
+  // not begun by the Host, which would show the Review only the rest of it. One folded away after the Host first read on,
+  // that no plan had named by then (`foldedSince`), is held to the rule as soon as a plan names it.
   const autoBlocks = new Set<string>();
   const autoLost = new Set<string>();
   const askedFolded = new Set<string>();
+  const foldedSince = new Set<string>();
+  let autoReads = 0;
   const sourceBlock = (ref: string): string => ref.slice(0, ref.indexOf('@'));
   // The model answered the conversation as it stands (a reply, or a tool call the Host refused).
   const markSeen = (): void => {
@@ -3724,6 +3729,18 @@ async function runReadBeforeWriteReview(params: {
       if (lastFold?.note === last) lastFold = { ...lastFold, note: joined };
     }
   };
+  // Late: the pages of the source the request shows, as it stands.
+  const shownSource = (): LateSourcePage[] => conversation.flatMap((message) => roundReads.get(message)?.source ?? []);
+  // Late: of this block only `shown` counts as read. What is lost so is supplied whole, if at all, so the Host may begin it.
+  const holdBlock = (ref: string, shown: readonly LateSourcePage[]): void => {
+    const block = sourceBlock(ref);
+    autoBlocks.add(block);
+    foldedSince.delete(block);
+    options.lateSource!.holdTo(ref, shown);
+    if (options.lateSource!.isReadToEnd(ref)) return;
+    autoLost.add(block);
+    askedFolded.delete(block);
+  };
   // nativeReview.compaction: the assembled request over a tail, as a round would send it, with the output reserve.
   const tailTokens = (tail: readonly NormalizedMessage[]): number => bound!.estimate(requestOver(tail)) + bound!.outputReserveTokens;
   // Past this a round folds first. Late: a share of the room above the opening message, which no fold can shorten and
@@ -3778,7 +3795,7 @@ async function runReadBeforeWriteReview(params: {
         if (!reads) continue;
         queriesRun.push(...reads.queries);
         shown.push(...reads.shows);
-        for (const page of reads.source ?? []) source.push({ page, seen: seenReads.has(reads), held: autoBlocks.has(sourceBlock(page.ref)) });
+        for (const page of reads.source ?? []) source.push({ page, seen: seenReads.has(reads), held: autoReads > 0 });
       }
       return { queries: queriesRun, shows: shown, source };
     };
@@ -3827,15 +3844,15 @@ async function runReadBeforeWriteReview(params: {
       }
       conversation.splice(0, conversation.length, ...tail);
       if (late && options.lateSource) {
-        const shown = readsOf(conversation).source.map(({ page }) => page);
+        const shown = shownSource();
         for (const { page, seen } of readsOf(replaced).source) {
           const block = sourceBlock(page.ref);
           if (!autoBlocks.has(block)) {
             if (seen) askedFolded.add(block);
+            if (autoReads > 0) foldedSince.add(block);
             continue;
           }
-          options.lateSource.holdTo(page.ref, shown);
-          if (!options.lateSource.isReadToEnd(page.ref)) autoLost.add(block);
+          holdBlock(page.ref, shown);
         }
       }
       for (const id of removed) evicted.add(id);
@@ -3934,17 +3951,19 @@ async function runReadBeforeWriteReview(params: {
   // refused as before. That is so when its rounds are used up, when no round is left to decide in, when the request
   // would be over the ceiling, and when no part could be read to its end by it (or, where a fold can still make room,
   // read on in a further round).
-  // Where a fold removed what was supplied, everything the Host supplies for this plan (`rows`: what it cites) goes into
-  // the one new message, each part whole: the latest round is what a fold keeps, and parts supplied again one by one
-  // would push each other out. What does not fit together so is not supplied again.
-  let autoReads = 0;
+  // Where a fold removed what was supplied, everything of this plan's evidence (`rows`: what it cites) that the Host
+  // supplied, or that the request still shows, goes into the one new message, each part whole: the latest round is what a
+  // fold keeps, and parts supplied again one by one would push each other out. What does not fit together so is not
+  // supplied again.
   const autoReadEvidence = (round: number, responseText: string, field: string, unreadRefs: readonly string[], rows: readonly number[]): boolean => {
     const reader = options.lateSource;
     if (!late || !reader || autoReads >= MAX_LATE_AUTO_READS || round >= rbw.maxRounds) return false;
+    const visible = new Set(shownSource().map((page) => sourceBlock(page.ref)));
+    const cited = reader.cutsIn(rows).filter((ref) => visible.has(sourceBlock(ref)));
     let unread = unreadRefs;
     let together = false;
     if (unread.some((ref) => autoLost.has(sourceBlock(ref)))) {
-      const begun = new Set(unread.map(sourceBlock));
+      const begun = new Set([...unread, ...cited].map(sourceBlock));
       const all = reader.cutsIn(rows).filter((ref) => !askedFolded.has(sourceBlock(ref)) && (begun.has(sourceBlock(ref)) || autoBlocks.has(sourceBlock(ref))));
       together = all.length <= MAX_LATE_AUTO_READ_REFS;
       if (together) unread = [...all, ...unread.filter((ref) => askedFolded.has(sourceBlock(ref)))];
@@ -3964,6 +3983,9 @@ async function runReadBeforeWriteReview(params: {
     }
     if (refs.length === 0) return false;
     const stillUnread = unread.filter((ref) => !refs.includes(ref));
+    // Without a fold to come the request only grows: what found no room in it now finds none later.
+    const foldMayFollow = compaction !== undefined && compactions.length < compaction.maxCompactions && round + 1 < rbw.maxRounds;
+    const room = p.text(foldMayFollow ? 'results.autoSourceRoomLater' : 'results.autoSourceNoRoom');
     const replyMessage: NormalizedMessage = { participant: assistantParticipant, content: [{ type: 'text', text: responseText }] };
     const tokensBefore = sourcePageTokens;
     const { message, pages, freeTokens } = serveSource(round, refs, replyMessage,
@@ -3971,7 +3993,7 @@ async function runReadBeforeWriteReview(params: {
         participant: hostParticipant,
         content: [{
           type: 'text',
-          text: `${p.text('results.autoSource', { field })}\n` + JSON.stringify({
+          text: `${p.text('results.autoSource', { field, room })}\n` + JSON.stringify({
             round,
             remainingRounds: rbw.maxRounds - round,
             ...(Number.isFinite(rbw.maxReadCalls) ? { remainingReadCalls: rbw.maxReadCalls - readCallsUsed } : {}),
@@ -3983,7 +4005,6 @@ async function runReadBeforeWriteReview(params: {
           }),
         }],
       }), true);
-    const foldMayFollow = compaction !== undefined && compactions.length < compaction.maxCompactions && round + 1 < rbw.maxRounds;
     if (freeTokens < 0 || !pages.some((page) => page.next === undefined || foldMayFollow) ||
         (together && (pages.length < refs.length || pages.some((page) => page.next !== undefined)))) {
       for (const page of pages) reader.withdraw(page);
@@ -3993,6 +4014,8 @@ async function runReadBeforeWriteReview(params: {
     autoReads++;
     conversation.push(replyMessage, message);
     roundReads.set(message, { queries: [], shows: [], source: pages });
+    // Also one shown in part only: its pages folded away before are read no more than those a fold removes from now on.
+    for (const ref of cited) holdBlock(ref, shownSource());
     for (const page of pages) {
       autoBlocks.add(sourceBlock(page.ref));
       if (reader.isReadToEnd(page.ref)) autoLost.delete(sourceBlock(page.ref));
@@ -5351,6 +5374,10 @@ async function runReadBeforeWriteReview(params: {
       const reader = options.lateSource;
       if (reader && queries.length > 0) {
         const stretch = new Set<number>(options.messages.map((row) => row.sequence));
+        // Named only now, after a fold removed it from a pass the Host has read on in: read is what the request shows.
+        for (const ref of reader.cutsIn(step.updates.flatMap((update) => update.evidence ?? []))) {
+          if (foldedSince.has(sourceBlock(ref))) holdBlock(ref, shownSource());
+        }
         const open = reader.unread();
         const anyUnread = open.texts + open.inputs + open.results > 0;
         let fault: { code: LateEvidenceFault; field: string; refs: string[] } | null = null;

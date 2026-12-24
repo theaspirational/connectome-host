@@ -220,7 +220,7 @@ export function passJournalSummary(entries: {
   unseenAbsent?: ReadonlySet<string>;
   /**
    * Late pass: the parts of its source read on in the removed rounds; `seen`: a request the model answered carried it;
-   * `held`: of a block the Host read on for a plan, which counts as read only while the request holds it.
+   * `held`: the Host has read on for a plan in this pass, so a plan may rest on it only while the request holds it.
    */
   source?: ReadonlyArray<{ page: LateSourcePage; seen: boolean; held?: boolean }>;
   previous?: string;
