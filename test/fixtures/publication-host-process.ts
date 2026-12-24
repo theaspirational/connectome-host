@@ -29,6 +29,8 @@ const MODEL = 'claude-haiku-5-5';
 const REVIEW = '[Memory Review: private pass]';
 /** Every Review of this start is the idle one (the product's early start), whose plan may also move and delete notes. */
 const IDLE_REVIEWS = process.env.PUBLICATION_HOST_IDLE_REVIEWS === '1';
+/** An idle Review begins only with room for a lookup beside its first round: 30000 used + 2048 + 100 + the default reserve of 37120. */
+const CONTEXT_LIMIT = IDLE_REVIEWS ? 80_000 : 60_000;
 const LOOKUP = 'Private OKFy read-only lookup results';
 
 type Reply = (req: ProviderRequest) => ContentBlock[];
@@ -153,7 +155,7 @@ told.notify = (kind, agent, message, data) => { ops.push(`${kind}: ${message}`);
 const fw = await AgentFramework.create({
   storePath: storeDir!, membrane, maintenanceIntervalMs: Number(process.env.PUBLICATION_HOST_MAINTENANCE_MS ?? 0),
   errorPolicy: { maxRetries: 0, onInferenceError: () => ({ retry: false }) },
-  agents: [{ ...buildFrameworkAgentConfig(recipe, AGENT, MODEL, strategy), contextBudgetTokens: 60_000, maxTokens: 100,
+  agents: [{ ...buildFrameworkAgentConfig(recipe, AGENT, MODEL, strategy), contextBudgetTokens: CONTEXT_LIMIT, maxTokens: 100,
     denyToolsAtDispatch: isolated.denyToolsAtDispatch }],
   modules: [new InboxModule(), bundleMod, history], mcplServers: isolated.servers,
 });
