@@ -8,5 +8,8 @@
   every write), keeps Review writes stopped, with a notice, while ordinary turns
   continue and the Host looks again from agent-framework's maintenance pass,
   between turns, which never wait for it. A write that OKFy answered and the
-  Host's own check refused stays for the operator. It needs an OKFy adapter that
+  Host's own check refused stays for the operator. Pending proposals in the memory
+  ledger, filed before, during or after the interruption, do not hold this up:
+  OKFy itself says whether the ledger is intact, and only OKFy takes an incomplete
+  last row out of it. It needs an OKFy adapter that
   offers the publication contract (`publication-link.ts`).

@@ -2130,6 +2130,10 @@ export type ReviewWriteReconcileCode =
   | 'recorded-core-unbound'
   | 'head-moved'
   | 'publication-unsettled'
+  | 'ledger-unknown'
+  | 'ledger-changed'
+  | 'ledger-invalid'
+  | 'ledger-fragment'
   | 'main-not-validated'
   | 'save-failed';
 

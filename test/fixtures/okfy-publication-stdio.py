@@ -2,12 +2,18 @@
 
 `provision <bundle> <sample dir>` makes a synthetic pack. `serve <bundle>` speaks the publication contract
 (extensions/bundle-memory/publication-link.ts) on stdio, one JSON object a line. The file named by FAULT_FILE
-says where the next publication is interrupted; it is removed when it is used.
+says where the next publication is interrupted; it is removed when it is used. `propose <bundle> <name>` files a
+fictional pending proposal, as any other session would.
+
+`okfy_publication_salvage` is a stand-in by its contract only (the core used here, a35033eb, has none), and does not keep
+the fragment in log.md as OKFy does: SALVAGE=1 offers it, and
+SALVAGE_LOG gets a line for each request.
 """
 import json
 import os
 import queue
 import signal
+import subprocess
 import sys
 import threading
 import time
@@ -47,8 +53,22 @@ def provision(sample):
     run_git(root, "commit", "--no-verify", "-qm", "Synthetic seed", check=True)
 
 
+def propose(name):
+    proposals.propose(Bundle(root), {"type": "Memory", "title": f"Fictional {name}", "description": f"Synthetic {name}."},
+                      f"A fictional proposal about {name}.\n", target=f"notes/{name}", action="create", actor="agent:fixture")
+
+
+def propose_beside(name):
+    """Another session's, begun while this writer has the review lock; it gets the lock once this one is gone."""
+    subprocess.Popen([sys.executable, "-B", __file__, "propose", str(root), name],
+                     stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
 if verb == "provision":
     provision(Path(sys.argv[3]))
+    sys.exit()
+if verb == "propose":
+    propose(sys.argv[3])
     sys.exit()
 
 out_lock, answers, next_id = threading.Lock(), {}, 0
@@ -98,6 +118,9 @@ class Host:
             raise RuntimeError("the Host did not store the intent")
         if self.calls == 1 and fault("after-intent"):
             die()
+        if self.calls == 1 and fault("propose-after-intent"):
+            propose_beside("during")
+            die()
 
 
 transact = publication._transaction
@@ -107,6 +130,9 @@ def _transaction(bundle, lock, message, *lines):
     if message.startswith("okfy publish") and fault("stall-before-refs"):
         time.sleep(3)
     transact(bundle, lock, message, *lines)
+    if message.startswith("okfy publish") and fault("propose-after-refs"):
+        propose_beside("during")
+        die()
     if message.startswith("okfy publish") and fault("after-refs"):
         die()
 
@@ -114,8 +140,38 @@ def _transaction(bundle, lock, message, *lines):
 publication._transaction = _transaction
 
 
+def salvage(bundle, expected):
+    with open(os.environ["SALVAGE_LOG"], "a") as log:
+        log.write(json.dumps(expected) + "\n")
+    if fault("salvage-refused"):
+        return {"error": "E_LEDGER_SALVAGE", "effect": "refused", "message": "fixture"}
+    if fault("salvage-uncertain"):
+        return {"error": "E_MEMORY_UNCERTAIN", "effect": "uncertain", "message": "fixture"}
+    if expected != publication.ledger_state(bundle) or (expected["torn"] or {}).get("kind") != "fragment":
+        return {"error": "E_LEDGER_SALVAGE", "effect": "refused", "message": "not the ledger as it is"}
+    ledger = root / "meta/memory.jsonl"
+    ledger.write_bytes(ledger.read_bytes()[:-expected["torn"]["length"]])
+    if fault("salvage-lost"):
+        die()
+    fragment = {key: expected["torn"][key] for key in ("length", "sha256")}
+    if fault("salvage-other"):
+        fragment["length"] += 1
+    return {"version": 1, "effect": "salvaged", "replayed": False, "reason": None, "fragment": fragment,
+            "ledger": publication.ledger_state(bundle)}
+
+
 def call(name, a):
     bundle = Bundle(root)
+    if name == "okfy_publication_ledger":
+        if fault("ledger-malformed"):
+            return {**publication.ledger_state(bundle), "extra": 1}
+        if fault("ledger-stale"):
+            stale = publication.ledger_state(bundle)
+            propose("meanwhile")
+            return stale
+        return publication.ledger_state(bundle)
+    if name == "okfy_publication_salvage":
+        return salvage(bundle, a["expected"])
     if name == "okfy_publication_recover":
         return publication.recover(bundle, a["intent"])
     if fault("uncertain"):
@@ -153,7 +209,8 @@ attempt = {"attempt": {"anyOf": [{"type": "string"}, {"type": "null"}], "default
 TOOLS = [{"name": n, "description": "fixture", "inputSchema": {"type": "object", "properties": attempt}}
          for n in ("okfy_write", "okfy_reorganize")]
 if attempt:
-    TOOLS.append({"name": "okfy_publication_recover", "description": "fixture", "inputSchema": {"type": "object"}})
+    TOOLS += [{"name": f"okfy_publication_{n}", "description": "fixture", "inputSchema": {"type": "object"}}
+              for n in ("recover", "ledger", *(["salvage"] if os.environ.get("SALVAGE") == "1" else []))]
 
 for line in sys.stdin:
     message = json.loads(line)

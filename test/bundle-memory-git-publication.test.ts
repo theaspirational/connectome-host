@@ -1,6 +1,6 @@
 // The Review writer over OKFy's Git publication (publication-link.ts, `gitPublication`), interrupted and restarted.
 // A fictional bundle in a real Git repository, a real Chronicle store, the Host's own Review client, and a scripted
-// stdio child that runs the real okfy core. Runs only with OKFY_CORE_SRC (the `core/src` of OKFy b6ed8e2f) given.
+// stdio child that runs the real okfy core. Runs only with OKFY_CORE_SRC (the `core/src` of OKFy a35033eb) given.
 // No provider, network or credentials. A "Host start" is a fresh coordinator and strategy over the reopened store.
 import { extensionRequestHooks } from './bundle-memory-host.js';
 import { afterEach, beforeEach, describe, expect, test } from 'bun:test';
@@ -16,7 +16,7 @@ import { BundleMemoryCoordinator } from '../extensions/bundle-memory/coordinator
 import { readDnaManifest } from '../extensions/bundle-memory/dna-manifest.js';
 import { BundleMemoryModule } from '../extensions/bundle-memory/module.js';
 import { digest, OkfyWriteRefusedError, openReviewMemory, type ReviewMemory } from '../extensions/bundle-memory/okfy.js';
-import { settlePublications } from '../extensions/bundle-memory/publication-link.js';
+import { ledgerFault, readPublicationLedger, settlePublications } from '../extensions/bundle-memory/publication-link.js';
 import { PublicationJournal, type PublicationIntent } from '../extensions/bundle-memory/publication-journal.js';
 import { BundleMemoryStrategy } from '../extensions/bundle-memory/strategy.js';
 import { resolveBundleMemoryConfig, type PersistedBundleStrategyState, type ReviewWriteJournal } from '../extensions/bundle-memory/types.js';
@@ -678,6 +678,269 @@ describe.skipIf(!HAS_CORE)('gitPublication: evidence that does not settle it', (
   }, 60_000);
 });
 
+describe.skipIf(!HAS_CORE)('gitPublication: what the ledger holds beyond main', () => {
+  const LEDGER = 'meta/memory.jsonl';
+  const ledger = () => readFileSync(join(bundle, LEDGER), 'utf8');
+  const propose = (name: string) => execFileSync('/usr/bin/python3', ['-B', SERVER, 'propose', bundle, name], { env, stdio: ['ignore', 'ignore', 'inherit'] });
+  /** How often the proposal of `name` is in ledger bytes. */
+  const filed = (bytes: string, name: string) => bytes.split('\n').filter(line => {
+    try { const row = JSON.parse(line); return row.event === 'propose' && row.target === `notes/${name}`; } catch { return false; }
+  }).length;
+  const salvages = () => existsSync(env.SALVAGE_LOG!) ? readFileSync(env.SALVAGE_LOG!, 'utf8').trim().split('\n').map(line => JSON.parse(line)) : [];
+  /** A plan whose child died when its commit was on main and its files were not; the Host is stopped. */
+  async function lost(before: () => void = () => {}, id = NOTE, content = page('Thursdays.'), base = 'absent') {
+    const h = await start({ rows: 5 });
+    before();
+    interruptAt('after-refs');
+    const { operationId } = await reviewWrite(h, id, content, base);
+    await h.stop();
+    return operationId;
+  }
+  /** OKFy has put the lost publication's rows in place, and `tail` is then left at the end of the ledger. */
+  async function lostWithTail(tail: string) {
+    const operationId = await lost();
+    // The files go forward, as at a first look that was cut off, so that the tail comes after the published rows.
+    const h = await start();
+    await settlePublications(h.journal, h.coordinator.reviewMemory!.publications!);
+    await h.stop();
+    appendFileSync(join(bundle, LEDGER), tail);
+    return { operationId, bytes: ledger() };
+  }
+  const nothingCredited = (h: HostRun) => {
+    expect(stored(h).reviewedThroughSequence).toBe(0);
+    expect(stored(h).v1Gaps ?? []).toEqual([]);
+  };
+  const isStopped = (h: HostRun, code: string) => {
+    expect(h.coordinator.hasUnreconciledWrite()).toBe(true);
+    expect(stored(h).reviewWriteJournal).toBeDefined();
+    expect(held(h, code)).toBe(1);
+    expect(h.coordinator.isOrdinaryTurnsPaused()).toBe(false);
+    nothingCredited(h);
+  };
+  beforeEach(() => { env.SALVAGE_LOG = join(root, 'salvages'); });
+
+  for (const { at, lands, names } of [
+    { at: 'after-refs', lands: true, names: ['before', 'after'] },
+    { at: 'propose-after-refs', lands: true, names: ['before', 'during', 'after'] },
+    { at: 'propose-after-intent', lands: false, names: ['before', 'during', 'after'] },
+  ]) {
+    test(`proposals filed ${names.join(', ')} an interruption (${at}) hold nothing up and are each there once, also in the next write`, async () => {
+      let h = await start({ rows: 5 });
+      propose('before');
+      const before = commits();
+      interruptAt(at);
+      const { operationId, error } = await reviewWrite(h, NOTE, page('Thursdays.'));
+      expect(error).not.toBeNull();
+      for (let i = 0; i < 200 && names.includes('during') && filed(ledger(), 'during') === 0; i++) await Bun.sleep(50);
+      await h.stop();
+      propose('after');
+      h = await start();
+      await h.strategy.releasePublications();
+      expect(h.coordinator.hasUnreconciledWrite()).toBe(false);
+      expect(attemptOf(h, operationId).intent).toMatchObject(lands ? { phase: 'settled' } : { phase: 'fenced' });
+      expect(commits()).toBe(before + (lands ? 1 : 0));
+      nothingCredited(h);
+      for (const name of names) expect([name, filed(ledger(), name)]).toEqual([name, 1]);
+      // Not committed by the recovery.
+      expect(git('diff', '--no-ext-diff', 'HEAD', '--', LEDGER) !== '' || git('ls-files', '-o', '--', LEDGER) !== '').toBe(true);
+      expect((await laterWrite(h)).error).toBeNull();
+      expect(commits()).toBe(before + (lands ? 2 : 1));
+      expect(git('diff', '--name-only', 'HEAD', '--', LEDGER)).toBe('');
+      for (const name of names) expect([name, filed(ledger(), name)]).toEqual([name, 1]);
+      expect(git('status', '--porcelain', '--', 'proposals').split('\n')).toHaveLength(1);
+    }, 60_000);
+  }
+
+  test('a whole proposal that lacks only its LF is kept as it is, needs no salvage, and the next write ends its line', async () => {
+    await lost();
+    propose('torn');
+    writeFileSync(join(bundle, LEDGER), ledger().replace(/\n$/, ''));
+    const h = await start({ env: { SALVAGE: '1' } });
+    await h.strategy.releasePublications();
+    expect(h.coordinator.hasUnreconciledWrite()).toBe(false);
+    expect(ledger().endsWith('\n')).toBe(false);
+    expect(filed(ledger(), 'torn')).toBe(1);
+    expect((await laterWrite(h)).error).toBeNull();
+    expect(filed(git('show', `main:${LEDGER}`), 'torn')).toBe(1);
+    expect(salvages()).toEqual([]);
+    nothingCredited(h);
+  }, 60_000);
+
+  test('a landed core write beside a pending proposal is staged without credit; an uncommitted core draft still stops it', async () => {
+    await lost(() => propose('before'), 'core/identity', page('A new fictional identity.'), digest(text('core/identity')));
+    writeFileSync(join(bundle, 'core/stray.md'), page('A stray fictional file.'));
+    const h = await start();
+    await h.strategy.releasePublications();
+    isStopped(h, 'core-uncommitted');
+    expect(stored(h).pendingGeneration).toBeNull();
+    rmSync(join(bundle, 'core/stray.md'));
+    await nextLook(h);
+    expect(h.coordinator.hasUnreconciledWrite()).toBe(false);
+    expect(stored(h).pendingGeneration).toMatchObject({ gen: 1, gitCommit: main() });
+    expect(filed(ledger(), 'before')).toBe(1);
+    nothingCredited(h);
+  }, 60_000);
+
+  for (const plan of [true, false]) {
+    test(`contradictory evidence beside pending proposals, ${plan ? 'with the plan' : 'with no plan on record'}: closed as unclear with its gap, the proposals kept`, async () => {
+      let h = await start({ rows: 5, env: { SALVAGE: '1' } });
+      interruptAt('after-intent');
+      const { operationId } = await reviewWrite(h, NOTE, page('Thursdays.'));
+      if (!plan) (h.strategy as unknown as { saveReviewWriteJournal(j: null): void }).saveReviewWriteJournal(null);
+      const intent = attemptOf(h, operationId).intent!;
+      await h.stop();
+      git('update-ref', 'refs/heads/main', intent.new);
+      git('reset', '-q', '--hard', 'main');
+      propose('after');
+      if (!plan) appendFileSync(join(bundle, LEDGER), '{"action": "cre');
+      h = await start({ env: { SALVAGE: '1' } });
+      await h.strategy.releasePublications();
+      expect(h.coordinator.hasUnreconciledWrite()).toBe(false);
+      expect(attemptOf(h, operationId).unclear).toBe('commit-without-epoch');
+      expect(stored(h)).toMatchObject({ reviewedThroughSequence: 0, pendingGeneration: null, v1Gaps: [{ cause: 'publication-unclear' }] });
+      expect(salvages()).toHaveLength(plan ? 0 : 1);
+      expect((await laterWrite(h)).error).toBeNull();
+      expect(filed(git('show', `main:${LEDGER}`), 'after')).toBe(1);
+    }, 60_000);
+  }
+
+  test('a fragment, and an OKFy that offers no salvage: the stop stays, also for the operator, and no byte is changed', async () => {
+    const { operationId, bytes } = await lostWithTail('{"action": "cre');
+    const h = await start();
+    await h.strategy.releasePublications();
+    isStopped(h, 'ledger-fragment');
+    const hold = h.strategy.describeReviewWriteHold()!;
+    expect(await h.strategy.reconcileReviewWriteHold({ agentName: hold.agentName, bundleDnaSha256: hold.bundleDnaSha256, operationId }))
+      .toMatchObject({ resolved: false, code: 'ledger-fragment', ops: [{ outcome: 'landed' }] });
+    expect(ledger()).toBe(bytes);
+  }, 60_000);
+
+  test('a fragment is taken out by OKFy once, on its own complete answer, and the plan is then settled', async () => {
+    const { bytes } = await lostWithTail('{"action": "cre');
+    const h = await start({ env: { SALVAGE: '1' } });
+    const answer = await h.coordinator.reviewMemory!.publications!.ledger();
+    await h.strategy.releasePublications();
+    expect(h.coordinator.hasUnreconciledWrite()).toBe(false);
+    expect(salvages()).toEqual([answer]);
+    expect(answer).toMatchObject({ state: 'torn', torn: { kind: 'fragment', length: 15 }, reason: expect.any(String) });
+    expect(ledger()).toBe(bytes.slice(0, -15));
+    expect((await laterWrite(h)).error).toBeNull();
+    nothingCredited(h);
+  }, 60_000);
+
+  for (const [at, again] of [['salvage-refused', 2], ['salvage-uncertain', 2], ['salvage-other', 1], ['salvage-lost', 1]] as const) {
+    test(`a salvage that is not confirmed (${at}): one request, the stop stays, and the next look reads everything again first`, async () => {
+      await lostWithTail('{"action": "cre');
+      const h = await start({ env: { SALVAGE: '1' } });
+      interruptAt(at);
+      await h.strategy.releasePublications();
+      isStopped(h, 'ledger-fragment');
+      expect(salvages()).toHaveLength(1);
+      await nextLook(h);
+      expect(h.coordinator.hasUnreconciledWrite()).toBe(false);
+      // Asked again only where the fragment was still there.
+      expect(salvages()).toHaveLength(again);
+      expect((await laterWrite(h)).error).toBeNull();
+    }, 60_000);
+  }
+
+  test('a fragment is left alone while anything else stands against the settlement', async () => {
+    const { bytes } = await lostWithTail('{"action": "cre');
+    appendFileSync(join(bundle, `${NOTE}.md`), 'A draft nobody committed.\n');
+    const h = await start({ env: { SALVAGE: '1' } });
+    await h.strategy.releasePublications();
+    isStopped(h, 'diverged');
+    expect(salvages()).toEqual([]);
+    expect(ledger()).toBe(bytes);
+  }, 60_000);
+
+  const row = (over: object) => JSON.stringify({ v: 1, at: '2026-01-01T00:00:00Z', event: 'accept', actor: 'agent:fixture', ...over });
+  for (const [what, tail] of [
+    ['a whole row of another event', `${row({ target: 'notes/x' })}\n`], ['an unreadable whole row', '{"action": "cre\n'],
+    ['whole JSON without its LF that is no proposal', '{"fictional": true}'],
+  ] as const) {
+    test(`${what} is no pending proposal: the stop stays, no salvage, no byte changed`, async () => {
+      const { bytes } = await lostWithTail(tail);
+      const h = await start({ env: { SALVAGE: '1' } });
+      await h.strategy.releasePublications();
+      isStopped(h, 'ledger-invalid');
+      expect([salvages(), ledger()]).toEqual([[], bytes]);
+    }, 60_000);
+  }
+
+  test('committed rows that are gone, and an answer not of the known form, are told apart and hold; a stale answer is asked for again', async () => {
+    const { bytes } = await lostWithTail('');
+    writeFileSync(join(bundle, LEDGER), bytes.replace('"event"', '"evenT"'));
+    const h = await start({ env: { SALVAGE: '1' } });
+    await h.strategy.releasePublications();
+    isStopped(h, 'ledger-changed');
+    writeFileSync(join(bundle, LEDGER), bytes);
+    interruptAt('ledger-malformed');
+    await nextLook(h);
+    isStopped(h, 'ledger-unknown');
+    interruptAt('ledger-stale');
+    await nextLook(h);
+    expect(h.coordinator.hasUnreconciledWrite()).toBe(false);
+    expect(filed(ledger(), 'meanwhile')).toBe(1);
+    expect(salvages()).toEqual([]);
+  }, 60_000);
+
+  test('a bundle on master: published, interrupted and settled on the branch that HEAD names', async () => {
+    git('branch', '-M', 'main', 'master');
+    const at = () => git('rev-parse', 'refs/heads/master');
+    let h = await start({ rows: 5 });
+    expect((await reviewWrite(h, 'notes/room', page('North room.'))).error).toBeNull();
+    interruptAt('after-refs');
+    const { operationId } = await reviewWrite(h, NOTE, page('Thursdays.'));
+    await h.stop();
+    propose('after');
+    h = await start();
+    await h.strategy.releasePublications();
+    expect(h.coordinator.hasUnreconciledWrite()).toBe(false);
+    expect(attemptOf(h, operationId).intent).toMatchObject({ ref: 'refs/heads/master', new: at(), phase: 'settled' });
+    expect((await laterWrite(h, 'notes/garden')).error).toBeNull();
+    expect(filed(git('show', `master:${LEDGER}`), 'after')).toBe(1);
+  }, 60_000);
+});
+
+describe('gitPublication: OKFy\'s ledger answer', () => {
+  const hex = (c: string, n = 64) => c.repeat(n);
+  const none = { length: 0, sha256: digest('') };
+  const valid = { version: 1, path: 'meta/memory.jsonl', state: 'valid', reason: null, head: hex('1', 40),
+    file: { length: 9, sha256: hex('a') }, committed: { length: 5, sha256: hex('b') }, pending: { length: 4, sha256: hex('c'), rows: 1 }, torn: null };
+  const torn = (kind: string) => ({ ...valid, state: 'torn', reason: 'x', file: { length: 12, sha256: hex('a') }, torn: { length: 3, sha256: hex('d'), kind } });
+  const nothing = { head: null, file: null, committed: null, pending: null, torn: null };
+
+  test('each state is what it is, and the answer is handed on as it came', () => {
+    const cases: Array<[object, ReturnType<typeof ledgerFault>]> = [
+      [valid, null], [{ ...valid, committed: none, file: none, pending: { ...none, rows: 0 } }, null],
+      [torn('proposal'), null], [torn('fragment'), 'ledger-fragment'], [torn('other'), 'ledger-invalid'],
+      [{ ...valid, state: 'invalid', reason: 'x', pending: null }, 'ledger-invalid'],
+      [{ ...valid, state: 'changed', reason: 'x', pending: null }, 'ledger-changed'],
+      [{ ...valid, state: 'unknown', reason: 'x', ...nothing }, 'ledger-unknown'],
+    ];
+    for (const [answer, fault] of cases) {
+      const read = readPublicationLedger(answer);
+      expect(read as object).toBe(answer);
+      expect(ledgerFault(read)).toBe(fault);
+    }
+    expect(ledgerFault(null)).toBe('ledger-unknown');
+  });
+
+  test('anything of another form is no answer', () => {
+    const { torn: _torn, ...short } = valid;
+    for (const answer of [
+      null, [], 'valid', { error: 'E_X' }, short, { ...valid, extra: 1 }, { ...valid, version: 2 }, { ...valid, path: 'log.md' },
+      { ...valid, state: 'fine' }, { ...valid, reason: 'x' }, { ...valid, head: 'HEAD' }, { ...valid, head: null },
+      { ...valid, file: { length: 10, sha256: hex('a') } }, { ...valid, file: { length: 9, sha256: 'a' } }, { ...valid, file: { length: '9', sha256: hex('a') } },
+      { ...valid, pending: { length: 4, sha256: hex('c') } }, { ...valid, pending: null }, { ...valid, pending: { length: 4, sha256: hex('c'), rows: -1 } },
+      { ...valid, committed: { length: 9, sha256: hex('b') }, pending: { ...none, rows: 0 } }, { ...valid, committed: { length: 0, sha256: hex('b') } },
+      { ...valid, torn: torn('fragment').torn }, { ...torn('fragment'), reason: null }, torn('half'), { ...torn('fragment'), torn: null },
+      { ...valid, state: 'invalid', reason: 'x' }, { ...valid, state: 'unknown', reason: 'x' },
+    ]) expect(() => readPublicationLedger(answer)).toThrow('known form');
+  });
+});
+
 /** Ordinary turns answer 'Acknowledged.'; a private Review round takes the next scripted reply, or changes nothing. */
 class Scripted implements ProviderAdapter, DeclaresPrivateCompletionEvidence {
   readonly name = 'scripted-git-publication';
@@ -968,6 +1231,7 @@ describe('gitPublication: only known contradictions close an attempt', () => {
       journal.record(attempt, intent);
       const held = (message: string, over = {}) => ({ error: 'E_MEMORY_UNCERTAIN', operation_id: operation, outcome: 'unknown', message, ...over });
       const known = 'contradictory evidence: the epoch names this attempt with another commit';
+      const idle = { supported: async () => true, lost: () => false, ledger: async () => { throw new Error('not asked'); }, salvage: async () => false };
       const answers: Array<() => unknown> = [
         () => held('a writer, or a git child that outlived one, still holds the review lock'), () => held(`${known} (or so)`),
         () => held(known, { operation_id: randomUUID() }), () => held(known, { error: 'E_MEMORY_OPERATION' }),
@@ -977,10 +1241,10 @@ describe('gitPublication: only known contradictions close an attempt', () => {
         () => ({ outcome: 'published', intent: { ...intent, plan: hex('d', 64), phase: 'settled', outcome: 'published' } }),
       ];
       for (const answer of answers) {
-        const found = await settlePublications(journal, { supported: async () => true, lost: () => false, recover: async () => answer() });
+        const found = await settlePublications(journal, { ...idle, recover: async () => answer() });
         expect([found.size, journal.outstanding().length]).toEqual([0, 1]);
       }
-      expect(await settlePublications(journal, { supported: async () => true, lost: () => false, recover: async () => held(known) }))
+      expect(await settlePublications(journal, { ...idle, recover: async () => held(known) }))
         .toEqual(new Map([[attempt, 'epoch-names-other-commit']]));
       // Another request under the same operation is never recorded.
       const second = randomUUID();

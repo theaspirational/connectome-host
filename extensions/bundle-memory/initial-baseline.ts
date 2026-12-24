@@ -178,6 +178,11 @@ export function acceptInitialBaseline(request: {
   /** Bound to the recipe's DNA pin. */
   bundle: BundleStore;
   state: InitialBaselineState;
+  /**
+   * gitPublication only: whether this commit and the ledger now on disk are the ones OKFy itself answered for
+   * (publication-link.ts). Absent: the ledger on disk must be the committed one, byte for byte.
+   */
+  ledgerAnswered?: (commit: string) => boolean;
 }): InitialBaselineResult {
   const { prior, bundle, state } = request;
   try {
@@ -202,7 +207,8 @@ export function acceptInitialBaseline(request: {
     const coreAt = (at: string): string =>
       bundle.coreSnapshotOfFiles(at === commit ? files : repo.coreFiles(at), dna.text).sha256;
     const core = coreAt(commit);
-    if (before.ledger !== bundle.committedFileDigest(commit, MEMORY_LEDGER)) stop('refused', 'ledger-uncommitted');
+    if (request.ledgerAnswered ? !request.ledgerAnswered(commit)
+      : before.ledger !== bundle.committedFileDigest(commit, MEMORY_LEDGER)) stop('refused', 'ledger-uncommitted');
 
     const stored = before.state;
     const generations = stored === null ? null : acceptState(stored, before.currentSequence, dna.sha256, core, history, repo, coreAt);

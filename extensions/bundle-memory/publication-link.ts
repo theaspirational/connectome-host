@@ -18,6 +18,12 @@
  *     input or a deadline raises. Input is read while the tool runs.
  *  3. `okfy_publication_recover` `{ intent }` answers
  *     `publication.recover(bundle, intent)` as it is.
+ *  4. `okfy_publication_ledger` `{}` answers `publication.ledger_state(bundle)`
+ *     as it is (a35033eb).
+ *  5. Optional: `okfy_publication_salvage` `{ expected }` takes one complete,
+ *     unmodified answer of (4) that says `torn` with a `fragment`, and moves that
+ *     fragment out of the ledger, into log.md (d2745b79). It answers `{ version: 1, effect, replayed,
+ *     reason, fragment, ledger }`; anything but `salvaged` leaves the hold.
  *
  * `host/command` is agent-framework's existing server-to-host request; its
  * authority (`allowHostCommands`) is given to this private connection alone,
@@ -38,14 +44,16 @@
  *
  * No request is kept or sent again: recovery needs the stored intent only.
  */
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import type { McplServerConnection } from '@animalabs/agent-framework';
-import type { BundleStore } from './bundle-store.js';
+import { MEMORY_LEDGER, type BundleStore } from './bundle-store.js';
 import type { CallTool } from './okfy.js';
 import type { PublicationContradiction, PublicationIntent, PublicationJournal } from './publication-journal.js';
 
 export const PUBLICATION_RECORD_COMMAND = 'okfy/publication-record';
 export const PUBLICATION_RECOVER_TOOL = 'okfy_publication_recover';
+export const PUBLICATION_LEDGER_TOOL = 'okfy_publication_ledger';
+export const PUBLICATION_SALVAGE_TOOL = 'okfy_publication_salvage';
 export const PUBLICATION_SCRATCH_ENV = 'OKFY_PUBLICATION_SCRATCH';
 
 /** The open store's journal, or null while no store is open. */
@@ -56,17 +64,103 @@ export class AnswerCheckError extends Error {}
 
 /** What a Review client that publishes by Git refs offers the reconciliation. */
 export interface PublicationClient {
-  /** Whether the connected OKFy adapter does the three things above. Rejects when it could not be asked. */
+  /** Whether the connected OKFy adapter does the things above that are not optional. Rejects when it could not be asked. */
   supported(): Promise<boolean>;
   /** The connection ended, or a write got no answer: the child is to be drained and replaced. */
   lost(): boolean;
   /** `publication.recover` for a stored intent: OKFy's answer. It never applies the operation. */
   recover(intent: PublicationIntent): Promise<unknown>;
+  /** `publication.ledger_state`: read-only. Rejects when there is no answer of the known form. */
+  ledger(): Promise<PublicationLedger>;
+  /**
+   * Have OKFy take the fragment of this very answer out of the ledger. True only when it says that it did, or had
+   * done it already. False: refused, not offered, or not known; look again (`ledger`) before anything is asked again.
+   */
+  salvage(expected: PublicationLedger): Promise<boolean>;
 }
+
+/** A stretch of the ledger, in bytes. */
+interface LedgerExtent { length: number; sha256: string }
+
+/** OKFy's answer about `meta/memory.jsonl`, field for field and never changed here: a salvage sends it back whole. */
+export type PublicationLedger = Readonly<{ version: 1; path: typeof MEMORY_LEDGER }> & (
+  | { state: 'valid'; reason: null; head: string; file: LedgerExtent; committed: LedgerExtent; pending: LedgerExtent & { rows: number }; torn: null }
+  | { state: 'torn'; reason: string; head: string; file: LedgerExtent; committed: LedgerExtent; pending: LedgerExtent & { rows: number };
+      torn: LedgerExtent & { kind: 'proposal' | 'fragment' | 'other' } }
+  | { state: 'invalid' | 'changed'; reason: string; head: string; file: LedgerExtent; committed: LedgerExtent; pending: null; torn: null }
+  | { state: 'unknown'; reason: string; head: null; file: null; committed: null; pending: null; torn: null });
 
 type Fields = Record<string, unknown>;
 const fields = (value: unknown): Fields | null =>
   value !== null && typeof value === 'object' && !Array.isArray(value) ? value as Fields : null;
+
+const hasExactly = (value: Fields | null, keys: readonly string[]): value is Fields =>
+  value !== null && Object.keys(value).length === keys.length && keys.every(key => Object.hasOwn(value, key));
+const isCount = (value: unknown): value is number => Number.isSafeInteger(value) && (value as number) >= 0;
+const EMPTY_SHA256 = createHash('sha256').digest('hex');
+
+/** `{ length, sha256, ...extra }` with nothing else in it, or null. */
+function extent(value: unknown, ...extra: string[]): (LedgerExtent & Fields) | null {
+  const v = fields(value);
+  return hasExactly(v, ['length', 'sha256', ...extra]) && isCount(v.length) && typeof v.sha256 === 'string' &&
+    /^[0-9a-f]{64}$/.test(v.sha256) && (v.length === 0) === (v.sha256 === EMPTY_SHA256) ? v as LedgerExtent & Fields : null;
+}
+
+/**
+ * The answer of `okfy_publication_ledger`, itself and not a copy, or a throw.
+ * Its form and measurements are checked, not the rows: what a pending row may
+ * be is OKFy's to say.
+ */
+export function readPublicationLedger(value: unknown): PublicationLedger {
+  const v = fields(value);
+  const measured = ['head', 'file', 'committed', 'pending', 'torn'];
+  const known = (): boolean => {
+    if (!hasExactly(v, ['version', 'path', 'state', 'reason', ...measured]) || v.version !== 1 || v.path !== MEMORY_LEDGER) return false;
+    if (v.state === 'valid' ? v.reason !== null : typeof v.reason !== 'string') return false;
+    if (v.state === 'unknown') return measured.every(key => v[key] === null);
+    const [file, committed] = [extent(v.file), extent(v.committed)];
+    if (typeof v.head !== 'string' || !/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(v.head) || !file || !committed) return false;
+    if (v.state === 'invalid' || v.state === 'changed') return v.pending === null && v.torn === null;
+    if (v.state !== 'valid' && v.state !== 'torn') return false;
+    const pending = extent(v.pending, 'rows');
+    if (!pending || !isCount(pending.rows) || (pending.length === 0 && pending.rows !== 0)) return false;
+    const torn = v.state === 'torn' ? extent(v.torn, 'kind') : null;
+    if (v.state === 'torn' ? !torn || torn.length === 0 || !['proposal', 'fragment', 'other'].includes(torn.kind as string) : v.torn !== null) return false;
+    const added = pending.length + (torn?.length ?? 0);
+    return file.length === committed.length + added && (added > 0 || file.sha256 === committed.sha256);
+  };
+  if (!known()) throw new Error('OKFy gave no ledger answer of the known form');
+  return v as unknown as PublicationLedger;
+}
+
+/**
+ * What of the ledger stands against a settlement, or null. Pending proposals do
+ * not, and neither does a whole one that lacks only its LF: OKFy keeps it and
+ * ends the line with its next append. Null for `ledger`: there is no answer that
+ * fits the bundle as it is now.
+ */
+export function ledgerFault(ledger: PublicationLedger | null): 'ledger-unknown' | 'ledger-changed' | 'ledger-invalid' | 'ledger-fragment' | null {
+  if (!ledger || ledger.state === 'unknown') return 'ledger-unknown';
+  if (ledger.state === 'torn') return { proposal: null, fragment: 'ledger-fragment' as const, other: 'ledger-invalid' as const }[ledger.torn.kind];
+  return ledger.state === 'valid' ? null : `ledger-${ledger.state}`;
+}
+
+/** Whether the answer is about the bundle as it is at `head` and on disk now. */
+export function ledgerIsOf(ledger: PublicationLedger, head: string, bundle: Pick<BundleStore, 'worktreeFileDigest' | 'committedFileDigest'>): boolean {
+  const same = (digest: string, measured: LedgerExtent) => (digest === 'absent' ? EMPTY_SHA256 : digest) === measured.sha256;
+  return ledger.head === head && same(bundle.committedFileDigest(head, MEMORY_LEDGER), ledger.committed) &&
+    same(bundle.worktreeFileDigest(MEMORY_LEDGER), ledger.file);
+}
+
+/** Whether a salvage answer says that exactly the fragment of `expected` is out, and the ledger valid. */
+function salvaged(answer: unknown, expected: PublicationLedger): boolean {
+  const v = fields(answer);
+  if (!hasExactly(v, ['version', 'effect', 'replayed', 'reason', 'fragment', 'ledger']) || v.version !== 1 ||
+      v.effect !== 'salvaged' || typeof v.replayed !== 'boolean') return false;
+  const fragment = extent(v.fragment);
+  return fragment !== null && fragment.length === expected.torn?.length && fragment.sha256 === expected.torn.sha256 &&
+    readPublicationLedger(v.ledger).state === 'valid';
+}
 
 const EPOCH = 'refs/okfy/epoch';
 /** What `publish` of b6ed8e2f says, before any intent, when the epoch stops every write. */
@@ -106,7 +200,8 @@ export function okfyTakesPublication(tools: unknown): boolean {
     const properties = fields(fields(named(name)?.inputSchema)?.properties);
     return properties !== null && Object.hasOwn(properties, 'attempt');
   };
-  return takesAttempt('okfy_write') && takesAttempt('okfy_reorganize') && named(PUBLICATION_RECOVER_TOOL) !== null;
+  return takesAttempt('okfy_write') && takesAttempt('okfy_reorganize') &&
+    named(PUBLICATION_RECOVER_TOOL) !== null && named(PUBLICATION_LEDGER_TOOL) !== null;
 }
 
 /**
@@ -118,9 +213,10 @@ export function okfyTakesPublication(tools: unknown): boolean {
 export function linkPublications(
   connection: Pick<McplServerConnection, 'on' | 'ready'>,
   callTool: (tool: string, input: Fields) => Promise<string>,
-  supported: () => Promise<boolean>,
+  listTools: () => Promise<unknown>,
   journalOf: PublicationJournalSource,
 ): { write: CallTool; client: PublicationClient } {
+  const supported = async () => okfyTakesPublication(await listTools());
   /** The attempts this client was given; an intent for any other is not stored. */
   const mine = new Set<string>();
   let lost = false;
@@ -205,7 +301,26 @@ export function linkPublications(
 
   return {
     write,
-    client: { supported, lost: () => lost, recover: async intent => JSON.parse(await callTool(PUBLICATION_RECOVER_TOOL, { intent })) as unknown },
+    client: {
+      supported,
+      lost: () => lost,
+      recover: async intent => JSON.parse(await callTool(PUBLICATION_RECOVER_TOOL, { intent })) as unknown,
+      ledger: async () => readPublicationLedger(JSON.parse(await callTool(PUBLICATION_LEDGER_TOOL, {}))),
+      salvage: async expected => {
+        if (ledgerFault(expected) !== 'ledger-fragment') return false;
+        const tools = await listTools();
+        if (!Array.isArray(tools) || !tools.some(t => fields(t)?.name === PUBLICATION_SALVAGE_TOOL)) return false;
+        let answer: string;
+        try {
+          answer = await callTool(PUBLICATION_SALVAGE_TOOL, { expected });
+        } catch (err) {
+          // The child may still be at work on it: drained and replaced before anything is asked again.
+          lost = true;
+          throw err;
+        }
+        return salvaged(JSON.parse(answer), expected);
+      },
+    },
   };
 }
 

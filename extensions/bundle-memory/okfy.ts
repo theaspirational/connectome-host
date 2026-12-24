@@ -5,7 +5,7 @@ import { join } from 'node:path';
 import { McplServerConnection, McplUnreapedLaunchError, type McplServerConfig } from '@animalabs/agent-framework';
 import { noteId } from './notes-scope.js';
 import {
-  AnswerCheckError, linkPublications, okfyTakesPublication, PUBLICATION_SCRATCH_ENV, type PublicationClient, type PublicationJournalSource,
+  AnswerCheckError, linkPublications, PUBLICATION_SCRATCH_ENV, type PublicationClient, type PublicationJournalSource,
 } from './publication-link.js';
 import type { ReviewProvenanceEntry, SharedNote } from './types.js';
 import { compactReviewEvidenceRef, reviewProvenanceView, type ReviewEvidenceScope } from './review-provenance.js';
@@ -827,8 +827,7 @@ async function connectReviewMemory(config: McplServerConfig, publications?: Publ
   });
   // With publications there is no other way to write: an OKFy without them is refused, never written to directly.
   const link = publications && linkPublications(connection, callAny,
-    async () => okfyTakesPublication(await listTools()),
-    publications);
+    listTools, publications);
   const callWrite = link?.write ?? callTool;
   return {
     ...(link ? { publications: link.client } : {}),

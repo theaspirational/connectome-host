@@ -624,7 +624,8 @@ one sentence (`reconciled`, `binding-mismatch`, `operation-mismatch`,
 `journal-unreadable`, `evidence-unreadable`, `writer-foreign`,
 `writer-exit-unconfirmed`, `diverged`, `uncommitted`, `writer-unsettled`,
 `core-uncommitted`, `core-not-confirmed`, `recorded-core-unbound`,
-`head-moved`, `publication-unsettled`, `main-not-validated`, `save-failed` and
+`head-moved`, `publication-unsettled`, `ledger-unknown`, `ledger-changed`,
+`ledger-invalid`, `ledger-fragment`, `main-not-validated`, `save-failed` and
 the other refusals), plus per-operation
 identifiers, recorded status and outcome of exact shape. The Web UI rebuilds
 the answer field by field: a code it does not know is shown as
@@ -678,6 +679,25 @@ still needs the operator, also one in memory alone, and one whose write OKFy
 answered while the Host's own check of it failed (`credit-not-finalized`). An
 OKFy adapter that does not offer the publication contract (`publication-link.ts`)
 gets no writes; there is no fallback to direct ones.
+
+Under `gitPublication` the ledger need not equal the one at `HEAD`. Once the
+attempts are settled the Host asks OKFy (`okfy_publication_ledger`) what the file
+holds beyond `HEAD`, and takes the answer only for the same `HEAD` and the same
+bytes; every other check above stays. An adapter without that call gets no writes.
+
+- Pending proposals do not hold the settlement up. They are neither committed nor
+  counted by it, and the next Review write takes them along. The same goes for a
+  whole proposal that lacks only its final line end.
+- `ledger-fragment`: the last row is incomplete. If nothing else stands against the
+  settlement, the Host asks OKFy once to take exactly that fragment out
+  (`okfy_publication_salvage`, where the adapter offers it; OKFy keeps the fragment in
+  `log.md`) and reads everything again. Without OKFy's confirmation the hold stays, and
+  the next look starts with the publications and a new answer.
+- `ledger-invalid`: an uncommitted row is not a proposal. `ledger-changed`: committed
+  rows are altered or missing. Both are the owner's to settle.
+- `ledger-unknown`: OKFy could not say, or its answer did not fit. The Host asks again.
+
+The Host itself never writes the ledger.
 
 The Host looks at start, before each Review, and while something is held again
 from agent-framework's maintenance pass, between ordinary turns. So with `maintenanceIntervalMs: 0` only a maintenance pass asked for by
