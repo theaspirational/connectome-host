@@ -291,6 +291,8 @@ def recover(intent, change=True):
         return uncertain(intent, "fixture: git is locked", [] if change and fault("locks-in-status") else left_locks())
     if not change:
         return {"phase": intent["phase"]}
+    if fault("contradicts"):
+        return uncertain(intent, "contradictory evidence: the epoch names this attempt with another commit")
     epoch = text("for-each-ref", "--format=%(objectname)", EPOCH)
     landed = intent["new"] in text("rev-list", "--first-parent", "main").split("\n")
     if landed and epoch == (intent["epoch"]["old"] if intent["epoch"]["old"] != ZERO else ""):

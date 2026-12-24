@@ -2657,6 +2657,8 @@ async function publishReviewPlan(params: Parameters<typeof applyConfirmedReviewW
   /** The end of a plan of which nothing was published. */
   const nothing = async (failure: MemoryReviewFailure): Promise<MemoryReviewFailure> => {
     await plan?.discard();
+    // Its attempt is fenced: what was sent is known to have had no effect (the account of a Gap Review reads this).
+    for (const op of journal.ops) if (op.status === 'in-flight') op.status = 'refused';
     return !saved || save(null) ? failure : held('incomplete-plan', `${failure.reason}; its record could not be removed`, false);
   };
   const refused = (reason: string, okfyCode?: string, okfyMessage?: string): MemoryReviewFailure => {

@@ -649,3 +649,186 @@ describe('gitPublication under context pressure', () => {
     expect(okfy.writes).toBe(1);
   }, 60_000);
 });
+
+// The bounded retry of a Gap Review (gap-retry.ts) beside publications that nobody could settle at once. The scripted
+// OKFy labels no commit with the rows of its Review, so the bundle's history alone never holds a gap here: what the Host
+// itself recorded has to.
+describe('gitPublication and the retry of Gap Reviews', () => {
+  const DAY = 86_400_000;
+  type Account = { throughSequence: number; attempts: number; reason: string };
+  const account = (h: Host, through: number) => (h.strategy.getState().v1Recovery as { gaps?: Account[] } | undefined)?.gaps
+    ?.find(one => one.throughSequence === through)?.reason;
+  /** Every pause of a retry is over several times, over as many maintenance passes. */
+  async function weeks() {
+    for (let i = 0; i < 4; i++) {
+      clock += 9 * DAY;
+      await Bun.sleep(80);
+    }
+  }
+  /** One late Review of the gap that creates these pages: its read of them, then its plan. */
+  const lateCreates = (h: Host, ...ids: string[]) => h.adapter.lateReplies.push(
+    JSON.stringify({ action: 'lookup', summary: 's', candidates: ['a fact'], queries: [{ text: 'meetings' }], shows: ids }),
+    JSON.stringify({ action: 'plan', summary: 'new notes', candidates: ['a fact'], handoff: 'h',
+      updates: ids.map(path => ({ path, mode: 'create', baseSha256: 'absent', content: page(`Fictional ${path}.`), evidence: [h.gaps()[0]!.throughSequence] })) }));
+  /** An ordinary gap: every Review of the first exchange fails before any write, and the window moves past it. */
+  async function plainGap(h: Host, late: () => void = () => {}) {
+    const early = h.strategy as unknown as { v1LateNotBefore: number };
+    early.v1LateNotBefore = Number.MAX_SAFE_INTEGER;
+    await h.say(long('HISTORY'));
+    const through = h.cm.getAllMessages().at(-1)!.sequence;
+    h.adapter.plans.push(...Array.from({ length: 12 }, () => 'no decision'));
+    h.push({ type: 'external-message', content: long('WAKE') });
+    await until(() => h.gaps().length === 1 && JSON.stringify(h.adapter.ordinary.at(-1)!.messages).includes('WAKE: '),
+      'the window moved past a failed Review', () => { clock += 5_000; });
+    await until(() => h.fw.getHostModeStatus().activeTurns === 0, 'the turn ended');
+    h.adapter.plans.length = 0;
+    expect(h.gaps()).toMatchObject([{ throughSequence: through, reason: 'review-failed' }]);
+    expect([account(h, through), okfy.writes, h.adapter.late]).toEqual(['not-tried', 0, 0]);
+    late();
+    early.v1LateNotBefore = 0;
+    return { from: h.row('HISTORY').sequence, through };
+  }
+  /** An explicit ordinary Review still writes. */
+  async function ordinaryWrites(h: Host, id: string) {
+    const [writes, before] = [okfy.writes, commits()];
+    h.adapter.plans.length = 0;
+    h.adapter.creates(id);
+    await h.say('LATER: an unrelated question.');
+    await until(() => existsSync(join(bundle, `${id}.md`)) && !h.held(), 'an ordinary Review wrote', () => { void h.strategy.triggerMemoryReview(); clock += 31_000; });
+    expect([okfy.writes, commits()]).toEqual([writes + 1, before + 1]);
+  }
+
+  for (const landed of [true, false]) {
+    test(`an ordinary Review whose publication ${landed ? 'landed' : 'did not land'}, unsettled over a restart: its own stretch gets no Gap Review; the rows it never read get theirs, once`, async () => {
+      let h = await boot({ v1GapReview: true });
+      await h.say(long('HISTORY'));
+      const through = h.cm.getAllMessages().at(-1)!.sequence;
+      okfy.locked = true;
+      okfy.faults = [landed ? 'after-refs' : 'before-refs'];
+      h.adapter.creates('notes/a');
+      expect(await reviews(h)).toMatchObject({ ok: false, writeOutcome: 'unknown' });
+      await h.say('SMALL-1: still room.');
+      const last = h.cm.getAllMessages().at(-1)!.sequence;
+      await h.say(long('WAKE'));
+      expect(h.gaps().map(g => [g.throughSequence, g.reason])).toEqual([[through, 'write-unconfirmed'], [last, 'write-unconfirmed']]);
+      expect([account(h, through), account(h, last)]).toEqual(['write-unknown', 'not-tried']);
+      await h.stop();
+      h = await boot({ v1GapReview: true });
+      await weeks();
+      expect([h.held(), h.adapter.late]).toEqual([true, 0]);
+      h.adapter.lateReplies.push(JSON.stringify({ action: 'lookup', summary: 's', candidates: ['none'], queries: [{ text: 'meetings' }] }),
+        JSON.stringify({ action: 'no_change', summary: 'nothing durable', candidates: [], handoff: 'h' }));
+      await settles(h);
+      await until(() => h.adapter.late === 2, 'the rows after the plan got their Gap Review', () => { clock += 60_000; });
+      await weeks();
+      expect(h.adapter.late).toBe(2);
+      expect(JSON.stringify(h.adapter.lateRequests[0]!.messages)).toContain(`messages ${h.row('SMALL-1').sequence} to ${last}`);
+      expect(account(h, last)).toBe('closed');
+      expect(h.credited().filter(e => e.throughSequence === through).map(e => e.late?.settled)).toEqual(landed ? [true] : []);
+      expect([okfy.writes, commits()]).toEqual([1, landed ? 2 : 1]);
+      await ordinaryWrites(h, 'notes/b');
+      expect(h.errors).toEqual([]);
+    }, 60_000);
+  }
+
+  for (const landed of [true, false]) {
+    for (const config of [{ v1GapReview: true }, { v1Handoff: true }]) {
+      test(`${Object.keys(config)[0]}: a Gap Review whose own publication ${landed ? 'landed' : 'did not land'}, unsettled over two restarts: never taken again, no credit; ordinary Review goes on`, async () => {
+        let h = await boot(config);
+        const { through } = await plainGap(h, () => {
+          okfy.locked = true;
+          okfy.faults = [landed ? 'after-refs' : 'before-refs'];
+          lateCreates(h, 'notes/late');
+        });
+        await until(() => h.held() && h.adapter.late === 2, 'the Gap Review was interrupted', () => { clock += 10_000; });
+        await until(() => account(h, through) !== 'started', 'the pass ended');
+        expect([okfy.writes, account(h, through), h.journal.outstanding().length]).toEqual([1, 'write-unknown', 1]);
+        await h.stop();
+        h = await boot(config);
+        await weeks();
+        expect([h.held(), h.adapter.late]).toEqual([true, 0]);
+        await settles(h);
+        await weeks();
+        await h.stop();
+        h = await boot(config);
+        await weeks();
+        expect([h.held(), h.adapter.late, okfy.writes, commits()]).toEqual([false, 0, 1, landed ? 2 : 1]);
+        expect(h.strategy.getV1GapRetryStatus()).toMatchObject([{ held: true, reason: 'write-unknown' }]);
+        expect(h.credited().filter(e => e.throughSequence === through)).toEqual([]);
+        await ordinaryWrites(h, 'notes/b');
+        expect(account(h, through)).toBe('write-unknown');
+        expect(h.errors).toEqual([]);
+      }, 60_000);
+    }
+  }
+
+  test('a process that ended inside the publication of a Gap Review: held as interrupted, also once the publication is settled', async () => {
+    let h = await boot({ v1GapReview: true });
+    const { through } = await plainGap(h, () => {
+      okfy.locked = true;
+      okfy.faults = ['after-refs'];
+      lateCreates(h, 'notes/late');
+    });
+    await until(() => h.held() && account(h, through) === 'write-unknown', 'the Gap Review was interrupted', () => { clock += 10_000; });
+    // What a Host that was killed before the pass ended leaves of the account.
+    const st = h.strategy as unknown as { v1SaveGapAccount(a: unknown): boolean; v1GapAccount(t: number): object };
+    expect(st.v1SaveGapAccount({ ...st.v1GapAccount(through), reason: 'started' })).toBe(true);
+    await h.stop();
+    h = await boot({ v1GapReview: true });
+    await settles(h);
+    await weeks();
+    expect([h.adapter.late, okfy.writes, commits()]).toEqual([0, 1, 2]);
+    expect(h.strategy.getV1GapRetryStatus()).toMatchObject([{ held: true, reason: 'interrupted' }]);
+  }, 60_000);
+
+  test('a Gap Review OKFy refused after it had asked for the attempt: known to have had no effect, so its bounded retries go on', async () => {
+    const h = await boot({ v1GapReview: true });
+    const { through } = await plainGap(h, () => {
+      okfy.faults = ['refuse-after-ready'];
+      lateCreates(h, 'notes/late');
+    });
+    await until(() => h.adapter.late === 2 && !['started', 'not-tried'].includes(account(h, through)!), 'the Gap Review ended', () => { clock += 10_000; });
+    expect([h.held(), commits(), account(h, through)]).toEqual([false, 1, 'no-effect']);
+  }, 60_000);
+
+  test('skipped input that takes in the stretch of an unsettled plan: that stretch is held whatever the reason of the gap, the rows around it are not', async () => {
+    const h = await boot({ v1GapReview: true });
+    const { from, through } = await interrupted(h, ['after-refs']);
+    const st = h.strategy as unknown as { v1GapAccounts(r: object[]): { v1Recovery: { gaps: Account[] } } };
+    const gap = (fromSequence: number, throughSequence: number) => ({ fromSequence, throughSequence, reason: 'review-not-started',
+      cause: 'held-input-skipped', at: new Date(0).toISOString(), attempts: 0 });
+    const { gaps } = st.v1GapAccounts([gap(from, through), gap(through + 1, through + 5)]).v1Recovery;
+    expect(gaps.map(one => one.reason)).toEqual(['write-unknown', 'not-tried']);
+  }, 60_000);
+
+  // The accounts, and the plan's own record, go back with the Chronicle; the attempt and the bundle do not.
+  for (const { proof, faults, landed } of [
+    { proof: 'contradictory', faults: ['before-refs', 'contradicts'], landed: false },
+    { proof: 'published', faults: ['after-refs'], landed: true },
+    { proof: 'not published', faults: ['before-refs'], landed: false },
+  ] as const) {
+    test(`a Chronicle fork back before a Gap Review, whose publication then proves ${proof}: the older account does not let it be taken again, and ordinary Review goes on`, async () => {
+      let h = await boot({ v1GapReview: true });
+      const { through } = await plainGap(h, () => {
+        okfy.locked = true;
+        okfy.faults = [...faults] as never;
+        lateCreates(h, 'notes/late');
+      });
+      const back = h.cm.branchAt(h.cm.getAllMessages().at(-1)!.id);
+      await until(() => h.held() && account(h, through) === 'write-unknown', 'the Gap Review was interrupted', () => { clock += 10_000; });
+      await h.cm.switchBranch(back);
+      await h.stop();
+      h = await boot({ v1GapReview: true });
+      expect([h.held(), h.strategy.getReviewWriteHold() ?? null, h.journal.outstanding().length]).toEqual([true, null, 1]);
+      await weeks();
+      expect([h.held(), h.adapter.late, account(h, through)]).toEqual([true, 0, 'write-unknown']);
+      await settles(h);
+      await weeks();
+      expect(h.journal.last()!.unclear ?? h.journal.last()!.intent!.outcome).toBe(
+        proof === 'contradictory' ? 'epoch-names-other-commit' : proof === 'published' ? 'published' : 'not-published');
+      expect([h.adapter.late, okfy.writes, commits()]).toEqual([0, 1, landed ? 2 : 1]);
+      expect(account(h, through)).toBe('write-unknown');
+      await ordinaryWrites(h, 'notes/b');
+    }, 60_000);
+  }
+});
