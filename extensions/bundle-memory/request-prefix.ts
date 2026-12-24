@@ -27,6 +27,12 @@ export interface SentRequest {
   readonly input: readonly string[];
 }
 
+/**
+ * A message as input. Its cache marker is none, and moves on with each request (planCacheMarkers), so the same
+ * message marked in one request and not in the next is still the same.
+ */
+const unmarked = ({ cacheBreakpoint: _marker, ...message }: NormalizedMessage): unknown => message;
+
 const digest = (value: unknown): string => createHash('sha256').update(canonicalJson(value)).digest('hex');
 
 /** The digest of what `request` holds beside its messages; null on a route with no usable reading, or where it can't be taken. */
@@ -52,7 +58,7 @@ export function sentRequest(
   const head = requestHead(route, normalized);
   if (head === null) return null;
   const input: unknown = RESPONSES_ROUTES.has(route!) ? (raw as { messages?: unknown } | null)?.messages
-    : opening ? normalized.messages : undefined;
+    : opening ? normalized.messages.map(unmarked) : undefined;
   if (!Array.isArray(input) || input.length === 0) return null;
   try {
     return { head, input: input.map(digest) };
@@ -65,7 +71,7 @@ const responsesFormatter = new OpenAIResponsesFormatter();
 
 /** What one message is on the wire of `route`, in the form `sentRequest` takes. */
 function inputOf(route: string, request: Readonly<Partial<NormalizedRequest>>, message: NormalizedMessage): readonly unknown[] {
-  if (!RESPONSES_ROUTES.has(route)) return [message];
+  if (!RESPONSES_ROUTES.has(route)) return [unmarked(message)];
   if (request.assistantParticipant === undefined) throw new Error('the request does not name its assistant');
   return responsesFormatter.buildMessages([message], {
     participantMode: 'multiuser', assistantParticipant: request.assistantParticipant,

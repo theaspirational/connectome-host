@@ -11,10 +11,11 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { JsStore } from '@animalabs/chronicle';
 import { MalformedContentError, MessageStore, type StoredMessage } from '@animalabs/context-manager';
-import type { ContentBlock, NormalizedMessage } from '@animalabs/membrane';
+import { OpenAIResponsesFormatter, type ContentBlock, type NormalizedMessage, type NormalizedRequest } from '@animalabs/membrane';
 // Not in context-manager's exports: read from its source, to hold the Host's two blocks to it.
 import { requestOverheadContent } from '../node_modules/@animalabs/context-manager/src/request-limit.js';
 import { estimateNativeRequestTokens } from '../extensions/bundle-memory/index.js';
+import { messagesAfter, sentRequest } from '../extensions/bundle-memory/request-prefix.js';
 import type { Recipe } from '../src/recipe.js';
 import { loadExtensionApi } from './bundle-memory-host.js';
 
@@ -226,5 +227,20 @@ test('the route a reading belongs to is the recipe\'s provider, the host\'s defa
     } as unknown as Recipe, [{ id: 'memory', toolPrefix: 'memory', command: '/fixture/okfy', args: ['serve', bundlePath],
       enabledTools: ['okfy_show', 'okfy_query', 'okfy_write'] }], join(dir, 'state'));
     expect(coordinator.provider).toBe(provider ?? 'anthropic');
+  }
+});
+
+test('a cache marker is no input: a request opens with the last one though the markers moved on, and not where its text differs', () => {
+  const said = (text: string, marked = false) => ({ participant: 'User', content: [{ type: 'text', text }], ...(marked ? { cacheBreakpoint: true } : {}) }) as NormalizedMessage;
+  const request = (...list: NormalizedMessage[]) => ({ system: PROSE, messages: list, assistantParticipant: AGENT, config: { model: 'fixture', maxTokens: 100 } }) as NormalizedRequest;
+  for (const route of ['anthropic', 'bedrock', 'openai-responses']) {
+    const last = request(said('one'), said('two', true));
+    const raw = new OpenAIResponsesFormatter().buildMessages(last.messages, { participantMode: 'multiuser', assistantParticipant: AGENT });
+    const sent = sentRequest(route, raw, last, true)!;
+    const next = said('three', true);
+    expect(messagesAfter(sent, route, request(said('one'), said('two', true), next))).toEqual([next]);
+    expect(messagesAfter(sent, route, request(said('one', true), said('two'), next))).toEqual([next]);
+    expect(messagesAfter(sent, route, request(said('one'), said('two')))).toEqual([]);
+    expect(messagesAfter(sent, route, request(said('one'), said('two, edited', true), next))).toBeNull();
   }
 });
