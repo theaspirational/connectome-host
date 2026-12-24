@@ -9,7 +9,8 @@
  * by a write with no rows, while the history also holds a Review of rows the Chronicle branch in use does not have,
  * is not taken at all (`history-ahead`).
  */
-import type { PersistedV1GapRetry, Sequence, V1GapReason } from './types.js';
+import type { Sequence } from '@animalabs/context-manager';
+import type { PersistedV1GapRetry, V1GapReason } from './types.js';
 
 /** The pause after a failure and after the first long retry, and from then on. */
 export const V1_GAP_RETRY_MS = 24 * 3_600_000;

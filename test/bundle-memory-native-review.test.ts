@@ -26,6 +26,7 @@ import {
   MembraneError,
   type ContentBlock,
   type NormalizedMessage,
+  type NormalizedRequest,
   type ProviderAdapter,
   type ProviderRequest,
   type ProviderResponse,
@@ -234,7 +235,7 @@ function fakeReviewMemory(showChars = 400) {
   const okfyOrigin = { takes: false, asked: 0 };
   const seeded = new Map<string, string>();
   const noteBody = (id: string) => seeded.get(id) ?? `Synthetic note ${id}. ` + 'x'.repeat(Math.max(0, showChars - 30));
-  const memory: ReviewMemory = {
+  const memory: ReviewMemory & Required<Pick<ReviewMemory, 'show'>> = {
     async readNote(note) { calls.push({ op: 'readNote', arg: note.id }); return ''; },
     async query(text): Promise<ReviewQueryResult> {
       calls.push({ op: 'query', arg: text });
@@ -6913,7 +6914,11 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
       const times = (text: string, part: string) => text.split(inJson(part)).length - 1;
       /** The Host's own message of the pass: the last one of its first request. */
       const suffixOf = (request: ProviderRequest) => JSON.stringify(request.messages.at(-1));
-      const records = (h: H) => state(h).v1TimelineRecords as Array<{ throughSequence: number; text: string; page?: string; summaryOnly?: true }>;
+      const records = (h: H) => {
+        const entries = h.strategy.getState().v1TimelineRecords;
+        if (!entries) throw new Error('Expected stored Timeline records');
+        return entries;
+      };
       const lastRow = (h: H) => h.cm.getAllMessages().at(-1)!;
 
       for (const lineBreaks of [true, false]) {
@@ -11901,19 +11906,19 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
           const published: string[][] = [];
           if (whole) {
             h.review.memory.publications = {} as never;
-            h.review.memory.openPlan = async () => {
+            h.review.memory.openPlan = async (planId) => {
               const staged = new Map<string, string>();
               const core = readFileSync(join(h.dir, 'bundle', 'core/standing.md'), 'utf8');
               return {
                 core: [{ path: 'core/standing.md', sha256: digest(core), content: core }],
                 version: (id) => (staged.has(id) ? digest(staged.get(id)!) : undefined),
-                write: async (id, content) => {
-                  if (fail === 'step' && staged.size === 1) throw new OkfyWriteRefusedError('synthetic refusal of a later step');
+                write: async (id, content, _base, _evidence, operationId) => {
+                  if (fail === 'step' && staged.size === 1) throw new OkfyWriteRefusedError(operationId, 'synthetic refusal of a later step');
                   staged.set(id, content);
                   return true;
                 },
                 publish: async (authorize) => {
-                  if (fail === 'publish' || !authorize()) throw new OkfyWriteRefusedError('synthetic refusal to publish');
+                  if (fail === 'publish' || !authorize()) throw new OkfyWriteRefusedError(planId, 'synthetic refusal to publish');
                   for (const [id, content] of staged) h.review.seed(id, content);
                   published.push([...staged.keys()]);
                   return { commit: 'e'.repeat(40) };
@@ -13602,7 +13607,7 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
           const steps: Array<Parameters<ReviewWritePlan['write']>> = [];
           const core = h.coordinator.confirmedDiskCore().files.map((f) => ({ path: f.relativePath, sha256: digest(f.content), content: f.content }));
           return {
-            core, version: (id) => { const step = steps.findLast(([path]) => path === id); return step && digest(step[1]); },
+            core, version: (id) => { const step = steps.slice().reverse().find(([path]) => path === id); return step && digest(step[1]); },
             show: async (id, options) => memory.show!(id, options),
             deleteBases: async () => { throw new Error('unused'); }, moveBases: async () => { throw new Error('unused'); },
             remove: async () => { throw new Error('unused'); }, move: async () => { throw new Error('unused'); },
@@ -16590,7 +16595,7 @@ describe.if(HAS_SHARED_ROUND)('private Review rounds: bounded retry of a transie
   const look = json({ action: 'lookup', summary: 's', candidates: ['thursdays'], queries: [{ text: 'meetings' }], shows: [NOTE_ID] });
   const plan = (h: H): CompleteReply => () => text(JSON.stringify({ action: 'plan', summary: 'meeting day', candidates: ['thursdays'],
     updates: [{ path: NOTE_ID, mode: 'update', baseSha256: digest(h.review.noteBody(NOTE_ID)), content: h.review.noteBody(NOTE_ID) + '\nThursdays.' }] }));
-  type Failure = { type?: 'server' | 'invalid_request' | 'auth' | 'abort' | 'timeout' | 'rate_limit' | 'network'; httpStatus?: number; retryable?: boolean; retryAfterMs?: number };
+  type Failure = { type?: 'server' | 'invalid_request' | 'context_length' | 'auth' | 'abort' | 'timeout' | 'rate_limit' | 'network'; httpStatus?: number; retryable?: boolean; retryAfterMs?: number };
   const down = (info: Failure = {}): CompleteReply => () => {
     throw new MembraneError({ type: 'server', httpStatus: 503, retryable: true, message: 'synthetic outage', rawError: undefined, ...info });
   };

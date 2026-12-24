@@ -49,6 +49,7 @@ import type {
   ReviewWriteHoldReason,
   ReviewWriteJournal,
   ReviewWriteJournalOp,
+  ReviewWriteOpStatus,
   ReviewWriteHoldView,
   ReviewWriteReconcileBinding,
   ReviewWriteReconcileCode,
@@ -76,7 +77,7 @@ import {
 } from './types.js';
 import { isReviewWriteOrigin, type ReviewWriteTrigger } from './write-origin.js';
 import { V1_HANDOFF_WAKE_MAX_ASKS, V1_HANDOFF_WAKE_PAUSE_MS } from './handoff-wake.js';
-import type { NormalizedRequest } from '@animalabs/membrane';
+import type { Membrane, NormalizedRequest } from '@animalabs/membrane';
 import { storedBodyDigest, type AnsweredRequestReceipt } from '@animalabs/agent-framework';
 import { OPERATION_ID_RE, digest as sha256Text } from './okfy.js';
 import type { BundleMemoryCoordinator, NativeReviewPassCode, NativeReviewPassStage, UnreconciledReviewWrite } from './coordinator.js';

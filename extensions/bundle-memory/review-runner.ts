@@ -10,6 +10,7 @@ import {
   reviewMoveRequestSha256,
   scopeReviewQueryToNotes,
   writableMemoryId,
+  type ReviewListedConcept,
   type ReviewListing,
   type ReviewQueryResult,
   type ReviewShowResult,
@@ -97,10 +98,10 @@ import {
 } from './review-compaction.js';
 import { NATIVE_LOOKUP_ROUND_ALLOWANCE_TOKENS } from './review-room.js';
 
-/** The pass's stage, read by the caller: the last round begun, the corrective round's refusal, the folds. */
+/** The pass's stage, read by the caller: the last round begun, the refusals corrected in order, the folds. */
 export interface ReviewProgress {
   round: number;
-  correction: string | null;
+  corrections: string[];
   compactions?: CompactionRecord[];
   /** Opening scan, kept only until this pass settles. */
   idleFolds?: IdleFoldSelection;

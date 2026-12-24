@@ -48,7 +48,7 @@ const commits = () => Number(git(['rev-list', '--count', 'main']));
 /** Outlives a Host start, as the bundle and OKFy's lock do. */
 const okfy = {
   /** One entry a publication: where it is interrupted, or null. */
-  set faults(next: Array<'before-refs' | 'after-refs' | 'core-drifts' | 'step-refused' | 'step-refused-frontmatter' | null>) { writeFileSync(join(root, 'faults'), JSON.stringify(next)); },
+  set faults(next: Array<'before-refs' | 'after-refs' | 'core-drifts' | 'step-refused' | 'step-refused-frontmatter' | 'refuse-after-ready' | null>) { writeFileSync(join(root, 'faults'), JSON.stringify(next)); },
   set locked(on: boolean) { if (on) writeFileSync(join(root, 'locked'), ''); else rmSync(join(root, 'locked'), { force: true }); },
   /** How many plans OKFy was asked to publish. */
   get writes() { return readFileSync(join(root, 'calls'), 'utf8').split('\n').filter(line => line.includes('"okfy_plan_publish"')).length; },

@@ -10,7 +10,7 @@ import { join } from 'node:path';
 import { JsStore } from '@animalabs/chronicle';
 import { memoryReviewWire } from './fixtures/hold-wire.js';
 import { digest, OkfyWriteRefusedError } from '../extensions/bundle-memory/okfy.js';
-import { planRequestSha256, publicationRecordType } from '../extensions/bundle-memory/publication-journal.js';
+import { planRequestSha256, publicationRecordType, type PublicationIntent } from '../extensions/bundle-memory/publication-journal.js';
 import { shownLocks } from '../extensions/bundle-memory/publication-link.js';
 import type { ConfirmedReviewWrite } from '../extensions/bundle-memory/review-runner.js';
 import { create, page, provision, startHost, update, type PlanHost, type World } from './fixtures/publication-plan-host.js';
@@ -397,7 +397,7 @@ describe('announced, then interrupted', () => {
     const store = JsStore.create({ path });
     const [attempt, operationId] = [crypto.randomUUID(), crypto.randomUUID()];
     const sha256 = 'a'.repeat(64);
-    const intent = { version: 1, attempt, operation_id: operationId, request: sha256, ref: 'refs/heads/main', old: w.head(), new: '2'.repeat(40),
+    const intent: PublicationIntent = { version: 1, attempt, operation_id: operationId, request: sha256, ref: 'refs/heads/main', old: w.head(), new: '2'.repeat(40),
       epoch: { old: '0'.repeat(40), new: '3'.repeat(40) }, memory: { length: 0, sha256 }, log: { length: 0, sha256 }, plan: sha256, phase: 'intent', outcome: 'unknown' };
     for (const record of [{ kind: 'open', attempt, operationId }, { kind: 'intent', intent }]) store.appendJson(publicationRecordType('plan'), record);
     store.sync();

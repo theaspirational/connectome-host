@@ -15,7 +15,7 @@ import { Membrane, type ContentBlock, type NormalizedMessage, type NormalizedReq
 import { BundleMemoryCoordinator } from '../extensions/bundle-memory/coordinator.js';
 import { readDnaManifest } from '../extensions/bundle-memory/dna-manifest.js';
 import { resolveBundleMemoryConfig } from '../extensions/bundle-memory/index.js';
-import { NATIVE_REVIEW_HOST_PARTICIPANT, nativeOpeningFingerprint, type PrivateRoundSend } from '../extensions/bundle-memory/native-review.js';
+import { NATIVE_REVIEW_HOST_PARTICIPANT, nativeOpeningFingerprint, type PrivateRoundSend, type RequestTokenEstimator } from '../extensions/bundle-memory/native-review.js';
 import { digest, type ReviewMemory, type ReviewQueryResult, type ReviewShowResult } from '../extensions/bundle-memory/okfy.js';
 import {
   COMPACTION_NOTE_LEAD,
@@ -142,7 +142,10 @@ function standInFold(calls: Array<{ previous?: string }>): FoldPrivateTail {
   };
 }
 
-const estimate = (r: Pick<NormalizedRequest, 'messages'>) => Math.ceil(JSON.stringify(r.messages).length / 4);
+const estimate: RequestTokenEstimator = (r) => {
+  if (!r.messages) throw new Error('Expected messages in the review request');
+  return Math.ceil(JSON.stringify(r.messages).length / 4);
+};
 
 function native(send: PrivateRoundSend, ceilingTokens: number, compaction?: NativeReviewCompaction): NativeReviewPassOptions {
   return {
@@ -364,7 +367,11 @@ describe('nativeReview.compaction: an early crossing', () => {
     Object.freeze(frozen[0]!.content); Object.freeze(frozen[0]); Object.freeze(frozen);
     options.prefix = { ...options.prefix, messages: frozen };
     const estimated: NormalizedMessage[] = [];
-    options.estimateRequestTokens = (r) => { estimated.push(r.messages[0]!); return estimate(r); };
+    options.estimateRequestTokens = (r) => {
+      if (!r.messages?.[0]) throw new Error('Expected the frozen prefix in the review request');
+      estimated.push(r.messages[0]);
+      return estimate(r);
+    };
     expect((compactionsOf(await run(s, options)) ?? []).length).toBeGreaterThan(0);
     expect(estimated.every((m) => m === frozen[0])).toBe(true);
     expect(frozen).toEqual([{ participant: 'Owner', content: text('TIMELINE-ENTRY: Thursdays.') }]);

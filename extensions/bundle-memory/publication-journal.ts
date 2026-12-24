@@ -50,6 +50,7 @@
  */
 import { createHash } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
+import type { StoredStates } from './host-api.js';
 import type { JsStore } from '@animalabs/chronicle';
 import { OPERATION_ID_RE } from './okfy.js';
 
@@ -133,7 +134,9 @@ type PublicationRecord =
   | { kind: 'withdrawn'; attempt: string; because?: PublicationWithdrawal }
   | { kind: 'unclear'; attempt: string; plan: string; reason: PublicationContradiction };
 
-type PublicationStore = Pick<JsStore, 'appendJson' | 'getRecordIdsByType' | 'getRecords' | 'sync'>;
+type PublicationStore = Pick<JsStore, 'appendJson' | 'getRecordIdsByType' | 'sync'> & {
+  getRecords(ids: string[]): ReturnType<StoredStates['records']>;
+};
 
 export class PublicationJournalError extends Error {
   constructor(message: string) {

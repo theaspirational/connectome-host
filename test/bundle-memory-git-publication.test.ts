@@ -865,6 +865,7 @@ describe.skipIf(!HAS_OKFY)('gitPublication: what the ledger holds beyond main', 
     const answer = await h.coordinator.reviewMemory!.publications!.ledger();
     await h.strategy.releasePublications();
     expect(h.coordinator.hasUnreconciledWrite()).toBe(false);
+    if (answer.state === 'valid') throw new Error('Expected a ledger in need of repair');
     expect(mends()).toEqual([answer]);
     expect(answer).toMatchObject({ state: 'torn', torn: { kind: 'fragment', length: 15 }, reason: expect.any(String) });
     expect(ledger()).toBe(bytes.slice(0, -15));
@@ -931,6 +932,7 @@ describe.skipIf(!HAS_OKFY)('gitPublication: what the ledger holds beyond main', 
       const answer = await h.coordinator.reviewMemory!.publications!.ledger();
       await h.strategy.releasePublications();
       expect(ledger()).toBe(whole);
+      if (answer.state === 'valid') throw new Error('Expected a ledger in need of repair');
       expect(mends()).toEqual([answer]);
       expect([main(), h.coordinator.hasUnreconciledWrite(), h.notices]).toEqual([at, false, []]);
       expect(attemptOf(h, planId).intent?.phase).toBe('settled');
@@ -1573,7 +1575,7 @@ describe.skipIf(!HAS_OKFY)('gitPublication: looked at again by the framework\'s 
       await until(() => seen.free !== null);
       await settledPass(h);
       expect(seen.free).toBe(false);
-      expect([outcomes[0], atEnd]).toEqual(['withdrawn', reviewed]);
+      expect<[string, number | null]>([outcomes[0], atEnd]).toEqual(['withdrawn', reviewed]);
       // No attempt was opened, so nothing was sent; nothing is held for it either.
       expect([commits(), attempts(h), existsSync(join(bundle, 'notes/b.md'))]).toEqual([at, last, false]);
       expect([isHeld(h), h.strategy.getState().reviewWriteJournal ?? null, stops(h)]).toEqual([false, null, []]);
@@ -1604,7 +1606,7 @@ describe.skipIf(!HAS_OKFY)('gitPublication: looked at again by the framework\'s 
       void h.fw.pushEvent({ type: 'external-message', source: 'fixture', content: 'We meet on Thursdays.' } as ProcessEvent);
       await until(() => seen.free !== null);
       await settledPass(h);
-      expect([seen.free, atEnd]).toEqual([false, reviewed]);
+      expect<[boolean | null, number | null]>([seen.free, atEnd]).toEqual([false, reviewed]);
       expect([commits(), attempts(h), ...ids.map(id => existsSync(join(bundle, `${id}.md`)))]).toEqual([at, undefined, false, false]);
       expect([isHeld(h), h.strategy.getState().reviewWriteJournal ?? null, h.strategy.getState().pendingGeneration, stops(h)]).toEqual([false, null, null, []]);
       await writes(h, 'notes/c');

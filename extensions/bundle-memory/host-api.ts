@@ -86,7 +86,7 @@ export interface StoredStates {
   ids: readonly string[];
   sequence: number;
   read(id: string): unknown;
-  records(type: string): ReadonlyArray<{ sequence: number; payload: Buffer } | null>;
+  records(type: string): ReadonlyArray<{ sequence: number; payload: Buffer } | null | undefined>;
 }
 
 /** What the extension says of its states in a store with no session index. */

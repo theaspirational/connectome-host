@@ -204,8 +204,8 @@ export interface StoredStates {
   sequence: number;
   /** A state's value, or null when it has none. */
   read(id: string): unknown;
-  /** The store's own records of a type, of every branch, in order; null for one that is gone. */
-  records(type: string): ReadonlyArray<{ sequence: number; payload: Buffer } | null>;
+  /** The store's own records of a type, of every branch, in order; null or undefined for a missing record. */
+  records(type: string): ReadonlyArray<{ sequence: number; payload: Buffer } | null | undefined>;
 }
 
 /**
