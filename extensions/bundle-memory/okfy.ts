@@ -741,10 +741,12 @@ export interface ReviewMemory {
    * `scope`: Host-trusted provenance scope (the reviewed Chronicle branch) for the bounded ref.
    * `origin`: why the Review that makes this write started (write-origin.ts), as recorded with the operation.
    * `structured`: also send the record as OKFy's field `write_origin`, as recorded with the plan.
+   * `mayStillSend` (also of `remove` and `move`): with `publications`, asked right before the send, after the wait for
+   * the ledger (PublishingCall). Without them nothing is waited for, and it is not asked.
    */
   write(
     id: string, content: string, base: string, evidence: ReviewProvenanceEntry[], operationId?: string,
-    scope?: ReviewEvidenceScope, origin?: ReviewWriteOrigin, structured?: boolean,
+    scope?: ReviewEvidenceScope, origin?: ReviewWriteOrigin, structured?: boolean, mayStillSend?: () => boolean,
   ): Promise<{ commit: string; sha256: string }>;
   /**
    * Whether this client's OKFy takes the structured `write_origin` of a write with this trigger. Asked once per
@@ -759,7 +761,7 @@ export interface ReviewMemory {
    */
   deleteBases?(id: string, base: string, replacedBy?: string, writtenFirst?: ReadonlySet<string>): Promise<Record<string, string>>;
   /** Delete a notes/ page (okfy_reorganize action "delete") with the recorded operation ID and bases. */
-  remove?(id: string, bases: Record<string, string>, operationId: string, replacedBy?: string): Promise<{ commit: string }>;
+  remove?(id: string, bases: Record<string, string>, operationId: string, replacedBy?: string, mayStillSend?: () => boolean): Promise<{ commit: string }>;
   /** Whether this client's OKFy can move a page (okfyTakesMove). Absent or false: no idle Review move. */
   takesMove?(): Promise<boolean>;
   /**
@@ -768,7 +770,7 @@ export interface ReviewMemory {
    */
   moveBases?(id: string, base: string, destination: string, writtenFirst?: ReadonlySet<string>): Promise<Record<string, string>>;
   /** Move a notes/ page to a new notes/ ID (okfy_reorganize action "move"); `sha256` is the new page's version. */
-  move?(id: string, bases: Record<string, string>, operationId: string, destination: string): Promise<{ commit: string; sha256: string }>;
+  move?(id: string, bases: Record<string, string>, operationId: string, destination: string, mayStillSend?: () => boolean): Promise<{ commit: string; sha256: string }>;
   /** `gitPublication`: every write of this client is published by Git refs (publication-link.ts). Absent: OKFy commits in place. */
   publications?: PublicationClient;
   /**
@@ -834,15 +836,15 @@ async function connectReviewMemory(
   // With publications there is no other way to write: an OKFy without them is refused, never written to directly.
   const link = publications && linkPublications(connection, callAny,
     listTools, publications, ledgerBeforeWrite);
-  const callWrite = link?.write ?? callTool;
+  const callWrite = (mayStillSend?: () => boolean): CallTool => link ? (tool, input) => link.write(tool, input, mayStillSend) : callTool;
   return {
     ...(link ? { publications: link.client } : {}),
     readNote: note => readSharedNote(callTool, note),
     query: (text, options) => queryMemory(callTool, text, options),
     show: (conceptId, options) => showMemory(callTool, conceptId, options),
     list: () => listMemory(callTool),
-    write: (id, content, base, evidence, operationId, scope, origin, structured) =>
-      writeMemory(callWrite, id, content, base, evidence, operationId, scope, origin, structured),
+    write: (id, content, base, evidence, operationId, scope, origin, structured, mayStillSend) =>
+      writeMemory(callWrite(mayStillSend), id, content, base, evidence, operationId, scope, origin, structured),
     // One `tools/list` per client, at the first plan that has an origin. A list that fails is not an answer
     // "yes": the write goes with the note alone, and the Review is not failed for a label.
     takesOrigin: (trigger) => listTools().catch(() => undefined)
@@ -850,11 +852,11 @@ async function connectReviewMemory(
     takesDelete: () => listTools().catch(() => undefined)
       .then(list => okfyTakesDelete(list)),
     deleteBases: (id, base, replacedBy, writtenFirst) => deleteBases(callTool, id, base, replacedBy, writtenFirst),
-    remove: (id, bases, operationId, replacedBy) => deleteMemory(callWrite, id, bases, operationId, replacedBy),
+    remove: (id, bases, operationId, replacedBy, mayStillSend) => deleteMemory(callWrite(mayStillSend), id, bases, operationId, replacedBy),
     takesMove: () => listTools().catch(() => undefined)
       .then(list => okfyTakesMove(list)),
     moveBases: (id, base, destination, writtenFirst) => moveBases(callTool, id, base, destination, writtenFirst),
-    move: (id, bases, operationId, destination) => moveMemory(callWrite, id, bases, operationId, destination),
+    move: (id, bases, operationId, destination, mayStillSend) => moveMemory(callWrite(mayStillSend), id, bases, operationId, destination),
     close: () => connection.close(),
   };
 }

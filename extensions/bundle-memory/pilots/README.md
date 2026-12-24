@@ -709,8 +709,17 @@ by then, the write is not sent and that Review's plan is dropped: nothing is cre
 the same history is reviewed again with a later Review, not at once. The Host never sends
 a write a second time.
 
+After that wait, right before a write is sent, the Host asks again whether the Review may
+still write. If meanwhile an ordinary turn took priority, a v1 Review's hold on ordinary
+turns ended, or the Host was quiesced, the write is not sent and the Review counts as
+withdrawn: nothing is credited and nothing is held. Notes that the same plan wrote before
+are kept; if it had already changed the core, the incomplete plan stays for the operator, as
+without the wait.
+
 A client can still die in the moment between that look and OKFy taking its lock. OKFy
-then answers, before it plans anything, that the ledger has an unreadable row. The plan
+then answers, before it plans anything, that the ledger has an unreadable row, with the code
+`E_PUBLICATION_LEDGER_UNREADABLE`. OKFy 1cb44a8a does not have this code yet: it gives its
+general `E_MEMORY_UNCERTAIN`, and the stop then stays for the operator. With the code, the plan
 stops, and the Host settles that stop itself, as for an interrupted publication: only
 when OKFy announced no publication for any write of the plan, no commit names the write,
 its page has no uncommitted bytes, and OKFy settled the ledger. A plan of which another

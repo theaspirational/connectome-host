@@ -146,6 +146,17 @@ async function nextLook(h: HostRun) {
 const held = (h: HostRun, code: string) => h.notices.filter(n => n.startsWith('bundle-publication-held:') && n.includes(`(${code})`)).length;
 const attemptOf = (h: HostRun, operationId: string) => h.journal.of(operationId)[0]!;
 
+/** Another OKFy client that has the review lock and does nothing wrong, for `ms`. */
+async function busy(ms: number) {
+  const lock = join(bundle, git('ls-files', '-o').split('\n').find(name => name.endsWith('review.lock'))!);
+  const holder = Bun.spawn(['/usr/bin/python3', '-Ic',
+    'import fcntl, sys, time; f = open(sys.argv[1], "a"); fcntl.flock(f, fcntl.LOCK_EX); print("held", flush=True); time.sleep(float(sys.argv[2]))',
+    lock, String(ms / 1000)], { env, stdin: 'ignore', stdout: 'pipe' });
+  open.push(async () => { holder.kill('SIGKILL'); await holder.exited; });
+  await holder.stdout.getReader().read();
+  return holder;
+}
+
 beforeEach(() => {
   if (!HAS_CORE) return;
   root = realpathSync(mkdtempSync(join(tmpdir(), 'bm-git-publication-')));
@@ -938,17 +949,18 @@ describe.skipIf(!HAS_CORE)('gitPublication: what the ledger holds beyond main', 
   }, 60_000);
 
   /** A write whose OKFy finds the row of a client that was killed after the Host's look and before OKFy had the lock. */
-  async function met(h: HostRun) {
+  async function met(h: HostRun, because: 'ledger-met' | 'uncertain' = 'ledger-met') {
     interruptAt('killed-ahead-of-lock');
     const result = await reviewWrite(h, 'notes/room', page('North room.'));
     expect(result.error).not.toBeNull();
     expect(result.error).not.toBeInstanceOf(OkfyWriteRefusedError);
-    expect(attemptOf(h, result.operationId)).toMatchObject({ withdrawn: true, because: 'ledger-met', intent: null });
+    expect(attemptOf(h, result.operationId)).toMatchObject({ withdrawn: true, because, intent: null });
     expect([h.coordinator.hasUnreconciledWrite(), ledger().endsWith('\n'), mends()]).toEqual([true, false, []]);
     return result;
   }
   for (const restart of [false, true]) {
     test(`a client killed between the look and OKFy's lock, ${restart ? 'cold' : 'same Host'}: proven without effect, settled with no operator, not sent again; a later write lands`, async () => {
+      env.LEDGER_CODE = '{}';
       let h = await start({ rows: 5 });
       expect((await reviewWrite(h, NOTE, page('Thursdays.'))).error).toBeNull();
       const at = main();
@@ -971,6 +983,7 @@ describe.skipIf(!HAS_CORE)('gitPublication: what the ledger holds beyond main', 
   }
 
   test('the same beside uncommitted bytes of the page: nothing proves the write had no effect, so the stop stays and no byte is changed', async () => {
+    env.LEDGER_CODE = '{}';
     const h = await start({ rows: 5 });
     await met(h);
     writeFileSync(join(bundle, 'notes/room.md'), page('Somebody\'s own text.'));
@@ -981,6 +994,7 @@ describe.skipIf(!HAS_CORE)('gitPublication: what the ledger holds beyond main', 
   }, 60_000);
 
   test('the same in a plan of which another write was announced: the operator\'s stop, also after a restart', async () => {
+    env.LEDGER_CODE = '{}';
     let h = await start({ rows: 5 });
     const first = await reviewWrite(h, NOTE, page('Thursdays.'));
     await met(h);
@@ -995,16 +1009,53 @@ describe.skipIf(!HAS_CORE)('gitPublication: what the ledger holds beyond main', 
     }
   }, 60_000);
 
-  /** Another OKFy client that has the review lock and does nothing wrong, for `ms`. */
-  async function busy(ms: number) {
-    const lock = join(bundle, git('ls-files', '-o').split('\n').find(name => name.endsWith('review.lock'))!);
-    const holder = Bun.spawn(['/usr/bin/python3', '-Ic',
-      'import fcntl, sys, time; f = open(sys.argv[1], "a"); fcntl.flock(f, fcntl.LOCK_EX); print("held", flush=True); time.sleep(float(sys.argv[2]))',
-      lock, String(ms / 1000)], { env, stdin: 'ignore', stdout: 'pipe' });
-    open.push(async () => { holder.kill('SIGKILL'); await holder.exited; });
-    await holder.stdout.getReader().read();
-    return holder;
+  // `null`: the real answer of 1cb44a8a, which has no code for it. The others are the fixture's.
+  for (const [what, code] of [
+    ['OKFy 1cb44a8a, whose text says it but which has no code for it', null], ['the code about another operation', { operation_id: randomUUID() }],
+    ['the code with one more field', { persisted: false }], ['the code without its way out', { way_out: null }],
+    ['the code as a refusal', { effect: 'refused' }], ['the code without its effect', { effect: null }],
+    ['an unknown code', { error: 'E_PUBLICATION_LEDGER_OTHER' }], ['the general code with the text of the old one', { error: 'E_MEMORY_UNCERTAIN', message: 'unsettled ledger: unreadable rows' }],
+  ] as const) {
+    test(`the same answered by ${what}: the operator's stop, also after a restart, and nothing is mended`, async () => {
+      if (code) env.LEDGER_CODE = JSON.stringify(code);
+      let h = await start({ rows: 5 });
+      const at = main();
+      const { operationId } = await met(h, 'uncertain');
+      for (const restart of [false, true]) {
+        if (restart) { await h.stop(); h = await start(); }
+        for (let i = 0; i < 2; i++) await nextLook(h);
+        expect([h.coordinator.hasUnreconciledWrite(), held(h, 'okfy-uncertain'), mends(), main()]).toEqual([true, 1, [], at]);
+      }
+      expect(h.journal.of(operationId)).toHaveLength(1);
+      nothingCredited(h);
+    }, 60_000);
   }
+
+  for (const verb of ['move', 'remove'] as const) {
+    test(`a ${verb} asks right before it is sent too: withdrawn during the wait nothing is sent; with the code it is met like a write`, async () => {
+      env.LEDGER_CODE = '{}';
+      const h = await start({ rows: 5 });
+      // The first write makes the lock's file.
+      expect((await reviewWrite(h, NOTE, page('Thursdays.'))).error).toBeNull();
+      const [at, bases] = [main(), { 'notes/draft': digest(text('notes/draft')) }];
+      const send = (operationId: string, mayStillSend?: () => boolean) => verb === 'move'
+        ? h.coordinator.reviewMemory!.move!('notes/draft', { ...bases, 'notes/moved': 'absent' }, operationId, 'notes/moved', mayStillSend)
+        : h.coordinator.reviewMemory!.remove!('notes/draft', bases, operationId, undefined, mayStillSend);
+      const [withdrawn, met] = [randomUUID(), randomUUID()];
+      const [holder, asked] = [await busy(800), [] as Array<number | null>];
+      const refused = await send(withdrawn, () => { asked.push(holder.exitCode); return false; }).catch((err: unknown) => err);
+      expect(refused).toBeInstanceOf(OkfyWriteRefusedError);
+      // Asked once, with the lock free again.
+      expect([asked, h.journal.of(withdrawn)]).toEqual([[0], []]);
+      interruptAt('killed-ahead-of-lock');
+      const uncertain = await send(met).catch((err: unknown) => err);
+      expect(uncertain).toBeInstanceOf(Error);
+      expect(uncertain).not.toBeInstanceOf(OkfyWriteRefusedError);
+      expect(attemptOf(h, met)).toMatchObject({ withdrawn: true, because: 'ledger-met', intent: null });
+      expect([main(), existsSync(join(bundle, 'notes/draft.md'))]).toEqual([at, true]);
+    }, 60_000);
+  }
+
   for (const ms of [800, 2_000]) {
     test(`a healthy client that has the lock for ${ms} ms ahead of a write is waited for: the write is sent once and lands`, async () => {
       const h = await start({ rows: 5 });
@@ -1352,17 +1403,22 @@ describe.skipIf(!HAS_CORE)('gitPublication: looked at again by the framework\'s 
   let clock = 0;
   const AGENT = 'Synthetic';
   /** A whole Host over `storePath`: the framework, the module that opens the Review client, and native Review. */
-  async function boot(over: { maintenanceIntervalMs?: number; afterWrite?: () => void } = {}) {
+  async function boot(over: { maintenanceIntervalMs?: number; afterWrite?: () => void; native?: object } = {}) {
     const coordinator = new BundleMemoryCoordinator(resolveBundleMemoryConfig({
       bundlePath: bundle, dnaSha256: readDnaManifest(bundle).sha256, gitPublication: true, readBeforeWrite: { enabled: true },
-      nativeReview: { enabled: true, startHeadroomTokens: 500_000, reviewCeilingTokens: 400_000 } }));
+      nativeReview: { enabled: true, startHeadroomTokens: 500_000, reviewCeilingTokens: 400_000, ...over.native } }));
     const strategy = new BundleMemoryStrategy(coordinator, 'gpt-5.4', () => Date.now() + clock);
+    /** Runs ahead of the look before a write: the pass's gate has let the write go, and the look has not begun. */
+    const look: { ahead: (() => Promise<void>) | null } = { ahead: null };
     let ticks = 0;
     const tick = strategy.tick.bind(strategy);
     strategy.tick = ctx => { ticks++; return tick(ctx); };
     const module = new BundleMemoryModule(coordinator, async (): Promise<ReviewMemory> => {
       const memory = await openReviewMemory({ id: 'memory', command: '/usr/bin/python3', args: ['-B', SERVER, 'serve', bundle],
-        env, requestTimeoutMs: 30_000 }, () => coordinator.publications, async () => await coordinator.ledgerBeforeWrite?.() ?? null);
+        env, requestTimeoutMs: 30_000 }, () => coordinator.publications, async () => {
+        await look.ahead?.();
+        return await coordinator.ledgerBeforeWrite?.() ?? null;
+      });
       return {
         ...memory,
         // The fixture child has the write tools only.
@@ -1409,7 +1465,7 @@ describe.skipIf(!HAS_CORE)('gitPublication: looked at again by the framework\'s 
       fw.pushEvent({ type: 'external-message', source: 'fixture', content } as ProcessEvent);
       await until(() => adapter.ordinary > before && fw.getHostModeStatus().activeTurns === 0);
     };
-    return { coordinator, strategy, module, fw, cm: fw.getAgent(AGENT)!.getContextManager(), adapter, notices, stop, say, ticks: () => ticks };
+    return { coordinator, strategy, module, fw, cm: fw.getAgent(AGENT)!.getContextManager(), adapter, notices, stop, say, look, ticks: () => ticks };
   }
   type Booted = Awaited<ReturnType<typeof boot>>;
 
@@ -1457,6 +1513,7 @@ describe.skipIf(!HAS_CORE)('gitPublication: looked at again by the framework\'s 
   }
 
   test('another client killed between the look and OKFy\'s lock, in a Review: the stop goes by itself, and an independent Review write lands once', async () => {
+    env.LEDGER_CODE = '{}';
     const h = await boot();
     await writes(h, 'notes/a');
     const at = commits();
@@ -1472,6 +1529,101 @@ describe.skipIf(!HAS_CORE)('gitPublication: looked at again by the framework\'s 
     await writes(h, 'notes/c');
     expect(commits()).toBe(at + 1);
   }, 60_000);
+
+  /** One plan of new pages: a lookup of each, then their creation in one plan. */
+  function plans(h: Booted, ids: string[]) {
+    h.adapter.plans.push(
+      JSON.stringify({ action: 'lookup', queries: [{ text: 'meetings' }], shows: ids }),
+      JSON.stringify({ action: 'plan', summary: 'new pages', candidates: ['a fact'],
+        updates: ids.map(id => ({ path: id, mode: 'create', baseSha256: 'absent', content: page(`Fictional ${id}.`) })) }));
+  }
+  const pass = (h: Booted) => (h.strategy as unknown as { activeReviewHold: { signal: AbortSignal } | null }).activeReviewHold;
+  const LONG = 60_000;
+  /** What withdraws a pass, the native options it takes, and how long the other client has the lock. */
+  const WITHDRAWALS: Array<[string, { native?: object; ms: number; event: (h: Booted) => Promise<void> }]> = [
+    ['its hold on ordinary turns ends (v1)', { native: { v1Window: true, v1HoldTimeoutMs: 2_000 }, ms: 4_000, event: async h => {
+      expect(pass(h)!.signal.aborted).toBe(false);
+      await until(() => pass(h)?.signal.aborted === true);
+    } }],
+    ['an ordinary turn arrives', { ms: 2_000, event: async h => { await h.say('A question while the lock is held.'); } }],
+    ['the Host is quiesced', { ms: 2_000, event: async h => {
+      void h.fw.quiesce({ reason: 'fixture' });
+      await until(() => h.coordinator.isHostQuiesced());
+    } }],
+  ];
+  /** The next look waits for another client's lock, and `event` is over before that lock is free. `skip`: looks let through first. */
+  function duringTheWait(h: Booted, ms: number, event: () => Promise<void>, skip = 0) {
+    const seen: { free: boolean | null } = { free: null };
+    h.look.ahead = async () => {
+      if (skip-- > 0) return;
+      h.look.ahead = null;
+      const holder = await busy(ms);
+      void event().then(() => { seen.free = holder.exitCode !== null; });
+    };
+    return seen;
+  }
+  const settledPass = (h: Booted) => until(() => !h.coordinator.isReviewInFlight());
+  const stops = (h: Booted) => h.notices.filter(n => n.startsWith('bundle-review-write-uncertain:') || n.startsWith('bundle-publication-held:'));
+  const attempts = (h: Booted) => h.coordinator.publications!.last()?.attempt;
+
+  for (const [what, { native, ms, event }] of WITHDRAWALS) {
+    test(`${what} while a write waits for the ledger: the write is not sent, nothing is credited or held, and a later Review's write lands`, async () => {
+      const h = await boot({ native });
+      await writes(h, 'notes/a');
+      const [at, last, reviewed] = [commits(), attempts(h), h.strategy.getReviewedThroughSequence()];
+      const inFlight = h.coordinator.setReviewInFlight.bind(h.coordinator);
+      let atEnd: number | null = null;
+      h.coordinator.setReviewInFlight = on => { inFlight(on); if (!on && atEnd === null) atEnd = h.strategy.getReviewedThroughSequence(); };
+      const outcomes: string[] = [];
+      const record = h.coordinator.recordNativeReviewPass.bind(h.coordinator);
+      h.coordinator.recordNativeReviewPass = (...args) => { outcomes.push(args[0]); record(...args); };
+      h.adapter.creates('notes/b');
+      const seen = duringTheWait(h, ms, () => event(h));
+      void h.fw.pushEvent({ type: 'external-message', source: 'fixture', content: 'We meet on Thursdays.' } as ProcessEvent);
+      await until(() => seen.free !== null);
+      await settledPass(h);
+      expect(seen.free).toBe(false);
+      expect([outcomes[0], atEnd]).toEqual(['withdrawn', reviewed]);
+      // No attempt was opened, so nothing was sent; nothing is held for it either.
+      expect([commits(), attempts(h), existsSync(join(bundle, 'notes/b.md'))]).toEqual([at, last, false]);
+      expect([isHeld(h), h.strategy.getState().reviewWriteJournal ?? null, stops(h)]).toEqual([false, null, []]);
+      if (h.coordinator.isHostQuiesced()) h.fw.resume();
+      await writes(h, 'notes/c');
+      expect([commits(), stops(h)]).toEqual([at + 1, []]);
+    }, LONG);
+  }
+
+  test('a wait with no withdrawal: the write is sent once and credited', async () => {
+    const h = await boot({ native: { v1Window: true, v1HoldTimeoutMs: 20_000 } });
+    const at = commits();
+    const seen = duringTheWait(h, 2_000, () => Bun.sleep(100));
+    await writes(h, 'notes/a');
+    expect([seen.free, commits(), stops(h)]).toEqual([false, at + 1, []]);
+  }, LONG);
+
+  for (const [ids, stopped] of [[['notes/a', 'notes/b'], false], [['core/a', 'notes/b'], true]] as const) {
+    test(`withdrawn while the second write of a plan waits, after ${ids[0]} landed: the second is not sent, ${
+      stopped ? 'and the incomplete plan stays the operator\'s' : 'the note is kept, nothing is credited or held'}`, async () => {
+      const h = await boot();
+      const at = commits();
+      plans(h, [...ids]);
+      const reviewed = h.strategy.getReviewedThroughSequence();
+      let atEnd: number | null = null;
+      const inFlight = h.coordinator.setReviewInFlight.bind(h.coordinator);
+      h.coordinator.setReviewInFlight = on => { inFlight(on); if (!on && atEnd === null) atEnd = h.strategy.getReviewedThroughSequence(); };
+      const seen = duringTheWait(h, 2_000, () => h.say('A question while the lock is held.'), 1);
+      void h.fw.pushEvent({ type: 'external-message', source: 'fixture', content: 'We meet on Thursdays.' } as ProcessEvent);
+      await until(() => seen.free !== null);
+      await settledPass(h);
+      expect([seen.free, atEnd]).toEqual([false, reviewed]);
+      expect([commits(), git('ls-tree', '--name-only', 'main', `${ids[0]}.md`) !== '', existsSync(join(bundle, 'notes/b.md'))]).toEqual([at + 1, true, false]);
+      expect(isHeld(h)).toBe(stopped);
+      if (stopped) {
+        for (let i = 0; i < 5; i++) { clock += 700_000; await passes(); }
+        expect(h.coordinator.getUnreconciledWrite()).toMatchObject({ conceptId: 'notes/b', cause: 'incomplete-plan' });
+      } else await writes(h, 'notes/c');
+    }, LONG);
+  }
 
   test('two interruptions in a row: the second waits, chat goes on, then the stop goes by itself and an independent write lands', async () => {
     const h = await boot();

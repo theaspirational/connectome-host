@@ -95,8 +95,8 @@ export interface PublicationAttempt {
  * write until its epoch and the branch agree. `uncertain`: any other answer
  * that is not a definite refusal, which nobody but the operator can settle.
  * `ledger-held`: the Host did not send the write, because the memory ledger stood against any.
- * `ledger-met`: the write was sent, and OKFy answered, before it planned anything, that the ledger has an unreadable
- * row. The plan's stop stays until the evidence of the bundle was read (strategy.ts).
+ * `ledger-met`: the write was sent, and OKFy answered, by its code and before it planned anything, that the ledger has
+ * an unreadable row. The plan's stop stays until the evidence of the bundle was read (strategy.ts).
  */
 export const PUBLICATION_WITHDRAWALS = ['lost', 'epoch-stale', 'uncertain', 'ledger-held', 'ledger-met'] as const;
 export type PublicationWithdrawal = typeof PUBLICATION_WITHDRAWALS[number];

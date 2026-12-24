@@ -4891,8 +4891,9 @@ export class BundleMemoryStrategy implements ContextStrategy {
   /**
    * gitPublication, ahead of every write, also within a running Review: another OKFy client may have been killed in the
    * middle of a row since the last look, and a write that meets such a ledger costs its plan. A client that is only busy
-   * with the ledger is waited for, up to LEDGER_BUSY_WAIT_MS. Null: the write may go. Otherwise nothing is sent, and the
-   * look after the pass holds it and goes on.
+   * with the ledger is waited for, up to LEDGER_BUSY_WAIT_MS. Null: the write may go, if the pass
+   * still may (its gate is asked again after this, right before the send). Otherwise nothing is sent, and the look after
+   * the pass holds it and goes on.
    */
   private async ledgerBeforeWrite(): Promise<PublicationHoldCode | null> {
     const journal = this.coordinator.publications;
@@ -6087,6 +6088,14 @@ export class BundleMemoryStrategy implements ContextStrategy {
     };
 
     let written: string | undefined;
+    const begins = (conceptId: string | undefined): ReviewPreWriteRevalidation => {
+      const res = gate(!this.v1LateWriting);
+      if (res.ok && conceptId !== undefined) {
+        this.v1LateWriting = true;
+        written = conceptId;
+      }
+      return res;
+    };
     let pause = V1_LATE_PAUSE_MS;
     this.v1LateAbort = abort;
     this.v1LateWriting = false;
@@ -6103,14 +6112,11 @@ export class BundleMemoryStrategy implements ContextStrategy {
       model,
       estimateTokens,
       revalidateBeforeRead: () => gate(true),
-      revalidateBeforeWrite: (_maxSeq, _digest, conceptId) => {
-        const res = gate(!this.v1LateWriting);
-        if (res.ok && conceptId !== undefined) {
-          this.v1LateWriting = true;
-          written = conceptId;
-        }
-        return res;
-      },
+      // Over Git publication the pass begins to write only when its first write is sent (revalidateAtDispatch), after the
+      // wait for the ledger: until then the resident's activity withdraws it.
+      revalidateBeforeWrite: (_maxSeq, _digest, conceptId) =>
+        begins(this.coordinator.reviewMemory?.publications ? undefined : conceptId),
+      revalidateAtDispatch: (_maxSeq, _digest, conceptId) => begins(conceptId),
       writeJournal: { save: (journal: ReviewWriteJournal | null) => this.saveReviewWriteJournal(journal) },
       lateSource: sourceReader,
       late: {

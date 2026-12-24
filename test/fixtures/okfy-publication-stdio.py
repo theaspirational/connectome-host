@@ -5,6 +5,10 @@
 says where the next publication is interrupted; it is removed when it is used. `propose <bundle> <name>` files a
 fictional pending proposal, as any other session would; `propose-killed` is one killed in the middle of its ledger row.
 
+The core this runs over (1cb44a8a) answers E_MEMORY_UNCERTAIN to a write that meets unreadable pending rows, and does
+so here too. LEDGER_CODE makes the FIXTURE, not OKFy, give the later code E_PUBLICATION_LEDGER_UNREADABLE instead: a JSON
+object laid over that answer (`{}` as agreed; a null takes a key out). It stands in for an OKFy that has the code.
+
 RECONCILE_LOG gets a line for each `okfy_publication_reconcile` request, and NO_RECONCILE=1 does not offer the tool.
 """
 import json
@@ -151,6 +155,31 @@ def _transaction(bundle, lock, message, *lines):
 publication._transaction = _transaction
 
 
+met = threading.local()
+pending_rows = evolution.pending_rows
+
+
+def _pending_rows(data):
+    rows, reason = pending_rows(data)
+    try:
+        evolution._rows(data)
+    except ValueError:
+        met.unreadable = True
+    return rows, reason
+
+
+evolution.pending_rows = _pending_rows
+
+
+def ledger_code(out, host, operation_id):
+    """LEDGER_CODE's answer in place of `out`, only where the core met unreadable pending rows before any intent."""
+    if "LEDGER_CODE" not in os.environ or not met.unreadable or host is None or host.calls or out.get("effect") != "uncertain":
+        return out
+    out = {"error": "E_PUBLICATION_LEDGER_UNREADABLE", "effect": "uncertain", "operation_id": operation_id,
+           "message": "fixture words that no Host compares", "way_out": "fixture", **json.loads(os.environ["LEDGER_CODE"])}
+    return {key: value for key, value in out.items() if value is not None}
+
+
 def reconcile(bundle, expected):
     with open(os.environ["RECONCILE_LOG"], "a") as log:
         log.write(json.dumps(expected) + "\n")
@@ -193,17 +222,19 @@ def call(name, a):
     if fault("killed-ahead-of-lock"):       # after the Host's look, before this write has the review lock
         subprocess.run([sys.executable, "-B", __file__, "propose-killed", str(root), "garden"],
                        stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=20)
+    met.unreadable = False
     if name == "okfy_write":
         if fault("ignore-attempt"):
             host = None
-        return proposals.write_direct(
+        return ledger_code(proposals.write_direct(
             bundle, a["concept_id"], actor=a["actor"], expect_sha256=a["expect_sha256"], text=a["content"],
             note=a.get("note", ""), evidence=a.get("evidence"), operation_id=a["operation_id"], host=host,
-            archetype=lambda: load_archetype("decision-support"))
+            archetype=lambda: load_archetype("decision-support")), host, a["operation_id"])
     if name == "okfy_reorganize":
-        return evolution.reorganize(
+        return ledger_code(evolution.reorganize(
             bundle, action=a["action"], source=a["source"], destination=a.get("destination"), bases=a["bases"],
-            actor=a["actor"], operation_id=a["operation_id"], archetype=lambda: load_archetype("decision-support"), host=host)
+            actor=a["actor"], operation_id=a["operation_id"], archetype=lambda: load_archetype("decision-support"), host=host),
+            host, a["operation_id"])
     raise ValueError(f"E_FIXTURE: no tool {name}")
 
 
