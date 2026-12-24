@@ -179,6 +179,17 @@ export function inventoryDifference(committed: readonly CoreFileBytes[], disk: R
 }
 
 /**
+ * The files on disk under core/ that `committed` lacks and that are no part of the memory: a dot-named file such as
+ * `core/.DS_Store`, which the core snapshot never reads. Not one that could be Markdown, not one Git itself reads
+ * (`.gitattributes`), and none in a dot-named directory. Any other name is read into the core, so it is never left out here.
+ */
+export function strayCoreFiles(committed: readonly CoreFileBytes[], disk: ReadonlyMap<string, string>): string[] {
+  const known = new Set(committed.map(f => f.relativePath));
+  return [...disk.keys()].filter(path => !known.has(path) &&
+    /^core\/(?:[^./][^/]*\/)*\.(?!git)[^/]+$/i.test(path) && !/\.(?:md|markdown|mdown|mkdn?|mdx)$/i.test(path));
+}
+
+/**
  * A core file's text as the core snapshot holds it, or null when the file is
  * a copy of the verified DNA (never duplicated inside core injection).
  * Throws on invalid UTF-8.

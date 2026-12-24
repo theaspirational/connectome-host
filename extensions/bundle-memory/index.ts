@@ -6,6 +6,7 @@ import { BundleMemoryStrategy } from './strategy.js';
 import { BundleMemoryModule } from './module.js';
 import { isolateMemoryTools } from './dispatch.js';
 import { openReviewMemory, publicationScratchPath } from './okfy.js';
+import { lostConversation } from './publication-link.js';
 import { refuseReviewRoundWithoutItsImages } from './native-review.js';
 import { bindHostPrivateAttempts } from './host-private-attempts.js';
 import { bundleMemoryRecipeFault } from './recipe-checks.js';
@@ -102,6 +103,7 @@ export function register(api: ExtensionApi, rawConfig: Record<string, unknown>):
   }
   api.registerRecipeValidator(bundleMemoryRecipeFault);
   api.registerStoreCheck?.(bundleMemoryStoreCheck(resolved));
+  if (resolved.gitPublication) api.registerFirstStartCheck?.(() => lostConversation(coordinator.store));
   // Review budget/exposure, pass-failure and episode notices reach the Web UI's clients as fixed text, figures and codes only.
   for (const kind of [REVIEW_BUDGET_KIND, REVIEW_OVER_LIMIT_KIND]) {
     api.registerWebNotice(kind, (alert) => {

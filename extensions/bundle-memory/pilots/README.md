@@ -698,6 +698,16 @@ it. Until it is noted no plan is sent. A detached `HEAD`, an unfinished Git oper
 the branch's history, a publication by another session, or later another branch or one that lost the noted
 commit keeps Review writes stopped (`main-not-validated`; the Host's stderr has the exact check) and is never
 reset or adopted; it is looked at again with a growing pause. Commits on top of the noted one are allowed.
+An uncommitted file under `core/` that the memory never reads, such as `core/.DS_Store`, does not stand in
+the way: the Host names it on stderr and leaves it. That is a dot-named ordinary file in no dot-named
+directory that is neither Markdown nor one of Git's own (`.gitattributes`). Any other file counts, and `dna/`
+takes none.
+
+OKFy keeps `refs/okfy/epoch` from the first publication on. A Host that finds it, and has no session or only a
+Chronicle without any memory state, refuses to start instead of beginning an empty conversation: check that the
+data directory is the right one and mounted, or restore the resident's data directory (`sessions.json` and
+`sessions/`) from a backup that goes with the bundle. Leave the epoch in place; it is the record of what was
+published. A new install has none and starts as before. A bundle whose repository cannot be read is refused too.
 
 The hold of an interrupted publication is then reconciled by the Host
 itself, at start, before each Review, and again with a growing pause, by the same checks; a child that

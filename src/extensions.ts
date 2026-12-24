@@ -241,6 +241,11 @@ export interface ExtensionApi {
   registerRecipeValidator(validate: RecipeValidator): void;
   /** Look at the extension's own states in a store the host may select again (StoreCheck). */
   registerStoreCheck(check: StoreCheck): void;
+  /** Asked before the Host makes the first session of a data directory that
+   *  has none, or finishes one an interrupted first start left: why it must
+   *  not, for the operator, or null. A reason, or a throw, refuses the start
+   *  with nothing made. It must change nothing anywhere. */
+  registerFirstStartCheck(check: () => string | null): void;
   /** Show the ops alerts of `kind` (`ops:alert` traces) in the Web UI as
    *  `render` gives them: its text and data in place of the producer's, and
    *  whether the ops strip shows a row and in which tone (WebNotice). Each
@@ -292,6 +297,8 @@ export interface ExtensionRegistry {
   recipeValidators: Array<{ extensionName: string; validate: RecipeValidator }>;
   /** In registration order. */
   storeChecks: StoreCheck[];
+  /** In registration order. */
+  firstStartChecks: Array<() => string | null>;
   /** By ops alert kind; a `<kind>-clear` key where the renderer takes its clear too. */
   webNotices: Map<string, WebNoticeRenderer>;
   /** By path under `/ext/`; the page loads each one under `scripts/`. */
@@ -327,7 +334,7 @@ export function freshStrategies(build: () => ContextStrategy): () => ContextStra
 
 export function emptyExtensionRegistry(): ExtensionRegistry {
   return {
-    strategies: new Map(), modules: [], requestGuards: [], recipeValidators: [], storeChecks: [], webNotices: new Map(), webRoutes: new Map(),
+    strategies: new Map(), modules: [], requestGuards: [], recipeValidators: [], storeChecks: [], firstStartChecks: [], webNotices: new Map(), webRoutes: new Map(),
     privateProviderAttempts: false, noticeHomeClasses: new Map(),
   };
 }
@@ -420,6 +427,12 @@ async function loadOneExtension(
         throw new Error(`extension "${name}": registerStoreCheck requires a function`);
       }
       registry.storeChecks.push(check);
+    },
+    registerFirstStartCheck(check) {
+      if (typeof check !== 'function') {
+        throw new Error(`extension "${name}": registerFirstStartCheck requires a function`);
+      }
+      registry.firstStartChecks.push(check);
     },
     registerWebNotice(kind, render, options) {
       if (typeof kind !== 'string' || !kind.trim() || kind.endsWith('-clear')) {

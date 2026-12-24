@@ -139,13 +139,15 @@ function finish(manager: SessionManager, data: string, index: SessionIndex, sess
   manager.retireFirstSession(index); // retire the binding before any framework open
 }
 
-export function startSession(data: string, check: Check): { manager: SessionManager; session: SessionMeta } {
+/** `mayBegin` throws where no first session may be made; it is asked before anything of one is. */
+export function startSession(data: string, check: Check, mayBegin: () => void = () => {}): { manager: SessionManager; session: SessionMeta } {
   const manager = new SessionManager(data, (session, index) => installNew(data, index, session, check));
   const layout = checkLayout(data, !!entryAt(join(data, 'sessions.json')));
   if (layout === 'legacy') {
     check(join(data, 'store'));
     manager.migrateIfNeeded();
   } else if (layout === 'fresh') {
+    mayBegin();
     begin(manager, data, check);
   }
   const index = manager.load();
@@ -153,6 +155,7 @@ export function startSession(data: string, check: Check): { manager: SessionMana
   const { id } = session;
   const path = manager.getStorePath(id);
   check(path);
+  if (session.pendingCreation !== undefined && layout !== 'fresh') mayBegin();
   if (session.pendingCreation !== undefined) finish(manager, data, index, session, check);
   else syncDirectory(data); // a previous start may have died just after retiring
   const store = entryAt(path);

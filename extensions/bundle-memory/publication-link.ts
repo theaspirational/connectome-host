@@ -270,6 +270,27 @@ export function epochFault(git: Pick<BundleStore, 'gitAnswer'>): 'epoch-stale' |
   }
 }
 
+/**
+ * Why no new conversation may begin over this bundle, or null. OKFy keeps `refs/okfy/epoch` from its first publication on,
+ * so a bundle with one belongs to a conversation that is not here; a fresh install has none. Only read, never changed.
+ * A bundle that gives no answer is not taken for a fresh one.
+ */
+export function lostConversation(git: Pick<BundleStore, 'gitAnswer'>): string | null {
+  let epoch: string;
+  try {
+    const { status, stdout, stderr } = git.gitAnswer(['for-each-ref', '--format=%(objectname)', EPOCH]);
+    if (status !== 0 || stderr !== '') throw new Error('unreadable');
+    epoch = stdout.toString('utf8').trim();
+  } catch {
+    return `Bundle Memory: the memory bundle's Git repository could not be read, so it is not known whether an earlier conversation ` +
+      'published to it. No conversation was begun. Check the bundle and its mount, then start again.';
+  }
+  return epoch === '' ? null : `Bundle Memory: an earlier conversation published to this memory bundle (${EPOCH}), and its Chronicle is not here. ` +
+    'No conversation was begun: an empty one could not go on from that memory. Check that the data directory is the right one and is mounted. ' +
+    'If its data is lost, stop the Host and restore the data directory (sessions.json and sessions/) of the same resident from a backup ' +
+    `that goes with this bundle, best one taken together with it. Leave the bundle and ${EPOCH} as they are.`;
+}
+
 /** True when a `tools/list` inventory shows the publication contract. */
 export function okfyTakesPublication(tools: unknown): boolean {
   if (!Array.isArray(tools)) return false;

@@ -20,7 +20,7 @@ import type { InitialBaselineResult, InitialBaselineState } from './initial-base
 import { acceptInitialBaseline } from './initial-baseline.js';
 import { planRequestSha256, PublicationJournal, type PublicationAttempt, type PublicationContradiction } from './publication-journal.js';
 import {
-  epochFault, isLedgerMendable, ledgerFault, ledgerIsOf, missingProposalsText, publicationEvidenceText, reviewDivergedPublication, settlePublications,
+  epochFault, isLedgerMendable, ledgerFault, ledgerIsOf, lostConversation, missingProposalsText, publicationEvidenceText, reviewDivergedPublication, settlePublications,
   type LedgerReconciliation, type PublicationEvidence, type PublicationLedger,
 } from './publication-link.js';
 import type { JsStore } from '@animalabs/chronicle';
@@ -1275,6 +1275,11 @@ export class BundleMemoryStrategy implements ContextStrategy {
         declared = null;
       }
       if (timelineTypeFault(declared) !== null) throw new TimelineTypeUndeclaredError();
+    }
+    // A Chronicle with no memory state at all, over a bundle that was published to: refused before anything is stored in it.
+    if (this.config.gitPublication && !ctx.store.listStates().some(s => s.id.endsWith(memoryStateId('')))) {
+      const lost = lostConversation(this.coordinator.store);
+      if (lost !== null) throw new Error(lost);
     }
     let alreadyRegistered = false;
     try {
@@ -5875,12 +5880,15 @@ export class BundleMemoryStrategy implements ContextStrategy {
     return result.status === 'accepted' ? null : `${result.status}:${result.code}`;
   }
 
+  /** The stray files under core/ as last told, so that no look says the same again. */
+  private strayCoreTold = '';
+
   /** `branch` at `head`, with the ledger OKFy answered for, against the DNA pin, the working tree and `state` (initial-baseline.ts). Read-only. */
   private validateMain(branch: string, head: string, state: PersistedBundleStrategyState,
     ledger: PublicationLedger | null): InitialBaselineResult {
     const store = this.coordinator.store;
     const tree = store.gitAnswer(['rev-parse', '--verify', `${head}^{tree}`]).stdout.toString('ascii').trim();
-    return acceptInitialBaseline({
+    const result = acceptInitialBaseline({
       // OKFy's earlier writers are excluded and this Host's is idle. A person at the repository is not, and need not
       // be: the check reads everything twice, and OKFy checks each later write against its own bases under its lock.
       prior: { branch, commit: head, tree, writersExcluded: true },
@@ -5888,6 +5896,12 @@ export class BundleMemoryStrategy implements ContextStrategy {
       state: { expect: 'existing', read: () => ({ registered: true, value: state, currentSequence: this.store!.currentSequence() }) },
       ledgerAnswered: commit => ledger !== null && ledgerIsOf(ledger, commit, store),
     });
+    const stray = result.status === 'accepted' ? result.baseline.stray.map(path => JSON.stringify(path)).join(', ') : '';
+    if (stray !== '' && stray !== this.strayCoreTold) {
+      console.warn(`[bundle-memory] not committed and no part of the memory, left as it is: ${stray}`);
+    }
+    if (result.status === 'accepted') this.strayCoreTold = stray;
+    return result;
   }
 
   /** The state with the stretch of an unclear plan as a gap, as far as no credit or gap covers it already. */

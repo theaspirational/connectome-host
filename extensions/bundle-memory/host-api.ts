@@ -203,6 +203,8 @@ export interface ExtensionApi {
   registerWebRoute(path: string, handler: WebRouteHandler): void;
   /** Absent on a host that never selects a store without its index. */
   registerStoreCheck?(check: StoreCheck): void;
+  /** Absent on a host that asks nothing before it makes its first session; the strategy then refuses at its start. */
+  registerFirstStartCheck?(check: () => string | null): void;
   /** Absent on a host whose service home takes no classes. */
   registerNoticeHomeClass?(kind: string, homeClass: NoticeHomeClass): void;
   /** Absent on a host that has no private provider attempts. */

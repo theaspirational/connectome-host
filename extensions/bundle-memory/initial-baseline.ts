@@ -41,14 +41,16 @@
  *     three may be turned into a fresh baseline.
  *
  * Compared with the working tree: `core/`, `dna/` and the memory ledger only.
- * `notes/` must be taken from the commit, not from disk.
+ * `notes/` must be taken from the commit, not from disk. An uncommitted file under
+ * `core/` that the memory never reads (`core/.DS_Store`) does not stand in the way
+ * and is named in the result (`stray`).
  */
 import { createHash } from 'node:crypto';
 import { accessSync, constants, lstatSync, readdirSync, realpathSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import type { JsStore } from '@animalabs/chronicle';
-import { BundleGitError, inventoryDifference, MEMORY_LEDGER, type BundleStore, type CoreFileBytes } from './bundle-store.js';
+import { BundleGitError, inventoryDifference, MEMORY_LEDGER, strayCoreFiles, type BundleStore, type CoreFileBytes } from './bundle-store.js';
 import { memoryStateId, readStoredMemoryState, storedStateFault } from './strategy.js';
 import type { BundleGenerationRecord, PendingGeneration, PersistedBundleStrategyState } from './types.js';
 
@@ -101,6 +103,8 @@ export interface InitialBaseline {
   dnaSha256: string;
   /** The core `main` holds, and its complete committed file list (sha256 of the raw bytes). */
   core: { sha256: string; files: ReadonlyArray<{ relativePath: string; sha256: string }> };
+  /** Files on disk under core/ that are not committed and no part of the memory (strayCoreFiles). They stay where they are. */
+  stray: readonly string[];
   origin: 'fresh' | 'existing';
   /** The stored generation `main`'s core is: the pending one when there is one. Null: fresh, no generation exists. */
   confirmedBy: 'active' | 'pending' | null;
@@ -207,7 +211,8 @@ export function acceptInitialBaseline(request: {
     if (dnaDiffers) stop('refused', 'dna-mismatch', dnaDiffers);
 
     const files = bundle.committedCoreFiles(commit);
-    const coreDiffers = inventoryDifference(files, before.core);
+    const stray = strayCoreFiles(files, before.core);
+    const coreDiffers = inventoryDifference(files, new Map([...before.core].filter(([path]) => !stray.includes(path))));
     if (coreDiffers) stop('refused', 'core-mismatch', coreDiffers);
     const coreAt = (at: string): string =>
       bundle.coreSnapshotOfFiles(at === commit ? files : repo.coreFiles(at), dna.text).sha256;
@@ -235,6 +240,7 @@ export function acceptInitialBaseline(request: {
         tree,
         dnaSha256: dna.sha256,
         core: { sha256: core, files: files.map(f => ({ relativePath: f.relativePath, sha256: sha256(f.bytes) })) },
+        stray,
         origin: stored ? 'existing' : 'fresh',
         confirmedBy: generations ? (generations.pending ? 'pending' : 'active') : null,
         active: generations?.active ?? null,

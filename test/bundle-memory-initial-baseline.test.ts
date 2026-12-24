@@ -281,6 +281,32 @@ describe('initial baseline: refused', () => {
     expect(accepted(accept({ prior: at })).commit).toBe(seed);
   }, 30_000);
 
+  test('an uncommitted file the memory never reads does not stand in the way: it is named, stays, and a committed one still counts', async () => {
+    await start(() => {});
+    expect(accepted(accept()).stray).toEqual([]);
+    write('core/.DS_Store', 'fictional\0bytes');
+    mkdirSync(join(bundle, 'core/deep'));
+    write('core/deep/.DS_Store', 'x');
+    const before = fingerprint(bundle);
+    const baseline = accepted(accept());
+    expect(baseline.stray).toEqual(expect.arrayContaining(['core/.DS_Store', 'core/deep/.DS_Store']));
+    expect(baseline.core.files.map(f => f.relativePath)).toEqual(['core/identity.md']);
+    expect(fingerprint(bundle)).toBe(before);
+    expect(git('status', '--porcelain', '--untracked-files=all').split('\n')).toHaveLength(2);
+    // Markdown beside it is still held to the commit, and so is such a file once it is committed.
+    write('core/late.md', concept('Late', 'x'));
+    expect(verdict(accept())).toBe('refused:core-mismatch');
+    unlinkSync(join(bundle, 'core/late.md'));
+    commit('with stray files');
+    expect(accepted(accept()).stray).toEqual([]);
+    write('core/.DS_Store', 'other');
+    expect(verdict(accept())).toBe('refused:core-mismatch');
+    // DNA takes no other file at all.
+    write('core/.DS_Store', 'fictional\0bytes');
+    write('dna/.DS_Store', 'x');
+    expect(verdict(accept())).toBe('refused:dna-invalid');
+  }, 30_000);
+
   test('DNA, core or ledger that is not the committed one', async () => {
     await start(() => {});
     const text = readFileSync(join(bundle, 'core/identity.md'), 'utf8');
@@ -288,7 +314,12 @@ describe('initial baseline: refused', () => {
     const cases: Array<[string, () => void, () => void, string]> = [
       ['core edit', () => write('core/identity.md', `${text}more`), () => write('core/identity.md', text), 'core-mismatch'],
       ['core gone', () => unlinkSync(join(bundle, 'core/identity.md')), () => write('core/identity.md', text), 'core-mismatch'],
-      ['untracked dot file', () => write('core/.draft', 'x'), () => unlinkSync(join(bundle, 'core/.draft')), 'core-mismatch'],
+      ['untracked dot Markdown', () => write('core/.draft.md', 'x'), () => rmSync(join(bundle, 'core/.draft.md'), { recursive: true }), 'core-mismatch'],
+      ['its other names', () => write('core/._Identity.MD', 'x'), () => rmSync(join(bundle, 'core/._Identity.MD'), { recursive: true }), 'core-mismatch'],
+      ['untracked file the core would read', () => write('core/draft.txt', 'x'), () => rmSync(join(bundle, 'core/draft.txt'), { recursive: true }), 'core-mismatch'],
+      ['a file Git reads', () => write('core/.gitattributes', 'x'), () => rmSync(join(bundle, 'core/.gitattributes'), { recursive: true }), 'core-mismatch'],
+      ['a dot directory', () => write('core/.trash/x', 'x'), () => rmSync(join(bundle, 'core/.trash'), { recursive: true }), 'core-mismatch'],
+      ['dot link', () => symlinkSync('identity.md', join(bundle, 'core/.DS_Store')), () => unlinkSync(join(bundle, 'core/.DS_Store')), 'bundle-invalid'],
       ['core link', () => symlinkSync('identity.md', join(bundle, 'core/link.md')), () => unlinkSync(join(bundle, 'core/link.md')), 'bundle-invalid'],
       ['dna edit', () => write('dna/10-rules.md', `${dna}Rule two.\n`), () => write('dna/10-rules.md', dna), 'dna-invalid'],
       ['ledger row', () => write('meta/memory.jsonl', '{"event":"accept"}\n'), () => write('meta/memory.jsonl', ''), 'ledger-uncommitted'],

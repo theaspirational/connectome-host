@@ -1343,7 +1343,12 @@ async function main() {
     storeChecks: extensions.storeChecks,
     say: (line) => console.warn(`[session] ${line}`),
   });
-  const { manager: sessionManager, session: activeSession } = startSession(config.dataDir, checkStore);
+  const { manager: sessionManager, session: activeSession } = startSession(config.dataDir, checkStore, () => {
+    for (const check of extensions.firstStartChecks) {
+      const reason = check();
+      if (reason !== null) throw new StartRefusal(reason);
+    }
+  });
 
   const resolved = resolveAgentName({
     explicit: recipe.agent.name,
