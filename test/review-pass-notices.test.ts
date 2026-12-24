@@ -259,6 +259,24 @@ describe('review pass notice classifier', () => {
     expect(reviewPassNotice(REVIEW_PASS_FAILED_CLEAR_KIND, clear.data)).toBeNull();
   });
 
+  test('stop clear: says who settled it and what became of the stretch, from closed flags only', () => {
+    const clear = (data: object) => withReviewPassText({ type: 'ops:alert', kind: REVIEW_WRITE_UNCERTAIN_CLEAR_KIND, message: CANARY,
+      data: { reviewedThroughSequence: 4, operationId: SECRET, ...data } });
+    const credited = clear({ byHost: true, stretch: 'credited', pressureStillHeld: true });
+    expect(credited.data).toEqual({ reviewedThroughSequence: 4, pressureStillHeld: true, byHost: true, stretch: 'credited' } as never);
+    expect(credited.message).toBe('The Native Memory Review write stop was settled by the host itself from committed bundle evidence. ' +
+      'No write was repeated and no new Review was made: all writes of the plan are proven published, so the timeline credits exactly the ' +
+      'stretch its Review had read. The reviewed position (4) is unchanged. The ordinary turn remains held by v1 pressure recovery.');
+    const gap = clear({ stretch: 'gap' });
+    expect(gap.message).toContain('settled by an explicit operator reconciliation');
+    expect(gap.message).toContain('nothing was credited');
+    expect(gap.message).toContain('stays stored as a recorded gap');
+    for (const data of [{ byHost: 'true' }, { byHost: 1 }, { stretch: SECRET }, { stretch: true }]) expect(clear(data)).toEqual(clear({}));
+    const stop = reviewPassText({ outcome: 'write-uncertain', cause: 'process-lost', durable: true });
+    expect(stop).toContain("the host's own for an interrupted Git publication");
+    expect(stop).not.toContain('credits nothing');
+  });
+
   test('pressure guidance accepts only the exact true flag on its own notice kind', () => {
     const failed = { type: 'ops:alert', kind: REVIEW_PASS_FAILED_KIND, message: CANARY,
       data: { code: 'invalid-decision', operationId: SECRET } };

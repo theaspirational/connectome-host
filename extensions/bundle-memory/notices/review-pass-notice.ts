@@ -26,8 +26,10 @@
  *   non-native Review lanes) keeps the one text that covers every case and
  *   asserts none.
  * - `write-uncertain-clear`: kind `bundle-review-write-uncertain-clear`, raised
- *   only when an explicit operator reconciliation settled the stop. It closes
- *   the stop and nothing else, and says that nothing was replayed or credited.
+ *   only when a reconciliation settled the stop: the operator's, or with
+ *   gitPublication the host's own (`byHost`). It closes the stop and nothing
+ *   else, and says that nothing was replayed, and whether the plan's stretch
+ *   was credited in the timeline or is a recorded gap (`stretch`).
  *   The exact pressureStillHeld flag distinguishes a still-held ordinary turn.
  *
  * Neither the producer's message nor any non-allowlisted data field is read:
@@ -101,6 +103,14 @@ export function reviewPassCategory(code: unknown): ReviewPassCategory | null {
   return typeof code === 'string' && Object.hasOwn(CODE_CATEGORY, code) ? CODE_CATEGORY[code]! : null;
 }
 
+/** How a write stop was settled, as its clear carries it: closed flags only. */
+export interface ReviewWriteSettlement {
+  /** gitPublication: by the host itself. Absent: by the operator's reconciliation. */
+  byHost?: true;
+  /** What the settlement left of the stretch the plan's Review read: credited in the timeline, or at least partly a recorded gap. Absent: open. */
+  stretch?: 'credited' | 'gap';
+}
+
 export type ReviewPassNotice =
   | {
       outcome: 'failed'; category: ReviewPassCategory; code: string;
@@ -109,7 +119,7 @@ export type ReviewPassNotice =
       pressureRecovery?: true;
     }
   | { outcome: 'write-uncertain'; reviewedThroughSequence?: number; cause?: ReviewWriteStopCause; durable?: true }
-  | { outcome: 'write-uncertain-clear'; reviewedThroughSequence?: number; pressureStillHeld?: true };
+  | ({ outcome: 'write-uncertain-clear'; reviewedThroughSequence?: number; pressureStillHeld?: true } & ReviewWriteSettlement);
 
 /** Classify an `ops:alert` trace (or its kind/data). null = none of the selectors. */
 export function reviewPassNotice(kind: unknown, data: unknown): ReviewPassNotice | null {
@@ -121,6 +131,8 @@ export function reviewPassNotice(kind: unknown, data: unknown): ReviewPassNotice
       outcome: 'write-uncertain-clear',
       ...frontier,
       ...(record.pressureStillHeld === true ? { pressureStillHeld: true } : {}),
+      ...(record.byHost === true ? { byHost: true } : {}),
+      ...(record.stretch === 'credited' || record.stretch === 'gap' ? { stretch: record.stretch } : {}),
     };
     const cause = REVIEW_WRITE_STOP_CAUSES.find((known) => known === record.cause);
     return {
@@ -194,8 +206,9 @@ const STOP_WHAT: Record<ReviewWriteStopCause, string> = {
 
 /** A stop a saved write journal backs. */
 const STOP_DURABLE = 'This stop is saved and is kept across a restart; nothing is replayed. It is cleared only by ' +
-  'the authenticated operator reconciliation (scripts/memory-review-hold.ts: list, then reconcile), which reads ' +
-  'committed bundle evidence, never repeats a write and credits nothing.';
+  'a reconciliation from committed bundle evidence: the authenticated operator reconciliation ' +
+  '(scripts/memory-review-hold.ts: list, then reconcile), or the host\'s own for an interrupted Git publication. It ' +
+  'never repeats a write and makes no new Review; the most it credits is the stretch this plan\'s Review already read.';
 
 /** A typed stop the host could not confirm saved: an earlier record of the plan may or may not be stored. */
 const STOP_UNSAVED = 'The host could not confirm that this stop was saved: do not rely on it being kept across a ' +
@@ -225,20 +238,29 @@ export function reviewWriteUncertainText(
     'Note and operation ids are omitted here; they are in failures.log.';
 }
 
-/** The fixed text of the stop's clear: only an explicit reconciliation raises it. */
-export function reviewWriteUncertainClearText(reviewedThroughSequence?: number, pressureStillHeld = false): string {
+/** The fixed text of the stop's clear: only a reconciliation raises it. */
+export function reviewWriteUncertainClearText(
+  reviewedThroughSequence?: number, pressureStillHeld = false, settlement: ReviewWriteSettlement = {},
+): string {
   const frontier = reviewedThroughSequence === undefined ? '' : ` (${reviewedThroughSequence})`;
-  return 'The Native Memory Review write stop was settled by an explicit operator reconciliation from committed ' +
-    `bundle evidence. No write was repeated and nothing was credited: the reviewed position${frontier} is ` +
-    (pressureStillHeld
-      ? 'unchanged. The ordinary turn remains held by v1 pressure recovery.'
-      : 'unchanged, and that history is reviewed again by a later pass. Memory Review and rollover may resume.');
+  const { byHost, stretch } = settlement;
+  const what = stretch === 'credited'
+    ? 'No write was repeated and no new Review was made: all writes of the plan are proven published, so the timeline ' +
+      `credits exactly the stretch its Review had read. The reviewed position${frontier} is unchanged`
+    : `No write was repeated and nothing was credited: the reviewed position${frontier} is unchanged`;
+  const history = stretch === 'credited' ? ''
+    : stretch === 'gap' ? '. What the window moved past of that history stays stored as a recorded gap, which only a ' +
+      'late gap Review (where enabled) reads again; any other rows of it are reviewed again by a later pass'
+    : pressureStillHeld ? '' : ', and that history is reviewed again by a later pass';
+  return `The Native Memory Review write stop was settled by ${byHost ? 'the host itself' : 'an explicit operator reconciliation'} ` +
+    `from committed bundle evidence. ${what}${history}. ` +
+    (pressureStillHeld ? 'The ordinary turn remains held by v1 pressure recovery.' : 'Memory Review and rollover may resume.');
 }
 
 /** Fixed text built only from the classified notice and its allowlisted fields. */
 export function reviewPassText(notice: ReviewPassNotice): string {
   if (notice.outcome === 'write-uncertain-clear') {
-    return reviewWriteUncertainClearText(notice.reviewedThroughSequence, notice.pressureStillHeld === true);
+    return reviewWriteUncertainClearText(notice.reviewedThroughSequence, notice.pressureStillHeld === true, notice);
   }
   if (notice.outcome === 'write-uncertain') {
     return reviewWriteUncertainText(notice.reviewedThroughSequence, notice.cause, notice.durable === true);
@@ -263,6 +285,8 @@ export function withReviewPassText<E extends { type: string; [k: string]: unknow
       data: {
         ...(notice.reviewedThroughSequence !== undefined ? { reviewedThroughSequence: notice.reviewedThroughSequence } : {}),
         ...(notice.pressureStillHeld ? { pressureStillHeld: true } : {}),
+        ...(notice.byHost ? { byHost: true } : {}),
+        ...(notice.stretch ? { stretch: notice.stretch } : {}),
       },
     };
   }

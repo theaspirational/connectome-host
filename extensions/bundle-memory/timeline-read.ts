@@ -124,7 +124,7 @@ function renderTooLong(entry: V1TimelineEntry, length: number): string {
  * a gap's number to the entry of its late Review (nativeReview.v1GapReview), when the timeline has one, and
  * says whether that Review left the gap open.
  */
-function render(entry: V1TimelineEntry, lateOf: ReadonlyMap<number, { ordinal: number; incomplete: boolean; unreadSaid: boolean }>): string {
+function render(entry: V1TimelineEntry, lateOf: ReadonlyMap<number, { ordinal: number; incomplete: boolean; unreadSaid: boolean; settled: boolean }>): string {
   const stretch = stretchOf(entry);
   if (entry.kind === 'gap') {
     const late = lateOf.get(entry.ordinal);
@@ -132,6 +132,11 @@ function render(entry: V1TimelineEntry, lateOf: ReadonlyMap<number, { ordinal: n
     if (late === undefined) {
       return `[h${entry.ordinal}] ${stretch}: NOT REVIEWED (${entry.reason}, ${entry.attempts} attempts). ` +
         'What happened in this stretch is not in the timeline; the stored history has the conversation.';
+    }
+    // gitPublication: no late Review. Its Review was made before the window moved past it, and only the proof came later.
+    if (late.settled) {
+      return `[h${entry.ordinal}] ${stretch}: NOT CREDITED when the window moved past it (${entry.reason}, ${entry.attempts} attempts): ` +
+        `its Review had been made, but its writes were not proven published. They were proven later: see [h${late.ordinal}].`;
     }
     // The gap's own line says whether the late Review closed it: the late entry may be on another page.
     return `[h${entry.ordinal}] ${stretch}: NOT REVIEWED when it happened (${entry.reason}, ${entry.attempts} attempts). ` +
@@ -147,12 +152,12 @@ function render(entry: V1TimelineEntry, lateOf: ReadonlyMap<number, { ordinal: n
     return `[h${entry.ordinal}] ${stretch}: ${entry.count} reviewed stretches have NO ENTRY here (the timeline could not be ` +
       'written then). What happened in them is not in the timeline; the stored history has the conversation.';
   }
-  const lines = [`[h${entry.ordinal}] ${stretch}, reviewed ${entry.late ? 'late, ' : ''}${entry.recordedAt}` +
+  const lines = [`[h${entry.ordinal}] ${stretch}, ${entry.late?.settled ? 'reviewed before the window moved past it, credited later, ' : `reviewed ${entry.late ? 'late, ' : ''}`}${entry.recordedAt}` +
     (entry.handoff === null ? ': no handoff text.' : '')];
   if (entry.late) {
     const cut = entry.late.shortened;
     lines.push((entry.late.settled
-      ? `The Review of the stretch of [h${entry.late.gap}], made when it happened; the publication of its writes was interrupted and proven later`
+      ? `The Review of the stretch of [h${entry.late.gap}], made before the window moved past it, by a model that is not recorded (unknown); the publication of its writes was interrupted and proven later. It was not reviewed again`
       : `Late Review of the stretch of [h${entry.late.gap}], which got no Review when it happened`) +
       (cut
         ? `. It read a shortened source: ${cut.callsLeftOut} tool calls left out with their results, ` +
@@ -221,10 +226,10 @@ export function readV1Timeline(source: V1TimelineReadSource, input: unknown): V1
     }
 
     const all = source.entries;
-    const lateOf = new Map<number, { ordinal: number; incomplete: boolean; unreadSaid: boolean }>();
+    const lateOf = new Map<number, { ordinal: number; incomplete: boolean; unreadSaid: boolean; settled: boolean }>();
     for (const entry of all) {
       if (entry.kind === 'credited' && entry.late && !lateOf.has(entry.late.gap)) {
-        lateOf.set(entry.late.gap, { ordinal: entry.ordinal, incomplete: entry.late.incomplete === true,
+        lateOf.set(entry.late.gap, { ordinal: entry.ordinal, incomplete: entry.late.incomplete === true, settled: entry.late.settled === true,
           unreadSaid: (entry.late.unread?.texts ?? 0) + (entry.late.unread?.inputs ?? 0) > 0 });
       }
     }

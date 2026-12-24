@@ -563,7 +563,9 @@ on-disk core already holds a landed write) and repeats the
 `bundle-review-write-uncertain` notice with `inMemoryOnly: false`. Nothing is
 replayed.
 
-Resuming is explicit and never dispatches a write or credits anything. Both
+Resuming is explicit (with `gitPublication` the Host also does it itself, below),
+never dispatches a write and makes no new Review. It credits nothing, except the one
+timeline entry of a proven Git publication described below. Both
 steps below are the extension's Web UI routes, served only to a request
 authenticated with the Web UI's configured `basicAuth` credentials (a write
 also only from the console's own origin); an observer (whatever its scopes)
@@ -685,15 +687,29 @@ While a turn fits, nothing moves. When one no longer fits, the window moves past
 the older rows as an ordinary unreviewed gap (`write-unconfirmed` with the cause
 `publication-unsettled`, or `review-not-started` with the code of the stop), with
 the notice of any gap. The rows stay stored, nothing is credited, and the attempt
-and its plan stay held. A plan records the stretch its Review read (`source`:
-bounds, a digest of the rows, the model). That stretch is a gap of its own. If
+and its plan stay held. The open plan has the bounds of its Review's stretch
+(`origin`) and, only when the rows were verified to be the ones that were read,
+their digest (`sourceSha256`; no text). That stretch is a gap of its own. If
 every write of the plan is later proven published and settled, the rows are
 unchanged and no Review answered for the gap, the reconciliation adds one
 timeline entry that credits exactly this stretch (`v1Timeline` needed; no late
 Review is made for it). The reviewed frontier does not move. A plan with a write
-that did not land, or without `source`, is never credited. A plan with `source`
-is not readable by an earlier version of the extension: settle holds before going
-back to one.
+that did not land, or without `sourceSha256`, is never credited. The digest goes
+with the plan when it is settled; earlier states in the append-only store keep it.
+The entry says that the model is unknown: the plan does not record it.
+
+Limits:
+
+- With `v1CarryTurnsPercent` the moved window can keep turns that the plan's Review
+  had read. The gap is then shorter than the plan's stretch, and the plan is never
+  credited, also not in part. Nothing is lost: the kept rows are reviewed again by a
+  later pass, the gap only by a late one (`v1GapReview`), so a note can be written twice.
+- Going back to rc.3: it cannot read an open plan that has `sourceSha256` (the stop
+  stays and cannot be reconciled there). Go back only after every open plan is
+  settled on this version, or restore one complete backup that is compatible with rc.3
+  (Chronicle store and bundle of the same time) and reconcile what came after it:
+  later writes (bundle commits and stored history) and the cursors of the channels.
+  The Host does not check this.
 
 Under `gitPublication` the ledger need not equal the one at `HEAD`. Once the
 attempts are settled the Host asks OKFy (`okfy_publication_ledger`) what the file
@@ -826,7 +842,8 @@ file equals its committed blob and that binding holds, are landed core writes
 staged as the pending generation and the stop cleared
 (`bundle-review-write-uncertain-clear`). The reviewed frontier is never
 advanced: the span is reviewed again by a later pass, which reads what
-landed.
+landed, unless the window has moved past it (a recorded gap, or with
+`gitPublication` the timeline credit above).
 
 The stored journal is read strictly. Every field must have its exact type
 and no other field may be present; operation IDs, targets and core paths
@@ -977,16 +994,18 @@ fixed sentence that says only what that cause establishes:
 
 `inMemoryOnly: false` (read from that exact value only) means a saved write
 journal backs the stop: the text then says it is kept across a restart, that
-nothing is replayed, and that it is cleared only by the authenticated
-reconciliation above; the next host process raises the same notice again. A
-typed stop the host could not confirm saved says not to rely on it across a
+nothing is replayed, and that it is cleared only by a reconciliation (the
+authenticated one above, or the Host's own for an interrupted Git publication);
+the next host process raises the same notice again. A typed stop the host could not confirm saved says not to rely on it across a
 restart. A stop with no recognized cause (the non-native Review lanes) keeps
 the one text that covers both an unknown outcome and a confirmed write whose
 later step failed, names neither, and says it is in memory only. The stop's
 clear (`bundle-review-write-uncertain-clear`) is raised only by a successful
-reconciliation: the service home closes the stop it reported and both
-destinations show fixed text (no write repeated, nothing credited, reviewed
-position unchanged) with `reviewedThroughSequence` only. It is not a credit
+reconciliation, the operator's or with `gitPublication` the Host's own
+(`byHost`): the service home closes the stop it reported and both destinations
+show fixed text (no write repeated, reviewed position unchanged, and whether the
+plan's stretch was credited in the timeline, is a recorded gap, or is reviewed
+again: `stretch`) with `reviewedThroughSequence`. It is not a credit of a pass
 and does not clear a pass-failure notice.
 
 That replacement is local to those two destinations: the producer's own

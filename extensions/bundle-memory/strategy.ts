@@ -42,7 +42,6 @@ import type {
   ReviewWriteHoldReason,
   ReviewWriteJournal,
   ReviewWriteJournalOp,
-  ReviewWriteSource,
   ReviewWriteHoldView,
   ReviewWriteReconcileBinding,
   ReviewWriteReconcileCode,
@@ -506,6 +505,13 @@ function isPlainObject(value: unknown): value is Record<string, unknown> {
   return !!value && typeof value === 'object' && !Array.isArray(value);
 }
 
+/** The stretch a plan's Review was verified to have read, or null: then the plan is never credited (sourceSha256). */
+function verifiedSource(journal: ReviewWriteJournal | null | undefined): { fromSequence: Sequence; throughSequence: Sequence; sha256: string } | null {
+  const origin = journal?.origin;
+  return journal?.sourceSha256 !== undefined && origin?.fromSequence !== undefined && origin.throughSequence !== undefined
+    ? { fromSequence: origin.fromSequence, throughSequence: origin.throughSequence, sha256: journal.sourceSha256 } : null;
+}
+
 /**
  * Strict read of a stored write journal against the state that contains it.
  * Every field must have its exact type and no other field may be present;
@@ -530,7 +536,7 @@ export function readReviewWriteJournal(
   if (!isPlainObject(value)) return bad('not an object');
   if (!exactKeys(value, ['version', 'planId', 'createdAt', 'activeGeneration', 'reviewedThroughSequence',
     'proposedThroughSequence', 'coreBefore', 'coreBeforeSha256', 'writer', 'ops', 'state'],
-    ['blockedReason', 'origin', 'originStructured', 'source'])) {
+    ['blockedReason', 'origin', 'originStructured', 'sourceSha256'])) {
     return bad('missing or unknown fields');
   }
   const j = value as unknown as ReviewWriteJournal;
@@ -563,15 +569,11 @@ export function readReviewWriteJournal(
       j.proposedThroughSequence > currentSequence) {
     return bad('malformed proposed frontier');
   }
-  // Only ever the stretch that ends at the plan's own proposed frontier, after what was reviewed before it.
-  if ('source' in value) {
-    const s: unknown = j.source;
-    if (!isPlainObject(s) || !exactKeys(s, ['fromSequence', 'throughSequence', 'sha256', 'model']) ||
-        !Number.isSafeInteger(s.fromSequence) || (s.fromSequence as number) <= j.reviewedThroughSequence ||
-        s.throughSequence !== j.proposedThroughSequence || (s.fromSequence as number) > j.proposedThroughSequence ||
-        typeof s.sha256 !== 'string' || !SHA256_RE.test(s.sha256) || typeof s.model !== 'string' || s.model === '') {
-      return bad('malformed source');
-    }
+  // Only beside bounds that are the plan's own: up to its proposed frontier, after what was reviewed before it.
+  if ('sourceSha256' in value && (typeof j.sourceSha256 !== 'string' || !SHA256_RE.test(j.sourceSha256) ||
+      !j.origin || j.origin.trigger === 'gap' || j.origin.fromSequence === undefined ||
+      j.origin.fromSequence <= j.reviewedThroughSequence || j.origin.throughSequence !== j.proposedThroughSequence)) {
+    return bad('malformed source digest');
   }
 
   // Core: exactly the confirmed generation's.
@@ -2247,7 +2249,7 @@ export class BundleMemoryStrategy implements ContextStrategy {
    * (publishedCredit) and the rows around it stay open for a late Review.
    */
   private v1GapsAroundPlan(gap: V1UnreviewedGap, rows: readonly StoredMessage[]): V1UnreviewedGap[] {
-    const source = this.coordinator.publications ? this.state.reviewWriteJournal?.source : undefined;
+    const source = this.coordinator.publications ? verifiedSource(this.state.reviewWriteJournal) : null;
     if (!source || source.fromSequence < gap.fromSequence || source.throughSequence > gap.throughSequence) return [gap];
     const part = (from: Sequence, through: Sequence): V1UnreviewedGap[] => {
       const first = rows.find((m) => m.sequence >= from && m.sequence <= through);
@@ -4393,7 +4395,8 @@ export class BundleMemoryStrategy implements ContextStrategy {
 
   /**
    * Explicit operator reconciliation of a durable write stop. Never dispatches
-   * a write (no replay, no credit). The Host calls it itself in one case only:
+   * a write and makes no new Review; at most it credits the stretch the plan's own
+   * Review had read, in the timeline (`publishedCredit`). The Host calls it itself in one case only:
    * gitPublication, for the hold of an interrupted publication
    * (`releasePublications`); its attempts are settled first, by OKFy and from
    * the stored intents.
@@ -4428,7 +4431,8 @@ export class BundleMemoryStrategy implements ContextStrategy {
    * generation's snapshot digest, and the journal's recorded core file list
    * is exactly that reconstructed core, are landed core effects staged as a
    * pending generation and the stop cleared. The reviewed frontier is never
-   * advanced: the span is reviewed again by a later pass.
+   * advanced: the span is reviewed again by a later pass, unless it is credited
+   * (`publishedCredit`) or a recorded gap.
    *
    * Every result carries a code of a closed set and that code's fixed
    * sentence; exception text is never part of a result.
@@ -4817,6 +4821,12 @@ export class BundleMemoryStrategy implements ContextStrategy {
       `frontier unchanged at ${this.state.reviewedThroughSequence}.` +
       (pressureStillHeld ? ' The ordinary turn remains held by v1 pressure recovery.' : ''),
       pressureStillHeld,
+      {
+        ...(this.releasingPublications ? { byHost: true as const } : {}),
+        ...(credit ? { stretch: 'credited' as const }
+          : (next.v1Gaps ?? []).some(gap => gap.throughSequence >= (journal.origin?.fromSequence ?? journal.reviewedThroughSequence + 1) &&
+              gap.fromSequence <= journal.proposedThroughSequence) ? { stretch: 'gap' as const } : {}),
+      },
     );
     if (!this.releasingPublications) this.publicationRepeats = { count: 0, at: 0, last: null };
     // The plan is settled. Whether OKFy takes another write is a question of its own.
@@ -4830,7 +4840,7 @@ export class BundleMemoryStrategy implements ContextStrategy {
     };
   }
 
-  /** The digest that binds a plan to the stored rows its Review read (ReviewWriteSource.sha256); null without a row at each end. */
+  /** The digest that binds a plan to the stored rows its Review read (ReviewWriteJournal.sourceSha256); null without a row at each end. */
   private v1StretchDigest(from: Sequence, through: Sequence): string | null {
     const rows = this.v1Rows(this.lastStrategyCtx?.messageStore.getAll() ?? []).filter((m) => m.sequence >= from && m.sequence <= through);
     if (rows[0]?.sequence !== from || rows.at(-1)?.sequence !== through) return null;
@@ -4844,7 +4854,7 @@ export class BundleMemoryStrategy implements ContextStrategy {
    *
    *  - every write of the plan landed, each by the commit its own settled publication names; a plan with one that
    *    did not, and one whose confirmed writes the Host itself refused to credit, never;
-   *  - the plan names the stretch its Review read, and the stored rows of it are still those, unchanged;
+   *  - the plan has the verified digest of the rows its Review read, and the stored rows are still those;
    *  - exactly that stretch is a recorded gap, and no Review has answered for it.
    *
    * Without a gap of it the stretch is still open, and the next Review reads it as before.
@@ -4853,7 +4863,7 @@ export class BundleMemoryStrategy implements ContextStrategy {
     journal: ReviewWriteJournal, landed: ReadonlyMap<string, string>,
   ): Omit<V1TimelineCredited, 'version' | 'ordinal'> | null {
     const publications = this.coordinator.publications;
-    const { source } = journal;
+    const source = verifiedSource(journal);
     // The second is the same refusal where its record could not be saved and only this process knows it.
     if (!publications || !source || journal.blockedReason === 'credit-not-finalized' ||
         this.coordinator.getUnreconciledWrite()?.cause === 'credit-not-finalized') return null;
@@ -4887,7 +4897,8 @@ export class BundleMemoryStrategy implements ContextStrategy {
       handoff: null,
       writes: journal.ops.map((op) => ({ path: op.mode === 'move' ? op.destination! : op.conceptId, mode: op.mode,
         ...(op.mode === 'move' ? { from: op.conceptId } : {}), commit: landed.get(op.operationId)! })),
-      late: { gap: gap.ordinal, model: source.model, settled: true },
+      // No model: the plan does not record which one read the stretch.
+      late: { gap: gap.ordinal, settled: true },
     };
   }
 
@@ -5729,21 +5740,21 @@ export class BundleMemoryStrategy implements ContextStrategy {
       (this.state.v1Gaps ?? []).reduce((max, gap) => Math.max(max, gap.throughSequence), this.state.reviewedThroughSequence) + 1,
       Number.MAX_SAFE_INTEGER,
     ).first;
-    // gitPublication: what the plan's Review read, for a credit after an interruption (publishedCredit). Taken at the
-    // plan's first save, before any dispatch, and only if the stored rows are still exactly the ones that were read.
-    let planSource: { planId: string; source: ReviewWriteSource | null } | null = null;
+    // gitPublication: the digest of what the plan's Review read, within the bounds of the plan's origin, for a credit
+    // after an interruption (publishedCredit). Taken at the plan's first save, before any dispatch, and only if the
+    // stored rows are still exactly the ones that were read.
+    let planSource: { planId: string; sha256: string | null } | null = null;
     const withSource = (journal: ReviewWriteJournal | null): ReviewWriteJournal | null => {
       if (!journal || !v1 || !this.coordinator.publications) return journal;
       if (planSource?.planId !== journal.planId) {
         const through = journal.proposedThroughSequence;
-        const read = preWriteValidated?.maxSafeSequence === through && sourceFirst !== null &&
-          sourceFirst >= (activeMessages[0]?.sequence ?? Infinity) &&
+        const from = journal.origin?.fromSequence;
+        const read = preWriteValidated?.maxSafeSequence === through && from !== undefined &&
+          journal.origin?.throughSequence === through && from >= (activeMessages[0]?.sequence ?? Infinity) &&
           revalidateStateIntegrity(through, preWriteValidated.sourceDigest, { requireReviewClientOpen: false }).ok;
-        const sha256 = read ? this.v1StretchDigest(sourceFirst, through) : null;
-        planSource = { planId: journal.planId, source: sha256 !== null && sourceFirst !== null
-          ? { fromSequence: sourceFirst, throughSequence: through, sha256, model: this.model } : null };
+        planSource = { planId: journal.planId, sha256: read ? this.v1StretchDigest(from, through) : null };
       }
-      return planSource.source ? { ...journal, source: planSource.source } : journal;
+      return planSource.sha256 !== null ? { ...journal, sourceSha256: planSource.sha256 } : journal;
     };
     let nativePassCode: NativeReviewPassCode = 'internal-failure';
     const passOrdinal = mode === 'native' ? ++this.nativePassOrdinal : 0;
