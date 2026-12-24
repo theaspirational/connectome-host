@@ -3490,6 +3490,14 @@ async function runReadBeforeWriteReview(params: {
   type RoundReads = { queries: ReviewQueryResult[]; shows: ReviewShowResult[]; source?: LateSourcePage[] };
   const roundReads = new Map<NormalizedMessage, RoundReads>();
   const seenReads = new Set<RoundReads>();
+  // Late: the blocks of the source the Host itself read on for a plan (autoReadEvidence). Such a block counts as read only by
+  // pages the request still holds: a fold that removes one makes it unread again, and it is in `autoLost` until it is
+  // supplied again. A block only the Review asked for keeps its credit once seen, also when folded away; one that was
+  // folded away so (`askedFolded`) is not begun by the Host, which would show the Review only the rest of it.
+  const autoBlocks = new Set<string>();
+  const autoLost = new Set<string>();
+  const askedFolded = new Set<string>();
+  const sourceBlock = (ref: string): string => ref.slice(0, ref.indexOf('@'));
   // The model answered the conversation as it stands (a reply, or a tool call the Host refused).
   const markSeen = (): void => {
     for (const message of conversation) {
@@ -3764,13 +3772,13 @@ async function runReadBeforeWriteReview(params: {
     const readsOf = (messages: Iterable<NormalizedMessage>) => {
       const queriesRun: ReviewQueryResult[] = [];
       const shown: ReviewShowResult[] = [];
-      const source: Array<{ page: LateSourcePage; seen: boolean }> = [];
+      const source: Array<{ page: LateSourcePage; seen: boolean; held: boolean }> = [];
       for (const message of messages) {
         const reads = roundReads.get(message);
         if (!reads) continue;
         queriesRun.push(...reads.queries);
         shown.push(...reads.shows);
-        for (const page of reads.source ?? []) source.push({ page, seen: seenReads.has(reads) });
+        for (const page of reads.source ?? []) source.push({ page, seen: seenReads.has(reads), held: autoBlocks.has(sourceBlock(page.ref)) });
       }
       return { queries: queriesRun, shows: shown, source };
     };
@@ -3818,6 +3826,18 @@ async function runReadBeforeWriteReview(params: {
         }
       }
       conversation.splice(0, conversation.length, ...tail);
+      if (late && options.lateSource) {
+        const shown = readsOf(conversation).source.map(({ page }) => page);
+        for (const { page, seen } of readsOf(replaced).source) {
+          const block = sourceBlock(page.ref);
+          if (!autoBlocks.has(block)) {
+            if (seen) askedFolded.add(block);
+            continue;
+          }
+          options.lateSource.holdTo(page.ref, shown);
+          if (!options.lateSource.isReadToEnd(page.ref)) autoLost.add(block);
+        }
+      }
       for (const id of removed) evicted.add(id);
       lastFold = folded.compaction;
       compactions.push({
@@ -3847,11 +3867,13 @@ async function runReadBeforeWriteReview(params: {
   // lookup is no read call, so its "next" may be followed with none left. Only the last lookup leaves nothing.
   // With compaction the room of a fold's note is left free, also once its folds are used up. Text that grows as it
   // is serialized is measured, and served shorter.
-  // `wholeOnly`: without compaction, only pages that end their cut text (every other ref: no room).
+  // `forPlan` (autoReadEvidence): a page that ends its cut text comes first with compaction too, measured, beside the
+  // room of a fold's note: the text a plan rests on must stand in one request. Without compaction only such pages are
+  // served (every other ref: no room). A part the request already shows may be served again.
   type SourceAnswer = LateSourcePage | { ref: string; refused: string };
   const serveSource = (
     round: number, refs: readonly string[], replyMessage: NormalizedMessage,
-    resultsWith: (source: readonly SourceAnswer[]) => NormalizedMessage, wholeOnly = false,
+    resultsWith: (source: readonly SourceAnswer[]) => NormalizedMessage, forPlan = false,
   ): { message: NormalizedMessage; pages: LateSourcePage[]; freeTokens: number } => {
     const reader = options.lateSource;
     const roundPages: LateSourcePage[] = [];
@@ -3873,14 +3895,15 @@ async function runReadBeforeWriteReview(params: {
     const freeTokens = (results: NormalizedMessage): number => bound!.ceilingTokens - tailTokens([...kept, replyMessage, results]);
     const freeBefore = freeTokens(resultsWith([]));
     const whole = new Map<number, LateSourcePage>();
-    if (!compaction && reader) {
+    const noteTokens = compaction ? Math.ceil(JOURNAL_MAX_CHARS / SOURCE_CHARS_PER_TOKEN) : 0;
+    if ((!compaction || forPlan) && reader) {
       for (const [index, ref] of refs.entries()) {
-        if (reader.isReadToEnd(ref)) continue;
+        if (!forPlan && reader.isReadToEnd(ref)) continue;
         const read = reader.page(ref);
         if (!read.ok) continue;
         whole.set(index, read.page);
         // Measured with a refusal in the place of every other ref (no room: nothing more is served here).
-        if (reader.isReadToEnd(ref) && freeTokens(resultsWith(readSource(0, whole))) >= 0) continue;
+        if (reader.isReadToEnd(ref) && freeTokens(resultsWith(readSource(0, whole))) >= noteTokens) continue;
         whole.delete(index);
         reader.withdraw(read.page);
       }
@@ -3890,10 +3913,10 @@ async function runReadBeforeWriteReview(params: {
     const firstNoteMayFollow = lookupMayFollow && readCallsUsed < rbw.maxReadCalls &&
       ![...shownById.values()].some((shown) => shown.exists);
     const roomTokens = freeBefore + sourcePageTokens;
-    const heldTokens = compaction ? Math.ceil(JOURNAL_MAX_CHARS / SOURCE_CHARS_PER_TOKEN)
+    const heldTokens = compaction ? noteTokens
       : firstNoteMayFollow ? sourceLookupHeadroomTokens(rbw, roomTokens)
       : lookupMayFollow ? sourceContinuationTokens(roomTokens) : 0;
-    let roomChars = wholeOnly && !compaction ? 0 : Math.max(0, (free - heldTokens) * SOURCE_CHARS_PER_TOKEN);
+    let roomChars = forPlan && !compaction ? 0 : Math.max(0, (free - heldTokens) * SOURCE_CHARS_PER_TOKEN);
     let message: NormalizedMessage;
     for (let attempt = 1; ; attempt++) {
       message = resultsWith(readSource(roomChars, whole));
@@ -3911,16 +3934,31 @@ async function runReadBeforeWriteReview(params: {
   // refused as before. That is so when its rounds are used up, when no round is left to decide in, when the request
   // would be over the ceiling, and when no part could be read to its end by it (or, where a fold can still make room,
   // read on in a further round).
+  // Where a fold removed what was supplied, everything the Host supplies for this plan (`rows`: what it cites) goes into
+  // the one new message, each part whole: the latest round is what a fold keeps, and parts supplied again one by one
+  // would push each other out. What does not fit together so is not supplied again.
   let autoReads = 0;
-  const autoReadEvidence = (round: number, responseText: string, field: string, unread: readonly string[]): boolean => {
+  const autoReadEvidence = (round: number, responseText: string, field: string, unreadRefs: readonly string[], rows: readonly number[]): boolean => {
     const reader = options.lateSource;
     if (!late || !reader || autoReads >= MAX_LATE_AUTO_READS || round >= rbw.maxRounds) return false;
+    let unread = unreadRefs;
+    let together = false;
+    if (unread.some((ref) => autoLost.has(sourceBlock(ref)))) {
+      const begun = new Set(unread.map(sourceBlock));
+      const all = reader.cutsIn(rows).filter((ref) => !askedFolded.has(sourceBlock(ref)) && (begun.has(sourceBlock(ref)) || autoBlocks.has(sourceBlock(ref))));
+      together = all.length <= MAX_LATE_AUTO_READ_REFS;
+      if (together) unread = [...all, ...unread.filter((ref) => askedFolded.has(sourceBlock(ref)))];
+    }
     // Only parts the pass may still read to their end: characters spent on another would be evidence for nothing.
     let allowance = reader.remainingChars;
     const refs: string[] = [];
     for (const ref of unread) {
-      const chars = reader.unreadChars(ref);
-      if (refs.length === MAX_LATE_AUTO_READ_REFS || chars > allowance) continue;
+      if (askedFolded.has(sourceBlock(ref))) continue;
+      const chars = together ? reader.omittedChars(ref) : reader.unreadChars(ref);
+      if (refs.length === MAX_LATE_AUTO_READ_REFS || chars > allowance) {
+        if (together) return false;
+        continue;
+      }
       allowance -= chars;
       refs.push(ref);
     }
@@ -3940,12 +3978,14 @@ async function runReadBeforeWriteReview(params: {
             source,
             ...(stillUnread.length > 0 ? { stillUnread: stillUnread.slice(0, MAX_RBW_SOURCE_REFS), stillUnreadCount: stillUnread.length } : {}),
             remainingSourceChars: reader.remainingChars,
+            remainingHostReads: MAX_LATE_AUTO_READS - autoReads - 1,
             sourceNotice: p.text('results.sourceNotice'),
           }),
         }],
       }), true);
     const foldMayFollow = compaction !== undefined && compactions.length < compaction.maxCompactions && round + 1 < rbw.maxRounds;
-    if (freeTokens < 0 || !pages.some((page) => page.next === undefined || foldMayFollow)) {
+    if (freeTokens < 0 || !pages.some((page) => page.next === undefined || foldMayFollow) ||
+        (together && (pages.length < refs.length || pages.some((page) => page.next !== undefined)))) {
       for (const page of pages) reader.withdraw(page);
       sourcePageTokens = tokensBefore;
       return false;
@@ -3953,6 +3993,10 @@ async function runReadBeforeWriteReview(params: {
     autoReads++;
     conversation.push(replyMessage, message);
     roundReads.set(message, { queries: [], shows: [], source: pages });
+    for (const page of pages) {
+      autoBlocks.add(sourceBlock(page.ref));
+      if (reader.isReadToEnd(page.ref)) autoLost.delete(sourceBlock(page.ref));
+    }
     return true;
   };
 
@@ -5325,7 +5369,8 @@ async function runReadBeforeWriteReview(params: {
           }
           if (fault && fault.code !== 'evidence-unread') break;
         }
-        if (fault?.code === 'evidence-unread' && autoReadEvidence(round, responseText, fault.field, [...unreadRefs])) continue rounds;
+        if (fault?.code === 'evidence-unread' && autoReadEvidence(round, responseText, fault.field, [...unreadRefs],
+          step.updates.flatMap((update) => update.evidence ?? []))) continue rounds;
         if (fault) {
           if (lateCorrectable(round)) {
             correct(round, fault.code, responseText, lateEvidenceCorrectionText(fault.code, fault.field, fault.refs, rbw.maxRounds - round, p));

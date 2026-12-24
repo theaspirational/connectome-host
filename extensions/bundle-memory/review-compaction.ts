@@ -218,8 +218,11 @@ export function passJournalSummary(entries: {
   evicted: ReadonlySet<string>;
   /** Pages whose latest read found nothing and was removed before the model saw it. */
   unseenAbsent?: ReadonlySet<string>;
-  /** Late pass: the parts of its source read on in the removed rounds; `seen`: a request the model answered carried it. */
-  source?: ReadonlyArray<{ page: LateSourcePage; seen: boolean }>;
+  /**
+   * Late pass: the parts of its source read on in the removed rounds; `seen`: a request the model answered carried it;
+   * `held`: of a block the Host read on for a plan, which counts as read only while the request holds it.
+   */
+  source?: ReadonlyArray<{ page: LateSourcePage; seen: boolean; held?: boolean }>;
   previous?: string;
   maxChars?: number;
 }): string {
@@ -238,9 +241,10 @@ export function passJournalSummary(entries: {
       `${s.exists && entries.evicted.has(s.id) ? '; its text was removed: read it again before updating it' : ''}` +
       `${!s.exists && entries.unseenAbsent?.has(s.id) ? '; you did not see this read: make it again before a plan that needs it' : ''}`);
   }
-  for (const { page, seen } of entries.source ?? []) {
+  for (const { page, seen, held } of entries.source ?? []) {
     lines.push(`- source ${page.ref}: characters ${page.from} to ${page.through} of ${page.characters}` +
-      `${seen ? ' read' : '; you did not see this read: ask for it again if you need it'}${page.next ? `; the rest: ${page.next}` : ''}`);
+      `${seen && held ? '; its text was removed and counts as unread: have it shown again before a plan that rests on it'
+        : seen ? ' read' : '; you did not see this read: ask for it again if you need it'}${page.next ? `; the rest: ${page.next}` : ''}`);
   }
   if (entries.queries.length === 0 && entries.shows.length === 0 && !entries.source?.length) lines.push('- no searches or reads');
   const text = lines.join('\n');

@@ -564,11 +564,33 @@ export class LateSourceReader {
     return this.readThrough(cut) >= cut.to;
   }
 
+  /**
+   * Of the block a ref names, only the pages in `shown` count as read from now on. What was served of it stays spent of
+   * what the pass may read: unlike a withdrawn page, the Review was sent it.
+   */
+  holdTo(ref: string, shown: readonly LateSourcePage[]): void {
+    const block = ref.slice(0, ref.indexOf('@'));
+    if (!this.served.has(block)) return;
+    this.served.set(block, shown.filter((page) => page.ref.startsWith(`${block}@`)).map((page) => [page.from, page.through]));
+  }
+
+  /** The refs, from the first omitted character, of every cut in the exchanges of these stored rows, read or not. */
+  cutsIn(sequences: readonly Sequence[]): string[] {
+    const wanted = new Set<Sequence>(sequences);
+    return [...this.byRef.values()].filter((cut) => cut.rows.some((row) => wanted.has(row))).map((cut) => `${cut.ref}@${cut.from}`);
+  }
+
   /** How many characters of the omitted part a ref names are left from the first one not served on. A ref of no such block: 0. */
   unreadChars(ref: string): number {
     const at = ref.indexOf('@');
     const cut = at > 0 ? this.byRef.get(ref.slice(0, at)) : undefined;
     return cut === undefined ? 0 : cut.to - this.readThrough(cut);
+  }
+
+  /** How many characters the whole omitted part of the block a ref names has, read or not. A ref of no such block: 0. */
+  omittedChars(ref: string): number {
+    const cut = this.byRef.get(ref.slice(0, Math.max(0, ref.indexOf('@'))));
+    return cut === undefined ? 0 : cut.to - cut.from;
   }
 
   /** Whether the whole omitted part of the block a ref names was served. A ref of no such block: false. */

@@ -10,6 +10,14 @@
   cannot be read to its end within them is not begun, or, where the pass can fold, is read on in a further
   round. When nothing can be read on, the plan is answered as before (`evidence-unread`): with the one
   correction if it is still there, else the pass ends unwritten. Text folded away before it was sent counts as unread.
+- **With `nativeReview.compaction`, supplied text is evidence only while the request that decides holds it.** What a
+  fold removes of a block the Host read on counts as unread again, whatever its summary says. A plan that still
+  rests on it is not written: everything the Host supplies for that plan is sent again in one message, within the same rounds,
+  source allowance (what was shown stays spent) and ceiling, or the plan is refused. So a part, or parts together,
+  that one request cannot hold is no evidence by this way. Text only the Review asked for keeps its credit after a
+  fold, as before; where a fold removed some of it, the Host does not read on the rest and answers with the correction.
+- **The Review is told it can read on** what is still unread while rounds are left (name the rows again, or a
+  `source` lookup), and to leave it out and add `incomplete` only when it cannot.
 - **It does not use the one correction**, so it may also follow it.
 - **More than 32 rows in one update** is still refused and never shortened by the Host. The correction now says how
   to mend it: name for each conclusion only the rows it directly rests on, and give separate subjects
