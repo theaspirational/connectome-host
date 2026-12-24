@@ -1,3 +1,4 @@
+import { join, resolve } from 'node:path';
 import type { ExtensionApi, OpsAlertView, WebNotice } from './host-api.js';
 import type { McplServerConfig } from '@animalabs/agent-framework';
 import { refuseRemovedReviewModes, resolveBundleMemoryConfig } from './types.js';
@@ -132,12 +133,15 @@ export function register(api: ExtensionApi, rawConfig: Record<string, unknown>):
   });
 
   let reviewServer: McplServerConfig | undefined;
+  let publicationScratch: string | undefined;
   /** The Web UI's configured basicAuth user name, read from the recipe the host runs; undefined where none is configured. */
   let operatorName: string | undefined;
   api.registerToolIsolation((recipe, servers, storePath) => {
     const { reviewServer: config, ...isolated } = isolateMemoryTools(recipe, servers, resolved.bundlePath, storePath,
       resolved.ordinaryConnectors, resolved.gitPublication === true);
     reviewServer = config;
+    // In the session store, which no ordinary connector may name: a clone in it holds the whole memory.
+    publicationScratch = join(resolve(storePath), 'okfy-publication');
     coordinator.historySearchAvailable = Boolean(recipe.modules?.history);
     const webui = recipe.modules?.webui as { basicAuth?: { username?: unknown } | null } | undefined;
     operatorName = typeof webui === 'object' && webui !== null && typeof webui.basicAuth?.username === 'string'
@@ -151,7 +155,8 @@ export function register(api: ExtensionApi, rawConfig: Record<string, unknown>):
     module = new BundleMemoryModule(coordinator, () => {
       if (!reviewServer) throw new Error('bundle-memory requires a validated tool isolation configuration');
       if (!resolved.gitPublication) return openReviewMemory(reviewServer);
-      return openReviewMemory(reviewServer, () => coordinator.publications, async () => await coordinator.ledgerBeforeWrite?.() ?? null);
+      return openReviewMemory(reviewServer, { journal: () => coordinator.publications, scratch: publicationScratch!,
+        ledgerBeforeWrite: async () => await coordinator.ledgerBeforeWrite?.() ?? null });
     });
     return module;
   });

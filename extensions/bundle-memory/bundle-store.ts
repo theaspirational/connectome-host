@@ -559,8 +559,100 @@ export class BundleStore {
     if (alsoChanged.some(id => !CONCEPT_RE.test(id) || id === conceptId) || new Set(alsoChanged).size !== alsoChanged.length) {
       throw new Error('Expected distinct canonical concept IDs beside the operation target');
     }
-    if (!COMMIT_RE.test(head)) throw new Error('Expected a full commit ID');
     const invalid = (reason: string): CommittedOperationEvidence => ({ kind: 'invalid', reason });
+    const found = this.operationCommit(head, operationId);
+    if (found.kind !== 'committed') return found;
+    const { commit, parent, rows, headRows } = found;
+    // One row for the target, and one for each page the same operation rewrote (a delete's backlinks).
+    const targets = [conceptId, ...alsoChanged];
+    if (rows.length !== targets.length || headRows !== targets.length) {
+      return invalid('not exactly the expected committed receipt rows');
+    }
+    let row: DirectReceiptRow | undefined;
+    for (const target of targets) {
+      const own = rows.filter(r => r.target === target);
+      if (own.length !== 1 || !own[0]!.accepted) return invalid('unexpected receipt target or origin');
+      if (this.committedFileDigest(parent, `${target}.md`) !== own[0]!.baseSha256 ||
+          this.committedFileDigest(commit, `${target}.md`) !== own[0]!.sha256) {
+        return invalid('receipt does not match the committed concept transition');
+      }
+      if (target === conceptId) row = own[0]!;
+    }
+    if (!row) return invalid('unexpected receipt target or origin');
+    if (!this.changesOnly(parent, commit, targets)) return invalid('operation commit changes other paths');
+    return { kind: 'committed', commit, parent, baseSha256: row.baseSha256, sha256: row.sha256 };
+  }
+
+  /**
+   * gitPublication: committed proof of one whole Review plan, read as `committedDirectWrite` reads one write. The plan
+   * ID is the commit's one `Okfy-Operation`; its rows are the steps in order, consecutive rows with one
+   * `receipt.request` being one step (a step's request names its exact bases, so none can take effect twice in a row).
+   * Each page's rows must be one chain from its blob at the parent to its blob at the commit, and each step must be the
+   * recorded one: its pages, at its base. A recorded create or update that has no row, whose page is at its base at that
+   * point, is a step OKFy answered as "no-op"; that it is one is for the intent's request digest to prove
+   * (`planRequestSha256` over `bases` and `requests`).
+   */
+  committedPlan(head: string, planId: string, steps: readonly PlanStep[]): CommittedPlanEvidence {
+    if (!OPERATION_RE.test(planId)) throw new Error('Expected a lowercase hyphenated plan UUID');
+    if (steps.some(step => !step.pages.includes(step.conceptId) || new Set(step.pages).size !== step.pages.length ||
+        step.pages.some(id => !CONCEPT_RE.test(id)))) throw new Error('Expected the canonical concept IDs of each step');
+    const invalid = (reason: string): CommittedPlanEvidence => ({ kind: 'invalid', reason });
+    const found = this.operationCommit(head, planId);
+    if (found.kind !== 'committed') return found;
+    const { commit, parent, rows, headRows } = found;
+    if (rows.length === 0 || headRows !== rows.length) return invalid('not exactly the expected committed receipt rows');
+    const groups: DirectReceiptRow[][] = [];
+    for (const row of rows) {
+      if (!row.accepted || row.request === undefined || !CONCEPT_RE.test(row.target)) return invalid('unexpected receipt target or origin');
+      if (groups.at(-1)?.[0]!.request === row.request) groups.at(-1)!.push(row);
+      else groups.push([row]);
+    }
+    const bases = new Map<string, string>();
+    const versions = new Map<string, string>();
+    const at = (id: string) => versions.get(id) ?? this.committedFileDigest(parent, `${id}.md`);
+    const landed: Array<string | null> = [];
+    const requests: string[] = [];
+    for (const step of steps) {
+      const group = groups[requests.length];
+      const own = group?.find(row => row.target === step.conceptId);
+      if (!group || !own || group.length !== step.pages.length || !step.pages.every(id => group.some(row => row.target === id))) {
+        if (!step.mayBeNoOp || at(step.conceptId) !== step.baseSha256) return invalid('a recorded step has no receipt');
+        landed.push(null);
+        continue;
+      }
+      if (own.baseSha256 !== step.baseSha256) return invalid('a receipt names another base than the recorded step');
+      for (const row of group) {
+        if (row.baseSha256 !== at(row.target)) return invalid('the receipts of a page are not one chain');
+        if (!bases.has(row.target)) bases.set(row.target, row.baseSha256);
+      }
+      for (const row of group) versions.set(row.target, row.sha256);
+      requests.push(group[0]!.request!);
+      landed.push(own.sha256);
+    }
+    if (requests.length !== groups.length) return invalid('a receipt belongs to no recorded step');
+    for (const [id, version] of versions) {
+      if (this.committedFileDigest(commit, `${id}.md`) !== version) return invalid('receipt does not match the committed concept transition');
+    }
+    // A page that ends as it began has its rows, and no change in the tree.
+    if (!this.changesOnly(parent, commit, [...versions.keys()].filter(id => versions.get(id) !== bases.get(id)))) {
+      return invalid('operation commit changes other paths');
+    }
+    return { kind: 'committed', commit, parent, steps: landed, bases, versions, requests };
+  }
+
+  /** Whether a commit changes exactly these pages, `log.md` and the ledger. */
+  private changesOnly(parent: string, commit: string, pages: readonly string[]): boolean {
+    const changed = this.git(['diff-tree', '-r', '--no-renames', '--no-commit-id', '--name-only', '-z', parent, commit])
+      .toString('utf8').split('\0').filter(Boolean).sort();
+    const expected = [...pages.map(id => `${id}.md`), 'log.md', MEMORY_LEDGER].sort();
+    return changed.length === expected.length && changed.every((path, i) => path === expected[i]);
+  }
+
+  /** The one first-parent commit that names an operation, with the receipt rows it appended and how many `head` has of it. */
+  private operationCommit(head: string, operationId: string): { kind: 'none' } | { kind: 'invalid'; reason: string } |
+    { kind: 'committed'; commit: string; parent: string; rows: DirectReceiptRow[]; headRows: number } {
+    if (!COMMIT_RE.test(head)) throw new Error('Expected a full commit ID');
+    const invalid = (reason: string) => ({ kind: 'invalid' as const, reason });
     const only = new Set([operationId]);
     const headLedger = this.committedBlob(head, MEMORY_LEDGER);
     const headRows = headLedger === null ? [] : parseDirectReceipts(headLedger, only);
@@ -588,29 +680,7 @@ export class BundleStore {
       return invalid('receipt ledger is not append-only at the operation commit');
     }
     const rows = parseDirectReceipts(after.subarray(before.length), only);
-    // One row for the target, and one for each page the same operation rewrote (a delete's backlinks).
-    const targets = [conceptId, ...alsoChanged];
-    if (rows.length !== targets.length || headRows.length !== targets.length) {
-      return invalid('not exactly the expected committed receipt rows');
-    }
-    let row: DirectReceiptRow | undefined;
-    for (const target of targets) {
-      const own = rows.filter(r => r.target === target);
-      if (own.length !== 1 || !own[0]!.accepted) return invalid('unexpected receipt target or origin');
-      if (this.committedFileDigest(parent, `${target}.md`) !== own[0]!.baseSha256 ||
-          this.committedFileDigest(commit, `${target}.md`) !== own[0]!.sha256) {
-        return invalid('receipt does not match the committed concept transition');
-      }
-      if (target === conceptId) row = own[0]!;
-    }
-    if (!row) return invalid('unexpected receipt target or origin');
-    const changed = this.git(['diff-tree', '-r', '--no-renames', '--no-commit-id', '--name-only', '-z', parent, commit])
-      .toString('utf8').split('\0').filter(Boolean).sort();
-    const expected = [...targets.map(target => `${target}.md`), 'log.md', MEMORY_LEDGER].sort();
-    if (changed.length !== expected.length || changed.some((path, i) => path !== expected[i])) {
-      return invalid('operation commit changes other paths');
-    }
-    return { kind: 'committed', commit, parent, baseSha256: row.baseSha256, sha256: row.sha256 };
+    return { kind: 'committed', commit, parent, rows, headRows: headRows.length };
   }
 
 }
@@ -712,7 +782,7 @@ function parseDirectReceipts(bytes: Buffer, operationIds: ReadonlySet<string>): 
     if (typeof receipt !== 'object' || Array.isArray(receipt)) {
       throw new Error(`Memory ledger line ${index + 1} has a malformed receipt`);
     }
-    const { id, sha256 } = receipt as Record<string, unknown>;
+    const { id, sha256, request } = receipt as Record<string, unknown>;
     if (typeof id !== 'string') throw new Error(`Memory ledger line ${index + 1} has a malformed receipt`);
     if (!operationIds.has(id)) return;
     const base = r.base_sha256;
@@ -727,6 +797,7 @@ function parseDirectReceipts(bytes: Buffer, operationIds: ReadonlySet<string>): 
       accepted: r.event === 'accept' && r.origin === 'agent-direct',
       baseSha256: typeof base === 'string' ? base : 'absent',
       sha256,
+      ...(typeof request === 'string' && SHA256_RE.test(request) ? { request } : {}),
     });
   });
   return out;
@@ -738,6 +809,29 @@ export type CommittedOperationEvidence =
   | { kind: 'committed'; commit: string; parent: string; baseSha256: string; sha256: string }
   | { kind: 'invalid'; reason: string };
 
+/** One recorded step of a plan. `pages`: every page it changes, `conceptId` included. */
+export interface PlanStep {
+  conceptId: string;
+  baseSha256: string;
+  pages: readonly string[];
+  /** A create or update, which OKFy may have answered as "no-op". */
+  mayBeNoOp: boolean;
+}
+
+export type CommittedPlanEvidence =
+  | { kind: 'none' }
+  | {
+      kind: 'committed'; commit: string; parent: string;
+      /** For each recorded step the version it gave its page, or null: it has no row. */
+      steps: Array<string | null>;
+      /** Each changed page before the plan's first change of it, and after its last. */
+      bases: Map<string, string>;
+      versions: Map<string, string>;
+      /** The request digest of each step that has rows, in order. */
+      requests: string[];
+    }
+  | { kind: 'invalid'; reason: string };
+
 export interface DirectReceiptRow {
   operationId: string;
   target: string;
@@ -745,4 +839,6 @@ export interface DirectReceiptRow {
   accepted: boolean;
   baseSha256: string;
   sha256: string;
+  /** OKFy's digest of the request the row belongs to, when the row has one. */
+  request?: string;
 }

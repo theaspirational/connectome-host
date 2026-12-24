@@ -14,6 +14,7 @@ import {
   type ReviewListing,
   type ReviewQueryResult,
   type ReviewShowResult,
+  type ReviewWritePlan,
 } from './okfy.js';
 import type { ContentBlock, Membrane, NormalizedMessage, NormalizedRequest } from '@animalabs/membrane';
 import { CompressionWithdrawn, type Sequence, type StoredMessage } from '@animalabs/context-manager';
@@ -23,6 +24,7 @@ import type {
   PendingGeneration,
   ResolvedReadBeforeWriteConfig,
   ReviewProvenanceEntry,
+  ReviewWriteHoldReason,
   ReviewWriteJournal,
   ReviewWriteJournalOp,
   SharedNote,
@@ -130,8 +132,8 @@ export interface RunMemoryReviewOptions {
     writtenConceptId?: string,
   ) => ReviewPreWriteRevalidation;
   /**
-   * gitPublication: the same question again for one write of the plan, after the wait for the memory ledger and with
-   * nothing awaited before the write is sent. Absent: `revalidateBeforeWrite` is asked.
+   * gitPublication: the same question again for the whole plan, while OKFy waits with the finished commit, and with
+   * nothing awaited before the attempt is opened. Absent: `revalidateBeforeWrite` is asked.
    */
   revalidateAtDispatch?: RunMemoryReviewOptions['revalidateBeforeWrite'];
   /** Opt-in native private pass (Read-Before-Write only). Absent: the legacy Review request. */
@@ -1955,7 +1957,7 @@ export function findReviewableFrontier(
   return { reviewableMessages, maxSafeSequence };
 }
 
-interface ConfirmedReviewWrite {
+export interface ConfirmedReviewWrite {
   path: string;
   /**
    * delete: an idle Review delete (okfy_reorganize action "delete"); move: an idle Review move (action "move").
@@ -2071,7 +2073,8 @@ function revalidationRefused(gate: ReviewPreWriteRevalidation, native: boolean):
   };
 }
 
-async function applyConfirmedReviewWrites(params: {
+/** Exported for tests of the publication (bundle-memory-publication-plan.test.ts). */
+export async function applyConfirmedReviewWrites(params: {
   coordinator: BundleMemoryCoordinator;
   options: RunMemoryReviewOptions;
   dnaText: string;
@@ -2196,6 +2199,10 @@ async function applyConfirmedReviewWrites(params: {
     }
   };
 
+  if (coordinator.reviewMemory!.publications) {
+    return publishReviewPlan({ ...params, before, journal, save, preflightFailed, nextGen: { gen: nextGenNum, tag: nextGenTag } });
+  }
+
   let confirmedCount = 0;
   let notesCreated = 0;
   let notesUpdated = 0;
@@ -2211,8 +2218,6 @@ async function applyConfirmedReviewWrites(params: {
     | {
         kind: 'refused' | 'unknown' | 'stopped'; index: number; reason: string; operationId?: string;
         okfyCode?: string; okfyMessage?: string;
-        /** unknown: OKFy answered the write as committed, and the Host's check of it failed. */
-        answered?: boolean;
         /** Set when the pre-write gate stopped a later write before it was dispatched. */
         gate?: ReviewPreWriteRevalidation;
       }
@@ -2310,24 +2315,10 @@ async function applyConfirmedReviewWrites(params: {
       stop = { kind: 'stopped', index, reason, operationId: op.operationId };
       break;
     }
-    /** OKFy answered this write as committed; what fails from here on is the Host's own check. */
-    let answered = false;
-    /** The pass was withdrawn while the client waited ahead of the send: this write was not sent. */
-    const unsent: { gate?: ReviewPreWriteRevalidation } = {};
-    const mayStillSend = (): boolean => {
-      try {
-        const gate = (options.revalidateAtDispatch ?? options.revalidateBeforeWrite)?.(maxSafeSequence, sourceDigest, write.path);
-        if (gate && !gate.ok) unsent.gate = gate;
-      } catch (err) {
-        unsent.gate = { ok: false, reason: `Memory Review could not be revalidated before its write was sent: ${err}` };
-      }
-      return unsent.gate === undefined;
-    };
     try {
       if (write.mode === 'move') {
         // An idle move: OKFy moves the notes/ page whole to its new ID and rewrites the links to it.
-        const moved = await coordinator.reviewMemory!.move!(write.path, op.bases!, op.operationId, write.destination!, mayStillSend);
-        answered = true;
+        const moved = await coordinator.reviewMemory!.move!(write.path, op.bases!, op.operationId, write.destination!);
         coreSnapshot = coordinator.loadDiskCore(dnaText);
         if (expected.size !== coreSnapshot.files.length ||
             coreSnapshot.files.some(f => expected.get(f.relativePath) !== digest(f.content)))
@@ -2352,8 +2343,7 @@ async function applyConfirmedReviewWrites(params: {
       }
       if (write.mode === 'delete') {
         // An idle delete: OKFy removes the notes/ page (and rewrites the links to it, when it is replaced).
-        const removed = await coordinator.reviewMemory!.remove!(write.path, op.bases!, op.operationId, write.replacedBy, mayStillSend);
-        answered = true;
+        const removed = await coordinator.reviewMemory!.remove!(write.path, op.bases!, op.operationId, write.replacedBy);
         coreSnapshot = coordinator.loadDiskCore(dnaText);
         if (expected.size !== coreSnapshot.files.length ||
             coreSnapshot.files.some(f => expected.get(f.relativePath) !== digest(f.content)))
@@ -2378,8 +2368,7 @@ async function applyConfirmedReviewWrites(params: {
       }
       // The origin sent is the recorded one, read from the plan's own journal.
       const confirmed = await coordinator.reviewMemory!.write(write.path, content, base, provenance, op.operationId,
-        options.native ? { branch: options.native.branch.name } : undefined, journal.origin, journal.originStructured === true, mayStillSend);
-      answered = true;
+        options.native ? { branch: options.native.branch.name } : undefined, journal.origin, journal.originStructured === true);
       coreSnapshot = coordinator.loadDiskCore(dnaText);
       if (write.path.startsWith('core/')) expected.set(write.path + '.md', confirmed.sha256);
       if (expected.size !== coreSnapshot.files.length ||
@@ -2403,11 +2392,7 @@ async function applyConfirmedReviewWrites(params: {
       // A fold marks a timeline page; the note the next generation names stays the last topic page written.
       if (write.path.startsWith('notes/') && write.mode !== 'fold') lastNote = { id: write.path, sha256: confirmed.sha256 };
     } catch (err) {
-      if (unsent.gate) {
-        op.status = 'planned';
-        stop = { kind: 'stopped', index, reason: unsent.gate.reason ?? 'Memory Review became stale before its write was sent',
-          operationId: op.operationId, gate: unsent.gate };
-      } else if (err instanceof OkfyWriteRefusedError) {
+      if (err instanceof OkfyWriteRefusedError) {
         op.status = 'refused';
         stop = {
           kind: 'refused', index, reason: err.message, operationId: op.operationId,
@@ -2420,8 +2405,7 @@ async function applyConfirmedReviewWrites(params: {
         // (a client that generated its own) only the client's error names it.
         const operationId = sink ? op.operationId
           : err instanceof OkfyWriteAmbiguousError ? err.operationId : undefined;
-        answered ||= err instanceof OkfyWriteAmbiguousError && err.answered;
-        stop = { kind: 'unknown', index, reason: String(err), answered, ...(operationId ? { operationId } : {}) };
+        stop = { kind: 'unknown', index, reason: String(err), ...(operationId ? { operationId } : {}) };
       }
       break;
     }
@@ -2523,9 +2507,7 @@ async function applyConfirmedReviewWrites(params: {
         };
       }
     }
-    // gitPublication: the Host lifts the stop of an interrupted write itself, so one that was answered is told apart.
-    const cause = stop.kind !== 'unknown' ? 'incomplete-plan' as const
-      : stop.answered && coordinator.publications ? 'credit-not-finalized' as const : 'uncertain-effect' as const;
+    const cause = stop.kind !== 'unknown' ? 'incomplete-plan' as const : 'uncertain-effect' as const;
     journal.state = 'blocked';
     journal.blockedReason = cause;
     const durable = sink !== undefined && save(journal);
@@ -2568,6 +2550,191 @@ async function applyConfirmedReviewWrites(params: {
     confirmedWrites: { notesCreated, notesUpdated, coreCreated, coreUpdated, ...(notesDeleted > 0 ? { notesDeleted } : {}),
       ...(notesMoved > 0 ? { notesMoved } : {}), ...(timelineFolded > 0 ? { timelineFolded } : {}) },
     confirmedPaths,
+  };
+}
+
+/**
+ * gitPublication: a plan's writes as the steps of one OKFy plan (ReviewWritePlan), published as one commit or not at all.
+ *  - Every step is staged in OKFy's private clone, in order, and what a later step rests on is read there. After each the
+ *    staged core must be the confirmed core with exactly the plan's own core writes. Nothing of it is live.
+ *  - The plan's journal is saved once, whole, before the publication: a Host that ends while it stages leaves no record,
+ *    because it leaves no effect. Its first operation is `in-flight` from the moment the attempt is durable; the others
+ *    stay `planned`, since only the one attempt says what became of them.
+ *  - Anything that ends the plan before OKFy announced the publication left nothing: no stop, no credit.
+ *  - Credit needs the settled publication and then the live core, read again, to be the one that was staged.
+ */
+async function publishReviewPlan(params: Parameters<typeof applyConfirmedReviewWrites>[0] & {
+  before: CoreSnapshot;
+  journal: ReviewWriteJournal;
+  save(value: ReviewWriteJournal | null): boolean;
+  preflightFailed(reason: string): MemoryReviewFailure;
+  nextGen: Pick<PendingGeneration, 'gen' | 'tag'>;
+}): Promise<MemoryReviewOutcome | MemoryReviewFailure> {
+  const { coordinator, options, dnaText, sharedNote, maxSafeSequence, sourceDigest, writes, provenance, before, journal, save, preflightFailed } = params;
+  const memory = coordinator.reviewMemory!;
+  const expected = new Map(before.files.map(f => [f.relativePath, digest(f.content)]));
+  const isExpected = (core: CoreSnapshot) => core.files.length === expected.size &&
+    core.files.every(f => expected.get(f.relativePath) === digest(f.content));
+  const sameWriter = () => {
+    const now = coordinator.reviewWriterIdentity();
+    return coordinator.reviewMemory === memory && now?.host === journal.writer.host && now.epoch === journal.writer.epoch;
+  };
+  let saved = false;
+  let index = 0;
+  let plan: ReviewWritePlan | undefined;
+
+  /** The hold of a plan whose effect, or whose record, is not settled. */
+  const held = (cause: ReviewWriteHoldReason, reason: string, unknown: boolean): MemoryReviewFailure => {
+    if (unknown) {
+      if (journal.ops[0]!.status === 'planned') journal.ops[0]!.status = 'uncertain';
+      journal.state = 'blocked';
+      journal.blockedReason = cause;
+    }
+    // Where the save fails, the record made before the publication stands.
+    if (unknown) save(journal);
+    const halted = coordinator.recordUnreconciledWrite({
+      conceptId: journal.ops[0]!.conceptId, operationId: journal.ops[0]!.operationId,
+      reviewedThroughSequence: options.reviewedThroughSequence, anchor: options.anchor, durable: true, cause,
+    });
+    return { ok: false, reason, writeOutcome: unknown ? 'unknown' : 'partial', conceptId: halted.conceptId,
+      ...(halted.operationId ? { operationId: halted.operationId } : {}) };
+  };
+  /** The end of a plan of which nothing was published. */
+  const nothing = async (failure: MemoryReviewFailure): Promise<MemoryReviewFailure> => {
+    await plan?.discard();
+    return !saved || save(null) ? failure : held('incomplete-plan', `${failure.reason}; its record could not be removed`, false);
+  };
+  const refused = (reason: string, okfyCode?: string, okfyMessage?: string): MemoryReviewFailure => {
+    const detail = okfyRefusalDetail(okfyCode);
+    const { path, base } = writes[index]!;
+    if (params.zeroEffectRefusal) {
+      params.zeroEffectRefusal.value = { conceptId: path, baseSha256: base, operationId: journal.ops[index]!.operationId,
+        ...(okfyCode ? { okfyCode } : {}), ...(okfyMessage ? { okfyMessage } : {}) };
+    }
+    return {
+      ok: false,
+      ...(options.native ? { nativeFailureCode: 'write-refused' as const, ...(detail ? { nativeFailureDetail: detail } : {}) } : {}),
+      ...(options.late && !options.native ? { lateFailureCode: `late-write-refused${detail ? `/${detail}` : ''}` } : {}),
+      reason,
+    };
+  };
+
+  /** Whether each write changed anything. */
+  const effects: boolean[] = [];
+  const unsent: { gate?: ReviewPreWriteRevalidation } = {};
+  let commit: string | null;
+  try {
+    if (!memory.openPlan) throw new Error('memory review cannot publish a plan');
+    plan = await memory.openPlan(journal.planId, journal.origin, journal.originStructured === true);
+    const stagedCore = () => coordinator.store.coreSnapshotOfFiles(
+      plan!.core.map(page => ({ relativePath: page.path, bytes: Buffer.from(page.content) })), dnaText);
+    if (stagedCore().sha256 !== before.sha256) throw new Error('the committed core is not the confirmed core');
+    for (; index < writes.length; index++) {
+      const write = writes[index]!;
+      const op = journal.ops[index]!;
+      if (index > 0) {
+        // The resident's own work goes first between two steps as well: what is staged is given up.
+        const gate = options.revalidateBeforeWrite?.(maxSafeSequence, sourceDigest, write.path);
+        if (gate && !gate.ok) return await nothing(revalidationRefused(gate, options.native !== undefined));
+        if (!sameWriter()) throw new Error('Memory Review client changed during its write plan');
+      }
+      // A page an earlier step of this plan changed (its links) is at the version that step gave it.
+      const staged = plan.version(write.path);
+      if (write.mode === 'delete' || write.mode === 'move') {
+        const base = staged ?? write.base;
+        const bases = write.mode === 'move' ? await plan.moveBases(write.path, base, write.destination!)
+          : await plan.deleteBases(write.path, base, write.replacedBy);
+        op.baseSha256 = base;
+        op.bases = bases;
+        op.requestSha256 = write.mode === 'move' ? reviewMoveRequestSha256(write.path, bases, write.destination!)
+          : reviewDeleteRequestSha256(write.path, bases, write.replacedBy);
+        effects.push(write.mode === 'move' ? await plan.move(write.path, bases, op.operationId, write.destination!)
+          : await plan.remove(write.path, bases, op.operationId, write.replacedBy));
+      } else {
+        let { content, base } = write;
+        if (write.mode === 'fold' && staged !== undefined && staged !== base) {
+          const now = await plan.show(write.path, { maxChars: 32_000 });
+          const folded = now.exists && !now.truncated && typeof now.content === 'string' && now.sha256 ? foldTimelineText(now.content) : null;
+          if (folded === null || !now.sha256) throw new Error(`${write.path} no longer reads as a timeline page to fold`);
+          [content, base] = [folded, now.sha256];
+          op.baseSha256 = base;
+          op.requestSha256 = digest(content);
+        }
+        effects.push(await plan.write(write.path, content, base, provenance, op.operationId,
+          options.native ? { branch: options.native.branch.name } : undefined, journal.origin, journal.originStructured === true));
+        if (write.path.startsWith('core/') && effects[index]) expected.set(`${write.path}.md`, plan.version(write.path)!);
+      }
+      if (!isExpected(stagedCore())) throw new Error('the staged core is not the confirmed core with this plan\'s writes');
+    }
+    index = 0;
+    if (!save(journal)) throw new Error('Memory Review write journal could not be saved before its publication');
+    saved = true;
+    const authorize = (): boolean => {
+      try {
+        const gate = (options.revalidateAtDispatch ?? options.revalidateBeforeWrite)?.(maxSafeSequence, sourceDigest, writes[0]!.path);
+        if (gate && !gate.ok) unsent.gate = gate;
+        else if (!sameWriter()) unsent.gate = { ok: false, reason: 'Memory Review client changed during its write plan' };
+        else if (coordinator.confirmedDiskCore().sha256 !== before.sha256) unsent.gate = { ok: false, reason: 'the core on disk is not the confirmed core any more' };
+      } catch (err) {
+        unsent.gate = { ok: false, reason: `Memory Review could not be revalidated before its publication: ${err}` };
+      }
+      return unsent.gate === undefined;
+    };
+    commit = (await plan.publish(authorize, () => {
+      journal.ops[0]!.status = 'in-flight';
+      if (!save(journal)) throw new Error('Memory Review write journal could not be saved with its attempt');
+    }))?.commit ?? null;
+  } catch (err) {
+    if (err instanceof OkfyWriteAmbiguousError) {
+      // The Host settles an interrupted publication itself; one that was answered and failed the Host's check is the operator's.
+      return held(err.answered ? 'credit-not-finalized' : 'uncertain-effect', String(err), true);
+    }
+    if (unsent.gate) return nothing(revalidationRefused(unsent.gate, options.native !== undefined));
+    if (err instanceof OkfyWriteRefusedError) return nothing(refused(err.message, err.okfyCode, err.okfyMessage));
+    const reason = err instanceof Error ? err.message : String(err);
+    return nothing(err instanceof OkfyDeleteRefusedError || err instanceof OkfyMoveRefusedError ? refused(reason) : preflightFailed(reason));
+  }
+
+  // Settled. The live core, as it is now, must be the staged one before anything is credited.
+  let live: CoreSnapshot | null = null;
+  try {
+    live = coordinator.loadDiskCore(dnaText);
+  } catch { /* unreadable: not the staged one */ }
+  if (!live || !isExpected(live)) {
+    const reason = 'Core snapshot does not match the published plan';
+    return commit === null ? nothing(preflightFailed(reason)) : held('credit-not-finalized', reason, true);
+  }
+  const done = { ok: true as const, reviewedThroughSequence: maxSafeSequence, reviewedCount: params.reviewedCount };
+  if (commit === null) {
+    // Every page is as the Review asked for already: no commit, and the credit of a no_change.
+    if (!save(null)) return held('incomplete-plan', 'the record of a plan without effect could not be removed', false);
+    return { ...done, pendingGeneration: coordinator.getPendingGeneration(), gitCommit: null,
+      confirmedWrites: { notesCreated: 0, notesUpdated: 0, coreCreated: 0, coreUpdated: 0 } };
+  }
+  const published = writes.filter((_, i) => effects[i]);
+  const count = (mode: ConfirmedReviewWrite['mode'], root: 'core/' | 'notes/') => published.filter(w => w.mode === mode && w.path.startsWith(root)).length;
+  const [notesDeleted, notesMoved, timelineFolded] = [count('delete', 'notes/'), count('move', 'notes/'), count('fold', 'notes/')];
+  // A fold marks a timeline page, and a page that was deleted or moved afterwards is not there.
+  const lastNote = published.filter(w => (w.mode === 'create' || w.mode === 'update') && w.path.startsWith('notes/') &&
+    plan!.version(w.path) !== 'absent').at(-1)?.path;
+  return {
+    ...done,
+    pendingGeneration: {
+      sharedNote: lastNote !== undefined ? { id: lastNote, sha256: plan.version(lastNote)! } : sharedNote,
+      ...params.nextGen,
+      gitCommit: commit,
+      coreSha256: live.sha256,
+      reviewedThroughSequence: maxSafeSequence,
+      createdAt: Date.now(),
+      provenance: [...(params.pending?.provenance ?? []), ...provenance],
+    },
+    gitCommit: commit,
+    confirmedWrites: { notesCreated: count('create', 'notes/'), notesUpdated: count('update', 'notes/'),
+      coreCreated: count('create', 'core/'), coreUpdated: count('update', 'core/'), ...(notesDeleted > 0 ? { notesDeleted } : {}),
+      ...(notesMoved > 0 ? { notesMoved } : {}), ...(timelineFolded > 0 ? { timelineFolded } : {}) },
+    confirmedPaths: published.map(w => w.mode === 'move'
+      ? { path: w.destination!, mode: 'move' as const, from: w.path, commit: commit! }
+      : { path: w.path, mode: w.mode, commit: commit! }),
   };
 }
 

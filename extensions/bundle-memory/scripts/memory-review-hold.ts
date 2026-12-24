@@ -154,6 +154,11 @@ export function renderHold(hold: MemoryReviewHoldWire): string[] {
       ? 'launched by this running Host process'
       : 'of another Host process: a dispatched operation without a commit cannot be settled'}`,
   );
+  if (hold.publication) {
+    const { attempt, phase, evidence, contradiction, locks } = hold.publication;
+    lines.push(`  publication        attempt ${shown(attempt)}, ${shown(phase, 16)}; evidence ${shown(evidence, 16)}${contradiction ? ` (${shown(contradiction, 64)})` : ''}`);
+    for (const lock of locks) lines.push(`  git lock left      ${shown(lock)}`);
+  }
   for (const op of hold.ops) {
     lines.push(`  op ${shown(op.operationId)}  ${shown(op.mode, 8)}  ${shown(op.status, 12)}  ${shown(op.conceptId)}`);
   }

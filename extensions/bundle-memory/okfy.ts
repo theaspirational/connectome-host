@@ -1,13 +1,11 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { mkdtempSync, rmSync } from 'node:fs';
-import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { lstatSync, mkdirSync } from 'node:fs';
 import { McplServerConnection, McplUnreapedLaunchError, type McplServerConfig } from '@animalabs/agent-framework';
 import { noteId } from './notes-scope.js';
 import {
-  AnswerCheckError, linkPublications, PUBLICATION_SCRATCH_ENV, type LedgerBeforeWrite, type PublicationClient,
-  type PublicationJournalSource,
+  linkPublications, PUBLICATION_SCRATCH_ENV, type LedgerBeforeWrite, type PublicationClient, type PublicationJournalSource,
 } from './publication-link.js';
+import { AnswerCheckError, type PublicationPlan, type StagedCorePage } from './publication-plan.js';
 import type { ReviewProvenanceEntry, SharedNote } from './types.js';
 import { compactReviewEvidenceRef, reviewProvenanceView, type ReviewEvidenceScope } from './review-provenance.js';
 import {
@@ -728,6 +726,72 @@ export function okfyTakesMove(tools: unknown): boolean {
   return actions.includes('move') && named('okfy_links') !== undefined;
 }
 
+/**
+ * `gitPublication`: one whole Review plan (publication-plan.ts). Its steps are staged, in order, in OKFy's private clone, and
+ * its reads see them; nothing is live before `publish` answered. Every step that fails throws OkfyWriteRefusedError (or the
+ * delete's or move's own refusal) and then nothing of the plan was published.
+ */
+export interface ReviewWritePlan {
+  /** Every core/ page after the steps so far. */
+  readonly core: readonly StagedCorePage[];
+  /** A page's sha256 (or `absent`) after the steps so far, or undefined: no step changed it. */
+  version(conceptId: string): string | undefined;
+  show(conceptId: string, options?: { maxChars?: number }): Promise<ReviewShowResult>;
+  deleteBases(id: string, base: string, replacedBy?: string): Promise<Record<string, string>>;
+  moveBases(id: string, base: string, destination: string): Promise<Record<string, string>>;
+  /** Each step answers whether it changed anything: false when its page is as requested already. */
+  write(
+    id: string, content: string, base: string, evidence: ReviewProvenanceEntry[], operationId: string,
+    scope?: ReviewEvidenceScope, origin?: ReviewWriteOrigin, structured?: boolean,
+  ): Promise<boolean>;
+  remove(id: string, bases: Record<string, string>, operationId: string, replacedBy?: string): Promise<boolean>;
+  move(id: string, bases: Record<string, string>, operationId: string, destination: string): Promise<boolean>;
+  /**
+   * Publish all of it as one commit (PublicationPlan.publish), after the wait for the memory ledger. Null: nothing to
+   * commit, every page ends as it began. OkfyWriteRefusedError: nothing was published. OkfyWriteAmbiguousError: not known.
+   */
+  publish(authorize: () => boolean, opened: () => void): Promise<{ commit: string } | null>;
+  /** Give up what is staged. Nothing to do once it was published. */
+  discard(): Promise<void>;
+}
+
+function reviewWritePlan(plan: PublicationPlan, ledgerBeforePublication: LedgerBeforeWrite): ReviewWritePlan {
+  const read: CallTool = (tool, input) => plan.read(tool, input);
+  const relocates = (id: string, bases: Record<string, string>, destination?: string) => {
+    if ([id, ...(destination !== undefined ? [destination] : [])].some(page => !writableMemoryId.test(page) || !page.startsWith('notes/')) ||
+        destination === id || !Object.hasOwn(bases, id)) throw new Error('Review may delete or move only a notes/ page');
+  };
+  return {
+    get core() { return plan.core; },
+    version: id => plan.version(id),
+    show: (id, options) => showMemory(read, id, options),
+    deleteBases: (id, base, replacedBy) => deleteBases(read, id, base, replacedBy),
+    moveBases: (id, base, destination) => moveBases(read, id, base, destination),
+    write: async (id, content, base, evidence, operationId, scope, origin, structured) => {
+      if (!writableMemoryId.test(id) || !content.trim()) throw new Error('Review needs a writable memory ID and nonempty body');
+      return (await plan.step('okfy_write', okfyWriteInput(operationId, id, content, base, evidence, scope, origin, structured), { [id]: base })).effect;
+    },
+    remove: async (id, bases, operationId, replacedBy) => {
+      relocates(id, bases, replacedBy);
+      return (await plan.step('okfy_reorganize', okfyDeleteInput(operationId, id, bases, replacedBy), bases)).effect;
+    },
+    move: async (id, bases, operationId, destination) => {
+      relocates(id, bases, destination);
+      return (await plan.step('okfy_reorganize', okfyMoveInput(operationId, id, bases, destination), bases)).effect;
+    },
+    publish: async (authorize, opened) => {
+      const stands = await ledgerBeforePublication();
+      if (stands !== null) throw new OkfyWriteRefusedError(plan.id, `the memory ledger stands against a publication (${stands}); nothing was sent`);
+      try {
+        return await plan.publish(authorize, opened);
+      } catch (err) {
+        throw err instanceof OkfyWriteRefusedError ? err : new OkfyWriteAmbiguousError(plan.id, err);
+      }
+    },
+    discard: () => plan.discard(),
+  };
+}
+
 export interface ReviewMemory {
   readNote(note: SharedNote): Promise<string>;
   /** `type: 'timeline'`: the Host's timeline records alone; without it they are left out (queryMemory). */
@@ -741,12 +805,11 @@ export interface ReviewMemory {
    * `scope`: Host-trusted provenance scope (the reviewed Chronicle branch) for the bounded ref.
    * `origin`: why the Review that makes this write started (write-origin.ts), as recorded with the operation.
    * `structured`: also send the record as OKFy's field `write_origin`, as recorded with the plan.
-   * `mayStillSend` (also of `remove` and `move`): with `publications`, asked right before the send, after the wait for
-   * the ledger (PublishingCall). Without them nothing is waited for, and it is not asked.
+   * A client with `publications` has no `write`, `remove` or `move` of its own: each is refused, and `openPlan` is the way.
    */
   write(
     id: string, content: string, base: string, evidence: ReviewProvenanceEntry[], operationId?: string,
-    scope?: ReviewEvidenceScope, origin?: ReviewWriteOrigin, structured?: boolean, mayStillSend?: () => boolean,
+    scope?: ReviewEvidenceScope, origin?: ReviewWriteOrigin, structured?: boolean,
   ): Promise<{ commit: string; sha256: string }>;
   /**
    * Whether this client's OKFy takes the structured `write_origin` of a write with this trigger. Asked once per
@@ -761,7 +824,7 @@ export interface ReviewMemory {
    */
   deleteBases?(id: string, base: string, replacedBy?: string, writtenFirst?: ReadonlySet<string>): Promise<Record<string, string>>;
   /** Delete a notes/ page (okfy_reorganize action "delete") with the recorded operation ID and bases. */
-  remove?(id: string, bases: Record<string, string>, operationId: string, replacedBy?: string, mayStillSend?: () => boolean): Promise<{ commit: string }>;
+  remove?(id: string, bases: Record<string, string>, operationId: string, replacedBy?: string): Promise<{ commit: string }>;
   /** Whether this client's OKFy can move a page (okfyTakesMove). Absent or false: no idle Review move. */
   takesMove?(): Promise<boolean>;
   /**
@@ -770,9 +833,11 @@ export interface ReviewMemory {
    */
   moveBases?(id: string, base: string, destination: string, writtenFirst?: ReadonlySet<string>): Promise<Record<string, string>>;
   /** Move a notes/ page to a new notes/ ID (okfy_reorganize action "move"); `sha256` is the new page's version. */
-  move?(id: string, bases: Record<string, string>, operationId: string, destination: string, mayStillSend?: () => boolean): Promise<{ commit: string; sha256: string }>;
+  move?(id: string, bases: Record<string, string>, operationId: string, destination: string): Promise<{ commit: string; sha256: string }>;
   /** `gitPublication`: every write of this client is published by Git refs (publication-link.ts). Absent: OKFy commits in place. */
   publications?: PublicationClient;
+  /** With `publications` only: the one way to change anything. `origin`, `structured`: as for `write`. Throws OkfyWriteRefusedError. */
+  openPlan?(planId: string, origin?: ReviewWriteOrigin, structured?: boolean): Promise<ReviewWritePlan>;
   /**
    * Close the client. Must resolve only once its OKFy process is confirmed
    * exited, and reject otherwise: reconciliation takes a resolved close as
@@ -784,34 +849,36 @@ export interface ReviewMemory {
 /** This client is owned by the review module, never registered in AF's
  * connector registry. It is not reachable by tool name (or a caller claim).
  * The closure only lends the bounded operations of the review runner.
- * `publications`: write only by Git refs, each attempt recorded there; the
- * child then gets a private scratch directory, removed once it has exited.
- * `ledgerBeforeWrite`: asked ahead of each such write. */
-export async function openReviewMemory(
-  config: McplServerConfig, publications?: PublicationJournalSource, ledgerBeforeWrite?: LedgerBeforeWrite,
-): Promise<ReviewMemory> {
+ * `publications`: write only by Git refs, one plan at a time. */
+export async function openReviewMemory(config: McplServerConfig, publications?: ReviewPublications): Promise<ReviewMemory> {
   if (!publications) return connectReviewMemory(config);
-  const scratch = mkdtempSync(join(tmpdir(), 'okfy-publication-'));
-  try {
-    const memory = await connectReviewMemory({
-      ...config, allowHostCommands: true, env: { ...config.env, [PUBLICATION_SCRATCH_ENV]: scratch },
-    }, publications, ledgerBeforeWrite);
-    return {
-      ...memory,
-      close: async () => {
-        await memory.close();
-        rmSync(scratch, { recursive: true, force: true });
-      },
-    };
-  } catch (error) {
-    rmSync(scratch, { recursive: true, force: true });
-    throw error;
+  const { scratch } = publications;
+  // Parents too: the session store may be new. An existing directory is taken as it is, or not at all.
+  mkdirSync(scratch, { recursive: true, mode: 0o700 });
+  const found = lstatSync(scratch);
+  if (!found.isDirectory() || found.uid !== process.getuid?.() || (found.mode & 0o7777) !== 0o700) {
+    throw new Error('the scratch directory of memory publications must be a directory of this user with mode 0700');
   }
+  return connectReviewMemory({
+    ...config, allowHostCommands: true, env: { ...config.env, [PUBLICATION_SCRATCH_ENV]: scratch },
+  }, publications);
 }
 
-async function connectReviewMemory(
-  config: McplServerConfig, publications?: PublicationJournalSource, ledgerBeforeWrite?: LedgerBeforeWrite,
-): Promise<ReviewMemory> {
+/** `gitPublication`: what a Review client needs to publish. */
+export interface ReviewPublications {
+  /** Where the attempts are recorded. */
+  journal: PublicationJournalSource;
+  /**
+   * OKFy's private directory for the clones of open plans: absolute, outside the bundle, made here with mode 0700 when it
+   * is not there. The same one after every restart, and never emptied here: a clone that a killed child left is removed by
+   * the next one, which proves that it is of this bundle and that nobody works in it.
+   */
+  scratch: string;
+  /** Asked ahead of each publication. */
+  ledgerBeforeWrite?: LedgerBeforeWrite;
+}
+
+async function connectReviewMemory(config: McplServerConfig, publications?: ReviewPublications): Promise<ReviewMemory> {
   let connection: McplServerConnection;
   try {
     connection = await McplServerConnection.connect(config, { version: '0.5.0' });
@@ -835,16 +902,25 @@ async function connectReviewMemory(
   });
   // With publications there is no other way to write: an OKFy without them is refused, never written to directly.
   const link = publications && linkPublications(connection, callAny,
-    listTools, publications, ledgerBeforeWrite);
-  const callWrite = (mayStillSend?: () => boolean): CallTool => link ? (tool, input) => link.write(tool, input, mayStillSend) : callTool;
+    listTools, publications?.journal, publications?.ledgerBeforeWrite);
+  const callWrite: CallTool = link
+    ? async (_tool, input) => { throw new OkfyWriteRefusedError(String(input.operation_id), 'over Git publication a change is a step of a plan; nothing was sent'); }
+    : callTool;
   return {
-    ...(link ? { publications: link.client } : {}),
+    ...(link ? {
+      publications: link.client,
+      openPlan: async (planId: string, origin?: ReviewWriteOrigin, structured = false): Promise<ReviewWritePlan> => {
+        const wire = structured ? reviewWriteWire(origin) : undefined;
+        return reviewWritePlan(await link.openPlan(planId, { actor: 'memory-review/1', ...(wire !== undefined ? { write_origin: wire } : {}) }),
+          link.ledgerBeforePublication);
+      },
+    } : {}),
     readNote: note => readSharedNote(callTool, note),
     query: (text, options) => queryMemory(callTool, text, options),
     show: (conceptId, options) => showMemory(callTool, conceptId, options),
     list: () => listMemory(callTool),
-    write: (id, content, base, evidence, operationId, scope, origin, structured, mayStillSend) =>
-      writeMemory(callWrite(mayStillSend), id, content, base, evidence, operationId, scope, origin, structured),
+    write: (id, content, base, evidence, operationId, scope, origin, structured) =>
+      writeMemory(callWrite, id, content, base, evidence, operationId, scope, origin, structured),
     // One `tools/list` per client, at the first plan that has an origin. A list that fails is not an answer
     // "yes": the write goes with the note alone, and the Review is not failed for a label.
     takesOrigin: (trigger) => listTools().catch(() => undefined)
@@ -852,11 +928,11 @@ async function connectReviewMemory(
     takesDelete: () => listTools().catch(() => undefined)
       .then(list => okfyTakesDelete(list)),
     deleteBases: (id, base, replacedBy, writtenFirst) => deleteBases(callTool, id, base, replacedBy, writtenFirst),
-    remove: (id, bases, operationId, replacedBy, mayStillSend) => deleteMemory(callWrite(mayStillSend), id, bases, operationId, replacedBy),
+    remove: (id, bases, operationId, replacedBy) => deleteMemory(callWrite, id, bases, operationId, replacedBy),
     takesMove: () => listTools().catch(() => undefined)
       .then(list => okfyTakesMove(list)),
     moveBases: (id, base, destination, writtenFirst) => moveBases(callTool, id, base, destination, writtenFirst),
-    move: (id, bases, operationId, destination, mayStillSend) => moveMemory(callWrite(mayStillSend), id, bases, operationId, destination),
+    move: (id, bases, operationId, destination) => moveMemory(callWrite, id, bases, operationId, destination),
     close: () => connection.close(),
   };
 }

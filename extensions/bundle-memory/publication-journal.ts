@@ -1,6 +1,6 @@
 /**
  * The Host's durable side of an OKFy publication (EQN70 A4): the `Host` of
- * OKFy's `publication.py` (112e89c3), kept in the resident's Chronicle store.
+ * OKFy's `publication.py` (213d8aee), kept in the resident's Chronicle store.
  *
  * Made only under the extension's `gitPublication` option (off by default). It
  * starts no process and reads no bundle; how an intent travels between OKFy and
@@ -21,8 +21,10 @@
  *
  * Order of use, for one attempt
  *
- *  1. `open(attempt, operationId)` before OKFy is asked. OKFy requires an
- *     attempt "which the Host already stored".
+ *  1. `open(attempt, planId)` while OKFy waits with the finished commit and the
+ *     writer lock (`okfy/publication-ready`), before the Host answers with the
+ *     attempt. One whole plan is one operation: its plan ID is the operation ID.
+ *     Without a stored attempt of a plan nothing of it was or can be published.
  *  2. `record(attempt, intent)` is `Host.record`. It returns only when the
  *     intent is on disk; if it throws, OKFy must be told so, and moves no ref.
  *     The later call with the outcome goes the same way.
@@ -46,6 +48,7 @@
  * path other than the branch ref, or a list of files. So `status` and `recover`
  * need the original request from the caller; it cannot be had from here.
  */
+import { createHash } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 import type { JsStore } from '@animalabs/chronicle';
 import { OPERATION_ID_RE } from './okfy.js';
@@ -60,10 +63,12 @@ export type PublicationOutcome =
 
 /** OKFy's intent, field for field. */
 export type PublicationIntent = {
-  version: 1;
+  /** 2: one intent for a whole plan. 1 (one for each write) is only read back: OKFy does not take it any more. */
+  version: 1 | 2;
   attempt: string;
+  /** The plan ID (version 1: the write's operation ID). */
   operation_id: string;
-  /** Digest of the canonical request. */
+  /** `planRequestSha256` (version 1: the digest of the one request). */
   request: string;
   ref: string;
   old: string;
@@ -107,6 +112,18 @@ export const PUBLICATION_CONTRADICTIONS = [
   'ambiguous-receipts', 'base-left-history', 'epoch-history-broken', 'outcome-changed',
 ] as const;
 export type PublicationContradiction = typeof PUBLICATION_CONTRADICTIONS[number];
+
+/**
+ * OKFy's request digest of a whole plan: the first base of each page a step of it changed, and the request of each such
+ * step in order, as the JSON Python writes (ASCII-escaped, keys sorted by code point, no spaces).
+ */
+export function planRequestSha256(bases: ReadonlyMap<string, string>, requests: readonly string[]): string {
+  const ascii = (text: string) => JSON.stringify(text)
+    .replace(/[\u007f-\uffff]/g, c => `\\u${c.charCodeAt(0).toString(16).padStart(4, '0')}`);
+  const pages = [...bases].sort(([a], [b]) => Buffer.compare(Buffer.from(a), Buffer.from(b)));
+  return createHash('sha256').update(`{"bases":{${pages.map(([id, base]) => `${ascii(id)}:${ascii(base)}`).join(',')}},` +
+    `"plan":[${requests.map(ascii).join(',')}]}`).digest('hex');
+}
 
 /** One Chronicle record. `plan` binds a result to the whole intent it belongs to. */
 type PublicationRecord =
@@ -156,7 +173,7 @@ function outcomeOf(v: Record<string, unknown>): PublicationOutcome {
 function readIntent(value: unknown): PublicationIntent {
   const v = shape(value, ['version', 'attempt', 'operation_id', 'request', 'ref', 'old', 'new', 'epoch',
     'memory', 'log', 'plan', 'phase', 'outcome']);
-  if (v.version !== 1) refuse('unsupported intent version');
+  if (v.version !== 1 && v.version !== 2) refuse('unsupported intent version');
   const epoch = shape(v.epoch, ['old', 'new']);
   const prefix = (raw: unknown): PublicationPrefix => {
     const p = shape(raw, ['length', 'sha256']);
@@ -164,7 +181,7 @@ function readIntent(value: unknown): PublicationIntent {
     return { length: p.length as number, sha256: text(p.sha256, SHA256_RE, 'digest') };
   };
   const intent: PublicationIntent = {
-    version: 1,
+    version: v.version as 1 | 2,
     attempt: text(v.attempt, OPERATION_ID_RE, 'attempt ID'),
     operation_id: text(v.operation_id, OPERATION_ID_RE, 'operation ID'),
     request: text(v.request, SHA256_RE, 'request digest'),
@@ -312,7 +329,10 @@ export class PublicationJournal {
     const intent = readIntent(value);
     if (intent.attempt !== attempt) refuse('the intent is for another attempt');
     const stored = this.attempts.get(attempt)?.intent;
-    if (!stored) return this.write({ kind: 'intent', intent });
+    if (!stored) {
+      if (intent.version !== 2) refuse('unsupported intent version');
+      return this.write({ kind: 'intent', intent });
+    }
     const { phase, outcome } = intent;
     if (!isDeepStrictEqual({ ...stored, phase, outcome }, intent)) refuse('the attempt already has another intent');
     // The same again (a repeated or still held status) is stored already: nothing is added.

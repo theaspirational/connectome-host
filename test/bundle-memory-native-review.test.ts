@@ -91,7 +91,7 @@ import { runMemoryReviewHoldCli } from '../extensions/bundle-memory/scripts/memo
 import { ordinaryMemoryTools } from '../extensions/bundle-memory/notes-scope.js';
 import { isolateMemoryTools } from '../extensions/bundle-memory/dispatch.js';
 import {
-  digest, openReviewMemory, OkfyDeleteRefusedError, OkfyMoveRefusedError, OkfyWriteAmbiguousError, OkfyWriteRefusedError, type ReviewMemory,
+  digest, openReviewMemory, OkfyDeleteRefusedError, OkfyMoveRefusedError, OkfyWriteAmbiguousError, OkfyWriteRefusedError, type ReviewWritePlan, type ReviewMemory,
 } from '../extensions/bundle-memory/okfy.js';
 import { provisionBundleMemory, type ProvisionResult } from '../extensions/bundle-memory/scripts/provision-bundle-memory.js';
 import { CodexSubscriptionAdapter } from '../src/codex-subscription-adapter.js';
@@ -11109,22 +11109,35 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
     for (const withdrawal of ['none', 'quiesce', 'over-budget turn'] as const) {
       test(`gitPublication, late Review: ${withdrawal === 'none' ? 'nothing happens' : withdrawal} while its first write waits for the memory ledger`, async () => {
         const { h, clock, gap } = await gapScene();
-        // The client stands in for the one of publication-link.ts: it waits, asks, and only then sends.
+        // The client stands in for the one of publication-link.ts: the plan is staged, waits for the ledger, asks, and only then is published.
         const { memory } = h.review;
-        const send = memory.write.bind(memory);
         const quiesced = h.coordinator.isHostQuiesced.bind(h.coordinator);
         const asked: boolean[] = [];
         let first = true;
         memory.publications = { supported: async () => true, lost: () => false } as unknown as NonNullable<typeof memory.publications>;
-        memory.write = async (...args) => {
-          await new Promise((r) => setTimeout(r, 50));
-          if (first && withdrawal === 'quiesce') h.coordinator.isHostQuiesced = () => true;
-          // What select() does for a turn whose window needs the Review slot.
-          if (first && withdrawal === 'over-budget turn') (h.strategy as unknown as { v1LateYield(): void }).v1LateYield();
-          first = false;
-          asked.push(args[8]!());
-          if (!asked.at(-1)) throw new OkfyWriteRefusedError(args[4]!, 'nothing was sent');
-          return send(...args);
+        memory.openPlan = async (planId) => {
+          const steps: Array<Parameters<ReviewWritePlan['write']>> = [];
+          const core = h.coordinator.confirmedDiskCore().files.map((f) => ({ path: f.relativePath, sha256: digest(f.content), content: f.content }));
+          return {
+            core, version: (id) => { const step = steps.findLast(([path]) => path === id); return step && digest(step[1]); },
+            show: async (id, options) => memory.show!(id, options),
+            deleteBases: async () => { throw new Error('unused'); }, moveBases: async () => { throw new Error('unused'); },
+            remove: async () => { throw new Error('unused'); }, move: async () => { throw new Error('unused'); },
+            write: async (...step) => { steps.push(step); return true; },
+            publish: async (authorize) => {
+              await new Promise((r) => setTimeout(r, 50));
+              if (first && withdrawal === 'quiesce') h.coordinator.isHostQuiesced = () => true;
+              // What select() does for a turn whose window needs the Review slot.
+              if (first && withdrawal === 'over-budget turn') (h.strategy as unknown as { v1LateYield(): void }).v1LateYield();
+              first = false;
+              asked.push(authorize());
+              if (!asked.at(-1)) throw new OkfyWriteRefusedError(planId, 'nothing was sent');
+              let done: { commit: string } | null = null;
+              for (const step of steps) done = await memory.write(...step);
+              return done;
+            },
+            discard: async () => {},
+          };
         };
         const LATER = CORRECTED + 'Before that Ada had named Tuesdays.\n';
         const before = h.review.writes.length;

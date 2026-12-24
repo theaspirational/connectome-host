@@ -73,6 +73,8 @@ export type MemoryReviewReconcileCode = keyof typeof MEMORY_REVIEW_RECONCILE_TEX
 
 export const MEMORY_REVIEW_OP_STATUSES = ['planned', 'in-flight', 'confirmed', 'refused', 'uncertain'] as const;
 export const MEMORY_REVIEW_OP_OUTCOMES = ['landed', 'not-landed', 'unclear', 'uncommitted', 'writer-unsettled', 'diverged'] as const;
+export const MEMORY_REVIEW_PUBLICATION_PHASES = ['opened', 'intent', 'pending', 'diverged', 'settled', 'fenced'] as const;
+export const MEMORY_REVIEW_PUBLICATION_EVIDENCE = ['not-asked', 'no-answer', 'mixed', 'uncertain', 'old-version'] as const;
 /** Bounds of one answer: holds listed, and operations shown per hold or result. */
 export const MEMORY_REVIEW_MAX_HOLDS = 16;
 export const MEMORY_REVIEW_MAX_OPS = 8;
@@ -99,6 +101,17 @@ export interface MemoryReviewHoldWire {
    * operation of it that has no commit cannot be settled (`writer-foreign`).
    */
   writerOfThisHost?: boolean;
+  /**
+   * gitPublication: the plan's one attempt while it is not settled, what OKFy last said of it (`mixed`: its evidence
+   * contradicts itself), and the leftover Git lock files it named, relative to the Git directory.
+   */
+  publication?: {
+    attempt: string;
+    phase: (typeof MEMORY_REVIEW_PUBLICATION_PHASES)[number];
+    evidence: (typeof MEMORY_REVIEW_PUBLICATION_EVIDENCE)[number];
+    contradiction?: string;
+    locks: string[];
+  };
   activeGeneration: string;
   pendingGeneration: string | null;
   reviewedThroughSequence: number;
@@ -171,6 +184,22 @@ function memoryReviewOps<K extends 'status' | 'recorded'>(
   return out;
 }
 
+/** The attempt of a hold in its exact shape, or nothing: it adds to the hold and is never needed to name it. */
+function memoryReviewPublication(value: unknown): Pick<MemoryReviewHoldWire, 'publication'> {
+  const v = memoryReviewRecord(value);
+  if (!v || typeof v.attempt !== 'string' || !MEMORY_REVIEW_UUID_RE.test(v.attempt) ||
+      !(MEMORY_REVIEW_PUBLICATION_PHASES as readonly unknown[]).includes(v.phase) ||
+      !(MEMORY_REVIEW_PUBLICATION_EVIDENCE as readonly unknown[]).includes(v.evidence) ||
+      !Array.isArray(v.locks)) return {};
+  type Publication = NonNullable<MemoryReviewHoldWire['publication']>;
+  return { publication: {
+    attempt: v.attempt, phase: v.phase as Publication['phase'], evidence: v.evidence as Publication['evidence'],
+    ...(typeof v.contradiction === 'string' && /^[a-z-]{1,64}$/.test(v.contradiction) ? { contradiction: v.contradiction } : {}),
+    locks: v.locks.filter((name): name is string => name === '(name not shown)' ||
+      (typeof name === 'string' && /^[A-Za-z0-9][A-Za-z0-9._/-]{0,199}\.lock$/.test(name))).slice(0, 8),
+  } };
+}
+
 /**
  * One hold as sent to an operator, rebuilt field by field from what the
  * strategy described. A hold that exists is always listed under the
@@ -214,6 +243,7 @@ function memoryReviewHoldWire(agentName: unknown, value: unknown): MemoryReviewH
     state: view.state,
     ...(view.blockedReason !== undefined ? { blockedReason: view.blockedReason as MemoryReviewHoldWire['blockedReason'] } : {}),
     writerOfThisHost: view.writerOfThisHost,
+    ...memoryReviewPublication(view.publication),
     ops: ops.map((op) => ({
       conceptId: op.conceptId as string,
       operationId: op.operationId as string,

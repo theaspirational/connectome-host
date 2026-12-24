@@ -17,10 +17,10 @@ import { isDeepStrictEqual } from 'node:util';
 import { inventoryDifference, MEMORY_LEDGER, orderCoreFiles, snapshot } from './bundle-store.js';
 import type { InitialBaselineState } from './initial-baseline.js';
 import { acceptInitialBaseline } from './initial-baseline.js';
-import { PublicationJournal, type PublicationContradiction } from './publication-journal.js';
+import { planRequestSha256, PublicationJournal, type PublicationAttempt, type PublicationContradiction } from './publication-journal.js';
 import {
-  epochFault, isLedgerMendable, ledgerFault, ledgerIsOf, missingProposalsText, reviewDivergedPublication, settlePublications,
-  type LedgerReconciliation, type PublicationLedger,
+  epochFault, isLedgerMendable, ledgerFault, ledgerIsOf, missingProposalsText, publicationEvidenceText, reviewDivergedPublication, settlePublications,
+  type LedgerReconciliation, type PublicationEvidence, type PublicationLedger,
 } from './publication-link.js';
 import type { JsStore } from '@animalabs/chronicle';
 import type { V1TimelineReadSource } from './timeline-read.js';
@@ -504,6 +504,18 @@ function exactKeys(value: object, required: readonly string[], optional: readonl
 function isPlainObject(value: unknown): value is Record<string, unknown> {
   return !!value && typeof value === 'object' && !Array.isArray(value);
 }
+
+/** Every attempt that can have published an operation of this plan: the plan's own, and in a record of an earlier Host each write's. */
+const attemptsOfPlan = (publications: PublicationJournal | null, journal: ReviewWriteJournal): PublicationAttempt[] =>
+  publications ? [journal.planId, ...journal.ops.map(op => op.operationId)].flatMap(id => publications.of(id)) : [];
+
+/**
+ * gitPublication: whether the plan is one whole publication (publication-plan.ts): it has the attempt of its plan ID, or it
+ * ended before that was opened and says of no operation that it was sent. Without an attempt nothing of it was published.
+ */
+const isWholePublication = (publications: PublicationJournal | null, journal: ReviewWriteJournal): boolean =>
+  publications !== null && (publications.of(journal.planId).length > 0 ||
+    (journal.ops.every(op => op.status === 'planned') && attemptsOfPlan(publications, journal).length === 0));
 
 /** The stretch a plan's Review was verified to have read, or null: then the plan is never credited (sourceSha256). */
 function verifiedSource(journal: ReviewWriteJournal | null | undefined): { fromSequence: Sequence; throughSequence: Sequence; sha256: string } | null {
@@ -4498,8 +4510,18 @@ export class BundleMemoryStrategy implements ContextStrategy {
       state: journal.state,
       ...(journal.blockedReason ? { blockedReason: journal.blockedReason } : {}),
       writerOfThisHost: this.coordinator.isOwnReviewWriter(journal.writer),
+      ...this.heldPublication(attemptsOfPlan(this.coordinator.publications, journal)),
       ops: journal.ops.map(op => ({ conceptId: op.conceptId, operationId: op.operationId, mode: op.mode, status: op.status })),
     };
+  }
+
+  /** What stands against the settlement of an attempt, for the operator's view of the hold. Nothing where it is settled. */
+  private heldPublication(attempts: readonly PublicationAttempt[]): Pick<ReviewWriteHoldView, 'publication'> {
+    const open = attempts.find(a => this.coordinator.publications?.held().some(held => held.attempt === a.attempt));
+    if (!open) return {};
+    const evidence = this.publicationEvidence.get(open.attempt);
+    return { publication: { attempt: open.attempt, phase: open.intent?.phase ?? 'opened', evidence: evidence?.state ?? 'not-asked',
+      ...(evidence?.contradiction ? { contradiction: evidence.contradiction } : {}), locks: evidence?.locks ?? [] } };
   }
 
   private async reconcileBoundWriteHold(
@@ -4572,10 +4594,11 @@ export class BundleMemoryStrategy implements ContextStrategy {
       }
     }
     /** What the recorded attempts prove of an operation beyond the commits. */
+    const whole = isWholePublication(publications, journal);
     const attempted = (operationId: string): 'never' | 'unclear' | null => {
-      const attempts = publications?.of(operationId) ?? [];
+      const attempts = publications?.of(whole ? journal.planId : operationId) ?? [];
       if (attempts.some(a => a.unclear !== undefined || contradicted.has(a.attempt))) return 'unclear';
-      return attempts.length > 0 && attempts.every(a => a.withdrawn || a.intent?.outcome === 'not-published') ? 'never' : null;
+      return (whole || attempts.length > 0) && attempts.every(a => a.withdrawn || a.intent?.outcome === 'not-published') ? 'never' : null;
     };
 
     const store = this.coordinator.store;
@@ -4585,6 +4608,8 @@ export class BundleMemoryStrategy implements ContextStrategy {
       landedCore: Map<string, string>;
       /** The commit of each landed operation, by its ID. */
       landed: Map<string, string>;
+      /** gitPublication: the landed operations whose page was as requested already, so that their commit did not change it. */
+      unchanged: Set<string>;
       lastCoreCommit: string | null;
       core: CoreSnapshot;
       /**
@@ -4609,11 +4634,42 @@ export class BundleMemoryStrategy implements ContextStrategy {
       const ops: Evidence['ops'] = [];
       const landedCore = new Map<string, string>();
       const landed = new Map<string, string>();
+      const unchanged = new Set<string>();
       /** Each landed core file's text before its write (null: the file did not exist). */
       const beforeImages = new Map<string, string | null>();
       let lastCoreCommit: string | null = null;
-      for (const op of journal.ops) {
+      // One commit has the whole plan or none of it. It must be the one the attempt announced, with exactly the steps that
+      // the Host had staged: the intent's request digest covers each of them, and so a step without a row is a no-op.
+      const plan = whole ? store.committedPlan(head, journal.planId, journal.ops.map(op => ({
+        conceptId: op.conceptId, baseSha256: op.baseSha256, pages: Object.keys(op.bases ?? { [op.conceptId]: op.baseSha256 }),
+        mayBeNoOp: op.mode === 'update' || op.mode === 'fold' }))) : null;
+      const announced = plan?.kind === 'committed' && publications!.of(journal.planId).some(a => a.intent?.new === plan.commit &&
+        a.intent.old === plan.parent && a.intent.request === planRequestSha256(plan.bases, plan.requests));
+      const planStands = plan?.kind === 'committed' && [...plan.versions].every(([id, version]) =>
+        store.committedFileDigest(head, `${id}.md`) === version && store.conceptFileDigest(id) === version);
+      for (const [i, op] of journal.ops.entries()) {
         const relativePath = `${op.conceptId}.md`;
+        if (plan) {
+          const never = attempted(op.operationId) === 'never';
+          let outcome: Evidence['ops'][number]['outcome'];
+          if (plan.kind === 'none') outcome = never ? 'not-landed' : 'diverged';
+          else if (plan.kind === 'invalid' || !announced || !planStands || (this.releasingPublications && never)) outcome = 'diverged';
+          else outcome = 'landed';
+          if (attempted(op.operationId) === 'unclear' && (outcome === 'landed' ||
+              store.conceptFileDigest(op.conceptId) === store.committedFileDigest(head, relativePath))) outcome = 'unclear';
+          if (outcome === 'landed' && plan.kind === 'committed') {
+            landed.set(op.operationId, plan.commit);
+            const version = plan.steps[i]!;
+            if (version === null) unchanged.add(op.operationId);
+            else if (op.conceptId.startsWith('core/')) {
+              landedCore.set(relativePath, version);
+              beforeImages.set(relativePath, store.committedFileText(plan.parent, relativePath));
+              lastCoreCommit = plan.commit;
+            }
+          }
+          ops.push({ conceptId: op.conceptId, operationId: op.operationId, recorded: op.status, outcome });
+          continue;
+        }
         // A delete's commit also rewrote the links of the other pages it named a base for.
         const committed = store.committedDirectWrite(head, op.operationId, op.conceptId,
           op.mode === 'delete' || op.mode === 'move' ? Object.keys(op.bases ?? {}).filter(id => id !== op.conceptId).sort() : []);
@@ -4670,7 +4726,7 @@ export class BundleMemoryStrategy implements ContextStrategy {
       }
       const coreBefore = snapshot(orderCoreFiles(beforeFiles));
       if (store.gitHead() !== head) throw new Error('the bundle HEAD moved while evidence was read');
-      return { head, ops, landedCore, landed, lastCoreCommit, core, coreBefore, coreCommitted, ledger };
+      return { head, ops, landedCore, landed, unchanged, lastCoreCommit, core, coreBefore, coreCommitted, ledger };
     };
 
     /** `capture`, for gitPublication over a fresh answer of OKFy. */
@@ -4783,16 +4839,16 @@ export class BundleMemoryStrategy implements ContextStrategy {
     const unclear = ops.some(op => op.outcome === 'unclear');
     if (unclear || contradicted.size > 0) {
       // Nobody knows what became of the write, so what main holds now is checked afresh before anything may follow it.
-      const attempts = [...contradicted.keys(), ...journal.ops.flatMap(op => publications!.of(op.operationId))
+      const attempts = [...contradicted.keys(), ...attemptsOfPlan(publications, journal)
         .filter(a => a.unclear !== undefined).map(a => a.attempt)];
       const refused = this.mainFault(evidence.head, attempts, next, answered);
       if (refused !== null) return failed('main-not-validated', refused, report);
-      const planned = new Set(journal.ops.map(op => op.operationId));
+      const planned = new Set([journal.planId, ...journal.ops.map(op => op.operationId)]);
       next = this.withUnclearGap(next, Math.max(unclear ? journal.proposedThroughSequence : 0,
         this.openedBefore([...contradicted.keys()].filter(a => !planned.has(publications!.get(a)!.operationId)))));
     }
     // One state write takes the plan off the record and credits it, so it can be credited once at most.
-    const credit = contradicted.size === 0 ? this.publishedCredit(journal, evidence.landed) : null;
+    const credit = contradicted.size === 0 ? this.publishedCredit(journal, evidence.landed, evidence.unchanged) : null;
     if (credit) next = this.withV1Timeline(next, [credit]);
     try {
       for (const [attempt, reason] of contradicted) publications!.unclear(attempt, reason);
@@ -4852,7 +4908,7 @@ export class BundleMemoryStrategy implements ContextStrategy {
    * publications were not settled, or null. It is the entry a late Review of that gap would leave, without a
    * second Review, and like one it moves no frontier. Only where all of this is exact:
    *
-   *  - every write of the plan landed, each by the commit its own settled publication names; a plan with one that
+   *  - every write of the plan landed, by the commit its settled publication names; a plan with one that
    *    did not, and one whose confirmed writes the Host itself refused to credit, never;
    *  - the plan has the verified digest of the rows its Review read, and the stored rows are still those;
    *  - exactly that stretch is a recorded gap, and no Review has answered for it.
@@ -4860,7 +4916,7 @@ export class BundleMemoryStrategy implements ContextStrategy {
    * Without a gap of it the stretch is still open, and the next Review reads it as before.
    */
   private publishedCredit(
-    journal: ReviewWriteJournal, landed: ReadonlyMap<string, string>,
+    journal: ReviewWriteJournal, landed: ReadonlyMap<string, string>, unchanged: ReadonlySet<string> = new Set(),
   ): Omit<V1TimelineCredited, 'version' | 'ordinal'> | null {
     const publications = this.coordinator.publications;
     const source = verifiedSource(journal);
@@ -4871,7 +4927,7 @@ export class BundleMemoryStrategy implements ContextStrategy {
     const { fromSequence, throughSequence } = source;
     const published = journal.ops.every((op) => {
       const commit = landed.get(op.operationId);
-      return commit !== undefined && publications.of(op.operationId).some((a) =>
+      return commit !== undefined && attemptsOfPlan(publications, journal).some((a) =>
         !a.unclear && a.intent?.outcome === 'published' && a.intent.phase === 'settled' && a.intent.new === commit);
     });
     if (!published) return null;
@@ -4895,7 +4951,7 @@ export class BundleMemoryStrategy implements ContextStrategy {
       summary: `The Review of [h${gap.ordinal}] was interrupted while its writes were published; all of them are proven published. ` +
         'Its own summary and handoff were not kept.',
       handoff: null,
-      writes: journal.ops.map((op) => ({ path: op.mode === 'move' ? op.destination! : op.conceptId, mode: op.mode,
+      writes: journal.ops.filter(op => !unchanged.has(op.operationId)).map((op) => ({ path: op.mode === 'move' ? op.destination! : op.conceptId, mode: op.mode,
         ...(op.mode === 'move' ? { from: op.conceptId } : {}), commit: landed.get(op.operationId)! })),
       // No model: the plan does not record which one read the stretch.
       late: { gap: gap.ordinal, settled: true },
@@ -4906,7 +4962,7 @@ export class BundleMemoryStrategy implements ContextStrategy {
   private async settleStoredPublications(journal: PublicationJournal): Promise<Map<string, PublicationContradiction>> {
     if (!this.coordinator.reviewMemory) await this.coordinator.reopenReviewWriter();
     const client = this.coordinator.reviewMemory?.publications;
-    return client ? settlePublications(journal, client) : new Map();
+    return client ? settlePublications(journal, client, this.publicationEvidence) : new Map();
   }
 
   /**
@@ -5016,10 +5072,10 @@ export class BundleMemoryStrategy implements ContextStrategy {
   }
 
   /**
-   * gitPublication, ahead of every write, also within a running Review: another OKFy client may have been killed in the
-   * middle of a row since the last look, and a write that meets such a ledger costs its plan. A client that is only busy
-   * with the ledger is waited for, up to LEDGER_BUSY_WAIT_MS. Null: the write may go, if the pass
-   * still may (its gate is asked again after this, right before the send). Otherwise nothing is sent, and the look after
+   * gitPublication, ahead of every publication, also within a running Review: another OKFy client may have been killed in the
+   * middle of a row since the last look, and a plan that meets such a ledger is refused. A client that is only busy
+   * with the ledger is waited for, up to LEDGER_BUSY_WAIT_MS. Null: the plan may go, if the pass
+   * still may (its gate is asked again after this, when OKFy is ready). Otherwise nothing is sent, and the look after
    * the pass holds it and goes on.
    */
   private async ledgerBeforeWrite(): Promise<PublicationHoldCode | null> {
@@ -5094,6 +5150,9 @@ export class BundleMemoryStrategy implements ContextStrategy {
   private releasingPublications: Promise<void> | null = null;
   private publicationRetry = { at: 0, delayMs: PUBLICATION_RETRY_MS };
   private publicationsHeldCode: string | null = null;
+  /** What OKFy last said of each attempt that is not settled. In this process only; it is asked again at each look. */
+  private readonly publicationEvidence = new Map<string, PublicationEvidence>();
+  private publicationEvidenceTold = '';
   /** Stops lifted in a row; when the next may be; the latest attempt at the last one. */
   private publicationRepeats: { count: number; at: number; last: string | null } = { count: 0, at: 0, last: null };
   /** When a lost Review client may be replaced again. */
@@ -5116,10 +5175,14 @@ export class BundleMemoryStrategy implements ContextStrategy {
     });
   }
 
+  private publicationEvidenceShown(): string {
+    return [...this.publicationEvidence].map(([attempt, found]) => `Attempt ${attempt}: ${publicationEvidenceText(found)}. `).join('');
+  }
+
   /** Why Review is stopped, for a refused start. */
   private reviewStopText(stop: UnreconciledReviewWrite): string {
     return stop.publication
-      ? `${stop.publication}: ${publicationHoldText(stop.publication)}`
+      ? `${stop.publication}: ${publicationHoldText(stop.publication)}. ${this.publicationEvidenceShown()}`.trimEnd()
       : `ambiguous OKFy write outcome for ${stop.conceptId}${stop.operationId ? ` (op=${stop.operationId})` : ''}; ` +
         'reconcile bundle before restart';
   }
@@ -5161,10 +5224,12 @@ export class BundleMemoryStrategy implements ContextStrategy {
         this.publicationRetry = { at: this.now() + delayMs, delayMs: Math.min(delayMs * 2, MAX_PUBLICATION_RETRY_MS) };
         // An operator's reconciliation is at work, and says itself how it ends.
         if (code === 'already-running') return;
-        if (code !== this.publicationsHeldCode) {
+        const evidence = this.publicationEvidenceShown();
+        if (code !== this.publicationsHeldCode || evidence !== this.publicationEvidenceTold) {
           this.coordinator.notice('bundle-publication-held',
-            `Memory Review writes stay stopped (${code}): ${publicationHoldText(code)}. Ordinary turns continue`);
+            `Memory Review writes stay stopped (${code}): ${publicationHoldText(code)}. ${evidence}Ordinary turns continue`);
         }
+        this.publicationEvidenceTold = evidence;
       }
       this.publicationsHeldCode = code;
     }).finally(() => { this.releasingPublications = null; });
@@ -5202,8 +5267,9 @@ export class BundleMemoryStrategy implements ContextStrategy {
     if (!read.ok) return 'operator';
     const { ops, blockedReason } = read.journal;
     const dispatched = (status: ReviewWriteOpStatus) => status !== 'planned' && status !== 'refused';
-    if (ops.some(op => dispatched(op.status) && journal.of(op.operationId).length === 0)) return 'operator';
-    const attempts = ops.flatMap(op => journal.of(op.operationId));
+    const attempts = attemptsOfPlan(journal, read.journal);
+    const whole = isWholePublication(journal, read.journal);
+    if (!whole && ops.some(op => dispatched(op.status) && journal.of(op.operationId).length === 0)) return 'operator';
     if (attempts.some(a => a.because === 'uncertain')) return 'okfy-uncertain';
     // OKFy met an unreadable row before it planned anything. That is no effect of this write, but it says nothing about
     // another one: a plan that announced any publication stays for the operator. `reconcileWriteHold` proves the rest.
@@ -5211,7 +5277,7 @@ export class BundleMemoryStrategy implements ContextStrategy {
     // OKFy answered, and what the Host checked afterwards failed: nothing was interrupted (also where only this
     // process knows it, because the blocked record could not be saved).
     if ([blockedReason, this.coordinator.getUnreconciledWrite()?.cause].includes('credit-not-finalized')) return 'operator';
-    if (blockedReason === 'incomplete-plan') {
+    if (blockedReason === 'incomplete-plan' && !whole) {
       // Stopped by a refusal or a gate. An interruption only if the attempt itself was lost or fenced, or was not sent
       // because of what another interrupted client left in the ledger.
       const last = journal.of(openReviewWriteOperation(read.journal).operationId).at(-1);

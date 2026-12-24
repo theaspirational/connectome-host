@@ -2186,6 +2186,16 @@ export interface ReviewWriteHoldView {
   blockedReason?: ReviewWriteHoldReason;
   /** True when the plan's writer was launched by this running Host process (the only writer it can fence). */
   writerOfThisHost?: boolean;
+  /** gitPublication: the plan's attempt while it is not settled, with what OKFy last said of it (closed values and plain lock file names). */
+  publication?: {
+    attempt: string;
+    /** `opened`: no intent was announced. */
+    phase: 'opened' | 'intent' | 'pending' | 'diverged' | 'settled' | 'fenced';
+    evidence: 'not-asked' | 'no-answer' | 'mixed' | 'uncertain';
+    contradiction?: string;
+    /** Leftover Git lock files, relative to the Git directory. The Host removes none. */
+    locks: string[];
+  };
   activeGeneration: `gen.${number}`;
   pendingGeneration: `gen.${number}` | null;
   reviewedThroughSequence: Sequence;

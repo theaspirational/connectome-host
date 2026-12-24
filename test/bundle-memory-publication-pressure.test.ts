@@ -2,24 +2,22 @@
 // settled, and a later proof of it credits exactly its own stretch, once.
 //
 // A real framework, its budget hold and its own maintenance, a real Chronicle store that is reopened, a real Git bundle,
-// and a scripted provider. The Review client is scripted here: it keeps the publication contract (publication-link.ts)
-// over plain Git, and `okfy.locked` stands for another writer that holds OKFy's review lock. Fictional data only.
+// and a scripted provider. The OKFy child is scripted (fixtures/okfy-plan-stdio.py): it keeps the plan contract
+// (publication-plan.ts) over plain Git, and `okfy.locked` stands for another writer that holds OKFy's review lock. Fictional data only.
 import { extensionRequestHooks } from './bundle-memory-host.js';
 import { afterEach, beforeEach, describe, expect, test } from 'bun:test';
 import { execFileSync } from 'node:child_process';
-import { createHash, randomUUID } from 'node:crypto';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { dirname, join } from 'node:path';
+import { join } from 'node:path';
 import { AgentFramework, type Module, type ProcessEvent } from '@animalabs/agent-framework';
 import { Membrane, type ProviderAdapter, type ProviderRequest, type ProviderResponse } from '@animalabs/membrane';
 import { BundleMemoryCoordinator } from '../extensions/bundle-memory/coordinator.js';
 import { readDnaManifest } from '../extensions/bundle-memory/dna-manifest.js';
 import { BundleMemoryModule } from '../extensions/bundle-memory/module.js';
-import { digest, OkfyWriteAmbiguousError, type ReviewMemory } from '../extensions/bundle-memory/okfy.js';
+import { openReviewMemory } from '../extensions/bundle-memory/okfy.js';
 import { estimateNativeRequestTokens } from '../extensions/bundle-memory/native-review.js';
 import { REVIEW_WRITE_UNCERTAIN_CLEAR_KIND, reviewPassNotice, reviewPassText } from '../extensions/bundle-memory/notices/review-pass-notice.js';
-import type { PublicationIntent } from '../extensions/bundle-memory/publication-journal.js';
 import { readReviewWriteJournal, BundleMemoryStrategy } from '../extensions/bundle-memory/strategy.js';
 import { resolveBundleMemoryConfig, type ReviewWriteJournal, type V1TimelineCredited } from '../extensions/bundle-memory/types.js';
 import { readV1Timeline } from '../extensions/bundle-memory/timeline-read.js';
@@ -34,7 +32,6 @@ import { validateRecipe } from '../src/recipe.js';
 
 const AGENT = 'Synthetic';
 const FAILED = 'bundle-native-review-failed';
-const EMPTY = createHash('sha256').digest('hex');
 const page = (body: string) => `---\ntype: Memory\ntitle: Synthetic\ndescription: Synthetic.\n---\n${body}\n`;
 /** About 38k tokens each as a request: two of them are over the 70k admission of a 100k context limit, one is well inside. */
 const long = (mark: string, chars = 110_000) => `${mark}: ` + 'the fictional team moved the weekly meeting to the north room. '.repeat(6_000).slice(0, chars);
@@ -43,85 +40,25 @@ let root: string;
 let bundle: string;
 let clock = 0;
 const open: Array<() => Promise<void>> = [];
+const gitEnv = () => ({ PATH: '/usr/bin:/bin', HOME: root, LANG: 'C.UTF-8', PYTHONDONTWRITEBYTECODE: '1', GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null',
+  GIT_AUTHOR_NAME: 'Fixture', GIT_AUTHOR_EMAIL: 'fixture@example.invalid', GIT_COMMITTER_NAME: 'Fixture', GIT_COMMITTER_EMAIL: 'fixture@example.invalid' });
 const git = (args: string[], input?: string) => execFileSync('git', ['-C', bundle, ...args], { encoding: 'utf8', input,
-  env: { PATH: '/usr/bin:/bin', HOME: root, GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null', GIT_AUTHOR_NAME: 'Fixture',
-    GIT_AUTHOR_EMAIL: 'fixture@example.invalid', GIT_COMMITTER_NAME: 'Fixture', GIT_COMMITTER_EMAIL: 'fixture@example.invalid' },
-  stdio: ['pipe', 'pipe', 'pipe'] }).trim();
+  env: gitEnv(), stdio: ['pipe', 'pipe', 'pipe'] }).trim();
 const commits = () => Number(git(['rev-list', '--count', 'main']));
 
 /** Outlives a Host start, as the bundle and OKFy's lock do. */
 const okfy = {
-  /** One entry a write: where it is interrupted, or null. */
-  faults: [] as Array<'before-refs' | 'after-refs' | null>,
-  locked: false,
-  writes: 0,
+  /** One entry a publication: where it is interrupted, or null. */
+  set faults(next: Array<'before-refs' | 'after-refs' | null>) { writeFileSync(join(root, 'faults'), JSON.stringify(next)); },
+  set locked(on: boolean) { if (on) writeFileSync(join(root, 'locked'), ''); else rmSync(join(root, 'locked'), { force: true }); },
+  /** How many plans OKFy was asked to publish. */
+  get writes() { return readFileSync(join(root, 'calls'), 'utf8').split('\n').filter(line => line.includes('"okfy_plan_publish"')).length; },
 };
 
-function reviewClient(coordinator: BundleMemoryCoordinator): ReviewMemory {
-  let lost = false;
-  const file = (id: string) => join(bundle, `${id}.md`);
-  const settle = (intent: PublicationIntent): PublicationIntent => ({ ...intent, phase: 'settled', outcome: 'published' });
-  return {
-    readNote: async () => '', takesOrigin: async () => false, takesDelete: async () => false, takesMove: async () => false,
-    query: async query => ({ query, results: [], omitted: [] }),
-    show: async id => existsSync(file(id))
-      ? { id, exists: true, content: readFileSync(file(id), 'utf8'), sha256: digest(readFileSync(file(id), 'utf8')), truncated: false }
-      : { id, exists: false },
-    write: async (id, content, base, _evidence, operationId) => {
-      okfy.writes++;
-      const journal = coordinator.publications!;
-      const attempt = randomUUID();
-      journal.open(attempt, operationId!);
-      const old = git(['rev-parse', 'main']);
-      const row = JSON.stringify({ event: 'accept', origin: 'agent-direct', target: id,
-        base_sha256: base === 'absent' ? null : base, receipt: { id: operationId, sha256: digest(content) } }) + '\n';
-      const ledger = readFileSync(join(bundle, 'meta/memory.jsonl'), 'utf8');
-      const log = readFileSync(join(bundle, 'log.md'), 'utf8');
-      const files: Array<[string, string]> = [[`${id}.md`, content], ['meta/memory.jsonl', ledger + row], ['log.md', `${log}- ${id}\n`]];
-      // The commit exists before any ref or file moves, as in OKFy.
-      for (const [path, text] of files) git(['update-index', '--add', '--cacheinfo', `100644,${git(['hash-object', '-w', '--stdin'], text)},${path}`]);
-      const commit = git(['commit-tree', git(['write-tree']), '-p', old, '-m', `okfy publish\n\nOkfy-Operation: ${operationId}`]);
-      const oid = (n: string) => n.repeat(40);
-      const intent: PublicationIntent = { version: 1, attempt, operation_id: operationId!, request: digest(content), ref: 'refs/heads/main',
-        old, new: commit, epoch: { old: oid('1'), new: oid('2') }, memory: { length: Buffer.byteLength(ledger), sha256: digest(ledger) },
-        log: { length: Buffer.byteLength(log), sha256: digest(log) }, plan: digest(attempt), phase: 'intent', outcome: 'unknown' };
-      journal.record(attempt, intent);
-      const fault = okfy.faults.shift() ?? null;
-      const gone = () => { lost = true; return new OkfyWriteAmbiguousError(operationId!, 'fixture: the child ended'); };
-      if (fault === 'before-refs') {
-        git(['read-tree', old]);
-        throw gone();
-      }
-      for (const [path, text] of files) {
-        mkdirSync(dirname(join(bundle, path)), { recursive: true });
-        writeFileSync(join(bundle, path), text);
-      }
-      git(['update-ref', 'refs/heads/main', commit, old]);
-      if (fault === 'after-refs') throw gone();
-      journal.record(attempt, settle(intent));
-      return { commit, sha256: digest(content) };
-    },
-    publications: {
-      supported: async () => true,
-      lost: () => lost,
-      recover: async intent => {
-        if (okfy.locked) return { error: 'E_MEMORY_UNCERTAIN', operation_id: intent.operation_id, message: 'fixture: another writer holds the review lock' };
-        const landed = git(['rev-list', '--first-parent', 'main']).split('\n').includes(intent.new);
-        return landed ? { outcome: 'published', intent: settle(intent) }
-          : { outcome: 'not-published', intent: { ...intent, phase: 'fenced', outcome: 'not-published' } };
-      },
-      ledger: async () => {
-        const bytes = readFileSync(join(bundle, 'meta/memory.jsonl'));
-        const all = { length: bytes.length, sha256: bytes.length ? createHash('sha256').update(bytes).digest('hex') : EMPTY };
-        return { version: 1, path: 'meta/memory.jsonl', state: 'valid', reason: null, head: git(['rev-parse', 'main']), file: all, committed: all,
-          pending: { length: 0, sha256: EMPTY, rows: 0 }, torn: null };
-      },
-      // Nothing here ends a ledger in the middle of a row: there is never anything to settle in it.
-      reconcile: async expected => expected.head === git(['rev-parse', 'main']) ? { effect: 'unchanged', ledger: expected, missingProposals: [] } : 'refused',
-    },
-    close: async () => {},
-  };
-}
+const reviewClient = (coordinator: BundleMemoryCoordinator) => openReviewMemory({
+  id: 'memory', command: '/usr/bin/python3', args: ['-B', join(import.meta.dir, 'fixtures/okfy-plan-stdio.py'), 'serve', bundle],
+  env: { ...gitEnv(), FAULTS: join(root, 'faults'), LOCKED: join(root, 'locked'), CALLS: join(root, 'calls') }, requestTimeoutMs: 30_000,
+}, { journal: () => coordinator.publications, scratch: join(root, 'scratch'), ledgerBeforeWrite: async () => await coordinator.ledgerBeforeWrite?.() ?? null });
 
 /** Ordinary turns answer 'Acknowledged.'; a private Review round takes the next scripted reply. */
 class Scripted implements ProviderAdapter, DeclaresPrivateCompletionEvidence {
@@ -227,6 +164,14 @@ async function boot(nativeReview: Record<string, unknown> = {}) {
 }
 type Host = Awaited<ReturnType<typeof boot>>;
 
+/** One explicit Review, asked again while maintenance is assessing one of its own. */
+async function reviews(h: Host) {
+  for (;;) {
+    const outcome = await h.strategy.triggerMemoryReview();
+    if (outcome.ok || !outcome.reason.includes('another native assessment is in progress')) return outcome;
+    await Bun.sleep(10);
+  }
+}
 /** Many maintenance passes at the present time, and as many after every pause of the Host is over. */
 async function passes() {
   await Bun.sleep(100);
@@ -239,11 +184,11 @@ async function settles(h: Host) {
   await until(() => !h.held(), 'the stop was lifted', () => { clock += 1_000; });
 }
 /** The first long exchange, then a wake that does not fit beside it: the pressure Review's publication is interrupted. */
-async function interrupted(h: Host, faults: typeof okfy.faults, ids = ['notes/a']) {
+async function interrupted(h: Host, faults: Array<'before-refs' | 'after-refs' | null>, ids = ['notes/a']) {
   await h.say(long('HISTORY'));
   const reply = h.cm.getAllMessages().at(-1)!;
   okfy.locked = true;
-  okfy.faults.push(...faults);
+  okfy.faults = faults;
   h.adapter.creates(...ids);
   await h.say(long('WAKE'));
   return { from: h.row('HISTORY').sequence, through: reply.sequence };
@@ -253,9 +198,9 @@ const planOf = (h: Host) => h.strategy.getReviewWriteHold() as ReviewWriteJourna
 
 beforeEach(() => {
   clock = 0;
-  Object.assign(okfy, { faults: [], locked: false, writes: 0 });
   root = realpathSync(mkdtempSync(join(tmpdir(), 'bm-publication-pressure-')));
   bundle = join(root, 'bundle');
+  writeFileSync(join(root, 'calls'), '');
   for (const dir of ['dna', 'core', 'notes', 'meta']) mkdirSync(join(bundle, dir), { recursive: true });
   writeFileSync(join(bundle, 'dna/10-fixture.md'), 'Synthetic DNA.\n');
   writeFileSync(join(bundle, 'core/standing.md'), page('A fictional test team.'));
@@ -355,9 +300,9 @@ describe('gitPublication under context pressure', () => {
     await h.say(long('HISTORY'));
     const through = h.cm.getAllMessages().at(-1)!.sequence;
     okfy.locked = true;
-    okfy.faults.push('after-refs');
+    okfy.faults = ['after-refs'];
     h.adapter.creates('notes/a');
-    expect(await h.strategy.triggerMemoryReview()).toMatchObject({ ok: false, writeOutcome: 'unknown' });
+    expect(await reviews(h)).toMatchObject({ ok: false, writeOutcome: 'unknown' });
     for (const n of [1, 2, 3]) await h.say(`SMALL-${n}: still room.`);
     await passes();
     expect([h.held(), h.strategy.getAnchor(), h.gaps().length, h.timeline().length]).toEqual([true, 0, 0, 0]);
@@ -376,23 +321,55 @@ describe('gitPublication under context pressure', () => {
     expect(h.errors).toEqual([]);
   }, 60_000);
 
+  for (const at of ['the start of the Host', 'the next Review']) {
+    test(`recovered at ${at}, with proposals pending and no operator: the next Review writes something else`, async () => {
+      let h = await boot({ v1AutoStart: false, v1Timeline: false });
+      await h.say('HISTORY: a fictional day.');
+      const row = `${JSON.stringify({ event: 'proposal', id: 'pending-one' })}\n`;
+      appendFileSync(join(bundle, 'meta/memory.jsonl'), row);
+      okfy.locked = true;
+      okfy.faults = ['after-refs'];
+      h.adapter.creates('notes/a');
+      expect(await reviews(h)).toMatchObject({ ok: false, writeOutcome: 'unknown' });
+      await h.stop();
+      const landed = git(['rev-parse', 'main']);
+      if (at === 'the start of the Host') okfy.locked = false;
+      h = await boot({ v1AutoStart: false, v1Timeline: false });
+      if (at === 'the next Review') {
+        // The look at the start met the lock, and its pause is not over: time stands still here.
+        await until(() => h.notices.some(n => n.kind === 'bundle-publication-held'), 'the first look ended');
+        expect([h.held(), h.journal.outstanding().length]).toEqual([true, 1]);
+        okfy.locked = false;
+      } else {
+        await until(() => !h.held(), 'the stop was lifted at the start');
+        expect([h.adapter.reviews, okfy.writes, existsSync(join(bundle, 'notes/a.md'))]).toEqual([0, 1, true]);
+      }
+      h.adapter.creates('notes/b');
+      expect(await reviews(h)).toMatchObject({ ok: true, gitCommit: git(['rev-parse', 'main']) });
+      expect([git(['rev-parse', 'main^']), commits(), okfy.writes, h.held()]).toEqual([landed, 3, 2, false]);
+      expect(readFileSync(join(bundle, 'meta/memory.jsonl'), 'utf8').endsWith(row)).toBe(true);
+      expect(h.notices.filter(n => n.kind === REVIEW_WRITE_UNCERTAIN_CLEAR_KIND).map(n => n.data)).toMatchObject([{ byHost: true }]);
+    }, 60_000);
+  }
+
   test('settled before any pressure: no gap, so no credit; the stretch is still open', async () => {
     const h = await boot();
     await h.say(long('HISTORY'));
-    okfy.faults.push('after-refs');
+    okfy.faults = ['after-refs'];
     h.adapter.creates('notes/a');
-    await h.strategy.triggerMemoryReview();
+    await reviews(h);
     await settles(h);
     expect([h.strategy.getReviewedThroughSequence(), h.gaps().length, h.timeline().length, h.strategy.getAnchor()]).toEqual([0, 0, 0, 0]);
   }, 60_000);
 
-  test('a plan of a note and a core page, the second interrupted and landed: complete, so credited with both; the core is staged, not active', async () => {
+  test('a plan of a note and a core page, interrupted and landed as one commit: credited with both; the core is staged, not active', async () => {
     const h = await boot();
-    const { from, through } = await interrupted(h, [null, 'after-refs'], ['notes/a', 'core/added']);
+    const { from, through } = await interrupted(h, ['after-refs'], ['notes/a', 'core/added']);
     await settles(h);
-    const [head, first] = git(['rev-list', 'main']).split('\n');
+    const head = git(['rev-parse', 'main']);
+    expect(commits()).toBe(2);
     expect(h.credited()).toMatchObject([{ fromSequence: from, throughSequence: through,
-      writes: [{ path: 'notes/a', commit: first }, { path: 'core/added', commit: head }] }]);
+      writes: [{ path: 'notes/a', commit: head }, { path: 'core/added', commit: head }] }]);
     expect(toldTimeline(h)).toContain('the publication of its writes was interrupted and proven later');
     expect(h.strategy.getState()).toMatchObject({ reviewedThroughSequence: 0, activeGeneration: { gen: 0 },
       pendingGeneration: { gen: 1, gitCommit: head, reviewedThroughSequence: 0 } });
@@ -403,8 +380,7 @@ describe('gitPublication under context pressure', () => {
 
   for (const [what, faults, ids, landed] of [
     ['a plan whose publication was fenced', ['before-refs'], ['notes/a'], 0],
-    ['a plan whose second write was fenced', [null, 'before-refs'], ['notes/a', 'notes/b'], 1],
-    ['a plan whose second write was never sent', ['after-refs'], ['notes/a', 'notes/b'], 1],
+    ['a plan of two writes whose publication was fenced', ['before-refs'], ['notes/a', 'notes/b'], 0],
   ] as const) {
     test(`${what} is never credited: the gap stays open`, async () => {
       const h = await boot();
@@ -418,7 +394,7 @@ describe('gitPublication under context pressure', () => {
       expect(clear.data).toMatchObject({ byHost: true, stretch: 'gap' });
       expect(reviewPassText(reviewPassNotice(clear.kind, clear.data)!)).toMatch(/nothing was credited.*stays stored as a recorded gap/);
       expect(toldTimeline(h)).toContain('NOT REVIEWED (write-unconfirmed');
-      expect(okfy.writes).toBe(faults.length);
+      expect(okfy.writes).toBe(1);
     }, 60_000);
   }
 
@@ -457,7 +433,7 @@ describe('gitPublication under context pressure', () => {
     await h.say('SMALL: a short exchange that is kept.');
     const through = h.cm.getAllMessages().at(-1)!.sequence;
     okfy.locked = true;
-    okfy.faults.push('after-refs');
+    okfy.faults = ['after-refs'];
     h.adapter.creates('notes/a');
     await h.say(long('WAKE'));
     expect(planOf(h).origin!.throughSequence).toBe(through);

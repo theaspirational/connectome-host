@@ -15,7 +15,7 @@ const hex = (seed: string, length = 64) => createHash('sha256').update(seed).dig
 const uuid = (n: number, kind = 'a') => `${kind.repeat(8)}-0000-4000-8000-${String(n).padStart(12, '0')}`;
 const op = (n: number) => uuid(n, 'b');
 const intentOf = (n: number, over: Record<string, unknown> = {}) => ({
-  version: 1, attempt: uuid(n), operation_id: op(n), request: hex(`request ${n}`), ref: 'refs/heads/main',
+  version: 2, attempt: uuid(n), operation_id: op(n), request: hex(`request ${n}`), ref: 'refs/heads/main',
   old: hex(`old ${n}`, 40), new: hex(`new ${n}`, 40), epoch: { old: '0'.repeat(40), new: hex(`epoch ${n}`, 40) },
   memory: { length: 12_345, sha256: hex(`memory ${n}`) }, log: { length: 0, sha256: hex('') },
   plan: hex(`plan ${n}`), phase: 'intent', outcome: 'unknown', ...over,
@@ -151,7 +151,7 @@ describe('publication journal: what is refused', () => {
     journal.open(uuid(1), op(1));
     const { plan: _plan, ...noPlan } = intentOf(1);
     const bad: unknown[] = [null, 'x', [], noPlan, ...[
-      { version: 2 }, { files: ['notes/a.md'] }, { request: 'x' }, { ref: 'refs/okfy/epoch' }, { ref: 'refs/heads/a b' },
+      { version: 1 }, { version: 3 }, { files: ['notes/a.md'] }, { request: 'x' }, { ref: 'refs/okfy/epoch' }, { ref: 'refs/heads/a b' },
       { ref: `refs/heads/${'a'.repeat(300)}` }, { old: 'abc' }, { new: hex('old 1', 40) }, { new: hex('long') },
       { epoch: { old: '0'.repeat(40) } }, { epoch: { old: hex('e', 40), new: hex('e', 40) } },
       { memory: { length: -1, sha256: hex('') } }, { memory: { length: 1.5, sha256: hex('') } },

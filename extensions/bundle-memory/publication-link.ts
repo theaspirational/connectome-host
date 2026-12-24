@@ -1,21 +1,21 @@
 /**
  * The connection between the Review writer and OKFy's Git publication
- * (`publication.py`, b6ed8e2f): the same OKFy child, the same stdio, and the
- * attempts in Chronicle (publication-journal.ts). Used only under the
- * extension's `gitPublication` option.
+ * (`publication.py`): the same OKFy child, the same stdio, and the attempts in
+ * Chronicle (publication-journal.ts). Used only under the extension's
+ * `gitPublication` option.
  *
  * What OKFy's MCP adapter must do, and only when it is started with
- * `OKFY_PUBLICATION_SCRATCH` (a private directory):
+ * `OKFY_PUBLICATION_SCRATCH` (an absolute private directory of mode 0700 outside the bundle, the same after a restart):
  *
- *  1. `okfy_write` and `okfy_reorganize` list a string property `attempt`.
- *     Given one, the write runs with an `okfy.publication.Host` of that attempt
- *     and that scratch directory.
- *     No proposal is filed in place of a refused write of an attempt.
- *  2. `Host.record(intent)` sends one request on the same stdio while the call
- *     is open: method `host/command`, params `{ command, intent }` with
- *     PUBLICATION_RECORD_COMMAND and the intent unchanged. It returns only on
- *     the result `{ stored: true }`; an error, any other result, the end of the
- *     input or a deadline raises. Input is read while the tool runs.
+ *  1. Every change is a step of one open plan, and a plan is published as one
+ *     commit (publication-plan.ts). There is no write outside a plan on this
+ *     connection. One plan at a time.
+ *  2. While `okfy_plan_publish` runs it sends requests on the same stdio: method
+ *     `host/command`, params `{ command, ready }` with PUBLICATION_READY_COMMAND,
+ *     answered `{ attempt }`; then `{ command, intent }` with
+ *     PUBLICATION_RECORD_COMMAND, answered `{ stored: true }` once the intent is
+ *     on disk. An error, any other result, the end of the input or a deadline
+ *     ends the publication, and no later answer is taken. Input is read while the tool runs.
  *  3. `okfy_publication_recover` `{ intent }` answers
  *     `publication.recover(bundle, intent)` as it is.
  *  4. `okfy_publication_ledger` `{}` answers `publication.ledger_state(bundle)`
@@ -25,18 +25,16 @@
  *     complete, unmodified answer of (4). It gives a ledger that is only a shorter
  *     first part of HEAD's the rest of it, or moves a fragment at its end into
  *     log.md, and names what was not recorded. Asked only once no attempt is
- *     outstanding (`recover` first). It restores no proposal.
- *  6. A write or reorganize with an `attempt` that finds, before any intent, that
- *     the uncommitted rows of the ledger cannot be read answers `{ error:
- *     'E_PUBLICATION_LEDGER_UNREADABLE', effect: 'uncertain', operation_id,
- *     message, way_out }`. An OKFy without this code (1cb44a8a) is still used; such
- *     a write is then the operator's to settle.
+ *     outstanding (`recover` first: a ledger behind HEAD may be that publication's own, with proposals filed after it). It restores no proposal.
+ *  6. `okfy_publication_status` `{ intent }` reads what is known of a stored
+ *     intent and changes nothing. It and (3) name the leftover Git lock files of
+ *     an uncertain answer in `locks`.
  *
  * `host/command` is agent-framework's existing server-to-host request; its
  * authority (`allowHostCommands`) is given to this private connection alone,
- * which AF does not know, and only this one command is answered on it.
+ * which AF does not know, and only these two commands are answered on it.
  *
- * The Host asks for no `okfy_propose`, and `attempt` may be nullable.
+ * The Host asks for no `okfy_propose`.
  *
  * Not in OKFy yet, and needed for writes to go on after the owner rewrote main
  * below the last published commit: `publish` refuses every write while the
@@ -51,13 +49,17 @@
  *
  * No request is kept or sent again: recovery needs the stored intent only.
  */
-import { createHash, randomUUID } from 'node:crypto';
+import { createHash } from 'node:crypto';
 import type { McplServerConnection } from '@animalabs/agent-framework';
 import { MEMORY_LEDGER, type BundleStore } from './bundle-store.js';
+import { OkfyWriteRefusedError } from './okfy.js';
 import type { PublicationContradiction, PublicationIntent, PublicationJournal } from './publication-journal.js';
+import { PLAN_BEGIN_TOOL, PLAN_DISCARD_TOOL, PLAN_PUBLISH_TOOL, PublicationPlan } from './publication-plan.js';
 
+export const PUBLICATION_READY_COMMAND = 'okfy/publication-ready';
 export const PUBLICATION_RECORD_COMMAND = 'okfy/publication-record';
 export const PUBLICATION_RECOVER_TOOL = 'okfy_publication_recover';
+export const PUBLICATION_STATUS_TOOL = 'okfy_publication_status';
 export const PUBLICATION_LEDGER_TOOL = 'okfy_publication_ledger';
 export const PUBLICATION_RECONCILE_TOOL = 'okfy_publication_reconcile';
 export const PUBLICATION_SCRATCH_ENV = 'OKFY_PUBLICATION_SCRATCH';
@@ -66,19 +68,10 @@ export const PUBLICATION_SCRATCH_ENV = 'OKFY_PUBLICATION_SCRATCH';
 export type PublicationJournalSource = () => PublicationJournal | null;
 
 /**
- * Asked ahead of every write: the code of what in the ledger stands against it, after OKFy settled what it can, or null.
+ * Asked ahead of every publication: the code of what in the ledger stands against it, after OKFy settled what it can, or null.
  * Another OKFy client may have been killed in the middle of a row since the last look, also during this Review.
  */
 export type LedgerBeforeWrite = () => Promise<string | null>;
-
-/**
- * A mutating tool's call. `mayStillSend`: asked once, after everything that is waited for ahead of the write, and with
- * nothing awaited between its answer and the send. False: nothing is sent and no attempt is opened.
- */
-export type PublishingCall = (tool: string, input: Record<string, unknown>, mayStillSend?: () => boolean) => Promise<string>;
-
-/** OKFy answered a write without an error, and the Host's own check of that answer failed: no interruption. */
-export class AnswerCheckError extends Error {}
 
 /** What a Review client that publishes by Git refs offers the reconciliation. */
 export interface PublicationClient {
@@ -88,6 +81,8 @@ export interface PublicationClient {
   lost(): boolean;
   /** `publication.recover` for a stored intent: OKFy's answer. It never applies the operation. */
   recover(intent: PublicationIntent): Promise<unknown>;
+  /** `okfy_publication_status` for a stored intent: OKFy's answer. Read-only. */
+  status(intent: PublicationIntent): Promise<unknown>;
   /** `publication.ledger_state`: read-only. Rejects when there is no answer of the known form. */
   ledger(): Promise<PublicationLedger>;
   /**
@@ -241,10 +236,6 @@ export function missingProposalsText(missing: LedgerReconciliation['missingPropo
 }
 
 const EPOCH = 'refs/okfy/epoch';
-/** What `publish` of b6ed8e2f says, before any intent, when the epoch stops every write. */
-const EPOCH_REFUSALS = [
-  "mixed refs: the epoch names a commit the branch's first-parent history lacks", `${EPOCH} does not hold a readable epoch`,
-];
 
 /**
  * Whether OKFy would refuse every write over its epoch: the condition `publish`
@@ -270,37 +261,16 @@ export function epochFault(git: Pick<BundleStore, 'gitAnswer'>): 'epoch-stale' |
   }
 }
 
-/**
- * OKFy's code, to a write with an `attempt` only, for: before anything was planned or announced, the uncommitted end of
- * the ledger could not be read. Later than 1cb44a8a, which says E_MEMORY_UNCERTAIN for it, as for everything else: that
- * stays the operator's, and no text is read to tell it apart.
- */
-const LEDGER_UNREADABLE = 'E_PUBLICATION_LEDGER_UNREADABLE';
-
-/** Whether the answer is that code, for this very operation, in its whole form. Its texts are never compared. */
-function metUnreadableRow(said: Fields | null, operationId: string): boolean {
-  return hasExactly(said, ['error', 'effect', 'operation_id', 'message', 'way_out']) && said.error === LEDGER_UNREADABLE &&
-    said.effect === 'uncertain' && said.operation_id === operationId &&
-    typeof said.message === 'string' && typeof said.way_out === 'string';
-}
-
 /** True when a `tools/list` inventory shows the publication contract. */
 export function okfyTakesPublication(tools: unknown): boolean {
   if (!Array.isArray(tools)) return false;
-  const named = (name: string) => fields(tools.find(t => fields(t)?.name === name));
-  const takesAttempt = (name: string) => {
-    const properties = fields(fields(named(name)?.inputSchema)?.properties);
-    return properties !== null && Object.hasOwn(properties, 'attempt');
-  };
-  return takesAttempt('okfy_write') && takesAttempt('okfy_reorganize') &&
-    [PUBLICATION_RECOVER_TOOL, PUBLICATION_LEDGER_TOOL, PUBLICATION_RECONCILE_TOOL].every(name => named(name) !== null);
+  return ['okfy_write', 'okfy_reorganize', PLAN_BEGIN_TOOL, PLAN_PUBLISH_TOOL, PLAN_DISCARD_TOOL, PUBLICATION_STATUS_TOOL,
+    PUBLICATION_RECOVER_TOOL, PUBLICATION_LEDGER_TOOL, PUBLICATION_RECONCILE_TOOL].every(name => tools.some(t => fields(t)?.name === name));
 }
 
 /**
- * Bind one Review client. `write` takes the place of `callTool` for the
- * mutating tools and keeps its meaning: OKFy's answer as text, or a throw when
- * the effect is not known. Where the journal proves that nothing was
- * published, the answer is a refusal, also when the child or its answer was lost.
+ * Bind one Review client. `openPlan` is the only way to change anything over it (PublicationPlan); it, and every call of
+ * the plan before its publication, throws OkfyWriteRefusedError where it fails: nothing was published.
  */
 export function linkPublications(
   connection: Pick<McplServerConnection, 'on' | 'ready'>,
@@ -308,107 +278,67 @@ export function linkPublications(
   listTools: () => Promise<unknown>,
   journalOf: PublicationJournalSource,
   ledgerBeforeWrite: LedgerBeforeWrite = async () => null,
-): { write: PublishingCall; client: PublicationClient } {
+): { openPlan(planId: string, input: Fields): Promise<PublicationPlan>; ledgerBeforePublication: LedgerBeforeWrite; client: PublicationClient } {
   const supported = async () => okfyTakesPublication(await listTools());
+  /** The one plan of this connection that may still be published. */
+  let current: PublicationPlan | null = null;
   /** The attempts this client was given; an intent for any other is not stored. */
   const mine = new Set<string>();
   let lost = false;
   connection.on('close', () => { lost = true; });
+  const answer = (params: unknown): Fields => {
+    const said = fields(params);
+    const journal = journalOf();
+    if (!journal || !current) throw new Error('no publication of this client');
+    if (hasExactly(said, ['command', 'ready']) && said.command === PUBLICATION_READY_COMMAND) {
+      const attempt = current.ready(said.ready);
+      mine.add(attempt);
+      return { attempt };
+    }
+    const intent = fields(said?.intent);
+    const attempt = intent?.attempt;
+    if (!hasExactly(said, ['command', 'intent']) || said.command !== PUBLICATION_RECORD_COMMAND || !intent ||
+        typeof attempt !== 'string' || !mine.has(attempt)) throw new Error('not a publication of this client');
+    // An outcome may still come after its call was given up; a first intent may not.
+    if (!journal.get(attempt)?.intent && !current.takes(attempt, intent)) throw new Error('not the announced publication');
+    journal.record(attempt, intent);
+    return { stored: true };
+  };
   connection.on('host-command', (params: unknown, responder?: {
     respond(result: unknown): void; respondError(code: number, message: string): void;
   }) => {
     if (!responder) return;
+    let result: Fields;
     try {
-      const { command, intent, ...rest } = fields(params) ?? {};
-      const attempt = fields(intent)?.attempt;
-      const journal = journalOf();
-      if (command !== PUBLICATION_RECORD_COMMAND || Object.keys(rest).length > 0 ||
-          typeof attempt !== 'string' || !mine.has(attempt) || !journal) throw new Error('not a publication of this client');
-      journal.record(attempt, intent);
+      result = answer(params);
     } catch {
-      return responder.respondError(-32000, 'the intent was not stored');
+      return responder.respondError(-32000, 'refused: nothing was stored for this');
     }
-    responder.respond({ stored: true });
+    responder.respond(result);
   });
   connection.ready();
 
-  /** A definite refusal with no OKFy code (okfy.ts reads one without `effect` as uncoded). */
-  const nothingPublished = (message: string) => JSON.stringify({ error: 'not-published', message });
-
-  const write: PublishingCall = async (tool, input, mayStillSend = () => true) => {
-    const operationId = String(input.operation_id);
-    const journal = journalOf();
-    if (!journal) return nothingPublished('the memory store is not open; nothing was sent');
+  const openPlan = async (planId: string, input: Fields): Promise<PublicationPlan> => {
+    const refused = (why: string) => new OkfyWriteRefusedError(planId, `${why}; nothing was sent`);
+    if (!journalOf()) throw refused('the memory store is not open');
     let takes: boolean;
     try {
       takes = await supported();
     } catch {
-      return nothingPublished('OKFy could not be asked for its tools; nothing was sent');
+      throw refused('OKFy could not be asked for its tools');
     }
-    if (!takes) return nothingPublished('the connected OKFy does not publish by Git refs; nothing was sent');
-    const stands = await ledgerBeforeWrite().catch(() => 'ledger-unknown');
-    // The look may have waited for seconds. From here to the send nothing is awaited.
-    if (stands === null && !mayStillSend()) return nothingPublished('the Review was withdrawn ahead of this write; nothing was sent');
-    const attempt = randomUUID();
-    try {
-      journal.open(attempt, operationId);
-    } catch (err) {
-      // Nothing was sent. What stands in the way is in the journal, and stops the next Review (strategy.ts).
-      return nothingPublished(`${err instanceof Error ? err.message : err}; nothing was sent`);
-    }
-    if (stands !== null) {
-      // On record, so that a plan stopped here in the middle is settled like an interrupted one, not by the operator.
-      journal.withdraw(attempt, 'ledger-held');
-      return nothingPublished(`the memory ledger stands against a write (${stands}); nothing was sent`);
-    }
-    mine.add(attempt);
-    let answer: string | undefined;
-    let failure: unknown;
-    try {
-      answer = await callTool(tool, { ...input, attempt });
-    } catch (err) {
-      // Not a cancellation: the child may still be at work, and may still ask for a record.
-      failure = err;
-      lost = true;
-    }
-    const intent = journal.get(attempt)?.intent ?? null;
-    if (intent === null) {
-      // From here on no intent of this attempt is stored, so OKFy, still running or not, moves no ref for it.
-      if (answer === undefined) {
-        journal.withdraw(attempt, 'lost');
-        return nothingPublished('OKFy ended or gave no answer before it announced a publication');
-      }
-      let said: Fields | null = null;
-      try { said = fields(JSON.parse(answer)); } catch { /* no answer at all: uncertain */ }
-      const { error, effect, persisted, message } = said ?? {};
-      const refused = typeof error === 'string' && error !== '' && error !== 'E_MEMORY_UNCERTAIN' && error !== LEDGER_UNREADABLE &&
-        persisted !== true && (effect === undefined || effect === 'refused');
-      if (refused || (said && !error && effect === 'no-op')) {
-        journal.withdraw(attempt);
-        return refused ? answer : nothingPublished('the page is already as requested');
-      }
-      // About the bundle, not about this attempt: it still stops the plan.
-      journal.withdraw(attempt, error === 'E_MEMORY_UNCERTAIN' && EPOCH_REFUSALS.includes(String(message)) ? 'epoch-stale'
-        : metUnreadableRow(said, operationId) ? 'ledger-met' : 'uncertain');
-      // Also in a form that is not the known one, that code is no refusal.
-      if (error === LEDGER_UNREADABLE) throw new Error('OKFy could not read the uncommitted end of the memory ledger');
-      if (error) return answer;
-      throw new Error('OKFy reported a write that it did not announce');
-    }
-    if (intent.outcome === 'not-published') return nothingPublished('the publication was fenced');
-    if (intent.outcome !== 'published') throw failure ?? new Error('the publication is not settled');
-    if (intent.phase !== 'settled') throw new Error(`published, but its files are ${intent.phase}`);
-    if (answer === undefined) throw failure;
-    if (fields(JSON.parse(answer))?.commit !== intent.new) throw new AnswerCheckError('the answer names another commit than the publication');
-    return answer;
+    if (!takes) throw refused('the connected OKFy does not publish by Git refs');
+    return current = await PublicationPlan.begin(planId, input, { call: callTool, journal: journalOf, lost: () => { lost = true; } });
   };
 
   return {
-    write,
+    openPlan,
+    ledgerBeforePublication: () => ledgerBeforeWrite().catch(() => 'ledger-unknown'),
     client: {
       supported,
       lost: () => lost,
       recover: async intent => JSON.parse(await callTool(PUBLICATION_RECOVER_TOOL, { intent })) as unknown,
+      status: async intent => JSON.parse(await callTool(PUBLICATION_STATUS_TOOL, { intent })) as unknown,
       ledger: async () => readPublicationLedger(JSON.parse(await callTool(PUBLICATION_LEDGER_TOOL, {}))),
       reconcile: async expected => {
         let answer: string;
@@ -429,7 +359,7 @@ export function linkPublications(
  * The reasons `publication.recover` gives for evidence that was read and
  * contradicts itself. It gives each only while it holds the review lock, which
  * an earlier OKFy, and any git child of it, holds until it has exited: so the
- * old writer is excluded. Exact texts of b6ed8e2f, which has no code for them.
+ * old writer is excluded. Exact texts of 213d8aee, which has no code for them.
  * Every other reason (a held lock, unreadable or missing objects, a text not
  * known here) proves neither, and the attempt stays outstanding. So does an
  * epoch that says "published" for a commit main lacks: OKFy itself then refuses
@@ -446,16 +376,45 @@ const CONTRADICTIONS: ReadonlyArray<readonly [RegExp, PublicationContradiction]>
   [/^the intent was recorded as published, but the refs now say (?:not-published|unresolved)$/, 'outcome-changed'],
 ];
 
+/** Why an attempt is still not settled, as a notice or an operator may see it: closed values and plain lock names, never OKFy's text. */
+export interface PublicationEvidence {
+  /**
+   * no-answer: OKFy gave none. mixed: the evidence contradicts itself. old-version: an experimental intent for one write,
+   * which this OKFy does not take; it is neither asked about nor converted. uncertain: anything else.
+   */
+  state: 'no-answer' | 'mixed' | 'uncertain' | 'old-version';
+  contradiction?: PublicationContradiction;
+  /** Git lock files somebody left; nobody but their owner may take them away. */
+  locks: string[];
+}
+const MAX_SHOWN_LOCKS = 8;
+
+/** The lock files an answer names, relative to the Git directory; a name that is not a plain one is not shown. */
+export function shownLocks(value: unknown): string[] {
+  if (!Array.isArray(value)) return [];
+  return [...new Set(value.map((name) => {
+    const path = typeof name === 'string' ? name.replace(/^.*\.git\//s, '') : '';
+    return /^[A-Za-z0-9][A-Za-z0-9._/-]{0,199}\.lock$/.test(path) && !path.includes('..') ? path : '(name not shown)';
+  }))].slice(0, MAX_SHOWN_LOCKS);
+}
+
+export const publicationEvidenceText = ({ state, contradiction, locks }: PublicationEvidence): string =>
+  [state === 'old-version' ? 'it was announced by an older experimental version (intent version 1) that OKFy does not take any more; ' +
+    'it is not converted and not settled by itself, and needs its owner'
+    : state === 'no-answer' ? 'OKFy gave no answer about it' : state === 'mixed' ? `its evidence contradicts itself${contradiction ? ` (${contradiction})` : ''}` : 'its evidence does not decide it',
+    ...(locks.length > 0 ? [`Git lock files are left: ${locks.join(', ')}; only their owner may remove them`] : [])].join('; ');
+
 /**
  * Close what the stored attempts' own evidence closes, without any request: an
  * attempt with no intent is withdrawn, one with an intent goes to `recover`,
  * which settles or fences it. Returns the attempts whose evidence contradicts
  * itself; they are still outstanding, and only the caller may close them. Not
- * while a write of this Host runs.
+ * while a publication of this Host runs. `evidence` is filled with what is known of each that stays open.
  */
 export async function settlePublications(
-  journal: PublicationJournal, client: PublicationClient,
+  journal: PublicationJournal, client: PublicationClient, evidence: Map<string, PublicationEvidence> = new Map(),
 ): Promise<Map<string, PublicationContradiction>> {
+  evidence.clear();
   const contradicted = new Map<string, PublicationContradiction>();
   for (const { attempt, intent } of journal.outstanding()) {
     if (journal.fault !== null) break;
@@ -463,11 +422,15 @@ export async function settlePublications(
       journal.withdraw(attempt, 'lost');
       continue;
     }
+    if (intent.version === 1) {
+      evidence.set(attempt, { state: 'old-version', locks: [] });
+      continue;
+    }
     let answer: Fields | null;
     try {
       answer = fields(await client.recover(intent));
     } catch {
-      continue;
+      answer = null;
     }
     if (answer?.outcome === 'published' || answer?.outcome === 'not-published') {
       try {
@@ -475,11 +438,17 @@ export async function settlePublications(
       } catch {
         // Not this attempt's intent, or not stored: it stays outstanding.
       }
+      if (journal.outstanding().some(a => a.attempt === attempt)) evidence.set(attempt, { state: 'uncertain', locks: shownLocks(answer.locks) });
       continue;
     }
     const { error, operation_id: operationId, message } = answer ?? {};
-    if (error !== 'E_MEMORY_UNCERTAIN' || operationId !== intent.operation_id || typeof message !== 'string') continue;
-    const known = CONTRADICTIONS.find(([text]) => text.test(message));
+    const said = error === 'E_MEMORY_UNCERTAIN' && operationId === intent.operation_id && typeof message === 'string';
+    const known = said ? CONTRADICTIONS.find(([text]) => text.test(message)) : undefined;
+    // The read-only look says what stands in the way where the recovery itself did not.
+    const locks = Array.isArray(answer?.locks) ? answer.locks : fields(await client.status(intent).catch(() => null))?.locks;
+    // Contradictory, also where only the owner of the branch can end it: a published epoch whose commit main lacks.
+    const mixed = known !== undefined || (said && /^(?:mixed refs|contradictory evidence): /.test(message));
+    evidence.set(attempt, { state: mixed ? 'mixed' : answer ? 'uncertain' : 'no-answer', ...(known ? { contradiction: known[1] } : {}), locks: shownLocks(locks) });
     if (known) contradicted.set(attempt, known[1]);
   }
   return contradicted;

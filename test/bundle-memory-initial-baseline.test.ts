@@ -561,6 +561,7 @@ describe('initial baseline: the checked-out branch, whatever its name', () => {
             close: async () => {},
             publications: { supported: async () => true, lost: () => false, recover: async () => ({ error: 'E_MEMORY_UNCERTAIN',
               operation_id: operationId, message: 'mixed refs: the branch has the commit, the epoch does not' }),
+              status: async () => ({}),
               // What OKFy says of a ledger with nothing pending: the branch, not the ledger, is what these cases are about.
               ledger: async () => {
                 const file = join(bundle, 'meta/memory.jsonl');
@@ -576,7 +577,7 @@ describe('initial baseline: the checked-out branch, whatever its name', () => {
           const journal = coordinator.publications!;
           journal.open(attempt, operationId);
           const prefix = { length: 0, sha256: digest('') };
-          journal.record(attempt, { version: 1, attempt, operation_id: operationId, request: digest('request'), ref: `refs/heads/${branch}`,
+          journal.record(attempt, { version: 2, attempt, operation_id: operationId, request: digest('request'), ref: `refs/heads/${branch}`,
             old: '1'.repeat(40), new: seed, epoch: { old: '2'.repeat(40), new: '3'.repeat(40) }, memory: prefix, log: prefix,
             plan: digest('plan'), phase: 'intent', outcome: 'unknown' });
           if (planned) {

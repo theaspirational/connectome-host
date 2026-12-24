@@ -670,17 +670,30 @@ bundle `HEAD` that must not move meanwhile. Per recorded operation:
 
 With `gitPublication: true` (default off) Review writes only through OKFy's Git
 publication, and each attempt and OKFy's intent are in Chronicle before a ref
-moves. The hold of an interrupted publication is then reconciled by the Host
-itself, at start and again with a growing pause, by the same checks; a child that
+moves. One Review's whole plan is one publication: OKFy applies every write, fold, move
+and delete in order in one private clone and publishes them as one commit, or none.
+Only when OKFy holds its writer lock with the finished commit does the Host ask once
+more whether the Review may write, and open the one attempt of the plan. Until then
+nothing is durable or live, so a refusal, a moved branch, a withdrawal or a killed
+process leaves the old memory, holds nothing, and the stretch is reviewed again.
+The private clones are in `okfy-publication` in the Host's session store: one directory
+with mode 0700, the same after every restart, from which OKFy itself removes what a
+killed child left. Do not make it readable to others; it holds copies of the memory.
+
+The hold of an interrupted publication is then reconciled by the Host
+itself, at start, before each Review, and again with a growing pause, by the same checks; a child that
 ended or did not answer is drained and replaced. Interruptions that repeat with
 no write going through wait longer each time, and after five in a row for the
 operator (`publication-repeated`). Damaged evidence, or a writer that is not
 excluded, keeps Review writes stopped (notice `bundle-publication-held`, with the
-code; `-clear` when they may go on) while ordinary turns continue. Any other hold
+code and, for each open attempt, whether its evidence is mixed or undecided and which Git
+lock files are left; `-clear` when they may go on; the hold view shows the same) while ordinary turns continue. Any other hold
 still needs the operator, also one in memory alone, and one whose write OKFy
 answered while the Host's own check of it failed (`credit-not-finalized`). An
 OKFy adapter that does not offer the publication contract (`publication-link.ts`)
-gets no writes; there is no fallback to direct ones.
+gets no writes; there is no fallback to direct ones. An open intent of the earlier
+experimental form (version 1, one for each write) is not converted and not sent to OKFy:
+the stop stays, and the notice says why.
 
 Under `v1Window` and `v1AutoStart` such a stop does not end the conversation.
 While a turn fits, nothing moves. When one no longer fits, the window moves past
@@ -718,7 +731,7 @@ bytes; every other check above stays. An adapter without that call, or without
 `okfy_publication_reconcile`, gets no writes.
 
 - Pending proposals do not hold the settlement up. They are neither committed nor
-  counted by it, and the next Review write takes them along. The same goes for a
+  counted by it, and stay behind the committed rows in the file after it. The same goes for a
   whole proposal that lacks only its final line end.
 - `ledger-fragment`: the last row is incomplete. `ledger-short`: the file is shorter than
   the one at `HEAD`. If nothing else stands against the settlement, the Host asks OKFy
@@ -733,29 +746,16 @@ bytes; every other check above stays. An adapter without that call, or without
 
 The Host itself never writes the ledger. It looks at it also when no publication is
 held, so a ledger that was cut after its publication was settled is found before the
-next Review. It looks again ahead of each write of a Review, because another OKFy client
+next Review. It looks again ahead of each publication, because another OKFy client
 may have been killed in the middle of a row meanwhile. While another client is only busy
 with the ledger, that look waits, up to 5 seconds in all. If the ledger cannot be settled
-by then, the write is not sent and that Review's plan is dropped: nothing is credited, and
+by then, the plan is given up unpublished: nothing is credited, and
 the same history is reviewed again with a later Review, not at once. The Host never sends
-a write a second time.
-
-After that wait, right before a write is sent, the Host asks again whether the Review may
-still write. If meanwhile an ordinary turn took priority, a v1 Review's hold on ordinary
-turns ended, or the Host was quiesced, the write is not sent and the Review counts as
-withdrawn: nothing is credited and nothing is held. Notes that the same plan wrote before
-are kept; if it had already changed the core, the incomplete plan stays for the operator, as
-without the wait.
+a plan a second time.
 
 A client can still die in the moment between that look and OKFy taking its lock. OKFy
-then answers, before it plans anything, that the ledger has an unreadable row, with the code
-`E_PUBLICATION_LEDGER_UNREADABLE`. OKFy 1cb44a8a does not have this code yet: it gives its
-general `E_MEMORY_UNCERTAIN`, and the stop then stays for the operator. With the code, the plan
-stops, and the Host settles that stop itself, as for an interrupted publication: only
-when OKFy announced no publication for any write of the plan, no commit names the write,
-its page has no uncommitted bytes, and OKFy settled the ledger. A plan of which another
-write was announced, and every other uncertain answer of OKFy, stays for the operator
-(`okfy-uncertain`). Until the ledger is settled OKFy refuses new proposals too
+then refuses the whole plan (`E_PUBLICATION_LEDGER_UNREADABLE`), nothing is held for it, and the
+next look settles the ledger. Until then OKFy refuses new proposals too
 (`E_MEMORY_LINE`). A repair credits nothing
 and moves no frontier. An attempt recorded as `diverged` becomes `settled` only when
 OKFy says so when asked again.
