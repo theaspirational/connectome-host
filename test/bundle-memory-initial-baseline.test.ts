@@ -5,7 +5,7 @@
 import './bundle-memory-host.js';
 import { afterEach, beforeEach, describe, expect, test } from 'bun:test';
 import { execFileSync } from 'node:child_process';
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import {
   chmodSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, symlinkSync, unlinkSync, writeFileSync,
 } from 'node:fs';
@@ -19,8 +19,9 @@ import {
   acceptInitialBaseline, storedBaselineState,
   type ConfirmedMainPrior, type InitialBaseline, type InitialBaselineResult, type InitialBaselineState,
 } from '../extensions/bundle-memory/initial-baseline.js';
+import { digest, type ReviewMemory } from '../extensions/bundle-memory/okfy.js';
 import { BundleMemoryStrategy } from '../extensions/bundle-memory/strategy.js';
-import { resolveBundleMemoryConfig, type OwnerAdoptionConfig, type PersistedBundleStrategyState } from '../extensions/bundle-memory/types.js';
+import { resolveBundleMemoryConfig, type OwnerAdoptionConfig, type PersistedBundleStrategyState, type ReviewWriteJournal } from '../extensions/bundle-memory/types.js';
 
 const NS = 'initial-baseline';
 const STATE_ID = `${NS}/bundle-memory:okfy-state`;
@@ -43,8 +44,8 @@ function git(...args: string[]): string {
 }
 const commit = (message: string) => { git('add', '-A'); git('commit', '-q', '-m', message); return git('rev-parse', 'HEAD'); };
 const write = (rel: string, text: string) => { mkdirSync(dirname(join(bundle, rel)), { recursive: true }); writeFileSync(join(bundle, rel), text); };
-const prior = (at = git('rev-parse', 'refs/heads/main')): ConfirmedMainPrior =>
-  ({ branch: 'main', commit: at, tree: git('rev-parse', `${at}^{tree}`), writersExcluded: true });
+const prior = (at = git('rev-parse', 'refs/heads/main'), branch = 'main'): ConfirmedMainPrior =>
+  ({ branch, commit: at, tree: git('rev-parse', `${at}^{tree}`), writersExcluded: true });
 const bundleStore = (dna = pin) => new BundleStore({ bundlePath: bundle, dnaSha256: dna });
 const coreSha = () => {
   const dna = bundleStore().loadVerifiedDna();
@@ -73,17 +74,17 @@ function accepted(r: InitialBaselineResult): Readonly<InitialBaseline> {
 }
 
 /** One Host start over the reopened store; `during` runs while it is up. */
-async function start<T>(during: (h: { strategy: BundleMemoryStrategy; coordinator: BundleMemoryCoordinator; store: JsStore }) => T,
-  ownerAdoption?: OwnerAdoptionConfig): Promise<T> {
-  const coordinator = new BundleMemoryCoordinator(resolveBundleMemoryConfig({ bundlePath: bundle, dnaSha256: pin, ...(ownerAdoption ? { ownerAdoption } : {}) }));
+async function start<T>(during: (h: { strategy: BundleMemoryStrategy; coordinator: BundleMemoryCoordinator; store: JsStore }) => T | Promise<T>,
+  ownerAdoption?: OwnerAdoptionConfig, gitPublication = false): Promise<T> {
+  const coordinator = new BundleMemoryCoordinator(resolveBundleMemoryConfig({ bundlePath: bundle, dnaSha256: pin, ...(ownerAdoption ? { ownerAdoption } : {}), gitPublication }));
   coordinator.bindRuntime('Synthetic', () => {});
   const strategy = new BundleMemoryStrategy(coordinator, 'synthetic-model');
   const store = JsStore.open({ path: storePath });
   const warn = console.warn;
   console.warn = () => {};
   try {
-    await strategy.initialize({ store, namespace: NS } as never);
-    return during({ strategy, coordinator, store });
+    await strategy.initialize({ store, namespace: NS, messageStore: { getAll: () => [] } } as never);
+    return await during({ strategy, coordinator, store });
   } finally {
     console.warn = warn;
     strategy.detach();
@@ -249,7 +250,7 @@ describe('initial baseline: refused', () => {
     git('reset', '-q', '--hard', seed);
     expect(verdict(accept({ prior: ahead }))).toBe('refused:main-diverged');
     git('reset', '-q', '--hard', head);
-    for (const bad of [{ writersExcluded: false }, { branch: 'other' }, { commit: 'HEAD' }, { commit: head.slice(0, 12) }, { tree: '' }]) {
+    for (const bad of [{ writersExcluded: false }, { branch: '' }, { commit: 'HEAD' }, { commit: head.slice(0, 12) }, { tree: '' }]) {
       expect(verdict(accept({ prior: { ...prior(), ...bad } as never }))).toBe('refused:prior-invalid');
     }
     expect(verdict(accept({ prior: { ...prior(), commit: git('rev-parse', 'HEAD^{tree}') } }))).toBe('refused:prior-invalid');
@@ -260,9 +261,9 @@ describe('initial baseline: refused', () => {
     await start(() => {});
     const at = prior();
     git('checkout', '-q', '--detach');
-    expect(verdict(accept({ prior: at }))).toBe('refused:not-on-main');
+    expect(verdict(accept({ prior: at }))).toBe('refused:not-on-branch');
     git('checkout', '-q', '-b', 'other');
-    expect(verdict(accept({ prior: at }))).toBe('refused:not-on-main');
+    expect(verdict(accept({ prior: at }))).toBe('refused:not-on-branch');
     git('checkout', '-q', 'main');
     for (const [name, code] of [['index.lock', 'busy'], ['MERGE_HEAD', 'busy'], ['shallow', 'ambiguous'], ['info/grafts', 'ambiguous'],
       ['objects/info/alternates', 'ambiguous'], ['objects/pack/pack-x.promisor', 'ambiguous']] as const) {
@@ -471,4 +472,126 @@ describe('initial baseline: unavailable is not lost', () => {
     mkdirSync(bundle);
     expect(verdict(accept({ prior: at }))).toBe('unavailable:bundle-unavailable');
   }, 30_000);
+});
+
+describe('initial baseline: the checked-out branch, whatever its name', () => {
+  const NESTED = 'память/ветка-é';
+  const lock = (ref: string) => join(bundle, '.git', `${ref}.lock`);
+  const spoiled = (path: string, check: () => void) => { writeFileSync(path, ''); try { check(); } finally { unlinkSync(path); } };
+
+  for (const branch of ['master', NESTED]) {
+    test(`${branch}: accepted as itself, loose or packed, with nothing written; its own lock is refused, another branch's is not`, async () => {
+      git('branch', '-m', branch);
+      await start(() => {});
+      const at = prior(seed, branch);
+      const before = fingerprint(bundle);
+      expect(accepted(accept({ prior: at }))).toMatchObject({ branch, commit: seed, confirmedBy: 'active' });
+      for (const other of ['main', `${branch}x`, `refs/heads/${branch}`, '']) {
+        expect([other, verdict(accept({ prior: { ...at, branch: other } }))]).toEqual([other, other ? 'refused:not-on-branch' : 'refused:prior-invalid']);
+      }
+      expect(fingerprint(bundle)).toBe(before);
+      expect(git('for-each-ref', '--format=%(objectname)')).toBe(seed);
+
+      spoiled(lock(`refs/heads/${branch}`), () => {
+        const held = accept({ prior: at });
+        expect(held).toMatchObject({ status: 'refused', code: 'repository-busy', reason: expect.stringContaining(`refs/heads/${branch}.lock`) });
+        expect(lstatSync(lock(`refs/heads/${branch}`)).size).toBe(0);
+      });
+      spoiled(lock('refs/heads/main'), () => expect(verdict(accept({ prior: at }))).toBe('accepted'));
+      git('pack-refs', '--all');
+      expect(verdict(accept({ prior: at }))).toBe('accepted');
+    }, 30_000);
+  }
+
+  test('main: its own lock is refused; the lock of another branch is not', async () => {
+    await start(() => {});
+    spoiled(lock('refs/heads/main'), () => expect(verdict(accept())).toBe('refused:repository-busy'));
+    spoiled(lock('refs/heads/master'), () => expect(verdict(accept())).toBe('accepted'));
+  }, 30_000);
+
+  test('a detached, unborn or non-UTF-8 HEAD is refused for every name', async () => {
+    git('branch', '-m', 'master');
+    await start(() => {});
+    git('checkout', '-q', '--detach');
+    for (const branch of ['master', 'main', 'HEAD']) expect(verdict(accept({ prior: prior(seed, branch) }))).toBe('refused:not-on-branch');
+    git('symbolic-ref', 'HEAD', 'refs/heads/unborn/branch');
+    const before = fingerprint(bundle);
+    expect(verdict(accept({ prior: prior(seed, 'master') }))).toBe('refused:not-on-branch');
+    expect(verdict(accept({ prior: prior(seed, 'unborn/branch') }))).toBe('lost:main-lost');
+    expect(fingerprint(bundle)).toBe(before);
+    writeFileSync(join(bundle, '.git/HEAD'), Buffer.concat([Buffer.from('ref: refs/heads/'), Buffer.from([0xff]), Buffer.from('\n')]));
+    expect(verdict(accept({ prior: prior(seed, '\ufffd') }))).toBe('refused:not-on-branch');
+  }, 30_000);
+
+  test('a switch to another branch at the same commit, a detached HEAD or a commit during the check', async () => {
+    git('branch', '-m', 'master');
+    git('branch', 'twin');
+    await start(() => {});
+    const value = stored();
+    const at = prior(seed, 'master');
+    const during = (change: () => void) => {
+      let reads = 0;
+      return verdict(acceptState({ expect: 'existing', read: () => {
+        if (reads++ === 0) change();
+        return { registered: true, value, currentSequence: 10 };
+      } }, at));
+    };
+    expect(during(() => {})).toBe('accepted');
+    expect(during(() => git('symbolic-ref', 'HEAD', 'refs/heads/twin'))).toBe('refused:not-on-branch');
+    git('symbolic-ref', 'HEAD', 'refs/heads/master');
+    expect(during(() => git('checkout', '-q', '--detach'))).toBe('refused:not-on-branch');
+    git('checkout', '-q', 'master');
+    expect(during(() => { write('notes/new.md', concept('New', 'n')); commit('raced'); })).toBe('refused:changed');
+  }, 30_000);
+
+  // The Host's two callers, over a scripted recovery answer: OKFy itself is not run.
+  for (const planned of [false, true]) {
+    for (const [branch, name, change] of [
+      ['main', null, () => {}], ['master', null, () => {}], [NESTED, null, () => {}],
+      ['main', 'another branch checked out', () => { git('checkout', '-q', '-b', 'other'); }],
+      ['master', 'HEAD detached', () => { git('checkout', '-q', '--detach'); }],
+      ['master', 'the branch locked', () => { writeFileSync(lock('refs/heads/master'), ''); }],
+    ] as Array<[string, string | null, () => void]>) {
+      const closes = name === null;
+      test(`contradicted publication ${planned ? 'with' : 'without'} a plan, intent on ${branch}, ${closes ? 'still checked out: closed' : `then ${name}: stays held`}`, async () => {
+        if (branch !== 'main') git('branch', '-m', branch);
+        await start(async ({ strategy, coordinator, store }) => {
+          const [attempt, operationId] = [randomUUID(), randomUUID()];
+          const client = () => ({
+            close: async () => {},
+            publications: { supported: async () => true, lost: () => false, recover: async () => ({ error: 'E_MEMORY_UNCERTAIN',
+              operation_id: operationId, message: 'mixed refs: the branch has the commit, the epoch does not' }) },
+          }) as unknown as ReviewMemory;
+          coordinator.reviewOpener = async () => client();
+          coordinator.reviewMemory = client();
+          const journal = coordinator.publications!;
+          journal.open(attempt, operationId);
+          const prefix = { length: 0, sha256: digest('') };
+          journal.record(attempt, { version: 1, attempt, operation_id: operationId, request: digest('request'), ref: `refs/heads/${branch}`,
+            old: '1'.repeat(40), new: seed, epoch: { old: '2'.repeat(40), new: '3'.repeat(40) }, memory: prefix, log: prefix,
+            plan: digest('plan'), phase: 'intent', outcome: 'unknown' });
+          if (planned) {
+            const core = coordinator.confirmedDiskCore();
+            const state = store.getStateJson(STATE_ID) as PersistedBundleStrategyState;
+            const plan: ReviewWriteJournal = {
+              version: 2, planId: randomUUID(), createdAt: 1, activeGeneration: state.activeGeneration.tag,
+              reviewedThroughSequence: state.reviewedThroughSequence, proposedThroughSequence: store.currentSequence(),
+              coreBefore: core.files.map(f => ({ relativePath: f.relativePath, sha256: digest(f.content) })), coreBeforeSha256: core.sha256,
+              writer: coordinator.reviewWriterIdentity()!, state: 'blocked', blockedReason: 'uncertain-effect',
+              ops: [{ conceptId: 'notes/tea', mode: 'create', operationId, baseSha256: 'absent', requestSha256: digest('x'), status: 'uncertain' }],
+            };
+            (strategy as unknown as { saveReviewWriteJournal(j: ReviewWriteJournal): void }).saveReviewWriteJournal(plan);
+            coordinator.recordUnreconciledWrite({ conceptId: 'notes/tea', operationId, reviewedThroughSequence: 0, durable: true, cause: 'uncertain-effect' });
+          }
+          change();
+          const before = fingerprint(bundle);
+          await strategy.releasePublications();
+          expect(journal.get(attempt)!.unclear).toBe(closes ? 'commit-without-epoch' : undefined);
+          expect(coordinator.hasUnreconciledWrite()).toBe(!closes);
+          expect((strategy as unknown as { publicationsHeldCode: string | null }).publicationsHeldCode).toBe(closes ? null : 'main-not-validated');
+          expect(fingerprint(bundle)).toBe(before);
+        }, undefined, true);
+      }, 30_000);
+    }
+  }
 });
