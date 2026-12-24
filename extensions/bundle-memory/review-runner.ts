@@ -2562,6 +2562,7 @@ export async function applyConfirmedReviewWrites(params: {
  *    stay `planned`, since only the one attempt says what became of them.
  *  - Anything that ends the plan before OKFy announced the publication left nothing: no stop, no credit.
  *  - Credit needs the settled publication and then the live core, read again, to be the one that was staged.
+ *    Where only the live core is not, the hold has the receipt of every operation (`confirmed`).
  */
 async function publishReviewPlan(params: Parameters<typeof applyConfirmedReviewWrites>[0] & {
   before: CoreSnapshot;
@@ -2700,7 +2701,15 @@ async function publishReviewPlan(params: Parameters<typeof applyConfirmedReviewW
   } catch { /* unreadable: not the staged one */ }
   if (!live || !isExpected(live)) {
     const reason = 'Core snapshot does not match the published plan';
-    return commit === null ? nothing(preflightFailed(reason)) : held('credit-not-finalized', reason, true);
+    if (commit === null) return nothing(preflightFailed(reason));
+    // The answer passed every check, so the record has its receipts. No other hold of a whole plan has them: by them the Host
+    // knows this one, and lifts it, uncredited, once the published core is back (BundleMemoryStrategy.isUncreditedCore).
+    for (const op of journal.ops) {
+      op.status = 'confirmed';
+      op.commit = commit;
+      op.versionSha256 = op.mode === 'delete' || op.mode === 'move' ? 'absent' : plan.version(op.conceptId) ?? op.baseSha256;
+    }
+    return held('credit-not-finalized', reason, true);
   }
   const done = { ok: true as const, reviewedThroughSequence: maxSafeSequence, reviewedCount: params.reviewedCount };
   if (commit === null) {

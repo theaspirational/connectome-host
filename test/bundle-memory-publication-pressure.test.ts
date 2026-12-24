@@ -49,7 +49,7 @@ const commits = () => Number(git(['rev-list', '--count', 'main']));
 /** Outlives a Host start, as the bundle and OKFy's lock do. */
 const okfy = {
   /** One entry a publication: where it is interrupted, or null. */
-  set faults(next: Array<'before-refs' | 'after-refs' | null>) { writeFileSync(join(root, 'faults'), JSON.stringify(next)); },
+  set faults(next: Array<'before-refs' | 'after-refs' | 'core-drifts' | null>) { writeFileSync(join(root, 'faults'), JSON.stringify(next)); },
   set locked(on: boolean) { if (on) writeFileSync(join(root, 'locked'), ''); else rmSync(join(root, 'locked'), { force: true }); },
   /** How many plans OKFy was asked to publish. */
   get writes() { return readFileSync(join(root, 'calls'), 'utf8').split('\n').filter(line => line.includes('"okfy_plan_publish"')).length; },
@@ -184,7 +184,7 @@ async function settles(h: Host) {
   await until(() => !h.held(), 'the stop was lifted', () => { clock += 1_000; });
 }
 /** The first long exchange, then a wake that does not fit beside it: the pressure Review's publication is interrupted. */
-async function interrupted(h: Host, faults: Array<'before-refs' | 'after-refs' | null>, ids = ['notes/a']) {
+async function interrupted(h: Host, faults: Array<'before-refs' | 'after-refs' | 'core-drifts' | null>, ids = ['notes/a']) {
   await h.say(long('HISTORY'));
   const reply = h.cm.getAllMessages().at(-1)!;
   okfy.locked = true;
@@ -460,6 +460,32 @@ describe('gitPublication under context pressure', () => {
     expect(await h.strategy.reconcileReviewWriteHold({ agentName: hold.agentName, bundleDnaSha256: hold.bundleDnaSha256,
       operationId: hold.openOperationId! })).toMatchObject({ resolved: true, ops: [{ outcome: 'landed' }] });
     expect(h.timeline().map(e => e.kind)).toEqual(['gap']);
+  }, 60_000);
+
+  test('published, but another live core was met: the window moves past it as a gap; once the core is back the Host lifts the stop, and the gap stays one', async () => {
+    let h = await boot();
+    const { from, through } = await interrupted(h, ['core-drifts']);
+    okfy.locked = false;
+    const gap = { fromSequence: from, throughSequence: through, reason: 'write-unconfirmed', cause: 'uncertain-write' };
+    expect(h.gaps()).toMatchObject([gap]);
+    // Every other condition of a later credit is there.
+    expect(planOf(h)).toMatchObject({ blockedReason: 'credit-not-finalized', sourceSha256: expect.any(String), ops: [{ status: 'confirmed' }] });
+    await passes();
+    await h.stop();
+    h = await boot();
+    await passes();
+    expect([h.held(), h.timeline().map(e => e.kind)]).toEqual([true, ['gap']]);
+    git(['checkout', '-q', 'HEAD', '--', 'core']);
+    await settles(h);
+    await passes();
+    expect(h.gaps()).toMatchObject([gap]);
+    expect([h.timeline().map(e => e.kind), h.strategy.getReviewedThroughSequence(), h.strategy.getReviewWriteHold()]).toEqual([['gap'], 0, null]);
+    expect([okfy.writes, commits()]).toEqual([1, 2]);
+    expect(h.notices.filter(n => n.kind === REVIEW_WRITE_UNCERTAIN_CLEAR_KIND).map(n => n.data)).toMatchObject([{ byHost: true, stretch: 'gap' }]);
+    // The next Review writes, once.
+    h.adapter.creates('notes/b');
+    expect(await reviews(h)).toMatchObject({ ok: true });
+    expect([okfy.writes, commits(), existsSync(join(bundle, 'notes/b.md'))]).toEqual([2, 3, true]);
   }, 60_000);
 
   test('a window over the ordinary room, and then an input no window can carry: the conversation goes on under the same stop', async () => {

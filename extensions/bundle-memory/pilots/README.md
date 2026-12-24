@@ -694,7 +694,11 @@ excluded, keeps Review writes stopped (notice `bundle-publication-held`, with th
 code and, for each open attempt, whether its evidence is mixed or undecided and which Git
 lock files are left; `-clear` when they may go on; the hold view shows the same) while ordinary turns continue. Any other hold
 still needs the operator, also one in memory alone, and one whose write OKFy
-answered while the Host's own check of it failed (`credit-not-finalized`). An
+answered while the Host's own check of it failed (`credit-not-finalized`). One such
+hold the Host lifts itself: the plan is published and the answer was right, but the live
+core was not the published one. Once exactly the published core is back, on disk and in
+HEAD, the hold ends with no credit and nothing sent again, and the stretch is reviewed
+anew; until then it stays. A hold recorded before this version stays the operator's. An
 OKFy adapter that does not offer the publication contract (`publication-link.ts`)
 gets no writes; there is no fallback to direct ones. An open intent of the earlier
 experimental form (version 1, one for each write) is not converted and not sent to OKFy:
@@ -993,7 +997,8 @@ fixed sentence that says only what that cause establishes:
 - `credit-not-finalized`: the write was confirmed, but the reviewed position
   could not be credited or saved; do not repeat it. With `gitPublication` also:
   OKFy answered the write, and the Host's check of the answer or of the core
-  failed.
+  failed. Where only the core did, the Host lifts the hold, without credit, once the
+  published core is back.
 - `process-lost`: a plan was still open when an earlier host process ended;
   whether its open write landed is not known.
 

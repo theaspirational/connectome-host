@@ -9,7 +9,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { JsStore } from '@animalabs/chronicle';
 import { memoryReviewWire } from './fixtures/hold-wire.js';
-import { OkfyWriteRefusedError } from '../extensions/bundle-memory/okfy.js';
+import { digest, OkfyWriteRefusedError } from '../extensions/bundle-memory/okfy.js';
 import { planRequestSha256, publicationRecordType } from '../extensions/bundle-memory/publication-journal.js';
 import { shownLocks } from '../extensions/bundle-memory/publication-link.js';
 import type { ConfirmedReviewWrite } from '../extensions/bundle-memory/review-runner.js';
@@ -256,13 +256,128 @@ describe('announced, then interrupted', () => {
     }
   }, 30_000);
 
-  for (const [what, fault] of [["names another commit", ["wrong-commit"]], ['is right, and the live core is not', ['core-drifts']]] as const) {
-    test(`settled, and the answer ${what}: the operator's, never credited or lifted by the Host`, async () => {
-      const h = await start();
-      w.faults(...fault);
-      expect(await h.review([create('notes/a', 'A.'), update(w, 'core/standing', 'Changed.')])).toMatchObject({ ok: false, writeOutcome: 'unknown' });
+  const both = () => [create('notes/a', 'A.'), update(w, 'core/standing', 'Changed.')];
+  const uncredited = (h: PlanHost) => {
+    const { pendingGeneration, reviewedThroughSequence, v1Gaps, v1Timeline } = h.strategy.getState();
+    expect([h.held(), h.plan()?.blockedReason, w.commits(), called('okfy_plan_publish')]).toEqual([true, 'credit-not-finalized', 2, 1]);
+    expect([pendingGeneration, reviewedThroughSequence, v1Gaps, v1Timeline]).toEqual([null, 0, undefined, undefined]);
+  };
+  const restore = () => w.git('checkout', '-q', 'HEAD', '--', 'core');
+
+  for (const restart of ['never', 'while the core is another one', 'once it is back'] as const) {
+    test(`settled, and the live core is another one (restart: ${restart}): held until exactly the published core is back, then lifted with no credit and no replay`, async () => {
+      let h = await start();
+      const again = async () => { await h.stop(); h = await start(); };
+      w.faults('core-drifts');
+      expect(await h.review(both())).toMatchObject({ ok: false, writeOutcome: 'unknown' });
+      const commit = w.head();
+      const drifted = w.git('status', '--porcelain');
+      expect(drifted).toMatch(/^M core\/\S+$/);
+      expect(h.plan()!.ops.map(op => [op.status, op.commit, op.versionSha256])).toEqual([
+        ['confirmed', commit, w.sha('notes/a')], ['confirmed', commit, digest(`${w.git('show', 'HEAD:core/standing.md')}\n`)]]);
+      if (restart === 'while the core is another one') await again();
+      for (let i = 0; i < 3; i++) await h.look();
+      uncredited(h);
+      // Whatever is there was not touched.
+      expect([w.head(), w.git('status', '--porcelain')]).toEqual([commit, drifted]);
+      restore();
+      if (restart === 'once it is back') await again();
+      const recovers = called('okfy_publication_recover');
       await h.look();
-      expect([h.held(), h.plan()!.blockedReason, w.commits()]).toEqual([true, 'credit-not-finalized', 2]);
+      expect([h.held(), h.plan(), h.journal.held(), w.head(), w.git('status', '--porcelain')]).toEqual([false, null, [], commit, '']);
+      expect(called('okfy_publication_recover')).toBe(recovers);
+      const { reviewedThroughSequence, activeGeneration, pendingGeneration, v1Gaps, v1Timeline } = h.strategy.getState();
+      expect([reviewedThroughSequence, activeGeneration.gen, v1Gaps, v1Timeline]).toEqual([0, 0, undefined, undefined]);
+      // As for any landed core: staged for the next rollover, from the frontier before.
+      expect(pendingGeneration).toMatchObject({ gen: 1, gitCommit: commit, reviewedThroughSequence: 0, provenance: [], coreSha256: h.coordinator.confirmedDiskCore().sha256 });
+      // An independent write goes on top, once, and leaves what was published as it is.
+      expect(await h.review([create('notes/next', 'Next.')])).toMatchObject({ ok: true, gitCommit: w.head() });
+      expect([w.git('rev-parse', 'main^'), w.commits(), h.attempts().length, called('okfy_plan_publish')]).toEqual([commit, 3, 2, 2]);
+      expect(w.git('diff', '--name-only', commit, 'main').split('\n')).toEqual(['log.md', 'meta/memory.jsonl', 'notes/next.md']);
+      expect([w.text('core/standing').includes('Changed.'), w.text('notes/a').includes('A.')]).toEqual([true, true]);
+    }, 30_000);
+  }
+
+  test('a move, a delete and a step without effect beside the other core: their receipts are read back, and the hold ends the same way', async () => {
+    let h = await start();
+    w.faults('core-drifts');
+    const same: ConfirmedReviewWrite = { path: 'notes/plain', mode: 'update', base: w.sha('notes/plain'), content: w.text('notes/plain') };
+    await h.review([same, create('notes/list', 'It names notes/tea.'), move('notes/tea', 'notes/drinks'), remove('notes/draft', 'notes/list')]);
+    uncredited(h);
+    await h.stop();
+    h = await start();
+    expect(h.plan()!.ops.map(op => op.versionSha256)).toEqual([w.sha('notes/plain'), w.sha('notes/list'), 'absent', 'absent']);
+    await h.look();
+    uncredited(h);
+    restore();
+    await h.look();
+    // No core page was in the plan: nothing is staged.
+    expect([h.held(), h.plan(), h.strategy.getState().pendingGeneration, h.strategy.getReviewedThroughSequence()]).toEqual([false, null, null, 0]);
+    expect(await h.review([create('notes/next', 'Next.')])).toMatchObject({ ok: true });
+  }, 30_000);
+
+  test('not lifted while anything else is not as published: another core committed, a page of the plan edited, a stray core page, the commit off main', async () => {
+    const h = await start();
+    w.faults('core-drifts');
+    await h.review(both());
+    const commit = w.head();
+    const kept = async () => {
+      const [at, status] = [w.head(), w.git('status', '--porcelain')];
+      await h.look();
+      expect([h.held(), h.plan()!.blockedReason, h.strategy.getState().pendingGeneration, h.strategy.getReviewedThroughSequence()]).toEqual([true, 'credit-not-finalized', null, 0]);
+      expect([w.head(), w.git('status', '--porcelain'), called('okfy_plan_publish')]).toEqual([at, status, 1]);
+    };
+    // The clean tree is not enough: the owner committed that other core.
+    w.git('commit', '-qam', 'Another core');
+    await kept();
+    w.git('reset', '-q', '--hard', commit);
+    writeFileSync(join(w.bundle, 'notes/a.md'), page('Edited since.'));
+    await kept();
+    w.git('checkout', '-q', 'HEAD', '--', 'notes');
+    writeFileSync(join(w.bundle, 'core/stray.md'), page('A stray fact.'));
+    await kept();
+    rmSync(join(w.bundle, 'core/stray.md'));
+    w.git('reset', '-q', '--hard', 'main^');
+    await kept();
+    w.git('reset', '-q', '--hard', commit);
+    await h.look();
+    expect([h.held(), h.plan(), h.strategy.getReviewedThroughSequence()]).toEqual([false, null, 0]);
+  }, 30_000);
+
+  // `spoil`: what the record says instead, over a bundle that is exactly as published.
+  for (const [what, spoil] of [
+    ['the answer named another commit', null],
+    ['the credit was refused after the core was checked', 'credit'],
+    ['one operation has no receipt', 'receipt'],
+    ['a receipt names another commit', 'commit'],
+  ] as const) {
+    test(`${what}: the operator's, also after a restart, and never credited`, async () => {
+      let h = await start();
+      const inner = () => h.strategy as unknown as { saveReviewWriteJournal(j: unknown): void; blockReviewWriteJournal(cause: string): boolean };
+      w.faults(spoil === null ? 'wrong-commit' : spoil === 'credit' ? null : 'core-drifts');
+      expect(await h.review(both())).toMatchObject({ ok: spoil === 'credit' });
+      restore();
+      if (spoil === 'credit') {
+        // As the strategy does when its own check before the credit fails.
+        expect(inner().blockReviewWriteJournal('credit-not-finalized')).toBe(true);
+      } else if (spoil !== null) {
+        const plan = structuredClone(h.plan()!);
+        const op = plan.ops[1]!;
+        if (spoil === 'commit') op.commit = 'f'.repeat(40);
+        else { op.status = 'uncertain'; delete op.commit; delete op.versionSha256; }
+        inner().saveReviewWriteJournal(plan);
+      }
+      expect(w.git('status', '--porcelain')).toBe('');
+      if (spoil !== 'credit') for (let i = 0; i < 3; i++) await h.look();
+      await h.stop();
+      h = await start();
+      for (let i = 0; i < 3; i++) await h.look();
+      uncredited(h);
+      // The operator still can, as before.
+      const hold = h.strategy.describeReviewWriteHold()!;
+      expect(await h.strategy.reconcileReviewWriteHold({ agentName: hold.agentName, bundleDnaSha256: hold.bundleDnaSha256, operationId: hold.openOperationId! }))
+        .toMatchObject({ resolved: true, ops: [{ outcome: 'landed' }, { outcome: 'landed' }] });
+      expect(h.strategy.getReviewedThroughSequence()).toBe(0);
     }, 30_000);
   }
 

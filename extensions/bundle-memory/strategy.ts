@@ -4408,8 +4408,8 @@ export class BundleMemoryStrategy implements ContextStrategy {
   /**
    * Explicit operator reconciliation of a durable write stop. Never dispatches
    * a write and makes no new Review; at most it credits the stretch the plan's own
-   * Review had read, in the timeline (`publishedCredit`). The Host calls it itself in one case only:
-   * gitPublication, for the hold of an interrupted publication
+   * Review had read, in the timeline (`publishedCredit`). The Host calls it itself only under
+   * gitPublication, for the hold of an interrupted publication or of a published plan that found another live core
    * (`releasePublications`); its attempts are settled first, by OKFy and from
    * the stored intents.
    *
@@ -5204,8 +5204,9 @@ export class BundleMemoryStrategy implements ContextStrategy {
    * gitPublication: settle what an interruption left, and lift the stop that
    * belongs to it, without an operator. Runs at start, before and after
    * each Review, and from the tick while something is held. Lifted are only the stop this Host raised
-   * for its publications and the hold of a plan whose publication was
-   * interrupted; any other stays for the operator. What cannot be settled stays
+   * for its publications, the hold of a plan whose publication was
+   * interrupted, and the one of a published plan that found another live core
+   * (isUncreditedCore); any other stays for the operator. What cannot be settled stays
    * stopped, is said once, and is looked at again with a growing pause.
    */
   releasePublications(): Promise<void> {
@@ -5292,6 +5293,21 @@ export class BundleMemoryStrategy implements ContextStrategy {
   }
 
   /**
+   * Whether the hold is of a plan that is published and settled, with OKFy's answer checked, and that got no credit only
+   * because the live core was not the published one (publishReviewPlan). That hold alone has a receipt of the published
+   * commit for every operation; any other `credit-not-finalized` has not, and is the operator's. It says nothing about the
+   * core now: `reconcileWriteHold` proves that, stages it and gives no credit (publishedCredit).
+   */
+  private isUncreditedCore(publications: PublicationJournal): boolean {
+    const read = readReviewWriteJournal(this.state.reviewWriteJournal, this.state, this.store!.currentSequence());
+    if (!read.ok || read.journal.blockedReason !== 'credit-not-finalized') return false;
+    const { planId, ops } = read.journal;
+    const last = publications.of(planId).at(-1);
+    return last !== undefined && !last.unclear && last.intent?.outcome === 'published' && last.intent.phase === 'settled' &&
+      ops.every(op => op.status === 'confirmed' && op.commit === last.intent!.new);
+  }
+
+  /**
    * The stop of an interrupted plan is lifted at once the first time. Lifting
    * it lets the next (paid) Review start, so interruptions that repeat with no
    * write going through wait longer each time, and in the end for the operator.
@@ -5342,7 +5358,7 @@ export class BundleMemoryStrategy implements ContextStrategy {
     const hold = this.describeReviewWriteHold();
     if (hold) {
       const kept = this.planHoldRefusal(journal);
-      if (kept) return kept === 'operator' ? null : kept;
+      if (kept && !(kept === 'operator' && this.isUncreditedCore(journal))) return kept === 'operator' ? null : kept;
       if (this.publicationRepeatsNow()) {
         // The files of what was published need not wait for it.
         await this.settleStoredPublications(journal);
