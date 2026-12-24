@@ -23,10 +23,24 @@
  * authority (`allowHostCommands`) is given to this private connection alone,
  * which AF does not know, and only this one command is answered on it.
  *
+ * The Host asks for no `okfy_propose`, and `attempt` may be nullable.
+ *
+ * Not in OKFy yet, and needed for writes to go on after the owner rewrote main
+ * below the last published commit: `publish` refuses every write while the
+ * epoch names a commit that main lacks, and the Host moves no ref. The least
+ * that would do is one call, `okfy_publication_rebase` `{ epoch, main }`: under
+ * the review lock, only while the epoch ref is `epoch`, says "published" and
+ * names a commit outside the first-parent history of the branch, and the branch
+ * is `main`, replace it in one transaction (update the epoch, verify the branch)
+ * by `{ attempt: <fresh>, epoch: <the old one>, outcome: "not-published",
+ * commit: null }`; anything else is refused. Until then the Host keeps Review
+ * writes stopped and looks again (`epochFault`).
+ *
  * No request is kept or sent again: recovery needs the stored intent only.
  */
 import { randomUUID } from 'node:crypto';
 import type { McplServerConnection } from '@animalabs/agent-framework';
+import type { BundleStore } from './bundle-store.js';
 import type { CallTool } from './okfy.js';
 import type { PublicationContradiction, PublicationIntent, PublicationJournal } from './publication-journal.js';
 
@@ -39,8 +53,10 @@ export type PublicationJournalSource = () => PublicationJournal | null;
 
 /** What a Review client that publishes by Git refs offers the reconciliation. */
 export interface PublicationClient {
-  /** Whether the connected OKFy adapter does the three things above. */
+  /** Whether the connected OKFy adapter does the three things above. Rejects when it could not be asked. */
   supported(): Promise<boolean>;
+  /** The connection ended, or a write got no answer: the child is to be drained and replaced. */
+  lost(): boolean;
   /** `publication.recover` for a stored intent: OKFy's answer. It never applies the operation. */
   recover(intent: PublicationIntent): Promise<unknown>;
 }
@@ -48,6 +64,36 @@ export interface PublicationClient {
 type Fields = Record<string, unknown>;
 const fields = (value: unknown): Fields | null =>
   value !== null && typeof value === 'object' && !Array.isArray(value) ? value as Fields : null;
+
+const EPOCH = 'refs/okfy/epoch';
+/** What `publish` of b6ed8e2f says, before any intent, when the epoch stops every write. */
+const EPOCH_REFUSALS = [
+  "mixed refs: the epoch names a commit the branch's first-parent history lacks", `${EPOCH} does not hold a readable epoch`,
+];
+
+/**
+ * Whether OKFy would refuse every write over its epoch: the condition `publish`
+ * checks first, read here (never changed) because OKFy has no call that says it
+ * without a write, and a write costs a whole Review. `epoch-stale`: the last
+ * published commit is not in main's first-parent history any more.
+ */
+export function epochFault(git: Pick<BundleStore, 'gitAnswer'>): 'epoch-stale' | 'publication-unsettled' | null {
+  try {
+    const read = (...args: string[]) => {
+      const { status, stdout, stderr } = git.gitAnswer(args);
+      if (status !== 0 || stderr !== '') throw new Error('unreadable');
+      return stdout.toString('utf8').trim();
+    };
+    const oid = read('for-each-ref', '--format=%(objectname)', EPOCH);
+    if (oid === '') return null;
+    const last = fields(JSON.parse(read('cat-file', 'blob', oid)));
+    if (!last || !['attempt', 'epoch', 'outcome', 'commit'].every(key => Object.hasOwn(last, key))) return 'publication-unsettled';
+    if (last.outcome !== 'published') return null;
+    return read('rev-list', '--first-parent', 'HEAD').split('\n').includes(String(last.commit)) ? null : 'epoch-stale';
+  } catch {
+    return 'publication-unsettled';
+  }
+}
 
 /** True when a `tools/list` inventory shows the publication contract. */
 export function okfyTakesPublication(tools: unknown): boolean {
@@ -74,6 +120,8 @@ export function linkPublications(
 ): { write: CallTool; client: PublicationClient } {
   /** The attempts this client was given; an intent for any other is not stored. */
   const mine = new Set<string>();
+  let lost = false;
+  connection.on('close', () => { lost = true; });
   connection.on('host-command', (params: unknown, responder?: {
     respond(result: unknown): void; respondError(code: number, message: string): void;
   }) => {
@@ -99,7 +147,13 @@ export function linkPublications(
     const operationId = String(input.operation_id);
     const journal = journalOf();
     if (!journal) return nothingPublished('the memory store is not open; nothing was sent');
-    if (!await supported()) return nothingPublished('the connected OKFy does not publish by Git refs; nothing was sent');
+    let takes: boolean;
+    try {
+      takes = await supported();
+    } catch {
+      return nothingPublished('OKFy could not be asked for its tools; nothing was sent');
+    }
+    if (!takes) return nothingPublished('the connected OKFy does not publish by Git refs; nothing was sent');
     const attempt = randomUUID();
     try {
       journal.open(attempt, operationId);
@@ -113,17 +167,29 @@ export function linkPublications(
     try {
       answer = await callTool(tool, { ...input, attempt });
     } catch (err) {
+      // Not a cancellation: the child may still be at work, and may still ask for a record.
       failure = err;
+      lost = true;
     }
     const intent = journal.get(attempt)?.intent ?? null;
     if (intent === null) {
       // From here on no intent of this attempt is stored, so OKFy, still running or not, moves no ref for it.
-      journal.withdraw(attempt);
-      if (answer === undefined) return nothingPublished('OKFy ended or gave no answer before it announced a publication');
-      const said = fields(JSON.parse(answer));
-      // An error is OKFy's to explain; an uncertain one is about the bundle and still stops the plan.
-      if (said?.error) return answer;
-      if (said?.effect === 'no-op') return nothingPublished('the page is already as requested');
+      if (answer === undefined) {
+        journal.withdraw(attempt, 'lost');
+        return nothingPublished('OKFy ended or gave no answer before it announced a publication');
+      }
+      let said: Fields | null = null;
+      try { said = fields(JSON.parse(answer)); } catch { /* no answer at all: uncertain */ }
+      const { error, effect, persisted, message } = said ?? {};
+      const refused = typeof error === 'string' && error !== '' && error !== 'E_MEMORY_UNCERTAIN' && persisted !== true &&
+        (effect === undefined || effect === 'refused');
+      if (refused || (said && !error && effect === 'no-op')) {
+        journal.withdraw(attempt);
+        return refused ? answer : nothingPublished('the page is already as requested');
+      }
+      // About the bundle, not about this attempt: it still stops the plan.
+      journal.withdraw(attempt, error === 'E_MEMORY_UNCERTAIN' && EPOCH_REFUSALS.includes(String(message)) ? 'epoch-stale' : 'uncertain');
+      if (error) return answer;
       throw new Error('OKFy reported a write that it did not announce');
     }
     if (intent.outcome === 'not-published') return nothingPublished('the publication was fenced');
@@ -136,7 +202,7 @@ export function linkPublications(
 
   return {
     write,
-    client: { supported, recover: async intent => JSON.parse(await callTool(PUBLICATION_RECOVER_TOOL, { intent })) as unknown },
+    client: { supported, lost: () => lost, recover: async intent => JSON.parse(await callTool(PUBLICATION_RECOVER_TOOL, { intent })) as unknown },
   };
 }
 
@@ -175,7 +241,7 @@ export async function settlePublications(
   for (const { attempt, intent } of journal.outstanding()) {
     if (journal.fault !== null) break;
     if (intent === null) {
-      journal.withdraw(attempt);
+      journal.withdraw(attempt, 'lost');
       continue;
     }
     let answer: Fields | null;

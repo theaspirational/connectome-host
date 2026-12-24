@@ -112,6 +112,12 @@ export interface UnreconciledReviewWrite {
    */
   readonly durable?: true;
   readonly cause?: ReviewWriteHoldReason;
+  /**
+   * gitPublication: the Host itself holds Review for this (a code of the
+   * strategy's), no write of a plan is in doubt. Only such a stop is lifted
+   * without a plan's evidence, and only its `bundle-publication-held` notice speaks of it.
+   */
+  readonly publication?: string;
 }
 
 export type OpsNotifier = (
@@ -956,8 +962,10 @@ export class BundleMemoryCoordinator {
     anchor?: Sequence;
     durable?: boolean;
     cause?: ReviewWriteHoldReason;
+    publication?: string;
   }): UnreconciledReviewWrite {
-    if (this.unreconciledWrite) {
+    // A stop of the Host's own for its publications gives way to any other, and never hides one.
+    if (this.unreconciledWrite && !this.unreconciledWrite.publication) {
       // A stop that gains a durable journal keeps its identity; only the
       // durability of the record is raised, never lowered.
       if (info.durable && !this.unreconciledWrite.durable) {
@@ -983,9 +991,10 @@ export class BundleMemoryCoordinator {
       ...(info.anchor !== undefined ? { anchor: info.anchor } : {}),
       ...(info.durable ? { durable: true as const } : {}),
       ...(info.cause ? { cause: info.cause } : {}),
+      ...(info.publication ? { publication: info.publication } : {}),
     });
     this.unreconciledWrite = record;
-    this.announceUnreconciledWrite(record);
+    if (!record.publication) this.announceUnreconciledWrite(record);
     return record;
   }
 
@@ -1032,7 +1041,7 @@ export class BundleMemoryCoordinator {
     this.unreconciledWrite = null;
     const announced = !this.unreconciledNoticeDue;
     this.unreconciledNoticeDue = false;
-    if (announced) {
+    if (announced && !record.publication) {
       this.notify(`${DEFAULT_REVIEW_WRITE_ALERT_KIND}-clear`, this.agentName, detail, {
         conceptId: record.conceptId,
         ...(record.operationId ? { operationId: record.operationId } : {}),

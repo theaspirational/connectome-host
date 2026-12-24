@@ -3,6 +3,8 @@
   resident's Chronicle store before a ref moves. After an interruption the Host
   settles the attempt through OKFy and lifts the stop that belongs to it by
   itself; contradictory evidence closes the attempt as unclear, with a gap, no
-  credit and no replay. Unproven or damaged evidence keeps Review writes stopped,
-  with a notice, while ordinary turns continue. It needs an OKFy adapter that
+  credit and no replay, also where its commit is visible. Unproven or damaged
+  evidence, or a `main` that lost the last published commit (OKFy then refuses
+  every write), keeps Review writes stopped, with a notice, while ordinary turns
+  continue and the Host looks again. It needs an OKFy adapter that
   offers the publication contract (`publication-link.ts`).

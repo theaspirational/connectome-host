@@ -83,6 +83,8 @@ class Host:
         self.calls += 1
         if self.calls == 1 and fault("before-intent"):
             die()
+        if self.calls == 1 and fault("stall-before-intent"):
+            time.sleep(3)
         if self.calls == 2 and fault("before-outcome"):
             die()
         if self.calls == 2 and fault("outcome-unrecorded"):
@@ -116,6 +118,9 @@ def call(name, a):
     bundle = Bundle(root)
     if name == "okfy_publication_recover":
         return publication.recover(bundle, a["intent"])
+    if fault("uncertain"):
+        return {"error": "E_MEMORY_UNCERTAIN", "effect": "uncertain", "operation_id": a["operation_id"],
+                "message": "notes/room changed during planning"}
     host = Host(a["attempt"]) if a.get("attempt") else None
     if name == "okfy_write":
         if fault("ignore-attempt"):
@@ -142,7 +147,7 @@ def tool(ident, name, arguments):
     send({"jsonrpc": "2.0", "id": ident, "result": {"content": [{"type": "text", "text": json.dumps(out)}]}})
 
 
-attempt = {"attempt": {"type": "string"}} if scratch and not bare else {}
+attempt = {"attempt": {"anyOf": [{"type": "string"}, {"type": "null"}], "default": None}} if scratch and not bare else {}
 TOOLS = [{"name": n, "description": "fixture", "inputSchema": {"type": "object", "properties": attempt}}
          for n in ("okfy_write", "okfy_reorganize")]
 if attempt:
@@ -153,10 +158,15 @@ for line in sys.stdin:
     ident, method = message.get("id"), message.get("method")
     if method is None:
         answers[ident].put(message)
+        if os.environ.get("ACK_LOG"):
+            with open(os.environ["ACK_LOG"], "a") as log:
+                log.write(json.dumps(message.get("result") or "refused") + "\n")
     elif method == "initialize":
         send({"jsonrpc": "2.0", "id": ident, "result": {
             "protocolVersion": message["params"]["protocolVersion"], "capabilities": {"tools": {}},
             "serverInfo": {"name": "okfy-publication-fixture", "version": "0"}}})
+    elif method == "tools/list" and fault("list-fails"):
+        send({"jsonrpc": "2.0", "id": ident, "error": {"code": -32000, "message": "fixture: not now"}})
     elif method == "tools/list":
         send({"jsonrpc": "2.0", "id": ident, "result": {"tools": TOOLS}})
     elif method == "tools/call":

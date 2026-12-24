@@ -18,7 +18,7 @@ import { inventoryDifference, orderCoreFiles, snapshot } from './bundle-store.js
 import type { InitialBaselineState } from './initial-baseline.js';
 import { acceptInitialBaseline } from './initial-baseline.js';
 import { PublicationJournal, type PublicationContradiction } from './publication-journal.js';
-import { settlePublications } from './publication-link.js';
+import { epochFault, settlePublications } from './publication-link.js';
 import type { JsStore } from '@animalabs/chronicle';
 import type { V1TimelineReadSource } from './timeline-read.js';
 import { DEFAULT_REVIEW_PROMPTS } from './review-prompts.js';
@@ -69,7 +69,7 @@ import { V1_HANDOFF_WAKE_MAX_ASKS, V1_HANDOFF_WAKE_PAUSE_MS } from './handoff-wa
 import type { NormalizedRequest } from '@animalabs/membrane';
 import { storedBodyDigest, type AnsweredRequestReceipt } from '@animalabs/agent-framework';
 import { OPERATION_ID_RE, digest as sha256Text } from './okfy.js';
-import type { BundleMemoryCoordinator, NativeReviewPassCode, NativeReviewPassStage } from './coordinator.js';
+import type { BundleMemoryCoordinator, NativeReviewPassCode, NativeReviewPassStage, UnreconciledReviewWrite } from './coordinator.js';
 import { buildAtomicUnits, checkCutAt, getToolResultIds, getToolUseIds, type CutAtBlocker } from './cut-planner.js';
 import { isPrivateAttemptViewSupported } from './host-private-attempts.js';
 import { effectiveNativeOutputReserveTokens } from './review-room.js';
@@ -455,6 +455,24 @@ export const V1_REVIEW_PAUSE_REASON = 'private Memory Review in progress';
 /** gitPublication: how long after a settling that did not close everything it is tried again, doubled each time. */
 const PUBLICATION_RETRY_MS = 15_000;
 const MAX_PUBLICATION_RETRY_MS = 600_000;
+/** gitPublication: stops lifted by the Host itself in a row, with no Review write that went through between them. */
+const MAX_PUBLICATION_REPEATS = 4;
+
+/** gitPublication: why Review writes stay stopped, where no reconciliation code says it. */
+const PUBLICATION_HOLD_TEXT = {
+  'epoch-stale': 'OKFy\'s publication epoch names a commit that main no longer has, and OKFy refuses every write until they agree; ' +
+    'nothing is changed or sent for it',
+  'adapter-unsupported': 'the connected OKFy does not publish by Git refs; nothing was sent',
+  'adapter-unknown': 'the connected OKFy could not be asked whether it publishes by Git refs; nothing was sent',
+  'review-client-lost': 'the connection to OKFy ended and could not be opened again yet',
+  'okfy-uncertain': 'OKFy answered that the state of the bundle is uncertain, without announcing a publication; ' +
+    'explicit reconciliation is required',
+  'publication-repeated': 'Review writes were interrupted again and again; the next one waits, and after several only ' +
+    'explicit reconciliation or a restart resumes them',
+} as const;
+type PublicationHoldCode = keyof typeof PUBLICATION_HOLD_TEXT | ReviewWriteReconcileCode;
+const publicationHoldText = (code: string): string =>
+  (PUBLICATION_HOLD_TEXT as Record<string, string>)[code] ?? REVIEW_WRITE_RECONCILE_TEXT[code as ReviewWriteReconcileCode] ?? code;
 
 /** State with the write journal set, or with the key removed for null (so a cleared state equals one that never had it). */
 function withWriteJournal(
@@ -4306,9 +4324,9 @@ export class BundleMemoryStrategy implements ContextStrategy {
   /**
    * Explicit operator reconciliation of a durable write stop. Never dispatches
    * a write (no replay, no credit). The Host calls it itself in one case only:
-   * gitPublication, for a hold whose every dispatched write is a recorded
-   * publication attempt (`releasePublications`); those attempts are settled
-   * first, by OKFy and from the stored intents.
+   * gitPublication, for the hold of an interrupted publication
+   * (`releasePublications`); its attempts are settled first, by OKFy and from
+   * the stored intents.
    *
    * Binding: the caller names the runtime agent, the bundle (its pinned DNA
    * manifest digest) and the hold's one open operation, exactly.
@@ -4325,7 +4343,8 @@ export class BundleMemoryStrategy implements ContextStrategy {
    *    never dispatched, OKFy stated a refusal, or its writer process is one
    *    this Host process launched and has confirmed exited;
    *  - unclear (gitPublication): `publication.recover` found contradictory
-   *    evidence while it excluded every earlier writer;
+   *    evidence while it excluded every earlier writer, also where the
+   *    operation's commit is there: a gap, and never credit or staged core;
    *  - writer-unsettled: as not-landed, except that the writer's exit is not
    *    proven (for example it belonged to an earlier Host process). Never
    *    settled: a snapshot of absence does not bind a writer still running;
@@ -4510,10 +4529,14 @@ export class BundleMemoryStrategy implements ContextStrategy {
         if (committed.kind === 'invalid') {
           outcome = 'diverged';
         } else if (committed.kind === 'committed') {
-          outcome = dispatched && committed.baseSha256 === op.baseSha256 &&
+          // A commit of an attempt that proved to have none contradicts it: only an operator may take it as landed.
+          outcome = dispatched && !(this.releasingPublications && attempted(op.operationId) === 'never') &&
+            committed.baseSha256 === op.baseSha256 &&
             atHead === committed.sha256 && onDisk === committed.sha256 &&
             (op.status !== 'confirmed' || (op.versionSha256 === committed.sha256 && op.commit === committed.commit))
             ? 'landed' : 'diverged';
+          // Contradicted evidence gives no credit for the commit that is there, and stages no core of it.
+          if (outcome === 'landed' && attempted(op.operationId) === 'unclear') outcome = 'unclear';
           if (outcome === 'landed' && op.conceptId.startsWith('core/')) {
             landedCore.set(relativePath, committed.sha256);
             beforeImages.set(relativePath, store.committedFileText(committed.parent, relativePath));
@@ -4632,11 +4655,14 @@ export class BundleMemoryStrategy implements ContextStrategy {
     }
     const prev = this.state;
     let next: PersistedBundleStrategyState = { ...withWriteJournal(prev, null), pendingGeneration };
-    if (ops.some(op => op.outcome === 'unclear')) {
+    const unclear = ops.some(op => op.outcome === 'unclear');
+    if (unclear || contradicted.size > 0) {
       // Nobody knows what became of the write, so what main holds now is checked afresh before anything may follow it.
       const refused = this.mainFault(evidence.head, next);
       if (refused !== null) return failed('main-not-validated', refused, report);
-      next = this.withUnclearGap(next, journal.proposedThroughSequence);
+      const planned = new Set(journal.ops.map(op => op.operationId));
+      next = this.withUnclearGap(next, Math.max(unclear ? journal.proposedThroughSequence : 0,
+        this.openedBefore([...contradicted.keys()].filter(a => !planned.has(publications!.get(a)!.operationId)))));
     }
     try {
       for (const [attempt, reason] of contradicted) publications!.unclear(attempt, reason);
@@ -4660,11 +4686,14 @@ export class BundleMemoryStrategy implements ContextStrategy {
     this.coordinator.clearUnreconciledWrite(
       `Review write stop reconciled ${this.releasingPublications ? 'from the recorded publications' : 'explicitly'} ` +
       `(${ops.filter(op => op.outcome === 'landed').length} of ${ops.length} recorded writes landed` +
-      `${ops.some(op => op.outcome === 'unclear') ? ', one closed as unclear and recorded as a gap' : ''}); ` +
+      `${unclear ? ', one closed as unclear and recorded as a gap' : ''}); ` +
       `frontier unchanged at ${this.state.reviewedThroughSequence}.` +
       (pressureStillHeld ? ' The ordinary turn remains held by v1 pressure recovery.' : ''),
       pressureStillHeld,
     );
+    if (!this.releasingPublications) this.publicationRepeats = { count: 0, at: 0, last: null };
+    // The plan is settled. Whether OKFy takes another write is a question of its own.
+    this.stopForPublications();
     return {
       resolved: true,
       code: 'reconciled',
@@ -4708,43 +4737,85 @@ export class BundleMemoryStrategy implements ContextStrategy {
     return { ...state, v1Gaps: [...(state.v1Gaps ?? []), gap], ...this.v1TimelineOwing([gap]) };
   }
 
+  /** The last stored position a plan of these attempts can have covered, where the plan itself is not known. */
+  private openedBefore(attempts: readonly string[]): Sequence {
+    const journal = this.coordinator.publications!;
+    return Math.min(this.store!.currentSequence(), Math.max(0, ...attempts.map(a => journal.openedAt(a) ?? 0)));
+  }
+
   private releasingPublications: Promise<void> | null = null;
   private publicationRetry = { at: 0, delayMs: PUBLICATION_RETRY_MS };
   private publicationsHeldCode: string | null = null;
+  /** Stops lifted in a row; when the next may be; the latest attempt at the last one. */
+  private publicationRepeats: { count: number; at: number; last: string | null } = { count: 0, at: 0, last: null };
+  /** When a lost Review client may be replaced again. */
+  private publicationReopen = { at: 0, delayMs: PUBLICATION_RETRY_MS };
 
-  /** gitPublication: stop Review and rollover while an attempt is not settled, or nothing can be recorded. Ordinary turns go on. */
-  private stopForPublications(unsupported = false): void {
+  /** What of the publications themselves stands against any write now, plan or no plan. Read from Chronicle and Git, so it outlives a restart. */
+  private publicationFault(): PublicationHoldCode | null {
     const journal = this.coordinator.publications;
-    const open = journal?.outstanding()[0];
-    if (!journal || (journal.fault === null && !open && !unsupported) || this.coordinator.hasUnreconciledWrite()) return;
+    if (!journal) return null;
+    return journal.fault !== null || journal.outstanding().length > 0 ? 'publication-unsettled' : epochFault(this.coordinator.store);
+  }
+
+  /** gitPublication: stop Review and rollover for `code`. A stop of any other origin is left as it is. Ordinary turns go on. */
+  private stopForPublications(code: PublicationHoldCode | null = this.publicationFault()): void {
+    const standing = this.coordinator.getUnreconciledWrite();
+    if (code === null || (standing && !standing.publication)) return;
     this.coordinator.recordUnreconciledWrite({
-      conceptId: 'unknown', operationId: open?.operationId, reviewedThroughSequence: this.state.reviewedThroughSequence,
-      anchor: this.state.anchor, durable: true, cause: 'process-lost',
+      conceptId: 'unknown', operationId: this.coordinator.publications?.outstanding()[0]?.operationId,
+      reviewedThroughSequence: this.state.reviewedThroughSequence, anchor: this.state.anchor, durable: true, publication: code,
     });
+  }
+
+  /** Why Review is stopped, for a refused start. */
+  private reviewStopText(stop: UnreconciledReviewWrite): string {
+    return stop.publication
+      ? `${stop.publication}: ${publicationHoldText(stop.publication)}`
+      : `ambiguous OKFy write outcome for ${stop.conceptId}${stop.operationId ? ` (op=${stop.operationId})` : ''}; ` +
+        'reconcile bundle before restart';
+  }
+
+  /** The refusal of a Review start while `stop` stands. No write is unknown under one of the publications' own. */
+  private reviewStopped(stop: UnreconciledReviewWrite): MemoryReviewFailure {
+    return {
+      ok: false,
+      reason: `Memory Review stopped: ${this.reviewStopText(stop)}`,
+      ...(stop.publication ? {} : {
+        writeOutcome: 'unknown' as const,
+        conceptId: stop.conceptId,
+        ...(stop.operationId ? { operationId: stop.operationId } : {}),
+      }),
+    };
   }
 
   /**
    * gitPublication: settle what an interruption left, and lift the stop that
    * belongs to it, without an operator. Runs at start, after a pass, and from
-   * the tick while something is held. The hold of a plan is released only when
-   * each of its dispatched writes is a recorded attempt; any other hold stays
-   * for the operator. What cannot be settled stays stopped, and is said once.
+   * the tick while something is held. Lifted are only the stop this Host raised
+   * for its publications and the hold of a plan whose publication was
+   * interrupted; any other stays for the operator. What cannot be settled stays
+   * stopped, is said once, and is looked at again with a growing pause.
    */
   releasePublications(): Promise<void> {
     if (this.releasingPublications) return this.releasingPublications;
-    const run = this.releaseSettledPublications().catch(err => {
+    const run = this.releaseSettledPublications().catch((err): PublicationHoldCode => {
       this.coordinator.recordReconcileDiagnostic('publication-unsettled', err);
       return 'publication-unsettled';
     }).then(code => {
       if (code === null) {
         this.publicationRetry = { at: 0, delayMs: PUBLICATION_RETRY_MS };
+        if (this.publicationsHeldCode !== null && !this.coordinator.hasUnreconciledWrite()) {
+          this.coordinator.notice('bundle-publication-held-clear', 'Memory Review writes may go on; nothing was sent again or credited');
+        }
       } else {
         const { delayMs } = this.publicationRetry;
         this.publicationRetry = { at: this.now() + delayMs, delayMs: Math.min(delayMs * 2, MAX_PUBLICATION_RETRY_MS) };
+        // An operator's reconciliation is at work, and says itself how it ends.
+        if (code === 'already-running') return;
         if (code !== this.publicationsHeldCode) {
-          this.coordinator.notice('bundle-publication-held', `Memory Review writes stay stopped (${code}): ` +
-            `${REVIEW_WRITE_RECONCILE_TEXT[code as ReviewWriteReconcileCode] ?? 'the connected OKFy does not publish by Git refs'}. ` +
-            'Ordinary turns continue');
+          this.coordinator.notice('bundle-publication-held',
+            `Memory Review writes stay stopped (${code}): ${publicationHoldText(code)}. Ordinary turns continue`);
         }
       }
       this.publicationsHeldCode = code;
@@ -4753,42 +4824,136 @@ export class BundleMemoryStrategy implements ContextStrategy {
     return run;
   }
 
+  /** Close the Review client whose child ended or did not answer, once it is proven exited, and open another; with a growing pause. */
+  private async replaceReviewClient(): Promise<boolean> {
+    const now = this.now();
+    const { at, delayMs } = this.publicationReopen;
+    if (now < at) return false;
+    const next = now - at > MAX_PUBLICATION_RETRY_MS ? PUBLICATION_RETRY_MS : Math.min(delayMs * 2, MAX_PUBLICATION_RETRY_MS);
+    this.publicationReopen = { at: now + next, delayMs: next };
+    try {
+      await this.coordinator.closeReviewWriter();
+      return await this.coordinator.reopenReviewWriter();
+    } catch (err) {
+      this.coordinator.recordReconcileDiagnostic('review-client-reopen', err);
+      return false;
+    }
+  }
+
+  /** Whether the Host may settle the hold of this plan itself: null, or why not (`operator`: it is no interrupted publication). */
+  private planHoldRefusal(journal: PublicationJournal): 'operator' | 'okfy-uncertain' | null {
+    const read = readReviewWriteJournal(this.state.reviewWriteJournal, this.state, this.store!.currentSequence());
+    if (!read.ok) return 'operator';
+    const { ops, blockedReason } = read.journal;
+    const dispatched = (status: ReviewWriteOpStatus) => status !== 'planned' && status !== 'refused';
+    if (ops.some(op => dispatched(op.status) && journal.of(op.operationId).length === 0)) return 'operator';
+    if (ops.some(op => journal.of(op.operationId).some(a => a.because === 'uncertain'))) return 'okfy-uncertain';
+    if (blockedReason === 'credit-not-finalized') return 'operator';
+    if (blockedReason === 'incomplete-plan') {
+      // Stopped by a refusal or a gate. An interruption only if the attempt itself was lost or fenced.
+      const last = journal.of(openReviewWriteOperation(read.journal).operationId).at(-1);
+      if (last?.because !== 'lost' && last?.intent?.outcome !== 'not-published') return 'operator';
+    }
+    return null;
+  }
+
+  /**
+   * The stop of an interrupted plan is lifted at once the first time. Lifting
+   * it lets the next (paid) Review start, so interruptions that repeat with no
+   * write going through wait longer each time, and in the end for the operator.
+   */
+  private publicationRepeatsNow(): boolean {
+    const repeats = this.publicationRepeats;
+    if (repeats.count === 0) return false;
+    if (repeats.count > MAX_PUBLICATION_REPEATS) return true;
+    if (repeats.at === 0) repeats.at = this.now() + PUBLICATION_RETRY_MS * 2 ** (repeats.count - 1);
+    return this.now() < repeats.at;
+  }
+
   /** Null: nothing of a publication is held any more (or nothing can be done yet). Otherwise the code of what stands. */
-  private async releaseSettledPublications(): Promise<string | null> {
+  private async releaseSettledPublications(): Promise<PublicationHoldCode | null> {
     const journal = this.coordinator.publications;
     if (!journal || !this.store || this.activeReviewPromise || this.coordinator.isStopped()) return null;
+    if (this.reconcilingWriteHold) return 'already-running';
+    const gone = () => this.coordinator.publications !== journal || !this.store || this.activeReviewPromise !== null || this.coordinator.isStopped();
     // Before any await, so that no Review starts beside what is not settled.
     this.stopForPublications();
-    const client = this.coordinator.reviewMemory?.publications;
-    const supported = !client || await client.supported();
-    if (this.coordinator.publications !== journal || this.activeReviewPromise) return null;
-    if (!supported) {
-      this.stopForPublications(true);
-      return 'adapter-unsupported';
+    if (this.coordinator.reviewOpener && (!this.coordinator.reviewMemory || this.coordinator.reviewMemory.publications?.lost())) {
+      this.stopForPublications('review-client-lost');
+      const replaced = await this.replaceReviewClient();
+      if (gone()) return null;
+      if (!replaced) return 'review-client-lost';
     }
-    if (!this.coordinator.hasUnreconciledWrite()) return null;
+    const client = this.coordinator.reviewMemory?.publications;
+    let refused: PublicationHoldCode | null = null;
+    try {
+      if (client && !await client.supported()) refused = 'adapter-unsupported';
+    } catch {
+      refused = 'adapter-unknown';
+    }
+    if (gone()) return null;
+    if (refused) {
+      this.stopForPublications(refused);
+      return refused;
+    }
+    const stop = this.coordinator.getUnreconciledWrite();
+    if (!stop) {
+      const last = journal.last();
+      if (last && last.attempt !== this.publicationRepeats.last && last.intent?.phase === 'settled') {
+        this.publicationRepeats = { count: 0, at: 0, last: null };
+      }
+      return null;
+    }
 
     const hold = this.describeReviewWriteHold();
     if (hold) {
-      const recorded = hold.readable && hold.ops.every(op => op.status === 'planned' || op.status === 'refused' ||
-        journal.of(op.operationId).length > 0);
-      if (!recorded) return null;
+      const kept = this.planHoldRefusal(journal);
+      if (kept) return kept === 'operator' ? null : kept;
+      if (this.publicationRepeatsNow()) {
+        // The files of what was published need not wait for it.
+        await this.settleStoredPublications(journal);
+        return 'publication-repeated';
+      }
       const result = await this.reconcileReviewWriteHold({
         agentName: hold.agentName, bundleDnaSha256: hold.bundleDnaSha256, operationId: hold.openOperationId!,
       });
-      return result.resolved ? null : result.code;
+      if (!result.resolved) return result.code;
+      this.publicationRepeats = { count: this.publicationRepeats.count + 1, at: 0, last: journal.last()?.attempt ?? null };
+      return this.publicationFault();
     }
-    // No plan is on record beside the attempt (a store cut back to an earlier point keeps the attempt alone).
+    // No plan is on record beside the attempts (a store cut back to an earlier point keeps them alone).
     const contradicted = await this.settleStoredPublications(journal);
-    if (this.coordinator.publications !== journal || !this.store) return null;
-    if (journal.fault !== null || journal.outstanding().some(a => !contradicted.has(a.attempt))) return 'publication-unsettled';
-    if (contradicted.size > 0) {
-      const refused = this.mainFault(this.coordinator.store.gitHead(), this.state);
-      if (refused !== null) return 'main-not-validated';
-      for (const [attempt, reason] of contradicted) journal.unclear(attempt, reason);
+    if (gone()) return null;
+    if (journal.fault !== null || journal.outstanding().some(a => !contradicted.has(a.attempt))) {
+      this.stopForPublications('publication-unsettled');
+      return 'publication-unsettled';
     }
-    this.coordinator.clearUnreconciledWrite('Recorded publications are settled; ' +
-      `${contradicted.size} closed as unclear; no plan was on record beside them, nothing is credited`, this.admissionPressureStands());
+    // The attempts are settled; a stop that is not theirs is the operator's.
+    if (!this.coordinator.getUnreconciledWrite()?.publication) return null;
+    if (contradicted.size > 0) {
+      if (this.mainFault(this.coordinator.store.gitHead(), this.state) !== null) {
+        this.stopForPublications('main-not-validated');
+        return 'main-not-validated';
+      }
+      const prev = this.state;
+      try {
+        // The gap first: with the attempts still open, a crash in between comes here again.
+        this.state = this.withUnclearGap(prev, this.openedBefore([...contradicted.keys()]));
+        this.persistState();
+        this.store!.sync();
+      } catch (err) {
+        this.state = prev;
+        throw err;
+      }
+      for (const [attempt, reason] of contradicted) journal.unclear(attempt, reason);
+      this.flushV1Timeline();
+    }
+    const left = this.publicationFault();
+    if (left !== null) {
+      this.stopForPublications(left);
+      return left;
+    }
+    this.coordinator.clearUnreconciledWrite('Recorded publications are settled', this.admissionPressureStands());
     return null;
   }
 
@@ -4807,16 +4972,7 @@ export class BundleMemoryStrategy implements ContextStrategy {
     }
     const halted = this.coordinator.getUnreconciledWrite();
     if (halted) {
-      return {
-        ok: false,
-        reason:
-          `Memory Review stopped: ambiguous OKFy write outcome for ${halted.conceptId}` +
-          `${halted.operationId ? ` (op=${halted.operationId})` : ''}; ` +
-          `reconcile bundle before restart`,
-        writeOutcome: 'unknown',
-        conceptId: halted.conceptId,
-        ...(halted.operationId ? { operationId: halted.operationId } : {}),
-      };
+      return this.reviewStopped(halted);
     }
     if (this.admissionPressure) {
       return { ok: false, reason: 'Memory Review is owned by bounded ordinary pressure recovery; no manual replay' };
@@ -4939,16 +5095,7 @@ export class BundleMemoryStrategy implements ContextStrategy {
     }
     const halted = this.coordinator.getUnreconciledWrite();
     if (halted) {
-      return notStarted(Promise.resolve({
-        ok: false,
-        reason:
-          `Memory Review stopped: ambiguous OKFy write outcome for ${halted.conceptId}` +
-          `${halted.operationId ? ` (op=${halted.operationId})` : ''}; ` +
-          `reconcile bundle before restart`,
-        writeOutcome: 'unknown',
-        conceptId: halted.conceptId,
-        ...(halted.operationId ? { operationId: halted.operationId } : {}),
-      }));
+      return notStarted(Promise.resolve(this.reviewStopped(halted)));
     }
     if (this.coordinator.isStopped() || this.detached) {
       return notStarted(Promise.resolve({ ok: false, reason: 'Memory Review stopped during shutdown/detach', withdrawn: true }));
@@ -5847,7 +5994,8 @@ export class BundleMemoryStrategy implements ContextStrategy {
 
   async tick(ctx: StrategyContext): Promise<void> {
     this.lastStrategyCtx = ctx;
-    if (this.coordinator.publications && this.publicationRetry.at > 0 && this.now() >= this.publicationRetry.at) {
+    if (this.coordinator.publications && (this.publicationRetry.at > 0
+      ? this.now() >= this.publicationRetry.at : this.coordinator.reviewMemory?.publications?.lost())) {
       void this.releasePublications();
     }
     this.v1StallCheck();
@@ -6043,9 +6191,10 @@ export class BundleMemoryStrategy implements ContextStrategy {
     //     dispatched OKFy write until operator reconciliation + restart.
     const halted = this.coordinator.getUnreconciledWrite();
     if (halted) {
-      const reason =
-        `rollover stopped after ambiguous OKFy write outcome for ${halted.conceptId}; ` +
-        `reconcile bundle before restart`;
+      const reason = halted.publication
+        ? `rollover stopped: ${this.reviewStopText(halted)}`
+        : `rollover stopped after ambiguous OKFy write outcome for ${halted.conceptId}; ` +
+          `reconcile bundle before restart`;
       if (!dryRun) {
         this.coordinator.pauseOrdinaryTurnsSilently(reason);
       }

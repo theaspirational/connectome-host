@@ -667,11 +667,17 @@ bundle `HEAD` that must not move meanwhile. Per recorded operation:
 
 With `gitPublication: true` (default off) Review writes only through OKFy's Git
 publication, and each attempt and OKFy's intent are in Chronicle before a ref
-moves. A hold whose every dispatched write is such a recorded attempt is then
-reconciled by the Host itself, at start and again with a growing pause, by the
-same checks. Damaged evidence, or a writer that is not excluded, keeps Review
-writes stopped (notice `bundle-publication-held`, with the code) while ordinary
-turns continue. Any other hold still needs the operator. An OKFy adapter that
+moves. The hold of an interrupted publication is then reconciled by the Host
+itself, at start and again with a growing pause, by the same checks; a child that
+ended or did not answer is drained and replaced. Interruptions that repeat with
+no write going through wait longer each time, and after five in a row for the
+operator (`publication-repeated`). Damaged evidence, or a writer that is not
+excluded, keeps Review writes stopped (notice `bundle-publication-held`, with the
+code; `-clear` when they may go on) while ordinary turns continue. Any other hold
+still needs the operator, also one in memory alone. `epoch-stale` means that main
+no longer has the last published commit (an amend or a reset): OKFy then refuses
+every write, so no Review is started. The Host changes no ref; it looks again by
+itself, and goes on once main has that commit again. An OKFy adapter that
 does not offer the publication contract (`publication-link.ts`) gets no writes;
 there is no fallback to direct ones.
 

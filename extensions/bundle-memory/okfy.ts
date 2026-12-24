@@ -816,10 +816,15 @@ async function connectReviewMemory(config: McplServerConfig, publications?: Publ
     return result.content[0].text;
   };
   const callTool: CallTool = callAny;
+  // One `tools/list` per client, once it was answered; one that failed is asked again.
   let tools: Promise<unknown> | undefined;
+  const listTools = () => tools ??= connection.sendToolsList().then(list => list.tools as unknown, (error: unknown) => {
+    tools = undefined;
+    throw error;
+  });
   // With publications there is no other way to write: an OKFy without them is refused, never written to directly.
   const link = publications && linkPublications(connection, callAny,
-    async () => okfyTakesPublication(await (tools ??= connection.sendToolsList().then(list => list.tools, () => undefined))),
+    async () => okfyTakesPublication(await listTools()),
     publications);
   const callWrite = link?.write ?? callTool;
   return {
@@ -832,13 +837,13 @@ async function connectReviewMemory(config: McplServerConfig, publications?: Publ
       writeMemory(callWrite, id, content, base, evidence, operationId, scope, origin, structured),
     // One `tools/list` per client, at the first plan that has an origin. A list that fails is not an answer
     // "yes": the write goes with the note alone, and the Review is not failed for a label.
-    takesOrigin: (trigger) => (tools ??= connection.sendToolsList().then(list => list.tools, () => undefined))
+    takesOrigin: (trigger) => listTools().catch(() => undefined)
       .then(list => okfyWriteTakesOrigin(list, trigger)),
-    takesDelete: () => (tools ??= connection.sendToolsList().then(list => list.tools, () => undefined))
+    takesDelete: () => listTools().catch(() => undefined)
       .then(list => okfyTakesDelete(list)),
     deleteBases: (id, base, replacedBy, writtenFirst) => deleteBases(callTool, id, base, replacedBy, writtenFirst),
     remove: (id, bases, operationId, replacedBy) => deleteMemory(callWrite, id, bases, operationId, replacedBy),
-    takesMove: () => (tools ??= connection.sendToolsList().then(list => list.tools, () => undefined))
+    takesMove: () => listTools().catch(() => undefined)
       .then(list => okfyTakesMove(list)),
     moveBases: (id, base, destination, writtenFirst) => moveBases(callTool, id, base, destination, writtenFirst),
     move: (id, bases, operationId, destination) => moveMemory(callWrite, id, bases, operationId, destination),

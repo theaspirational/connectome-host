@@ -84,9 +84,19 @@ export interface PublicationAttempt {
   readonly intent: Readonly<PublicationIntent> | null;
   /** Closed before any intent. */
   readonly withdrawn: boolean;
+  /** Why it was withdrawn; absent: OKFy refused the write. */
+  readonly because?: PublicationWithdrawal;
   /** Closed for good on evidence that contradicts itself; `intent` stays as it was last recorded. */
   readonly unclear?: PublicationContradiction;
 }
+
+/**
+ * `lost`: the call ended without an answer. `epoch-stale`: OKFy refuses every
+ * write until its epoch and the branch agree. `uncertain`: any other answer
+ * that is not a definite refusal, which nobody but the operator can settle.
+ */
+export const PUBLICATION_WITHDRAWALS = ['lost', 'epoch-stale', 'uncertain'] as const;
+export type PublicationWithdrawal = typeof PUBLICATION_WITHDRAWALS[number];
 
 /** What contradicted what, as a closed set: never OKFy's text. */
 export const PUBLICATION_CONTRADICTIONS = [
@@ -100,7 +110,7 @@ type PublicationRecord =
   | { kind: 'open'; attempt: string; operationId: string }
   | { kind: 'intent'; intent: PublicationIntent }
   | ({ kind: 'result'; attempt: string; plan: string } & PublicationOutcome)
-  | { kind: 'withdrawn'; attempt: string }
+  | { kind: 'withdrawn'; attempt: string; because?: PublicationWithdrawal }
   | { kind: 'unclear'; attempt: string; plan: string; reason: PublicationContradiction };
 
 type PublicationStore = Pick<JsStore, 'appendJson' | 'getRecordIdsByType' | 'getRecords' | 'sync'>;
@@ -175,7 +185,7 @@ function readRecord(value: unknown): PublicationRecord {
   const kind = (value as { kind?: unknown } | null)?.kind;
   if (kind === 'intent') return { kind, intent: readIntent(shape(value, ['kind', 'intent']).intent) };
   const fields = kind === 'open' ? ['operationId'] : kind === 'result' ? ['plan', 'phase', 'outcome']
-    : kind === 'withdrawn' ? [] : kind === 'unclear' ? ['plan', 'reason'] : refuse('unknown record');
+    : kind === 'withdrawn' ? (Object.hasOwn(value as object, 'because') ? ['because'] : []) : kind === 'unclear' ? ['plan', 'reason'] : refuse('unknown record');
   const v = shape(value, ['kind', 'attempt', ...fields]);
   const attempt = text(v.attempt, OPERATION_ID_RE, 'attempt ID');
   if (kind === 'open') return { kind, attempt, operationId: text(v.operationId, OPERATION_ID_RE, 'operation ID') };
@@ -184,7 +194,9 @@ function readRecord(value: unknown): PublicationRecord {
     if (!(PUBLICATION_CONTRADICTIONS as readonly unknown[]).includes(v.reason)) refuse('unknown reason');
     return { kind, attempt, plan: text(v.plan, SHA256_RE, 'plan digest'), reason: v.reason as PublicationContradiction };
   }
-  return { kind: 'withdrawn', attempt };
+  if (v.because === undefined) return { kind: 'withdrawn', attempt };
+  if (!(PUBLICATION_WITHDRAWALS as readonly unknown[]).includes(v.because)) refuse('unknown reason');
+  return { kind: 'withdrawn', attempt, because: v.because as PublicationWithdrawal };
 }
 
 /** Nobody knows yet whether this attempt moved the refs, or still can. */
@@ -210,7 +222,8 @@ function step(attempts: ReadonlyMap<string, PublicationAttempt>, record: Publica
   if (!was) return refuse('the attempt was not opened');
   if (was.withdrawn) return refuse('the attempt was withdrawn');
   if (was.unclear) return refuse('the attempt is closed as unclear');
-  if (record.kind === 'withdrawn') return was.intent ? refuse('the attempt has an intent') : { ...was, withdrawn: true };
+  if (record.kind === 'withdrawn') return was.intent ? refuse('the attempt has an intent')
+    : { ...was, withdrawn: true, ...(record.because ? { because: record.because } : {}) };
   if (record.kind === 'intent') {
     if (was.intent) refuse('the attempt already has an intent');
     if (record.intent.outcome !== 'unknown') refuse('an outcome without its intent');
@@ -240,6 +253,8 @@ export function publicationRecordType(namespace: string): string {
 export class PublicationJournal {
   private readonly type: string;
   private readonly attempts = new Map<string, PublicationAttempt>();
+  /** Where in the store each attempt was opened. */
+  private readonly opened = new Map<string, number>();
   private faultReason: string | null = null;
 
   constructor(private readonly store: PublicationStore, namespace: string) {
@@ -249,7 +264,9 @@ export class PublicationJournal {
     for (const record of store.getRecords(ids)) {
       try {
         if (!record) refuse('a record is missing');
-        this.apply(readRecord(JSON.parse(record.payload.toString('utf8'))));
+        const read = readRecord(JSON.parse(record.payload.toString('utf8')));
+        this.apply(read);
+        if (read.kind === 'open') this.opened.set(read.attempt, record.sequence);
       } catch (err) {
         this.faultReason ??= err instanceof PublicationJournalError ? err.message : 'a stored record is unreadable';
       }
@@ -260,6 +277,12 @@ export class PublicationJournal {
   get fault(): string | null { return this.faultReason; }
 
   get(attempt: string): PublicationAttempt | undefined { return this.attempts.get(attempt); }
+
+  /** The latest attempt opened. */
+  last(): PublicationAttempt | undefined { return [...this.attempts.values()].at(-1); }
+
+  /** The store sequence at which an attempt was opened: its plan covers no row after it. */
+  openedAt(attempt: string): number | undefined { return this.opened.get(attempt); }
 
   /** Every attempt that is not settled, oldest first. */
   held(): PublicationAttempt[] {
@@ -295,8 +318,8 @@ export class PublicationJournal {
   }
 
   /** Close an attempt that has announced no intent; OKFy can no longer record one, so it can move no ref. */
-  withdraw(attempt: string): void {
-    this.write({ kind: 'withdrawn', attempt });
+  withdraw(attempt: string, because?: PublicationWithdrawal): void {
+    this.write({ kind: 'withdrawn', attempt, ...(because ? { because } : {}) });
   }
 
   /** Close an outstanding attempt whose evidence contradicts itself. The caller has every earlier writer of it excluded. */
@@ -319,7 +342,8 @@ export class PublicationJournal {
     const record = readRecord(value);
     const next = step(this.attempts, record);
     try {
-      this.store.appendJson(this.type, record);
+      const { sequence } = this.store.appendJson(this.type, record);
+      if (record.kind === 'open') this.opened.set(record.attempt, sequence);
       this.store.sync();
     } catch {
       // Perhaps stored, perhaps not. Only a reopen can tell, so nothing more is written on top of it.
