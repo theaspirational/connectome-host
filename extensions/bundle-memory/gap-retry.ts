@@ -5,7 +5,9 @@
  * No pass is taken over a gap the bundle's history has a note change for (BundleStore.gapHistory): the account can
  * be older than that history, as after a fork of the Chronicle. A long retry, and any pass over a gap with no account
  * (recorded by an earlier Host, which may have had a pass that wrote and left nothing behind), is taken only where
- * the history also shows that no note was changed; otherwise it is `history-unproven`.
+ * the history also shows that no note was changed; otherwise it is `history-unproven`. A gap whose anchor is followed
+ * by a write with no rows, while the history also holds a Review of rows the Chronicle branch in use does not have,
+ * is not taken at all (`history-ahead`).
  */
 import type { PersistedV1GapRetry, Sequence, V1GapReason } from './types.js';
 
@@ -19,7 +21,7 @@ export const V1_GAP_RETRY_REASONS = ['not-tried', 'started', 'no-effect', 'notes
 export type V1GapRetryReason = typeof V1_GAP_RETRY_REASONS[number];
 
 /** Why the Host does not take a gap by itself again (fixed words). */
-export type V1GapHeld = 'history-unproven' | 'interrupted' | 'notes-written' | 'write-unknown';
+export type V1GapHeld = 'history-ahead' | 'history-unproven' | 'interrupted' | 'notes-written' | 'write-unknown';
 
 /** The account a gap starts with, in the state write that records it. A gap whose Review may have written gets none to try. */
 export function newGapAccount(gap: { throughSequence: Sequence; reason: V1GapReason }, now: number): PersistedV1GapRetry {

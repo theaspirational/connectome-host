@@ -190,8 +190,10 @@ function setGapReasons(h: { strategy: unknown }, reason: string): void {
     raw.v1Recovery = { ...recovery, gaps: recovery.gaps.map((one) => ({ ...one, reason })) };
   });
 }
+/** What a Review is told of a credited range whose record is missing. */
+const recordMissing = (from: number, through: number) => `messages ${from} to ${through}, before what you are given: reviewed, record missing`;
 /** What a Review is told of a range no record holds and nothing waits for any more. */
-const unreviewed = (from: number, through: number) => `messages ${from} to ${through}, right before what you are given, are UNREVIEWED`;
+const unreviewed = (from: number, through: number) => `messages ${from} to ${through}, before what you are given, are UNREVIEWED`;
 
 type Json = Record<string, unknown>;
 const dirs: string[] = [];
@@ -6932,8 +6934,8 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
         expect([...h.inferenceErrors, ...r.inferenceErrors]).toEqual([]);
       }, 120_000);
 
-      test('recovery, a reply that is no whole record: with an action, an update, no text or "incomplete" nothing is kept or credited; the tries and their growing pauses are saved, a restart gives no more, and the next window does', async () => {
-        const { h, clock, reopen } = await handoffHarness({ v1Handoff: true, v1Timeline: true });
+      for (const then of ['the next window is reviewed', 'the window moves unreviewed'] as const) test(`recovery, then ${then}, a reply that is no whole record: with an action, an update, no text or "incomplete" nothing is kept or credited; the tries and their growing pauses are saved, a restart gives no more, and the next window does`, async () => {
+        const { h, clock, gate, reopen } = await handoffHarness({ v1Handoff: true, v1Timeline: true });
         await realWake(h, 'FIRST-TURN: ' + prose(31_000));
         const DECISION = json({ action: 'plan', summary: 's', candidates: ['c'], handoff: 'FALSE-RECORD', updates: [{ path: 'notes/x', mode: 'create', content: 'FALSE-NOTE' }] });
         h.scripted.lateReplies.push(DECISION, DECISION);
@@ -6973,19 +6975,29 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
         for (let i = 0; i < 3; i++) await tickLater(again, clock, V1_RECOVERY_PAUSE_MAX_MS);
         expect([late(r).length, late(again).length]).toEqual([spent, 0]);
         nothing(again, 5, 'attempts-used');
-        // With its tries spent nothing waits for it: the next window is reviewed, and told what has no record.
-        const reviewed = outcomesOf(again);
-        await realWake(again, 'AFTER-RESTART: ' + prose(31_000));
-        const [from, through] = [rowWith(again, 'FIRST-TURN: ')!.sequence, frontier];
-        await reviewNow(again, clock, noChange(TWO));
-        expect(reviewed).toEqual(['credited']);
-        expect(suffixOf(reviewRequests(again).at(-1)!)).toContain(unreviewed(from, through));
-        expect(standing(again)).toBeNull();
-        expect(late(again)).toEqual([]);
+        if (then === 'the next window is reviewed') {
+          // With its tries spent nothing waits for it: the next window is reviewed, and told what has no record.
+          const reviewed = outcomesOf(again);
+          await realWake(again, 'AFTER-RESTART: ' + prose(31_000));
+          const [from, through] = [rowWith(again, 'FIRST-TURN: ')!.sequence, frontier];
+          await reviewNow(again, clock, noChange(TWO));
+          expect(reviewed).toEqual(['credited']);
+          expect(suffixOf(reviewRequests(again).at(-1)!)).toContain(recordMissing(from, through));
+          expect(suffixOf(reviewRequests(again).at(-1)!)).not.toContain('UNREVIEWED');
+          expect(again.notices.concat(r.notices).find((n) => n.data?.code === 'timeline-recovery-stopped')!.message).toContain('reviewed, record missing');
+          expect(standing(again)).toBeNull();
+          expect(late(again)).toEqual([]);
+        } else {
+          // The window fills and moves: ordinary replies went on, and the stretch gets tries of its own there.
+          await realWake(again, 'AFTER-RESTART: hello.');
+          await failedPressure(again, clock, gate, 'WAKE-FULL: ' + prose(45_000));
+          expect(standing(again)).toMatchObject({ need: 'record', outstanding: 2, attempts: 0 });
+          expect(await recoverAll(again, clock)).toBe(2);
+        }
         expect(again.inferenceErrors).toEqual([]);
       }, 120_000);
 
-      test('recovery with v1GapReview on, two older stretches without a record, each before a gap: while the oldest has a try left only it is tried, 5 times with its growing pauses, across a restart; then the gap after it is taken, told which range has no record', async () => {
+      for (const then of ['the gap after it is taken', 'the next window starts'] as const) test(`recovery, then ${then}, with v1GapReview on, two older stretches without a record, each before a gap: while the oldest has a try left only it is tried, 5 times with its growing pauses, across a restart; then the gap after it is taken, told which range has no record`, async () => {
         const { h, clock, gate, reopen } = await handoffHarness({ ...PAGES, v1GapReview: true, v1PressureMaxAttempts: 2 });
         const quiet = h.strategy as unknown as { v1LateNotBefore: number };
         quiet.v1LateNotBefore = Number.MAX_SAFE_INTEGER;
@@ -7041,16 +7053,43 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
         started.slice(1).forEach((at, i) => expect(at - started[i]!).toBeGreaterThanOrEqual(V1_RECOVERY_PAUSE_MS * 2 ** i));
         expect([h, r].flatMap((g) => g.notices).filter((n) => n.data?.code === 'timeline-recovery-stopped'))
           .toMatchObject([{ data: { recovery: 'attempts-used', fromSequence: one!.fromSequence, throughSequence: one!.throughSequence } }]);
-        expect(two).toBeDefined();
-        expect(page).toContain('notes/timeline/');
-
-        const [gap] = r.strategy.getV1Gaps();
-        await tickLater(r, clock, 61_000, ...closingGapReplies('RECORD-GAP-ONE'));
-        const request = wireOf(late(r).at(-1)!);
-        expect(request).toContain(unreviewed(one!.fromSequence, one!.throughSequence));
-        expect(request).toContain('No Timeline record precedes that unreviewed range.');
-        expect(request).toContain(`messages ${gap!.fromSequence} to ${gap!.throughSequence}`);
-        expect(r.inferenceErrors).toEqual([]);
+        if (then === 'the gap after it is taken') {
+          const [gap] = r.strategy.getV1Gaps();
+          await tickLater(r, clock, 61_000, ...closingGapReplies('RECORD-GAP-ONE'));
+          const request = wireOf(late(r).at(-1)!);
+          expect(request).toContain(recordMissing(one!.fromSequence, one!.throughSequence));
+          expect(request).toContain('No Timeline record precedes what is named above.');
+          expect(request).toContain(`messages ${gap!.fromSequence} to ${gap!.throughSequence}`);
+          expect(r.inferenceErrors).toEqual([]);
+        } else {
+          // The next window: its own tries for the oldest. One fails, then its record is kept with the page of its Review.
+          const again = await reopen(r);
+          const held = again.strategy as unknown as { v1LateNotBefore: number };
+          held.v1LateNotBefore = Number.MAX_SAFE_INTEGER;
+          const from = late(again).length;
+          await realWake(again, 'NEXT-WINDOW: ' + prose(31_000));
+          await reviewNow(again, clock, noChange('RECORD-FOUR'));
+          held.v1LateNotBefore = 0;
+          await realWake(again, 'AFTER-MOVE: hello.');
+          await tickLater(again, clock, V1_RECOVERY_PAUSE_MAX_MS);
+          expect(tries(again)).toEqual([[one!.throughSequence, 1]]);
+          await tickLater(again, clock, V1_RECOVERY_PAUSE_MAX_MS, ...recordOnlyReplies('RECORD-ONE'));
+          expect(tries(again)).toEqual([]);
+          expect(again.strategy.getV1Timeline().at(-1)).toMatchObject({ handoff: 'RECORD-ONE', writes: [], recovered: { entry: 0, page } });
+          // The gap after it now has its record before it, and is told that the page is not that record.
+          await tickLater(again, clock, 61_000, ...closingGapReplies('RECORD-GAP-ONE'));
+          const gapRequest = wireOf(late(again).at(-1)!);
+          expect(times(gapRequest, 'RECORD-ONE')).toBeGreaterThan(0);
+          expect(gapRequest).toContain(`Its Timeline page is ${page}; that page was written before this record and does not hold it.`);
+          // Only then the second stretch, with tries of its own.
+          for (const request of late(again).slice(from).map(wireOf)) {
+            if (request.includes(RECORD_ONLY_MARK)) expect(request).not.toContain('STRETCH-TWO: ');
+          }
+          await tickLater(again, clock, V1_RECOVERY_PAUSE_MAX_MS);
+          expect(tries(again)).toEqual([[two!.throughSequence, 1]]);
+          expect(wireOf(late(again).at(-1)!)).toContain('STRETCH-TWO: ');
+          expect(again.inferenceErrors).toEqual([]);
+        }
       }, 120_000);
 
       test('recovery, a stretch over the configured context limit: no request over it with its output is sent, not one; at the limit exactly the stretch is sent uncut, and its record kept', async () => {
@@ -7331,6 +7370,104 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
         expect(standing(after)).toBeNull();
         expect(after.strategy.getV1GapRetryStatus()).toEqual([{ gap: null, throughSequence: gap!.throughSequence, attempts: 0, reason: 'history-unproven', held: true }]);
         await after.fw.stop();
+      }, 120_000);
+
+      /** A reviewed window, then gap A; the plan of A's first pass is refused, so A waits a day. */
+      async function refusedGap(extra: { second?: boolean } = {}) {
+        const built = await handoffHarness({ v1Handoff: true, v1PressureMaxAttempts: 2 });
+        const { h, clock, gate } = built;
+        const quiet = h.strategy as unknown as { v1LateNotBefore: number };
+        quiet.v1LateNotBefore = Number.MAX_SAFE_INTEGER;
+        await realWake(h, 'FIRST-TURN: ' + prose(31_000));
+        await reviewNow(h, clock, noChange(ONE));
+        await realWake(h, `GAP-A: ${RULE} ` + prose(40_000));
+        await failedPressure(h, clock, gate, 'WAKE-A: ' + prose(extra.second ? 35_000 : 40_000));
+        if (extra.second) await fills(h, 'WAKE-B: ');
+        const [a, b] = h.strategy.getV1Gaps();
+        provenBundle(h, { fromSequence: a!.fromSequence, recordedAt: a!.at });
+        const body = h.review.noteBody('notes/meetings');
+        const refused = [json({ action: 'lookup', summary: 's', candidates: ['weekly plan'], queries: [{ text: 'weekly plan' }], shows: ['notes/meetings'] }),
+          json({ action: 'plan', summary: 's', candidates: ['weekly plan'], handoff: 'h', updates: [{ path: 'notes/meetings', mode: 'update',
+            baseSha256: digest(body), content: 'Only this.', evidence: [rowWith(h, 'GAP-A: ')!.sequence] }] })];
+        quiet.v1LateNotBefore = 0;
+        await tickLater(h, clock, 61_000, ...refused);
+        expect(h.strategy.getV1GapRetryStatus()[0]).toMatchObject({ reason: 'no-effect', held: false });
+        return { ...built, a: a!, b: b! };
+      }
+      const sourceOf = (gap: { fromSequence: number; throughSequence: number }) => `source: messages ${gap.fromSequence} to ${gap.throughSequence},`;
+
+      for (const restart of [false, true]) {
+        test(`without v1GapReview the window waits for a later gap that has a short try left, never for a long retry${restart ? ', also after a restart' : ''}`, async () => {
+          const scene = await refusedGap({ second: true });
+          const { clock, a, b } = scene;
+          const h = restart ? await scene.reopen(scene.h) : scene.h;
+          await realWake(h, 'MEANWHILE: a short question.');
+          const reviewed = outcomesOf(h);
+          const credited = h.strategy.getReviewedThroughSequence();
+          // Inside the pause between late passes: B has not been sent yet, so the window is not reviewed past it.
+          if (!restart) {
+            // The answer stays queued: once B is closed the window's Review starts by itself.
+            await reviewNow(h, clock, noChange(TWO));
+            expect(h.strategy.getReviewedThroughSequence()).toBe(credited);
+          } else h.scripted.completeReplies.push(noChange(TWO));
+          await tickLater(h, clock, 61_000, ...closingGapReplies('RECORD-B'));
+          const sent = late(h).map(wireOf).filter((request) => request.includes(sourceOf(b)));
+          expect(sent.length).toBeGreaterThan(0);
+          expect(sent[0]).toContain(unreviewed(a.fromSequence, a.throughSequence));
+          await reviewNow(h, clock);
+          expect(reviewed).toEqual(['credited']);
+          expect(h.strategy.getV1GapRetryStatus().map((one) => one.reason)).toEqual(['no-effect']);
+          await h.fw.stop();
+        }, 120_000);
+      }
+
+      test('without v1Timeline a waiting gap keeps the complete record before it past later reviewed windows, and its retry is given that record', async () => {
+        const { h, clock, a } = await refusedGap();
+        const failedAt = clock.now;
+        // The window after the gap, and the one after that.
+        for (const [turn, record] of [['SECOND-TURN: short.', TWO], ['THIRD-TURN: ' + prose(31_000), 'HANDOFF-THREE: later.']] as const) {
+          await realWake(h, turn);
+          const before = h.strategy.getReviewedThroughSequence();
+          await reviewNow(h, clock, noChange(record));
+          expect(h.strategy.getReviewedThroughSequence()).toBeGreaterThan(before);
+        }
+        expect(records(h).filter((one) => one.throughSequence < a.fromSequence).map((one) => one.text)).toEqual([ONE]);
+        const sent = late(h).length;
+        await tickLater(h, clock, failedAt + 86_400_000 - clock.now, ...closingGapReplies('CLOSED-A'));
+        const requests = late(h).slice(sent).map(wireOf);
+        expect(requests[0]).toContain(sourceOf(a));
+        expect(times(requests[0]!, ONE)).toBeGreaterThan(0);
+        for (const request of requests) {
+          expect(request).not.toContain('UNREVIEWED');
+          expect(request).not.toContain(RECORD_ONLY_MARK);
+        }
+        // Once it is closed its predecessor is not kept for it any longer.
+        await realWake(h, 'FOURTH-TURN: ' + prose(31_000));
+        await reviewNow(h, clock, noChange('HANDOFF-FOUR: last.'));
+        expect(records(h).map((one) => one.text)).not.toContain(ONE);
+        await h.fw.stop();
+      }, 120_000);
+
+      test('rows nothing accounts for are not passed by the window', async () => {
+        const { h, clock } = await handoffHarness({ v1Handoff: true });
+        await realWake(h, 'FIRST-TURN: ' + prose(31_000));
+        await reviewNow(h, clock, noChange(ONE));
+        const first = h.strategy.getReviewedThroughSequence();
+        await realWake(h, 'SECOND-TURN: ' + prose(31_000));
+        await reviewNow(h, clock, noChange(TWO));
+        await realWake(h, 'THIRD-TURN: ' + prose(31_000));
+        // Written by hand: the second window has neither a credit nor a gap.
+        saveState(h, (raw) => {
+          raw.v1Handoff = null;
+          raw.reviewedThroughSequence = first;
+          raw.v1TimelineRecords = (raw.v1TimelineRecords as Array<{ throughSequence: number }>).filter((one) => one.throughSequence === first);
+        });
+        const sent = reviewRequests(h).length;
+        await reviewNow(h, clock, noChange('HANDOFF-THREE: later.'));
+        expect(h.strategy.getV1RecoveryStatus()).toMatchObject({ standing: 'unaccounted' });
+        expect(reviewRequests(h)).toHaveLength(sent);
+        expect(h.strategy.getReviewedThroughSequence()).toBe(first);
+        await h.fw.stop();
       }, 120_000);
 
       test('a held gap does not starve others: the newer gap due first is taken past it, told its range is unreviewed, then the older gap; the held one never is', async () => {
@@ -12759,6 +12896,24 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
       expect(retryStatus(h)).toEqual([{ gap: gap.ordinal, attempts: 0, reason: 'history-unproven', held: true }]);
       await h.fw.stop();
     }, 180_000);
+
+    for (const unlabelled of [false, true]) {
+      test(`gap retry, a newer labelled commit of rows the Chronicle does not have, ${unlabelled ? 'with' : 'without'} a write with no rows after the gap's anchor: the first pass is ${unlabelled ? 'not taken, and the window goes on' : 'taken'}`, async () => {
+        const { h, clock, gap } = await gapScene();
+        provenBundle(h, gap);
+        if (unlabelled) bundleGit(h.dir, 'commit', '-q', '--allow-empty', '-m', 'write: notes/meetings', '-m', 'Okfy-Operation: unnamed');
+        bundleGit(h.dir, 'commit', '-q', '--allow-empty', '-m', 'memory(quiet): write: notes/meetings', '-m',
+          'Okfy-Operation: ahead\nOkfy-Review-Seq: 900000-900001');
+        const sent = await tickAt(h, clock, clock.now + 130_000, ...rejected(h));
+        if (unlabelled) {
+          expect(sent).toBe(0);
+          expect(retryStatus(h)).toEqual([{ gap: gap.ordinal, attempts: 0, reason: 'history-ahead', held: true }]);
+        } else {
+          expect(sent).toBeGreaterThan(0);
+        }
+        await h.fw.stop();
+      }, 180_000);
+    }
 
     test('gap retry, a short try after an unanswered request: denied once a commit of the gap changed a note', async () => {
       const { h, clock, gap } = await gapScene();

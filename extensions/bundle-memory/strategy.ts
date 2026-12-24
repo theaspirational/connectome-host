@@ -120,7 +120,7 @@ import {
 } from './native-review.js';
 import {
   keepTimelineRecords, oldestOutstanding, precedingTimeline, recoveredPage, recoverTimelineRecords, stretchContextText, timelineContextText,
-  leftOpen, timelinePageOf, type PrecedingContext, timelineRecordAtCredit, validRecovery, validTimelineRecords, type OutstandingStretch,
+  leftOpen, missingRanges, outstandingChain, timelinePageOf, type PrecedingContext, timelineRecordAtCredit, validRecovery, validTimelineRecords, type OutstandingStretch,
 } from './timeline-context.js';
 import { RECORD_OVER_CEILING, RECORD_SOURCE_UNREAD, recordOnlyOpening, recordOnlyPrompt, writeMissingRecord } from './record-recovery.js';
 
@@ -132,6 +132,7 @@ const V1_RECOVERY_SAID: Record<V1RecoveryStanding, string> = {
   waiting: 'the Host tries again after a pause',
   'attempts-used': 'the tries of this window are spent, the next window gives new ones',
   'write-sent': 'its Gap Review sent a write and did not close it, so the Host does not repeat it',
+  'history-ahead': 'the bundle history looks rolled back past and holds a write with no rows, so the Host does not take it',
   'history-unproven': 'the Host cannot show that no earlier pass over it changed a note, so it does not take it',
   'not-closed': 'its Gap Review wrote notes and did not close it, so the Host does not repeat it',
   unaccounted: 'neither a credit nor a recorded gap covers it',
@@ -183,6 +184,8 @@ export type V1RecoveryStanding =
   | 'write-sent' | 'not-closed' | 'unaccounted'
   /** Its gap has no account that shows that no note was changed (gap-retry.ts). */
   | 'history-unproven'
+  /** A write with no rows after the gap's anchor, and a Review of rows this Chronicle does not have (a fork back). */
+  | 'history-ahead'
   | 'route-unavailable';
 export interface V1RecoveryStatus {
   need: 'record' | 'review';
@@ -209,7 +212,8 @@ interface V1GapRetryStand {
   held: V1GapHeld | null;
   long: boolean;
   dueAt: number;
-  allowed: () => boolean;
+  /** What the bundle's history forbids the pass with, or null. Reads the history. */
+  refused: () => V1GapHeld | null;
 }
 
 /** What a late pass is of: a recorded gap, or the oldest stretch without a record (v1Handoff). */
@@ -900,6 +904,8 @@ export class BundleMemoryStrategy implements ContextStrategy {
   private v1OutstandingCache: { key: readonly unknown[]; stretch: OutstandingStretch | null } | null = null;
   /** nativeReview.v1Handoff: the end of the gap whose Gap Review is in flight, for the account of its writes (v1Recovery.wrote). */
   private v1LateGapThrough: Sequence | null = null;
+  /** nativeReview.v1Handoff: that Gap Review is a long retry, which nothing waits for. */
+  private v1LateGapLong = false;
   /**
    * A v1 opening's AF hold ended (whichever way: an unused or replaced
    * opening, a pass that never started, a settled pass, its timeout) with
@@ -2452,7 +2458,7 @@ export class BundleMemoryStrategy implements ContextStrategy {
       console.warn(`[bundle-memory] Memory Review through sequence ${record.throughSequence} gave no usable Timeline record` +
         `${record.text.trim() !== '' ? '; its summary does not stand in for one' : ' and no summary'}: the window after it is not reviewed until the Host has recovered it`);
     }
-    return { v1TimelineRecords: keepTimelineRecords(prev.v1TimelineRecords ?? undefined, prev.anchor, record) };
+    return { v1TimelineRecords: keepTimelineRecords(prev.v1TimelineRecords ?? undefined, prev.anchor, record, this.v1OpenGapStarts()) };
   }
 
   /** nativeReview.v1Handoff: what precedes the window that stands now (precedingTimeline). */
@@ -2515,8 +2521,10 @@ export class BundleMemoryStrategy implements ContextStrategy {
     // The pass in flight has its own account at `started`; that does not hold it.
     const gap = stretch.need === 'review' && stretch.throughSequence !== this.v1LateGapThrough
       ? this.v1GapRetryOf(stretch.throughSequence) : undefined;
-    if (stretch.need === 'review' && stretch.throughSequence !== this.v1LateGapThrough && (!gap || gap.held || !gap.allowed())) {
-      return 'history-unproven';
+    if (stretch.need === 'review' && stretch.throughSequence !== this.v1LateGapThrough) {
+      if (!gap || gap.held) return 'history-unproven';
+      const refused = gap.refused();
+      if (refused) return refused === 'history-ahead' ? 'history-ahead' : 'history-unproven';
     }
     if (this.v1LateRouteOff) return 'route-unavailable';
     // A long retry goes by the gap's own account, not by the tries of a window.
@@ -2531,23 +2539,35 @@ export class BundleMemoryStrategy implements ContextStrategy {
   }
 
   /**
-   * Whether the window, and what comes after `stretch`, still wait for it: only while it has a short try left. Once
-   * that is spent they go on, with the last complete record before it and its range named as unreviewed; a gap then
-   * waits for its long retry alone.
+   * Whether what comes after `stretch` still waits for it: only while it has a short try left. Once that is spent it
+   * goes on, told which range has no record; a gap then waits for its long retry alone.
    */
   private v1RecoveryHolds(stretch: OutstandingStretch): boolean {
     const standing = this.v1RecoveryStanding(stretch);
     if (standing !== 'due' && standing !== 'waiting') return false;
-    return stretch.need === 'record' || stretch.throughSequence === this.v1LateGapThrough ||
-      this.v1GapRetryOf(stretch.throughSequence)?.long !== true;
+    if (stretch.need === 'record') return true;
+    if (stretch.throughSequence === this.v1LateGapThrough) return !this.v1LateGapLong;
+    return this.v1GapRetryOf(stretch.throughSequence)?.long !== true;
+  }
+
+  /**
+   * Whether the window that starts at `before` waits: for the oldest stretch of its chain, for a later gap of it with
+   * a short try left (behind a reviewed window it would not be taken without v1GapReview), and over rows nothing
+   * accounts for.
+   */
+  private v1WindowWaits(ctx: StrategyContext, chain: readonly OutstandingStretch[]): boolean {
+    // A later gap is taken only while the timeline can take its Review (v1LateGapDue).
+    const later = !this.v1TimelineOff && !this.v1TimelineFault && !this.state.v1Timeline?.skipped;
+    return chain.some((stretch, i) => stretch.blocked === 'unaccounted' ||
+      ((i === 0 || (later && stretch.need === 'review')) && this.v1RecoveryHolds(this.v1InWindow(ctx, stretch))));
   }
 
   /** What precedes `before` where the record is missing and nothing waits for it any more; null while something does. */
   private v1Unreviewed(ctx: StrategyContext, before: Sequence): PrecedingContext | null {
     const rows = this.v1BeforeRow(ctx, before);
-    const oldest = oldestOutstanding(rows);
-    if (!oldest || this.v1RecoveryHolds(this.v1InWindow(ctx, oldest))) return null;
-    return { ...oldest.preceding, unreviewed: { fromSequence: oldest.fromSequence, throughSequence: rows.rowsBefore.at(-1)! } };
+    const chain = outstandingChain(rows);
+    if (chain.length === 0 || this.v1WindowWaits(ctx, chain)) return null;
+    return { ...chain[0]!.preceding, unreviewed: missingRanges(chain, rows.rowsBefore.at(-1)!) };
   }
 
   /** The tries of any stretch are counted in the window that stands: the next window gives new ones. */
@@ -2571,7 +2591,7 @@ export class BundleMemoryStrategy implements ContextStrategy {
   /** When the long retry of a gap stretch is due, where that is what it waits for. */
   private v1RecoveryDelay(stretch: OutstandingStretch): { dueAt?: number } {
     const gap = stretch.need === 'review' ? this.v1GapRetryOf(stretch.throughSequence) : undefined;
-    if (!gap || gap.held || !gap.long || !gap.allowed()) return {};
+    if (!gap || gap.held || !gap.long || gap.refused()) return {};
     return { dueAt: Math.max(gap.dueAt, gapRetryFreeAt(this.state.v1Recovery?.gaps ?? [], this.now())) };
   }
 
@@ -2627,7 +2647,7 @@ export class BundleMemoryStrategy implements ContextStrategy {
       v1TimelineRecords: recoverTimelineRecords(this.state.v1TimelineRecords ?? undefined, this.state.anchor, {
         throughSequence: target.throughSequence, text: text ?? summary.trim(),
         ...(text === null ? { summaryOnly: true as const } : {}), ...page,
-      }),
+      }, this.v1OpenGapStarts(target.throughSequence)),
       // A gap closed without a record is taken once more, for the record alone: that has tries of its own.
       v1Recovery: { ...(others.length > 0 ? { tries: others } : {}), ...(left.length > 0 ? { wrote: left } : {}), ...(gaps ? { gaps } : {}) },
     };
@@ -2637,7 +2657,7 @@ export class BundleMemoryStrategy implements ContextStrategy {
   private v1RecoveryDone(ctx: StrategyContext): void {
     if (!this.v1Continuous) return;
     const stretch = this.v1Outstanding(ctx);
-    if (stretch && this.v1RecoveryHolds(stretch)) return;
+    if (stretch && this.v1WindowWaits(ctx, outstandingChain(this.v1BeforeRow(ctx, this.v1WindowStart())))) return;
     if (this.lastNativeAssessment?.reason === 'timeline-context-missing') {
       this.lastNativeAttemptedKey = null;
       this.lastNativeAssessedKey = null;
@@ -2648,11 +2668,13 @@ export class BundleMemoryStrategy implements ContextStrategy {
   }
 
   private v1RecoveryStopped(stretch: OutstandingStretch, standing: V1RecoveryStanding, code: string): void {
+    const goesOn = standing === 'unaccounted' ? 'The window is not reviewed'
+      : stretch.need === 'record' ? 'It is reviewed, record missing: it is not reviewed again, and the window and later stretches go on'
+        : 'It stays without a record; the window and later stretches go on, with this range named to them as unreviewed';
     this.nativeAlert(
       'timeline-recovery-stopped',
       `The missing Timeline record of sequences ${stretch.fromSequence}-${stretch.throughSequence} is not recovered (${code}): ` +
-        `${V1_RECOVERY_SAID[standing]}. It stays without a record; the window and later stretches go on, ` +
-        'with this range named to them as unreviewed. Ordinary turns go on',
+        `${V1_RECOVERY_SAID[standing]}. ${goesOn}. Ordinary turns go on`,
       { fromSequence: stretch.fromSequence, throughSequence: stretch.throughSequence, outstanding: stretch.outstanding,
         recovery: standing, cause: code },
     );
@@ -4412,15 +4434,18 @@ export class BundleMemoryStrategy implements ContextStrategy {
 
   /**
    * What the bundle's history says of the gap (BundleStore.gapHistory), kept for this process: what forbids once
-   * forbids later. `fresh`: read again, right before a pass. No repository, or one that cannot be read, is not kept.
+   * forbids later. `fresh`: read again, right before a pass. No repository, one that cannot be read, and `ahead`
+   * (it goes once the Chronicle has grown past those rows) are not kept.
    */
   private v1GapHistory(gap: V1OpenGap, fresh = false): GapHistory | 'unreadable' {
     const key = `${gap.fromSequence}-${gap.throughSequence}`;
     const kept = this.v1GapProofs.get(key);
     if (kept === 'wrote' || kept === 'unproven' || (kept !== undefined && !fresh)) return kept;
     try {
-      const read = this.coordinator.store.gapHistory(gap.ordinal, gap.fromSequence, gap.throughSequence, Date.parse(gap.recordedAt));
-      if (read !== 'no-repository') this.v1GapProofs.set(key, read);
+      const read = this.coordinator.store.gapHistory(gap.ordinal, gap.fromSequence, gap.throughSequence, Date.parse(gap.recordedAt),
+        this.store!.currentSequence());
+      if (read === 'ahead') this.v1GapProofs.delete(key);
+      else if (read !== 'no-repository') this.v1GapProofs.set(key, read);
       return read;
     } catch {
       return 'unreadable';
@@ -4428,13 +4453,16 @@ export class BundleMemoryStrategy implements ContextStrategy {
   }
 
   /**
-   * Whether the history lets the gap be taken. A long retry, and any pass over a gap with no account, needs it to
-   * show that no note was changed; a first pass and its short retries are denied by a commit of the gap.
+   * What the history forbids the pass with, or null. A long retry, and any pass over a gap with no account, needs it
+   * to show that no note was changed; a first pass and its short retries are denied by a commit of the gap, and by
+   * GapHistory `ahead`.
    */
-  private v1GapAllowed(gap: V1OpenGap, long: boolean, fresh = false): boolean {
+  private v1GapRefusal(gap: V1OpenGap, long: boolean, fresh = false): V1GapHeld | null {
     const history = this.v1GapHistory(gap, fresh);
+    if (history === 'ahead') return 'history-ahead';
     return history === 'clean' ||
-      ((history === 'unanchored' || history === 'no-repository') && !long && this.v1GapAccount(gap.throughSequence) !== undefined);
+      ((history === 'unanchored' || history === 'no-repository') && !long && this.v1GapAccount(gap.throughSequence) !== undefined)
+      ? null : 'history-unproven';
   }
 
   /** Every recorded gap no Review closed: those of the timeline, and the recorded ranges it has no gap entry for. */
@@ -4458,6 +4486,17 @@ export class BundleMemoryStrategy implements ContextStrategy {
   }
 
   /**
+   * The first rows of the gaps a Review may still be taken of, whose predecessor records are kept. `closing`: the one
+   * this state write gives its record.
+   */
+  private v1OpenGapStarts(closing?: Sequence): Sequence[] {
+    return this.v1OpenGaps().filter((gap) => {
+      const reason = this.v1GapAccount(gap.throughSequence)?.reason;
+      return gap.throughSequence !== closing && reason !== 'notes-written' && reason !== 'write-unknown';
+    }).map((gap) => gap.fromSequence);
+  }
+
+  /**
    * Where the retry of an open gap stands: why its account holds it, whether it is a long retry, when it is due, and
    * whether the history allows it (read only when asked).
    */
@@ -4469,7 +4508,7 @@ export class BundleMemoryStrategy implements ContextStrategy {
     const standing = account ?? this.v1LegacyAccount(gap, gap.late);
     const long = standing.reason === 'no-effect' && !short;
     return { held: this.v1GapHeldBy(account, gap.late, gap.reason), long, dueAt: short ? standing.at : gapDueAt(standing),
-      allowed: () => this.v1GapAllowed(gap, long) };
+      refused: () => this.v1GapRefusal(gap, long) };
   }
 
   private v1GapRetryOf(throughSequence: Sequence): V1GapRetryStand | undefined {
@@ -4503,7 +4542,7 @@ export class BundleMemoryStrategy implements ContextStrategy {
       const account = this.v1GapAccount(gap.throughSequence);
       const stand = this.v1GapRetry(gap);
       const { long, dueAt } = stand;
-      const held = stand.held ?? (stand.allowed() ? null : 'history-unproven' as const);
+      const held = stand.held ?? stand.refused();
       return { gap: gap.ordinal ?? null, ...(gap.ordinal === undefined ? { throughSequence: gap.throughSequence } : {}),
         attempts: account?.attempts ?? 0, reason: held ?? account?.reason ?? 'no-effect', held: held !== null,
         ...(held === null ? { dueAt: long ? Math.max(dueAt, gapRetryFreeAt(this.state.v1Recovery?.gaps ?? [], this.now())) : dueAt } : {}) };
@@ -5744,9 +5783,8 @@ export class BundleMemoryStrategy implements ContextStrategy {
 
   /**
    * The stretch a late pass would take now, or null. First, with v1Handoff, the oldest stretch without a complete
-   * Timeline record before the window (v1Outstanding), whatever v1GapReview says: while its tries last nothing else is
-   * taken, and no later stretch ever in its place. Then, with v1GapReview, the oldest gap with no late Review's entry
-   * that this process has not tried. Only when no Review runs, no pressure episode stands and no write awaits
+   * Timeline record before the window (v1Outstanding), whatever v1GapReview says: while it has a short try left nothing
+   * else is taken. Then a gap (v1LateGapDue). Only when no Review runs, no pressure episode stands and no write awaits
    * reconciliation. The Host waits for no idle time and for no ordinary turn; when the tick that asks comes is the
    * framework's (none while the resident's provider request is in flight). One answer for readiness (AF ticks only a
    * strategy with work) and for the start.
@@ -5796,11 +5834,14 @@ export class BundleMemoryStrategy implements ContextStrategy {
     const open: Array<{ gap: V1OpenGap; dueAt: number; long: boolean }> = [];
     for (const gap of this.v1OpenGaps()) {
       if (!background && !recovers(gap)) continue;
-      const { held, long, dueAt, allowed } = this.v1GapRetry(gap);
+      const { held, long, dueAt, refused } = this.v1GapRetry(gap);
       if (held !== null) this.v1SayGapHeld(this.v1GapName(gap), held);
       else if (dueAt > now || (long && spent)) continue;
-      else if (!allowed()) this.v1SayGapHeld(this.v1GapName(gap), 'history-unproven');
-      else open.push({ gap, dueAt, long });
+      else {
+        const forbidden = refused();
+        if (forbidden) this.v1SayGapHeld(this.v1GapName(gap), forbidden);
+        else open.push({ gap, dueAt, long });
+      }
     }
     open.sort((a, b) => a.dueAt - b.dueAt || a.gap.fromSequence - b.gap.fromSequence);
     let waiting = false;
@@ -5813,12 +5854,12 @@ export class BundleMemoryStrategy implements ContextStrategy {
       const before = this.v1BeforeRow(ctx, gap.fromSequence);
       const preceding = precedingTimeline(before);
       if (preceding.kind !== 'missing') return { ...target, preceding };
-      const oldest = oldestOutstanding(before);
+      const chain = outstandingChain(before);
+      const oldest = chain[0];
       if (!oldest) continue;
       const first = this.v1InWindow(ctx, oldest);
       if (!this.v1RecoveryHolds(first)) {
-        return { ...target, preceding: { ...oldest.preceding,
-          unreviewed: { fromSequence: oldest.fromSequence, throughSequence: preceding.beforeSequence } } };
+        return { ...target, preceding: { ...oldest.preceding, unreviewed: missingRanges(chain, preceding.beforeSequence) } };
       }
       // A record that can still be written comes before its gap; only the first such one is started.
       if (first.need !== 'record' || waiting) continue;
@@ -5909,7 +5950,7 @@ export class BundleMemoryStrategy implements ContextStrategy {
     const account = target.need === 'review' ? this.v1GapAccount(target.throughSequence) : undefined;
     if (target.need === 'review') {
       const open = this.v1OpenGaps().find((one) => one.throughSequence === target.throughSequence);
-      if (!open || !this.v1GapAllowed(open, target.long === true, true)) {
+      if (!open || this.v1GapRefusal(open, target.long === true, true)) {
         this.v1LateNotBefore = startedAt + V1_LATE_PAUSE_MS;
         return;
       }
@@ -6077,6 +6118,7 @@ export class BundleMemoryStrategy implements ContextStrategy {
     this.v1LateAbort = abort;
     this.v1LateWriting = false;
     this.v1LateGapThrough = gap.throughSequence;
+    this.v1LateGapLong = target.long === true;
     this.activeReviewMode = 'late';
     this.activeReviewV1 = false;
     this.activeReviewHold = null;

@@ -823,6 +823,13 @@ unknown-key warning, like those at the other levels.
   [compression instructions](docs/compression-instructions.md)). The memories
   are fitted to a context budget the agent and operator can change at runtime
   (`agent_settings`, WebUI Settings); nothing is deleted from Chronicle
+- **Bundle memory, one limitation of Gap Reviews** — without a git repository
+  in the bundle, or with an OKFy that does not label Review writes, a recorded
+  gap still gets its first Review but no later retry, and the Host cannot show
+  that an earlier write is not repeated. A fork back is noticed only while the
+  history holds rows the current Chronicle branch does not have yet; sequence
+  numbers are used again, so the sign goes once the branch grows past them. One
+  Chronicle per bundle is supported.
 - **Prompt-cache economics** — cache-stable folding, a 1-hour cache by
   default (`agent.cacheTtl`), and `agent.cacheKeepalive` (on by default for
   `anthropic`) refreshing an idle agent's cache before it expires;

@@ -200,8 +200,9 @@ export interface NativeReviewConfig {
    * credit. A gap gets its Gap Review. The short tries are bounded for each window and saved (V1_RECOVERY_ATTEMPTS);
    * a Gap Review that ended and changed nothing has no more of them but those of an unanswered request or a moved
    * note. Once no short try is left, the window and what follows the stretch are reviewed with the last complete
-   * record before it and a notice that names the range without one as unreviewed; nothing credits that range. A gap
-   * then waits for its long retry alone (gap-retry.ts). A gap whose Gap Review sent a note write is never taken again.
+   * record before it and a notice that names each range without one: a stretch a Review credited or closed as
+   * reviewed with its record missing, a gap as unreviewed. Nothing credits that range. The window also waits for a
+   * later gap of the chain that has a short try left. A gap then waits for its long retry alone (gap-retry.ts). A gap whose Gap Review sent a note write is never taken again.
    */
   v1Handoff?: boolean;
   /**

@@ -34,8 +34,8 @@ function bundle() {
     const marks = [...(trailers.op ? [`Okfy-Operation: op-${n}`] : []), ...(trailers.seq ? [`Okfy-Review-Seq: ${trailers.seq}`] : [])];
     git(at, 'commit', '-q', '-m', subject, ...(marks.length ? ['-m', marks.join('\n')] : []));
   };
-  const history = (gap: number | undefined, from: number, through: number, root = dir) =>
-    new BundleStore({ bundlePath: root, dnaSha256: '0'.repeat(64) }).gapHistory(gap, from, through, RECORDED);
+  const history = (gap: number | undefined, from: number, through: number, root = dir, known = 1_000_000) =>
+    new BundleStore({ bundlePath: root, dnaSha256: '0'.repeat(64) }).gapHistory(gap, from, through, RECORDED, known);
   const proof = (gap: number, from: number, through: number, root = dir) => history(gap, from, through, root) === 'clean';
   return { dir, git, commit, history, proof };
 }
@@ -106,4 +106,22 @@ test('a matching commit is found anywhere in the history: before the anchor, on 
   const bare = mkdtempSync(join(tmpdir(), 'gap-none-'));
   dirs.push(bare);
   expect(unknown.history(3, 100, 199, bare)).toBe('no-repository');
+});
+
+test('a rollback sign and a write with no rows after the gap\'s anchor are needed together, for each gap by itself', () => {
+  const { dir, commit, history } = bundle();
+  commit(BEFORE, 'memory(early): write: notes/a', 'notes/a.md', review('1-50'));
+  commit(AFTER, 'memory(quiet): write: notes/a', 'notes/a.md', review('5000-5100'));
+  // A newer labelled commit alone: the Chronicle ends at row 300.
+  expect(history(3, 100, 199, dir, 300)).toBe('clean');
+  commit(AFTER, 'write: notes/b', 'notes/b.md', { op: true });
+  expect(history(3, 100, 199, dir, 300)).toBe('ahead');
+  // The same write with no newer rows: not that.
+  expect(history(3, 100, 199, dir, 5100)).toBe('unanchored');
+  // A gap whose anchor stands after the unlabelled write is not held by it.
+  commit(AFTER.replace('12-11', '12-09'), 'memory(early): write: notes/a', 'notes/a.md', review('200-250'));
+  expect(history(7, 260, 280, dir, 300)).toBe('clean');
+  expect(history(3, 100, 199, dir, 300)).toBe('ahead');
+  // No anchor before the gap: nothing to stand after.
+  expect(history(9, 0, 0, dir, 300)).toBe('unanchored');
 });
