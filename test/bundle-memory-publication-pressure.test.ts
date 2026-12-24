@@ -115,7 +115,8 @@ function reviewClient(coordinator: BundleMemoryCoordinator): ReviewMemory {
         return { version: 1, path: 'meta/memory.jsonl', state: 'valid', reason: null, head: git(['rev-parse', 'main']), file: all, committed: all,
           pending: { length: 0, sha256: EMPTY, rows: 0 }, torn: null };
       },
-      salvage: async () => false,
+      // Nothing here ends a ledger in the middle of a row: there is never anything to settle in it.
+      reconcile: async expected => expected.head === git(['rev-parse', 'main']) ? { effect: 'unchanged', ledger: expected, missingProposals: [] } : 'refused',
     },
     close: async () => {},
   };

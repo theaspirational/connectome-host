@@ -568,7 +568,8 @@ describe('initial baseline: the checked-out branch, whatever its name', () => {
                 const all = { length: Buffer.byteLength(text), sha256: digest(text) };
                 return { version: 1, path: 'meta/memory.jsonl', state: 'valid', reason: null, head: git('rev-parse', 'HEAD'),
                   file: all, committed: all, pending: { length: 0, sha256: digest(''), rows: 0 }, torn: null };
-              } },
+              },
+              reconcile: async (expected: unknown) => ({ effect: 'unchanged', ledger: expected, missingProposals: [] }) },
           }) as unknown as ReviewMemory;
           coordinator.reviewOpener = async () => client();
           coordinator.reviewMemory = client();

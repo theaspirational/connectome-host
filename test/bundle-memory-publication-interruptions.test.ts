@@ -121,10 +121,21 @@ async function startHost() {
   };
   const host = {
     pid: child.pid, ready, send, exited: child.exited,
-    /** A turn that gives Review something to read, then one tick with a Review that writes `updates`. */
+    /**
+     * A turn that gives Review something to read, then one tick with a Review that writes `updates`, until that Review has
+     * ended. A turn that is held for a Review makes AF tick by itself: then this tick may find the Review begun already,
+     * and return before it has ended. It is only looked at from there on, with no other tick; if none ends, the last look says so.
+     */
     write: async (updates: Array<{ path: string; content: string }>) => {
+      const { outcomes } = await send('observe');
+      await send('arm', { updates });
       await send('say', { text: `Fictional harbor news about ${updates.map(u => u.path).join(', ')}.` });
-      return send('tick', { updates });
+      let seen = await send('tick');
+      for (const end = Date.now() + 20_000; seen.outcomes.length === outcomes.length && Date.now() < end;) {
+        await Bun.sleep(100);
+        seen = await send('observe');
+      }
+      return seen;
     },
     /** Until nothing is held, or what still is after `ms`: with the framework's tick each second, whose first look again is after 15 s. */
     settled: async (ms = 20_000) => {
