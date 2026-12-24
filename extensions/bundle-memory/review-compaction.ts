@@ -20,6 +20,8 @@ import * as agentFramework from '@animalabs/agent-framework';
 import * as contextManager from '@animalabs/context-manager';
 import type { ContentBlock, NormalizedMessage, NormalizedRequest, NormalizedResponse } from '@animalabs/membrane';
 import type { ReviewQueryResult, ReviewShowResult } from './okfy.js';
+import type { LateSourcePage } from './late-transcript.js';
+import type { ResolvedNativeReviewCompactionConfig } from './types.js';
 
 /** A message of the folded span, as the compaction chain sees it. */
 export interface CompactionSpanMessage {
@@ -120,13 +122,77 @@ export type FoldPrivateTail = (
 export interface NativeReviewCompaction {
   /** Fold when the next round's request plus output reserve passes this share of the ceiling. */
   triggerFraction: number;
-  /** Rounds kept verbatim at the end of the tail. */
+  /**
+   * Rounds kept verbatim at the end of the tail; fewer when the request does not fit the ceiling with them, or when
+   * a fold that keeps them leaves a request the provider refused no smaller.
+   */
   keepRecentRounds: number;
   /** Most folds in one pass. */
   maxCompactions: number;
   fold: FoldPrivateTail;
   /** Whether a failed round was the provider refusing the request as too long. */
   isContextLengthRefusal: (error: unknown) => boolean;
+}
+
+/**
+ * Most folds tried at one crossing or refusal (each may be a model call) before the pass goes on to its ceiling check
+ * or ends. Tries of a fold, not sends: a refused request is sent again once, whatever the first usable fold saved.
+ */
+export const MAX_FOLD_ATTEMPTS = 3;
+
+/**
+ * The kept-round counts to try for a request over the ceiling or refused as too long, most rounds first: `keepRecentRounds`, then fewer
+ * down to none, at most MAX_FOLD_ATTEMPTS of them and the fewest always among them. A count that would fold
+ * nothing (no more rounds than that) is left out, and so is one whose kept rounds alone are over the ceiling
+ * (`fits`), which no summary could mend.
+ */
+export function foldKeepCounts(rounds: number, keepRecentRounds: number, fits: (keep: number) => boolean): number[] {
+  const counts: number[] = [];
+  for (let keep = Math.min(keepRecentRounds, rounds - 1); keep >= 0; keep--) if (fits(keep)) counts.push(keep);
+  return counts.length <= MAX_FOLD_ATTEMPTS ? counts : [...counts.slice(0, MAX_FOLD_ATTEMPTS - 1), counts[counts.length - 1]!];
+}
+
+/** The window context-manager knows for a model (membrane's limits table), whether or not a pass can fold. */
+export function knownModelWindowTokens(model: string): number | undefined {
+  const known = (contextManager as unknown as Record<string, unknown>).knownContextTokens;
+  return typeof known === 'function' ? (known as (model: string) => number | undefined)(model) : undefined;
+}
+
+/** The fold of one pass, native or late: AF compactPrivateTail over the pass's own `complete`, as the recipe set it. */
+export function privateTailFold(input: {
+  settings: ResolvedNativeReviewCompactionConfig;
+  compactor: PrivateTailCompactor;
+  pass: Parameters<CompactPrivateTailFn>[0];
+  /** The participant of the pass's own replies, and of the Host. */
+  roundParticipant?: string;
+  noteParticipant: string;
+  windowTokens?: number;
+  prompts: ReviewPrompts;
+}): NativeReviewCompaction {
+  const { settings, compactor, pass, roundParticipant, noteParticipant, windowTokens, prompts } = input;
+  const ledger = async (span: readonly CompactionSpanMessage[], previous: string | undefined, options: {
+    deterministicSummary?: DeterministicSummary;
+  }) => ({ summary: options.deterministicSummary?.(span, previous) ?? '', method: 'journal', model: null });
+  return {
+    triggerFraction: settings.triggerFraction,
+    keepRecentRounds: settings.keepRecentRounds,
+    maxCompactions: settings.maxCompactions,
+    isContextLengthRefusal: (error) => compactor.isContextLengthRefusal?.(error) ?? false,
+    fold: (tail, { keepRecentRounds, previous, journal, signal }) => compactor.compactPrivateTail(pass, tail, {
+      compact: settings.mode === 'ledger' ? ledger : compactor.compactTranscript,
+      keepHead: 1,
+      keepRecentRounds,
+      ...(roundParticipant ? { roundParticipant } : {}),
+      noteParticipant,
+      renderNote: (summary) => renderCompactionNote(summary, prompts),
+      ...(previous ? { previous } : {}),
+      ...(windowTokens !== undefined ? { summarizerContextTokens: windowTokens } : {}),
+      summaryMaxTokens: settings.summaryMaxTokens,
+      deterministicSummary: journal,
+      deterministicFallback: true,
+      ...(signal ? { signal } : {}),
+    }),
+  };
 }
 
 /** The fixed lead of the note that replaces folded rounds. */
@@ -150,6 +216,13 @@ export function passJournalSummary(entries: {
   queries: readonly ReviewQueryResult[];
   shows: readonly ReviewShowResult[];
   evicted: ReadonlySet<string>;
+  /** Pages whose latest read found nothing and was removed before the model saw it. */
+  unseenAbsent?: ReadonlySet<string>;
+  /**
+   * Late pass: the parts of its source read on in the removed rounds; `seen`: a request the model answered carried it;
+   * `held`: the Host has read on for a plan in this pass, so a plan may rest on it only while the request holds it.
+   */
+  source?: ReadonlyArray<{ page: LateSourcePage; seen: boolean; held?: boolean }>;
   previous?: string;
   maxChars?: number;
 }): string {
@@ -165,9 +238,15 @@ export function passJournalSummary(entries: {
   for (const s of entries.shows) {
     const state = !s.exists ? 'does not exist' : s.truncated ? 'read (truncated)' : 'read in full';
     lines.push(`- ${s.id}: ${state}${s.sha256 ? ` sha256 ${s.sha256.slice(0, 12)}` : ''}` +
-      `${entries.evicted.has(s.id) ? '; its text was removed: read it again before updating it' : ''}`);
+      `${s.exists && entries.evicted.has(s.id) ? '; its text was removed: read it again before updating it' : ''}` +
+      `${!s.exists && entries.unseenAbsent?.has(s.id) ? '; you did not see this read: make it again before a plan that needs it' : ''}`);
   }
-  if (entries.queries.length === 0 && entries.shows.length === 0) lines.push('- no searches or reads');
+  for (const { page, seen, held } of entries.source ?? []) {
+    lines.push(`- source ${page.ref}: characters ${page.from} to ${page.through} of ${page.characters}` +
+      `${seen && held ? '; its text was removed and counts as unread: have it shown again before a plan that rests on it'
+        : seen ? ' read' : '; you did not see this read: ask for it again if you need it'}${page.next ? `; the rest: ${page.next}` : ''}`);
+  }
+  if (entries.queries.length === 0 && entries.shows.length === 0 && !entries.source?.length) lines.push('- no searches or reads');
   const text = lines.join('\n');
   return text.length <= maxChars ? text : `${text.slice(0, maxChars - 1)}…`;
 }

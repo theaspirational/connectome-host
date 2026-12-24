@@ -119,6 +119,8 @@ function renderTooLong(entry: V1TimelineEntry, length: number): string {
     'page holds; the stored history has the conversation.';
 }
 
+const openIn = (late: { incomplete: boolean; unreadSaid: boolean }): boolean => late.incomplete || late.unreadSaid;
+
 /**
  * The entry as the resident reads it. Its first line starts with its stable name, `[h<number>]`. `lateOf` maps
  * a gap's number to the entry of its late Review (nativeReview.v1GapReview), when the timeline has one, and
@@ -176,6 +178,10 @@ function render(entry: V1TimelineEntry, lateOf: ReadonlyMap<number, { ordinal: n
       lines.push('NOT CLOSED: this Review said its answer depends on material that was left out of its source.');
     }
   }
+  if (entry.recovered) {
+    lines.push(`Only the timeline record of ${entry.recovered.entry !== undefined ? `[h${entry.recovered.entry}]` : 'this stretch'}, ` +
+      'written later from the whole stretch: its Review left none. Nothing was reviewed again.');
+  }
   if (entry.summary.trim() !== '') lines.push(`Review summary: ${oneLine(entry.summary, V1_TIMELINE_SUMMARY_MAX_CHARS)}`);
   if (entry.writes.length > 0) {
     lines.push('Notes written: ' + entry.writes.map((write) => `${write.path} (${write.mode}${write.from !== undefined ? ` from ${write.from}` : ''}, commit ${write.commit.slice(0, 12)})`).join('; '));
@@ -228,7 +234,8 @@ export function readV1Timeline(source: V1TimelineReadSource, input: unknown): V1
     const all = source.entries;
     const lateOf = new Map<number, { ordinal: number; incomplete: boolean; unreadSaid: boolean; settled: boolean }>();
     for (const entry of all) {
-      if (entry.kind === 'credited' && entry.late && !lateOf.has(entry.late.gap)) {
+      // A later pass that closed the gap says more than an earlier one that did not.
+      if (entry.kind === 'credited' && entry.late && (!lateOf.has(entry.late.gap) || (openIn(lateOf.get(entry.late.gap)!) && !entry.late.incomplete))) {
         lateOf.set(entry.late.gap, { ordinal: entry.ordinal, incomplete: entry.late.incomplete === true, settled: entry.late.settled === true,
           unreadSaid: (entry.late.unread?.texts ?? 0) + (entry.late.unread?.inputs ?? 0) > 0 });
       }

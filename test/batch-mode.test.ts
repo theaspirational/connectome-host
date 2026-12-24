@@ -4,6 +4,7 @@ import { existsSync, mkdtempSync, writeFileSync, rmSync, readFileSync, readdirSy
 import { tmpdir } from 'node:os';
 import { join, resolve, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import type { SessionIndex } from '../src/session-manager.js';
 import { webUiHttpUrl } from '../src/modules/web-ui-module.js';
 import {
   batchModeStartNotice,
@@ -285,6 +286,9 @@ describe('batch mode end to end', () => {
         ws.onerror = () => reject(new Error('the webui socket failed'));
       });
       await waitFor(() => messages.some((m) => m.type === 'welcome'), 30_000, 'the webui\'s welcome');
+      const readIndex = (): SessionIndex => JSON.parse(readFileSync(join(dir, 'data', 'sessions.json'), 'utf8'));
+      const before = readIndex();
+      const original = before.sessions[before.activeSessionId]!;
       ws.send(JSON.stringify({ type: 'command', command: '/session new later', corrId: 'w1' }));
       await waitFor(() => existsSync(join(dir, 'stopping-1')), 30_000, 'the switch\'s stop of the first framework');
       child.stdin!.end('');
@@ -293,8 +297,12 @@ describe('batch mode end to end', () => {
       const answered = (m: Record<string, unknown>) => m.type === 'error' && m.corrId === 'w1';
       await waitFor(() => messages.some(answered) || existsSync(join(dir, 'started-2')), 30_000, 'the switch\'s answer or a second framework');
       expect(existsSync(join(dir, 'started-2'))).toBe(false);
-      expect(String(messages.find(answered)!.message))
-        .toStartWith('The host began to stop during the session switch, so the switch didn\'t finish; the next start opens session later [');
+      const after = readIndex();
+      expect(after.activeSessionId).toBe(original.id);
+      expect(after.sessions[original.id]?.name).toBe(original.name);
+      expect(Object.values(after.sessions).map((s) => s.name)).toContain('later');
+      expect(messages.find(answered)!.message)
+        .toBe(`The host began to stop during the session switch, so the switch didn't finish; the next start opens session ${original.name} [${original.id}].`);
       ws.close();
     } finally {
       child.kill('SIGKILL');

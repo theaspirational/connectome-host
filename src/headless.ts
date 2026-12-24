@@ -721,6 +721,9 @@ export async function runHeadless(app: AppContext, argv: string[] = [], testing:
           quit = result.quit === true;
         } catch (error) {
           failed = error instanceof Error ? error.message : String(error);
+          if (corrId === undefined && app.selectionFailure && error === app.selectionFailure.cause) {
+            output(app.selectionFailure.message, 'error');
+          }
           throw error;
         } finally {
           if (corrId !== undefined) {
@@ -946,6 +949,7 @@ export async function runHeadless(app: AppContext, argv: string[] = [], testing:
   const providerWait = providerWaitIpc(app);
 
   const server: Server = createServer((socket) => {
+    if (app.selectionFailure) { socket.destroy(); return; }
     if (currentClient) {
       log('new client connecting; closing previous client');
       superseded.add(currentClient);
@@ -964,6 +968,7 @@ export async function runHeadless(app: AppContext, argv: string[] = [], testing:
     socket.setEncoding('utf8');
     let buffer = '';
     socket.on('data', (chunk: string) => {
+      if (app.selectionFailure) return; // Only flushing the failed switch's reply.
       buffer += chunk;
       let nlIdx: number;
       while ((nlIdx = buffer.indexOf('\n')) >= 0) {
@@ -1067,6 +1072,18 @@ export async function runHeadless(app: AppContext, argv: string[] = [], testing:
     server.once('error', rejectListen);
   });
 
+  // A client can request shutdown before the listen callback above runs.
+  function flushExit(): Promise<void> {
+    return new Promise((done) => setTimeout(done, EXITING_FLUSH_MS));
+  }
+
+  function closeIpc(): void {
+    try { server.close(); } catch (err) { log(`server.close() failed: ${String(err)}`); }
+    closeQuarantineSocket();
+    try { if (existsSync(socketPath)) unlinkSync(socketPath); } catch (err) { log(`socket unlink failed: ${String(err)}`); }
+    try { if (existsSync(pidPath)) unlinkSync(pidPath); } catch (err) { log(`pid unlink failed: ${String(err)}`); }
+  }
+
   async function gracefulShutdown(reason: string, cleanExitCode = 0): Promise<void> {
     if (app.stopping) return;
     // The host is stopping: a session switch under way goes no further, and
@@ -1076,7 +1093,7 @@ export async function runHeadless(app: AppContext, argv: string[] = [], testing:
     log(`shutdown: ${reason}`);
     emit({ type: 'lifecycle', phase: 'exiting', reason });
 
-    await new Promise((r) => setTimeout(r, EXITING_FLUSH_MS));
+    await flushExit();
 
     let exitCode = cleanExitCode;
     if (switchUnderWay) {
@@ -1097,10 +1114,7 @@ export async function runHeadless(app: AppContext, argv: string[] = [], testing:
       exitCode = 1;
       log(`framework.stop() failed: ${String(err)}`);
     }
-    try { server.close(); } catch (err) { log(`server.close() failed: ${String(err)}`); }
-    closeQuarantineSocket();
-    try { if (existsSync(socketPath)) unlinkSync(socketPath); } catch (err) { log(`socket unlink failed: ${String(err)}`); }
-    try { if (existsSync(pidPath)) unlinkSync(pidPath); } catch (err) { log(`pid unlink failed: ${String(err)}`); }
+    closeIpc();
     selfRestart.recordExit(reason, exitCode);
 
     void endHeadlessLog().then(() => process.exit(exitCode));
@@ -1197,5 +1211,16 @@ export async function runHeadless(app: AppContext, argv: string[] = [], testing:
     }, 100);
   }
 
-  await new Promise<void>(() => { });
+  try {
+    await new Promise<never>((_, reject) => {
+      app.onSelectionFailure = reject;
+      // A switch can fail after IPC sends ready but before the listen callback runs.
+      if (app.selectionFailure) reject(app.selectionFailure);
+    });
+  } finally {
+    // The switch already stopped the framework. Give the command's error
+    // reply the normal exit flush window, even if the client isn't reading.
+    await flushExit();
+    closeIpc();
+  }
 }

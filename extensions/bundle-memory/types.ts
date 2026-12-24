@@ -187,7 +187,19 @@ export interface NativeReviewConfig {
    * is context for continuity, never an instruction, lives for that one
    * window and is not written to the bundle or the stored history. A reply
    * without it, or with one that is not text, is credited the same way and
-   * the window opens without a handoff; one over the limit is cut at a line end.
+   * the window opens without one. The host cuts no record: the length the Review is asked for is a request, and a
+   * longer record is kept whole. The Review of the window that follows is given the whole Timeline record of the
+   * stretch before it, also where the ordinary window had no room for it (timeline-context.ts). A window right
+   * before which no complete record ends (a summary alone, a recorded gap, nothing) is not reviewed
+   * (`timeline-context-missing`) until that record is there.
+   *
+   * The Host recovers such records by itself, whether or not v1GapReview is set, while ordinary turns go on: the
+   * stretches without one in the window's chain (back from the window to the last complete record), oldest first, one
+   * at a time, each read whole with the complete record before it. What stands before that record is not in it. A
+   * stretch a Review credited gets its record only: that pass has no read, note, core or tool in it, and moves no
+   * credit. A gap gets its Gap Review. The tries are bounded for each window and saved (V1_RECOVERY_ATTEMPTS). A
+   * gap whose Gap Review sent a write and did not close it is not taken again: it stands, no later stretch is
+   * taken in its place, and windows after it stay unreviewed.
    */
   v1Handoff?: boolean;
   /**
@@ -314,7 +326,8 @@ export interface NativeReviewConfig {
   v1LatestTimelineEntry?: boolean;
   /**
    * With v1Timeline: a late Review of the timeline's gaps, one at a time, oldest first, while the resident
-   * is idle. It reads the stretch's stored rows as a source the Host builds and shortens for that one
+   * is idle. With v1Handoff the gaps the present window waits for are reviewed without this option too (v1Handoff);
+   * it adds the older ones. It reads the stretch's stored rows as a source the Host builds and shortens for that one
    * request (late-transcript.ts): no resident request, no tool definitions, no shared prefix. It writes
    * notes/ only, moves no frontier, window or handoff, and after a confirmed outcome adds one timeline
    * entry that names the gap's entry. It yields to the resident: an ordinary turn ends it before its
@@ -329,9 +342,29 @@ export interface NativeReviewConfig {
    * the one the environment gives beside its key. A route that is not there leaves the gaps open and says
    * why: the agent's own route is never used in its place. Ordinary requests and ordinary Reviews never
    * use this route.
+   *
+   * Its requests have a ceiling of their own (late-budget.ts): the smallest of v1GapReviewCeilingTokens, the Review
+   * ceiling (reviewCeilingTokens, else the agent's context limit) and the window known for the route's model. Another
+   * route whose window is not known runs only with v1GapReviewCeilingTokens or reviewCeilingTokens set: without either
+   * nothing is sent, the gaps stay pending (code route-budget-unknown, one notice), and they are taken once one is
+   * set. The ceiling is a local bound: set it to a size the route really takes, since a provider may refuse a request
+   * under it.
    */
   v1GapReviewModel?: string;
   v1GapReviewProvider?: string;
+  /**
+   * With v1GapReview: the most tokens one request of the late Review may have, its output reserve included
+   * (positive integer). It bounds the late Review, and the recovery of a missing Timeline record (v1Handoff), which goes
+   * by the same route; nothing else: ordinary turns, ordinary Reviews and the room check at load
+   * do not read it, so it may be smaller than reviewCeilingTokens may be. It only lowers the late ceiling, never
+   * lifts it. A gap whose source does not fit under it is not sent and stays open (late-source-over-ceiling).
+   *
+   * Output floor: the reserve is never less than the late Review's own reply allowance, 16384 tokens
+   * (V1_LATE_MAX_TOKENS, strategy.ts), and is outputReserveTokens where that is more. A smaller figure is taken at
+   * load, but under it nothing can be sent. A useful one is the floor, plus the instructions and the source of a
+   * gap, plus room for its lookups.
+   */
+  v1GapReviewCeilingTokens?: number;
   /**
    * The most bytes (UTF-8, frontmatter included, the okf_id, generated and Review evidence fields OKFy adds
    * excepted: note-size.ts) one notes/ or core/ page may have when an ordinary or idle
@@ -395,11 +428,16 @@ export interface NativeReviewConfig {
    * A native pass whose private rounds outgrow the room under the Review ceiling folds its older rounds into
    * one note (agent-framework compactPrivateTail with context-manager's compactTranscript), instead of
    * ending at round-exceeds-ceiling, and a round the provider refuses as too long is folded and sent once
-   * more. A note read only in a folded round must be read again before a plan updates it. Such a pass has
-   * no read-call cap and no lookup reserve at its start: maxRounds, the plan size and the ceiling bound it.
+   * more. A note read only in a folded round must be read again before a plan updates it. For such a pass the
+   * read-call cap (maxReadCalls) counts each lookup, not the whole pass, and its start holds room for one such
+   * lookup (oneRoundLookupReserveTokens); maxRounds, the plan size and the ceiling bound the rest. The recipe
+   * check at load still asks for the whole lookup reserve: the installed packages may not be able to fold.
    * Used only where the installed framework and context manager have both functions; elsewhere the option
    * changes nothing. `mode: "ledger"` writes the summary from the Host's pass journal without a model.
-   * Absent or `enabled: false`: every pass as before.
+   * A late Review (v1GapReview) folds its own rounds the same way, by its own route and under its own ceiling; its
+   * opening message, the whole source, is never folded or shortened, and a held turn ends a fold. Its trigger is a share
+   * of the room above that message. A part of the source folded away before it was sent counts as unread.
+   * Absent or `enabled: false`: no pass folds.
    */
   compaction?: NativeReviewCompactionConfig;
   /**
@@ -579,7 +617,13 @@ export interface NativeReviewCompactionConfig {
   enabled?: boolean;
   /** Fold when the next round's request plus output reserve passes this share of the ceiling (default 0.85). */
   triggerFraction?: number;
-  /** Rounds kept verbatim at the end of the tail (default 2). */
+  /**
+   * Rounds kept verbatim at the end of the tail (default 2). A request that is over the ceiling with these kept
+   * is folded with fewer, down to none, before the pass stops. A request the provider refuses as too long is folded
+   * and sent again once a pass, with the most rounds whose fold leaves it smaller and under the ceiling: the
+   * provider's own limit is not known, so that request may be refused too, and then the pass ends (`round-failed`)
+   * with no further fold.
+   */
   keepRecentRounds?: number;
   /** Most folds in one pass (default 3). */
   maxCompactions?: number;
@@ -689,6 +733,8 @@ export interface ResolvedNativeReviewConfig {
   /** v1GapReview: the late Review's own model and provider (NativeReviewConfig.v1GapReviewModel). */
   v1GapReviewModel?: string;
   v1GapReviewProvider?: string;
+  /** v1GapReview: the late Review's own request ceiling (NativeReviewConfig.v1GapReviewCeilingTokens). */
+  v1GapReviewCeilingTokens?: number;
   /** The most UTF-8 bytes of one notes/ or core/ page an ordinary or idle Review may write (NativeReviewConfig.maxNoteBytes). */
   maxNoteBytes?: number;
   /** v1Handoff with v1Timeline: the recipe's guidance for the record line (NativeReviewConfig.v1TimelineHandoffInstructions). */
@@ -997,6 +1043,7 @@ const NATIVE_REVIEW_KEYS = new Set([
   'v1GapReviewModel',
   'maxNoteBytes',
   'v1GapReviewProvider',
+  'v1GapReviewCeilingTokens',
   'reviewCeilingTokens',
   'v1Window',
   'v1HoldTimeoutMs',
@@ -1191,6 +1238,7 @@ function resolveNativeReviewConfig(
   const outputReserveTokens = optionalTokenOption(obj.outputReserveTokens, 'nativeReview.outputReserveTokens', 1);
   const startHeadroomTokens = optionalTokenOption(obj.startHeadroomTokens, 'nativeReview.startHeadroomTokens', 0);
   const reviewCeilingTokens = optionalTokenOption(obj.reviewCeilingTokens, 'nativeReview.reviewCeilingTokens', 1);
+  const v1GapReviewCeilingTokens = optionalTokenOption(obj.v1GapReviewCeilingTokens, 'nativeReview.v1GapReviewCeilingTokens', 1);
   let idleDelayMs: number | undefined;
   if (obj.idleDelayMs !== undefined && obj.idleDelayMs !== false && obj.idleDelayMs !== 0) {
     if (typeof obj.idleDelayMs !== 'number' || !Number.isSafeInteger(obj.idleDelayMs) || obj.idleDelayMs <= 0) {
@@ -1300,6 +1348,9 @@ function resolveNativeReviewConfig(
     }
     if (obj.v1GapReview !== true) throw new Error(`bundle-memory nativeReview.${key} requires v1GapReview: true`);
   }
+  if (v1GapReviewCeilingTokens !== undefined && obj.v1GapReview !== true) {
+    throw new Error('bundle-memory nativeReview.v1GapReviewCeilingTokens requires v1GapReview: true');
+  }
   if (obj.v1GapReviewProvider !== undefined && !(V1_GAP_REVIEW_PROVIDERS as readonly string[]).includes(obj.v1GapReviewProvider as string)) {
     throw new Error(`bundle-memory nativeReview.v1GapReviewProvider must be one of: ${V1_GAP_REVIEW_PROVIDERS.join(', ')}`);
   }
@@ -1372,6 +1423,7 @@ function resolveNativeReviewConfig(
     ...(maxNoteBytes !== undefined ? { maxNoteBytes } : {}),
     ...(typeof obj.v1GapReviewModel === 'string' ? { v1GapReviewModel: obj.v1GapReviewModel } : {}),
     ...(typeof obj.v1GapReviewProvider === 'string' ? { v1GapReviewProvider: obj.v1GapReviewProvider } : {}),
+    ...(v1GapReviewCeilingTokens !== undefined ? { v1GapReviewCeilingTokens } : {}),
     ...(v1TimelineHandoffInstructions !== undefined ? { v1TimelineHandoffInstructions } : {}),
     ...(v1IdleReview !== undefined ? { v1IdleReview } : {}),
     ...(compaction !== undefined && obj.pilotItinerary !== true ? { compaction } : {}),
@@ -1708,6 +1760,16 @@ export interface PersistedBundleStrategyState {
    */
   v1Handoff?: PersistedV1Handoff | null;
   /**
+   * nativeReview.v1Handoff only: the whole Timeline records the Reviews of this window and the next are given
+   * (timeline-context.ts), written in the same state write as the credit: the newest complete one that ends
+   * before the window that stood at that credit, what later stretches left in place of one (until their records
+   * are recovered), and the credit's own. Absent in state an earlier Host wrote:
+   * then the record that opened the window (`v1Handoff`) and the stored timeline are read instead, unchanged.
+   */
+  v1TimelineRecords?: PersistedTimelineRecord[] | null;
+  /** nativeReview.v1Handoff only: the account of the automatic recovery of missing Timeline records (timeline-context.ts). */
+  v1Recovery?: PersistedV1Recovery | null;
+  /**
    * nativeReview.v1HandoffWake only: the wake owed with the owed move (v1WindowMove) that carries a
    * handoff (in the mode "hint": and whose Review said `"need_wake": true`), written in the same state
    * write as that move and dropped in the one that moves the window past it. Absent or null: no wake is
@@ -1779,6 +1841,44 @@ export interface PersistedV1Handoff {
   asOfBoundary?: true;
   /** nativeReview.v1LatestTimelineEntry: `text` is the latest timeline page, opened by its own note. */
   entry?: true;
+}
+
+/** The Timeline record of one credited stretch (PersistedBundleStrategyState.v1TimelineRecords). */
+export interface PersistedTimelineRecord {
+  /** The last row of the stretch: that pass's credited boundary. */
+  throughSequence: Sequence;
+  /** The record, whole. With `summaryOnly`: no record, the Review's summary, or empty. */
+  text: string;
+  /** The Review gave no usable record text. Such an entry never stands in for a Timeline record. */
+  summaryOnly?: true;
+  /** nativeReview.v1TimelineFiles: the ID of the stretch's Timeline page in the bundle. */
+  page?: string;
+  /** The record was recovered after its Review wrote `page`: the page is the stretch's, but does not hold this text. */
+  pageWithoutRecord?: true;
+}
+
+/** Automatic recovery of missing Timeline records (PersistedBundleStrategyState.v1Recovery). */
+export interface PersistedV1Recovery {
+  /**
+   * The tries of each stretch that was taken and still lacks its record; one stretch's tries never replace another's.
+   * Saved before each request, so a process that ends inside one has spent it. `beforeWindow`: the last row before the
+   * window they are counted in; a later window gives the stretch new tries. `notBefore`: the Host's clock.
+   */
+  tries?: PersistedV1RecoveryTries[];
+  /**
+   * The ends of gaps whose Gap Review sent a write and did not close them. Saved with the write journal, before the
+   * write. The Host never takes such a gap again by itself, whatever came of the write.
+   */
+  wrote?: Sequence[];
+}
+
+/** The tries of one stretch (PersistedV1Recovery.tries). */
+export interface PersistedV1RecoveryTries {
+  fromSequence: Sequence;
+  throughSequence: Sequence;
+  beforeWindow: Sequence;
+  attempts: number;
+  notBefore: number;
 }
 
 /** The wake owed with one window move (PersistedBundleStrategyState.v1HandoffWake). */
@@ -1875,6 +1975,13 @@ export interface V1TimelineCredited extends V1TimelineStretch {
   writes: V1TimelineWrite[];
   /** nativeReview.v1GapReview: set on the entry of a late Review; absent on a Review made when the stretch happened. */
   late?: V1TimelineLate;
+  /**
+   * nativeReview.v1Handoff: this entry holds only the Timeline record of a stretch whose Review left none, written
+   * later from the whole stretch (record-recovery.ts). It is no credit and no Review. `entry`: the number of the
+   * stretch's own entry, which is never changed; absent where the timeline has none. `page`: the Timeline page that
+   * Review wrote for the stretch; this pass wrote no page, and that one does not hold this record.
+   */
+  recovered?: { entry?: number; model: string; provider?: string; page?: string };
 }
 
 /** nativeReview.v1GapReviewProvider: the Host's provider names (src/recipe.ts, agent.provider). Which of them the Host opens as a second route is its own answer. */

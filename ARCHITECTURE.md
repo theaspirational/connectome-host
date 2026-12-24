@@ -433,6 +433,77 @@ Relative to the CWD: `mcpl-servers.json`, `mcpl-servers.agent.json`,
 `sleep-privileged.json`, `logs/failures.log`, the default workspace mounts
 `./input` and `./output`, fleet children's `./data/<name>`.
 
+### Session index publication
+
+`SessionManager.save` is the one writer of `$DATA_DIR/sessions.json`. Creation
+(including first start and `/session new`), selection, manual and automatic
+renaming, message counts, deletion, legacy migration and both conversation
+importers go through it. The file is still v1 JSON, indented by two spaces
+with a final newline. No sibling is read as an index.
+
+Use **one writer** (one manager) per data directory; stop the Host before
+importing. Writer exclusion is operational, not a filesystem lock. A save
+of an existing file requires a fresh snapshot from that manager's `load`;
+the manager checks its original bytes and invalidates outstanding snapshots
+on publication. This is not a merge or protection against a racing writer.
+Use a private, stable directory on a local filesystem with atomic
+same-directory rename and working file and directory fsync. Parent paths
+are resolved normally (no protection against retargeting a directory or
+tampering with its entries).
+The index itself must be absent or a single-link regular file. The manager
+refuses even dangling symlinks, hard links and special files rather than
+following or breaking links. Replacing an index requires write access,
+ordinary permission bits and the same owner and group as a newly created
+sibling. Existing rwx bits are preserved; a new index gets 0600. Inode
+identity, ACLs and extended attributes aren't preserved; don't depend on
+them or on inherited ACLs to restrict access.
+
+Each save exclusively creates a random sibling at most 0600, writes all
+UTF-8 bytes, sets the final mode, syncs and closes the file, renames it over
+the index, then syncs and closes the parent. For a process kill the name
+still identifies the complete old file (or is absent on first creation)
+until rename, then the complete new file. A kill can leave a sensitive
+`sessions.json.<random>.tmp`; saves never sweep leftovers. SIGKILL tests
+don't simulate power loss. Crash durability depends on successful syncs
+and storage honoring them; the save doesn't sync ancestors of a newly made
+data directory.
+
+On a fresh start the Host separately syncs the immediate parent of
+`DATA_DIR` before staging the first session. It does this even if the
+directory already exists: provisioning may have stopped between mkdir and
+sync, or another process may have created it. Standalone creation also
+syncs that entry before saving the recipe. A parent that allows traversal
+but denies opening for read (`EACCES` or `EPERM`) is supported; other open
+errors and all sync or close failures stop selection. With traversal alone
+the Host **cannot** make the `DATA_DIR` entry durable. For power-loss
+durability, provision and sync that entry externally in this case, and
+ensure the ancestor chain and any symlink targets are already durable.
+Neither normal restart nor `/session new` repeats this provisioning step.
+
+A save failure through rename reports no replacement. On a parent open,
+sync or close failure **after rename**, the manager synchronously re-reads
+the file. Only an exact byte match permits republication of those same
+bytes through the full sequence above. Success lets the operation continue
+without replaying it. On mismatch, absence or another failure, the manager
+reports a visible publication with uncertain durability. Reads remain
+available; before a later change it tries the same check once more and
+blocks that change unless recovery succeeds. It never writes an older
+snapshot back. This state is in memory only; restart uses the visible
+index as before. Resolve persistent storage faults before restarting.
+
+Before stopping the old framework, `/session switch` checks replaceability
+with an empty exclusive sibling (`.probe`); the actual save repeats the
+checks. If selection fails after stop, the Host exits nonzero rather than
+accepting work with no running framework. `/session new` first saves the
+new entry **without** changing selection; only the switch selects it.
+The claude.ai importer likewise leaves an existing selection in place,
+including on failure. With no prior selection it still selects each import.
+
+This boundary is one save, not a transaction with framework start or store
+changes. A legacy move precedes publication; deletion removes the store
+only after publication and parent sync. An interruption can thus leave
+an unindexed store. There is no new recovery policy for a missing index.
+
 ## Scripts
 
 | Script | Purpose |

@@ -108,8 +108,12 @@ sandbox. The recipe, `mcpl-servers.json` and the agent overlay must each be a
 regular file (the last two may be absent); a FIFO, symlink, directory, device
 or socket there is refused at once, not read. It refuses a data directory
 outside the supported layout: plain directories and regular files under
-`sessions/` (no symlink, FIFO, socket or device; nothing there is opened),
-`sessions.json` absent or a regular file, no legacy `store`.
+`sessions/` (no symlink, FIFO, socket or device),
+no legacy `store`, and either a fresh install or a single-link regular
+`sessions.json` with matching ids and an installed selected store or a
+verifiable pending first installation. Preflight reads the pending files
+without opening a Chronicle or changing them. After admission, start the
+same Host bundle to finish the installation.
 
 ## 3. Offline smoke run (zero cost, no API keys)
 

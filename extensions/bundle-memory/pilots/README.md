@@ -1312,27 +1312,37 @@ refused with a fixed code, never followed or repaired:
 - `<DATA_DIR>/sessions` is a plain directory that resolves inside
   `DATA_DIR`, and everything below it is a plain directory or regular file:
   no symlink, FIFO, socket, device or other special file at any depth
-  (checked with `lstat`; links are not followed and nothing below
-  `sessions/` is opened, so a FIFO there cannot block the check) and no
-  other filesystem mounted inside (`sessions-symlink`, `sessions-not-directory`,
+  (checked with `lstat`; links are not followed and a FIFO cannot block
+  the check) and no other filesystem mounted inside
+  (`sessions-symlink`, `sessions-not-directory`,
   `sessions-symlink-inside`, `sessions-special-file`,
   `sessions-mount-point`, `sessions-outside`).
 - There is no legacy `<DATA_DIR>/store` (file, directory or symlink). With no
   `sessions.json` the Host would migrate it into `sessions/<new id>` at
   start; the preflight refuses it (`legacy-store`, `migrationPending`) and
   migrates nothing.
-- `sessions.json` is absent, or a regular file (a symlink, FIFO, socket,
-  device or directory is refused without being opened or followed:
+- `sessions.json` is absent on a fresh install, or a single-link regular file
+  (a symlink, hard link, FIFO, socket, device or directory is refused
+  without being opened or followed:
   `session-index-not-regular`; it is opened with `O_NOFOLLOW` and
   `O_NONBLOCK` and accepted only if `fstat` shows the same regular file),
   and a readable index whose session ids (the active one, the keys and each
   entry's `id`) are single plain path components
-  (`session-index-unreadable`, `session-id-not-plain`).
+  (`session-index-unreadable`, `session-id-not-plain`). The index must
+  select a store with a plain `MANIFEST` and every key must match its entry.
+  The check refuses unindexed session data other than reserved staging
+  directories, resident state without its session roots, collisions and
+  invalid pending installations (`session-layout-refused`). For a pending
+  first selection only, the check compares the exact index text and verifies
+  the pristine files in **either** the bound stage **or** the renamed store,
+  never both. It reads those files without following links or blocking and
+  never opens a Chronicle or finishes the install. Start the same Host
+  bundle after admission to finish it; the store audit still refuses until then.
 
 The verdict is a snapshot of stable files of an immutable prepared build. It
 re-reads the layout (the index text and the inode and type of every entry
-under `sessions/`, not file contents), the recipe file, `mcpl-servers.json`,
-the agent overlay and the build's extension entry after admission and
+under `sessions/`, plus the pending fingerprint if any), the recipe file,
+`mcpl-servers.json`, the agent overlay and the build's extension entry after admission and
 refuses the differences it observes (`layout-changed`, `recipe-changed`,
 `server-files-changed`, `build-changed`), and it imports the
 extension by the canonical path it checked. It does not protect against

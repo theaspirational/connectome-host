@@ -3,6 +3,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync,
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import type { SessionIndex } from '../src/session-manager.js';
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const INDEX_PATH = join(ROOT, 'src', 'index.ts');
@@ -293,6 +294,9 @@ test('in readline mode, input that ends while a session switch is under way star
   void session.exited.then(() => { ended = true; });
   try {
     await prompted(session);
+    const readIndex = (): SessionIndex => JSON.parse(readFileSync(join(session.dir, 'sessions.json'), 'utf8'));
+    const before = readIndex();
+    const original = before.sessions[before.activeSessionId]!;
     session.type('/session new later\r');
     await until(() => existsSync(join(session.dir, 'stopping-1')), 30_000, 'the switch\'s stop of the first framework', session.screen);
     session.type('\x04');
@@ -301,7 +305,11 @@ test('in readline mode, input that ends while a session switch is under way star
     await until(() => ended || existsSync(join(session.dir, 'started-2')), 30_000, 'the host\'s exit or a second framework', session.screen);
     expect(existsSync(join(session.dir, 'started-2'))).toBe(false);
     expect(await session.exited).toBe(0);
-    expect(session.lines().some((line) => line.includes('the switch didn\'t finish; the next start opens session later ['))).toBe(true);
+    const after = readIndex();
+    expect(after.activeSessionId).toBe(original.id);
+    expect(after.sessions[original.id]?.name).toBe(original.name);
+    expect(Object.values(after.sessions).map((s) => s.name)).toContain('later');
+    expect(session.lines().join('\n')).toContain(`the switch didn't finish; the next start opens session ${original.name} [${original.id}].`);
   } finally {
     await session.close();
   }

@@ -60,7 +60,7 @@ const CATEGORIES = [
   'plan-base-mismatch', 'plan-write-preflight-failed', 'write-refused',
   // strategy.ts pass codes and v1 pressure causes
   'credit-unproven', 'withdrawn', 'round-exceeds-ceiling', 'pass-failed', 'credit-revalidation-refused',
-  'persistence-failed', 'attempt-limit', 'start-exceeds-ceiling', 'not-eligible', 'configured-limit-unknown',
+  'persistence-failed', 'attempt-limit', 'start-exceeds-ceiling', 'timeline-context-missing', 'not-eligible', 'configured-limit-unknown',
   'shared-round-unavailable', 'shared-round-declined', 'private-view-unsupported', 'assembly-failed',
   'below-start-threshold', 'incomplete-write-plan', 'uncertain-write', 'held-input-skipped', 'unknown',
   // strategy.ts, gitPublication: why no Review could cover the stretch (PUBLICATION_HOLD_TEXT)
@@ -90,7 +90,7 @@ const DETAILS = [
   // the Host's own timeline page, admitted before the plan's first write (v1TimelineFiles)
   'timeline-id-invalid', 'timeline-type-undeclared', 'timeline-target-exists',
   // lookup-limit / lookup-failed
-  'max-rounds', 'max-read-calls', 'query-failed', 'show-failed',
+  'max-rounds', 'max-read-calls', 'max-reads-per-lookup', 'query-failed', 'show-failed',
   // pre-loop and fence checks
   'source-fence-missing', 'opening-span-missing', 'opening-span-changed', 'rbw-disabled',
   'assistant-participant-missing', 'no-reviewable-prefix', 'confirmed-core-unavailable',

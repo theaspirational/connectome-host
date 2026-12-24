@@ -36,6 +36,7 @@ import { fleetChildDataDir, fleetChildEnv, spawnErrorText } from '../modules/fle
 import { checkOwnSettings, type OperatorRecipe } from '../own-settings.js';
 import { DEFAULT_RECIPE, envText, loadRecipeDetailed, loadSavedRecipeDetailed, recipeModel, savedRecipePath, type Recipe } from '../recipe.js';
 import { SessionManager } from '../session-manager.js';
+import { checkLayout, plainSessionId, selectedSession } from '../session-layout.js';
 import {
   childrenFilePath, isChildEntry, ITEM_UPDATE_DIR, readRecord, realOrResolved, writeJsonAtomic, type ChildrenFile,
 } from './contract.js';
@@ -233,8 +234,14 @@ interface Resident {
   subconscious?: { namespace: string; options: (maxMessageTokens: number | undefined) => ContextManagerOpenOptions };
 }
 
+interface StoreTarget {
+  path: string;
+  validId: boolean;
+  active: boolean;
+}
+
 interface Directory {
-  stores: string[];
+  stores: StoreTarget[];
   names: string[];
   indexed: boolean;
   as: (name: string) => Resident;
@@ -258,12 +265,15 @@ export interface AuditOptions {
   extensions?: ExtensionRegistry;
 }
 
+const ABSENT_INACTIVE = 'the index lists its session, and no store is there';
+const ABSENT_LEGACY = 'no legacy store is there';
+
 /**
  * Audit every store of each data directory, and of each fleet child its
  * recipe names whose directory exists, saying a line for each store under each
  * agent name, or one for a store it doesn't open or that isn't there. Returns 0
- * when no store was refused and every one that's there was audited, and 1
- * otherwise, or when a directory couldn't be audited.
+ * if every selected store is present and all stores there passed the audit.
+ * Returns 1 on refusal or when a directory couldn't be audited.
  */
 export async function auditStores(dataDirs: string[], say: Say, options: AuditOptions = {}): Promise<number> {
   if (dataDirs.length === 0 || ((options.recipe !== undefined || options.fleetChild) && dataDirs.length !== 1)) return usage(say);
@@ -330,8 +340,9 @@ export async function auditStores(dataDirs: string[], say: Say, options: AuditOp
         }
       };
       const skip = new Set((options.skip ?? []).map(same));
-      for (const store of resident.stores) {
-        if (skip.has(same(store))) continue;
+      for (const target of resident.stores) {
+        const store = target.path;
+        if (target.validId && skip.has(same(store))) continue;
         const outside = reachesPast(store, options.within ?? [dataDir], options.within !== undefined, dataDirIsAPlace);
         if (outside !== undefined) {
           tell(`Couldn't audit ${store}: ${outside}`, true);
@@ -339,14 +350,19 @@ export async function auditStores(dataDirs: string[], say: Say, options: AuditOp
         }
         for (const name of resident.names) {
           const here = resident.as(name);
-          const outcome = await auditStore(store, here);
+          const outcome = await auditStore(target, here);
           if (outcome.refused !== undefined) {
             tell(`${store} (${outcome.namespace ?? here.namespace}): refused: ${outcome.refused}`, true);
           } else if (outcome.unaudited !== undefined) {
             tell(`Couldn't audit ${store}: ${outcome.unaudited}`, true);
           } else if (outcome.absent) {
-            const listed = resident.indexed ? 'the index lists its session, and ' : '';
-            tell(`${store} (${here.namespace}): ${listed}no store is there; a start makes an empty one`);
+            if (target.active) {
+              tell(`Couldn't audit ${store}: the selected store is missing; check the mount and restore it if lost. ` +
+                'An older Host may never have created it.', true);
+            } else {
+              const reason = resident.indexed ? ABSENT_INACTIVE : ABSENT_LEGACY;
+              tell(`${store} (${here.namespace}): ${reason}`);
+            }
             break;
           } else {
             tell(`${store} (${here.namespace}): opens`);
@@ -496,9 +512,14 @@ function realOf(p: string): string | null {
   return realOrResolved(p);
 }
 
-async function auditStore(path: string, resident: Resident): Promise<Outcome> {
+async function auditStore({ path, validId, active }: StoreTarget, resident: Resident): Promise<Outcome> {
   try {
-    if (lstatSync(path, { throwIfNoEntry: false }) === undefined) return { absent: true };
+    const entry = lstatSync(path, { throwIfNoEntry: false });
+    // Preserve the more specific reachability diagnostics, but never let
+    // an invalid inactive path reach Chronicle (or pass as merely absent).
+    if (!validId) return { unaudited: 'invalid session identity in sessions.json' };
+    if (!entry) return { absent: true };
+    if (active && entry.isSymbolicLink()) return { unaudited: 'the selected store cannot be a symbolic link' };
   } catch (error) {
     return { unaudited: `it can't be reached: ${oneLine(error)}` };
   }
@@ -664,7 +685,7 @@ const HOST_ENTRY = join(import.meta.dir, '..', 'index.ts');
 
 function failureLine(line: string): boolean {
   if (line.startsWith("Couldn't audit")) return true;
-  if (line.endsWith('): opens') || line.endsWith('no store is there; a start makes an empty one')) return false;
+  if (line.endsWith('): opens') || line.endsWith('): ' + ABSENT_INACTIVE) || line.endsWith('): ' + ABSENT_LEGACY)) return false;
   return line.includes('): refused: ');
 }
 
@@ -920,16 +941,18 @@ async function residentOf(dataDir: string, read: RecipeRead, loaded?: ExtensionR
   } catch (error) {
     throw new Error(`its session index, sessions.json, can't be read: ${oneLine(error)}`);
   }
+  checkLayout(dataDir, indexed);
+  const active = indexed ? selectedSession(dataDir, index, 'audit') : undefined;
   const nameOf = (id?: string): string => resolveAgentName({
     explicit: recipe.agent.name,
     sidecar: id === undefined ? undefined : sessions.getImportSource(id)?.agentName,
     default: 'agent',
   }).name;
-  const names = [...new Set([nameOf(), ...Object.values(index.sessions).map((meta) => nameOf(meta.id))])];
+  const ids = Object.keys(index.sessions);
+  const names = [...new Set([nameOf(), ...ids.filter(plainSessionId).map(nameOf)])];
   const stores = indexed
-    ? [...new Set(Object.entries(index.sessions).flatMap(([key, meta]) => [key, meta.id]))]
-        .map((id) => sessions.getStorePath(id))
-    : [join(dataDir, 'store')];
+    ? ids.map(id => ({ path: sessions.getStorePath(id), validId: plainSessionId(id), active: id === active?.id }))
+    : [{ path: join(dataDir, 'store'), validId: true, active: false }];
   const extensions = loaded ?? await loadExtensions(recipe);
   const model = recipeModel(recipe, process.env.MODEL);
   const timeZone = resolveTimeZone(recipe.agent.timezone);

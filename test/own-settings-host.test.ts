@@ -134,6 +134,31 @@ describe('a real host process', () => {
     }
   }, 120_000);
 
+  test('preloaded settings survive a missing-history refusal and apply on a fresh mock start', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'own-settings-host-'));
+    try {
+      const data = join(dir, 'data');
+      const own = join(data, 'own-settings', 'own.json');
+      const history = join(data, 'lessons.json');
+      mkdirSync(join(data, 'own-settings'), { recursive: true });
+      writeFileSync(own, JSON.stringify(LOCKED));
+      writeFileSync(history, '[]');
+      const document = recipe({});
+      const failed = await start(dir, document);
+      expect(failed.code, failed.output).toBe(1);
+      expect(failed.output).toContain('so the host parks');
+      expect(failed.output).toContain("can't identify a first install with " + history);
+      expect(readFileSync(own, 'utf8')).toBe(JSON.stringify(LOCKED));
+      expect(existsSync(join(data, 'sessions.json'))).toBe(false);
+
+      rmSync(history);
+      const next = await start(dir, document);
+      expect(next.code, next.output).toBe(0);
+      expect(next.requests.some(request => request.messages.includes('the host parks your settings file'))).toBe(true);
+      expect(readdirSync(join(data, 'own-settings'))).toEqual(['own.not-used.json']);
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+  }, 120_000);
+
   test('a start that ends with an error moves nothing, and the next start moves the file and gives the note (cases 20, 30)', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'own-settings-host-'));
     try {

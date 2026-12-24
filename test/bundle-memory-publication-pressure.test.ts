@@ -18,7 +18,7 @@ import { BundleMemoryModule } from '../extensions/bundle-memory/module.js';
 import { openReviewMemory } from '../extensions/bundle-memory/okfy.js';
 import { estimateNativeRequestTokens } from '../extensions/bundle-memory/native-review.js';
 import { REVIEW_WRITE_UNCERTAIN_CLEAR_KIND, reviewPassNotice, reviewPassText } from '../extensions/bundle-memory/notices/review-pass-notice.js';
-import { readReviewWriteJournal, BundleMemoryStrategy } from '../extensions/bundle-memory/strategy.js';
+import { readReviewWriteJournal, storedStateFault, BundleMemoryStrategy } from '../extensions/bundle-memory/strategy.js';
 import { resolveBundleMemoryConfig, type ReviewWriteJournal, type V1TimelineCredited } from '../extensions/bundle-memory/types.js';
 import { readV1Timeline } from '../extensions/bundle-memory/timeline-read.js';
 import { buildFrameworkAgentConfig } from '../src/framework-agent-config.js';
@@ -49,7 +49,7 @@ const commits = () => Number(git(['rev-list', '--count', 'main']));
 /** Outlives a Host start, as the bundle and OKFy's lock do. */
 const okfy = {
   /** One entry a publication: where it is interrupted, or null. */
-  set faults(next: Array<'before-refs' | 'after-refs' | 'core-drifts' | null>) { writeFileSync(join(root, 'faults'), JSON.stringify(next)); },
+  set faults(next: Array<'before-refs' | 'after-refs' | 'core-drifts' | 'step-refused' | 'step-refused-frontmatter' | null>) { writeFileSync(join(root, 'faults'), JSON.stringify(next)); },
   set locked(on: boolean) { if (on) writeFileSync(join(root, 'locked'), ''); else rmSync(join(root, 'locked'), { force: true }); },
   /** How many plans OKFy was asked to publish. */
   get writes() { return readFileSync(join(root, 'calls'), 'utf8').split('\n').filter(line => line.includes('"okfy_plan_publish"')).length; },
@@ -69,6 +69,10 @@ class Scripted implements ProviderAdapter, DeclaresPrivateCompletionEvidence {
   readonly ordinary: ProviderRequest[] = [];
   reviews = 0;
   late = 0;
+  /** The requests of the private Review rounds, and what a late pass is answered, first the next one. */
+  readonly reviewed: ProviderRequest[] = [];
+  readonly lateReplies: string[] = [];
+  readonly lateRequests: ProviderRequest[] = [];
   /** The normalized request on its way: its own estimate is the usage reported, or AF would learn that requests are tiny. */
   normalized: unknown = null;
   [PRIVATE_COMPLETION_EVIDENCE](response: ProviderResponse): PrivateCompletionEvidence | undefined {
@@ -77,13 +81,15 @@ class Scripted implements ProviderAdapter, DeclaresPrivateCompletionEvidence {
   supportsModel(): boolean { return true; }
   async complete(request: ProviderRequest): Promise<ProviderResponse> {
     this.late++;
-    return this.answer(request, JSON.stringify({ action: 'no_change', summary: 'nothing durable', candidates: ['none'] }));
+    this.lateRequests.push(request);
+    return this.answer(request, this.lateReplies.shift() ?? JSON.stringify({ action: 'no_change', summary: 'nothing durable', candidates: ['none'] }));
   }
   async stream(request: ProviderRequest, callbacks: Parameters<ProviderAdapter['stream']>[1], options?: Parameters<ProviderAdapter['stream']>[2]): Promise<ProviderResponse> {
     options?.onRequest?.(request);
     let reply = 'Acknowledged.';
     if (JSON.stringify(request.messages).includes('[Memory Review: private pass]')) {
       this.reviews++;
+      this.reviewed.push(request);
       reply = this.plans.shift() ?? JSON.stringify({ action: 'no_change', summary: 'nothing durable', candidates: [] });
     } else this.ordinary.push(request);
     callbacks.onChunk?.(reply);
@@ -401,6 +407,82 @@ describe('gitPublication under context pressure', () => {
       expect(h.notices.filter(n => n.kind === REVIEW_WRITE_UNCERTAIN_CLEAR_KIND).map(n => n.data)).toMatchObject([{ byHost: true }]);
     }, 60_000);
   }
+
+  // The Timeline continuity of v1Handoff over a stretch that only a later proof credits: that proof has no text of the
+  // Review, so the stretch lacks its record, and the record is all that is made for it.
+  test('v1Handoff: a stretch credited by its later proof gets its missing record and nothing else, once; the next window is reviewed with that record', async () => {
+    const RECORD = 'RECORD-ONE: the fictional team meets in the north room.';
+    let h = await boot({ v1Handoff: true });
+    h.adapter.lateReplies.push(JSON.stringify({ handoff: RECORD }));
+    const { from, through } = await interrupted(h, ['after-refs']);
+    // While nobody knows what was published, nothing is recovered or reviewed.
+    await passes();
+    expect([h.held(), h.adapter.late, h.credited().length]).toEqual([true, 0, 0]);
+    expect(h.strategy.getV1RecoveryStatus()).toMatchObject({ need: 'review', fromSequence: from, throughSequence: through });
+
+    await settles(h);
+    await until(() => h.credited().length === 2, 'the record was recovered', () => { clock += 1_000; });
+    await passes();
+    const gap = h.timeline()[0]!;
+    expect(h.timeline().map(e => e.kind)).toEqual(['gap', 'credited', 'credited']);
+    expect(h.credited()).toMatchObject([
+      { fromSequence: from, throughSequence: through, handoff: null, late: { gap: gap.ordinal, settled: true } },
+      { fromSequence: from, throughSequence: through, handoff: RECORD, writes: [], recovered: { entry: gap.ordinal } }]);
+    // One text request, no second Review, publication or commit; the frontier did not move.
+    expect(h.adapter.late).toBe(1);
+    expect(JSON.stringify(h.adapter.lateRequests[0])).toContain('HISTORY: ');
+    expect([okfy.writes, commits(), h.gaps().length, h.strategy.getReviewedThroughSequence()]).toEqual([1, 2, 1, 0]);
+    expect(h.strategy.getV1RecoveryStatus()).toBeNull();
+    expect(toldTimeline(h)).toContain('Only the timeline record of [h0], written later');
+
+    // The saved record is part of the state every start and the initial baseline check.
+    const { state, sequence } = { state: h.strategy.getState(), sequence: 1_000_000 };
+    expect(state.v1TimelineRecords).toMatchObject([{ throughSequence: through, text: RECORD }]);
+    expect(storedStateFault(state as never, sequence)).toBeNull();
+    expect(storedStateFault({ ...state, v1TimelineRecords: [{ throughSequence: through + 1, text: 'x' }] } as never, sequence)).toBe('Invalid stored Timeline records');
+    expect(storedStateFault({ ...state, v1Recovery: { wrote: [-1] } } as never, sequence)).toBe('Invalid stored Timeline recovery account');
+
+    await h.stop();
+    h = await boot({ v1Handoff: true });
+    const outcome = await reviews(h);
+    expect(outcome).toMatchObject({ ok: true });
+    expect(JSON.stringify(h.adapter.reviewed[0]!.messages)).toContain(RECORD);
+    expect([h.adapter.late, okfy.writes, commits()]).toEqual([0, 1, 2]);
+    expect(h.errors).toEqual([]);
+  }, 60_000);
+
+  // Two corrections, each for another cause, and only while the whole plan is known to have had no effect.
+  test('a plan refused twice, each time for another cause, is corrected twice and published once; the same cause twice, or an unknown effect, is not asked about again', async () => {
+    const h = await boot();
+    const plan = (id: string) => JSON.stringify({ action: 'plan', summary: 'new notes', candidates: ['a fact'],
+      updates: [{ path: id, mode: 'create', baseSha256: 'absent', content: page(`Fictional ${id}.`) }] });
+    const attempts = () => (h.journal as unknown as { attempts: Map<string, unknown> }).attempts.size;
+    await h.say('SMALL: a first question.');
+    okfy.faults = ['step-refused', 'step-refused-frontmatter'];
+    h.adapter.creates('notes/a');
+    h.adapter.plans.push(plan('notes/a'), plan('notes/a'));
+    expect(await reviews(h)).toMatchObject({ ok: true, nativeCorrection: 'write-refused-okfy-e-unknown-type,write-refused-okfy-e-frontmatter',
+      gitCommit: git(['rev-parse', 'main']) });
+    expect([h.adapter.plans.length, okfy.writes, commits(), attempts(), h.held()]).toEqual([0, 1, 2, 1, false]);
+
+    await h.say('SMALL: a second question.');
+    okfy.faults = ['step-refused', 'step-refused'];
+    h.adapter.creates('notes/b');
+    h.adapter.plans.push(plan('notes/b'), plan('notes/b'));
+    expect(await reviews(h)).toMatchObject({ ok: false, nativeCorrection: 'write-refused-okfy-e-unknown-type' });
+    expect([h.adapter.plans.length, okfy.writes, commits(), attempts(), h.held()]).toEqual([1, 1, 2, 1, false]);
+
+    h.adapter.plans.length = 0;
+    okfy.locked = true;
+    okfy.faults = ['after-refs'];
+    h.adapter.creates('notes/b');
+    h.adapter.plans.push(plan('notes/b'));
+    const unknown = await reviews(h);
+    expect(unknown).toMatchObject({ ok: false, writeOutcome: 'unknown' });
+    expect(unknown).not.toHaveProperty('nativeCorrection');
+    expect([h.adapter.plans.length, okfy.writes, attempts(), h.held()]).toEqual([1, 2, 2, true]);
+    okfy.locked = false;
+  }, 60_000);
 
   test('settled before any pressure: no gap, so no credit; the stretch is still open', async () => {
     const h = await boot();

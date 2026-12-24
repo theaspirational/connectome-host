@@ -44,6 +44,10 @@ export const LATE_TRANSCRIPT_STAGES: readonly LateTranscriptLimits[] = [
   { textChars: 4_000, inputChars: 300, resultChars: 500 },
 ];
 export const LATE_TRANSCRIPT_LIMITS: LateTranscriptLimits = LATE_TRANSCRIPT_STAGES[0]!;
+/** A stretch whose Timeline record is recovered, where it has the room: nothing that was said is cut (`whole`). */
+export const LATE_TRANSCRIPT_WHOLE: LateTranscriptLimits = {
+  textChars: Number.MAX_SAFE_INTEGER, inputChars: Number.MAX_SAFE_INTEGER, resultChars: LATE_TRANSCRIPT_LIMITS.resultChars,
+};
 /** The rows before and after the stretch. */
 export const LATE_CONTEXT_LIMITS: LateTranscriptLimits = { textChars: 6_000, inputChars: 6_000, resultChars: 300 };
 /** The most characters of context on each side; whole exchanges only, nearest first. */
@@ -51,8 +55,8 @@ export const LATE_CONTEXT_MAX_CHARS = 16_000;
 /** The most characters of the whole source; a stretch that does not fit even shortened is not reviewed. */
 export const LATE_TRANSCRIPT_MAX_CHARS = 400_000;
 /**
- * Later handoffs shown as context: how many, and how much of each. A stored handoff is never longer than
- * the protocol's own limit (MAX_RBW_HANDOFF_CHARS), so each is shown whole.
+ * Later Timeline records shown as context: how many, and how much of each. A record within the length a Review is
+ * asked for (MAX_RBW_HANDOFF_CHARS) is shown whole; a longer one is shortened here, with the omission marked.
  */
 export const LATE_LATER_HANDOFFS = 5;
 export const LATE_LATER_HANDOFF_CHARS = 2_400;
@@ -64,8 +68,8 @@ export const LATE_LATER_HANDOFF_CHARS = 2_400;
 export const LATE_SOURCE_TOTAL_CHARS = 200_000;
 
 /** How many characters a pass may read on of a source of `sourceChars` characters. */
-export function lateSourceAllowance(sourceChars: number, maxChars = LATE_TRANSCRIPT_MAX_CHARS): number {
-  return Math.max(0, Math.min(LATE_SOURCE_TOTAL_CHARS, maxChars - sourceChars));
+export function lateSourceAllowance(sourceChars: number, maxChars = LATE_TRANSCRIPT_MAX_CHARS, totalChars = LATE_SOURCE_TOTAL_CHARS): number {
+  return Math.max(0, Math.min(totalChars, maxChars - sourceChars));
 }
 
 /** What was shortened in the stretch itself (the context rows are not counted). Counts only. */
@@ -378,6 +382,12 @@ export interface LateTranscriptInput {
   /** Stored rows before and after it to choose the context from (oldest first). */
   before: readonly StoredMessage[];
   after: readonly StoredMessage[];
+  /** nativeReview.v1Handoff: the Host's statement of what precedes the stretch, the whole record in it (stretchContextText). */
+  preceding?: string;
+  /** Only with every message text and call input in full (LATE_TRANSCRIPT_WHOLE), or not at all. */
+  whole?: true;
+  /** Only the stretch is read (record-recovery.ts): no part for rows around it or for later records. */
+  alone?: true;
   /** Handoffs of Reviews credited after the stretch, oldest first. */
   later: ReadonlyArray<{ ordinal: number; fromAt: string | null; throughAt: string | null; handoff: string }>;
   estimateTokens: (row: StoredMessage) => number;
@@ -420,7 +430,7 @@ export function buildLateTranscript(input: LateTranscriptInput): LateTranscript 
   const later = input.later.slice(0, LATE_LATER_HANDOFFS).map((entry) =>
     JSON.stringify({ entry: `h${entry.ordinal}`, from: entry.fromAt, to: entry.throughAt, handoff: boundText(entry.handoff, LATE_LATER_HANDOFF_CHARS) }));
   let last = 0;
-  for (const [stage, limits] of LATE_TRANSCRIPT_STAGES.entries()) {
+  for (const [stage, limits] of (input.whole ? [LATE_TRANSCRIPT_WHOLE] : LATE_TRANSCRIPT_STAGES).entries()) {
     const { lines, stats, cuts } = renderLateRows(input.rows, limits);
     const text = [
       p.text('lateTranscript.heading', {
@@ -431,14 +441,19 @@ export function buildLateTranscript(input: LateTranscriptInput): LateTranscript 
       }),
       p.text('lateTranscript.howToRead'),
       shortenedLine(stats, p),
-      p.text('lateTranscript.before'),
-      before.lines.length > 0 ? before.lines.join('\n') : p.text('lateTranscript.nothing'),
+      ...(input.preceding !== undefined ? [input.preceding] : []),
+      ...(input.alone ? [] : [
+        p.text('lateTranscript.before'),
+        before.lines.length > 0 ? before.lines.join('\n') : p.text('lateTranscript.nothing'),
+      ]),
       p.text('lateTranscript.stretch'),
       lines.length > 0 ? lines.join('\n') : p.text('lateTranscript.noTextRows'),
-      p.text('lateTranscript.after'),
-      after.lines.length > 0 ? after.lines.join('\n') : p.text('lateTranscript.nothing'),
-      p.text('lateTranscript.later'),
-      later.length > 0 ? later.join('\n') : p.text('lateTranscript.none'),
+      ...(input.alone ? [] : [
+        p.text('lateTranscript.after'),
+        after.lines.length > 0 ? after.lines.join('\n') : p.text('lateTranscript.nothing'),
+        p.text('lateTranscript.later'),
+        later.length > 0 ? later.join('\n') : p.text('lateTranscript.none'),
+      ]),
     ].join('\n\n');
     if (text.length <= maxChars) return { ok: true, text, stats, stage, cuts: [...before.cuts, ...cuts, ...after.cuts] };
     last = text.length;
@@ -460,8 +475,11 @@ export interface LateSourcePage {
   next?: string;
 }
 
-/** Why a ref is not read: fixed words, never the ref's own text. */
-export type LateSourceRefusal = 'malformed' | 'unknown' | 'outside' | 'limit';
+/**
+ * Why a ref is not read: fixed words, never the ref's own text. `limit`: the pass has read all it may of its
+ * source. `noRoom`: it may read more, but the caller has no room for a page now.
+ */
+export type LateSourceRefusal = 'malformed' | 'unknown' | 'outside' | 'limit' | 'noRoom';
 
 /**
  * Reading on what one late pass's source shows cut. It serves only the omitted part of a block of that
@@ -488,7 +506,8 @@ export class LateSourceReader {
   get chars(): number { return this.servedChars; }
   get remainingChars(): number { return Math.max(0, this.limits.totalChars - this.servedChars); }
 
-  page(ref: unknown): { ok: true; page: LateSourcePage } | { ok: false; why: LateSourceRefusal } {
+  /** `maxChars`: the room the caller has for this page, when less than the reader's own limits leave. */
+  page(ref: unknown, maxChars = Number.POSITIVE_INFINITY): { ok: true; page: LateSourcePage } | { ok: false; why: LateSourceRefusal } {
     const match = typeof ref === 'string' ? /^(s\d{1,15}\.\d{1,6})@(\d{1,9})$/.exec(ref) : null;
     if (!match) return { ok: false, why: 'malformed' };
     const cut = this.byRef.get(match[1]!);
@@ -496,8 +515,10 @@ export class LateSourceReader {
     let from = Number(match[2]);
     // Only the omitted part: what is before and after it is in the source already.
     if (from < cut.from || from >= cut.to) return { ok: false, why: 'outside' };
-    const room = Math.min(this.limits.pageChars, this.limits.totalChars - this.servedChars);
-    if (room <= 0) return { ok: false, why: 'limit' };
+    const allowed = Math.min(this.limits.pageChars, this.limits.totalChars - this.servedChars);
+    if (allowed <= 0) return { ok: false, why: 'limit' };
+    const room = Math.min(allowed, Math.floor(maxChars));
+    if (room <= 0) return { ok: false, why: 'noRoom' };
     if (from > cut.from && isLowSurrogate(cut.text, from)) from--;
     let through = Math.min(cut.to, from + room);
     if (through < cut.to && through - from > 1 && isLowSurrogate(cut.text, through)) through--;
@@ -515,6 +536,19 @@ export class LateSourceReader {
     };
   }
 
+  /**
+   * Take back a page that was served and then removed from the pass before the Review was sent it: it was not
+   * read, so it counts neither as evidence nor against what the pass may read. Another serving of it stands.
+   */
+  withdraw(page: LateSourcePage): void {
+    const spans = this.served.get(page.ref.slice(0, page.ref.indexOf('@'))) ?? [];
+    const at = spans.findIndex(([from, through]) => from === page.from && through === page.through);
+    if (at < 0) return;
+    spans.splice(at, 1);
+    this.servedChars -= page.through - page.from;
+    this.pagesServed--;
+  }
+
   /** The first character of the omitted part that was not served yet (`cut.to` when all of it was). */
   private readThrough(cut: LateSourceCut): number {
     const spans = [...(this.served.get(cut.ref) ?? [])].sort((a, b) => a[0] - b[0]);
@@ -530,6 +564,42 @@ export class LateSourceReader {
     return this.readThrough(cut) >= cut.to;
   }
 
+  /**
+   * Of the block a ref names, only the pages in `shown` count as read from now on. What was served of it stays spent of
+   * what the pass may read: unlike a withdrawn page, the Review was sent it.
+   */
+  holdTo(ref: string, shown: readonly LateSourcePage[]): void {
+    const block = ref.slice(0, ref.indexOf('@'));
+    if (!this.served.has(block)) return;
+    this.served.set(block, shown.filter((page) => page.ref.startsWith(`${block}@`)).map((page) => [page.from, page.through]));
+  }
+
+  /** The refs, from the first omitted character, of every cut in the exchanges of these stored rows, read or not. */
+  cutsIn(sequences: readonly Sequence[]): string[] {
+    const wanted = new Set<Sequence>(sequences);
+    return [...this.byRef.values()].filter((cut) => cut.rows.some((row) => wanted.has(row))).map((cut) => `${cut.ref}@${cut.from}`);
+  }
+
+  /** How many characters of the omitted part a ref names are left from the first one not served on. A ref of no such block: 0. */
+  unreadChars(ref: string): number {
+    const at = ref.indexOf('@');
+    const cut = at > 0 ? this.byRef.get(ref.slice(0, at)) : undefined;
+    return cut === undefined ? 0 : cut.to - this.readThrough(cut);
+  }
+
+  /** How many characters the whole omitted part of the block a ref names has, read or not. A ref of no such block: 0. */
+  omittedChars(ref: string): number {
+    const cut = this.byRef.get(ref.slice(0, Math.max(0, ref.indexOf('@'))));
+    return cut === undefined ? 0 : cut.to - cut.from;
+  }
+
+  /** Whether the whole omitted part of the block a ref names was served. A ref of no such block: false. */
+  isReadToEnd(ref: string): boolean {
+    const at = ref.indexOf('@');
+    const cut = at > 0 ? this.byRef.get(ref.slice(0, at)) : undefined;
+    return cut !== undefined && this.isRead(cut);
+  }
+
   /** Cuts of the stretch whose omitted part was not read to its end, by kind. Counts only. */
   unread(): { texts: number; inputs: number; results: number } {
     const count = { texts: 0, inputs: 0, results: 0 };
@@ -542,11 +612,20 @@ export class LateSourceReader {
     return count;
   }
 
-  /** The refs of the omitted parts that stand unread in the exchanges of these stored rows (stretch or context). */
-  unreadIn(sequences: readonly Sequence[]): string[] {
+  /** A reader of the same source and bounds that has served nothing: what it serves is not read here. */
+  fresh(): LateSourceReader {
+    return new LateSourceReader([...this.byRef.values()], this.limits);
+  }
+
+  /**
+   * The refs of the omitted parts that stand unread in the exchanges of these stored rows (stretch or context).
+   * `saidOnly`: message texts and call inputs, not results.
+   */
+  unreadIn(sequences: readonly Sequence[], saidOnly = false): string[] {
     const wanted = new Set<Sequence>(sequences);
     const refs: string[] = [];
     for (const cut of this.byRef.values()) {
+      if (saidOnly && cut.kind === 'result') continue;
       if (cut.rows.some((row) => wanted.has(row)) && !this.isRead(cut)) refs.push(`${cut.ref}@${this.readThrough(cut)}`);
     }
     return refs;

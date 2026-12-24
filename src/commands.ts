@@ -47,7 +47,7 @@ import {
   HOST_STOPPING, refusedForAnotherSession, refusedWhileSwitchQuiesced, refusedWhileSwitching, sessionChangesRunning,
   trackOperatorWork,
 } from './session-switch.js';
-import { noStoreRefusal } from './session-manager.js';
+import { noStoreRefusal, SessionIndexSaveError } from './session-manager.js';
 import { hostUpdate, type UpdateAnswer } from './update/update.js';
 import {
   COMMAND_WAYS, PAGE_WAYS, cliWays, goBackLines, goBackUnread, statusLines, type UpdateWays,
@@ -468,7 +468,12 @@ function dispatchCommand(command: string, cmd: string, change: string | null, ap
       return handleAuth(app, args, requester);
 
     case 'session':
-      return handleSession(app, args);
+      try {
+        return handleSession(app, args);
+      } catch (err) {
+        if (!(err instanceof SessionIndexSaveError)) throw err;
+        return { lines: [{ text: `Session change failed: ${err.message}`, style: 'system' }], refused: true };
+      }
 
     case 'recipe':
       return handleRecipe(app);
@@ -937,7 +942,9 @@ function handleSessionNew(app: AppContext, name?: string): CommandResult {
   if (app.stopping) return hostStopping;
   const running = stillRunning(app);
   if (running) return running;
-  const session = app.sessionManager.createSession(name);
+  // Only the switch selects it. If creation can't be confirmed, the
+  // index still names the session whose framework is running.
+  const session = app.sessionManager.createSession(name, { select: false });
   resetBranchState(app.branchState);
 
   return {
@@ -966,6 +973,12 @@ function handleSessionSwitch(app: AppContext, nameOrId?: string): CommandResult 
   if (running) return running;
   const noStore = noStoreRefusal(app.sessionManager.getStorePath(session.id), { kind: 'switch', session });
   if (noStore !== null) return { lines: [{ text: noStore, style: 'system' }], refused: true };
+  try {
+    app.sessionManager.checkReplaceable();
+  } catch (error) {
+    const why = error instanceof Error ? error.message : String(error);
+    return { lines: [{ text: `Switch refused: ${why}. The running session continues.`, style: 'system' }], refused: true };
+  }
   resetBranchState(app.branchState);
 
   return {
@@ -1018,7 +1031,7 @@ function handleSessionDelete(app: AppContext, args: string[]): CommandResult {
     app.sessionManager.deleteSession(session.id);
     return { lines: [{ text: `Deleted session "${session.name}" [${session.id}].`, style: 'system' }] };
   } catch (err) {
-    return { lines: [{ text: `Delete failed: ${err instanceof Error ? err.message : err}`, style: 'system' }] };
+    return { lines: [{ text: `Delete failed: ${err instanceof Error ? err.message : err}`, style: 'system' }], refused: true };
   }
 }
 

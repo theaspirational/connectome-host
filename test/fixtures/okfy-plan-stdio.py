@@ -130,6 +130,8 @@ def step(name, a):
         die()
     if fault("step-refused"):
         raise Refused("E_UNKNOWN_TYPE")
+    if fault("step-refused-frontmatter"):
+        raise Refused("E_FRONTMATTER")
     if name == "okfy_write":
         ident, body = a["concept_id"], a["content"].encode()
         bases, changes = {ident: a["expect_sha256"]}, {ident: body}

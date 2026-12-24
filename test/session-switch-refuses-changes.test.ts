@@ -117,6 +117,7 @@ describe('a session switch is not started while a command that changes the sessi
       } as unknown as AgentFramework,
       sessionManager: {
         findSession: (nameOrId: string) => sessions.find((s) => s.id === nameOrId || s.name === nameOrId),
+        checkReplaceable: () => {},
         getStorePath: (id: string) => join(ABSENT_STORES, id),
         getActiveSession: () => sessions[0],
         createSession: (name?: string) => {
@@ -176,6 +177,7 @@ describe('a session switch is not started while a command that changes the sessi
       framework: { getHostModeStatus: () => ({ quiesced: false, activeTurnAgents: [] }), getAllModules: () => [fleet] } as unknown as AgentFramework,
       sessionManager: {
         findSession: (nameOrId: string) => sessions.find((s) => s.id === nameOrId || s.name === nameOrId),
+        checkReplaceable: () => {},
         getStorePath: (id: string) => join(ABSENT_STORES, id),
         getActiveSession: () => sessions[0],
       } as never,
@@ -196,6 +198,7 @@ describe('a session switch is not started while a command that changes the sessi
       ...readableApp(false),
       sessionManager: {
         findSession: (nameOrId: string) => sessions.find((s) => s.id === nameOrId || s.name === nameOrId),
+        checkReplaceable: () => {},
         getStorePath: (id: string) => join(ABSENT_STORES, id),
         getActiveSession: () => sessions[0],
       } as never,
@@ -242,6 +245,7 @@ describe("another entry's work holds off a session switch until it settles", () 
       framework: { getHostModeStatus: () => ({ quiesced: false, activeTurnAgents: [] }) } as unknown as AgentFramework,
       sessionManager: {
         findSession: (nameOrId: string) => sessions.find((s) => s.id === nameOrId || s.name === nameOrId),
+        checkReplaceable: () => {},
         getStorePath: (id: string) => join(ABSENT_STORES, id),
         getActiveSession: () => sessions[0],
       } as never,

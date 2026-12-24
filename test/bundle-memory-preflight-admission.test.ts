@@ -2,11 +2,14 @@ import './bundle-memory-host.js';
 import { afterEach, beforeEach, describe, expect, setDefaultTimeout, spyOn, test } from 'bun:test';
 import * as childProcess from 'node:child_process';
 import * as net from 'node:net';
-import {
-  copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync,
+import fs, {
+  copyFileSync, existsSync, linkSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
+import { JsStore } from '@animalabs/chronicle';
+import { SessionManager } from '../src/session-manager.js';
+import { startSession } from '../src/session-start.js';
 import {
   preflightReport,
   runBundleMemoryPreflight,
@@ -85,6 +88,10 @@ describe('bundle-memory preflight --admission-only: the Host admission on the Co
     // with an existing session as on a live instance.
     dataDir = join(tmpRoot, 'data');
     mkdirSync(join(dataDir, 'sessions', SESSION_ID), { recursive: true });
+    writeFileSync(join(dataDir, 'sessions', SESSION_ID, 'MANIFEST'), 'layout fixture');
+    writeFileSync(join(dataDir, 'sessions.json'), JSON.stringify({
+      version: 1, activeSessionId: SESSION_ID, sessions: { [SESSION_ID]: { id: SESSION_ID } },
+    }));
     bundleDir = join(tmpRoot, 'bundle');
     mkdirSync(join(bundleDir, '.git'), { recursive: true });
     // A stand-in terminal-sessions frontend: the package identity the Host checks, nothing runnable.
@@ -210,9 +217,9 @@ describe('bundle-memory preflight --admission-only: the Host admission on the Co
 
   /** The CLI, as Kitchen runs it: a separate process started in the service directory. */
   function cli(args: string[], opts: { cwd?: string; env?: Record<string, string>; script?: string } = {}) {
-    return childProcess.spawnSync(process.execPath, [opts.script ?? PREFLIGHT_SCRIPT, ...args], {
+    return childProcess.spawnSync(process.execPath, ['--no-install', '--no-env-file', opts.script ?? PREFLIGHT_SCRIPT, ...args], {
       cwd: opts.cwd ?? dataDir,
-      env: { PATH: process.env.PATH, HOME: tmpRoot, DATA_DIR: dataDir, CONNECTOME_UPDATE_CHECK: '0', ...opts.env },
+      env: { PATH: process.env.PATH, HOME: tmpRoot, TMPDIR: tmpRoot, DATA_DIR: dataDir, CONNECTOME_UPDATE_CHECK: '0', ...opts.env },
       encoding: 'utf8',
       timeout: 60_000,
     });
@@ -262,6 +269,7 @@ describe('bundle-memory preflight --admission-only: the Host admission on the Co
     expectNothingStarted(run);
     // A fresh DATA_DIR with no sessions yet: admitted, and no session directory is made.
     rmSync(join(dataDir, 'sessions'), { recursive: true });
+    rmSync(join(dataDir, 'sessions.json'));
     const fresh = await admission();
     expect(fresh.result.ok).toBe(true);
     expectNothingStarted(fresh);
@@ -627,6 +635,8 @@ describe('bundle-memory preflight --admission-only: the Host admission on the Co
   });
 
   test('(layout) a legacy <DATA_DIR>/store the Host would migrate at start is refused (no index, a link to the bundle)', () => {
+    rmSync(join(dataDir, 'sessions.json'));
+    rmSync(join(dataDir, 'sessions', SESSION_ID), { recursive: true });
     // The R2 witness: a memory-only recipe, no sessions index, DATA_DIR=. and a legacy store link to the bundle.
     runtimeRecipe(servers => { for (const id of Object.keys(servers)) if (id !== 'memory') delete servers[id]; });
     const env = { DATA_DIR: '.' };
@@ -637,12 +647,13 @@ describe('bundle-memory preflight --admission-only: the Host admission on the Co
     expect(out.status, out.stderr + out.stdout).toBe(1);
     expect(cliCheck(out, 'host-isolation')).toMatchObject({ ok: false, code: 'legacy-store', facts: { migrationPending: true } });
     // Nothing migrated: the link is where it was, no index or session was made.
-    expect(readdirSync(join(dataDir, 'sessions'))).toEqual([SESSION_ID]);
+    expect(readdirSync(join(dataDir, 'sessions'))).toEqual([]);
     expect(existsSync(join(dataDir, 'sessions.json'))).toBe(false);
   });
 
   test('(layout) a legacy store as a file or directory, or beside an index, is refused too', async () => {
     runtimeRecipe();
+    rmSync(join(dataDir, 'sessions.json'));
     const store = join(dataDir, 'store');
     for (const [label, make, pending] of [
       ['directory', () => mkdirSync(store), true],
@@ -695,6 +706,143 @@ describe('bundle-memory preflight --admission-only: the Host admission on the Co
     const run = await admission();
     expect(run.hostIsolation).toMatchObject({ ok: false, code: 'session-index-unreadable' });
   });
+
+  test('(layout) no admission for a malformed pending, mismatched, lost or ambiguous session', async () => {
+    runtimeRecipe();
+    const index = join(dataDir, 'sessions.json');
+    const sessions = join(dataDir, 'sessions');
+    const saved = readFileSync(index);
+    const hardlink = join(tmpRoot, 'link');
+    linkSync(index, hardlink);
+    expect((await admission()).hostIsolation?.code).toBe('session-index-not-regular');
+    rmSync(hardlink);
+    const refused = async () => {
+      const run = await admission();
+      expect(run.hostIsolation).toMatchObject({ ok: false, code: 'session-layout-refused' });
+      expectNothingStarted(run);
+    };
+    for (const meta of [{ id: 'other' }, { id: SESSION_ID, pendingCreation: {} }]) {
+      writeFileSync(index, JSON.stringify({ version: 1, activeSessionId: SESSION_ID, sessions: { [SESSION_ID]: meta } }));
+      await refused();
+    }
+    writeFileSync(index, saved);
+    mkdirSync(join(sessions, '.new-' + SESSION_ID));
+    await refused();
+    rmSync(index);
+    await refused(); // unindexed final
+    rmSync(sessions, { recursive: true });
+    writeFileSync(index, saved);
+    await refused(); // missing sessions root
+    mkdirSync(sessions);
+    await refused(); // missing selected store
+    mkdirSync(join(sessions, SESSION_ID));
+    await refused(); // empty selected directory
+    rmSync(join(sessions, SESSION_ID), { recursive: true });
+    rmSync(index);
+    mkdirSync(join(sessions, '.new-12345678'));
+    writeFileSync(join(dataDir, 'launchd-stderr.log'), 'starting');
+    expect((await admission()).result.ok).toBe(true);
+    writeFileSync(join(dataDir, 'heartbeat.json'), '{}');
+    await refused(); // state without its session roots
+  });
+
+  test('(layout) admission leaves a provisioned but unselected directory untouched, including parent sync', async () => {
+    runtimeRecipe();
+    rmSync(join(dataDir, 'sessions.json'));
+    rmSync(join(dataDir, 'sessions'), { recursive: true });
+    const before = lstatSync(dataDir);
+    const sync = spyOn(fs, 'fsyncSync');
+    try {
+      const run = await admission();
+      expectNothingStarted(run);
+      expect(run.result.ok).toBe(true);
+      expect(sync).not.toHaveBeenCalled();
+      expect(tree(dataDir)).toEqual([]);
+      expect(lstatSync(dataDir).ctimeMs).toBe(before.ctimeMs);
+    } finally { sync.mockRestore(); }
+  });
+
+  function pendingFirstStart(cut: string) {
+    runtimeRecipe();
+    const index = join(dataDir, 'sessions.json');
+    const dir = join(dataDir, 'sessions');
+    rmSync(index);
+    rmSync(dir, { recursive: true });
+    // Exercise the real Host's session boundary without starting the
+    // synthetic service connectors used for the admission check.
+    const mock = join(tmpRoot, 'mock.json');
+    writeFileSync(mock, JSON.stringify({
+      name: 'Fictional', agent: { name: 'agent', provider: 'mock', systemPrompt: 'No inference.' },
+      modules: { subagents: false, lessons: false, retrieval: false, wake: false, workspace: false, webui: false },
+    }));
+    const host = (stop?: string) => childProcess.spawnSync(process.execPath, [
+      '--no-install', '--no-env-file', '--preload', join(import.meta.dir, 'fixtures/session-start-preload.ts'),
+      join(REPO_ROOT, 'src/index.ts'), mock, '--no-tui',
+    ], {
+      cwd: dataDir, encoding: 'utf8', input: '/session\n', timeout: 15_000, killSignal: 'SIGKILL',
+      env: { HOME: tmpRoot, TMPDIR: tmpRoot, DATA_DIR: dataDir, MODEL_FACTS: 'off', CONNECTOME_UPDATE_CHECK: '0', START_CUT: stop },
+    });
+    const killed = host(cut);
+    expect(killed.signal, killed.stderr).toBe('SIGKILL');
+    expect(killed.stderr).toContain('startup ' + cut);
+    const manager = new SessionManager(dataDir);
+    const pending = manager.getActiveSession()!;
+    expect(pending.pendingCreation?.kind).toBe('first-chronicle-v1');
+    const stage = join(dir, '.new-' + pending.id);
+    const final = manager.getStorePath(pending.id);
+    const [store, collision] = cut === 'selected' ? [stage, final] : [final, stage];
+    const snapshot = () => tree(dataDir).map(name => {
+      const path = join(dataDir, name);
+      const st = lstatSync(path);
+      return [name, st.ino, st.mode, st.ctimeMs, st.isFile() && readFileSync(path)];
+    });
+    const check = async (ok: boolean) => {
+      const before = snapshot();
+      const spies = [spyOn(JsStore, 'create'), spyOn(JsStore, 'open'), spyOn(JsStore, 'openOrCreate')];
+      try {
+        const run = await admission();
+        expectNothingStarted(run);
+        expect(run.result.ok).toBe(ok);
+        for (const spy of spies) expect(spy).not.toHaveBeenCalled();
+      } finally { for (const spy of spies) spy.mockRestore(); }
+      const out = cli([recipePath, '--admission-only', '--json']);
+      expect(out.status, out.stderr + out.stdout).toBe(ok ? 0 : 1);
+      expect(cliCode(out, 'host-isolation')).toBe(ok ? 'ok' : 'session-layout-refused');
+      if (!ok) expect(() => startSession(dataDir, () => {})).toThrow();
+      expect(snapshot()).toEqual(before);
+    };
+    return { check, host, index, manager, pending, stage, final, store, collision };
+  }
+
+  for (const cut of ['selected', 'renamed']) {
+    test('(layout) invalid pending bytes or collision after ' + cut + ' refuse admission and startup', async () => {
+      const { check, index, store, collision } = pendingFirstStart(cut);
+      const bytes = readFileSync(index);
+      writeFileSync(index, Buffer.concat([bytes, Buffer.from(' ')]));
+      await check(false); // equivalent JSON is not the selected bytes
+      writeFileSync(index, bytes);
+      mkdirSync(collision);
+      await check(false);
+      rmSync(collision, { recursive: true });
+      const manifest = join(store, 'MANIFEST');
+      writeFileSync(manifest, 'altered');
+      await check(false);
+    });
+
+    test('(layout) read-only admission then cold startup of the exact pending store after ' + cut, async () => {
+      const { check, host, manager, pending, stage, final, store } = pendingFirstStart(cut);
+      const inode = lstatSync(store).ino;
+      await check(true);
+      for (let i = 0; i < 3; i++) {
+        const started = host();
+        expect(started.status, started.stderr).toBe(0);
+        expect(started.stdout).toContain('ID: ' + pending.id);
+        expect(manager.getActiveSession()!.pendingCreation).toBeUndefined();
+        expect(lstatSync(final).ino).toBe(inode);
+        expect(existsSync(stage)).toBe(false);
+      }
+    });
+  }
 
   test('(layout) control: a plain layout (index, nested plain directories and files, no links) is admitted', () => {
     const session = join(dataDir, 'sessions', SESSION_ID);
@@ -1024,7 +1172,7 @@ describe('bundle-memory preflight --admission-only: the Host admission on the Co
       const started = Date.now();
       const out = childProcess.spawnSync(process.execPath, [PREFLIGHT_SCRIPT, recipePath, '--admission-only', '--json'], {
         cwd: dataDir, encoding: 'utf8', timeout: 20_000,
-        env: { PATH: process.env.PATH, HOME: tmpRoot, DATA_DIR: dataDir, CONNECTOME_UPDATE_CHECK: '0', ...env },
+        env: { PATH: process.env.PATH, HOME: tmpRoot, TMPDIR: tmpRoot, DATA_DIR: dataDir, CONNECTOME_UPDATE_CHECK: '0', ...env },
       });
       return { out, elapsed: Date.now() - started };
     };
@@ -1043,6 +1191,7 @@ describe('bundle-memory preflight --admission-only: the Host admission on the Co
 
     test('a FIFO as sessions.json', () => {
       runtimeRecipe();
+      rmSync(join(dataDir, 'sessions.json'));
       mkfifo(join(dataDir, 'sessions.json'));
       const { out, elapsed } = bounded();
       expect(out.status, out.stdout + out.stderr).toBe(1);
@@ -1066,6 +1215,7 @@ describe('bundle-memory preflight --admission-only: the Host admission on the Co
 
     test('a directory as sessions.json', () => {
       runtimeRecipe();
+      rmSync(join(dataDir, 'sessions.json'));
       mkdirSync(join(dataDir, 'sessions.json'));
       const { out } = bounded();
       expect(cliCheck(out, 'host-isolation')).toEqual({ name: 'host-isolation', ok: false, code: 'session-index-not-regular' });

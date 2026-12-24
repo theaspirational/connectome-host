@@ -285,6 +285,8 @@ interface AppContext {
   subscriptionUnmetered?: boolean;
   stopping?: boolean;
   switching?: boolean;
+  selectionFailure?: Error;
+  onSelectionFailure?: (error: Error) => void;
   switchSession(id: string): Promise<unknown>;
 }
 
@@ -3022,6 +3024,7 @@ export async function runTui(context: AppContext | AttachedTerminal): Promise<vo
           opsAlerts.clear();
           updateStatus();
         }).catch(err => {
+          if (app.selectionFailure) return; // Cleanup restores the terminal before reporting it.
           // The messages sent while it ran went to the framework it stopped,
           // or one it never started: none is stored, and the history isn't
           // drawn again, so their entries go here.
@@ -3154,7 +3157,10 @@ export async function runTui(context: AppContext | AttachedTerminal): Promise<vo
     // agent-framework's stop() gives a later call the stop under way, or the
     // one that finished, and after a failed stop whose storage is still open it
     // starts the teardown again.
-    Promise.resolve().then(() => app ? stopFramework(app.framework) : terminal?.detach()).then(async () => {
+    Promise.resolve().then(() => {
+      if (app?.selectionFailure) throw app.selectionFailure; // Already stopped by the switch.
+      return app ? stopFramework(app.framework) : terminal?.detach();
+    }).then(async () => {
       await settled();
       resolveExit?.();
     }, async (error) => {
@@ -3163,6 +3169,7 @@ export async function runTui(context: AppContext | AttachedTerminal): Promise<vo
     });
   }
 
+  if (app) app.onSelectionFailure = cleanup;
   hostUpdate.attachStop({
     supervised: false,
     stop: (_reason, farewell) => { setTimeout(() => { cleanup(); console.log(farewell); }, 0); },

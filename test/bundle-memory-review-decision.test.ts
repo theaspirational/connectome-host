@@ -202,7 +202,7 @@ describe('the corrective round text', () => {
     const t = nativeCorrectionText('invalid-decision-multiple-decisions', 3);
     expect(t).toStartWith('Your last reply could not be used: it held more than one differing decision object');
     expect(t).toContain('Reply with only the JSON object of your decision');
-    expect(t).toContain('3 rounds left; this is the only correction.');
+    expect(t).toContain('3 rounds left. A pass corrects at most two different refusals: the same one again ends it.');
     // The code is for the Host's log, not the model.
     expect(t).not.toContain('invalid-decision-multiple-decisions');
     expect(nativeCorrectionText('plan-base-mismatch', 1)).toContain('does not match the version this pass\'s own "shows" returned');
@@ -318,7 +318,7 @@ describe('explicit OKFy write refusal: code, declared types and the fixed correc
     expect(nativeContentFormatLine(null)).not.toContain('Memory');
     const text = nativeWriteCorrectionText('E_UNKNOWN_TYPE', 3, ['Memory']);
     expect(text).toStartWith("Your last reply could not be used: the memory store refused the plan's first write because a concept's frontmatter \"type\" is not one of this bundle's declared concept types (Memory); use one of them.");
-    expect(text).toContain('3 rounds left; this is the only correction.');
+    expect(text).toContain('3 rounds left. A pass corrects at most two different refusals: the same one again ends it.');
     expect(text).toContain('A corrected plan is checked again in full.');
     for (const code of ['E_FRONTMATTER', 'E_PROPOSAL_TRUNCATED', 'E_DIRECT_RETYPE', 'E_DIRECT_OWNER_FIELD', 'E_DIRECT_INVALID']) {
       const corrected = nativeWriteCorrectionText(code, 1, null);
@@ -417,6 +417,10 @@ describe('private call and round causes: fixed tokens, no provider attribution t
       detail: 'max-read-calls', round: 3, pass: 1, correction: 'lookup-over-allowance',
       lookupLimit: { limit: 'max-read-calls', round: 3, maxRounds: 6, readCallsUsed: 8, readCallsRequested: 1, maxReadCalls: 8 },
     })).toBe(' detail=max-read-calls round=3 pass=1 limit=max-read-calls rounds=3/6 reads-used=8 reads-requested=1 reads-max=8 correction=lookup-over-allowance');
+    expect(nativeReviewPassSuffix({
+      detail: 'max-reads-per-lookup', round: 2, pass: 1,
+      lookupLimit: { limit: 'max-reads-per-lookup', round: 2, maxRounds: 12, readCallsUsed: 0, readCallsRequested: 4, maxReadCalls: 3 },
+    })).toBe(' detail=max-reads-per-lookup round=2 pass=1 limit=max-reads-per-lookup rounds=2/12 reads-used=0 reads-requested=4 reads-max=3');
     expect(nativeReviewPassSuffix({ detail: 'SECRET TEXT', cause: 'Provider said: no', round: -1, pass: 1.5 })).toBe('');
     expect(nativeReviewPassSuffix({ lookupLimit: { limit: 'max-rounds', round: 2, maxRounds: 2, readCallsUsed: -1, readCallsRequested: 1, maxReadCalls: 8 } })).toBe('');
     expect(nativeReviewPassSuffix({})).toBe('');
@@ -429,7 +433,7 @@ describe('private call and round causes: fixed tokens, no provider attribution t
     expect(nativeLookupAllowanceText(5, 2, 3)).toBe('Your last reply could not be used: the lookup asked for 5 reads, but only 2 remain in this pass. ' +
       'Nothing was read or written. Reply with only the JSON object of your decision: a lookup of at most 2 reads ' +
       'in all (queries and shows together), or no_change or plan, as the protocol says: no prose, no Markdown fence, no tool call. ' +
-      '3 rounds left; this is the only correction.');
+      '3 rounds left. A pass corrects at most two different refusals: the same one again ends it.');
   });
 });
 

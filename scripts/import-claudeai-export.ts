@@ -43,7 +43,7 @@ import { join, resolve } from 'node:path';
 import { JsStore } from '@animalabs/chronicle';
 import { ContextManager } from '@animalabs/context-manager';
 import type { ContentBlock } from '@animalabs/membrane';
-import { SessionManager } from '../src/session-manager.js';
+import { SessionIndexSaveError, SessionManager } from '../src/session-manager.js';
 import { createLineReader } from './lib/line-reader.js';
 
 interface Opts {
@@ -366,6 +366,7 @@ async function importConversation(
   conv: ExportConversation,
   opts: Opts,
   sessionMgr: SessionManager,
+  select: boolean,
 ): Promise<{ sessionId: string; messageCount: number; branched: boolean } | null> {
   const { path, branched } = linearize(conv.chat_messages);
   if (path.length === 0) return null;
@@ -374,7 +375,7 @@ async function importConversation(
     return { sessionId: '(dry-run)', messageCount: path.length, branched };
   }
 
-  const meta = sessionMgr.createSession(conv.name || `Imported ${conv.uuid.slice(0, 8)}`);
+  const meta = sessionMgr.createSession(conv.name || `Imported ${conv.uuid.slice(0, 8)}`, { select });
   const storePath = sessionMgr.getStorePath(meta.id);
   const store = JsStore.openOrCreate({ path: storePath });
   try {
@@ -583,13 +584,15 @@ async function main() {
 
   const sessionMgr = new SessionManager(opts.outDir);
 
-  const preImportActive = sessionMgr.load().activeSessionId || null;
+  // Never temporarily displace a resident selection, even if a later
+  // count or creation fails. A fresh import still selects its last session.
+  const select = !sessionMgr.load().activeSessionId;
 
   let succeeded = 0;
   let branchedCount = 0;
   for (const conv of filtered) {
     try {
-      const res = await importConversation(conv, opts, sessionMgr);
+      const res = await importConversation(conv, opts, sessionMgr, select);
       if (!res) {
         console.log(`  SKIP  ${conv.name} (no messages)`);
         continue;
@@ -601,14 +604,16 @@ async function main() {
       succeeded++;
       if (res.branched) branchedCount++;
     } catch (err) {
+      if (err instanceof SessionIndexSaveError) {
+        try {
+          const active = sessionMgr.getActiveSession();
+          console.error(active ? `Selected session: ${active.name} [${active.id}]` : 'No session selected.');
+        } catch {
+          console.error('Could not read the selected session.');
+        }
+        throw err;
+      }
       console.error(`  FAIL  ${conv.name}: ${(err as Error).message}`);
-    }
-  }
-
-  if (preImportActive && !opts.dryRun) {
-    try {
-      sessionMgr.setActiveSession(preImportActive);
-    } catch {
     }
   }
 
