@@ -19,7 +19,7 @@ import type {
 } from './types.js';
 import { DEFAULT_ROLLOVER_ALERT_KIND } from './types.js';
 import type { NativeLookupLimit, NativeReviewFailureCode } from './review-runner.js';
-import { BundleStore } from './bundle-store.js';
+import { BundleStore, coreTextBytes } from './bundle-store.js';
 import {
   REVIEW_PASS_FAILED_CLEAR_KIND,
   REVIEW_PASS_FAILED_KIND,
@@ -923,6 +923,11 @@ export class BundleMemoryCoordinator {
   /** Compare proposals with the still-visible generation when disk already holds a pending one. */
   activeCoreContents(): string[] {
     return this.activeCore.files.map(file => file.content);
+  }
+
+  /** The core text pack() renders for the active generation, in UTF-8 bytes (coreTextBytes); nothing is read. */
+  activeCoreTextBytes(): number {
+    return coreTextBytes(this.activeCore);
   }
 
   getActiveGeneration(): BundleGenerationRecord {

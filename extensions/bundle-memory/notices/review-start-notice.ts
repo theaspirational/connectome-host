@@ -12,12 +12,13 @@
  *   the pass ended.
  *
  * Neither the producer's message nor any other data field is read: the
- * result holds only the fixed reason. Both contracted reasons are classified;
- * the producer currently emits only `context-limit` (its idle + cache TTL
- * start is withheld while cache expiry is unknown).
+ * result holds only the fixed reason. The three idle reasons are told as one
+ * thing, an Idle Review, each with its own trigger; `context-limit` is not one
+ * of them. The reasons themselves are stored values and keep their names.
  */
 
 import { knownEpisodeDetail } from './review-detail-vocabulary.js';
+import type { ReviewWriteTrigger } from '../write-origin.js';
 
 export const REVIEW_STARTED_KIND = 'bundle-native-review-started';
 
@@ -26,10 +27,23 @@ export const REVIEW_START_REASONS: readonly ReviewStartReason[] = ['idle-cache-t
 
 export interface ReviewStartNotice { reason: ReviewStartReason }
 
+/** The trigger each idle reason is told with: the word its writes carry too (write-origin.ts, ReviewWriteTrigger). */
+const IDLE_TRIGGER = {
+  'idle-window-fill': 'early',
+  'idle-cache-ttl': 'cache-ttl',
+  'idle-quiet': 'quiet',
+} as const satisfies Partial<Record<ReviewStartReason, ReviewWriteTrigger>>;
+export type IdleReviewStartReason = keyof typeof IDLE_TRIGGER;
+
+/** `Idle Review · trigger=cache-ttl`: how an operator is told an idle start. */
+export function idleReviewLabel(reason: IdleReviewStartReason): string {
+  return `Idle Review · trigger=${IDLE_TRIGGER[reason]}`;
+}
+
 const WHY: Record<ReviewStartReason, string> = {
-  'idle-cache-ttl': 'idle + approaching cache TTL',
-  'idle-window-fill': 'idle + window filling',
-  'idle-quiet': 'idle + quiet for a while',
+  'idle-cache-ttl': idleReviewLabel('idle-cache-ttl'),
+  'idle-window-fill': idleReviewLabel('idle-window-fill'),
+  'idle-quiet': idleReviewLabel('idle-quiet'),
   'context-limit': 'approaching context limit',
 };
 

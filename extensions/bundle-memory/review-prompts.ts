@@ -150,11 +150,13 @@ const specs: Record<string, ReviewPromptSpec> = {
   },
   protocolStep2: {
     text: 'Step 2. Search your notes for each candidate: {"action":"lookup","candidates":["..."],"queries":[{"text":"..."}],"shows":["notes/..."]}. ' +
+      'A search may not match every form of a word: also try other forms. ' +
       'Open in full every page you may change, and every page a new page might duplicate.',
     required: ['"lookup"'],
   },
   protocolStep2Core: {
     text: 'Step 2. Search your notes for each candidate: {"action":"lookup","candidates":["..."],"queries":[{"text":"..."}],"shows":["notes/..."]}. ' +
+      'A search may not match every form of a word: also try other forms. ' +
       'Open in full every page you may change, and every page a new page might duplicate.',
     required: ['"lookup"'],
   },
@@ -459,9 +461,27 @@ const specs: Record<string, ReviewPromptSpec> = {
       'Work through it before anything else, as far as this pass allows:',
   },
   idleFoldTasksTimeline: {
-    text: 'Timeline records not yet folded, oldest first ({count} listed):',
+    text: 'Timeline records not yet folded ({count} listed):',
     vars: ['count'],
   },
+  idleFoldTasksOpen: {
+    text: 'Open timeline records at the start of this pass: {count}.',
+    vars: ['count'],
+  },
+  idleFoldTasksPartial: {
+    text: 'Known open timeline records: {count}. The scan was partial or rotated; the total is unknown.',
+    vars: ['count'],
+  },
+  idleFoldTasksOver: {
+    text: 'More than {limit} records are open. Fold what you can this pass or explain in your summary why you cannot. ' +
+      'Never list a record as folded just to reduce the count.',
+    vars: ['limit'],
+  },
+  idleFoldTasksPriority: {
+    text: 'Priority records needing notes (listed first): {count}.',
+    vars: ['count'],
+  },
+  idleFoldTasksOrder: { text: 'Oldest first within each priority group.' },
   idleFoldTasksOversized: {
     text: 'notes/ pages over {maxNoteBytes} bytes, largest first ({count} listed); split each into topic pages:',
     vars: ['maxNoteBytes', 'count'],
@@ -492,6 +512,16 @@ const specs: Record<string, ReviewPromptSpec> = {
   },
   idleFoldTasksIncomplete: {
     text: 'The bundle listing was incomplete: pages it left out were not checked for this list.',
+  },
+  // The size of the core text this request carries, and of the pending core text it carries beside it, if any.
+  idleFoldTasksCore: {
+    text: 'Core memory text in this request (active generation {generationTag}): {coreBytes} bytes (UTF-8), its "## core/..." ' +
+      'headings included. For information, not a task or a limit; it is not a file size or a token count.',
+    vars: ['generationTag', 'coreBytes'],
+  },
+  idleFoldTasksPendingCore: {
+    text: 'Pending core text also in this request (generation {generationTag}, not yet active): {coreBytes} bytes (UTF-8), counted the same way.',
+    vars: ['generationTag', 'coreBytes'],
   },
   idleWork: {
     text: 'Add "idle_work": true to your final decision ("no_change" or "plan") when its timeline record leaves something for ' +

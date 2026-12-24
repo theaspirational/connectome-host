@@ -16,7 +16,7 @@ import {
   type PreflightOptions,
   type PreflightResult,
 } from '../extensions/bundle-memory/scripts/preflight-bundle-memory-check.js';
-import { runIsolatedPreflight } from '../extensions/bundle-memory/scripts/preflight-bundle-memory.js';
+import { childExitFailure, runIsolatedPreflight } from '../extensions/bundle-memory/scripts/preflight-bundle-memory.js';
 import { CODE_TEXT, decodeReport, encodeReport, MAX_REPORT_BYTES, type PublicReport } from '../extensions/bundle-memory/scripts/preflight-bundle-memory-report.js';
 import { DEFAULT_BUNDLE_GIT_EMAIL, DEFAULT_BUNDLE_GIT_NAME } from '../extensions/bundle-memory/scripts/bundle-memory-git-identity.js';
 
@@ -1024,8 +1024,8 @@ describe('bundle-memory preflight --admission-only: the Host admission on the Co
   test('(isolation) a check that exits, crashes or is killed without a report gives a fixed refusal code', () => {
     for (const [hook, code] of [
       ['      process.exit(0);', 'preflight-no-report'],
-      ["      process.kill(process.pid, 'SIGKILL');", 'preflight-child-failed'],
-      ['      process.exit(3);', 'preflight-child-failed'],
+      ["      process.kill(process.pid, 'SIGKILL');", 'preflight-child-signal'],
+      ['      process.exit(3);', 'preflight-child-exit'],
     ] as const) {
       const { script, extEntry } = prepareBuild(hookedIndex(`      fs.writeSync(1, 'x5Rv'); fs.writeSync(2, 'x5Rv');\n${hook}`), `build-${code}-${hook.length}`);
       runtimeRecipe(undefined, recipe => { recipe.extensions['bundle-memory']!.path = extEntry; });
@@ -1036,6 +1036,52 @@ describe('bundle-memory preflight --admission-only: the Host admission on the Co
       }
     }
   }, 120_000);
+
+  test('(isolation) how the child ended maps to one fixed code; only an uninterrupted clean exit passes', () => {
+    expect(childExitFailure({ code: 0, signal: null })).toBeUndefined();
+    for (const code of [1, 3, 137, 255]) expect(childExitFailure({ code, signal: null }), String(code)).toBe('preflight-child-exit');
+    for (const signal of ['SIGKILL', 'SIGTERM', 'SIGSEGV', 'SIGABRT'] as const) {
+      expect(childExitFailure({ code: null, signal }), signal).toBe('preflight-child-signal');
+      // This parent's own kill on an interrupt is not reported as the check's.
+      expect(childExitFailure({ code: null, signal, stopped: true }), signal).toBe('preflight-child-failed');
+    }
+    expect(childExitFailure('timeout')).toBe('preflight-timeout');
+    expect(childExitFailure('spawn-error')).toBe('preflight-error');
+    // Neither, both, or not a status: the generic code, never a pass.
+    for (const exit of [
+      { code: null, signal: null }, { code: 0, signal: 'SIGKILL' }, { code: 1, signal: 'SIGKILL' },
+      { code: Number.NaN, signal: null }, { code: undefined, signal: undefined }, { code: '0', signal: null },
+    ]) expect(childExitFailure(exit as never), JSON.stringify(exit)).toBe('preflight-child-failed');
+  });
+
+  test('(isolation) an interrupted CLI refuses even if the child already exited zero', () => {
+    // The parent can handle the interrupt before receiving the child's exit event.
+    expect(childExitFailure({ code: 0, signal: null, stopped: true })).toBe('preflight-child-failed');
+  });
+
+  test('(isolation) an interrupted CLI stops its check and refuses with the generic code', async () => {
+    const started = join(tmpRoot, 'check-started');
+    const { script, extEntry } = prepareBuild(hookedIndex(
+      `      fs.writeFileSync(${JSON.stringify(started)}, ''); Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 30_000);`), 'build-interrupt');
+    runtimeRecipe(undefined, recipe => { recipe.extensions['bundle-memory']!.path = extEntry; });
+    const parent = childProcess.spawn(process.execPath, [script, recipePath, '--admission-only', '--json'], {
+      cwd: dataDir, env: { PATH: process.env.PATH, HOME: tmpRoot, DATA_DIR: dataDir, CONNECTOME_UPDATE_CHECK: '0' },
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    let stdout = '';
+    parent.stdout.on('data', chunk => { stdout += String(chunk); });
+    const closed = new Promise<number | null>(done => parent.on('close', code => done(code)));
+    try {
+      const deadline = Date.now() + 20_000;
+      while (!existsSync(started) && Date.now() < deadline) await Bun.sleep(20);
+      expect(existsSync(started)).toBe(true);
+      parent.kill('SIGTERM');
+      expect(await closed).toBe(1);
+    } finally {
+      parent.kill('SIGKILL');
+    }
+    expect(JSON.parse(stdout)).toEqual({ ok: false, error: 'preflight-child-failed' });
+  });
 
   test('(isolation) the parent accepts only exactly one valid report in time (fixture check children)', async () => {
     const childDir = join(tmpRoot, 'children');
@@ -1058,9 +1104,15 @@ describe('bundle-memory preflight --admission-only: the Host admission on the Co
     };
     const cases: Array<[string, string, Record<string, unknown>]> = [
       ['control', 'put(VALID); process.exit(0);', { report: valid }],
-      ['crash', "throw new Error('c4X');", { failure: 'preflight-child-failed' }],
-      ['signal', "process.kill(process.pid, 'SIGKILL');", { failure: 'preflight-child-failed' }],
-      ['report-then-fail', 'put(VALID); process.exit(1);', { failure: 'preflight-child-failed' }],
+      ['crash', "throw new Error('c4X');", { failure: 'preflight-child-exit' }],
+      ['exit-3', 'process.exit(3);', { failure: 'preflight-child-exit' }],
+      // A shell's 128+9 is still an exit status of the child itself.
+      ['exit-137', 'process.exit(137);', { failure: 'preflight-child-exit' }],
+      ['signal', "process.kill(process.pid, 'SIGKILL');", { failure: 'preflight-child-signal' }],
+      ['signal-term', "process.kill(process.pid, 'SIGTERM'); await new Promise(r => setTimeout(r, 60_000));", { failure: 'preflight-child-signal' }],
+      // A valid passing report does not count unless the child also exits 0.
+      ['report-then-fail', 'put(VALID); process.exit(1);', { failure: 'preflight-child-exit' }],
+      ['report-then-signal', "put(VALID); process.kill(process.pid, 'SIGKILL');", { failure: 'preflight-child-signal' }],
       ['no-report', 'process.exit(0);', { failure: 'preflight-no-report' }],
       ['oversized', `put(VALID.slice(0, -1) + ' '.repeat(${MAX_REPORT_BYTES}) + '\\n'); process.exit(0);`, { failure: 'preflight-report-too-large' }],
       ['extra-data', "put(VALID + '{}\\n'); process.exit(0);", { failure: 'preflight-report-invalid' }],
@@ -1091,6 +1143,9 @@ describe('bundle-memory preflight --admission-only: the Host admission on the Co
     });
     expect(slow).toEqual({ failure: 'preflight-timeout' });
     expect(Date.now() - started).toBeLessThan(15_000);
+    // A process that cannot be started (an argument with a NUL byte) is not a child exit or signal.
+    expect(await runIsolatedPreflight({ recipePath: 'a\0b', admissionOnly: true, childEntry: child('unstarted', 'put(VALID); process.exit(0);') }))
+      .toEqual({ failure: 'preflight-error' });
     // A valid admission-only report is not a full-mode report.
     expect(await runIsolatedPreflight({ recipePath, admissionOnly: false, childEntry: child('mode', 'put(VALID); process.exit(0);') }))
       .toEqual({ failure: 'preflight-report-invalid' });

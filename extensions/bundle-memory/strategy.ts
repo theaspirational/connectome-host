@@ -94,6 +94,7 @@ import {
   type ReviewStallCause,
   type ReviewStartReason,
 } from './notices/review-start-notice.js';
+import { idleReviewCacheWindow, idleReviewStatusText, type IdleReviewCacheWindow } from './notices/idle-review-status.js';
 import { MAX_REVIEW_WRITE_JOURNAL_OPS } from './types.js';
 import { compactionWindowTokens, knownModelWindowTokens, privateTailFold, type NativeReviewCompaction } from './review-compaction.js';
 import {
@@ -1167,6 +1168,21 @@ export class BundleMemoryStrategy implements ContextStrategy {
    */
   getV1IdleStartFact(): V1IdleStartFact | null {
     return this.config.nativeReview.v1AutoStart ? this.v1TtlStart() : null;
+  }
+
+  /**
+   * v1AutoStart, for an operator: where the cache TTL start of the Idle Review stands, the Host's estimated window
+   * for it, and both as one line (notices/idle-review-status.ts). Read-only and in process; not announced, not
+   * stored. The anchor is unknown until an ordinary turn of the current window is confirmed. Null without v1AutoStart.
+   */
+  getV1IdleReviewStatus(): { state: V1IdleStartFact; cacheWindow: IdleReviewCacheWindow; text: string } | null {
+    const state = this.getV1IdleStartFact();
+    if (state === null) return null;
+    const { cacheTtlMs, cacheTtlMarginMs } = this.config.nativeReview;
+    // The two states with no turn of this window to count from.
+    const anchored = state !== 'cache-expiry-unknown' && state !== 'cache-ttl-no-request';
+    const cacheWindow = idleReviewCacheWindow(cacheTtlMs, cacheTtlMarginMs, anchored ? this.v1LastOrdinaryCall?.at : undefined);
+    return { state, cacheWindow, text: idleReviewStatusText(cacheWindow, state, this.v1TimelinePageMissing) };
   }
 
   /** Bound only by the fresh Host headless Pilot, never by startup history. */

@@ -179,7 +179,7 @@ function goldenRbwPrompt(rows: readonly StoredMessage[]): string {
   return [
     'Memory Review, generation gen.0. Reply with ONLY one JSON object per round.',
     'Step 1. List the durable candidates in the stretch you are reviewing: corrections, decisions, rules, and facts you will need again. If there are none, reply {"action":"no_change","summary":"...","candidates":[]}.\n' +
-      'Step 2. Search your notes for each candidate: {"action":"lookup","candidates":["..."],"queries":[{"text":"..."}],"shows":["notes/..."]}. Open in full every page you may change, and every page a new page might duplicate.\n' +
+      'Step 2. Search your notes for each candidate: {"action":"lookup","candidates":["..."],"queries":[{"text":"..."}],"shows":["notes/..."]}. A search may not match every form of a word: also try other forms. Open in full every page you may change, and every page a new page might duplicate.\n' +
       'Step 3. Reply with one of:\n' +
       '- {"action":"no_change","summary":"...","candidates":["..."]} when your memory already covers the candidates;\n' +
       '- {"action":"plan","summary":"...","candidates":["..."],"updates":[{"path":"notes/example","mode":"update","baseSha256":"<sha256 from shows>","content":"<full markdown>"}]}. For a new page use "mode":"create" and "baseSha256":"absent".',

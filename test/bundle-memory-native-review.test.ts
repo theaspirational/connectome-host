@@ -19,6 +19,7 @@ import {
   type TraceEvent,
 } from '@animalabs/agent-framework';
 import * as afExports from '@animalabs/agent-framework';
+import { JsStore } from '@animalabs/chronicle';
 import type { StoredMessage } from '@animalabs/context-manager';
 import {
   Membrane,
@@ -48,6 +49,7 @@ import { currentPrivateProviderAttempt } from '../src/private-provider-attempt.j
 import { resolveLateReviewRoute, type NativeReviewPassStage } from '../extensions/bundle-memory/coordinator.js';
 import { openProviderRoute } from '../src/provider-route.js';
 import { hostMembraneRetry } from '../src/membrane-retry.js';
+import { handleCommand } from '../src/commands.js';
 import { admitErrorMarks, refuseReviewRoundWithoutItsImages } from '../extensions/bundle-memory/native-review.js';
 import {
   MAX_RBW_HANDOFF_CHARS, NATIVE_HANDOFF_LINE, NATIVE_HANDOFF_RECORD_CLOSING, NATIVE_HANDOFF_RECORD_GUIDANCE_HEADER,
@@ -355,6 +357,8 @@ interface HarnessOptions {
   omitResolvedPressureCap?: boolean;
   readBeforeWrite?: Record<string, unknown>;
   showChars?: number;
+  /** Observe the fake client's calls even if startup refuses before harness returns. */
+  reviewStub?: ReturnType<typeof fakeReviewMemory>;
   codex?: boolean | CodexSubscriptionAdapter;
   /** Register the Membrane as a supported private-attempt view (default true). */
   registerView?: boolean;
@@ -441,7 +445,7 @@ async function harness(opts: HarnessOptions = {}) {
     ? (kind, name, message, data) => { boundNotices.push({ kind, message, ...(data ? { data } : {}) }); notifyOps(kind, name, message, data); }
     : null, hooks);
   const strategy = new BundleMemoryStrategy(coordinator, model, opts.now);
-  const review = fakeReviewMemory(opts.showChars);
+  const review = opts.reviewStub ?? fakeReviewMemory(opts.showChars);
 
   const recipe = validateRecipe({
     name: 'native-review-prototype',
@@ -534,7 +538,7 @@ async function harness(opts: HarnessOptions = {}) {
     async start() {},
     async stop() {},
     async onProcess() { return {}; },
-    getTools: () => SAMPLE_MEMORY_TOOLS.map((name) => ({
+    getTools: () => SAMPLE_MEMORY_TOOLS.filter(name => name !== 'okfy_write').map((name) => ({
       name,
       description: `Synthetic ${name} definition`,
       inputSchema: { type: 'object', properties: { id: { type: 'string' }, query: { type: 'string' } } as Record<string, { type: string }> },
@@ -786,7 +790,7 @@ describe('native Review ceiling resolution', () => {
       .toThrow(/unknown option "ordinaryBudget"/);
     const resolved = resolveBundleMemoryConfig({ ...base, readBeforeWrite: { enabled: true }, nativeReview: { enabled: true } }).nativeReview;
     // 8 reads x max(2000 query tokens, 8000 show chars / 2) + 5 rounds x 1024.
-    expect(resolved).toEqual({ enabled: true, suffixReserveTokens: 2048, lookupReserveTokens: 37_120, startHeadroomTokens: 0 });
+    expect(resolved).toEqual({ enabled: true, suffixReserveTokens: 2048, lookupReserveTokens: 37_120, startHeadroomTokens: 0, maxNoteBytes: 8192 });
   });
 
 });
@@ -821,12 +825,13 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
     expect(a.prefixTokens! + a.suffixReserveTokens! + a.lookupReserveTokens! + a.outputReserveTokens!).toBeGreaterThanOrEqual(500_000);
     const [req] = reviewRequests(h);
     expect(req).toBeDefined();
-    // Same system pack, same tools in the same order (denied write included), suffix last.
+    // Same system pack, same tools in the same order, suffix last.
     expect(req!.system).toEqual(h.scripted.calls[0]!.request.system);
     // The Review round is sent through the same opener (streamYielding) as an
     // ordinary round, so the tool declarations are identical, the stream
     // path's cache_control mark on the last tool included.
     expect(req!.tools).toEqual(ordinaryTools);
+    expect((ordinaryTools as Json[]).map(t => t.name)).not.toContain('memory--okfy_write');
     expect((ordinaryTools as Json[]).at(-1)!.cache_control).toBeDefined();
     expect(containsSuffix(req!)).toBe(true);
     expect(JSON.stringify(req!.messages.at(-1))).toContain(SUFFIX_MARK);
@@ -1484,7 +1489,7 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
     expect(h.review.calls.filter((c) => c.op === 'write')).toEqual([]);
   }, 30_000);
 
-  test('maxNoteBytes: a repeated oversized page refuses the pass with no write; without the limit the same page is written', async () => {
+  test('maxNoteBytes: a repeated oversized page refuses the pass with no write; under the default limit the same page is written', async () => {
     const big = 'The venue is Pier Seven. ' + 'Older detail. '.repeat(60);
     const plan = () => json({ action: 'plan', summary: 'venue', candidates: ['pier seven'],
       updates: [{ path: 'notes/venue', mode: 'create', baseSha256: 'absent', content: big }] });
@@ -1511,7 +1516,25 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
     open.scripted.completeReplies.push(json({ action: 'lookup', queries: [{ text: 'venue' }] }), plan());
     await open.fw.maintenanceTick();
     expect(openOutcomes).toEqual(['credited']);
-    expect(JSON.stringify(reviewRequests(open)[0]!.messages)).not.toContain('A notes/ or core/ page is at most');
+    expect(JSON.stringify(reviewRequests(open)[0]!.messages)).toContain('A notes/ or core/ page is at most 8192 bytes');
+  }, 60_000);
+
+  test('maxNoteBytes omitted: a page of 8193 bytes is corrected, one of 8192 is written', async () => {
+    const page = (bytes: number) => 'The venue is Pier Seven. '.padEnd(bytes, 'x');
+    const plan = (bytes: number) => json({ action: 'plan', summary: 'venue', candidates: ['pier seven'],
+      updates: [{ path: 'notes/venue', mode: 'create', baseSha256: 'absent', content: page(bytes) }] });
+    const h = await harness({ nativeReview: { startHeadroomTokens: 500_000 } });
+    await h.say('The venue is Pier Seven.');
+    showDiskCore(h);
+    writeToDisk(h);
+    const outcomes: string[] = [];
+    h.coordinator.recordNativeReviewPass = (code) => { outcomes.push(code); };
+    h.review.memory.query = async (q) => ({ query: q, omitted: [], results: [] });
+    h.scripted.completeReplies.push(json({ action: 'lookup', queries: [{ text: 'venue' }] }), plan(8193), plan(8192));
+    await h.fw.maintenanceTick();
+    expect(outcomes).toEqual(['credited']);
+    expect(h.review.calls.filter((c) => c.op === 'write')).toHaveLength(1);
+    expect(JSON.stringify(reviewRequests(h)[2]!.messages)).toContain('over 8192 bytes');
   }, 60_000);
 
   test('lookup tree: a branch of the bundle is listed from the live listing, each tree one read call', async () => {
@@ -3902,6 +3925,122 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
     return { h, sent: sent[0]!, outcomes, noteBase };
   }
 
+  describe('v3 reader cold reopen', () => {
+    const nativeReview = { startHeadroomTokens: 500_000 };
+    const open = (dir: string) => harness({ nativeReview, reuseDir: dir });
+
+    // Compare logical records, not Chronicle files (a reopen can checkpoint).
+    // Only touch this fixture's stopped store, including after a refused start.
+    function storeImage(dir: string, patch?: Json) {
+      const store = JsStore.open({ path: join(dir, 'store') });
+      try {
+        const id = `agents/${AGENT}/bundle-memory:okfy-state`;
+        if (patch) store.setStateJson(id, { ...(store.getStateJson(id) as Json), ...patch });
+        const messages = store.getStateJson('messages');
+        expect(messages).toHaveLength(2);
+        return { state: store.getStateJson(id), messages };
+      } finally { store.close(); }
+    }
+
+    test.each(['clean', 'extra top-level field'])('%s: accepts the saved frontier without another pass', async (shape) => {
+      const h = await harness({ nativeReview });
+      await h.say('The fictional team met at the harbor.');
+      h.scripted.completeReplies.push(json({ action: 'no_change', summary: 'nothing durable', candidates: [] }));
+      await h.fw.maintenanceTick();
+      const credit = h.strategy.getReviewedThroughSequence();
+      expect(credit).toBeGreaterThan(0);
+      expect(h.strategy.getState().version).toBe(3);
+      await h.fw.stop();
+      const before = storeImage(h.dir, shape === 'clean' ? undefined : { extra: 'fixture' });
+      if (shape !== 'clean') expect(before.state).toMatchObject({ extra: 'fixture' });
+      const r = await open(h.dir);
+      await r.fw.maintenanceTick();
+      expect(r.strategy.getState()).toEqual(before.state);
+      expect(r.strategy.getReviewedThroughSequence()).toBe(credit);
+      expect(r.strategy.describeReviewWriteHold()).toBeNull();
+      expect(r.coordinator.hasUnreconciledWrite()).toBe(false);
+      expect(r.boundNotices.filter(n => n.kind === WRITE_ALERT)).toEqual([]);
+      await r.fw.stop();
+      expect(reviewRequests(r)).toEqual([]);
+      expect(r.review.writes).toEqual([]);
+      expect(storeImage(h.dir)).toEqual(before);
+    }, 30_000);
+
+    // v3 is the outer strategy state; the native journal inside it is v2.
+    // Keep the old writer shape explicit even if the producer later changes.
+    // The extra fields are opaque probes, not a proposed format. Acceptance
+    // here says nothing about retention across a later migration or rewrite.
+    test.each([
+      ['legacy writer', 'readable'],
+      ['extra writer.proc', 'unreadable'],
+      ['extra journal field', 'unreadable'],
+      ['extra top-level field', 'readable'],
+      ['future outer v4', 'refused'],
+    ] as const)(
+      '%s over an uncertain write: %s, never replay or credit', async (shape, expected) => {
+        const { h, sent } = await singleNotePlan(async (_h, w) => {
+          throw new OkfyWriteAmbiguousError(w.operationId, 'synthetic lost acknowledgement');
+        });
+        const state = h.strategy.getState();
+        expect(state).toMatchObject({ version: 3, reviewedThroughSequence: 0, pendingGeneration: null });
+        const journal = state.reviewWriteJournal!;
+        expect(journal.version).toBe(2);
+        expect(journal.proposedThroughSequence).toBeGreaterThan(0);
+        const { host, epoch } = journal.writer;
+        const writer = shape === 'extra writer.proc' ? { host, epoch, proc: 'fixture' } : { host, epoch };
+        const patch = {
+          ...(shape === 'future outer v4' ? { version: 4 } : {}),
+          ...(shape === 'extra top-level field' ? { extra: 'fixture' } : {}),
+          reviewWriteJournal: { ...journal, writer, ...(shape === 'extra journal field' ? { extra: 'fixture' } : {}) },
+        };
+        await h.fw.stop();
+        expect(storeImage(h.dir).state).toEqual(state);
+        const before = storeImage(h.dir, patch);
+        expect(before.state).toEqual({ ...state, ...patch });
+        if (expected === 'refused') {
+          const reviewStub = fakeReviewMemory();
+          await expect(harness({ nativeReview, reuseDir: h.dir, reviewStub }))
+            .rejects.toThrow('Incompatible stored generation or DNA binding');
+          expect(reviewStub.writes).toEqual([]);
+          expect(storeImage(h.dir)).toEqual(before);
+          return;
+        }
+
+        const r = await open(h.dir);
+        const readable = expected === 'readable';
+        const conceptId = readable ? sent.id : 'unknown';
+        const cause = readable ? 'uncertain-effect' : 'process-lost';
+        const stop = r.coordinator.getUnreconciledWrite();
+        expect(stop).toMatchObject({ durable: true, conceptId, cause });
+        expect(stop?.operationId).toBe(readable ? sent.operationId : undefined);
+        expect(r.strategy.describeReviewWriteHold()).toMatchObject(readable
+          ? { readable: true, writerOfThisHost: false, openOperationId: sent.operationId, state: 'blocked' }
+          : { readable: false, ops: [] });
+        const notices = r.boundNotices.filter(n => n.kind === WRITE_ALERT);
+        expect(notices).toHaveLength(1);
+        expect(notices[0]!.data).toMatchObject({ conceptId, cause, reconciliationRequired: true, inMemoryOnly: false });
+        expect(notices[0]!.data?.operationId).toBe(readable ? sent.operationId : undefined);
+
+        await r.fw.maintenanceTick();
+        expect(await r.strategy.triggerMemoryReview()).toMatchObject({ ok: false, writeOutcome: 'unknown', conceptId });
+        expect(r.strategy.getState()).toEqual(before.state);
+        // Even explicitly naming the operation cannot prove a previous writer
+        // exited, or authorize a journal the reader cannot parse.
+        const result = await r.strategy.reconcileReviewWriteHold(bindingOf(r, { operationId: sent.operationId }));
+        expect(result).toMatchObject(readable
+          ? { resolved: false, code: 'writer-foreign', ops: [{ outcome: 'writer-unsettled' }] }
+          : { resolved: false, code: 'journal-unreadable', ops: [] });
+        await r.fw.maintenanceTick();
+        expect(r.coordinator.getUnreconciledWrite()).toEqual(stop);
+        expect(r.strategy.getReviewedThroughSequence()).toBe(0);
+        expect(r.strategy.getState()).toEqual(before.state);
+        await r.fw.stop();
+        expect(reviewRequests(r)).toEqual([]);
+        expect(r.review.writes).toEqual([]);
+        expect(storeImage(h.dir)).toEqual(before);
+      }, 30_000);
+  });
+
   /**
    * A genuine durable hold while a generation is pending: a first plan (a
    * core update and a core create) is confirmed and staged as gen.1, then a
@@ -5050,6 +5189,14 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
     expect(h.strategy.getReviewedThroughSequence()).toBe(0);
   }, 30_000);
 
+  /** The stored rows, not the strategy's synthetic clock, date each page in UTC. */
+  function expectedTimelineTitle(rows: readonly StoredMessage[], topic: string): string {
+    const day = (row: StoredMessage) => row.timestamp.toISOString().slice(0, 10);
+    const first = day(rows[0]!);
+    const last = day(rows.at(-1)!);
+    return first === last ? `${first}: ${topic}` : `${first} – ${last}: ${topic}`;
+  }
+
   describe('handoff: Review hands the next window a short note; a failed pressure Review keeps the last whole turns (v1Handoff, v1CarryTurnsPercent)', () => {
     const BASE = { v1Window: true, v1AutoStart: true, cacheTtlMs: 3_600_000, cacheTtlMarginMs: 900_000,
       v1EarlyStartPercent: 30, v1EarlyIdleMs: 30_000, lookupReserveTokens: 0 };
@@ -5184,6 +5331,7 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
         await realWake(h, 'FIRST: what do we know about meetings? ' + prose(31_000));
         await until(() => rowWith(h, 'FIRST-ANSWER') !== undefined, 'the first turn was not answered');
         await h.fw.runUntilIdle();
+        const firstTitle = expectedTimelineTitle(h.cm.getAllMessages(), 'nothing durable');
         const reply = h.cm.getAllMessages().at(-1)!;
         await reviewNow(h, clock, noChange(ONE));
         expect(outcomes).toEqual(['credited']);
@@ -5193,7 +5341,8 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
         const move = state(h).v1WindowMove as { throughSequence: number; handoff: string; entry: true };
         expect(move).toMatchObject({ throughSequence: reply.sequence, entry: true });
         const [title, period, blank, ...body] = move.handoff.split('\n');
-        expect([title, blank, body.join('\n')]).toEqual(['Idle Review: nothing durable', '', ONE]);
+        expect([title, blank, body.join('\n')]).toEqual([firstTitle, '', ONE]);
+        expect(contents.get(page!)).toContain(`title: "${firstTitle}"\n`);
         expect(period).toMatch(periodLine);
         // The page's own period, as the page in the bundle holds it.
         const [from, to] = period!.split(' to ');
@@ -5206,7 +5355,7 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
         expect(opening).toContain(ENTRY_NOTE);
         expect(opening).toContain('It is a record, not a request: do not redo what it lists as done.');
         expect(opening.split(ENTRY_NOTE)).toHaveLength(2);
-        expect(opening).toContain('Idle Review: nothing durable');
+        expect(opening).toContain(firstTitle);
         expect(opening).toContain('HANDOFF-ONE');
         const sent = JSON.stringify(next.messages);
         expect(sent.indexOf(ENTRY_NOTE)).toBeLessThan(sent.indexOf('NEXT: and where'));
@@ -5219,11 +5368,19 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
 
         // The next pass's page replaces it in the window that pass's move opens.
         await realWake(cold, 'SECOND: ' + prose(31_000));
-        await reviewNow(cold, clock, noChange(TWO));
+        const secondRows = cold.cm.getAllMessages().filter((row) => row.sequence >= anchor);
+        const secondTitle = expectedTimelineTitle(secondRows, 'Room confirmed');
+        const summary = 'Room confirmed. ' + 'Details for the page only. '.repeat(20).trim();
+        await reviewNow(cold, clock, json({ action: 'no_change', summary, candidates: [], handoff: TWO }));
         const third = await realWake(cold, 'THIRD: one more.');
-        expect(firstText(third)).toContain(ENTRY_NOTE);
-        expect(firstText(third)).toContain('HANDOFF-TWO');
-        expect(firstText(third)).not.toContain('HANDOFF-ONE');
+        const replacement = firstText(third);
+        expect(replacement).toContain(ENTRY_NOTE);
+        expect(replacement).toContain(secondTitle);
+        expect(replacement).toContain('HANDOFF-TWO');
+        const messages = JSON.stringify(third.messages);
+        expect(messages).not.toContain(firstTitle);
+        expect(messages).not.toContain('HANDOFF-ONE');
+        expect(messages).not.toContain('Details for the page only.');
         await cold.fw.stop();
       }, 90_000);
 
@@ -5232,12 +5389,14 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
         await realWake(h, 'FIRST: what do we know about meetings? ' + prose(31_000));
         await until(() => rowWith(h, 'FIRST-ANSWER') !== undefined, 'the first turn was not answered');
         await h.fw.runUntilIdle();
+        const title = expectedTimelineTitle(h.cm.getAllMessages(), 'nothing durable');
         const reply = h.cm.getAllMessages().at(-1)!;
         await reviewNow(h, clock, noChange(ONE));
         expect(state(h).v1WindowMove).toEqual({ throughSequence: reply.sequence, handoff: ONE });
         const next = await realWake(h, 'NEXT: and where do we meet?');
         expect(firstText(next)).toContain(HANDOFF_NOTE);
-        expect(firstText(next)).not.toContain('Idle Review: nothing durable');
+        expect(firstText(next)).toContain('HANDOFF-ONE');
+        expect(JSON.stringify(next.messages)).not.toContain(title);
         await h.fw.stop();
       }, 90_000);
     });
@@ -10206,11 +10365,11 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
         for (const bad of [3, 17, 1, 4.5]) {
           expect(() => resolve({ ...base, v1IdleReview: { maxPlanUpdates: bad } })).toThrow('nativeReview.v1IdleReview.maxPlanUpdates must be an integer between 4 and 16');
         }
-        // fold: a boolean, on only beside v1TimelineFiles; false (or absent) leaves nothing in the resolved configuration.
+        // fold: a boolean, on only beside v1TimelineFiles, and there by default; false leaves nothing in the resolved configuration.
         const files = { ...base, v1Timeline: true, v1TimelineFiles: true };
         expect(resolve({ ...files, v1IdleReview: { fold: true } }).v1IdleReview).toEqual({ maxRounds: 6, maxReadCalls: 8, maxPlanUpdates: 4, fold: true });
         expect(resolve({ ...files, v1IdleReview: { fold: false } }).v1IdleReview).toEqual({ maxRounds: 6, maxReadCalls: 8, maxPlanUpdates: 4 });
-        expect(resolve({ ...files, v1IdleReview: { fold: false, maxPlanUpdates: 6 } }).v1IdleReview)
+        expect(resolve({ ...files, v1IdleReview: { fold: true, maxPlanUpdates: 6 } }).v1IdleReview)
           .toEqual(resolve({ ...files, v1IdleReview: { maxPlanUpdates: 6 } }).v1IdleReview!);
         expect(() => resolve({ ...base, v1IdleReview: { fold: true } }))
           .toThrow('nativeReview.v1IdleReview.fold requires v1TimelineFiles: true');
@@ -10303,6 +10462,38 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
         expect(first).toContain(guidance);
         await h.fw.stop();
       }, 90_000);
+
+      test('three triggers, one profile: when several idle starts are due the order is early, cache-ttl, quiet; each has the same limits and its own label', async () => {
+        const profile = { ...PROFILE, quietAfterMs: 60_000 };
+        const cases = [
+          // All three are due: the window is at the early fraction, inside the cache margin, and quiet for long enough.
+          { extra: {}, say: HISTORY, reason: 'idle-window-fill', label: 'Idle Review · trigger=early' },
+          // Below the early fraction: the cache TTL start and the quiet start are due.
+          { extra: {}, say: 'We now meet on Thursdays.', reason: 'idle-cache-ttl', label: 'Idle Review · trigger=cache-ttl' },
+          // No cache estimate: the quiet start alone.
+          { extra: { cacheTtlMs: undefined, cacheTtlMarginMs: undefined, v1EarlyStartPercent: undefined, v1EarlyIdleMs: undefined },
+            say: 'We now meet on Thursdays.', reason: 'idle-quiet', label: 'Idle Review · trigger=quiet' },
+        ];
+        for (const { extra, say, reason, label } of cases) {
+          const { h, clock } = await earlyHarness({ v1IdleReview: profile, ...extra }, { readBeforeWrite: ORDINARY });
+          await realWake(h, say);
+          const reply = h.cm.getAllMessages().at(-1)!;
+          clock.now += 2_701_000;
+          h.scripted.completeReplies.push(NO_CHANGE);
+          await h.fw.maintenanceTick();
+          await until(() => h.strategy.getReviewedThroughSequence() === reply.sequence, `the ${reason} pass was not credited`, 20_000);
+          await h.fw.runUntilIdle();
+          expect(startReasons(h)).toEqual([reason]);
+          expect(h.strategy.getLastNativeAssessment()).toMatchObject({ due: true, trigger: 'idle', lookupLimits: { maxRounds: 6, maxReadCalls: 8 } });
+          expect(sentText(h, 0)).toContain(budgetLine(6, 8));
+          expect(sentText(h, 0)).toContain(planLine(6));
+          const told = h.notices.filter((n) => /^bundle-native-review-(started|finished)$/.test(n.kind)).map((n) => n.message);
+          expect(told).toHaveLength(2);
+          expect(told[0]).toBe(`Native Memory Review started automatically: ${label}.`);
+          expect(told[1]).toStartWith(`Native Memory Review finished (${label}): `);
+          await h.fw.stop();
+        }
+      }, 120_000);
 
       describe('an idle plan before any search: the one correction before any write, only with room to search and decide again', () => {
         /** The cache TTL pass over seeded topics; every pass outcome is recorded. */
@@ -11007,7 +11198,8 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
       expect(page.startsWith(`notes/timeline/${iso(one[0]!.timestamp).slice(0, 7)}/${stamp(one[0]!.timestamp)}-to-${stamp(one.at(-1)!.timestamp)}-idle-`)).toBe(true);
       expect(page).toMatch(/-idle-[0-9a-f]{12}$/);
       const text = contents.get(page)!;
-      expect(text.startsWith('---\ntype: timeline\ntitle: "Idle Review: Settled the CRM setup"\n')).toBe(true);
+      const title = expectedTimelineTitle(one, 'Settled the CRM setup');
+      expect(text.startsWith(`---\ntype: timeline\ntitle: "${title}"\n`)).toBe(true);
       expect(text).toContain('description: "Settled the CRM setup. Nothing durable."\n');
       expect(text).toContain(`period_start: ${iso(one[0]!.timestamp).replace(/\.\d{3}Z$/, 'Z')}\n`);
       expect(text).toContain('review-idle]\n');
@@ -11017,6 +11209,7 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
 
       // A plan: its own write first, the page last, both in the entry.
       await realWake(h, 'TWO: ' + prose(31_000));
+      const two = h.cm.getAllMessages().filter((row) => row.sequence > one.at(-1)!.sequence);
       clock.now += 31_000;
       scriptNotePlan(h, 'notes/meetings');
       await h.fw.maintenanceTick();
@@ -11026,7 +11219,7 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
       expect(writes).toHaveLength(3);
       expect(writes[1]).toBe('notes/meetings');
       expect(writes[2]).toMatch(/^notes\/timeline\/\d{4}-\d{2}\/\d{8}t\d{6}z-to-\d{8}t\d{6}z-idle-[0-9a-f]{12}$/);
-      expect(contents.get(writes[2]!)).toContain('title: "Idle Review: record correction"');
+      expect(contents.get(writes[2]!)).toContain(`title: "${expectedTimelineTitle(two, 'record correction')}"\n`);
       expect((h.strategy.getV1Timeline()[1] as V1TimelineCredited).writes.map((w) => w.path)).toEqual(['notes/meetings', writes[2]]);
     });
 
@@ -11042,7 +11235,7 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
       return st.lastStrategyCtx;
     }
 
-    test('v1TimelineFiles: invalid start on no_change is credited without a page; only the timeline status reports why until the next credit', async () => {
+    test('v1TimelineFiles: invalid start on no_change is credited without a page; only operator status reports why until the next credit', async () => {
       const { h } = await timelineHarness({ v1Timeline: true, v1TimelineFiles: true, v1LatestTimelineEntry: true });
       await realWake(h, 'Synthetic start');
       const rows = h.cm.getAllMessages();
@@ -11057,7 +11250,14 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
       expect(h.strategy.getReviewedThroughSequence()).toBe(rows.at(-1)!.sequence);
       expect(h.strategy.getV1Timeline()).toMatchObject([{ kind: 'credited', fromAt: null, writes: [] }]);
       expect(h.strategy.getV1TimelineStatus()).toMatchObject({ timelinePageMissing: 'invalid-start', fault: null });
-      expect(JSON.stringify([h.notices, h.traces, h.strategy.getState(), h.strategy.getV1Timeline()])).not.toMatch(/invalid-start|timelinePageMissing/);
+      const status = (via?: string) => handleCommand('/status', { framework: h.fw, agentName: AGENT } as never,
+        via ? { requester: { via } } : {}).lines.map(l => l.text).join('\n');
+      const why = 'Timeline page not written: source start time missing or invalid.';
+      expect(status()).toContain(why);
+      expect(status('webui')).toContain(why);
+      expect(status()).not.toContain('TIMELINE-ONE');
+      for (const via of ['headless', 'fleet', 'webui-observer']) expect(status(via)).not.toContain(why);
+      expect(JSON.stringify([h.notices, h.traces, h.strategy.getState(), h.strategy.getV1Timeline()])).not.toMatch(/invalid-start|timelinePageMissing|Timeline page not written/);
 
       const next = await realWake(h, 'Another stretch');
       expect(JSON.stringify(next.messages)).toContain('TIMELINE-ONE');
@@ -11067,6 +11267,7 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
       expect(written).not.toHaveProperty('timelinePageMissing');
       expect(h.review.writes).toHaveLength(1);
       expect(h.strategy.getV1TimelineStatus()).not.toHaveProperty('timelinePageMissing');
+      expect(status()).not.toContain(why);
     });
 
     test('v1TimelineFiles: invalid end leaves exactly one confirmed plan effect; the diagnostic does not survive a restart', async () => {
@@ -11084,9 +11285,11 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
       expect(storedJournal(h)).toBeNull();
       expect(h.strategy.getV1Timeline()).toMatchObject([{ throughAt: null, writes: [{ path: 'notes/meetings' }] }]);
       expect(h.strategy.getV1TimelineStatus()).toMatchObject({ timelinePageMissing: 'invalid-end' });
+      expect(h.strategy.getV1IdleReviewStatus()!.text).toContain('Timeline page not written: source end time missing or invalid.');
       const cold = await reopen(h);
       expect(cold.strategy.getReviewedThroughSequence()).toBe(last);
       expect(cold.strategy.getV1TimelineStatus()).not.toHaveProperty('timelinePageMissing');
+      expect(cold.strategy.getV1IdleReviewStatus()!.text).not.toContain('Timeline page');
       expect(cold.review.writes).toEqual([]);
     });
 
@@ -11097,15 +11300,18 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
       h.scripted.completeReplies.push(noChange());
       const result = await h.strategy.triggerMemoryReview();
       expect(result.ok).toBe(true);
-      const status = h.strategy.getV1TimelineStatus();
+      const local = h.strategy.getV1TimelineStatus();
+      const status = h.strategy.getV1IdleReviewStatus()!.text;
       if (enabled) {
+        expect(local).toMatchObject({ timelinePageMissing: 'invalid-start-and-end' });
         expect(result).toHaveProperty('timelinePageMissing', 'invalid-start-and-end');
-        expect(status).toMatchObject({ timelinePageMissing: 'invalid-start-and-end' });
+        expect(status).toContain('Timeline page not written: source start and end times missing or invalid.');
       } else {
         expect(result).not.toHaveProperty('timelinePageMissing');
-        expect(status).not.toHaveProperty('timelinePageMissing');
+        expect(local).not.toHaveProperty('timelinePageMissing');
+        expect(status).not.toContain('Timeline page');
       }
-      expect(JSON.stringify(status)).not.toContain('BAD-TIME-PRIVATE');
+      expect(status + JSON.stringify(local)).not.toContain('BAD-TIME-PRIVATE');
       expect(h.review.writes).toEqual([]);
     });
 
@@ -11121,6 +11327,7 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
       expect(result).not.toHaveProperty('timelinePageMissing');
       expect(h.strategy.getReviewedThroughSequence()).toBe(before);
       expect(h.strategy.getV1TimelineStatus()).not.toHaveProperty('timelinePageMissing');
+      expect(h.strategy.getV1IdleReviewStatus()!.text).not.toContain('Timeline page');
       expect(h.review.writes).toEqual([]);
     });
 
@@ -11230,6 +11437,16 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
       });
       const opening = (h: H) => JSON.stringify(reviewRequests(h)[0]!.messages);
       const allSent = (h: H) => JSON.stringify(reviewRequests(h).map((r) => r.messages));
+      /** Join the pass already in flight during its first round; await its result only after answering. */
+      async function foldOutcome(h: H, clock: { now: number }, first: CompleteReply, ...rest: CompleteReply[]) {
+        let running: ReturnType<typeof h.strategy.triggerMemoryReview> | undefined;
+        await pass(h, clock, (req) => {
+          running = h.strategy.triggerMemoryReview();
+          return first(req);
+        }, ...rest);
+        if (!running) throw new Error('Idle pass did not open');
+        return running;
+      }
       async function foldScene(extra: Record<string, unknown> = FOLD) {
         const { h, clock } = await timelineHarness(extra);
         h.review.seed(TL, TL_TEXT);
@@ -11519,6 +11736,7 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
         const { h, clock, outcomes } = await foldScene();
         mkdirSync(join(h.dir, 'bundle', dirname(TL)), { recursive: true });
         writeFileSync(join(h.dir, 'bundle', TL + '.md'), TL_TEXT);
+        h.review.memory.list = async () => ({ concepts: [{ id: TL, title: 'Meeting day' }] });
         gitBundle(h);
         h.review.memory.write = async (id, content, base, _evidence, operationId) => {
           h.review.calls.push({ op: 'write', arg: id });
@@ -11526,8 +11744,11 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
           if (id === TL) throw new OkfyWriteAmbiguousError(operationId!, 'synthetic lost acknowledgement');
           return { commit, sha256: digest(content) };
         };
-        await pass(h, clock, lookup, foldPlan(h));
+        const outcome = await foldOutcome(h, clock, lookup, foldPlan(h));
         expect(outcomes).not.toContain('credited');
+        expect(outcome).toMatchObject({ ok: false });
+        expect(outcome).not.toHaveProperty('idleFolds');
+        expect(h.review.calls.filter((c) => c.op === 'write' && c.arg === TL)).toHaveLength(1);
         const hold = h.strategy.getReviewWriteHold()!;
         expect(hold.ops.map((op) => [op.conceptId, op.mode, op.status])).toEqual([
           [TOPIC, 'update', 'confirmed'], [TL, 'fold', 'uncertain'], [expect.stringMatching(/^notes\/timeline\//), 'create', 'planned']]);
@@ -11666,6 +11887,45 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
         expect(readReviewWriteJournal(before.journal, before.state as never, before.sequence).ok).toBe(true);
       }, 90_000);
 
+      test('eleven open: the last record needs notes; an explanation without a fold leaves all eleven open', async () => {
+        const { h, clock } = await foldScene();
+        const concepts = Array.from({ length: 11 }, (_, i) => ({
+          id: `notes/timeline/2026-10/p${String(i + 1).padStart(2, '0')}`, title: 'Meeting',
+        }));
+        mkdirSync(join(h.dir, 'bundle', 'notes/timeline/2026-10'), { recursive: true });
+        for (const [i, { id }] of concepts.entries()) {
+          const record = i === 10 ? TL_TEXT.replace('folded: false', 'folded: false\nneeds_notes: true') : TL_TEXT;
+          writeFileSync(join(h.dir, 'bundle', id + '.md'), record);
+        }
+        h.review.memory.list = async () => ({ concepts });
+        const outcome = await foldOutcome(h, clock, json({ action: 'no_change', summary: 'No topic page verified yet.', candidates: [] }));
+        const text = opening(h);
+        expect(text).toContain('Fold what you can this pass or explain');
+        expect(text).toContain('Priority records needing notes (listed first): 1.');
+        expect(text.indexOf(`- ${concepts[10]!.id}`)).toBeGreaterThan(0);
+        expect(text.indexOf(`- ${concepts[10]!.id}`)).toBeLessThan(text.indexOf(`- ${concepts[0]!.id}`));
+        expect(outcome).toMatchObject({ ok: true, idleFolds: { knownOpen: 11, confirmed: 0, remaining: 11 } });
+        expect(h.review.calls.some((c) => c.op === 'write' && concepts.some(({ id }) => id === c.arg))).toBe(false);
+      }, 60_000);
+
+      test('the task list settles only the confirmed fold, never all tasks or the new timeline page', async () => {
+        for (const partial of [false, true]) {
+          const { h, clock } = await foldScene();
+          const other = 'notes/timeline/2026-10/20261001t120000z-to-20261001t123000z-idle';
+          const concepts = [other, TL].map((id) => ({ id, title: 'Meeting' }));
+          for (const { id } of concepts) {
+            mkdirSync(join(h.dir, 'bundle', dirname(id)), { recursive: true });
+            writeFileSync(join(h.dir, 'bundle', id + '.md'), TL_TEXT);
+          }
+          h.review.memory.list = async () => ({ concepts, ...(partial ? { incomplete: 'missing rows' } : {}) });
+          const outcome = await foldOutcome(h, clock, lookup, foldPlan(h));
+          expect(outcome).toMatchObject({
+            ok: true, idleFolds: { knownOpen: 2, confirmed: 1, remaining: partial ? null : 1 },
+          });
+          expect(h.strategy.getState()).not.toHaveProperty('idleFolds');
+        }
+      }, 90_000);
+
       test('the task list: the oldest unfolded timeline pages from the listing and the files on disk; an empty or failing listing gives none and the pass goes on', async () => {
         const page = (day: number) => `notes/timeline/2026-10/202610${String(day).padStart(2, '0')}t090000z--202610${String(day).padStart(2, '0')}t100000z-idle`;
         const listed = [page(3), page(1), page(2), TL, TOPIC];
@@ -11683,7 +11943,9 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
         const text = await scene(async () => ({ concepts: listed.map((id) => ({ id, type: 'note', title: `Title of ${id.slice(-30)}` })) }));
         expect(text).toContain(FOLD_LINE);
         expect(text).toContain(TASKS_LINE);
-        expect(text).toContain('Timeline records not yet folded, oldest first (3 listed):');
+        expect(text).toContain('Open timeline records at the start of this pass: 3.');
+        expect(text).toContain('Oldest first within each priority group.');
+        expect(text).toContain('Timeline records not yet folded (3 listed):');
         const order = [page(1), page(3), TL].map((id) => text.indexOf(`- ${id}: Title of`));
         expect(order.every((at) => at > 0)).toBe(true);
         expect([...order].sort((a, b) => a - b)).toEqual(order);
@@ -11694,6 +11956,72 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
         expect(failing).not.toContain(TASKS_LINE);
         expect(failing).toContain(FOLD_LINE);
       }, 90_000);
+
+      test('the task list gives the UTF-8 size of the core text its own request carries: the active one from the system text, a pending one from the suffix; no ordinary request and no stored state carries it', async () => {
+        const CORE = 'core/standing';
+        const activeLine = (tag: string, bytes: number) => `Core memory text in this request (active generation ${tag}): ${bytes} bytes (UTF-8),`;
+        const pendingLine = (tag: string, bytes: number) => `Pending core text also in this request (generation ${tag}, not yet active): ${bytes} bytes (UTF-8),`;
+        const PREAMBLE = '# Core memory\nYou change it only during Memory Review.\n\n';
+        type Sent = { system?: unknown; messages: unknown };
+        /** The core text of a request, cut from its own system text, not from the Host's snapshot. */
+        const coreSent = (req: Sent) => {
+          const system = Array.isArray(req.system) ? req.system.map((b: { text?: string }) => b.text ?? '').join('') : String(req.system);
+          expect(system.split(PREAMBLE)).toHaveLength(2);
+          return system.split(PREAMBLE)[1]!;
+        };
+        const bytes = (value: string) => new TextEncoder().encode(value).length;
+        const { h, clock } = await foldScene();
+        h.review.memory.list = async () => ({ concepts: [{ id: 'notes/meetings', type: 'note', title: 'T' }] });
+        const file = join(h.dir, 'bundle', CORE + '.md');
+        const coreText = readFileSync(file, 'utf8');
+        h.review.seed(CORE, coreText);
+        const write = h.review.memory.write.bind(h.review.memory);
+        h.review.memory.write = (id, content, base, evidence, operationId) => {
+          if (id === CORE) { landOnDisk(h, id, content, base, operationId); return Promise.resolve({ commit: 'e'.repeat(40), sha256: digest(content) }); }
+          return write(id, content, base, evidence, operationId);
+        };
+        const next = coreText + 'Постійне правило: зустріч щочетверга 🗓️.\n';
+        await pass(h, clock, json({ action: 'lookup', candidates: ['meetings'], queries: [{ text: 'meetings' }], shows: [CORE] }),
+          json({ action: 'plan', summary: 'standing rule', candidates: ['meetings'], updates: [{ path: CORE, mode: 'update', baseSha256: digest(coreText), content: next }] }));
+        const first = reviewRequests(h)[0]! as Sent;
+        const activeText = coreSent(first);
+        expect(activeText).toBe('## core/standing.md\nSynthetic core: a fictional test team.');
+        // Nothing to fold or split: the size alone, without the list's lead.
+        expect(JSON.stringify(first.messages)).toContain(activeLine('gen.0', bytes(activeText)));
+        expect(JSON.stringify(first.messages)).not.toContain('Pending core text also');
+        expect(JSON.stringify(first.messages)).not.toContain(TASKS_LINE);
+
+        // The core write is confirmed but not active: a held row keeps the window where it is through the next turn.
+        expect(h.strategy.getState().pendingGeneration).toMatchObject({ tag: 'gen.1' });
+        const row = h.cm.getAllMessages()[0]!;
+        h.strategy.markUncertainSequence(row.sequence);
+        await realWake(h, 'TWO: ' + prose(31_000));
+        h.strategy.clearUncertainSequence(row.sequence);
+        const sentBefore = reviewRequests(h).length;
+        // With a complete record: the window after it is reviewed only then (timeline-context.ts).
+        await pass(h, clock, noChange(NOTE));
+        const second = reviewRequests(h)[sentBefore]! as Sent;
+        const suffix = JSON.stringify(second.messages);
+        const pendingText = `${activeText}\nПостійне правило: зустріч щочетверга 🗓️.`;
+        expect(coreSent(second)).toBe(activeText);
+        expect(suffix).toContain(JSON.stringify(`Confirmed pending core (not yet active):\n${pendingText}`).slice(1, -1));
+        expect(suffix).toContain(activeLine('gen.0', bytes(activeText)));
+        expect(suffix).toContain(pendingLine('gen.1', bytes(pendingText)));
+
+        // Active from the next window on: the size is the new text's, and no pending line is left.
+        await realWake(h, 'THREE: ' + prose(31_000));
+        expect(h.strategy.getActiveGeneration().coreSha256).toBe(h.coordinator.confirmedDiskCore().sha256);
+        const sentThen = reviewRequests(h).length;
+        await pass(h, clock, json({ action: 'no_change', summary: 'nothing durable', candidates: [] }));
+        const third = reviewRequests(h)[sentThen]! as Sent;
+        expect(coreSent(third)).toBe(pendingText);
+        expect(JSON.stringify(third.messages)).toContain(activeLine(h.strategy.getActiveGeneration().tag, bytes(pendingText)));
+        expect(JSON.stringify(third.messages)).not.toContain('Pending core text also');
+
+        // Only the Idle pass is told: no ordinary request and no stored state carries the line.
+        expect(JSON.stringify(ordinaryRequests(h))).not.toContain('Core memory text in this request');
+        expect(JSON.stringify(h.strategy.getState())).not.toContain('coreBytes');
+      }, 120_000);
 
       test('the task list gets past 200 folded pages: the scan cursor is kept in the store, and the first pass after a restart lists page 201', async () => {
         const page = (n: number) => `notes/timeline/2026-10/p${String(n).padStart(4, '0')}-idle`;
@@ -11718,11 +12046,14 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
         cold.review.memory.list = list;
         const coldOutcomes = outcomesOf(cold);
         await realWake(cold, 'TWO: ' + prose(31_000));
-        await pass(cold, clock, json({ action: 'no_change', summary: 'nothing durable', candidates: [] }));
+        const outcome = await foldOutcome(cold, clock, json({ action: 'no_change', summary: 'nothing durable', candidates: [] }));
         expect(coldOutcomes).toEqual(['credited']);
+        expect(outcome).toMatchObject({ ok: true, idleFolds: { knownOpen: 1, confirmed: 0, remaining: null } });
         const text = opening(cold);
         expect(text).toContain(TASKS_LINE);
-        expect(text).toContain('Timeline records not yet folded, oldest first (1 listed):');
+        expect(text).toContain('Known open timeline records: 1.');
+        expect(text).toContain('the total is unknown');
+        expect(text).toContain('Timeline records not yet folded (1 listed):');
         expect(text).toContain(`- ${page(201)}: Day 201`);
         expect(text).not.toContain('Body 201');
         expect(text).toContain('Timeline records checked for this list: 200 of 201');
@@ -11748,8 +12079,8 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
         expect(timelineFoldState(own()[1]!)).toBe('folded');
       }, 90_000);
 
-      test('off: fold false or absent sends byte-identical requests, and a plan that lists "folded" folds nothing', async () => {
-        const requestOf = async (idle: Record<string, unknown>) => {
+      test('fold omitted sends the requests of fold true and folds; with fold false nothing of it is sent, and a plan that lists "folded" folds nothing', async () => {
+        const requestOf = async (idle: Record<string, unknown>, folds: boolean) => {
           const { h, clock } = await timelineHarness({ v1Timeline: true, v1TimelineFiles: true, v1IdleReview: idle });
           h.review.seed(TL, TL_TEXT);
           h.review.seed(TOPIC, TOPIC_TEXT);
@@ -11759,18 +12090,28 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
           await pass(h, clock, lookup, foldPlan(h));
           expect(outcomes).toEqual(['credited']);
           expect(h.review.calls.filter((c) => c.op === 'write').map((c) => c.arg).slice(0, 1)).toEqual([TOPIC]);
-          expect(h.review.calls.filter((c) => c.op === 'write').map((c) => c.arg)).not.toContain(TL);
-          expect(h.review.noteBody(TL)).toBe(TL_TEXT);
-          expect(h.notices.filter((n) => n.kind === 'bundle-native-review-finished')[0]!.data).not.toHaveProperty('timelineFolded');
+          const written = h.review.calls.filter((c) => c.op === 'write').map((c) => c.arg);
+          const finished = h.notices.filter((n) => n.kind === 'bundle-native-review-finished')[0]!.data;
+          if (folds) {
+            expect(written).toContain(TL);
+            expect(finished).toHaveProperty('timelineFolded', 1);
+          } else {
+            expect(written).not.toContain(TL);
+            expect(h.review.noteBody(TL)).toBe(TL_TEXT);
+            expect(finished).not.toHaveProperty('timelineFolded');
+          }
           return reviewRequests(h).map((r) => JSON.stringify(r).split(h.dir).join('<dir>'));
         };
-        const absent = await requestOf({ maxPlanUpdates: 6 });
-        const off = await requestOf({ maxPlanUpdates: 6, fold: false });
+        const absent = await requestOf({ maxPlanUpdates: 6 }, true);
+        const on = await requestOf({ maxPlanUpdates: 6, fold: true }, true);
+        const off = await requestOf({ maxPlanUpdates: 6, fold: false }, false);
         expect(absent).toHaveLength(2);
-        expect(off).toEqual(absent);
-        expect(absent.join('')).not.toContain(FOLD_LINE);
-        expect(absent.join('')).not.toContain(TASKS_LINE);
-        expect(absent.join('')).not.toContain('idle_work');
+        expect(absent).toEqual(on);
+        expect(absent.join('')).toContain(FOLD_LINE);
+        expect(off).toHaveLength(2);
+        expect(off.join('')).not.toContain(FOLD_LINE);
+        expect(off.join('')).not.toContain(TASKS_LINE);
+        expect(off.join('')).not.toContain('idle_work');
       }, 90_000);
     });
 
@@ -12904,6 +13245,7 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
       await h.strategy.tick(ctx);
       expect(lateStatus(h).last).toMatchObject({ outcome: 'recorded' });
       expect(h.strategy.getV1TimelineStatus()).toMatchObject({ timelinePageMissing: 'source-period-unavailable' });
+      expect(h.strategy.getV1IdleReviewStatus()!.text).toContain('Timeline page not written: source period unavailable.');
       expect(h.strategy.getReviewedThroughSequence()).toBe(frontier);
       expect(h.review.writes).toHaveLength(before);
     });
@@ -15950,7 +16292,8 @@ describe.if(HAS_SHARED_ROUND)('native Review offline capture (stock Codex Respon
     expect(summary.fieldOrder.review).toEqual(summary.fieldOrder.ordinary);
     expect(summary.headersEqual).toBe(true);
     expect(summary.promptCacheKey.review).toBe(summary.promptCacheKey.ordinary as string);
-    expect(summary.tools).toContain('memory--okfy_write:strict=false');
+    expect(summary.tools).toContain('memory--okfy_query:strict=false');
+    expect((rv2!.body.tools as Json[]).map(t => t.name)).not.toContain('memory--okfy_write');
     // Input: the whole ordinary history through the agent's last reply is a
     // common item prefix. Nothing is removed from the assembled request, so
     // the trailing [Continue] (AF's request-only cue here, indistinguishable
@@ -16831,6 +17174,50 @@ describe.if(HAS_SHARED_ROUND)('v1 automatic Review start (scripted adapter)', ()
       expect(r.strategy.getV1IdleStartFact()).toBe('cache-ttl-no-request');
       expect(reviewRequests(r)).toHaveLength(0);
       expect(started(r)).toEqual([]);
+    }, 60_000);
+
+    function operatorStatus(fw: AgentFramework) {
+      return handleCommand('/status', { framework: fw, agentName: AGENT } as never).lines.filter(l => l.text.includes('Idle Review'));
+    }
+
+    test('operator status: the estimated window counts from the last confirmed ordinary request; reading it starts, stores and announces nothing', async () => {
+      let clock = 1_000_000;
+      const h = await harness({ now: () => clock, nativeReview: ttl });
+      const before = h.strategy.getV1IdleReviewStatus()!;
+      expect(before).toMatchObject({ state: 'cache-ttl-no-request',
+        cacheWindow: { opensAfterMs: 240_000, closesAfterMs: 300_000, anchorAt: 'unknown', providerTtl: 'unknown' } });
+      await h.say('We now meet on Thursdays.');
+      const rows = h.cm.getAllMessages().length;
+      const notices = h.notices.length;
+      const state = JSON.stringify(h.strategy.getState());
+      // The state follows the start's own rule at both ends of the window; the window and its anchor stay.
+      for (const [at, expected] of [[1_239_999, 'cache-ttl-pending'], [1_240_000, 'cache-ttl-due'], [1_299_999, 'cache-ttl-due'],
+        [1_300_000, 'cache-ttl-passed']] as const) {
+        clock = at;
+        const status = h.strategy.getV1IdleReviewStatus()!;
+        expect(status.state).toBe(expected);
+        expect(status.state).toBe(h.strategy.getV1IdleStartFact()!);
+        expect(status.cacheWindow).toEqual({ ...before.cacheWindow, anchorAt: 1_000_000 });
+        expect(status.text).not.toContain('Thursdays');
+        expect(operatorStatus(h.fw)).toEqual([{ style: 'system', text: `    ${status.text}` }]);
+        expect(status.text).toContain('[4m, 5m) after the anchor');
+        expect(status.text).toEndWith('1970-01-01T00:16:40.000Z; actual provider TTL unknown.');
+      }
+      expect(h.cm.getAllMessages()).toHaveLength(rows);
+      expect(h.notices).toHaveLength(notices);
+      expect(JSON.stringify(h.strategy.getState())).toBe(state);
+      expect(reviewRequests(h)).toHaveLength(0);
+    }, 60_000);
+
+    test('operator status: no estimate configured is unknown throughout; without v1AutoStart there is no status', async () => {
+      const h = await harness({ nativeReview: { v1Window: true, v1AutoStart: true } });
+      await h.say('We now meet on Thursdays.');
+      expect(h.strategy.getV1IdleReviewStatus()).toMatchObject({ state: 'cache-expiry-unknown', cacheWindow: { ttlMs: 'unknown', marginMs: 'unknown',
+        opensAfterMs: 'unknown', closesAfterMs: 'unknown', anchorAt: 'unknown', providerTtl: 'unknown' } });
+      expect(operatorStatus(h.fw)[0]?.text).toContain('Host scheduling estimate [TTL - margin, TTL): unknown');
+      const off = await harness({ nativeReview: { v1Window: true } });
+      expect(off.strategy.getV1IdleReviewStatus()).toBeNull();
+      expect(operatorStatus(off.fw)).toEqual([]);
     }, 60_000);
 
     test('a TTL of an hour with a margin of fifteen minutes: nothing at 44 minutes of quiet, one pass at 45', async () => {
@@ -17750,7 +18137,8 @@ describe.if(HAS_SHARED_ROUND)('v1 ordinary admission at 70%', () => {
     // 76_386: the core pack carries the body of core/standing.md without its frontmatter (25 more with it); the pack's
     // "# DNA" and "# Core memory" headings are 11 more than its earlier one heading (76_375).
     // (76_316 before the port onto upstream main, whose own system and tool text adds 59.)
-    expect(h.strategy.getLastOrdinaryAdmission()).toEqual({ admitted: false, actualTokens: 76_386, capTokens: 70_000,
+    // 76_310: 76 less, the definition of okfy_write, which ordinary turns no longer see (read-only-stdio.ts).
+    expect(h.strategy.getLastOrdinaryAdmission()).toEqual({ admitted: false, actualTokens: 76_310, capTokens: 70_000,
       configuredLimitTokens: 100_000 });
   }, 60_000);
 
@@ -22431,8 +22819,8 @@ describe.if(HAS_SHARED_ROUND)('v1 window on the Responses wire: a row holding an
 
 describe('nativeReview.maxNoteBytes: configuration', () => {
   const base = { bundlePath: '/tmp/b', dnaSha256: 'b'.repeat(64), readBeforeWrite: { enabled: true } };
-  test('omitted leaves no limit; an integer from 512 to 262144 is kept; anything else is refused', () => {
-    expect('maxNoteBytes' in resolveBundleMemoryConfig({ ...base, nativeReview: { enabled: true } }).nativeReview).toBe(false);
+  test('omitted is 8192; an integer from 512 to 262144 is kept; anything else is refused', () => {
+    expect(resolveBundleMemoryConfig({ ...base, nativeReview: { enabled: true } }).nativeReview.maxNoteBytes).toBe(8192);
     expect(resolveBundleMemoryConfig({ ...base, nativeReview: { enabled: true, maxNoteBytes: 4096 } }).nativeReview.maxNoteBytes).toBe(4096);
     for (const bad of [0, 511, 262145, 4096.5, '4096', null]) {
       expect(() => resolveBundleMemoryConfig({ ...base, nativeReview: { enabled: true, maxNoteBytes: bad } }))

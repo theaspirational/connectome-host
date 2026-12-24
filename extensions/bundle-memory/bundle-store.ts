@@ -145,6 +145,15 @@ export function snapshot(files: CoreSnapshot['files']): CoreSnapshot {
   return { text, sha256, files };
 }
 
+/**
+ * The size of a core snapshot's assembled text in UTF-8 bytes: what renderPack puts after the core heading, so each
+ * file's `## core/...` heading and the separators count, and frontmatter, DNA and the pack's own headings do not. Not
+ * the size of the files on disk and not a token count. Taken from the text in memory; nothing is read.
+ */
+export function coreTextBytes(core: Pick<CoreSnapshot, 'text'>): number {
+  return Buffer.byteLength(core.text, 'utf8');
+}
+
 /** One file under the core directory as raw bytes (path relative to the bundle root). */
 export interface CoreFileBytes {
   relativePath: string;

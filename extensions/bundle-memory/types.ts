@@ -368,11 +368,12 @@ export interface NativeReviewConfig {
   /**
    * The most bytes (UTF-8, frontmatter included, the okf_id, generated and Review evidence fields OKFy adds
    * excepted: note-size.ts) one notes/ or core/ page may have when an ordinary or idle
-   * Review writes it (positive integer, 512 to 262144; omitted: no limit beyond the Host's 262144). A plan with
+   * Review writes it (positive integer, 512 to 262144; omitted: DEFAULT_MAX_NOTE_BYTES, 8192). A plan with
    * a longer notes/ or core/ update is refused before any write, with a correction round that asks for one
    * current page per topic under the limit and the rest moved to its own page. Despite its name the limit covers
-   * core/ pages too. A late (gap) Review, which only appends, is not limited. The plan rules the model reads name
-   * the limit only when it is set.
+   * core/ pages too. A late (gap) Review, which only appends, is not limited, and nor is the pilot itinerary,
+   * which gets no default. A page already over the limit is left as it is until an update makes it smaller. The
+   * plan rules the model reads name the limit.
    */
   maxNoteBytes?: number;
   /**
@@ -412,16 +413,17 @@ export interface NativeReviewConfig {
    * A restart forgets when the last quiet start was, so the first one after it waits only for quietAfterMs.
    * Its start notice carries the reason `idle-quiet`, and its writes the trigger `quiet`.
    *
-   * `fold: true` (requires v1TimelineFiles) makes the idle pass the cleaner of the timeline: its opening text
-   * carries a short Host-built task list (the oldest timeline pages not yet `folded: true`, and, where the listing
-   * reports sizes, notes/ pages over maxNoteBytes), and its plan may list in `"folded"` up to
-   * MAX_IDLE_REVIEW_FOLDED timeline pages it read in full and carried into topic pages that link to them. Once the
-   * plan's other writes (notes, moves, deletes and core) are confirmed the Host rewrites each with `folded: true` in
-   * its frontmatter, at the base the pass read (read again first where a move or delete of the plan rewrote its
-   * links), before the pass's own timeline page. A pass that changes nothing (no_change) writes its own timeline page
+   * `fold` (on by default beside v1TimelineFiles: true; an explicit true requires it) makes the idle pass the cleaner
+   * of the timeline. Its opening lists open timeline pages from the scan, reserving places for pages needing notes
+   * and mixing the oldest with turns for later pages. It also lists notes/ pages over maxNoteBytes where sizes are
+   * known. The plan may name in `"folded"` up to MAX_IDLE_REVIEW_FOLDED timeline pages it read in full and carried
+   * into topic pages that link to them. Once the plan's other writes (notes, moves, deletes and core) are confirmed,
+   * the Host rewrites each with `folded: true` in its frontmatter, at the base the pass read (read again first where
+   * a move or delete of the plan rewrote its links), before the pass's own timeline page. A pass that changes
+   * nothing (no_change) writes its own timeline page
    * already `folded: true`, unless it is a Gap Review whose record is `incomplete` or carries a "For core:" part, which
-   * an idle pass must still weigh. Absent or false: nothing of it is sent or accepted, every timeline page is written
-   * `folded: false`, and every request is as without it.
+   * an idle pass must still weigh. False, or absent without v1TimelineFiles: nothing of it is sent or accepted, every
+   * timeline page is written `folded: false`, and every request is as without it.
    */
   v1IdleReview?: IdleReviewConfig;
   /**
@@ -677,7 +679,7 @@ export interface ResolvedIdleReviewConfig {
   maxShowChars?: number;
   /** The quiet start (quietAfterMs set): how long nothing happened, how seldom it may start, and in which local hours. */
   quiet?: { afterMs: number; minIntervalMs: number; hours?: [number, number] };
-  /** nativeReview.v1IdleReview.fold: the idle pass folds timeline pages into topic pages (needs v1TimelineFiles). */
+  /** nativeReview.v1IdleReview.fold: the idle pass folds timeline pages into topic pages (default beside v1TimelineFiles). */
   fold?: true;
 }
 
@@ -735,7 +737,10 @@ export interface ResolvedNativeReviewConfig {
   v1GapReviewProvider?: string;
   /** v1GapReview: the late Review's own request ceiling (NativeReviewConfig.v1GapReviewCeilingTokens). */
   v1GapReviewCeilingTokens?: number;
-  /** The most UTF-8 bytes of one notes/ or core/ page an ordinary or idle Review may write (NativeReviewConfig.maxNoteBytes). */
+  /**
+   * The most UTF-8 bytes of one notes/ or core/ page an ordinary or idle Review may write (NativeReviewConfig.maxNoteBytes).
+   * Set whenever nativeReview is enabled; absent when it is disabled, or in the pilot itinerary unless the recipe sets it.
+   */
   maxNoteBytes?: number;
   /** v1Handoff with v1Timeline: the recipe's guidance for the record line (NativeReviewConfig.v1TimelineHandoffInstructions). */
   v1TimelineHandoffInstructions?: string;
@@ -1015,6 +1020,8 @@ function resolveReadBeforeWriteConfig(raw: unknown): ResolvedReadBeforeWriteConf
 /** nativeReview.maxNoteBytes bounds: room for frontmatter, and the Host's own update limit. */
 export const MIN_NOTE_BYTES = 512;
 export const MAX_NOTE_BYTES = 256 * 1024;
+/** nativeReview.maxNoteBytes when an enabled nativeReview omits it. */
+export const DEFAULT_MAX_NOTE_BYTES = 8 * 1024;
 
 const NATIVE_REVIEW_KEYS = new Set([
   'enabled',
@@ -1151,6 +1158,8 @@ function resolveIdleReview(
     }
     instructions = text;
   }
+  // Omitted: on where the Host writes the timeline pages an idle pass folds, off where it does not.
+  const fold = obj.fold === undefined ? v1TimelineFiles : obj.fold;
   // Never below the ordinary pass: the option only widens.
   const maxShowChars = obj.maxShowChars === undefined ? undefined
     : boundedSafeIntOption(obj.maxShowChars, 'nativeReview.v1IdleReview.maxShowChars',
@@ -1166,7 +1175,7 @@ function resolveIdleReview(
       ORDINARY_REVIEW_PLAN_UPDATES, ORDINARY_REVIEW_PLAN_UPDATES, MAX_IDLE_REVIEW_PLAN_UPDATES),
     ...(maxShowChars !== undefined && maxShowChars > readBeforeWrite.maxShowChars ? { maxShowChars } : {}),
     ...(quiet ? { quiet } : {}),
-    ...(obj.fold === true ? { fold: true as const } : {}),
+    ...(fold ? { fold: true as const } : {}),
   };
 }
 
@@ -1391,7 +1400,8 @@ function resolveNativeReviewConfig(
   if (!readBeforeWrite.enabled) {
     throw new Error('bundle-memory nativeReview requires readBeforeWrite.enabled: true');
   }
-  let maxNoteBytes: number | undefined;
+  // The pilot itinerary writes under its own rules and no page limit: no default there, so none is reported.
+  let maxNoteBytes = obj.pilotItinerary === true ? undefined : DEFAULT_MAX_NOTE_BYTES;
   if (obj.maxNoteBytes !== undefined) {
     if (typeof obj.maxNoteBytes !== 'number' || !Number.isSafeInteger(obj.maxNoteBytes) ||
       obj.maxNoteBytes < MIN_NOTE_BYTES || obj.maxNoteBytes > MAX_NOTE_BYTES) {

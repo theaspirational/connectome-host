@@ -147,7 +147,8 @@ describe('confirmed reads: one version for the whole request', () => {
     expect(note(reads, 'notes/hub')).toEqual(first);
     expect(show(reads, 'notes/new').status).toBe('absent');
     expect(ids(reads)).toEqual(['notes/hub', 'notes/log/first', 'notes/tea']);
-    expect(hits(reads, 'v1')).toEqual(['notes/hub', 'notes/log/first', 'notes/tea']);
+    // Ranked (notes-search.ts): all three, the short pages before the hub.
+    expect(hits(reads, 'v1')).toEqual(['notes/log/first', 'notes/tea', 'notes/hub']);
     expect(hits(reads, 'v2')).toEqual([]);
 
     const next = bind();

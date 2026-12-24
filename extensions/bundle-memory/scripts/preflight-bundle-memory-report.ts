@@ -138,7 +138,9 @@ export type CheckCode = 'ok' | FailureCode;
 /** The CLI parent's own refusals: the check child gave no valid report. */
 export const RUN_FAILURE_TEXT = {
   'preflight-timeout': 'the check did not finish within its time limit and was stopped',
-  'preflight-child-failed': 'the check process failed (crashed, was killed by a signal, or exited non-zero)',
+  'preflight-child-exit': 'the check process exited with a non-zero status',
+  'preflight-child-signal': 'the check process was ended by a signal',
+  'preflight-child-failed': 'the check process did not finish (it was interrupted, or how it ended is unknown)',
   'preflight-no-report': 'the check process exited without a report',
   'preflight-report-too-large': 'the check process wrote a report over the size limit',
   'preflight-report-invalid': 'the check process wrote a report outside the fixed schema',
