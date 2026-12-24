@@ -190,16 +190,19 @@ export interface NativeReviewConfig {
    * the window opens without one. The host cuts no record: the length the Review is asked for is a request, and a
    * longer record is kept whole. The Review of the window that follows is given the whole Timeline record of the
    * stretch before it, also where the ordinary window had no room for it (timeline-context.ts). A window right
-   * before which no complete record ends (a summary alone, a recorded gap, nothing) is not reviewed
-   * (`timeline-context-missing`) until that record is there.
+   * before which no complete record ends (a summary alone, a recorded gap, nothing) waits for that record
+   * (`timeline-context-missing`) while the Host still has a short try for it.
    *
    * The Host recovers such records by itself, whether or not v1GapReview is set, while ordinary turns go on: the
    * stretches without one in the window's chain (back from the window to the last complete record), oldest first, one
    * at a time, each read whole with the complete record before it. What stands before that record is not in it. A
    * stretch a Review credited gets its record only: that pass has no read, note, core or tool in it, and moves no
-   * credit. A gap gets its Gap Review. The tries are bounded for each window and saved (V1_RECOVERY_ATTEMPTS). A
-   * gap whose Gap Review sent a write and did not close it is not taken again: it stands, no later stretch is
-   * taken in its place, and windows after it stay unreviewed.
+   * credit. A gap gets its Gap Review. The short tries are bounded for each window and saved (V1_RECOVERY_ATTEMPTS);
+   * a Gap Review that ended and changed nothing has no more of them but those of an unanswered request or a moved
+   * note. Once no short try is left, the window and what follows the stretch are reviewed with the last complete
+   * record before it and a notice that names each range without one: a stretch a Review credited or closed as
+   * reviewed with its record missing, a gap as unreviewed. Nothing credits that range. The window also waits for a
+   * later gap of the chain that has a short try left. A gap then waits for its long retry alone (gap-retry.ts). A gap whose Gap Review sent a note write is never taken again.
    */
   v1Handoff?: boolean;
   /**
@@ -1891,6 +1894,17 @@ export interface PersistedV1Recovery {
    * write. The Host never takes such a gap again by itself, whatever came of the write.
    */
   wrote?: Sequence[];
+  /** nativeReview.v1GapReview: one account for each gap the Host may review by itself (gap-retry.ts). */
+  gaps?: PersistedV1GapRetry[];
+}
+
+/** PersistedV1Recovery.gaps: the gap (by its last row), its long retries, one time and one fixed word. */
+export interface PersistedV1GapRetry {
+  throughSequence: Sequence;
+  attempts: number;
+  /** The Host's clock: the last long retry's start; before the first one, when the gap was recorded or last failed. */
+  at: number;
+  reason: import('./gap-retry.js').V1GapRetryReason;
 }
 
 /** The tries of one stretch (PersistedV1Recovery.tries). */

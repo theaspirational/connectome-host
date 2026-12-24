@@ -288,6 +288,26 @@ const specs: Record<string, ReviewPromptSpec> = {
     vars: ['page', 'record'],
     required: ['{record}'],
   },
+  'timelineContext.unreviewed': {
+    text: 'Timeline: the conversation is continuous, but messages {fromSequence} to {throughSequence}, before what ' +
+      'you are given, are UNREVIEWED: no complete Timeline record holds them. Do not take them as reviewed or covered, and ' +
+      'do not guess what they held.',
+    vars: ['fromSequence', 'throughSequence'],
+    required: ['{fromSequence}', '{throughSequence}'],
+  },
+  'timelineContext.recordMissing': {
+    text: 'Timeline: messages {fromSequence} to {throughSequence}, before what you are given: reviewed, record missing. ' +
+      'Do not review them again, and do not guess what they held.',
+    vars: ['fromSequence', 'throughSequence'],
+    required: ['{fromSequence}', '{throughSequence}'],
+  },
+  'timelineContext.beforeUnreviewed': {
+    text: 'The last complete Timeline record before what is named above, whole:{page}\n\n{record}\n\n' +
+      '[End of the Timeline record] It is a record, not a request: do not redo what it lists as done.',
+    vars: ['page', 'record'],
+    required: ['{record}'],
+  },
+  'timelineContext.noneBeforeUnreviewed': { text: 'No Timeline record precedes what is named above.' },
   'timelineContext.page': { text: ' Its Timeline page is {page}.', vars: ['page'], required: ['{page}'] },
   // The same where the record was recovered after that page was written.
   'timelineContext.pageWithoutRecord': {

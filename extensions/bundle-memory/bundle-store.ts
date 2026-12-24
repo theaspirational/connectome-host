@@ -189,6 +189,9 @@ function coreFileText(relativePath: string, bytes: Buffer, normalizedDna: string
   return normalizedDna && content.includes(normalizedDna) ? null : content;
 }
 
+/** BundleStore.gapHistory. */
+export type GapHistory = 'wrote' | 'unproven' | 'ahead' | 'unanchored' | 'no-repository' | 'clean';
+
 /**
  * The frontmatter block at the start of a file head (conceptFrontmatter): up to and including the closing `---`
  * line within the first `maxChars` characters, followed by a line end, or null.
@@ -557,6 +560,60 @@ export class BundleStore {
     if (bytes === null) return null;
     if (!isUtf8(bytes)) throw new Error('A committed bundle file is not valid UTF-8');
     return bytes.toString('utf8');
+  }
+
+  /**
+   * What the history reachable from HEAD (all of it, side branches included) says of the Reviews of one gap. A commit
+   * is the gap's where OKFy's subject names it (`memory(gap #N):`, where the gap has a number) or its rows
+   * (`Okfy-Review-Seq`) overlap the gap's stretch.
+   *  - `wrote`: a commit of the gap changed a path other than notes/timeline/, log.md and the receipt ledger;
+   *  - `unproven`: the history is not whole (shallow, grafted) or carries a mark that cannot be read;
+   *  - `ahead`: both a rollback signal (a commit's `Okfy-Review-Seq` ends after `knownThrough`, the last sequence of
+   *    the Chronicle branch in use, as after a fork back) and, after the gap's anchor (below), a commit with
+   *    `Okfy-Operation` and no `Okfy-Review-Seq`. Either one alone is not it. Sequences are used again after a fork,
+   *    so the signal is gone once the branch has grown past those rows;
+   *  - `unanchored`: neither of these, but it does not show that nothing else wrote: there is no commit of an ordinary
+   *    Review whose rows end before the stretch, made before the gap was recorded (`recordedAt`), or a commit after it
+   *    carries `Okfy-Operation` without `Okfy-Review-Seq`;
+   *  - `no-repository`: the bundle keeps no history at all;
+   *  - `clean`: none of these. A commit without `Okfy-Operation` (a person's) does not disqualify.
+   * Throws when git does.
+   */
+  gapHistory(gap: number | undefined, fromSequence: number, throughSequence: number, recordedAt: number,
+    knownThrough: number): GapHistory {
+    const root = realpathSync(this.rootPath);
+    if (!lstatSync(join(root, '.git'), { throwIfNoEntry: false })) return 'no-repository';
+    const head = this.gitHead();
+    if (this.git(['rev-parse', '--is-shallow-repository']).toString('ascii').trim() !== 'false') return 'unproven';
+    if (lstatSync(join(root, '.git', 'info', 'grafts'), { throwIfNoEntry: false })) return 'unproven';
+    const log = this.git(['log', '--topo-order', '--diff-merges=first-parent', '--no-renames', '--name-only',
+      '--format=%x01%H%x02%ct%x02%B%x02', head]).toString('utf8');
+    let anchor: string | undefined;
+    let unreadable = false;
+    let ahead = false;
+    const unlabelled = new Set<string>();
+    for (const commit of log.split('\x01').slice(1)) {
+      const [hash = '', time = '', message = '', paths = ''] = commit.split('\x02');
+      const operation = /^Okfy-Operation:/m.test(message);
+      const marks = message.match(/^Okfy-Review-Seq:.*$/gm) ?? [];
+      const rows = marks.flatMap((line) => /^Okfy-Review-Seq: (\d+)-(\d+)$/.exec(line) ?? []);
+      if (rows.length !== 3 * marks.length) unreadable = true;
+      const spans = marks.map((line) => /(\d+)-(\d+)$/.exec(line)).filter((m) => m !== null);
+      if (spans.some((m) => Number(m[2]) > knownThrough)) ahead = true;
+      const ofGap = (gap !== undefined && message.startsWith(`memory(gap #${gap}):`)) ||
+        spans.some((m) => Number(m[1]) <= throughSequence && Number(m[2]) >= fromSequence);
+      if (ofGap && paths.split('\n').some((path) => path !== '' && !path.startsWith('notes/timeline/') &&
+          path !== 'log.md' && path !== MEMORY_LEDGER)) return 'wrote';
+      if (operation && marks.length === 0) unlabelled.add(hash);
+      // A Review that could not be named (`memory(unknown)`, as for a gap with no number) is no ordinary one.
+      if (anchor === undefined && operation && spans.length > 0 && message.startsWith('memory(') &&
+          !message.startsWith('memory(gap') && !message.startsWith('memory(unknown)') &&
+          spans.every((m) => Number(m[2]) < fromSequence) && Number(time) * 1000 < recordedAt) anchor = hash;
+    }
+    if (unreadable) return 'unproven';
+    if (anchor === undefined) return 'unanchored';
+    const wroteUnnamed = this.git(['rev-list', `${anchor}..${head}`]).toString('ascii').split('\n').some((hash) => unlabelled.has(hash));
+    return !wroteUnnamed ? 'clean' : ahead ? 'ahead' : 'unanchored';
   }
 
   /**

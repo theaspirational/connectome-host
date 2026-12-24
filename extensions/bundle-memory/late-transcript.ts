@@ -371,8 +371,8 @@ export function lateContextRows(
 }
 
 export interface LateTranscriptInput {
-  /** The gap's own timeline entry. */
-  ordinal: number;
+  /** The gap's own timeline entry, where it has one. */
+  ordinal?: number;
   fromSequence: Sequence;
   throughSequence: Sequence;
   fromAt: string | null;
@@ -434,7 +434,7 @@ export function buildLateTranscript(input: LateTranscriptInput): LateTranscript 
     const { lines, stats, cuts } = renderLateRows(input.rows, limits);
     const text = [
       p.text('lateTranscript.heading', {
-        ordinal: input.ordinal, fromSequence: input.fromSequence, throughSequence: input.throughSequence,
+        ordinal: input.ordinal ?? '-', fromSequence: input.fromSequence, throughSequence: input.throughSequence,
         fromAt: input.fromAt ?? p.text('lateTranscript.timeUnknown'),
         throughAt: input.throughAt ?? p.text('lateTranscript.timeUnknown'),
         rows: input.rows.length,
