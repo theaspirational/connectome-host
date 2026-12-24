@@ -9876,7 +9876,7 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
         const head = '---\ntype: Memory\ntitle: Harbor\ndescription: Fictional harbor.\n---\n';
         const KEPT = ['# Harbor', 'The fictional harbor master is Ада Ünal — 港の管理人.'];
         const MOVED = ['## Tides', 'High tide at Pier Seven is at 06:10, per the [tide table](https://example.invalid/tides?d=1#am).',
-          'Tea is served after it, see [tea](tea.md).', 'DRAFT: maybe move the ferry to Fridays — не вирішено.',
+          'Tea is served after it, see [tea](tea.md "Tea").', '![map](img/map.png)', 'DRAFT: maybe move the ferry to Fridays — не вирішено.',
           ...Array.from({ length: 8 }, (_, n) => `Fictional tide record ${n + 1}: the water stood at ${n + 3} marks ⚓.`)];
         const BEFORE = head + [...KEPT, '', ...MOVED].join('\n') + '\n';
         const kept = head + [...KEPT, '', 'Tides are on [their own page](/notes/harbor-tides.md).'].join('\n') + '\n';
@@ -9938,6 +9938,8 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
           expect(outcomes).toEqual(['credited']);
           expect(opening(h)).toContain(`- ${PAGE}: ${Buffer.byteLength(BEFORE)} bytes`);
           expect(opening(h)).toContain('split_skipped');
+          expect(opening(h)).toContain('1 to 300 characters');
+          expect(opening(h)).toContain('same folder');
           expect(published).toHaveLength(1);
           expect(published[0]!.slice(0, 2)).toEqual([PAGE, TIDES]);
           expect([h.review.noteBody(PAGE), h.review.noteBody(TIDES)]).toEqual([kept, tides()]);
@@ -9968,6 +9970,53 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
             expect(outcomes).not.toContain('credited');
             expect(published).toEqual([]);
             expect(h.review.noteBody(PAGE)).toBe(BEFORE);
+          }, 60_000);
+        }
+
+        for (const [length, credited] of [[300, true], [301, false]] as const) {
+          test(`a reason of ${length} characters is ${credited ? 'accepted' : 'no reason'}`, async () => {
+            const { h, clock, outcomes, published } = await splitScene();
+            const reply = nothing({ split_skipped: { page: PAGE, reason: 'x'.repeat(length) } });
+            await pass(h, clock, look, reply, reply);
+            expect(outcomes.includes('credited')).toBe(credited);
+            expect(published.flat()).not.toContain(PAGE);
+          }, 60_000);
+        }
+
+        test('a split into another folder would break relative references: refused, then skipped with the reason', async () => {
+          const { h, clock, outcomes, published, record } = await splitScene();
+          const far = 'notes/places/tides';
+          const show = h.review.memory.show.bind(h.review.memory);
+          h.review.memory.show = async (id, o) => (id === far ? { id, exists: false, truncated: false } : show(id, o));
+          const away = json({ action: 'plan', summary: 'Split the harbor page', candidates: ['harbor'],
+            updates: [{ path: PAGE, mode: 'update', baseSha256: digest(BEFORE), content: kept.replace('harbor-tides', 'places/tides') },
+              { path: far, mode: 'create', baseSha256: 'absent', content: tides() }] });
+          await pass(h, clock, look, away, nothing({ split_skipped: { page: PAGE, reason: WHY } }));
+          expect(outcomes).toEqual(['credited']);
+          expect(allSent(h)).toContain('another folder');
+          expect(record()).toContain(`Not split: ${PAGE}: ${WHY}`);
+          expect(published.flat().filter((id) => !id.startsWith('notes/timeline/'))).toEqual([]);
+          expect(h.review.noteBody(PAGE)).toBe(BEFORE);
+        }, 60_000);
+
+        for (const [label, mark] of [['draft mark', 'status: draft'], ['sources', 'sources:\n  - fictional-log']] as const) {
+          test(`an existing receiving page that would lose its ${label} is refused, nothing written`, async () => {
+            const { h, clock, outcomes, published } = await splitScene();
+            const had = tides(['An older fact.']).replace('type: Memory', `type: Memory\n${mark}`);
+            h.review.seed(TIDES, had);
+            const show = h.review.memory.show.bind(h.review.memory);
+            h.review.memory.show = async (id, o) => (id === TIDES
+              ? { id, exists: true, content: had, sha256: digest(had), truncated: false } : show(id, o));
+            const both = json({ action: 'lookup', candidates: ['harbor'], queries: [{ text: 'harbor' }], shows: [PAGE, TIDES, 'notes/meetings'] });
+            const reply = json({ action: 'plan', summary: 'Split the harbor page', candidates: ['harbor'],
+              updates: [{ path: PAGE, mode: 'update', baseSha256: digest(BEFORE), content: kept },
+                { path: TIDES, mode: 'update', baseSha256: digest(had), content: tides(['An older fact.', ...MOVED]) }] });
+            await pass(h, clock, both, reply, reply);
+            expect(outcomes).not.toContain('credited');
+            expect(allSent(h)).toContain('frontmatter');
+            expect(published).toEqual([]);
+            expect(h.review.noteBody(PAGE)).toBe(BEFORE);
+            expect(h.review.noteBody(TIDES)).toBe(had);
           }, 60_000);
         }
 

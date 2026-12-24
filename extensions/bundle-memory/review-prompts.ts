@@ -318,7 +318,7 @@ const specs: Record<string, ReviewPromptSpec> = {
   },
   'corrections.why.plan-split-refused': {
     text: 'its change to a listed oversized page is not a split that keeps the page\'s text ({fault}): move lines byte for byte ' +
-      'to topic pages this plan writes and link to them, delete no listed page, or leave the page as it is and say why in "split_skipped"',
+      'to topic pages of the same folder that this plan writes and link to them, delete no listed page, or leave the page as it is and say why in "split_skipped"',
     vars: ['fault'],
   },
   'corrections.why.plan-split-unsupported': {
@@ -411,11 +411,13 @@ const specs: Record<string, ReviewPromptSpec> = {
   // nativeReview.maxNoteBytes, an idle pass whose task list names oversized pages (note-split.ts).
   idleSplit: {
     text: 'This pass splits at least one of the listed oversized pages, or says why not. To split a page: read it in full ' +
-      'with "shows", then in one plan update it to a shorter page and create or update topic pages that take the other ' +
-      'lines. Copy every line you move byte for byte (a link to a page file may be written from the root, as /notes/x.md); ' +
-      'rewrite, merge and drop nothing. Keep every frontmatter line except title and description, link from the shortened ' +
-      'page to each page that takes its lines, and keep a draft mark on those pages. If you split none, add ' +
-      '"split_skipped": {"page": "<a listed page>", "reason": "<the concrete reason>"} to your final decision.',
+      'with "shows", then in one plan update it to a shorter page and create or update topic pages in the same folder that ' +
+      'take the other lines. Copy every line you move byte for byte; rewrite, merge and drop nothing. Keep every frontmatter ' +
+      'line except title and description, on the shortened page and on an existing page that takes lines. Link from the ' +
+      'shortened page to each page that takes its lines, and keep a draft mark on those pages. A page with a reference ' +
+      'definition ([label]: target) or a link into its own sections (#section) cannot be split. If you split none, add ' +
+      '"split_skipped": {"page": "<a listed page>", "reason": "<the concrete reason, 1 to 300 characters>"} to your final ' +
+      'decision.',
     required: ['"split_skipped"'],
   },
   idleSplitUnavailable: {
