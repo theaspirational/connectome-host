@@ -55,6 +55,14 @@ export {
   type PublicationOutcome,
   type PublicationPrefix,
 } from './publication-journal.js';
+// Used only with the `gitPublication` option as well, by the ordinary reader process (main-reads.ts).
+export {
+  bindConfirmedReads,
+  type ConfirmedNote,
+  type ConfirmedRead,
+  type ConfirmedReads,
+  type NoConfirmedAnswer,
+} from './confirmed-reads.js';
 export { checkCutAt, buildAtomicUnits } from './cut-planner.js';
 export {
   runMemoryReview,
@@ -127,7 +135,8 @@ export function register(api: ExtensionApi, rawConfig: Record<string, unknown>):
   /** The Web UI's configured basicAuth user name, read from the recipe the host runs; undefined where none is configured. */
   let operatorName: string | undefined;
   api.registerToolIsolation((recipe, servers, storePath) => {
-    const { reviewServer: config, ...isolated } = isolateMemoryTools(recipe, servers, resolved.bundlePath, storePath, resolved.ordinaryConnectors);
+    const { reviewServer: config, ...isolated } = isolateMemoryTools(recipe, servers, resolved.bundlePath, storePath,
+      resolved.ordinaryConnectors, resolved.gitPublication === true);
     reviewServer = config;
     coordinator.historySearchAvailable = Boolean(recipe.modules?.history);
     const webui = recipe.modules?.webui as { basicAuth?: { username?: unknown } | null } | undefined;

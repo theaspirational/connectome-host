@@ -5,10 +5,14 @@
  */
 import { spawn } from 'node:child_process';
 import { createInterface } from 'node:readline';
-import { ordinaryTool, scopedRead } from './notes-scope.js';
+import { ordinaryTool, READ_MAIN, scopedRead } from './notes-scope.js';
 
-const [, , command, root] = process.argv;
+const [, , command, root, mode] = process.argv;
 if (!command || !root) throw new Error('Missing bundle-memory stdio launcher or root');
+if (mode !== undefined && mode !== READ_MAIN) throw new Error('Unknown bundle-memory stdio mode');
+// gitPublication: every read is answered from the commit the checked-out branch names, and no call reaches OKFy or the working tree.
+// Loaded only then.
+const main = mode === READ_MAIN ? new (await import('./main-reads.js')).MainReads(root) : null;
 const child = spawn(command, ['serve', root], { stdio: ['pipe', 'pipe', 'inherit'] });
 // MCP stdio uses one JSON-RPC message per line. Match list replies by ID
 // so tool results and notifications pass through unchanged.
@@ -18,7 +22,7 @@ createInterface({ input: child.stdout, crlfDelay: Infinity }).on('line', line =>
   try { reply = JSON.parse(line); } catch { process.stdout.write(line + '\n'); return; }
   if (lists.delete(reply?.id) && Array.isArray(reply?.result?.tools)) {
     reply.result.tools = reply.result.tools.map((tool: unknown) =>
-      tool && typeof tool === 'object' ? ordinaryTool(tool as Record<string, unknown>) : tool);
+      tool && typeof tool === 'object' ? ordinaryTool(tool as Record<string, unknown>, main !== null) : tool);
     line = JSON.stringify(reply);
   }
   process.stdout.write(line + '\n');
@@ -67,6 +71,11 @@ for await (const line of lines) {
       try {
         const { name, arguments: input = {} } = request.params ?? {};
         if (!input || typeof input !== 'object' || Array.isArray(input)) throw new Error('Expected object arguments');
+        if (main) {
+          const { text, isError } = main.call(name, input);
+          reply(request.id, text, isError);
+          break;
+        }
         const result = scopedRead(root, name, input);
         if (result === undefined) {
           // Pass only the one checked read, never an extra state/instance
