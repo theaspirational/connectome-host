@@ -599,7 +599,8 @@ describe('late Gap Review: text the Review asked for itself, beside text the Hos
       const cited = [...exchanged, ...exchange(4, filler(8_000)), ...over.map((n) => said(n, `Fact ${n}.`))];
       const r = await late({ rows: cited, room, folds: 3, keepRecentRounds, triggerFraction: 0.3, maxRounds: 12, replies: [search, manual(block),
         add(FRESH, [...evidence, ...over]), ...many((host, all) => { if (host.includes(AUTO)) supplied.push(blocks(host)); return step(host, all); })] });
-      expect(r.result).toMatchObject({ lateCorrection: 'invalid-decision-field-invalid/updates[0].evidence:35>32' });
+      // Where nothing is supplied, the unread row is a second cause: corrected, and refused when it recurs.
+      expect(r.result).toMatchObject({ lateCorrection: `invalid-decision-field-invalid/updates[0].evidence:35>32${supplies ? '' : ',evidence-unread'}` });
       expect(supplied).toEqual(supplies ? supplies.map((parts) => parts.map((part) => (part === 'A' ? block : part))) : [['s5.0']]);
       expect([r.result.ok, r.writes.map((w) => w.content.includes(FRESH))]).toEqual(supplies ? [true, [true]] : [false, []]);
       if (supplies) expect(r.requests.at(-1)).toContain(EXCEPTION);

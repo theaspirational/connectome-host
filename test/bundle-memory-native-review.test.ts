@@ -1191,10 +1191,10 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
       const h = await harness({ nativeReview: { startHeadroomTokens: 500_000 } });
       await h.say('We now meet on Thursdays.');
       h.scripted.completeReplies.push(json({ action: 'lookup', queries: [{ text: 'meetings' }] }));
-      // An empty plan is outside scope: the one corrective round gets the same plan again.
+      // Each refusal gets a corrective round; the same plan again ends the pass.
       h.scripted.completeReplies.push(json({ action: 'plan', updates }), json({ action: 'plan', updates }));
       await h.fw.maintenanceTick();
-      expect(reviewRequests(h)).toHaveLength(updates.length === 0 ? 3 : 2);
+      expect(reviewRequests(h)).toHaveLength(3);
       expect(h.review.calls.map((c) => c.op)).toEqual(['query']);
       expect(h.strategy.getReviewedThroughSequence()).toBe(0);
       expect(h.strategy.getState().pendingGeneration).toBeNull();
@@ -2409,9 +2409,9 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
       if (site === 'malformed') return text('{"action":"plan","updates":[{"path":"core/standing"');
       return text(JSON.stringify({ action: 'plan', summary: 's', candidates: ['thursdays'], updates }));
     };
-    // A refusal before any effect (no decision, outside scope, a wrong base) gets the one corrective
-    // round; the resident repeats the same reply and the refusal stands.
-    const corrected = code === 'invalid-decision' || code === 'plan-scope-refused' || code === 'plan-base-mismatch';
+    // A refusal before any effect (no decision, outside scope, a wrong base, a page not read whole) gets
+    // a corrective round; the resident repeats the same reply and the refusal stands.
+    const corrected = code !== 'plan-write-preflight-failed';
     h.scripted.completeReplies.push(
       json({ action: 'lookup', queries: [{ text: 'meetings' }],
         ...(site === 'unread' ? {} : { shows: site === 'create-shown-existing' ? [CORE_ID, 'core/new-standing', 'notes/meetings'] : [CORE_ID] }) }),
@@ -2819,7 +2819,97 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
       expect(h.strategy.getReviewedThroughSequence()).toBe(h.cm.getAllMessages().at(-1)!.sequence);
     }, 30_000);
 
-    test('a plan outside scope gets one correction; a second refusal of another kind stands: one correction per pass', async () => {
+    describe('C5: two distinct zero-effect corrections a pass', () => {
+      const BUDGET = { readBeforeWrite: { maxRounds: 6, maxReadCalls: 8 }, nativeReview: { startHeadroomTokens: 500_000 } };
+      const search = json({ action: 'lookup', queries: [{ text: 'meetings' }] });
+      const read = json({ action: 'lookup', queries: [{ text: 'meetings' }], shows: [NOTE] });
+      const nothing = json({ action: 'no_change', summary: 'covered', candidates: [] });
+      const candidates = json({ action: 'no_change', summary: 'covered', candidates: ['thursdays'] });
+      const garbage = () => text('no decision here');
+      const empty = () => [] as ContentBlock[];
+      const planOf = (h: H, base = digest(h.review.noteBody(NOTE))) => json({ action: 'plan', summary: 's', candidates: ['thursdays'],
+        updates: [{ path: NOTE, mode: 'update', baseSha256: base, content: 'Meetings are on Thursdays (User).' }] });
+      async function scene(replies: (h: H) => Parameters<H['scripted']['completeReplies']['push']>) {
+        const h = await harness(BUDGET);
+        await h.say('The fictional team now meets on Thursdays.');
+        gitBundle(h);
+        landingWrites(h);
+        const stages = stagedOf(h);
+        h.scripted.completeReplies.push(...replies(h));
+        await h.fw.maintenanceTick();
+        return { h, stages, writes: h.review.calls.filter((c) => c.op === 'write').map((c) => c.arg) };
+      }
+
+      test('two different causes are each corrected once; the plan is then written once and credited', async () => {
+        const { h, stages, writes } = await scene((h) => [garbage, read, planOf(h, '0'.repeat(64)), planOf(h)]);
+        expect(stages).toEqual([{ code: 'credited', stage: { correction: 'invalid-decision-no-json-object,plan-base-mismatch' } }]);
+        expect(reviewRequests(h)).toHaveLength(4);
+        expect(writes).toEqual([NOTE]);
+      }, 30_000);
+
+      test('the same cause again ends the pass, though field and text differ', async () => {
+        const { h, stages, writes } = await scene(() => [
+          json({ action: 'lookup', queries: [{ text: 7 }] }), json({ action: 'lookup', candidates: [7], queries: [{ text: 'meetings' }] }), nothing]);
+        expect(stages).toEqual([{ code: 'invalid-decision',
+          stage: { detail: 'field-invalid', round: 2, correction: 'invalid-decision-field-invalid' } }]);
+        expect(reviewRequests(h)).toHaveLength(2);
+        expect(writes).toEqual([]);
+      }, 30_000);
+
+      test('a third different cause is not corrected', async () => {
+        const { h, stages } = await scene(() => [garbage, empty, json({ action: 'dance' }), nothing]);
+        expect(stages[0]).toMatchObject({ code: 'invalid-decision',
+          stage: { detail: 'action-unsupported', round: 3, correction: 'invalid-decision-no-json-object,reply-empty' } });
+        expect(reviewRequests(h)).toHaveLength(3);
+      }, 30_000);
+
+      test('an empty reply is corrected once; a second one ends the pass', async () => {
+        const once = await scene(() => [empty, nothing]);
+        expect(once.stages).toEqual([{ code: 'credited', stage: { correction: 'reply-empty' } }]);
+        expect(sent(once.h, 1)).toContain('it held no text');
+        const twice = await scene(() => [empty, empty, nothing]);
+        expect(twice.stages).toEqual([{ code: 'reply-empty', stage: { detail: 'no-text', round: 2, correction: 'reply-empty' } }]);
+        expect(reviewRequests(twice.h)).toHaveLength(2);
+      }, 60_000);
+
+      test('candidates without a search: corrected once; the plan form of it afterwards is the same cause', async () => {
+        const once = await scene((h) => [candidates, read, planOf(h)]);
+        expect(once.stages).toEqual([{ code: 'credited', stage: { correction: 'candidate-search-required' } }]);
+        expect(once.writes).toEqual([NOTE]);
+        const again = await scene((h) => [candidates, planOf(h), nothing]);
+        expect(again.stages[0]).toMatchObject({ code: 'plan-search-required', stage: { correction: 'candidate-search-required' } });
+        expect(reviewRequests(again.h)).toHaveLength(2);
+        expect(again.writes).toEqual([]);
+        const planned = await scene((h) => [planOf(h), read, planOf(h)]);
+        expect(planned.stages).toEqual([{ code: 'credited', stage: { correction: 'plan-search-required' } }]);
+        expect(planned.writes).toEqual([NOTE]);
+      }, 90_000);
+
+      test('an update of an unread page is corrected once, then read and written once; repeated, the pass ends', async () => {
+        const once = await scene((h) => [search, planOf(h), read, planOf(h)]);
+        expect(once.stages).toEqual([{ code: 'credited', stage: { correction: 'plan-target-unread' } }]);
+        expect(sent(once.h, 2)).toContain('has not read with \\"shows\\"');
+        expect(once.writes).toEqual([NOTE]);
+        const twice = await scene((h) => [search, planOf(h), planOf(h), nothing]);
+        expect(twice.stages[0]).toMatchObject({ code: 'plan-target-unread', stage: { correction: 'plan-target-unread' } });
+        expect(reviewRequests(twice.h)).toHaveLength(3);
+        expect(twice.writes).toEqual([]);
+      }, 60_000);
+
+      test('an update of a page shown cut short is corrected, and the accurate prompt says to leave it unchanged', async () => {
+        const h = await harness(BUDGET);
+        await h.say('The fictional team now meets on Thursdays.');
+        h.review.memory.show = async (id) => ({ id, exists: true, content: 'Cut', sha256: digest('Cut whole'), truncated: true });
+        const stages = stagedOf(h);
+        h.scripted.completeReplies.push(read, planOf(h, digest('Cut whole')), nothing);
+        await h.fw.maintenanceTick();
+        expect(stages).toEqual([{ code: 'credited', stage: expect.objectContaining({ correction: 'plan-target-truncated' }) }]);
+        expect(sent(h, 2)).toContain('returned cut short');
+        expect(h.review.calls.some((c) => c.op === 'write')).toBe(false);
+      }, 30_000);
+    });
+
+    test('a plan outside scope and a reply with no decision are each corrected; a third refusal stands: two corrections per pass', async () => {
       const h = await harness({ nativeReview: { startHeadroomTokens: 500_000 } });
       await h.say('The fictional team now meets on Thursdays.');
       const stages = stagedOf(h);
@@ -2828,11 +2918,12 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
       h.scripted.completeReplies.push(json({ action: 'lookup', queries: [{ text: 'meetings' }], shows: [NOTE] }),
         json({ action: 'plan', updates: [update, update] }),
         () => text('no decision this time'),
+        json({ action: 'dance' }),
         json({ action: 'no_change', summary: 'never sent', candidates: [] }));
       await h.fw.maintenanceTick();
       expect(stages).toEqual([{ code: 'invalid-decision',
-        stage: { detail: 'no-json-object', round: 3, correction: 'plan-scope-refused' } }]);
-      expect(reviewRequests(h)).toHaveLength(3);
+        stage: { detail: 'action-unsupported', round: 4, correction: 'plan-scope-refused,invalid-decision-no-json-object' } }]);
+      expect(reviewRequests(h)).toHaveLength(4);
       expect(h.scripted.completeReplies).toHaveLength(1);
       expect(h.review.calls.some((c) => c.op === 'write')).toBe(false);
       expect(h.strategy.getReviewedThroughSequence()).toBe(0);
@@ -3016,7 +3107,7 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
         expect(h.review.calls.map((c) => c.op)).toEqual(['query']);
         expect(sent(h, 1)).toContain('Your last reply could not be used: the lookup asked for 3 reads, but only 2 remain in this pass.');
         expect(sent(h, 1)).toContain('a lookup of at most 2 reads in all');
-        expect(sent(h, 1)).toContain('5 rounds left; this is the only correction.');
+        expect(sent(h, 1)).toContain('5 rounds left. A pass corrects at most two different refusals: the same one again ends it.');
         expect(h.strategy.getReviewedThroughSequence()).toBe(h.cm.getAllMessages().at(-1)!.sequence);
       }, 30_000);
 
@@ -3068,16 +3159,15 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
       }, 30_000);
     });
 
-    test('a thinking-only reply is an unusable round: no correction, no credit, its stage named without its content', async () => {
+    test('a thinking-only reply is an unusable round: corrected once, then no credit, its stage named without its content', async () => {
       const h = await harness({ nativeReview: { startHeadroomTokens: 500_000 } });
       await h.say('A short synthetic message.');
       const stages = stagedOf(h);
-      h.scripted.completeReplies.push(
-        () => [{ type: 'thinking', thinking: 'PRIVATE-THINKING-CANARY', signature: 'c3ludGhldGlj' }] as ContentBlock[],
-        json({ action: 'no_change', summary: 'never sent', candidates: [] }));
+      const thinking = () => [{ type: 'thinking', thinking: 'PRIVATE-THINKING-CANARY', signature: 'c3ludGhldGlj' }] as ContentBlock[];
+      h.scripted.completeReplies.push(thinking, thinking, json({ action: 'no_change', summary: 'never sent', candidates: [] }));
       await h.fw.maintenanceTick();
-      expect(stages).toEqual([{ code: 'reply-empty', stage: { detail: 'thinking-only', round: 1 } }]);
-      expect(reviewRequests(h)).toHaveLength(1);
+      expect(stages).toEqual([{ code: 'reply-empty', stage: { detail: 'thinking-only', round: 2, correction: 'reply-empty' } }]);
+      expect(reviewRequests(h)).toHaveLength(2);
       expect(h.strategy.getReviewedThroughSequence()).toBe(0);
       const raised = h.notices.filter((n) => n.kind === REVIEW_PASS_FAILED_KIND);
       expect(raised.map((n) => n.data)).toEqual([{ code: 'reply-empty', category: 'reply-unusable', detail: 'thinking-only' }]);
@@ -3289,7 +3379,7 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
       expect(h.strategy.getReviewedThroughSequence()).toBe(0);
     }, 30_000);
 
-    test('no correction when the pass already used its one, or at its last round', async () => {
+    test('no correction when the pass already used its two, or at its last round', async () => {
       for (const variant of ['used', 'last'] as const) {
         const h = await harness({ nativeReview: { startHeadroomTokens: 500_000 },
           ...(variant === 'last' ? { readBeforeWrite: { maxRounds: 2 } } : {}) });
@@ -3298,16 +3388,49 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
         const dispatched: Array<{ id: string; operationId: string }> = [];
         typedWrites(h, dispatched);
         const stages = stagesOf(h);
-        h.scripted.completeReplies.push(...(variant === 'used' ? [() => text('not a decision')] : []), lookup, planWith('note'), planWith('Memory'));
+        h.scripted.completeReplies.push(...(variant === 'used' ? [() => text('not a decision'), () => [] as ContentBlock[]] : []), lookup, planWith('note'), planWith('Memory'));
         await h.fw.maintenanceTick();
-        expect(reviewRequests(h)).toHaveLength(variant === 'used' ? 3 : 2);
+        expect(reviewRequests(h)).toHaveLength(variant === 'used' ? 4 : 2);
         expect(stages).toEqual([{ code: 'write-refused', stage: {
-          detail: 'okfy-e-unknown-type', round: variant === 'used' ? 3 : 2,
-          ...(variant === 'used' ? { correction: 'invalid-decision-no-json-object' } : {}) } }]);
+          detail: 'okfy-e-unknown-type', round: variant === 'used' ? 4 : 2,
+          ...(variant === 'used' ? { correction: 'invalid-decision-no-json-object,reply-empty' } : {}) } }]);
         expect(dispatched.map((d) => d.id)).toEqual([VENUE]);
         expect(h.strategy.getReviewedThroughSequence()).toBe(0);
       }
     }, 60_000);
+
+    describe('C5: corrections around a write refusal', () => {
+      const dated = json({ action: 'plan', summary: 'venue', candidates: ['pier seven'], updates: [
+        { path: VENUE, mode: 'create', baseSha256: 'absent',
+          content: '---\ntype: Memory\ntitle: Venue\ndescription: Venue.\nverified_at: yesterday\n---\nPier Seven.\n' }] });
+      async function scene(replies: ReturnType<typeof json>[]) {
+        const h = await harness({ readBeforeWrite: { maxRounds: 6 }, nativeReview: { startHeadroomTokens: 500_000 } });
+        await h.say('The fictional team now meets at Pier Seven.');
+        memoryOnlyBundle(h);
+        const dispatched: Array<{ id: string; operationId: string }> = [];
+        typedWrites(h, dispatched);
+        const stages = stagesOf(h);
+        h.scripted.completeReplies.push(...replies);
+        await h.fw.maintenanceTick();
+        return { h, stages, ids: dispatched.map((d) => d.id) };
+      }
+
+      test('invalid page metadata, then a zero-effect refusal: both corrected, each page written once', async () => {
+        const { h, stages, ids } = await scene([lookup, dated, planWith('note'), planWith('Memory')]);
+        expect(stages).toEqual([{ code: 'credited', stage: { correction: 'plan-frontmatter-date,write-refused-okfy-e-unknown-type' } }]);
+        expect(reviewRequests(h)).toHaveLength(4);
+        expect(ids).toEqual([VENUE, VENUE, NEW_CORE]);
+        expect(h.coordinator.hasUnreconciledWrite()).toBe(false);
+      }, 30_000);
+
+      test('the same write refusal twice ends the pass: nothing further is dispatched', async () => {
+        const { h, stages, ids } = await scene([lookup, planWith('note'), planWith('note'), planWith('Memory')]);
+        expect(stages).toEqual([{ code: 'write-refused', stage: {
+          detail: 'okfy-e-unknown-type', round: 3, correction: 'write-refused-okfy-e-unknown-type' } }]);
+        expect(reviewRequests(h)).toHaveLength(3);
+        expect(ids).toEqual([VENUE, VENUE]);
+      }, 30_000);
+    });
 
     test('the refusal is named on the Host log and the Home (code, fixed detail), never its text', async () => {
       const h = await harness({ nativeReview: { startHeadroomTokens: 500_000 }, readBeforeWrite: { maxRounds: 2 } });
@@ -4406,14 +4529,15 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
           content: 'We meet on Thursdays.' }],
       }));
     };
+    const corrected = ['plan-base-mismatch', 'plan-target-unread', 'plan-target-truncated', 'plan-search-required'].includes(site);
     h.scripted.completeReplies.push(
       json({ action: 'lookup', queries: site === 'plan-search-required' ? [] : [{ text: 'meetings' }], shows: [id] }),
-      // A wrong base gets the one corrective round; the resident repeats it and the refusal stands.
-      plan, ...(site === 'plan-base-mismatch' ? [plan] : []),
+      // These get a corrective round; the resident repeats the reply and the refusal stands.
+      plan, ...(corrected ? [plan] : []),
     );
     await h.fw.maintenanceTick();
     expect(outcomes).toEqual([site]);
-    expect(reviewRequests(h)).toHaveLength(site === 'plan-base-mismatch' ? 3 : 2);
+    expect(reviewRequests(h)).toHaveLength(corrected ? 3 : 2);
     expect(writes).toBe(site === 'write-refused' ? 1 : 0);
     // One bounded, fixed-text operator notice of the failure's category; no refusal or preflight detail.
     const category = site === 'write-refused' ? 'write-refused' : 'plan-refused';
@@ -10112,7 +10236,7 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
         expect(first).not.toContain(budgetLine(3, 2));
         // The refusal of the oversized plan names this pass's size, and its rounds.
         expect(sentText(h, 2)).toContain('Your last reply could not be used: the plan carries more than 6 updates.');
-        expect(sentText(h, 2)).toContain('4 rounds left; this is the only correction.');
+        expect(sentText(h, 2)).toContain('4 rounds left. A pass corrects at most two different refusals: the same one again ends it.');
         // What it did.
         expect(h.review.calls.filter((c) => c.op === 'show').map((c) => c.arg)).toEqual(TOPICS.slice(0, 6));
         expect(h.review.writes.map((w) => [w.id, w.origin?.trigger])).toEqual(TOPICS.slice(0, 6).map((id) => [id, 'early']));
@@ -10134,9 +10258,9 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
 
       test('without the option the same early pass has the ordinary limits: the lookup of seven calls is refused before any read, a plan of five is refused', async () => {
         const { h, reply } = await idleScene(undefined);
-        h.scripted.completeReplies.push(lookupTopics(6), planTopics(h, 5));
+        h.scripted.completeReplies.push(lookupTopics(6), planTopics(h, 5), planTopics(h, 5));
         await h.fw.maintenanceTick();
-        await until(() => reviewRequests(h).length === 2, 'the second round was not sent', 20_000);
+        await until(() => reviewRequests(h).length === 3, 'the third round was not sent', 20_000);
         await h.fw.runUntilIdle();
         const first = sentText(h, 0);
         expect(first).toContain(budgetLine(3, 2));
@@ -10221,14 +10345,15 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
           await h.fw.stop();
         }, 90_000);
 
-        test('the correction already used (an oversized plan): plan-search-required, nothing written or credited', async () => {
+        test('an oversized plan is one cause, the missing search another: each corrected, then plan-search-required, nothing written', async () => {
           const { h, reply, outcomes } = await ttlScene();
-          h.scripted.completeReplies.push(SHOWS_ONLY, planTopics(h, 7), planTopics(h, 2));
+          h.scripted.completeReplies.push(SHOWS_ONLY, planTopics(h, 7), planTopics(h, 2), planTopics(h, 2));
           await run(h, outcomes);
           expect(outcomes).toEqual(['plan-search-required']);
-          expect(reviewRequests(h)).toHaveLength(3);
+          expect(reviewRequests(h)).toHaveLength(4);
           expect(sentText(h, 2)).toContain('Your last reply could not be used: the plan carries more than 6 updates.');
           expect(sentText(h, 2)).not.toContain(correction(4));
+          expect(sentText(h, 3)).toContain(correction(3));
           expect(h.review.writes).toEqual([]);
           expect(h.strategy.getReviewedThroughSequence()).toBeLessThan(reply.sequence);
           await h.fw.stop();
@@ -10249,6 +10374,41 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
             await h.fw.stop();
           }
         }, 120_000);
+
+        test('C5 idle: an unread page is corrected once, then read and written once', async () => {
+          const { h, reply, outcomes } = await ttlScene();
+          const searched = json({ action: 'lookup', summary: 's', candidates: ['topics'], queries: [{ text: 'topics' }], shows: [] });
+          h.scripted.completeReplies.push(searched, planTopics(h, 2),
+            json({ action: 'lookup', summary: 's', candidates: ['topics'], queries: [], shows: TOPICS.slice(0, 2) }), planTopics(h, 2));
+          await run(h, outcomes);
+          expect(outcomes).toEqual(['credited']);
+          expect(sentText(h, 2)).toContain('has not read with');
+          expect(h.review.writes.map((w) => w.id)).toEqual(TOPICS.slice(0, 2));
+          expect(h.strategy.getReviewedThroughSequence()).toBe(reply.sequence);
+          await h.fw.stop();
+        }, 90_000);
+
+        test('C5 idle: a refusal after a landed write is never corrected', async () => {
+          const { h, reply, outcomes } = await ttlScene();
+          const store = h.review.memory.write.bind(h.review.memory);
+          const dispatched: string[] = [];
+          h.review.memory.write = async (...args) => {
+            dispatched.push(args[0]);
+            if (dispatched.length === 2) {
+              throw new OkfyWriteRefusedError(args[4]!, 'E_FRONTMATTER: synthetic', { code: 'E_FRONTMATTER', message: 'E_FRONTMATTER: synthetic' });
+            }
+            return store(...args);
+          };
+          h.scripted.completeReplies.push(
+            json({ action: 'lookup', summary: 's', candidates: ['topics'], queries: [{ text: 'topics' }], shows: TOPICS.slice(0, 2) }),
+            planTopics(h, 2), planTopics(h, 2));
+          await run(h, outcomes);
+          expect(outcomes).toEqual(['write-refused']);
+          expect(dispatched).toEqual(TOPICS.slice(0, 2));
+          expect(reviewRequests(h)).toHaveLength(2);
+          expect(h.strategy.getReviewedThroughSequence()).toBeLessThan(reply.sequence);
+          await h.fw.stop();
+        }, 90_000);
 
         test('a no_change needs no search: credited with no correction round', async () => {
           const { h, reply, outcomes } = await ttlScene();
@@ -10610,7 +10770,7 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
         await h.fw.stop();
       }, 90_000);
 
-      test('move: a new ID that exists is corrected once; a new ID never read is refused', async () => {
+      test('move: a new ID that exists is corrected once, then a new ID never read; repeated, refused', async () => {
         const { h, reply } = await scene();
         const moved = storeMoves(h);
         const toKept = (): CompleteReply => () => text(JSON.stringify({
@@ -10621,9 +10781,9 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
           action: 'plan', summary: 'renamed', candidates: ['meetings'],
           updates: [{ path: OLD, mode: 'move', destination: 'notes/never-read', baseSha256: digest(h.review.noteBody(OLD)) }],
         }));
-        h.scripted.completeReplies.push(moveLookup, toKept(), unread());
+        h.scripted.completeReplies.push(moveLookup, toKept(), unread(), unread());
         await h.fw.maintenanceTick();
-        await until(() => reviewRequests(h).length === 3, 'the correction was not sent', 20_000);
+        await until(() => reviewRequests(h).length === 4, 'the corrections were not sent', 20_000);
         await h.fw.runUntilIdle();
         expect(sent(h, 2)).toContain('Your last reply could not be used: a page this plan moves is linked');
         expect(moved).toEqual([]);
@@ -12799,8 +12959,8 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
       expect(lateCorrectionText('invalid-decision-path-refused', 'shows-extension', 5)).toBe(
         'Your last reply could not be used: an entry of "shows" ends in a file extension ' +
         '(an ID has none: no ".md"). Nothing was read or written. ' + LATE_ID_RULE + ' Reply with only the JSON object ' +
-        'of your decision, as the protocol says: no prose, no Markdown fence, no tool call. 5 rounds left; ' +
-        'this is the only correction.');
+        'of your decision, as the protocol says: no prose, no Markdown fence, no tool call. 5 rounds left. ' +
+        'A pass corrects at most two different refusals: the same one again ends it.');
       expect(lateCorrectionText('invalid-decision-path-refused', undefined, 2)).toContain(
         'could not be used: a path or concept ID is not a canonical notes/ or core/ ID, or names dna/. Nothing was read');
       expect(lateCorrectionText('invalid-decision-no-json-object', undefined, 2)).toContain('could not be used: it held no complete JSON object. Nothing');
@@ -12866,19 +13026,20 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
         await idleTick(h, clock);
         expect(lateRequests(h)).toHaveLength(2);
 
-        // 2. (The same gap, offered again by the test.) A reply with no text: nothing to answer, no correction.
+        // 2. (The same gap, offered again by the test.) A reply with no text: one correction, then the pass fails.
         retry();
-        h.scripted.lateReplies.push(() => text(''));
+        h.scripted.lateReplies.push(() => text(''), () => text(''));
         await idleTick(h, clock);
-        expect(lateStatus(h).last).toEqual({ gap: gap.ordinal, outcome: 'failed', code: 'late-reply-empty' });
-        expect(lateRequests(h)).toHaveLength(3);
+        expect(lateStatus(h).last).toEqual({ gap: gap.ordinal, outcome: 'failed', code: 'late-reply-empty', corrected: 'reply-empty' });
+        expect(lateRequests(h)).toHaveLength(4);
 
         // 3. A plan that updates a note this pass searched for and never opened: refused before any write.
         retry();
-        h.scripted.lateReplies.push(QUERY_ONLY, planMeet(h, CORRECTED + 'History: Tuesdays, earlier.\n', { handoff: 'h' }));
+        const unread = planMeet(h, CORRECTED + 'History: Tuesdays, earlier.\n', { handoff: 'h' });
+        h.scripted.lateReplies.push(QUERY_ONLY, unread, unread);
         await idleTick(h, clock);
-        expect(lateStatus(h).last).toEqual({ gap: gap.ordinal, outcome: 'failed', code: 'late-plan-target-unread' });
-        expect(lateRequests(h)).toHaveLength(5);
+        expect(lateStatus(h).last).toEqual({ gap: gap.ordinal, outcome: 'failed', code: 'late-plan-target-unread', corrected: 'plan-target-unread' });
+        expect(lateRequests(h)).toHaveLength(7);
         expect([lateOps(h, 'query'), lateOps(h, 'show'), lateOps(h, 'write')]).toEqual([before.query + 1, before.show, before.write]);
       } finally {
         console.warn = warn;
@@ -12886,8 +13047,8 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
       const lines = warned.filter((line) => line.includes('v1 late Review'));
       expect(lines).toEqual([
         `[bundle-memory] v1 late Review of timeline entry ${gap.ordinal}: failed (late-${EXT}), after one correction (${EXT})`,
-        `[bundle-memory] v1 late Review of timeline entry ${gap.ordinal}: failed (late-reply-empty)`,
-        `[bundle-memory] v1 late Review of timeline entry ${gap.ordinal}: failed (late-plan-target-unread)`,
+        `[bundle-memory] v1 late Review of timeline entry ${gap.ordinal}: failed (late-reply-empty), after one correction (reply-empty)`,
+        `[bundle-memory] v1 late Review of timeline entry ${gap.ordinal}: failed (late-plan-target-unread), after one correction (plan-target-unread)`,
       ]);
       const said = lines.join('\n') + JSON.stringify(lateStatus(h));
       for (const word of ['private-id-marker', 'PRIVATEQUERY', 'meetings', '.md', 'weekly', 'Tuesdays']) expect(said).not.toContain(word);
@@ -14481,7 +14642,7 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
       const corrected = lateCorrectionText('invalid-decision-field-invalid', 'candidates[1]:302>300', 4);
       expect(corrected).toBe('Your last reply could not be used: its field candidates[1] is over its limit: 302 > 300. ' +
         'Nothing was read or written. Reply with only the JSON object of your decision, as the protocol says: ' +
-        'no prose, no Markdown fence, no tool call. 4 rounds left; this is the only correction.');
+        'no prose, no Markdown fence, no tool call. 4 rounds left. A pass corrects at most two different refusals: the same one again ends it.');
       expect(lateCorrectionText('invalid-decision-field-invalid', 'updates[0].evidence:type', 4)).toContain('could not be used: its field updates[0].evidence has the wrong type or is empty. Nothing');
       // A detail that is not of that form, and no detail, keep the general words.
       for (const detail of [undefined, 'x y', 'candidates[1]:302>300 and more', '<b>:1>2']) {
@@ -19267,7 +19428,7 @@ describe.if(HAS_SHARED_ROUND)('native Review: a credited no_change on truncated 
     cutShow(h, (id) => id === NOTE);
     const plan = json({ action: 'plan', summary: 's', candidates: ['Bo keeps Thursday'],
       updates: [{ path: NOTE, mode: 'update', content: 'Roster: Bo keeps Thursday.' }] });
-    h.scripted.completeReplies.push(json({ action: 'lookup', queries: [{ text: 'harbor roster' }], shows: [NOTE] }), plan);
+    h.scripted.completeReplies.push(json({ action: 'lookup', queries: [{ text: 'harbor roster' }], shows: [NOTE] }), plan, plan);
     await h.fw.maintenanceTick();
     expect(h.strategy.getReviewedThroughSequence()).toBe(0);
     expect(h.notices.find((n) => n.kind === REVIEW_PASS_FAILED_KIND)?.data).toMatchObject({ code: 'plan-target-truncated' });

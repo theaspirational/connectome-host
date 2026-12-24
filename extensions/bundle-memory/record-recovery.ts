@@ -16,7 +16,7 @@ import type { ReviewPrompts } from './review-prompts.js';
 import { locateDecisionObject, MAX_RBW_HANDOFF_CHARS, MAX_RBW_SOURCE_REFS, parseRbwHandoff } from './review-runner.js';
 import type { Sequence } from '@animalabs/context-manager';
 
-/** Model rounds of one pass: the reading of cut parts, one correction, the record. */
+/** Model rounds of one pass: the reading of cut parts, a correction, the record. */
 export const RECORD_ONLY_MAX_ROUNDS = 10;
 /** The stretch does not fit the ceiling, whatever the replies are: nothing was sent, and another try ends the same way. */
 export const RECORD_OVER_CEILING = 'record-over-ceiling';

@@ -163,7 +163,7 @@ const V1_LATE_CONTEXT_ROWS = 40;
 /** How a late Review ended (fixed words). Only `recorded` leaves a timeline entry. */
 export type V1LateReviewOutcome = 'recorded' | 'withdrawn' | 'failed' | 'write-unconfirmed' | 'source-too-large' | 'rows-missing' | 'route-unavailable';
 export interface V1LateReviewStatus {
-  /** `corrected`: the refusal (a fixed code) that this pass's one corrective round answered, when it used it. */
+  /** `corrected`: the refusals (fixed codes, comma-separated) this pass's corrective rounds answered, when it used any. */
   last: { gap: number; outcome: V1LateReviewOutcome; code?: string; corrected?: string } | null;
   /** Gaps this process will not try again (every outcome but `withdrawn` and `recorded` ends here too). */
   tried: number[];
@@ -2961,7 +2961,7 @@ export class BundleMemoryStrategy implements ContextStrategy {
                 : 'pass-failed';
     pressure.lastFailure = { reason: sent ? 'review-failed' : 'review-not-started', cause };
     const failedRound = outcome && !outcome.ok && outcome.nativeFailureRound ? `, round=${outcome.nativeFailureRound}` : '';
-    const corrected = outcome && !outcome.ok && outcome.nativeCorrection && GAP_CAUSE_RE.test(outcome.nativeCorrection)
+    const corrected = outcome && !outcome.ok && outcome.nativeCorrection?.split(',').every((code) => GAP_CAUSE_RE.test(code))
       ? `, correction=${outcome.nativeCorrection}` : '';
     console.warn(`[bundle-memory] v1 pressure attempt ${pressure.attempts}/${maxAttempts} ` +
       `${sent ? 'failed after a model round' : 'sent no model round'}: ${cause} ` +
@@ -5686,7 +5686,7 @@ export class BundleMemoryStrategy implements ContextStrategy {
     const gap = { ordinal: target.ordinal, fromSequence: target.fromSequence, throughSequence: target.throughSequence,
       fromAt: span.fromAt, throughAt: span.throughAt, rows: span.rows };
 
-    // The refusal this pass's one corrective round answered (a fixed code), once the pass has ended.
+    // The refusals this pass's corrective rounds answered (fixed codes), once the pass has ended.
     let corrected: string | undefined;
     const finish = (outcome: V1LateReviewOutcome, code?: string, again = false): void => {
       this.v1LateLast = { gap: gap.ordinal, outcome, ...(code ? { code } : {}), ...(corrected ? { corrected } : {}) };
@@ -5699,7 +5699,7 @@ export class BundleMemoryStrategy implements ContextStrategy {
       } else if (!again) this.v1LateTried.add(gap.ordinal);
       // Fixed words, codes and numbers only.
       const line = `[bundle-memory] v1 late Review of timeline entry ${gap.ordinal}: ${outcome}${code ? ` (${code})` : ''}` +
-        (corrected ? `, after one correction (${corrected})` : '');
+        (corrected ? `, after ${corrected.includes(',') ? 'two corrections' : 'one correction'} (${corrected})` : '');
       if (outcome === 'recorded') console.log(line);
       else console.warn(line);
     };

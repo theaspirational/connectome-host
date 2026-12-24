@@ -74,7 +74,8 @@ function count(value: unknown): number | undefined {
 export function nativeReviewPassSuffix(stage: NativeReviewPassStage): string {
   const token = (value: string | undefined) => value !== undefined && NATIVE_STAGE_TOKEN.test(value) ? value : undefined;
   const detail = token(stage.detail);
-  const correction = token(stage.correction);
+  // One or two correction codes, comma-separated.
+  const correction = stage.correction?.split(',').every((code) => token(code) !== undefined) ? stage.correction : undefined;
   const cause = token(stage.cause);
   const round = stage.round !== undefined && Number.isSafeInteger(stage.round) && stage.round > 0 ? stage.round : undefined;
   const pass = stage.pass !== undefined && Number.isSafeInteger(stage.pass) && stage.pass > 0 ? stage.pass : undefined;

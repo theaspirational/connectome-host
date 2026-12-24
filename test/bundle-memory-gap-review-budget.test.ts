@@ -180,6 +180,46 @@ const create = JSON.stringify({ action: 'plan', summary: 'added', candidates: ['
 /** The rest of the long message, as the last results in the request name it. */
 const nextRef = (sent: string): string | undefined => /next\W+(s\d+\.\d+@\d+)/.exec(sent.slice(sent.lastIndexOf('remainingRounds')))?.[1];
 
+describe('late Gap Review C5: two distinct zero-effect corrections a pass', () => {
+  const candidates = JSON.stringify({ action: 'no_change', summary: 's', candidates: ['meetings'] });
+  const run = (replies: Reply[]) => late({ room: 100_000, mode: 'off', replies });
+
+  test('an empty reply is corrected once; a second one ends the pass', async () => {
+    const once = await run(['', noChange]);
+    expect(once.result).toMatchObject({ ok: true, lateCorrection: 'reply-empty' });
+    const twice = await run(['', '', noChange]);
+    expect(twice.result).toMatchObject({ ok: false, lateFailureCode: 'late-reply-empty', lateCorrection: 'reply-empty' });
+    expect(twice.wire).toHaveLength(2);
+  });
+
+  test('candidates without a search, then an unread page: both corrected, then written once', async () => {
+    const r = await run([candidates, lookup([]), add('notes/a', 300), lookup(['notes/a']), add('notes/a', 300)]);
+    expect(r.result).toMatchObject({ ok: true, lateCorrection: 'candidate-search-required,plan-target-unread' });
+    expect(r.writes).toEqual(['write notes/a']);
+    expect(r.wire).toHaveLength(5);
+  });
+
+  test('the same cause again ends the pass: other fields, and the plan form of a missing search', async () => {
+    const fields = await run([JSON.stringify({ action: 'lookup', queries: [{ text: 7 }] }),
+      JSON.stringify({ action: 'lookup', candidates: [7], queries: [{ text: 'meetings' }] }), noChange]);
+    expect(fields.result).toMatchObject({ ok: false, lateFailureCode: 'late-invalid-decision-field-invalid/candidates[0]:type' });
+    expect(fields.wire).toHaveLength(2);
+    const search = await run([candidates, add('notes/a', 300), noChange]);
+    expect(search.result).toMatchObject({ ok: false, lateCorrection: 'candidate-search-required' });
+    expect([search.wire.length, search.writes]).toEqual([2, []]);
+    const unread = await run([lookup([]), add('notes/a', 300), add('notes/a', 300), noChange]);
+    expect(unread.result).toMatchObject({ ok: false, lateFailureCode: 'late-plan-target-unread', lateCorrection: 'plan-target-unread' });
+    expect([unread.wire.length, unread.writes]).toEqual([3, []]);
+  });
+
+  test('a third different cause is not corrected', async () => {
+    const r = await run(['nothing', '', candidates, noChange]);
+    expect(r.result).toMatchObject({ ok: false, lateFailureCode: 'late-candidate-search-required',
+      lateCorrection: 'invalid-decision-no-json-object,reply-empty' });
+    expect(r.wire).toHaveLength(3);
+  });
+});
+
 describe('late Gap Review: the ceiling of its own route', () => {
   test('resolveLateCeiling: the smaller of the configured ceiling and the window known for that route; another route never gets the agent\'s limit for want of its own', () => {
     const own = { agentRoute: false, configuredLimitTokens: 70_000 };

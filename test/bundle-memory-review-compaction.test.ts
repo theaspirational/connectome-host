@@ -525,7 +525,7 @@ describe('nativeReview.compaction: an early crossing', () => {
     const ceiling = await firstRequestTokens() + OUTPUT + 3_100;
     const s = setup({}, SIZE);
     const toolUse = { type: 'tool_use', id: 't1', name: 'memory--okfy_show', input: {} } as unknown as ContentBlock;
-    const inner = scripted([show('notes/a'), show('notes/b'), show('notes/c'), update('notes/a')]);
+    const inner = scripted([show('notes/a'), show('notes/b'), show('notes/c'), update('notes/a'), update('notes/a')]);
     let rounds = 0;
     const send = (async (tail: readonly NormalizedMessage[], consume: never) => {
       // Round 2 answers the results of notes/a with a tool call: its correction joins those results.
@@ -533,7 +533,7 @@ describe('nativeReview.compaction: an early crossing', () => {
       return inner.send(tail, consume);
     }) as unknown as PrivateRoundSend;
     const result = await run(s, early(send, ceiling, keep2(frameworkFold(), { maxCompactions: 8 })));
-    expect(result).toMatchObject({ ok: false, nativeCorrection: 'tool-call-refused', nativeFailureCode: 'plan-read-evicted' });
+    expect(result).toMatchObject({ ok: false, nativeCorrection: 'tool-call-refused,plan-read-evicted', nativeFailureCode: 'plan-read-evicted' });
     expect(compactionsOf(result)!.flatMap((c) => c.evicted)).toContain('notes/a');
     expect(s.fake.calls.some((c) => c.op === 'write')).toBe(false);
   }, 30_000);

@@ -29,13 +29,20 @@ export interface ReviewPromptSpec {
 export const MAX_REVIEW_PROMPT_CHARS = 20_000;
 
 const P = '\n\n';
-const ROUNDS_LEFT = '{roundsLeft} rounds left; this is the only correction.';
+const ROUNDS_LEFT = '{roundsLeft} rounds left. A pass corrects at most two different refusals: the same one again ends it.';
 const REPLY_JSON = 'Reply with only the JSON object of your decision';
 const NO_PROSE = 'no prose, no Markdown fence, no tool call.';
 /** How every correction opens: what the reply was refused for (the code is for the Host's log, not the model). */
 const COULD_NOT = 'Your last reply could not be used: ';
 
 const CORRECTION_WHY: Readonly<Record<string, string>> = {
+  'reply-empty': 'it held no text',
+  'plan-target-unread':
+    'it changes, replaces with, or creates in core/ a page this pass has not read with "shows": read it with a "lookup" ' +
+    'first, then decide again, or leave it out (a page "shows" returns as absent is created, not updated)',
+  'plan-target-truncated':
+    'it replaces, deletes or moves a page that "shows" returned cut short, which would lose the rest: leave that page ' +
+    'as it is (another "shows" returns the same cut)',
   'invalid-decision-no-json-object': 'it held no complete JSON object',
   'invalid-decision-multiple-decisions':
     'it held more than one differing decision object (or repeated a key), and the Host does not choose between them',
