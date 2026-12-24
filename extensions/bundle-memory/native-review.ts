@@ -31,9 +31,11 @@
  * pending guard or receipt work, a changed injection to store, an observing
  * hook server), the pass is not started: no preview stand-in is sent.
  *
- * Budget: every figure is measured over the assembled request itself with the
- * pinned context-manager `defaultTokenEstimator` (an estimate of the request
- * text, not provider tokenization). No figure is derived from a row count.
+ * Budget: every figure is measured over the assembled request itself: at
+ * context-manager's price (estimateNativeRequestTokens), or, where the
+ * request opens with the last ordinary one unchanged (request-prefix.ts,
+ * v1AutoStart), the input the provider reported for that one and
+ * context-manager's price of the messages after it.
  * The response reserve is never below the request's own response allowance
  * (`maxTokens`), which the pass sends unchanged. That is planning headroom,
  * not a guaranteed cap: the Codex subscription serializer strips
@@ -42,10 +44,16 @@
 import { DEFAULT_REVIEW_PROMPTS, type ReviewPrompts } from './review-prompts.js';
 import { createHash } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
-import { CompressionWithdrawn, defaultTokenEstimator, type CompileProvenance, type Sequence, type StoredMessage } from '@animalabs/context-manager';
+import { CompressionWithdrawn, type CompileProvenance, type MessageStoreView, type Sequence, type StoredMessage } from '@animalabs/context-manager';
 import {
   DEFAULT_RETRY_CONFIG,
-  type ContentBlock, type MembraneConfig, type NormalizedMessage, type NormalizedRequest, type NormalizedResponse, type RoundReport,
+  OPENAI_RESPONSES_ITEMS_METADATA_KEY,
+  type ContentBlock,
+  type MembraneConfig,
+  type NormalizedMessage,
+  type NormalizedRequest,
+  type NormalizedResponse,
+  type RoundReport,
   type YieldingStream,
 } from '@animalabs/membrane';
 import { classifyFailure, membraneRetrySettings, retryDecision, type RetrySettings } from '@animalabs/membrane/retry';
@@ -119,24 +127,98 @@ export function resolveNativeCeiling(
   };
 }
 
-function textOf(system: unknown): string {
-  if (typeof system === 'string') return system;
-  return system === undefined || system === null ? '' : JSON.stringify(system);
-}
+/** What context-manager's store gives the estimate: its price of content blocks, and the rows holding AF's stamps. */
+export type RequestPricer = Pick<MessageStoreView, 'estimateTokens' | 'getAll'>;
 
 /**
- * Estimated input tokens of an assembled request: system text, tool
- * declarations and every message as serialized JSON, each through the pinned
- * context-manager estimator (prose or dense rate by content).
+ * Estimated input tokens of an assembled request at context-manager's own
+ * price, the one its store gives every row (`MessageStoreView.estimateTokens`,
+ * calibration included). The Host has no rate of its own. The system text and
+ * the tool list are the two text blocks context-manager's
+ * `requestOverheadContent` makes of them; that function is not exported, so
+ * the blocks are made here and priced there.
+ *
+ * What context-manager gives nothing for (a provider item carried as empty
+ * text, a block type it does not know, imported provider items) is priced as
+ * the text of its JSON, as it prices a tool list (unpricedTokens).
+ *
+ * `stored` is storedReasoning's lookup, which walks the whole history. A
+ * caller that prices many messages against one store state in one go makes it
+ * once and passes it; it is never kept beyond that, as a row may be edited.
  */
-export function estimateNativeRequestTokens(request: Pick<NormalizedRequest, 'system' | 'tools' | 'messages'>): number {
-  let tokens = defaultTokenEstimator(textOf(request.system));
-  if (request.tools && request.tools.length > 0) tokens += defaultTokenEstimator(JSON.stringify(request.tools));
-  for (const message of request.messages) tokens += defaultTokenEstimator(JSON.stringify(message));
+export function estimateNativeRequestTokens(
+  request: Readonly<Partial<Pick<NormalizedRequest, 'system' | 'tools' | 'messages'>>>,
+  store: RequestPricer,
+  stored: ReadonlyMap<string, ContentBlock> = storedReasoning(request.messages ?? [], store),
+): number {
+  const messages = request.messages ?? [];
+  const beside: ContentBlock[] = [];
+  if (request.system) beside.push({ type: 'text', text: request.system });
+  if (request.tools && request.tools.length > 0) beside.push({ type: 'text', text: JSON.stringify(request.tools) });
+  let tokens = priceOf(beside, store);
+  for (const message of messages) {
+    const content = message.content.map((block) => stored.get(reasoningCarrier(block) ?? '') ?? block);
+    const priced = content.reduce((sum, block) => sum + unpricedTokens(block, store), priceOf(content, store));
+    // Provider items imported with a message stand in for its content on a Responses route.
+    const imported = message.metadata?.[OPENAI_RESPONSES_ITEMS_METADATA_KEY];
+    tokens += Array.isArray(imported) ? Math.max(priced, jsonPrice(imported, store)) : priced;
+  }
   return tokens;
 }
 
-export type RequestTokenEstimator = (request: Pick<NormalizedRequest, 'system' | 'tools' | 'messages'>) => number;
+function priceOf(content: ContentBlock[], store: RequestPricer): number {
+  return content.length > 0 ? store.estimateTokens({ content } as unknown as StoredMessage) : 0;
+}
+
+function jsonPrice(value: unknown, store: RequestPricer): number {
+  return priceOf([{ type: 'text', text: JSON.stringify(value) }], store);
+}
+
+/**
+ * The price of what context-manager counts as nothing in `block` (its parts,
+ * for a tool result) though it is sent. A result whose content is neither text
+ * nor a list of blocks (a bare object) breaks the block's type, and
+ * context-manager stores none, but membrane sends one that a request holds,
+ * as its JSON on the OpenAI routes. context-manager prices it at 0 and exports
+ * no mend for it, so its store is asked for the price of the same result with
+ * that JSON as its text: context-manager's own rate for a text result.
+ */
+function unpricedTokens(block: ContentBlock, store: RequestPricer): number {
+  if (block.type === 'tool_result') {
+    const content: unknown = block.content;
+    if (Array.isArray(content)) return content.reduce<number>((sum, part) => sum + unpricedTokens(part, store), 0);
+    return content == null || typeof content === 'string' ? 0
+      : priceOf([{ ...block, content: JSON.stringify(content) }], store);
+  }
+  const empty = block.type === 'text' && block.text === '' && !(block as { rawItem?: unknown }).rawItem;
+  return empty || priceOf([block], store) > 0 ? 0 : jsonPrice(block, store);
+}
+
+/** The provider's opaque string that names one reasoning block, whichever copy holds it. */
+function reasoningCarrier(block: ContentBlock): string | undefined {
+  const carrier = block.type === 'redacted_thinking' ? (block as { data?: unknown }).data
+    : block.type === 'thinking' ? (block as { signature?: unknown }).signature : undefined;
+  return typeof carrier === 'string' && carrier !== '' ? carrier : undefined;
+}
+
+/**
+ * The stored blocks of the reasoning `messages` replay, by carrier. AF stamps
+ * the stored block with the tokens its call was billed and leaves the stamp
+ * out of the request; context-manager's price of the row is the stamped one.
+ */
+export function storedReasoning(messages: readonly NormalizedMessage[], store: RequestPricer): ReadonlyMap<string, ContentBlock> {
+  const found = new Map<string, ContentBlock>();
+  if (!messages.some((message) => message.content.some((block) => reasoningCarrier(block) !== undefined))) return found;
+  for (const row of store.getAll()) {
+    for (const block of row.content) {
+      const carrier = reasoningCarrier(block);
+      if (carrier !== undefined) found.set(carrier, block);
+    }
+  }
+  return found;
+}
+
+export type RequestTokenEstimator = (request: Readonly<Partial<NormalizedRequest>>) => number;
 
 function excerpt(content: readonly ContentBlock[]): string {
   for (const block of content) {
@@ -1312,7 +1394,7 @@ function ownSignedReasoningOmittedVisible(
 }
 
 /** JSON with object keys sorted at every depth; throws on a value JSON can't carry. */
-function canonicalJson(value: unknown): string {
+export function canonicalJson(value: unknown): string {
   if (value === null || typeof value === 'string' || typeof value === 'boolean') return JSON.stringify(value);
   if (typeof value === 'number') {
     if (!Number.isFinite(value)) throw new TypeError('non-finite number');

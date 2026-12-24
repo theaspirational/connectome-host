@@ -63,7 +63,7 @@ export {
  * `openPrivateMainRound`: the shared assembly and round opener an ordinary
  * turn uses), with one Host-owned Review suffix and the private lookup
  * dialogue appended. On an AF without that seam the pass declines. Every budget figure is in tokens of the assembled request,
- * measured with the pinned context-manager estimator over the request itself.
+ * measured over the request itself at context-manager's price, or on the last ordinary provider reading (v1AutoStart).
  */
 export interface NativeReviewConfig {
   /** Headless Haiku Pilot only: once, after two committed ordinary exchanges. */
@@ -540,10 +540,21 @@ export interface NativeReviewConfig {
    * The size measured, for this start and for ordinary admission: the last
    * ordinary provider call's reported input (fresh + cache write + cache
    * read, as AF reports it per call through `reportRealInputTokens`) plus the
-   * estimate of rows stored since that call's request, as long as that
-   * reading belongs to the current window (same anchor and branch). Before
-   * any such reading (a new window, a restart) the assembled request's
-   * estimate is used.
+   * estimate of the messages after that call's request, where the request
+   * measured opens with that one unchanged: same window, route, model,
+   * settings, system and tools in order, and every message or wire item.
+   * Otherwise (a new window, a restart, an edited row, input held out of the
+   * call, no reported usage, a route whose usage convention is not declared, a
+   * tool loop's later call on a route other than OpenAI Responses) the
+   * assembled request's estimate is used. The pass's rounds are measured
+   * the same way, on the reading held when it opened.
+   *
+   * So after a Claude turn that called a tool, the next start and any Review
+   * before it are measured wholly at context-manager's price: the turn's last
+   * call reports its input, but the messages of that call are not shown to
+   * the guard, and an earlier call's reading does not stand in for it. The
+   * next turn's opening call gives a reading again, which holds if that turn
+   * calls no tool.
    *
    * Ordinary admission (with an AF that asks a strategy's
    * `admitAssembledRequest`): an ordinary turn start measured over

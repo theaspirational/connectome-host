@@ -3,8 +3,8 @@
  * text in the next private round, before any write; the Review decides again on it. Bounded by rounds, by what the
  * pass may read of its source and by the ceiling. Fictional rows, mock model and mock store only.
  */
-import './bundle-memory-host.js';
-import { afterEach, describe, expect, test } from 'bun:test';
+import { scratchPricer } from './bundle-memory-host.js';
+import { afterAll, afterEach, describe, expect, test } from 'bun:test';
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -15,12 +15,15 @@ import { readDnaManifest } from '../extensions/bundle-memory/dna-manifest.js';
 import { resolveBundleMemoryConfig } from '../extensions/bundle-memory/index.js';
 import { LATE_REVIEW_ASSISTANT_PARTICIPANT, lateFoldComplete } from '../extensions/bundle-memory/late-budget.js';
 import { buildLateTranscript, LateSourceReader } from '../extensions/bundle-memory/late-transcript.js';
-import { estimateNativeRequestTokens, NATIVE_REVIEW_HOST_PARTICIPANT } from '../extensions/bundle-memory/native-review.js';
+import { NATIVE_REVIEW_HOST_PARTICIPANT } from '../extensions/bundle-memory/native-review.js';
 import { digest, type ReviewMemory } from '../extensions/bundle-memory/okfy.js';
 import { DEFAULT_REVIEW_PROMPTS } from '../extensions/bundle-memory/review-prompts.js';
 import { detectPrivateTailCompactor, privateTailFold, type NativeReviewCompaction } from '../extensions/bundle-memory/review-compaction.js';
 import { MAX_LATE_AUTO_READS, MAX_RBW_EVIDENCE_ROWS, runMemoryReview } from '../extensions/bundle-memory/review-runner.js';
 
+// These passes have no Host: the price is that of a context-manager store of their own.
+const { estimate: estimateRequest, close } = scratchPricer();
+afterAll(close);
 const dirs: string[] = [];
 afterEach(() => { for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true }); });
 
@@ -105,7 +108,7 @@ async function late(scene: Scene) {
   let ceiling = Number.POSITIVE_INFINITY;
   const membrane = {
     async complete(request: NormalizedRequest) {
-      const tokens = estimateNativeRequestTokens(request) + RESERVE;
+      const tokens = estimateRequest(request) + RESERVE;
       if (probed === 0) { probed = tokens; throw new Error('probe'); }
       expect(tokens).toBeLessThanOrEqual(ceiling);
       const wire = JSON.stringify(request.messages);
@@ -130,7 +133,7 @@ async function late(scene: Scene) {
     writeJournal: { save() {} },
     lateSource: reader,
     late: { transcript: source.text, maxTokens: RESERVE, signal: abort.signal, ceilingTokens, outputReserveTokens: RESERVE,
-      estimateRequestTokens: estimateNativeRequestTokens, ...(compaction ? { compaction } : {}) },
+      estimateRequestTokens: estimateRequest, ...(compaction ? { compaction } : {}) },
   });
   await pass(10_000_000);
   ceiling = probed + (scene.room ?? 200_000);
@@ -141,7 +144,7 @@ async function late(scene: Scene) {
     compactor,
     pass: {
       base: { messages: [], assistantParticipant: LATE_REVIEW_ASSISTANT_PARTICIPANT, config: { model: 'late-model', maxTokens: RESERVE } },
-      complete: lateFoldComplete({ membrane, signal: abort.signal, ceilingTokens: ceiling, estimateRequestTokens: estimateNativeRequestTokens, proceed: () => true }),
+      complete: lateFoldComplete({ membrane, signal: abort.signal, ceilingTokens: ceiling, estimateRequestTokens: estimateRequest, proceed: () => true }),
     },
     roundParticipant: LATE_REVIEW_ASSISTANT_PARTICIPANT, noteParticipant: NATIVE_REVIEW_HOST_PARTICIPANT, windowTokens: ceiling, prompts: DEFAULT_REVIEW_PROMPTS,
   });
@@ -585,14 +588,16 @@ describe('late Gap Review: text the Review asked for itself, beside text the Hos
   // The refused 35 rows fold away, whole, the lookup that carried the first exchange's text; the corrected plan names
   // it and an unread one. The text is the result of the call named, or the input of the call whose result is named last.
   const over = Array.from({ length: 33 }, (_, i) => 6 + i);
-  for (const [keepRecentRounds, room, supplies] of [
+  for (const [keepRecentRounds, roomOf, supplies] of [
     [1, 9_000, null], [1, 14_000, [['s5.0'], ['A', 's5.0']]],
-    // With no round kept the first text the Host supplies is folded away before it is sent.
-    [0, 11_000, [['A', 's5.0']]],
-  ] as Array<[number, number, string[][] | null]>) for (const [side, block, exchanged, evidence] of [
-    ['the result of the call named', 's3.0', exchange(2, hidden(8_000)), [2, 4]],
-    ['the input of the call whose result is named, after the other row', 's2.0', exchange(2, 'ok', { note: hidden(20_000) }), [4, 3]],
+    // With no round kept the first text the Host supplies is folded away before it is sent. Only a room where that
+    // fold falls there shows it, some 700 tokens wide and not the same for both texts at context-manager's price.
+    [0, null, [['A', 's5.0']]],
+  ] as Array<[number, number | null, string[][] | null]>) for (const [side, block, exchanged, evidence, unkept] of [
+    ['the result of the call named', 's3.0', exchange(2, hidden(8_000)), [2, 4], 9_850],
+    ['the input of the call whose result is named, after the other row', 's2.0', exchange(2, 'ok', { note: hidden(20_000) }), [4, 3], 11_000],
   ] as const) {
+    const room = roomOf ?? unkept;
     test(`35 rows named: the correction folds away what the Review had read, ${side}, then the Host reads on for another row; ${keepRecentRounds} kept, room ${room}: ${supplies ? 'both are supplied together, and only then written' : 'not written'}`, async () => {
       const supplied: string[][] = [];
       const step = decide([...evidence], []) as (h: string, a: string) => string;

@@ -4,8 +4,8 @@
  * installed agent-framework and context-manager, its opening message never; what a fold removes unseen is unread.
  * Requests are recorded as the provider adapter is handed them. Mock transport only.
  */
-import './bundle-memory-host.js';
-import { afterEach, describe, expect, test } from 'bun:test';
+import { scratchPricer } from './bundle-memory-host.js';
+import { afterAll, afterEach, describe, expect, test } from 'bun:test';
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -20,7 +20,7 @@ import {
   LATE_REVIEW_ASSISTANT_PARTICIPANT, lateFoldComplete, lateRouteWindowTokens, resolveLateCeiling,
 } from '../extensions/bundle-memory/late-budget.js';
 import { buildLateTranscript, LateSourceReader, type LateSourcePage } from '../extensions/bundle-memory/late-transcript.js';
-import { estimateNativeRequestTokens, NATIVE_REVIEW_HOST_PARTICIPANT, resolveNativeCeiling } from '../extensions/bundle-memory/native-review.js';
+import { NATIVE_REVIEW_HOST_PARTICIPANT, resolveNativeCeiling } from '../extensions/bundle-memory/native-review.js';
 import { digest, type ReviewMemory } from '../extensions/bundle-memory/okfy.js';
 import { DEFAULT_REVIEW_PROMPTS } from '../extensions/bundle-memory/review-prompts.js';
 import {
@@ -28,6 +28,9 @@ import {
 } from '../extensions/bundle-memory/review-compaction.js';
 import { runMemoryReview, type MemoryReviewFailure, type MemoryReviewOutcome } from '../extensions/bundle-memory/review-runner.js';
 
+// These passes have no Host: the price is that of a context-manager store of their own.
+const { estimate: estimateRequest, close } = scratchPricer();
+afterAll(close);
 const dirs: string[] = [];
 afterEach(() => { for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true }); });
 
@@ -121,7 +124,7 @@ async function late(scene: Scene) {
   const inner = new Membrane(adapter, { formatter: new NativeFormatter(), retry: { maxRetries: 0 } } as ConstructorParameters<typeof Membrane>[1]);
   const membrane = {
     complete(request: NormalizedRequest, options?: { signal?: AbortSignal }) {
-      measured.push(estimateNativeRequestTokens(request) + (request.config.maxTokens ?? 0));
+      measured.push(estimateRequest(request) + (request.config.maxTokens ?? 0));
       return inner.complete(request, options);
     },
   } as unknown as Membrane;
@@ -131,13 +134,13 @@ async function late(scene: Scene) {
   const abort = scene.abort ?? new AbortController();
   const pass = (ceilingTokens: number, compaction?: NativeReviewCompaction, probe = false) => runMemoryReview(coordinator, {
     messages: rows, reviewedThroughSequence: 0, model: 'late-model', estimateTokens: () => 10,
-    membrane: probe ? { complete: async (r: NormalizedRequest) => { first = estimateNativeRequestTokens(r) + RESERVE; throw new Error('probe'); } } as unknown as Membrane : membrane,
+    membrane: probe ? { complete: async (r: NormalizedRequest) => { first = estimateRequest(r) + RESERVE; throw new Error('probe'); } } as unknown as Membrane : membrane,
     revalidateBeforeRead: () => (abort.signal.aborted ? { ok: false, withdrawn: true, code: 'ordinary-priority' } : { ok: true }),
     revalidateBeforeWrite: () => ({ ok: true }),
     writeJournal: { save() {} },
     lateSource: reader,
     late: { transcript: source.text, maxTokens: RESERVE, signal: abort.signal, ceilingTokens, outputReserveTokens: RESERVE,
-      estimateRequestTokens: estimateNativeRequestTokens, ...(compaction ? { compaction } : {}) },
+      estimateRequestTokens: estimateRequest, ...(compaction ? { compaction } : {}) },
   });
   await pass(10_000_000, undefined, true);
   const ceiling = first + scene.room;
@@ -149,7 +152,7 @@ async function late(scene: Scene) {
     compactor,
     pass: {
       base: { messages: [], assistantParticipant: LATE_REVIEW_ASSISTANT_PARTICIPANT, config: { model: 'late-model', maxTokens: RESERVE } },
-      complete: lateFoldComplete({ membrane, signal: abort.signal, ceilingTokens: ceiling, estimateRequestTokens: estimateNativeRequestTokens, proceed: () => true }),
+      complete: lateFoldComplete({ membrane, signal: abort.signal, ceilingTokens: ceiling, estimateRequestTokens: estimateRequest, proceed: () => true }),
     },
     roundParticipant: LATE_REVIEW_ASSISTANT_PARTICIPANT, noteParticipant: NATIVE_REVIEW_HOST_PARTICIPANT, windowTokens: ceiling, prompts: DEFAULT_REVIEW_PROMPTS,
   });
@@ -573,7 +576,7 @@ describe('late Gap Review: summaries, cancellation and refusals', () => {
     let sent = 0;
     const membrane = { complete: async () => { sent++; return {}; } } as unknown as Membrane;
     const request = { messages: [{ participant: 'x', content: [{ type: 'text', text: filler(5_000) }] }], config: { model: 'm', maxTokens: 10 } } as NormalizedRequest;
-    const base = { membrane, signal: new AbortController().signal, estimateRequestTokens: estimateNativeRequestTokens };
+    const base = { membrane, signal: new AbortController().signal, estimateRequestTokens: estimateRequest };
     await expect(lateFoldComplete({ ...base, ceilingTokens: 100, proceed: () => true })(request)).rejects.toMatchObject({ type: 'context_length' });
     await expect(lateFoldComplete({ ...base, ceilingTokens: 10_000, proceed: () => false })(request)).rejects.toMatchObject({ name: 'AbortError' });
     expect(sent).toBe(0);

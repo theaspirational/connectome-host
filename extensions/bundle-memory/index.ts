@@ -122,7 +122,7 @@ export function register(api: ExtensionApi, rawConfig: Record<string, unknown>):
     for (const [kind, homeClass] of memoryReviewHomeClasses()) api.registerNoticeHomeClass(kind, homeClass);
   }
 
-  api.registerRequestGuard(raw => coordinator.assertProviderPack(raw));
+  api.registerRequestGuard((raw, normalized) => coordinator.assertProviderPack(raw, normalized));
   api.registerRequestGuard(refuseReviewRoundWithoutItsImages);
   api.registerStrategy('bundle-memory', (ctx) => {
     // Allow strategy-level overrides (maxMessageTokens)
@@ -142,6 +142,8 @@ export function register(api: ExtensionApi, rawConfig: Record<string, unknown>):
     reviewServer = config;
     coordinator.historySearchAvailable = Boolean(recipe.modules?.history);
     coordinator.reviewRetry = recipe.agent.retry as typeof coordinator.reviewRetry;
+    // The host's own default where the recipe names none (resolveProvider).
+    coordinator.provider = recipe.agent.provider ?? 'anthropic';
     const webui = recipe.modules?.webui as { basicAuth?: { username?: unknown } | null } | undefined;
     operatorName = typeof webui === 'object' && webui !== null && typeof webui.basicAuth?.username === 'string'
       ? webui.basicAuth.username : undefined;

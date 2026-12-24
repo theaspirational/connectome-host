@@ -13,7 +13,6 @@ import { Membrane, type ProviderAdapter, type ProviderRequest, type ProviderResp
 import { BundleMemoryCoordinator } from '../extensions/bundle-memory/coordinator.js';
 import { readDnaManifest } from '../extensions/bundle-memory/dna-manifest.js';
 import { BundleMemoryModule } from '../extensions/bundle-memory/module.js';
-import { estimateNativeRequestTokens } from '../extensions/bundle-memory/native-review.js';
 import { openReviewMemory, publicationScratchPath } from '../extensions/bundle-memory/okfy.js';
 import type { PublicationAttempt } from '../extensions/bundle-memory/publication-journal.js';
 import { BundleMemoryStrategy } from '../extensions/bundle-memory/strategy.js';
@@ -83,6 +82,8 @@ class Scripted implements ProviderAdapter, DeclaresPrivateCompletionEvidence {
   readonly plans: string[] = [];
   ordinary = 0;
   normalized: unknown = null;
+  /** The Host's own price of a request, once the Host is made. */
+  estimate: (request: never) => number = () => 10;
   [PRIVATE_COMPLETION_EVIDENCE](response: ProviderResponse): PrivateCompletionEvidence | undefined {
     return typeof response.providerStopReason === 'string' ? { protocol: 'anthropic-messages', token: response.providerStopReason } : undefined;
   }
@@ -101,7 +102,7 @@ class Scripted implements ProviderAdapter, DeclaresPrivateCompletionEvidence {
   }
   private answer(request: ProviderRequest, reply: string): ProviderResponse {
     return { content: [{ type: 'text', text: reply }], stopReason: 'end_turn', providerStopReason: 'end_turn',
-      usage: { inputTokens: this.normalized ? estimateNativeRequestTokens(this.normalized as never) : 10, outputTokens: 10 }, model: request.model, rawRequest: request, raw: {} };
+      usage: { inputTokens: this.normalized ? this.estimate(this.normalized as never) : 10, outputTokens: 10 }, model: request.model, rawRequest: request, raw: {} };
   }
   /** One Review that creates these pages: its read of them, then its plan. */
   creates(...ids: string[]): void {
@@ -136,7 +137,10 @@ async function boot(nativeReview: Record<string, unknown> = {}) {
   };
   const recipe = validateRecipe({ name: 'scratch-loss', agent: { name: AGENT, model: MODEL, provider: 'anthropic', systemPrompt: '', clock: false } });
   const adapter = new Scripted();
-  const guards = extensionRequestHooks({ requestGuards: [raw => coordinator.assertProviderPack(raw)] }) as
+  adapter.estimate = request => (strategy as unknown as { nativeRequestEstimator: (r: never) => number }).nativeRequestEstimator(request);
+  // As the extension sets it at tool isolation from the recipe's provider.
+  coordinator.provider = 'anthropic';
+  const guards = extensionRequestHooks({ requestGuards: [(raw, normalized) => coordinator.assertProviderPack(raw, normalized)] }) as
     { hooks: { beforeRequest(normalized: unknown, formatted: unknown): void } };
   const membrane = new Membrane(new LoggingProviderAdapter(adapter, join(root, 'calls.jsonl')), {
     hooks: { beforeRequest(normalized: unknown, formatted: unknown) { adapter.normalized = normalized; return guards.hooks.beforeRequest(normalized, formatted); } } as never,

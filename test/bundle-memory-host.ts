@@ -7,6 +7,12 @@
  * this host's own private provider attempts (ExtensionApi.usePrivateProviderAttempts),
  * as it does when the host loads it.
  */
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { JsStore } from '@animalabs/chronicle';
+import { MessageStore } from '@animalabs/context-manager';
+import { estimateNativeRequestTokens, type RequestTokenEstimator } from '../extensions/bundle-memory/native-review.js';
 import { bindHostPrivateAttempts } from '../extensions/bundle-memory/host-private-attempts.js';
 import { bundleMemoryRecipeFault, isBundleMemoryExtensionEntry } from '../extensions/bundle-memory/recipe-checks.js';
 import {
@@ -110,6 +116,29 @@ export function bundleMemoryNotices(): { webNotices: Map<string, WebNoticeRender
   register(api, { bundlePath: '/tmp/bundle', dnaSha256: 'b'.repeat(64), readBeforeWrite: { enabled: true },
     nativeReview: { enabled: true, v1Window: true, v1AutoStart: true } });
   return { webNotices, homeClasses };
+}
+
+/** The tool isolation and the strategy factory the extension's register() gives the host for `config`. */
+export function loadExtensionApi(config: Record<string, unknown>) {
+  let isolate: Parameters<ExtensionApiCopy['registerToolIsolation']>[0] | undefined;
+  let strategy: Parameters<ExtensionApiCopy['registerStrategy']>[1] | undefined;
+  register({
+    registerRequestGuard() {}, registerToolIsolation(fn) { isolate = fn; }, registerRecipeValidator() {},
+    registerStrategy(_type, factory) { strategy = factory; }, registerModule() {}, registerWebRoute() {}, registerWebNotice() {},
+  }, config);
+  return { isolate: isolate!, strategy: strategy! };
+}
+
+/** The Host's price of a request over an empty context-manager store, for a pass run without a Host. */
+export function scratchPricer(): { estimate: RequestTokenEstimator; close(): void } {
+  const dir = mkdtempSync(join(tmpdir(), 'bm-pricer-'));
+  const chronicle = JsStore.openOrCreate({ path: join(dir, 'store') });
+  MessageStore.register(chronicle);
+  const store = new MessageStore(chronicle).createView();
+  return {
+    estimate: (request) => estimateNativeRequestTokens(request, store),
+    close: () => { chronicle.close(); rmSync(dir, { recursive: true, force: true }); },
+  };
 }
 
 /**

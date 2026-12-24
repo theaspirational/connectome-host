@@ -5,7 +5,7 @@
 // the wire capture, the stock CodexSubscriptionAdapter over an in-memory
 // capturing fetch with synthetic credentials. No network, provider,
 // credentials or Zulip.
-import { holdRoutes } from './bundle-memory-host.js';
+import { holdRoutes, scratchPricer } from './bundle-memory-host.js';
 import { afterEach, describe, expect, test } from 'bun:test';
 import { appendFileSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
@@ -20,11 +20,12 @@ import {
 } from '@animalabs/agent-framework';
 import * as afExports from '@animalabs/agent-framework';
 import { JsStore } from '@animalabs/chronicle';
-import type { StoredMessage } from '@animalabs/context-manager';
+import { defaultTokenEstimator, type StoredMessage } from '@animalabs/context-manager';
 import {
   Membrane,
   MembraneError,
   type ContentBlock,
+  type NormalizedMessage,
   type ProviderAdapter,
   type ProviderRequest,
   type ProviderResponse,
@@ -33,7 +34,6 @@ import {
   BundleMemoryCoordinator,
   BundleMemoryModule,
   BundleMemoryStrategy,
-  estimateNativeRequestTokens,
   NATIVE_CREDIT_UNPROVEN_REASON,
   NATIVE_REVIEW_BUDGET_ALERT_KIND,
   NATIVE_REVIEW_OVER_LIMIT_ALERT_KIND,
@@ -273,6 +273,8 @@ class ScriptedAdapter implements ProviderAdapter, DeclaresPrivateCompletionEvide
   readonly ordinaryReplies: CompleteReply[] = [];
   /** The last normalized request the Host hooks saw (set by the harness before each round is sent). */
   lastNormalized: unknown;
+  /** The Host's own price of a request (set by the harness). */
+  estimate: (request: never) => number = () => 10;
   /**
    * The input an ordinary call reports (cache-excluded convention, no cache
    * buckets): by default the Host's own estimate of that request, so the
@@ -331,7 +333,7 @@ class ScriptedAdapter implements ProviderAdapter, DeclaresPrivateCompletionEvide
       if (block.type === 'text') callbacks.onChunk?.(block.text);
       if (block.type === 'tool_use') callbacks.onContentBlock?.(i, block);
     });
-    const estimate = this.lastNormalized ? estimateNativeRequestTokens(this.lastNormalized as never) : 10;
+    const estimate = this.lastNormalized ? this.estimate(this.lastNormalized as never) : 10;
     return {
       content, stopReason: this.ordinaryStops.shift() ?? (content.some(b => b.type === 'tool_use') ? 'tool_use' : 'end_turn'),
       usage: { inputTokens: this.ordinaryInput(estimate), outputTokens: 5 }, model: request.model, rawRequest: request, raw: {},
@@ -444,6 +446,8 @@ async function harness(opts: HarnessOptions = {}) {
   coordinator.bindRuntime = (agentName, notifyOps, hooks) => bindRuntime(agentName, notifyOps
     ? (kind, name, message, data) => { boundNotices.push({ kind, message, ...(data ? { data } : {}) }); notifyOps(kind, name, message, data); }
     : null, hooks);
+  // As the extension sets it at tool isolation from the recipe's provider.
+  coordinator.provider = opts.provider ?? (opts.codex ? 'openai-codex' : 'anthropic');
   const strategy = new BundleMemoryStrategy(coordinator, model, opts.now);
   const review = opts.reviewStub ?? fakeReviewMemory(opts.showChars);
 
@@ -468,6 +472,7 @@ async function harness(opts: HarnessOptions = {}) {
 
   // Transport: scripted adapter, or the stock Codex adapter over a capturing fetch.
   const scripted = new ScriptedAdapter();
+  scripted.estimate = (request) => (strategy as unknown as { nativeRequestEstimator: (r: never) => number }).nativeRequestEstimator(request);
   const captures: Array<{ headers: Record<string, string>; bytes: string; body: Json }> = [];
   const sseReplies: Array<() => Response> = [];
   const adapterKinds: Array<'stream' | 'complete'> = [];
@@ -498,7 +503,7 @@ async function harness(opts: HarnessOptions = {}) {
   const formatter = recipeFormatter(recipe, opts.codex ? 'openai-codex' : 'anthropic', model);
   const membrane = new Membrane(adapter, {
     ...observedRequestHooks(
-      extensionRequestHooks({ modules: [], strategies: new Map(), requestGuards: [(raw) => coordinator.assertProviderPack(raw), ...(opts.requestGuardFirst ? [opts.requestGuardFirst] : []),
+      extensionRequestHooks({ modules: [], strategies: new Map(), requestGuards: [(raw, normalized) => coordinator.assertProviderPack(raw, normalized), ...(opts.requestGuardFirst ? [opts.requestGuardFirst] : []),
         refuseReviewRoundWithoutItsImages, ...(opts.requestGuard ? [opts.requestGuard] : [])] }),
       (normalized) => { scripted.lastNormalized = normalized; opts.observeNormalized?.(normalized); }),
     formatter,
@@ -524,7 +529,7 @@ async function harness(opts: HarnessOptions = {}) {
       env: {},
       logPath: join(dir, 'calls-late.jsonl'),
       membraneOptions: () => ({
-        ...extensionRequestHooks({ modules: [], strategies: new Map(), requestGuards: [(raw) => coordinator.assertProviderPack(raw), ...(opts.requestGuard ? [opts.requestGuard] : [])] }),
+        ...extensionRequestHooks({ modules: [], strategies: new Map(), requestGuards: [(raw, normalized) => coordinator.assertProviderPack(raw, normalized), ...(opts.requestGuard ? [opts.requestGuard] : [])] }),
         assistantParticipant: AGENT,
         registry: hostMembraneRegistry(),
       }),
@@ -671,6 +676,10 @@ function observeReviewNotices(h: Awaited<ReturnType<typeof harness>>) {
 
 const reviewRequests = (h: Awaited<ReturnType<typeof harness>>) =>
   h.scripted.calls.filter((c) => c.kind === 'review').map((c) => c.request);
+/** A wire request as the Host's price takes it, its system text as the JSON the provider is handed; and that price. */
+const pricedWire = (r: ProviderRequest): NormalizedRequest =>
+  ({ ...r, system: typeof r.system === 'string' ? r.system : JSON.stringify(r.system ?? '') }) as unknown as NormalizedRequest;
+const wireTokens = (h: Awaited<ReturnType<typeof harness>>, r: ProviderRequest): number => h.scripted.estimate(pricedWire(r) as never);
 const containsSuffix = (r: ProviderRequest) => JSON.stringify(r.messages).includes(SUFFIX_MARK);
 const ordinaryRequests = (h: Awaited<ReturnType<typeof harness>>) =>
   h.scripted.calls.filter((c) => c.kind === 'stream').map((c) => c.request);
@@ -7013,8 +7022,8 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
       const assembledTokens = (h: H, request: ProviderRequest) => {
         const [block] = (request.messages as Array<{ content: Array<{ text: string }> }>)[0]!.content;
         expect(block!.text.startsWith('MemoryReview: ')).toBe(true);
-        return estimateNativeRequestTokens({ system: h.coordinator.pack(),
-          messages: [{ participant: 'MemoryReview', content: [{ type: 'text', text: block!.text.slice('MemoryReview: '.length) }] }] });
+        return h.scripted.estimate({ system: h.coordinator.pack(),
+          messages: [{ participant: 'MemoryReview', content: [{ type: 'text', text: block!.text.slice('MemoryReview: '.length) }] }] } as never);
       };
       const operations = (h: H) => h.review.calls.length;
       /** One tick later, with what a recovery pass answers to the next requests. */
@@ -7580,8 +7589,11 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
         await h.fw.runUntilIdle();
       };
       const holdLate = (h: H, held: boolean) => { (h.strategy as unknown as { v1LateNotBefore: number }).v1LateNotBefore = held ? Number.MAX_SAFE_INTEGER : 0; };
+      // Asked when every Host of the test may have stopped, so by a store of its own.
       const within = (requests: readonly ProviderRequest[], ceiling: number) => {
-        for (const request of requests) expect(estimateNativeRequestTokens(request as unknown as NormalizedRequest) + 16_384).toBeLessThanOrEqual(ceiling);
+        const { estimate, close } = scratchPricer();
+        for (const request of requests) expect(estimate(pricedWire(request)) + 16_384).toBeLessThanOrEqual(ceiling);
+        close();
       };
       const kinds = (h: H) => h.strategy.getV1Timeline().map((e) => e.kind === 'gap' ? 'gap' : e.kind !== 'credited' ? e.kind
         : e.recovered ? 'record' : e.late ? `${e.late.incomplete ? 'leaves' : 'closes'} ${e.late.gap}` : 'credited');
@@ -15769,7 +15781,7 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
             expect(entry.late).toMatchObject({ incomplete: true, unread: { texts: 1, inputs: 0, results: 0 } });
           }
           for (const { request } of h.scriptedLate.calls) {
-            expect(estimateNativeRequestTokens(request as unknown as NormalizedRequest) + 16_384).toBeLessThanOrEqual(ceiling);
+            expect(wireTokens(h, request) + 16_384).toBeLessThanOrEqual(ceiling);
           }
           await h.fw.stop();
         }
@@ -15788,7 +15800,7 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
       await realWake(h, 'SIX: an ordinary question after it. ' + prose(31_000));
       await pass(h, clock, noChange());
       expect(reviewRequests(h).length).toBeGreaterThan(reviewed);
-      expect(estimateNativeRequestTokens(reviewRequests(h).at(-1)! as unknown as NormalizedRequest)).toBeGreaterThan(LATE_ONLY);
+      expect(wireTokens(h, reviewRequests(h).at(-1)!)).toBeGreaterThan(LATE_ONLY);
       expect(h.strategy.getV1Timeline().at(-1)).toMatchObject({ kind: 'credited', fromSequence: rowWith(h, 'SIX: ').sequence });
       expect(h.inferenceErrors).toEqual([]);
       await h.fw.stop();
@@ -15807,7 +15819,7 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
     test('late Review with nativeReview.compaction: over the ceiling of its route it folds its own rounds and goes on in the same pass, every request measured; without the option it stops there, unwritten, and the gap stays open', async () => {
       const seen: NormalizedRequest[] = [];
       const observeNormalized = (r: unknown) => { if (JSON.stringify(r).includes(inWire(LATE_REVIEW_LINES[0]!))) seen.push(structuredClone(r) as NormalizedRequest); };
-      const sizes = () => seen.map((r) => estimateNativeRequestTokens(r) + 16_384);
+      const sizes = (h: Awaited<ReturnType<typeof harness>>) => seen.map((r) => h.scripted.estimate(r as never) + 16_384);
       const BIG = ['one', 'two', 'three', 'four', 'five'].map((n) => `notes/big-${n}`);
       const kept = CORRECTED + 'History: earlier Ada said Tuesdays; she corrected it later.\n';
       let first = 0;
@@ -15825,7 +15837,7 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
           // The size of the first request, asked under the ordinary ceiling and answered by a failure: the gap is taken again.
           h.scripted.lateReplies.push(() => { throw new Error('synthetic failure'); });
           await idleTick(h, clock);
-          first = sizes()[0]!;
+          first = sizes(h)[0]!;
           clock.now += V1_LATE_REQUEST_PAUSE_MS;
         }
         seen.length = 0;
@@ -15837,7 +15849,7 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
         await idleTick(h, clock);
         h.scripted.lateReplies.length = 0;
         expect(lateStatus(h).last).toEqual({ gap: gap.ordinal, outcome, ...(enabled ? {} : { code: 'late-round-exceeds-ceiling' }) });
-        for (const size of sizes()) expect(size).toBeLessThanOrEqual(ceiling);
+        for (const size of sizes(h)) expect(size).toBeLessThanOrEqual(ceiling);
         const added = h.review.writes.slice(writes);
         if (enabled) {
           expect(seen.length).toBeGreaterThan(5);
@@ -16479,6 +16491,273 @@ describe.if(HAS_SHARED_ROUND)('native Review offline capture (stock Codex Respon
     expect(((inputR.at(-2) as Json).content as Json[])[0]!.text).toBe('[Continue]');
     expect(summary.firstStructural).toBe(`$.input[${inputR.length - 2}].content[0].text`);
     expect(summary.rv1VsOrdinary2SharedItems).toBe((rv1!.body.input as unknown[]).length - 2);
+  }, 60_000);
+});
+
+// The size every start, admission and pass round is measured at: the last
+// ordinary provider reading where the request opens with that call's request,
+// else context-manager's price of the whole. Through the strategy, AF, Membrane
+// and the stock Codex adapter over the scripted transport.
+describe.if(HAS_SHARED_ROUND)('a request measured on the last ordinary provider reading', () => {
+  type H = Awaited<ReturnType<typeof harness>>;
+  type Request = { system?: string; tools?: unknown[]; config: Json; assistantParticipant?: string; messages: NormalizedMessage[] };
+  type Measured = { tokens: number; basis: 'provider' | 'estimate' };
+  type Inner = { v1Measure(store: unknown): (request: Request) => Measured; admitAssembledRequest(request: Request): unknown;
+    lastStrategyCtx: { messageStore: unknown } };
+  const PROSE = 'the fictional team keeps a shared calendar and meets in the north room. '.repeat(17);
+
+  /** A Codex answer that reports `input` tokens, most of them cached: Responses counts cached input inside the total. */
+  const answer = (id: string, input: number, reply: string | { tool: string; args: Json } = `Noted ${id}.`) => () => sse([
+    { type: 'response.output_item.done', output_index: 0, item: { type: 'reasoning', id: `rs_${id}`, summary: [], encrypted_content: `Zm9v${id}`.repeat(200) } },
+    { type: 'response.output_item.done', output_index: 1, item: typeof reply === 'string'
+      ? { type: 'message', id: `msg_${id}`, role: 'assistant', status: 'completed', content: [{ type: 'output_text', text: reply, annotations: [] }] }
+      : { type: 'function_call', id: `fc_${id}`, call_id: `call_${id}`, name: reply.tool, arguments: JSON.stringify(reply.args), status: 'completed' } },
+    { type: 'response.completed', response: { id, status: 'completed', model: 'gpt-5.4', output: [],
+      usage: { input_tokens: input, output_tokens: 40, input_tokens_details: { cached_tokens: Math.floor(input * 0.9) } } } },
+  ]);
+  const lookupTool = { tool: 'memory--okfy_query', args: { query: 'calendar' } };
+
+  /** Every admission asked, with the request it was asked for and what was decided. */
+  function watch(h: H) {
+    const s = h.strategy as unknown as Inner;
+    const starts: Array<{ request: Request; actualTokens: number; basis?: string; estimateTokens?: number }> = [];
+    const admit = s.admitAssembledRequest.bind(h.strategy);
+    s.admitAssembledRequest = (request) => {
+      const verdict = admit(request);
+      starts.push({ request, ...h.strategy.getLastOrdinaryAdmission()! });
+      return verdict;
+    };
+    /** What the Review measures: its base, then each round. */
+    const review: Array<{ request: Request } & Measured> = [];
+    const measure = s.v1Measure.bind(h.strategy);
+    s.v1Measure = (store) => {
+      const one = measure(store);
+      return (request) => { const measured = one(request); review.push({ request, ...measured }); return measured; };
+    };
+    return { starts, review };
+  }
+  const price = (h: H, request: Partial<Request>) => h.scripted.estimate(request as never);
+  const open = async (more: HarnessOptions = {}) => {
+    const h = await harness({ codex: true, contextBudgetTokens: 400_000,
+      nativeReview: { startHeadroomTokens: 400_000, v1Window: true, v1AutoStart: true }, ...more });
+    return { h, ...watch(h) };
+  };
+  /** One answered turn whose call reported 41,000 tokens, and the request the next start would send. */
+  async function answered(more: HarnessOptions = {}) {
+    const o = await open(more);
+    o.h.sseReplies.push(answer('a1', 41_000), answer('a2', 42_000));
+    await o.h.say(`First question. ${PROSE}`);
+    const measureAfterFirst = (o.h.strategy as unknown as Inner).v1Measure((o.h.strategy as unknown as Inner).lastStrategyCtx.messageStore);
+    return { ...o, measureAfterFirst };
+  }
+
+  test('the first start is context-manager\'s price of the whole; the next is the reading, cached input included, plus the price of what follows', async () => {
+    const { h, starts } = await answered();
+    await h.say('Second question?');
+    expect(h.captures).toHaveLength(2);
+    const [first, second] = starts as [typeof starts[0], typeof starts[0]];
+    expect(first.basis).toBeUndefined();
+    expect(first.actualTokens).toBe(price(h, first.request));
+    // The reply and the new question; the first request opens the second on the wire.
+    const after = second.request.messages.slice(first.request.messages.length);
+    expect(after.map((m) => m.participant)).toEqual([AGENT, 'User']);
+    expect(sharedItems(h.captures[0]!.body.input as unknown[], h.captures[1]!.body.input as unknown[])).toBe((h.captures[0]!.body.input as unknown[]).length);
+    expect(second).toMatchObject({ basis: 'provider', actualTokens: 41_000 + price(h, { messages: after }), estimateTokens: price(h, second.request) });
+  }, 60_000);
+
+  test('a tool loop: the last round\'s own request and reading, so a result that call carried is not counted again', async () => {
+    const big = 'low water at the north pier; '.repeat(900);
+    const { h, starts } = await open({ toolResultText: () => big });
+    h.sseReplies.push(answer('t1', 41_000, lookupTool), answer('t2', 55_000), answer('t3', 56_000));
+    await h.say('Look at the calendar.');
+    expect(h.toolCalls).toHaveLength(1);
+    await h.say('And now?');
+    expect(h.captures).toHaveLength(3);
+    const last = starts.at(-1)!;
+    const after = last.request.messages.slice(-2);
+    expect(JSON.stringify(after)).not.toContain('north pier');
+    expect(JSON.stringify(last.request.messages)).toContain('north pier');
+    expect(last).toMatchObject({ basis: 'provider', actualTokens: 55_000 + price(h, { messages: after }) });
+  }, 60_000);
+
+  test('a Review\'s base, first round and later round are all on the reading its opening found, each with the price of its own tail; the window it moves has none', async () => {
+    const { h, starts, review } = await answered();
+    await h.say('Second question?');
+    review.length = 0;
+    const lookup = JSON.stringify({ action: 'lookup', summary: 's', candidates: ['weekly rhythm'], queries: [{ text: 'weekly rhythm' }], shows: [] });
+    // The rounds report 90 and 95 thousand: no ordinary input, so never a reading.
+    h.sseReplies.push(answer('r1', 90_000, lookup), answer('r2', 95_000, '{"action":"no_change","summary":"nothing durable","candidates":[]}'));
+    expect((await h.strategy.triggerMemoryReview()).ok).toBe(true);
+    const base = review[0]!;
+    const rounds = review.filter((x) => JSON.stringify(x.request.messages).includes(SUFFIX_MARK));
+    expect(rounds).toHaveLength(2);
+    const sent = starts.at(-1)!.request.messages.length;
+    for (const { request, tokens, basis } of [base, ...rounds]) {
+      expect(basis).toBe('provider');
+      expect(tokens).toBe(42_000 + price(h, { messages: request.messages.slice(sent) }));
+    }
+    expect(rounds.map((x) => x.request.messages.length - base.request.messages.length)).toEqual([1, 3]);
+    expect(rounds[1]!.tokens).toBeGreaterThan(rounds[0]!.tokens);
+    expect(h.strategy.getLastNativeAssessment()).toMatchObject({ due: true, prefixTokens: base.tokens });
+    // The credit moves the window: the reading was of the one before it.
+    const anchor = h.strategy.getAnchor();
+    h.sseReplies.push(answer('a3', 43_000), answer('a4', 44_000));
+    await h.say('Third question?');
+    expect(h.strategy.getAnchor()).toBeGreaterThan(anchor);
+    expect(starts.at(-1)!.basis).toBeUndefined();
+    expect(starts.at(-1)!.actualTokens).toBe(price(h, starts.at(-1)!.request));
+    await h.say('Fourth question?');
+    expect(starts.at(-1)!.basis).toBe('provider');
+  }, 60_000);
+
+  test('any difference from the last call\'s request, and the whole is at context-manager\'s price', async () => {
+    const { h, starts } = await answered();
+    await h.say('Second question?');
+    const s = h.strategy as unknown as Inner;
+    const next = starts.at(-1)!.request;
+    const [question, reply, ...rest] = next.messages as [NormalizedMessage, NormalizedMessage, ...NormalizedMessage[]];
+    const held: NormalizedMessage = { participant: 'User', content: text(`Held meanwhile. ${PROSE}`) };
+    const tools = next.tools!;
+    const ask = (request: Request) => { s.admitAssembledRequest(request); return starts.pop()!; };
+    // The control, as it was sent: the reading is its own, and nothing follows.
+    expect(ask({ ...next })).toMatchObject({ basis: 'provider', actualTokens: 42_000 });
+    expect(ask({ ...next, messages: [...next.messages, held] })).toMatchObject({ basis: 'provider', actualTokens: 42_000 + price(h, { messages: [held] }) });
+    const changed: Record<string, Request> = {
+      model: { ...next, config: { ...next.config, model: 'gpt-5.5' } },
+      settings: { ...next, config: { ...next.config, maxTokens: 77 } },
+      'provider parameters': { ...next, providerParams: { service_tier: 'priority' } } as Request,
+      system: { ...next, system: `${next.system} One more line.` },
+      'tools grown': { ...next, tools: [...tools, { ...(tools[0] as Json), name: 'another', description: PROSE }] },
+      'tools reordered': { ...next, tools: [...tools].reverse() },
+      'no tools': { ...next, tools: undefined },
+      'an edited row': { ...next, messages: [{ ...question, content: text('First question, edited.') }, reply, ...rest] },
+      'input held out of the call, in its place': { ...next, messages: [question, held, reply, ...rest] },
+      'a row left out': { ...next, messages: [reply, ...rest] },
+      'the leading part of the call alone': { ...next, messages: next.messages.slice(0, -1) },
+      'rows in another order': { ...next, messages: [reply, question, ...rest] },
+      'the call ending inside a message': { ...next, messages: [...next.messages.slice(0, -1),
+        { ...next.messages.at(-1)!, content: [...next.messages.at(-1)!.content, { type: 'tool_result', toolUseId: 'x', content: PROSE }] }] },
+      'a speaker taking the other side': { ...next, messages: [{ ...question, participant: AGENT }, reply, ...rest] },
+      'no named assistant': { ...next, assistantParticipant: undefined },
+    };
+    for (const [name, request] of Object.entries(changed)) {
+      const { basis, actualTokens } = ask(request);
+      expect({ name, basis, actualTokens }).toEqual({ name, basis: undefined, actualTokens: price(h, request) });
+    }
+    // Another route, or one whose adapter does not say how it counts cached input.
+    for (const provider of ['openai-responses', 'openrouter', 'openai-compatible', undefined]) {
+      h.coordinator.provider = provider;
+      expect(ask({ ...next }).basis).toBeUndefined();
+    }
+    h.coordinator.provider = 'openai-codex';
+    expect(ask({ ...next }).basis).toBe('provider');
+  }, 60_000);
+
+  test('through AF: a changed model, and a row edited in place, each fall back once and are measured on the new call after it', async () => {
+    const { h, starts } = await answered();
+    const agent = h.fw.getAgent(AGENT)! as unknown as { model: string };
+    agent.model = 'gpt-5.5';
+    await h.say('Second question?');
+    expect(starts.at(-1)!.basis).toBeUndefined();
+    expect(starts.at(-1)!.actualTokens).toBe(price(h, starts.at(-1)!.request));
+    h.sseReplies.push(answer('a3', 43_000), answer('a4', 44_000), answer('a5', 45_000));
+    await h.say('Third question?');
+    expect(starts.at(-1)!.basis).toBe('provider');
+    const first = h.cm.getAllMessages().find((m) => JSON.stringify(m.content).includes('First question'))!;
+    h.fw.pushEvent({ type: 'fixture-edit', source: 'fixture', id: first.id, content: `First question, corrected. ${PROSE.repeat(3)}` } as unknown as ProcessEvent);
+    await until(() => JSON.stringify(h.cm.getMessage(first.id)!.content).includes('corrected'), 'edit not applied');
+    await h.say('Fourth question?');
+    expect(JSON.stringify(starts.at(-1)!.request.messages)).toContain('corrected');
+    expect(starts.at(-1)!.basis).toBeUndefined();
+    expect(starts.at(-1)!.actualTokens).toBe(price(h, starts.at(-1)!.request));
+    await h.say('Fifth question?');
+    expect(starts.at(-1)!.basis).toBe('provider');
+  }, 60_000);
+
+  test('a last call that reported no input, or failed, leaves no reading: not the earlier one either', async () => {
+    for (const last of [answer('a2', 0), () => new Response('{"error":{"message":"synthetic refusal"}}', { status: 400 })]) {
+      const { h, starts } = await answered({ noRetries: true });
+      h.sseReplies.splice(0, h.sseReplies.length, last, answer('a3', 43_000));
+      await h.say('Second question?');
+      expect(starts.at(-1)!.basis).toBe('provider');
+      await h.say('Third question?');
+      expect(h.captures).toHaveLength(3);
+      expect(starts.at(-1)!.basis).toBeUndefined();
+      expect(starts.at(-1)!.actualTokens).toBe(price(h, starts.at(-1)!.request));
+    }
+  }, 60_000);
+
+  test('a restarted Host has no reading', async () => {
+    const { h } = await answered();
+    await h.fw.stop();
+    const again = await open({ reuseDir: h.dir });
+    again.h.sseReplies.push(answer('b1', 42_000));
+    await again.h.say('Second question?');
+    expect(JSON.stringify(again.starts[0]!.request.messages)).toContain('First question');
+    expect(again.starts[0]!.basis).toBeUndefined();
+    expect(again.starts[0]!.actualTokens).toBe(price(again.h, again.starts[0]!.request));
+  }, 60_000);
+
+  test('a request of the Host\'s own through the same guard: beside no call it leaves the reading, and during one the usage that follows is no reading', async () => {
+    const { h, starts } = await answered();
+    const other = () => {
+      const { request } = starts.at(-1)!;
+      h.coordinator.assertProviderPack({ system: request.system, messages: [{ type: 'message' }] },
+        { ...request, tools: undefined, messages: request.messages.slice(0, 1) } as never);
+    };
+    other();
+    h.sseReplies.splice(0, h.sseReplies.length, () => { other(); return answer('a2', 42_000)(); }, answer('a3', 43_000));
+    await h.say('Second question?');
+    expect(starts.at(-1)!.basis).toBe('provider');
+    await h.say('Third question?');
+    expect(starts.at(-1)!.basis).toBeUndefined();
+  }, 60_000);
+
+  test('what a pass opened with stays its measure when an ordinary turn beside it leaves a later reading', async () => {
+    const { h, starts, measureAfterFirst } = await answered();
+    const base = starts[0]!.request;
+    expect(measureAfterFirst(base)).toEqual({ tokens: 41_000, basis: 'provider' });
+    await h.say('Second question?');
+    expect(measureAfterFirst(base)).toEqual({ tokens: 41_000, basis: 'provider' });
+    // On the later reading this base is only a part of that call.
+    const s = h.strategy as unknown as Inner;
+    expect(s.v1Measure(s.lastStrategyCtx.messageStore)(base)).toEqual({ tokens: price(h, base), basis: 'estimate' });
+  }, 60_000);
+
+  test('Anthropic route: an opening call is a reading; a tool loop\'s later call, whose messages the guard is not given, is none', async () => {
+    const { h, starts } = await open({ codex: undefined });
+    h.scripted.ordinaryInput = (estimate) => estimate + 9_000;
+    await h.say(`First question. ${PROSE}`);
+    await h.say('Second question?');
+    const sent = starts[0]!.request;
+    expect(starts[1]).toMatchObject({ basis: 'provider',
+      actualTokens: price(h, sent) + 9_000 + price(h, { messages: starts[1]!.request.messages.slice(sent.messages.length) }) });
+    h.scripted.ordinaryReplies.push(() => [{ type: 'tool_use', id: 'call_1', name: lookupTool.tool, input: lookupTool.args }] as ContentBlock[]);
+    await h.say('Look at the calendar.');
+    expect(starts.at(-1)!.basis).toBe('provider');
+    expect(h.toolCalls).toHaveLength(1);
+    await h.say('And now?');
+    expect(starts.at(-1)!.basis).toBeUndefined();
+    expect(starts.at(-1)!.actualTokens).toBe(price(h, starts.at(-1)!.request));
+    // That turn called no tool: its call is a reading again.
+    await h.say('Thanks.');
+    expect(starts.at(-1)!.basis).toBe('provider');
+  }, 60_000);
+
+  test('nothing sent, reserved or capped depends on the measure', async () => {
+    const run = async (provider: string) => {
+      const { h } = await answered();
+      h.coordinator.provider = provider;
+      await h.say('Second question?');
+      h.sseReplies.push(answer('r1', 90_000, '{"action":"no_change","summary":"nothing durable","candidates":[]}'));
+      expect((await h.strategy.triggerMemoryReview()).ok).toBe(true);
+      const { prefixTokens, measuredTokens: _, ...figures } = h.strategy.getLastNativeAssessment()!;
+      return { prefixTokens, figures, sent: h.captures.map(({ body: { prompt_cache_key: _key, ...body } }) => body) };
+    };
+    const [read, estimated] = [await run('openai-codex'), await run('openrouter')];
+    expect(read.prefixTokens).not.toBe(estimated.prefixTokens);
+    expect(read.figures).toEqual(estimated.figures);
+    expect(read.sent).toEqual(estimated.sent);
   }, 60_000);
 });
 
@@ -18308,17 +18587,17 @@ describe.if(HAS_SHARED_ROUND)('v1 ordinary admission at 70%', () => {
     expect(ordinary).toHaveLength(0);
     expect(ordinaryRequests(h)).toHaveLength(0);
     // Counted as the v1 start counts it, at the admission (after assembly).
-    // 76_386: the core pack carries the body of core/standing.md without its frontmatter (25 more with it); the pack's
+    // 76_365 at context-manager's price, which counts no message framing (76_386 with it): the core pack carries the body of core/standing.md without its frontmatter (25 more with it); the pack's
     // "# DNA" and "# Core memory" headings are 11 more than its earlier one heading (76_375).
     // (76_316 before the port onto upstream main, whose own system and tool text adds 59.)
-    // 76_310: 76 less, the definition of okfy_write, which ordinary turns no longer see (read-only-stdio.ts).
-    expect(h.strategy.getLastOrdinaryAdmission()).toEqual({ admitted: false, actualTokens: 76_310, capTokens: 70_000,
+    // 76_289: 76 less, the definition of okfy_write, which ordinary turns no longer see (read-only-stdio.ts).
+    expect(h.strategy.getLastOrdinaryAdmission()).toEqual({ admitted: false, actualTokens: 76_289, capTokens: 70_000,
       configuredLimitTokens: 100_000 });
   }, 60_000);
 
   test('required: no ordinary send at or over 70% reaches transport; the wake is kept, not failed or retried', async () => {
     const { h, ordinary, rowsBefore, cap } = await oversizedWake();
-    for (const n of ordinary) expect(estimateNativeRequestTokens(n as never)).toBeLessThan(cap);
+    for (const n of ordinary) expect(h.scripted.estimate(n as never)).toBeLessThan(cap);
     expect(h.rowCount()).toBeGreaterThan(rowsBefore);
     expect(h.inferenceErrors).toEqual([]);
   }, 60_000);
@@ -18500,7 +18779,7 @@ describe.if(HAS_SHARED_ROUND)('v1 ordinary admission at 70%', () => {
 
     // No ordinary transport over floor(70%).
     expect(ordinarySent()).toHaveLength(3);
-    for (const n of ordinarySent()) expect(estimateNativeRequestTokens(n as never)).toBeLessThanOrEqual(70_000);
+    for (const n of ordinarySent()) expect(h.scripted.estimate(n as never)).toBeLessThanOrEqual(70_000);
 
     // Credited through B, the last reply before the held wake: the wake and the late input are not credited or cut.
     const wake = rowWith(h, 'WAKE-B')!;
@@ -18599,7 +18878,7 @@ describe.if(HAS_SHARED_ROUND)('v1 ordinary admission at 70%', () => {
     await h.say(WAKE);
     expect(h.strategy.getLastOrdinaryAdmission()).toBeNull();
     expect(ordinaryRequests(h)).toHaveLength(2);
-    expect(estimateNativeRequestTokens(ordinarySent()[1] as never)).toBeGreaterThan(70_000);
+    expect(h.scripted.estimate(ordinarySent()[1] as never)).toBeGreaterThan(70_000);
     expect(tracesOf(h, 'inference:held')).toHaveLength(0);
     expect(reviewRequests(h)).toHaveLength(0);
     expect(h.strategy.checkReadiness().description ?? '').not.toContain('Ordinary turn held');
@@ -19901,7 +20180,7 @@ describe.if(HAS_SHARED_ROUND)('v1 ordinary admission at 70%', () => {
       expect(held!.actual).toBeGreaterThan(70_000);
       expect(tracesOf(h, 'inference:hold_ended').map(t => (t as { outcome?: string }).outcome)).toEqual(['released']);
       expect(h.inferenceErrors).toEqual([]);
-      for (const n of ordinarySent().slice(0, 3)) expect(estimateNativeRequestTokens(n as never)).toBeLessThanOrEqual(70_000);
+      for (const n of ordinarySent().slice(0, 3)) expect(h.scripted.estimate(n as never)).toBeLessThanOrEqual(70_000);
 
       const commit = headBeforeLookup!;
       expect(commit).not.toBe(before);
@@ -19952,7 +20231,7 @@ describe.if(HAS_SHARED_ROUND)('v1 ordinary admission at 70%', () => {
       console.info(`[native-v1-okfy] commit=${commit} operation=${receipt.receipt.id} noteSha256=${digest(written)} ` +
         `source=${source.sequence} credit=${boundary.sequence} anchor=${h.strategy.getAnchor()} ` +
         `wake=${heldWake!.sequence} late=${lateInput!.sequence} refused=${held!.actual}/70000 ` +
-        `resumed=${estimateNativeRequestTokens(ordinarySent()[2] as never)}/70000`);
+        `resumed=${h.scripted.estimate(ordinarySent()[2] as never)}/70000`);
     }, 90_000);
 
   });
@@ -22159,10 +22438,28 @@ describe.if(HAS_SHARED_ROUND)('after a stop no turn waits (unstick-4)', () => {
     return text(sent.includes('USER-3: ') ? 'USER-3-ANSWER' : sent.includes('USER-2: ') ? 'USER-2-ANSWER' : 'TURN-1-REPLY');
   };
 
-  test('a large serialized input must not consume the next wake as permanent request overhead', async () => {
+  /** A block type context-manager does not know: its store gives the row no price, the assembled request's estimate its JSON. */
+  const unpriced = () => [{ type: 'fixture_item', data: 'iVBORw0KGgo' + 'A'.repeat(399_989) }] as unknown as ContentBlock[];
+
+  test('a large inline image is priced as context-manager prices an image, not by its base64: the next wake is sent with it', async () => {
     const h = await harness({ ...OPTIONS, contextBudgetTokens: 160_000, codex: true, model: 'gpt-6.1-sol' });
     const data = 'iVBORw0KGgo' + 'A'.repeat(399_989);
     const id = h.cm.addMessage('User', [{ type: 'image', source: { type: 'base64', mediaType: 'image/png', data } }] as ContentBlock[]);
+    h.cm.presentRows([id]);
+    h.sseReplies.push(sseText('new-answer', 'USER-2-ANSWER'));
+    await h.say('USER-2: a short question');
+    await ticks(h);
+    expect(h.captures).toHaveLength(1);
+    expect(h.captures[0]!.bytes).toContain('iVBORw0KGgo');
+    expect(h.strategy.getLastOrdinaryAdmission()).toMatchObject({ admitted: true });
+    expect(h.strategy.getLastOrdinaryAdmission()!.actualTokens).toBeLessThan(20_000);
+    expect(h.strategy.getV1Gaps()).toHaveLength(0);
+    expect(h.inferenceErrors).toEqual([]);
+  }, 30_000);
+
+  test('a large serialized input must not consume the next wake as permanent request overhead', async () => {
+    const h = await harness({ ...OPTIONS, contextBudgetTokens: 160_000, codex: true, model: 'gpt-6.1-sol' });
+    const id = h.cm.addMessage('User', unpriced());
     h.cm.presentRows([id]);
     const old = h.cm.getAllMessages().find(m => m.id === id)!;
     h.sseReplies.push(sseText('new-answer', 'USER-2-ANSWER'), sseText('last-answer', 'USER-3-ANSWER'));
@@ -22190,8 +22487,7 @@ describe.if(HAS_SHARED_ROUND)('after a stop no turn waits (unstick-4)', () => {
       wrapOpener: () => async () => { attempts++; return { ok: false, declined: 'fixture' }; } });
     const operator = observeReviewNotices(h);
     h.cm.presentRows([h.cm.addMessage('User', text('Earlier turn')), h.cm.addMessage(AGENT, text('Earlier answer'))]);
-    const data = 'iVBORw0KGgo' + 'A'.repeat(399_989);
-    const id = h.cm.addMessage('User', [{ type: 'image', source: { type: 'base64', mediaType: 'image/png', data } }] as ContentBlock[]);
+    const id = h.cm.addMessage('User', unpriced());
     h.cm.presentRows([id]);
     const old = h.cm.getAllMessages().find(m => m.id === id)!;
     await h.say('HELD-TURN');

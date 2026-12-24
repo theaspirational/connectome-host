@@ -75,6 +75,7 @@ export async function openHost(m: HostModules, o: OpenOptions) {
     nativeReview: { ...NATIVE_V1 },
   });
   const coordinator = new BundleMemoryCoordinator(config);
+  coordinator.provider = 'anthropic';
   const strategy = new BundleMemoryStrategy(coordinator, MODEL, o.now);
   const recipe = m.recipe.validateRecipe({
     name: 'bundle-memory-compat-fixture',
@@ -87,10 +88,12 @@ export async function openHost(m: HostModules, o: OpenOptions) {
   }], o.bundleDir, o.storePath);
   const memoryModule = new BundleMemoryModule(coordinator, () => m.okfy.openReviewMemory(isolated.reviewServer));
 
-  const scripted = new ScriptedAdapter(m, estimateNativeRequestTokens);
+  // Priced by the store the strategy was given. An earlier release's estimate takes options there and reads none of it.
+  const scripted = new ScriptedAdapter(m, (n) => estimateNativeRequestTokens(n,
+    (strategy as { lastStrategyCtx?: { messageStore: unknown } }).lastStrategyCtx?.messageStore));
   const adapter = new m.logging.LoggingProviderAdapter(scripted, o.callsLog);
   const guarded = m.ext.extensionRequestHooks({ modules: [], strategies: new Map(),
-    requestGuards: [(raw: unknown) => coordinator.assertProviderPack(raw)] });
+    requestGuards: [(raw: unknown, normalized: unknown) => coordinator.assertProviderPack(raw, normalized)] });
   const inner = (guarded as { hooks?: { beforeRequest(n: unknown, f: unknown): void } }).hooks;
   const membrane = new Membrane(adapter, {
     hooks: { beforeRequest(n: unknown, f: unknown) { scripted.lastNormalized = n; inner?.beforeRequest(n, f); } },
