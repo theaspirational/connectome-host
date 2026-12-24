@@ -39,6 +39,7 @@ import type {
   ReviewWriteHoldReason,
   ReviewWriteJournal,
   ReviewWriteJournalOp,
+  ReviewWriteSource,
   ReviewWriteHoldView,
   ReviewWriteReconcileBinding,
   ReviewWriteReconcileCode,
@@ -522,7 +523,7 @@ export function readReviewWriteJournal(
   if (!isPlainObject(value)) return bad('not an object');
   if (!exactKeys(value, ['version', 'planId', 'createdAt', 'activeGeneration', 'reviewedThroughSequence',
     'proposedThroughSequence', 'coreBefore', 'coreBeforeSha256', 'writer', 'ops', 'state'],
-    ['blockedReason', 'origin', 'originStructured'])) {
+    ['blockedReason', 'origin', 'originStructured', 'source'])) {
     return bad('missing or unknown fields');
   }
   const j = value as unknown as ReviewWriteJournal;
@@ -554,6 +555,16 @@ export function readReviewWriteJournal(
   if (!Number.isSafeInteger(j.proposedThroughSequence) || j.proposedThroughSequence < j.reviewedThroughSequence ||
       j.proposedThroughSequence > currentSequence) {
     return bad('malformed proposed frontier');
+  }
+  // Only ever the stretch that ends at the plan's own proposed frontier, after what was reviewed before it.
+  if ('source' in value) {
+    const s: unknown = j.source;
+    if (!isPlainObject(s) || !exactKeys(s, ['fromSequence', 'throughSequence', 'sha256', 'model']) ||
+        !Number.isSafeInteger(s.fromSequence) || (s.fromSequence as number) <= j.reviewedThroughSequence ||
+        s.throughSequence !== j.proposedThroughSequence || (s.fromSequence as number) > j.proposedThroughSequence ||
+        typeof s.sha256 !== 'string' || !SHA256_RE.test(s.sha256) || typeof s.model !== 'string' || s.model === '') {
+      return bad('malformed source');
+    }
   }
 
   // Core: exactly the confirmed generation's.
@@ -682,7 +693,7 @@ export function openReviewWriteOperation(journal: ReviewWriteJournal): ReviewWri
  * said goes to the Host's own stderr only (bounded), under the same code.
  */
 export const REVIEW_WRITE_RECONCILE_TEXT: Readonly<Record<ReviewWriteReconcileCode, string>> = Object.freeze({
-  'reconciled': 'The hold is reconciled: no write dispatched, nothing credited',
+  'reconciled': 'The hold is reconciled: no write dispatched, the reviewed frontier not moved',
   'already-running': 'A reconciliation of this hold is already running',
   'binding-required': 'Reconciliation requires the exact agent, bundle DNA digest and open operation ID',
   'review-running': 'A Memory Review pass is running',
@@ -2205,10 +2216,38 @@ export class BundleMemoryStrategy implements ContextStrategy {
     return this.v1HeldInputOverRoom(through) ? 'held-input-exceeds-room' : 'no-coherent-cut';
   }
 
-  private v1PressureWriteStop(): 'uncertain-write' | 'incomplete-write-plan' | undefined {
+  /** The gap that stands for a Review write stop, or undefined without one. */
+  private v1PressureWriteStop(): { reason: V1GapReason; cause: string } | undefined {
     const hold = this.coordinator.getUnreconciledWrite();
     if (!hold) return undefined;
-    return hold.cause === 'incomplete-plan' ? 'incomplete-write-plan' : 'uncertain-write';
+    if (hold.publication && hold.publication !== 'publication-unsettled') {
+      // No plan's write is in doubt: no Review may start. Its own code where it is one of the publications' own.
+      return { reason: 'review-not-started',
+        cause: Object.hasOwn(PUBLICATION_HOLD_TEXT, hold.publication) ? hold.publication : 'publication-unsettled' };
+    }
+    const publication = hold.publication !== undefined || (this.coordinator.publications !== null &&
+      this.store !== null && this.state.reviewWriteJournal != null && this.planHoldRefusal(this.coordinator.publications) === null);
+    return { reason: 'write-unconfirmed', cause: publication ? 'publication-unsettled'
+      : hold.cause === 'incomplete-plan' ? 'incomplete-write-plan' : 'uncertain-write' };
+  }
+
+  /**
+   * gitPublication: `gap` as the records to save. Where it holds the whole stretch of the plan that awaits its
+   * publications, that stretch is a gap of its own, so that a later proof of the plan can answer for exactly it
+   * (publishedCredit) and the rows around it stay open for a late Review.
+   */
+  private v1GapsAroundPlan(gap: V1UnreviewedGap, rows: readonly StoredMessage[]): V1UnreviewedGap[] {
+    const source = this.coordinator.publications ? this.state.reviewWriteJournal?.source : undefined;
+    if (!source || source.fromSequence < gap.fromSequence || source.throughSequence > gap.throughSequence) return [gap];
+    const part = (from: Sequence, through: Sequence): V1UnreviewedGap[] => {
+      const first = rows.find((m) => m.sequence >= from && m.sequence <= through);
+      return first ? [{ ...gap, fromSequence: first.sequence, throughSequence: through }] : [];
+    };
+    return [
+      ...part(gap.fromSequence, source.fromSequence - 1),
+      { ...gap, fromSequence: source.fromSequence, throughSequence: source.throughSequence },
+      ...part(source.throughSequence + 1, gap.throughSequence),
+    ];
   }
 
   /**
@@ -2232,8 +2271,10 @@ export class BundleMemoryStrategy implements ContextStrategy {
   private v1SkipHeldInput(pressure: V1PressureEpisode, unsavedGap?: { reason: V1GapReason; cause: string }): boolean {
     const ctx = this.lastStrategyCtx;
     if (!ctx || !this.store || this.storageFault || this.detached || pressure.recompile) return false;
-    // A write awaiting reconciliation: nothing more is moved past until it is settled.
-    if (this.coordinator.hasUnreconciledWrite()) return false;
+    // A write awaiting reconciliation: nothing more is moved past until it is settled. Under gitPublication the
+    // stop may last (OKFy decides when it ends) and the conversation goes on: the move is the anchor's alone, the
+    // attempts and the plan stay on record, and the rows are the same recorded gap.
+    if (this.coordinator.hasUnreconciledWrite() && !this.coordinator.publications) return false;
     // The turn that waits would run in the moved window. A turn that already acted (a tool call and its result)
     // would run again without its rows and could act twice, so the window moves only on AF's positive account
     // that the waiting turn is an initial start that sent nothing (v1HeldTurnUnsent), checked again before the
@@ -2322,7 +2363,7 @@ export class BundleMemoryStrategy implements ContextStrategy {
     const handled = (this.state.v1Gaps ?? []).reduce((max, gap) => Math.max(max, gap.throughSequence), this.state.reviewedThroughSequence);
     const open = rows.filter((m) => m.sequence > handled && m.sequence <= through);
     const at = new Date(this.now()).toISOString();
-    const records: V1UnreviewedGap[] = [];
+    let records: V1UnreviewedGap[] = [];
     const failed = unsavedGap && boundary !== null ? open.filter((m) => m.sequence <= boundary) : [];
     if (unsavedGap && failed.length > 0) {
       records.push({ fromSequence: failed[0]!.sequence, throughSequence: boundary!, reason: unsavedGap.reason,
@@ -2335,6 +2376,7 @@ export class BundleMemoryStrategy implements ContextStrategy {
     }
     records.push({ fromSequence: skipped[0]!.sequence, throughSequence: through, reason: 'review-not-started',
       cause: V1_SKIPPED_INPUT_CAUSE, at, attempts: pressure.attempts });
+    records = records.flatMap((record) => this.v1GapsAroundPlan(record, rows));
     const prev = this.state;
     this.state = {
       ...this.state,
@@ -2639,7 +2681,8 @@ export class BundleMemoryStrategy implements ContextStrategy {
       return this.stopV1Pressure(pressure, this.v1NoMoveStop(through), gap);
     }
     const ctx = this.lastStrategyCtx!;
-    const firstOpen = this.v1Rows(ctx.messageStore.getAll()).find((m) =>
+    const rows = this.v1Rows(ctx.messageStore.getAll());
+    const firstOpen = rows.find((m) =>
       m.sequence >= this.state.anchor && m.sequence > this.state.reviewedThroughSequence);
     const record: V1UnreviewedGap | null = gap && firstOpen && firstOpen.sequence <= through ? {
       fromSequence: firstOpen.sequence,
@@ -2649,10 +2692,11 @@ export class BundleMemoryStrategy implements ContextStrategy {
       at: new Date(this.now()).toISOString(),
       attempts: pressure.attempts,
     } : null;
+    const records = record ? this.v1GapsAroundPlan(record, rows) : [];
     const prev = this.state;
     this.state = {
       ...this.state,
-      ...(record ? { v1Gaps: [...(this.state.v1Gaps ?? []), record], ...this.v1TimelineOwing([record]) } : {}),
+      ...(record ? { v1Gaps: [...(this.state.v1Gaps ?? []), ...records], ...this.v1TimelineOwing(records) } : {}),
       v1Pressure: {
         boundary: through, attempts: pressure.attempts, actualTokens: pressure.actual, capTokens: pressure.cap,
         limitTokens: pressure.limit, startedAt: pressure.startedAt, moveThrough: through,
@@ -2761,7 +2805,7 @@ export class BundleMemoryStrategy implements ContextStrategy {
     if (boundary === null || boundary < this.state.anchor) return this.stopV1Pressure(pressure, 'held-input-exceeds-cap');
     // An uncertain or incomplete write is never retried without reconciliation.
     const priorWriteStop = this.v1PressureWriteStop();
-    if (priorWriteStop) return this.settleV1Pressure(pressure, { reason: 'write-unconfirmed', cause: priorWriteStop });
+    if (priorWriteStop) return this.settleV1Pressure(pressure, priorWriteStop);
     // Historical credit already covers B: nothing to review, only the move.
     if (this.state.reviewedThroughSequence >= boundary) return this.settleV1Pressure(pressure);
     if (this.nativeDeclineRetryAt !== null && this.now() < this.nativeDeclineRetryAt) return;
@@ -2790,8 +2834,9 @@ export class BundleMemoryStrategy implements ContextStrategy {
     if (this.admissionPressure !== pressure || this.detached || this.coordinator.isStopped()) return;
     const writeStop = this.v1PressureWriteStop() ??
       (outcome && !outcome.ok && outcome.writeOutcome
-        ? (outcome.writeOutcome === 'partial' ? 'incomplete-write-plan' : 'uncertain-write') : undefined);
-    if (writeStop) return this.settleV1Pressure(pressure, { reason: 'write-unconfirmed', cause: writeStop });
+        ? { reason: 'write-unconfirmed' as const, cause: outcome.writeOutcome === 'partial' ? 'incomplete-write-plan' : 'uncertain-write' }
+        : undefined);
+    if (writeStop) return this.settleV1Pressure(pressure, writeStop);
     if (this.storageFault) return this.stopV1Pressure(pressure, 'recovery-fault');
     const assessment = this.getLastNativeAssessment();
     if (outcome?.ok) {
@@ -4524,6 +4569,8 @@ export class BundleMemoryStrategy implements ContextStrategy {
       head: string;
       ops: ReviewWriteReconciliation['ops'];
       landedCore: Map<string, string>;
+      /** The commit of each landed operation, by its ID. */
+      landed: Map<string, string>;
       lastCoreCommit: string | null;
       core: CoreSnapshot;
       /**
@@ -4547,6 +4594,7 @@ export class BundleMemoryStrategy implements ContextStrategy {
       const dirtyRows = publications ? [] : store.readDirectReceipts(new Set(journal.ops.map(op => op.operationId)));
       const ops: Evidence['ops'] = [];
       const landedCore = new Map<string, string>();
+      const landed = new Map<string, string>();
       /** Each landed core file's text before its write (null: the file did not exist). */
       const beforeImages = new Map<string, string | null>();
       let lastCoreCommit: string | null = null;
@@ -4570,6 +4618,7 @@ export class BundleMemoryStrategy implements ContextStrategy {
             ? 'landed' : 'diverged';
           // Contradicted evidence gives no credit for the commit that is there, and stages no core of it.
           if (outcome === 'landed' && attempted(op.operationId) === 'unclear') outcome = 'unclear';
+          if (outcome === 'landed') landed.set(op.operationId, committed.commit);
           if (outcome === 'landed' && op.conceptId.startsWith('core/')) {
             landedCore.set(relativePath, committed.sha256);
             beforeImages.set(relativePath, store.committedFileText(committed.parent, relativePath));
@@ -4607,7 +4656,7 @@ export class BundleMemoryStrategy implements ContextStrategy {
       }
       const coreBefore = snapshot(orderCoreFiles(beforeFiles));
       if (store.gitHead() !== head) throw new Error('the bundle HEAD moved while evidence was read');
-      return { head, ops, landedCore, lastCoreCommit, core, coreBefore, coreCommitted, ledger };
+      return { head, ops, landedCore, landed, lastCoreCommit, core, coreBefore, coreCommitted, ledger };
     };
 
     /** `capture`, for gitPublication over a fresh answer of OKFy. */
@@ -4725,6 +4774,9 @@ export class BundleMemoryStrategy implements ContextStrategy {
       next = this.withUnclearGap(next, Math.max(unclear ? journal.proposedThroughSequence : 0,
         this.openedBefore([...contradicted.keys()].filter(a => !planned.has(publications!.get(a)!.operationId)))));
     }
+    // One state write takes the plan off the record and credits it, so it can be credited once at most.
+    const credit = contradicted.size === 0 ? this.publishedCredit(journal, evidence.landed) : null;
+    if (credit) next = this.withV1Timeline(next, [credit]);
     try {
       for (const [attempt, reason] of contradicted) publications!.unclear(attempt, reason);
       this.state = next;
@@ -4748,6 +4800,7 @@ export class BundleMemoryStrategy implements ContextStrategy {
       `Review write stop reconciled ${this.releasingPublications ? 'from the recorded publications' : 'explicitly'} ` +
       `(${ops.filter(op => op.outcome === 'landed').length} of ${ops.length} recorded writes landed` +
       `${unclear ? ', one closed as unclear and recorded as a gap' : ''}); ` +
+      (credit ? `its Review is credited for its own stretch only, sequences ${credit.fromSequence}-${credit.throughSequence}; ` : '') +
       `frontier unchanged at ${this.state.reviewedThroughSequence}.` +
       (pressureStillHeld ? ' The ordinary turn remains held by v1 pressure recovery.' : ''),
       pressureStillHeld,
@@ -4761,6 +4814,67 @@ export class BundleMemoryStrategy implements ContextStrategy {
       ...report,
       ...(landedCore.size > 0 && pendingGeneration ? { pendingGeneration: pendingGeneration.tag } : {}),
       reviewedThroughSequence: this.state.reviewedThroughSequence,
+    };
+  }
+
+  /** The digest that binds a plan to the stored rows its Review read (ReviewWriteSource.sha256); null without a row at each end. */
+  private v1StretchDigest(from: Sequence, through: Sequence): string | null {
+    const rows = this.v1Rows(this.lastStrategyCtx?.messageStore.getAll() ?? []).filter((m) => m.sequence >= from && m.sequence <= through);
+    if (rows[0]?.sequence !== from || rows.at(-1)?.sequence !== through) return null;
+    return sha256Text(JSON.stringify(rows.map((m) => [m.sequence, m.id, m.participant, m.content])));
+  }
+
+  /**
+   * gitPublication: the timeline entry that credits a plan the window moved past under pressure while its
+   * publications were not settled, or null. It is the entry a late Review of that gap would leave, without a
+   * second Review, and like one it moves no frontier. Only where all of this is exact:
+   *
+   *  - every write of the plan landed, each by the commit its own settled publication names; a plan with one that
+   *    did not, and one whose confirmed writes the Host itself refused to credit, never;
+   *  - the plan names the stretch its Review read, and the stored rows of it are still those, unchanged;
+   *  - exactly that stretch is a recorded gap, and no Review has answered for it.
+   *
+   * Without a gap of it the stretch is still open, and the next Review reads it as before.
+   */
+  private publishedCredit(
+    journal: ReviewWriteJournal, landed: ReadonlyMap<string, string>,
+  ): Omit<V1TimelineCredited, 'version' | 'ordinal'> | null {
+    const publications = this.coordinator.publications;
+    const { source } = journal;
+    // The second is the same refusal where its record could not be saved and only this process knows it.
+    if (!publications || !source || journal.blockedReason === 'credit-not-finalized' ||
+        this.coordinator.getUnreconciledWrite()?.cause === 'credit-not-finalized') return null;
+    if (!this.config.nativeReview.v1Timeline || this.v1TimelineOff || this.v1TimelineFault || this.state.v1Timeline?.skipped) return null;
+    const { fromSequence, throughSequence } = source;
+    const published = journal.ops.every((op) => {
+      const commit = landed.get(op.operationId);
+      return commit !== undefined && publications.of(op.operationId).some((a) =>
+        !a.unclear && a.intent?.outcome === 'published' && a.intent.phase === 'settled' && a.intent.new === commit);
+    });
+    if (!published) return null;
+    let entries: V1TimelineEntry[];
+    try {
+      if (this.v1StretchDigest(fromSequence, throughSequence) !== source.sha256) return null;
+      entries = this.v1LateEntries();
+    } catch {
+      return null;
+    }
+    const gap = entries.find((entry): entry is V1TimelineGap =>
+      entry.kind === 'gap' && entry.fromSequence === fromSequence && entry.throughSequence === throughSequence);
+    if (!gap) return null;
+    const answered = entries.some((entry) => entry.kind === 'credited' &&
+      (entry.late?.gap === gap.ordinal || (entry.fromSequence <= throughSequence && entry.throughSequence >= fromSequence)));
+    if (answered) return null;
+    return {
+      kind: 'credited', fromSequence, throughSequence, fromAt: gap.fromAt, throughAt: gap.throughAt, rows: gap.rows,
+      recordedAt: new Date(this.now()).toISOString(),
+      // The plan's record holds no text of the Review, so none can be given here.
+      summary: `The Review of [h${gap.ordinal}] was interrupted while its writes were published; all of them are proven published. ` +
+        'Its own summary and handoff were not kept.',
+      handoff: null,
+      writes: journal.ops.map((op) => ({ path: op.mode === 'move' ? op.destination! : op.conceptId, mode: op.mode,
+        ...(op.mode === 'move' ? { from: op.conceptId } : {}), commit: landed.get(op.operationId)! })),
+      late: { gap: gap.ordinal, model: source.model, settled: true },
     };
   }
 
@@ -4895,7 +5009,7 @@ export class BundleMemoryStrategy implements ContextStrategy {
       if (code === null) {
         this.publicationRetry = { at: 0, delayMs: PUBLICATION_RETRY_MS };
         if (this.publicationsHeldCode !== null && !this.coordinator.hasUnreconciledWrite()) {
-          this.coordinator.notice('bundle-publication-held-clear', 'Memory Review writes may go on; nothing was sent again or credited');
+          this.coordinator.notice('bundle-publication-held-clear', 'Memory Review writes may go on; nothing was sent again');
         }
       } else {
         const { delayMs } = this.publicationRetry;
@@ -5474,6 +5588,22 @@ export class BundleMemoryStrategy implements ContextStrategy {
       (this.state.v1Gaps ?? []).reduce((max, gap) => Math.max(max, gap.throughSequence), this.state.reviewedThroughSequence) + 1,
       Number.MAX_SAFE_INTEGER,
     ).first;
+    // gitPublication: what the plan's Review read, for a credit after an interruption (publishedCredit). Taken at the
+    // plan's first save, before any dispatch, and only if the stored rows are still exactly the ones that were read.
+    let planSource: { planId: string; source: ReviewWriteSource | null } | null = null;
+    const withSource = (journal: ReviewWriteJournal | null): ReviewWriteJournal | null => {
+      if (!journal || !v1 || !this.coordinator.publications) return journal;
+      if (planSource?.planId !== journal.planId) {
+        const through = journal.proposedThroughSequence;
+        const read = preWriteValidated?.maxSafeSequence === through && sourceFirst !== null &&
+          sourceFirst >= (activeMessages[0]?.sequence ?? Infinity) &&
+          revalidateStateIntegrity(through, preWriteValidated.sourceDigest, { requireReviewClientOpen: false }).ok;
+        const sha256 = read ? this.v1StretchDigest(sourceFirst, through) : null;
+        planSource = { planId: journal.planId, source: sha256 !== null && sourceFirst !== null
+          ? { fromSequence: sourceFirst, throughSequence: through, sha256, model: this.model } : null };
+      }
+      return planSource.source ? { ...journal, source: planSource.source } : journal;
+    };
     let nativePassCode: NativeReviewPassCode = 'internal-failure';
     const passOrdinal = mode === 'native' ? ++this.nativePassOrdinal : 0;
     let nativePassStage: NativeReviewPassStage = { pass: passOrdinal };
@@ -5496,7 +5626,7 @@ export class BundleMemoryStrategy implements ContextStrategy {
       revalidateBeforeRead: (maxSeq, digest) => revalidateNewEffect(maxSeq, digest),
       ...(native ? {
         native,
-        writeJournal: { save: (journal: ReviewWriteJournal | null) => this.saveReviewWriteJournal(journal) },
+        writeJournal: { save: (journal: ReviewWriteJournal | null) => this.saveReviewWriteJournal(withSource(journal)) },
       } : {}),
       revalidateBeforeWrite: (maxSeq, digest, writtenConceptId) => {
         const res = revalidateNewEffect(maxSeq, digest);
@@ -6130,7 +6260,7 @@ export class BundleMemoryStrategy implements ContextStrategy {
         await this.recoverV1Pressure(ctx, pressure);
       } catch {
         const writeStop = this.v1PressureWriteStop();
-        if (writeStop) this.settleV1Pressure(pressure, { reason: 'write-unconfirmed', cause: writeStop });
+        if (writeStop) this.settleV1Pressure(pressure, writeStop);
         else this.stopV1Pressure(pressure, 'recovery-fault');
       } finally {
         pressure.recovering = false;
@@ -6300,8 +6430,13 @@ export class BundleMemoryStrategy implements ContextStrategy {
 
     // 2b. Never trigger another Review or move the window after an ambiguous
     //     dispatched OKFy write until operator reconciliation + restart.
+    //     gitPublication with v1AutoStart: the turn is not refused for good.
+    //     It takes the pressure hold below, and recovery moves the window
+    //     past an ordinary gap, the stop and its records left as they are.
     const halted = this.coordinator.getUnreconciledWrite();
-    if (halted) {
+    const recovers = !dryRun && this.v1Auto && this.coordinator.publications !== null &&
+      (this.admissionPressure?.limit ?? this.coordinator.getConfiguredContextLimitTokens() ?? null) !== null;
+    if (halted && !recovers) {
       const reason = halted.publication
         ? `rollover stopped: ${this.reviewStopText(halted)}`
         : `rollover stopped after ambiguous OKFy write outcome for ${halted.conceptId}; ` +

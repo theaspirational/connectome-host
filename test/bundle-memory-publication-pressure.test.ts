@@ -1,0 +1,463 @@
+// gitPublication under v1 context pressure (v1Window + v1AutoStart): the window moves past a publication that is not
+// settled, and a later proof of it credits exactly its own stretch, once.
+//
+// A real framework, its budget hold and its own maintenance, a real Chronicle store that is reopened, a real Git bundle,
+// and a scripted provider. The Review client is scripted here: it keeps the publication contract (publication-link.ts)
+// over plain Git, and `okfy.locked` stands for another writer that holds OKFy's review lock. Fictional data only.
+import { extensionRequestHooks } from './bundle-memory-host.js';
+import { afterEach, beforeEach, describe, expect, test } from 'bun:test';
+import { execFileSync } from 'node:child_process';
+import { createHash, randomUUID } from 'node:crypto';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { dirname, join } from 'node:path';
+import { AgentFramework, type Module, type ProcessEvent } from '@animalabs/agent-framework';
+import { Membrane, type ProviderAdapter, type ProviderRequest, type ProviderResponse } from '@animalabs/membrane';
+import { BundleMemoryCoordinator } from '../extensions/bundle-memory/coordinator.js';
+import { readDnaManifest } from '../extensions/bundle-memory/dna-manifest.js';
+import { BundleMemoryModule } from '../extensions/bundle-memory/module.js';
+import { digest, OkfyWriteAmbiguousError, type ReviewMemory } from '../extensions/bundle-memory/okfy.js';
+import { estimateNativeRequestTokens } from '../extensions/bundle-memory/native-review.js';
+import type { PublicationIntent } from '../extensions/bundle-memory/publication-journal.js';
+import { readReviewWriteJournal, BundleMemoryStrategy } from '../extensions/bundle-memory/strategy.js';
+import { resolveBundleMemoryConfig, type ReviewWriteJournal, type V1TimelineCredited } from '../extensions/bundle-memory/types.js';
+import { readV1Timeline } from '../extensions/bundle-memory/timeline-read.js';
+import { buildFrameworkAgentConfig } from '../src/framework-agent-config.js';
+import { LoggingProviderAdapter } from '../src/logging-provider-wrapper.js';
+import {
+  hostMembraneRegistry, PRIVATE_COMPLETION_EVIDENCE, registerPrivateAttemptView,
+  type DeclaresPrivateCompletionEvidence, type PrivateCompletionEvidence,
+} from '../src/private-provider-attempt.js';
+import { recipeFormatter } from '../src/recipe-formatter.js';
+import { validateRecipe } from '../src/recipe.js';
+
+const AGENT = 'Synthetic';
+const FAILED = 'bundle-native-review-failed';
+const EMPTY = createHash('sha256').digest('hex');
+const page = (body: string) => `---\ntype: Memory\ntitle: Synthetic\ndescription: Synthetic.\n---\n${body}\n`;
+/** About 38k tokens each as a request: two of them are over the 70k admission of a 100k context limit, one is well inside. */
+const long = (mark: string, chars = 110_000) => `${mark}: ` + 'the fictional team moved the weekly meeting to the north room. '.repeat(6_000).slice(0, chars);
+
+let root: string;
+let bundle: string;
+let clock = 0;
+const open: Array<() => Promise<void>> = [];
+const git = (args: string[], input?: string) => execFileSync('git', ['-C', bundle, ...args], { encoding: 'utf8', input,
+  env: { PATH: '/usr/bin:/bin', HOME: root, GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null', GIT_AUTHOR_NAME: 'Fixture',
+    GIT_AUTHOR_EMAIL: 'fixture@example.invalid', GIT_COMMITTER_NAME: 'Fixture', GIT_COMMITTER_EMAIL: 'fixture@example.invalid' },
+  stdio: ['pipe', 'pipe', 'pipe'] }).trim();
+const commits = () => Number(git(['rev-list', '--count', 'main']));
+
+/** Outlives a Host start, as the bundle and OKFy's lock do. */
+const okfy = {
+  /** One entry a write: where it is interrupted, or null. */
+  faults: [] as Array<'before-refs' | 'after-refs' | null>,
+  locked: false,
+  writes: 0,
+};
+
+function reviewClient(coordinator: BundleMemoryCoordinator): ReviewMemory {
+  let lost = false;
+  const file = (id: string) => join(bundle, `${id}.md`);
+  const settle = (intent: PublicationIntent): PublicationIntent => ({ ...intent, phase: 'settled', outcome: 'published' });
+  return {
+    readNote: async () => '', takesOrigin: async () => false, takesDelete: async () => false, takesMove: async () => false,
+    query: async query => ({ query, results: [], omitted: [] }),
+    show: async id => existsSync(file(id))
+      ? { id, exists: true, content: readFileSync(file(id), 'utf8'), sha256: digest(readFileSync(file(id), 'utf8')), truncated: false }
+      : { id, exists: false },
+    write: async (id, content, base, _evidence, operationId) => {
+      okfy.writes++;
+      const journal = coordinator.publications!;
+      const attempt = randomUUID();
+      journal.open(attempt, operationId!);
+      const old = git(['rev-parse', 'main']);
+      const row = JSON.stringify({ event: 'accept', origin: 'agent-direct', target: id,
+        base_sha256: base === 'absent' ? null : base, receipt: { id: operationId, sha256: digest(content) } }) + '\n';
+      const ledger = readFileSync(join(bundle, 'meta/memory.jsonl'), 'utf8');
+      const log = readFileSync(join(bundle, 'log.md'), 'utf8');
+      const files: Array<[string, string]> = [[`${id}.md`, content], ['meta/memory.jsonl', ledger + row], ['log.md', `${log}- ${id}\n`]];
+      // The commit exists before any ref or file moves, as in OKFy.
+      for (const [path, text] of files) git(['update-index', '--add', '--cacheinfo', `100644,${git(['hash-object', '-w', '--stdin'], text)},${path}`]);
+      const commit = git(['commit-tree', git(['write-tree']), '-p', old, '-m', `okfy publish\n\nOkfy-Operation: ${operationId}`]);
+      const oid = (n: string) => n.repeat(40);
+      const intent: PublicationIntent = { version: 1, attempt, operation_id: operationId!, request: digest(content), ref: 'refs/heads/main',
+        old, new: commit, epoch: { old: oid('1'), new: oid('2') }, memory: { length: Buffer.byteLength(ledger), sha256: digest(ledger) },
+        log: { length: Buffer.byteLength(log), sha256: digest(log) }, plan: digest(attempt), phase: 'intent', outcome: 'unknown' };
+      journal.record(attempt, intent);
+      const fault = okfy.faults.shift() ?? null;
+      const gone = () => { lost = true; return new OkfyWriteAmbiguousError(operationId!, 'fixture: the child ended'); };
+      if (fault === 'before-refs') {
+        git(['read-tree', old]);
+        throw gone();
+      }
+      for (const [path, text] of files) {
+        mkdirSync(dirname(join(bundle, path)), { recursive: true });
+        writeFileSync(join(bundle, path), text);
+      }
+      git(['update-ref', 'refs/heads/main', commit, old]);
+      if (fault === 'after-refs') throw gone();
+      journal.record(attempt, settle(intent));
+      return { commit, sha256: digest(content) };
+    },
+    publications: {
+      supported: async () => true,
+      lost: () => lost,
+      recover: async intent => {
+        if (okfy.locked) return { error: 'E_MEMORY_UNCERTAIN', operation_id: intent.operation_id, message: 'fixture: another writer holds the review lock' };
+        const landed = git(['rev-list', '--first-parent', 'main']).split('\n').includes(intent.new);
+        return landed ? { outcome: 'published', intent: settle(intent) }
+          : { outcome: 'not-published', intent: { ...intent, phase: 'fenced', outcome: 'not-published' } };
+      },
+      ledger: async () => {
+        const bytes = readFileSync(join(bundle, 'meta/memory.jsonl'));
+        const all = { length: bytes.length, sha256: bytes.length ? createHash('sha256').update(bytes).digest('hex') : EMPTY };
+        return { version: 1, path: 'meta/memory.jsonl', state: 'valid', reason: null, head: git(['rev-parse', 'main']), file: all, committed: all,
+          pending: { length: 0, sha256: EMPTY, rows: 0 }, torn: null };
+      },
+      salvage: async () => false,
+    },
+    close: async () => {},
+  };
+}
+
+/** Ordinary turns answer 'Acknowledged.'; a private Review round takes the next scripted reply. */
+class Scripted implements ProviderAdapter, DeclaresPrivateCompletionEvidence {
+  readonly name = 'scripted-publication-pressure';
+  readonly reportsContentAlterations = true;
+  readonly usageCacheConvention = 'cache-excluded' as const;
+  readonly plans: string[] = [];
+  readonly ordinary: ProviderRequest[] = [];
+  reviews = 0;
+  late = 0;
+  /** The normalized request on its way: its own estimate is the usage reported, or AF would learn that requests are tiny. */
+  normalized: unknown = null;
+  [PRIVATE_COMPLETION_EVIDENCE](response: ProviderResponse): PrivateCompletionEvidence | undefined {
+    return typeof response.providerStopReason === 'string' ? { protocol: 'anthropic-messages', token: response.providerStopReason } : undefined;
+  }
+  supportsModel(): boolean { return true; }
+  async complete(request: ProviderRequest): Promise<ProviderResponse> {
+    this.late++;
+    return this.answer(request, JSON.stringify({ action: 'no_change', summary: 'nothing durable', candidates: ['none'] }));
+  }
+  async stream(request: ProviderRequest, callbacks: Parameters<ProviderAdapter['stream']>[1], options?: Parameters<ProviderAdapter['stream']>[2]): Promise<ProviderResponse> {
+    options?.onRequest?.(request);
+    let reply = 'Acknowledged.';
+    if (JSON.stringify(request.messages).includes('[Memory Review: private pass]')) {
+      this.reviews++;
+      reply = this.plans.shift() ?? JSON.stringify({ action: 'no_change', summary: 'nothing durable', candidates: [] });
+    } else this.ordinary.push(request);
+    callbacks.onChunk?.(reply);
+    return this.answer(request, reply);
+  }
+  private answer(request: ProviderRequest, reply: string): ProviderResponse {
+    return { content: [{ type: 'text', text: reply }], stopReason: 'end_turn', providerStopReason: 'end_turn',
+      usage: { inputTokens: this.normalized ? estimateNativeRequestTokens(this.normalized as never) : 10, outputTokens: 10 }, model: request.model, rawRequest: request, raw: {} };
+  }
+  /** One Review that creates these pages: its read of them, then its plan. */
+  creates(...ids: string[]): void {
+    this.plans.push(
+      JSON.stringify({ action: 'lookup', queries: [{ text: 'meetings' }], shows: ids }),
+      JSON.stringify({ action: 'plan', summary: 'new notes', candidates: ['a fact'],
+        updates: ids.map(path => ({ path, mode: 'create', baseSha256: 'absent', content: page(`Fictional ${path}.`) })) }));
+  }
+}
+
+async function until(done: () => boolean, what: string, each: () => void = () => {}) {
+  for (let i = 0; i < 1_500; i++) {
+    if (done()) return;
+    each();
+    await Bun.sleep(10);
+  }
+  throw new Error(`it did not happen: ${what}`);
+}
+
+/** A whole Host over the same store and bundle. */
+async function boot(nativeReview: Record<string, unknown> = {}) {
+  const coordinator = new BundleMemoryCoordinator(resolveBundleMemoryConfig({
+    bundlePath: bundle, dnaSha256: readDnaManifest(bundle).sha256, gitPublication: true, readBeforeWrite: { enabled: true },
+    nativeReview: { enabled: true, v1Window: true, v1AutoStart: true, v1Timeline: true, lookupReserveTokens: 0, ...nativeReview } }));
+  const strategy = new BundleMemoryStrategy(coordinator, 'gpt-5.4', () => Date.now() + clock);
+  const module = new BundleMemoryModule(coordinator, async () => reviewClient(coordinator));
+  const inbox: Module = {
+    name: 'inbox', start: async () => {}, stop: async () => {}, getTools: () => [],
+    handleToolCall: async () => ({ success: false, error: 'none' }),
+    onProcess: async (event: ProcessEvent) => (event.type as string) === 'fixture-edit'
+      ? { editMessages: [{ messageId: (event as unknown as { id: string }).id as never, content: [{ type: 'text', text: 'Edited afterwards.' }] }] }
+      : event.type !== 'external-message' ? {} : {
+          addMessages: [{ participant: 'User', content: [{ type: 'text', text: String((event as { content?: unknown }).content) }] }],
+          requestInference: true },
+  };
+  const recipe = validateRecipe({ name: 'publication-pressure', agent: { name: AGENT, model: 'gpt-5.4', provider: 'anthropic', systemPrompt: '', clock: false } });
+  const adapter = new Scripted();
+  const guards = extensionRequestHooks({ requestGuards: [raw => coordinator.assertProviderPack(raw)] }) as
+    { hooks: { beforeRequest(normalized: unknown, formatted: unknown): void } };
+  const membrane = new Membrane(new LoggingProviderAdapter(adapter, join(root, 'calls.jsonl')), {
+    hooks: { beforeRequest(normalized: unknown, formatted: unknown) { adapter.normalized = normalized; return guards.hooks.beforeRequest(normalized, formatted); } } as never,
+    formatter: recipeFormatter(recipe, 'anthropic', 'gpt-5.4'), assistantParticipant: AGENT, registry: hostMembraneRegistry() });
+  registerPrivateAttemptView(membrane);
+  const errors: string[] = [];
+  const fw = await AgentFramework.create({
+    storePath: join(root, 'store'), membrane, maintenanceIntervalMs: 10, modules: [module, inbox],
+    errorPolicy: { maxRetries: 0, onInferenceError: (e: Error) => { errors.push(e.message); return { retry: false as const }; } },
+    agents: [{ ...buildFrameworkAgentConfig(recipe, AGENT, 'gpt-5.4', strategy), contextBudgetTokens: 100_000 }] });
+  const notices: Array<{ kind: string; message: string; data?: Record<string, unknown> }> = [];
+  const sink = fw.notifyOps.bind(fw);
+  fw.notifyOps = (kind, agent, message, data) => { notices.push({ kind, message, ...(data ? { data } : {}) }); sink(kind, agent, message, data); };
+  module.setFramework(fw);
+  let stopped = false;
+  const stop = async () => { if (!stopped) { stopped = true; await fw.stop(); } };
+  open.push(stop);
+  const cm = fw.getAgent(AGENT)!.getContextManager();
+  fw.start();
+  const push = (event: Record<string, unknown>) => fw.pushEvent({ source: 'fixture', ...event } as unknown as ProcessEvent);
+  const idle = () => fw.getHostModeStatus().activeTurns === 0;
+  const say = async (content: string) => {
+    const before = adapter.ordinary.length;
+    push({ type: 'external-message', content });
+    await until(() => adapter.ordinary.length > before && idle(), 'the turn was answered');
+  };
+  const row = (mark: string) => cm.getAllMessages().find(m => JSON.stringify(m.content).includes(`${mark}: `))!;
+  return { coordinator, strategy, fw, cm, adapter, notices, errors, stop, push, say, row,
+    journal: coordinator.publications!, held: () => coordinator.hasUnreconciledWrite(),
+    gaps: () => strategy.getV1Gaps(), timeline: () => strategy.getV1Timeline(),
+    credited: () => strategy.getV1Timeline().filter((e): e is V1TimelineCredited => e.kind === 'credited') };
+}
+type Host = Awaited<ReturnType<typeof boot>>;
+
+/** Many maintenance passes at the present time, and as many after every pause of the Host is over. */
+async function passes() {
+  await Bun.sleep(100);
+  clock += 700_000;
+  await Bun.sleep(150);
+}
+/** The lock is gone; time goes on until the Host has lifted its stop by itself. */
+async function settles(h: Host) {
+  okfy.locked = false;
+  await until(() => !h.held(), 'the stop was lifted', () => { clock += 1_000; });
+}
+/** The first long exchange, then a wake that does not fit beside it: the pressure Review's publication is interrupted. */
+async function interrupted(h: Host, faults: typeof okfy.faults, ids = ['notes/a']) {
+  await h.say(long('HISTORY'));
+  const reply = h.cm.getAllMessages().at(-1)!;
+  okfy.locked = true;
+  okfy.faults.push(...faults);
+  h.adapter.creates(...ids);
+  await h.say(long('WAKE'));
+  return { from: h.row('HISTORY').sequence, through: reply.sequence };
+}
+const planOf = (h: Host) => h.strategy.getReviewWriteHold() as ReviewWriteJournal;
+
+beforeEach(() => {
+  clock = 0;
+  Object.assign(okfy, { faults: [], locked: false, writes: 0 });
+  root = realpathSync(mkdtempSync(join(tmpdir(), 'bm-publication-pressure-')));
+  bundle = join(root, 'bundle');
+  for (const dir of ['dna', 'core', 'notes', 'meta']) mkdirSync(join(bundle, dir), { recursive: true });
+  writeFileSync(join(bundle, 'dna/10-fixture.md'), 'Synthetic DNA.\n');
+  writeFileSync(join(bundle, 'core/standing.md'), page('A fictional test team.'));
+  writeFileSync(join(bundle, 'meta/memory.jsonl'), '');
+  writeFileSync(join(bundle, 'log.md'), '# Log\n');
+  git(['init', '-q', '-b', 'main']);
+  git(['add', '-A']);
+  git(['commit', '-qm', 'Synthetic seed']);
+});
+afterEach(async () => {
+  for (const stop of open.splice(0)) await stop().catch(() => {});
+  rmSync(root, { recursive: true, force: true });
+});
+
+describe('gitPublication under context pressure', () => {
+  test('the window moves past the unsettled publication as an ordinary gap, the attempt stays held over a restart, and its later proof credits exactly that stretch once', async () => {
+    let h = await boot({ v1GapReview: true });
+    const { from, through } = await interrupted(h, ['after-refs']);
+    const history = h.row('HISTORY');
+
+    // The turn that waited was answered, in a window that starts at it. Nothing is credited or lost.
+    expect(JSON.stringify(h.adapter.ordinary.at(-1)!.messages)).not.toContain('HISTORY: ');
+    expect(h.strategy.getAnchor()).toBe(h.row('WAKE').sequence);
+    expect(h.gaps()).toMatchObject([{ fromSequence: from, throughSequence: through, reason: 'write-unconfirmed', cause: 'publication-unsettled' }]);
+    expect(h.notices.filter(n => n.kind === FAILED).map(n => n.data)).toMatchObject([
+      { outcome: 'gap', cause: 'write-unconfirmed', detail: 'publication-unsettled', fromSequence: from, throughSequence: through }]);
+    expect(h.strategy.getReviewedThroughSequence()).toBe(0);
+    expect(h.cm.getMessage(history.id)).toEqual(history);
+    expect(h.errors).toEqual([]);
+    const source = planOf(h).source!;
+    expect(source).toMatchObject({ fromSequence: from, throughSequence: through, model: 'gpt-5.4' });
+
+    // It was the 70% admission of the assembled request that found no room.
+    expect(h.strategy.getLastOrdinaryAdmission()).toMatchObject({ capTokens: 70_000 });
+    expect(h.notices.some(n => n.data?.code === 'ordinary-admission-held' && n.data.basis !== 'ordinary-room')).toBe(true);
+
+    // Unknown stays unknown, however often it is looked at.
+    await passes();
+    expect(h.held()).toBe(true);
+    expect(h.journal.outstanding()).toHaveLength(1);
+    expect(h.credited()).toEqual([]);
+    await h.stop();
+    h = await boot({ v1GapReview: true });
+    await passes();
+    expect([h.held(), h.journal.outstanding().length, h.credited().length]).toEqual([true, 1, 0]);
+    await h.say('SMALL: a question while the stop stands.');
+    expect(planOf(h).source).toEqual(source);
+    const plan = structuredClone(planOf(h));
+
+    await settles(h);
+    await passes();
+    const gap = h.timeline().find(e => e.kind === 'gap')!;
+    expect(h.credited()).toMatchObject([{ fromSequence: from, throughSequence: through, handoff: null,
+      writes: [{ path: 'notes/a', mode: 'create', commit: git(['rev-parse', 'main']) }],
+      late: { gap: gap.ordinal, model: 'gpt-5.4', settled: true } }]);
+    expect(h.timeline()).toHaveLength(2);
+    // The gap stays as recorded, the frontier did not jump, nothing was sent again, and no late Review was paid for it.
+    expect(h.gaps()).toHaveLength(1);
+    expect(h.strategy.getReviewedThroughSequence()).toBe(0);
+    expect([okfy.writes, commits(), h.adapter.late]).toEqual([1, 2, 0]);
+
+    // The same plan again finds its stretch answered; a restart adds nothing.
+    const credit = (host: Host) => (host.strategy as unknown as { publishedCredit(j: ReviewWriteJournal, l: Map<string, string>): unknown })
+      .publishedCredit(plan, new Map([[plan.ops[0]!.operationId, git(['rev-parse', 'main'])]]));
+    expect(credit(h)).toBeNull();
+    await h.stop();
+    h = await boot({ v1GapReview: true });
+    await passes();
+    expect(h.timeline()).toHaveLength(2);
+    expect(credit(h)).toBeNull();
+    expect([okfy.writes, commits(), h.adapter.late]).toEqual([1, 2, 0]);
+  }, 60_000);
+
+  test('nothing moves while there is room; under pressure only the plan\'s own stretch is credited later, the rows after it stay a gap', async () => {
+    const h = await boot();
+    await h.say(long('HISTORY'));
+    const through = h.cm.getAllMessages().at(-1)!.sequence;
+    okfy.locked = true;
+    okfy.faults.push('after-refs');
+    h.adapter.creates('notes/a');
+    expect(await h.strategy.triggerMemoryReview()).toMatchObject({ ok: false, writeOutcome: 'unknown' });
+    for (const n of [1, 2, 3]) await h.say(`SMALL-${n}: still room.`);
+    await passes();
+    expect([h.held(), h.strategy.getAnchor(), h.gaps().length, h.timeline().length]).toEqual([true, 0, 0, 0]);
+    const last = h.cm.getAllMessages().at(-1)!.sequence;
+
+    await h.say(long('WAKE'));
+    const from = h.row('HISTORY').sequence;
+    const rest = h.row('SMALL-1').sequence;
+    expect(h.gaps()).toMatchObject([
+      { fromSequence: from, throughSequence: through, cause: 'publication-unsettled' },
+      { fromSequence: rest, throughSequence: last, cause: 'publication-unsettled' }]);
+    expect(h.strategy.getAnchor()).toBe(h.row('WAKE').sequence);
+    await settles(h);
+    expect(h.credited()).toMatchObject([{ fromSequence: from, throughSequence: through }]);
+    expect(h.timeline().map(e => e.kind)).toEqual(['gap', 'gap', 'credited']);
+    expect(h.errors).toEqual([]);
+  }, 60_000);
+
+  test('settled before any pressure: no gap, so no credit; the stretch is still open', async () => {
+    const h = await boot();
+    await h.say(long('HISTORY'));
+    okfy.faults.push('after-refs');
+    h.adapter.creates('notes/a');
+    await h.strategy.triggerMemoryReview();
+    await settles(h);
+    expect([h.strategy.getReviewedThroughSequence(), h.gaps().length, h.timeline().length, h.strategy.getAnchor()]).toEqual([0, 0, 0, 0]);
+  }, 60_000);
+
+  test('a plan of a note and a core page, the second interrupted and landed: complete, so credited with both; the core is staged, not active', async () => {
+    const h = await boot();
+    const { from, through } = await interrupted(h, [null, 'after-refs'], ['notes/a', 'core/added']);
+    await settles(h);
+    const [head, first] = git(['rev-list', 'main']).split('\n');
+    expect(h.credited()).toMatchObject([{ fromSequence: from, throughSequence: through,
+      writes: [{ path: 'notes/a', commit: first }, { path: 'core/added', commit: head }] }]);
+    const lines = readV1Timeline({ entries: h.timeline(), paused: null }, { from: '2020-01-01T00:00:00Z', to: '2100-01-01T00:00:00Z' });
+    expect(JSON.stringify(lines)).toContain('the publication of its writes was interrupted and proven later');
+    expect(h.strategy.getState()).toMatchObject({ reviewedThroughSequence: 0, activeGeneration: { gen: 0 },
+      pendingGeneration: { gen: 1, gitCommit: head, reviewedThroughSequence: 0 } });
+    // The next turn is answered in the same window.
+    await h.say('SMALL: a question.');
+    expect(h.errors).toEqual([]);
+  }, 60_000);
+
+  for (const [what, faults, ids, landed] of [
+    ['a plan whose publication was fenced', ['before-refs'], ['notes/a'], 0],
+    ['a plan whose second write was fenced', [null, 'before-refs'], ['notes/a', 'notes/b'], 1],
+    ['a plan whose second write was never sent', ['after-refs'], ['notes/a', 'notes/b'], 1],
+  ] as const) {
+    test(`${what} is never credited: the gap stays open`, async () => {
+      const h = await boot();
+      const { from, through } = await interrupted(h, [...faults], [...ids]);
+      expect(h.gaps()).toMatchObject([{ fromSequence: from, throughSequence: through }]);
+      await settles(h);
+      await passes();
+      expect(h.timeline().map(e => e.kind)).toEqual(['gap']);
+      expect(commits()).toBe(1 + landed);
+      expect(okfy.writes).toBe(faults.length);
+    }, 60_000);
+  }
+
+  test('a row of the stretch that was changed since: no credit', async () => {
+    const h = await boot();
+    await interrupted(h, ['after-refs']);
+    const { id } = h.row('HISTORY');
+    h.push({ type: 'fixture-edit', id });
+    await until(() => JSON.stringify(h.cm.getMessage(id)).includes('Edited afterwards.'), 'the row was edited');
+    await settles(h);
+    expect(h.timeline().map(e => e.kind)).toEqual(['gap']);
+  }, 60_000);
+
+  test('a plan without its source on record: no credit; a source that is not the plan\'s own makes the record unreadable', async () => {
+    const h = await boot();
+    await interrupted(h, ['after-refs']);
+    const plan = planOf(h);
+    const read = (source: unknown) => readReviewWriteJournal({ ...plan, source }, h.strategy.getState() as never, 1_000_000).ok;
+    expect(read(plan.source)).toBe(true);
+    for (const change of [{ throughSequence: plan.source!.throughSequence - 1 }, { fromSequence: 0 }, { sha256: 'x' }, { model: '' }, { more: 1 }]) {
+      expect(read({ ...plan.source, ...change })).toBe(false);
+    }
+    const { source: _none, ...without } = plan;
+    (h.strategy as unknown as { saveReviewWriteJournal(j: unknown): void }).saveReviewWriteJournal(without);
+    await settles(h);
+    expect(h.timeline().map(e => e.kind)).toEqual(['gap']);
+  }, 60_000);
+
+  test('a stop because the Host itself refused the credit: the operator\'s, and no credit from it either', async () => {
+    let h = await boot();
+    await interrupted(h, ['after-refs']);
+    (h.strategy as unknown as { saveReviewWriteJournal(j: unknown): void })
+      .saveReviewWriteJournal({ ...planOf(h), state: 'blocked', blockedReason: 'credit-not-finalized' });
+    await h.stop();
+    okfy.locked = false;
+    h = await boot();
+    await passes();
+    expect(h.held()).toBe(true);
+    const hold = h.strategy.describeReviewWriteHold()!;
+    expect(await h.strategy.reconcileReviewWriteHold({ agentName: hold.agentName, bundleDnaSha256: hold.bundleDnaSha256,
+      operationId: hold.openOperationId! })).toMatchObject({ resolved: true, ops: [{ outcome: 'landed' }] });
+    expect(h.timeline().map(e => e.kind)).toEqual(['gap']);
+  }, 60_000);
+
+  test('a window over the ordinary room, and then an input no window can carry: the conversation goes on under the same stop', async () => {
+    const h = await boot();
+    await interrupted(h, ['after-refs']);
+    // Over the ordinary room (100k less the 16k reply reserve) by its rows alone, so refused before any admission.
+    await h.say(long('MID', 50_000));
+    expect(h.strategy.getAnchor()).toBe(h.row('WAKE').sequence);
+    await h.say(long('WIDE', 170_000));
+    expect(h.notices.some(n => n.data?.basis === 'ordinary-room')).toBe(true);
+    expect(h.strategy.getAnchor()).toBe(h.row('WIDE').sequence);
+    h.push({ type: 'external-message', content: long('HUGE', 340_000) });
+    await until(() => h.gaps().some(g => g.cause === 'held-input-skipped'), 'the input was skipped');
+    await h.say('NEXT: a short question.');
+    expect(JSON.stringify(h.adapter.ordinary.at(-1)!.messages)).toContain('NEXT: ');
+    expect(h.strategy.getAnchor()).toBeGreaterThan(h.row('HUGE').sequence);
+    expect(h.held()).toBe(true);
+    expect(h.journal.outstanding()).toHaveLength(1);
+    // Every row is in one gap at most, and stored.
+    const gaps = h.gaps();
+    for (let i = 1; i < gaps.length; i++) expect(gaps[i]!.fromSequence).toBeGreaterThan(gaps[i - 1]!.throughSequence);
+    for (const mark of ['HISTORY', 'WAKE', 'WIDE', 'HUGE']) expect(h.row(mark)).toBeDefined();
+    await settles(h);
+    expect(h.credited()).toHaveLength(1);
+    expect(okfy.writes).toBe(1);
+  }, 60_000);
+});
