@@ -674,12 +674,35 @@ no write going through wait longer each time, and after five in a row for the
 operator (`publication-repeated`). Damaged evidence, or a writer that is not
 excluded, keeps Review writes stopped (notice `bundle-publication-held`, with the
 code; `-clear` when they may go on) while ordinary turns continue. Any other hold
-still needs the operator, also one in memory alone. `epoch-stale` means that main
-no longer has the last published commit (an amend or a reset): OKFy then refuses
-every write, so no Review is started. The Host changes no ref; it looks again by
-itself, and goes on once main has that commit again. An OKFy adapter that
-does not offer the publication contract (`publication-link.ts`) gets no writes;
-there is no fallback to direct ones.
+still needs the operator, also one in memory alone, and one whose write OKFy
+answered while the Host's own check of it failed (`credit-not-finalized`). An
+OKFy adapter that does not offer the publication contract (`publication-link.ts`)
+gets no writes; there is no fallback to direct ones.
+
+The Host looks at start, before each Review, and while something is held again
+from agent-framework's maintenance pass, between ordinary turns. So with `maintenanceIntervalMs: 0` only a maintenance pass asked for by
+the operator, the end of a Review, a reconciliation or a restart makes it look.
+
+`epoch-stale` means that `main` no longer has the last published commit (an amend,
+a rebase or a reset). OKFy then refuses every write, and the Host starts no Review;
+only a rewrite during a Review can still cost that one, whose write is refused. The
+Host changes no ref. It goes on by itself once the commit is
+back, within these limits:
+
+- Do not rewrite published commits of a bundle's `main`; add commits on top.
+- The commit is the `commit` field of `git cat-file blob refs/okfy/epoch`. It must
+  be in the *first-parent* history of `main`. A merge that has it only as its
+  second parent does not lift the stop.
+- `git reset --hard <commit>` also discards every later commit and uncommitted
+  change on `main`. To keep them, commit your changes, make a branch of the present
+  `main` first (`git branch keep main`), reset `main` to the published commit, and
+  add your later commits on top again (`git cherry-pick`).
+- If Git has already pruned the commit, and no other clone or backup has it,
+  nothing lifts the stop: there is no supported command for it yet (OKFy would
+  need `okfy_publication_rebase`, see `publication-link.ts`). Review writes stay
+  stopped and ordinary turns continue. Do not edit or delete `refs/okfy/epoch`.
+- If the rewritten commit belongs to a plan that is still held, reconciling the
+  hold answers `diverged` until `main` has the commit again.
 
 The journal's recorded core file list is then bound to evidence the journal
 does not supply, before it is used. The trusted value is the confirmed
@@ -841,7 +864,9 @@ fixed sentence that says only what that cause establishes:
 - `incomplete-plan`: the write the plan stopped at was refused or never sent
   and did not land; any earlier write of the plan that was confirmed is kept.
 - `credit-not-finalized`: the write was confirmed, but the reviewed position
-  could not be credited or saved; do not repeat it.
+  could not be credited or saved; do not repeat it. With `gitPublication` also:
+  OKFy answered the write, and the Host's check of the answer or of the core
+  failed.
 - `process-lost`: a plan was still open when an earlier host process ended;
   whether its open write landed is not known.
 

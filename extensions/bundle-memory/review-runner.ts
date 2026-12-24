@@ -2193,6 +2193,8 @@ async function applyConfirmedReviewWrites(params: {
     | {
         kind: 'refused' | 'unknown' | 'stopped'; index: number; reason: string; operationId?: string;
         okfyCode?: string; okfyMessage?: string;
+        /** unknown: OKFy answered the write as committed, and the Host's check of it failed. */
+        answered?: boolean;
         /** Set when the pre-write gate stopped a later write before it was dispatched. */
         gate?: ReviewPreWriteRevalidation;
       }
@@ -2290,10 +2292,13 @@ async function applyConfirmedReviewWrites(params: {
       stop = { kind: 'stopped', index, reason, operationId: op.operationId };
       break;
     }
+    /** OKFy answered this write as committed; what fails from here on is the Host's own check. */
+    let answered = false;
     try {
       if (write.mode === 'move') {
         // An idle move: OKFy moves the notes/ page whole to its new ID and rewrites the links to it.
         const moved = await coordinator.reviewMemory!.move!(write.path, op.bases!, op.operationId, write.destination!);
+        answered = true;
         coreSnapshot = coordinator.loadDiskCore(dnaText);
         if (expected.size !== coreSnapshot.files.length ||
             coreSnapshot.files.some(f => expected.get(f.relativePath) !== digest(f.content)))
@@ -2319,6 +2324,7 @@ async function applyConfirmedReviewWrites(params: {
       if (write.mode === 'delete') {
         // An idle delete: OKFy removes the notes/ page (and rewrites the links to it, when it is replaced).
         const removed = await coordinator.reviewMemory!.remove!(write.path, op.bases!, op.operationId, write.replacedBy);
+        answered = true;
         coreSnapshot = coordinator.loadDiskCore(dnaText);
         if (expected.size !== coreSnapshot.files.length ||
             coreSnapshot.files.some(f => expected.get(f.relativePath) !== digest(f.content)))
@@ -2344,6 +2350,7 @@ async function applyConfirmedReviewWrites(params: {
       // The origin sent is the recorded one, read from the plan's own journal.
       const confirmed = await coordinator.reviewMemory!.write(write.path, content, base, provenance, op.operationId,
         options.native ? { branch: options.native.branch.name } : undefined, journal.origin, journal.originStructured === true);
+      answered = true;
       coreSnapshot = coordinator.loadDiskCore(dnaText);
       if (write.path.startsWith('core/')) expected.set(write.path + '.md', confirmed.sha256);
       if (expected.size !== coreSnapshot.files.length ||
@@ -2380,7 +2387,8 @@ async function applyConfirmedReviewWrites(params: {
         // (a client that generated its own) only the client's error names it.
         const operationId = sink ? op.operationId
           : err instanceof OkfyWriteAmbiguousError ? err.operationId : undefined;
-        stop = { kind: 'unknown', index, reason: String(err), ...(operationId ? { operationId } : {}) };
+        answered ||= err instanceof OkfyWriteAmbiguousError && err.answered;
+        stop = { kind: 'unknown', index, reason: String(err), answered, ...(operationId ? { operationId } : {}) };
       }
       break;
     }
@@ -2480,7 +2488,9 @@ async function applyConfirmedReviewWrites(params: {
         };
       }
     }
-    const cause = stop.kind === 'unknown' ? 'uncertain-effect' as const : 'incomplete-plan' as const;
+    // gitPublication: the Host lifts the stop of an interrupted write itself, so one that was answered is told apart.
+    const cause = stop.kind !== 'unknown' ? 'incomplete-plan' as const
+      : stop.answered && coordinator.publications ? 'credit-not-finalized' as const : 'uncertain-effect' as const;
     journal.state = 'blocked';
     journal.blockedReason = cause;
     const durable = sink !== undefined && save(journal);

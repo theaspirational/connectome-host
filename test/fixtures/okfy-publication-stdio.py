@@ -144,6 +144,8 @@ def tool(ident, name, arguments):
         out = {"error": code, "message": str(exc), "effect": "refused"}
     if fault("lose-answer"):
         die()
+    if fault("wrong-commit"):
+        out = {**out, "commit": "0" * 40}
     send({"jsonrpc": "2.0", "id": ident, "result": {"content": [{"type": "text", "text": json.dumps(out)}]}})
 
 

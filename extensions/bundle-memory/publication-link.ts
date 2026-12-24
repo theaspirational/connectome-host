@@ -51,6 +51,9 @@ export const PUBLICATION_SCRATCH_ENV = 'OKFY_PUBLICATION_SCRATCH';
 /** The open store's journal, or null while no store is open. */
 export type PublicationJournalSource = () => PublicationJournal | null;
 
+/** OKFy answered a write without an error, and the Host's own check of that answer failed: no interruption. */
+export class AnswerCheckError extends Error {}
+
 /** What a Review client that publishes by Git refs offers the reconciliation. */
 export interface PublicationClient {
   /** Whether the connected OKFy adapter does the three things above. Rejects when it could not be asked. */
@@ -196,7 +199,7 @@ export function linkPublications(
     if (intent.outcome !== 'published') throw failure ?? new Error('the publication is not settled');
     if (intent.phase !== 'settled') throw new Error(`published, but its files are ${intent.phase}`);
     if (answer === undefined) throw failure;
-    if (fields(JSON.parse(answer))?.commit !== intent.new) throw new Error('the answer names another commit than the publication');
+    if (fields(JSON.parse(answer))?.commit !== intent.new) throw new AnswerCheckError('the answer names another commit than the publication');
     return answer;
   };
 

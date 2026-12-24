@@ -5,7 +5,7 @@ import { join } from 'node:path';
 import { McplServerConnection, McplUnreapedLaunchError, type McplServerConfig } from '@animalabs/agent-framework';
 import { noteId } from './notes-scope.js';
 import {
-  linkPublications, okfyTakesPublication, PUBLICATION_SCRATCH_ENV, type PublicationClient, type PublicationJournalSource,
+  AnswerCheckError, linkPublications, okfyTakesPublication, PUBLICATION_SCRATCH_ENV, type PublicationClient, type PublicationJournalSource,
 } from './publication-link.js';
 import type { ReviewProvenanceEntry, SharedNote } from './types.js';
 import { compactReviewEvidenceRef, reviewProvenanceView, type ReviewEvidenceScope } from './review-provenance.js';
@@ -422,10 +422,13 @@ export class OkfyWriteRefusedError extends Error {
 
 export class OkfyWriteAmbiguousError extends Error {
   readonly operationId: string;
+  /** OKFy answered the write as published; the answer failed the Host's check (AnswerCheckError). */
+  readonly answered: boolean;
   constructor(operationId: string, err: unknown) {
     super(`Memory write not confirmed (${operationId}): ${err}`);
     this.name = 'OkfyWriteAmbiguousError';
     this.operationId = operationId;
+    this.answered = err instanceof AnswerCheckError;
   }
 }
 
@@ -511,7 +514,7 @@ async function writeMemory(callTool: CallTool, id: string, content: string, base
         value.operation_id !== operation || value.bases?.[id] !== base ||
         typeof value.commit !== 'string' || !/^[0-9a-f]{40,64}$/.test(value.commit) ||
         typeof version !== 'string' || !/^[0-9a-f]{64}$/.test(version))
-      throw new Error('no confirmed OKFy direct receipt');
+      throw new AnswerCheckError('no confirmed OKFy direct receipt');
     return { commit: value.commit, sha256: version };
   } catch (err) {
     if (err instanceof OkfyWriteRefusedError) throw err;
@@ -608,7 +611,7 @@ async function deleteMemory(callTool: CallTool, id: string, bases: Record<string
         value.operation_id !== operationId || value.bases?.[id] !== bases[id] ||
         (value.versions && Object.hasOwn(value.versions, id) && value.versions[id] !== 'absent') ||
         typeof value.commit !== 'string' || !/^[0-9a-f]{40,64}$/.test(value.commit)) {
-      throw new Error('no confirmed OKFy direct delete receipt');
+      throw new AnswerCheckError('no confirmed OKFy direct delete receipt');
     }
     return { commit: value.commit };
   } catch (err) {
@@ -701,7 +704,7 @@ export async function moveMemory(callTool: CallTool, id: string, bases: Record<s
         (value.versions && Object.hasOwn(value.versions, id) && value.versions[id] !== 'absent') ||
         typeof version !== 'string' || !/^[0-9a-f]{64}$/.test(version) ||
         typeof value.commit !== 'string' || !/^[0-9a-f]{40,64}$/.test(value.commit)) {
-      throw new Error('no confirmed OKFy direct move receipt');
+      throw new AnswerCheckError('no confirmed OKFy direct move receipt');
     }
     return { commit: value.commit, sha256: version };
   } catch (err) {

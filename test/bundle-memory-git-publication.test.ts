@@ -2,21 +2,32 @@
 // A fictional bundle in a real Git repository, a real Chronicle store, the Host's own Review client, and a scripted
 // stdio child that runs the real okfy core. Runs only with OKFY_CORE_SRC (the `core/src` of OKFy b6ed8e2f) given.
 // No provider, network or credentials. A "Host start" is a fresh coordinator and strategy over the reopened store.
-import './bundle-memory-host.js';
+import { extensionRequestHooks } from './bundle-memory-host.js';
 import { afterEach, beforeEach, describe, expect, test } from 'bun:test';
 import { execFileSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
+import { AgentFramework, type Module, type ProcessEvent } from '@animalabs/agent-framework';
 import { JsStore } from '@animalabs/chronicle';
+import { Membrane, type ProviderAdapter, type ProviderRequest, type ProviderResponse } from '@animalabs/membrane';
 import { BundleMemoryCoordinator } from '../extensions/bundle-memory/coordinator.js';
 import { readDnaManifest } from '../extensions/bundle-memory/dna-manifest.js';
-import { digest, OkfyWriteRefusedError, openReviewMemory } from '../extensions/bundle-memory/okfy.js';
+import { BundleMemoryModule } from '../extensions/bundle-memory/module.js';
+import { digest, OkfyWriteRefusedError, openReviewMemory, type ReviewMemory } from '../extensions/bundle-memory/okfy.js';
 import { settlePublications } from '../extensions/bundle-memory/publication-link.js';
 import { PublicationJournal, type PublicationIntent } from '../extensions/bundle-memory/publication-journal.js';
 import { BundleMemoryStrategy } from '../extensions/bundle-memory/strategy.js';
 import { resolveBundleMemoryConfig, type PersistedBundleStrategyState, type ReviewWriteJournal } from '../extensions/bundle-memory/types.js';
+import { buildFrameworkAgentConfig } from '../src/framework-agent-config.js';
+import { LoggingProviderAdapter } from '../src/logging-provider-wrapper.js';
+import {
+  hostMembraneRegistry, PRIVATE_COMPLETION_EVIDENCE, registerPrivateAttemptView,
+  type DeclaresPrivateCompletionEvidence, type PrivateCompletionEvidence,
+} from '../src/private-provider-attempt.js';
+import { recipeFormatter } from '../src/recipe-formatter.js';
+import { validateRecipe } from '../src/recipe.js';
 
 const CORE = process.env.OKFY_CORE_SRC ?? '';
 const HAS_CORE = CORE !== '' && existsSync(join(CORE, 'okfy/publication.py'));
@@ -664,6 +675,280 @@ describe.skipIf(!HAS_CORE)('gitPublication: evidence that does not settle it', (
     await h.strategy.releasePublications();
     expect(h.notices.filter(n => n.startsWith('bundle-publication-held'))).toHaveLength(1);
     expect(stored(h).reviewWriteJournal).toBeDefined();
+  }, 60_000);
+});
+
+/** Ordinary turns answer 'Acknowledged.'; a private Review round takes the next scripted reply, or changes nothing. */
+class Scripted implements ProviderAdapter, DeclaresPrivateCompletionEvidence {
+  readonly name = 'scripted-git-publication';
+  readonly reportsContentAlterations = true;
+  readonly usageCacheConvention = 'cache-excluded' as const;
+  readonly plans: string[] = [];
+  reviews = 0;
+  ordinary = 0;
+  duringTurn: (() => void) | null = null;
+  [PRIVATE_COMPLETION_EVIDENCE](response: ProviderResponse): PrivateCompletionEvidence | undefined {
+    return typeof response.providerStopReason === 'string' ? { protocol: 'anthropic-messages', token: response.providerStopReason } : undefined;
+  }
+  supportsModel(): boolean { return true; }
+  async complete(): Promise<ProviderResponse> { throw new Error('not used'); }
+  async stream(request: ProviderRequest, callbacks: Parameters<ProviderAdapter['stream']>[1], options?: Parameters<ProviderAdapter['stream']>[2]): Promise<ProviderResponse> {
+    options?.onRequest?.(request);
+    let reply = 'Acknowledged.';
+    if (JSON.stringify(request.messages).includes('[Memory Review: private pass]')) {
+      this.reviews++;
+      reply = this.plans.shift() ?? JSON.stringify({ action: 'no_change', summary: 'nothing durable', candidates: [] });
+    } else {
+      this.ordinary++;
+      this.duringTurn?.();
+    }
+    callbacks.onChunk?.(reply);
+    return { content: [{ type: 'text', text: reply }], stopReason: 'end_turn', providerStopReason: 'end_turn',
+      usage: { inputTokens: 10, outputTokens: 10 }, model: request.model, rawRequest: request, raw: {} };
+  }
+  /** One Review that creates `id`: its read of the page, then its plan. */
+  creates(id: string): void {
+    this.plans.push(
+      JSON.stringify({ action: 'lookup', queries: [{ text: 'meetings' }], shows: [id] }),
+      JSON.stringify({ action: 'plan', summary: 'a new note', candidates: ['a fact'],
+        updates: [{ path: id, mode: 'create', baseSha256: 'absent', content: page(`Fictional ${id}.`) }] }));
+  }
+}
+
+// Nothing below calls the strategy's tick or releasePublications: only agent-framework's own maintenance does.
+describe.skipIf(!HAS_CORE)('gitPublication: looked at again by the framework\'s maintenance', () => {
+  let clock = 0;
+  const AGENT = 'Synthetic';
+  /** A whole Host over `storePath`: the framework, the module that opens the Review client, and native Review. */
+  async function boot(over: { maintenanceIntervalMs?: number; afterWrite?: () => void } = {}) {
+    const coordinator = new BundleMemoryCoordinator(resolveBundleMemoryConfig({
+      bundlePath: bundle, dnaSha256: readDnaManifest(bundle).sha256, gitPublication: true, readBeforeWrite: { enabled: true },
+      nativeReview: { enabled: true, startHeadroomTokens: 500_000, reviewCeilingTokens: 400_000 } }));
+    const strategy = new BundleMemoryStrategy(coordinator, 'gpt-5.4', () => Date.now() + clock);
+    let ticks = 0;
+    const tick = strategy.tick.bind(strategy);
+    strategy.tick = ctx => { ticks++; return tick(ctx); };
+    const module = new BundleMemoryModule(coordinator, async (): Promise<ReviewMemory> => {
+      const memory = await openReviewMemory({ id: 'memory', command: '/usr/bin/python3', args: ['-B', SERVER, 'serve', bundle],
+        env, requestTimeoutMs: 30_000 }, () => coordinator.publications);
+      return {
+        ...memory,
+        // The fixture child has the write tools only.
+        takesOrigin: async () => false, takesDelete: async () => false, takesMove: async () => false,
+        readNote: async () => '',
+        query: async asked => ({ query: asked, results: [], omitted: [] }),
+        show: async id => {
+          const exists = existsSync(join(bundle, `${id}.md`));
+          return exists ? { id, exists, content: text(id), sha256: digest(text(id)), truncated: false } : { id, exists };
+        },
+        write: async (...args) => {
+          const receipt = await memory.write(...args);
+          over.afterWrite?.();
+          return receipt;
+        },
+      };
+    });
+    const inbox: Module = {
+      name: 'inbox', start: async () => {}, stop: async () => {}, getTools: () => [],
+      handleToolCall: async () => ({ success: false, error: 'none' }),
+      onProcess: async (event: ProcessEvent) => event.type !== 'external-message' ? {} : {
+        addMessages: [{ participant: 'User', content: [{ type: 'text', text: String((event as { content?: unknown }).content) }] }],
+        requestInference: true },
+    };
+    const recipe = validateRecipe({ name: 'git-publication', agent: { name: AGENT, model: 'gpt-5.4', provider: 'anthropic', systemPrompt: '', clock: false } });
+    const adapter = new Scripted();
+    const membrane = new Membrane(new LoggingProviderAdapter(adapter, join(root, 'calls.jsonl')), {
+      ...extensionRequestHooks({ requestGuards: [raw => coordinator.assertProviderPack(raw)] }),
+      formatter: recipeFormatter(recipe, 'anthropic', 'gpt-5.4'), assistantParticipant: AGENT, registry: hostMembraneRegistry() });
+    registerPrivateAttemptView(membrane);
+    const fw = await AgentFramework.create({
+      storePath, membrane, maintenanceIntervalMs: over.maintenanceIntervalMs ?? 10, modules: [module, inbox],
+      agents: [{ ...buildFrameworkAgentConfig(recipe, AGENT, 'gpt-5.4', strategy), contextBudgetTokens: 100_000 }] });
+    const notices: string[] = [];
+    const sink = fw.notifyOps.bind(fw);
+    fw.notifyOps = (kind, agent, message, data) => { notices.push(`${kind}: ${message}`); sink(kind, agent, message, data); };
+    module.setFramework(fw);
+    let stopped = false;
+    const stop = async () => { if (!stopped) { stopped = true; await fw.stop(); } };
+    open.push(stop);
+    fw.start();
+    const say = async (content: string) => {
+      const before = adapter.ordinary;
+      fw.pushEvent({ type: 'external-message', source: 'fixture', content } as ProcessEvent);
+      await until(() => adapter.ordinary > before && fw.getHostModeStatus().activeTurns === 0);
+    };
+    return { coordinator, strategy, module, fw, cm: fw.getAgent(AGENT)!.getContextManager(), adapter, notices, stop, say, ticks: () => ticks };
+  }
+  type Booted = Awaited<ReturnType<typeof boot>>;
+
+  async function until(done: () => boolean, each: () => void = () => {}) {
+    for (let i = 0; i < 800; i++) {
+      if (done()) return;
+      each();
+      await Bun.sleep(10);
+    }
+    throw new Error('it did not happen');
+  }
+  const isHeld = (h: Booted) => h.coordinator.hasUnreconciledWrite();
+  const heldAs = (h: Booted, code: string) => h.notices.some(n => n.startsWith('bundle-publication-held:') && n.includes(`(${code})`));
+  /** Many maintenance passes at the present time. */
+  const passes = () => Bun.sleep(150);
+  /** Time goes on, in steps longer than the first pause, until the Host has lifted its stop. */
+  const lifted = (h: Booted) => until(() => !isHeld(h), () => { clock += 1_000; });
+  const reconcile = (h: Booted) => {
+    const hold = h.strategy.describeReviewWriteHold()!;
+    return h.strategy.reconcileReviewWriteHold({ agentName: hold.agentName, bundleDnaSha256: hold.bundleDnaSha256, operationId: hold.openOperationId! });
+  };
+  /** An independent Review write, started by maintenance over new history, credited. */
+  async function writes(h: Booted, id: string) {
+    h.adapter.creates(id);
+    const before = h.strategy.getReviewedThroughSequence();
+    await h.say(`Something fictional about ${id}.`);
+    await until(() => h.strategy.getReviewedThroughSequence() > before);
+    expect(git('show', `main:${id}.md`)).toContain(`Fictional ${id}.`);
+    expect(isHeld(h)).toBe(false);
+  }
+  beforeEach(() => { clock = 0; });
+
+  test('two interruptions in a row: the second waits, chat goes on, then the stop goes by itself and an independent write lands', async () => {
+    const h = await boot();
+    const before = commits();
+    h.adapter.creates('notes/a');
+    interruptAt('after-refs');
+    await h.say('We meet on Thursdays.');
+    // The first is settled at once. The same span is then reviewed again by itself, and interrupted again.
+    await until(() => h.adapter.reviews >= 3 && h.adapter.plans.length === 0 && !isHeld(h));
+    h.adapter.creates('notes/b');
+    interruptAt('after-refs');
+    await h.say('And on Fridays.');
+    await until(() => isHeld(h) && h.adapter.plans.length === 0);
+    await until(() => heldAs(h, 'review-client-lost') || heldAs(h, 'publication-repeated'));
+    const [reviews, ticks] = [h.adapter.reviews, h.ticks()];
+    await passes();
+    expect(isHeld(h)).toBe(true);
+    // Nothing is due yet: maintenance asks for no tick, and no Review is sent.
+    expect([h.adapter.reviews, h.ticks()]).toEqual([reviews, ticks]);
+    await h.say('A question while Review is stopped.');
+    expect(isHeld(h)).toBe(true);
+    await lifted(h);
+    expect(h.ticks()).toBeGreaterThan(ticks);
+    expect(heldAs(h, 'publication-repeated')).toBe(true);
+    expect(h.notices.some(n => n.startsWith('bundle-publication-held-clear'))).toBe(true);
+    await writes(h, 'notes/c');
+    // Each landed once.
+    expect(commits()).toBe(before + 3);
+    expect(git('status', '--porcelain')).toBe('');
+  }, 60_000);
+
+  test('a main that has the published commit again, and an adapter that answers again, are found without a restart', async () => {
+    let h = await boot();
+    await writes(h, 'notes/a');
+    const published = main();
+    await h.stop();
+    git('commit', '--no-verify', '-q', '--amend', '-m', 'Rewritten by the owner');
+    h = await boot();
+    await until(() => heldAs(h, 'epoch-stale'));
+    for (let i = 0; i < 5; i++) { clock += 700_000; await passes(); }
+    expect(isHeld(h)).toBe(true);
+    expect(h.notices.filter(n => n.startsWith('bundle-publication-held'))).toHaveLength(1);
+    git('reset', '-q', '--hard', published);
+    clock += 700_000;
+    await until(() => !isHeld(h));
+    await h.stop();
+    interruptAt('list-fails');
+    h = await boot();
+    await until(() => heldAs(h, 'adapter-unknown'));
+    await passes();
+    expect(isHeld(h)).toBe(true);
+    await lifted(h);
+    await writes(h, 'notes/b');
+  }, 60_000);
+
+  test('before each Review: a main rewritten since the last look stops the next Review before it is paid for', async () => {
+    const h = await boot();
+    await writes(h, 'notes/a');
+    const published = main();
+    git('commit', '--no-verify', '-q', '--amend', '-m', 'Rewritten by the owner');
+    const reviews = h.adapter.reviews;
+    h.adapter.creates('notes/b');
+    await h.say('We meet on Thursdays.');
+    await until(() => heldAs(h, 'epoch-stale'));
+    expect(await h.strategy.triggerMemoryReview()).toMatchObject({ ok: false, reason: expect.stringContaining('epoch-stale') });
+    await h.say('Chat goes on.');
+    expect(h.adapter.reviews).toBe(reviews);
+    git('reset', '-q', '--hard', published);
+    await lifted(h);
+    // The same span is then reviewed without new history.
+    await until(() => git('ls-tree', '--name-only', 'main', 'notes/b.md') !== '');
+    expect(isHeld(h)).toBe(false);
+  }, 60_000);
+
+  test('a due look is work for maintenance only between turns, so no ordinary turn can be held for it; one tick does it', async () => {
+    interruptAt('list-fails');
+    const h = await boot({ maintenanceIntervalMs: 0 });
+    await until(() => heldAs(h, 'adapter-unknown'));
+    expect(h.cm.isReady()).toBe(true);
+    clock += 20_000;
+    expect(h.cm.getPendingWork()).toMatchObject({ description: 'Check of held Memory Review writes due' });
+    const during: boolean[] = [];
+    h.adapter.duringTurn = () => { during.push(h.cm.isReady()); };
+    await h.say('A question.');
+    expect(during).toEqual([true]);
+    expect(isHeld(h)).toBe(true);
+    // The look is not waited for by the pass, and does not ask for a second tick.
+    const { ran, history } = await h.fw.maintenanceTick();
+    expect([ran, history[0]?.agents[0]?.ticks, h.ticks()]).toEqual([true, 1, 1]);
+    await until(() => !isHeld(h));
+  }, 60_000);
+
+  for (const [what, spoil] of [['the core on disk is not the confirmed one', null], ['the answer names another commit', 'wrong-commit']] as const) {
+    test(`a write that OKFy answered and the Host's own check refused (${what}) stays for the operator, also after a restart`, async () => {
+      const stray = join(bundle, 'core/stray.md');
+      let h = await boot({ afterWrite: () => { if (!spoil) writeFileSync(stray, page('A stray fictional file.')); } });
+      h.adapter.creates('notes/a');
+      if (spoil) interruptAt(spoil);
+      await h.say('We meet on Thursdays.');
+      await until(() => isHeld(h));
+      expect(h.coordinator.getUnreconciledWrite()).toMatchObject({ durable: true, cause: 'credit-not-finalized' });
+      const at = main();
+      rmSync(stray, { force: true });
+      for (let i = 0; i < 3; i++) { clock += 6 * 3_600_000; await passes(); }
+      expect(isHeld(h)).toBe(true);
+      await h.stop();
+      h = await boot();
+      for (let i = 0; i < 3; i++) { clock += 6 * 3_600_000; await passes(); }
+      expect(h.strategy.describeReviewWriteHold()).toMatchObject({ blockedReason: 'credit-not-finalized', ops: [{ status: 'uncertain' }] });
+      expect([h.adapter.reviews, main()]).toEqual([0, at]);
+      expect(await reconcile(h)).toMatchObject({ resolved: true, ops: [{ outcome: 'landed' }] });
+      expect(h.strategy.getReviewedThroughSequence()).toBe(0);
+      await writes(h, 'notes/b');
+    }, 60_000);
+  }
+
+  test('an operator\'s reconciliation that leaves a stale epoch says so, and the stop goes by itself once main has the commit', async () => {
+    const h = await boot();
+    await writes(h, 'notes/a');
+    const published = main();
+    git('commit', '--no-verify', '-q', '--amend', '-m', 'Rewritten by the owner');
+    // A hold with no attempt on record, as one made before `gitPublication` was on.
+    const state = h.strategy.getState();
+    const core = h.coordinator.confirmedDiskCore();
+    const operationId = randomUUID();
+    (h.strategy as unknown as { saveReviewWriteJournal(j: ReviewWriteJournal): void }).saveReviewWriteJournal({
+      version: 2, planId: randomUUID(), createdAt: Date.now(), activeGeneration: state.activeGeneration.tag,
+      reviewedThroughSequence: state.reviewedThroughSequence, proposedThroughSequence: state.reviewedThroughSequence,
+      coreBefore: core.files.map(f => ({ relativePath: f.relativePath, sha256: digest(f.content) })), coreBeforeSha256: core.sha256,
+      writer: h.coordinator.reviewWriterIdentity()!, state: 'blocked', blockedReason: 'uncertain-effect',
+      ops: [{ conceptId: 'notes/b', mode: 'create', operationId, baseSha256: 'absent', requestSha256: digest('b'), status: 'uncertain' }],
+    });
+    h.coordinator.recordUnreconciledWrite({ conceptId: 'notes/b', operationId, reviewedThroughSequence: state.reviewedThroughSequence,
+      durable: true, cause: 'uncertain-effect' });
+    expect(await reconcile(h)).toMatchObject({ resolved: true, ops: [{ outcome: 'not-landed' }] });
+    await until(() => heldAs(h, 'epoch-stale'));
+    expect(h.coordinator.getUnreconciledWrite()).toMatchObject({ publication: 'epoch-stale' });
+    git('reset', '-q', '--hard', published);
+    await lifted(h);
+    await writes(h, 'notes/b');
   }, 60_000);
 });
 

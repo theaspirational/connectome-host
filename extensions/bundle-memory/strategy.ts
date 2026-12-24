@@ -2965,8 +2965,14 @@ export class BundleMemoryStrategy implements ContextStrategy {
         lookupLimits?: LookupLimits;
       }
   > {
-    const gate = this.nativeGate(ctx, false, forced);
+    let gate = this.nativeGate(ctx, false, forced);
     if (!gate.ok || (!forced && !this.nativeAssessmentDue(gate.assessmentKey))) return { due: false };
+    if (this.coordinator.publications) {
+      // A look before each Review: what already stands against its writes stops it here, before it is paid for.
+      await this.releasePublications();
+      gate = this.nativeGate(ctx, false, forced);
+      if (!gate.ok) return { due: false };
+    }
     const cfg = this.config.nativeReview;
     // Normally a parked wake starts first. Under a standing admission
     // refusal it cannot start, so this bounded episode owns reassessment.
@@ -3751,6 +3757,11 @@ export class BundleMemoryStrategy implements ContextStrategy {
     if (this.lastStrategyCtx && this.v1HandoffWakeDue()) {
       return { ready: false, description: 'Wake after a Memory Review handoff due' };
     }
+    // gitPublication: so is the next look at what holds Review writes. Not while an ordinary turn is alive: AF
+    // holds a turn whose compile was refused for as long as the strategy reports work, and no turn waits for this.
+    if (this.publicationLookDue() && !this.coordinator.isTurnActiveOrParked()) {
+      return { ready: false, description: 'Check of held Memory Review writes due' };
+    }
     // AF ticks only a strategy that reports work: a gap whose late Review can start now is work.
     if (this.lastStrategyCtx?.membrane && this.v1LateDue()) {
       return { ready: false, description: 'Late Memory Review of a timeline gap due' };
@@ -4361,6 +4372,16 @@ export class BundleMemoryStrategy implements ContextStrategy {
    * sentence; exception text is never part of a result.
    */
   async reconcileReviewWriteHold(binding: ReviewWriteReconcileBinding): Promise<ReviewWriteReconciliation> {
+    const result = await this.reconcileWriteHold(binding);
+    if (this.coordinator.publications && (result.resolved || !this.coordinator.reviewMemory)) {
+      // What stands now, or a client that is not open again, is the Host's to say and to look at again.
+      void Promise.resolve(this.releasingPublications).then(() => this.releasePublications());
+    }
+    return result;
+  }
+
+  /** `reconcileReviewWriteHold`, by an operator or by `releasePublications`. */
+  private async reconcileWriteHold(binding: ReviewWriteReconcileBinding): Promise<ReviewWriteReconciliation> {
     if (this.reconcilingWriteHold) {
       return { resolved: false, code: 'already-running', reason: REVIEW_WRITE_RECONCILE_TEXT['already-running'], ops: [] };
     }
@@ -4791,8 +4812,8 @@ export class BundleMemoryStrategy implements ContextStrategy {
 
   /**
    * gitPublication: settle what an interruption left, and lift the stop that
-   * belongs to it, without an operator. Runs at start, after a pass, and from
-   * the tick while something is held. Lifted are only the stop this Host raised
+   * belongs to it, without an operator. Runs at start, before and after
+   * each Review, and from the tick while something is held. Lifted are only the stop this Host raised
    * for its publications and the hold of a plan whose publication was
    * interrupted; any other stays for the operator. What cannot be settled stays
    * stopped, is said once, and is looked at again with a growing pause.
@@ -4824,6 +4845,14 @@ export class BundleMemoryStrategy implements ContextStrategy {
     return run;
   }
 
+  /** gitPublication: whether `releasePublications` is to run now: its pause is over, or the Review client was lost. Not beside one that runs. */
+  private publicationLookDue(): boolean {
+    if (!this.coordinator.publications || this.releasingPublications || this.reconcilingWriteHold ||
+        this.activeReviewPromise || this.coordinator.isStopped()) return false;
+    return this.publicationRetry.at > 0 ? this.now() >= this.publicationRetry.at
+      : this.coordinator.reviewMemory?.publications?.lost() === true;
+  }
+
   /** Close the Review client whose child ended or did not answer, once it is proven exited, and open another; with a growing pause. */
   private async replaceReviewClient(): Promise<boolean> {
     const now = this.now();
@@ -4848,7 +4877,9 @@ export class BundleMemoryStrategy implements ContextStrategy {
     const dispatched = (status: ReviewWriteOpStatus) => status !== 'planned' && status !== 'refused';
     if (ops.some(op => dispatched(op.status) && journal.of(op.operationId).length === 0)) return 'operator';
     if (ops.some(op => journal.of(op.operationId).some(a => a.because === 'uncertain'))) return 'okfy-uncertain';
-    if (blockedReason === 'credit-not-finalized') return 'operator';
+    // OKFy answered, and what the Host checked afterwards failed: nothing was interrupted (also where only this
+    // process knows it, because the blocked record could not be saved).
+    if ([blockedReason, this.coordinator.getUnreconciledWrite()?.cause].includes('credit-not-finalized')) return 'operator';
     if (blockedReason === 'incomplete-plan') {
       // Stopped by a refusal or a gate. An interruption only if the attempt itself was lost or fenced.
       const last = journal.of(openReviewWriteOperation(read.journal).operationId).at(-1);
@@ -4914,7 +4945,7 @@ export class BundleMemoryStrategy implements ContextStrategy {
         await this.settleStoredPublications(journal);
         return 'publication-repeated';
       }
-      const result = await this.reconcileReviewWriteHold({
+      const result = await this.reconcileWriteHold({
         agentName: hold.agentName, bundleDnaSha256: hold.bundleDnaSha256, operationId: hold.openOperationId!,
       });
       if (!result.resolved) return result.code;
@@ -4964,6 +4995,8 @@ export class BundleMemoryStrategy implements ContextStrategy {
    * says `context-full`).
    */
   async triggerMemoryReview(trigger: 'manual' | 'context-full' = 'manual'): Promise<MemoryReviewOutcome | MemoryReviewFailure> {
+    // gitPublication: a look before each Review, as for one that maintenance starts.
+    if (this.coordinator.publications) await this.releasePublications();
     if (this.config.nativeReview.pilotItinerary) {
       return { ok: false, reason: 'Pilot Memory Review admits only the scheduled one-round pass' };
     }
@@ -5724,6 +5757,7 @@ export class BundleMemoryStrategy implements ContextStrategy {
    */
   private async startV1LateReview(ctx: StrategyContext): Promise<void> {
     if (!ctx.membrane) return;
+    if (this.coordinator.publications && this.v1LateDue()) await this.releasePublications();
     const gap = this.v1LateDue();
     if (!gap) return;
     const startedAt = this.now();
@@ -5994,10 +6028,7 @@ export class BundleMemoryStrategy implements ContextStrategy {
 
   async tick(ctx: StrategyContext): Promise<void> {
     this.lastStrategyCtx = ctx;
-    if (this.coordinator.publications && (this.publicationRetry.at > 0
-      ? this.now() >= this.publicationRetry.at : this.coordinator.reviewMemory?.publications?.lost())) {
-      void this.releasePublications();
-    }
+    if (this.publicationLookDue()) void this.releasePublications();
     this.v1StallCheck();
     // v1Snapshot: no turn is alive, so the one that was alive at a credit has ended.
     if (this.v1MoveTurnAlive && !this.coordinator.isTurnActiveOrParked()) this.v1MoveTurnAlive = false;
