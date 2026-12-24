@@ -46,6 +46,8 @@ class ScriptedAdapter implements ProviderAdapter, DeclaresPrivateCompletionEvide
   readonly reviewReplies: Reply[] = [];
   /** For each Review request, which of the test's turns (`say`) it showed the model. */
   readonly asked: string[][] = [];
+  /** The oversized pages an idle Review's task list named ("- notes/x: N bytes"), each line once. */
+  readonly oversized = new Set<string>();
   [PRIVATE_COMPLETION_EVIDENCE](response: ProviderResponse): PrivateCompletionEvidence | undefined {
     return typeof response.providerStopReason === 'string' ? { protocol: 'anthropic-messages', token: response.providerStopReason } : undefined;
   }
@@ -56,6 +58,7 @@ class ScriptedAdapter implements ProviderAdapter, DeclaresPrivateCompletionEvide
     options?.onRequest?.(request);
     const review = JSON.stringify(request.messages).includes(REVIEW);
     if (review) this.reviews++; else this.ordinary++;
+    if (review) for (const line of JSON.stringify(request.messages).match(/- notes\/[a-z-]+: \d+ bytes/g) ?? []) this.oversized.add(line);
     if (review) this.asked.push([...new Set(JSON.stringify(request.messages).match(/(?<=news about )notes\/[a-z]+/g) ?? [])]);
     const next = (review ? this.reviewReplies : this.ordinaryReplies).shift();
     // Before an idle Review the resident says nothing: AF would answer a reply without a channel, and that row is unread input.
@@ -240,7 +243,7 @@ const observe = () => {
     stop: coordinator.getUnreconciledWrite(), planHeld: (state.reviewWriteJournal ?? null) !== null, paused: coordinator.isOrdinaryTurnsPaused(),
     reviewed: state.reviewedThroughSequence, gaps: state.v1Gaps ?? [], last: cm.getAllMessages().at(-1)?.sequence ?? 0,
     plan: state.reviewWriteJournal?.ops.map(op => ({ operationId: op.operationId, conceptId: op.conceptId, status: op.status })) ?? [],
-    ledgerAnswers, ops, asked: adapter.asked,
+    ledgerAnswers, ops, asked: adapter.asked, oversized: [...adapter.oversized],
     pending: state.pendingGeneration, active: state.activeGeneration, writer: coordinator.reviewWriterIdentity(),
     assessment: strategy.getLastNativeAssessment(), timeline: strategy.getV1TimelineStatus(), entries: strategy.getV1Timeline(),
     rows: cm.getAllMessages().map(m => `${m.sequence} ${m.participant} ${JSON.stringify(m.content).slice(0, 90)}`), reader: isolated.servers[0],
