@@ -676,19 +676,22 @@ does not offer the publication contract (`publication-link.ts`) gets no writes;
 there is no fallback to direct ones.
 
 The same option takes the ordinary notes reads from Git (`main-reads.ts`): each
-call resolves `main` once, answers from that commit alone and names it
-(`commit`). A commit on `main` is seen by the next call; an uncommitted note or
-another branch is not. Only the version `main` names now is served, so a deleted
+call reads once which branch the bundle has checked out (its symbolic HEAD, as
+OKFy does; `main`, `master` or any other), resolves that branch once, answers from
+that commit alone and names it (`commit`). A commit on that branch is seen by the
+next call; an uncommitted note or another branch is not. With a detached HEAD no
+branch is guessed: the tools say so, and that the notes cannot be read now. Only
+the version the branch names now is served, so a deleted
 note does not come back through an older commit. For a next page the agent gives
-the `commit` of the page before beside `offset`. If `main` has moved since, or
+the `commit` of the page before beside `offset`. If the branch has moved since, or
 `commit` is left out with an `offset` above 0, the call succeeds without contents
 or a list: `status` is `restart`, `reason` is `commit-not-current` or
-`commit-missing`, and `notice` says to start again from the first page. If `main` or an object
+`commit-missing`, and `notice` says to start again from the first page. If the branch or an object
 it needs cannot be read, the tools say that the notes cannot be read now; they do
 not fall back to disk. This also holds when `notes/` has more than 100,000 entries,
 counted once for each path, or folders more than 32 deep. `epoch` in an answer
-compares OKFy's last publication record with `main` (`on-main`, `mismatch`,
-`none`, `unverified`) and never stops a read. `okfy_show` takes only
+compares OKFy's last publication record with that branch (`on-main`, whatever
+its name, `mismatch`, `none`, `unverified`) and never stops a read. `okfy_show` takes only
 `concept_id` and `max_chars`.
 
 The journal's recorded core file list is then bound to evidence the journal

@@ -4,7 +4,7 @@
 import './bundle-memory-host.js';
 import { afterEach, beforeEach, describe, expect, test } from 'bun:test';
 import { execFileSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import type { McplServerConfig } from '@animalabs/agent-framework';
@@ -46,9 +46,9 @@ function ordinaryServer(gitPublication?: boolean): McplServerConfig {
 }
 
 type Answer = Record<string, any>;
-function reader(server = ordinaryServer(true)) {
+function reader(server = ordinaryServer(true), path = env.PATH) {
   const child = Bun.spawn([server.command!, ...server.args!], { stdin: 'pipe', stdout: 'pipe', stderr: 'inherit',
-    env: { ...env, HOME: root, TMPDIR: root } });
+    env: { ...env, PATH: path, HOME: root, TMPDIR: root } });
   const lines = (async function* () {
     let rest = '';
     for await (const chunk of child.stdout.pipeThrough(new TextDecoderStream() as never) as unknown as AsyncIterable<string>) {
@@ -158,9 +158,10 @@ test('each call answers from main as it is then, and names the commit; drafts, t
   expect(names(await r.ok('okfy_overview', {}))).toEqual(['notes/a', 'notes/b', 'notes/c', 'notes/d']);
   expect((await r.ok('okfy_query', { text: 'draft' })).results).toEqual([]);
   expect(await r.no(...show('notes/staged'))).toContain(`there is no note notes/staged in commit ${v1} of main`);
-  // A commit on another, checked-out branch.
+  // A commit on another branch, which is not checked out.
   git('checkout', '-q', '-b', 'side');
   commit('drafts');
+  git('symbolic-ref', 'HEAD', 'refs/heads/main');
   expect((await r.ok(...show('notes/a'))).commit).toBe(v1);
   // main moves: the same process, the next call.
   git('update-ref', 'refs/heads/main', 'side');
@@ -197,6 +198,91 @@ test('while main moves all the time every answer is whole: its list, links and t
   expect([writer.exitCode, await new Response(writer.stderr).text()]).toEqual([0, '']);
   expect(seen.size).toBeGreaterThan(5);
 }, 60_000);
+
+describe('the branch is the one the symbolic HEAD names', () => {
+  const calls = [show('notes/b'), show('notes/none'), ['okfy_overview', {}], ['okfy_query', { text: 'v1' }]] as const;
+
+  test.each(['master', 'notes/live', 'zażółć'])('%s: read, paged and compared with the epoch as main is; an older main beside it is not used', async name => {
+    const r = reader();
+    const old = git('rev-parse', 'main');
+    git('checkout', '-q', '-b', name);
+    write('notes/a.md', 'Page a v2.\n');
+    const v2 = commit('v2');
+    setEpoch(epochRecord('published', v2));
+    const check = async () => {
+      expect(await r.ok(...show('notes/a'))).toMatchObject({ commit: v2, content: 'Page a v2.\n', epoch: { status: 'on-main', commit: v2 } });
+      expect(await r.no(...show('notes/none'))).toContain(`there is no note notes/none in commit ${v2} of ${name} (`);
+      const first = await r.ok('okfy_overview', { max_items: 2 });
+      expect(first).toMatchObject({ commit: v2, next_offset: 2 });
+      expect(names(await r.ok('okfy_overview', { max_items: 2, offset: 2, commit: v2 }))).toEqual(['notes/c', 'notes/d']);
+      expect(await r.ok('okfy_overview', { offset: 2, commit: old })).toMatchObject({ status: 'restart', reason: 'commit-not-current' });
+    };
+    await check();
+    git('branch', '-D', 'main');
+    await check();
+  });
+
+  test('a detached HEAD is refused with that reason, also for a next page and with main there; checking a branch out ends it', async () => {
+    const r = reader();
+    const v1 = git('rev-parse', 'main');
+    git('checkout', '-q', '--detach');
+    for (const [tool, args] of [...calls, ['okfy_overview', { offset: 1, commit: v1 }], ['okfy_overview', { offset: 1 }]] as const) {
+      expect(await r.no(tool, args)).toBe("Bundle memory: the notes cannot be read now (the bundle's HEAD is detached, so no branch " +
+        'is checked out); this does not say that a note is absent');
+    }
+    git('checkout', '-q', 'main');
+    expect(await r.ok('okfy_overview', { offset: 1, commit: v1 })).toMatchObject({ commit: v1, total: 4 });
+  });
+
+  test('a HEAD that names no branch, a branch without a commit, or an unreadable HEAD: unavailable, and main is not used instead', async () => {
+    const r = reader();
+    git('update-ref', 'refs/remotes/origin/main', 'main');
+    const head = join(bundle, '.git/HEAD');
+    for (const [text, why] of [['ref: refs/remotes/origin/main\n', "HEAD does not name a branch"],
+      ['ref: refs/heads/unborn\n', 'the checked-out branch unborn has no readable commit'], ['garbage\n', 'gave no answer']] as const) {
+      writeFileSync(head, text);
+      for (const [tool, args] of calls) {
+        const said = await r.no(tool, args);
+        expect(said).toContain(why);
+        expect(said).toContain('does not say that a note is absent');
+      }
+    }
+  });
+
+  test('HEAD that moves to another branch or is detached within a call: the call stays on the one it found, the next one follows', async () => {
+    const v1 = git('rev-parse', 'main');
+    git('checkout', '-q', '-b', 'master');
+    write('notes/a.md', 'Page a v2.\n');
+    git('rm', '-q', 'notes/d.md');
+    const v2 = commit('v2');
+    git('symbolic-ref', 'HEAD', 'refs/heads/main');
+    // Git as the reader finds it: right after the answer about HEAD, HEAD is what the file `move` says.
+    const bin = join(root, 'bin');
+    mkdirSync(bin);
+    writeFileSync(join(bin, 'git'), `#!/bin/sh
+PATH='${env.PATH}'; export PATH
+git "$@"; code=$?
+case " $* " in *' symbolic-ref '*) echo asked >> '${root}/asked'; cat '${root}/move' > '${bundle}/.git/HEAD';; esac
+exit $code
+`);
+    chmodSync(join(bin, 'git'), 0o700);
+    const r = reader(undefined, `${bin}:${env.PATH}`);
+    const move = (to: string) => writeFileSync(join(root, 'move'), `${to}\n`);
+    move('ref: refs/heads/master');
+    expect(await r.ok(...show('notes/a'))).toMatchObject({ commit: v1, content: 'Page a v1. See [b](b.md).\n' });
+    move('ref: refs/heads/main');
+    expect(await r.ok('okfy_overview', {})).toMatchObject({ commit: v2, total: 3 });
+    move('ref: refs/heads/master');
+    const first = await r.ok('okfy_overview', { max_items: 2 });
+    expect(first).toMatchObject({ commit: v1, total: 4, next_offset: 2 });
+    // The branch did not move, HEAD did: the page before is of another version.
+    move(v1);
+    expect(await r.ok('okfy_overview', { max_items: 2, offset: 2, commit: v1 })).toMatchObject({ status: 'restart', reason: 'commit-not-current' });
+    expect(await r.no(...show('notes/a'))).toContain('HEAD is detached');
+    // Asked once in each call.
+    expect(readFileSync(join(root, 'asked'), 'utf8')).toBe('asked\n'.repeat(5));
+  });
+});
 
 describe('the next page', () => {
   /** Exactly this, and no error: no text, list or ID of a note, no count and no commit to go on with. */
@@ -328,9 +414,8 @@ describe('main cannot be read', () => {
     setEpoch(epochRecord('published', v1));
     expect(await r.ok(...show('notes/b'))).toMatchObject({ commit: v3, epoch: { status: 'unverified' } });
     renameSync(join(root, 'v2'), path(v2));
-    // Another branch has that name's tail; main itself is not there.
+    // Another branch has that name's tail; main itself, still checked out, is not there.
     git('branch', 'refs/heads/main', v1);
-    git('checkout', '-q', '--detach');
     git('update-ref', '-d', 'refs/heads/main');
     await unavailable();
     writeFileSync(join(bundle, '.git/refs/heads/main'), 'garbage\n');

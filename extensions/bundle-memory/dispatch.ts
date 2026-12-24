@@ -26,7 +26,7 @@ export function isolateMemoryTools(
   bundlePath: string,
   storePath: string,
   ordinaryConnectors: ResolvedOrdinaryConnectors = {},
-  /** gitPublication: the ordinary reader answers from the commit `main` names (main-reads.ts), not from the working tree. */
+  /** gitPublication: the ordinary reader answers from the commit the checked-out branch names (main-reads.ts), not from the working tree. */
   readMain = false,
 ) {
   function refuse(reason: string): never {

@@ -10,7 +10,7 @@ import { ordinaryTool, READ_MAIN, scopedRead } from './notes-scope.js';
 const [, , command, root, mode] = process.argv;
 if (!command || !root) throw new Error('Missing bundle-memory stdio launcher or root');
 if (mode !== undefined && mode !== READ_MAIN) throw new Error('Unknown bundle-memory stdio mode');
-// gitPublication: every read is answered from the commit `main` names, and no call reaches OKFy or the working tree.
+// gitPublication: every read is answered from the commit the checked-out branch names, and no call reaches OKFy or the working tree.
 // Loaded only then.
 const main = mode === READ_MAIN ? new (await import('./main-reads.js')).MainReads(root) : null;
 const child = spawn(command, ['serve', root], { stdio: ['pipe', 'pipe', 'inherit'] });

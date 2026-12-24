@@ -2,7 +2,7 @@ import { lstatSync, readdirSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 
 export const ordinaryMemoryTools: ReadonlySet<string> = new Set(['okfy_show', 'okfy_query', 'okfy_overview']);
-/** read-only-stdio.ts's argument under `gitPublication`: answer from the commit `main` names (main-reads.ts). */
+/** read-only-stdio.ts's argument under `gitPublication`: answer from the commit the checked-out branch names (main-reads.ts). */
 export const READ_MAIN = 'read-main';
 export const noteId = /^notes(?:\/[a-z0-9][a-z0-9_-]*)+$/;
 /** The Host's own timeline records (timeline-file.ts): left out of a notes search unless it asks for type "timeline". */

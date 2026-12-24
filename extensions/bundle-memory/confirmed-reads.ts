@@ -4,15 +4,15 @@
  *
  * Used only under the extension's `gitPublication` option, by the ordinary
  * reader process (main-reads.ts: one request is one tool call, and the version
- * is the commit `main` names then). It reads Git objects and returns values;
+ * is the commit the checked-out branch names then). It reads Git objects and returns values;
  * it writes nothing and picks no version.
  *
  * Interface for the caller
  *
  *  1. The caller supplies the version it holds as confirmed: the commit and
  *     tree of an accepted `InitialBaseline` (initial-baseline.ts), or those of
- *     a later write it confirmed itself, or the commit it found on `main`.
- *     Here `main`, HEAD, the index and the working tree are never looked at, so nothing that moves or edits them
+ *     a later write it confirmed itself, or the commit it found on the checked-out
+ *     branch. Here the branch, HEAD, the index and the working tree are never looked at, so nothing that moves or edits them
  *     changes an answer, and whether the version is still the newest is not
  *     asked here.
  *  2. One `bindConfirmedReads` per request, at its first notes read; every

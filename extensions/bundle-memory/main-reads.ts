@@ -6,10 +6,14 @@
  *
  * One request is one tool call
  *
- *  1. `refs/heads/main` is resolved once, to a commit. All that the answer
- *     holds (pages, list, search, links) is that commit's, read by
- *     confirmed-reads.ts, and the answer names it (`commit`). The next call
- *     resolves `main` again: two calls can be of two versions, and say so.
+ *  1. The branch the bundle has checked out is read once from the symbolic HEAD,
+ *     as OKFy's `publication.py` does, and that branch is resolved once, to a
+ *     commit. "main" here and in the names below is that branch, whatever it is
+ *     called. All that the answer holds (pages, list, search, links) is that
+ *     commit's, read by confirmed-reads.ts, and the answer names it (`commit`).
+ *     HEAD is not looked at again, so one that moves meanwhile does not mix two
+ *     versions. The next call resolves both again: two calls can be of two
+ *     versions, and say so.
  *  2. Only the version `main` names now is served. A next page (`offset` above
  *     0) must give the `commit` of the page before, and is served only when
  *     that is still the commit of `main`. When it is another commit or none is
@@ -22,7 +26,8 @@
  *     restarts.
  *
  * When `main` cannot be read the notes are unavailable, never absent, and there
- * is no other source to fall back to.
+ * is no other source to fall back to. So it is with a detached HEAD, or one that
+ * names something else than a branch (`refs/heads/`): no other branch is guessed.
  *
  * OKFy's epoch (`epoch` in an answer) is information beside the read
  *
@@ -37,10 +42,11 @@
  *
  * A module of its own, so that the reader process loads neither the framework nor the store.
  */
+import { isUtf8 } from 'node:buffer';
 import { BundleStore } from './bundle-store.js';
 import { bindConfirmedReads, ID_RE } from './confirmed-reads.js';
 
-const MAIN = 'refs/heads/main';
+const BRANCHES = 'refs/heads/';
 const EPOCH = 'refs/okfy/epoch';
 /** Far above any epoch record. */
 const MAX_EPOCH_BYTES = 4096;
@@ -82,16 +88,21 @@ export class MainReads {
     }
     const { offset } = args;
     const nextPage = paged && typeof offset === 'number' && offset > 0;
+    let branch: string;
     let commit: string;
     let tree: string;
     let epoch: EpochStatus;
     try {
-      const refs = this.refs();
-      const found = refs.get(MAIN);
-      if (!found) return notNow('the bundle has no readable main');
+      const head = this.head();
+      if (head === null) return notNow("the bundle's HEAD is detached, so no branch is checked out");
+      if (!head.startsWith(BRANCHES)) return notNow("the bundle's HEAD does not name a branch");
+      branch = head.slice(BRANCHES.length);
+      const refs = this.refs(head);
+      const found = refs.get(head);
+      if (!found) return notNow(`the checked-out branch ${branch} has no readable commit`);
       commit = found;
       const at = this.treeOf(commit);
-      if (at === null) return notNow('the commit of main is missing or unreadable');
+      if (at === null) return notNow(`the commit of ${branch} is missing or unreadable`);
       tree = at;
       epoch = this.epoch(refs.get(EPOCH), commit);
     } catch {
@@ -106,14 +117,23 @@ export class MainReads {
     if (read.status === 'answered') {
       return { text: JSON.stringify({ ...read.answer, commit, epoch }), isError: false };
     }
-    if (read.status === 'absent') return failed(`there is no note ${read.id} in commit ${commit} of main (epoch: ${epoch.status})`);
+    if (read.status === 'absent') return failed(`there is no note ${read.id} in commit ${commit} of ${branch} (epoch: ${epoch.status})`);
     return { text: read.reason, isError: true };
   }
 
-  /** `main` and the epoch by their exact names, in one look. Git leaves out a ref it cannot read, and warns. */
-  private refs(): Map<string, string> {
-    const { stdout, stderr } = this.bundle.gitAnswer(['for-each-ref', '--format=%(refname) %(objectname)', MAIN, EPOCH]);
-    const refs = new Map(stdout.toString('latin1').split('\n').map(line => line.split(' ') as [string, string])
+  /** The full name of the ref HEAD stands for; null when HEAD is detached. Throws when Git cannot say. */
+  private head(): string | null {
+    const { status, stdout, stderr } = this.bundle.gitAnswer(['symbolic-ref', '-q', 'HEAD']);
+    if (status === 1 && stderr === '') return null;
+    // A name that is not UTF-8 could be taken for another branch's.
+    if (status !== 0 || !isUtf8(stdout)) throw new Error('no usable answer');
+    return stdout.toString('utf8').replace(/\n$/, '');
+  }
+
+  /** The checked-out branch and the epoch by their exact names, in one look. Git leaves out a ref it cannot read, and warns. */
+  private refs(branch: string): Map<string, string> {
+    const { stdout, stderr } = this.bundle.gitAnswer(['for-each-ref', '--format=%(refname) %(objectname)', branch, EPOCH]);
+    const refs = new Map(stdout.toString('utf8').split('\n').map(line => line.split(' ') as [string, string])
       .filter(([, id]) => id !== undefined && ID_RE.test(id)));
     // There, but not readable: not the same as none.
     if (!refs.has(EPOCH) && stderr.includes(EPOCH)) refs.set(EPOCH, '');
