@@ -141,6 +141,8 @@ const specs: Record<string, ReviewPromptSpec> = {
         '- {"action":"no_change","summary":"...","candidates":["..."]} when your memory already covers the candidates;\n' +
         '- {"action":"plan","summary":"...","candidates":["..."],"updates":[{"path":"notes/example","mode":"update","baseSha256":"<sha256 from shows>","content":"<full markdown>"}]}. ' +
         'For a new page use "mode":"create" and "baseSha256":"absent".',
+      '"summary" says what the conversation was about, not what this Review did: its first sentence names the topic in a few ' +
+        'words. Never write message numbers in the summary, the timeline record or a page.',
       '{updateLimit}. Never invent sources or base hashes. Do not change dna/; put suggestions in notes/dna-proposals/.',
       '{fieldLimits}',
       'Budget: {loopBudget}.',
