@@ -30,6 +30,7 @@ rev_listing=$(rev_closure_listing "$HOST_ROOT" "$HOST_REV") \
   || die "Host $HOST_REV has no $CLOSURE_REL: materialize a commit that carries its closure"
 [[ "$(closure_listing "$CLOSURE_DIR")" == "$rev_listing" ]] \
   || die "$CLOSURE_DIR differs from $HOST_REV:$CLOSURE_REL; run the closure committed in the Host you materialize (a clean checkout of $HOST_REV)"
+pins_fit_host "$HOST_ROOT" "$HOST_REV"
 closure_tree=$(git -C "$HOST_ROOT" rev-parse "$HOST_REV:$CLOSURE_REL")
 cache=$(mkdir -p "${PILOT_CACHE:-$HOST_ROOT/tmp-pilot-cache}" && cd "${PILOT_CACHE:-$HOST_ROOT/tmp-pilot-cache}" && pwd)
 # Tool versions are probed under a private HOME/npm config too, before OUT exists.

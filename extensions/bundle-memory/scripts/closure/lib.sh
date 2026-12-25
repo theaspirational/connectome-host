@@ -200,6 +200,22 @@ af_installed_check() {
   say "installed AF equals the pinned tarball payload, file for file ($installed)"
 }
 
+# pins_fit_host <repo> <rev> — each pinned stack version is one the Host commit's own package.json
+# takes. Pins of an older stack still build, and only fail much later in check.sh, or not at all.
+pins_fit_host() {
+  git -C "$1" show "$2:package.json" | node -e '
+    const { dependencies } = JSON.parse(require("node:fs").readFileSync(0, "utf8"));
+    const pins = require(process.argv[1]);
+    const old = Object.entries({ [pins.agentFramework.name]: pins.agentFramework, ...pins.npm }).filter(([name, { version }]) => {
+      const want = /^\^(\d+)\.(\d+)\.(\d+)$/.exec(dependencies[name] ?? ""), have = version.split(".").map(Number);
+      if (!want) throw new Error(`the range of ${name} is not ^x.y.z`);
+      const [major, minor, patch] = want.slice(1).map(Number);
+      return !(have[0] === major && (major > 0 ? have[1] > minor || (have[1] === minor && have[2] >= patch) : have[1] === minor && have[2] >= patch));
+    }).map(([name, { version }]) => `${name} ${version} (takes ${dependencies[name]})`);
+    if (old.length) { console.error(`pilot-closure: pins.json is not of this Host commit: ${old.join(", ")}`); process.exit(1); }' "$PINS" \
+    || die "nothing was built. Kitchen's scripts/build-release.mjs builds the releases, from the commits in the template's sources.json; for a closure of this commit, update pins.json and run relock.sh"
+}
+
 # host_package_json <src> <dst> — the Host's own package.json with the stack
 # dependencies replaced by the exact pins (AF by the packed tarball path).
 host_package_json() {
