@@ -10,7 +10,7 @@
 export const PAGE_DATE_FIELDS = ['verified_at', 'expires'] as const;
 export type PageDateField = typeof PAGE_DATE_FIELDS[number];
 
-const ISO_DATE = /^(\d{4})-(\d{2})-(\d{2})(?:[T ](\d{2}):(\d{2})(?::(\d{2})(?:\.\d{1,9})?)?(?:Z|[+-]\d{2}:?\d{2})?)?$/;
+const ISO_DATE = /^(\d{4})-(\d{2})-(\d{2})(?:[T ](\d{2}):(\d{2})(?::(\d{2})(?:\.\d{1,9})?)?(?:Z|([+-])(\d{2}):?(\d{2}))?)?$/;
 
 /** Whether `value` (a frontmatter scalar, quotes removed) is an ISO 8601 date or date and time that exists. */
 export function isIsoPageDate(value: string): boolean {
@@ -43,6 +43,20 @@ function scalar(raw: string): string {
   const quoted = /^(['"])(.*)\1\s*(?:#.*)?$/.exec(raw);
   if (quoted) return quoted[2]!;
   return raw.replace(/\s+#.*$/, '').trim();
+}
+
+/**
+ * When a page's `expires` ends, in milliseconds since the epoch: a date holds through its whole day (UTC), a time
+ * without an offset is UTC. Null when the frontmatter sets none, or something that is not an ISO date.
+ */
+export function pageExpiresAt(frontmatter: string): number | null {
+  const raw = pageDateLines(frontmatter).get('expires');
+  const value = raw === undefined ? '' : scalar(raw);
+  if (!isIsoPageDate(value)) return null;
+  const [, year, month, day, hour, minute, second, sign, offsetHours, offsetMinutes] = ISO_DATE.exec(value)!;
+  if (hour === undefined) return Date.UTC(Number(year), Number(month) - 1, Number(day) + 1);
+  const offset = sign === undefined ? 0 : (sign === '-' ? -1 : 1) * (Number(offsetHours) * 60 + Number(offsetMinutes));
+  return Date.UTC(Number(year), Number(month) - 1, Number(day), Number(hour), Number(minute) - offset, Number(second ?? 0));
 }
 
 /**

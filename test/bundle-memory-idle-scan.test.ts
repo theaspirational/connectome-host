@@ -17,6 +17,7 @@ import {
   readIdleScanCursor,
 } from '../extensions/bundle-memory/review-runner.js';
 import { BundleStore, coreTextBytes, snapshot } from '../extensions/bundle-memory/bundle-store.js';
+import { pageExpiresAt } from '../extensions/bundle-memory/frontmatter-dates.js';
 import { DEFAULT_REVIEW_PROMPTS, resolveReviewPrompts, ReviewPrompts } from '../extensions/bundle-memory/review-prompts.js';
 import type { ReviewListing } from '../extensions/bundle-memory/okfy.js';
 
@@ -489,7 +490,7 @@ describe('idle task list: oversized pages from honest sizes', () => {
     const first = planIdleFoldTasks(listing, () => null, 4000, DEFAULT_REVIEW_PROMPTS, { sizeOf });
     expect(asked).toHaveLength(IDLE_FOLD_TASK_MAX_SIZE_CHECKS);
     expect(first.text).toBeNull();
-    expect(first.cursor).toEqual({ version: 1, sizes: notes(IDLE_FOLD_TASK_MAX_SIZE_CHECKS) });
+    expect(first.cursor).toEqual({ version: 1, sizes: notes(IDLE_FOLD_TASK_MAX_SIZE_CHECKS), expires: notes(IDLE_FOLD_TASK_MAX_READS) });
     asked.length = 0;
     const second = planIdleFoldTasks(listing, () => null, 4000, DEFAULT_REVIEW_PROMPTS, { sizeOf, cursor: first.cursor });
     expect(asked[0]).toBe(notes(IDLE_FOLD_TASK_MAX_SIZE_CHECKS + 1));
@@ -573,6 +574,49 @@ describe('idle task list: the size of the core text the request carries', () => 
   test('with no work to list the size stands alone, without the lead that asks for work', () => {
     const plan = planIdleFoldTasks({ concepts: [] }, () => null, 4000, DEFAULT_REVIEW_PROMPTS, { core: { active: { tag: 'gen.0', bytes: 70_000 } } });
     expect(plan.text).toBe(activeLine(70_000));
+  });
+});
+
+describe('idle task list: topic pages past their "expires" date', () => {
+  const now = Date.UTC(2026, 11, 26, 9);
+  const topic = (n: number) => `notes/topics/p${String(n).padStart(4, '0')}`;
+  const page = (expires?: string) => `---\ntype: Memory\ntitle: t\n${expires === undefined ? '' : `expires: ${expires}\n`}---\n`;
+  const plan = (heads: Record<string, string | null>, cursor: unknown = null) => planIdleFoldTasks(
+    { concepts: Object.keys(heads).map((id) => concept(id, `About ${id}`)) }, (id) => {
+      if (heads[id] === null) throw new Error('unreadable');
+      return heads[id]!;
+    }, undefined, DEFAULT_REVIEW_PROMPTS, { cursor: readIdleScanCursor(cursor), now });
+
+  test('a page that expired yesterday is listed and is gone after its date is renewed; one that holds through today is not listed', () => {
+    const heads: Record<string, string> = { [topic(1)]: page('2026-12-25'), [topic(2)]: page('2026-12-26'), [topic(3)]: page() };
+    const listed = plan(heads);
+    expect(listed.expired).toEqual([topic(1)]);
+    expect(listed.text).toContain('Topic pages past their "expires" date on 2026-12-26, the longest past first (1 listed; 3 of 3 pages checked).');
+    expect(listed.text!.endsWith(`\n- ${topic(1)}: About ${topic(1)}`)).toBe(true);
+    heads[topic(1)] = page('2027-06-30');
+    expect(plan(heads)).toMatchObject({ expired: [], text: null });
+  });
+
+  test('at most five, the longest past first; dates that are not dates, unreadable pages and timeline records are left out', () => {
+    const listed = plan({
+      [topic(1)]: page('2026-12-20'), [topic(2)]: page('2026-02-30'), [topic(3)]: page('next spring'), [topic(4)]: null,
+      [topic(5)]: page('"2025-01-01"'), [topic(6)]: page('2026-12-26T08:59:00Z'), [topic(7)]: page('2026-12-26T09:01:00Z'),
+      [topic(8)]: page("'2026-11-01 10:00:00+02:00'"), [topic(9)]: page('2026-12-01'), [topic(10)]: page('2026-10-01'), [topic(11)]: 'no frontmatter',
+      'notes/timeline/2026-11/x': '---\ntype: timeline\nexpires: 2020-01-01\nfolded: true\n---\n',
+    });
+    expect(listed.expired).toEqual([5, 10, 8, 9, 1].map(topic));
+    expect(pageExpiresAt(page('2026-12-26T11:00:00+02:00'))).toBe(now);
+    expect(pageExpiresAt(page('2026-12-26T09:00'))).toBe(now);
+  });
+
+  test('over 200 pages: the scan goes round with a cursor of its own that is stored beside the others', () => {
+    const heads = Object.fromEntries(Array.from({ length: 201 }, (_, n) => [topic(n + 1), page(n === 200 ? '2026-12-01' : undefined)]));
+    const first = plan(heads);
+    expect(first).toMatchObject({ expired: [], text: null, cursor: { version: 1, expires: topic(200) } });
+    const second = plan(heads, JSON.parse(JSON.stringify(first.cursor)));
+    expect(second.expired).toEqual([topic(201)]);
+    expect(second.text).toContain('200 of 201 pages checked');
+    expect(readIdleScanCursor({ version: 1, expires: '../x' })).toEqual({ version: 1 });
   });
 });
 

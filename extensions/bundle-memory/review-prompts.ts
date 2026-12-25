@@ -526,6 +526,13 @@ const specs: Record<string, ReviewPromptSpec> = {
     text: 'notes/ pages over {maxNoteBytes} bytes, largest first ({count} listed); split each into topic pages:',
     vars: ['maxNoteBytes', 'count'],
   },
+  idleFoldTasksExpired: {
+    text: 'Topic pages past their "expires" date on {today}, the longest past first ({count} listed; {checked} of {total} pages ' +
+      'checked). Check each against newer records and messages. If it still holds, set "verified_at" to today and a later ' +
+      '"expires". If it changed, correct it. If you cannot tell, say on the page that it is not confirmed and set "expires" ' +
+      'to the date to check it again:',
+    vars: ['today', 'count', 'checked', 'total'],
+  },
   // nativeReview.maxNoteBytes, an idle pass whose task list names oversized pages (note-split.ts).
   idleSplit: {
     text: 'This pass splits at least one of the listed oversized pages, or says why not. To split a page: read it in full ' +

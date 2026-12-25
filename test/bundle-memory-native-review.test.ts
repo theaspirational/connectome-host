@@ -12466,6 +12466,27 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
         expect(JSON.stringify(h.strategy.getState())).not.toContain('coreBytes');
       }, 120_000);
 
+      test('a topic page on disk that expired yesterday is in the task list and leaves it once its date is renewed', async () => {
+        const { h, clock } = await timelineHarness(FOLD);
+        const LEASE = 'notes/lease';
+        const save = (days: number) => writeFileSync(join(h.dir, 'bundle', `${LEASE}.md`), `---\ntype: Memory\ntitle: Lease\nexpires: ${
+          new Date(Date.now() + days * 86_400_000).toISOString().slice(0, 10)}\n---\nThe discount holds.\n`);
+        mkdirSync(join(h.dir, 'bundle', 'notes'), { recursive: true });
+        save(-1);
+        h.review.memory.list = async () => ({ concepts: [{ id: LEASE, title: 'Lease' }] });
+        await realWake(h, 'ONE: ' + prose(31_000));
+        await pass(h, clock, noChange(NOTE));
+        expect(opening(h)).toContain(`checked). Check each against newer records and messages.`);
+        expect(opening(h)).toContain(`- ${LEASE}: Lease`);
+        expect(h.strategy.getIdleScanCursor()).toMatchObject({ version: 1, expires: LEASE });
+        save(30);
+        const sentBefore = reviewRequests(h).length;
+        await realWake(h, 'TWO: ' + prose(31_000));
+        await pass(h, clock, noChange(NOTE));
+        expect(JSON.stringify(reviewRequests(h)[sentBefore]!.messages)).not.toContain(`- ${LEASE}: Lease`);
+        await h.fw.stop();
+      }, 90_000);
+
       test('the task list gets past 200 folded pages: the scan cursor is kept in the store, and the first pass after a restart lists page 201', async () => {
         const page = (n: number) => `notes/timeline/2026-10/p${String(n).padStart(4, '0')}-idle`;
         const { h, clock, reopen } = await timelineHarness(FOLD);

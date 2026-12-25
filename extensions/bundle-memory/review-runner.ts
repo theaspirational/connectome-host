@@ -40,7 +40,7 @@ import { noteId, noteTree } from './notes-scope.js';
 import { continuationCreate, linkedConceptIds, unlinkedCreate } from './notes-structure.js';
 import { noteBytes } from './note-size.js';
 import { noteSplitFault } from './note-split.js';
-import { pageDateFault } from './frontmatter-dates.js';
+import { pageDateFault, pageExpiresAt } from './frontmatter-dates.js';
 import {
   IDLE_FOLD_SELECTION_LIMIT, MAX_IDLE_FOLD_CANDIDATES, selectIdleFolds, settleIdleFolds,
   type IdleFoldCandidate, type IdleFoldSelection,
@@ -2951,19 +2951,22 @@ export const IDLE_FOLD_TASK_OVERSIZED_PAGES = 10;
 export const IDLE_FOLD_TASK_MAX_READS = MAX_IDLE_FOLD_CANDIDATES;
 /** v1IdleReview.fold with maxNoteBytes: the most notes/ pages one task list measures on disk (metadata; a head when over the limit). */
 export const IDLE_FOLD_TASK_MAX_SIZE_CHECKS = 500;
+/** v1IdleReview.fold: the most topic pages past their `expires` one task list names; at most IDLE_FOLD_TASK_MAX_READS heads are read for them. */
+export const IDLE_FOLD_TASK_EXPIRED_PAGES = 5;
 
 /**
  * v1IdleReview.fold: resume boundaries kept across passes and restarts (RunMemoryReviewOptions.idleScan).
  * When one pass can read every listed timeline head, `timeline` keeps the common turn boundary of both classes
  * (IdleFoldSelection.resumeAfter), or the last read ID if nothing waits. For a longer listing it is the last ID
  * of the scan's forward step (timelineStride), which can be short of the last read ID. The next scan starts after
- * that boundary, rereading the overlap. `sizes` is the last notes/ page ID checked on disk. Both scans wrap in ID
- * order, reaching late pages that sort before the cursor. An ID no longer listed still places a scan by its order.
+ * that boundary, rereading the overlap. `sizes` is the last notes/ page ID checked on disk, `expires` the last one
+ * whose head was read for its `expires` date. All scans wrap in ID order, reaching late pages that sort before the cursor. An ID no longer listed still places a scan by its order.
  */
 export interface IdleScanCursor {
   version: 1;
   timeline?: string;
   sizes?: string;
+  expires?: string;
 }
 
 /** A stored cursor as the Host wrote it, or null (absent, or anything else: the scans then start at the first ID). */
@@ -2974,6 +2977,7 @@ export function readIdleScanCursor(raw: unknown): IdleScanCursor | null {
     version: 1,
     ...(id(raw.timeline) ? { timeline: raw.timeline } : {}),
     ...(id(raw.sizes) ? { sizes: raw.sizes } : {}),
+    ...(id(raw.expires) ? { expires: raw.expires } : {}),
   };
 }
 
@@ -3032,6 +3036,8 @@ export interface IdleFoldTaskPlan {
   selection: IdleFoldSelection;
   /** notes/ pages outside the timeline, and how many have a size this list knows (listing or disk). Absent: no maxNoteBytes. */
   sizes?: { total: number; checked: number; oversized: number };
+  /** The topic pages the list names as past their `expires` date, the longest past first. */
+  expired: string[];
   /** The listing said it is not the whole bundle. */
   incomplete?: string;
 }
@@ -3060,6 +3066,10 @@ export interface IdleFoldTaskPlan {
  * after `cursor.sizes` and wrapping. A page with no known size is never listed and never estimated. Without `sizeOf`
  * the listed sizes are taken as given (the pinned OKFy listing reports none).
  *
+ * Expired pages: topic pages (notes/ outside the timeline) whose `expires` has passed at `now`, the longest past first,
+ * at most IDLE_FOLD_TASK_EXPIRED_PAGES. At most IDLE_FOLD_TASK_MAX_READS heads are read for them, from the first ID
+ * after `cursor.expires` and wrapping. A page with no `expires`, or one that is not a date, is never listed.
+ *
  * When the list is not empty and a scan did not cover the whole listing this pass, or the listing says it is not
  * the whole bundle, the list says so (idleFoldTasksScan, idleFoldTasksSizeScan, idleFoldTasksIncomplete): what was
  * not checked is not claimed folded or small.
@@ -3072,7 +3082,7 @@ export function planIdleFoldTasks(
   frontmatterOf: (id: string) => string | null,
   maxNoteBytes: number | undefined,
   p: ReviewPrompts = DEFAULT_REVIEW_PROMPTS,
-  scan: { cursor?: IdleScanCursor | null; sizeOf?: (id: string) => number | null; core?: IdleCoreSizes } = {},
+  scan: { cursor?: IdleScanCursor | null; sizeOf?: (id: string) => number | null; core?: IdleCoreSizes; now?: number } = {},
 ): IdleFoldTaskPlan {
   const oneLine = (text: string) => text.replace(/\s+/g, ' ').trim();
   const cursor = scan.cursor ?? null;
@@ -3124,12 +3134,24 @@ export function planIdleFoldTasks(
     return `- ${page.id}${title ? `: ${title}` : ''}`;
   });
 
+  const notes = listing.concepts.filter((c) => c.id.startsWith('notes/') && !c.id.startsWith('notes/timeline/')).sort(byId);
+  const now = scan.now ?? Date.now();
+  const past: Array<{ page: ReviewListedConcept; at: number }> = [];
+  const expiresScan = rotatingScan(notes.filter((c) => writableMemoryId.test(c.id)), cursor?.expires, IDLE_FOLD_TASK_MAX_READS, (page) => {
+    try {
+      const at = pageExpiresAt(frontmatterOf(page.id) ?? '');
+      if (at !== null && at <= now) past.push({ page, at });
+    } catch {
+      // A page that cannot be read is not known to be past anything.
+    }
+  });
+  const expired = past.sort((a, b) => a.at - b.at || byId(a.page, b.page)).slice(0, IDLE_FOLD_TASK_EXPIRED_PAGES).map(({ page }) => page);
+
   let sizes: IdleFoldTaskPlan['sizes'];
   let sizesLast: string | undefined;
   let oversized: string[] = [];
   let listed: string[] = [];
   if (maxNoteBytes !== undefined) {
-    const notes = listing.concepts.filter((c) => c.id.startsWith('notes/') && !c.id.startsWith('notes/timeline/')).sort(byId);
     const settled = (c: ReviewListedConcept) => c.bytes !== undefined && (!scan.sizeOf || c.bytes <= maxNoteBytes);
     const known: Array<{ id: string; bytes: number }> = notes.filter(settled).map((c) => ({ id: c.id, bytes: c.bytes! }));
     const unsettled = notes.filter((c) => !settled(c));
@@ -3160,6 +3182,7 @@ export function planIdleFoldTasks(
     version: 1,
     ...(timelineNext !== undefined ? { timeline: timelineNext } : {}),
     ...((sizesLast ?? cursor?.sizes) !== undefined ? { sizes: sizesLast ?? cursor!.sizes } : {}),
+    ...((expiresScan.last ?? cursor?.expires) !== undefined ? { expires: expiresScan.last ?? cursor!.expires } : {}),
   };
   const facts = {
     cursor: nextCursor,
@@ -3167,6 +3190,7 @@ export function planIdleFoldTasks(
     timeline: { total: timeline.length, checked: timelineScan.visited, open: selection.openIds.length, unreadable },
     selection,
     ...(sizes ? { sizes } : {}),
+    expired: expired.map((page) => page.id),
     ...(listing.incomplete ? { incomplete: listing.incomplete } : {}),
   };
   const core = scan.core ? [
@@ -3174,7 +3198,7 @@ export function planIdleFoldTasks(
     ...(scan.core.pending
       ? [p.text('idleFoldTasksPendingCore', { generationTag: scan.core.pending.tag, coreBytes: scan.core.pending.bytes })] : []),
   ] : [];
-  if (unfolded.length === 0 && oversized.length === 0) return { text: core.length > 0 ? core.join('\n') : null, ...facts };
+  if (unfolded.length === 0 && oversized.length === 0 && expired.length === 0) return { text: core.length > 0 ? core.join('\n') : null, ...facts };
   return {
     text: [
       p.text('idleFoldTasks'),
@@ -3188,6 +3212,12 @@ export function planIdleFoldTasks(
         ...unfolded,
       ] : []),
       ...(oversized.length > 0 ? [p.text('idleFoldTasksOversized', { maxNoteBytes: maxNoteBytes!, count: oversized.length }), ...oversized] : []),
+      ...(expired.length > 0 ? [
+        p.text('idleFoldTasksExpired', {
+          today: new Date(now).toISOString().slice(0, 10), count: expired.length, checked: expiresScan.visited, total: notes.length,
+        }),
+        ...expired.map((page) => `- ${page.id}${oneLine(page.title) ? `: ${oneLine(page.title)}` : ''}`),
+      ] : []),
       ...(timelineScan.visited < timeline.length
         ? [p.text('idleFoldTasksScan', { checked: timelineScan.visited, total: timeline.length })] : []),
       ...(sizes && sizes.checked < sizes.total ? [p.text('idleFoldTasksSizeScan', { checked: sizes.checked, total: sizes.total })] : []),
