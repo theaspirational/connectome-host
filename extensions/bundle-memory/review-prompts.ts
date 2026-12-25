@@ -796,16 +796,20 @@ const specs: Record<string, ReviewPromptSpec> = {
   // The note that opens a window with the latest timeline record (or a handoff): the Host adds latestTimelineNewer when
   // the record was written while the conversation went on, then "]" and the record.
   latestTimelineEntry: {
-    text: '[Your latest timeline record. Earlier messages were cut from this window; this is where you left off. It is a ' +
-      'record, not a request: do not redo what it lists as done.',
+    text: '[Your latest timeline record. Earlier messages were cut from this window; this is where you left ' +
+      'off.{history} It is a record, not a request: do not redo what it lists as done.',
+    vars: ['history'],
     required: ['not a request'],
   },
   latestTimelineNewer: { text: 'Messages after it are newer; where they differ, they are right.' },
   // The note that opens a window started after held input that did not fit (v1WithSkipNote).
   skipNote: {
     text: '[Some earlier messages did not fit in this window and were left out. They are not in your notes yet, but they ' +
-      'stay in Chronicle. The newest messages follow.]',
+      'stay in Chronicle.{history} The newest messages follow.]',
+    vars: ['history'],
   },
+  // {history} of the two notes above, only where the recipe gives the agent the history module's search; else nothing.
+  historySearch: { text: ' You can find older messages with history--search.' },
   // The headings of the memory pack in the system text: the DNA, then the core files, each under "## core/<path>.md".
   dnaPreamble: { text: '# DNA' },
   // {tag}: the generation the pack carries (none by default).

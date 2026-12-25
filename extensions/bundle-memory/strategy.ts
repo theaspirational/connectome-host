@@ -2662,7 +2662,7 @@ export class BundleMemoryStrategy implements ContextStrategy {
    * and so right after the unchanged system pack. It is not stored, names no
    * source row and is the same on every select of that window (ordinary and
    * Review alike), so the request prefix does not change inside the window.
-   * The history tool is named only when the recipe enables it. The note ends
+   * The history tool is named only for an agent that has it. The note ends
    * with the window: the next window start has another row before it.
    */
   private v1WithSkipNote(store: MessageStoreView, entries: ContextEntry[]): ContextEntry[] {
@@ -2686,7 +2686,12 @@ export class BundleMemoryStrategy implements ContextStrategy {
 
   /** The note that opens a window started after skipped held input (v1WithSkipNote; prompts.skipNote). */
   private v1SkipNoteText(): string {
-    return this.coordinator.reviewPrompts.text('skipNote');
+    return this.coordinator.reviewPrompts.text('skipNote', { history: this.v1HistoryHint() });
+  }
+
+  /** The sentence on how to find older messages, only for an agent that has the history search (prompts.historySearch). */
+  private v1HistoryHint(): string {
+    return this.coordinator.historySearchAvailable ? this.coordinator.reviewPrompts.text('historySearch') : '';
   }
 
   /**
@@ -2698,7 +2703,7 @@ export class BundleMemoryStrategy implements ContextStrategy {
    */
   private v1HandoffNoteText(handoff: string, asOfBoundary = false): string {
     const p = this.coordinator.reviewPrompts;
-    return p.text('latestTimelineEntry') + (asOfBoundary ? ` ${p.text('latestTimelineNewer')}` : '') + ']\n\n' + handoff;
+    return p.text('latestTimelineEntry', { history: this.v1HistoryHint() }) + (asOfBoundary ? ` ${p.text('latestTimelineNewer')}` : '') + ']\n\n' + handoff;
   }
 
   /**

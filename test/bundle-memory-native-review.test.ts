@@ -99,7 +99,7 @@ import {
 } from '../extensions/bundle-memory/types.js';
 import { runMemoryReviewHoldCli } from '../extensions/bundle-memory/scripts/memory-review-hold.js';
 import { ordinaryMemoryTools } from '../extensions/bundle-memory/notes-scope.js';
-import { isolateMemoryTools } from '../extensions/bundle-memory/dispatch.js';
+import { isolateMemoryTools, offersHistorySearch } from '../extensions/bundle-memory/dispatch.js';
 import {
   digest, openReviewMemory, OkfyDeleteRefusedError, OkfyMoveRefusedError, OkfyWriteAmbiguousError, OkfyWriteRefusedError, type ReviewWritePlan, type ReviewMemory,
 } from '../extensions/bundle-memory/okfy.js';
@@ -9808,6 +9808,8 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
         expect(h.toolCalls).toEqual(['okfy_query']);
         expect(h.strategy.getAnchor()).toBe(anchor);
         // The next message opens the next window: one request.
+        // An agent that has the history search is told of it.
+        h.coordinator.historySearchAvailable = true;
         const measured: string[] = [];
         const inner = h.strategy as unknown as { v1NoteTokens(text: string): number };
         const measure = inner.v1NoteTokens.bind(h.strategy);
@@ -9818,7 +9820,8 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
         expect(h.strategy.getState().v1Handoff).toEqual({ anchor: h.strategy.getAnchor(), text: STALE, asOfBoundary: true });
         const sent = JSON.stringify(next.messages);
         // The order: the note with its sentence, the handoff as of the boundary, the whole later exchange, the new message.
-        const order = ['[Your latest timeline record. Earlier messages were cut from this window', V1_HANDOFF_NOTE_NEWER, 'STALE-HANDOFF',
+        const order = ['[Your latest timeline record. Earlier messages were cut from this window', 'You can find older messages with history--search.',
+          V1_HANDOFF_NOTE_NEWER, 'STALE-HANDOFF',
           'DO-IT:', 'act-1', 'TOOL-RESULT:', 'DONE-REPLY:', 'NEXT:'].map((marker) => snapAt(sent, marker));
         expect(order).toEqual([...order].sort((a, b) => a - b));
         // The note with the handoff is the first block of the request, a block of its own; the later message is the next one.
@@ -9904,6 +9907,16 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
       expect(h.inferenceErrors).toEqual([]);
     }, 120_000);
 
+    test('the history search is named only for an agent that has it: the recipe has the module and its allowedTools, if any, name the search', () => {
+      const history = new HistoryModule();
+      expect(history.getTools().map((tool) => `${history.name}--${tool.name}`)).toContain('history--search');
+      const offered = (modules: unknown, agent: object = {}) => offersHistorySearch({ name: 'r', agent, modules } as never);
+      expect([offered({ history: true }), offered({ history: {} }), offered({ history: true }, { allowedTools: 'all' }),
+        offered({ history: true }, { allowedTools: ['history--search'] })]).toEqual([true, true, true, true]);
+      expect([offered(undefined), offered({ history: false }), offered({ history: true }, { allowedTools: ['memory--okfy_query'] })])
+        .toEqual([false, false, false]);
+    });
+
     test('snapshot-2, without the option nothing changes (the early pass of stage A, a turn during its only write): the owed move carries no mark and the note has no new sentence; with the guard of wake-3 no wake is owed', async () => {
       const { h, clock } = await earlyHarness({ v1Handoff: true, v1HandoffWake: 'hint' });
       const passes = snapPasses(h);
@@ -9941,6 +9954,7 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
       await realWake(h, 'NEXT: anything else today?');
       const first = JSON.stringify(ordinaryRequests(h).at(-1)!.messages[0]);
       expect(first).toContain(V1_HANDOFF_NOTE_NEWER);
+      expect(first).not.toContain('history--search');
       const stored = h.strategy.getState().v1Handoff;
       expect(stored).toMatchObject({ text: STALE, asOfBoundary: true });
       await h.fw.stop();
@@ -19995,7 +20009,7 @@ describe.if(HAS_SHARED_ROUND)('v1 ordinary admission at 70%', () => {
         expect(h.strategy.getAnchor()).toBe(old2.sequence);
         const answered = ordinaryRequests(h)[0]!;
         expect(firstText(answered.messages[0])).toContain(NOTE);
-        expect(firstText(answered.messages[0])).not.toContain('history--search');
+        expect(firstText(answered.messages[0])).toContain('stay in Chronicle. You can find older messages with history--search. The newest');
         const sent = JSON.stringify(answered.messages);
         expect(sent).toContain(JSON.stringify((old2.content[0] as { text: string }).text).slice(1, -1));
         expect(sent).toContain(QUESTION);

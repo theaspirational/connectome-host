@@ -21,6 +21,12 @@ function canonical(path: string): string {
   return join(canonical(dirname(path)), basename(path));
 }
 
+/** Whether the agent is offered `history--search`: the recipe has the history module and allows the agent its search. */
+export function offersHistorySearch(recipe: Recipe): boolean {
+  const allowed = recipe.agent.allowedTools;
+  return Boolean(recipe.modules?.history) && (!Array.isArray(allowed) || allowed.includes('history--search'));
+}
+
 export function isolateMemoryTools(
   recipe: Recipe,
   servers: McplServerConfig[],

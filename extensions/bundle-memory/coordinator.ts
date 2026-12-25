@@ -265,7 +265,7 @@ export class BundleMemoryCoordinator {
   releasePublications: (() => Promise<void>) | null = null;
   /** gitPublication: what in the memory ledger stands against a write that is about to be sent, or null (bound by the strategy). */
   ledgerBeforeWrite: (() => Promise<string | null>) | null = null;
-  /** Whether the recipe enables the history module, so the agent has `history--search` (set at tool isolation). */
+  /** Whether the agent has `history--search` (offersHistorySearch, set at tool isolation): the notes that open a window then name it. */
   historySearchAvailable = false;
   /** The recipe's agent.retry, for the private Review rounds (privateRoundRetrySettings). */
   reviewRetry: MembraneConfig['retry'];

@@ -4,7 +4,7 @@ import { refuseRemovedReviewModes, resolveBundleMemoryConfig } from './types.js'
 import { BundleMemoryCoordinator, resolveLateReviewRoute } from './coordinator.js';
 import { BundleMemoryStrategy } from './strategy.js';
 import { BundleMemoryModule } from './module.js';
-import { isolateMemoryTools } from './dispatch.js';
+import { isolateMemoryTools, offersHistorySearch } from './dispatch.js';
 import { openReviewMemory, publicationScratchPath } from './okfy.js';
 import { lostConversation } from './publication-link.js';
 import { refuseReviewRoundWithoutItsImages } from './native-review.js';
@@ -142,7 +142,7 @@ export function register(api: ExtensionApi, rawConfig: Record<string, unknown>):
     const { reviewServer: config, ...isolated } = isolateMemoryTools(recipe, servers, resolved.bundlePath, storePath,
       resolved.ordinaryConnectors, resolved.gitPublication === true);
     reviewServer = config;
-    coordinator.historySearchAvailable = Boolean(recipe.modules?.history);
+    coordinator.historySearchAvailable = offersHistorySearch(recipe);
     coordinator.reviewRetry = recipe.agent.retry as typeof coordinator.reviewRetry;
     // The host's own default where the recipe names none (resolveProvider).
     coordinator.provider = recipe.agent.provider ?? 'anthropic';
