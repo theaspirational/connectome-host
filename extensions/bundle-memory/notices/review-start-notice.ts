@@ -13,12 +13,12 @@
  *
  * Neither the producer's message nor any other data field is read: the
  * result holds only the fixed reason. The three idle reasons are told as one
- * thing, an Idle Review, each with its own trigger; `context-limit` is not one
- * of them. The reasons themselves are stored values and keep their names.
+ * thing, an Idle Review, each with its own trigger; `context-limit` is a
+ * Pressure Review. The reasons themselves are stored values and keep their names.
  */
 
 import { knownEpisodeDetail } from './review-detail-vocabulary.js';
-import type { ReviewWriteTrigger } from '../write-origin.js';
+import { reviewLabel, type ReviewWriteTrigger } from '../write-origin.js';
 
 export const REVIEW_STARTED_KIND = 'bundle-native-review-started';
 
@@ -27,25 +27,13 @@ export const REVIEW_START_REASONS: readonly ReviewStartReason[] = ['idle-cache-t
 
 export interface ReviewStartNotice { reason: ReviewStartReason }
 
-/** The trigger each idle reason is told with: the word its writes carry too (write-origin.ts, ReviewWriteTrigger). */
-const IDLE_TRIGGER = {
+/** The trigger each reason is told with: the word its writes carry too (write-origin.ts, ReviewWriteTrigger). */
+export const REVIEW_START_TRIGGER = {
   'idle-window-fill': 'early',
   'idle-cache-ttl': 'cache-ttl',
   'idle-quiet': 'quiet',
-} as const satisfies Partial<Record<ReviewStartReason, ReviewWriteTrigger>>;
-export type IdleReviewStartReason = keyof typeof IDLE_TRIGGER;
-
-/** `Idle Review · trigger=cache-ttl`: how an operator is told an idle start. */
-export function idleReviewLabel(reason: IdleReviewStartReason): string {
-  return `Idle Review · trigger=${IDLE_TRIGGER[reason]}`;
-}
-
-const WHY: Record<ReviewStartReason, string> = {
-  'idle-cache-ttl': idleReviewLabel('idle-cache-ttl'),
-  'idle-window-fill': idleReviewLabel('idle-window-fill'),
-  'idle-quiet': idleReviewLabel('idle-quiet'),
-  'context-limit': 'approaching context limit',
-};
+  'context-limit': 'context-full',
+} as const satisfies Record<ReviewStartReason, ReviewWriteTrigger>;
 
 /** Classify an `ops:alert` trace (or its kind/data). null = not an automatic start of a fixed reason. */
 export function reviewStartNotice(kind: unknown, data: unknown): ReviewStartNotice | null {
@@ -54,14 +42,14 @@ export function reviewStartNotice(kind: unknown, data: unknown): ReviewStartNoti
   return reason ? { reason } : null;
 }
 
-/** The fixed reason phrase. */
+/** Which Review a start is, with its trigger (reviewLabel). */
 export function reviewStartReasonText(reason: ReviewStartReason): string {
-  return WHY[reason];
+  return reviewLabel(REVIEW_START_TRIGGER[reason]);
 }
 
 /** Fixed text built only from the reason. */
 export function reviewStartText(notice: ReviewStartNotice): string {
-  return `Native Memory Review started automatically: ${WHY[notice.reason]}.`;
+  return `Native Memory Review started automatically: ${reviewStartReasonText(notice.reason)}.`;
 }
 
 /**
@@ -260,7 +248,7 @@ function confirmedWritesClause(c: ReviewConfirmedWrites | undefined): string {
 export function reviewFinishedText(
   f: ReviewEpisodeFigures & { reason: ReviewStartReason; confirmedWrites?: ReviewConfirmedWrites },
 ): string {
-  return `Native Memory Review finished (${WHY[f.reason]}): reviewed through sequence ${num(f.throughSequence)} ` +
+  return `Native Memory Review finished (${reviewStartReasonText(f.reason)}): reviewed through sequence ${num(f.throughSequence)} ` +
     `after ${num(f.attempts)} attempt(s)${confirmedWritesClause(f.confirmedWrites)}; the context window moves past it.`;
 }
 
@@ -270,7 +258,7 @@ export function reviewFailedText(f: ReviewEpisodeFigures & {
   cause: ReviewFailedCause | ReviewStallCause; detail?: string;
 }): string {
   if (f.outcome === 'stalled' || isStallCause(f.cause)) {
-    return `Native Memory Review recovery has not moved (${WHY[f.reason]}): an ordinary turn has waited about ` +
+    return `Native Memory Review recovery has not moved (${reviewStartReasonText(f.reason)}): an ordinary turn has waited about ` +
       `${num(f.waitedMinutes)} minute(s) with nothing changed, after ${num(f.attempts)} attempt(s): ` +
       `${isStallCause(f.cause) ? STALL_TEXT[f.cause] : 'the reason is not known'}. Nothing was dropped, no tool is run again, and ` +
       'the Host ended, retried and restarted nothing. If it stays so, it needs an operator: a restart ends the waiting turn.';
@@ -278,7 +266,7 @@ export function reviewFailedText(f: ReviewEpisodeFigures & {
   if (f.outcome === 'gap') {
     const known = knownEpisodeDetail(f.detail);
     const detail = known !== undefined ? ` (${known})` : '';
-    return `Native Memory Review failed (${WHY[f.reason]}): ${CAUSE_TEXT[f.cause]}${detail}, after ${num(f.attempts)} attempt(s). ` +
+    return `Native Memory Review failed (${reviewStartReasonText(f.reason)}): ${CAUSE_TEXT[f.cause]}${detail}, after ${num(f.attempts)} attempt(s). ` +
       `Sequences ${num(f.fromSequence)}–${num(f.throughSequence)} are recorded as an unreviewed gap and kept in history; ` +
       'the context window moves past them without Review credit.';
   }
@@ -300,11 +288,11 @@ export function reviewFailedText(f: ReviewEpisodeFigures & {
         'the waiting turn.'
       : null;
   if (f.cause === 'held-input-exceeds-room') {
-    return `Native Memory Review could not make room (${WHY[f.reason]}): ${CAUSE_TEXT[f.cause]} ` +
+    return `Native Memory Review could not make room (${reviewStartReasonText(f.reason)}): ${CAUSE_TEXT[f.cause]} ` +
       `(held input ~${num(f.heldInputTokens)} tokens, ordinary room ${num(f.ordinaryRoomTokens)}), after ${num(f.attempts)} ` +
       'attempt(s). ' + (ended ?? 'The ordinary turn stays held until the input or the configuration changes; nothing was dropped.');
   }
-  return `Native Memory Review could not make room (${WHY[f.reason]}): ${CAUSE_TEXT[f.cause]}, after ${num(f.attempts)} ` +
+  return `Native Memory Review could not make room (${reviewStartReasonText(f.reason)}): ${CAUSE_TEXT[f.cause]}, after ${num(f.attempts)} ` +
     'attempt(s). ' + (ended ??
       `The ordinary turn stays held (~${num(f.actualTokens)} tokens, cap ${num(f.capTokens)}); nothing was dropped.`);
 }

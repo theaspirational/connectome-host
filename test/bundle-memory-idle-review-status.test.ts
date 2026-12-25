@@ -6,18 +6,20 @@ import { memoryReviewHomeClasses } from '../extensions/bundle-memory/notices/hom
 import { idleReviewCacheWindow, idleReviewStatusText } from '../extensions/bundle-memory/notices/idle-review-status.js';
 import { REVIEW_FINISHED_KIND, REVIEW_START_REASONS, REVIEW_STARTED_KIND, reviewStartNotice, reviewStartReasonText,
   withReviewEpisodeText } from '../extensions/bundle-memory/notices/review-start-notice.js';
+import { REVIEW_PASS_FAILED_KIND, reviewPassNotice, reviewPassText, withReviewPassText } from '../extensions/bundle-memory/notices/review-pass-notice.js';
+import { REVIEW_WRITE_TRIGGERS, reviewEndText, reviewLabel } from '../extensions/bundle-memory/write-origin.js';
 import { timelineFileKind } from '../extensions/bundle-memory/timeline-file.js';
 import { resolveBundleMemoryConfig } from '../extensions/bundle-memory/types.js';
 
 const MIN = 60_000;
 
 describe('Idle Review: one name, three triggers', () => {
-  test('early, cache-ttl and quiet are Idle Review, each with its trigger; the context limit is not', () => {
+  test('early, cache-ttl and quiet are Idle Review, each with its trigger; the context limit starts a Pressure Review', () => {
     expect(Object.fromEntries(REVIEW_START_REASONS.map((r) => [r, reviewStartReasonText(r)]))).toEqual({
       'idle-window-fill': 'Idle Review · trigger=early',
       'idle-cache-ttl': 'Idle Review · trigger=cache-ttl',
       'idle-quiet': 'Idle Review · trigger=quiet',
-      'context-limit': 'approaching context limit',
+      'context-limit': 'Pressure Review · trigger=context-full',
     });
     expect((['early', 'cache-ttl', 'quiet'] as const).map(timelineFileKind)).toEqual(['idle', 'idle', 'idle']);
     expect((['context-full', 'gap', 'manual'] as const).map(timelineFileKind)).toEqual(['full', 'gap', 'manual']);
@@ -40,6 +42,37 @@ describe('Idle Review: one name, three triggers', () => {
     }
     // The label's word is not a stored reason.
     expect(reviewStartNotice(REVIEW_STARTED_KIND, { reason: 'cache-ttl' })).toBeNull();
+  });
+});
+
+describe('how an operator is told which Review it was and how it ended', () => {
+  test('every trigger has a name; the end is how far it reviewed, a gap, or what waits; a number the Host lacks is unknown', () => {
+    expect(REVIEW_WRITE_TRIGGERS.map(reviewLabel)).toEqual([
+      'Idle Review · trigger=early', 'Idle Review · trigger=cache-ttl', 'Idle Review · trigger=quiet',
+      'Pressure Review · trigger=context-full', 'Gap Review · trigger=gap', 'Memory Review · trigger=manual',
+      'Memory Review · trigger=proactive', 'Memory Review · trigger=unknown']);
+    expect(reviewEndText('early', { end: 'reviewed', throughSequence: 12 })).toBe('Idle Review · trigger=early ended: reviewed through sequence 12.');
+    expect(reviewEndText('gap', { end: 'reviewed', fromSequence: 3, throughSequence: 12 })).toBe('Gap Review · trigger=gap ended: sequences 3–12 reviewed.');
+    expect(reviewEndText('context-full', { end: 'gap', fromSequence: 3, throughSequence: 12 }))
+      .toBe('Pressure Review · trigger=context-full ended: sequences 3–12 are a gap: not reviewed in full, kept in history.');
+    expect(reviewEndText('manual', { end: 'waiting', reviewedThroughSequence: 0, code: 'plan-target-unread' }))
+      .toBe('Memory Review · trigger=manual ended: nothing credited (plan-target-unread); what follows sequence 0 waits for a later Review.');
+    expect(reviewEndText('unknown', { end: 'waiting' })).toBe('Memory Review · trigger=unknown ended: nothing credited; what follows sequence unknown waits for a later Review.');
+    expect(reviewEndText('unknown', { end: 'reviewed' })).toContain('reviewed through sequence unknown.');
+    expect(reviewEndText('gap', { end: 'gap' })).toContain('sequences unknown–unknown are a gap');
+  });
+
+  test('a failed pass is told with its trigger; a missing or unknown trigger is left out', () => {
+    const data = { code: 'plan-target-unread', trigger: 'cache-ttl' };
+    const notice = reviewPassNotice(REVIEW_PASS_FAILED_KIND, data)!;
+    expect(notice).toMatchObject({ trigger: 'cache-ttl' });
+    expect(reviewPassText(notice)).toStartWith('Native Memory Review pass failed (Idle Review · trigger=cache-ttl; plan-target-unread): ');
+    expect(withReviewPassText({ type: 'ops:alert', kind: REVIEW_PASS_FAILED_KIND, data }).data).toMatchObject({ trigger: 'cache-ttl' });
+    for (const trigger of [undefined, 'a new word']) {
+      const plain = reviewPassNotice(REVIEW_PASS_FAILED_KIND, { ...data, trigger })!;
+      expect(plain).not.toHaveProperty('trigger');
+      expect(reviewPassText(plain)).toStartWith('Native Memory Review pass failed (plan-target-unread): ');
+    }
   });
 });
 

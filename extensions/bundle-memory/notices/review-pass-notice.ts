@@ -6,7 +6,8 @@
  * - `failed`: kind `bundle-native-review-pass-failed` with data.code one of
  *   the fixed native pass failure codes below, and data.detail when it is a
  *   single lowercase code token (the specific stage, such as
- *   `no-json-object` under `invalid-decision`). The coordinator raises it once
+ *   `no-json-object` under `invalid-decision`), and data.trigger when it is
+ *   one of the fixed triggers (write-origin.ts). The coordinator raises it once
  *   per failure category while that category is active, and clears it (kind
  *   `bundle-native-review-pass-failed-clear`) when a later native pass is
  *   credited. The exact pressureRecovery flag selects bounded retry guidance.
@@ -39,6 +40,8 @@
  * (service home and WebUI ops strip alike); the authenticated operator client
  * (scripts/memory-review-hold.ts) is where a durable stop's ids are listed.
  */
+
+import { REVIEW_WRITE_TRIGGERS, reviewLabel, type ReviewWriteTrigger } from '../write-origin.js';
 
 export const REVIEW_PASS_FAILED_KIND = 'bundle-native-review-pass-failed';
 export const REVIEW_PASS_FAILED_CLEAR_KIND = `${REVIEW_PASS_FAILED_KIND}-clear`;
@@ -116,6 +119,8 @@ export type ReviewPassNotice =
       outcome: 'failed'; category: ReviewPassCategory; code: string;
       /** The specific stage (a fixed lowercase token such as `no-json-object` or `thinking-only`), when valid. */
       detail?: string;
+      /** What started the pass, when the Host named it. */
+      trigger?: ReviewWriteTrigger;
       pressureRecovery?: true;
     }
   | { outcome: 'write-uncertain'; reviewedThroughSequence?: number; cause?: ReviewWriteStopCause; durable?: true }
@@ -146,9 +151,11 @@ export function reviewPassNotice(kind: unknown, data: unknown): ReviewPassNotice
   if (kind !== REVIEW_PASS_FAILED_KIND) return null;
   const category = reviewPassCategory(record.code);
   const detail = typeof record.detail === 'string' && PASS_DETAIL_RE.test(record.detail) ? record.detail : undefined;
+  const trigger = REVIEW_WRITE_TRIGGERS.find((known) => known === record.trigger);
   return category ? {
     outcome: 'failed', category, code: record.code as string,
     ...(detail ? { detail } : {}),
+    ...(trigger ? { trigger } : {}),
     ...(record.pressureRecovery === true ? { pressureRecovery: true } : {}),
   } : null;
 }
@@ -267,7 +274,8 @@ export function reviewPassText(notice: ReviewPassNotice): string {
   }
   const reassessment = notice.pressureRecovery === true ? PRESSURE_REASSESSMENT : REASSESSMENT;
   const detail = notice.detail !== undefined && PASS_DETAIL_RE.test(notice.detail) ? `: ${notice.detail}` : '';
-  return `Native Memory Review pass failed (${notice.code}${detail}): ${WHAT[notice.category]}. Nothing was credited; ` +
+  const which = notice.trigger !== undefined ? `${reviewLabel(notice.trigger)}; ` : '';
+  return `Native Memory Review pass failed (${which}${notice.code}${detail}): ${WHAT[notice.category]}. Nothing was credited; ` +
     'the reviewed frontier is unchanged and raw history is kept. ' +
     `${notice.category === 'credit-not-saved' ? STORAGE_FAULT : `${reassessment} ${ACTION[notice.category]}`}`;
 }
@@ -308,6 +316,7 @@ export function withReviewPassText<E extends { type: string; [k: string]: unknow
     data: {
       code: notice.code, category: notice.category,
       ...(notice.detail ? { detail: notice.detail } : {}),
+      ...(notice.trigger ? { trigger: notice.trigger } : {}),
       ...(notice.pressureRecovery ? { pressureRecovery: true } : {}),
     },
   };

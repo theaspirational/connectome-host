@@ -6,6 +6,7 @@ import type { Sequence } from '@animalabs/context-manager';
 import type { Membrane, MembraneConfig, NormalizedRequest } from '@animalabs/membrane';
 import type { ProviderRoute, ProviderRouteSpec } from './host-api.js';
 import type { CompileRead, PrivateMainRoundOpener } from './native-review.js';
+import type { ReviewWriteTrigger } from './write-origin.js';
 import type { PrivateTailCompactor } from './review-compaction.js';
 import type { PublicationJournal } from './publication-journal.js';
 import type {
@@ -557,6 +558,7 @@ export class BundleMemoryCoordinator {
     code: NativeReviewPassCode,
     pressureRecovery = false,
     stage: NativeReviewPassStage = {},
+    trigger?: ReviewWriteTrigger,
   ): void {
     const detail = stage.detail !== undefined && NATIVE_STAGE_TOKEN.test(stage.detail) ? stage.detail : undefined;
     const suffix = nativeReviewPassSuffix(stage);
@@ -590,7 +592,7 @@ export class BundleMemoryCoordinator {
       }
     }
     try {
-      this.reportNativeReviewPass(code, pressureRecovery, detail);
+      this.reportNativeReviewPass(code, pressureRecovery, detail, trigger);
     } catch {
       // Reporting must not change an application result.
     }
@@ -630,7 +632,7 @@ export class BundleMemoryCoordinator {
     }
   }
 
-  private reportNativeReviewPass(code: NativeReviewPassCode, pressureRecovery: boolean, detail?: string): void {
+  private reportNativeReviewPass(code: NativeReviewPassCode, pressureRecovery: boolean, detail?: string, trigger?: ReviewWriteTrigger): void {
     if (code === 'credited') {
       if (this.nativePassFailures.size === 0) return;
       this.nativePassFailures.clear();
@@ -641,7 +643,7 @@ export class BundleMemoryCoordinator {
     // An ambiguous write has its own reconciliation notice; a second, mirrored one is not raised.
     if (category === null || this.unreconciledWrite !== null || this.nativePassFailures.has(category)) return;
     this.nativePassFailures.add(category);
-    const data = { code, category, ...(detail ? { detail } : {}), ...(pressureRecovery ? { pressureRecovery: true as const } : {}) };
+    const data = { code, category, ...(detail ? { detail } : {}), ...(trigger && trigger !== 'unknown' ? { trigger } : {}), ...(pressureRecovery ? { pressureRecovery: true as const } : {}) };
     this.notify(REVIEW_PASS_FAILED_KIND, this.agentName, reviewPassText({ outcome: 'failed', ...data }), data);
   }
 

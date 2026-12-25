@@ -10872,6 +10872,9 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
             say: 'We now meet on Thursdays.', reason: 'idle-quiet', label: 'Idle Review · trigger=quiet' },
         ];
         for (const { extra, say, reason, label } of cases) {
+          const log = console.log;
+          const logged: string[] = [];
+          console.log = (...args: unknown[]) => { logged.push(args.join(' ')); };
           const { h, clock } = await earlyHarness({ v1IdleReview: profile, ...extra }, { readBeforeWrite: ORDINARY });
           await realWake(h, say);
           const reply = h.cm.getAllMessages().at(-1)!;
@@ -10880,6 +10883,8 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
           await h.fw.maintenanceTick();
           await until(() => h.strategy.getReviewedThroughSequence() === reply.sequence, `the ${reason} pass was not credited`, 20_000);
           await h.fw.runUntilIdle();
+          console.log = log;
+          expect(logged.filter((line) => line.includes(' ended: '))).toEqual([`[bundle-memory] ${label} ended: reviewed through sequence ${reply.sequence}.`]);
           expect(startReasons(h)).toEqual([reason]);
           expect(h.strategy.getLastNativeAssessment()).toMatchObject({ due: true, trigger: 'idle', lookupLimits: { maxRounds: 6, maxReadCalls: 8 } });
           expect(sentText(h, 0)).toContain(budgetLine(6, 8));
@@ -14539,11 +14544,11 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
       } finally {
         console.warn = warn;
       }
-      const lines = warned.filter((line) => line.includes('v1 late Review'));
+      const lines = warned.filter((line) => line.includes('Gap Review · trigger=gap'));
       expect(lines).toEqual([
-        `[bundle-memory] v1 late Review of timeline entry ${gap.ordinal}: failed (late-${EXT}), after one correction (${EXT})`,
-        `[bundle-memory] v1 late Review of timeline entry ${gap.ordinal}: failed (late-reply-empty), after one correction (reply-empty)`,
-        `[bundle-memory] v1 late Review of timeline entry ${gap.ordinal}: failed (late-plan-target-unread), after one correction (plan-target-unread)`,
+        `[bundle-memory] Gap Review · trigger=gap ended: sequences ${gap.fromSequence}–${gap.throughSequence} are a gap: not reviewed in full, kept in history. For timeline entry ${gap.ordinal}: failed (late-${EXT}), after one correction (${EXT})`,
+        `[bundle-memory] Gap Review · trigger=gap ended: sequences ${gap.fromSequence}–${gap.throughSequence} are a gap: not reviewed in full, kept in history. For timeline entry ${gap.ordinal}: failed (late-reply-empty), after one correction (reply-empty)`,
+        `[bundle-memory] Gap Review · trigger=gap ended: sequences ${gap.fromSequence}–${gap.throughSequence} are a gap: not reviewed in full, kept in history. For timeline entry ${gap.ordinal}: failed (late-plan-target-unread), after one correction (plan-target-unread)`,
       ]);
       const said = lines.join('\n') + JSON.stringify(lateStatus(h));
       for (const word of ['private-id-marker', 'PRIVATEQUERY', 'meetings', '.md', 'weekly', 'Tuesdays']) expect(said).not.toContain(word);
@@ -15212,8 +15217,8 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
       expect(h.strategy.getV1Timeline()).toEqual(timeline);
       expect((h.strategy.getState().reviewWriteJournal ?? null)).toBeNull();
       expect(h.coordinator.hasUnreconciledWrite()).toBe(false);
-      const lines = warned.filter((line) => line.includes('v1 late Review'));
-      expect(lines).toEqual([`[bundle-memory] v1 late Review of timeline entry ${gap.ordinal}: withdrawn (write-conflict)`]);
+      const lines = warned.filter((line) => line.includes('Gap Review · trigger=gap'));
+      expect(lines).toEqual([`[bundle-memory] Gap Review · trigger=gap ended: sequences ${gap.fromSequence}–${gap.throughSequence} are a gap: not reviewed in full, kept in history. For timeline entry ${gap.ordinal}: withdrawn (write-conflict)`]);
       expect(warned.join('\n')).not.toContain('PRIVATE-STORE-TEXT');
       // Not at once: the pause between late passes.
       await h.fw.maintenanceTick();
@@ -16504,10 +16509,12 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
       }
       // Nothing of it went by the agent's route, and the log has codes only.
       expect(h.scripted.calls).toHaveLength(before);
-      const lines = warned.filter((line) => line.includes('v1 late Review'));
+      const lines = warned.filter((line) => line.includes('Gap Review · trigger=gap'));
       expect(lines).toEqual([
-        `[bundle-memory] v1 late Review of timeline entry ${gap.ordinal}: failed (request-failed)`,
-        `[bundle-memory] v1 late Review of timeline entry ${gap.ordinal}: failed (request-failed)`,
+        `[bundle-memory] Gap Review · trigger=gap ended: sequences ${gap.fromSequence}–${gap.throughSequence} are a gap: not reviewed in full, kept in history. For timeline entry ${gap.ordinal}: failed (request-failed)`,
+        `[bundle-memory] Gap Review · trigger=gap ended: sequences ${gap.fromSequence}–${gap.throughSequence} are a gap: not reviewed in full, kept in history. For timeline entry ${gap.ordinal}: failed (request-failed)`,
+        // Recorded, but a cut text of the stretch was not read: the gap stays open.
+        `[bundle-memory] Gap Review · trigger=gap ended: sequences ${gap.fromSequence}–${gap.throughSequence} are a gap: not reviewed in full, kept in history. For timeline entry ${gap.ordinal}: read in part`,
       ]);
       expect(warned.join('\n')).not.toContain('SECRETLIKE-DETAIL');
       expect(h.inferenceErrors).toEqual([]);
@@ -17956,13 +17963,13 @@ describe.if(HAS_SHARED_ROUND)('v1 automatic Review start (scripted adapter)', ()
     expect(reviewRequests(h)).toHaveLength(1);
     // No held input: the whole window, the reply included, is reviewed and credited.
     expect(h.strategy.getReviewedThroughSequence()).toBe(h.cm.getAllMessages().at(-1)!.sequence);
-    expect(started(h)).toEqual([{ kind: STARTED, message: 'Native Memory Review started automatically: approaching context limit.',
+    expect(started(h)).toEqual([{ kind: STARTED, message: 'Native Memory Review started automatically: Pressure Review · trigger=context-full.',
       data: { reason: 'context-limit' } }]);
     // Its credit is announced as finished, as its start was.
     const through = h.strategy.getReviewedThroughSequence();
     expect(h.notices.filter((n) => n.kind === 'bundle-native-review-finished')).toEqual([{
       kind: 'bundle-native-review-finished',
-      message: `Native Memory Review finished (approaching context limit): reviewed through sequence ${through} after 1 attempt(s); ` +
+      message: `Native Memory Review finished (Pressure Review · trigger=context-full): reviewed through sequence ${through} after 1 attempt(s); ` +
         'no memory writes; the context window moves past it.',
       data: {
         reason: 'context-limit', throughSequence: through, attempts: 1, reviewedThroughSequence: through,
@@ -19382,7 +19389,7 @@ describe.if(HAS_SHARED_ROUND)('v1 ordinary admission at 70%', () => {
       expect(message).toContain('New history does not reopen a stopped pressure episode.');
       expect(message).not.toContain('not a Review decision');
     }
-    expect(frame.data).toEqual({ code: 'invalid-decision', category: 'reply-unusable', detail: 'no-json-object', pressureRecovery: true });
+    expect(frame.data).toEqual({ code: 'invalid-decision', category: 'reply-unusable', detail: 'no-json-object', trigger: 'context-full', pressureRecovery: true });
     for (let i = 0; i < 3; i++) {
       clock += 60 * 60_000;
       await h.fw.maintenanceTick();
