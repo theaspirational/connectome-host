@@ -6,6 +6,7 @@
 // capturing fetch with synthetic credentials. No network, provider,
 // credentials or Zulip.
 import { holdRoutes, scratchPricer } from './bundle-memory-host.js';
+import { channelServer } from './fixtures/channel-server.js';
 import { afterEach, describe, expect, test } from 'bun:test';
 import { appendFileSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync, renameSync } from 'node:fs';
 import { dirname, join } from 'node:path';
@@ -426,6 +427,8 @@ interface HarnessOptions {
    * server gives AF its channel registry, without which no turn-end routing or delivery receipt runs.
    */
   absentMcplServer?: boolean;
+  /** Channel servers the framework connects to (fixtures/channel-server.ts). */
+  channelServers?: Array<ReturnType<typeof channelServer>>;
 }
 
 /** The Host request hooks, with an observer of the normalized request ahead of them (test only). */
@@ -464,9 +467,17 @@ async function harness(opts: HarnessOptions = {}) {
   // first binding on (a stop restored at startup is announced before the
   // framework-level capture below exists).
   const boundNotices: Notice[] = [];
+  // The kinds announced as routine (the console prints those as a plain line); the mark is left out of the recorded data.
+  const routineKinds = new Set<string>();
+  const noted = (kind: string, data?: Record<string, unknown>): { data?: Record<string, unknown> } => {
+    if (!data) return {};
+    const { routine, ...rest } = data;
+    if (routine === true) routineKinds.add(kind);
+    return { data: rest };
+  };
   const bindRuntime = coordinator.bindRuntime.bind(coordinator);
   coordinator.bindRuntime = (agentName, notifyOps, hooks) => bindRuntime(agentName, notifyOps
-    ? (kind, name, message, data) => { boundNotices.push({ kind, message, ...(data ? { data } : {}) }); notifyOps(kind, name, message, data); }
+    ? (kind, name, message, data) => { boundNotices.push({ kind, message, ...noted(kind, data) }); notifyOps(kind, name, message, data); }
     : null, hooks);
   // As the extension sets it at tool isolation from the recipe's provider.
   coordinator.provider = opts.provider ?? (opts.codex ? 'openai-codex' : 'anthropic');
@@ -618,6 +629,9 @@ async function harness(opts: HarnessOptions = {}) {
     modules: [memoryModule, inbox, ...(isolated ? [] : [memoryFixture]), history],
     ...(isolated ? { mcplServers: isolated.servers } : {}),
     ...(opts.absentMcplServer && !isolated ? { mcplServers: [{ id: 'absent', command: join(dir, 'no-such-mcpl-server') }] } : {}),
+    // As src/index.ts does.
+    ...({ speechSurfaces: ['tui'] } as object),
+    ...(opts.channelServers ? { mcplServers: opts.channelServers.map((s) => s.config) } : {}),
     agents: [withToolIsolation(
       { ...buildFrameworkAgentConfig(recipe, AGENT, model, strategy), contextBudgetTokens: opts.contextBudgetTokens ?? 500_000 },
       { denyToolsAtDispatch },
@@ -636,7 +650,7 @@ async function harness(opts: HarnessOptions = {}) {
   // Record each bound notice, then pass it to the framework's own sink.
   const sink = fw.notifyOps.bind(fw);
   (fw as unknown as { notifyOps: typeof sink }).notifyOps = (kind, agentName, message, data) => {
-    notices.push({ kind, message, ...(data ? { data } : {}) });
+    notices.push({ kind, message, ...noted(kind, data) });
     sink(kind, agentName, message, data);
   };
   const cm = fw.getAgent(AGENT)!.getContextManager();
@@ -648,7 +662,7 @@ async function harness(opts: HarnessOptions = {}) {
   }
   return {
     dir, fw, cm, coordinator, strategy, review, scripted, scriptedLate, adapter, captures, sseReplies, adapterKinds, toolCalls, notices, boundNotices, traces, allTraces, say,
-    inferenceErrors, history,
+    inferenceErrors, history, routineKinds,
     rowCount: () => cm.getAllMessages().length,
   };
 }
@@ -18475,6 +18489,150 @@ describe.if(HAS_SHARED_ROUND)('v1 automatic Review start (scripted adapter)', ()
           after: (h, [id]) => h.cm.editMessage(id!, text(NOTICE + ' (edited)')),
         });
         expect(run.fact).toBe('cache-ttl-input-waiting');
+      }, 60_000);
+    });
+
+    describe('replies routed to a channel: AF\'s own rows for the turn are not waiting input', () => {
+      const servers: Array<ReturnType<typeof channelServer>> = [];
+      afterEach(() => { for (const s of servers.splice(0)) s.stop(); });
+
+      async function routed(nativeReview: Record<string, unknown> = ttl) {
+        let clock = 1_000_000;
+        const server = channelServer(['telegram', 'team']);
+        servers.push(server);
+        const h = await harness({ now: () => clock, nativeReview, channelServers: [server] });
+        await server.register();
+        const receive = async (channelId: string, content: string) => {
+          await server.incoming(channelId, content);
+          await until(() => JSON.stringify(h.cm.getAllMessages()).includes(content), `${content} was not stored`, 20_000);
+          await h.fw.runUntilIdle();
+        };
+        const type = async (content: string) => {
+          h.fw.pushEvent({ type: 'external-message', source: 'tui', content, metadata: {} } as unknown as ProcessEvent);
+          await h.fw.runUntilIdle();
+        };
+        const kinds = () => h.cm.getAllMessages().map((m) => (m.metadata as { kind?: string } | undefined)?.kind ?? m.participant);
+        return { h, server, receive, type, kinds, pass: (ms: number) => { clock += ms; } };
+      }
+
+      test('a delivered channel reply starts Review inside the margin, once', async () => {
+        const { h, server, receive, kinds, pass } = await routed();
+        await receive('telegram', 'We now meet on Thursdays.');
+        expect(server.published.map((p) => p.channelId)).toEqual(['telegram']);
+        expect(kinds()).toEqual(['user', 'routing-notice', AGENT, 'delivery-receipt']);
+        const last = h.cm.getAllMessages().at(-1)!;
+        pass(241_000);
+        expect(h.strategy.getV1IdleStartFact()).toBe('cache-ttl-due');
+        h.scripted.completeReplies.push(NO_CHANGE);
+        await h.fw.maintenanceTick();
+        await until(() => h.strategy.getReviewedThroughSequence() === last.sequence, 'the pass was not credited', 20_000);
+        await h.fw.runUntilIdle();
+        expect(started(h).map((n) => n.data)).toEqual([{ reason: 'idle-cache-ttl' }]);
+        expect(reviewRequests(h)).toHaveLength(1);
+        // The start and the credit are routine; the console shows them as plain lines.
+        expect([...h.routineKinds].sort()).toEqual(['bundle-native-review-finished', 'bundle-native-review-started']);
+      }, 60_000);
+
+      test('the window fill start is due after a delivered channel reply too', async () => {
+        const { h, receive, pass } = await routed({ v1Window: true, v1AutoStart: true, cacheTtlMs: 3_600_000, cacheTtlMarginMs: 900_000,
+          v1EarlyStartPercent: 1, v1EarlyIdleMs: 30_000, lookupReserveTokens: 0 });
+        await receive('telegram', 'We now meet on Thursdays. ' + 'A long synthetic paragraph. '.repeat(1_000));
+        pass(31_000);
+        h.scripted.completeReplies.push(NO_CHANGE);
+        await h.fw.maintenanceTick();
+        await until(() => started(h).length > 0, 'no start', 20_000);
+        await h.fw.runUntilIdle();
+        expect(started(h).map((n) => n.data)).toEqual([{ reason: 'idle-window-fill' }]);
+      }, 60_000);
+
+      test('it stays due when the conversation moves: to another channel, to the console and back, with a tool call on the way', async () => {
+        const { h, receive, type, kinds, pass } = await routed();
+        const due = (where: string) => {
+          pass(241_000);
+          expect([where, h.strategy.getV1IdleStartFact()]).toEqual([where, 'cache-ttl-due']);
+        };
+        await receive('telegram', 'First, in the first channel.');
+        due('first channel');
+        await receive('team', 'Second, in another channel.');
+        expect(kinds().filter((k) => k === 'routing-notice')).toHaveLength(2);
+        due('another channel');
+        await type('Third, at the console.');
+        due('console after a channel');
+        h.scripted.ordinaryReplies.push(
+          () => [{ type: 'text', text: 'Let me look.' }, { type: 'tool_use', id: 'look-1', name: 'memory--okfy_query', input: { query: 'meetings' } }] as ContentBlock[],
+          () => text('Found the standing note.'));
+        await type('Fourth, at the console, with a lookup.');
+        expect(h.toolCalls).toEqual(['okfy_query']);
+        due('console with a tool call');
+        h.scripted.ordinaryReplies.push(
+          () => [{ type: 'text', text: 'Let me look again.' }, { type: 'tool_use', id: 'look-2', name: 'memory--okfy_query', input: { query: 'rooms' } }] as ContentBlock[],
+          () => text('Found it again.'));
+        await receive('telegram', 'Fifth, back in the first channel, with a lookup.');
+        due('channel with a tool call');
+        expect(h.inferenceErrors).toEqual([]);
+      }, 90_000);
+
+      test('a reply only typed at the console, with channels present and none used, is due with and without a tool call', async () => {
+        const { h, type, kinds, pass } = await routed();
+        await type('Hello.');
+        pass(241_000);
+        expect(h.strategy.getV1IdleStartFact()).toBe('cache-ttl-due');
+        h.scripted.ordinaryReplies.push(
+          () => [{ type: 'tool_use', id: 'look-1', name: 'memory--okfy_query', input: { query: 'meetings' } }] as ContentBlock[],
+          () => text('Found the standing note.'));
+        await type('What do we know?');
+        pass(241_000);
+        expect(h.strategy.getV1IdleStartFact()).toBe('cache-ttl-due');
+        expect(kinds()).not.toContain('discord-send-failed');
+      }, 60_000);
+
+      test('a reply with stored thinking is due as one of plain text is, at the console and in a channel', async () => {
+        const { h, receive, type, pass } = await routed();
+        const thought = (answer: string) => () => [
+          { type: 'thinking', thinking: 'A short synthetic thought.', signature: 'synthetic-signature' }, { type: 'text', text: answer },
+        ] as ContentBlock[];
+        h.scripted.ordinaryReplies.push(thought('At the console.'));
+        await type('Hello.');
+        expect(h.cm.getAllMessages().at(-1)!.content.map((b) => b.type)).toEqual(['thinking', 'text']);
+        pass(241_000);
+        expect(h.strategy.getV1IdleStartFact()).toBe('cache-ttl-due');
+        h.scripted.ordinaryReplies.push(thought('In the channel.'));
+        await receive('telegram', 'And hello from the phone.');
+        expect(h.cm.getAllMessages().at(-2)!.content.map((b) => b.type)).toEqual(['thinking', 'text']);
+        pass(241_000);
+        expect(h.strategy.getV1IdleStartFact()).toBe('cache-ttl-due');
+      }, 60_000);
+
+      test('a reply the channel did not take, and a message after the reply, still wait, and the log says once which row', async () => {
+        const warned: string[] = [];
+        const warn = console.warn;
+        console.warn = (...args: unknown[]) => { if (String(args[0]).includes('a due Memory Review')) warned.push(String(args[0])); else warn(...args); };
+        try {
+          const failed = await routed();
+          failed.server.state.delivered = false;
+          await failed.receive('telegram', 'We now meet on Thursdays.');
+          failed.pass(100_000);
+          expect(failed.h.strategy.getV1IdleStartFact()).toBe('cache-ttl-pending');
+          expect(warned).toEqual([]);
+          failed.pass(141_000);
+          expect(failed.h.strategy.getV1IdleStartFact()).toBe('cache-ttl-input-waiting');
+          expect(failed.h.strategy.getV1IdleStartFact()).toBe('cache-ttl-input-waiting');
+          expect(warned).toHaveLength(1);
+          expect(warned[0]).toContain('a due Memory Review (cache TTL start) waits: row ');
+          expect(warned[0]).not.toContain('Thursdays');
+
+          const later = await routed();
+          await later.receive('telegram', 'We now meet on Thursdays.');
+          const row = later.h.cm.addMessage('User', text('LATE-ROW: the room is the north one.'));
+          later.h.cm.presentRows([row]);
+          later.pass(241_000);
+          expect(later.h.strategy.getV1IdleStartFact()).toBe('cache-ttl-input-waiting');
+          expect(warned).toHaveLength(2);
+          expect(warned[1]).toContain('(a message)');
+          expect(warned[1]).not.toContain('LATE-ROW');
+        } finally {
+          console.warn = warn;
+        }
       }, 60_000);
     });
 

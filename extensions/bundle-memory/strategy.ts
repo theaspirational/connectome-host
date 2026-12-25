@@ -1,4 +1,4 @@
-import { disabledProseReceipt, localReplyStatus } from './local-reply.js';
+import { turnDeliveryReceipt } from './delivery-receipt.js';
 import {
   CompressionWithdrawn,
   OverBudgetError,
@@ -1177,6 +1177,8 @@ export class BundleMemoryStrategy implements ContextStrategy {
   private v1LastOrdinaryCall: {
     anchor: Sequence; branch: string; at: number; answeredAt: number; through: Sequence; end: Sequence;
     read: ReadonlyMap<string, string>; notices: ReadonlyMap<string, string>; ttlStartUsed: boolean;
+    /** A due start that waits for input was logged for this turn (v1InputWaiting). */
+    waitLogged?: true;
   } | null = null;
   /**
    * AF's answered-request receipt hook (answered-request.ts). Present only
@@ -1971,7 +1973,7 @@ export class BundleMemoryStrategy implements ContextStrategy {
     const elapsed = this.now() - call.at;
     if (elapsed < ttl - margin) return 'cache-ttl-pending';
     if (elapsed >= ttl) return 'cache-ttl-passed';
-    return this.v1InputWaiting(call) ? 'cache-ttl-input-waiting' : 'cache-ttl-due';
+    return this.v1InputWaiting(call, 'cache TTL') ? 'cache-ttl-input-waiting' : 'cache-ttl-due';
   }
 
   /**
@@ -2016,7 +2018,7 @@ export class BundleMemoryStrategy implements ContextStrategy {
     // Quiet since the answer ended; the cache estimate still runs from the start of its request.
     if (now - call.answeredAt < idle || now - call.at >= ttl) return false;
     if (measuredTokens < Math.ceil(limit * fraction)) return false;
-    return !this.v1InputWaiting(call);
+    return !this.v1InputWaiting(call, 'early');
   }
 
   /**
@@ -2031,11 +2033,9 @@ export class BundleMemoryStrategy implements ContextStrategy {
    *   stored after the opening select and by the time the receipt came,
    *   holding tool results and nothing else, each answering a tool call in
    *   the resident's output of that same span;
-   * - the fixed AF no-channel status immediately after a confirmed local
-   *   terminal reply (localReplyStatus). It stays in the reviewed window;
-   * - AF's proseRouting=disabled `[delivered]` receipt saying nothing was posted, stored
-   *   directly after that turn's confirmed last reply (disabledProseReceipt). It also
-   *   stays in the reviewed window;
+   * - AF's own `[delivered]` receipt for that turn, naming no draft and no failure, stored
+   *   next after the turn's confirmed last reply (turnDeliveryReceipt), whatever channel took
+   *   the reply. It also stays in the reviewed window;
    * - a row no request carries anything of (only blank text);
    * - AF's own `opened-by-reply` channel notice that the receipt names as
    *   carried by that turn's continuation (v1ReceiptNotices): stored during
@@ -2050,13 +2050,23 @@ export class BundleMemoryStrategy implements ContextStrategy {
    * not end naturally. A position in the sequence and a row's form prove
    * none of this; only the receipt's list and AF's stamp do. A store that
    * cannot be read counts as holding waiting input.
+   * Asked only once a start is otherwise due (`start` names it), so the first
+   * yes for a turn is logged with the row that holds the start back.
    */
   private v1InputWaiting(call: {
-    through: Sequence; end: Sequence; read: ReadonlyMap<string, string>; notices: ReadonlyMap<string, string>;
-  }): boolean {
+    through: Sequence; end: Sequence; read: ReadonlyMap<string, string>; notices: ReadonlyMap<string, string>; waitLogged?: true;
+  }, start: 'cache TTL' | 'early'): boolean {
+    const held = (by: string): true => {
+      if (!call.waitLogged) {
+        call.waitLogged = true;
+        console.warn(`[bundle-memory] ${this.coordinator.getAgentName()}: a due Memory Review (${start} start) waits: ${by}. ` +
+          'It starts after a turn that reads it.');
+      }
+      return true;
+    };
     try {
       const rows = this.lastStrategyCtx?.messageStore.getAll().filter((m) => m.sequence >= this.state.anchor);
-      if (!rows) return true;
+      if (!rows) return held('the window could not be read');
       const own = this.coordinator.getAgentName();
       const meta = (m: StoredMessage) => m.metadata as Record<string, unknown> | undefined;
       const turnStored = (m: StoredMessage) => meta(m)?.ownRowOf === own;
@@ -2067,11 +2077,10 @@ export class BundleMemoryStrategy implements ContextStrategy {
         if (!output(m) || !inTurn(m)) continue;
         for (const block of m.content) if (block.type === 'tool_use') turnCalls.add(block.id);
       }
-      const localStatus = localReplyStatus(rows, own, call);
-      const receipt = disabledProseReceipt(rows, own, call);
-      return rows.some((m) => {
+      const receipt = turnDeliveryReceipt(rows, own, call);
+      const waiting = rows.find((m) => {
         const read = call.read.get(m.id);
-        if (m === localStatus || m === receipt) return false;
+        if (m === receipt) return false;
         if (read !== undefined) return compileReadDigest(m) !== read;
         const notice = call.notices.get(m.id);
         if (notice !== undefined) return compileReadDigest(m) !== notice;
@@ -2080,8 +2089,12 @@ export class BundleMemoryStrategy implements ContextStrategy {
         return !(turnStored(m) && inTurn(m) &&
           m.content.every((block) => block.type === 'tool_result' && turnCalls.has(block.toolUseId)));
       });
+      if (!waiting) return false;
+      // What kind of row it is, never what it says.
+      const kind = meta(waiting)?.kind;
+      return held(`row ${waiting.sequence} (${typeof kind === 'string' ? kind : 'a message'}) is input the last turn is not known to have read`);
     } catch {
-      return true;
+      return held('the window could not be read');
     }
   }
 
@@ -4150,7 +4163,7 @@ export class BundleMemoryStrategy implements ContextStrategy {
    */
   private announceAutoStart(reason: ReviewStartReason): void {
     try {
-      this.coordinator.notice(REVIEW_STARTED_KIND, reviewStartText({ reason }), { reason });
+      this.coordinator.notice(REVIEW_STARTED_KIND, reviewStartText({ reason }), { reason, routine: true });
     } catch {
       // Best effort.
     }
@@ -4175,6 +4188,8 @@ export class BundleMemoryStrategy implements ContextStrategy {
         reason,
         ...counts,
         ...(confirmedWrites ? { ...confirmedWrites } : {}),
+        // A pass that began and one that was credited are nothing to act on.
+        routine: true,
       };
       this.coordinator.notice(
         REVIEW_FINISHED_KIND,
