@@ -193,10 +193,10 @@ export interface TimelineFileInput {
  * answer has none; any other pass leaves the field out when nothing remains, and its record is then folded at once.
  */
 export function timelineRecordNeedsFold(input: {
-  kind: TimelineFileKind; changed: boolean; incomplete?: boolean; idleWork?: boolean;
+  gapReview: boolean; changed: boolean; incomplete?: boolean; idleWork?: boolean;
 }): boolean {
   if (input.changed || input.incomplete === true || input.idleWork === true) return true;
-  return input.kind === 'gap' && input.idleWork !== false;
+  return input.gapReview && input.idleWork !== false;
 }
 
 export interface TimelineFile {

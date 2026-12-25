@@ -4517,7 +4517,8 @@ async function runReadBeforeWriteReview(params: {
     const source = { session: options.timelineFile.session, branch: options.timelineFile.branch, first, last };
     const kind = timelineFileKind(options.writeOrigin?.trigger ?? 'unknown');
     const foldedAtOnce = coordinator.config.nativeReview.v1IdleReview?.fold === true && !timelineRecordNeedsFold({
-      kind, changed, ...(decision.incomplete ? { incomplete: true } : {}),
+      // `late`, not the page's kind: the page of a gap with no timeline entry is of kind "review".
+      gapReview: late !== undefined, changed, ...(decision.incomplete ? { incomplete: true } : {}),
       ...(decision.idleWork !== undefined ? { idleWork: decision.idleWork } : {}),
     });
     const page = buildTimelineFile({

@@ -317,21 +317,19 @@ describe('timeline-file: the page the Host builds for one Review (v1TimelineFile
   });
 
   test('a record is left for Idle to fold by the decision\'s fields alone', () => {
-    // [kind, changed, incomplete, idleWork, left for Idle]
-    for (const [kind, changed, incomplete, idleWork, open] of [
-      ['gap', false, false, true, true],
-      ['gap', false, false, false, false],
-      ['gap', false, false, undefined, true],
-      ['gap', false, true, false, true],
-      ['gap', true, false, false, true],
-      ['idle', false, false, undefined, false],
-      ['idle', false, false, false, false],
-      ['idle', false, false, true, true],
-      ['idle', true, false, false, true],
-      ['full', false, false, undefined, false],
-      ['manual', false, false, undefined, false],
+    // [Gap Review, changed, incomplete, idleWork, left for Idle]
+    for (const [gapReview, changed, incomplete, idleWork, open] of [
+      [true, false, false, true, true],
+      [true, false, false, false, false],
+      [true, false, false, undefined, true],
+      [true, false, true, false, true],
+      [true, true, false, false, true],
+      [false, false, false, undefined, false],
+      [false, false, false, false, false],
+      [false, false, false, true, true],
+      [false, true, false, false, true],
     ] as const) {
-      const input = { kind, changed, ...(incomplete ? { incomplete } : {}), ...(idleWork !== undefined ? { idleWork } : {}) };
+      const input = { gapReview, changed, ...(incomplete ? { incomplete } : {}), ...(idleWork !== undefined ? { idleWork } : {}) };
       expect([input, timelineRecordNeedsFold(input)]).toEqual([input, open]);
     }
   });
