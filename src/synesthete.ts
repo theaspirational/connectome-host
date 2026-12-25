@@ -1,5 +1,5 @@
 import type { Membrane } from '@animalabs/membrane';
-import { storedInjectionMarkOf } from '@animalabs/agent-framework';
+import { storedInjectionMarkOf, type AgentFramework } from '@animalabs/agent-framework';
 
 const DEFAULT_EXAMPLES = [
   'Context Window Budgeting',
@@ -70,4 +70,46 @@ export async function generateSessionName(
   } catch {
     return null;
   }
+}
+
+interface NamedApp {
+  framework: Pick<AgentFramework, 'onTrace' | 'getAgent'>;
+  membrane: Membrane;
+  agentName: string;
+  recipe: { sessionNaming?: { examples?: string[] } };
+  sessionManager: {
+    getActiveSession(): { id: string; manuallyNamed: boolean } | null;
+    renameSession(id: string, name: string, manual: boolean): void;
+  };
+  userMessageCount: number;
+}
+
+/**
+ * Name the active session after its third message. `guarded` says whether an
+ * extension guards the host's provider requests: its guard holds each to what
+ * the agent's own requests carry, so it would refuse this one and report the
+ * agent's memory missing, and the session keeps the name it has.
+ */
+export function nameSessionFromMessages(app: NamedApp, guarded: () => boolean): void {
+  app.framework.onTrace((event) => {
+    if (event.type !== 'message:added') return;
+    const e = event as unknown as { source: string };
+    if (e.source !== 'external-message') return;
+
+    app.userMessageCount++;
+    if (app.userMessageCount !== 3 || guarded()) return;
+
+    const session = app.sessionManager.getActiveSession();
+    if (!session || session.manuallyNamed) return;
+
+    const cm = app.framework.getAgent(app.agentName)?.getContextManager();
+    if (!cm) return;
+
+    const { messages } = cm.queryMessages({});
+    generateSessionName(app.membrane, namingSummary(messages), app.recipe.sessionNaming?.examples).then(name => {
+      if (name) app.sessionManager.renameSession(session.id, name, false);
+    }).catch((error) => {
+      console.error('[session] automatic naming failed:', error);
+    });
+  });
 }

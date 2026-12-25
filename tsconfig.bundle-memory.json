@@ -35,7 +35,7 @@
     "test/bundle-memory-gap-review-auto-read.test.ts",
     "test/bundle-memory-timeline-file.test.ts",
     "test/bundle-memory-timeline-okfy.test.ts",
-    "test/bundle-memory-local-reply.test.ts",
+    "test/bundle-memory-delivery-receipt.test.ts",
     "test/bundle-memory-idle-scan.test.ts",
     "test/bundle-memory-request-estimate.test.ts"
   ],

@@ -112,7 +112,7 @@ import { armTrialLog } from './update/trial-log.js';
 import { HOST_PACKAGE_JSON } from './bun-floor-check.js';
 import { switchLeftForStop, switchSessionSteps } from './session-switch.js';
 import { resolveAgentName } from './agent-name.js';
-import { generateSessionName, namingSummary } from './synesthete.js';
+import { nameSessionFromMessages } from './synesthete.js';
 import {
   adaptiveThinkingRefusal,
   type Recipe,
@@ -190,6 +190,8 @@ interface AppContext {
   agentName: string;
   branchState: BranchState;
   userMessageCount: number;
+  /** Whether an extension guards the provider requests: the host then makes none of its own beside the agent's. */
+  requestsGuarded: () => boolean;
   /** The provider's model catalog for /models, where the provider has one. */
   readModels?: () => Promise<unknown>;
   codexAdapter?: CodexSubscriptionAdapter;
@@ -630,6 +632,10 @@ agents: [withToolIsolation(agentConfig, isolated)],
     // doesn't know (and the line after create says so).
     ...(heartbeatOptions !== undefined ? { heartbeat: heartbeatOptions } : {}),
     timeZone,
+    // The TUI and the Web UI's chat (both send as `tui`) show the agent's
+    // plain speech, so it isn't told that a reply there reached no channel.
+    // By spread, so an agent-framework without the option still type-checks.
+    ...({ speechSurfaces: ['tui'] } as object),
     // A 429 while a subscription window is spent is a quota, not a throttle:
     // park until it resets instead of retrying into it.
     ...(quotaMeter ? { providerHold: quotaProviderHold(quotaMeter, () => model) } : {}),
@@ -741,37 +747,8 @@ function getWebUiModule(framework: AgentFramework): WebUiModule | null {
   return sym ?? null;
 }
 
-function setupSynesthete(app: AppContext): void {
-  const agentName = app.agentName;
-  const namingExamples = app.recipe.sessionNaming?.examples;
-
-  app.framework.onTrace((event) => {
-    if (event.type !== 'message:added') return;
-    const e = event as unknown as { source: string };
-    if (e.source !== 'external-message') return;
-
-    app.userMessageCount++;
-    if (app.userMessageCount !== 3) return;
-
-    const session = app.sessionManager.getActiveSession();
-    if (!session || session.manuallyNamed) return;
-
-    const agent = app.framework.getAgent(agentName);
-    const cm = agent?.getContextManager();
-    if (!cm) return;
-
-    const { messages } = cm.queryMessages({});
-    const summary = namingSummary(messages);
-
-    generateSessionName(app.membrane, summary, namingExamples).then(name => {
-      if (name) {
-        app.sessionManager.renameSession(session.id, name, false);
-      }
-    }).catch((error) => {
-      console.error('[session] automatic naming failed:', error);
-    });
-  });
-}
+/** Whether an extension guards the host's provider requests now. */
+const requestsGuarded = (): boolean => activeRequestGuards.length > 0;
 
 const MCPL_STDERR_LOG_MAX_BYTES = 10 * 1024 * 1024;
 
@@ -930,8 +907,8 @@ async function runPiped(app: AppContext) {
     say = terminal.say;
     hostUpdate.attachNotices(terminal.say);
     const alerts = new Map<string, OpsAlertEntry>();
-    const showAlert = (alert: { kind: string; agent: string; message: string }): void => {
-      const line = opsAlertLine(alerts, alert.kind, alert.agent, alert.message);
+    const showAlert = (alert: { kind: string; agent: string; message: string; routine?: boolean }): void => {
+      const line = opsAlertLine(alerts, alert.kind, alert.agent, alert.message, alert.routine);
       if (line !== null) terminal.say(line.text);
     };
     onAlert = (event) => {
@@ -1503,6 +1480,7 @@ async function main() {
     agentName,
     branchState: createBranchState(),
     userMessageCount: 0,
+    requestsGuarded,
     codexAdapter,
     readModels: codexAdapter ? () => codexAdapter.readModels()
       : anthropicCredentials ? () => fetchModels(process.env.ANTHROPIC_BASE_URL || 'https://api.anthropic.com', anthropicCredentials.currentToken(), true)
@@ -1543,7 +1521,7 @@ async function main() {
           await startFramework(next, null);
           this.userMessageCount = 0;
           resetBranchState(this.branchState);
-          setupSynesthete(this);
+          nameSessionFromMessages(this, requestsGuarded);
           setupMcplStderrLog(this, newStorePath);
           getWebUiModule(next)?.setApp(this);
         },
@@ -1584,7 +1562,7 @@ async function main() {
   }
   const moved = own.moveFile();
   if (moved !== null) console.log(moved);
-  setupSynesthete(app);
+  nameSessionFromMessages(app, requestsGuarded);
   setupMcplStderrLog(app, storePath);
   hostUpdate.configure({
     here: installHere,
