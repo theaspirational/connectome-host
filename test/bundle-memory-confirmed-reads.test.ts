@@ -112,6 +112,28 @@ afterEach(() => {
   rmSync(root, { recursive: true, force: true });
 });
 
+describe('files under notes/ that no read can reach', () => {
+  const listed = (input = {}) => answered<{ notice?: string }>(bind().read('okfy_overview', input)).notice;
+  const names = 'A note is a plain file named with a-z, 0-9, - and _ only.';
+  test('a list and a tree name them; a bundle without them answers as before', () => {
+    expect(listed()).toBeUndefined();
+    const plain = listed({ prefix: 'notes' });
+    write('notes/Ціни.md', 'Written by hand.\n');
+    write('notes/log/Copy 2/first.md', 'A copy.\n');
+    symlinkSync('hub.md', join(bundle, 'notes/link.md'));
+    write('notes/.obsidian/x.md', 'Not told.\n');
+    write('notes/picture.png', 'Not told.\n');
+    commit('by hand');
+    expect(listed()).toBe(`Not listed, and not found by a search: notes/link.md, notes/log/Copy 2, notes/Ціни.md. ${names}`);
+    expect(listed({ prefix: 'notes' })).toBe(`${plain} ${listed()}`);
+    expect(listed({ prefix: 'notes/log' })).toEndWith(` Not listed, and not found by a search: notes/log/Copy 2. ${names}`);
+    expect(ids(bind())).toEqual(['notes/hub', 'notes/log/first', 'notes/tea']);
+    for (let i = 0; i < 4; i++) write(`notes/X${i}.md`, 'More.\n');
+    commit('more');
+    expect(listed()).toBe(`Not listed, and not found by a search: notes/X0.md, notes/X1.md, notes/X2.md, notes/X3.md, notes/link.md and 2 more. ${names}`);
+  });
+});
+
 describe('confirmed reads: one version for the whole request', () => {
   test('an accepted baseline is bound as it is; page, list, tree, search and links agree with it, and nothing is written', () => {
     const accepted = baseline('fresh');
