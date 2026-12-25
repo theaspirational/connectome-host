@@ -1,0 +1,1 @@
+- The offline backup takes a session that a start listed again after `sessions.json` was lost, and no longer stops at a `sessions/.new-*` folder that a cut first start or `/session new` left; the folder is copied as it is.

@@ -5,7 +5,7 @@ import { JsStore } from '@animalabs/chronicle';
 import { SessionManager } from '../src/session-manager';
 import { offlineTest, fixture } from './backup-fixture';
 import { plan } from '../src/backup/layout';
-import { inventory } from '../src/backup/inventory';
+import { inventory, sessions } from '../src/backup/inventory';
 import { capture, verify } from '../src/backup/generation';
 
 offlineTest('copies independent bytes and probes both sessions without opening either master', () => {
@@ -35,6 +35,28 @@ offlineTest('copies independent bytes and probes both sessions without opening e
   expect(readFileSync(join(destination, 'items/2/.ignored'), 'utf8')).toBe('ignored');
   appendFileSync(join(destination, 'items/2/.ignored'), 'tampered');
   expect(() => verify(layout, destination)).toThrow();
+}, 30000);
+
+offlineTest('a session listed anew after sessions.json was lost, beside the folder of a cut first start, is backed up', () => {
+  const { data, destination, boot } = fixture(false);
+  const index = join(data, 'sessions.json');
+  const { id } = new SessionManager(data).getActiveSession()!;
+  unlinkSync(index);
+  boot('after the loss');
+  const session = JSON.parse(readFileSync(index, 'utf8')).sessions[id];
+  expect(session.reselectedAt).toBeString();
+  expect(session.createdAt).toBeUndefined();
+  const stage = join(data, 'sessions/.new-0123abcd');
+  mkdirSync(stage, { mode: 0o700 });
+  writeFileSync(join(stage, 'records.log'), 'half');
+  const layout = plan(null, data, destination);
+  const result = capture(layout, destination);
+  expect(verify(layout, destination)).toEqual(result);
+  expect(result.manifest.probes.map(probe => probe.id)).toEqual([id]);
+  expect(readFileSync(join(destination, 'items/0/sessions/.new-0123abcd/records.log'), 'utf8')).toBe('half');
+  // Only that name, and only a folder of no listed session.
+  mkdirSync(join(data, 'sessions/.new-other'));
+  expect(() => sessions(data)).toThrow('orphan session');
 }, 30000);
 
 offlineTest('a torn log is neither repaired nor published', () => {
