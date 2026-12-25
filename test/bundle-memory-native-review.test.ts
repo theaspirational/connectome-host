@@ -13912,41 +13912,17 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
       }
     }, 240_000);
 
-    test('v1IdleReview.fold: a Gap Review that changes nothing writes its record already folded, unless it carries a "For core:" part or is incomplete', async () => {
+    test('v1IdleReview.fold: a Gap Review that changes nothing leaves its record open or folded by its "idle_work" and "incomplete" alone, whatever its record says', async () => {
       const FILES = { ...LATE, v1TimelineFiles: true, v1IdleReview: { fold: true } };
       const HANDOFF = 'Decided: Ada named Tuesdays for the weekly meeting.\nOpen: nothing.\nLast: the meeting day.';
       const FOR_CORE = '\nFor core: Ada said on that day "the weekly meeting is on Tuesdays from now on".';
       for (const [label, more, state] of [
-        ['plain', { handoff: HANDOFF + '\nFor core: none.' }, 'folded'],
-        ['for core', { handoff: HANDOFF + FOR_CORE }, 'unfolded'],
-        ['incomplete', { handoff: HANDOFF, incomplete: true }, 'unfolded'],
-      ] as const) {
-        const { h, clock, gap } = await gapScene(FILES);
-        const writes: Array<[string, string]> = [];
-        const write = h.review.memory.write.bind(h.review.memory);
-        h.review.memory.write = (id, content, ...rest) => { writes.push([id, content]); return write(id, content, ...rest); };
-        h.scripted.lateReplies.push(
-          json({ action: 'lookup', candidates: [], queries: [{ text: 'weekly meeting' }], shows: [MEET] }),
-          json({ action: 'no_change', summary: 'Nothing new for the notes.', candidates: [], ...more }),
-        );
-        await idleTick(h, clock);
-        expect([label, lateStatus(h).last]).toMatchObject([label, { gap: gap.ordinal, outcome: 'recorded' }]);
-        const pages = writes.filter(([id]) => /-gap-[0-9a-f]{12}$/.test(id));
-        expect([label, pages.length]).toEqual([label, 1]);
-        expect([label, timelineFoldState(pages[0]![1])]).toEqual([label, state]);
-        await h.fw.stop();
-      }
-    }, 240_000);
-
-    test('v1IdleReview.fold: a Gap Review\'s "idle_work": true, a record in another language and a Markdown "For core:" part keep its record open; it is offered the key', async () => {
-      const FILES = { ...LATE, v1TimelineFiles: true, v1IdleReview: { fold: true } };
-      const HANDOFF = 'Decided: Ada named Tuesdays for the weekly meeting.\nOpen: nothing.\nLast: the meeting day.';
-      for (const [label, more, state] of [
-        ['plain', { handoff: HANDOFF + '\nFor core: none.' }, 'folded'],
-        ['idle_work', { handoff: HANDOFF + '\nFor core: none.', idle_work: true }, 'unfolded'],
-        ['ukrainian', { handoff: 'Вирішено: Ада обрала вівторок.\nВідкрито: нічого.\nДля ядра: Ада сказала «зустрічі по вівторках».' }, 'unfolded'],
-        ['ukrainian idle_work', { handoff: 'Вирішено: Ада обрала вівторок.\nДля ядра: «по вівторках».', idle_work: true }, 'unfolded'],
-        ['markdown for core', { handoff: HANDOFF + '\n**For core:** Ada said "the weekly meeting is on Tuesdays from now on".' }, 'unfolded'],
+        ['core rule, idle_work true', { handoff: HANDOFF + FOR_CORE, idle_work: true }, 'unfolded'],
+        ['idle_work false', { handoff: HANDOFF, idle_work: false }, 'folded'],
+        ['part names decide nothing', { handoff: HANDOFF + FOR_CORE, idle_work: false }, 'folded'],
+        ['another language, idle_work false', { handoff: 'Вирішено: Ада обрала вівторок.\nВідкрито: нічого.', idle_work: false }, 'folded'],
+        ['no idle_work', { handoff: HANDOFF }, 'unfolded'],
+        ['incomplete', { handoff: HANDOFF, incomplete: true, idle_work: false }, 'unfolded'],
       ] as const) {
         const { h, clock, gap } = await gapScene(FILES);
         const writes: Array<[string, string]> = [];
@@ -13961,7 +13937,7 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
         const pages = writes.filter(([id]) => /^notes\/timeline\/.*-gap-[0-9a-f]{12}$/.test(id));
         expect([label, pages.length]).toEqual([label, 1]);
         expect([label, timelineFoldState(pages[0]![1])]).toEqual([label, state]);
-        expect([label, wireOf(lateRequests(h)[0]!)]).toEqual([label, expect.stringContaining('\\"idle_work\\": true')]);
+        expect([label, wireOf(lateRequests(h)[0]!)]).toEqual([label, expect.stringContaining('Always add \\"idle_work\\"')]);
         await h.fw.stop();
       }
     }, 300_000);

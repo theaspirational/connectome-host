@@ -3,7 +3,7 @@ import { describe, expect, test } from 'bun:test';
 import { conceptBody } from '../extensions/bundle-memory/bundle-store.js';
 import {
   MAX_TIMELINE_DESCRIPTION_CHARS, MAX_TIMELINE_TITLE_CHARS, TIMELINE_FILE_KINDS, buildTimelineFile, declaresTimelineType, foldTimelineText,
-  handoffHasForCore, isOkfyWriteId, isTimelinePageHead, reservedTimelineUpdate, timelineFileKind, timelineFoldState,
+  isOkfyWriteId, isTimelinePageHead, reservedTimelineUpdate, timelineFileKind, timelineFoldState,
   timelineRecordNeedsFold, timelineSourceIds, timelineSourceKey, timelineStamp, timelineTypeFault, type TimelineSource,
 } from '../extensions/bundle-memory/timeline-file.js';
 
@@ -316,21 +316,23 @@ describe('timeline-file: the page the Host builds for one Review (v1TimelineFile
     expect(done.entry).toBe(open.entry);
   });
 
-  test('a record is left for Idle to fold when its pass wrote something, or when a Gap Review left it incomplete or with a "For core:" part', () => {
-    expect(handoffHasForCore('Decided: x.\nOpen: y.\nLast: z.')).toBe(false);
-    expect(handoffHasForCore('Decided: x.\nFor core: Sam said on 2026-12-16 "always book Pier Seven".')).toBe(true);
-    expect(handoffHasForCore('Decided: x.\nFor core:\n- Sam: "always book Pier Seven"\nLast: z.')).toBe(true);
-    expect(handoffHasForCore('for core: a rule')).toBe(true);
-    for (const empty of ['For core: none', 'For core: None.', 'For core: -', 'For core:\nLast: z.', 'For core: n/a\nOpen: y.', 'For core:\n- none']) {
-      expect([empty, handoffHasForCore(empty)]).toEqual([empty, false]);
+  test('a record is left for Idle to fold by the decision\'s fields alone', () => {
+    // [kind, changed, incomplete, idleWork, left for Idle]
+    for (const [kind, changed, incomplete, idleWork, open] of [
+      ['gap', false, false, true, true],
+      ['gap', false, false, false, false],
+      ['gap', false, false, undefined, true],
+      ['gap', false, true, false, true],
+      ['gap', true, false, false, true],
+      ['idle', false, false, undefined, false],
+      ['idle', false, false, false, false],
+      ['idle', false, false, true, true],
+      ['idle', true, false, false, true],
+      ['full', false, false, undefined, false],
+      ['manual', false, false, undefined, false],
+    ] as const) {
+      const input = { kind, changed, ...(incomplete ? { incomplete } : {}), ...(idleWork !== undefined ? { idleWork } : {}) };
+      expect([input, timelineRecordNeedsFold(input)]).toEqual([input, open]);
     }
-    // Not at the start of a line: no part.
-    expect(handoffHasForCore('Decided: nothing For core: was said.')).toBe(false);
-    expect(timelineRecordNeedsFold({ kind: 'idle', changed: true })).toBe(true);
-    expect(timelineRecordNeedsFold({ kind: 'idle', changed: false, handoff: 'For core: a rule' })).toBe(false);
-    expect(timelineRecordNeedsFold({ kind: 'full', changed: false })).toBe(false);
-    expect(timelineRecordNeedsFold({ kind: 'gap', changed: false, handoff: 'Decided: x.' })).toBe(false);
-    expect(timelineRecordNeedsFold({ kind: 'gap', changed: false, handoff: 'For core: Sam said "Thursdays".' })).toBe(true);
-    expect(timelineRecordNeedsFold({ kind: 'gap', changed: false, incomplete: true })).toBe(true);
   });
 });

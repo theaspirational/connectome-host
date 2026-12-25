@@ -698,6 +698,13 @@ const specs: Record<string, ReviewPromptSpec> = {
       'details that are not needed.',
     required: ['"handoff"'],
   },
+  // v1IdleReview.fold: the field that says whether the record stays open for Idle (timelineRecordNeedsFold).
+  'gap.idleWork': {
+    text: '- Always add "idle_work" to your final decision ("no_change" or "plan"): true when the record holds something for ' +
+      'Idle Review to weigh or finish, such as a "For core:" part or memory work this pass did not finish; false when it ' +
+      'holds nothing like that. The host reads this field, not the words of the record.',
+    required: ['"idle_work"'],
+  },
   'gap.privacy': {
     text: '- No secret values, and no private details memory does not need.',
   },

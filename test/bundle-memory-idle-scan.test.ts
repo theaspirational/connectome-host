@@ -18,7 +18,6 @@ import {
 } from '../extensions/bundle-memory/review-runner.js';
 import { BundleStore, coreTextBytes, snapshot } from '../extensions/bundle-memory/bundle-store.js';
 import { DEFAULT_REVIEW_PROMPTS, resolveReviewPrompts, ReviewPrompts } from '../extensions/bundle-memory/review-prompts.js';
-import { handoffHasForCore, handoffHasRecordParts, timelineRecordNeedsFold } from '../extensions/bundle-memory/timeline-file.js';
 import type { ReviewListing } from '../extensions/bundle-memory/okfy.js';
 
 const dirs: string[] = [];
@@ -577,17 +576,18 @@ describe('idle task list: the size of the core text the request carries', () => 
   });
 });
 
-describe('deferred work: the "idle_work" signal and the records Idle must still weigh', () => {
+describe('deferred work: the "idle_work" field', () => {
   const noChange = (more: Record<string, unknown>) => JSON.stringify({ action: 'no_change', summary: 's', candidates: [], ...more });
   const plan = (more: Record<string, unknown>) => JSON.stringify({ action: 'plan', summary: 's', candidates: ['c'],
     updates: [{ path: 'notes/a', mode: 'create', baseSha256: 'absent', content: 'x' }], ...more });
 
-  test('a final decision\'s "idle_work": true is read only where offered; any other value is no signal', () => {
+  test('a final decision\'s "idle_work" is read only where offered; anything but true or false is no answer', () => {
     for (const late of [false, true]) {
       const options = { tolerant: !late, late, idleWork: true };
       expect(parseReadBeforeWriteStep(noChange({ idle_work: true }), 4, options)).toMatchObject({ action: 'no_change', idleWork: true });
       expect(parseReadBeforeWriteStep(plan({ idle_work: true }), 4, options)).toMatchObject({ action: 'plan', idleWork: true });
-      for (const other of [false, 'true', 1, null]) {
+      expect(parseReadBeforeWriteStep(noChange({ idle_work: false }), 4, options)).toMatchObject({ action: 'no_change', idleWork: false });
+      for (const other of ['true', 1, null]) {
         expect(parseReadBeforeWriteStep(noChange({ idle_work: other }), 4, options)).not.toHaveProperty('idleWork');
       }
     }
@@ -600,71 +600,9 @@ describe('deferred work: the "idle_work" signal and the records Idle must still 
       4, { late: true, idleWork: true })).toThrow('unsupported keys');
   });
 
-  test('a record stays open with the signal in any language; a Gap record the Host cannot read as its parts stays open; legacy parts keep their meaning', () => {
-    const ukrainian = 'Вирішено: Ада обрала вівторок для щотижневої зустрічі.\nВідкрито: нічого.\nДля ядра: Ада сказала «зустрічі по вівторках».';
-    const german = 'Entschieden: nichts Neues.\nOffen: nichts.\nZuletzt: der Termin.';
-    const english = 'Decided: Ada named Tuesdays.\nOpen: nothing.\nLast: the meeting day.';
-    expect([ukrainian, german].map(handoffHasRecordParts)).toEqual([false, false]);
-    expect(handoffHasRecordParts(english)).toBe(true);
-    // The machine signal, whatever the kind and language.
-    for (const kind of ['idle', 'full', 'manual', 'review', 'gap'] as const) {
-      for (const handoff of [ukrainian, german, english, undefined]) {
-        expect(timelineRecordNeedsFold({ kind, changed: false, idleWork: true, ...(handoff ? { handoff } : {}) })).toBe(true);
-      }
-    }
-    // A Gap record without the signal: open unless it reads as the Host's parts with nothing for core.
-    expect(timelineRecordNeedsFold({ kind: 'gap', changed: false, handoff: ukrainian })).toBe(true);
-    expect(timelineRecordNeedsFold({ kind: 'gap', changed: false, handoff: german })).toBe(true);
-    expect(timelineRecordNeedsFold({ kind: 'gap', changed: false })).toBe(true);
-    expect(timelineRecordNeedsFold({ kind: 'gap', changed: false, handoff: english })).toBe(false);
-    expect(timelineRecordNeedsFold({ kind: 'gap', changed: false, handoff: `${english}\nFor core: none.` })).toBe(false);
-    expect(timelineRecordNeedsFold({ kind: 'gap', changed: false, handoff: `${english}\nFor core: Ada said "Tuesdays".` })).toBe(true);
-    expect(timelineRecordNeedsFold({ kind: 'gap', changed: false, handoff: english, incomplete: true })).toBe(true);
-    // Any other pass without the signal: as before, its no_change record is folded at once in any language.
-    expect(timelineRecordNeedsFold({ kind: 'idle', changed: false, handoff: ukrainian })).toBe(false);
-    expect(timelineRecordNeedsFold({ kind: 'full', changed: false, handoff: 'For core: a rule' })).toBe(false);
-    expect(timelineRecordNeedsFold({ kind: 'idle', changed: true })).toBe(true);
-  });
-
-  test('legacy "For core:" parts in Markdown are read; any other mention of core keeps a Gap record open; an empty part does not', () => {
-    const english = 'Decided: Ada named Tuesdays.\nOpen: nothing.\nLast: the meeting day.';
-    const rule = 'Ada said "meetings are on Tuesdays from now on".';
-    for (const label of ['**For core:**', '**For core**:', '- For core:', '* **For core:**', '## For core:', '> For core:', '__For core:__', '1. For core:']) {
-      const inline = `${english}\n${label} ${rule}`;
-      const below = `${english}\n${label}\n- ${rule}`;
-      for (const handoff of [inline, below]) {
-        expect([handoff, handoffHasForCore(handoff)]).toEqual([handoff, true]);
-        expect([handoff, timelineRecordNeedsFold({ kind: 'gap', changed: false, handoff })]).toEqual([handoff, true]);
-      }
-      for (const nothing of ['none', '*none*', '**None.**', '-', 'n/a']) {
-        const handoff = `${english}\n${label} ${nothing}`;
-        expect([handoff, handoffHasForCore(handoff)]).toEqual([handoff, false]);
-        expect([handoff, timelineRecordNeedsFold({ kind: 'gap', changed: false, handoff })]).toEqual([handoff, false]);
-      }
-    }
-    // A heading may leave the colon out, alone on its line. With words after it on the line it is no label, and the
-    // record stays open all the same, whatever the words.
-    expect(handoffHasForCore(`${english}\n### For core\n- ${rule}`)).toBe(true);
-    expect(handoffHasForCore(`${english}\n### For core\nnone`)).toBe(false);
-    expect(timelineRecordNeedsFold({ kind: 'gap', changed: false, handoff: `${english}\n### For core\nnone` })).toBe(false);
-    for (const words of [rule, 'none']) {
-      expect(handoffHasForCore(`${english}\n### For core ${words}`)).toBe(false);
-      expect(timelineRecordNeedsFold({ kind: 'gap', changed: false, handoff: `${english}\n### For core ${words}` })).toBe(true);
-    }
-    // Headings in Markdown are still the Host's parts; a later part ends the For core part.
-    expect(handoffHasRecordParts('**Decided:** x.\n## Open\nnothing')).toBe(true);
-    expect(handoffHasForCore('**For core:** none\n**Last:** the meeting day.')).toBe(false);
-    // Mid-line: not a part the Host reads, but the record speaks of core, so a Gap record stays open.
-    const midLine = `${english} **For core:** ${rule}`;
-    expect(handoffHasForCore(midLine)).toBe(false);
-    expect(timelineRecordNeedsFold({ kind: 'gap', changed: false, handoff: midLine })).toBe(true);
-    expect(timelineRecordNeedsFold({ kind: 'gap', changed: false, handoff: `${english}\nNothing for core here.` })).toBe(true);
-    // "For core" without a colon and not a heading is not a label, and plain words elsewhere are not core.
-    expect(handoffHasForCore(`${english}\nFor core reasons we waited.`)).toBe(false);
-    expect(timelineRecordNeedsFold({ kind: 'gap', changed: false, handoff: `${english}\nForecast: rain.` })).toBe(false);
-  });
-
-  test('the prompt key idleWork: a recipe text must keep "idle_work"', () => {
+  test('the prompt keys idleWork and gap.idleWork: a recipe text must keep "idle_work"; a Gap Review is told to answer it always', () => {
+    expect(DEFAULT_REVIEW_PROMPTS.text('gap.idleWork')).toContain('Always add "idle_work"');
+    expect(() => resolveReviewPrompts({ gap: { idleWork: 'Say when work is left.' } })).toThrow();
     expect(DEFAULT_REVIEW_PROMPTS.text('idleWork')).toContain('"idle_work": true');
     const own = 'Wenn der Eintrag Arbeit für Idle lässt, füge "idle_work": true hinzu.';
     expect(new ReviewPrompts(resolveReviewPrompts({ idleWork: own })).text('idleWork')).toBe(own);

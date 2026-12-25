@@ -6,8 +6,7 @@
  * so a Review cannot get its period or its name wrong. The summary gives the dated title its topic and supplies
  * the description. The page keeps the whole summary beside the handoff; only the short record goes to the next
  * window. `folded: true` from the start (v1IdleReview.fold) marks
- * the record of a pass that changed nothing, did not say `"idle_work": true` and left Idle nothing to weigh
- * (timelineRecordNeedsFold).
+ * the record of a pass that changed nothing and left Idle nothing to weigh (timelineRecordNeedsFold).
  *
  *   notes/timeline/2026-12/20261216t141502z-to-20261216t183000z-idle-3f9c0a1b2c4d
  *
@@ -187,87 +186,17 @@ export interface TimelineFileInput {
   folded?: true;
 }
 
-/** A part of a record that names nothing: "none", "nothing", "n/a", a dash. */
-const NOTHING_PART_RE = /^(?:none|nothing|no|n\/a|-+|—)[.!]?$/i;
-// A part label at the start of a line, plain or in Markdown: a heading, quote or list mark before it, emphasis round
-// it, the colon inside or outside the emphasis ("For core:", "- For core:", "**For core:**", "**For core**:",
-// "## For core:"); a heading may leave the colon out ("## For core"). Group 1: the rest of the line.
-const MD_LEAD = String.raw`[ \t]*(?:(?:#{1,6}|>)[ \t]*|(?:[-*•+]|\d+[.)])[ \t]+)*`;
-const MD_EMPH = String.raw`(?:\*\*|__|\*|_)?`;
-const partLabelRe = (label: string): RegExp =>
-  new RegExp(`^(?:${MD_LEAD}${MD_EMPH}(?:${label})${MD_EMPH}[ \\t]*:${MD_EMPH}|[ \\t]*#{1,6}[ \\t]*${MD_EMPH}(?:${label})${MD_EMPH}[ \\t]*$)(.*)$`, 'i');
-const FOR_CORE_LABEL_RE = partLabelRe('For core');
-const RECORD_PART_RE = partLabelRe('Decided|Open|Last|For core');
-
-/** Each "For core:" part of a record: its lines (label line first, up to the next part label) and whether it names something. */
-function forCoreParts(handoff: string): Array<{ from: number; to: number; names: boolean }> {
-  const lines = handoff.replace(/\r\n?/g, '\n').split('\n');
-  const parts: Array<{ from: number; to: number; names: boolean }> = [];
-  for (let i = 0; i < lines.length; i++) {
-    const head = FOR_CORE_LABEL_RE.exec(lines[i]!);
-    if (!head) continue;
-    const part = [head[1] ?? ''];
-    let j = i + 1;
-    for (; j < lines.length && !RECORD_PART_RE.test(lines[j]!); j++) part.push(lines[j]!);
-    const text = part
-      .map((line) => line.replace(/^[ \t]*(?:[-*•+]|\d+[.)])[ \t]+/u, '').replace(/^[\s*_]+|[\s*_]+$/gu, '').trim())
-      .filter(Boolean).join(' ');
-    parts.push({ from: i, to: j, names: text !== '' && !NOTHING_PART_RE.test(text) });
-    i = j - 1;
-  }
-  return parts;
-}
-
 /**
- * Whether a handoff record has a "For core:" part that names something (gap.handoff asks a Gap Review to put each
- * standing rule or correction there for Idle to weigh against core): the text after the label, on its line and on
- * the lines up to the next part label (Decided:, Open:, Last:), list marks and emphasis taken off, that is not empty
- * and not a word for nothing such as "none". The label may carry Markdown ("**For core:**", "- For core:", "## For
- * core").
- */
-export function handoffHasForCore(handoff: string): boolean {
-  return forCoreParts(handoff).some((part) => part.names);
-}
-
-/**
- * Whether a record speaks of "for core" anywhere but in a "For core:" part that names nothing: a label the Host does
- * not read as one (in the middle of a line, or in another shape) may still hold a rule for core.
- */
-function handoffMentionsForCore(handoff: string): boolean {
-  const lines = handoff.replace(/\r\n?/g, '\n').split('\n');
-  const empty = forCoreParts(handoff).filter((part) => !part.names);
-  const rest = lines.filter((_, i) => !empty.some((part) => i >= part.from && i < part.to));
-  return /for[\s*_]+core/i.test(rest.join('\n'));
-}
-
-/**
- * Whether a handoff record is written in the Host's record parts at all: some line opens with a part label (Decided:,
- * Open:, Last:, For core:, plain or in Markdown). Only such a record can be read as having no "For core:" part; any
- * other (written in another language, or in another shape) cannot, and is left open (timelineRecordNeedsFold).
- */
-export function handoffHasRecordParts(handoff: string): boolean {
-  return handoff.replace(/\r\n?/g, '\n').split('\n').some((line) => RECORD_PART_RE.test(line));
-}
-
-/**
- * v1IdleReview.fold: whether the record of a pass is left for an idle pass to fold (`folded: false`). A pass that
- * wrote something always leaves it. So does one whose final decision said `"idle_work": true` (`idleWork`): the
- * machine signal of a record that leaves work for Idle, whatever its kind and whatever language its words are in.
- * Without either, a pass that changed nothing (no_change, or a plan whose writes all fell away) leaves it only when
- * Idle must still weigh what it says: a Gap Review's record that is `incomplete`, carries a "For core:" part
- * (handoffHasForCore, Markdown labels included), speaks of "for core" anywhere else (a label the Host does not read
- * as one, mid-line), or cannot be read as the Host's record parts at all (handoffHasRecordParts: another language,
- * another shape, or no record), since the Host cannot tell that such a record holds nothing for core. Only a record
- * in the Host's parts whose every mention of core is a "For core:" part naming nothing is written already folded;
- * so is every other pass's record that changed nothing.
+ * v1IdleReview.fold: whether the record of a pass is left for an idle pass to fold (`folded: false`). Only fields
+ * decide, never the words of the record: a pass that wrote something, that said `"incomplete": true` or that said
+ * `"idle_work": true` leaves it. A Gap Review always answers `idle_work`, so its record also stays open when the
+ * answer has none; any other pass leaves the field out when nothing remains, and its record is then folded at once.
  */
 export function timelineRecordNeedsFold(input: {
-  kind: TimelineFileKind; changed: boolean; incomplete?: boolean; handoff?: string; idleWork?: boolean;
+  kind: TimelineFileKind; changed: boolean; incomplete?: boolean; idleWork?: boolean;
 }): boolean {
-  if (input.changed || input.idleWork === true) return true;
-  if (input.kind !== 'gap') return false;
-  const handoff = input.handoff ?? '';
-  return input.incomplete === true || handoffHasRecordParts(handoff) === false || handoffMentionsForCore(handoff);
+  if (input.changed || input.incomplete === true || input.idleWork === true) return true;
+  return input.kind === 'gap' && input.idleWork !== false;
 }
 
 export interface TimelineFile {

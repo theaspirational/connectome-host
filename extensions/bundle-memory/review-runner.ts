@@ -1034,8 +1034,8 @@ export type ReadBeforeWriteStep =
       handoff?: string;
       needWake?: true;
       incomplete?: true;
-      /** The idle_work option: the final decision said `"idle_work": true` (its record leaves work for Idle). */
-      idleWork?: true;
+      /** The idle_work option: whether the final decision said its record leaves work for Idle (absent: it did not say). */
+      idleWork?: boolean;
       splitSkipped?: { page: string; reason: string };
     }
   | {
@@ -1067,8 +1067,8 @@ export type ReadBeforeWriteStep =
       handoff?: string;
       needWake?: true;
       incomplete?: true;
-      /** The idle_work option: the final decision said `"idle_work": true` (its record leaves work for Idle). */
-      idleWork?: true;
+      /** The idle_work option: whether the final decision said its record leaves work for Idle (absent: it did not say). */
+      idleWork?: boolean;
       splitSkipped?: { page: string; reason: string };
     };
 
@@ -1458,11 +1458,12 @@ export function parseReadBeforeWriteStep(
   // nativeReview.v1HandoffWake "hint" only: `"need_wake": true` on a final decision. Any other value of the
   // key is no hint and never a refusal; a pass that did not ask for the key does not read it.
   const needWakeOf = (raw: unknown): { needWake?: true } => (options.needWake === true && raw === true ? { needWake: true } : {});
-  // v1IdleReview.fold, a pass whose own timeline record may be written folded: `"idle_work": true` on a final decision
-  // keeps that record open for Idle (timelineRecordNeedsFold). The key is a machine signal, read whatever language the
-  // record is in. Any other value is no signal and never a refusal; a pass that was not offered the key does not read
+  // v1IdleReview.fold, a pass whose own timeline record may be written folded: `"idle_work"` on a final decision says
+  // whether that record stays open for Idle (timelineRecordNeedsFold). Anything but true or false is no answer and
+  // never a refusal; a pass that was not offered the key does not read
   // it (a strict late pass refuses it as an unknown key, as before).
-  const idleWorkOf = (raw: unknown): { idleWork?: true } => (options.idleWork === true && raw === true ? { idleWork: true } : {});
+  const idleWorkOf = (raw: unknown): { idleWork?: boolean } =>
+    (options.idleWork === true && typeof raw === 'boolean' ? { idleWork: raw } : {});
   const withIdleWork = (keys: ReadonlySet<string>): ReadonlySet<string> =>
     (options.idleWork === true ? new Set([...keys, 'idle_work']) : keys);
   // An idle pass whose task list names oversized pages: `"split_skipped": {"page", "reason"}` on a final decision.
@@ -3752,9 +3753,8 @@ async function runReadBeforeWriteReview(params: {
   // publishes a whole plan or nothing of it.
   const toSplit = new Set(idleFoldPlan?.listed ?? []);
   const splitAtomic = Boolean(coordinator.reviewMemory?.publications);
-  // v1IdleReview.fold: a native or late pass that writes its own timeline record may keep that record open for Idle
-  // with `"idle_work": true` (prompt key idleWork); without it the record of a pass that changed nothing is written
-  // already folded unless timelineRecordNeedsFold finds work in it.
+  // v1IdleReview.fold: a native or late pass that writes its own timeline record says in `"idle_work"` whether it
+  // leaves work for Idle (prompt keys idleWork, gap.idleWork; timelineRecordNeedsFold).
   const idleWorkAvailable = coordinator.config.nativeReview.v1IdleReview?.fold === true && options.timelineFile !== undefined
     && (late !== undefined || (native !== undefined && !native.pilotItinerary));
   // Ordinary and idle native passes: a lookup may list branches of the bundle as trees ("tree").
@@ -3813,7 +3813,7 @@ async function runReadBeforeWriteReview(params: {
       ? [
           ...protocolLines,
           ...lateReviewLines(p),
-          ...(idleWorkAvailable ? [p.text('idleWork')] : []),
+          ...(idleWorkAvailable ? [p.text('gap.idleWork')] : []),
           nativeContentFormatLine(declaredTypes, p),
           '',
           // Only a pending core that differs from the active one: the active core is in the pack already.
@@ -4463,7 +4463,7 @@ async function runReadBeforeWriteReview(params: {
   const timelinePages = new WeakMap<ConfirmedReviewWrite, { entry: string; sourceIds: readonly string[] }>();
   // `changed`: false for a pass that writes nothing but this page. With v1IdleReview.fold its page is written already
   // folded, unless Idle must still weigh it (timelineRecordNeedsFold); without fold every page is `folded: false`.
-  const timelinePage = (decision: { summary: string; handoff?: string; incomplete?: true; idleWork?: true }, changed = true):
+  const timelinePage = (decision: { summary: string; handoff?: string; incomplete?: true; idleWork?: boolean }, changed = true):
       { page: ConfirmedReviewWrite | null; timelinePageMissing?: TimelinePageMissingReason } => {
     if (!options.timelineFile) return { page: null };
     const through = options.writeOrigin?.throughSequence ?? maxSafeSequence;
@@ -4487,8 +4487,8 @@ async function runReadBeforeWriteReview(params: {
     const source = { session: options.timelineFile.session, branch: options.timelineFile.branch, first, last };
     const kind = timelineFileKind(options.writeOrigin?.trigger ?? 'unknown');
     const foldedAtOnce = coordinator.config.nativeReview.v1IdleReview?.fold === true && !timelineRecordNeedsFold({
-      kind, changed, ...(decision.incomplete ? { incomplete: true } : {}), ...(decision.idleWork ? { idleWork: true } : {}),
-      ...(decision.handoff !== undefined ? { handoff: decision.handoff } : {}),
+      kind, changed, ...(decision.incomplete ? { incomplete: true } : {}),
+      ...(decision.idleWork !== undefined ? { idleWork: decision.idleWork } : {}),
     });
     const page = buildTimelineFile({
       kind,
@@ -4817,7 +4817,7 @@ async function runReadBeforeWriteReview(params: {
     }
     if (deletes.length > 0 || moves.length > 0 || folded.length > 0) {
       // The folds go last, after every other write of the plan, its core writes included: a timeline page is marked
-      // folded only once everything the plan carried out of it (into topic pages, or a "For core:" part into core)
+      // folded only once everything the plan carried out of it (into topic pages, or a rule into core)
       // is confirmed, so a pass that stops before that leaves the page unfolded for a later pass. Each is written
       // at the base this pass read, unless a move or delete of this plan rewrote its links first: then it is read
       // again just before its dispatch (applyConfirmedReviewWrites).
