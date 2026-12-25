@@ -687,13 +687,16 @@ const specs: Record<string, ReviewPromptSpec> = {
     required: ['"source"'],
   },
   'gap.evidence': {
-    text: '- Give each update "evidence": the numbers of the messages of the stretch it rests on.',
+    text: '- Give each update "evidence": the numbers of the messages of the stretch it rests on, at most {maxRows}. Name only ' +
+      'those it directly rests on, not every message you read. Give separate subjects separate updates.',
     vars: ['maxRows'],
     required: ['"evidence"'],
   },
   'gap.planScope': {
     text: '- Core memory stays as it is. A standing rule or correction from the stretch goes into the record under "For core:". ' +
-      'Idle Review weighs it against present core.',
+      'Idle Review weighs it against present core.\n' +
+      '- Do not write a page under notes/timeline/ or a page of type "timeline": only the host writes those. What happened ' +
+      'in the stretch goes into "handoff".',
     vars: ['maxUpdates'],
   },
   'gap.handoff': {

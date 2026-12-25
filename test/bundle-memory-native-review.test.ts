@@ -14239,6 +14239,9 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
       expect(JSON.stringify(first!.system)).toContain('Synthetic native Review DNA.');
       const sent = wireOf(first!);
       for (const line of LATE_REVIEW_LINES) expect(sent).toContain(inWire(line));
+      // What the Host refuses a plan for is said before the first plan: the evidence limit and the Host's own pages.
+      expect(sent).toContain(inWire('the messages of the stretch it rests on, at most 32.'));
+      expect(sent).toContain(inWire('Do not write a page under notes/timeline/ or a page of type "timeline"'));
       expect(sent).not.toContain(SUFFIX_MARK);
       expect(sent).toContain(`Gap Review source: messages ${gap.fromSequence} to ${gap.throughSequence}, `);
       // The stretch: what Ada said, cut with a mark; the resident's read of its timeline left out as a pair.
