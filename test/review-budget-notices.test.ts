@@ -423,8 +423,8 @@ describe('Native Memory Review automatic start: service home announcement (offli
     expect(started.map(topic)).toEqual(['agent incidents', 'agent incidents', 'agent incidents']);
     expect(started.map(notice)).toEqual([
       '**Native Memory Review started automatically**\n\n**Reason:** Idle Review · trigger=cache-ttl.',
-      '**Native Memory Review started automatically**\n\n**Reason:** approaching context limit.',
-      '**Native Memory Review started automatically**\n\n**Reason:** approaching context limit.',
+      '**Native Memory Review started automatically**\n\n**Reason:** Pressure Review.',
+      '**Native Memory Review started automatically**\n\n**Reason:** Pressure Review.',
     ]);
     expect(f.journal().active).toEqual([]);
     expect(f.journal().records.slice(-3).map((r) => r.kind)).toEqual(['review-started', 'review-started', 'review-started']);
@@ -459,13 +459,13 @@ describe('Native Memory Review pressure episode end: service home announcement (
     await f.settle();
     const posted = f.posts.slice(before).map(notice);
     expect(posted).toEqual([
-      '**Native Memory Review finished**\n\n**Details:** Native Memory Review finished (approaching context limit): ' +
+      '**Native Memory Review finished**\n\n**Details:** Native Memory Review finished (Pressure Review): ' +
         'reviewed through sequence 12 after 1 attempt(s); the context window moves past it.',
-      '**Native Memory Review did not complete**\n\n**Details:** Native Memory Review failed (approaching context limit): ' +
+      '**Native Memory Review did not complete**\n\n**Details:** Native Memory Review failed (Pressure Review): ' +
         'a Review model round was sent and the pass failed, after 2 attempt(s). Sequences 3–12 are recorded as an unreviewed gap ' +
         'and kept in history; the context window moves past them without Review credit.',
-      '**Native Memory Review did not complete**\n\n**Details:** Native Memory Review could not make room (approaching ' +
-        'context limit): no complete exchange precedes the held input, and that input alone is over the cap, after 0 attempt(s). ' +
+      '**Native Memory Review did not complete**\n\n**Details:** Native Memory Review could not make room (Pressure ' +
+        'Review): no complete exchange precedes the held input, and that input alone is over the cap, after 0 attempt(s). ' +
         'The ordinary turn stays held (~76341 tokens, cap 70000); nothing was dropped.',
     ]);
     expect(f.journal().active).toEqual([]);
@@ -499,7 +499,7 @@ describe('pre-admission overflow: the ordinary-room hold and the held input over
     const notice = reviewEpisodeNotice(REVIEW_FAILED_KIND, room)!;
     expect(notice).toMatchObject({ phase: 'failed', outcome: 'held', cause: 'held-input-exceeds-room',
       figures: { heldInputTokens: 9_898, ordinaryRoomTokens: 3_616 } });
-    expect(reviewFailedText(room)).toBe('Native Memory Review could not make room (approaching context limit): the input held ' +
+    expect(reviewFailedText(room)).toBe('Native Memory Review could not make room (Pressure Review): the input held ' +
       'after the last complete exchange is by itself over the ordinary room (the configured context limit less the reply ' +
       'reserve), so no context window can carry it (held input ~9898 tokens, ordinary room 3616), after 1 attempt(s). ' +
       'The ordinary turn stays held until the input or the configuration changes; nothing was dropped.');
@@ -511,7 +511,7 @@ describe('pre-admission overflow: the ordinary-room hold and the held input over
       attempts: 1, actualTokens: 13_514, capTokens: 3_616, heldInputTokens: 9_898, ordinaryRoomTokens: 3_616, note: 'producer text' };
     expect(reviewEpisodeNotice(REVIEW_FAILED_KIND, room)).toEqual({ phase: 'failed', reason: 'context-limit', outcome: 'ended',
       cause: 'held-input-exceeds-room', figures: { attempts: 1, actualTokens: 13_514, capTokens: 3_616, heldInputTokens: 9_898, ordinaryRoomTokens: 3_616 } });
-    expect(reviewFailedText(room)).toBe('Native Memory Review could not make room (approaching context limit): the input held ' +
+    expect(reviewFailedText(room)).toBe('Native Memory Review could not make room (Pressure Review): the input held ' +
       'after the last complete exchange is by itself over the ordinary room (the configured context limit less the reply ' +
       'reserve), so no context window can carry it (held input ~9898 tokens, ordinary room 3616), after 1 attempt(s). ' +
       'The waiting ordinary turn was ended, as no context window can carry it: its stored rows are kept, it has no final answer, ' +
@@ -519,7 +519,7 @@ describe('pre-admission overflow: the ordinary-room hold and the held input over
       'The next message starts a new turn.');
     const cut = { reason: 'context-limit' as const, outcome: 'ended' as const, cause: 'no-coherent-cut' as const, attempts: 1,
       actualTokens: 154_045, capTokens: 143_616 };
-    expect(reviewFailedText(cut)).toBe('Native Memory Review could not make room (approaching context limit): no context ' +
+    expect(reviewFailedText(cut)).toBe('Native Memory Review could not make room (Pressure Review): no context ' +
       'window can start at the boundary now, and none at the newest whole messages either, after 1 attempt(s). ' +
       'The waiting ordinary turn was ended, as no context window can carry it: its stored rows are kept, it has no final answer, ' +
       'and no tool is run again. ' +
@@ -529,7 +529,7 @@ describe('pre-admission overflow: the ordinary-room hold and the held input over
     const blocked = { ...cut, outcome: 'blocked' as const };
     expect(reviewEpisodeNotice(REVIEW_FAILED_KIND, blocked)).toEqual({ phase: 'failed', reason: 'context-limit', outcome: 'blocked',
       cause: 'no-coherent-cut', figures: { attempts: 1, actualTokens: 154_045, capTokens: 143_616 } });
-    expect(reviewFailedText(blocked)).toBe('Native Memory Review could not make room (approaching context limit): no context ' +
+    expect(reviewFailedText(blocked)).toBe('Native Memory Review could not make room (Pressure Review): no context ' +
       'window can start at the boundary now, and none at the newest whole messages either, after 1 attempt(s). ' +
       'An ordinary turn waits and the Host could not confirm that it ended, so it is blocked: nothing was dropped, no ' +
       'tool is run again, and the ending is not repeated blindly. If it stays so, it needs an operator: a restart ends ' +
@@ -541,7 +541,7 @@ describe('pre-admission overflow: the ordinary-room hold and the held input over
     expect(reviewEpisodeNotice(REVIEW_FAILED_KIND, { ...stalled, message: 'producer text' })).toEqual({ phase: 'failed',
       reason: 'context-limit', outcome: 'stalled', cause: 'turn-alive',
       figures: { attempts: 0, waitedMinutes: 16, actualTokens: 57_018, capTokens: 56_000 } });
-    expect(reviewFailedText(stalled)).toBe('Native Memory Review recovery has not moved (approaching context limit): an ordinary ' +
+    expect(reviewFailedText(stalled)).toBe('Native Memory Review recovery has not moved (Pressure Review): an ordinary ' +
       'turn has waited about 16 minute(s) with nothing changed, after 0 attempt(s): the agent framework reports a turn alive or ' +
       'parked, so recovery does not run. Nothing was dropped, no tool is run again, and the Host ended, retried and restarted ' +
       'nothing. If it stays so, it needs an operator: a restart ends the waiting turn.');
@@ -759,14 +759,14 @@ describe('Review-finished confirmed effect counts: Home, WebUI and legacy compat
 
     const posted = f.posts.slice(before).map(notice);
     expect(posted).toEqual([
-      '**Native Memory Review finished**\n\n**Details:** Native Memory Review finished (approaching context limit): ' +
+      '**Native Memory Review finished**\n\n**Details:** Native Memory Review finished (Pressure Review): ' +
         'reviewed through sequence 18 after 1 attempt(s); confirmed memory writes: 1 note created, 2 notes updated, 1 core created; ' +
         'the context window moves past it.',
-      '**Native Memory Review finished**\n\n**Details:** Native Memory Review finished (approaching context limit): ' +
+      '**Native Memory Review finished**\n\n**Details:** Native Memory Review finished (Pressure Review): ' +
         'reviewed through sequence 24 after 1 attempt(s); no memory writes; the context window moves past it.',
-      '**Native Memory Review finished**\n\n**Details:** Native Memory Review finished (approaching context limit): ' +
+      '**Native Memory Review finished**\n\n**Details:** Native Memory Review finished (Pressure Review): ' +
         'reviewed through sequence 30 after 2 attempt(s); the context window moves past it.',
-      '**Native Memory Review finished**\n\n**Details:** Native Memory Review finished (approaching context limit): ' +
+      '**Native Memory Review finished**\n\n**Details:** Native Memory Review finished (Pressure Review): ' +
         'reviewed through sequence 36 after 1 attempt(s); the context window moves past it.',
     ]);
 

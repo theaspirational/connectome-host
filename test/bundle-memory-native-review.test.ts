@@ -17941,13 +17941,13 @@ describe.if(HAS_SHARED_ROUND)('v1 automatic Review start (scripted adapter)', ()
     expect(reviewRequests(h)).toHaveLength(1);
     // No held input: the whole window, the reply included, is reviewed and credited.
     expect(h.strategy.getReviewedThroughSequence()).toBe(h.cm.getAllMessages().at(-1)!.sequence);
-    expect(started(h)).toEqual([{ kind: STARTED, message: 'Native Memory Review started automatically: approaching context limit.',
+    expect(started(h)).toEqual([{ kind: STARTED, message: 'Native Memory Review started automatically: Pressure Review.',
       data: { reason: 'context-limit' } }]);
     // Its credit is announced as finished, as its start was.
     const through = h.strategy.getReviewedThroughSequence();
     expect(h.notices.filter((n) => n.kind === 'bundle-native-review-finished')).toEqual([{
       kind: 'bundle-native-review-finished',
-      message: `Native Memory Review finished (approaching context limit): reviewed through sequence ${through} after 1 attempt(s); ` +
+      message: `Native Memory Review finished (Pressure Review): reviewed through sequence ${through} after 1 attempt(s); ` +
         'no memory writes; the context window moves past it.',
       data: {
         reason: 'context-limit', throughSequence: through, attempts: 1, reviewedThroughSequence: through,

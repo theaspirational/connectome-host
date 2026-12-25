@@ -17,10 +17,10 @@ describe('Idle Review: one name, three triggers', () => {
       'idle-window-fill': 'Idle Review · trigger=early',
       'idle-cache-ttl': 'Idle Review · trigger=cache-ttl',
       'idle-quiet': 'Idle Review · trigger=quiet',
-      'context-limit': 'approaching context limit',
+      'context-limit': 'Pressure Review',
     });
     expect((['early', 'cache-ttl', 'quiet'] as const).map(timelineFileKind)).toEqual(['idle', 'idle', 'idle']);
-    expect((['context-full', 'gap', 'manual'] as const).map(timelineFileKind)).toEqual(['full', 'gap', 'manual']);
+    expect((['context-full', 'gap', 'manual'] as const).map(timelineFileKind)).toEqual(['pressure', 'gap', 'manual']);
   });
 
   test('stored values are unchanged: an event or home record kept by an earlier version is told with the new label and the same data', () => {

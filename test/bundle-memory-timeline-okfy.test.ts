@@ -457,6 +457,28 @@ describe.skipIf(!HAS_PIN)(`v1TimelineFiles on pinned OKFy ${OKFY_PIN.slice(0, 8)
     witness('restart-kept-page', pack, before, [first.outcome, ...retries, third.outcome, other.outcome]);
   }, 180_000);
 
+  test('the Pressure Review writes a page of kind pressure; a retry after the update keeps the page written under the old kind full, with no second one beside it', async () => {
+    const messages = rows();
+    const fresh = provision(['Memory', 'timeline']);
+    const wrote = await pass(coordinatorOf(fresh, await openMemory(fresh)), messages, [noChange], { trigger: 'context-full' });
+    const page = pageOf(messages, 'pressure');
+    expect(page).toContain('-pressure-');
+    expect(credited(wrote.outcome).confirmedPaths?.map((w) => [w.path, w.mode])).toEqual([[page, 'create']]);
+    expect(readFileSync(join(fresh.bundle, `${page}.md`), 'utf8')).toMatch(/^- review-pressure$/m);
+
+    // What an earlier Host left: the page of this stretch, its credit not finished.
+    const updated = provision(['Memory', 'timeline']);
+    const old = buildTimelineFile({ kind: 'full', source: sourceOf(messages), summary: 'Before the update.' })!;
+    const memory = await openMemory(updated);
+    await memory.write(old.path, old.content, 'absent', [], randomUUID(), { branch: 'main' });
+    await memory.close();
+    const landed = updated.head();
+    const retry = await pass(coordinatorOf(updated, await openMemory(updated)), messages, [noChange], { trigger: 'context-full' });
+    expect(credited(retry.outcome)).toMatchObject({ gitCommit: null, timelinePageKept: old.path, reviewedThroughSequence: 4 });
+    expect(updated.head()).toBe(landed);
+    expect(updated.ledger()).toEqual([{ target: old.path, action: 'create' }]);
+  }, 120_000);
+
   test('a page at this stretch\'s ID that is not the Host\'s timeline record refuses the plan before any effect', async () => {
     const pack = provision(['Memory', 'timeline']);
     const memory = await openMemory(pack);

@@ -13,8 +13,8 @@
  *
  * Neither the producer's message nor any other data field is read: the
  * result holds only the fixed reason. The three idle reasons are told as one
- * thing, an Idle Review, each with its own trigger; `context-limit` is not one
- * of them. The reasons themselves are stored values and keep their names.
+ * thing, an Idle Review, each with its own trigger; `context-limit` is the
+ * Pressure Review. The reasons themselves are stored values and keep their names.
  */
 
 import { knownEpisodeDetail } from './review-detail-vocabulary.js';
@@ -44,7 +44,7 @@ const WHY: Record<ReviewStartReason, string> = {
   'idle-cache-ttl': idleReviewLabel('idle-cache-ttl'),
   'idle-window-fill': idleReviewLabel('idle-window-fill'),
   'idle-quiet': idleReviewLabel('idle-quiet'),
-  'context-limit': 'approaching context limit',
+  'context-limit': 'Pressure Review',
 };
 
 /** Classify an `ops:alert` trace (or its kind/data). null = not an automatic start of a fixed reason. */

@@ -21,7 +21,7 @@ describe('timeline-file: the page the Host builds for one Review (v1TimelineFile
   test('kinds: the two idle starts are one kind; an unknown start is a plain review', () => {
     expect(timelineFileKind('early')).toBe('idle');
     expect(timelineFileKind('cache-ttl')).toBe('idle');
-    expect(timelineFileKind('context-full')).toBe('full');
+    expect(timelineFileKind('context-full')).toBe('pressure');
     expect(timelineFileKind('gap')).toBe('gap');
     expect(timelineFileKind('manual')).toBe('manual');
     expect(timelineFileKind('proactive')).toBe('review');
@@ -59,9 +59,9 @@ describe('timeline-file: the page the Host builds for one Review (v1TimelineFile
 
   test('a period over two days and months names both; quotes and new lines in the summary stay inside the YAML strings', () => {
     const over = sourceOf(new Date('2026-12-01T01:00:00+02:00'), new Date('2026-12-01T03:00:00+02:00'));
-    const page = buildTimelineFile({ kind: 'full', source: over, summary: 'Said "yes" to\nthe \\ plan' })!;
-    expect(page.path).toBe(`notes/timeline/2026-11/20261130t230000z-to-20261201t010000z-full-${timelineSourceKey(over)}`);
-    expect(page.content).toContain('tags: [d20261130, d20261201, m202611, m202612, review-full]\n');
+    const page = buildTimelineFile({ kind: 'pressure', source: over, summary: 'Said "yes" to\nthe \\ plan' })!;
+    expect(page.path).toBe(`notes/timeline/2026-11/20261130t230000z-to-20261201t010000z-pressure-${timelineSourceKey(over)}`);
+    expect(page.content).toContain('tags: [d20261130, d20261201, m202611, m202612, review-pressure]\n');
     expect(page.content).toContain('title: "2026-11-30 – 2026-12-01: Said \\"yes\\" to"\n');
     expect(page.content).toContain('description: "Said \\"yes\\" to the \\\\ plan"\n');
     // No handoff: the summary is the body.
@@ -328,7 +328,7 @@ describe('timeline-file: the page the Host builds for one Review (v1TimelineFile
     expect(handoffHasForCore('Decided: nothing For core: was said.')).toBe(false);
     expect(timelineRecordNeedsFold({ kind: 'idle', changed: true })).toBe(true);
     expect(timelineRecordNeedsFold({ kind: 'idle', changed: false, handoff: 'For core: a rule' })).toBe(false);
-    expect(timelineRecordNeedsFold({ kind: 'full', changed: false })).toBe(false);
+    expect(timelineRecordNeedsFold({ kind: 'pressure', changed: false })).toBe(false);
     expect(timelineRecordNeedsFold({ kind: 'gap', changed: false, handoff: 'Decided: x.' })).toBe(false);
     expect(timelineRecordNeedsFold({ kind: 'gap', changed: false, handoff: 'For core: Sam said "Thursdays".' })).toBe(true);
     expect(timelineRecordNeedsFold({ kind: 'gap', changed: false, incomplete: true })).toBe(true);
