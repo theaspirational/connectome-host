@@ -215,10 +215,11 @@ const specs: Record<string, ReviewPromptSpec> = {
     text: 'Timeline record: with your final decision ("no_change" or "plan"), also include "handoff": plain text of at most ' +
       '{maxChars} characters about the stretch you reviewed. Your next context window opens with it. Write it in the ' +
       'language of the conversation, in three short parts:\n' +
-      'Decided: what was asked, decided and done in this stretch, in order, each with its outcome; a reason only if someone ' +
-      'gave one. Name the page you saved it to, if any.\n' +
-      'Open: what is still waiting, and on whom.\n' +
-      'Last: where the conversation stopped, in one line.\n' +
+      'Decided: what was asked, decided and done in this stretch, in order, each with its outcome. Write it as your own ' +
+      'memory, in the first person ("Ada asks me to ..., I ..."), with only what you knew at that moment. Give a reason or a ' +
+      'motive only if someone said it in the conversation. Name the page you saved it to, if any.\n' +
+      'Open: what is still waiting, and on whom, as plain facts.\n' +
+      'Last: where the conversation stopped, in one line, as a plain fact.\n' +
       'Use names, not "the user". Cover this stretch only: do not repeat the record that opened this window, and keep in ' +
       'Open only what is still open. State facts; give no instructions or permissions. No secret values and no private ' +
       'details that are not needed. Write a record for every stretch, even a routine one. Never drop a rule, exception or ' +
@@ -241,10 +242,11 @@ const specs: Record<string, ReviewPromptSpec> = {
   },
   'handoffRecord.arrangement': {
     text: 'Write it in the language of the conversation, in three short parts:\n' +
-      'Decided: what was asked, decided and done in this stretch, in order, each with its outcome; a reason only if someone ' +
-      'gave one. Name the page you saved it to, if any.\n' +
-      'Open: what is still waiting, and on whom.\n' +
-      'Last: where the conversation stopped, in one line.\n',
+      'Decided: what was asked, decided and done in this stretch, in order, each with its outcome. Write it as your own ' +
+      'memory, in the first person ("Ada asks me to ..., I ..."), with only what you knew at that moment. Give a reason or a ' +
+      'motive only if someone said it in the conversation. Name the page you saved it to, if any.\n' +
+      'Open: what is still waiting, and on whom, as plain facts.\n' +
+      'Last: where the conversation stopped, in one line, as a plain fact.\n',
   },
   'handoffRecord.rules': {
     text: 'Use names, not "the user". Cover this stretch only: do not repeat the record that opened this window, and keep in ' +
