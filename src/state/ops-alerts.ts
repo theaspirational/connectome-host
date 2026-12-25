@@ -20,16 +20,20 @@ export function credentialActionHint(data: unknown): string {
   return ids.length > 0 ? ` — ${ids.join(' | ')}` : '';
 }
 
-export function opsAlertOf(event: Record<string, unknown>, child?: string): { kind: string; agent: string; message: string } {
+export function opsAlertOf(event: Record<string, unknown>, child?: string): { kind: string; agent: string; message: string; routine: boolean } {
   const kind = typeof event.kind === 'string' ? event.kind : 'unknown';
   const agentName = typeof event.agentName === 'string' ? event.agentName : '?';
   const message = typeof event.message === 'string' ? event.message : '';
+  const routine = (event.data as { routine?: unknown } | undefined)?.routine === true;
   return child === undefined
-    ? { kind, agent: agentName, message: message + credentialActionHint(event.data) }
-    : { kind, agent: `${child}/${agentName}`, message };
+    ? { kind, agent: agentName, message: message + credentialActionHint(event.data), routine }
+    : { kind, agent: `${child}/${agentName}`, message, routine };
 }
 
-export function opsAlertLine(active: Map<string, OpsAlertEntry>, kind: string, agent: string, message: string): OpsAlertLine | null {
+/** `routine`: its producer says that nothing is wrong (`data.routine`), so it's told in its words alone, and isn't counted
+ *  as an alert that stands. */
+export function opsAlertLine(active: Map<string, OpsAlertEntry>, kind: string, agent: string, message: string, routine = false): OpsAlertLine | null {
+  if (routine) return { text: `· ${message}`, cleared: true };
   if (kind.endsWith('-clear')) {
     const baseKey = `${agent}:${kind.slice(0, -'-clear'.length)}`;
     return active.delete(baseKey) ? { text: `✓ [${agent}] ${kind}: ${message}`, cleared: true } : null;

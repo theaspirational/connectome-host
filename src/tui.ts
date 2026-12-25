@@ -280,6 +280,7 @@ interface AppContext {
   recipe: import('./recipe.js').Recipe;
   branchState: import('./commands.js').BranchState;
   userMessageCount: number;
+  requestsGuarded?: () => boolean;
   quotaMeter?: import('./quota-meter.js').QuotaMeter | null;
   credentials?: import('./credential-state.js').CredentialMonitor | null;
   subscriptionUnmetered?: boolean;
@@ -404,8 +405,8 @@ export async function runTui(context: AppContext | AttachedTerminal, following?:
 
   const opsAlerts = new Map<string, OpsAlertEntry>();
 
-  function handleOpsAlert(kind: string, agent: string, message: string): void {
-    const line = opsAlertLine(opsAlerts, kind, agent, message);
+  function handleOpsAlert(kind: string, agent: string, message: string, routine = false): void {
+    const line = opsAlertLine(opsAlerts, kind, agent, message, routine);
     if (line === null) return;
     addEvent(line.text, line.cleared ? CYAN : RED);
     updateStatus();
@@ -582,7 +583,8 @@ export async function runTui(context: AppContext | AttachedTerminal, following?:
   }
 
   async function generateSummary(agentName: string) {
-    if (!membrane || summaryPending.has(agentName)) return;
+    // A guard would refuse a request that isn't the agent's, as it does for a session's name (synesthete.ts).
+    if (!membrane || app?.requestsGuarded?.() || summaryPending.has(agentName)) return;
     if (Date.now() < (summaryBackoffUntil.get(agentName) ?? 0)) return;
     const transcript = agentTranscripts.get(agentName);
     if (!transcript || transcript.length < 50) return;
@@ -2210,7 +2212,7 @@ export async function runTui(context: AppContext | AttachedTerminal, following?:
 
       case 'ops:alert': {
         const alert = opsAlertOf(event);
-        handleOpsAlert(alert.kind, alert.agent, alert.message);
+        handleOpsAlert(alert.kind, alert.agent, alert.message, alert.routine);
         break;
       }
 
@@ -2439,7 +2441,7 @@ export async function runTui(context: AppContext | AttachedTerminal, following?:
     fleetOpsUnsub = fleetMod?.onChildEvent('*', (childName, evt) => {
       if (evt.type !== 'ops:alert') return;
       const alert = opsAlertOf(evt as Record<string, unknown>, childName);
-      handleOpsAlert(alert.kind, alert.agent, alert.message);
+      handleOpsAlert(alert.kind, alert.agent, alert.message, alert.routine);
     }) ?? null;
   }
   subscribeFleetOps();
