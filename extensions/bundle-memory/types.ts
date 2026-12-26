@@ -1728,6 +1728,10 @@ export interface BundleGenerationRecord {
   tag: `gen.${number}`;
   gitCommit: string | null;
   coreSha256: string;
+  /**
+   * Of gen.0: 0, or, over a conversation that another memory kept before this one, its last sequence from before Bundle
+   * Memory. Everything through there is neither reviewed nor a gap: the account begins after it.
+   */
   reviewedThroughSequence: Sequence;
   activatedAt: number;
   provenanceCount: number;

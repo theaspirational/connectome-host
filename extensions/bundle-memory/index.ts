@@ -150,6 +150,7 @@ export function register(api: ExtensionApi, rawConfig: Record<string, unknown>):
     reviewServer = config;
     coordinator.historySearchAvailable = offersHistorySearch(recipe);
     coordinator.reviewRetry = recipe.agent.retry as typeof coordinator.reviewRetry;
+    coordinator.recipeContextTokens = recipe.agent.contextBudgetTokens ?? undefined;
     // The host's own default where the recipe names none (resolveProvider).
     coordinator.provider = recipe.agent.provider ?? 'anthropic';
     const webui = recipe.modules?.webui as { basicAuth?: { username?: unknown } | null } | undefined;
