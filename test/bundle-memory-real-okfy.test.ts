@@ -563,9 +563,8 @@ const lookupMeetings = jsonReply({
 
 /** A plan refused by Host pre-write (late-update-drops-text): zero OKFy writes sent. */
 function preWriteRefusedReplies(h: Harness): ReplyFn[] {
-  return [
-    lookupMeetings,
-    () => textBlock(JSON.stringify({
+  // Sent again after the one answer to the refusal.
+  const plan = () => textBlock(JSON.stringify({
       action: 'plan',
       summary: 'Attempt that drops text.',
       candidates: ['meeting schedule'],
@@ -577,8 +576,8 @@ function preWriteRefusedReplies(h: Harness): ReplyFn[] {
         content: `${FRONT}Only Tuesdays.\n`,
         evidence: [rowWith(h, 'FOUR_FACT: ').sequence],
       }],
-    })),
-  ];
+    }));
+  return [lookupMeetings, plan, plan];
 }
 
 /**
@@ -678,7 +677,7 @@ describe.skipIf(!OKFY_PYTHON)(`B3 gap retry with real OKFy (${SUPPORTS_GIT_PUBLI
 
     // First attempt: Host refuses plan pre-write (late-update-drops-text) -> zero OKFy commits, account=no-effect.
     const headBefore = pack.head();
-    expect(await tickLateAt(h, clock.now + 130_000, ...preWriteRefusedReplies(h))).toBe(2);
+    expect(await tickLateAt(h, clock.now + 130_000, ...preWriteRefusedReplies(h))).toBe(3);
     expect(pack.head()).toBe(headBefore);
     expect(gapAccounts(h)).toMatchObject([{ throughSequence: gap.throughSequence, attempts: 0, reason: 'no-effect' }]);
     const failedAt = gapAccounts(h)[0]!.at;
@@ -845,7 +844,7 @@ describe.skipIf(!OKFY_PYTHON)(`B3 gap retry with real OKFy (${SUPPORTS_GIT_PUBLI
       raw.v1Recovery = {
         ...(raw.v1Recovery ?? {}),
         gaps: (raw.v1Recovery?.gaps ?? []).map((one: any) =>
-          one.throughSequence === gap.throughSequence ? { ...one, reason: 'started' } : one,
+          one.throughSequence === gap.throughSequence ? { ...one, reason: 'notes-written' } : one,
         ),
       };
     });
@@ -903,7 +902,7 @@ describe.skipIf(!OKFY_PYTHON)(`B3 gap retry with real OKFy (${SUPPORTS_GIT_PUBLI
         ...(raw.v1Recovery ?? {}),
         gaps: (raw.v1Recovery?.gaps ?? [])
           .filter((one: any) => one.throughSequence !== sixSeq)
-          .map((one: any) => (one.throughSequence === gap.throughSequence ? { ...one, reason: 'started' } : one)),
+          .map((one: any) => (one.throughSequence === gap.throughSequence ? { ...one, reason: 'notes-written' } : one)),
       };
     });
     expect(h.coordinator.store.gapHistory(undefined, sixSeq, sixSeq, Date.parse(range.at), h.cm.getStore().currentSequence()))
@@ -928,7 +927,7 @@ describe.skipIf(!OKFY_PYTHON)(`B3 gap retry with real OKFy (${SUPPORTS_GIT_PUBLI
     const { h, pack, clock, gap } = await buildRealOkfyGapScene();
 
     // First attempt fails pre-write -> account is `no-effect` (attempts: 0).
-    expect(await tickLateAt(h, clock.now + 130_000, ...preWriteRefusedReplies(h))).toBe(2);
+    expect(await tickLateAt(h, clock.now + 130_000, ...preWriteRefusedReplies(h))).toBe(3);
     const failedAt = gapAccounts(h)[0]!.at;
 
     // Trigger the long retry at +24 h, and snapshot the Chronicle store mid-round (simulating SIGKILL while the retry is in flight).
@@ -973,7 +972,7 @@ describe.skipIf(!OKFY_PYTHON)(`B3 gap retry with real OKFy (${SUPPORTS_GIT_PUBLI
     // Part 4b: interruption right after real OKFy committed a note during retry (store still at `started` before settlement):
     // recovery + cold restart must NOT repeat the write (exactly 1 gap note commit).
     const scene2 = await buildRealOkfyGapScene();
-    expect(await tickLateAt(scene2.h, scene2.clock.now + 130_000, ...preWriteRefusedReplies(scene2.h))).toBe(2);
+    expect(await tickLateAt(scene2.h, scene2.clock.now + 130_000, ...preWriteRefusedReplies(scene2.h))).toBe(3);
     const failedAt2 = gapAccounts(scene2.h)[0]!.at;
     const retryAt2 = failedAt2 + RETRY_DAY;
     const crashAfterWriteStore = join(scene2.pack.root, 'store-crashed-after-write');
