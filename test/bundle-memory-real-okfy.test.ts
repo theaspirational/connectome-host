@@ -923,7 +923,7 @@ describe.skipIf(!OKFY_PYTHON)(`B3 gap retry with real OKFy (${SUPPORTS_GIT_PUBLI
     await h.fw.stop();
   }, 180_000);
 
-  test('4. interruption during long retry leaves persisted `started` -> `interrupted` held across cold restart with zero repeats', async () => {
+  test('4. interruption during long retry leaves persisted `started`: retried a day later where the history proves that no note was changed, held with zero repeats where the note landed', async () => {
     const { h, pack, clock, gap } = await buildRealOkfyGapScene();
 
     // First attempt fails pre-write -> account is `no-effect` (attempts: 0).
@@ -952,13 +952,15 @@ describe.skipIf(!OKFY_PYTHON)(`B3 gap retry with real OKFy (${SUPPORTS_GIT_PUBLI
     expect(sawStartedInStore).toBe(true);
     expect(pack.head()).toBe(headBeforeRetry);
 
-    // Cold reopen over the crashed store snapshot + the same real OKFy bundle: gap must be permanently held as `interrupted`.
+    // Cold reopen over the crashed store snapshot + the same real OKFy bundle: nothing was written, so the gap waits for its next retry.
     const r = await h.reopen(crashStore);
     expect(gapAccounts(r)).toMatchObject([{ throughSequence: gap.throughSequence, attempts: 1, at: firstRetryAt, reason: 'started' }]);
     expect(r.strategy.getV1GapRetryStatus()).toEqual([
-      { gap: gap.ordinal, attempts: 1, reason: 'interrupted', held: true },
+      { gap: gap.ordinal, attempts: 1, reason: 'started', held: false, dueAt: firstRetryAt + RETRY_DAY },
     ]);
-    expect(await tickLateAt(r, firstRetryAt + 30 * RETRY_DAY)).toBe(0);
+    expect(await tickLateAt(r, firstRetryAt + RETRY_DAY - 1)).toBe(0);
+    expect(await tickLateAt(r, firstRetryAt + RETRY_DAY, ...preWriteRefusedReplies(r))).toBeGreaterThan(0);
+    expect(gapAccounts(r)).toMatchObject([{ attempts: 2, at: firstRetryAt + RETRY_DAY, reason: 'no-effect' }]);
     expect(pack.head()).toBe(headBeforeRetry);
     console.log('[S4a-INTERRUPTED-PRE-WRITE]', {
       account: gapAccounts(r)[0],
@@ -1007,7 +1009,7 @@ describe.skipIf(!OKFY_PYTHON)(`B3 gap retry with real OKFy (${SUPPORTS_GIT_PUBLI
     // Cold reopen over the pre-settlement (`started`) store snapshot + the real OKFy bundle that ALREADY has the commit:
     const r2 = await scene2.h.reopen(crashAfterWriteStore);
     expect(r2.strategy.getV1GapRetryStatus()).toEqual([
-      { gap: scene2.gap.ordinal, attempts: 1, reason: 'interrupted', held: true },
+      { gap: scene2.gap.ordinal, attempts: 1, reason: 'history-unproven', held: true },
     ]);
     expect(await tickLateAt(r2, retryAt2 + 30 * RETRY_DAY)).toBe(0);
     expect(scene2.pack.head()).toBe(headAfterRetryWrite);

@@ -1903,7 +1903,7 @@ export interface PersistedV1Recovery {
   tries?: PersistedV1RecoveryTries[];
   /**
    * The ends of gaps whose Gap Review sent a write and did not close them. Saved with the write journal, before the
-   * write. The Host never takes such a gap again by itself, whatever came of the write.
+   * write. The Host takes such a gap again by itself only once it is proven that nothing was written.
    */
   wrote?: Sequence[];
   /** nativeReview.v1GapReview: one account for each gap the Host may review by itself (gap-retry.ts). */
