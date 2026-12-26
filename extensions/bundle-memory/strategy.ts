@@ -106,7 +106,7 @@ import {
   LATE_BUDGET_UNKNOWN, LATE_REVIEW_ASSISTANT_PARTICIPANT, lateFoldComplete, lateRouteWindowTokens, resolveLateCeiling,
 } from './late-budget.js';
 import type { GapHistory } from './bundle-store.js';
-import { gapDueAt, gapHeld, gapRetriesSpent, gapRetryFreeAt, newGapAccount, type V1GapHeld, type V1GapRetryReason } from './gap-retry.js';
+import { CLOCK_JUMP_MS, gapDueAt, gapHeld, gapRetriesSpent, gapRetryFreeAt, newGapAccount, type V1GapHeld, type V1GapRetryReason } from './gap-retry.js';
 import {
   computeReviewPrefixDigest,
   findReviewableFrontier,
@@ -1346,6 +1346,21 @@ export class BundleMemoryStrategy implements ContextStrategy {
     }
   }
 
+  /**
+   * Whether a wait until `until`, set by this Host's clock and never longer than `longest`, still goes on. One that lies
+   * further ahead was set before the clock was put back (CLOCK_JUMP_MS): it is over, not `longest` longer.
+   */
+  private v1Waits(until: number, longest: number): boolean {
+    const left = until - this.now();
+    return left > 0 && left <= longest + CLOCK_JUMP_MS;
+  }
+
+  /** The time since `at`. One ahead of a clock that was put back is long past (CLOCK_JUMP_MS). */
+  private v1Since(at: number): number {
+    const passed = this.now() - at;
+    return passed >= 0 ? passed : passed >= -CLOCK_JUMP_MS ? 0 : Number.POSITIVE_INFINITY;
+  }
+
   detach(): void {
     this.coordinator.publications = null;
     this.coordinator.releasePublications = null;
@@ -1463,7 +1478,7 @@ export class BundleMemoryStrategy implements ContextStrategy {
    */
   private v1HandoffWakeDue(): boolean {
     const wake = this.v1HandoffWakeOwed();
-    if (!wake || wake.asked >= V1_HANDOFF_WAKE_MAX_ASKS || this.now() < this.v1HandoffWakeNotBefore) return false;
+    if (!wake || wake.asked >= V1_HANDOFF_WAKE_MAX_ASKS || this.v1Waits(this.v1HandoffWakeNotBefore, V1_HANDOFF_WAKE_PAUSE_MS)) return false;
     let tail: Sequence | undefined;
     try {
       tail = this.v1StoredTail();
@@ -1991,7 +2006,7 @@ export class BundleMemoryStrategy implements ContextStrategy {
   private nativeIdleElapsed(): boolean {
     const idle = this.config.nativeReview.idleDelayMs;
     return idle !== undefined && !this.config.nativeReview.pilotItinerary &&
-      this.lastActivityAt !== null && this.now() - this.lastActivityAt >= idle;
+      this.lastActivityAt !== null && this.v1Since(this.lastActivityAt) >= idle;
   }
 
   /**
@@ -2008,7 +2023,7 @@ export class BundleMemoryStrategy implements ContextStrategy {
     const call = this.v1LastOrdinaryCall;
     if (!call || call.anchor !== this.state.anchor || call.branch !== (this.branch ?? '')) return 'cache-ttl-no-request';
     if (call.ttlStartUsed) return 'cache-ttl-used';
-    const elapsed = this.now() - call.at;
+    const elapsed = this.v1Since(call.at);
     if (elapsed < ttl - margin) return 'cache-ttl-pending';
     if (elapsed >= ttl) return 'cache-ttl-passed';
     return this.v1InputWaiting(call, 'cache TTL') ? 'cache-ttl-input-waiting' : 'cache-ttl-due';
@@ -2023,12 +2038,11 @@ export class BundleMemoryStrategy implements ContextStrategy {
   private v1QuietStartDue(): boolean {
     const quiet = this.config.nativeReview.v1IdleReview?.quiet;
     if (!quiet || this.lastActivityAt === null) return false;
-    const now = this.now();
-    if (now - this.lastActivityAt < quiet.afterMs) return false;
-    if (this.v1LastQuietStartAt !== null && now - this.v1LastQuietStartAt < quiet.minIntervalMs) return false;
+    if (this.v1Since(this.lastActivityAt) < quiet.afterMs) return false;
+    if (this.v1LastQuietStartAt !== null && this.v1Since(this.v1LastQuietStartAt) < quiet.minIntervalMs) return false;
     if (quiet.hours) {
       const [from, to] = quiet.hours;
-      const hour = new Date(now).getHours();
+      const hour = new Date(this.now()).getHours();
       if (from < to ? hour < from || hour >= to : hour < from && hour >= to) return false;
     }
     return true;
@@ -2052,9 +2066,8 @@ export class BundleMemoryStrategy implements ContextStrategy {
     if (limit === null) return false;
     const call = this.v1LastOrdinaryCall;
     if (!call || call.anchor !== this.state.anchor || call.branch !== (this.branch ?? '') || call.ttlStartUsed) return false;
-    const now = this.now();
     // Quiet since the answer ended; the cache estimate still runs from the start of its request.
-    if (now - call.answeredAt < idle || now - call.at >= ttl) return false;
+    if (this.v1Since(call.answeredAt) < idle || this.v1Since(call.at) >= ttl) return false;
     if (measuredTokens < Math.ceil(limit * fraction)) return false;
     return !this.v1InputWaiting(call, 'early');
   }
@@ -2075,7 +2088,7 @@ export class BundleMemoryStrategy implements ContextStrategy {
     if (!call || call.anchor !== this.state.anchor || call.branch !== (this.branch ?? '') || this.v1WindowBoundary !== null) return false;
     const failed = this.v1PressureFailed;
     if (failed?.anchor === this.state.anchor &&
-        (failed.count >= this.v1PressureMaxAttempts || this.now() < failed.notBefore)) return false;
+        (failed.count >= this.v1PressureMaxAttempts || this.v1Waits(failed.notBefore, NATIVE_DECLINE_RETRY_MAX_MS))) return false;
     return !this.v1InputWaiting(call, 'context');
   }
 
@@ -2309,7 +2322,7 @@ export class BundleMemoryStrategy implements ContextStrategy {
    */
   private nativeAssessmentDue(assessmentKey: string): boolean {
     if (assessmentKey !== this.lastNativeAssessedKey) return true;
-    if (this.nativeDeclineRetryAt !== null && this.now() >= this.nativeDeclineRetryAt) return true;
+    if (this.nativeDeclineRetryAt !== null && !this.v1Waits(this.nativeDeclineRetryAt, NATIVE_DECLINE_RETRY_MAX_MS)) return true;
     if (this.lastNativeAssessment?.reason !== 'below-start-threshold') return false;
     // v1AutoStart: the idle start begins only inside the operator's cache TTL
     // margin; otherwise the same backlog below the context start is not
@@ -2869,9 +2882,8 @@ export class BundleMemoryStrategy implements ContextStrategy {
   private v1RecoveryAttempt(stretch: OutstandingStretch): { attempts: number; notBefore: number } {
     const saved = this.state.v1Recovery?.tries?.find((one) => one.throughSequence === stretch.throughSequence);
     if (!saved) return { attempts: 0, notBefore: 0 };
-    // A pause is never longer than the longest one: a clock that was set back does not make it so.
-    const notBefore = Math.min(saved.notBefore, this.now() + V1_RECOVERY_PAUSE_MAX_MS);
-    return { attempts: saved.beforeWindow === stretch.beforeWindow ? saved.attempts : 0, notBefore };
+    return { attempts: saved.beforeWindow === stretch.beforeWindow ? saved.attempts : 0,
+      notBefore: this.v1Waits(saved.notBefore, V1_RECOVERY_PAUSE_MAX_MS) ? saved.notBefore : 0 };
   }
 
   private v1RecoveryStanding(stretch: OutstandingStretch): V1RecoveryStanding {
@@ -3424,7 +3436,7 @@ export class BundleMemoryStrategy implements ContextStrategy {
     // kept (v1CarriedThrough), that credit is announced already.
     if (this.state.reviewedThroughSequence >= boundary)
       return this.settleV1Pressure(pressure, undefined, boundary > (this.state.v1CarriedThrough ?? -1));
-    if (this.nativeDeclineRetryAt !== null && this.now() < this.nativeDeclineRetryAt) return;
+    if (this.nativeDeclineRetryAt !== null && this.v1Waits(this.nativeDeclineRetryAt, NATIVE_DECLINE_RETRY_MAX_MS)) return;
 
     const maxAttempts = this.v1PressureMaxAttempts;
     if (pressure.attempts >= maxAttempts) {
@@ -4383,7 +4395,7 @@ export class BundleMemoryStrategy implements ContextStrategy {
       const now = this.now();
       const key = [pressure.attempts, pressure.settled ?? '', pressure.stop ?? '', pressure.boundary ?? '',
         this.state.anchor, this.state.reviewedThroughSequence].join('|');
-      const paused = pressure.quietLookAt !== undefined && now - pressure.quietLookAt > V1_PRESSURE_STALL_LOOK_MS;
+      const paused = pressure.quietLookAt !== undefined && this.v1Since(pressure.quietLookAt) > V1_PRESSURE_STALL_LOOK_MS;
       pressure.quietLookAt = now;
       if (pressure.quietKey !== key || pressure.quietSince === undefined || paused) {
         pressure.quietKey = key;
@@ -4402,7 +4414,7 @@ export class BundleMemoryStrategy implements ContextStrategy {
         : this.nativeAssessmentOwner ? 'assessment-busy'
         : this.coordinator.isHostQuiesced() ? 'host-quiesced'
         : alive ? 'turn-alive'
-        : this.nativeDeclineRetryAt !== null && now < this.nativeDeclineRetryAt ? 'retry-wait'
+        : this.nativeDeclineRetryAt !== null && this.v1Waits(this.nativeDeclineRetryAt, NATIVE_DECLINE_RETRY_MAX_MS) ? 'retry-wait'
         : 'no-progress';
       pressure.stall = cause;
       const waitedMinutes = Math.floor((now - pressure.quietSince) / 60_000);
@@ -4967,7 +4979,7 @@ export class BundleMemoryStrategy implements ContextStrategy {
       (this.v1LateRequestFailures.has(gap.throughSequence) || this.v1LateConflicts.has(gap.throughSequence));
     const standing = account ?? this.v1LegacyAccount(gap, gap.late);
     const long = standing.reason === 'no-effect' && !short;
-    return { held: this.v1GapHeldBy(account, gap.late, gap.reason), long, dueAt: short ? standing.at : gapDueAt(standing),
+    return { held: this.v1GapHeldBy(account, gap.late, gap.reason), long, dueAt: gapDueAt(short ? { ...standing, reason: 'not-tried' } : standing, this.now()),
       refused: () => this.v1GapRefusal(gap, long) };
   }
 
@@ -6168,7 +6180,7 @@ export class BundleMemoryStrategy implements ContextStrategy {
   private publicationLookDue(): boolean {
     if (!this.coordinator.publications || this.releasingPublications || this.reconcilingWriteHold ||
         this.activeReviewPromise || this.coordinator.isStopped()) return false;
-    return this.publicationRetry.at > 0 ? this.now() >= this.publicationRetry.at
+    return this.publicationRetry.at > 0 ? !this.v1Waits(this.publicationRetry.at, MAX_PUBLICATION_RETRY_MS)
       : this.coordinator.reviewMemory?.publications?.lost() === true;
   }
 
@@ -6176,7 +6188,7 @@ export class BundleMemoryStrategy implements ContextStrategy {
   private async replaceReviewClient(): Promise<boolean> {
     const now = this.now();
     const { at, delayMs } = this.publicationReopen;
-    if (now < at) return false;
+    if (this.v1Waits(at, MAX_PUBLICATION_RETRY_MS)) return false;
     const next = now - at > MAX_PUBLICATION_RETRY_MS ? PUBLICATION_RETRY_MS : Math.min(delayMs * 2, MAX_PUBLICATION_RETRY_MS);
     this.publicationReopen = { at: now + next, delayMs: next };
     try {
@@ -6238,7 +6250,7 @@ export class BundleMemoryStrategy implements ContextStrategy {
     if (repeats.count === 0) return false;
     if (repeats.count > MAX_PUBLICATION_REPEATS) return true;
     if (repeats.at === 0) repeats.at = this.now() + PUBLICATION_RETRY_MS * 2 ** (repeats.count - 1);
-    return this.now() < repeats.at;
+    return this.v1Waits(repeats.at, PUBLICATION_RETRY_MS * 2 ** (repeats.count - 1));
   }
 
   /** Null: nothing of a publication is held any more (or nothing can be done yet). Otherwise the code of what stands. */
@@ -6687,7 +6699,7 @@ export class BundleMemoryStrategy implements ContextStrategy {
     // Asked before each round and read, not before the writes of a plan already decided. The held turn's own
     // recovery then takes the window through B.
     const heldTooLong = (): boolean => native?.snapshot === true && this.admissionPressure !== null &&
-      this.now() - Date.parse(this.admissionPressure.startedAt) >= (this.config.nativeReview.v1HoldTimeoutMs ?? DEFAULT_V1_HOLD_TIMEOUT_MS);
+      this.v1Since(Date.parse(this.admissionPressure.startedAt)) >= (this.config.nativeReview.v1HoldTimeoutMs ?? DEFAULT_V1_HOLD_TIMEOUT_MS);
 
     // Ordinary priority for the native pass. Checked before every new effect
     // the pass would start: each further model round, each private read call,
@@ -7031,7 +7043,7 @@ export class BundleMemoryStrategy implements ContextStrategy {
     const since = this.now();
     while (this.coordinator.isTurnActiveOrParked()) {
       if (this.detached || this.storageFault || this.coordinator.isStopped() || this.coordinator.isHostQuiesced()) return;
-      if (this.now() - since >= V1_SNAPSHOT_TURN_WAIT_MAX_MS) return;
+      if (this.v1Since(since) >= V1_SNAPSHOT_TURN_WAIT_MAX_MS) return;
       await new Promise<void>((resolve) => setTimeout(resolve, V1_SNAPSHOT_TURN_POLL_MS));
     }
   }
@@ -7097,7 +7109,7 @@ export class BundleMemoryStrategy implements ContextStrategy {
     if (this.activeReviewPromise || this.detached || this.storageFault || !this.store) return null;
     if (this.coordinator.isStopped() || this.coordinator.isHostQuiesced() || this.coordinator.hasUnreconciledWrite()) return null;
     if (this.admissionPressure || !this.coordinator.config.readBeforeWrite.enabled) return null;
-    if (this.now() < this.v1LateNotBefore) return null;
+    if (this.v1Waits(this.v1LateNotBefore, V1_LATE_REQUEST_PAUSE_MS)) return null;
     try {
       const stretch = this.v1Outstanding(ctx);
       if (stretch && this.v1RecoveryHolds(stretch)) {

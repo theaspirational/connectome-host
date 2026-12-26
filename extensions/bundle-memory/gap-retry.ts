@@ -37,8 +37,15 @@ export function gapHeld(account: PersistedV1GapRetry | undefined): V1GapHeld | n
   return account.reason === 'notes-written' || account.reason === 'write-unknown' ? account.reason : null;
 }
 
-/** When an account that may be taken is due: at once when never tried, else after its pause. */
-export function gapDueAt(account: PersistedV1GapRetry): number {
+/** A clock put back by more than this was moved, by a correction or by hand; by less, it is only kept in step. */
+export const CLOCK_JUMP_MS = 60_000;
+
+/**
+ * When an account that may be taken is due: at once when never tried, else after its pause. A time ahead of the clock
+ * was written before the clock was put back, and nothing waits for it.
+ */
+export function gapDueAt(account: PersistedV1GapRetry, now: number): number {
+  if (account.at > now + CLOCK_JUMP_MS) return now;
   if (account.reason !== 'no-effect') return account.at;
   return account.at + (account.attempts < 2 ? V1_GAP_RETRY_MS : V1_GAP_RETRY_LATE_MS);
 }

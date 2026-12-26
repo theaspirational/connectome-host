@@ -1,5 +1,6 @@
 // A small Host of the v1 window for the Bundle Memory tests: the real agent-framework, Chronicle and strategy,
 // a scripted provider and an in-memory Review client. No network, provider or credentials.
+import { execFileSync } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { AgentFramework, type Module, type ProcessEvent, type TraceEvent } from '@animalabs/agent-framework';
@@ -252,4 +253,27 @@ export async function clockedHost(opts: V1HostOptions = {}) {
     return v1Host({ ...options, ...more, reuseDir: from.dir });
   };
   return { h, clock, reopen };
+}
+
+/** The bundle as a repository whose history proves a gap untouched: one ordinary Review commit of the rows before it, made before it was recorded. */
+export function provenBundle(h: V1Host, gap: { fromSequence: number; at: string }): void {
+  const at = `@${Math.floor(Date.parse(gap.at) / 1000) - 1} +0000`;
+  const git = (...args: string[]) => execFileSync('git', ['-C', join(h.dir, 'bundle'), '-c', 'user.name=Synthetic', '-c', 'user.email=synthetic@example.invalid', ...args], {
+    env: { PATH: process.env.PATH ?? '', GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null', GIT_COMMITTER_DATE: at, GIT_AUTHOR_DATE: at },
+  });
+  git('init', '-q', '-b', 'main');
+  git('add', '-A');
+  git('commit', '-q', '-m', 'memory(manual): write: core/standing', '-m', `Okfy-Operation: synthetic-anchor\nOkfy-Review-Seq: 0-${Math.max(0, gap.fromSequence - 1)}`);
+}
+
+/** A message whose Reviews all fail: its window is recorded as a gap, and the message is answered. */
+export async function gapFrom(h: V1Host, clock: { now: number }, wake: string): Promise<void> {
+  h.scripted.reviews.length = 0;
+  h.push(wake);
+  for (let i = 0; i < 40 && !h.sent(wake.slice(0, 40)); i++) {
+    await h.tick();
+    await new Promise((r) => setTimeout(r, 10));
+    clock.now += 61_000;
+  }
+  await until(() => h.sent(wake.slice(0, 40)) && !h.coordinator.isTurnActiveOrParked(), 'the message was not answered past the gap');
 }
