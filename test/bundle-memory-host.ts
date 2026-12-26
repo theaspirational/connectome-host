@@ -141,6 +141,34 @@ export function scratchPricer(): { estimate: RequestTokenEstimator; close(): voi
   };
 }
 
+/** What the agent framework's own tool definitions take in the fixtures whose message sizes sit at a threshold. */
+const FRAMEWORK_TOOL_TOKENS = 6_971;
+const toolPadding = new Map<string, string>();
+
+/**
+ * Text for a fixture tool's description: with it, the definitions the framework itself gives an agent
+ * and this text together take FRAMEWORK_TOOL_TOKENS, however long the installed framework describes them.
+ */
+export function frameworkToolPadding(allTools: ReadonlyArray<{ name: string }>): string {
+  const own = allTools.filter((t) => /^(history--|toolsets--|agent_settings$)/.test(t.name));
+  const key = JSON.stringify(own);
+  const known = toolPadding.get(key);
+  if (known !== undefined) return known;
+  const { estimate, close } = scratchPricer();
+  const price = (pad: string) => estimate({ system: '', messages: [], tools: [...own, { name: 'fixture', description: pad, inputSchema: { type: 'object' } }] } as never);
+  const target = price('') - estimate({ system: '', messages: [], tools: own } as never) + FRAMEWORK_TOOL_TOKENS;
+  if (price('') > target) throw new Error(`the framework's tool definitions take ${price('') - target} tokens more than the fixtures count on: raise FRAMEWORK_TOOL_TOKENS and the message sizes`);
+  let [low, high] = [0, FRAMEWORK_TOOL_TOKENS * 8];
+  while (low < high) {
+    const mid = Math.ceil((low + high) / 2);
+    if (price('p'.repeat(mid)) <= target) low = mid; else high = mid - 1;
+  }
+  close();
+  const padding = 'p'.repeat(low);
+  toolPadding.set(key, padding);
+  return padding;
+}
+
 /**
  * The Memory Review hold routes as the extension registers them on the Web
  * UI (review-hold-routes.ts), over `framework` and a Web UI whose basicAuth
