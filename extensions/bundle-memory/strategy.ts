@@ -3012,8 +3012,11 @@ export class BundleMemoryStrategy implements ContextStrategy {
   /** The state fields that save the recovered record of `target` (or, `text` null, that its gap was closed without one). */
   private v1Recovered(
     target: V1LateTarget, text: string | null, summary: string, page: Pick<PersistedTimelineRecord, 'page' | 'pageWithoutRecord'>,
-  ): Pick<PersistedBundleStrategyState, 'v1TimelineRecords' | 'v1Recovery'> {
+  ): Pick<PersistedBundleStrategyState, 'v1TimelineRecords' | 'v1Recovery' | 'v1WindowMove'> {
     if (!this.v1Continuous) return {};
+    // A window that is not open yet opens with the record its Review did not give. One that is open stays as it is.
+    const owed = this.state.v1WindowMove;
+    const opens = text !== null && owed != null && owed.throughSequence === target.throughSequence;
     const { tries, wrote, gaps } = this.state.v1Recovery ?? {};
     const others = (tries ?? []).filter((one) => one.throughSequence !== target.throughSequence);
     const left = (wrote ?? []).filter((through) => through !== target.throughSequence);
@@ -3022,6 +3025,9 @@ export class BundleMemoryStrategy implements ContextStrategy {
         throughSequence: target.throughSequence, text: text ?? summary.trim(),
         ...(text === null ? { summaryOnly: true as const } : {}), ...page,
       }, this.v1OpenGapStarts(target.throughSequence)),
+      ...(opens ? { v1WindowMove: { throughSequence: owed.throughSequence, handoff: text,
+        ...(owed.startSequence !== undefined ? { startSequence: owed.startSequence } : {}),
+        ...(this.config.nativeReview.v1Snapshot ? { asOfBoundary: true as const } : {}) } } : {}),
       // A gap closed without a record is taken once more, for the record alone: that has tries of its own.
       v1Recovery: { ...(others.length > 0 ? { tries: others } : {}), ...(left.length > 0 ? { wrote: left } : {}), ...(gaps ? { gaps } : {}) },
     };
