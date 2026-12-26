@@ -44,7 +44,8 @@ export function knownExposureLoss(value: unknown): ExposureLossCode | undefined 
  */
 export const OKFY_WRITE_REFUSAL_DETAILS = [
   'okfy-e-unknown-type', 'okfy-e-frontmatter', 'okfy-e-proposal-truncated', 'okfy-e-direct-retype',
-  'okfy-e-direct-owner-field', 'okfy-e-direct-invalid', 'okfy-e-write-base-moved', 'okfy-other',
+  'okfy-e-direct-owner-field', 'okfy-e-direct-invalid', 'okfy-e-write-base-moved',
+  'okfy-e-proposal-injection', 'okfy-e-proposal-secret', 'okfy-other',
 ] as const;
 
 /**

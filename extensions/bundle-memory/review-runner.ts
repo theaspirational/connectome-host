@@ -2067,6 +2067,8 @@ const KNOWN_OKFY_REFUSAL_DETAILS: Readonly<Record<string, typeof OKFY_WRITE_REFU
   E_DIRECT_OWNER_FIELD: 'okfy-e-direct-owner-field',
   E_DIRECT_INVALID: 'okfy-e-direct-invalid',
   E_WRITE_BASE_MOVED: 'okfy-e-write-base-moved',
+  E_PROPOSAL_INJECTION: 'okfy-e-proposal-injection',
+  E_PROPOSAL_SECRET: 'okfy-e-proposal-secret',
 };
 
 /**
@@ -3491,10 +3493,12 @@ export function nativeContentFormatLine(declaredTypes: readonly string[] | null,
  * OKFy direct-write refusals a corrective round may answer: each is raised
  * by pinned OKFy (ebb8827d, `write_direct`) before anything is written and
  * concerns only the text the resident sent. Every other code (a moved base,
- * a store, ledger or lane condition, an injection finding) is not corrected.
+ * a store, ledger or lane condition) is not corrected.
  * Their words: prompts.corrections.writeWhy.<code> (writeRefusal).
  */
 const OKFY_CORRECTABLE_WRITE_REFUSALS: ReadonlySet<string> = new Set(REVIEW_WRITE_REFUSAL_CODES);
+/** Of these, OKFy's scan of every text it stores: words like an instruction to a model, a value like a secret. */
+const OKFY_TEXT_REFUSALS: ReadonlySet<string> = new Set(['E_PROPOSAL_INJECTION', 'E_PROPOSAL_SECRET']);
 
 /**
  * Why the Host refused a reply, in every kind of Review: `code` names the refusal for the log and for the rule that a
@@ -3537,7 +3541,8 @@ export function writeRefusal(page: string, okfyCode: string, declaredTypes: read
     code: `write-refused-${okfyRefusalDetail(okfyCode) ?? 'okfy'}`,
     key: 'write-refused',
     vars: { page, fault },
-    more: nativeContentFormatLine(declaredTypes, p),
+    // What the store's scan of the text found has nothing to do with the format.
+    ...(OKFY_TEXT_REFUSALS.has(okfyCode) ? {} : { more: nativeContentFormatLine(declaredTypes, p) }),
   };
 }
 
@@ -4419,8 +4424,11 @@ async function runReadBeforeWriteReview(params: {
   // plan wrote against, OKFy's ledger holds no receipt of the refused
   // operation, and no write is held for reconciliation. Anything else (a
   // moved base, an uncoded refusal, an unreadable store) is not retried.
-  const mendableWrite = (refusal: ZeroEffectWriteRefusal): ReviewRefusal | null => {
+  // `record`: the ID of the pass's own timeline page. The Host built it, so only the words it holds are the resident's.
+  const mendableWrite = (refusal: ZeroEffectWriteRefusal, record: string | undefined): ReviewRefusal | null => {
     if (!refusal.okfyCode || !OKFY_CORRECTABLE_WRITE_REFUSALS.has(refusal.okfyCode)) return null;
+    const ofRecord = refusal.conceptId === record;
+    if (ofRecord && !OKFY_TEXT_REFUSALS.has(refusal.okfyCode)) return null;
     // A Timeline page an earlier attempt wrote for this source has landed: no correction after it.
     if (refusal.timelineLanded) return null;
     try {
@@ -4430,7 +4438,8 @@ async function runReadBeforeWriteReview(params: {
     } catch {
       return null;
     }
-    return writeRefusal(refusal.conceptId, refusal.okfyCode, declaredTypes, p);
+    const why = writeRefusal(refusal.conceptId, refusal.okfyCode, declaredTypes, p);
+    return ofRecord ? { ...why, key: 'record-refused' } : why;
   };
 
   // The page OKFy refused with nothing of the plan written, for leaveOut. Not one that moved: a later pass reads it anew.
@@ -4444,6 +4453,8 @@ async function runReadBeforeWriteReview(params: {
   // nativeReview.v1TimelineFiles: distinguish not requested from a missing page. Keep the reason local to
   // this decision: a refused plan can still be corrected and only the final outcome should carry it.
   const timelinePages = new WeakMap<ConfirmedReviewWrite, { entry: string; sourceIds: readonly string[] }>();
+  // `wordless`: the store refused the Review's own words, so the page is the Host's alone and stays open (withoutItsWords).
+  let wordless = false;
   // `changed`: false for a pass that writes nothing but this page. With v1IdleReview.fold its page is written already
   // folded, unless Idle must still weigh it (timelineRecordNeedsFold); without fold every page is `folded: false`.
   const timelinePage = (decision: { summary: string; handoff?: string; incomplete?: true; idleWork?: boolean; forNotes?: string }, changed = true):
@@ -4461,7 +4472,12 @@ async function runReadBeforeWriteReview(params: {
       ...(decision.idleWork !== undefined ? { idleWork: decision.idleWork } : {}),
       ...(decision.forNotes !== undefined ? { forNotes: true } : {}),
     });
-    const page = buildTimelineFile({
+    const page = buildTimelineFile(wordless ? {
+      kind,
+      source,
+      summary: p.text('record.wordlessSummary'),
+      handoff: p.text('record.wordless', { fromSequence: source.first.sequence, throughSequence: source.last.sequence }),
+    } : {
       kind,
       source,
       summary: decision.summary,
@@ -5024,6 +5040,52 @@ async function runReadBeforeWriteReview(params: {
     if (!applied.ok) return applied;
     const entry = page && keptPage === undefined ? timelinePages.get(page)?.entry : undefined;
     return { ...applied, ...(entry !== undefined ? { timelineEntry: entry } : {}), ...(keptPage !== undefined ? { timelinePageKept: keptPage } : {}) };
+  };
+
+  // The store refused the words of the pass's own timeline page and no correction is left for it: the page is written
+  // without them, pointing at the stored conversation. The outcome then has no record and no summary, so the stretch still
+  // owes its record, and the Host takes it from the conversation again (record-recovery.ts).
+  const withoutItsWords = (step: FinalStep, page: ConfirmedReviewWrite | null, refusal: ZeroEffectWriteRefusal | undefined): boolean => {
+    if (wordless || !page || refusal?.conceptId !== page.path || refusal.okfyCode === undefined || refusal.okfyCode === 'E_WRITE_BASE_MOVED') return false;
+    wordless = true;
+    step.summary = '';
+    delete step.handoff;
+    delete step.forNotes;
+    console.warn(`[bundle-memory] the memory store refused the words of a timeline record (${okfyRefusalDetail(refusal.okfyCode)}); ` +
+      'the Host wrote that page without them, and the record is owed');
+    return true;
+  };
+  // Write a final decision with the pass's own page, and go on past a refusal of one page of it with nothing written:
+  // a correction where the resident can mend it (`corrected`), or else the plan without that page or its words.
+  type FinalStep = Extract<ReadBeforeWriteStep, { action: 'no_change' | 'plan' }>;
+  const settle = async (
+    step: FinalStep, ownPage: ConfirmedReviewWrite | null, round: number, responseText: string,
+  ): Promise<MemoryReviewOutcome | MemoryReviewFailure | 'corrected'> => {
+    const plan = step.action === 'plan' ? step : undefined;
+    let page = ownPage;
+    for (;;) {
+      const refusal: { value?: ZeroEffectWriteRefusal } = {};
+      const applied = await executePlan(plan?.updates ?? [], refusal, page, plan?.deletes ?? [], plan?.moves ?? [], plan?.folded ?? []);
+      if (applied.ok || applied.writeOutcome !== undefined) return applied;
+      if (refusal.value) {
+        // An explicit OKFy refusal before any effect, of a kind the resident
+        // can mend in its own text, gets a correction: the
+        // replacement is a new decision, checked again in full, and its writes
+        // are new operations.
+        const corrected = correct(mendableWrite(refusal.value, page?.path) ?? undefined, responseText);
+        if (native && coordinator.nativeRoundDiagnosticsEnabled) {
+          coordinator.recordNativeReviewRoundDiagnostic(
+            nativeWriteRefusalDiagnosticLine(round, refusal.value.okfyCode, refusal.value.okfyMessage, corrected));
+        }
+        if (corrected) return 'corrected';
+      }
+      if (!withoutItsWords(step, page, refusal.value) && !(plan && leaveOut(plan, mending.get(applied) ?? unwritten(refusal.value)))) {
+        // Late: a write OKFy refused with nothing landed has no code of its own.
+        return refusal.value && applied.revalidationCode === undefined &&
+          applied.lateFailureCode === undefined ? { ...applied, ...lateCode('write-refused') } : applied;
+      }
+      ({ page } = timelinePage(step));
+    }
   };
 
   // Native: a failed round may be sent again, unless the pass is a pilot's or promises that a round which reached
@@ -5734,7 +5796,8 @@ async function runReadBeforeWriteReview(params: {
         // write; nothing is credited unless it is confirmed.
         const { page, ...timelineOutcome } = timelinePage(step, false);
         if (page) {
-          const written = await executePlan([], {}, page);
+          const written = await settle(step, page, round, responseText);
+          if (written === 'corrected') continue rounds;
           if (!written.ok) return written;
           return {
             ...written,
@@ -5798,7 +5861,8 @@ async function runReadBeforeWriteReview(params: {
       const { page, ...timelineOutcome } = timelinePage(step, false);
       if (page) {
         // nativeReview.v1TimelineFiles: the page is this pass's one write (its gate runs before it).
-        const written = await executePlan([], {}, page);
+        const written = await settle(step, page, round, responseText);
+        if (written === 'corrected') continue rounds;
         if (!written.ok) return written;
         return {
           ...written,
@@ -5908,31 +5972,10 @@ async function runReadBeforeWriteReview(params: {
     }
 
     // The scope check above bounded the plan and refused same-plan duplicates.
-    let refusal: { value?: ZeroEffectWriteRefusal } = {};
-    let { page, ...timelineOutcome } = timelinePage(step);
-    let applied = await executePlan(step.updates, refusal, page, step.deletes ?? [], step.moves ?? [], step.folded ?? []);
-    if (!applied.ok && refusal.value) {
-      // An explicit OKFy refusal before any effect, of a kind the resident
-      // can mend in its own text, gets a correction: the
-      // replacement is a new decision, checked again in full, and its writes
-      // are new operations.
-      const corrected = correct(mendableWrite(refusal.value) ?? undefined, responseText);
-      if (native && coordinator.nativeRoundDiagnosticsEnabled) {
-        coordinator.recordNativeReviewRoundDiagnostic(
-          nativeWriteRefusalDiagnosticLine(round, refusal.value.okfyCode, refusal.value.okfyMessage, corrected));
-      }
-      if (corrected) continue rounds;
-    }
-    while (!applied.ok && applied.writeOutcome === undefined && leaveOut(step, mending.get(applied) ?? unwritten(refusal.value))) {
-      refusal = {};
-      ({ page, ...timelineOutcome } = timelinePage(step));
-      applied = await executePlan(step.updates, refusal, page);
-    }
-    if (!applied.ok) {
-      // Late: a write OKFy refused with nothing landed has no code of its own.
-      return refusal.value && applied.writeOutcome === undefined && applied.revalidationCode === undefined &&
-        applied.lateFailureCode === undefined ? { ...applied, ...lateCode('write-refused') } : applied;
-    }
+    const { page, ...timelineOutcome } = timelinePage(step);
+    const applied = await settle(step, page, round, responseText);
+    if (applied === 'corrected') continue rounds;
+    if (!applied.ok) return applied;
     return {
       ...applied,
       ...timelineOutcome,
