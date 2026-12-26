@@ -82,7 +82,7 @@ import {
 import { isReviewWriteOrigin, reviewEndText, reviewLabel, type ReviewEnd, type ReviewWriteTrigger } from './write-origin.js';
 import { V1_HANDOFF_WAKE_MAX_ASKS, V1_HANDOFF_WAKE_PAUSE_MS } from './handoff-wake.js';
 import type { Membrane, NormalizedMessage, NormalizedRequest, NormalizedResponse } from '@animalabs/membrane';
-import { storedBodyDigest, type AnsweredRequestReceipt, type PrivateMainRoundOptions, type PrivateRoundDeferralReason } from '@animalabs/agent-framework';
+import { storedBodyDigest, type AnsweredRequestReceipt, type CompactablePrivatePass, type PrivateMainRoundOptions, type PrivateRoundDeferralReason } from '@animalabs/agent-framework';
 import { OPERATION_ID_RE } from './okfy.js';
 import { digest as sha256Text, SHA256_RE } from './digests.js';
 import type { BundleMemoryCoordinator, NativeReviewPassCode, NativeReviewPassStage, ReviewAssemblySource, UnreconciledReviewWrite } from './coordinator.js';
@@ -105,7 +105,7 @@ import {
 } from './notices/review-start-notice.js';
 import { idleReviewCacheWindow, idleReviewStatusText, type IdleReviewCacheWindow } from './notices/idle-review-status.js';
 import { MAX_REVIEW_WRITE_JOURNAL_OPS } from './types.js';
-import { compactionWindowTokens, knownModelWindowTokens, privateTailFold, type NativeReviewCompaction } from './review-compaction.js';
+import { compactionWindowTokens, knownModelWindowTokens, privateTailFold, summaryRequestOverPack, type NativeReviewCompaction } from './review-compaction.js';
 import {
   WINDOW_OVER_CEILING, compactWindow, proveCompactedBoundary, windowCompactionAsk, windowCompactionNote, windowRoomFor,
   type CompactedPart, type WindowRoom,
@@ -4345,7 +4345,8 @@ export class BundleMemoryStrategy implements ContextStrategy {
     const compactor = this.coordinator.privateTailCompactor;
     const complete = opening.complete;
     if (!settings || cfg.pilotItinerary || !compactor || typeof complete !== 'function') return undefined;
-    const pass = { base: prefix, complete: complete.bind(opening) };
+    const pass: CompactablePrivatePass = { base: prefix,
+      complete: (request, options) => complete.call(opening, summaryRequestOverPack(request, this.coordinator.pack()), options) };
     // The summary is written by the pass's own model (its prompt cache stays warm), up to the window the
     // provider declares for it, else up to the Review ceiling.
     const ceiling = resolveNativeCeiling(cfg, configuredLimitTokens);
@@ -8106,7 +8107,7 @@ export class BundleMemoryStrategy implements ContextStrategy {
       compactor,
       pass: {
         base: { messages: [], assistantParticipant: LATE_REVIEW_ASSISTANT_PARTICIPANT, config: { model, maxTokens: V1_LATE_MAX_TOKENS } },
-        complete,
+        complete: (request) => complete(summaryRequestOverPack(request, this.coordinator.pack())),
       },
       roundParticipant: LATE_REVIEW_ASSISTANT_PARTICIPANT,
       noteParticipant: NATIVE_REVIEW_HOST_PARTICIPANT,

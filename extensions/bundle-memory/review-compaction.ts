@@ -19,7 +19,7 @@ import { DEFAULT_REVIEW_PROMPTS, type ReviewPrompts } from './review-prompts.js'
 import * as agentFramework from '@animalabs/agent-framework';
 import * as contextManager from '@animalabs/context-manager';
 import type { CompactablePrivatePass, CompactedPrivateTail, CompactionChain, CompactPrivateTailOptions, PrivateTailCompaction } from '@animalabs/agent-framework';
-import type { ContentBlock, NormalizedMessage } from '@animalabs/membrane';
+import type { ContentBlock, NormalizedMessage, NormalizedRequest } from '@animalabs/membrane';
 import type { ReviewQueryResult, ReviewShowResult } from './okfy.js';
 import type { LateSourcePage } from './late-transcript.js';
 import type { ResolvedNativeReviewCompactionConfig } from './types.js';
@@ -149,6 +149,17 @@ export function privateTailFold(input: {
       ...(signal ? { signal } : {}),
     }),
   };
+}
+
+/**
+ * A summary request as this Host lets it out: every request carries the memory pack as its whole system text
+ * (BundleMemoryCoordinator.assertProviderPack), so what context-manager puts there opens the message instead.
+ */
+export function summaryRequestOverPack(request: NormalizedRequest, pack: string): NormalizedRequest {
+  const [first, ...rest] = request.messages;
+  return { ...request, system: pack,
+    messages: !first || !request.system ? request.messages
+      : [{ ...first, content: [{ type: 'text', text: request.system }, ...first.content] }, ...rest] };
 }
 
 /** The lead of the note, as the Host words it (prompts.compaction.note, without its summary). */
