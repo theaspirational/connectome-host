@@ -84,7 +84,7 @@ export {
 export type * from './types.js';
 
 /**
- * Connectome-host recipe extension entrypoint for the new-agent-only bundle
+ * Connectome-host recipe extension entrypoint for the bundle
  * memory pilot.
  *
  * Registers both:

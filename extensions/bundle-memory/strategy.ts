@@ -964,7 +964,7 @@ function defaultState(core: CoreSnapshot, dnaSha256: string): PersistedBundleStr
 }
 
 /**
- * BundleMemoryStrategy — ContextStrategy for the new-agent-only bundle memory pilot.
+ * BundleMemoryStrategy — ContextStrategy for bundle memory.
  *
  * Key invariants:
  * - `ownsSystemPrompt = true`: host leaves `agent.systemPrompt = ''` and omits
