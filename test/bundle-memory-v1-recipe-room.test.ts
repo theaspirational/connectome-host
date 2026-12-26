@@ -1,6 +1,6 @@
 /**
  * a Bundle Memory v1 automatic-start recipe whose
- * admission cap, floor(70% x agent.contextBudgetTokens), is not below the
+ * admission cap, floor(80% x agent.contextBudgetTokens), is not below the
  * ordinary room beside the reply (contextBudgetTokens - maxTokens) is refused
  * at start by the extension's recipe validator, naming both figures. Legacy Bundle Memory and recipes without a
  * configured budget are unaffected. Pure, offline.
@@ -44,18 +44,18 @@ describe('v1 admission cap vs the ordinary room at recipe load', () => {
     } catch (err) {
       message = (err as Error).message;
     }
-    expect(message).toContain('the v1 admission cap 14000 (70% of agent.contextBudgetTokens 20000)');
+    expect(message).toContain('the v1 admission cap 16000 (80% of agent.contextBudgetTokens 20000)');
     expect(message).toContain('is not below the ordinary room 3616 (agent.contextBudgetTokens 20000 - agent.maxTokens 16384)');
     // The Host default reply reserve (16384) counts when maxTokens is unset; an extension found by its path counts too.
     expect(() => validateRecipe(recipe({ contextBudgetTokens: 20_000 }, V1))).toThrow('ordinary room 3616');
-    expect(() => validateRecipe(recipe({ contextBudgetTokens: 20_000, maxTokens: 16_384 }, V1, 'memory'))).toThrow('v1 admission cap 14000');
+    expect(() => validateRecipe(recipe({ contextBudgetTokens: 20_000, maxTokens: 16_384 }, V1, 'memory'))).toThrow('v1 admission cap 16000');
     // Equal is refused: the cap must be below the room.
-    expect(() => validateRecipe(recipe({ contextBudgetTokens: 10_000, maxTokens: 3_000 }, V1))).toThrow('cap 7000');
+    expect(() => validateRecipe(recipe({ contextBudgetTokens: 10_000, maxTokens: 2_000 }, V1))).toThrow('cap 8000');
   });
 
-  test('a cap below the room loads (40k / 8192), and so does every recipe without v1 automatic start or a configured budget', () => {
-    expect(() => validateRecipe(recipe({ contextBudgetTokens: 40_000, maxTokens: 8_192 }, V1))).not.toThrow();
-    expect(() => validateRecipe(recipe({ contextBudgetTokens: 10_000, maxTokens: 2_999 }, V1))).not.toThrow();
+  test('a cap below the room loads (50k / 8192), and so does every recipe without v1 automatic start or a configured budget', () => {
+    expect(() => validateRecipe(recipe({ contextBudgetTokens: 50_000, maxTokens: 8_192 }, V1))).not.toThrow();
+    expect(() => validateRecipe(recipe({ contextBudgetTokens: 10_000, maxTokens: 1_999 }, V1))).not.toThrow();
     for (const native of [undefined, { enabled: true }, { enabled: true, v1Window: true }, { ...V1, enabled: false },
       { ...V1, v1AutoStart: false }]) {
       expect(() => validateRecipe(recipe({ contextBudgetTokens: 20_000, maxTokens: 16_384 }, native))).not.toThrow();
@@ -85,13 +85,13 @@ describe('v1 admission cap plus Review reserves vs the Review ceiling at recipe 
     }
     return '';
   };
-  const AGENT = { contextBudgetTokens: 120_000, maxTokens: 16_384 };
+  const AGENT = { contextBudgetTokens: 105_000, maxTokens: 16_384 };
 
-  test('120k / maxTokens 16384 / Review ceiling 160k / lookup 10k loads (84000 + 2048 + 16384 + 10000 = 112432)', () => {
+  test('105k / maxTokens 16384 / Review ceiling 160k / lookup 10k loads (84000 + 2048 + 16384 + 10000 = 112432)', () => {
     expect(refusal(v1(AGENT, { reviewCeilingTokens: 160_000, lookupReserveTokens: 10_000 }))).toBe('');
-    expect(v1ReviewRoom({ configuredLimitTokens: 120_000, maxTokens: 16_384, suffixReserveTokens: 2048, lookupReserveTokens: 10_000,
+    expect(v1ReviewRoom({ configuredLimitTokens: 105_000, maxTokens: 16_384, suffixReserveTokens: 2048, lookupReserveTokens: 10_000,
       reviewCeilingTokens: 160_000 })).toEqual({
-      configuredLimitTokens: 120_000, admissionCapTokens: 84_000, suffixReserveTokens: 2048, outputReserveTokens: 16_384,
+      configuredLimitTokens: 105_000, admissionCapTokens: 84_000, suffixReserveTokens: 2048, outputReserveTokens: 16_384,
       responseAllowanceTokens: 16_384, lookupReserveTokens: 10_000, requiredTokens: 112_432, ceilingTokens: 160_000,
       ceilingSource: 'nativeReview.reviewCeilingTokens', fits: true,
     });
@@ -99,7 +99,7 @@ describe('v1 admission cap plus Review reserves vs the Review ceiling at recipe 
 
   test('the too-tight 100k Review ceiling is refused, naming every figure; no provider capacity is asserted', () => {
     const message = refusal(v1(AGENT, { reviewCeilingTokens: 100_000, lookupReserveTokens: 10_000 }));
-    expect(message).toContain('the v1 admission cap 84000 (70% of agent.contextBudgetTokens 120000)');
+    expect(message).toContain('the v1 admission cap 84000 (80% of agent.contextBudgetTokens 105000)');
     expect(message).toContain('+ suffix reserve 2048 (nativeReview.suffixReserveTokens default)');
     expect(message).toContain('+ output reserve 16384 (the larger of nativeReview.outputReserveTokens unset and the request\'s reply allowance agent.maxTokens 16384)');
     expect(message).toContain('+ lookup reserve 10000 (nativeReview.lookupReserveTokens) = 112432');
@@ -115,7 +115,7 @@ describe('v1 admission cap plus Review reserves vs the Review ceiling at recipe 
 
   test('defaults: the Host reply allowance, the effective output reserve, the derived lookup reserve, the configured limit as ceiling', () => {
     // maxTokens unset: the Host default reply allowance (16384) is the output reserve.
-    expect(refusal(v1({ contextBudgetTokens: 120_000 }, { reviewCeilingTokens: 112_431, lookupReserveTokens: 10_000 })))
+    expect(refusal(v1({ contextBudgetTokens: 105_000 }, { reviewCeilingTokens: 112_431, lookupReserveTokens: 10_000 })))
       .toContain('agent.maxTokens 16384) + lookup reserve 10000');
     // A configured output reserve below the allowance is raised to it; above it adds headroom.
     expect(refusal(v1(AGENT, { reviewCeilingTokens: 112_432, lookupReserveTokens: 10_000, outputReserveTokens: 1000 }))).toBe('');
@@ -139,9 +139,9 @@ describe('v1 admission cap plus Review reserves vs the Review ceiling at recipe 
     expect(refusal(v1(AGENT, { reviewCeilingTokens: 84_000 + 2048 + 16_384 + 10_048 }, caps))).toBe('');
     expect(refusal(v1(AGENT, { lookupReserveTokens: 0, reviewCeilingTokens: 102_431 }))).toContain('= 102432 exceeds');
     // No reviewCeilingTokens: the configured limit is the ceiling.
-    expect(refusal(v1(AGENT, { lookupReserveTokens: 10_000 }))).toBe('');
-    expect(refusal(v1(AGENT, {}))).toContain('exceeds the Review ceiling 120000 (agent.contextBudgetTokens) by 19552');
-    // The compat fixture's live shape (100k, maxTokens 8192, lookup 0, no ceiling): 80240 <= 100000.
+    expect(refusal(v1(AGENT, { lookupReserveTokens: 0 }))).toBe('');
+    expect(refusal(v1(AGENT, {}))).toContain('exceeds the Review ceiling 105000 (agent.contextBudgetTokens) by 34552');
+    // The compat fixture's live shape (100k, maxTokens 8192, lookup 0, no ceiling): 90240 <= 100000.
     expect(refusal(v1({ contextBudgetTokens: 100_000, maxTokens: 8192 }, { lookupReserveTokens: 0, v1PressureMaxAttempts: 3 }))).toBe('');
     // The runtime and the preflight use one output-reserve rule.
     expect(effectiveNativeOutputReserveTokens(undefined, 16_384)).toBe(16_384);
@@ -154,7 +154,7 @@ describe('v1 admission cap plus Review reserves vs the Review ceiling at recipe 
 
   test('the late-only ceiling may be smaller than the ordinary Review room, and neither tightens nor eases this check', () => {
     const late = { v1Timeline: true, v1GapReview: true, v1GapReviewProvider: 'openrouter', v1GapReviewModel: 'm' };
-    for (const [contextBudgetTokens, shared, small] of [[200_000, 300_000, 128_000], [70_000, 120_000, 32_000]] as const) {
+    for (const [contextBudgetTokens, shared, small] of [[200_000, 300_000, 128_000], [85_000, 130_000, 32_000]] as const) {
       const agent = { contextBudgetTokens, maxTokens: 16_000 };
       expect(refusal(v1(agent, { ...late, reviewCeilingTokens: small }))).toContain(`exceeds the Review ceiling ${small}`);
       expect(refusal(v1(agent, { ...late, reviewCeilingTokens: shared, v1GapReviewCeilingTokens: small }))).toBe('');

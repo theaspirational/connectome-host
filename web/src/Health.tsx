@@ -440,6 +440,7 @@ export function HealthPanel(props: {
       case 'idle': return 'text-emerald-400';
       case 'retrying': return 'text-orange-300';
       case 'waiting for compression':
+      case 'waiting for Memory Review':
       case 'idle+turn-alive': return 'text-amber-300';
       case 'inferring':
       case 'streaming': return 'text-cyan-300';

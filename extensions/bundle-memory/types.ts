@@ -4,6 +4,7 @@ import {
   DEFAULT_READ_BEFORE_WRITE_LIMITS,
   NATIVE_LOOKUP_ROUND_ALLOWANCE_TOKENS,
   defaultLookupReserveTokens,
+  v1OrdinaryAdmissionCap,
 } from './review-room.js';
 import type { Sequence } from '@animalabs/context-manager';
 import { resolveOrdinaryConnectors, type ResolvedOrdinaryConnectors } from './ordinary-connectors.js';
@@ -55,6 +56,7 @@ export {
   DEFAULT_NATIVE_SUFFIX_RESERVE_TOKENS,
   NATIVE_LOOKUP_ROUND_ALLOWANCE_TOKENS,
   defaultLookupReserveTokens,
+  v1OrdinaryAdmissionCap,
 };
 
 /**
@@ -108,7 +110,7 @@ export interface NativeReviewConfig {
    * figures are required together (positive integer milliseconds, the margin
    * below the TTL); without them that start stays withheld.
    *
-   * Below the 70% context start, one whole-window pass begins when the time
+   * Below the 80% context start, one whole-window pass begins when the time
    * since the last confirmed ordinary turn's last request began is at least
    * `cacheTtlMs - cacheTtlMarginMs` and less than `cacheTtlMs`, while
    * unreviewed rows exist. Confirmed: the agent framework's answered-request
@@ -129,7 +131,8 @@ export interface NativeReviewConfig {
    * Review instruction, nothing else. One start per turn: a pass that fails is not started again until
    * another ordinary turn has ended naturally. With no such turn in this
    * process (after a restart), or once the TTL has passed, nothing starts.
-   * The context-limit start is not affected by any of this.
+   * The context-limit start is not affected by any of this, but for the background one
+   * (v1Snapshot), which waits for such input too.
    *
    * An estimate, not a measurement: the Host does not know which prefix a
    * provider cached or when its TTL began. A wrong figure starts a paid
@@ -145,12 +148,12 @@ export interface NativeReviewConfig {
   /**
    * v1AutoStart with `cacheTtlMs` only: the early start. Both figures are
    * required together: a whole percent of the configured ordinary context
-   * limit (`v1EarlyStartPercent`, an integer from 1 to 69: below the 70%
+   * limit (`v1EarlyStartPercent`, an integer from 1 to 79: below the 80%
    * context start; 50 is half the limit) and an idle time (`v1EarlyIdleMs`,
    * positive integer milliseconds, below `cacheTtlMs`). The resolved config
    * carries the percent as the fraction `v1EarlyStartFraction` (percent / 100).
    *
-   * Below the 70% context start, one whole-window pass begins once the
+   * Below the 80% context start, one whole-window pass begins once the
    * measured ordinary request has reached the percent, the last confirmed
    * ordinary turn's answer ended at least the idle time ago, and that
    * turn's last request began less than `cacheTtlMs` ago (the cache TTL
@@ -171,7 +174,7 @@ export interface NativeReviewConfig {
    * its recorded uncertainty and is never sent again. The next pass may
    * begin after the next confirmed turn.
    *
-   * Not changed: the ordinary admission at floor(70%) and its pressure
+   * Not changed: the ordinary admission at floor(80%) and its pressure
    * episode, whose pass keeps the hold (a turn already waits for it); a
    * manual pass; what a credited pass covers and how the window moves.
    */
@@ -233,8 +236,17 @@ export interface NativeReviewConfig {
    *   after the pass read it is not overwritten, and a write whose result is unknown is never sent again.
    * - A credit that lands while a turn is alive moves the window only after that turn has ended: a
    *   compile of the same turn (a stream restart) keeps the window the turn began on.
-   * - A pressure episode (a held turn) ends the pass at its next effect, as it ends any early pass; a
-   *   write already sent is finished and reconciled, never repeated.
+   * - A turn the admission holds beside the pass (over 80%) waits for the pass to end; it does not end it.
+   *   Credited: the held turn opens the next window, after the last row the pass reviewed. Not credited:
+   *   the pressure episode starts its own pass, as if none had run.
+   *
+   * It also starts the Pressure Review in the background, with no idle time: after a confirmed ordinary
+   * turn (the cache TTL start's rule, with the same wait for input that turn is not known to have read)
+   * whose request reached 60% of the configured limit (V1_PRESSURE_START_FRACTION). One pass at a time: an
+   * Idle Review already running is that window's Review, and this start waits for its end. A pass that was
+   * not credited is started again only after a pause (one minute, doubled each time) and another such turn,
+   * at most v1PressureMaxAttempts times in one window; then the admission at 80% is what starts it. None starts
+   * while a credited pass's move is still to be made.
    *
    * Off unless set: without it an early pass is withdrawn by the first ordinary turn, as before.
    */
@@ -260,7 +272,15 @@ export interface NativeReviewConfig {
   /**
    * v1AutoStart only. A whole percent of the configured context limit, an
    * integer from 1 to 25 (10 is a tenth of the limit; the resolved config
-   * carries it as the fraction `v1CarryTurnsFraction`): the soft target for whole turns kept when a pressure
+   * carries it as the fraction `v1CarryTurnsFraction`): the soft target for whole turns the next window keeps.
+   *
+   * After a credited Review the next window opens with its Timeline record and the last 1-5 whole turns
+   * that Review read, so the conversation goes on word for word. They are reviewed already: no Review
+   * reads them as new and nothing counts them as unreviewed. The newest is kept up to
+   * V1_CARRY_TURNS_MAX_FRACTION of the limit, older ones only within the target, and none where they would
+   * leave too little room for the messages that wait (v1CarryStart, v1NextWindowStart).
+   *
+   * It is also the target when a pressure
    * episode's Review failed and the stretch through B is moved past as a
    * gap. The next window then starts at the oldest of the last 1-5 whole
    * turns before the held input instead of right after B, and the gap ends
@@ -521,10 +541,11 @@ export interface NativeReviewConfig {
    * Opt-in automatic start policy for the v1 window (default false; requires
    * `v1Window: true`). Without it the start rules above are unchanged. With
    * it a whole-window v1 pass (not manual, not bounded recovery) starts by
-   * itself on one reason only, approaching context limit: the assembled
+   * itself on one reason only, the Pressure Review: the assembled
    * ordinary request (system, tools and messages, as estimated) reaches the
-   * agreed split, 70% of the configured ordinary context limit
-   * (V1_CONTEXT_START_FRACTION; not configurable). No planning margin
+   * agreed split, 80% of the configured ordinary context limit
+   * (V1_CONTEXT_START_FRACTION; not configurable; with `v1Snapshot` it starts in the
+   * background at 60%). No planning margin
    * (`startHeadroomTokens`) or Review reserve is added to the request, and a
    * Review-only ceiling does not move the threshold; whether the pass fits
    * that ceiling is checked separately, as before. The legacy reserve and
@@ -561,9 +582,9 @@ export interface NativeReviewConfig {
    *
    * Ordinary admission (with an AF that asks a strategy's
    * `admitAssembledRequest`): an ordinary turn start measured over
-   * floor(70%) of the configured limit is refused before transport; AF parks
+   * floor(80%) of the configured limit is refused before transport; AF parks
    * it in its budget hold, with its wake kept, no error policy and no retry.
-   * Equal to floor(70%) fits. The first refusal captures boundary B: the end
+   * Equal to floor(80%) fits. The first refusal captures boundary B: the end
    * of the last complete unit holding the resident's own reply, before the
    * held incoming input. A bounded pressure episode then reviews the
    * assembled ordinary context from the anchor through B (the same private
@@ -604,7 +625,7 @@ export interface NativeReviewConfig {
    * unit does not pass the admission by itself, an unanswered tool call
    * runs to the window's end, or a write awaits reconciliation. The reasons
    * are `held-input-exceeds-room` and `held-input-exceeds-cap` as before; a
-   * row stored after such a stop makes recovery look once more. A recipe whose floor(70%) cap is not below that room
+   * row stored after such a stop makes recovery look once more. A recipe whose floor(80%) cap is not below that room
    * (contextBudgetTokens - maxTokens) is refused at load, and so is one whose
    * cap plus the suffix, output (at least the reply allowance) and lookup
    * reserves exceeds the Review ceiling (review-room.ts).
@@ -734,7 +755,7 @@ export interface ResolvedNativeReviewConfig {
   v1Snapshot?: true;
   /** v1Snapshot: a round of the pass is sent beside an ordinary turn alive (NativeReviewConfig.v1SnapshotBeside). */
   v1SnapshotBeside?: true;
-  /** v1AutoStart: whole turns kept after a failed pressure Review (NativeReviewConfig.v1CarryTurnsPercent / 100). */
+  /** v1AutoStart: whole turns the next window keeps, after a credited Review and after a failed pressure Review (NativeReviewConfig.v1CarryTurnsPercent / 100). */
   v1CarryTurnsFraction?: number;
   /** v1AutoStart: credited stretches and gaps are recorded in the timeline (NativeReviewConfig.v1Timeline). */
   v1Timeline?: true;
@@ -773,7 +794,10 @@ export interface ResolvedNativeReviewConfig {
   v1PressureMaxAttempts?: number;
 }
 
-/** The largest soft target for turns kept after a failed pressure Review (nativeReview.v1CarryTurnsPercent / 100). */
+/**
+ * The largest soft target for kept turns (nativeReview.v1CarryTurnsPercent / 100), and the most the newest one alone
+ * may be after a credited Review.
+ */
 export const V1_CARRY_TURNS_MAX_FRACTION = 0.25;
 
 /** Default bound on a v1 pass's ordinary-start hold (nativeReview.v1HoldTimeoutMs). */
@@ -781,26 +805,22 @@ export const DEFAULT_V1_HOLD_TIMEOUT_MS = 600_000;
 /**
  * nativeReview.v1AutoStart: the agreed ordinary/Review split. The pass starts
  * when the assembled ordinary request reaches this fraction of the configured
- * ordinary context limit (70%, leaving 30% for Review). Contract, not a knob.
+ * ordinary context limit (80%, leaving 20% for Review), and an ordinary turn
+ * over it waits for the pass (v1OrdinaryAdmissionCap). Contract, not a knob.
  */
-export const V1_CONTEXT_START_FRACTION = 0.7;
+export const V1_CONTEXT_START_FRACTION = 0.8;
+/**
+ * nativeReview.v1Snapshot: the Pressure Review starts in the background, beside ordinary turns, once a
+ * completed turn's request reached this fraction of the configured limit. A first value, not yet tuned.
+ */
+export const V1_PRESSURE_START_FRACTION = 0.6;
 /**
  * The largest whole percents inside the ranges of the two fraction options, for their integer forms
  * (nativeReview.v1EarlyStartPercent: below the context start; v1CarryTurnsPercent: at most
  * V1_CARRY_TURNS_MAX_FRACTION).
  */
-export const V1_EARLY_START_MAX_PERCENT = 69;
+export const V1_EARLY_START_MAX_PERCENT = 79;
 export const V1_CARRY_TURNS_MAX_PERCENT = 25;
-/**
- * nativeReview.v1AutoStart: the largest assembled ordinary request admitted to
- * transport, floor(70% x the configured ordinary limit), in exact integer
- * arithmetic (an estimate equal to it fits). The automatic start keeps its own
- * threshold, ceil(limit x V1_CONTEXT_START_FRACTION); every refused request is
- * at or over it.
- */
-export function v1OrdinaryAdmissionCap(configuredLimitTokens: number): number {
-  return Math.floor((configuredLimitTokens * 7) / 10);
-}
 /** AF's largest hold (PRIVATE_PASS_HOLD_MAX_TIMEOUT_MS, Node's timer range). */
 const MAX_V1_HOLD_TIMEOUT_MS = 2_147_483_647;
 
@@ -1784,6 +1804,12 @@ export interface PersistedBundleStrategyState {
    */
   v1Handoff?: PersistedV1Handoff | null;
   /**
+   * nativeReview.v1CarryTurnsPercent only: the window that stands opened with rows a Review had already credited,
+   * through this one (v1WindowMove.startSequence). Written in the same state write as its anchor and dropped with the
+   * next one. Absent: the window opened after everything its Timeline record covers.
+   */
+  v1CarriedThrough?: Sequence;
+  /**
    * nativeReview.v1Handoff only: the whole Timeline records the Reviews of this window and the next are given
    * (timeline-context.ts), written in the same state write as the credit: the newest complete one that ends
    * before the window that stood at that credit, what later stretches left in place of one (until their records
@@ -1844,8 +1870,13 @@ export type OwnerAdoptionRecord =
 
 /** A credited v1 window pass's owed move (PersistedBundleStrategyState.v1WindowMove). */
 export interface PersistedV1WindowMove {
-  /** The pass's credited boundary: the next window starts at the first row after it. */
+  /** The pass's credited boundary: the next window starts at the first row after it, or at `startSequence`. */
   throughSequence: Sequence;
+  /**
+   * nativeReview.v1CarryTurnsPercent: the first row the next window keeps, at or before `throughSequence`: the last
+   * whole turns the pass reviewed. Absent (and in state an earlier Host wrote): none is kept.
+   */
+  startSequence?: Sequence;
   /** nativeReview.v1Handoff: the handoff that pass's final decision returned, for the window the move opens. */
   handoff?: string;
   /**

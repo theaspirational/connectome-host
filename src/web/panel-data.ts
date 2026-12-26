@@ -19,6 +19,8 @@ import {
 } from '../tool-lifecycle-config.js';
 import { effectiveContextBudgetTokens, effectiveMaxTokens } from '../recipe-fit.js';
 import { hostUpdate } from '../update/update.js';
+import { reviewWaitOf } from '../review-wait.js';
+import type { AgentBudgetHold } from './agent-activity.js';
 
 export interface PanelAppRef {
   framework: AgentFramework;
@@ -746,6 +748,10 @@ export function buildHealthSnapshot(app: PanelAppRef): Record<string, unknown> {
     throw new PanelError('framework lacks healthSnapshot()', 501);
   }
   const snapshot = fw.healthSnapshot();
+  // budgetHold.memoryReview: the held turn waits for a Memory Review that runs now.
+  for (const entry of (Array.isArray(snapshot.agents) ? snapshot.agents : []) as Array<{ name: string; budgetHold?: AgentBudgetHold | null }>) {
+    if (entry.budgetHold && reviewWaitOf(app.framework, entry.name)?.state === 'running') entry.budgetHold.memoryReview = true;
+  }
   // readFailures, when a read threw: by agent, then by section, what it threw
   // (its message cut to 300 code points, or a fixed text when it has none).
   // That agent is left out of the section, as one with nothing to report is.

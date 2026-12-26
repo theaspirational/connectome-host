@@ -125,7 +125,8 @@ async function until(done: () => boolean, what: string, each: () => void = () =>
 async function boot(nativeReview: Record<string, unknown> = {}) {
   const coordinator = new BundleMemoryCoordinator(resolveBundleMemoryConfig({
     bundlePath: bundle, dnaSha256: readDnaManifest(bundle).sha256, gitPublication: true, readBeforeWrite: { enabled: true },
-    nativeReview: { enabled: true, v1Window: true, v1AutoStart: true, v1Timeline: true, lookupReserveTokens: 0, ...nativeReview } }));
+    nativeReview: { enabled: true, v1Window: true, v1AutoStart: true, v1Timeline: true, lookupReserveTokens: 0,
+      reviewCeilingTokens: 100_000, ...nativeReview } }));
   const strategy = new BundleMemoryStrategy(coordinator, MODEL, () => Date.now() + clock);
   let opened = 0;
   const module = new BundleMemoryModule(coordinator, () => { opened++; return reviewClient(coordinator); });
@@ -150,7 +151,7 @@ async function boot(nativeReview: Record<string, unknown> = {}) {
   const fw = await AgentFramework.create({
     storePath: join(root, 'store'), membrane, maintenanceIntervalMs: 10, modules: [module, inbox],
     errorPolicy: { maxRetries: 0, onInferenceError: (e: Error) => { errors.push(e.message); return { retry: false as const }; } },
-    agents: [{ ...buildFrameworkAgentConfig(recipe, AGENT, MODEL, strategy), contextBudgetTokens: 100_000 }] });
+    agents: [{ ...buildFrameworkAgentConfig(recipe, AGENT, MODEL, strategy), contextBudgetTokens: 87_500, maxTokens: 4_000 }] });
   module.setFramework(fw);
   let stopped = false;
   open.push(async () => { if (!stopped) { stopped = true; await fw.stop(); } });

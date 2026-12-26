@@ -153,7 +153,9 @@ bun /abs/path/to/connectome-host/src/index.ts ./recipe.json
 Memory Review runs by itself as the native pass in the v1 window
 (`nativeReview` with `enabled`, `v1Window` and `v1AutoStart` all `true`, and
 `readBeforeWrite.enabled: true`): the pass starts when the assembled ordinary
-request reaches 70% of the configured context limit, and, with the idle
+request reaches 80% of the configured context limit (the Pressure Review; the
+message that meets it waits for the pass), with `v1Snapshot` already at 60%, in
+the background, beside ordinary turns, and, with the idle
 options, while the conversation is idle. The request is measured as the
 provider's reported input for the last ordinary call plus context-manager's
 estimate of what follows it, or, where that reading can't be used, as
@@ -354,9 +356,9 @@ rules, the content format, the timeline record, lookup results, corrections,
 the Gap Review lines and source, and the compaction note) has a key, and so do
 the texts the agent itself reads from the Host: the headings of the memory
 pack (`dnaPreamble`, `corePreamble`), the note before the latest timeline
-record (`latestTimelineEntry`, `latestTimelineNewer`), the note after messages
-that did not fit (`skipNote`), the sentence both notes add where the agent has
-the history search (`historySearch`) and the automatic wake (`handoffWake`). A
+record (`latestTimelineEntry`, `latestTimelineNewer`, `latestTimelineKept`),
+the note after messages that did not fit (`skipNote`), the sentence both notes add
+where the agent has the history search (`historySearch`) and the automatic wake (`handoffWake`). A
 recipe may give its own wording for any of them under
 `extensions["bundle-memory"].config.prompts`, nested by the dots in the key. To see every key with the Host's text:
 

@@ -63,9 +63,18 @@ export function effectiveNativeOutputReserveTokens(configured: number | undefine
   return Math.max(configured ?? 0, requestAllowance ?? configured ?? DEFAULT_NATIVE_OUTPUT_RESERVE_TOKENS);
 }
 
+/**
+ * nativeReview.v1AutoStart: the largest assembled ordinary request admitted to transport,
+ * floor(80% x the configured ordinary limit), in exact integer arithmetic (an estimate equal to it fits). The
+ * automatic start keeps its own threshold, ceil(limit x V1_CONTEXT_START_FRACTION); every refused request is at or over it.
+ */
+export function v1OrdinaryAdmissionCap(configuredLimitTokens: number): number {
+  return Math.floor((configuredLimitTokens * 8) / 10);
+}
+
 export interface V1ReviewRoomFigures {
   configuredLimitTokens: number;
-  /** floor(70% x the configured limit): the largest ordinary request v1 admission lets through. */
+  /** floor(80% x the configured limit): the largest ordinary request v1 admission lets through. */
   admissionCapTokens: number;
   suffixReserveTokens: number;
   /** Effective: the larger of the configured reserve and the reply allowance. */
@@ -89,7 +98,7 @@ export interface V1ReviewRoomFigures {
  * reply allowance, lookup), fit the effective local Review ceiling? The
  * runtime refuses a first round over the ceiling and drops trailing units
  * (or records a gap) where the lookup reserve does not fit, so a recipe
- * over it cannot review its own 70% window whole.
+ * over it cannot review its own 80% window whole.
  */
 export function v1ReviewRoom(input: {
   configuredLimitTokens: number;
@@ -99,7 +108,7 @@ export function v1ReviewRoom(input: {
   outputReserveTokens?: number;
   reviewCeilingTokens?: number;
 }): V1ReviewRoomFigures {
-  const admissionCapTokens = Math.floor((input.configuredLimitTokens * 7) / 10);
+  const admissionCapTokens = v1OrdinaryAdmissionCap(input.configuredLimitTokens);
   const outputReserveTokens = effectiveNativeOutputReserveTokens(input.outputReserveTokens, input.maxTokens);
   const requiredTokens = admissionCapTokens + input.suffixReserveTokens + outputReserveTokens + input.lookupReserveTokens;
   const ceilingTokens = input.reviewCeilingTokens ?? input.configuredLimitTokens;

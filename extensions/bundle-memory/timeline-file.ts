@@ -18,7 +18,8 @@ import { createHash } from 'node:crypto';
 import { isIsoPageDate } from './frontmatter-dates.js';
 import type { ReviewWriteTrigger } from './write-origin.js';
 
-export const TIMELINE_FILE_KINDS = ['idle', 'full', 'gap', 'manual', 'review'] as const;
+/** `full` is the name `pressure` had before: no new page has it, and a page that does is still this stretch's page. */
+export const TIMELINE_FILE_KINDS = ['idle', 'pressure', 'full', 'gap', 'manual', 'review'] as const;
 export type TimelineFileKind = typeof TIMELINE_FILE_KINDS[number];
 
 /** The concept type of every page the Host writes; the bundle must declare it (timelineTypeFault). */
@@ -44,7 +45,7 @@ export function timelineTypeFault(declared: readonly string[] | null): 'timeline
   return declared?.includes(TIMELINE_CONCEPT_TYPE) ? null : 'timeline-type-undeclared';
 }
 
-/** What started the pass, as the page's kind: the three idle starts are one kind. */
+/** What started the pass, as the page's kind: the three idle starts are one kind; the full context is the Pressure Review. */
 export function timelineFileKind(trigger: ReviewWriteTrigger): TimelineFileKind {
   switch (trigger) {
     case 'early':
@@ -52,7 +53,7 @@ export function timelineFileKind(trigger: ReviewWriteTrigger): TimelineFileKind 
     case 'quiet':
       return 'idle';
     case 'context-full':
-      return 'full';
+      return 'pressure';
     case 'gap':
       return 'gap';
     case 'manual':

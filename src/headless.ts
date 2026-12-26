@@ -50,6 +50,7 @@ import { SELF_RESTART_EXIT_CODE, selfRestart } from './self-restart.js';
 import { RESTART_EXIT_CODE } from './update/contract.js';
 import { hostUpdate } from './update/update.js';
 import { traceFollower } from './piped-turns.js';
+import { createReviewWaits } from './review-wait.js';
 import { corrIdOf, providerWaitIpc } from './provider-wait-ipc.js';
 import {
   PANEL_OPS_THAT_CHANGE_THE_SESSION, operatorWorkRunning, refusedWhileSwitchQuiesced, refusedWhileSwitching, switchLeftForStop,
@@ -581,6 +582,7 @@ export async function runHeadless(
   let silentStream = false;
 
   const idleTrace = (event: unknown): void => {
+    reviewWaits.onTrace(traced, event as { type: string; agentName?: unknown });
     const t = (event as { type?: string }).type;
     const agentName = (event as { agentName?: string }).agentName;
 
@@ -621,6 +623,7 @@ export async function runHeadless(
   let processing: ProcessingFollow | null = idleStopEnabled ? (app.bootTraces?.processing ?? followProcessing(traced)) : null;
   const forwarding = traceFollower(forwardTrace, { replay: true });
   const idling = traceFollower(idleTrace);
+  const reviewWaits = createReviewWaits(emit);
   // The hold stays subscribed to the boot framework, so its traces stop
   // here once a session switch replaces that framework. The idle follower
   // takes it too, so a turn the framework ran before this sink existed ends

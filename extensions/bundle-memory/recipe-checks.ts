@@ -9,7 +9,7 @@
 
 import type { RecipeValidatorContext } from './host-api.js';
 import {
-  DEFAULT_NATIVE_SUFFIX_RESERVE_TOKENS, DEFAULT_READ_BEFORE_WRITE_LIMITS, defaultLookupReserveTokens, v1ReviewRoom,
+  DEFAULT_NATIVE_SUFFIX_RESERVE_TOKENS, DEFAULT_READ_BEFORE_WRITE_LIMITS, defaultLookupReserveTokens, v1OrdinaryAdmissionCap, v1ReviewRoom,
 } from './review-room.js';
 
 /**
@@ -71,7 +71,7 @@ interface RoomFigures {
 /**
  * Bundle Memory v1 automatic start (nativeReview enabled, v1Window and
  * v1AutoStart all true) holds an ordinary turn once its assembled request is
- * over floor(70% x agent.contextBudgetTokens) (v1OrdinaryAdmissionCap). That
+ * over floor(80% x agent.contextBudgetTokens) (v1OrdinaryAdmissionCap). That
  * hold is only reached if the request still fits the ordinary room left
  * beside the reply, contextBudgetTokens - maxTokens; where the cap is not
  * below that room, an ordinary over-budget select is refused before the
@@ -85,11 +85,11 @@ export function refuseV1AdmissionCapOverOrdinaryRoom({ budget, maxTokens, config
   const native = config.nativeReview as Record<string, unknown> | undefined;
   const v1Auto = native?.enabled === true && native.v1Window === true && native.v1AutoStart === true;
   if (!v1Auto) return;
-  const cap = Math.floor((budget * 7) / 10);
+  const cap = v1OrdinaryAdmissionCap(budget);
   const room = budget - maxTokens;
   if (cap >= room) {
     throw new Error(
-      `Recipe bundle-memory nativeReview.v1AutoStart: the v1 admission cap ${cap} (70% of agent.contextBudgetTokens ${budget}) ` +
+      `Recipe bundle-memory nativeReview.v1AutoStart: the v1 admission cap ${cap} (80% of agent.contextBudgetTokens ${budget}) ` +
       `is not below the ordinary room ${room} (agent.contextBudgetTokens ${budget} - agent.maxTokens ${maxTokens}), ` +
       'so an over-budget ordinary turn would be refused before the v1 admission could hold it. ' +
       'Raise contextBudgetTokens or lower maxTokens until the cap is below the room.',
@@ -103,7 +103,7 @@ const plainTokenFigure = (value: unknown): value is number =>
 
 /**
  * Bundle Memory v1 automatic start: the Review of a window at the ordinary
- * admission cap, floor(70% x agent.contextBudgetTokens), must fit the
+ * admission cap, floor(80% x agent.contextBudgetTokens), must fit the
  * effective local Review ceiling with every reserve the pass holds:
  *
  *   cap + suffix reserve + output reserve + lookup reserve <= Review ceiling
@@ -166,7 +166,7 @@ export function refuseV1ReviewRoomOverCeiling({ budget, maxTokens, config }: Roo
   if (room.fits) return;
   throw new Error(
     `Recipe bundle-memory nativeReview.v1AutoStart: the v1 admission cap ${room.admissionCapTokens} ` +
-    `(70% of agent.contextBudgetTokens ${budget}) + suffix reserve ${room.suffixReserveTokens} ` +
+    `(80% of agent.contextBudgetTokens ${budget}) + suffix reserve ${room.suffixReserveTokens} ` +
     `(nativeReview.suffixReserveTokens${suffix === undefined ? ' default' : ''}) + output reserve ${room.outputReserveTokens} ` +
     `(the larger of nativeReview.outputReserveTokens ${output ?? 'unset'} and the request's reply allowance ` +
     `agent.maxTokens ${maxTokens}) + lookup reserve ${room.lookupReserveTokens} ` +

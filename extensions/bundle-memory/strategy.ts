@@ -67,7 +67,9 @@ import type {
 import {
   DEFAULT_V1_HOLD_TIMEOUT_MS,
   V1_GAP_REASONS,
+  V1_CARRY_TURNS_MAX_FRACTION,
   V1_CONTEXT_START_FRACTION,
+  V1_PRESSURE_START_FRACTION,
   V1_TIMELINE_MAX_OWED_BYTES,
   V1_TIMELINE_MAX_OWED_ENTRIES,
   resolveV1PressureMaxAttempts,
@@ -309,7 +311,7 @@ export interface OrdinaryAdmissionRecord {
    * messages after it.
    */
   actualTokens: number;
-  /** floor(70%) of the configured limit; absent without a configured limit (admitted, no cap). */
+  /** floor(80%) of the configured limit; absent without a configured limit (admitted, no cap). */
   capTokens?: number;
   configuredLimitTokens?: number;
   /** Present only when a provider reading measured the request (the estimate is then `estimateTokens`). */
@@ -371,7 +373,7 @@ interface V1PressureEpisode {
   stall?: V1StallCause;
   /**
    * What the episode was held against: absent for the assembled admission
-   * cap (70% of the configured limit); `ordinary-room` when an ordinary
+   * cap (80% of the configured limit); `ordinary-room` when an ordinary
    * select met a window over the usable budget with no safe reviewed cut
    * before the admission ran (`cap` is then that usable budget).
    */
@@ -436,7 +438,7 @@ export const V1_BESIDE_DEFER_WAIT_MS = 1_000;
  * written while ordinary turns went on (prompts.latestTimelineNewer).
  */
 export const V1_HANDOFF_NOTE_NEWER = DEFAULT_REVIEW_PROMPTS.text('latestTimelineNewer');
-/** The most whole turns kept after a failed pressure Review (v1CarryThrough). */
+/** The most whole turns the next window keeps (v1CarryStart, v1CarryThrough). */
 const V1_CARRY_MAX_TURNS = 5;
 /**
  * Room left beside kept turns for what the released start adds after they are chosen: AF's own stored note
@@ -491,7 +493,7 @@ export interface NativeReviewAssessment {
   reason: string;
   /**
    * Why a due pass began: the start threshold (under v1AutoStart, the
-   * assembled ordinary request reaching 70% of the configured ordinary
+   * assembled ordinary request reaching 80% of the configured ordinary
    * limit), the configured idle delay, a bounded source, or a manual request.
    */
   trigger?: 'pressure' | 'idle' | 'recovery' | 'manual';
@@ -501,7 +503,7 @@ export interface NativeReviewAssessment {
    */
   idleStart?: V1IdleStartFact;
   /**
-   * v1AutoStart: 70% of the configured ordinary limit; the assembled ordinary
+   * v1AutoStart: 80% of the configured ordinary limit; the assembled ordinary
    * request (prefixTokens, no margin or reserve added) starts the pass at it.
    */
   contextStartTokens?: number;
@@ -917,7 +919,8 @@ export function storedStateFault(raw: PersistedBundleStrategyState, currentSeque
   if (!validV1Pressure(raw.v1Pressure, currentSequence) || !validV1Gaps(raw.v1Gaps, currentSequence))
     return 'Invalid stored v1 pressure episode or gap record';
   // An owed v1 move is never past the credit it was saved with.
-  if (!validV1WindowMove(raw.v1WindowMove, raw.reviewedThroughSequence))
+  if (!validV1WindowMove(raw.v1WindowMove, raw.reviewedThroughSequence) ||
+      (raw.v1CarriedThrough !== undefined && !seqOk(raw.v1CarriedThrough, raw.reviewedThroughSequence)))
     return 'Invalid stored v1 window move';
   if (!validV1Handoff(raw.v1Handoff, currentSequence))
     return 'Invalid stored v1 window handoff';
@@ -1021,6 +1024,8 @@ export class BundleMemoryStrategy implements ContextStrategy {
   private lastStrategyCtx: StrategyContext | null = null;
   private lastUsableBudget: number | null = null;
   private lastActivityAt: number | null = null;
+  /** v1Snapshot: background Pressure Reviews of the window at `anchor` that were not credited, and when the next may start. */
+  private v1PressureFailed: { anchor: Sequence; count: number; notBefore: number } | null = null;
   /** v1IdleReview.quietAfterMs: when the last quiet start began, in this process (a restart forgets it). */
   private v1LastQuietStartAt: number | null = null;
   private state!: PersistedBundleStrategyState;
@@ -1250,6 +1255,17 @@ export class BundleMemoryStrategy implements ContextStrategy {
     return { state, cacheWindow, text: idleReviewStatusText(cacheWindow, state, this.v1TimelinePageMissing) };
   }
 
+  /**
+   * For the Host's terminal, log and status: what a turn the admission holds waits for (src/review-wait.ts). Null when
+   * none is held here. Read-only and in process, like the line above.
+   */
+  getV1ReviewWait(): { state: 'running' | 'held' } | { state: 'blocked'; cause: string } | null {
+    const pressure = this.admissionPressure;
+    if (!pressure?.parkedHere) return null;
+    if (pressure.stop) return { state: 'blocked', cause: pressure.stop };
+    return { state: this.activeReviewPromise && this.activeReviewMode === 'native' ? 'running' : 'held' };
+  }
+
   /** Bound only by the fresh Host headless Pilot, never by startup history. */
   bindPilotReviewAdmission(ready: () => boolean, send: <T>(send: () => Promise<T>) => Promise<T>): void {
     if (!this.config.nativeReview.pilotItinerary) return;
@@ -1391,6 +1407,7 @@ export class BundleMemoryStrategy implements ContextStrategy {
     this.v1SentRequest = null;
     this.v1OpenStream = null;
     this.v1LastOrdinaryCall = null;
+    this.v1PressureFailed = null;
     this.admissionPressure = null;
     this.v1HandoffWakeSettled = null;
     this.v1HandoffWakeTaken = null;
@@ -1560,11 +1577,13 @@ export class BundleMemoryStrategy implements ContextStrategy {
     const confirmedEffects: PersistedV1ConfirmedEffects | undefined = saved.confirmedEffects
       ? { ...saved.confirmedEffects }
       : undefined;
+    // The window moved already and kept turns through B (v1CarriedThrough): its first start decides, and nothing is moved again.
+    const moved = saved.moveThrough === undefined && saved.boundary !== null && (this.state.v1CarriedThrough ?? -1) >= saved.boundary;
     this.admissionPressure = {
       actual: saved.actualTokens, cap: saved.capTokens, limit: saved.limitTokens, attempts: saved.attempts,
       boundary: saved.boundary, startedAt: saved.startedAt,
-      recompile: saved.moveThrough !== undefined, reheld: false, recovering: false,
-      ...(saved.moveThrough !== undefined ? { settled: 'credited' as const } : {}),
+      recompile: saved.moveThrough !== undefined || moved, reheld: false, recovering: false,
+      ...(saved.moveThrough !== undefined || moved ? { settled: 'credited' as const } : {}),
       ...(confirmedEffects ? { confirmedEffects } : {}),
     };
     if (saved.moveThrough !== undefined) {
@@ -1721,7 +1740,36 @@ export class BundleMemoryStrategy implements ContextStrategy {
     });
     if (!cut.ok) return refused(cut.blocker);
     this.v1RollBlocker = null;
-    return next.sequence;
+    return this.v1CarriedStart(store, activeMessages, usableBudget, reviewedThrough) ?? next.sequence;
+  }
+
+  /**
+   * v1CarryTurnsPercent: the start of the next window where the owed move keeps the last turns its Review read
+   * (v1CarryStart), or null: it keeps none, that row is no safe coherent cut now, or a request with them, the note
+   * that opens the window and everything stored since would not pass the ordinary admission. A new message
+   * never waits for room that kept turns take.
+   */
+  private v1CarriedStart(
+    store: MessageStoreView, activeMessages: readonly StoredMessage[], usableBudget: number, reviewedThrough: Sequence,
+  ): Sequence | null {
+    const owed = this.state.v1WindowMove;
+    const start = owed?.startSequence;
+    if (owed == null || start === undefined || owed.throughSequence !== reviewedThrough || start <= this.state.anchor) return null;
+    const limit = this.coordinator.getConfiguredContextLimitTokens();
+    if (limit === null) return null;
+    // Before this process assembled a request, the pack stands for what one holds beside its rows (as in v1HandoffOpens).
+    // Where that is too little, the admission holds the start and the window moves past the kept turns too.
+    const beside = this.v1RequestBeside ?? this.nativeRequestEstimator({ system: this.coordinator.pack(), messages: [] });
+    const cut = checkCutAt(activeMessages, start, {
+      reviewedThroughSequence: reviewedThrough,
+      usableBudgetTokens: usableBudget,
+      estimateTokens: (m: StoredMessage) => store.estimateTokens(m),
+      uncertainSequences: this.effectiveUncertainSequences(store, activeMessages),
+    });
+    if (!cut.ok) return null;
+    const kept = activeMessages.filter((m) => m.sequence >= start).reduce((sum, m) => sum + store.estimateTokens(m), 0);
+    const note = owed.handoff !== undefined ? this.v1NoteTokens(this.v1HandoffNoteText(owed.handoff, 'kept')) : 0;
+    return beside + kept + note + V1_CARRY_RELEASE_RESERVE_TOKENS <= v1OrdinaryAdmissionCap(limit) ? start : null;
   }
 
   /**
@@ -2022,6 +2070,31 @@ export class BundleMemoryStrategy implements ContextStrategy {
   }
 
   /**
+   * v1Snapshot: whether the Pressure Review starts in the background now: the last confirmed ordinary
+   * turn of this window has ended, its request (`measuredTokens`, v1Measure) reached the start fraction,
+   * and the window holds no input that turn is not known to have read (the pass would credit it, and the
+   * next window would open without it). No idle time is waited for. Not while a credited pass's move is
+   * still to be made: the next ordinary start opens that window. A pass that was not credited waits as a
+   * pressure episode's next attempt does, at most as many in one window as one episode has.
+   */
+  private v1PressureStartDue(measuredTokens: number | undefined): boolean {
+    if (this.config.nativeReview.v1Snapshot !== true || measuredTokens === undefined) return false;
+    const limit = this.coordinator.getConfiguredContextLimitTokens();
+    if (limit === null || measuredTokens < Math.ceil(limit * V1_PRESSURE_START_FRACTION)) return false;
+    const call = this.v1LastOrdinaryCall;
+    if (!call || call.anchor !== this.state.anchor || call.branch !== (this.branch ?? '') || this.v1WindowBoundary !== null) return false;
+    const failed = this.v1PressureFailed;
+    if (failed?.anchor === this.state.anchor &&
+        (failed.count >= this.v1PressureMaxAttempts || this.now() < failed.notBefore)) return false;
+    return !this.v1InputWaiting(call, 'context');
+  }
+
+  /** The pause after an attempt that failed: doubles with each, capped. */
+  private v1RetryPause(attempts: number): number {
+    return Math.min(NATIVE_DECLINE_RETRY_MAX_MS, NATIVE_DECLINE_RETRY_BASE_MS * 2 ** (attempts - 1));
+  }
+
+  /**
    * Whether the window holds a row that the confirmed turn is not known to
    * have read or written. Every row of the window must be one of:
    * - a row AF's receipt names as carried whole by that turn's opening
@@ -2055,7 +2128,7 @@ export class BundleMemoryStrategy implements ContextStrategy {
    */
   private v1InputWaiting(call: {
     through: Sequence; end: Sequence; read: ReadonlyMap<string, string>; notices: ReadonlyMap<string, string>; waitLogged?: true;
-  }, start: 'cache TTL' | 'early'): boolean {
+  }, start: 'cache TTL' | 'early' | 'context'): boolean {
     const held = (by: string): true => {
       if (!call.waitLogged) {
         call.waitLogged = true;
@@ -2252,7 +2325,8 @@ export class BundleMemoryStrategy implements ContextStrategy {
     // margin; otherwise the same backlog below the context start is not
     // assessed again.
     if (!this.config.nativeReview.v1AutoStart) return this.nativeIdleElapsed();
-    return this.v1TtlStart() === 'cache-ttl-due' || this.v1EarlyStartDue(this.lastNativeAssessment.prefixTokens) ||
+    const measured = this.lastNativeAssessment.prefixTokens;
+    return this.v1PressureStartDue(measured) || this.v1TtlStart() === 'cache-ttl-due' || this.v1EarlyStartDue(measured) ||
       this.v1QuietStartDue();
   }
 
@@ -2495,7 +2569,7 @@ export class BundleMemoryStrategy implements ContextStrategy {
    * The held input cannot be carried by any window (held-input-exceeds-room,
    * held-input-exceeds-cap), so the turn would stay held for good. Instead
    * the next window starts at the longest suffix of whole units that the
-   * ordinary admission takes (its 70% cap less what an assembled request
+   * ordinary admission takes (its 80% cap less what an assembled request
    * holds beside the rows: system pack, tools, the note; at least the newest
    * unit), and the older held input is moved past as a recorded gap: no
    * Review reads it, no credit is given, nothing is deleted. No other limit
@@ -2694,11 +2768,13 @@ export class BundleMemoryStrategy implements ContextStrategy {
    * or the handoff of the Review that closed the window before it (v1WithHandoff), under one note
    * (prompts.latestTimelineEntry). `asOfBoundary` (v1Snapshot): the record was written while ordinary turns went on,
    * so the rows after the note were stored after the point Memory Review read to, and win over it
-   * (prompts.latestTimelineNewer).
+   * (prompts.latestTimelineNewer). `kept`: the window begins with turns the record covers (v1CarriedThrough), so only
+   * what follows them is newer (prompts.latestTimelineKept).
    */
-  private v1HandoffNoteText(handoff: string, asOfBoundary = false): string {
+  private v1HandoffNoteText(handoff: string, rows?: 'newer' | 'kept'): string {
     const p = this.coordinator.reviewPrompts;
-    return p.text('latestTimelineEntry', { history: this.v1HistoryHint() }) + (asOfBoundary ? ` ${p.text('latestTimelineNewer')}` : '') + ']\n\n' + handoff;
+    return p.text('latestTimelineEntry', { history: this.v1HistoryHint() }) +
+      (rows ? ` ${p.text(rows === 'kept' ? 'latestTimelineKept' : 'latestTimelineNewer')}` : '') + ']\n\n' + handoff;
   }
 
   /**
@@ -2712,8 +2788,10 @@ export class BundleMemoryStrategy implements ContextStrategy {
     const cfg = this.config.nativeReview;
     const entry = cfg.v1LatestTimelineEntry && outcome.timelineEntry !== undefined;
     const text = entry ? outcome.timelineEntry : cfg.v1Handoff ? outcome.handoff : undefined;
+    const start = this.v1CarryStart(outcome.reviewedThroughSequence);
     return {
       throughSequence: outcome.reviewedThroughSequence,
+      ...(start !== null ? { startSequence: start } : {}),
       ...(text !== undefined ? { handoff: text } : {}),
       ...(text !== undefined && snapshot ? { asOfBoundary: true as const } : {}),
       ...(entry ? { entry: true as const } : {}),
@@ -2733,12 +2811,20 @@ export class BundleMemoryStrategy implements ContextStrategy {
       console.warn(`[bundle-memory] Memory Review through sequence ${record.throughSequence} gave no usable Timeline record` +
         `${record.text.trim() !== '' ? '; its summary does not stand in for one' : ' and no summary'}: the window after it is not reviewed until the Host has recovered it`);
     }
-    return { v1TimelineRecords: keepTimelineRecords(prev.v1TimelineRecords ?? undefined, prev.anchor, record, this.v1OpenGapStarts()) };
+    return { v1TimelineRecords: keepTimelineRecords(prev.v1TimelineRecords ?? undefined, this.v1OpensAt(prev), record, this.v1OpenGapStarts()) };
+  }
+
+  /**
+   * Where the stretch of the window that stands begins: its anchor, or, where it opened with turns its Timeline
+   * record covers (v1CarriedThrough), the first sequence after them.
+   */
+  private v1OpensAt(state = this.state): Sequence {
+    return Math.max(state.anchor, (state.v1CarriedThrough ?? -1) + 1);
   }
 
   /** nativeReview.v1Handoff: what precedes the window that stands now (precedingTimeline). */
   private v1Preceding(ctx: StrategyContext): ReturnType<typeof precedingTimeline> {
-    return precedingTimeline(this.v1BeforeRow(ctx, this.state.anchor));
+    return precedingTimeline(this.v1BeforeRow(ctx, this.v1OpensAt()));
   }
 
   /** What is kept about the rows before `before`, the start of the window that stands or a later row. */
@@ -2747,7 +2833,7 @@ export class BundleMemoryStrategy implements ContextStrategy {
     return {
       rowsBefore: this.v1Rows(ctx.messageStore.getAll()).filter((m) => m.sequence < before).map((m) => m.sequence),
       records: this.state.v1TimelineRecords ?? [],
-      ...(opening && opening.anchor === this.state.anchor && before === opening.anchor ? { opening } : {}),
+      ...(opening && opening.anchor === this.state.anchor && before === this.v1OpensAt() ? { opening } : {}),
       gaps: this.state.v1Gaps ?? [],
       entries: () => (this.config.nativeReview.v1Timeline && !this.v1TimelineOff ? this.v1LateEntries() : []),
       reviewedThroughSequence: this.state.reviewedThroughSequence,
@@ -2762,7 +2848,7 @@ export class BundleMemoryStrategy implements ContextStrategy {
 
   /** The start of the window that stands, or of the one an owed move starts. */
   private v1WindowStart(): Sequence {
-    return Math.max(this.state.anchor, (this.state.v1WindowMove?.throughSequence ?? -1) + 1);
+    return Math.max(this.v1OpensAt(), (this.state.v1WindowMove?.throughSequence ?? -1) + 1);
   }
 
   /**
@@ -2919,7 +3005,7 @@ export class BundleMemoryStrategy implements ContextStrategy {
     const others = (tries ?? []).filter((one) => one.throughSequence !== target.throughSequence);
     const left = (wrote ?? []).filter((through) => through !== target.throughSequence);
     return {
-      v1TimelineRecords: recoverTimelineRecords(this.state.v1TimelineRecords ?? undefined, this.state.anchor, {
+      v1TimelineRecords: recoverTimelineRecords(this.state.v1TimelineRecords ?? undefined, this.v1OpensAt(), {
         throughSequence: target.throughSequence, text: text ?? summary.trim(),
         ...(text === null ? { summaryOnly: true as const } : {}), ...page,
       }, this.v1OpenGapStarts(target.throughSequence)),
@@ -2980,7 +3066,8 @@ export class BundleMemoryStrategy implements ContextStrategy {
       const kept = activeMessages.filter((m) => m.sequence >= start).reduce((sum, m) => sum + store.estimateTokens(m), 0);
       const beside = this.v1RequestBeside ??
         this.nativeRequestEstimator({ system: this.coordinator.pack(), messages: [] });
-      return beside + kept + this.v1NoteTokens(this.v1HandoffNoteText(owed.handoff, owed.asOfBoundary === true)) <=
+      const rows = start <= owed.throughSequence ? 'kept' : owed.asOfBoundary === true ? 'newer' : undefined;
+      return beside + kept + this.v1NoteTokens(this.v1HandoffNoteText(owed.handoff, rows)) <=
         v1OrdinaryAdmissionCap(limit);
     } catch {
       return false;
@@ -3023,7 +3110,8 @@ export class BundleMemoryStrategy implements ContextStrategy {
     const handoff = this.state.v1Handoff;
     if (!this.v1Auto || !this.config.nativeReview.v1Handoff || !handoff || handoff.anchor !== this.state.anchor ||
         entries.length === 0) return entries;
-    const text = this.v1HandoffNoteText(handoff.text, handoff.asOfBoundary === true);
+    const text = this.v1HandoffNoteText(handoff.text,
+      this.state.v1CarriedThrough !== undefined ? 'kept' : handoff.asOfBoundary === true ? 'newer' : undefined);
     return [
       { index: 0, participant: 'user', content: [{ type: 'text', text }] },
       ...entries.map((entry) => ({ ...entry, index: entry.index + 1 })),
@@ -3057,25 +3145,8 @@ export class BundleMemoryStrategy implements ContextStrategy {
     if (fraction === undefined || !ctx) return null;
     try {
       const store = ctx.messageStore;
-      const rows = this.v1Rows(store.getAll().filter((m) => m.sequence >= this.state.anchor));
-      const units = buildAtomicUnits(rows, (m) => store.estimateTokens(m), this.effectiveUncertainSequences(store, rows));
-      const own = this.coordinator.getAgentName();
-      const injected = (m: StoredMessage) =>
-        (m.metadata as Record<string, unknown> | undefined)?.contextInjection !== undefined;
-      const kind = (i: number): 'action' | 'reply' | 'input' | 'injection' => {
-        const unit = units[i]!;
-        const slice = rows.slice(unit.startIdx, unit.endIdx + 1);
-        if (slice.some((m) => getToolUseIds(m).length > 0 || getToolResultIds(m).length > 0)) return 'action';
-        // A stored context injection is not a reply, whoever it names (v1HeldBoundary), and not incoming
-        // input either: the resident's own next step may follow it.
-        if (slice.every(injected)) return 'injection';
-        return slice.some((m) => m.participant === own && !injected(m)) ? 'reply' : 'input';
-      };
-      /** The nearest unit from `i` in direction `step` that is not an injection; -1 when there is none. */
-      const beyond = (i: number, step: 1 | -1): number => {
-        for (let j = i + step; j >= 0 && j < units.length; j += step) if (kind(j) !== 'injection') return j;
-        return -1;
-      };
+      const turns = this.v1TurnUnits(store);
+      const { rows, units, kind, beyond } = turns;
       const last = units.findIndex((unit) => unit.endSeq === boundary);
       if (last < 0 || kind(last) !== 'reply') return null;
       // The reply must be final: what follows it is incoming input, never the resident's own next step.
@@ -3092,27 +3163,85 @@ export class BundleMemoryStrategy implements ContextStrategy {
       const hard = v1OrdinaryAdmissionCap(pressure.limit) - beside - held - this.v1NoteTokens(this.v1SkipNoteText()) -
         V1_CARRY_RELEASE_RESERVE_TOKENS;
       const soft = Math.floor(pressure.limit * fraction);
-      let first: number | null = null;
-      let kept = 0;
-      let turn = 0;
-      let turns = 0;
-      for (let i = last; i > 0 && turns < V1_CARRY_MAX_TURNS; i--) {
-        const unit = units[i]!;
-        if (unit.hasIncompleteToolExchange || unit.hasUncertainEffect) break;
-        turn += unit.tokens;
-        const before = beyond(i, -1);
-        if (kind(i) !== 'input' || before < 0 || kind(before) !== 'reply') continue;
-        // A whole turn, units[i] through the reply that ends it.
-        if (kept + turn > hard || (turns > 0 && kept + turn > soft)) break;
-        kept += turn;
-        turn = 0;
-        turns++;
-        first = i;
-      }
+      const first = this.v1WholeTurns(turns, last, hard, soft);
       return first === null ? null : units[first - 1]!.endSeq;
     } catch {
       return null;
     }
+  }
+
+  /**
+   * v1CarryTurnsPercent: the first row the window after a credited Review keeps, or null: the last whole turns
+   * the Review read, through its boundary. Counted as v1CarryThrough counts them, with one difference: input at
+   * the end that no reply follows is kept with them. The newest is kept up to V1_CARRY_TURNS_MAX_FRACTION of the
+   * limit, older ones only within the target. Whether the next window has room for them is asked when it opens
+   * (v1CarriedStart).
+   */
+  private v1CarryStart(through: Sequence): Sequence | null {
+    const fraction = this.config.nativeReview.v1CarryTurnsFraction;
+    const limit = this.coordinator.getConfiguredContextLimitTokens();
+    const ctx = this.lastStrategyCtx;
+    if (fraction === undefined || limit === null || !ctx) return null;
+    try {
+      const turns = this.v1TurnUnits(ctx.messageStore);
+      const last = turns.units.findIndex((unit) => unit.endSeq === through);
+      const first = last < 0 ? null
+        : this.v1WholeTurns(turns, last, Math.floor(limit * V1_CARRY_TURNS_MAX_FRACTION), Math.floor(limit * fraction));
+      return first === null ? null : turns.units[first]!.startSeq;
+    } catch {
+      return null;
+    }
+  }
+
+  /** The window's units as a turn's parts (v1CarryThrough). `beyond`: the nearest unit that is no aside; -1 when there is none. */
+  private v1TurnUnits(store: MessageStoreView) {
+    const rows = this.v1Rows(store.getAll().filter((m) => m.sequence >= this.state.anchor));
+    const units = buildAtomicUnits(rows, (m) => store.estimateTokens(m), this.effectiveUncertainSequences(store, rows));
+    const own = this.coordinator.getAgentName();
+    // AF's own rows for the resident: a stored context injection, a delivery receipt.
+    const aside = (m: StoredMessage) => {
+      const meta = m.metadata as Record<string, unknown> | undefined;
+      return meta?.contextInjection !== undefined || (meta?.ownRowOf === own && m.participant !== own);
+    };
+    const kind = (i: number): 'action' | 'reply' | 'input' | 'aside' => {
+      const unit = units[i]!;
+      const slice = rows.slice(unit.startIdx, unit.endIdx + 1);
+      if (slice.some((m) => getToolUseIds(m).length > 0 || getToolResultIds(m).length > 0)) return 'action';
+      // An aside is not a reply, whoever it names (v1HeldBoundary), and not incoming
+      // input either: the resident's own next step may follow it.
+      if (slice.every(aside)) return 'aside';
+      return slice.some((m) => m.participant === own && !aside(m)) ? 'reply' : 'input';
+    };
+    const beyond = (i: number, step: 1 | -1): number => {
+      for (let j = i + step; j >= 0 && j < units.length; j += step) if (kind(j) !== 'aside') return j;
+      return -1;
+    };
+    return { rows, units, kind, beyond };
+  }
+
+  /**
+   * The first unit of the last whole turns that end at unit `last`, newest first, up to V1_CARRY_MAX_TURNS: the
+   * newest within `hard` tokens, older ones within `soft` too. Null: none, or no unit would be left before them.
+   */
+  private v1WholeTurns({ units, kind, beyond }: ReturnType<BundleMemoryStrategy['v1TurnUnits']>, last: number, hard: number, soft: number): number | null {
+    let first: number | null = null;
+    let kept = 0;
+    let turn = 0;
+    let turns = 0;
+    for (let i = last; i > 0 && turns < V1_CARRY_MAX_TURNS; i--) {
+      const unit = units[i]!;
+      if (unit.hasIncompleteToolExchange || unit.hasUncertainEffect) break;
+      turn += unit.tokens;
+      const before = beyond(i, -1);
+      if (kind(i) !== 'input' || before < 0 || kind(before) !== 'reply') continue;
+      // A whole turn, units[i] through the reply that ends it.
+      if (kept + turn > hard || (turns > 0 && kept + turn > soft)) break;
+      kept += turn;
+      turn = 0;
+      turns++;
+      first = i;
+    }
+    return first;
   }
 
   /**
@@ -3126,6 +3255,7 @@ export class BundleMemoryStrategy implements ContextStrategy {
   private settleV1Pressure(
     pressure: V1PressureEpisode,
     gap?: { reason: V1GapReason; cause: string },
+    announce = true,
   ): void {
     if (this.admissionPressure !== pressure || pressure.stop || pressure.recompile) return;
     const boundary = pressure.boundary;
@@ -3171,8 +3301,14 @@ export class BundleMemoryStrategy implements ContextStrategy {
     } : null;
     const records = record ? this.v1GapsAroundPlan(record, rows) : [];
     const prev = this.state;
+    const note = this.state.v1Handoff;
     this.state = {
       ...this.state,
+      // v1CarryTurnsPercent: the window moves past the turns it kept. The record that covers them opens the next one too.
+      ...(note != null && note.anchor === this.state.anchor && through === this.state.v1CarriedThrough ? { v1WindowMove: {
+        throughSequence: through, handoff: note.text,
+        ...(note.asOfBoundary === true ? { asOfBoundary: true as const } : {}), ...(note.entry === true ? { entry: true as const } : {}),
+      } } : {}),
       ...(record ? { v1Gaps: [...(this.state.v1Gaps ?? []), ...records], ...this.v1TimelineOwing(records), ...this.v1GapAccounts(records) } : {}),
       v1Pressure: {
         boundary: through, attempts: pressure.attempts, actualTokens: pressure.actual, capTokens: pressure.cap,
@@ -3200,7 +3336,7 @@ export class BundleMemoryStrategy implements ContextStrategy {
       ? `Memory Review gap recorded through sequence ${through}; the window moves past it without credit`
       : `Memory Review covered the window through sequence ${through}; the window moves past it`);
     if (record) this.announceV1Gap(record);
-    else {
+    else if (announce) {
       const effects = pressure.confirmedEffects;
       const confirmedWrites: ReviewConfirmedWrites | undefined = effects && effects.creditedPasses > 0
         ? {
@@ -3276,11 +3412,20 @@ export class BundleMemoryStrategy implements ContextStrategy {
     }
     const boundary = pressure.boundary;
     if (boundary === null || boundary < this.state.anchor) return this.stopV1Pressure(pressure, 'held-input-exceeds-cap');
+    // A Review credited in the background whose window is not open yet: the held turn opens it, and the
+    // admission of that window says whether more is to be reviewed. Its credit is announced already.
+    const credited = this.v1WindowBoundary;
+    if (credited !== null && this.v1MoveThrough === null && this.v1WindowRollsOnNextSelect()) {
+      pressure.boundary = credited;
+      return this.settleV1Pressure(pressure, undefined, false);
+    }
     // An uncertain or incomplete write is never retried without reconciliation.
     const priorWriteStop = this.v1PressureWriteStop();
     if (priorWriteStop) return this.settleV1Pressure(pressure, priorWriteStop);
-    // Historical credit already covers B: nothing to review, only the move.
-    if (this.state.reviewedThroughSequence >= boundary) return this.settleV1Pressure(pressure);
+    // Historical credit already covers B: nothing to review, only the move. Where B is among turns the window
+    // kept (v1CarriedThrough), that credit is announced already.
+    if (this.state.reviewedThroughSequence >= boundary)
+      return this.settleV1Pressure(pressure, undefined, boundary > (this.state.v1CarriedThrough ?? -1));
     if (this.nativeDeclineRetryAt !== null && this.now() < this.nativeDeclineRetryAt) return;
 
     const maxAttempts = this.v1PressureMaxAttempts;
@@ -3345,9 +3490,7 @@ export class BundleMemoryStrategy implements ContextStrategy {
       `(boundary=${boundary}, reviewedThrough=${this.state.reviewedThroughSequence}${failedRound}${corrected})`);
     if (!sent && V1_PRESSURE_TERMINAL_NO_START.has(cause)) return this.settleV1Pressure(pressure, pressure.lastFailure);
     if (pressure.attempts >= maxAttempts) return this.settleV1Pressure(pressure, pressure.lastFailure);
-    this.nativeDeclineRetryAt = this.now() + Math.min(
-      NATIVE_DECLINE_RETRY_MAX_MS, NATIVE_DECLINE_RETRY_BASE_MS * 2 ** (pressure.attempts - 1),
-    );
+    this.nativeDeclineRetryAt = this.now() + this.v1RetryPause(pressure.attempts);
   }
 
   private nativeAlert(code: string, message: string, data: Record<string, unknown>): void {
@@ -3468,6 +3611,10 @@ export class BundleMemoryStrategy implements ContextStrategy {
               reviewedThroughSequence: this.state.reviewedThroughSequence,
               ...(outcome.confirmedWrites ? { confirmedWrites: outcome.confirmedWrites } : {}),
             }, reason);
+          } else if (reason === 'context-limit') {
+            const { anchor } = this.state;
+            const count = (this.v1PressureFailed?.anchor === anchor ? this.v1PressureFailed.count : 0) + 1;
+            this.v1PressureFailed = { anchor, count, notBefore: this.now() + this.v1RetryPause(count) };
           }
         }, () => {});
       }
@@ -3523,7 +3670,7 @@ export class BundleMemoryStrategy implements ContextStrategy {
     // Once nothing waits for the missing record any more, the window is reviewed with the last complete record before it
     // and the range after that named as unreviewed (v1Unreviewed).
     let preceding: ReturnType<typeof precedingTimeline> | PrecedingContext | null = this.v1Continuous ? this.v1Preceding(ctx) : null;
-    if (preceding?.kind === 'missing') preceding = this.v1Unreviewed(ctx, this.state.anchor) ?? preceding;
+    if (preceding?.kind === 'missing') preceding = this.v1Unreviewed(ctx, this.v1OpensAt()) ?? preceding;
     if (preceding?.kind === 'missing') {
       record({ due: false, reason: 'timeline-context-missing' });
       this.lastNativeAttemptedKey = gate.backlogKey;
@@ -3873,7 +4020,7 @@ export class BundleMemoryStrategy implements ContextStrategy {
         if (!view) {
           // v1AutoStart (a whole v1 window only): the agreed split. The
           // assembled ordinary request alone (system, tools, messages; no
-          // margin, suffix or output reserve) against 70% of the configured
+          // margin, suffix or output reserve) against 80% of the configured
           // ordinary limit; a Review-only ceiling, tighter or larger, does not
           // move it (Review fit is checked below, as before). The legacy
           // reserve and idle-only starts do not apply; the idle + cache TTL
@@ -3884,13 +4031,16 @@ export class BundleMemoryStrategy implements ContextStrategy {
             Object.assign(figures, { contextStartTokens });
             // Measured as admission measures (v1Measure).
             if (measuredPrefix.basis === 'provider') Object.assign(figures, { measuredTokens: prefixTokens });
-            // An ordinary start the admission refused over floor(70%) is the
+            // An ordinary start the admission refused over floor(80%) is the
             // approaching context limit itself, whatever this assembly measures.
+            // Below it, with v1Snapshot, the same Review starts beside ordinary turns (v1PressureStartDue).
             if (!cfg.pilotItinerary && !forced && prefixTokens < contextStartTokens && !this.admissionPressureStands()) {
-              // Below the context start: the early start (v1EarlyStartFraction),
+              // Below the context start: the background Pressure Review, the early start (v1EarlyStartFraction),
               // else the other reason, idle + approaching cache TTL, on the
               // operator's estimate only.
-              if (this.v1EarlyStartDue(prefixTokens)) {
+              if (this.v1PressureStartDue(prefixTokens)) {
+                autoStart = 'context-limit';
+              } else if (this.v1EarlyStartDue(prefixTokens)) {
                 trigger = 'idle';
                 autoStart = 'idle-window-fill';
               } else {
@@ -3907,7 +4057,16 @@ export class BundleMemoryStrategy implements ContextStrategy {
                   return { due: false };
                 }
               }
-            } else if (!forced) autoStart = 'context-limit';
+            } else if (!forced) {
+              const call = this.v1LastOrdinaryCall;
+              if (snapshot && !this.admissionPressureStands() && call?.anchor === this.state.anchor &&
+                  call.branch === (this.branch ?? '') && this.v1InputWaiting(call, 'context')) {
+                // Input no turn has read: left to the start that reads it, which the admission holds for a pass that ends before it.
+                record({ due: false, reason: 'input-waiting', ...figures });
+                return { due: false };
+              }
+              autoStart = 'context-limit';
+            }
           } else {
             // Start timing is always measured against the configured limit (or a
             // tighter Review ceiling): a larger Review-only maximum only gives the
@@ -4401,10 +4560,10 @@ export class BundleMemoryStrategy implements ContextStrategy {
    * stream opens; never for private Review rounds, auxiliary calls, previews
    * or later rounds of a tool loop). Under nativeReview.v1AutoStart only:
    * a request measured (v1Measure: the provider reading of the last ordinary
-   * request it opens with plus what follows, else the assembled estimate) over floor(70%)
+   * request it opens with plus what follows, else the assembled estimate) over floor(80%)
    * of the configured ordinary limit is refused, so AF parks the turn before
    * transport with its wake kept, and the pressure episode stands until its
-   * settled recompile is admitted. Equal to floor(70%) fits. Without
+   * settled recompile is admitted. Equal to floor(80%) fits. Without
    * v1AutoStart, or without a configured limit and no prior refusal, every
    * request is admitted as before.
    */
@@ -4436,7 +4595,7 @@ export class BundleMemoryStrategy implements ContextStrategy {
         this.saveV1Pressure();
         if (this.nativeAlertCode === ADMISSION_HELD_CODE || this.nativeAlertCode === ADMISSION_NO_ROOM_CODE) {
           this.clearNativeAlert(`Ordinary turn admitted: request ~${actual} tokens within ${cap} ` +
-            `(70% of the configured context limit ${effectiveLimit})`);
+            `(80% of the configured context limit ${effectiveLimit})`);
         }
       }
       return { admitted: true };
@@ -4446,7 +4605,7 @@ export class BundleMemoryStrategy implements ContextStrategy {
     return {
       admitted: false,
       reason: `ordinary request ~${actual} tokens (${measured.basis === 'provider' ? 'provider reading plus later rows' : 'assembled estimate'}) ` +
-        `is over ${cap} (70% of the configured context limit ${effectiveLimit}); held for Memory Review`,
+        `is over ${cap} (80% of the configured context limit ${effectiveLimit}); held for Memory Review`,
       budget: cap,
       actual,
     };
@@ -4502,14 +4661,16 @@ export class BundleMemoryStrategy implements ContextStrategy {
       if (basis) episode.basis = basis; else delete episode.basis;
       if (episode.recompile) {
         episode.recompile = false;
-        if (episode.boundary !== null && this.state.anchor > episode.boundary) {
+        if (episode.boundary !== null && this.v1MoveThrough === null) {
           // The window already moved past B and the start is still over the
           // cap: what is held now is the input after B. Look again, once;
-          // normally nothing of the resident's precedes it any more.
+          // normally nothing of the resident's precedes it any more. Turns the
+          // window kept though a Review credited them (v1CarriedThrough) go
+          // first: past them the window moves without another Review.
           episode.settled = undefined;
-          this.v1MoveThrough = null;
           episode.boundary = this.v1HeldBoundary();
-          if (episode.boundary !== null && episode.boundary <= this.state.reviewedThroughSequence) episode.boundary = null;
+          if (episode.boundary !== null && episode.boundary <= this.state.reviewedThroughSequence &&
+              this.state.v1CarriedThrough === undefined) episode.boundary = null;
         }
         // Otherwise the settled move has not been made yet: recovery checks
         // the cut again, and never reviews or records the gap twice.
@@ -6579,11 +6740,7 @@ export class BundleMemoryStrategy implements ContextStrategy {
       // start: the pass starts nothing more and anything still arriving
       // (a late round, a read already taken) is discarded.
       if (holdEnded()) return HOLD_ENDED;
-      // v1Snapshot: an ordinary turn beside the pass does not end it. A pressure episode does, as it ends
-      // any pass without the hold: a turn is held, and its recovery takes the window through B whole.
-      if (native?.snapshot === true && this.admissionPressure) {
-        return { ok: false, reason: 'Native Memory Review withdrawn: a held turn has priority', withdrawn: true, code: 'ordinary-priority' };
-      }
+      // v1Snapshot: an ordinary turn beside the pass does not end it, and a turn held for room waits for its end (tick).
       if ((!v1 || yields) && native?.snapshot !== true && this.coordinator.isTurnActiveOrParked()) {
         return { ok: false, reason: 'Native Memory Review withdrawn: an ordinary turn has priority', withdrawn: true, code: 'ordinary-priority' };
       }
@@ -6886,8 +7043,8 @@ export class BundleMemoryStrategy implements ContextStrategy {
       this.activeReviewV1 = false;
       this.activeReviewHold = null;
       this.activeReviewYields = false;
-      // A yielding pass that ended beside a pressure episode (withdrawn by
-      // the held turn's input) leaves no reassessment delay behind: the
+      // A yielding pass that ended beside a pressure episode without
+      // credit leaves no reassessment delay behind: the
       // episode's recovery starts at the next tick, on its own bounded attempts.
       if (yields && this.admissionPressure) this.nativeDeclineRetryAt = null;
       if (mode === 'native') this.coordinator.recordNativeReviewPass(nativePassCode, pressureRecovery, nativePassStage, trigger);
@@ -6901,16 +7058,15 @@ export class BundleMemoryStrategy implements ContextStrategy {
   /**
    * nativeReview.v1Snapshot: a round of the pass is sent only while no ordinary turn is alive (the
    * framework withdraws one sent beside a turn, before its transport). Returns once none is alive,
-   * looking again every V1_SNAPSHOT_TURN_POLL_MS, or at once when the pass is to stop anyway (a pressure
-   * episode, a stop, a detach, a storage fault, a quiesced Host): the round's own checks, made right
+   * looking again every V1_SNAPSHOT_TURN_POLL_MS, or at once when the pass is to stop anyway (a stop, a
+   * detach, a storage fault, a quiesced Host): the round's own checks, made right
    * after, say so. After V1_SNAPSHOT_TURN_WAIT_MAX_MS it returns too, and the round is tried as it is.
    * It ends no turn and asks the framework for nothing.
    */
   private async v1SnapshotQuiet(): Promise<void> {
     const since = this.now();
     while (this.coordinator.isTurnActiveOrParked()) {
-      if (this.admissionPressure || this.detached || this.storageFault || this.coordinator.isStopped() ||
-          this.coordinator.isHostQuiesced()) return;
+      if (this.detached || this.storageFault || this.coordinator.isStopped() || this.coordinator.isHostQuiesced()) return;
       if (this.now() - since >= V1_SNAPSHOT_TURN_WAIT_MAX_MS) return;
       await new Promise<void>((resolve) => setTimeout(resolve, V1_SNAPSHOT_TURN_POLL_MS));
     }
@@ -6919,8 +7075,8 @@ export class BundleMemoryStrategy implements ContextStrategy {
   /**
    * nativeReview.v1SnapshotBeside: the framework refused a round of the pass at admission, before its
    * transport, for `reason`. Waits V1_BESIDE_DEFER_WAIT_MS and returns true: the same round may then be
-   * tried again, after the round's own checks (they end the pass on a pressure episode, a stop, a
-   * detach, a storage fault, a quiesced Host or a changed cut). Returns false, without waiting, when the
+   * tried again, after the round's own checks (they end the pass on a stop, a detach, a storage fault,
+   * a quiesced Host or a changed cut). Returns false, without waiting, when the
    * pass has already waited V1_SNAPSHOT_TURN_WAIT_MAX_MS over such refusals: the refusal then ends the
    * pass withdrawn. It ends no turn and asks the framework for nothing. The log line is the fixed
    * reason, once per change of it.
@@ -7641,17 +7797,17 @@ export class BundleMemoryStrategy implements ContextStrategy {
     this.lastStrategyCtx = ctx;
     if (this.publicationLookDue()) void this.releasePublications();
     this.v1StallCheck();
-    // v1Snapshot: no turn is alive, so the one that was alive at a credit has ended.
-    if (this.v1MoveTurnAlive && !this.coordinator.isTurnActiveOrParked()) this.v1MoveTurnAlive = false;
     // A held turn has priority over a late Review: its model round ends now.
     if (this.admissionPressure) this.v1LateYield();
-    // A pressure episode that began beside a yielding pass: the held turn's
-    // stored input withdraws that pass at its next effect. This tick waits
-    // for the pass to settle and then recovers, rather than leave the held
-    // turn to a later tick.
+    // A pressure episode that began beside a pass without the hold: the held
+    // turn waits for the pass to end (v1Snapshot), or its stored input
+    // withdraws the pass at its next effect. This tick waits for that and
+    // then recovers, rather than leave the held turn to a later tick.
     if (this.activeReviewPromise && this.activeReviewYields && this.admissionPressure) {
       await this.activeReviewPromise;
     }
+    // v1Snapshot: no turn is alive, so the one that was alive at a credit has ended.
+    if (this.v1MoveTurnAlive && !this.coordinator.isTurnActiveOrParked()) this.v1MoveTurnAlive = false;
     if (this.activeReviewPromise || this.detached || this.coordinator.isStopped()) return;
     const pressure = this.admissionPressure;
     if (pressure) {
@@ -7826,7 +7982,8 @@ export class BundleMemoryStrategy implements ContextStrategy {
 
     // Beside a yielding pass a window over the room takes the ordinary
     // over-budget path below (under v1AutoStart, the pressure episode and
-    // AF's budget hold): the parked turn then withdraws the pass. A late
+    // AF's budget hold): the parked turn then waits for the pass to end, or,
+    // without v1Snapshot, withdraws it. A late
     // Review's model round ends here: this turn needs the window moved or
     // the Review slot, and neither comes while the pass holds it. A turn
     // inside the room leaves the pass alone and runs on the unchanged window.
@@ -8325,14 +8482,17 @@ function withoutPassedV1WindowMove(
   promote = false,
 ): PersistedBundleStrategyState {
   let next = state;
-  if (anchor !== state.anchor && state.v1Handoff != null) {
-    const { v1Handoff: _ended, ...rest } = next;
+  if (anchor !== state.anchor && (state.v1Handoff != null || state.v1CarriedThrough !== undefined)) {
+    const { v1Handoff: _ended, v1CarriedThrough: _kept, ...rest } = next;
     next = rest;
   }
   const owed = state.v1WindowMove;
-  if (owed == null || anchor <= owed.throughSequence) return next;
+  // v1CarryTurnsPercent: the move is made too where the window starts at the turns it keeps.
+  const carried = owed != null && anchor <= owed.throughSequence;
+  if (owed == null || (carried && anchor !== owed.startSequence)) return next;
   // nativeReview.v1HandoffWake: the wake owed with that move ends with it, in the same state write.
-  const { v1WindowMove: _passed, v1HandoffWake: _woken, ...rest } = next;
+  const { v1WindowMove: _passed, v1HandoffWake: _woken, ...left } = next;
+  const rest = carried ? { ...left, v1CarriedThrough: owed.throughSequence } : left;
   return promote && owed.handoff !== undefined
     ? { ...rest, v1Handoff: { anchor, text: owed.handoff, ...(owed.asOfBoundary === true ? { asOfBoundary: true as const } : {}),
         ...(owed.entry === true ? { entry: true as const } : {}) } }
@@ -8369,7 +8529,8 @@ function validV1WindowMove(value: unknown, reviewedThroughSequence: number): boo
   if (value === undefined || value === null) return true;
   if (typeof value !== 'object' || Array.isArray(value)) return false;
   const move = value as Record<string, unknown>;
-  return seqOk(move.throughSequence, reviewedThroughSequence) && (move.handoff === undefined || typeof move.handoff === 'string') &&
+  return seqOk(move.throughSequence, reviewedThroughSequence) &&
+    (move.startSequence === undefined || seqOk(move.startSequence, move.throughSequence as number)) && (move.handoff === undefined || typeof move.handoff === 'string') &&
     (move.entry === undefined || (move.entry === true && typeof move.handoff === 'string'));
 }
 

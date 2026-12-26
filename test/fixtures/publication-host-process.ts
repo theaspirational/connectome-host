@@ -39,11 +39,11 @@ class ScriptedAdapter implements ProviderAdapter, DeclaresPrivateCompletionEvide
   readonly reportsContentAlterations = true;
   readonly usageCacheConvention = 'cache-excluded' as const;
   reviews = 0;
-  /** An ordinary window at 75% of its limit, so that the v1 automatic start (70%) finds a Review due; a turn that a Review let go on is not. */
+  /** An ordinary window at 83% of its limit, so that the v1 automatic start (80%) finds a Review due; a turn that a Review let go on is not. */
   full = true;
   ordinary = 0;
-  /** What an ordinary request is said to have used: 75% of the window, or, for idle Reviews, less than the 70% that ends idleness. */
-  readonly ordinaryTokens = IDLE_REVIEWS ? 30_000 : 45_000;
+  /** What an ordinary request is said to have used: 83% of the window, or, for idle Reviews, less than the 80% that ends idleness. */
+  readonly ordinaryTokens = IDLE_REVIEWS ? 30_000 : 50_000;
   readonly ordinaryReplies: Reply[] = [];
   readonly reviewReplies: Reply[] = [];
   /** For each Review request, which of the test's turns (`say`) it showed the model. */
@@ -70,7 +70,7 @@ class ScriptedAdapter implements ProviderAdapter, DeclaresPrivateCompletionEvide
       callbacks.onContentBlock?.(i, b);
     });
     const stopReason = content.some(b => b.type === 'tool_use') ? 'tool_use' : 'end_turn';
-    return { content, stopReason, providerStopReason: stopReason, // An ordinary window at 75% of its limit, so that the v1 automatic start (70%) finds a Review due.
+    return { content, stopReason, providerStopReason: stopReason, // An ordinary window at 83% of its limit, so that the v1 automatic start (80%) finds a Review due.
       usage: { inputTokens: review ? 10 : this.ordinaryTokens, outputTokens: 10 },
       model: request.model, rawRequest: request, raw: {} } as ProviderResponse;
   }

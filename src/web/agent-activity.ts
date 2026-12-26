@@ -10,6 +10,8 @@ export interface AgentRetrying {
 
 export interface AgentBudgetHold {
   errorType?: 'over_budget' | 'context_refusal';
+  /** This Host adds it: the turn waits for a Memory Review that runs now (review-wait.ts). */
+  memoryReview?: true;
 }
 
 /** How long until a time `ms` away, for a retry's countdown: seconds under
@@ -34,6 +36,7 @@ export function agentActivity(
   inFor: (ms: number) => string = waitText,
 ): { word: string; detail?: string } {
   if (a.budgetHold) {
+    if (a.budgetHold.memoryReview) return { word: 'waiting for Memory Review', detail: 'messages are queued' };
     return { word: 'waiting for compression', detail: a.budgetHold.errorType || undefined };
   }
   const r = a.retrying;

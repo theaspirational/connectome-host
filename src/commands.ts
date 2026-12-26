@@ -54,6 +54,7 @@ import {
 } from './web/update-text.js';
 import { HISTORY_PAGE_MAX } from './web/protocol.js';
 import { agentActivity, type AgentBudgetHold, type AgentRetrying } from './web/agent-activity.js';
+import { reviewWaitOf } from './review-wait.js';
 import { CREDENTIAL_STRINGS, keepNamedStrings } from './modules/web-ui-observers.js';
 
 interface AppContext {
@@ -1204,6 +1205,7 @@ function handleStatus(framework: AgentFramework, operatorAgentName?: string): Co
 
   for (const agent of agents) {
     const entry = health?.agents?.find((a) => a.name === agent.name);
+    if (entry?.budgetHold && reviewWaitOf(framework, agent.name)?.state === 'running') entry.budgetHold.memoryReview = true;
     const { word, detail } = agentActivity(entry ?? { status: agent.state.status }, health?.at);
     lines.push({ text: `  ${agent.name}: ${detail ? `${word} · ${detail}` : word} (${agent.model})`, style: 'system' });
     // Unlike the shared branch below, this read must never fall back to the first agent.
