@@ -35,7 +35,7 @@ export const V1_TIMELINE_TOOL: ToolDefinition = {
   name: V1_TIMELINE_TOOL_NAME,
   description:
     'The dated record of your own past conversation, oldest first. One entry for each stretch a memory Review went ' +
-    'through: when it was, the handoff written then (what was asked, decided and done, and what stayed open) and which ' +
+    'through: when it was, the record written then (what was asked, decided and done, and what stayed open) and which ' +
     'notes were written. One entry for each stretch that was not reviewed, and one where entries are missing. Use it for ' +
     'what happened in a period, in what order, and how a decision came about. For what is known now use the notes of the ' +
     'bundle: the timeline is not memory, and a later entry or a note may have overtaken an old one. `from` and `to` choose ' +
@@ -50,7 +50,7 @@ export const V1_TIMELINE_TOOL: ToolDefinition = {
     properties: {
       from: { type: 'string', description: 'Start of the period, ISO 8601 (e.g. "2026-12-07" or "2026-12-07T09:00:00Z"). A date alone is the start of that day; no zone means UTC.' },
       to: { type: 'string', description: 'End of the period, ISO 8601, inclusive. A date alone is the end of that day; no zone means UTC.' },
-      query: { type: 'string', description: `Optional plain text (not a pattern, case is ignored, at most ${V1_TIMELINE_QUERY_MAX_CHARS} characters) that an entry's handoff, summary or note paths must contain.` },
+      query: { type: 'string', description: `Optional plain text (not a pattern, case is ignored, at most ${V1_TIMELINE_QUERY_MAX_CHARS} characters) that an entry's record, summary or note paths must contain.` },
       cursor: { type: 'string', description: 'Optional: the cursor a result of the same from, to and query named, to get the next page.' },
     },
     required: ['from', 'to'],

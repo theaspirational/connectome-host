@@ -186,7 +186,7 @@ const specs: Record<string, ReviewPromptSpec> = {
   protocolStep2Core: {
     text: 'Step 2. Search your notes for each candidate: {"action":"lookup","candidates":["..."],"queries":[{"text":"..."}],"shows":["notes/..."]}. ' +
       'A search may not match every form of a word: also try other forms. ' +
-      'Open in full every page you may change, and every page a new page might duplicate.',
+      'Open in full every notes/ page you may change, and every page a new page might duplicate. Core files are in your context already.',
     required: ['"lookup"'],
   },
   // A Pressure Review whose record takes what the topic pages should say (pressureRecord).
@@ -216,7 +216,7 @@ const specs: Record<string, ReviewPromptSpec> = {
       '"candidates" at most {candidates} entries, each a non-empty string of at most {candidateChars} characters; ' +
       'each query "text" non-empty and at most {queryChars} characters; ' +
       'an update\'s optional "rationale" at most {rationaleChars} characters; ' +
-      'an update\'s "content" at most {contentBytes} bytes (UTF-8).',
+      'an update\'s "content" at most {contentBytes} bytes (UTF-8), which is the limit of the field and not the size a page should have.',
     vars: ['summaryChars', 'candidates', 'candidateChars', 'queryChars', 'rationaleChars', 'contentBytes'],
   },
   // nativeReview.v1TimelineFiles with v1IdleReview.fold, a Pressure Review: it writes its timeline record and core only.
@@ -254,12 +254,12 @@ const specs: Record<string, ReviewPromptSpec> = {
   planScope: {
     text: 'Your core memory is already in your context: each file under a heading "## core/<path>.md". Its ID is that path without ".md". ' +
       'Search covers notes only, not core.\n' +
-      '- To change a core file, send a "patch" of it. To rewrite one, open it with "shows" in this pass and send back the ' +
+      '- To change a core file, send a "patch" of it, and leave "baseSha256" out if you have not opened it. To rewrite one, open it with "shows" in this pass and send back the ' +
       'whole file, frontmatter included.\n' +
       '- To add one, pick an unused ID "core/<path>" (lowercase a-z, 0-9, "-" and "_"), check it with "shows", then send ' +
       '"mode":"create" with "baseSha256":"absent".\n' +
       '- If the rule already exists in core, amend it in place with its exceptions. Do not copy it to a new file.\n' +
-      'The host applies updates in order as separate writes, not as one transaction, so never make one update depend on another.',
+      'The host checks the whole plan before it writes any of it, and applies the updates in the order you give them.',
     vars: ['maxUpdates'],
   },
   contentFormat: {
@@ -524,7 +524,7 @@ const specs: Record<string, ReviewPromptSpec> = {
   idleDelete: {
     text: [
       'This idle pass may also delete a notes/ page: an update entry ' +
-        '{"path":"notes/old-page","mode":"delete","baseSha256":"<64-hex sha256 from show>","replacedBy":"notes/kept-page"} ' +
+        '{"path":"notes/old-page","mode":"delete","baseSha256":"<64-hex sha256 from shows>","replacedBy":"notes/kept-page"} ' +
         'with no "content". Only notes/ pages, never notes/timeline/ or core/; a delete counts toward the {maxUpdates} updates of the plan.',
       'Delete a page only after reading it in full with "shows" in this pass, and only when what it says is kept elsewhere or is no longer true. ' +
         'To merge two pages, update the one that stays with what both say and delete the other with "replacedBy" naming the one that stays. ' +
@@ -545,7 +545,7 @@ const specs: Record<string, ReviewPromptSpec> = {
   idleMove: {
     text: [
       'This idle pass may also move (rename) a notes/ page: an update entry ' +
-        '{"path":"notes/old-page","mode":"move","destination":"notes/new-page","baseSha256":"<64-hex sha256 from show>"} ' +
+        '{"path":"notes/old-page","mode":"move","destination":"notes/new-page","baseSha256":"<64-hex sha256 from shows>"} ' +
         'with no "content". Only from notes/ to notes/, never notes/timeline/, core/ or dna/; a move counts toward the {maxUpdates} updates of the plan.',
       'Move a page only after reading it in full with "shows" in this pass, and only to a new ID that a "shows" in this pass returned as absent. ' +
         'The page is moved whole and every link to it is rewritten to the new ID; a page linked from outside notes/ is not moved, and the plan is refused. ' +
@@ -664,8 +664,7 @@ const specs: Record<string, ReviewPromptSpec> = {
   },
   idleWork: {
     text: 'Add "idle_work": true to your final decision ("no_change" or "plan") when its timeline record leaves something for ' +
-      'Idle Review to weigh or finish later: a standing rule or correction that may belong in core memory, or memory work ' +
-      'this pass did not finish. Leave it out otherwise. The host reads this key, not the words of the record.',
+      'Idle Review to weigh or finish later: a standing rule or correction that may belong in core memory, who gave a core rule and why, or memory work this pass did not finish. Leave it out otherwise. The host reads this key, not the words of the record.',
     required: ['"idle_work"'],
   },
   planScopeNoteSize: {
@@ -742,7 +741,7 @@ const specs: Record<string, ReviewPromptSpec> = {
     required: ['"for_notes"'],
   },
   'gap.source': {
-    text: '- The host shortened the source. Never guess what was cut. To read a cut part, send a lookup with ' +
+    text: '- The host may have shortened the source; the source says so. Never guess what was cut. To read a cut part, send a lookup with ' +
       '"source":["<ref>"], copied as given. If a point depends on something you did not read, leave it out, say in Open ' +
       'that it is unclear, and add "incomplete": true.',
     vars: ['maxRefs'],
