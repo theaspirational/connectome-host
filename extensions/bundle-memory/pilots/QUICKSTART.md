@@ -355,7 +355,8 @@ the Gap Review lines and source, and the compaction note) has a key, and so do
 the texts the agent itself reads from the Host: the headings of the memory
 pack (`dnaPreamble`, `corePreamble`), the note before the latest timeline
 record (`latestTimelineEntry`, `latestTimelineNewer`), the note after messages
-that did not fit (`skipNote`) and the automatic wake (`handoffWake`). A
+that did not fit (`skipNote`), the sentence both notes add where the agent has
+the history search (`historySearch`) and the automatic wake (`handoffWake`). A
 recipe may give its own wording for any of them under
 `extensions["bundle-memory"].config.prompts`, nested by the dots in the key. To see every key with the Host's text:
 

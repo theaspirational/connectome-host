@@ -424,8 +424,8 @@ export interface NativeReviewConfig {
    * the Host rewrites each with `folded: true` in its frontmatter, at the base the pass read (read again first where
    * a move or delete of the plan rewrote its links), before the pass's own timeline page. A pass that changes
    * nothing (no_change) writes its own timeline page
-   * already `folded: true`, unless it is a Gap Review whose record is `incomplete` or carries a "For core:" part, which
-   * an idle pass must still weigh. False, or absent without v1TimelineFiles: nothing of it is sent or accepted, every
+   * already `folded: true`, unless its final decision said `"idle_work": true` or `"incomplete": true`, or it
+   * is a Gap Review that did not answer `idle_work`: an idle pass must then still weigh it. False, or absent without v1TimelineFiles: nothing of it is sent or accepted, every
    * timeline page is written `folded: false`, and every request is as without it.
    */
   v1IdleReview?: IdleReviewConfig;

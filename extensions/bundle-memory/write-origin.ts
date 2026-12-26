@@ -15,6 +15,39 @@ export type ReviewWriteTrigger = typeof REVIEW_WRITE_TRIGGERS[number];
  */
 export const FIRST_REVIEW_WRITE_TRIGGERS: readonly ReviewWriteTrigger[] = ['early', 'cache-ttl', 'context-full', 'gap', 'manual', 'proactive', 'unknown'];
 
+/** What an operator is told a Review of each trigger is. The one place for these names. */
+const REVIEW_NAMES: Readonly<Record<ReviewWriteTrigger, string>> = {
+  early: 'Idle Review', 'cache-ttl': 'Idle Review', quiet: 'Idle Review',
+  'context-full': 'Pressure Review',
+  gap: 'Gap Review',
+  manual: 'Memory Review', proactive: 'Memory Review', unknown: 'Memory Review',
+};
+
+/** `Idle Review · trigger=cache-ttl`: how an operator is told which Review it is, in notices and in the Host log. */
+export function reviewLabel(trigger: ReviewWriteTrigger): string {
+  return `${REVIEW_NAMES[trigger]} · trigger=${trigger}`;
+}
+
+/** How a Review ended for the stretch it was about. A number the Host does not have is told as unknown. */
+export type ReviewEnd =
+  | { end: 'reviewed'; fromSequence?: number; throughSequence?: number }
+  | { end: 'gap'; fromSequence?: number; throughSequence?: number }
+  /** Nothing was credited: what follows `reviewedThroughSequence` is reviewed later. `code`: why, a fixed code. */
+  | { end: 'waiting'; reviewedThroughSequence?: number; code?: string };
+
+/** The log line of a Review's end: which Review, and how far it reviewed, that it left a gap, or what waits. */
+export function reviewEndText(trigger: ReviewWriteTrigger, end: ReviewEnd): string {
+  const n = (sequence: number | undefined): string => sequence === undefined ? 'unknown' : String(sequence);
+  const how = end.end === 'waiting'
+    ? `nothing credited${end.code ? ` (${end.code})` : ''}; what follows sequence ${n(end.reviewedThroughSequence)} waits for a later Review`
+    : end.end === 'gap'
+      ? `sequences ${n(end.fromSequence)}–${n(end.throughSequence)} are a gap: not reviewed in full, kept in history`
+      : end.fromSequence !== undefined
+        ? `sequences ${n(end.fromSequence)}–${n(end.throughSequence)} reviewed`
+        : `reviewed through sequence ${n(end.throughSequence)}`;
+  return `${reviewLabel(trigger)} ended: ${how}.`;
+}
+
 export interface ReviewWriteOrigin {
   /**
    * early: idle with the window filling (`idle-window-fill`). cache-ttl: idle before the cache TTL ends

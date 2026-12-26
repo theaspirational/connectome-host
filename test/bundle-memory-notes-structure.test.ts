@@ -485,7 +485,9 @@ describe('idle fold: the Host task list', () => {
     expect(lines[3]).toBe('Timeline records not yet folded (10 listed):');
     expect(lines.slice(4)).toEqual([1, 5, 6, 7, 8, 9, 10, 11, 12, 13].map((d) => `- ${tl(d)}: Day ${d} stretch`));
     expect(reads[0]).toBe(tl(1));
-    expect(reads.at(-1)).toBe(tl(14));
+    expect(reads.at(-2)).toBe(tl(14));
+    // The topic page's head is read for its expires date only.
+    expect(reads.at(-1)).toBe('notes/a');
     expect(text).not.toContain('notes/a');
   });
 

@@ -7,7 +7,7 @@
  * Whatever is not configured or not known is `unknown`, never a default. Durations, one time and fixed words only:
  * no content, no IDs. Nothing here is announced, and nothing here decides a start (v1TtlStart does).
  */
-import { idleReviewLabel } from './review-start-notice.js';
+import { reviewLabel } from '../write-origin.js';
 import type { TimelinePageMissingReason } from '../review-runner.js';
 
 export const UNKNOWN = 'unknown';
@@ -71,7 +71,7 @@ export function idleReviewStatusText(window: IdleReviewCacheWindow, state: strin
   const closes = duration(window.closesAfterMs);
   const estimate = opens === UNKNOWN || closes === UNKNOWN ? UNKNOWN : `[${opens}, ${closes}) after the anchor`;
   const anchor = anchorDate(window.anchorAt)?.toISOString() ?? UNKNOWN;
-  return `${idleReviewLabel('idle-cache-ttl')}: state ${state}; Host scheduling estimate [TTL - margin, TTL): ${estimate} ` +
+  return `${reviewLabel('cache-ttl')}: state ${state}; Host scheduling estimate [TTL - margin, TTL): ${estimate} ` +
     `(configured TTL ${duration(window.ttlMs)}, margin ${duration(window.marginMs)}); ` +
     `anchor (last confirmed ordinary request began) ${anchor}; actual provider TTL ${UNKNOWN}.` +
     (missing && Object.hasOwn(MISSING_PAGE, missing) ? ` Last recorded Review — Timeline page not written: ${MISSING_PAGE[missing]}.` : '');

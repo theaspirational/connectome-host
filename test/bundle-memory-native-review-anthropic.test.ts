@@ -591,7 +591,8 @@ describe.if(HAS_SHARED_ROUND)('native Review on the shared main round (stock Ant
     expect(h.cm.getAllMessages()).toEqual(rows);
     expect(h.toolCalls).toEqual([]);
     expect(nativeNotices(h)).toEqual([]);
-    expect(printed).toBe('');
+    // The one line of the Review's end: its trigger and how far it reviewed, nothing of the private rounds.
+    expect(printed).toBe(`[bundle-memory] Memory Review · trigger=unknown ended: reviewed through sequence ${rows.at(-1)!.sequence}.`);
     expect(h.ledger.length).toBe(ledgerBefore);
     const lines = h.logLines();
     expect(lines.map((l) => l.private === true)).toEqual([false, false, true, true]);
@@ -802,7 +803,8 @@ describe.if(HAS_SHARED_ROUND)('native Review on Anthropic: only a reply read who
     h.replies.push(say('ok', directNoChange));
     const printed = await printedDuring(() => h.fw.maintenanceTick());
     expect(h.strategy.getReviewedThroughSequence()).toBe(rows.at(-1)!.sequence);
-    expect(printed).toBe('');
+    // The one line of the Review's end: its trigger and how far it reviewed, nothing of the private rounds.
+    expect(printed).toBe(`[bundle-memory] Memory Review · trigger=unknown ended: reviewed through sequence ${rows.at(-1)!.sequence}.`);
     // No process-wide console instrumentation is installed.
     expect(consoleIdentity()).toEqual(before);
   }, 60_000);
@@ -942,7 +944,8 @@ describe.if(HAS_SHARED_ROUND)('native Review on Anthropic: only a reply read who
     const rows = structuredClone(h.cm.getAllMessages());
     h.replies.push(reply(directNoChange));
     const privatePrinted = await printedDuring(() => h.fw.maintenanceTick());
-    expect(privatePrinted).toBe('');
+    // The one line of the Review's end: its trigger and how far it reviewed, nothing of the private rounds.
+    expect(privatePrinted).toBe(`[bundle-memory] Memory Review · trigger=unknown ended: reviewed through sequence ${rows.at(-1)!.sequence}.`);
     // Normal success: the private no_change is credited.
     expect(h.strategy.getReviewedThroughSequence()).toBe(rows.at(-1)!.sequence);
     h.replies.push(reply('ordinary reply'));

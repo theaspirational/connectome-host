@@ -75,7 +75,7 @@ import {
   v1OrdinaryAdmissionCap,
   validOwnerAdoptions,
 } from './types.js';
-import { isReviewWriteOrigin, type ReviewWriteTrigger } from './write-origin.js';
+import { isReviewWriteOrigin, reviewEndText, reviewLabel, type ReviewEnd, type ReviewWriteTrigger } from './write-origin.js';
 import { V1_HANDOFF_WAKE_MAX_ASKS, V1_HANDOFF_WAKE_PAUSE_MS } from './handoff-wake.js';
 import type { Membrane, NormalizedRequest } from '@animalabs/membrane';
 import { storedBodyDigest, type AnsweredRequestReceipt } from '@animalabs/agent-framework';
@@ -2647,12 +2647,7 @@ export class BundleMemoryStrategy implements ContextStrategy {
     this.nativeDeclineRetryAt = null;
     this.clearNativeAlert(`Held input through sequence ${through} is too large for any context window: recorded as an ` +
       'unreviewed gap and kept in history; the window starts at the newest input that fits');
-    for (const record of records) {
-      this.announceV1Failed({ outcome: 'gap', cause: record.reason, detail: record.cause, attempts: record.attempts,
-        fromSequence: record.fromSequence, throughSequence: record.throughSequence });
-      console.warn(`[bundle-memory] v1 pressure gap recorded: sequences ${record.fromSequence}-${record.throughSequence} ` +
-        `${record.reason} (${record.cause}) after ${record.attempts} attempt(s); window moves without credit`);
-    }
+    for (const record of records) this.announceV1Gap(record);
     return true;
   }
 
@@ -2662,7 +2657,7 @@ export class BundleMemoryStrategy implements ContextStrategy {
    * and so right after the unchanged system pack. It is not stored, names no
    * source row and is the same on every select of that window (ordinary and
    * Review alike), so the request prefix does not change inside the window.
-   * The history tool is named only when the recipe enables it. The note ends
+   * The history tool is named only for an agent that has it. The note ends
    * with the window: the next window start has another row before it.
    */
   private v1WithSkipNote(store: MessageStoreView, entries: ContextEntry[]): ContextEntry[] {
@@ -2686,7 +2681,12 @@ export class BundleMemoryStrategy implements ContextStrategy {
 
   /** The note that opens a window started after skipped held input (v1WithSkipNote; prompts.skipNote). */
   private v1SkipNoteText(): string {
-    return this.coordinator.reviewPrompts.text('skipNote');
+    return this.coordinator.reviewPrompts.text('skipNote', { history: this.v1HistoryHint() });
+  }
+
+  /** The sentence on how to find older messages, only for an agent that has the history search (prompts.historySearch). */
+  private v1HistoryHint(): string {
+    return this.coordinator.historySearchAvailable ? this.coordinator.reviewPrompts.text('historySearch') : '';
   }
 
   /**
@@ -2698,7 +2698,7 @@ export class BundleMemoryStrategy implements ContextStrategy {
    */
   private v1HandoffNoteText(handoff: string, asOfBoundary = false): string {
     const p = this.coordinator.reviewPrompts;
-    return p.text('latestTimelineEntry') + (asOfBoundary ? ` ${p.text('latestTimelineNewer')}` : '') + ']\n\n' + handoff;
+    return p.text('latestTimelineEntry', { history: this.v1HistoryHint() }) + (asOfBoundary ? ` ${p.text('latestTimelineNewer')}` : '') + ']\n\n' + handoff;
   }
 
   /**
@@ -3199,12 +3199,8 @@ export class BundleMemoryStrategy implements ContextStrategy {
     this.clearNativeAlert(record
       ? `Memory Review gap recorded through sequence ${through}; the window moves past it without credit`
       : `Memory Review covered the window through sequence ${through}; the window moves past it`);
-    if (record) {
-      this.announceV1Failed({ outcome: 'gap', cause: record.reason, detail: record.cause, attempts: record.attempts,
-        fromSequence: record.fromSequence, throughSequence: record.throughSequence });
-      console.warn(`[bundle-memory] v1 pressure gap recorded: sequences ${record.fromSequence}-${record.throughSequence} ` +
-        `${record.reason} (${record.cause}) after ${record.attempts} attempt(s); window moves without credit`);
-    } else {
+    if (record) this.announceV1Gap(record);
+    else {
       const effects = pressure.confirmedEffects;
       const confirmedWrites: ReviewConfirmedWrites | undefined = effects && effects.creditedPasses > 0
         ? {
@@ -4169,6 +4165,21 @@ export class BundleMemoryStrategy implements ContextStrategy {
     }
   }
 
+  /** One log line for the end of every Review: which one, its trigger, and how it ended. Fixed words, codes and numbers only. */
+  private sayReviewEnded(trigger: ReviewWriteTrigger, end: ReviewEnd, more = ''): void {
+    const line = `[bundle-memory] ${reviewEndText(trigger, end)}${more}`;
+    if (end.end === 'reviewed') console.log(line);
+    else console.warn(line);
+  }
+
+  /** A pressure episode that ends in a gap: the operator's notice and the log line. */
+  private announceV1Gap(record: V1UnreviewedGap): void {
+    const { fromSequence, throughSequence, reason, cause, attempts } = record;
+    this.announceV1Failed({ outcome: 'gap', cause: reason, detail: cause, attempts, fromSequence, throughSequence });
+    this.sayReviewEnded('context-full', { end: 'gap', fromSequence, throughSequence },
+      ` The window moves past them: ${reason} (${cause}) after ${attempts} attempt(s).`);
+  }
+
   /**
    * v1AutoStart: a pressure episode settled by Review credit through B, or an
    * automatically started pass credited. Best effort, fixed text and integers only.
@@ -4864,7 +4875,7 @@ export class BundleMemoryStrategy implements ContextStrategy {
     const key = `${name}/${reason}`;
     if (this.v1GapHeldSaid.has(key)) return;
     this.v1GapHeldSaid.add(key);
-    console.warn(`[bundle-memory] v1 late Review of ${name} held: ${reason}; the gap stays open and is not taken again by itself`);
+    console.warn(`[bundle-memory] ${reviewLabel('gap')} of ${name} held: ${reason}; the gap stays open and is not taken again by itself`);
   }
 
   /** nativeReview.v1GapReview: every recorded gap that is still open, and where its retry stands. Numbers and fixed words only. */
@@ -6863,6 +6874,11 @@ export class BundleMemoryStrategy implements ContextStrategy {
         this.markAttempted(mode, backlogKey);
       }
       return { ok: false, reason: String(err) };
+    }).then((outcome) => {
+      this.sayReviewEnded(trigger, outcome.ok ? { end: 'reviewed', throughSequence: outcome.reviewedThroughSequence }
+        : { end: 'waiting', reviewedThroughSequence: this.state.reviewedThroughSequence,
+            code: mode === 'native' ? nativePassCode : outcome.withdrawn ? 'withdrawn' : 'pass-failed' });
+      return outcome;
     }).finally(() => {
       this.coordinator.setReviewInFlight(false);
       this.activeReviewPromise = null;
@@ -6874,7 +6890,7 @@ export class BundleMemoryStrategy implements ContextStrategy {
       // the held turn's input) leaves no reassessment delay behind: the
       // episode's recovery starts at the next tick, on its own bounded attempts.
       if (yields && this.admissionPressure) this.nativeDeclineRetryAt = null;
-      if (mode === 'native') this.coordinator.recordNativeReviewPass(nativePassCode, pressureRecovery, nativePassStage);
+      if (mode === 'native') this.coordinator.recordNativeReviewPass(nativePassCode, pressureRecovery, nativePassStage, trigger);
       void this.releasePublications();
     });
 
@@ -7141,6 +7157,8 @@ export class BundleMemoryStrategy implements ContextStrategy {
 
     // The refusals this pass's corrective rounds answered (fixed codes), once the pass has ended.
     let corrected: string | undefined;
+    /** The pass is recorded, but not all of its stretch was read: the gap stays open. */
+    let partly = false;
     // Every write plan of this pass, as its journal last stood: its ops keep their status after the journal is gone.
     const plans = new Set<ReviewWriteJournal>();
     /** A note write of this pass was sent and not refused, whatever the pass's outcome says of it. */
@@ -7176,10 +7194,10 @@ export class BundleMemoryStrategy implements ContextStrategy {
         }
       } else if (!again) this.v1LateTried.set(gap.throughSequence, gap.ordinal);
       // Fixed words, codes and numbers only.
-      const line = `[bundle-memory] v1 late Review of ${this.v1GapName(gap)}: ${outcome}${code ? ` (${code})` : ''}` +
-        (corrected ? `, after ${corrected.includes(',') ? 'two corrections' : 'one correction'} (${corrected})` : '');
-      if (outcome === 'recorded') console.log(line);
-      else console.warn(line);
+      this.sayReviewEnded('gap', { end: outcome === 'recorded' && !partly ? 'reviewed' : 'gap',
+        fromSequence: gap.fromSequence, throughSequence: gap.throughSequence },
+      ` For ${this.v1GapName(gap)}: ${partly ? 'read in part' : outcome}${code ? ` (${code})` : ''}` +
+        (corrected ? `, after ${corrected.includes(',') ? 'two corrections' : 'one correction'} (${corrected})` : ''));
     };
 
     const rows = all.filter((row) => row.sequence >= gap.fromSequence && row.sequence <= gap.throughSequence);
@@ -7447,6 +7465,7 @@ export class BundleMemoryStrategy implements ContextStrategy {
       this.v1TimelinePageMissing = outcome.timelinePageMissing;
       this.flushV1Timeline();
       this.coordinator.setPendingGeneration(outcome.pendingGeneration);
+      partly = !closed;
       finish('recorded');
       // Nothing more can be read on: another pass over the same rows ends the same way.
       if (recovery && !closed) this.v1RecoveryFailed(recovery, 'gap-not-closed', unreadSaid && sourceReader.remainingChars === 0 ? 'all' : 'one');

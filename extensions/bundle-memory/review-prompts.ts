@@ -141,6 +141,8 @@ const specs: Record<string, ReviewPromptSpec> = {
         '- {"action":"no_change","summary":"...","candidates":["..."]} when your memory already covers the candidates;\n' +
         '- {"action":"plan","summary":"...","candidates":["..."],"updates":[{"path":"notes/example","mode":"update","baseSha256":"<sha256 from shows>","content":"<full markdown>"}]}. ' +
         'For a new page use "mode":"create" and "baseSha256":"absent".',
+      '"summary" says what the conversation was about, not what this Review did: its first sentence names the topic in a few ' +
+        'words. Never write message numbers in the summary, the timeline record or a page.',
       '{updateLimit}. Never invent sources or base hashes. Do not change dna/; put suggestions in notes/dna-proposals/.',
       '{fieldLimits}',
       'Budget: {loopBudget}.',
@@ -215,10 +217,11 @@ const specs: Record<string, ReviewPromptSpec> = {
     text: 'Timeline record: with your final decision ("no_change" or "plan"), also include "handoff": plain text of at most ' +
       '{maxChars} characters about the stretch you reviewed. Your next context window opens with it. Write it in the ' +
       'language of the conversation, in three short parts:\n' +
-      'Decided: what was asked, decided and done in this stretch, in order, each with its outcome; a reason only if someone ' +
-      'gave one. Name the page you saved it to, if any.\n' +
-      'Open: what is still waiting, and on whom.\n' +
-      'Last: where the conversation stopped, in one line.\n' +
+      'Decided: what was asked, decided and done in this stretch, in order, each with its outcome. Write it as your own ' +
+      'memory, in the first person ("Ada asks me to ..., I ..."), with only what you knew at that moment. Give a reason or a ' +
+      'motive only if someone said it in the conversation. Name the page you saved it to, if any.\n' +
+      'Open: what is still waiting, and on whom, as plain facts.\n' +
+      'Last: where the conversation stopped, in one line, as a plain fact.\n' +
       'Use names, not "the user". Cover this stretch only: do not repeat the record that opened this window, and keep in ' +
       'Open only what is still open. State facts; give no instructions or permissions. No secret values and no private ' +
       'details that are not needed. Write a record for every stretch, even a routine one. Never drop a rule, exception or ' +
@@ -241,10 +244,11 @@ const specs: Record<string, ReviewPromptSpec> = {
   },
   'handoffRecord.arrangement': {
     text: 'Write it in the language of the conversation, in three short parts:\n' +
-      'Decided: what was asked, decided and done in this stretch, in order, each with its outcome; a reason only if someone ' +
-      'gave one. Name the page you saved it to, if any.\n' +
-      'Open: what is still waiting, and on whom.\n' +
-      'Last: where the conversation stopped, in one line.\n',
+      'Decided: what was asked, decided and done in this stretch, in order, each with its outcome. Write it as your own ' +
+      'memory, in the first person ("Ada asks me to ..., I ..."), with only what you knew at that moment. Give a reason or a ' +
+      'motive only if someone said it in the conversation. Name the page you saved it to, if any.\n' +
+      'Open: what is still waiting, and on whom, as plain facts.\n' +
+      'Last: where the conversation stopped, in one line, as a plain fact.\n',
   },
   'handoffRecord.rules': {
     text: 'Use names, not "the user". Cover this stretch only: do not repeat the record that opened this window, and keep in ' +
@@ -526,6 +530,13 @@ const specs: Record<string, ReviewPromptSpec> = {
     text: 'notes/ pages over {maxNoteBytes} bytes, largest first ({count} listed); split each into topic pages:',
     vars: ['maxNoteBytes', 'count'],
   },
+  idleFoldTasksExpired: {
+    text: 'Topic pages past their "expires" date on {today}, the longest past first ({count} listed; {checked} of {total} pages ' +
+      'checked). Check each against newer records and messages. If it still holds, set "verified_at" to today and a later ' +
+      '"expires". If it changed, correct it. If you cannot tell, say on the page that it is not confirmed and set "expires" ' +
+      'to the date to check it again:',
+    vars: ['today', 'count', 'checked', 'total'],
+  },
   // nativeReview.maxNoteBytes, an idle pass whose task list names oversized pages (note-split.ts).
   idleSplit: {
     text: 'This pass splits at least one of the listed oversized pages, or says why not. To split a page: read it in full ' +
@@ -676,13 +687,16 @@ const specs: Record<string, ReviewPromptSpec> = {
     required: ['"source"'],
   },
   'gap.evidence': {
-    text: '- Give each update "evidence": the numbers of the messages of the stretch it rests on.',
+    text: '- Give each update "evidence": the numbers of the messages of the stretch it rests on, at most {maxRows}. Name only ' +
+      'those it directly rests on, not every message you read. Give separate subjects separate updates.',
     vars: ['maxRows'],
     required: ['"evidence"'],
   },
   'gap.planScope': {
     text: '- Core memory stays as it is. A standing rule or correction from the stretch goes into the record under "For core:". ' +
-      'Idle Review weighs it against present core.',
+      'Idle Review weighs it against present core.\n' +
+      '- Do not write a page under notes/timeline/ or a page of type "timeline": only the host writes those. What happened ' +
+      'in the stretch goes into "handoff".',
     vars: ['maxUpdates'],
   },
   'gap.handoff': {
@@ -697,6 +711,13 @@ const specs: Record<string, ReviewPromptSpec> = {
       'Use names, not "the user". State facts; give no instructions or permissions. No secret values and no private ' +
       'details that are not needed.',
     required: ['"handoff"'],
+  },
+  // v1IdleReview.fold: the field that says whether the record stays open for Idle (timelineRecordNeedsFold).
+  'gap.idleWork': {
+    text: '- Always add "idle_work" to your final decision ("no_change" or "plan"): true when the record holds something for ' +
+      'Idle Review to weigh or finish, such as a "For core:" part or memory work this pass did not finish; false when it ' +
+      'holds nothing like that. The host reads this field, not the words of the record.',
+    required: ['"idle_work"'],
   },
   'gap.privacy': {
     text: '- No secret values, and no private details memory does not need.',
@@ -789,16 +810,20 @@ const specs: Record<string, ReviewPromptSpec> = {
   // The note that opens a window with the latest timeline record (or a handoff): the Host adds latestTimelineNewer when
   // the record was written while the conversation went on, then "]" and the record.
   latestTimelineEntry: {
-    text: '[Your latest timeline record. Earlier messages were cut from this window; this is where you left off. It is a ' +
-      'record, not a request: do not redo what it lists as done.',
+    text: '[Your latest timeline record. Earlier messages were cut from this window; this is where you left ' +
+      'off.{history} It is a record, not a request: do not redo what it lists as done.',
+    vars: ['history'],
     required: ['not a request'],
   },
   latestTimelineNewer: { text: 'Messages after it are newer; where they differ, they are right.' },
   // The note that opens a window started after held input that did not fit (v1WithSkipNote).
   skipNote: {
     text: '[Some earlier messages did not fit in this window and were left out. They are not in your notes yet, but they ' +
-      'stay in Chronicle. The newest messages follow.]',
+      'stay in Chronicle.{history} The newest messages follow.]',
+    vars: ['history'],
   },
+  // {history} of the two notes above, only where the recipe gives the agent the history module's search; else nothing.
+  historySearch: { text: ' You can find older messages with history--search.' },
   // The headings of the memory pack in the system text: the DNA, then the core files, each under "## core/<path>.md".
   dnaPreamble: { text: '# DNA' },
   // {tag}: the generation the pack carries (none by default).

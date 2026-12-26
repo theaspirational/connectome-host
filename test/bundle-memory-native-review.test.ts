@@ -99,7 +99,7 @@ import {
 } from '../extensions/bundle-memory/types.js';
 import { runMemoryReviewHoldCli } from '../extensions/bundle-memory/scripts/memory-review-hold.js';
 import { ordinaryMemoryTools } from '../extensions/bundle-memory/notes-scope.js';
-import { isolateMemoryTools } from '../extensions/bundle-memory/dispatch.js';
+import { isolateMemoryTools, offersHistorySearch } from '../extensions/bundle-memory/dispatch.js';
 import {
   digest, openReviewMemory, OkfyDeleteRefusedError, OkfyMoveRefusedError, OkfyWriteAmbiguousError, OkfyWriteRefusedError, type ReviewWritePlan, type ReviewMemory,
 } from '../extensions/bundle-memory/okfy.js';
@@ -9808,6 +9808,8 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
         expect(h.toolCalls).toEqual(['okfy_query']);
         expect(h.strategy.getAnchor()).toBe(anchor);
         // The next message opens the next window: one request.
+        // An agent that has the history search is told of it.
+        h.coordinator.historySearchAvailable = true;
         const measured: string[] = [];
         const inner = h.strategy as unknown as { v1NoteTokens(text: string): number };
         const measure = inner.v1NoteTokens.bind(h.strategy);
@@ -9818,7 +9820,8 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
         expect(h.strategy.getState().v1Handoff).toEqual({ anchor: h.strategy.getAnchor(), text: STALE, asOfBoundary: true });
         const sent = JSON.stringify(next.messages);
         // The order: the note with its sentence, the handoff as of the boundary, the whole later exchange, the new message.
-        const order = ['[Your latest timeline record. Earlier messages were cut from this window', V1_HANDOFF_NOTE_NEWER, 'STALE-HANDOFF',
+        const order = ['[Your latest timeline record. Earlier messages were cut from this window', 'You can find older messages with history--search.',
+          V1_HANDOFF_NOTE_NEWER, 'STALE-HANDOFF',
           'DO-IT:', 'act-1', 'TOOL-RESULT:', 'DONE-REPLY:', 'NEXT:'].map((marker) => snapAt(sent, marker));
         expect(order).toEqual([...order].sort((a, b) => a - b));
         // The note with the handoff is the first block of the request, a block of its own; the later message is the next one.
@@ -9904,6 +9907,16 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
       expect(h.inferenceErrors).toEqual([]);
     }, 120_000);
 
+    test('the history search is named only for an agent that has it: the recipe has the module and its allowedTools, if any, name the search', () => {
+      const history = new HistoryModule();
+      expect(history.getTools().map((tool) => `${history.name}--${tool.name}`)).toContain('history--search');
+      const offered = (modules: unknown, agent: object = {}) => offersHistorySearch({ name: 'r', agent, modules } as never);
+      expect([offered({ history: true }), offered({ history: {} }), offered({ history: true }, { allowedTools: 'all' }),
+        offered({ history: true }, { allowedTools: ['history--search'] })]).toEqual([true, true, true, true]);
+      expect([offered(undefined), offered({ history: false }), offered({ history: true }, { allowedTools: ['memory--okfy_query'] })])
+        .toEqual([false, false, false]);
+    });
+
     test('snapshot-2, without the option nothing changes (the early pass of stage A, a turn during its only write): the owed move carries no mark and the note has no new sentence; with the guard of wake-3 no wake is owed', async () => {
       const { h, clock } = await earlyHarness({ v1Handoff: true, v1HandoffWake: 'hint' });
       const passes = snapPasses(h);
@@ -9941,6 +9954,7 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
       await realWake(h, 'NEXT: anything else today?');
       const first = JSON.stringify(ordinaryRequests(h).at(-1)!.messages[0]);
       expect(first).toContain(V1_HANDOFF_NOTE_NEWER);
+      expect(first).not.toContain('history--search');
       const stored = h.strategy.getState().v1Handoff;
       expect(stored).toMatchObject({ text: STALE, asOfBoundary: true });
       await h.fw.stop();
@@ -10858,6 +10872,9 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
             say: 'We now meet on Thursdays.', reason: 'idle-quiet', label: 'Idle Review · trigger=quiet' },
         ];
         for (const { extra, say, reason, label } of cases) {
+          const log = console.log;
+          const logged: string[] = [];
+          console.log = (...args: unknown[]) => { logged.push(args.join(' ')); };
           const { h, clock } = await earlyHarness({ v1IdleReview: profile, ...extra }, { readBeforeWrite: ORDINARY });
           await realWake(h, say);
           const reply = h.cm.getAllMessages().at(-1)!;
@@ -10866,6 +10883,8 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
           await h.fw.maintenanceTick();
           await until(() => h.strategy.getReviewedThroughSequence() === reply.sequence, `the ${reason} pass was not credited`, 20_000);
           await h.fw.runUntilIdle();
+          console.log = log;
+          expect(logged.filter((line) => line.includes(' ended: '))).toEqual([`[bundle-memory] ${label} ended: reviewed through sequence ${reply.sequence}.`]);
           expect(startReasons(h)).toEqual([reason]);
           expect(h.strategy.getLastNativeAssessment()).toMatchObject({ due: true, trigger: 'idle', lookupLimits: { maxRounds: 6, maxReadCalls: 8 } });
           expect(sentText(h, 0)).toContain(budgetLine(6, 8));
@@ -12452,6 +12471,27 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
         expect(JSON.stringify(h.strategy.getState())).not.toContain('coreBytes');
       }, 120_000);
 
+      test('a topic page on disk that expired yesterday is in the task list and leaves it once its date is renewed', async () => {
+        const { h, clock } = await timelineHarness(FOLD);
+        const LEASE = 'notes/lease';
+        const save = (days: number) => writeFileSync(join(h.dir, 'bundle', `${LEASE}.md`), `---\ntype: Memory\ntitle: Lease\nexpires: ${
+          new Date(Date.now() + days * 86_400_000).toISOString().slice(0, 10)}\n---\nThe discount holds.\n`);
+        mkdirSync(join(h.dir, 'bundle', 'notes'), { recursive: true });
+        save(-1);
+        h.review.memory.list = async () => ({ concepts: [{ id: LEASE, title: 'Lease' }] });
+        await realWake(h, 'ONE: ' + prose(31_000));
+        await pass(h, clock, noChange(NOTE));
+        expect(opening(h)).toContain(`checked). Check each against newer records and messages.`);
+        expect(opening(h)).toContain(`- ${LEASE}: Lease`);
+        expect(h.strategy.getIdleScanCursor()).toMatchObject({ version: 1, expires: LEASE });
+        save(30);
+        const sentBefore = reviewRequests(h).length;
+        await realWake(h, 'TWO: ' + prose(31_000));
+        await pass(h, clock, noChange(NOTE));
+        expect(JSON.stringify(reviewRequests(h)[sentBefore]!.messages)).not.toContain(`- ${LEASE}: Lease`);
+        await h.fw.stop();
+      }, 90_000);
+
       test('the task list gets past 200 folded pages: the scan cursor is kept in the store, and the first pass after a restart lists page 201', async () => {
         const page = (n: number) => `notes/timeline/2026-10/p${String(n).padStart(4, '0')}-idle`;
         const { h, clock, reopen } = await timelineHarness(FOLD);
@@ -13407,15 +13447,16 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
 
     // ---- Version 6: the recipe's own guidance on what to note in the record handoff.
     test('recipe guidance for the record handoff (v1TimelineHandoffInstructions): without it the record line is the same text as before; with it the guidance stands once in place of the Host\'s own, between the Host\'s opening and rules; with the timeline off it is in no request', async () => {
-      // The record line of the second edition of the texts, character for character.
+      // The record line, character for character.
       const FROZEN =
         'Timeline record: with your final decision ("no_change" or "plan"), also include "handoff": plain text of at most ' +
         '2400 characters about the stretch you reviewed. The host saves it as a timeline record, and your next context ' +
         'window opens with it. Write it in the language of the conversation, in three short parts:\n' +
-        'Decided: what was asked, decided and done in this stretch, in order, each with its outcome; a reason only if someone ' +
-        'gave one. Name the page you saved it to, if any.\n' +
-        'Open: what is still waiting, and on whom.\n' +
-        'Last: where the conversation stopped, in one line.\n' +
+        'Decided: what was asked, decided and done in this stretch, in order, each with its outcome. Write it as your own ' +
+        'memory, in the first person ("Ada asks me to ..., I ..."), with only what you knew at that moment. Give a reason or a ' +
+        'motive only if someone said it in the conversation. Name the page you saved it to, if any.\n' +
+        'Open: what is still waiting, and on whom, as plain facts.\n' +
+        'Last: where the conversation stopped, in one line, as a plain fact.\n' +
         'Use names, not "the user". Cover this stretch only: do not repeat the record that opened this window, and keep in ' +
         'Open only what is still open. State facts; give no instructions or permissions. No secret values and no private ' +
         'details that are not needed. Write a record for every stretch, even a routine one. Never drop a rule, ' +
@@ -13912,41 +13953,17 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
       }
     }, 240_000);
 
-    test('v1IdleReview.fold: a Gap Review that changes nothing writes its record already folded, unless it carries a "For core:" part or is incomplete', async () => {
+    test('v1IdleReview.fold: a Gap Review that changes nothing leaves its record open or folded by its "idle_work" and "incomplete" alone, whatever its record says', async () => {
       const FILES = { ...LATE, v1TimelineFiles: true, v1IdleReview: { fold: true } };
       const HANDOFF = 'Decided: Ada named Tuesdays for the weekly meeting.\nOpen: nothing.\nLast: the meeting day.';
       const FOR_CORE = '\nFor core: Ada said on that day "the weekly meeting is on Tuesdays from now on".';
       for (const [label, more, state] of [
-        ['plain', { handoff: HANDOFF + '\nFor core: none.' }, 'folded'],
-        ['for core', { handoff: HANDOFF + FOR_CORE }, 'unfolded'],
-        ['incomplete', { handoff: HANDOFF, incomplete: true }, 'unfolded'],
-      ] as const) {
-        const { h, clock, gap } = await gapScene(FILES);
-        const writes: Array<[string, string]> = [];
-        const write = h.review.memory.write.bind(h.review.memory);
-        h.review.memory.write = (id, content, ...rest) => { writes.push([id, content]); return write(id, content, ...rest); };
-        h.scripted.lateReplies.push(
-          json({ action: 'lookup', candidates: [], queries: [{ text: 'weekly meeting' }], shows: [MEET] }),
-          json({ action: 'no_change', summary: 'Nothing new for the notes.', candidates: [], ...more }),
-        );
-        await idleTick(h, clock);
-        expect([label, lateStatus(h).last]).toMatchObject([label, { gap: gap.ordinal, outcome: 'recorded' }]);
-        const pages = writes.filter(([id]) => /-gap-[0-9a-f]{12}$/.test(id));
-        expect([label, pages.length]).toEqual([label, 1]);
-        expect([label, timelineFoldState(pages[0]![1])]).toEqual([label, state]);
-        await h.fw.stop();
-      }
-    }, 240_000);
-
-    test('v1IdleReview.fold: a Gap Review\'s "idle_work": true, a record in another language and a Markdown "For core:" part keep its record open; it is offered the key', async () => {
-      const FILES = { ...LATE, v1TimelineFiles: true, v1IdleReview: { fold: true } };
-      const HANDOFF = 'Decided: Ada named Tuesdays for the weekly meeting.\nOpen: nothing.\nLast: the meeting day.';
-      for (const [label, more, state] of [
-        ['plain', { handoff: HANDOFF + '\nFor core: none.' }, 'folded'],
-        ['idle_work', { handoff: HANDOFF + '\nFor core: none.', idle_work: true }, 'unfolded'],
-        ['ukrainian', { handoff: 'Вирішено: Ада обрала вівторок.\nВідкрито: нічого.\nДля ядра: Ада сказала «зустрічі по вівторках».' }, 'unfolded'],
-        ['ukrainian idle_work', { handoff: 'Вирішено: Ада обрала вівторок.\nДля ядра: «по вівторках».', idle_work: true }, 'unfolded'],
-        ['markdown for core', { handoff: HANDOFF + '\n**For core:** Ada said "the weekly meeting is on Tuesdays from now on".' }, 'unfolded'],
+        ['core rule, idle_work true', { handoff: HANDOFF + FOR_CORE, idle_work: true }, 'unfolded'],
+        ['idle_work false', { handoff: HANDOFF, idle_work: false }, 'folded'],
+        ['part names decide nothing', { handoff: HANDOFF + FOR_CORE, idle_work: false }, 'folded'],
+        ['another language, idle_work false', { handoff: 'Вирішено: Ада обрала вівторок.\nВідкрито: нічого.', idle_work: false }, 'folded'],
+        ['no idle_work', { handoff: HANDOFF }, 'unfolded'],
+        ['incomplete', { handoff: HANDOFF, incomplete: true, idle_work: false }, 'unfolded'],
       ] as const) {
         const { h, clock, gap } = await gapScene(FILES);
         const writes: Array<[string, string]> = [];
@@ -13961,7 +13978,7 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
         const pages = writes.filter(([id]) => /^notes\/timeline\/.*-gap-[0-9a-f]{12}$/.test(id));
         expect([label, pages.length]).toEqual([label, 1]);
         expect([label, timelineFoldState(pages[0]![1])]).toEqual([label, state]);
-        expect([label, wireOf(lateRequests(h)[0]!)]).toEqual([label, expect.stringContaining('\\"idle_work\\": true')]);
+        expect([label, wireOf(lateRequests(h)[0]!)]).toEqual([label, expect.stringContaining('Always add \\"idle_work\\"')]);
         await h.fw.stop();
       }
     }, 300_000);
@@ -14227,6 +14244,9 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
       expect(JSON.stringify(first!.system)).toContain('Synthetic native Review DNA.');
       const sent = wireOf(first!);
       for (const line of LATE_REVIEW_LINES) expect(sent).toContain(inWire(line));
+      // What the Host refuses a plan for is said before the first plan: the evidence limit and the Host's own pages.
+      expect(sent).toContain(inWire('the messages of the stretch it rests on, at most 32.'));
+      expect(sent).toContain(inWire('Do not write a page under notes/timeline/ or a page of type "timeline"'));
       expect(sent).not.toContain(SUFFIX_MARK);
       expect(sent).toContain(`Gap Review source: messages ${gap.fromSequence} to ${gap.throughSequence}, `);
       // The stretch: what Ada said, cut with a mark; the resident's read of its timeline left out as a pair.
@@ -14524,11 +14544,11 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
       } finally {
         console.warn = warn;
       }
-      const lines = warned.filter((line) => line.includes('v1 late Review'));
+      const lines = warned.filter((line) => line.includes('Gap Review · trigger=gap'));
       expect(lines).toEqual([
-        `[bundle-memory] v1 late Review of timeline entry ${gap.ordinal}: failed (late-${EXT}), after one correction (${EXT})`,
-        `[bundle-memory] v1 late Review of timeline entry ${gap.ordinal}: failed (late-reply-empty), after one correction (reply-empty)`,
-        `[bundle-memory] v1 late Review of timeline entry ${gap.ordinal}: failed (late-plan-target-unread), after one correction (plan-target-unread)`,
+        `[bundle-memory] Gap Review · trigger=gap ended: sequences ${gap.fromSequence}–${gap.throughSequence} are a gap: not reviewed in full, kept in history. For timeline entry ${gap.ordinal}: failed (late-${EXT}), after one correction (${EXT})`,
+        `[bundle-memory] Gap Review · trigger=gap ended: sequences ${gap.fromSequence}–${gap.throughSequence} are a gap: not reviewed in full, kept in history. For timeline entry ${gap.ordinal}: failed (late-reply-empty), after one correction (reply-empty)`,
+        `[bundle-memory] Gap Review · trigger=gap ended: sequences ${gap.fromSequence}–${gap.throughSequence} are a gap: not reviewed in full, kept in history. For timeline entry ${gap.ordinal}: failed (late-plan-target-unread), after one correction (plan-target-unread)`,
       ]);
       const said = lines.join('\n') + JSON.stringify(lateStatus(h));
       for (const word of ['private-id-marker', 'PRIVATEQUERY', 'meetings', '.md', 'weekly', 'Tuesdays']) expect(said).not.toContain(word);
@@ -15197,8 +15217,8 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
       expect(h.strategy.getV1Timeline()).toEqual(timeline);
       expect((h.strategy.getState().reviewWriteJournal ?? null)).toBeNull();
       expect(h.coordinator.hasUnreconciledWrite()).toBe(false);
-      const lines = warned.filter((line) => line.includes('v1 late Review'));
-      expect(lines).toEqual([`[bundle-memory] v1 late Review of timeline entry ${gap.ordinal}: withdrawn (write-conflict)`]);
+      const lines = warned.filter((line) => line.includes('Gap Review · trigger=gap'));
+      expect(lines).toEqual([`[bundle-memory] Gap Review · trigger=gap ended: sequences ${gap.fromSequence}–${gap.throughSequence} are a gap: not reviewed in full, kept in history. For timeline entry ${gap.ordinal}: withdrawn (write-conflict)`]);
       expect(warned.join('\n')).not.toContain('PRIVATE-STORE-TEXT');
       // Not at once: the pause between late passes.
       await h.fw.maintenanceTick();
@@ -16489,10 +16509,12 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
       }
       // Nothing of it went by the agent's route, and the log has codes only.
       expect(h.scripted.calls).toHaveLength(before);
-      const lines = warned.filter((line) => line.includes('v1 late Review'));
+      const lines = warned.filter((line) => line.includes('Gap Review · trigger=gap'));
       expect(lines).toEqual([
-        `[bundle-memory] v1 late Review of timeline entry ${gap.ordinal}: failed (request-failed)`,
-        `[bundle-memory] v1 late Review of timeline entry ${gap.ordinal}: failed (request-failed)`,
+        `[bundle-memory] Gap Review · trigger=gap ended: sequences ${gap.fromSequence}–${gap.throughSequence} are a gap: not reviewed in full, kept in history. For timeline entry ${gap.ordinal}: failed (request-failed)`,
+        `[bundle-memory] Gap Review · trigger=gap ended: sequences ${gap.fromSequence}–${gap.throughSequence} are a gap: not reviewed in full, kept in history. For timeline entry ${gap.ordinal}: failed (request-failed)`,
+        // Recorded, but a cut text of the stretch was not read: the gap stays open.
+        `[bundle-memory] Gap Review · trigger=gap ended: sequences ${gap.fromSequence}–${gap.throughSequence} are a gap: not reviewed in full, kept in history. For timeline entry ${gap.ordinal}: read in part`,
       ]);
       expect(warned.join('\n')).not.toContain('SECRETLIKE-DETAIL');
       expect(h.inferenceErrors).toEqual([]);
@@ -17941,13 +17963,13 @@ describe.if(HAS_SHARED_ROUND)('v1 automatic Review start (scripted adapter)', ()
     expect(reviewRequests(h)).toHaveLength(1);
     // No held input: the whole window, the reply included, is reviewed and credited.
     expect(h.strategy.getReviewedThroughSequence()).toBe(h.cm.getAllMessages().at(-1)!.sequence);
-    expect(started(h)).toEqual([{ kind: STARTED, message: 'Native Memory Review started automatically: approaching context limit.',
+    expect(started(h)).toEqual([{ kind: STARTED, message: 'Native Memory Review started automatically: Pressure Review · trigger=context-full.',
       data: { reason: 'context-limit' } }]);
     // Its credit is announced as finished, as its start was.
     const through = h.strategy.getReviewedThroughSequence();
     expect(h.notices.filter((n) => n.kind === 'bundle-native-review-finished')).toEqual([{
       kind: 'bundle-native-review-finished',
-      message: `Native Memory Review finished (approaching context limit): reviewed through sequence ${through} after 1 attempt(s); ` +
+      message: `Native Memory Review finished (Pressure Review · trigger=context-full): reviewed through sequence ${through} after 1 attempt(s); ` +
         'no memory writes; the context window moves past it.',
       data: {
         reason: 'context-limit', throughSequence: through, attempts: 1, reviewedThroughSequence: through,
@@ -19367,7 +19389,7 @@ describe.if(HAS_SHARED_ROUND)('v1 ordinary admission at 70%', () => {
       expect(message).toContain('New history does not reopen a stopped pressure episode.');
       expect(message).not.toContain('not a Review decision');
     }
-    expect(frame.data).toEqual({ code: 'invalid-decision', category: 'reply-unusable', detail: 'no-json-object', pressureRecovery: true });
+    expect(frame.data).toEqual({ code: 'invalid-decision', category: 'reply-unusable', detail: 'no-json-object', trigger: 'context-full', pressureRecovery: true });
     for (let i = 0; i < 3; i++) {
       clock += 60 * 60_000;
       await h.fw.maintenanceTick();
@@ -20019,7 +20041,7 @@ describe.if(HAS_SHARED_ROUND)('v1 ordinary admission at 70%', () => {
         expect(h.strategy.getAnchor()).toBe(old2.sequence);
         const answered = ordinaryRequests(h)[0]!;
         expect(firstText(answered.messages[0])).toContain(NOTE);
-        expect(firstText(answered.messages[0])).not.toContain('history--search');
+        expect(firstText(answered.messages[0])).toContain('stay in Chronicle. You can find older messages with history--search. The newest');
         const sent = JSON.stringify(answered.messages);
         expect(sent).toContain(JSON.stringify((old2.content[0] as { text: string }).text).slice(1, -1));
         expect(sent).toContain(QUESTION);

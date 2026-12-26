@@ -17,8 +17,8 @@ import {
   readIdleScanCursor,
 } from '../extensions/bundle-memory/review-runner.js';
 import { BundleStore, coreTextBytes, snapshot } from '../extensions/bundle-memory/bundle-store.js';
+import { pageExpiresAt } from '../extensions/bundle-memory/frontmatter-dates.js';
 import { DEFAULT_REVIEW_PROMPTS, resolveReviewPrompts, ReviewPrompts } from '../extensions/bundle-memory/review-prompts.js';
-import { handoffHasForCore, handoffHasRecordParts, timelineRecordNeedsFold } from '../extensions/bundle-memory/timeline-file.js';
 import type { ReviewListing } from '../extensions/bundle-memory/okfy.js';
 
 const dirs: string[] = [];
@@ -490,7 +490,7 @@ describe('idle task list: oversized pages from honest sizes', () => {
     const first = planIdleFoldTasks(listing, () => null, 4000, DEFAULT_REVIEW_PROMPTS, { sizeOf });
     expect(asked).toHaveLength(IDLE_FOLD_TASK_MAX_SIZE_CHECKS);
     expect(first.text).toBeNull();
-    expect(first.cursor).toEqual({ version: 1, sizes: notes(IDLE_FOLD_TASK_MAX_SIZE_CHECKS) });
+    expect(first.cursor).toEqual({ version: 1, sizes: notes(IDLE_FOLD_TASK_MAX_SIZE_CHECKS), expires: notes(IDLE_FOLD_TASK_MAX_READS) });
     asked.length = 0;
     const second = planIdleFoldTasks(listing, () => null, 4000, DEFAULT_REVIEW_PROMPTS, { sizeOf, cursor: first.cursor });
     expect(asked[0]).toBe(notes(IDLE_FOLD_TASK_MAX_SIZE_CHECKS + 1));
@@ -577,17 +577,61 @@ describe('idle task list: the size of the core text the request carries', () => 
   });
 });
 
-describe('deferred work: the "idle_work" signal and the records Idle must still weigh', () => {
+describe('idle task list: topic pages past their "expires" date', () => {
+  const now = Date.UTC(2026, 11, 26, 9);
+  const topic = (n: number) => `notes/topics/p${String(n).padStart(4, '0')}`;
+  const page = (expires?: string) => `---\ntype: Memory\ntitle: t\n${expires === undefined ? '' : `expires: ${expires}\n`}---\n`;
+  const plan = (heads: Record<string, string | null>, cursor: unknown = null) => planIdleFoldTasks(
+    { concepts: Object.keys(heads).map((id) => concept(id, `About ${id}`)) }, (id) => {
+      if (heads[id] === null) throw new Error('unreadable');
+      return heads[id]!;
+    }, undefined, DEFAULT_REVIEW_PROMPTS, { cursor: readIdleScanCursor(cursor), now });
+
+  test('a page that expired yesterday is listed and is gone after its date is renewed; one that holds through today is not listed', () => {
+    const heads: Record<string, string> = { [topic(1)]: page('2026-12-25'), [topic(2)]: page('2026-12-26'), [topic(3)]: page() };
+    const listed = plan(heads);
+    expect(listed.expired).toEqual([topic(1)]);
+    expect(listed.text).toContain('Topic pages past their "expires" date on 2026-12-26, the longest past first (1 listed; 3 of 3 pages checked).');
+    expect(listed.text!.endsWith(`\n- ${topic(1)}: About ${topic(1)}`)).toBe(true);
+    heads[topic(1)] = page('2027-06-30');
+    expect(plan(heads)).toMatchObject({ expired: [], text: null });
+  });
+
+  test('at most five, the longest past first; dates that are not dates, unreadable pages and timeline records are left out', () => {
+    const listed = plan({
+      [topic(1)]: page('2026-12-20'), [topic(2)]: page('2026-02-30'), [topic(3)]: page('next spring'), [topic(4)]: null,
+      [topic(5)]: page('"2025-01-01"'), [topic(6)]: page('2026-12-26T08:59:00Z'), [topic(7)]: page('2026-12-26T09:01:00Z'),
+      [topic(8)]: page("'2026-11-01 10:00:00+02:00'"), [topic(9)]: page('2026-12-01'), [topic(10)]: page('2026-10-01'), [topic(11)]: 'no frontmatter',
+      'notes/timeline/2026-11/x': '---\ntype: timeline\nexpires: 2020-01-01\nfolded: true\n---\n',
+    });
+    expect(listed.expired).toEqual([5, 10, 8, 9, 1].map(topic));
+    expect(pageExpiresAt(page('2026-12-26T11:00:00+02:00'))).toBe(now);
+    expect(pageExpiresAt(page('2026-12-26T09:00'))).toBe(now);
+  });
+
+  test('over 200 pages: the scan goes round with a cursor of its own that is stored beside the others', () => {
+    const heads = Object.fromEntries(Array.from({ length: 201 }, (_, n) => [topic(n + 1), page(n === 200 ? '2026-12-01' : undefined)]));
+    const first = plan(heads);
+    expect(first).toMatchObject({ expired: [], text: null, cursor: { version: 1, expires: topic(200) } });
+    const second = plan(heads, JSON.parse(JSON.stringify(first.cursor)));
+    expect(second.expired).toEqual([topic(201)]);
+    expect(second.text).toContain('200 of 201 pages checked');
+    expect(readIdleScanCursor({ version: 1, expires: '../x' })).toEqual({ version: 1 });
+  });
+});
+
+describe('deferred work: the "idle_work" field', () => {
   const noChange = (more: Record<string, unknown>) => JSON.stringify({ action: 'no_change', summary: 's', candidates: [], ...more });
   const plan = (more: Record<string, unknown>) => JSON.stringify({ action: 'plan', summary: 's', candidates: ['c'],
     updates: [{ path: 'notes/a', mode: 'create', baseSha256: 'absent', content: 'x' }], ...more });
 
-  test('a final decision\'s "idle_work": true is read only where offered; any other value is no signal', () => {
+  test('a final decision\'s "idle_work" is read only where offered; anything but true or false is no answer', () => {
     for (const late of [false, true]) {
       const options = { tolerant: !late, late, idleWork: true };
       expect(parseReadBeforeWriteStep(noChange({ idle_work: true }), 4, options)).toMatchObject({ action: 'no_change', idleWork: true });
       expect(parseReadBeforeWriteStep(plan({ idle_work: true }), 4, options)).toMatchObject({ action: 'plan', idleWork: true });
-      for (const other of [false, 'true', 1, null]) {
+      expect(parseReadBeforeWriteStep(noChange({ idle_work: false }), 4, options)).toMatchObject({ action: 'no_change', idleWork: false });
+      for (const other of ['true', 1, null]) {
         expect(parseReadBeforeWriteStep(noChange({ idle_work: other }), 4, options)).not.toHaveProperty('idleWork');
       }
     }
@@ -600,71 +644,9 @@ describe('deferred work: the "idle_work" signal and the records Idle must still 
       4, { late: true, idleWork: true })).toThrow('unsupported keys');
   });
 
-  test('a record stays open with the signal in any language; a Gap record the Host cannot read as its parts stays open; legacy parts keep their meaning', () => {
-    const ukrainian = 'Вирішено: Ада обрала вівторок для щотижневої зустрічі.\nВідкрито: нічого.\nДля ядра: Ада сказала «зустрічі по вівторках».';
-    const german = 'Entschieden: nichts Neues.\nOffen: nichts.\nZuletzt: der Termin.';
-    const english = 'Decided: Ada named Tuesdays.\nOpen: nothing.\nLast: the meeting day.';
-    expect([ukrainian, german].map(handoffHasRecordParts)).toEqual([false, false]);
-    expect(handoffHasRecordParts(english)).toBe(true);
-    // The machine signal, whatever the kind and language.
-    for (const kind of ['idle', 'full', 'manual', 'review', 'gap'] as const) {
-      for (const handoff of [ukrainian, german, english, undefined]) {
-        expect(timelineRecordNeedsFold({ kind, changed: false, idleWork: true, ...(handoff ? { handoff } : {}) })).toBe(true);
-      }
-    }
-    // A Gap record without the signal: open unless it reads as the Host's parts with nothing for core.
-    expect(timelineRecordNeedsFold({ kind: 'gap', changed: false, handoff: ukrainian })).toBe(true);
-    expect(timelineRecordNeedsFold({ kind: 'gap', changed: false, handoff: german })).toBe(true);
-    expect(timelineRecordNeedsFold({ kind: 'gap', changed: false })).toBe(true);
-    expect(timelineRecordNeedsFold({ kind: 'gap', changed: false, handoff: english })).toBe(false);
-    expect(timelineRecordNeedsFold({ kind: 'gap', changed: false, handoff: `${english}\nFor core: none.` })).toBe(false);
-    expect(timelineRecordNeedsFold({ kind: 'gap', changed: false, handoff: `${english}\nFor core: Ada said "Tuesdays".` })).toBe(true);
-    expect(timelineRecordNeedsFold({ kind: 'gap', changed: false, handoff: english, incomplete: true })).toBe(true);
-    // Any other pass without the signal: as before, its no_change record is folded at once in any language.
-    expect(timelineRecordNeedsFold({ kind: 'idle', changed: false, handoff: ukrainian })).toBe(false);
-    expect(timelineRecordNeedsFold({ kind: 'full', changed: false, handoff: 'For core: a rule' })).toBe(false);
-    expect(timelineRecordNeedsFold({ kind: 'idle', changed: true })).toBe(true);
-  });
-
-  test('legacy "For core:" parts in Markdown are read; any other mention of core keeps a Gap record open; an empty part does not', () => {
-    const english = 'Decided: Ada named Tuesdays.\nOpen: nothing.\nLast: the meeting day.';
-    const rule = 'Ada said "meetings are on Tuesdays from now on".';
-    for (const label of ['**For core:**', '**For core**:', '- For core:', '* **For core:**', '## For core:', '> For core:', '__For core:__', '1. For core:']) {
-      const inline = `${english}\n${label} ${rule}`;
-      const below = `${english}\n${label}\n- ${rule}`;
-      for (const handoff of [inline, below]) {
-        expect([handoff, handoffHasForCore(handoff)]).toEqual([handoff, true]);
-        expect([handoff, timelineRecordNeedsFold({ kind: 'gap', changed: false, handoff })]).toEqual([handoff, true]);
-      }
-      for (const nothing of ['none', '*none*', '**None.**', '-', 'n/a']) {
-        const handoff = `${english}\n${label} ${nothing}`;
-        expect([handoff, handoffHasForCore(handoff)]).toEqual([handoff, false]);
-        expect([handoff, timelineRecordNeedsFold({ kind: 'gap', changed: false, handoff })]).toEqual([handoff, false]);
-      }
-    }
-    // A heading may leave the colon out, alone on its line. With words after it on the line it is no label, and the
-    // record stays open all the same, whatever the words.
-    expect(handoffHasForCore(`${english}\n### For core\n- ${rule}`)).toBe(true);
-    expect(handoffHasForCore(`${english}\n### For core\nnone`)).toBe(false);
-    expect(timelineRecordNeedsFold({ kind: 'gap', changed: false, handoff: `${english}\n### For core\nnone` })).toBe(false);
-    for (const words of [rule, 'none']) {
-      expect(handoffHasForCore(`${english}\n### For core ${words}`)).toBe(false);
-      expect(timelineRecordNeedsFold({ kind: 'gap', changed: false, handoff: `${english}\n### For core ${words}` })).toBe(true);
-    }
-    // Headings in Markdown are still the Host's parts; a later part ends the For core part.
-    expect(handoffHasRecordParts('**Decided:** x.\n## Open\nnothing')).toBe(true);
-    expect(handoffHasForCore('**For core:** none\n**Last:** the meeting day.')).toBe(false);
-    // Mid-line: not a part the Host reads, but the record speaks of core, so a Gap record stays open.
-    const midLine = `${english} **For core:** ${rule}`;
-    expect(handoffHasForCore(midLine)).toBe(false);
-    expect(timelineRecordNeedsFold({ kind: 'gap', changed: false, handoff: midLine })).toBe(true);
-    expect(timelineRecordNeedsFold({ kind: 'gap', changed: false, handoff: `${english}\nNothing for core here.` })).toBe(true);
-    // "For core" without a colon and not a heading is not a label, and plain words elsewhere are not core.
-    expect(handoffHasForCore(`${english}\nFor core reasons we waited.`)).toBe(false);
-    expect(timelineRecordNeedsFold({ kind: 'gap', changed: false, handoff: `${english}\nForecast: rain.` })).toBe(false);
-  });
-
-  test('the prompt key idleWork: a recipe text must keep "idle_work"', () => {
+  test('the prompt keys idleWork and gap.idleWork: a recipe text must keep "idle_work"; a Gap Review is told to answer it always', () => {
+    expect(DEFAULT_REVIEW_PROMPTS.text('gap.idleWork')).toContain('Always add "idle_work"');
+    expect(() => resolveReviewPrompts({ gap: { idleWork: 'Say when work is left.' } })).toThrow();
     expect(DEFAULT_REVIEW_PROMPTS.text('idleWork')).toContain('"idle_work": true');
     const own = 'Wenn der Eintrag Arbeit für Idle lässt, füge "idle_work": true hinzu.';
     expect(new ReviewPrompts(resolveReviewPrompts({ idleWork: own })).text('idleWork')).toBe(own);
