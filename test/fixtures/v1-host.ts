@@ -1,6 +1,6 @@
 // A small Host of the v1 window for the Bundle Memory tests: the real agent-framework, Chronicle and strategy,
 // a scripted provider and an in-memory Review client. No network, provider or credentials.
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { AgentFramework, type Module, type ProcessEvent, type TraceEvent } from '@animalabs/agent-framework';
 import {
@@ -127,7 +127,7 @@ export interface V1HostOptions {
   now?: () => number;
   contextBudgetTokens?: number;
   nativeReview?: Record<string, unknown>;
-  /** Open over an existing directory (bundle and store as they are): a cold reopen. */
+  /** Open over this directory, its bundle and store as they are: a cold reopen. One that holds no bundle yet gets it. */
   reuseDir?: string;
   /** Messages come through this channel server: agent-framework then stores its own rows around a turn (a routing notice, the `[delivered]` receipt). */
   channel?: ReturnType<typeof channelServer>;
@@ -143,7 +143,7 @@ export async function v1Host(opts: V1HostOptions = {}) {
   const dir = opts.reuseDir ?? mkdtempSync(join(process.cwd(), 'tmp-v1-host-'));
   if (!dirs.includes(dir)) dirs.push(dir);
   const bundlePath = join(dir, 'bundle');
-  if (!opts.reuseDir) {
+  if (!existsSync(bundlePath)) {
     for (const sub of ['dna', 'core', 'notes']) mkdirSync(join(bundlePath, sub), { recursive: true });
     writeFileSync(join(bundlePath, 'dna/10-fixture.md'), 'Synthetic DNA.\n');
     writeFileSync(join(bundlePath, 'core/standing.md'),

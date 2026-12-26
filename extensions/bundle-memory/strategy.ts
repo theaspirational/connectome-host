@@ -1286,16 +1286,11 @@ export class BundleMemoryStrategy implements ContextStrategy {
       if (timelineTypeFault(declared) !== null) throw new TimelineTypeUndeclaredError();
     }
     // A Chronicle with no memory state at all, over a bundle that was published to: refused before anything is stored in it.
-    if (this.config.gitPublication && !ctx.store.listStates().some(s => s.id.endsWith(memoryStateId('')))) {
-      const lost = lostConversation(this.coordinator.store);
-      if (lost !== null) throw new Error(lost);
-    }
-    let alreadyRegistered = false;
+    if (this.config.gitPublication && !ctx.store.listStates().some(s => s.id.endsWith(memoryStateId('')))) this.refuseLostConversation();
     try {
       ctx.store.registerState({ id: this.stateId, strategy: 'snapshot' });
     } catch (err) {
-      if (!(err instanceof Error && err.message === `State already exists: ${this.stateId}`)) throw err;
-      alreadyRegistered = true;
+      if (!stateExists(err)) throw err;
     }
     this.timelineId = `${ctx.namespace}/bundle-memory:v1-timeline`;
     this.v1TimelineOff = false;
@@ -1312,7 +1307,7 @@ export class BundleMemoryStrategy implements ContextStrategy {
       try {
         ctx.store.registerState({ id: this.timelineId, strategy: 'append_log' });
       } catch (err) {
-        if (!(err instanceof Error && err.message === `State already exists: ${this.timelineId}`)) {
+        if (!stateExists(err)) {
           this.v1TimelineOff = true;
           console.warn('[bundle-memory] v1 timeline is off for this process: its state could not be registered');
         }
@@ -1328,11 +1323,11 @@ export class BundleMemoryStrategy implements ContextStrategy {
         ctx.store.registerState({ id: this.idleScanId, strategy: 'snapshot' });
         this.idleScanStored = true;
       } catch (err) {
-        if (err instanceof Error && err.message === `State already exists: ${this.idleScanId}`) this.idleScanStored = true;
+        if (stateExists(err)) this.idleScanStored = true;
         else console.warn('[bundle-memory] idle scan cursor is kept in this process only: its state could not be registered');
       }
     }
-    this.loadState(dna, alreadyRegistered);
+    this.loadState(dna);
     this.flushV1Timeline();
     this.restoreV1Pressure();
     this.coordinator.bindRolloverPredictor(() => this.willRolloverOnNextSelect());
@@ -8144,11 +8139,21 @@ export class BundleMemoryStrategy implements ContextStrategy {
     }));
   }
 
-  private loadState(dna: Extract<DnaVerificationResult, {ok: true}>, alreadyRegistered: boolean): void {
+  /** gitPublication: no conversation is begun over a bundle an earlier one published to. */
+  private refuseLostConversation(): void {
+    const lost = this.config.gitPublication ? lostConversation(this.coordinator.store) : null;
+    if (lost !== null) throw new Error(lost);
+  }
+
+  private loadState(dna: Extract<DnaVerificationResult, {ok: true}>): void {
     if (!this.store) return;
     const raw = this.store.getStateJson(this.stateId) as PersistedBundleStrategyState | null;
     if (raw === null || raw === undefined) {
-      if (alreadyRegistered) throw this.coordinator.packError('Missing stored memory state');
+      // Registered and never written: a first start that was cut in between. It is begun again here. Only what a written
+      // state leaves behind it (an entry of the timeline, a publication) says that one is lost.
+      if (this.config.nativeReview.v1Timeline && !this.v1TimelineOff && (this.store.getStateLen(this.timelineId) ?? 0) > 0)
+        throw this.coordinator.packError('Missing stored memory state');
+      this.refuseLostConversation();
       const core = this.coordinator.loadDiskCore(dna.text);
       this.state = defaultState(core, dna.sha256);
       this.persistState();
@@ -8467,6 +8472,9 @@ function withoutPassedV1WindowMove(
         ...(owed.entry === true ? { entry: true as const } : {}) } }
     : rest;
 }
+
+/** Chronicle's own word that a state is registered already. */
+const stateExists = (err: unknown): boolean => (err as { code?: unknown } | null)?.code === 'StateExists';
 
 const seqOk = (v: unknown, max: number): v is number => Number.isSafeInteger(v) && (v as number) >= 0 && (v as number) <= max;
 const countOk = (v: unknown): v is number => Number.isSafeInteger(v) && (v as number) >= 0;
