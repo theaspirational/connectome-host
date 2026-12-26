@@ -133,7 +133,7 @@ for await (const line of createInterface({ input: process.stdin })) {
     expect([failed, asked()]).toEqual([2, ['write', 'read', 'write']]);
   }, 15_000);
 
-  test('what a process holds is not looked for in another one', async () => {
+  test('one that holds something is not ended for being idle, and its end is told', async () => {
     standIn();
     let [needed, failed] = [true, 0];
     const one = make(100, { needed: () => needed, failed: () => { failed++; } });
@@ -143,8 +143,7 @@ for await (const line of createInterface({ input: process.stdin })) {
     expect(await waitForEnd(first!, 0)).toBe(false);
     await kill();
     await until(() => failed === 1);
-    await expect(one.call('step', {})).rejects.toThrow('OKFy stopped');
-    expect(pids()).toHaveLength(1);
+    expect([one.alive, pids().length]).toEqual([false, 1]);
     needed = false;
     expect(await pidOf(one.call('step', {}))).toBe(pids()[1]!);
   });
@@ -274,7 +273,7 @@ describe.skipIf(!PYTHON)('a Review over the real OKFy', () => {
     const plan = await stage(memory, 'notes/one');
     await kill();
     await until(() => memory.publications!.lost());
-    await expect(plan.publish(() => true, () => {})).rejects.toThrow('OKFy stopped; nothing was sent');
+    await expect(plan.publish(() => true, () => {})).rejects.toThrow('OKFy stopped; nothing was published');
     expect(main()).toBe(tip);
     expect((await publish(memory, 'notes/one'))!.commit).toBe(main());
   }, 60_000);

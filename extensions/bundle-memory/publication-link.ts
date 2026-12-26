@@ -298,6 +298,7 @@ export interface PublicationProcess {
   read(tool: string, input: Fields): Promise<string>;
   call(tool: string, input: Fields): Promise<string>;
   tools(): Promise<unknown>;
+  alive(): boolean;
 }
 
 /**
@@ -362,8 +363,12 @@ export function linkPublications(
 
   const ledgerBeforePublication = () => ledgerBeforeWrite().catch(() => 'ledger-unknown');
   const plansOn = {
-    // A plan that was only opened has changed nothing: it is opened again where the process ended first. Every step after that is of that process.
-    call: (tool: string, input: Fields) => tool === PLAN_BEGIN_TOOL ? okfy.read(tool, input) : okfy.call(tool, input),
+    call: async (tool: string, input: Fields) => {
+      // To open a plan changes nothing: it is asked again where the process ended first. All that follows is of the process that has the plan.
+      if (tool === PLAN_BEGIN_TOOL) return okfy.read(tool, input);
+      if (!okfy.alive()) throw new Error('OKFy stopped');
+      return okfy.call(tool, input);
+    },
     journal: journalOf, lost: () => { lost = true; },
   };
   /** Its plan has OKFy's review lock: whatever else of this client needs the lock, or a plan, waits for it. */

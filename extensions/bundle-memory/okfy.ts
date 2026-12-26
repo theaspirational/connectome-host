@@ -954,7 +954,7 @@ function reviewMemoryOver(config: McplServerConfig, publications: ReviewPublicat
     throw error;
   });
   // With publications there is no other way to write: an OKFy without them is refused, never written to directly.
-  const link = publications && linkPublications({ read, call, tools: listTools },
+  const link = publications && linkPublications({ read, call, tools: listTools, alive: () => okfy.alive },
     publications.journal, publications.ledgerBeforeWrite, () => clonesLeft(publications.scratch),
     () => preparePublicationScratch(publications.scratch));
   const okfy = new OkfyProcess(config, publications && {

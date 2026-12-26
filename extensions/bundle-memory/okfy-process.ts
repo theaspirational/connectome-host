@@ -55,14 +55,15 @@ export class OkfyProcess {
     return this.repeatable(connection => connection.sendToolsCall(tool, whole));
   }
 
+  /** Whether one runs that a further call would go to. */
+  get alive(): boolean { return this.current?.connection.isConnected === true; }
+
   tools(): Promise<unknown> {
     return this.repeatable(async connection => (await connection.sendToolsList()).tools);
   }
 
   /** Any other call: sent once, whatever becomes of it. */
   async call(tool: string, input: Record<string, unknown>): Promise<CallResult> {
-    // What the call is about went with the process that held it.
-    if (this.owner.needed?.() && !this.current?.connection.isConnected) throw new OkfyNoAnswerError('OKFy stopped');
     const running = await this.running();
     running.calls++;
     try {
@@ -115,7 +116,7 @@ export class OkfyProcess {
   }
 
   private running(): Promise<Running> {
-    if (this.current?.connection.isConnected) return Promise.resolve(this.current);
+    if (this.current && this.alive) return Promise.resolve(this.current);
     return this.starting ??= this.start().finally(() => { this.starting = null; });
   }
 
