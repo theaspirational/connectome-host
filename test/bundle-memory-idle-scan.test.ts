@@ -637,11 +637,11 @@ describe('deferred work: the "idle_work" field', () => {
     }
     // Not offered: a tolerant pass ignores it, a strict (late) pass refuses the unknown key as before.
     expect(parseReadBeforeWriteStep(noChange({ idle_work: true }), 4, { tolerant: true })).not.toHaveProperty('idleWork');
-    expect(() => parseReadBeforeWriteStep(noChange({ idle_work: true }), 4, { late: true })).toThrow('unsupported keys');
-    expect(() => parseReadBeforeWriteStep(plan({ idle_work: true }), 4, { late: true })).toThrow('unsupported keys');
+    expect(() => parseReadBeforeWriteStep(noChange({ idle_work: true }), 4, { late: true })).toThrow('does not take "idle_work"');
+    expect(() => parseReadBeforeWriteStep(plan({ idle_work: true }), 4, { late: true })).toThrow('does not take "idle_work"');
     // A lookup never carries it.
     expect(() => parseReadBeforeWriteStep(JSON.stringify({ action: 'lookup', summary: 's', candidates: [], shows: ['notes/a'], idle_work: true }),
-      4, { late: true, idleWork: true })).toThrow('unsupported keys');
+      4, { late: true, idleWork: true })).toThrow('does not take "idle_work"');
   });
 
   test('the prompt keys idleWork and gap.idleWork: a recipe text must keep "idle_work"; a Gap Review is told to answer it always', () => {
