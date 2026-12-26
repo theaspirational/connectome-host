@@ -41,7 +41,6 @@
     "test/bundle-memory-request-estimate.test.ts"
   ],
   "exclude": [
-    "extensions/bundle-memory/scripts/compat",
     "extensions/bundle-memory/pilots"
   ]
 }

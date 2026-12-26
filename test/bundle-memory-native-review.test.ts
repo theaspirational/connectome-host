@@ -21088,8 +21088,7 @@ describe.if(HAS_SHARED_ROUND)('v1 ordinary admission at 80%', () => {
       };
       mkdirSync(env.HOME);
       mkdirSync(env.TMPDIR);
-      // The OKFy that OKFY_PYTHON has, not the closure's pin (scripts/closure/pins.json): the recall needs an OKFy
-      // whose search takes a folder.
+      // The OKFy that OKFY_PYTHON has, not the pilot's pin: the recall needs an OKFy whose search takes a folder.
       const bundle = provisionBundleMemory({ targetDir: join(root, 'pilot'), okfyPython: OKFY_PYTHON!, hostEnv: env });
       expect(bundle.okfySourceMode).toBe('python-env');
       const git = (...args: string[]) =>

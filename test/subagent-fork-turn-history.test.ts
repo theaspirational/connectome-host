@@ -13,13 +13,13 @@
  * it, the first case could pass on parent requests alone.
  *
  * This holds on both stacks the Host is built with: the stock lock, where a
- * context manager's window is its record, and the Bundle Memory Pilot closure
- * (extensions/bundle-memory/scripts/closure), where agent-framework presents rows into each
- * agent's window (#291). There, a row written straight into a context manager
+ * context manager's window is its record, and the stack of the Bundle Memory
+ * releases, where agent-framework presents rows into each agent's window
+ * (#291). There, a row written straight into a context manager
  * with addMessage, outside the framework, stays out of the window until the
  * framework presents it, and a fork's dry compile of the parent doesn't see it.
- * Several subagent tests write their parent history that way; their failures on
- * the closure are listed in its pins.json hostCompatibility, not covered here.
+ * Several subagent tests write their parent history that way; their failures
+ * there are not covered here.
  * What this shows is inheritance of a turn-delivered message by one sync fork;
  * not arbitrary history, queued forks or direct context-manager writes.
  */
