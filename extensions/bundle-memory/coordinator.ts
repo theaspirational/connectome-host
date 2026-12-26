@@ -174,6 +174,12 @@ export interface BundleRuntimeHooks {
    */
   askHandoffWake?: (through: Sequence) => boolean;
   /**
+   * Queue again the wake of the resident's stored message `id`, which went with the process that held it (AF
+   * `wakeForStoredMessage`): true when a turn was asked for. Absent, as with an AF without it: the message is answered
+   * when the next one comes.
+   */
+  wakeStoredMessage?: (id: string) => boolean;
+  /**
    * AF's own account of the resident's turn waiting in a budget hold
    * (`getBudgetHoldWitness`). `none`: no turn waits there. `initial`: AF
    * recorded the hold as an initial ordinary start refused at the admission
@@ -485,6 +491,15 @@ export class BundleMemoryCoordinator {
   takeHandoffWake(through: Sequence): boolean {
     try {
       return this.handoffWakeTakerFn?.(through) === true;
+    } catch {
+      return false;
+    }
+  }
+
+  /** BundleRuntimeHooks.wakeStoredMessage; false without the hook or when it fails. */
+  wakeStoredMessage(id: string): boolean {
+    try {
+      return this.runtimeHooks.wakeStoredMessage?.(id) === true;
     } catch {
       return false;
     }

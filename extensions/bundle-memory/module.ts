@@ -113,6 +113,7 @@ export class BundleMemoryModule implements Module {
           return false;
         }
       },
+      wakeStoredMessage: (id: string) => fw.wakeForStoredMessage?.(agentName, id) === true,
       heldTurn: () => {
         try {
           if (typeof fw.getBudgetHoldWitness !== 'function') return { kind: 'unknown' };

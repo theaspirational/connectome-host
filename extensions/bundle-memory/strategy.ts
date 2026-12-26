@@ -1241,6 +1241,8 @@ export class BundleMemoryStrategy implements ContextStrategy {
   /** Review model rounds a pressure pass handed to transport (no model start vs a failed model round). */
   private v1PressureRoundsSent = 0;
 
+  /** The last process of this store ended while a turn waited for a Review (restoreV1Pressure, v1WakeLostTurn). */
+  private v1LostTurn = false;
   /** One episode survives appended/edited rows, refused recompiles and (persisted) a restart. */
   private admissionPressure: V1PressureEpisode | null = null;
   /** nativeReview.v1SnapshotBeside: said once that this framework does not admit a round beside a turn. */
@@ -1465,6 +1467,7 @@ export class BundleMemoryStrategy implements ContextStrategy {
     this.v1OpenStream = null;
     this.v1LastOrdinaryCall = null;
     this.v1PressureFailed = null;
+    this.v1LostTurn = false;
     this.admissionPressure = null;
     this.v1HandoffWakeSettled = null;
     this.v1HandoffWakeTaken = null;
@@ -1626,6 +1629,7 @@ export class BundleMemoryStrategy implements ContextStrategy {
     if (owed && owed.throughSequence >= this.state.anchor) this.v1WindowBoundary = owed.throughSequence;
     const saved = this.state.v1Pressure;
     if (!saved) return;
+    this.v1LostTurn = true;
     // The window moved past B already, or opened with turns through B (v1CarriedThrough): the episode is over, and the
     // admission of the next start decides anew. A crash can fall between that move and the save of the end.
     if (saved.moveThrough === undefined && saved.boundary !== null && this.v1OpensAt() > saved.boundary) return this.saveV1Pressure();
@@ -1650,6 +1654,20 @@ export class BundleMemoryStrategy implements ContextStrategy {
       // Credit or gap: which one is only for notices, already sent.
       if (this.state.reviewedThroughSequence < saved.moveThrough) this.admissionPressure.settled = 'gap';
     }
+  }
+
+  /**
+   * A turn waited for a Review when the last process ended. Its message is stored, but its wake went with that process, so
+   * nobody would answer before the next message. The wakes of all that was stored since the resident last spoke are asked for
+   * again, once: AF merges them into one turn, as at their arrival, and leaves out rows that are no message or woke nobody. The
+   * turn meets the restored episode as any other start does, and waits for its Review or opens the window it owes.
+   */
+  private v1WakeLostTurn(ctx: StrategyContext): void {
+    this.v1LostTurn = false;
+    const rows = this.v1Rows(ctx.messageStore.getAll());
+    const spoke = rows.map((row) => row.participant).lastIndexOf(this.coordinator.getAgentName());
+    const asked = rows.slice(spoke + 1).filter((row) => this.coordinator.wakeStoredMessage(row.id));
+    if (asked.length > 0) console.log(`[bundle-memory] ${asked.length} message(s) waited for a Memory Review when the last process ended; their turn is asked for again`);
   }
 
   /** Save the episode (or its end) with the rest of the state. A failed save is a storage fault. */
@@ -4493,6 +4511,7 @@ export class BundleMemoryStrategy implements ContextStrategy {
         description: 'Memory Review in progress',
       };
     }
+    if (this.v1LostTurn && !this.coordinator.isStopped()) return { ready: false, description: 'A message that waited for a Memory Review is due its turn' };
     const pressure = this.admissionPressure;
     if (pressure) {
       // Settled: one recompile, whose select moves the window (anchor only
@@ -8154,6 +8173,7 @@ export class BundleMemoryStrategy implements ContextStrategy {
 
   async tick(ctx: StrategyContext): Promise<void> {
     this.lastStrategyCtx = ctx;
+    if (this.v1LostTurn && !this.coordinator.isStopped()) this.v1WakeLostTurn(ctx);
     if (this.publicationLookDue()) void this.releasePublications();
     this.v1StallCheck();
     // A held turn has priority over a late Review: its model round ends now.

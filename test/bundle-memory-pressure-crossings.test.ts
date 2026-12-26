@@ -118,9 +118,11 @@ describe('background Pressure Review: crossings', () => {
     expect(h.strategy.getV1Gaps()).toEqual([]);
   }, 60_000);
 
-  test('a restart while a message waits for the background Review: the state goes on from there, nothing is lost or reviewed twice, and the next message brings both', async () => {
+  test('a restart while a message waits for the background Review: the state goes on from there, nothing is lost or reviewed twice, and the message is answered in its channel without another one', async () => {
     for (const credited of [true, false]) {
-      const { h, reopen } = await clockedHost();
+      const channel = channelServer(['team', 'other']);
+      channels.push(channel);
+      const { h, reopen } = await clockedHost({ channel });
       await h.turn('OLD: ' + prose(52_000));
       const { go, ticked } = await reviewInFlight(h, credited ? noChange(ONE) : () => { throw new Error('the process ends'); });
       h.push('WAITING: ' + prose(20_000));
@@ -131,11 +133,18 @@ describe('background Pressure Review: crossings', () => {
       await ticked.catch(() => {});
       expect(r.strategy.getReviewedThroughSequence() > 0).toBe(credited);
       if (!credited) r.scripted.reviews.push(noChange(ONE));
-      await r.tick(2);
-      const next = messages(await r.turn('NEXT: are you there?'));
+      const before = channel.published.length;
+      r.scripted.ordinary.push(() => [{ type: 'text', text: 'HERE: I read what you wrote.' }]);
+      await r.tick();
+      await until(() => channel.published.length > before, 'the message was not answered after the restart');
+      expect(channel.published.slice(before)).toEqual([{ channelId: 'team', text: expect.stringContaining('HERE: I read what you wrote.') }]);
+      const next = messages(r.requests('stream').at(-1)!);
       expect(next).toContain('RECORD-ONE');
       expect(next).toContain('WAITING: ');
       expect(next).not.toContain('OLD: ');
+      await until(() => !r.coordinator.isTurnActiveOrParked(), 'the turn did not end');
+      await r.tick(3);
+      expect(r.requests('stream')).toHaveLength(1);
       expect(r.requests('review')).toHaveLength(credited ? 0 : 1);
       expect(r.strategy.getV1PressureRecovery()).toBeNull();
       expect(r.strategy.getV1Gaps()).toEqual([]);
