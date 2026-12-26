@@ -649,6 +649,18 @@ const specs: Record<string, ReviewPromptSpec> = {
   'corrections.evidenceMore': { text: ' and {count} more', vars: ['count'] },
   ...Object.fromEntries(Object.entries(SOURCE_REFUSED).map(([why, text]) => [`corrections.sourceRefused.${why}`, { text }])),
 
+  // ---- What the Host itself puts on a timeline page, under "For notes:" (leaveOut) ----
+  'record.leftOut': {
+    text: 'Not written: {page} (the host left it out of the plan: {code}). What it was to say:\n{text}',
+    vars: ['page', 'code', 'text'],
+    required: ['{page}', '{text}'],
+  },
+  'record.leftOutNoText': {
+    text: 'Not written: {page} (the host left it out of the plan: {code}). Its text is not repeated here.',
+    vars: ['page', 'code', 'text'],
+    required: ['{page}'],
+  },
+
   // ---- The late (gap) Review ----
   'gap.intro': {
     text: 'Gap Review. You are reading a past stretch of conversation that no Memory Review covered at the time. ' +

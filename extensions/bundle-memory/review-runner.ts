@@ -3716,8 +3716,9 @@ async function runReadBeforeWriteReview(params: {
     if (!first || !last) return first ? 'invalid-end' : last ? 'invalid-start' : 'invalid-start-and-end';
     return { session: options.timelineFile!.session, branch: options.timelineFile!.branch, first, last };
   };
-  // A Pressure or Gap Review whose timeline page will be written and stays with Idle until it is folded: it leaves on that
-  // page what the topic pages should say ("for_notes"). The first changes core only; the second adds to topic pages that
+  // Whether the pass's timeline page will be written and stays with Idle until it is folded. Any pass then leaves on it a page
+  // of its plan that cannot be written (leaveOut), and a Pressure or Gap Review what the topic pages should say
+  // ("for_notes"). The first changes core only; the second adds to topic pages that
   // exist and creates none. Where that page has no date, stands already from an earlier attempt, or cannot be looked for,
   // the pass writes topic pages itself, as every other pass does.
   const recordTakesNotes = (): boolean => {
@@ -3730,8 +3731,9 @@ async function runReadBeforeWriteReview(params: {
       return false;
     }
   };
-  const pressureRecord = native !== undefined && options.writeOrigin?.trigger === 'context-full' && recordTakesNotes();
-  const gapRecord = late !== undefined && recordTakesNotes();
+  const recordOpen = recordTakesNotes();
+  const pressureRecord = recordOpen && native !== undefined && options.writeOrigin?.trigger === 'context-full';
+  const gapRecord = recordOpen && late !== undefined;
   // Not for a late pass with no record to put the rest on (it only adds), nor for the pilot itinerary.
   const maxNoteBytes = (native && !native.pilotItinerary) || gapRecord ? coordinator.config.nativeReview.maxNoteBytes : undefined;
   // An idle pass whose OKFy deletes (okfy_reorganize action "delete" and okfy_links): its plan may delete,
@@ -4431,6 +4433,11 @@ async function runReadBeforeWriteReview(params: {
     return writeRefusal(refusal.conceptId, refusal.okfyCode, declaredTypes, p);
   };
 
+  // The page OKFy refused with nothing of the plan written, for leaveOut. Not one that moved: a later pass reads it anew.
+  const unwritten = (refusal: ZeroEffectWriteRefusal | undefined): ReviewRefusal | undefined =>
+    refusal?.okfyCode === undefined || refusal.okfyCode === 'E_WRITE_BASE_MOVED' || refusal.timelineLanded ? undefined
+      : { code: `write-refused-${okfyRefusalDetail(refusal.okfyCode)}`, vars: { page: refusal.conceptId } };
+
   // Validate one plan against this pass's own reads and apply it. Every
   // update is checked before the first write; a refusal of the first write
   // with nothing landed is reported through `zeroEffectRefusal`.
@@ -4758,10 +4765,53 @@ async function runReadBeforeWriteReview(params: {
       `A ${pressureRecord ? 'Pressure' : 'Gap'} Review leaves ${pressureRecord ? 'topic' : 'new'} pages to its timeline record`,
       { code: 'plan-scope-refused', key: pressureRecord ? 'plan-core-only' : 'plan-gap-create', vars: { page: note.path } }) : null;
   };
+  // One page of a plan that cannot be written does not lose the others: once no correction is left for it, it is taken out
+  // of the plan, and what it was to say goes with "for_notes" onto the pass's timeline page, which so stays open for Idle
+  // Review. False, and the whole plan is refused as before: the pass has no such page; the plan deletes, moves, folds or
+  // splits pages; another page of it links to this one or gave lines to it; or the text would make the record too long to
+  // be read whole. A text the store refused, or one that holds the DNA, is named and not repeated.
+  type PlanStep = Extract<ReadBeforeWriteStep, { action: 'plan' }>;
+  let leftOut = false;
+  const leaveOut = (step: PlanStep, refusal: ReviewRefusal | undefined): boolean => {
+    if (!recordOpen || !refusal || step.deletes?.length || step.moves?.length || step.folded?.length) return false;
+    const at = step.updates.map((update) => update.path).lastIndexOf(String(refusal.vars?.page));
+    if (at < 0 || step.updates.some((update) => toSplit.has(update.path))) return false;
+    const page = step.updates[at]!;
+    const textOf = (update: ReadBeforeWriteUpdate): string => update.content || (update.patch ?? []).map((edit) => edit.new).join('\n');
+    const linesOf = (text: string): string[] => conceptBody(text).split('\n').map((line) => line.trim()).filter(Boolean);
+    const others = step.updates.filter((_, i) => i !== at);
+    const lines = new Set(linesOf(textOf(page)));
+    if (others.some((other) => {
+      if (page.mode === 'create' && linkedConceptIds(other.path, textOf(other)).includes(page.path)) return true;
+      const kept = new Set(linesOf(textOf(other)));
+      const had = other.patch ? other.patch.map((edit) => edit.old).join('\n') : wholeBefore(other) ?? '';
+      return linesOf(had).some((line) => !kept.has(line) && lines.has(line));
+    })) return false;
+    const present = new Set(linesOf(wholeBefore(page) ?? ''));
+    const text = refusal.key === 'plan-core-embeds-dna' || refusal.code.startsWith('write-refused-') ? ''
+      : page.patch ? page.patch.map((edit) => edit.new).join('\n') : conceptBody(page.content).split('\n').filter((line) => !present.has(line.trim())).join('\n').trim();
+    const forNotes = [...(step.forNotes !== undefined ? [step.forNotes] : []),
+      p.text(text ? 'record.leftOut' : 'record.leftOutNoText', { page: page.path, code: refusal.code, text })].join('\n\n');
+    if (forNotes.length > MAX_IDLE_REVIEW_SHOW_CHARS / 2) return false;
+    step.updates.splice(at, 1);
+    step.forNotes = forNotes;
+    leftOut = true;
+    console.warn(`[bundle-memory] Memory Review left one page out of its plan (${refusal.code}); its timeline page keeps it for Idle Review`);
+    return true;
+  };
+  // What still stands against a plan once the pages it can do without are left out of it. `check`: the same check again.
+  const unlessLeftOut = async (
+    step: PlanStep, failure: MemoryReviewFailure, check: () => MemoryReviewFailure | null | Promise<MemoryReviewFailure | null>,
+  ): Promise<MemoryReviewFailure | null> => {
+    let standing: MemoryReviewFailure | null = failure;
+    while (standing && leaveOut(step, mending.get(standing))) standing = await check();
+    return standing;
+  };
   // Every check of a plan's own text, for every kind of pass and in one order, before anything of it is written: what
   // may be written and folded, the sizes, the dates, the structure. Null: nothing to refuse.
-  const planRefused = (step: Extract<ReadBeforeWriteStep, { action: 'plan' }>): MemoryReviewFailure | null => {
+  const planRefused = (step: PlanStep): MemoryReviewFailure | null => {
     const { updates } = step;
+    if (updates.length === 0 && leftOut) return null;
     const reserved = timelineReserved(updates);
     if (reserved) return reserved;
     for (const id of step.folded ?? []) {
@@ -5304,6 +5354,7 @@ async function runReadBeforeWriteReview(params: {
       };
     }
     diagnose(step.action.replace(/_/g, '-'));
+    leftOut = false;
     // A plan with nothing but "for_notes" changes no page: a no_change by another name.
     if (pressureRecord && step.action === 'plan' && step.updates.length === 0) step = { ...step, action: 'no_change' };
 
@@ -5596,17 +5647,22 @@ async function runReadBeforeWriteReview(params: {
         ...(step.moves ?? []).map((m) => m.path), ...(step.folded ?? [])]
         .find((path) => shownById.get(path)?.exists && seenById.get(path)?.sha256 !== shownById.get(path)!.sha256 &&
           !step.updates.some((u) => u.path === path));
-      const replaced = step.updates.find((u) => u.mode === 'update' && !u.patch && evicted.has(u.path))?.path;
-      const page = replaced ?? unseen;
-      // What only the Host writes is refused first: reading it again would not help.
-      const failure = leftToRecord(step.updates) ?? timelineReserved(step.updates) ?? (page !== undefined
-        ? pageRefused('plan-read-evicted', page,
-            `${native ? 'Native' : 'Late'} Review plan rests on the text of ${page}, which the pass folded away and did not read again; nothing was written or credited`,
-            replaced === undefined ? { key: 'plan-target-unread' } : {})
-        : resolvePatches(step.updates));
+      const plan = step;
+      const untouchable = (): MemoryReviewFailure | null => {
+        const replaced = plan.updates.find((u) => u.mode === 'update' && !u.patch && evicted.has(u.path))?.path;
+        const page = replaced ?? unseen;
+        // What only the Host writes is refused first: reading it again would not help.
+        return leftToRecord(plan.updates) ?? timelineReserved(plan.updates) ?? (page !== undefined
+          ? pageRefused('plan-read-evicted', page,
+              `${native ? 'Native' : 'Late'} Review plan rests on the text of ${page}, which the pass folded away and did not read again; nothing was written or credited`,
+              replaced === undefined ? { key: 'plan-target-unread' } : {})
+          : resolvePatches(plan.updates));
+      };
+      const failure = untouchable();
       if (failure) {
         if (correct(mending.get(failure), responseText)) continue rounds;
-        return failure;
+        const standing = await unlessLeftOut(plan, failure, untouchable);
+        if (standing) return standing;
       }
       // Before every check of the text: what is not the Review's to decide on a page is filled, not refused. (A Gap Review
       // looks at an old stretch: when it checked a page is not for the Host to say.)
@@ -5704,10 +5760,12 @@ async function runReadBeforeWriteReview(params: {
           ...truncatedReadEvidence(shownById),
         };
       }
-      const refused = planRefused(step);
+      const plan = step;
+      const refused = planRefused(plan);
       if (refused) {
         if (correct(mending.get(refused), responseText)) continue rounds;
-        return refused;
+        const standing = await unlessLeftOut(plan, refused, () => planRefused(plan));
+        if (standing) return standing;
       }
       const split = resolveSplit(step);
       if ('ok' in split) {
@@ -5747,6 +5805,9 @@ async function runReadBeforeWriteReview(params: {
           summary: step.summary,
           ...(step.handoff !== undefined ? { handoff: step.handoff } : {}),
           ...(late && step.incomplete ? { incomplete: true as const } : {}),
+          // A native plan comes here when every page of it was left out.
+          ...(step.needWake ? { needWake: true as const } : {}),
+          ...(nativeOmittedOwnThinkingCount > 0 ? { ownSignedThinkingOmittedCount: nativeOmittedOwnThinkingCount } : {}),
           ...truncatedReadEvidence(shownById),
         };
       }
@@ -5777,10 +5838,14 @@ async function runReadBeforeWriteReview(params: {
 
     // What every plan of every pass has to hold before its first write: its own text, a search made first, and the version
     // of each page it changes. (A native plan's own text was checked above, before its credit and its fence.)
-    const refused = (native ? null : planRefused(step)) ?? (searched() ? null : searchRequired('plan-search-required'));
+    const plan = step;
+    const unwritable = (): MemoryReviewFailure | null =>
+      (native ? null : planRefused(plan)) ?? (searched() ? null : searchRequired('plan-search-required'));
+    const refused = unwritable();
     if (refused) {
       if (correct(mending.get(refused), responseText)) continue rounds;
-      return refused;
+      const standing = await unlessLeftOut(plan, refused, unwritable);
+      if (standing) return standing;
     }
     if (late) {
       // gap-review-5: a late update is not written on what this pass did not read. Each update names the
@@ -5843,20 +5908,25 @@ async function runReadBeforeWriteReview(params: {
     }
 
     // The scope check above bounded the plan and refused same-plan duplicates.
-    const refusal: { value?: ZeroEffectWriteRefusal } = {};
-    const { page, ...timelineOutcome } = timelinePage(step);
-    const applied = await executePlan(step.updates, refusal, page, step.deletes ?? [], step.moves ?? [], step.folded ?? []);
+    let refusal: { value?: ZeroEffectWriteRefusal } = {};
+    let { page, ...timelineOutcome } = timelinePage(step);
+    let applied = await executePlan(step.updates, refusal, page, step.deletes ?? [], step.moves ?? [], step.folded ?? []);
     if (!applied.ok && refusal.value) {
       // An explicit OKFy refusal before any effect, of a kind the resident
       // can mend in its own text, gets a correction: the
       // replacement is a new decision, checked again in full, and its writes
-      // are new operations. Nothing else is retried.
+      // are new operations.
       const corrected = correct(mendableWrite(refusal.value) ?? undefined, responseText);
       if (native && coordinator.nativeRoundDiagnosticsEnabled) {
         coordinator.recordNativeReviewRoundDiagnostic(
           nativeWriteRefusalDiagnosticLine(round, refusal.value.okfyCode, refusal.value.okfyMessage, corrected));
       }
       if (corrected) continue rounds;
+    }
+    while (!applied.ok && applied.writeOutcome === undefined && leaveOut(step, mending.get(applied) ?? unwritten(refusal.value))) {
+      refusal = {};
+      ({ page, ...timelineOutcome } = timelinePage(step));
+      applied = await executePlan(step.updates, refusal, page);
     }
     if (!applied.ok) {
       // Late: a write OKFy refused with nothing landed has no code of its own.
