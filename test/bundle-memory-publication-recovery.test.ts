@@ -600,6 +600,10 @@ describe.skipIf(!HAS_OKFY)('a HEAD that names no branch, or another one, with on
     test(`detached after a loss ${at}: held, nothing changed or credited; with the branch back the next Review writes once`, async () => {
       const { from, before } = await lost(at);
       const kept = keeps();
+      // OKFy killed between the refs and the index leaves git's index.lock, so that no git commits the old index. A person
+      // who does not wait for the Host removes it, as git says.
+      expect(existsSync(join(bundle, '.git/index.lock'))).toBe(at === 'after-refs');
+      rmSync(join(bundle, '.git/index.lock'), { force: true });
       git('checkout', '-q', '--detach');
       const host = await startHost();
       let seen = await host.until(s => heldCodes(s).length > 0, 10_000);
