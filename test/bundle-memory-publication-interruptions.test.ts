@@ -12,7 +12,7 @@
 import './bundle-memory-host.js';
 import { afterEach, beforeEach, describe, expect, test } from 'bun:test';
 import { execFileSync } from 'node:child_process';
-import { appendFileSync, chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { appendFileSync, chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { basename, join } from 'node:path';
 import type { PublicationAttempt } from '../extensions/bundle-memory/publication-journal.js';
@@ -716,6 +716,38 @@ describe.skipIf(!HAS_OKFY)('v1TimelineFiles over Git publication, real Host, Chr
     expect(pages()).toHaveLength(2);
     coherent(from, 3, pages().map(p => p.slice(0, -3)));
   }, 120_000);
+
+  for (const how of ['the bundle is put back from a copy', 'main is reset'] as const) {
+    test(`a Review lost from main (${how}): its stretch is a gap again, the one main has stays credited, and writes go on`, async () => {
+      let host = await startHost();
+      let seen = await host.write(page('one'));
+      const kept = seen.reviewed;
+      const at = main();
+      await host.stop();
+      const copied = join(root, 'bundle-copy');
+      cpSync(bundle, copied, { recursive: true });
+      host = await startHost();
+      seen = await host.write(page('two'));
+      expect(seen.outcomes).toEqual(['credited']);
+      const lost = seen.reviewed;
+      await host.stop();
+      if (how === 'main is reset') git('reset', '-q', '--hard', at);
+      else {
+        rmSync(bundle, { recursive: true, force: true });
+        cpSync(copied, bundle, { recursive: true });
+      }
+      host = await startHost();
+      await host.settled();
+      seen = await host.write(page('three'));
+      expect(seen).toMatchObject({ outcomes: ['credited'], stop: null, planHeld: false, outstanding: 0, gaps: [{ throughSequence: lost, cause: 'memory-restored' }] });
+      expect(seen.gaps[0]!.fromSequence).toBeGreaterThan(kept);
+      expect(git('rev-parse', 'main^')).toBe(at);
+      expect(lines(git('ls-tree', '--name-only', 'main', 'notes/'))).toEqual(expect.arrayContaining(['notes/one.md', 'notes/three.md']));
+      expect(git('ls-tree', '--name-only', 'main', 'notes/two.md')).toBe('');
+      git('fsck', '--no-dangling');
+      await host.stop();
+    }, 120_000);
+  }
 
   const LOST = [
     { of: 'a plan that has no page', note: true, paged: false, points: [['after-intent', 0], ['after-refs', 1]] },

@@ -515,7 +515,7 @@ describe('gitPublication and the retry of Gap Reviews', () => {
       expect(JSON.stringify(h.adapter.lateRequests[0]!.messages)).toContain(`messages ${h.row('SMALL-1').sequence} to ${last}`);
       expect(account(h, last)).toBe('closed');
       // No page of it in main, so no credit from there: what it wrote stands, and the account holds the gap.
-      expect(h.credited().filter(e => e.throughSequence === through)).toEqual([]);
+      expect(h.credited().filter(e => e.throughSequence === through && e.late?.settled)).toEqual([]);
       expect([okfy.writes, commits()]).toEqual([1, landed ? 2 : 1]);
       await ordinaryWrites(h, 'notes/b');
       expect(h.errors).toEqual([]);

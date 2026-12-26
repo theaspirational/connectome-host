@@ -1672,8 +1672,9 @@ describe.skipIf(!HAS_OKFY)('gitPublication: looked at again by the framework\'s 
     const reviews = h.adapter.reviews;
     h.adapter.creates('notes/b');
     await h.say('We meet on Thursdays.');
-    await until(() => git('ls-tree', '--name-only', 'main', 'notes/b.md') !== '');
-    await until(() => !isHeld(h));
+    // The look that ends just as main is rewritten may say so first; the next one, after its pause, settles it.
+    await until(() => git('ls-tree', '--name-only', 'main', 'notes/b.md') !== '', () => { clock += 1_000; });
+    await lifted(h);
     expect(git('rev-parse', 'main^')).toBe(at);
     expect(h.adapter.reviews - reviews).toBe(2);
   }, 60_000);
