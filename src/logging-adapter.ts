@@ -67,19 +67,16 @@
 // poke ever replays it.
 //
 // More conditions hold for an honored private call:
-// - Its stream is read through PrivateMessagesGate (private-messages-gate.ts)
-//   on the per-request SDK client membrane 0.8 builds for it
+// - Its stream passes PrivateMessagesGate (private-messages-gate.ts) before
+//   membrane reads it, on the per-request SDK client membrane builds for it
 //   (`credentialSession`, a pinned seam this adapter hooks on itself at
-//   construction): a silent SDK logger at level 'off' for that request
-//   only (ANTHROPIC_LOG and the shared client untouched), and a strict
-//   Messages event grammar whose first violation fails the call with fixed
-//   text before the SDK or membrane sees, or prints anything about, that
-//   event. Its message_delta reaches membrane only after a genuine
-//   message_stop and the end of the stream. A client tool_use block fails
-//   the call at its start. The read is bounded (bytes, line and event size,
-//   block count, an overall and a post-message_stop deadline;
-//   `privateReadLimits`, private-read-bounds.ts). Without the seam a private
-//   attempt is refused before anything is sent.
+//   construction): a silent SDK logger for that request only, a strict
+//   Messages event grammar whose first violation (a client tool_use block at
+//   its start included) fails the call with fixed text before the SDK or
+//   membrane sees, or prints anything about, that event, message_delta only
+//   after a genuine message_stop and the end of the stream, and bounds on
+//   its bytes and time (`privateReadLimits`, private-read-bounds.ts).
+//   Without the seam a private attempt is refused before anything is sent.
 // - The response membrane builds must match what the gate read: the same
 //   provider stop_reason and block types in order, and no event membrane
 //   kept as unhandled. Then the attempt's `completion` is set (Anthropic
@@ -92,6 +89,7 @@
 
 import {
   currentPrivateProviderAttempt,
+  honorPrivateCall,
   markPrivateSafe,
   carriesEvery,
   onlyPlacedInputTransformations,
@@ -104,7 +102,6 @@ import {
 import {
   installPrivateMessagesSessionHook,
   PrivateMessagesGate,
-  withPrivateMessagesGate,
   type PrivateMessagesCompletion,
   type UnaccountedFieldSite,
 } from './private-messages-gate.js';
@@ -1119,10 +1116,7 @@ export class LoggingAnthropicAdapter extends AnthropicAdapter {
       if (!this.privateReaderSeam) {
         refusePrivateAttempt('LoggingAnthropicAdapter (membrane\'s per-request session seam is not available)');
       }
-      attempt.honored++;
-      attempt.completion = undefined;
-      attempt.reportedInput = undefined;
-      attempt.callCause = undefined;
+      honorPrivateCall(attempt);
     }
     const t0 = Date.now();
     const bound = this.withBinding(this.withReasoning(request));
@@ -1166,12 +1160,7 @@ export class LoggingAnthropicAdapter extends AnthropicAdapter {
     let response: ProviderResponse;
     let failureReason: 'adapter-error' | 'completion-mismatch' | 'missing-completion' = 'adapter-error';
     try {
-      try {
-        response = await withPrivateMessagesGate(gate, () => super.stream(effective, callbacks, wrapped));
-      } catch (err) {
-        // The gate's fixed-text failure stands for whatever membrane made of it.
-        throw gate.failure() ?? err;
-      }
+      response = await gate.run(() => super.stream(effective, callbacks, wrapped));
       const completion = gate.completion;
       if (!completion || !responseMatchesCompletion(response, completion)) {
         failureReason = completion ? 'completion-mismatch' : 'missing-completion';

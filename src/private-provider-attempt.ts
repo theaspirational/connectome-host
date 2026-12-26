@@ -133,7 +133,8 @@ export interface PrivateProviderAttempt {
  * - `reader-<violation>`: the Host's own private reader (PrivateMessagesGate,
  *   PrivateResponsesReader) failed the call at that fixed violation and
  *   cancelled the body: the Host closed the downlink. `reader-provider-error-event`
- *   is the one violation a provider's own event caused.
+ *   is the one violation a provider's own event caused: an error after its
+ *   Messages answer had ended (an earlier one is membrane's to classify).
  * - `completion-mismatch` / `missing-completion`: the stream ended, but the
  *   response membrane built is not the one the reader read whole.
  * - `caller-abort`: the call's own signal had aborted (the private stream was
@@ -280,6 +281,14 @@ export function declinePrivateRefresh(context: { forceRefresh?: boolean } | unde
   }));
 }
 
+/** At a private call's start in a supporting wrapper: what an earlier call left on the attempt is reset. */
+export function honorPrivateCall(attempt: PrivateProviderAttempt): void {
+  attempt.honored++;
+  attempt.completion = undefined;
+  attempt.reportedInput = undefined;
+  attempt.callCause = undefined;
+}
+
 /** The input-transformation kinds membrane 0.8's round report places (RoundReport.thinking); it skips any other. */
 const PLACED_INPUT_TRANSFORMATIONS: ReadonlySet<string> = new Set(['thinking_dropped', 'thinking_mismatch_allowed']);
 
@@ -356,33 +365,25 @@ export function supportsPrivateCompletion(inner: unknown): boolean {
     && typeof (inner as Partial<DeclaresPrivateCompletionEvidence>)[PRIVATE_COMPLETION_EVIDENCE] === 'function';
 }
 
-/** What the Responses reader observed of a call's terminal event (PrivateResponsesReader.observed). */
-export interface ObservedResponsesTerminal {
-  readonly type: 'response.completed';
-  readonly status: 'completed';
-}
-
 /**
  * The completion evidence `inner` gives for `response` (supportsPrivateCompletion), or undefined.
- * Over an OpenAIResponsesAPIAdapter, `observed` is what the Responses reader
- * saw of the actual terminal event; without it nothing is proved.
+ * Over an OpenAIResponsesAPIAdapter, `proved` is the Responses reader's proof
+ * from the events themselves (PrivateResponsesReader.proved).
  */
 export function privateCompletionEvidence(
   inner: unknown,
   response: ProviderResponse,
-  observed?: ObservedResponsesTerminal,
+  proved?: boolean,
 ): PrivateCompletionEvidence | undefined {
   try {
     if (inner instanceof OpenAIResponsesAPIAdapter) {
-      // The terminal event's own kind and status (the reader), and the
-      // terminal response membrane kept as `raw` (its status, no incomplete
-      // details and no error) agreeing with it.
-      if (!observed || observed.type !== 'response.completed' || observed.status !== 'completed') return undefined;
+      // The terminal response membrane kept as `raw` must agree with it.
+      if (!proved) return undefined;
       const raw = response.raw as { status?: unknown; incomplete_details?: unknown; error?: unknown } | null | undefined;
-      if (raw === null || typeof raw !== 'object' || raw.status !== observed.status) return undefined;
+      if (raw === null || typeof raw !== 'object' || raw.status !== 'completed') return undefined;
       if (raw.incomplete_details != null || raw.error != null) return undefined;
       if (response.providerStopReason !== raw.status) return undefined;
-      return { protocol: 'openai-responses', token: observed.status };
+      return { protocol: 'openai-responses', token: raw.status };
     }
     const declared = (inner as Partial<DeclaresPrivateCompletionEvidence>)[PRIVATE_COMPLETION_EVIDENCE];
     if (typeof declared !== 'function') return undefined;

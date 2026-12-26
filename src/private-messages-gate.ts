@@ -1,34 +1,29 @@
-// The private Anthropic Messages reader: completion evidence and the
-// diagnostic policy for a private provider attempt's stream() call through
-// LoggingAnthropicAdapter (private-provider-attempt.ts), at the boundary
-// where the provider's events enter the SDK and membrane.
+// The private Anthropic Messages reader: what a private provider attempt's
+// stream() call through LoggingAnthropicAdapter needs beside membrane's own
+// reading of it. Membrane's AnthropicAdapter builds the request, sends it and
+// builds the answer as for an ordinary turn; the bounds and the SSE framing
+// are private-read-bounds.ts. Added here, for this one call only, on the
+// per-request SDK client membrane creates for it (its `credentialSession`,
+// see `adopt`):
 //
-// The call uses ordinary stream assembly and transport; the logging adapter
-// keeps an effective adaptive thinking display omitted for private Review
-// (no implicit updates beta). Membrane 0.8 AnthropicAdapter builds it;
-// nothing here builds or sends a request of its own. Two things
-// differ, for this one call only, on the per-request SDK client membrane
-// creates for it (its `credentialSession`, see `adopt` below):
+// - A silent SDK logger at level 'off' (@anthropic-ai/sdk 0.52 `logger` /
+//   `logLevel`), whatever ANTHROPIC_LOG says: the SDK's request and response
+//   log lines (the request body at `debug`) never run. The process
+//   environment and the shared client are left alone, so ordinary calls log
+//   as configured. Membrane has no option for it.
+// - The events of the response are held to the grammar below before the SDK
+//   decodes them, which gets them in canonical form. The first one outside it
+//   fails the call with fixed text, so neither the SDK (its dump of an event
+//   that does not parse) nor membrane (its block-order, server-tool-input,
+//   unmapped-stop and unconvertible-block warnings) prints anything about it
+//   or uses up a once-per-process warning; and an event they drop without a
+//   word (an unknown name, an extra key) is not taken for an answer read
+//   whole.
 //
-// - Its SDK logger is a silent one at level 'off' (@anthropic-ai/sdk 0.52
-//   `logger` / `logLevel`), whatever ANTHROPIC_LOG says: the SDK's request
-//   and response log lines (the request body at `debug`) never run. The
-//   process environment, the shared client and the SDK's cached console
-//   logger are left alone, so ordinary calls log as configured.
-// - Its response body passes through `PrivateMessagesGate` before the SDK
-//   decodes it. The gate reads the SSE events itself and hands the SDK, in
-//   canonical form, only events of the Messages stream grammar below, in
-//   order. The first event outside it fails the call with fixed text before
-//   the SDK or membrane sees that event, so neither prints a diagnostic about
-//   it (the SDK's unparseable-event dump, membrane's block-order,
-//   server-tool-input, unmapped-stop and unconvertible-block warnings) and
-//   neither consumes their once-per-process warning state.
-//
-// Completion: `message_delta` is held back until a genuine `message_stop`
-// and then the end of the body have arrived, with nothing in between or
-// after. Membrane ends its own read at `message_delta` (ordinary latency);
-// for this call it only receives that event once completion is proven, so
-// a cut-off stream, a late `error` event or trailing events fail the call
+// Completion: `message_delta` is held back until a genuine `message_stop` and
+// then the end of the body have come, with nothing in between or after.
+// Membrane ends its own read at `message_delta` (ordinary latency); here a
+// cut-off stream, a late `error` event or trailing events fail the call
 // instead of being read as finished. The proof (`completion`) carries the
 // provider's own stop_reason, which the private consumer binds to this
 // protocol (Anthropic `end_turn`).
@@ -43,48 +38,27 @@
 //   message_stop
 //   end of body
 // `ping` may come anywhere before message_stop and is not passed on (the SDK
-// drops it too). An SSE field other than event and data, an event without a
-// name, an `error` event, an unknown event or block type, an extra key on a
-// block event, a server tool block, a client tool_use block or a citations
-// delta all fail the call: what membrane would drop, carry opaquely or warn
-// about cannot be accounted for in a private answer. A client tool call is
-// never a Review answer, and membrane prints its provider-chosen name and id
-// (an end_turn tool_use anomaly, a tool input that does not parse), so it is
-// refused at its block start, before the SDK or membrane sees it.
-//
-// Bounds (private-read-bounds.ts): body bytes, line and event size, block
-// count, an overall deadline from the fetch to the body's end and a drain
-// deadline after message_stop. The fetch runs under the gate's own signal
-// (the SDK's, plus the deadline), so waiting for headers is bounded and the
-// request itself aborted; a failed status's body is read by the gate,
-// within the same size and time bounds, before the SDK reads it as error
-// text. Passing a bound aborts the request, cancels the body (its reader
-// cancelled and released) and fails the call with fixed text; nothing is
-// accepted on a bound's account.
+// drops it too). An `error` event before message_delta is passed on as it is:
+// the SDK throws at it without printing it, and membrane classifies it (its
+// type, and whether it may be sent again) as it does a failed status. A client
+// tool call is never a Review answer, and membrane
+// prints its provider-chosen name and id (an end_turn tool_use anomaly, a tool
+// input that does not parse), so it is refused at its block start.
 //
 // Provider metadata (the message id, served model, usage) is data: it is
 // passed on as read, and no Host diagnostic quotes it. Membrane's one
 // warning keyed on the served model (the unpriced-model cost warning) does
-// not run for a private attempt: the Host's Membrane registry prices every
-// model inside the attempt (hostMembraneRegistry, private-provider-attempt.ts).
+// not run for a private attempt (hostMembraneRegistry,
+// private-provider-attempt.ts).
 //
-// Pinned seam: membrane 0.8 AnthropicAdapter's (TypeScript-private)
-// `credentialSession(signal, observeBody)` returning `{ client, signal,
-// failure }`, and @anthropic-ai/sdk 0.52's `client.fetch` /
-// `withOptions({ fetch, logger, logLevel })`. LoggingAnthropicAdapter
-// refuses a private attempt before sending when the seam is not there;
-// `adopt` fails the call before sending when the session is not that shape.
+// Pinned seam: membrane AnthropicAdapter's (TypeScript-private)
+// `credentialSession(signal, observeBody)` returning `{ client, ... }`, and
+// @anthropic-ai/sdk 0.52's `client.fetch` / `withOptions({ fetch, logger,
+// logLevel })`. LoggingAnthropicAdapter refuses a private attempt before
+// sending when the seam is not there; `adopt` fails the call before sending
+// when the session is not that shape.
 
-import { AsyncLocalStorage } from 'node:async_hooks';
-import { MembraneError } from '@animalabs/membrane';
-import { markPrivateSafe } from './private-provider-attempt.js';
-import {
-  BoundedLines,
-  privateReadLimits,
-  releaseReader,
-  settleBefore,
-  type PrivateReadLimits,
-} from './private-read-bounds.js';
+import { currentPrivateRead, PrivateStreamRead, READ_VIOLATIONS, type SseEvent } from './private-read-bounds.js';
 
 /** The completion a private Messages read proved. */
 export interface PrivateMessagesCompletion {
@@ -95,16 +69,15 @@ export interface PrivateMessagesCompletion {
   readonly blocks: readonly string[];
 }
 
-/** The stop reasons membrane 0.8 maps (Membrane.mapStopReason); any other one it warns about once per process. */
+/** The stop reasons membrane maps (Membrane.mapStopReason); any other one it warns about once per process. */
 const MAPPED_STOP_REASONS: ReadonlySet<string> = new Set([
   'end_turn', 'max_tokens', 'stop_sequence', 'tool_use', 'pause_turn', 'refusal',
 ]);
 
 /** Fixed reason codes: never provider text. */
 export const GATE_VIOLATIONS = Object.freeze([
+  ...READ_VIOLATIONS,
   'seam-unavailable',
-  'second-session',
-  'not-utf8',
   'unsupported-sse-field',
   'unnamed-event',
   'unparseable-event',
@@ -119,34 +92,11 @@ export const GATE_VIOLATIONS = Object.freeze([
   'unmapped-stop-reason',
   'event-after-stop',
   'missing-message-stop',
-  'size-limit',
-  'read-deadline',
-  'drain-deadline',
 ] as const);
 export type GateViolation = typeof GATE_VIOLATIONS[number];
 
-/** Source-site codes only: never derive a label from event data. */
-export type UnaccountedFieldSite =
-  | 'message-start.message-shape'
-  | 'message-start.message-role'
-  | 'message-start.message-type'
-  | 'message-start.message-content'
-  | 'content-block-start.event-keys'
-  | 'content-block-delta.event-keys'
-  | 'content-block-stop.event-keys'
-  | 'message-delta.event-keys'
-  | 'message-delta.delta-shape'
-  | 'message-delta.delta-keys'
-  | 'message-delta.container-value'
-  | 'message-stop.event-keys'
-  | 'text.block-keys'
-  | 'text.initial-text'
-  | 'text.initial-citations'
-  | 'thinking.block-keys'
-  | 'thinking.initial-thinking'
-  | 'thinking.signature-type'
-  | 'redacted-thinking.block-keys'
-  | 'redacted-thinking.data-type';
+/** Where a field was not accounted for: fixed source codes, never event data. */
+export type UnaccountedFieldSite = `${string}.${string}`;
 
 const SILENT_SDK_LOGGER = Object.freeze({
   error(): void {},
@@ -154,13 +104,6 @@ const SILENT_SDK_LOGGER = Object.freeze({
   info(): void {},
   debug(): void {},
 });
-
-const gateScope = new AsyncLocalStorage<PrivateMessagesGate>();
-
-/** Run `fn` (the adapter's stream call) with `gate` reading its private Messages response. */
-export function withPrivateMessagesGate<T>(gate: PrivateMessagesGate, fn: () => Promise<T>): Promise<T> {
-  return gateScope.run(gate, fn);
-}
 
 /**
  * Install the gate's session hook on a membrane AnthropicAdapter instance.
@@ -172,9 +115,9 @@ export function installPrivateMessagesSessionHook(adapter: object): boolean {
   const original = target.credentialSession;
   if (typeof original !== 'function') return false;
   target.credentialSession = function (this: unknown, ...args: unknown[]): unknown {
-    const gate = gateScope.getStore();
+    const gate = currentPrivateRead();
     const session = (original as (...a: unknown[]) => unknown).apply(this, args);
-    return gate ? gate.adopt(session) : session;
+    return gate instanceof PrivateMessagesGate ? gate.adopt(session) : session;
   };
   return true;
 }
@@ -187,281 +130,78 @@ function onlyKeys(value: Record<string, unknown>, allowed: readonly string[]): b
   return Object.keys(value).every((key) => allowed.includes(key));
 }
 
-class GateFailure extends Error {
-  constructor(readonly violation: GateViolation) {
-    super(`the private Messages stream was not read whole (${violation}); nothing in it is used`);
-    this.name = 'PrivateMessagesGateError';
-  }
-}
+const encoder = new TextEncoder();
 
-export class PrivateMessagesGate {
-  violation: GateViolation | undefined;
+export class PrivateMessagesGate extends PrivateStreamRead<GateViolation> {
   completion: PrivateMessagesCompletion | undefined;
-  private fieldSite: UnaccountedFieldSite | undefined;
-  private adopted = false;
-  private state: 'init' | 'message' | 'delta' | 'stopped' = 'init';
+  /** The field that failed the call, when one did (`unaccounted-field`). */
+  unaccountedFieldSite: UnaccountedFieldSite | undefined;
+  protected readonly protocol = 'Messages';
+  protected override readonly decoder = new TextDecoder('utf-8', { fatal: true });
+  private state: 'init' | 'message' | 'delta' | 'stopped' | 'error' = 'init';
   private openBlock: { index: number; type: string } | undefined;
   private readonly blocks: string[] = [];
   private stopReason: string | undefined;
-  private readonly limits: PrivateReadLimits;
-  /** Epoch ms by which the body must have ended (set when the call's fetch starts). */
-  private deadline = Number.POSITIVE_INFINITY;
-  /** Aborts this call's fetch (headers and body) when the deadline passes. */
-  private readonly abort = new AbortController();
-  private timer: ReturnType<typeof setTimeout> | undefined;
-
-  constructor(limits?: Partial<PrivateReadLimits>) {
-    this.limits = privateReadLimits(limits);
-  }
-
-  get unaccountedFieldSite(): UnaccountedFieldSite | undefined {
-    return this.fieldSite;
-  }
-
-  /** The private-safe error for the call when the gate failed it, else undefined. */
-  failure(): MembraneError | undefined {
-    if (!this.violation) return undefined;
-    return markPrivateSafe(new MembraneError({
-      type: 'unknown',
-      retryable: false,
-      rawError: undefined,
-      message: `private Messages stream not read whole (${this.violation}); provider text withheld`,
-    }));
-  }
+  /** Events the SDK may read now, and those it may read once the body has ended. */
+  private ready = '';
+  private held = '';
 
   /** Membrane's per-request session for this call, with the private client in place of its own. */
   adopt(session: unknown): unknown {
-    if (this.adopted) this.fail('second-session');
-    this.adopted = true;
-    const client = session !== null && typeof session === 'object' ? (session as { client?: unknown }).client : undefined;
-    const sdk = client as { fetch?: unknown; withOptions?: unknown } | undefined;
-    if (!sdk || typeof sdk.fetch !== 'function' || typeof sdk.withOptions !== 'function') this.fail('seam-unavailable');
-    const inner = sdk!.fetch as typeof fetch;
-    const sdkFetch = (input: unknown, init: unknown) => this.fetchThrough(inner, input, init);
-    const privateClient = (sdk!.withOptions as (o: Record<string, unknown>) => unknown).call(sdk, {
-      fetch: sdkFetch,
+    const sdk = (session as { client?: { fetch?: unknown; withOptions?: unknown } } | null)?.client;
+    if (typeof sdk?.fetch !== 'function' || typeof sdk.withOptions !== 'function') this.fail('seam-unavailable');
+    const inner = sdk.fetch as typeof fetch;
+    const client = sdk.withOptions({
+      fetch: (input: Parameters<typeof fetch>[0], init?: RequestInit) =>
+        this.fetch((signal) => inner.call(undefined, input, { ...init, signal }), init?.signal),
       logger: SILENT_SDK_LOGGER,
       logLevel: 'off',
-    }) as { fetch?: unknown; maxRetries?: unknown; logger?: unknown; logLevel?: unknown; messages?: { stream?: unknown } } | undefined;
-    if (
-      !privateClient || privateClient.logger !== SILENT_SDK_LOGGER || privateClient.logLevel !== 'off' ||
-      typeof privateClient.messages?.stream !== 'function'
-    ) this.fail('seam-unavailable');
-    return { ...(session as object), client: privateClient };
-  }
-
-  /** The overall deadline passed: abort the fetch (headers or body) and record it. */
-  private deadlinePassed(): void {
-    this.violation ??= 'read-deadline';
-    this.abort.abort(new GateFailure(this.violation));
-    this.stop();
-  }
-
-  /** The call's reading is over (its deadline timer no longer needed). */
-  private stop(): void {
-    clearTimeout(this.timer);
-    this.timer = undefined;
-  }
-
-  /** A failed status's body, whole, within the body-size bound and the deadline. */
-  private async readErrorBody(source: ReadableStream<Uint8Array>): Promise<ArrayBuffer> {
-    const reader = source.getReader();
-    const chunks: Uint8Array[] = [];
-    let bytes = 0;
-    try {
-      for (;;) {
-        const read = await settleBefore(reader.read(), this.deadline);
-        if (read === 'timeout') {
-          this.deadlinePassed();
-          this.fail('read-deadline');
-        }
-        const { done, value } = read as ReadableStreamReadResult<Uint8Array>;
-        if (done) break;
-        bytes += value.byteLength;
-        if (bytes > this.limits.maxBodyBytes) this.fail('size-limit');
-        chunks.push(value);
-      }
-    } catch (error) {
-      releaseReader(reader);
-      if (this.violation) this.fail(this.violation);
-      throw error;
+    }) as { logger?: unknown; logLevel?: unknown; messages?: { stream?: unknown } } | undefined;
+    if (client?.logger !== SILENT_SDK_LOGGER || client.logLevel !== 'off' || typeof client.messages?.stream !== 'function') {
+      this.fail('seam-unavailable');
     }
-    try { reader.releaseLock(); } catch { /* released */ }
-    const out = new Uint8Array(new ArrayBuffer(bytes));
-    let at = 0;
-    for (const chunk of chunks) { out.set(chunk, at); at += chunk.byteLength; }
-    return out.buffer as ArrayBuffer;
-  }
-
-  private fail(violation: GateViolation): never {
-    this.violation ??= violation;
-    throw new GateFailure(this.violation);
+    return { ...(session as object), client };
   }
 
   private failField(site: UnaccountedFieldSite): never {
-    if (!this.violation) this.fieldSite = site;
+    this.unaccountedFieldSite = site;
     this.fail('unaccounted-field');
   }
 
-  private async fetchThrough(inner: typeof fetch, input: unknown, init: unknown): Promise<Response> {
-    // Nothing is sent again once the gate failed the call.
-    if (this.violation) this.fail(this.violation);
-    // The fetch runs under the gate's own signal: the SDK's (the caller's
-    // abort and the SDK's timeout, reasons kept) and the overall deadline,
-    // which aborts the request itself, headers and body alike.
-    if (!Number.isFinite(this.deadline)) this.deadline = Date.now() + this.limits.overallMs;
-    const requestInit = (init ?? {}) as RequestInit;
-    const callerSignal = requestInit.signal ?? undefined;
-    const remaining = Math.max(0, this.deadline - Date.now());
-    clearTimeout(this.timer);
-    this.timer = setTimeout(() => this.deadlinePassed(), remaining);
-    (this.timer as { unref?: () => void }).unref?.();
-    const signal = callerSignal ? AbortSignal.any([callerSignal, this.abort.signal]) : this.abort.signal;
-    let settled: Response | 'timeout';
-    try {
-      settled = await settleBefore(
-        inner.call(undefined, input as Parameters<typeof fetch>[0], { ...requestInit, signal }),
-        this.deadline,
-      );
-    } catch (error) {
-      this.stop();
-      if (this.violation) this.fail(this.violation);
-      throw error;
-    }
-    if (settled === 'timeout') {
-      this.deadlinePassed();
-      this.fail('read-deadline');
-    }
-    const response = settled as Response;
-    // A failed status's body (the SDK reads it as error text) is read here
-    // first, within the same size and time bounds, and handed to the SDK
-    // whole: its error path and classification are unchanged, and its
-    // observers see only the private-safe form.
-    if (!response.ok) {
-      if (!response.body) {
-        this.stop();
-        return response;
-      }
-      try {
-        const text = await this.readErrorBody(response.body);
-        return new Response(text, { status: response.status, statusText: response.statusText, headers: response.headers });
-      } finally {
-        this.stop();
-      }
-    }
-    const body = response.body;
-    if (!body) {
-      // A successful status without a body (e.g. 204): nothing to gate, and
-      // the deadline timer is no longer needed.
-      this.stop();
-      this.fail('missing-message-stop');
-    }
-    const headers = new Headers(response.headers);
-    headers.delete('content-length');
-    return new Response(this.gateBody(body!), { status: response.status, statusText: response.statusText, headers });
+  protected onEvent({ name, data, otherField }: SseEvent): void {
+    if (otherField) this.fail('unsupported-sse-field');
+    const text = this.accept(name, data);
+    if (text === undefined) return;
+    if (this.state === 'delta' || this.state === 'stopped') this.held += text;
+    else this.ready += text;
+    if (this.state === 'stopped') this.terminalSeen();
   }
 
-  private gateBody(source: ReadableStream<Uint8Array>): ReadableStream<Uint8Array> {
-    const reader = source.getReader();
-    const decoder = new TextDecoder('utf-8', { fatal: true });
-    const encoder = new TextEncoder();
-    const limits = this.limits;
-    const splitter = new BoundedLines('sse', limits.maxLineChars);
-    let bodyBytes = 0;
-    let stoppedAt: number | undefined;
-    let field: { event: string | null; data: string[]; chars: number; any: boolean } = { event: null, data: [], chars: 0, any: false };
-    const held: string[] = [];
-    const ready: string[] = [];
-    const take = (line: string): void => {
-      if (line === '') {
-        if (!field.any) return;
-        const out = this.accept(field.event, field.data);
-        field = { event: null, data: [], chars: 0, any: false };
-        if (this.state === 'stopped') stoppedAt ??= Date.now();
-        if (out === undefined) return;
-        if (this.state === 'delta' || this.state === 'stopped') held.push(out);
-        else ready.push(out);
-        return;
-      }
-      if (line.startsWith(':')) return;
-      const colon = line.indexOf(':');
-      const name = colon === -1 ? line : line.slice(0, colon);
-      let value = colon === -1 ? '' : line.slice(colon + 1);
-      if (value.startsWith(' ')) value = value.slice(1);
-      field.any = true;
-      if (name === 'event') field.event = value;
-      else if (name === 'data') {
-        field.chars += value.length + 1;
-        if (field.chars > limits.maxEventChars) this.fail('size-limit');
-        field.data.push(value);
-      } else this.fail('unsupported-sse-field');
-    };
-    const lines = (chunk: string): void => {
-      if (!splitter.feed(chunk, take)) this.fail('size-limit');
-    };
-    const abandon = (): void => releaseReader(reader);
-    return new ReadableStream<Uint8Array>({
-      pull: async (controller) => {
-        try {
-          for (;;) {
-            if (ready.length) {
-              controller.enqueue(encoder.encode(ready.splice(0).join('')));
-              return;
-            }
-            // After message_stop only the end of the body may follow, soon.
-            const until = stoppedAt === undefined ? this.deadline : Math.min(this.deadline, stoppedAt + limits.afterStopMs);
-            const read = await settleBefore(reader.read(), until);
-            if (read === 'timeout') {
-              // The overall deadline (whichever bound came first) aborts
-              // the fetch itself, as its timer would; drain expiry only
-              // cancels the body.
-              if (stoppedAt === undefined || until >= this.deadline || Date.now() >= this.deadline) {
-                this.deadlinePassed();
-                this.fail('read-deadline');
-              }
-              this.fail('drain-deadline');
-            }
-            const { done, value } = read as ReadableStreamReadResult<Uint8Array>;
-            if (done) {
-              let tail = '';
-              try { tail = decoder.decode(); } catch { this.fail('not-utf8'); }
-              lines(tail);
-              // An event the body ended in the middle of was not sent whole.
-              if (splitter.rest !== '' || field.any || this.state !== 'stopped') this.fail('missing-message-stop');
-              this.completion = { protocol: 'anthropic-messages', token: this.stopReason!, blocks: [...this.blocks] };
-              const rest = [...ready.splice(0), ...held.splice(0)].join('');
-              if (rest) controller.enqueue(encoder.encode(rest));
-              this.stop();
-              try { reader.releaseLock(); } catch { /* released */ }
-              controller.close();
-              return;
-            }
-            bodyBytes += value.byteLength;
-            if (bodyBytes > limits.maxBodyBytes) this.fail('size-limit');
-            let chunk = '';
-            try { chunk = decoder.decode(value, { stream: true }); } catch { this.fail('not-utf8'); }
-            lines(chunk);
-          }
-        } catch (error) {
-          // A grammar or bound failure (fail() recorded it) or the
-          // transport's own error or abort, passed on as it is.
-          this.stop();
-          abandon();
-          controller.error(this.violation ? new GateFailure(this.violation) : error);
-        }
-      },
-      cancel: () => {
-        this.stop();
-        abandon();
-      },
-    });
+  protected onEnd(rest: SseEvent | undefined): void {
+    // An event the body ended in the middle of was not sent whole.
+    if (this.state === 'error') return;
+    if (rest || this.state !== 'stopped') this.fail('missing-message-stop');
+    this.completion = { protocol: 'anthropic-messages', token: this.stopReason!, blocks: this.blocks };
+    this.ready += this.held;
+  }
+
+  protected override forward(): Uint8Array | undefined {
+    if (!this.ready) return undefined;
+    const text = this.ready;
+    this.ready = '';
+    return encoder.encode(text);
   }
 
   /** One SSE event: its canonical form to pass on, undefined to drop (ping), or a failure. */
   private accept(name: string | null, dataLines: readonly string[]): string | undefined {
+    if (this.state === 'error') return undefined;
     if (this.state === 'stopped') this.fail('event-after-stop');
     if (name === null) this.fail('unnamed-event');
-    if (name === 'error') this.fail('provider-error-event');
+    if (name === 'error') {
+      if (this.state === 'delta') this.fail('provider-error-event');
+      this.state = 'error';
+      return `event: error\n${dataLines.map((line) => `data: ${line}\n`).join('')}\n`;
+    }
     let event: unknown;
     try {
       event = JSON.parse(dataLines.join('\n'));
@@ -490,7 +230,6 @@ export class PrivateMessagesGate {
       case 'content_block_start': {
         if (this.state !== 'message' || this.openBlock || ev.index !== this.blocks.length) this.fail('out-of-order');
         if (!onlyKeys(ev, ['type', 'index', 'content_block'])) this.failField('content-block-start.event-keys');
-        if (this.blocks.length >= this.limits.maxBlocks) this.fail('size-limit');
         const type = this.startBlock(ev.content_block);
         this.openBlock = { index: this.blocks.length, type };
         this.blocks.push(type);

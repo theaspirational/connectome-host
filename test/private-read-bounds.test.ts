@@ -16,11 +16,12 @@ import {
   hostMembraneRegistry,
   isPrivateAttemptViewSupported,
   PrivateAttemptUnsupportedError,
+  privateSafeProviderError,
   registerPrivateAttemptView,
   runPrivateProviderAttempt,
   type PrivateCompletionEvidence,
 } from '../src/private-provider-attempt.js';
-import { BoundedLines, DEFAULT_PRIVATE_READ_LIMITS, type PrivateReadLimits } from '../src/private-read-bounds.js';
+import { DEFAULT_PRIVATE_READ_LIMITS, type PrivateReadLimits } from '../src/private-read-bounds.js';
 import { PrivateMessagesGate } from '../src/private-messages-gate.js';
 import { MAX_OUTPUT_INDEX, PrivateResponsesReader, accountedItem, validOutputIndex } from '../src/private-responses-reader.js';
 
@@ -196,12 +197,12 @@ describe('private Messages read (real LoggingAnthropicAdapter, local SSE): EOF s
 
   const UNTERMINATED = 'synthetic-unterminated-line-61c0';
   for (const [label, limits, script] of [
-    ['an unterminated line past the line bound', { maxLineChars: 4_096 }, async (c: ReadableStreamDefaultController<Uint8Array>) => {
+    ['an unterminated line past the byte bound', { maxBodyBytes: 4_096 }, async (c: ReadableStreamDefaultController<Uint8Array>) => {
       c.enqueue(enc.encode(frame(messageEvents('x')[0]!) + `data: ${UNTERMINATED}`));
       for (let i = 0; i < 64; i++) { c.enqueue(enc.encode('y'.repeat(256))); await Bun.sleep(1); }
       await Bun.sleep(5_000);
     }],
-    ['one event\'s data lines past the event bound', { maxEventChars: 4_096 }, async (c: ReadableStreamDefaultController<Uint8Array>) => {
+    ['one event\'s data lines past the byte bound', { maxBodyBytes: 4_096 }, async (c: ReadableStreamDefaultController<Uint8Array>) => {
       c.enqueue(enc.encode(frame(messageEvents('x')[0]!) + 'event: ping\n'));
       for (let i = 0; i < 64; i++) c.enqueue(enc.encode(`data: ${UNTERMINATED}${'z'.repeat(200)}\n`));
       await Bun.sleep(5_000);
@@ -210,10 +211,6 @@ describe('private Messages read (real LoggingAnthropicAdapter, local SSE): EOF s
       c.enqueue(enc.encode(frame(messageEvents('x')[0]!)));
       for (let i = 0; i < 400; i++) c.enqueue(enc.encode(frame({ type: 'ping' })));
       await Bun.sleep(5_000);
-    }],
-    ['more content blocks than the block bound', { maxBlocks: 2 }, (c: ReadableStreamDefaultController<Uint8Array>) => {
-      c.enqueue(enc.encode(messageEvents('x', 2).map(frame).join('')));
-      c.close();
     }],
   ] as const) {
     test(`size bound: ${label} fails with fixed text, prints nothing and cancels the body`, async () => {
@@ -226,6 +223,26 @@ describe('private Messages read (real LoggingAnthropicAdapter, local SSE): EOF s
     }, 10_000);
   }
 
+  test("a provider error event in the stream is membrane's to classify, as for an ordinary turn: retryable, its text withheld and not printed", async () => {
+    const LATE = 'synthetic-overloaded-text-71be';
+    const ep = endpoint((c) => {
+      c.enqueue(enc.encode(messageEvents('partial').slice(0, 3).map(frame).join('')
+        + `event: error\ndata: ${JSON.stringify({ type: 'error', error: { type: 'overloaded_error', message: LATE } })}\n\n`));
+      c.close();
+    });
+    const adapter = anthropicAdapter(ep.origin);
+    const { value: attempt, printed } = await printedDuring(() => runPrivateProviderAttempt('bounds', async (a) => {
+      const error = await adapter.stream(anthropicRequest, { onChunk() {} }, native).then(() => null, (e: unknown) => e);
+      return { cause: a.callCause, completion: a.completion, error: privateSafeProviderError(error) as Error & { retryable?: boolean; httpStatus?: number } };
+    }));
+    expect(attempt.cause).toMatch(/^classified-/);
+    expect(attempt.error).toMatchObject({ name: 'MembraneError', retryable: true });
+    expect(attempt.error.message).not.toContain(LATE);
+    expect(attempt.completion).toBeUndefined();
+    expect(printed).toBe('');
+    expect(ep.state.requests).toBe(1);
+  }, 10_000);
+
   test('ordinary control: the same tiny bounds do not apply to an ordinary stream on the same adapter', async () => {
     const ep = endpoint(async (c) => {
       c.enqueue(enc.encode(frame(messageEvents('x')[0]!)));
@@ -234,7 +251,7 @@ describe('private Messages read (real LoggingAnthropicAdapter, local SSE): EOF s
       await Bun.sleep(400);
       c.close();
     });
-    const adapter = anthropicAdapter(ep.origin, { maxBodyBytes: 1_024, maxBlocks: 1, afterStopMs: 50, overallMs: 100 });
+    const adapter = anthropicAdapter(ep.origin, { maxBodyBytes: 1_024, afterStopMs: 50, overallMs: 100 });
     const r = await adapter.stream(anthropicRequest, { onChunk() {} }, native);
     expect(JSON.stringify(r.content)).toContain('ordinary answer');
     expect(r.content).toHaveLength(3);
@@ -242,32 +259,6 @@ describe('private Messages read (real LoggingAnthropicAdapter, local SSE): EOF s
 
   test('the default bounds are fixed and finite', () => {
     for (const v of Object.values(DEFAULT_PRIVATE_READ_LIMITS)) expect(Number.isFinite(v) && v > 0).toBe(true);
-  });
-});
-
-describe('BoundedLines: linear, bounded line framing', () => {
-  test('SSE terminators (CRLF split across chunks, CR, LF) and a bounded unterminated rest', () => {
-    const lines: string[] = [];
-    const s = new BoundedLines('sse', 16);
-    for (const chunk of ['a\r', '', '\nb\rc\n', 'd']) expect(s.feed(chunk, (l) => lines.push(l))).toBe(true);
-    expect(lines).toEqual(['a', 'b', 'c']);
-    expect(s.rest).toBe('d');
-    expect(s.feed('e'.repeat(16), () => {})).toBe(false);
-  });
-  test('LF framing as membrane reads it: one trailing CR stripped, a lone CR is not a terminator', () => {
-    const lines: string[] = [];
-    const s = new BoundedLines('lf', 64);
-    s.feed('a\r\nb\rc\n', (l) => lines.push(l));
-    expect(lines).toEqual(['a', 'b\rc']);
-  });
-  test('a 1 MiB line in 1-byte chunks is scanned once (no rescan per chunk)', () => {
-    const s = new BoundedLines('sse', 2 * 1024 * 1024);
-    const t0 = Date.now();
-    for (let i = 0; i < 1024 * 1024; i++) s.feed('x', () => {});
-    let got = '';
-    s.feed('\n', (l) => { got = l; });
-    expect(got.length).toBe(1024 * 1024);
-    expect(Date.now() - t0).toBeLessThan(5_000);
   });
 });
 
@@ -367,13 +358,13 @@ describe('private Responses read (real LoggingProviderAdapter over CodexSubscrip
     expect(await waitFor(() => ep.state.cancelled)).toBe(true);
   }, 10_000);
 
-  test('size bound: an unterminated line past the line bound fails with fixed text', async () => {
+  test('size bound: an unterminated line past the byte bound fails with fixed text', async () => {
     const ep = endpoint(async (c) => {
       c.enqueue(enc.encode('data: '));
       for (let i = 0; i < 64; i++) { c.enqueue(enc.encode('y'.repeat(256))); await Bun.sleep(1); }
       await Bun.sleep(5_000);
     });
-    const r = await privateResponses(codexWrapper(ep.origin, { maxLineChars: 4_096 }));
+    const r = await privateResponses(codexWrapper(ep.origin, { maxBodyBytes: 4_096 }));
     expect(r.outcome).toEqual({ ok: false, message: expect.stringContaining('(size-limit); provider text withheld') });
   }, 10_000);
 

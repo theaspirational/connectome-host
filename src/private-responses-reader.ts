@@ -1,37 +1,31 @@
-// The private OpenAI Responses reader: completion evidence for a private
-// provider attempt's call through LoggingProviderAdapter over membrane's
-// OpenAIResponsesAPIAdapter (Codex and the Responses API), read at the
-// boundary where the provider's events enter membrane.
+// The private OpenAI Responses reader: what a private provider attempt's call
+// through LoggingProviderAdapter over membrane's OpenAIResponsesAPIAdapter
+// (Codex and the Responses API) needs beside membrane's own reading of it.
+// Membrane sends the request, reads the body to its end and builds the
+// answer; the bounds and the SSE framing are private-read-bounds.ts.
 //
-// Membrane 0.8 keeps the response of either terminal event,
-// `response.completed` or `response.incomplete`, as the same
-// `terminalResponse` (its `raw`): the event's own name is not in what it
-// returns, so a completed-looking object under `response.incomplete` would
-// read as finished. This reader observes, for that one call, the events
-// membrane reads and records the terminal event kind beside its status:
-// the proof (`observed`) holds only when exactly one terminal event came, it
-// is `response.completed`, its response's status is `completed` with no
-// incomplete details or error, no event followed it, and the body ended.
+// What membrane's response does not say, and this reader proves (`proved`)
+// from the events themselves: that exactly one terminal event came, that it
+// was `response.completed` (membrane keeps the response of that and of
+// `response.incomplete` alike as its `raw`, without the event's name) with
+// status `completed` and no incomplete details or error, that no event
+// followed it, that no event was one membrane skipped, and that the answer
+// membrane built accounts for every output event.
 // The bytes reach membrane unchanged; the reader proves, it never repairs.
 //
-// It frames exactly as membrane's reader does (SSELineParser multiline:
-// lines split on LF with one trailing CR stripped, `data:` lines joined by
-// LF, an event per blank line, the rest flushed at the end, '' and [DONE]
-// skipped). Where it cannot read an event membrane would (not JSON, not an
-// object), it proves nothing. Membrane reads only `data:`; an `event:` name,
-// when the peer supplies one, must be the decoded event's own `type` (and
-// carry data), else nothing is proved. Data-only framing is read as before.
-// Every decoded event must also be one of an explicit set of Responses
+// Every event must be a JSON object. Membrane reads only `data:`; an `event:`
+// name, when the peer supplies one, must be the decoded event's own `type`
+// (and carry data), else nothing is proved. Every decoded event must also be one of an explicit set of Responses
 // events (EVENT_ROLE), each with the fields membrane reads present, and
 // what it says must be accounted for in the answer membrane builds (see
 // "Accounting" below); any other event, however consistently named (an
 // Anthropic message_stop, a vendor `response.*` extension, a refusal or
 // annotation event), proves nothing.
 //
-// Accounting (pinned membrane 0.8 stream(): the answer is the terminal
-// response's `output` when non-empty, else the items gathered from
-// `response.output_item.added`/`.done` and `response.output_text.delta`,
-// holes dropped; parseResponse never reads `input_transformations`):
+// Accounting (membrane's answer is the terminal response's `output` when
+// non-empty, else the items gathered from `response.output_item.added`/`.done`
+// and `response.output_text.delta`, holes dropped; it never reads
+// `input_transformations`):
 // - every output event names an `output_index` (and a content part or a
 //   text delta its `content_index`) that is an array index below
 //   MAX_OUTPUT_INDEX, and the index is an element of that answer whose item
@@ -49,53 +43,25 @@
 //   output;
 // - no transformation metadata (any key naming a transformation) on an
 //   event or its response object: this route cannot place a reported input
-//   change, so a report of one, even an empty list, proves nothing.
+//   change. Only the provider's own empty report (`input_transformations:
+//   []`), which says nothing was altered, is taken.
 // Lifecycle events (`response.created`, `response.in_progress`) carry no
 // output. Not supported (no proof, the call is ordinary-parsed as before):
 // refusal, annotation, audio, image, web/file search, code interpreter, MCP,
 // custom tool and `reasoning_text` events and anything else not listed.
 //
-// Bounds (private-read-bounds.ts): body bytes, line and event size, an
-// overall deadline from the fetch to the body's end and a drain deadline
-// after the terminal event. The fetch runs under the reader's own signal
-// (the caller's, plus the deadline), so waiting for headers is bounded and
-// cancelled too; a failed status's body is read here, within the same size
-// and time bounds, before membrane reads it as error text. Passing the
-// overall deadline aborts the fetch signal (whichever of its timer or a
-// body read notices it first); every other bound cancels the body. Either
-// fails the call with fixed text (`failure()`, non-retryable), so membrane
-// neither reads further nor sends again.
-//
-// Pinned seam: membrane 0.8 OpenAIResponsesAPIAdapter's (TypeScript-private)
+// Pinned seam: membrane OpenAIResponsesAPIAdapter's (TypeScript-private)
 // instance method `fetchResponse(request, signal)` returning the fetch
 // Response (stream and complete both call it once per call). The hook is
-// installed on the adapter instance and acts only inside
-// `withPrivateResponsesReader`; an ordinary call gets the original Response.
+// installed on the adapter instance and acts only inside the reader's
+// `run`; an ordinary call gets the original Response.
 // Without the seam the adapter proves nothing and a private attempt over it
 // is refused before sending (supportsPrivateCompletion).
 
-import { AsyncLocalStorage } from 'node:async_hooks';
-import { MembraneError } from '@animalabs/membrane';
-import { markPrivateSafe } from './private-provider-attempt.js';
-import {
-  BoundedLines,
-  privateReadLimits,
-  releaseReader,
-  settleBefore,
-  type PrivateReadLimits,
-} from './private-read-bounds.js';
+import { currentPrivateRead, PrivateStreamRead, type SseEvent } from './private-read-bounds.js';
 
 /** The SSE stream's end sentinel, written with an escape so the host's log-tag check (bug-report.ts HOST_LOG_TAGS) doesn't read it as a tag. */
 const SSE_DONE = '\u005bDONE]';
-
-/** Fixed reason codes: never provider text. */
-export type ResponsesReaderViolation =
-  | 'second-response'
-  | 'size-limit'
-  | 'read-deadline'
-  | 'drain-deadline';
-
-const TERMINAL_EVENTS: ReadonlySet<string> = new Set(['response.completed', 'response.incomplete', 'response.failed', 'error']);
 
 /**
  * The Responses events a private read accounts for, by role: what each
@@ -215,13 +181,7 @@ export function accountedItem(v: unknown): boolean {
   return Array.isArray(v.content) && v.content.every(accountedPart);
 }
 
-const readerScope = new AsyncLocalStorage<PrivateResponsesReader>();
 const hooked = new WeakSet<object>();
-
-/** Run `fn` (the inner adapter's call) with `reader` observing its Responses body. */
-export function withPrivateResponsesReader<T>(reader: PrivateResponsesReader, fn: () => Promise<T>): Promise<T> {
-  return readerScope.run(reader, fn);
-}
 
 /**
  * Install the reader's hook on a membrane OpenAIResponsesAPIAdapter instance
@@ -235,75 +195,34 @@ export function installPrivateResponsesHook(adapter: object): boolean {
   if (typeof original !== 'function') return false;
   target.fetchResponse = async function (this: unknown, ...args: unknown[]): Promise<unknown> {
     const call = original as (...a: unknown[]) => Promise<unknown>;
-    const reader = readerScope.getStore();
-    if (!reader) return call.apply(this, args);
+    const reader = currentPrivateRead();
+    if (!(reader instanceof PrivateResponsesReader)) return call.apply(this, args);
     const [request, signal, ...rest] = args;
-    return reader.fetch((own) => call.call(this, request, own, ...rest), signal);
+    return reader.fetch((own) => call.call(this, request, own, ...rest) as Promise<Response>, signal as AbortSignal | undefined);
   };
   hooked.add(adapter);
   return true;
 }
 
-/** Whether `adapter` carries the reader's hook (installPrivateResponsesHook). */
-export function hasPrivateResponsesHook(adapter: unknown): boolean {
-  return typeof adapter === 'object' && adapter !== null && hooked.has(adapter);
-}
-
-class ReaderFailure extends Error {
-  constructor(readonly violation: ResponsesReaderViolation) {
-    super(`the private Responses stream was not read within bounds (${violation}); nothing in it is used`);
-    this.name = 'PrivateResponsesReaderError';
-  }
-}
-
-export class PrivateResponsesReader {
-  violation: ResponsesReaderViolation | undefined;
-  private readonly limits: PrivateReadLimits;
-  private deadline = Number.POSITIVE_INFINITY;
-  private fetched = false;
+export class PrivateResponsesReader extends PrivateStreamRead {
+  protected readonly protocol = 'Responses';
   private ended = false;
-  /** Something membrane would read that this reader could not: no proof. */
-  private unreadable = false;
-  private readonly terminals: Array<{ type: string; status: unknown; incomplete: boolean; error: boolean }> = [];
+  /** Something the answer cannot account for: no proof. */
+  private unproved = false;
+  /** The terminal event's own output, as membrane reads it, once `response.completed` came. */
+  private terminal: { output: unknown } | undefined;
   /** Output events' claims on the answer: index, the item kind and id each names. */
   private readonly claims: Array<{ index: number; kind: string; id: unknown }> = [];
   /** The items membrane gathers from the events (its `output`), by index. */
   private readonly gathered: unknown[] = [];
-  /** The terminal response's own output, as membrane reads it. */
-  private terminalOutput: unknown;
-  private afterTerminal = 0;
-  /** Aborts this call's fetch (headers and body) when a bound fails it. */
-  private readonly abort = new AbortController();
-  private timer: ReturnType<typeof setTimeout> | undefined;
-
-  constructor(limits?: Partial<PrivateReadLimits>) {
-    this.limits = privateReadLimits(limits);
-  }
-
-  /** The private-safe error for the call when a bound failed it, else undefined. */
-  failure(): MembraneError | undefined {
-    if (!this.violation) return undefined;
-    return markPrivateSafe(new MembraneError({
-      type: 'unknown',
-      retryable: false,
-      rawError: undefined,
-      message: `private Responses stream not read within bounds (${this.violation}); provider text withheld`,
-    }));
-  }
 
   /**
-   * The terminal event's own kind and status, when the body was read to its
-   * end and held exactly one terminal event, `response.completed` with
-   * status `completed` (no incomplete details, no error), and nothing after
-   * it. Undefined otherwise.
+   * Whether the body was read to its end and held exactly one terminal event,
+   * `response.completed` with status `completed` (no incomplete details, no
+   * error), nothing after it, and an answer that accounts for every event.
    */
-  get observed(): { readonly type: 'response.completed'; readonly status: 'completed' } | undefined {
-    if (this.violation || !this.ended || this.unreadable || this.afterTerminal !== 0) return undefined;
-    if (this.terminals.length !== 1) return undefined;
-    const t = this.terminals[0]!;
-    if (t.type !== 'response.completed' || t.status !== 'completed' || t.incomplete || t.error) return undefined;
-    if (!this.accounted()) return undefined;
-    return { type: 'response.completed', status: 'completed' };
+  get proved(): boolean {
+    return this.ended && !this.violation && !this.unproved && this.terminal !== undefined && this.accounted(this.terminal.output);
   }
 
   /**
@@ -311,10 +230,10 @@ export class PrivateResponsesReader {
    * else the gathered items) accounts for every output event, and holds only
    * items a private read supports.
    */
-  private accounted(): boolean {
+  private accounted(output: unknown): boolean {
     let answer: unknown[];
-    if (Array.isArray(this.terminalOutput) && this.terminalOutput.length > 0) {
-      answer = this.terminalOutput;
+    if (Array.isArray(output) && output.length > 0) {
+      answer = output;
     } else {
       answer = this.gathered;
       // membrane drops holes, renumbering what follows
@@ -330,169 +249,39 @@ export class PrivateResponsesReader {
     });
   }
 
-  private fail(violation: ResponsesReaderViolation): never {
-    this.violation ??= violation;
-    throw new ReaderFailure(this.violation);
-  }
-
   /**
-   * The call's one fetch, `send(signal)`, under this reader's own signal:
-   * the caller's signal (membrane's, with the caller's abort and timeout)
-   * and this reader's deadline, which aborts the fetch itself (waiting for
-   * headers, credential refresh and its resend included) and then the
-   * body. A caller's abort keeps its own reason. A failed status's body
-   * (membrane reads it as error text) is read here first, within the same
-   * size and time bounds, and handed on whole, so membrane's error
-   * classification and credential refresh are unchanged.
+   * One event's joined data. A supplied `event:` name must be the decoded
+   * event's own `type`: membrane reads only the data, so a name saying
+   * otherwise (or a named event without data) is evidence this reader cannot
+   * reconcile. Data-only framing (no name) is read as membrane reads it.
    */
-  async fetch(send: (signal: AbortSignal) => Promise<unknown>, callerSignal: unknown): Promise<unknown> {
-    if (this.violation) this.fail(this.violation);
-    if (this.fetched) this.fail('second-response');
-    this.fetched = true;
-    this.deadline = Date.now() + this.limits.overallMs;
-    this.timer = setTimeout(() => {
-      this.violation ??= 'read-deadline';
-      this.abort.abort(new ReaderFailure(this.violation));
-    }, this.limits.overallMs);
-    (this.timer as { unref?: () => void }).unref?.();
-    const signal = callerSignal instanceof AbortSignal
-      ? AbortSignal.any([callerSignal, this.abort.signal])
-      : this.abort.signal;
-    let response: unknown;
-    try {
-      const settled = await settleBefore(send(signal), this.deadline);
-      if (settled === 'timeout') this.deadlinePassed();
-      response = settled;
-    } catch (error) {
-      this.stop();
-      if (this.violation) this.fail(this.violation);
-      throw error;
-    }
-    if (!(response instanceof Response) || !response.body) {
-      this.stop();
-      return response;
-    }
-    if (!response.ok) {
-      try {
-        const body = await this.readErrorBody(response.body);
-        return new Response(body, { status: response.status, statusText: response.statusText, headers: response.headers });
-      } finally {
-        this.stop();
-      }
-    }
-    return new Response(this.observeBody(response.body), {
-      status: response.status,
-      statusText: response.statusText,
-      headers: response.headers,
-    });
-  }
-
-  /** The deadline passed: abort the fetch and fail. */
-  private deadlinePassed(): never {
-    this.violation ??= 'read-deadline';
-    this.abort.abort(new ReaderFailure(this.violation));
-    this.stop();
-    this.fail(this.violation);
-  }
-
-  /** The call's reading is over (its timer no longer needed). */
-  private stop(): void {
-    clearTimeout(this.timer);
-    this.timer = undefined;
-  }
-
-  /** A failed status's body, whole, within the body-size bound and the deadline. */
-  private async readErrorBody(source: ReadableStream<Uint8Array>): Promise<ArrayBuffer> {
-    const reader = source.getReader();
-    const chunks: Uint8Array[] = [];
-    let bytes = 0;
-    try {
-      for (;;) {
-        const read = await settleBefore(reader.read(), this.deadline);
-        if (read === 'timeout') this.deadlinePassed();
-        const { done, value } = read as ReadableStreamReadResult<Uint8Array>;
-        if (done) break;
-        bytes += value.byteLength;
-        if (bytes > this.limits.maxBodyBytes) this.fail('size-limit');
-        chunks.push(value);
-      }
-    } catch (error) {
-      releaseReader(reader);
-      if (this.violation) this.fail(this.violation);
-      throw error;
-    }
-    try { reader.releaseLock(); } catch { /* released */ }
-    const out = new Uint8Array(new ArrayBuffer(bytes));
-    let at = 0;
-    for (const chunk of chunks) { out.set(chunk, at); at += chunk.byteLength; }
-    return out.buffer as ArrayBuffer;
-  }
-
-  /**
-   * One event's joined data, and the name its `event:` field gave (null:
-   * none). A supplied name must be the decoded event's own `type`: membrane
-   * reads only the data, so a name saying otherwise is evidence this
-   * reader cannot reconcile, and nothing is proved. Data-only framing (no
-   * name) is read as membrane reads it.
-   */
-  private onEvent(name: string | null, data: string[]): void {
-    if (data.length === 0) {
-      // A named event without data: SSE dispatches nothing, membrane reads
-      // nothing, but the peer framed something unaccounted for.
-      if (name !== null) this.unreadable = true;
-      return;
-    }
+  protected onEvent({ name, data }: SseEvent): void {
     const joined = data.join('\n');
-    if (name !== null) {
-      if (!joined || joined === SSE_DONE) {
-        this.unreadable = true;
-        return;
-      }
-      let type: unknown;
-      try {
-        const event = JSON.parse(joined) as unknown;
-        type = event !== null && typeof event === 'object' && !Array.isArray(event) ? (event as { type?: unknown }).type : undefined;
-      } catch {
-        type = undefined;
-      }
-      if (type !== name) this.unreadable = true;
+    if (!joined || joined === SSE_DONE) {
+      if (name !== null) this.unproved = true;
+      return;
     }
-    this.onData(joined);
+    let ev: unknown;
+    try {
+      ev = JSON.parse(joined);
+    } catch { /* not an event membrane reads */ }
+    if (!isObject(ev) || this.terminal || (name !== null && ev.type !== name)) this.unproved = true;
+    if (!isObject(ev)) return;
+    const role = typeof ev.type === 'string' ? EVENT_ROLE.get(ev.type) : undefined;
+    if (!role || !this.accountEvent(role, ev)) this.unproved = true;
+    if (role !== 'terminal') return;
+    const response = isObject(ev.response) ? ev.response : {};
+    if (ev.type !== 'response.completed' || response.status !== 'completed' || response.incomplete_details != null || response.error != null) {
+      this.unproved = true;
+    }
+    this.terminal = { output: response.output };
+    this.terminalSeen();
   }
 
-  private onData(data: string): void {
-    if (!data || data === SSE_DONE) return;
-    let event: unknown;
-    try {
-      event = JSON.parse(data);
-    } catch {
-      this.unreadable = true;
-      return;
-    }
-    if (event === null || typeof event !== 'object' || Array.isArray(event)) {
-      this.unreadable = true;
-      return;
-    }
-    if (this.terminals.length > 0) this.afterTerminal++;
-    const ev = event as Json;
-    const type = ev.type;
-    const role = typeof type === 'string' ? EVENT_ROLE.get(type) : undefined;
-    if (!role || !this.accountEvent(role, ev)) {
-      this.unreadable = true;
-      return;
-    }
-    if (!TERMINAL_EVENTS.has(type as string)) return;
-    const response = ev.response;
-    const r = isObject(response)
-      ? response as { status?: unknown; incomplete_details?: unknown; error?: unknown; output?: unknown }
-      : undefined;
-    if (type === 'response.completed') this.terminalOutput = r?.output;
-    this.terminals.push({
-      type: type as string,
-      status: r?.status,
-      incomplete: r?.incomplete_details != null,
-      error: r === undefined || r.error != null,
-    });
+  protected onEnd(rest: SseEvent | undefined): void {
+    // membrane's parser flushes an event the body ended in
+    if (rest) this.onEvent(rest);
+    this.ended = true;
   }
 
   /**
@@ -559,77 +348,5 @@ export class PrivateResponsesReader {
     }
     this.claims.push({ index: at, kind: ROLE_ITEM[role]!, id: ev.item_id });
     return true;
-  }
-
-  private observeBody(source: ReadableStream<Uint8Array>): ReadableStream<Uint8Array> {
-    const reader = source.getReader();
-    const decoder = new TextDecoder();
-    const limits = this.limits;
-    const splitter = new BoundedLines('lf', limits.maxLineChars);
-    let bodyBytes = 0;
-    let data: string[] = [];
-    let name: string | null = null;
-    let chars = 0;
-    let terminalAt: number | undefined;
-    const take = (line: string): void => {
-      if (line === '') {
-        this.onEvent(name, data);
-        data = [];
-        name = null;
-        chars = 0;
-        if (terminalAt === undefined && this.terminals.length > 0) terminalAt = Date.now();
-      } else if (line === 'event' || line.startsWith('event:')) {
-        name = line.slice(6).replace(/^ /, '');
-        chars += name.length + 1;
-        if (chars > limits.maxEventChars) this.fail('size-limit');
-      } else if (line.startsWith('data:')) {
-        const value = line.slice(5).replace(/^ /, '');
-        chars += value.length + 1;
-        if (chars > limits.maxEventChars) this.fail('size-limit');
-        data.push(value);
-      }
-    };
-    const feed = (chunk: string): void => {
-      if (!splitter.feed(chunk, take)) this.fail('size-limit');
-    };
-    return new ReadableStream<Uint8Array>({
-      pull: async (controller) => {
-        try {
-          const until = terminalAt === undefined ? this.deadline : Math.min(this.deadline, terminalAt + limits.afterStopMs);
-          const read = await settleBefore(reader.read(), until);
-          if (read === 'timeout') {
-            // The overall deadline (whichever bound came first) aborts the
-            // fetch itself, as its timer would; drain expiry only cancels
-            // the body.
-            if (terminalAt === undefined || until >= this.deadline || Date.now() >= this.deadline) this.deadlinePassed();
-            this.fail('drain-deadline');
-          }
-          const { done, value } = read as ReadableStreamReadResult<Uint8Array>;
-          if (done) {
-            feed(decoder.decode());
-            const rest = splitter.takeRest();
-            if (rest) take(rest.replace(/\r$/, ''));
-            take('');
-            this.ended = true;
-            this.stop();
-            try { reader.releaseLock(); } catch { /* released */ }
-            controller.close();
-            return;
-          }
-          bodyBytes += value.byteLength;
-          if (bodyBytes > limits.maxBodyBytes) this.fail('size-limit');
-          feed(decoder.decode(value, { stream: true }));
-          controller.enqueue(value);
-        } catch (error) {
-          this.stop();
-          releaseReader(reader);
-          controller.error(this.violation ? new ReaderFailure(this.violation) : error);
-        }
-      },
-      cancel: () => {
-        this.stop();
-        releaseReader(reader);
-      },
-    });
   }
 }
