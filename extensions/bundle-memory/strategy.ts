@@ -5892,7 +5892,10 @@ export class BundleMemoryStrategy implements ContextStrategy {
    */
   private adoptCommittedCore(): void {
     const { pendingGeneration: pending, activeGeneration: active, confirmedMain } = this.state;
-    if (this.state.reviewWriteJournal || this.state.v1Pressure || this.state.v1WindowMove || this.config.ownerAdoption) return;
+    // Not while a window is about to open with what is pending now. A held turn whose Review is still to run waits for
+    // nothing here: without this core that Review could not start, and its window would move past as a gap.
+    if (this.state.reviewWriteJournal || this.state.v1Pressure?.moveThrough !== undefined || this.state.v1WindowMove ||
+        this.config.ownerAdoption) return;
     const store = this.coordinator.store;
     const dna = this.coordinator.refreshAndVerifyDna();
     if (!dna.ok) return;
@@ -7291,7 +7294,7 @@ export class BundleMemoryStrategy implements ContextStrategy {
     if (this.v1Tidy === undefined) {
       this.v1Tidy = this.v1OpenIdleRecord() !== undefined ? { trigger: 'quiet', tries: 0, failed: 0, notBefore: 0 } : null;
     }
-    return this.v1Tidy !== null && this.now() >= this.v1Tidy.notBefore;
+    return this.v1Tidy !== null && !this.v1Waits(this.v1Tidy.notBefore, NATIVE_DECLINE_RETRY_MAX_MS);
   }
 
   /**
