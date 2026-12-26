@@ -218,8 +218,8 @@ const specs: Record<string, ReviewPromptSpec> = {
       '"for_notes", a text field of your final decision ("no_change" or "plan"): each new fact, decision or correction, who ' +
       'said it and when, and the page it belongs to if you know it. Put it there also when "handoff" mentions it. Never ' +
       'leave a fact out to keep the field short. The host keeps it on the timeline page of this stretch, and Idle Review ' +
-      'carries it into the topic pages. Your next window does not show it: what you need there goes into "handoff". Leave the ' +
-      'field out when no topic page needs anything.',
+      'carries it into the topic pages. Your next window does not show it: what you need there goes into "handoff". When ' +
+      'no core page changes, reply "no_change" with it. Leave the field out when no topic page needs anything.',
     required: ['"for_notes"'],
   },
   guidanceHeader: {
@@ -703,8 +703,8 @@ const specs: Record<string, ReviewPromptSpec> = {
       'page, leave the page as it is and say so in the record.\n' +
       '- What has no topic page yet goes into "for_notes", a text field of your final decision ("no_change" or "plan"): ' +
       'each fact, who said it and when, and the page it belongs to if you know it. Never leave a fact out to keep the field ' +
-      'short. The host keeps it on the timeline page of the stretch, and Idle Review carries it into the topic pages. Leave ' +
-      'the field out when there is nothing for it.',
+      'short. The host keeps it on the timeline page of the stretch, and Idle Review carries it into the topic pages. When ' +
+      'no page changes, reply "no_change" with it. Leave the field out when there is nothing for it.',
     required: ['"for_notes"'],
   },
   'gap.noteSize': {
