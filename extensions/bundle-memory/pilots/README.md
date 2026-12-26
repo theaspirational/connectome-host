@@ -225,6 +225,14 @@ confirmed generation, restoring its exact core files before retrying. Do not
 reset Chronicle state. Changed disk contents become a new base only as an
 owner edit named in `ownerAdoption`, never on their own.
 
+With `gitPublication` this holds for `dna/` and for files that are not
+committed. A `core/` that somebody else committed on top of the confirmed
+version is taken by itself, as the next generation, with the notice
+`bundle-core-commit-adopted`: at the look before a Review or at a start, once
+the files are as committed. Meanwhile, and while a file in `core/` is only
+edited, the agent goes on with the confirmed core, which it reads from the
+commit where it needs it anew, and no Review writes.
+
 The sample routes separate status notices for disk core verification, the
 active pack, DNA manifest verification and missing DNA in a formatted request.
 A disk incident clears only after a fresh read matches the confirmed digest;

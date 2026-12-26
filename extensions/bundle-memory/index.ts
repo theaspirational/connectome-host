@@ -165,6 +165,7 @@ export function register(api: ExtensionApi, rawConfig: Record<string, unknown>):
       if (!reviewServer) throw new Error('bundle-memory requires a validated tool isolation configuration');
       if (!resolved.gitPublication) return openReviewMemory(reviewServer);
       return openReviewMemory(reviewServer, { journal: () => coordinator.publications, scratch: publicationScratchPath(resolved.bundlePath),
+        head: () => coordinator.store.gitHead(),
         ledgerBeforeWrite: async () => await coordinator.ledgerBeforeWrite?.() ?? null });
     });
     return module;

@@ -5886,11 +5886,57 @@ export class BundleMemoryStrategy implements ContextStrategy {
   }
 
   /**
+   * gitPublication, with nothing outstanding: a core that somebody else committed on top of the confirmed one (a person,
+   * another Host) is the next generation, and waits for the next window as a Review's does. The files must be as
+   * committed; a draft is not taken. No credit, and no byte of the bundle changes.
+   */
+  private adoptCommittedCore(): void {
+    const { pendingGeneration: pending, activeGeneration: active, confirmedMain } = this.state;
+    if (this.state.reviewWriteJournal || this.state.v1Pressure || this.state.v1WindowMove || this.config.ownerAdoption) return;
+    const store = this.coordinator.store;
+    const dna = this.coordinator.refreshAndVerifyDna();
+    if (!dna.ok) return;
+    let core: CoreSnapshot;
+    let head: string;
+    try {
+      core = store.loadCoreSnapshot(dna.text);
+      if (core.sha256 === (pending ?? active).coreSha256) return;
+      head = store.gitHead();
+      if (store.coreSnapshotOfFiles(store.committedCoreFiles(head), dna.text).sha256 !== core.sha256) return;
+      const base = (pending ?? active).gitCommit ?? confirmedMain?.commit;
+      // Of a rewritten history nobody says what it goes on from.
+      if (base && store.gitAnswer(['merge-base', '--is-ancestor', base, head]).status !== 0) return;
+    } catch {
+      return; // unreadable now: the next look
+    }
+    const prev = this.state;
+    const next: PendingGeneration = {
+      ...((pending ?? active).sharedNote ? { sharedNote: (pending ?? active).sharedNote } : {}),
+      gen: active.gen + 1, tag: `gen.${active.gen + 1}`, gitCommit: head, coreSha256: core.sha256,
+      reviewedThroughSequence: prev.reviewedThroughSequence, createdAt: this.now(),
+      provenance: [...(pending?.provenance ?? []), { sourceType: 'external', id: `core-commit:${head}` }],
+    };
+    try {
+      this.state = { ...prev, pendingGeneration: next };
+      this.persistState();
+      this.store!.sync();
+    } catch (err) {
+      this.state = prev;
+      this.coordinator.recordReconcileDiagnostic('save-failed', err);
+      return;
+    }
+    this.coordinator.setPendingGeneration(next);
+    this.coordinator.notice('bundle-core-commit-adopted',
+      `The core committed at ${head} by somebody else is taken as ${next.tag}; it is in use from the next window on`);
+  }
+
+  /**
    * gitPublication, the last step of a look, with no attempt outstanding and no other stop: whether the ledger stands
    * against a new write, with what OKFy can settle of it settled. Raises the stop for what does, before any request
    * that changes the ledger, and lifts it, with any other stop of the publications, once nothing does.
    */
   private async ledgerHold(gone: () => boolean): Promise<PublicationHoldCode | null> {
+    this.adoptCommittedCore();
     if (!this.coordinator.reviewMemory?.publications) return this.liftLedgerStop();
     let left = await this.settleLedger(gone, fault => { this.stopForPublications(fault); });
     if (gone()) return null;
@@ -8356,7 +8402,7 @@ export class BundleMemoryStrategy implements ContextStrategy {
     let nextActive = this.state.activeGeneration;
     const generations = [...this.state.generations];
 
-    const core = this.coordinator.confirmedDiskCore();
+    const core = this.coordinator.windowCore();
     if (pending) {
       // gatherContext precedes select: do not move the frontier on a turn
       // prepared with the old pack (including the first turn after reopen).
@@ -8562,7 +8608,7 @@ export class BundleMemoryStrategy implements ContextStrategy {
       return null;
     }
     if (!grant) {
-      this.coordinator.verifyDiskCore(dna.text, confirmedSha, coreMismatch());
+      this.coordinator.confirmedCoreOf(dna.text, pending ?? active, snapshot(raw.activeFiles), coreMismatch());
       return null;
     }
     const disk = this.coordinator.loadDiskCore(dna.text);

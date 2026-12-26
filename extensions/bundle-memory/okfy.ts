@@ -130,6 +130,8 @@ export async function queryMemory(
   callTool: CallTool,
   text: string,
   options?: { n?: number; maxTokens?: number; type?: 'timeline' },
+  /** The version to read (ReviewPublications.head); absent: the files. Here and in the two reads below. */
+  commit?: string,
 ): Promise<ReviewQueryResult> {
   const trimmed = typeof text === 'string' ? text.trim() : '';
   if (!trimmed || trimmed.length > MAX_QUERY_TEXT_CHARS) {
@@ -157,6 +159,7 @@ export async function queryMemory(
     // rows outside the scope are dropped below.
     ...notesQuery(timeline),
     ...(timeline ? { type: 'timeline' } : {}),
+    ...(commit ? { commit } : {}),
   });
   if (!Array.isArray(value.results)) {
     throw new Error('Review okfy_query returned malformed results');
@@ -283,6 +286,7 @@ async function showMemory(
   callTool: CallTool,
   conceptId: string,
   options?: { maxChars?: number },
+  commit?: string,
 ): Promise<ReviewShowResult> {
   if (typeof conceptId !== 'string' || !writableMemoryId.test(conceptId)) {
     throw new Error('Review okfy_show requires a canonical writable core/ or notes/ concept ID');
@@ -292,7 +296,7 @@ async function showMemory(
     throw new Error('Review okfy_show maxChars must be an integer between 500 and 32000');
   }
   const value = JSON.parse(await callTool('okfy_show', {
-    concept_id: conceptId, max_chars: Math.max(maxChars, REVIEW_SHOW_FETCH_MAX_CHARS),
+    concept_id: conceptId, max_chars: Math.max(maxChars, REVIEW_SHOW_FETCH_MAX_CHARS), ...(commit ? { commit } : {}),
   }));
   if (!value || typeof value !== 'object' || Array.isArray(value)) {
     throw new Error('missing OKFy show result');
@@ -359,12 +363,12 @@ const MAX_LISTED_TITLE_CHARS = 120;
  * tree. Every other concept (meta/, dna/, protocols/ ...) is dropped. Exported for offline tests with a synthetic
  * `callTool`.
  */
-export async function listMemory(callTool: CallTool): Promise<ReviewListing> {
+export async function listMemory(callTool: CallTool, commit?: string): Promise<ReviewListing> {
   const concepts: ReviewListedConcept[] = [];
   let incomplete: string | undefined;
   let offset = 0;
   for (;;) {
-    const value = await call(callTool, 'okfy_overview', { listing: true, max_items: LISTING_PAGE, offset });
+    const value = await call(callTool, 'okfy_overview', { listing: true, max_items: LISTING_PAGE, offset, ...(commit ? { commit } : {}) });
     if (!Array.isArray(value.concepts)) throw new Error('Review okfy_overview listing returned malformed concepts');
     if (Array.isArray(value.unreadable) && value.unreadable.length > 0) incomplete ??= 'the store could not read every concept';
     for (const row of value.concepts as Array<Record<string, unknown>>) {
@@ -916,6 +920,13 @@ export interface ReviewPublications {
    * child left is removed by OKFy (PublicationClient.removeLeftClones), which proves that nobody works in it.
    */
   scratch: string;
+  /**
+   * The commit that the checked-out branch names now (BundleStore.gitHead). Each search, page and listing that the
+   * Review asks for is of that one version, as the ordinary turn's are, so it never shows the files of a publication
+   * or a checkout that is under way, or an uncommitted draft. Asked at every read: a later read follows a new commit,
+   * and the plan's bases refuse a page that changed since it was shown.
+   */
+  head?: () => string;
   /** Asked ahead of each plan, and again ahead of its publication. */
   ledgerBeforeWrite?: LedgerBeforeWrite;
 }
@@ -959,9 +970,9 @@ async function connectReviewMemory(config: McplServerConfig, publications?: Revi
       },
     } : {}),
     readNote: note => readSharedNote(callTool, note),
-    query: (text, options) => queryMemory(callTool, text, options),
-    show: (conceptId, options) => showMemory(callTool, conceptId, options),
-    list: () => listMemory(callTool),
+    query: async (text, options) => queryMemory(callTool, text, options, publications?.head?.()),
+    show: async (conceptId, options) => showMemory(callTool, conceptId, options, publications?.head?.()),
+    list: async () => listMemory(callTool, publications?.head?.()),
     write: (id, content, base, evidence, operationId, scope, origin, structured) =>
       writeMemory(callWrite, id, content, base, evidence, operationId, scope, origin, structured),
     // One `tools/list` per client, at the first plan that has an origin. A list that fails is not an answer

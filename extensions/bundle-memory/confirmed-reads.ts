@@ -53,10 +53,14 @@
  *
  *  - okfy_show's `section`, `outline` and `max_tokens`: OKFy's own rendering;
  *    refused here rather than imitated.
- *  - The Review's private client (okfy.ts `openReviewMemory`: query, show,
- *    list, readNote, links, bases) and the Host's checks and task lists around
- *    it (BundleStore `concept*` in review-runner.ts): their reads are the base
- *    of a write to the working tree and must see it.
+ *  - The Review's private client asks OKFy (okfy.ts `openReviewMemory`): its
+ *    query, show and list name the commit (ReviewPublications.head). Its links
+ *    and bases before a plan read the files, and the plan's own copy of the
+ *    commit checks them again.
+ *  - The Host's checks and task lists around a Review (BundleStore `concept*`
+ *    in review-runner.ts): they look for what stands in the way of a write in
+ *    the files, a draft included, or choose work whose pages are then read by
+ *    commit.
  *  - Core and DNA loading (`loadCoreSnapshot`, `loadVerifiedDna`) and write
  *    reconciliation (strategy.ts), which have their own checks.
  *  - The timeline tool (timeline-read.ts), which reads Chronicle, not the bundle.
