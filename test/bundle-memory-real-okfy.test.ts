@@ -356,7 +356,7 @@ async function openHarness(
     bundlePath: pack.bundlePath,
     dnaSha256: readDnaManifest(pack.bundlePath).sha256,
     ...(useGitPublication ? { gitPublication: true } : {}),
-    readBeforeWrite: { enabled: true, maxRounds: 6 },
+    readBeforeWrite: { enabled: true },
     nativeReview: {
       enabled: true,
       v1Window: true,

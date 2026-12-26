@@ -140,7 +140,7 @@ function coordinatorOf(pack: Pack, memory: ReviewMemory): BundleMemoryCoordinato
   const config = resolveBundleMemoryConfig({
     bundlePath: pack.bundle,
     dnaSha256: readDnaManifest(pack.bundle).sha256,
-    readBeforeWrite: { enabled: true, maxRounds: 4 },
+    readBeforeWrite: { enabled: true },
     nativeReview: { enabled: true },
   });
   const coordinator = new BundleMemoryCoordinator(config);

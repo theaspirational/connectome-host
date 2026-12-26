@@ -43,7 +43,7 @@ async function scene(earlierPage: boolean) {
   git('commit', '-qm', 'seed');
   const coordinator = new BundleMemoryCoordinator(resolveBundleMemoryConfig({
     bundlePath, dnaSha256: readDnaManifest(bundlePath).sha256,
-    readBeforeWrite: { enabled: true, maxRounds: 6, maxReadCalls: 8 }, nativeReview: { enabled: true },
+    readBeforeWrite: { enabled: true }, nativeReview: { enabled: true },
   }));
   const dna = coordinator.refreshAndVerifyDna();
   if (!dna.ok) throw new Error('fixture DNA unverified');
