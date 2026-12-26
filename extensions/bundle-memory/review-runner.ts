@@ -4485,8 +4485,9 @@ async function runReadBeforeWriteReview(params: {
   // nativeReview.v1TimelineFiles: distinguish not requested from a missing page. Keep the reason local to
   // this decision: a refused plan can still be corrected and only the final outcome should carry it.
   const timelinePages = new WeakMap<ConfirmedReviewWrite, { entry: string; sourceIds: readonly string[] }>();
-  // `wordless`: the store refused the Review's own words, so the page is the Host's alone and stays open (withoutItsWords).
-  let wordless = false;
+  // `unsaid`: which of the Review's own words the store refused, so that the page is written without them and stays open
+  // (withoutItsWords): what it left for the topic pages ("for_notes"), its record, or both.
+  let unsaid: 'notes' | 'record' | 'all' | null = null;
   // `changed`: false for a pass that writes nothing but this page. Step 1 of an Idle Review is asked for `"idle_work"` in
   // every case, as a Gap Review is, and that answer alone decides: what it put in core needs no step 2. With v1IdleReview.fold its page is written already
   // folded, unless Idle must still weigh it (timelineRecordNeedsFold); without fold every page is `folded: false`.
@@ -4505,18 +4506,18 @@ async function runReadBeforeWriteReview(params: {
       ...(decision.idleWork !== undefined ? { idleWork: decision.idleWork } : {}),
       ...(decision.forNotes !== undefined ? { forNotes: true } : {}),
     });
-    const page = buildTimelineFile(wordless ? {
+    const stored = { fromSequence: source.first.sequence, throughSequence: source.last.sequence };
+    const recordUnsaid = unsaid === 'record' || unsaid === 'all';
+    const forNotes = decision.forNotes !== undefined && (unsaid === 'notes' || unsaid === 'all')
+      ? p.text('record.wordlessNotes', stored) : decision.forNotes;
+    const handoff = recordUnsaid ? p.text('record.wordless', stored) : decision.handoff;
+    const page = buildTimelineFile({
       kind,
       source,
-      summary: p.text('record.wordlessSummary'),
-      handoff: p.text('record.wordless', { fromSequence: source.first.sequence, throughSequence: source.last.sequence }),
-    } : {
-      kind,
-      source,
-      summary: decision.summary,
-      ...(decision.handoff !== undefined ? { handoff: decision.handoff } : {}),
-      ...(decision.forNotes !== undefined ? { forNotes: decision.forNotes } : {}),
-      ...(foldedAtOnce ? { folded: true as const } : {}),
+      summary: recordUnsaid ? p.text('record.wordlessSummary') : decision.summary,
+      ...(handoff !== undefined ? { handoff } : {}),
+      ...(forNotes !== undefined ? { forNotes } : {}),
+      ...(foldedAtOnce && !unsaid ? { folded: true as const } : {}),
     });
     if (!page) return { page: null, timelinePageMissing: 'source-period-unavailable' };
     const write: ConfirmedReviewWrite = { path: page.path, mode: 'create', content: page.content, base: 'absent' };
@@ -5075,17 +5076,23 @@ async function runReadBeforeWriteReview(params: {
     return { ...applied, ...(entry !== undefined ? { timelineEntry: entry } : {}), ...(keptPage !== undefined ? { timelinePageKept: keptPage } : {}) };
   };
 
-  // The store refused the words of the pass's own timeline page and no correction is left for it: the page is written
-  // without them, pointing at the stored conversation. The outcome then has no record and no summary, so the stretch still
-  // owes its record, and the Host takes it from the conversation again (record-recovery.ts).
+  // The store refused the words of the pass's own timeline page and no correction is left for it. It does not say which
+  // words, so the page is tried without what they left for the topic pages, then without the record, then without both,
+  // and points at the stored conversation for what is not there. Without the record the outcome has none and no summary,
+  // so the stretch still owes it, and the Host takes it from the conversation again (record-recovery.ts).
   const withoutItsWords = (step: FinalStep, page: ConfirmedReviewWrite | null, refusal: ZeroEffectWriteRefusal | undefined): boolean => {
-    if (wordless || !page || refusal?.conceptId !== page.path || refusal.okfyCode === undefined || refusal.okfyCode === 'E_WRITE_BASE_MOVED') return false;
-    wordless = true;
-    step.summary = '';
-    delete step.handoff;
-    delete step.forNotes;
+    if (!page || refusal?.conceptId !== page.path || refusal.okfyCode === undefined || refusal.okfyCode === 'E_WRITE_BASE_MOVED') return false;
+    const notes = step.forNotes !== undefined;
+    const next = unsaid === null && notes ? 'notes' : unsaid === null || unsaid === 'notes' ? 'record' : unsaid === 'record' && notes ? 'all' : null;
+    if (next === null) return false;
+    unsaid = next;
+    if (next === 'record') {
+      step.summary = '';
+      delete step.handoff;
+    }
     console.warn(`[bundle-memory] the memory store refused the words of a timeline record (${okfyRefusalDetail(refusal.okfyCode)}); ` +
-      'the Host wrote that page without them, and the record is owed');
+      (next === 'notes' ? 'the Host writes that page without what it left for the topic pages'
+        : `the Host writes that page without ${next === 'all' ? 'any of them' : 'the record'}, and the record is owed`));
     return true;
   };
   // Write a final decision with the pass's own page, and go on past a refusal of one page of it with nothing written:

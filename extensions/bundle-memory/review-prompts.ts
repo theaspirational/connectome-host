@@ -697,11 +697,17 @@ const specs: Record<string, ReviewPromptSpec> = {
     required: ['{page}'],
   },
 
-  // The timeline page whose Review's own words the store refused (withoutItsWords).
+  // The timeline page whose Review's own words the store refused (withoutItsWords): the record, and what it left for the topic pages.
   'record.wordlessSummary': { text: 'The record of this stretch was not kept.' },
   'record.wordless': {
     text: 'The memory store refused the words of this Review\'s record, so the host wrote this page without them. The ' +
       'conversation itself is stored in full: messages {fromSequence} to {throughSequence}.',
+    vars: ['fromSequence', 'throughSequence'],
+  },
+
+  'record.wordlessNotes': {
+    text: 'The memory store refused what this Review left here for the topic pages, so it is not repeated. The conversation ' +
+      'itself is stored in full: messages {fromSequence} to {throughSequence}.',
     vars: ['fromSequence', 'throughSequence'],
   },
 
