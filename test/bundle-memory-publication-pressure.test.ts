@@ -27,6 +27,7 @@ import {
   type DeclaresPrivateCompletionEvidence, type PrivateCompletionEvidence,
 } from '../src/private-provider-attempt.js';
 import { recipeFormatter } from '../src/recipe-formatter.js';
+import { holdLateReviews } from './fixtures/hold-late-reviews.js';
 import { validateRecipe } from '../src/recipe.js';
 
 const AGENT = 'Synthetic';
@@ -687,7 +688,7 @@ describe('gitPublication and the retry of Gap Reviews', () => {
   /** An ordinary gap: every Review of the first exchange fails before any write, and the window moves past it. */
   async function plainGap(h: Host, late: () => void = () => {}) {
     const early = h.strategy as unknown as { v1LateNotBefore: number };
-    early.v1LateNotBefore = Number.MAX_SAFE_INTEGER;
+    holdLateReviews(early);
     await h.say(long('HISTORY'));
     const through = h.cm.getAllMessages().at(-1)!.sequence;
     h.adapter.plans.push(...Array.from({ length: 12 }, () => 'no decision'));
@@ -862,7 +863,7 @@ describe('gitPublication and the retry of Gap Reviews', () => {
   async function backToEarlierPlan(first: 'after-refs' | 'before-refs', second: string[], byOperator = false) {
     let h = await boot({ v1GapReview: true });
     const late = h.strategy as unknown as { v1LateNotBefore: number };
-    late.v1LateNotBefore = Number.MAX_SAFE_INTEGER;
+    holdLateReviews(late);
     await h.say(long('HISTORY'));
     const through = h.cm.getAllMessages().at(-1)!.sequence;
     okfy.locked = true;

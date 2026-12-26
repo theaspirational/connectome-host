@@ -2,6 +2,7 @@ import { afterEach, describe, expect, test } from 'bun:test';
 import { spawnSync } from 'node:child_process';
 import { chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
+import { holdLateReviews } from './fixtures/hold-late-reviews.js';
 import { join, resolve } from 'node:path';
 
 const HOST_DIR = resolve(import.meta.dir, '..');
@@ -595,7 +596,7 @@ async function buildRealOkfyGapScene() {
   const clock = { now: Date.now() + 120_000 };
   const gate = { decline: false };
   const h = await openHarness(pack, clock, gate, storePath);
-  h.strategy.v1LateNotBefore = Number.MAX_SAFE_INTEGER;
+  holdLateReviews(h.strategy);
 
   // 1. Stretch 1: ordinary early Review writes `notes/meetings` via REAL OKFy -> anchor commit.
   await realWake(h, 'ONE: The weekly meeting starts on Mondays. ' + prose(31_000));
@@ -826,7 +827,7 @@ describe.skipIf(!OKFY_PYTHON)(`B3 gap retry with real OKFy (${SUPPORTS_GIT_PUBLI
     const { h, pack, clock, gap } = await buildRealOkfyGapScene();
 
     // Hold the existing timeline gap first, then store a clean unreviewed row SIX (after Stretch 3's seq) and record it only in v1Gaps.
-    h.strategy.v1LateNotBefore = Number.MAX_SAFE_INTEGER;
+    holdLateReviews(h.strategy);
     // First say promotes pending gen.1 on rollover (throwing Retry rollover under maxRetries:0), second wakes cleanly.
     await h.say('SIX: Harbor conference room B is booked for the weekly meeting.');
     const sixSeq = rowWith(h, 'SIX: ').sequence;
@@ -1033,7 +1034,7 @@ describe.skipIf(!OKFY_PYTHON)(`B3 gap retry with real OKFy (${SUPPORTS_GIT_PUBLI
     const clock = { now: Date.now() + 120_000 };
     const gate = { decline: false };
     const h = await openHarness(pack, clock, gate, storePath, true);
-    h.strategy.v1LateNotBefore = Number.MAX_SAFE_INTEGER;
+    holdLateReviews(h.strategy);
 
     // Stretch 1: anchor commit via real OKFy.
     await realWake(h, 'ONE: The weekly meeting starts on Mondays. ' + prose(31_000));

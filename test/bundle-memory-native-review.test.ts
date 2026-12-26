@@ -126,6 +126,7 @@ import { recipeFormatter } from '../src/recipe-formatter.js';
 import { REVIEW_PASS_FAILED_CLEAR_KIND, REVIEW_PASS_FAILED_KIND, REVIEW_WRITE_UNCERTAIN_KIND, reviewPassText,
   withReviewPassText } from '../extensions/bundle-memory/notices/review-pass-notice.js';
 import { validateRecipe } from '../src/recipe.js';
+import { holdLateReviews } from './fixtures/hold-late-reviews.js';
 import { REVIEW_EVIDENCE_INCOMPLETE_KIND, reviewEvidenceText } from '../extensions/bundle-memory/notices/review-evidence-notice.js';
 
 const AGENT = 'PilotAgent';
@@ -7295,7 +7296,7 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
           const { h, clock, reopen } = await handoffHarness(extra);
           await realWake(h, `FIRST-TURN: ${RULE} ` + prose(31_000) + ` ${EXCEPTION}`);
           // The Host stops before it can recover anything: every try is held back by the pause between late passes.
-          (h.strategy as unknown as { v1LateNotBefore: number }).v1LateNotBefore = Number.MAX_SAFE_INTEGER;
+          holdLateReviews(h.strategy);
           await reviewNow(h, clock, noChange());
           await realWake(h, 'SECOND-TURN: ' + prose(31_000));
           expect(late(h)).toEqual([]);
@@ -7472,7 +7473,7 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
       for (const then of ['the gap after it is taken', 'the next window starts'] as const) test(`recovery, then ${then}, with v1GapReview on, two older stretches without a record, each before a gap: while the oldest has a try left only it is tried, 5 times with its growing pauses, across a restart; then the gap after it is taken, told which range has no record`, async () => {
         const { h, clock, gate, reopen } = await handoffHarness({ ...PAGES, v1GapReview: true, v1PressureMaxAttempts: 2 });
         const quiet = h.strategy as unknown as { v1LateNotBefore: number };
-        quiet.v1LateNotBefore = Number.MAX_SAFE_INTEGER;
+        holdLateReviews(quiet);
         // As an earlier Host left it: a stretch after a gap was credited though the gap had no record. One is supplied for the credit.
         const credited = async (reply: CompleteReply) => {
           const at = h.strategy.getV1Gaps().at(-1)!.throughSequence;
@@ -7537,7 +7538,7 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
           // The next window: its own tries for the oldest. One fails, then its record is kept with the page of its Review.
           const again = await reopen(r);
           const held = again.strategy as unknown as { v1LateNotBefore: number };
-          held.v1LateNotBefore = Number.MAX_SAFE_INTEGER;
+          holdLateReviews(held);
           const from = late(again).length;
           await realWake(again, 'NEXT-WINDOW: ' + prose(31_000));
           await reviewNow(again, clock, noChange('RECORD-FOUR'));
@@ -7569,7 +7570,7 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
         const limit = (tokens: number) => { h.fw.getAgent(AGENT)!.contextBudgetTokens = tokens; };
         const OUTPUT = 16_384;
         const held = h.strategy as unknown as { v1LateNotBefore: number };
-        held.v1LateNotBefore = Number.MAX_SAFE_INTEGER;
+        holdLateReviews(held);
         await realWake(h, `FIRST-TURN: ${RULE} ` + prose(40_000) + ` ${EXCEPTION} ` + prose(3_000));
         await reviewNow(h, clock, noChange());
         const page = records(h)[0]!.page!;
@@ -7633,7 +7634,7 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
             const held = h.strategy as unknown as { v1LateNotBefore: number };
             await realWake(h, 'FIRST-TURN: ' + prose(31_000));
             await reviewNow(h, clock, noChange(before));
-            held.v1LateNotBefore = Number.MAX_SAFE_INTEGER;
+            holdLateReviews(held);
             if (shape === 'log lines in a call input') {
               h.scripted.ordinaryReplies.unshift(() => [{ type: 'tool_use', id: 'save-1', name: 'files--save', input: { text: lines } }] as ContentBlock[]);
               await realWake(h, 'SAVE: ' + prose(20_000));
@@ -7683,7 +7684,7 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
         let lose!: (error: Error) => void;
         const open: CompleteReply = async () => { entered(); return await new Promise<never>((_, reject) => { lose = reject; }); };
         const held = (h.strategy as unknown as { v1LateNotBefore: number });
-        held.v1LateNotBefore = Number.MAX_SAFE_INTEGER;
+        holdLateReviews(held);
         await reviewNow(h, clock, noChange());
         held.v1LateNotBefore = 0;
         h.scripted.lateReplies.push(open);
@@ -7794,7 +7795,7 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
         }
       }, 120_000);
 
-      test('gap retry under v1Handoff: a refused plan is not repeated within a day, a full daily cap or a committed note; the window and ordinary chat go on meanwhile, told the range is unreviewed; the gap has no number made up for it', async () => {
+      test('gap retry under v1Handoff: a refused plan is not repeated within a day or after a committed note; the window and ordinary chat go on meanwhile, told the range is unreviewed; the gap has no number made up for it', async () => {
         const { h, clock, gate, reopen } = await handoffHarness({ v1Handoff: true, v1PressureMaxAttempts: 2 });
         await realWake(h, 'FIRST-TURN: ' + prose(31_000));
         await reviewNow(h, clock, noChange(ONE));
@@ -7822,15 +7823,9 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
         expect(suffixOf(reviewRequests(h).at(-1)!)).toContain(unreviewed(gap!.fromSequence, gap!.throughSequence));
         expect(suffixOf(reviewRequests(h).at(-1)!)).toContain('HANDOFF-ONE');
 
-        // Due, but the day's four long retries are used: nothing, also after a restart.
-        const due = failedAt + 86_400_000;
-        saveState(h, (raw) => {
-          const recovery = raw.v1Recovery as { gaps: object[] };
-          raw.v1Recovery = { ...recovery, gaps: [...recovery.gaps,
-            ...[0, 1, 2, 3].map((i) => ({ throughSequence: i, attempts: 1, at: due - 3_600_000 + i, reason: 'closed' }))] };
-        });
+        // Not due yet, also after a restart.
         const r = await reopen(h);
-        await tickLater(r, clock, due - clock.now);
+        await tickLater(r, clock, failedAt + 86_400_000 - 1 - clock.now);
         expect(taken(r)).toBe(0);
         // A commit of the gap that changed a note: never again, whatever the account says.
         writeFileSync(join(r.dir, 'bundle/notes/meetings.md'), body + 'A line an earlier pass left.\n');
@@ -7849,7 +7844,7 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
         const built = await handoffHarness({ v1Handoff: true, v1PressureMaxAttempts: 2 });
         const { h, clock, gate } = built;
         const quiet = h.strategy as unknown as { v1LateNotBefore: number };
-        quiet.v1LateNotBefore = Number.MAX_SAFE_INTEGER;
+        holdLateReviews(quiet);
         await realWake(h, 'FIRST-TURN: ' + prose(31_000));
         await reviewNow(h, clock, noChange(ONE));
         await realWake(h, `GAP-A: ${RULE} ` + prose(40_000));
@@ -7945,7 +7940,7 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
       test('a held gap does not starve others: the newer gap due first is taken past it, told its range is unreviewed, then the older gap; the held one never is', async () => {
         const { h, clock, gate } = await handoffHarness({ v1Handoff: true, v1Timeline: true, v1GapReview: true, v1PressureMaxAttempts: 2 });
         const quiet = h.strategy as unknown as { v1LateNotBefore: number };
-        quiet.v1LateNotBefore = Number.MAX_SAFE_INTEGER;
+        holdLateReviews(quiet);
         await realWake(h, 'FIRST-TURN: ' + prose(31_000));
         await reviewNow(h, clock, noChange(ONE));
         await realWake(h, 'GAP-A: ' + prose(40_000));
@@ -8061,7 +8056,7 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
         await h.fw.maintenanceTick();
         await h.fw.runUntilIdle();
       };
-      const holdLate = (h: H, held: boolean) => { (h.strategy as unknown as { v1LateNotBefore: number }).v1LateNotBefore = held ? Number.MAX_SAFE_INTEGER : 0; };
+      const holdLate = (h: H, held: boolean) => { if (held) holdLateReviews(h.strategy); else (h.strategy as unknown as { v1LateNotBefore: number }).v1LateNotBefore = 0; };
       // Asked when every Host of the test may have stopped, so by a store of its own.
       const within = (requests: readonly ProviderRequest[], ceiling: number) => {
         const { estimate, close } = scratchPricer();
@@ -12984,15 +12979,19 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
         expect(JSON.stringify(first.messages)).not.toContain('Pending core text also');
         expect(JSON.stringify(first.messages)).not.toContain(TASKS_LINE);
 
-        // The core write is confirmed but not active: a held row keeps the window where it is through the next turn.
+        // The core write is confirmed but not active: a held row keeps the window where it is through the next turn,
+        // and a next window with no safe start through the Review after it (where it has one, the credited window is not reviewed again).
         expect(h.strategy.getState().pendingGeneration).toMatchObject({ tag: 'gen.1' });
         const row = h.cm.getAllMessages()[0]!;
         h.strategy.markUncertainSequence(row.sequence);
         await realWake(h, 'TWO: ' + prose(27_000));
         h.strategy.clearUncertainSequence(row.sequence);
+        const window = h.strategy as unknown as { v1NextWindowStart?: () => null };
+        window.v1NextWindowStart = () => null;
         const sentBefore = reviewRequests(h).length;
         // With a complete record: the window after it is reviewed only then (timeline-context.ts).
         await pass(h, clock, noChange(NOTE));
+        delete window.v1NextWindowStart;
         const second = reviewRequests(h)[sentBefore]! as Sent;
         const suffix = JSON.stringify(second.messages);
         const pendingText = `${activeText}\nПостійне правило: зустріч щочетверга 🗓️.`;
@@ -14146,7 +14145,7 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
       // gap-review-4: a late Review no longer waits for the resident's idle time. The scene keeps it off by
       // its own start pause while the history is built; a test starts it with idleTick.
       const lateStart = h.strategy as unknown as { v1LateNotBefore: number };
-      lateStart.v1LateNotBefore = Number.MAX_SAFE_INTEGER;
+      holdLateReviews(lateStart);
       h.review.seed(MEET, FRONT + 'The weekly meeting is on Mondays.\n');
       await realWake(h, 'ONE: ' + prose(31_000));
       await pass(h, clock, noChange(NOTE));
@@ -14292,40 +14291,41 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
       return { ...scene, failedAt: accounts(scene.h)[0]!.at };
     }
 
-    test('gap retry, a plan refused before any write: long retries at 24 h to the millisecond, 24 h after that and then 7 days, the same after a restart; a clock set back starts nothing', async () => {
+    test('gap retry, a plan refused before any write: long retries at 24 h to the millisecond, 24 h after that and then 7 days, the same after a restart; a clock set back starts one retry at once and stretches no pause', async () => {
       const { h, clock, reopen, gap, failedAt } = await failedOnce();
       const r = await reopen(h);
-      expect(await tickAt(r, clock, failedAt - 3 * RETRY_DAY)).toBe(0);
       expect(await tickAt(r, clock, failedAt + RETRY_DAY - 1)).toBe(0);
       expect(retryStatus(r)).toEqual([{ gap: gap.ordinal, attempts: 0, reason: 'no-effect', held: false, dueAt: failedAt + RETRY_DAY }]);
       const first = failedAt + RETRY_DAY;
-      expect(await tickAt(r, clock, first, ...rejected(r))).toBe(2);
+      expect(await tickAt(r, clock, first, ...rejected(r))).toBe(3);
       expect(accounts(r)).toMatchObject([{ attempts: 1, at: first, reason: 'no-effect' }]);
-      expect(await tickAt(r, clock, first - 2 * RETRY_DAY)).toBe(0);
       expect(await tickAt(r, clock, first + RETRY_DAY - 1)).toBe(0);
       const second = first + RETRY_DAY;
-      expect(await tickAt(r, clock, second, ...rejected(r))).toBe(2);
+      expect(await tickAt(r, clock, second, ...rejected(r))).toBe(3);
       expect(await tickAt(r, clock, second + 7 * RETRY_DAY - 1)).toBe(0);
-      expect(await tickAt(r, clock, second + 7 * RETRY_DAY, ...rejected(r))).toBe(2);
+      expect(await tickAt(r, clock, second + 7 * RETRY_DAY, ...rejected(r))).toBe(3);
       expect(accounts(r)).toMatchObject([{ attempts: 3, at: second + 7 * RETRY_DAY, reason: 'no-effect' }]);
+      const back = second - 3 * RETRY_DAY;
+      expect(await tickAt(r, clock, back, ...rejected(r))).toBe(3);
+      expect(accounts(r)).toMatchObject([{ attempts: 4, at: back, reason: 'no-effect' }]);
+      expect(await tickAt(r, clock, back + 7 * RETRY_DAY - 1)).toBe(0);
       expect(r.review.writes).toEqual([]);
       await r.fw.stop();
     }, 180_000);
 
-    test('gap retry, at most four long retries in 24 h: four recent ones, successful ones too, hold a due gap after a restart until the oldest is 24 h old', async () => {
+    test('gap retry, no limit for a day: four recent retries of other gaps do not hold a due one after a restart', async () => {
       const { h, clock, reopen, failedAt } = await failedOnce();
       const due = failedAt + RETRY_DAY;
       saveAccounts(h, (own) => [...own, ...[0, 1, 2, 3].map((i) => ({ throughSequence: i, attempts: 1, at: due - RETRY_DAY + 1 + i, reason: 'closed' }))]);
       const r = await reopen(h);
-      expect(await tickAt(r, clock, due)).toBe(0);
-      expect(await tickAt(r, clock, due + 1, ...rejected(r))).toBe(2);
+      expect(await tickAt(r, clock, due, ...rejected(r))).toBe(3);
       await r.fw.stop();
     }, 180_000);
 
     test('gap retry, the gap due first is taken first; a gap with no account (an earlier Host) is never taken, says why, and does not hold back a later one', async () => {
       const { h, clock, gate, reopen, gap } = await gapScene();
       const lateStart = h.strategy as unknown as { v1LateNotBefore: number };
-      lateStart.v1LateNotBefore = Number.MAX_SAFE_INTEGER;
+      holdLateReviews(lateStart);
       await realWake(h, 'SIX: ' + prose(40_000));
       await h.fw.runUntilIdle();
       gate.decline = true;
@@ -14456,8 +14456,10 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
       await h.fw.stop();
     }, 180_000);
 
-    test('gap retry, a process that ended inside a pass, and a Review whose own writes were unconfirmed: no retry after a restart', async () => {
+    test('gap retry, a process that ended inside a pass with a write on its way, and a Review whose own writes were unconfirmed: no retry after a restart', async () => {
       const { h, clock, reopen, gap } = await failedOnce();
+      // A pass cut before its first write is retried (bundle-memory-debt-list.test.ts).
+      saveState(h, (raw) => { raw.v1Recovery = { ...raw.v1Recovery as object, wrote: [gap.throughSequence] }; });
       for (const reason of ['started', 'write-unknown', 'notes-written']) {
         saveAccounts(h, (all) => all.map((one) => ({ ...one, reason })));
         expect(await tickAt(h, clock, clock.now + 30 * RETRY_DAY)).toBe(0);
