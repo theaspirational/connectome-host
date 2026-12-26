@@ -567,7 +567,7 @@ describe('Native Memory Review pass failures: service home and WebUI ops (offlin
     f.coordinator.recordNativeReviewPass('lookup-unavailable');
     await f.settle();
     expect(f.posts.slice(startup + 2).map(topic)).toEqual(['agent incidents', 'agent status']);
-    expect(content(f.posts[startup + 2]!)).toContain('(lookup-unavailable): a private memory lookup failed or reached its limit.');
+    expect(content(f.posts[startup + 2]!)).toContain('(lookup-unavailable): a private memory lookup failed, or the Review asked for the same one again.');
     expect(content(f.posts[startup + 3]!)).toMatch(
       /^Tracked incidents: \S+ review-pass-failed subject=PilotAgent; \S+ review-pass-failed subject=PilotAgent$/m);
     // An unrelated ordinary alert stays tracked through the clear.

@@ -134,7 +134,7 @@ interface Options {
   credentials?: boolean;
   /** More nativeReview options (e.g. v1Window, v1HoldTimeoutMs). */
   nativeReview?: Record<string, unknown>;
-  /** More readBeforeWrite options (e.g. maxRounds). */
+  /** More readBeforeWrite options (e.g. maxShowChars). */
   readBeforeWrite?: Record<string, unknown>;
 }
 
@@ -1475,27 +1475,6 @@ describe.if(HAS_SHARED_ROUND)('private round end provenance: who closed the stre
     expect(h.review.calls.map((c) => c.op)).toEqual(['query', 'show']);
     leaksNothingOfTheTool(printed);
     expect(printed).not.toContain(TOOL_NAME);
-  }, 60_000);
-
-  test('no round left (maxRounds 2): a native tool call in the last round ends the pass as before (round-failed, reader-client-tool-call); no corrective round is sent', async () => {
-    const h = await snapshot({ readBeforeWrite: { maxRounds: 2 } });
-    const stages = passStages(h);
-    const seen = freshSeen();
-    h.replies.push(say('rv1', lookup), toolCallReply(seen));
-    const printed = await printedDuring(() => h.fw.maintenanceTick());
-    await waitFor(() => seen.clientClosed, 'the Host to close the downlink');
-    expect(seen).toEqual({ deltasSent: 7, clientClosed: true, serverEnded: false });
-    expect(passLines(printed)).toEqual([
-      '[bundle-memory] native review pass failed: round-failed detail=reader-client-tool-call round=2 pass=1 cause=reader-client-tool-call',
-    ]);
-    expect(stages).toEqual([{ code: 'round-failed', stage: { detail: 'reader-client-tool-call', round: 2, cause: 'reader-client-tool-call' } }]);
-    expect(reviewRounds(h)).toHaveLength(2);
-    expect(h.strategy.getReviewedThroughSequence()).toBe(0);
-    expect(h.toolCalls).toEqual([]);
-    expect(h.review.calls.map((c) => c.op)).toEqual(['query', 'show']);
-    leaksNothingOfTheTool(printed);
-    expect(printed).not.toContain(TOOL_NAME);
-    expect(printed).not.toContain('okfy_write');
   }, 60_000);
 
   test('a reader failure other than a tool call (the read deadline) is not corrected: the pass ends at that round, no further round is sent', async () => {

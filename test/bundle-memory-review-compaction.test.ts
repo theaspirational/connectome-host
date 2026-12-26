@@ -434,6 +434,31 @@ describe('nativeReview.compaction: an early crossing', () => {
     expect(JSON.stringify(usual.sent[3])).toContain(noteText('notes/c', SIZE));
   });
 
+  test('where a page has no room beside the rounds so far, the next round folds them, and the page is read when it is asked for again', async () => {
+    const ceiling = await firstRequestTokens() + OUTPUT + 11_000;
+    const { send, sent } = scripted([show('notes/a'), show('notes/b'), show('notes/c'), show('notes/c'), show('notes/d'), noChange]);
+    const s = setup(SIZE);
+    const result = await run(s, early(send, ceiling, keep2(frameworkFold(), { summaryMaxTokens: 8_000 })));
+    expect(decision(result)).toBe('no_change');
+    expect(result).not.toHaveProperty('nativeCorrection');
+    // Round 4 is told that page c had no room, over a tail that held a and b and is folded under its trigger.
+    expect(JSON.stringify(sent[3])).toContain('Ask for them in your next lookup if you still need them.');
+    expect(JSON.stringify(sent[3])).not.toContain(noteText('notes/b', SIZE));
+    expect(compactionsOf(result)![0]).toMatchObject({ round: 4, evicted: ['notes/a', 'notes/b'] });
+    expect(JSON.stringify(sent[4])).toContain(noteText('notes/c', SIZE));
+    for (const tail of sent) expect(sentTokens(tail)).toBeLessThanOrEqual(ceiling);
+  });
+
+  test('a page that has no room beside a fold either is not promised for later', async () => {
+    const ceiling = await firstRequestTokens() + OUTPUT + 3_000;
+    const { send, sent } = scripted([show('notes/a'), show('notes/a'), noChange]);
+    const s = setup(SIZE);
+    await run(s, early(send, ceiling, keep2(frameworkFold())));
+    expect(JSON.stringify(sent[1])).toMatch(/There was no room for these|This pass has no room to read these/);
+    expect(JSON.stringify(sent)).not.toContain(noteText('notes/a', SIZE));
+    for (const tail of sent) expect(sentTokens(tail)).toBeLessThanOrEqual(ceiling);
+  });
+
   test('a request that still fits is folded only as configured, and a pass under its trigger is sent as without the option', async () => {
     const roomy = await firstRequestTokens() + OUTPUT + 40_000;
     const script = () => [show('notes/a'), show('notes/b'), noChange];
