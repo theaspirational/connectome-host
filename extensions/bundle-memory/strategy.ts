@@ -8062,7 +8062,7 @@ export class BundleMemoryStrategy implements ContextStrategy {
     let nextActive = this.state.activeGeneration;
     const generations = [...this.state.generations];
 
-    const core = this.coordinator.confirmedDiskCore();
+    const core = this.coordinator.windowCore();
     if (pending) {
       // gatherContext precedes select: do not move the frontier on a turn
       // prepared with the old pack (including the first turn after reopen).
@@ -8258,7 +8258,7 @@ export class BundleMemoryStrategy implements ContextStrategy {
       return null;
     }
     if (!grant) {
-      this.coordinator.verifyDiskCore(dna.text, confirmedSha, coreMismatch());
+      this.coordinator.confirmedCoreOf(dna.text, pending ?? active, snapshot(raw.activeFiles), coreMismatch());
       return null;
     }
     const disk = this.coordinator.loadDiskCore(dna.text);

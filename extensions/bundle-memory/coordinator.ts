@@ -769,7 +769,7 @@ export class BundleMemoryCoordinator {
     if (!dna.ok) throw new Error('No verified DNA');
     const generation = pending ? this.pendingGeneration : this.activeGeneration;
     if (!generation) throw new Error('No pending generation');
-    const core = pending ? this.confirmedDiskCore() : this.activeCore;
+    const core = pending ? this.windowCore() : this.activeCore;
     if (dna.sha256 !== this.generationDnaSha ||
         core.sha256 !== generation.coreSha256)
       throw this.packError('Snapshot differs from memory generation');
@@ -915,6 +915,35 @@ export class BundleMemoryCoordinator {
       this.notify('bundle-disk-core-unavailable-clear', this.agentName, 'On-disk core matches confirmed generation');
     }
     return core;
+  }
+
+  /**
+   * The core a new window starts with. A turn is not refused for files that are edited, half written by another
+   * Host or gone: under gitPublication the confirmed core is then the one in use, or what the commit it was confirmed
+   * at holds. The notice about the files stays, and a Review, which writes, still needs them (confirmedDiskCore).
+   */
+  windowCore(): CoreSnapshot {
+    if (!this.dnaResult.ok) throw new Error('No verified DNA');
+    return this.confirmedCoreOf(this.dnaResult.text, this.pendingGeneration ?? this.activeGeneration, this.activeCore, 'Out-of-band core change');
+  }
+
+  /** As windowCore, for a stored `generation` with the `active` core of its state. */
+  confirmedCoreOf(dnaText: string, generation: { gitCommit: string | null; coreSha256: string }, active: CoreSnapshot, mismatch: string): CoreSnapshot {
+    try {
+      return this.verifyDiskCore(dnaText, generation.coreSha256, mismatch);
+    } catch (err) {
+      if (!this.config.gitPublication) throw err;
+      if (active.sha256 === generation.coreSha256) return active;
+      if (generation.gitCommit === null) throw err;
+      let committed: CoreSnapshot;
+      try {
+        committed = this.store.coreSnapshotOfFiles(this.store.committedCoreFiles(generation.gitCommit), dnaText);
+      } catch {
+        throw err;
+      }
+      if (committed.sha256 !== generation.coreSha256) throw err;
+      return committed;
+    }
   }
 
   /** Compare proposals with the still-visible generation when disk already holds a pending one. */
