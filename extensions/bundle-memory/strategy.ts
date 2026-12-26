@@ -8585,7 +8585,9 @@ export class BundleMemoryStrategy implements ContextStrategy {
   private afterEarlierHistory(first: PersistedBundleStrategyState): PersistedBundleStrategyState {
     const ctx = this.lastStrategyCtx!;
     // The framework is not bound yet: the name is the namespace's, the limit the recipe's.
-    const { units, kind, beyond } = this.v1TurnUnits(ctx.messageStore, { own: ctx.namespace.replace(/^agents\//, ''), closed: true });
+    const own = ctx.namespace.replace(/^agents\//, '');
+    if (!ctx.messageStore.getAll().some((m) => m.participant === own)) return first;
+    const { units, kind, beyond } = this.v1TurnUnits(ctx.messageStore, { own, closed: true });
     const limit = this.coordinator.getConfiguredContextLimitTokens() ?? this.coordinator.recipeContextTokens ?? 0;
     const hard = Math.floor(limit * V1_CARRY_TURNS_MAX_FRACTION);
     const acted = (i: number) => kind(i) === 'reply' || kind(i) === 'action';
