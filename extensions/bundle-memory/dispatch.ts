@@ -136,9 +136,7 @@ export function isolateMemoryTools(
     refuse('the Host session store and bundle must not overlap');
   }
   // The stores of the other sessions lie beside this one, in the Host's folder of them.
-  // By the path the Host was given: the folder may be a link to one of another name.
-  const stores = basename(dirname(resolve(storePath))) === 'sessions' ? canonical(dirname(resolve(storePath))) : store;
-  const data = basename(dirname(resolve(storePath))) === 'sessions' ? dirname(dirname(resolve(storePath))) : dirname(store);
+  const stores = basename(dirname(store)) === 'sessions' ? dirname(store) : store;
   const kept = [
     ...[bundlePath, root, ...sessionBundles(bundlePath).map(name => sessionBundlePath(bundlePath, name))].map(path => ['the memory folder', path] as const),
     ['the Host session store', stores],
@@ -180,7 +178,7 @@ export function isolateMemoryTools(
   if (shared !== undefined) refuse(`two resolved connectors share the toolPrefix "${shared}"`);
   // The whole text of a cut tool result goes beside the session stores, in the Host's own folder, where the agent has a shell to
   // read it with. Without one nothing of the agent's could, so nothing is kept.
-  const toolResultDirectory = others.some(other => ordinaryConnectors[other.id]!.kind === 'shell') ? join(data, 'tool-results') : undefined;
+  const toolResultDirectory = others.some(other => ordinaryConnectors[other.id]!.kind === 'shell') ? join(dirname(stores), 'tool-results') : undefined;
   const met = toolResultDirectory === undefined ? null : overlap(toolResultDirectory, kept);
   if (met !== null) refuse(`the folder for cut tool results (${toolResultDirectory}) reaches ${met}`);
   const reviewServer = { ...server, args: ['serve', root], toolHints: false };

@@ -260,7 +260,7 @@ interface Directory {
   names: string[];
   indexed: boolean;
   as: (name: string, target: StoreTarget) => Resident;
-  /** Why the store's own memory can't be opened: its folder is gone. */
+  /** Why the store's own memory can't be opened: its folder is gone, or the extension that keeps it says so. */
   noMemory: (target: StoreTarget) => string | null;
 }
 
@@ -990,8 +990,11 @@ async function residentOf(dataDir: string, read: RecipeRead, loaded?: ExtensionR
     stores,
     names,
     indexed,
-    noMemory: ({ path, memory }) => memory === undefined ? null : noMemoryRefusal(
-      { id: basename(path), name: index.sessions[basename(path)]?.name ?? basename(path), memory }, registries.get(active?.memory)?.sessionMemory),
+    noMemory: ({ path, memory }) => {
+      const memories = registries.get(active?.memory)?.sessionMemory;
+      return noMemoryRefusal({ id: basename(path), name: index.sessions[basename(path)]?.name ?? basename(path), memory }, memories)
+        ?? memories?.refusal?.(memory) ?? null;
+    },
     as: (name, { memory }) => {
       const options = residentContextOptions(name);
       // Under the persistent reader, the subconscious's own namespace, with

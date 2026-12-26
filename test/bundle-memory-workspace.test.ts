@@ -71,7 +71,8 @@ describe('the start check', () => {
     symlinkSync('../memory/later', at('agent/work/later'));
     expect(refusal(mount(at('agent/work/later')))).toContain(`mount "files" (${at('agent/memory/later')}) reaches the memory folder`);
     symlinkSync(at('agent/work/loop'), at('agent/work/loop'));
-    expect(refusal(mount(at('agent/work/loop')))).toBeNull();
+    // What cannot be looked at is taken by its words, as before.
+    for (const path of [at('agent/work/loop'), at('agent/work/loop/x'), '/' + 'a'.repeat(300), '/etc/hostname/x']) expect(refusal(mount(path))).toBeNull();
   });
 
   test('the settings that reach every file, or the store: outsideMounts and configMount', () => {

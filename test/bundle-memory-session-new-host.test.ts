@@ -180,7 +180,23 @@ describe('a session with a memory of its own', () => {
     expect(out).toContain('The running session continues.');
     expect(index().activeSessionId).toBe(second);
     await ok(at.host('/session'));
+    // Nor does it hold up an update: nobody opens it until somebody switches to it.
+    const said: string[] = [];
+    const cwd = process.cwd();
+    process.chdir(at.root);
+    try {
+      expect(await auditStores([at.data], (line) => said.push(line), { recipe: 'recipe.json' })).toBe(0);
+    } finally { process.chdir(cwd); }
+    expect(said.join('\n')).toContain('is not the one the recipe pins');
     git('revert', '--no-edit', 'HEAD');
+    // A link in its place opens no bundle.
+    fs.renameSync(bundle, `${bundle}.moved`);
+    fs.symlinkSync(`${bundle}.moved`, bundle);
+    const linked = await ok(at.host(`/session switch ${first()}\n/session`));
+    expect(linked).toContain(`Switch refused: the memory in ${bundle} can't be opened`);
+    expect(index().activeSessionId).toBe(second);
+    fs.unlinkSync(bundle);
+    fs.renameSync(`${bundle}.moved`, bundle);
     expect(memoryLine(await ok(at.host(`/session switch ${first()}\n/session`)))).toBe(bundle);
   }, 60_000);
 

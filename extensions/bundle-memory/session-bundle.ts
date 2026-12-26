@@ -70,15 +70,14 @@ export function makeSessionBundle(recipePath: string, current: BundleStore, id: 
   return name;
 }
 
-/** The recipe pins one dna/ for every session's bundle. Why the one in `path` is not it, or null. */
-export function sessionDnaRefusal(path: string, current: BundleStore): string | null {
-  try {
-    if (readDnaManifest(fs.realpathSync(path)).sha256 === current.dnaSha256) return null;
-  } catch (err) {
-    return `the dna/ in ${path} can't be read (${err instanceof Error ? err.message : String(err)}).`;
+/** Why the bundle in `path` would not open as the one in use does, with what to do, or null. The recipe pins one dna/ for all. */
+export function sessionBundleRefusal(path: string, current: BundleStore): string | null {
+  const dna = new BundleStore({ bundlePath: path, dnaSha256: current.dnaSha256 }).loadVerifiedDna();
+  if (dna.ok) return null;
+  if (dna.code === 'hash_mismatch') {
+    return `the dna/ in ${path} is not the one the recipe pins, which ${current.rootPath} has. Copy dna/ from there, commit it, and switch again.`;
   }
-  return `the dna/ in ${path} is not the one the recipe pins, which ${current.rootPath} has. ` +
-    'Copy dna/ from there, commit it, and switch again.';
+  return `the memory in ${path} can't be opened (${dna.reason}). Put the folder itself there, not a link, with the dna/ that ${current.rootPath} has, committed, and switch again.`;
 }
 
 function fill(current: BundleStore, stage: string): void {
