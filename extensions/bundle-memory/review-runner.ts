@@ -408,6 +408,7 @@ export type NativeReviewFailureCode =
   | 'itinerary-decision-refused'
   | 'lookup-unavailable'
   | 'lookup-failed'
+  | 'lookup-repeated'
   | 'revalidation-refused'
   | 'candidate-search-required'
   | 'plan-scope-refused'
@@ -1783,7 +1784,7 @@ export function parseReadBeforeWriteStep(
 /** The `"patch"` of an update: a non-empty list of {"old","new"} strings, in place of "content". */
 function parseRbwPatch(item: Record<string, unknown>, path: string, mode: 'create' | 'update'): Array<{ old: string; new: string }> {
   if (mode !== 'update') refuse('conflicting-fields', `the create of ${path} names "patch", which only an update does`);
-  if (carries(item.content)) refuse('conflicting-fields', `the update of ${path} has both "content" and "patch"; send one of them`);
+  if (carries(item.content) && item.content !== '') refuse('conflicting-fields', `the update of ${path} has both "content" and "patch"; send one of them`);
   const raw = item.patch;
   if (!Array.isArray(raw) || raw.length === 0) {
     return refuse('content-invalid', `the "patch" of ${path} must be a non-empty array of {"old":"...","new":"..."}`);
@@ -2845,7 +2846,7 @@ export const REVIEW_GUIDANCE_HEADER = DEFAULT_REVIEW_PROMPTS.text('guidanceHeade
  * Header of the guidance a recipe gives to an idle pass only (nativeReview.v1IdleReview.instructions). It
  * follows the recipe's ordinary guidance and is as subordinate to the Host's protocol; the Host does not
  * interpret it. The header says what the pass is: the guidance may ask for more work than an ordinary pass
- * does, and the loop budget and plan size stated above are already those of this pass.
+ * does, and the plan size stated above is already that of this pass.
  * Recipe key: prompts.idleGuidanceHeader.
  */
 export const IDLE_REVIEW_GUIDANCE_HEADER = DEFAULT_REVIEW_PROMPTS.text('idleGuidanceHeader');
@@ -3671,13 +3672,15 @@ async function runReadBeforeWriteReview(params: {
   } = params;
   const native = options.native;
   const late = native ? undefined : options.late;
+  // The ordinary limits of a read; `rbw` may be wider for an idle pass.
+  const readLimits = coordinator.config.readBeforeWrite.enabled ? coordinator.config.readBeforeWrite : rbw;
   // The texts the model sees: the recipe's prompts over the Host's defaults.
   const p = coordinator.reviewPrompts;
   const confirmedCore = () => {
     const files = currentCore.files.map(file => file.content);
     return pending ? files.concat(coordinator.activeCoreContents()) : files;
   };
-  // v1IdleReview: an idle pass's own plan size (its rounds and read calls are already in `rbw`).
+  // v1IdleReview: an idle pass's own plan size.
   const planLimit = native?.idleReview && !native.pilotItinerary ? native.idleReview.maxPlanUpdates : MAX_NATIVE_PLAN_UPDATES;
   // Ordinary and idle passes only: a late pass is append-only, and the pilot itinerary keeps its own rules.
   const maxNoteBytes = native && !native.pilotItinerary ? coordinator.config.nativeReview.maxNoteBytes : undefined;
@@ -3843,11 +3846,21 @@ async function runReadBeforeWriteReview(params: {
       };
   // Late, without compaction: what the source pages of the rounds so far take of the ceiling.
   let sourcePageTokens = 0;
+  // What a lookup leaves free: the note of a fold, whose earlier rounds are then gone, or else one more bare round.
+  const freeAfterLookup = compaction ? Math.max(COMPACTION_NOTE_RESERVE_TOKENS, compaction.summaryMaxTokens ?? 0)
+    : NATIVE_LOOKUP_ROUND_ALLOWANCE_TOKENS;
+  // No lookup is counted, so a pass must not go round in a circle: a lookup that asks only what the pass was answered
+  // already, with nothing new since, is refused (`lookup-repeated`). `news` moves on with each first answer, with a
+  // correction or a reading on by the Host, and when a fold takes an answer away for the first time. `answeredAt`: the
+  // news at which each part of a lookup, and each lookup as a whole, was last answered.
+  let news = 0;
+  const answeredAt = new Map<string, number>();
+  const foldedAsks = new Set<string>();
   const compactions: CompactionRecord[] = [];
   let lastFold: PrivateTailNote | undefined;
   let lastFoldRound = -1;
   let contextRetryUsed = false;
-  type RoundReads = { queries: ReviewQueryResult[]; shows: ReviewShowResult[]; source?: LateSourcePage[] };
+  type RoundReads = { queries: ReviewQueryResult[]; shows: ReviewShowResult[]; source?: LateSourcePage[]; asks?: readonly string[] };
   const roundReads = new Map<NormalizedMessage, RoundReads>();
   const seenReads = new Set<RoundReads>();
   // Late, one rule: once the Host has read on for a plan (`autoReads`), every cut block a later plan cites counts as read
@@ -3989,7 +4002,18 @@ async function runReadBeforeWriteReview(params: {
     const shown = shownById.get(path);
     if (!shown?.exists || !shown.sha256) return null;
     if (!shown.truncated && !shown.provenanceCompacted && typeof shown.content === 'string') return shown.content;
-    return coordinator.store.conceptFileText(path, shown.sha256);
+    try {
+      return coordinator.store.conceptFileText(path, shown.sha256);
+    } catch {
+      return null;
+    }
+  };
+  // The page an update changes, as the Host has it whole, or undefined: what a patch was applied to, or the read of the pass.
+  const wholeBefore = (update: ReadBeforeWriteUpdate): string | undefined => {
+    if (update.mode !== 'update') return undefined;
+    if (update.patch) return patchBase(update.path) ?? undefined;
+    const shown = shownById.get(update.path);
+    return shown?.exists && !shown.truncated && typeof shown.content === 'string' ? shown.content : undefined;
   };
   // Put the whole page in place of each patch, so that every check of the plan and OKFy itself see the page as it will be.
   const resolvePatches = (updates: readonly ReadBeforeWriteUpdate[]): MemoryReviewFailure | null => {
@@ -3997,6 +4021,8 @@ async function runReadBeforeWriteReview(params: {
       if (!update.patch) continue;
       const text = patchBase(update.path);
       if (text === null) {
+        // A page not read, in a pass that has searched nothing: the search comes first, and one refusal says so.
+        if (queries.length === 0) return searchRequired('plan-search-required');
         const resolved = resolveBase(update);
         return 'ok' in resolved ? resolved : pageRefused('plan-base-mismatch', update.path,
           `Read-before-write could not read ${update.path} at the version this pass read`, { key: 'plan-base-moved' });
@@ -4024,6 +4050,7 @@ async function runReadBeforeWriteReview(params: {
     causeRepeated = progress.corrections.some((used) => correctionCause(used) === correctionCause(refusal.code));
     if (causeRepeated) return false;
     progress.corrections.push(refusal.code);
+    if (refusal.code !== 'lookup-repeated') news++;
     const note: ContentBlock = { type: 'text', text: refusalText(refusal, p) };
     correctionNote = note;
     if (refusedReply !== null) {
@@ -4056,10 +4083,10 @@ async function runReadBeforeWriteReview(params: {
   };
   // nativeReview.compaction: the assembled request over a tail, as a round would send it, with the output reserve.
   const tailTokens = (tail: readonly NormalizedMessage[]): number => bound!.estimate(requestOver(tail)) + bound!.outputReserveTokens;
-  // Past this a round folds first. Late: a share of the room above the opening message, which no fold can shorten and
-  // which may itself be most of the ceiling; a share of the whole would then use up the folds on every round.
+  // Past this a round folds first: a share of the room above the opening message, which no fold can shorten and which
+  // may itself be most of the ceiling. A share of the whole would then fold on every round, for little.
   const foldTrigger = (fraction: number): number => {
-    const opening = late ? tailTokens(conversation.slice(0, 1)) : 0;
+    const opening = tailTokens(conversation.slice(0, 1));
     return opening + fraction * (bound!.ceilingTokens - opening);
   };
   // A fold that keeps no round removes the last Host message before it was ever sent. What the next round must
@@ -4168,6 +4195,9 @@ async function runReadBeforeWriteReview(params: {
         }
       }
       for (const id of removed) evicted.add(id);
+      const taken = [...replaced].flatMap((message) => roundReads.get(message)?.asks ?? []).filter((ask) => !foldedAsks.has(ask));
+      if (taken.length > 0) news++;
+      for (const ask of taken) foldedAsks.add(ask);
       lastFold = folded.compaction;
       compactions.push({
         round,
@@ -4223,7 +4253,7 @@ async function runReadBeforeWriteReview(params: {
     const freeTokens = (results: NormalizedMessage): number => bound!.ceilingTokens - tailTokens([...kept, replyMessage, results]);
     const freeBefore = freeTokens(resultsWith([]));
     const whole = new Map<number, LateSourcePage>();
-    const noteTokens = compaction ? COMPACTION_NOTE_RESERVE_TOKENS : 0;
+    const noteTokens = compaction ? freeAfterLookup : 0;
     if ((!compaction || forPlan) && reader) {
       for (const [index, ref] of refs.entries()) {
         if (!forPlan && reader.isReadToEnd(ref)) continue;
@@ -4319,6 +4349,7 @@ async function runReadBeforeWriteReview(params: {
       return false;
     }
     autoReads++;
+    news++;
     conversation.push(replyMessage, message);
     roundReads.set(message, { queries: [], shows: [], source: pages });
     // Also one shown in part only: its pages folded away before are read no more than those a fold removes from now on.
@@ -4458,9 +4489,11 @@ async function runReadBeforeWriteReview(params: {
   // Page facts (frontmatter-dates.ts): a verified_at or expires a create or update sets is an ISO date. A line the page
   // already had, as this pass read it, is kept.
   const pageDateRefused = (updates: readonly ReadBeforeWriteUpdate[]): MemoryReviewFailure | null => {
-    for (const { path, mode, content } of updates) {
+    for (const update of updates) {
+      const { path, mode, content } = update;
       const shown = shownById.get(path);
-      const before = mode === 'update' && shown?.exists && typeof shown.content === 'string' ? shown.content : undefined;
+      const before = mode !== 'update' ? undefined
+        : wholeBefore(update) ?? (shown?.exists && typeof shown.content === 'string' ? shown.content : undefined);
       const fault = pageDateFault(content, before);
       if (!fault) continue;
       return scopeRefused('frontmatter-date', 'Memory Review refused plan: a verified_at or expires field is not an ISO date',
@@ -4661,16 +4694,14 @@ async function runReadBeforeWriteReview(params: {
       return { record: `Oversized notes not split (${toSplit.size} listed): whole-plan publication (gitPublication) is off, ` +
         'so a split could be published in part.' };
     }
-    const read = (id: string): string | null => {
-      const shown = shownById.get(id);
-      return shown?.exists && !shown.truncated && !shown.provenanceCompacted && typeof shown.content === 'string' ? shown.content : null;
-    };
-    const page = (u: ReadBeforeWriteUpdate) => ({ id: u.path, before: u.mode === 'update' ? read(u.path) : null, after: u.content });
+    const read = (u: ReadBeforeWriteUpdate): string | null =>
+      u.patch || !shownById.get(u.path)?.provenanceCompacted ? wholeBefore(u) ?? null : null;
+    const page = (u: ReadBeforeWriteUpdate) => ({ id: u.path, before: read(u), after: u.content });
     const fault = deleted.length > 0 ? `${deleted[0]!.path} is deleted, not split`
       : noteSplitFault(changed.map(page),
           // An update of a page not read in full takes no line: what it gains cannot be told from what it had.
           updates.filter((u) => u.path.startsWith('notes/') && !u.path.startsWith('notes/timeline/') &&
-            (u.mode === 'create' || read(u.path) !== null)).map(page));
+            (u.mode === 'create' || read(u) !== null)).map(page));
     if (fault !== null) {
       return refused('plan-split-refused', 'split-unsafe', `Native Review refused split: ${fault}`, fault);
     }
@@ -4698,10 +4729,10 @@ async function runReadBeforeWriteReview(params: {
     const scope = nativePlanScopeRefusal(updates, dnaText, late ? undefined : confirmedCore, planLimit,
       (step.deletes?.length ?? 0) + (step.moves?.length ?? 0));
     if (scope) return scopeRefused(scope.detail, scope.reason, { code: 'plan-scope-refused', ...scope.refusal });
-    // A page already over the limit may shrink: its size is the one this pass read whole with "shows".
+    // A page already over the limit may shrink: its size is that of the whole page, as this pass read it or a patch found it.
     const oversized = oversizedNoteUpdate(updates, maxNoteBytes, (path) => {
-      const shown = shownById.get(path);
-      return shown?.exists && !shown.truncated && typeof shown.content === 'string' ? noteBytes(shown.content) : undefined;
+      const before = wholeBefore(updates.find((update) => update.path === path)!);
+      return before === undefined ? undefined : noteBytes(before);
     });
     if (oversized >= 0) {
       return scopeRefused('note-too-large',
@@ -5237,6 +5268,24 @@ async function runReadBeforeWriteReview(params: {
     }
 
     if (step.action === 'lookup') {
+      const asks = {
+        queries: step.queries.map((q) => JSON.stringify(['query', q.type ?? '', q.text])),
+        shows: step.shows.map((id) => JSON.stringify(['show', id])),
+        trees: (step.trees ?? []).map((tree) => JSON.stringify(['tree', tree.path, tree.depth])),
+        source: (step.source ?? []).map((ref) => JSON.stringify(['source', ref])),
+      };
+      const allAsks = Object.values(asks).flat();
+      const wholeLookup = JSON.stringify(allAsks);
+      if (answeredAt.get(wholeLookup) === news || allAsks.every((ask) => answeredAt.get(ask) === news)) {
+        if (correct({ code: 'lookup-repeated' }, responseText)) continue rounds;
+        return {
+          ok: false,
+          ...(native ? { nativeFailureCode: 'lookup-repeated' as const } : {}),
+          ...lateCode('lookup-repeated'),
+          reason: 'Memory Review ended: its lookup asked again only for what the pass was answered already, with nothing new since',
+        };
+      }
+      const answered: string[] = [];
       if (options.revalidateBeforeRead) {
         const preRead = options.revalidateBeforeRead(maxSafeSequence, sourceDigest);
         if (!preRead.ok) {
@@ -5272,8 +5321,11 @@ async function runReadBeforeWriteReview(params: {
         warning?: string;
       }> = [];
 
-      // What this lookup asked for and had no room: named to the model, which can ask for it in its next lookup.
-      const notRead = { queries: [] as string[], shows: [] as string[], tree: [] as string[] };
+      // What this lookup asked for and is not answered yet. What has no room stays here, and is named to the model,
+      // which can ask for it in its next lookup.
+      const notRead = {
+        queries: step.queries.map((q) => q.text), shows: [...step.shows], tree: (step.trees ?? []).map((tree) => tree.path),
+      };
       let roundTrees: ReviewTreeAnswer[] | null = null;
       const replyMessage: NormalizedMessage = {
         participant: assistantParticipant,
@@ -5307,11 +5359,11 @@ async function runReadBeforeWriteReview(params: {
           ],
         };
       };
-      // The room under the ceiling is the only bound of a lookup: a read whose answer the next request could not hold,
-      // beside the note of a fold where the pass can fold its earlier rounds, is not taken, and neither is what follows it.
+      // The room under the ceiling is the only bound of a lookup: a read whose answer the next request could not hold
+      // (freeAfterLookup) is not taken, and neither is what follows it.
       const answerFits = (): boolean => !bound || bound.ceilingTokens - tailTokens([
         ...(compaction ? conversation.slice(0, 1) : conversation), replyMessage, resultsWith(null),
-      ]) >= (compaction ? COMPACTION_NOTE_RESERVE_TOKENS : 0);
+      ]) >= freeAfterLookup;
       let full = false;
 
       // Native: priority is rechecked before each read call, not once per batch.
@@ -5330,10 +5382,6 @@ async function runReadBeforeWriteReview(params: {
       };
 
       for (const [qi, q] of step.queries.entries()) {
-        if (full) {
-          notRead.queries.push(q.text);
-          continue;
-        }
         if (qi > 0) {
           const stop = nativeBeforeCall();
           if (stop) return stop;
@@ -5356,12 +5404,14 @@ async function runReadBeforeWriteReview(params: {
           };
         }
         roundQueries.push(result);
+        notRead.queries.shift();
         if (!answerFits()) {
           roundQueries.pop();
-          notRead.queries.push(q.text);
+          notRead.queries.unshift(q.text);
           full = true;
-          continue;
+          break;
         }
+        answered.push(asks.queries[qi]!);
         readCallsUsed++;
         queries.push(result);
         if (result.incomplete && !incompleteQueryReason) {
@@ -5385,51 +5435,49 @@ async function runReadBeforeWriteReview(params: {
         }
       }
 
-      for (const [si, conceptId] of step.shows.entries()) {
-        if (full) {
-          notRead.shows.push(conceptId);
-          continue;
-        }
+      // An idle pass may read more of a page (v1IdleReview.maxShowChars): where that has no room, it reads the ordinary amount.
+      const showCaps = [...new Set([rbw.maxShowChars, readLimits.maxShowChars])];
+      for (const [si, conceptId] of (full ? [] : step.shows).entries()) {
         if (si > 0 || step.queries.length > 0) {
           const stop = nativeBeforeCall();
           if (stop) return stop;
         }
-        let shown: ReviewShowResult;
-        try {
-          shown = await reviewMemory.show(conceptId, { maxChars: rbw.maxShowChars });
-        } catch (err) {
-          return {
-            ok: false,
-            ...(native ? { nativeFailureCode: 'lookup-failed' as const, nativeFailureDetail: 'show-failed' as const } : {}),
-            ...lateCode('lookup-failed-show'),
-            reason: `Read-before-write show unavailable/failed for ${conceptId}: ${err instanceof Error ? err.message : String(err)}`,
-          };
-        }
-        roundShows.push({
-          id: shown.id,
-          exists: shown.exists,
-          ...(shown.sha256 ? { sha256: shown.sha256 } : {}),
-          truncated: shown.truncated,
-          ...(shown.content !== undefined ? { content: shown.content } : {}),
-          ...(shown.truncated
-            ? {
-                warning:
-                  p.text('results.truncated'),
-              }
-            : {}),
-          ...(shown.provenanceCompacted
-            ? {
-                view:
-                  p.text('results.provenance', { storedRefChars: shown.provenanceCompacted.storedRefChars }),
-              }
-            : {}),
-        });
-        if (!answerFits()) {
+        let shown: ReviewShowResult | undefined;
+        for (const maxChars of showCaps) {
+          let read: ReviewShowResult;
+          try {
+            read = await reviewMemory.show(conceptId, { maxChars });
+          } catch (err) {
+            return {
+              ok: false,
+              ...(native ? { nativeFailureCode: 'lookup-failed' as const, nativeFailureDetail: 'show-failed' as const } : {}),
+              ...lateCode('lookup-failed-show'),
+              reason: `Read-before-write show unavailable/failed for ${conceptId}: ${err instanceof Error ? err.message : String(err)}`,
+            };
+          }
+          roundShows.push({
+            id: read.id,
+            exists: read.exists,
+            ...(read.sha256 ? { sha256: read.sha256 } : {}),
+            truncated: read.truncated,
+            ...(read.content !== undefined ? { content: read.content } : {}),
+            ...(read.truncated ? { warning: p.text('results.truncated') } : {}),
+            ...(read.provenanceCompacted
+              ? { view: p.text('results.provenance', { storedRefChars: read.provenanceCompacted.storedRefChars }) } : {}),
+          });
+          notRead.shows.shift();
+          if (answerFits()) {
+            shown = read;
+            break;
+          }
           roundShows.pop();
-          notRead.shows.push(conceptId);
-          full = true;
-          continue;
+          notRead.shows.unshift(conceptId);
         }
+        if (!shown) {
+          full = true;
+          break;
+        }
+        answered.push(asks.shows[si]!);
         readCallsUsed++;
         shownById.set(conceptId, shown);
         evicted.delete(conceptId);
@@ -5438,8 +5486,7 @@ async function runReadBeforeWriteReview(params: {
 
       // Ordinary and idle native passes: the trees asked for, from one live listing of the bundle (each tree is
       // one read call). A listing that fails or is not served is answered per tree, not by ending the pass.
-      if (step.trees && step.trees.length > 0 && full) notRead.tree.push(...step.trees.map((request) => request.path));
-      else if (step.trees && step.trees.length > 0) {
+      if (step.trees && step.trees.length > 0 && !full) {
         if (step.queries.length > 0 || step.shows.length > 0) {
           const stop = nativeBeforeCall();
           if (stop) return stop;
@@ -5456,17 +5503,16 @@ async function runReadBeforeWriteReview(params: {
           }
         }
         roundTrees = [];
-        for (const request of step.trees) {
-          if (!full) {
-            roundTrees.push(reviewTreeAnswer(request, listing, unavailable));
-            if (answerFits()) {
-              readCallsUsed++;
-              continue;
-            }
+        for (const [ti, request] of step.trees.entries()) {
+          roundTrees.push(reviewTreeAnswer(request, listing, unavailable));
+          notRead.tree.shift();
+          if (!answerFits()) {
             roundTrees.pop();
-            full = true;
+            notRead.tree.unshift(request.path);
+            break;
           }
-          notRead.tree.push(request.path);
+          answered.push(asks.trees[ti]!);
+          readCallsUsed++;
         }
       }
 
@@ -5474,7 +5520,11 @@ async function runReadBeforeWriteReview(params: {
       const resultsMessage = served?.message ?? resultsWith(null);
       const roundPages = served?.pages ?? [];
       conversation.push(replyMessage, resultsMessage);
-      roundReads.set(resultsMessage, { queries: roundQueries, shows: roundShown, ...(roundPages.length > 0 ? { source: roundPages } : {}) });
+      answered.push(...asks.source.filter((_, i) => roundPages.some((page) => page.ref === step.source![i])));
+      if (answered.some((ask) => !answeredAt.has(ask))) news++;
+      for (const ask of [...answered, wholeLookup]) answeredAt.set(ask, news);
+      roundReads.set(resultsMessage, { queries: roundQueries, shows: roundShown, asks: [...answered, wholeLookup],
+        ...(roundPages.length > 0 ? { source: roundPages } : {}) });
       continue;
     }
 
@@ -5484,14 +5534,16 @@ async function runReadBeforeWriteReview(params: {
       // (resolvePatches). A page read only in a round the model never saw is not read: none of a plan rests on it.
       const unseen = [...(step.deletes ?? []).flatMap((d) => [d.path, ...(d.replacedBy ? [d.replacedBy] : [])]),
         ...(step.moves ?? []).map((m) => m.path), ...(step.folded ?? [])]
-        .find((path) => shownById.get(path)?.exists && !seenById.has(path) && !step.updates.some((u) => u.path === path));
+        .find((path) => shownById.get(path)?.exists && seenById.get(path)?.sha256 !== shownById.get(path)!.sha256 &&
+          !step.updates.some((u) => u.path === path));
       const replaced = step.updates.find((u) => u.mode === 'update' && !u.patch && evicted.has(u.path))?.path;
       const page = replaced ?? unseen;
-      const failure = page !== undefined
+      // What only the Host writes is refused first: reading it again would not help.
+      const failure = timelineReserved(step.updates) ?? (page !== undefined
         ? pageRefused('plan-read-evicted', page,
             `${native ? 'Native' : 'Late'} Review plan rests on the text of ${page}, which the pass folded away and did not read again; nothing was written or credited`,
             replaced === undefined ? { key: 'plan-target-unread' } : {})
-        : resolvePatches(step.updates);
+        : resolvePatches(step.updates));
       if (failure) {
         if (correct(mending.get(failure), responseText)) continue rounds;
         return failure;

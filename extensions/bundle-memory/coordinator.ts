@@ -61,7 +61,6 @@ export interface NativeReviewPassStage {
   round?: number;
   /** How the failed round's private stream ended (privateRoundFailureCause). */
   cause?: string;
-  /** `lookup-limit`: the cap and its counts. */
   correction?: string;
   /** A credited no_change: concepts whose latest read in the pass was cut at the show cap (incompleteEvidence). */
   truncatedReads?: number;
@@ -72,7 +71,7 @@ function count(value: unknown): number | undefined {
   return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0 ? value : undefined;
 }
 
-/** The outcome line's fields after code: `detail=... round=... pass=... cause=... limit=... correction=...`. */
+/** The outcome line's fields after code: `detail=... round=... pass=... cause=... correction=...`. */
 export function nativeReviewPassSuffix(stage: NativeReviewPassStage): string {
   const token = (value: string | undefined) => value !== undefined && NATIVE_STAGE_TOKEN.test(value) ? value : undefined;
   const detail = token(stage.detail);

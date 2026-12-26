@@ -3581,12 +3581,8 @@ export class BundleMemoryStrategy implements ContextStrategy {
         : reason === 'idle-quiet' ? 'quiet'
         : forced ? forcedTrigger : 'unknown';
       // v1IdleReview: the idle starts, and no other, run with the recipe's guidance and limits for them.
-      // Their rounds and read calls are the ones the assessment found room for under the ceiling.
       const idle = trigger === 'early' || trigger === 'cache-ttl' || trigger === 'quiet';
-      const configuredIdle = idle ? this.config.nativeReview.v1IdleReview : undefined;
-      // A wider page read (maxShowChars) only as the room found for it: a start that sized no reserve reads the ordinary amount.
-      const idleBase = configuredIdle ? (({ maxShowChars: _asked, ...rest }) => rest)(configuredIdle) : undefined;
-      const idleReview = idleBase;
+      const idleReview = idle ? this.config.nativeReview.v1IdleReview : undefined;
       const pass: NativeReviewPassOptions = idleReview ? { ...native.pass, idleReview } : native.pass;
       const started = this.executeReviewPass('native', ctx, native.backlogKey, pass, native.source,
         reason ? () => this.announceAutoStart(reason) : undefined, pressureRecovery, trigger);

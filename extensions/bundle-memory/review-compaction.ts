@@ -122,13 +122,15 @@ export type FoldPrivateTail = (
 
 /** nativeReview.compaction as the runner uses it for one pass. */
 export interface NativeReviewCompaction {
-  /** Fold when the next round's request plus output reserve passes this share of the ceiling. */
+  /** Fold when the next round's request plus output reserve passes this share of the room above the pass's opening message. */
   triggerFraction: number;
   /**
    * Rounds kept verbatim at the end of the tail; fewer when the request does not fit the ceiling with them, or when
    * a fold that keeps them leaves a request the provider refused no smaller.
    */
   keepRecentRounds: number;
+  /** The most tokens a summary may take: the pass leaves room for it (COMPACTION_NOTE_RESERVE_TOKENS at least). */
+  summaryMaxTokens?: number;
   fold: FoldPrivateTail;
   /** Whether a failed round was the provider refusing the request as too long. */
   isContextLengthRefusal: (error: unknown) => boolean;
@@ -176,6 +178,7 @@ export function privateTailFold(input: {
   return {
     triggerFraction: settings.triggerFraction,
     keepRecentRounds: settings.keepRecentRounds,
+    summaryMaxTokens: settings.summaryMaxTokens,
     isContextLengthRefusal: (error) => compactor.isContextLengthRefusal?.(error) ?? false,
     fold: (tail, { keepRecentRounds, previous, journal, signal }) => compactor.compactPrivateTail(pass, tail, {
       compact: settings.mode === 'ledger' ? ledger : compactor.compactTranscript,
@@ -228,7 +231,6 @@ export function passJournalSummary(entries: {
 }): string {
   const maxChars = entries.maxChars ?? JOURNAL_MAX_CHARS;
   const lines: string[] = [];
-  if (entries.previous?.trim()) lines.push(entries.previous.trim(), '');
   lines.push('Pass journal of the removed rounds (Host records):');
   for (const q of entries.queries) {
     const hits = q.results.map((h) => `${h.id}${h.title ? ` "${clip(h.title, 80)}"` : ''}`);
@@ -247,8 +249,13 @@ export function passJournalSummary(entries: {
         : seen ? ' read' : '; you have not seen it'}${page.next ? `; the rest: ${page.next}` : ''}`);
   }
   if (entries.queries.length === 0 && entries.shows.length === 0 && !entries.source?.length) lines.push('- no searches or reads');
-  const text = lines.join('\n');
-  return text.length <= maxChars ? text : `${text.slice(0, maxChars - 1)}…`;
+  // Folds are not counted, so earlier summaries add up: neither they nor the new entries push the other out.
+  const cut = (text: string, max: number): string => (text.length <= max ? text : `${text.slice(0, max - 1)}…`);
+  const entriesText = lines.join('\n');
+  const previous = entries.previous?.trim();
+  if (!previous) return cut(entriesText, maxChars);
+  const kept = cut(previous, Math.max(maxChars - entriesText.length - 2, Math.floor(maxChars / 2)));
+  return `${kept}\n\n${cut(entriesText, maxChars - kept.length - 2)}`;
 }
 
 function clip(text: string, max: number): string {

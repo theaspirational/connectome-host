@@ -55,9 +55,9 @@ const CATEGORIES = [
   // review-runner.ts NativeReviewFailureCode (with NativeReviewRoundRefusal codes)
   'completion-unproven', 'answer-shape-refused', 'input-accounting-refused', 'round-failed', 'tool-refused',
   'dna-unavailable', 'invalid-decision', 'reply-empty', 'itinerary-decision-refused', 'lookup-limit',
-  'lookup-unavailable', 'lookup-failed', 'revalidation-refused', 'candidate-search-required', 'plan-scope-refused',
+  'lookup-unavailable', 'lookup-failed', 'lookup-repeated', 'revalidation-refused', 'candidate-search-required', 'plan-scope-refused',
   'plan-read-context-unproven', 'plan-search-required', 'plan-target-unread', 'plan-target-truncated',
-  'plan-base-mismatch', 'plan-write-preflight-failed', 'write-refused',
+  'plan-base-mismatch', 'plan-read-evicted', 'plan-write-preflight-failed', 'write-refused',
   // strategy.ts pass codes and v1 pressure causes
   'credit-unproven', 'withdrawn', 'round-exceeds-ceiling', 'pass-failed', 'credit-revalidation-refused',
   'persistence-failed', 'attempt-limit', 'start-exceeds-ceiling', 'timeline-context-missing', 'not-eligible', 'configured-limit-unknown',
@@ -84,12 +84,12 @@ const DETAILS = [
   'update-count', 'path-outside-scope', 'duplicate-path', 'duplicate-body', 'core-embeds-dna', 'create-target-exists', 'note-too-large',
   // idle splits of oversized pages (note-split.ts)
   'split-missing', 'split-unsafe', 'split-unsupported',
-  'continuation-page', 'note-unlinked', 'frontmatter-date', 'timeline-reserved', 'create-base-not-absent',
+  'patch-refused', 'continuation-page', 'note-unlinked', 'frontmatter-date', 'timeline-reserved', 'create-base-not-absent',
   // idle folds (v1IdleReview.fold)
   'fold-unavailable', 'fold-unread', 'fold-folded', 'fold-unlinked',
   // the Host's own timeline page, admitted before the plan's first write (v1TimelineFiles)
   'timeline-id-invalid', 'timeline-type-undeclared', 'timeline-target-exists',
-  // lookup-limit / lookup-failed
+  // lookup-failed, and lookup-limit of an earlier Host (kept state may name it)
   'max-rounds', 'max-read-calls', 'max-reads-per-lookup', 'query-failed', 'show-failed',
   // pre-loop and fence checks
   'source-fence-missing', 'opening-span-missing', 'opening-span-changed', 'rbw-disabled',

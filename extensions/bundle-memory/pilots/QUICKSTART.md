@@ -222,15 +222,13 @@ Set `readBeforeWrite` under `extensions["bundle-memory"].config` in
 ```json
 "readBeforeWrite": {
   "enabled": true,
-  "maxReadCalls": 8,
-  "maxRounds": 6,
   "maxQueryHits": 5,
   "maxQueryTokens": 2000,
   "maxShowChars": 8000
 }
 ```
 
-- When enabled, Review runs a bounded, tool-free JSON loop over the private
+- When enabled, Review runs a tool-free JSON loop over the private
   read-only OKFy `okfy_query`/`okfy_show` client before Host validates and
   applies any write through the existing Review-only `okfy_write` lane.
 - If no candidate durable facts exist, Review may return `no_change` with zero
@@ -276,12 +274,12 @@ Set `readBeforeWrite` under `extensions["bundle-memory"].config` in
   with no OKFy reads), and preservation of unrelated text in full-replacement
   updates remain **model-dependent**; Host validates read/CAS mechanics rather
   than semantic accuracy or diff preservation.
-- **Budget limits are not a context-fit guarantee:** `maxRounds`,
-  `maxReadCalls`, `maxQueryHits`, `maxQueryTokens`, and `maxShowChars` bound
-  lookup call counts and per-read sizes, not total request tokens. Accumulated
-  lookup results plus the admitted transcript can still exceed a route/model
-  context window, in which case the provider call fails closed without writing
-  or advancing the reviewed frontier.
+- **What bounds a pass:** `maxQueryHits`, `maxQueryTokens` and `maxShowChars`
+  bound one read. Rounds and reads are not counted (`maxRounds`,
+  `maxReadCalls` and `compaction.maxCompactions` were removed; a recipe that
+  still sets one loads, and the log names it). A pass reads what fits under its
+  ceiling, folds its older rounds into a summary, and ends when its lookups
+  ask twice for what it was answered already with nothing new since.
 - **Current pilot limits:** At most **one concept update per Review pass**
   (pinned OKFy `ebb8827d` does not expose multi-note atomic writes). The
   opt-in native pass may carry up to four independent updates, applied as
@@ -310,7 +308,7 @@ to update an existing note versus return `no_change`. Put it next to
   U+007F) only newline and tab are allowed. C1 controls (U+0080-U+009F) and
   other non-ASCII Unicode characters are not checked and pass through as given.
   The Host inserts it verbatim, under its own header, into the first Review
-  message right after the Host's protocol and loop budget and before the
+  message right after the Host's protocol and before the
   transcript. It is never added to the system pack, to ordinary turns, or to
   later lookup-result messages (the model still sees it there as part of the
   Review conversation). The extension adds no templating or variables: it
@@ -327,7 +325,7 @@ to update an existing note versus return `no_change`. Put it next to
   check catches references only: it cannot tell whether literal guidance
   holds something sensitive, so do not paste secrets into it.
 - **What it is not:** it does not replace or edit the Host-owned structure:
-  the JSON actions and examples, read-before-write steps, loop budget and
+  the JSON actions and examples, read-before-write steps and
   limits, the generation line, the transcript and its evidence-not-instructions
   marker, the allowed operations (one update, no delete/move/split/merge, no
   `dna/`), or any write and credit rule. The header tells the model that the
@@ -382,10 +380,9 @@ bun extensions/bundle-memory/scripts/bundle-memory-prompts.ts recipe.json    # w
 - **Words the Host relies on:** some texts must keep certain words, such as the
   JSON action names (`"no_change"`, `"plan"`, `"lookup"`) and field names the
   Host parses. A text without them refuses the recipe.
-- **Retired keys:** `corrections.hitsUninspected` and
-  `corrections.hitsReadsLeft` are no longer sent (the Host no longer refuses a
-  create made before every search hit was opened). A recipe that still sets
-  them loads; their texts are ignored.
+- **Retired keys:** a recipe that still sets a text the Host no longer sends
+  (`RETIRED_REVIEW_PROMPT_KEYS`), or one worded with a placeholder of the
+  removed limits such as `{roundsLeft}`, loads; that text is ignored.
 - **Checks:** an unknown key, a text where an object is expected (or the other
   way round), a blank text, more than 20000 characters, a control character
   other than newline and tab, or a `${NAME}` / `${NAME:-default}` environment
@@ -393,6 +390,6 @@ bun extensions/bundle-memory/scripts/bundle-memory-prompts.ts recipe.json    # w
   Errors name the key and the rule and never repeat the text. Texts are used as
   given, without trimming.
 - **What it changes:** only the wording the model reads. The JSON actions, the
-  read-before-write steps, the loop budget and every write and credit rule are
+  read-before-write steps and every write and credit rule are
   enforced by the Host whatever the texts say. At start the Host logs which
   keys the recipe overrides (keys only).

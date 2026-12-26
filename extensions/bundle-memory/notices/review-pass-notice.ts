@@ -84,6 +84,7 @@ const CODE_CATEGORY: Readonly<Record<string, ReviewPassCategory>> = Object.freez
   'lookup-limit': 'lookup-failed',
   'lookup-unavailable': 'lookup-failed',
   'lookup-failed': 'lookup-failed',
+  'lookup-repeated': 'lookup-failed',
   'candidate-search-required': 'plan-refused',
   'plan-scope-refused': 'plan-refused',
   'plan-read-context-unproven': 'plan-refused',
@@ -91,6 +92,7 @@ const CODE_CATEGORY: Readonly<Record<string, ReviewPassCategory>> = Object.freez
   'plan-target-unread': 'plan-refused',
   'plan-target-truncated': 'plan-refused',
   'plan-base-mismatch': 'plan-refused',
+  'plan-read-evicted': 'plan-refused',
   'plan-write-preflight-failed': 'plan-refused',
   'write-refused': 'write-refused',
   'dna-unavailable': 'state-check-refused',
@@ -165,7 +167,7 @@ const PASS_DETAIL_RE = /^[a-z][a-z0-9-]{0,63}$/;
 
 const WHAT: Record<ReviewPassCategory, string> = {
   'reply-unusable': 'the private model round failed or its reply could not be used. No memory write was sent',
-  'lookup-failed': 'a private memory lookup failed or reached its limit. No memory write was sent',
+  'lookup-failed': 'a private memory lookup failed, or the Review asked for the same one again. No memory write was sent',
   'plan-refused': 'the proposed memory update (note or core) was refused before writing. No memory write was sent',
   'write-refused': 'the memory store refused the note or core write and reported no commit',
   'state-check-refused': 'a DNA, source or state check refused the pass. No memory write was sent',
