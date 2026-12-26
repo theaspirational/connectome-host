@@ -30,7 +30,7 @@ const NOT_COPIED = /^(?:core\.(?:repositoryformatversion|filemode|bare|logallref
 export function sessionBundlePath(recipePath: string, memory?: string): string {
   if (memory === undefined) return recipePath;
   const base = resolve(recipePath);
-  if (!sessionOf(base, memory)) throw new Error(`Bundle Memory: sessions.json names a memory bundle that is none of this agent's: ${JSON.stringify(memory)}`);
+  if (typeof memory !== 'string' || !sessionOf(base, memory)) throw new Error(`Bundle Memory: sessions.json names a memory bundle that is none of this agent's: ${JSON.stringify(memory)}`);
   return join(dirname(base), memory);
 }
 

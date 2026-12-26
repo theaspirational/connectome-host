@@ -16964,7 +16964,7 @@ describe.if(HAS_SHARED_ROUND)('private Review rounds: bounded retry of a transie
     let strategyOf: ((ctx: unknown) => unknown) | undefined;
     const api = new Proxy({}, { get: (_t, name) => name === 'registerToolIsolation' ? (f: Function) => { isolate = f; }
       : name === 'registerStrategy' ? (_type: string, f: (ctx: unknown) => unknown) => { strategyOf = f; }
-        : name === 'usePrivateProviderAttempts' ? undefined : () => {} });
+        : name === 'usePrivateProviderAttempts' || name === 'sessionMemory' ? undefined : () => {} });
     register(api as never, { bundlePath, dnaSha256: readDnaManifest(bundlePath).sha256, readBeforeWrite: { enabled: true },
       nativeReview: { enabled: true, v1Window: true, v1AutoStart: true } });
     const recipe = validateRecipe({ name: 'retry-wiring', agent: { name: AGENT, model: 'gpt-5.4', systemPrompt: '',
