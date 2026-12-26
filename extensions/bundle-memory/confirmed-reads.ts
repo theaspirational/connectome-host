@@ -2,8 +2,8 @@
  * The agent's notes/ reads of one Host request, bound to one confirmed commit
  * of the bundle (EQN70 A4.4).
  *
- * Used only under the extension's `gitPublication` option, by the ordinary
- * reader process (main-reads.ts: one request is one tool call, and the version
+ * Used only under the extension's `gitPublication` option, by the agent's
+ * memory tools (main-reads.ts: one request is one tool call, and the version
  * is the commit the checked-out branch names then). It reads Git objects and returns values;
  * it writes nothing and picks no version.
  *
@@ -46,7 +46,7 @@
  *  a page is absent. Each tree object is read and parsed once. The limit of an
  *  answer (MAX_SCAN_ENTRIES of notes-scope.ts) is lower and unchanged.
  *
- * Callsite: read-only-stdio.ts, `tools/call`, the one place every ordinary
+ * Callsite: memory-tools.ts, `handleToolCall`, the one place every ordinary
  * okfy_show, okfy_query and okfy_overview passes.
  *
  * Deferred: these keep reading what they read today

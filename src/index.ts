@@ -628,6 +628,8 @@ async function createFramework(
 agents: [withToolIsolation(agentConfig, isolated)],
     modules: moduleInstances,
     mcplServers,
+    // An isolation that answers the only server's tools itself leaves the agent the framework's tools it had beside them.
+    ...(isolated && connected.length === 0 && finalServers.length > 0 ? { channelTools: true } : {}),
     gate: gateOptions,
     // Passed by spread, so an agent-framework without it reads nothing it
     // doesn't know (and the line after create says so).

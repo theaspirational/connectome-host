@@ -514,7 +514,7 @@ async function harness(opts: HarnessOptions = {}) {
     args: ['serve', bundlePath], env: opts.okfy.env, enabledTools: SAMPLE_MEMORY_TOOLS,
   }], bundlePath, storePath) : undefined;
   const memoryModule = new BundleMemoryModule(coordinator,
-    isolated ? () => openReviewMemory(isolated.reviewServer) : async () => review.memory);
+    isolated ? () => openReviewMemory(isolated.reviewServer) : async () => review.memory, () => isolated?.reads);
 
   // Transport: scripted adapter, or the stock Codex adapter over a capturing fetch.
   const scripted = new ScriptedAdapter();
@@ -641,7 +641,7 @@ async function harness(opts: HarnessOptions = {}) {
       ? { errorPolicy: { maxRetries: 0, onInferenceError: (e: Error) => { inferenceErrors.push(e.message); return { retry: false as const }; } } }
       : {}),
     modules: [memoryModule, inbox, ...(isolated ? [] : [memoryFixture]), history],
-    ...(isolated ? { mcplServers: isolated.servers } : {}),
+    ...(isolated ? { mcplServers: isolated.servers, channelTools: true } : {}),
     ...(opts.absentMcplServer && !isolated ? { mcplServers: [{ id: 'absent', command: join(dir, 'no-such-mcpl-server') }] } : {}),
     // As src/index.ts does.
     ...({ speechSurfaces: ['tui'] } as object),
@@ -19607,7 +19607,7 @@ describe.if(HAS_SHARED_ROUND)('v1 ordinary admission at 80%', () => {
     // 76_365 at context-manager's price, which counts no message framing (76_386 with it): the core pack carries the body of core/standing.md without its frontmatter (25 more with it); the pack's
     // "# DNA" and "# Core memory" headings are 11 more than its earlier one heading (76_375).
     // (76_316 before the port onto upstream main, whose own system and tool text adds 59.)
-    // 76_289: 76 less, the definition of okfy_write, which ordinary turns no longer see (read-only-stdio.ts).
+    // 76_289: 76 less, the definition of okfy_write, which ordinary turns no longer see (memory-tools.ts).
     expect(h.strategy.getLastOrdinaryAdmission()).toEqual({ admitted: false, actualTokens: 76_289, capTokens: 70_000,
       configuredLimitTokens: LIMIT_70K });
   }, 60_000);
@@ -21101,7 +21101,7 @@ describe.if(HAS_SHARED_ROUND)('v1 ordinary admission at 80%', () => {
       // Real tool definitions cost more than the stubs. Keep the assembled
       // request over ordinary admission but within the *whole-window* Review
       // ceiling (including its suffix and response allowance).
-      const agreement = `The Harbor Watch lantern code is ${code}. ${HISTORY.slice(0, -20_000)}`;
+      const agreement = `The Harbor Watch lantern code is ${code}. ${HISTORY.slice(0, -14_500)}`;
       const late = 'LATE-C: what lantern code did Harbor Watch agree to use? #late-end';
       expect(existsSync(join(bundle.bundleDir, notePath))).toBe(false);
 

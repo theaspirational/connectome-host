@@ -13,6 +13,7 @@ import type {
 import type { BundleMemoryCoordinator } from './coordinator.js';
 import type { PrivateMainRoundOpener } from './native-review.js';
 import type { ReviewMemory } from './okfy.js';
+import { MemoryToolsModule, type MemoryReads } from './memory-tools.js';
 import { V1_TIMELINE_TOOL, V1_TIMELINE_TOOL_NAME, readV1Timeline } from './timeline-read.js';
 import { V1_HANDOFF_WAKE_EVENT, handoffWakeMessage } from './handoff-wake.js';
 import { detectPrivateTailCompactor, type PrivateTailCompactor } from './review-compaction.js';
@@ -42,8 +43,9 @@ function privateMainRoundOpenerOf(fw: AgentFramework, agentName: string): { open
  *
  * Tooling posture:
  *   Exposes no tools, except with nativeReview.v1TimelineTool the one read
- *   of the agent's own timeline (timeline-read.ts). The private review
- *   client is not an AF tool route.
+ *   of the agent's own timeline (timeline-read.ts). The reads of notes/ are a
+ *   module of their own (memory-tools.ts), which this one adds. The private
+ *   review client is not an AF tool route.
  */
 export class BundleMemoryModule implements Module {
   readonly name = 'bundle-memory';
@@ -64,6 +66,8 @@ export class BundleMemoryModule implements Module {
   constructor(
     private readonly coordinator: BundleMemoryCoordinator,
     private readonly openReview?: () => Promise<ReviewMemory>,
+    /** The agent's memory tools (memory-tools.ts), known once the Host has isolated them. */
+    private readonly memoryReads?: () => MemoryReads | undefined,
   ) {}
 
   private bindCoordinator(agentName: string): void {
@@ -227,7 +231,15 @@ export class BundleMemoryModule implements Module {
   }
 
   setFramework(framework: AgentFramework): void {
+    const reads = this.framework === framework ? undefined : this.memoryReads?.();
     this.framework = framework;
+    // Added here and not registered with the Host's modules: the tools then stand behind the framework's own, where those of
+    // the memory server stood, and the request keeps the prefix the provider has cached. They are there when this returns.
+    if (reads) {
+      framework.addModule(new MemoryToolsModule(reads)).catch((err: unknown) => {
+        console.error('[bundle-memory] the agent has no memory tools:', err);
+      });
+    }
     const singleAgent = framework.getAllAgents?.();
     const resolvedName = singleAgent?.length === 1 && singleAgent[0]?.name ? singleAgent[0].name : 'agent';
     this.bindCoordinator(resolvedName);
@@ -237,7 +249,13 @@ export class BundleMemoryModule implements Module {
     this.ctx = ctx;
     this.coordinator.setStopped(false);
     this.coordinator.reviewOpener = this.openReview;
-    this.coordinator.reviewMemory = await this.openReview?.();
+    try {
+      this.coordinator.reviewMemory = await this.openReview?.();
+    } catch (err) {
+      // Under gitPublication a Review waits for it, visibly and not the Host: the strategy opens it later (review-client-lost).
+      if (!this.coordinator.config.gitPublication) throw err;
+      this.coordinator.recordReconcileDiagnostic('review-client-reopen', err);
+    }
     const singleAgent = this.framework?.getAllAgents?.();
     const resolvedName = singleAgent?.length === 1 && singleAgent[0]?.name ? singleAgent[0].name : 'agent';
     this.bindCoordinator(resolvedName);

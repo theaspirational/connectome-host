@@ -583,7 +583,7 @@ describe('bundle-memory reviewInstructions — Host route (pinned local OKFy)', 
         },
       ],
       modules: [new InboxModule(), bundleMod],
-      mcplServers: isolated.servers,
+      mcplServers: isolated.servers, channelTools: true,
     });
     frameworks.push(framework);
     bundleMod.setFramework(framework);

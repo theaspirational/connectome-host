@@ -157,7 +157,7 @@ const fw = await AgentFramework.create({
   errorPolicy: { maxRetries: 0, onInferenceError: () => ({ retry: false }) },
   agents: [{ ...buildFrameworkAgentConfig(recipe, AGENT, MODEL, strategy), contextBudgetTokens: CONTEXT_LIMIT, maxTokens: 100,
     denyToolsAtDispatch: isolated.denyToolsAtDispatch }],
-  modules: [new InboxModule(), bundleMod, history], mcplServers: isolated.servers,
+  modules: [new InboxModule(), bundleMod, history], mcplServers: isolated.servers, channelTools: true,
 });
 bundleMod.setFramework(fw);
 const cm = fw.getAgent(AGENT)!.getContextManager();
@@ -268,7 +268,7 @@ const observe = () => {
     ledgerAnswers, ops, asked: adapter.asked, oversized: [...adapter.oversized],
     pending: state.pendingGeneration, active: state.activeGeneration, writer: coordinator.reviewWriterIdentity(),
     assessment: strategy.getLastNativeAssessment(), timeline: strategy.getV1TimelineStatus(), entries: strategy.getV1Timeline(),
-    rows: cm.getAllMessages().map(m => `${m.sequence} ${m.participant} ${JSON.stringify(m.content).slice(0, 90)}`), reader: isolated.servers[0],
+    rows: cm.getAllMessages().map(m => `${m.sequence} ${m.participant} ${JSON.stringify(m.content).slice(0, 90)}`), reads: (bundleMod as unknown as { memoryReads(): unknown }).memoryReads(),
   };
 };
 const commands: Record<string, (c: any) => Promise<unknown>> = {

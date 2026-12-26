@@ -49,7 +49,7 @@ describe('the path', () => {
 describe('what the Host makes, takes and refuses', () => {
   /** The directory is looked at before the child is started; `false` starts nothing that speaks. */
   const prepare = (scratch: string) => openReviewMemory({ id: 'memory', command: '/usr/bin/false', args: [], env: {} },
-    { journal: () => null, scratch }).then(() => null, (err: Error) => err.message.includes('mode 0700') ? 'refused' : 'taken');
+    { journal: () => null, scratch }).then(() => 'taken', (err: Error) => err.message.includes('mode 0700') ? 'refused' : 'taken');
 
   test('a new one has mode 0700, also below a parent with setgid, whose other entries and mode stay', async () => {
     chmodSync(root, 0o2700);

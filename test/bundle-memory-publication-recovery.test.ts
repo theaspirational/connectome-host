@@ -17,9 +17,11 @@ import { createHash } from 'node:crypto';
 import { appendFileSync, chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import type { MemoryReads } from '../extensions/bundle-memory/memory-tools.js';
 import type { PublicationAttempt } from '../extensions/bundle-memory/publication-journal.js';
 import type { V1UnreviewedGap } from '../extensions/bundle-memory/types.js';
 import { provisionBundleMemory } from '../extensions/bundle-memory/scripts/provision-bundle-memory.js';
+import { memoryTools } from './fixtures/memory-tools.js';
 
 const PYTHON = process.env.OKFY_PUBLICATION_PYTHON ?? '';
 const HAS_OKFY = PYTHON !== '' && existsSync(PYTHON);
@@ -52,7 +54,7 @@ const times = (text: string, part: string) => text.split(part).length - 1;
 interface Seen {
   outcomes: string[]; notices: string[]; rows: string[]; reviews: number; ordinary: number; attempts: PublicationAttempt[]; outstanding: number;
   fault: string | null; stop: { publication?: string } | null; planHeld: boolean; paused: boolean; reviewed: number; gaps: V1UnreviewedGap[];
-  last: number; active: unknown; pending: unknown; reader: { command: string; args: string[] };
+  last: number; active: unknown; pending: unknown; reads: MemoryReads;
 }
 const isHeld = (seen: Seen) => seen.stop !== null || seen.outstanding > 0 || seen.planHeld;
 const heldCodes = (seen: Seen) => seen.notices.filter(n => n.startsWith('bundle-publication-held:')).map(n => /\(([a-z-]+)\)/.exec(n)![1]!);
@@ -194,11 +196,8 @@ function makeDrafts() {
 }
 const everything = () => [git('for-each-ref'), git('status', '--porcelain'), read(LEDGER), read('log.md')];
 
-/** What an ordinary turn's reader, started as the Host starts it, says of the notes. */
-async function reading({ reader }: Seen) {
-  const answer = (await okfy([reader.command, '--no-install', ...reader.args], 'okfy_overview', { listing: true, max_items: 200 }))!;
-  return { isError: answer.isError === true, text: answer.content[0].text as string };
-}
+/** What an ordinary turn's memory tools, set up as the Host sets them up, say of the notes. */
+const reading = ({ reads }: Seen) => memoryTools(reads).raw('okfy_overview', { listing: true, max_items: 200 });
 async function readsTheTip(seen: Seen) {
   const { isError, text } = await reading(seen);
   expect(isError).toBe(false);

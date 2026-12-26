@@ -17,11 +17,13 @@ import { tmpdir } from 'node:os';
 import { basename, join } from 'node:path';
 import type { PublicationAttempt } from '../extensions/bundle-memory/publication-journal.js';
 import type { V1TimelineEntry, V1UnreviewedGap } from '../extensions/bundle-memory/types.js';
+import type { MemoryReads } from '../extensions/bundle-memory/memory-tools.js';
 import { publicationScratchPath } from '../extensions/bundle-memory/okfy.js';
 import { provisionBundleMemory } from '../extensions/bundle-memory/scripts/provision-bundle-memory.js';
 
 const PYTHON = process.env.OKFY_PUBLICATION_PYTHON ?? '';
 const HAS_OKFY = PYTHON !== '' && existsSync(PYTHON);
+import { memoryTools } from './fixtures/memory-tools.js';
 const FAULTS = join(import.meta.dir, 'fixtures/okfy-mcp-faults.py');
 const HOST = join(import.meta.dir, 'fixtures/publication-host-process.ts');
 const BUN = [process.execPath, '--no-install', '--no-env-file'];
@@ -80,7 +82,7 @@ interface Seen {
   pid: number; outcomes: string[]; notices: string[]; rows: string[]; reviews: number; ordinary: number; attempts: PublicationAttempt[]; outstanding: number;
   fault: string | null; stop: { publication?: string } | null; planHeld: boolean; paused: boolean; reviewed: number; gaps: V1UnreviewedGap[];
   timeline: { timelinePageMissing?: string; fault: unknown }; entries: V1TimelineEntry[];
-  last: number; writer: { epoch: number } | null; active: unknown; pending: unknown; reader: { command: string; args: string[] };
+  last: number; writer: { epoch: number } | null; active: unknown; pending: unknown; reads: MemoryReads;
 }
 /** Why the Host says Review writes stay stopped. */
 const heldCodes = (seen: Seen) => seen.notices.filter(n => n.startsWith('bundle-publication-held:')).map(n => /\(([a-z-]+)\)/.exec(n)![1]!);
@@ -208,23 +210,21 @@ function makeDrafts() {
   return () => expect(state()).toEqual(before);
 }
 
-/** The reader process exactly as the Host starts it for ordinary turns, and what one version of the notes says in it. */
-async function readVersion(reader: { command: string; args: string[] }) {
-  const client = rpc([reader.command, '--no-install', ...reader.args]);
-  await client.initialize();
-  const first = await client.call('okfy_overview', { listing: true, max_items: 2 });
-  const next = await client.call('okfy_overview', { listing: true, max_items: 200, offset: 2, commit: first.commit });
-  const stale = await client.call('okfy_overview', { listing: true, max_items: 2, offset: 2, commit: git('rev-parse', `${first.commit}^`) });
-  await client.end();
+/** What one version of the notes says to the agent's memory tools, set up as the Host sets them up and with no Host running. */
+async function readVersion(reads: MemoryReads) {
+  const client = memoryTools(reads);
+  const first = await client.ok('okfy_overview', { listing: true, max_items: 2 });
+  const next = await client.ok('okfy_overview', { listing: true, max_items: 200, offset: 2, commit: first.commit });
+  const stale = await client.ok('okfy_overview', { listing: true, max_items: 2, offset: 2, commit: git('rev-parse', `${first.commit}^`) });
+  await client.stop();
   expect(stale).toMatchObject({ status: 'restart', reason: 'commit-not-current' });
   return { commit: first.commit as string, epoch: first.epoch as { status: string }, text: JSON.stringify([first, next]), same: next.commit === first.commit };
 }
-/** What that reader answers for one page. */
-async function shows(reader: { command: string; args: string[] }, concept_id: string) {
-  const client = rpc([reader.command, '--no-install', ...reader.args]);
-  await client.initialize();
-  const answer = await client.call('okfy_show', { concept_id });
-  await client.end();
+/** What they answer for one page. */
+async function shows(reads: MemoryReads, concept_id: string) {
+  const client = memoryTools(reads);
+  const answer = await client.ok('okfy_show', { concept_id });
+  await client.stop();
   return String(answer.content);
 }
 /** The notes of one commit, by Git alone. */
@@ -339,7 +339,7 @@ describe.skipIf(!HAS_OKFY)('an interrupted publication, real Host, Chronicle, OK
           await host.exited;
           expect(wasHit()).toBe(true);
           // With nobody running, what ordinary turns read is already one version, whatever the files are.
-          const version = await readVersion(before.reader);
+          const version = await readVersion(before.reads);
           expect(version).toMatchObject({ commit: main(), same: true, epoch: { status: 'on-main' } });
           expect(idsIn(version.text)).toEqual(notesAt(main()));
           host = await startHost();
@@ -375,7 +375,7 @@ describe.skipIf(!HAS_OKFY)('an interrupted publication, real Host, Chronicle, OK
         expect(ops.includes(fourth.operationId)).toBe(lands);
         kept();
         // What an ordinary turn reads is the version just published.
-        const version = await readVersion(before.reader);
+        const version = await readVersion(before.reads);
         expect(version).toMatchObject({ commit: main(), same: true, epoch: { status: 'on-main' } });
         expect(idsIn(version.text)).toEqual(notesAt(main()));
         if (act === 'host') {
@@ -477,7 +477,7 @@ describe.skipIf(!HAS_OKFY)('an interrupted publication, real Host, Chronicle, OK
     interrupt(host, 'after-intent', 'stall', 3);
     let writing = host.write(page('four'));
     await hit();
-    const first = await readVersion(before.reader);
+    const first = await readVersion(before.reads);
     expect(first).toMatchObject({ commit: old, same: true });
     expect(idsIn(first.text)).toEqual(notesAt(old));
     expect((await writing).outcomes.at(-1)).toBe('credited');
@@ -486,14 +486,13 @@ describe.skipIf(!HAS_OKFY)('an interrupted publication, real Host, Chronicle, OK
     await hit();
     // The refs have moved, the files have not: the reader already has the new page, and only from Git.
     expect(existsSync(join(bundle, 'notes/five.md'))).toBe(false);
-    const second = await readVersion(before.reader);
+    const second = await readVersion(before.reads);
     expect(second).toMatchObject({ commit: main(), same: true, epoch: { status: 'on-main' } });
     expect(idsIn(second.text)).toEqual(notesAt(main()));
     expect(second.text).toContain('notes/five');
-    const client = rpc([before.reader.command, '--no-install', ...before.reader.args]);
-    await client.initialize();
-    expect(await client.call('okfy_overview', { listing: true, max_items: 2, offset: 2, commit: first.commit })).toMatchObject({ status: 'restart', reason: 'commit-not-current' });
-    await client.end();
+    const client = memoryTools(before.reads);
+    expect(await client.ok('okfy_overview', { listing: true, max_items: 2, offset: 2, commit: first.commit })).toMatchObject({ status: 'restart', reason: 'commit-not-current' });
+    await client.stop();
     expect((await writing).outcomes.at(-1)).toBe('credited');
     coherent(from, 5, ['notes/four', 'notes/five']);
     await host.stop();
@@ -506,9 +505,8 @@ describe.skipIf(!HAS_OKFY)('an interrupted publication, real Host, Chronicle, OK
     const args = { concept_id: 'notes/six', expect_sha256: 'absent', content: doc('six', 'Six.'), actor: 'resident/1',
       operation_id: crypto.randomUUID(), evidence: { kind: 'external-source', ref: 'x' }, attempt: crypto.randomUUID() };
     expect(await host.send('tool', { name: 'okfy_write', input: args })).toMatchObject({ isError: true });
-    const client = rpc([seen.reader.command, '--no-install', ...seen.reader.args]);
-    await client.initialize();
-    const { tools } = (await client.send('tools/list', {})).result as { tools: Array<{ name: string }> };
+    const client = memoryTools(seen.reads);
+    const { tools } = client;
     expect(tools.map(t => t.name)).not.toContain('okfy_publication_recover');
     expect(tools.map(t => t.name).filter(name => /^okfy_(plan|publication)_/.test(name))).toEqual([]);
     for (const word of ['"attempt"', '"plan_id"']) expect(JSON.stringify(tools)).not.toContain(word);
@@ -517,9 +515,9 @@ describe.skipIf(!HAS_OKFY)('an interrupted publication, real Host, Chronicle, OK
     for (const [name, input] of [['okfy_write', args], ['okfy_write', change], ['okfy_write', { ...change, plan_id }],
       ['okfy_plan_begin', { plan_id, actor: 'resident/1' }], ['okfy_plan_publish', { plan_id, steps: [args.operation_id] }],
       ['okfy_publication_recover', { intent: seen.attempts[0]!.intent }]] as const) {
-      await expect(client.call(name, input)).rejects.toThrow(); // a refusal in plain words, no OKFy answer
+      expect(await client.no(name, input)).toContain('no bundle operation was dispatched');
     }
-    await client.end();
+    await client.stop();
     expect(main()).toBe(tip);
     expect((await host.send('observe')).attempts).toHaveLength(3);
     // The one private directory of the clones is in the Host's temporary directory, not in the session store, and outlives the
@@ -761,7 +759,7 @@ describe.skipIf(!HAS_OKFY)('v1TimelineFiles over Git publication, real Host, Chr
           const proven = paged && landed === 1;
           let host = await startHost();
           const from = main();
-          const { reviewed, reader } = host.ready;
+          const { reviewed, reads } = host.ready;
           if (!paged) await host.send('untime', { at: 'start' });
           interrupt(host, at, act);
           let seen: Seen;
@@ -774,12 +772,12 @@ describe.skipIf(!HAS_OKFY)('v1TimelineFiles over Git publication, real Host, Chr
             const live = [existsSync(join(bundle, 'notes/one.md')), existsSync(join(bundle, 'notes/timeline'))];
             if (at === 'page-forwarded') expect(live.filter(Boolean)).toHaveLength(1);
             else expect(live).toEqual([false, false]);
-            const version = await readVersion(reader);
+            const version = await readVersion(reads);
             expect(version).toMatchObject({ commit: tip, same: true });
             expect(idsIn(version.text)).toEqual(['notes/draft', ...(note && landed ? ['notes/one'] : []), 'notes/tea']);
             // The listing leaves the timeline out; asked for by its name the page is there, though its file may not be.
             expect(pages()).toHaveLength(paged ? landed : 0);
-            for (const rel of pages()) expect(await shows(reader, rel.slice(0, -3))).toContain('type: timeline');
+            for (const rel of pages()) expect(await shows(reads, rel.slice(0, -3))).toContain('type: timeline');
             host = await startHost();
           } else {
             seen = await host.write(note ? page('one') : []);

@@ -1,5 +1,5 @@
-// The ordinary notes reads under `gitPublication` (main-reads.ts), through the real reader process as the Host
-// starts it. A fictional bundle in a real Git repository; the OKFy child is a stand-in that lists tools, answers
+// The ordinary notes reads under `gitPublication` (main-reads.ts), through the agent's memory tools (memory-tools.ts)
+// as the extension sets them up. A fictional bundle in a real Git repository; the OKFy child is a stand-in that answers
 // okfy_query with OKFy's real handler (fixtures/okfy-search.ts) and would show itself if another read reached it.
 // No provider, network or credentials.
 import './bundle-memory-host.js';
@@ -11,7 +11,9 @@ import { dirname, join } from 'node:path';
 import type { McplServerConfig } from '@animalabs/agent-framework';
 import { isolateMemoryTools } from '../extensions/bundle-memory/dispatch.js';
 import { register } from '../extensions/bundle-memory/index.js';
-import { ordinaryTool, READ_MAIN } from '../extensions/bundle-memory/notes-scope.js';
+import type { MemoryReads } from '../extensions/bundle-memory/memory-tools.js';
+import { ordinaryTool } from '../extensions/bundle-memory/notes-scope.js';
+import { memoryTools, type Answer } from './fixtures/memory-tools.js';
 import { OKFY_PYTHON } from './fixtures/okfy-search.js';
 
 let root: string;
@@ -37,54 +39,23 @@ const setEpoch = (text: string) => git('update-ref', 'refs/okfy/epoch', gitIn(te
 const recipe = { agent: { strategy: { type: 'bundle-memory' } }, extensions: { 'bundle-memory': {} }, modules: { workspace: false } } as never;
 const memory = (): McplServerConfig => ({ id: 'memory', toolPrefix: 'memory', command: okfy, args: ['serve', bundle],
   enabledTools: ['okfy_show', 'okfy_query', 'okfy_overview', 'okfy_write'] });
-/** The ordinary server as the extension's own tool isolation gives it to the Host. */
-function ordinaryServer(gitPublication?: boolean): McplServerConfig {
+/** What the extension's own tool isolation makes of the recipe's memory server. The framework gets no server for it. */
+function memoryReads(gitPublication?: boolean): MemoryReads {
   let isolate: ((...args: never[]) => { servers: McplServerConfig[] }) | undefined;
-  const api = new Proxy({}, { get: (_t, name) => name === 'registerToolIsolation'
-    ? (fn: typeof isolate) => { isolate = fn; } : name === 'usePrivateProviderAttempts' ? undefined : () => {} });
+  let module: { memoryReads?: () => MemoryReads } | undefined;
+  const api = new Proxy({}, { get: (_t, name) => name === 'registerToolIsolation' ? (fn: typeof isolate) => { isolate = fn; }
+    : name === 'registerModule' ? (make: (ctx: object) => typeof module) => { module = make({}); }
+      : name === 'usePrivateProviderAttempts' ? undefined : () => {} });
   register(api as never, { bundlePath: bundle, dnaSha256: 'a'.repeat(64),
     readBeforeWrite: { enabled: true }, nativeReview: { enabled: true, v1Window: true, v1AutoStart: true }, ...(gitPublication === undefined ? {} : { gitPublication }) });
-  return isolate!(...[recipe, [memory()], join(root, 'store')] as never[]).servers[0]!;
+  expect(isolate!(...[recipe, [memory()], join(root, 'store')] as never[]).servers).toEqual([]);
+  return module!.memoryReads!();
 }
 
-type Answer = Record<string, any>;
-function reader(server = ordinaryServer(true), path = env.PATH) {
-  const child = Bun.spawn([server.command!, ...server.args!], { stdin: 'pipe', stdout: 'pipe', stderr: 'inherit',
-    env: { ...env, PATH: path, HOME: root, TMPDIR: root, OKFY_PUBLICATION_PYTHON: OKFY_PYTHON, PYTHONPATH: process.env.PYTHONPATH } });
-  const lines = (async function* () {
-    let rest = '';
-    for await (const chunk of child.stdout.pipeThrough(new TextDecoderStream() as never) as unknown as AsyncIterable<string>) {
-      const parts = (rest + chunk).split('\n');
-      rest = parts.pop()!;
-      yield* parts;
-    }
-  })();
-  let id = 0;
-  const send = async (method: string, params: object = {}) => {
-    child.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', id: ++id, method, params })}\n`);
-    await child.stdin.flush();
-    const reply = JSON.parse((await lines.next()).value as string) as Answer;
-    expect(reply.id).toBe(id);
-    return reply.result as Answer;
-  };
-  const raw = async (name: string, args: object) => {
-    const result = await send('tools/call', { name, arguments: args });
-    return { text: result.content[0].text as string, isError: result.isError as boolean };
-  };
-  const self = {
-    send, raw,
-    ok: async (name: string, args: object): Promise<Answer> => {
-      const { text, isError } = await raw(name, args);
-      if (isError) throw new Error(text);
-      return JSON.parse(text) as Answer;
-    },
-    no: async (name: string, args: object): Promise<string> => {
-      const { text, isError } = await raw(name, args);
-      expect([text, isError]).toEqual([text, true]);
-      return text;
-    },
-    stop: async () => { child.stdin.end(); await child.exited; },
-  };
+function reader(reads = memoryReads(true)) {
+  const { server } = reads;
+  const self = memoryTools({ ...reads, server: { ...server,
+    env: { ...env, HOME: root, TMPDIR: root, OKFY_PUBLICATION_PYTHON: OKFY_PYTHON, ...(process.env.PYTHONPATH ? { PYTHONPATH: process.env.PYTHONPATH } : {}) } } });
   readers.push(self);
   return self;
 }
@@ -100,12 +71,12 @@ import { createInterface } from 'node:readline';
 import { okfyQuery, stopOkfy } from '${join(import.meta.dir, 'fixtures/okfy-search.ts')}';
 for await (const line of createInterface({ input: process.stdin })) {
   const { id, method, params } = JSON.parse(line);
+  if (method === 'initialize') console.log(JSON.stringify({ jsonrpc: '2.0', id, result: { protocolVersion: params.protocolVersion, capabilities: { tools: {} }, serverInfo: { name: 'okfy', version: '0' } } }));
+  if (method !== 'tools/call') continue;
   if (params?.name === 'okfy_query') {
     const text = await okfyQuery('${bundle}')(params.arguments).then(JSON.stringify, err => JSON.stringify({ error: 'E', message: err.message }));
     console.log(JSON.stringify({ jsonrpc: '2.0', id, result: { isError: false, content: [{ type: 'text', text }] } }));
-  } else console.log(JSON.stringify({ jsonrpc: '2.0', id, result: method === 'tools/list'
-    ? { tools: ['okfy_show', 'okfy_query', 'okfy_overview'].map(name => ({ name, description: 'raw' })) }
-    : { isError: false, content: [{ type: 'text', text: '"REACHED OKFY"' }] } }));
+  } else console.log(JSON.stringify({ jsonrpc: '2.0', id, result: { isError: false, content: [{ type: 'text', text: '"REACHED OKFY"' }] } }));
 }
 stopOkfy();`, { mode: 0o700 });
   write('core/identity.md', 'Core v1.\n');
@@ -114,18 +85,19 @@ stopOkfy();`, { mode: 0o700 });
   commit('seed');
 });
 afterEach(async () => {
+  process.env.PATH = env.PATH;
   while (readers.length) await readers.pop()!.stop();
   rmSync(root, { recursive: true, force: true });
 });
 
-test('off by default: the launcher, the offered schemas and a show through OKFy are as before', async () => {
-  const before = ordinaryServer();
-  expect(before.args!.slice(2)).toEqual([okfy, bundle]);
-  expect(ordinaryServer(false)).toEqual(before);
-  expect(isolateMemoryTools(recipe, [memory()], bundle, join(root, 'store')).servers[0]).toEqual(before);
-  expect(ordinaryServer(true).args).toEqual([...before.args!, READ_MAIN]);
+test('off by default: the offered schemas and a show through OKFy are as before', async () => {
+  const before = memoryReads();
+  expect(memoryReads(false)).toEqual(before);
+  expect(isolateMemoryTools(recipe, [memory()], bundle, join(root, 'store')).reads).toEqual(before);
+  expect(memoryReads(true)).toEqual({ ...before, readMain: true });
   const r = reader(before);
-  expect((await r.send('tools/list')).tools).toEqual(['okfy_show', 'okfy_query', 'okfy_overview'].map(name => ordinaryTool({ name })));
+  // As OKFy lists them, whatever the order of the recipe.
+  expect(r.tools).toEqual(['okfy_query', 'okfy_show', 'okfy_overview'].map(name => ordinaryTool({ name })) as never);
   expect(await r.raw(...show('notes/a'))).toEqual({ text: '"REACHED OKFY"', isError: false });
   const list = await r.ok('okfy_overview', {});
   expect(list.commit).toBeUndefined();
@@ -133,7 +105,7 @@ test('off by default: the launcher, the offered schemas and a show through OKFy 
 });
 
 test('the offered schemas name what is served, and only that', async () => {
-  const { tools } = await reader().send('tools/list');
+  const { tools } = reader();
   const keys = Object.fromEntries(tools.map((t: Answer) => [t.name, Object.keys(t.inputSchema.properties).sort()]));
   expect(keys).toEqual({
     okfy_show: ['concept_id', 'max_chars'],
@@ -278,7 +250,8 @@ case " $* " in *' symbolic-ref '*) echo asked >> '${root}/asked'; cat '${root}/m
 exit $code
 `);
     chmodSync(join(bin, 'git'), 0o700);
-    const r = reader(undefined, `${bin}:${env.PATH}`);
+    const r = reader();
+    process.env.PATH = `${bin}:${env.PATH}`;
     const move = (to: string) => writeFileSync(join(root, 'move'), `${to}\n`);
     move('ref: refs/heads/master');
     expect(await r.ok(...show('notes/a'))).toMatchObject({ commit: v1, content: 'Page a v1. See [b](b.md).\n' });
@@ -391,7 +364,8 @@ describe('a search and OKFy', () => {
   const standIn = (onQuery: string) => writeFileSync(okfy, `#!${process.execPath}
 import { createInterface } from 'node:readline';
 for await (const line of createInterface({ input: process.stdin })) {
-  const { id, params } = JSON.parse(line);
+  const { id, method, params } = JSON.parse(line);
+  if (method === 'initialize') console.log(JSON.stringify({ jsonrpc: '2.0', id, result: { protocolVersion: params.protocolVersion, capabilities: { tools: {} }, serverInfo: { name: 'okfy', version: '0' } } }));
   const say = text => console.log(JSON.stringify({ jsonrpc: '2.0', id, result: { content: [{ type: 'text', text }] } }));
   if (params?.name === 'okfy_query') { ${onQuery} }
 }`, { mode: 0o700 });
@@ -404,19 +378,14 @@ for await (const line of createInterface({ input: process.stdin })) {
     write('core/memory.md', '---\ntype: note\ntitle: пам’ять\n---\nx\n');
     const v = commit('memory');
     write('notes/draft.md', 'пам’ять draft\n');
-    const start = async (server: McplServerConfig) => {
-      const r = reader(server);
-      await r.send('initialize', { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'test', version: '0' } });
-      return r;
-    };
-    const r = await start(ordinaryServer(true));
+    const r = reader();
     const ids = (answer: Answer) => answer.results.map((x: Answer) => x.id);
     const found = await r.ok('okfy_query', { text: "пам'яттю rc.4" });
     expect(found).toMatchObject({ scope: 'notes', commit: v, epoch: { status: 'none' },
       results: [{ id: 'notes/memory', score: expect.any(Number), description: expect.stringContaining('title: Памʼять') }] });
     expect(Object.keys(found.results[0])).toEqual(['id', 'score', 'description']);
     expect(ids(await r.ok('okfy_query', { text: '2026-12-15', type: 'timeline' }))).toEqual(['notes/timeline/2026-12/r']);
-    expect(ids(await (await start(ordinaryServer())).ok('okfy_query', { text: 'пам’ять' })).sort()).toEqual(['notes/draft', 'notes/memory']);
+    expect(ids(await reader(memoryReads()).ok('okfy_query', { text: 'пам’ять' })).sort()).toEqual(['notes/draft', 'notes/memory']);
   }, 60_000);
 
   test('an OKFy that does not know the arguments, or refuses: no result is shown, the reason is, and the other reads go on', async () => {
@@ -435,15 +404,12 @@ for await (const line of createInterface({ input: process.stdin })) {
 
   test('an OKFy that stops while it is asked: the search says so; one that is slow holds up no other read', async () => {
     standIn('setTimeout(() => process.exit(1), 1000);');
-    const child = Bun.spawn([ordinaryServer(true).command!, ...ordinaryServer(true).args!], { stdin: 'pipe', stdout: 'pipe', env });
-    for (const [id, name, args] of [[1, 'okfy_query', { text: 'v1' }], [2, ...show('notes/a')]] as const) {
-      child.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', id, method: 'tools/call', params: { name, arguments: args } })}\n`);
-    }
-    await child.stdin.flush();
-    const replies = (await new Response(child.stdout).text()).trim().split('\n').map(line => JSON.parse(line) as Answer);
-    expect(replies.map(({ id, result }) => [id, result.isError])).toEqual([[2, false], [1, true]]);
-    expect(replies[1]!.result.content[0].text).toContain('the search did not run (OKFy stopped)');
-    expect(await child.exited).toBe(1);
+    const r = reader();
+    const order: string[] = [];
+    const search = r.no('okfy_query', { text: 'v1' }).finally(() => order.push('search'));
+    await r.ok(...show('notes/a')).finally(() => order.push('show'));
+    expect(await search).toContain('the search did not run (OKFy stopped)');
+    expect(order).toEqual(['show', 'search']);
   });
 });
 

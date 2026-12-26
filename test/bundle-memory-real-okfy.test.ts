@@ -419,7 +419,7 @@ async function openHarness(
       })
     : () => openReviewMemory(isolated.reviewServer);
 
-  const memoryModule = new BundleMemoryModule(coordinator, openMemory);
+  const memoryModule = new BundleMemoryModule(coordinator, openMemory, () => isolated.reads);
   const scripted = new ScriptedAdapter();
   const adapter = new LoggingProviderAdapter(scripted, join(dir, 'calls.jsonl'));
   const formatter = recipeFormatter(recipe, 'anthropic', model);
@@ -467,6 +467,7 @@ async function openHarness(
     errorPolicy: { maxRetries: 0, onInferenceError: () => ({ retry: false as const }) },
     modules: [memoryModule, inbox, new HistoryModule()],
     mcplServers: isolated.servers,
+    channelTools: true,
     agents: [withToolIsolation(
       { ...buildFrameworkAgentConfig(recipe, AGENT, model, strategy), contextBudgetTokens: 100_000 },
       { denyToolsAtDispatch: isolated.denyToolsAtDispatch },

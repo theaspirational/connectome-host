@@ -115,7 +115,8 @@ export type RequestGuard = (request: unknown, normalized: NormalizedRequest) => 
 
 /** What the agent gets once an extension has isolated its tools. */
 export interface ToolIsolationResult {
-  /** The connector set the framework connects in place of the resolved one. */
+  /** The connector set the framework connects in place of the resolved one. A
+   *  server left out is one whose tools the extension answers itself. */
   servers: McplServerConfig[];
   /** Tools that stay offered to the model but are refused when the agent
    *  calls them (agent-framework's AgentConfig.denyToolsAtDispatch), added to

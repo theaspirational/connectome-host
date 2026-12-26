@@ -329,7 +329,7 @@ describe('Bundle Memory Quickstart — Provisioning & Preflight', () => {
             },
           ],
           modules: [new TestInboxModule(), bundleMod, new HistoryModule()],
-          mcplServers: isolated.servers,
+          mcplServers: isolated.servers, channelTools: true,
         });
         frameworksToStop.push(fw);
         bundleMod.setFramework(fw);

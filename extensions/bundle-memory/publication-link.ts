@@ -46,9 +46,9 @@
  * No request is kept or sent again: recovery needs the stored intent only.
  */
 import { randomUUID } from 'node:crypto';
-import type { McplServerConnection } from '@animalabs/agent-framework';
 import { MEMORY_LEDGER, type BundleStore } from './bundle-store.js';
 import { digest, GIT_ID_RE, SHA256_RE } from './digests.js';
+import type { OkfyProcessOwner } from './okfy-process.js';
 import { OkfyWriteRefusedError } from './okfy.js';
 import type { PublicationContradiction, PublicationIntent, PublicationJournal } from './publication-journal.js';
 import { PLAN_BEGIN_TOOL, PLAN_DISCARD_TOOL, PLAN_PUBLISH_TOOL, PublicationPlan, fields, hasExactly, type Fields } from './publication-plan.js';
@@ -77,7 +77,7 @@ export const ledgerStandsText = (code: string): string => `the memory ledger sta
 export interface PublicationClient {
   /** Whether the connected OKFy adapter does the things above. Rejects when it could not be asked. */
   supported(): Promise<boolean>;
-  /** The connection ended, or a write got no answer: the child is to be drained and replaced. */
+  /** The child ended under a plan, or a write got no answer: it is to be drained, and this client replaced. */
   lost(): boolean;
   /** `publication.recover` for a stored intent: OKFy's answer. It never applies the operation. */
   recover(intent: PublicationIntent): Promise<unknown>;
@@ -297,27 +297,35 @@ export function okfyTakesPublication(tools: unknown): boolean {
     PUBLICATION_RECOVER_TOOL, PUBLICATION_LEDGER_TOOL, PUBLICATION_RECONCILE_TOOL].every(name => tools.some(t => fields(t)?.name === name));
 }
 
+/** What the publications of one Review client need of its OKFy process (OkfyProcess). */
+export interface PublicationProcess {
+  read(tool: string, input: Fields): Promise<string>;
+  call(tool: string, input: Fields): Promise<string>;
+  tools(): Promise<unknown>;
+  alive(): boolean;
+}
+
 /**
  * Bind one Review client. `openPlan` is the only way to change anything over it (PublicationPlan); it, and every call of
  * the plan before its publication, throws OkfyWriteRefusedError where it fails: nothing was published.
  * `prepareScratch`: makes OKFy's private directory where it is gone, ahead of each plan, and throws over one that is not to be used.
  */
 export function linkPublications(
-  connection: Pick<McplServerConnection, 'on' | 'ready'>,
-  callTool: (tool: string, input: Fields) => Promise<string>,
-  listTools: () => Promise<unknown>,
+  okfy: PublicationProcess,
   journalOf: PublicationJournalSource,
   ledgerBeforeWrite: LedgerBeforeWrite = async () => null,
   clonesLeft: () => boolean = () => false,
   prepareScratch: () => void = () => {},
-): { openPlan(planId: string, input: Fields): Promise<PublicationPlan>; ledgerBeforePublication: LedgerBeforeWrite; client: PublicationClient } {
-  const supported = async () => okfyTakesPublication(await listTools());
-  /** The one plan of this connection that may still be published. */
+): {
+  openPlan(planId: string, input: Fields): Promise<PublicationPlan>; ledgerBeforePublication: LedgerBeforeWrite; client: PublicationClient;
+  owner: Required<Omit<OkfyProcessOwner, 'starting'>>;
+} {
+  const supported = async () => okfyTakesPublication(await okfy.tools());
+  /** The one plan of this client that may still be published. */
   let current: PublicationPlan | null = null;
   /** The attempts this client was given; an intent for any other is not stored. */
   const mine = new Set<string>();
   let lost = false;
-  connection.on('close', () => { lost = true; });
   const answer = (params: unknown): Fields => {
     const said = fields(params);
     const journal = journalOf();
@@ -336,25 +344,41 @@ export function linkPublications(
     journal.record(attempt, intent);
     return { stored: true };
   };
-  connection.on('host-command', (params: unknown, responder?: {
-    respond(result: unknown): void; respondError(code: number, message: string): void;
-  }) => {
-    if (!responder) return;
-    let result: Fields;
-    try {
-      result = answer(params);
-    } catch {
-      return responder.respondError(-32000, 'refused: nothing was stored for this');
-    }
-    responder.respond(result);
-  });
-  connection.ready();
+  const owner: Required<Omit<OkfyProcessOwner, 'starting'>> = {
+    started(connection) {
+      connection.on('host-command', (params: unknown, responder?: {
+        respond(result: unknown): void; respondError(code: number, message: string): void;
+      }) => {
+        if (!responder) return;
+        let result: Fields;
+        try {
+          result = answer(params);
+        } catch {
+          return responder.respondError(-32000, 'refused: nothing was stored for this');
+        }
+        responder.respond(result);
+      });
+      connection.ready();
+    },
+    // A plan lives in the process that opened it.
+    needed: () => current?.open === true,
+    failed: () => { lost = true; },
+  };
 
   const ledgerBeforePublication = () => ledgerBeforeWrite().catch(() => 'ledger-unknown');
-  const plansOn = { call: callTool, journal: journalOf, lost: () => { lost = true; } };
+  const plansOn = {
+    call: async (tool: string, input: Fields) => {
+      // To open a plan changes nothing: it is asked again where the process ended first. All that follows is of the process that has the plan.
+      if (tool === PLAN_BEGIN_TOOL) return okfy.read(tool, input);
+      if (!okfy.alive()) throw new Error('OKFy stopped');
+      return okfy.call(tool, input);
+    },
+    journal: journalOf, lost: () => { lost = true; },
+  };
   /** Its plan has OKFy's review lock: whatever else of this client needs the lock, or a plan, waits for it. */
   let cleaning: Promise<void> | undefined;
-  const callLocked = async (tool: string, input: Fields) => { await cleaning; return callTool(tool, input); };
+  const callLocked = async (tool: string, input: Fields) => { await cleaning; return okfy.call(tool, input); };
+  const readLocked = async (tool: string, input: Fields) => { await cleaning; return okfy.read(tool, input); };
   const removeLeftClones = async (): Promise<void> => {
     try {
       if (!clonesLeft() || !await supported()) return;
@@ -389,14 +413,15 @@ export function linkPublications(
   return {
     openPlan,
     ledgerBeforePublication,
+    owner,
     client: {
       removeLeftClones: () => cleaning ??= removeLeftClones(),
       supported,
       lost: () => lost,
       recover: async intent => JSON.parse(await callLocked(PUBLICATION_RECOVER_TOOL, { intent })) as unknown,
-      status: async intent => JSON.parse(await callLocked(PUBLICATION_STATUS_TOOL, { intent })) as unknown,
+      status: async intent => JSON.parse(await readLocked(PUBLICATION_STATUS_TOOL, { intent })) as unknown,
       rebase: async (epoch, main) => { await callLocked(PUBLICATION_REBASE_TOOL, { epoch, main }); },
-      ledger: async () => readPublicationLedger(JSON.parse(await callLocked(PUBLICATION_LEDGER_TOOL, {}))),
+      ledger: async () => readPublicationLedger(JSON.parse(await readLocked(PUBLICATION_LEDGER_TOOL, {}))),
       reconcile: async expected => {
         let answer: string;
         try {

@@ -2,8 +2,9 @@ import { randomUUID } from 'node:crypto';
 import { closeSync, constants, fchmodSync, fstatSync, lstatSync, mkdirSync, openSync, readdirSync, realpathSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, sep } from 'node:path';
-import { McplServerConnection, McplUnreapedLaunchError, type McplServerConfig } from '@animalabs/agent-framework';
+import type { McplServerConfig } from '@animalabs/agent-framework';
 import { noteId, notesQuery } from './notes-scope.js';
+import { OkfyNoAnswerError, OkfyProcess } from './okfy-process.js';
 import {
   ledgerStandsText, linkPublications, PUBLICATION_SCRATCH_ENV, type LedgerBeforeWrite, type PublicationClient, type PublicationJournalSource,
 } from './publication-link.js';
@@ -844,7 +845,7 @@ export interface ReviewMemory {
   /** With `publications` only: the one way to change anything. `origin`, `structured`: as for `write`. Throws OkfyWriteRefusedError. */
   openPlan?(planId: string, origin?: ReviewWriteOrigin, structured?: boolean): Promise<ReviewWritePlan>;
   /**
-   * Close the client. Must resolve only once its OKFy process is confirmed
+   * Close the client. Must resolve only once every OKFy process it started is confirmed
    * exited, and reject otherwise: reconciliation takes a resolved close as
    * proof that no writer of this client can still commit.
    */
@@ -854,14 +855,15 @@ export interface ReviewMemory {
 /** This client is owned by the review module, never registered in AF's
  * connector registry. It is not reachable by tool name (or a caller claim).
  * The closure only lends the bounded operations of the review runner.
+ * Opening it starts nothing: OKFy runs while the Review reads or publishes (okfy-process.ts), and is ended when idle.
  * `publications`: write only by Git refs, one plan at a time. */
-export async function openReviewMemory(config: McplServerConfig, publications?: ReviewPublications): Promise<ReviewMemory> {
-  if (!publications) return connectReviewMemory(config);
+export async function openReviewMemory(config: McplServerConfig, publications?: ReviewPublications, idleMs?: number): Promise<ReviewMemory> {
+  if (!publications) return reviewMemoryOver(config, publications, idleMs);
   const { scratch } = publications;
   preparePublicationScratch(scratch);
-  return connectReviewMemory({
+  return reviewMemoryOver({
     ...config, allowHostCommands: true, env: { ...config.env, [PUBLICATION_SCRATCH_ENV]: scratch },
-  }, publications);
+  }, publications, idleMs);
 }
 
 /**
@@ -931,32 +933,42 @@ export interface ReviewPublications {
   ledgerBeforeWrite?: LedgerBeforeWrite;
 }
 
-async function connectReviewMemory(config: McplServerConfig, publications?: ReviewPublications): Promise<ReviewMemory> {
-  let connection: McplServerConnection;
-  try {
-    connection = await McplServerConnection.connect(config, { version: '0.5.0' });
-  } catch (error) {
-    if (error instanceof McplUnreapedLaunchError) await error.connection.close();
-    throw error;
-  }
-  const callAny = async (tool: string, input: Record<string, unknown>): Promise<string> => {
-    const result = await connection.sendToolsCall(tool, input);
+/** The reads among OKFy's tools. One of an open plan is of the clone in its own process, and is asked of no other. */
+const OKFY_READS: ReadonlySet<string> = new Set(['okfy_query', 'okfy_show', 'okfy_overview', 'okfy_links']);
+
+function reviewMemoryOver(config: McplServerConfig, publications: ReviewPublications | undefined, idleMs: number | undefined): ReviewMemory {
+  const said = (result: Awaited<ReturnType<OkfyProcess['read']>>): string => {
     if (result.isError || result.content[0]?.type !== 'text' || typeof result.content[0].text !== 'string') {
       throw new Error('Review OKFy MCP call failed');
     }
     return result.content[0].text;
   };
-  const callTool: CallTool = callAny;
+  const read = async (tool: string, input: Record<string, unknown>) => said(await okfy.read(tool, input));
+  const call = async (tool: string, input: Record<string, unknown>) => said(await okfy.call(tool, input).catch((err: unknown) => {
+    throw err instanceof OkfyNoAnswerError ? new OkfyWriteRefusedError(String(input.operation_id ?? input.plan_id), `${err.message}; nothing was sent`) : err;
+  }));
   // One `tools/list` per client, once it was answered; one that failed is asked again.
   let tools: Promise<unknown> | undefined;
-  const listTools = () => tools ??= connection.sendToolsList().then(list => list.tools as unknown, (error: unknown) => {
+  const listTools = () => tools ??= okfy.tools().catch((error: unknown) => {
     tools = undefined;
     throw error;
   });
   // With publications there is no other way to write: an OKFy without them is refused, never written to directly.
-  const link = publications && linkPublications(connection, callAny,
-    listTools, publications.journal, publications.ledgerBeforeWrite, () => clonesLeft(publications.scratch),
+  const link = publications && linkPublications({ read, call, tools: listTools, alive: () => okfy.alive },
+    publications.journal, publications.ledgerBeforeWrite, () => clonesLeft(publications.scratch),
     () => preparePublicationScratch(publications.scratch));
+  const okfy = new OkfyProcess(config, publications && {
+    ...link!.owner,
+    // OKFy does not start without its private directory, which whoever cleans the temporary directory may have taken since the last start.
+    starting() {
+      try {
+        preparePublicationScratch(publications.scratch);
+      } catch (err) {
+        throw new OkfyNoAnswerError(`OKFy was not started: ${err instanceof Error ? err.message : String(err)}`, { cause: err });
+      }
+    },
+  }, idleMs);
+  const callTool: CallTool = (tool, input) => (OKFY_READS.has(tool) ? read : call)(tool, input);
   const callWrite: CallTool = link
     ? async (_tool, input) => { throw new OkfyWriteRefusedError(String(input.operation_id), 'over Git publication a change is a step of a plan; nothing was sent'); }
     : callTool;
@@ -987,6 +999,6 @@ async function connectReviewMemory(config: McplServerConfig, publications?: Revi
       .then(list => okfyTakesMove(list)),
     moveBases: (id, base, destination, writtenFirst) => moveBases(callTool, id, base, destination, writtenFirst),
     move: (id, bases, operationId, destination) => moveMemory(callWrite, id, bases, operationId, destination),
-    close: () => connection.close(),
+    close: () => okfy.close(),
   };
 }

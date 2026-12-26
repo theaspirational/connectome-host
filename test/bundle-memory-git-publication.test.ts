@@ -69,7 +69,7 @@ interface HostRun {
   look: { ahead: (() => Promise<unknown>) | null };
 }
 
-async function start(over: { env?: Record<string, string>; rows?: number; timeoutMs?: number; unlooked?: true } = {}): Promise<HostRun> {
+async function start(over: { env?: Record<string, string>; rows?: number; timeoutMs?: number; unlooked?: true; launcher?: string } = {}): Promise<HostRun> {
   const coordinator = new BundleMemoryCoordinator(resolveBundleMemoryConfig({
     bundlePath: bundle, dnaSha256: readDnaManifest(bundle).sha256, gitPublication: true }));
   const notices: string[] = [];
@@ -80,7 +80,8 @@ async function start(over: { env?: Record<string, string>; rows?: number; timeou
   for (let i = 0; i < (over.rows ?? 0); i++) store.appendJson('synthetic-message', { text: `row ${i}` });
   const look: HostRun['look'] = { ahead: null };
   coordinator.reviewOpener = () => openReviewMemory({
-    id: 'memory', command: PYTHON, args: ['-B', SERVER, 'serve', bundle], env: { ...env, ...over.env }, requestTimeoutMs: over.timeoutMs ?? 30_000,
+    id: 'memory', command: over.launcher ?? PYTHON, args: over.launcher ? ['serve', bundle] : ['-B', SERVER, 'serve', bundle],
+    env: { ...env, ...over.env }, requestTimeoutMs: over.timeoutMs ?? 30_000,
   }, { journal: () => coordinator.publications, scratch: join(root, 'scratch'), ledgerBeforeWrite: async () => {
     const { ahead } = look;
     look.ahead = null;
@@ -234,6 +235,26 @@ describe.skipIf(!HAS_OKFY)('gitPublication: a write', () => {
     expect(h.notices.join('\n')).toContain('bundle-publication-held: Memory Review writes stay stopped (adapter-unsupported)');
     expect(h.coordinator.hasUnreconciledWrite()).toBe(true);
     expect(h.coordinator.isOrdinaryTurnsPaused()).toBe(false);
+  }, 60_000);
+
+  test('an OKFy that cannot be started, at the start and later: Review waits and says so, turns go on, and both end by themselves', async () => {
+    const launcher = join(root, 'okfy');
+    const there = () => writeFileSync(launcher, `#!/bin/sh\nexec '${PYTHON}' -B '${SERVER}' "$@"\n`, { mode: 0o700 });
+    const h = await start({ launcher, unlooked: true });
+    await h.strategy.releasePublications();
+    expect(h.notices.join('\n')).toContain('bundle-publication-held: Memory Review writes stay stopped (adapter-unknown)');
+    expect([h.coordinator.hasUnreconciledWrite(), h.coordinator.isOrdinaryTurnsPaused()]).toEqual([true, false]);
+    there();
+    await nextLook(h);
+    expect(h.coordinator.hasUnreconciledWrite()).toBe(false);
+    expect((await reviewWrite(h, NOTE, page('Thursdays.'))).effect).toBe('landed');
+    // Away after its process ended for being idle, or was killed: nothing is sent, and nothing is held for it.
+    rmSync(launcher);
+    await h.coordinator.closeReviewWriter();
+    await h.coordinator.reopenReviewWriter();
+    expect(await reviewWrite(h, 'notes/room', page('North room.'))).toMatchObject({ effect: 'refused', reason: expect.stringContaining('nothing was sent') });
+    there();
+    expect((await laterWrite(h)).effect).toBe('landed');
   }, 60_000);
 
   test('a refusal by OKFy is final and leaves no hold; a page somebody edits is not touched', async () => {
@@ -1466,8 +1487,9 @@ describe.skipIf(!HAS_OKFY)('gitPublication: looked at again by the framework\'s 
   }
   type Booted = Awaited<ReturnType<typeof boot>>;
 
+  /** Long enough for a start of OKFy on a busy machine as well. */
   async function until(done: () => boolean, each: () => void = () => {}) {
-    for (let i = 0; i < 800; i++) {
+    for (let i = 0; i < 2_000; i++) {
       if (done()) return;
       each();
       await Bun.sleep(10);

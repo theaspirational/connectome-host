@@ -164,6 +164,8 @@ async function boot(nativeReview: Record<string, unknown> = {}) {
     record(attempt, value);
     if (!outcome) once('intent');
   };
+  // OKFy has started, on the directory as it is, before a case does something to it.
+  await coordinator.releasePublications?.();
   fw.start();
   const say = async (content: string, each?: () => void) => {
     const before = adapter.ordinary;
