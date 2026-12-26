@@ -107,7 +107,7 @@ import {
   LATE_BUDGET_UNKNOWN, LATE_REVIEW_ASSISTANT_PARTICIPANT, lateFoldComplete, lateRouteWindowTokens, resolveLateCeiling,
 } from './late-budget.js';
 import type { GapHistory } from './bundle-store.js';
-import { gapDueAt, gapHeld, gapRetriesSpent, gapRetryFreeAt, newGapAccount, type V1GapHeld, type V1GapRetryReason } from './gap-retry.js';
+import { CLOCK_JUMP_MS, gapDueAt, gapFailed, gapHeld, newGapAccount, type V1GapHeld, type V1GapRetryReason } from './gap-retry.js';
 import {
   computeReviewPrefixDigest,
   storedRowsDigest,
@@ -1294,16 +1294,11 @@ export class BundleMemoryStrategy implements ContextStrategy {
       if (timelineTypeFault(declared) !== null) throw new TimelineTypeUndeclaredError();
     }
     // A Chronicle with no memory state at all, over a bundle that was published to: refused before anything is stored in it.
-    if (this.config.gitPublication && !ctx.store.listStates().some(s => s.id.endsWith(memoryStateId('')))) {
-      const lost = lostConversation(this.coordinator.store);
-      if (lost !== null) throw new Error(lost);
-    }
-    let alreadyRegistered = false;
+    if (this.config.gitPublication && !ctx.store.listStates().some(s => s.id.endsWith(memoryStateId('')))) this.refuseLostConversation();
     try {
       ctx.store.registerState({ id: this.stateId, strategy: 'snapshot' });
     } catch (err) {
-      if (!(err instanceof Error && err.message === `State already exists: ${this.stateId}`)) throw err;
-      alreadyRegistered = true;
+      if (!stateExists(err)) throw err;
     }
     this.timelineId = `${ctx.namespace}/bundle-memory:v1-timeline`;
     this.v1TimelineOff = false;
@@ -1320,7 +1315,7 @@ export class BundleMemoryStrategy implements ContextStrategy {
       try {
         ctx.store.registerState({ id: this.timelineId, strategy: 'append_log' });
       } catch (err) {
-        if (!(err instanceof Error && err.message === `State already exists: ${this.timelineId}`)) {
+        if (!stateExists(err)) {
           this.v1TimelineOff = true;
           console.warn('[bundle-memory] v1 timeline is off for this process: its state could not be registered');
         }
@@ -1336,11 +1331,11 @@ export class BundleMemoryStrategy implements ContextStrategy {
         ctx.store.registerState({ id: this.idleScanId, strategy: 'snapshot' });
         this.idleScanStored = true;
       } catch (err) {
-        if (err instanceof Error && err.message === `State already exists: ${this.idleScanId}`) this.idleScanStored = true;
+        if (stateExists(err)) this.idleScanStored = true;
         else console.warn('[bundle-memory] idle scan cursor is kept in this process only: its state could not be registered');
       }
     }
-    this.loadState(dna, alreadyRegistered);
+    this.loadState(dna);
     this.flushV1Timeline();
     this.restoreV1Pressure();
     this.coordinator.bindRolloverPredictor(() => this.willRolloverOnNextSelect());
@@ -1357,6 +1352,21 @@ export class BundleMemoryStrategy implements ContextStrategy {
       // With no Review client yet, the module asks once it has opened one.
       if (this.coordinator.reviewMemory) void this.releasePublications();
     }
+  }
+
+  /**
+   * Whether a wait until `until`, set by this Host's clock and never longer than `longest`, still goes on. One that lies
+   * further ahead was set before the clock was put back (CLOCK_JUMP_MS): it is over, not `longest` longer.
+   */
+  private v1Waits(until: number, longest: number): boolean {
+    const left = until - this.now();
+    return left > 0 && left <= longest + CLOCK_JUMP_MS;
+  }
+
+  /** The time since `at`. One ahead of a clock that was put back is long past (CLOCK_JUMP_MS). */
+  private v1Since(at: number): number {
+    const passed = this.now() - at;
+    return passed >= 0 ? passed : passed >= -CLOCK_JUMP_MS ? 0 : Number.POSITIVE_INFINITY;
   }
 
   detach(): void {
@@ -1476,7 +1486,7 @@ export class BundleMemoryStrategy implements ContextStrategy {
    */
   private v1HandoffWakeDue(): boolean {
     const wake = this.v1HandoffWakeOwed();
-    if (!wake || wake.asked >= V1_HANDOFF_WAKE_MAX_ASKS || this.now() < this.v1HandoffWakeNotBefore) return false;
+    if (!wake || wake.asked >= V1_HANDOFF_WAKE_MAX_ASKS || this.v1Waits(this.v1HandoffWakeNotBefore, V1_HANDOFF_WAKE_PAUSE_MS)) return false;
     let tail: Sequence | undefined;
     try {
       tail = this.v1StoredTail();
@@ -1568,6 +1578,9 @@ export class BundleMemoryStrategy implements ContextStrategy {
     if (owed && owed.throughSequence >= this.state.anchor) this.v1WindowBoundary = owed.throughSequence;
     const saved = this.state.v1Pressure;
     if (!saved) return;
+    // The window moved past B already, or opened with turns through B (v1CarriedThrough): the episode is over, and the
+    // admission of the next start decides anew. A crash can fall between that move and the save of the end.
+    if (saved.moveThrough === undefined && saved.boundary !== null && this.v1OpensAt() > saved.boundary) return this.saveV1Pressure();
     // Restore confirmed effects only when persisted. A new episode saves zero
     // counts at its start, so a record without them is either legacy or one
     // whose counts a non-pressure credit invalidated (which does not raise
@@ -1576,13 +1589,11 @@ export class BundleMemoryStrategy implements ContextStrategy {
     const confirmedEffects: PersistedV1ConfirmedEffects | undefined = saved.confirmedEffects
       ? { ...saved.confirmedEffects }
       : undefined;
-    // The window moved already and kept turns through B (v1CarriedThrough): its first start decides, and nothing is moved again.
-    const moved = saved.moveThrough === undefined && saved.boundary !== null && (this.state.v1CarriedThrough ?? -1) >= saved.boundary;
     this.admissionPressure = {
       actual: saved.actualTokens, cap: saved.capTokens, limit: saved.limitTokens, attempts: saved.attempts,
       boundary: saved.boundary, startedAt: saved.startedAt,
-      recompile: saved.moveThrough !== undefined || moved, reheld: false, recovering: false,
-      ...(saved.moveThrough !== undefined || moved ? { settled: 'credited' as const } : {}),
+      recompile: saved.moveThrough !== undefined, reheld: false, recovering: false,
+      ...(saved.moveThrough !== undefined ? { settled: 'credited' as const } : {}),
       ...(confirmedEffects ? { confirmedEffects } : {}),
     };
     if (saved.moveThrough !== undefined) {
@@ -1886,6 +1897,10 @@ export class BundleMemoryStrategy implements ContextStrategy {
     } else if (this.coordinator.isOrdinaryTurnsPaused()) {
       return { ok: false };
     }
+    // A Review credited this window and the next one can open: the next ordinary start opens it. Another Review
+    // of it would read the same window again, hold that start, and take the place of the record it opens with.
+    if (!forced && this.v1Auto && this.v1WindowBoundary !== null && !this.admissionPressureStands() && usableBudget !== null &&
+        this.v1NextWindowStart(ctx.messageStore, activeMessages, usableBudget) !== null) return { ok: false };
     const creditLimit = this.v1CreditLimit();
     const { reviewableMessages, maxSafeSequence } = findReviewableFrontier(
       activeMessages,
@@ -2000,7 +2015,7 @@ export class BundleMemoryStrategy implements ContextStrategy {
   private nativeIdleElapsed(): boolean {
     const idle = this.config.nativeReview.idleDelayMs;
     return idle !== undefined && !this.config.nativeReview.pilotItinerary &&
-      this.lastActivityAt !== null && this.now() - this.lastActivityAt >= idle;
+      this.lastActivityAt !== null && this.v1Since(this.lastActivityAt) >= idle;
   }
 
   /**
@@ -2017,7 +2032,7 @@ export class BundleMemoryStrategy implements ContextStrategy {
     const call = this.v1LastOrdinaryCall;
     if (!call || call.anchor !== this.state.anchor || call.branch !== (this.branch ?? '')) return 'cache-ttl-no-request';
     if (call.ttlStartUsed) return 'cache-ttl-used';
-    const elapsed = this.now() - call.at;
+    const elapsed = this.v1Since(call.at);
     if (elapsed < ttl - margin) return 'cache-ttl-pending';
     if (elapsed >= ttl) return 'cache-ttl-passed';
     return this.v1InputWaiting(call, 'cache TTL') ? 'cache-ttl-input-waiting' : 'cache-ttl-due';
@@ -2032,12 +2047,11 @@ export class BundleMemoryStrategy implements ContextStrategy {
   private v1QuietStartDue(): boolean {
     const quiet = this.config.nativeReview.v1IdleReview?.quiet;
     if (!quiet || this.lastActivityAt === null) return false;
-    const now = this.now();
-    if (now - this.lastActivityAt < quiet.afterMs) return false;
-    if (this.v1LastQuietStartAt !== null && now - this.v1LastQuietStartAt < quiet.minIntervalMs) return false;
+    if (this.v1Since(this.lastActivityAt) < quiet.afterMs) return false;
+    if (this.v1LastQuietStartAt !== null && this.v1Since(this.v1LastQuietStartAt) < quiet.minIntervalMs) return false;
     if (quiet.hours) {
       const [from, to] = quiet.hours;
-      const hour = new Date(now).getHours();
+      const hour = new Date(this.now()).getHours();
       if (from < to ? hour < from || hour >= to : hour < from && hour >= to) return false;
     }
     return true;
@@ -2061,9 +2075,8 @@ export class BundleMemoryStrategy implements ContextStrategy {
     if (limit === null) return false;
     const call = this.v1LastOrdinaryCall;
     if (!call || call.anchor !== this.state.anchor || call.branch !== (this.branch ?? '') || call.ttlStartUsed) return false;
-    const now = this.now();
     // Quiet since the answer ended; the cache estimate still runs from the start of its request.
-    if (now - call.answeredAt < idle || now - call.at >= ttl) return false;
+    if (this.v1Since(call.answeredAt) < idle || this.v1Since(call.at) >= ttl) return false;
     if (measuredTokens < Math.ceil(limit * fraction)) return false;
     return !this.v1InputWaiting(call, 'early');
   }
@@ -2084,7 +2097,7 @@ export class BundleMemoryStrategy implements ContextStrategy {
     if (!call || call.anchor !== this.state.anchor || call.branch !== (this.branch ?? '') || this.v1WindowBoundary !== null) return false;
     const failed = this.v1PressureFailed;
     if (failed?.anchor === this.state.anchor &&
-        (failed.count >= this.v1PressureMaxAttempts || this.now() < failed.notBefore)) return false;
+        (failed.count >= this.v1PressureMaxAttempts || this.v1Waits(failed.notBefore, NATIVE_DECLINE_RETRY_MAX_MS))) return false;
     return !this.v1InputWaiting(call, 'context');
   }
 
@@ -2318,7 +2331,7 @@ export class BundleMemoryStrategy implements ContextStrategy {
    */
   private nativeAssessmentDue(assessmentKey: string): boolean {
     if (assessmentKey !== this.lastNativeAssessedKey) return true;
-    if (this.nativeDeclineRetryAt !== null && this.now() >= this.nativeDeclineRetryAt) return true;
+    if (this.nativeDeclineRetryAt !== null && !this.v1Waits(this.nativeDeclineRetryAt, NATIVE_DECLINE_RETRY_MAX_MS)) return true;
     if (this.lastNativeAssessment?.reason !== 'below-start-threshold') return false;
     // v1AutoStart: the idle start begins only inside the operator's cache TTL
     // margin; otherwise the same backlog below the context start is not
@@ -2388,6 +2401,14 @@ export class BundleMemoryStrategy implements ContextStrategy {
       }
     }
     return units[last]!.endSeq;
+  }
+
+  /**
+   * v1CarryTurnsPercent: a boundary among the turns the window kept is their end. AF's own row after the last reply
+   * (its delivery receipt) is one of them, and the Timeline record that covers them ends there.
+   */
+  private v1PastKept(boundary: Sequence | null): Sequence | null {
+    return boundary === null ? null : Math.max(boundary, this.state.v1CarriedThrough ?? boundary);
   }
 
   /** The episode cannot move the window: the turn stays held, and the specific reason is reported once. */
@@ -2870,9 +2891,8 @@ export class BundleMemoryStrategy implements ContextStrategy {
   private v1RecoveryAttempt(stretch: OutstandingStretch): { attempts: number; notBefore: number } {
     const saved = this.state.v1Recovery?.tries?.find((one) => one.throughSequence === stretch.throughSequence);
     if (!saved) return { attempts: 0, notBefore: 0 };
-    // A pause is never longer than the longest one: a clock that was set back does not make it so.
-    const notBefore = Math.min(saved.notBefore, this.now() + V1_RECOVERY_PAUSE_MAX_MS);
-    return { attempts: saved.beforeWindow === stretch.beforeWindow ? saved.attempts : 0, notBefore };
+    return { attempts: saved.beforeWindow === stretch.beforeWindow ? saved.attempts : 0,
+      notBefore: this.v1Waits(saved.notBefore, V1_RECOVERY_PAUSE_MAX_MS) ? saved.notBefore : 0 };
   }
 
   private v1RecoveryStanding(stretch: OutstandingStretch): V1RecoveryStanding {
@@ -2888,14 +2908,10 @@ export class BundleMemoryStrategy implements ContextStrategy {
     }
     if (this.v1LateRouteOff) return 'route-unavailable';
     // A long retry goes by the gap's own account, not by the tries of a window.
-    if (gap?.long) return this.v1GapAsleep(gap.dueAt) ? 'waiting' : 'due';
+    if (gap?.long) return gap.dueAt > this.now() ? 'waiting' : 'due';
     const { attempts, notBefore } = this.v1RecoveryAttempt(stretch);
     if (attempts >= V1_RECOVERY_ATTEMPTS) return 'attempts-used';
     return this.now() < notBefore ? 'waiting' : 'due';
-  }
-
-  private v1GapAsleep(dueAt: number): boolean {
-    return dueAt > this.now() || gapRetriesSpent(this.state.v1Recovery?.gaps ?? [], this.now());
   }
 
   /**
@@ -2916,10 +2932,8 @@ export class BundleMemoryStrategy implements ContextStrategy {
    * accounts for.
    */
   private v1WindowWaits(ctx: StrategyContext, chain: readonly OutstandingStretch[]): boolean {
-    // A later gap is taken only while the timeline can take its Review (v1LateGapDue).
-    const later = !this.v1TimelineOff && !this.v1TimelineFault && !this.state.v1Timeline?.skipped;
     return chain.some((stretch, i) => stretch.blocked === 'unaccounted' ||
-      ((i === 0 || (later && stretch.need === 'review')) && this.v1RecoveryHolds(this.v1InWindow(ctx, stretch))));
+      ((i === 0 || (!this.v1TimelineOff && stretch.need === 'review')) && this.v1RecoveryHolds(this.v1InWindow(ctx, stretch))));
   }
 
   /** What precedes `before` where the record is missing and nothing waits for it any more; null while something does. */
@@ -2952,7 +2966,7 @@ export class BundleMemoryStrategy implements ContextStrategy {
   private v1RecoveryDelay(stretch: OutstandingStretch): { dueAt?: number } {
     const gap = stretch.need === 'review' ? this.v1GapRetryOf(stretch.throughSequence) : undefined;
     if (!gap || gap.held || !gap.long || gap.refused()) return {};
-    return { dueAt: Math.max(gap.dueAt, gapRetryFreeAt(this.state.v1Recovery?.gaps ?? [], this.now())) };
+    return { dueAt: gap.dueAt };
   }
 
   /** Saves the account of the recovery alone. False: it could not be saved, and the state is as before. */
@@ -3425,7 +3439,7 @@ export class BundleMemoryStrategy implements ContextStrategy {
     // kept (v1CarriedThrough), that credit is announced already.
     if (this.state.reviewedThroughSequence >= boundary)
       return this.settleV1Pressure(pressure, undefined, boundary > (this.state.v1CarriedThrough ?? -1));
-    if (this.nativeDeclineRetryAt !== null && this.now() < this.nativeDeclineRetryAt) return;
+    if (this.nativeDeclineRetryAt !== null && this.v1Waits(this.nativeDeclineRetryAt, NATIVE_DECLINE_RETRY_MAX_MS)) return;
 
     const maxAttempts = this.v1PressureMaxAttempts;
     if (pressure.attempts >= maxAttempts) {
@@ -4384,7 +4398,7 @@ export class BundleMemoryStrategy implements ContextStrategy {
       const now = this.now();
       const key = [pressure.attempts, pressure.settled ?? '', pressure.stop ?? '', pressure.boundary ?? '',
         this.state.anchor, this.state.reviewedThroughSequence].join('|');
-      const paused = pressure.quietLookAt !== undefined && now - pressure.quietLookAt > V1_PRESSURE_STALL_LOOK_MS;
+      const paused = pressure.quietLookAt !== undefined && this.v1Since(pressure.quietLookAt) > V1_PRESSURE_STALL_LOOK_MS;
       pressure.quietLookAt = now;
       if (pressure.quietKey !== key || pressure.quietSince === undefined || paused) {
         pressure.quietKey = key;
@@ -4403,7 +4417,7 @@ export class BundleMemoryStrategy implements ContextStrategy {
         : this.nativeAssessmentOwner ? 'assessment-busy'
         : this.coordinator.isHostQuiesced() ? 'host-quiesced'
         : alive ? 'turn-alive'
-        : this.nativeDeclineRetryAt !== null && now < this.nativeDeclineRetryAt ? 'retry-wait'
+        : this.nativeDeclineRetryAt !== null && this.v1Waits(this.nativeDeclineRetryAt, NATIVE_DECLINE_RETRY_MAX_MS) ? 'retry-wait'
         : 'no-progress';
       pressure.stall = cause;
       const waitedMinutes = Math.floor((now - pressure.quietSince) / 60_000);
@@ -4628,7 +4642,7 @@ export class BundleMemoryStrategy implements ContextStrategy {
           // window kept though a Review credited them (v1CarriedThrough) go
           // first: past them the window moves without another Review.
           episode.settled = undefined;
-          episode.boundary = this.v1HeldBoundary();
+          episode.boundary = this.v1PastKept(this.v1HeldBoundary());
           if (episode.boundary !== null && episode.boundary <= this.state.reviewedThroughSequence &&
               this.state.v1CarriedThrough === undefined) episode.boundary = null;
         }
@@ -4639,7 +4653,7 @@ export class BundleMemoryStrategy implements ContextStrategy {
       return;
     }
     this.admissionPressure = {
-      actual, cap, limit, attempts: 0, boundary: this.v1HeldBoundary(), startedAt: new Date(this.now()).toISOString(),
+      actual, cap, limit, attempts: 0, boundary: this.v1PastKept(this.v1HeldBoundary()), startedAt: new Date(this.now()).toISOString(),
       recompile: false, reheld: false, recovering: false, parkedHere: true, ...(basis ? { basis } : {}),
       confirmedEffects: { creditedPasses: 0, notesCreated: 0, notesUpdated: 0, coreCreated: 0, coreUpdated: 0 },
     };
@@ -4893,7 +4907,8 @@ export class BundleMemoryStrategy implements ContextStrategy {
    */
   private v1GapHeldBy(account: PersistedV1GapRetry | undefined, late: readonly V1TimelineCredited[], reason?: V1GapReason): V1GapHeld | null {
     const wrote = late.some((entry) => entry.writes.some((write) => timelinePageOf([{ path: write.path, mode: 'create' }]) === undefined));
-    return gapHeld(account) ?? (wrote ? 'notes-written' : !account && reason === 'write-unconfirmed' ? 'write-unknown' : null);
+    const sent = account !== undefined && this.state.v1Recovery?.wrote?.includes(account.throughSequence);
+    return gapHeld(account, sent) ?? (wrote ? 'notes-written' : !account && reason === 'write-unconfirmed' ? 'write-unknown' : null);
   }
 
   /**
@@ -4924,8 +4939,9 @@ export class BundleMemoryStrategy implements ContextStrategy {
   private v1GapRefusal(gap: V1OpenGap, long: boolean, fresh = false): V1GapHeld | null {
     const history = this.v1GapHistory(gap, fresh);
     if (history === 'ahead') return 'history-ahead';
-    return history === 'clean' ||
-      ((history === 'unanchored' || history === 'no-repository') && !long && this.v1GapAccount(gap.throughSequence) !== undefined)
+    const known = this.v1GapAccount(gap.throughSequence) !== undefined;
+    return history === 'clean' || (history === 'labelled' && known) ||
+      ((history === 'unanchored' || history === 'no-repository') && !long && known)
       ? null : 'history-unproven';
   }
 
@@ -4970,8 +4986,8 @@ export class BundleMemoryStrategy implements ContextStrategy {
     const short = account?.attempts === 0 && !this.v1LateTried.has(gap.throughSequence) &&
       (this.v1LateRequestFailures.has(gap.throughSequence) || this.v1LateConflicts.has(gap.throughSequence));
     const standing = account ?? this.v1LegacyAccount(gap, gap.late);
-    const long = standing.reason === 'no-effect' && !short;
-    return { held: this.v1GapHeldBy(account, gap.late, gap.reason), long, dueAt: short ? standing.at : gapDueAt(standing),
+    const long = gapFailed(standing) && !short;
+    return { held: this.v1GapHeldBy(account, gap.late, gap.reason), long, dueAt: gapDueAt(short ? { ...standing, reason: 'not-tried' } : standing, this.now()),
       refused: () => this.v1GapRefusal(gap, long) };
   }
 
@@ -5005,11 +5021,11 @@ export class BundleMemoryStrategy implements ContextStrategy {
     return this.v1OpenGaps().map((gap) => {
       const account = this.v1GapAccount(gap.throughSequence);
       const stand = this.v1GapRetry(gap);
-      const { long, dueAt } = stand;
+      const { dueAt } = stand;
       const held = stand.held ?? stand.refused();
       return { gap: gap.ordinal ?? null, ...(gap.ordinal === undefined ? { throughSequence: gap.throughSequence } : {}),
         attempts: account?.attempts ?? 0, reason: held ?? account?.reason ?? 'no-effect', held: held !== null,
-        ...(held === null ? { dueAt: long ? Math.max(dueAt, gapRetryFreeAt(this.state.v1Recovery?.gaps ?? [], this.now())) : dueAt } : {}) };
+        ...(held === null ? { dueAt } : {}) };
     });
   }
 
@@ -5191,9 +5207,9 @@ export class BundleMemoryStrategy implements ContextStrategy {
     this.assertStore();
     const prev = this.state;
     this.state = withWriteJournal(prev, journal ? structuredClone(journal) : null);
-    // nativeReview.v1Handoff: from the state write before its first write on, this gap is never taken again by itself.
+    // From the state write before its first write on, this gap is taken again only once nothing of that write is known to stand.
     const gap = this.v1LateGapThrough;
-    if (journal && gap !== null && this.v1Continuous && !prev.v1Recovery?.wrote?.includes(gap)) {
+    if (journal && gap !== null && !prev.v1Recovery?.wrote?.includes(gap)) {
       this.state = { ...this.state, v1Recovery: { ...prev.v1Recovery, wrote: [...(prev.v1Recovery?.wrote ?? []), gap] } };
     }
     try {
@@ -5665,6 +5681,7 @@ export class BundleMemoryStrategy implements ContextStrategy {
       next = this.withUnclearGap(next, Math.max(unclear ? journal.proposedThroughSequence : 0,
         this.openedBefore([...contradicted.keys()].filter(a => !planned.has(publications!.get(a)!.operationId)))));
     }
+    else if (ops.every(op => op.outcome === 'not-landed')) next = { ...next, ...this.v1PlanUndone(journal) };
     // One state write takes the plan off the record and credits it, so it can be credited once at most.
     const credit = contradicted.size === 0 ? this.publishedCredit(journal, evidence.landed, evidence.unchanged) : null;
     if (credit) next = this.withV1Timeline(next, [credit]);
@@ -6051,6 +6068,23 @@ export class BundleMemoryStrategy implements ContextStrategy {
     return result;
   }
 
+  /**
+   * The accounts of the recorded gaps that were held for this plan alone, once it is proven that nothing of it was
+   * written: each is a gap whose Review failed, and gets its long retries.
+   */
+  private v1PlanUndone(journal: ReviewWriteJournal): Pick<PersistedBundleStrategyState, 'v1Recovery'> {
+    const saved = this.state.v1Recovery;
+    const { fromSequence, throughSequence } = journal.origin ?? {};
+    if (!saved?.gaps || fromSequence === undefined || throughSequence === undefined) return {};
+    const others = this.v1UnplannedStretch();
+    const freed = new Set(this.v1OpenGaps().filter((gap) => overlaps(gap, { fromSequence, throughSequence }) &&
+      !others.some((rows) => overlaps(gap, rows))).map((gap) => gap.throughSequence));
+    return { v1Recovery: { ...saved,
+      gaps: saved.gaps.map((one) => (freed.has(one.throughSequence) && (one.reason === 'write-unknown' || one.reason === 'started')
+        ? { ...one, reason: 'no-effect' as const, at: this.now() } : one)),
+      ...(saved.wrote ? { wrote: saved.wrote.filter((through) => !freed.has(through)) } : {}) } };
+  }
+
   /** The state with the stretch of an unclear plan as a gap, as far as no credit or gap covers it already. */
   private withUnclearGap(state: PersistedBundleStrategyState, through: Sequence): PersistedBundleStrategyState {
     const handled = (state.v1Gaps ?? []).reduce((max, gap) => Math.max(max, gap.throughSequence), state.reviewedThroughSequence);
@@ -6172,7 +6206,7 @@ export class BundleMemoryStrategy implements ContextStrategy {
   private publicationLookDue(): boolean {
     if (!this.coordinator.publications || this.releasingPublications || this.reconcilingWriteHold ||
         this.activeReviewPromise || this.coordinator.isStopped()) return false;
-    return this.publicationRetry.at > 0 ? this.now() >= this.publicationRetry.at
+    return this.publicationRetry.at > 0 ? !this.v1Waits(this.publicationRetry.at, MAX_PUBLICATION_RETRY_MS)
       : this.coordinator.reviewMemory?.publications?.lost() === true;
   }
 
@@ -6180,7 +6214,7 @@ export class BundleMemoryStrategy implements ContextStrategy {
   private async replaceReviewClient(): Promise<boolean> {
     const now = this.now();
     const { at, delayMs } = this.publicationReopen;
-    if (now < at) return false;
+    if (this.v1Waits(at, MAX_PUBLICATION_RETRY_MS)) return false;
     const next = now - at > MAX_PUBLICATION_RETRY_MS ? PUBLICATION_RETRY_MS : Math.min(delayMs * 2, MAX_PUBLICATION_RETRY_MS);
     this.publicationReopen = { at: now + next, delayMs: next };
     try {
@@ -6242,7 +6276,7 @@ export class BundleMemoryStrategy implements ContextStrategy {
     if (repeats.count === 0) return false;
     if (repeats.count > MAX_PUBLICATION_REPEATS) return true;
     if (repeats.at === 0) repeats.at = this.now() + PUBLICATION_RETRY_MS * 2 ** (repeats.count - 1);
-    return this.now() < repeats.at;
+    return this.v1Waits(repeats.at, PUBLICATION_RETRY_MS * 2 ** (repeats.count - 1));
   }
 
   /** Null: nothing of a publication is held any more (or nothing can be done yet). Otherwise the code of what stands. */
@@ -6687,6 +6721,12 @@ export class BundleMemoryStrategy implements ContextStrategy {
       withdrawn: true,
     };
 
+    // v1Snapshot: a turn held for room waits for the pass, but no longer than a pass may hold one (v1HoldTimeoutMs).
+    // Asked before each round and read, not before the writes of a plan already decided. The held turn's own
+    // recovery then takes the window through B.
+    const heldTooLong = (): boolean => native?.snapshot === true && this.admissionPressure !== null &&
+      this.v1Since(Date.parse(this.admissionPressure.startedAt)) >= (this.config.nativeReview.v1HoldTimeoutMs ?? DEFAULT_V1_HOLD_TIMEOUT_MS);
+
     // Ordinary priority for the native pass. Checked before every new effect
     // the pass would start: each further model round, each private read call,
     // dispatching each write of a plan, and crediting a no-write outcome. An ordinary turn
@@ -6782,7 +6822,10 @@ export class BundleMemoryStrategy implements ContextStrategy {
       uncertainSequences: initialUncertain,
       writeOrigin: { trigger, ...(sourceFirst !== null ? { fromSequence: sourceFirst } : {}) },
       ...(this.config.nativeReview.v1TimelineFiles && !this.v1TimelineOff ? { timelineFile: { session: this.v1TimelineSession(), branch: this.branch ?? '' } } : {}),
-      revalidateBeforeRead: (maxSeq, digest) => revalidateNewEffect(maxSeq, digest),
+      revalidateBeforeRead: (maxSeq, digest) => heldTooLong()
+        ? { ok: false, reason: 'Native Memory Review withdrawn: a held turn has waited for it as long as a pass may hold one',
+            code: 'hold-ended', withdrawn: true }
+        : revalidateNewEffect(maxSeq, digest),
       ...(native ? {
         native,
         writeJournal: { save: (journal: ReviewWriteJournal | null) => this.saveReviewWriteJournal(withSource(journal)) },
@@ -7026,7 +7069,7 @@ export class BundleMemoryStrategy implements ContextStrategy {
     const since = this.now();
     while (this.coordinator.isTurnActiveOrParked()) {
       if (ended?.aborted || this.detached || this.storageFault || this.coordinator.isStopped() || this.coordinator.isHostQuiesced()) return;
-      if (this.now() - since >= V1_SNAPSHOT_TURN_WAIT_MAX_MS) return;
+      if (this.v1Since(since) >= V1_SNAPSHOT_TURN_WAIT_MAX_MS) return;
       await new Promise<void>((resolve) => setTimeout(resolve, V1_SNAPSHOT_TURN_POLL_MS));
     }
   }
@@ -7092,7 +7135,7 @@ export class BundleMemoryStrategy implements ContextStrategy {
     if (this.activeReviewPromise || this.detached || this.storageFault || !this.store) return null;
     if (this.coordinator.isStopped() || this.coordinator.isHostQuiesced() || this.coordinator.hasUnreconciledWrite()) return null;
     if (this.admissionPressure || !this.coordinator.config.readBeforeWrite.enabled) return null;
-    if (this.now() < this.v1LateNotBefore) return null;
+    if (this.v1Waits(this.v1LateNotBefore, V1_LATE_REQUEST_PAUSE_MS)) return null;
     try {
       const stretch = this.v1Outstanding(ctx);
       if (stretch && this.v1RecoveryHolds(stretch)) {
@@ -7118,21 +7161,25 @@ export class BundleMemoryStrategy implements ContextStrategy {
    * comes first.
    */
   private v1LateGapDue(ctx: StrategyContext, outstanding: OutstandingStretch | null): V1LateTarget | null {
-    if (this.v1TimelineOff || this.v1TimelineFault || this.state.v1Timeline?.skipped) return null;
+    // A timeline that cannot be written now is no reason to wait: the account closes the gap, and the entry is owed.
+    if (this.v1TimelineOff) return null;
     const cfg = this.config.nativeReview;
     const background = cfg.v1GapReview === true && cfg.v1Timeline === true;
     const now = this.now();
-    const spent = gapRetriesSpent(this.state.v1Recovery?.gaps ?? [], now);
     const holds = outstanding !== null && this.v1RecoveryHolds(outstanding);
     // With v1Handoff alone: what the recovery stands at, what follows it once it no longer waits, and tried gaps.
-    const recovers = (gap: V1OpenGap): boolean => this.v1GapAccount(gap.throughSequence)?.reason === 'no-effect' ||
+    const tried = (gap: V1OpenGap): boolean => {
+      const account = this.v1GapAccount(gap.throughSequence);
+      return account !== undefined && gapFailed(account);
+    };
+    const recovers = (gap: V1OpenGap): boolean => tried(gap) ||
       (outstanding !== null && (gap.throughSequence === outstanding.throughSequence || (!holds && gap.fromSequence > outstanding.fromSequence)));
     const open: Array<{ gap: V1OpenGap; dueAt: number; long: boolean }> = [];
     for (const gap of this.v1OpenGaps()) {
       if (!background && !recovers(gap)) continue;
       const { held, long, dueAt, refused } = this.v1GapRetry(gap);
       if (held !== null) this.v1SayGapHeld(this.v1GapName(gap), held);
-      else if (dueAt > now || (long && spent)) continue;
+      else if (dueAt > now) continue;
       else {
         const forbidden = refused();
         if (forbidden) this.v1SayGapHeld(this.v1GapName(gap), forbidden);
@@ -7324,7 +7371,7 @@ export class BundleMemoryStrategy implements ContextStrategy {
       estimateRequestTokens: (request) => measure(request).tokens,
       branch: { name: this.branch!, ...(typeof branchId === 'string' ? { id: branchId } : {}) },
       snapshot: true,
-      ...(opening.beside === true ? { deferredRound: (reason: PrivateRoundDeferral) => this.v1BesideDeferred(wait, reason) }
+      ...(opening.beside === true ? { deferredRound: (reason: PrivateRoundDeferralReason) => this.v1BesideDeferred(wait, reason) }
         : { beforeRound: () => this.v1SnapshotQuiet(ended) }),
       idleReview: cfg.v1IdleReview!,
       tidy: { tasks, ...(record !== undefined ? { record } : {}) },
@@ -8370,11 +8417,21 @@ export class BundleMemoryStrategy implements ContextStrategy {
     }));
   }
 
-  private loadState(dna: Extract<DnaVerificationResult, {ok: true}>, alreadyRegistered: boolean): void {
+  /** gitPublication: no conversation is begun over a bundle an earlier one published to. */
+  private refuseLostConversation(): void {
+    const lost = this.config.gitPublication ? lostConversation(this.coordinator.store) : null;
+    if (lost !== null) throw new Error(lost);
+  }
+
+  private loadState(dna: Extract<DnaVerificationResult, {ok: true}>): void {
     if (!this.store) return;
     const raw = this.store.getStateJson(this.stateId) as PersistedBundleStrategyState | null;
     if (raw === null || raw === undefined) {
-      if (alreadyRegistered) throw this.coordinator.packError('Missing stored memory state');
+      // Registered and never written: a first start that was cut in between. It is begun again here. Only what a written
+      // state leaves behind it (an entry of the timeline, a publication) says that one is lost.
+      if (this.config.nativeReview.v1Timeline && !this.v1TimelineOff && (this.store.getStateLen(this.timelineId) ?? 0) > 0)
+        throw this.coordinator.packError('Missing stored memory state');
+      this.refuseLostConversation();
       const core = this.coordinator.loadDiskCore(dna.text);
       this.state = defaultState(core, dna.sha256);
       this.persistState();
@@ -8693,6 +8750,9 @@ function withoutPassedV1WindowMove(
         ...(owed.entry === true ? { entry: true as const } : {}) } }
     : rest;
 }
+
+/** Chronicle's own word that a state is registered already. */
+const stateExists = (err: unknown): boolean => (err as { code?: unknown } | null)?.code === 'StateExists';
 
 const seqOk = (v: unknown, max: number): v is number => Number.isSafeInteger(v) && (v as number) >= 0 && (v as number) <= max;
 const countOk = (v: unknown): v is number => Number.isSafeInteger(v) && (v as number) >= 0;

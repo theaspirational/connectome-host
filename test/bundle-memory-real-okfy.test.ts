@@ -2,6 +2,7 @@ import { afterEach, describe, expect, test } from 'bun:test';
 import { spawnSync } from 'node:child_process';
 import { chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
+import { holdLateReviews } from './fixtures/hold-late-reviews.js';
 import { join, resolve } from 'node:path';
 
 const HOST_DIR = resolve(import.meta.dir, '..');
@@ -594,7 +595,7 @@ async function buildRealOkfyGapScene() {
   const clock = { now: Date.now() + 120_000 };
   const gate = { decline: false };
   const h = await openHarness(pack, clock, gate, storePath);
-  h.strategy.v1LateNotBefore = Number.MAX_SAFE_INTEGER;
+  holdLateReviews(h.strategy);
 
   // 1. Stretch 1: ordinary early Review writes `notes/meetings` via REAL OKFy -> anchor commit.
   await realWake(h, 'ONE: The weekly meeting starts on Mondays. ' + prose(31_000));
@@ -825,7 +826,7 @@ describe.skipIf(!OKFY_PYTHON)(`B3 gap retry with real OKFy (${SUPPORTS_GIT_PUBLI
     const { h, pack, clock, gap } = await buildRealOkfyGapScene();
 
     // Hold the existing timeline gap first, then store a clean unreviewed row SIX (after Stretch 3's seq) and record it only in v1Gaps.
-    h.strategy.v1LateNotBefore = Number.MAX_SAFE_INTEGER;
+    holdLateReviews(h.strategy);
     // First say promotes pending gen.1 on rollover (throwing Retry rollover under maxRetries:0), second wakes cleanly.
     await h.say('SIX: Harbor conference room B is booked for the weekly meeting.');
     const sixSeq = rowWith(h, 'SIX: ').sequence;
@@ -843,7 +844,7 @@ describe.skipIf(!OKFY_PYTHON)(`B3 gap retry with real OKFy (${SUPPORTS_GIT_PUBLI
       raw.v1Recovery = {
         ...(raw.v1Recovery ?? {}),
         gaps: (raw.v1Recovery?.gaps ?? []).map((one: any) =>
-          one.throughSequence === gap.throughSequence ? { ...one, reason: 'started' } : one,
+          one.throughSequence === gap.throughSequence ? { ...one, reason: 'notes-written' } : one,
         ),
       };
     });
@@ -901,7 +902,7 @@ describe.skipIf(!OKFY_PYTHON)(`B3 gap retry with real OKFy (${SUPPORTS_GIT_PUBLI
         ...(raw.v1Recovery ?? {}),
         gaps: (raw.v1Recovery?.gaps ?? [])
           .filter((one: any) => one.throughSequence !== sixSeq)
-          .map((one: any) => (one.throughSequence === gap.throughSequence ? { ...one, reason: 'started' } : one)),
+          .map((one: any) => (one.throughSequence === gap.throughSequence ? { ...one, reason: 'notes-written' } : one)),
       };
     });
     expect(h.coordinator.store.gapHistory(undefined, sixSeq, sixSeq, Date.parse(range.at), h.cm.getStore().currentSequence()))
@@ -922,7 +923,7 @@ describe.skipIf(!OKFY_PYTHON)(`B3 gap retry with real OKFy (${SUPPORTS_GIT_PUBLI
     await h.fw.stop();
   }, 180_000);
 
-  test('4. interruption during long retry leaves persisted `started` -> `interrupted` held across cold restart with zero repeats', async () => {
+  test('4. interruption during long retry leaves persisted `started`: retried a day later where the history proves that no note was changed, held with zero repeats where the note landed', async () => {
     const { h, pack, clock, gap } = await buildRealOkfyGapScene();
 
     // First attempt fails pre-write -> account is `no-effect` (attempts: 0).
@@ -951,13 +952,15 @@ describe.skipIf(!OKFY_PYTHON)(`B3 gap retry with real OKFy (${SUPPORTS_GIT_PUBLI
     expect(sawStartedInStore).toBe(true);
     expect(pack.head()).toBe(headBeforeRetry);
 
-    // Cold reopen over the crashed store snapshot + the same real OKFy bundle: gap must be permanently held as `interrupted`.
+    // Cold reopen over the crashed store snapshot + the same real OKFy bundle: nothing was written, so the gap waits for its next retry.
     const r = await h.reopen(crashStore);
     expect(gapAccounts(r)).toMatchObject([{ throughSequence: gap.throughSequence, attempts: 1, at: firstRetryAt, reason: 'started' }]);
     expect(r.strategy.getV1GapRetryStatus()).toEqual([
-      { gap: gap.ordinal, attempts: 1, reason: 'interrupted', held: true },
+      { gap: gap.ordinal, attempts: 1, reason: 'started', held: false, dueAt: firstRetryAt + RETRY_DAY },
     ]);
-    expect(await tickLateAt(r, firstRetryAt + 30 * RETRY_DAY)).toBe(0);
+    expect(await tickLateAt(r, firstRetryAt + RETRY_DAY - 1)).toBe(0);
+    expect(await tickLateAt(r, firstRetryAt + RETRY_DAY, ...preWriteRefusedReplies(r))).toBeGreaterThan(0);
+    expect(gapAccounts(r)).toMatchObject([{ attempts: 2, at: firstRetryAt + RETRY_DAY, reason: 'no-effect' }]);
     expect(pack.head()).toBe(headBeforeRetry);
     console.log('[S4a-INTERRUPTED-PRE-WRITE]', {
       account: gapAccounts(r)[0],
@@ -1006,7 +1009,7 @@ describe.skipIf(!OKFY_PYTHON)(`B3 gap retry with real OKFy (${SUPPORTS_GIT_PUBLI
     // Cold reopen over the pre-settlement (`started`) store snapshot + the real OKFy bundle that ALREADY has the commit:
     const r2 = await scene2.h.reopen(crashAfterWriteStore);
     expect(r2.strategy.getV1GapRetryStatus()).toEqual([
-      { gap: scene2.gap.ordinal, attempts: 1, reason: 'interrupted', held: true },
+      { gap: scene2.gap.ordinal, attempts: 1, reason: 'history-unproven', held: true },
     ]);
     expect(await tickLateAt(r2, retryAt2 + 30 * RETRY_DAY)).toBe(0);
     expect(scene2.pack.head()).toBe(headAfterRetryWrite);
@@ -1030,7 +1033,7 @@ describe.skipIf(!OKFY_PYTHON)(`B3 gap retry with real OKFy (${SUPPORTS_GIT_PUBLI
     const clock = { now: Date.now() + 120_000 };
     const gate = { decline: false };
     const h = await openHarness(pack, clock, gate, storePath, true);
-    h.strategy.v1LateNotBefore = Number.MAX_SAFE_INTEGER;
+    holdLateReviews(h.strategy);
 
     // Stretch 1: anchor commit via real OKFy.
     await realWake(h, 'ONE: The weekly meeting starts on Mondays. ' + prose(31_000));

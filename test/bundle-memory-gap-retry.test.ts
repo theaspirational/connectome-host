@@ -101,6 +101,9 @@ test('a matching commit is found anywhere in the history: before the anchor, on 
 
   const unknown = bundle();
   unknown.commit(BEFORE, 'memory(unknown): write: notes/a', 'notes/a.md', review('1-50'));
+  // Every write of the history names its rows, and none is the gap's; one that names none takes that away.
+  expect(unknown.history(3, 100, 199)).toBe('labelled');
+  unknown.commit(BEFORE, 'write: notes/b', 'notes/b.md', { op: true });
   expect(unknown.history(3, 100, 199)).toBe('unanchored');
 
   const bare = mkdtempSync(join(tmpdir(), 'gap-none-'));

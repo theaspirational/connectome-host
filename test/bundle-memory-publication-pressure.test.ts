@@ -27,6 +27,7 @@ import {
   type DeclaresPrivateCompletionEvidence, type PrivateCompletionEvidence,
 } from '../src/private-provider-attempt.js';
 import { recipeFormatter } from '../src/recipe-formatter.js';
+import { holdLateReviews } from './fixtures/hold-late-reviews.js';
 import { validateRecipe } from '../src/recipe.js';
 
 const AGENT = 'Synthetic';
@@ -671,10 +672,23 @@ describe('gitPublication and the retry of Gap Reviews', () => {
     JSON.stringify({ action: 'lookup', summary: 's', candidates: ['a fact'], queries: [{ text: 'meetings' }], shows: ids }),
     JSON.stringify({ action: 'plan', summary: 'new notes', candidates: ['a fact'], handoff: 'h',
       updates: ids.map(path => ({ path, mode: 'create', baseSha256: 'absent', content: page(`Fictional ${path}.`), evidence: [h.gaps().at(-1)!.throughSequence] })) }));
+  /** One late Review that reads its stretch, changes nothing and closes the gap. */
+  const closesLate = (h: Host) => h.adapter.lateReplies.push(
+    JSON.stringify({ action: 'lookup', summary: 's', candidates: ['none'], queries: [{ text: 'meetings' }] }),
+    JSON.stringify({ action: 'no_change', summary: 'nothing durable', candidates: [], handoff: 'h' }));
+  /** The gap of a plan that is proven not to have landed gets a Gap Review of its own, a day later. */
+  async function takenAgain(h: Host, from: number, through: number) {
+    expect(account(h, through)).toBe('no-effect');
+    const about = () => h.adapter.lateRequests.filter(r => JSON.stringify(r.messages).includes(`source: messages ${from} to ${through},`)).length;
+    const before = about();
+    closesLate(h);
+    await until(() => about() >= before + 2 && account(h, through) !== 'started', 'the gap was taken again', () => { clock += DAY; });
+    expect(h.held()).toBe(false);
+  }
   /** An ordinary gap: every Review of the first exchange fails before any write, and the window moves past it. */
   async function plainGap(h: Host, late: () => void = () => {}) {
     const early = h.strategy as unknown as { v1LateNotBefore: number };
-    early.v1LateNotBefore = Number.MAX_SAFE_INTEGER;
+    holdLateReviews(early);
     await h.say(long('HISTORY'));
     const through = h.cm.getAllMessages().at(-1)!.sequence;
     h.adapter.plans.push(...Array.from({ length: 12 }, () => 'no decision'));
@@ -700,7 +714,7 @@ describe('gitPublication and the retry of Gap Reviews', () => {
   }
 
   for (const landed of [true, false]) {
-    test(`an ordinary Review whose publication ${landed ? 'landed' : 'did not land'}, unsettled over a restart: its own stretch gets no Gap Review; the rows it never read get theirs, once`, async () => {
+    test(`an ordinary Review whose publication ${landed ? 'landed' : 'did not land'}, unsettled over a restart: its own stretch gets ${landed ? 'no Gap Review' : 'its Gap Review once that is proven'}; the rows it never read get theirs, once`, async () => {
       let h = await boot({ v1GapReview: true });
       await h.say(long('HISTORY'));
       const through = h.cm.getAllMessages().at(-1)!.sequence;
@@ -717,12 +731,13 @@ describe('gitPublication and the retry of Gap Reviews', () => {
       h = await boot({ v1GapReview: true });
       await weeks();
       expect([h.held(), h.adapter.late]).toEqual([true, 0]);
-      h.adapter.lateReplies.push(JSON.stringify({ action: 'lookup', summary: 's', candidates: ['none'], queries: [{ text: 'meetings' }] }),
-        JSON.stringify({ action: 'no_change', summary: 'nothing durable', candidates: [], handoff: 'h' }));
+      closesLate(h);
       await settles(h);
       await until(() => h.adapter.late === 2, 'the rows after the plan got their Gap Review', () => { clock += 60_000; });
-      await weeks();
-      expect(h.adapter.late).toBe(2);
+      if (landed) {
+        await weeks();
+        expect(h.adapter.late).toBe(2);
+      } else await takenAgain(h, h.row('HISTORY').sequence, through);
       expect(JSON.stringify(h.adapter.lateRequests[0]!.messages)).toContain(`messages ${h.row('SMALL-1').sequence} to ${last}`);
       expect(account(h, last)).toBe('closed');
       expect(h.credited().filter(e => e.throughSequence === through).map(e => e.late?.settled)).toEqual(landed ? [true] : []);
@@ -734,7 +749,7 @@ describe('gitPublication and the retry of Gap Reviews', () => {
 
   for (const landed of [true, false]) {
     for (const config of [{ v1GapReview: true }, { v1Handoff: true }]) {
-      test(`${Object.keys(config)[0]}: a Gap Review whose own publication ${landed ? 'landed' : 'did not land'}, unsettled over two restarts: never taken again, no credit; ordinary Review goes on`, async () => {
+      test(`${Object.keys(config)[0]}: a Gap Review whose own publication ${landed ? 'landed' : 'did not land'}, unsettled over two restarts: ${landed ? 'never taken again, no credit' : 'taken again once that is proven'}; ordinary Review goes on`, async () => {
         let h = await boot(config);
         const { through } = await plainGap(h, () => {
           okfy.locked = true;
@@ -749,11 +764,18 @@ describe('gitPublication and the retry of Gap Reviews', () => {
         await weeks();
         expect([h.held(), h.adapter.late]).toEqual([true, 0]);
         await settles(h);
+        if (!landed) {
+          await takenAgain(h, h.row('HISTORY').sequence, through);
+          expect([okfy.writes, commits()]).toEqual([1, 1]);
+          await ordinaryWrites(h, 'notes/b');
+          expect(h.errors).toEqual([]);
+          return;
+        }
         await weeks();
         await h.stop();
         h = await boot(config);
         await weeks();
-        expect([h.held(), h.adapter.late, okfy.writes, commits()]).toEqual([false, 0, 1, landed ? 2 : 1]);
+        expect([h.held(), h.adapter.late, okfy.writes, commits()]).toEqual([false, 0, 1, 2]);
         expect(h.strategy.getV1GapRetryStatus()).toMatchObject([{ held: true, reason: 'write-unknown' }]);
         expect(h.credited().filter(e => e.throughSequence === through)).toEqual([]);
         await ordinaryWrites(h, 'notes/b');
@@ -841,7 +863,7 @@ describe('gitPublication and the retry of Gap Reviews', () => {
   async function backToEarlierPlan(first: 'after-refs' | 'before-refs', second: string[], byOperator = false) {
     let h = await boot({ v1GapReview: true });
     const late = h.strategy as unknown as { v1LateNotBefore: number };
-    late.v1LateNotBefore = Number.MAX_SAFE_INTEGER;
+    holdLateReviews(late);
     await h.say(long('HISTORY'));
     const through = h.cm.getAllMessages().at(-1)!.sequence;
     okfy.locked = true;
@@ -880,15 +902,17 @@ describe('gitPublication and the retry of Gap Reviews', () => {
   };
   /** Everything is settled; the gap is not taken again, whatever a second pass would answer, and ordinary Review goes on. */
   async function notRepeated(h: Host, last: number, landed: number) {
-    lateCreates(h, 'notes/again');
+    // The stretch of an earlier plan that is proven not to have landed gets its own Gap Review meanwhile (v1PlanUndone).
+    const taken = () => h.adapter.lateRequests.filter(r => JSON.stringify(r.messages).includes(` to ${last},`)).length;
+    closesLate(h);
     await weeks();
     expect([h.held(), h.journal.outstanding().length]).toEqual([false, 0]);
-    expect([h.adapter.late, okfy.writes, commits(), account(h, last)]).toEqual([0, 2, landed, 'write-unknown']);
+    expect([taken(), okfy.writes, commits(), account(h, last)]).toEqual([0, 2, landed, 'write-unknown']);
     await ordinaryWrites(h, 'notes/b');
     await h.stop();
     h = await boot({ v1GapReview: true });
     await weeks();
-    expect([h.adapter.late, account(h, last)]).toEqual([0, 'write-unknown']);
+    expect([taken(), account(h, last)]).toEqual([0, 'write-unknown']);
   }
 
   for (const first of ['after-refs', 'before-refs'] as const) {

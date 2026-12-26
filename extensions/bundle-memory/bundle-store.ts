@@ -198,7 +198,7 @@ function coreFileText(relativePath: string, bytes: Buffer, normalizedDna: string
 }
 
 /** BundleStore.gapHistory. */
-export type GapHistory = 'wrote' | 'unproven' | 'ahead' | 'unanchored' | 'no-repository' | 'clean';
+export type GapHistory = 'wrote' | 'unproven' | 'ahead' | 'unanchored' | 'labelled' | 'no-repository' | 'clean';
 
 /**
  * The frontmatter block at the start of a file head (conceptFrontmatter): up to and including the closing `---`
@@ -594,6 +594,8 @@ export class BundleStore {
    *  - `unanchored`: neither of these, but it does not show that nothing else wrote: there is no commit of an ordinary
    *    Review whose rows end before the stretch, made before the gap was recorded (`recordedAt`), or a commit after it
    *    carries `Okfy-Operation` without `Okfy-Review-Seq`;
+   *  - `labelled`: there is no such commit of an ordinary Review, as before the first one, but every `Okfy-Operation`
+   *    of the whole history names its rows, and none is the gap's;
    *  - `no-repository`: the bundle keeps no history at all;
    *  - `clean`: none of these. A commit without `Okfy-Operation` (a person's) does not disqualify.
    * Throws when git does.
@@ -630,7 +632,7 @@ export class BundleStore {
           spans.every((m) => Number(m[2]) < fromSequence) && Number(time) * 1000 < recordedAt) anchor = hash;
     }
     if (unreadable) return 'unproven';
-    if (anchor === undefined) return 'unanchored';
+    if (anchor === undefined) return unlabelled.size === 0 ? 'labelled' : 'unanchored';
     const wroteUnnamed = this.git(['rev-list', `${anchor}..${head}`]).toString('ascii').split('\n').some((hash) => unlabelled.has(hash));
     return !wroteUnnamed ? 'clean' : ahead ? 'ahead' : 'unanchored';
   }
