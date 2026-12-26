@@ -749,22 +749,13 @@ the older rows as an ordinary unreviewed gap (`write-unconfirmed` with the cause
 `publication-unsettled`, or `review-not-started` with the code of the stop), with
 the notice of any gap. The rows stay stored, nothing is credited, and the attempt
 and its plan stay held. The open plan has the bounds of its Review's stretch
-(`origin`) and, only when the rows were verified to be the ones that were read,
-their digest (`sourceSha256`; no text). That stretch is a gap of its own. If
-every write of the plan is later proven published and settled, the rows are
-unchanged and no Review answered for the gap, the reconciliation adds one
-timeline entry that credits exactly this stretch (`v1Timeline` needed; no late
-Review is made for it). The reviewed frontier does not move. A plan with a write
-that did not land, or without `sourceSha256`, is never credited. The digest goes
-with the plan when it is settled; earlier states in the append-only store keep it.
-The entry says that the model is unknown: the plan does not record it.
+(`origin`), and that stretch is a gap of its own. If the publication is later
+proven, `main` has the timeline page of that Review (`v1TimelineFiles`), and the
+gap is credited from it, with its record and without a second Review. A plan that
+was not published, or without such a page, is never credited.
 
 Limits:
 
-- With `v1CarryTurnsPercent` the moved window can keep turns that the plan's Review
-  had read. The gap is then shorter than the plan's stretch, and the plan is never
-  credited, also not in part. Nothing is lost: the kept rows are reviewed again by a
-  later pass, the gap only by a late one (`v1GapReview`), so a note can be written twice.
 - Going back to rc.3: it cannot read an open plan that has `sourceSha256` (the stop
   stays and cannot be reconciled there). Go back only after every open plan is
   settled on this version, or restore one complete backup that is compatible with rc.3
