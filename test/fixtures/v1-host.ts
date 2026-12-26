@@ -132,6 +132,9 @@ export interface V1HostOptions {
   reuseDir?: string;
   /** Messages come through this channel server: agent-framework then stores its own rows around a turn (a routing notice, the `[delivered]` receipt). */
   channel?: ReturnType<typeof channelServer>;
+  /** A real provider adapter in place of the scripted one, and the requests it sent. */
+  wire?: { provider: 'anthropic' | 'openai-responses' | 'openai-codex'; model: string; adapter: (logPath: string) => ProviderAdapter;
+    requests: (kind: 'stream' | 'review' | 'late') => unknown[] };
 }
 
 /** The v1 window with the background Pressure Review, a Timeline record at each window's start and kept turns. */
@@ -154,19 +157,21 @@ export async function v1Host(opts: V1HostOptions = {}) {
     bundlePath, dnaSha256: readDnaManifest(bundlePath).sha256, readBeforeWrite: { enabled: true },
     nativeReview: { enabled: true, ...V1_BACKGROUND, ...(opts.nativeReview ?? {}) },
   }));
-  coordinator.provider = 'anthropic';
+  const provider = opts.wire?.provider ?? 'anthropic';
+  const model = opts.wire?.model ?? MODEL;
+  coordinator.provider = provider;
   coordinator.recipeContextTokens = opts.contextBudgetTokens ?? LIMIT_70K;
-  const strategy = new BundleMemoryStrategy(coordinator, MODEL, opts.now);
+  const strategy = new BundleMemoryStrategy(coordinator, model, opts.now);
   const review = fakeReviewMemory();
-  const recipe = validateRecipe({ name: 'v1-host', agent: { name: AGENT, model: MODEL, provider: 'anthropic', systemPrompt: '', clock: false } });
+  const recipe = validateRecipe({ name: 'v1-host', agent: { name: AGENT, model, provider, systemPrompt: '', clock: false } });
   const memoryModule = new BundleMemoryModule(coordinator, async () => review.memory);
   const scripted = new ScriptedAdapter();
   scripted.estimate = (request) => (strategy as unknown as { nativeRequestEstimator: (r: never) => number }).nativeRequestEstimator(request);
   const guarded = extensionRequestHooks({ modules: [], strategies: new Map(),
     requestGuards: [(raw, normalized) => coordinator.assertProviderPack(raw, normalized)] }) as { hooks?: { beforeRequest(n: unknown, f: unknown): void } };
-  const membrane = new Membrane(new LoggingProviderAdapter(scripted, join(dir, 'calls.jsonl')), {
+  const membrane = new Membrane(opts.wire?.adapter(join(dir, 'calls.jsonl')) ?? new LoggingProviderAdapter(scripted, join(dir, 'calls.jsonl')), {
     hooks: { beforeRequest(normalized: unknown, formatted: unknown) { scripted.lastNormalized = normalized; guarded.hooks?.beforeRequest(normalized, formatted); } } as never,
-    formatter: recipeFormatter(recipe, 'anthropic', MODEL), ...membraneCachingOverride(recipe, MODEL), assistantParticipant: AGENT, registry: hostMembraneRegistry(),
+    formatter: recipeFormatter(recipe, provider, model), ...membraneCachingOverride(recipe, model), assistantParticipant: AGENT, registry: hostMembraneRegistry(),
   });
   registerPrivateAttemptView(membrane);
   const tools: Module = {
@@ -188,7 +193,7 @@ export async function v1Host(opts: V1HostOptions = {}) {
     storePath: join(dir, 'store'), membrane, maintenanceIntervalMs: 0, modules: [memoryModule, inbox, tools], speechSurfaces: ['tui'],
     ...(opts.channel ? { mcplServers: [opts.channel.config] } : {}),
     errorPolicy: { maxRetries: 0, onInferenceError: (e: Error) => { inferenceErrors.push(e.message); return { retry: false as const }; } },
-    agents: [withToolIsolation({ ...buildFrameworkAgentConfig(recipe, AGENT, MODEL, strategy), contextBudgetTokens: opts.contextBudgetTokens ?? LIMIT_70K },
+    agents: [withToolIsolation({ ...buildFrameworkAgentConfig(recipe, AGENT, model, strategy), contextBudgetTokens: opts.contextBudgetTokens ?? LIMIT_70K },
       { denyToolsAtDispatch: MEMORY_TOOLS.filter((n) => !ordinaryMemoryTools.has(n)).map((n) => 'memory--' + n) })],
   });
   frameworks.push(fw);
@@ -201,7 +206,7 @@ export async function v1Host(opts: V1HostOptions = {}) {
   const cm = fw.getAgent(AGENT)!.getContextManager();
   fw.start();
   if (opts.channel) await opts.channel.register();
-  const requests = (kind: 'stream' | 'review' | 'late') => scripted.calls.filter((c) => c.kind === kind).map((c) => c.request);
+  const requests = (kind: 'stream' | 'review' | 'late') => opts.wire ? opts.wire.requests(kind) as ProviderRequest[] : scripted.calls.filter((c) => c.kind === kind).map((c) => c.request);
   const host = {
     dir, fw, cm, coordinator, strategy, review, scripted, traces, notices, inferenceErrors, requests,
     push: (content: string) => {

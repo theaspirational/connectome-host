@@ -48,6 +48,33 @@ export function reviewEndText(trigger: ReviewWriteTrigger, end: ReviewEnd): stri
   return `${reviewLabel(trigger)} ended: ${how}.`;
 }
 
+/** What the rounds of one Review took, for its end line. Numbers only. */
+export interface ReviewFigures {
+  /** Rounds the model answered. The tokens are of these, as the provider reported them; the summary of a fold is not in them. */
+  rounds: number;
+  /** All input, what was read from the prompt cache and written to it included. */
+  inputTokens: number;
+  cachedTokens: number;
+  cacheWrittenTokens: number;
+  /** Reasoning included. */
+  outputTokens: number;
+  corrections: number;
+  folds: number;
+  /** nativeReview.carryReasoning: in how many of the rounds the request held reasoning of earlier ones. Absent without the option. */
+  reasoning?: number;
+}
+
+/**
+ * The figures as the end line gives them, after how the Review ended; empty where no round was answered. `ms`: from the start
+ * of the pass to its end, its writes and its waits for ordinary turns included.
+ */
+export function reviewFiguresText(figures: ReviewFigures | undefined, ms: number): string {
+  if (!figures) return '';
+  const { rounds, inputTokens, cachedTokens, cacheWrittenTokens, outputTokens, corrections, folds, reasoning } = figures;
+  return ` [rounds=${rounds} input=${inputTokens} cached=${cachedTokens} cache-written=${cacheWrittenTokens} output=${outputTokens} ` +
+    `corrections=${corrections} folds=${folds}${reasoning !== undefined ? ` reasoning-rounds=${reasoning}` : ''} seconds=${Math.round(ms / 1000)}]`;
+}
+
 export interface ReviewWriteOrigin {
   /**
    * early: idle with the window filling (`idle-window-fill`). cache-ttl: idle before the cache TTL ends

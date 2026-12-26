@@ -17,7 +17,7 @@ import {
   type ReviewShowResult,
   type ReviewWritePlan,
 } from './okfy.js';
-import type { ContentBlock, Membrane, NormalizedMessage, NormalizedRequest } from '@animalabs/membrane';
+import type { ContentBlock, Membrane, NormalizedMessage, NormalizedRequest, NormalizedResponse } from '@animalabs/membrane';
 import { CompressionWithdrawn, type Sequence, type StoredMessage } from '@animalabs/context-manager';
 import type {
   BundleGenerationRecord,
@@ -30,7 +30,7 @@ import type {
   ReviewWriteJournalOp,
   SharedNote,
 } from './types.js';
-import { isReviewWriteOrigin, type ReviewWriteOrigin, type ReviewWriteTrigger } from './write-origin.js';
+import { isReviewWriteOrigin, type ReviewFigures, type ReviewWriteOrigin, type ReviewWriteTrigger } from './write-origin.js';
 import { MAX_IDLE_REVIEW_FOLDED, MAX_IDLE_REVIEW_SHOW_CHARS, ORDINARY_REVIEW_PLAN_UPDATES, type ResolvedIdleReviewConfig } from './types.js';
 import type { ReviewConfirmedWrites } from './notices/review-start-notice.js';
 import { READER_CLIENT_TOOL_CALL_CAUSE } from './host-private-attempts.js';
@@ -49,6 +49,7 @@ import {
 } from './idle-fold-selection.js';
 import {
   admitErrorMarks,
+  admitUnusedReasoning,
   buildNativeReviewSuffix,
   consumePrivateRound,
   hasNativeToolUse,
@@ -68,6 +69,10 @@ import {
   privateRoundFailureCause,
   privateRoundFailureStage,
   proveNativeExposure,
+  replyText,
+  replyWithReasoning,
+  requestRefused,
+  withoutReasoning,
   type CompiledForBase,
   type NativeCeiling,
   type NativeExposureProof,
@@ -104,6 +109,8 @@ export interface ReviewProgress {
   round: number;
   corrections: string[];
   compactions?: CompactionRecord[];
+  /** What the answered rounds took, as their provider reported it, and in how many of them the request held carried reasoning. */
+  taken?: Pick<ReviewFigures, 'rounds' | 'inputTokens' | 'cachedTokens' | 'cacheWrittenTokens' | 'outputTokens' | 'reasoning'>;
   /** Opening scan, kept only until this pass settles. */
   idleFolds?: IdleFoldSelection;
 }
@@ -411,6 +418,8 @@ export interface MemoryReviewOutcome {
   confirmedPaths?: Array<{ path: string; mode: 'create' | 'update' | 'delete' | 'move' | 'fold'; from?: string; commit: string }>;
   /** Late pass: the final decision said its answer depends on material the source left out. */
   incomplete?: true;
+  /** What the pass took: numbers only, for the log line of its end. */
+  figures?: ReviewFigures;
 }
 
 /** incompleteEvidence for a credited no_change: concepts whose latest read in the pass was truncated. */
@@ -500,6 +509,8 @@ export interface MemoryReviewFailure {
   lateNotesKept?: true;
   /** Late pass only: the refusals (fixed codes, comma-separated) the pass's corrective rounds answered. */
   lateCorrection?: string;
+  /** What the pass took: numbers only, for the log line of its end. */
+  figures?: ReviewFigures;
   /** Native pass only: stopped by the per-round budget check (alert already raised). */
   nativeBudgetStop?: true;
   /**
@@ -3914,6 +3925,29 @@ async function runReadBeforeWriteReview(params: {
   const shortenedPass = native?.shorten?.needed ? await overShortened() : null;
   if (shortenedPass) return shortenedPass;
   let overLimitWarned = false;
+  // nativeReview.carryReasoning: the reasoning of each reply goes back beside its text, in every later request of this pass
+  // (one model, one route) and in nothing else. It leaves the pass, that of every round so far at once, where a fold is due
+  // (it was given over what the fold removes, and a provider may refuse it after another beginning), where the request would
+  // be over the ceiling with it, where an answer of the Host has no room beside it, and where the provider refuses the
+  // request that holds it; after a refusal none is carried.
+  let carryReasoning = coordinator.config.nativeReview.carryReasoning === true;
+  let carriedReply: ContentBlock[] | null = null;
+  const replyMessageOf = (text: string): NormalizedMessage =>
+    ({ participant: assistantParticipant, content: carriedReply ?? [{ type: 'text', text }] });
+  const plainConversation = (): NormalizedMessage[] => conversation.map(withoutReasoning);
+  const carriesReasoning = (): boolean => conversation.some((message) => withoutReasoning(message) !== message);
+  // False: none was carried, and the request is as it was.
+  const dropReasoning = (): boolean => {
+    if (!carriesReasoning()) return false;
+    conversation.splice(0, conversation.length, ...plainConversation());
+    return true;
+  };
+  // The same, and that of the reply being answered, so that its answer has the room.
+  const dropReasoningForAnswer = (): boolean => {
+    const ofReply = carriedReply !== null;
+    carriedReply = null;
+    return dropReasoning() || ofReply;
+  };
 
   let readCallsUsed = 0;
   let hadCandidates = false;
@@ -4162,7 +4196,7 @@ async function runReadBeforeWriteReview(params: {
     const note: ContentBlock = { type: 'text', text: refusalText(refusal, p) };
     correctionNote = note;
     if (refusedReply !== null) {
-      conversation.push({ participant: assistantParticipant, content: [{ type: 'text', text: refusedReply }] });
+      conversation.push(replyMessageOf(refusedReply));
       conversation.push({ participant: hostParticipant, content: [note] });
     } else {
       // No reply of the resident's to carry (a tool call membrane cancelled
@@ -4220,14 +4254,15 @@ async function runReadBeforeWriteReview(params: {
   // that is sent, and it is sent once. It may still be too long, and no lower count is sent after it.
   const foldPlan = (reason: CompactionRecord['reason'], round: number, tokensBefore: number): number[] => {
     if (!bound || !compaction) return [];
-    const starts = conversation.flatMap((m, i) => (m.participant === assistantParticipant ? [i] : []));
+    const plain = plainConversation();
+    const starts = plain.flatMap((m, i) => (m.participant === assistantParticipant ? [i] : []));
     if (reason === 'ceiling' && tokensBefore <= bound.ceilingTokens) {
       // The last round is kept whatever the recipe says: the model has not seen its results, and they fit.
       const keep = foldNext ? 1 : Math.max(1, compaction.keepRecentRounds);
       return starts.length > keep ? [keep] : [];
     }
     return foldKeepCounts(starts.length, compaction.keepRecentRounds, (keep) => tailTokens([
-      conversation[0]!, ...(keep > 0 ? conversation.slice(starts[starts.length - keep]!) : unsentAfterFullFold(round)),
+      plain[0]!, ...(keep > 0 ? plain.slice(starts[starts.length - keep]!) : unsentAfterFullFold(round)),
     ]) <= bound.ceilingTokens);
   };
   // Fold the older rounds of the tail into one note (AF compactPrivateTail with the context manager's chain; the
@@ -4261,7 +4296,7 @@ async function runReadBeforeWriteReview(params: {
       if (coordinator.isStopped() || late?.signal?.aborted) return false;
       let folded;
       try {
-        folded = await compaction.fold(conversation, {
+        folded = await compaction.fold(plainConversation(), {
           keepRecentRounds,
           ...(lastFold ? { previous: lastFold } : {}),
           ...(late?.signal ? { signal: late.signal } : {}),
@@ -4442,7 +4477,7 @@ async function runReadBeforeWriteReview(params: {
     // Without a fold to come the request only grows: what found no room in it now finds none later.
     const foldMayFollow = compaction !== undefined;
     const room = p.text(foldMayFollow ? 'results.autoSourceRoomLater' : 'results.autoSourceNoRoom');
-    const replyMessage: NormalizedMessage = { participant: assistantParticipant, content: [{ type: 'text', text: responseText }] };
+    const replyMessage = replyMessageOf(responseText);
     const tokensBefore = sourcePageTokens;
     const { message, pages, freeTokens } = serveSource(round, refs, replyMessage,
       (source) => ({
@@ -4463,7 +4498,7 @@ async function runReadBeforeWriteReview(params: {
         (together && (pages.length < refs.length || pages.some((page) => page.next !== undefined)))) {
       for (const page of pages) reader.withdraw(page);
       sourcePageTokens = tokensBefore;
-      return false;
+      return dropReasoningForAnswer() && autoReadEvidence(round, responseText, field, unreadRefs, rows);
     }
     autoReads++;
     news++;
@@ -5169,6 +5204,19 @@ async function runReadBeforeWriteReview(params: {
   let resends = 0;
   // The failure a resend answers, until that resend's stream reaches its consumer.
   let resentFailure: unknown;
+  // A round was answered: what it took, and what of the reply goes back. A reply that was cut short carries nothing.
+  const roundAnswered = (content: readonly ContentBlock[], usage: NormalizedResponse['details']['usage'] | undefined, whole: boolean): void => {
+    const taken = progress.taken ??= { rounds: 0, inputTokens: 0, cachedTokens: 0, cacheWrittenTokens: 0, outputTokens: 0,
+      ...(carryReasoning ? { reasoning: 0 } : {}) };
+    taken.rounds++;
+    // membrane's input is without what was read from the cache or written to it.
+    taken.inputTokens += (usage?.inputTokens ?? 0) + (usage?.cacheReadTokens ?? 0) + (usage?.cacheCreationTokens ?? 0);
+    taken.cachedTokens += usage?.cacheReadTokens ?? 0;
+    taken.cacheWrittenTokens += usage?.cacheCreationTokens ?? 0;
+    taken.outputTokens += usage?.outputTokens ?? 0;
+    if (taken.reasoning !== undefined && carriesReasoning()) taken.reasoning++;
+    carriedReply = carryReasoning && whole ? replyWithReasoning(content) : null;
+  };
   rounds:
   for (let round = 1; ; round++) {
     progress.round = round;
@@ -5227,6 +5275,10 @@ async function runReadBeforeWriteReview(params: {
     const requestTokens = bound ? bound.estimate(request) : 0;
     const totalTokens = requestTokens + (bound?.outputReserveTokens ?? 0);
     if (bound) {
+      if (totalTokens > bound.ceilingTokens && dropReasoning()) {
+        round--;
+        continue rounds;
+      }
       // nativeReview.compaction: past the trigger, fold the older rounds (once a round), then make every check of the round again, folded or not: the fold awaited a
       // model call, and nothing may be awaited between the checks and the send.
       if (
@@ -5234,9 +5286,11 @@ async function runReadBeforeWriteReview(params: {
         (foldNext || totalTokens > foldTrigger(compaction.triggerFraction))
       ) {
         const keeps = foldPlan('ceiling', round, totalTokens);
+        const makesRoom = foldNext;
         foldNext = false;
         if (keeps.length > 0) {
-          await foldTail('ceiling', round, totalTokens, keeps);
+          // The fold would take the carried reasoning too: it goes first, and the rounds are folded where that is not enough.
+          if (makesRoom || !dropReasoning()) await foldTail('ceiling', round, totalTokens, keeps);
           round--;
           continue rounds;
         }
@@ -5285,6 +5339,7 @@ async function runReadBeforeWriteReview(params: {
 
     let responseText = '';
     let content: ContentBlock[] = [];
+    carriedReply = null;
     // v1SnapshotBeside: whether this round's stream was handed to its consumer (so it was opened).
     let handedOver = false;
     // Opt-in local diagnostic (CONNECTOME_NATIVE_REVIEW_OUTCOME=1): what this
@@ -5307,10 +5362,11 @@ async function runReadBeforeWriteReview(params: {
           return consumePrivateRound(stream, `native-review round ${round}`, observe ? { observe } : {});
         });
         content = result.kind === 'response' ? result.content : [];
+        if (result.kind === 'response') roundAnswered(content, result.usage, true);
         // A failed tool result sent with membrane's error line stays altered
         // unless the report's call ids match this round's own messages.
         const roundFidelity = result.kind === 'response'
-          ? admitErrorMarks(result.fidelity, [...native.prefix.messages, ...tail])
+          ? admitUnusedReasoning(admitErrorMarks(result.fidelity, [...native.prefix.messages, ...tail]), native.prefix.messages.length)
           : undefined;
         priorFidelity = passFidelity;
         passFidelity =
@@ -5319,9 +5375,11 @@ async function runReadBeforeWriteReview(params: {
             : undefined;
         if (result.kind === 'tool-use') names = result.toolNames;
       } else {
-        content = (late?.signal
+        const response = late?.signal
           ? await options.membrane.complete(request, { signal: late.signal })
-          : await options.membrane.complete(request)).content;
+          : await options.membrane.complete(request);
+        content = response.content;
+        roundAnswered(content, response.details?.usage, response.stopReason === 'end_turn');
       }
       markSeen();
       if (native && !names && hasNativeToolUse(content)) {
@@ -5346,11 +5404,7 @@ async function runReadBeforeWriteReview(params: {
             'written or credited',
         };
       }
-      responseText = content
-        .filter((b): b is { type: 'text'; text: string } => b.type === 'text' && typeof b.text === 'string')
-        .map((b) => b.text)
-        .join('\n')
-        .trim();
+      responseText = replyText(content);
     } catch (caught) {
       let err = caught;
       // v1SnapshotBeside: the framework refused this round at admission, before its opener was called, so
@@ -5400,6 +5454,16 @@ async function runReadBeforeWriteReview(params: {
           round--;
           continue rounds;
         }
+      }
+      // nativeReview.carryReasoning: the provider refused the request itself (nothing was generated), and it held reasoning.
+      // Sent once more without it. Only fixed words are said: a provider may quote the reasoning in its refusal.
+      if (!late?.signal?.aborted && requestRefused(err) && dropReasoning()) {
+        carryReasoning = false;
+        console.warn(`[bundle-memory] private Review round ${round}: the provider refused the request with the reasoning of earlier rounds; ` +
+          'sent again without it, and this Review carries none from here on');
+        diagnose('reasoning-refused');
+        round--;
+        continue rounds;
       }
       // A native tool call the private Messages reader refused at its block
       // start (its fixed `client-tool-call` code, nothing of the block handed
@@ -5573,10 +5637,6 @@ async function runReadBeforeWriteReview(params: {
         queries: step.queries.map((q) => q.text), shows: [...step.shows], tree: (step.trees ?? []).map((tree) => tree.path),
       };
       let roundTrees: ReviewTreeAnswer[] | null = null;
-      const replyMessage: NormalizedMessage = {
-        participant: assistantParticipant,
-        content: [{ type: 'text', text: responseText }],
-      };
       // Whether a fold before the next round can make room that this answer has not: it removes the pages of the rounds
       // so far, or their searches, unless one has just done so.
       const foldHelps = compaction !== undefined && conversation.some((message) => {
@@ -5616,11 +5676,11 @@ async function runReadBeforeWriteReview(params: {
       // not taken, and neither is what follows it. With a fold the earlier rounds may go, and their note is what stays
       // beside the answer; without one a small share is left for one more bare round, so that the pass can still end.
       const freeTokens = (): number => (bound ? bound.ceilingTokens - tailTokens([
-        ...(compaction ? conversation.slice(0, 1) : conversation), replyMessage, resultsWith(null),
+        ...(compaction ? conversation.slice(0, 1) : conversation), replyMessageOf(responseText), resultsWith(null),
       ]) : Number.POSITIVE_INFINITY);
       const heldTokens = !bound ? 0 : compaction ? foldNoteTokens()
         : Math.min(NATIVE_LOOKUP_ROUND_ALLOWANCE_TOKENS, Math.max(0, Math.floor(freeTokens() / 8)));
-      const answerFits = (): boolean => freeTokens() >= heldTokens;
+      const answerFits = (): boolean => freeTokens() >= heldTokens || (dropReasoningForAnswer() && freeTokens() >= heldTokens);
       let full = false;
 
       // Native: priority is rechecked before each read call, not once per batch.
@@ -5779,11 +5839,13 @@ async function runReadBeforeWriteReview(params: {
         }
       }
 
-      const served = late && step.source ? serveSource(round, step.source, replyMessage, resultsWith) : null;
+      const serve = (refs: readonly string[]) => serveSource(round, refs, replyMessageOf(responseText), resultsWith);
+      let served = late && step.source ? serve(step.source) : null;
+      if (served?.noRoom && dropReasoningForAnswer()) served = serve(step.source!);
       const resultsMessage = served?.message ?? resultsWith(null);
       const roundPages = served?.pages ?? [];
       foldNext = foldHelps && ((full && roundShown.length === 0) || served?.noRoom === true);
-      conversation.push(replyMessage, resultsMessage);
+      conversation.push(replyMessageOf(responseText), resultsMessage);
       answered.push(...asks.source.filter((_, i) => roundPages.some((page) => page.ref === step.source![i])));
       if (answered.some((ask) => !answeredAt.has(ask))) news++;
       for (const ask of [...answered, wholeLookup]) answeredAt.set(ask, news);
@@ -6246,6 +6308,10 @@ export async function runMemoryReview(
     });
     // Late: every failure leaves with a fixed label, and the correction the pass used is named.
     const corrections = progress.corrections.join(',');
+    if (progress.taken) {
+      const figures: ReviewFigures = { ...progress.taken, corrections: progress.corrections.length, folds: progress.compactions?.length ?? 0 };
+      Object.assign(result, { figures });
+    }
     if (options.late && !options.native) return lateStage(result, corrections || null);
     // Native: the stage of the pass, as bounded figures and fixed codes only.
     if (!options.native || progress.round === 0) return result;

@@ -365,6 +365,8 @@ class ScriptedAdapter implements ProviderAdapter, DeclaresPrivateCompletionEvide
 }
 
 const text = (t: string): ContentBlock[] => [{ type: 'text', text: t }];
+/** The line of a Review's end without the figures after it (reviewFiguresText). */
+const howItEnded = (line: string): string => line.replace(/ \[rounds=[^\]]*\]$/, '');
 /** Request content without cache markers (their placement follows the request's end). */
 const unmarked = (v: unknown): unknown => JSON.parse(JSON.stringify(v, (k, x) => (k === 'cache_control' ? undefined : x)));
 const json = (v: unknown): CompleteReply => () => text(JSON.stringify(v));
@@ -11362,7 +11364,7 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
           await until(() => h.strategy.getReviewedThroughSequence() === reply.sequence, `the ${reason} pass was not credited`, 20_000);
           await h.fw.runUntilIdle();
           console.log = log;
-          expect(logged.filter((line) => line.includes(' ended: '))).toEqual([`[bundle-memory] ${label} ended: reviewed through sequence ${reply.sequence}.`]);
+          expect(logged.filter((line) => line.includes(' ended: ')).map(howItEnded)).toEqual([`[bundle-memory] ${label} ended: reviewed through sequence ${reply.sequence}.`]);
           expect(startReasons(h)).toEqual([reason]);
           expect(h.strategy.getLastNativeAssessment()).toMatchObject({ due: true, trigger: 'idle' });
           expect(sentText(h, 0)).toContain(planLine(6));
@@ -14870,7 +14872,7 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
       } finally {
         console.warn = warn;
       }
-      const lines = warned.filter((line) => line.includes('Gap Review · trigger=gap'));
+      const lines = warned.filter((line) => line.includes('Gap Review · trigger=gap')).map(howItEnded);
       expect(lines).toEqual([
         `[bundle-memory] Gap Review · trigger=gap ended: sequences ${gap.fromSequence}–${gap.throughSequence} are a gap: not reviewed in full, kept in history. For timeline entry ${gap.ordinal}: failed (late-${EXT}), after one correction (${EXT})`,
         `[bundle-memory] Gap Review · trigger=gap ended: sequences ${gap.fromSequence}–${gap.throughSequence} are a gap: not reviewed in full, kept in history. For timeline entry ${gap.ordinal}: failed (late-reply-empty), after one correction (reply-empty)`,
@@ -15531,7 +15533,7 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
       expect(h.strategy.getV1Timeline()).toEqual(timeline);
       expect((h.strategy.getState().reviewWriteJournal ?? null)).toBeNull();
       expect(h.coordinator.hasUnreconciledWrite()).toBe(false);
-      const lines = warned.filter((line) => line.includes('Gap Review · trigger=gap'));
+      const lines = warned.filter((line) => line.includes('Gap Review · trigger=gap')).map(howItEnded);
       expect(lines).toEqual([`[bundle-memory] Gap Review · trigger=gap ended: sequences ${gap.fromSequence}–${gap.throughSequence} are a gap: not reviewed in full, kept in history. For timeline entry ${gap.ordinal}: withdrawn (write-conflict)`]);
       expect(warned.join('\n')).not.toContain('PRIVATE-STORE-TEXT');
       // Not at once: the pause between late passes.
@@ -16809,7 +16811,7 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
       }
       // Nothing of it went by the agent's route, and the log has codes only.
       expect(h.scripted.calls).toHaveLength(before);
-      const lines = warned.filter((line) => line.includes('Gap Review · trigger=gap'));
+      const lines = warned.filter((line) => line.includes('Gap Review · trigger=gap')).map(howItEnded);
       expect(lines).toEqual([
         `[bundle-memory] Gap Review · trigger=gap ended: sequences ${gap.fromSequence}–${gap.throughSequence} are a gap: not reviewed in full, kept in history. For timeline entry ${gap.ordinal}: failed (request-failed)`,
         `[bundle-memory] Gap Review · trigger=gap ended: sequences ${gap.fromSequence}–${gap.throughSequence} are a gap: not reviewed in full, kept in history. For timeline entry ${gap.ordinal}: failed (request-failed)`,
