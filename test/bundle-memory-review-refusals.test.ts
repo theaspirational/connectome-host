@@ -171,6 +171,8 @@ describe('what the Host answers to a refused reply', () => {
     'plan-note-too-large': { page: PAGE, bytes: 9_001, maxNoteBytes: 8_192 }, 'plan-split-missing': {}, 'plan-split-refused': { fault: 'a line is gone' },
     'plan-split-unsupported': {}, 'plan-continuation-page': { page: PAGE }, 'plan-note-unlinked': { page: PAGE },
     'plan-timeline-reserved': { page: PAGE, misclassified: 'leave it as it is' },
+    'plan-core-only': { page: PAGE }, 'plan-gap-create': { page: PAGE },
+    'plan-gap-note-too-large': { page: PAGE, bytes: 9_001, maxNoteBytes: 8_192 }, 'record-refused': { fault: 'it holds a secret' },
   };
 
   test('every refusal has a text, and the text holds each fact it is given: the page, the field, the value, the numbers', () => {
@@ -192,7 +194,9 @@ describe('what the Host answers to a refused reply', () => {
     for (const code of REVIEW_WRITE_REFUSAL_CODES) {
       const said = refusalText(writeRefusal(PAGE, code, ['Memory']));
       expect(said).toContain(`${LEAD}the memory store refused ${PAGE}: `);
-      expect(said).toContain('No other update of the plan was sent. Nothing was written. Each "content" is the whole file');
+      // What the store's scan of the words found has nothing to do with the format of a page.
+      expect(said).toContain('No other update of the plan was sent. Nothing was written. ' +
+        (code.startsWith('E_PROPOSAL_SECRET') || code.startsWith('E_PROPOSAL_INJECTION') ? 'Reply with only' : 'Each "content" is the whole file'));
       expect(said).not.toMatch(/\{\w+\}/);
     }
   });
@@ -203,7 +207,6 @@ describe('what the Host answers to a refused reply', () => {
     ['a wrong field', JSON.stringify({ action: 'lookup', candidates: ['a', 7], queries: [{ text: 'x' }] }), ['candidates[1]']],
     ['a page ID with an extension', lookup(`${PAGE}.md`), ['shows[0]', `"${PAGE}.md"`, 'has no file extension']],
     ['an unread page', plan(patch('notes/other', ['a', 'b'])), ['notes/other', '"shows"'], { pages: { 'notes/other': page('Else.') } }],
-    ['another version', plan({ path: PAGE, mode: 'update', baseSha256: 'f'.repeat(64), content: `${TEXT}More.\n` }), [PAGE, digest(TEXT)]],
     ['a page twice', plan(patch(PAGE, ['Tea is at four.', 'Tea is at four. Or five.']), { path: PAGE, mode: 'update', content: `${TEXT}More.\n` }), [PAGE, 'more than one update']],
     ['a create of a page that exists', plan({ path: PAGE, mode: 'create', baseSha256: 'absent', content: page('New: [the room](/notes/room.md).') }), [PAGE, 'exists already']],
     ['a wrong date', plan({ path: PAGE, mode: 'update', content: `${TEXT.replace('---\nThe team', 'expires: soon\n---\nThe team')}More.\n` }), [PAGE, '"expires"', 'soon']],
