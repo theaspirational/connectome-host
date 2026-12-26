@@ -83,6 +83,7 @@ import type { Membrane, NormalizedRequest } from '@animalabs/membrane';
 import { storedBodyDigest, type AnsweredRequestReceipt } from '@animalabs/agent-framework';
 import { OPERATION_ID_RE, digest as sha256Text } from './okfy.js';
 import type { BundleMemoryCoordinator, NativeReviewPassCode, NativeReviewPassStage, UnreconciledReviewWrite } from './coordinator.js';
+import { correctionLabels } from './coordinator.js';
 import { buildAtomicUnits, checkCutAt, getToolResultIds, getToolUseIds, type CutAtBlocker } from './cut-planner.js';
 import { isPrivateAttemptViewSupported } from './host-private-attempts.js';
 import { effectiveNativeOutputReserveTokens } from './review-room.js';
@@ -3474,7 +3475,7 @@ export class BundleMemoryStrategy implements ContextStrategy {
                 : 'pass-failed';
     pressure.lastFailure = { reason: sent ? 'review-failed' : 'review-not-started', cause };
     const failedRound = outcome && !outcome.ok && outcome.nativeFailureRound ? `, round=${outcome.nativeFailureRound}` : '';
-    const corrected = outcome && !outcome.ok && outcome.nativeCorrection?.split(',').every((code) => GAP_CAUSE_RE.test(code))
+    const corrected = outcome && !outcome.ok && correctionLabels(outcome.nativeCorrection)
       ? `, correction=${outcome.nativeCorrection}` : '';
     console.warn(`[bundle-memory] v1 pressure attempt ${pressure.attempts}/${maxAttempts} ` +
       `${sent ? 'failed after a model round' : 'sent no model round'}: ${cause} ` +
@@ -3581,12 +3582,8 @@ export class BundleMemoryStrategy implements ContextStrategy {
         : reason === 'idle-quiet' ? 'quiet'
         : forced ? forcedTrigger : 'unknown';
       // v1IdleReview: the idle starts, and no other, run with the recipe's guidance and limits for them.
-      // Their rounds and read calls are the ones the assessment found room for under the ceiling.
       const idle = trigger === 'early' || trigger === 'cache-ttl' || trigger === 'quiet';
-      const configuredIdle = idle ? this.config.nativeReview.v1IdleReview : undefined;
-      // A wider page read (maxShowChars) only as the room found for it: a start that sized no reserve reads the ordinary amount.
-      const idleBase = configuredIdle ? (({ maxShowChars: _asked, ...rest }) => rest)(configuredIdle) : undefined;
-      const idleReview = idleBase;
+      const idleReview = idle ? this.config.nativeReview.v1IdleReview : undefined;
       const pass: NativeReviewPassOptions = idleReview ? { ...native.pass, idleReview } : native.pass;
       const started = this.executeReviewPass('native', ctx, native.backlogKey, pass, native.source,
         reason ? () => this.announceAutoStart(reason) : undefined, pressureRecovery, trigger);

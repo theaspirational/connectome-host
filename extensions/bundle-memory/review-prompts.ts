@@ -23,6 +23,8 @@ export interface ReviewPromptSpec {
   readonly vars?: readonly string[];
   /** Words every text for this key must keep, because the Host's parser or checks rely on them. */
   readonly required?: readonly string[];
+  /** Each of `required` may stand only once: context-manager refuses compaction instructions that repeat one. */
+  readonly requiredOnce?: true;
 }
 
 /** Upper bound on one recipe text, in UTF-16 code units after trimming. */
@@ -44,6 +46,9 @@ const FACTS = ['page', 'sha', 'field', 'value', 'other', 'links', 'index', 'coun
 const CORRECTION_WHY: Readonly<Record<string, string>> = {
   'reply-empty': 'it held no text',
   'tool-call-refused': 'it called a native tool; tools are not available to Memory Review, and nothing was dispatched',
+  'lookup-repeated':
+    'the lookup asks only for what this pass was answered already, and nothing has changed since: decide with what you have, or ' +
+    'ask for something else',
   'candidate-search-required':
     'it names candidates, but this pass has searched no notes yet: send a "lookup" with "queries" first, then decide',
   'plan-search-required':
@@ -136,10 +141,6 @@ const SOURCE_REFUSED: Readonly<Record<string, string>> = {
   noRoom: 'no room is left for it beside what this pass holds now; it was not read',
 };
 
-const LATE_ID_RULE =
-  'In "shows" and in an update "path" give a concept ID exactly as a search result of this pass returned it: it starts with notes/, ' +
-  'is lowercase and has no file extension ("notes/example", never "notes/example.md"). While no search of this pass has returned an ID, ' +
-  'send a lookup with "queries" only and "shows":[], and open the hits in a following lookup.';
 
 const specs: Record<string, ReviewPromptSpec> = {
   // ---- The shared Read-Before-Write protocol (readBeforeWriteProtocolLines) ----
@@ -655,7 +656,6 @@ const specs: Record<string, ReviewPromptSpec> = {
   },
   'gap.ids': {
     text: '- In "shows" give an ID exactly as a search returned it: notes/..., lowercase, no ".md".',
-    vars: ['idRule'],
   },
   'gap.history': {
     text: '- Memory already holds what came after the stretch. Search your notes on every candidate and open the pages you may ' +
@@ -850,6 +850,7 @@ const specs: Record<string, ReviewPromptSpec> = {
       'Keep names, numbers, dates and quoted rules exactly. Leave out searches and pages that led to nothing.',
     vars: ['transcript'],
     required: ['{transcript}'],
+    requiredOnce: true,
   },
   'compaction.update': {
     text: 'This is your summary of the earlier part of this private Memory Review:\n\n<summary>\n{previous}\n</summary>\n\n' +
@@ -858,6 +859,7 @@ const specs: Record<string, ReviewPromptSpec> = {
       'conclusion that still stands, in its exact words, and correct those the later rounds changed.',
     vars: ['transcript', 'previous'],
     required: ['{transcript}', '{previous}'],
+    requiredOnce: true,
   },
   'compaction.note': {
     text: 'Host note: to make room, the earlier rounds of this private Review were replaced by the summary below. ' +
@@ -969,7 +971,7 @@ export const RETIRED_REVIEW_PROMPT_KEYS: readonly string[] = [
  * Placeholders the Host no longer fills. A recipe's text that uses one was worded for a rule that is gone, so it is
  * ignored like a retired key and the Host's own text is sent.
  */
-const RETIRED_PLACEHOLDERS: ReadonlySet<string> = new Set(['roundsLeft', 'loopBudget', 'readsLeft', 'maxUpdates', 'rule', 'ids']);
+const RETIRED_PLACEHOLDERS: ReadonlySet<string> = new Set(['roundsLeft', 'loopBudget', 'readsLeft', 'maxUpdates', 'rule', 'ids', 'idRule']);
 
 function usesRetiredPlaceholder(text: string, spec: ReviewPromptSpec): boolean {
   return [...text.matchAll(PLACEHOLDER)].some((match) => RETIRED_PLACEHOLDERS.has(match[1]!) && !spec.vars?.includes(match[1]!));
@@ -1027,6 +1029,7 @@ function checkText(key: string, raw: string, spec: ReviewPromptSpec): string {
   }
   for (const word of spec.required ?? []) {
     if (!text.includes(word)) throw new Error(`${where} must keep ${word}: the Host relies on it`);
+    if (spec.requiredOnce && text.split(word).length > 2) throw new Error(`${where} must hold ${word} only once`);
   }
   return text;
 }

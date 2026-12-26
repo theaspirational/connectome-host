@@ -125,22 +125,22 @@ describe('v1 admission cap plus Review reserves vs the Review ceiling at recipe 
     expect(refusal(v1(AGENT, { reviewCeilingTokens: 112_432, lookupReserveTokens: 10_000, suffixReserveTokens: 2049 })))
       .toContain('suffix reserve 2049 (nativeReview.suffixReserveTokens)');
     // lookupReserveTokens unset: derived from the Read-Before-Write caps, as the extension resolves it
-    // (8 x max(2000, 8000 / 2) + 5 x 1024 = 37120 by default; 0 is an explicit value).
+    // (one search 2000 + one page 8000 / 2 + its step 1024 + the note of a fold 4000 = 11024 by default; 0 is an explicit value).
     const resolved = resolveBundleMemoryConfig({ bundlePath: '/tmp/b', dnaSha256: 'b'.repeat(64), readBeforeWrite: RBW,
       nativeReview: { ...V1 } }).nativeReview;
-    expect(resolved.lookupReserveTokens).toBe(37_120);
+    expect(resolved.lookupReserveTokens).toBe(11_024);
     expect(resolved.suffixReserveTokens).toBe(2048);
-    expect(refusal(v1(AGENT, { reviewCeilingTokens: 139_552 }))).toBe('');
-    expect(refusal(v1(AGENT, { reviewCeilingTokens: 139_551 })))
-      .toContain('+ lookup reserve 37120 (nativeReview.lookupReserveTokens, derived from the readBeforeWrite caps) = 139552');
-    const caps = { enabled: true, maxReadCalls: 2, maxRounds: 3 };
+    expect(refusal(v1(AGENT, { reviewCeilingTokens: 113_456 }))).toBe('');
+    expect(refusal(v1(AGENT, { reviewCeilingTokens: 113_455 })))
+      .toContain('+ lookup reserve 11024 (nativeReview.lookupReserveTokens, derived from the readBeforeWrite caps) = 113456');
+    const caps = { enabled: true, maxQueryTokens: 1000, maxShowChars: 4000 };
     expect(resolveBundleMemoryConfig({ bundlePath: '/tmp/b', dnaSha256: 'b'.repeat(64), readBeforeWrite: caps,
-      nativeReview: { ...V1 } }).nativeReview.lookupReserveTokens).toBe(2 * 4000 + 2 * 1024);
-    expect(refusal(v1(AGENT, { reviewCeilingTokens: 84_000 + 2048 + 16_384 + 10_048 }, caps))).toBe('');
+      nativeReview: { ...V1 } }).nativeReview.lookupReserveTokens).toBe(1000 + 2000 + 1024 + 4000);
+    expect(refusal(v1(AGENT, { reviewCeilingTokens: 84_000 + 2048 + 16_384 + 8024 }, caps))).toBe('');
     expect(refusal(v1(AGENT, { lookupReserveTokens: 0, reviewCeilingTokens: 102_431 }))).toContain('= 102432 exceeds');
     // No reviewCeilingTokens: the configured limit is the ceiling.
     expect(refusal(v1(AGENT, { lookupReserveTokens: 0 }))).toBe('');
-    expect(refusal(v1(AGENT, {}))).toContain('exceeds the Review ceiling 105000 (agent.contextBudgetTokens) by 34552');
+    expect(refusal(v1(AGENT, {}))).toContain('exceeds the Review ceiling 105000 (agent.contextBudgetTokens) by 8456');
     // The compat fixture's live shape (100k, maxTokens 8192, lookup 0, no ceiling): 90240 <= 100000.
     expect(refusal(v1({ contextBudgetTokens: 100_000, maxTokens: 8192 }, { lookupReserveTokens: 0, v1PressureMaxAttempts: 3 }))).toBe('');
     // The runtime and the preflight use one output-reserve rule.
@@ -176,7 +176,7 @@ describe('v1 admission cap plus Review reserves vs the Review ceiling at recipe 
     expect(refusal(v1(AGENT, tight, false))).toBe('');
     expect(refusal(v1(AGENT, { ...tight, reviewCeilingTokens: 'big' }))).toBe('');
     expect(refusal(v1(AGENT, { ...tight, lookupReserveTokens: -1 }))).toBe('');
-    expect(refusal(v1(AGENT, { reviewCeilingTokens: 50_000 }, { enabled: true, maxReadCalls: 1.5 }))).toBe('');
+    expect(refusal(v1(AGENT, { reviewCeilingTokens: 50_000 }, { enabled: true, maxShowChars: 1.5 }))).toBe('');
     // An extension found by its path is checked too.
     const byPath = recipe(AGENT, { ...V1, ...tight }, 'memory');
     (byPath.extensions.memory.config as Record<string, unknown>).readBeforeWrite = RBW;

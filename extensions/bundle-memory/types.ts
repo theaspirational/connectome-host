@@ -451,15 +451,13 @@ export interface NativeReviewConfig {
    * A native pass whose private rounds outgrow the room under the Review ceiling folds its older rounds into
    * one note (agent-framework compactPrivateTail with context-manager's compactTranscript), instead of
    * ending at round-exceeds-ceiling, and a round the provider refuses as too long is folded and sent once
-   * more. A note read only in a folded round must be read again before a plan updates it. For such a pass the
-   * read-call cap (maxReadCalls) counts each lookup, not the whole pass, and its start holds room for one such
-   * lookup (oneRoundLookupReserveTokens); maxRounds, the plan size and the ceiling bound the rest. The recipe
-   * check at load still asks for the whole lookup reserve: the installed packages may not be able to fold.
+   * more. A page read only in a folded round is read again before a plan replaces it whole; a patch of it needs no
+   * new read.
    * Used only where the installed framework and context manager have both functions; elsewhere the option
    * changes nothing. `mode: "ledger"` writes the summary from the Host's pass journal without a model.
    * A late Review (v1GapReview) folds its own rounds the same way, by its own route and under its own ceiling; its
-   * opening message, the whole source, is never folded or shortened, and a held turn ends a fold. Its trigger is a share
-   * of the room above that message. A part of the source folded away before it was sent counts as unread.
+   * opening message, the whole source, is never folded or shortened, and a held turn ends a fold. The trigger of
+   * every pass is a share of the room above its opening message. A part of the source folded away before it was sent counts as unread.
    * Absent or `enabled: false`: no pass folds.
    */
   compaction?: NativeReviewCompactionConfig;
@@ -650,7 +648,7 @@ export const ORDINARY_REVIEW_PLAN_UPDATES = 4;
 /** nativeReview.compaction as a recipe writes it. */
 export interface NativeReviewCompactionConfig {
   enabled?: boolean;
-  /** Fold when the next round's request plus output reserve passes this share of the ceiling (default 0.85). */
+  /** Fold when the next round's request plus output reserve passes this share of the room above the opening message (default 0.85). */
   triggerFraction?: number;
   /**
    * Rounds kept verbatim at the end of the tail (default 2). A request that is over the ceiling with these kept

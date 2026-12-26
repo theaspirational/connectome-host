@@ -539,7 +539,7 @@ export function privateRoundRetrySettings(retry: MembraneConfig['retry']): Retry
 
 /**
  * The most times one pass sends a failed private round again, all its rounds together, rate limits included.
- * membrane's policy may allow fewer. Resends spend none of the pass's maxRounds. This bounds these resends only:
+ * membrane's policy may allow fewer. This bounds these resends only:
  * not a Gap Review request's own retry inside membrane.complete, the framework's provider waits and holds, or
  * the Host's later passes and Gap Review tries.
  */

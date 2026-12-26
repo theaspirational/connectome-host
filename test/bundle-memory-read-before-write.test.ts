@@ -39,8 +39,6 @@ describe('Bundle Memory Read-Before-Write — Config & Parser Validation', () =>
         dnaSha256: validPin,
         readBeforeWrite: {
           enabled: true,
-          maxReadCalls: 4,
-          maxRounds: 3,
           maxQueryHits: 3,
           maxQueryTokens: 1000,
           maxShowChars: 2000,
@@ -48,8 +46,6 @@ describe('Bundle Memory Read-Before-Write — Config & Parser Validation', () =>
       }).readBeforeWrite,
     ).toEqual({
       enabled: true,
-      maxReadCalls: 4,
-      maxRounds: 3,
       maxQueryHits: 3,
       maxQueryTokens: 1000,
       maxShowChars: 2000,
@@ -59,17 +55,9 @@ describe('Bundle Memory Read-Before-Write — Config & Parser Validation', () =>
       resolveBundleMemoryConfig({
         bundlePath: '/tmp/b',
         dnaSha256: validPin,
-        readBeforeWrite: { enabled: true, maxReadCalls: 0 },
+        readBeforeWrite: { enabled: true, maxQueryTokens: 0 },
       }),
-    ).toThrow(/maxReadCalls/);
-
-    expect(() =>
-      resolveBundleMemoryConfig({
-        bundlePath: '/tmp/b',
-        dnaSha256: validPin,
-        readBeforeWrite: { enabled: true, maxRounds: 1 },
-      }),
-    ).toThrow(/maxRounds/);
+    ).toThrow(/maxQueryTokens/);
 
     expect(() =>
       resolveBundleMemoryConfig({
@@ -114,7 +102,7 @@ describe('Bundle Memory Read-Before-Write — Config & Parser Validation', () =>
 
     // Rejects destructive actions
     for (const badAction of ['delete', 'reorganize', 'move', 'merge', 'split', 'write']) {
-      expect(() => parseReadBeforeWriteStep(JSON.stringify({ action: badAction }))).toThrow(/Unsupported/);
+      expect(() => parseReadBeforeWriteStep(JSON.stringify({ action: badAction }))).toThrow(/its "action" is "\w+"; it must be/);
     }
 
     // Rejects delete mode or null content
@@ -125,7 +113,7 @@ describe('Bundle Memory Read-Before-Write — Config & Parser Validation', () =>
           updates: [{ path: 'notes/harbor-watch', mode: 'delete', content: 'x' }],
         }),
       ),
-    ).toThrow(/Unsupported update mode/);
+    ).toThrow(/the update of notes\/harbor-watch has "mode" "delete"; this pass takes "create", "update"/);
     expect(() =>
       parseReadBeforeWriteStep(
         JSON.stringify({
@@ -133,7 +121,7 @@ describe('Bundle Memory Read-Before-Write — Config & Parser Validation', () =>
           updates: [{ path: 'notes/harbor-watch', mode: 'update', content: null }],
         }),
       ),
-    ).toThrow(/delete is not supported/);
+    ).toThrow(/the update of notes\/harbor-watch needs a non-empty "content" or a "patch"/);
 
     // Rejects multi-note plan (preserves single-update pilot limit)
     expect(() =>
@@ -146,12 +134,12 @@ describe('Bundle Memory Read-Before-Write — Config & Parser Validation', () =>
           ],
         }),
       ),
-    ).toThrow(/at most one concept/);
+    ).toThrow(/"updates" holds 2 entries, at most 1 fit/);
 
     // Rejects DNA lookup and DNA edit
     expect(() =>
       parseReadBeforeWriteStep(JSON.stringify({ action: 'lookup', shows: ['dna/10-discipline'] })),
-    ).toThrow(/protected DNA/);
+    ).toThrow(/dna\/10-discipline.*dna\//);
     expect(() =>
       parseReadBeforeWriteStep(
         JSON.stringify({
@@ -159,6 +147,6 @@ describe('Bundle Memory Read-Before-Write — Config & Parser Validation', () =>
           updates: [{ path: 'dna/10-discipline', mode: 'update', content: 'tamper' }],
         }),
       ),
-    ).toThrow(/protected DNA/);
+    ).toThrow(/dna\/10-discipline.*dna\//);
   });
 });
