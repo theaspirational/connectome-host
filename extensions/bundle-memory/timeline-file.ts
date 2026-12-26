@@ -201,17 +201,18 @@ export interface TimelineStretch {
 export function timelineStretches(
   ids: readonly string[], rows: readonly TimelineSourceRow[], session: string, branches: readonly string[],
 ): TimelineStretch[] {
-  const at = new Map<string, TimelineSourceRow[]>();
-  for (const row of rows) {
-    const stamp = timelineStamp(row.at);
-    const same = at.get(stamp);
-    if (same) same.push(row);
-    else at.set(stamp, [row]);
-  }
-  return ids.flatMap((page) => {
-    const [, start = '', end = '', kind = '', key = ''] = TIMELINE_ID_RE.exec(page) ?? [];
-    for (const first of at.get(start) ?? []) {
-      for (const last of at.get(end) ?? []) {
+  const seconds = (stamp: string): number =>
+    Date.parse(stamp.replace(/^(\d{4})(\d\d)(\d\d)t(\d\d)(\d\d)(\d\d)z$/, '$1-$2-$3T$4:$5:$6Z')) / 1000;
+  const named = ids.flatMap((page) => {
+    const [, start, end, kind, key] = TIMELINE_ID_RE.exec(page) ?? [];
+    return start === undefined ? [] : [{ page, start: seconds(start), end: seconds(end!), kind: kind!, key: key! }];
+  });
+  // The rows of the named seconds only: a conversation of years has hundreds of thousands, and this is read at every look.
+  const at = new Map<number, TimelineSourceRow[]>(named.flatMap(({ start, end }) => [[start, []], [end, []]]));
+  for (const row of rows) at.get(Math.floor(row.at.getTime() / 1000))?.push(row);
+  return named.flatMap(({ page, start, end, kind, key }) => {
+    for (const first of at.get(start)!) {
+      for (const last of at.get(end)!) {
         if (last.sequence >= first.sequence && branches.some((branch) => timelineSourceKey({ session, branch, first, last }) === key)) {
           return [{ page, kind, first, last }];
         }
