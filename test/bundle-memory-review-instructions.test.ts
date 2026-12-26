@@ -1,29 +1,17 @@
-import { isolateWith } from './bundle-memory-host.js';
 import { afterEach, describe, expect, test } from 'bun:test';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import {
-  AgentFramework,
-  resolveTimeZone,
-  type Module,
-  type ModuleContext,
-  type ProcessEvent,
-} from '@animalabs/agent-framework';
+import type { AgentFramework } from '@animalabs/agent-framework';
 import type { StoredMessage } from '@animalabs/context-manager';
 import {
   Membrane,
   type NormalizedRequest,
-  type ProviderAdapter,
-  type ProviderRequest,
-  type ProviderResponse,
 } from '@animalabs/membrane';
 import {
   BundleMemoryCoordinator,
   resolveBundleMemoryConfig,
   runMemoryReview,
-  type BundleMemoryModule,
-  type BundleMemoryStrategy,
   type ReviewQueryResult,
   type ReviewShowResult,
 } from '../extensions/bundle-memory/index.js';
@@ -39,10 +27,7 @@ import {
 import { BUNDLE_MEMORY_GUIDANCE_ENV_REFUSAL } from '../extensions/bundle-memory/recipe-checks.js';
 import { loadRecipeForStart, loadSavedRecipeForStart, startRefusal } from './bundle-memory-host.js';
 import { loadExtensions } from '../src/extensions.js';
-import { extensionRequestHooks } from './bundle-memory-host.js';
-import { composeMcplChildEnv, mergeRecipeServers } from '../src/mcpl-config.js';
-import { buildFrameworkStrategy } from '../src/framework-strategy.js';
-import { buildFrameworkAgentConfig } from '../src/framework-agent-config.js';
+import { bootRecipe } from './fixtures/recipe-review-host.js';
 import { provisionBundleMemory } from '../extensions/bundle-memory/scripts/provision-bundle-memory.js';
 
 const validPin = 'b'.repeat(64);
@@ -426,67 +411,6 @@ const OKFY_REPO = process.env.OKFY_REPO ?? '';
 const HAS_PINNED_OKFY =
   OKFY_PYTHON.length > 0 && existsSync(OKFY_PYTHON) && OKFY_REPO.length > 0 && existsSync(join(OKFY_REPO, '.git'));
 
-class RecordingAdapter implements ProviderAdapter {
-  readonly name = 'mock-review-guidance';
-  readonly reportsContentAlterations = true;
-  readonly usageCacheConvention = 'cache-excluded' as const;
-  readonly streamRequests: ProviderRequest[] = [];
-  readonly completeRequests: ProviderRequest[] = [];
-  supportsModel(): boolean {
-    return true;
-  }
-  private reply(request: ProviderRequest, text: string): ProviderResponse {
-    return {
-      content: [{ type: 'text', text }],
-      stopReason: 'end_turn',
-      usage: { inputTokens: 40, outputTokens: 12 },
-      model: request.model,
-      rawRequest: request,
-      raw: { mock: true },
-    };
-  }
-  async complete(request: ProviderRequest, options?: Parameters<ProviderAdapter['complete']>[1]) {
-    options?.onRequest?.(request);
-    this.completeRequests.push(structuredClone(request));
-    return this.reply(request, JSON.stringify({ action: 'no_change', summary: 'nothing durable', candidates: [] }));
-  }
-  async stream(
-    request: ProviderRequest,
-    callbacks: Parameters<ProviderAdapter['stream']>[1],
-    options?: Parameters<ProviderAdapter['stream']>[2],
-  ) {
-    options?.onRequest?.(request);
-    this.streamRequests.push(structuredClone(request));
-    callbacks.onChunk?.('Acknowledged turn.');
-    return this.reply(request, 'Acknowledged turn.');
-  }
-}
-
-class InboxModule implements Module {
-  readonly name = 'synthetic-inbox';
-  private ctx: ModuleContext | null = null;
-  async start(ctx: ModuleContext) {
-    this.ctx = ctx;
-  }
-  async stop() {
-    this.ctx = null;
-  }
-  getTools() {
-    return [];
-  }
-  async handleToolCall() {
-    return { success: false, isError: true, error: 'no tools' };
-  }
-  async onProcess(event: ProcessEvent) {
-    if (event.type === 'external-message' && this.ctx) {
-      const e = event as unknown as { participant: string; content: string };
-      this.ctx.addMessage(e.participant, [{ type: 'text', text: e.content }]);
-      return { requestInference: ['PilotAgent'] };
-    }
-    return {};
-  }
-}
-
 function parseEnvFile(path: string): Record<string, string> {
   const out: Record<string, string> = {};
   for (const line of readFileSync(path, 'utf8').split('\n')) {
@@ -535,7 +459,7 @@ describe('bundle-memory reviewInstructions — Host route (pinned local OKFy)', 
   }
 
   test.if(HAS_PINNED_OKFY)('recipe guidance without Read-Before-Write is refused at extension load', async () => {
-    const { recipePath } = await provision({ reviewInstructions: `Keep ${CANARY}.` });
+    const { recipePath } = await provision({ readBeforeWrite: { enabled: false }, reviewInstructions: `Keep ${CANARY}.` });
     const recipe = await loadRecipe(recipePath);
     let message = '';
     try {
@@ -547,65 +471,21 @@ describe('bundle-memory reviewInstructions — Host route (pinned local OKFy)', 
     expect(message).not.toContain(CANARY);
   });
 
-  test.if(HAS_PINNED_OKFY)('recipe guidance reaches only the tool-free Review request, never an ordinary turn', async () => {
+  test.if(HAS_PINNED_OKFY)('recipe guidance reaches only the Review request, never an ordinary turn', async () => {
     const { root, recipePath } = await provision({ readBeforeWrite: { enabled: true }, reviewInstructions: GUIDANCE });
-    const recipe = await loadRecipe(recipePath);
-    const registry = await loadExtensions(recipe);
-    const timeZone = resolveTimeZone(recipe.agent.timezone);
-    const servers = mergeRecipeServers(
-      (recipe.mcpServers ?? {}) as unknown as Record<string, Record<string, unknown>>,
-      [],
-    ).map((server) => ({ ...server, env: composeMcplChildEnv(server.env as Record<string, string> | undefined, timeZone) }));
-    const storePath = join(root, 'store');
-    const isolated = isolateWith(registry, recipe, servers, storePath);
-    const model = recipe.agent.model!;
-    const strategy = buildFrameworkStrategy(recipe, model, timeZone, registry, 'PilotAgent') as BundleMemoryStrategy;
-    const adapter = new RecordingAdapter();
-    const bundleMod = registry.modules[0]!.factory({
-      timeZone,
-      storePath,
-      model,
-      config: registry.modules[0]!.config,
-      agentName: 'PilotAgent',
-      denyTools: [],
-      strategyFactory: () => buildFrameworkStrategy(recipe, model, timeZone, registry, 'PilotAgent'),
-    }) as BundleMemoryModule;
-    const framework = await AgentFramework.create({
-      storePath,
-      membrane: new Membrane(adapter, extensionRequestHooks(registry)),
-      errorPolicy: { maxRetries: 0, onInferenceError: () => ({ retry: false }) },
-      agents: [
-        {
-          ...buildFrameworkAgentConfig(recipe, 'PilotAgent', model, strategy),
-          contextBudgetTokens: 1600,
-          maxTokens: 100,
-          denyToolsAtDispatch: isolated.denyToolsAtDispatch,
-        },
-      ],
-      modules: [new InboxModule(), bundleMod],
-      mcplServers: isolated.servers, channelTools: true,
-    });
-    frameworks.push(framework);
-    bundleMod.setFramework(framework);
-    framework.start();
+    const h = await bootRecipe(recipePath, join(root, 'store'), [JSON.stringify({ action: 'no_change', summary: 'nothing durable', candidates: [] })]);
+    frameworks.push(h.fw);
+    await h.say('Harbor Watch meets Thursdays at Pier Nine.');
+    await h.fw.maintenanceTick();
+    await h.say('And who brings the lamp?');
 
-    framework.pushEvent({
-      type: 'external-message',
-      participant: 'Alice',
-      content: 'Harbor Watch meets Thursdays at Pier Nine.',
-    } as unknown as ProcessEvent);
-    await framework.runUntilIdle();
-    const review = await strategy.triggerMemoryReview();
-    expect(review.ok).toBe(true);
-
-    expect(adapter.streamRequests.length).toBeGreaterThan(0);
-    for (const req of adapter.streamRequests) {
+    expect(h.adapter.ordinary).toHaveLength(2);
+    for (const req of h.adapter.ordinary) {
       expect(JSON.stringify(req)).not.toContain(REVIEW_GUIDANCE_HEADER);
       expect(JSON.stringify(req)).not.toContain('Retain standing decisions');
     }
-    expect(adapter.completeRequests).toHaveLength(1);
-    const reviewReq = adapter.completeRequests[0]!;
-    expect(reviewReq.tools).toBeUndefined();
+    expect(h.adapter.reviews).toHaveLength(1);
+    const reviewReq = h.adapter.reviews[0]!;
     const serialized = JSON.stringify(reviewReq.messages);
     expect(serialized.split('Retain standing decisions').length).toBe(2);
     expect(serialized).toContain(JSON.stringify(REVIEW_GUIDANCE_HEADER).slice(1, -1));

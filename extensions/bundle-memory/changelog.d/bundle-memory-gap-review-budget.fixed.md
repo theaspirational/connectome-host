@@ -8,9 +8,8 @@
   is on or off.
 - **Compatibility**: with `v1GapReviewProvider` or `v1GapReviewModel` naming a route whose window the Host does not know
   (any provider but Anthropic's own API, or a model outside membrane's table), a recipe must now set
-  `nativeReview.v1GapReviewCeilingTokens` or `nativeReview.reviewCeilingTokens`. Without either no late Review runs: the
-  agent's own limit does not stand in for the route's. One notice says so (`route-budget-unknown`), ordinary replies go
-  on, no attempt is counted, and the gaps are taken once a figure is set. `v1GapReviewCeilingTokens` bounds the late
+  `nativeReview.v1GapReviewCeilingTokens` or `nativeReview.reviewCeilingTokens`. Without either that route is not used
+  (`route-budget-unknown`, one notice): the agent's own model does the Review. `v1GapReviewCeilingTokens` bounds the late
   Review and the recovery of missing Timeline records only; `reviewCeilingTokens` also bounds the ordinary Reviews, and a recipe that gives those too little room is
   refused at load. Each is a local bound and no proof that the provider takes a request of that size.
 - Output floor of `v1GapReviewCeilingTokens`: each late request reserves 16,384 tokens for its reply, or

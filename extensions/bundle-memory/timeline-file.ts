@@ -239,6 +239,8 @@ export interface TimelineFileInput {
   forNotes?: string;
   /** Written as already folded (`folded: true`): nothing in it is left for an idle pass to fold. Absent: `folded: false`. */
   folded?: true;
+  /** The page of a Gap Review: whether the pass read its stretch to the end, the Host's own fact (`gap_closed`). */
+  gapClosed?: boolean;
 }
 
 /**
@@ -309,6 +311,8 @@ export function buildTimelineFile(input: TimelineFileInput): TimelineFile | null
     `folded: ${input.folded ? 'true' : 'false'}`,
     // Idle takes a record that holds something for the topic pages before the others (timelineNeedsNotes).
     ...(forNotes ? ['needs_notes: true'] : []),
+    // Read where the process ended between the publication and the credit (creditProvenRows).
+    ...(input.gapClosed !== undefined ? [`gap_closed: ${input.gapClosed}`] : []),
     '---',
     '',
     body,
@@ -362,6 +366,12 @@ export function timelineFoldState(text: string): 'folded' | 'unfolded' | null {
 export function timelineNeedsNotes(text: string): boolean {
   const keys = frontmatterLines(text)?.lines.filter((line) => line.startsWith('needs_notes:'));
   return keys?.length === 1 && /^needs_notes:[ \t]+true[ \t]*$/.test(keys[0]!);
+}
+
+/** Whether the page of a Gap Review says that the Review closed its gap. A page an earlier Host wrote does not say. */
+export function timelineClosesGap(text: string): boolean {
+  const keys = frontmatterLines(text)?.lines.filter((line) => line.startsWith('gap_closed:'));
+  return keys?.length === 1 && /^gap_closed:[ \t]+true[ \t]*$/.test(keys[0]!);
 }
 
 /**

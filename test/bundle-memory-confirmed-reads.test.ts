@@ -202,7 +202,7 @@ describe('confirmed reads: one version for the whole request', () => {
     commit('round 0');
     const stopFile = join(root, 'stop');
     // Each round rewrites every page and commits, bounded by the round count.
-    const writer = Bun.spawn(['/bin/sh', '-c', `i=0; while [ $i -lt 400 ] && [ ! -e "$1" ]; do i=$((i+1));
+    const writer = Bun.spawn(['/bin/sh', '-c', `i=0; while [ $i -lt 20000 ] && [ ! -e "$1" ]; do i=$((i+1));
       for p in a b c; do echo "round $i" > "$2/notes/$p.md"; done
       git -C "$2" -c user.name=Fixture -c user.email=fixture@invalid -c commit.gpgsign=false -c gc.auto=0 commit -qam "round $i" || exit 1
       done`, 'sh', stopFile, bundle], { env: gitEnv, stdout: 'ignore', stderr: 'pipe' });

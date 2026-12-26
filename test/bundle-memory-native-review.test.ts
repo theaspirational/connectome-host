@@ -58,7 +58,7 @@ import {
   NATIVE_HANDOFF_RECORD_LINE, NATIVE_HANDOFF_RECORD_OPENING, NATIVE_HANDOFF_RECORD_RULES, NATIVE_HANDOFF_RECORD_RULES_HEADER,
   nativeHandoffRecordLine, parseRbwHandoff, parseReadBeforeWriteStep, LATE_REVIEW_LINES, NATIVE_NEED_WAKE_LINE,
 } from '../extensions/bundle-memory/review-runner.js';
-import { V1_LATE_CONFLICT_ATTEMPTS, V1_LATE_REQUEST_ATTEMPTS, V1_LATE_REQUEST_PAUSE_MS } from '../extensions/bundle-memory/strategy.js';
+import { V1_LATE_CONFLICT_ATTEMPTS, V1_LATE_REQUEST_ATTEMPTS, V1_LATE_REQUEST_PAUSE_MS, V1_LATE_ROUTE_REST_MS } from '../extensions/bundle-memory/strategy.js';
 import { V1_SNAPSHOT_TURN_POLL_MS, V1_SNAPSHOT_TURN_WAIT_MAX_MS } from '../extensions/bundle-memory/strategy.js';
 import { createReviewWaits } from '../src/review-wait.js';
 import { V1_HANDOFF_NOTE_NEWER, storedStateFault } from '../extensions/bundle-memory/strategy.js';
@@ -104,7 +104,7 @@ import { isolateMemoryTools, offersHistorySearch } from '../extensions/bundle-me
 import {
   digest, openReviewMemory, OkfyDeleteRefusedError, OkfyMoveRefusedError, OkfyWriteAmbiguousError, OkfyWriteRefusedError, type ReviewWritePlan, type ReviewMemory,
 } from '../extensions/bundle-memory/okfy.js';
-import { provisionBundleMemory, type ProvisionResult } from '../extensions/bundle-memory/scripts/provision-bundle-memory.js';
+import { provisionBundleMemory, readSampleOkfyPin, type ProvisionResult } from '../extensions/bundle-memory/scripts/provision-bundle-memory.js';
 import { CodexSubscriptionAdapter } from '../src/codex-subscription-adapter.js';
 import { codexLoginFixture } from './fixtures/codex-login.js';
 import { supportsPrivateAttemptView } from '../src/private-attempt-view.js';
@@ -3683,7 +3683,7 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
       const bundle = provisionBundleMemory({
         targetDir: join(root, 'pilot'), okfyPython: OKFY_PYTHON!, okfyRepo: OKFY_REPO!, hostEnv: env,
       });
-      expect(bundle.okfyPin).toBe('ebb8827d0cfd587c01da666a8ad8864bf9df7d32');
+      expect(bundle.okfyPin).toBe(readSampleOkfyPin());
       const git = (...args: string[]) =>
         execFileSync('git', ['-C', bundle.bundleDir, ...args], { env, encoding: 'utf8' }).trim();
       const before = git('rev-parse', 'HEAD');
@@ -8163,21 +8163,28 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
           }
         }, 120_000);
 
-        test(`recovery whose route never answers, ${mode}: three short tries of the oldest gap, then none without history proof, also after a restart; the gap after it gets its own with the range named unreviewed; nothing is recorded, written or credited, and replies go on`, async () => {
+        test(`recovery whose route never answers, ${mode}: three short tries of the oldest gap${background ? ', then two by the agent\'s own model' : ''}, then none without history proof, also after a restart; the gap after it gets its own with the range named unreviewed; nothing is recorded, written or credited, and replies go on`, async () => {
           const made = await handoffHarness(...byRoute(background, 72_000));
           const { h, clock, reopen } = made;
           const gaps = await chain(made, ONE);
           const [credited, entries] = [h.strategy.getReviewedThroughSequence(), h.strategy.getV1Timeline()];
           holdLate(h, false);
+          const tried = (x: H) => [...(background ? x.scriptedLate.calls : []), ...x.scripted.calls].filter((c) => c.kind === 'late').map((c) => c.request);
           for (let i = 0; i < 3; i++) await tickBy(h, background, clock, V1_RECOVERY_PAUSE_MAX_MS);
-          expect(standing(h)).toMatchObject({ need: 'review', throughSequence: gaps[0]!.throughSequence, attempts: 3, standing: 'history-unproven' });
+          expect(lateBy(h, background)).toHaveLength(3);
+          if (background) {
+            expect(standing(h)).toMatchObject({ need: 'review', throughSequence: gaps[0]!.throughSequence, attempts: 3, standing: 'waiting' });
+            for (let i = 0; i < 2; i++) await tickBy(h, background, clock, V1_RECOVERY_PAUSE_MAX_MS);
+          }
+          expect(standing(h)).toMatchObject({ need: 'review', throughSequence: gaps[0]!.throughSequence, 
+            ...(background ? { attempts: V1_RECOVERY_ATTEMPTS, standing: 'attempts-used' } : { attempts: 3, standing: 'history-unproven' }) });
           const r = await reopen(h);
           for (let i = 0; i < 5; i++) await tickBy(r, background, clock, V1_RECOVERY_PAUSE_MAX_MS);
-          expect(lateBy(h, background)).toHaveLength(3);
-          for (const request of lateBy(h, background)) expect(wireOf(request)).toContain(`messages ${gaps[0]!.fromSequence} to ${gaps[0]!.throughSequence}, `);
+          expect(tried(h)).toHaveLength(background ? V1_RECOVERY_ATTEMPTS : 3);
+          for (const request of tried(h)) expect(wireOf(request)).toContain(`messages ${gaps[0]!.fromSequence} to ${gaps[0]!.throughSequence}, `);
           // The later gap was never tried: one first pass, and no short retry of it left after the restart's.
-          expect(lateBy(r, background).length).toBeGreaterThan(0);
-          for (const request of lateBy(r, background)) {
+          expect(tried(r).length).toBeGreaterThan(0);
+          for (const request of tried(r)) {
             expect(wireOf(request)).toContain(`messages ${gaps[1]!.fromSequence} to ${gaps[1]!.throughSequence}, `);
             expect(wireOf(request)).toContain(unreviewed(gaps[0]!.fromSequence, gaps[0]!.throughSequence));
           }
@@ -8224,29 +8231,18 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
         expect(r.review.writes).toEqual([]);
       }, 120_000);
 
-      test('recovery by a route of unknown window with no ceiling set: a record and a gap both stay pending with no try spent, also after a restart, with one notice; replies go on; each is taken once a figure is set', async () => {
+      test('recovery with a configured route of unknown window and no ceiling set: a record and a gap both go by the agent\'s own model, with one notice', async () => {
         const [extra, more] = byRoute(true);
         const made = await handoffHarness({ ...extra, reviewCeilingTokens: undefined }, more);
         const { h, clock, reopen } = made;
         const gaps = await chain(made, null);
         const r = await reopen(h);
-        const cfg = r.coordinator.config.nativeReview;
-        const waits = async (need: string) => {
-          const sent = lateBy(r, true).length;
-          for (let i = 0; i < 3; i++) await tickBy(r, true, clock, V1_RECOVERY_PAUSE_MAX_MS);
-          expect(lateBy(r, true)).toHaveLength(sent);
-          expect(standing(r)).toMatchObject({ need, attempts: 0, standing: 'due' });
-          expect(r.strategy.getV1LateReviewStatus()).toMatchObject({ last: { outcome: 'route-unavailable', code: 'route-budget-unknown' }, tried: [] });
-        };
-        await waits('record');
-        await realWake(r, 'STILL-ANSWERED: hello.');
-        cfg.v1GapReviewCeilingTokens = 72_000;
-        await tickBy(r, true, clock, 61_000, ...recordOnlyReplies(ONE));
-        delete cfg.v1GapReviewCeilingTokens;
-        await waits('review');
-        cfg.v1GapReviewCeilingTokens = 72_000;
-        await tickBy(r, true, clock, 61_000, ...closingGapReplies(TWO));
+        r.scripted.lateReplies.push(...recordOnlyReplies(ONE));
+        await tickBy(r, false, clock, 61_000);
+        r.scripted.lateReplies.push(...closingGapReplies(TWO));
+        await tickBy(r, false, clock, 61_000);
         expect(standing(r)).toMatchObject({ need: 'review', outstanding: 1, throughSequence: gaps[1]!.throughSequence });
+        expect(r.scriptedLate.calls).toEqual([]);
         expect(r.boundNotices.filter((n) => n.kind === 'bundle-late-review-route-unavailable')).toHaveLength(1);
         expect(r.review.writes).toEqual([]);
         expect(r.inferenceErrors).toEqual([]);
@@ -16564,33 +16560,46 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
       await h.fw.stop();
     }, 240_000);
 
-    test('late Review on a route of unknown window: nothing is sent and the gap stays pending, untried, with one notice that says what to set; replies go on; a ceiling set later, the late-only one or the shared one, is enough', async () => {
+    test('late Review on a configured route of unknown window: the agent\'s own model does it, with one notice that says what to set; with a ceiling set, the late-only one or the shared one, the configured route does', async () => {
       const { reviewCeilingTokens, ...rest } = OTHER;
-      const unbounded = { ...rest, reviewCeilingTokens: undefined };
+      const answer = () => json({ action: 'no_change', summary: 'already in the notes', candidates: [], handoff: 'Ada named Tuesdays.' });
+      const { h, clock, gap } = await gapScene({ ...rest, reviewCeilingTokens: undefined }, { lateRoute: 'stand-in' });
+      h.scripted.lateReplies.push(answer());
+      for (let i = 0; i < 3; i++) await idleTick(h, clock);
+      expect(lateStatus(h)).toEqual({ last: { gap: gap.ordinal, outcome: 'recorded' }, tried: [gap.ordinal] });
+      expect(h.scriptedLate.calls).toEqual([]);
+      expect(lateRequests(h).map((request) => request.model)).toEqual(['gpt-5.4']);
+      const entry = h.strategy.getV1Timeline().at(-1)!;
+      expect(entry).toMatchObject({ kind: 'credited', late: { gap: gap.ordinal, model: 'gpt-5.4' } });
+      expect((entry as { late: object }).late).not.toHaveProperty('provider');
+      const notices = h.boundNotices.filter((n) => n.kind === ROUTE_NOTICE);
+      expect(notices).toHaveLength(1);
+      expect(notices[0]).toMatchObject({ data: { provider: 'openrouter', code: 'route-budget-unknown' } });
+      expect(notices[0]!.message).toContain('set nativeReview.v1GapReviewCeilingTokens');
+      expect(h.inferenceErrors).toEqual([]);
+      await h.fw.stop();
       for (const figure of [{ v1GapReviewCeilingTokens: 60_000 }, { reviewCeilingTokens }]) {
-        const { h, clock, gap, timeline } = await gapScene(unbounded, { lateRoute: 'stand-in' });
-        const before = h.scripted.calls.length;
-        for (let i = 0; i < 3; i++) await idleTick(h, clock);
-        expect(lateStatus(h)).toEqual({ last: { gap: gap.ordinal, outcome: 'route-unavailable', code: 'route-budget-unknown' }, tried: [] });
-        expect(h.scriptedLate.calls).toEqual([]);
-        expect(h.scripted.calls).toHaveLength(before);
-        expect(h.strategy.getV1Timeline()).toEqual(timeline);
-        const notices = h.boundNotices.filter((n) => n.kind === ROUTE_NOTICE);
-        expect(notices).toHaveLength(1);
-        expect(notices[0]).toMatchObject({ data: { provider: 'openrouter', code: 'route-budget-unknown' } });
-        expect(notices[0]!.message).toContain('Set nativeReview.v1GapReviewCeilingTokens');
-        const answered = await realWake(h, 'SIX: an ordinary question while the gap waits.');
-        expect(JSON.stringify(answered.messages)).toContain('SIX: ');
-        expect(h.inferenceErrors).toEqual([]);
-        // The figure is set: the same gap is taken, with nothing cleared by hand.
-        Object.assign(h.coordinator.config.nativeReview, figure);
-        h.scriptedLate.lateReplies.push(json({ action: 'no_change', summary: 'already in the notes', candidates: [], handoff: 'Ada named Tuesdays.' }));
-        await idleTick(h, clock);
-        expect(lateStatus(h)).toEqual({ last: { gap: gap.ordinal, outcome: 'recorded' }, tried: [gap.ordinal] });
-        expect(h.scriptedLate.calls).toHaveLength(1);
-        expect(h.boundNotices.filter((n) => n.kind === ROUTE_NOTICE)).toHaveLength(1);
-        await h.fw.stop();
+        const set = await gapScene({ ...rest, reviewCeilingTokens: undefined, ...figure }, { lateRoute: 'stand-in' });
+        set.h.scriptedLate.lateReplies.push(answer());
+        await idleTick(set.h, set.clock);
+        expect(lateStatus(set.h)).toEqual({ last: { gap: set.gap.ordinal, outcome: 'recorded' }, tried: [set.gap.ordinal] });
+        expect(set.h.scriptedLate.calls).toHaveLength(1);
+        expect(lateRequests(set.h)).toEqual([]);
+        expect(set.h.boundNotices.filter((n) => n.kind === ROUTE_NOTICE)).toEqual([]);
+        await set.h.fw.stop();
       }
+    }, 240_000);
+
+    test('late Review with no route configured: the agent\'s own model and adapter, no notice, the ordinary requests as without it; the agent\'s context limit bounds it under a larger Review ceiling', async () => {
+      const { h, clock, gap } = await gapScene({ ...LATE, reviewCeilingTokens: 900_000 }, { lateRoute: 'host' });
+      const ordinary = JSON.stringify(ordinaryRequests(h));
+      h.scripted.lateReplies.push(json({ action: 'no_change', summary: 'already in the notes', candidates: [] }));
+      await idleTick(h, clock);
+      expect(lateStatus(h).last).toEqual({ gap: gap.ordinal, outcome: 'recorded' });
+      expect(lateRequests(h).map((request) => request.model)).toEqual(['gpt-5.4']);
+      expect(JSON.stringify(ordinaryRequests(h))).toBe(ordinary);
+      expect(h.boundNotices.filter((n) => n.kind === ROUTE_NOTICE)).toEqual([]);
+      await h.fw.stop();
     }, 240_000);
 
     test('late Review under a late-only ceiling, its record: the gap is closed, and a write cites its paged row, from the ceiling that holds the whole cut text; under it the record says NOT CLOSED and nothing is written', async () => {
@@ -16736,50 +16745,32 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
       }
     }, 240_000);
 
-    test('late Review whose configured route is not there: no request to any provider, the gap stays open with the reason in the status and in one notice, nothing goes by the agent\'s route in its place, and the resident works as before', async () => {
-      // Another provider, and no credential of it in the Host's environment.
-      const { h, clock, gap, timeline } = await gapScene(OTHER, { lateRoute: 'host' });
-      const before = h.scripted.calls.length;
-      h.scripted.lateReplies.push(json({ action: 'no_change', summary: 'must not be asked', candidates: [] }));
-      h.scriptedLate.lateReplies.push(json({ action: 'no_change', summary: 'must not be asked', candidates: [] }));
-      await idleTick(h, clock);
-      await idleTick(h, clock);
-      expect(lateStatus(h)).toEqual({ last: { gap: gap.ordinal, outcome: 'route-unavailable', code: 'credentials-missing' }, tried: [] });
-      expect(h.scripted.calls).toHaveLength(before);
-      expect(h.scriptedLate.calls).toEqual([]);
-      expect(h.strategy.getV1Timeline()).toEqual(timeline);
-      expect(h.review.noteBody(MEET)).toBe(CORRECTED);
-      const notices = h.boundNotices.filter((n) => n.kind === ROUTE_NOTICE);
-      expect(notices).toHaveLength(1);
-      expect(notices[0]).toMatchObject({ data: { provider: 'openrouter', code: 'credentials-missing' } });
-      expect(notices[0]!.message).toBe('Late Review of timeline gaps is off: its configured route (openrouter) is not available (credentials-missing). The gaps stay open; the agent\'s own route is not used in its place.');
-      // Nothing is pending because of it, and the resident and its Review run as before.
-      expect(h.cm.isReady()).toBe(true);
-      const answered = await realWake(h, 'SIX: an ordinary question. ' + prose(31_000));
-      expect(JSON.stringify(answered.messages)).toContain('SIX: ');
-      await pass(h, clock, noChange());
-      expect(h.strategy.getV1Timeline().at(-1)).toMatchObject({ kind: 'credited', fromSequence: rowWith(h, 'SIX: ').sequence });
-      await idleTick(h, clock);
-      expect(h.scripted.calls.filter((c) => c.kind === 'late')).toEqual([]);
-      expect(h.boundNotices.filter((n) => n.kind === ROUTE_NOTICE)).toHaveLength(1);
-      expect(h.inferenceErrors).toEqual([]);
-      await h.fw.stop();
-
-      // A Host that hands the extension no way to open a route: the same, with its own reason.
-      const bare = await gapScene(OTHER);
-      bare.h.scripted.lateReplies.push(json({ action: 'no_change', summary: 'must not be asked', candidates: [] }));
-      await idleTick(bare.h, bare.clock);
-      expect(lateStatus(bare.h)).toEqual({ last: { gap: bare.gap.ordinal, outcome: 'route-unavailable', code: 'host-opens-no-route' }, tried: [] });
-      expect(lateRequests(bare.h)).toEqual([]);
-      expect(bare.h.strategy.getV1Timeline()).toEqual(bare.timeline);
-      await bare.h.fw.stop();
-
-      // A provider the Host does not open as a second route.
-      const codex = await gapScene({ ...LATE, v1GapReviewProvider: 'openai-codex', v1GapReviewModel: 'm' }, { lateRoute: 'host' });
-      await idleTick(codex.h, codex.clock);
-      expect(lateStatus(codex.h).last).toEqual({ gap: codex.gap.ordinal, outcome: 'route-unavailable', code: 'provider-not-supported' });
-      expect(lateRequests(codex.h)).toEqual([]);
-      await codex.h.fw.stop();
+    test('late Review whose configured route is not there: the agent\'s own model does it, with one notice that names the reason; the resident works as before', async () => {
+      const LATE_OTHER = { ...LATE, v1GapReviewProvider: 'openai-codex', v1GapReviewModel: 'm' };
+      for (const [config, options, provider, code] of [
+        // Another provider, and no credential of it in the Host's environment.
+        [OTHER, { lateRoute: 'host' as const }, 'openrouter', 'credentials-missing'],
+        // A Host that hands the extension no way to open a route.
+        [OTHER, {}, 'openrouter', 'host-opens-no-route'],
+        // A provider the Host does not open as a second route.
+        [LATE_OTHER, { lateRoute: 'host' as const }, 'openai-codex', 'provider-not-supported'],
+      ] as const) {
+        const { h, clock, gap, timeline } = await gapScene(config, options);
+        h.scripted.lateReplies.push(json({ action: 'no_change', summary: 'already in the notes', candidates: [], handoff: 'Ada named Tuesdays.' }));
+        await idleTick(h, clock);
+        await idleTick(h, clock);
+        expect(lateStatus(h)).toEqual({ last: { gap: gap.ordinal, outcome: 'recorded' }, tried: [gap.ordinal] });
+        expect(lateRequests(h).map((request) => request.model)).toEqual(['gpt-5.4']);
+        expect(h.scriptedLate.calls).toEqual([]);
+        expect(h.strategy.getV1Timeline()).toHaveLength(timeline.length + 1);
+        expect(h.boundNotices.filter((n) => n.kind === ROUTE_NOTICE)).toMatchObject([{ data: { provider, code },
+          message: `Gap Reviews go by the agent's own model: the route configured for them (${provider}) cannot be used (${code}).` }]);
+        expect(h.cm.isReady()).toBe(true);
+        const answered = await realWake(h, 'SIX: an ordinary question.');
+        expect(JSON.stringify(answered.messages)).toContain('SIX: ');
+        expect(h.inferenceErrors).toEqual([]);
+        await h.fw.stop();
+      }
     }, 300_000);
 
     test('late Review whose route does not answer: nothing is decided, written or sent by the agent\'s route; the gap is tried again only after the longer pause, a bounded number of times, and a later answer is taken', async () => {
@@ -16829,20 +16820,51 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
       expect(h.inferenceErrors).toEqual([]);
       await h.fw.stop();
 
-      // A route that never answers: the gap is given up by this process after the bounded number of tries.
+      // A route that never answers: after the bounded number of tries the agent's own model takes the gap, with one
+      // notice, and stands in for a day.
       const dead = await gapScene(OTHER, { lateRoute: 'stand-in' });
-      for (let i = 0; i < V1_LATE_REQUEST_ATTEMPTS + 2; i++) {
+      for (let i = 0; i < V1_LATE_REQUEST_ATTEMPTS; i++) {
         dead.h.scriptedLate.lateReplies.push(() => { throw new Error('synthetic provider failure'); });
         dead.clock.now += V1_LATE_REQUEST_PAUSE_MS;
         await idleTick(dead.h, dead.clock);
       }
       expect(dead.h.scriptedLate.calls).toHaveLength(V1_LATE_REQUEST_ATTEMPTS);
-      expect(lateStatus(dead.h)).toEqual({ last: { gap: dead.gap.ordinal, outcome: 'failed', code: 'request-failed' }, tried: [dead.gap.ordinal] });
-      expect(dead.h.strategy.getV1Timeline()).toEqual(dead.timeline);
-      expect(dead.h.review.noteBody(MEET)).toBe(CORRECTED);
       expect(lateRequests(dead.h)).toEqual([]);
-      expect(dead.h.cm.isReady()).toBe(true);
+      expect(lateStatus(dead.h)).toEqual({ last: { gap: dead.gap.ordinal, outcome: 'failed', code: 'request-failed' }, tried: [] });
+      dead.h.scripted.lateReplies.push(json({ action: 'no_change', summary: 'already in the notes', candidates: [], handoff: 'Ada named Tuesdays.' }));
+      dead.clock.now += V1_LATE_REQUEST_PAUSE_MS;
+      await idleTick(dead.h, dead.clock);
+      expect(lateStatus(dead.h).last).toEqual({ gap: dead.gap.ordinal, outcome: 'recorded' });
+      expect(lateRequests(dead.h).map((request) => request.model)).toEqual(['gpt-5.4']);
+      expect(dead.h.strategy.getV1Timeline().at(-1)).toMatchObject({ late: { gap: dead.gap.ordinal, model: 'gpt-5.4' } });
+      expect(dead.h.boundNotices.filter((n) => n.kind === ROUTE_NOTICE)).toMatchObject([{ data: { provider: 'openrouter', code: 'requests-failed' } }]);
       await dead.h.fw.stop();
+      // The agent's own model does not answer either: as before, the process gives the gap up until its long retry.
+      const both = await gapScene(OTHER, { lateRoute: 'stand-in' });
+      both.h.coordinator.store.gapHistory = () => 'clean';
+      for (let i = 0; i < 2 * V1_LATE_REQUEST_ATTEMPTS + 2; i++) {
+        both.h.scriptedLate.lateReplies.push(() => { throw new Error('synthetic provider failure'); });
+        both.h.scripted.lateReplies.push(() => { throw new Error('synthetic provider failure'); });
+        both.clock.now += V1_LATE_REQUEST_PAUSE_MS;
+        await idleTick(both.h, both.clock);
+      }
+      expect(both.h.scriptedLate.calls).toHaveLength(V1_LATE_REQUEST_ATTEMPTS);
+      expect(lateRequests(both.h)).toHaveLength(V1_LATE_REQUEST_ATTEMPTS);
+      expect(lateStatus(both.h).tried).toEqual([both.gap.ordinal]);
+      expect(both.h.strategy.getV1Timeline()).toEqual(both.timeline);
+      // Its long retry, and the route's day over: the configured route once, and then the agent's own model.
+      both.h.scriptedLate.lateReplies.length = 0;
+      both.h.scripted.lateReplies.length = 0;
+      both.h.scriptedLate.lateReplies.push(() => { throw new Error('synthetic provider failure'); });
+      both.h.scripted.lateReplies.push(json({ action: 'no_change', summary: 'already in the notes', candidates: [], handoff: 'Ada named Tuesdays.' }));
+      both.clock.now += V1_LATE_ROUTE_REST_MS;
+      await idleTick(both.h, both.clock);
+      expect(both.h.scriptedLate.calls).toHaveLength(V1_LATE_REQUEST_ATTEMPTS + 1);
+      both.clock.now += V1_LATE_REQUEST_PAUSE_MS;
+      await idleTick(both.h, both.clock);
+      expect(lateStatus(both.h).last).toEqual({ gap: both.gap.ordinal, outcome: 'recorded' });
+      expect(both.h.cm.isReady()).toBe(true);
+      await both.h.fw.stop();
     }, 300_000);
 
     test('late Review whose note write was sent and not confirmed: no retry, by any route and after any pause; Memory Review stops for reconciliation as after any unconfirmed write, and the journal is kept', async () => {

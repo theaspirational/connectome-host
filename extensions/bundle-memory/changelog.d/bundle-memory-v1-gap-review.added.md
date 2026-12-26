@@ -30,8 +30,7 @@
   agent's adapter; no endpoint can be named, and `openai-codex` and
   `openai-compatible` are not opened as a second route). A route whose
   request fails is tried again after ten minutes, at most three times by
-  one process. A configured route that is not there leaves the gaps
-  open, with the reason as a fixed code in the status, one log line and
-  one notice: the agent's own route is never used in its place. Ordinary
+  one process. Where that route cannot be used, the agent's own model does
+  the Review (`bundle-memory-gap-review-own-model.changed.md`). Ordinary
   requests and ordinary Reviews never use that route. No ordinary request
   changes.

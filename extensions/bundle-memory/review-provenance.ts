@@ -4,8 +4,8 @@
  * earlier, unbounded one.
  *
  * Until this module, a Review write sent `evidence.ref` as the JSON list of
- * every reviewed Chronicle row (`JSON.stringify(provenance)`). Pinned OKFy
- * (ebb8827d, `_write_direct`) stores that ref in the concept's YAML
+ * every reviewed Chronicle row (`JSON.stringify(provenance)`). OKFy
+ * (`_write_direct`) stores that ref in the concept's YAML
  * frontmatter, so a long reviewed span grew the file by thousands of
  * characters: past the Review's show cap the note came back truncated and
  * could no longer be updated (full replacement of a truncated read is

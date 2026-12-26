@@ -624,7 +624,7 @@ async function buildRealOkfyGapScene() {
   await realWake(h, 'FOUR_FACT: Ada says the weekly meeting is on Tuesdays from now on.');
   await realWake(h, 'FOUR: ' + prose(40_000));
   gate.decline = true;
-  await h.say('WAKE: ' + prose(35_000));
+  await h.say('WAKE: ' + prose(37_000));
   await h.fw.maintenanceTick();
   clock.now += 120_000;
   await h.fw.maintenanceTick();
@@ -846,11 +846,11 @@ describe.skipIf(!OKFY_PYTHON)(`B3 gap retry with real OKFy (${SUPPORTS_GIT_PUBLI
     ]);
     expect(pack.head()).toBe(headAfterWrite);
 
-    // Same after cold restart.
+    // Same after a cold restart, which also reads on the gap's own page that notes were changed.
     const r = await h.reopen();
     expect(await tickLateAt(r, clock.now + 60 * RETRY_DAY)).toBe(0);
     expect(r.strategy.getV1GapRetryStatus()).toEqual([
-      { gap: gap.ordinal, attempts: 0, reason: 'history-unproven', held: true },
+      { gap: gap.ordinal, attempts: 0, reason: 'notes-written', held: true },
     ]);
     expect(pack.head()).toBe(headAfterWrite);
     const gapNoteCommits = pack.commits().filter(
@@ -1098,7 +1098,7 @@ describe.skipIf(!OKFY_PYTHON)(`B3 gap retry with real OKFy (${SUPPORTS_GIT_PUBLI
     await realWake(h, 'FOUR_FACT: Ada says the weekly meeting is on Tuesdays from now on.');
     await realWake(h, 'FOUR: ' + prose(40_000));
     gate.decline = true;
-    await h.say('WAKE: ' + prose(35_000));
+    await h.say('WAKE: ' + prose(37_000));
     await h.fw.maintenanceTick();
     clock.now += 120_000;
     await h.fw.maintenanceTick();

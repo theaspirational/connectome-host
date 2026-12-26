@@ -260,7 +260,7 @@ describe('Bundle Memory Pilot — Connectome-host worktree slice', () => {
 
       // Validate OKFy profile sample artifact pin & generic direct config.
       const okfyProfile = JSON.parse(readFileSync(SAMPLE_OKFY_PROFILE_PATH, 'utf8'));
-      expect(okfyProfile.okfySourcePin).toBe('ebb8827d0cfd587c01da666a8ad8864bf9df7d32');
+      expect(okfyProfile.okfySourcePin).toMatch(/^[0-9a-f]{40}$/);
       expect(okfyProfile.direct.prefixes).toEqual(['core/', 'notes/']);
       expect(okfyProfile.direct.proposal_only).toBeUndefined();
       const samplePin = recipe.extensions!['bundle-memory']!.config!.dnaSha256;

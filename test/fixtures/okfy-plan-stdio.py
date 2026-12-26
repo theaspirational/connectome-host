@@ -327,10 +327,12 @@ def call(name, a):
     if name == "okfy_publication_ledger":
         return ledger_state()
     if name == "okfy_publication_reconcile":
-        if ledger_state()["state"] != "valid":
+        now = ledger_state()
+        # As OKFy: a ledger that moved since the Host looked is refused, and the Host looks again.
+        if now["state"] != "valid" or now != a["expected"]:
             return {"version": 1, "error": "E_LEDGER_RECONCILE", "effect": "refused"}
         return {"version": 1, "effect": "unchanged", "replayed": False, "reason": None, "completed": None, "fragment": None,
-                "ledger": ledger_state(), "interrupted": {"command": None, "missing_proposals": []}}
+                "ledger": now, "interrupted": {"command": None, "missing_proposals": []}}
     if name == "okfy_publication_rebase":
         epoch = text("for-each-ref", "--format=%(objectname)", EPOCH)
         last = json.loads(text("cat-file", "blob", epoch))

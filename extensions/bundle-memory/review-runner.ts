@@ -2797,8 +2797,7 @@ async function publishReviewPlan(params: Parameters<typeof applyConfirmedReviewW
   if (!live || !isExpected(live)) {
     const reason = 'Core snapshot does not match the published plan';
     if (commit === null) return nothing(preflightFailed(reason));
-    // The answer passed every check, so the record has its receipts. No other hold of a whole plan has them: by them the Host
-    // knows this one, and lifts it, uncredited, once the published core is back (BundleMemoryStrategy.isUncreditedCore).
+    // The answer passed every check, so the record has its receipts. The Host lifts the hold once the published core is back.
     for (const op of journal.ops) {
       op.status = 'confirmed';
       op.commit = commit;
@@ -3540,7 +3539,7 @@ export function nativeContentFormatLine(declaredTypes: readonly string[] | null,
 
 /**
  * OKFy direct-write refusals a corrective round may answer: each is raised
- * by pinned OKFy (ebb8827d, `write_direct`) before anything is written and
+ * by OKFy (`write_direct`) before anything is written and
  * concerns only the text the resident sent. Every other code (a moved base,
  * a store, ledger or lane condition) is not corrected.
  * Their words: prompts.corrections.writeWhy.<code> (writeRefusal).
@@ -4549,6 +4548,7 @@ async function runReadBeforeWriteReview(params: {
       ...(handoff !== undefined ? { handoff } : {}),
       ...(forNotes !== undefined ? { forNotes } : {}),
       ...(foldedAtOnce && !unsaid ? { folded: true as const } : {}),
+      ...(late !== undefined ? { gapClosed: !open } : {}),
     });
     if (!page) return { page: null, timelinePageMissing: 'source-period-unavailable' };
     const write: ConfirmedReviewWrite = { path: page.path, mode: 'create', content: page.content, base: 'absent' };

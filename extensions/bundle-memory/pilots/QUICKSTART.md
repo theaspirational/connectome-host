@@ -2,12 +2,11 @@
 
 One supported path to provision, preflight, and run a local Connectome
 bundle-memory agent using the existing Host bundle-memory sample and pinned
-OKFy `ebb8827d0cfd587c01da666a8ad8864bf9df7d32`.
+OKFy, the commit that `okfySourcePin` in [`okfy-memory-profile.sample.json`](./okfy-memory-profile.sample.json) names.
 
 > **Current pilot scope & limits:** Single-agent, single-branch, Linux x64,
-> local stdio only. Memory Review writes **at most one update per Review
-> pass**, except the opt-in native pass, which may apply up to four
-> independent updates as separate, non-atomic writes. See
+> local stdio only. A Memory Review may apply several independent updates;
+> without `gitPublication` they are separate, non-atomic writes. See
 > [`README.md`](./README.md) for runtime boundaries and trust limits.
 
 ## Prerequisites
@@ -18,11 +17,13 @@ OKFy `ebb8827d0cfd587c01da666a8ad8864bf9df7d32`.
      remain local/unpublished on this branch (not yet on npm or public `main`).
      A public first-user path still needs authorized Host distribution and an
      external clean-environment rehearsal.
-3. **Pinned OKFy `ebb8827d0cfd587c01da666a8ad8864bf9df7d32`** (`okfy` + `okfy_mcp`)
+3. **Pinned OKFy** (`okfy` + `okfy_mcp`)
    from public GitHub ([`https://github.com/theaspirational/okfy`](https://github.com/theaspirational/okfy)):
    ```bash
+   # in the connectome-host checkout
+   pin=$(sed -n 's/.*"okfySourcePin": "\(.*\)".*/\1/p' extensions/bundle-memory/pilots/okfy-memory-profile.sample.json)
    git clone https://github.com/theaspirational/okfy.git "$HOME/okfy"
-   git -C "$HOME/okfy" checkout --detach ebb8827d0cfd587c01da666a8ad8864bf9df7d32
+   git -C "$HOME/okfy" checkout --detach "$pin"
    python3.12 -m venv "$HOME/okfy-venv"
    "$HOME/okfy-venv/bin/python3" -m pip install "$HOME/okfy/core" "$HOME/okfy/adapters/mcp"
    ```
@@ -41,8 +42,8 @@ bun extensions/bundle-memory/scripts/provision-bundle-memory.ts \
   --okfy-python "$HOME/okfy-venv/bin/python3"
 ```
 
-- With `--okfy-repo`, provisioning extracts exact commit
-  `ebb8827d0cfd587c01da666a8ad8864bf9df7d32` via `git archive` and reports
+- With `--okfy-repo`, provisioning extracts exactly that
+  commit via `git archive` and reports
   `verified pin ..., source=git-archive`.
 - Omitting `--okfy-repo` (`source=python-env`, for an already-built venv) runs
   the `okfy`/`okfy_mcp` installed in `--okfy-python` and **does not verify** the
@@ -168,6 +169,13 @@ writes one with its old off or default value (`false`, `false`, `0.5`,
 `"bundle-rollover-blocked"`) keeps loading and the option is ignored; any
 other value is refused.
 
+### The model of a Gap Review
+
+A stretch that no Review covered is read later by a Gap Review (`nativeReview.v1GapReview`, with `v1Timeline`). It goes by
+the agent's own provider and model. `v1GapReviewModel`, and `v1GapReviewProvider` for another provider, name another one.
+If that route cannot be used, the agent's own model does the Review and one notice says why. `v1GapReview: false` turns
+Gap Reviews off.
+
 ### Runtime & operator contract (quiesce, maintain, snapshot, stop)
 
 - **Foreground turns may wait:** Ordinary under-budget turns are not paused or
@@ -283,13 +291,10 @@ Set `readBeforeWrite` under `extensions["bundle-memory"].config` in
   conversation itself does not fit one request, the pass first reads its oldest
   part whole and writes a summary of it (then of the next part, if needed);
   the newest part stays word for word.
-- **Current pilot limits:** At most **one concept update per Review pass**
-  (pinned OKFy `ebb8827d` does not expose multi-note atomic writes). The
-  opt-in native pass may carry up to four independent updates, applied as
-  separate non-atomic writes with a durable write journal; see the
-  `CONNECTOME_NATIVE_REVIEW_OUTCOME` paragraphs in [`README.md`](./README.md)
-  for its partial-failure stop and explicit reconciliation. No destructive `delete` or `reorganize` operations
-  are supported.
+- **Several updates in one plan** are applied as separate non-atomic writes
+  with a durable write journal, unless `gitPublication` makes them one commit;
+  see the `CONNECTOME_NATIVE_REVIEW_OUTCOME` paragraphs in [`README.md`](./README.md)
+  for its partial-failure stop and explicit reconciliation.
 
 ## 7. Optional recipe Review guidance (`reviewInstructions`)
 

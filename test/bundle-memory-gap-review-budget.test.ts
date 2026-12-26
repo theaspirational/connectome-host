@@ -231,6 +231,9 @@ describe('late Gap Review: the ceiling of its own route', () => {
     expect(resolveLateCeiling({ ...own, routeWindowTokens: 32_000 })).toBe(32_000);
     expect(resolveLateCeiling({ agentRoute: true, configuredLimitTokens: 70_000 })).toBe(70_000);
     expect(resolveLateCeiling({ agentRoute: true, configuredLimitTokens: null })).toBeNull();
+    // The agent's own model: its window where it is known, else the agent's limit, under a larger Review ceiling too.
+    expect(resolveLateCeiling({ agentRoute: true, configuredLimitTokens: 70_000, reviewCeilingTokens: 1_000_000 })).toBe(70_000);
+    expect(resolveLateCeiling({ agentRoute: true, configuredLimitTokens: 70_000, reviewCeilingTokens: 1_000_000, routeWindowTokens: 200_000 })).toBe(200_000);
   });
 
   test('resolveLateCeiling: the late-only ceiling opens a route of unknown window by itself, and only ever lowers the ceiling', () => {

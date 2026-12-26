@@ -351,7 +351,7 @@ describe('announced, then interrupted', () => {
     ['one operation has no receipt', 'receipt'],
     ['a receipt names another commit', 'commit'],
   ] as const) {
-    test(`${what}: the operator's, also after a restart, and never credited`, async () => {
+    test(`${what}: the Host proves from the one commit that the plan landed, and lifts the stop with no credit and no replay`, async () => {
       let h = await start();
       const inner = () => h.strategy as unknown as { saveReviewWriteJournal(j: unknown): void; blockReviewWriteJournal(cause: string): boolean };
       w.faults(spoil === null ? 'wrong-commit' : spoil === 'credit' ? null : 'core-drifts');
@@ -368,16 +368,13 @@ describe('announced, then interrupted', () => {
         inner().saveReviewWriteJournal(plan);
       }
       expect(w.git('status', '--porcelain')).toBe('');
-      if (spoil !== 'credit') for (let i = 0; i < 3; i++) await h.look();
       await h.stop();
       h = await start();
-      for (let i = 0; i < 3; i++) await h.look();
-      uncredited(h);
-      // The operator still can, as before.
-      const hold = h.strategy.describeReviewWriteHold()!;
-      expect(await h.strategy.reconcileReviewWriteHold({ agentName: hold.agentName, bundleDnaSha256: hold.bundleDnaSha256, operationId: hold.openOperationId! }))
-        .toMatchObject({ resolved: true, ops: [{ outcome: 'landed' }, { outcome: 'landed' }] });
-      expect(h.strategy.getReviewedThroughSequence()).toBe(0);
+      await h.look();
+      // The core the plan published is staged.
+      expect([h.held(), h.plan(), h.strategy.getState().pendingGeneration?.gitCommit]).toEqual([false, null, w.head()]);
+      expect([w.commits(), called('okfy_plan_publish')]).toEqual([2, 1]);
+      if (spoil !== 'credit') expect(h.strategy.getReviewedThroughSequence()).toBe(0);
     }, 30_000);
   }
 

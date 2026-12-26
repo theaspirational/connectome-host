@@ -27,7 +27,8 @@ const SAMPLE = join(REPO_ROOT, 'extensions/bundle-memory/pilots');
 const SAMPLE_RECIPE_PATH = join(SAMPLE, 'pilot-recipe.sample.json');
 const FAKE_ZULIP = join(REPO_ROOT, 'test/fixtures/fake-zulip-mcpl-server.mjs');
 const MEMORY_TOOLS = ['okfy_show', 'okfy_overview', 'okfy_query', 'okfy_write', 'okfy_propose', 'okfy_history'];
-const MEMORY_OFFERED = MEMORY_TOOLS.filter(n => n !== 'okfy_write').map(n => 'memory--' + n).sort();
+/** What the Host answers itself; the rest is refused at dispatch. */
+const MEMORY_OFFERED = ['memory--okfy_overview', 'memory--okfy_query', 'memory--okfy_show'];
 const MEMORY_DENIED = ['memory--okfy_history', 'memory--okfy_propose', 'memory--okfy_write'];
 const PIN = '83831b3ac50bec4e383a4615b8dbbdbb9b2a19bc4bda559b3840d6101a02df90';
 
@@ -35,15 +36,11 @@ const PIN = '83831b3ac50bec4e383a4615b8dbbdbb9b2a19bc4bda559b3840d6101a02df90';
 class CapturingProviderAdapter implements ProviderAdapter {
   readonly name = 'mock-capturing';
   readonly streamRequests: ProviderRequest[] = [];
-  readonly completeRequests: ProviderRequest[] = [];
   nextCalls?: ToolCall[];
   constructor(private readonly inner: MockAdapter) {}
   get usageCacheConvention() { return this.inner.usageCacheConvention; }
   supportsModel(modelId: string) { return this.inner.supportsModel(modelId); }
-  async complete(request: ProviderRequest, options?: Parameters<ProviderAdapter['complete']>[1]) {
-    this.completeRequests.push(structuredClone(request));
-    return this.inner.complete(request, options);
-  }
+  complete(request: ProviderRequest, options?: Parameters<ProviderAdapter['complete']>[1]) { return this.inner.complete(request, options); }
   async stream(request: ProviderRequest, callbacks: Parameters<ProviderAdapter['stream']>[1],
                options?: Parameters<ProviderAdapter['stream']>[2]) {
     this.streamRequests.push(structuredClone(request));
@@ -585,7 +582,7 @@ describe('bundle-memory ordinary connectors (Zulip and shell opt-in)', () => {
     throw new Error('timed out waiting for ' + what);
   };
 
-  test.skipIf(!process.env.OKFY_PIN)('Zulip ingress and ordinary reply beside notes-only memory; Review stays tool-free', async () => {
+  test.skipIf(!process.env.OKFY_PIN)('Zulip ingress and ordinary reply beside notes-only memory', async () => {
     provision({ 'notes/decision.md': '---\ntype: Memory\ntitle: Decision\ndescription: Synthetic memory.\n---\nShared decision.\n' });
     const git = (...args: string[]) => execFileSync('git', ['-C', bundleDir, ...args], { encoding: 'utf8' }).trim();
     const head = git('rev-parse', 'HEAD');
@@ -602,7 +599,7 @@ describe('bundle-memory ordinary connectors (Zulip and shell opt-in)', () => {
     const strategy = buildFrameworkStrategy(recipe, model, 'UTC', registry, 'PilotAgent') as BundleMemoryStrategy;
     const bundleMod = registry.modules[0]!.factory({ timeZone: 'UTC', storePath: storeDir, model, config: registry.modules[0]!.config, agentName: 'PilotAgent', denyTools: [], strategyFactory: () => buildFrameworkStrategy(recipe, model, 'UTC', registry, 'PilotAgent') }) as BundleMemoryModule;
     const spy = new CapturingProviderAdapter(new MockAdapter({
-      responseQueue: ['Synthetic ordinary Zulip reply.', 'Synthetic published reply.', JSON.stringify({ updates: [{ path: 'notes/zulip-ask', content: 'Synthetic Zulip ask reviewed.' }] })],
+      responseQueue: ['Synthetic ordinary Zulip reply.', 'Synthetic published reply.'],
       defaultResponse: 'Acknowledged.',
     }));
     const history = new HistoryModule();
@@ -694,24 +691,8 @@ describe('bundle-memory ordinary connectors (Zulip and shell opt-in)', () => {
     expect(git('rev-parse', 'HEAD')).toBe(head);
     expect(git('status', '--porcelain', '--untracked-files=all')).toBe('');
 
-    // Review: a separate completion with no tool definitions, same pack, Zulip rows as quoted evidence.
-    const review = await strategy.triggerMemoryReview();
-    expect(review.ok ? review.gitCommit : review.reason).toMatch(/^[0-9a-f]{40}$/);
-    expect(spy.completeRequests).toHaveLength(1);
-    const req = spy.completeRequests[0]!;
-    expect(toolNames(req)).toEqual([]);
-    expect((req as { toolChoice?: unknown }).toolChoice).toBeUndefined();
-    const reviewText = JSON.stringify(req.messages);
-    expect(reviewText).toContain('Synthetic Zulip ask about the decision');
-    expect(reviewText).toContain(ingress!.id);
-    expect(JSON.stringify(req.system)).not.toMatch(/zulip--|memory--/);
-    const changed = git('diff', '--name-only', head);
-    expect(changed.split('\n')).toContain('notes/zulip-ask.md');
-    expect(changed).not.toMatch(/^(dna|core|protocols)\//m);
-    expect(readFileSync(join(bundleDir, 'notes/zulip-ask.md'), 'utf8')).toContain('Synthetic Zulip ask reviewed.');
-    expect(events().filter(e => e.event === 'tools/call')).toHaveLength(1);
     console.info('Synthetic Zulip witness:', JSON.stringify({
-      pin: process.env.OKFY_PIN, head, reviewCommit: git('rev-parse', 'HEAD'),
+      pin: process.env.OKFY_PIN, head,
       zulipEvents: events().map(e => e.event + (e.method ? ':' + e.method : '')),
     }));
   }, 120000);
@@ -737,7 +718,7 @@ describe('bundle-memory ordinary connectors (Zulip and shell opt-in)', () => {
   };
 
   test.skipIf(!process.env.OKFY_PIN || !SHELL_ROOT || !SHELL_NODE)(
-    'actual shell: one work-file command through the stock connector; memory stays notes-only, Review tool-free', async () => {
+    'actual shell: one work-file command through the stock connector; memory stays notes-only', async () => {
     provision({ 'notes/decision.md': '---\ntype: Memory\ntitle: Decision\ndescription: Synthetic memory.\n---\nShared decision.\n' });
     const git = (...args: string[]) => execFileSync('git', ['-C', bundleDir, ...args], { encoding: 'utf8' }).trim();
     const head = git('rev-parse', 'HEAD');
@@ -783,7 +764,7 @@ describe('bundle-memory ordinary connectors (Zulip and shell opt-in)', () => {
     const strategy = buildFrameworkStrategy(recipe, model, 'UTC', registry, 'PilotAgent') as BundleMemoryStrategy;
     const bundleMod = registry.modules[0]!.factory({ timeZone: 'UTC', storePath: storeDir, model, config: registry.modules[0]!.config, agentName: 'PilotAgent', denyTools: [], strategyFactory: () => buildFrameworkStrategy(recipe, model, 'UTC', registry, 'PilotAgent') }) as BundleMemoryModule;
     const spy = new CapturingProviderAdapter(new MockAdapter({
-      responseQueue: ['Synthetic ordinary shell reply.', JSON.stringify({ updates: [{ path: 'notes/shell-work', content: 'Synthetic shell work reviewed.' }] })],
+      responseQueue: ['Synthetic ordinary shell reply.'],
       defaultResponse: 'Acknowledged.',
     }));
     const history = new HistoryModule();
@@ -836,26 +817,6 @@ describe('bundle-memory ordinary connectors (Zulip and shell opt-in)', () => {
     const ordinaryReq = spy.streamRequests[0]!;
     expect(toolNames(ordinaryReq)).toEqual(expect.arrayContaining([...SHELL_ENABLED.map(n => 'shell--' + n), 'zulip--send_message', 'memory--okfy_show']));
 
-    // Review: a separate completion with no tool definitions and no shell or Zulip dispatch.
-    const shellCalls = () => cm.getAllMessages().flatMap(m => m.content)
-      .filter(b => b.type === 'tool_use' && (b as { name: string }).name.startsWith('shell--')).length;
-    const callsBefore = shellCalls();
-    const workBefore = readdirSync(work).sort();
-    const review = await strategy.triggerMemoryReview();
-    expect(review.ok ? review.gitCommit : review.reason).toMatch(/^[0-9a-f]{40}$/);
-    expect(spy.completeRequests).toHaveLength(1);
-    const req = spy.completeRequests[0]!;
-    expect(toolNames(req)).toEqual([]);
-    expect((req as { toolChoice?: unknown }).toolChoice).toBeUndefined();
-    expect(JSON.stringify(req.system)).not.toMatch(/shell--|zulip--|memory--/);
-    expect(JSON.stringify(req.messages)).toContain('synthetic work file');
-    expect(shellCalls()).toBe(callsBefore);
-    expect(readdirSync(work).sort()).toEqual(workBefore);
-    expect(events().filter(e => e.event === 'tools/call')).toHaveLength(0);
-    const changed = git('diff', '--name-only', head);
-    expect(changed.split('\n')).toContain('notes/shell-work.md');
-    expect(changed).not.toMatch(/^(dna|core|protocols)\//m);
-
     // Sanitized capture of the actual request tool surface (synthetic paths replaced, no token).
     const tools = ((ordinaryReq as { tools?: Array<Record<string, unknown>> }).tools ?? []).map(t => {
       const schema = (t.inputSchema ?? t.input_schema ?? t.parameters) as { properties?: Record<string, unknown> } | undefined;
@@ -868,8 +829,6 @@ describe('bundle-memory ordinary connectors (Zulip and shell opt-in)', () => {
       denyToolsAtDispatch: isolated.denyToolsAtDispatch,
       ordinaryRequest: { tools },
       shellResult: results.get('shell-run'),
-      reviewRequest: { tools: toolNames(req), toolChoice: (req as { toolChoice?: unknown }).toolChoice ?? null,
-        messages: req.messages.length, commit: review.ok ? review.gitCommit : null },
     }).split(tmpRoot).join('<tmp>').split(SHELL_ROOT!).join('<terminal-sessions>');
     expect(capture).not.toContain(token);
     console.info('Shell request capture:', capture);

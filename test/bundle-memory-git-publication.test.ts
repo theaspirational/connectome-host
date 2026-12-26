@@ -337,7 +337,7 @@ describe.skipIf(!HAS_OKFY)('gitPublication: interrupted', () => {
     expect(existsSync(join(bundle, `${NOTE}.md`))).toBe(false);
   }, 60_000);
 
-  test('interruptions that repeat wait longer, then for the operator; a write that goes through starts the count again', async () => {
+  test('interruptions that repeat wait longer, in the end a day; a write that goes through starts the count again', async () => {
     const h = await start();
     const repeats = (h.strategy as unknown as { publicationRepeats: { count: number; at: number }; publicationReopen: { at: number } });
     const interrupted = async (id: string) => { interruptAt('after-refs'); await reviewWrite(h, id, page('Thursdays.'));
@@ -358,12 +358,11 @@ describe.skipIf(!HAS_OKFY)('gitPublication: interrupted', () => {
     expect(repeats.publicationRepeats.count).toBe(0);
     repeats.publicationRepeats.count = 5;
     await interrupted('notes/c');
+    expect(h.coordinator.hasUnreconciledWrite()).toBe(true);
+    expect(repeats.publicationRepeats.at - Date.now()).toBeGreaterThan(23 * 3_600_000);
     repeats.publicationRepeats.at = 1;
     await nextLook(h);
-    expect(h.coordinator.hasUnreconciledWrite()).toBe(true);
-    const hold = h.strategy.describeReviewWriteHold()!;
-    expect(await h.strategy.reconcileReviewWriteHold({ agentName: hold.agentName, bundleDnaSha256: hold.bundleDnaSha256,
-      operationId: hold.openOperationId! })).toMatchObject({ resolved: true });
+    expect(h.coordinator.hasUnreconciledWrite()).toBe(false);
     expect((await laterWrite(h, 'notes/d')).effect).toBe('landed');
   }, 60_000);
 
@@ -549,7 +548,7 @@ describe.skipIf(!HAS_OKFY)('gitPublication: evidence that does not settle it', (
     expect(git('rev-parse', 'main^')).toBe(published);
   }, 60_000);
 
-  test('an epoch of an attempt this Chronicle does not know, over a main without its commit: nobody says that it was not cut off, so writes stay stopped', async () => {
+  test('an epoch of an attempt this Chronicle does not know, over a main without its commit: this conversation published here, so main is taken as it is and writes go on', async () => {
     let h = await start();
     expect((await reviewWrite(h, NOTE, page('Thursdays.'))).effect).toBe('landed');
     await h.stop();
@@ -558,11 +557,12 @@ describe.skipIf(!HAS_OKFY)('gitPublication: evidence that does not settle it', (
     writeFileSync(file, JSON.stringify({ ...last, attempt: randomUUID() }));
     git('update-ref', 'refs/okfy/epoch', git('hash-object', '-w', file));
     git('commit', '--no-verify', '-q', '--amend', '-m', 'Rewritten by the owner');
-    const refs = git('for-each-ref');
+    const at = main();
     h = await start();
     for (let i = 0; i < 3; i++) await nextLook(h);
-    expect(h.coordinator.getUnreconciledWrite()).toMatchObject({ publication: 'epoch-stale' });
-    expect([held(h, 'epoch-stale'), h.coordinator.isOrdinaryTurnsPaused(), git('for-each-ref')]).toEqual([1, false, refs]);
+    expect([h.coordinator.hasUnreconciledWrite(), main()]).toEqual([false, at]);
+    expect((await laterWrite(h)).effect).toBe('landed');
+    expect(git('rev-parse', 'main^')).toBe(at);
   }, 60_000);
 
   test('an uncertain answer about the bundle that is not the epoch: OKFy opened no attempt, so nothing is held, also after a restart, and the bytes stay', async () => {
@@ -1750,28 +1750,17 @@ describe.skipIf(!HAS_OKFY)('gitPublication: looked at again by the framework\'s 
     }, 60_000);
   }
 
-  for (const [what, spoil] of [['the answer names another commit', 'wrong-commit']] as const) {
-    test(`a write that OKFy answered and the Host's own check refused (${what}) stays for the operator, also after a restart`, async () => {
-      let h = await boot();
-      h.adapter.creates('notes/a');
-      interruptAt(spoil);
-      await h.say('We meet on Thursdays.');
-      await until(() => isHeld(h));
-      expect(h.coordinator.getUnreconciledWrite()).toMatchObject({ durable: true, cause: 'credit-not-finalized' });
-      const at = main();
-      for (let i = 0; i < 3; i++) { clock += 6 * 3_600_000; await passes(); }
-      expect(isHeld(h)).toBe(true);
-      await h.stop();
-      h = await boot();
-      for (let i = 0; i < 3; i++) { clock += 6 * 3_600_000; await passes(); }
-      // `in-flight` since its attempt was durable; the one attempt, and not this status, says what became of the plan.
-      expect(h.strategy.describeReviewWriteHold()).toMatchObject({ state: 'blocked', blockedReason: 'credit-not-finalized', ops: [{ status: 'in-flight' }] });
-      expect([h.adapter.reviews, main()]).toEqual([0, at]);
-      expect(await reconcile(h)).toMatchObject({ resolved: true, ops: [{ outcome: 'landed' }] });
-      expect(h.strategy.getReviewedThroughSequence()).toBe(0);
-      await writes(h, 'notes/b');
-    }, 60_000);
-  }
+  test('a write that OKFy answered with another commit than the published one: the Host takes the commit on record, lifts the stop by itself and replays nothing', async () => {
+    const h = await boot();
+    const before = commits();
+    h.adapter.creates('notes/a');
+    interruptAt('wrong-commit');
+    await h.say('We meet on Thursdays.');
+    await until(() => h.adapter.plans.length === 0 && commits() === before + 1);
+    await lifted(h);
+    await writes(h, 'notes/b');
+    expect([commits(), git('diff', '--name-only', `main~2`, 'main', '--', 'notes', 'core').split('\n')]).toEqual([before + 2, ['notes/a.md', 'notes/b.md']]);
+  }, 60_000);
 
   test('an operator\'s reconciliation over a rewritten main: the Host has OKFy take that main, and writes go on', async () => {
     const h = await boot();

@@ -439,6 +439,25 @@ describe('an Idle Review in two steps', () => {
     expect(wire(third.adapter.ordinary.at(-1)!)).toContain('Ada moved the weekly meeting to Thursday');
   }, 60_000);
 
+  test('step 2 that found nothing to change and left the record open is not paid again after a restart; the next Idle Review\'s is done', async () => {
+    const { h, clock } = await conversation();
+    h.adapter.replies.push(recorded(), json({ action: 'no_change', summary: 'Nothing to change yet.', candidates: [] }));
+    await h.tick();
+    const record = h.record();
+    expect([steps(h), h.outcomes, h.open()]).toEqual([[1, 2], ['credited'], [record]]);
+    await h.stop();
+
+    const again = await start(clock, h.dir);
+    for (let i = 0; i < 3; i++) await again.tick(1_000);
+    expect(again.adapter.reviews).toEqual([]);
+    expect(again.open()).toEqual([record]);
+    await again.say(`NEXT: ${prose(31_000)}`);
+    again.adapter.replies.push(recorded(), json({ action: 'no_change', summary: 'Nothing to change yet.', candidates: [] }));
+    await again.tick();
+    expect(steps(again)).toEqual([1, 2]);
+    await again.stop();
+  }, 60_000);
+
   // With v1SnapshotBeside the framework admits a round beside a turn; without it a round waits for the turn's end.
   for (const [label, native] of [['', {}], [' (v1SnapshotBeside)', { v1SnapshotBeside: true }]] as const) {
     test(`a message during step 2: the turn runs beside it on the window as it is, and the next window opens after it${label}`, async () => {

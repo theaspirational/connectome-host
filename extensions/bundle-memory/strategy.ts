@@ -26,7 +26,7 @@ import type { JsStore } from '@animalabs/chronicle';
 import type { V1TimelineReadSource } from './timeline-read.js';
 import { DEFAULT_REVIEW_PROMPTS } from './review-prompts.js';
 import {
-  isIdleTimelinePage, timelineFoldState, timelineSourceRow, timelineStretches, timelineTypeFault, TIMELINE_NAMESPACE, type TimelineStretch,
+  isIdleTimelinePage, timelineClosesGap, timelineFoldState, timelineSourceIds, timelineSourceRow, timelineStretches, timelineTypeFault, TIMELINE_NAMESPACE, type TimelineStretch,
 } from './timeline-file.js';
 import {
   LATE_SOURCE_TOTAL_CHARS, LATE_TRANSCRIPT_MAX_CHARS, LATE_TRANSCRIPT_UNCUT, LateSourceReader, buildLateTranscript, lateEntrySummary, lateSourceAllowance, lateTranscriptShortened,
@@ -85,7 +85,7 @@ import type { Membrane, NormalizedMessage, NormalizedRequest, NormalizedResponse
 import { storedBodyDigest, type AnsweredRequestReceipt, type PrivateMainRoundOptions, type PrivateRoundDeferralReason } from '@animalabs/agent-framework';
 import { OPERATION_ID_RE } from './okfy.js';
 import { digest as sha256Text, SHA256_RE } from './digests.js';
-import type { BundleMemoryCoordinator, NativeReviewPassCode, NativeReviewPassStage, ReviewAssemblySource, UnreconciledReviewWrite } from './coordinator.js';
+import type { BundleMemoryCoordinator, LateReviewRoute, NativeReviewPassCode, NativeReviewPassStage, ReviewAssemblySource, UnreconciledReviewWrite } from './coordinator.js';
 import { correctionLabels } from './coordinator.js';
 import { buildAtomicUnits, checkCutAt, getToolResultIds, getToolUseIds, type CutAtBlocker } from './cut-planner.js';
 import { isPrivateAttemptViewSupported } from './host-private-attempts.js';
@@ -111,7 +111,7 @@ import {
   type CompactedPart, type WindowRoom,
 } from './window-compaction.js';
 import {
-  LATE_BUDGET_UNKNOWN, LATE_REVIEW_ASSISTANT_PARTICIPANT, lateFoldComplete, lateRouteWindowTokens, resolveLateCeiling,
+  LATE_BUDGET_UNKNOWN, LATE_REVIEW_ASSISTANT_PARTICIPANT, LATE_ROUTE_FAILED, lateFoldComplete, lateRouteWindowTokens, resolveLateCeiling,
 } from './late-budget.js';
 import type { GapHistory } from './bundle-store.js';
 import { CLOCK_JUMP_MS, gapDueAt, gapFailed, gapHeld, newGapAccount, type V1GapHeld, type V1GapRetryReason } from './gap-retry.js';
@@ -170,7 +170,6 @@ const V1_RECOVERY_SAID: Record<V1RecoveryStanding, string> = {
   'history-unproven': 'the Host cannot show that no earlier pass over it changed a note, so it does not take it',
   'not-closed': 'its Gap Review wrote notes and did not close it, so the Host does not repeat it',
   unaccounted: 'neither a credit nor a recorded gap covers it',
-  'route-unavailable': 'the configured route of the late Review is not available',
 };
 
 /** nativeReview.v1GapReview: the pause after a late Review ends, before the next one starts. */
@@ -187,6 +186,8 @@ const V1_LATE_MAX_TOKENS = 16_384;
 /** nativeReview.v1GapReview: after a late Review's request failed (its route did not answer), the pause before any late Review, and how often one gap is tried by one process. */
 export const V1_LATE_REQUEST_PAUSE_MS = 600_000;
 export const V1_LATE_REQUEST_ATTEMPTS = 3;
+/** How long the agent's own model does the late Reviews after their configured route failed that often, before that route is asked again. */
+export const V1_LATE_ROUTE_REST_MS = 24 * 3_600_000;
 /**
  * nativeReview.v1Handoff, the recovery of a missing Timeline record: how often one stretch is tried in one window, and
  * the pause after its first try, doubled after each further one up to the longest. Both are kept across a restart.
@@ -219,8 +220,7 @@ export type V1RecoveryStanding =
   /** Its gap has no account that shows that no note was changed (gap-retry.ts). */
   | 'history-unproven'
   /** A write with no rows after the gap's anchor, and a Review of rows this Chronicle does not have (a fork back). */
-  | 'history-ahead'
-  | 'route-unavailable';
+  | 'history-ahead';
 export interface V1RecoveryStatus {
   need: 'record' | 'review';
   fromSequence: Sequence;
@@ -601,6 +601,8 @@ const MAX_PUBLICATION_RETRY_MS = 600_000;
 const LEDGER_BUSY_WAIT_MS = 5_000;
 /** gitPublication: stops lifted by the Host itself in a row, with no Review write that went through between them. */
 const MAX_PUBLICATION_REPEATS = 4;
+/** gitPublication: the pause before each one after those. */
+const PUBLICATION_REPEATED_MS = 24 * 3_600_000;
 
 /** gitPublication: why Review writes stay stopped, where no reconciliation code says it. */
 const PUBLICATION_HOLD_TEXT = {
@@ -609,10 +611,7 @@ const PUBLICATION_HOLD_TEXT = {
   'adapter-unsupported': 'the connected OKFy does not publish by Git refs; nothing was sent',
   'adapter-unknown': 'the connected OKFy could not be asked whether it publishes by Git refs; nothing was sent',
   'review-client-lost': 'the connection to OKFy ended and could not be opened again yet',
-  'okfy-uncertain': 'OKFy answered that the state of the bundle is uncertain, without announcing a publication; ' +
-    'explicit reconciliation is required',
-  'publication-repeated': 'Review writes were interrupted again and again; the next one waits, and after several only ' +
-    'explicit reconciliation or a restart resumes them',
+  'publication-repeated': 'Review writes were interrupted again and again; the next one waits longer each time, in the end a day',
 } as const;
 /** Until when (`performance.now()`) a busy ledger is waited for, and whether nobody needs the answer any more. */
 interface LedgerWait { until: number; gone: () => boolean }
@@ -996,6 +995,7 @@ export function rebuildSideFields(raw: PersistedBundleStrategyState, currentSequ
   const { gen } = state.activeGeneration;
   mend('ownerAdoptions', (value) => validOwnerAdoptions(value, gen), rows(state.ownerAdoptions, (one) => validOwnerAdoptions(one, gen)));
   mend('confirmedMain', validConfirmedMain);
+  mend('v1Tidied', (value) => value === undefined || typeof value === 'string');
   return { state, rebuilt };
 }
 
@@ -1141,8 +1141,9 @@ export class BundleMemoryStrategy implements ContextStrategy {
   private v1LateRequestFailures = new Map<number, number>();
   /** Per gap: late passes of this process that ended on a write refused for a moved base. */
   private v1LateConflicts = new Map<number, number>();
-  /** nativeReview.v1GapReviewProvider / v1GapReviewModel: the configured route was found unavailable; no late Review in this process. */
-  private v1LateRouteOff = false;
+  /** nativeReview.v1GapReviewProvider / v1GapReviewModel: requests of the configured route that failed since a pass by it last ended well, and until when the agent's own model stands in for it. */
+  private v1LateRouteFailures = 0;
+  private v1LateRouteRests = 0;
   private v1LateLast: V1LateReviewStatus['last'] = null;
   /** nativeReview.v1GapReview: the timeline as last read for the late Review, by the number the next entry will take. */
   private v1LateEntriesCache: { next: number; entries: V1TimelineEntry[] } | null = null;
@@ -2661,7 +2662,7 @@ export class BundleMemoryStrategy implements ContextStrategy {
         cause: Object.hasOwn(PUBLICATION_HOLD_TEXT, hold.publication) ? hold.publication : 'publication-unsettled' };
     }
     const publication = hold.publication !== undefined || (this.coordinator.publications !== null &&
-      this.store !== null && this.state.reviewWriteJournal != null && this.planHoldRefusal(this.coordinator.publications) === null);
+      this.store !== null && this.state.reviewWriteJournal != null && hold.cause !== 'credit-not-finalized' && this.settlesPlanHold(this.coordinator.publications));
     return { reason: 'write-unconfirmed', cause: publication ? 'publication-unsettled'
       : hold.cause === 'incomplete-plan' ? 'incomplete-write-plan' : 'uncertain-write' };
   }
@@ -3008,7 +3009,6 @@ export class BundleMemoryStrategy implements ContextStrategy {
       const refused = gap.refused();
       if (refused) return refused === 'history-ahead' ? 'history-ahead' : 'history-unproven';
     }
-    if (this.v1LateRouteOff) return 'route-unavailable';
     // A long retry goes by the gap's own account, not by the tries of a window.
     if (gap?.long) return gap.dueAt > this.now() ? 'waiting' : 'due';
     const { attempts, notBefore } = this.v1RecoveryAttempt(stretch);
@@ -6032,7 +6032,8 @@ export class BundleMemoryStrategy implements ContextStrategy {
    * the session and the branch (timelineSourceKey). So the reviewed boundary is in the commit, and the state repeats it:
    * where the state is behind (a crash between the two, a fork or a copy from before the credit) it is brought up here,
    * with the page's record, and nothing is reviewed twice. Credited is what a page of main covers and nothing beyond
-   * it; a Gap Review's own page credits nothing here, because its account says how that Review ended (v1Recovery).
+   * it. A Gap Review's own page says whether that Review closed the gap (`gap_closed`): where it did not, the entry says
+   * so, and the gap goes on as after any such Review.
    * The stretches credited now.
    */
   private creditProvenRows(): GapRows[] {
@@ -6042,6 +6043,7 @@ export class BundleMemoryStrategy implements ContextStrategy {
         this.detached || this.storageFault || this.state.reviewWriteJournal || this.config.ownerAdoption) return [];
     const prev = this.state;
     const credited: GapRows[] = [];
+    let settled = 0;
     let boundary: Sequence | null = null;
     try {
       const rows = this.v1Rows(ctx.messageStore.getAll());
@@ -6050,33 +6052,41 @@ export class BundleMemoryStrategy implements ContextStrategy {
         return rows.find((m) => m.sequence > handled)?.sequence;
       };
       // The marker of missing entries hides whether a gap was answered.
-      const gaps = this.state.v1Timeline?.skipped ? [] : this.v1OpenGaps().filter((gap) => gap.ordinal !== undefined && gap.late.length === 0);
+      const gaps = this.state.v1Timeline?.skipped ? [] : this.v1OpenGaps().filter((gap) => gap.ordinal !== undefined);
       if (gaps.length === 0 && firstOpen() === undefined) return [];
       const { store } = this.coordinator;
       const head = store.gitHead();
       const proven = this.mainStretches(head, rows).filter((one) => one.kind !== 'gap');
-      const read = ({ page }: TimelineStretch) => {
+      const pages = new Set(store.committedTimelinePages(head));
+      const read = (page: string) => {
         const { commit, pages } = store.pagePublication(head, page);
         return { text: conceptBody(store.committedFileText(head, `${page}.md`) ?? ''), writes: pages.map((one) => ({ ...one, commit })) };
       };
       for (const gap of gaps) {
-        const one = proven.find(({ first, last }) => first.sequence <= gap.fromSequence && last.sequence >= gap.throughSequence);
+        // The page of a Gap Review of these rows that has no entry yet, or the page the Review of the time wrote.
+        const own = this.v1GapReviewPage(gap, rows, pages);
+        const one = own ?? (gap.late.length > 0 ? undefined
+          : proven.find(({ first, last }) => first.sequence <= gap.fromSequence && last.sequence >= gap.throughSequence)?.page);
         if (!one) continue;
         const { text, writes } = read(one);
+        const closed = own === undefined || timelineClosesGap(store.committedFileText(head, `${own}.md`) ?? '');
         const { fromAt, throughAt, rows: count } = this.v1TimelineSpan(gap.fromSequence, gap.throughSequence);
         this.state = this.withV1Timeline(this.state, [{
           kind: 'credited', fromSequence: gap.fromSequence, throughSequence: gap.throughSequence, fromAt, throughAt, rows: count,
           recordedAt: new Date(this.now()).toISOString(),
-          summary: `The Review of [h${gap.ordinal}] was interrupted while its writes were published; all of them are proven published.`,
-          handoff: cfg.v1Handoff ? text : null, writes, late: { gap: gap.ordinal!, settled: true },
+          summary: `The ${own ? 'Gap ' : ''}Review of [h${gap.ordinal}] was interrupted while its writes were published; all of them are proven published.` +
+            (closed ? '' : ' It did not read all of the stretch: the gap stays open.'),
+          handoff: cfg.v1Handoff ? text : null, writes, late: { gap: gap.ordinal!, settled: true, ...(closed ? {} : { incomplete: true as const }) },
         }]);
-        credited.push({ fromSequence: gap.fromSequence, throughSequence: gap.throughSequence });
+        if (own) this.state = this.v1GapSettled(this.state, gap, closed, writes);
+        settled++;
+        if (closed) credited.push({ fromSequence: gap.fromSequence, throughSequence: gap.throughSequence });
       }
       // Not while the window is about to move past a boundary that is settled already.
       for (let from = firstOpen(); from !== undefined && this.v1MoveThrough === null; from = firstOpen()) {
         const one = proven.find(({ first, last }) => first.sequence <= from! && last.sequence >= from!);
         if (!one) break;
-        const { text, writes } = read(one);
+        const { text, writes } = read(one.page);
         const through = one.last.sequence;
         const base = this.state;
         const outcome = { reviewedThroughSequence: through, ...(cfg.v1Handoff ? { handoff: text } : { summary: text }),
@@ -6094,7 +6104,7 @@ export class BundleMemoryStrategy implements ContextStrategy {
         credited.push({ fromSequence: from, throughSequence: through });
         if (move) boundary = through;
       }
-      if (credited.length === 0) return [];
+      if (credited.length === 0 && settled === 0) return [];
       this.persistState();
       this.store.sync();
     } catch (err) {
@@ -6115,9 +6125,36 @@ export class BundleMemoryStrategy implements ContextStrategy {
       this.v1MoveTurnAlive = this.coordinator.isTurnActiveOrParked();
     }
     this.flushV1Timeline();
-    console.log(`[bundle-memory] main has the pages of Reviews this conversation had no credit for: sequences ` +
+    if (credited.length > 0) console.log(`[bundle-memory] main has the pages of Reviews this conversation had no credit for: sequences ` +
       `${credited.map((one) => `${one.fromSequence}–${one.throughSequence}`).join(', ')} are reviewed.`);
     return credited;
+  }
+
+  /** The page in main of the next Gap Review of `gap`, whose own entry is not there: the session part of its name counts the recorded ones (startV1LateReview). */
+  private v1GapReviewPage(gap: V1OpenGap, rows: readonly StoredMessage[], pages: ReadonlySet<string>): string | undefined {
+    const end = (sequence: Sequence) => {
+      const row = rows.find((m) => m.sequence === sequence);
+      return row && timelineSourceRow(row);
+    };
+    const first = end(gap.fromSequence);
+    const last = end(gap.throughSequence);
+    if (!first || !last) return undefined;
+    const session = this.v1TimelineSession() + (gap.late.length > 0 ? `#${gap.late.length}` : '');
+    return this.store!.listBranches().flatMap(({ name: branch }) => timelineSourceIds({ session, branch, first, last }))
+      .find((id) => pages.has(id) && id.includes('-gap-'));
+  }
+
+  /** The gap's account after a Gap Review that main proves, as that Review itself would have left it (startV1LateReview). */
+  private v1GapSettled(state: PersistedBundleStrategyState, gap: V1OpenGap, closed: boolean, writes: V1TimelineCredited['writes']): PersistedBundleStrategyState {
+    const account = this.v1GapAccount(gap.throughSequence);
+    if (!account) return state;
+    const onlyTimeline = writes.every((write) => timelinePageOf([write]) !== undefined);
+    const { wrote, gaps } = state.v1Recovery!;
+    return { ...state, v1Recovery: { ...state.v1Recovery,
+      gaps: gaps!.map((one) => (one.throughSequence !== gap.throughSequence ? one
+        : { ...one, reason: closed ? 'closed' as const : onlyTimeline ? 'no-effect' as const : 'notes-written' as const,
+          ...(!closed && one.attempts === 0 ? { at: this.now() } : {}) })),
+      ...(wrote && (closed || onlyTimeline) ? { wrote: wrote.filter((through) => through !== gap.throughSequence) } : {}) } };
   }
 
   /**
@@ -6272,7 +6309,7 @@ export class BundleMemoryStrategy implements ContextStrategy {
    * committed; a draft is not taken. No credit, and no byte of the bundle changes.
    */
   private adoptCommittedCore(): void {
-    const { pendingGeneration: pending, activeGeneration: active, confirmedMain } = this.state;
+    const { pendingGeneration: pending, activeGeneration: active } = this.state;
     // Not while a window is about to open with what is pending now. A held turn whose Review is still to run waits for
     // nothing here: without this core that Review could not start, and its window would move past as a gap.
     if (this.state.reviewWriteJournal || this.state.v1Pressure?.moveThrough !== undefined || this.state.v1WindowMove ||
@@ -6287,9 +6324,6 @@ export class BundleMemoryStrategy implements ContextStrategy {
       if (core.sha256 === (pending ?? active).coreSha256) return;
       head = store.gitHead();
       if (store.coreSnapshotOfFiles(store.committedCoreFiles(head), dna.text).sha256 !== core.sha256) return;
-      // Before the first publication nothing but the history says that this is the memory this session goes on from.
-      const base = (pending ?? active).gitCommit ?? confirmedMain?.commit;
-      if (base && this.beforeFirstPublication() && store.gitAnswer(['merge-base', '--is-ancestor', base, head]).status !== 0) return;
     } catch {
       return; // unreadable now: the next look
     }
@@ -6338,33 +6372,30 @@ export class BundleMemoryStrategy implements ContextStrategy {
     return left;
   }
 
-  /** No publication of this session was ever announced: only the first confirmed version says which memory it goes on from. */
+  /** No publication of this session was ever announced. */
   private beforeFirstPublication(): boolean {
     return this.coordinator.publications?.announced() === false;
   }
 
   /**
    * gitPublication, ahead of the first publication, with no hold and a settled ledger: the bundle as this session finds it is
-   * validated whole (initial-baseline.ts) and noted once as its first confirmed version (`confirmedMain`). Nothing else of the
-   * state and no byte of the bundle changes. A Host that ends before the note is stored does the same at its next start.
+   * validated whole (initial-baseline.ts) and noted as its first confirmed version (`confirmedMain`), anew where the owner
+   * rewrote that one (firstMainStands). Nothing else of the state and no byte of the bundle changes. A Host that ends before the note is stored does the same at its next start.
    * Null: it is confirmed. Otherwise nothing is noted, and Review writes stay stopped until a later look finds it valid.
    */
   private async confirmFirstMain(gone: () => boolean): Promise<PublicationHoldCode | null> {
     const store = this.coordinator.store;
-    let ledger: PublicationLedger | null = null;
-    if (this.state.confirmedMain === undefined) {
-      ledger = await this.observeLedger();
-      if (gone()) return null;
-      if (!ledger) return 'ledger-unknown';
-      // The look has waited for OKFy: a core that somebody committed meanwhile is taken now, or the version is refused over it.
-      this.adoptCommittedCore();
-    }
     let first: NonNullable<PersistedBundleStrategyState['confirmedMain']>;
     try {
       const fault = this.firstMainFault();
       if (fault !== null) throw new Error(fault);
-      if (this.state.confirmedMain !== undefined) return null;
-      const result = this.validateMain(this.checkedOutBranch(), store.gitHead(), this.state, ledger, true);
+      if (this.firstMainStands()) return null;
+      const ledger = await this.observeLedger();
+      if (gone()) return null;
+      if (!ledger) return 'ledger-unknown';
+      // The look has waited for OKFy: a core that somebody committed meanwhile is taken now, or the version is refused over it.
+      this.adoptCommittedCore();
+      const result = this.validateMain(this.checkedOutBranch(), store.gitHead(), this.state, ledger, true, this.state.confirmedMain !== undefined);
       if (result.status !== 'accepted') throw new Error(`${result.status}:${result.code}`);
       const { branch, commit, tree } = result.baseline;
       first = { branch, commit, tree };
@@ -6403,7 +6434,7 @@ export class BundleMemoryStrategy implements ContextStrategy {
 
   /**
    * What contradicts a first confirmed version before this session published anything, or null: a publication in the bundle
-   * where no page shows that this session made one, or, once the version is noted, a branch that is another one or lost that commit.
+   * where no page shows that this session made one.
    * Later commits on top of it are no contradiction: OKFy checks each write against what is there.
    */
   private firstMainFault(): string | null {
@@ -6416,10 +6447,20 @@ export class BundleMemoryStrategy implements ContextStrategy {
     // A page of this conversation's own rows: it published, and its store is a copy from before that.
     if (read('for-each-ref', '--format=%(objectname)', 'refs/okfy/epoch') !== '' &&
         this.mainStretches(store.gitHead(), this.lastStrategyCtx?.messageStore.getAll() ?? []).length === 0) return 'refused:published-by-another';
+    return null;
+  }
+
+  /**
+   * Whether the noted first version still is where writes go: its branch is checked out and has its commit. Where not,
+   * the owner rewrote the branch or took another one. Nothing of this session was published yet, so nothing is lost: the
+   * version as it is now is confirmed and noted anew.
+   */
+  private firstMainStands(): boolean {
     const noted = this.state.confirmedMain;
-    if (noted === undefined) return null;
-    if (this.checkedOutBranch() !== noted.branch) return 'refused:not-on-branch';
-    return read('rev-list', '--first-parent', 'HEAD').split('\n').includes(noted.commit) ? null : 'refused:main-diverged';
+    if (noted === undefined || this.checkedOutBranch() !== noted.branch) return false;
+    const { status, stdout, stderr } = this.coordinator.store.gitAnswer(['rev-list', '--first-parent', 'HEAD']);
+    if (status !== 0 || stderr !== '') throw new Error('unavailable:git-unavailable');
+    return stdout.toString('ascii').split('\n').includes(noted.commit);
   }
 
   /** What of the ledger is left against a write, after OKFy settled what it can: at most two requests, a second only where the first changed nothing. */
@@ -6462,7 +6503,11 @@ export class BundleMemoryStrategy implements ContextStrategy {
       if (left !== null) return left;
     }
     // The look before the Review confirms it; no plan is the first publication without that.
-    return this.beforeFirstPublication() && this.state.confirmedMain === undefined ? 'main-not-validated' : null;
+    try {
+      return this.beforeFirstPublication() && !this.firstMainStands() ? 'main-not-validated' : null;
+    } catch {
+      return 'main-not-validated';
+    }
   }
 
   /** The end of a look: the ledger was the last thing to stand against writes, unless main was rewritten while it was read. */
@@ -6496,7 +6541,7 @@ export class BundleMemoryStrategy implements ContextStrategy {
 
   /** `branch` at `head`, with the ledger OKFy answered for, against the DNA pin, the working tree and `state` (initial-baseline.ts). Read-only. */
   private validateMain(branch: string, head: string, state: PersistedBundleStrategyState,
-    ledger: PublicationLedger | null, locksAllowed = false): InitialBaselineResult {
+    ledger: PublicationLedger | null, locksAllowed = false, rewritten = false): InitialBaselineResult {
     const store = this.coordinator.store;
     const tree = store.gitAnswer(['rev-parse', '--verify', `${head}^{tree}`]).stdout.toString('ascii').trim();
     const result = acceptInitialBaseline({
@@ -6507,6 +6552,7 @@ export class BundleMemoryStrategy implements ContextStrategy {
       state: { expect: 'existing', read: () => ({ registered: true, value: state, currentSequence: this.store!.currentSequence() }) },
       ledgerAnswered: commit => ledger !== null && ledgerIsOf(ledger, commit, store),
       locksAllowed,
+      rewritten,
     });
     const stray = result.status === 'accepted' ? result.baseline.stray.map(path => JSON.stringify(path)).join(', ') : '';
     if (stray !== '' && stray !== this.strayCoreTold) {
@@ -6575,8 +6621,9 @@ export class BundleMemoryStrategy implements ContextStrategy {
   /**
    * `publicationFault`, with nothing outstanding: a main that lost the last published commit was rewritten, or is an older
    * copy, and is no publication that was cut off, since that one is settled here. OKFy is told so, and writes go on from
-   * main as it is; what it lost is reviewed again (reopenLostRows). An OKFy without that call, and an epoch of an attempt
-   * that is not ours, stay stopped.
+   * main as it is; what it lost is reviewed again (reopenLostRows). An attempt the state does not know is ours too where
+   * the state is an older copy of this conversation: it published before, or main has a page of its rows. An OKFy without
+   * that call, and an epoch of another conversation, stay stopped.
    */
   private async settledFault(): Promise<PublicationHoldCode | null> {
     const journal = this.coordinator.publications;
@@ -6584,7 +6631,8 @@ export class BundleMemoryStrategy implements ContextStrategy {
     if (fault !== 'epoch-stale' || !journal) return fault;
     try {
       const { epoch, attempt } = lastEpoch(this.coordinator.store)!;
-      if (!journal.get(attempt)?.intent) return fault;
+      if (!journal.get(attempt)?.intent && journal.published() === undefined &&
+          this.mainStretches(this.coordinator.store.gitHead(), this.lastStrategyCtx?.messageStore.getAll() ?? []).length === 0) return fault;
       await this.coordinator.reviewMemory?.publications?.rebase?.(epoch, this.coordinator.store.gitHead());
     } catch (err) {
       this.coordinator.recordReconcileDiagnostic('publication-unsettled', err);
@@ -6631,9 +6679,8 @@ export class BundleMemoryStrategy implements ContextStrategy {
    * gitPublication: settle what an interruption left, and lift the stop that
    * belongs to it, without an operator. Runs at start, before and after
    * each Review, and from the tick while something is held. Lifted are only the stop this Host raised
-   * for its publications, the hold of a plan whose publication was
-   * interrupted, and the one of a published plan that found another live core
-   * (isUncreditedCore); any other stays for the operator. What cannot be settled stays
+   * for its publications, and the hold of a plan whose publication is on record
+   * (settlesPlanHold); any other stays for the operator. What cannot be settled stays
    * stopped, is said once, and is looked at again with a growing pause.
    */
   releasePublications(): Promise<void> {
@@ -6694,57 +6741,28 @@ export class BundleMemoryStrategy implements ContextStrategy {
     }
   }
 
-  /** Whether the Host may settle the hold of this plan itself: null, or why not (`operator`: it is no interrupted publication). */
-  private planHoldRefusal(journal: PublicationJournal): 'operator' | 'okfy-uncertain' | null {
-    const read = readReviewWriteJournal(this.state.reviewWriteJournal, this.state, this.store!.currentSequence());
-    if (!read.ok) return 'operator';
-    const { ops, blockedReason } = read.journal;
-    const dispatched = (status: ReviewWriteOpStatus) => status !== 'planned' && status !== 'refused';
-    const attempts = attemptsOfPlan(journal, read.journal);
-    const whole = isWholePublication(journal, read.journal);
-    if (!whole && ops.some(op => dispatched(op.status) && journal.of(op.operationId).length === 0)) return 'operator';
-    if (attempts.some(a => a.because === 'uncertain')) return 'okfy-uncertain';
-    // OKFy met an unreadable row before it planned anything. That is no effect of this write, but it says nothing about
-    // another one: a plan that announced any publication stays for the operator. `reconcileWriteHold` proves the rest.
-    if (attempts.some(a => a.because === 'ledger-met') && attempts.some(a => a.intent !== null)) return 'okfy-uncertain';
-    // OKFy answered, and what the Host checked afterwards failed: nothing was interrupted (also where only this
-    // process knows it, because the blocked record could not be saved).
-    if ([blockedReason, this.coordinator.getUnreconciledWrite()?.cause].includes('credit-not-finalized')) return 'operator';
-    if (blockedReason === 'incomplete-plan' && !whole) {
-      // Stopped by a refusal or a gate. An interruption only if the attempt itself was lost or fenced, or was not sent
-      // because of what another interrupted client left in the ledger.
-      const last = journal.of(openReviewWriteOperation(read.journal).operationId).at(-1);
-      if (last?.because !== 'lost' && last?.because !== 'ledger-held' && last?.intent?.outcome !== 'not-published') return 'operator';
-    }
-    return null;
-  }
-
   /**
-   * Whether the hold is of a plan that is published and settled, with OKFy's answer checked, and that got no credit only
-   * because the live core was not the published one (publishReviewPlan). That hold alone has a receipt of the published
-   * commit for every operation; any other `credit-not-finalized` has not, and is the operator's. It says nothing about the
-   * core now: `reconcileWriteHold` proves that, and stages it.
+   * Whether the Host settles the hold of this plan itself: every write of it that went out was an attempt that is on
+   * record. `reconcileWriteHold` then proves from the commits what became of it, whatever stopped it here. A record that
+   * cannot be read, and one from before gitPublication, are the operator's.
    */
-  private isUncreditedCore(publications: PublicationJournal): boolean {
+  private settlesPlanHold(journal: PublicationJournal): boolean {
     const read = readReviewWriteJournal(this.state.reviewWriteJournal, this.state, this.store!.currentSequence());
-    if (!read.ok || read.journal.blockedReason !== 'credit-not-finalized') return false;
-    const { planId, ops } = read.journal;
-    const last = publications.of(planId).at(-1);
-    return last !== undefined && !last.unclear && last.intent?.outcome === 'published' && last.intent.phase === 'settled' &&
-      ops.every(op => op.status === 'confirmed' && op.commit === last.intent!.new);
+    return read.ok && (isWholePublication(journal, read.journal) || read.journal.ops.every((op) =>
+      op.status === 'planned' || op.status === 'refused' || journal.of(op.operationId).length > 0));
   }
 
   /**
    * The stop of an interrupted plan is lifted at once the first time. Lifting
    * it lets the next (paid) Review start, so interruptions that repeat with no
-   * write going through wait longer each time, and in the end for the operator.
+   * write going through wait longer each time, and in the end a day.
    */
   private publicationRepeatsNow(): boolean {
     const repeats = this.publicationRepeats;
     if (repeats.count === 0) return false;
-    if (repeats.count > MAX_PUBLICATION_REPEATS) return true;
-    if (repeats.at === 0) repeats.at = this.now() + PUBLICATION_RETRY_MS * 2 ** (repeats.count - 1);
-    return this.v1Waits(repeats.at, PUBLICATION_RETRY_MS * 2 ** (repeats.count - 1));
+    const pause = repeats.count > MAX_PUBLICATION_REPEATS ? PUBLICATION_REPEATED_MS : PUBLICATION_RETRY_MS * 2 ** (repeats.count - 1);
+    if (repeats.at === 0) repeats.at = this.now() + pause;
+    return this.v1Waits(repeats.at, pause);
   }
 
   /** Null: nothing of a publication is held any more (or nothing can be done yet). Otherwise the code of what stands. */
@@ -6784,8 +6802,7 @@ export class BundleMemoryStrategy implements ContextStrategy {
 
     const hold = this.describeReviewWriteHold();
     if (hold) {
-      const kept = this.planHoldRefusal(journal);
-      if (kept && !(kept === 'operator' && this.isUncreditedCore(journal))) return kept === 'operator' ? null : kept;
+      if (!this.settlesPlanHold(journal)) return null;
       if (this.publicationRepeatsNow()) {
         // The files of what was published need not wait for it.
         await this.settleStoredPublications(journal);
@@ -7584,7 +7601,7 @@ export class BundleMemoryStrategy implements ContextStrategy {
   private v1LateDue(ctx: StrategyContext): V1LateTarget | null {
     const cfg = this.config.nativeReview;
     const background = cfg.v1GapReview === true && cfg.v1Timeline === true;
-    if ((!background && !this.v1Continuous) || this.v1LateRouteOff) return null;
+    if ((!background && !this.v1Continuous) ) return null;
     if (this.activeReviewPromise || this.detached || this.storageFault || !this.store) return null;
     if (this.coordinator.isStopped() || this.coordinator.isHostQuiesced() || this.coordinator.hasUnreconciledWrite()) return null;
     if (this.admissionPressure || !this.coordinator.config.readBeforeWrite.enabled) return null;
@@ -7684,9 +7701,9 @@ export class BundleMemoryStrategy implements ContextStrategy {
   }
 
   /**
-   * Whether step 2 of an Idle Review can start now: step 1 was credited and step 2 is not done. Nothing more is stored
-   * for it: a process that has not looked yet finds it owed where the record of the last Idle Review is still open
-   * (v1OpenIdleRecord). Not while an ordinary turn is alive or held; whether there is work, startV1Tidy asks the bundle.
+   * Whether step 2 of an Idle Review can start now: step 1 was credited and step 2 is not done. A process that has not
+   * looked yet finds it owed where the record of the last Idle Review is still open (v1OpenIdleRecord) and no step 2 of
+   * it ran to its end (v1Tidied). Not while an ordinary turn is alive or held; whether there is work, startV1Tidy asks the bundle.
    */
   private v1TidyDue(ctx: StrategyContext): boolean {
     if (!this.v1Tidies || this.v1Tidy === null) return false;
@@ -7696,7 +7713,8 @@ export class BundleMemoryStrategy implements ContextStrategy {
     // A held turn first, and a wake that a Review's hold parked.
     if (this.admissionPressure || this.v1YieldToOrdinary) return false;
     if (this.v1Tidy === undefined) {
-      this.v1Tidy = this.v1OpenIdleRecord() !== undefined ? { trigger: 'quiet', tries: 0, failed: 0, notBefore: 0 } : null;
+      const open = this.v1OpenIdleRecord();
+      this.v1Tidy = open !== undefined && open !== this.state.v1Tidied ? { trigger: 'quiet', tries: 0, failed: 0, notBefore: 0 } : null;
     }
     return this.v1Tidy !== null && !this.v1Waits(this.v1Tidy.notBefore, NATIVE_DECLINE_RETRY_MAX_MS);
   }
@@ -7874,7 +7892,8 @@ export class BundleMemoryStrategy implements ContextStrategy {
       if (outcome.gitCommit !== null) return held(check.reason ?? 'stale pass after OKFy write', this.blockReviewWriteJournal('credit-not-finalized'));
       return { ok: false, reason: check.reason ?? 'stale pass', withdrawn: true };
     }
-    this.state = { ...withWriteJournal(prev, null), pendingGeneration: outcome.pendingGeneration };
+    const record = native.tidy?.record;
+    this.state = { ...withWriteJournal(prev, null), pendingGeneration: outcome.pendingGeneration, ...(record !== undefined ? { v1Tidied: record } : {}) };
     try {
       this.persistState();
     } catch (err) {
@@ -7946,6 +7965,49 @@ export class BundleMemoryStrategy implements ContextStrategy {
   }
 
   /**
+   * Where a late pass goes and what it may be sent (late-budget.ts): the route configured for it, or the agent's own
+   * model where none is configured or that one cannot be used. Null: nothing bounds the agent's own route either.
+   */
+  private v1LateRoute(own: Membrane): {
+    route: Exclude<LateReviewRoute, { kind: 'unavailable' }>; membrane: Membrane; model: string; ceilingTokens: number;
+  } | null {
+    const { v1GapReviewCeilingTokens: lateCeilingTokens, reviewCeilingTokens } = this.config.nativeReview;
+    const over = (route: Exclude<LateReviewRoute, { kind: 'unavailable' }>) => {
+      const { membrane, model } = route.kind === 'own' ? route : { membrane: own, model: this.model };
+      const ceilingTokens = resolveLateCeiling({
+        agentRoute: route.kind === 'agent' || (route.ownAdapter === true && model === this.model),
+        ...(lateCeilingTokens !== undefined ? { lateCeilingTokens } : {}),
+        ...(reviewCeilingTokens !== undefined ? { reviewCeilingTokens } : {}),
+        configuredLimitTokens: this.coordinator.getConfiguredContextLimitTokens(),
+        routeWindowTokens: lateRouteWindowTokens(route, model, knownModelWindowTokens),
+      });
+      return ceilingTokens === null ? null : { route, membrane, model, ceilingTokens };
+    };
+    const configured = this.coordinator.lateReviewRoute();
+    if (configured.kind === 'agent') return over(configured);
+    const code = configured.kind === 'unavailable' ? configured.code
+      : this.v1Waits(this.v1LateRouteRests, V1_LATE_ROUTE_REST_MS) ? LATE_ROUTE_FAILED : null;
+    const by = configured.kind === 'own' && code === null ? over(configured) : null;
+    if (by) return by;
+    this.coordinator.reportLateReviewByAgentModel(configured.provider, code ?? LATE_BUDGET_UNKNOWN);
+    return over({ kind: 'agent' });
+  }
+
+  /**
+   * How a request of the late route ended. True: the configured route has now failed as often as one gap is tried (a
+   * long retry: once), and the agent's own model takes the stretch next.
+   */
+  private v1LateRouteAnswered(route: LateReviewRoute, answered: boolean, long = false): boolean {
+    if (route.kind !== 'own') return false;
+    this.v1LateRouteFailures = answered ? 0 : this.v1LateRouteFailures + 1;
+    if (answered || (!long && this.v1LateRouteFailures < V1_LATE_REQUEST_ATTEMPTS)) return false;
+    this.v1LateRouteRests = this.now() + V1_LATE_ROUTE_REST_MS;
+    // Asked again after that, one failure is enough.
+    this.v1LateRouteFailures = V1_LATE_REQUEST_ATTEMPTS - 1;
+    return true;
+  }
+
+  /**
    * nativeReview.v1GapReview, and the recovery of nativeReview.v1Handoff: one late pass over the stretch v1LateDue
    * names. A stretch that lacks only its record gets that alone (startV1RecordRecovery); a gap gets one late Review,
    * with the complete Timeline record before it (v1Handoff).
@@ -7963,8 +8025,9 @@ export class BundleMemoryStrategy implements ContextStrategy {
    * - Its rounds by the agent's own route still wait at the framework's gate while the resident's provider
    *   request is in flight (AF's auxiliary admission); a round already sent is not touched.
    * - Every request of it, a fold's summary calls included, is measured with its output reserve against the
-   *   ceiling of its own route right before it is sent, and one over it is not sent (late-budget.ts). A route
-   *   nothing bounds gets no request: the gap stays pending, untried, until a figure is configured.
+   *   ceiling of its own route right before it is sent, and one over it is not sent (late-budget.ts).
+   * - It goes by the route configured for it, else by the agent's own model; also where that route cannot be used
+   *   (not there, its window not known, its requests failing).
    * - Its writes meet the resident's own only in OKFy: each carries the digest the pass read as its base,
    *   and OKFy refuses one whose note has moved. Such a pass records nothing and sends that write never
    *   again; the gap is taken again later (V1_LATE_CONFLICT_ATTEMPTS), by a new pass that reads and decides
@@ -7984,35 +8047,16 @@ export class BundleMemoryStrategy implements ContextStrategy {
     if (!target) return;
     const { recovery } = target;
     const startedAt = this.now();
-    // The configured route (v1GapReviewProvider / v1GapReviewModel) is not there: the gap stays open, with
-    // the reason in the status, one log line and one notice. Nothing is sent by the agent's own route, and
-    // this process asks no more (the route is fixed at start).
-    const route = this.coordinator.lateReviewRoute();
-    if (route.kind === 'unavailable') {
-      this.v1LateLast = { gap: target.ordinal ?? null, outcome: 'route-unavailable', code: route.code };
-      this.v1LateRouteOff = true;
-      this.coordinator.reportLateReviewRouteUnavailable(route.provider, route.code);
-      if (recovery) this.v1RecoveryStopped(recovery, 'route-unavailable', route.code);
-      return;
-    }
-    const membrane = route.kind === 'own' ? route.membrane : ctx.membrane;
-    const model = route.kind === 'own' ? route.model : this.model;
-    // What this route may be sent (late-budget.ts), by any late pass: a background Gap Review, and a recovery's Gap
-    // Review or record. Not known: nothing is sent and no attempt is counted, those a recovery saves included; the
-    // stretch stays pending and is looked at again after the pause, so a configured figure is enough to go on.
-    const ceilingTokens = resolveLateCeiling({
-      agentRoute: route.kind === 'agent' || (route.ownAdapter === true && model === this.model),
-      ...(this.config.nativeReview.v1GapReviewCeilingTokens !== undefined ? { lateCeilingTokens: this.config.nativeReview.v1GapReviewCeilingTokens } : {}),
-      ...(this.config.nativeReview.reviewCeilingTokens !== undefined ? { reviewCeilingTokens: this.config.nativeReview.reviewCeilingTokens } : {}),
-      configuredLimitTokens: this.coordinator.getConfiguredContextLimitTokens(),
-      routeWindowTokens: lateRouteWindowTokens(route, model, knownModelWindowTokens),
-    });
-    if (ceilingTokens === null) {
+    // Nothing bounds the agent's own route: nothing is sent and no attempt is counted, those a recovery saves
+    // included; the stretch stays pending and is looked at again after the pause.
+    const by = this.v1LateRoute(ctx.membrane);
+    if (by === null) {
       this.v1LateLast = { gap: target.ordinal ?? null, outcome: 'route-unavailable', code: LATE_BUDGET_UNKNOWN };
       this.v1LateNotBefore = startedAt + V1_LATE_PAUSE_MS;
-      this.coordinator.reportLateReviewBudgetUnknown(route.kind === 'own' ? route.provider : 'the agent\'s provider', LATE_BUDGET_UNKNOWN);
+      this.coordinator.reportLateReviewBudgetUnknown();
       return;
     }
+    const { route, membrane, model, ceilingTokens } = by;
     let entries: V1TimelineEntry[];
     let all: StoredMessage[];
     try {
@@ -8044,7 +8088,8 @@ export class BundleMemoryStrategy implements ContextStrategy {
       return;
     }
     if (target.need === 'record') {
-      return this.startV1RecordRecovery(ctx, target, all, { membrane, model, ceilingTokens, ...(route.kind === 'own' ? { provider: route.provider } : {}) });
+      return this.startV1RecordRecovery(ctx, target, all, { membrane, model, ceilingTokens, ...(route.kind === 'own' ? { provider: route.provider } : {}),
+        answered: (answered) => { this.v1LateRouteAnswered(route, answered); } });
     }
     /** The passes that have recorded this gap and left it open. */
     const parts = this.v1OpenGaps().find((one) => one.throughSequence === target.throughSequence)?.late ?? [];
@@ -8227,6 +8272,7 @@ export class BundleMemoryStrategy implements ContextStrategy {
     };
     const run: Promise<MemoryReviewOutcome | MemoryReviewFailure> = review().then((outcome): MemoryReviewOutcome | MemoryReviewFailure => {
       corrected = outcome.lateCorrection;
+      if (outcome.ok) this.v1LateRouteAnswered(route, true);
       if (!outcome.ok) {
         // Every write of this pass is known not to have landed: the gap can be taken again.
         if (outcome.writeOutcome === undefined && !outcome.lateNotesKept) this.v1LateUnwrote(gap.throughSequence);
@@ -8243,10 +8289,13 @@ export class BundleMemoryStrategy implements ContextStrategy {
           // bundle. Tried again after a longer pause, a bounded number of times by this process. A write
           // that was sent and not confirmed never comes here (the branch above): that stops Memory Review
           // for reconciliation, and nothing is repeated.
-          const failures = (this.v1LateRequestFailures.get(gap.throughSequence) ?? 0) + 1;
+          const instead = this.v1LateRouteAnswered(route, false, target.long);
+          const failures = instead ? 0 : (this.v1LateRequestFailures.get(gap.throughSequence) ?? 0) + 1;
           this.v1LateRequestFailures.set(gap.throughSequence, failures);
           if (!recovery) pause = V1_LATE_REQUEST_PAUSE_MS;
           finish('failed', 'request-failed', failures < V1_LATE_REQUEST_ATTEMPTS);
+          // The agent's own model takes the same long retry.
+          if (instead && target.long && before && !sentNote()) this.v1SaveGapAccount(before);
         }
         else if (outcome.revalidationCode === undefined && outcome.lateFailureCode === V1_LATE_BASE_MOVED) {
           // OKFy refused the first write that would have landed, because the note moved after this pass read
@@ -8513,7 +8562,7 @@ export class BundleMemoryStrategy implements ContextStrategy {
    */
   private async startV1RecordRecovery(
     ctx: StrategyContext, target: V1LateTarget, all: readonly StoredMessage[],
-    route: { membrane: Membrane; model: string; ceilingTokens: number; provider?: string },
+    route: { membrane: Membrane; model: string; ceilingTokens: number; provider?: string; answered: (answered: boolean) => void },
   ): Promise<void> {
     const recovery = target.recovery!;
     const p = this.coordinator.reviewPrompts;
@@ -8578,6 +8627,7 @@ export class BundleMemoryStrategy implements ContextStrategy {
         membrane: route.membrane, model: route.model, system, prompt: promptOver(source.text),
         reader, rows: rows.map((row) => row.sequence), maxTokens: V1_LATE_MAX_TOKENS, signal: abort.signal, prompts: p, gate, fits,
       });
+      if (outcome.ok || outcome.code === 'request-failed') route.answered(outcome.ok);
       if (!outcome.ok) {
         return failed(outcome.code, outcome.withdrawn ? 'none'
           : outcome.code === RECORD_SOURCE_UNREAD || outcome.code === RECORD_OVER_CEILING ? 'all' : 'one');
