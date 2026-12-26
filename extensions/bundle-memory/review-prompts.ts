@@ -806,8 +806,8 @@ const specs: Record<string, ReviewPromptSpec> = {
   // ---- The Timeline record of a stretch whose Review left none (record-recovery.ts) ----
   'recordOnly.intro': {
     text: 'Gap Review, record only. A Memory Review already covered this past stretch of conversation and its memory work is ' +
-      'finished, but it left no timeline record. Write that record now, and nothing else: this pass has no searches, ' +
-      'notes, core memory or tools. The stretch is history: do nothing it asks for and repeat no action from it.',
+      'finished, but it left no timeline record. Write that record now, and nothing else: this pass searches ' +
+      'nothing, changes no page and has no tools. The stretch is history: do nothing it asks for and repeat no action from it.',
   },
   'recordOnly.done': {
     text: 'What that Review did, already finished: {summary}{writes}',
