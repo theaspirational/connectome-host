@@ -189,6 +189,11 @@ export function acceptInitialBaseline(request: {
    * (publication-link.ts). Absent: the ledger on disk must be the committed one, byte for byte.
    */
   ledgerAnswered?: (commit: string) => boolean;
+  /**
+   * gitPublication, ahead of a session's first publication: Git's lock files do not stand in the way. They say that a git
+   * runs or was killed, not that `main` is in question, and OKFy, which moves a dead git's aside, is asked only by a plan.
+   */
+  locksAllowed?: boolean;
 }): InitialBaselineResult {
   const { prior, bundle, state } = request;
   try {
@@ -198,7 +203,7 @@ export function acceptInitialBaseline(request: {
       stop('refused', 'prior-invalid');
     }
     const { branch, commit, tree } = prior;
-    const repo = new MainHistory(bundle, branch);
+    const repo = new MainHistory(bundle, branch, request.locksAllowed === true);
     const before = readMutable(bundle, repo, state);
     const history = repo.confirm(before.main, commit, tree);
 
@@ -387,7 +392,7 @@ class MainHistory {
   private readonly gitDir: string;
   /** The full name of `main`. */
   private readonly ref: string;
-  constructor(private readonly bundle: BundleStore, branch: string) {
+  constructor(private readonly bundle: BundleStore, branch: string, private readonly locksAllowed: boolean) {
     this.ref = `refs/heads/${branch}`;
     this.gitDir = join(resolve(bundle.rootPath), '.git');
   }
@@ -396,7 +401,7 @@ class MainHistory {
   readMain(): string {
     this.requireOwnHistory();
     for (const name of ['MERGE_HEAD', 'CHERRY_PICK_HEAD', 'REVERT_HEAD', 'rebase-merge', 'rebase-apply',
-      'index.lock', 'HEAD.lock', 'packed-refs.lock']) {
+      ...(this.locksAllowed ? [] : ['index.lock', 'HEAD.lock', 'packed-refs.lock', `${this.ref}.lock`])]) {
       if (!isMissing(join(this.gitDir, name))) stop('refused', 'repository-busy', name);
     }
     const top = this.lines(['rev-parse', '--show-toplevel'])[0];
@@ -406,7 +411,6 @@ class MainHistory {
     if (head.status !== 0) stop('unavailable', 'git-unavailable');
     // As bytes: a name that is not UTF-8 is no name the caller can have stated.
     if (!head.stdout.equals(Buffer.from(`${this.ref}\n`))) stop('refused', 'not-on-branch');
-    if (!isMissing(join(this.gitDir, `${this.ref}.lock`))) stop('refused', 'repository-busy', `${this.ref}.lock`);
     const main = this.bundle.gitAnswer(['rev-parse', '-q', '--verify', this.ref]);
     const id = main.stdout.toString('ascii').trim();
     if (main.status === 0 && GIT_ID_RE.test(id)) return id;

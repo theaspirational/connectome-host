@@ -61,9 +61,10 @@ const stored = () => withStore(s => s.getStateJson(STATE_ID) as PersistedBundleS
 const setStored = (state: unknown) => withStore(s => s.setStateJson(STATE_ID, state));
 
 /** Accept against the closed Host's store. */
-const accept = (over: { prior?: ConfirmedMainPrior; expect?: 'fresh' | 'existing'; bundle?: BundleStore } = {}): InitialBaselineResult =>
+const accept = (over: { prior?: ConfirmedMainPrior; expect?: 'fresh' | 'existing'; bundle?: BundleStore; locksAllowed?: boolean } = {}): InitialBaselineResult =>
   withStore(s => acceptInitialBaseline({
     prior: over.prior ?? prior(), bundle: over.bundle ?? bundleStore(), state: storedBaselineState(s, NS, over.expect ?? 'existing'),
+    ...(over.locksAllowed ? { locksAllowed: true } : {}),
   }));
 /** Accept with a state source of the test's own. */
 const acceptState = (state: InitialBaselineState, at = prior()) => acceptInitialBaseline({ prior: at, bundle: bundleStore(), state });
@@ -271,6 +272,8 @@ describe('initial baseline: refused', () => {
       mkdirSync(dirname(path), { recursive: true });
       writeFileSync(path, '');
       expect([name, verdict(accept({ prior: at }))]).toEqual([name, `refused:repository-${code}`]);
+      // Ahead of a session's first publication a lock alone is no such thing: only a plan has OKFy move a dead git's aside.
+      expect([name, verdict(accept({ prior: at, locksAllowed: true }))]).toEqual([name, name === 'index.lock' ? 'accepted' : `refused:repository-${code}`]);
       unlinkSync(path);
     }
     // A replacement object does not change what is read.

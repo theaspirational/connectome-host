@@ -5984,7 +5984,7 @@ export class BundleMemoryStrategy implements ContextStrategy {
       const fault = this.firstMainFault();
       if (fault !== null) throw new Error(fault);
       if (this.state.confirmedMain !== undefined) return null;
-      const result = this.validateMain(this.checkedOutBranch(), store.gitHead(), this.state, ledger);
+      const result = this.validateMain(this.checkedOutBranch(), store.gitHead(), this.state, ledger, true);
       if (result.status !== 'accepted') throw new Error(`${result.status}:${result.code}`);
       const { branch, commit, tree } = result.baseline;
       first = { branch, commit, tree };
@@ -6106,7 +6106,7 @@ export class BundleMemoryStrategy implements ContextStrategy {
 
   /** `branch` at `head`, with the ledger OKFy answered for, against the DNA pin, the working tree and `state` (initial-baseline.ts). Read-only. */
   private validateMain(branch: string, head: string, state: PersistedBundleStrategyState,
-    ledger: PublicationLedger | null): InitialBaselineResult {
+    ledger: PublicationLedger | null, locksAllowed = false): InitialBaselineResult {
     const store = this.coordinator.store;
     const tree = store.gitAnswer(['rev-parse', '--verify', `${head}^{tree}`]).stdout.toString('ascii').trim();
     const result = acceptInitialBaseline({
@@ -6116,6 +6116,7 @@ export class BundleMemoryStrategy implements ContextStrategy {
       bundle: store,
       state: { expect: 'existing', read: () => ({ registered: true, value: state, currentSequence: this.store!.currentSequence() }) },
       ledgerAnswered: commit => ledger !== null && ledgerIsOf(ledger, commit, store),
+      locksAllowed,
     });
     const stray = result.status === 'accepted' ? result.baseline.stray.map(path => JSON.stringify(path)).join(', ') : '';
     if (stray !== '' && stray !== this.strayCoreTold) {

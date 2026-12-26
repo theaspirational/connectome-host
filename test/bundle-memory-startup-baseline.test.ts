@@ -302,6 +302,19 @@ describe.skipIf(!PYTHON)('the first start over a bundle that never published by 
     expect(stored().state.confirmedMain).toEqual(at);
   }, 120_000);
 
+  test('lock files of a killed git do not hold a session back that never published: the version is noted, and OKFy decides about them at the first plan', async () => {
+    const before = await earlierHost();
+    const at = here();
+    // As old as they need to be only for OKFy, whose own tests move them aside; here they stay until their owner is done.
+    const locks = ['index.lock', 'HEAD.lock', `refs/heads/${at.branch}.lock`].map(name => join(bundle, '.git', name));
+    for (const lock of locks) writeFileSync(lock, '');
+    expect(await onlyStart()).toMatchObject({ stop: null, notices: [], attempts: [] });
+    expect(stored().state.confirmedMain).toEqual(at);
+    expect(locks.every(existsSync)).toBe(true);
+    for (const lock of locks) rmSync(lock);
+    await publishesOnce(before.reviewedThroughSequence);
+  }, 120_000);
+
   test('once noted: a commit on top is no contradiction; another branch or a rewritten one is, and the note is never replaced', async () => {
     await earlierHost();
     const at = here();
