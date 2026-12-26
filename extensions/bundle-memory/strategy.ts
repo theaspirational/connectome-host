@@ -6117,11 +6117,15 @@ export class BundleMemoryStrategy implements ContextStrategy {
       const pageOf = (entry: V1TimelineEntry) => entry.kind === 'credited' ? entry.writes.find((write) => write.path.startsWith(TIMELINE_NAMESPACE) && write.mode === 'create') : undefined;
       const gone = store.commitsNotIn(head, entries.flatMap((entry) => pageOf(entry)?.commit ?? []));
       const pages = new Set(store.committedTimelinePages(head));
-      lost = entries.filter((entry) => {
+      // The last Review that main has. An older copy, or a history cut short, lacks everything after some Review: a page that
+      // is missing before one that is there was taken out by somebody, and is not asked for again.
+      const kept = entries.reduce((last, entry) => (pages.has(pageOf(entry)?.path ?? '') ? entry.ordinal : last), -1);
+      lost = entries.filter((entry, at) => {
         const page = pageOf(entry);
-        return page !== undefined && gone.has(page.commit) && !pages.has(page.path) &&
-          // Open again already, or since: a later entry of these rows says so.
-          !entries.some((later) => later.kind === 'gap' && later.ordinal > entry.ordinal && overlaps(later, entry));
+        return page !== undefined && entry.ordinal > kept && gone.has(page.commit) && !pages.has(page.path) &&
+          // Open again already, or since: a later entry of these rows says so. One gap for several passes over the same rows.
+          !entries.some((later, i) => i > at && (later.kind === 'gap' ? overlaps(later, entry)
+            : later.fromSequence === entry.fromSequence && later.throughSequence === entry.throughSequence && pageOf(later) !== undefined));
       }).map(({ fromSequence, throughSequence }) => ({ fromSequence, throughSequence, reason: 'review-not-started', cause: 'memory-restored',
           at: new Date(this.now()).toISOString(), attempts: 0 }));
       if (lost.length === 0) return;
@@ -6291,9 +6295,12 @@ export class BundleMemoryStrategy implements ContextStrategy {
    * that changes the ledger, and lifts it, with any other stop of the publications, once nothing does.
    */
   private async ledgerHold(gone: () => boolean): Promise<PublicationHoldCode | null> {
-    this.reopenLostRows();
-    this.adoptCommittedCore();
-    this.creditProvenRows();
+    // While somebody looks at an old commit (no branch is checked out) main has lost nothing, and nothing can be published.
+    if (this.onBranch()) {
+      this.reopenLostRows();
+      this.adoptCommittedCore();
+      this.creditProvenRows();
+    }
     if (!this.coordinator.reviewMemory?.publications) return this.liftLedgerStop();
     let left = await this.settleLedger(gone, fault => { this.stopForPublications(fault); });
     if (gone()) return null;
@@ -6350,6 +6357,14 @@ export class BundleMemoryStrategy implements ContextStrategy {
       this.state = prev;
       this.coordinator.recordReconcileDiagnostic('save-failed', err);
       return 'save-failed';
+    }
+  }
+
+  private onBranch(): boolean {
+    try {
+      return this.checkedOutBranch() !== '';
+    } catch {
+      return false;
     }
   }
 
