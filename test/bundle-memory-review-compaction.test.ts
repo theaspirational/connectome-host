@@ -199,12 +199,12 @@ describe('nativeReview.compaction', () => {
     const script = () => [...pages.map((id) => lookup(id)), noChange];
 
     const plain = setup(3_000);
-    const before = scripted(script());
+    const before = scripted([...pages.slice(0, 6).map((id) => lookup(id)), noChange]);
     expect(decision(await run(plain, native(before.send, ceiling)))).toBe('no_change');
     const told = JSON.stringify(before.sent.at(-1));
     expect(told).toContain(noteText('notes/a', 3_000));
-    expect(told).not.toContain(noteText('notes/h', 3_000));
-    expect(told).toMatch(/notRead[^}]*notes\/h/);
+    expect(told).not.toContain(noteText('notes/f', 3_000));
+    expect(told).toMatch(/notRead[^}]*notes\/f/);
     expect(told).toContain('There was no room for these in this answer.');
     for (const tail of before.sent) expect(estimate({ messages: tail } as NormalizedRequest)).toBeLessThanOrEqual(ceiling);
 
@@ -424,11 +424,14 @@ describe('nativeReview.compaction: an early crossing', () => {
   }, 30_000);
 
   test('a longer summary keeps its own room: a lookup leaves what the recipe allows a summary to take', async () => {
-    const ceiling = await firstRequestTokens() + OUTPUT + ROOM;
-    const ask = scripted([show('notes/a'), noChange]);
+    const ceiling = await firstRequestTokens() + OUTPUT + 11_000;
+    const ask = scripted([show('notes/a'), show('notes/b'), show('notes/c'), noChange]);
     await run(setup(SIZE), early(ask.send, ceiling, keep2(frameworkFold(), { summaryMaxTokens: 8_000 })));
-    expect(JSON.stringify(ask.sent[1])).toContain('There was no room for these in this answer.');
-    expect(JSON.stringify(ask.sent[1])).not.toContain(noteText('notes/a', SIZE));
+    expect(JSON.stringify(ask.sent[2])).toContain(noteText('notes/b', SIZE));
+    expect(JSON.stringify(ask.sent[3])).toContain('There was no room for these in this answer.');
+    const usual = scripted([show('notes/a'), show('notes/b'), show('notes/c'), noChange]);
+    await run(setup(SIZE), early(usual.send, ceiling, keep2(frameworkFold())));
+    expect(JSON.stringify(usual.sent[3])).toContain(noteText('notes/c', SIZE));
   });
 
   test('a request that still fits is folded only as configured, and a pass under its trigger is sent as without the option', async () => {

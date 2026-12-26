@@ -3810,6 +3810,8 @@ async function runReadBeforeWriteReview(params: {
 
   let readCallsUsed = 0;
   let hadCandidates = false;
+  // The pass asked for a search, and there was no room for even its answer: it may then decide without one.
+  let noRoomToSearch = false;
   const queries: ReviewQueryResult[] = [];
   const seenQueryHitIds = new Set<string>();
   let incompleteQueryReason: string | null = null;
@@ -3844,9 +3846,6 @@ async function runReadBeforeWriteReview(params: {
       };
   // Late, without compaction: what the source pages of the rounds so far take of the ceiling.
   let sourcePageTokens = 0;
-  // What a lookup leaves free: the note of a fold, whose earlier rounds are then gone, or else one more bare round.
-  const freeAfterLookup = compaction ? Math.max(COMPACTION_NOTE_RESERVE_TOKENS, compaction.summaryMaxTokens ?? 0)
-    : NATIVE_LOOKUP_ROUND_ALLOWANCE_TOKENS;
   // No lookup is counted, so a pass must not go round in a circle: a lookup that asks only what the pass was answered
   // already, with nothing new since, is refused (`lookup-repeated`). `news` moves on with each first answer, with a
   // correction or a reading on by the Host, and when a fold takes an answer away for the first time. `answeredAt`: the
@@ -4069,6 +4068,9 @@ async function runReadBeforeWriteReview(params: {
     }
     return true;
   };
+  // The room a fold's note of the rounds so far takes. It is never longer than what it replaces (foldTail).
+  const foldNoteTokens = (): number => Math.min(Math.max(COMPACTION_NOTE_RESERVE_TOKENS, compaction?.summaryMaxTokens ?? 0),
+    tailTokens(conversation) - tailTokens(conversation.slice(0, 1)));
   // Late: the pages of the source the request shows, as it stands.
   const shownSource = (): LateSourcePage[] => conversation.flatMap((message) => roundReads.get(message)?.source ?? []);
   // Late: of this block only `shown` counts as read. What is lost so is supplied whole, if at all, so the Host may begin it.
@@ -4251,7 +4253,7 @@ async function runReadBeforeWriteReview(params: {
     const freeTokens = (results: NormalizedMessage): number => bound!.ceilingTokens - tailTokens([...kept, replyMessage, results]);
     const freeBefore = freeTokens(resultsWith([]));
     const whole = new Map<number, LateSourcePage>();
-    const noteTokens = compaction ? freeAfterLookup : 0;
+    const noteTokens = compaction ? foldNoteTokens() : 0;
     if ((!compaction || forPlan) && reader) {
       for (const [index, ref] of refs.entries()) {
         if (!forPlan && reader.isReadToEnd(ref)) continue;
@@ -5357,11 +5359,15 @@ async function runReadBeforeWriteReview(params: {
           ],
         };
       };
-      // The room under the ceiling is the only bound of a lookup: a read whose answer the next request could not hold
-      // (freeAfterLookup) is not taken, and neither is what follows it.
-      const answerFits = (): boolean => !bound || bound.ceilingTokens - tailTokens([
+      // The room under the ceiling is the only bound of a lookup: a read whose answer the next request could not hold is
+      // not taken, and neither is what follows it. With a fold the earlier rounds may go, and their note is what stays
+      // beside the answer; without one a small share is left for one more bare round, so that the pass can still end.
+      const freeTokens = (): number => (bound ? bound.ceilingTokens - tailTokens([
         ...(compaction ? conversation.slice(0, 1) : conversation), replyMessage, resultsWith(null),
-      ]) >= freeAfterLookup;
+      ]) : Number.POSITIVE_INFINITY);
+      const heldTokens = !bound ? 0 : compaction ? foldNoteTokens()
+        : Math.min(NATIVE_LOOKUP_ROUND_ALLOWANCE_TOKENS, Math.max(0, Math.floor(freeTokens() / 8)));
+      const answerFits = (): boolean => freeTokens() >= heldTokens;
       let full = false;
 
       // Native: priority is rechecked before each read call, not once per batch.
@@ -5407,6 +5413,7 @@ async function runReadBeforeWriteReview(params: {
           roundQueries.pop();
           notRead.queries.unshift(q.text);
           full = true;
+          noRoomToSearch = true;
           break;
         }
         answered.push(asks.queries[qi]!);
@@ -5575,7 +5582,7 @@ async function runReadBeforeWriteReview(params: {
             branch: native.branch,
             ...(native.openedFingerprint !== undefined ? { openedFingerprint: native.openedFingerprint } : {}),
           });
-      if (step.action === 'no_change' && hadCandidates && queries.length === 0) {
+      if (step.action === 'no_change' && hadCandidates && queries.length === 0 && !noRoomToSearch) {
         const failure = searchRequired('candidate-search-required');
         if (correct(mending.get(failure), responseText)) continue rounds;
         return failure;
@@ -5666,7 +5673,7 @@ async function runReadBeforeWriteReview(params: {
     }
 
     if (step.action === 'no_change' || (step.action === 'plan' && step.updates.length === 0 && !step.deletes?.length && !step.moves?.length)) {
-      if (hadCandidates && queries.length === 0) {
+      if (hadCandidates && queries.length === 0 && !noRoomToSearch) {
         const failure = searchRequired('candidate-search-required');
         if (correct(mending.get(failure), responseText)) continue rounds;
         return failure;

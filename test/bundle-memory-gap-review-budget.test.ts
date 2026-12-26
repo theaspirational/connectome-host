@@ -34,7 +34,7 @@ afterAll(close);
 const dirs: string[] = [];
 afterEach(() => { for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true }); });
 
-const SUMMARY_MARK = 'about to be removed from the context';
+const SUMMARY_MARK = 'are about to be removed';
 const PREDECESSOR = 'PREDECESSOR-RECORD: Bo closed the budget question.';
 const RESERVE = 1_000;
 const filler = (n: number, unit = 'The team compared the options one by one. ') => unit.repeat(Math.ceil(n / unit.length)).slice(0, n);
@@ -48,14 +48,12 @@ interface Scene {
   replies: Reply[];
   summaries?: Reply[];
   noteChars?: number;
+  /** Characters of the one search hit's description (default 1). */
+  hitChars?: number;
   /** Characters of the one long message of the stretch. */
   longText?: string;
   /** What the pass may read on of its source (default 200 000 characters). */
   sourceChars?: number;
-  /** readBeforeWrite.maxReadCalls (default 4). */
-  maxReadCalls?: number;
-  /** readBeforeWrite.maxRounds (default 8). */
-  maxRounds?: number;
   /** The text of the message after the long one (default short). */
   nextText?: string;
   mode?: 'ledger' | 'model' | 'off';
@@ -74,7 +72,7 @@ async function late(scene: Scene) {
   writeFileSync(join(bundlePath, 'core/standing.md'), '---\ntype: Memory\ntitle: Standing\ndescription: Synthetic core.\n---\nSynthetic core.\n');
   const coordinator = new BundleMemoryCoordinator(resolveBundleMemoryConfig({
     bundlePath, dnaSha256: readDnaManifest(bundlePath).sha256,
-    readBeforeWrite: { enabled: true, maxRounds: scene.maxRounds ?? 8, maxReadCalls: scene.maxReadCalls ?? 4 }, nativeReview: { enabled: true },
+    readBeforeWrite: { enabled: true }, nativeReview: { enabled: true },
   }));
   const dna = coordinator.refreshAndVerifyDna();
   if (!dna.ok) throw new Error('fixture DNA unverified');
@@ -85,7 +83,7 @@ async function late(scene: Scene) {
   const size = scene.noteChars ?? 300;
   coordinator.reviewMemory = {
     async readNote() { return ''; },
-    async query(q) { calls.push('query'); return { query: q, results: [{ id: 'notes/meetings', type: 'Memory', title: 'Meetings', description: 'd', score: 1 }], omitted: [] }; },
+    async query(q) { calls.push('query'); return { query: q, results: [{ id: 'notes/meetings', type: 'Memory', title: 'Meetings', description: 'd'.repeat(scene.hitChars ?? 1), score: 1 }], omitted: [] }; },
     async show(id) { calls.push(`show ${id}`); const content = noteBody(id, size); return { id, exists: true, content, sha256: digest(content), truncated: false }; },
     async takesOrigin() { return false; },
     async write(id) { calls.push(`write ${id}`); return { commit: 'c'.repeat(40), sha256: 'd'.repeat(64) }; },
@@ -148,7 +146,7 @@ async function late(scene: Scene) {
   if (!compactor) throw new Error('the installed packages cannot fold');
   const mode = scene.mode ?? 'ledger';
   const fold = mode === 'off' ? undefined : privateTailFold({
-    settings: { triggerFraction: 1, keepRecentRounds: scene.keepRecentRounds ?? 1, maxCompactions: 3, summaryMaxTokens: 400, mode },
+    settings: { triggerFraction: 1, keepRecentRounds: scene.keepRecentRounds ?? 1, summaryMaxTokens: 400, mode },
     compactor,
     pass: {
       base: { messages: [], assistantParticipant: LATE_REVIEW_ASSISTANT_PARTICIPANT, config: { model: 'late-model', maxTokens: RESERVE } },
@@ -181,7 +179,7 @@ const add = (id: string, size: number, evidence = [10]) => JSON.stringify({
 const create = JSON.stringify({ action: 'plan', summary: 'added', candidates: ['meetings'],
   updates: [{ path: 'notes/thursdays', mode: 'create', content: 'Thursdays.', evidence: [10] }] });
 /** The rest of the long message, as the last results in the request name it. */
-const nextRef = (sent: string): string | undefined => /next\W+(s\d+\.\d+@\d+)/.exec(sent.slice(sent.lastIndexOf('remainingRounds')))?.[1];
+const nextRef = (sent: string): string | undefined => /next\W+(s\d+\.\d+@\d+)/.exec(sent.slice(sent.lastIndexOf('\\"round\\"')))?.[1];
 
 describe('late Gap Review C5: two distinct zero-effect corrections a pass', () => {
   const candidates = JSON.stringify({ action: 'no_change', summary: 's', candidates: ['meetings'] });
@@ -281,22 +279,43 @@ describe('late Gap Review: every request is measured before it is sent', () => {
     expect((await late({ room: 0, replies: [noChange], mode: 'off' })).result.ok).toBe(true);
   });
 
-  test('without compaction a round over the ceiling is not sent and the pass ends unwritten', async () => {
+  test('without compaction a note there is no room for is named, not sent, and the pass decides with what it has', async () => {
     const r = await late({ room: 4_000, noteChars: 7_000, mode: 'off', replies: [lookup(['notes/a']), lookup(['notes/b']), noChange] });
-    expect(r.result).toMatchObject({ ok: false, lateFailureCode: 'late-round-exceeds-ceiling' });
-    expect(r.wire).toHaveLength(2);
-    expect(r.writes).toEqual([]);
+    expect(r.result.ok).toBe(true);
+    expect(r.wire).toHaveLength(3);
+    expect(r.wire[2]!.text).toContain('Synthetic note notes/a.');
+    expect(r.wire[2]!.text).not.toContain('Synthetic note notes/b.');
+    expect(r.wire[2]!.text).toContain('There was no room for these in this answer.');
   });
 
-  test('early crossing: results that never fit are folded unseen and named so; the same pass reads again, and writes once', async () => {
+  test('a pass with no room for any search is not asked for one again: it may decide without', async () => {
+    for (const mode of ['off', 'ledger'] as const) {
+      const r = await late({ room: 700, hitChars: 4_000, mode, replies: [lookup(['notes/a']), JSON.stringify({ action: 'no_change', summary: 's', candidates: ['meetings'] })] });
+      expect(r.wire[1]!.text).toContain('This pass has no room to read these.');
+      expect(r.result.ok).toBe(true);
+      expect(r.result).not.toHaveProperty('lateCorrection');
+    }
+  });
+
+  test('a lookup of three notes is answered as far as the room goes, and what is named there is read when asked for next', async () => {
     const r = await late({ room: 4_500, noteChars: 6_000, replies: [
-      lookup(['notes/a', 'notes/b', 'notes/c']), create, lookup(['notes/a']), add('notes/a', 6_000),
+      lookup(['notes/a', 'notes/b', 'notes/c']), lookup(['notes/b']), add('notes/b', 6_000),
     ] });
-    expect(r.wire[1]!.text).toContain('were removed before you saw them');
-    // The plan on a search it never saw is refused; after a new search and read it is written, once.
+    expect(r.wire[1]!.text).toContain('Synthetic note notes/a.');
+    expect(r.wire[1]!.text).toContain('There was no room for these in this answer.');
+    expect(r.result.ok).toBe(true);
+    expect(r.result).not.toHaveProperty('lateCorrection');
+    expect(r.writes).toEqual(['write notes/b']);
+  });
+
+  test('results folded away unseen are named so: a plan on a search it never saw is refused; after a new search and read it is written, once', async () => {
+    const r = await late({ room: 50_000, noteChars: 6_000, replies: [
+      lookup(['notes/a']), new Error('prompt is too long'), create, lookup(['notes/a']), add('notes/a', 6_000),
+    ] });
+    expect(r.wire[2]!.text).toContain('there was no room for the results of your last lookup, and you have not seen them');
     expect(r.result).toMatchObject({ ok: true, lateCorrection: 'plan-search-required' });
     expect(r.writes).toEqual(['write notes/a']);
-    expect(r.wire).toHaveLength(4);
+    expect(r.wire).toHaveLength(5);
   });
 
   test('late crossing: a long message read on over several folded rounds stays read, is evidence for one write, and leaves nothing unread', async () => {
@@ -340,15 +359,14 @@ describe('late Gap Review: every request is measured before it is sent', () => {
     expect([r.result.ok, r.reader.pages, r.reader.remainingChars]).toEqual([true, 1, 0]);
   });
 
-  test('the room of a fold note is held back only with compaction: without it a page is served in less than that', async () => {
-    const scene = { room: 3_000, longText: filler(40_000), replies: [readFirst, noChange] };
-    const off = await late({ ...scene, mode: 'off' });
-    expect([off.result.ok, off.reader.pages]).toEqual([true, 1]);
-    expect(off.reader.chars).toBeGreaterThan(1_000);
-    const on = await late(scene);
-    expect([on.result.ok, on.reader.pages]).toEqual([true, 0]);
-    expect(on.wire[1]!.text).toContain(NO_ROOM);
-    expect(on.wire[1]!.text).not.toContain(ALLOWANCE_USED);
+  test('with compaction the first page may take all the room there is; a later one leaves the room of the note that will stand for what came before it', async () => {
+    const scene = { room: 8_000, noteChars: 6_000, longText: filler(80_000) };
+    const off = await late({ ...scene, mode: 'off', replies: [readFirst, noChange] });
+    const first = await late({ ...scene, replies: [readFirst, noChange] });
+    const later = await late({ ...scene, replies: [lookup(['notes/a']), readFirst, noChange] });
+    for (const r of [off, first, later]) expect([r.result.ok, r.reader.pages, r.reader.unread().texts]).toEqual([true, 1, 1]);
+    expect(first.reader.chars).toBeGreaterThan(off.reader.chars);
+    expect(later.reader.chars).toBeLessThan(first.reader.chars - 2_000);
   });
 
   // Without compaction a page leaves room for the note that is read after it. `none`: a page took all the room that was
@@ -377,18 +395,19 @@ describe('late Gap Review: every request is measured before it is sent', () => {
 
   test('without compaction, pages read on one after another do not use up the room the first one left for a note', async () => {
     for (const further of [1, 2]) for (const room of [8_000, 12_000, 30_000]) {
-      const r = await late({ room, noteChars: 8_000, maxReadCalls: 8, mode: 'off', longText: filler(120_000), replies: thenNote(8_000, further) });
+      const r = await late({ room, noteChars: 8_000, mode: 'off', longText: filler(120_000), replies: thenNote(8_000, further) });
       expect([further, room, r.result.ok, r.writes, r.wire.length]).toEqual([further, room, true, ['write notes/a'], 3 + further]);
       // A third page may find no room but the room held for the note: it is refused, and the note still fits.
       expect(r.reader.pages).toBeGreaterThanOrEqual(2);
     }
   });
 
-  test('without compaction, a note too long for what is left is not sent: the pass ends unwritten and nothing is credited', async () => {
-    const r = await late({ room: 3_000, noteChars: 8_000, mode: 'off', longText: filler(120_000), replies: thenNote(8_000) });
-    expect(r.result).toMatchObject({ ok: false, lateFailureCode: 'late-round-exceeds-ceiling' });
-    expect(r.wire).toHaveLength(2);
-    expect(r.writes).toEqual([]);
+  test('without compaction, a note too long for what is left is named, not sent, and the pass still ends as it decides', async () => {
+    const r = await late({ room: 3_000, noteChars: 8_000, mode: 'off', longText: filler(120_000), replies: [readFirst, lookup(['notes/a']), create] });
+    expect(r.wire[2]!.text).toContain('There was no room for these in this answer.');
+    expect(r.wire[2]!.text).not.toContain('Synthetic note notes/a.');
+    expect(r.result.ok).toBe(true);
+    expect(r.writes).toEqual(['write notes/thursdays']);
   });
 
   // A write that cites the long message (row 11) rests on its cut text read to the end, and so does a closed gap.
@@ -414,34 +433,32 @@ describe('late Gap Review: every request is measured before it is sent', () => {
         ['note first', [lookup(['notes/a']), ...readOn([add('notes/a', size, [11])])]],
         ['one lookup', [withNote, add('notes/a', size, [11])]],
       ] as const) {
-        const r = await late({ room, noteChars: size, mode: 'off', maxReadCalls: 8, longText: filler(long), replies: [...replies] });
+        const r = await late({ room, noteChars: size, mode: 'off', longText: filler(long), replies: [...replies] });
         expect([order, long, size, r.result.ok, r.writes, r.reader.pages]).toEqual([order, long, size, true, ['write notes/a'], 1]);
         expect(r.reader.unread()).toEqual({ texts: 0, inputs: 0, results: 0 });
       }
     }
   });
 
-  test('without compaction, a pass that only reads its source, also in its last lookup, reads it to its end in the room that holds it; in less the part stays unread', async () => {
-    for (const maxRounds of [2, 8]) for (const [long, room] of [[20_000, 3_500], [40_000, 10_500]] as const) {
-      const r = await late({ room, maxRounds, mode: 'off', longText: filler(long), replies: [readFirst, noChange] });
-      expect([maxRounds, long, r.result.ok, r.reader.pages, r.reader.unread().texts]).toEqual([maxRounds, long, true, 1, 0]);
+  test('without compaction, a pass that only reads its source reads it to its end in the room that holds it; in less the part stays unread', async () => {
+    for (const [long, room] of [[20_000, 3_500], [40_000, 10_500]] as const) {
+      const r = await late({ room, mode: 'off', longText: filler(long), replies: [readFirst, noChange] });
+      expect([long, r.result.ok, r.reader.pages, r.reader.unread().texts]).toEqual([long, true, 1, 0]);
       // Ended ok, and still not closed.
-      const less = await late({ room: room - 1_000, maxRounds, mode: 'off', longText: filler(long), replies: [readFirst, noChange] });
-      expect([maxRounds, long, less.result.ok, less.reader.pages, less.reader.unread().texts]).toEqual([maxRounds, long, true, 1, 1]);
+      const less = await late({ room: room - 1_000, mode: 'off', longText: filler(long), replies: [readFirst, noChange] });
+      expect([long, less.result.ok, less.reader.pages, less.reader.unread().texts]).toEqual([long, true, 1, 1]);
     }
   });
 
   test('without compaction, a page that cannot end its cut leaves a lookup\'s room only while a first note may still be opened', async () => {
     const scene = { room: 12_000, noteChars: 1_000, mode: 'off' as const, longText: filler(120_000) };
     const held = await late({ ...scene, replies: [readFirst, noChange] });
-    const lastRound = await late({ ...scene, maxRounds: 2, replies: [readFirst, noChange] });
-    const noCalls = await late({ ...scene, maxReadCalls: 1, replies: [readFirst, noChange] });
     const noted = await late({ ...scene, replies: [withNote, noChange] });
-    for (const r of [held, lastRound, noCalls, noted]) expect([r.result.ok, r.reader.pages, r.reader.unread().texts]).toEqual([true, 1, 1]);
-    for (const r of [lastRound, noCalls, noted]) expect(r.reader.chars).toBeGreaterThan(held.reader.chars + 10_000);
+    for (const r of [held, noted]) expect([r.result.ok, r.reader.pages, r.reader.unread().texts]).toEqual([true, 1, 1]);
+    expect(noted.reader.chars).toBeGreaterThan(held.reader.chars + 10_000);
   });
 
-  /** A lookup of the source alone: no read call. */
+  /** A lookup of the source alone. */
   const sourceOnly = (ref: string) => JSON.stringify({ action: 'lookup', summary: 's', candidates: [], source: [ref] });
   /** `first`, then a source-only lookup for as long as the last results name a rest, then `end`. */
   const followNext = (first: Reply[], end: Reply): Reply[] => {
@@ -454,38 +471,26 @@ describe('late Gap Review: every request is measured before it is sent', () => {
   };
   const sourceFirst: Reply = (sent) => sourceOnly(/s\d+\.\d+@\d+/.exec(sent)![0]);
 
-  test('without compaction, "next" is followed to the end of the pass, also after a note was shown and with no read call left: the Review is told that no room is left, and the pass ends as it decides', async () => {
+  test('without compaction, "next" is followed to the end of the pass, also after a note was shown: the Review is told that no room is left, and the pass ends as it decides', async () => {
     // 4618aaa18 left nothing after such a page: each of these ended late-round-exceeds-ceiling.
     const long = { mode: 'off' as const, noteChars: 1_000, longText: filler(120_000) };
     for (const room of [2_000, 3_000, 6_000, 12_000, 30_000]) {
-      for (const [order, maxReadCalls, first] of [
-        ['one lookup', 8, [withNote]], ['note first', 8, [lookup(['notes/a']), sourceFirst]],
-        ['no call left, note shown', 2, [withNote]], ['no call left, no note', 1, [readFirst]],
+      for (const [order, first] of [
+        ['one lookup', [withNote]], ['note first', [lookup(['notes/a']), sourceFirst]], ['no note', [readFirst]],
       ] as const) {
-        const r = await late({ ...long, room, maxReadCalls, replies: followNext([...first], noChange) });
+        const r = await late({ ...long, room, replies: followNext([...first], noChange) });
         expect([order, room, r.result.ok, r.reader.unread().texts]).toEqual([order, room, true, 1]);
         expect(r.wire.length).toBeGreaterThan(first.length + 1);
         expect(r.wire.at(-1)!.text).toContain(NO_ROOM);
       }
       // What was not read is still no evidence; a row shown whole is, and the write is made once.
-      const shown = await late({ ...long, room, maxReadCalls: 8, replies: followNext([withNote], add('notes/a', 1_000, [10])) });
+      const shown = await late({ ...long, room, replies: followNext([withNote], add('notes/a', 1_000, [10])) });
       expect([room, shown.result.ok, shown.writes, shown.reader.unread().texts]).toEqual([room, true, ['write notes/a'], 1]);
     }
   });
 
-  test('without compaction, a page that cannot end its cut leaves nothing only in the last lookup', async () => {
-    const scene = { room: 12_000, noteChars: 1_000, mode: 'off' as const, longText: filler(120_000) };
-    const last = await late({ ...scene, maxRounds: 2, replies: [withNote, noChange] });
-    const another = await late({ ...scene, maxRounds: 3, replies: [withNote, (sent) => sourceOnly(nextRef(sent)!), noChange] });
-    const stopped = await late({ ...scene, maxRounds: 3, replies: [withNote, noChange] });
-    for (const r of [last, another, stopped]) expect(r.result.ok).toBe(true);
-    // One round of 1 024 tokens, at two characters a token.
-    expect(last.reader.chars - stopped.reader.chars).toBeGreaterThan(2_000);
-    expect(last.reader.chars - stopped.reader.chars).toBeLessThanOrEqual(2_048);
-  });
-
   test('without compaction, a second note may still not fit after a page: only a bare round is left for it, and that pass ends unwritten', async () => {
-    const scene = { noteChars: 8_000, mode: 'off' as const, longText: filler(120_000), maxReadCalls: 8 };
+    const scene = { noteChars: 8_000, mode: 'off' as const, longText: filler(120_000) };
     const second = () => [withNote, lookup(['notes/b']), add('notes/b', 8_000)];
     const without = await late({ ...scene, room: 8_000, replies: second() });
     expect(without.result).toMatchObject({ ok: false, lateFailureCode: 'late-round-exceeds-ceiling' });
@@ -495,11 +500,11 @@ describe('late Gap Review: every request is measured before it is sent', () => {
     expect([notesFirst.result.ok, notesFirst.writes]).toEqual([true, ['write notes/b']]);
   });
 
-  test('without compaction, page first: a page that can end its cut may take the room of a note opened later. That pass ends unwritten; one that asks for both together, or for no note, does not', async () => {
+  test('without compaction, page first: a page that can end its cut may take the room of a note opened later. That pass writes nothing; one that asks for both together, or for no note, does not', async () => {
     const scene = { room: 5_500, noteChars: 8_000, mode: 'off' as const, longText: filler(20_000) };
-    const pageFirst = await late({ ...scene, replies: thenNote(8_000) });
-    expect(pageFirst.result).toMatchObject({ ok: false, lateFailureCode: 'late-round-exceeds-ceiling' });
-    expect([pageFirst.wire.length, pageFirst.writes]).toEqual([2, []]);
+    const pageFirst = await late({ ...scene, replies: [readFirst, lookup(['notes/a']), noChange] });
+    expect(pageFirst.wire[2]!.text).toContain('There was no room for these in this answer.');
+    expect([pageFirst.result.ok, pageFirst.reader.unread().texts]).toEqual([true, 0]);
     const alone = await late({ ...scene, replies: [readFirst, noChange] });
     expect([alone.result.ok, alone.reader.unread().texts]).toEqual([true, 0]);
     const together = await late({ ...scene, room: 6_250, replies: [withNote, add('notes/a', 8_000, [11])] });
@@ -509,9 +514,9 @@ describe('late Gap Review: every request is measured before it is sent', () => {
   test('without compaction, a second note after a page: written on the paged row where all of it fits; where the source cannot, on a row shown whole only, and the gap stays open', async () => {
     const whole = await late({ room: 10_000, noteChars: 8_000, mode: 'off', longText: filler(20_000), replies: [
       lookup(['notes/a']), readFirst, lookup(['notes/b']), add('notes/b', 8_000, [11]),
-    ], maxReadCalls: 8 });
+    ] });
     expect([whole.result.ok, whole.writes, whole.reader.unread().texts]).toEqual([true, ['write notes/b'], 0]);
-    const cut = { room: 9_000, noteChars: 1_000, mode: 'off' as const, longText: filler(40_000), maxReadCalls: 8 };
+    const cut = { room: 9_000, noteChars: 1_000, mode: 'off' as const, longText: filler(40_000) };
     const second = [lookup(['notes/a']), readFirst, lookup(['notes/b'])];
     const shown = await late({ ...cut, replies: [...second, add('notes/b', 1_000, [10])] });
     expect([shown.result.ok, shown.writes, shown.reader.unread().texts]).toEqual([true, ['write notes/b'], 1]);
@@ -538,17 +543,20 @@ describe('late Gap Review: every request is measured before it is sent', () => {
     expect(r.reader.unread().texts).toBe(1);
   });
 
-  test('a part of the source folded before it was sent is unread: no evidence for a write, and the gap is not closed', async () => {
+  test('a part of the source folded before it was sent is unread: no evidence for a write until it is read, and the gap is not closed without', async () => {
+    const tooLong = new Error('prompt is too long');
     // Only a fold that keeps no round: the page of the last lookup goes before it is sent.
-    const unseen: Scene = { room: 6_500, noteChars: 14_000, longText: filler(20_000), wrapFold: (fold) => async (tail, o) => (o.keepRecentRounds > 0 ? null : fold(tail, o)), replies: [] };
+    const unseen: Scene = { room: 50_000, longText: filler(20_000), wrapFold: (fold) => async (tail, o) => (o.keepRecentRounds > 0 ? null : fold(tail, o)), replies: [] };
     const read: Reply = (sent) => lookup([], [sent.match(/s\d+\.\d+@\d+/)![0]]);
-    const ended = await late({ ...unseen, replies: [lookup(['notes/a']), read, noChange] });
-    expect(ended.wire[2]!.text).toContain('count as unread');
+    const ended = await late({ ...unseen, replies: [lookup(['notes/a']), read, tooLong, noChange] });
+    expect(ended.wire[3]!.text).toContain('you have not seen these parts of the source, for which there was no room');
     expect(ended.result.ok).toBe(true);
     expect([ended.reader.pages, ended.reader.chars, ended.reader.unread().texts]).toEqual([0, 0, 1]);
-    const plan = await late({ ...unseen, replies: [lookup(['notes/a']), read, add('notes/a', 14_000, [11]), add('notes/a', 14_000, [11])] });
-    expect(plan.result.ok).toBe(false);
-    expect(plan.writes).toEqual([]);
+    // A plan on it is answered with the text itself, and only the next plan is written.
+    const plan = await late({ ...unseen, replies: [lookup(['notes/a']), read, tooLong, add('notes/b', 300, [11]), lookup(['notes/b']), add('notes/b', 300, [11])] });
+    expect(plan.wire[4]!.text).toContain('remainingHostReads');
+    expect(plan.result).not.toHaveProperty('lateCorrection');
+    expect([plan.result.ok, plan.writes, plan.reader.unread().texts]).toEqual([true, ['write notes/b'], 0]);
   });
 
   test('a note whose read was folded away is read again before it is updated; the refused plan writes nothing', async () => {
