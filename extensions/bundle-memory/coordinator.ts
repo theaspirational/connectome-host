@@ -19,7 +19,7 @@ import type {
   ReviewWriterIdentity,
 } from './types.js';
 import { DEFAULT_ROLLOVER_ALERT_KIND } from './types.js';
-import type { NativeLookupLimit, NativeReviewFailureCode } from './review-runner.js';
+import type { NativeReviewFailureCode } from './review-runner.js';
 import { BundleStore, coreTextBytes } from './bundle-store.js';
 import {
   REVIEW_PASS_FAILED_CLEAR_KIND,
@@ -62,7 +62,6 @@ export interface NativeReviewPassStage {
   /** How the failed round's private stream ended (privateRoundFailureCause). */
   cause?: string;
   /** `lookup-limit`: the cap and its counts. */
-  lookupLimit?: NativeLookupLimit;
   correction?: string;
   /** A credited no_change: concepts whose latest read in the pass was cut at the show cap (incompleteEvidence). */
   truncatedReads?: number;
@@ -87,16 +86,6 @@ export function nativeReviewPassSuffix(stage: NativeReviewPassStage): string {
   if (round) parts.push(`round=${round}`);
   if (pass) parts.push(`pass=${pass}`);
   if (cause) parts.push(`cause=${cause}`);
-  const limit = stage.lookupLimit;
-  if (limit && (limit.limit === 'max-rounds' || limit.limit === 'max-read-calls' || limit.limit === 'max-reads-per-lookup')) {
-    const n = {
-      round: count(limit.round), maxRounds: count(limit.maxRounds), used: count(limit.readCallsUsed),
-      requested: count(limit.readCallsRequested), maxReads: count(limit.maxReadCalls),
-    };
-    if (Object.values(n).every((v) => v !== undefined)) {
-      parts.push(`limit=${limit.limit} rounds=${n.round}/${n.maxRounds} reads-used=${n.used} reads-requested=${n.requested} reads-max=${n.maxReads}`);
-    }
-  }
   if (correction) parts.push(`correction=${correction}`);
   const truncatedReads = count(stage.truncatedReads);
   if (truncatedReads) parts.push(`truncated-reads=${truncatedReads}`);

@@ -1,6 +1,6 @@
 import type { ExtensionApi, OpsAlertView, WebNotice } from './host-api.js';
 import type { McplServerConfig } from '@animalabs/agent-framework';
-import { refuseRemovedReviewModes, resolveBundleMemoryConfig } from './types.js';
+import { refuseRemovedReviewModes, resolveBundleMemoryConfig, retiredLimitsOf } from './types.js';
 import { BundleMemoryCoordinator, resolveLateReviewRoute } from './coordinator.js';
 import { BundleMemoryStrategy } from './strategy.js';
 import { BundleMemoryModule } from './module.js';
@@ -75,6 +75,7 @@ export {
 } from './review-runner.js';
 export {
   resolveBundleMemoryConfig,
+  retiredLimitsOf,
   DEFAULT_DNA_ALERT_KIND,
   DEFAULT_ROLLOVER_ALERT_KIND,
   DEFAULT_READ_BEFORE_WRITE_LIMITS,
@@ -94,6 +95,11 @@ export type * from './types.js';
 export function register(api: ExtensionApi, rawConfig: Record<string, unknown>): void {
   const resolved = resolveBundleMemoryConfig(rawConfig);
   refuseRemovedReviewModes(resolved);
+  const retired = retiredLimitsOf(rawConfig);
+  if (retired.length > 0) {
+    console.warn(`[bundle-memory] the recipe sets options that were removed and are not read: ${retired.join(', ')}. ` +
+      'A Memory Review is bounded by its ceiling (nativeReview.reviewCeilingTokens) and folds its older rounds.');
+  }
   const coordinator = new BundleMemoryCoordinator(resolved);
 
   // The native Review's rounds run as the host's private provider attempts. A host without them

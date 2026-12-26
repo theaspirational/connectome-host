@@ -13,8 +13,6 @@
 
 /** Read-Before-Write caps when the recipe leaves them out. */
 export const DEFAULT_READ_BEFORE_WRITE_LIMITS = {
-  maxReadCalls: 8,
-  maxRounds: 6,
   maxQueryHits: 5,
   maxQueryTokens: 2000,
   maxShowChars: 8000,
@@ -24,33 +22,19 @@ export const DEFAULT_READ_BEFORE_WRITE_LIMITS = {
 export const DEFAULT_NATIVE_SUFFIX_RESERVE_TOKENS = 2048;
 /** Allowance per Review round for the model's own lookup JSON echoed back into the pass. */
 export const NATIVE_LOOKUP_ROUND_ALLOWANCE_TOKENS = 1024;
+/** Room a pass that can fold leaves free for the note a fold puts in place of its older rounds. */
+export const COMPACTION_NOTE_RESERVE_TOKENS = 4000;
 /** nativeReview output reserve when neither it nor the request's own reply allowance is known. */
 export const DEFAULT_NATIVE_OUTPUT_RESERVE_TOKENS = 4096;
 
 /**
- * Lookup headroom from the configured caps: every read call at its larger
- * per-call bound (query token budget, or show chars at a dense 2 chars per
- * token), plus one allowance per lookup round for the echoed step.
+ * Lookup headroom a pass starts with: one search and one page read, each at its larger bound (query token budget, and
+ * show chars at a dense 2 chars per token), the echoed step that asks for them, and the note of a fold. It is what the
+ * pass needs to go on at all, not a limit on what it reads: a lookup is answered as far as the room under the Review
+ * ceiling goes, and a fold gives back the room of earlier lookups.
  */
-export function defaultLookupReserveTokens(rbw: {
-  maxReadCalls: number; maxRounds: number; maxQueryTokens: number; maxShowChars: number;
-}): number {
-  const perCall = Math.max(rbw.maxQueryTokens, Math.ceil(rbw.maxShowChars / 2));
-  return rbw.maxReadCalls * perCall + (rbw.maxRounds - 1) * NATIVE_LOOKUP_ROUND_ALLOWANCE_TOKENS;
-}
-
-/**
- * nativeReview.compaction: the lookup reserve of a pass that can fold its private rounds. Folding gives back
- * the room of earlier lookups, so the pass holds room for one lookup at a time: `maxReadCalls` reads (such a
- * pass's cap per lookup) and one echoed step. Never more than the reserve the pass would hold without folding
- * (`lookupReserveTokens`, as configured or derived), which is the figure the recipe validator checks: a recipe
- * it admits always holds this one too.
- */
-export function oneRoundLookupReserveTokens(
-  rbw: { maxReadCalls: number; maxQueryTokens: number; maxShowChars: number },
-  lookupReserveTokens: number,
-): number {
-  return Math.min(lookupReserveTokens, defaultLookupReserveTokens({ ...rbw, maxRounds: 2 }));
+export function defaultLookupReserveTokens(rbw: { maxQueryTokens: number; maxShowChars: number }): number {
+  return rbw.maxQueryTokens + Math.ceil(rbw.maxShowChars / 2) + NATIVE_LOOKUP_ROUND_ALLOWANCE_TOKENS + COMPACTION_NOTE_RESERVE_TOKENS;
 }
 
 /**

@@ -112,10 +112,8 @@ const plainTokenFigure = (value: unknown): value is number =>
  * - output: the larger of nativeReview.outputReserveTokens and the request's
  *   own reply allowance, agent.maxTokens (else the Host default), as the
  *   strategy computes it;
- * - lookup: nativeReview.lookupReserveTokens, else derived from the
- *   Read-Before-Write caps. With nativeReview.compaction too: a pass that
- *   folds holds a part of it (oneRoundLookupReserveTokens), one that cannot
- *   (the installed packages decide, at runtime) holds all of it;
+ * - lookup: nativeReview.lookupReserveTokens, else one search and one page read at the
+ *   Read-Before-Write caps (defaultLookupReserveTokens);
  * - ceiling: nativeReview.reviewCeilingTokens, else contextBudgetTokens.
  *
  * Equal fits. A recipe over it is refused at load, naming every figure.
@@ -147,13 +145,13 @@ export function refuseV1ReviewRoomOverCeiling({ budget, maxTokens, config }: Roo
   } else {
     const caps = { ...DEFAULT_READ_BEFORE_WRITE_LIMITS } as Record<string, number>;
     let readable = true;
-    for (const key of ['maxReadCalls', 'maxRounds', 'maxQueryTokens', 'maxShowChars'] as const) {
+    for (const key of ['maxQueryTokens', 'maxShowChars'] as const) {
       const value = optional(rbw[key]);
       if (value === null) readable = false;
       else if (value !== undefined) caps[key] = value;
     }
     if (!readable) return;
-    lookup = defaultLookupReserveTokens(caps as { maxReadCalls: number; maxRounds: number; maxQueryTokens: number; maxShowChars: number });
+    lookup = defaultLookupReserveTokens(caps as { maxQueryTokens: number; maxShowChars: number });
   }
   const room = v1ReviewRoom({
     configuredLimitTokens: budget,

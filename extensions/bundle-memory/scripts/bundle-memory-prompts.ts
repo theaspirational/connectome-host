@@ -2,7 +2,7 @@
 /**
  * Prints every Memory Review text that a recipe can set under the bundle-memory
  * extension's `config.prompts`, as the JSON object a recipe would hold, so an
- * operator can copy one key and reword it. Placeholders such as {roundsLeft}
+ * operator can copy one key and reword it. Placeholders such as {maxChars}
  * are filled by the Host; a recipe text may use only the placeholders its
  * default uses, and some texts must keep certain words (the Host refuses the
  * recipe otherwise).

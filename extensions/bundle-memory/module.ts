@@ -15,7 +15,7 @@ import type { PrivateMainRoundOpenOptions, PrivateMainRoundOpener, PrivateMainRo
 import type { ReviewMemory } from './okfy.js';
 import { V1_TIMELINE_TOOL, V1_TIMELINE_TOOL_NAME, readV1Timeline } from './timeline-read.js';
 import { V1_HANDOFF_WAKE_EVENT, handoffWakeMessage } from './handoff-wake.js';
-import { detectPrivateTailCompactor } from './review-compaction.js';
+import { detectPrivateTailCompactor, type PrivateTailCompactor } from './review-compaction.js';
 /** The AF companion seam, when this AF has it. */
 function privateMainRoundOpenerOf(fw: AgentFramework, agentName: string): { openPrivateMainRound?: PrivateMainRoundOpener } {
   const open = (fw as unknown as {
@@ -59,6 +59,8 @@ export class BundleMemoryModule implements Module {
    * the runtime hooks are bound anew at every turn start and context preview (gatherContext), and this record
    * must outlive that. Cleared when the module stops.
    */
+  /** The installed packages' fold of a private tail; undefined until asked for. */
+  private tailCompactor: PrivateTailCompactor | null | undefined;
   private unsettledEnd: { isSameHold(): boolean } | null = null;
 
   constructor(
@@ -204,8 +206,20 @@ export class BundleMemoryModule implements Module {
       // auxiliary complete() stand-in is retired.
       ...(this.coordinator.config.nativeReview.enabled ? privateMainRoundOpenerOf(fw, agentName) : {}),
       // nativeReview.compaction: only where the installed framework and context manager can fold a tail.
-      ...(this.coordinator.config.nativeReview.compaction ? { privateTailCompactor: detectPrivateTailCompactor() } : {}),
+      ...(this.coordinator.config.nativeReview.compaction ? { privateTailCompactor: this.privateTailCompactor() } : {}),
     });
+  }
+
+  /** Detected once. Packages that cannot fold are said once in the log: a Review then ends where its ceiling is reached. */
+  private privateTailCompactor(): PrivateTailCompactor | null {
+    if (this.tailCompactor === undefined) {
+      this.tailCompactor = detectPrivateTailCompactor();
+      if (!this.tailCompactor) {
+        console.warn('[bundle-memory] the installed agent-framework and context-manager cannot compact a Memory Review: ' +
+          'a Review that fills its ceiling ends without writing. Install versions that have compactPrivateTail and compactTranscript.');
+      }
+    }
+    return this.tailCompactor;
   }
 
   /** The framework this module was given, until it stops (the Memory Review hold routes read the agents through it). */

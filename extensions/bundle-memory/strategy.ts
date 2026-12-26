@@ -85,8 +85,7 @@ import { OPERATION_ID_RE, digest as sha256Text } from './okfy.js';
 import type { BundleMemoryCoordinator, NativeReviewPassCode, NativeReviewPassStage, UnreconciledReviewWrite } from './coordinator.js';
 import { buildAtomicUnits, checkCutAt, getToolResultIds, getToolUseIds, type CutAtBlocker } from './cut-planner.js';
 import { isPrivateAttemptViewSupported } from './host-private-attempts.js';
-import { effectiveNativeOutputReserveTokens, oneRoundLookupReserveTokens } from './review-room.js';
-import { fitLookupLimits, type LookupLimits } from './lookup-room.js';
+import { effectiveNativeOutputReserveTokens } from './review-room.js';
 import { messagesAfter, requestHead, sentRequest, type SentRequest } from './request-prefix.js';
 import {
   REVIEW_FAILED_KIND,
@@ -534,14 +533,6 @@ export interface NativeReviewAssessment {
   startHeadroomTokens?: number;
   ceilingTokens?: number;
   configuredLimitTokens?: number;
-  /** An idle start: the rounds and read calls its lookup reserve was sized for (with `compaction`: read calls of each lookup). */
-  lookupLimits?: { maxRounds: number; maxReadCalls: number };
-  /** An idle start: the wider v1IdleReview limits the room could not hold. */
-  lookupLimitsNarrowedFrom?: { maxRounds: number; maxReadCalls: number };
-  /** An idle start with v1IdleReview.maxShowChars: the page read its reserve was sized for. */
-  lookupShowChars?: number;
-  /** An idle start: the wider page read the room could not hold (the pass reads the ordinary amount). */
-  lookupShowCharsNarrowedFrom?: number;
 }
 
 export class DnaUnavailableError extends Error {
@@ -3595,7 +3586,7 @@ export class BundleMemoryStrategy implements ContextStrategy {
       const configuredIdle = idle ? this.config.nativeReview.v1IdleReview : undefined;
       // A wider page read (maxShowChars) only as the room found for it: a start that sized no reserve reads the ordinary amount.
       const idleBase = configuredIdle ? (({ maxShowChars: _asked, ...rest }) => rest)(configuredIdle) : undefined;
-      const idleReview = idleBase && native.lookupLimits ? { ...idleBase, ...native.lookupLimits } : idleBase;
+      const idleReview = idleBase;
       const pass: NativeReviewPassOptions = idleReview ? { ...native.pass, idleReview } : native.pass;
       const started = this.executeReviewPass('native', ctx, native.backlogKey, pass, native.source,
         reason ? () => this.announceAutoStart(reason) : undefined, pressureRecovery, trigger);
@@ -3630,8 +3621,6 @@ export class BundleMemoryStrategy implements ContextStrategy {
         due: true; backlogKey: string; pass: NativeReviewPassOptions; source?: NativeReviewSource;
         /** v1AutoStart: the fixed reason to announce once the pass has actually begun. */
         autoStart?: ReviewStartReason;
-        /** An idle start: the lookup limits the pass holds room for (fitLookupLimits). */
-        lookupLimits?: LookupLimits;
       }
   > {
     let gate = this.nativeGate(ctx, false, forced);
@@ -3936,13 +3925,9 @@ export class BundleMemoryStrategy implements ContextStrategy {
         // only the compile's provenance can, see proveNativeExposure).
         const prefix = opening.base;
         // nativeReview.compaction: this pass can fold its private tail only where the installed packages and
-        // this opening (its `complete`) allow it. Such a pass gets back the room of earlier lookups, so it holds
-        // room for one lookup at a time; any other pass holds room for all of them.
+        // this opening (its `complete`) allow it.
         const fold = this.nativeFoldFor(cfg, opening, prefix, configuredLimitTokens);
-        const readLimits = this.coordinator.config.readBeforeWrite;
-        const lookupReserveTokens = fold && readLimits.enabled
-          ? oneRoundLookupReserveTokens(readLimits, cfg.lookupReserveTokens)
-          : cfg.lookupReserveTokens;
+        const { lookupReserveTokens } = cfg;
         // The content the proof binds to, before any round is sent.
         const openedFingerprint = nativeOpeningFingerprint(prefix.messages, opening.compiled);
         // Review ceiling: the configured limit, or the recipe's explicit
@@ -4015,8 +4000,6 @@ export class BundleMemoryStrategy implements ContextStrategy {
         };
         let trigger: NonNullable<NativeReviewAssessment['trigger']> = forced ? 'manual' : 'pressure';
         let autoStart: ReviewStartReason | undefined;
-        // An idle start: the lookup limits its reserve was sized for (fitLookupLimits).
-        let lookupLimits: LookupLimits | undefined;
         if (!view) {
           // v1AutoStart (a whole v1 window only): the agreed split. The
           // assembled ordinary request alone (system, tools, messages; no
@@ -4091,47 +4074,14 @@ export class BundleMemoryStrategy implements ContextStrategy {
             continue;
           }
           if ((autoStart === 'idle-window-fill' || autoStart === 'idle-cache-ttl' || autoStart === 'idle-quiet')) {
-            // An idle start is optional: it begins only with room for the
-            // lookups it may make. Its reserve is sized from the limits it
-            // runs with (v1IdleReview, else the ordinary ones), and wider
-            // limits are narrowed to what the room under the ceiling holds,
-            // so the pass is not cut off mid-way at round-exceeds-ceiling.
-            // A pass that can fold (nativeReview.compaction) is sized the same way for one lookup: its read
-            // calls are those of each lookup, and its rounds need no room of their own, so they stay as asked.
-            // Native Review requires Read-Before-Write (resolveNativeReview), so its caps are set here.
-            const rbw = readLimits;
-            const wide = cfg.v1IdleReview;
-            const sized = rbw.enabled && fitLookupLimits({
-              roomTokens: ceiling.ceilingTokens - startTokens,
-              ordinary: fold ? { ...rbw, maxRounds: 2 } : rbw,
-              ordinaryReserveTokens: lookupReserveTokens,
-              ...(wide ? { widened: fold ? { ...wide, maxRounds: 2 } : wide } : {}),
-              ...(wide?.maxShowChars !== undefined ? { widenedShowChars: wide.maxShowChars } : {}),
-            });
-            const passRounds = rbw.enabled ? (wide ?? rbw).maxRounds : 0;
-            const fit = sized && fold
-              ? {
-                  ...sized, maxRounds: passRounds,
-                  ...(sized.narrowedFrom ? { narrowedFrom: { ...sized.narrowedFrom, maxRounds: passRounds } } : {}),
-                }
-              : sized;
-            if (!fit) {
+            // An idle start is optional: it begins only with room for a lookup (defaultLookupReserveTokens),
+            // so that the pass is not stopped by its ceiling before it could read anything.
+            if (fullTokens > ceiling.ceilingTokens) {
               // No alert: the context start still reviews this window when it
               // fills. The same assessment key is not assessed again.
               record({ due: false, reason: 'idle-lookup-room', ...figures });
               return { due: false };
             }
-            Object.assign(figures, {
-              lookupReserveTokens: fit.lookupReserveTokens,
-              lookupLimits: { maxRounds: fit.maxRounds, maxReadCalls: fit.maxReadCalls },
-              ...(fit.narrowedFrom ? { lookupLimitsNarrowedFrom: fit.narrowedFrom } : {}),
-              ...(fit.maxShowChars !== undefined ? { lookupShowChars: fit.maxShowChars } : {}),
-              ...(fit.showCharsNarrowedFrom !== undefined ? { lookupShowCharsNarrowedFrom: fit.showCharsNarrowedFrom } : {}),
-            });
-            lookupLimits = {
-              maxRounds: fit.maxRounds, maxReadCalls: fit.maxReadCalls,
-              ...(fit.maxShowChars !== undefined ? { maxShowChars: fit.maxShowChars } : {}),
-            };
           }
         } else {
           if (!forced) trigger = pressureView ? 'pressure' : 'recovery';
@@ -4170,7 +4120,6 @@ export class BundleMemoryStrategy implements ContextStrategy {
           backlogKey: gate.backlogKey,
           ...(source ? { source } : {}),
           ...(autoStart ? { autoStart } : {}),
-          ...(lookupLimits ? { lookupLimits } : {}),
           pass: {
             prefix,
             ...(fold ? { compaction: fold } : {}),
@@ -6848,7 +6797,6 @@ export class BundleMemoryStrategy implements ContextStrategy {
           ...(!outcome.ok && outcome.nativeFailureDetail ? { detail: outcome.nativeFailureDetail } : {}),
           ...(!outcome.ok && outcome.nativeFailureRound ? { round: outcome.nativeFailureRound } : {}),
           ...(!outcome.ok && outcome.nativeFailureCause ? { cause: outcome.nativeFailureCause } : {}),
-          ...(!outcome.ok && outcome.nativeLookupLimit ? { lookupLimit: outcome.nativeLookupLimit } : {}),
           ...(outcome.nativeCorrection ? { correction: outcome.nativeCorrection } : {}),
           ...(outcome.ok && outcome.incompleteEvidence ? { truncatedReads: outcome.incompleteEvidence.truncatedReads } : {}),
         };

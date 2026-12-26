@@ -127,8 +127,6 @@ export interface NativeReviewCompaction {
    * a fold that keeps them leaves a request the provider refused no smaller.
    */
   keepRecentRounds: number;
-  /** Most folds in one pass. */
-  maxCompactions: number;
   fold: FoldPrivateTail;
   /** Whether a failed round was the provider refusing the request as too long. */
   isContextLengthRefusal: (error: unknown) => boolean;
@@ -176,7 +174,6 @@ export function privateTailFold(input: {
   return {
     triggerFraction: settings.triggerFraction,
     keepRecentRounds: settings.keepRecentRounds,
-    maxCompactions: settings.maxCompactions,
     isContextLengthRefusal: (error) => compactor.isContextLengthRefusal?.(error) ?? false,
     fold: (tail, { keepRecentRounds, previous, journal, signal }) => compactor.compactPrivateTail(pass, tail, {
       compact: settings.mode === 'ledger' ? ledger : compactor.compactTranscript,

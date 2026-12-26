@@ -96,7 +96,7 @@ import {
   type NativeReviewCompaction,
   type PrivateTailNote,
 } from './review-compaction.js';
-import { NATIVE_LOOKUP_ROUND_ALLOWANCE_TOKENS } from './review-room.js';
+import { COMPACTION_NOTE_RESERVE_TOKENS, NATIVE_LOOKUP_ROUND_ALLOWANCE_TOKENS } from './review-room.js';
 
 /** The pass's stage, read by the caller: the last round begun, the refusals corrected in order, the folds. */
 export interface ReviewProgress {
@@ -406,7 +406,6 @@ export type NativeReviewFailureCode =
   | 'invalid-decision'
   | 'reply-empty'
   | 'itinerary-decision-refused'
-  | 'lookup-limit'
   | 'lookup-unavailable'
   | 'lookup-failed'
   | 'revalidation-refused'
@@ -420,26 +419,6 @@ export type NativeReviewFailureCode =
   | 'plan-base-mismatch'
   | 'plan-write-preflight-failed'
   | 'write-refused';
-
-/**
- * Which cap refused a native lookup (`lookup-limit`): `max-rounds`, a lookup
- * answered in the pass's last round (no round would be left for its results),
- * or `max-read-calls`, a lookup asking for more query/show calls than the
- * pass has left, or `max-reads-per-lookup` (nativeReview.compaction), one asking
- * for more than a single lookup may make (`maxReadCalls` is then that cap).
- * Counts only.
- */
-export interface NativeLookupLimit {
-  limit: 'max-rounds' | 'max-read-calls' | 'max-reads-per-lookup';
-  /** The round whose reply asked for the lookup. */
-  round: number;
-  maxRounds: number;
-  /** Read calls this pass had already made. */
-  readCallsUsed: number;
-  /** Read calls the refused lookup asked for (queries + shows). */
-  readCallsRequested: number;
-  maxReadCalls: number;
-}
 
 /** Most independent updates one native plan may carry (an idle pass may have its own: v1IdleReview). */
 export const MAX_NATIVE_PLAN_UPDATES = ORDINARY_REVIEW_PLAN_UPDATES;
@@ -476,12 +455,6 @@ export interface MemoryReviewFailure {
    * `stream-cancelled`, ...). Never provider text, an error message or content.
    */
   nativeFailureCause?: string;
-  /**
-   * Native `lookup-limit` only: which Read-Before-Write cap refused the
-   * lookup, with bounded counts (no query, ID or content). Nothing of the
-   * refused lookup was read.
-   */
-  nativeLookupLimit?: NativeLookupLimit;
   /** Native: the refusals (fixed codes, comma-separated) the pass's corrective rounds answered. */
   nativeCorrection?: string;
   /** nativeReview.compaction: each fold of the pass's private tail (figures and fixed words only). */
@@ -1114,7 +1087,7 @@ export const MAX_RBW_SOURCE_REFS = 8;
 export const MAX_RBW_EVIDENCE_ROWS = 32;
 /**
  * Late: how many rounds of one pass the Host may answer a plan with the unread cut text its evidence names, and how
- * many omitted parts it may read on in each. They are rounds of the pass as any other (maxRounds).
+ * many omitted parts it may read on in each.
  */
 export const MAX_LATE_AUTO_READS = 3;
 export const MAX_LATE_AUTO_READ_REFS = MAX_RBW_EVIDENCE_ROWS;
@@ -2869,9 +2842,8 @@ export function readBeforeWriteProtocolLines(
       step2: p.text(nativeCore ? 'protocolStep2Core' : 'protocolStep2'),
       updateLimit: maxPlanUpdates === 1 ? p.text('protocolUpdateLimitOne') : p.text('protocolUpdateLimit', { maxUpdates: maxPlanUpdates }),
       fieldLimits: readBeforeWriteFieldLimitsLine(p),
-      loopBudget: `${rbw.maxRounds} rounds, ${rbw.maxReadsPerLookup !== undefined ? `${rbw.maxReadsPerLookup} reads per lookup, `
-        : `${rbw.maxReadCalls} reads, `}` +
-        `${rbw.maxQueryHits} hits per search, ${rbw.maxShowChars} characters per page`,
+      queryHits: rbw.maxQueryHits,
+      showChars: rbw.maxShowChars,
     }),
     ...(reviewInstructions !== undefined ? [`${p.text('guidanceHeader')}\n${reviewInstructions}`] : []),
     ...(idleInstructions !== undefined ? [`${p.text('idleGuidanceHeader')}\n${idleInstructions}`] : []),
@@ -3313,8 +3285,8 @@ export function reviewTreeAnswer(request: ReadBeforeWriteTreeRequest, listing: R
 }
 
 /** The correction for an idle split fault (prompts.corrections.why.plan-split-*). */
-function splitCorrectionText(code: string, fault: string | undefined, roundsLeft: number, p: ReviewPrompts): string {
-  return p.text('corrections.frame', { code, why: p.text(`corrections.why.${code}`, { fault: fault ?? '' }), roundsLeft });
+function splitCorrectionText(code: string, fault: string | undefined, p: ReviewPrompts): string {
+  return p.text('corrections.frame', { code, why: p.text(`corrections.why.${code}`, { fault: fault ?? '' }) });
 }
 
 /** Host scope lines appended to the native (non-itinerary) protocol. Recipe key: prompts.planScope. */
@@ -3341,9 +3313,9 @@ export function oversizedNoteUpdate(
 }
 
 /** nativeReview.maxNoteBytes: the correction for a plan with an oversized notes/ or core/ page (prompts.corrections.why.plan-note-too-large). */
-export function nativeNoteTooLargeText(roundsLeft: number, maxNoteBytes: number, p: ReviewPrompts = DEFAULT_REVIEW_PROMPTS): string {
+export function nativeNoteTooLargeText(maxNoteBytes: number, p: ReviewPrompts = DEFAULT_REVIEW_PROMPTS): string {
   const code = 'plan-note-too-large';
-  return p.text('corrections.frame', { code, why: p.text(`corrections.why.${code}`, { maxNoteBytes }), roundsLeft });
+  return p.text('corrections.frame', { code, why: p.text(`corrections.why.${code}`, { maxNoteBytes }) });
 }
 
 export const nativePlanScopeLines = (maxUpdates: number, p: ReviewPrompts = DEFAULT_REVIEW_PROMPTS): readonly string[] =>
@@ -3353,19 +3325,18 @@ export const nativePlanScopeLines = (maxUpdates: number, p: ReviewPrompts = DEFA
 export const NATIVE_PLAN_SCOPE_LINES: readonly string[] = nativePlanScopeLines(MAX_NATIVE_PLAN_UPDATES);
 
 /** The correction for a plan whose page structure the Host refuses (prompts.corrections.why.<code>). */
-export function nativeStructureCorrectionText(code: 'plan-continuation-page' | 'plan-note-unlinked', roundsLeft: number,
-                                              p: ReviewPrompts = DEFAULT_REVIEW_PROMPTS): string {
-  return p.text('corrections.frame', { code, why: p.text(`corrections.why.${code}`), roundsLeft });
+export function nativeStructureCorrectionText(code: 'plan-continuation-page' | 'plan-note-unlinked', p: ReviewPrompts = DEFAULT_REVIEW_PROMPTS): string {
+  return p.text('corrections.frame', { code, why: p.text(`corrections.why.${code}`) });
 }
 
 /**
  * The correction for a plan that writes a Host timeline page or its type (prompts.corrections.why.plan-timeline-reserved).
  * `canReplace`: this pass may delete, so it can replace a page that was given the type by mistake.
  */
-export function timelineReservedCorrectionText(roundsLeft: number, canReplace: boolean, p: ReviewPrompts = DEFAULT_REVIEW_PROMPTS): string {
+export function timelineReservedCorrectionText(canReplace: boolean, p: ReviewPrompts = DEFAULT_REVIEW_PROMPTS): string {
   const code = 'plan-timeline-reserved';
   const misclassified = p.text(canReplace ? 'corrections.timelineMisclassifiedReplace' : 'corrections.timelineMisclassifiedKeep');
-  return p.text('corrections.frame', { code, why: p.text(`corrections.why.${code}`, { misclassified }), roundsLeft });
+  return p.text('corrections.frame', { code, why: p.text(`corrections.why.${code}`, { misclassified }) });
 }
 
 /** Fixed lowercase detail for `plan-scope-refused` (no concept IDs or body content). */
@@ -3507,46 +3478,14 @@ export function nativeContentFormatLine(declaredTypes: readonly string[] | null,
 const OKFY_CORRECTABLE_WRITE_REFUSALS: ReadonlySet<string> = new Set(REVIEW_WRITE_REFUSAL_CODES);
 
 /** The Host's text for the one corrective round after an explicit OKFy write refusal (fixed sentences and the bundle's declared types only). */
-export function nativeWriteCorrectionText(okfyCode: string, roundsLeft: number, declaredTypes: readonly string[] | null,
+export function nativeWriteCorrectionText(okfyCode: string, declaredTypes: readonly string[] | null,
   p: ReviewPrompts = DEFAULT_REVIEW_PROMPTS): string {
   const types = reviewConceptTypes(declaredTypes);
   const why = !OKFY_CORRECTABLE_WRITE_REFUSALS.has(okfyCode) ? p.text('corrections.writeWhyOther')
     : okfyCode === 'E_UNKNOWN_TYPE' && types.length === 0 ? p.text('corrections.writeWhy.E_UNKNOWN_TYPE_UNDECLARED')
     : p.text(`corrections.writeWhy.${okfyCode}`, { types: types.join(', ') });
   const code = `write-refused-${okfyRefusalDetail(okfyCode) ?? 'okfy'}`;
-  return p.text('corrections.write', { code, why, contentFormat: nativeContentFormatLine(declaredTypes, p), roundsLeft });
-}
-
-/**
- * Native lookup results: a fixed sentence once the allowance is down to its
- * last round or its last read call (counts only; empty otherwise).
- */
-export function nativeAllowanceNotice(roundsLeft: number, readsLeft: number, p: ReviewPrompts = DEFAULT_REVIEW_PROMPTS): string {
-  const parts: string[] = [];
-  if (roundsLeft <= 1) parts.push(p.text('results.lastRound'));
-  if (readsLeft <= 0) parts.push(p.text('results.noReads'));
-  return parts.join('');
-}
-
-/**
- * The Host's fixed text for the one corrective round after a lookup that
- * asked for more read calls than the pass has left (counts and fixed
- * sentences only). Nothing of that lookup was read.
- */
-export function nativeLookupAllowanceText(requested: number, readsLeft: number, roundsLeft: number,
-  p: ReviewPrompts = DEFAULT_REVIEW_PROMPTS): string {
-  const what = readsLeft > 0
-    ? p.text('corrections.lookupAllowanceSome', { readsLeft })
-    : p.text('corrections.lookupAllowanceNone');
-  return p.text('corrections.lookupAllowance', { requested, readsLeft, what, roundsLeft });
-}
-
-/** nativeReview.compaction: the same, for a lookup over the reads one lookup may make. Nothing of it was read. */
-export function nativeLookupPerRoundText(requested: number, maxReads: number, roundsLeft: number,
-  p: ReviewPrompts = DEFAULT_REVIEW_PROMPTS): string {
-  return p.text('corrections.lookupPerRound', {
-    requested, readsLeft: maxReads, what: p.text('corrections.lookupAllowanceSome', { readsLeft: maxReads }), roundsLeft,
-  });
+  return p.text('corrections.write', { code, why, contentFormat: nativeContentFormatLine(declaredTypes, p) });
 }
 
 /**
@@ -3554,8 +3493,8 @@ export function nativeLookupPerRoundText(requested: number, maxReads: number, ro
  * reads a fold removed from this pass (`plan-read-evicted`): fixed sentences and the IDs the plan
  * itself named. Nothing of it was written or credited.
  */
-export function nativeEvictedCorrectionText(evicted: readonly string[], roundsLeft: number, p: ReviewPrompts = DEFAULT_REVIEW_PROMPTS): string {
-  return p.text('corrections.evicted', { count: evicted.length, ids: evicted.join(', '), roundsLeft });
+export function nativeEvictedCorrectionText(evicted: readonly string[], p: ReviewPrompts = DEFAULT_REVIEW_PROMPTS): string {
+  return p.text('corrections.evicted', { count: evicted.length, ids: evicted.join(', ') });
 }
 
 /** The most corrective rounds one pass gets, each for another cause (correctionCause). */
@@ -3571,9 +3510,9 @@ function correctionCause(label: string): string {
 }
 
 /** The Host's fixed refusal text for one corrective native round (a code and fixed sentences only). */
-export function nativeCorrectionText(code: string, roundsLeft: number, maxUpdates = MAX_NATIVE_PLAN_UPDATES,
+export function nativeCorrectionText(code: string, maxUpdates = MAX_NATIVE_PLAN_UPDATES,
   p: ReviewPrompts = DEFAULT_REVIEW_PROMPTS): string {
-  return p.text('corrections.frame', { code, why: correctionWhy(p, code, maxUpdates), roundsLeft });
+  return p.text('corrections.frame', { code, why: correctionWhy(p, code, maxUpdates) });
 }
 
 /** nativeReview.v1GapReview: the shapes of a refused concept ID the late correction names (prompts.corrections.lateIdFault.<shape>). */
@@ -3583,8 +3522,7 @@ const LATE_ID_SHAPES: ReadonlySet<RefusedIdShape> = new Set<RefusedIdShape>(['dn
  * nativeReview.v1GapReview: the Host's fixed answer to a late reply it refused before reading or writing
  * anything for it. `detail` is the parser's own fixed word for a refused ID (field and kind of fault).
  */
-export function lateCorrectionText(code: string, detail: string | undefined, roundsLeft: number,
-  p: ReviewPrompts = DEFAULT_REVIEW_PROMPTS): string {
+export function lateCorrectionText(code: string, detail: string | undefined, p: ReviewPrompts = DEFAULT_REVIEW_PROMPTS): string {
   let why = REVIEW_PROMPT_SPECS[`corrections.lateWhy.${code}`] ? p.text(`corrections.lateWhy.${code}`)
     : correctionWhy(p, code, MAX_NATIVE_PLAN_UPDATES);
   let rule = '';
@@ -3607,7 +3545,7 @@ export function lateCorrectionText(code: string, detail: string | undefined, rou
     } else if (size) why = p.text('corrections.lateFieldOver', { field: size[1]!, got: size[2]!, limit: size[3]! });
     else if (type) why = p.text('corrections.lateFieldType', { field: type[1]! });
   }
-  return p.text('corrections.late', { code, why, rule, roundsLeft });
+  return p.text('corrections.late', { code, why, rule });
 }
 
 /** gap-review-5: why a "source" ref was not read (prompts.corrections.sourceRefused.<why>). */
@@ -3621,8 +3559,7 @@ export type LateEvidenceFault = 'evidence-outside' | 'evidence-required' | 'evid
  * gap-review-5: the Host's answer to a late plan it refused for its evidence, before any write. It names
  * the field and the refs of the omitted parts (the Host's own strings); nothing of the plan's content.
  */
-export function lateEvidenceCorrectionText(code: LateEvidenceFault, field: string, refs: readonly string[], roundsLeft: number,
-  p: ReviewPrompts = DEFAULT_REVIEW_PROMPTS): string {
+export function lateEvidenceCorrectionText(code: LateEvidenceFault, field: string, refs: readonly string[], p: ReviewPrompts = DEFAULT_REVIEW_PROMPTS): string {
   const listed = refs.slice(0, MAX_RBW_SOURCE_REFS);
   const why = code === 'evidence-unread'
     ? p.text('corrections.evidenceUnread', {
@@ -3632,7 +3569,7 @@ export function lateEvidenceCorrectionText(code: LateEvidenceFault, field: strin
     : code === 'evidence-required'
       ? p.text('corrections.evidenceRequired', { field })
       : p.text('corrections.evidenceOutside', { field });
-  return p.text('corrections.evidence', { code, why, roundsLeft });
+  return p.text('corrections.evidence', { code, why });
 }
 
 /**
@@ -3681,20 +3618,8 @@ function sourceContinuationTokens(roomTokens: number): number {
   return Math.min(NATIVE_LOOKUP_ROUND_ALLOWANCE_TOKENS, Math.ceil(Math.max(0, roomTokens) * SOURCE_HELD_SHARE));
 }
 
-/** The Read-Before-Write limits of one pass; `maxReadsPerLookup` only for a pass that can fold (nativeReview.compaction). */
-type PassReadLimits = Extract<ResolvedReadBeforeWriteConfig, { enabled: true }> & { maxReadsPerLookup?: number };
-
-/**
- * nativeReview.compaction: a pass that can fold its private tail gets back the room of its earlier lookups, so
- * its read-call cap counts each lookup, not the whole pass. That is the lookup its start holds room for.
- */
-function withCompactionLimits(
-  pass: Pick<NativeReviewPassOptions, 'compaction' | 'pilotItinerary'> | undefined, rbw: PassReadLimits,
-): PassReadLimits {
-  return pass?.compaction && !pass.pilotItinerary
-    ? { ...rbw, maxReadCalls: Number.POSITIVE_INFINITY, maxReadsPerLookup: rbw.maxReadCalls }
-    : rbw;
-}
+/** The Read-Before-Write limits of one pass. */
+type PassReadLimits = Extract<ResolvedReadBeforeWriteConfig, { enabled: true }>;
 
 /** Waits `ms`, or until `ended` says the pass is over (looked at every 100 ms at the latest). */
 async function waitForResend(ms: number, ended: () => boolean): Promise<void> {
@@ -4127,28 +4052,25 @@ async function runReadBeforeWriteReview(params: {
   };
 
   // Native, non-itinerary, and late: at most MAX_REVIEW_CORRECTIONS corrective
-  // private rounds per pass, inside the round budget, each after a reply the Host
+  // private rounds per pass, each after a reply the Host
   // refused before any effect (no text, no decision object, a refused native tool
   // call, a plan outside scope or on a page not read). Nothing of the refused
   // reply is dispatched, read, written or credited; the next round is the
   // resident's answer to the Host's fixed refusal text. A cause refused a second
   // time ends the pass: nothing after it is corrected, also not for another cause.
   let causeRepeated = false;
-  const correctionLeft = (round: number): boolean =>
-    !causeRepeated && progress.corrections.length < MAX_REVIEW_CORRECTIONS && round < rbw.maxRounds;
+  const correctionLeft = (): boolean => !causeRepeated && progress.corrections.length < MAX_REVIEW_CORRECTIONS;
   // Asked only about a refusal that stands, since a repeat is remembered.
-  const admitCorrection = (round: number, code: string): boolean => {
-    if (!correctionLeft(round)) return false;
+  const admitCorrection = (code: string): boolean => {
+    if (!correctionLeft()) return false;
     causeRepeated = progress.corrections.some((used) => correctionCause(used) === correctionCause(code));
     return !causeRepeated;
   };
-  const correctable = (round: number, code: string): boolean =>
-    native !== undefined && !native.pilotItinerary && admitCorrection(round, code);
-  // A correction that asks for a read needs a read call, a round for it and one for the new decision.
-  const roomToRead = (round: number): boolean => rbw.maxRounds - round >= 2 && readCallsUsed < rbw.maxReadCalls;
-  const correct = (round: number, code: string, refusedReply: string | null, text?: string): void => {
+  const correctable = (code: string): boolean =>
+    native !== undefined && !native.pilotItinerary && admitCorrection(code);
+  const correct = (code: string, refusedReply: string | null, text?: string): void => {
     progress.corrections.push(code);
-    const note: ContentBlock = { type: 'text', text: text ?? nativeCorrectionText(code, rbw.maxRounds - round, planLimit, p) };
+    const note: ContentBlock = { type: 'text', text: text ?? nativeCorrectionText(code, planLimit, p) };
     correctionNote = note;
     if (refusedReply !== null) {
       conversation.push({ participant: assistantParticipant, content: [{ type: 'text', text: refusedReply }] });
@@ -4191,7 +4113,7 @@ async function runReadBeforeWriteReview(params: {
     const last = conversation[conversation.length - 1]!;
     const reads = roundReads.get(last);
     const content: ContentBlock[] = [
-      ...(reads && !seenReads.has(reads) ? [{ type: 'text' as const, text: p.text('compaction.unseen', { roundsLeft: rbw.maxRounds - round + 1 }) }] : []),
+      ...(reads && !seenReads.has(reads) ? [{ type: 'text' as const, text: p.text('compaction.unseen') }] : []),
       ...(reads?.source?.length && !seenReads.has(reads)
         ? [{ type: 'text' as const, text: p.text('compaction.unseenSource', { refs: reads.source.map((page) => page.ref).join(', ') }) }] : []),
       ...(correctionNote && last.content.includes(correctionNote) ? [correctionNote] : []),
@@ -4317,7 +4239,7 @@ async function runReadBeforeWriteReview(params: {
   // on less. A page that cannot end its cut leaves one lookup's room (sourceLookupHeadroomTokens) while the pass has
   // been shown no note and may still open one, and after that a bare round's (sourceContinuationTokens): a source
   // lookup is no read call, so its "next" may be followed with none left. Only the last lookup leaves nothing.
-  // With compaction the room of a fold's note is left free, also once its folds are used up. Text that grows as it
+  // With compaction the room of a fold's note is left free. Text that grows as it
   // is serialized is measured, and served shorter.
   // `forPlan` (autoReadEvidence): a page that ends its cut text comes first with compaction too, measured, beside the
   // room of a fold's note: the text a plan rests on must stand in one request. Without compaction only such pages are
@@ -4342,12 +4264,11 @@ async function runReadBeforeWriteReview(params: {
         return read.page;
       });
     };
-    const folds = compaction !== undefined && compactions.length < compaction.maxCompactions;
-    const kept = folds ? conversation.slice(0, 1) : conversation;
+    const kept = compaction ? conversation.slice(0, 1) : conversation;
     const freeTokens = (results: NormalizedMessage): number => bound!.ceilingTokens - tailTokens([...kept, replyMessage, results]);
     const freeBefore = freeTokens(resultsWith([]));
     const whole = new Map<number, LateSourcePage>();
-    const noteTokens = compaction ? Math.ceil(JOURNAL_MAX_CHARS / SOURCE_CHARS_PER_TOKEN) : 0;
+    const noteTokens = compaction ? COMPACTION_NOTE_RESERVE_TOKENS : 0;
     if ((!compaction || forPlan) && reader) {
       for (const [index, ref] of refs.entries()) {
         if (!forPlan && reader.isReadToEnd(ref)) continue;
@@ -4361,13 +4282,11 @@ async function runReadBeforeWriteReview(params: {
       }
     }
     const free = whole.size > 0 ? freeTokens(resultsWith([...whole.values()])) : freeBefore;
-    const lookupMayFollow = round + 1 < rbw.maxRounds;
-    const firstNoteMayFollow = lookupMayFollow && readCallsUsed < rbw.maxReadCalls &&
-      ![...shownById.values()].some((shown) => shown.exists);
+    const firstNoteMayFollow = ![...shownById.values()].some((shown) => shown.exists);
     const roomTokens = freeBefore + sourcePageTokens;
     const heldTokens = compaction ? noteTokens
       : firstNoteMayFollow ? sourceLookupHeadroomTokens(rbw, roomTokens)
-      : lookupMayFollow ? sourceContinuationTokens(roomTokens) : 0;
+      : sourceContinuationTokens(roomTokens);
     let roomChars = forPlan && !compaction ? 0 : Math.max(0, (free - heldTokens) * SOURCE_CHARS_PER_TOKEN);
     let message: NormalizedMessage;
     for (let attempt = 1; ; attempt++) {
@@ -4392,7 +4311,7 @@ async function runReadBeforeWriteReview(params: {
   // supplied again.
   const autoReadEvidence = (round: number, responseText: string, field: string, unreadRefs: readonly string[], rows: readonly number[]): boolean => {
     const reader = options.lateSource;
-    if (!late || !reader || autoReads >= MAX_LATE_AUTO_READS || round >= rbw.maxRounds) return false;
+    if (!late || !reader || autoReads >= MAX_LATE_AUTO_READS) return false;
     const visible = new Set(shownSource().map((page) => sourceBlock(page.ref)));
     const cited = reader.cutsIn(rows).filter((ref) => visible.has(sourceBlock(ref)));
     let unread = unreadRefs;
@@ -4419,7 +4338,7 @@ async function runReadBeforeWriteReview(params: {
     if (refs.length === 0) return false;
     const stillUnread = unread.filter((ref) => !refs.includes(ref));
     // Without a fold to come the request only grows: what found no room in it now finds none later.
-    const foldMayFollow = compaction !== undefined && compactions.length < compaction.maxCompactions && round + 1 < rbw.maxRounds;
+    const foldMayFollow = compaction !== undefined;
     const room = p.text(foldMayFollow ? 'results.autoSourceRoomLater' : 'results.autoSourceNoRoom');
     const replyMessage: NormalizedMessage = { participant: assistantParticipant, content: [{ type: 'text', text: responseText }] };
     const tokensBefore = sourcePageTokens;
@@ -4430,8 +4349,6 @@ async function runReadBeforeWriteReview(params: {
           type: 'text',
           text: `${p.text('results.autoSource', { field, room })}\n` + JSON.stringify({
             round,
-            remainingRounds: rbw.maxRounds - round,
-            ...(Number.isFinite(rbw.maxReadCalls) ? { remainingReadCalls: rbw.maxReadCalls - readCallsUsed } : {}),
             source,
             ...(stillUnread.length > 0 ? { stillUnread: stillUnread.slice(0, MAX_RBW_SOURCE_REFS), stillUnreadCount: stillUnread.length } : {}),
             remainingSourceChars: reader.remainingChars,
@@ -4459,11 +4376,10 @@ async function runReadBeforeWriteReview(params: {
   };
 
   // Late (nativeReview.v1GapReview): the same corrective rounds, for a reply the Host refused before
-  // it read or wrote anything for it: no text, a decision the parser refuses, a lookup over the read calls
-  // left, a final decision with candidates or updates before any search, an update of a page not read. Every
+  // it read or wrote anything for it: no text, a decision the parser refuses, a final decision with candidates or updates before any search, an update of a page not read. Every
   // check stands as it was; the refused reply is answered with a fixed text, and the next reply is decided
   // again in full.
-  const lateCorrectable = (round: number, code: string): boolean => late !== undefined && admitCorrection(round, code);
+  const lateCorrectable = (code: string): boolean => late !== undefined && admitCorrection(code);
 
   // An OKFy write refusal earns the correction only when it is explicit, of
   // a kind the resident can mend in its own text (OKFY_CORRECTABLE_WRITE_REFUSALS),
@@ -4968,7 +4884,7 @@ async function runReadBeforeWriteReview(params: {
   // The failure a resend answers, until that resend's stream reaches its consumer.
   let resentFailure: unknown;
   rounds:
-  for (let round = 1; round <= (native?.pilotItinerary ? 1 : rbw.maxRounds); round++) {
+  for (let round = 1; ; round++) {
     progress.round = round;
     // v1Snapshot: a round is sent only while no ordinary turn is alive. Every check of the round is made
     // after this wait, and nothing is awaited between them and the send.
@@ -5025,11 +4941,10 @@ async function runReadBeforeWriteReview(params: {
     const requestTokens = bound ? bound.estimate(request) : 0;
     const totalTokens = requestTokens + (bound?.outputReserveTokens ?? 0);
     if (bound) {
-      // nativeReview.compaction: past the trigger, fold the older rounds (once a round, at most
-      // maxCompactions a pass), then make every check of the round again, folded or not: the fold awaited a
+      // nativeReview.compaction: past the trigger, fold the older rounds (once a round), then make every check of the round again, folded or not: the fold awaited a
       // model call, and nothing may be awaited between the checks and the send.
       if (
-        compaction && compactions.length < compaction.maxCompactions && lastFoldRound !== round &&
+        compaction && lastFoldRound !== round &&
         totalTokens > foldTrigger(compaction.triggerFraction)
       ) {
         const keeps = foldPlan('ceiling', round, totalTokens);
@@ -5130,11 +5045,11 @@ async function runReadBeforeWriteReview(params: {
       }
       if (names) {
         diagnose('tool-call-refused');
-        if (correctable(round, 'tool-call-refused')) {
+        if (correctable('tool-call-refused')) {
           // The cancelled round carries nothing forward (no reply, no read):
           // its unknown fidelity cannot reach what a later answer rests on.
           passFidelity = priorFidelity;
-          correct(round, 'tool-call-refused', null);
+          correct('tool-call-refused', null);
           continue rounds;
         }
         return {
@@ -5182,7 +5097,7 @@ async function runReadBeforeWriteReview(params: {
       // it is folded and sent again, once a pass, after every check of the round is made again. A second refusal
       // ends the pass, though fewer rounds could still be kept.
       if (
-        bound && compaction && !contextRetryUsed && !late?.signal?.aborted && compactions.length < compaction.maxCompactions &&
+        bound && compaction && !contextRetryUsed && !late?.signal?.aborted &&
         (cause === 'classified-context-length' || compaction.isContextLengthRefusal(err))
       ) {
         contextRetryUsed = true;
@@ -5202,12 +5117,12 @@ async function runReadBeforeWriteReview(params: {
       // (provider, transport, deadline, a cancelled stream) still ends the
       // pass, and the next round's own checks (stop, hold, priority, fence,
       // DNA, ceiling) run before anything is sent again.
-      if (native && cause === READER_TOOL_CALL_CAUSE && stage === READER_TOOL_CALL_CAUSE && correctable(round, 'tool-call-refused')) {
+      if (native && cause === READER_TOOL_CALL_CAUSE && stage === READER_TOOL_CALL_CAUSE && correctable('tool-call-refused')) {
         diagnose('tool-call-refused');
         // The refused round carries nothing forward: no fidelity was folded
         // in (the round threw before it). The model had its request, though.
         markSeen();
-        correct(round, 'tool-call-refused', null);
+        correct('tool-call-refused', null);
         continue rounds;
       }
       if (stage) diagnose(stage);
@@ -5255,12 +5170,12 @@ async function runReadBeforeWriteReview(params: {
     if ((native || late) && responseText === '') {
       const detail = content.some((b) => b?.type === 'thinking' || b?.type === 'redacted_thinking') ? 'thinking-only' : 'no-text';
       diagnose(`reply-empty-${detail}`);
-      if (correctable(round, 'reply-empty')) {
-        correct(round, 'reply-empty', null);
+      if (correctable('reply-empty')) {
+        correct('reply-empty', null);
         continue rounds;
       }
-      if (lateCorrectable(round, 'reply-empty')) {
-        correct(round, 'reply-empty', null, lateCorrectionText('reply-empty', undefined, rbw.maxRounds - round, p));
+      if (lateCorrectable('reply-empty')) {
+        correct('reply-empty', null, lateCorrectionText('reply-empty', undefined, p));
         continue rounds;
       }
       return {
@@ -5283,15 +5198,15 @@ async function runReadBeforeWriteReview(params: {
     } catch (err) {
       const refusal = err instanceof ReviewDecisionError ? err.code : 'unclassified';
       diagnose(`invalid-decision-${refusal}`);
-      if (correctable(round, `invalid-decision-${refusal}`)) {
-        correct(round, `invalid-decision-${refusal}`, responseText);
+      if (correctable(`invalid-decision-${refusal}`)) {
+        correct(`invalid-decision-${refusal}`, responseText);
         continue rounds;
       }
       // Late: the field and the kind of fault of a refused ID join the label.
       const refusedDetail = err instanceof ReviewDecisionError ? err.detail : undefined;
       const lateLabel = `invalid-decision-${refusal}${refusedDetail ? `/${refusedDetail}` : ''}`;
-      if (lateCorrectable(round, `invalid-decision-${refusal}`)) {
-        correct(round, lateLabel, responseText, lateCorrectionText(`invalid-decision-${refusal}`, refusedDetail, rbw.maxRounds - round, p));
+      if (lateCorrectable(`invalid-decision-${refusal}`)) {
+        correct(lateLabel, responseText, lateCorrectionText(`invalid-decision-${refusal}`, refusedDetail, p));
         continue rounds;
       }
       return {
@@ -5316,55 +5231,6 @@ async function runReadBeforeWriteReview(params: {
     }
 
     if (step.action === 'lookup') {
-      const requestedCalls = step.queries.length + step.shows.length + (step.trees?.length ?? 0);
-      // Which cap refused the lookup, with bounded counts (nothing of it is read).
-      const lookupLimit = (limit: NativeLookupLimit['limit']) => ({
-        nativeFailureCode: 'lookup-limit' as const,
-        nativeFailureDetail: limit,
-        nativeLookupLimit: {
-          limit, round, maxRounds: rbw.maxRounds, readCallsUsed, readCallsRequested: requestedCalls,
-          maxReadCalls: limit === 'max-reads-per-lookup' ? rbw.maxReadsPerLookup! : rbw.maxReadCalls,
-        },
-      });
-      if (round >= rbw.maxRounds) {
-        return {
-          ok: false,
-          ...(native ? lookupLimit('max-rounds') : {}),
-          ...lateCode('lookup-limit-max-rounds'),
-          reason: `Read-before-write exceeded maximum rounds (${rbw.maxRounds}) without returning a final plan or no_change`,
-        };
-      }
-      // nativeReview.compaction: one lookup reads at most what the pass held room for, refused and corrected alike.
-      if (rbw.maxReadsPerLookup !== undefined && requestedCalls > rbw.maxReadsPerLookup) {
-        if (correctable(round, 'lookup-over-allowance') || lateCorrectable(round, 'lookup-over-allowance')) {
-          correct(round, 'lookup-over-allowance', responseText,
-            nativeLookupPerRoundText(requestedCalls, rbw.maxReadsPerLookup, rbw.maxRounds - round, p));
-          continue rounds;
-        }
-        return {
-          ok: false,
-          ...(native ? lookupLimit('max-reads-per-lookup') : {}),
-          ...lateCode('lookup-limit-max-reads-per-lookup'),
-          reason: `Read-before-write exceeded maximum read calls of one lookup (${rbw.maxReadsPerLookup})`,
-        };
-      }
-      if (readCallsUsed + requestedCalls > rbw.maxReadCalls) {
-        // Native: a lookup over the read calls left is refused before any
-        // read, and (once per pass, a round being left) answered with the
-        // allowance that remains instead of ending the pass. The caps stand:
-        // nothing past maxReadCalls is ever read, no round past maxRounds sent.
-        if (correctable(round, 'lookup-over-allowance') || lateCorrectable(round, 'lookup-over-allowance')) {
-          correct(round, 'lookup-over-allowance', responseText,
-            nativeLookupAllowanceText(requestedCalls, rbw.maxReadCalls - readCallsUsed, rbw.maxRounds - round, p));
-          continue rounds;
-        }
-        return {
-          ok: false,
-          ...(native ? lookupLimit('max-read-calls') : {}),
-          ...lateCode('lookup-limit-max-read-calls'),
-          reason: `Read-before-write exceeded maximum read calls (${rbw.maxReadCalls})`,
-        };
-      }
       if (options.revalidateBeforeRead) {
         const preRead = options.revalidateBeforeRead(maxSafeSequence, sourceDigest);
         if (!preRead.ok) {
@@ -5400,6 +5266,48 @@ async function runReadBeforeWriteReview(params: {
         warning?: string;
       }> = [];
 
+      // What this lookup asked for and had no room: named to the model, which can ask for it in its next lookup.
+      const notRead = { queries: [] as string[], shows: [] as string[], tree: [] as string[] };
+      let roundTrees: ReviewTreeAnswer[] | null = null;
+      const replyMessage: NormalizedMessage = {
+        participant: assistantParticipant,
+        content: [{ type: 'text', text: responseText }],
+      };
+      const resultsWith = (roundSource: readonly SourceAnswer[] | null): NormalizedMessage => {
+        const left = Object.fromEntries(Object.entries(notRead).filter(([, asked]) => asked.length > 0));
+        const nothingRead = roundQueries.length === 0 && roundShows.length === 0 && !roundTrees?.length;
+        return {
+          participant: hostParticipant,
+          content: [
+            {
+              type: 'text',
+              text:
+                `${p.text('results.header')}\n` +
+                JSON.stringify({
+                  round,
+                  queries: roundQueries,
+                  shows: roundShows,
+                  ...(roundTrees ? { trees: roundTrees } : {}),
+                  ...(Object.keys(left).length > 0
+                    ? { notRead: left, notReadNotice: p.text(nothingRead ? 'results.notReadAny' : 'results.notRead') } : {}),
+                  ...(roundSource ? {
+                    source: roundSource,
+                    remainingSourceChars: options.lateSource?.remainingChars ?? 0,
+                    sourceNotice: p.text('results.sourceNotice'),
+                  } : {}),
+                  notice: p.text('results.notice'),
+                }),
+            },
+          ],
+        };
+      };
+      // The room under the ceiling is the only bound of a lookup: a read whose answer the next request could not hold,
+      // beside the note of a fold where the pass can fold its earlier rounds, is not taken, and neither is what follows it.
+      const answerFits = (): boolean => !bound || bound.ceilingTokens - tailTokens([
+        ...(compaction ? conversation.slice(0, 1) : conversation), replyMessage, resultsWith(null),
+      ]) >= (compaction ? COMPACTION_NOTE_RESERVE_TOKENS : 0);
+      let full = false;
+
       // Native: priority is rechecked before each read call, not once per batch.
       const nativeBeforeCall = (): MemoryReviewFailure | null => {
         if (!native || !options.revalidateBeforeRead) return null;
@@ -5416,6 +5324,10 @@ async function runReadBeforeWriteReview(params: {
       };
 
       for (const [qi, q] of step.queries.entries()) {
+        if (full) {
+          notRead.queries.push(q.text);
+          continue;
+        }
         if (qi > 0) {
           const stop = nativeBeforeCall();
           if (stop) return stop;
@@ -5437,9 +5349,15 @@ async function runReadBeforeWriteReview(params: {
             reason: `Read-before-write query unavailable/failed: ${err instanceof Error ? err.message : String(err)}`,
           };
         }
+        roundQueries.push(result);
+        if (!answerFits()) {
+          roundQueries.pop();
+          notRead.queries.push(q.text);
+          full = true;
+          continue;
+        }
         readCallsUsed++;
         queries.push(result);
-        roundQueries.push(result);
         if (result.incomplete && !incompleteQueryReason) {
           incompleteQueryReason =
             result.incompleteReason ?? `query "${result.query}" returned malformed or non-canonical hits`;
@@ -5462,6 +5380,10 @@ async function runReadBeforeWriteReview(params: {
       }
 
       for (const [si, conceptId] of step.shows.entries()) {
+        if (full) {
+          notRead.shows.push(conceptId);
+          continue;
+        }
         if (si > 0 || step.queries.length > 0) {
           const stop = nativeBeforeCall();
           if (stop) return stop;
@@ -5477,10 +5399,6 @@ async function runReadBeforeWriteReview(params: {
             reason: `Read-before-write show unavailable/failed for ${conceptId}: ${err instanceof Error ? err.message : String(err)}`,
           };
         }
-        readCallsUsed++;
-        shownById.set(conceptId, shown);
-        evicted.delete(conceptId);
-        roundShown.push(shown);
         roundShows.push({
           id: shown.id,
           exists: shown.exists,
@@ -5500,12 +5418,22 @@ async function runReadBeforeWriteReview(params: {
               }
             : {}),
         });
+        if (!answerFits()) {
+          roundShows.pop();
+          notRead.shows.push(conceptId);
+          full = true;
+          continue;
+        }
+        readCallsUsed++;
+        shownById.set(conceptId, shown);
+        evicted.delete(conceptId);
+        roundShown.push(shown);
       }
 
       // Ordinary and idle native passes: the trees asked for, from one live listing of the bundle (each tree is
       // one read call). A listing that fails or is not served is answered per tree, not by ending the pass.
-      let roundTrees: ReviewTreeAnswer[] | null = null;
-      if (step.trees && step.trees.length > 0) {
+      if (step.trees && step.trees.length > 0 && full) notRead.tree.push(...step.trees.map((request) => request.path));
+      else if (step.trees && step.trees.length > 0) {
         if (step.queries.length > 0 || step.shows.length > 0) {
           const stop = nativeBeforeCall();
           if (stop) return stop;
@@ -5521,39 +5449,21 @@ async function runReadBeforeWriteReview(params: {
             unavailable = `the listing failed: ${err instanceof Error ? err.message : String(err)}`.slice(0, 300);
           }
         }
-        roundTrees = step.trees.map((request) => reviewTreeAnswer(request, listing, unavailable));
-        readCallsUsed += step.trees.length;
+        roundTrees = [];
+        for (const request of step.trees) {
+          if (!full) {
+            roundTrees.push(reviewTreeAnswer(request, listing, unavailable));
+            if (answerFits()) {
+              readCallsUsed++;
+              continue;
+            }
+            roundTrees.pop();
+            full = true;
+          }
+          notRead.tree.push(request.path);
+        }
       }
 
-      const replyMessage: NormalizedMessage = {
-        participant: assistantParticipant,
-        content: [{ type: 'text', text: responseText }],
-      };
-      const resultsWith = (roundSource: readonly SourceAnswer[] | null): NormalizedMessage => ({
-        participant: hostParticipant,
-        content: [
-          {
-            type: 'text',
-            text:
-              `${p.text('results.header')}\n` +
-              JSON.stringify({
-                round,
-                remainingRounds: rbw.maxRounds - round,
-                ...(Number.isFinite(rbw.maxReadCalls) ? { remainingReadCalls: rbw.maxReadCalls - readCallsUsed } : {}),
-                queries: roundQueries,
-                shows: roundShows,
-                ...(roundTrees ? { trees: roundTrees } : {}),
-                ...(roundSource ? {
-                  source: roundSource,
-                  remainingSourceChars: options.lateSource?.remainingChars ?? 0,
-                  sourceNotice: p.text('results.sourceNotice'),
-                } : {}),
-                notice: p.text('results.notice') +
-                  (native ? nativeAllowanceNotice(rbw.maxRounds - round, rbw.maxReadCalls - readCallsUsed, p) : ''),
-              }),
-          },
-        ],
-      });
       const served = late && step.source ? serveSource(round, step.source, replyMessage, resultsWith) : null;
       const resultsMessage = served?.message ?? resultsWith(null);
       const roundPages = served?.pages ?? [];
@@ -5572,8 +5482,8 @@ async function runReadBeforeWriteReview(params: {
       .concat([...step.updates.filter((u) => u.mode === 'create' && u.path.startsWith('core/')).map((u) => u.path),
         ...(step.moves ?? []).map((m) => m.destination)].filter(absenceUnseen)))];
     if (evictedTargets.length > 0) {
-      if (correctable(round, 'plan-read-evicted') || lateCorrectable(round, 'plan-read-evicted')) {
-        correct(round, 'plan-read-evicted', responseText, nativeEvictedCorrectionText(evictedTargets, rbw.maxRounds - round, p));
+      if (correctable('plan-read-evicted') || lateCorrectable('plan-read-evicted')) {
+        correct('plan-read-evicted', responseText, nativeEvictedCorrectionText(evictedTargets, p));
         continue rounds;
       }
       return {
@@ -5612,9 +5522,9 @@ async function runReadBeforeWriteReview(params: {
             ...(native.openedFingerprint !== undefined ? { openedFingerprint: native.openedFingerprint } : {}),
           });
       if (step.action === 'no_change' && hadCandidates && queries.length === 0) {
-        if (roomToRead(round) && correctable(round, 'candidate-search-required')) {
-          correct(round, 'candidate-search-required', responseText,
-            lateCorrectionText('candidate-search-required', undefined, rbw.maxRounds - round, p));
+        if (correctable('candidate-search-required')) {
+          correct('candidate-search-required', responseText,
+            lateCorrectionText('candidate-search-required', undefined, p));
           continue rounds;
         }
         return {
@@ -5648,8 +5558,8 @@ async function runReadBeforeWriteReview(params: {
       if (step.action === 'no_change') {
         const split = resolveSplit(step);
         if ('failure' in split) {
-          if (correctable(round, split.code)) {
-            correct(round, split.code, responseText, splitCorrectionText(split.code, split.fault, rbw.maxRounds - round, p));
+          if (correctable(split.code)) {
+            correct(split.code, responseText, splitCorrectionText(split.code, split.fault, p));
             continue rounds;
           }
           return split.failure;
@@ -5687,8 +5597,8 @@ async function runReadBeforeWriteReview(params: {
       }
       // The Host's own timeline pages and their type: a correction, before anything else of the plan is judged.
       if (writesReservedTimeline(step.updates)) {
-        if (correctable(round, 'plan-timeline-reserved')) {
-          correct(round, 'plan-timeline-reserved', responseText, timelineReservedCorrectionText(rbw.maxRounds - round, deleteAvailable, p));
+        if (correctable('plan-timeline-reserved')) {
+          correct('plan-timeline-reserved', responseText, timelineReservedCorrectionText(deleteAvailable, p));
           continue rounds;
         }
         return { ok: false, nativeFailureCode: 'plan-scope-refused', nativeFailureDetail: 'timeline-reserved', reason: TIMELINE_RESERVED_REASON };
@@ -5698,8 +5608,8 @@ async function runReadBeforeWriteReview(params: {
       for (const id of step.folded ?? []) {
         const resolved = resolveFold(id, step.updates);
         if (!('ok' in resolved)) continue;
-        if (correctable(round, 'plan-fold-refused')) {
-          correct(round, 'plan-fold-refused', responseText);
+        if (correctable('plan-fold-refused')) {
+          correct('plan-fold-refused', responseText);
           continue rounds;
         }
         return resolved;
@@ -5707,8 +5617,8 @@ async function runReadBeforeWriteReview(params: {
       const scopeRefusal = nativePlanScopeRefusal(step.updates, dnaText, confirmedCore, planLimit,
         (step.deletes?.length ?? 0) + (step.moves?.length ?? 0));
       if (scopeRefusal) {
-        if (correctable(round, 'plan-scope-refused')) {
-          correct(round, 'plan-scope-refused', responseText);
+        if (correctable('plan-scope-refused')) {
+          correct('plan-scope-refused', responseText);
           continue rounds;
         }
         return { ok: false, nativeFailureCode: 'plan-scope-refused', nativeFailureDetail: scopeRefusal.detail, reason: scopeRefusal.reason };
@@ -5719,8 +5629,8 @@ async function runReadBeforeWriteReview(params: {
         return shown?.exists && !shown.truncated && typeof shown.content === 'string' ? noteBytes(shown.content) : undefined;
       };
       if (oversizedNoteUpdate(step.updates, maxNoteBytes, shownBytes) >= 0) {
-        if (correctable(round, 'plan-note-too-large')) {
-          correct(round, 'plan-note-too-large', responseText, nativeNoteTooLargeText(rbw.maxRounds - round, maxNoteBytes!, p));
+        if (correctable('plan-note-too-large')) {
+          correct('plan-note-too-large', responseText, nativeNoteTooLargeText(maxNoteBytes!, p));
           continue rounds;
         }
         return {
@@ -5732,8 +5642,8 @@ async function runReadBeforeWriteReview(params: {
       }
       // Page facts: a verified_at or expires the plan sets is an ISO date (frontmatter-dates.ts).
       if (pageDateUpdate(step.updates) >= 0) {
-        if (correctable(round, 'plan-frontmatter-date')) {
-          correct(round, 'plan-frontmatter-date', responseText);
+        if (correctable('plan-frontmatter-date')) {
+          correct('plan-frontmatter-date', responseText);
           continue rounds;
         }
         return {
@@ -5746,16 +5656,16 @@ async function runReadBeforeWriteReview(params: {
       // Page structure: no "part 2" of another page, and (idle) no new page that nothing links to.
       const structure = planStructureRefusal(step.updates);
       if (structure) {
-        if (correctable(round, structure.code)) {
-          correct(round, structure.code, responseText, nativeStructureCorrectionText(structure.code, rbw.maxRounds - round, p));
+        if (correctable(structure.code)) {
+          correct(structure.code, responseText, nativeStructureCorrectionText(structure.code, p));
           continue rounds;
         }
         return { ok: false, nativeFailureCode: 'plan-scope-refused', nativeFailureDetail: structure.detail, reason: structure.reason };
       }
       const split = resolveSplit(step);
       if ('failure' in split) {
-        if (correctable(round, split.code)) {
-          correct(round, split.code, responseText, splitCorrectionText(split.code, split.fault, rbw.maxRounds - round, p));
+        if (correctable(split.code)) {
+          correct(split.code, responseText, splitCorrectionText(split.code, split.fault, p));
           continue rounds;
         }
         return split.failure;
@@ -5781,22 +5691,21 @@ async function runReadBeforeWriteReview(params: {
       // of the refused plan is written or kept; the next reply is decided and checked again in full.
       const planWrites = step.updates.length > 0 || (step.deletes?.length ?? 0) > 0 || (step.moves?.length ?? 0) > 0 ||
         (step.folded?.length ?? 0) > 0;
-      if ((native.idleReview || hadCandidates) && queries.length === 0 && planWrites && roomToRead(round) &&
-        correctable(round, 'plan-search-required')) {
-        correct(round, 'plan-search-required', responseText,
-          lateCorrectionText('plan-search-required', undefined, rbw.maxRounds - round, p));
+      if ((native.idleReview || hadCandidates) && queries.length === 0 && planWrites && correctable('plan-search-required')) {
+        correct('plan-search-required', responseText,
+          lateCorrectionText('plan-search-required', undefined, p));
         continue rounds;
       }
       // A plan outside scope, on a base other than this pass's own reads, or on a
       // page it has not read (or only cut short) is answered with a correction,
       // before anything is written. Every other refusal stands where the checks
       // below the loop make it.
-      if (queries.length > 0 && !native.pilotItinerary && correctionLeft(round)) {
+      if (queries.length > 0 && !native.pilotItinerary && correctionLeft()) {
         const retried = (code: NativeReviewFailureCode | undefined): boolean => {
           if (code !== 'plan-base-mismatch' && code !== 'plan-scope-refused' && code !== 'plan-target-truncated' &&
-              !(code === 'plan-target-unread' && roomToRead(round))) return false;
-          if (!correctable(round, code)) return false;
-          correct(round, code, responseText);
+              code !== 'plan-target-unread') return false;
+          if (!correctable(code)) return false;
+          correct(code, responseText);
           return true;
         };
         for (const update of step.updates) {
@@ -5814,8 +5723,8 @@ async function runReadBeforeWriteReview(params: {
             break;
           }
           const bases = await deleteBasesOf(removal, resolved.base, step.updates);
-          if ('ok' in bases && bases.nativeFailureDetail === 'delete-linked' && correctable(round, 'plan-delete-linked')) {
-            correct(round, 'plan-delete-linked', responseText);
+          if ('ok' in bases && bases.nativeFailureDetail === 'delete-linked' && correctable('plan-delete-linked')) {
+            correct('plan-delete-linked', responseText);
             continue rounds;
           }
           if ('ok' in bases) break;
@@ -5825,16 +5734,16 @@ async function runReadBeforeWriteReview(params: {
           const resolved = resolveMove(move);
           if ('ok' in resolved) {
             if (resolved.nativeFailureDetail === 'create-target-exists') {
-              if (!correctable(round, 'plan-move-linked')) break;
-              correct(round, 'plan-move-linked', responseText);
+              if (!correctable('plan-move-linked')) break;
+              correct('plan-move-linked', responseText);
               continue rounds;
             }
             if (resolved.nativeFailureCode !== 'plan-scope-refused' && retried(resolved.nativeFailureCode)) continue rounds;
             break;
           }
           const bases = await moveBasesOf(move, resolved.base, step.updates);
-          if ('ok' in bases && bases.nativeFailureDetail === 'move-linked' && correctable(round, 'plan-move-linked')) {
-            correct(round, 'plan-move-linked', responseText);
+          if ('ok' in bases && bases.nativeFailureDetail === 'move-linked' && correctable('plan-move-linked')) {
+            correct('plan-move-linked', responseText);
             continue rounds;
           }
           if ('ok' in bases) break;
@@ -5844,9 +5753,9 @@ async function runReadBeforeWriteReview(params: {
 
     if (step.action === 'no_change' || (step.action === 'plan' && step.updates.length === 0 && !step.deletes?.length && !step.moves?.length)) {
       if (hadCandidates && queries.length === 0) {
-        if (lateCorrectable(round, 'candidate-search-required')) {
-          correct(round, 'candidate-search-required', responseText,
-            lateCorrectionText('candidate-search-required', undefined, rbw.maxRounds - round, p));
+        if (lateCorrectable('candidate-search-required')) {
+          correct('candidate-search-required', responseText,
+            lateCorrectionText('candidate-search-required', undefined, p));
           continue rounds;
         }
         return {
@@ -5896,9 +5805,9 @@ async function runReadBeforeWriteReview(params: {
 
     // Late: a plan before any search of this pass is answered with a correction (the write itself
     // would be refused below, as it always was).
-    if (late && queries.length === 0 && lateCorrectable(round, 'plan-search-required')) {
-      correct(round, 'plan-search-required', responseText,
-        lateCorrectionText('plan-search-required', undefined, rbw.maxRounds - round, p));
+    if (late && queries.length === 0 && lateCorrectable('plan-search-required')) {
+      correct('plan-search-required', responseText,
+        lateCorrectionText('plan-search-required', undefined, p));
       continue rounds;
     }
     // A late plan can only add to notes.
@@ -5908,15 +5817,15 @@ async function runReadBeforeWriteReview(params: {
         : nativePlanScopeRefusal(step.updates, dnaText);
       if (scope) return { ok: false, reason: scope.reason, revalidationCode: 'late-plan-scope-refused' };
       if (writesReservedTimeline(step.updates)) {
-        if (lateCorrectable(round, 'plan-timeline-reserved')) {
-          correct(round, 'plan-timeline-reserved', responseText, timelineReservedCorrectionText(rbw.maxRounds - round, false, p));
+        if (lateCorrectable('plan-timeline-reserved')) {
+          correct('plan-timeline-reserved', responseText, timelineReservedCorrectionText(false, p));
           continue rounds;
         }
         return { ok: false, reason: TIMELINE_RESERVED_REASON, revalidationCode: 'late-plan-timeline-reserved' };
       }
       if (pageDateUpdate(step.updates) >= 0) {
-        if (lateCorrectable(round, 'plan-frontmatter-date')) {
-          correct(round, 'plan-frontmatter-date', responseText);
+        if (lateCorrectable('plan-frontmatter-date')) {
+          correct('plan-frontmatter-date', responseText);
           continue rounds;
         }
         return {
@@ -5976,8 +5885,8 @@ async function runReadBeforeWriteReview(params: {
         }
         if (fault?.code === 'evidence-unread' && autoReadEvidence(round, responseText, fault.field, [...unreadRefs], cited)) continue rounds;
         if (fault) {
-          if (lateCorrectable(round, fault.code)) {
-            correct(round, fault.code, responseText, lateEvidenceCorrectionText(fault.code, fault.field, fault.refs, rbw.maxRounds - round, p));
+          if (lateCorrectable(fault.code)) {
+            correct(fault.code, responseText, lateEvidenceCorrectionText(fault.code, fault.field, fault.refs, p));
             continue rounds;
           }
           return {
@@ -5996,9 +5905,9 @@ async function runReadBeforeWriteReview(params: {
         const resolved = resolveBase(update);
         if (!('ok' in resolved)) continue;
         const code = resolved.lateFailureCode === 'late-plan-target-truncated' ? 'plan-target-truncated'
-          : resolved.lateFailureCode === 'late-plan-target-unread' && roomToRead(round) ? 'plan-target-unread' : null;
-        if (code && lateCorrectable(round, code)) {
-          correct(round, code, responseText, lateCorrectionText(code, undefined, rbw.maxRounds - round, p));
+          : resolved.lateFailureCode === 'late-plan-target-unread' ? 'plan-target-unread' : null;
+        if (code && lateCorrectable(code)) {
+          correct(code, responseText, lateCorrectionText(code, undefined, p));
           continue rounds;
         }
         break;
@@ -6015,13 +5924,13 @@ async function runReadBeforeWriteReview(params: {
       // replacement is a new decision, checked again in full, and its writes
       // are new operations. Nothing else is retried.
       const code = correctableWriteRefusal(refusal.value);
-      const corrected = code !== null && correctable(round, code);
+      const corrected = code !== null && correctable(code);
       if (coordinator.nativeRoundDiagnosticsEnabled) {
         coordinator.recordNativeReviewRoundDiagnostic(
           nativeWriteRefusalDiagnosticLine(round, refusal.value.okfyCode, refusal.value.okfyMessage, corrected));
       }
       if (corrected) {
-        correct(round, code, responseText, nativeWriteCorrectionText(refusal.value.okfyCode!, rbw.maxRounds - round, declaredTypes, p));
+        correct(code, responseText, nativeWriteCorrectionText(refusal.value.okfyCode!, declaredTypes, p));
         continue rounds;
       }
     }
@@ -6041,12 +5950,6 @@ async function runReadBeforeWriteReview(params: {
     };
   }
 
-  return {
-    ok: false,
-    ...(native ? { nativeFailureCode: 'lookup-limit' as const, nativeFailureDetail: 'max-rounds' as const } : {}),
-    ...lateCode('rounds-exhausted'),
-    reason: `Read-before-write ended after ${rbw.maxRounds} rounds without a valid plan or no_change`,
-  };
 }
 
 /**
@@ -6190,14 +6093,10 @@ export async function runMemoryReview(
     const result = await runReadBeforeWriteReview({
       coordinator,
       options,
-      // v1IdleReview: an idle pass has its own rounds and read calls; every other limit is the ordinary one.
-      // nativeReview.compaction: a pass that can fold its tail has its read-call cap per lookup.
-      rbw: withCompactionLimits(options.native ?? options.late, options.native?.idleReview && !options.native.pilotItinerary
-        ? { ...coordinator.config.readBeforeWrite, maxRounds: options.native.idleReview.maxRounds,
-            maxReadCalls: options.native.idleReview.maxReadCalls,
-            ...(options.native.idleReview.maxShowChars !== undefined
-              ? { maxShowChars: options.native.idleReview.maxShowChars } : {}) }
-        : coordinator.config.readBeforeWrite),
+      // v1IdleReview: an idle pass may read more of one page; every other limit is the ordinary one.
+      rbw: options.native?.idleReview?.maxShowChars !== undefined && !options.native.pilotItinerary
+        ? { ...coordinator.config.readBeforeWrite, maxShowChars: options.native.idleReview.maxShowChars }
+        : coordinator.config.readBeforeWrite,
       dnaText: dna.text,
       currentCore,
       currentGen,

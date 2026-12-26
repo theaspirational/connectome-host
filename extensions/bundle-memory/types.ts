@@ -27,10 +27,6 @@ export function resolvePilotZulip(value: unknown): PilotZulip | undefined {
 export interface ReadBeforeWriteConfig {
   /** Explicitly opt into mandatory Read-Before-Write Memory Review (default: false). */
   enabled?: boolean;
-  /** Maximum total private OKFy query/show calls per Review pass (default: 8, range: 1..16). */
-  maxReadCalls?: number;
-  /** Maximum Review model rounds per pass including lookup and final plan/no-change (default: 6, range: 2..12). */
-  maxRounds?: number;
   /** Maximum writable memory hits returned per `okfy_query` call (default: 5, range: 1..20). */
   maxQueryHits?: number;
   /** Token budget passed to `okfy_query` (default: 2000, range: 200..4000). */
@@ -43,8 +39,6 @@ export type ResolvedReadBeforeWriteConfig =
   | { enabled: false }
   | {
       enabled: true;
-      maxReadCalls: number;
-      maxRounds: number;
       maxQueryHits: number;
       maxQueryTokens: number;
       maxShowChars: number;
@@ -76,8 +70,8 @@ export interface NativeReviewConfig {
   /** Headroom held for the Host-owned Review suffix (default 2048; the measured suffix is used if larger). */
   suffixReserveTokens?: number;
   /**
-   * Headroom held for lookup results and their rounds (default: derived from
-   * the Read-Before-Write caps, see `defaultLookupReserveTokens`).
+   * Headroom held for lookup results (default: one search and one page read at the
+   * Read-Before-Write caps, see `defaultLookupReserveTokens`).
    */
   lookupReserveTokens?: number;
   /**
@@ -417,13 +411,10 @@ export interface NativeReviewConfig {
    * and the start before the prompt cache expires, cacheTtlMs) gets guidance and limits of its own.
    * Nobody waits for such a pass, so it may read and change more than the one that
    * starts at the full context. `instructions`: recipe guidance for such a pass only, sent after
-   * reviewInstructions under a header of its own (the same limits as reviewInstructions). `maxRounds` and
-   * `maxReadCalls`: its loop budget, from the readBeforeWrite value up to MAX_IDLE_REVIEW_ROUNDS and
-   * MAX_IDLE_REVIEW_READ_CALLS. `maxPlanUpdates`: how many updates its one plan may carry, from
+   * reviewInstructions under a header of its own (the same limits as reviewInstructions). `maxPlanUpdates`: how many updates its one plan may carry, from
    * ORDINARY_REVIEW_PLAN_UPDATES to MAX_IDLE_REVIEW_PLAN_UPDATES. `maxShowChars`: how much of one page such a
    * pass reads, from readBeforeWrite.maxShowChars up to MAX_IDLE_REVIEW_SHOW_CHARS (32000), so it can read
-   * a long page whole before it splits or rewrites it; the start holds room for it like for its rounds, and
-   * falls back to the ordinary read when the room cannot hold it. A field left out keeps the ordinary value;
+   * a long page whole before it splits or rewrites it. A field left out keeps the ordinary value;
    * an object with no field is refused. The start at the full context, the recovery of a held turn, an
    * explicit request and the late Review of a gap keep the ordinary guidance and limits. Nothing else
    * changes: when a pass starts, what it may write, how a create is checked. Absent: every pass as before.
@@ -662,8 +653,6 @@ export interface NativeReviewCompactionConfig {
    * with no further fold.
    */
   keepRecentRounds?: number;
-  /** Most folds in one pass (default 3). */
-  maxCompactions?: number;
   /** The summary's output allowance (default 2000). */
   summaryMaxTokens?: number;
   /**
@@ -679,14 +668,11 @@ export interface NativeReviewCompactionConfig {
 export interface ResolvedNativeReviewCompactionConfig {
   triggerFraction: number;
   keepRecentRounds: number;
-  maxCompactions: number;
   summaryMaxTokens: number;
   mode: 'model' | 'ledger';
 }
 
-/** nativeReview.v1IdleReview: the most its three limits may be set to. */
-export const MAX_IDLE_REVIEW_ROUNDS = 32;
-export const MAX_IDLE_REVIEW_READ_CALLS = 128;
+/** nativeReview.v1IdleReview: the most its limits may be set to. */
 export const MAX_IDLE_REVIEW_PLAN_UPDATES = 16;
 /** nativeReview.v1IdleReview.maxShowChars: the most of one page an idle pass may read (okfy_show's cap). */
 export const MAX_IDLE_REVIEW_SHOW_CHARS = 32_000;
@@ -694,8 +680,6 @@ export const MAX_IDLE_REVIEW_SHOW_CHARS = 32_000;
 /** nativeReview.v1IdleReview as a recipe writes it. */
 export interface IdleReviewConfig {
   instructions?: string;
-  maxRounds?: number;
-  maxReadCalls?: number;
   maxPlanUpdates?: number;
   maxShowChars?: number;
   quietAfterMs?: number;
@@ -704,13 +688,11 @@ export interface IdleReviewConfig {
   fold?: boolean;
 }
 
-/** nativeReview.v1IdleReview resolved: the three limits of an idle pass, and its guidance when given. */
+/** nativeReview.v1IdleReview resolved: the limits of an idle pass, and its guidance when given. */
 export interface ResolvedIdleReviewConfig {
   instructions?: string;
-  maxRounds: number;
-  maxReadCalls: number;
   maxPlanUpdates: number;
-  /** Set only when the recipe widens it; the start finds room for it (fitLookupLimits). */
+  /** Set only when the recipe widens it. */
   maxShowChars?: number;
   /** The quiet start (quietAfterMs set): how long nothing happened, how seldom it may start, and in which local hours. */
   quiet?: { afterMs: number; minIntervalMs: number; hours?: [number, number] };
@@ -927,10 +909,31 @@ export const DEFAULT_DNA_ALERT_KIND = 'bundle-dna-unavailable';
 /** Ops alert kind emitted while ordinary turns are paused (and its `-clear` when they resume). */
 export const DEFAULT_ROLLOVER_ALERT_KIND = 'bundle-rollover-blocked';
 
+/**
+ * Limits of a Review pass that were removed: the Review ceiling and the room a fold gives back bound a pass now.
+ * A recipe that still sets one starts as before; the value is not read (retiredLimitsOf names it to the operator).
+ */
+const RETIRED_LIMITS: ReadonlySet<string> = new Set([
+  'readBeforeWrite.maxReadCalls', 'readBeforeWrite.maxRounds',
+  'nativeReview.v1IdleReview.maxReadCalls', 'nativeReview.v1IdleReview.maxRounds',
+  'nativeReview.compaction.maxCompactions',
+]);
+const isRetiredLimit = (option: string): boolean => RETIRED_LIMITS.has(option);
+
+/** The removed limits a recipe's config still sets, by their full option names. */
+export function retiredLimitsOf(raw: Record<string, unknown>): string[] {
+  return [...RETIRED_LIMITS].filter((option) => {
+    let at: unknown = raw;
+    for (const part of option.split('.')) {
+      if (typeof at !== 'object' || at === null || Array.isArray(at)) return false;
+      at = (at as Record<string, unknown>)[part];
+    }
+    return at !== undefined;
+  });
+}
+
 const READ_BEFORE_WRITE_KEYS = new Set([
   'enabled',
-  'maxReadCalls',
-  'maxRounds',
   'maxQueryHits',
   'maxQueryTokens',
   'maxShowChars',
@@ -996,27 +999,13 @@ function resolveReadBeforeWriteConfig(raw: unknown): ResolvedReadBeforeWriteConf
   }
   const obj = raw as Record<string, unknown>;
   for (const key of Object.keys(obj)) {
-    if (!READ_BEFORE_WRITE_KEYS.has(key)) {
+    if (!READ_BEFORE_WRITE_KEYS.has(key) && !isRetiredLimit(`readBeforeWrite.${key}`)) {
       throw new Error(`bundle-memory readBeforeWrite does not accept unknown option "${key}"`);
     }
   }
   if (obj.enabled !== undefined && typeof obj.enabled !== 'boolean') {
     throw new Error('bundle-memory readBeforeWrite.enabled must be a boolean');
   }
-  const maxReadCalls = boundedSafeIntOption(
-    obj.maxReadCalls,
-    'readBeforeWrite.maxReadCalls',
-    DEFAULT_READ_BEFORE_WRITE_LIMITS.maxReadCalls,
-    1,
-    16,
-  );
-  const maxRounds = boundedSafeIntOption(
-    obj.maxRounds,
-    'readBeforeWrite.maxRounds',
-    DEFAULT_READ_BEFORE_WRITE_LIMITS.maxRounds,
-    2,
-    12,
-  );
   const maxQueryHits = boundedSafeIntOption(
     obj.maxQueryHits,
     'readBeforeWrite.maxQueryHits',
@@ -1043,8 +1032,6 @@ function resolveReadBeforeWriteConfig(raw: unknown): ResolvedReadBeforeWriteConf
   }
   return {
     enabled: true,
-    maxReadCalls,
-    maxRounds,
     maxQueryHits,
     maxQueryTokens,
     maxShowChars,
@@ -1118,17 +1105,16 @@ function percentFormRefusal(percentKey: string, value: unknown): string {
   return `was removed: write ${percentKey}${percent !== undefined ? `: ${percent}` : ''} (a whole percent of the context limit) instead`;
 }
 
-const IDLE_REVIEW_KEYS = new Set(['instructions', 'maxRounds', 'maxReadCalls', 'maxPlanUpdates', 'maxShowChars', 'quietAfterMs', 'quietMinIntervalMs', 'quietHours', 'fold']);
-const COMPACTION_KEYS = new Set(['enabled', 'triggerFraction', 'keepRecentRounds', 'maxCompactions', 'summaryMaxTokens', 'mode']);
+const IDLE_REVIEW_KEYS = new Set(['instructions', 'maxPlanUpdates', 'maxShowChars', 'quietAfterMs', 'quietMinIntervalMs', 'quietHours', 'fold']);
+const COMPACTION_KEYS = new Set(['enabled', 'triggerFraction', 'keepRecentRounds', 'summaryMaxTokens', 'mode']);
 
-/** nativeReview.compaction (see NativeReviewConfig). Undefined when absent or not enabled. */
+/** nativeReview.compaction (see NativeReviewConfig): on unless the recipe says `enabled: false` (then undefined). */
 function resolveNativeCompaction(raw: unknown): ResolvedNativeReviewCompactionConfig | undefined {
-  if (raw === undefined) return undefined;
   const name = 'bundle-memory nativeReview.compaction';
-  if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) throw new Error(`${name} must be a configuration object`);
-  const obj = raw as Record<string, unknown>;
+  if (raw !== undefined && (typeof raw !== 'object' || raw === null || Array.isArray(raw))) throw new Error(`${name} must be a configuration object`);
+  const obj = (raw ?? {}) as Record<string, unknown>;
   for (const key of Object.keys(obj)) {
-    if (!COMPACTION_KEYS.has(key)) throw new Error(`${name} does not accept unknown option "${key}"`);
+    if (!COMPACTION_KEYS.has(key) && !isRetiredLimit(`nativeReview.compaction.${key}`)) throw new Error(`${name} does not accept unknown option "${key}"`);
   }
   if (obj.enabled !== undefined && typeof obj.enabled !== 'boolean') throw new Error(`${name}.enabled must be a boolean`);
   let triggerFraction = 0.85;
@@ -1145,11 +1131,10 @@ function resolveNativeCompaction(raw: unknown): ResolvedNativeReviewCompactionCo
   const resolved: ResolvedNativeReviewCompactionConfig = {
     triggerFraction,
     keepRecentRounds: boundedSafeIntOption(obj.keepRecentRounds, 'nativeReview.compaction.keepRecentRounds', 2, 0, 8),
-    maxCompactions: boundedSafeIntOption(obj.maxCompactions, 'nativeReview.compaction.maxCompactions', 3, 1, 16),
     summaryMaxTokens: boundedSafeIntOption(obj.summaryMaxTokens, 'nativeReview.compaction.summaryMaxTokens', 2000, 256, 16_000),
     mode: obj.mode === 'ledger' ? 'ledger' : 'model',
   };
-  return obj.enabled === true ? resolved : undefined;
+  return obj.enabled === false ? undefined : resolved;
 }
 
 /** nativeReview.v1IdleReview (see NativeReviewConfig). Undefined when the option is not set. */
@@ -1167,11 +1152,11 @@ function resolveIdleReview(
   const obj = raw as Record<string, unknown>;
   const keys = Object.keys(obj);
   for (const key of keys) {
-    if (!IDLE_REVIEW_KEYS.has(key)) throw new Error(`${name} does not accept unknown option "${key}"`);
+    if (!IDLE_REVIEW_KEYS.has(key) && !isRetiredLimit(`nativeReview.v1IdleReview.${key}`)) throw new Error(`${name} does not accept unknown option "${key}"`);
   }
   // quietHours: null is the same as absent.
   if (!keys.some((key) => obj[key] !== undefined && !(key === 'quietHours' && obj[key] === null))) {
-    throw new Error(`${name} must set at least one of instructions, maxRounds, maxReadCalls, maxPlanUpdates, maxShowChars, quietAfterMs, fold`);
+    throw new Error(`${name} must set at least one of instructions, maxPlanUpdates, maxShowChars, quietAfterMs, fold`);
   }
   if (!v1AutoStart) throw new Error(`${name} requires v1AutoStart: true`);
   if (!readBeforeWrite.enabled) throw new Error(`${name} requires readBeforeWrite.enabled: true`);
@@ -1201,10 +1186,6 @@ function resolveIdleReview(
   const quiet = resolveQuietStart(obj, name);
   return {
     ...(instructions !== undefined ? { instructions } : {}),
-    maxRounds: boundedSafeIntOption(obj.maxRounds, 'nativeReview.v1IdleReview.maxRounds',
-      readBeforeWrite.maxRounds, readBeforeWrite.maxRounds, MAX_IDLE_REVIEW_ROUNDS),
-    maxReadCalls: boundedSafeIntOption(obj.maxReadCalls, 'nativeReview.v1IdleReview.maxReadCalls',
-      readBeforeWrite.maxReadCalls, readBeforeWrite.maxReadCalls, MAX_IDLE_REVIEW_READ_CALLS),
     maxPlanUpdates: boundedSafeIntOption(obj.maxPlanUpdates, 'nativeReview.v1IdleReview.maxPlanUpdates',
       ORDINARY_REVIEW_PLAN_UPDATES, ORDINARY_REVIEW_PLAN_UPDATES, MAX_IDLE_REVIEW_PLAN_UPDATES),
     ...(maxShowChars !== undefined && maxShowChars > readBeforeWrite.maxShowChars ? { maxShowChars } : {}),
