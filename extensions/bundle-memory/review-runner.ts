@@ -3181,7 +3181,6 @@ export function planIdleFoldTasks(
       // A page that cannot be read is not known to be past anything.
     }
   });
-  const expired = past.sort((a, b) => a.at - b.at || byId(a.page, b.page)).slice(0, IDLE_FOLD_TASK_EXPIRED_PAGES).map(({ page }) => page);
 
   let sizes: IdleFoldTaskPlan['sizes'];
   let sizesLast: string | undefined;
@@ -3213,6 +3212,9 @@ export function planIdleFoldTasks(
     oversized = over.slice(0, IDLE_FOLD_TASK_OVERSIZED_PAGES).map((c) => `- ${c.id}: ${c.bytes} bytes`);
     sizes = { total: notes.length, checked, oversized: over.length };
   }
+  // Not a page listed as oversized: the pass may change that one only by a split, which keeps its frontmatter (resolveSplit).
+  const expired = past.filter(({ page }) => !listed.includes(page.id)).sort((a, b) => a.at - b.at || byId(a.page, b.page))
+    .slice(0, IDLE_FOLD_TASK_EXPIRED_PAGES).map(({ page }) => page);
 
   const nextCursor: IdleScanCursor = {
     version: 1,
