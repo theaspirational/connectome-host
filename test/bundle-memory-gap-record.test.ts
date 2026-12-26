@@ -1,0 +1,79 @@
+/**
+ * nativeReview.v1TimelineFiles with v1IdleReview.fold: a Gap Review writes one timeline page for its gap and creates no
+ * other. It adds to topic pages that exist, up to maxNoteBytes, and leaves the rest in "for_notes" for Idle Review.
+ */
+import { afterEach, describe, expect, test } from 'bun:test';
+import { json, lookup, page, scene as open, type ReviewScene, type Scene } from './fixtures/review-pass.js';
+import { timelineFoldState, timelineNeedsNotes } from '../extensions/bundle-memory/timeline-file.js';
+
+const scenes: ReviewScene[] = [];
+const scene = (input?: Scene) => { const s = open(input); scenes.push(s); return s; };
+afterEach(() => { for (const s of scenes.splice(0)) s.close(); });
+
+const FACT = 'Ada, 16 December: the spare key is with Boris.';
+const NOTE = 'notes/meetings';
+const NOW = 'We meet on Fridays (since 20 December).';
+const pages = { [NOTE]: page(NOW) };
+const final = (over: Record<string, unknown>) =>
+  json({ summary: 'Meeting day.', candidates: ['day'], handoff: 'Decided: Thursdays.\nFor core: ask Ada first.', idle_work: false, ...over });
+const add = (addition: string) => ({ path: NOTE, mode: 'update', patch: [{ old: NOW, new: `${NOW}\n${addition}` }] });
+
+describe('a Gap Review writes one timeline page and no other new page', () => {
+  test('a new page is refused, with where its text goes; then one page for the gap, unfolded whatever idle_work says', async () => {
+    const s = scene({ pages });
+    const dated = final({ action: 'plan', updates: [{ path: 'notes/keys-2026-12-16', mode: 'create', content: page(FACT) }] });
+    const { result, said } = await s.run('gap', [lookup(['key'], [NOTE]), dated, final({ action: 'no_change', for_notes: FACT })]);
+    expect(said[2]).toContain('the plan creates notes/keys-2026-12-16, and a Gap Review creates no page');
+    expect(result).toMatchObject({ ok: true, lateCorrection: 'plan-scope-refused', confirmedWrites: { notesCreated: 1, notesUpdated: 0 } });
+    expect(s.git('ls-files', 'notes').split('\n')).toEqual([`${NOTE}.md`, `${s.timeline()[0]}.md`]);
+    const text = s.text(s.timeline()[0]!)!;
+    expect(text).toContain(`For core: ask Ada first.\n\nFor notes:\n${FACT}\n`);
+    expect([timelineFoldState(text), timelineNeedsNotes(text)]).toEqual(['unfolded', true]);
+    expect(result.ok && result.handoff).not.toContain('Boris');
+  });
+
+  test('an older page is added to, its newer statement kept; a patch that drops a word of it is refused', async () => {
+    const s = scene({ pages });
+    const drops = final({ action: 'plan', updates: [{ path: NOTE, mode: 'update', patch: [{ old: 'Fridays', new: 'Thursdays' }] }] });
+    const { result, said } = await s.run('gap', [lookup(['day'], [NOTE]), drops,
+      final({ action: 'plan', updates: [add('On 16 December it was still Thursdays.')], for_notes: FACT })]);
+    expect(said[2]).toContain('a Gap Review only adds');
+    expect(result).toMatchObject({ ok: true, confirmedWrites: { notesCreated: 1, notesUpdated: 1 } });
+    expect(s.text(NOTE)).toContain(`${NOW}\nOn 16 December it was still Thursdays.`);
+    expect(s.text(s.timeline()[0]!)).toContain(`For notes:\n${FACT}`);
+  });
+
+  test('an addition that takes a page over maxNoteBytes is refused, and its text goes into for_notes', async () => {
+    const s = scene({ pages: { [NOTE]: page(`${NOW}\n${'x'.repeat(900)}`) }, nativeReview: { maxNoteBytes: 1024 } });
+    const long = 'It was Thursdays then. '.repeat(10);
+    const { result, said } = await s.run('gap', [lookup(['day'], [NOTE]), final({ action: 'plan', updates: [add(long)] }),
+      final({ action: 'no_change', for_notes: `notes/meetings: ${long}` })]);
+    expect(said[0]).toContain('A page holds at most 1024 bytes');
+    expect(said[2]).toMatch(/the plan makes notes\/meetings 1\d\d\d bytes long, over 1024 \(UTF-8\): leave that page as it is and put the addition into "for_notes"/);
+    expect(result).toMatchObject({ ok: true, lateCorrection: 'plan-note-too-large' });
+    expect(s.text(NOTE)).not.toContain('Thursdays');
+    expect(s.text(s.timeline()[0]!)).toContain(long.trim());
+  });
+
+  test('its instructions name no new page', async () => {
+    const s = scene();
+    const { said } = await s.run('gap', [final({ action: 'no_change', candidates: [] })]);
+    expect(said[0]).toContain('"for_notes", a text field of your final decision');
+    expect(said[0]).not.toMatch(/"mode":"create"|or create a page|dna-proposals|a new page might duplicate|\{[a-zA-Z]+\}/);
+    expect(timelineFoldState(s.text(s.timeline()[0]!)!)).toBe('folded');
+  });
+});
+
+test('without fold, and on a retry of a gap whose page stands, a Gap Review writes topic pages as before', async () => {
+  const topic = [lookup(['key'], ['notes/keys']), final({ action: 'plan', idle_work: undefined, updates: [{ path: 'notes/keys', mode: 'create', content: page(FACT) }] })];
+  const off = scene({ nativeReview: { v1IdleReview: { fold: false }, maxNoteBytes: 1024 } });
+  const bare = await off.run('gap', [...topic]);
+  expect(bare.said[0]).toContain('or create a page');
+  expect(bare.said[0]).not.toMatch(/for_notes|1024/);
+  expect(bare.result).toMatchObject({ ok: true, confirmedWrites: { notesCreated: 2 } });
+  const s = scene();
+  await s.run('gap', [final({ action: 'no_change', candidates: [], incomplete: true })]);
+  const [kept] = s.timeline();
+  expect((await s.run('gap', [...topic])).result).toMatchObject({ ok: true, timelinePageKept: kept, confirmedWrites: { notesCreated: 1 } });
+  expect(s.text('notes/keys')).toContain('Boris');
+});

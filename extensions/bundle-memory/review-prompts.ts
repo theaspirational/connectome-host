@@ -74,6 +74,12 @@ const CORRECTION_WHY: Readonly<Record<string, string>> = {
   'plan-core-only':
     'the plan writes {page}, and a Pressure Review changes core pages only: put what that page should say into "for_notes" of ' +
     'your final decision',
+  'plan-gap-create':
+    'the plan creates {page}, and a Gap Review creates no page: add to a page that exists, or put the text into "for_notes" ' +
+    'of your final decision',
+  'plan-gap-note-too-large':
+    'the plan makes {page} {bytes} bytes long, over {maxNoteBytes} (UTF-8): leave that page as it is and put the addition into ' +
+    '"for_notes" of your final decision, with the page it belongs to',
   'plan-patch-absent':
     'patch[{index}] of {page} names "old" text that is not in the page: copy it exactly as the page has it, line breaks ' +
     'included, or ask for the page with "shows"',
@@ -177,6 +183,13 @@ const specs: Record<string, ReviewPromptSpec> = {
       'No search is required in this Review.',
     required: ['"lookup"'],
   },
+  // A Gap Review whose record takes what would be a new page (gap.record).
+  protocolStep2Gap: {
+    text: 'Step 2. Search your notes for each candidate: {"action":"lookup","candidates":["..."],"queries":[{"text":"..."}],"shows":["notes/..."]}. ' +
+      'A search may not match every form of a word: also try other forms. Open in full every page you may change.',
+    required: ['"lookup"'],
+  },
+  protocolCreateNone: { text: 'This Review creates no page.' },
   protocolCreate: { text: 'For a new page use "mode":"create" and "baseSha256":"absent".' },
   protocolUpdateLimitOne: { text: 'At most one update' },
   protocolUpdateLimit: { text: 'At most {maxUpdates} updates, each to a different path', vars: ['maxUpdates'] },
@@ -652,6 +665,24 @@ const specs: Record<string, ReviewPromptSpec> = {
     text: '- Notes: add what is still worth knowing. On an existing page keep its present text word for word and add beside it, ' +
       'dated with the stretch\'s own dates (a "patch" whose "new" holds its "old" text and your addition); or create a page. Never replace a newer statement. If the stretch contradicts a ' +
       'page, leave the page as it is and say so in the record.',
+  },
+  // nativeReview.v1TimelineFiles with v1IdleReview.fold, in place of gap.appendOnly: one timeline page for the gap, no new page.
+  'gap.record': {
+    text: '- Notes: this Review creates no page. Add what is still worth knowing to the topic page it belongs to, if there is ' +
+      'one: keep the page\'s present text word for word and add beside it, dated with the stretch\'s own dates (a "patch" ' +
+      'whose "new" holds its "old" text and your addition). Never replace a newer statement. If the stretch contradicts a ' +
+      'page, leave the page as it is and say so in the record.\n' +
+      '- What has no topic page yet goes into "for_notes", a text field of your final decision ("no_change" or "plan"): ' +
+      'each fact, who said it and when, and the page it belongs to if you know it. Never leave a fact out to keep the field ' +
+      'short. The host keeps it on the timeline page of the stretch, and Idle Review carries it into the topic pages. Leave ' +
+      'the field out when there is nothing for it.',
+    required: ['"for_notes"'],
+  },
+  'gap.noteSize': {
+    text: '- A page holds at most {maxNoteBytes} bytes (UTF-8). When an addition would take a page over that, leave the page ' +
+      'as it is and put the addition into "for_notes".',
+    vars: ['maxNoteBytes'],
+    required: ['"for_notes"'],
   },
   'gap.source': {
     text: '- The host shortened the source. Never guess what was cut. To read a cut part, send a lookup with ' +

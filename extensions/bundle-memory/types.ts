@@ -442,8 +442,9 @@ export interface NativeReviewConfig {
    * With `fold`, a Pressure Review changes core only: what the topic pages should say comes in the decision's
    * `"for_notes"`, which the Host keeps on that pass's timeline page (under "For notes:", with `needs_notes: true` in
    * its frontmatter) and not in the record that opens the next window. Such a page stays unfolded, and the pass needs
-   * no search before it decides. Where the pass's page cannot be written (no date, or it stands already), a Pressure
-   * Review writes topic pages as without `fold`.
+   * no search before it decides. A Gap Review creates no page either: it adds to topic pages that exist, each up to
+   * maxNoteBytes, and leaves the rest in `"for_notes"` the same way. Where the pass's page cannot be written (no date,
+   * or it stands already), either writes topic pages as without `fold`.
    */
   v1IdleReview?: IdleReviewConfig;
   /**

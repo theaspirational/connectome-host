@@ -2870,7 +2870,7 @@ export const IDLE_REVIEW_GUIDANCE_HEADER = DEFAULT_REVIEW_PROMPTS.text('idleGuid
  * prompt (which follows it with the quoted transcript) and the native Review
  * suffix (which follows it with the eligible span of the conversation above).
  * Recipe keys: prompts.protocol and the texts it places (protocolStep2, protocolStep2Core, protocolStep2Pressure,
- * protocolCreate, protocolUpdateLimitOne, protocolUpdateLimit, fieldLimits), then pressureRecord and the two guidance headers.
+ * protocolStep2Gap, protocolCreate, protocolCreateNone, protocolUpdateLimitOne, protocolUpdateLimit, fieldLimits), then pressureRecord and the two guidance headers.
  * `record`: a pass whose timeline record takes what the topic pages should say ("for_notes").
  */
 export function readBeforeWriteProtocolLines(
@@ -2881,14 +2881,14 @@ export function readBeforeWriteProtocolLines(
   nativeCore = false,
   idleInstructions?: string,
   p: ReviewPrompts = DEFAULT_REVIEW_PROMPTS,
-  record?: 'pressure',
+  record?: 'pressure' | 'gap',
 ): string[] {
   return [
     ...p.paragraphs('protocol', {
       generationTag,
-      step2: p.text(record === 'pressure' ? 'protocolStep2Pressure' : nativeCore ? 'protocolStep2Core' : 'protocolStep2'),
+      step2: p.text(record === 'pressure' ? 'protocolStep2Pressure' : record === 'gap' ? 'protocolStep2Gap' : nativeCore ? 'protocolStep2Core' : 'protocolStep2'),
       examplePath: record === 'pressure' ? 'core/example' : 'notes/example',
-      create: p.text('protocolCreate'),
+      create: p.text(record === 'gap' ? 'protocolCreateNone' : 'protocolCreate'),
       dnaProposals: record ? '"for_notes"' : 'notes/dna-proposals/',
       updateLimit: maxPlanUpdates === 1 ? p.text('protocolUpdateLimitOne') : p.text('protocolUpdateLimit', { maxUpdates: maxPlanUpdates }),
       fieldLimits: readBeforeWriteFieldLimitsLine(p),
@@ -2917,13 +2917,15 @@ export const LATE_PRIVACY_LINE = DEFAULT_REVIEW_PROMPTS.text('gap.privacy');
 
 export const LATE_REVIEW_LINES: readonly string[] = lateReviewLines();
 
-export function lateReviewLines(p: ReviewPrompts = DEFAULT_REVIEW_PROMPTS): readonly string[] {
+/** `record`: the pass's timeline record takes what would be a new page ("for_notes"), and pages keep to `maxNoteBytes`. */
+export function lateReviewLines(p: ReviewPrompts = DEFAULT_REVIEW_PROMPTS, record?: { maxNoteBytes?: number }): readonly string[] {
   // In the order of the Gap Review text: what it is, what memory holds, notes, evidence, core, the record, the
   // shortened source, IDs and privacy.
   return [
     p.text('gap.intro'),
     p.text('gap.history'),
-    p.text('gap.appendOnly'),
+    p.text(record ? 'gap.record' : 'gap.appendOnly'),
+    ...(record?.maxNoteBytes !== undefined ? [p.text('gap.noteSize', { maxNoteBytes: record.maxNoteBytes })] : []),
     p.text('gap.evidence', { maxRows: MAX_RBW_EVIDENCE_ROWS }),
     p.text('gap.planScope', { maxUpdates: MAX_NATIVE_PLAN_UPDATES }),
     p.text('gap.handoff'),
@@ -3700,8 +3702,46 @@ async function runReadBeforeWriteReview(params: {
   };
   // v1IdleReview: an idle pass's own plan size (its rounds and read calls are already in `rbw`).
   const planLimit = native?.idleReview && !native.pilotItinerary ? native.idleReview.maxPlanUpdates : MAX_NATIVE_PLAN_UPDATES;
-  // Ordinary and idle passes only: a late pass is append-only, and the pilot itinerary keeps its own rules.
-  const maxNoteBytes = native && !native.pilotItinerary ? coordinator.config.nativeReview.maxNoteBytes : undefined;
+  // v1IdleReview.fold: a native or late pass that writes its own timeline record says in `"idle_work"` whether it
+  // leaves work for Idle (prompt keys idleWork, gap.idleWork; timelineRecordNeedsFold).
+  const idleWorkAvailable = coordinator.config.nativeReview.v1IdleReview?.fold === true && options.timelineFile !== undefined
+    && (late !== undefined || (native !== undefined && !native.pilotItinerary));
+  // nativeReview.v1TimelineFiles: the stretch the pass's timeline page is of, or why it has none.
+  const timelineStretch = (): TimelineSource | TimelinePageMissingReason => {
+    const through = options.writeOrigin?.throughSequence ?? maxSafeSequence;
+    const from = options.writeOrigin?.fromSequence ?? reviewableMessages[0]?.sequence;
+    // Never substitute an interior row's time or identity for a missing boundary.
+    const start = options.messages.find(m => m.sequence === from);
+    const end = options.messages.find(m => m.sequence === through);
+    if (!start || !end || start.sequence > end.sequence) return 'source-period-unavailable';
+    const sourceRow = (m: StoredMessage): TimelineSourceRow | null => {
+      const at: unknown = m.timestamp;
+      const date = at instanceof Date ? at : typeof at === 'string' || typeof at === 'number' ? new Date(at) : null;
+      return date && Number.isFinite(date.getTime()) ? { sequence: m.sequence, id: String(m.id), at: date } : null;
+    };
+    const first = sourceRow(start);
+    const last = sourceRow(end);
+    if (!first || !last) return first ? 'invalid-end' : last ? 'invalid-start' : 'invalid-start-and-end';
+    return { session: options.timelineFile!.session, branch: options.timelineFile!.branch, first, last };
+  };
+  // A Pressure or Gap Review whose timeline page will be written and stays with Idle until it is folded: it leaves on that
+  // page what the topic pages should say ("for_notes"). The first changes core only; the second adds to topic pages that
+  // exist and creates none. Where that page has no date, stands already from an earlier attempt, or cannot be looked for,
+  // the pass writes topic pages itself, as every other pass does.
+  const recordTakesNotes = (): boolean => {
+    if (!idleWorkAvailable) return false;
+    const stretch = timelineStretch();
+    try {
+      return typeof stretch !== 'string' &&
+        timelineSourceIds(stretch).every((id) => coordinator.store.conceptFileDigest(id) === 'absent');
+    } catch {
+      return false;
+    }
+  };
+  const pressureRecord = native !== undefined && options.writeOrigin?.trigger === 'context-full' && recordTakesNotes();
+  const gapRecord = late !== undefined && recordTakesNotes();
+  // Not for a late pass with no record to put the rest on (it only adds), nor for the pilot itinerary.
+  const maxNoteBytes = (native && !native.pilotItinerary) || gapRecord ? coordinator.config.nativeReview.maxNoteBytes : undefined;
   // An idle pass whose OKFy deletes (okfy_reorganize action "delete" and okfy_links): its plan may delete,
   // merge into or split out of a notes/ page. Asked once; no answer is "no".
   let deleteAvailable = false;
@@ -3738,42 +3778,6 @@ async function runReadBeforeWriteReview(params: {
   // publishes a whole plan or nothing of it.
   const toSplit = new Set(idleFoldPlan?.listed ?? []);
   const splitAtomic = Boolean(coordinator.reviewMemory?.publications);
-  // v1IdleReview.fold: a native or late pass that writes its own timeline record says in `"idle_work"` whether it
-  // leaves work for Idle (prompt keys idleWork, gap.idleWork; timelineRecordNeedsFold).
-  const idleWorkAvailable = coordinator.config.nativeReview.v1IdleReview?.fold === true && options.timelineFile !== undefined
-    && (late !== undefined || (native !== undefined && !native.pilotItinerary));
-  // nativeReview.v1TimelineFiles: the stretch the pass's timeline page is of, or why it has none.
-  const timelineStretch = (): TimelineSource | TimelinePageMissingReason => {
-    const through = options.writeOrigin?.throughSequence ?? maxSafeSequence;
-    const from = options.writeOrigin?.fromSequence ?? reviewableMessages[0]?.sequence;
-    // Never substitute an interior row's time or identity for a missing boundary.
-    const start = options.messages.find(m => m.sequence === from);
-    const end = options.messages.find(m => m.sequence === through);
-    if (!start || !end || start.sequence > end.sequence) return 'source-period-unavailable';
-    const sourceRow = (m: StoredMessage): TimelineSourceRow | null => {
-      const at: unknown = m.timestamp;
-      const date = at instanceof Date ? at : typeof at === 'string' || typeof at === 'number' ? new Date(at) : null;
-      return date && Number.isFinite(date.getTime()) ? { sequence: m.sequence, id: String(m.id), at: date } : null;
-    };
-    const first = sourceRow(start);
-    const last = sourceRow(end);
-    if (!first || !last) return first ? 'invalid-end' : last ? 'invalid-start' : 'invalid-start-and-end';
-    return { session: options.timelineFile!.session, branch: options.timelineFile!.branch, first, last };
-  };
-  // A Pressure Review whose timeline page will be written and stays with Idle until it is folded: it changes core only
-  // and leaves on that page what the topic pages should say ("for_notes"). Where that page has no date, stands already
-  // from an earlier attempt, or cannot be looked for, the pass writes topic pages itself, as every other pass does.
-  const recordTakesNotes = (): boolean => {
-    if (!idleWorkAvailable) return false;
-    const stretch = timelineStretch();
-    try {
-      return typeof stretch !== 'string' &&
-        timelineSourceIds(stretch).every((id) => coordinator.store.conceptFileDigest(id) === 'absent');
-    } catch {
-      return false;
-    }
-  };
-  const pressureRecord = native !== undefined && options.writeOrigin?.trigger === 'context-full' && recordTakesNotes();
   // Ordinary and idle native passes: a lookup may list branches of the bundle as trees ("tree").
   const treeAvailable = native !== undefined && !native.pilotItinerary;
   // Late: the fixed label of a failure that has no revalidation code (nothing for any other pass).
@@ -3794,7 +3798,7 @@ async function runReadBeforeWriteReview(params: {
     // for an ordinary Review. Only the late protocol describes its source and later-decision check.
     : readBeforeWriteProtocolLines(currentGen.tag, rbw, late ? undefined : coordinator.config.reviewInstructions,
         native || late ? planLimit : 1, native !== undefined, native?.idleReview?.instructions, p,
-        pressureRecord ? 'pressure' : undefined);
+        pressureRecord ? 'pressure' : gapRecord ? 'gap' : undefined);
 
   const initialPrompt = native
     ? buildNativeReviewSuffix({
@@ -3830,7 +3834,7 @@ async function runReadBeforeWriteReview(params: {
     : late
       ? [
           ...protocolLines,
-          ...lateReviewLines(p),
+          ...lateReviewLines(p, gapRecord ? { ...(maxNoteBytes !== undefined ? { maxNoteBytes } : {}) } : undefined),
           ...(idleWorkAvailable ? [p.text('gap.idleWork')] : []),
           nativeContentFormatLine(declaredTypes, p),
           '',
@@ -4725,9 +4729,11 @@ async function runReadBeforeWriteReview(params: {
   // The pages this kind of pass leaves to its record. Asked before anything else of a plan: a page it may not write
   // needs no read and no better patch first.
   const leftToRecord = (updates: readonly ReadBeforeWriteUpdate[]): MemoryReviewFailure | null => {
-    const note = pressureRecord ? updates.find((update) => !update.path.startsWith('core/')) : undefined;
-    return note ? scopeRefused('path-outside-scope', 'A Pressure Review leaves topic pages to its timeline record',
-      { code: 'plan-scope-refused', key: 'plan-core-only', vars: { page: note.path } }) : null;
+    const note = pressureRecord ? updates.find((update) => !update.path.startsWith('core/'))
+      : gapRecord ? updates.find((update) => update.mode === 'create') : undefined;
+    return note ? scopeRefused('path-outside-scope',
+      `A ${pressureRecord ? 'Pressure' : 'Gap'} Review leaves ${pressureRecord ? 'topic' : 'new'} pages to its timeline record`,
+      { code: 'plan-scope-refused', key: pressureRecord ? 'plan-core-only' : 'plan-gap-create', vars: { page: note.path } }) : null;
   };
   // Every check of a plan's own text, for every kind of pass and in one order, before anything of it is written: what
   // may be written and folded, the sizes, the dates, the structure. Null: nothing to refuse.
@@ -4754,8 +4760,8 @@ async function runReadBeforeWriteReview(params: {
     });
     if (oversized >= 0) {
       return scopeRefused('note-too-large',
-        `Native Review refused plan: a notes/ or core/ update is over ${maxNoteBytes} bytes and does not shrink its page`,
-        { code: 'plan-note-too-large', vars: { page: updates[oversized]!.path, bytes: noteBytes(updates[oversized]!.content), maxNoteBytes: maxNoteBytes! } });
+        `Memory Review refused plan: a notes/ or core/ update is over ${maxNoteBytes} bytes and does not shrink its page`,
+        { code: 'plan-note-too-large', ...(late ? { key: 'plan-gap-note-too-large' } : {}), vars: { page: updates[oversized]!.path, bytes: noteBytes(updates[oversized]!.content), maxNoteBytes: maxNoteBytes! } });
     }
     const dated = pageDateRefused(updates);
     if (dated) return dated;
@@ -5258,7 +5264,7 @@ async function runReadBeforeWriteReview(params: {
           ...(deleteAvailable ? { deletes: true } : {}), ...(moveAvailable ? { moves: true } : {}),
           ...(foldAvailable ? { folds: true } : {}),
           ...(idleWorkAvailable ? { idleWork: true } : {}),
-          ...(pressureRecord ? { forNotes: true } : {}),
+          ...(pressureRecord || gapRecord ? { forNotes: true } : {}),
           ...(toSplit.size > 0 && splitAtomic ? { split: true } : {}),
           ...(treeAvailable ? { tree: true } : {}) });
     } catch (err) {
