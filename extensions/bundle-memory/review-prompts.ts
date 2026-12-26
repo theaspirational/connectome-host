@@ -85,6 +85,8 @@ const CORRECTION_WHY: Readonly<Record<string, string>> = {
   'plan-gap-note-too-large':
     'the plan makes {page} {bytes} bytes long, over {maxNoteBytes} (UTF-8): leave that page as it is and put the addition into ' +
     '"for_notes" of your final decision, with the page it belongs to',
+  'plan-step1-core-only': 'the plan writes {page}, and this step writes pages under core/ only: put what it says into the timeline ' +
+    'record and set "idle_work" to true',
   'plan-patch-absent':
     'patch[{index}] of {page} names "old" text that is not in the page: copy it exactly as the page has it, line breaks ' +
     'included, or ask for the page with "shows"',
@@ -201,6 +203,12 @@ const specs: Record<string, ReviewPromptSpec> = {
   },
   protocolCreateNone: { text: 'This Review creates no page.' },
   protocolCreate: { text: 'For a new page use "mode":"create" and "baseSha256":"absent".' },
+  // Step 1 of an Idle Review (v1IdleReview.fold), which changes no notes.
+  protocolStep2Record: {
+    text: 'Step 2. You need no search: this pass does not change notes. Compare each rule and correction with the core pages in ' +
+      'your context. To read a page, send {"action":"lookup","candidates":["..."],"queries":[],"shows":["core/..."]}.',
+    required: ['"lookup"'],
+  },
   protocolUpdateLimitOne: { text: 'At most one update' },
   protocolUpdateLimit: { text: 'At most {maxUpdates} updates, each to a different path', vars: ['maxUpdates'] },
   fieldLimits: {
@@ -546,7 +554,27 @@ const specs: Record<string, ReviewPromptSpec> = {
     vars: ['maxUpdates'],
     required: ['"mode":"move"', '"destination"'],
   },
-  // v1IdleReview.fold, an idle pass that writes timeline pages (v1TimelineFiles): folding them into topic pages.
+  // v1IdleReview.fold: an Idle Review is two passes, one that records the stretch and one that tidies the notes.
+  idleStep1: {
+    text: 'This is step 1 of an Idle Review: record the stretch. A plan may change pages under core/ only, and only for a ' +
+      'standing rule or a correction of one. Step 2 follows this pass and files facts in your notes. So put every fact worth a ' +
+      'note, and any suggestion on dna/, into the timeline record. Always add "idle_work" to your final decision: true when the record holds something to ' +
+      'file in notes, false when it does not. The host reads this key, not the words of the record.',
+    required: ['"idle_work"'],
+  },
+  idleStep2: {
+    text: 'This is step 2 of an Idle Review: tidy your notes. There is nothing new to review: step 1 has recorded the ' +
+      'conversation above. Use it only to get a fact right. Your candidates are what the host task list below asks for. If ' +
+      'none of it needs a change now, reply with "no_change" and say why in "summary".',
+  },
+  // The record that step 1 has just written (or the last one, after a restart), where it is still open.
+  idleFoldRecord: {
+    text: 'The record of the last stretch you reviewed is {page}. Its facts are not in your notes yet: read it, carry them ' +
+      'into topic pages, and fold it in the same plan.',
+    vars: ['page'],
+    required: ['{page}'],
+  },
+  // v1IdleReview.fold, step 2 of an Idle Review: folding timeline records into topic pages.
   idleFold: {
     text: 'This idle pass also folds the timeline: a plan may carry "folded":["notes/timeline/..."], at most {maxFolded} timeline records ' +
       'whose content this plan has carried into topic pages. For each one: read it in full with "shows" in this pass; carry what still ' +
@@ -559,7 +587,7 @@ const specs: Record<string, ReviewPromptSpec> = {
     vars: ['maxFolded'],
     required: ['"folded"'],
   },
-  // v1IdleReview.fold: the lead of the Host's task list at the start of an idle pass, then its two parts.
+  // v1IdleReview.fold: the lead of the Host's task list at the start of step 2, then its parts.
   idleFoldTasks: {
     text: 'Host task list for this idle pass, unfinished work first (the Host\'s own list from the bundle, not memory). ' +
       'Work through it before anything else, as far as this pass allows:',

@@ -449,6 +449,22 @@ describe('nativeReview.compaction: an early crossing', () => {
     for (const tail of sent) expect(sentTokens(tail)).toBeLessThanOrEqual(ceiling);
   });
 
+  test('an idle pass reads a long page up to its own amount, and up to the ordinary one where that has no room', async () => {
+    const long = 'x'.repeat(40_000);
+    for (const [room, asked, kept] of [[20_000, [32_000], 32_000], [6_000, [32_000, 8_000], 8_000]] as const) {
+      const s = setup();
+      const caps: number[] = [];
+      s.fake.memory.show = async (id, o) => {
+        caps.push(o!.maxChars!);
+        return { id, exists: true, content: long.slice(0, o!.maxChars), sha256: digest(long), truncated: true };
+      };
+      const { send, sent } = scripted([show('notes/a'), noChange]);
+      await run(s, { ...early(send, await firstRequestTokens() + OUTPUT + room), idleReview: { maxPlanUpdates: 4, maxShowChars: 32_000 } });
+      expect(caps).toEqual([...asked]);
+      expect(/x{100,}/.exec(JSON.stringify(sent[1]))![0]).toHaveLength(kept);
+    }
+  });
+
   test('a page that has no room beside a fold either is not promised for later', async () => {
     const ceiling = await firstRequestTokens() + OUTPUT + 3_000;
     const { send, sent } = scripted([show('notes/a'), show('notes/a'), noChange]);

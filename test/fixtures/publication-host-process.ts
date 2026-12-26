@@ -212,15 +212,33 @@ passes.startReviewPass = (mode, ctx, ...rest) => startReviewPass(mode, untimed =
     };
   },
 }) }, ...rest);
-/** The model of one Review pass: it reads each page it will write, then plans from what it was shown. No updates: nothing durable. */
-function script(updates: Update[], skipped?: { page: string; reason: string }) {
+/** v1IdleReview.fold: an idle Review records first, and its second pass makes the changes (`updates`). */
+const TWO_STEPS = (JSON.parse(process.env.PUBLICATION_HOST_NATIVE ?? '{}') as { v1IdleReview?: { fold?: boolean } }).v1IdleReview?.fold === true;
+/** The page of the last record, as step 2 is told it. */
+const lastRecord = (req: ProviderRequest) => /The record of the last stretch you reviewed is (notes\/timeline\/[a-z0-9/-]+)\./.exec(JSON.stringify(req.messages))?.[1];
+/**
+ * The model of one Review: it reads each page it will write, then plans from what it was shown. No updates: nothing durable.
+ * In two steps, `folds`: step 1 leaves its record open, and the first update links to it and folds it. `fault`: a file that
+ * step 2 writes as it begins (World.arm), so that the fault meets its plan and not the one of step 1. `step2`: that step alone.
+ */
+function script(updates: Update[], skipped?: { page: string; reason: string }, more: { folds?: boolean; fault?: { file: string; body: string }; step2?: boolean } = {}) {
+  if (TWO_STEPS && !more.step2) {
+    adapter.reviewReplies.push(() => [{ type: 'text', text: JSON.stringify({ action: 'no_change', summary: 'Nothing durable.', candidates: [],
+      idle_work: more.folds === true }) }]);
+  }
+  if (TWO_STEPS && updates.length === 0) return;
   if (updates.length === 0) {
     adapter.reviewReplies.push(() => [{ type: 'text', text: JSON.stringify({ action: 'no_change', summary: 'Nothing durable.', candidates: [] }) }]);
     return;
   }
+  let folded: string[] = [];
   adapter.reviewReplies.push(
-    () => [{ type: 'text', text: JSON.stringify({ action: 'lookup', summary: 'read', candidates: ['fictional'],
-      queries: [{ text: 'fictional harbor' }], shows: updates.flatMap(u => 'destination' in u ? [u.path, u.destination] : [u.path]) }) }],
+    req => {
+      if (more.fault) writeFileSync(more.fault.file, more.fault.body);
+      if (more.folds) folded = [lastRecord(req)!];
+      return [{ type: 'text', text: JSON.stringify({ action: 'lookup', summary: 'read', candidates: ['fictional'],
+        queries: [{ text: 'fictional harbor' }], shows: [...updates.flatMap(u => 'destination' in u ? [u.path, u.destination] : [u.path]), ...folded] }) }];
+    },
     req => {
       const texts = req.messages.flatMap(m => Array.isArray(m.content) ? m.content : [])
         .map(b => b && typeof b === 'object' && 'text' in b ? String((b as { text: unknown }).text) : '');
@@ -229,8 +247,9 @@ function script(updates: Update[], skipped?: { page: string; reason: string }) {
       return [{ type: 'text', text: JSON.stringify({ action: 'plan', summary: 'write', candidates: ['fictional'], updates: updates.map(u => {
         const shown = shows.find(s => s.id === u.path)!;
         if ('destination' in u) return { ...u, mode: 'move', baseSha256: shown.sha256 };
-        return shown.exists ? { ...u, mode: 'update', baseSha256: shown.sha256 } : { ...u, mode: 'create', baseSha256: 'absent' };
-      }), ...(skipped ? { split_skipped: skipped } : {}) }) }];
+        const content = u === updates[0] ? [u.content, ...folded.map(id => `\nSource: [Record](/${id}.md)\n`)].join('') : u.content;
+        return shown.exists ? { ...u, content, mode: 'update', baseSha256: shown.sha256 } : { ...u, content, mode: 'create', baseSha256: 'absent' };
+      }), ...(folded.length > 0 ? { folded } : {}), ...(skipped ? { split_skipped: skipped } : {}) }) }];
     },
   );
 }
@@ -242,6 +261,7 @@ const observe = () => {
     pid: process.pid, outcomes, notices, reviews: adapter.reviews, ordinary: adapter.ordinary,
     attempts: journal ? [...(journal as unknown as { attempts: Map<string, unknown> }).attempts.values()] : [],
     outstanding: journal?.outstanding().length ?? 0, fault: journal?.fault ?? null,
+    tidyOwed: Boolean((strategy as unknown as { v1Tidy?: object | null }).v1Tidy),
     stop: coordinator.getUnreconciledWrite(), planHeld: (state.reviewWriteJournal ?? null) !== null, paused: coordinator.isOrdinaryTurnsPaused(),
     reviewed: state.reviewedThroughSequence, gaps: state.v1Gaps ?? [], last: cm.getAllMessages().at(-1)?.sequence ?? 0,
     plan: state.reviewWriteJournal?.ops.map(op => ({ operationId: op.operationId, conceptId: op.conceptId, status: op.status })) ?? [],
@@ -255,7 +275,7 @@ const commands: Record<string, (c: any) => Promise<unknown>> = {
   /** Arms `point`. */
   at: async ({ statuses, act, file }) => { point = { statuses, act, file }; return null; },
   /** What the model says in the next Review, whoever starts it: for a Host whose AF timer runs (PUBLICATION_HOST_MAINTENANCE_MS). */
-  arm: async ({ updates, skipped }) => { script(updates, skipped); return null; },
+  arm: async ({ updates, skipped, folds, fault }) => { script(updates, skipped, { folds, fault }); return null; },
   untime: async ({ at }) => { untimed = at; return null; },
   say: async ({ text }) => { adapter.full = true; fw.pushEvent({ type: 'external-message', source: 'test', content: text } as unknown as ProcessEvent); await fw.runUntilIdle(); return observe(); },
   /** One maintenance tick, as the framework's timer makes it, with what the model says if a Review starts. */
@@ -284,6 +304,9 @@ const commands: Record<string, (c: any) => Promise<unknown>> = {
   state: async () => strategy.getState(),
   stop: async () => { await fw.stop(); return null; },
 };
+/** What the model says in step 2 of an idle Review that the start itself goes on with. */
+const step2 = process.env.PUBLICATION_HOST_STEP_2;
+if (step2) script(JSON.parse(step2) as Update[], undefined, { folds: true, step2: true });
 const say = (value: unknown) => process.stdout.write(`@@${JSON.stringify(value)}\n`);
 say({ ready: observe() });
 for await (const line of createInterface({ input: process.stdin })) {

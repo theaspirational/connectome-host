@@ -26,7 +26,7 @@ import {
 import type { JsStore } from '@animalabs/chronicle';
 import type { V1TimelineReadSource } from './timeline-read.js';
 import { DEFAULT_REVIEW_PROMPTS } from './review-prompts.js';
-import { timelineTypeFault } from './timeline-file.js';
+import { isIdleTimelinePage, timelineFoldState, timelineTypeFault } from './timeline-file.js';
 import {
   LATE_TRANSCRIPT_MAX_CHARS, LateSourceReader, buildLateTranscript, lateEntrySummary, lateSourceAllowance, lateTranscriptShortened,
   type LateTranscript, type LateTranscriptInput,
@@ -112,7 +112,11 @@ import {
   computeReviewPrefixDigest,
   findReviewableFrontier,
   runMemoryReview,
+  hasIdleWork,
+  idleFoldTaskPlan,
+  type IdleFoldTaskPlan,
   type IdleScanCursor,
+  type IdleScanSink,
   type MemoryReviewFailure,
   type MemoryReviewOutcome,
   type NativeReviewPassOptions,
@@ -1039,6 +1043,11 @@ export class BundleMemoryStrategy implements ContextStrategy {
   private activeReviewYields = false;
   /** nativeReview.v1GapReview: the late pass in flight can be ended (its model round), and whether it has begun to write. */
   private v1LateAbort: AbortController | null = null;
+  /**
+   * v1IdleReview.fold: step 2 of an Idle Review, owed since step 1 was credited; null: none is owed. Undefined: this
+   * process has not looked yet (v1TidyDue derives it from the last Idle record). `tries` sets the pause, `failed` ends them.
+   */
+  private v1Tidy: { trigger: ReviewWriteTrigger; tries: number; failed: number; notBefore: number } | null | undefined;
   private v1LateWriting = false;
   /** nativeReview.v1GapReview: gaps this process tried and will not try again, the earliest next start, the last outcome. */
   private v1LateTried = new Map<Sequence, number | undefined>();
@@ -3581,10 +3590,14 @@ export class BundleMemoryStrategy implements ContextStrategy {
         : reason === 'idle-cache-ttl' ? 'cache-ttl'
         : reason === 'idle-quiet' ? 'quiet'
         : forced ? forcedTrigger : 'unknown';
-      // v1IdleReview: the idle starts, and no other, run with the recipe's guidance and limits for them.
+      // The idle starts, and no other. With v1IdleReview.fold such a Review is two passes: this one records the stretch, and
+      // startV1Tidy tidies the notes after it, with the recipe's guidance and limits. Without it one pass does both.
       const idle = trigger === 'early' || trigger === 'cache-ttl' || trigger === 'quiet';
       const idleReview = idle ? this.config.nativeReview.v1IdleReview : undefined;
-      const pass: NativeReviewPassOptions = idleReview ? { ...native.pass, idleReview } : native.pass;
+      // Step 2 works from the record of step 1, so that one is asked for whether or not v1Handoff opens a window with it.
+      const instructions = this.config.nativeReview.v1TimelineHandoffInstructions;
+      const pass: NativeReviewPassOptions = !idleReview ? native.pass : !this.v1Tidies ? { ...native.pass, idleReview }
+        : { ...native.pass, recordOnly: true, handoff: true, handoffRecord: true, ...(instructions !== undefined ? { handoffInstructions: instructions } : {}) };
       const started = this.executeReviewPass('native', ctx, native.backlogKey, pass, native.source,
         reason ? () => this.announceAutoStart(reason) : undefined, pressureRecovery, trigger);
       // Every automatically started pass that is credited (its credit
@@ -4435,6 +4448,9 @@ export class BundleMemoryStrategy implements ContextStrategy {
       if (pending) {
         return { ready: false, description: 'Native Memory Review assessment due' };
       }
+    }
+    if (this.lastStrategyCtx && this.v1TidyDue(this.lastStrategyCtx)) {
+      return { ready: false, description: 'Step 2 of an Idle Review due' };
     }
     // v1HandoffWake: a wake the Host is to ask for now is work (AF ticks only a strategy that reports some).
     if (this.lastStrategyCtx && this.v1HandoffWakeDue()) {
@@ -6768,7 +6784,6 @@ export class BundleMemoryStrategy implements ContextStrategy {
       uncertainSequences: initialUncertain,
       writeOrigin: { trigger, ...(sourceFirst !== null ? { fromSequence: sourceFirst } : {}) },
       ...(this.config.nativeReview.v1TimelineFiles && !this.v1TimelineOff ? { timelineFile: { session: this.v1TimelineSession(), branch: this.branch ?? '' } } : {}),
-      ...(this.config.nativeReview.v1IdleReview?.fold === true ? { idleScan: this.idleScanSink() } : {}),
       revalidateBeforeRead: (maxSeq, digest) => revalidateNewEffect(maxSeq, digest),
       ...(native ? {
         native,
@@ -6960,6 +6975,7 @@ export class BundleMemoryStrategy implements ContextStrategy {
       this.lastNativeAttemptedKey = null;
       this.nativeBlockedRetry = null;
       if (v1) this.v1WindowBoundary = outcome.reviewedThroughSequence;
+      if (native?.recordOnly) this.v1Tidy = { trigger, tries: 0, failed: 0, notBefore: 0 };
       // v1Snapshot: a turn alive now began on the window as it is, and ends on it.
       if (v1) this.v1MoveTurnAlive = native?.snapshot === true && this.coordinator.isTurnActiveOrParked();
       if (mode === 'native') {
@@ -7008,10 +7024,10 @@ export class BundleMemoryStrategy implements ContextStrategy {
    * after, say so. After V1_SNAPSHOT_TURN_WAIT_MAX_MS it returns too, and the round is tried as it is.
    * It ends no turn and asks the framework for nothing.
    */
-  private async v1SnapshotQuiet(): Promise<void> {
+  private async v1SnapshotQuiet(ended?: AbortSignal): Promise<void> {
     const since = this.now();
     while (this.coordinator.isTurnActiveOrParked()) {
-      if (this.detached || this.storageFault || this.coordinator.isStopped() || this.coordinator.isHostQuiesced()) return;
+      if (ended?.aborted || this.detached || this.storageFault || this.coordinator.isStopped() || this.coordinator.isHostQuiesced()) return;
       if (this.now() - since >= V1_SNAPSHOT_TURN_WAIT_MAX_MS) return;
       await new Promise<void>((resolve) => setTimeout(resolve, V1_SNAPSHOT_TURN_POLL_MS));
     }
@@ -7038,7 +7054,7 @@ export class BundleMemoryStrategy implements ContextStrategy {
     return true;
   }
 
-  /** nativeReview.v1GapReview: a held turn or a detach has priority: end a late Review's model round in flight (never a write). */
+  /** A held turn or a detach has priority: end the model round in flight of a late Review, or of step 2 of an Idle Review (never a write). */
   private v1LateYield(): void {
     if (this.v1LateAbort && !this.v1LateWriting) this.v1LateAbort.abort();
   }
@@ -7149,6 +7165,289 @@ export class BundleMemoryStrategy implements ContextStrategy {
       waiting = true;
     }
     return null;
+  }
+
+  /** v1IdleReview.fold with a timeline that takes pages: an Idle Review is two passes, one that records and one that tidies. */
+  private get v1Tidies(): boolean {
+    return this.config.nativeReview.v1IdleReview?.fold === true && this.config.nativeReview.v1TimelineFiles === true && !this.v1TimelineOff;
+  }
+
+  /** The page of the last credited Review, where that was an Idle Review and its record is still open. */
+  private v1OpenIdleRecord(): string | undefined {
+    try {
+      const last = this.v1LateEntries().filter((entry): entry is V1TimelineCredited =>
+        entry.kind === 'credited' && !entry.late && !entry.recovered).at(-1);
+      const page = timelinePageOf(last?.writes);
+      if (page === undefined || !isIdleTimelinePage(page)) return undefined;
+      return timelineFoldState(this.coordinator.store.conceptFrontmatter(page) ?? '') === 'unfolded' ? page : undefined;
+    } catch {
+      return undefined;
+    }
+  }
+
+  /**
+   * Whether step 2 of an Idle Review can start now: step 1 was credited and step 2 is not done. Nothing more is stored
+   * for it: a process that has not looked yet finds it owed where the record of the last Idle Review is still open
+   * (v1OpenIdleRecord). Not while an ordinary turn is alive or held; whether there is work, startV1Tidy asks the bundle.
+   */
+  private v1TidyDue(ctx: StrategyContext): boolean {
+    if (!this.v1Tidies || this.v1Tidy === null) return false;
+    if (this.activeReviewPromise || this.nativeAssessmentOwner || this.detached || this.storageFault || !this.store || !ctx.membrane) return false;
+    if (this.coordinator.isStopped() || this.coordinator.isHostQuiesced() || this.coordinator.hasUnreconciledWrite() ||
+        this.coordinator.isTurnActiveOrParked() || !this.coordinator.isDnaVerified()) return false;
+    // A held turn first, and a wake that a Review's hold parked.
+    if (this.admissionPressure || this.v1YieldToOrdinary) return false;
+    if (this.v1Tidy === undefined) {
+      this.v1Tidy = this.v1OpenIdleRecord() !== undefined ? { trigger: 'quiet', tries: 0, failed: 0, notBefore: 0 } : null;
+    }
+    return this.v1Tidy !== null && this.now() >= this.v1Tidy.notBefore;
+  }
+
+  /**
+   * v1IdleReview.fold, step 2 of an Idle Review: one pass that tidies the notes by the Host's task list, on the state, the
+   * core and the notes as step 1 left them. It opens the resident's request anew, which is the one step 1 was sent with
+   * unless a turn came between. False: nothing to tidy, and no request was made.
+   *
+   * - It reviews no message: the frontier, the window, the timeline and what step 1 stored stay as they are whatever
+   *   becomes of it. Its own plan is written and recorded by itself.
+   * - Ordinary turns run beside it on the unchanged window, which moves after it. Only a held turn (the window is over its
+   *   room) ends it, before its first write; the window then moves, and step 2 is tried again in the new one.
+   * - One that failed is tried again after a growing pause, as often as a Pressure Review. After that its work waits for the
+   *   next Idle Review, whose task list holds it.
+   */
+  private async startV1Tidy(ctx: StrategyContext): Promise<boolean> {
+    if (this.coordinator.publications) await this.releasePublications();
+    const owner = this.v1TidyDue(ctx) ? this.reserveNativeAssessment() : null;
+    const owed = this.v1Tidy;
+    if (!owner || !owed) return false;
+    const label = `${reviewLabel(owed.trigger)}, step 2`;
+    const again = (code: string, failed: boolean): void => {
+      owed.tries++;
+      if (failed) owed.failed++;
+      owed.notBefore = this.now() + this.v1RetryPause(owed.tries);
+      const spent = owed.failed >= this.v1PressureMaxAttempts;
+      if (spent) this.v1Tidy = null;
+      console.warn(`[bundle-memory] ${label} ended: notes not tidied (${code}); ` +
+        (spent ? 'the next Idle Review goes on with them' : 'tried again later'));
+    };
+    const abort = new AbortController();
+    let run: Promise<MemoryReviewOutcome | MemoryReviewFailure>;
+    try {
+      const tasks = await idleFoldTaskPlan(this.coordinator, this.idleScanSink());
+      if (tasks && !hasIdleWork(tasks, this.coordinator.reviewMemory?.publications !== undefined)) {
+        this.v1Tidy = null;
+        return false;
+      }
+      // From before the request is assembled: one that a turn came beside is not used with another core.
+      const gate = this.besideGate('step 2 of an Idle Review', abort.signal);
+      const pass = tasks ? await this.openV1Tidy(ctx, tasks, abort.signal) : 'task-list-unavailable';
+      if (typeof pass === 'string') {
+        again(pass, false);
+        return true;
+      }
+      this.v1LateAbort = abort;
+      this.v1LateWriting = false;
+      this.activeReviewMode = 'native';
+      this.activeReviewV1 = false;
+      this.activeReviewHold = null;
+      this.activeReviewYields = true;
+      this.coordinator.setReviewInFlight(true);
+      run = this.runV1Tidy(ctx, pass, gate, owed.trigger).then((outcome) => {
+        if (!outcome.ok) {
+          const withdrawn = outcome.withdrawn === true || abort.signal.aborted;
+          again(outcome.revalidationCode ?? (withdrawn ? 'withdrawn' : outcome.nativeBudgetStop ? 'round-exceeds-ceiling'
+            : outcome.nativeFailureCode ? withStageDetail(outcome.nativeFailureCode, outcome.nativeFailureDetail) : 'pass-failed'), !withdrawn);
+          return outcome;
+        }
+        this.v1Tidy = null;
+        const writes = Object.entries(outcome.confirmedWrites ?? {}).filter(([, count]) => count > 0).map(([what, count]) => `${what} ${count}`);
+        console.log(`[bundle-memory] ${label} ended: ${writes.length > 0 ? writes.join(', ') : 'nothing needed a change'}.`);
+        return outcome;
+      }).catch((err): MemoryReviewFailure => {
+        again('internal-failure', true);
+        return { ok: false, reason: String(err) };
+      }).finally(() => {
+        this.coordinator.setReviewInFlight(false);
+        this.activeReviewPromise = null;
+        this.activeReviewMode = null;
+        this.activeReviewYields = false;
+        this.v1LateAbort = null;
+        this.v1LateWriting = false;
+        // A turn alive now began on the window as it is, and ends on it (as at a credit, v1Snapshot).
+        if (this.v1WindowBoundary !== null && this.coordinator.isTurnActiveOrParked()) this.v1MoveTurnAlive = true;
+        void this.releasePublications();
+      });
+      this.activeReviewPromise = run;
+    } catch {
+      again('assembly-failed', false);
+      return true;
+    } finally {
+      this.releaseNativeAssessment(owner);
+    }
+    await run;
+    return true;
+  }
+
+  /** The pass of step 2: the resident's own request, assembled once and without a hold, or the fixed code of why there is none now. */
+  private async openV1Tidy(ctx: StrategyContext, tasks: IdleFoldTaskPlan, ended: AbortSignal): Promise<NativeReviewPassOptions | string> {
+    const cfg = this.config.nativeReview;
+    const open = this.coordinator.privateMainRoundOpener;
+    if (!open) return 'shared-round-unavailable';
+    const configuredLimitTokens = this.coordinator.getConfiguredContextLimitTokens();
+    const ceiling = resolveNativeCeiling(cfg, configuredLimitTokens);
+    if (!ceiling.ok) return ceiling.code;
+    const opening = await this.openNativeRound(open, null, cfg.v1SnapshotBeside === true ? { besideOrdinaryTurn: true } : undefined);
+    if (!opening.ok) return 'shared-round-declined';
+    if (!isPrivateAttemptViewSupported(opening.transport)) return 'private-view-unsupported';
+    const prefix = opening.base;
+    const measure = this.v1Measure(ctx.messageStore);
+    const outputReserveTokens = effectiveNativeOutputReserveTokens(cfg.outputReserveTokens, prefix.config?.maxTokens);
+    if (measure(prefix).tokens + cfg.suffixReserveTokens + cfg.lookupReserveTokens + outputReserveTokens > ceiling.ceilingTokens) {
+      return 'start-exceeds-ceiling';
+    }
+    // A held turn ends the round in flight: the framework cancels the stream of a consumer that has ended.
+    const cancelled = <T>(answer: Promise<T>): Promise<T> => Promise.race([answer, new Promise<never>((_, reject) => {
+      const end = () => reject(new Error('Memory Review withdrawn: a held turn has priority'));
+      if (ended.aborted) end();
+      else ended.addEventListener('abort', end, { once: true });
+    })]);
+    const { complete } = opening;
+    const compaction = this.nativeFoldFor(cfg, !complete ? opening
+      : { ...opening, complete: (request, options) => complete.call(opening, request, { ...options, signal: ended }) }, prefix, configuredLimitTokens);
+    const wait: V1BesideWait = { waitedMs: 0, reason: null };
+    const branchId: unknown = this.store!.currentBranch().id;
+    const record = this.v1OpenIdleRecord();
+    return {
+      prefix,
+      sendRound: (tail, consume) => opening.send(tail, (stream) => cancelled(consume(stream))),
+      ...(compaction ? { compaction } : {}),
+      ceiling,
+      outputReserveTokens,
+      estimateRequestTokens: (request) => measure(request).tokens,
+      branch: { name: this.branch!, ...(typeof branchId === 'string' ? { id: branchId } : {}) },
+      snapshot: true,
+      ...(opening.beside === true ? { deferredRound: (reason: PrivateRoundDeferral) => this.v1BesideDeferred(wait, reason) }
+        : { beforeRound: () => this.v1SnapshotQuiet(ended) }),
+      idleReview: cfg.v1IdleReview!,
+      tidy: { tasks, ...(record !== undefined ? { record } : {}) },
+    };
+  }
+
+  /** Step 2 itself: its rounds, its writes, and one state write that ends its journal and keeps the generation the writes made. */
+  private async runV1Tidy(
+    ctx: StrategyContext, native: NativeReviewPassOptions, gate: (priority: boolean) => ReviewPreWriteRevalidation, trigger: ReviewWriteTrigger,
+  ): Promise<MemoryReviewOutcome | MemoryReviewFailure> {
+    let written: string | undefined;
+    // From its first write on the plan is finished: a turn no longer withdraws it.
+    const begins = (conceptId: string | undefined): ReviewPreWriteRevalidation => {
+      const res = gate(!this.v1LateWriting);
+      if (res.ok && conceptId !== undefined) {
+        this.v1LateWriting = true;
+        written = conceptId;
+      }
+      return res;
+    };
+    const outcome = await runMemoryReview(this.coordinator, {
+      messages: [],
+      reviewedThroughSequence: this.state.reviewedThroughSequence,
+      anchor: this.state.anchor,
+      membrane: ctx.membrane!,
+      model: this.model,
+      estimateTokens: (row) => ctx.messageStore.estimateTokens(row),
+      native,
+      revalidateBeforeRead: () => gate(true),
+      // Over Git publication the first write is sent only at the dispatch of the whole plan.
+      revalidateBeforeWrite: (_maxSeq, _digest, conceptId) => begins(this.coordinator.reviewMemory?.publications ? undefined : conceptId),
+      revalidateAtDispatch: (_maxSeq, _digest, conceptId) => begins(conceptId),
+      writeJournal: { save: (journal) => this.saveReviewWriteJournal(journal) },
+      writeOrigin: { trigger },
+    });
+    if (!outcome.ok) return outcome;
+    const prev = this.state;
+    // Written but not recorded: as for any Review, the journal is kept and Review stops for reconciliation.
+    const held = (reason: string, durable: boolean): MemoryReviewFailure => {
+      const halted = this.coordinator.recordUnreconciledWrite({
+        conceptId: written ?? 'unknown',
+        reviewedThroughSequence: prev.reviewedThroughSequence,
+        anchor: prev.anchor,
+        ...(durable ? { durable, cause: 'credit-not-finalized' as const } : {}),
+      });
+      return { ok: false, reason, writeOutcome: 'unknown', conceptId: halted.conceptId };
+    };
+    const check = gate(false);
+    if (!check.ok) {
+      if (outcome.gitCommit !== null) return held(check.reason ?? 'stale pass after OKFy write', this.blockReviewWriteJournal('credit-not-finalized'));
+      return { ok: false, reason: check.reason ?? 'stale pass', withdrawn: true };
+    }
+    this.state = { ...withWriteJournal(prev, null), pendingGeneration: outcome.pendingGeneration };
+    try {
+      this.persistState();
+    } catch (err) {
+      this.state = prev;
+      if (outcome.gitCommit !== null) return held(String(err), prev.reviewWriteJournal != null);
+      return { ok: false, reason: String(err) };
+    }
+    this.coordinator.setPendingGeneration(outcome.pendingGeneration);
+    return outcome;
+  }
+
+  /**
+   * The check before each effect of a pass that runs beside ordinary turns and credits nothing (`what`: a late Review, or
+   * step 2 of an Idle Review), on the state as it is now. `priority`: the resident's activity withdraws the pass (not
+   * once a write was dispatched).
+   */
+  private besideGate(what: string, ended: AbortSignal): (priority: boolean) => ReviewPreWriteRevalidation {
+    const snap = {
+      branch: this.branch!,
+      anchor: this.state.anchor,
+      reviewedThroughSequence: this.state.reviewedThroughSequence,
+      activeGen: this.state.activeGeneration.gen,
+      activeCoreSha256: this.state.activeGeneration.coreSha256,
+      pendingGen: this.state.pendingGeneration?.gen ?? null,
+      pendingCoreSha256: this.state.pendingGeneration?.coreSha256 ?? null,
+    };
+    return (priority) => {
+      if (this.detached || this.storageFault || !this.store) {
+        return { ok: false, reason: `Memory store detached or faulted during ${what}`, withdrawn: true, code: 'store-detached' };
+      }
+      if (this.coordinator.isStopped()) {
+        return { ok: false, reason: `Bundle memory module stopped during ${what}`, withdrawn: true, code: 'module-stopped' };
+      }
+      if (this.coordinator.hasUnreconciledWrite()) {
+        return { ok: false, reason: `Unreconciled OKFy write latched during ${what}`, code: 'write-latched' };
+      }
+      if (priority) {
+        if (ended.aborted || this.admissionPressure) {
+          return { ok: false, reason: `Memory Review withdrawn (${what}): a held turn has priority`, withdrawn: true, code: 'ordinary-priority' };
+        }
+        if (this.coordinator.isHostQuiesced()) {
+          return { ok: false, reason: `Host quiesced during ${what}`, withdrawn: true, code: 'host-quiesced' };
+        }
+      }
+      try {
+        if (this.store.currentBranch().name !== snap.branch) {
+          return { ok: false, reason: `Chronicle branch changed during ${what}`, code: 'branch-changed' };
+        }
+      } catch {
+        return { ok: false, reason: `Chronicle store unreadable during ${what}`, code: 'store-unreadable' };
+      }
+      if (!this.coordinator.refreshAndVerifyDna().ok) {
+        return { ok: false, reason: `Verified DNA unavailable during ${what}`, code: 'dna-unavailable' };
+      }
+      if (
+        this.state.anchor !== snap.anchor ||
+        this.state.reviewedThroughSequence !== snap.reviewedThroughSequence ||
+        this.state.activeGeneration.gen !== snap.activeGen ||
+        this.state.activeGeneration.coreSha256 !== snap.activeCoreSha256 ||
+        (this.state.pendingGeneration?.gen ?? null) !== snap.pendingGen ||
+        (this.state.pendingGeneration?.coreSha256 ?? null) !== snap.pendingCoreSha256 ||
+        this.coordinator.getActiveGeneration().gen !== snap.activeGen ||
+        (this.coordinator.getPendingGeneration()?.gen ?? null) !== snap.pendingGen
+      ) {
+        return { ok: false, reason: `Memory frontier or generation changed during ${what}`, withdrawn: true, code: 'frontier-changed' };
+      }
+      return { ok: true };
+    };
   }
 
   /**
@@ -7326,59 +7625,8 @@ export class BundleMemoryStrategy implements ContextStrategy {
     // It reads on no more than its source left free under the source's own bound.
     const sourceReader = new LateSourceReader(source.cuts, { pageChars: allowance, totalChars: allowance });
 
-    const snap = {
-      branch: this.branch!,
-      anchor: this.state.anchor,
-      reviewedThroughSequence: this.state.reviewedThroughSequence,
-      activeGen: this.state.activeGeneration.gen,
-      activeCoreSha256: this.state.activeGeneration.coreSha256,
-      pendingGen: this.state.pendingGeneration?.gen ?? null,
-      pendingCoreSha256: this.state.pendingGeneration?.coreSha256 ?? null,
-    };
     const abort = new AbortController();
-    // Before each effect. `priority`: the resident's activity withdraws the pass (not once a write was dispatched).
-    const gate = (priority: boolean): ReviewPreWriteRevalidation => {
-      if (this.detached || this.storageFault || !this.store) {
-        return { ok: false, reason: 'Memory store detached or faulted during late Review', withdrawn: true, code: 'store-detached' };
-      }
-      if (this.coordinator.isStopped()) {
-        return { ok: false, reason: 'Bundle memory module stopped during late Review', withdrawn: true, code: 'module-stopped' };
-      }
-      if (this.coordinator.hasUnreconciledWrite()) {
-        return { ok: false, reason: 'Unreconciled OKFy write latched during late Review', code: 'write-latched' };
-      }
-      if (priority) {
-        if (abort.signal.aborted || this.admissionPressure) {
-          return { ok: false, reason: 'Late Memory Review withdrawn: a held turn has priority', withdrawn: true, code: 'ordinary-priority' };
-        }
-        if (this.coordinator.isHostQuiesced()) {
-          return { ok: false, reason: 'Host quiesced during late Review', withdrawn: true, code: 'host-quiesced' };
-        }
-      }
-      try {
-        if (this.store.currentBranch().name !== snap.branch) {
-          return { ok: false, reason: 'Chronicle branch changed during late Review', code: 'branch-changed' };
-        }
-      } catch {
-        return { ok: false, reason: 'Chronicle store unreadable during late Review', code: 'store-unreadable' };
-      }
-      if (!this.coordinator.refreshAndVerifyDna().ok) {
-        return { ok: false, reason: 'Verified DNA unavailable during late Review', code: 'dna-unavailable' };
-      }
-      if (
-        this.state.anchor !== snap.anchor ||
-        this.state.reviewedThroughSequence !== snap.reviewedThroughSequence ||
-        this.state.activeGeneration.gen !== snap.activeGen ||
-        this.state.activeGeneration.coreSha256 !== snap.activeCoreSha256 ||
-        (this.state.pendingGeneration?.gen ?? null) !== snap.pendingGen ||
-        (this.state.pendingGeneration?.coreSha256 ?? null) !== snap.pendingCoreSha256 ||
-        this.coordinator.getActiveGeneration().gen !== snap.activeGen ||
-        (this.coordinator.getPendingGeneration()?.gen ?? null) !== snap.pendingGen
-      ) {
-        return { ok: false, reason: 'Memory frontier or generation changed during late Review', withdrawn: true, code: 'frontier-changed' };
-      }
-      return { ok: true };
-    };
+    const gate = this.besideGate('late Review', abort.signal);
 
     // nativeReview.compaction: the pass folds its own later rounds by its own route, under the same ceiling and gate.
     const settings = this.config.nativeReview.compaction;
@@ -7419,8 +7667,8 @@ export class BundleMemoryStrategy implements ContextStrategy {
     this.coordinator.setReviewInFlight(true);
     const run: Promise<MemoryReviewOutcome | MemoryReviewFailure> = runMemoryReview(this.coordinator, {
       messages: rows,
-      reviewedThroughSequence: snap.reviewedThroughSequence,
-      anchor: snap.anchor,
+      reviewedThroughSequence: this.state.reviewedThroughSequence,
+      anchor: this.state.anchor,
       membrane,
       model,
       estimateTokens,
@@ -7770,6 +8018,8 @@ export class BundleMemoryStrategy implements ContextStrategy {
       return;
     }
     if (this.storageFault || this.coordinator.hasUnreconciledWrite()) return;
+    // Step 2 of an Idle Review goes before the wake: the next window opens after it.
+    if (this.v1TidyDue(ctx) && await this.startV1Tidy(ctx)) return;
     // v1HandoffWake: a credited pass left a handoff and nothing has happened since. Asked before any other
     // work of this tick: the turn it starts opens the window.
     if (this.v1HandoffWakeDue()) {
@@ -7783,6 +8033,8 @@ export class BundleMemoryStrategy implements ContextStrategy {
         if (!outcome.ok && outcome.withdrawnError instanceof CompressionWithdrawn) {
           throw outcome.withdrawnError;
         }
+        // Step 2 follows a credited step 1 at once, so that no turn opens the next window between them.
+        if (this.v1TidyDue(ctx)) await this.startV1Tidy(ctx);
         return;
       }
       // A competing assessment owns the native slot: nothing else starts under it.
@@ -8385,11 +8637,11 @@ export class BundleMemoryStrategy implements ContextStrategy {
   }
 
   /**
-   * v1IdleReview.fold: where an idle pass reads and keeps its task list's scan cursor (RunMemoryReviewOptions.idleScan).
+   * v1IdleReview.fold: where step 2 of an Idle Review reads and keeps its task list's scan cursor.
    * The cursor this process saved comes first; otherwise the stored one (after a restart). A save keeps the cursor in
    * this process first, then in the store, and throws when the store refuses it.
    */
-  private idleScanSink(): { load(): unknown; save(cursor: IdleScanCursor): void } {
+  private idleScanSink(): IdleScanSink {
     return {
       load: () => this.idleScanMemory ?? (this.idleScanStored && this.store ? this.store.getStateJson(this.idleScanId) : null),
       save: (cursor) => {
