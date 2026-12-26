@@ -5728,12 +5728,13 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
       h.scripted.lateReplies.push(...recordOnlyReplies('SECOND-RECORD'));
       await reviewNow(h, clock, noChange());
       expect(h.strategy.getReviewedThroughSequence()).toBe(second.sequence);
-      expect(state(h).v1WindowMove).toEqual({ throughSequence: second.sequence });
+      // The record the Host recovered is what the next window opens with, and it is no wake.
+      expect(state(h).v1WindowMove).toEqual({ throughSequence: second.sequence, handoff: 'SECOND-RECORD' });
       expect(state(h)).not.toHaveProperty('v1HandoffWake');
-      // Its missing record is recovered while the move is owed: no wake, no turn and no opening note come of it.
+      // Its missing record is recovered while the move is owed: no wake and no turn come of it.
       for (let i = 0; i < 2; i++) await wakeTick(h);
       expect(state(h).v1TimelineRecords).toMatchObject([{ text: ONE }, { throughSequence: second.sequence, text: 'SECOND-RECORD' }]);
-      expect(state(h).v1WindowMove).toEqual({ throughSequence: second.sequence });
+      expect(state(h).v1WindowMove).toEqual({ throughSequence: second.sequence, handoff: 'SECOND-RECORD' });
       expect(wakeRows(h)).toHaveLength(1);
       expect(ordinaryRequests(h)).toHaveLength(4);
 
@@ -6101,7 +6102,7 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
           await reviewNow(h, clock, final(more));
           expect(outcomes.at(-1)).toBe('credited');
           expect(h.strategy.getReviewedThroughSequence()).toBe(last.sequence);
-          expect(state(h).v1WindowMove).toEqual({ throughSequence: last.sequence, ...(typeof more.handoff === 'string' ? { handoff: more.handoff } : {}) });
+          expect(state(h).v1WindowMove).toEqual({ throughSequence: last.sequence, handoff: typeof more.handoff === 'string' ? more.handoff : `ROUND-${i}-RECORD` });
           expect(state(h)).not.toHaveProperty('v1HandoffWake');
           clock.now += V1_HANDOFF_WAKE_PAUSE_MS;
           await wakeTick(h);
