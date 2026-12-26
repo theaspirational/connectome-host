@@ -971,7 +971,7 @@ function projectReviewableUnit(rows: readonly StoredMessage[], signedThinking = 
 export interface ReadBeforeWriteUpdate {
   path: string;
   mode: 'create' | 'update';
-  /** The version the reply says it changes. The Host has its own from its read, and asks only where it read several (resolveBase). */
+  /** The version the reply says it changes. The Host has its own from its read: only the base of an older one refuses (resolveBase). */
   baseSha256?: string;
   /** The whole page. With `patch` it is empty until the Host has applied the patch (resolvePatches). */
   content: string;
@@ -4012,8 +4012,10 @@ async function runReadBeforeWriteReview(params: {
         return pageRefused('plan-base-mismatch', path, `Read-before-write refused update: ${path} read state does not match confirmed core`,
           { key: 'plan-base-moved' });
       }
-      // With one version read in the pass there is none to confuse it with, so a wrong or missing base says nothing.
-      if (update.baseSha256 !== undefined && update.baseSha256 !== base && (readVersions.get(path)?.size ?? 0) > 1) {
+      // The Host writes against its own read, so a missing base, or one of no version the pass was shown, says nothing.
+      // The base of an older version it was shown does: the text may have been made from that one.
+      if (update.baseSha256 !== undefined && update.baseSha256 !== base && (readVersions.get(path)?.has(update.baseSha256) ||
+          (core && coordinator.activeCoreContents().some((text) => digest(text) === update.baseSha256)))) {
         return pageRefused('plan-base-mismatch', path, `Read-before-write base version mismatch for ${path}`, { vars: { sha: base } });
       }
       return { base };
