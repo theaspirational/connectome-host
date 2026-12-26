@@ -957,7 +957,17 @@ function reviewMemoryOver(config: McplServerConfig, publications: ReviewPublicat
   const link = publications && linkPublications({ read, call, tools: listTools },
     publications.journal, publications.ledgerBeforeWrite, () => clonesLeft(publications.scratch),
     () => preparePublicationScratch(publications.scratch));
-  const okfy = new OkfyProcess(config, link?.owner, idleMs);
+  const okfy = new OkfyProcess(config, publications && {
+    ...link!.owner,
+    // OKFy does not start without its private directory, which whoever cleans the temporary directory may have taken since the last start.
+    starting() {
+      try {
+        preparePublicationScratch(publications.scratch);
+      } catch (err) {
+        throw new OkfyNoAnswerError(`OKFy was not started: ${err instanceof Error ? err.message : String(err)}`, { cause: err });
+      }
+    },
+  }, idleMs);
   const callTool: CallTool = (tool, input) => (OKFY_READS.has(tool) ? read : call)(tool, input);
   const callWrite: CallTool = link
     ? async (_tool, input) => { throw new OkfyWriteRefusedError(String(input.operation_id), 'over Git publication a change is a step of a plan; nothing was sent'); }

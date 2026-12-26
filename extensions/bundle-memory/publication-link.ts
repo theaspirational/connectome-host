@@ -313,7 +313,7 @@ export function linkPublications(
   prepareScratch: () => void = () => {},
 ): {
   openPlan(planId: string, input: Fields): Promise<PublicationPlan>; ledgerBeforePublication: LedgerBeforeWrite; client: PublicationClient;
-  owner: Required<OkfyProcessOwner>;
+  owner: Required<Omit<OkfyProcessOwner, 'starting'>>;
 } {
   const supported = async () => okfyTakesPublication(await okfy.tools());
   /** The one plan of this client that may still be published. */
@@ -339,7 +339,7 @@ export function linkPublications(
     journal.record(attempt, intent);
     return { stored: true };
   };
-  const owner: Required<OkfyProcessOwner> = {
+  const owner: Required<Omit<OkfyProcessOwner, 'starting'>> = {
     started(connection) {
       connection.on('host-command', (params: unknown, responder?: {
         respond(result: unknown): void; respondError(code: number, message: string): void;

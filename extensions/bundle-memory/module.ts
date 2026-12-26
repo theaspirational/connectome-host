@@ -234,7 +234,11 @@ export class BundleMemoryModule implements Module {
     this.framework = framework;
     // Added here and not registered with the Host's modules: the tools then stand behind the framework's own, where those of
     // the memory server stood, and the request keeps the prefix the provider has cached. They are there when this returns.
-    if (reads) void framework.addModule(new MemoryToolsModule(reads));
+    if (reads) {
+      framework.addModule(new MemoryToolsModule(reads)).catch((err: unknown) => {
+        console.error('[bundle-memory] the agent has no memory tools:', err);
+      });
+    }
     const singleAgent = framework.getAllAgents?.();
     const resolvedName = singleAgent?.length === 1 && singleAgent[0]?.name ? singleAgent[0].name : 'agent';
     this.bindCoordinator(resolvedName);

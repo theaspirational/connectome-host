@@ -259,6 +259,10 @@ describe.skipIf(!PYTHON)('a Review over the real OKFy', () => {
     await kill();
     expect(memory.publications!.lost()).toBe(false);
     expect((await publish(memory, 'notes/one'))!.commit).toBe(main());
+    // Whoever cleans the temporary directory took OKFy's empty one, without which it does not start.
+    await kill();
+    rmSync(join(root, 'scratch-store'), { recursive: true });
+    expect((await memory.query!('roses')).results.map(hit => hit.id)).toEqual(['notes/garden']);
     await kill();
     expect((await publish(memory, 'notes/two'))!.commit).toBe(main());
     expect(git('ls-tree', '--name-only', 'main', 'notes/').split('\n')).toEqual(expect.arrayContaining(['notes/garden.md', 'notes/one.md', 'notes/two.md']));

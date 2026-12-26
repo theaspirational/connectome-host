@@ -23,7 +23,12 @@ interface Running {
 /** A read got no answer, or any call was not sent. Nothing was changed by it. */
 export class OkfyNoAnswerError extends Error {}
 
+/** A start that lasted this long hung, and is not tried a second time for the same call. */
+const START_AGAIN_MS = 10_000;
+
 export interface OkfyProcessOwner {
+  /** Ahead of each start. Throws an OkfyNoAnswerError where there is to be none. */
+  starting?(): void;
   /** A process that nothing was asked of yet. */
   started?(connection: McplServerConnection): void;
   /** It holds what a new process would not have (an open plan): not ended for being idle. */
@@ -115,16 +120,21 @@ export class OkfyProcess {
   }
 
   private async start(): Promise<Running> {
-    if (this.closed.signal.aborted) throw new OkfyNoAnswerError('this client of OKFy is closed');
-    let connection: McplServerConnection;
-    try {
-      connection = await McplServerConnection.connect(this.config, { version: '0.5.0' }, this.closed.signal);
-    } catch (err) {
-      if (err instanceof McplUnreapedLaunchError) this.unreaped.add(err.connection);
-      throw new OkfyNoAnswerError('OKFy could not be started', { cause: err });
-    }
+    const notStarted = (cause: unknown) => cause instanceof OkfyNoAnswerError ? cause
+      : new OkfyNoAnswerError(this.closed.signal.aborted ? 'this client of OKFy is closed' : 'OKFy could not be started', { cause });
+    const began = performance.now();
+    const connection = await this.connect().catch((err: unknown) => {
+      // A kill also meets one that is only starting.
+      if (this.closed.signal.aborted || performance.now() - began > START_AGAIN_MS) throw err;
+      return this.connect();
+    }).catch((err: unknown) => {
+      if (!this.closed.signal.aborted) {
+        console.warn(`[bundle-memory] OKFy could not be started: ${(err instanceof Error ? err.message : String(err)).replace(/\s+/g, ' ').slice(0, 300)}`);
+      }
+      throw notStarted(err);
+    });
     this.unreaped.add(connection);
-    if (this.closed.signal.aborted) throw new OkfyNoAnswerError('this client of OKFy is closed');
+    if (this.closed.signal.aborted) throw notStarted(null);
     const running = this.current = { connection, asked: 0, calls: 0, unsettled: false };
     connection.on('close', () => {
       if (this.current === running) this.drop(running);
@@ -132,6 +142,16 @@ export class OkfyProcess {
     this.owner.started?.(connection);
     this.rest();
     return running;
+  }
+
+  private async connect(): Promise<McplServerConnection> {
+    this.owner.starting?.();
+    try {
+      return await McplServerConnection.connect(this.config, { version: '0.5.0' }, this.closed.signal);
+    } catch (err) {
+      if (err instanceof McplUnreapedLaunchError) this.unreaped.add(err.connection);
+      throw err;
+    }
   }
 
   /** Counts from the last answer; asked again when it is over and the process is needed. */

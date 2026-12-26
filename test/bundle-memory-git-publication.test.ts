@@ -1483,8 +1483,9 @@ describe.skipIf(!HAS_OKFY)('gitPublication: looked at again by the framework\'s 
   }
   type Booted = Awaited<ReturnType<typeof boot>>;
 
+  /** Long enough for a start of OKFy on a busy machine as well. */
   async function until(done: () => boolean, each: () => void = () => {}) {
-    for (let i = 0; i < 800; i++) {
+    for (let i = 0; i < 2_000; i++) {
       if (done()) return;
       each();
       await Bun.sleep(10);

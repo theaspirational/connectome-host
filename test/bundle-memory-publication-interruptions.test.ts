@@ -728,7 +728,7 @@ describe.skipIf(!HAS_OKFY)('v1TimelineFiles over Git publication, real Host, Chr
         test(`${act === 'host' ? 'Host and OKFy' : 'OKFy alone'} lost ${at} of ${of}: no credit and no reason, until a Review is saved`, async () => {
           let host = await startHost();
           const from = main();
-          const { reviewed, reader } = host.ready;
+          const { reviewed, reads } = host.ready;
           if (!paged) await host.send('untime', { at: 'start' });
           interrupt(host, at, act);
           let seen: Seen;
@@ -741,12 +741,12 @@ describe.skipIf(!HAS_OKFY)('v1TimelineFiles over Git publication, real Host, Chr
             const live = [existsSync(join(bundle, 'notes/one.md')), existsSync(join(bundle, 'notes/timeline'))];
             if (at === 'page-forwarded') expect(live.filter(Boolean)).toHaveLength(1);
             else expect(live).toEqual([false, false]);
-            const version = await readVersion(reader);
+            const version = await readVersion(reads);
             expect(version).toMatchObject({ commit: tip, same: true });
             expect(idsIn(version.text)).toEqual(['notes/draft', ...(note && landed ? ['notes/one'] : []), 'notes/tea']);
             // The listing leaves the timeline out; asked for by its name the page is there, though its file may not be.
             expect(pages()).toHaveLength(paged ? landed : 0);
-            for (const rel of pages()) expect(await shows(reader, rel.slice(0, -3))).toContain('type: timeline');
+            for (const rel of pages()) expect(await shows(reads, rel.slice(0, -3))).toContain('type: timeline');
             host = await startHost();
           } else {
             seen = await host.write(note ? page('one') : []);
