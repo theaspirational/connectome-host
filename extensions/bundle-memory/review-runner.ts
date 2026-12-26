@@ -2960,7 +2960,8 @@ export const IDLE_FOLD_TASK_EXPIRED_PAGES = 5;
  * (IdleFoldSelection.resumeAfter), or the last read ID if nothing waits. For a longer listing it is the last ID
  * of the scan's forward step (timelineStride), which can be short of the last read ID. The next scan starts after
  * that boundary, rereading the overlap. `sizes` is the last notes/ page ID checked on disk, `expires` the last one
- * whose head was read for its `expires` date. All scans wrap in ID order, reaching late pages that sort before the cursor. An ID no longer listed still places a scan by its order.
+ * whose head was read for its `expires` date. All scans wrap in ID order, reaching late pages that sort before the
+ * cursor. An ID no longer listed still places a scan by its order.
  */
 export interface IdleScanCursor {
   version: 1;
