@@ -454,6 +454,7 @@ describe('Bundle Memory Codex Review admission and rendering', () => {
       });
       expect(rev).toEqual({
         ok: true,
+        figures: expect.objectContaining({ rounds: 1, corrections: 0 }),
         reviewedThroughSequence: persistedRows[1]!.sequence,
         pendingGeneration: null,
         reviewedCount: 2,
@@ -674,6 +675,7 @@ describe('Bundle Memory Codex Review admission and rendering', () => {
       });
       expect(rev).toEqual({
         ok: true,
+        figures: expect.objectContaining({ rounds: 1, corrections: 0 }),
         reviewedThroughSequence: finalTextRow!.sequence,
         pendingGeneration: null,
         reviewedCount: 4,
