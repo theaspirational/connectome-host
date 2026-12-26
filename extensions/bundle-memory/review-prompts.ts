@@ -107,6 +107,8 @@ const CORRECTION_WHY: Readonly<Record<string, string>> = {
     '"{field}" in the frontmatter of {page} is {value}, which is not a date: give it as an ISO date such as 2026-12-18 ' +
     '(or a date and time such as 2026-12-18T14:30:00Z), or leave the field out',
   'plan-fold-unread': '"folded" lists {page}, which this pass has not read in full: read it with "shows" first, or leave it out of "folded"',
+  'plan-fold-truncated':
+    '"folded" lists {page}, and "shows" returned only its beginning: carry what you read of it if that helps, and leave it out of "folded"',
   'plan-fold-folded': '"folded" lists {page}, which is folded already: leave it out of "folded"',
   'plan-fold-unlinked':
     '"folded" lists {page}, and no notes/ page this plan creates or updates links to it: carry what still matters into its ' +

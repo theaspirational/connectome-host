@@ -292,8 +292,8 @@ async function showMemory(
     throw new Error('Review okfy_show requires a canonical writable core/ or notes/ concept ID');
   }
   const maxChars = options?.maxChars ?? 8000;
-  if (!Number.isSafeInteger(maxChars) || maxChars < 500 || maxChars > 32000) {
-    throw new Error('Review okfy_show maxChars must be an integer between 500 and 32000');
+  if (!Number.isSafeInteger(maxChars) || maxChars < 500 || maxChars > REVIEW_SHOW_FETCH_MAX_CHARS) {
+    throw new Error(`Review okfy_show maxChars must be an integer between 500 and ${REVIEW_SHOW_FETCH_MAX_CHARS}`);
   }
   const value = JSON.parse(await callTool('okfy_show', {
     concept_id: conceptId, max_chars: Math.max(maxChars, REVIEW_SHOW_FETCH_MAX_CHARS), ...(commit ? { commit } : {}),

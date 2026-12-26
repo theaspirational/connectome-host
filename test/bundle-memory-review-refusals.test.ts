@@ -165,7 +165,7 @@ describe('what the Host answers to a refused reply', () => {
     'update-drops-text': { page: PAGE }, 'plan-delete-linked': { page: PAGE, links: 'notes/other links to it' },
     'plan-move-linked': { page: PAGE, links: 'core/other links to it' },
     'plan-frontmatter-date': { page: PAGE, field: 'expires', value: '"soon"' },
-    'plan-fold-unread': { page: PAGE }, 'plan-fold-folded': { page: PAGE }, 'plan-fold-unlinked': { page: PAGE },
+    'plan-fold-unread': { page: PAGE }, 'plan-fold-truncated': { page: PAGE }, 'plan-fold-folded': { page: PAGE }, 'plan-fold-unlinked': { page: PAGE },
     'evidence-outside': { field: 'updates[2].evidence', value: 99 }, 'evidence-required': { field: 'updates[2].evidence' },
     'evidence-unread': { field: 'updates[2].evidence', refs: 's3.0@5' }, 'write-refused': { page: PAGE, fault: 'its frontmatter is not closed' },
     'plan-note-too-large': { page: PAGE, bytes: 9_001, maxNoteBytes: 8_192 }, 'plan-split-missing': {}, 'plan-split-refused': { fault: 'a line is gone' },

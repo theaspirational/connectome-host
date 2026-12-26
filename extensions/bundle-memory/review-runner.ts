@@ -8,6 +8,7 @@ import {
   OkfyMoveRefusedError,
   reviewDeleteRequestSha256,
   reviewMoveRequestSha256,
+  REVIEW_SHOW_FETCH_MAX_CHARS,
   scopeReviewQueryToNotes,
   writableMemoryId,
   type ReviewListedConcept,
@@ -4748,16 +4749,17 @@ async function runReadBeforeWriteReview(params: {
   // carried there). Its write is the page exactly as read with `folded: true`, at the base read.
   const resolveFold = (id: string, updates: readonly ReadBeforeWriteUpdate[]):
       { base: string; content: string } | MemoryReviewFailure => {
-    const refused = (detail: 'fold-unread' | 'fold-folded' | 'fold-unlinked', reason: string): MemoryReviewFailure => because(
+    const refused = (detail: 'fold-unread' | 'fold-folded' | 'fold-unlinked', reason: string, key = `plan-${detail}`): MemoryReviewFailure => because(
       { ok: false, nativeFailureCode: 'plan-scope-refused', nativeFailureDetail: detail, reason },
-      { code: 'plan-fold-refused', key: `plan-${detail}`, vars: { page: id } });
+      { code: 'plan-fold-refused', key, vars: { page: id } });
     if (!foldAvailable) {
       return { ok: false, nativeFailureCode: 'plan-scope-refused', nativeFailureDetail: 'fold-unavailable',
         reason: 'Native Review refused plan: this pass cannot fold' };
     }
     const shown = shownById.get(id);
     if (!shown || !shown.exists || !shown.sha256 || shown.truncated || typeof shown.content !== 'string') {
-      return refused('fold-unread', `Native Review refused fold of ${id}: it must be read in full via okfy_show in this pass`);
+      return refused('fold-unread', `Native Review refused fold of ${id}: it must be read in full via okfy_show in this pass`,
+        shown?.truncated ? 'plan-fold-truncated' : undefined);
     }
     const content = foldTimelineText(shown.content);
     if (content === null) {
@@ -4843,7 +4845,7 @@ async function runReadBeforeWriteReview(params: {
       : page.patch ? page.patch.map((edit) => edit.new).join('\n') : conceptBody(page.content).split('\n').filter((line) => !present.has(line.trim())).join('\n').trim();
     const forNotes = [...(step.forNotes !== undefined ? [step.forNotes] : []),
       p.text(text ? 'record.leftOut' : 'record.leftOutNoText', { page: page.path, code: refusal.code, text })].join('\n\n');
-    if (forNotes.length > MAX_IDLE_REVIEW_SHOW_CHARS / 2) return false;
+    if (forNotes.length > REVIEW_SHOW_FETCH_MAX_CHARS / 2) return false;
     step.updates.splice(at, 1);
     step.forNotes = forNotes;
     leftOut = true;
@@ -5661,9 +5663,10 @@ async function runReadBeforeWriteReview(params: {
           if (stop) return stop;
         }
         let shown: ReviewShowResult | undefined;
-        // A record is folded only from a whole read of it, whatever its Review left on it for the topic pages.
+        // A record is folded only from a whole read of it, however much its Review left on it for the topic pages: the
+        // room of the pass is the only bound.
         const whole = foldAvailable && conceptId.startsWith(TIMELINE_NAMESPACE);
-        for (const maxChars of whole ? new Set([MAX_IDLE_REVIEW_SHOW_CHARS, ...showCaps]) : showCaps) {
+        for (const maxChars of whole ? new Set([REVIEW_SHOW_FETCH_MAX_CHARS, MAX_IDLE_REVIEW_SHOW_CHARS, ...showCaps]) : showCaps) {
           let read: ReviewShowResult;
           try {
             read = await reviewMemory.show(conceptId, { maxChars });
