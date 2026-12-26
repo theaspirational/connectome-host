@@ -71,6 +71,9 @@ const CORRECTION_WHY: Readonly<Record<string, string>> = {
   'plan-duplicate-body': 'the update of {page} carries the same text as {other}: write it in one place only',
   'plan-core-embeds-dna': 'the text of {page} holds the protected DNA text, which no core page may repeat',
   'plan-notes-only': 'the plan writes {page}, and this Review writes pages under notes/ only',
+  'plan-core-only':
+    'the plan writes {page}, and a Pressure Review changes core pages only: put what that page should say into "for_notes" of ' +
+    'your final decision',
   'plan-patch-absent':
     'patch[{index}] of {page} names "old" text that is not in the page: copy it exactly as the page has it, line breaks ' +
     'included, or ask for the page with "shows"',
@@ -142,18 +145,18 @@ const specs: Record<string, ReviewPromptSpec> = {
         '{step2}\n' +
         'Step 3. Reply with one of:\n' +
         '- {"action":"no_change","summary":"...","candidates":["..."]} when your memory already covers the candidates;\n' +
-        '- {"action":"plan","summary":"...","candidates":["..."],"updates":[{"path":"notes/example","mode":"update","baseSha256":"<sha256 from shows>","content":"<full markdown>"}]}. ' +
-        'For a new page use "mode":"create" and "baseSha256":"absent".',
+        '- {"action":"plan","summary":"...","candidates":["..."],"updates":[{"path":"{examplePath}","mode":"update","baseSha256":"<sha256 from shows>","content":"<full markdown>"}]}. ' +
+        '{create}',
       'To change part of a page, send "patch":[{"old":"<text of the page>","new":"<what takes its place>"}] in place of ' +
         '"content". Copy each "old" exactly, long enough to stand in the page only once. Everything else on the page stays.',
       '"summary" says what the conversation was about, not what this Review did: its first sentence names the topic in a few ' +
         'words. Never write message numbers in the summary, the timeline record or a page.',
-      '{updateLimit}. Never invent sources or base hashes. Do not change dna/; put suggestions in notes/dna-proposals/.',
+      '{updateLimit}. Never invent sources or base hashes. Do not change dna/; put suggestions in {dnaProposals}.',
       '{fieldLimits}',
       'Read as much as you need. A search returns at most {queryHits} hits, and "shows" returns a page up to {showChars} characters. ' +
         'The Host answers what there is room for and names the rest under "notRead".',
     ].join(P),
-    vars: ['generationTag', 'step2', 'updateLimit', 'fieldLimits', 'queryHits', 'showChars'],
+    vars: ['generationTag', 'step2', 'examplePath', 'create', 'updateLimit', 'dnaProposals', 'fieldLimits', 'queryHits', 'showChars'],
     required: ['"no_change"', '"plan"', '{step2}'],
   },
   protocolStep2: {
@@ -168,6 +171,13 @@ const specs: Record<string, ReviewPromptSpec> = {
       'Open in full every page you may change, and every page a new page might duplicate.',
     required: ['"lookup"'],
   },
+  // A Pressure Review whose record takes what the topic pages should say (pressureRecord).
+  protocolStep2Pressure: {
+    text: 'Step 2. Read what you need for it: {"action":"lookup","candidates":["..."],"queries":[{"text":"..."}],"shows":["notes/..."]}. ' +
+      'No search is required in this Review.',
+    required: ['"lookup"'],
+  },
+  protocolCreate: { text: 'For a new page use "mode":"create" and "baseSha256":"absent".' },
   protocolUpdateLimitOne: { text: 'At most one update' },
   protocolUpdateLimit: { text: 'At most {maxUpdates} updates, each to a different path', vars: ['maxUpdates'] },
   fieldLimits: {
@@ -177,6 +187,17 @@ const specs: Record<string, ReviewPromptSpec> = {
       'an update\'s optional "rationale" at most {rationaleChars} characters; ' +
       'an update\'s "content" at most {contentBytes} bytes (UTF-8).',
     vars: ['summaryChars', 'candidates', 'candidateChars', 'queryChars', 'rationaleChars', 'contentBytes'],
+  },
+  // nativeReview.v1TimelineFiles with v1IdleReview.fold, a Pressure Review: it writes its timeline record and core only.
+  pressureRecord: {
+    text: 'This is a Pressure Review: the conversation has grown long, and its window is renewed after this pass. It changes ' +
+      'core pages only; it may read topic pages under notes/ and never writes one. What a topic page should say goes into ' +
+      '"for_notes", a text field of your final decision ("no_change" or "plan"): each new fact, decision or correction, who ' +
+      'said it and when, and the page it belongs to if you know it. Put it there also when "handoff" mentions it. Never ' +
+      'leave a fact out to keep the field short. The host keeps it on the timeline page of this stretch, and Idle Review ' +
+      'carries it into the topic pages. Your next window does not show it: what you need there goes into "handoff". Leave the ' +
+      'field out when no topic page needs anything.',
+    required: ['"for_notes"'],
   },
   guidanceHeader: {
     text: 'Operator guidance for every Memory Review. It does not change the actions, steps or write rules above; ' +
@@ -508,7 +529,7 @@ const specs: Record<string, ReviewPromptSpec> = {
       'whose content this plan has carried into topic pages. For each one: read it in full with "shows" in this pass; carry what still ' +
       'matters into the topic page it belongs to (one current page per topic, the current answer first, no trail of corrections); give ' +
       'that page a source line that links to the record, such as Source: [Idle Review](/notes/timeline/2026-12/20261216t141502z-to-20261216t183000z-idle-3f9c0a1b2c4d.md); ' +
-      'then list the record in "folded". Never update, move or delete a timeline record yourself: once the plan\'s other writes are confirmed ' +
+      'then list the record in "folded". The "For notes:" part of a record is what its Review left for the topic pages. Never update, move or delete a timeline record yourself: once the plan\'s other writes are confirmed ' +
       'the host marks each listed record "folded: true". A record that was not read in full, is already folded, or that no page this plan ' +
       'creates or updates links to is refused; a record with nothing that still matters is folded with a source line on the page it concerns. ' +
       'A search leaves timeline records out; to search them alone, give the query "type":"timeline", as in {"text":"meeting day","type":"timeline"}.',

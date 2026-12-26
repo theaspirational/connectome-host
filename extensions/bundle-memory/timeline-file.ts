@@ -183,20 +183,22 @@ export interface TimelineFileInput {
   summary: string;
   /** The final decision's handoff record; absent when it carried none. */
   handoff?: string;
+  /** What the Review left for the topic pages (`for_notes`): on the page under "For notes:", never in `entry`. */
+  forNotes?: string;
   /** Written as already folded (`folded: true`): nothing in it is left for an idle pass to fold. Absent: `folded: false`. */
   folded?: true;
 }
 
 /**
  * v1IdleReview.fold: whether the record of a pass is left for an idle pass to fold (`folded: false`). Only fields
- * decide, never the words of the record: a pass that wrote something, that said `"incomplete": true` or that said
- * `"idle_work": true` leaves it. A Gap Review always answers `idle_work`, so its record also stays open when the
+ * decide, never the words of the record: a pass that wrote something, that said `"incomplete": true`, that said
+ * `"idle_work": true` or that left something for the topic pages (`"for_notes"`) leaves it. A Gap Review always answers `idle_work`, so its record also stays open when the
  * answer has none; any other pass leaves the field out when nothing remains, and its record is then folded at once.
  */
 export function timelineRecordNeedsFold(input: {
-  gapReview: boolean; changed: boolean; incomplete?: boolean; idleWork?: boolean;
+  gapReview: boolean; changed: boolean; incomplete?: boolean; idleWork?: boolean; forNotes?: boolean;
 }): boolean {
-  if (input.changed || input.incomplete === true || input.idleWork === true) return true;
+  if (input.changed || input.incomplete === true || input.idleWork === true || input.forNotes === true) return true;
   return input.gapReview && input.idleWork !== false;
 }
 
@@ -237,9 +239,10 @@ export function buildTimelineFile(input: TimelineFileInput): TimelineFile | null
   for (const stamp of [startStamp, endStamp]) add(`m${stamp.slice(0, 6)}`);
   add(`review-${input.kind}`);
 
-  const body = handoff && summary && summary !== handoff
-    ? `${handoff}\n\n## Summary\n\n${summary}`
-    : handoff || summary || 'No change.';
+  const forNotes = input.forNotes?.trim().replace(/\r\n?/g, '\n');
+  const record = handoff || summary || 'No change.';
+  const body = [...(handoff || summary || !forNotes ? [record] : []), ...(forNotes ? [`For notes:\n${forNotes}`] : []),
+    ...(handoff && summary && summary !== handoff ? [`## Summary\n\n${summary}`] : [])].join('\n\n');
   // A JSON string is a YAML double-quoted scalar: quotes, backslashes and control characters stay safe.
   const content = [
     '---',
@@ -250,13 +253,15 @@ export function buildTimelineFile(input: TimelineFileInput): TimelineFile | null
     `period_start: ${periodStart}`,
     `period_end: ${periodEnd}`,
     `folded: ${input.folded ? 'true' : 'false'}`,
+    // Idle takes a record that holds something for the topic pages before the others (timelineNeedsNotes).
+    ...(forNotes ? ['needs_notes: true'] : []),
     '---',
     '',
     body,
     '',
   ].join('\n');
-  const record = handoff || (summary.length > MAX_TIMELINE_DESCRIPTION_CHARS ? description : body);
-  const entry = `${title}\n${periodStart} to ${periodEnd}\n\n${record}`;
+  const shown = handoff || (summary.length > MAX_TIMELINE_DESCRIPTION_CHARS ? description : record);
+  const entry = `${title}\n${periodStart} to ${periodEnd}\n\n${shown}`;
   return { path, content, entry };
 }
 

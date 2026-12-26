@@ -438,6 +438,12 @@ export interface NativeReviewConfig {
    * already `folded: true`, unless its final decision said `"idle_work": true` or `"incomplete": true`, or it
    * is a Gap Review that did not answer `idle_work`: an idle pass must then still weigh it. False, or absent without v1TimelineFiles: nothing of it is sent or accepted, every
    * timeline page is written `folded: false`, and every request is as without it.
+   *
+   * With `fold`, a Pressure Review changes core only: what the topic pages should say comes in the decision's
+   * `"for_notes"`, which the Host keeps on that pass's timeline page (under "For notes:", with `needs_notes: true` in
+   * its frontmatter) and not in the record that opens the next window. Such a page stays unfolded, and the pass needs
+   * no search before it decides. Where the pass's page cannot be written (no date, or it stands already), a Pressure
+   * Review writes topic pages as without `fold`.
    */
   v1IdleReview?: IdleReviewConfig;
   /**

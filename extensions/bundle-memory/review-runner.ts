@@ -30,7 +30,7 @@ import type {
   SharedNote,
 } from './types.js';
 import { isReviewWriteOrigin, type ReviewWriteOrigin, type ReviewWriteTrigger } from './write-origin.js';
-import { MAX_IDLE_REVIEW_FOLDED, ORDINARY_REVIEW_PLAN_UPDATES, type ResolvedIdleReviewConfig } from './types.js';
+import { MAX_IDLE_REVIEW_FOLDED, MAX_IDLE_REVIEW_SHOW_CHARS, ORDINARY_REVIEW_PLAN_UPDATES, type ResolvedIdleReviewConfig } from './types.js';
 import type { ReviewConfirmedWrites } from './notices/review-start-notice.js';
 import { READER_CLIENT_TOOL_CALL_CAUSE } from './host-private-attempts.js';
 import { coreTextBytes } from './bundle-store.js';
@@ -83,7 +83,8 @@ import {
 } from './review-prompts.js';
 import {
   buildTimelineFile, foldTimelineText, hasTimelineStartStamp, isOkfyWriteId, isTimelinePageHead, reservedTimelineUpdate, reviewConceptTypes,
-  timelineFileKind, timelineFoldState, timelineNeedsNotes, timelineRecordNeedsFold, timelineSourceIds, timelineTypeFault, type TimelineSourceRow,
+  timelineFileKind, timelineFoldState, timelineNeedsNotes, timelineRecordNeedsFold, timelineSourceIds, timelineTypeFault, TIMELINE_NAMESPACE, type TimelineSource,
+  type TimelineSourceRow,
 } from './timeline-file.js';
 import type { LateSourcePage, LateSourceReader, LateSourceRefusal } from './late-transcript.js';
 import { LATE_REVIEW_ASSISTANT_PARTICIPANT } from './late-budget.js';
@@ -1012,6 +1013,8 @@ export type ReadBeforeWriteStep =
       incomplete?: true;
       /** The idle_work option: whether the final decision said its record leaves work for Idle (absent: it did not say). */
       idleWork?: boolean;
+      /** What the topic pages should say, left for Idle Review on the pass's timeline page ("for_notes"). */
+      forNotes?: string;
       splitSkipped?: { page: string; reason: string };
     }
   | {
@@ -1045,6 +1048,8 @@ export type ReadBeforeWriteStep =
       incomplete?: true;
       /** The idle_work option: whether the final decision said its record leaves work for Idle (absent: it did not say). */
       idleWork?: boolean;
+      /** What the topic pages should say, left for Idle Review on the pass's timeline page ("for_notes"). */
+      forNotes?: string;
       splitSkipped?: { page: string; reason: string };
     };
 
@@ -1429,7 +1434,7 @@ export function parseReadBeforeWriteStep(
   rawText: string,
   maxPlanUpdates = 1,
   options: { tolerant?: boolean; late?: boolean; needWake?: boolean; deletes?: boolean; moves?: boolean; tree?: boolean;
-    folds?: boolean; idleWork?: boolean; split?: boolean } = {},
+    folds?: boolean; idleWork?: boolean; split?: boolean; forNotes?: boolean } = {},
 ): ReadBeforeWriteStep {
   const tolerant = options.tolerant === true;
   const late = options.late === true;
@@ -1456,7 +1461,15 @@ export function parseReadBeforeWriteStep(
   const idleWorkOf = (raw: unknown): { idleWork?: boolean } =>
     (options.idleWork === true && typeof raw === 'boolean' ? { idleWork: raw } : {});
   const withIdleWork = (keys: ReadonlySet<string>): ReadonlySet<string> =>
-    (options.idleWork === true ? new Set([...keys, 'idle_work']) : keys);
+    (options.idleWork === true ? new Set([...keys, 'idle_work', ...(options.forNotes === true ? ['for_notes'] : [])]) : keys);
+  // A pass whose timeline page holds what the topic pages should say: `"for_notes"`, whole. Anything but text is
+  // refused, since nothing else would say what was lost with it.
+  const forNotesOf = (raw: unknown): { forNotes?: string } => {
+    if (options.forNotes !== true || raw === undefined || raw === null) return {};
+    if (typeof raw !== 'string') refuse('field-invalid', '"for_notes" must be one text', 'for_notes:type');
+    const text = parseRbwHandoff(raw);
+    return text !== undefined ? { forNotes: text } : {};
+  };
   // An idle pass whose task list names oversized pages: `"split_skipped": {"page", "reason"}` on a final decision.
   // Anything else under the key is no reason (the Host then asks for one), and a pass not offered it does not read it.
   const splitSkippedOf = (raw: unknown): { splitSkipped?: { page: string; reason: string } } => {
@@ -1497,6 +1510,7 @@ export function parseReadBeforeWriteStep(
       ...needWakeOf(parsed.need_wake),
       ...incompleteOf(parsed.incomplete),
       ...idleWorkOf(parsed.idle_work),
+      ...forNotesOf(parsed.for_notes),
       ...splitSkippedOf(parsed.split_skipped),
     };
   }
@@ -1771,6 +1785,7 @@ export function parseReadBeforeWriteStep(
       ...needWakeOf(parsed.need_wake),
       ...incompleteOf(parsed.incomplete),
       ...idleWorkOf(parsed.idle_work),
+      ...forNotesOf(parsed.for_notes),
       ...splitSkippedOf(parsed.split_skipped),
     };
   }
@@ -2854,8 +2869,9 @@ export const IDLE_REVIEW_GUIDANCE_HEADER = DEFAULT_REVIEW_PROMPTS.text('idleGuid
  * The Host-owned Read-Before-Write protocol, shared by the legacy Review
  * prompt (which follows it with the quoted transcript) and the native Review
  * suffix (which follows it with the eligible span of the conversation above).
- * Recipe keys: prompts.protocol and the texts it places (protocolStep2, protocolStep2Core,
- * protocolUpdateLimitOne, protocolUpdateLimit, fieldLimits), then the two guidance headers.
+ * Recipe keys: prompts.protocol and the texts it places (protocolStep2, protocolStep2Core, protocolStep2Pressure,
+ * protocolCreate, protocolUpdateLimitOne, protocolUpdateLimit, fieldLimits), then pressureRecord and the two guidance headers.
+ * `record`: a pass whose timeline record takes what the topic pages should say ("for_notes").
  */
 export function readBeforeWriteProtocolLines(
   generationTag: string,
@@ -2865,16 +2881,21 @@ export function readBeforeWriteProtocolLines(
   nativeCore = false,
   idleInstructions?: string,
   p: ReviewPrompts = DEFAULT_REVIEW_PROMPTS,
+  record?: 'pressure',
 ): string[] {
   return [
     ...p.paragraphs('protocol', {
       generationTag,
-      step2: p.text(nativeCore ? 'protocolStep2Core' : 'protocolStep2'),
+      step2: p.text(record === 'pressure' ? 'protocolStep2Pressure' : nativeCore ? 'protocolStep2Core' : 'protocolStep2'),
+      examplePath: record === 'pressure' ? 'core/example' : 'notes/example',
+      create: p.text('protocolCreate'),
+      dnaProposals: record ? '"for_notes"' : 'notes/dna-proposals/',
       updateLimit: maxPlanUpdates === 1 ? p.text('protocolUpdateLimitOne') : p.text('protocolUpdateLimit', { maxUpdates: maxPlanUpdates }),
       fieldLimits: readBeforeWriteFieldLimitsLine(p),
       queryHits: rbw.maxQueryHits,
       showChars: rbw.maxShowChars,
     }),
+    ...(record === 'pressure' ? [p.text('pressureRecord')] : []),
     ...(reviewInstructions !== undefined ? [`${p.text('guidanceHeader')}\n${reviewInstructions}`] : []),
     ...(idleInstructions !== undefined ? [`${p.text('idleGuidanceHeader')}\n${idleInstructions}`] : []),
   ];
@@ -3721,6 +3742,38 @@ async function runReadBeforeWriteReview(params: {
   // leaves work for Idle (prompt keys idleWork, gap.idleWork; timelineRecordNeedsFold).
   const idleWorkAvailable = coordinator.config.nativeReview.v1IdleReview?.fold === true && options.timelineFile !== undefined
     && (late !== undefined || (native !== undefined && !native.pilotItinerary));
+  // nativeReview.v1TimelineFiles: the stretch the pass's timeline page is of, or why it has none.
+  const timelineStretch = (): TimelineSource | TimelinePageMissingReason => {
+    const through = options.writeOrigin?.throughSequence ?? maxSafeSequence;
+    const from = options.writeOrigin?.fromSequence ?? reviewableMessages[0]?.sequence;
+    // Never substitute an interior row's time or identity for a missing boundary.
+    const start = options.messages.find(m => m.sequence === from);
+    const end = options.messages.find(m => m.sequence === through);
+    if (!start || !end || start.sequence > end.sequence) return 'source-period-unavailable';
+    const sourceRow = (m: StoredMessage): TimelineSourceRow | null => {
+      const at: unknown = m.timestamp;
+      const date = at instanceof Date ? at : typeof at === 'string' || typeof at === 'number' ? new Date(at) : null;
+      return date && Number.isFinite(date.getTime()) ? { sequence: m.sequence, id: String(m.id), at: date } : null;
+    };
+    const first = sourceRow(start);
+    const last = sourceRow(end);
+    if (!first || !last) return first ? 'invalid-end' : last ? 'invalid-start' : 'invalid-start-and-end';
+    return { session: options.timelineFile!.session, branch: options.timelineFile!.branch, first, last };
+  };
+  // A Pressure Review whose timeline page will be written and stays with Idle until it is folded: it changes core only
+  // and leaves on that page what the topic pages should say ("for_notes"). Where that page has no date, stands already
+  // from an earlier attempt, or cannot be looked for, the pass writes topic pages itself, as every other pass does.
+  const recordTakesNotes = (): boolean => {
+    if (!idleWorkAvailable) return false;
+    const stretch = timelineStretch();
+    try {
+      return typeof stretch !== 'string' &&
+        timelineSourceIds(stretch).every((id) => coordinator.store.conceptFileDigest(id) === 'absent');
+    } catch {
+      return false;
+    }
+  };
+  const pressureRecord = native !== undefined && options.writeOrigin?.trigger === 'context-full' && recordTakesNotes();
   // Ordinary and idle native passes: a lookup may list branches of the bundle as trees ("tree").
   const treeAvailable = native !== undefined && !native.pilotItinerary;
   // Late: the fixed label of a failure that has no revalidation code (nothing for any other pass).
@@ -3740,7 +3793,8 @@ async function runReadBeforeWriteReview(params: {
     // gap-review-5: a late pass has the Host's own lines only. The recipe's Review instructions are written
     // for an ordinary Review. Only the late protocol describes its source and later-decision check.
     : readBeforeWriteProtocolLines(currentGen.tag, rbw, late ? undefined : coordinator.config.reviewInstructions,
-        native || late ? planLimit : 1, native !== undefined, native?.idleReview?.instructions, p);
+        native || late ? planLimit : 1, native !== undefined, native?.idleReview?.instructions, p,
+        pressureRecord ? 'pressure' : undefined);
 
   const initialPrompt = native
     ? buildNativeReviewSuffix({
@@ -3748,7 +3802,7 @@ async function runReadBeforeWriteReview(params: {
           ...protocolLines,
           p.text('lookupTree', { maxTrees: MAX_RBW_TREES, maxDepth: MAX_RBW_TREE_DEPTH, defaultDepth: DEFAULT_RBW_TREE_DEPTH }),
           ...nativePlanScopeLines(planLimit, p),
-          ...p.paragraphs('planScopeStructure'),
+          ...(pressureRecord ? [] : p.paragraphs('planScopeStructure')),
           ...(native.idleReview ? p.paragraphs('planScopeIdleLinks') : []),
           ...(deleteAvailable
             ? p.paragraphs('idleDelete', { maxUpdates: planLimit, move: moveAvailable ? '' : p.text('idleMoveUnavailable') })
@@ -4358,39 +4412,27 @@ async function runReadBeforeWriteReview(params: {
   const timelinePages = new WeakMap<ConfirmedReviewWrite, { entry: string; sourceIds: readonly string[] }>();
   // `changed`: false for a pass that writes nothing but this page. With v1IdleReview.fold its page is written already
   // folded, unless Idle must still weigh it (timelineRecordNeedsFold); without fold every page is `folded: false`.
-  const timelinePage = (decision: { summary: string; handoff?: string; incomplete?: true; idleWork?: boolean }, changed = true):
+  const timelinePage = (decision: { summary: string; handoff?: string; incomplete?: true; idleWork?: boolean; forNotes?: string }, changed = true):
       { page: ConfirmedReviewWrite | null; timelinePageMissing?: TimelinePageMissingReason } => {
     if (!options.timelineFile) return { page: null };
-    const through = options.writeOrigin?.throughSequence ?? maxSafeSequence;
-    const from = options.writeOrigin?.fromSequence ?? reviewableMessages[0]?.sequence;
-    // Never substitute an interior row's time or identity for a missing boundary.
-    const start = options.messages.find(m => m.sequence === from);
-    const end = options.messages.find(m => m.sequence === through);
-    if (!start || !end || start.sequence > end.sequence) return { page: null, timelinePageMissing: 'source-period-unavailable' };
-    const sourceRow = (m: StoredMessage): TimelineSourceRow | null => {
-      const at: unknown = m.timestamp;
-      const date = at instanceof Date ? at : typeof at === 'string' || typeof at === 'number' ? new Date(at) : null;
-      return date && Number.isFinite(date.getTime()) ? { sequence: m.sequence, id: String(m.id), at: date } : null;
-    };
-    const first = sourceRow(start);
-    const last = sourceRow(end);
-    if (!first || !last) {
-      const timelinePageMissing = first ? 'invalid-end' : last ? 'invalid-start' : 'invalid-start-and-end';
-      console.warn('[bundle-memory] v1 timeline page not written: cannot read both source times');
-      return { page: null, timelinePageMissing };
+    const source = timelineStretch();
+    if (typeof source === 'string') {
+      if (source !== 'source-period-unavailable') console.warn('[bundle-memory] v1 timeline page not written: cannot read both source times');
+      return { page: null, timelinePageMissing: source };
     }
-    const source = { session: options.timelineFile.session, branch: options.timelineFile.branch, first, last };
     const kind = timelineFileKind(options.writeOrigin?.trigger ?? 'unknown');
     const foldedAtOnce = coordinator.config.nativeReview.v1IdleReview?.fold === true && !timelineRecordNeedsFold({
       // `late`, not the page's kind: the page of a gap with no timeline entry is of kind "review".
       gapReview: late !== undefined, changed, ...(decision.incomplete ? { incomplete: true } : {}),
       ...(decision.idleWork !== undefined ? { idleWork: decision.idleWork } : {}),
+      ...(decision.forNotes !== undefined ? { forNotes: true } : {}),
     });
     const page = buildTimelineFile({
       kind,
       source,
       summary: decision.summary,
       ...(decision.handoff !== undefined ? { handoff: decision.handoff } : {}),
+      ...(decision.forNotes !== undefined ? { forNotes: decision.forNotes } : {}),
       ...(foldedAtOnce ? { folded: true as const } : {}),
     });
     if (!page) return { page: null, timelinePageMissing: 'source-period-unavailable' };
@@ -4680,6 +4722,13 @@ async function runReadBeforeWriteReview(params: {
     return refused('plan-split-missing', 'split-missing',
       'Native Review refused decision: no listed oversized page is split and no reason is given for one');
   };
+  // The pages this kind of pass leaves to its record. Asked before anything else of a plan: a page it may not write
+  // needs no read and no better patch first.
+  const leftToRecord = (updates: readonly ReadBeforeWriteUpdate[]): MemoryReviewFailure | null => {
+    const note = pressureRecord ? updates.find((update) => !update.path.startsWith('core/')) : undefined;
+    return note ? scopeRefused('path-outside-scope', 'A Pressure Review leaves topic pages to its timeline record',
+      { code: 'plan-scope-refused', key: 'plan-core-only', vars: { page: note.path } }) : null;
+  };
   // Every check of a plan's own text, for every kind of pass and in one order, before anything of it is written: what
   // may be written and folded, the sizes, the dates, the structure. Null: nothing to refuse.
   const planRefused = (step: Extract<ReadBeforeWriteStep, { action: 'plan' }>): MemoryReviewFailure | null => {
@@ -4745,6 +4794,8 @@ async function runReadBeforeWriteReview(params: {
     }
     return null;
   };
+  // A Pressure Review that writes no topic page can repeat none: nothing it decides needs a search first.
+  const searched = (): boolean => queries.length > 0 || pressureRecord;
   const searchRequired = (code: 'plan-search-required' | 'candidate-search-required'): MemoryReviewFailure => because({
     ok: false,
     ...(native ? { nativeFailureCode: code } : {}),
@@ -4775,7 +4826,7 @@ async function runReadBeforeWriteReview(params: {
     // A plan with no update of its own carries only the Host's timeline page: no search is needed for it.
     const pageOnly = updates.length === 0 && deletes.length === 0 && moves.length === 0 && folded.length === 0;
     // Host Read-Before-Write enforcement: never allow a blind write without search/read.
-    if (queries.length === 0 && !pageOnly) return searchRequired('plan-search-required');
+    if (!searched() && !pageOnly) return searchRequired('plan-search-required');
 
     // Every update is validated against this pass's own reads before the first
     // write is dispatched; one refusal refuses the whole plan with no effect.
@@ -5207,6 +5258,7 @@ async function runReadBeforeWriteReview(params: {
           ...(deleteAvailable ? { deletes: true } : {}), ...(moveAvailable ? { moves: true } : {}),
           ...(foldAvailable ? { folds: true } : {}),
           ...(idleWorkAvailable ? { idleWork: true } : {}),
+          ...(pressureRecord ? { forNotes: true } : {}),
           ...(toSplit.size > 0 && splitAtomic ? { split: true } : {}),
           ...(treeAvailable ? { tree: true } : {}) });
     } catch (err) {
@@ -5223,6 +5275,8 @@ async function runReadBeforeWriteReview(params: {
       };
     }
     diagnose(step.action.replace(/_/g, '-'));
+    // A plan with nothing but "for_notes" changes no page: a no_change by another name.
+    if (pressureRecord && step.action === 'plan' && step.updates.length === 0) step = { ...step, action: 'no_change' };
 
     if (native?.pilotItinerary && step.action !== 'no_change') {
       return {
@@ -5396,7 +5450,9 @@ async function runReadBeforeWriteReview(params: {
         }
         let shown: ReviewShowResult;
         try {
-          shown = await reviewMemory.show(conceptId, { maxChars: rbw.maxShowChars });
+          // A record is folded only from a whole read of it, whatever its Review left on it for the topic pages.
+          const whole = foldAvailable && conceptId.startsWith(TIMELINE_NAMESPACE);
+          shown = await reviewMemory.show(conceptId, { maxChars: whole ? MAX_IDLE_REVIEW_SHOW_CHARS : rbw.maxShowChars });
         } catch (err) {
           return {
             ok: false,
@@ -5487,11 +5543,11 @@ async function runReadBeforeWriteReview(params: {
         .find((path) => shownById.get(path)?.exists && !seenById.has(path) && !step.updates.some((u) => u.path === path));
       const replaced = step.updates.find((u) => u.mode === 'update' && !u.patch && evicted.has(u.path))?.path;
       const page = replaced ?? unseen;
-      const failure = page !== undefined
+      const failure = leftToRecord(step.updates) ?? (page !== undefined
         ? pageRefused('plan-read-evicted', page,
             `${native ? 'Native' : 'Late'} Review plan rests on the text of ${page}, which the pass folded away and did not read again; nothing was written or credited`,
             replaced === undefined ? { key: 'plan-target-unread' } : {})
-        : resolvePatches(step.updates);
+        : resolvePatches(step.updates));
       if (failure) {
         if (correct(mending.get(failure), responseText)) continue rounds;
         return failure;
@@ -5525,7 +5581,7 @@ async function runReadBeforeWriteReview(params: {
             branch: native.branch,
             ...(native.openedFingerprint !== undefined ? { openedFingerprint: native.openedFingerprint } : {}),
           });
-      if (step.action === 'no_change' && hadCandidates && queries.length === 0) {
+      if (step.action === 'no_change' && hadCandidates && !searched()) {
         const failure = searchRequired('candidate-search-required');
         if (correct(mending.get(failure), responseText)) continue rounds;
         return failure;
@@ -5616,7 +5672,7 @@ async function runReadBeforeWriteReview(params: {
     }
 
     if (step.action === 'no_change' || (step.action === 'plan' && step.updates.length === 0 && !step.deletes?.length && !step.moves?.length)) {
-      if (hadCandidates && queries.length === 0) {
+      if (hadCandidates && !searched()) {
         const failure = searchRequired('candidate-search-required');
         if (correct(mending.get(failure), responseText)) continue rounds;
         return failure;
@@ -5661,7 +5717,7 @@ async function runReadBeforeWriteReview(params: {
 
     // What every plan of every pass has to hold before its first write: its own text, a search made first, and the version
     // of each page it changes. (A native plan's own text was checked above, before its credit and its fence.)
-    const refused = (native ? null : planRefused(step)) ?? (queries.length === 0 ? searchRequired('plan-search-required') : null);
+    const refused = (native ? null : planRefused(step)) ?? (searched() ? null : searchRequired('plan-search-required'));
     if (refused) {
       if (correct(mending.get(refused), responseText)) continue rounds;
       return refused;
