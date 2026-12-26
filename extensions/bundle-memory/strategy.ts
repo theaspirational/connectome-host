@@ -7653,6 +7653,8 @@ export class BundleMemoryStrategy implements ContextStrategy {
     if (target.need === 'record') {
       return this.startV1RecordRecovery(ctx, target, all, { membrane, model, ceilingTokens, ...(route.kind === 'own' ? { provider: route.provider } : {}) });
     }
+    /** How many passes have recorded this gap and left it open. */
+    const parts = this.v1OpenGaps().find((one) => one.throughSequence === target.throughSequence)?.late.length ?? 0;
     const span = this.v1TimelineSpan(target.fromSequence, target.throughSequence);
     const gap = { ...(target.ordinal !== undefined ? { ordinal: target.ordinal } : {}), fromSequence: target.fromSequence, throughSequence: target.throughSequence,
       fromAt: span.fromAt, throughAt: span.throughAt, rows: span.rows };
@@ -7795,7 +7797,10 @@ export class BundleMemoryStrategy implements ContextStrategy {
       // A gap with no timeline entry has no number: its writes carry the bounds alone.
       writeOrigin: { ...(gap.ordinal !== undefined ? { trigger: 'gap' as const, gap: gap.ordinal } : { trigger: 'unknown' as const }),
         fromSequence: gap.fromSequence, throughSequence: gap.throughSequence },
-      ...(this.config.nativeReview.v1TimelineFiles && !this.v1TimelineOff ? { timelineFile: { session: this.v1TimelineSession(), branch: this.branch ?? '' } } : {}),
+      // A pass over a gap that an earlier one recorded in part and left open has a page of its own: the page of the earlier
+      // one stands as it is, and what this pass found would be on none.
+      ...(this.config.nativeReview.v1TimelineFiles && !this.v1TimelineOff
+        ? { timelineFile: { session: this.v1TimelineSession() + (parts > 0 ? `#${parts}` : ''), branch: this.branch ?? '' } } : {}),
     }).then((outcome): MemoryReviewOutcome | MemoryReviewFailure => {
       corrected = outcome.lateCorrection;
       if (!outcome.ok) {

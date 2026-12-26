@@ -747,6 +747,11 @@ describe.skipIf(!OKFY_PYTHON)(`B3 gap retry with real OKFy (${SUPPORTS_GIT_PUBLI
     );
     expect(noteCommit).toBeDefined();
     expect(noteCommit!.body).toContain(`Okfy-Review-Seq: ${gap.fromSequence}-${gap.throughSequence}`);
+    // Each pass that was recorded has a page of its own: what the second one found is on it, for Idle Review.
+    const records = [...new Set(pack.commits().filter((c) => c.subject.startsWith(`memory(gap #${gap.ordinal}):`))
+      .flatMap((c) => c.paths.filter((path) => path.startsWith('notes/timeline/'))))].map((path) => pack.noteBody(path.replace(/\.md$/, '')));
+    expect(records.filter((record) => record.includes('Decided: partial.'))).toHaveLength(1);
+    expect(records.filter((record) => record.includes('Decided: Tuesday proposal recorded.'))).toHaveLength(1);
     const headDone = pack.head();
     expect(await tickLateAt(r2, secondRetryAt + 30 * RETRY_DAY)).toBe(0);
     expect(pack.head()).toBe(headDone);
