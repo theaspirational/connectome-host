@@ -60,6 +60,7 @@ import {
 } from '../extensions/bundle-memory/review-runner.js';
 import { V1_LATE_CONFLICT_ATTEMPTS, V1_LATE_REQUEST_ATTEMPTS, V1_LATE_REQUEST_PAUSE_MS } from '../extensions/bundle-memory/strategy.js';
 import { V1_SNAPSHOT_TURN_POLL_MS, V1_SNAPSHOT_TURN_WAIT_MAX_MS } from '../extensions/bundle-memory/strategy.js';
+import { createReviewWaits } from '../src/review-wait.js';
 import { V1_HANDOFF_NOTE_NEWER, storedStateFault } from '../extensions/bundle-memory/strategy.js';
 import { V1_BESIDE_DEFER_WAIT_MS } from '../extensions/bundle-memory/strategy.js';
 import { consumePrivateRound, NATIVE_REVIEW_HOST_PARTICIPANT, privateRoundDeferral } from '../extensions/bundle-memory/native-review.js';
@@ -9984,6 +9985,65 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
         expect(h.inferenceErrors).toEqual([]);
       }, 90_000);
     }
+
+    test('background pressure, what the Host\'s terminal and log are told of a wait: two messages held by one Review, one pair of lines; a pass that fails is still one wait; an input no window can carry ends it blocked; a message below 80% is told nothing', async () => {
+      const told: string[] = [];
+      const following = async () => {
+        const made = await earlyHarness(SNAP);
+        const waits = createReviewWaits((e) => told.push(e.state + (e.cause !== undefined ? ` ${e.cause}` : '')));
+        made.h.fw.onTrace((t) => waits.onTrace(made.h.fw, t as { type: string; agentName?: unknown }));
+        told.length = 0;
+        return made;
+      };
+      {
+        const { h } = await following();
+        await realWake(h, 'FIRST: ' + prose(46_000));
+        const round = heldRound(h, { action: 'no_change', summary: 'nothing durable', candidates: [] });
+        const tick = h.fw.maintenanceTick();
+        await within(round.inRound, 'the Review round');
+        await realWake(h, 'SMALL: just now.');
+        expect([h.strategy.getV1ReviewWait(), told]).toEqual([null, []]);
+        push(h, 'OVER: ' + prose(20_000));
+        await until(() => told.length > 0, 'nothing was told');
+        push(h, 'SECOND: and one more.');
+        await Bun.sleep(1_200);
+        expect(told).toEqual(['running']);
+        round.release();
+        await within(tick, 'the end of the tick', 40_000);
+        await until(() => answered(h, 'SECOND: '), 'the messages were not answered', 20_000);
+        await snapDrained(h);
+        expect(told).toEqual(['running', 'started']);
+        expect(h.strategy.getV1ReviewWait()).toBeNull();
+      }
+      {
+        const { h } = await following();
+        await realWake(h, 'FIRST: ' + prose(30_000));
+        const failed = heldRound(h, 'no decision');
+        h.scripted.completeReplies.push(NO_CHANGE);
+        push(h, 'OVER: ' + prose(44_000));
+        const tick = h.fw.maintenanceTick();
+        await within(failed.inRound, 'the Review round');
+        await until(() => told.length > 0, 'nothing was told');
+        failed.release();
+        await within(tick, 'the end of the tick', 40_000);
+        await until(() => answered(h, 'OVER: '), 'the message was not answered', 40_000);
+        await snapDrained(h);
+        expect(told).toEqual(['running', 'started']);
+      }
+      {
+        const { h } = await following();
+        await realWake(h, 'FIRST: ' + prose(30_000));
+        const round = heldRound(h, { action: 'no_change', summary: 'nothing durable', candidates: [] });
+        push(h, 'HUGE: ' + prose(90_000));
+        const tick = h.fw.maintenanceTick();
+        await within(round.inRound, 'the Review round');
+        await until(() => told.length > 0, 'nothing was told');
+        round.release();
+        await within(tick, 'the end of the tick', 40_000);
+        await until(() => told.length > 1, 'the end of the wait was not told', 20_000);
+        expect(told).toEqual(['running', 'blocked held-input-exceeds-room']);
+      }
+    }, 180_000);
 
     test('background pressure, a stop with a message waiting for the pass, and a start again: the stop ends, nothing is credited, and the next message is answered', async () => {
       const { h, clock } = await earlyHarness(SNAP);

@@ -94,6 +94,7 @@ import { applyAgentOverlay, operatorServers, composeMcplChildEnv, overlayWarning
 import { toolClassConfig } from './tool-lifecycle-config.js';
 import { batchModeStartNotice, batchTeardownNotice, batchWebUiNotice, batchEchoLine, BATCH_MCPL_LOG_NOTE } from './batch-mode.js';
 import { createPipedTurns, switchFollowing, traceFollower } from './piped-turns.js';
+import { createReviewWaits } from './review-wait.js';
 import { openReadlineTerminal, type ReadlineTerminal, type ShownPrompt } from './readline-terminal.js';
 import { opsAlertLine, opsAlertOf, type OpsAlertEntry } from './state/ops-alerts.js';
 import { TURN_SETTLED_TRACES } from './state/turn-trace.js';
@@ -822,8 +823,11 @@ async function runPiped(app: AppContext) {
   }, failureHint(app.recipe, process.env, app.credentials), setup ? showsItself : undefined);
   const refused = (): boolean =>
     app.framework.queryInferenceLogs({ agentName: app.agentName, limit: 1 }).entries[0]?.summary?.stopReason === 'refusal';
+  // It logs what it says, and this mode's log is the terminal.
+  const reviewWaits = createReviewWaits(() => {});
   const traces = traceFollower((event) => {
     const e = event as { type: string; [key: string]: unknown };
+    reviewWaits.onTrace(app.framework, e);
     turns.onTrace(e);
     if (e.type === 'ops:alert') onAlert?.(e);
     // agent-framework logs a turn's last inference, with its stop reason, after this trace in the same tick.

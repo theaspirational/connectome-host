@@ -21,6 +21,7 @@ import type { SubagentModule, ActiveSubagent } from './modules/subagent-module.j
 import { FleetTreeAggregator } from './state/fleet-tree-aggregator.js';
 import type { AgentNode } from './state/agent-tree-reducer.js';
 import { emptyUsage, foldUsageSample, type UsageCounts, type UsageSample } from './state/stream-usage.js';
+import { createReviewWaits, REVIEW_WAIT_EVENT, reviewWaitText } from './review-wait.js';
 import { retractionMarksRows, STREAM_END_TRACES, TURN_RUNNING_TRACES, traceError } from './state/turn-trace.js';
 import { createFailureLines, createTurnFailures, turnEndedLine, type FailureStep } from './state/turn-failures.js';
 import { credentialActionHint, opsAlertLine, opsAlertOf, type OpsAlertEntry } from './state/ops-alerts.js';
@@ -207,6 +208,10 @@ export function formatWireEvent(evt: WireEvent): { text: string; color: string }
         : outcome === 'stopped' ? 'waiting turn stopped'
         : outcome === 'removed' ? 'waiting turn removed' : 'compression wait ended';
       return { text: `─ ${get('agentName') ?? '?'}: ${detail} ─`, color: DIM_GRAY };
+    }
+    case REVIEW_WAIT_EVENT: {
+      const text = reviewWaitText(evt as { state?: unknown; cause?: unknown });
+      return text === null ? null : { text: `─ ${get('agentName') ?? '?'}: ${text} ─`, color: get('state') === 'started' ? DIM_GRAY : YELLOW };
     }
     case 'inference:turn_ended':
     case 'inference:aborted':
@@ -2098,9 +2103,12 @@ export async function runTui(context: AppContext | AttachedTerminal, following?:
     updateStatus();
   }
 
+  const reviewWaits = createReviewWaits((event) => onTrace(event));
   function onTrace(event: Record<string, unknown>) {
     const agent = event.agentName as string | undefined;
     interrupts.onTrace(event as { type: string; agentName?: unknown });
+    // An attached terminal hears of these waits from its Host.
+    if (app && event.type !== REVIEW_WAIT_EVENT) reviewWaits.onTrace(app.framework, event as { type: string; agentName?: unknown });
     let rootEnd: RootTurnEnd | null = null;
     if (agent === rootAgentName) {
       const step = rootTurnStep(rootTurnShowing, event as { type: string });
@@ -2216,6 +2224,7 @@ export async function runTui(context: AppContext | AttachedTerminal, following?:
         break;
       }
 
+      case REVIEW_WAIT_EVENT:
       case 'inference:held':
       case 'inference:hold_ended': {
         const line = formatWireEvent(event as WireEvent);

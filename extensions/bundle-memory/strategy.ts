@@ -1255,6 +1255,17 @@ export class BundleMemoryStrategy implements ContextStrategy {
     return { state, cacheWindow, text: idleReviewStatusText(cacheWindow, state, this.v1TimelinePageMissing) };
   }
 
+  /**
+   * For the Host's terminal, log and status: what a turn the admission holds waits for (src/review-wait.ts). Null when
+   * none is held here. Read-only and in process, like the line above.
+   */
+  getV1ReviewWait(): { state: 'running' | 'held' } | { state: 'blocked'; cause: string } | null {
+    const pressure = this.admissionPressure;
+    if (!pressure?.parkedHere) return null;
+    if (pressure.stop) return { state: 'blocked', cause: pressure.stop };
+    return { state: this.activeReviewPromise && this.activeReviewMode === 'native' ? 'running' : 'held' };
+  }
+
   /** Bound only by the fresh Host headless Pilot, never by startup history. */
   bindPilotReviewAdmission(ready: () => boolean, send: <T>(send: () => Promise<T>) => Promise<T>): void {
     if (!this.config.nativeReview.pilotItinerary) return;
