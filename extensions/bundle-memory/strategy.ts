@@ -7460,7 +7460,9 @@ export class BundleMemoryStrategy implements ContextStrategy {
       revalidateBeforeWrite: (_maxSeq, _digest, conceptId) => begins(this.coordinator.reviewMemory?.publications ? undefined : conceptId),
       revalidateAtDispatch: (_maxSeq, _digest, conceptId) => begins(conceptId),
       writeJournal: { save: (journal) => this.saveReviewWriteJournal(journal) },
-      writeOrigin: { trigger },
+      // It is about no row, but its commits must say so: one without rows would make the history prove nothing of any gap
+      // around it (BundleStore.gapHistory), and its plan in doubt would hold every gap. The last credited row is in none.
+      writeOrigin: { trigger, fromSequence: this.state.reviewedThroughSequence, throughSequence: this.state.reviewedThroughSequence },
     });
     if (!outcome.ok) return outcome;
     const prev = this.state;

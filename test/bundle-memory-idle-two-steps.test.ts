@@ -5,6 +5,7 @@
  */
 import { extensionRequestHooks } from './bundle-memory-host.js';
 import { afterEach, describe, expect, test } from 'bun:test';
+import { execFileSync } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { AgentFramework, HistoryModule, type Module, type ProcessEvent } from '@animalabs/agent-framework';
@@ -16,6 +17,7 @@ import {
   hostMembraneRegistry, PRIVATE_COMPLETION_EVIDENCE, registerPrivateAttemptView, type DeclaresPrivateCompletionEvidence,
 } from '../src/private-provider-attempt.js';
 import { validateRecipe } from '../src/recipe.js';
+import { BundleStore } from '../extensions/bundle-memory/bundle-store.js';
 import { BundleMemoryCoordinator } from '../extensions/bundle-memory/coordinator.js';
 import { readDnaManifest } from '../extensions/bundle-memory/dna-manifest.js';
 import { BundleMemoryModule } from '../extensions/bundle-memory/module.js';
@@ -23,6 +25,7 @@ import { digest, OkfyWriteRefusedError, type ReviewMemory } from '../extensions/
 import { BundleMemoryStrategy } from '../extensions/bundle-memory/strategy.js';
 import { isIdleTimelinePage, timelineFoldState } from '../extensions/bundle-memory/timeline-file.js';
 import { resolveBundleMemoryConfig } from '../extensions/bundle-memory/types.js';
+import { reviewWriteWire, type ReviewWriteOrigin } from '../extensions/bundle-memory/write-origin.js';
 
 const AGENT = 'PilotAgent';
 const REVIEW = '[Memory Review: private pass]';
@@ -272,6 +275,39 @@ describe('an Idle Review in two steps', () => {
     expect(h.written).toEqual(['core/standing', h.record()]);
     expect(h.open()).toEqual([]);
     expect(h.outcomes).toEqual(['credited']);
+  }, 60_000);
+
+  test('what step 2 writes names the rows it follows, so a gap recorded before or after it can still be retried', async () => {
+    const { h } = await conversation();
+    const origins: Array<ReviewWriteOrigin | undefined> = [];
+    const inner = h.strategy as unknown as { saveReviewWriteJournal(journal: { origin?: ReviewWriteOrigin } | null): void };
+    const save = inner.saveReviewWriteJournal.bind(h.strategy);
+    inner.saveReviewWriteJournal = (journal) => { if (journal) origins.push(journal.origin); save(journal); };
+    h.adapter.replies.push(recorded(), ...tidying(h));
+    await h.tick();
+    expect(steps(h)).toEqual([1, 2, 2]);
+    const through = h.strategy.getReviewedThroughSequence();
+    const [first, last] = [origins[0]!, origins.at(-1)!];
+    expect(last).toEqual({ trigger: first.trigger, fromSequence: through, throughSequence: through });
+
+    // The history as OKFy writes it from those records, and a gap after the stretch whose first Gap Review failed.
+    const bundle = join(h.dir, 'bundle');
+    const git = (at: number, ...args: string[]) => execFileSync('git', ['-C', bundle, '-c', 'user.name=Synthetic', '-c', 'user.email=synthetic@example.invalid', ...args], {
+      env: { PATH: process.env.PATH ?? '', GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null', GIT_COMMITTER_DATE: `@${at} +0000`, GIT_AUTHOR_DATE: `@${at} +0000` } });
+    const commit = (at: number, origin: ReviewWriteOrigin) => {
+      const { trigger, seq } = reviewWriteWire(origin) as { trigger: string; seq?: number[] };
+      h.put(TOPIC, page('Meetings', `Version ${at}.`));
+      git(at, 'add', '-A');
+      git(at, 'commit', '-qm', `memory(${trigger}): write: ${TOPIC}`, '-m', `Okfy-Operation: op-${at}${seq ? `\nOkfy-Review-Seq: ${seq.join('-')}` : ''}`);
+    };
+    git(1_000, 'init', '-q', '-b', 'main');
+    commit(1_000, first);
+    commit(1_100, last);
+    const store = new BundleStore({ bundlePath: bundle, dnaSha256: readDnaManifest(bundle).sha256 });
+    const gap = () => store.gapHistory(3, through + 1, through + 4, 2_000_000, through + 20);
+    expect(gap()).toBe('clean');
+    commit(3_000, last);
+    expect(gap()).toBe('clean');
   }, 60_000);
 
   test('nothing to tidy: step 2 sends no request; a record without an answer about notes stays open for it', async () => {
