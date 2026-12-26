@@ -541,38 +541,3 @@ test('default listing skips the timeline branch even when its records would fill
   expect(overview(root, { prefix: 'notes/timeline-extra' }).pages).toBe(1);
   expect(overview(root, { prefix: 'notes/timeline' }).pages).toBe(60);
 });
-
-test('ordinary stdio changes only tools/list and preserves IDs and single-note reads', async () => {
-  const root = bundle({ 'notes/a.md': 'test note' });
-  const server = join(root, 'server');
-  writeFileSync(server, `#!${process.execPath}
-import { createInterface } from 'node:readline';
-for await (const line of createInterface({ input: process.stdin })) {
-  const { id, params } = JSON.parse(line);
-  const tools = [{ name: 'okfy_query', description: 'raw' }, { name: 'other' }];
-  console.log(JSON.stringify({ jsonrpc: '2.0', id, result: { tools, params } }));
-}`, { mode: 0o700 });
-  const child = Bun.spawn([process.execPath, 'extensions/bundle-memory/read-only-stdio.ts', server, root],
-    { stdin: 'pipe', stdout: 'pipe' });
-  const params = { name: 'okfy_show', arguments: { concept_id: 'notes/a' } };
-  try {
-    for (const request of [{ id: 'list', method: 'tools/list' }, { id: 2, method: 'tools/call', params }]) {
-      child.stdin.write(JSON.stringify({ jsonrpc: '2.0', ...request }) + '\n');
-    }
-    await child.stdin.flush();
-    let data = '';
-    for await (const chunk of child.stdout) {
-      data += new TextDecoder().decode(chunk);
-      if (data.split('\n').length >= 3) break;
-    }
-    const replies = data.trim().split('\n').map(line => JSON.parse(line));
-    expect(replies[0].id).toBe('list');
-    expect(replies[0].result.tools[0].inputSchema.properties.text.type).toBe('string');
-    expect(replies[0].result.tools[1]).toEqual({ name: 'other' });
-    expect(replies[1]).toMatchObject({ id: 2, result: { params } });
-    expect(replies[1].result.tools[0].description).toBe('raw');
-  } finally {
-    child.stdin.end();
-    await child.exited;
-  }
-});

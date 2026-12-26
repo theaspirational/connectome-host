@@ -1,9 +1,9 @@
 import { existsSync, lstatSync, realpathSync } from 'node:fs';
 import { dirname, isAbsolute, join, resolve, sep } from 'node:path';
-import { fileURLToPath } from 'node:url';
 import { globMatch, type McplServerConfig } from '@animalabs/agent-framework';
 import type { HostRecipe as Recipe } from './host-api.js';
-import { ordinaryMemoryTools, READ_MAIN } from './notes-scope.js';
+import type { MemoryReads } from './memory-tools.js';
+import { ordinaryMemoryTools } from './notes-scope.js';
 import { publicationScratchPath } from './okfy.js';
 import { PUBLICATION_SCRATCH_ENV } from './publication-link.js';
 import { canonical, isolateOrdinaryConnector, type ResolvedOrdinaryConnectors } from './ordinary-connectors.js';
@@ -130,16 +130,18 @@ export function isolateMemoryTools(
   const shared = prefixes.find((p, i) => prefixes.indexOf(p) !== i);
   if (shared !== undefined) refuse(`two resolved connectors share the toolPrefix "${shared}"`);
   const reviewServer = { ...server, args: ['serve', root], toolHints: false };
+  const reads: MemoryReads = {
+    server: reviewServer, root, readMain,
+    // The order OKFy lists them in.
+    tools: ['okfy_query', 'okfy_show', 'okfy_overview'].filter(name => enabled.includes(name) && !blocked(name)),
+  };
   return {
     reviewServer,
-    servers: [{
-      ...reviewServer,
-      command: process.execPath,
-      args: ['--no-env-file', fileURLToPath(new URL('./read-only-stdio.ts', import.meta.url)), server.command, root,
-        ...(readMain ? [READ_MAIN] : [])],
-    }, ...ordinary],
+    /** The agent's own memory tools (memory-tools.ts). They need no server of the framework's. */
+    reads,
+    servers: ordinary,
     // AF's fast pre-dispatch path for resident calls (including resolved acts).
-    // The connector facade is authoritative: AF exempts unknown public callers
+    // The module's own checks are authoritative: AF exempts unknown public callers
     // and module callers, and its deny list does not inspect input.
     denyToolsAtDispatch: enabled.filter(name => !ordinaryMemoryTools.has(name)).map(name => 'memory--' + name),
   };

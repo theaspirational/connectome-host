@@ -5,6 +5,7 @@ import { BundleMemoryCoordinator, resolveLateReviewRoute } from './coordinator.j
 import { BundleMemoryStrategy } from './strategy.js';
 import { BundleMemoryModule } from './module.js';
 import { isolateMemoryTools, offersHistorySearch } from './dispatch.js';
+import type { MemoryReads } from './memory-tools.js';
 import { openReviewMemory, publicationScratchPath } from './okfy.js';
 import { lostConversation } from './publication-link.js';
 import { refuseReviewRoundWithoutItsImages } from './native-review.js';
@@ -57,7 +58,7 @@ export {
   type PublicationOutcome,
   type PublicationPrefix,
 } from './publication-journal.js';
-// Used only with the `gitPublication` option as well, by the ordinary reader process (main-reads.ts).
+// Used only with the `gitPublication` option as well, by the agent's memory tools (main-reads.ts).
 export {
   bindConfirmedReads,
   type ConfirmedNote,
@@ -142,12 +143,14 @@ export function register(api: ExtensionApi, rawConfig: Record<string, unknown>):
   });
 
   let reviewServer: McplServerConfig | undefined;
+  let memoryReads: MemoryReads | undefined;
   /** The Web UI's configured basicAuth user name, read from the recipe the host runs; undefined where none is configured. */
   let operatorName: string | undefined;
   api.registerToolIsolation((recipe, servers, storePath) => {
-    const { reviewServer: config, ...isolated } = isolateMemoryTools(recipe, servers, resolved.bundlePath, storePath,
+    const { reviewServer: config, reads, ...isolated } = isolateMemoryTools(recipe, servers, resolved.bundlePath, storePath,
       resolved.ordinaryConnectors, resolved.gitPublication === true);
     reviewServer = config;
+    memoryReads = reads;
     coordinator.historySearchAvailable = offersHistorySearch(recipe);
     coordinator.reviewRetry = recipe.agent.retry as typeof coordinator.reviewRetry;
     // The host's own default where the recipe names none (resolveProvider).
@@ -167,7 +170,7 @@ export function register(api: ExtensionApi, rawConfig: Record<string, unknown>):
       return openReviewMemory(reviewServer, { journal: () => coordinator.publications, scratch: publicationScratchPath(resolved.bundlePath),
         head: () => coordinator.store.gitHead(),
         ledgerBeforeWrite: async () => await coordinator.ledgerBeforeWrite?.() ?? null });
-    });
+    }, () => memoryReads);
     return module;
   });
   // The operator's Memory Review write-hold workflow (review-hold-routes.ts).

@@ -296,7 +296,7 @@ describe('native Memory Review core update (pinned OKFy, product recipe path)', 
         denyToolsAtDispatch: isolated.denyToolsAtDispatch,
       }],
       modules: [new InboxModule(), bundleMod, history],
-      mcplServers: isolated.servers,
+      mcplServers: isolated.servers, channelTools: true,
     });
     frameworks.push(fw);
     bundleMod.setFramework(fw);

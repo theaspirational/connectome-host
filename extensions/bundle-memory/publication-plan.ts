@@ -104,6 +104,9 @@ export class PublicationPlan {
     }
   }
 
+  /** Whether its clone is still there in the process that made it. */
+  get open(): boolean { return this.phase !== 'closed'; }
+
   /** Every core/ page as it is after the steps so far. Staged only: none of it is live. */
   get core(): readonly StagedCorePage[] { return this.pages; }
 

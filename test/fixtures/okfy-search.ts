@@ -26,7 +26,7 @@ for line in sys.stdin:
 let child: ChildProcessWithoutNullStreams | undefined;
 const waiting: Array<(line: string) => void> = [];
 
-/** okfy_query of the bundle at `root`, as read-only-stdio.ts asks it. */
+/** okfy_query of the bundle at `root`, as memory-tools.ts asks it. */
 export const okfyQuery = (root: string): OkfyQuery => async input => {
   if (!child) {
     child = spawn(OKFY_PYTHON, ['-B', '-c', SERVER]);

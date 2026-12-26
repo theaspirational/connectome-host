@@ -86,7 +86,7 @@ export async function openHost(m: HostModules, o: OpenOptions) {
   const isolated = m.dispatch.isolateMemoryTools(recipe, [{
     id: 'memory', toolPrefix: 'memory', command: o.launcherPath, args: ['serve', o.bundleDir], env: o.env, enabledTools: MEMORY_TOOLS,
   }], o.bundleDir, o.storePath);
-  const memoryModule = new BundleMemoryModule(coordinator, () => m.okfy.openReviewMemory(isolated.reviewServer));
+  const memoryModule = new BundleMemoryModule(coordinator, () => m.okfy.openReviewMemory(isolated.reviewServer), () => isolated.reads);
 
   // Priced by the store the strategy was given. An earlier release's estimate takes options there and reads none of it.
   const scripted = new ScriptedAdapter(m, (n) => estimateNativeRequestTokens(n,
@@ -122,6 +122,7 @@ export async function openHost(m: HostModules, o: OpenOptions) {
     // pending-pack rollover is a retried select: 'Retry rollover with pending memory pack').
     modules: [memoryModule, inbox, new HistoryModule()],
     mcplServers: isolated.servers,
+    channelTools: true,
     agents: [m.ext.withToolIsolation(
       { ...m.fac.buildFrameworkAgentConfig(recipe, AGENT, MODEL, strategy), contextBudgetTokens: CONTEXT_BUDGET },
       { denyToolsAtDispatch: isolated.denyToolsAtDispatch },

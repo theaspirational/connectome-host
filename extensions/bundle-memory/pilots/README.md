@@ -170,17 +170,22 @@ the grant before you have seen which.
 ## Runtime boundaries
 
 - `OKFY_MEMORY_COMMAND` names the pinned stdio launcher and
-  `MEMORY_BUNDLE_PATH` names that same provisioned bundle for both connections.
+  `MEMORY_BUNDLE_PATH` names the provisioned bundle it serves.
   Use absolute paths. The Host accepts only one resolved connector, named and
-  prefixed `memory`, serving a standalone bundle checkout over legacy stdio. It leaves the
-  discovery allowlist, descriptions, schemas and order alone. This does not
-  establish cache reuse.
-- The ordinary connection cannot dispatch a mutation to OKFy. AF denies
-  enabled non-read names for the resident, including calls that resolve
-  through a server tab. A stdio gate also applies an allowlist and checks
-  arguments before the underlying connector sees any invocation. Generic
-  Host, unknown-caller and module-origin AF calls use the same gate. Neither
-  actor strings nor the review's running state grant authority.
+  prefixed `memory`, serving a standalone bundle checkout over legacy stdio.
+- No OKFy process stands by. The Host answers the agent's memory tools itself
+  and starts OKFy with that launcher when a search or a Memory Review asks it
+  something; further calls share the process, which is ended after 30 seconds
+  without one. An OKFy that was killed, hangs or cannot be started costs at
+  most the search that needed it: the tools stay, the next call starts OKFy
+  again, and a read or a plan of a Review that finds it gone starts another.
+  A start takes about half a second, and a first search in 2000 notes about a
+  second more.
+- The agent's memory tools cannot dispatch a mutation to OKFy: they are the
+  three reads, whatever `enabledTools` names, and check their arguments before
+  OKFy sees any. AF also denies enabled non-read names for the resident.
+  Generic Host, unknown-caller and module-origin AF calls meet the same checks.
+  Neither actor strings nor the review's running state grant authority.
 - `okfy_show` accepts a single canonical ID under `notes/`, not batches,
   links, or core/DNA IDs. The Host itself lists the notes (`okfy_overview`);
   `okfy_query` is OKFy's own search, which the Host limits to `notes/` and,
@@ -665,7 +670,7 @@ bundle `HEAD` that must not move meanwhile. Per recorded operation:
 - *not-landed*: no commit, no receipt row, the concept at its base at `HEAD`
   and in the working tree, and no writer of the operation can still commit:
   it was never dispatched, OKFy answered a refusal, or it was dispatched
-  through a Review client of this same running Host whose OKFy process the
+  through a Review client of this same running Host whose OKFy processes the
   framework has confirmed exited. For that last case the Host closes its own
   Review client first (the framework's close resolves only on the child's
   exit), reads the evidence again, and opens a fresh client afterwards.

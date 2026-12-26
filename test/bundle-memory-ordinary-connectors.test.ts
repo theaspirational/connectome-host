@@ -131,13 +131,13 @@ describe('bundle-memory ordinary connectors (Zulip and shell opt-in)', () => {
     } as unknown as McplServerConfig);
     const alone = isolateMemoryTools(recipe, [memory()], bundleDir, storeDir);
     const out = isolate(recipe, [memory(), zulip(), telegram()], optIn);
-    expect(out.servers).toHaveLength(3);
-    expect(out.servers[0]).toEqual(alone.servers[0]!);
+    expect(out.servers).toHaveLength(2);
+    expect(out.reads).toEqual(alone.reads);
     expect(out.reviewServer).toEqual(alone.reviewServer);
     expect(out.denyToolsAtDispatch).toEqual(alone.denyToolsAtDispatch);
     // The closed kinds keep their own contract beside an open connector.
-    expect(out.servers[1]).toEqual({ ...zulip(), toolHints: false, disabledCapabilities: ['contextHooks', 'inferenceRequest'] } as McplServerConfig);
-    expect(out.servers[2]).toEqual({ ...telegram(), disabledCapabilities: ['contextHooks', 'inferenceRequest'] } as McplServerConfig);
+    expect(out.servers[0]).toEqual({ ...zulip(), toolHints: false, disabledCapabilities: ['contextHooks', 'inferenceRequest'] } as McplServerConfig);
+    expect(out.servers[1]).toEqual({ ...telegram(), disabledCapabilities: ['contextHooks', 'inferenceRequest'] } as McplServerConfig);
     // What still protects memory: the prefix, the bundle and the store.
     expect(() => isolate(recipe, [memory(), zulip(), telegram({ toolPrefix: 'memory_x' })], optIn)).toThrow(/toolPrefix/);
     expect(() => isolate(recipe, [memory(), zulip(), telegram({ toolPrefix: undefined })], optIn)).toThrow(/toolPrefix/);
@@ -166,16 +166,16 @@ describe('bundle-memory ordinary connectors (Zulip and shell opt-in)', () => {
     const recipe = await recipeWith(OPT_IN);
     const alone = isolateMemoryTools(recipe, [memory()], bundleDir, storeDir);
     const both = isolate(recipe, [memory(), zulip()]);
-    expect(both.servers).toHaveLength(2);
-    expect(both.servers[0]).toEqual(alone.servers[0]!);
+    expect(both.servers).toHaveLength(1);
+    expect(both.reads).toEqual(alone.reads);
     expect(both.reviewServer).toEqual(alone.reviewServer);
     expect([...both.denyToolsAtDispatch].sort()).toEqual(MEMORY_DENIED);
     expect(both.denyToolsAtDispatch).toEqual(alone.denyToolsAtDispatch);
-    expect(both.servers[1]).toEqual({
+    expect(both.servers[0]).toEqual({
       ...zulip(), toolHints: false, disabledCapabilities: ['contextHooks', 'inferenceRequest'],
     } as McplServerConfig);
     const kept = isolate(recipe, [memory(), zulip({ disabledCapabilities: ['channels.streaming', 'contextHooks'] })]);
-    expect(kept.servers[1]!.disabledCapabilities).toEqual(['channels.streaming', 'contextHooks', 'inferenceRequest']);
+    expect(kept.servers[0]!.disabledCapabilities).toEqual(['channels.streaming', 'contextHooks', 'inferenceRequest']);
     // Host wiring adds the isolation denials to the agent's own; nothing is dropped.
     const own: { name: string; allowedTools: string[]; denyToolsAtDispatch?: string[] } = { name: 'A',
       allowedTools: ['zulip--send_message', 'memory--okfy_show'], denyToolsAtDispatch: ['zulip--send_dm', 'memory--okfy_write'] };
@@ -251,15 +251,15 @@ describe('bundle-memory ordinary connectors (Zulip and shell opt-in)', () => {
     const recipe = await recipeWith(SHELL_OPT_IN);
     const alone = isolateMemoryTools(recipe, [memory()], bundleDir, storeDir);
     const withShell = isolate(recipe, [memory(), shell()], SHELL_OPT_IN);
-    expect(withShell.servers[0]).toEqual(alone.servers[0]!);
+    expect(withShell.reads).toEqual(alone.reads);
     expect(withShell.reviewServer).toEqual(alone.reviewServer);
     expect([...withShell.denyToolsAtDispatch].sort()).toEqual(MEMORY_DENIED);
-    expect(withShell.servers[1]).toEqual({
+    expect(withShell.servers[0]).toEqual({
       ...shell(), toolHints: false, disabledCapabilities: ['contextHooks', 'inferenceRequest'],
     } as McplServerConfig);
     const both = { ...OPT_IN, ...SHELL_OPT_IN };
     expect(isolate(recipe, [memory(), zulip(), shell()], both).servers.map(s => `${s.id}:${s.toolPrefix}`))
-      .toEqual(['memory:memory', 'zulip:zulip', 'shell:shell']);
+      .toEqual(['zulip:zulip', 'shell:shell']);
     // Each kind is its own opt-in: a shell needs its id named as kind shell.
     expect(() => isolate(recipe, [memory(), zulip(), shell()], OPT_IN)).toThrow(/plus only opted-in ordinaryConnectors/);
     expect(() => isolate(recipe, [memory(), shell()], { shell: { kind: 'zulip' } }))
@@ -356,7 +356,7 @@ describe('bundle-memory ordinary connectors (Zulip and shell opt-in)', () => {
     }
     for (const env of usable) {
       expect(clientUsable(env)).toBe(true);
-      expect(isolate(recipe, [memory(), shell({ env })], SHELL_OPT_IN).servers).toHaveLength(2);
+      expect(isolate(recipe, [memory(), shell({ env })], SHELL_OPT_IN).servers).toHaveLength(1);
     }
     for (const path of [join(bundleDir, 'token'), join(bundleDir, '.git', 'token'), join(storeDir, 'token')]) {
       refused(shell({ env: { ...shell().env, SESSION_SERVER_TOKEN_FILE: path } }), /inside the bundle or the Host session store/);
@@ -364,7 +364,7 @@ describe('bundle-memory ordinary connectors (Zulip and shell opt-in)', () => {
     // Controls: the defaults (localhost:3100), a loopback URL and an inline token are admitted.
     for (const env of [{}, { SESSION_SERVER_URL: 'ws://127.0.0.1:43100' }, { SESSION_SERVER_URL: 'ws://[::1]:43100/' },
       { SESSION_SERVER_TOKEN: 'synthetic', SESSION_SERVER_HOST: 'localhost' }, { AGENT_TIMEZONE: 'UTC' }]) {
-      expect(isolate(recipe, [memory(), shell({ env })], SHELL_OPT_IN).servers).toHaveLength(2);
+      expect(isolate(recipe, [memory(), shell({ env })], SHELL_OPT_IN).servers).toHaveLength(1);
     }
   });
 
@@ -374,7 +374,7 @@ describe('bundle-memory ordinary connectors (Zulip and shell opt-in)', () => {
     expect(() => isolateWith(plain, plainRecipe, [memory(), zulip()], storeDir)).toThrow(/exactly one resolved connector/);
     const recipe = await recipeWith(OPT_IN);
     const registry = await loadExtensions(recipe);
-    expect(isolateWith(registry, recipe, [memory(), zulip()], storeDir).servers.map(s => s.id)).toEqual(['memory', 'zulip']);
+    expect(isolateWith(registry, recipe, [memory(), zulip()], storeDir).servers.map(s => s.id)).toEqual(['zulip']);
   });
 
   // ---- The Host's own config route: recipe file -> loadRecipe -> mergeRecipeServers
@@ -410,7 +410,7 @@ describe('bundle-memory ordinary connectors (Zulip and shell opt-in)', () => {
     const withZulip = (extra: Record<string, unknown>) => throughHostRoute({
       ordinaryConnectors: OPT_IN, mcpServers: { zulip: { ...ZULIP_ENTRY(), ...extra } },
     });
-    expect((await withZulip({ sourceMeta }))()).toEqual(['memory:memory', 'zulip:zulip']);
+    expect((await withZulip({ sourceMeta }))()).toEqual(['zulip:zulip']);
     for (const malformed of [null, true, [], {}, { external: false }, { external: 'true' },
       { external: 1 }, { external: true, ref: 'other' }, { external: true, url: 'https://example.invalid' }]) {
       expect(await withZulip({ sourceMeta: malformed })).toThrow(/unsupported fields: sourceMeta/);
@@ -450,15 +450,15 @@ describe('bundle-memory ordinary connectors (Zulip and shell opt-in)', () => {
     // Controls: the valid one-key config, a matching embedded id (the schema allows an id equal to its key),
     // and an intentional same-key overlay replacement are still admitted.
     expect((await throughHostRoute({ ordinaryConnectors: OPT_IN, mcpServers: { zulip: ZULIP_ENTRY() } }))())
-      .toEqual(['memory:memory', 'zulip:zulip']);
+      .toEqual(['zulip:zulip']);
     expect((await throughHostRoute({ ordinaryConnectors: OPT_IN, mcpServers: { zulip: { ...ZULIP_ENTRY(), id: 'zulip' } } }))())
-      .toEqual(['memory:memory', 'zulip:zulip']);
+      .toEqual(['zulip:zulip']);
     const replacement = { ...ZULIP_ENTRY(), args: [FAKE_ZULIP, '--replaced'] };
     const replaced = await throughHostRoute({ ordinaryConnectors: OPT_IN, mcpServers: { zulip: ZULIP_ENTRY() },
       overlay: { zulip: replacement as AgentOverlayEntry } });
-    expect(replaced()).toEqual(['memory:memory', 'zulip:zulip']);
+    expect(replaced()).toEqual(['zulip:zulip']);
     // Without the opt-in nothing changes: memory alone passes, anything else is refused as before.
-    expect((await throughHostRoute({}))()).toEqual(['memory:memory']);
+    expect((await throughHostRoute({}))()).toEqual([]);
     expect(await throughHostRoute({ mcpServers: { zulip: ZULIP_ENTRY(), fixtureAlias: { ...ZULIP_ENTRY() } } }))
       .toThrow(/requires exactly one resolved connector: id and toolPrefix memory$/);
   });
@@ -493,8 +493,8 @@ describe('bundle-memory ordinary connectors (Zulip and shell opt-in)', () => {
     expect(await withEnv({ ZULIP_STATE_DIR: state, ZULIP_USERNAME: 'a/b@example.invalid' })).toThrow(/session id containing a path separator/);
     // Valid separated locations are admitted.
     expect((await withEnv({ ZULIP_STATE_DIR: state, ZULIP_FILTERS_FILE: join(tmpRoot, 'filters', 'f.json'),
-      ZULIP_SESSION_ID: 'bot' }))()).toEqual(['memory:memory', 'zulip:zulip']);
-    expect((await withEnv({ HOME: join(tmpRoot, 'zulip-home') }))()).toEqual(['memory:memory', 'zulip:zulip']);
+      ZULIP_SESSION_ID: 'bot' }))()).toEqual(['zulip:zulip']);
+    expect((await withEnv({ HOME: join(tmpRoot, 'zulip-home') }))()).toEqual(['zulip:zulip']);
   });
 
   test('host route: a sample-derived shell profile resolves through recipe, overlay and child env', async () => {
@@ -514,13 +514,13 @@ describe('bundle-memory ordinary connectors (Zulip and shell opt-in)', () => {
       const both = { ...OPT_IN, shell: { kind: 'shell' } };
       // AGENT_TIMEZONE, added by the Host to every child env, is accepted.
       expect((await throughHostRoute({ ordinaryConnectors: both, mcpServers: { zulip: ZULIP_ENTRY(), shell: SHELL_ENTRY() } }))())
-        .toEqual(['memory:memory', 'zulip:zulip', 'shell:shell']);
+        .toEqual(['zulip:zulip', 'shell:shell']);
       // Cook's provenance marker on the recipe-owned shell entry is inert; every other
       // shell check still applies, and a malformed or overlay-carried marker is refused.
       const sourceMeta = { external: true };
       const shellOnly = { shell: { kind: 'shell' } };
       expect((await throughHostRoute({ ordinaryConnectors: shellOnly, mcpServers: { shell: { ...SHELL_ENTRY(), sourceMeta } } }))())
-        .toEqual(['memory:memory', 'shell:shell']);
+        .toEqual(['shell:shell']);
       for (const malformed of [null, true, [], {}, { external: false }, { external: true, ref: 'other' }]) {
         expect(await throughHostRoute({ ordinaryConnectors: shellOnly,
           mcpServers: { shell: { ...SHELL_ENTRY(), sourceMeta: malformed } } })).toThrow(/unsupported fields: sourceMeta/);
@@ -556,7 +556,7 @@ describe('bundle-memory ordinary connectors (Zulip and shell opt-in)', () => {
       // Control: a same-key overlay replacement with the same contract is admitted.
       expect((await throughHostRoute({ ordinaryConnectors: both, mcpServers: { shell: SHELL_ENTRY() },
         overlay: { shell: { ...OVERLAY_SHELL(), enabledTools: ['runCommand'] } as AgentOverlayEntry } }))())
-        .toEqual(['memory:memory', 'shell:shell']);
+        .toEqual(['shell:shell']);
       // The Zulip-only opt-in does not admit a shell, and no opt-in still means memory alone.
       expect(await throughHostRoute({ ordinaryConnectors: OPT_IN, mcpServers: { shell: SHELL_ENTRY() } }))
         .toThrow(/plus only opted-in ordinaryConnectors/);
@@ -778,7 +778,7 @@ describe('bundle-memory ordinary connectors (Zulip and shell opt-in)', () => {
     const servers = mergeRecipeServers(structuredClone(recipe.mcpServers!) as never, [])
       .map(s => (s.id === 'memory' ? { ...s, env: okfyEnv() } : { ...s, env: composeMcplChildEnv(s.env as Record<string, string>, 'UTC') })) as McplServerConfig[];
     const isolated = isolateWith(registry, recipe, servers, storeDir);
-    expect(isolated.servers.map(s => `${s.id}:${s.toolPrefix}`)).toEqual(['memory:memory', 'zulip:zulip', 'shell:shell']);
+    expect(isolated.servers.map(s => `${s.id}:${s.toolPrefix}`)).toEqual(['zulip:zulip', 'shell:shell']);
     const model = recipe.agent.model!;
     const strategy = buildFrameworkStrategy(recipe, model, 'UTC', registry, 'PilotAgent') as BundleMemoryStrategy;
     const bundleMod = registry.modules[0]!.factory({ timeZone: 'UTC', storePath: storeDir, model, config: registry.modules[0]!.config, agentName: 'PilotAgent', denyTools: [], strategyFactory: () => buildFrameworkStrategy(recipe, model, 'UTC', registry, 'PilotAgent') }) as BundleMemoryModule;

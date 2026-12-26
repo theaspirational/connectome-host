@@ -1,6 +1,6 @@
 /**
  * The ordinary notes reads under the extension's `gitPublication` option
- * (EQN70 A4.4): read-only-stdio.ts answers okfy_show, okfy_query and
+ * (EQN70 A4.4): memory-tools.ts answers okfy_show, okfy_query and
  * okfy_overview here, from Git alone. The working tree is never read, so a
  * draft, the index or a write that is under way is never shown. Only a search
  * asks OKFy, which is given the commit to search and reads it from Git too.
@@ -44,8 +44,6 @@
  *  or the record or the history cannot be read. The two refs are not read in one
  *  instant, so a publication that lands meanwhile can show a mismatch once. This is no
  *  recovery check: publication-link.ts settles attempts, by OKFy's own.
- *
- * A module of its own, so that the reader process loads neither the framework nor the store.
  */
 import { isUtf8 } from 'node:buffer';
 import { BundleStore } from './bundle-store.js';
