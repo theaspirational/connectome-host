@@ -1,8 +1,8 @@
 // One request's notes reads from one confirmed commit (confirmed-reads.ts).
 // Fictional bundle in a real Git repository, and a real Chronicle store where a
-// generation is pending: no provider, OKFy, network or credentials.
+// generation is pending: no provider, network or credentials. A search asks OKFy's real one (fixtures/okfy-search.ts).
 import './bundle-memory-host.js';
-import { afterEach, beforeEach, describe, expect, test } from 'bun:test';
+import { afterAll, afterEach, beforeEach, describe, expect, test } from 'bun:test';
 import { execFileSync, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import {
@@ -20,9 +20,12 @@ import {
 import { BundleMemoryCoordinator } from '../extensions/bundle-memory/coordinator.js';
 import { readDnaManifest } from '../extensions/bundle-memory/dna-manifest.js';
 import { acceptInitialBaseline, storedBaselineState, type InitialBaseline } from '../extensions/bundle-memory/initial-baseline.js';
-import { scopedRead } from '../extensions/bundle-memory/notes-scope.js';
+import { scopedRead, scopedSearch } from '../extensions/bundle-memory/notes-scope.js';
 import { BundleMemoryStrategy } from '../extensions/bundle-memory/strategy.js';
 import { resolveBundleMemoryConfig, type OwnerAdoptionConfig } from '../extensions/bundle-memory/types.js';
+import { OKFY_PYTHON, okfyQuery, stopOkfy } from './fixtures/okfy-search.js';
+
+afterAll(stopOkfy);
 
 const NS = 'confirmed-reads';
 /** File permissions stop no one with uid 0. */
@@ -60,8 +63,10 @@ function answered<T = Record<string, unknown>>(read: ConfirmedRead): T {
 const show = (reads: ConfirmedReads, id: string, more = {}) => reads.read('okfy_show', { concept_id: id, ...more });
 const note = (reads: ConfirmedReads, id: string) => answered<ConfirmedNote>(show(reads, id));
 const ids = (reads: ConfirmedReads) => answered<{ concepts: Array<{ id: string }> }>(reads.read('okfy_overview', {})).concepts.map(c => c.id);
-const hits = (reads: ConfirmedReads, text: string) =>
-  answered<{ results: Array<{ id: string }> }>(reads.read('okfy_query', { text })).results.map(r => r.id);
+const search = (reads: ConfirmedReads, input: Record<string, unknown>) => reads.search(input, okfyQuery(bundle));
+/** Null without OKFy. */
+const hits = async (reads: ConfirmedReads, text: string) => !OKFY_PYTHON ? null
+  : answered<{ results: Array<{ id: string }> }>(await search(reads, { text })).results.map(r => r.id);
 
 /** Accept `main` as the baseline, as its owner would (A4.3). */
 function baseline(expect: 'fresh' | 'existing'): Readonly<InitialBaseline> {
@@ -113,7 +118,7 @@ afterEach(() => {
 });
 
 describe('confirmed reads: one version for the whole request', () => {
-  test('an accepted baseline is bound as it is; page, list, tree, search and links agree with it, and nothing is written', () => {
+  test('an accepted baseline is bound as it is; page, list, tree, search and links agree with it, and nothing is written', async () => {
     const accepted = baseline('fresh');
     const before = fingerprint(bundle);
     const reads = bind(accepted);
@@ -124,14 +129,18 @@ describe('confirmed reads: one version for the whole request', () => {
     expect(show(reads, 'notes/no/such/folder')).toEqual({ status: 'absent', id: 'notes/no/such/folder' });
     // On an unchanged checkout the list, tree and search answer exactly as the existing disk reads do.
     for (const [tool, input] of [['okfy_overview', {}], ['okfy_overview', { max_items: 1, offset: 1 }], ['okfy_overview', { depth: 1 }],
-      ['okfy_overview', { prefix: 'notes/timeline' }], ['okfy_overview', { prefix: 'notes/none' }], ['okfy_query', { text: 'v1 hub' }],
-      ['okfy_query', { text: 'v1', n: 1, max_tokens: 40, offset: 1 }], ['okfy_query', { text: 'record', type: 'timeline' }]] as const) {
+      ['okfy_overview', { prefix: 'notes/timeline' }], ['okfy_overview', { prefix: 'notes/none' }]] as const) {
       expect([tool, input, answered(reads.read(tool, input))]).toEqual([tool, input, scopedRead(bundle, tool, input)! as never]);
+    }
+    if (OKFY_PYTHON) for (const input of [{ text: 'v1 hub' }, { text: 'v1', n: 1, max_tokens: 40 }, { text: 'record', type: 'timeline' }]) {
+      const found = answered<{ results: unknown[] }>(await search(reads, input));
+      expect(found.results.length).toBeGreaterThan(0);
+      expect([input, found]).toEqual([input, await scopedSearch(bundle, input, okfyQuery(bundle)) as never]);
     }
     expect(fingerprint(bundle)).toBe(before);
   });
 
-  test('main moves mid-request: pages, links, list and search stay on the bound version; the next request gets the next one', () => {
+  test('main moves mid-request: pages, links, list and search stay on the bound version; the next request gets the next one', async () => {
     const reads = bind();
     const first = note(reads, 'notes/hub');
     write('notes/hub.md', 'Hub v2. See [new](new.md).\n');
@@ -147,9 +156,11 @@ describe('confirmed reads: one version for the whole request', () => {
     expect(note(reads, 'notes/hub')).toEqual(first);
     expect(show(reads, 'notes/new').status).toBe('absent');
     expect(ids(reads)).toEqual(['notes/hub', 'notes/log/first', 'notes/tea']);
-    // Ranked (notes-search.ts): all three, the short pages before the hub.
-    expect(hits(reads, 'v1')).toEqual(['notes/log/first', 'notes/tea', 'notes/hub']);
-    expect(hits(reads, 'v2')).toEqual([]);
+    if (OKFY_PYTHON) {
+      // Ranked: all three, the short pages before the hub.
+      expect(await hits(reads, 'v1')).toEqual(['notes/log/first', 'notes/tea', 'notes/hub']);
+      expect(await hits(reads, 'v2')).toEqual([]);
+    }
 
     const next = bind();
     expect(ids(next)).toEqual(['notes/hub', 'notes/log/moved', 'notes/new']);
@@ -180,7 +191,7 @@ describe('confirmed reads: one version for the whole request', () => {
         const reads = bind({ commit: version.commit, tree: git('rev-parse', `${version.commit}^{tree}`) });
         const expected = git('show', `${version.commit}:notes/a.md`);
         for (let i = 0; i < 2; i++) for (const id of pages) expect(note(reads, id).content.trim()).toBe(expected);
-        expect(hits(reads, expected.split(' ')[1]!)).toEqual(expect.arrayContaining(pages));
+        if (OKFY_PYTHON) expect(await hits(reads, expected.split(' ')[1]!)).toEqual(expect.arrayContaining(pages));
         // The writer moved main at least once inside this request.
         const deadline = Date.now() + 10_000;
         while (git('rev-parse', 'refs/heads/main') === version.commit && Date.now() < deadline) await Bun.sleep(2);
@@ -196,11 +207,11 @@ describe('confirmed reads: one version for the whole request', () => {
     expect([writer.exitCode, await new Response(writer.stderr).text()]).toEqual([0, '']);
   }, 60_000);
 
-  test('a dirty index, working tree or HEAD does not leak', () => {
+  test('a dirty index, working tree or HEAD does not leak', async () => {
     const version = at();
     const clean = bind(version);
-    const all = (reads: ConfirmedReads) => [note(reads, 'notes/hub'), note(reads, 'notes/tea'), ids(reads), hits(reads, 'v1 draft')];
-    const want = all(clean);
+    const all = async (reads: ConfirmedReads) => [note(reads, 'notes/hub'), note(reads, 'notes/tea'), ids(reads), await hits(reads, 'v1 draft')];
+    const want = await all(clean);
     write('notes/hub.md', 'Staged draft.\n');
     write('notes/staged.md', 'Staged draft.\n');
     git('add', '-A');
@@ -210,18 +221,18 @@ describe('confirmed reads: one version for the whole request', () => {
     git('update-index', '--assume-unchanged', 'notes/log/first.md');
     write('notes/log/first.md', 'Hidden draft.\n');
     for (const reads of [clean, bind(version)]) {
-      expect(all(reads)).toEqual(want);
+      expect(await all(reads)).toEqual(want);
       expect(show(reads, 'notes/staged').status).toBe('absent');
       expect(show(reads, 'notes/untracked').status).toBe('absent');
     }
     // Neither another checkout nor no working tree at all matters.
     git('checkout', '-q', '-f', '--orphan', 'other');
     rmSync(join(bundle, 'notes'), { recursive: true });
-    expect(all(bind(version))).toEqual(want);
+    expect(await all(bind(version))).toEqual(want);
     // A replacement object is not followed.
     write('notes/hub.md', 'Replaced.\n');
     git('replace', version.commit, commit('other'));
-    expect(all(bind(version))).toEqual(want);
+    expect(await all(bind(version))).toEqual(want);
   });
 });
 
@@ -262,7 +273,7 @@ describe('confirmed reads: no answer is not absence', () => {
     expect(status().status).toBe('unavailable');
   });
 
-  test('a page lost or damaged after the request began: that page and a search over it are unavailable, no other version is shown', () => {
+  test('a page lost or damaged after the request began: that page and a search over it are unavailable, no other version is shown', async () => {
     const version = abandoned();
     const reads = bind(version);
     const id = git('rev-parse', `${version.commit}:notes/hub.md`);
@@ -273,7 +284,7 @@ describe('confirmed reads: no answer is not absence', () => {
     expect(show(reads, 'notes/hub')).toMatchObject({ status: 'unavailable', reason: expect.stringContaining('damaged') });
     rmSync(objectPath(id));
     expect(show(reads, 'notes/hub').status).toBe('unavailable');
-    expect(reads.read('okfy_query', { text: 'hub' }).status).toBe('unavailable');
+    if (OKFY_PYTHON) await expect(search(reads, { text: 'hub' })).rejects.toThrow(/the search did not run \(OKFy: E_QUERY_COMMIT: .*does not say that nothing matches/);
     // What was read at the start is still this version's: the page exists, and says so in lists and links.
     expect(ids(reads)).toContain('notes/hub');
     expect(note(reads, 'notes/tea').links).toEqual([{ id: 'notes/hub', exists: true }]);
@@ -298,7 +309,7 @@ describe('confirmed reads: no answer is not absence', () => {
     expect(note(bind(), 'notes/hub').content).toBe('Hub of another history.\n');
   });
 
-  test('a partial clone does not fetch the missing page', () => {
+  test('a partial clone does not fetch the missing page', async () => {
     const version = at();
     const remote = join(root, 'remote.git');
     execFileSync('git', ['clone', '-q', '--bare', bundle, remote], { env: gitEnv });
@@ -430,7 +441,7 @@ describe('confirmed reads: no answer is not absence', () => {
 });
 
 describe('confirmed reads: the existing path rules', () => {
-  test('only canonical notes/ IDs and the existing arguments', () => {
+  test('only canonical notes/ IDs and the existing arguments', async () => {
     const reads = bind();
     for (const id of ['core/identity', 'dna/10-rules', 'meta/memory', 'notes', 'notes/', 'notes/hub.md', 'notes/../core/identity', '/notes/hub',
       'notes//hub', 'notes/Hub', 'notes/hub\n', '', 7, ['notes/hub'], undefined]) {
@@ -439,9 +450,12 @@ describe('confirmed reads: the existing path rules', () => {
     for (const more of [{ section: 'x' }, { outline: true }, { max_tokens: 5 }, { commit: 'x' }, { max_chars: 0 }, { max_chars: '5' }]) {
       expect([more, show(reads, 'notes/hub', more).status]).toEqual([more, 'refused']);
     }
-    for (const [tool, input] of [['okfy_overview', { prefix: 'core' }], ['okfy_overview', { prefix: 'notes/..' }], ['okfy_query', { text: 'x', type: 'core' }],
-      ['okfy_query', { text: 'x', expand: true }], ['okfy_write', { concept_id: 'notes/hub' }], ['okfy_history', {}]] as const) {
+    for (const [tool, input] of [['okfy_overview', { prefix: 'core' }], ['okfy_overview', { prefix: 'notes/..' }],
+      ['okfy_query', { text: 'x' }], ['okfy_write', { concept_id: 'notes/hub' }], ['okfy_history', {}]] as const) {
       expect([tool, input, reads.read(tool, input).status]).toEqual([tool, input, 'refused']);
+    }
+    for (const input of [{ text: 'x', type: 'core' }, { text: 'x', expand: true }, { text: 'x', prefix: 'core/' }, { text: 'x', commit: 'x' }]) {
+      expect([input, (await search(reads, input)).status]).toEqual([input, 'refused']);
     }
     // A cut is by character, says so, keeps the whole file's digest, and lists only the links it shows.
     write('notes/wide.md', '🙂🙂 [hub](hub.md)\n');
@@ -450,7 +464,7 @@ describe('confirmed reads: the existing path rules', () => {
       sha256: sha256('🙂🙂 [hub](hub.md)\n'), truncated: true, links: [] });
   });
 
-  test('committed links, submodules, oversized and non-text entries are refused, not absent, and links are not listed', () => {
+  test('committed links, submodules, oversized and non-text entries are refused, not absent, and links are not listed', async () => {
     symlinkSync('../core/identity.md', join(bundle, 'notes/link.md'));
     symlinkSync('../core', join(bundle, 'notes/linked'));
     write('notes/file', 'a file where a folder is asked for');
@@ -464,14 +478,13 @@ describe('confirmed reads: the existing path rules', () => {
       expect([id, show(reads, id).status]).toEqual([id, 'refused']);
     }
     expect(ids(reads)).toEqual(['notes/bytes', 'notes/hub', 'notes/log/first', 'notes/tea']);
-    expect(hits(reads, 'v0 canonical')).toEqual([]);
+    if (OKFY_PYTHON) expect(await hits(reads, 'v0 canonical')).toEqual([]);
 
     write('notes/big.md', 'x'.repeat(256 * 1024 + 1));
     commit('big');
     expect(show(bind(), 'notes/big').status).toBe('refused');
-    // As on disk: a search that would have to read it is refused.
-    expect(bind().read('okfy_query', { text: 'hub' }).status).toBe('refused');
-    expect(() => scopedRead(bundle, 'okfy_query', { text: 'hub' })).toThrow('not a plain bounded note file');
+    // A search is not refused for it.
+    if (OKFY_PYTHON) expect(await hits(bind(), 'hub')).toContain('notes/hub');
 
     git('rm', '-q', '-r', '-f', 'notes');
     symlinkSync('core', join(bundle, 'notes'));
@@ -484,22 +497,19 @@ describe('confirmed reads: the existing path rules', () => {
     expect(ids(bind())).toEqual([]);
   });
 
-  test('more than 2000 pages: the search pages through one version while main moves', () => {
+  test.skipIf(!OKFY_PYTHON)('more than 2000 pages: one search reads them all, in the bound version while main moves', async () => {
     for (let i = 0; i < 2100; i++) write(`notes/n/p${String(i).padStart(4, '0')}.md`, i === 2050 ? 'needle v1' : `page ${i}`);
     commit('many');
     const reads = bind();
-    const first = answered<{ results: unknown[]; next_offset: number }>(reads.read('okfy_query', { text: 'needle' }));
-    expect(first).toMatchObject({ results: [], next_offset: 2000 });
     write('notes/n/p2050.md', 'nothing here');
     write('notes/a-needle.md', 'needle v2');
     commit('moved');
-    expect(answered(reads.read('okfy_query', { text: 'needle', offset: first.next_offset })))
-      .toMatchObject({ results: [{ id: 'notes/n/p2050', description: 'needle v1' }] });
+    expect(answered(await search(reads, { text: 'needle' }))).toMatchObject({ results: [{ id: 'notes/n/p2050', description: 'needle v1' }] });
   }, 30_000);
 });
 
 test('a pending generation: the reads bind to main, show no core, and leave the active pack, the pending one and the state as they are', async () => {
-  const start = async <T>(during: (c: BundleMemoryCoordinator, s: BundleMemoryStrategy) => T, ownerAdoption?: OwnerAdoptionConfig): Promise<T> => {
+  const start = async <T>(during: (c: BundleMemoryCoordinator, s: BundleMemoryStrategy) => T | Promise<T>, ownerAdoption?: OwnerAdoptionConfig): Promise<T> => {
     const coordinator = new BundleMemoryCoordinator(resolveBundleMemoryConfig({ bundlePath: bundle, dnaSha256: pin, ...(ownerAdoption ? { ownerAdoption } : {}) }));
     coordinator.bindRuntime('Synthetic', () => {});
     const strategy = new BundleMemoryStrategy(coordinator, 'synthetic-model');
@@ -508,7 +518,7 @@ test('a pending generation: the reads bind to main, show no core, and leave the 
     console.warn = () => {};
     try {
       await strategy.initialize({ store, namespace: NS } as never);
-      return during(coordinator, strategy);
+      return await during(coordinator, strategy);
     } finally {
       console.warn = warn;
       strategy.detach();
@@ -525,7 +535,7 @@ test('a pending generation: the reads bind to main, show no core, and leave the 
   const accepted = baseline('existing');
   expect(accepted).toMatchObject({ commit: head, confirmedBy: 'pending', active: { tag: 'gen.0' }, pending: { tag: 'gen.1' } });
 
-  const [before, after] = await start((coordinator, strategy) => {
+  const [before, after] = await start(async (coordinator, strategy) => {
     const state = () => [strategy.getActiveGeneration(), coordinator.getPendingGeneration(), coordinator.pack(), coordinator.gatherPack()];
     const was = structuredClone(state());
     const reads = bind(accepted);
@@ -533,7 +543,7 @@ test('a pending generation: the reads bind to main, show no core, and leave the 
     expect(note(reads, 'notes/tea')).toMatchObject({ content: 'Tea v2. About [me](/core/identity.md).\n', links: [] });
     expect(show(reads, 'core/identity').status).toBe('refused');
     expect(show(reads, 'dna/10-rules').status).toBe('refused');
-    expect(JSON.stringify([reads.read('okfy_query', { text: 'core' }), reads.read('okfy_overview', { depth: 8 })])).not.toContain('Core v1');
+    expect(JSON.stringify([await hits(reads, 'core'), reads.read('okfy_overview', { depth: 8 })])).not.toContain('Core v1');
     return [was, state()];
   });
   expect(after).toEqual(before!);

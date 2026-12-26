@@ -1,8 +1,9 @@
 /**
  * The ordinary notes reads under the extension's `gitPublication` option
  * (EQN70 A4.4): read-only-stdio.ts answers okfy_show, okfy_query and
- * okfy_overview here, from Git alone. Neither OKFy nor the working tree is
- * asked, so a draft, the index or a write that is under way is never shown.
+ * okfy_overview here, from Git alone. The working tree is never read, so a
+ * draft, the index or a write that is under way is never shown. Only a search
+ * asks OKFy, which is given the commit to search and reads it from Git too.
  *
  * One request is one tool call
  *
@@ -14,8 +15,8 @@
  *     HEAD is not looked at again, so one that moves meanwhile does not mix two
  *     versions. The next call resolves both again: two calls can be of two
  *     versions, and say so.
- *  2. Only the version `main` names now is served. A next page (`offset` above
- *     0) must give the `commit` of the page before, and is served only when
+ *  2. Only the version `main` names now is served. A next page of okfy_overview
+ *     (`offset` above 0) must give the `commit` of the page before, and is served only when
  *     that is still the commit of `main`. When it is another commit or none is
  *     given, the call succeeds with `status: "restart"`, a `reason` and the
  *     request to start again from the first page. It holds no contents and no
@@ -24,6 +25,10 @@
  *     can have notes deleted since, is not shown.
  *  3. Nothing is kept between calls: no pin, file or state, and no count of
  *     restarts.
+ *
+ * A search is not refused for lack of OKFy: when OKFy gives no answer, does not
+ * know how to search a commit, or finds an object of it damaged, the call says
+ * that the search did not run, and the other two reads go on without OKFy.
  *
  * When `main` cannot be read the notes are unavailable, never absent, and there
  * is no other source to fall back to. So it is with a detached HEAD, or one that
@@ -44,7 +49,8 @@
  */
 import { isUtf8 } from 'node:buffer';
 import { BundleStore } from './bundle-store.js';
-import { bindConfirmedReads, ID_RE } from './confirmed-reads.js';
+import { bindConfirmedReads, ID_RE, type ConfirmedRead } from './confirmed-reads.js';
+import type { OkfyQuery } from './notes-scope.js';
 
 const BRANCHES = 'refs/heads/';
 const EPOCH = 'refs/okfy/epoch';
@@ -74,8 +80,9 @@ export class MainReads {
     this.bundle = new BundleStore({ bundlePath: root, dnaSha256: '' });
   }
 
-  call(tool: string, input: Record<string, unknown>): { text: string; isError: boolean } {
-    const paged = tool === 'okfy_overview' || tool === 'okfy_query';
+  /** `okfy`: asked by a search only. Rejects with its SearchFailedError. */
+  async call(tool: string, input: Record<string, unknown>, okfy: OkfyQuery): Promise<{ text: string; isError: boolean }> {
+    const paged = tool === 'okfy_overview';
     let args = input;
     let asked: string | undefined;
     if (paged && input.commit !== undefined) {
@@ -112,7 +119,7 @@ export class MainReads {
     if (asked === undefined && nextPage) return restart('commit-missing', epoch);
     const bound = bindConfirmedReads(this.bundle, { commit, tree });
     if (bound.status !== 'bound') return { text: bound.reason, isError: true };
-    const read = bound.reads.read(tool, args);
+    const read: ConfirmedRead = tool === 'okfy_query' ? await bound.reads.search(args, okfy) : bound.reads.read(tool, args);
     bound.reads.end();
     if (read.status === 'answered') {
       return { text: JSON.stringify({ ...read.answer, commit, epoch }), isError: false };

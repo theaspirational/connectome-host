@@ -20744,7 +20744,7 @@ describe.if(HAS_SHARED_ROUND)('v1 ordinary admission at 70%', () => {
       expect(h.inferenceErrors).toEqual([]);
     }, 60_000);
 
-    test.skipIf(!OKFY_PYTHON || !OKFY_REPO)('native v1 held wake commits a pinned OKFy note, cuts at the current revision, then recalls read-only', async () => {
+    test.skipIf(!OKFY_PYTHON)('native v1 held wake commits an OKFy note, cuts at the current revision, then recalls read-only', async () => {
       const root = mkdtempSync(join(process.cwd(), 'tmp-native-okfy-'));
       dirs.push(root);
       const env = {
@@ -20753,11 +20753,10 @@ describe.if(HAS_SHARED_ROUND)('v1 ordinary admission at 70%', () => {
       };
       mkdirSync(env.HOME);
       mkdirSync(env.TMPDIR);
-      const bundle = provisionBundleMemory({
-        targetDir: join(root, 'pilot'), okfyPython: OKFY_PYTHON!, okfyRepo: OKFY_REPO!, hostEnv: env,
-      });
-      expect(bundle.okfySourceMode).toBe('git-archive');
-      expect(bundle.okfyPin).toBe('ebb8827d0cfd587c01da666a8ad8864bf9df7d32');
+      // The OKFy that OKFY_PYTHON has, not the closure's pin (scripts/closure/pins.json): the recall needs an OKFy
+      // whose search takes a folder.
+      const bundle = provisionBundleMemory({ targetDir: join(root, 'pilot'), okfyPython: OKFY_PYTHON!, hostEnv: env });
+      expect(bundle.okfySourceMode).toBe('python-env');
       const git = (...args: string[]) =>
         execFileSync('git', ['-C', bundle.bundleDir, ...args], { env, encoding: 'utf8' }).trim();
       const before = git('rev-parse', 'HEAD');

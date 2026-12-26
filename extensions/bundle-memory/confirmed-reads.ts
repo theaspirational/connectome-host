@@ -21,6 +21,8 @@
  *     next request binds the version that is confirmed then.
  *  3. Every object is found by its ID and checked against it, from the commit
  *     down to the page, so an answer is the confirmed version's bytes or none.
+ *     A search is OKFy's: it is given the commit and checks the pages it reads
+ *     the same way, and only pages the confirmed tree has are taken from it.
  *  4. `absent` is said only of a page the confirmed tree was read for and does
  *     not have. `unavailable`: a needed object is missing, unreadable, damaged
  *     or a malformed tree, so nothing is known about the page. The caller must tell the
@@ -64,7 +66,9 @@ import { isUtf8 } from 'node:buffer';
 import type { BundleStore } from './bundle-store.js';
 import type { InitialBaseline } from './initial-baseline.js';
 import { linkedConceptIds } from './notes-structure.js';
-import { MAX_FILE_BYTES, noteId, notesAnswer, NotesReadRefusedError, refuse, shownNoteId, type NoteSource } from './notes-scope.js';
+import {
+  MAX_FILE_BYTES, noteId, notesAnswer, NotesReadRefusedError, refuse, searchNotes, shownNoteId, type NoteSource, type OkfyQuery,
+} from './notes-scope.js';
 
 /** Why there is no answer. */
 export type NoConfirmedAnswer = { status: 'refused' | 'unavailable'; reason: string };
@@ -88,8 +92,10 @@ export interface ConfirmedNote {
 export interface ConfirmedReads {
   readonly commit: string;
   readonly tree: string;
-  /** An ordinary okfy_show, okfy_query or okfy_overview. Synchronous. */
+  /** An ordinary okfy_show or okfy_overview. Synchronous. */
   read(tool: string, input: Record<string, unknown>): ConfirmedRead;
+  /** An ordinary okfy_query: OKFy searches this commit. Rejects with SearchFailedError when OKFy gives no answer. */
+  search(input: Record<string, unknown>, okfy: OkfyQuery): Promise<ConfirmedRead>;
   /** The request is over: every later read is refused. */
   end(): void;
 }
@@ -120,6 +126,14 @@ export function bindConfirmedReads(
             const id = shownNoteId(input, ['max_chars']);
             const answer = notes.show(id, input.max_chars);
             return answer ? { status: 'answered', answer } : { status: 'absent', id };
+          } catch (err) {
+            return noAnswer(err);
+          }
+        },
+        async search(input, okfy) {
+          try {
+            if (ended) refuse('the request these reads were bound for has ended');
+            return { status: 'answered', answer: await searchNotes(notes, input, okfy) };
           } catch (err) {
             return noAnswer(err);
           }
@@ -206,12 +220,6 @@ class CommittedNotes implements NoteSource {
     }
   }
 
-  *texts(ids: readonly string[]) {
-    const blobs = ids.map(id => this.page(id) ?? refuse('not a plain bounded note file'));
-    const bytes = this.objects('blob', blobs);
-    for (const blob of blobs) yield bytes.get(blob)!.toString('utf8');
-  }
-
   /** Null: this version has no such page. */
   show(id: string, maxChars: unknown): ConfirmedNote | null {
     if (maxChars !== undefined && (typeof maxChars !== 'number' || !Number.isSafeInteger(maxChars) || maxChars < 1)) {
@@ -229,7 +237,7 @@ class CommittedNotes implements NoteSource {
       content,
       sha256: createHash('sha256').update(bytes).digest('hex'),
       truncated: maxChars !== undefined && chars.length > maxChars,
-      links: linkedConceptIds(id, content).filter(link => noteId.test(link)).map(link => ({ id: link, exists: this.has(link) })),
+      links: linkedConceptIds(id, content).filter(link => noteId.test(link)).map(link => ({ id: link, exists: this.entry(link) !== undefined })),
     };
   }
 
@@ -247,9 +255,13 @@ class CommittedNotes implements NoteSource {
     return entry.id;
   }
 
-  private has(id: string): boolean {
+  has(id: string): boolean {
+    return PLAIN.has(this.entry(id)?.mode ?? '');
+  }
+
+  private entry(id: string): TreeEntry | undefined {
     const cut = id.lastIndexOf('/');
-    return this.folders.get(id.slice(0, cut))?.has(`${id.slice(cut + 1)}.md`) ?? false;
+    return this.folders.get(id.slice(0, cut))?.get(`${id.slice(cut + 1)}.md`);
   }
 
   /** The size of every page. A page whose object is not there makes the version unavailable, not the page absent. */
