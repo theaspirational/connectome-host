@@ -141,32 +141,20 @@ export function scratchPricer(): { estimate: RequestTokenEstimator; close(): voi
   };
 }
 
-/** What the agent framework's own tool definitions take in the fixtures whose message sizes sit at a threshold. */
-const FRAMEWORK_TOOL_TOKENS = 6_971;
-const toolPadding = new Map<string, string>();
+/** The length of the agent framework's own tool definitions (JSON) when the message sizes of the fixtures were set. */
+const FRAMEWORK_TOOL_CHARS = 15_825;
+/** As dense in signs as a tool definition: context-manager prices plain prose at another rate. */
+const PADDING = 'reads {page: 12, of: 40} then [page: 13]; ';
 
 /**
- * Text for a fixture tool's description: with it, the definitions the framework itself gives an agent
- * and this text together take FRAMEWORK_TOOL_TOKENS, however long the installed framework describes them.
+ * Text for a fixture tool's description: with it, the tool definitions of the framework take the same room
+ * however long the installed version describes them, so a message size set against a threshold keeps its place.
  */
 export function frameworkToolPadding(allTools: ReadonlyArray<{ name: string }>): string {
-  const own = allTools.filter((t) => /^(history--|toolsets--|agent_settings$)/.test(t.name));
-  const key = JSON.stringify(own);
-  const known = toolPadding.get(key);
-  if (known !== undefined) return known;
-  const { estimate, close } = scratchPricer();
-  const price = (pad: string) => estimate({ system: '', messages: [], tools: [...own, { name: 'fixture', description: pad, inputSchema: { type: 'object' } }] } as never);
-  const target = price('') - estimate({ system: '', messages: [], tools: own } as never) + FRAMEWORK_TOOL_TOKENS;
-  if (price('') > target) throw new Error(`the framework's tool definitions take ${price('') - target} tokens more than the fixtures count on: raise FRAMEWORK_TOOL_TOKENS and the message sizes`);
-  let [low, high] = [0, FRAMEWORK_TOOL_TOKENS * 8];
-  while (low < high) {
-    const mid = Math.ceil((low + high) / 2);
-    if (price('p'.repeat(mid)) <= target) low = mid; else high = mid - 1;
-  }
-  close();
-  const padding = 'p'.repeat(low);
-  toolPadding.set(key, padding);
-  return padding;
+  const own = JSON.stringify(allTools.filter((t) => /^(history|toolsets)--/.test(t.name)));
+  const missing = FRAMEWORK_TOOL_CHARS - own.length;
+  if (missing < 0) throw new Error(`the framework's tool definitions take ${own.length} characters, over ${FRAMEWORK_TOOL_CHARS}: raise it, and the message sizes with it`);
+  return PADDING.repeat(Math.ceil(missing / PADDING.length)).slice(0, missing);
 }
 
 /**

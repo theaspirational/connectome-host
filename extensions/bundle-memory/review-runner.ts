@@ -3856,6 +3856,8 @@ async function runReadBeforeWriteReview(params: {
   const compactions: CompactionRecord[] = [];
   let lastFold: PrivateTailNote | undefined;
   let lastFoldRound = -1;
+  // The last lookup had room for no page although a fold would make some: the next round folds first.
+  let foldNext = false;
   let contextRetryUsed = false;
   type RoundReads = { queries: ReviewQueryResult[]; shows: ReviewShowResult[]; source?: LateSourcePage[]; asks?: readonly string[] };
   const roundReads = new Map<NormalizedMessage, RoundReads>();
@@ -4112,7 +4114,7 @@ async function runReadBeforeWriteReview(params: {
     const starts = conversation.flatMap((m, i) => (m.participant === assistantParticipant ? [i] : []));
     if (reason === 'ceiling' && tokensBefore <= bound.ceilingTokens) {
       // The last round is kept whatever the recipe says: the model has not seen its results, and they fit.
-      const keep = Math.max(1, compaction.keepRecentRounds);
+      const keep = foldNext ? 1 : Math.max(1, compaction.keepRecentRounds);
       return starts.length > keep ? [keep] : [];
     }
     return foldKeepCounts(starts.length, compaction.keepRecentRounds, (keep) => tailTokens([
@@ -4235,9 +4237,10 @@ async function runReadBeforeWriteReview(params: {
   const serveSource = (
     round: number, refs: readonly string[], replyMessage: NormalizedMessage,
     resultsWith: (source: readonly SourceAnswer[]) => NormalizedMessage, forPlan = false,
-  ): { message: NormalizedMessage; pages: LateSourcePage[]; freeTokens: number } => {
+  ): { message: NormalizedMessage; pages: LateSourcePage[]; freeTokens: number; noRoom: boolean } => {
     const reader = options.lateSource;
     const roundPages: LateSourcePage[] = [];
+    let noRoom = false;
     // `whole`: the pages, by their place in the lookup, that were served already and end their cut text.
     const readSource = (roomChars: number, whole: ReadonlyMap<number, LateSourcePage>): SourceAnswer[] => {
       let room = roomChars;
@@ -4245,7 +4248,10 @@ async function runReadBeforeWriteReview(params: {
         const done = whole.get(index);
         if (done) return done;
         const read = reader ? reader.page(ref, room) : { ok: false as const, why: 'unknown' as const };
-        if (!read.ok) return { ref, refused: lateSourceRefused(read.why, p) };
+        if (!read.ok) {
+          noRoom ||= read.why === 'noRoom';
+          return { ref, refused: lateSourceRefused(read.why, p) };
+        }
         room -= read.page.text.length;
         roundPages.push(read.page);
         return read.page;
@@ -4284,7 +4290,7 @@ async function runReadBeforeWriteReview(params: {
     }
     roundPages.push(...whole.values());
     sourcePageTokens += Math.max(0, freeBefore - freeTokens(message));
-    return { message, pages: roundPages, freeTokens: freeTokens(message) };
+    return { message, pages: roundPages, freeTokens: freeTokens(message), noRoom: noRoom && roundPages.length === 0 };
   };
   // Late: a plan whose evidence names cut text this pass has not read is answered with that text, before any write,
   // instead of being told to ask for it. The plan is not kept: the next reply is a new decision, checked again in full.
@@ -5000,9 +5006,10 @@ async function runReadBeforeWriteReview(params: {
       // model call, and nothing may be awaited between the checks and the send.
       if (
         compaction && lastFoldRound !== round &&
-        totalTokens > foldTrigger(compaction.triggerFraction)
+        (foldNext || totalTokens > foldTrigger(compaction.triggerFraction))
       ) {
         const keeps = foldPlan('ceiling', round, totalTokens);
+        foldNext = false;
         if (keeps.length > 0) {
           await foldTail('ceiling', round, totalTokens, keeps);
           round--;
@@ -5333,6 +5340,13 @@ async function runReadBeforeWriteReview(params: {
         participant: assistantParticipant,
         content: [{ type: 'text', text: responseText }],
       };
+      // Whether a fold before the next round can make room that this answer has not: it removes the pages of the rounds
+      // so far, or their searches, unless one has just done so.
+      const foldHelps = compaction !== undefined && conversation.some((message) => {
+        const reads = roundReads.get(message);
+        return reads !== undefined && (reads.shows.length > 0 || (reads.source?.length ?? 0) > 0 ||
+          (reads.queries.length > 0 && lastFoldRound !== round));
+      });
       const resultsWith = (roundSource: readonly SourceAnswer[] | null): NormalizedMessage => {
         const left = Object.fromEntries(Object.entries(notRead).filter(([, asked]) => asked.length > 0));
         const nothingRead = roundQueries.length === 0 && roundShows.length === 0 && !roundTrees?.length;
@@ -5349,7 +5363,7 @@ async function runReadBeforeWriteReview(params: {
                   shows: roundShows,
                   ...(roundTrees ? { trees: roundTrees } : {}),
                   ...(Object.keys(left).length > 0
-                    ? { notRead: left, notReadNotice: p.text(nothingRead ? 'results.notReadAny' : 'results.notRead') } : {}),
+                    ? { notRead: left, notReadNotice: p.text(nothingRead && !foldHelps ? 'results.notReadAny' : 'results.notRead') } : {}),
                   ...(roundSource ? {
                     source: roundSource,
                     remainingSourceChars: options.lateSource?.remainingChars ?? 0,
@@ -5516,6 +5530,7 @@ async function runReadBeforeWriteReview(params: {
           if (!answerFits()) {
             roundTrees.pop();
             notRead.tree.unshift(request.path);
+            full = true;
             break;
           }
           answered.push(asks.trees[ti]!);
@@ -5526,6 +5541,7 @@ async function runReadBeforeWriteReview(params: {
       const served = late && step.source ? serveSource(round, step.source, replyMessage, resultsWith) : null;
       const resultsMessage = served?.message ?? resultsWith(null);
       const roundPages = served?.pages ?? [];
+      foldNext = foldHelps && ((full && roundShown.length === 0) || served?.noRoom === true);
       conversation.push(replyMessage, resultsMessage);
       answered.push(...asks.source.filter((_, i) => roundPages.some((page) => page.ref === step.source![i])));
       if (answered.some((ask) => !answeredAt.has(ask))) news++;
