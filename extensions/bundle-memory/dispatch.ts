@@ -30,6 +30,8 @@ export function isolateMemoryTools(
   ordinaryConnectors: ResolvedOrdinaryConnectors = {},
   /** gitPublication: the ordinary reader answers from the commit the checked-out branch names (main-reads.ts), not from the working tree. */
   readMain = false,
+  /** The bundle of the session, where `/session new` made it one: the recipe and its launcher name `bundlePath`, and all goes to this one. */
+  sessionBundle = bundlePath,
 ) {
   function refuse(reason: string): never {
     throw new Error('bundle-memory does not support this pilot configuration: ' + reason);
@@ -87,8 +89,8 @@ export function isolateMemoryTools(
       server.env?.[PUBLICATION_SCRATCH_ENV] !== undefined) {
     refuse('requires an absolute, operator-pinned legacy stdio launcher: serve <bundle>, no journal, grants or server options');
   }
-  const root = realpathSync(bundlePath);
-  if (root !== realpathSync(server.args[1]!)) refuse('connector and bundlePath must name the same directory');
+  if (realpathSync(bundlePath) !== realpathSync(server.args[1]!)) refuse('connector and bundlePath must name the same directory');
+  const root = realpathSync(sessionBundle);
   if (root === dirname(root) || existsSync(join(root, 'meta', 'workspace.md')) ||
       !lstatSync(join(root, '.git'), { throwIfNoEntry:false })?.isDirectory()) {
     refuse('requires one OKFy bundle in a standalone Git checkout, not a workspace or linked worktree');

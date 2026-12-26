@@ -8,6 +8,8 @@ import { isolateMemoryTools, offersHistorySearch } from './dispatch.js';
 import type { MemoryReads } from './memory-tools.js';
 import { openReviewMemory, publicationScratchPath } from './okfy.js';
 import { lostConversation } from './publication-link.js';
+import { BundleStore } from './bundle-store.js';
+import { makeSessionBundle, sessionBundlePath, sessionBundles } from './session-bundle.js';
 import { refuseReviewRoundWithoutItsImages } from './native-review.js';
 import { bindHostPrivateAttempts } from './host-private-attempts.js';
 import { bundleMemoryRecipeFault } from './recipe-checks.js';
@@ -94,7 +96,9 @@ export type * from './types.js';
  * backed by a shared `BundleMemoryCoordinator` scoped to this extension load.
  */
 export function register(api: ExtensionApi, rawConfig: Record<string, unknown>): void {
-  const resolved = resolveBundleMemoryConfig(rawConfig);
+  const recipeBundle = resolveBundleMemoryConfig(rawConfig);
+  // From here on the bundle is the session's: the recipe's, or the one that `/session new` made for it.
+  const resolved = { ...recipeBundle, bundlePath: sessionBundlePath(recipeBundle.bundlePath, api.sessionMemory) };
   refuseRemovedReviewModes(resolved);
   const retired = retiredLimitsOf(rawConfig);
   if (retired.length > 0) {
@@ -110,7 +114,18 @@ export function register(api: ExtensionApi, rawConfig: Record<string, unknown>):
   }
   api.registerRecipeValidator(bundleMemoryRecipeFault);
   api.registerStoreCheck?.(bundleMemoryStoreCheck(resolved));
-  if (resolved.gitPublication) api.registerFirstStartCheck?.(() => lostConversation(coordinator.store));
+  if (resolved.gitPublication) {
+    // A conversation that is not here may have written to a bundle of its own.
+    api.registerFirstStartCheck?.(() => [coordinator.store, ...sessionBundles(recipeBundle.bundlePath)
+      .map(name => new BundleStore({ ...resolved, bundlePath: sessionBundlePath(recipeBundle.bundlePath, name) }))]
+      .map(store => lostConversation(store)).find(reason => reason !== null) ?? null);
+    // Without Git publication a bundle has no history that says what the agent started with: it then stays with one session.
+    api.registerSessionMemory?.({
+      folder: memory => sessionBundlePath(recipeBundle.bundlePath, memory),
+      make: id => makeSessionBundle(recipeBundle.bundlePath, coordinator.store, id),
+      madeFor: id => sessionBundles(recipeBundle.bundlePath).find(name => name.endsWith(`-${id}`)),
+    });
+  }
   // Review budget/exposure, pass-failure and episode notices reach the Web UI's clients as fixed text, figures and codes only.
   for (const kind of [REVIEW_BUDGET_KIND, REVIEW_OVER_LIMIT_KIND]) {
     api.registerWebNotice(kind, (alert) => {
@@ -147,8 +162,8 @@ export function register(api: ExtensionApi, rawConfig: Record<string, unknown>):
   /** The Web UI's configured basicAuth user name, read from the recipe the host runs; undefined where none is configured. */
   let operatorName: string | undefined;
   api.registerToolIsolation((recipe, servers, storePath) => {
-    const { reviewServer: config, reads, ...isolated } = isolateMemoryTools(recipe, servers, resolved.bundlePath, storePath,
-      resolved.ordinaryConnectors, resolved.gitPublication === true);
+    const { reviewServer: config, reads, ...isolated } = isolateMemoryTools(recipe, servers, recipeBundle.bundlePath, storePath,
+      resolved.ordinaryConnectors, resolved.gitPublication === true, resolved.bundlePath);
     reviewServer = config;
     memoryReads = reads;
     coordinator.historySearchAvailable = offersHistorySearch(recipe);

@@ -192,8 +192,17 @@ export interface PrivateProviderAttempts {
   markSafe<E extends Error>(error: E): E;
 }
 
+/** What keeps the memory of each session apart (ExtensionApi.registerSessionMemory). */
+export interface SessionMemory {
+  folder(memory: string | undefined): string;
+  make(sessionId: string): string;
+  madeFor(sessionId: string): string | undefined;
+}
+
 /** The parts of the host's ExtensionApi this extension calls. */
 export interface ExtensionApi {
+  /** What the session's entry in sessions.json names as its memory; absent for the recipe's own. */
+  readonly sessionMemory?: string;
   registerRequestGuard(guard: (request: unknown, normalized: NormalizedRequest) => void): void;
   registerToolIsolation(isolate: (recipe: HostRecipe, servers: McplServerConfig[], storePath: string) => ToolIsolationResult): void;
   registerRecipeValidator(validate: (ctx: RecipeValidatorContext) => string | undefined): void;
@@ -205,6 +214,8 @@ export interface ExtensionApi {
   registerStoreCheck?(check: StoreCheck): void;
   /** Absent on a host that asks nothing before it makes its first session; the strategy then refuses at its start. */
   registerFirstStartCheck?(check: () => string | null): void;
+  /** Absent on a host whose sessions all use the recipe's memory. */
+  registerSessionMemory?(memory: SessionMemory): void;
   /** Absent on a host whose service home takes no classes. */
   registerNoticeHomeClass?(kind: string, homeClass: NoticeHomeClass): void;
   /** Absent on a host that has no private provider attempts. */

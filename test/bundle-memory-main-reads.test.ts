@@ -45,7 +45,7 @@ function memoryReads(gitPublication?: boolean): MemoryReads {
   let module: { memoryReads?: () => MemoryReads } | undefined;
   const api = new Proxy({}, { get: (_t, name) => name === 'registerToolIsolation' ? (fn: typeof isolate) => { isolate = fn; }
     : name === 'registerModule' ? (make: (ctx: object) => typeof module) => { module = make({}); }
-      : name === 'usePrivateProviderAttempts' ? undefined : () => {} });
+      : name === 'usePrivateProviderAttempts' || name === 'sessionMemory' ? undefined : () => {} });
   register(api as never, { bundlePath: bundle, dnaSha256: 'a'.repeat(64),
     readBeforeWrite: { enabled: true }, nativeReview: { enabled: true, v1Window: true, v1AutoStart: true }, ...(gitPublication === undefined ? {} : { gitPublication }) });
   expect(isolate!(...[recipe, [memory()], join(root, 'store')] as never[]).servers).toEqual([]);

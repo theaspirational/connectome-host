@@ -27,7 +27,7 @@
  *   /help          — List commands
  */
 
-import { writeFileSync, mkdirSync } from 'node:fs';
+import { writeFileSync, mkdirSync, rmSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { modelRows } from './provider-models.js';
 import { asOwnRow, OperatorActionError, type Agent, type AgentFramework, type OperatorRequester } from '@animalabs/agent-framework';
@@ -47,7 +47,8 @@ import {
   HOST_STOPPING, refusedForAnotherSession, refusedWhileSwitchQuiesced, refusedWhileSwitching, sessionChangesRunning,
   trackOperatorWork,
 } from './session-switch.js';
-import { noStoreRefusal, SessionIndexSaveError } from './session-manager.js';
+import { noMemoryRefusal, noStoreRefusal, SessionIndexSaveError, type SessionMeta } from './session-manager.js';
+import type { SessionMemory } from './extensions.js';
 import { hostUpdate, type UpdateAnswer } from './update/update.js';
 import {
   COMMAND_WAYS, PAGE_WAYS, cliWays, goBackLines, goBackUnread, statusLines, type UpdateWays,
@@ -78,6 +79,8 @@ interface AppContext {
   stopping?: boolean;
   switching?: boolean;
   switchSession(id: string): Promise<unknown>;
+  /** What keeps the memory of each session apart, where an extension does. */
+  sessionMemory?: () => SessionMemory | undefined;
 }
 
 export type { Line };
@@ -912,6 +915,8 @@ function handleSessionInfo(app: AppContext): CommandResult {
   if (session.messageCount !== undefined) {
     lines.push({ text: `  Messages: ${session.messageCount}`, style: 'system' });
   }
+  const memories = app.sessionMemory?.();
+  if (memories) lines.push({ text: `  Memory: ${memories.folder(session.memory)}`, style: 'system' });
 
   return { lines };
 }
@@ -925,12 +930,14 @@ function handleSessionList(app: AppContext): CommandResult {
   }
 
   const lines: Line[] = [{ text: `--- Sessions (${sessions.length}) ---`, style: 'system' }];
+  // Named only where they differ.
+  const memories = sessions.some((s) => s.memory !== undefined) ? app.sessionMemory?.() : undefined;
   for (const s of sessions) {
     const marker = s.id === active?.id ? ' *' : '';
     const msgs = s.messageCount !== undefined ? ` (${s.messageCount} msgs)` : '';
     const naming = s.manuallyNamed ? '' : ' (auto)';
     lines.push({
-      text: `  ${s.name}${naming} [${s.id}]${msgs}${marker}`,
+      text: `  ${s.name}${naming} [${s.id}]${msgs}${marker}${memories ? `, memory ${memories.folder(s.memory)}` : ''}`,
       style: 'system',
     });
   }
@@ -942,7 +949,7 @@ const hostStopping: CommandResult = {
   lines: [{ text: `${HOST_STOPPING[0]!.toUpperCase()}${HOST_STOPPING.slice(1)}.`, style: 'system' }],
 };
 
-/** One memory bundle belongs to one session, so a host that runs the Bundle Memory strategy makes no second one. */
+/** One memory bundle belongs to one session, and without Git publication the extension makes no other bundle. */
 const oneBundleOneSession: CommandResult = {
   lines: [{
     text: 'A second chat can\'t be created: this agent uses Bundle Memory, and one memory bundle supports only one ' +
@@ -954,9 +961,11 @@ const oneBundleOneSession: CommandResult = {
 
 function handleSessionNew(app: AppContext, name?: string): CommandResult {
   if (app.stopping) return hostStopping;
-  if (app.recipe.agent?.strategy?.type === 'bundle-memory') return oneBundleOneSession;
+  const memories = app.sessionMemory?.();
+  if (app.recipe.agent?.strategy?.type === 'bundle-memory' && !memories) return oneBundleOneSession;
   const running = stillRunning(app);
   if (running) return running;
+  if (memories) return newSessionWithMemory(app, memories, name);
   // Only the switch selects it. If creation can't be confirmed, the
   // index still names the session whose framework is running.
   const session = app.sessionManager.createSession(name, { select: false });
@@ -964,6 +973,36 @@ function handleSessionNew(app: AppContext, name?: string): CommandResult {
 
   return {
     lines: [{ text: `Switching to new session: ${session.name} [${session.id}]...`, style: 'system' }],
+    switchToSessionId: session.id,
+  };
+}
+
+/**
+ * The memory comes first, whole and on disk, then the session's store, then its entry, which names both, and last the
+ * choice of the session, by the switch. Cut anywhere, the next start opens the old session over its old memory or the
+ * new one over its new one. What a cut leaves unnamed is never used.
+ */
+function newSessionWithMemory(app: AppContext, memories: SessionMemory, name?: string): CommandResult {
+  const before = memories.folder(app.sessionManager.getActiveSession()?.memory);
+  let made: string | undefined;
+  let session: SessionMeta;
+  try {
+    session = app.sessionManager.createSession(name, { select: false, memory: (id) => made = memories.make(id) });
+  } catch (error) {
+    // Unless sessions.json may name it, the new memory goes with the session that isn't there.
+    if (made !== undefined && !(error instanceof SessionIndexSaveError && error.published)) {
+      rmSync(memories.folder(made), { recursive: true, force: true });
+    }
+    const why = error instanceof Error ? error.message : String(error);
+    return { lines: [{ text: `A new session wasn't made: ${why}. The current session goes on.`, style: 'system' }], refused: true };
+  }
+  resetBranchState(app.branchState);
+  return {
+    lines: [
+      { text: `Switching to new session: ${session.name} [${session.id}], with a new, clean memory in ${memories.folder(session.memory)}.`, style: 'system' },
+      { text: `The old conversation and its memory in ${before} stay as they are: /session switch goes back to them. ` +
+        'The new memory has no backup yet, even if the old one has.', style: 'system' },
+    ],
     switchToSessionId: session.id,
   };
 }
@@ -988,6 +1027,8 @@ function handleSessionSwitch(app: AppContext, nameOrId?: string): CommandResult 
   if (running) return running;
   const noStore = noStoreRefusal(app.sessionManager.getStorePath(session.id), { kind: 'switch', session });
   if (noStore !== null) return { lines: [{ text: noStore, style: 'system' }], refused: true };
+  const noMemory = noMemoryRefusal(session, app.sessionMemory?.());
+  if (noMemory !== null) return { lines: [{ text: `${noMemory} The running session continues.`, style: 'system' }], refused: true };
   try {
     app.sessionManager.checkReplaceable();
   } catch (error) {
@@ -1044,7 +1085,14 @@ function handleSessionDelete(app: AppContext, args: string[]): CommandResult {
 
   try {
     app.sessionManager.deleteSession(session.id);
-    return { lines: [{ text: `Deleted session "${session.name}" [${session.id}].`, style: 'system' }] };
+    const memories = app.sessionMemory?.();
+    return {
+      lines: [
+        { text: `Deleted session "${session.name}" [${session.id}].`, style: 'system' },
+        ...(memories ? [{ text: `Its memory stays: ${memories.folder(session.memory)}.` +
+          (session.memory !== undefined ? ' No session uses it now; delete that folder yourself if you don\'t need it.' : ''), style: 'system' as const }] : []),
+      ],
+    };
   } catch (err) {
     return { lines: [{ text: `Delete failed: ${err instanceof Error ? err.message : err}`, style: 'system' }], refused: true };
   }

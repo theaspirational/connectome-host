@@ -75,10 +75,11 @@ export function makeWorld() {
     expect(git('symbolic-ref', 'HEAD')).toBe('refs/heads/master');
   };
 
-  async function startHost(options: { idle?: boolean } = {}) {
-    const child = Bun.spawn([process.execPath, '--no-install', '--no-env-file', join(import.meta.dir, 'publication-host-process.ts'), recipe, join(root, 'store')], {
+  async function startHost(options: { idle?: boolean; session?: { store: string; memory?: string } } = {}) {
+    const child = Bun.spawn([process.execPath, '--no-install', '--no-env-file', join(import.meta.dir, 'publication-host-process.ts'), recipe, join(root, options.session?.store ?? 'store')], {
       stdin: 'pipe', stdout: 'pipe', stderr: Bun.file(join(root, 'host.log')), cwd: root,
       env: { ...env, MEMORY_BUNDLE_PATH: bundle, OKFY_MEMORY_COMMAND: launcher, PUBLICATION_HOST_MAINTENANCE_MS: String(MAINTENANCE_MS),
+        ...(options.session?.memory ? { PUBLICATION_HOST_MEMORY: options.session.memory } : {}),
         ...(options.idle ? { PUBLICATION_HOST_IDLE_REVIEWS: '1' } : {}) } });
     children.push(child);
     const answers: any[] = [];

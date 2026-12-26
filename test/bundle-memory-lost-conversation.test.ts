@@ -69,7 +69,7 @@ describe('a Host that starts with no conversation', () => {
       expect(code).not.toBe(0);
       expect(err).toContain(LOST);
       expect(err).toContain('restore the data directory (sessions.json and sessions/) of the same resident from a backup that goes with this bundle');
-      expect(err).toContain('Leave the bundle and refs/okfy/epoch as they are.');
+      expect(err).toContain(`Leave the bundle, ${bundle}, and refs/okfy/epoch as they are.`);
       expect([fs.existsSync(at.index), fs.existsSync(join(at.data, 'sessions'))]).toEqual([false, false]);
     }
     expect(at.tree(bundle)).toEqual(before);

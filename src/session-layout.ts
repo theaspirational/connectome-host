@@ -80,7 +80,7 @@ export const plainSessionId = (id: string) => /^[a-zA-Z0-9_-]+$/.test(id);
 
 export function selectedSession(data: string, index: SessionIndex, purpose: 'start' | 'audit' | 'settled'): SessionMeta {
   const id = index.activeSessionId;
-  if (index.version !== 1 || typeof id !== 'string' || !id || !index.sessions
+  if (![1, 2].includes(index.version) || typeof id !== 'string' || !id || !index.sessions
     || !Object.hasOwn(index.sessions, id) || Array.isArray(index.sessions)) {
     refuse('sessions.json does not select a session');
   }
