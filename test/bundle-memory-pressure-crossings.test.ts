@@ -82,7 +82,7 @@ describe('background Pressure Review: crossings', () => {
     await h.turn('OLD: ' + prose(52_000));
     let rounds = 0;
     let waiting = false;
-    // A Review that never decides: every round is another search, a minute each. A window sent for the held message is reviewed at once.
+    // A Review that never decides: every round is a new search, a minute each. A window sent for the held message is reviewed at once.
     for (let i = 0; i < 40; i++) h.scripted.reviews.push(async (request) => {
       if (h.strategy.getV1PressureRecovery()?.attempts === 1) return noChange(ONE)(request);
       rounds++;
@@ -92,7 +92,7 @@ describe('background Pressure Review: crossings', () => {
         h.push('WAITING: ' + prose(20_000));
         await waitsNow(h);
       }
-      return lookup(request);
+      return json({ action: 'lookup', candidates: ['the plan'], queries: [{ text: `meetings ${rounds}` }] })(request);
     });
     const ticked = h.fw.maintenanceTick();
     await until(() => h.sent('WAITING: '), 'the held message was not answered', 30_000);
