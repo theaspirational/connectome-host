@@ -251,13 +251,15 @@ interface StoreTarget {
   path: string;
   validId: boolean;
   active: boolean;
+  /** The memory its session's entry names (SessionMeta.memory). */
+  memory?: string;
 }
 
 interface Directory {
   stores: StoreTarget[];
   names: string[];
   indexed: boolean;
-  as: (name: string) => Resident;
+  as: (name: string, target: StoreTarget) => Resident;
 }
 
 interface Outcome {
@@ -362,7 +364,7 @@ export async function auditStores(dataDirs: string[], say: Say, options: AuditOp
           continue;
         }
         for (const name of resident.names) {
-          const here = resident.as(name);
+          const here = resident.as(name, target);
           const outcome = await auditStore(target, here);
           if (outcome.refused !== undefined) {
             tell(`${store} (${outcome.namespace ?? here.namespace}): refused: ${outcome.refused}`, true);
@@ -964,19 +966,23 @@ async function residentOf(dataDir: string, read: RecipeRead, loaded?: ExtensionR
   const ids = Object.keys(index.sessions);
   const names = [...new Set([nameOf(), ...ids.filter(plainSessionId).map(nameOf)])];
   const stores = indexed
-    ? ids.map(id => ({ path: sessions.getStorePath(id), validId: plainSessionId(id), active: id === active?.id }))
+    ? ids.map(id => ({ path: sessions.getStorePath(id), validId: plainSessionId(id), active: id === active?.id, memory: index.sessions[id]!.memory }))
     : [{ path: join(dataDir, 'store'), validId: true, active: false }];
-  const extensions = loaded ?? await loadExtensions(recipe);
+  // A store opens over its own session's memory, never over the one of the framework that runs.
+  const registries = new Map<string | undefined, ExtensionRegistry>(loaded ? [[active?.memory, loaded]] : []);
+  for (const memory of [active?.memory, ...Object.values(index.sessions).map(meta => meta.memory)]) {
+    if (!registries.has(memory)) registries.set(memory, await loadExtensions(recipe, memory));
+  }
   const model = recipeModel(recipe, process.env.MODEL);
   const timeZone = resolveTimeZone(recipe.agent.timezone);
-  const strategy = () => buildFrameworkStrategy(recipe, model, timeZone, extensions);
-  assertBuilds(strategy);
+  const strategyOver = (memory?: string) => () => buildFrameworkStrategy(recipe, model, timeZone, registries.get(memory)!);
+  assertBuilds(strategyOver(active?.memory));
   const { subconscious } = recipe;
   return {
     stores,
     names,
     indexed,
-    as: (name) => {
+    as: (name, { memory }) => {
       const options = residentContextOptions(name);
       // Under the persistent reader, the subconscious's own namespace, with
       // its name and re-anchor fraction. Reader forks (Dendrite) read the
@@ -994,7 +1000,7 @@ async function residentOf(dataDir: string, read: RecipeRead, loaded?: ExtensionR
       return {
         namespace: options.namespace!,
         options,
-        strategy,
+        strategy: strategyOver(memory),
         ...(reader ? { subconscious: { namespace: reader(undefined).namespace!, options: reader } } : {}),
       };
     },

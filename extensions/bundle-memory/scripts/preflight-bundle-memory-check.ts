@@ -18,6 +18,7 @@ import { readDnaManifest } from '../dna-manifest.js';
 import { parseDeclaredConceptTypes } from '../bundle-store.js';
 import { timelineTypeFault } from '../timeline-file.js';
 import { isolateMemoryTools } from '../dispatch.js';
+import { sessionBundlePath } from '../session-bundle.js';
 import { refuseRemovedReviewModes, resolveBundleMemoryConfig, type ResolvedBundleMemoryConfig } from '../types.js';
 import { checkEffectiveOkfyGitIdentity, formatMissingGitIdentityHint } from './bundle-memory-git-identity.js';
 
@@ -31,7 +32,9 @@ const { effectiveMaxTokens } = await hostModule('src/recipe-fit.ts') as {
   effectiveMaxTokens(recipe: Recipe, model: string): number;
 };
 const { isolateTools, loadExtensions } = await hostModule('src/extensions.ts') as {
-  loadExtensions(recipe: Recipe): Promise<{ toolIsolation?: unknown; storeChecks: readonly unknown[] }>;
+  loadExtensions(recipe: Recipe, memory?: string): Promise<{
+    toolIsolation?: unknown; storeChecks: readonly unknown[]; sessionMemory?: { madeFor(id: string): string | undefined };
+  }>;
   isolateTools(registry: unknown, recipe: Recipe, servers: McplServerConfig[], storePath: string): ToolIsolationResult | undefined;
 };
 const {
@@ -51,7 +54,9 @@ const { checkPreflightLayout, STORE_ID } = await hostModule('src/session-layout.
   checkPreflightLayout(data: string, index: unknown, indexText: string): void;
   STORE_ID: RegExp;
 };
-const { checkSoleStore } = await hostModule('src/session-reselect.ts') as {
+const { selectedMemory } = await hostModule('src/session-manager.ts') as { selectedMemory(data: string): string | undefined };
+const { checkSoleStore, soleStoreOf } = await hostModule('src/session-reselect.ts') as {
+  soleStoreOf(data: string): string | undefined;
   checkSoleStore(data: string, options: {
     trialOver: string | null; agentName(sidecar?: string): string; storeChecks: readonly unknown[]; say(line: string): void; scratch?: string;
   }): Promise<object | null>;
@@ -780,7 +785,11 @@ async function runPreflight(options: PreflightOptions): Promise<PreflightResult>
     // Only this build's bundle-memory extension (checked above, before
     // import), imported by the canonical path that was checked.
     extEntry.path = agreedEntry;
-    const extensions = await loadExtensions(recipe);
+    // For the session a start would open, whose entry can name a bundle of its own.
+    const lost = layout.soleStore ? soleStoreOf(dataDir) : undefined;
+    const memory = lost === undefined ? selectedMemory(dataDir) : (await loadExtensions(recipe)).sessionMemory?.madeFor(lost);
+    const bundlePath = sessionBundlePath(resolvedConfig.bundlePath, memory);
+    const extensions = await loadExtensions(recipe, memory);
     if (!extensions.toolIsolation) {
       throw new Refusal('extension-no-tool-isolation', 'bundle-memory extension did not register toolIsolation');
     }
@@ -796,13 +805,13 @@ async function runPreflight(options: PreflightOptions): Promise<PreflightResult>
       // extension come from different builds.
       try {
         reviewServer = isolateMemoryTools(recipe, servers, resolvedConfig.bundlePath, storePath,
-          resolvedConfig.ordinaryConnectors).reviewServer;
+          resolvedConfig.ordinaryConnectors, false, bundlePath).reviewServer;
       } catch (err) {
         throw new Refusal('host-tree-disagrees', 'the recipe\'s extension admits this recipe but the Host tree beside this script does not ' +
           `(run the preflight from the build that will start): ${messageOf(err)}`);
       }
     }
-    bundleRoot = realpathSync(resolvedConfig.bundlePath);
+    bundleRoot = realpathSync(bundlePath);
     if (layout.soleStore) await checkReselection(dataDir, recipe, extensions.storeChecks, hostEnv, options.scratchDir);
 
     // A snapshot of stable files: fail closed on any difference observed

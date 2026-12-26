@@ -1347,7 +1347,7 @@ host's session-switch and release-switch refusals.
 | `/budget [tokens]` | Show/set stream token budget |
 | `/fast [on\|off\|status]` | Toggle Codex subscription Fast mode |
 | `/auth [status\|refresh\|login\|recheck\|token <tok>]` | Subscription credential state and operator actions (see docs/subscription-transport.md) |
-| `/session [list\|new\|switch\|rename\|delete]` | Session management; `delete` requires `--confirm` |
+| `/session [list\|new\|switch\|rename\|delete]` | Session management; `delete` requires `--confirm`. With Bundle Memory and `gitPublication`, `new` also begins with a clean memory of its own, and `switch` goes back to a session's own |
 | `/fleet [list\|status\|view\|peek\|stop\|restart]` | Fleet children (see [`docs/fleet-protocol.md`](docs/fleet-protocol.md)) |
 | `/release-provider-wait [agent] [model\|*]` | Lift a provider's stated retry-after wait (agent-framework records one for any provider error that states a retry-after: a usage limit, or an ordinary 429/529) as an operator override, and list what was lifted. No agent: the host's agent; no model, or `*`: every model's (a lone `*` is every model of the host's agent). Host console and full Web UI client only (the Web UI's alert row has a Release button) |
 | `/update [check\|install\|restart [wait\|now\|resume\|<version>]\|back [(keep\|restore) [<version>]]]` | Whether a newer release is out and what it costs (`check`, or `/update` alone); on an install set up to update itself, install it, restart onto it, or go back. A version, as the Web UI sends it, makes Restart or Go back refuse unless that's still the release it would act on ("Updating an install" in [`docs/DEPLOYMENTS.md`](docs/DEPLOYMENTS.md)) |

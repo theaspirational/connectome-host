@@ -438,8 +438,11 @@ Relative to the CWD: `mcpl-servers.json`, `mcpl-servers.agent.json`,
 `SessionManager.save` is the one writer of `$DATA_DIR/sessions.json`. Creation
 (including first start and `/session new`), selection, manual and automatic
 renaming, message counts, deletion, legacy migration and both conversation
-importers go through it. The file is still v1 JSON, indented by two spaces
-with a final newline. No sibling is read as an index.
+importers go through it. The file is JSON, indented by two spaces with a
+final newline. Its `version` is 1, and 2 while the selected session's entry
+names a memory of its own (below): an older Host, which doesn't know that
+field, then refuses the index rather than open that conversation over the
+recipe's memory. No sibling is read as an index.
 
 Use **one writer** (one manager) per data directory; stop the Host before
 importing. Writer exclusion is operational, not a filesystem lock. A save
@@ -496,6 +499,15 @@ with an empty exclusive sibling (`.probe`); the actual save repeats the
 checks. If selection fails after stop, the Host exits nonzero rather than
 accepting work with no running framework. `/session new` first saves the
 new entry **without** changing selection; only the switch selects it.
+Where an extension keeps the memory of each session apart
+(`ExtensionApi.registerSessionMemory`, as Bundle Memory does with
+`gitPublication`), `/session new` has it make the new session's memory
+first, whole and on disk. The new entry names it in `memory`, so the one
+save that selects a session also selects its memory, and the extensions are
+loaded for the memory that the entry names. A cut before that leaves a folder
+that nothing names. An entry without `memory` uses the recipe's. A session
+whose folder is gone is not opened, by a start or by `/session switch`, and
+`/session delete` leaves the folder and says where it is.
 The claude.ai importer likewise leaves an existing selection in place,
 including on failure. With no prior selection it still selects each import.
 

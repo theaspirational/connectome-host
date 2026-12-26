@@ -226,7 +226,25 @@ export interface StoredStates {
  */
 export type StoreCheck = (stored: StoredStates) => { covers: readonly string[]; unsettled: readonly string[] };
 
+/**
+ * An extension whose agent's memory lies outside the session store, one folder for each session that began with
+ * `/session new`. The Host keeps the name that `make` answers in the session's entry (SessionMeta.memory), so that
+ * whoever is the selected session, its memory is the one in use; a session without one uses the recipe's.
+ */
+export interface SessionMemory {
+  /** The folder of the memory that an entry names, or of the recipe's. Throws for a name that is none of the agent's. */
+  folder(memory: string | undefined): string;
+  /** Make the memory of a new session, whole and on disk, before anything names it. Throws with nothing left where it can't. */
+  make(sessionId: string): string;
+  /** The memory that was made for a session, where its entry is lost. */
+  madeFor(sessionId: string): string | undefined;
+}
+
 export interface ExtensionApi {
+  /** The memory that the session's entry names (SessionMemory); absent for the recipe's own. An extension is loaded anew for each session. */
+  readonly sessionMemory?: string;
+  /** Keep the memory of each session apart (SessionMemory). One extension per recipe may register it. */
+  registerSessionMemory(memory: SessionMemory): void;
   /** The host's private provider attempts, for a module that runs background
    *  rounds whose content must stay out of the host's logs. Calling it
    *  declares that the extension runs them: a host on a Codex subscription
@@ -306,6 +324,7 @@ export interface ExtensionRegistry {
   storeChecks: StoreCheck[];
   /** In registration order. */
   firstStartChecks: Array<() => string | null>;
+  sessionMemory?: SessionMemory;
   /** By ops alert kind; a `<kind>-clear` key where the renderer takes its clear too. */
   webNotices: Map<string, WebNoticeRenderer>;
   /** By path under `/ext/`; the page loads each one under `scripts/`. */
@@ -360,10 +379,11 @@ export function requestGuardHooks(current: () => readonly RequestGuard[]): { hoo
   };
 }
 
-export async function loadExtensions(recipe: Recipe): Promise<ExtensionRegistry> {
+/** `memory`: what the entry of the session they are loaded for names (SessionMeta.memory). */
+export async function loadExtensions(recipe: Recipe, memory?: string): Promise<ExtensionRegistry> {
   const registry = emptyExtensionRegistry();
   for (const [name, ext] of Object.entries(recipe.extensions ?? {})) {
-    await loadOneExtension(name, ext, registry);
+    await loadOneExtension(name, ext, registry, memory);
   }
   return registry;
 }
@@ -372,6 +392,7 @@ async function loadOneExtension(
   name: string,
   ext: RecipeExtension,
   registry: ExtensionRegistry,
+  memory: string | undefined,
 ): Promise<void> {
   if (!isAbsolute(ext.path)) {
     throw new Error(
@@ -402,6 +423,11 @@ async function loadOneExtension(
 
   const config = ext.config ?? {};
   const api: ExtensionApi = {
+    ...(memory !== undefined ? { sessionMemory: memory } : {}),
+    registerSessionMemory(sessionMemory) {
+      if (registry.sessionMemory) throw new Error(`extension "${name}": another extension keeps the memory of each session already`);
+      registry.sessionMemory = sessionMemory;
+    },
     usePrivateProviderAttempts() {
       registry.privateProviderAttempts = true;
       return PRIVATE_PROVIDER_ATTEMPTS;

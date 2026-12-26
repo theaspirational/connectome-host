@@ -99,7 +99,8 @@ ext.config = { ...ext.config, gitPublication: !IN_PLACE, readBeforeWrite: { enab
   nativeReview: { enabled: true, v1Window: true, v1AutoStart: true, startHeadroomTokens: 500_000,
     ...(IDLE_REVIEWS ? { cacheTtlMs: 600_000, cacheTtlMarginMs: 1_000, v1EarlyStartPercent: 1, v1EarlyIdleMs: 200, v1IdleReview: { maxPlanUpdates: 8 } } : {}),
     ...JSON.parse(process.env.PUBLICATION_HOST_NATIVE ?? '{}') as object } };
-const registry = await loadExtensions(recipe);
+/** The bundle of its own that the entry of this Host's session names. */
+const registry = await loadExtensions(recipe, process.env.PUBLICATION_HOST_MEMORY);
 const timeZone = resolveTimeZone(recipe.agent.timezone);
 const servers = mergeRecipeServers((recipe.mcpServers ?? {}) as unknown as Record<string, Record<string, unknown>>, [])
   .map(s => ({ ...s, env: composeMcplChildEnv(s.env as Record<string, string> | undefined, timeZone) }));

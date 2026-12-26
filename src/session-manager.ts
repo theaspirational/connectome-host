@@ -4,6 +4,7 @@ import { randomBytes } from 'node:crypto';
 import { JsStore } from '@animalabs/chronicle';
 import { PRIVATE_DIR_MODE } from './update/data-swap.js';
 import { StartRefusal } from './update/host.js';
+import type { SessionMemory } from './extensions.js';
 
 export interface SessionMeta {
   id: string;
@@ -15,12 +16,16 @@ export interface SessionMeta {
   /** When a start found the store with no sessions.json and listed it anew. */
   reselectedAt?: string;
   messageCount?: number;
+  /** The memory that `/session new` made for this session (extensions.ts SessionMemory); absent for the recipe's own. */
+  memory?: string;
   /** Only between first selection and installation, never a second selection. */
   pendingCreation?: { kind: 'first-chronicle-v1'; sha256: string };
 }
 
 export interface SessionIndex {
-  version: 1;
+  /** 2 while the selected session has a memory of its own: a Host that doesn't know the field then refuses the index
+   *  rather than open that conversation over the recipe's memory. */
+  version: 1 | 2;
   activeSessionId: string;
   sessions: Record<string, SessionMeta>;
 }
@@ -52,6 +57,14 @@ export function noStoreRefusal(dir: string, look: StoreLook): string | null {
   }
   store.close();
   return null;
+}
+
+/** Why a session with a memory of its own can't be opened: its folder is gone. Another memory is never taken in its place. */
+export function noMemoryRefusal(session: Pick<SessionMeta, 'id' | 'name' | 'memory'>, memories: SessionMemory | undefined): string | null {
+  if (session.memory === undefined || !memories) return null;
+  const folder = memories.folder(session.memory);
+  return isThere(folder) ? null : `Session "${session.name}" [${session.id}] keeps its memory in ${folder}, which isn't there. ` +
+    'If it is on a volume, check that the volume is mounted; otherwise restore that folder from a backup.';
 }
 
 function isThere(path: string): boolean {
@@ -139,6 +152,12 @@ function replaceIndex(path: string, previous: fs.Stats | undefined, bytes?: Buff
 function syncParent(path: string): void {
   const parent = fs.openSync(dirname(path), fs.constants.O_RDONLY | fs.constants.O_DIRECTORY);
   try { fs.fsyncSync(parent); } finally { fs.closeSync(parent); }
+}
+
+/** The memory that the selected session's entry names, read before anything of a start is decided: an index that can't be
+ *  used names none here, and the start refuses it later. */
+export function selectedMemory(dataDir: string): string | undefined {
+  try { return new SessionManager(dataDir).getActiveSession()?.memory; } catch { return undefined; }
 }
 
 export class SessionManager {
@@ -232,6 +251,7 @@ export class SessionManager {
   private publish(index: SessionIndex): void {
     this.reconcile();
     let bytes: Buffer;
+    index.version = index.sessions[index.activeSessionId]?.memory === undefined ? 1 : 2;
     try {
       mkdirSync(this.dataDir, { recursive: true, mode: PRIVATE_DIR_MODE });
       const file = this.indexFile();
@@ -268,7 +288,8 @@ export class SessionManager {
     throw new Error('Could not allocate an unused session ID');
   }
 
-  createSession(name?: string, { select = true } = {}): SessionMeta {
+  /** `memory` makes the session's own memory (SessionMemory.make), before anything of the session is listed. */
+  createSession(name?: string, { select = true, memory }: { select?: boolean; memory?: (id: string) => string } = {}): SessionMeta {
     const index = this.forChange();
     const id = this.unusedId(index);
     const now = new Date().toISOString();
@@ -279,6 +300,7 @@ export class SessionManager {
       manuallyNamed: !!name,
       createdAt: now,
       lastAccessedAt: now,
+      ...(memory ? { memory: memory(id) } : {}),
     };
 
     // The running Host installs a closed store before publishing this
@@ -346,6 +368,11 @@ export class SessionManager {
     } catch {
       return null;
     }
+  }
+
+  /** The memory a session's entry names, for the extensions loaded for it. */
+  memoryOf(id: string): string | undefined {
+    return this.load().sessions[id]?.memory;
   }
 
   getActiveSession(): SessionMeta | null {

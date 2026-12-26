@@ -83,6 +83,40 @@ original digest. A deliberate owner edit is adopted only at a start, through
 from a file incident, restore the exact pinned layout and bytes; do not
 override the pin or reset Chronicle state.
 
+## A new session with a clean memory
+
+With `gitPublication`, `/session new` begins a new conversation over a new
+bundle. It lies beside the recipe's and is named after the session:
+`<bundlePath>-<session id>`. `sessions.json` names it in the session's entry
+(`memory`), so a restart and `/session switch` go to the bundle of the session
+they open. A session without that field uses the recipe's `bundlePath`. The
+recipe does not change: `bundlePath` and the memory launcher's argument go on
+naming the first bundle, and the Host gives OKFy, the agent's reads, Reviews
+and publications the one in use. `/session` prints its folder.
+
+The new bundle holds what the agent started with, from the Git history of the
+bundle in use:
+
+- the pages of the start: in a bundle that connectome-kitchen installed, its
+  first commit and the page with the agent's name; in one set up by hand, the
+  last commit before OKFy's first write;
+- `dna/`, `protocols/`, `.gitignore`, `meta/purpose.md` and
+  `meta/extraction-plan.md` as they are committed now, with a new `bundle_uid`.
+
+It is a repository of its own with one commit and the local Git settings of
+the old one, without its remotes: nothing can push it over the old backup, and
+it has no backup until you set one up. Reviews, notes, timeline and ledger of
+the old one are not in it. If it cannot be made (the committed `dna/` is not
+the pinned one, no room), the command says why and the session goes on.
+
+The old conversation and bundle are not changed. A Memory Review that runs when
+you give the command ends with the old session and is settled when that session
+is opened again. A lost conversation is not `/session new`: without its
+Chronicle the Host still refuses to start and keeps the bundle, whichever
+session it belonged to. `/session delete` deletes no bundle.
+
+Without `gitPublication`, `/session new` is refused: one bundle, one session.
+
 ## Owner edit of DNA or core (explicit adoption)
 
 An owner who deliberately edits `dna/` or `core/` names the edit, exactly,

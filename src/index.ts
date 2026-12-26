@@ -99,9 +99,9 @@ import { openReadlineTerminal, type ReadlineTerminal, type ShownPrompt } from '.
 import { opsAlertLine, opsAlertOf, type OpsAlertEntry } from './state/ops-alerts.js';
 import { TURN_SETTLED_TRACES } from './state/turn-trace.js';
 import { readHostVersions, setCallLogPath, type HostVersions } from './bug-report.js';
-import type { SessionManager } from './session-manager.js';
+import { noMemoryRefusal, selectedMemory, type SessionManager } from './session-manager.js';
 import { prepareDataDirectory, startSession } from './session-start.js';
-import { reselectSoleStore } from './session-reselect.js';
+import { reselectSoleStore, soleStoreOf } from './session-reselect.js';
 import { startFramework } from './start-framework.js';
 import { stopAfterFailedSetup } from './stop-after-failed-setup.js';
 import { stopFramework } from './stop-framework.js';
@@ -148,7 +148,7 @@ import { quarantineAlarm, type QuarantineStatus } from './web/quarantine-alert.j
 import { wireLoadRepairAlert } from './web/load-repair-alert.js';
 import { logKeepaliveEvent } from './cache-keepalive-log.js';
 import {
-  freshStrategies, isolateTools, loadExtensions, requestGuardHooks, withToolIsolation, type ExtensionRegistry, type RequestGuard,
+  freshStrategies, isolateTools, loadExtensions, requestGuardHooks, withToolIsolation, type ExtensionRegistry, type RequestGuard, type SessionMemory,
 } from './extensions.js';
 import { extensionRecipeFault } from './extension-recipe-check.js';
 import { tokenCommandProvider } from './token-command.js';
@@ -193,6 +193,8 @@ interface AppContext {
   userMessageCount: number;
   /** Whether an extension guards the provider requests: the host then makes none of its own beside the agent's. */
   requestsGuarded: () => boolean;
+  /** What keeps the memory of each session apart, where an extension does. */
+  sessionMemory: () => SessionMemory | undefined;
   /** The provider's model catalog for /models, where the provider has one. */
   readModels?: () => Promise<unknown>;
   codexAdapter?: CodexSubscriptionAdapter;
@@ -304,6 +306,9 @@ let serverBoundModulesWarned = false;
  *  the host's one Membrane reads them on each request (requestGuardHooks). */
 let activeRequestGuards: readonly RequestGuard[] = [];
 
+/** Of the same extensions: what keeps the memory of each session apart, where one does. */
+let activeSessionMemory: SessionMemory | undefined;
+
 /** The empty-response wake for a verified blank turn, and the recipe's own
  *  turn policy (frameworkErrorPolicy) for every other failure. */
 function withEmptyResponseWake(wake: EmptyResponseWakePolicy, recipe: ErrorPolicy): ErrorPolicy {
@@ -328,13 +333,16 @@ async function createFramework(
   extensions?: ExtensionRegistry,
   onCleanupStopFailed?: () => void,
   providerRoute?: (spec: ProviderRouteSpec) => ProviderRoute,
+  /** What the session's entry names as its memory, for the extensions loaded here. */
+  sessionMemory?: string,
 ): Promise<AgentFramework> {
   const model = resolveModel(recipe);
   const modules = recipe.modules ?? {};
   const timeZone = resolveTimeZone(recipe.agent.timezone);
 
-  const extensionRegistry = extensions ?? await loadExtensions(recipe);
+  const extensionRegistry = extensions ?? await loadExtensions(recipe, sessionMemory);
   activeRequestGuards = extensionRegistry.requestGuards;
+  activeSessionMemory = extensionRegistry.sessionMemory;
 
   const aboutModule = new AboutModule(startedWith ??= readHostVersions());
   const moduleInstances: Module[] = [new TuiModule(), new TimeModule(timeZone), settingsModule, aboutModule];
@@ -1050,7 +1058,8 @@ async function main() {
   // each own setting, before anything else starts. Setup's conversation opens
   // its terminal first, so their boot lines go to its error log.
   if (noTui && !batch && operator.recipe.modules?.setup === true) earlyTerminal = openReadlineTerminal(config.dataDir, shownPrompt);
-  const extensions = await loadExtensions(operator.recipe);
+  // For the session that is selected now: its entry can name a memory of its own.
+  let extensions = await loadExtensions(operator.recipe, selectedMemory(config.dataDir));
   const extensionFault = (recipe: Recipe, origin: RecipeOrigin): string | undefined => extensionRecipeFault(extensions, recipe, origin, resolveModel(recipe));
   const refusedByExtension = extensionFault(operator.recipe, operator.origin);
   if (refusedByExtension !== undefined) throw new StartRefusal(refusedByExtension);
@@ -1345,10 +1354,14 @@ async function main() {
       checkStore = path => checkActiveStore(path, current, places);
     }
   }
+  const lost = soleStoreOf(config.dataDir);
+  const memory = lost === undefined ? undefined : extensions.sessionMemory?.madeFor(lost);
+  if (memory !== undefined) extensions = await loadExtensions(operator.recipe, memory);
   const reselected = await reselectSoleStore(config.dataDir, {
     trialOver,
     agentName: (sidecar) => resolveAgentName({ explicit: recipe.agent.name, sidecar, default: 'agent' }).name,
     storeChecks: extensions.storeChecks,
+    ...(memory !== undefined ? { memory } : {}),
     say: (line) => console.warn(`[session] ${line}`),
   });
   const { manager: sessionManager, session: activeSession } = startSession(config.dataDir, checkStore, () => {
@@ -1357,6 +1370,9 @@ async function main() {
       if (reason !== null) throw new StartRefusal(reason);
     }
   });
+
+  const noMemory = noMemoryRefusal(activeSession, extensions.sessionMemory);
+  if (noMemory !== null) throw new StartRefusal(noMemory);
 
   const resolved = resolveAgentName({
     explicit: recipe.agent.name,
@@ -1487,6 +1503,7 @@ async function main() {
     branchState: createBranchState(),
     userMessageCount: 0,
     requestsGuarded,
+    sessionMemory: () => activeSessionMemory,
     codexAdapter,
     readModels: codexAdapter ? () => codexAdapter.readModels()
       : anthropicCredentials ? () => fetchModels(process.env.ANTHROPIC_BASE_URL || 'https://api.anthropic.com', anthropicCredentials.currentToken(), true)
@@ -1518,7 +1535,7 @@ async function main() {
         },
         make: (onCleanupStopFailed) => {
           return createFramework(membrane, newStorePath, recipe, this.agentName, settingsModule, callLedger, quotaMeter,
-            credentials, !!codexGate, undefined, onCleanupStopFailed, providerRoute);
+            credentials, !!codexGate, undefined, onCleanupStopFailed, providerRoute, sessionManager.memoryOf(id));
         },
         install: async (next) => {
           this.framework = next;

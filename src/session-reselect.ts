@@ -450,6 +450,8 @@ export interface ReselectOptions {
   /** The loaded extensions' own looks at what they keep in a store. */
   storeChecks?: readonly StoreCheck[];
   say(line: string): void;
+  /** The memory made for the session (SessionMemory.madeFor), which its new entry names again. */
+  memory?: string;
   /** Where the private copy goes; the system's temporary directory by default. */
   scratch?: string;
 }
@@ -462,6 +464,14 @@ export interface CheckedStore {
 
 const blocked = (data: string, why: string): never => refuse(`sessions.json is missing from ${data}, and no session was selected: ${why}. ` +
   'Nothing was changed there. Stop anything that uses that directory and restore sessions.json, or settle what this names');
+
+/** The one store of a data directory whose sessions.json is missing, or undefined where a start decides otherwise. */
+export function soleStoreOf(data: string): string | undefined {
+  const dir = join(data, 'sessions');
+  if (entryAt(join(data, 'sessions.json')) || entryAt(join(data, 'store')) || !entryAt(dir)?.isDirectory()) return undefined;
+  const stores = fs.readdirSync(dir).filter(name => STORE_ID.test(name));
+  return stores.length === 1 ? stores[0] : undefined;
+}
 
 /**
  * Whether a start would select the sole store of a data directory whose
@@ -528,7 +538,8 @@ export async function reselectSoleStore(data: string, options: ReselectOptions):
     const index = manager.load();
     const now = new Date().toISOString();
     index.activeSessionId = id;
-    index.sessions[id] = { id, name: `Session ${id}`, manuallyNamed: false, lastAccessedAt: now, reselectedAt: now };
+    index.sessions[id] = { id, name: `Session ${id}`, manuallyNamed: false, lastAccessedAt: now, reselectedAt: now,
+      ...(options.memory !== undefined ? { memory: options.memory } : {}) };
     manager.save(index);
   });
   if (changed !== null) blocked(data, changed);
