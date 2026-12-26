@@ -1269,6 +1269,8 @@ export class BundleMemoryStrategy implements ContextStrategy {
 
   /** The last process of this store ended while a turn waited for a Review (restoreV1Pressure, v1WakeLostTurn). */
   private v1LostTurn = false;
+  /** Whether this process has looked for a saved episode: one found later is of a branch it switched to, where no process ended. */
+  private v1Restored = false;
   /** One episode survives appended/edited rows, refused recompiles and (persisted) a restart. */
   private admissionPressure: V1PressureEpisode | null = null;
   /** nativeReview.v1SnapshotBeside: said once that this framework does not admit a round beside a turn. */
@@ -1654,8 +1656,10 @@ export class BundleMemoryStrategy implements ContextStrategy {
     const owed = this.state.v1WindowMove;
     if (owed && owed.throughSequence >= this.state.anchor) this.v1WindowBoundary = owed.throughSequence;
     const saved = this.state.v1Pressure;
+    const first = !this.v1Restored;
+    this.v1Restored = true;
     if (!saved) return;
-    this.v1LostTurn = true;
+    this.v1LostTurn = first;
     // The window moved past B already, or opened with turns through B (v1CarriedThrough): the episode is over, and the
     // admission of the next start decides anew. A crash can fall between that move and the save of the end.
     if (saved.moveThrough === undefined && saved.boundary !== null && this.v1OpensAt() > saved.boundary) return this.saveV1Pressure();
