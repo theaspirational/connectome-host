@@ -5976,6 +5976,8 @@ export class BundleMemoryStrategy implements ContextStrategy {
       ledger = await this.observeLedger();
       if (gone()) return null;
       if (!ledger) return 'ledger-unknown';
+      // The look has waited for OKFy: a core that somebody committed meanwhile is taken now, or the version is refused over it.
+      this.adoptCommittedCore();
     }
     let first: NonNullable<PersistedBundleStrategyState['confirmedMain']>;
     try {

@@ -362,6 +362,26 @@ describe('the moment of the check', () => {
     await h.stop();
   }, 30_000);
 
+  test('somebody commits a core during the first look: that look takes it and confirms the version, and Review goes on', async () => {
+    const { w, h, inner } = await unnoted();
+    const observe = inner.observeLedger.bind(h.strategy);
+    let committed = false;
+    inner.observeLedger = async () => {
+      if (!committed) {
+        committed = true;
+        writeFileSync(join(w.bundle, 'core/by-hand.md'), planPage('The fictional owner added this line.'));
+        w.git('add', 'core/by-hand.md');
+        w.git('commit', '-qm', 'Owner edit of core');
+      }
+      return observe();
+    };
+    await h.strategy.releasePublications();
+    expect([h.coordinator.getUnreconciledWrite(), h.strategy.getState().confirmedMain?.commit, h.strategy.getState().pendingGeneration?.gitCommit])
+      .toEqual([null, w.head(), w.head()]);
+    expect(await h.review(review)).toMatchObject({ ok: true });
+    await h.stop();
+  }, 30_000);
+
   test('the note cannot be stored: Review writes stay stopped, and nothing of the state is lost', async () => {
     const { h, inner } = await unnoted();
     const before = structuredClone(inner.state);
