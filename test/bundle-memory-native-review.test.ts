@@ -2768,7 +2768,7 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
       expect(bases).toEqual(['absent']);
       expect(h.review.calls.map(c => c.op + ':' + c.arg)).toEqual(['show:' + path, 'write:' + path]);
       expect(readFileSync(join(h.dir, 'bundle', path + '.md'), 'utf8')).toBe(create().content);
-      expect(JSON.stringify(reviewRequests(h)[0]!.messages)).toContain('Open in full every page you may change, and every page a new page might duplicate.');
+      expect(JSON.stringify(reviewRequests(h)[0]!.messages)).toContain('Open in full every notes/ page you may change, and every page a new page might duplicate.');
     });
 
     test.each([
