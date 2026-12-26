@@ -1,6 +1,6 @@
 // One Host start as a process of its own, so that it can really be lost (SIGKILL) and started again over the same
 // Chronicle store and bundle: the product recipe and extension registration, AF, context manager, the native Review
-// runner and the OKFy child, as test/bundle-memory-native-core-update.test.ts boots them. Only the model is scripted.
+// runner and the OKFy child. Only the model is scripted.
 // Commands are JSON lines on stdin, answers are lines that start with "@@" on stdout. No provider, no network.
 import { extensionRequestHooks, isolateWith } from '../bundle-memory-host.js';
 import { createInterface } from 'node:readline';

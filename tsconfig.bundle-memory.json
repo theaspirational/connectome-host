@@ -25,7 +25,6 @@
     "test/bundle-memory-review-instructions.test.ts",
     "test/bundle-memory-combined-capture.test.ts",
     "test/bundle-memory-native-review.test.ts",
-    "test/bundle-memory-native-core-update.test.ts",
     "test/bundle-memory-native-recovery.test.ts",
     "test/bundle-memory-bounded-provenance.test.ts",
     "test/bundle-memory-thinking-binding-exposure.test.ts",
