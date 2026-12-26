@@ -597,6 +597,8 @@ const MAX_PUBLICATION_RETRY_MS = 600_000;
 const LEDGER_BUSY_WAIT_MS = 5_000;
 /** gitPublication: stops lifted by the Host itself in a row, with no Review write that went through between them. */
 const MAX_PUBLICATION_REPEATS = 4;
+/** gitPublication: the pause before each one after those. */
+const PUBLICATION_REPEATED_MS = 24 * 3_600_000;
 
 /** gitPublication: why Review writes stay stopped, where no reconciliation code says it. */
 const PUBLICATION_HOLD_TEXT = {
@@ -605,10 +607,7 @@ const PUBLICATION_HOLD_TEXT = {
   'adapter-unsupported': 'the connected OKFy does not publish by Git refs; nothing was sent',
   'adapter-unknown': 'the connected OKFy could not be asked whether it publishes by Git refs; nothing was sent',
   'review-client-lost': 'the connection to OKFy ended and could not be opened again yet',
-  'okfy-uncertain': 'OKFy answered that the state of the bundle is uncertain, without announcing a publication; ' +
-    'explicit reconciliation is required',
-  'publication-repeated': 'Review writes were interrupted again and again; the next one waits, and after several only ' +
-    'explicit reconciliation or a restart resumes them',
+  'publication-repeated': 'Review writes were interrupted again and again; the next one waits longer each time, in the end a day',
 } as const;
 /** Until when (`performance.now()`) a busy ledger is waited for, and whether nobody needs the answer any more. */
 interface LedgerWait { until: number; gone: () => boolean }
@@ -2655,7 +2654,7 @@ export class BundleMemoryStrategy implements ContextStrategy {
         cause: Object.hasOwn(PUBLICATION_HOLD_TEXT, hold.publication) ? hold.publication : 'publication-unsettled' };
     }
     const publication = hold.publication !== undefined || (this.coordinator.publications !== null &&
-      this.store !== null && this.state.reviewWriteJournal != null && this.planHoldRefusal(this.coordinator.publications) === null);
+      this.store !== null && this.state.reviewWriteJournal != null && hold.cause !== 'credit-not-finalized' && this.settlesPlanHold(this.coordinator.publications));
     return { reason: 'write-unconfirmed', cause: publication ? 'publication-unsettled'
       : hold.cause === 'incomplete-plan' ? 'incomplete-write-plan' : 'uncertain-write' };
   }
@@ -6281,7 +6280,7 @@ export class BundleMemoryStrategy implements ContextStrategy {
    * committed; a draft is not taken. No credit, and no byte of the bundle changes.
    */
   private adoptCommittedCore(): void {
-    const { pendingGeneration: pending, activeGeneration: active, confirmedMain } = this.state;
+    const { pendingGeneration: pending, activeGeneration: active } = this.state;
     // Not while a window is about to open with what is pending now. A held turn whose Review is still to run waits for
     // nothing here: without this core that Review could not start, and its window would move past as a gap.
     if (this.state.reviewWriteJournal || this.state.v1Pressure?.moveThrough !== undefined || this.state.v1WindowMove ||
@@ -6296,9 +6295,6 @@ export class BundleMemoryStrategy implements ContextStrategy {
       if (core.sha256 === (pending ?? active).coreSha256) return;
       head = store.gitHead();
       if (store.coreSnapshotOfFiles(store.committedCoreFiles(head), dna.text).sha256 !== core.sha256) return;
-      // Before the first publication nothing but the history says that this is the memory this session goes on from.
-      const base = (pending ?? active).gitCommit ?? confirmedMain?.commit;
-      if (base && this.beforeFirstPublication() && store.gitAnswer(['merge-base', '--is-ancestor', base, head]).status !== 0) return;
     } catch {
       return; // unreadable now: the next look
     }
@@ -6344,33 +6340,30 @@ export class BundleMemoryStrategy implements ContextStrategy {
     return left;
   }
 
-  /** No publication of this session was ever announced: only the first confirmed version says which memory it goes on from. */
+  /** No publication of this session was ever announced. */
   private beforeFirstPublication(): boolean {
     return this.coordinator.publications?.announced() === false;
   }
 
   /**
    * gitPublication, ahead of the first publication, with no hold and a settled ledger: the bundle as this session finds it is
-   * validated whole (initial-baseline.ts) and noted once as its first confirmed version (`confirmedMain`). Nothing else of the
-   * state and no byte of the bundle changes. A Host that ends before the note is stored does the same at its next start.
+   * validated whole (initial-baseline.ts) and noted as its first confirmed version (`confirmedMain`), anew where the owner
+   * rewrote that one (firstMainStands). Nothing else of the state and no byte of the bundle changes. A Host that ends before the note is stored does the same at its next start.
    * Null: it is confirmed. Otherwise nothing is noted, and Review writes stay stopped until a later look finds it valid.
    */
   private async confirmFirstMain(gone: () => boolean): Promise<PublicationHoldCode | null> {
     const store = this.coordinator.store;
-    let ledger: PublicationLedger | null = null;
-    if (this.state.confirmedMain === undefined) {
-      ledger = await this.observeLedger();
-      if (gone()) return null;
-      if (!ledger) return 'ledger-unknown';
-      // The look has waited for OKFy: a core that somebody committed meanwhile is taken now, or the version is refused over it.
-      this.adoptCommittedCore();
-    }
     let first: NonNullable<PersistedBundleStrategyState['confirmedMain']>;
     try {
       const fault = this.firstMainFault();
       if (fault !== null) throw new Error(fault);
-      if (this.state.confirmedMain !== undefined) return null;
-      const result = this.validateMain(this.checkedOutBranch(), store.gitHead(), this.state, ledger, true);
+      if (this.firstMainStands()) return null;
+      const ledger = await this.observeLedger();
+      if (gone()) return null;
+      if (!ledger) return 'ledger-unknown';
+      // The look has waited for OKFy: a core that somebody committed meanwhile is taken now, or the version is refused over it.
+      this.adoptCommittedCore();
+      const result = this.validateMain(this.checkedOutBranch(), store.gitHead(), this.state, ledger, true, this.state.confirmedMain !== undefined);
       if (result.status !== 'accepted') throw new Error(`${result.status}:${result.code}`);
       const { branch, commit, tree } = result.baseline;
       first = { branch, commit, tree };
@@ -6401,7 +6394,7 @@ export class BundleMemoryStrategy implements ContextStrategy {
 
   /**
    * What contradicts a first confirmed version before this session published anything, or null: a publication in the bundle
-   * where no page shows that this session made one, or, once the version is noted, a branch that is another one or lost that commit.
+   * where no page shows that this session made one.
    * Later commits on top of it are no contradiction: OKFy checks each write against what is there.
    */
   private firstMainFault(): string | null {
@@ -6414,10 +6407,20 @@ export class BundleMemoryStrategy implements ContextStrategy {
     // A page of this conversation's own rows: it published, and its store is a copy from before that.
     if (read('for-each-ref', '--format=%(objectname)', 'refs/okfy/epoch') !== '' &&
         this.mainStretches(store.gitHead(), this.lastStrategyCtx?.messageStore.getAll() ?? []).length === 0) return 'refused:published-by-another';
+    return null;
+  }
+
+  /**
+   * Whether the noted first version still is where writes go: its branch is checked out and has its commit. Where not,
+   * the owner rewrote the branch or took another one. Nothing of this session was published yet, so nothing is lost: the
+   * version as it is now is confirmed and noted anew.
+   */
+  private firstMainStands(): boolean {
     const noted = this.state.confirmedMain;
-    if (noted === undefined) return null;
-    if (this.checkedOutBranch() !== noted.branch) return 'refused:not-on-branch';
-    return read('rev-list', '--first-parent', 'HEAD').split('\n').includes(noted.commit) ? null : 'refused:main-diverged';
+    if (noted === undefined || this.checkedOutBranch() !== noted.branch) return false;
+    const { status, stdout, stderr } = this.coordinator.store.gitAnswer(['rev-list', '--first-parent', 'HEAD']);
+    if (status !== 0 || stderr !== '') throw new Error('unavailable:git-unavailable');
+    return stdout.toString('ascii').split('\n').includes(noted.commit);
   }
 
   /** What of the ledger is left against a write, after OKFy settled what it can: at most two requests, a second only where the first changed nothing. */
@@ -6460,7 +6463,11 @@ export class BundleMemoryStrategy implements ContextStrategy {
       if (left !== null) return left;
     }
     // The look before the Review confirms it; no plan is the first publication without that.
-    return this.beforeFirstPublication() && this.state.confirmedMain === undefined ? 'main-not-validated' : null;
+    try {
+      return this.beforeFirstPublication() && !this.firstMainStands() ? 'main-not-validated' : null;
+    } catch {
+      return 'main-not-validated';
+    }
   }
 
   /** The end of a look: the ledger was the last thing to stand against writes, unless main was rewritten while it was read. */
@@ -6494,7 +6501,7 @@ export class BundleMemoryStrategy implements ContextStrategy {
 
   /** `branch` at `head`, with the ledger OKFy answered for, against the DNA pin, the working tree and `state` (initial-baseline.ts). Read-only. */
   private validateMain(branch: string, head: string, state: PersistedBundleStrategyState,
-    ledger: PublicationLedger | null, locksAllowed = false): InitialBaselineResult {
+    ledger: PublicationLedger | null, locksAllowed = false, rewritten = false): InitialBaselineResult {
     const store = this.coordinator.store;
     const tree = store.gitAnswer(['rev-parse', '--verify', `${head}^{tree}`]).stdout.toString('ascii').trim();
     const result = acceptInitialBaseline({
@@ -6505,6 +6512,7 @@ export class BundleMemoryStrategy implements ContextStrategy {
       state: { expect: 'existing', read: () => ({ registered: true, value: state, currentSequence: this.store!.currentSequence() }) },
       ledgerAnswered: commit => ledger !== null && ledgerIsOf(ledger, commit, store),
       locksAllowed,
+      rewritten,
     });
     const stray = result.status === 'accepted' ? result.baseline.stray.map(path => JSON.stringify(path)).join(', ') : '';
     if (stray !== '' && stray !== this.strayCoreTold) {
@@ -6573,8 +6581,9 @@ export class BundleMemoryStrategy implements ContextStrategy {
   /**
    * `publicationFault`, with nothing outstanding: a main that lost the last published commit was rewritten, or is an older
    * copy, and is no publication that was cut off, since that one is settled here. OKFy is told so, and writes go on from
-   * main as it is; what it lost is reviewed again (reopenLostRows). An OKFy without that call, and an epoch of an attempt
-   * that is not ours, stay stopped.
+   * main as it is; what it lost is reviewed again (reopenLostRows). An attempt the state does not know is ours too where
+   * the state is an older copy of this conversation: it published before, or main has a page of its rows. An OKFy without
+   * that call, and an epoch of another conversation, stay stopped.
    */
   private async settledFault(): Promise<PublicationHoldCode | null> {
     const journal = this.coordinator.publications;
@@ -6582,7 +6591,8 @@ export class BundleMemoryStrategy implements ContextStrategy {
         if (fault !== 'epoch-stale' || !journal) return fault;
     try {
       const { epoch, attempt } = lastEpoch(this.coordinator.store)!;
-      if (!journal.get(attempt)?.intent) return fault;
+      if (!journal.get(attempt)?.intent && journal.published() === undefined &&
+          this.mainStretches(this.coordinator.store.gitHead(), this.lastStrategyCtx?.messageStore.getAll() ?? []).length === 0) return fault;
       await this.coordinator.reviewMemory?.publications?.rebase?.(epoch, this.coordinator.store.gitHead());
     } catch (err) {
       this.coordinator.recordReconcileDiagnostic('publication-unsettled', err);
@@ -6629,9 +6639,8 @@ export class BundleMemoryStrategy implements ContextStrategy {
    * gitPublication: settle what an interruption left, and lift the stop that
    * belongs to it, without an operator. Runs at start, before and after
    * each Review, and from the tick while something is held. Lifted are only the stop this Host raised
-   * for its publications, the hold of a plan whose publication was
-   * interrupted, and the one of a published plan that found another live core
-   * (isUncreditedCore); any other stays for the operator. What cannot be settled stays
+   * for its publications, and the hold of a plan whose publication is on record
+   * (settlesPlanHold); any other stays for the operator. What cannot be settled stays
    * stopped, is said once, and is looked at again with a growing pause.
    */
   releasePublications(): Promise<void> {
@@ -6692,57 +6701,28 @@ export class BundleMemoryStrategy implements ContextStrategy {
     }
   }
 
-  /** Whether the Host may settle the hold of this plan itself: null, or why not (`operator`: it is no interrupted publication). */
-  private planHoldRefusal(journal: PublicationJournal): 'operator' | 'okfy-uncertain' | null {
-    const read = readReviewWriteJournal(this.state.reviewWriteJournal, this.state, this.store!.currentSequence());
-    if (!read.ok) return 'operator';
-    const { ops, blockedReason } = read.journal;
-    const dispatched = (status: ReviewWriteOpStatus) => status !== 'planned' && status !== 'refused';
-    const attempts = attemptsOfPlan(journal, read.journal);
-    const whole = isWholePublication(journal, read.journal);
-    if (!whole && ops.some(op => dispatched(op.status) && journal.of(op.operationId).length === 0)) return 'operator';
-    if (attempts.some(a => a.because === 'uncertain')) return 'okfy-uncertain';
-    // OKFy met an unreadable row before it planned anything. That is no effect of this write, but it says nothing about
-    // another one: a plan that announced any publication stays for the operator. `reconcileWriteHold` proves the rest.
-    if (attempts.some(a => a.because === 'ledger-met') && attempts.some(a => a.intent !== null)) return 'okfy-uncertain';
-    // OKFy answered, and what the Host checked afterwards failed: nothing was interrupted (also where only this
-    // process knows it, because the blocked record could not be saved).
-    if ([blockedReason, this.coordinator.getUnreconciledWrite()?.cause].includes('credit-not-finalized')) return 'operator';
-    if (blockedReason === 'incomplete-plan' && !whole) {
-      // Stopped by a refusal or a gate. An interruption only if the attempt itself was lost or fenced, or was not sent
-      // because of what another interrupted client left in the ledger.
-      const last = journal.of(openReviewWriteOperation(read.journal).operationId).at(-1);
-      if (last?.because !== 'lost' && last?.because !== 'ledger-held' && last?.intent?.outcome !== 'not-published') return 'operator';
-    }
-    return null;
-  }
-
   /**
-   * Whether the hold is of a plan that is published and settled, with OKFy's answer checked, and that got no credit only
-   * because the live core was not the published one (publishReviewPlan). That hold alone has a receipt of the published
-   * commit for every operation; any other `credit-not-finalized` has not, and is the operator's. It says nothing about the
-   * core now: `reconcileWriteHold` proves that, and stages it.
+   * Whether the Host settles the hold of this plan itself: every write of it that went out was an attempt that is on
+   * record. `reconcileWriteHold` then proves from the commits what became of it, whatever stopped it here. A record that
+   * cannot be read, and one from before gitPublication, are the operator's.
    */
-  private isUncreditedCore(publications: PublicationJournal): boolean {
+  private settlesPlanHold(journal: PublicationJournal): boolean {
     const read = readReviewWriteJournal(this.state.reviewWriteJournal, this.state, this.store!.currentSequence());
-    if (!read.ok || read.journal.blockedReason !== 'credit-not-finalized') return false;
-    const { planId, ops } = read.journal;
-    const last = publications.of(planId).at(-1);
-    return last !== undefined && !last.unclear && last.intent?.outcome === 'published' && last.intent.phase === 'settled' &&
-      ops.every(op => op.status === 'confirmed' && op.commit === last.intent!.new);
+    return read.ok && (isWholePublication(journal, read.journal) || read.journal.ops.every((op) =>
+      op.status === 'planned' || op.status === 'refused' || journal.of(op.operationId).length > 0));
   }
 
   /**
    * The stop of an interrupted plan is lifted at once the first time. Lifting
    * it lets the next (paid) Review start, so interruptions that repeat with no
-   * write going through wait longer each time, and in the end for the operator.
+   * write going through wait longer each time, and in the end a day.
    */
   private publicationRepeatsNow(): boolean {
     const repeats = this.publicationRepeats;
     if (repeats.count === 0) return false;
-    if (repeats.count > MAX_PUBLICATION_REPEATS) return true;
-    if (repeats.at === 0) repeats.at = this.now() + PUBLICATION_RETRY_MS * 2 ** (repeats.count - 1);
-    return this.v1Waits(repeats.at, PUBLICATION_RETRY_MS * 2 ** (repeats.count - 1));
+    const pause = repeats.count > MAX_PUBLICATION_REPEATS ? PUBLICATION_REPEATED_MS : PUBLICATION_RETRY_MS * 2 ** (repeats.count - 1);
+    if (repeats.at === 0) repeats.at = this.now() + pause;
+    return this.v1Waits(repeats.at, pause);
   }
 
   /** Null: nothing of a publication is held any more (or nothing can be done yet). Otherwise the code of what stands. */
@@ -6782,8 +6762,7 @@ export class BundleMemoryStrategy implements ContextStrategy {
 
     const hold = this.describeReviewWriteHold();
     if (hold) {
-      const kept = this.planHoldRefusal(journal);
-      if (kept && !(kept === 'operator' && this.isUncreditedCore(journal))) return kept === 'operator' ? null : kept;
+      if (!this.settlesPlanHold(journal)) return null;
       if (this.publicationRepeatsNow()) {
         // The files of what was published need not wait for it.
         await this.settleStoredPublications(journal);

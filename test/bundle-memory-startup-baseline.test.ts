@@ -315,16 +315,10 @@ describe.skipIf(!PYTHON)('the first start over a bundle that never published by 
     await publishesOnce(before.reviewedThroughSequence);
   }, 120_000);
 
-  test('once noted: a commit on top is no contradiction; another branch or a rewritten one is, and the note is never replaced', async () => {
+  test('once noted: a commit on top leaves the note as it is', async () => {
     await earlierHost();
     const at = here();
     await onlyStart();
-    git('checkout', '-qb', 'elsewhere');
-    await staysHeld('refused:not-on-branch');
-    git('checkout', '-q', at.branch);
-    git('update-ref', `refs/heads/${at.branch}`, git('commit-tree', at.tree, '-m', 'Rewritten'));
-    await staysHeld('refused:main-diverged');
-    git('update-ref', `refs/heads/${at.branch}`, at.commit);
     writeFileSync(join(bundle, 'notes/tea.md'), doc('tea', 'The owner\'s own edit.'));
     git('commit', '--no-verify', '-qam', 'Owner edit');
     expect(await onlyStart()).toMatchObject({ stop: null, attempts: [] });
@@ -349,6 +343,28 @@ describe('the moment of the check', () => {
     return { w, h, inner };
   }
   const review = [create('notes/new', 'New.')];
+
+  test('the owner takes another branch, or rewrites main with another core, before anything was published: the version as it is now is noted, its core is the next one, and writes go on', async () => {
+    const w = provision(root);
+    const h = await startPlanHost(w);
+    const noted = () => h.strategy.getState().confirmedMain;
+    const first = noted();
+    w.git('checkout', '-qb', 'elsewhere');
+    await h.look();
+    expect(noted()).toEqual({ ...first!, branch: 'elsewhere' });
+    w.git('checkout', '-q', 'main');
+    await h.look();
+    expect(noted()).toEqual(first);
+    writeFileSync(join(w.bundle, 'core/another.md'), planPage('The fictional crew meets on Fridays.'));
+    w.git('add', '-A');
+    w.git('commit', '-q', '--amend', '-m', 'Rewritten');
+    await h.look();
+    expect([noted()!.commit, h.strategy.getState().pendingGeneration!.gitCommit, h.held()]).toEqual([w.head(), w.head(), false]);
+    expect(noted()!.commit).not.toBe(first!.commit);
+    expect(await h.review(review)).toMatchObject({ ok: true });
+    expect(w.git('rev-parse', 'main^')).toBe(noted()!.commit);
+    await h.stop();
+  }, 30_000);
 
   test('another writer commits between OKFy\'s answer and the check: not confirmed, no plan is sent, and the next look confirms what is there', async () => {
     const { w, h, inner } = await unnoted();

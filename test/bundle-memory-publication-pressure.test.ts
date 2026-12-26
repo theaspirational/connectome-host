@@ -357,7 +357,7 @@ describe('gitPublication under context pressure', () => {
     expect([h.strategy.getReviewedThroughSequence(), okfy.writes, h.errors]).toEqual([through, 1, []]);
   }, 60_000);
 
-  test('a stop because the Host itself refused the credit: the operator\'s; what main proves is credited then', async () => {
+  test('a stop because the Host itself refused the credit: it goes by itself, and what main proves is credited', async () => {
     let h = await boot();
     await interrupted(h, ['after-refs']);
     (h.strategy as unknown as { saveReviewWriteJournal(j: unknown): void })
@@ -365,11 +365,8 @@ describe('gitPublication under context pressure', () => {
     await h.stop();
     okfy.locked = false;
     h = await boot();
+    await settles(h);
     await passes();
-    expect(h.held()).toBe(true);
-    const hold = h.strategy.describeReviewWriteHold()!;
-    expect(await h.strategy.reconcileReviewWriteHold({ agentName: hold.agentName, bundleDnaSha256: hold.bundleDnaSha256,
-      operationId: hold.openOperationId! })).toMatchObject({ resolved: true, ops: [{ outcome: 'landed' }, { outcome: 'landed' }] });
     expect(h.timeline().map(e => e.kind)).toEqual(['gap', 'credited']);
   }, 60_000);
 
@@ -635,7 +632,7 @@ describe('gitPublication and the retry of Gap Reviews', () => {
    * settled; the Gap Review of the rows after it is interrupted in its own publication. Then the Chronicle goes back to a row
    * stored while the first plan was on record: that plan is there again, beside the attempt of the second.
    */
-  async function backToEarlierPlan(first: 'after-refs' | 'before-refs', second: string[], byOperator = false) {
+  async function backToEarlierPlan(first: 'after-refs' | 'before-refs', second: string[]) {
     let h = await boot({ v1GapReview: true });
     const late = h.strategy as unknown as { v1LateNotBefore: number };
     holdLateReviews(late);
@@ -646,16 +643,12 @@ describe('gitPublication and the retry of Gap Reviews', () => {
     h.adapter.creates('notes/a');
     expect(await reviews(h)).toMatchObject({ ok: false, writeOutcome: 'unknown' });
     const { planId } = planOf(h);
-    // What the Host itself leaves to the operator.
-    if (byOperator) (h.strategy as unknown as { saveReviewWriteJournal(j: unknown): void })
-      .saveReviewWriteJournal({ ...planOf(h), state: 'blocked', blockedReason: 'credit-not-finalized' });
     await h.say('SMALL-1: still room.');
     const last = h.cm.getAllMessages().at(-1)!.sequence;
     await h.say(long('WAKE'));
     expect([account(h, through), account(h, last)]).toEqual(['write-unknown', 'not-tried']);
     const back = h.cm.branchAt(h.cm.getAllMessages().at(-1)!.id);
     okfy.locked = false;
-    if (byOperator) expect(await reconciles(h)).toMatchObject({ resolved: true });
     await settles(h);
     expect(h.journal.outstanding()).toEqual([]);
 
@@ -707,19 +700,18 @@ describe('gitPublication and the retry of Gap Reviews', () => {
       }, 60_000);
     }
 
-    test(`the same fork (${first}) with a hold only the operator may settle: nothing is settled before the gap is held, and it is not taken again`, async () => {
-      const { h, last, landed } = await backToEarlierPlan(first, [first], true);
+    test(`the same fork (${first}) while the gap cannot be held on disk: nothing is settled before it is, by the Host or by an operator, and it is not taken again`, async () => {
+      const { h, last, landed } = await backToEarlierPlan(first, [first]);
+      const st = h.strategy as unknown as { v1SaveRecovery?: () => boolean };
+      st.v1SaveRecovery = () => false;
       okfy.locked = false;
       await weeks();
       expect([h.held(), h.journal.outstanding().length, account(h, last), h.adapter.late]).toEqual([true, 1, 'not-tried', 0]);
-      const st = h.strategy as unknown as { v1SaveRecovery?: () => boolean };
-      st.v1SaveRecovery = () => false;
       expect(await reconciles(h)).toMatchObject({ resolved: false, code: 'publication-unsettled' });
       expect([h.held(), h.journal.outstanding().length]).toEqual([true, 1]);
       delete st.v1SaveRecovery;
-      expect(await reconciles(h)).toMatchObject({ resolved: true });
-      expect(account(h, last)).toBe('write-unknown');
       await settles(h);
+      expect(account(h, last)).toBe('write-unknown');
       await notRepeated(h, last, landed);
     }, 60_000);
   }

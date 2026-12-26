@@ -344,6 +344,31 @@ describe('main is behind the state', () => {
     expect([h.held(), h.errors]).toEqual([false, []]);
   }, 60_000);
 
+  test('main and the Chronicle both go back, and OKFy\'s epoch names a publication neither knows: it is this conversation\'s, so writes go on', async () => {
+    let h = await boot(FILES);
+    await h.say('FIRST: a question.');
+    writes(h, 'RECORD-ONE', 'notes/a');
+    expect(await reviews(h)).toMatchObject({ ok: true });
+    const kept = git(['rev-parse', 'main']);
+    await h.stop();
+    copy('store', 'copied');
+    h = await boot(FILES);
+    await h.say('SECOND: another one.');
+    writes(h, 'RECORD-TWO', 'notes/b');
+    expect(await reviews(h)).toMatchObject({ ok: true });
+    await h.stop();
+    copy('copied', 'store');
+    git(['reset', '-q', '--hard', kept]);
+
+    h = await boot(FILES);
+    await looks(h);
+    expect(h.held()).toBe(false);
+    await h.say('THIRD: go on.');
+    writes(h, 'RECORD-THREE', 'notes/c');
+    expect(await reviews(h)).toMatchObject({ ok: true });
+    expect([git(['rev-parse', 'main^']), h.errors]).toEqual([kept, []]);
+  }, 90_000);
+
   test('a history squashed into one commit that keeps the pages has lost no Review', async () => {
     const h = await boot(FILES);
     await h.say('FIRST: a question.');

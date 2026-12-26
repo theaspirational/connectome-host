@@ -92,7 +92,8 @@ export interface BaselineGeneration {
   /** The commit the state records (null: the first generation, which records none). */
   gitCommit: string | null;
   /** A commit of `main`'s first-parent history whose core is this generation's. Not evidence of any operation. */
-  coreFoundAt: string;
+  /** Null: the history was rewritten, and it is not asked for. */
+  coreFoundAt: string | null;
 }
 
 export interface InitialBaseline {
@@ -193,6 +194,11 @@ export function acceptInitialBaseline(request: {
    * runs or was killed, not that `main` is in question, and OKFy, which moves a dead git's aside, is asked only by a plan.
    */
   locksAllowed?: boolean;
+  /**
+   * The owner rewrote the history of a version this session had confirmed: the generations before the present core are
+   * not asked of it. The core, the DNA, the ledger and the state are, as ever.
+   */
+  rewritten?: boolean;
 }): InitialBaselineResult {
   const { prior, bundle, state } = request;
   try {
@@ -222,7 +228,7 @@ export function acceptInitialBaseline(request: {
       : before.ledger !== bundle.committedFileDigest(commit, MEMORY_LEDGER)) stop('refused', 'ledger-uncommitted');
 
     const stored = before.state;
-    const generations = stored === null ? null : acceptState(stored, before.currentSequence, dna.sha256, core, history, repo, coreAt);
+    const generations = stored === null ? null : acceptState(stored, before.currentSequence, dna.sha256, core, history, repo, coreAt, request.rewritten === true);
 
     const after = readMutable(bundle, repo, state);
     const dnaAfter = bundle.loadVerifiedDna();
@@ -319,6 +325,7 @@ function acceptState(
   history: readonly string[],
   repo: MainHistory,
   coreAt: (commit: string) => string,
+  rewritten: boolean,
 ): { active: BaselineGeneration; pending: BaselineGeneration | null } {
   if (!isObject(state) || state.version !== 3 || !Array.isArray(state.activeFiles)) stop('refused', 'state-invalid');
   // Before anything is compared: with a journal, main may hold a landed write no generation confirms.
@@ -348,23 +355,25 @@ function acceptState(
   }
 
   // Each recorded commit is in main's own history, no later generation at an older commit.
-  const depth = new Map(history.map((commit, i) => [commit, i]));
-  let newestAllowed = history.length;
-  for (const g of chain) {
-    if (g.gitCommit === null) continue;
-    const at = depth.get(g.gitCommit);
-    if (at === undefined) {
-      repo.requireCommit(g.gitCommit, 'generation-unproven');
-      return stop('refused', 'generation-unproven', `${g.tag} records a commit outside the branch`);
+  if (!rewritten) {
+    const depth = new Map(history.map((commit, i) => [commit, i]));
+    let newestAllowed = history.length;
+    for (const g of chain) {
+      if (g.gitCommit === null) continue;
+      const at = depth.get(g.gitCommit);
+      if (at === undefined) {
+        repo.requireCommit(g.gitCommit, 'generation-unproven');
+        return stop('refused', 'generation-unproven', `${g.tag} records a commit outside the branch`);
+      }
+      if (at > newestAllowed) stop('refused', 'generation-unproven', `${g.tag} records an older commit than the one before it`);
+      newestAllowed = at;
     }
-    if (at > newestAllowed) stop('refused', 'generation-unproven', `${g.tag} records an older commit than the one before it`);
-    newestAllowed = at;
   }
 
   // main and the disk hold the confirmed core: the pending one while a pending generation waits.
   if ((pending ?? active).coreSha256 !== mainCore) stop('refused', 'core-mismatch', `the state confirms ${(pending ?? active).tag}`);
   const found = (g: BundleGenerationRecord | PendingGeneration, within: () => readonly string[]): BaselineGeneration => {
-    const at = g.gitCommit !== null ? (coreAt(g.gitCommit) === g.coreSha256 ? g.gitCommit : undefined)
+    const at = rewritten ? null : g.gitCommit !== null ? (coreAt(g.gitCommit) === g.coreSha256 ? g.gitCommit : undefined)
       : within().find(commit => coreAt(commit) === g.coreSha256);
     if (at === undefined) stop('refused', 'generation-unproven', `the core of ${g.tag} is not in the branch's history where it must be`);
     return { gen: g.gen, tag: g.tag, coreSha256: g.coreSha256, reviewedThroughSequence: g.reviewedThroughSequence,

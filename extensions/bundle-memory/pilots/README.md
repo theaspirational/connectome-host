@@ -707,12 +707,13 @@ settle a ledger row that a killed client left incomplete.
 Before a session's first publication, at the start with this option and again if that did not finish,
 the Host validates the branch that `HEAD` names as it finds it: the commit and its tree, the DNA pin,
 `core/` and the ledger on disk, and every stored generation against the branch's history. It then notes that
-version once in the stored memory state (`confirmedMain`: branch, commit, tree) and changes nothing else; an
+version in the stored memory state (`confirmedMain`: branch, commit, tree) and changes nothing else; an
 active and a different pending core, credit and gaps stay as they are, and no Review is run or repeated for
 it. Until it is noted no plan is sent. A detached `HEAD`, an unfinished Git operation, a generation outside
-the branch's history, a publication by another session, or later another branch or one that lost the noted
-commit keeps Review writes stopped (`main-not-validated`; the Host's stderr has the exact check) and is never
-reset or adopted; it is looked at again with a growing pause. Commits on top of the noted one are allowed.
+the branch's history or a publication by another session keeps Review writes stopped (`main-not-validated`; the
+Host's stderr has the exact check) and is never reset; it is looked at again with a growing pause. Commits on top
+of the noted one are allowed. Where the owner then takes another branch, or rewrites this one, the version as it is
+now is validated and noted in its place, and its core is the next one.
 An uncommitted file under `core/` that the memory never reads, such as `core/.DS_Store`, does not stand in
 the way: the Host names it on stderr and leaves it. That is a dot-named ordinary file in no dot-named
 directory that is neither Markdown nor one of Git's own (`.gitattributes`). Any other file counts, and `dna/`
@@ -727,17 +728,17 @@ published. A new install has none and starts as before. A bundle whose repositor
 The hold of an interrupted publication is then reconciled by the Host
 itself, at start, before each Review, and again with a growing pause, by the same checks; a child that
 ended or did not answer is drained and replaced. Interruptions that repeat with
-no write going through wait longer each time, and after five in a row for the
-operator (`publication-repeated`). Damaged evidence, or a writer that is not
+no write going through wait longer each time, and after five in a row a day
+(`publication-repeated`). Damaged evidence, or a writer that is not
 excluded, keeps Review writes stopped (notice `bundle-publication-held`, with the
 code and, for each open attempt, whether its evidence is mixed or undecided and which Git
-lock files are left; `-clear` when they may go on; the hold view shows the same) while ordinary turns continue. Any other hold
-still needs the operator, also one in memory alone, and one whose write OKFy
-answered while the Host's own check of it failed (`credit-not-finalized`). One such
-hold the Host lifts itself: the plan is published and the answer was right, but the live
-core was not the published one. Once exactly the published core is back, on disk and in
-HEAD, the hold ends and nothing is sent again; the stretch is credited from the plan's
-timeline page, or without one reviewed anew. Until then it stays. A hold recorded before this version stays the operator's. An
+lock files are left; `-clear` when they may go on; the hold view shows the same) while ordinary turns continue. The same
+holds for a plan whose publication went through while the Host's own check of the answer or of the
+credit failed (`credit-not-finalized`): the commits say what became of it. Where the live
+core was not the published one, the hold ends once exactly the published core is back, on disk and in
+HEAD. Nothing is sent again; the stretch is credited from the plan's
+timeline page, or without one reviewed anew. A hold in memory alone, and one recorded before `gitPublication` was
+on, still need the operator. An
 OKFy adapter that does not offer the publication contract (`publication-link.ts`)
 gets no writes; there is no fallback to direct ones. An open intent of the earlier
 experimental form (version 1, one for each write) is not converted and not sent to OKFy:
@@ -843,13 +844,16 @@ commit says what was reviewed, and the Chronicle state repeats it. At each look 
 - The state has a credit whose commit and page `main` no longer has (the bundle was put back from an older copy, or the
   history was rewritten): the stretch is a gap again (`memory-restored`, notice `bundle-memory-reviews-lost`) and gets a
   Gap Review where `v1GapReview` is on. The core that `main` has becomes the next generation.
+- The page of a Gap Review also says whether that Review read its stretch to the end (`gap_closed`). One that was
+  published while the Host ended is settled from it: the gap is closed, or stays open and is taken again as usual.
 - A Review without a page (`v1TimelineFiles` off, or no readable time) has only the state's credit. After an
   interruption its stretch is reviewed again.
 
 `epoch-stale` means that `main` no longer has the last published commit in its *first-parent* history (an amend,
 a rebase, a reset, a merge the other way round). OKFy then refuses every write. Once every attempt of its own is
 settled the Host tells OKFy that `main` was rewritten (`okfy_publication_rebase`), and writes go on from `main` as it
-is. The stop stays only where the last publication is of an attempt this Chronicle does not know, and with an OKFy
+is. The attempt of that publication may be one this Chronicle does not know, as in an older copy of it. The stop stays
+only where nothing shows that this conversation ever published here, and with an OKFy
 that lacks the call; it then ends when the commit is back. The Host changes no branch. Do not edit or delete
 `refs/okfy/epoch`.
 
@@ -1037,8 +1041,7 @@ fixed sentence that says only what that cause establishes:
 - `credit-not-finalized`: the write was confirmed, but the reviewed position
   could not be credited or saved; do not repeat it. With `gitPublication` also:
   OKFy answered the write, and the Host's check of the answer or of the core
-  failed. Where only the core did, the Host lifts the hold, without credit, once the
-  published core is back.
+  failed. The Host settles it itself from the commits.
 - `process-lost`: a plan was still open when an earlier host process ended;
   whether its open write landed is not known.
 

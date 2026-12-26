@@ -2795,8 +2795,7 @@ async function publishReviewPlan(params: Parameters<typeof applyConfirmedReviewW
   if (!live || !isExpected(live)) {
     const reason = 'Core snapshot does not match the published plan';
     if (commit === null) return nothing(preflightFailed(reason));
-    // The answer passed every check, so the record has its receipts. No other hold of a whole plan has them: by them the Host
-    // knows this one, and lifts it, uncredited, once the published core is back (BundleMemoryStrategy.isUncreditedCore).
+    // The answer passed every check, so the record has its receipts. The Host lifts the hold once the published core is back.
     for (const op of journal.ops) {
       op.status = 'confirmed';
       op.commit = commit;
