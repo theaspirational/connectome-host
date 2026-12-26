@@ -82,7 +82,6 @@ test('only the rows at fault go, and the timeline goes on at its own length', ()
 
 for (const [name, change] of [
   ['the active core', (state) => { (state.activeFiles as Array<{ content: string }>)[0]!.content += 'x'; }],
-  ['the reviewed frontier', (state) => { state.reviewedThroughSequence = 1e9; }],
   ['the generations', (state) => { state.generations = []; }],
 ] as Array<[string, (state: Record<string, unknown>) => void]>) {
   test(`a fault in ${name} still refuses the start and changes nothing`, async () => {
@@ -90,3 +89,10 @@ for (const [name, change] of [
     await expect(startHost(w)).rejects.toThrow(/Stored active core digest mismatch|Invalid stored memory frontier/);
   }, 30_000);
 }
+
+test('a reviewed frontier that is no sequence of the store is taken from the credits on record, beside a side field at fault', async () => {
+  const before = await hostLeft((state) => { state.reviewedThroughSequence = 1e9; state.v1Handoff = []; });
+  const h = await startHost(w);
+  expect(h.strategy.getState().reviewedThroughSequence).toBe(before.reviewedThroughSequence);
+  await h.stop();
+}, 30_000);
