@@ -175,7 +175,7 @@ export function renderResult(result: MemoryReviewReconcileResult): string[] {
   ];
   if (typeof result.bundleHead === 'string') lines.push(`  bundle HEAD ${shown(result.bundleHead, 64)}`);
   if (resolved && typeof result.reviewedThroughSequence === 'number') {
-    lines.push(`  reviewed frontier unchanged at ${shown(result.reviewedThroughSequence, 20)}`);
+    lines.push(`  reviewed through sequence ${shown(result.reviewedThroughSequence, 20)}`);
   }
   if (resolved && typeof result.pendingGeneration === 'string') {
     lines.push(`  landed core staged as ${shown(result.pendingGeneration, 16)} (not active, not credited)`);

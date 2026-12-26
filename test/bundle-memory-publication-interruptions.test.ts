@@ -12,7 +12,7 @@
 import './bundle-memory-host.js';
 import { afterEach, beforeEach, describe, expect, test } from 'bun:test';
 import { execFileSync } from 'node:child_process';
-import { appendFileSync, chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { appendFileSync, chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { basename, join } from 'node:path';
 import type { PublicationAttempt } from '../extensions/bundle-memory/publication-journal.js';
@@ -614,20 +614,18 @@ describe.skipIf(!HAS_OKFY)('injected ref states', () => {
     await host.stop();
   }, 120_000);
 
-  test('main rewound below a settled publication: epoch-stale, held, no ref changed; with main back, writes go on', async () => {
+  test('main rewound below a settled publication: taken as it is, nothing sent again, and writes go on from there', async () => {
     let host = await startHost();
-    const { from, seen: before } = await threeWrites(host);
+    const { seen: before } = await threeWrites(host);
     await host.stop();
-    const tip = main();
-    git('reset', '-q', '--hard', `${tip}^`);
+    const at = git('rev-parse', `${main()}^`);
+    git('reset', '-q', '--hard', at);
     host = await startHost();
-    expect(await stands(host, before, 'epoch-stale')).toMatchObject({ outstanding: 0, planHeld: false });
-    await host.stop();
-    git('reset', '-q', '--hard', tip);
-    host = await startHost();
-    expect(await host.settled()).toMatchObject({ stop: null });
+    // Without timeline pages nothing says what the lost Review had read, so its credit stands.
+    expect(await host.settled()).toMatchObject({ stop: null, planHeld: false, outstanding: 0, reviewed: before.reviewed, gaps: [] });
+    expect([main(), epoch()]).toMatchObject([at, { outcome: 'not-published', commit: null }]);
     expect((await host.write(page('five'))).outcomes.at(-1)).toBe('credited');
-    coherent(from, 4, ['notes/five']);
+    expect(git('rev-parse', 'main^')).toBe(at);
     await host.stop();
   }, 120_000);
 
@@ -719,6 +717,38 @@ describe.skipIf(!HAS_OKFY)('v1TimelineFiles over Git publication, real Host, Chr
     coherent(from, 3, pages().map(p => p.slice(0, -3)));
   }, 120_000);
 
+  for (const how of ['the bundle is put back from a copy', 'main is reset'] as const) {
+    test(`a Review lost from main (${how}): its stretch is a gap again, the one main has stays credited, and writes go on`, async () => {
+      let host = await startHost();
+      let seen = await host.write(page('one'));
+      const kept = seen.reviewed;
+      const at = main();
+      await host.stop();
+      const copied = join(root, 'bundle-copy');
+      cpSync(bundle, copied, { recursive: true });
+      host = await startHost();
+      seen = await host.write(page('two'));
+      expect(seen.outcomes).toEqual(['credited']);
+      const lost = seen.reviewed;
+      await host.stop();
+      if (how === 'main is reset') git('reset', '-q', '--hard', at);
+      else {
+        rmSync(bundle, { recursive: true, force: true });
+        cpSync(copied, bundle, { recursive: true });
+      }
+      host = await startHost();
+      await host.settled();
+      seen = await host.write(page('three'));
+      expect(seen).toMatchObject({ outcomes: ['credited'], stop: null, planHeld: false, outstanding: 0, gaps: [{ throughSequence: lost, cause: 'memory-restored' }] });
+      expect(seen.gaps[0]!.fromSequence).toBeGreaterThan(kept);
+      expect(git('rev-parse', 'main^')).toBe(at);
+      expect(lines(git('ls-tree', '--name-only', 'main', 'notes/'))).toEqual(expect.arrayContaining(['notes/one.md', 'notes/three.md']));
+      expect(git('ls-tree', '--name-only', 'main', 'notes/two.md')).toBe('');
+      git('fsck', '--no-dangling');
+      await host.stop();
+    }, 120_000);
+  }
+
   const LOST = [
     { of: 'a plan that has no page', note: true, paged: false, points: [['after-intent', 0], ['after-refs', 1]] },
     { of: 'the page itself', note: false, paged: true, points: [['after-intent', 0], ['after-refs', 1]] },
@@ -727,7 +757,8 @@ describe.skipIf(!HAS_OKFY)('v1TimelineFiles over Git publication, real Host, Chr
   for (const act of ['host', 'child'] as const) {
     for (const { of, note, paged, points } of LOST) {
       for (const [at, landed] of points) {
-        test(`${act === 'host' ? 'Host and OKFy' : 'OKFy alone'} lost ${at} of ${of}: no credit and no reason, until a Review is saved`, async () => {
+        test(`${act === 'host' ? 'Host and OKFy' : 'OKFy alone'} lost ${at} of ${of}: ${paged && landed ? 'credited from its page' : 'no credit'} and no reason, until a Review is saved`, async () => {
+          const proven = paged && landed === 1;
           let host = await startHost();
           const from = main();
           const { reviewed, reader } = host.ready;
@@ -757,9 +788,13 @@ describe.skipIf(!HAS_OKFY)('v1TimelineFiles over Git publication, real Host, Chr
           }
           expect(wasHit()).toBe(true);
           seen = await host.settled();
-          expect(seen).toMatchObject({ stop: null, planHeld: false, outstanding: 0, fault: null, gaps: [], reviewed });
+          expect(seen).toMatchObject({ stop: null, planHeld: false, outstanding: 0, fault: null, gaps: [], ...(proven ? {} : { reviewed }) });
           expect(seen.timeline).not.toHaveProperty('timelinePageMissing');
-          expect(credits(seen)).toEqual([]);
+          // Main has the page: that Review is credited for its rows, with its writes, and is not made again.
+          expect(credits(seen).map(e => [e.throughSequence, e.writes.map(w => `${w.path}.md`)]))
+            .toEqual(proven ? [[seen.reviewed, [...(note ? ['notes/one.md'] : []), ...pages()]]] : []);
+          expect(seen.reviewed > reviewed).toBe(proven);
+          const settledAt = seen.reviewed;
           expect(operations(from)).toHaveLength(landed);
           expect(pages()).toHaveLength(paged ? landed : 0);
           // All of the plan is live, by one commit, or nothing of it; settled from the stored intent, and never sent again.
@@ -774,16 +809,16 @@ describe.skipIf(!HAS_OKFY)('v1TimelineFiles over Git publication, real Host, Chr
           expect([calls('publish'), calls('recover')]).toEqual([1, at === 'before-publish' ? 0 : 1]);
           const tip = main();
 
-          // The next Review reads the open stretch and is the first to be saved: what it reports is its own. (The same
+          // The next Review reads what is open and is the first this Host saves: what it reports is its own. (The same
           // Host's pressure Review stops before the newest row, so there the start is the end that can be spoiled.)
           const spoiled = act === 'host' ? 'end' : 'start';
           await host.send('untime', { at: paged ? null : spoiled });
           const before = pages();
           seen = await host.write(page('two'));
           expect(seen).toMatchObject({ stop: null, planHeld: false, outstanding: 0 });
-          expect(seen.reviewed).toBeGreaterThan(reviewed);
+          expect(seen.reviewed).toBeGreaterThan(settledAt);
           expect(seen.outcomes.at(-1)).toBe('credited');
-          expect(credits(seen)).toHaveLength(1);
+          expect(credits(seen)).toHaveLength(proven ? 2 : 1);
           expect(seen.timeline.timelinePageMissing).toBe(paged ? undefined : `invalid-${spoiled}`);
           expect(pages()).toHaveLength(paged ? landed + 1 : 0);
           // One commit on top, with this Review's own pages alone.

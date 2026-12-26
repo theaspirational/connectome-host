@@ -306,6 +306,9 @@ export class PublicationJournal {
   /** Whether OKFy ever announced a publication of this session, whatever became of it. */
   announced(): boolean { return [...this.attempts.values()].some(a => a.intent !== null); }
 
+  /** The commit of the latest publication that is proven, over all branches. */
+  published(): string | undefined { return [...this.attempts.values()].filter(a => a.intent?.outcome === 'published').at(-1)?.intent?.new; }
+
   /** The latest attempt opened. */
   last(): PublicationAttempt | undefined { return [...this.attempts.values()].at(-1); }
 

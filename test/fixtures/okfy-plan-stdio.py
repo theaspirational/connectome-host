@@ -331,6 +331,13 @@ def call(name, a):
             return {"version": 1, "error": "E_LEDGER_RECONCILE", "effect": "refused"}
         return {"version": 1, "effect": "unchanged", "replayed": False, "reason": None, "completed": None, "fragment": None,
                 "ledger": ledger_state(), "interrupted": {"command": None, "missing_proposals": []}}
+    if name == "okfy_publication_rebase":
+        epoch = text("for-each-ref", "--format=%(objectname)", EPOCH)
+        last = json.loads(text("cat-file", "blob", epoch))
+        if a != {"epoch": epoch, "main": text("rev-parse", "HEAD")} or last["commit"] in text("rev-list", "--first-parent", "HEAD").split():
+            return {"version": 1, "error": "E_PUBLICATION_REBASE", "effect": "refused", "reason": "fixture"}
+        refs("fixture-rebase", None, None, "not-published")[2]()
+        return {"version": 1, "effect": "rebased", "reason": None}
     if name == "okfy_query":
         return {"results": [], "omitted": []}
     if name == "okfy_plan_begin":
@@ -377,7 +384,7 @@ def tool(ident, name, arguments):
 
 
 NAMES = ["okfy_query", "okfy_show", "okfy_links", "okfy_write", "okfy_reorganize", "okfy_plan_begin", "okfy_plan_publish",
-         "okfy_plan_discard", *(f"okfy_publication_{n}" for n in ("recover", "status", "ledger", "reconcile"))]
+         "okfy_plan_discard", *(f"okfy_publication_{n}" for n in ("recover", "status", "ledger", "reconcile", "rebase"))]
 TOOLS = [{"name": n, "description": "fixture; action=move|delete", "inputSchema": {"type": "object"}} for n in NAMES if n != os.environ.get("WITHOUT")]
 
 for line in sys.stdin:

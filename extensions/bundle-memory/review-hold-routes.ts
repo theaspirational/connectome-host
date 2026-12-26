@@ -30,7 +30,7 @@ export const REVIEW_RECONCILE_ROUTE = 'bundle-memory/review-reconcile';
  * sent to a client or written to the operator log.
  */
 export const MEMORY_REVIEW_RECONCILE_TEXT = Object.freeze({
-  'reconciled': 'The hold is reconciled: no write dispatched, the reviewed frontier not moved',
+  'reconciled': 'The hold is reconciled: no write dispatched; credited is only what the bundle proves reviewed',
   'already-running': 'A reconciliation of this hold is already running',
   'binding-required': 'Reconciliation requires the exact agent, bundle DNA digest and open operation ID',
   'review-running': 'A Memory Review pass is running',
@@ -363,7 +363,7 @@ export function reviewHoldsRoute(host: ReviewHoldRouteHost): (req: Request) => R
  * hold's current open one), committed evidence only, and a confirmed exit of
  * the host's own writer before any not-landed verdict; otherwise the hold
  * stays. Nothing is written to the bundle and no new Review is made; at most
- * the plan's own stretch is credited in the timeline (publishedCredit). The
+ * the plan's own stretch is credited, as its page in main proves (creditProvenRows). The
  * operator log (readable by `ops` observers) carries no concept ID: the code,
  * outcome counts and the request's own binding.
  */

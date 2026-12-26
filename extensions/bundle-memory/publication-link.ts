@@ -38,16 +38,10 @@
  *
  * The Host asks for no `okfy_propose`.
  *
- * Not in OKFy yet, and needed for writes to go on after the owner rewrote main
- * below the last published commit: `publish` refuses every write while the
- * epoch names a commit that main lacks, and the Host moves no ref. The least
- * that would do is one call, `okfy_publication_rebase` `{ epoch, main }`: under
- * the review lock, only while the epoch ref is `epoch`, says "published" and
- * names a commit outside the first-parent history of the branch, and the branch
- * is `main`, replace it in one transaction (update the epoch, verify the branch)
- * by `{ attempt: <fresh>, epoch: <the old one>, outcome: "not-published",
- * commit: null }`; anything else is refused. Until then the Host keeps Review
- * writes stopped and looks again (`epochFault`).
+ *  7. `okfy_publication_rebase` `{ epoch, main }` answers `publication.rebase(bundle, epoch, main)` as it is: once main
+ *     was rewritten below the last published commit, it puts an epoch that says nothing is published over the one that
+ *     names that commit, so that writes go on. Asked only where every attempt is settled. An OKFy that lacks it still
+ *     refuses every write then, and the Host keeps Review writes stopped and looks again (`epochFault`).
  *
  * No request is kept or sent again: recovery needs the stored intent only.
  */
@@ -65,6 +59,7 @@ export const PUBLICATION_RECOVER_TOOL = 'okfy_publication_recover';
 export const PUBLICATION_STATUS_TOOL = 'okfy_publication_status';
 export const PUBLICATION_LEDGER_TOOL = 'okfy_publication_ledger';
 export const PUBLICATION_RECONCILE_TOOL = 'okfy_publication_reconcile';
+export const PUBLICATION_REBASE_TOOL = 'okfy_publication_rebase';
 export const PUBLICATION_SCRATCH_ENV = 'OKFY_PUBLICATION_SCRATCH';
 
 /** The open store's journal, or null while no store is open. */
@@ -95,6 +90,8 @@ export interface PublicationClient {
    * what it did; look again (`ledger`) before anything is asked again, also the same.
    */
   reconcile(expected: PublicationLedger): Promise<LedgerReconciliation | 'refused'>;
+  /** `publication.rebase`: publications may go on over a main that lost the last published commit. Read the epoch again afterwards. */
+  rebase?(epoch: string, main: string): Promise<void>;
   /**
    * Once for this client, and only where a clone is there: have OKFy remove what killed processes left in its private
    * directory. OKFy does that at the start of a plan, so an empty one is begun and discarded. Never rejects.
@@ -241,6 +238,21 @@ export function missingProposalsText(missing: LedgerReconciliation['missingPropo
 
 const EPOCH = 'refs/okfy/epoch';
 
+/** The object ID of OKFy's epoch with what it says of the last attempt, or null where nothing was published. Throws when it cannot be read. */
+export function lastEpoch(git: Pick<BundleStore, 'gitAnswer'>): { epoch: string; attempt: string; outcome: unknown; commit: unknown } | null {
+  const epoch = answerOf(git, 'for-each-ref', '--format=%(objectname)', EPOCH);
+  if (epoch === '') return null;
+  const last = fields(JSON.parse(answerOf(git, 'cat-file', 'blob', epoch)));
+  if (!last || typeof last.attempt !== 'string' || !['epoch', 'outcome', 'commit'].every(key => Object.hasOwn(last, key))) throw new Error('unreadable');
+  return { epoch, attempt: last.attempt, outcome: last.outcome, commit: last.commit };
+}
+
+function answerOf(git: Pick<BundleStore, 'gitAnswer'>, ...args: string[]): string {
+  const { status, stdout, stderr } = git.gitAnswer(args);
+  if (status !== 0 || stderr !== '') throw new Error('unreadable');
+  return stdout.toString('utf8').trim();
+}
+
 /**
  * Whether OKFy would refuse every write over its epoch: the condition `publish`
  * checks first, read here (never changed) because OKFy has no call that says it
@@ -249,17 +261,9 @@ const EPOCH = 'refs/okfy/epoch';
  */
 export function epochFault(git: Pick<BundleStore, 'gitAnswer'>): 'epoch-stale' | 'publication-unsettled' | null {
   try {
-    const read = (...args: string[]) => {
-      const { status, stdout, stderr } = git.gitAnswer(args);
-      if (status !== 0 || stderr !== '') throw new Error('unreadable');
-      return stdout.toString('utf8').trim();
-    };
-    const oid = read('for-each-ref', '--format=%(objectname)', EPOCH);
-    if (oid === '') return null;
-    const last = fields(JSON.parse(read('cat-file', 'blob', oid)));
-    if (!last || !['attempt', 'epoch', 'outcome', 'commit'].every(key => Object.hasOwn(last, key))) return 'publication-unsettled';
-    if (last.outcome !== 'published') return null;
-    return read('rev-list', '--first-parent', 'HEAD').split('\n').includes(String(last.commit)) ? null : 'epoch-stale';
+    const last = lastEpoch(git);
+    if (last?.outcome !== 'published') return null;
+    return answerOf(git, 'rev-list', '--first-parent', 'HEAD').split('\n').includes(String(last.commit)) ? null : 'epoch-stale';
   } catch {
     return 'publication-unsettled';
   }
@@ -391,6 +395,7 @@ export function linkPublications(
       lost: () => lost,
       recover: async intent => JSON.parse(await callLocked(PUBLICATION_RECOVER_TOOL, { intent })) as unknown,
       status: async intent => JSON.parse(await callLocked(PUBLICATION_STATUS_TOOL, { intent })) as unknown,
+      rebase: async (epoch, main) => { await callLocked(PUBLICATION_REBASE_TOOL, { epoch, main }); },
       ledger: async () => readPublicationLedger(JSON.parse(await callLocked(PUBLICATION_LEDGER_TOOL, {}))),
       reconcile: async expected => {
         let answer: string;

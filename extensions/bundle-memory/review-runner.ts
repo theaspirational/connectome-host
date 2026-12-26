@@ -83,8 +83,7 @@ import {
 } from './review-prompts.js';
 import {
   buildTimelineFile, foldTimelineText, hasTimelineStartStamp, isOkfyWriteId, isTimelinePageHead, reservedTimelineUpdate, reviewConceptTypes,
-  timelineFileKind, timelineFoldState, timelineNeedsNotes, timelineRecordNeedsFold, timelineSourceIds, timelineTypeFault, TIMELINE_NAMESPACE, type TimelineSource,
-  type TimelineSourceRow,
+  timelineFileKind, timelineFoldState, timelineNeedsNotes, timelineRecordNeedsFold, timelineSourceIds, timelineSourceRow, timelineTypeFault, TIMELINE_NAMESPACE, type TimelineSource,
 } from './timeline-file.js';
 import { withServiceFields } from './page-fields.js';
 import type { LateSourcePage, LateSourceReader, LateSourceRefusal } from './late-transcript.js';
@@ -2937,7 +2936,7 @@ export function lateReviewLines(p: ReviewPrompts = DEFAULT_REVIEW_PROMPTS, recor
 }
 
 /** A concept file's text after its YAML frontmatter block, trimmed. */
-function conceptBody(file: string): string {
+export function conceptBody(file: string): string {
   const frontmatter = /^---\r?\n[\s\S]*?\r?\n---[ \t]*(?:\r?\n|$)/.exec(file);
   return (frontmatter ? file.slice(frontmatter[0].length) : file).trim();
 }
@@ -3745,13 +3744,8 @@ async function runReadBeforeWriteReview(params: {
     const start = options.messages.find(m => m.sequence === from);
     const end = options.messages.find(m => m.sequence === through);
     if (!start || !end || start.sequence > end.sequence) return 'source-period-unavailable';
-    const sourceRow = (m: StoredMessage): TimelineSourceRow | null => {
-      const at: unknown = m.timestamp;
-      const date = at instanceof Date ? at : typeof at === 'string' || typeof at === 'number' ? new Date(at) : null;
-      return date && Number.isFinite(date.getTime()) ? { sequence: m.sequence, id: String(m.id), at: date } : null;
-    };
-    const first = sourceRow(start);
-    const last = sourceRow(end);
+    const first = timelineSourceRow(start);
+    const last = timelineSourceRow(end);
     if (!first || !last) return first ? 'invalid-end' : last ? 'invalid-start' : 'invalid-start-and-end';
     return { session: options.timelineFile!.session, branch: options.timelineFile!.branch, first, last };
   };
