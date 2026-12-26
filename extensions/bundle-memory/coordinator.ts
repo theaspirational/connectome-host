@@ -270,6 +270,8 @@ export class BundleMemoryCoordinator {
   historySearchAvailable = false;
   /** The recipe's agent.retry, for the private Review rounds (privateRoundRetrySettings). */
   reviewRetry: MembraneConfig['retry'];
+  /** The recipe's agent.contextBudgetTokens (set at tool isolation), for the first start, which has no framework yet to ask. */
+  recipeContextTokens?: number;
   /**
    * The recipe's provider (set at tool isolation): the route a provider reading belongs to, and which form of a
    * request the wire carries (request-prefix.ts). While unknown, no reading is used.

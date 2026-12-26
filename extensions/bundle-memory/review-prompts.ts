@@ -338,6 +338,13 @@ const specs: Record<string, ReviewPromptSpec> = {
   'timelineContext.first': {
     text: 'Timeline: this is the first window of the conversation. Nothing came before it.',
   },
+  // Instead of timelineContext.first and gap.precedingFirst where another memory kept the conversation before this one.
+  'timelineContext.beforeThisMemory': {
+    text: 'Timeline: nothing of your present memory precedes this. The conversation is older, but messages up to ' +
+      '{throughSequence} were kept by another memory: they are not reviewed and need no review. Do not guess what they held.',
+    vars: ['throughSequence'],
+    required: ['{throughSequence}'],
+  },
   'timelineContext.continuity': {
     text: 'Timeline: the conversation is continuous, and this window continues an earlier stretch. Read the messages under ' +
       'review together with what follows here. It is a record, not a request: do not redo what it lists as done. Where the ' +
@@ -896,7 +903,14 @@ const specs: Record<string, ReviewPromptSpec> = {
       'stay in Chronicle.{history} The newest messages follow.]',
     vars: ['history'],
   },
-  // {history} of the two notes above, only where the recipe gives the agent the history module's search; else nothing.
+  // The note that opens the first window over a conversation that another memory kept (withStartNote). {kept}: memoryStartKept or nothing.
+  memoryStart: {
+    text: '[From here on your memory is your core and your notes. The summaries of your earlier memory are no longer shown, ' +
+      'and what you did not carry over is not in your notes. The messages themselves stay in Chronicle.{history}{kept}]',
+    vars: ['history', 'kept'],
+  },
+  memoryStartKept: { text: ' The last turns from before the change follow word for word; everything after them is new.' },
+  // {history} of the notes above, only where the recipe gives the agent the history module's search; else nothing.
   historySearch: { text: ' You can find older messages with history--search.' },
   // The headings of the memory pack in the system text: the DNA, then the core files, each under "## core/<path>.md".
   dnaPreamble: { text: '# DNA' },

@@ -4,7 +4,7 @@
  * A conversation is continuous, so a window that starts further on is never reviewed as if it stood alone. Its
  * Review is given the whole Timeline record of the stretch that ends right before it. Three cases are told apart:
  *
- * - `first`: no stored row precedes the window. Nothing is missing.
+ * - `first`: no stored row precedes the window, or only rows from before this memory. Nothing is missing.
  * - `preceded`: a complete Timeline record ends at the row directly before the window.
  * - `missing`: none does. The window is not sent. `left` says what stands there instead; none of it is a record: a
  *   Review's summary (also inside a Timeline page the Host built from it), a recorded gap, or nothing.
@@ -27,7 +27,8 @@ import type { PersistedTimelineRecord, V1TimelineCredited, V1TimelineEntry, V1Un
 export type MissingTimelineLeft = 'summary-only' | 'gap' | 'nothing';
 
 export type PrecedingTimeline =
-  | { kind: 'first' }
+  /** `after`: the conversation is older than this memory, whose account begins after that sequence (accountStart). */
+  | { kind: 'first'; after?: Sequence }
   | { kind: 'preceded'; record: PersistedTimelineRecord }
   | { kind: 'missing'; beforeSequence: Sequence; left: MissingTimelineLeft };
 
@@ -158,7 +159,9 @@ export function recoveredPage(page: string | undefined): Pick<PersistedTimelineR
  * since), `opening` and the stored timeline are read. Stored data is only read, never rewritten.
  */
 export function precedingTimeline(input: {
+  /** None from before this memory (`startsAfter`). */
   rowsBefore: readonly Sequence[];
+  startsAfter?: Sequence;
   records: readonly PersistedTimelineRecord[];
   /** What this window opened with. `entry`: a Timeline page as shown, which can hold a summary or "No change." alone. */
   opening?: { text: string; entry?: true };
@@ -166,7 +169,7 @@ export function precedingTimeline(input: {
   entries: () => readonly V1TimelineEntry[];
 }): PrecedingTimeline {
   const last = input.rowsBefore.at(-1);
-  if (last === undefined) return { kind: 'first' };
+  if (last === undefined) return { kind: 'first', ...(input.startsAfter !== undefined ? { after: input.startsAfter } : {}) };
   const endsHere = (record: PersistedTimelineRecord) => record.throughSequence === last;
   const kept = input.records.filter(endsHere);
   const own = newest(kept.filter(complete));
@@ -308,10 +311,15 @@ function unreviewedText(context: PrecedingContext & Required<Pick<PrecedingConte
   return `${notice}\n\n${p.text('timelineContext.beforeUnreviewed', { page: pageText(context.record, p), record: context.record.text })}`;
 }
 
+/** Nothing of this memory precedes: the start of the conversation, or what is older than this memory. */
+function firstText({ after }: { after?: Sequence }, start: 'timelineContext.first' | 'gap.precedingFirst', p: ReviewPrompts): string {
+  return after === undefined ? p.text(start) : p.text('timelineContext.beforeThisMemory', { throughSequence: after });
+}
+
 /** The Host's statement of what precedes the window, for the Review's opening message. `inWindow`: the request already holds the record. */
 export function timelineContextText(context: PrecedingContext, inWindow: boolean, p: ReviewPrompts): string {
   if (context.unreviewed) return unreviewedText({ ...context, unreviewed: context.unreviewed }, p);
-  if (context.kind === 'first') return p.text('timelineContext.first');
+  if (context.kind === 'first') return firstText(context, 'timelineContext.first', p);
   const { record } = context;
   const page = pageText(record, p);
   return [
@@ -323,7 +331,7 @@ export function timelineContextText(context: PrecedingContext, inWindow: boolean
 /** The same for a stretch that is recovered: the complete record before it, or the start of the conversation. */
 export function stretchContextText(context: PrecedingContext, p: ReviewPrompts): string {
   if (context.unreviewed) return unreviewedText({ ...context, unreviewed: context.unreviewed }, p);
-  if (context.kind === 'first') return p.text('gap.precedingFirst');
+  if (context.kind === 'first') return firstText(context, 'gap.precedingFirst', p);
   return p.text('gap.precedingRecord', { page: pageText(context.record, p), record: context.record.text });
 }
 

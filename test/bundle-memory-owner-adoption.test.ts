@@ -68,7 +68,7 @@ async function start(pin: string, ownerAdoption?: OwnerAdoptionConfig, hooks: Ho
   console.warn = (...a: unknown[]) => { logs.push(a.join(' ')); };
   console.error = (...a: unknown[]) => { logs.push(a.join(' ')); };
   try {
-    await strategy.initialize({ store: hooks.store ? hooks.store(store) : store, namespace: NS } as never);
+    await strategy.initialize({ store: hooks.store ? hooks.store(store) : store, namespace: NS, messageStore: { getAll: () => [] } } as never);
     return { coordinator, strategy, alerts, logs, state: structuredClone(strategy.getState()) as PersistedBundleStrategyState };
   } finally {
     [console.warn, console.error] = [warn, error];

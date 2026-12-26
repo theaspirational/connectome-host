@@ -85,7 +85,7 @@ export {
 export type * from './types.js';
 
 /**
- * Connectome-host recipe extension entrypoint for the new-agent-only bundle
+ * Connectome-host recipe extension entrypoint for the bundle
  * memory pilot.
  *
  * Registers both:
@@ -153,6 +153,7 @@ export function register(api: ExtensionApi, rawConfig: Record<string, unknown>):
     memoryReads = reads;
     coordinator.historySearchAvailable = offersHistorySearch(recipe);
     coordinator.reviewRetry = recipe.agent.retry as typeof coordinator.reviewRetry;
+    coordinator.recipeContextTokens = recipe.agent.contextBudgetTokens ?? undefined;
     // The host's own default where the recipe names none (resolveProvider).
     coordinator.provider = recipe.agent.provider ?? 'anthropic';
     const webui = recipe.modules?.webui as { basicAuth?: { username?: unknown } | null } | undefined;

@@ -155,6 +155,7 @@ export async function v1Host(opts: V1HostOptions = {}) {
     nativeReview: { enabled: true, ...V1_BACKGROUND, ...(opts.nativeReview ?? {}) },
   }));
   coordinator.provider = 'anthropic';
+  coordinator.recipeContextTokens = opts.contextBudgetTokens ?? LIMIT_70K;
   const strategy = new BundleMemoryStrategy(coordinator, MODEL, opts.now);
   const review = fakeReviewMemory();
   const recipe = validateRecipe({ name: 'v1-host', agent: { name: AGENT, model: MODEL, provider: 'anthropic', systemPrompt: '', clock: false } });

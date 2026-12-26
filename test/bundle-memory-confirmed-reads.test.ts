@@ -539,7 +539,7 @@ test('a pending generation: the reads bind to main, show no core, and leave the 
     const warn = console.warn;
     console.warn = () => {};
     try {
-      await strategy.initialize({ store, namespace: NS } as never);
+      await strategy.initialize({ store, namespace: NS, messageStore: { getAll: () => [] } } as never);
       return await during(coordinator, strategy);
     } finally {
       console.warn = warn;

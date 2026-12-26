@@ -1038,7 +1038,7 @@ function defaultState(core: CoreSnapshot, dnaSha256: string): PersistedBundleStr
 }
 
 /**
- * BundleMemoryStrategy — ContextStrategy for the new-agent-only bundle memory pilot.
+ * BundleMemoryStrategy — ContextStrategy for bundle memory.
  *
  * Key invariants:
  * - `ownsSystemPrompt = true`: host leaves `agent.systemPrompt = ''` and omits
@@ -2942,8 +2942,10 @@ export class BundleMemoryStrategy implements ContextStrategy {
   /** What is kept about the rows before `before`, the start of the window that stands or a later row. */
   private v1BeforeRow(ctx: StrategyContext, before: Sequence): Parameters<typeof oldestOutstanding>[0] {
     const opening = this.state.v1Handoff;
+    const start = this.accountStart();
     return {
-      rowsBefore: this.v1Rows(ctx.messageStore.getAll()).filter((m) => m.sequence < before).map((m) => m.sequence),
+      rowsBefore: this.v1Rows(ctx.messageStore.getAll()).filter((m) => m.sequence < before && m.sequence > (start ?? -1)).map((m) => m.sequence),
+      ...(start !== null ? { startsAfter: start } : {}),
       records: this.state.v1TimelineRecords ?? [],
       ...(opening && opening.anchor === this.state.anchor && before === this.v1OpensAt() ? { opening } : {}),
       gaps: this.state.v1Gaps ?? [],
@@ -3305,10 +3307,9 @@ export class BundleMemoryStrategy implements ContextStrategy {
   }
 
   /** The window's units as a turn's parts (v1CarryThrough). `beyond`: the nearest unit that is no aside; -1 when there is none. */
-  private v1TurnUnits(store: MessageStoreView) {
+  private v1TurnUnits(store: MessageStoreView, { own = this.coordinator.getAgentName(), closed = false } = {}) {
     const rows = this.v1Rows(store.getAll().filter((m) => m.sequence >= this.state.anchor));
-    const units = buildAtomicUnits(rows, (m) => store.estimateTokens(m), this.effectiveUncertainSequences(store, rows));
-    const own = this.coordinator.getAgentName();
+    const units = buildAtomicUnits(rows, (m) => store.estimateTokens(m), this.effectiveUncertainSequences(store, rows), { closeUnanswered: closed });
     // AF's own rows for the resident: a stored context injection, a delivery receipt.
     const aside = (m: StoredMessage) => {
       const meta = m.metadata as Record<string, unknown> | undefined;
@@ -8640,7 +8641,7 @@ export class BundleMemoryStrategy implements ContextStrategy {
     budget: TokenBudget,
     opts?: Parameters<ContextStrategy['select']>[3],
   ): ContextEntry[] {
-    const entries = this.v1WithHandoff(this.v1WithSkipNote(store, this.selectEntries(store, log, budget, opts)));
+    const entries = this.withStartNote(store, this.v1WithHandoff(this.v1WithSkipNote(store, this.selectEntries(store, log, budget, opts))));
     // A native Review assembly's dry run: note what this select read, as the
     // compile will carry it before thinking binding (CompileRead). Digests
     // only; a row that can't be digested is left out, so it proves nothing.
@@ -8981,6 +8982,7 @@ export class BundleMemoryStrategy implements ContextStrategy {
       this.refuseLostConversation();
       const core = this.coordinator.loadDiskCore(dna.text);
       this.state = defaultState(core, dna.sha256);
+      this.state = this.afterEarlierHistory(this.state);
       this.persistState();
       this.coordinator.installActiveCore(core, dna.sha256);
       this.coordinator.setActiveGeneration(this.state.activeGeneration);
@@ -9087,6 +9089,83 @@ export class BundleMemoryStrategy implements ContextStrategy {
     const reviewedThroughSequence = Math.max(0, ...known);
     console.warn(`[bundle-memory] the stored reviewed boundary is unreadable; the credits on record end at sequence ${reviewedThroughSequence}`);
     return { ...raw, reviewedThroughSequence };
+  }
+
+  /**
+   * The first state over a conversation that another memory kept: it has the resident's own replies and no Bundle Memory
+   * state. The account begins after its last complete turn. Everything through there is from before this memory: not
+   * reviewed, no gap, never owed, found with the history search. The window opens with the last whole turns of it, word
+   * for word. The generation's `reviewedThroughSequence` is that point (accountStart), and it is written with the state
+   * itself: a start that is cut before that write finds the same rows and decides the same.
+   */
+  private afterEarlierHistory(first: PersistedBundleStrategyState): PersistedBundleStrategyState {
+    const ctx = this.lastStrategyCtx!;
+    // The framework is not bound yet: the name is the namespace's, the limit the recipe's.
+    const own = ctx.namespace.replace(/^agents\//, '');
+    if (!ctx.messageStore.getAll().some((m) => m.participant === own)) return first;
+    const { units, kind, beyond } = this.v1TurnUnits(ctx.messageStore, { own, closed: true });
+    const limit = this.coordinator.getConfiguredContextLimitTokens() ?? this.coordinator.recipeContextTokens ?? 0;
+    const hard = Math.floor(limit * V1_CARRY_TURNS_MAX_FRACTION);
+    const acted = (i: number) => kind(i) === 'reply' || kind(i) === 'action';
+    // A turn ends where new input follows it, or with a reply that nothing follows. One that was cut stays in the window.
+    const ended = (i: number) => {
+      const next = beyond(i, 1);
+      return acted(i) && !units[i]!.hasUnansweredCall && (next < 0 ? kind(i) === 'reply' : kind(next) === 'input');
+    };
+    const from = (i: number) => { while (i + 1 < units.length && kind(i + 1) === 'aside') i++; return i; };
+    let last = units.length - 1;
+    while (last >= 0 && !ended(last)) last--;
+    // A turn that was cut and is itself too long for the window is from before too.
+    if (last < 0 || units.slice(from(last) + 1).reduce((sum, unit) => sum + unit.tokens, 0) > hard) {
+      last = units.length - 1;
+      while (last >= 0 && !acted(last)) last--;
+    }
+    if (last < 0) return first;
+    last = from(last);
+    const through = units[last]!.endSeq;
+    const soft = Math.floor(limit * (this.config.nativeReview.v1CarryTurnsFraction ?? 0));
+    // The last whole turns, as a credited Review keeps them (v1CarryStart): the newest within `hard`, older ones within `soft`.
+    let kept: number | null = null;
+    for (let i = last, turns = 0, tokens = 0; i >= 0 && turns < V1_CARRY_MAX_TURNS; i--) {
+      if (units[i]!.hasUnansweredCall || units[i]!.hasUncertainEffect) break;
+      tokens += units[i]!.tokens;
+      if (tokens > (turns === 0 ? hard : Math.min(hard, soft))) break;
+      const before = beyond(i, -1);
+      if (kind(i) !== 'input' || (before >= 0 && kind(before) === 'input')) continue;
+      kept = i;
+      turns++;
+    }
+    const gen0 = { ...first.activeGeneration, reviewedThroughSequence: through };
+    console.warn(`[bundle-memory] first start over a conversation kept by another memory: the account begins after sequence ${through}. ` +
+      `Messages up to there are not reviewed and are no gap; they stay in history. The window opens with ` +
+      (kept === null ? 'what follows' : `the messages from sequence ${units[kept]!.startSeq} on`));
+    return {
+      ...first,
+      anchor: kept === null ? through + 1 : units[kept]!.startSeq,
+      ...(kept === null ? {} : { v1CarriedThrough: through }),
+      reviewedThroughSequence: through,
+      activeGeneration: gen0,
+      generations: [gen0],
+    };
+  }
+
+  /** The last sequence from before Bundle Memory (afterEarlierHistory), or null: the conversation began with it. */
+  private accountStart(): Sequence | null {
+    return this.state.generations[0]?.reviewedThroughSequence || null;
+  }
+
+  /** The first window over a conversation that another memory kept opens with one fixed note (prompts.memoryStart), as v1WithSkipNote's. */
+  private withStartNote(store: MessageStoreView, entries: ContextEntry[]): ContextEntry[] {
+    const start = this.accountStart();
+    if (start === null || entries.length === 0) return entries;
+    const opens = this.v1OpensAt();
+    if (store.getAll().some((m) => m.sequence > start && m.sequence < opens)) return entries;
+    const text = this.coordinator.reviewPrompts.text('memoryStart', { history: this.v1HistoryHint(),
+      kept: this.state.v1CarriedThrough === start ? this.coordinator.reviewPrompts.text('memoryStartKept') : '' });
+    return [
+      { index: 0, participant: 'user', content: [{ type: 'text', text }] },
+      ...entries.map((entry) => ({ ...entry, index: entry.index + 1 })),
+    ];
   }
 
   private unadoptedDnaError(raw: PersistedBundleStrategyState, dna: Extract<DnaVerificationResult, {ok: true}>): Error {
