@@ -132,10 +132,6 @@ const SOURCE_REFUSED: Readonly<Record<string, string>> = {
   noRoom: 'no room is left for it beside what this pass holds now; it was not read',
 };
 
-const LATE_ID_RULE =
-  'In "shows" and in an update "path" give a concept ID exactly as a search result of this pass returned it: it starts with notes/, ' +
-  'is lowercase and has no file extension ("notes/example", never "notes/example.md"). While no search of this pass has returned an ID, ' +
-  'send a lookup with "queries" only and "shows":[], and open the hits in a following lookup.';
 
 const specs: Record<string, ReviewPromptSpec> = {
   // ---- The shared Read-Before-Write protocol (readBeforeWriteProtocolLines) ----
@@ -626,7 +622,6 @@ const specs: Record<string, ReviewPromptSpec> = {
   },
   'gap.ids': {
     text: '- In "shows" give an ID exactly as a search returned it: notes/..., lowercase, no ".md".',
-    vars: ['idRule'],
   },
   'gap.history': {
     text: '- Memory already holds what came after the stretch. Search your notes on every candidate and open the pages you may ' +
@@ -924,7 +919,7 @@ export const RETIRED_REVIEW_PROMPT_KEYS: readonly string[] = [
  * Placeholders the Host no longer fills. A recipe's text that uses one was worded for a rule that is gone, so it is
  * ignored like a retired key and the Host's own text is sent.
  */
-const RETIRED_PLACEHOLDERS: ReadonlySet<string> = new Set(['roundsLeft', 'loopBudget', 'readsLeft', 'maxUpdates', 'rule', 'ids']);
+const RETIRED_PLACEHOLDERS: ReadonlySet<string> = new Set(['roundsLeft', 'loopBudget', 'readsLeft', 'maxUpdates', 'rule', 'ids', 'idRule']);
 
 function usesRetiredPlaceholder(text: string, spec: ReviewPromptSpec): boolean {
   return [...text.matchAll(PLACEHOLDER)].some((match) => RETIRED_PLACEHOLDERS.has(match[1]!) && !spec.vars?.includes(match[1]!));
