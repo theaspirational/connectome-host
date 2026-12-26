@@ -9,6 +9,9 @@ import { StartRefusal } from './update/host.js';
 
 export const entryAt = (path: string) => fs.lstatSync(path, { throwIfNoEntry: false });
 
+/** The store a first start or /session new prepares: left behind if it is cut. */
+export const INTERRUPTED_STAGE = /^\.new-[a-f0-9]{8}$/;
+
 export function refuse(reason: string): never {
   throw new StartRefusal(`Session startup refused: ${reason}`);
 }
@@ -18,7 +21,7 @@ export function checkRemnants(dir: string, installed?: string): void {
     if (name === installed) continue;
     const path = join(dir, name);
     // Never descend into, remove or reuse an orphan, even a complete one.
-    if (!/^\.new-[a-f0-9]{8}$/.test(name) || !fs.lstatSync(path).isDirectory()) refuse(`unexpected entry ${path}`);
+    if (!INTERRUPTED_STAGE.test(name) || !fs.lstatSync(path).isDirectory()) refuse(`unexpected entry ${path}`);
   }
 }
 
@@ -44,7 +47,7 @@ function checkFresh(data: string): void {
       const file = fs.lstatSync(path);
       if (file.isFile() && file.nlink === 1) continue;
     } else if (!residentState.has(name) && !/^llm-calls\..*\.jsonl$/.test(name)
-      && !/^\.new-[a-f0-9]{8}$/.test(name) && !/^[a-f0-9]{8}\.import-source\.json$/.test(name)) continue;
+      && !INTERRUPTED_STAGE.test(name) && !/^[a-f0-9]{8}\.import-source\.json$/.test(name)) continue;
     refuse(`can't identify a first install with ${path} present; check the mount and session data`);
   }
 }

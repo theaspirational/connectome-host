@@ -22,7 +22,7 @@ import { dlopen } from 'bun:ffi';
 import { audienceOf, residentContextOptions } from '@animalabs/agent-framework';
 import { JsStore } from '@animalabs/chronicle';
 import { ContextManager } from '@animalabs/context-manager';
-import { STORE_FILES, STORE_ID } from './session-layout.js';
+import { INTERRUPTED_STAGE, STORE_FILES, STORE_ID } from './session-layout.js';
 import { PRIVATE_DIR_MODE } from './update/data-swap.js';
 
 type Recovery = ReturnType<JsStore['recovery']>;
@@ -112,7 +112,6 @@ interface Survey {
   identity: string;
 }
 
-const reserved = /^\.new-[a-f0-9]{8}$/;
 const importSource = /^[a-f0-9]{8}\.import-source\.json$/;
 // What a killed process can leave of a checkpoint or blob it was saving.
 const unsaved = /^\.chronicle-(checkpoint|blob)-/;
@@ -143,7 +142,7 @@ function survey(data: string): Survey {
   const top = list(data);
   if (top.includes('sessions.json')) stop('indexed', 'sessions.json is there, whatever it holds');
   for (const name of top) {
-    if (name === 'store' || (name !== 'LOCK' && STORE_FILES.includes(name)) || reserved.test(name) || importSource.test(name)) {
+    if (name === 'store' || (name !== 'LOCK' && STORE_FILES.includes(name)) || INTERRUPTED_STAGE.test(name) || importSource.test(name)) {
       stop('ambiguous', `${join(data, name)} belongs to another layout`);
     }
   }
@@ -157,7 +156,7 @@ function survey(data: string): Survey {
   const ids: string[] = [];
   const sources: string[] = [];
   for (const name of list(dir)) {
-    if (reserved.test(name)) {
+    if (INTERRUPTED_STAGE.test(name)) {
       directory(join(dir, name));
       orphans.push(name);
     } else if (importSource.test(name)) {

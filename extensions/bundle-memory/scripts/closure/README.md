@@ -8,6 +8,12 @@ stock-Host-compatible** (see [Stock Host differential](#stock-host-differential)
 Kitchen and the Service Home (owned separately) consume a materialized tree;
 this directory doesn't change them.
 
+**The pins are of the stack of 19 December 2026** (Agent Framework 0.37.2). Nothing builds a release from them:
+releases are built by Kitchen's `scripts/build-release.mjs` from the commits in the template's `sources.json`
+(OKFy's Python requirements with `okfy-requirements.py` from here). `materialize.sh` refuses a Host commit whose `package.json`
+takes other stack versions, before it builds anything. The current stack also has builds of our own Context
+Manager and Membrane, which this directory, made for their npm releases, cannot pin yet.
+
 ## What is pinned
 
 | Input | Pin | Source |

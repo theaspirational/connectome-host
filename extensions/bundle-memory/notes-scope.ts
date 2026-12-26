@@ -81,10 +81,12 @@ function noteFile(root: string, id: string) {
  * Every plain notes/ page with its size in bytes, sorted by ID, as far as MAX_SCAN_ENTRIES directory entries reach
  * (`incomplete` when the walk stopped there). `timeline`: `exclude` leaves the notes/timeline/ branch out unread
  * (`timelineLeftOut` when there was one), `only` walks that branch alone; absent: every page.
+ * `unlisted`: Markdown files and folders that are no page or note folder, by their name or kind; dot names are not told.
  */
 function notePages(source: NoteSource, timeline?: 'exclude' | 'only'):
-    { pages: Array<{ id: string; size: number }>; incomplete: boolean; timelineLeftOut: boolean } {
+    { pages: Array<{ id: string; size: number }>; incomplete: boolean; timelineLeftOut: boolean; unlisted: string[] } {
   const pages: Array<{ id: string; size: number }> = [];
+  const unlisted: string[] = [];
   let visited = 0;
   let incomplete = false;
   let timelineLeftOut = false;
@@ -105,6 +107,9 @@ function notePages(source: NoteSource, timeline?: 'exclude' | 'only'):
       } else if (entry.kind === 'file' && path.endsWith('.md') && noteId.test(path.slice(0, -3))) {
         const size = entry.size();
         if (size !== null) pages.push({ id: path.slice(0, -3), size });
+        else unlisted.push(path);
+      } else if (!entry.name.startsWith('.') && (entry.kind === 'folder' || path.endsWith('.md'))) {
+        unlisted.push(path);
       }
     }
   }
@@ -116,11 +121,20 @@ function notePages(source: NoteSource, timeline?: 'exclude' | 'only'):
   } else if (dir === 'folder') {
     visit('notes');
   }
-  return { pages: pages.sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0)), incomplete, timelineLeftOut };
+  return { pages: pages.sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0)), incomplete, timelineLeftOut, unlisted };
+}
+
+/** What a list or tree says of files its reader cannot see: how many, the first few, and why. */
+function unlistedNote(unlisted: readonly string[]): string | undefined {
+  if (!unlisted.length) return undefined;
+  const more = unlisted.length - MAX_UNLISTED_NAMES;
+  return `Not listed, and not found by a search: ${unlisted.slice(0, MAX_UNLISTED_NAMES).join(', ')}${more > 0 ? ` and ${more} more` : ''}. ` +
+    'A note is a plain file named with a-z, 0-9, - and _ only.';
 }
 
 /** A notes/ branch the tree may start at: `notes` itself or a deeper prefix, with the notes/ ID segment rules. */
 export const notePrefix = /^notes(?:\/[a-z0-9][a-z0-9_-]*)*$/;
+const MAX_UNLISTED_NAMES = 5;
 /** The most entries one tree page returns. */
 export const MAX_TREE_ENTRIES = 500;
 
@@ -247,21 +261,24 @@ export function notesAnswer(source: NoteSource, name: unknown, input: Record<str
         scope: 'notes', prefix, depth, pages: tree.pages, entries: tree.entries.slice(offset, offset + limit),
         total: tree.entries.length, ...(more ? { truncated: true, next_offset: offset + limit } : {}),
         ...(listed.incomplete ? { incomplete: true } : {}),
-        notice: 'A folder counts every page beneath it, deeper levels included; a page shows its size in bytes.' +
-          (listed.incomplete ? ` The notes/ folder has more than ${MAX_SCAN_ENTRIES} entries: this tree counts only those read.` : ''),
+        notice: ['A folder counts every page beneath it, deeper levels included; a page shows its size in bytes.',
+          ...(listed.incomplete ? [`The notes/ folder has more than ${MAX_SCAN_ENTRIES} entries: this tree counts only those read.`] : []),
+          unlistedNote(listed.unlisted.filter(path => path.startsWith(prefix + '/'))) ?? []].flat().join(' '),
       };
     }
     const limit = boundedInt(input.max_items, 50, 1, 200);
     const offset = boundedInt(input.offset, 0, 0, MAX_SCAN_ENTRIES);
     const listed = notePages(source, 'exclude');
     const ids = listed.pages.map(page => page.id);
+    const notice = [
+      ...(listed.incomplete ? [`The notes/ folder has more than ${MAX_SCAN_ENTRIES} entries: this list holds only the pages read.`] : []),
+      unlistedNote(listed.unlisted) ?? [],
+    ].flat().join(' ');
     return {
       scope: 'notes', concepts: ids.slice(offset, offset + limit).map(id => ({ id })), total: ids.length,
       ...(offset + limit < ids.length ? { next_offset: offset + limit } : {}),
-      ...(listed.incomplete ? {
-        incomplete: true,
-        notice: `The notes/ folder has more than ${MAX_SCAN_ENTRIES} entries: this list holds only the pages read.`,
-      } : {}),
+      ...(listed.incomplete ? { incomplete: true } : {}),
+      ...(notice ? { notice } : {}),
     };
   }
   if (name === 'okfy_query') {

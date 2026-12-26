@@ -4,6 +4,7 @@ import { dlopen } from 'bun:ffi';
 import type { Layout } from './layout.js';
 import { component, present, requireSafe, stream } from './files.js';
 import { CONTROL, linuxLock } from './guard.js';
+import { INTERRUPTED_STAGE } from '../session-layout.js';
 
 const libc = dlopen('libc.so.6', { llistxattr: { args: ['cstring', 'ptr', 'usize'], returns: 'i64' } });
 
@@ -93,12 +94,16 @@ export function sessions(data: string) {
     component(id);
     const meta = index.sessions[id];
     requireSafe(meta?.id === id && typeof meta.name === 'string' && typeof meta.manuallyNamed === 'boolean' &&
-      typeof meta.createdAt === 'string' && typeof meta.lastAccessedAt === 'string', 'invalid session');
+      // Absent when a start listed the store anew after sessions.json was lost.
+      ['string', 'undefined'].includes(typeof meta.createdAt) && typeof meta.lastAccessedAt === 'string', 'invalid session');
     requireSafe(lstatSync(join(dir, id), { throwIfNoEntry: false })?.isDirectory() &&
       lstatSync(join(dir, id, 'MANIFEST'), { throwIfNoEntry: false })?.isFile(), 'missing store');
   }
   for (const name of names(dir)) {
     if (ids.includes(name)) continue;
+    // What a cut start or /session new left: no session, copied as it is.
+    if (INTERRUPTED_STAGE.test(name) && !ids.includes(name.slice('.new-'.length)) &&
+      lstatSync(join(dir, name)).isDirectory()) continue;
     const match = /^(.+)\.import-source\.json$/.exec(name);
     requireSafe(match && ids.includes(match[1]!), 'orphan session');
     const source = JSON.parse(readFileSync(join(dir, name), 'utf8'));
