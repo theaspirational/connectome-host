@@ -68,6 +68,8 @@ export type CompactPrivateTailFn = (
     summaryMaxTokens?: number;
     deterministicSummary?: DeterministicSummary;
     deterministicFallback?: boolean;
+    /** What the summary has to hold, in place of context-manager's own prompts for a coding agent. */
+    instructions?: { summary: string; update: string };
     signal?: AbortSignal;
     warn?: (message: string) => void;
   },
@@ -187,12 +189,13 @@ export function privateTailFold(input: {
       summaryMaxTokens: settings.summaryMaxTokens,
       deterministicSummary: journal,
       deterministicFallback: true,
+      // The placeholders of both texts are context-manager's ({transcript}, {previous}): text() leaves them in place.
+      instructions: { summary: prompts.text('compaction.summary'), update: prompts.text('compaction.update') },
       ...(signal ? { signal } : {}),
     }),
   };
 }
 
-/** The fixed lead of the note that replaces folded rounds. */
 /** The lead of the note, as the Host words it (prompts.compaction.note, without its summary). */
 export const COMPACTION_NOTE_LEAD = DEFAULT_REVIEW_PROMPTS.text('compaction.note', { summary: '' }).trimEnd();
 
@@ -235,13 +238,13 @@ export function passJournalSummary(entries: {
   for (const s of entries.shows) {
     const state = !s.exists ? 'does not exist' : s.truncated ? 'read (truncated)' : 'read in full';
     lines.push(`- ${s.id}: ${state}${s.sha256 ? ` sha256 ${s.sha256.slice(0, 12)}` : ''}` +
-      `${s.exists && entries.evicted.has(s.id) ? '; its text was removed: read it again before updating it' : ''}` +
-      `${!s.exists && entries.unseenAbsent?.has(s.id) ? '; you did not see this read: make it again before a plan that needs it' : ''}`);
+      `${s.exists && entries.evicted.has(s.id) ? '; its text is no longer in this pass' : ''}` +
+      `${!s.exists && entries.unseenAbsent?.has(s.id) ? '; you have not seen this answer' : ''}`);
   }
   for (const { page, seen, held } of entries.source ?? []) {
     lines.push(`- source ${page.ref}: characters ${page.from} to ${page.through} of ${page.characters}` +
-      `${seen && held ? '; its text was removed and counts as unread: have it shown again before a plan that rests on it'
-        : seen ? ' read' : '; you did not see this read: ask for it again if you need it'}${page.next ? `; the rest: ${page.next}` : ''}`);
+      `${seen && held ? '; its text is no longer in this pass and counts as unread'
+        : seen ? ' read' : '; you have not seen it'}${page.next ? `; the rest: ${page.next}` : ''}`);
   }
   if (entries.queries.length === 0 && entries.shows.length === 0 && !entries.source?.length) lines.push('- no searches or reads');
   const text = lines.join('\n');
@@ -282,7 +285,7 @@ export interface CompactionRecord {
   method: string;
   summarySha256: string;
   roundsFolded: number;
-  /** Notes whose read text the fold removed (to be read again before an update). */
+  /** Notes whose read text the fold removed (a full replacement of one is refused until it is read again; a patch is not). */
   evicted: string[];
 }
 

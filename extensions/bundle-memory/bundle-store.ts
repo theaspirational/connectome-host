@@ -288,6 +288,20 @@ export class BundleStore {
   }
 
   /**
+   * The whole text of a writable concept as it is on disk, only while its digest is `sha256` (the version a Review
+   * read): what a "patch" of a page whose read was cut short is applied to. Null when the file is another version,
+   * absent or not UTF-8.
+   */
+  conceptFileText(conceptId: string, sha256: string): string | null {
+    if (!/^(?:core|notes)(?:\/[a-z0-9][a-z0-9_-]*)+$/.test(conceptId)) {
+      throw new Error('Expected a canonical core/ or notes/ concept ID');
+    }
+    const bytes = this.regularFileBytes(`${conceptId}.md`);
+    if (bytes === null || !isUtf8(bytes) || createHash('sha256').update(bytes).digest('hex') !== sha256) return null;
+    return bytes.toString('utf8');
+  }
+
+  /**
    * nativeReview.v1IdleReview.fold: the head of a notes/ concept's file as it is on disk, up to and including its
    * frontmatter's closing `---` line, for the idle pass's task list (which timeline pages are folded). Null when the
    * file is absent, not UTF-8, or has no frontmatter block within the first `maxChars` characters. The body is

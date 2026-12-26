@@ -79,7 +79,7 @@ import {
 } from './native-review.js';
 import { OKFY_WRITE_REFUSAL_DETAILS } from './notices/review-detail-vocabulary.js';
 import {
-  DEFAULT_REVIEW_PROMPTS, REVIEW_PROMPT_SPECS, REVIEW_WRITE_REFUSAL_CODES, ReviewPrompts,
+  DEFAULT_REVIEW_PROMPTS, REVIEW_WRITE_REFUSAL_CODES, ReviewPrompts, type PromptVars,
 } from './review-prompts.js';
 import {
   buildTimelineFile, foldTimelineText, hasTimelineStartStamp, isOkfyWriteId, isTimelinePageHead, reservedTimelineUpdate, reviewConceptTypes,
@@ -969,7 +969,10 @@ export interface ReadBeforeWriteUpdate {
   path: string;
   mode: 'create' | 'update';
   baseSha256?: string;
+  /** The whole page. With `patch` it is empty until the Host has applied the patch (resolvePatches). */
   content: string;
+  /** Instead of `content`, on an update: exact pieces of the page as it is, each with what takes its place. */
+  patch?: ReadonlyArray<{ old: string; new: string }>;
   rationale?: string;
   /** Late pass: the stored rows of the stretch (their sequence numbers) this update rests on. */
   evidence?: number[];
@@ -1063,7 +1066,7 @@ const RBW_FOLD_PLAN_KEYS = new Set([...RBW_PLAN_KEYS, 'folded']);
 /** The pages a plan may fold: the Host's own timeline pages. */
 const foldableTimelineId = (id: string): boolean => id.startsWith('notes/timeline/') && writableMemoryId.test(id);
 const RBW_QUERY_ITEM_KEYS = new Set(['text', 'type']);
-const RBW_UPDATE_ITEM_KEYS = new Set(['path', 'mode', 'baseSha256', 'content', 'rationale']);
+const RBW_UPDATE_ITEM_KEYS = new Set(['path', 'mode', 'baseSha256', 'content', 'patch', 'rationale']);
 /** A late lookup may also read on what its source shows cut, and a late update names the rows it rests on. */
 const RBW_LATE_LOOKUP_KEYS = new Set([...RBW_LOOKUP_KEYS, 'source']);
 /** An ordinary or idle native lookup may also ask for trees. */
@@ -1121,24 +1124,28 @@ const SHA256_HEX_RE = /^[0-9a-f]{64}$/;
  * index where it has one, and either the size it had against its limit or the word "type". Never its content.
  */
 const fieldOver = (field: string, got: number, limit: number): string => `${field}:${got}>${limit}`;
+/** The same for the model: a clause of the refusal text (refusalText). */
+const sizeFault = (field: string, got: number, limit: number, unit: string): string => `${field} holds ${got} ${unit}, at most ${limit} fit`;
+/** An ID the reply named, quoted for the refusal text, its middle never needed. */
+const quotedId = (id: string): string => JSON.stringify(id.length > 120 ? `${id.slice(0, 120)}\u2026` : id);
 
 function parseRbwCandidates(raw: unknown): string[] {
   if (raw === undefined) return [];
   if (!Array.isArray(raw)) {
-    throw new ReviewDecisionError('field-invalid', 'Memory Review Read-Before-Write "candidates" must be an array of strings', 'candidates:type');
+    throw new ReviewDecisionError('field-invalid', '"candidates" must be an array of strings', 'candidates:type');
   }
   if (raw.length > MAX_RBW_CANDIDATES) {
-    throw new ReviewDecisionError('field-invalid', `Memory Review Read-Before-Write supports at most ${MAX_RBW_CANDIDATES} candidates`,
+    throw new ReviewDecisionError('field-invalid', sizeFault('"candidates"', raw.length, MAX_RBW_CANDIDATES, 'entries'),
       fieldOver('candidates', raw.length, MAX_RBW_CANDIDATES));
   }
   const out: string[] = [];
   for (const [index, item] of raw.entries()) {
     if (typeof item !== 'string' || !item.trim()) {
-      throw new ReviewDecisionError('field-invalid', 'Memory Review Read-Before-Write candidate entries must be non-empty strings', `candidates[${index}]:type`);
+      throw new ReviewDecisionError('field-invalid', `candidates[${index}] must be a non-empty string`, `candidates[${index}]:type`);
     }
     const trimmed = item.trim();
     if (trimmed.length > MAX_RBW_CANDIDATE_CHARS) {
-      throw new ReviewDecisionError('field-invalid', `Memory Review Read-Before-Write candidate exceeds ${MAX_RBW_CANDIDATE_CHARS} chars`,
+      throw new ReviewDecisionError('field-invalid', sizeFault(`candidates[${index}]`, trimmed.length, MAX_RBW_CANDIDATE_CHARS, 'characters'),
         fieldOver(`candidates[${index}]`, trimmed.length, MAX_RBW_CANDIDATE_CHARS));
     }
     out.push(trimmed);
@@ -1216,11 +1223,11 @@ export const NATIVE_HANDOFF_RECORD_LINE = nativeHandoffRecordLine();
 function parseRbwSummary(raw: unknown): string {
   if (raw === undefined) return '';
   if (typeof raw !== 'string') {
-    throw new ReviewDecisionError('field-invalid', 'Memory Review Read-Before-Write "summary" must be a string', 'summary:type');
+    throw new ReviewDecisionError('field-invalid', '"summary" must be a string', 'summary:type');
   }
   const trimmed = raw.trim();
   if (trimmed.length > MAX_RBW_SUMMARY_CHARS) {
-    throw new ReviewDecisionError('field-invalid', `Memory Review Read-Before-Write "summary" exceeds ${MAX_RBW_SUMMARY_CHARS} chars`,
+    throw new ReviewDecisionError('field-invalid', sizeFault('"summary"', trimmed.length, MAX_RBW_SUMMARY_CHARS, 'characters'),
       fieldOver('summary', trimmed.length, MAX_RBW_SUMMARY_CHARS));
   }
   return trimmed;
@@ -1274,6 +1281,17 @@ export function refusedIdShape(id: string): RefusedIdShape {
   if (writableMemoryId.test(id.toLowerCase())) return 'case';
   return 'shape';
 }
+
+const ID_FAULT: Readonly<Record<RefusedIdShape, string>> = {
+  dna: 'names dna/, which no Review reads or writes',
+  placeholder: 'is a placeholder or a pattern, not an ID',
+  extension: 'ends in a file extension (an ID has none: no ".md")',
+  root: 'does not start with notes/ or core/',
+  case: 'has an uppercase letter (an ID is lowercase)',
+  shape: 'is not a page ID (lowercase a-z, 0-9, "-" and "_", with "/" between folders)',
+};
+/** What is wrong with a refused ID, for the model: the field, the ID as the reply gave it, and the fault. */
+const idFault = (field: string, id: string): string => `${field} ${quotedId(id)} ${ID_FAULT[refusedIdShape(id)]}`;
 
 /** The longest reply the decision locator scans for embedded objects (a plan holds at most 4 × 256 KiB bodies). */
 const MAX_DECISION_SCAN_CHARS = 2 * 1024 * 1024;
@@ -1345,18 +1363,18 @@ export function locateDecisionObject(rawText: string, tolerant: boolean): Record
     wholeError = err;
   }
   if (wholeError === undefined) {
-    if (!isPlainObject(whole)) return refuse('not-object', 'Memory Review output must be a JSON object');
+    if (!isPlainObject(whole)) return refuse('not-object', 'it is JSON but not an object');
     if (!tolerant) return whole;
     // The same bytes again, strictly: a duplicate key is two competing values.
     const strict = parseStrictJsonObject(candidate);
-    return strict ?? refuse('multiple-decisions', 'Memory Review output repeats a key; the Host does not choose between its values');
+    return strict ?? refuse('multiple-decisions', 'its JSON object repeats a key, and the Host does not choose between the values');
   }
   if (!tolerant) {
     return refuse('no-json-object',
-      `Memory Review output is not valid JSON: ${wholeError instanceof Error ? wholeError.message : String(wholeError)}`);
+      `it is not valid JSON: ${wholeError instanceof Error ? wholeError.message : String(wholeError)}`);
   }
   if (trimmed.length > MAX_DECISION_SCAN_CHARS) {
-    return refuse('no-json-object', 'Memory Review output is too long to locate a decision object in');
+    return refuse('no-json-object', 'it is too long to find a decision object in');
   }
   const objects: Array<Record<string, unknown>> = [];
   let unparsedDecisions = 0;
@@ -1369,18 +1387,18 @@ export function locateDecisionObject(rawText: string, tolerant: boolean): Record
   if (decisions.length + unparsedDecisions === 0) {
     if (objects.length === 1) return objects[0]!;
     return objects.length === 0
-      ? refuse('no-json-object', 'Memory Review output holds no JSON object')
-      : refuse('action-missing', 'Memory Review output holds several JSON objects and none names an "action"');
+      ? refuse('no-json-object', 'it holds no complete JSON object')
+      : refuse('action-missing', 'it holds several JSON objects and none has an "action"');
   }
   if (unparsedDecisions > 0) {
     return refuse(decisions.length === 0 ? 'no-json-object' : 'multiple-decisions',
       decisions.length === 0
-        ? 'Memory Review output holds a decision object that is not valid JSON'
-        : 'Memory Review output holds a decision object beside a draft that is not valid JSON');
+        ? 'its decision object is not valid JSON'
+        : 'it holds a decision object beside a draft that is not valid JSON');
   }
   const first = decisions[0]!;
   if (decisions.some((d) => !isDeepStrictEqual(d, first))) {
-    return refuse('multiple-decisions', 'Memory Review output holds more than one differing decision object');
+    return refuse('multiple-decisions', 'it holds more than one decision object and they differ; the Host does not choose between them');
   }
   return first;
 }
@@ -1425,7 +1443,7 @@ export function parseReadBeforeWriteStep(
   // Late pass only: `"incomplete": true` on a final decision. Any other value of the key is refused.
   const incompleteOf = (raw: unknown): { incomplete?: true } => {
     if (!late || raw === undefined || raw === false) return {};
-    if (raw !== true) refuse('field-invalid', 'Memory Review Read-Before-Write "incomplete" must be a boolean');
+    if (raw !== true) refuse('field-invalid', '"incomplete" must be true or false', 'incomplete:type');
     return { incomplete: true };
   };
   // nativeReview.v1HandoffWake "hint" only: `"need_wake": true` on a final decision. Any other value of the
@@ -1451,20 +1469,24 @@ export function parseReadBeforeWriteStep(
   const withSplit = (keys: ReadonlySet<string>): ReadonlySet<string> =>
     (options.split === true ? new Set([...keys, 'split_skipped']) : keys);
   const parsed = locateDecisionObject(rawText, tolerant);
-  const keysAllowed = (keys: ReadonlySet<string>, owned: readonly string[]): boolean =>
-    tolerant ? !owned.some((k) => carries(parsed[k])) : hasOnlyKeys(parsed, keys);
+  /** The fields of the reply that its action does not take. */
+  const foreignKeys = (keys: ReadonlySet<string>, owned: readonly string[]): string[] =>
+    tolerant ? owned.filter((k) => carries(parsed[k])) : Object.keys(parsed).filter((k) => !keys.has(k));
+  const refuseForeign = (foreign: readonly string[]): void => {
+    if (foreign.length === 0) return;
+    refuse(tolerant ? 'conflicting-fields' : 'unsupported-keys',
+      `a ${quotedId(String(parsed.action))} does not take ${foreign.slice(0, 8).map(quotedId).join(', ')}`);
+  };
   const action = parsed.action;
   if (typeof action !== 'string') {
-    return refuse('action-missing', 'Memory Review Read-Before-Write output requires a string "action"');
+    return refuse('action-missing', 'its JSON object has no "action" that is a string');
   }
 
   if (action === 'no_change') {
-    if (!keysAllowed(withSplit(withIdleWork(late ? RBW_LATE_FINAL_KEYS : RBW_NO_CHANGE_KEYS)), ['queries', 'shows', ...(foldsAllowed ? ['folded'] : [])])) {
-      refuse(tolerant ? 'conflicting-fields' : 'unsupported-keys',
-        'Memory Review Read-Before-Write "no_change" contains unsupported keys');
-    }
+    refuseForeign(foreignKeys(withSplit(withIdleWork(late ? RBW_LATE_FINAL_KEYS : RBW_NO_CHANGE_KEYS)),
+      ['queries', 'shows', ...(foldsAllowed ? ['folded'] : [])]));
     if (parsed.updates !== undefined && (!Array.isArray(parsed.updates) || parsed.updates.length !== 0)) {
-      refuse('conflicting-fields', 'Memory Review Read-Before-Write "no_change" cannot include updates');
+      refuse('conflicting-fields', 'a "no_change" does not take "updates"; send a "plan" to write');
     }
     const handoff = parseRbwHandoff(parsed.handoff);
     return {
@@ -1481,32 +1503,29 @@ export function parseReadBeforeWriteStep(
 
   if (action === 'lookup') {
     const treesAllowed = options.tree === true && !late;
-    if (!keysAllowed(late ? RBW_LATE_LOOKUP_KEYS : treesAllowed ? RBW_TREE_LOOKUP_KEYS : RBW_LOOKUP_KEYS,
-      ['updates', ...(foldsAllowed ? ['folded'] : [])])) {
-      refuse(tolerant ? 'conflicting-fields' : 'unsupported-keys',
-        'Memory Review Read-Before-Write "lookup" contains unsupported keys');
-    }
+    refuseForeign(foreignKeys(late ? RBW_LATE_LOOKUP_KEYS : treesAllowed ? RBW_TREE_LOOKUP_KEYS : RBW_LOOKUP_KEYS,
+      ['updates', ...(foldsAllowed ? ['folded'] : [])]));
     const queries: Array<{ text: string; type?: 'timeline' }> = [];
     if (parsed.queries !== undefined) {
       if (!Array.isArray(parsed.queries)) {
-        refuse('field-invalid', 'Memory Review Read-Before-Write "queries" must be an array');
+        refuse('field-invalid', '"queries" must be an array', 'queries:type');
       }
       for (const [index, item] of (parsed.queries as unknown[]).entries()) {
         if (!isPlainObject(item) || (!tolerant && !hasOnlyKeys(item, RBW_QUERY_ITEM_KEYS))) {
-          refuse('field-invalid', 'Memory Review Read-Before-Write query entry must be {"text":"..."}', `queries[${index}]:type`);
+          refuse('field-invalid', `queries[${index}] must be {"text":"..."}`, `queries[${index}]:type`);
         }
         const entry = item as Record<string, unknown>;
         if (typeof entry.text !== 'string' || !entry.text.trim()) {
-          refuse('field-invalid', 'Memory Review Read-Before-Write query entry requires non-empty "text"', `queries[${index}].text:type`);
+          refuse('field-invalid', `queries[${index}].text must be a non-empty string`, `queries[${index}].text:type`);
         }
         const text = (entry.text as string).trim();
         if (text.length > MAX_RBW_QUERY_CHARS) {
-          refuse('field-invalid', `Memory Review Read-Before-Write query exceeds ${MAX_RBW_QUERY_CHARS} chars`,
+          refuse('field-invalid', sizeFault(`queries[${index}].text`, text.length, MAX_RBW_QUERY_CHARS, 'characters'),
             fieldOver(`queries[${index}].text`, text.length, MAX_RBW_QUERY_CHARS));
         }
         // `"type": "timeline"` searches the timeline records alone; any other type is refused.
         if (entry.type !== undefined && entry.type !== null && entry.type !== 'timeline') {
-          refuse('field-invalid', 'Memory Review Read-Before-Write query "type" may only be "timeline"', `queries[${index}].type:type`);
+          refuse('field-invalid', `queries[${index}].type may only be "timeline"`, `queries[${index}].type:type`);
         }
         queries.push({ text, ...(entry.type === 'timeline' ? { type: 'timeline' as const } : {}) });
       }
@@ -1514,18 +1533,15 @@ export function parseReadBeforeWriteStep(
     const shows: string[] = [];
     if (parsed.shows !== undefined) {
       if (!Array.isArray(parsed.shows)) {
-        refuse('field-invalid', 'Memory Review Read-Before-Write "shows" must be an array of concept IDs');
+        refuse('field-invalid', '"shows" must be an array of page IDs', 'shows:type');
       }
-      for (const id of parsed.shows as unknown[]) {
+      for (const [index, id] of (parsed.shows as unknown[]).entries()) {
         if (typeof id !== 'string' || !id.trim()) {
-          refuse('field-invalid', 'Memory Review Read-Before-Write show entry must be a non-empty concept ID');
+          refuse('field-invalid', `shows[${index}] must be a page ID`, `shows[${index}]:type`);
         }
         const trimmed = (id as string).trim();
-        if (trimmed === 'dna' || trimmed.startsWith('dna/')) {
-          refuse('path-refused', 'Refused direct read/edit of protected DNA via lookup', 'shows-dna');
-        }
         if (!writableMemoryId.test(trimmed)) {
-          refuse('path-refused', `Memory Review Read-Before-Write show requires canonical core/ or notes/ concept ID (got "${trimmed}")`,
+          refuse('path-refused', idFault(`shows[${index}]`, trimmed),
             `shows-${refusedIdShape(trimmed)}`);
         }
         shows.push(trimmed);
@@ -1535,16 +1551,16 @@ export function parseReadBeforeWriteStep(
     const source: string[] = [];
     if (late && parsed.source !== undefined) {
       if (!Array.isArray(parsed.source)) {
-        refuse('field-invalid', 'Memory Review Read-Before-Write "source" must be an array of refs', 'source:type');
+        refuse('field-invalid', '"source" must be an array of refs', 'source:type');
       }
       const refs = parsed.source as unknown[];
       if (refs.length > MAX_RBW_SOURCE_REFS) {
-        refuse('field-invalid', `Memory Review Read-Before-Write supports at most ${MAX_RBW_SOURCE_REFS} source refs in one lookup`,
+        refuse('field-invalid', sizeFault('"source"', refs.length, MAX_RBW_SOURCE_REFS, 'refs'),
           fieldOver('source', refs.length, MAX_RBW_SOURCE_REFS));
       }
       for (const [index, ref] of refs.entries()) {
         if (typeof ref !== 'string' || !SOURCE_REF_RE.test(ref)) {
-          refuse('field-invalid', 'Memory Review Read-Before-Write source entry must be a ref as the source gave it', `source[${index}]:type`);
+          refuse('field-invalid', `source[${index}] must be a ref copied as the source gives it`, `source[${index}]:type`);
         }
         source.push(ref as string);
       }
@@ -1553,33 +1569,33 @@ export function parseReadBeforeWriteStep(
     const trees: ReadBeforeWriteTreeRequest[] = [];
     if (treesAllowed && parsed.tree !== undefined && parsed.tree !== null) {
       if (!Array.isArray(parsed.tree)) {
-        refuse('field-invalid', 'Memory Review Read-Before-Write "tree" must be an array of {"path","depth"}', 'tree:type');
+        refuse('field-invalid', '"tree" must be an array of {"path","depth"}', 'tree:type');
       }
       const raw = parsed.tree as unknown[];
       if (raw.length > MAX_RBW_TREES) {
-        refuse('field-invalid', `Memory Review Read-Before-Write supports at most ${MAX_RBW_TREES} trees in one lookup`,
+        refuse('field-invalid', sizeFault('"tree"', raw.length, MAX_RBW_TREES, 'entries'),
           fieldOver('tree', raw.length, MAX_RBW_TREES));
       }
       for (const [index, item] of raw.entries()) {
         if (!isPlainObject(item) || (!tolerant && !hasOnlyKeys(item, RBW_TREE_ITEM_KEYS))) {
-          refuse('field-invalid', 'Memory Review Read-Before-Write tree entry must be {"path":"notes/...","depth":N}', `tree[${index}]:type`);
+          refuse('field-invalid', `tree[${index}] must be {"path":"notes/...","depth":N}`, `tree[${index}]:type`);
         }
         const entry = item as Record<string, unknown>;
         const path = typeof entry.path === 'string' ? entry.path.trim() : '';
         if (!TREE_PATH_RE.test(path)) {
-          refuse('path-refused', 'Memory Review Read-Before-Write tree "path" must be core, notes or a canonical branch of either',
+          refuse('path-refused', `tree[${index}].path ${quotedId(path)} must be core, notes or a branch of either`,
             `tree-${path === '' ? 'shape' : refusedIdShape(path)}`);
         }
         const depth = entry.depth === undefined || entry.depth === null ? DEFAULT_RBW_TREE_DEPTH : entry.depth;
         if (typeof depth !== 'number' || !Number.isSafeInteger(depth) || depth < 1 || depth > MAX_RBW_TREE_DEPTH) {
-          refuse('field-invalid', `Memory Review Read-Before-Write tree "depth" must be an integer from 1 to ${MAX_RBW_TREE_DEPTH}`,
+          refuse('field-invalid', `tree[${index}].depth must be a whole number from 1 to ${MAX_RBW_TREE_DEPTH}`,
             `tree[${index}].depth:type`);
         }
         trees.push({ path, depth: depth as number });
       }
     }
     if (queries.length === 0 && shows.length === 0 && source.length === 0 && trees.length === 0) {
-      refuse('lookup-empty', 'Memory Review Read-Before-Write "lookup" requires at least one query or show');
+      refuse('lookup-empty', 'the lookup asks for no query and no show');
     }
     return {
       action: 'lookup',
@@ -1593,20 +1609,14 @@ export function parseReadBeforeWriteStep(
   }
 
   if (action === 'plan') {
-    if (!keysAllowed(withSplit(withIdleWork(late ? RBW_LATE_FINAL_KEYS : foldsAllowed ? RBW_FOLD_PLAN_KEYS : RBW_PLAN_KEYS)), ['queries', 'shows'])) {
-      refuse(tolerant ? 'conflicting-fields' : 'unsupported-keys',
-        'Memory Review Read-Before-Write "plan" contains unsupported keys');
-    }
+    refuseForeign(foreignKeys(withSplit(withIdleWork(late ? RBW_LATE_FINAL_KEYS : foldsAllowed ? RBW_FOLD_PLAN_KEYS : RBW_PLAN_KEYS)),
+      ['queries', 'shows']));
     if (!Array.isArray(parsed.updates)) {
-      refuse('field-invalid', 'Memory Review Read-Before-Write "plan" requires an "updates" array');
+      refuse('field-invalid', 'a "plan" needs an "updates" array', 'updates:type');
     }
     const rawUpdates = parsed.updates as unknown[];
     if (rawUpdates.length > maxPlanUpdates) {
-      refuse('too-many-updates',
-        maxPlanUpdates === 1
-          ? 'Expected updates list with at most one concept per review (multi-note atomic updates are not supported in this slice)'
-          : `Expected updates list with at most ${maxPlanUpdates} independent concepts per review`,
-      );
+      refuse('too-many-updates', sizeFault('"updates"', rawUpdates.length, maxPlanUpdates, 'entries'));
     }
     const updates: ReadBeforeWriteUpdate[] = [];
     const deletes: ReadBeforeWriteDelete[] = [];
@@ -1616,76 +1626,75 @@ export function parseReadBeforeWriteStep(
         : deletesAllowed ? RBW_DELETE_UPDATE_ITEM_KEYS : movesAllowed ? RBW_MOVE_UPDATE_ITEM_KEYS : RBW_UPDATE_ITEM_KEYS;
     for (const [updateIndex, raw] of rawUpdates.entries()) {
       if (!isPlainObject(raw) || (!tolerant && !hasOnlyKeys(raw, itemKeys))) {
-        refuse('field-invalid', 'Memory Review Read-Before-Write update entry must be an object with supported fields only');
+        refuse('field-invalid', !isPlainObject(raw) ? `updates[${updateIndex}] must be an object`
+          : `updates[${updateIndex}] does not take ${Object.keys(raw).filter((k) => !itemKeys.has(k)).slice(0, 8).map(quotedId).join(', ')}`,
+        `updates[${updateIndex}]:type`);
       }
       const item = raw as Record<string, unknown>;
       if (typeof item.path !== 'string' || !item.path.trim()) {
-        refuse('field-invalid', 'Memory Review Read-Before-Write update entry requires a non-empty string "path"');
+        refuse('field-invalid', `updates[${updateIndex}].path must be a page ID`, `updates[${updateIndex}].path:type`);
       }
       const path = (item.path as string).trim();
-      if (path === 'dna' || path.startsWith('dna/')) {
-        refuse('path-refused', 'Refused direct review edit to protected DNA', 'path-dna');
-      }
       if (!writableMemoryId.test(path)) {
-        refuse('path-refused', 'Expected a writable extensionless memory ID and nonempty body', `path-${refusedIdShape(path)}`);
+        refuse('path-refused', idFault(`updates[${updateIndex}].path`, path), `path-${refusedIdShape(path)}`);
       }
       if (item.mode === 'delete' && deletesAllowed) {
         if (movesAllowed && carries(item.destination)) {
-          refuse('conflicting-fields', `Memory Review delete of "${path}" cannot name "destination" (only a move does)`);
+          refuse('conflicting-fields', `the delete of ${path} names "destination", which only a move does`);
         }
         deletes.push(parseRbwDelete(item, path, updateIndex));
         continue;
       }
       if (item.mode === 'move' && movesAllowed) {
         if (deletesAllowed && carries(item.replacedBy)) {
-          refuse('conflicting-fields', `Memory Review move of "${path}" cannot name "replacedBy" (only a delete does)`);
+          refuse('conflicting-fields', `the move of ${path} names "replacedBy", which only a delete does`);
         }
         moves.push(parseRbwMove(item, path, updateIndex));
         continue;
       }
       if (item.mode !== 'create' && item.mode !== 'update') {
         const modes = ['"create"', '"update"', ...(deletesAllowed ? ['"delete"'] : []), ...(movesAllowed ? ['"move"'] : [])];
-        refuse('mode-unsupported', deletesAllowed || movesAllowed
-          ? `Unsupported update mode "${String(item.mode)}" (only ${modes.slice(0, -1).join(', ')} and ${modes.at(-1)} are supported)`
-          : `Unsupported update mode "${String(item.mode)}" (only "create" and "update" are supported; no delete/reorganize)`);
+        refuse('mode-unsupported', `the update of ${path} has "mode" ${quotedId(String(item.mode))}; this pass takes ${modes.join(', ')}`);
       }
       if (deletesAllowed && carries(item.replacedBy)) {
-        refuse('conflicting-fields', `Memory Review ${String(item.mode)} for "${path}" cannot name "replacedBy" (only a delete does)`);
+        refuse('conflicting-fields', `the ${String(item.mode)} of ${path} names "replacedBy", which only a delete does`);
       }
       if (movesAllowed && carries(item.destination)) {
-        refuse('conflicting-fields', `Memory Review ${String(item.mode)} for "${path}" cannot name "destination" (only a move does)`);
+        refuse('conflicting-fields', `the ${String(item.mode)} of ${path} names "destination", which only a move does`);
       }
       const mode = item.mode as 'create' | 'update';
-      if (typeof item.content !== 'string' || !item.content.trim()) {
-        refuse('content-invalid', `Memory Review update for "${path}" requires a non-empty string "content" (delete is not supported)`);
+      const patch = item.patch === undefined || item.patch === null ? undefined : parseRbwPatch(item, path, mode);
+      if (!patch && (typeof item.content !== 'string' || !item.content.trim())) {
+        refuse('content-invalid', `the ${mode} of ${path} needs a non-empty "content"${mode === 'update' ? ' or a "patch"' : ''}`);
       }
-      const content = item.content as string;
-      if (Buffer.byteLength(content, 'utf8') > MAX_RBW_UPDATE_BYTES) {
-        refuse('content-invalid', `Memory Review update for "${path}" exceeds maximum content size`);
+      const content = patch ? '' : item.content as string;
+      const bytes = Buffer.byteLength(content, 'utf8');
+      if (bytes > MAX_RBW_UPDATE_BYTES) {
+        refuse('content-invalid', sizeFault(`the "content" of ${path}`, bytes, MAX_RBW_UPDATE_BYTES, 'bytes'));
       }
       let baseSha256: string | undefined;
       if (item.baseSha256 !== undefined) {
         if (typeof item.baseSha256 !== 'string') {
-          refuse('base-invalid', `Memory Review update for "${path}" has non-string "baseSha256"`);
+          refuse('base-invalid', `the "baseSha256" of ${path} must be a string`);
         }
         const trimmedBase = (item.baseSha256 as string).trim();
         if (mode === 'create') {
           if (trimmedBase !== 'absent') {
-            refuse('base-invalid', `Create update for "${path}" requires baseSha256 "absent" when specified`);
+            refuse('base-invalid', `the "baseSha256" of ${path} must be "absent" for a create`);
           }
         } else if (!SHA256_HEX_RE.test(trimmedBase)) {
-          refuse('base-invalid', `Update for "${path}" requires a 64-hex lowercase baseSha256 when specified`);
+          refuse('base-invalid', `the "baseSha256" of ${path} must be the 64-hex lowercase sha256 that "shows" returned`);
         }
         baseSha256 = trimmedBase;
       }
       let rationale: string | undefined;
       if (item.rationale !== undefined) {
         if (typeof item.rationale !== 'string') {
-          refuse('field-invalid', `Memory Review update for "${path}" has non-string "rationale"`);
+          refuse('field-invalid', `the "rationale" of ${path} must be a string`, `updates[${updateIndex}].rationale:type`);
         }
         const trimmedRationale = (item.rationale as string).trim();
         if (trimmedRationale.length > MAX_RBW_RATIONALE_CHARS) {
-          refuse('field-invalid', `Memory Review update rationale exceeds ${MAX_RBW_RATIONALE_CHARS} chars`,
+          refuse('field-invalid', sizeFault(`the "rationale" of ${path}`, trimmedRationale.length, MAX_RBW_RATIONALE_CHARS, 'characters'),
             fieldOver(`updates[${updateIndex}].rationale`, trimmedRationale.length, MAX_RBW_RATIONALE_CHARS));
         }
         rationale = trimmedRationale;
@@ -1696,11 +1705,14 @@ export function parseReadBeforeWriteStep(
         const field = `updates[${updateIndex}].evidence`;
         if (!Array.isArray(item.evidence) || item.evidence.length === 0 ||
             !(item.evidence as unknown[]).every((row) => Number.isSafeInteger(row) && (row as number) >= 0)) {
-          refuse('field-invalid', 'Memory Review Read-Before-Write update "evidence" must be a non-empty array of row sequence numbers', `${field}:type`);
+          refuse('field-invalid', `the "evidence" of ${path} must be a non-empty array of message numbers`, `${field}:type`);
         }
         const rows = item.evidence as number[];
         if (rows.length > MAX_RBW_EVIDENCE_ROWS) {
-          refuse('field-invalid', `Memory Review Read-Before-Write update "evidence" names more than ${MAX_RBW_EVIDENCE_ROWS} rows`,
+          refuse('field-invalid', `${sizeFault(`the "evidence" of ${path}`, rows.length, MAX_RBW_EVIDENCE_ROWS, 'rows')}. Do not shorten ` +
+            'the list to fit it: for each conclusion name only the rows it directly rests on, and give conclusions on separate subjects ' +
+            'separate updates, one for each page. If one conclusion needs more rows than that, leave it out, say so in the Open part of ' +
+            '"handoff", and add "incomplete": true',
             fieldOver(field, rows.length, MAX_RBW_EVIDENCE_ROWS));
         }
         evidence = [...new Set(rows)];
@@ -1710,6 +1722,7 @@ export function parseReadBeforeWriteStep(
         mode,
         ...(baseSha256 !== undefined ? { baseSha256 } : {}),
         content,
+        ...(patch ? { patch } : {}),
         ...(rationale !== undefined ? { rationale } : {}),
         ...(evidence !== undefined ? { evidence } : {}),
       });
@@ -1722,24 +1735,24 @@ export function parseReadBeforeWriteStep(
       const moved = new Set<string>();
       for (const d of deletes) {
         if (touched.has(d.path) || deleted.has(d.path)) {
-          refuse('conflicting-fields', `Memory Review plan names "${d.path}" more than once`);
+          refuse('conflicting-fields', `the plan names ${d.path} more than once`);
         }
         deleted.add(d.path);
       }
       for (const m of moves) {
         for (const id of [m.path, m.destination]) {
           if (touched.has(id) || deleted.has(id) || moved.has(id)) {
-            refuse('conflicting-fields', `Memory Review plan names "${id}" more than once`);
+            refuse('conflicting-fields', `the plan names ${id} more than once`);
           }
           moved.add(id);
         }
       }
       for (const d of deletes) {
         if (d.replacedBy !== undefined && deleted.has(d.replacedBy)) {
-          refuse('conflicting-fields', `Memory Review delete of "${d.path}" is replaced by "${d.replacedBy}", which the plan also deletes`);
+          refuse('conflicting-fields', `the delete of ${d.path} is replaced by ${d.replacedBy}, which the plan also deletes`);
         }
         if (d.replacedBy !== undefined && moved.has(d.replacedBy)) {
-          refuse('conflicting-fields', `Memory Review delete of "${d.path}" is replaced by "${d.replacedBy}", which the plan also moves`);
+          refuse('conflicting-fields', `the delete of ${d.path} is replaced by ${d.replacedBy}, which the plan also moves`);
         }
       }
     }
@@ -1763,41 +1776,58 @@ export function parseReadBeforeWriteStep(
   }
 
   return refuse('action-unsupported',
-    `Unsupported Memory Review Read-Before-Write action "${action}" (expected "no_change", "lookup", or "plan")`,
+    `its "action" is ${quotedId(action)}; it must be "no_change", "lookup" or "plan"`,
   );
+}
+
+/** The `"patch"` of an update: a non-empty list of {"old","new"} strings, in place of "content". */
+function parseRbwPatch(item: Record<string, unknown>, path: string, mode: 'create' | 'update'): Array<{ old: string; new: string }> {
+  if (mode !== 'update') refuse('conflicting-fields', `the create of ${path} names "patch", which only an update does`);
+  if (carries(item.content)) refuse('conflicting-fields', `the update of ${path} has both "content" and "patch"; send one of them`);
+  const raw = item.patch;
+  if (!Array.isArray(raw) || raw.length === 0) {
+    return refuse('content-invalid', `the "patch" of ${path} must be a non-empty array of {"old":"...","new":"..."}`);
+  }
+  return (raw as unknown[]).map((entry, index) => {
+    const edit = isPlainObject(entry) ? entry : {};
+    if (typeof edit.old !== 'string' || edit.old === '' || typeof edit.new !== 'string' || edit.old === edit.new) {
+      return refuse('content-invalid', `patch[${index}] of ${path} must be {"old":"<text of the page>","new":"<other text>"}`);
+    }
+    return { old: edit.old, new: edit.new };
+  });
 }
 
 /** One `"mode": "delete"` entry of an idle plan, already known to name a writable path. */
 function parseRbwDelete(item: Record<string, unknown>, path: string, index: number): ReadBeforeWriteDelete {
   if (!deletableNoteId(path)) {
-    refuse('path-refused', `Memory Review may delete only a notes/ page outside notes/timeline/`, 'path-delete-scope');
+    refuse('path-refused', `the delete of ${path} is refused: only a notes/ page outside notes/timeline/ may be deleted`, 'path-delete-scope');
   }
   if (carries(item.content)) {
-    refuse('content-invalid', `Memory Review delete of "${path}" carries no "content"`);
+    refuse('content-invalid', `the delete of ${path} must carry no "content"`);
   }
   if (typeof item.baseSha256 !== 'string' || !SHA256_HEX_RE.test(item.baseSha256.trim())) {
-    refuse('base-invalid', `Delete of "${path}" requires the 64-hex lowercase baseSha256 this pass read`);
+    refuse('base-invalid', `the delete of ${path} needs the "baseSha256" that "shows" returned in this pass`);
   }
   const baseSha256 = (item.baseSha256 as string).trim();
   let replacedBy: string | undefined;
   if (item.replacedBy !== undefined && item.replacedBy !== null) {
     if (typeof item.replacedBy !== 'string') {
-      refuse('field-invalid', `Memory Review delete of "${path}" has non-string "replacedBy"`, `updates[${index}].replacedBy:type`);
+      refuse('field-invalid', `the "replacedBy" of ${path} must be a page ID`, `updates[${index}].replacedBy:type`);
     }
     replacedBy = (item.replacedBy as string).trim();
     if (!deletableNoteId(replacedBy) || replacedBy === path) {
-      refuse('path-refused', `Memory Review delete of "${path}" must be replaced by another notes/ page outside notes/timeline/`,
+      refuse('path-refused', `the "replacedBy" of ${path} is ${quotedId(replacedBy)}: it must be another notes/ page outside notes/timeline/`,
         writableMemoryId.test(replacedBy) ? 'replacedBy-delete-scope' : `replacedBy-${refusedIdShape(replacedBy)}`);
     }
   }
   let rationale: string | undefined;
   if (item.rationale !== undefined) {
     if (typeof item.rationale !== 'string') {
-      refuse('field-invalid', `Memory Review delete of "${path}" has non-string "rationale"`);
+      refuse('field-invalid', `the "rationale" of ${path} must be a string`);
     }
     rationale = (item.rationale as string).trim();
     if (rationale.length > MAX_RBW_RATIONALE_CHARS) {
-      refuse('field-invalid', `Memory Review update rationale exceeds ${MAX_RBW_RATIONALE_CHARS} chars`,
+      refuse('field-invalid', sizeFault(`the "rationale" of ${path}`, rationale.length, MAX_RBW_RATIONALE_CHARS, 'characters'),
         fieldOver(`updates[${index}].rationale`, rationale.length, MAX_RBW_RATIONALE_CHARS));
     }
   }
@@ -1810,23 +1840,23 @@ function parseRbwDelete(item: Record<string, unknown>, path: string, index: numb
  */
 function parseRbwFolded(raw: unknown, named: ReadonlySet<string>): string[] {
   if (raw === undefined || raw === null) return [];
-  if (!Array.isArray(raw)) refuse('field-invalid', 'Memory Review "folded" must be an array of timeline page IDs', 'folded:type');
+  if (!Array.isArray(raw)) refuse('field-invalid', '"folded" must be an array of timeline page IDs', 'folded:type');
   const items = raw as unknown[];
   if (items.length > MAX_IDLE_REVIEW_FOLDED) {
-    refuse('field-invalid', `Memory Review "folded" lists more than ${MAX_IDLE_REVIEW_FOLDED} timeline pages`,
+    refuse('field-invalid', sizeFault('"folded"', items.length, MAX_IDLE_REVIEW_FOLDED, 'pages'),
       fieldOver('folded', items.length, MAX_IDLE_REVIEW_FOLDED));
   }
   const out: string[] = [];
   for (const [index, item] of items.entries()) {
     if (typeof item !== 'string' || !item.trim()) {
-      refuse('field-invalid', 'Memory Review "folded" entries must be non-empty strings', `folded[${index}]:type`);
+      refuse('field-invalid', `folded[${index}] must be a timeline page ID`, `folded[${index}]:type`);
     }
     const id = (item as string).trim();
     if (!foldableTimelineId(id)) {
-      refuse('path-refused', 'Memory Review may fold only notes/timeline/ pages',
+      refuse('path-refused', `folded[${index}] ${quotedId(id)} is not a notes/timeline/ page`,
         writableMemoryId.test(id) ? 'folded-fold-scope' : `folded-${refusedIdShape(id)}`);
     }
-    if (out.includes(id) || named.has(id)) refuse('conflicting-fields', `Memory Review plan names "${id}" more than once`);
+    if (out.includes(id) || named.has(id)) refuse('conflicting-fields', `the plan names ${id} more than once`);
     out.push(id);
   }
   return out;
@@ -1835,31 +1865,31 @@ function parseRbwFolded(raw: unknown, named: ReadonlySet<string>): string[] {
 /** One `"mode": "move"` entry of an idle plan, already known to name a writable path. */
 function parseRbwMove(item: Record<string, unknown>, path: string, index: number): ReadBeforeWriteMove {
   if (!deletableNoteId(path)) {
-    refuse('path-refused', `Memory Review may move only a notes/ page outside notes/timeline/`, 'path-move-scope');
+    refuse('path-refused', `the move of ${path} is refused: only a notes/ page outside notes/timeline/ may be moved`, 'path-move-scope');
   }
   if (carries(item.content)) {
-    refuse('content-invalid', `Memory Review move of "${path}" carries no "content"`);
+    refuse('content-invalid', `the move of ${path} must carry no "content"`);
   }
   if (typeof item.baseSha256 !== 'string' || !SHA256_HEX_RE.test(item.baseSha256.trim())) {
-    refuse('base-invalid', `Move of "${path}" requires the 64-hex lowercase baseSha256 this pass read`);
+    refuse('base-invalid', `the move of ${path} needs the "baseSha256" that "shows" returned in this pass`);
   }
   const baseSha256 = (item.baseSha256 as string).trim();
   if (typeof item.destination !== 'string' || !item.destination.trim()) {
-    refuse('field-invalid', `Memory Review move of "${path}" requires a string "destination"`, `updates[${index}].destination:type`);
+    refuse('field-invalid', `the move of ${path} needs a "destination"`, `updates[${index}].destination:type`);
   }
   const destination = (item.destination as string).trim();
   if (!deletableNoteId(destination) || destination === path) {
-    refuse('path-refused', `Memory Review move of "${path}" must name another notes/ page outside notes/timeline/ as "destination"`,
+    refuse('path-refused', `the "destination" of ${path} is ${quotedId(destination)}: it must be another notes/ page outside notes/timeline/`,
       writableMemoryId.test(destination) ? 'destination-move-scope' : `destination-${refusedIdShape(destination)}`);
   }
   let rationale: string | undefined;
   if (item.rationale !== undefined) {
     if (typeof item.rationale !== 'string') {
-      refuse('field-invalid', `Memory Review move of "${path}" has non-string "rationale"`);
+      refuse('field-invalid', `the "rationale" of ${path} must be a string`);
     }
     rationale = (item.rationale as string).trim();
     if (rationale.length > MAX_RBW_RATIONALE_CHARS) {
-      refuse('field-invalid', `Memory Review update rationale exceeds ${MAX_RBW_RATIONALE_CHARS} chars`,
+      refuse('field-invalid', sizeFault(`the "rationale" of ${path}`, rationale.length, MAX_RBW_RATIONALE_CHARS, 'characters'),
         fieldOver(`updates[${index}].rationale`, rationale.length, MAX_RBW_RATIONALE_CHARS));
     }
   }
@@ -3284,12 +3314,6 @@ export function reviewTreeAnswer(request: ReadBeforeWriteTreeRequest, listing: R
   };
 }
 
-/** The correction for an idle split fault (prompts.corrections.why.plan-split-*). */
-function splitCorrectionText(code: string, fault: string | undefined, p: ReviewPrompts): string {
-  return p.text('corrections.frame', { code, why: p.text(`corrections.why.${code}`, { fault: fault ?? '' }) });
-}
-
-/** Host scope lines appended to the native (non-itinerary) protocol. Recipe key: prompts.planScope. */
 /**
  * nativeReview.maxNoteBytes: the first notes/ or core/ update of a plan over the limit, as its index; bytes are counted
  * without the fields OKFy adds (note-size.ts). An update of a
@@ -3312,32 +3336,12 @@ export function oversizedNoteUpdate(
   });
 }
 
-/** nativeReview.maxNoteBytes: the correction for a plan with an oversized notes/ or core/ page (prompts.corrections.why.plan-note-too-large). */
-export function nativeNoteTooLargeText(maxNoteBytes: number, p: ReviewPrompts = DEFAULT_REVIEW_PROMPTS): string {
-  const code = 'plan-note-too-large';
-  return p.text('corrections.frame', { code, why: p.text(`corrections.why.${code}`, { maxNoteBytes }) });
-}
-
+/** Host scope lines appended to the native (non-itinerary) protocol. Recipe key: prompts.planScope. */
 export const nativePlanScopeLines = (maxUpdates: number, p: ReviewPrompts = DEFAULT_REVIEW_PROMPTS): readonly string[] =>
   p.paragraphs('planScope', { maxUpdates });
 
 /** The scope lines of an ordinary pass (an idle pass with its own plan size: nativePlanScopeLines). */
 export const NATIVE_PLAN_SCOPE_LINES: readonly string[] = nativePlanScopeLines(MAX_NATIVE_PLAN_UPDATES);
-
-/** The correction for a plan whose page structure the Host refuses (prompts.corrections.why.<code>). */
-export function nativeStructureCorrectionText(code: 'plan-continuation-page' | 'plan-note-unlinked', p: ReviewPrompts = DEFAULT_REVIEW_PROMPTS): string {
-  return p.text('corrections.frame', { code, why: p.text(`corrections.why.${code}`) });
-}
-
-/**
- * The correction for a plan that writes a Host timeline page or its type (prompts.corrections.why.plan-timeline-reserved).
- * `canReplace`: this pass may delete, so it can replace a page that was given the type by mistake.
- */
-export function timelineReservedCorrectionText(canReplace: boolean, p: ReviewPrompts = DEFAULT_REVIEW_PROMPTS): string {
-  const code = 'plan-timeline-reserved';
-  const misclassified = p.text(canReplace ? 'corrections.timelineMisclassifiedReplace' : 'corrections.timelineMisclassifiedKeep');
-  return p.text('corrections.frame', { code, why: p.text(`corrections.why.${code}`, { misclassified }) });
-}
 
 /** Fixed lowercase detail for `plan-scope-refused` (no concept IDs or body content). */
 export type PlanScopeRefusalDetail =
@@ -3354,7 +3358,9 @@ export type PlanScopeRefusalDetail =
   | 'continuation-page'
   | 'note-unlinked'
   | 'frontmatter-date'
-  | 'timeline-reserved';
+  | 'timeline-reserved'
+  | 'patch-refused'
+  | 'update-drops-text';
 
 /**
  * Native plan scope: between one and MAX_NATIVE_PLAN_UPDATES updates, each to
@@ -3371,28 +3377,31 @@ function nativePlanScopeRefusal(
   confirmedCore?: () => readonly string[],
   maxUpdates = MAX_NATIVE_PLAN_UPDATES,
   deleteCount = 0,
-): { detail: Exclude<PlanScopeRefusalDetail, 'create-target-exists' | 'note-too-large' | 'split-missing' | 'split-unsafe' | 'split-unsupported' | 'continuation-page' | 'note-unlinked' | 'frontmatter-date' | 'timeline-reserved'>; reason: string } | null {
+): { detail: PlanScopeRefusalDetail; reason: string; refusal: Omit<ReviewRefusal, 'code'> } | null {
   // An idle plan's deletes count toward its size like its updates.
   if (updates.length + deleteCount < 1 || updates.length + deleteCount > maxUpdates) {
     return {
       detail: 'update-count',
       reason: `Native Review requires between one and ${maxUpdates} notes/ or core/ updates`,
+      refusal: { key: 'plan-update-count', vars: { got: updates.length + deleteCount, limit: maxUpdates } },
     };
   }
   const dna = dnaText.trim();
   const paths = new Set<string>();
-  const bodies = new Set<string>();
+  const bodies = new Map<string, string>();
   for (const { path, content } of updates) {
     if (!writableMemoryId.test(path) || !(path.startsWith('notes/') || path.startsWith('core/'))) {
       return {
         detail: 'path-outside-scope',
         reason: 'Native Review requires notes/ or core/ updates only',
+        refusal: { why: idFault('an update "path"', path) },
       };
     }
     if (paths.has(path)) {
       return {
         detail: 'duplicate-path',
         reason: `Native Review refused plan: more than one update targets ${path}`,
+        refusal: { key: 'plan-duplicate-path', vars: { page: path } },
       };
     }
     paths.add(path);
@@ -3401,13 +3410,15 @@ function nativePlanScopeRefusal(
       return {
         detail: 'duplicate-body',
         reason: 'Native Review refused plan: two updates carry the same body',
+        refusal: { key: 'plan-duplicate-body', vars: { page: path, other: bodies.get(body)! } },
       };
     }
-    bodies.add(body);
+    bodies.set(body, path);
     if (path.startsWith('core/') && dna.length > 0 && content.includes(dna)) {
       return {
         detail: 'core-embeds-dna',
         reason: 'Native Review refused core update that embeds protected DNA',
+        refusal: { key: 'plan-core-embeds-dna', vars: { page: path } },
       };
     }
   }
@@ -3416,16 +3427,17 @@ function nativePlanScopeRefusal(
   // active and pending versions. Late plans cannot create core files.
   const creates = updates.filter(u => u.mode === 'create' && u.path.startsWith('core/'));
   if (confirmedCore && creates.length) {
-    const coreBodies = new Set(confirmedCore().map(conceptBody));
+    const coreBodies = new Map(confirmedCore().map((text) => [conceptBody(text), 'a core page']));
     for (const update of updates) {
-      if (update.mode === 'update' && update.path.startsWith('core/')) coreBodies.add(conceptBody(update.content));
+      if (update.mode === 'update' && update.path.startsWith('core/')) coreBodies.set(conceptBody(update.content), update.path);
     }
     for (const create of creates) {
       const body = conceptBody(create.content);
       if (coreBodies.has(body)) {
-        return { detail: 'duplicate-body', reason: 'Native Review refused a repeated core body under a new ID' };
+        return { detail: 'duplicate-body', reason: 'Native Review refused a repeated core body under a new ID',
+          refusal: { key: 'plan-duplicate-body', vars: { page: create.path, other: coreBodies.get(body)! } } };
       }
-      coreBodies.add(body);
+      coreBodies.set(body, create.path);
     }
   }
   return null;
@@ -3447,12 +3459,6 @@ function dnaUnavailableDetail(code: 'missing' | 'link' | 'layout' | 'empty' | 'h
  */
 const READER_TOOL_CALL_CAUSE = READER_CLIENT_TOOL_CALL_CAUSE;
 
-/** The correction "why" for a fixed code (prompts.corrections.why.<code>), or the Host's general one. */
-function correctionWhy(p: ReviewPrompts, code: string, maxUpdates: number): string {
-  const key = `corrections.why.${code}`;
-  return REVIEW_PROMPT_SPECS[key] ? p.text(key, { maxUpdates }) : p.text('corrections.whyOther');
-}
-
 /**
  * The update content format the memory store accepts, for the native
  * protocol: one concept file, Markdown with YAML frontmatter, its `type`
@@ -3473,28 +3479,86 @@ export function nativeContentFormatLine(declaredTypes: readonly string[] | null,
  * by pinned OKFy (ebb8827d, `write_direct`) before anything is written and
  * concerns only the text the resident sent. Every other code (a moved base,
  * a store, ledger or lane condition, an injection finding) is not corrected.
- * Their words: prompts.corrections.writeWhy.<code>.
+ * Their words: prompts.corrections.writeWhy.<code> (writeRefusal).
  */
 const OKFY_CORRECTABLE_WRITE_REFUSALS: ReadonlySet<string> = new Set(REVIEW_WRITE_REFUSAL_CODES);
 
-/** The Host's text for the one corrective round after an explicit OKFy write refusal (fixed sentences and the bundle's declared types only). */
-export function nativeWriteCorrectionText(okfyCode: string, declaredTypes: readonly string[] | null,
-  p: ReviewPrompts = DEFAULT_REVIEW_PROMPTS): string {
+/**
+ * Why the Host refused a reply, in every kind of Review: `code` names the refusal for the log and for the rule that a
+ * cause refused twice ends the pass; the rest is what the model is told (refusalText).
+ */
+export interface ReviewRefusal {
+  code: string;
+  /** The exact fault as a clause (the parser's own message), or absent: the text of `key`. */
+  why?: string;
+  /** prompts.corrections.why.<key>; default: `code`. */
+  key?: string;
+  /** The facts of the text: the page, the field, the numbers. */
+  vars?: PromptVars;
+  /** A rule of the protocol the fault is about. */
+  more?: string;
+}
+
+/** The Host's one answer to a reply it refused (prompts.corrections.frame): the exact fault, and how the pass goes on. */
+export function refusalText(refusal: ReviewRefusal, p: ReviewPrompts = DEFAULT_REVIEW_PROMPTS): string {
+  const why = refusal.why ?? p.text(`corrections.why.${refusal.key ?? refusal.code}`, refusal.vars);
+  return p.text('corrections.frame', { code: refusal.code, why, more: refusal.more ? ` ${refusal.more}` : '' });
+}
+
+/** The refusal of a reply the parser took no decision from. The label carries the parser's fixed word for the fault. */
+export function decisionRefusal(error: ReviewDecisionError, p: ReviewPrompts = DEFAULT_REVIEW_PROMPTS): ReviewRefusal {
+  return {
+    code: `invalid-decision-${error.code}${error.detail ? `/${error.detail}` : ''}`,
+    why: error.message,
+    ...(error.code === 'path-refused' ? { more: p.text('corrections.idRule') } : {}),
+  };
+}
+
+/** The refusal of a page OKFy would not write (OKFY_CORRECTABLE_WRITE_REFUSALS). */
+export function writeRefusal(page: string, okfyCode: string, declaredTypes: readonly string[] | null,
+  p: ReviewPrompts = DEFAULT_REVIEW_PROMPTS): ReviewRefusal {
   const types = reviewConceptTypes(declaredTypes);
-  const why = !OKFY_CORRECTABLE_WRITE_REFUSALS.has(okfyCode) ? p.text('corrections.writeWhyOther')
-    : okfyCode === 'E_UNKNOWN_TYPE' && types.length === 0 ? p.text('corrections.writeWhy.E_UNKNOWN_TYPE_UNDECLARED')
-    : p.text(`corrections.writeWhy.${okfyCode}`, { types: types.join(', ') });
-  const code = `write-refused-${okfyRefusalDetail(okfyCode) ?? 'okfy'}`;
-  return p.text('corrections.write', { code, why, contentFormat: nativeContentFormatLine(declaredTypes, p) });
+  const fault = p.text(`corrections.writeWhy.${okfyCode === 'E_UNKNOWN_TYPE' && types.length === 0 ? 'E_UNKNOWN_TYPE_UNDECLARED' : okfyCode}`,
+    { types: types.join(', ') });
+  return {
+    code: `write-refused-${okfyRefusalDetail(okfyCode) ?? 'okfy'}`,
+    key: 'write-refused',
+    vars: { page, fault },
+    more: nativeContentFormatLine(declaredTypes, p),
+  };
 }
 
 /**
- * nativeReview.compaction: the Host's text for the one corrective round after a plan that rests on page
- * reads a fold removed from this pass (`plan-read-evicted`): fixed sentences and the IDs the plan
- * itself named. Nothing of it was written or credited.
+ * The text a `"patch"` makes of a page: each entry's "old" stands in the page exactly once, and no two of them touch.
+ * Each is looked up in the page as it was, so their order does not matter.
  */
-export function nativeEvictedCorrectionText(evicted: readonly string[], p: ReviewPrompts = DEFAULT_REVIEW_PROMPTS): string {
-  return p.text('corrections.evicted', { count: evicted.length, ids: evicted.join(', ') });
+export function patchedPage(
+  page: string, text: string, patch: NonNullable<ReadBeforeWriteUpdate['patch']>,
+): { text: string } | { refusal: ReviewRefusal } {
+  const refused = (key: string, vars: PromptVars): { refusal: ReviewRefusal } =>
+    ({ refusal: { code: 'plan-patch-refused', key, vars: { page, ...vars } } });
+  const spots: Array<{ index: number; from: number; to: number }> = [];
+  for (const [index, edit] of patch.entries()) {
+    let count = 0;
+    let from = -1;
+    for (let at = text.indexOf(edit.old); at >= 0; at = text.indexOf(edit.old, at + 1)) {
+      if (count++ === 0) from = at;
+    }
+    if (count === 0) return refused('plan-patch-absent', { index });
+    if (count > 1) return refused('plan-patch-repeated', { index, count });
+    spots.push({ index, from, to: from + edit.old.length });
+  }
+  spots.sort((a, b) => a.from - b.from);
+  let out = '';
+  let at = 0;
+  for (const [n, spot] of spots.entries()) {
+    if (spot.from < at) return refused('plan-patch-overlap', { index: spots[n - 1]!.index, other: spot.index });
+    out += text.slice(at, spot.from) + patch[spot.index]!.new;
+    at = spot.to;
+  }
+  out += text.slice(at);
+  const bytes = Buffer.byteLength(out, 'utf8');
+  return bytes > MAX_RBW_UPDATE_BYTES ? refused('plan-patch-size', { bytes, limit: MAX_RBW_UPDATE_BYTES }) : { text: out };
 }
 
 /** The most corrective rounds one pass gets, each for another cause (correctionCause). */
@@ -3509,68 +3573,12 @@ function correctionCause(label: string): string {
   return code === 'candidate-search-required' || code === 'plan-search-required' ? 'search-required' : code;
 }
 
-/** The Host's fixed refusal text for one corrective native round (a code and fixed sentences only). */
-export function nativeCorrectionText(code: string, maxUpdates = MAX_NATIVE_PLAN_UPDATES,
-  p: ReviewPrompts = DEFAULT_REVIEW_PROMPTS): string {
-  return p.text('corrections.frame', { code, why: correctionWhy(p, code, maxUpdates) });
-}
-
-/** nativeReview.v1GapReview: the shapes of a refused concept ID the late correction names (prompts.corrections.lateIdFault.<shape>). */
-const LATE_ID_SHAPES: ReadonlySet<RefusedIdShape> = new Set<RefusedIdShape>(['dna', 'placeholder', 'extension', 'root', 'case', 'shape']);
-
-/**
- * nativeReview.v1GapReview: the Host's fixed answer to a late reply it refused before reading or writing
- * anything for it. `detail` is the parser's own fixed word for a refused ID (field and kind of fault).
- */
-export function lateCorrectionText(code: string, detail: string | undefined, p: ReviewPrompts = DEFAULT_REVIEW_PROMPTS): string {
-  let why = REVIEW_PROMPT_SPECS[`corrections.lateWhy.${code}`] ? p.text(`corrections.lateWhy.${code}`)
-    : correctionWhy(p, code, MAX_NATIVE_PLAN_UPDATES);
-  let rule = '';
-  if (code === 'invalid-decision-path-refused') {
-    const cut = (detail ?? '').indexOf('-');
-    const field = cut > 0 ? detail!.slice(0, cut) : '';
-    const shape = cut > 0 ? detail!.slice(cut + 1) : '';
-    if (LATE_ID_SHAPES.has(shape as RefusedIdShape)) {
-      const fault = p.text(`corrections.lateIdFault.${shape}`);
-      why = field === 'path' ? p.text('corrections.lateIdPath', { fault }) : p.text('corrections.lateIdShows', { fault });
-    }
-    rule = ` ${p.text('gap.idRule')}`;
-  }
-  if (code === 'invalid-decision-field-invalid' && detail) {
-    // The parser's own fixed detail: the field and its numbers, or the word "type". No content.
-    const size = /^([A-Za-z]+(?:\[\d+\])?(?:\.[A-Za-z]+)?):(\d+)>(\d+)$/.exec(detail);
-    const type = /^([A-Za-z]+(?:\[\d+\])?(?:\.[A-Za-z]+)?):type$/.exec(detail);
-    if (size && /^updates\[\d+\]\.evidence$/.test(size[1]!)) {
-      why = p.text('corrections.lateEvidenceOver', { field: size[1]!, got: size[2]!, limit: size[3]! });
-    } else if (size) why = p.text('corrections.lateFieldOver', { field: size[1]!, got: size[2]!, limit: size[3]! });
-    else if (type) why = p.text('corrections.lateFieldType', { field: type[1]! });
-  }
-  return p.text('corrections.late', { code, why, rule });
-}
-
 /** gap-review-5: why a "source" ref was not read (prompts.corrections.sourceRefused.<why>). */
 function lateSourceRefused(why: LateSourceRefusal, p: ReviewPrompts): string {
   return p.text(`corrections.sourceRefused.${why}`);
 }
 
-export type LateEvidenceFault = 'evidence-outside' | 'evidence-required' | 'evidence-unread';
-
-/**
- * gap-review-5: the Host's answer to a late plan it refused for its evidence, before any write. It names
- * the field and the refs of the omitted parts (the Host's own strings); nothing of the plan's content.
- */
-export function lateEvidenceCorrectionText(code: LateEvidenceFault, field: string, refs: readonly string[], p: ReviewPrompts = DEFAULT_REVIEW_PROMPTS): string {
-  const listed = refs.slice(0, MAX_RBW_SOURCE_REFS);
-  const why = code === 'evidence-unread'
-    ? p.text('corrections.evidenceUnread', {
-        field, refs: listed.join(', '),
-        more: refs.length > listed.length ? p.text('corrections.evidenceMore', { count: refs.length - listed.length }) : '',
-      })
-    : code === 'evidence-required'
-      ? p.text('corrections.evidenceRequired', { field })
-      : p.text('corrections.evidenceOutside', { field });
-  return p.text('corrections.evidence', { code, why });
-}
+type LateEvidenceFault = 'evidence-outside' | 'evidence-required' | 'evidence-unread';
 
 /**
  * nativeReview.v1GapReview: what a late pass hands back. A failure with no code of its own gets a fixed
@@ -3879,198 +3887,144 @@ async function runReadBeforeWriteReview(params: {
   // The pass fidelity before the latest round folded in its own.
   let priorFidelity: RoundFidelity | undefined = passFidelity;
 
+  // What the model is told of a failure it can mend by another reply; a failure without one ends the pass.
+  const mending = new WeakMap<MemoryReviewFailure, ReviewRefusal>();
+  const because = (failure: MemoryReviewFailure, refusal: ReviewRefusal): MemoryReviewFailure => {
+    mending.set(failure, refusal);
+    return failure;
+  };
+  // A refusal of one page of a plan, with the fixed code of the pass's own kind. `text`: another key or wording than the code's.
+  const pageRefused = (code: 'plan-target-unread' | 'plan-target-truncated' | 'plan-base-mismatch' | 'plan-read-evicted', page: string,
+                       reason: string, text: Omit<ReviewRefusal, 'code'> = {}, detail?: string): MemoryReviewFailure => because({
+    ok: false,
+    ...(native ? { nativeFailureCode: code, ...(detail ? { nativeFailureDetail: detail } : {}) } : {}),
+    ...lateCode(detail === 'create-base-not-absent' ? 'plan-create-base-not-absent' : code),
+    reason,
+  }, { code, ...text, vars: { page, ...text.vars } });
+  // A plan outside its scope: `detail` is the fixed word of the fault.
+  const scopeRefused = (detail: PlanScopeRefusalDetail, reason: string, refusal: ReviewRefusal): MemoryReviewFailure => because({
+    ok: false,
+    ...(native ? { nativeFailureCode: 'plan-scope-refused' as const, nativeFailureDetail: detail } : {}),
+    ...(!late ? {} : detail === 'create-target-exists' ? lateCode('plan-create-target-exists')
+      : { revalidationCode: detail === 'timeline-reserved' || detail === 'frontmatter-date' ? `late-plan-${detail}`
+        : detail === 'update-drops-text' ? 'late-update-drops-text' : 'late-plan-scope-refused' }),
+    reason,
+  }, refusal);
+  const targetExists = (page: string, reason: string): MemoryReviewFailure =>
+    scopeRefused('create-target-exists', reason, { code: 'plan-scope-refused', key: 'plan-target-exists', vars: { page } });
+
   // Resolve one update's write base against this pass's own reads (and, for
   // core, the confirmed snapshot and disk). Pure apart from one disk digest:
-  // the native plan checks it before the first write, and again below.
-  const resolveBase = (selectedUpdate: ReadBeforeWriteUpdate): { base: string } | MemoryReviewFailure => {
-    let base: string;
-    if (selectedUpdate.path.startsWith('core/')) {
-      const observedCore = currentCore.files.find((f) => f.relativePath === selectedUpdate.path + '.md');
-      const shown = shownById.get(selectedUpdate.path);
-      if (observedCore) {
-        if (selectedUpdate.mode !== 'update') {
-          return {
-            ok: false,
-            ...(native ? { nativeFailureCode: 'plan-scope-refused' as const, nativeFailureDetail: 'create-target-exists' as const } : {}),
-            reason: `Read-before-write refused blind create: ${selectedUpdate.path} already exists (use mode "update")`,
-          };
-        }
-        const diskBase = digest(observedCore.content);
-        // Native: the pack the resident sees renders core without its exact
-        // bytes, so a full replacement must rest on this pass's own complete
-        // read of the confirmed file (the same rule as a native note update).
-        if (native && (!shown || !shown.exists || !shown.sha256)) {
-          return {
-            ok: false,
-            nativeFailureCode: 'plan-target-unread',
-            reason: `Read-before-write required: target core concept ${selectedUpdate.path} must be read via okfy_show before updating`,
-          };
-        }
-        if (native && shown!.truncated) {
-          return {
-            ok: false,
-            nativeFailureCode: 'plan-target-truncated',
-            reason: `Read-before-write refused full replacement of truncated core concept ${selectedUpdate.path}`,
-          };
-        }
-        if (shown && (!shown.exists || shown.truncated || shown.sha256 !== diskBase)) {
-          return {
-            ok: false,
-            ...(native ? { nativeFailureCode: 'plan-base-mismatch' as const } : {}),
-            reason: `Read-before-write refused update: ${selectedUpdate.path} read state does not match confirmed core`,
-          };
-        }
-        if (selectedUpdate.baseSha256 !== undefined && selectedUpdate.baseSha256 !== diskBase) {
-          return {
-            ok: false,
-            ...(native ? { nativeFailureCode: 'plan-base-mismatch' as const } : {}),
-            reason: `Read-before-write base version mismatch for ${selectedUpdate.path}`,
-          };
-        }
-        base = diskBase;
-      } else if (native) {
-        if (selectedUpdate.mode === 'update') {
-          return {
-            ok: false,
-            nativeFailureCode: 'plan-target-unread',
-            reason: `Read-before-write refused update: ${selectedUpdate.path} is not a confirmed core concept`,
-          };
-        }
-        // Native core create: a new always-injected concept needs positive
-        // absence evidence from this pass, not just a missing snapshot entry
-        // (the snapshot omits a core file that embeds DNA). Search is
-        // notes-only and proves nothing about core, so the evidence is the
-        // private exact-ID read answering "not found" plus the file being
-        // absent on disk. A native core create checks the complete core
-        // instead of requiring a full read of unrelated notes. The write
-        // itself is create-only (`expect_sha256: absent`): OKFy refuses it if
-        // the concept exists.
-        if (selectedUpdate.baseSha256 !== undefined && selectedUpdate.baseSha256 !== 'absent') {
-          return {
-            ok: false,
-            nativeFailureCode: 'plan-base-mismatch',
-            nativeFailureDetail: 'create-base-not-absent',
-            reason: `Read-before-write base version mismatch for create of ${selectedUpdate.path}`,
-          };
-        }
-        if (!shown) {
-          return {
-            ok: false,
-            nativeFailureCode: 'plan-target-unread',
-            reason: `Read-before-write required: absence of core concept ${selectedUpdate.path} must be read via okfy_show before creating it`,
-          };
-        }
-        let onDisk: string;
-        try {
-          onDisk = coordinator.store.conceptFileDigest(selectedUpdate.path);
-        } catch (err) {
-          return {
-            ok: false,
-            nativeFailureCode: 'plan-write-preflight-failed',
-            reason: `Read-before-write could not check ${selectedUpdate.path} on disk: ${err instanceof Error ? err.message : String(err)}`,
-          };
-        }
-        if (shown.exists || onDisk !== 'absent') {
-          return {
-            ok: false,
-            nativeFailureCode: 'plan-scope-refused',
-            nativeFailureDetail: 'create-target-exists',
-            reason: `Read-before-write refused blind create: ${selectedUpdate.path} exists in bundle`,
-          };
-        }
-        base = 'absent';
-      } else {
-        if (selectedUpdate.mode !== 'create') {
-          return {
-            ok: false,
-            reason: `Read-before-write refused update: ${selectedUpdate.path} does not exist`,
-          };
-        }
-        if (selectedUpdate.baseSha256 !== undefined && selectedUpdate.baseSha256 !== 'absent') {
-          return {
-            ok: false,
-            reason: `Read-before-write base version mismatch for create of ${selectedUpdate.path}`,
-          };
-        }
-        if (seenQueryHitIds.has(selectedUpdate.path) || shown?.exists === true) {
-          return {
-            ok: false,
-            reason: `Read-before-write refused blind create: ${selectedUpdate.path} exists in bundle`,
-          };
-        }
-        base = 'absent';
+  // the plan is checked with it before the first write, and again below. An update
+  // that carries a patch was made from the page's whole text (resolvePatches), so a read
+  // cut short, or none of a core page (its text is in the pack), is no bar to it.
+  const resolveBase = (update: ReadBeforeWriteUpdate): { base: string } | MemoryReviewFailure => {
+    const { path } = update;
+    const core = path.startsWith('core/');
+    const shown = shownById.get(path);
+    const unread = (reason: string): MemoryReviewFailure => pageRefused('plan-target-unread', path, reason);
+    const observedCore = core ? currentCore.files.find((f) => f.relativePath === `${path}.md`) : undefined;
+    if (update.mode === 'update') {
+      if (core && !observedCore) {
+        return shown && !shown.exists
+          ? pageRefused('plan-target-unread', path, `Read-before-write refused update: ${path} does not exist`, { key: 'plan-target-absent' })
+          : unread(`Read-before-write refused update: ${path} is not a confirmed core concept`);
       }
-    } else {
-      const shown = shownById.get(selectedUpdate.path);
-      if (selectedUpdate.mode === 'update') {
-        if (!shown || !shown.exists || !shown.sha256) {
-          return {
-            ok: false,
-            ...(native ? { nativeFailureCode: 'plan-target-unread' as const } : {}),
-            ...lateCode('plan-target-unread'),
-            reason: `Read-before-write required: target note ${selectedUpdate.path} must be read via okfy_show before updating`,
-          };
-        }
-        if (shown.truncated) {
-          return {
-            ok: false,
-            ...(native ? { nativeFailureCode: 'plan-target-truncated' as const } : {}),
-            ...lateCode('plan-target-truncated'),
-            reason: `Read-before-write refused full replacement of truncated note ${selectedUpdate.path}`,
-          };
-        }
-        if (selectedUpdate.baseSha256 !== undefined && selectedUpdate.baseSha256 !== shown.sha256) {
-          return {
-            ok: false,
-            ...(native ? { nativeFailureCode: 'plan-base-mismatch' as const } : {}),
-            ...lateCode('plan-base-mismatch'),
-            reason: `Read-before-write base version mismatch for ${selectedUpdate.path}`,
-          };
-        }
-        base = shown.sha256;
-      } else {
-        if (selectedUpdate.baseSha256 !== undefined && selectedUpdate.baseSha256 !== 'absent') {
-          return {
-            ok: false,
-            ...(native ? { nativeFailureCode: 'plan-base-mismatch' as const, nativeFailureDetail: 'create-base-not-absent' as const } : {}),
-            ...lateCode('plan-create-base-not-absent'),
-            reason: `Read-before-write base version mismatch for create of ${selectedUpdate.path}`,
-          };
-        }
-        if (seenQueryHitIds.has(selectedUpdate.path) || shown?.exists === true) {
-          return {
-            ok: false,
-            ...(native ? { nativeFailureCode: 'plan-scope-refused' as const, nativeFailureDetail: 'create-target-exists' as const } : {}),
-            ...lateCode('plan-create-target-exists'),
-            reason: `Read-before-write refused blind create: ${selectedUpdate.path} already exists (read with okfy_show and update instead)`,
-          };
-        }
-        base = 'absent';
+      const needsRead = !(core && (update.patch || !native));
+      if (needsRead && (!shown || !shown.exists || !shown.sha256)) {
+        return shown && !shown.exists
+          ? pageRefused('plan-target-unread', path, `Read-before-write refused update: ${path} does not exist`, { key: 'plan-target-absent' })
+          : unread(`Read-before-write required: ${path} must be read via okfy_show before updating`);
       }
+      if (shown?.truncated && !update.patch) {
+        return pageRefused('plan-target-truncated', path, `Read-before-write refused full replacement of truncated page ${path}`);
+      }
+      const base = observedCore ? digest(observedCore.content) : shown!.sha256!;
+      if (shown && (!shown.exists || shown.sha256 !== base)) {
+        return pageRefused('plan-base-mismatch', path, `Read-before-write refused update: ${path} read state does not match confirmed core`,
+          { key: 'plan-base-moved' });
+      }
+      if (update.baseSha256 !== undefined && update.baseSha256 !== base) {
+        return pageRefused('plan-base-mismatch', path, `Read-before-write base version mismatch for ${path}`, { vars: { sha: base } });
+      }
+      return { base };
     }
-    return { base };
+    if (observedCore) return targetExists(path, `Read-before-write refused blind create: ${path} already exists (use mode "update")`);
+    if (update.baseSha256 !== undefined && update.baseSha256 !== 'absent') {
+      return pageRefused('plan-base-mismatch', path, `Read-before-write base version mismatch for create of ${path}`,
+        { vars: { sha: '"absent"' } }, 'create-base-not-absent');
+    }
+    // Native core create: a new always-injected concept needs positive
+    // absence evidence from this pass, not just a missing snapshot entry
+    // (the snapshot omits a core file that embeds DNA). Search is
+    // notes-only and proves nothing about core, so the evidence is the
+    // private exact-ID read answering "not found" plus the file being
+    // absent on disk. The write itself is create-only (`expect_sha256: absent`):
+    // OKFy refuses it if the concept exists.
+    if (core && native) {
+      if (!shown) return unread(`Read-before-write required: absence of core concept ${path} must be read via okfy_show before creating it`);
+      let onDisk: string;
+      try {
+        onDisk = coordinator.store.conceptFileDigest(path);
+      } catch (err) {
+        return {
+          ok: false,
+          nativeFailureCode: 'plan-write-preflight-failed',
+          reason: `Read-before-write could not check ${path} on disk: ${err instanceof Error ? err.message : String(err)}`,
+        };
+      }
+      if (onDisk !== 'absent') return targetExists(path, `Read-before-write refused blind create: ${path} exists in bundle`);
+    }
+    if (seenQueryHitIds.has(path) || shown?.exists === true) {
+      return targetExists(path, `Read-before-write refused blind create: ${path} already exists (read with okfy_show and update instead)`);
+    }
+    return { base: 'absent' };
   };
 
-  // Native, non-itinerary, and late: at most MAX_REVIEW_CORRECTIONS corrective
-  // private rounds per pass, each after a reply the Host
-  // refused before any effect (no text, no decision object, a refused native tool
-  // call, a plan outside scope or on a page not read). Nothing of the refused
-  // reply is dispatched, read, written or credited; the next round is the
-  // resident's answer to the Host's fixed refusal text. A cause refused a second
-  // time ends the pass: nothing after it is corrected, also not for another cause.
+  // The whole text of a page a patch changes, as it is at the base the update will be written against: the core text
+  // the pass was started on, or what "shows" returned; where that was cut or compacted, the file of the same digest.
+  const patchBase = (path: string): string | null => {
+    const core = path.startsWith('core/') ? currentCore.files.find((f) => f.relativePath === `${path}.md`) : undefined;
+    if (core) return core.content;
+    const shown = shownById.get(path);
+    if (!shown?.exists || !shown.sha256) return null;
+    if (!shown.truncated && !shown.provenanceCompacted && typeof shown.content === 'string') return shown.content;
+    return coordinator.store.conceptFileText(path, shown.sha256);
+  };
+  // Put the whole page in place of each patch, so that every check of the plan and OKFy itself see the page as it will be.
+  const resolvePatches = (updates: readonly ReadBeforeWriteUpdate[]): MemoryReviewFailure | null => {
+    for (const update of updates) {
+      if (!update.patch) continue;
+      const text = patchBase(update.path);
+      if (text === null) {
+        const resolved = resolveBase(update);
+        return 'ok' in resolved ? resolved : pageRefused('plan-base-mismatch', update.path,
+          `Read-before-write could not read ${update.path} at the version this pass read`, { key: 'plan-base-moved' });
+      }
+      const patched = patchedPage(update.path, text, update.patch);
+      if ('refusal' in patched) {
+        return scopeRefused('patch-refused', `Memory Review refused the patch of ${update.path} (${patched.refusal.key})`, patched.refusal);
+      }
+      update.content = patched.text;
+    }
+    return null;
+  };
+
+  // Every kind of Review: at most MAX_REVIEW_CORRECTIONS corrective private rounds per pass, each after a reply the
+  // Host refused before any effect (no text, no decision object, a native tool call, a plan outside scope or on a page
+  // not read). Nothing of the refused reply is dispatched, read, written or credited; the next round is the resident's
+  // answer to the Host's text (refusalText). A cause refused a second time ends the pass: nothing after it is
+  // corrected, also not for another cause.
   let causeRepeated = false;
   const correctionLeft = (): boolean => !causeRepeated && progress.corrections.length < MAX_REVIEW_CORRECTIONS;
-  // Asked only about a refusal that stands, since a repeat is remembered.
-  const admitCorrection = (code: string): boolean => {
+  // Asked only about a refusal that stands, since a repeat is remembered. True: the pass goes on with the correction.
+  const correct = (refusal: ReviewRefusal | undefined, refusedReply: string | null): boolean => {
+    if (!refusal || !(native ? !native.pilotItinerary : late)) return false;
     if (!correctionLeft()) return false;
-    causeRepeated = progress.corrections.some((used) => correctionCause(used) === correctionCause(code));
-    return !causeRepeated;
-  };
-  const correctable = (code: string): boolean =>
-    native !== undefined && !native.pilotItinerary && admitCorrection(code);
-  const correct = (code: string, refusedReply: string | null, text?: string): void => {
-    progress.corrections.push(code);
-    const note: ContentBlock = { type: 'text', text: text ?? nativeCorrectionText(code, planLimit, p) };
+    causeRepeated = progress.corrections.some((used) => correctionCause(used) === correctionCause(refusal.code));
+    if (causeRepeated) return false;
+    progress.corrections.push(refusal.code);
+    const note: ContentBlock = { type: 'text', text: refusalText(refusal, p) };
     correctionNote = note;
     if (refusedReply !== null) {
       conversation.push({ participant: assistantParticipant, content: [{ type: 'text', text: refusedReply }] });
@@ -4088,6 +4042,7 @@ async function runReadBeforeWriteReview(params: {
       if (reads) roundReads.set(joined, reads);
       if (lastFold?.note === last) lastFold = { ...lastFold, note: joined };
     }
+    return true;
   };
   // Late: the pages of the source the request shows, as it stands.
   const shownSource = (): LateSourcePage[] => conversation.flatMap((message) => roundReads.get(message)?.source ?? []);
@@ -4375,21 +4330,14 @@ async function runReadBeforeWriteReview(params: {
     return true;
   };
 
-  // Late (nativeReview.v1GapReview): the same corrective rounds, for a reply the Host refused before
-  // it read or wrote anything for it: no text, a decision the parser refuses, a final decision with candidates or updates before any search, an update of a page not read. Every
-  // check stands as it was; the refused reply is answered with a fixed text, and the next reply is decided
-  // again in full.
-  const lateCorrectable = (code: string): boolean => late !== undefined && admitCorrection(code);
-
   // An OKFy write refusal earns the correction only when it is explicit, of
   // a kind the resident can mend in its own text (OKFY_CORRECTABLE_WRITE_REFUSALS),
   // and the Host itself still sees no effect: the target is at the base the
   // plan wrote against, OKFy's ledger holds no receipt of the refused
   // operation, and no write is held for reconciliation. Anything else (a
   // moved base, an uncoded refusal, an unreadable store) is not retried.
-  const correctableWriteRefusal = (refusal: ZeroEffectWriteRefusal): string | null => {
-    const detail = okfyRefusalDetail(refusal.okfyCode);
-    if (!refusal.okfyCode || !detail || !OKFY_CORRECTABLE_WRITE_REFUSALS.has(refusal.okfyCode)) return null;
+  const mendableWrite = (refusal: ZeroEffectWriteRefusal): ReviewRefusal | null => {
+    if (!refusal.okfyCode || !OKFY_CORRECTABLE_WRITE_REFUSALS.has(refusal.okfyCode)) return null;
     // A Timeline page an earlier attempt wrote for this source has landed: no correction after it.
     if (refusal.timelineLanded) return null;
     try {
@@ -4399,7 +4347,7 @@ async function runReadBeforeWriteReview(params: {
     } catch {
       return null;
     }
-    return `write-refused-${detail}`;
+    return writeRefusal(refusal.conceptId, refusal.okfyCode, declaredTypes, p);
   };
 
   // Validate one plan against this pass's own reads and apply it. Every
@@ -4491,28 +4439,40 @@ async function runReadBeforeWriteReview(params: {
     }
   };
 
-  // The Host's own timeline pages and their type (reservedTimelineUpdate): whether a plan writes one, or updates a
-  // page that has the type now.
-  const writesReservedTimeline = (updates: readonly ReadBeforeWriteUpdate[]): boolean =>
-    reservedTimelineUpdate(updates, (path) => {
+  // The Host's own timeline pages and their type (reservedTimelineUpdate): the refusal of a plan that writes one, or
+  // updates a page that has the type now. A pass that may delete can replace a page given the type by mistake.
+  const timelineReserved = (updates: readonly ReadBeforeWriteUpdate[]): MemoryReviewFailure | null => {
+    const at = reservedTimelineUpdate(updates, (path) => {
       const shown = shownById.get(path);
       return shown?.exists && typeof shown.content === 'string' ? shown.content : undefined;
-    }) >= 0;
-
-  // Page facts (frontmatter-dates.ts): the first create or update whose verified_at or expires is set and is not an
-  // ISO date, as its index; -1 when there is none. A line the page already had, as this pass read it, is kept.
-  const pageDateUpdate = (updates: readonly ReadBeforeWriteUpdate[]): number =>
-    updates.findIndex((update) => {
-      const shown = shownById.get(update.path);
-      const before = shown?.exists && typeof shown.content === 'string' ? shown.content : undefined;
-      return pageDateFault(update.content, update.mode === 'update' ? before : undefined) !== null;
     });
+    return at < 0 ? null : scopeRefused('timeline-reserved', TIMELINE_RESERVED_REASON, {
+      code: 'plan-timeline-reserved',
+      vars: {
+        page: updates[at]!.path,
+        misclassified: p.text(deleteAvailable ? 'corrections.timelineMisclassifiedReplace' : 'corrections.timelineMisclassifiedKeep'),
+      },
+    });
+  };
+
+  // Page facts (frontmatter-dates.ts): a verified_at or expires a create or update sets is an ISO date. A line the page
+  // already had, as this pass read it, is kept.
+  const pageDateRefused = (updates: readonly ReadBeforeWriteUpdate[]): MemoryReviewFailure | null => {
+    for (const { path, mode, content } of updates) {
+      const shown = shownById.get(path);
+      const before = mode === 'update' && shown?.exists && typeof shown.content === 'string' ? shown.content : undefined;
+      const fault = pageDateFault(content, before);
+      if (!fault) continue;
+      return scopeRefused('frontmatter-date', 'Memory Review refused plan: a verified_at or expires field is not an ISO date',
+        { code: 'plan-frontmatter-date', vars: { page: path, field: fault.field, value: quotedId(fault.value) } });
+    }
+    return null;
+  };
 
   // Page structure of an ordinary or idle plan (notes-structure.ts): a notes/ create that continues another page
   // ("part 2", or "-2" beside the same ID without it) is refused; in an idle pass so is a new page linked neither
   // way within the plan. A page exists when this pass read it, a search returned it, or its file is on disk.
-  const planStructureRefusal = (updates: readonly ReadBeforeWriteUpdate[]):
-      { code: 'plan-continuation-page' | 'plan-note-unlinked'; detail: PlanScopeRefusalDetail; reason: string } | null => {
+  const structureRefused = (updates: readonly ReadBeforeWriteUpdate[]): MemoryReviewFailure | null => {
     const exists = (id: string): boolean => {
       if (shownById.get(id)?.exists === true || seenQueryHitIds.has(id)) return true;
       try {
@@ -4523,14 +4483,13 @@ async function runReadBeforeWriteReview(params: {
     };
     const continued = continuationCreate(updates, exists);
     if (continued >= 0) {
-      return { code: 'plan-continuation-page', detail: 'continuation-page',
-        reason: 'Native Review refused plan: a notes/ create names a continuation of another page' };
+      return scopeRefused('continuation-page', 'Native Review refused plan: a notes/ create names a continuation of another page',
+        { code: 'plan-continuation-page', vars: { page: updates[continued]!.path } });
     }
-    if (native?.idleReview && unlinkedCreate(updates) >= 0) {
-      return { code: 'plan-note-unlinked', detail: 'note-unlinked',
-        reason: 'Native Review refused plan: a notes/ page the idle plan creates is linked neither way' };
-    }
-    return null;
+    const unlinked = native?.idleReview ? unlinkedCreate(updates) : -1;
+    return unlinked < 0 ? null
+      : scopeRefused('note-unlinked', 'Native Review refused plan: a notes/ page the idle plan creates is linked neither way',
+          { code: 'plan-note-unlinked', vars: { page: updates[unlinked]!.path } });
   };
 
   // An idle delete rests on this pass's own complete read of the page, at the base it names; what replaces
@@ -4545,16 +4504,15 @@ async function runReadBeforeWriteReview(params: {
     }
     const shown = shownById.get(removal.path);
     if (!shown || !shown.exists || !shown.sha256) {
-      return { ok: false, nativeFailureCode: 'plan-target-unread',
-        reason: `Read-before-write required: note ${removal.path} must be read via okfy_show before deleting it` };
+      return pageRefused('plan-target-unread', removal.path, `Read-before-write required: note ${removal.path} must be read via okfy_show before deleting it`);
     }
     if (shown.truncated) {
-      return { ok: false, nativeFailureCode: 'plan-target-truncated',
-        reason: `Read-before-write refused delete of truncated note ${removal.path}` };
+      return pageRefused('plan-target-truncated', removal.path, `Read-before-write refused delete of truncated note ${removal.path}`,
+        { key: 'plan-relocate-truncated' });
     }
     if (removal.baseSha256 !== shown.sha256) {
-      return { ok: false, nativeFailureCode: 'plan-base-mismatch',
-        reason: `Read-before-write base version mismatch for delete of ${removal.path}` };
+      return pageRefused('plan-base-mismatch', removal.path, `Read-before-write base version mismatch for delete of ${removal.path}`,
+        { vars: { sha: shown.sha256 } });
     }
     if (sharedNote?.id === removal.path) {
       return { ok: false, nativeFailureCode: 'plan-scope-refused', nativeFailureDetail: 'delete-shared-note',
@@ -4562,8 +4520,8 @@ async function runReadBeforeWriteReview(params: {
     }
     if (removal.replacedBy !== undefined && !updates.some((u) => u.path === removal.replacedBy) &&
         shownById.get(removal.replacedBy)?.exists !== true) {
-      return { ok: false, nativeFailureCode: 'plan-target-unread',
-        reason: `Read-before-write required: ${removal.replacedBy}, which replaces ${removal.path}, must be read via okfy_show or written by this plan` };
+      return pageRefused('plan-target-unread', removal.replacedBy,
+        `Read-before-write required: ${removal.replacedBy}, which replaces ${removal.path}, must be read via okfy_show or written by this plan`);
     }
     return { base: shown.sha256 };
   };
@@ -4586,7 +4544,8 @@ async function runReadBeforeWriteReview(params: {
     } catch (err) {
       const reason = err instanceof Error ? err.message : String(err);
       return err instanceof OkfyDeleteRefusedError
-        ? { ok: false, nativeFailureCode: 'plan-scope-refused', nativeFailureDetail: 'delete-linked', reason: `Native Review refused delete: ${reason}` }
+        ? because({ ok: false, nativeFailureCode: 'plan-scope-refused', nativeFailureDetail: 'delete-linked', reason: `Native Review refused delete: ${reason}` },
+            { code: 'plan-delete-linked', vars: { page: removal.path, links: reason } })
         : { ok: false, nativeFailureCode: 'plan-write-preflight-failed', reason: `Native Review could not read the links of ${removal.path}: ${reason}` };
     }
   };
@@ -4600,16 +4559,15 @@ async function runReadBeforeWriteReview(params: {
     }
     const shown = shownById.get(move.path);
     if (!shown || !shown.exists || !shown.sha256) {
-      return { ok: false, nativeFailureCode: 'plan-target-unread',
-        reason: `Read-before-write required: note ${move.path} must be read via okfy_show before moving it` };
+      return pageRefused('plan-target-unread', move.path, `Read-before-write required: note ${move.path} must be read via okfy_show before moving it`);
     }
     if (shown.truncated) {
-      return { ok: false, nativeFailureCode: 'plan-target-truncated',
-        reason: `Read-before-write refused move of truncated note ${move.path}` };
+      return pageRefused('plan-target-truncated', move.path, `Read-before-write refused move of truncated note ${move.path}`,
+        { key: 'plan-relocate-truncated' });
     }
     if (move.baseSha256 !== shown.sha256) {
-      return { ok: false, nativeFailureCode: 'plan-base-mismatch',
-        reason: `Read-before-write base version mismatch for move of ${move.path}` };
+      return pageRefused('plan-base-mismatch', move.path, `Read-before-write base version mismatch for move of ${move.path}`,
+        { vars: { sha: shown.sha256 } });
     }
     if (sharedNote?.id === move.path) {
       return { ok: false, nativeFailureCode: 'plan-scope-refused', nativeFailureDetail: 'move-shared-note',
@@ -4617,8 +4575,8 @@ async function runReadBeforeWriteReview(params: {
     }
     const target = shownById.get(move.destination);
     if (!target) {
-      return { ok: false, nativeFailureCode: 'plan-target-unread',
-        reason: `Read-before-write required: ${move.destination}, the new ID of ${move.path}, must be read via okfy_show and found absent` };
+      return pageRefused('plan-target-unread', move.destination,
+        `Read-before-write required: ${move.destination}, the new ID of ${move.path}, must be read via okfy_show and found absent`);
     }
     let onDisk: string;
     try {
@@ -4628,8 +4586,7 @@ async function runReadBeforeWriteReview(params: {
         reason: `Read-before-write could not check ${move.destination} on disk: ${err instanceof Error ? err.message : String(err)}` };
     }
     if (target.exists || seenQueryHitIds.has(move.destination) || onDisk !== 'absent') {
-      return { ok: false, nativeFailureCode: 'plan-scope-refused', nativeFailureDetail: 'create-target-exists',
-        reason: `Read-before-write refused move: ${move.destination} exists in bundle` };
+      return targetExists(move.destination, `Read-before-write refused move: ${move.destination} exists in bundle`);
     }
     return { base: shown.sha256 };
   };
@@ -4652,7 +4609,8 @@ async function runReadBeforeWriteReview(params: {
     } catch (err) {
       const reason = err instanceof Error ? err.message : String(err);
       return err instanceof OkfyMoveRefusedError
-        ? { ok: false, nativeFailureCode: 'plan-scope-refused', nativeFailureDetail: 'move-linked', reason: `Native Review refused move: ${reason}` }
+        ? because({ ok: false, nativeFailureCode: 'plan-scope-refused', nativeFailureDetail: 'move-linked', reason: `Native Review refused move: ${reason}` },
+            { code: 'plan-move-linked', vars: { page: move.path, links: reason } })
         : { ok: false, nativeFailureCode: 'plan-write-preflight-failed', reason: `Native Review could not read the links of ${move.path}: ${reason}` };
     }
   };
@@ -4662,9 +4620,13 @@ async function runReadBeforeWriteReview(params: {
   // carried there). Its write is the page exactly as read with `folded: true`, at the base read.
   const resolveFold = (id: string, updates: readonly ReadBeforeWriteUpdate[]):
       { base: string; content: string } | MemoryReviewFailure => {
-    const refused = (detail: string, reason: string): MemoryReviewFailure =>
-      ({ ok: false, nativeFailureCode: 'plan-scope-refused', nativeFailureDetail: detail, reason });
-    if (!foldAvailable) return refused('fold-unavailable', 'Native Review refused plan: this pass cannot fold');
+    const refused = (detail: 'fold-unread' | 'fold-folded' | 'fold-unlinked', reason: string): MemoryReviewFailure => because(
+      { ok: false, nativeFailureCode: 'plan-scope-refused', nativeFailureDetail: detail, reason },
+      { code: 'plan-fold-refused', key: `plan-${detail}`, vars: { page: id } });
+    if (!foldAvailable) {
+      return { ok: false, nativeFailureCode: 'plan-scope-refused', nativeFailureDetail: 'fold-unavailable',
+        reason: 'Native Review refused plan: this pass cannot fold' };
+    }
     const shown = shownById.get(id);
     if (!shown || !shown.exists || !shown.sha256 || shown.truncated || typeof shown.content !== 'string') {
       return refused('fold-unread', `Native Review refused fold of ${id}: it must be read in full via okfy_show in this pass`);
@@ -4684,10 +4646,10 @@ async function runReadBeforeWriteReview(params: {
   // Idle splits (note-split.ts): a final decision of a pass whose task list names oversized pages splits one of them
   // or names why not, and changes none of them any other way. `record`: the line for the pass's timeline record.
   const resolveSplit = (step: Extract<ReadBeforeWriteStep, { action: 'no_change' | 'plan' }>):
-      { record: string | null } | { code: string; fault?: string; failure: MemoryReviewFailure } => {
+      { record: string | null } | MemoryReviewFailure => {
     if (toSplit.size === 0) return { record: null };
-    const refused = (code: string, detail: PlanScopeRefusalDetail, reason: string, fault?: string) => ({ code, ...(fault ? { fault } : {}),
-      failure: { ok: false as const, nativeFailureCode: 'plan-scope-refused' as const, nativeFailureDetail: detail, reason } });
+    const refused = (code: string, detail: PlanScopeRefusalDetail, reason: string, fault = ''): MemoryReviewFailure =>
+      scopeRefused(detail, reason, { code, vars: { fault } });
     const updates = step.action === 'plan' ? step.updates : [];
     const changed = updates.filter((u) => toSplit.has(u.path));
     const deleted = step.action === 'plan' ? (step.deletes ?? []).filter((d) => toSplit.has(d.path)) : [];
@@ -4718,6 +4680,79 @@ async function runReadBeforeWriteReview(params: {
     return refused('plan-split-missing', 'split-missing',
       'Native Review refused decision: no listed oversized page is split and no reason is given for one');
   };
+  // Every check of a plan's own text, for every kind of pass and in one order, before anything of it is written: what
+  // may be written and folded, the sizes, the dates, the structure. Null: nothing to refuse.
+  const planRefused = (step: Extract<ReadBeforeWriteStep, { action: 'plan' }>): MemoryReviewFailure | null => {
+    const { updates } = step;
+    const reserved = timelineReserved(updates);
+    if (reserved) return reserved;
+    for (const id of step.folded ?? []) {
+      const resolved = resolveFold(id, updates);
+      if ('ok' in resolved) return resolved;
+    }
+    const outside = late ? updates.find((update) => !update.path.startsWith('notes/')) : undefined;
+    if (outside) {
+      return scopeRefused('path-outside-scope', 'A late Memory Review writes notes/ only',
+        { code: 'plan-scope-refused', key: 'plan-notes-only', vars: { page: outside.path } });
+    }
+    const scope = nativePlanScopeRefusal(updates, dnaText, late ? undefined : confirmedCore, planLimit,
+      (step.deletes?.length ?? 0) + (step.moves?.length ?? 0));
+    if (scope) return scopeRefused(scope.detail, scope.reason, { code: 'plan-scope-refused', ...scope.refusal });
+    // A page already over the limit may shrink: its size is the one this pass read whole with "shows".
+    const oversized = oversizedNoteUpdate(updates, maxNoteBytes, (path) => {
+      const shown = shownById.get(path);
+      return shown?.exists && !shown.truncated && typeof shown.content === 'string' ? noteBytes(shown.content) : undefined;
+    });
+    if (oversized >= 0) {
+      return scopeRefused('note-too-large',
+        `Native Review refused plan: a notes/ or core/ update is over ${maxNoteBytes} bytes and does not shrink its page`,
+        { code: 'plan-note-too-large', vars: { page: updates[oversized]!.path, bytes: noteBytes(updates[oversized]!.content), maxNoteBytes: maxNoteBytes! } });
+    }
+    const dated = pageDateRefused(updates);
+    if (dated) return dated;
+    // No "part 2" of another page, and (idle) no new page that nothing links to.
+    if (native) return structureRefused(updates);
+    // A late update only adds: the text this pass read stays in the new one word for word (a patch: each "old" in its
+    // "new"). So a late Review cannot put what the old stretch said over a later statement, whatever it decided.
+    const rewrites = updates.find((update) => {
+      if (!late || update.mode !== 'update') return false;
+      if (update.patch) return update.patch.some((edit) => !edit.new.includes(edit.old));
+      const shown = shownById.get(update.path);
+      const body = shown?.exists && typeof shown.content === 'string' ? conceptBody(shown.content) : '';
+      return body !== '' && !update.content.includes(body);
+    });
+    return rewrites ? scopeRefused('update-drops-text',
+      'A late Memory Review update must keep the present body of the note word for word and only add to it',
+      { code: 'update-drops-text', vars: { page: rewrites.path } }) : null;
+  };
+  // The base of every update, delete and move of a plan, as the write itself will check them again.
+  const targetsRefused = async (step: Extract<ReadBeforeWriteStep, { action: 'plan' }>): Promise<MemoryReviewFailure | null> => {
+    for (const update of step.updates) {
+      const resolved = resolveBase(update);
+      if ('ok' in resolved) return resolved;
+    }
+    for (const move of step.moves ?? []) {
+      const resolved = resolveMove(move);
+      if ('ok' in resolved) return resolved;
+      const bases = await moveBasesOf(move, resolved.base, step.updates);
+      if ('ok' in bases) return bases;
+    }
+    for (const removal of step.deletes ?? []) {
+      const resolved = resolveDelete(removal, step.updates);
+      if ('ok' in resolved) return resolved;
+      const bases = await deleteBasesOf(removal, resolved.base, step.updates);
+      if ('ok' in bases) return bases;
+    }
+    return null;
+  };
+  const searchRequired = (code: 'plan-search-required' | 'candidate-search-required'): MemoryReviewFailure => because({
+    ok: false,
+    ...(native ? { nativeFailureCode: code } : {}),
+    ...lateCode(code),
+    reason: code === 'plan-search-required'
+      ? 'Read-before-write required: must search existing notes via okfy_query before writing'
+      : 'Read-before-write required: candidate durable facts were identified without searching existing notes via okfy_query',
+  }, { code });
   /** Put the split line into the words the pass's own timeline record is made of. */
   const recordSplit = (decision: { summary: string; handoff?: string }, record: string | null): void => {
     if (record === null) return;
@@ -4735,25 +4770,12 @@ async function runReadBeforeWriteReview(params: {
   ): Promise<MemoryReviewOutcome | MemoryReviewFailure> => {
     // Every kind of pass: no write of a plan is sent when one of its updates is a Host timeline page or has its type.
     // (The pass's own page comes from the Host as `page`, its folds as `folded`; neither is an update.)
-    if (writesReservedTimeline(updates)) {
-      return {
-        ok: false,
-        ...(native ? { nativeFailureCode: 'plan-scope-refused' as const, nativeFailureDetail: 'timeline-reserved' as const } : {}),
-        ...lateCode('plan-timeline-reserved'),
-        reason: TIMELINE_RESERVED_REASON,
-      };
-    }
+    const reserved = timelineReserved(updates);
+    if (reserved) return reserved;
     // A plan with no update of its own carries only the Host's timeline page: no search is needed for it.
     const pageOnly = updates.length === 0 && deletes.length === 0 && moves.length === 0 && folded.length === 0;
     // Host Read-Before-Write enforcement: never allow a blind write without search/read.
-    if (queries.length === 0 && !pageOnly) {
-      return {
-        ok: false,
-        ...(native ? { nativeFailureCode: 'plan-search-required' as const } : {}),
-        ...lateCode('plan-search-required'),
-        reason: 'Read-before-write required: must search existing notes via okfy_query before writing',
-      };
-    }
+    if (queries.length === 0 && !pageOnly) return searchRequired('plan-search-required');
 
     // Every update is validated against this pass's own reads before the first
     // write is dispatched; one refusal refuses the whole plan with no effect.
@@ -5045,11 +5067,10 @@ async function runReadBeforeWriteReview(params: {
       }
       if (names) {
         diagnose('tool-call-refused');
-        if (correctable('tool-call-refused')) {
+        if (correct({ code: 'tool-call-refused' }, null)) {
           // The cancelled round carries nothing forward (no reply, no read):
           // its unknown fidelity cannot reach what a later answer rests on.
           passFidelity = priorFidelity;
-          correct('tool-call-refused', null);
           continue rounds;
         }
         return {
@@ -5117,12 +5138,12 @@ async function runReadBeforeWriteReview(params: {
       // (provider, transport, deadline, a cancelled stream) still ends the
       // pass, and the next round's own checks (stop, hold, priority, fence,
       // DNA, ceiling) run before anything is sent again.
-      if (native && cause === READER_TOOL_CALL_CAUSE && stage === READER_TOOL_CALL_CAUSE && correctable('tool-call-refused')) {
-        diagnose('tool-call-refused');
+      if (native && cause === READER_TOOL_CALL_CAUSE && stage === READER_TOOL_CALL_CAUSE &&
+          correct({ code: 'tool-call-refused' }, null)) {
         // The refused round carries nothing forward: no fidelity was folded
         // in (the round threw before it). The model had its request, though.
         markSeen();
-        correct('tool-call-refused', null);
+        diagnose('tool-call-refused');
         continue rounds;
       }
       if (stage) diagnose(stage);
@@ -5170,14 +5191,7 @@ async function runReadBeforeWriteReview(params: {
     if ((native || late) && responseText === '') {
       const detail = content.some((b) => b?.type === 'thinking' || b?.type === 'redacted_thinking') ? 'thinking-only' : 'no-text';
       diagnose(`reply-empty-${detail}`);
-      if (correctable('reply-empty')) {
-        correct('reply-empty', null);
-        continue rounds;
-      }
-      if (lateCorrectable('reply-empty')) {
-        correct('reply-empty', null, lateCorrectionText('reply-empty', undefined, p));
-        continue rounds;
-      }
+      if (correct({ code: 'reply-empty' }, null)) continue rounds;
       return {
         ok: false,
         ...(native ? { nativeFailureCode: 'reply-empty' as const, nativeFailureDetail: detail } : {}),
@@ -5196,24 +5210,16 @@ async function runReadBeforeWriteReview(params: {
           ...(toSplit.size > 0 && splitAtomic ? { split: true } : {}),
           ...(treeAvailable ? { tree: true } : {}) });
     } catch (err) {
-      const refusal = err instanceof ReviewDecisionError ? err.code : 'unclassified';
-      diagnose(`invalid-decision-${refusal}`);
-      if (correctable(`invalid-decision-${refusal}`)) {
-        correct(`invalid-decision-${refusal}`, responseText);
-        continue rounds;
-      }
-      // Late: the field and the kind of fault of a refused ID join the label.
-      const refusedDetail = err instanceof ReviewDecisionError ? err.detail : undefined;
-      const lateLabel = `invalid-decision-${refusal}${refusedDetail ? `/${refusedDetail}` : ''}`;
-      if (lateCorrectable(`invalid-decision-${refusal}`)) {
-        correct(lateLabel, responseText, lateCorrectionText(`invalid-decision-${refusal}`, refusedDetail, p));
-        continue rounds;
-      }
+      const refusal = err instanceof ReviewDecisionError ? decisionRefusal(err, p) : { code: 'invalid-decision-unclassified' };
+      const word = err instanceof ReviewDecisionError ? err.code : 'unclassified';
+      diagnose(`invalid-decision-${word}`);
+      if (err instanceof ReviewDecisionError && correct(refusal, responseText)) continue rounds;
       return {
         ok: false,
-        ...(native ? { nativeFailureCode: 'invalid-decision' as const, nativeFailureDetail: refusal } : {}),
-        ...lateCode(responseText === '' ? 'reply-empty' : lateLabel),
-        reason: err instanceof Error ? err.message : String(err),
+        ...(native ? { nativeFailureCode: 'invalid-decision' as const, nativeFailureDetail: word } : {}),
+        // Late: the field and the kind of fault of a refused ID join the label.
+        ...lateCode(refusal.code),
+        reason: `Memory Review reply refused: ${err instanceof Error ? err.message : String(err)}`,
       };
     }
     diagnose(step.action.replace(/_/g, '-'));
@@ -5472,26 +5478,24 @@ async function runReadBeforeWriteReview(params: {
       continue;
     }
 
-    // nativeReview.compaction: an update of a note whose read text a fold removed (and no later round
-    // showed again) would be written from a summary, not from the note: refused before any write. So is a
-    // delete in favour of such a page, and a core create or a move that must have read its page as absent when
-    // the fold removed that read before the model saw it.
-    const evictedTargets = step.action !== 'plan' ? [] : [...new Set([...step.updates, ...(step.deletes ?? []), ...(step.moves ?? [])]
-      .map((u) => u.path).concat(step.folded ?? [], (step.deletes ?? []).flatMap((d) => d.replacedBy ?? []))
-      .filter((path) => evicted.has(path))
-      .concat([...step.updates.filter((u) => u.mode === 'create' && u.path.startsWith('core/')).map((u) => u.path),
-        ...(step.moves ?? []).map((m) => m.destination)].filter(absenceUnseen)))];
-    if (evictedTargets.length > 0) {
-      if (correctable('plan-read-evicted') || lateCorrectable('plan-read-evicted')) {
-        correct('plan-read-evicted', responseText, nativeEvictedCorrectionText(evictedTargets, p));
-        continue rounds;
+    if (step.action === 'plan') {
+      // nativeReview.compaction: a page whose read text a fold removed (and no later round showed again) is not
+      // written anew as a whole, which would be from a summary of it; a patch of it is held to the page itself
+      // (resolvePatches). A page read only in a round the model never saw is not read: none of a plan rests on it.
+      const unseen = [...(step.deletes ?? []).flatMap((d) => [d.path, ...(d.replacedBy ? [d.replacedBy] : [])]),
+        ...(step.moves ?? []).map((m) => m.path), ...(step.folded ?? [])]
+        .find((path) => shownById.get(path)?.exists && !seenById.has(path) && !step.updates.some((u) => u.path === path));
+      const replaced = step.updates.find((u) => u.mode === 'update' && !u.patch && evicted.has(u.path))?.path;
+      const page = replaced ?? unseen;
+      const failure = page !== undefined
+        ? pageRefused('plan-read-evicted', page,
+            `${native ? 'Native' : 'Late'} Review plan rests on the text of ${page}, which the pass folded away and did not read again; nothing was written or credited`,
+            replaced === undefined ? { key: 'plan-target-unread' } : {})
+        : resolvePatches(step.updates);
+      if (failure) {
+        if (correct(mending.get(failure), responseText)) continue rounds;
+        return failure;
       }
-      return {
-        ok: false,
-        ...(native ? { nativeFailureCode: 'plan-read-evicted' as const } : {}),
-        ...lateCode('plan-read-evicted'),
-        reason: `${native ? 'Native' : 'Late'} Review plan rests on ${evictedTargets.length} page read(s) the pass folded away and did not make again; nothing was written or credited`,
-      };
     }
 
     let nativeOmittedOwnThinkingCount = 0;
@@ -5522,17 +5526,9 @@ async function runReadBeforeWriteReview(params: {
             ...(native.openedFingerprint !== undefined ? { openedFingerprint: native.openedFingerprint } : {}),
           });
       if (step.action === 'no_change' && hadCandidates && queries.length === 0) {
-        if (correctable('candidate-search-required')) {
-          correct('candidate-search-required', responseText,
-            lateCorrectionText('candidate-search-required', undefined, p));
-          continue rounds;
-        }
-        return {
-          ok: false,
-          nativeFailureCode: 'candidate-search-required',
-          reason:
-            'Read-before-write required: candidate durable facts were identified without searching existing notes via okfy_query',
-        };
+        const failure = searchRequired('candidate-search-required');
+        if (correct(mending.get(failure), responseText)) continue rounds;
+        return failure;
       }
       if (step.action === 'no_change' && options.revalidateBeforeWrite) {
         const preCredit = options.revalidateBeforeWrite(maxSafeSequence, sourceDigest, undefined);
@@ -5557,12 +5553,9 @@ async function runReadBeforeWriteReview(params: {
       nativeOmittedOwnThinkingCount = exposure.ownSignedThinkingOmittedCount ?? 0;
       if (step.action === 'no_change') {
         const split = resolveSplit(step);
-        if ('failure' in split) {
-          if (correctable(split.code)) {
-            correct(split.code, responseText, splitCorrectionText(split.code, split.fault, p));
-            continue rounds;
-          }
-          return split.failure;
+        if ('ok' in split) {
+          if (correct(mending.get(split), responseText)) continue rounds;
+          return split;
         }
         recordSplit(step, split.record);
         // nativeReview.v1TimelineFiles: a no_change still writes its stretch's page, as a plan of that one
@@ -5595,80 +5588,15 @@ async function runReadBeforeWriteReview(params: {
           ...truncatedReadEvidence(shownById),
         };
       }
-      // The Host's own timeline pages and their type: a correction, before anything else of the plan is judged.
-      if (writesReservedTimeline(step.updates)) {
-        if (correctable('plan-timeline-reserved')) {
-          correct('plan-timeline-reserved', responseText, timelineReservedCorrectionText(deleteAvailable, p));
-          continue rounds;
-        }
-        return { ok: false, nativeFailureCode: 'plan-scope-refused', nativeFailureDetail: 'timeline-reserved', reason: TIMELINE_RESERVED_REASON };
-      }
-      // v1IdleReview.fold: a fold the Host would not make (a page not read in full, already folded, or carried into no
-      // page this plan writes) gets a correction before the rest of the plan is judged.
-      for (const id of step.folded ?? []) {
-        const resolved = resolveFold(id, step.updates);
-        if (!('ok' in resolved)) continue;
-        if (correctable('plan-fold-refused')) {
-          correct('plan-fold-refused', responseText);
-          continue rounds;
-        }
-        return resolved;
-      }
-      const scopeRefusal = nativePlanScopeRefusal(step.updates, dnaText, confirmedCore, planLimit,
-        (step.deletes?.length ?? 0) + (step.moves?.length ?? 0));
-      if (scopeRefusal) {
-        if (correctable('plan-scope-refused')) {
-          correct('plan-scope-refused', responseText);
-          continue rounds;
-        }
-        return { ok: false, nativeFailureCode: 'plan-scope-refused', nativeFailureDetail: scopeRefusal.detail, reason: scopeRefusal.reason };
-      }
-      // A page already over the limit may shrink: its size is the one this pass read whole with "shows".
-      const shownBytes = (path: string): number | undefined => {
-        const shown = shownById.get(path);
-        return shown?.exists && !shown.truncated && typeof shown.content === 'string' ? noteBytes(shown.content) : undefined;
-      };
-      if (oversizedNoteUpdate(step.updates, maxNoteBytes, shownBytes) >= 0) {
-        if (correctable('plan-note-too-large')) {
-          correct('plan-note-too-large', responseText, nativeNoteTooLargeText(maxNoteBytes!, p));
-          continue rounds;
-        }
-        return {
-          ok: false,
-          nativeFailureCode: 'plan-scope-refused',
-          nativeFailureDetail: 'note-too-large',
-          reason: `Native Review refused plan: a notes/ or core/ update is over ${maxNoteBytes} bytes and does not shrink its page`,
-        };
-      }
-      // Page facts: a verified_at or expires the plan sets is an ISO date (frontmatter-dates.ts).
-      if (pageDateUpdate(step.updates) >= 0) {
-        if (correctable('plan-frontmatter-date')) {
-          correct('plan-frontmatter-date', responseText);
-          continue rounds;
-        }
-        return {
-          ok: false,
-          nativeFailureCode: 'plan-scope-refused',
-          nativeFailureDetail: 'frontmatter-date',
-          reason: 'Native Review refused plan: a verified_at or expires field is not an ISO date',
-        };
-      }
-      // Page structure: no "part 2" of another page, and (idle) no new page that nothing links to.
-      const structure = planStructureRefusal(step.updates);
-      if (structure) {
-        if (correctable(structure.code)) {
-          correct(structure.code, responseText, nativeStructureCorrectionText(structure.code, p));
-          continue rounds;
-        }
-        return { ok: false, nativeFailureCode: 'plan-scope-refused', nativeFailureDetail: structure.detail, reason: structure.reason };
+      const refused = planRefused(step);
+      if (refused) {
+        if (correct(mending.get(refused), responseText)) continue rounds;
+        return refused;
       }
       const split = resolveSplit(step);
-      if ('failure' in split) {
-        if (correctable(split.code)) {
-          correct(split.code, responseText, splitCorrectionText(split.code, split.fault, p));
-          continue rounds;
-        }
-        return split.failure;
+      if ('ok' in split) {
+        if (correct(mending.get(split), responseText)) continue rounds;
+        return split;
       }
       recordSplit(step, split.record);
       // Unlike ordinary source exposure, the private read results have no
@@ -5685,85 +5613,13 @@ async function runReadBeforeWriteReview(params: {
           reason: 'Native Review write requires the current source fence',
         };
       }
-      // A plan that writes, before any search of this pass, would be refused below (plan-search-required). An
-      // idle plan, or one that named candidates, gets a correction only while a round is left for a lookup
-      // with "queries" and one more for a fresh decision, and a read call is left for that search. Nothing
-      // of the refused plan is written or kept; the next reply is decided and checked again in full.
-      const planWrites = step.updates.length > 0 || (step.deletes?.length ?? 0) > 0 || (step.moves?.length ?? 0) > 0 ||
-        (step.folded?.length ?? 0) > 0;
-      if ((native.idleReview || hadCandidates) && queries.length === 0 && planWrites && correctable('plan-search-required')) {
-        correct('plan-search-required', responseText,
-          lateCorrectionText('plan-search-required', undefined, p));
-        continue rounds;
-      }
-      // A plan outside scope, on a base other than this pass's own reads, or on a
-      // page it has not read (or only cut short) is answered with a correction,
-      // before anything is written. Every other refusal stands where the checks
-      // below the loop make it.
-      if (queries.length > 0 && !native.pilotItinerary && correctionLeft()) {
-        const retried = (code: NativeReviewFailureCode | undefined): boolean => {
-          if (code !== 'plan-base-mismatch' && code !== 'plan-scope-refused' && code !== 'plan-target-truncated' &&
-              code !== 'plan-target-unread') return false;
-          if (!correctable(code)) return false;
-          correct(code, responseText);
-          return true;
-        };
-        for (const update of step.updates) {
-          const resolved = resolveBase(update);
-          if (!('ok' in resolved)) continue;
-          if (retried(resolved.nativeFailureCode)) continue rounds;
-          break;
-        }
-        // An idle delete on another base or an unread page, or one a page still links to, is corrected alike.
-        for (const removal of step.deletes ?? []) {
-          const resolved = resolveDelete(removal, step.updates);
-          if ('ok' in resolved) {
-            // Of the scope refusals of a delete, none is mended by another reply.
-            if (resolved.nativeFailureCode !== 'plan-scope-refused' && retried(resolved.nativeFailureCode)) continue rounds;
-            break;
-          }
-          const bases = await deleteBasesOf(removal, resolved.base, step.updates);
-          if ('ok' in bases && bases.nativeFailureDetail === 'delete-linked' && correctable('plan-delete-linked')) {
-            correct('plan-delete-linked', responseText);
-            continue rounds;
-          }
-          if ('ok' in bases) break;
-        }
-        // An idle move on another base or an unread page, or one a page outside notes/ links to, is corrected alike.
-        for (const move of step.moves ?? []) {
-          const resolved = resolveMove(move);
-          if ('ok' in resolved) {
-            if (resolved.nativeFailureDetail === 'create-target-exists') {
-              if (!correctable('plan-move-linked')) break;
-              correct('plan-move-linked', responseText);
-              continue rounds;
-            }
-            if (resolved.nativeFailureCode !== 'plan-scope-refused' && retried(resolved.nativeFailureCode)) continue rounds;
-            break;
-          }
-          const bases = await moveBasesOf(move, resolved.base, step.updates);
-          if ('ok' in bases && bases.nativeFailureDetail === 'move-linked' && correctable('plan-move-linked')) {
-            correct('plan-move-linked', responseText);
-            continue rounds;
-          }
-          if ('ok' in bases) break;
-        }
-      }
     }
 
     if (step.action === 'no_change' || (step.action === 'plan' && step.updates.length === 0 && !step.deletes?.length && !step.moves?.length)) {
       if (hadCandidates && queries.length === 0) {
-        if (lateCorrectable('candidate-search-required')) {
-          correct('candidate-search-required', responseText,
-            lateCorrectionText('candidate-search-required', undefined, p));
-          continue rounds;
-        }
-        return {
-          ok: false,
-          ...lateCode('candidate-search-required'),
-          reason:
-            'Read-before-write required: candidate durable facts were identified without searching existing notes via okfy_query',
-        };
+        const failure = searchRequired('candidate-search-required');
+        if (correct(mending.get(failure), responseText)) continue rounds;
+        return failure;
       }
       const { page, ...timelineOutcome } = timelinePage(step, false);
       if (page) {
@@ -5803,61 +5659,22 @@ async function runReadBeforeWriteReview(params: {
       };
     }
 
-    // Late: a plan before any search of this pass is answered with a correction (the write itself
-    // would be refused below, as it always was).
-    if (late && queries.length === 0 && lateCorrectable('plan-search-required')) {
-      correct('plan-search-required', responseText,
-        lateCorrectionText('plan-search-required', undefined, p));
-      continue rounds;
+    // What every plan of every pass has to hold before its first write: its own text, a search made first, and the version
+    // of each page it changes. (A native plan's own text was checked above, before its credit and its fence.)
+    const refused = (native ? null : planRefused(step)) ?? (queries.length === 0 ? searchRequired('plan-search-required') : null);
+    if (refused) {
+      if (correct(mending.get(refused), responseText)) continue rounds;
+      return refused;
     }
-    // A late plan can only add to notes.
     if (late) {
-      const scope = step.updates.some((update) => !update.path.startsWith('notes/'))
-        ? { reason: 'A late Memory Review writes notes/ only' }
-        : nativePlanScopeRefusal(step.updates, dnaText);
-      if (scope) return { ok: false, reason: scope.reason, revalidationCode: 'late-plan-scope-refused' };
-      if (writesReservedTimeline(step.updates)) {
-        if (lateCorrectable('plan-timeline-reserved')) {
-          correct('plan-timeline-reserved', responseText, timelineReservedCorrectionText(false, p));
-          continue rounds;
-        }
-        return { ok: false, reason: TIMELINE_RESERVED_REASON, revalidationCode: 'late-plan-timeline-reserved' };
-      }
-      if (pageDateUpdate(step.updates) >= 0) {
-        if (lateCorrectable('plan-frontmatter-date')) {
-          correct('plan-frontmatter-date', responseText);
-          continue rounds;
-        }
-        return {
-          ok: false,
-          reason: 'A late Memory Review plan was refused: a verified_at or expires field is not an ISO date',
-          revalidationCode: 'late-plan-frontmatter-date',
-        };
-      }
-      // A late update only adds: the body this pass read stays in the new text word for word. So a late
-      // Review cannot put what the old stretch said over a later statement, whatever it decided.
-      const rewrites = step.updates.some((update) => {
-        if (update.mode !== 'update' || update.path.startsWith('core/')) return false;
-        const shown = shownById.get(update.path);
-        const body = shown?.exists && typeof shown.content === 'string' ? conceptBody(shown.content) : '';
-        return body !== '' && !update.content.includes(body);
-      });
-      if (rewrites) {
-        return {
-          ok: false,
-          reason: 'A late Memory Review update must keep the present body of the note word for word and only add to it',
-          revalidationCode: 'late-update-drops-text',
-        };
-      }
       // gap-review-5: a late update is not written on what this pass did not read. Each update names the
       // rows of the stretch it rests on; a named row (or the other half of its tool exchange) with a cut
       // text, input or result whose omitted part was not read to its end refuses the plan, and so does an
       // update with no rows named while such cuts stand in the stretch. The Host checks the rows the
-      // Review named; it cannot know of a row the Review used and did not name. (A plan before any search
-      // of this pass is refused below as it always was; it is not judged here.) The unread parts are read on for the
+      // Review named; it cannot know of a row the Review used and did not name. The unread parts are read on for the
       // Review where they fit (autoReadEvidence); otherwise the plan is answered with the correction, or refused.
       const reader = options.lateSource;
-      if (reader && queries.length > 0) {
+      if (reader) {
         const stretch = new Set<number>(options.messages.map((row) => row.sequence));
         const cited = step.updates.flatMap((update) => update.evidence ?? []);
         // Once the Host has read on, read is what this request shows, whenever a fold removed the rest.
@@ -5867,7 +5684,7 @@ async function runReadBeforeWriteReview(params: {
         }
         const open = reader.unread();
         const anyUnread = open.texts + open.inputs + open.results > 0;
-        let fault: { code: LateEvidenceFault; field: string; refs: string[] } | null = null;
+        let fault: { code: LateEvidenceFault; field: string; refs: string[]; row?: number } | null = null;
         // Every update's unread parts, once each; a fault only the Review can mend is answered before any of them is read.
         const unreadRefs = new Set<string>();
         for (const [index, update] of step.updates.entries()) {
@@ -5875,7 +5692,7 @@ async function runReadBeforeWriteReview(params: {
           if (!update.evidence) {
             if (anyUnread) fault = { code: 'evidence-required', field, refs: [] };
           } else if (update.evidence.some((row) => !stretch.has(row))) {
-            fault = { code: 'evidence-outside', field, refs: [] };
+            fault = { code: 'evidence-outside', field, refs: [], row: update.evidence.find((row) => !stretch.has(row))! };
           } else {
             const refs = reader.unreadIn(update.evidence);
             for (const ref of refs) unreadRefs.add(ref);
@@ -5885,10 +5702,15 @@ async function runReadBeforeWriteReview(params: {
         }
         if (fault?.code === 'evidence-unread' && autoReadEvidence(round, responseText, fault.field, [...unreadRefs], cited)) continue rounds;
         if (fault) {
-          if (lateCorrectable(fault.code)) {
-            correct(fault.code, responseText, lateEvidenceCorrectionText(fault.code, fault.field, fault.refs, p));
-            continue rounds;
-          }
+          const listed = fault.refs.slice(0, MAX_RBW_SOURCE_REFS);
+          const more = fault.refs.length - listed.length;
+          if (correct({
+            code: fault.code,
+            vars: {
+              field: fault.field, value: fault.row ?? '',
+              refs: listed.join(', ') + (more > 0 ? p.text('corrections.evidenceMore', { count: more }) : ''),
+            },
+          }, responseText)) continue rounds;
           return {
             ok: false,
             reason: `A late Memory Review plan was refused for its evidence (${fault.code}, ${fault.field})`,
@@ -5898,41 +5720,27 @@ async function runReadBeforeWriteReview(params: {
       }
     }
 
-    // Late: an update of a page this pass has not read, or only cut short, is answered with a correction
-    // before the write would refuse it.
-    if (late && queries.length > 0) {
-      for (const update of step.updates) {
-        const resolved = resolveBase(update);
-        if (!('ok' in resolved)) continue;
-        const code = resolved.lateFailureCode === 'late-plan-target-truncated' ? 'plan-target-truncated'
-          : resolved.lateFailureCode === 'late-plan-target-unread' ? 'plan-target-unread' : null;
-        if (code && lateCorrectable(code)) {
-          correct(code, responseText, lateCorrectionText(code, undefined, p));
-          continue rounds;
-        }
-        break;
-      }
+    // Asked only while a correction is left: the links of a delete or a move are read here and again before the write.
+    if (correctionLeft()) {
+      const failure = await targetsRefused(step);
+      if (failure && correct(mending.get(failure), responseText)) continue rounds;
     }
 
     // The scope check above bounded the plan and refused same-plan duplicates.
     const refusal: { value?: ZeroEffectWriteRefusal } = {};
     const { page, ...timelineOutcome } = timelinePage(step);
     const applied = await executePlan(step.updates, refusal, page, step.deletes ?? [], step.moves ?? [], step.folded ?? []);
-    if (native && !applied.ok && refusal.value) {
+    if (!applied.ok && refusal.value) {
       // An explicit OKFy refusal before any effect, of a kind the resident
       // can mend in its own text, gets a correction: the
       // replacement is a new decision, checked again in full, and its writes
       // are new operations. Nothing else is retried.
-      const code = correctableWriteRefusal(refusal.value);
-      const corrected = code !== null && correctable(code);
-      if (coordinator.nativeRoundDiagnosticsEnabled) {
+      const corrected = correct(mendableWrite(refusal.value) ?? undefined, responseText);
+      if (native && coordinator.nativeRoundDiagnosticsEnabled) {
         coordinator.recordNativeReviewRoundDiagnostic(
           nativeWriteRefusalDiagnosticLine(round, refusal.value.okfyCode, refusal.value.okfyMessage, corrected));
       }
-      if (corrected) {
-        correct(code, responseText, nativeWriteCorrectionText(refusal.value.okfyCode!, declaredTypes, p));
-        continue rounds;
-      }
+      if (corrected) continue rounds;
     }
     if (!applied.ok) {
       // Late: a write OKFy refused with nothing landed has no code of its own.

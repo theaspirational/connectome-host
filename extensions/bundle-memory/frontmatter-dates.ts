@@ -60,18 +60,18 @@ export function pageExpiresAt(frontmatter: string): number | null {
 }
 
 /**
- * The first page-date field of `content` that is not an ISO date, or null when every one set is one. A field whose
+ * The first page-date field of `content` that is not an ISO date, with its value, or null when every one set is one. A field whose
  * line is exactly the line `before` (the page as this pass read it) has is kept as it is: an update never has to
  * mend what it did not write.
  */
-export function pageDateFault(content: string, before?: string): PageDateField | null {
+export function pageDateFault(content: string, before?: string): { field: PageDateField; value: string } | null {
   const lines = pageDateLines(content);
   const kept = before !== undefined ? pageDateLines(before) : new Map<PageDateField, string>();
   for (const field of PAGE_DATE_FIELDS) {
     const raw = lines.get(field);
     if (raw === undefined) continue;
     if (kept.get(field) === raw) continue;
-    if (!isIsoPageDate(scalar(raw))) return field;
+    if (!isIsoPageDate(scalar(raw))) return { field, value: scalar(raw) };
   }
   return null;
 }

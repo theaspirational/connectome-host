@@ -17,20 +17,20 @@ describe('bundle-memory page facts: verified_at and expires', () => {
     expect(pageDateFault(page('verified_at: 2026-12-18'))).toBeNull();
     expect(pageDateFault(page("verified_at: '2026-12-18'", 'expires: "2027-01-31T00:00:00Z"'))).toBeNull();
     expect(pageDateFault(page('expires: 2027-01-31 # end of the lease'))).toBeNull();
-    expect(pageDateFault(page('verified_at: yesterday'))).toBe('verified_at');
-    expect(pageDateFault(page('verified_at: 2026-12-18', 'expires: next spring'))).toBe('expires');
-    expect(pageDateFault(page('expires:'))).toBe('expires');
+    expect(pageDateFault(page('verified_at: yesterday'))).toMatchObject({ field: 'verified_at' });
+    expect(pageDateFault(page('verified_at: 2026-12-18', 'expires: next spring'))).toMatchObject({ field: 'expires' });
+    expect(pageDateFault(page('expires:'))).toMatchObject({ field: 'expires' });
     // Only top-level keys count, and a body line is not frontmatter.
     expect(pageDateFault(page('notes:', '  expires: whenever'))).toBeNull();
     expect(pageDateFault('---\ntype: Memory\n---\n\nexpires: never\n')).toBeNull();
     expect(pageDateFault('No frontmatter.\nexpires: never\n')).toBeNull();
-    expect(pageDateFault(page('verified_at: yesterday').replaceAll('\n', '\r\n'))).toBe('verified_at');
+    expect(pageDateFault(page('verified_at: yesterday').replaceAll('\n', '\r\n'))).toMatchObject({ field: 'verified_at' });
   });
 
   test('an update may keep a line the page already had, but not write a new undated one', () => {
     const before = page('expires: when the lease ends');
     expect(pageDateFault(page('expires: when the lease ends'), before)).toBeNull();
-    expect(pageDateFault(page('expires: when the new lease ends'), before)).toBe('expires');
+    expect(pageDateFault(page('expires: when the new lease ends'), before)).toMatchObject({ field: 'expires' });
     expect(pageDateFault(page('expires: 2027-06-30'), before)).toBeNull();
   });
 });
