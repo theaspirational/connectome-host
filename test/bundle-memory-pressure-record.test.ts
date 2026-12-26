@@ -96,8 +96,8 @@ test('Idle Review reads a long record whole, also where its page limit is lower,
   const carry = json({ action: 'plan', summary: 'Carried.', candidates: [], folded: [id], updates: [
     { path: 'notes/meetings', mode: 'create', baseSha256: 'absent', content: page(`Thursdays.\n\nSource: [record](/${id}.md)`) },
     { path: 'notes/index', mode: 'create', baseSha256: 'absent', content: page('[Meetings](/notes/meetings.md)') }] });
-  const { result, said } = await s.run('quiet', [lookup(['meeting day'], [id!]), carry], { timelineFile: { session: 'other', branch: 'main' } },
-    { idleReview: { maxPlanUpdates: 8, fold: true } as never });
+  const { result, said } = await s.run('quiet', [lookup(['meeting day'], [id!]), carry], { timelineFile: undefined },
+    { idleReview: { maxPlanUpdates: 8, fold: true } as never, tidy: { tasks: { listed: [], text: '' } as never } });
   expect(said[1]).toContain(FACT.repeat(200));
   expect(result).toMatchObject({ ok: true, confirmedWrites: { timelineFolded: 1 } });
   expect(timelineFoldState(s.text(id!)!)).toBe('folded');

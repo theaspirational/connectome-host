@@ -171,7 +171,7 @@ describe('what the Host answers to a refused reply', () => {
     'plan-note-too-large': { page: PAGE, bytes: 9_001, maxNoteBytes: 8_192 }, 'plan-split-missing': {}, 'plan-split-refused': { fault: 'a line is gone' },
     'plan-split-unsupported': {}, 'plan-continuation-page': { page: PAGE }, 'plan-note-unlinked': { page: PAGE },
     'plan-timeline-reserved': { page: PAGE, misclassified: 'leave it as it is' },
-    'plan-core-only': { page: PAGE }, 'plan-gap-create': { page: PAGE },
+    'plan-core-only': { page: PAGE }, 'plan-step1-core-only': { page: PAGE }, 'plan-gap-create': { page: PAGE },
     'plan-gap-note-too-large': { page: PAGE, bytes: 9_001, maxNoteBytes: 8_192 }, 'record-refused': { fault: 'it holds a secret' },
   };
 
