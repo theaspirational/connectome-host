@@ -260,6 +260,20 @@ describe('an Idle Review in two steps', () => {
     expect(wire(h.adapter.ordinary.at(-1)!)).not.toContain('ONE: ');
   }, 60_000);
 
+  test('carryReasoning: in either step a reply goes back with its reasoning to the next round of that step, and to no other pass', async () => {
+    const { h } = await conversation([], { carryReasoning: true });
+    const thinking = (name: string, reply: Reply): Reply => async (request) =>
+      [{ type: 'thinking', thinking: '', signature: `SIGNED-${name}` } as ContentBlock, ...await reply(request)];
+    const [second, last] = tidying(h);
+    h.adapter.replies.push(thinking('A', () => text('no decision')), thinking('B', recorded()), thinking('C', second!), thinking('D', last!));
+    await h.tick();
+    expect(steps(h)).toEqual([1, 1, 2, 2]);
+    expect(h.written).toEqual([h.record(), TOPIC, h.record()]);
+    expect(h.adapter.reviews.map((request) => [...wire(request).matchAll(/SIGNED-(\w)/g)].map((m) => m[1]).join(''))).toEqual(['', 'A', '', 'C']);
+    await h.say('TWO: what is next?');
+    expect(h.adapter.ordinary.map(wire).join()).not.toContain('SIGNED-');
+  }, 60_000);
+
   test('step 1 changes core only: a plan for notes is answered with why; a core page needs no search', async () => {
     const { h } = await conversation();
     const core = page('Standing context', 'Synthetic core: a fictional harbor team. Never move the red buoy.');

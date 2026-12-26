@@ -10,9 +10,10 @@
  * cannot be avoided is laid out first exactly as its rounds would send it (`leastConversation`): where that does not fit,
  * or cannot reach the end of the cut parts, not even the first request is sent.
  */
-import type { Membrane, NormalizedMessage, NormalizedRequest } from '@animalabs/membrane';
+import type { ContentBlock, Membrane, NormalizedMessage, NormalizedRequest } from '@animalabs/membrane';
 import type { LateSourceReader } from './late-transcript.js';
 import type { ReviewPrompts } from './review-prompts.js';
+import { replyText, replyWithReasoning, requestRefused, withoutReasoning } from './native-review.js';
 import { locateDecisionObject, MAX_RBW_HANDOFF_CHARS, MAX_RBW_SOURCE_REFS, parseRbwHandoff } from './review-runner.js';
 import type { Sequence } from '@animalabs/context-manager';
 
@@ -58,8 +59,8 @@ export function recordOnlyOpening(prompt: string): NormalizedMessage {
 }
 
 /** One reply and what the Host answers, as every later request holds them. */
-function exchange(reply: string, said: string): NormalizedMessage[] {
-  return [{ participant: 'MemoryReviewAssistant', content: [{ type: 'text', text: reply || '(no text)' }] },
+function exchange(reply: string, said: string, carried: ContentBlock[] | null = null): NormalizedMessage[] {
+  return [{ participant: 'MemoryReviewAssistant', content: carried ?? [{ type: 'text', text: reply || '(no text)' }] },
     { participant: 'MemoryReview', content: [{ type: 'text', text: said }] }];
 }
 
@@ -98,6 +99,8 @@ export async function writeMissingRecord(options: {
   maxTokens: number;
   signal: AbortSignal;
   prompts: ReviewPrompts;
+  /** nativeReview.carryReasoning. */
+  carryReasoning?: boolean;
   /** Whether a request, with the whole output it may ask for, stays within the ceiling. Asked of every request before it is sent. */
   fits: (request: Pick<NormalizedRequest, 'system' | 'messages'>) => boolean;
   /** Asked before every request and once after the last: a code ends the pass. */
@@ -113,24 +116,40 @@ export async function writeMissingRecord(options: {
   if (!least) return stopped() ?? { ok: false, code: RECORD_SOURCE_UNREAD };
   if (!options.fits({ messages: least, system: options.system })) return stopped() ?? { ok: false, code: RECORD_OVER_CEILING };
   let corrected = false;
+  let carryReasoning = options.carryReasoning === true;
+  // As in any other pass (review-runner.ts): out where the request would be over the ceiling with it, or was refused with it.
+  const dropReasoning = (): boolean => {
+    const plain = conversation.map(withoutReasoning);
+    const carried = plain.some((message, i) => message !== conversation[i]);
+    conversation.splice(0, conversation.length, ...plain);
+    return carried;
+  };
+  const fits = (): boolean => options.fits({ messages: conversation, system: options.system });
   for (let round = 1; round <= RECORD_ONLY_MAX_ROUNDS; round++) {
     const stop = stopped();
     if (stop) return stop;
-    if (!options.fits({ messages: conversation, system: options.system })) return { ok: false, code: 'record-reading-over-ceiling' };
+    if (!fits() && !(dropReasoning() && fits())) return { ok: false, code: 'record-reading-over-ceiling' };
     let text: string;
+    let carried: ContentBlock[] | null;
     try {
       const reply = await options.membrane.complete({
         messages: conversation, system: options.system, assistantParticipant: 'MemoryReviewAssistant',
         config: { model: options.model, maxTokens: options.maxTokens },
       }, { signal: options.signal });
-      text = reply.content.flatMap((block) => (block.type === 'text' ? [block.text] : [])).join('\n').trim();
-    } catch {
+      text = replyText(reply.content);
+      carried = carryReasoning && reply.stopReason === 'end_turn' ? replyWithReasoning(reply.content) : null;
+    } catch (err) {
+      if (!options.signal.aborted && requestRefused(err) && dropReasoning()) {
+        carryReasoning = false;
+        round--;
+        continue;
+      }
       return stopped() ?? (options.signal.aborted ? { ok: false, code: 'ordinary-priority', withdrawn: true } : { ok: false, code: 'request-failed' });
     }
     const ended = stopped();
     if (ended) return ended;
     const answer = (said: string): void => {
-      conversation.push(...exchange(text, said));
+      conversation.push(...exchange(text, said, carried));
     };
     const reply = parseRecordOnly(text);
     if (reply.kind === 'refused') {

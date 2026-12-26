@@ -472,6 +472,20 @@ export interface NativeReviewConfig {
    */
   compaction?: NativeReviewCompactionConfig;
   /**
+   * The model's own reasoning goes on from round to round of one Review (default false). Each request of a Review after
+   * the first sends the earlier replies back; with this, the reasoning blocks of each go beside its text, as the provider
+   * gave them (Anthropic: signed or redacted thinking; OpenAI Responses: encrypted reasoning items) and in the same place,
+   * to the same model by the same route. For every kind of Review, the Timeline record written later (v1Handoff) included.
+   * It turns no reasoning on: a Review reasons as the agent's own turns do, a Gap Review as its model does by default. A
+   * reply without reasoning, one whose reasoning cannot be sent back, or one cut short goes back as its text alone.
+   * The reasoning takes room under the Review ceiling and is counted there. The reasoning of all rounds so far leaves the
+   * Review where a fold is due (compaction), where the request would be over the ceiling with it, and where the provider
+   * refuses the request that holds it: that request is then sent once more without it, and that Review carries none from
+   * there on. It is kept in memory for the Review only: no note, record, notice or log line of a Review holds any of it.
+   * False: every request is as without the option.
+   */
+  carryReasoning?: boolean;
+  /**
    * Optional allowed Review maximum budget (positive integer tokens).
    * Omitted: the configured ordinary context limit is the Review ceiling.
    * Supplied: an explicit Review-only ceiling used as given, below or above
@@ -780,6 +794,8 @@ export interface ResolvedNativeReviewConfig {
   v1IdleReview?: ResolvedIdleReviewConfig;
   /** NativeReviewConfig.compaction, when enabled. */
   compaction?: ResolvedNativeReviewCompactionConfig;
+  /** The reasoning of a Review's replies goes back in its later rounds (NativeReviewConfig.carryReasoning). */
+  carryReasoning?: true;
   reviewCeilingTokens?: number;
   /** v1 same-context Review window (NativeReviewConfig.v1Window); absent: the prototype semantics. */
   v1Window?: boolean;
@@ -1082,6 +1098,7 @@ const NATIVE_REVIEW_KEYS = new Set([
   'v1TimelineHandoffInstructions',
   'v1IdleReview',
   'compaction',
+  'carryReasoning',
   'v1GapReview',
   'v1GapReviewModel',
   'maxNoteBytes',
@@ -1411,6 +1428,9 @@ function resolveNativeReviewConfig(
   if (obj.v1PressureMaxAttempts !== undefined && !v1AutoStart) {
     throw new Error('bundle-memory nativeReview.v1PressureMaxAttempts requires v1AutoStart: true');
   }
+  if (obj.carryReasoning !== undefined && typeof obj.carryReasoning !== 'boolean') {
+    throw new Error('bundle-memory nativeReview.carryReasoning must be a boolean');
+  }
   const v1IdleReview = resolveIdleReview(obj.v1IdleReview, readBeforeWrite, v1AutoStart === true, obj.v1TimelineFiles === true);
   const compaction = resolveNativeCompaction(obj.compaction);
   const v1PressureMaxAttempts = v1AutoStart
@@ -1467,6 +1487,7 @@ function resolveNativeReviewConfig(
     ...(v1TimelineHandoffInstructions !== undefined ? { v1TimelineHandoffInstructions } : {}),
     ...(v1IdleReview !== undefined ? { v1IdleReview } : {}),
     ...(compaction !== undefined && obj.pilotItinerary !== true ? { compaction } : {}),
+    ...(obj.carryReasoning === true ? { carryReasoning: true as const } : {}),
     ...(reviewCeilingTokens !== undefined ? { reviewCeilingTokens } : {}),
     ...(obj.v1Window === true
       ? { v1Window: true, v1HoldTimeoutMs: (obj.v1HoldTimeoutMs as number | undefined) ?? DEFAULT_V1_HOLD_TIMEOUT_MS }

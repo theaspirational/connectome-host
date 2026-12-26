@@ -79,7 +79,7 @@ import {
   v1OrdinaryAdmissionCap,
   validOwnerAdoptions,
 } from './types.js';
-import { isReviewWriteOrigin, reviewEndText, reviewLabel, type ReviewEnd, type ReviewWriteTrigger } from './write-origin.js';
+import { isReviewWriteOrigin, reviewEndText, reviewFiguresText, reviewLabel, type ReviewEnd, type ReviewFigures, type ReviewWriteTrigger } from './write-origin.js';
 import { V1_HANDOFF_WAKE_MAX_ASKS, V1_HANDOFF_WAKE_PAUSE_MS } from './handoff-wake.js';
 import type { Membrane, NormalizedMessage, NormalizedRequest, NormalizedResponse } from '@animalabs/membrane';
 import { storedBodyDigest, type AnsweredRequestReceipt, type CompactablePrivatePass, type PrivateMainRoundOptions, type PrivateRoundDeferralReason } from '@animalabs/agent-framework';
@@ -7226,6 +7226,7 @@ export class BundleMemoryStrategy implements ContextStrategy {
     this.activeReviewHold = native?.hold ?? null;
     this.activeReviewYields = yields;
     this.coordinator.setReviewInFlight(true);
+    const startedAt = this.now();
     const run = runMemoryReview(this.coordinator, {
       messages: activeMessages,
       reviewedThroughSequence: snap.reviewedThroughSequence,
@@ -7450,7 +7451,7 @@ export class BundleMemoryStrategy implements ContextStrategy {
     }).then((outcome) => {
       this.sayReviewEnded(trigger, outcome.ok ? { end: 'reviewed', throughSequence: outcome.reviewedThroughSequence }
         : { end: 'waiting', reviewedThroughSequence: this.state.reviewedThroughSequence,
-            code: mode === 'native' ? nativePassCode : outcome.withdrawn ? 'withdrawn' : 'pass-failed' });
+            code: mode === 'native' ? nativePassCode : outcome.withdrawn ? 'withdrawn' : 'pass-failed' }, reviewFiguresText(outcome.figures, this.now() - startedAt));
       return outcome;
     }).finally(() => {
       this.coordinator.setReviewInFlight(false);
@@ -7680,14 +7681,15 @@ export class BundleMemoryStrategy implements ContextStrategy {
     const owed = this.v1Tidy;
     if (!owner || !owed) return false;
     const label = `${reviewLabel(owed.trigger)}, step 2`;
-    const again = (code: string, failed: boolean): void => {
+    const startedAt = this.now();
+    const again = (code: string, failed: boolean, figures?: ReviewFigures): void => {
       owed.tries++;
       if (failed) owed.failed++;
       owed.notBefore = this.now() + this.v1RetryPause(owed.tries);
       const spent = owed.failed >= this.v1PressureMaxAttempts;
       if (spent) this.v1Tidy = null;
       console.warn(`[bundle-memory] ${label} ended: notes not tidied (${code}); ` +
-        (spent ? 'the next Idle Review goes on with them' : 'tried again later'));
+        (spent ? 'the next Idle Review goes on with them' : 'tried again later') + reviewFiguresText(figures, this.now() - startedAt));
     };
     const abort = new AbortController();
     let run: Promise<MemoryReviewOutcome | MemoryReviewFailure>;
@@ -7715,12 +7717,12 @@ export class BundleMemoryStrategy implements ContextStrategy {
         if (!outcome.ok) {
           const withdrawn = outcome.withdrawn === true || abort.signal.aborted;
           again(outcome.revalidationCode ?? (withdrawn ? 'withdrawn' : outcome.nativeBudgetStop ? 'round-exceeds-ceiling'
-            : outcome.nativeFailureCode ? withStageDetail(outcome.nativeFailureCode, outcome.nativeFailureDetail) : 'pass-failed'), !withdrawn);
+            : outcome.nativeFailureCode ? withStageDetail(outcome.nativeFailureCode, outcome.nativeFailureDetail) : 'pass-failed'), !withdrawn, outcome.figures);
           return outcome;
         }
         this.v1Tidy = null;
         const writes = Object.entries(outcome.confirmedWrites ?? {}).filter(([, count]) => count > 0).map(([what, count]) => `${what} ${count}`);
-        console.log(`[bundle-memory] ${label} ended: ${writes.length > 0 ? writes.join(', ') : 'nothing needed a change'}.`);
+        console.log(`[bundle-memory] ${label} ended: ${writes.length > 0 ? writes.join(', ') : 'nothing needed a change'}.${reviewFiguresText(outcome.figures, this.now() - startedAt)}`);
         return outcome;
       }).catch((err): MemoryReviewFailure => {
         again('internal-failure', true);
@@ -8020,6 +8022,7 @@ export class BundleMemoryStrategy implements ContextStrategy {
 
     // The refusals this pass's corrective rounds answered (fixed codes), once the pass has ended.
     let corrected: string | undefined;
+    let figures: ReviewFigures | undefined;
     /** The pass is recorded, but not all of its stretch was read: the gap stays open. */
     let partly = false;
     // Every write plan of this pass, as its journal last stood: its ops keep their status after the journal is gone.
@@ -8060,7 +8063,7 @@ export class BundleMemoryStrategy implements ContextStrategy {
       this.sayReviewEnded('gap', { end: outcome === 'recorded' && !partly ? 'reviewed' : 'gap',
         fromSequence: gap.fromSequence, throughSequence: gap.throughSequence },
       ` For ${this.v1GapName(gap)}: ${partly ? 'read in part' : outcome}${code ? ` (${code})` : ''}` +
-        (corrected ? `, after ${corrected.includes(',') ? 'two corrections' : 'one correction'} (${corrected})` : ''));
+        (corrected ? `, after ${corrected.includes(',') ? 'two corrections' : 'one correction'} (${corrected})` : '') + reviewFiguresText(figures, this.now() - startedAt));
     };
 
     const rows = all.filter((row) => row.sequence >= gap.fromSequence && row.sequence <= gap.throughSequence);
@@ -8184,6 +8187,7 @@ export class BundleMemoryStrategy implements ContextStrategy {
     };
     const run: Promise<MemoryReviewOutcome | MemoryReviewFailure> = review().then((outcome): MemoryReviewOutcome | MemoryReviewFailure => {
       corrected = outcome.lateCorrection;
+      figures = outcome.figures;
       if (!outcome.ok) {
         // Every write of this pass is known not to have landed: the gap can be taken again.
         if (outcome.writeOutcome === undefined && !outcome.lateNotesKept) this.v1LateUnwrote(gap.throughSequence);
@@ -8534,6 +8538,7 @@ export class BundleMemoryStrategy implements ContextStrategy {
       const outcome = await writeMissingRecord({
         membrane: route.membrane, model: route.model, system, prompt: promptOver(source.text),
         reader, rows: rows.map((row) => row.sequence), maxTokens: V1_LATE_MAX_TOKENS, signal: abort.signal, prompts: p, gate, fits,
+        carryReasoning: this.config.nativeReview.carryReasoning === true,
       });
       if (!outcome.ok) {
         return failed(outcome.code, outcome.withdrawn ? 'none'

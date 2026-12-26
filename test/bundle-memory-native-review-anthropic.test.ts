@@ -301,6 +301,8 @@ const directNoChange = JSON.stringify({ action: 'no_change', summary: 'nothing d
 const without = (body: Json, ...keys: string[]) => Object.fromEntries(Object.entries(body).filter(([k]) => !keys.includes(k)));
 const isReview = (c: { bytes: string }) => c.bytes.includes(SUFFIX_MARK);
 const nativeNotices = (h: H) => h.notices.filter((n) => n.kind.startsWith('bundle-native'));
+/** The one line of a credited Review: how far, and its figures. */
+const endedThrough = (sequence: number) => new RegExp(`^\\[bundle-memory\\] Memory Review · trigger=unknown ended: reviewed through sequence ${sequence}\\. \\[rounds=\\d+ input=\\d+ [a-z0-9= -]+\\]$`);
 /** The wire messages without cache markers (their placement follows the request's end). */
 const unmarked = (m: unknown) => JSON.parse(JSON.stringify(m, (k, v) => (k === 'cache_control' ? undefined : v))) as Json[];
 
@@ -592,7 +594,7 @@ describe.if(HAS_SHARED_ROUND)('native Review on the shared main round (stock Ant
     expect(h.toolCalls).toEqual([]);
     expect(nativeNotices(h)).toEqual([]);
     // The one line of the Review's end: its trigger and how far it reviewed, nothing of the private rounds.
-    expect(printed).toBe(`[bundle-memory] Memory Review · trigger=unknown ended: reviewed through sequence ${rows.at(-1)!.sequence}.`);
+    expect(printed).toMatch(endedThrough(rows.at(-1)!.sequence));
     expect(h.ledger.length).toBe(ledgerBefore);
     const lines = h.logLines();
     expect(lines.map((l) => l.private === true)).toEqual([false, false, true, true]);
@@ -804,7 +806,7 @@ describe.if(HAS_SHARED_ROUND)('native Review on Anthropic: only a reply read who
     const printed = await printedDuring(() => h.fw.maintenanceTick());
     expect(h.strategy.getReviewedThroughSequence()).toBe(rows.at(-1)!.sequence);
     // The one line of the Review's end: its trigger and how far it reviewed, nothing of the private rounds.
-    expect(printed).toBe(`[bundle-memory] Memory Review · trigger=unknown ended: reviewed through sequence ${rows.at(-1)!.sequence}.`);
+    expect(printed).toMatch(endedThrough(rows.at(-1)!.sequence));
     // No process-wide console instrumentation is installed.
     expect(consoleIdentity()).toEqual(before);
   }, 60_000);
@@ -945,7 +947,7 @@ describe.if(HAS_SHARED_ROUND)('native Review on Anthropic: only a reply read who
     h.replies.push(reply(directNoChange));
     const privatePrinted = await printedDuring(() => h.fw.maintenanceTick());
     // The one line of the Review's end: its trigger and how far it reviewed, nothing of the private rounds.
-    expect(privatePrinted).toBe(`[bundle-memory] Memory Review · trigger=unknown ended: reviewed through sequence ${rows.at(-1)!.sequence}.`);
+    expect(privatePrinted).toMatch(endedThrough(rows.at(-1)!.sequence));
     // Normal success: the private no_change is credited.
     expect(h.strategy.getReviewedThroughSequence()).toBe(rows.at(-1)!.sequence);
     h.replies.push(reply('ordinary reply'));

@@ -202,6 +202,42 @@ function reasoningCarrier(block: ContentBlock): string | undefined {
   return typeof carrier === 'string' && carrier !== '' ? carrier : undefined;
 }
 
+const isReasoning = (block: ContentBlock): boolean => block?.type === 'thinking' || block?.type === 'redacted_thinking';
+
+/**
+ * nativeReview.carryReasoning: a reply as the next round sends it back, its text and its own reasoning, each block as the
+ * provider gave it and in its order (Anthropic checks the signature of a reasoning block; OpenAI Responses wants a
+ * reasoning item before the message it led to). Null where the reply is sent back as its text alone, as without the
+ * option: it holds no reasoning, or some of it could not be taken back (no signature and no encrypted content), or it
+ * does not end in text.
+ */
+export function replyWithReasoning(content: readonly ContentBlock[]): ContentBlock[] | null {
+  const blocks = content.filter((block) => block?.type === 'text' || isReasoning(block));
+  const reasoning = blocks.filter(isReasoning);
+  return reasoning.length > 0 && blocks.at(-1)!.type === 'text' && reasoning.every((block) => reasoningCarrier(block) !== undefined)
+    ? blocks : null;
+}
+
+/** The text of a reply, as the Host reads it. */
+export function replyText(content: readonly ContentBlock[]): string {
+  return plainText(content).trim();
+}
+
+/** nativeReview.carryReasoning: `message` without the reasoning it carries, which is how it is sent without the option. */
+export function withoutReasoning(message: NormalizedMessage): NormalizedMessage {
+  return message.content.some(isReasoning) ? { ...message, content: [{ type: 'text', text: replyText(message.content) }] } : message;
+}
+
+/**
+ * nativeReview.carryReasoning: whether the provider refused the request itself, before it generated anything: a request that
+ * held reasoning is then sent once more without it. A provider can refuse its own reasoning (another account, a rotated key,
+ * a beginning that changed under it).
+ */
+export function requestRefused(error: unknown): boolean {
+  const { type, httpStatus } = (error ?? {}) as { type?: unknown; httpStatus?: unknown };
+  return type === 'invalid_request' || type === 'context_length' || httpStatus === 400;
+}
+
 /**
  * The stored blocks of the reasoning `messages` replay, by carrier. AF stamps
  * the stored block with the tokens its call was billed and leaves the stamp
@@ -573,6 +609,8 @@ export type PrivateRoundResult =
       content: ContentBlock[];
       /** The round's own request-fidelity report (membrane RoundReport), when it gave exactly one. */
       fidelity?: RoundFidelity;
+      /** What the provider reported the round to have taken. */
+      usage?: NormalizedResponse['details']['usage'];
     }
   | { kind: 'tool-use'; toolNames: string[] };
 
@@ -599,6 +637,8 @@ export interface RoundFidelity {
    * altered until admitErrorMarks checks it against the messages sent.
    */
   errorMarked?: readonly ErrorMark[];
+  /** Those of `altered` whose only change is that the provider left out, or let through after a failed check, reasoning sent back in them. */
+  reasoningOnly?: readonly number[];
 }
 
 /** The most ordinary text of one round the opt-in diagnostic keeps. */
@@ -820,6 +860,7 @@ async function consumeRound(
         return {
           kind: 'response',
           content: event.response.content,
+          usage: event.response.details?.usage,
           ...(reports.length === 1 && reports[0]!.index === 0 ? { fidelity: roundFidelity(reports[0]!, attempt) } : {}),
         };
       case 'error':
@@ -984,7 +1025,23 @@ function roundFidelity(report: RoundReport, attempt: PrivateProviderAttempt): Ro
   }
   // A message that also lost thinking is altered whatever its error marks say.
   const errorMarked = reportedErrorMarks(report).filter((mark) => !thinkingAltered.has(mark.message));
-  return { established, altered, ...(errorMarked.length > 0 ? { errorMarked } : {}) };
+  const reasoningOnly = [...thinkingAltered].filter((index) => !report.altered.messages.includes(index));
+  return {
+    established, altered,
+    ...(errorMarked.length > 0 ? { errorMarked } : {}),
+    ...(reasoningOnly.length > 0 ? { reasoningOnly } : {}),
+  };
+}
+
+/**
+ * nativeReview.carryReasoning: `fidelity` with the pass's own replies (messages from `from` on: the private tail) taken out
+ * of `altered` where the provider only did not use the reasoning sent back in them. The replies' text and the read
+ * results a plan rests on were sent whole. A message of the conversation itself stays altered.
+ */
+export function admitUnusedReasoning(fidelity: RoundFidelity | undefined, from: number): RoundFidelity | undefined {
+  if (!fidelity?.reasoningOnly) return fidelity;
+  const unused = new Set(fidelity.reasoningOnly.filter((index) => index >= from));
+  return { ...fidelity, altered: fidelity.altered.filter((index) => !unused.has(index)) };
 }
 
 /**

@@ -63,6 +63,8 @@ interface Scene {
   /** The folds' notes are this text of the mock summary model, not the Host's journal. */
   summary?: string;
   abort?: AbortController;
+  /** nativeReview.carryReasoning, with a signed block of about so many tokens before the text of each reply. */
+  reasoning?: number;
 }
 
 async function late(scene: Scene) {
@@ -74,7 +76,7 @@ async function late(scene: Scene) {
   writeFileSync(join(bundlePath, 'core/standing.md'), '---\ntype: Memory\ntitle: Standing\ndescription: Synthetic core.\n---\nSynthetic core.\n');
   const coordinator = new BundleMemoryCoordinator(resolveBundleMemoryConfig({
     bundlePath, dnaSha256: readDnaManifest(bundlePath).sha256,
-    readBeforeWrite: { enabled: true }, nativeReview: { enabled: true },
+    readBeforeWrite: { enabled: true }, nativeReview: { enabled: true, ...(scene.reasoning ? { carryReasoning: true } : {}) },
   }));
   const dna = coordinator.refreshAndVerifyDna();
   if (!dna.ok) throw new Error('fixture DNA unverified');
@@ -121,7 +123,9 @@ async function late(scene: Scene) {
       if (next === undefined) throw new Error('no scripted reply');
       if (next instanceof Error) throw next;
       const host = (request.messages.at(-1)!.content as Array<{ text?: string }>).map((b) => b.text ?? '').join('\n');
-      return { content: [{ type: 'text', text: typeof next === 'string' ? next : next(host, requests.at(-1)!) }] };
+      return { stopReason: 'end_turn', content: [
+        ...(scene.reasoning ? [{ type: 'thinking', thinking: '', signature: `SIGNED-${requests.length}-${'A'.repeat(scene.reasoning * 3.3)}` }] : []),
+        { type: 'text', text: typeof next === 'string' ? next : next(host, requests.at(-1)!) }] };
     },
   } as unknown as Membrane;
   const abort = scene.abort ?? new AbortController();
@@ -194,6 +198,16 @@ describe('late Gap Review: unread cut text a plan names is read on for it, befor
     expect(r.writes).toHaveLength(1);
     expect(r.writes[0]!.content).toContain(FRESH);
     expect(r.reader.unread()).toEqual({ texts: 0, inputs: 0, results: 0 });
+  });
+
+  test('carryReasoning: the plan read on for goes back with its reasoning; where that leaves no room for the text, the text is shown and the reasoning goes', async () => {
+    for (const [reasoning, room] of [[50, 200_000], [30_000, 20_000]] as const) {
+      const r = await late({ rows: [said(1, 'Deploy build 412.'), ...exchange(2, hidden()), said(4, 'Done.')], reasoning, room, replies: [
+        search, plan([STALE, [2]]), (host) => { expect(host).toContain(EXCEPTION); return plan([FRESH, [2]]); },
+      ] });
+      expect([r.result.ok, r.writes.length]).toEqual([true, 1]);
+      expect(r.requests[2]!.includes('SIGNED-2-')).toBe(reasoning === 50);
+    }
   });
 
   test('both sides of an exchange: a plan that names the result is shown the cut input of its call too, in one round; the parts of every update are shown together, each once', async () => {
