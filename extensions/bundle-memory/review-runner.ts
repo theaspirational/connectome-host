@@ -4111,7 +4111,9 @@ async function runReadBeforeWriteReview(params: {
     if (!bound || !compaction) return [];
     const starts = conversation.flatMap((m, i) => (m.participant === assistantParticipant ? [i] : []));
     if (reason === 'ceiling' && tokensBefore <= bound.ceilingTokens) {
-      return starts.length > compaction.keepRecentRounds ? [compaction.keepRecentRounds] : [];
+      // The last round is kept whatever the recipe says: the model has not seen its results, and they fit.
+      const keep = Math.max(1, compaction.keepRecentRounds);
+      return starts.length > keep ? [keep] : [];
     }
     return foldKeepCounts(starts.length, compaction.keepRecentRounds, (keep) => tailTokens([
       conversation[0]!, ...(keep > 0 ? conversation.slice(starts[starts.length - keep]!) : unsentAfterFullFold(round)),

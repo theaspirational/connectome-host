@@ -298,14 +298,14 @@ describe('late Gap Review: every request is measured before it is sent', () => {
   });
 
   test('a lookup of three notes is answered as far as the room goes, and what is named there is read when asked for next', async () => {
-    const r = await late({ room: 4_500, noteChars: 6_000, replies: [
-      lookup(['notes/a', 'notes/b', 'notes/c']), lookup(['notes/b']), add('notes/b', 6_000),
+    const r = await late({ room: 8_000, noteChars: 9_000, replies: [
+      lookup(['notes/a', 'notes/b', 'notes/c']), lookup(['notes/c']), add('notes/c', 9_000),
     ] });
     expect(r.wire[1]!.text).toContain('Synthetic note notes/a.');
     expect(r.wire[1]!.text).toContain('There was no room for these in this answer.');
     expect(r.result.ok).toBe(true);
     expect(r.result).not.toHaveProperty('lateCorrection');
-    expect(r.writes).toEqual(['write notes/b']);
+    expect(r.writes).toEqual(['write notes/c']);
   });
 
   test('results folded away unseen are named so: a plan on a search it never saw is refused; after a new search and read it is written, once', async () => {
