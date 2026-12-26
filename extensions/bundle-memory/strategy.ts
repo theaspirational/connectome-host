@@ -6581,7 +6581,7 @@ export class BundleMemoryStrategy implements ContextStrategy {
   private async settledFault(): Promise<PublicationHoldCode | null> {
     const journal = this.coordinator.publications;
     const fault = this.publicationFault();
-        if (fault !== 'epoch-stale' || !journal) return fault;
+    if (fault !== 'epoch-stale' || !journal) return fault;
     try {
       const { epoch, attempt } = lastEpoch(this.coordinator.store)!;
       if (!journal.get(attempt)?.intent) return fault;
