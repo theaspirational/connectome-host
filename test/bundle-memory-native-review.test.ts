@@ -60,7 +60,7 @@ import {
 } from '../extensions/bundle-memory/review-runner.js';
 import { V1_LATE_CONFLICT_ATTEMPTS, V1_LATE_REQUEST_ATTEMPTS, V1_LATE_REQUEST_PAUSE_MS } from '../extensions/bundle-memory/strategy.js';
 import { V1_SNAPSHOT_TURN_POLL_MS, V1_SNAPSHOT_TURN_WAIT_MAX_MS } from '../extensions/bundle-memory/strategy.js';
-import { V1_HANDOFF_NOTE_NEWER } from '../extensions/bundle-memory/strategy.js';
+import { V1_HANDOFF_NOTE_NEWER, storedStateFault } from '../extensions/bundle-memory/strategy.js';
 import { V1_BESIDE_DEFER_WAIT_MS } from '../extensions/bundle-memory/strategy.js';
 import { consumePrivateRound, NATIVE_REVIEW_HOST_PARTICIPANT, privateRoundDeferral } from '../extensions/bundle-memory/native-review.js';
 import {
@@ -6877,6 +6877,182 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
       expect(internals(tight.h).v1CarryThrough({ limit: LIMIT_70K }, answer.sequence)).toBe(mark.sequence);
       expect(between.sequence).toBeGreaterThan(done.sequence);
     }, 60_000);
+
+    // ---- v1CarryTurnsPercent after a credited Review: the next window opens with the record and the last whole turns it
+    // covers. LIMIT_70K: 10% is 8_750 tokens, 25% (the newest turn alone) is 21_875, the admission cap 70_000.
+    const KEPT_LINE = 'The first messages after it are the last ones it covers, kept word for word.';
+    const CARRY = { v1Handoff: true, v1CarryTurnsPercent: 10, v1PressureMaxAttempts: 2 };
+    const spanOf = (request: unknown) => /Review only messages (\d+) to (\d+)/.exec(JSON.stringify(request))!.slice(1).map(Number);
+
+    test('kept after a credited Review: the window opens with the record and the last whole turns, a tool turn with its call and result; they are neither reviewed again nor counted as unreviewed, and a restart moves nothing again', async () => {
+      const { h, clock, reopen } = await handoffHarness({ ...CARRY, v1Timeline: true });
+      await realWake(h, 'OLD-A: ' + prose(40_000));
+      await realWake(h, 'FIRST: what do we know about meetings?');
+      await until(() => rowWith(h, 'FIRST-ANSWER') !== undefined, 'the tool turn was not answered');
+      await h.fw.runUntilIdle();
+      await realWake(h, 'SECOND: thanks. ' + prose(3_000));
+      const through = h.cm.getAllMessages().at(-1)!.sequence;
+      const first = rowWith(h, 'FIRST: what do we know')!.sequence;
+      await reviewNow(h, clock, noChange(ONE));
+      expect(state(h).v1WindowMove).toEqual({ throughSequence: through, startSequence: first, handoff: ONE });
+
+      // A restart between the credit and the move: the move is still owed, with its kept turns.
+      const r = await reopen(h);
+      const next = await realWake(r, 'NEXT: and where do we meet?');
+      expect(r.strategy.getAnchor()).toBe(first);
+      expect(state(r)).toMatchObject({ v1CarriedThrough: through, v1Handoff: { anchor: first, text: ONE } });
+      expect(state(r).v1WindowMove ?? null).toBeNull();
+      expect(firstText(next)).toContain('HANDOFF-ONE');
+      expect(firstText(next)).toContain(KEPT_LINE);
+      expect(firstText(next)).not.toContain('Messages after it are newer');
+      const sent = JSON.stringify(next.messages);
+      const at = ['HANDOFF-ONE', 'FIRST: what do we know', 'look-1', 'synthetic note text', 'FIRST-ANSWER', 'SECOND: thanks.', 'NEXT: and where'].map((m) => sent.indexOf(m));
+      expect(at.every((i) => i >= 0)).toBe(true);
+      expect([...at].sort((a, b) => a - b)).toEqual(at);
+      expect(sent).not.toContain('OLD-A');
+      expect(r.toolCalls).toEqual([]);
+
+      // A restart after the move: the same window, nothing moves again.
+      const s = await reopen(r);
+      expect([s.strategy.getAnchor(), state(s).v1CarriedThrough]).toEqual([first, through]);
+      const outcomes = outcomesOf(s);
+      const again = await realWake(s, 'AGAIN: one more thing.');
+      expect(s.strategy.getAnchor()).toBe(first);
+      expect(firstText(again)).toBe(firstText(next));
+      const end = s.cm.getAllMessages().at(-1)!.sequence;
+
+      // The next Review: the kept turns stand in its request, and it is told to review what follows them.
+      const nextRow = rowWith(s, 'NEXT: and where')!.sequence;
+      clock.now += 31_000;
+      s.scripted.completeReplies.push(noChange(TWO));
+      clock.now += 3_600_000 - 900_000; // The small window reviews at the cache TTL start.
+      await s.fw.maintenanceTick();
+      await s.fw.runUntilIdle();
+      expect(outcomes).toEqual(['credited']);
+      expect(spanOf(reviewRequests(s).at(-1)!)).toEqual([nextRow, end]);
+      expect(JSON.stringify(reviewRequests(s).at(-1)!)).toContain('SECOND: thanks.');
+      expect(s.strategy.getV1Timeline().map((e) => [e.kind, e.fromSequence, e.throughSequence])).toEqual([
+        ['credited', rowWith(s, 'OLD-A')!.sequence, through], ['credited', nextRow, end]]);
+      expect(s.strategy.getV1Gaps()).toEqual([]);
+
+      // And the window after it: the newer record, and turns of both stretches.
+      const third = await realWake(s, 'THIRD: go on.');
+      expect(firstText(third)).toContain('HANDOFF-TWO');
+      expect(firstText(third)).not.toContain('HANDOFF-ONE');
+      expect(JSON.stringify(third.messages)).toContain('SECOND: thanks.');
+      expect(JSON.stringify(third.messages)).toContain('AGAIN: one more thing.');
+      expect(state(s).v1CarriedThrough).toBe(end);
+      expect(s.inferenceErrors).toEqual([]);
+    }, 120_000);
+
+    test('kept after a credited Review: at most five turns within the target; the newest alone up to a quarter of the limit, and none where it is larger', async () => {
+      const opens = async (...turns: Array<[string, number]>) => {
+        const { h, clock } = await handoffHarness(CARRY);
+        await realWake(h, 'OLD-A: ' + prose(30_000));
+        for (const [mark, tokens] of turns) await realWake(h, `${mark}: ` + prose(tokens));
+        await reviewNow(h, clock, noChange(ONE));
+        const next = JSON.stringify((await realWake(h, 'NEXT: and where do we meet?')).messages);
+        expect(next).toContain('HANDOFF-ONE');
+        expect(tracesOf(h, 'inference:held')).toEqual([]);
+        return [...turns.map(([mark]) => mark), 'OLD-A'].filter((mark) => next.includes(`${mark}: `));
+      };
+      expect(await opens(...[1, 2, 3, 4, 5, 6, 7].map((n): [string, number] => [`TINY-${n}`, 200])))
+        .toEqual(['TINY-3', 'TINY-4', 'TINY-5', 'TINY-6', 'TINY-7']);
+      expect(await opens(['MID-1', 5_000], ['MID-2', 5_000])).toEqual(['MID-2']);
+      expect(await opens(['MID-1', 1_000], ['BIG', 15_000])).toEqual(['BIG']);
+      expect(await opens(['MID-1', 1_000], ['HUGE', 24_000])).toEqual([]);
+    }, 180_000);
+
+    test('kept after a credited Review: a new message always has room: where it does not fit beside the kept turns, the window opens without them, with the record, and the message is answered at once', async () => {
+      const { h, clock } = await handoffHarness(CARRY);
+      await realWake(h, 'OLD-A: ' + prose(30_000));
+      await realWake(h, 'BIG: ' + prose(15_000));
+      const through = h.cm.getAllMessages().at(-1)!.sequence;
+      await reviewNow(h, clock, noChange(ONE));
+      expect(state(h).v1WindowMove).toMatchObject({ startSequence: rowWith(h, 'BIG: ')!.sequence, throughSequence: through });
+      const next = await realWake(h, 'WIDE: ' + prose(58_000));
+      expect(h.strategy.getAnchor()).toBe(rowWith(h, 'WIDE: ')!.sequence);
+      expect(state(h).v1CarriedThrough).toBeUndefined();
+      expect(firstText(next)).toContain('HANDOFF-ONE');
+      expect(firstText(next)).not.toContain(KEPT_LINE);
+      expect(JSON.stringify(next.messages)).not.toContain('BIG: ');
+      expect(tracesOf(h, 'inference:held')).toEqual([]);
+      expect(h.strategy.getV1Gaps()).toEqual([]);
+    }, 90_000);
+
+    test('kept after a credited Review: a first request refused all the same moves past the kept turns, with the record, no second Review and no gap', async () => {
+      const { h, clock } = await handoffHarness(CARRY);
+      const outcomes = outcomesOf(h);
+      await realWake(h, 'OLD-A: ' + prose(30_000));
+      await realWake(h, 'BIG: ' + prose(15_000));
+      await reviewNow(h, clock, noChange(ONE));
+      const finished = h.notices.length;
+      // What the last request held beside its rows, measured too low: the kept turns seem to fit, and the admission refuses them.
+      internals(h).v1RequestBeside = -30_000;
+      await h.say('WIDE: ' + prose(54_000));
+      for (let i = 0; i < 3; i++) await h.fw.maintenanceTick();
+      await until(() => JSON.stringify(ordinaryRequests(h).at(-1)!.messages).includes('WIDE: '), 'the held message was not answered', 20_000);
+      await h.fw.runUntilIdle();
+      const last = ordinaryRequests(h).at(-1)!;
+      expect(h.strategy.getAnchor()).toBe(rowWith(h, 'WIDE: ')!.sequence);
+      expect(firstText(last)).toContain('HANDOFF-ONE');
+      expect(JSON.stringify(last.messages)).not.toContain('BIG: ');
+      expect(tracesOf(h, 'inference:held')).toHaveLength(1);
+      expect(outcomes).toEqual(['credited']);
+      expect(h.strategy.getV1Gaps()).toEqual([]);
+      expect(h.strategy.getV1PressureRecovery()).toBeNull();
+      expect(h.notices.slice(finished).filter((n) => /finished/i.test(n.message))).toEqual([]);
+      expect(h.inferenceErrors).toEqual([]);
+    }, 90_000);
+
+    test('kept after a credited Review: a held message opens the window with the kept turns; a restart before that window was admitted moves nothing again and reviews nothing again', async () => {
+      const { h, clock, reopen } = await handoffHarness(CARRY);
+      await realWake(h, 'OLD-A: ' + prose(40_000));
+      await realWake(h, 'SMALL: a short question.');
+      const through = h.cm.getAllMessages().at(-1)!.sequence;
+      const small = rowWith(h, 'SMALL: ')!.sequence;
+      h.scripted.completeReplies.push(noChange(ONE));
+      await h.say('WAKE-B: ' + prose(35_000));
+      for (let i = 0; i < 3; i++) await h.fw.maintenanceTick();
+      await until(() => JSON.stringify(ordinaryRequests(h).at(-1)!.messages).includes('WAKE-B: '), 'the held message was not answered', 20_000);
+      await h.fw.runUntilIdle();
+      expect(h.strategy.getAnchor()).toBe(small);
+      expect(state(h).v1CarriedThrough).toBe(through);
+      expect(firstText(ordinaryRequests(h).at(-1)!)).toContain(KEPT_LINE);
+      expect(reviewRequests(h)).toHaveLength(1);
+      // The state such a crash leaves: the window has moved, the episode's end is not saved.
+      const inner = h.strategy as unknown as { state: Record<string, unknown>; persistState(): void };
+      inner.state = { ...inner.state, v1Pressure: { boundary: through, attempts: 1, actualTokens: 76_000, capTokens: 70_000,
+        limitTokens: LIMIT_70K, startedAt: new Date(clock.now).toISOString() } };
+      inner.persistState();
+      const r = await reopen(h);
+      await r.fw.maintenanceTick();
+      await realWake(r, 'AFTER: hello.');
+      expect([r.strategy.getAnchor(), state(r).v1CarriedThrough]).toEqual([small, through]);
+      expect(r.strategy.getV1PressureRecovery()).toBeNull();
+      expect(reviewRequests(r)).toEqual([]);
+      expect(r.strategy.getV1Gaps()).toEqual([]);
+    }, 120_000);
+
+    test('kept after a credited Review: a move an earlier Host left owed names no kept turn, and its window opens as it did there; the two stored figures are bounded by the credit', async () => {
+      const { h, clock, reopen } = await handoffHarness(CARRY);
+      await realWake(h, 'OLD-A: ' + prose(30_000));
+      await realWake(h, 'SMALL: a short question.');
+      const through = h.cm.getAllMessages().at(-1)!.sequence;
+      await reviewNow(h, clock, noChange(ONE));
+      const inner = h.strategy as unknown as { state: Record<string, unknown>; persistState(): void };
+      inner.state = { ...inner.state, v1WindowMove: { throughSequence: through, handoff: ONE } };
+      inner.persistState();
+      const stored = h.strategy.getState();
+      expect(storedStateFault(stored, through)).toBeNull();
+      expect(storedStateFault({ ...stored, v1WindowMove: { throughSequence: through, startSequence: through + 1 } }, through + 1)).toBe('Invalid stored v1 window move');
+      expect(storedStateFault({ ...stored, v1CarriedThrough: through + 1 }, through + 1)).toBe('Invalid stored v1 window move');
+      const r = await reopen(h);
+      const next = await realWake(r, 'NEXT: and where do we meet?');
+      expect(r.strategy.getAnchor()).toBe(rowWith(r, 'NEXT: ')!.sequence);
+      expect(firstText(next)).toContain('HANDOFF-ONE');
+      expect(firstText(next)).not.toContain(KEPT_LINE);
+    }, 90_000);
 
     test('a handoff opens only the window that follows its credited stretch directly: a window that starts further on, past rows moved past some other way, takes no handoff', async () => {
       const { h, clock } = await handoffHarness({ v1Handoff: true });

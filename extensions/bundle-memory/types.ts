@@ -272,7 +272,15 @@ export interface NativeReviewConfig {
   /**
    * v1AutoStart only. A whole percent of the configured context limit, an
    * integer from 1 to 25 (10 is a tenth of the limit; the resolved config
-   * carries it as the fraction `v1CarryTurnsFraction`): the soft target for whole turns kept when a pressure
+   * carries it as the fraction `v1CarryTurnsFraction`): the soft target for whole turns the next window keeps.
+   *
+   * After a credited Review the next window opens with its Timeline record and the last 1-5 whole turns
+   * that Review read, so the conversation goes on word for word. They are reviewed already: no Review
+   * reads them as new and nothing counts them as unreviewed. The newest is kept up to
+   * V1_CARRY_TURNS_MAX_FRACTION of the limit, older ones only within the target, and none where they would
+   * leave too little room for the messages that wait (v1CarryStart, v1NextWindowStart).
+   *
+   * It is also the target when a pressure
    * episode's Review failed and the stretch through B is moved past as a
    * gap. The next window then starts at the oldest of the last 1-5 whole
    * turns before the held input instead of right after B, and the gap ends
@@ -747,7 +755,7 @@ export interface ResolvedNativeReviewConfig {
   v1Snapshot?: true;
   /** v1Snapshot: a round of the pass is sent beside an ordinary turn alive (NativeReviewConfig.v1SnapshotBeside). */
   v1SnapshotBeside?: true;
-  /** v1AutoStart: whole turns kept after a failed pressure Review (NativeReviewConfig.v1CarryTurnsPercent / 100). */
+  /** v1AutoStart: whole turns the next window keeps, after a credited Review and after a failed pressure Review (NativeReviewConfig.v1CarryTurnsPercent / 100). */
   v1CarryTurnsFraction?: number;
   /** v1AutoStart: credited stretches and gaps are recorded in the timeline (NativeReviewConfig.v1Timeline). */
   v1Timeline?: true;
@@ -786,7 +794,10 @@ export interface ResolvedNativeReviewConfig {
   v1PressureMaxAttempts?: number;
 }
 
-/** The largest soft target for turns kept after a failed pressure Review (nativeReview.v1CarryTurnsPercent / 100). */
+/**
+ * The largest soft target for kept turns (nativeReview.v1CarryTurnsPercent / 100), and the most the newest one alone
+ * may be after a credited Review.
+ */
 export const V1_CARRY_TURNS_MAX_FRACTION = 0.25;
 
 /** Default bound on a v1 pass's ordinary-start hold (nativeReview.v1HoldTimeoutMs). */
@@ -1793,6 +1804,12 @@ export interface PersistedBundleStrategyState {
    */
   v1Handoff?: PersistedV1Handoff | null;
   /**
+   * nativeReview.v1CarryTurnsPercent only: the window that stands opened with rows a Review had already credited,
+   * through this one (v1WindowMove.startSequence). Written in the same state write as its anchor and dropped with the
+   * next one. Absent: the window opened after everything its Timeline record covers.
+   */
+  v1CarriedThrough?: Sequence;
+  /**
    * nativeReview.v1Handoff only: the whole Timeline records the Reviews of this window and the next are given
    * (timeline-context.ts), written in the same state write as the credit: the newest complete one that ends
    * before the window that stood at that credit, what later stretches left in place of one (until their records
@@ -1853,8 +1870,13 @@ export type OwnerAdoptionRecord =
 
 /** A credited v1 window pass's owed move (PersistedBundleStrategyState.v1WindowMove). */
 export interface PersistedV1WindowMove {
-  /** The pass's credited boundary: the next window starts at the first row after it. */
+  /** The pass's credited boundary: the next window starts at the first row after it, or at `startSequence`. */
   throughSequence: Sequence;
+  /**
+   * nativeReview.v1CarryTurnsPercent: the first row the next window keeps, at or before `throughSequence`: the last
+   * whole turns the pass reviewed. Absent (and in state an earlier Host wrote): none is kept.
+   */
+  startSequence?: Sequence;
   /** nativeReview.v1Handoff: the handoff that pass's final decision returned, for the window the move opens. */
   handoff?: string;
   /**

@@ -794,6 +794,11 @@ const specs: Record<string, ReviewPromptSpec> = {
     required: ['not a request'],
   },
   latestTimelineNewer: { text: 'Messages after it are newer; where they differ, they are right.' },
+  // Instead of latestTimelineNewer where the window keeps the last turns the record covers (v1CarryTurnsPercent).
+  latestTimelineKept: {
+    text: 'The first messages after it are the last ones it covers, kept word for word. Later messages are newer; where they ' +
+      'differ, they are right.',
+  },
   // The note that opens a window started after held input that did not fit (v1WithSkipNote).
   skipNote: {
     text: '[Some earlier messages did not fit in this window and were left out. They are not in your notes yet, but they ' +
