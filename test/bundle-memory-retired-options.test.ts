@@ -2,7 +2,7 @@
 // "off" keeps loading (the option is ignored); one that asks for the removed behaviour is refused.
 import './bundle-memory-host.js';
 import { describe, expect, test } from 'bun:test';
-import { refuseRemovedReviewModes, resolveBundleMemoryConfig } from '../extensions/bundle-memory/types.js';
+import { refuseRemovedReviewModes, resolveBundleMemoryConfig, retiredLimitsOf } from '../extensions/bundle-memory/types.js';
 
 const base = {
   bundlePath: '/tmp/fictional-bundle',
@@ -54,6 +54,32 @@ describe('retired top-level options: proactiveReview', () => {
     expect(() => resolveBundleMemoryConfig({ ...base, proactiveReview: { enabled: true, idleDelayMs: 60_000 } }))
       .toThrow('bundle-memory proactiveReview was removed');
     expect(() => resolveBundleMemoryConfig({ ...base, proactiveReview: true })).toThrow('bundle-memory proactiveReview was removed');
+  });
+});
+
+describe('retired limits of a Review pass', () => {
+  test('a recipe that still counts rounds, reads or folds loads as without them, whatever the value, and each is named to the operator', () => {
+    const old = {
+      ...base,
+      readBeforeWrite: { enabled: true, maxReadCalls: 0, maxRounds: 'six' },
+      nativeReview: {
+        enabled: true, v1Window: true, v1AutoStart: true,
+        v1IdleReview: { maxPlanUpdates: 8, maxRounds: 999, maxReadCalls: null }, compaction: { maxCompactions: 3 },
+      },
+    };
+    const plain = { ...base, nativeReview: { ...old.nativeReview, v1IdleReview: { maxPlanUpdates: 8 }, compaction: {} } };
+    expect(resolveBundleMemoryConfig(old)).toEqual(resolveBundleMemoryConfig(plain));
+    expect(retiredLimitsOf(old)).toEqual([
+      'readBeforeWrite.maxReadCalls', 'readBeforeWrite.maxRounds', 'nativeReview.v1IdleReview.maxReadCalls',
+      'nativeReview.v1IdleReview.maxRounds', 'nativeReview.compaction.maxCompactions',
+    ]);
+    expect(retiredLimitsOf(plain)).toEqual([]);
+    expect(retiredLimitsOf({ ...base, readBeforeWrite: false, nativeReview: null })).toEqual([]);
+  });
+
+  test('a pass folds its older rounds unless the recipe says enabled: false', () => {
+    expect(native({}).nativeReview.compaction).toEqual({ triggerFraction: 0.85, keepRecentRounds: 2, summaryMaxTokens: 2000, mode: 'model' });
+    expect(native({ compaction: { enabled: false } }).nativeReview.compaction).toBeUndefined();
   });
 });
 

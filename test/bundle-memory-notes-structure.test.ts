@@ -17,7 +17,7 @@ import {
   MAX_REVIEW_TREE_ENTRIES,
   ReviewDecisionError,
   buildIdleFoldTaskList,
-  nativeCorrectionText,
+  refusalText,
   parseReadBeforeWriteStep,
   reviewTreeAnswer,
 } from '../extensions/bundle-memory/review-runner.js';
@@ -400,9 +400,12 @@ describe('idle fold: the plan entry "folded"', () => {
   });
 
   test('the correction names the fold rule under its own prompt key', () => {
-    const text = nativeCorrectionText('plan-fold-refused', 2);
-    expect(text).toStartWith('Your last reply could not be used: a timeline record this plan lists in "folded"');
-    expect(text).not.toContain('plan-fold-refused');
+    const said = (fault: string) => refusalText({ code: 'plan-fold-refused', key: `plan-fold-${fault}`, vars: { page: TL } });
+    for (const [fault, why] of [['unread', 'which this pass has not read in full'], ['folded', 'which is folded already'],
+      ['unlinked', 'and no notes/ page this plan creates or updates links to it']] as const) {
+      expect(said(fault)).toStartWith(`Your last reply could not be used: "folded" lists ${TL}, ${why}`);
+      expect(said(fault)).not.toContain('plan-fold');
+    }
   });
 });
 

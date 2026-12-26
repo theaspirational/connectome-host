@@ -9,13 +9,14 @@ import { describe, expect, test } from 'bun:test';
 import {
   MAX_NATIVE_PLAN_UPDATES,
   nativeContentFormatLine,
-  nativeCorrectionText,
-  nativeWriteCorrectionText,
   okfyRefusalDetail,
   parseReadBeforeWriteStep,
   READ_BEFORE_WRITE_FIELD_LIMITS_LINE,
   readBeforeWriteProtocolLines,
+  decisionRefusal,
+  refusalText,
   ReviewDecisionError,
+  writeRefusal,
 } from '../extensions/bundle-memory/review-runner.js';
 import { parseDeclaredConceptTypes } from '../extensions/bundle-memory/bundle-store.js';
 import {
@@ -35,7 +36,6 @@ import {
 import { reviewPassNotice, reviewPassText, withReviewPassText } from '../extensions/bundle-memory/notices/review-pass-notice.js';
 import { MembraneError, type YieldingStream } from '@animalabs/membrane';
 import { nativeReviewPassSuffix } from '../extensions/bundle-memory/coordinator.js';
-import { nativeAllowanceNotice, nativeLookupAllowanceText } from '../extensions/bundle-memory/review-runner.js';
 import { currentPrivateProviderAttempt, markPrivateSafe, privateCallCause } from '../src/private-provider-attempt.js';
 import { GATE_VIOLATIONS } from '../src/private-messages-gate.js';
 
@@ -105,13 +105,13 @@ describe('protocol field limits match the decision parser (stated from its own c
     expect(both(planOf({ content: 'x'.repeat(CONTENT - 1) + '\u00e9' }))).toEqual(['content-invalid', 'content-invalid']);
   });
 
-  test('the Read-Before-Write protocol states the line once, after the rules and before the loop budget', () => {
+  test('the Read-Before-Write protocol states the line once, after the rules and before the reading line', () => {
     const lines = readBeforeWriteProtocolLines('gen.0',
-      { enabled: true, maxRounds: 6, maxReadCalls: 8, maxQueryHits: 5, maxQueryTokens: 2000, maxShowChars: 8000 }, undefined);
+      { enabled: true, maxQueryHits: 5, maxQueryTokens: 2000, maxShowChars: 8000 }, undefined);
     expect(lines.filter((l) => l === READ_BEFORE_WRITE_FIELD_LIMITS_LINE)).toHaveLength(1);
     const at = lines.indexOf(READ_BEFORE_WRITE_FIELD_LIMITS_LINE);
     expect(lines[at - 1]).toStartWith('At most one update.');
-    expect(lines[at + 1]).toBe('Budget: 6 rounds, 8 reads, 5 hits per search, 8000 characters per page.');
+    expect(lines[at + 1]).toBe('Read as much as you need. A search returns at most 5 hits, and "shows" returns a page up to 8000 characters. The Host answers what there is room for and names the rest under "notRead".');
   });
 });
 
@@ -120,7 +120,7 @@ describe('native decision locator (tolerant) vs the legacy strict parser', () =>
     const raw = `I reviewed the span and nothing is durable.\n${NO_CHANGE}\nThanks.`;
     expect(native(raw)).toEqual({ action: 'no_change', summary: 'nothing durable', candidates: [] });
     expect(codeOf(() => legacy(raw))).toBe('no-json-object');
-    expect(() => legacy(raw)).toThrow('Memory Review output is not valid JSON');
+    expect(() => legacy(raw)).toThrow('it is not valid JSON');
   });
 
   test('a Markdown fence with trailing prose (and a fence alone, as before)', () => {
@@ -198,16 +198,68 @@ describe('native decision locator (tolerant) vs the legacy strict parser', () =>
 });
 
 describe('the corrective round text', () => {
-  test('a fixed code and fixed sentences only; an unknown code gets the generic sentence', () => {
-    const t = nativeCorrectionText('invalid-decision-multiple-decisions', 3);
-    expect(t).toStartWith('Your last reply could not be used: it held more than one differing decision object');
-    expect(t).toContain('Reply with only the JSON object of your decision');
-    expect(t).toContain('3 rounds left. A pass corrects at most two different refusals: the same one again ends it.');
-    // The code is for the Host's log, not the model.
-    expect(t).not.toContain('invalid-decision-multiple-decisions');
-    expect(nativeCorrectionText('plan-base-mismatch', 1)).toContain('does not match the version this pass\'s own "shows" returned');
-    expect(nativeCorrectionText('tool-call-refused', 2)).toContain('tools are not available to Memory Review, and nothing was dispatched');
-    expect(nativeCorrectionText('synthetic', 1)).toContain('could not be used: it is not an admissible decision.');
+  test('one frame around the exact fault; the code is for the log, not the model', () => {
+    const t = refusalText({ code: 'plan-base-mismatch', vars: { page: 'notes/a', sha: SHA } });
+    expect(t).toBe(`Your last reply could not be used: the "baseSha256" of notes/a is not that of the version this pass read, which is ${SHA}: ` +
+      'check the change against that version. Nothing was written. Reply with only the JSON object of your next step, as the protocol says: ' +
+      'no prose, no Markdown fence, no tool call. A pass corrects at most two different refusals: the same one again ends it.');
+    expect(refusalText({ code: 'tool-call-refused' })).toContain('tools are not available to Memory Review, and nothing was dispatched');
+  });
+
+  test('a reply the parser refuses is answered with the parser\'s own words: the field, the page and the numbers', () => {
+    const said = (decision: unknown): string => {
+      try {
+        native(typeof decision === 'string' ? decision : JSON.stringify(decision));
+      } catch (err) {
+        if (err instanceof ReviewDecisionError) return refusalText(decisionRefusal(err));
+        throw err;
+      }
+      throw new Error('expected a refusal');
+    };
+    const plan = (...updates: unknown[]) => ({ action: 'plan', summary: 's', candidates: ['c'], updates });
+    const page = { path: 'notes/a', mode: 'update', baseSha256: SHA, content: 'x' };
+    const cases: Array<[unknown, string]> = [
+      ['no JSON here', 'it holds no complete JSON object'],
+      [`${NO_CHANGE} ${PLAN}`, 'it holds more than one decision object and they differ'],
+      ['["no_change"]', 'it is JSON but not an object'],
+      [{ summary: 's' }, 'its JSON object has no "action" that is a string'],
+      [{ action: 'write' }, 'its "action" is "write"; it must be "no_change", "lookup" or "plan"'],
+      [{ action: 'plan', shows: ['notes/a'], updates: [page] }, 'a "plan" does not take "shows"'],
+      [{ action: 'no_change', summary: 's'.repeat(1001) }, '"summary" holds 1001 characters, at most 1000 fit'],
+      [{ action: 'no_change', candidates: ['a', 7] }, 'candidates[1] must be a non-empty string'],
+      [{ action: 'lookup', queries: [{ text: 'a' }, { text: 'q'.repeat(501) }] }, 'queries[1].text holds 501 characters, at most 500 fit'],
+      [{ action: 'lookup', summary: 's' }, 'the lookup asks for no query and no show'],
+      [{ action: 'plan' }, 'a "plan" needs an "updates" array'],
+      [plan(...Array.from({ length: 5 }, (_, i) => ({ ...page, path: `notes/n${i}` }))), '"updates" holds 5 entries, at most 4 fit'],
+      [plan({ ...page, mode: 'replace' }), 'the update of notes/a has "mode" "replace"; this pass takes "create", "update"'],
+      [plan({ ...page, content: '' }), 'the update of notes/a needs a non-empty "content" or a "patch"'],
+      [plan({ ...page, mode: 'create', baseSha256: undefined, content: undefined }), 'the create of notes/a needs a non-empty "content"'],
+      [plan({ ...page, baseSha256: 'abc' }), 'the "baseSha256" of notes/a must be the 64-hex lowercase sha256'],
+      [plan({ ...page, mode: 'create' }), 'the "baseSha256" of notes/a must be "absent" for a create'],
+      [plan({ ...page, rationale: 'r'.repeat(501) }), 'the "rationale" of notes/a holds 501 characters, at most 500 fit'],
+    ];
+    for (const [decision, why] of cases) expect(said(decision)).toStartWith(`Your last reply could not be used: ${why}`);
+    // A page ID the parser refused: the ID as it was given, what is wrong with it, and the rule.
+    const id = said(plan({ ...page, path: 'notes/a.md' }));
+    expect(id).toContain('updates[0].path');
+    expect(id).toContain('"notes/a.md"');
+    expect(id).toContain('Give a page ID exactly as a search result or "shows" of this pass returned it');
+    // No label, index code or detail word of the log reaches the model.
+    for (const [decision] of cases) expect(said(decision)).not.toMatch(/invalid-decision|field-invalid|:type|\d+>\d+/);
+  });
+
+  test('"patch": only on an update, in place of "content", each entry a pair of different texts', () => {
+    const plan = (u: Record<string, unknown>) => JSON.stringify({ action: 'plan', updates: [{ path: 'notes/a', mode: 'update', ...u }] });
+    const patch = [{ old: 'Tuesday', new: 'Friday' }];
+    expect(native(plan({ patch }))).toEqual({ action: 'plan', summary: '', candidates: [], updates: [{ path: 'notes/a', mode: 'update', content: '', patch }] });
+    expect(native(plan({ patch, content: '' }))).toMatchObject({ updates: [{ patch }] });
+    expect(native(plan({ patch: [{ old: 'Tuesday', new: '' }] }))).toMatchObject({ updates: [{ patch: [{ old: 'Tuesday', new: '' }] }] });
+    expect(() => native(plan({ patch, content: 'x' }))).toThrow('the update of notes/a has both "content" and "patch"; send one of them');
+    expect(() => native(plan({ patch, mode: 'create' }))).toThrow('the create of notes/a names "patch", which only an update does');
+    for (const bad of [[], 'x', {}]) expect(() => native(plan({ patch: bad }))).toThrow('the "patch" of notes/a must be a non-empty array');
+    for (const bad of [{ old: '', new: 'x' }, { old: 'x' }, { new: 'x' }, { old: 'x', new: 'x' }, 'x', null]) {
+      expect(() => native(plan({ patch: [...patch, bad] }))).toThrow('patch[1] of notes/a must be {"old":"<text of the page>","new":"<other text>"}');
+    }
   });
 });
 
@@ -306,7 +358,6 @@ describe('explicit OKFy write refusal: code, declared types and the fixed correc
     expect(okfyRefusalDetail('E_PRIVATE_HARBOR_DIARY')).toBe('okfy-other');
     expect(okfyRefusalDetail('E_UNKNOWN_TYPE_X')).toBe('okfy-other');
     expect(okfyRefusalDetail('toString')).toBe('okfy-other');
-    expect(nativeWriteCorrectionText('E_PRIVATE_HARBOR_DIARY', 1, null)).not.toContain('harbor');
   });
 
   test('the content format line and the write correction carry fixed sentences and the declared types only', () => {
@@ -316,23 +367,25 @@ describe('explicit OKFy write refusal: code, declared types and the fixed correc
     expect(nativeContentFormatLine(['Memory', 'Decision'])).toContain('"type" must be one of: Memory, Decision.');
     expect(nativeContentFormatLine(null)).toContain('"type" must be one of the concept types this bundle declares.');
     expect(nativeContentFormatLine(null)).not.toContain('Memory');
-    const text = nativeWriteCorrectionText('E_UNKNOWN_TYPE', 3, ['Memory']);
-    expect(text).toStartWith("Your last reply could not be used: the memory store refused the plan's first write because a concept's frontmatter \"type\" is not one of this bundle's declared concept types (Memory); use one of them.");
-    expect(text).toContain('3 rounds left. A pass corrects at most two different refusals: the same one again ends it.');
-    expect(text).toContain('A corrected plan is checked again in full.');
+    const said = (code: string, types: readonly string[] | null) => refusalText(writeRefusal('notes/a', code, types));
+    const text = said('E_UNKNOWN_TYPE', ['Memory']);
+    expect(text).toStartWith("Your last reply could not be used: the memory store refused notes/a: its frontmatter \"type\" is not one of this bundle's declared concept types (Memory); use one of them. No other update of the plan was sent. Nothing was written.");
+    expect(text).toContain(nativeContentFormatLine(['Memory']));
     for (const code of ['E_FRONTMATTER', 'E_PROPOSAL_TRUNCATED', 'E_DIRECT_RETYPE', 'E_DIRECT_OWNER_FIELD', 'E_DIRECT_INVALID']) {
-      const corrected = nativeWriteCorrectionText(code, 1, null);
-      expect(corrected).toStartWith("Your last reply could not be used: the memory store refused the plan's first write because ");
+      expect(writeRefusal('notes/a', code, null).code).toBe(`write-refused-${okfyRefusalDetail(code)}`);
+      const corrected = said(code, null);
+      expect(corrected).toStartWith('Your last reply could not be used: the memory store refused notes/a: ');
       expect(corrected).not.toContain(okfyRefusalDetail(code));
     }
   });
 
   test('the Host\'s own timeline type is never suggested to a Review, in the format line or after E_UNKNOWN_TYPE', () => {
     expect(nativeContentFormatLine(['Memory', 'timeline', 'Decision'])).toBe(nativeContentFormatLine(['Memory', 'Decision']));
-    expect(nativeWriteCorrectionText('E_UNKNOWN_TYPE', 3, ['timeline', 'Memory'])).toBe(nativeWriteCorrectionText('E_UNKNOWN_TYPE', 3, ['Memory']));
+    const said = (types: readonly string[] | null) => refusalText(writeRefusal('notes/a', 'E_UNKNOWN_TYPE', types));
+    expect(said(['timeline', 'Memory'])).toBe(said(['Memory']));
     // Nothing else declared: the wording for types the Host cannot name.
     expect(nativeContentFormatLine(['timeline'])).toBe(nativeContentFormatLine(null));
-    expect(nativeWriteCorrectionText('E_UNKNOWN_TYPE', 3, ['timeline'])).toBe(nativeWriteCorrectionText('E_UNKNOWN_TYPE', 3, null));
+    expect(said(['timeline'])).toBe(said(null));
     // Another type of a like name stays.
     expect(nativeContentFormatLine(['Memory', 'Timeline'])).toContain('must be one of: Memory, Timeline.');
   });
@@ -423,27 +476,11 @@ describe('private call and round causes: fixed tokens, no provider attribution t
   test('the outcome line: fixed tokens and bounded counts only; anything else is left out', () => {
     expect(nativeReviewPassSuffix({ detail: 'reader-client-tool-call', round: 2, pass: 7, cause: 'reader-client-tool-call' }))
       .toBe(' detail=reader-client-tool-call round=2 pass=7 cause=reader-client-tool-call');
-    expect(nativeReviewPassSuffix({
-      detail: 'max-read-calls', round: 3, pass: 1, correction: 'lookup-over-allowance',
-      lookupLimit: { limit: 'max-read-calls', round: 3, maxRounds: 6, readCallsUsed: 8, readCallsRequested: 1, maxReadCalls: 8 },
-    })).toBe(' detail=max-read-calls round=3 pass=1 limit=max-read-calls rounds=3/6 reads-used=8 reads-requested=1 reads-max=8 correction=lookup-over-allowance');
-    expect(nativeReviewPassSuffix({
-      detail: 'max-reads-per-lookup', round: 2, pass: 1,
-      lookupLimit: { limit: 'max-reads-per-lookup', round: 2, maxRounds: 12, readCallsUsed: 0, readCallsRequested: 4, maxReadCalls: 3 },
-    })).toBe(' detail=max-reads-per-lookup round=2 pass=1 limit=max-reads-per-lookup rounds=2/12 reads-used=0 reads-requested=4 reads-max=3');
+    expect(nativeReviewPassSuffix({ round: 3, pass: 1, correction: 'reply-empty,invalid-decision-field-invalid/updates[0].rationale:501>500' }))
+      .toBe(' round=3 pass=1 correction=reply-empty,invalid-decision-field-invalid/updates[0].rationale:501>500');
+    for (const correction of ['SECRET text', 'reply-empty,', ',reply-empty', 'reply-empty/some words', '']) expect(nativeReviewPassSuffix({ correction })).toBe('');
     expect(nativeReviewPassSuffix({ detail: 'SECRET TEXT', cause: 'Provider said: no', round: -1, pass: 1.5 })).toBe('');
-    expect(nativeReviewPassSuffix({ lookupLimit: { limit: 'max-rounds', round: 2, maxRounds: 2, readCallsUsed: -1, readCallsRequested: 1, maxReadCalls: 8 } })).toBe('');
     expect(nativeReviewPassSuffix({})).toBe('');
-  });
-
-  test('allowance texts: counts and fixed sentences only', () => {
-    expect(nativeAllowanceNotice(2, 3)).toBe('');
-    expect(nativeAllowanceNotice(1, 3)).toContain('Only one round remains');
-    expect(nativeAllowanceNotice(4, 0)).toContain('No read calls remain');
-    expect(nativeLookupAllowanceText(5, 2, 3)).toBe('Your last reply could not be used: the lookup asked for 5 reads, but only 2 remain in this pass. ' +
-      'Nothing was read or written. Reply with only the JSON object of your decision: a lookup of at most 2 reads ' +
-      'in all (queries and shows together), or no_change or plan, as the protocol says: no prose, no Markdown fence, no tool call. ' +
-      '3 rounds left. A pass corrects at most two different refusals: the same one again ends it.');
   });
 });
 
@@ -642,8 +679,9 @@ describe('idle-delete-1: an idle plan may delete a notes/ page (okfy_reorganize 
   });
 
   test('the corrections name it', () => {
-    expect(nativeCorrectionText('plan-delete-linked', 2)).toContain('name the page that holds what it said in "replacedBy"');
-    expect(nativeCorrectionText('invalid-decision-mode-unsupported', 2)).toContain('(or "delete" or "move", where this pass may delete or move)');
+    expect(refusalText({ code: 'plan-delete-linked', vars: { page: 'notes/old', links: 'notes/b' } }))
+      .toContain('the plan deletes notes/old, and another page links to it (notes/b): name the page that holds what it said in "replacedBy"');
+    expect(() => idle(plan({ ...gone, mode: 'drop' }))).toThrow('the update of notes/old has "mode" "drop"; this pass takes "create", "update", "delete"');
   });
 });
 

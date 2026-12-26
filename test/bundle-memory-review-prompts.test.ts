@@ -16,12 +16,13 @@ import {
 import {
   DEFAULT_REVIEW_PROMPTS,
   MAX_REVIEW_PROMPT_CHARS,
+  RETIRED_REVIEW_PROMPT_KEYS,
   REVIEW_PROMPT_SPECS,
   ReviewPrompts,
   nestedReviewPrompts,
   resolveReviewPrompts,
 } from '../extensions/bundle-memory/review-prompts.js';
-import { nativeCorrectionText } from '../extensions/bundle-memory/review-runner.js';
+import { refusalText } from '../extensions/bundle-memory/review-runner.js';
 import { V1_HANDOFF_WAKE_TEXT, handoffWakeMessage } from '../extensions/bundle-memory/handoff-wake.js';
 import { COMPACTION_NOTE_LEAD, renderCompactionNote } from '../extensions/bundle-memory/review-compaction.js';
 import { readDnaManifest } from '../extensions/bundle-memory/dna-manifest.js';
@@ -65,9 +66,9 @@ describe('bundle-memory prompts — configuration', () => {
     const text = `  Late source. ${CANARY}\n\nSecond paragraph.  `;
     const cfg = resolveBundleMemoryConfig({
       ...base,
-      prompts: { transcriptHeader: text, corrections: { lookupAllowanceNone: 'No reads left.' } },
+      prompts: { transcriptHeader: text, corrections: { timelineMisclassifiedKeep: 'Leave it.' } },
     });
-    expect(cfg.prompts).toEqual({ transcriptHeader: text, 'corrections.lookupAllowanceNone': 'No reads left.' });
+    expect(cfg.prompts).toEqual({ transcriptHeader: text, 'corrections.timelineMisclassifiedKeep': 'Leave it.' });
     expect(Object.isFrozen(cfg.prompts)).toBe(true);
   });
 
@@ -79,13 +80,36 @@ describe('bundle-memory prompts — configuration', () => {
   test('a retired key still loads and is ignored: the Host no longer sends it, and the dump no longer lists it', () => {
     const cfg = resolveBundleMemoryConfig({
       ...base,
-      prompts: { corrections: { hitsUninspected: `${CANARY} {ids} {bogus}`, hitsReadsLeft: 'x', lookupAllowanceNone: 'No reads left.' } },
+      prompts: { corrections: { hitsUninspected: `${CANARY} {ids} {bogus}`, hitsReadsLeft: 'x', timelineMisclassifiedKeep: 'Leave it.' } },
     });
-    expect(cfg.prompts).toEqual({ 'corrections.lookupAllowanceNone': 'No reads left.' });
+    expect(cfg.prompts).toEqual({ 'corrections.timelineMisclassifiedKeep': 'Leave it.' });
     expect(resolveReviewPrompts({ corrections: { hitsUninspected: 'x' } })).toBeUndefined();
     expect(REVIEW_PROMPT_SPECS['corrections.hitsUninspected']).toBeUndefined();
     expect(REVIEW_PROMPT_SPECS['corrections.hitsReadsLeft']).toBeUndefined();
     expect(JSON.stringify(nestedReviewPrompts())).not.toContain('hitsUninspected');
+  });
+
+  test('every retired key loads, whatever it says, and none of them is a text the Host still has', () => {
+    for (const key of RETIRED_REVIEW_PROMPT_KEYS) {
+      expect(REVIEW_PROMPT_SPECS[key], key).toBeUndefined();
+      const nested = key.split('.').reduceRight<unknown>((inner, part) => ({ [part]: inner }), `${CANARY} {bogus}`);
+      expect(resolveReviewPrompts(nested), key).toBeUndefined();
+    }
+  });
+
+  test('a text worded for a removed limit is ignored, and the Host sends its own', () => {
+    const p = resolveReviewPrompts({
+      corrections: { frame: 'Refused: {why}. {roundsLeft} rounds left.' }, protocol: 'Budget: {loopBudget}.', gap: { ids: '{idRule}' },
+      transcriptHeader: 'Records:',
+    });
+    expect(p).toEqual({ transcriptHeader: 'Records:' });
+  });
+
+  test('a compaction text keeps its placeholders, each once (context-manager refuses any other)', () => {
+    const { summary, update } = { summary: REVIEW_PROMPT_SPECS['compaction.summary']!.text, update: REVIEW_PROMPT_SPECS['compaction.update']!.text };
+    expect(refusal(() => resolveReviewPrompts({ compaction: { summary: summary.replace('{transcript}', '') } }))).toMatch(/must keep \{transcript\}/);
+    expect(refusal(() => resolveReviewPrompts({ compaction: { summary: `${summary} {transcript}` } }))).toMatch(/must hold \{transcript\} only once/);
+    expect(refusal(() => resolveReviewPrompts({ compaction: { update: `${update} {previous}` } }))).toMatch(/must hold \{previous\} only once/);
   });
 
   test('refuses unknown keys, wrong shapes, blank, oversize and control characters without echoing content', () => {
@@ -109,8 +133,8 @@ describe('bundle-memory prompts — configuration', () => {
   });
 
   test('refuses a placeholder the text does not take, and keeps unrelated braces literal', () => {
-    expect(refusal(() => resolveReviewPrompts({ 'corrections': { evicted: `${CANARY} {fromSequence}` } })))
-      .toMatch(/prompts\.corrections\.evicted uses the placeholder \{fromSequence\}/);
+    expect(refusal(() => resolveReviewPrompts({ 'corrections': { frame: `${CANARY} {fromSequence}` } })))
+      .toMatch(/prompts\.corrections\.frame uses the placeholder \{fromSequence\}/);
     // JSON examples and non-identifier braces are text, not placeholders.
     const ok = resolveReviewPrompts({ transcriptHeader: 'Records like {"a":1} and { spaced } and {1x}:' });
     expect(new ReviewPrompts(ok).text('transcriptHeader')).toBe('Records like {"a":1} and { spaced } and {1x}:');
@@ -142,9 +166,9 @@ describe('bundle-memory prompts — notes lookup', () => {
 
 describe('bundle-memory prompts — filling', () => {
   test('a value is put in once and never read again for placeholders', () => {
-    const p = new ReviewPrompts({ 'corrections.frame': 'Refused {code} because {why}; rounds {roundsLeft}.' });
-    expect(p.text('corrections.frame', { code: '{roundsLeft}', why: '{code}', roundsLeft: 3 }))
-      .toBe('Refused {roundsLeft} because {code}; rounds 3.');
+    const p = new ReviewPrompts({ 'corrections.frame': 'Refused {code} because {why};{more}' });
+    expect(p.text('corrections.frame', { code: '{more}', why: '{code}', more: ' next.' }))
+      .toBe('Refused {more} because {code}; next.');
   });
 
   test('overridden() lists the keys; paragraphs() splits a text at blank lines', () => {
@@ -156,14 +180,12 @@ describe('bundle-memory prompts — filling', () => {
 
   test('corrections, the handoff wake and the compaction note take the recipe text', () => {
     const p = new ReviewPrompts({
-      'corrections.frame': 'Refused ({code}): {why} Rounds left: {roundsLeft}.',
+      'corrections.frame': 'Refused ({code}): {why}. Go on.',
       handoffWake: '[memory-window] Wake from the Host.',
       'compaction.note': 'Earlier rounds, summarized:\n\n{summary}',
     });
-    const text = nativeCorrectionText('E_NATIVE_REPLY_NOT_JSON', 2, 3, p);
-    expect(text.startsWith('Refused (E_NATIVE_REPLY_NOT_JSON): ')).toBe(true);
-    expect(text.endsWith(' Rounds left: 2.')).toBe(true);
-    expect(nativeCorrectionText('E_NATIVE_REPLY_NOT_JSON', 2, 3)).not.toBe(text);
+    expect(refusalText({ code: 'reply-empty' }, p)).toBe('Refused (reply-empty): it held no text. Go on.');
+    expect(refusalText({ code: 'reply-empty' })).toStartWith('Your last reply could not be used: it held no text. Nothing was written.');
 
     expect(handoffWakeMessage(9, p.text('handoffWake')).content).toEqual([{ type: 'text', text: '[memory-window] Wake from the Host.' }]);
     expect(handoffWakeMessage(9).content).toEqual([{ type: 'text', text: V1_HANDOFF_WAKE_TEXT }]);
@@ -320,7 +342,7 @@ describe('bundle-memory prompts — recipe loader and print script', () => {
     process.env.OKFY_MEMORY_COMMAND = '/synthetic/okfy-mcp';
     let message = '';
     try {
-      await loadRecipeForStart(writeRecipe({ corrections: { evicted: `${CANARY} \${${VAR}}` } }));
+      await loadRecipeForStart(writeRecipe({ corrections: { frame: `${CANARY} \${${VAR}}` } }));
     } catch (err) {
       message = err instanceof Error ? err.message : String(err);
     }

@@ -83,6 +83,7 @@ import type { Membrane, NormalizedRequest } from '@animalabs/membrane';
 import { storedBodyDigest, type AnsweredRequestReceipt } from '@animalabs/agent-framework';
 import { OPERATION_ID_RE, digest as sha256Text } from './okfy.js';
 import type { BundleMemoryCoordinator, NativeReviewPassCode, NativeReviewPassStage, UnreconciledReviewWrite } from './coordinator.js';
+import { correctionLabels } from './coordinator.js';
 import { buildAtomicUnits, checkCutAt, getToolResultIds, getToolUseIds, type CutAtBlocker } from './cut-planner.js';
 import { isPrivateAttemptViewSupported } from './host-private-attempts.js';
 import { effectiveNativeOutputReserveTokens } from './review-room.js';
@@ -3474,7 +3475,7 @@ export class BundleMemoryStrategy implements ContextStrategy {
                 : 'pass-failed';
     pressure.lastFailure = { reason: sent ? 'review-failed' : 'review-not-started', cause };
     const failedRound = outcome && !outcome.ok && outcome.nativeFailureRound ? `, round=${outcome.nativeFailureRound}` : '';
-    const corrected = outcome && !outcome.ok && outcome.nativeCorrection?.split(',').every((code) => GAP_CAUSE_RE.test(code))
+    const corrected = outcome && !outcome.ok && correctionLabels(outcome.nativeCorrection)
       ? `, correction=${outcome.nativeCorrection}` : '';
     console.warn(`[bundle-memory] v1 pressure attempt ${pressure.attempts}/${maxAttempts} ` +
       `${sent ? 'failed after a model round' : 'sent no model round'}: ${cause} ` +

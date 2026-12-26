@@ -36,6 +36,10 @@ import { DEFAULT_REVIEW_PROMPTS, ReviewPrompts } from './review-prompts.js';
 export const DEFAULT_REVIEW_WRITE_ALERT_KIND = 'bundle-review-write-uncertain';
 /** A fixed lowercase stage token (a native pass's failure detail or correction code). */
 const NATIVE_STAGE_TOKEN = /^[a-z][a-z0-9-]{0,63}$/;
+/** The refusals a pass corrected (ReviewProgress.corrections), comma-separated: a code, or a code with its field and size. */
+const CORRECTION_LABELS = /^(?:[a-z][a-z0-9-]{0,63}(?:\/[A-Za-z0-9[\].:>-]{1,64})?(?:,(?!$)|$))+$/;
+export const correctionLabels = (value: string | undefined): string | undefined =>
+  value !== undefined && CORRECTION_LABELS.test(value) ? value : undefined;
 
 export type NativeReviewPassCode =
   | NativeReviewFailureCode
@@ -75,8 +79,7 @@ function count(value: unknown): number | undefined {
 export function nativeReviewPassSuffix(stage: NativeReviewPassStage): string {
   const token = (value: string | undefined) => value !== undefined && NATIVE_STAGE_TOKEN.test(value) ? value : undefined;
   const detail = token(stage.detail);
-  // One or two correction codes, comma-separated.
-  const correction = stage.correction?.split(',').every((code) => token(code) !== undefined) ? stage.correction : undefined;
+  const correction = correctionLabels(stage.correction);
   const cause = token(stage.cause);
   const round = stage.round !== undefined && Number.isSafeInteger(stage.round) && stage.round > 0 ? stage.round : undefined;
   const pass = stage.pass !== undefined && Number.isSafeInteger(stage.pass) && stage.pass > 0 ? stage.pass : undefined;
