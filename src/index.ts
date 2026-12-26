@@ -661,6 +661,7 @@ agents: [withToolIsolation(agentConfig, isolated)],
     maintenanceIntervalMs: recipe.maintenanceIntervalMs,
     inferenceBounds: recipe.inferenceBounds,
     toolResultInlineMaxChars: recipe.toolResultInlineMaxChars,
+    ...(isolated?.toolResultDirectory ? { toolResultFiles: { directory: isolated.toolResultDirectory } } : {}),
   });
 
   try {

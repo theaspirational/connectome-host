@@ -1,7 +1,7 @@
 // modules.workspace beside Bundle Memory: allowed where no mount and no setting of it reaches the memory folder, the session
 // store or the private clones of a publication; and what the workspace and agent.strategy.maxMessageTokens do for tool results.
 import { afterEach, beforeEach, describe, expect, test } from 'bun:test';
-import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { WorkspaceModule, type AgentFramework, type McplServerConfig, type Module } from '@animalabs/agent-framework';
@@ -96,7 +96,7 @@ describe('tool results', () => {
     getTools: () => [{ name: 'dump', description: 'Synthetic.', inputSchema: { type: 'object', properties: { n: { type: 'number' } } as never } }],
     async handleToolCall(call) { return { success: true, data: `DUMP-${(call.input as { n: number }).n} ` + 'x'.repeat(LONG) }; },
   };
-  const shown = async (more: { maxMessageTokens?: number; modules?: Module[] }, made: (framework: AgentFramework) => void = () => {}) => {
+  const shown = async (more: { maxMessageTokens?: number; toolResultDirectory?: string; modules?: Module[] }, made: (framework: AgentFramework) => void = () => {}) => {
     const h = await v1Host({ contextBudgetTokens: 160_000, ...more, modules: [files, ...(more.modules ?? [])] });
     made(h.fw);
     h.scripted.ordinary.push(() => [1, 2, 3, 4, 5, 6].map((n) => ({ type: 'tool_use', id: `call-${n}`, name: 'files--dump', input: { n } })) as never, () => text('Read.'));
@@ -114,6 +114,17 @@ describe('tool results', () => {
     // It cuts no message of a person.
     await h.turn('PERSON: ' + prose(30_000));
     expect(JSON.stringify(h.requests('stream').at(-1)!.messages)).toContain('PERSON: ' + prose(30_000));
+  }, 60_000);
+
+  test('without a workspace, and with a shell: each whole result is a file that the notice says how to read, and the window is reviewed as usual', async () => {
+    const { h, results, chars } = await shown({ maxMessageTokens: 25_000, toolResultDirectory: at('data/tool-results') });
+    expect(chars).toBeLessThanOrEqual(101_000);
+    const paths = [...results.matchAll(/full content in a file\. Read them in your shell: tail -c \+\d+ '(\/[^']+\.txt)' \| head -c \d+/g)].map((m) => m[1]!);
+    expect(paths.map((path) => readFileSync(path, 'utf8').slice(0, 7))).toEqual([1, 2, 3, 4, 5, 6].map((n) => `DUMP-${n} `));
+    for (const path of paths) expect(readFileSync(path, 'utf8')).toHaveLength(LONG + 7);
+    h.scripted.reviews.push(noChange('Decided: RECORD-ONE.'));
+    expect(await h.strategy.triggerMemoryReview()).toMatchObject({ ok: true });
+    expect(h.strategy.getReviewedThroughSequence()).toBe(h.cm.getAllMessages().at(-1)!.sequence);
   }, 60_000);
 
   test('with a workspace the whole result is kept as a file of a mount, the agent can write there, and the window is reviewed as usual', async () => {

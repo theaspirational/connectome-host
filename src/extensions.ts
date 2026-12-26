@@ -122,6 +122,10 @@ export interface ToolIsolationResult {
    *  calls them (agent-framework's AgentConfig.denyToolsAtDispatch), added to
    *  the agent's own. */
   denyToolsAtDispatch: string[];
+  /** An absolute path of a folder for the whole text of cut tool results
+   *  (agent-framework's FrameworkConfig.toolResultFiles), where one of the
+   *  servers is a shell of this account, which can read it. */
+  toolResultDirectory?: string;
 }
 
 /**
@@ -567,5 +571,6 @@ export function isolateTools(
       !result.denyToolsAtDispatch.every((tool) => typeof tool === 'string')) {
     throw new Error(`extension "${extensionName}": its tool isolation must return { servers: [...], denyToolsAtDispatch: [...tool names] }`);
   }
-  return { servers: result.servers, denyToolsAtDispatch: result.denyToolsAtDispatch };
+  return { servers: result.servers, denyToolsAtDispatch: result.denyToolsAtDispatch,
+    ...(result.toolResultDirectory !== undefined ? { toolResultDirectory: result.toolResultDirectory } : {}) };
 }

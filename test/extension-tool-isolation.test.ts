@@ -41,12 +41,12 @@ describe('registerToolIsolation', () => {
     const registry = await load({ jail: `export function register(api) {
       api.registerToolIsolation((recipe, servers, storePath) => ({
         servers: servers.filter((s) => s.id === 'a').map((s) => ({ ...s, args: [recipe.name, storePath] })),
-        denyToolsAtDispatch: ['a--write'],
+        denyToolsAtDispatch: ['a--write'], toolResultDirectory: '/results',
       }));
     }` });
     expect(isolateTools(registry, recipe, servers, '/store')).toEqual({
       servers: [{ id: 'a', command: 'a', args: ['r', '/store'] }] as McplServerConfig[],
-      denyToolsAtDispatch: ['a--write'],
+      denyToolsAtDispatch: ['a--write'], toolResultDirectory: '/results',
     });
   });
 

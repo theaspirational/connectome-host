@@ -38,14 +38,21 @@ export function workspaceReach(workspace: unknown, kept: ReadonlyArray<readonly 
   if (outsideMounts !== undefined) return 'modules.workspace.outsideMounts lets the file tools reach the memory folder: remove it, and give each folder the agent needs a mount';
   if (configMount) return 'modules.workspace.configMount is a mount inside the Host session store: remove it (the wake tools change the same rules)';
   for (const { name, path } of mounts) {
-    const at = canonical(resolve(path));
-    for (const [what, keptPath] of kept) {
-      const folder = canonical(resolve(keptPath));
-      const within = (inner: string, outer: string) => inner === outer || inner.startsWith(outer.endsWith(sep) ? outer : outer + sep);
-      if (within(at, folder) || within(folder, at)) {
-        return `modules.workspace mount "${name}" (${at}) reaches ${what} (${folder}): give it a folder that neither holds that one nor lies in it`;
-      }
+    const met = overlap(path, kept);
+    if (met !== null) {
+      return `modules.workspace mount "${name}" (${canonical(resolve(path))}) reaches ${met}: give it a folder that neither holds that one nor lies in it`;
     }
+  }
+  return null;
+}
+
+/** The first of `kept` that `path` is, holds or lies in, by where each really is; or null. */
+function overlap(path: string, kept: ReadonlyArray<readonly [what: string, path: string]>): string | null {
+  const at = canonical(resolve(path));
+  const within = (inner: string, outer: string) => inner === outer || inner.startsWith(outer.endsWith(sep) ? outer : outer + sep);
+  for (const [what, keptPath] of kept) {
+    const folder = canonical(resolve(keptPath));
+    if (within(at, folder) || within(folder, at)) return `${what} (${folder})`;
   }
   return null;
 }
@@ -128,12 +135,14 @@ export function isolateMemoryTools(
   if (root === store || store.startsWith(root + sep) || root.startsWith(store + sep)) {
     refuse('the Host session store and bundle must not overlap');
   }
-  const reach = workspaceReach(recipe.modules?.workspace, [
+  // The stores of the other sessions lie beside this one, in the Host's folder of them.
+  const stores = basename(dirname(store)) === 'sessions' ? dirname(store) : store;
+  const kept = [
     ...[bundlePath, root, ...sessionBundles(bundlePath).map(name => sessionBundlePath(bundlePath, name))].map(path => ['the memory folder', path] as const),
-    // The stores of the other sessions lie beside it, in the Host's folder of them.
-    ['the Host session store', basename(dirname(store)) === 'sessions' ? dirname(store) : store],
+    ['the Host session store', stores],
     ...(readMain ? [['the private clones of the memory', publicationScratchPath(root)] as const] : []),
-  ]);
+  ] as const;
+  const reach = workspaceReach(recipe.modules?.workspace, kept);
   if (reach !== null) refuse(reach);
   const enabled = server.enabledTools;
   const blocked = (name: string) => server.disabledTools?.some(pattern => globMatch(pattern, name));
@@ -167,6 +176,11 @@ export function isolateMemoryTools(
   const prefixes = ordinary.map(s => s.toolPrefix!);
   const shared = prefixes.find((p, i) => prefixes.indexOf(p) !== i);
   if (shared !== undefined) refuse(`two resolved connectors share the toolPrefix "${shared}"`);
+  // The whole text of a cut tool result goes beside the session stores, in the Host's own folder, where the agent has a shell to
+  // read it with. Without one nothing of the agent's could, so nothing is kept.
+  const toolResultDirectory = others.some(other => ordinaryConnectors[other.id]!.kind === 'shell') ? join(dirname(stores), 'tool-results') : undefined;
+  const met = toolResultDirectory === undefined ? null : overlap(toolResultDirectory, kept);
+  if (met !== null) refuse(`the folder for cut tool results (${toolResultDirectory}) reaches ${met}`);
   const reviewServer = { ...server, args: ['serve', root], toolHints: false };
   const reads: MemoryReads = {
     server: reviewServer, root, readMain,
@@ -182,5 +196,6 @@ export function isolateMemoryTools(
     // The module's own checks are authoritative: AF exempts unknown public callers
     // and module callers, and its deny list does not inspect input.
     denyToolsAtDispatch: enabled.filter(name => !ordinaryMemoryTools.has(name)).map(name => 'memory--' + name),
+    ...(toolResultDirectory !== undefined ? { toolResultDirectory } : {}),
   };
 }

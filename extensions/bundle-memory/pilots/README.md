@@ -981,6 +981,15 @@ token-authenticated session daemon on loopback. Name it as its own kind:
 } }
 ```
 
+**Cut tool results.** With a shell connected, a tool result over the inline
+cap (24000 characters, or its share of a round) keeps its whole text in a file
+of `tool-results/` in the Host's data directory, and the notice in the cut
+result gives the `tail -c … | head -c …` that reads the elided part. The folder
+is the account's alone, Git ignores it, and past 200 MB its oldest files are
+removed. A file can hold whatever a tool returned, secrets included. Without a
+shell nothing is kept, and the notice says so; a writable workspace mount takes
+the file instead where there is one.
+
 **Recipe key, not catalog name.** `shell` above is an operator-chosen
 recipe key, the same string as the opt-in id; it is not an alias of the
 connectome-agents catalog descriptor, which is named `terminal-sessions-mcp`

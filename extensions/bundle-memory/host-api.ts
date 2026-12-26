@@ -69,6 +69,7 @@ export interface ModuleFactoryContext {
 export interface ToolIsolationResult {
   servers: McplServerConfig[];
   denyToolsAtDispatch: string[];
+  toolResultDirectory?: string;
 }
 
 export interface RecipeValidatorContext {

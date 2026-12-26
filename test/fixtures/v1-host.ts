@@ -136,6 +136,8 @@ export interface V1HostOptions {
   modules?: Module[];
   /** The recipe's agent.strategy.maxMessageTokens, as the Host sets it on the strategy. */
   maxMessageTokens?: number;
+  /** The Host's folder for the whole text of cut tool results. */
+  toolResultDirectory?: string;
   /** Open over this directory, its bundle and store as they are: a cold reopen. One that holds no bundle yet gets it. */
   reuseDir?: string;
   /** Messages come through this channel server: agent-framework then stores its own rows around a turn (a routing notice, the `[delivered]` receipt). */
@@ -200,6 +202,7 @@ export async function v1Host(opts: V1HostOptions = {}) {
   const inferenceErrors: string[] = [];
   const fw = await AgentFramework.create({
     storePath: join(dir, 'store'), membrane, maintenanceIntervalMs: 0, modules: [memoryModule, inbox, tools, ...(opts.modules ?? [])], speechSurfaces: ['tui'],
+    ...(opts.toolResultDirectory ? { toolResultFiles: { directory: opts.toolResultDirectory } } : {}),
     ...(opts.channel ? { mcplServers: [opts.channel.config] } : {}),
     errorPolicy: { maxRetries: 0, onInferenceError: (e: Error) => { inferenceErrors.push(e.message); return { retry: false as const }; } },
     agents: [withToolIsolation({ ...buildFrameworkAgentConfig(recipe, AGENT, model, strategy), contextBudgetTokens: opts.contextBudgetTokens ?? LIMIT_70K,

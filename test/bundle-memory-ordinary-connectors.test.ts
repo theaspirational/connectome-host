@@ -1,6 +1,6 @@
 import { isolateWith } from './bundle-memory-host.js';
 import { afterEach, beforeEach, describe, expect, test } from 'bun:test';
-import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, readlinkSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, readlinkSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { execFileSync, spawn, type ChildProcess } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
 import { tmpdir } from 'node:os';
@@ -242,6 +242,21 @@ describe('bundle-memory ordinary connectors (Zulip and shell opt-in)', () => {
     enabledTools: ['runCommand', 'tailLogs', 'sendInput', 'sendSignal'],
     ...extra,
   } as McplServerConfig);
+
+  test('a cut tool result goes to a folder beside the session stores, only where a shell can read it, and never into the memory', async () => {
+    fakeShellRoot();
+    const recipe = await recipeWith({ ...OPT_IN, ...SHELL_OPT_IN });
+    const store = join(tmpRoot, 'data/sessions/one'), folder = join(tmpRoot, 'data/tool-results');
+    const at = (servers: McplServerConfig[]) => isolateMemoryTools(recipe, servers, bundleDir, store, { ...OPT_IN, ...SHELL_OPT_IN });
+    expect(at([memory(), shell()]).toolResultDirectory).toBe(folder);
+    // The opt-in alone is no shell.
+    expect('toolResultDirectory' in at([memory(), zulip()])).toBe(false);
+    expect('toolResultDirectory' in at([memory()])).toBe(false);
+    mkdirSync(join(tmpRoot, 'data'));
+    symlinkSync(join(bundleDir, 'notes'), folder);
+    expect(() => at([memory(), shell()])).toThrow(/the folder for cut tool results \(.*\) reaches the memory folder/);
+    expect(at([memory(), zulip()]).servers).toHaveLength(1);
+  });
 
   test('opt-in shell keeps memory isolation and deny list; Zulip and shell can run side by side', async () => {
     fakeShellRoot();
