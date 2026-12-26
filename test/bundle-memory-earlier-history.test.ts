@@ -145,6 +145,9 @@ test('a Host process whose recipe is changed to Bundle Memory opens the old sess
       const store = JsStore.open({ path: at.store });
       try { return store.getStateJson(STATE) as Record<string, any>; } finally { store.close(); }
     };
+    // What is asked before the Host starts (Kitchen's launch check) admits it.
+    const asked = await at.run(at.command('extensions/bundle-memory/scripts/preflight-bundle-memory.ts', 'recipe.json', '--admission-only', '--json'));
+    expect(asked.code, asked.out + asked.err).toBe(0);
     const first = await at.host('/history');
     expect(first.code, first.err).toBe(0);
     expect(first.err).toContain(`the account begins after sequence ${LAST}`);
