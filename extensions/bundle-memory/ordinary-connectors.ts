@@ -1,4 +1,4 @@
-import { existsSync, readFileSync, realpathSync } from 'node:fs';
+import { existsSync, lstatSync, readFileSync, readlinkSync, realpathSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { basename, dirname, isAbsolute, join, resolve, sep } from 'node:path';
 import type { McplServerConfig } from '@animalabs/agent-framework';
@@ -108,11 +108,14 @@ export function resolveOrdinaryConnectors(raw: unknown): ResolvedOrdinaryConnect
   return out;
 }
 
-/** `path` with its links resolved as far as it exists. */
-export function canonical(path: string): string {
+/** `path` with its links resolved as far as it exists, a link to what is not there yet too. */
+export function canonical(path: string, links = 0): string {
   if (existsSync(path)) return realpathSync(path);
   const parent = dirname(path);
-  return parent === path ? path : join(canonical(parent), basename(path));
+  if (parent === path) return path;
+  const at = join(canonical(parent, links), basename(path));
+  if (links > 40 || !lstatSync(at, { throwIfNoEntry: false })?.isSymbolicLink()) return at;
+  return canonical(resolve(dirname(at), readlinkSync(at)), links + 1);
 }
 
 // Only a path at or under a protected root is refused: an ancestor such as

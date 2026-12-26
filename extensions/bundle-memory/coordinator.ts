@@ -1080,7 +1080,9 @@ export class BundleMemoryCoordinator {
       `Memory Review and rollover stopped: ${subject}; ` +
       `raw window and confirmed frontier (${record.reviewedThroughSequence}) preserved; ` +
       (record.durable
-        ? 'the stop is recorded durably and persists across restart; explicit reconciliation is required to resume (no automatic replay)'
+        ? this.config.gitPublication
+          ? 'the stop is recorded durably; the Host settles it from the Git history where that says what became of the write, and goes on by itself then'
+          : 'the stop is recorded durably and persists across restart; explicit reconciliation is required to resume (no automatic replay)'
         : 'reconcile bundle before restart (in-memory stop only)');
     this.notify(
       DEFAULT_REVIEW_WRITE_ALERT_KIND,

@@ -67,6 +67,11 @@ describe('the start check', () => {
     expect(refusal(mount(at('agent/work/link')))).toContain(`mount "files" (${at('agent/memory/notes')}) reaches the memory folder`);
     expect(refusal(mount(at('elsewhere/memory/new-folder')))).toContain('reaches the memory folder');
     expect(refusal(mount(at('elsewhere/work')))).toBeNull();
+    // A link to a folder that the memory does not have yet.
+    symlinkSync('../memory/later', at('agent/work/later'));
+    expect(refusal(mount(at('agent/work/later')))).toContain(`mount "files" (${at('agent/memory/later')}) reaches the memory folder`);
+    symlinkSync(at('agent/work/loop'), at('agent/work/loop'));
+    expect(refusal(mount(at('agent/work/loop')))).toBeNull();
   });
 
   test('the settings that reach every file, or the store: outsideMounts and configMount', () => {

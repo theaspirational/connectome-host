@@ -36,6 +36,8 @@ export interface WindowRoom {
   besideTokens: number;
   /** Planned size of a note that is not written yet. */
   noteTokens: number;
+  /** The longest reply of a request for a note, the model's own reasoning included. */
+  replyTokens: number;
 }
 
 const sum = (units: readonly WindowUnit[], from: number, to: number): number => {
@@ -71,10 +73,12 @@ export function planWindowParts(room: WindowRoom, from = 0): number[] | null {
 /**
  * The room as its parts can be planned, or null where no parts make the Review fit: with the spare left free, else without;
  * in the fewest parts, and with notes of up to `noteTokens` where the ceiling has the room (summaryRoomTokens) and that
- * takes no part more than short ones do.
+ * takes no part more than short ones do. A note is asked for at half of what its reply can hold at most: one that is cut
+ * at the end of the reply is no use, and the model's reasoning comes out of the same reply.
  */
 export function windowRoomFor(room: WindowRoom): WindowRoom | null {
-  const notes = [summaryRoomTokens(room.noteTokens, room.ceilingTokens - room.besideTokens), COMPACTION_NOTE_RESERVE_TOKENS];
+  const notes = [summaryRoomTokens(room.noteTokens, room.ceilingTokens - room.besideTokens), COMPACTION_NOTE_RESERVE_TOKENS]
+    .map((noteTokens) => Math.min(noteTokens, Math.floor(room.replyTokens / 2)));
   for (const spareTokens of [room.spareTokens, 0]) {
     const planned = notes.map((noteTokens) => ({ ...room, spareTokens, noteTokens }))
       .flatMap((one) => { const parts = planWindowParts(one); return parts ? [{ one, parts: parts.length }] : []; });
@@ -98,7 +102,9 @@ export async function compactWindow<A, F>(room: WindowRoom, io: {
   const parts: CompactedPart[] = [];
   let now = room;
   let from = 0;
-  for (let plan = planWindowParts(now, from); plan; plan = planWindowParts(now, from)) {
+  // A note longer than planned can take the spare: the rest then goes without it.
+  const planned = () => planWindowParts(now, from) ?? planWindowParts({ ...now, spareTokens: 0 }, from);
+  for (let plan = planned(); plan; plan = planned()) {
     const to = plan[0]!;
     const written = await io.compact(parts, from, to);
     if (!written.ok) return written;

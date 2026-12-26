@@ -70,6 +70,17 @@ export function makeSessionBundle(recipePath: string, current: BundleStore, id: 
   return name;
 }
 
+/** The recipe pins one dna/ for every session's bundle. Why the one in `path` is not it, or null. */
+export function sessionDnaRefusal(path: string, current: BundleStore): string | null {
+  try {
+    if (readDnaManifest(fs.realpathSync(path)).sha256 === current.dnaSha256) return null;
+  } catch (err) {
+    return `the dna/ in ${path} can't be read (${err instanceof Error ? err.message : String(err)}).`;
+  }
+  return `the dna/ in ${path} is not the one the recipe pins, which ${current.rootPath} has. ` +
+    'Copy dna/ from there, commit it, and switch again.';
+}
+
 function fill(current: BundleStore, stage: string): void {
   const ask = (args: string[]): string => {
     const { status, stdout } = current.gitAnswer(args);

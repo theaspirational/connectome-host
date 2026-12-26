@@ -155,7 +155,9 @@ Memory Review runs by itself as the native pass in the v1 window
 (`nativeReview` with `enabled`, `v1Window` and `v1AutoStart` all `true`, and
 `readBeforeWrite.enabled: true`): the pass starts when the assembled ordinary
 request reaches what the configured context limit leaves beside the longest
-reply (`agent.maxTokens`) and 5% of the limit: 135616 of 160000 with 16384 (the
+reply (`agent.maxTokens`) and 5% of the limit: 135616 of 160000 with 16384, where
+`nativeReview.reviewCeilingTokens` is higher than the limit, and less without it,
+since the Review then keeps its own room within the limit too: 118544 (the
 Pressure Review; the message that meets it waits for the pass; the Host computes
 it, there is no setting), with `v1Snapshot` already at `v1PressureStartPercent` (60 unless set), in
 the background, beside ordinary turns, and, with the idle

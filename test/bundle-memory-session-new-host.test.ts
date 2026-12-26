@@ -171,6 +171,19 @@ describe('a session with a memory of its own', () => {
     expect(memoryLine(out)).toBe(bundle);
   }, 60_000);
 
+  test('is switched away from only to a memory whose dna/ the recipe pins; otherwise the running session goes on, also after a restart', async () => {
+    const second = index().activeSessionId;
+    fs.appendFileSync(join(bundle, 'dna/20-disclosure.md'), '\nA line of another time.\n');
+    git('commit', '-qam', 'another dna');
+    const out = await ok(at.host(`/session switch ${first()}\n/session`));
+    expect(out).toContain(`Switch refused: the dna/ in ${bundle} is not the one the recipe pins, which ${join(at.root, active().memory!)} has.`);
+    expect(out).toContain('The running session continues.');
+    expect(index().activeSessionId).toBe(second);
+    await ok(at.host('/session'));
+    git('revert', '--no-edit', 'HEAD');
+    expect(memoryLine(await ok(at.host(`/session switch ${first()}\n/session`)))).toBe(bundle);
+  }, 60_000);
+
   test('keeps it when it is deleted, and the command says where it is', async () => {
     const { memory } = active();
     const second = index().activeSessionId;
@@ -212,7 +225,19 @@ describe('a session with a memory of its own', () => {
       expect(await auditStores([at.data], (line) => said.push(line), { recipe: 'recipe.json' })).toBe(0);
     } finally { process.chdir(cwd); }
     expect(said.filter(line => line.endsWith(': opens'))).toHaveLength(2);
-    fs.renameSync(join(at.root, active().memory!), join(at.root, 'elsewhere'));
+    const own = join(at.root, active().memory!);
+    fs.renameSync(own, join(at.root, 'elsewhere'));
     expect((await check()).ok).toBe(false);
+    // The memory of a session that is not selected holds nothing up.
+    fs.renameSync(join(at.root, 'elsewhere'), own);
+    await ok(at.host(`/session switch ${first()}`));
+    fs.renameSync(own, join(at.root, 'elsewhere'));
+    said.length = 0;
+    process.chdir(at.root);
+    try {
+      expect(await auditStores([at.data], (line) => said.push(line), { recipe: 'recipe.json' })).toBe(0);
+    } finally { process.chdir(cwd); }
+    expect(said.filter(line => line.endsWith(': opens'))).toHaveLength(1);
+    expect(said.join('\n')).toContain(`keeps its memory in ${own}, which isn't there`);
   }, 60_000);
 });

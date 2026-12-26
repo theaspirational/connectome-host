@@ -161,7 +161,7 @@ async function start(clock: { now: number }, from?: string, seed: ReadonlyArray<
   const fw = await AgentFramework.create({
     storePath: join(dir, 'store'), membrane, maintenanceIntervalMs: 0, modules: [module, inbox, new HistoryModule()],
     errorPolicy: { maxRetries: 0, onInferenceError: () => ({ retry: false as const }) },
-    agents: [withToolIsolation({ ...buildFrameworkAgentConfig(recipe, AGENT, 'claude-haiku-5-5', strategy), contextBudgetTokens: 87_500 }, { denyToolsAtDispatch: [] })],
+    agents: [withToolIsolation({ ...buildFrameworkAgentConfig(recipe, AGENT, 'claude-haiku-5-5', strategy), contextBudgetTokens: 87_500, maxTokens: 13_125 }, { denyToolsAtDispatch: [] })],
   });
   frameworks.push(fw);
   const own = fw as unknown as { openPrivateMainRound(...args: unknown[]): Promise<unknown> };
@@ -465,6 +465,29 @@ describe('an Idle Review in two steps', () => {
     for (let i = 0; i < 3; i++) await again.tick(1_000);
     expect(again.adapter.reviews).toEqual([]);
     expect(again.open()).toEqual([record]);
+    await again.say(`NEXT: ${prose(31_000)}`);
+    again.adapter.replies.push(recorded(), json({ action: 'no_change', summary: 'Nothing to change yet.', candidates: [] }));
+    await again.tick();
+    expect(steps(again)).toEqual([1, 2]);
+    await again.stop();
+  }, 60_000);
+
+  test('step 2 that used up its tries is not paid again after a restart either; the next Idle Review\'s is done', async () => {
+    const { h, clock } = await conversation();
+    const nonsense = Array.from({ length: 12 }, () => json({ action: 'nonsense' }));
+    h.adapter.replies.push(recorded(), ...nonsense);
+    await h.tick();
+    await h.tick(61_000);
+    const [record, sent] = [h.record(), h.adapter.reviews.length];
+    expect(sent).toBeGreaterThan(2);
+    await h.tick(3_600_000);
+    expect(h.adapter.reviews).toHaveLength(sent);
+    expect(h.open()).toEqual([record]);
+    await h.stop();
+
+    const again = await start(clock, h.dir);
+    for (let i = 0; i < 3; i++) await again.tick(61_000);
+    expect(again.adapter.reviews).toEqual([]);
     await again.say(`NEXT: ${prose(31_000)}`);
     again.adapter.replies.push(recorded(), json({ action: 'no_change', summary: 'Nothing to change yet.', candidates: [] }));
     await again.tick();

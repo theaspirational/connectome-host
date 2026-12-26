@@ -198,6 +198,7 @@ export interface SessionMemory {
   folder(memory: string | undefined): string;
   make(sessionId: string): string;
   madeFor(sessionId: string): string | undefined;
+  refusal?(memory: string | undefined): string | null;
 }
 
 /** The parts of the host's ExtensionApi this extension calls. */

@@ -1029,6 +1029,8 @@ function handleSessionSwitch(app: AppContext, nameOrId?: string): CommandResult 
   if (noStore !== null) return { lines: [{ text: noStore, style: 'system' }], refused: true };
   const noMemory = noMemoryRefusal(session, app.sessionMemory?.());
   if (noMemory !== null) return { lines: [{ text: `${noMemory} The running session continues.`, style: 'system' }], refused: true };
+  const notOpened = app.sessionMemory?.()?.refusal?.(session.memory) ?? null;
+  if (notOpened !== null) return { lines: [{ text: `Switch refused: ${notOpened} The running session continues.`, style: 'system' }], refused: true };
   try {
     app.sessionManager.checkReplaceable();
   } catch (error) {

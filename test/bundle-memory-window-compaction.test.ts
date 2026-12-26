@@ -5,7 +5,7 @@ import { afterEach, describe, expect, test } from 'bun:test';
 import { mkdirSync, mkdtempSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { contextLengthError, MembraneError, type ProviderRequest } from '@animalabs/membrane';
-import { planWindowParts, windowRoomFor, type WindowRoom } from '../extensions/bundle-memory/window-compaction.js';
+import { compactWindow, planWindowParts, windowRoomFor, type WindowRoom } from '../extensions/bundle-memory/window-compaction.js';
 import { clockedHost, closeHosts, gapFrom, noChange, prose, provenBundle, text, until, type Reply, type V1Host, type V1HostOptions } from './fixtures/v1-host.js';
 
 afterEach(closeHosts);
@@ -38,7 +38,7 @@ const seen = (request: ProviderRequest) => [...sentText(request).matchAll(/User:
 
 describe('the parts of a window (planWindowParts)', () => {
   const room = (sizes: number[], ceilingTokens: number, over: Partial<WindowRoom> = {}): WindowRoom => ({
-    units: sizes.map((tokens, i) => ({ startSeq: i, endSeq: i, tokens })), ceilingTokens, spareTokens: 0, besideTokens: 20, noteTokens: 5,
+    units: sizes.map((tokens, i) => ({ startSeq: i, endSeq: i, tokens })), ceilingTokens, spareTokens: 0, besideTokens: 20, noteTokens: 5, replyTokens: 32_000,
     startTokens: 20 + sizes.reduce((a, b) => a + b, 0), ...over,
   });
   test('the smallest first part that makes the Review fit; more only where one request cannot hold it; the last unit never', () => {
@@ -64,6 +64,19 @@ describe('the parts of a window (planWindowParts)', () => {
     // Long notes only where the ceiling has the room for them, and no part more is made for their sake.
     expect(windowRoomFor(at(Array(8).fill(10_000), 90_000, { noteTokens: 16_000 }))).toMatchObject({ noteTokens: 16_000 });
     expect(windowRoomFor(at([...units, 10_000], 45_000, { noteTokens: 16_000 }))).toMatchObject({ noteTokens: 4_000 });
+    // Never more than half of what the reply can hold: one that is cut at its end is no use.
+    expect(windowRoomFor(at(Array(8).fill(10_000), 90_000, { noteTokens: 16_000, replyTokens: 16_384 }))).toMatchObject({ noteTokens: 8_192 });
+    expect(windowRoomFor(at(Array(8).fill(10_000), 90_000, { noteTokens: 16_000, replyTokens: 4_096 }))).toMatchObject({ noteTokens: 2_048 });
+  });
+  test('a note longer than planned takes the spare room instead of ending the Review', async () => {
+    const asked: Array<[number, number]> = [];
+    const done = await compactWindow<string, string>(room([10, 10, 10, 10, 10], 55, { spareTokens: 15 }), {
+      compact: async (_, from, to) => { asked.push([from, to]); return { ok: true, part: { fromSequence: from, throughSequence: to - 1, note: 'N' }, tokens: 12 }; },
+      assemble: async (parts, from) => ({ ok: true, review: 'REVIEW', startTokens: 20 + parts.length * 12 + (5 - from) * 10 }),
+      tooLong: () => 'too long',
+    });
+    expect(done).toMatchObject({ ok: true, review: 'REVIEW' });
+    expect(asked.map(([from]) => from)).toEqual([0, ...asked.slice(0, -1).map(([, to]) => to)]);
   });
 });
 

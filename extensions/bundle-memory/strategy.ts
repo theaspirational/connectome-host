@@ -4150,7 +4150,7 @@ export class BundleMemoryStrategy implements ContextStrategy {
           const ask = windowCompactionAsk({ fromSequence: units[0]!.startSeq, throughSequence: units.at(-1)!.endSeq, later: true, noteTokens,
             ...(timelineContext !== undefined ? { context: timelineContext } : {}) }, this.coordinator.reviewPrompts);
           return windowRoomFor({
-            units, ceilingTokens, startTokens, spareTokens: lookupReserveTokens, noteTokens,
+            units, ceilingTokens, startTokens, spareTokens: lookupReserveTokens, noteTokens, replyTokens: responseAllowanceTokens ?? outputReserveTokens,
             besideTokens: prefixTokens - units.reduce((sum, unit) => sum + unit.tokens, 0) + this.v1NoteTokens(ask) + outputReserveTokens,
           });
         };
@@ -7731,6 +7731,20 @@ export class BundleMemoryStrategy implements ContextStrategy {
     return this.v1Tidy !== null && !this.v1Waits(this.v1Tidy.notBefore, NATIVE_DECLINE_RETRY_MAX_MS);
   }
 
+  /** Step 2 over the open record has used up its tries: kept, so that neither a restart nor another credit pays for them again. */
+  private endV1Tidy(): void {
+    const prev = this.state;
+    const v1Tidied = this.v1OpenIdleRecord();
+    if (v1Tidied === undefined || v1Tidied === prev.v1Tidied) return;
+    this.state = { ...prev, v1Tidied };
+    try {
+      this.persistState();
+    } catch (err) {
+      this.state = prev;
+      console.warn('[bundle-memory] that step 2 of an Idle Review has ended could not be stored:', err);
+    }
+  }
+
   /**
    * v1IdleReview.fold, step 2 of an Idle Review: one pass that tidies the notes by the Host's task list, on the state, the
    * core and the notes as step 1 left them. It opens the resident's request anew, which is the one step 1 was sent with
@@ -7755,7 +7769,10 @@ export class BundleMemoryStrategy implements ContextStrategy {
       if (failed) owed.failed++;
       owed.notBefore = this.now() + this.v1RetryPause(owed.tries);
       const spent = owed.failed >= this.v1PressureMaxAttempts;
-      if (spent) this.v1Tidy = null;
+      if (spent) {
+        this.v1Tidy = null;
+        this.endV1Tidy();
+      }
       console.warn(`[bundle-memory] ${label} ended: notes not tidied (${code}); ` +
         (spent ? 'the next Idle Review goes on with them' : 'tried again later') + reviewFiguresText(figures, this.now() - startedAt));
     };
@@ -8473,7 +8490,7 @@ export class BundleMemoryStrategy implements ContextStrategy {
       undefined, { closeUnanswered: true });
     const noteTokens = cfg.compaction.summaryMaxTokens;
     return windowRoomFor({
-      units, ceilingTokens, noteTokens, spareTokens: cfg.lookupReserveTokens,
+      units, ceilingTokens, noteTokens, replyTokens: V1_LATE_MAX_TOKENS, spareTokens: cfg.lookupReserveTokens,
       startTokens: this.v1LateStartTokens(buildLateTranscript({ ...input, compacted: { notes: [], from: input.fromSequence }, maxChars: Number.MAX_SAFE_INTEGER })),
       besideTokens: this.nativeRequestEstimator({ system: this.coordinator.pack(),
         messages: [this.v1LateAsk(input, [], [], input.fromSequence, input.throughSequence, noteTokens)] }) + this.v1LateOutputReserve(),

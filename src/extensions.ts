@@ -242,6 +242,9 @@ export interface SessionMemory {
   make(sessionId: string): string;
   /** The memory that was made for a session, where its entry is lost. */
   madeFor(sessionId: string): string | undefined;
+  /** Why the memory that an entry names, or the recipe's, could not be opened as it is, for a switch to refuse before anything
+   *  stops; null where nothing speaks against it. */
+  refusal?(memory: string | undefined): string | null;
 }
 
 export interface ExtensionApi {

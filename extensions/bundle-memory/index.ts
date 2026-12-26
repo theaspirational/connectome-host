@@ -9,7 +9,7 @@ import type { MemoryReads } from './memory-tools.js';
 import { openReviewMemory, publicationScratchPath } from './okfy.js';
 import { lostConversation } from './publication-link.js';
 import { BundleStore } from './bundle-store.js';
-import { makeSessionBundle, sessionBundlePath, sessionBundles } from './session-bundle.js';
+import { makeSessionBundle, sessionBundlePath, sessionBundles, sessionDnaRefusal } from './session-bundle.js';
 import { refuseReviewRoundWithoutItsImages } from './native-review.js';
 import { bindHostPrivateAttempts } from './host-private-attempts.js';
 import { bundleMemoryRecipeFault } from './recipe-checks.js';
@@ -124,6 +124,7 @@ export function register(api: ExtensionApi, rawConfig: Record<string, unknown>):
       folder: memory => sessionBundlePath(recipeBundle.bundlePath, memory),
       make: id => makeSessionBundle(recipeBundle.bundlePath, coordinator.store, id),
       madeFor: id => sessionBundles(recipeBundle.bundlePath).find(name => name.endsWith(`-${id}`)),
+      refusal: memory => sessionDnaRefusal(sessionBundlePath(recipeBundle.bundlePath, memory), coordinator.store),
     });
   }
   // Review budget/exposure, pass-failure and episode notices reach the Web UI's clients as fixed text, figures and codes only.

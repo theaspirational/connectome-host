@@ -21,7 +21,7 @@
 import { lockData } from '../backup/guard.js';
 import { spawn } from 'node:child_process';
 import { existsSync, lstatSync, readdirSync, readFileSync, realpathSync, statSync } from 'node:fs';
-import { isAbsolute, join, relative, resolve, sep } from 'node:path';
+import { basename, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import {
   residentContextOptions, resolveTimeZone, subconsciousContextOptions, type ContextManagerOpenOptions, type ContextStrategy,
 } from '@animalabs/agent-framework';
@@ -36,7 +36,7 @@ import { buildFrameworkStrategy } from '../framework-strategy.js';
 import { fleetChildDataDir, fleetChildEnv, spawnErrorText } from '../modules/fleet-module.js';
 import { checkOwnSettings, type OperatorRecipe } from '../own-settings.js';
 import { DEFAULT_RECIPE, envText, loadRecipeDetailed, loadSavedRecipeDetailed, recipeModel, savedRecipePath, type Recipe } from '../recipe.js';
-import { SessionManager } from '../session-manager.js';
+import { noMemoryRefusal, SessionManager } from '../session-manager.js';
 import { checkLayout, plainSessionId, selectedSession } from '../session-layout.js';
 import {
   childrenFilePath, isChildEntry, ITEM_UPDATE_DIR, readRecord, realOrResolved, writeJsonAtomic, type ChildrenFile,
@@ -260,6 +260,8 @@ interface Directory {
   names: string[];
   indexed: boolean;
   as: (name: string, target: StoreTarget) => Resident;
+  /** Why the store's own memory can't be opened: its folder is gone. */
+  noMemory: (target: StoreTarget) => string | null;
 }
 
 interface Outcome {
@@ -361,6 +363,12 @@ export async function auditStores(dataDirs: string[], say: Say, options: AuditOp
         const outside = reachesPast(store, options.within ?? [dataDir], options.within !== undefined, dataDirIsAPlace);
         if (outside !== undefined) {
           tell(`Couldn't audit ${store}: ${outside}`, true);
+          continue;
+        }
+        // It holds up no update: nobody opens it until somebody switches to it, and the switch says the same.
+        const noMemory = target.active ? null : resident.noMemory(target);
+        if (noMemory !== null) {
+          tell(`${store}: ${noMemory}`);
           continue;
         }
         for (const name of resident.names) {
@@ -982,6 +990,8 @@ async function residentOf(dataDir: string, read: RecipeRead, loaded?: ExtensionR
     stores,
     names,
     indexed,
+    noMemory: ({ path, memory }) => memory === undefined ? null : noMemoryRefusal(
+      { id: basename(path), name: index.sessions[basename(path)]?.name ?? basename(path), memory }, registries.get(active?.memory)?.sessionMemory),
     as: (name, { memory }) => {
       const options = residentContextOptions(name);
       // Under the persistent reader, the subconscious's own namespace, with
