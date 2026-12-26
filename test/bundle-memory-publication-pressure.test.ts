@@ -118,11 +118,12 @@ async function until(done: () => boolean, what: string, each: () => void = () =>
   throw new Error(`it did not happen: ${what}`);
 }
 
-/** A whole Host over the same store and bundle. */
+/** A whole Host over the same store and bundle. Its ordinary requests hold 70,000 tokens: 80% of the limit. */
 async function boot(nativeReview: Record<string, unknown> = {}) {
   const coordinator = new BundleMemoryCoordinator(resolveBundleMemoryConfig({
     bundlePath: bundle, dnaSha256: readDnaManifest(bundle).sha256, gitPublication: true, readBeforeWrite: { enabled: true },
-    nativeReview: { enabled: true, v1Window: true, v1AutoStart: true, v1Timeline: true, lookupReserveTokens: 0, ...nativeReview } }));
+    nativeReview: { enabled: true, v1Window: true, v1AutoStart: true, v1Timeline: true, lookupReserveTokens: 0,
+      reviewCeilingTokens: 100_000, ...nativeReview } }));
   const strategy = new BundleMemoryStrategy(coordinator, 'gpt-5.4', () => Date.now() + clock);
   const module = new BundleMemoryModule(coordinator, async () => reviewClient(coordinator));
   const inbox: Module = {
@@ -149,7 +150,7 @@ async function boot(nativeReview: Record<string, unknown> = {}) {
   const fw = await AgentFramework.create({
     storePath: join(root, 'store'), membrane, maintenanceIntervalMs: 10, modules: [module, inbox],
     errorPolicy: { maxRetries: 0, onInferenceError: (e: Error) => { errors.push(e.message); return { retry: false as const }; } },
-    agents: [{ ...buildFrameworkAgentConfig(recipe, AGENT, 'gpt-5.4', strategy), contextBudgetTokens: 100_000 }] });
+    agents: [{ ...buildFrameworkAgentConfig(recipe, AGENT, 'gpt-5.4', strategy), contextBudgetTokens: 87_500, maxTokens: 4_000 }] });
   const notices: Array<{ kind: string; message: string; data?: Record<string, unknown> }> = [];
   const sink = fw.notifyOps.bind(fw);
   fw.notifyOps = (kind, agent, message, data) => { notices.push({ kind, message, ...(data ? { data } : {}) }); sink(kind, agent, message, data); };
@@ -247,7 +248,7 @@ describe('gitPublication under context pressure', () => {
     expect(planOf(h)).not.toHaveProperty('source');
     expect(JSON.stringify(planOf(h))).not.toMatch(/gpt-5\.4|HISTORY|fictional team/);
 
-    // It was the 70% admission of the assembled request that found no room.
+    // It was the 80% admission of the assembled request that found no room.
     expect(h.strategy.getLastOrdinaryAdmission()).toMatchObject({ capTokens: 70_000 });
     expect(h.notices.some(n => n.data?.code === 'ordinary-admission-held' && n.data.basis !== 'ordinary-room')).toBe(true);
 
@@ -627,7 +628,7 @@ describe('gitPublication under context pressure', () => {
   test('a window over the ordinary room, and then an input no window can carry: the conversation goes on under the same stop', async () => {
     const h = await boot();
     await interrupted(h, ['after-refs']);
-    // Over the ordinary room (100k less the 16k reply reserve) by its rows alone, so refused before any admission.
+    // Over the ordinary room (87,500 less the 4,000 reply reserve) by its rows alone, so refused before any admission.
     await h.say(long('MID', 50_000));
     expect(h.strategy.getAnchor()).toBe(h.row('WAKE').sequence);
     await h.say(long('WIDE', 170_000));

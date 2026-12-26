@@ -94,7 +94,7 @@ import {
   V1_TIMELINE_PAGE_MAX_CHARS, V1_TIMELINE_PAGE_MAX_ENTRIES, V1_TIMELINE_TOOL, readV1Timeline, type V1TimelineReadSource,
 } from '../extensions/bundle-memory/timeline-read.js';
 import {
-  V1_CARRY_TURNS_MAX_FRACTION, V1_CARRY_TURNS_MAX_PERCENT, V1_CONTEXT_START_FRACTION, V1_EARLY_START_MAX_PERCENT,
+  V1_CARRY_TURNS_MAX_FRACTION, V1_CARRY_TURNS_MAX_PERCENT, V1_CONTEXT_START_FRACTION, V1_EARLY_START_MAX_PERCENT, V1_PRESSURE_START_FRACTION,
   v1OrdinaryAdmissionCap,
 } from '../extensions/bundle-memory/types.js';
 import { runMemoryReviewHoldCli } from '../extensions/bundle-memory/scripts/memory-review-hold.js';
@@ -368,6 +368,15 @@ const unmarked = (v: unknown): unknown => JSON.parse(JSON.stringify(v, (k, x) =>
 const json = (v: unknown): CompleteReply => () => text(JSON.stringify(v));
 
 /** ~34.5k tokens: answered first, under the cap with system and tools (~42k). */
+/** The configured limit whose admission cap (80%) is 70_000 tokens. */
+const LIMIT_70K = 87_500;
+/** The reply reserve that leaves an ordinary room of 83_616 tokens beside it: windows from the cap up to there reach the admission. */
+const ROOMY_REPLY = LIMIT_70K - 83_616;
+/** The Review ceiling of a v1 scene that sets none, where the limit alone would leave a Review of a window near the cap no room. */
+const reviewRoomOf = (opts: { contextBudgetTokens?: number; nativeReview?: Record<string, unknown> }) => {
+  const ceiling = new Map([[LIMIT_70K, 100_000], [70_000, 80_000], [140_000, 160_000]]).get(opts.contextBudgetTokens ?? 0);
+  return ceiling !== undefined && opts.nativeReview?.v1AutoStart === true ? { reviewCeilingTokens: ceiling } : {};
+};
 const HISTORY = 'Earlier notes: ' + 'the fictional team keeps a shared calendar. '.repeat(2300).slice(0, 100_000);
 /** ~34.5k tokens: with HISTORY in the window the start is ~76.5k, over 70k; alone it is ~42k. */
 const WAKE = 'WAKE-B: ' + 'the fictional team moved the weekly meeting to the north room. '.repeat(1600).slice(0, 100_000);
@@ -377,6 +386,8 @@ interface HarnessOptions {
   /** Recipe provider label (default: anthropic, or openai-codex with codex). */
   provider?: string;
   contextBudgetTokens?: number;
+  /** The reply reserve (the Host's default otherwise). */
+  maxTokens?: number;
   nativeReview?: Record<string, unknown>;
   /** Reproduce the legacy resolved shape at construction, not raw recipe omission. */
   omitResolvedPressureCap?: boolean;
@@ -458,7 +469,7 @@ async function harness(opts: HarnessOptions = {}) {
     bundlePath,
     dnaSha256: readDnaManifest(bundlePath).sha256,
     readBeforeWrite: { enabled: true, ...(opts.readBeforeWrite ?? {}) },
-    nativeReview: { enabled: true, ...(opts.nativeReview ?? {}) },
+    nativeReview: { enabled: true, ...reviewRoomOf(opts), ...(opts.nativeReview ?? {}) },
   });
   if (opts.omitResolvedPressureCap) delete config.nativeReview.v1PressureMaxAttempts;
   const coordinator = new BundleMemoryCoordinator(config);
@@ -633,7 +644,8 @@ async function harness(opts: HarnessOptions = {}) {
     ...({ speechSurfaces: ['tui'] } as object),
     ...(opts.channelServers ? { mcplServers: opts.channelServers.map((s) => s.config) } : {}),
     agents: [withToolIsolation(
-      { ...buildFrameworkAgentConfig(recipe, AGENT, model, strategy), contextBudgetTokens: opts.contextBudgetTokens ?? 500_000 },
+      { ...buildFrameworkAgentConfig(recipe, AGENT, model, strategy), contextBudgetTokens: opts.contextBudgetTokens ?? 500_000,
+        ...(opts.maxTokens !== undefined ? { maxTokens: opts.maxTokens } : {}) },
       { denyToolsAtDispatch },
     )],
   });
@@ -2660,7 +2672,7 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
   test('v1 pressure: an unconfirmed write is not retried; its gap moves the window and the held wake is answered; a later explicit reconciliation reports no held turn', async () => {
     let clock = 1_000_000;
     const h = await harness({
-      now: () => clock, contextBudgetTokens: 100_000, noRetries: true,
+      now: () => clock, contextBudgetTokens: LIMIT_70K, noRetries: true,
       nativeReview: { v1Window: true, v1AutoStart: true, lookupReserveTokens: 0 },
     });
     showDiskCore(h);
@@ -5371,7 +5383,7 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
       const clock = { now: 1_000_000 };
       const gate = { decline: false };
       const options: HarnessOptions = {
-        now: () => clock.now, contextBudgetTokens: 100_000, noRetries: true,
+        now: () => clock.now, contextBudgetTokens: LIMIT_70K, noRetries: true,
         nativeReview: { ...BASE, ...extra },
         wrapOpener: (open) => async (name, opts) =>
           gate.decline ? { ok: false, declined: 'synthetic: the round is busy' } : open(name, opts),
@@ -6601,7 +6613,7 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
       add('User', text('MID-ASK: please check the meetings.'));
       const interim = add(AGENT, text('Let me check.'));
       const carry = (boundary: number) => (h.strategy as unknown as { v1CarryThrough(p: unknown, b: number): number | null })
-        .v1CarryThrough({ limit: 100_000 }, boundary);
+        .v1CarryThrough({ limit: LIMIT_70K }, boundary);
       // Nothing after it: it ends the turn, which is kept from its request on; the gap would end at the reply before it.
       expect(carry(interim.sequence)).toBe(oldReply.sequence);
       // The resident's own tool call follows: the reply was an interim one.
@@ -6612,7 +6624,7 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
       await realWake(plain.h, 'OLD-A: ' + prose(40_000));
       await realWake(plain.h, 'SECOND: thanks.');
       expect((plain.h.strategy as unknown as { v1CarryThrough(p: unknown, b: number): number | null })
-        .v1CarryThrough({ limit: 100_000 }, plain.h.cm.getAllMessages().at(-1)!.sequence)).toBeNull();
+        .v1CarryThrough({ limit: LIMIT_70K }, plain.h.cm.getAllMessages().at(-1)!.sequence)).toBeNull();
     }, 60_000);
 
     test('at most five turns are kept, newest first', async () => {
@@ -6680,8 +6692,8 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
       lastStrategyCtx: { messageStore: { estimateTokens(m: unknown): number } };
     };
     const rowTokens = (h: H, row: unknown) => internals(h).lastStrategyCtx.messageStore.estimateTokens(row);
-    /** The configured limit whose 70% admission cap is `cap`. */
-    const limitForCap = (cap: number) => Math.ceil(cap / 0.7);
+    /** The configured limit whose 80% admission cap is `cap`. */
+    const limitForCap = (cap: number) => Math.ceil(cap / 0.8);
     const add = (h: H, participant: string, content: ContentBlock[], metadata?: Record<string, unknown>) => {
       const id = h.cm.addMessage(participant, content, metadata as never);
       h.cm.presentRows([id]);
@@ -6726,7 +6738,7 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
       expect(h.inferenceErrors).toEqual([]);
       // With room for it the same handoff opens the window as before.
       const roomy = await onTheEdge();
-      roomy.h.fw.getAgent(AGENT)!.contextBudgetTokens = 100_000;
+      roomy.h.fw.getAgent(AGENT)!.contextBudgetTokens = LIMIT_70K;
       const shown = await realWake(roomy.h, roomy.next);
       expect(firstText(shown)).toContain(HANDOFF_NOTE);
       expect(firstText(shown)).toContain('HANDOFF-LONG');
@@ -6763,7 +6775,7 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
       expect(h.inferenceErrors).toEqual([]);
       // A cold reopen: the same window, still without the handoff.
       const r = await reopen(h);
-      r.fw.getAgent(AGENT)!.contextBudgetTokens = 100_000;
+      r.fw.getAgent(AGENT)!.contextBudgetTokens = LIMIT_70K;
       const after = await realWake(r, 'AFTER-RESTART: hello.');
       expect(JSON.stringify(after.messages)).toContain('EDGE-TURN: ');
       expect(JSON.stringify(after.messages)).not.toContain(HANDOFF_NOTE);
@@ -6821,16 +6833,16 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
       const oldReply = h.cm.getAllMessages().at(-1)!;
       await realWake(h, 'SECOND: thanks.');
       const second = h.cm.getAllMessages().at(-1)!;
-      expect(internals(h).v1CarryThrough({ limit: 100_000 }, second.sequence)).toBe(oldReply.sequence);
+      expect(internals(h).v1CarryThrough({ limit: LIMIT_70K }, second.sequence)).toBe(oldReply.sequence);
       internals(h).v1RequestBeside = null;
-      expect(internals(h).v1CarryThrough({ limit: 100_000 }, second.sequence)).toBeNull();
+      expect(internals(h).v1CarryThrough({ limit: LIMIT_70K }, second.sequence)).toBeNull();
     }, 60_000);
 
     test('a stored context injection starts no turn and ends none: a turn with an interim reply, a continue note and a tool call is kept from its request on, never from the note', async () => {
       const { h } = await handoffHarness({ v1CarryTurnsPercent: 10 });
       await realWake(h, 'OLD-A: ' + prose(40_000));
       const oldReply = h.cm.getAllMessages().at(-1)!;
-      const carry = (boundary: number) => internals(h).v1CarryThrough({ limit: 100_000 }, boundary);
+      const carry = (boundary: number) => internals(h).v1CarryThrough({ limit: LIMIT_70K }, boundary);
       const injection = { contextInjection: { kind: 'continue' } };
       add(h, 'User', text('DEPLOY-REQ: please deploy.'));
       const starting = add(h, AGENT, text('Starting the deploy.'));
@@ -6862,7 +6874,7 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
       add(tight.h, 'User', text('NEXT-ASK: and the status?'));
       const answer = add(tight.h, AGENT, text('NEXT-ANSWER: all green.'));
       add(tight.h, 'User', text('HELD: one more thing.'));
-      expect(internals(tight.h).v1CarryThrough({ limit: 100_000 }, answer.sequence)).toBe(mark.sequence);
+      expect(internals(tight.h).v1CarryThrough({ limit: LIMIT_70K }, answer.sequence)).toBe(mark.sequence);
       expect(between.sequence).toBeGreaterThan(done.sequence);
     }, 60_000);
 
@@ -6978,7 +6990,7 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
         expect(wireOf(answered)).not.toContain('HANDOFF-LONG');
         const r = await reopen(h);
         const outcomes = outcomesOf(r);
-        r.fw.getAgent(AGENT)!.contextBudgetTokens = 100_000;
+        r.fw.getAgent(AGENT)!.contextBudgetTokens = LIMIT_70K;
         await realWake(r, 'AFTER-RESTART: hello.');
         const through = lastRow(r).sequence;
         await reviewNow(r, clock, noChange(TWO));
@@ -7014,7 +7026,7 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
 
       test('overflow: a record that does not fit the Review ceiling is not cut and its window is not sent; nothing is credited and no row is lost; the gap that window becomes holds the next one back, also after a restart, until its Gap Review with that whole record before it', async () => {
         const huge = 'Decided: HUGE-RECORD ' + prose(20_000) + ' HUGE-END';
-        const { h, clock, reply, next, reopen } = await onTheEdge(1, {}, huge);
+        const { h, clock, reply, next, reopen } = await onTheEdge(1, { reviewCeilingTokens: undefined }, huge);
         await realWake(h, next);
         await reviewNow(h, clock);
         expect(reviewRequests(h)).toHaveLength(1);
@@ -7388,13 +7400,13 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
         await tickLater(h, clock, 0);
         // The whole stretch uncut, as it is sent where there is room.
         const whole = assembledTokens(h, late(h)[0]!) + OUTPUT;
-        expect(whole).toBeLessThan(100_000);
+        expect(whole).toBeLessThan(LIMIT_70K);
         expect(late(h)).toHaveLength(1);
 
         // Over the configured limit; over a lower Review ceiling.
         const cfg = (h.strategy as unknown as { config: { nativeReview: { reviewCeilingTokens?: number } } }).config.nativeReview;
-        for (const [configured, ceiling, cause] of [[whole - 1, undefined, 'record-over-ceiling'], [100_000, whole - 1, 'record-over-ceiling'],
-          [whole - 2_000, undefined, 'record-over-ceiling'], [100_000, whole - 2_000, 'record-over-ceiling'],
+        for (const [configured, ceiling, cause] of [[whole - 1, undefined, 'record-over-ceiling'], [LIMIT_70K, whole - 1, 'record-over-ceiling'],
+          [whole - 2_000, undefined, 'record-over-ceiling'], [LIMIT_70K, whole - 2_000, 'record-over-ceiling'],
           [whole - 2_000, 1_000_000, 'record-over-ceiling']] as const) {
           limit(configured);
           cfg.reviewCeilingTokens = ceiling;
@@ -7959,7 +7971,7 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
         test(`recovery of a gap that does not fit its ceiling uncut, ${mode}: with nativeReview.compaction one pass reads it to its end and closes it; without, one try leaves it open, no credit, record or write comes of it, it is not repeated without history proof, and the gap after it goes on`, async () => {
           const CEILING = 50_000;
           for (const enabled of [true, false]) {
-            const [extra, more] = byRoute(background, 100_000);
+            const [extra, more] = byRoute(background, LIMIT_70K);
             const made = await handoffHarness({ ...extra, compaction: { enabled, mode: 'ledger', maxCompactions: 8 } },
               { ...more, readBeforeWrite: { maxRounds: 12 } });
             const { h, clock, reopen } = made;
@@ -8046,7 +8058,7 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
       }
 
       test('recovery by a route whose own ceiling is below the Review ceiling: one token under the uncut request nothing is sent, for a record or for a gap, and the tries are spent, also after a restart; at it the record is recovered', async () => {
-        const made = await handoffHarness(...byRoute(true, 100_000));
+        const made = await handoffHarness(...byRoute(true, LIMIT_70K));
         const { h, clock, reopen } = made;
         const gaps = await chain(made, null);
         holdLate(h, false);
@@ -8081,7 +8093,8 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
       }, 120_000);
 
       test('recovery by a route of unknown window with no ceiling set: a record and a gap both stay pending with no try spent, also after a restart, with one notice; replies go on; each is taken once a figure is set', async () => {
-        const made = await handoffHarness(...byRoute(true));
+        const [extra, more] = byRoute(true);
+        const made = await handoffHarness({ ...extra, reviewCeilingTokens: undefined }, more);
         const { h, clock, reopen } = made;
         const gaps = await chain(made, null);
         const r = await reopen(h);
@@ -8198,8 +8211,8 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
       for (let percent = 1; percent <= V1_CARRY_TURNS_MAX_PERCENT; percent++) {
         expect(resolve({ ...base, v1CarryTurnsPercent: percent }).v1CarryTurnsFraction).toBe(decimal(percent));
       }
-      // The percent ranges are the whole percents of the fraction ranges: below 0.7, and at most 0.25.
-      expect(V1_EARLY_START_MAX_PERCENT).toBe(69);
+      // The percent ranges are the whole percents of the fraction ranges: below 0.8, and at most 0.25.
+      expect(V1_EARLY_START_MAX_PERCENT).toBe(79);
       expect(V1_EARLY_START_MAX_PERCENT / 100).toBeLessThan(V1_CONTEXT_START_FRACTION);
       expect((V1_EARLY_START_MAX_PERCENT + 1) / 100).toBe(V1_CONTEXT_START_FRACTION);
       expect(V1_CARRY_TURNS_MAX_PERCENT / 100).toBe(V1_CARRY_TURNS_MAX_FRACTION);
@@ -8218,15 +8231,15 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
         nativeReview: { enabled: true, ...nativeReview },
       }).nativeReview;
       const base = { v1Window: true, v1AutoStart: true, cacheTtlMs: 3_600_000, cacheTtlMarginMs: 900_000 };
-      for (const bad of [0, -1, -50, 70, 71, 100, 0.5, 50.5, 49.999, '50', null, true, [50], Number.NaN, Number.POSITIVE_INFINITY, 2 ** 53]) {
+      for (const bad of [0, -1, -50, 80, 81, 100, 0.5, 50.5, 49.999, '50', null, true, [50], Number.NaN, Number.POSITIVE_INFINITY, 2 ** 53]) {
         expect(() => resolve({ ...base, v1EarlyStartPercent: bad, v1EarlyIdleMs: 60_000 }))
-          .toThrow('bundle-memory nativeReview.v1EarlyStartPercent must be an integer from 1 to 69');
+          .toThrow('bundle-memory nativeReview.v1EarlyStartPercent must be an integer from 1 to 79');
       }
       for (const bad of [0, -1, -10, 26, 50, 100, 0.1, 10.5, '10', null, true, [10], Number.NaN, Number.POSITIVE_INFINITY, 2 ** 53]) {
         expect(() => resolve({ ...base, v1CarryTurnsPercent: bad }))
           .toThrow('bundle-memory nativeReview.v1CarryTurnsPercent must be an integer from 1 to 25');
       }
-      for (const edge of [1, 69]) {
+      for (const edge of [1, 79]) {
         expect(resolve({ ...base, v1EarlyStartPercent: edge, v1EarlyIdleMs: 60_000 })).toMatchObject({ v1EarlyStartFraction: edge / 100 });
       }
       for (const edge of [1, 25]) expect(resolve({ ...base, v1CarryTurnsPercent: edge })).toMatchObject({ v1CarryTurnsFraction: edge / 100 });
@@ -8323,12 +8336,12 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
     const startReasons = (h: H) => h.notices.filter((n) => n.kind === 'bundle-native-review-started').map((n) => n.data?.reason);
     const tracesOf = (h: H, type: string) => h.allTraces.filter((t) => t.type === type);
     const rowWith = (h: H, marker: string) => h.cm.getAllMessages().find((m) => JSON.stringify(m.content).includes(marker));
-    /** 100k configured limit: the early start is at 30k, the context start and the admission cap at 70k. */
+    /** 87.5k configured limit: the early start is at 26k, the background Pressure Review at 52.5k, the context start and the admission cap at 70k. */
     async function earlyHarness(extra: Record<string, unknown> = {}, opts: Partial<HarnessOptions> = {}) {
       const clock = { now: 1_000_000 };
       const opened: unknown[] = [];
       const h = await harness({
-        now: () => clock.now, contextBudgetTokens: 100_000, noRetries: true,
+        now: () => clock.now, contextBudgetTokens: LIMIT_70K, noRetries: true,
         nativeReview: { ...EARLY, ...extra },
         wrapOpener: (open) => async (name, options) => { opened.push(options); return open(name, options); },
         ...opts,
@@ -8345,7 +8358,7 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
       return { inRound, release };
     }
 
-    test('configuration: the percent and the idle time are set together, below the 70% start and the cache TTL, and need the cache TTL estimate', () => {
+    test('configuration: the percent and the idle time are set together, below the 80% start and the cache TTL, and need the cache TTL estimate', () => {
       const resolve = (nativeReview: Record<string, unknown>) => resolveBundleMemoryConfig({
         bundlePath: '/tmp/unused', dnaSha256: 'a'.repeat(64), readBeforeWrite: { enabled: true },
         nativeReview: { enabled: true, ...nativeReview },
@@ -8355,7 +8368,7 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
         .toMatchObject({ v1EarlyStartFraction: 0.5, v1EarlyIdleMs: 30_000 });
       expect(resolve(base).v1EarlyStartFraction).toBeUndefined();
       expect(resolve(base).v1EarlyIdleMs).toBeUndefined();
-      for (const bad of [0, 70, 90, -1, '50', Number.NaN]) {
+      for (const bad of [0, 80, 90, -1, '50', Number.NaN]) {
         expect(() => resolve({ ...base, v1EarlyStartPercent: bad, v1EarlyIdleMs: 30_000 })).toThrow('v1EarlyStartPercent must be');
       }
       for (const bad of [0, 1.5, -1, '30000']) {
@@ -8752,7 +8765,7 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
       expect(h.inferenceErrors).toEqual([]);
     }, 60_000);
 
-    test('messages without a pause until the window is over 70%: the early pass yields, the admission then holds the turn once, the held pass credits through B and the turn is answered; no loop of withdrawals', async () => {
+    test('messages without a pause until the window is over 80%: the early pass yields, the admission then holds the turn once, the held pass credits through B and the turn is answered; no loop of withdrawals', async () => {
       const { h, clock, opened } = await earlyHarness();
       const outcomes = outcomesOf(h);
       await realWake(h, HISTORY);
@@ -8762,10 +8775,10 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
       await round.inRound;
       await realWake(h, 'SECOND: thanks for the calendar recap.');
       const secondReply = h.cm.getAllMessages().at(-1)!;
-      // The next message arrives while the early pass's round is still open, and takes the request over 70%.
+      // The next message arrives while the early pass's round is still open, and takes the request over 80%.
       h.scripted.completeReplies.push(NO_CHANGE);
       h.fw.pushEvent({ type: 'external-message', source: 'fixture', content: WAKE } as ProcessEvent);
-      await until(() => tracesOf(h, 'inference:held').length > 0, 'the start over 70% was not held');
+      await until(() => tracesOf(h, 'inference:held').length > 0, 'the start over 80% was not held');
       expect(ordinaryRequests(h)).toHaveLength(2);
       round.release();
       await tick;
@@ -8808,7 +8821,7 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
       await until(() => tracesOf(h, 'inference:held').length > 0, 'the start over the room was not held');
       // Refused in select, over the ordinary room (100k less the 16384 reply reserve): the episode, not a pause on the pass.
       const held = tracesOf(h, 'inference:held') as Array<{ budget?: number; actual?: number }>;
-      expect(held[0]!.budget).toBe(100_000 - 16_384);
+      expect(held[0]!.budget).toBe(LIMIT_70K - 16_384);
       expect(h.notices.find((n) => n.data?.code === 'ordinary-admission-held')!.data).toMatchObject({ basis: 'ordinary-room' });
       expect(h.coordinator.isOrdinaryTurnsPaused()).toBe(false);
       expect(ordinaryRequests(h)).toHaveLength(1);
@@ -9300,36 +9313,36 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
       expect(h.inferenceErrors).toEqual([]);
     }, 90_000);
 
-    test('snapshot-1, a pressure episode begins beside the pass before any write (after a turn that ran beside it): the pass is withdrawn at its next effect, the held pass credits through B and the held message is answered', async () => {
+    test('snapshot-1, a pressure episode begins beside the pass before any write (after a turn that ran beside it): the held message waits for the pass to end; its credit opens the next window with that turn and the held message in it', async () => {
       const { h, clock, opened } = await earlyHarness(SNAP);
       const passes = snapPasses(h);
       await realWake(h, HISTORY);
+      const boundary = h.cm.getAllMessages().at(-1)!.sequence;
       clock.now += 31_000;
       const round = heldRound(h, LOOKUP);
       const tick = h.fw.maintenanceTick();
       await within(round.inRound, 'the Review round');
       // A turn inside the room runs beside the pass and does not end it.
       await realWake(h, 'SECOND: thanks for the calendar recap.');
-      const secondReply = h.cm.getAllMessages().at(-1)!;
       expect(passes).toEqual([]);
-      // The next message takes the request over 70%: held.
+      // The next message takes the request over 80%: held.
       h.scripted.completeReplies.push(NO_CHANGE);
       h.fw.pushEvent({ type: 'external-message', source: 'fixture', content: WAKE } as ProcessEvent);
-      await until(() => tracesOf(h, 'inference:held').length > 0, 'the start over 70% was not held');
+      await until(() => tracesOf(h, 'inference:held').length > 0, 'the start over 80% was not held');
       expect(ordinaryRequests(h)).toHaveLength(2);
       round.release();
       await within(tick, 'the end of the tick', 40_000);
       await until(() => ordinaryRequests(h).length >= 3, 'the held wake never reached transport', 20_000);
       await snapDrained(h);
-      expect(passes).toEqual(['withdrawn/ordinary-priority', 'credited']);
+      expect(passes).toEqual(['credited']);
       expect(reviewRequests(h)).toHaveLength(2);
       expect(h.review.calls.filter((c) => c.op === 'write')).toEqual([]);
-      // Only the pressure pass asked the framework for the hold.
-      expect(opened.filter((o) => o !== undefined)).toHaveLength(1);
+      // No pass asked the framework for the hold.
+      expect(opened.filter((o) => o !== undefined)).toEqual([]);
       expect(tracesOf(h, 'inference:held')).toHaveLength(1);
-      // Credited through B (the reply before the held message); the window starts at the held message.
-      expect(h.strategy.getReviewedThroughSequence()).toBe(secondReply.sequence);
-      expect(h.strategy.getAnchor()).toBe(rowWith(h, 'WAKE-B')!.sequence);
+      // Credited through the boundary the pass opened on; the window starts right after it.
+      expect(h.strategy.getReviewedThroughSequence()).toBe(boundary);
+      expect(h.strategy.getAnchor()).toBe(rowWith(h, 'SECOND: thanks')!.sequence);
       expect(h.strategy.getV1Gaps()).toEqual([]);
       expect(h.strategy.getV1PressureRecovery()).toBeNull();
       expect(JSON.stringify(ordinaryRequests(h).at(-1)!.messages)).toContain('WAKE-B');
@@ -9346,42 +9359,38 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
       let writes = 0;
       h.review.memory.write = async (...args) => {
         writes++;
-        // A turn inside the room first, then the message that takes the window over 70%: held.
+        // A turn inside the room first, then the message that takes the window over 80%: held.
         if (writes === 1) {
           await realWake(h, 'SECOND: thanks for the calendar recap.');
           h.fw.pushEvent({ type: 'external-message', source: 'fixture', content: WAKE } as ProcessEvent);
-          await until(() => tracesOf(h, 'inference:held').length > 0, 'the start over 70% was not held');
+          await until(() => tracesOf(h, 'inference:held').length > 0, 'the start over 80% was not held');
         }
         return write(...args);
       };
       scriptNotePlan(h, 'notes/meetings');
-      h.scripted.completeReplies.push(NO_CHANGE);
       const credits: number[] = [];
       const record = h.coordinator.recordNativeReviewPass;
       h.coordinator.recordNativeReviewPass = (code, ...rest) => { if (code === 'credited') credits.push(h.strategy.getReviewedThroughSequence()); return record(code, ...rest); };
       await within(h.fw.maintenanceTick(), 'the end of the tick', 40_000);
       await until(() => JSON.stringify(ordinaryRequests(h).at(-1)!.messages).includes('WAKE-B'), 'the held wake never reached transport', 30_000);
       await snapDrained(h);
-      const secondReply = rowWith(h, 'SECOND: thanks')!.sequence + 0;
-      // The write in flight was finished and credited through the boundary the pass opened on; the episode's
-      // own held pass then credited the rest through B. The write was sent once.
+      // The write in flight was finished and credited through the boundary the pass opened on. The write was sent once.
       expect(writes).toBe(1);
-      expect(passes).toEqual(['credited', 'credited']);
-      expect(credits[0]).toBe(boundary);
-      expect(credits[1]).toBeGreaterThan(secondReply);
-      expect(h.strategy.getReviewedThroughSequence()).toBe(credits[1]!);
+      expect(passes).toEqual(['credited']);
+      expect(credits).toEqual([boundary]);
+      expect(h.strategy.getReviewedThroughSequence()).toBe(boundary);
       expect(h.coordinator.hasUnreconciledWrite()).toBe(false);
       expect(h.strategy.getReviewWriteHold()).toBeNull();
       expect(h.strategy.getV1Gaps()).toEqual([]);
       expect(h.strategy.getV1PressureRecovery()).toBeNull();
-      expect(h.strategy.getAnchor()).toBe(rowWith(h, 'WAKE-B')!.sequence);
+      expect(h.strategy.getAnchor()).toBe(rowWith(h, 'SECOND: thanks')!.sequence);
       expect(h.cm.getAllMessages().at(-1)!.participant).toBe(AGENT);
       expect(JSON.stringify(ordinaryRequests(h).at(-1)!.messages)).toContain('WAKE-B');
       expect(h.review.calls.filter((c) => c.op === 'write').map((c) => c.arg)).toEqual(['notes/meetings']);
       expect(h.inferenceErrors).toEqual([]);
     }, 120_000);
 
-    test('snapshot-1, a pressure episode interrupts a two-note plan after its first write: the confirmed note is kept, the second write is not sent, the interrupted pass credits nothing and leaves no stop; the episode\'s own held pass reads the kept note, completes and only then moves the boundary', async () => {
+    test('snapshot-1, a pressure episode begins inside a two-note plan, after its first write: the pass finishes the plan, each note written once, and its credit moves the boundary; the held message is answered in the next window', async () => {
       const { h, clock } = await earlyHarness(SNAP);
       const MEETINGS = 'notes/meetings';
       const VENUE = 'notes/venue';
@@ -9400,9 +9409,9 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
       h.review.memory.write = async (id, ...rest) => {
         if (first) {
           first = false;
-          // The message that takes the window over 70% arrives while the first write is in flight: held.
+          // The message that takes the window over 80% arrives while the first write is in flight: held.
           h.fw.pushEvent({ type: 'external-message', source: 'fixture', content: WAKE } as ProcessEvent);
-          await until(() => tracesOf(h, 'inference:held').length > 0, 'the start over 70% was not held');
+          await until(() => tracesOf(h, 'inference:held').length > 0, 'the start over 80% was not held');
         }
         const result = await store(id, ...rest);
         seen.push({ reviewed: h.strategy.getReviewedThroughSequence(), pressure: h.strategy.getV1PressureRecovery() !== null });
@@ -9413,30 +9422,23 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
         { path: MEETINGS, mode: 'update', baseSha256: digest(readMeetings), content: readMeetings + 'Ada moved it to Thursdays.\n' },
         { path: VENUE, mode: 'update', baseSha256: digest(readVenue), content: readVenue + 'Pier Seven from now on.\n' },
       ] }));
-      // The episode's own pass, under the hold: it reads both notes as they are now and writes what is still missing.
-      h.scripted.completeReplies.push(lookup, () => text(JSON.stringify({ action: 'plan', summary: 'the venue', candidates: ['venue'], updates: [
-        { path: VENUE, mode: 'update', baseSha256: digest(h.review.noteBody(VENUE)), content: h.review.noteBody(VENUE) + 'Pier Seven from now on.\n' },
-      ] })));
       const credits: number[] = [];
       const record = h.coordinator.recordNativeReviewPass;
       h.coordinator.recordNativeReviewPass = (code, ...rest) => { if (code === 'credited') credits.push(h.strategy.getReviewedThroughSequence()); return record(code, ...rest); };
       await within(h.fw.maintenanceTick(), 'the end of the tick', 40_000);
       await until(() => JSON.stringify(ordinaryRequests(h).at(-1)!.messages).includes('WAKE-B'), 'the held wake never reached transport', 30_000);
       await snapDrained(h);
-      // The interrupted pass: one write sent and confirmed, the second never sent by it, nothing credited by it.
-      expect(passes).toEqual(['withdrawn/ordinary-priority', 'credited']);
+      // One pass: both writes sent by it, once each.
+      expect(passes).toEqual(['credited']);
       expect(sent).toEqual([
         { id: MEETINGS, base: digest(readMeetings), refused: false },
         { id: VENUE, base: digest(readVenue), refused: false },
       ]);
-      // The boundary did not move with the confirmed write of the interrupted pass: it was still 0 after it.
+      // The boundary did not move with the first confirmed write, with the episode standing: it was still 0 after it.
       expect(seen[0]).toEqual({ reviewed: 0, pressure: true });
-      // Only the pass that completed moved it, once, through B (here B is the boundary the first pass opened on).
       expect(credits).toEqual([boundary]);
       expect(h.review.noteBody(MEETINGS)).toBe(readMeetings + 'Ada moved it to Thursdays.\n');
       expect(h.review.noteBody(VENUE)).toBe(readVenue + 'Pier Seven from now on.\n');
-      // The kept note was read again by the second pass, not written again.
-      expect(JSON.stringify(reviewRequests(h).at(-1)!.messages)).toContain('Ada moved it to Thursdays.');
       expect(h.coordinator.hasUnreconciledWrite()).toBe(false);
       expect(h.strategy.getReviewWriteHold()).toBeNull();
       expect(h.strategy.getV1Gaps()).toEqual([]);
@@ -9458,7 +9460,7 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
         writes++;
         if (writes === 1) {
           h.fw.pushEvent({ type: 'external-message', source: 'fixture', content: WAKE } as ProcessEvent);
-          await until(() => tracesOf(h, 'inference:held').length > 0, 'the start over 70% was not held');
+          await until(() => tracesOf(h, 'inference:held').length > 0, 'the start over 80% was not held');
         }
         landOnDisk(h, id, content, base, operationId);
         throw new OkfyWriteAmbiguousError(operationId!, 'synthetic lost acknowledgement');
@@ -9490,7 +9492,7 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
       expect(reviewRequests(h)).toHaveLength(reviewsBefore);
     }, 120_000);
 
-    test('snapshot-1, the order of the background pass and the pressure pass: the pressure pass opens only after the background pass ended; each credit is bound to its own stretch, and the window the held turn opens shows the newer handoff, never the older one', async () => {
+    test('snapshot-1, the order of the background pass and the pressure pass: the held turn opens the window after the background pass; where that window is still over 80%, the pressure pass opens then; each credit is bound to its own stretch, and the window the held turn opens shows the newer handoff, never the older one', async () => {
       const { h, clock, opened } = await earlyHarness({ ...SNAP, v1Timeline: true, v1Handoff: true });
       const seen: Array<{ code: string; held: number; reviewed: number }> = [];
       h.coordinator.recordNativeReviewPass = (code) => {
@@ -9505,11 +9507,11 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
       let writes = 0;
       h.review.memory.write = async (...args) => {
         writes++;
-        // A turn inside the room first, then the message that takes the window over 70%: held, while the write is in flight.
+        // A turn inside the room first, then the message that takes the window over 80%: held, while the write is in flight.
         if (writes === 1) {
-          await realWake(h, 'SECOND: thanks for the calendar recap.');
-          h.fw.pushEvent({ type: 'external-message', source: 'fixture', content: WAKE } as ProcessEvent);
-          await until(() => tracesOf(h, 'inference:held').length > 0, 'the start over 70% was not held');
+          await realWake(h, 'SECOND: thanks for the calendar recap. ' + prose(25_000));
+          h.fw.pushEvent({ type: 'external-message', source: 'fixture', content: 'WAKE-B: ' + prose(40_000) } as ProcessEvent);
+          await until(() => tracesOf(h, 'inference:held').length > 0, 'the start over 80% was not held');
         }
         return write(...args);
       };
@@ -9547,6 +9549,312 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
       expect(h.strategy.getV1Gaps()).toEqual([]);
       expect(h.strategy.getV1PressureRecovery()).toBeNull();
       expect(h.inferenceErrors).toEqual([]);
+    }, 120_000);
+
+    // ---- The Pressure Review in the background: at 60% of the limit it starts after a completed turn, with no pause
+    // awaited, beside ordinary turns; the admission at 80% is the fallback, and a turn it holds waits for the pass's end.
+    // LIMIT_70K: 60% is 52_500 tokens, 80% is 70_000. No clock moves in these scenes unless it says so.
+    const lastSize = (h: H) => h.strategy.getLastOrdinaryAdmission()!.actualTokens;
+    const push = (h: H, content: string) => h.fw.pushEvent({ type: 'external-message', source: 'fixture', content } as ProcessEvent);
+    const answered = (h: H, marker: string) => {
+      const row = rowWith(h, marker);
+      return row !== undefined && h.cm.getAllMessages().some((m) => m.sequence > row.sequence && m.participant === AGENT);
+    };
+    /** A background pass is one the framework was asked no hold for. */
+    const heldOpenings = (opened: unknown[]) => opened.filter((o) => (o as { holdOrdinaryStarts?: unknown } | undefined)?.holdOrdinaryStarts !== undefined);
+
+    test('background pressure, a conversation without pauses from 55% to 85%: nothing starts below 60%; the pass starts right after the turn that reached it; turns beside it are answered in the old window; the message over 80% waits for the pass to end and opens the next window with everything stored meanwhile', async () => {
+      const { h, opened } = await earlyHarness({ ...SNAP, v1Handoff: true });
+      const passes = snapPasses(h);
+      await realWake(h, 'FIRST: ' + prose(38_000));
+      expect(lastSize(h)).toBeGreaterThan(0.5 * LIMIT_70K);
+      expect(lastSize(h)).toBeLessThan(0.6 * LIMIT_70K);
+      await h.fw.maintenanceTick();
+      expect(reviewRequests(h)).toEqual([]);
+      expect(h.strategy.getLastNativeAssessment()).toMatchObject({ due: false, reason: 'below-start-threshold' });
+
+      await realWake(h, 'SECOND: ' + prose(8_500));
+      expect(lastSize(h)).toBeGreaterThan(0.6 * LIMIT_70K);
+      const boundary = h.cm.getAllMessages().at(-1)!.sequence;
+      const anchor = h.strategy.getAnchor();
+      const round = heldRound(h, LOOKUP);
+      const tick = h.fw.maintenanceTick();
+      await within(round.inRound, 'the Review round');
+      expect(startReasons(h)).toEqual(['context-limit']);
+      // Answered while the pass's round is open, on the window as it is.
+      const third = await realWake(h, 'THIRD: ' + prose(4_000));
+      const fourth = await realWake(h, 'FOURTH: a short one.');
+      expect(JSON.stringify(third.messages)).toContain('FIRST: ');
+      expect(JSON.stringify(fourth.messages)).toContain('FIRST: ');
+      expect(tracesOf(h, 'inference:held')).toEqual([]);
+      expect(h.strategy.getAnchor()).toBe(anchor);
+      // 85%: held, and the pass goes on.
+      h.scripted.completeReplies.push(json({ action: 'no_change', summary: 'nothing durable', candidates: [], handoff: 'BACKGROUND-RECORD: the first two were discussed.' }));
+      push(h, 'FIFTH: ' + prose(16_000));
+      await until(() => tracesOf(h, 'inference:held').length > 0, 'the start over 80% was not held');
+      await new Promise((r) => setTimeout(r, 50));
+      expect(passes).toEqual([]);
+      expect(h.strategy.checkReadiness()).toMatchObject({ ready: false, description: 'Memory Review in progress' });
+      round.release();
+      await within(tick, 'the end of the tick', 40_000);
+      await until(() => answered(h, 'FIFTH: '), 'the held message was not answered', 20_000);
+      await snapDrained(h);
+      // One Review, never withdrawn, with no hold asked for; the turn was held once and released once.
+      expect(passes).toEqual(['credited']);
+      expect(reviewRequests(h)).toHaveLength(2);
+      expect(heldOpenings(opened)).toEqual([]);
+      expect(tracesOf(h, 'inference:hold_ended').map((t) => (t as { outcome?: string }).outcome)).toEqual(['released']);
+      expect(h.strategy.getReviewedThroughSequence()).toBe(boundary);
+      expect(h.strategy.getAnchor()).toBe(rowWith(h, 'THIRD: ')!.sequence);
+      const next = JSON.stringify(ordinaryRequests(h).at(-1)!.messages);
+      for (const kept of ['BACKGROUND-RECORD', 'THIRD: ', 'FOURTH: ', 'FIFTH: ']) expect(next).toContain(kept);
+      expect(next).not.toContain('FIRST: ');
+      expect(h.strategy.getV1Gaps()).toEqual([]);
+      expect(h.strategy.getV1PressureRecovery()).toBeNull();
+      expect(h.notices.filter((n) => n.kind === 'bundle-native-review-finished')).toHaveLength(1);
+      expect(h.inferenceErrors).toEqual([]);
+    }, 90_000);
+
+    test('background pressure, how long a message waits: at 85% with no pass before it, the whole Review; with the pass started at 60%, nothing below 80% and only the rest of the pass above it', async () => {
+      const ROUND_MS = 400;
+      const DONE = { action: 'no_change', summary: 'nothing durable', candidates: [] };
+      const slow = (h: H, reply: unknown) => h.scripted.completeReplies.push(async () => {
+        await new Promise((r) => setTimeout(r, ROUND_MS));
+        return text(JSON.stringify(reply));
+      });
+      const waited = async (h: H, content: string) => {
+        const from = performance.now();
+        push(h, content);
+        await until(() => answered(h, content.slice(0, 8)), 'the message was not answered', 20_000);
+        return performance.now() - from;
+      };
+      // Without the background start (no v1Snapshot): the message that meets the cap waits for both rounds.
+      const before = await earlyHarness();
+      await realWake(before.h, 'FIRST: ' + prose(38_000));
+      await realWake(before.h, 'SECOND: ' + prose(8_500));
+      await before.h.fw.maintenanceTick();
+      expect(reviewRequests(before.h)).toEqual([]);
+      slow(before.h, LOOKUP); slow(before.h, DONE);
+      const waitedBefore = await waited(before.h, 'OVER-80: ' + prose(20_000));
+      expect(waitedBefore).toBeGreaterThan(2 * ROUND_MS);
+
+      const after = await earlyHarness(SNAP);
+      await realWake(after.h, 'FIRST: ' + prose(38_000));
+      await realWake(after.h, 'SECOND: ' + prose(8_500));
+      slow(after.h, LOOKUP); slow(after.h, DONE);
+      const tick = after.h.fw.maintenanceTick();
+      await until(() => reviewRequests(after.h).length === 1, 'the pass did not start');
+      const inside = await waited(after.h, 'INSIDE-: a question while the Review runs.');
+      expect(inside).toBeLessThan(ROUND_MS);
+      await until(() => reviewRequests(after.h).length === 2, 'the second round was not sent');
+      const waitedAfter = await waited(after.h, 'OVER-80: ' + prose(20_000));
+      expect(waitedAfter).toBeLessThan(waitedBefore - ROUND_MS / 2);
+      await within(tick, 'the end of the tick', 40_000);
+      expect(reviewRequests(after.h)).toHaveLength(2);
+      console.log(`[measure] a Review of two rounds, ${ROUND_MS} ms each: held at 80% with no pass before it ${Math.round(waitedBefore)} ms; ` +
+        `beside the background pass ${Math.round(inside)} ms below 80%, ${Math.round(waitedAfter)} ms above it`);
+    }, 90_000);
+
+    test('background pressure, a jump from 50% past 80% at once: no pass ran before, the turn is held and its Review covers the window through the last reply', async () => {
+      const { h, opened } = await earlyHarness(SNAP);
+      const passes = snapPasses(h);
+      await realWake(h, 'FIRST: ' + prose(36_000));
+      const reply = h.cm.getAllMessages().at(-1)!.sequence;
+      await h.fw.maintenanceTick();
+      expect(reviewRequests(h)).toEqual([]);
+      h.scripted.completeReplies.push(NO_CHANGE);
+      push(h, 'JUMP: ' + prose(30_000));
+      await until(() => answered(h, 'JUMP: '), 'the held message was not answered', 20_000);
+      await snapDrained(h);
+      expect(tracesOf(h, 'inference:held')).toHaveLength(1);
+      expect(passes).toEqual(['credited']);
+      expect(heldOpenings(opened)).toHaveLength(1);
+      expect(h.strategy.getReviewedThroughSequence()).toBe(reply);
+      expect(h.strategy.getAnchor()).toBe(rowWith(h, 'JUMP: ')!.sequence);
+      expect(h.inferenceErrors).toEqual([]);
+    }, 90_000);
+
+    test('background pressure, a failed pass: no new one on the next turn; one more after the pause and another turn; then none before 80%, where the held message gets its Review', async () => {
+      const { h, clock, opened } = await earlyHarness(SNAP);
+      const passes = snapPasses(h);
+      const fail = () => { h.scripted.completeReplies.push(() => { throw new Error('synthetic provider failure'); }); };
+      await realWake(h, 'FIRST: ' + prose(46_000));
+      expect(lastSize(h)).toBeGreaterThan(0.6 * LIMIT_70K);
+      fail();
+      await h.fw.maintenanceTick();
+      expect(passes).toHaveLength(1);
+      expect(passes[0]).not.toBe('credited');
+      const sent = reviewRequests(h).length;
+      // The next turns and ticks, inside the pause: nothing.
+      for (const said of ['SECOND: still here.', 'THIRD: and here.']) {
+        await realWake(h, said);
+        await h.fw.maintenanceTick();
+      }
+      expect(reviewRequests(h)).toHaveLength(sent);
+      // After it, one more attempt.
+      clock.now += 61_000;
+      await realWake(h, 'FOURTH: later.');
+      fail();
+      await h.fw.maintenanceTick();
+      expect(passes).toHaveLength(2);
+      const twice = reviewRequests(h).length;
+      expect(twice).toBeGreaterThan(sent);
+      // As many as an episode has (two): none after them, however long the pause. (The idle start is not due: no idle time passes after a turn.)
+      clock.now += 3_000_000;
+      await realWake(h, 'FIFTH: much later.');
+      await h.fw.maintenanceTick();
+      expect(reviewRequests(h)).toHaveLength(twice);
+      expect(startReasons(h)).toEqual(['context-limit', 'context-limit']);
+      expect(tracesOf(h, 'inference:held')).toEqual([]);
+      const reply = h.cm.getAllMessages().at(-1)!.sequence;
+      h.scripted.completeReplies.push(NO_CHANGE);
+      push(h, 'SIXTH: ' + prose(18_000));
+      await until(() => answered(h, 'SIXTH: '), 'the held message was not answered', 20_000);
+      await snapDrained(h);
+      expect(passes).toHaveLength(3);
+      expect(passes[2]).toBe('credited');
+      expect(heldOpenings(opened)).toHaveLength(1);
+      expect(h.strategy.getReviewedThroughSequence()).toBe(reply);
+      expect(h.strategy.getAnchor()).toBe(rowWith(h, 'SIXTH: ')!.sequence);
+      expect(h.strategy.getV1Gaps()).toEqual([]);
+    }, 90_000);
+
+    test('background pressure, the pass fails while a message waits for it: the held message gets a Review of its own at once', async () => {
+      const { h, opened } = await earlyHarness(SNAP);
+      const passes = snapPasses(h);
+      await realWake(h, 'FIRST: ' + prose(46_000));
+      let release!: () => void;
+      const gate = new Promise<void>((r) => { release = r; });
+      let entered!: () => void;
+      const inRound = new Promise<void>((r) => { entered = r; });
+      h.scripted.completeReplies.push(async () => { entered(); await gate; throw new Error('synthetic provider failure'); });
+      const tick = h.fw.maintenanceTick();
+      await within(inRound, 'the Review round');
+      push(h, 'WAITS: ' + prose(18_000));
+      await until(() => tracesOf(h, 'inference:held').length > 0, 'the start over 80% was not held');
+      h.scripted.completeReplies.push(NO_CHANGE);
+      release();
+      await within(tick, 'the end of the tick', 40_000);
+      await until(() => answered(h, 'WAITS: '), 'the held message was not answered', 20_000);
+      await snapDrained(h);
+      expect(passes).toHaveLength(2);
+      expect(passes[1]).toBe('credited');
+      expect(heldOpenings(opened)).toHaveLength(1);
+      expect(h.strategy.getAnchor()).toBe(rowWith(h, 'WAITS: ')!.sequence);
+      expect(h.strategy.getV1Gaps()).toEqual([]);
+    }, 90_000);
+
+    test('background pressure, an Idle Review already runs when 60% is reached: it is the window\'s Review; no second one starts beside it, or after it before the window has moved', async () => {
+      const { h, clock } = await earlyHarness(SNAP);
+      const passes = snapPasses(h);
+      await realWake(h, 'FIRST: ' + prose(38_000));
+      clock.now += 31_000;
+      const round = heldRound(h, { action: 'no_change', summary: 'nothing durable', candidates: [] });
+      const tick = h.fw.maintenanceTick();
+      await within(round.inRound, 'the Review round');
+      await realWake(h, 'SECOND: ' + prose(8_000));
+      expect(lastSize(h)).toBeGreaterThan(0.6 * LIMIT_70K);
+      round.release();
+      await within(tick, 'the end of the tick', 40_000);
+      expect(passes).toEqual(['credited']);
+      for (let i = 0; i < 3; i++) await h.fw.maintenanceTick();
+      expect(startReasons(h)).toEqual(['idle-window-fill']);
+      expect(reviewRequests(h)).toHaveLength(1);
+      await realWake(h, 'THIRD: go on.');
+      expect(h.strategy.getAnchor()).toBe(rowWith(h, 'SECOND: ')!.sequence);
+      expect(h.inferenceErrors).toEqual([]);
+    }, 90_000);
+
+    test('background pressure, input no turn has read: the pass waits for the turn that reads it, so the message stays in a window until it is answered', async () => {
+      const { h } = await earlyHarness(SNAP);
+      await realWake(h, 'FIRST: ' + prose(46_000));
+      h.cm.presentRows([h.cm.addMessage('User', text('UNREAD: stored with no turn.'))]);
+      for (let i = 0; i < 3; i++) await h.fw.maintenanceTick();
+      expect(reviewRequests(h)).toEqual([]);
+      await realWake(h, 'SECOND: and now a turn.');
+      h.scripted.completeReplies.push(NO_CHANGE);
+      await h.fw.maintenanceTick();
+      expect(startReasons(h)).toEqual(['context-limit']);
+      expect(JSON.stringify(reviewRequests(h)[0]!.messages)).toContain('UNREAD: ');
+    }, 60_000);
+
+    for (const size of ['below 80%', 'over 80%'] as const) {
+      test(`background pressure, a message ${size} arrives at the very moment the credit is saved: it is answered once, in one window or the next, and nothing is reviewed twice`, async () => {
+        const { h } = await earlyHarness(SNAP);
+        const passes = snapPasses(h);
+        await realWake(h, 'FIRST: ' + prose(46_000));
+        const boundary = h.cm.getAllMessages().at(-1)!.sequence;
+        const inner = h.strategy as unknown as { persistState(): void };
+        const persist = inner.persistState.bind(h.strategy);
+        let pushed = false;
+        inner.persistState = () => {
+          persist();
+          if (!pushed && h.strategy.getReviewedThroughSequence() === boundary) {
+            pushed = true;
+            push(h, 'RACE: ' + (size === 'over 80%' ? prose(18_000) : 'just now.'));
+          }
+        };
+        h.scripted.completeReplies.push(NO_CHANGE);
+        await within(h.fw.maintenanceTick(), 'the end of the tick', 40_000);
+        await until(() => answered(h, 'RACE: '), 'the message was not answered', 20_000);
+        await snapDrained(h);
+        expect(pushed).toBe(true);
+        expect(passes).toEqual(['credited']);
+        expect(reviewRequests(h)).toHaveLength(1);
+        expect(ordinaryRequests(h).filter((r) => JSON.stringify(r.messages).includes('RACE: '))).toHaveLength(1);
+        await realWake(h, 'AFTER: the next one.');
+        expect(h.strategy.getAnchor()).toBe(rowWith(h, 'RACE: ')!.sequence);
+        expect(h.strategy.getV1PressureRecovery()).toBeNull();
+        expect(h.inferenceErrors).toEqual([]);
+      }, 90_000);
+    }
+
+    test('background pressure, a stop with a message waiting for the pass, and a start again: the stop ends, nothing is credited, and the next message is answered', async () => {
+      const { h, clock } = await earlyHarness(SNAP);
+      await realWake(h, 'FIRST: ' + prose(46_000));
+      const round = heldRound(h, LOOKUP);
+      const tick = h.fw.maintenanceTick().catch(() => {});
+      await within(round.inRound, 'the Review round');
+      push(h, 'WAITS: ' + prose(18_000));
+      await until(() => tracesOf(h, 'inference:held').length > 0, 'the start over 80% was not held');
+      const stopped = h.fw.stop();
+      round.release();
+      await within(stopped, 'the stop', 40_000);
+      await tick;
+      expect(h.strategy.getReviewedThroughSequence()).toBe(0);
+      const again = await harness({ now: () => clock.now, contextBudgetTokens: LIMIT_70K, noRetries: true, nativeReview: { ...EARLY, ...SNAP }, reuseDir: h.dir });
+      again.scripted.completeReplies.push(NO_CHANGE);
+      push(again, 'AGAIN: are you there?');
+      await until(() => answered(again, 'AGAIN: '), 'the message after the restart was not answered', 20_000);
+      await snapDrained(again);
+      expect(JSON.stringify(ordinaryRequests(again).at(-1)!.messages)).toContain('WAITS: ');
+      expect(again.strategy.getAnchor()).toBe(rowWith(again, 'WAITS: ')!.sequence);
+      expect(again.strategy.getV1Gaps()).toEqual([]);
+      expect(again.strategy.getV1PressureRecovery()).toBeNull();
+    }, 120_000);
+
+    test('background pressure, a restart in the middle of the pass: nothing is credited; it starts again after the next completed turn', async () => {
+      const { h, clock } = await earlyHarness(SNAP);
+      await realWake(h, 'FIRST: ' + prose(46_000));
+      const round = heldRound(h, LOOKUP);
+      const tick = h.fw.maintenanceTick().catch(() => {});
+      await within(round.inRound, 'the Review round');
+      const stopped = h.fw.stop();
+      round.release();
+      await within(stopped, 'the stop', 40_000);
+      await tick;
+      const again = await harness({ now: () => clock.now, contextBudgetTokens: LIMIT_70K, noRetries: true, nativeReview: { ...EARLY, ...SNAP }, reuseDir: h.dir });
+      const passes = snapPasses(again);
+      await again.fw.maintenanceTick();
+      expect(reviewRequests(again)).toEqual([]);
+      await realWake(again, 'SECOND: after the restart.');
+      const boundary = again.cm.getAllMessages().at(-1)!.sequence;
+      again.scripted.completeReplies.push(NO_CHANGE);
+      await again.fw.maintenanceTick();
+      expect(passes).toEqual(['credited']);
+      expect(again.strategy.getReviewedThroughSequence()).toBe(boundary);
+      await realWake(again, 'THIRD: go on.');
+      expect(again.strategy.getAnchor()).toBe(rowWith(again, 'THIRD: ')!.sequence);
     }, 120_000);
 
     // While a pass holds the Review slot no path of the Host credits or moves the
@@ -9688,7 +9996,8 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
         // Its longest time, by the Host's clock.
         clock.now += V1_SNAPSHOT_TURN_WAIT_MAX_MS;
         await within(waiting, 'the end of the wait', 5_000);
-        expect(await ends(() => { s.admissionPressure = { recovering: true }; }, () => { s.admissionPressure = null; })).toBe('returned');
+        // A turn held for room ends no wait: it waits for the pass itself.
+        expect(await ends(() => { s.admissionPressure = { recovering: true }; }, () => { s.admissionPressure = null; })).toBe('waiting');
         expect(await ends(() => { s.detached = true; }, () => { s.detached = false; })).toBe('returned');
         expect(await ends(() => { s.storageFault = true; }, () => { s.storageFault = false; })).toBe('returned');
         const stopped = h.coordinator.isStopped.bind(h.coordinator);
@@ -9945,7 +10254,7 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
       expect(stored).toMatchObject({ text: STALE, asOfBoundary: true });
       await h.fw.stop();
       // The same folder, the option not set: the open window's note is the stored one.
-      const again = await harness({ now: () => clock.now, contextBudgetTokens: 100_000, noRetries: true,
+      const again = await harness({ now: () => clock.now, contextBudgetTokens: LIMIT_70K, noRetries: true,
         nativeReview: { ...EARLY, v1Handoff: true, v1HandoffWake: 'hint' }, reuseDir: h.dir });
       expect(again.strategy.getState().v1Handoff).toEqual(stored);
       const after = await realWake(again, 'AFTER-RESTART: still there?');
@@ -10100,10 +10409,10 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
       const credits = w3Credits(h);
       await realWake(h, HISTORY);
       const reply = h.cm.getAllMessages().at(-1)!.sequence;
-      // No idle time passes: no early pass. The next message takes the window over 70%: held, and reviewed under the hold.
+      // No idle time passes: no early pass. The next message takes the window over 80%: held, and reviewed under the hold.
       h.scripted.completeReplies.push(json({ action: 'no_change', summary: 'nothing durable', candidates: [], handoff: W3_HANDOFF }));
       h.fw.pushEvent({ type: 'external-message', source: 'fixture', content: WAKE } as ProcessEvent);
-      await until(() => tracesOf(h, 'inference:held').length > 0, 'the start over 70% was not held');
+      await until(() => tracesOf(h, 'inference:held').length > 0, 'the start over 80% was not held');
       await w3Within(h.fw.maintenanceTick(), 'the end of the tick');
       await until(() => JSON.stringify(ordinaryRequests(h).at(-1)!.messages).includes('WAKE-B'), 'the held wake never reached transport', 30_000);
       await w3Drained(h);
@@ -11546,7 +11855,7 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
       const gate = { decline: false };
       const options: HarnessOptions = {
         ...more,
-        now: () => clock.now, contextBudgetTokens: 100_000, noRetries: true,
+        now: () => clock.now, contextBudgetTokens: LIMIT_70K, noRetries: true,
         nativeReview: { ...BASE, ...extra },
         wrapOpener: (open) => async (name, opts) =>
           gate.decline ? { ok: false, declined: 'synthetic: the round is busy' } : open(name, opts),
@@ -12424,7 +12733,7 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
         expect(h.strategy.getState().pendingGeneration).toMatchObject({ tag: 'gen.1' });
         const row = h.cm.getAllMessages()[0]!;
         h.strategy.markUncertainSequence(row.sequence);
-        await realWake(h, 'TWO: ' + prose(31_000));
+        await realWake(h, 'TWO: ' + prose(27_000));
         h.strategy.clearUncertainSequence(row.sequence);
         const sentBefore = reviewRequests(h).length;
         // With a complete record: the window after it is reviewed only then (timeline-context.ts).
@@ -15437,6 +15746,7 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
         // The records the present window waits for come first. The heaviest stretch is read whole only under a higher
         // limit: with its output one request over it does not fit the scene's 100 000.
         h.fw.getAgent(AGENT)!.contextBudgetTokens = 200_000;
+        h.coordinator.config.nativeReview.reviewCeilingTokens = 200_000;
         await recoverAll(h, clock);
         const others = [lateRequests(h).length, lateEntries(h).length];
         // The gap again, once nothing stands in the way and the pause has passed.
@@ -16230,7 +16540,8 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
     }, 240_000);
 
     test('late Review on a route of unknown window: nothing is sent and the gap stays pending, untried, with one notice that says what to set; replies go on; a ceiling set later, the late-only one or the shared one, is enough', async () => {
-      const { reviewCeilingTokens, ...unbounded } = OTHER;
+      const { reviewCeilingTokens, ...rest } = OTHER;
+      const unbounded = { ...rest, reviewCeilingTokens: undefined };
       for (const figure of [{ v1GapReviewCeilingTokens: 60_000 }, { reviewCeilingTokens }]) {
         const { h, clock, gap, timeline } = await gapScene(unbounded, { lateRoute: 'stand-in' });
         const before = h.scripted.calls.length;
@@ -17853,11 +18164,12 @@ describe('v1 automatic Review start: configuration', () => {
     nativeReview: { enabled: true, ...nativeReview },
   }).nativeReview;
 
-  test('opt-in, v1 only; the 70/30 split is fixed (no ratio knob); no cache TTL knobs', () => {
+  test('opt-in, v1 only; the 80/20 split is fixed (no ratio knob); no cache TTL knobs', () => {
     expect(resolve({ v1Window: true }).v1AutoStart).toBeUndefined();
     expect(resolve({ v1Window: true, v1AutoStart: false }).v1AutoStart).toBeUndefined();
     expect(resolve({ v1Window: true, v1AutoStart: true }).v1AutoStart).toBe(true);
-    expect(V1_CONTEXT_START_FRACTION).toBe(0.7);
+    expect(V1_CONTEXT_START_FRACTION).toBe(0.8);
+    expect(V1_PRESSURE_START_FRACTION).toBe(0.6);
     expect(() => resolve({ v1AutoStart: true })).toThrow('v1AutoStart requires v1Window: true');
     expect(() => resolve({ v1Window: true, v1AutoStart: 'yes' })).toThrow('v1AutoStart must be a boolean');
     // No override of the agreed split, and no declared-TTL / lead knobs.
@@ -17898,24 +18210,24 @@ describe.if(HAS_SHARED_ROUND)('v1 automatic Review start (scripted adapter)', ()
   const NO_CHANGE = json({ action: 'no_change', summary: 'nothing durable', candidates: [] });
   const STARTED = 'bundle-native-review-started';
   const started = (h: Awaited<ReturnType<typeof harness>>) => h.notices.filter((n) => n.kind === STARTED);
-  /** ~76k assembled tokens in this harness (prefix measured on the assembled request): over 70% of 100k, under the reserve rule. */
+  /** ~76k assembled tokens in this harness (prefix measured on the assembled request): over 80% of the limit, under the reserve rule. */
   const LARGE = 'Background notes: ' + 'the fictional team meets weekly. '.repeat(6100).slice(0, 200_000);
-  /** ~59k tokens: under 70% of 100k. */
+  /** ~59k tokens: under 80% of the limit. */
   const MEDIUM = 'Background notes: ' + 'the fictional team meets weekly. '.repeat(4600).slice(0, 150_000);
 
   /**
    * `content` answered as an ordinary turn under a larger limit, then the
-   * configured limit is 100k again: the window is over 70%, as after growth
-   * the admission does not see (a reply, a tool loop's later rounds). With v1AutoStart an ordinary start over floor(70%)
+   * configured limit is 100k again: the window is over 80%, as after growth
+   * the admission does not see (a reply, a tool loop's later rounds). With v1AutoStart an ordinary start over floor(80%)
    * is refused before transport, so a single wake cannot reach
    * this window by itself.
    */
-  async function sayAnsweredOver70(h: Awaited<ReturnType<typeof harness>>, content: string) {
+  async function sayAnsweredOver80(h: Awaited<ReturnType<typeof harness>>, content: string) {
     const agent = h.fw.getAgent(AGENT)!;
     agent.contextBudgetTokens = 1_000_000;
     await h.say(content);
-    agent.contextBudgetTokens = 100_000;
-    expect(h.strategy.getLastOrdinaryAdmission()).toMatchObject({ admitted: true, capTokens: 700_000 });
+    agent.contextBudgetTokens = LIMIT_70K;
+    expect(h.strategy.getLastOrdinaryAdmission()).toMatchObject({ admitted: true, capTokens: 800_000 });
   }
 
   /** Ordinary replies report these aggregate cache usage counts. */
@@ -17927,10 +18239,10 @@ describe.if(HAS_SHARED_ROUND)('v1 automatic Review start (scripted adapter)', ()
     };
   }
 
-  test('approaching context limit (70% of the configured ordinary limit): the assembled request alone starts the pass under the reserve rule, and the actual start is announced once with its fixed reason', async () => {
-    const h = await harness({ contextBudgetTokens: 100_000,
+  test('approaching context limit (80% of the configured ordinary limit): the assembled request alone starts the pass under the reserve rule, and the actual start is announced once with its fixed reason', async () => {
+    const h = await harness({ contextBudgetTokens: LIMIT_70K,
       nativeReview: { v1Window: true, v1AutoStart: true, lookupReserveTokens: 0 } });
-    await sayAnsweredOver70(h, LARGE);
+    await sayAnsweredOver80(h, LARGE);
     h.scripted.completeReplies.push(NO_CHANGE);
     await h.fw.maintenanceTick();
     const a = h.strategy.getLastNativeAssessment()!;
@@ -17955,10 +18267,10 @@ describe.if(HAS_SHARED_ROUND)('v1 automatic Review start (scripted adapter)', ()
       },
     }]);
 
-    // A larger Review-only ceiling does not postpone the start: still 70% of the ordinary limit.
-    const wide = await harness({ contextBudgetTokens: 100_000,
+    // A larger Review-only ceiling does not postpone the start: still 80% of the ordinary limit.
+    const wide = await harness({ contextBudgetTokens: LIMIT_70K,
       nativeReview: { v1Window: true, v1AutoStart: true, lookupReserveTokens: 0, reviewCeilingTokens: 1_000_000 } });
-    await sayAnsweredOver70(wide, LARGE);
+    await sayAnsweredOver80(wide, LARGE);
     wide.scripted.completeReplies.push(NO_CHANGE);
     await wide.fw.maintenanceTick();
     expect(wide.strategy.getLastNativeAssessment()).toMatchObject({ due: true, trigger: 'pressure', contextStartTokens: 70_000,
@@ -17967,8 +18279,8 @@ describe.if(HAS_SHARED_ROUND)('v1 automatic Review start (scripted adapter)', ()
     expect(started(wide)).toHaveLength(1);
   }, 90_000);
 
-  test('negative controls: below 70% nothing starts or is announced (with a planning margin, a tight Review ceiling or a reserve-only crossing too); the same request without v1AutoStart is not started; a manual pass is not announced', async () => {
-    const below = await harness({ contextBudgetTokens: 100_000,
+  test('negative controls: below 80% nothing starts or is announced (with a planning margin, a tight Review ceiling or a reserve-only crossing too); the same request without v1AutoStart is not started; a manual pass is not announced', async () => {
+    const below = await harness({ contextBudgetTokens: LIMIT_70K,
       nativeReview: { v1Window: true, v1AutoStart: true, lookupReserveTokens: 0 } });
     await below.say(MEDIUM);
     // A new backlog asks for an assessment before its size is known: readiness
@@ -17982,8 +18294,8 @@ describe.if(HAS_SHARED_ROUND)('v1 automatic Review start (scripted adapter)', ()
     expect(started(below)).toEqual([]);
     expect(below.cm.isReady()).toBe(true);
 
-    const under70 = async (nativeReview: Record<string, unknown>) => {
-      const h = await harness({ contextBudgetTokens: 100_000,
+    const under80 = async (nativeReview: Record<string, unknown>) => {
+      const h = await harness({ contextBudgetTokens: LIMIT_70K,
         nativeReview: { v1Window: true, v1AutoStart: true, lookupReserveTokens: 0, ...nativeReview } });
       await h.say(MEDIUM);
       h.scripted.completeReplies.push(NO_CHANGE);
@@ -17996,16 +18308,16 @@ describe.if(HAS_SHARED_ROUND)('v1 automatic Review start (scripted adapter)', ()
       return a;
     };
     // A planning margin is not ordinary input: it does not bridge the split.
-    await under70({ startHeadroomTokens: 15_000 });
+    await under80({ startHeadroomTokens: 15_000 });
     // A tighter Review-only ceiling bounds Review fit, not the ordinary maximum.
-    expect(await under70({ reviewCeilingTokens: 80_000 })).toMatchObject({ ceilingTokens: 80_000, configuredLimitTokens: 100_000 });
+    expect(await under80({ reviewCeilingTokens: 80_000 })).toMatchObject({ ceilingTokens: 80_000, configuredLimitTokens: LIMIT_70K });
     // The legacy reserve rule alone (prefix + reserves + margin >= limit) is
     // not a context-limit start under v1AutoStart.
-    const reserve = await under70({ startHeadroomTokens: 25_000 });
+    const reserve = await under80({ startHeadroomTokens: 25_000 });
     expect(reserve.prefixTokens! + reserve.suffixReserveTokens! + reserve.outputReserveTokens! + reserve.startHeadroomTokens!)
-      .toBeGreaterThanOrEqual(100_000);
+      .toBeGreaterThanOrEqual(LIMIT_70K);
     // ... while opted out, the same crossing still starts the pass as before, unannounced.
-    const legacy = await harness({ contextBudgetTokens: 100_000,
+    const legacy = await harness({ contextBudgetTokens: LIMIT_70K,
       nativeReview: { v1Window: true, lookupReserveTokens: 0, startHeadroomTokens: 25_000 } });
     await legacy.say(MEDIUM);
     legacy.scripted.completeReplies.push(NO_CHANGE);
@@ -18025,7 +18337,7 @@ describe.if(HAS_SHARED_ROUND)('v1 automatic Review start (scripted adapter)', ()
     expect(started(plain)).toEqual([]);
 
     // Manual: runs, never announced as automatic.
-    const manual = await harness({ contextBudgetTokens: 100_000,
+    const manual = await harness({ contextBudgetTokens: LIMIT_70K,
       nativeReview: { v1Window: true, v1AutoStart: true, lookupReserveTokens: 0 } });
     await manual.say(MEDIUM);
     manual.scripted.completeReplies.push(NO_CHANGE);
@@ -19004,11 +19316,11 @@ describe.if(HAS_SHARED_ROUND)('v1 automatic Review start (scripted adapter)', ()
       expect(h.inferenceErrors).toEqual([]);
     }, 60_000);
 
-    test('the context-limit start is not deferred by waiting input: over 70% the window is reviewed as before', async () => {
+    test('the context-limit start is not deferred by waiting input: over 80% the window is reviewed as before', async () => {
       let clock = 1_000_000;
-      const h = await harness({ now: () => clock, contextBudgetTokens: 100_000, nativeReview: ttl });
+      const h = await harness({ now: () => clock, contextBudgetTokens: LIMIT_70K, nativeReview: ttl });
       await h.say(HISTORY);
-      // Input stored without a turn takes the window over the 70% start.
+      // Input stored without a turn takes the window over the 80% start.
       h.cm.presentRows([h.cm.addMessage('User', text(WAKE))]);
       const tail = h.cm.getAllMessages().at(-1)!;
       clock += 10_000;
@@ -19203,9 +19515,9 @@ describe.if(HAS_SHARED_ROUND)('v1 automatic Review start (scripted adapter)', ()
   });
 
   test('announcement is best effort: a notice sink that throws neither stops nor changes the pass', async () => {
-    const h = await harness({ contextBudgetTokens: 100_000,
+    const h = await harness({ contextBudgetTokens: LIMIT_70K,
       nativeReview: { v1Window: true, v1AutoStart: true, lookupReserveTokens: 0 } });
-    await sayAnsweredOver70(h, LARGE);
+    await sayAnsweredOver80(h, LARGE);
     const notice = h.coordinator.notice.bind(h.coordinator);
     h.coordinator.notice = (kind, message, data) => {
       if (kind === STARTED) throw new Error('synthetic delivery failure');
@@ -19243,25 +19555,25 @@ describe.if(HAS_SHARED_ROUND)('v1 automatic Review start (scripted adapter)', ()
 /**
  * Admission boundary regression (Host S1 on AF's assembled-request
  * admission): an ordinary start whose assembled request (system,
- * tools and messages, the existing estimator) is over floor(70%) of the
+ * tools and messages, the existing estimator) is over floor(80%) of the
  * configured limit is refused after assembly and before transport, and AF
  * parks it in its budget hold. Here the oversized wake is the window's only
  * row, so no Review can make room for it (it awaits an answer): it stays held.
  */
-describe.if(HAS_SHARED_ROUND)('v1 ordinary admission at 70%', () => {
-  /** ~76k assembled tokens with system and tools: over 70% of 100k, under the ordinary budget. */
+describe.if(HAS_SHARED_ROUND)('v1 ordinary admission at 80%', () => {
+  /** ~76k assembled tokens with system and tools: over 80% of the limit, under the ordinary budget. */
   const LARGE = 'Background notes: ' + 'the fictional team meets weekly. '.repeat(6100).slice(0, 200_000);
   type Normalized = { system?: unknown; tools?: unknown[]; messages: unknown[] };
 
   async function oversizedWake() {
     const normalized: Normalized[] = [];
-    const h = await harness({ contextBudgetTokens: 100_000,
+    const h = await harness({ contextBudgetTokens: LIMIT_70K,
       nativeReview: { v1Window: true, v1AutoStart: true, lookupReserveTokens: 0 },
       observeNormalized: (n) => normalized.push(n as Normalized) });
     const rowsBefore = h.rowCount();
     await h.say(LARGE);
     const ordinary = normalized.filter((n) => !JSON.stringify(n.messages).includes(SUFFIX_MARK));
-    const cap = Math.ceil(100_000 * V1_CONTEXT_START_FRACTION);
+    const cap = Math.ceil(LIMIT_70K * V1_CONTEXT_START_FRACTION);
     return { h, ordinary, rowsBefore, cap };
   }
 
@@ -19275,10 +19587,10 @@ describe.if(HAS_SHARED_ROUND)('v1 ordinary admission at 70%', () => {
     // (76_316 before the port onto upstream main, whose own system and tool text adds 59.)
     // 76_289: 76 less, the definition of okfy_write, which ordinary turns no longer see (read-only-stdio.ts).
     expect(h.strategy.getLastOrdinaryAdmission()).toEqual({ admitted: false, actualTokens: 76_289, capTokens: 70_000,
-      configuredLimitTokens: 100_000 });
+      configuredLimitTokens: LIMIT_70K });
   }, 60_000);
 
-  test('required: no ordinary send at or over 70% reaches transport; the wake is kept, not failed or retried', async () => {
+  test('required: no ordinary send at or over 80% reaches transport; the wake is kept, not failed or retried', async () => {
     const { h, ordinary, rowsBefore, cap } = await oversizedWake();
     for (const n of ordinary) expect(h.scripted.estimate(n as never)).toBeLessThan(cap);
     expect(h.rowCount()).toBeGreaterThan(rowsBefore);
@@ -19288,7 +19600,7 @@ describe.if(HAS_SHARED_ROUND)('v1 ordinary admission at 70%', () => {
 
 /**
  * v1AutoStart ordinary admission (Host S1) on AF's
- * admitAssembledRequest. Ordinary starts over floor(70%) of the configured
+ * admitAssembledRequest. Ordinary starts over floor(80%) of the configured
  * limit are refused before transport and held by AF's budget hold; the v1
  * Review runs from the hold and credits only rows before the first input
  * awaiting an answer (positive opening-input evidence), so the held
@@ -19296,7 +19608,7 @@ describe.if(HAS_SHARED_ROUND)('v1 ordinary admission at 70%', () => {
  * first ordinary transport after Review. Not covered here: later tool-loop
  * rounds, gap, idle + cache TTL.
  */
-describe.if(HAS_SHARED_ROUND)('v1 ordinary admission at 70%', () => {
+describe.if(HAS_SHARED_ROUND)('v1 ordinary admission at 80%', () => {
   const NO_CHANGE = json({ action: 'no_change', summary: 'nothing durable', candidates: [] });
   const STARTED = 'bundle-native-review-started';
   const LATE = 'LATE-C: the fictional team also asked for a projector.';
@@ -19307,10 +19619,11 @@ describe.if(HAS_SHARED_ROUND)('v1 ordinary admission at 70%', () => {
   const rowWith = (h: Awaited<ReturnType<typeof harness>>, marker: string) =>
     h.cm.getAllMessages().find((m) => JSON.stringify(m.content).includes(marker));
 
-  async function pressureHarness(extra: { v1AutoStart?: boolean; noRetries?: boolean; okfy?: HarnessOptions['okfy']; maxStreamTokens?: number } = {}) {
+  async function pressureHarness(extra: { v1AutoStart?: boolean; noRetries?: boolean; okfy?: HarnessOptions['okfy']; maxStreamTokens?: number; maxTokens?: number } = {}) {
     const normalized: Normalized[] = [];
-    const h = await harness({ contextBudgetTokens: 100_000, noRetries: extra.noRetries ?? true, okfy: extra.okfy,
+    const h = await harness({ contextBudgetTokens: LIMIT_70K, noRetries: extra.noRetries ?? true, okfy: extra.okfy,
       ...(extra.maxStreamTokens ? { maxStreamTokens: extra.maxStreamTokens } : {}),
+      ...(extra.maxTokens ? { maxTokens: extra.maxTokens } : {}),
       nativeReview: { v1Window: true, ...(extra.v1AutoStart === false ? {} : { v1AutoStart: true }), lookupReserveTokens: 0 },
       observeNormalized: (n) => normalized.push(n as Normalized) });
     const ordinarySent = () => normalized.filter((n) => !JSON.stringify(n.messages).includes(SUFFIX_MARK));
@@ -19343,7 +19656,7 @@ describe.if(HAS_SHARED_ROUND)('v1 ordinary admission at 70%', () => {
   test('legacy resolved config without v1PressureMaxAttempts still bounds one held wake', async () => {
     let clock = 1_000_000;
     const h = await harness({
-      now: () => clock, contextBudgetTokens: 100_000, noRetries: true,
+      now: () => clock, contextBudgetTokens: LIMIT_70K, noRetries: true,
       nativeReview: { v1Window: true, v1AutoStart: true, lookupReserveTokens: 0 },
       omitResolvedPressureCap: true,
     });
@@ -19398,7 +19711,7 @@ describe.if(HAS_SHARED_ROUND)('v1 ordinary admission at 70%', () => {
 
   test('successful ordinary admission resets the pressure budget for a separate wake', async () => {
     const h = await harness({
-      contextBudgetTokens: 100_000, noRetries: true,
+      contextBudgetTokens: LIMIT_70K, noRetries: true,
       nativeReview: { v1Window: true, v1AutoStart: true, lookupReserveTokens: 0, v1PressureMaxAttempts: 1 },
     });
     await realWake(h, HISTORY);
@@ -19413,7 +19726,7 @@ describe.if(HAS_SHARED_ROUND)('v1 ordinary admission at 70%', () => {
     expect(tracesOf(h, 'inference:held')).toHaveLength(2);
   }, 60_000);
 
-  test('over 70%: refused before transport and held once (no error policy, no retry); the v1 pass reviews the ordinary context through B (the last reply), credits it, and the held wake and input stored during the pass reach the first ordinary send after it', async () => {
+  test('over 80%: refused before transport and held once (no error policy, no retry); the v1 pass reviews the ordinary context through B (the last reply), credits it, and the held wake and input stored during the pass reach the first ordinary send after it', async () => {
     const { h, ordinarySent } = await pressureHarness();
     await h.say(HISTORY);
     expect(h.strategy.getLastOrdinaryAdmission()).toMatchObject({ admitted: true, capTokens: 70_000 });
@@ -19460,7 +19773,7 @@ describe.if(HAS_SHARED_ROUND)('v1 ordinary admission at 70%', () => {
     expect(h.strategy.getLastNativeAssessment()).toMatchObject({ due: true, trigger: 'pressure', contextStartTokens: 70_000 });
     expect(h.notices.filter((n) => n.kind === STARTED).map((n) => n.data)).toEqual([{ reason: 'context-limit' }]);
 
-    // No ordinary transport over floor(70%).
+    // No ordinary transport over floor(80%).
     expect(ordinarySent()).toHaveLength(3);
     for (const n of ordinarySent()) expect(h.scripted.estimate(n as never)).toBeLessThanOrEqual(70_000);
 
@@ -19495,23 +19808,23 @@ describe.if(HAS_SHARED_ROUND)('v1 ordinary admission at 70%', () => {
     expect(h.strategy.checkReadiness().description ?? '').not.toContain('Ordinary turn held');
     // The hold's notice and its clear, bounded and figure-only.
     const held = h.notices.find((n) => (n.data as { code?: string } | undefined)?.code === 'ordinary-admission-held')!;
-    expect(held.data).toMatchObject({ capTokens: 70_000, configuredLimitTokens: 100_000 });
+    expect(held.data).toMatchObject({ capTokens: 70_000, configuredLimitTokens: LIMIT_70K });
     expect(held.message.length).toBeLessThan(400);
     expect(h.notices.some((n) => n.kind === `${NATIVE_REVIEW_BUDGET_ALERT_KIND}-clear`)).toBe(true);
   }, 90_000);
 
-  test('below, at and above floor(70%): equality fits and is sent; one token over is refused before transport and, with no exchange before the held input to review or move past, is ended with that reason, its input then the recorded gap (bounded notice, ingress kept; unstick-4)', async () => {
+  test('below, at and above floor(80%): equality fits and is sent; one token over is refused before transport and, with no exchange before the held input to review or move past, is ended with that reason, its input then the recorded gap (bounded notice, ingress kept; unstick-4)', async () => {
     // Measure the single wake's assembled estimate where it is far below the cap.
     const below = await pressureHarness();
     below.h.fw.getAgent(AGENT)!.contextBudgetTokens = 1_000_000;
     await below.h.say(MEDIUM);
     const e = below.h.strategy.getLastOrdinaryAdmission()!;
-    expect(e).toMatchObject({ admitted: true, capTokens: 700_000 });
+    expect(e).toMatchObject({ admitted: true, capTokens: 800_000 });
     expect(ordinaryRequests(below.h)).toHaveLength(1);
     const E = e.actualTokens;
 
-    // At: the smallest limit whose floor(70%) equals the estimate.
-    let atLimit = Math.ceil((E * 10) / 7);
+    // At: the smallest limit whose floor(80%) equals the estimate.
+    let atLimit = Math.ceil((E * 10) / 8);
     while (v1OrdinaryAdmissionCap(atLimit - 1) === E) atLimit--;
     expect(v1OrdinaryAdmissionCap(atLimit)).toBe(E);
     const at = await harness({ contextBudgetTokens: atLimit, noRetries: true,
@@ -19555,7 +19868,7 @@ describe.if(HAS_SHARED_ROUND)('v1 ordinary admission at 70%', () => {
     expect(over.fw.getHostModeStatus().gatedRequests).toBe(0);
   }, 120_000);
 
-  test('opt-out: without v1AutoStart the same over-70% start is sent as before, with no admission, hold or Review', async () => {
+  test('opt-out: without v1AutoStart the same over-80% start is sent as before, with no admission, hold or Review', async () => {
     const { h, ordinarySent } = await pressureHarness({ v1AutoStart: false });
     await h.say(HISTORY);
     await h.say(WAKE);
@@ -19567,13 +19880,13 @@ describe.if(HAS_SHARED_ROUND)('v1 ordinary admission at 70%', () => {
     expect(h.strategy.checkReadiness().description ?? '').not.toContain('Ordinary turn held');
   }, 60_000);
 
-  test('after a cold reopen, an over-70% start is reviewed through B with no answered-input evidence, credited, moved past, and answered', async () => {
+  test('after a cold reopen, an over-80% start is reviewed through B with no answered-input evidence, credited, moved past, and answered', async () => {
     const nativeReview = { v1Window: true, v1AutoStart: true, lookupReserveTokens: 0 };
-    const h = await harness({ contextBudgetTokens: 100_000, noRetries: true, nativeReview });
+    const h = await harness({ contextBudgetTokens: LIMIT_70K, noRetries: true, nativeReview });
     await h.say(HISTORY);
     const reply = h.cm.getAllMessages().at(-1)!;
     await h.fw.stop();
-    const r = await harness({ contextBudgetTokens: 100_000, noRetries: true, nativeReview, reuseDir: h.dir });
+    const r = await harness({ contextBudgetTokens: LIMIT_70K, noRetries: true, nativeReview, reuseDir: h.dir });
     r.scripted.completeReplies.push(NO_CHANGE);
     r.fw.pushEvent({ type: 'external-message', source: 'fixture', content: WAKE } as ProcessEvent);
     await until(() => ordinaryRequests(r).length === 1, 'the held wake was not answered after the reopen', 20_000);
@@ -19608,7 +19921,7 @@ describe.if(HAS_SHARED_ROUND)('v1 ordinary admission at 70%', () => {
     test('cannot start: the opener declines every bounded attempt; a truthful gap is persisted (no model start), the window moves past B without credit, originals are kept, and the held wake is answered', async () => {
       let clock = 1_000_000;
       let declined = 0;
-      const h = await harness({ now: () => clock, contextBudgetTokens: 100_000, noRetries: true,
+      const h = await harness({ now: () => clock, contextBudgetTokens: LIMIT_70K, noRetries: true,
         nativeReview: { v1Window: true, v1AutoStart: true, lookupReserveTokens: 0, v1PressureMaxAttempts: 2 },
         wrapOpener: () => async () => { declined++; return { ok: false, declined: 'synthetic: the round is busy' }; } });
       const operator = observeReviewNotices(h);
@@ -19661,7 +19974,7 @@ describe.if(HAS_SHARED_ROUND)('v1 ordinary admission at 70%', () => {
 
     test('Review credits through B after one retry; the window moves past B and the held wake is answered', async () => {
       let clock = 1_000_000;
-      const h = await harness({ now: () => clock, contextBudgetTokens: 100_000, noRetries: true, nativeReview: {
+      const h = await harness({ now: () => clock, contextBudgetTokens: LIMIT_70K, noRetries: true, nativeReview: {
         v1Window: true, v1AutoStart: true, lookupReserveTokens: 0, v1PressureMaxAttempts: 2,
       } });
       await realWake(h, HISTORY);
@@ -19709,10 +20022,10 @@ describe.if(HAS_SHARED_ROUND)('v1 ordinary admission at 70%', () => {
       // Refused in select, over the ordinary room (100k less the 16384 reply reserve), before any admission.
       const held = tracesOf(h, 'inference:held') as Array<{ budget?: number; actual?: number }>;
       expect(held).toHaveLength(1);
-      expect(held[0]!.budget).toBe(100_000 - 16_384);
-      expect(held[0]!.actual!).toBeGreaterThan(100_000 - 16_384);
+      expect(held[0]!.budget).toBe(LIMIT_70K - 16_384);
+      expect(held[0]!.actual!).toBeGreaterThan(LIMIT_70K - 16_384);
       const heldAlert = h.notices.find((n) => n.data?.code === 'ordinary-admission-held')!;
-      expect(heldAlert.data).toMatchObject({ basis: 'ordinary-room', capTokens: 100_000 - 16_384, configuredLimitTokens: 100_000 });
+      expect(heldAlert.data).toMatchObject({ basis: 'ordinary-room', capTokens: LIMIT_70K - 16_384, configuredLimitTokens: LIMIT_70K });
       const post = operator.posts.find((p) => p.includes('Ordinary turn held before sending'))!;
       if (HOME_CLASSIFIES_REVIEW) {
         expect(post).toContain('is over the ordinary room 83616 (the configured context limit 100000 less the reply reserve)');
@@ -19763,12 +20076,12 @@ describe.if(HAS_SHARED_ROUND)('v1 ordinary admission at 70%', () => {
       expect(ordinaryRequests(h)).toHaveLength(1);
       const failed = h.notices.filter((n) => n.kind === FAILED);
       expect(failed.map((n) => n.data?.outcome)).toEqual(['ended', 'gap']);
-      expect(failed[0]!.data).toMatchObject({ outcome: 'ended', cause: 'held-input-exceeds-room', ordinaryRoomTokens: 100_000 - 16_384 });
-      expect(failed[0]!.data!.heldInputTokens as number).toBeGreaterThan(100_000 - 16_384);
+      expect(failed[0]!.data).toMatchObject({ outcome: 'ended', cause: 'held-input-exceeds-room', ordinaryRoomTokens: LIMIT_70K - 16_384 });
+      expect(failed[0]!.data!.heldInputTokens as number).toBeGreaterThan(LIMIT_70K - 16_384);
       const post = operator.posts.find((p) => p.includes('could not make room'))!;
       if (HOME_CLASSIFIES_REVIEW) {
         expect(post).toContain('by itself over the ordinary room');
-        expect(post).toContain(`ordinary room ${100_000 - 16_384}`);
+        expect(post).toContain(`ordinary room ${LIMIT_70K - 16_384}`);
         expect(post).toContain('The waiting ordinary turn was ended');
         expect(post).toContain('its stored rows are kept, it has no final answer');
         expect(post).not.toContain('stays held');
@@ -19816,7 +20129,7 @@ describe.if(HAS_SHARED_ROUND)('v1 ordinary admission at 70%', () => {
     });
 
     test('the context through B cannot fit the Review ceiling: no model round is sent, the gap is recorded at once, and the window moves past B', async () => {
-      const h = await harness({ contextBudgetTokens: 100_000, noRetries: true, nativeReview: {
+      const h = await harness({ contextBudgetTokens: LIMIT_70K, noRetries: true, nativeReview: {
         v1Window: true, v1AutoStart: true, lookupReserveTokens: 0, reviewCeilingTokens: 20_000,
       } });
       await realWake(h, HISTORY);
@@ -19837,7 +20150,7 @@ describe.if(HAS_SHARED_ROUND)('v1 ordinary admission at 70%', () => {
 
     test('an unconfirmed write is not retried: the gap is recorded (write-unconfirmed), the window moves (anchor only, nothing activated) and the held wake is answered; the write stays for reconciliation', async () => {
       let clock = 1_000_000;
-      const h = await harness({ now: () => clock, contextBudgetTokens: 100_000, noRetries: true, nativeReview: {
+      const h = await harness({ now: () => clock, contextBudgetTokens: LIMIT_70K, noRetries: true, nativeReview: {
         v1Window: true, v1AutoStart: true, lookupReserveTokens: 0, v1PressureMaxAttempts: 3,
       } });
       await realWake(h, HISTORY);
@@ -19950,7 +20263,7 @@ describe.if(HAS_SHARED_ROUND)('v1 ordinary admission at 70%', () => {
         await h.fw.stop();
 
         // After a restart the settled episode is read back with its move, and no turn waits.
-        const r = await harness({ contextBudgetTokens: 100_000, noRetries: true, reuseDir: h.dir,
+        const r = await harness({ contextBudgetTokens: LIMIT_70K, noRetries: true, reuseDir: h.dir,
           nativeReview: { v1Window: true, v1AutoStart: true, lookupReserveTokens: 0 } });
         expect(r.strategy.getV1PressureRecovery()).toEqual({ attempts: 1, boundary: old2.sequence, settled: 'gap' });
         expect(r.coordinator.heldTurn()).toEqual({ kind: 'none' });
@@ -20003,7 +20316,7 @@ describe.if(HAS_SHARED_ROUND)('v1 ordinary admission at 70%', () => {
       }, 90_000);
 
       test('with no exchange before it: no Review at all; only the oldest held row is the gap, the 40k row after it fits the admission cap with the question and stays; the note names history--search when the recipe enables the history module', async () => {
-        const { h } = await pressureHarness();
+        const { h } = await pressureHarness({ maxTokens: ROOMY_REPLY });
         h.coordinator.historySearchAvailable = true;
         const old1 = quiet(h, 'OLD-1', 40_000);
         const old2 = quiet(h, 'OLD-2', 40_000);
@@ -20031,7 +20344,7 @@ describe.if(HAS_SHARED_ROUND)('v1 ordinary admission at 70%', () => {
       }, 60_000);
 
       test('the Review through B could not start and the held input cannot be carried either: the start refused at its compile is ended, the stretch through B is one gap record with its own cause and the skipped input follows as its own record; after a restart the same records are read and the next message is answered (unstick-1)', async () => {
-        const options = { contextBudgetTokens: 100_000, noRetries: true, nativeReview: {
+        const options = { contextBudgetTokens: LIMIT_70K, noRetries: true, nativeReview: {
           v1Window: true, v1AutoStart: true, lookupReserveTokens: 0, reviewCeilingTokens: 20_000,
         } };
         const h = await harness(options);
@@ -20077,7 +20390,7 @@ describe.if(HAS_SHARED_ROUND)('v1 ordinary admission at 70%', () => {
 
       test('with the early Review options set: the answer in the window that opens with the note starts the count, and the early Review of that window is sent whole and credited', async () => {
         let clock = 1_000_000;
-        const h = await harness({ now: () => clock, contextBudgetTokens: 100_000, noRetries: true, nativeReview: {
+        const h = await harness({ now: () => clock, contextBudgetTokens: LIMIT_70K, maxTokens: ROOMY_REPLY, noRetries: true, nativeReview: {
           v1Window: true, v1AutoStart: true, lookupReserveTokens: 0, cacheTtlMs: 300_000, cacheTtlMarginMs: 60_000,
         } });
         const old1 = quiet(h, 'OLD-1', 40_000);
@@ -20110,8 +20423,8 @@ describe.if(HAS_SHARED_ROUND)('v1 ordinary admission at 70%', () => {
         expect(h.inferenceErrors).toEqual([]);
       }, 60_000);
 
-      test('no limit of its own (context 160k, cap 112k), the start ended in the process and the answer after a restart: a newest row of about 80k, over half of the cap, fits the ordinary admission with the pack and the note, so it is kept whole and only the older row is skipped (unstick-1)', async () => {
-        const options = { contextBudgetTokens: 160_000, noRetries: true, nativeReview: {
+      test('no limit of its own (context 140k, cap 112k), the start ended in the process and the answer after a restart: a newest row of about 80k, over half of the cap, fits the ordinary admission with the pack and the note, so it is kept whole and only the older row is skipped (unstick-1)', async () => {
+        const options = { contextBudgetTokens: 140_000, noRetries: true, nativeReview: {
           v1Window: true, v1AutoStart: true, lookupReserveTokens: 0,
         } };
         const h = await harness(options);
@@ -20153,7 +20466,7 @@ describe.if(HAS_SHARED_ROUND)('v1 ordinary admission at 70%', () => {
 
       test('a Review write awaits reconciliation: nothing is skipped and no gap is recorded; the turn stays held with its reason, the write stays for reconciliation', async () => {
         let clock = 1_000_000;
-        const h = await harness({ now: () => clock, contextBudgetTokens: 100_000, noRetries: true, nativeReview: {
+        const h = await harness({ now: () => clock, contextBudgetTokens: LIMIT_70K, noRetries: true, nativeReview: {
           v1Window: true, v1AutoStart: true, lookupReserveTokens: 0, v1PressureMaxAttempts: 3,
         } });
         await realWake(h, HISTORY);
@@ -20417,7 +20730,7 @@ describe.if(HAS_SHARED_ROUND)('v1 ordinary admission at 70%', () => {
       }
 
       test('one input over the cap, an initial start refused at the admission by AF\'s account: the start is ended with its reason and the large row is then the recorded gap; a short question stored afterwards is answered once, in a window without it (unstick-4)', async () => {
-        const { h } = await pressureHarness();
+        const { h } = await pressureHarness({ maxTokens: ROOMY_REPLY });
         let kind: string | undefined;
         const endHeldTurn = h.coordinator.endHeldTurn.bind(h.coordinator);
         h.coordinator.endHeldTurn = (reason) => { kind = h.coordinator.heldTurn().kind; return endHeldTurn(reason); };
@@ -20460,7 +20773,7 @@ describe.if(HAS_SHARED_ROUND)('v1 ordinary admission at 70%', () => {
       }, 60_000);
 
       test('one stored body in two rows (shards) is never divided: behind an older row it is skipped whole, never cut between its rows; alone, with its start (refused at its compile) ended, it is skipped whole too (unstick-1)', async () => {
-        const { h } = await pressureHarness();
+        const { h } = await pressureHarness({ maxTokens: ROOMY_REPLY });
         const body = (id: string, parts: string[]) => {
           const strategy = h.strategy as unknown as { chunkIngressMessage?: unknown };
           strategy.chunkIngressMessage = () => ({ bodyGroupId: id, shards: parts.map((t, shardIndex) => ({ shardIndex, content: text(t) })) });
@@ -20541,7 +20854,7 @@ describe.if(HAS_SHARED_ROUND)('v1 ordinary admission at 70%', () => {
     test('restart while held: the persisted episode resumes after a reopen mid-attempts and again after it settled; the next message is answered in the moved window', async () => {
       let clock = 1_000_000;
       const nativeReview = { v1Window: true, v1AutoStart: true, lookupReserveTokens: 0, v1PressureMaxAttempts: 3 };
-      const h = await harness({ now: () => clock, contextBudgetTokens: 100_000, noRetries: true, nativeReview });
+      const h = await harness({ now: () => clock, contextBudgetTokens: LIMIT_70K, noRetries: true, nativeReview });
       await realWake(h, HISTORY);
       const reply = h.cm.getAllMessages().at(-1)!;
       h.scripted.completeReplies.push(() => text('not a Review decision'));
@@ -20552,7 +20865,7 @@ describe.if(HAS_SHARED_ROUND)('v1 ordinary admission at 70%', () => {
       await h.fw.stop();
 
       // Reopen mid-episode: no AF hold survives, the episode does.
-      const r = await harness({ now: () => clock, contextBudgetTokens: 100_000, noRetries: true, nativeReview, reuseDir: h.dir });
+      const r = await harness({ now: () => clock, contextBudgetTokens: LIMIT_70K, noRetries: true, nativeReview, reuseDir: h.dir });
       expect(r.strategy.getV1PressureRecovery()).toEqual({ attempts: 1, boundary: reply.sequence });
       expect(r.strategy.checkReadiness()).toMatchObject({ ready: false });
       r.scripted.completeReplies.push(NO_CHANGE);
@@ -20564,7 +20877,7 @@ describe.if(HAS_SHARED_ROUND)('v1 ordinary admission at 70%', () => {
       await r.fw.stop();
 
       // Reopen after it settled, before the move: the next message runs in the moved window.
-      const r2 = await harness({ now: () => clock, contextBudgetTokens: 100_000, noRetries: true, nativeReview, reuseDir: h.dir });
+      const r2 = await harness({ now: () => clock, contextBudgetTokens: LIMIT_70K, noRetries: true, nativeReview, reuseDir: h.dir });
       expect(r2.strategy.getV1PressureRecovery()).toEqual({ attempts: 2, boundary: reply.sequence, settled: 'credited' });
       expect(r2.strategy.checkReadiness()).toMatchObject({ ready: true });
       const sent = await realWake(r2, 'NEXT: are we still meeting in the north room?');
@@ -20705,7 +21018,7 @@ describe.if(HAS_SHARED_ROUND)('v1 ordinary admission at 70%', () => {
 
     test('a revalidation refusal on every attempt is named, not generic: the gap and the Home notice carry its fixed code, the window moves and the wake is answered', async () => {
       let clock = 1_000_000;
-      const h = await harness({ now: () => clock, contextBudgetTokens: 100_000, noRetries: true,
+      const h = await harness({ now: () => clock, contextBudgetTokens: LIMIT_70K, noRetries: true,
         nativeReview: { v1Window: true, v1AutoStart: true, lookupReserveTokens: 0, v1PressureMaxAttempts: 2 } });
       const operator = observeReviewNotices(h);
       await realWake(h, HISTORY);
@@ -20924,7 +21237,7 @@ describe.if(HAS_SHARED_ROUND)('v1 ordinary admission at 70%', () => {
  * a credited v1 window pass owes the next
  * window's start (right after its own credited boundary). That move was kept
  * in memory only, so a restart before the next ordinary select lost it: the
- * first turn saw the unmoved window over the 70% cap, was held, and the rows
+ * first turn saw the unmoved window over the 80% cap, was held, and the rows
  * after the credit were moved past as a new unreviewed gap. The owed move is
  * now saved with the credit in the same state write. It is restored only from
  * that record: never from the frontier or a pending generation alone (state an
@@ -20933,7 +21246,7 @@ describe.if(HAS_SHARED_ROUND)('v1 ordinary admission at 70%', () => {
  */
 describe.if(HAS_SHARED_ROUND)('v1 owed window move across a restart', () => {
   const NO_CHANGE = json({ action: 'no_change', summary: 'nothing durable', candidates: [] });
-  /** ~76k assembled tokens: over 70% of 100k, under the reserve rule (as in the v1 automatic start controls). */
+  /** ~76k assembled tokens: over 80% of the limit, under the reserve rule (as in the v1 automatic start controls). */
   const LARGE = 'Background notes: ' + 'the fictional team meets weekly. '.repeat(6100).slice(0, 200_000);
   const NEXT = 'NEXT-1: is the fictional team meeting on Thursdays?';
   const CONCURRENT = 'NEXT-2: and who books the room?';
@@ -20944,7 +21257,7 @@ describe.if(HAS_SHARED_ROUND)('v1 owed window move across a restart', () => {
   const tracesOf = (h: H, type: string) => h.allTraces.filter((t) => t.type === type);
   const rowWith = (h: H, marker: string) => h.cm.getAllMessages().find((m) => JSON.stringify(m.content).includes(marker));
   let clock = 1_000_000;
-  const open = (reuseDir?: string) => harness({ now: () => clock, contextBudgetTokens: 100_000, noRetries: true, nativeReview,
+  const open = (reuseDir?: string) => harness({ now: () => clock, contextBudgetTokens: LIMIT_70K, noRetries: true, nativeReview,
     ...(reuseDir ? { reuseDir } : {}) });
   async function reopen(h: H): Promise<H> {
     await h.fw.stop();
@@ -20959,7 +21272,7 @@ describe.if(HAS_SHARED_ROUND)('v1 owed window move across a restart', () => {
   }
 
   /**
-   * An answered window over 70% (grown where the admission does not see it),
+   * An answered window over 80% (grown where the admission does not see it),
    * then a context-limit v1 pass credits it: the window has not moved yet.
    */
   async function creditedNotMoved() {
@@ -20968,7 +21281,7 @@ describe.if(HAS_SHARED_ROUND)('v1 owed window move across a restart', () => {
     const agent = h.fw.getAgent(AGENT)!;
     agent.contextBudgetTokens = 1_000_000;
     await h.say(LARGE);
-    agent.contextBudgetTokens = 100_000;
+    agent.contextBudgetTokens = LIMIT_70K;
     h.scripted.completeReplies.push(NO_CHANGE);
     await h.fw.maintenanceTick();
     const credit = h.cm.getAllMessages().at(-1)!.sequence;
@@ -21093,7 +21406,7 @@ describe.if(HAS_SHARED_ROUND)('v1 owed window move across a restart', () => {
     const { h, credit } = await creditedNotMoved();
     // A settled episode through the same credit (as a pressure pass leaves it).
     storeState(h, (s) => ({ ...s, v1Pressure: { boundary: credit, attempts: 1, actualTokens: 76_000, capTokens: 70_000,
-      limitTokens: 100_000, startedAt: new Date(clock).toISOString(), moveThrough: credit } }));
+      limitTokens: LIMIT_70K, startedAt: new Date(clock).toISOString(), moveThrough: credit } }));
     const r = await reopen(h);
     expect(r.strategy.getV1PressureRecovery()).toEqual({ attempts: 1, boundary: credit, settled: 'credited' });
     expect(internals(r).v1WindowBoundary).toBe(credit);
@@ -21134,14 +21447,14 @@ describe.if(HAS_SHARED_ROUND)('v1AutoStart: Review reads the window whole or is 
 
   /**
    * Two answered exchanges, the second grown where the admission does not
-   * see it: the window is over the configured limit (100k) when Review is
+   * see it: the window is over the room of a Review at the configured limit when Review is
    * first asked. Before, such a window was reviewed in parts.
    */
   async function grownWindow(reviewCeilingTokens?: number) {
     clock = 1_000_000;
-    const h = await harness({ now: () => clock, contextBudgetTokens: 100_000, noRetries: true, nativeReview: {
+    const h = await harness({ now: () => clock, contextBudgetTokens: LIMIT_70K, maxTokens: ROOMY_REPLY, noRetries: true, nativeReview: {
       v1Window: true, v1AutoStart: true, lookupReserveTokens: 0, v1PressureMaxAttempts: 3,
-      ...(reviewCeilingTokens !== undefined ? { reviewCeilingTokens } : {}),
+      outputReserveTokens: 16_384, reviewCeilingTokens,
     } });
     const agent = h.fw.getAgent(AGENT)!;
     agent.contextBudgetTokens = 1_000_000;
@@ -21149,7 +21462,7 @@ describe.if(HAS_SHARED_ROUND)('v1AutoStart: Review reads the window whole or is 
     const replyA = h.cm.getAllMessages().at(-1)!;
     await realWake(h, D);
     const replyD = h.cm.getAllMessages().at(-1)!;
-    agent.contextBudgetTokens = 100_000;
+    agent.contextBudgetTokens = LIMIT_70K;
     return { h, replyA, replyD };
   }
 
@@ -21177,11 +21490,11 @@ describe.if(HAS_SHARED_ROUND)('v1AutoStart: Review reads the window whole or is 
     await until(() => h.strategy.getLastNativeAssessment()?.reason === 'start-exceeds-ceiling', 'the tick did not assess the window', 20_000);
     await h.fw.runUntilIdle();
     const refused = h.strategy.getLastNativeAssessment()!;
-    expect(refused).toMatchObject({ due: false, reason: 'start-exceeds-ceiling', ceilingTokens: 100_000 });
+    expect(refused).toMatchObject({ due: false, reason: 'start-exceeds-ceiling', ceilingTokens: LIMIT_70K });
     // The request measured was the whole one: no source, no second assembly.
     expect(refused.sourceUnits).toBeUndefined();
     expect(refused.openings).toBeUndefined();
-    expect(refused.prefixTokens! + refused.suffixReserveTokens! + refused.outputReserveTokens!).toBeGreaterThan(100_000);
+    expect(refused.prefixTokens! + refused.suffixReserveTokens! + refused.outputReserveTokens!).toBeGreaterThan(LIMIT_70K);
     expect(reviewRequests(h)).toHaveLength(0);
     expect(h.strategy.getReviewedThroughSequence()).toBe(0);
     const alerts = h.notices.filter((n) => n.data?.code === 'start-exceeds-ceiling');
@@ -21227,7 +21540,7 @@ describe.if(HAS_SHARED_ROUND)('v1AutoStart: Review reads the window whole or is 
     expect(position(review, 'HISTORY-A')).toBeGreaterThan(-1);
     expect(position(review, 'WAKE-D')).toBeGreaterThan(position(review, 'HISTORY-A'));
     expect(containsSuffix(review)).toBe(true);
-    expect(h.strategy.getLastNativeAssessment()).toMatchObject({ due: true, ceilingTokens: 1_000_000, configuredLimitTokens: 100_000 });
+    expect(h.strategy.getLastNativeAssessment()).toMatchObject({ due: true, ceilingTokens: 1_000_000, configuredLimitTokens: LIMIT_70K });
     expect(h.strategy.getLastNativeAssessment()!.sourceUnits).toBeUndefined();
     expect(h.strategy.getV1Gaps()).toEqual([]);
     expect(h.inferenceErrors).toEqual([]);
@@ -21236,7 +21549,7 @@ describe.if(HAS_SHARED_ROUND)('v1AutoStart: Review reads the window whole or is 
 
   test('a row before B that cannot be reviewed (held): no Review request is sent and nothing is credited; the part before it is not reviewed alone', async () => {
     clock = 1_000_000;
-    const h = await harness({ now: () => clock, contextBudgetTokens: 100_000, noRetries: true,
+    const h = await harness({ now: () => clock, contextBudgetTokens: LIMIT_70K, noRetries: true,
       nativeReview: { v1Window: true, v1AutoStart: true, lookupReserveTokens: 0 } });
     await realWake(h, 'FIRST: a short synthetic hello.');
     await realWake(h, 'SECOND: another short line.');
@@ -21279,7 +21592,7 @@ describe.if(HAS_SHARED_ROUND)('v1AutoStart: Review reads the window whole or is 
   async function windowWithMiddleRow(content: unknown[], opts: Partial<HarnessOptions> = {},
     after: Array<[participant: string, content: unknown[]]> = []) {
     clock = 1_000_000;
-    const h = await harness({ now: () => clock, contextBudgetTokens: 100_000, noRetries: true, ...opts,
+    const h = await harness({ now: () => clock, contextBudgetTokens: LIMIT_70K, maxTokens: ROOMY_REPLY, noRetries: true, ...opts,
       nativeReview: { v1Window: true, v1AutoStart: true, lookupReserveTokens: 0, reviewCeilingTokens: 1_000_000 } });
     const agent = h.fw.getAgent(AGENT)!;
     agent.contextBudgetTokens = 1_000_000;
@@ -21290,7 +21603,7 @@ describe.if(HAS_SHARED_ROUND)('v1AutoStart: Review reads the window whole or is 
     const middle = h.cm.getAllMessages().find((m) => JSON.stringify(m.content).includes('MIDDLE-ROW'))!;
     await realWake(h, D);
     const replyD = h.cm.getAllMessages().at(-1)!;
-    agent.contextBudgetTokens = 100_000;
+    agent.contextBudgetTokens = LIMIT_70K;
     expect(middle.sequence).toBeGreaterThan(replyA.sequence);
     expect(middle.sequence).toBeLessThan(replyD.sequence);
     return { h, replyA, replyD };
@@ -21714,11 +22027,11 @@ describe.if(HAS_SHARED_ROUND)('bounded failure-boundary diagnostics, credit-unpr
       return { commit: `${++n}`.padStart(40, 'b'), sha256: digest(content) };
     };
   }
-  async function sayAnsweredOver70(h: H, content: string) {
+  async function sayAnsweredOver80(h: H, content: string) {
     const agent = h.fw.getAgent(AGENT)!;
     agent.contextBudgetTokens = 1_000_000;
     await h.say(content);
-    agent.contextBudgetTokens = 100_000;
+    agent.contextBudgetTokens = LIMIT_70K;
   }
 
   test('notes/ create refusal boundaries (existing target, invalid create base) are classified with fixed details, correctable once, and never leak note IDs', async () => {
@@ -21958,7 +22271,7 @@ describe.if(HAS_SHARED_ROUND)('bounded failure-boundary diagnostics, credit-unpr
   test('a pressure episode exhausted after withheld exposure records a gap and its clear claims no completed pass', async () => {
     let clock = 1_000_000;
     let copied = 0;
-    const h = await harness({ now: () => clock, contextBudgetTokens: 100_000, noRetries: true,
+    const h = await harness({ now: () => clock, contextBudgetTokens: LIMIT_70K, noRetries: true,
       nativeReview: { v1Window: true, v1AutoStart: true, lookupReserveTokens: 0, v1PressureMaxAttempts: 1 },
       // Every Review opening carries the history row as a copy, not the stored block: its exposure is unproven,
       // so the attempt withholds credit.
@@ -22006,13 +22319,13 @@ describe.if(HAS_SHARED_ROUND)('bounded failure-boundary diagnostics, credit-unpr
   test('Review-finished counts distinguish confirmed writes, offered-and-refused-then-no-change, truncated no-change, and uncertain write', async () => {
     // (a) Automatic whole-window pass with confirmed multi-write (1 note created + 1 core updated).
     const h = await harness({
-      contextBudgetTokens: 100_000,
+      contextBudgetTokens: LIMIT_70K,
       nativeReview: { v1Window: true, v1AutoStart: true, lookupReserveTokens: 0 },
     });
     showDiskCore(h);
     writeToDisk(h);
     const observed = observeReviewNotices(h);
-    await sayAnsweredOver70(h, LARGE);
+    await sayAnsweredOver80(h, LARGE);
     const coreBefore = readFileSync(coreFile(h), 'utf8');
     h.scripted.completeReplies.push(
       json({ action: 'lookup', queries: [{ text: 'meetings' }], shows: [NOTE, CORE_ID] }),
@@ -22044,10 +22357,10 @@ describe.if(HAS_SHARED_ROUND)('bounded failure-boundary diagnostics, credit-unpr
 
     // (b) Offered-and-refused plan corrected to no_change: counts MUST be all zeros (no memory writes), never offered count.
     const offered = await harness({
-      contextBudgetTokens: 100_000,
+      contextBudgetTokens: LIMIT_70K,
       nativeReview: { v1Window: true, v1AutoStart: true, lookupReserveTokens: 0 },
     });
-    await sayAnsweredOver70(offered, LARGE);
+    await sayAnsweredOver80(offered, LARGE);
     offered.scripted.completeReplies.push(
       json({ action: 'lookup', queries: [{ text: 'meetings' }] }), // NOTE returned in results, NOT opened
       json({
@@ -22070,13 +22383,13 @@ describe.if(HAS_SHARED_ROUND)('bounded failure-boundary diagnostics, credit-unpr
 
     // (c) Truncated read + credited no_change: both incomplete-evidence and finished (no memory writes) fire.
     const trunc = await harness({
-      contextBudgetTokens: 100_000,
+      contextBudgetTokens: LIMIT_70K,
       nativeReview: { v1Window: true, v1AutoStart: true, lookupReserveTokens: 0 },
     });
     trunc.review.memory.show = async (id) => ({
       id, exists: true, content: 'Partial...', sha256: digest('Full text'), truncated: true,
     });
-    await sayAnsweredOver70(trunc, LARGE);
+    await sayAnsweredOver80(trunc, LARGE);
     trunc.scripted.completeReplies.push(
       json({ action: 'lookup', queries: [{ text: 'meetings' }], shows: [NOTE] }),
       NO_CHANGE,
@@ -22090,11 +22403,11 @@ describe.if(HAS_SHARED_ROUND)('bounded failure-boundary diagnostics, credit-unpr
 
     // (d) Uncertain write: NO bundle-native-review-finished emitted.
     const unc = await harness({
-      contextBudgetTokens: 100_000,
+      contextBudgetTokens: LIMIT_70K,
       nativeReview: { v1Window: true, v1AutoStart: true, lookupReserveTokens: 0 },
     });
     unc.review.memory.write = async (_id, _c, _b, _p, opId) => { throw new OkfyWriteAmbiguousError(opId!, 'lost'); };
-    await sayAnsweredOver70(unc, LARGE);
+    await sayAnsweredOver80(unc, LARGE);
     unc.scripted.completeReplies.push(
       json({ action: 'lookup', queries: [{ text: 'meetings' }], shows: [NOTE] }),
       json({
@@ -22113,10 +22426,10 @@ describe.if(HAS_SHARED_ROUND)('bounded failure-boundary diagnostics, credit-unpr
 
     // (a) Historical credit already covers B (attempts === 0): no pass ran in this episode -> counts MUST be omitted.
     const hist = await harness({
-      contextBudgetTokens: 100_000,
+      contextBudgetTokens: LIMIT_70K,
       nativeReview: { v1Window: true, v1AutoStart: true, lookupReserveTokens: 0 },
     });
-    await sayAnsweredOver70(hist, LARGE);
+    await sayAnsweredOver80(hist, LARGE);
     hist.scripted.completeReplies.push(NO_CHANGE);
     await hist.fw.maintenanceTick(); // credits whole window (including reply)
     const boundary = hist.strategy.getReviewedThroughSequence();
@@ -22133,13 +22446,13 @@ describe.if(HAS_SHARED_ROUND)('bounded failure-boundary diagnostics, credit-unpr
         ...raw,
         v1WindowMove: null,
         v1Pressure: {
-          boundary, attempts: 0, actualTokens: 76_000, capTokens: 70_000, limitTokens: 100_000,
+          boundary, attempts: 0, actualTokens: 76_000, capTokens: 70_000, limitTokens: LIMIT_70K,
           startedAt: new Date().toISOString(),
         },
       });
     } finally { histStore.close(); }
     const histReopen = await harness({
-      reuseDir: hist.dir, contextBudgetTokens: 100_000,
+      reuseDir: hist.dir, contextBudgetTokens: LIMIT_70K,
       nativeReview: { v1Window: true, v1AutoStart: true, lookupReserveTokens: 0 },
     });
     await histReopen.fw.maintenanceTick();
@@ -22153,10 +22466,10 @@ describe.if(HAS_SHARED_ROUND)('bounded failure-boundary diagnostics, credit-unpr
 
     // (b) Legacy persisted v1Pressure with attempts === 1 and NO confirmedEffects: even after attempt 2 credits, counts MUST be omitted.
     const leg = await harness({
-      contextBudgetTokens: 100_000,
+      contextBudgetTokens: LIMIT_70K,
       nativeReview: { v1Window: true, v1AutoStart: true, lookupReserveTokens: 0, v1PressureMaxAttempts: 3 },
     });
-    await sayAnsweredOver70(leg, LARGE);
+    await sayAnsweredOver80(leg, LARGE);
     const legBoundary = leg.cm.getAllMessages().at(-1)!.sequence;
     leg.cm.addMessage('User', [{ type: 'text', text: 'Held wake for legacy pressure episode.' }]);
     await leg.fw.stop();
@@ -22167,13 +22480,13 @@ describe.if(HAS_SHARED_ROUND)('bounded failure-boundary diagnostics, credit-unpr
       legStore.setStateJson(stateId, {
         ...raw,
         v1Pressure: {
-          boundary: legBoundary, attempts: 1, actualTokens: 76_000, capTokens: 70_000, limitTokens: 100_000,
+          boundary: legBoundary, attempts: 1, actualTokens: 76_000, capTokens: 70_000, limitTokens: LIMIT_70K,
           startedAt: new Date().toISOString(),
         },
       });
     } finally { legStore.close(); }
     const legReopen = await harness({
-      reuseDir: leg.dir, contextBudgetTokens: 100_000,
+      reuseDir: leg.dir, contextBudgetTokens: LIMIT_70K,
       nativeReview: { v1Window: true, v1AutoStart: true, lookupReserveTokens: 0, v1PressureMaxAttempts: 3 },
     });
     legReopen.scripted.completeReplies.push(NO_CHANGE);
@@ -22188,10 +22501,10 @@ describe.if(HAS_SHARED_ROUND)('bounded failure-boundary diagnostics, credit-unpr
 
     // (c) Modern persisted v1Pressure with confirmedEffects (e.g. 1 note created in earlier follow-up pass) survives restart and sums with pass 2.
     const cont = await harness({
-      contextBudgetTokens: 100_000,
+      contextBudgetTokens: LIMIT_70K,
       nativeReview: { v1Window: true, v1AutoStart: true, lookupReserveTokens: 0, v1PressureMaxAttempts: 3 },
     });
-    await sayAnsweredOver70(cont, LARGE);
+    await sayAnsweredOver80(cont, LARGE);
     const contBoundary = cont.cm.getAllMessages().at(-1)!.sequence;
     const contCoreBefore = readFileSync(coreFile(cont), 'utf8');
     cont.cm.addMessage('User', [{ type: 'text', text: 'Held wake for continued pressure episode.' }]);
@@ -22203,14 +22516,14 @@ describe.if(HAS_SHARED_ROUND)('bounded failure-boundary diagnostics, credit-unpr
       contStore.setStateJson(stateId, {
         ...raw,
         v1Pressure: {
-          boundary: contBoundary, attempts: 1, actualTokens: 76_000, capTokens: 70_000, limitTokens: 100_000,
+          boundary: contBoundary, attempts: 1, actualTokens: 76_000, capTokens: 70_000, limitTokens: LIMIT_70K,
           startedAt: new Date().toISOString(),
           confirmedEffects: { creditedPasses: 1, notesCreated: 1, notesUpdated: 0, coreCreated: 0, coreUpdated: 0 },
         },
       });
     } finally { contStore.close(); }
     const contReopen = await harness({
-      reuseDir: cont.dir, contextBudgetTokens: 100_000,
+      reuseDir: cont.dir, contextBudgetTokens: LIMIT_70K,
       nativeReview: { v1Window: true, v1AutoStart: true, lookupReserveTokens: 0, v1PressureMaxAttempts: 3 },
     });
     showDiskCore(contReopen);
@@ -22235,10 +22548,10 @@ describe.if(HAS_SHARED_ROUND)('bounded failure-boundary diagnostics, credit-unpr
     // invalidated the counts before attempt one; a new episode always saves zero counts) stays unknown across
     // restart: a later credited pressure pass MUST NOT report it as a complete zero/no-write account.
     const inval = await harness({
-      contextBudgetTokens: 100_000,
+      contextBudgetTokens: LIMIT_70K,
       nativeReview: { v1Window: true, v1AutoStart: true, lookupReserveTokens: 0, v1PressureMaxAttempts: 3 },
     });
-    await sayAnsweredOver70(inval, LARGE);
+    await sayAnsweredOver80(inval, LARGE);
     const invalBoundary = inval.cm.getAllMessages().at(-1)!.sequence;
     inval.cm.addMessage('User', [{ type: 'text', text: 'Held wake for invalidated pressure episode.' }]);
     await inval.fw.stop();
@@ -22249,13 +22562,13 @@ describe.if(HAS_SHARED_ROUND)('bounded failure-boundary diagnostics, credit-unpr
       invalStore.setStateJson(stateId, {
         ...raw,
         v1Pressure: {
-          boundary: invalBoundary, attempts: 0, actualTokens: 76_000, capTokens: 70_000, limitTokens: 100_000,
+          boundary: invalBoundary, attempts: 0, actualTokens: 76_000, capTokens: 70_000, limitTokens: LIMIT_70K,
           startedAt: new Date().toISOString(),
         },
       });
     } finally { invalStore.close(); }
     const invalReopen = await harness({
-      reuseDir: inval.dir, contextBudgetTokens: 100_000,
+      reuseDir: inval.dir, contextBudgetTokens: LIMIT_70K,
       nativeReview: { v1Window: true, v1AutoStart: true, lookupReserveTokens: 0, v1PressureMaxAttempts: 3 },
     });
     invalReopen.scripted.completeReplies.push(NO_CHANGE);
@@ -22592,7 +22905,7 @@ describe.if(HAS_SHARED_ROUND)('a waiting turn always has a way forward (unstick-
   const words = (tokens: number) => 'word '.repeat(Math.ceil((tokens * 4) / 5));
   const calls = (prefix: string, count: number): ContentBlock[] =>
     Array.from({ length: count }, (_, i) => ({ type: 'tool_use', id: `${prefix}-${i + 1}`, name: 'memory--okfy_query', input: { query: `${prefix}-${i + 1}` } })) as ContentBlock[];
-  const OPTIONS = { contextBudgetTokens: 80_000, maxStreamTokens: 1, noRetries: true,
+  const OPTIONS = { contextBudgetTokens: 70_000, maxTokens: 6_384, maxStreamTokens: 1, noRetries: true,
     nativeReview: { v1Window: true, v1AutoStart: true, lookupReserveTokens: 0, reviewCeilingTokens: 350_000 },
     toolResultText: () => 'TOOL-OUT: ' + words(10_000) } satisfies HarnessOptions;
   /** What the resident's model does: it calls the tools once for TURN-2, and answers what it is shown. */
@@ -23102,7 +23415,7 @@ describe.if(HAS_SHARED_ROUND)('after a stop no turn waits (unstick-4)', () => {
   const EPISODE_FAILED = 'bundle-native-review-failed';
   const NO_CHANGE = json({ action: 'no_change', summary: 'no durable change', candidates: [] });
   const prose = (tokens: number) => 'word '.repeat(Math.ceil((tokens * 3) / 5));
-  const OPTIONS = { contextBudgetTokens: 80_000, noRetries: true,
+  const OPTIONS = { contextBudgetTokens: 70_000, maxTokens: 6_384, noRetries: true,
     nativeReview: { v1Window: true, v1AutoStart: true, lookupReserveTokens: 0, reviewCeilingTokens: 350_000 } } satisfies HarnessOptions;
   const ticks = async (h: H, n = 6, step?: () => void) => {
     for (let i = 0; i < n; i++) {
@@ -23125,7 +23438,7 @@ describe.if(HAS_SHARED_ROUND)('after a stop no turn waits (unstick-4)', () => {
   const unpriced = () => [{ type: 'fixture_item', data: 'iVBORw0KGgo' + 'A'.repeat(399_989) }] as unknown as ContentBlock[];
 
   test('a large inline image is priced as context-manager prices an image, not by its base64: the next wake is sent with it', async () => {
-    const h = await harness({ ...OPTIONS, contextBudgetTokens: 160_000, codex: true, model: 'gpt-6.1-sol' });
+    const h = await harness({ ...OPTIONS, contextBudgetTokens: 140_000, codex: true, model: 'gpt-6.1-sol' });
     const data = 'iVBORw0KGgo' + 'A'.repeat(399_989);
     const id = h.cm.addMessage('User', [{ type: 'image', source: { type: 'base64', mediaType: 'image/png', data } }] as ContentBlock[]);
     h.cm.presentRows([id]);
@@ -23141,7 +23454,7 @@ describe.if(HAS_SHARED_ROUND)('after a stop no turn waits (unstick-4)', () => {
   }, 30_000);
 
   test('a large serialized input must not consume the next wake as permanent request overhead', async () => {
-    const h = await harness({ ...OPTIONS, contextBudgetTokens: 160_000, codex: true, model: 'gpt-6.1-sol' });
+    const h = await harness({ ...OPTIONS, contextBudgetTokens: 140_000, codex: true, model: 'gpt-6.1-sol' });
     const id = h.cm.addMessage('User', unpriced());
     h.cm.presentRows([id]);
     const old = h.cm.getAllMessages().find(m => m.id === id)!;
@@ -23165,7 +23478,7 @@ describe.if(HAS_SHARED_ROUND)('after a stop no turn waits (unstick-4)', () => {
   test('two declined Reviews, a refused recompile and five later messages do not loop on the same oversized input', async () => {
     let now = 1_700_000_000_000;
     let attempts = 0;
-    const h = await harness({ ...OPTIONS, contextBudgetTokens: 160_000, now: () => now,
+    const h = await harness({ ...OPTIONS, contextBudgetTokens: 140_000, now: () => now,
       codex: true, model: 'gpt-6.1-sol',
       wrapOpener: () => async () => { attempts++; return { ok: false, declined: 'fixture' }; } });
     const operator = observeReviewNotices(h);
@@ -23204,7 +23517,7 @@ describe.if(HAS_SHARED_ROUND)('after a stop no turn waits (unstick-4)', () => {
   }, 30_000);
 
   test('a fixed prompt over the cap cannot be made to fit by moving older input', async () => {
-    const h = await harness({ ...OPTIONS, contextBudgetTokens: 160_000 });
+    const h = await harness({ ...OPTIONS, contextBudgetTokens: 140_000 });
     const operator = observeReviewNotices(h);
     const old = h.cm.addMessage('User', text('Keep this row'));
     h.cm.presentRows([old]);
@@ -23574,7 +23887,7 @@ describe.if(HAS_SHARED_ROUND)('joint: unstick-4 with gap-review-2', () => {
     const prose = (tokens: number) => 'word '.repeat(Math.ceil((tokens * 3) / 5));
     const HANDOFF = 'Done (do not repeat): nothing durable.\nOpen: nothing.\nLast: a short question.';
     const NO_CHANGE = json({ action: 'no_change', summary: 'no durable change', candidates: [], handoff: HANDOFF });
-    const h = await harness({ contextBudgetTokens: 80_000, noRetries: true, now: () => clock.now,
+    const h = await harness({ contextBudgetTokens: 70_000, maxTokens: 6_384, noRetries: true, now: () => clock.now,
       nativeReview: { v1Window: true, v1AutoStart: true, lookupReserveTokens: 0, reviewCeilingTokens: 350_000,
         v1Timeline: true, v1GapReview: true } });
     const rowOf = (marker: string) => h.cm.getAllMessages().find((m) => JSON.stringify(m.content).includes(marker));
@@ -23658,7 +23971,7 @@ describe.if(HAS_SHARED_ROUND)('no wait is silent (stall-1)', () => {
   const STALL_MS = 15 * 60_000;
   const NO_CHANGE = json({ action: 'no_change', summary: 'no durable change', candidates: [] });
   const prose = (tokens: number) => 'word '.repeat(Math.ceil((tokens * 3) / 5));
-  const options = (clock: { now: number }) => ({ contextBudgetTokens: 80_000, noRetries: true, now: () => clock.now,
+  const options = (clock: { now: number }) => ({ contextBudgetTokens: 70_000, maxTokens: 6_384, noRetries: true, now: () => clock.now,
     nativeReview: { v1Window: true, v1AutoStart: true, lookupReserveTokens: 0, reviewCeilingTokens: 350_000 } }) satisfies HarnessOptions;
   const ticks = async (h: H, clock: { now: number }, n: number, stepMs: number) => {
     for (let i = 0; i < n; i++) {

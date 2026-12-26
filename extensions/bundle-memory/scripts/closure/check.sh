@@ -201,7 +201,7 @@ gate_types-bundle-memory() { (cd "$host" && "${clean[@]}" node node_modules/type
 # One skip each: the stock-AF-only control in that file, which this stack must not run.
 gate_native-controls() {
   bun_tests 5 1 test/bundle-memory-native-review.test.ts \
-    'assembled request alone starts the pass|over 70%: refused before transport and held once|cannot start: the opener declines|restart while held|provider usage over the threshold'
+    'assembled request alone starts the pass|over 80%: refused before transport and held once|cannot start: the opener declines|restart while held|provider usage over the threshold'
 }
 
 gate_native-okfy() {

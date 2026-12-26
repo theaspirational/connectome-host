@@ -15,7 +15,7 @@
  * - `held`: kind `bundle-native-review-budget` with data.code exactly
  *   `ordinary-admission-held` (nativeReview.v1AutoStart): an ordinary turn
  *   was held before sending because its request estimate is over the
- *   admission cap (70% of the configured context limit); its input is kept
+ *   admission cap (80% of the configured context limit); its input is kept
  *   and bounded Memory Review recovery runs. Its clear is the budget kind's
  *   clear (the turn admitted, or recovery settled). With data.basis exactly
  *   `ordinary-room`, the context was over the ordinary room (the configured
@@ -184,7 +184,7 @@ export function reviewBudgetText(notice: ReviewBudgetNotice): string {
   }
   if (notice.decision === 'held') {
     return `Ordinary turn held before sending: request estimate ~${n(f.actualTokens)} tokens is over the admission cap ` +
-      `${n(f.capTokens)} (70% of the configured context limit ${n(f.configuredLimitTokens)}). Nothing of it was sent ` +
+      `${n(f.capTokens)} (80% of the configured context limit ${n(f.configuredLimitTokens)}). Nothing of it was sent ` +
       'and its input is kept; bounded Memory Review recovery is running.';
   }
   if (notice.decision === 'crossing') {

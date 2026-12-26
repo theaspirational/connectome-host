@@ -153,7 +153,9 @@ bun /abs/path/to/connectome-host/src/index.ts ./recipe.json
 Memory Review runs by itself as the native pass in the v1 window
 (`nativeReview` with `enabled`, `v1Window` and `v1AutoStart` all `true`, and
 `readBeforeWrite.enabled: true`): the pass starts when the assembled ordinary
-request reaches 70% of the configured context limit, and, with the idle
+request reaches 80% of the configured context limit (the Pressure Review; the
+message that meets it waits for the pass), with `v1Snapshot` already at 60%, in
+the background, beside ordinary turns, and, with the idle
 options, while the conversation is idle. The request is measured as the
 provider's reported input for the last ordinary call plus context-manager's
 estimate of what follows it, or, where that reading can't be used, as
