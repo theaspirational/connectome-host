@@ -408,6 +408,19 @@ describe('a Gap Review of a stretch too long for its route', () => {
     closed(h);
   }, 60_000);
 
+  test('a stretch that fits its ceiling and that the provider refuses as too long: the same pass reads it in parts below that size, and the gap is closed', async () => {
+    const { h, clock } = await gap(200_000);
+    h.scripted.late.push(() => { throw contextLengthError('synthetic: prompt is too long'); }, says('SUMMARY-ONE'), noChange('Decided: RECORD-GAP.'));
+    await tick(h, clock, 61_000);
+    const [whole, ask, final] = late(h) as [ProviderRequest, ProviderRequest, ProviderRequest];
+    expect(late(h)).toHaveLength(3);
+    expect(sentText(ask)).toContain(ASK);
+    expect(sentText(final)).toContain('SUMMARY-ONE');
+    expect(size(h, final)).toBeLessThan(size(h, whole) * 0.9);
+    for (let i = 1; i <= 9; i++) expect([ask, final].map(sentText).filter((r) => new RegExp(`T${i}: `).test(r)).length, `T${i}`).toBeGreaterThan(0);
+    closed(h);
+  }, 60_000);
+
   test('no whole summary: the gap stays open, is tried again after a day, and is closed then', async () => {
     const { h, clock } = await gap(56_000);
     h.scripted.late.push(() => [{ type: 'tool_use', id: 'x', name: 'memory--okfy_query', input: {} }]);

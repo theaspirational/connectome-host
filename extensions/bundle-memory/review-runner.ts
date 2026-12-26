@@ -490,6 +490,8 @@ export interface MemoryReviewFailure {
    * code, so that no late pass ends without saying why. Fixed words only: never an ID, a query or a text.
    */
   lateFailureCode?: string;
+  /** Late pass only: the provider refused its first request as too long, and this was that request's measured size, reply included. */
+  lateRefusedTokens?: number;
   /**
    * nativeReview.v1GapReview: notes of this pass's plan were confirmed before the plan ended at a later write
    * that was refused or not sent, with nothing unknown. They are kept as ordinary bundle content and no entry
@@ -3967,6 +3969,7 @@ async function runReadBeforeWriteReview(params: {
   // The last lookup had room for no page although a fold would make some: the next round folds first.
   let foldNext = false;
   let contextRetryUsed = false;
+  let lateRefusedTokens: number | undefined;
   type RoundReads = { queries: ReviewQueryResult[]; shows: ReviewShowResult[]; source?: LateSourcePage[]; asks?: readonly string[] };
   const roundReads = new Map<NormalizedMessage, RoundReads>();
   const seenReads = new Set<RoundReads>();
@@ -5387,6 +5390,7 @@ async function runReadBeforeWriteReview(params: {
         const refusedTokens = bound.estimate(request) + bound.outputReserveTokens;
         // The first request holds no round that a fold could take: the window itself is too long for the provider.
         if (conversation.length === 1) {
+          if (late) lateRefusedTokens = refusedTokens;
           diagnose('context-length-window');
           const overParts = await overShortened(refusedTokens);
           if (overParts) return overParts;
@@ -5440,6 +5444,7 @@ async function runReadBeforeWriteReview(params: {
         // A late pass: the request itself failed (provider, transport), nothing was decided. Not a request
         // the Host itself ended for the resident.
         ...(late && !late.signal?.aborted ? { revalidationCode: 'late-request-failed' } : {}),
+        ...(lateRefusedTokens !== undefined ? { lateRefusedTokens } : {}),
         reason: `Memory Review model call failed: ${err instanceof Error ? err.message : String(err)}`,
       };
     }

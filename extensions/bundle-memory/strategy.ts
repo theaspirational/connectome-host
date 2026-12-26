@@ -8185,12 +8185,16 @@ export class BundleMemoryStrategy implements ContextStrategy {
     /** The counts of a source whose oldest parts stand in it as notes: nothing of the stretch is cut. */
     let lateStats: LateTranscriptStats | undefined;
     const review = async (): Promise<MemoryReviewOutcome | MemoryReviewFailure> => {
+      let planned = room;
       if (source.ok && readable) {
         const whole = await reviewOver(source.text);
-        // Its first request is over the ceiling, and nothing was sent.
-        if (!room || whole.ok || whole.lateFailureCode !== 'late-source-over-ceiling') return whole;
+        // Its first request is over the ceiling and nothing was sent, or the provider refused it as too long (as windowShortening).
+        if (!whole.ok && whole.lateRefusedTokens !== undefined && !abort.signal.aborted) {
+          planned = this.v1LateRoom(input, Math.floor(whole.lateRefusedTokens * REFUSED_WINDOW_SHARE));
+        } else if (whole.ok || whole.lateFailureCode !== 'late-source-over-ceiling') return whole;
+        if (!planned) return whole;
       }
-      const shortened = await this.shortenLateSource(input, room!, model, complete, abort.signal);
+      const shortened = await this.shortenLateSource(input, planned!, model, complete, abort.signal);
       if (!shortened.ok) return shortened.failure;
       lateStats = renderLateRows(rows, LATE_TRANSCRIPT_UNCUT).stats;
       sourceReader = new LateSourceReader(shortened.source.cuts, { pageChars: LATE_SOURCE_TOTAL_CHARS, totalChars: LATE_SOURCE_TOTAL_CHARS });
