@@ -1,4 +1,4 @@
-import { createHash, randomUUID } from 'node:crypto';
+import { randomUUID } from 'node:crypto';
 import { closeSync, constants, fchmodSync, fstatSync, lstatSync, mkdirSync, openSync, readdirSync, realpathSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, sep } from 'node:path';
@@ -7,6 +7,8 @@ import { noteId, notesQuery } from './notes-scope.js';
 import {
   ledgerStandsText, linkPublications, PUBLICATION_SCRATCH_ENV, type LedgerBeforeWrite, type PublicationClient, type PublicationJournalSource,
 } from './publication-link.js';
+import { digest, SHA256_RE } from './digests.js';
+export { digest };
 import { AnswerCheckError, type PublicationPlan, type StagedCorePage } from './publication-plan.js';
 import type { ReviewProvenanceEntry, SharedNote } from './types.js';
 import { compactReviewEvidenceRef, reviewProvenanceView, type ReviewEvidenceScope } from './review-provenance.js';
@@ -88,10 +90,6 @@ export interface ReviewShowResult {
   truncated: boolean;
   /** Set when a legacy Host-generated provenance ref was shown in compact form: its stored length. */
   provenanceCompacted?: { storedRefChars: number };
-}
-
-export function digest(text: string): string {
-  return createHash('sha256').update(text).digest('hex');
 }
 
 function clampString(value: unknown, maxChars: number): string {
@@ -314,7 +312,7 @@ async function showMemory(
     value.id !== conceptId ||
     typeof value.content !== 'string' ||
     typeof value.sha256 !== 'string' ||
-    !/^[0-9a-f]{64}$/.test(value.sha256)
+    !SHA256_RE.test(value.sha256)
   ) {
     throw new Error(`Review okfy_show returned invalid payload for ${conceptId}`);
   }

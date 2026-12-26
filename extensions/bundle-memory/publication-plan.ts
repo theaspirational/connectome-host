@@ -20,8 +20,9 @@
  * that attempt without the stored intent. So until `ready` nothing here is durable or live, and a plan with no stored
  * intent had no effect, whatever became of the child, the call or its answer. Nothing is ever sent twice.
  */
-import { createHash, randomUUID } from 'node:crypto';
+import { randomUUID } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
+import { BRANCH_REF_RE, digest, GIT_ID_RE, SHA256_RE } from './digests.js';
 import { OkfyWriteRefusedError } from './okfy.js';
 import { planRequestSha256, type PublicationIntent, type PublicationJournal } from './publication-journal.js';
 
@@ -29,16 +30,12 @@ export const PLAN_BEGIN_TOOL = 'okfy_plan_begin';
 export const PLAN_PUBLISH_TOOL = 'okfy_plan_publish';
 export const PLAN_DISCARD_TOOL = 'okfy_plan_discard';
 
-type Fields = Record<string, unknown>;
-const fields = (value: unknown): Fields | null =>
+export type Fields = Record<string, unknown>;
+/** `value` as a record of fields, or null. */
+export const fields = (value: unknown): Fields | null =>
   value !== null && typeof value === 'object' && !Array.isArray(value) ? value as Fields : null;
-const hasExactly = (value: Fields | null, keys: readonly string[]): value is Fields =>
+export const hasExactly = (value: Fields | null, keys: readonly string[]): value is Fields =>
   value !== null && Object.keys(value).length === keys.length && keys.every(key => Object.hasOwn(value, key));
-
-const SHA256_RE = /^[0-9a-f]{64}$/;
-const OID_RE = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/;
-const REF_RE = /^refs\/heads\/[^\x00-\x20\x7f~^:?*[\\]{1,244}$/;
-const sha256 = (text: string) => createHash('sha256').update(text).digest('hex');
 
 /** OKFy answered the plan as committed, and the Host's own check of that answer failed: no interruption. */
 export class AnswerCheckError extends Error {}
@@ -60,7 +57,7 @@ export interface PlanConnection {
 function readCore(value: unknown): StagedCorePage[] {
   const pages = Array.isArray(value) ? value.map(fields) : [null];
   const ok = pages.every(page => hasExactly(page, ['path', 'sha256', 'content']) && typeof page.path === 'string' &&
-    /^core\/.+\.md$/.test(page.path) && typeof page.content === 'string' && sha256(page.content) === page.sha256) &&
+    /^core\/.+\.md$/.test(page.path) && typeof page.content === 'string' && digest(page.content) === page.sha256) &&
     new Set(pages.map(page => page!.path)).size === pages.length;
   if (!ok) throw new Error('OKFy gave no staged core of the known form');
   return pages as unknown as StagedCorePage[];
@@ -97,8 +94,8 @@ export class PublicationPlan {
   static async begin(id: string, input: Fields, on: PlanConnection): Promise<PublicationPlan> {
     const said = await ask(on, id, PLAN_BEGIN_TOOL, { ...input, plan_id: id });
     try {
-      if (said.version !== 1 || said.effect !== 'open' || said.plan_id !== id || typeof said.ref !== 'string' || !REF_RE.test(said.ref) ||
-          typeof said.old !== 'string' || !OID_RE.test(said.old)) throw new Error('OKFy opened no plan of the known form');
+      if (said.version !== 1 || said.effect !== 'open' || said.plan_id !== id || typeof said.ref !== 'string' || !BRANCH_REF_RE.test(said.ref) ||
+          typeof said.old !== 'string' || !GIT_ID_RE.test(said.old)) throw new Error('OKFy opened no plan of the known form');
       return new PublicationPlan(id, on, said.ref, said.old, readCore(said.core));
     } catch (err) {
       // Whatever plan it has open now is not this one.
@@ -233,7 +230,7 @@ export class PublicationPlan {
     const next = said?.new;
     if (!hasExactly(said, ['version', 'plan_id', 'ref', 'old', 'new', 'steps', 'core', 'request']) || said.version !== 1 ||
         said.plan_id !== this.id || said.ref !== this.ref || said.old !== this.old ||
-        typeof next !== 'string' || !OID_RE.test(next) || next.length !== this.old.length || next === this.old ||
+        typeof next !== 'string' || !GIT_ID_RE.test(next) || next.length !== this.old.length || next === this.old ||
         !isDeepStrictEqual(said.steps, this.steps) || !isDeepStrictEqual(said.core, digests(this.pages)) ||
         said.request !== planRequestSha256(this.bases, this.requests) ||
         ![...this.versions].some(([id, version]) => version !== this.bases.get(id))) {

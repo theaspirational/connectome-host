@@ -48,10 +48,10 @@
  * path other than the branch ref, or a list of files. So `status` and `recover`
  * need the original request from the caller; it cannot be had from here.
  */
-import { createHash } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 import type { StoredStates } from './host-api.js';
 import type { JsStore } from '@animalabs/chronicle';
+import { BRANCH_REF_RE, digest, GIT_ID_RE, SHA256_RE } from './digests.js';
 import { OPERATION_ID_RE } from './okfy.js';
 
 /** The length and digest of a file just before the publication. */
@@ -122,8 +122,8 @@ export function planRequestSha256(bases: ReadonlyMap<string, string>, requests: 
   const ascii = (text: string) => JSON.stringify(text)
     .replace(/[\u007f-\uffff]/g, c => `\\u${c.charCodeAt(0).toString(16).padStart(4, '0')}`);
   const pages = [...bases].sort(([a], [b]) => Buffer.compare(Buffer.from(a), Buffer.from(b)));
-  return createHash('sha256').update(`{"bases":{${pages.map(([id, base]) => `${ascii(id)}:${ascii(base)}`).join(',')}},` +
-    `"plan":[${requests.map(ascii).join(',')}]}`).digest('hex');
+  return digest(`{"bases":{${pages.map(([id, base]) => `${ascii(id)}:${ascii(base)}`).join(',')}},` +
+    `"plan":[${requests.map(ascii).join(',')}]}`);
 }
 
 /** One Chronicle record. `plan` binds a result to the whole intent it belongs to. */
@@ -147,10 +147,6 @@ export class PublicationJournalError extends Error {
 
 function refuse(message: string): never { throw new PublicationJournalError(message); }
 
-const SHA256_RE = /^[0-9a-f]{64}$/;
-const OID_RE = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/;
-/** A branch as Git allows it, short enough to keep a record small. */
-const REF_RE = /^refs\/heads\/[^\x00-\x20\x7f~^:?*[\\]{1,244}$/;
 const PHASES: Record<string, readonly string[]> = {
   unknown: ['intent'], published: ['pending', 'diverged', 'settled'], 'not-published': ['fenced'],
 };
@@ -188,10 +184,10 @@ function readIntent(value: unknown): PublicationIntent {
     attempt: text(v.attempt, OPERATION_ID_RE, 'attempt ID'),
     operation_id: text(v.operation_id, OPERATION_ID_RE, 'operation ID'),
     request: text(v.request, SHA256_RE, 'request digest'),
-    ref: text(v.ref, REF_RE, 'ref'),
-    old: text(v.old, OID_RE, 'object ID'),
-    new: text(v.new, OID_RE, 'object ID'),
-    epoch: { old: text(epoch.old, OID_RE, 'object ID'), new: text(epoch.new, OID_RE, 'object ID') },
+    ref: text(v.ref, BRANCH_REF_RE, 'ref'),
+    old: text(v.old, GIT_ID_RE, 'object ID'),
+    new: text(v.new, GIT_ID_RE, 'object ID'),
+    epoch: { old: text(epoch.old, GIT_ID_RE, 'object ID'), new: text(epoch.new, GIT_ID_RE, 'object ID') },
     memory: prefix(v.memory),
     log: prefix(v.log),
     plan: text(v.plan, SHA256_RE, 'plan digest'),

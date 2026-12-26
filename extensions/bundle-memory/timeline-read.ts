@@ -1,4 +1,4 @@
-import { createHash } from 'node:crypto';
+import { digest } from './digests.js';
 import type { ToolDefinition } from '@animalabs/agent-framework';
 import type { V1TimelineEntry, V1TimelineFaultCode } from './types.js';
 
@@ -222,7 +222,7 @@ export function readV1Timeline(source: V1TimelineReadSource, input: unknown): V1
       if (wanted !== '') query = wanted.toLowerCase();
     }
     // The cursor is bound to the period and the text: the next entry's number and a digest of the three.
-    const bound = createHash('sha256').update(JSON.stringify([from, to, query])).digest('hex').slice(0, 12);
+    const bound = digest(JSON.stringify([from, to, query])).slice(0, 12);
     let start = 0;
     if (args.cursor !== undefined && args.cursor !== null) {
       const match = typeof args.cursor === 'string' ? /^t1\.(\d{1,15})\.([0-9a-f]{12})$/.exec(args.cursor.trim()) : null;

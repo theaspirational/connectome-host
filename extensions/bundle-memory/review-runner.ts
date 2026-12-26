@@ -1,5 +1,5 @@
 import { isDeepStrictEqual } from 'node:util';
-import { createHash, randomUUID } from 'node:crypto';
+import { randomUUID } from 'node:crypto';
 import {
   digest,
   OkfyDeleteRefusedError,
@@ -33,6 +33,7 @@ import { isReviewWriteOrigin, type ReviewWriteOrigin, type ReviewWriteTrigger } 
 import { MAX_IDLE_REVIEW_FOLDED, ORDINARY_REVIEW_PLAN_UPDATES, type ResolvedIdleReviewConfig } from './types.js';
 import type { ReviewConfirmedWrites } from './notices/review-start-notice.js';
 import { READER_CLIENT_TOOL_CALL_CAUSE } from './host-private-attempts.js';
+import type { PrivatePassHoldHandle, PrivateRoundDeferralReason } from '@animalabs/agent-framework';
 import { coreTextBytes } from './bundle-store.js';
 import type { BundleMemoryCoordinator } from './coordinator.js';
 import { buildAtomicUnits } from './cut-planner.js';
@@ -70,8 +71,6 @@ import {
   type CompiledForBase,
   type NativeCeiling,
   type NativeExposureProof,
-  type PrivatePassHold,
-  type PrivateRoundDeferral,
   type PrivateRoundObservation,
   type PrivateRoundSend,
   type RoundFidelity,
@@ -303,7 +302,7 @@ export interface NativeReviewPassOptions {
    * and every check of the round is made again first. False or absent: the refusal ends the pass as a
    * withdrawal.
    */
-  deferredRound?: (reason: PrivateRoundDeferral) => Promise<boolean>;
+  deferredRound?: (reason: PrivateRoundDeferralReason) => Promise<boolean>;
   /**
    * v1 window: the reviewed span as it stood before the async opener ran
    * (computeReviewPrefixDigest through `throughSequence`, the frozen
@@ -326,7 +325,7 @@ export interface NativeReviewPassOptions {
    * credit is published) and treats its abort as a withdrawal before every
    * later effect of the pass.
    */
-  hold?: PrivatePassHold;
+  hold?: PrivatePassHoldHandle;
 }
 
 export type TimelinePageMissingReason = 'source-period-unavailable' | 'invalid-start' | 'invalid-end' | 'invalid-start-and-end';
@@ -2918,6 +2917,11 @@ function conceptBody(file: string): string {
   return (frontmatter ? file.slice(frontmatter[0].length) : file).trim();
 }
 
+/** The digest of stored rows as one stretch: each row's sequence, id, participant and content, in order. */
+export function storedRowsDigest(rows: readonly StoredMessage[]): string {
+  return digest(JSON.stringify(rows.map((m) => [m.sequence, m.id, m.participant, m.content])));
+}
+
 /** A late pass's source and digest: the rows it was given, and the frontier it was given (it credits nothing). */
 function lateReviewSource(options: RunMemoryReviewOptions): ReturnType<typeof computeReviewPrefixDigest> {
   const rows = [...options.messages];
@@ -2925,7 +2929,7 @@ function lateReviewSource(options: RunMemoryReviewOptions): ReturnType<typeof co
     reviewableMessages: rows,
     projectedContents: [],
     maxSafeSequence: options.reviewedThroughSequence,
-    sourceDigest: digest(JSON.stringify(rows.map((row) => [row.sequence, row.id, row.participant, row.content]))),
+    sourceDigest: storedRowsDigest(rows),
   };
 }
 
@@ -4175,7 +4179,7 @@ async function runReadBeforeWriteReview(params: {
         tokensBefore,
         tokensAfter,
         method: folded.outcome.method,
-        summarySha256: createHash('sha256').update(folded.compaction.summary).digest('hex'),
+        summarySha256: digest(folded.compaction.summary),
         roundsFolded,
         evicted: [...removed].sort(),
       });

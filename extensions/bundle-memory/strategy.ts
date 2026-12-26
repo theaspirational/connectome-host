@@ -13,7 +13,6 @@ import {
   type StrategyContext,
   type TokenBudget,
 } from '@animalabs/context-manager';
-import { createHash } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 import { inventoryDifference, MEMORY_LEDGER, orderCoreFiles, snapshot } from './bundle-store.js';
 import type { InitialBaselineResult, InitialBaselineState } from './initial-baseline.js';
@@ -80,8 +79,9 @@ import {
 import { isReviewWriteOrigin, reviewEndText, reviewLabel, type ReviewEnd, type ReviewWriteTrigger } from './write-origin.js';
 import { V1_HANDOFF_WAKE_MAX_ASKS, V1_HANDOFF_WAKE_PAUSE_MS } from './handoff-wake.js';
 import type { Membrane, NormalizedRequest } from '@animalabs/membrane';
-import { storedBodyDigest, type AnsweredRequestReceipt } from '@animalabs/agent-framework';
-import { OPERATION_ID_RE, digest as sha256Text } from './okfy.js';
+import { storedBodyDigest, type AnsweredRequestReceipt, type PrivateMainRoundOptions, type PrivateRoundDeferralReason } from '@animalabs/agent-framework';
+import { OPERATION_ID_RE } from './okfy.js';
+import { digest as sha256Text, SHA256_RE } from './digests.js';
 import type { BundleMemoryCoordinator, NativeReviewPassCode, NativeReviewPassStage, UnreconciledReviewWrite } from './coordinator.js';
 import { buildAtomicUnits, checkCutAt, getToolResultIds, getToolUseIds, type CutAtBlocker } from './cut-planner.js';
 import { isPrivateAttemptViewSupported } from './host-private-attempts.js';
@@ -109,6 +109,7 @@ import type { GapHistory } from './bundle-store.js';
 import { gapDueAt, gapHeld, gapRetriesSpent, gapRetryFreeAt, newGapAccount, type V1GapHeld, type V1GapRetryReason } from './gap-retry.js';
 import {
   computeReviewPrefixDigest,
+  storedRowsDigest,
   findReviewableFrontier,
   runMemoryReview,
   type IdleScanCursor,
@@ -129,8 +130,6 @@ import {
   resolveNativeCeiling,
   storedReasoning,
   type RequestTokenEstimator,
-  type PrivateMainRoundOpenOptions,
-  type PrivateRoundDeferral,
 } from './native-review.js';
 import {
   keepTimelineRecords, oldestOutstanding, precedingTimeline, recoveredPage, recoverTimelineRecords, stretchContextText, timelineContextText,
@@ -415,7 +414,7 @@ const V1_SKIPPED_INPUT_CAUSE = 'held-input-skipped';
  * exact cut's own blocker, or what kept the cut from being looked at. Fixed labels, for the stop's report.
  */
 /** nativeReview.v1SnapshotBeside: one pass's waits after rounds the framework refused at admission (v1BesideDeferred). */
-interface V1BesideWait { waitedMs: number; reason: PrivateRoundDeferral | null }
+interface V1BesideWait { waitedMs: number; reason: PrivateRoundDeferralReason | null }
 type V1MoveBlocker = CutAtBlocker | 'no-boundary' | 'no-row-after-boundary' | 'boundary-before-window' |
   'budget-unknown' | 'store-unavailable' | 'review-in-flight' | 'unreconciled-write' | 'no-settled-move' | 'turn-alive';
 /** nativeReview.v1Snapshot: how often a pass that waits for an ordinary turn's end looks again. */
@@ -595,7 +594,6 @@ function withWriteJournal(
   return journal ? { ...rest, reviewWriteJournal: journal } : rest;
 }
 
-const SHA256_RE = /^[0-9a-f]{64}$/;
 const COMMIT_RE = /^[0-9a-f]{40,64}$/;
 const CONCEPT_ID_RE = /^(?:core|notes)(?:\/[a-z0-9][a-z0-9_-]*)+$/;
 const CORE_FILE_RE = /^core(?:\/[a-z0-9][a-z0-9_-]*)+\.md$/;
@@ -4141,7 +4139,7 @@ export class BundleMemoryStrategy implements ContextStrategy {
               ? {
                   snapshot: true as const,
                   ...(besideRounds
-                    ? { deferredRound: (reason: PrivateRoundDeferral) => this.v1BesideDeferred(besideWait, reason) }
+                    ? { deferredRound: (reason) => this.v1BesideDeferred(besideWait, reason) }
                     : { beforeRound: () => this.v1SnapshotQuiet() }),
                 }
               : {}),
@@ -4228,7 +4226,7 @@ export class BundleMemoryStrategy implements ContextStrategy {
   private async openNativeRound(
     open: NonNullable<BundleMemoryCoordinator['privateMainRoundOpener']>,
     view: Pick<NativeSourceView, 'startSequence' | 'endSequence'> | null,
-    options?: PrivateMainRoundOpenOptions,
+    options?: PrivateMainRoundOptions,
     readOut?: { read?: CompileRead },
   ): ReturnType<NonNullable<BundleMemoryCoordinator['privateMainRoundOpener']>> {
     const source = view ? { startSequence: view.startSequence, endSequence: view.endSequence } : null;
@@ -5709,7 +5707,7 @@ export class BundleMemoryStrategy implements ContextStrategy {
   private v1StretchDigest(from: Sequence, through: Sequence): string | null {
     const rows = this.v1Rows(this.lastStrategyCtx?.messageStore.getAll() ?? []).filter((m) => m.sequence >= from && m.sequence <= through);
     if (rows[0]?.sequence !== from || rows.at(-1)?.sequence !== through) return null;
-    return sha256Text(JSON.stringify(rows.map((m) => [m.sequence, m.id, m.participant, m.content])));
+    return storedRowsDigest(rows);
   }
 
   /**
@@ -7029,7 +7027,7 @@ export class BundleMemoryStrategy implements ContextStrategy {
    * pass withdrawn. It ends no turn and asks the framework for nothing. The log line is the fixed
    * reason, once per change of it.
    */
-  private async v1BesideDeferred(wait: V1BesideWait, reason: PrivateRoundDeferral): Promise<boolean> {
+  private async v1BesideDeferred(wait: V1BesideWait, reason: PrivateRoundDeferralReason): Promise<boolean> {
     if (wait.waitedMs >= V1_SNAPSHOT_TURN_WAIT_MAX_MS) return false;
     if (wait.reason !== reason) {
       wait.reason = reason;

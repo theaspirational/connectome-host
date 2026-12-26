@@ -108,7 +108,8 @@ export function resolveOrdinaryConnectors(raw: unknown): ResolvedOrdinaryConnect
   return out;
 }
 
-function canonical(path: string): string {
+/** `path` with its links resolved as far as it exists. */
+export function canonical(path: string): string {
   if (existsSync(path)) return realpathSync(path);
   const parent = dirname(path);
   return parent === path ? path : join(canonical(parent), basename(path));
