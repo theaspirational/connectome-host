@@ -47,18 +47,28 @@ export function effectiveNativeOutputReserveTokens(configured: number | undefine
   return Math.max(configured ?? 0, requestAllowance ?? configured ?? DEFAULT_NATIVE_OUTPUT_RESERVE_TOKENS);
 }
 
+/** nativeReview.v1PressureStartPercent when omitted. A first value, not yet tuned. */
+export const DEFAULT_V1_PRESSURE_START_PERCENT = 60;
+/** nativeReview.v1PressureHoldPercent when omitted: 20% of the limit is left for the Review. */
+export const DEFAULT_V1_PRESSURE_HOLD_PERCENT = 80;
+
+/** Where a start threshold lies: ceil(percent of the configured ordinary limit), in exact integer arithmetic. */
+export function v1StartTokens(configuredLimitTokens: number, percent: number): number {
+  return Math.ceil((configuredLimitTokens * percent) / 100);
+}
+
 /**
- * nativeReview.v1AutoStart: the largest assembled ordinary request admitted to transport,
- * floor(80% x the configured ordinary limit), in exact integer arithmetic (an estimate equal to it fits). The
- * automatic start keeps its own threshold, ceil(limit x V1_CONTEXT_START_FRACTION); every refused request is at or over it.
+ * nativeReview.v1AutoStart: the largest assembled ordinary request admitted to transport, floor(v1PressureHoldPercent of the
+ * configured ordinary limit), in exact integer arithmetic (an estimate equal to it fits). The automatic start keeps its own
+ * threshold, v1StartTokens of the same percent; every refused request is at or over it.
  */
-export function v1OrdinaryAdmissionCap(configuredLimitTokens: number): number {
-  return Math.floor((configuredLimitTokens * 8) / 10);
+export function v1OrdinaryAdmissionCap(configuredLimitTokens: number, holdPercent = DEFAULT_V1_PRESSURE_HOLD_PERCENT): number {
+  return Math.floor((configuredLimitTokens * holdPercent) / 100);
 }
 
 export interface V1ReviewRoomFigures {
   configuredLimitTokens: number;
-  /** floor(80% x the configured limit): the largest ordinary request v1 admission lets through. */
+  /** v1OrdinaryAdmissionCap: the largest ordinary request v1 admission lets through. */
   admissionCapTokens: number;
   suffixReserveTokens: number;
   /** Effective: the larger of the configured reserve and the reply allowance. */
@@ -82,7 +92,7 @@ export interface V1ReviewRoomFigures {
  * reply allowance, lookup), fit the effective local Review ceiling? The
  * runtime refuses a first round over the ceiling and drops trailing units
  * (or records a gap) where the lookup reserve does not fit, so a recipe
- * over it cannot review its own 80% window whole.
+ * over it cannot review its own window at the cap whole.
  */
 export function v1ReviewRoom(input: {
   configuredLimitTokens: number;
@@ -91,8 +101,10 @@ export function v1ReviewRoom(input: {
   lookupReserveTokens: number;
   outputReserveTokens?: number;
   reviewCeilingTokens?: number;
+  /** nativeReview.v1PressureHoldPercent as configured. */
+  holdPercent?: number;
 }): V1ReviewRoomFigures {
-  const admissionCapTokens = v1OrdinaryAdmissionCap(input.configuredLimitTokens);
+  const admissionCapTokens = v1OrdinaryAdmissionCap(input.configuredLimitTokens, input.holdPercent);
   const outputReserveTokens = effectiveNativeOutputReserveTokens(input.outputReserveTokens, input.maxTokens);
   const requiredTokens = admissionCapTokens + input.suffixReserveTokens + outputReserveTokens + input.lookupReserveTokens;
   const ceilingTokens = input.reviewCeilingTokens ?? input.configuredLimitTokens;

@@ -135,18 +135,19 @@ describe('a window too long for one Review request', () => {
   }, 60_000);
 
   test('a window of many requests: each part is read with every summary before it, and the Review holds them all', async () => {
-    const { h } = await scene(40_000);
-    await fill(h, 6, 10_500);
-    h.scripted.reviews.push(...Array.from({ length: 5 }, (_, i) => says(`SUMMARY-${i + 1}`)));
-    h.scripted.reviews.push(...Array.from({ length: 5 }, () => noChange(RECORD)));
+    const { h } = await scene(45_000);
+    await fill(h, 8, 7_800);
+    let n = 0;
+    h.scripted.reviews.push(...Array.from({ length: 9 }, (): Reply => (request) =>
+      sentText(request).includes(ASK) ? text(`SUMMARY-${++n}`) : noChange(RECORD)(request)));
     expect(await review(h)).toMatchObject({ ok: true });
     const parts = asks(h);
     expect(parts.length).toBeGreaterThan(2);
-    expect([...parts, finals(h)[0]!].flatMap(seen)).toEqual([1, 2, 3, 4, 5, 6]);
+    expect([...parts, finals(h)[0]!].flatMap(seen)).toEqual([1, 2, 3, 4, 5, 6, 7, 8]);
     [...parts, finals(h)[0]!].forEach((request, i) => {
       for (let k = 1; k <= i; k++) expect(sentText(request)).toContain(`SUMMARY-${k}`);
     });
-    within(h, 40_000);
+    within(h, 45_000);
   }, 60_000);
 
   test('no parts could make it fit (no room for one exchange, or one message larger than a request): nothing is sent, as before', async () => {

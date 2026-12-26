@@ -95,7 +95,7 @@ import {
   V1_TIMELINE_PAGE_MAX_CHARS, V1_TIMELINE_PAGE_MAX_ENTRIES, V1_TIMELINE_TOOL, readV1Timeline, type V1TimelineReadSource,
 } from '../extensions/bundle-memory/timeline-read.js';
 import {
-  V1_CARRY_TURNS_MAX_FRACTION, V1_CARRY_TURNS_MAX_PERCENT, V1_CONTEXT_START_FRACTION, V1_EARLY_START_MAX_PERCENT, V1_PRESSURE_START_FRACTION,
+  V1_CARRY_TURNS_MAX_FRACTION, V1_CARRY_TURNS_MAX_PERCENT, DEFAULT_V1_PRESSURE_HOLD_PERCENT, DEFAULT_V1_PRESSURE_START_PERCENT, v1StartTokens,
   v1OrdinaryAdmissionCap,
 } from '../extensions/bundle-memory/types.js';
 import { runMemoryReviewHoldCli } from '../extensions/bundle-memory/scripts/memory-review-hold.js';
@@ -8335,16 +8335,12 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
       const decimal = (percent: number) => Number(`0.${String(percent).padStart(2, '0')}`);
       expect(decimal(50)).toBe(0.5);
       expect(decimal(7)).toBe(0.07);
-      for (let percent = 1; percent <= V1_EARLY_START_MAX_PERCENT; percent++) {
+      for (let percent = 1; percent < DEFAULT_V1_PRESSURE_HOLD_PERCENT; percent++) {
         expect(resolve({ ...base, v1EarlyStartPercent: percent, v1EarlyIdleMs: 60_000 }).v1EarlyStartFraction).toBe(decimal(percent));
       }
       for (let percent = 1; percent <= V1_CARRY_TURNS_MAX_PERCENT; percent++) {
         expect(resolve({ ...base, v1CarryTurnsPercent: percent }).v1CarryTurnsFraction).toBe(decimal(percent));
       }
-      // The percent ranges are the whole percents of the fraction ranges: below 0.8, and at most 0.25.
-      expect(V1_EARLY_START_MAX_PERCENT).toBe(79);
-      expect(V1_EARLY_START_MAX_PERCENT / 100).toBeLessThan(V1_CONTEXT_START_FRACTION);
-      expect((V1_EARLY_START_MAX_PERCENT + 1) / 100).toBe(V1_CONTEXT_START_FRACTION);
       expect(V1_CARRY_TURNS_MAX_PERCENT / 100).toBe(V1_CARRY_TURNS_MAX_FRACTION);
       // The retired fraction forms: null (unset) is accepted and ignored; a value is refused, naming the percent to write.
       expect(resolve({ ...base, v1EarlyStartFraction: null, v1CarryTurnsFraction: null })).toEqual(resolve(base));
@@ -18210,12 +18206,11 @@ describe('v1 automatic Review start: configuration', () => {
     nativeReview: { enabled: true, ...nativeReview },
   }).nativeReview;
 
-  test('opt-in, v1 only; the 80/20 split is fixed (no ratio knob); no cache TTL knobs', () => {
+  test('opt-in, v1 only; the 80/20 split unless a percent is set (no ratio knob); no cache TTL knobs', () => {
     expect(resolve({ v1Window: true }).v1AutoStart).toBeUndefined();
     expect(resolve({ v1Window: true, v1AutoStart: false }).v1AutoStart).toBeUndefined();
     expect(resolve({ v1Window: true, v1AutoStart: true }).v1AutoStart).toBe(true);
-    expect(V1_CONTEXT_START_FRACTION).toBe(0.8);
-    expect(V1_PRESSURE_START_FRACTION).toBe(0.6);
+    expect([DEFAULT_V1_PRESSURE_START_PERCENT, DEFAULT_V1_PRESSURE_HOLD_PERCENT]).toEqual([60, 80]);
     expect(() => resolve({ v1AutoStart: true })).toThrow('v1AutoStart requires v1Window: true');
     expect(() => resolve({ v1Window: true, v1AutoStart: 'yes' })).toThrow('v1AutoStart must be a boolean');
     // No override of the agreed split, and no declared-TTL / lead knobs.
@@ -19619,7 +19614,7 @@ describe.if(HAS_SHARED_ROUND)('v1 ordinary admission at 80%', () => {
     const rowsBefore = h.rowCount();
     await h.say(LARGE);
     const ordinary = normalized.filter((n) => !JSON.stringify(n.messages).includes(SUFFIX_MARK));
-    const cap = Math.ceil(LIMIT_70K * V1_CONTEXT_START_FRACTION);
+    const cap = v1StartTokens(LIMIT_70K, DEFAULT_V1_PRESSURE_HOLD_PERCENT);
     return { h, ordinary, rowsBefore, cap };
   }
 

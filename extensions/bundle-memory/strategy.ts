@@ -70,13 +70,14 @@ import {
   DEFAULT_V1_HOLD_TIMEOUT_MS,
   V1_GAP_REASONS,
   V1_CARRY_TURNS_MAX_FRACTION,
-  V1_CONTEXT_START_FRACTION,
-  V1_PRESSURE_START_FRACTION,
+  DEFAULT_V1_PRESSURE_HOLD_PERCENT,
+  DEFAULT_V1_PRESSURE_START_PERCENT,
   V1_TIMELINE_MAX_OWED_BYTES,
   V1_TIMELINE_MAX_OWED_ENTRIES,
   resolveV1PressureMaxAttempts,
   sameOwnerAdoption,
   v1OrdinaryAdmissionCap,
+  v1StartTokens,
   validOwnerAdoptions,
 } from './types.js';
 import { isReviewWriteOrigin, reviewEndText, reviewFiguresText, reviewLabel, type ReviewEnd, type ReviewFigures, type ReviewWriteTrigger } from './write-origin.js';
@@ -330,7 +331,7 @@ export interface OrdinaryAdmissionRecord {
    * messages after it.
    */
   actualTokens: number;
-  /** floor(80%) of the configured limit; absent without a configured limit (admitted, no cap). */
+  /** v1OrdinaryAdmissionCap of the configured limit; absent without a configured limit (admitted, no cap). */
   capTokens?: number;
   configuredLimitTokens?: number;
   /** Present only when a provider reading measured the request (the estimate is then `estimateTokens`). */
@@ -392,7 +393,7 @@ interface V1PressureEpisode {
   stall?: V1StallCause;
   /**
    * What the episode was held against: absent for the assembled admission
-   * cap (80% of the configured limit); `ordinary-room` when an ordinary
+   * cap (v1OrdinaryAdmissionCap); `ordinary-room` when an ordinary
    * select met a window over the usable budget with no safe reviewed cut
    * before the admission ran (`cap` is then that usable budget).
    */
@@ -524,7 +525,7 @@ export interface NativeReviewAssessment {
   reason: string;
   /**
    * Why a due pass began: the start threshold (under v1AutoStart, the
-   * assembled ordinary request reaching 80% of the configured ordinary
+   * assembled ordinary request reaching `v1PressureHoldPercent` of the configured ordinary
    * limit), the configured idle delay, a bounded source, or a manual request.
    */
   trigger?: 'pressure' | 'idle' | 'recovery' | 'manual';
@@ -534,7 +535,7 @@ export interface NativeReviewAssessment {
    */
   idleStart?: V1IdleStartFact;
   /**
-   * v1AutoStart: 80% of the configured ordinary limit; the assembled ordinary
+   * v1AutoStart: `v1PressureHoldPercent` of the configured ordinary limit; the assembled ordinary
    * request (prefixTokens, no margin or reserve added) starts the pass at it.
    */
   contextStartTokens?: number;
@@ -1880,7 +1881,7 @@ export class BundleMemoryStrategy implements ContextStrategy {
     if (!cut.ok) return null;
     const kept = activeMessages.filter((m) => m.sequence >= start).reduce((sum, m) => sum + store.estimateTokens(m), 0);
     const note = owed.handoff !== undefined ? this.v1NoteTokens(this.v1HandoffNoteText(owed.handoff, 'kept')) : 0;
-    return beside + kept + note + V1_CARRY_RELEASE_RESERVE_TOKENS <= v1OrdinaryAdmissionCap(limit) ? start : null;
+    return beside + kept + note + V1_CARRY_RELEASE_RESERVE_TOKENS <= this.v1AdmissionCap(limit) ? start : null;
   }
 
   /**
@@ -2182,6 +2183,15 @@ export class BundleMemoryStrategy implements ContextStrategy {
     return !this.v1InputWaiting(call, 'early');
   }
 
+  /** Where a message begins to wait for the Pressure Review, in percent of the configured limit. */
+  private v1HoldPercent(): number {
+    return this.config.nativeReview.v1PressureHoldPercent ?? DEFAULT_V1_PRESSURE_HOLD_PERCENT;
+  }
+
+  private v1AdmissionCap(limitTokens: number): number {
+    return v1OrdinaryAdmissionCap(limitTokens, this.v1HoldPercent());
+  }
+
   /**
    * v1Snapshot: whether the Pressure Review starts in the background now: the last confirmed ordinary
    * turn of this window has ended, its request (`measuredTokens`, v1Measure) reached the start fraction,
@@ -2193,7 +2203,7 @@ export class BundleMemoryStrategy implements ContextStrategy {
   private v1PressureStartDue(measuredTokens: number | undefined): boolean {
     if (this.config.nativeReview.v1Snapshot !== true || measuredTokens === undefined) return false;
     const limit = this.coordinator.getConfiguredContextLimitTokens();
-    if (limit === null || measuredTokens < Math.ceil(limit * V1_PRESSURE_START_FRACTION)) return false;
+    if (limit === null || measuredTokens < v1StartTokens(limit, this.config.nativeReview.v1PressureStartPercent ?? DEFAULT_V1_PRESSURE_START_PERCENT)) return false;
     const call = this.v1LastOrdinaryCall;
     if (!call || call.anchor !== this.state.anchor || call.branch !== (this.branch ?? '') || this.v1WindowBoundary !== null) return false;
     const failed = this.v1PressureFailed;
@@ -2690,7 +2700,7 @@ export class BundleMemoryStrategy implements ContextStrategy {
    * The held input cannot be carried by any window (held-input-exceeds-room,
    * held-input-exceeds-cap), so the turn would stay held for good. Instead
    * the next window starts at the longest suffix of whole units that the
-   * ordinary admission takes (its 80% cap less what an assembled request
+   * ordinary admission takes (its cap less what an assembled request
    * holds beside the rows: system pack, tools, the note; at least the newest
    * unit), and the older held input is moved past as a recorded gap: no
    * Review reads it, no credit is given, nothing is deleted. No other limit
@@ -2754,7 +2764,7 @@ export class BundleMemoryStrategy implements ContextStrategy {
       // moved window then refuses a suffix that is too long, and the episode comes back here with that measure.
       const beside = this.v1RequestBeside ??
         this.nativeRequestEstimator({ system: this.coordinator.pack(), messages: [] });
-      const keep = v1OrdinaryAdmissionCap(pressure.limit) - Math.max(this.v1FixedTokens ?? 0, beside - extra);
+      const keep = this.v1AdmissionCap(pressure.limit) - Math.max(this.v1FixedTokens ?? 0, beside - extra);
       let first = units.length - 1;
       let kept = units[first]!.tokens;
       // Not even the newest unit passes: nothing is recorded or moved.
@@ -3189,7 +3199,7 @@ export class BundleMemoryStrategy implements ContextStrategy {
         this.nativeRequestEstimator({ system: this.coordinator.pack(), messages: [] });
       const rows = start <= owed.throughSequence ? 'kept' : owed.asOfBoundary === true ? 'newer' : undefined;
       return beside + kept + this.v1NoteTokens(this.v1HandoffNoteText(owed.handoff, rows)) <=
-        v1OrdinaryAdmissionCap(limit);
+        this.v1AdmissionCap(limit);
     } catch {
       return false;
     }
@@ -3281,7 +3291,7 @@ export class BundleMemoryStrategy implements ContextStrategy {
       const beside = this.v1RequestBeside;
       if (beside === null) return null;
       const held = rows.filter((m) => m.sequence > boundary).reduce((sum, m) => sum + store.estimateTokens(m), 0);
-      const hard = v1OrdinaryAdmissionCap(pressure.limit) - beside - held - this.v1NoteTokens(this.v1SkipNoteText()) -
+      const hard = this.v1AdmissionCap(pressure.limit) - beside - held - this.v1NoteTokens(this.v1SkipNoteText()) -
         V1_CARRY_RELEASE_RESERVE_TOKENS;
       const soft = Math.floor(pressure.limit * fraction);
       const first = this.v1WholeTurns(turns, last, hard, soft);
@@ -4149,18 +4159,18 @@ export class BundleMemoryStrategy implements ContextStrategy {
         if (!view) {
           // v1AutoStart (a whole v1 window only): the agreed split. The
           // assembled ordinary request alone (system, tools, messages; no
-          // margin, suffix or output reserve) against 80% of the configured
+          // margin, suffix or output reserve) against v1PressureHoldPercent of the configured
           // ordinary limit; a Review-only ceiling, tighter or larger, does not
           // move it (Review fit is checked below, as before). The legacy
           // reserve and idle-only starts do not apply; the idle + cache TTL
           // start begins only on the operator's estimate (v1TtlStart).
           const auto = v1Opening && cfg.v1AutoStart === true;
           if (auto) {
-            const contextStartTokens = Math.ceil(ceiling.configuredLimitTokens * V1_CONTEXT_START_FRACTION);
+            const contextStartTokens = v1StartTokens(ceiling.configuredLimitTokens, this.v1HoldPercent());
             Object.assign(figures, { contextStartTokens });
             // Measured as admission measures (v1Measure).
             if (measuredPrefix.basis === 'provider') Object.assign(figures, { measuredTokens: prefixTokens });
-            // An ordinary start the admission refused over floor(80%) is the
+            // An ordinary start the admission refused over the cap is the
             // approaching context limit itself, whatever this assembly measures.
             // Below it, with v1Snapshot, the same Review starts beside ordinary turns (v1PressureStartDue).
             if (!cfg.pilotItinerary && !forced && prefixTokens < contextStartTokens && !this.admissionPressureStands()) {
@@ -4233,7 +4243,7 @@ export class BundleMemoryStrategy implements ContextStrategy {
         } else {
           if (!forced) trigger = pressureView ? 'pressure' : 'recovery';
           if (pressureView) {
-            Object.assign(figures, { contextStartTokens: Math.ceil(ceiling.configuredLimitTokens * V1_CONTEXT_START_FRACTION) });
+            Object.assign(figures, { contextStartTokens: v1StartTokens(ceiling.configuredLimitTokens, this.v1HoldPercent()) });
             if (!forced) autoStart = 'context-limit';
             // The window through B as the last ordinary request held it
             // (its reviewed leading units stay as context), or nothing: a
@@ -4834,10 +4844,10 @@ export class BundleMemoryStrategy implements ContextStrategy {
    * stream opens; never for private Review rounds, auxiliary calls, previews
    * or later rounds of a tool loop). Under nativeReview.v1AutoStart only:
    * a request measured (v1Measure: the provider reading of the last ordinary
-   * request it opens with plus what follows, else the assembled estimate) over floor(80%)
+   * request it opens with plus what follows, else the assembled estimate) over the cap
    * of the configured ordinary limit is refused, so AF parks the turn before
    * transport with its wake kept, and the pressure episode stands until its
-   * settled recompile is admitted. Equal to floor(80%) fits. Without
+   * settled recompile is admitted. Equal to the cap fits. Without
    * v1AutoStart, or without a configured limit and no prior refusal, every
    * request is admitted as before.
    */
@@ -4860,7 +4870,7 @@ export class BundleMemoryStrategy implements ContextStrategy {
     }
     // A held episode cannot be cleared by losing its configured limit.
     const effectiveLimit = limit ?? this.admissionPressure!.limit;
-    const cap = v1OrdinaryAdmissionCap(effectiveLimit);
+    const cap = this.v1AdmissionCap(effectiveLimit);
     if (actual <= cap) {
       this.lastOrdinaryAdmission = { admitted: true, actualTokens: actual, capTokens: cap, configuredLimitTokens: effectiveLimit, ...basis };
       if (this.admissionPressure !== null) {
@@ -4869,7 +4879,7 @@ export class BundleMemoryStrategy implements ContextStrategy {
         this.saveV1Pressure();
         if (this.nativeAlertCode === ADMISSION_HELD_CODE || this.nativeAlertCode === ADMISSION_NO_ROOM_CODE) {
           this.clearNativeAlert(`Ordinary turn admitted: request ~${actual} tokens within ${cap} ` +
-            `(80% of the configured context limit ${effectiveLimit})`);
+            `(${this.v1HoldPercent()}% of the configured context limit ${effectiveLimit})`);
         }
       }
       return { admitted: true };
@@ -4879,7 +4889,7 @@ export class BundleMemoryStrategy implements ContextStrategy {
     return {
       admitted: false,
       reason: `ordinary request ~${actual} tokens (${measured.basis === 'provider' ? 'provider reading plus later rows' : 'assembled estimate'}) ` +
-        `is over ${cap} (80% of the configured context limit ${effectiveLimit}); held for Memory Review`,
+        `is over ${cap} (${this.v1HoldPercent()}% of the configured context limit ${effectiveLimit}); held for Memory Review`,
       budget: cap,
       actual,
     };
@@ -4902,7 +4912,7 @@ export class BundleMemoryStrategy implements ContextStrategy {
       const rows = store.getAll().filter((m) => m.sequence >= this.state.anchor);
       const stored = rows.reduce((sum, m) => sum + store.estimateTokens(m), 0);
       this.v1RequestBeside = Math.max(0, estimate - stored);
-      if (limit === null || estimate <= v1OrdinaryAdmissionCap(limit)) return;
+      if (limit === null || estimate <= this.v1AdmissionCap(limit)) return;
       this.v1FixedTokens = this.nativeRequestEstimator({ system: request.system, tools: request.tools, messages: [] });
       // The store gives nothing for content it does not know; admission prices
       // that too (estimateNativeRequestTokens). Attribute only the difference,

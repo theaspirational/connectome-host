@@ -2,9 +2,12 @@ import { resolveReviewPrompts } from './review-prompts.js';
 import {
   DEFAULT_NATIVE_SUFFIX_RESERVE_TOKENS,
   DEFAULT_READ_BEFORE_WRITE_LIMITS,
+  DEFAULT_V1_PRESSURE_HOLD_PERCENT,
+  DEFAULT_V1_PRESSURE_START_PERCENT,
   NATIVE_LOOKUP_ROUND_ALLOWANCE_TOKENS,
   defaultLookupReserveTokens,
   v1OrdinaryAdmissionCap,
+  v1StartTokens,
 } from './review-room.js';
 import type { Sequence } from '@animalabs/context-manager';
 import { resolveOrdinaryConnectors, type ResolvedOrdinaryConnectors } from './ordinary-connectors.js';
@@ -48,9 +51,12 @@ export type ResolvedReadBeforeWriteConfig =
 export {
   DEFAULT_READ_BEFORE_WRITE_LIMITS,
   DEFAULT_NATIVE_SUFFIX_RESERVE_TOKENS,
+  DEFAULT_V1_PRESSURE_HOLD_PERCENT,
+  DEFAULT_V1_PRESSURE_START_PERCENT,
   NATIVE_LOOKUP_ROUND_ALLOWANCE_TOKENS,
   defaultLookupReserveTokens,
   v1OrdinaryAdmissionCap,
+  v1StartTokens,
 };
 
 /**
@@ -104,7 +110,7 @@ export interface NativeReviewConfig {
    * figures are required together (positive integer milliseconds, the margin
    * below the TTL); without them that start stays withheld.
    *
-   * Below the 80% context start, one whole-window pass begins when the time
+   * Below the context start, one whole-window pass begins when the time
    * since the last confirmed ordinary turn's last request began is at least
    * `cacheTtlMs - cacheTtlMarginMs` and less than `cacheTtlMs`, while
    * unreviewed rows exist. Confirmed: the agent framework's answered-request
@@ -142,12 +148,12 @@ export interface NativeReviewConfig {
   /**
    * v1AutoStart with `cacheTtlMs` only: the early start. Both figures are
    * required together: a whole percent of the configured ordinary context
-   * limit (`v1EarlyStartPercent`, an integer from 1 to 79: below the 80%
-   * context start; 50 is half the limit) and an idle time (`v1EarlyIdleMs`,
+   * limit (`v1EarlyStartPercent`, a positive integer below the context start,
+   * `v1PressureHoldPercent`; 50 is half the limit) and an idle time (`v1EarlyIdleMs`,
    * positive integer milliseconds, below `cacheTtlMs`). The resolved config
    * carries the percent as the fraction `v1EarlyStartFraction` (percent / 100).
    *
-   * Below the 80% context start, one whole-window pass begins once the
+   * Below the context start, one whole-window pass begins once the
    * measured ordinary request has reached the percent, the last confirmed
    * ordinary turn's answer ended at least the idle time ago, and that
    * turn's last request began less than `cacheTtlMs` ago (the cache TTL
@@ -168,12 +174,22 @@ export interface NativeReviewConfig {
    * its recorded uncertainty and is never sent again. The next pass may
    * begin after the next confirmed turn.
    *
-   * Not changed: the ordinary admission at floor(80%) and its pressure
+   * Not changed: the ordinary admission at the cap and its pressure
    * episode, whose pass keeps the hold (a turn already waits for it); a
    * manual pass; what a credited pass covers and how the window moves.
    */
   v1EarlyStartPercent?: number;
   v1EarlyIdleMs?: number;
+  /**
+   * v1AutoStart: where the Pressure Review starts, in whole percents of the configured ordinary context limit
+   * (agent.contextBudgetTokens). `v1PressureStartPercent` (default 60, with `v1Snapshot` only): from here it runs in the
+   * background and the agent goes on answering. `v1PressureHoldPercent` (default 80): over it a message waits until the
+   * Review has ended. Checked at load: v1EarlyStartPercent < v1PressureStartPercent < v1PressureHoldPercent, and the hold
+   * below contextBudgetTokens less maxTokens (recipe-checks.ts). A recipe that sets neither keeps its earlier
+   * v1EarlyStartPercent of up to 79.
+   */
+  v1PressureStartPercent?: number;
+  v1PressureHoldPercent?: number;
   /**
    * v1AutoStart only. `true`: Review is asked to return, with its final
    * decision (`no_change` or `plan`), an optional short `handoff`: what was
@@ -230,16 +246,16 @@ export interface NativeReviewConfig {
    *   after the pass read it is not overwritten, and a write whose result is unknown is never sent again.
    * - A credit that lands while a turn is alive moves the window only after that turn has ended: a
    *   compile of the same turn (a stream restart) keeps the window the turn began on.
-   * - A turn the admission holds beside the pass (over 80%) waits for the pass to end; it does not end it.
+   * - A turn the admission holds beside the pass (over the cap) waits for the pass to end; it does not end it.
    *   Credited: the held turn opens the next window, after the last row the pass reviewed. Not credited:
    *   the pressure episode starts its own pass, as if none had run.
    *
    * It also starts the Pressure Review in the background, with no idle time: after a confirmed ordinary
    * turn (the cache TTL start's rule, with the same wait for input that turn is not known to have read)
-   * whose request reached 60% of the configured limit (V1_PRESSURE_START_FRACTION). One pass at a time: an
+   * whose request reached `v1PressureStartPercent` of the configured limit. One pass at a time: an
    * Idle Review already running is that window's Review, and this start waits for its end. A pass that was
    * not credited is started again only after a pause (one minute, doubled each time) and another such turn,
-   * at most v1PressureMaxAttempts times in one window; then the admission at 80% is what starts it. None starts
+   * at most v1PressureMaxAttempts times in one window; then the admission at the cap is what starts it. None starts
    * while a credited pass's move is still to be made.
    *
    * Off unless set: without it an early pass is withdrawn by the first ordinary turn, as before.
@@ -563,9 +579,9 @@ export interface NativeReviewConfig {
    * it a whole-window v1 pass (not manual, not bounded recovery) starts by
    * itself on one reason only, the Pressure Review: the assembled
    * ordinary request (system, tools and messages, as estimated) reaches the
-   * agreed split, 80% of the configured ordinary context limit
-   * (V1_CONTEXT_START_FRACTION; not configurable; with `v1Snapshot` it starts in the
-   * background at 60%). No planning margin
+   * agreed split, `v1PressureHoldPercent` of the configured ordinary context limit
+   * (default 80; with `v1Snapshot` it starts in the background at
+   * `v1PressureStartPercent`, default 60). No planning margin
    * (`startHeadroomTokens`) or Review reserve is added to the request, and a
    * Review-only ceiling does not move the threshold; whether the pass fits
    * that ceiling is checked separately, as before. The legacy reserve and
@@ -602,9 +618,9 @@ export interface NativeReviewConfig {
    *
    * Ordinary admission (with an AF that asks a strategy's
    * `admitAssembledRequest`): an ordinary turn start measured over
-   * floor(80%) of the configured limit is refused before transport; AF parks
+   * the cap (v1OrdinaryAdmissionCap) is refused before transport; AF parks
    * it in its budget hold, with its wake kept, no error policy and no retry.
-   * Equal to floor(80%) fits. The first refusal captures boundary B: the end
+   * Equal to the cap fits. The first refusal captures boundary B: the end
    * of the last complete unit holding the resident's own reply, before the
    * held incoming input. A bounded pressure episode then reviews the
    * assembled ordinary context from the anchor through B (the same private
@@ -645,7 +661,7 @@ export interface NativeReviewConfig {
    * unit does not pass the admission by itself, an unanswered tool call
    * runs to the window's end, or a write awaits reconciliation. The reasons
    * are `held-input-exceeds-room` and `held-input-exceeds-cap` as before; a
-   * row stored after such a stop makes recovery look once more. A recipe whose floor(80%) cap is not below that room
+   * row stored after such a stop makes recovery look once more. A recipe whose cap is not below that room
    * (contextBudgetTokens - maxTokens) is refused at load, and so is one whose
    * cap plus the suffix, output (at least the reply allowance) and lookup
    * reserves exceeds the Review ceiling (review-room.ts).
@@ -758,6 +774,9 @@ export interface ResolvedNativeReviewConfig {
   /** v1AutoStart + cacheTtlMs: the early, unheld start (NativeReviewConfig.v1EarlyStartPercent / 100); set together. */
   v1EarlyStartFraction?: number;
   v1EarlyIdleMs?: number;
+  /** NativeReviewConfig.v1PressureStartPercent and v1PressureHoldPercent; absent: their defaults (review-room.ts). */
+  v1PressureStartPercent?: number;
+  v1PressureHoldPercent?: number;
   /** v1AutoStart: Review's handoff opens the next window (NativeReviewConfig.v1Handoff). */
   v1Handoff?: true;
   /** v1Handoff: one wake by the Host for the window a handoff opens, and when (NativeReviewConfig.v1HandoffWake). */
@@ -815,24 +834,7 @@ export const V1_CARRY_TURNS_MAX_FRACTION = 0.25;
 
 /** Default bound on a v1 pass's ordinary-start hold (nativeReview.v1HoldTimeoutMs). */
 export const DEFAULT_V1_HOLD_TIMEOUT_MS = 600_000;
-/**
- * nativeReview.v1AutoStart: the agreed ordinary/Review split. The pass starts
- * when the assembled ordinary request reaches this fraction of the configured
- * ordinary context limit (80%, leaving 20% for Review), and an ordinary turn
- * over it waits for the pass (v1OrdinaryAdmissionCap). Contract, not a knob.
- */
-export const V1_CONTEXT_START_FRACTION = 0.8;
-/**
- * nativeReview.v1Snapshot: the Pressure Review starts in the background, beside ordinary turns, once a
- * completed turn's request reached this fraction of the configured limit. A first value, not yet tuned.
- */
-export const V1_PRESSURE_START_FRACTION = 0.6;
-/**
- * The largest whole percents inside the ranges of the two fraction options, for their integer forms
- * (nativeReview.v1EarlyStartPercent: below the context start; v1CarryTurnsPercent: at most
- * V1_CARRY_TURNS_MAX_FRACTION).
- */
-export const V1_EARLY_START_MAX_PERCENT = 79;
+/** The largest whole percent of nativeReview.v1CarryTurnsPercent (V1_CARRY_TURNS_MAX_FRACTION). */
 export const V1_CARRY_TURNS_MAX_PERCENT = 25;
 /** AF's largest hold (PRIVATE_PASS_HOLD_MAX_TIMEOUT_MS, Node's timer range). */
 const MAX_V1_HOLD_TIMEOUT_MS = 2_147_483_647;
@@ -1086,6 +1088,8 @@ const NATIVE_REVIEW_KEYS = new Set([
   'cacheTtlMarginMs',
   'v1EarlyStartPercent',
   'v1EarlyIdleMs',
+  'v1PressureStartPercent',
+  'v1PressureHoldPercent',
   'v1Handoff',
   'v1HandoffWake',
   'v1Snapshot',
@@ -1331,7 +1335,9 @@ function resolveNativeReviewConfig(
     if (!v1AutoStart) throw new Error('bundle-memory nativeReview.cacheTtlMs requires v1AutoStart: true');
     cacheTtl = { cacheTtlMs: ttl, cacheTtlMarginMs: margin };
   }
-  const earlyFraction = v1FractionFromPercent(obj, 'v1EarlyStartPercent', V1_EARLY_START_MAX_PERCENT);
+  const pressure = resolvePressurePercents(obj, v1AutoStart !== undefined);
+  const earlyFraction = v1FractionFromPercent(obj, 'v1EarlyStartPercent',
+    (pressure.v1PressureHoldPercent ?? DEFAULT_V1_PRESSURE_HOLD_PERCENT) - 1);
   let early: { v1EarlyStartFraction: number; v1EarlyIdleMs: number } | undefined;
   if (earlyFraction !== undefined || obj.v1EarlyIdleMs !== undefined) {
     const idle = obj.v1EarlyIdleMs;
@@ -1470,6 +1476,7 @@ function resolveNativeReviewConfig(
     ...(idleDelayMs !== undefined ? { idleDelayMs } : {}),
     ...(cacheTtl ?? {}),
     ...(early ?? {}),
+    ...pressure,
     ...(obj.v1Handoff === true ? { v1Handoff: true as const } : {}),
     ...(obj.v1HandoffWake === 'always' || obj.v1HandoffWake === 'hint' ? { v1HandoffWake: obj.v1HandoffWake } : {}),
     ...(obj.v1Snapshot === true ? { v1Snapshot: true as const } : {}),
@@ -1511,6 +1518,34 @@ function v1FractionFromPercent(
     throw new Error(`bundle-memory nativeReview.${percentKey} must be an integer from 1 to ${max}`);
   }
   return percent / 100;
+}
+
+/** v1PressureStartPercent and v1PressureHoldPercent as set, once they and v1EarlyStartPercent stand in order. */
+function resolvePressurePercents(
+  obj: Record<string, unknown>, v1AutoStart: boolean,
+): Pick<ResolvedNativeReviewConfig, 'v1PressureStartPercent' | 'v1PressureHoldPercent'> {
+  const set: Pick<ResolvedNativeReviewConfig, 'v1PressureStartPercent' | 'v1PressureHoldPercent'> = {};
+  for (const key of ['v1PressureStartPercent', 'v1PressureHoldPercent'] as const) {
+    if (v1FractionFromPercent(obj, key, 99) === undefined) continue;
+    if (!v1AutoStart) throw new Error(`bundle-memory nativeReview.${key} requires v1AutoStart: true`);
+    set[key] = obj[key] as number;
+  }
+  if (set.v1PressureStartPercent !== undefined && obj.v1Snapshot !== true) {
+    throw new Error('bundle-memory nativeReview.v1PressureStartPercent requires v1Snapshot: true (without it no Pressure Review starts in the background)');
+  }
+  if (Object.keys(set).length === 0 || obj.v1Snapshot !== true) return set;
+  const start = set.v1PressureStartPercent ?? DEFAULT_V1_PRESSURE_START_PERCENT;
+  const hold = set.v1PressureHoldPercent ?? DEFAULT_V1_PRESSURE_HOLD_PERCENT;
+  const early = obj.v1EarlyStartPercent;
+  const shown = (key: keyof typeof set, percent: number) => `${key} (${percent}${set[key] === undefined ? ', the default' : ''})`;
+  if (start >= hold) {
+    throw new Error(`bundle-memory nativeReview.${shown('v1PressureStartPercent', start)} must be below ${shown('v1PressureHoldPercent', hold)}: ` +
+      'the Pressure Review starts in the background before a message has to wait for it');
+  }
+  if (typeof early === 'number' && early >= start) {
+    throw new Error(`bundle-memory nativeReview.v1EarlyStartPercent (${early}) must be below ${shown('v1PressureStartPercent', start)}`);
+  }
+  return set;
 }
 
 function resolveV1AutoStart(obj: Record<string, unknown>): ResolvedNativeReviewConfig['v1AutoStart'] {

@@ -49,6 +49,10 @@ describe('v1 admission cap vs the ordinary room at recipe load', () => {
     // The Host default reply reserve (16384) counts when maxTokens is unset; an extension found by its path counts too.
     expect(() => validateRecipe(recipe({ contextBudgetTokens: 20_000 }, V1))).toThrow('ordinary room 3616');
     expect(() => validateRecipe(recipe({ contextBudgetTokens: 20_000, maxTokens: 16_384 }, V1, 'memory'))).toThrow('v1 admission cap 16000');
+    // The configured hold is the one that counts, and it is named.
+    expect(() => validateRecipe(recipe({ contextBudgetTokens: 100_000, maxTokens: 16_384 }, { ...V1, v1PressureHoldPercent: 83 }))).not.toThrow();
+    expect(() => validateRecipe(recipe({ contextBudgetTokens: 100_000, maxTokens: 16_384 }, { ...V1, v1PressureHoldPercent: 84 })))
+      .toThrow('the v1 admission cap 84000 (84% of agent.contextBudgetTokens 100000) is not below the ordinary room 83616');
     // Equal is refused: the cap must be below the room.
     expect(() => validateRecipe(recipe({ contextBudgetTokens: 10_000, maxTokens: 2_000 }, V1))).toThrow('cap 8000');
   });
@@ -106,6 +110,13 @@ describe('v1 admission cap plus Review reserves vs the Review ceiling at recipe 
     expect(message).toContain('exceeds the Review ceiling 100000 (nativeReview.reviewCeilingTokens) by 12432');
     expect(message).toContain('it asserts no provider capacity');
     expect(message).not.toMatch(/provider (accepts|supports|allows)|model limit|endpoint/i);
+  });
+
+  test('the room goes by the configured hold', () => {
+    const at = (v1PressureHoldPercent: number) => refusal(v1(AGENT, { reviewCeilingTokens: 112_432, lookupReserveTokens: 10_000, v1PressureHoldPercent }));
+    expect(at(80)).toBe('');
+    expect(at(82)).toContain('the v1 admission cap 86100 (82% of agent.contextBudgetTokens 105000)');
+    expect(at(60)).toBe('');
   });
 
   test('equality fits; one token over is refused', () => {
