@@ -279,7 +279,10 @@ Set `readBeforeWrite` under `extensions["bundle-memory"].config` in
   `maxReadCalls` and `compaction.maxCompactions` were removed; a recipe that
   still sets one loads, and the log names it). A pass reads what fits under its
   ceiling, folds its older rounds into a summary, and ends when its lookups
-  ask twice for what it was answered already with nothing new since.
+  ask twice for what it was answered already with nothing new since. Where the
+  conversation itself does not fit one request, the pass first reads its oldest
+  part whole and writes a summary of it (then of the next part, if needed);
+  the newest part stays word for word.
 - **Current pilot limits:** At most **one concept update per Review pass**
   (pinned OKFy `ebb8827d` does not expose multi-note atomic writes). The
   opt-in native pass may carry up to four independent updates, applied as
@@ -351,7 +354,8 @@ to update an existing note versus return `no_change`. Put it next to
 
 Every text the Host puts into a Memory Review request (the protocol, plan
 rules, the content format, the timeline record, lookup results, corrections,
-the Gap Review lines and source, and the compaction note) has a key, and so do
+the Gap Review lines and source, the compaction note, and the summary of a
+window too long for one request) has a key, and so do
 the texts the agent itself reads from the Host: the headings of the memory
 pack (`dnaPreamble`, `corePreamble`), the note before the latest timeline
 record (`latestTimelineEntry`, `latestTimelineNewer`, `latestTimelineKept`),

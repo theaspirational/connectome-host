@@ -68,7 +68,6 @@ import {
   privateRoundFailureCause,
   privateRoundFailureStage,
   proveNativeExposure,
-  proveOfferedBoundary,
   type CompiledForBase,
   type NativeCeiling,
   type NativeExposureProof,
@@ -97,6 +96,7 @@ import {
   type NativeReviewCompaction,
   type PrivateTailNote,
 } from './review-compaction.js';
+import { proveCompactedBoundary } from './window-compaction.js';
 import { COMPACTION_NOTE_RESERVE_TOKENS, NATIVE_LOOKUP_ROUND_ALLOWANCE_TOKENS } from './review-room.js';
 
 /** The pass's stage, read by the caller: the last round begun, the refusals corrected in order, the folds. */
@@ -335,6 +335,20 @@ export interface NativeReviewPassOptions {
    * later effect of the pass.
    */
   hold?: PrivatePassHoldHandle;
+  /**
+   * nativeReview.compaction: makes the pass's request anew, from notes of the window's oldest parts and the rest of it word
+   * for word (window-compaction.ts). Used before the first round where the request over the whole window is over the ceiling
+   * (`needed`), and once where the provider refuses that round as too long: `refusedTokens` is then its measured size.
+   * `opening` is the Review's own opening message, `check` is asked before every request. Null: no parts make it fit.
+   */
+  shorten?: {
+    needed: boolean;
+    run(reviewable: readonly StoredMessage[], opening: NormalizedMessage, check: () => ReviewPreWriteRevalidation, refusedTokens?: number): Promise<
+      { ok: true; native: Pick<NativeReviewPassOptions, 'prefix' | 'sendRound' | 'compiled' | 'openedFingerprint' | 'compileRead' |
+        'estimateRequestTokens' | 'ceiling' | 'compacted'> } | { ok: false; failure: MemoryReviewFailure } | null>;
+  };
+  /** Set by `shorten`: the notes `prefix` opens with, and the last message they stand for. Those were proven as they were read. */
+  compacted?: { notes: readonly string[]; throughSequence: Sequence };
 }
 
 export type TimelinePageMissingReason = 'source-period-unavailable' | 'invalid-start' | 'invalid-end' | 'invalid-start-and-end';
@@ -409,6 +423,7 @@ function truncatedReadEvidence(shownById: ReadonlyMap<string, ReviewShowResult>)
 export type NativeReviewFailureCode =
   | NativeReviewRoundRefusal['code']
   | 'round-failed'
+  | 'window-compaction-failed'
   | 'tool-refused'
   | 'dna-unavailable'
   | 'invalid-decision'
@@ -3885,6 +3900,18 @@ async function runReadBeforeWriteReview(params: {
       content: [{ type: 'text', text: initialPrompt }],
     },
   ];
+  // The pass over the window with notes in place of its oldest parts, from its first round; null where there are no such parts.
+  const overShortened = async (refusedTokens?: number): Promise<MemoryReviewOutcome | MemoryReviewFailure | null> => {
+    if (!native?.shorten) return null;
+    const { shorten, ...whole } = native;
+    const shortened = await shorten.run(reviewableMessages, conversation[0]!, () => coordinator.isStopped()
+      ? { ok: false, reason: 'Bundle memory module stopped during Review', withdrawn: true, code: 'module-stopped' }
+      : options.revalidateBeforeRead?.(maxSafeSequence, sourceDigest) ?? { ok: true }, refusedTokens);
+    if (!shortened?.ok) return shortened?.failure ?? null;
+    return runReadBeforeWriteReview({ ...params, options: { ...options, native: { ...whole, ...shortened.native } } });
+  };
+  const shortenedPass = native?.shorten?.needed ? await overShortened() : null;
+  if (shortenedPass) return shortenedPass;
   let overLimitWarned = false;
 
   let readCallsUsed = 0;
@@ -5358,6 +5385,12 @@ async function runReadBeforeWriteReview(params: {
       ) {
         contextRetryUsed = true;
         const refusedTokens = bound.estimate(request) + bound.outputReserveTokens;
+        // The first request holds no round that a fold could take: the window itself is too long for the provider.
+        if (conversation.length === 1) {
+          diagnose('context-length-window');
+          const overParts = await overShortened(refusedTokens);
+          if (overParts) return overParts;
+        }
         if (await foldTail('context-length', round, refusedTokens, foldPlan('context-length', round, refusedTokens))) {
           diagnose('context-length-folded');
           round--;
@@ -5794,17 +5827,19 @@ async function runReadBeforeWriteReview(params: {
       const ownParticipant =
         boundAgent.length > 0 && native.prefix.assistantParticipant === boundAgent ? boundAgent : undefined;
       // Step 2 of an Idle Review credits no message, so there is no exposure to prove.
+      const { compacted } = native;
+      const eligible = compacted ? reviewableMessages.filter((row) => row.sequence > compacted.throughSequence) : reviewableMessages;
       const exposure = tidy ? undefined : native.offeredBoundary
-        ? proveOfferedBoundary({
+        ? proveCompactedBoundary({
             base: native.prefix.messages,
             compiled: native.compiled,
             fidelity: passFidelity,
-            eligible: reviewableMessages,
+            eligible,
             branch: native.branch,
             ...(native.openedFingerprint !== undefined ? { openedFingerprint: native.openedFingerprint } : {}),
             ...(ownParticipant !== undefined ? { ownParticipant } : {}),
             ...(native.compileRead !== undefined ? { compileRead: native.compileRead } : {}),
-          })
+          }, compacted?.notes ?? [])
         : proveNativeExposure({
             base: native.prefix.messages,
             compiled: native.compiled,
@@ -5830,7 +5865,7 @@ async function runReadBeforeWriteReview(params: {
           };
         }
       }
-      if (exposure && (exposure.stop || exposure.provedCount !== reviewableMessages.length ||
+      if (exposure && (exposure.stop || exposure.provedCount !== eligible.length ||
           exposure.provedThroughSequence !== maxSafeSequence)) {
         return {
           ok: false,

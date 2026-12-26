@@ -29,8 +29,9 @@ import {
   isIdleTimelinePage, timelineFoldState, timelineSourceRow, timelineStretches, timelineTypeFault, TIMELINE_NAMESPACE, type TimelineStretch,
 } from './timeline-file.js';
 import {
-  LATE_TRANSCRIPT_MAX_CHARS, LateSourceReader, buildLateTranscript, lateEntrySummary, lateSourceAllowance, lateTranscriptShortened,
-  type LateTranscript, type LateTranscriptInput,
+  LATE_SOURCE_TOTAL_CHARS, LATE_TRANSCRIPT_MAX_CHARS, LATE_TRANSCRIPT_UNCUT, LateSourceReader, buildLateTranscript, lateEntrySummary, lateSourceAllowance, lateTranscriptShortened,
+  renderLateRows,
+  type LateTranscript, type LateTranscriptInput, type LateTranscriptStats,
 } from './late-transcript.js';
 import type {
   BundleGenerationRecord,
@@ -80,15 +81,15 @@ import {
 } from './types.js';
 import { isReviewWriteOrigin, reviewEndText, reviewLabel, type ReviewEnd, type ReviewWriteTrigger } from './write-origin.js';
 import { V1_HANDOFF_WAKE_MAX_ASKS, V1_HANDOFF_WAKE_PAUSE_MS } from './handoff-wake.js';
-import type { Membrane, NormalizedRequest } from '@animalabs/membrane';
+import type { Membrane, NormalizedMessage, NormalizedRequest, NormalizedResponse } from '@animalabs/membrane';
 import { storedBodyDigest, type AnsweredRequestReceipt, type PrivateMainRoundOptions, type PrivateRoundDeferralReason } from '@animalabs/agent-framework';
 import { OPERATION_ID_RE } from './okfy.js';
 import { digest as sha256Text, SHA256_RE } from './digests.js';
-import type { BundleMemoryCoordinator, NativeReviewPassCode, NativeReviewPassStage, UnreconciledReviewWrite } from './coordinator.js';
+import type { BundleMemoryCoordinator, NativeReviewPassCode, NativeReviewPassStage, ReviewAssemblySource, UnreconciledReviewWrite } from './coordinator.js';
 import { correctionLabels } from './coordinator.js';
 import { buildAtomicUnits, checkCutAt, getToolResultIds, getToolUseIds, type CutAtBlocker } from './cut-planner.js';
 import { isPrivateAttemptViewSupported } from './host-private-attempts.js';
-import { effectiveNativeOutputReserveTokens } from './review-room.js';
+import { COMPACTION_NOTE_RESERVE_TOKENS, effectiveNativeOutputReserveTokens } from './review-room.js';
 import { messagesAfter, requestHead, sentRequest, type SentRequest } from './request-prefix.js';
 import {
   REVIEW_FAILED_KIND,
@@ -105,6 +106,10 @@ import {
 import { idleReviewCacheWindow, idleReviewStatusText, type IdleReviewCacheWindow } from './notices/idle-review-status.js';
 import { MAX_REVIEW_WRITE_JOURNAL_OPS } from './types.js';
 import { compactionWindowTokens, knownModelWindowTokens, privateTailFold, type NativeReviewCompaction } from './review-compaction.js';
+import {
+  WINDOW_OVER_CEILING, compactWindow, proveCompactedBoundary, windowCompactionAsk, windowCompactionNote, windowRoomFor,
+  type CompactedPart, type WindowRoom,
+} from './window-compaction.js';
 import {
   LATE_BUDGET_UNKNOWN, LATE_REVIEW_ASSISTANT_PARTICIPANT, lateFoldComplete, lateRouteWindowTokens, resolveLateCeiling,
 } from './late-budget.js';
@@ -136,6 +141,11 @@ import {
   type CompileRead,
   resolveNativeCeiling,
   storedReasoning,
+  admitErrorMarks,
+  consumePrivateRound,
+  privateRoundDeferral,
+  privateRoundFailureCause,
+  privateRoundFailureStage,
   type RequestTokenEstimator,
 } from './native-review.js';
 import {
@@ -458,6 +468,18 @@ function withStageDetail(code: string, detail: string | undefined): string {
   return GAP_CAUSE_RE.test(joined) ? joined : code;
 }
 
+/** Of a request the provider refused as too long, the share that is tried next (context-manager's chain: 85%). */
+const REFUSED_WINDOW_SHARE = 0.85;
+
+/** `answer`, or a failure as soon as `signal` ends: the framework cancels the stream of a consumer that has ended. */
+function untilAborted<T>(answer: Promise<T>, signal: AbortSignal | undefined, reason: string): Promise<T> {
+  return !signal ? answer : Promise.race([answer, new Promise<never>((_, reject) => {
+    const end = () => reject(new Error(reason));
+    if (signal.aborted) end();
+    else signal.addEventListener('abort', end, { once: true });
+  })]);
+}
+
 /** The stored span a native pass was assembled over, when not the whole active window as selected. */
 export interface NativeReviewSource {
   startSequence: Sequence;
@@ -531,6 +553,8 @@ export interface NativeReviewAssessment {
   measuredTokens?: number;
   /** nativeReview.v1Handoff: the Timeline record sent beside a request that does not hold it. */
   timelineContextTokens?: number;
+  /** nativeReview.compaction: that request is over the ceiling, and the pass begins with notes of its oldest parts (window-compaction.ts). */
+  windowCompaction?: boolean;
   suffixReserveTokens?: number;
   lookupReserveTokens?: number;
   outputReserveTokens?: number;
@@ -3800,6 +3824,7 @@ export class BundleMemoryStrategy implements ContextStrategy {
     // v1AutoStart: Review is sent the whole window or nothing (wholeOnly).
     // Never a part of it chosen to fit the ceiling: not the leading units
     // that fit, and not the unreviewed rows with the reviewed ones left out.
+    // One that is too long is read in parts by the same pass (roomUnder).
     const wholeOnly = this.v1Auto;
     // A blocked window outside a pressure episode is left to the admission:
     // the ordinary start it refuses opens the episode, whose Review takes
@@ -3875,6 +3900,8 @@ export class BundleMemoryStrategy implements ContextStrategy {
       // failure before the opener was called (the span or tail read) took no
       // hold and parked nothing, so it decides nothing.
       const openEnded = () => { if (v1Opening && !yields && attempted) this.v1HoldEnded(ctx, tailAtOpen, selectsAtOpen); };
+      // v1SnapshotBeside: a pass without the hold only (`snapshot` is one), so never both options.
+      const besideOption = snapshot && cfg.v1SnapshotBeside === true ? { besideOrdinaryTurn: true } : undefined;
       try {
         openedSpan = v1Opening ? spanVersion() : null;
         if (wholeOnly && openedSpan) {
@@ -3906,9 +3933,7 @@ export class BundleMemoryStrategy implements ContextStrategy {
         // settles. Any other opening asks for nothing, as before.
         compileReadOut = {};
         opening = await this.openNativeRound(open, view,
-          v1Opening && !yields ? { holdOrdinaryStarts: { timeoutMs: cfg.v1HoldTimeoutMs ?? DEFAULT_V1_HOLD_TIMEOUT_MS } }
-            // v1SnapshotBeside: a pass without the hold only (`snapshot` is one), so never both options.
-            : snapshot && cfg.v1SnapshotBeside === true ? { besideOrdinaryTurn: true } : undefined,
+          v1Opening && !yields ? { holdOrdinaryStarts: { timeoutMs: cfg.v1HoldTimeoutMs ?? DEFAULT_V1_HOLD_TIMEOUT_MS } } : besideOption,
           compileReadOut);
       } catch (err) {
         openEnded();
@@ -4094,6 +4119,22 @@ export class BundleMemoryStrategy implements ContextStrategy {
           );
           return { due: false };
         };
+        // nativeReview.compaction: how a window whose first round is over the ceiling is made to fit (window-compaction.ts);
+        // null where nothing makes it fit, or it is not needed. One that cannot be made to fit is refused before anything is sent.
+        let room: WindowRoom | null = null;
+        const shortens = cfg.compaction?.mode === 'model' && wholeOnly && v1Opening && !cfg.pilotItinerary;
+        const roomUnder = (ceilingTokens: number): WindowRoom | null => {
+          if (!shortens) return null;
+          const units = (view ?? this.planV1PressureView(ctx, gate, gate.activeMessages.at(-1)!.sequence))?.units;
+          if (!units) return null;
+          const noteTokens = Math.max(COMPACTION_NOTE_RESERVE_TOKENS, cfg.compaction!.summaryMaxTokens);
+          const ask = windowCompactionAsk({ fromSequence: units[0]!.startSeq, throughSequence: units.at(-1)!.endSeq, later: true, noteTokens,
+            ...(timelineContext !== undefined ? { context: timelineContext } : {}) }, this.coordinator.reviewPrompts);
+          return windowRoomFor({
+            units, ceilingTokens, startTokens, spareTokens: lookupReserveTokens, noteTokens,
+            besideTokens: prefixTokens - units.reduce((sum, unit) => sum + unit.tokens, 0) + this.v1NoteTokens(ask) + outputReserveTokens,
+          });
+        };
         let trigger: NonNullable<NativeReviewAssessment['trigger']> = forced ? 'manual' : 'pressure';
         let autoStart: ReviewStartReason | undefined;
         if (!view) {
@@ -4159,7 +4200,8 @@ export class BundleMemoryStrategy implements ContextStrategy {
               trigger = 'idle';
             }
           }
-          if (startTokens > ceiling.ceilingTokens) {
+          if (startTokens > ceiling.ceilingTokens) room = roomUnder(ceiling.ceilingTokens);
+          if (startTokens > ceiling.ceilingTokens && !room) {
             // The whole window no longer fits a first round: review the leading
             // complete units that do, rather than nothing.
             const smaller = wholeOnly || cfg.pilotItinerary || openings >= NATIVE_SOURCE_MAX_OPENINGS
@@ -4172,7 +4214,7 @@ export class BundleMemoryStrategy implements ContextStrategy {
           if ((autoStart === 'idle-window-fill' || autoStart === 'idle-cache-ttl' || autoStart === 'idle-quiet')) {
             // An idle start is optional: it begins only with room for a lookup (defaultLookupReserveTokens),
             // so that the pass is not stopped by its ceiling before it could read anything.
-            if (fullTokens > ceiling.ceilingTokens) {
+            if (room ? room.spareTokens < lookupReserveTokens : fullTokens > ceiling.ceilingTokens) {
               // No alert: the context start still reviews this window when it
               // fills. The same assessment key is not assessed again.
               record({ due: false, reason: 'idle-lookup-room', ...figures });
@@ -4187,9 +4229,10 @@ export class BundleMemoryStrategy implements ContextStrategy {
             // The window through B as the last ordinary request held it
             // (its reviewed leading units stay as context), or nothing: a
             // first round over the ceiling is refused, never cut down to
-            // fit. Later rounds are measured one by one against the same
-            // ceiling (round-exceeds-ceiling), as in any pass.
-            if (startTokens > ceiling.ceilingTokens) return refuseStart();
+            // fit, unless notes of its oldest parts make it fit. Later rounds
+            // are measured one by one against the same ceiling
+            // (round-exceeds-ceiling), as in any pass.
+            if (startTokens > ceiling.ceilingTokens && !(room = roomUnder(ceiling.ceilingTokens))) return refuseStart();
           } else {
             const last = view.count <= 1 || openings >= NATIVE_SOURCE_MAX_OPENINGS;
             if (fullTokens > ceiling.ceilingTokens && !(last && startTokens <= ceiling.ceilingTokens)) {
@@ -4209,7 +4252,17 @@ export class BundleMemoryStrategy implements ContextStrategy {
           }
         }
         const pilotSend = this.pilotReviewSend;
-        record({ due: true, reason: 'due', trigger, ...figures });
+        record({ due: true, reason: 'due', trigger, ...figures, ...(room ? { windowCompaction: true } : {}) });
+        const turnsBeside = snapshot
+          ? {
+              snapshot: true as const,
+              ...(besideRounds
+                ? { deferredRound: (reason: PrivateRoundDeferralReason) => this.v1BesideDeferred(besideWait, reason) }
+                : { beforeRound: () => this.v1SnapshotQuiet() }),
+            }
+          : {};
+        // What the provider counted beyond the estimate of this window is not known to leave with a part of it.
+        const beyondEstimate = shortens ? Math.max(0, prefixTokens - estimateNativeRequestTokens(prefix, ctx.messageStore)) : 0;
         handedOut = true;
         return {
           due: true,
@@ -4233,12 +4286,15 @@ export class BundleMemoryStrategy implements ContextStrategy {
             branch: { name: this.branch!, ...(typeof branchId === 'string' ? { id: branchId } : {}) },
             fence,
             ...(fenceThrough !== undefined ? { fenceThrough } : {}),
-            ...(snapshot
+            ...turnsBeside,
+            ...(shortens
               ? {
-                  snapshot: true as const,
-                  ...(besideRounds
-                    ? { deferredRound: (reason) => this.v1BesideDeferred(besideWait, reason) }
-                    : { beforeRound: () => this.v1SnapshotQuiet() }),
+                  shorten: this.windowShortening({
+                    needed: room !== null, roomUnder, ceiling, prefixTokens, open, openOption: besideOption, turnsBeside, outputReserveTokens, timelineContext,
+                    measure: (request) => measureRequest(request).tokens + beyondEstimate,
+                    branch: { name: this.branch!, ...(typeof branchId === 'string' ? { id: branchId } : {}) },
+                    counted: pressureView, ...(held ? { hold: held.signal } : {}),
+                  }),
                 }
               : {}),
             ...(openedFingerprint !== undefined ? { openedFingerprint } : {}),
@@ -4309,6 +4365,147 @@ export class BundleMemoryStrategy implements ContextStrategy {
   }
 
   /**
+   * nativeReview.compaction over the window itself (window-compaction.ts), as the pass runs it before its first round.
+   * Every request is the resident's own request over a bounded source, assembled like the first one and measured before
+   * it is sent: a part with the words that ask for its note, then the Review over the notes and the rest. So a part is
+   * read as it is stored, and the same proof that credits a Review (proveOfferedBoundary) shows that all of it was
+   * offered. The hold of the first opening stands for them all; nothing goes out once it has ended. The pass goes on under
+   * the ceiling the parts were planned for.
+   */
+  private windowShortening(input: {
+    needed: boolean;
+    /** The room of the window under a ceiling, or null where no parts make it fit. */
+    roomUnder: (ceilingTokens: number) => WindowRoom | null;
+    ceiling: NativeReviewPassOptions['ceiling'];
+    prefixTokens: number;
+    open: NonNullable<BundleMemoryCoordinator['privateMainRoundOpener']>;
+    openOption: PrivateMainRoundOptions | undefined;
+    turnsBeside: Pick<NativeReviewPassOptions, 'snapshot' | 'beforeRound' | 'deferredRound'>;
+    outputReserveTokens: number;
+    timelineContext: string | undefined;
+    measure: RequestTokenEstimator;
+    branch: { name: string; id?: string };
+    /** A pressure episode counts the rounds handed to transport. */
+    counted: boolean;
+    hold?: AbortSignal;
+  }): NonNullable<NativeReviewPassOptions['shorten']> {
+    const { measure, hold, turnsBeside: { snapshot, beforeRound, deferredRound } } = input;
+    const p = this.coordinator.reviewPrompts;
+    type Refused = { ok: false; failure: MemoryReviewFailure };
+    const failed = (detail: string, more: Partial<MemoryReviewFailure> = {}): Refused => ({ ok: false, failure: {
+      ok: false, reason: `The window is too long for one Memory Review request and could not be shortened (${detail}); nothing written or credited`,
+      nativeFailureCode: 'window-compaction-failed', nativeFailureDetail: detail, ...more,
+    } });
+    const run: NonNullable<NativeReviewPassOptions['shorten']>['run'] = async (reviewable, opening, check, refusedTokens) => {
+      // A provider that refused the request as too long did not say what fits: the window it declares for the model, where
+      // that is less, else the first step context-manager's own chain takes after such a refusal.
+      const known = knownModelWindowTokens(this.model) ?? Infinity;
+      const ceilingTokens = refusedTokens === undefined ? input.ceiling.ceilingTokens
+        : known < refusedTokens ? known : Math.floor(refusedTokens * REFUSED_WINDOW_SHARE);
+      const planned = input.roomUnder(ceilingTokens);
+      if (!planned) return null;
+      const { units } = planned;
+      // The start was planned with a reserve for the Review's opening message; here it stands.
+      const startTokens = input.prefixTokens + this.nativeRequestEstimator({ messages: [opening] }) + input.outputReserveTokens;
+      const room = startTokens > planned.startTokens ? windowRoomFor({ ...planned, startTokens }) ?? planned : planned;
+      const stopped = (): Refused | null => {
+        const gate = check();
+        return gate.ok ? null : { ok: false, failure: {
+          ok: false, reason: gate.reason ?? 'Memory Review became stale while its window was shortened', nativeFailureCode: 'revalidation-refused',
+          ...(gate.code ? { nativeFailureDetail: gate.code, revalidationCode: gate.code } : {}), ...(gate.withdrawn ? { withdrawn: true } : {}),
+        } };
+      };
+      const assembled = async (parts: readonly CompactedPart[], from: number, to: number) => {
+        // The framework assembles no request while an ordinary turn is alive.
+        if (snapshot) await this.v1SnapshotQuiet();
+        const stop = stopped();
+        if (stop) return stop;
+        const readOut: { read?: CompileRead } = {};
+        const opened = await this.openNativeRound(input.open, {
+          startSequence: units[from]!.startSeq, endSequence: units[to - 1]!.endSeq, notes: parts.map((part) => part.note),
+        }, input.openOption, readOut);
+        if (!opened.ok) return failed('shared-round-declined', { withdrawn: true });
+        const openedFingerprint = nativeOpeningFingerprint(opened.base.messages, opened.compiled);
+        const sendRound: NativeReviewPassOptions['sendRound'] = (tail, consume) => {
+          if (hold?.aborted) return Promise.reject(new Error('the hold on ordinary starts has ended'));
+          if (input.counted) this.v1PressureRoundsSent++;
+          return opened.send(tail, (stream) => untilAborted(consume(stream), hold, 'the hold on ordinary starts has ended'));
+        };
+        return { ok: true as const, notes: parts.map((part) => part.note), native: {
+          prefix: opened.base, sendRound, estimateRequestTokens: measure,
+          ...(opened.compiled ? { compiled: opened.compiled } : {}),
+          ...(openedFingerprint !== undefined ? { openedFingerprint } : {}),
+          ...(readOut.read ? { compileRead: readOut.read } : {}),
+        } };
+      };
+      type Assembled = Extract<Awaited<ReturnType<typeof assembled>>, { ok: true }>;
+      const answered = async (sendRound: NativeReviewPassOptions['sendRound'], message: NormalizedMessage) => {
+        for (;;) {
+          await beforeRound?.();
+          const stop = stopped();
+          if (stop) return stop;
+          try {
+            return { ok: true as const, result: await sendRound([message], (stream) => consumePrivateRound(stream, 'native-review window compaction')) };
+          } catch (err) {
+            const deferral = deferredRound ? privateRoundDeferral(err) : null;
+            if (deferral && await deferredRound!(deferral)) continue;
+            if (err instanceof CompressionWithdrawn) return failed('withdrawn', { withdrawn: true, withdrawnError: err });
+            const cause = privateRoundFailureCause(err);
+            return failed(privateRoundFailureStage(err), cause !== undefined ? { nativeFailureCause: cause } : {});
+          }
+        }
+      };
+      const done = await compactWindow<Assembled, MemoryReviewFailure>(room, {
+        compact: async (parts, from, to) => {
+          const fromSequence = units[from]!.startSeq;
+          const throughSequence = units[to - 1]!.endSeq;
+          const request = await assembled(parts, from, to);
+          if (!request.ok) return request;
+          const { prefix, sendRound, ...compile } = request.native;
+          const message: NormalizedMessage = { participant: NATIVE_REVIEW_HOST_PARTICIPANT, content: [{ type: 'text', text: windowCompactionAsk({
+            fromSequence, throughSequence, later: parts.length > 0, noteTokens: room.noteTokens,
+            ...(input.timelineContext !== undefined ? { context: input.timelineContext } : {}),
+          }, p) }] };
+          const tokens = measure({ ...prefix, messages: [...prefix.messages, message] });
+          if (tokens + input.outputReserveTokens > room.ceilingTokens) return failed(WINDOW_OVER_CEILING);
+          const answer = await answered(sendRound, message);
+          if (!answer.ok) return answer;
+          if (answer.result.kind !== 'response') return failed('tool-call');
+          const own = this.coordinator.getAgentName();
+          const eligible = reviewable.filter((row) => row.sequence >= fromSequence && row.sequence <= throughSequence);
+          const proof = proveCompactedBoundary({
+            base: prefix.messages, fidelity: admitErrorMarks(answer.result.fidelity, [...prefix.messages, message]), eligible, branch: input.branch,
+            compiled: compile.compiled,
+            ...(compile.openedFingerprint !== undefined ? { openedFingerprint: compile.openedFingerprint } : {}),
+            ...(compile.compileRead !== undefined ? { compileRead: compile.compileRead } : {}),
+            ...(own.length > 0 && prefix.assistantParticipant === own ? { ownParticipant: own } : {}),
+          }, request.notes);
+          if (proof.stop || proof.provedCount !== eligible.length) return failed(proof.stop?.code ?? 'not-carried');
+          const summary = answer.result.content.flatMap((block) => (block.type === 'text' ? [block.text] : [])).join('\n').trim();
+          if (summary === '') return failed('no-text');
+          const note = windowCompactionNote(fromSequence, throughSequence, summary, p);
+          const noteTokens = this.v1NoteTokens(note);
+          console.log(`[bundle-memory] the window is over the Review ceiling (${room.ceilingTokens} tokens): sequences ` +
+            `${fromSequence}-${throughSequence} were read whole (~${tokens} tokens with the request) and stand in the Review as a summary (~${noteTokens})`);
+          return { ok: true, part: { fromSequence, throughSequence, note }, tokens: noteTokens };
+        },
+        assemble: async (parts, from) => {
+          const request = await assembled(parts, from, units.length);
+          return request.ok
+            ? { ok: true, review: request, startTokens: input.outputReserveTokens +
+              measure({ ...request.native.prefix, messages: [...request.native.prefix.messages, opening] }) }
+            : request;
+        },
+        tooLong: () => failed(WINDOW_OVER_CEILING).failure,
+      });
+      return done.ok
+        ? { ok: true, native: { ...done.review.native, ceiling: { ...input.ceiling, ceilingTokens }, compacted: { notes: done.review.notes, throughSequence: done.parts.at(-1)!.throughSequence } } }
+        : done;
+    };
+    return { needed: input.needed, run };
+  }
+
+  /**
    * One local assembly of the native request, as its own operation
    * (coordinator.withReviewAssembly): the pack gathered inside it is the
    * active generation's and leaves an ordinary turn's gather alone; over a
@@ -4323,11 +4520,12 @@ export class BundleMemoryStrategy implements ContextStrategy {
    */
   private async openNativeRound(
     open: NonNullable<BundleMemoryCoordinator['privateMainRoundOpener']>,
-    view: Pick<NativeSourceView, 'startSequence' | 'endSequence'> | null,
+    view: ReviewAssemblySource | null,
     options?: PrivateMainRoundOptions,
     readOut?: { read?: CompileRead },
   ): ReturnType<NonNullable<BundleMemoryCoordinator['privateMainRoundOpener']>> {
-    const source = view ? { startSequence: view.startSequence, endSequence: view.endSequence } : null;
+    const source = view
+      ? { startSequence: view.startSequence, endSequence: view.endSequence, ...(view.notes ? { notes: view.notes } : {}) } : null;
     return this.coordinator.withReviewAssembly(source, async (scope) => {
       const opening = await (options ? open(options) : open());
       if (source && opening.ok && scope.selects === 0) {
@@ -7565,11 +7763,6 @@ export class BundleMemoryStrategy implements ContextStrategy {
       return 'start-exceeds-ceiling';
     }
     // A held turn ends the round in flight: the framework cancels the stream of a consumer that has ended.
-    const cancelled = <T>(answer: Promise<T>): Promise<T> => Promise.race([answer, new Promise<never>((_, reject) => {
-      const end = () => reject(new Error('Memory Review withdrawn: a held turn has priority'));
-      if (ended.aborted) end();
-      else ended.addEventListener('abort', end, { once: true });
-    })]);
     const { complete } = opening;
     const compaction = this.nativeFoldFor(cfg, !complete ? opening
       : { ...opening, complete: (request, options) => complete.call(opening, request, { ...options, signal: ended }) }, prefix, configuredLimitTokens);
@@ -7578,7 +7771,7 @@ export class BundleMemoryStrategy implements ContextStrategy {
     const record = this.v1OpenIdleRecord();
     return {
       prefix,
-      sendRound: (tail, consume) => opening.send(tail, (stream) => cancelled(consume(stream))),
+      sendRound: (tail, consume) => opening.send(tail, (stream) => untilAborted(consume(stream), ended, 'Memory Review withdrawn: a held turn has priority')),
       ...(compaction ? { compaction } : {}),
       ceiling,
       outputReserveTokens,
@@ -7871,7 +8064,7 @@ export class BundleMemoryStrategy implements ContextStrategy {
     const rows = all.filter((row) => row.sequence >= gap.fromSequence && row.sequence <= gap.throughSequence);
     if (rows.length === 0) return finish('rows-missing');
     const estimateTokens = (row: StoredMessage) => ctx.messageStore.estimateTokens(row);
-    const { source, allowance } = this.v1LateSource({
+    const input: LateTranscriptInput = {
       ordinal: gap.ordinal,
       fromSequence: gap.fromSequence,
       throughSequence: gap.throughSequence,
@@ -7887,11 +8080,16 @@ export class BundleMemoryStrategy implements ContextStrategy {
         .map((entry) => ({ ordinal: entry.ordinal, fromAt: entry.fromAt, throughAt: entry.throughAt, handoff: entry.handoff })),
       estimateTokens,
       prompts: this.coordinator.reviewPrompts,
-    }, recovery ? ceilingTokens : null);
-    if (!source.ok) return finish('source-too-large');
+    };
+    const { source, allowance } = this.v1LateSource(input, recovery ? ceilingTokens : null);
+    // nativeReview.compaction, where the shortened source is too long, or could not be read on to the end of what was said.
+    const room = this.v1LateRoom(input, ceilingTokens);
+    if (!source.ok && !room) return finish('source-too-large');
+    const readable = source.ok && (!room ||
+      source.cuts.reduce((sum, cut) => sum + (cut.stretch && cut.kind !== 'result' ? cut.to - cut.from : 0), 0) <= allowance);
     // gap-review-5: what this pass may read on of its own source, and what of it stands unread at the end.
     // It reads on no more than its source left free under the source's own bound.
-    const sourceReader = new LateSourceReader(source.cuts, { pageChars: allowance, totalChars: allowance });
+    let sourceReader = new LateSourceReader(source.ok ? source.cuts : [], { pageChars: allowance, totalChars: allowance });
 
     const abort = new AbortController();
     const gate = this.besideGate('late Review', abort.signal);
@@ -7899,14 +8097,15 @@ export class BundleMemoryStrategy implements ContextStrategy {
     // nativeReview.compaction: the pass folds its own later rounds by its own route, under the same ceiling and gate.
     const settings = this.config.nativeReview.compaction;
     const compactor = this.coordinator.privateTailCompactor;
+    const complete = lateFoldComplete({
+      membrane, signal: abort.signal, ceilingTokens, estimateRequestTokens: this.nativeRequestEstimator, proceed: () => gate(true).ok,
+    });
     const compaction = settings && compactor ? privateTailFold({
       settings,
       compactor,
       pass: {
         base: { messages: [], assistantParticipant: LATE_REVIEW_ASSISTANT_PARTICIPANT, config: { model, maxTokens: V1_LATE_MAX_TOKENS } },
-        complete: lateFoldComplete({
-          membrane, signal: abort.signal, ceilingTokens, estimateRequestTokens: this.nativeRequestEstimator, proceed: () => gate(true).ok,
-        }),
+        complete,
       },
       roundParticipant: LATE_REVIEW_ASSISTANT_PARTICIPANT,
       noteParticipant: NATIVE_REVIEW_HOST_PARTICIPANT,
@@ -7933,7 +8132,7 @@ export class BundleMemoryStrategy implements ContextStrategy {
     this.activeReviewHold = null;
     this.activeReviewYields = true;
     this.coordinator.setReviewInFlight(true);
-    const run: Promise<MemoryReviewOutcome | MemoryReviewFailure> = runMemoryReview(this.coordinator, {
+    const reviewOver = (transcript: string): Promise<MemoryReviewOutcome | MemoryReviewFailure> => runMemoryReview(this.coordinator, {
       messages: rows,
       reviewedThroughSequence: this.state.reviewedThroughSequence,
       anchor: this.state.anchor,
@@ -7952,7 +8151,7 @@ export class BundleMemoryStrategy implements ContextStrategy {
       } },
       lateSource: sourceReader,
       late: {
-        transcript: source.text, maxTokens: V1_LATE_MAX_TOKENS, signal: abort.signal,
+        transcript, maxTokens: V1_LATE_MAX_TOKENS, signal: abort.signal,
         ceilingTokens,
         outputReserveTokens: effectiveNativeOutputReserveTokens(this.config.nativeReview.outputReserveTokens, V1_LATE_MAX_TOKENS),
         estimateRequestTokens: this.nativeRequestEstimator,
@@ -7966,7 +8165,22 @@ export class BundleMemoryStrategy implements ContextStrategy {
       ...(this.config.nativeReview.v1TimelineFiles && !this.v1TimelineOff
         ? { timelineFile: { session: this.v1TimelineSession() + (parts.length > 0 ? `#${parts.length}` : ''), branch: this.branch ?? '',
           nothingNew } } : {}),
-    }).then((outcome): MemoryReviewOutcome | MemoryReviewFailure => {
+    });
+    /** The counts of a source whose oldest parts stand in it as notes: nothing of the stretch is cut. */
+    let lateStats: LateTranscriptStats | undefined;
+    const review = async (): Promise<MemoryReviewOutcome | MemoryReviewFailure> => {
+      if (source.ok && readable) {
+        const whole = await reviewOver(source.text);
+        // Its first request is over the ceiling, and nothing was sent.
+        if (!room || whole.ok || whole.lateFailureCode !== 'late-source-over-ceiling') return whole;
+      }
+      const shortened = await this.shortenLateSource(input, room!, model, complete, abort.signal);
+      if (!shortened.ok) return shortened.failure;
+      lateStats = renderLateRows(rows, LATE_TRANSCRIPT_UNCUT).stats;
+      sourceReader = new LateSourceReader(shortened.source.cuts, { pageChars: LATE_SOURCE_TOTAL_CHARS, totalChars: LATE_SOURCE_TOTAL_CHARS });
+      return reviewOver(shortened.source.text);
+    };
+    const run: Promise<MemoryReviewOutcome | MemoryReviewFailure> = review().then((outcome): MemoryReviewOutcome | MemoryReviewFailure => {
       corrected = outcome.lateCorrection;
       if (!outcome.ok) {
         // Every write of this pass is known not to have landed: the gap can be taken again.
@@ -8020,7 +8234,7 @@ export class BundleMemoryStrategy implements ContextStrategy {
         finish('withdrawn', check.code ?? 'stale', true);
         return { ok: false, reason: check.reason ?? 'stale late pass', withdrawn: true };
       }
-      const stats = source.stats;
+      const stats = lateStats ?? (source as Extract<LateTranscript, { ok: true }>).stats;
       // gap-review-5, the Host's own fact, whatever the Review said: a cut text of what was said in the
       // stretch (a message text or a call input) that it did not read to its end leaves the gap open.
       const unread = sourceReader.unread();
@@ -8136,6 +8350,107 @@ export class BundleMemoryStrategy implements ContextStrategy {
     const source = buildLateTranscript(input);
     const total = recovery ? LATE_TRANSCRIPT_MAX_CHARS : undefined;
     return { source, allowance: source.ok ? lateSourceAllowance(source.text.length, undefined, total) : 0 };
+  }
+
+  /**
+   * nativeReview.compaction for a Gap Review: the room of its stretch as window-compaction.ts plans it, or null where no
+   * parts make the stretch fit. The Host's own lines of the request are not made yet (V1_RECOVERY_PROTOCOL_TOKENS stands
+   * for them); every request is measured whole before it is sent.
+   */
+  private v1LateRoom(input: LateTranscriptInput, ceilingTokens: number): WindowRoom | null {
+    const cfg = this.config.nativeReview;
+    if (cfg.compaction?.mode !== 'model') return null;
+    const units = buildAtomicUnits(input.rows, (row) => this.v1NoteTokens(renderLateRows([row], LATE_TRANSCRIPT_UNCUT).lines.join('\n')),
+      undefined, { closeUnanswered: true });
+    const noteTokens = Math.max(COMPACTION_NOTE_RESERVE_TOKENS, cfg.compaction.summaryMaxTokens);
+    return windowRoomFor({
+      units, ceilingTokens, noteTokens, spareTokens: cfg.lookupReserveTokens,
+      startTokens: this.v1LateStartTokens(buildLateTranscript({ ...input, compacted: { notes: [], from: input.fromSequence }, maxChars: Number.MAX_SAFE_INTEGER })),
+      besideTokens: this.nativeRequestEstimator({ system: this.coordinator.pack(),
+        messages: [this.v1LateAsk(input, [], [], input.fromSequence, input.throughSequence, noteTokens)] }) + this.v1LateOutputReserve(),
+    });
+  }
+
+  private v1LateOutputReserve(): number {
+    return effectiveNativeOutputReserveTokens(this.config.nativeReview.outputReserveTokens, V1_LATE_MAX_TOKENS);
+  }
+
+  /** What a Gap Review's first request over `source` takes, the reply included. */
+  private v1LateStartTokens(source: LateTranscript): number {
+    return this.nativeRequestEstimator({ system: this.coordinator.pack(), messages: [] }) + (source.ok ? this.v1NoteTokens(source.text) : 0) +
+      this.v1LateOutputReserve() + V1_RECOVERY_PROTOCOL_TOKENS;
+  }
+
+  /** The request for the note of `rows`, as one message: what precedes the stretch, the notes before them, the rows uncut, the ask. */
+  private v1LateAsk(
+    input: LateTranscriptInput, rows: readonly StoredMessage[], notes: readonly string[], fromSequence: Sequence, throughSequence: Sequence, noteTokens: number,
+  ): NormalizedMessage {
+    const p = this.coordinator.reviewPrompts;
+    const text = [
+      ...(input.preceding !== undefined ? [input.preceding] : []),
+      p.text('lateTranscript.howToRead'),
+      ...notes,
+      renderLateRows(rows, LATE_TRANSCRIPT_UNCUT).lines.join('\n'),
+      windowCompactionAsk({ fromSequence, throughSequence, later: notes.length > 0, noteTokens }, p),
+    ].join('\n\n');
+    return { participant: NATIVE_REVIEW_HOST_PARTICIPANT, content: [{ type: 'text', text }] };
+  }
+
+  /**
+   * The source of a Gap Review whose oldest parts stand in it as notes (window-compaction.ts), by the pass's own route.
+   * Each part goes to the model as the Host renders the stretch, uncut; `complete` sends no request over the ceiling.
+   */
+  private async shortenLateSource(
+    input: LateTranscriptInput, room: WindowRoom, model: string,
+    complete: (request: NormalizedRequest) => Promise<NormalizedResponse>, signal: AbortSignal,
+  ): Promise<{ ok: true; source: Extract<LateTranscript, { ok: true }> } | { ok: false; failure: MemoryReviewFailure }> {
+    const p = this.coordinator.reviewPrompts;
+    const { units, noteTokens } = room;
+    const failed = (detail: string): { ok: false; failure: MemoryReviewFailure } => ({ ok: false, failure: {
+      ok: false, reason: `The stretch is too long for one Gap Review request and could not be shortened (${detail}); nothing written or credited`,
+      lateFailureCode: `late-window-compaction-${detail}`,
+    } });
+    const over = (notes: readonly string[], from: number): LateTranscript => buildLateTranscript({
+      ...input, compacted: { notes, from: units[from]!.startSeq }, maxChars: Number.MAX_SAFE_INTEGER });
+    // Uncut, the whole stretch may fit where its shortened form could not be read to its end.
+    const whole = room.startTokens <= room.ceilingTokens ? over([], 0) : null;
+    if (whole?.ok) return { ok: true, source: whole };
+    const done = await compactWindow<Extract<LateTranscript, { ok: true }>, MemoryReviewFailure>(room, {
+      compact: async (parts, from, to) => {
+        const fromSequence = units[from]!.startSeq;
+        const throughSequence = units[to - 1]!.endSeq;
+        const rows = input.rows.filter((row) => row.sequence >= fromSequence && row.sequence <= throughSequence);
+        let reply: NormalizedResponse;
+        try {
+          reply = await complete({
+            messages: [this.v1LateAsk(input, rows, parts.map((part) => part.note), fromSequence, throughSequence, noteTokens)],
+            system: this.coordinator.pack(), assistantParticipant: LATE_REVIEW_ASSISTANT_PARTICIPANT,
+            config: { model, maxTokens: V1_LATE_MAX_TOKENS },
+          });
+        } catch (err) {
+          if (signal.aborted || (err as Error).name === 'AbortError') {
+            return { ok: false, failure: { ok: false, reason: 'late Memory Review withdrawn while its source was shortened', withdrawn: true, revalidationCode: 'ordinary-priority' } };
+          }
+          if ((err as { type?: unknown }).type === 'context_length') return failed(WINDOW_OVER_CEILING);
+          return { ok: false, failure: { ok: false, reason: 'the request for a summary of the stretch failed', revalidationCode: 'late-request-failed' } };
+        }
+        // Only a whole answer stands for the rows.
+        if (reply.stopReason !== 'end_turn') return failed(reply.stopReason === 'tool_use' ? 'tool-call' : 'not-finished');
+        const summary = reply.content.flatMap((block) => (block.type === 'text' ? [block.text] : [])).join('\n').trim();
+        if (summary === '') return failed('no-text');
+        const note = windowCompactionNote(fromSequence, throughSequence, summary, p);
+        const tokens = this.v1NoteTokens(note);
+        console.log(`[bundle-memory] the stretch is over the ceiling of its Gap Review (${room.ceilingTokens} tokens): sequences ` +
+          `${fromSequence}-${throughSequence} were read uncut and stand in it as a summary (~${tokens} tokens)`);
+        return { ok: true, part: { fromSequence, throughSequence, note }, tokens };
+      },
+      assemble: async (parts, from) => {
+        const source = over(parts.map((part) => part.note), from);
+        return source.ok ? { ok: true, review: source, startTokens: this.v1LateStartTokens(source) } : failed(WINDOW_OVER_CEILING);
+      },
+      tooLong: () => failed(WINDOW_OVER_CEILING).failure,
+    });
+    return done.ok ? { ok: true, source: done.review } : done;
   }
 
   /** The gap that ends at `through` is no longer held as one whose Gap Review sent a write. */
@@ -8409,9 +8724,11 @@ export class BundleMemoryStrategy implements ContextStrategy {
     if (assembly?.source) {
       const view = assembly.source;
       assembly.selects++;
-      return this.toEntries(
+      const notes = (view.notes ?? []).map((note, index): ContextEntry => ({ index, participant: 'user', content: [{ type: 'text', text: note }] }));
+      const rows = this.toEntries(
         activeMessages.filter((m) => m.sequence >= view.startSequence && m.sequence <= view.endSequence),
       );
+      return [...notes, ...rows.map((entry) => ({ ...entry, index: entry.index + notes.length }))];
     }
 
     if (this.activeReviewPromise && !dryRun && this.activeReviewMode === 'native' && this.activeReviewV1 &&

@@ -54,7 +54,7 @@ export const OKFY_WRITE_REFUSAL_DETAILS = [
  */
 const CATEGORIES = [
   // review-runner.ts NativeReviewFailureCode (with NativeReviewRoundRefusal codes)
-  'completion-unproven', 'answer-shape-refused', 'input-accounting-refused', 'round-failed', 'tool-refused',
+  'completion-unproven', 'answer-shape-refused', 'input-accounting-refused', 'round-failed', 'window-compaction-failed', 'tool-refused',
   'dna-unavailable', 'invalid-decision', 'reply-empty', 'itinerary-decision-refused', 'lookup-limit',
   'lookup-unavailable', 'lookup-failed', 'lookup-repeated', 'revalidation-refused', 'candidate-search-required', 'plan-scope-refused',
   'plan-read-context-unproven', 'plan-search-required', 'plan-target-unread', 'plan-target-truncated',
@@ -79,6 +79,8 @@ const DETAILS = [
   'base-invalid', 'lookup-empty', 'unclassified',
   // reply-empty
   'no-text', 'thinking-only',
+  // window-compaction-failed (window-compaction.ts); its other details are those of the round and the proof
+  'over-ceiling', 'tool-call',
   // dna-unavailable
   'missing', 'link', 'layout', 'empty', 'hash-mismatch', 'unreadable',
   // PlanScopeRefusalDetail, create checks

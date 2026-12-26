@@ -217,13 +217,16 @@ export interface BundleRuntimeHooks {
   privateTailCompactor?: PrivateTailCompactor | null;
 }
 
+/** `notes`: what stands for the window's messages before the span (window-compaction.ts), each a message of its own before it. */
+export interface ReviewAssemblySource { readonly startSequence: Sequence; readonly endSequence: Sequence; readonly notes?: readonly string[] }
+
 /**
  * One native Review request assembly (BundleMemoryCoordinator.withReviewAssembly).
  * `source`: the bounded stored span its dry-run select is served, or null
  * when the request is the whole active window as ordinarily selected.
  */
 export interface ReviewAssemblyScope {
-  readonly source: { readonly startSequence: Sequence; readonly endSequence: Sequence } | null;
+  readonly source: ReviewAssemblySource | null;
   /** False once the assembly has settled: a scope is never used after its own operation. */
   open: boolean;
   /** Dry-run selects served the bounded source inside this assembly. */

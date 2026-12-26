@@ -9,7 +9,8 @@
  * - `missing`: none does. The window is not sent. `left` says what stands there instead; none of it is a record: a
  *   Review's summary (also inside a Timeline page the Host built from it), a recorded gap, or nothing.
  *
- * Nothing here cuts a text. A record that does not fit the Review ceiling stops the start (start-exceeds-ceiling).
+ * Nothing here cuts a text, and no summary of a window's parts (window-compaction.ts) takes in the record before it. A
+ * record that leaves no room for them under the Review ceiling stops the start (start-exceeds-ceiling).
  *
  * A missing record is recovered by the Host itself, whatever `v1GapReview` says: the stretches that stand between the
  * last complete record and the window are taken one at a time, oldest first (oldestOutstanding), each read whole with
