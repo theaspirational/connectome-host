@@ -2,8 +2,8 @@
  * nativeReview.compaction, for the conversation itself: a window whose Review does not fit one request, whole.
  *
  * A Review is sent the whole window. Only where that request is over the Review ceiling, its oldest part is replaced by a
- * note the Review's own model writes from it; where that is not enough, the next part too, by a model that has the first
- * note before it. The newest part always stays word for word, and so does the Timeline record before the window. Nothing
+ * note the Review's own model writes from it; where that is not enough, the next part too, by a model that has the notes
+ * so far before it, and so on. The newest part always stays word for word, and so does the Timeline record before the window. Nothing
  * is cut inside a part: the model is given its messages as they are stored, and a part that does not fit a request of its
  * own is not asked for. Parts live only in the pass: nothing here is stored, and a restart begins the pass anew.
  *
@@ -15,8 +15,6 @@ import type { Sequence } from '@animalabs/context-manager';
 import { proveOfferedBoundary, type NativeExposureProof } from './native-review.js';
 import { DEFAULT_REVIEW_PROMPTS, type ReviewPrompts } from './review-prompts.js';
 
-/** How many parts of a window may become notes. */
-export const MAX_COMPACTED_PARTS = 2;
 /** No plan of parts fits, or the notes came out too long for one. */
 export const WINDOW_OVER_CEILING = 'over-ceiling';
 
@@ -46,26 +44,27 @@ const sum = (units: readonly WindowUnit[], from: number, to: number): number => 
 };
 
 /**
- * Where the next parts end (unit indexes, exclusive), from unit `from` on: the smallest part that makes the Review fit,
- * where one request can hold it; else the most one request holds, and a second part that does. Null: no such parts. The
- * last unit is never in one.
+ * Where the next parts end (unit indexes, exclusive), from unit `from` on: each part the most one request holds beside the
+ * notes before it, and the last one the smallest that makes the Review fit. Null: no such parts, because the last unit is
+ * never in one, a unit does not fit a request of its own, or the notes left it no room.
  */
-export function planWindowParts(room: WindowRoom, from = 0, parts = MAX_COMPACTED_PARTS): number[] | null {
-  const { units, ceilingTokens, besideTokens, noteTokens } = room;
+export function planWindowParts(room: WindowRoom, from = 0): number[] | null {
+  const { units, ceilingTokens, noteTokens } = room;
   const over = room.startTokens + room.spareTokens - ceilingTokens;
-  const endOf = (free: number): number | null => {
-    for (let to = from + 1; to < units.length; to++) if (sum(units, from, to) >= free) return to;
-    return null;
-  };
-  const one = endOf(over + noteTokens);
-  if (one === null) return null;
-  if (besideTokens + sum(units, from, one) <= ceilingTokens) return [one];
-  if (parts < 2) return null;
-  let first = from;
-  while (first < one && besideTokens + sum(units, from, first + 1) <= ceilingTokens) first++;
-  const two = endOf(over + 2 * noteTokens);
-  if (first === from || two === null || besideTokens + noteTokens + sum(units, first, two) > ceilingTokens) return null;
-  return [first, two];
+  const ends: number[] = [];
+  for (let at = from; ;) {
+    const beside = room.besideTokens + ends.length * noteTokens;
+    const free = over + (ends.length + 1) * noteTokens;
+    let last = at + 1;
+    while (last < units.length && sum(units, from, last) < free) last++;
+    if (last >= units.length) return null;
+    if (beside + sum(units, at, last) <= ceilingTokens) return [...ends, last];
+    let end = at;
+    while (beside + sum(units, at, end + 1) <= ceilingTokens) end++;
+    if (end === at) return null;
+    ends.push(end);
+    at = end;
+  }
 }
 
 /** The room with as much of its spare as the parts can leave free, or null where no parts make the Review fit. */
@@ -76,7 +75,7 @@ export function windowRoomFor(room: WindowRoom): WindowRoom | null {
 type Step<T, F> = ({ ok: true } & T) | { ok: false; failure: F };
 
 /**
- * The two steps: the note of the first part, then, where the Review measured over it is still too long, of the second.
+ * The note of the first part, then, where the Review measured over it is still too long, of the next one, and so on.
  * `compact` asks for one note, given the parts before it; `assemble` builds the Review's request over the parts and the
  * messages from unit `from` on, and measures it with the reserves it cannot start without.
  */
@@ -88,9 +87,7 @@ export async function compactWindow<A, F>(room: WindowRoom, io: {
   const parts: CompactedPart[] = [];
   let now = room;
   let from = 0;
-  while (parts.length < MAX_COMPACTED_PARTS) {
-    const plan = planWindowParts(now, from, MAX_COMPACTED_PARTS - parts.length);
-    if (!plan) break;
+  for (let plan = planWindowParts(now, from); plan; plan = planWindowParts(now, from)) {
     const to = plan[0]!;
     const written = await io.compact(parts, from, to);
     if (!written.ok) return written;

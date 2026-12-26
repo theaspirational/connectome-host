@@ -41,12 +41,14 @@ describe('the parts of a window (planWindowParts)', () => {
     units: sizes.map((tokens, i) => ({ startSeq: i, endSeq: i, tokens })), ceilingTokens, spareTokens: 0, besideTokens: 20, noteTokens: 5,
     startTokens: 20 + sizes.reduce((a, b) => a + b, 0), ...over,
   });
-  test('the smallest first part that makes the Review fit; two only where one request cannot hold it; the last unit never', () => {
+  test('the smallest first part that makes the Review fit; more only where one request cannot hold it; the last unit never', () => {
     expect(planWindowParts(room([10, 10, 10, 10], 55))).toEqual([1]);
     expect(planWindowParts(room([10, 10, 10, 10], 50))).toEqual([2]);
     // 60 beside 20 is over 50: a part holds three units at most, and the rest must fit with both notes.
     expect(planWindowParts(room([10, 10, 10, 10, 10, 10], 50))).toEqual([3, 4]);
-    expect(planWindowParts(room([10, 10, 10, 10, 10, 10, 10, 10, 10], 50))).toBeNull();
+    expect(planWindowParts(room([10, 10, 10, 10, 10, 10, 10, 10, 10], 50))).toEqual([3, 5, 7, 8]);
+    // The notes themselves leave no room for one more unit.
+    expect(planWindowParts(room(Array(20).fill(10), 50))).toBeNull();
     expect(planWindowParts(room([10, 60], 50))).toBeNull();
     expect(planWindowParts(room([60, 10], 50))).toBeNull();
     expect(planWindowParts(room([80], 50))).toBeNull();
@@ -132,8 +134,23 @@ describe('a window too long for one Review request', () => {
     expect(h.inferenceErrors).toEqual([]);
   }, 60_000);
 
-  test('no parts could make it fit (a window of more than three requests, or one message larger than a request): nothing is sent, as before', async () => {
-    for (const [count, each, ceiling] of [[6, 10_500, 38_000], [1, 40_000, 45_000]] as const) {
+  test('a window of many requests: each part is read with every summary before it, and the Review holds them all', async () => {
+    const { h } = await scene(40_000);
+    await fill(h, 6, 10_500);
+    h.scripted.reviews.push(...Array.from({ length: 5 }, (_, i) => says(`SUMMARY-${i + 1}`)));
+    h.scripted.reviews.push(...Array.from({ length: 5 }, () => noChange(RECORD)));
+    expect(await review(h)).toMatchObject({ ok: true });
+    const parts = asks(h);
+    expect(parts.length).toBeGreaterThan(2);
+    expect([...parts, finals(h)[0]!].flatMap(seen)).toEqual([1, 2, 3, 4, 5, 6]);
+    [...parts, finals(h)[0]!].forEach((request, i) => {
+      for (let k = 1; k <= i; k++) expect(sentText(request)).toContain(`SUMMARY-${k}`);
+    });
+    within(h, 40_000);
+  }, 60_000);
+
+  test('no parts could make it fit (no room for one exchange, or one message larger than a request): nothing is sent, as before', async () => {
+    for (const [count, each, ceiling] of [[6, 10_500, 30_000], [1, 40_000, 45_000]] as const) {
       const { h } = await scene(ceiling);
       await fill(h, count, each);
       expect(await review(h)).toMatchObject({ ok: false });
