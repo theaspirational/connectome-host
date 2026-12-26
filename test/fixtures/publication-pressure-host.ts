@@ -29,7 +29,7 @@ const AGENT = 'Synthetic';
 export const FAILED = 'bundle-native-review-failed';
 export const page = (body: string) => `---\ntype: Memory\ntitle: Synthetic\ndescription: Synthetic.\n---\n${body}\n`;
 /** About 38k tokens each as a request: two of them are over the 70k admission of a 100k context limit, one is well inside. */
-export const long = (mark: string, chars = 110_000) => `${mark}: ` + 'the fictional team moved the weekly meeting to the north room. '.repeat(6_000).slice(0, chars);
+export const long = (mark: string, chars = 105_000) => `${mark}: ` + 'the fictional team moved the weekly meeting to the north room. '.repeat(6_000).slice(0, chars);
 
 export let root: string;
 export let bundle: string;
@@ -150,7 +150,7 @@ export async function boot(nativeReview: Record<string, unknown> = {}) {
   const fw = await AgentFramework.create({
     storePath: join(root, 'store'), membrane, maintenanceIntervalMs: 10, modules: [module, inbox],
     errorPolicy: { maxRetries: 0, onInferenceError: (e: Error) => { errors.push(e.message); return { retry: false as const }; } },
-    agents: [{ ...buildFrameworkAgentConfig(recipe, AGENT, 'gpt-5.4', strategy), contextBudgetTokens: 87_500, maxTokens: 4_000 }] });
+    agents: [{ ...buildFrameworkAgentConfig(recipe, AGENT, 'gpt-5.4', strategy), contextBudgetTokens: 87_500, maxTokens: 13_125 }] });
   const notices: Array<{ kind: string; message: string; data?: Record<string, unknown> }> = [];
   const sink = fw.notifyOps.bind(fw);
   fw.notifyOps = (kind, agent, message, data) => { notices.push({ kind, message, ...(data ? { data } : {}) }); sink(kind, agent, message, data); };

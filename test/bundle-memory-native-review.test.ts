@@ -95,7 +95,7 @@ import {
   V1_TIMELINE_PAGE_MAX_CHARS, V1_TIMELINE_PAGE_MAX_ENTRIES, V1_TIMELINE_TOOL, readV1Timeline, type V1TimelineReadSource,
 } from '../extensions/bundle-memory/timeline-read.js';
 import {
-  V1_CARRY_TURNS_MAX_FRACTION, V1_CARRY_TURNS_MAX_PERCENT, DEFAULT_V1_PRESSURE_HOLD_PERCENT, DEFAULT_V1_PRESSURE_START_PERCENT, v1StartTokens,
+  V1_CARRY_TURNS_MAX_FRACTION, V1_CARRY_TURNS_MAX_PERCENT, DEFAULT_V1_PRESSURE_START_PERCENT, v1StartTokens,
   v1OrdinaryAdmissionCap,
 } from '../extensions/bundle-memory/types.js';
 import { runMemoryReviewHoldCli } from '../extensions/bundle-memory/scripts/memory-review-hold.js';
@@ -372,10 +372,12 @@ const unmarked = (v: unknown): unknown => JSON.parse(JSON.stringify(v, (k, x) =>
 const json = (v: unknown): CompleteReply => () => text(JSON.stringify(v));
 
 /** ~34.5k tokens: answered first, under the cap with system and tools (~42k). */
-/** The configured limit whose admission cap (80%) is 70_000 tokens. */
+/** The configured limit whose hold is 70_000 tokens, with the reply of replyFor. */
 const LIMIT_70K = 87_500;
-/** The reply reserve that leaves an ordinary room of 83_616 tokens beside it: windows from the cap up to there reach the admission. */
-const ROOMY_REPLY = LIMIT_70K - 83_616;
+/** The ordinary room beside that reply. */
+const ROOM_70K = 74_375;
+/** The longest reply beside which the hold (the limit less the reply and 5% of the limit) is 80% of the limit. */
+const replyFor = (limit: number) => limit - Math.ceil((limit * 5) / 100) - Math.floor((limit * 80) / 100);
 /** The Review ceiling of a v1 scene that sets none, where the limit alone would leave a Review of a window near the cap no room. */
 const reviewRoomOf = (opts: { contextBudgetTokens?: number; nativeReview?: Record<string, unknown> }) => {
   const ceiling = new Map([[LIMIT_70K, 100_000], [70_000, 80_000], [140_000, 160_000]]).get(opts.contextBudgetTokens ?? 0);
@@ -472,8 +474,9 @@ async function harness(opts: HarnessOptions = {}) {
   const config = resolveBundleMemoryConfig({
     bundlePath,
     dnaSha256: readDnaManifest(bundlePath).sha256,
-    readBeforeWrite: { enabled: true, ...(opts.readBeforeWrite ?? {}) },
-    nativeReview: { enabled: true, ...reviewRoomOf(opts), ...(opts.nativeReview ?? {}) },
+    // The scenes are laid out for reads and summaries of this size.
+    readBeforeWrite: { enabled: true, maxQueryHits: 5, maxShowChars: 8000, ...(opts.readBeforeWrite ?? {}) },
+    nativeReview: { enabled: true, compaction: { summaryMaxTokens: 2000 }, ...reviewRoomOf(opts), ...(opts.nativeReview ?? {}) },
   });
   if (opts.omitResolvedPressureCap) delete config.nativeReview.v1PressureMaxAttempts;
   const coordinator = new BundleMemoryCoordinator(config);
@@ -650,7 +653,8 @@ async function harness(opts: HarnessOptions = {}) {
     ...(opts.channelServers ? { mcplServers: opts.channelServers.map((s) => s.config) } : {}),
     agents: [withToolIsolation(
       { ...buildFrameworkAgentConfig(recipe, AGENT, model, strategy), contextBudgetTokens: opts.contextBudgetTokens ?? 500_000,
-        ...(opts.maxTokens !== undefined ? { maxTokens: opts.maxTokens } : {}) },
+        ...(opts.maxTokens !== undefined ? { maxTokens: opts.maxTokens }
+          : opts.contextBudgetTokens !== undefined && config.nativeReview.v1AutoStart ? { maxTokens: replyFor(opts.contextBudgetTokens) } : {}) },
       { denyToolsAtDispatch },
     )],
   });
@@ -853,8 +857,8 @@ describe('native Review ceiling resolution', () => {
       .toThrow(/unknown option "ordinaryBudget"/);
     const resolved = resolveBundleMemoryConfig({ ...base, readBeforeWrite: { enabled: true }, nativeReview: { enabled: true } }).nativeReview;
     // The lookup reserve: one search and one page, and the round that asks for them.
-    expect(resolved).toEqual({ enabled: true, suffixReserveTokens: 2048, lookupReserveTokens: 11_024, startHeadroomTokens: 0, maxNoteBytes: 8192,
-      compaction: { mode: 'model', triggerFraction: 0.85, keepRecentRounds: 2, summaryMaxTokens: 2000 } });
+    expect(resolved).toEqual({ enabled: true, suffixReserveTokens: 2048, lookupReserveTokens: 23_024, startHeadroomTokens: 0, maxNoteBytes: 8192,
+      compaction: { mode: 'model', triggerFraction: 0.85, keepRecentRounds: 2, summaryMaxTokens: 16_000 } });
   });
 
 });
@@ -6657,8 +6661,8 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
       lastStrategyCtx: { messageStore: { estimateTokens(m: unknown): number } };
     };
     const rowTokens = (h: H, row: unknown) => internals(h).lastStrategyCtx.messageStore.estimateTokens(row);
-    /** The configured limit whose 80% admission cap is `cap`. */
-    const limitForCap = (cap: number) => Math.ceil(cap / 0.8);
+    /** The configured limit whose hold is `cap`, with the reply that LIMIT_70K has. */
+    const limitForCap = (cap: number) => Math.ceil(((cap + replyFor(LIMIT_70K)) * 100) / 95);
     const add = (h: H, participant: string, content: ContentBlock[], metadata?: Record<string, unknown>) => {
       const id = h.cm.addMessage(participant, content, metadata as never);
       h.cm.presentRows([id]);
@@ -8335,7 +8339,7 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
       const decimal = (percent: number) => Number(`0.${String(percent).padStart(2, '0')}`);
       expect(decimal(50)).toBe(0.5);
       expect(decimal(7)).toBe(0.07);
-      for (let percent = 1; percent < DEFAULT_V1_PRESSURE_HOLD_PERCENT; percent++) {
+      for (let percent = 1; percent <= 99; percent++) {
         expect(resolve({ ...base, v1EarlyStartPercent: percent, v1EarlyIdleMs: 60_000 }).v1EarlyStartFraction).toBe(decimal(percent));
       }
       for (let percent = 1; percent <= V1_CARRY_TURNS_MAX_PERCENT; percent++) {
@@ -8357,9 +8361,9 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
         nativeReview: { enabled: true, ...nativeReview },
       }).nativeReview;
       const base = { v1Window: true, v1AutoStart: true, cacheTtlMs: 3_600_000, cacheTtlMarginMs: 900_000 };
-      for (const bad of [0, -1, -50, 80, 81, 100, 0.5, 50.5, 49.999, '50', null, true, [50], Number.NaN, Number.POSITIVE_INFINITY, 2 ** 53]) {
+      for (const bad of [0, -1, -50, 100, 0.5, 50.5, 49.999, '50', null, true, [50], Number.NaN, Number.POSITIVE_INFINITY, 2 ** 53]) {
         expect(() => resolve({ ...base, v1EarlyStartPercent: bad, v1EarlyIdleMs: 60_000 }))
-          .toThrow('bundle-memory nativeReview.v1EarlyStartPercent must be an integer from 1 to 79');
+          .toThrow('bundle-memory nativeReview.v1EarlyStartPercent must be an integer from 1 to 99');
       }
       for (const bad of [0, -1, -10, 26, 50, 100, 0.1, 10.5, '10', null, true, [10], Number.NaN, Number.POSITIVE_INFINITY, 2 ** 53]) {
         expect(() => resolve({ ...base, v1CarryTurnsPercent: bad }))
@@ -8484,7 +8488,7 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
       return { inRound, release };
     }
 
-    test('configuration: the percent and the idle time are set together, below the 80% start and the cache TTL, and need the cache TTL estimate', () => {
+    test('configuration: the percent and the idle time are set together, below the cache TTL, and need the cache TTL estimate', () => {
       const resolve = (nativeReview: Record<string, unknown>) => resolveBundleMemoryConfig({
         bundlePath: '/tmp/unused', dnaSha256: 'a'.repeat(64), readBeforeWrite: { enabled: true },
         nativeReview: { enabled: true, ...nativeReview },
@@ -8494,7 +8498,7 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
         .toMatchObject({ v1EarlyStartFraction: 0.5, v1EarlyIdleMs: 30_000 });
       expect(resolve(base).v1EarlyStartFraction).toBeUndefined();
       expect(resolve(base).v1EarlyIdleMs).toBeUndefined();
-      for (const bad of [0, 80, 90, -1, '50', Number.NaN]) {
+      for (const bad of [0, 100, -1, '50', Number.NaN]) {
         expect(() => resolve({ ...base, v1EarlyStartPercent: bad, v1EarlyIdleMs: 30_000 })).toThrow('v1EarlyStartPercent must be');
       }
       for (const bad of [0, 1.5, -1, '30000']) {
@@ -8947,7 +8951,7 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
       await until(() => tracesOf(h, 'inference:held').length > 0, 'the start over the room was not held');
       // Refused in select, over the ordinary room (100k less the 16384 reply reserve): the episode, not a pause on the pass.
       const held = tracesOf(h, 'inference:held') as Array<{ budget?: number; actual?: number }>;
-      expect(held[0]!.budget).toBe(LIMIT_70K - 16_384);
+      expect(held[0]!.budget).toBe(ROOM_70K);
       expect(h.notices.find((n) => n.data?.code === 'ordinary-admission-held')!.data).toMatchObject({ basis: 'ordinary-room' });
       expect(h.coordinator.isOrdinaryTurnsPaused()).toBe(false);
       expect(ordinaryRequests(h)).toHaveLength(1);
@@ -11488,47 +11492,6 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
         }, 90_000);
       });
 
-      describe('maxShowChars: an idle pass can read a long page whole', () => {
-        /** The early pass's page reads, with the amount each asked for. */
-        async function reads(profile: Record<string, unknown> | undefined) {
-          const { h } = await idleScene(profile);
-          const asked: Array<number | undefined> = [];
-          const show = h.review.memory.show!.bind(h.review.memory);
-          h.review.memory.show = async (id, opts) => { asked.push(opts?.maxChars); return show(id, opts); };
-          h.scripted.completeReplies.push(lookupTopics(1), NO_CHANGE);
-          await h.fw.maintenanceTick();
-          const a = h.strategy.getLastNativeAssessment()!;
-          await until(() => reviewRequests(h).length === 2, 'the second round was not sent', 20_000);
-          await h.fw.runUntilIdle();
-          await h.fw.stop();
-          return { asked, a };
-        }
-
-        test('set: the pass reads that much', async () => {
-          const { asked, a } = await reads({ ...PROFILE, maxShowChars: 32_000 });
-          expect(asked).toEqual([32_000]);
-          expect(a).toMatchObject({ due: true });
-        }, 90_000);
-
-        test('left out: the idle pass reads the ordinary amount', async () => {
-          const { asked } = await reads(PROFILE);
-          expect(asked).toEqual([DEFAULT_READ_BEFORE_WRITE_LIMITS.maxShowChars]);
-        }, 90_000);
-
-        test('the option is checked: below the ordinary read or above 32000 is refused', () => {
-          const cfg = (maxShowChars: unknown) => resolveBundleMemoryConfig({
-            bundlePath: '/tmp/unused', dnaSha256: 'a'.repeat(64),
-            readBeforeWrite: { enabled: true },
-            nativeReview: { enabled: true, v1Window: true, v1AutoStart: true, cacheTtlMs: 3_600_000, cacheTtlMarginMs: 900_000, v1IdleReview: { maxShowChars } },
-          });
-          expect(() => cfg(32_001)).toThrow('nativeReview.v1IdleReview.maxShowChars must be an integer between 8000 and 32000');
-          expect(() => cfg(4_000)).toThrow('nativeReview.v1IdleReview.maxShowChars must be an integer between 8000 and 32000');
-          expect(cfg(12_000).nativeReview.v1IdleReview?.maxShowChars).toBe(12_000);
-          // The ordinary amount itself widens nothing.
-          expect(cfg(8_000).nativeReview.v1IdleReview?.maxShowChars).toBeUndefined();
-        });
-      });
-
       describe('lookup room: an idle start holds room for one search and one page read', () => {
         /** What the first round of the early pass in this scene takes: measured once with room to spare. */
         async function firstRound() {
@@ -11546,7 +11509,7 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
 
         test('at exactly that room the pass runs with its guidance and plan size and is credited; one token short, no start, no alert, and the same window is not assessed again', async () => {
           const { startTokens } = await firstRound();
-          const reserve = defaultLookupReserveTokens(DEFAULT_READ_BEFORE_WRITE_LIMITS);
+          const reserve = defaultLookupReserveTokens({ ...DEFAULT_READ_BEFORE_WRITE_LIMITS, maxShowChars: 8000 });
           for (const short of [0, 1]) {
             const { h, clock } = await earlyHarness({ v1IdleReview: PROFILE, lookupReserveTokens: undefined, reviewCeilingTokens: startTokens + reserve - short });
             seedTopics(h);
@@ -18206,11 +18169,12 @@ describe('v1 automatic Review start: configuration', () => {
     nativeReview: { enabled: true, ...nativeReview },
   }).nativeReview;
 
-  test('opt-in, v1 only; the 80/20 split unless a percent is set (no ratio knob); no cache TTL knobs', () => {
+  test('opt-in, v1 only; the background start at 60% unless set, the hold computed (no knob); no cache TTL knobs', () => {
     expect(resolve({ v1Window: true }).v1AutoStart).toBeUndefined();
     expect(resolve({ v1Window: true, v1AutoStart: false }).v1AutoStart).toBeUndefined();
     expect(resolve({ v1Window: true, v1AutoStart: true }).v1AutoStart).toBe(true);
-    expect([DEFAULT_V1_PRESSURE_START_PERCENT, DEFAULT_V1_PRESSURE_HOLD_PERCENT]).toEqual([60, 80]);
+    expect(DEFAULT_V1_PRESSURE_START_PERCENT).toBe(60);
+    expect(() => resolve({ v1Window: true, v1AutoStart: true, v1PressureHoldPercent: 80 })).toThrow('does not accept unknown option "v1PressureHoldPercent"');
     expect(() => resolve({ v1AutoStart: true })).toThrow('v1AutoStart requires v1Window: true');
     expect(() => resolve({ v1Window: true, v1AutoStart: 'yes' })).toThrow('v1AutoStart must be a boolean');
     // No override of the agreed split, and no declared-TTL / lead knobs.
@@ -18268,7 +18232,7 @@ describe.if(HAS_SHARED_ROUND)('v1 automatic Review start (scripted adapter)', ()
     agent.contextBudgetTokens = 1_000_000;
     await h.say(content);
     agent.contextBudgetTokens = LIMIT_70K;
-    expect(h.strategy.getLastOrdinaryAdmission()).toMatchObject({ admitted: true, capTokens: 800_000 });
+    expect(h.strategy.getLastOrdinaryAdmission()).toMatchObject({ admitted: true, capTokens: 936_875 });
   }
 
   /** Ordinary replies report these aggregate cache usage counts. */
@@ -19614,7 +19578,7 @@ describe.if(HAS_SHARED_ROUND)('v1 ordinary admission at 80%', () => {
     const rowsBefore = h.rowCount();
     await h.say(LARGE);
     const ordinary = normalized.filter((n) => !JSON.stringify(n.messages).includes(SUFFIX_MARK));
-    const cap = v1StartTokens(LIMIT_70K, DEFAULT_V1_PRESSURE_HOLD_PERCENT);
+    const cap = 70_000;
     return { h, ordinary, rowsBefore, cap };
   }
 
@@ -19860,16 +19824,19 @@ describe.if(HAS_SHARED_ROUND)('v1 ordinary admission at 80%', () => {
     below.h.fw.getAgent(AGENT)!.contextBudgetTokens = 1_000_000;
     await below.h.say(MEDIUM);
     const e = below.h.strategy.getLastOrdinaryAdmission()!;
-    expect(e).toMatchObject({ admitted: true, capTokens: 800_000 });
+    expect(e).toMatchObject({ admitted: true, capTokens: 936_875 });
     expect(ordinaryRequests(below.h)).toHaveLength(1);
     const E = e.actualTokens;
 
-    // At: the smallest limit whose floor(80%) equals the estimate.
-    let atLimit = Math.ceil((E * 10) / 8);
-    while (v1OrdinaryAdmissionCap(atLimit - 1) === E) atLimit--;
-    expect(v1OrdinaryAdmissionCap(atLimit)).toBe(E);
-    const at = await harness({ contextBudgetTokens: atLimit, noRetries: true,
-      nativeReview: { v1Window: true, v1AutoStart: true, lookupReserveTokens: 0 } });
+    // At: a limit whose hold equals the estimate.
+    const maxTokens = 10_000;
+    const hold = (configuredLimitTokens: number) => v1OrdinaryAdmissionCap({ configuredLimitTokens, maxTokens,
+      suffixReserveTokens: 2048, lookupReserveTokens: 0, reviewCeilingTokens: 100_000 });
+    let atLimit = Math.ceil(((E + maxTokens) * 100) / 95);
+    while (hold(atLimit - 1) === E) atLimit--;
+    expect(hold(atLimit)).toBe(E);
+    const at = await harness({ contextBudgetTokens: atLimit, maxTokens, noRetries: true,
+      nativeReview: { v1Window: true, v1AutoStart: true, lookupReserveTokens: 0, reviewCeilingTokens: 100_000 } });
     await at.say(MEDIUM);
     expect(at.strategy.getLastOrdinaryAdmission()).toEqual({ admitted: true, actualTokens: E, capTokens: E, configuredLimitTokens: atLimit });
     expect(ordinaryRequests(at)).toHaveLength(1);
@@ -19877,9 +19844,9 @@ describe.if(HAS_SHARED_ROUND)('v1 ordinary admission at 80%', () => {
 
     // Above: one token less of cap.
     const overLimit = atLimit - 1;
-    expect(v1OrdinaryAdmissionCap(overLimit)).toBe(E - 1);
-    const over = await harness({ contextBudgetTokens: overLimit, noRetries: true,
-      nativeReview: { v1Window: true, v1AutoStart: true, lookupReserveTokens: 0 } });
+    expect(hold(overLimit)).toBe(E - 1);
+    const over = await harness({ contextBudgetTokens: overLimit, maxTokens, noRetries: true,
+      nativeReview: { v1Window: true, v1AutoStart: true, lookupReserveTokens: 0, reviewCeilingTokens: 100_000 } });
     const rowsBefore = over.rowCount();
     await over.say(MEDIUM);
     expect(over.strategy.getLastOrdinaryAdmission()).toEqual({ admitted: false, actualTokens: E, capTokens: E - 1, configuredLimitTokens: overLimit });
@@ -20063,10 +20030,10 @@ describe.if(HAS_SHARED_ROUND)('v1 ordinary admission at 80%', () => {
       // Refused in select, over the ordinary room (100k less the 16384 reply reserve), before any admission.
       const held = tracesOf(h, 'inference:held') as Array<{ budget?: number; actual?: number }>;
       expect(held).toHaveLength(1);
-      expect(held[0]!.budget).toBe(LIMIT_70K - 16_384);
-      expect(held[0]!.actual!).toBeGreaterThan(LIMIT_70K - 16_384);
+      expect(held[0]!.budget).toBe(ROOM_70K);
+      expect(held[0]!.actual!).toBeGreaterThan(ROOM_70K);
       const heldAlert = h.notices.find((n) => n.data?.code === 'ordinary-admission-held')!;
-      expect(heldAlert.data).toMatchObject({ basis: 'ordinary-room', capTokens: LIMIT_70K - 16_384, configuredLimitTokens: LIMIT_70K });
+      expect(heldAlert.data).toMatchObject({ basis: 'ordinary-room', capTokens: ROOM_70K, configuredLimitTokens: LIMIT_70K });
       const post = operator.posts.find((p) => p.includes('Ordinary turn held before sending'))!;
       if (HOME_CLASSIFIES_REVIEW) {
         expect(post).toContain('is over the ordinary room 83616 (the configured context limit 100000 less the reply reserve)');
@@ -20117,12 +20084,12 @@ describe.if(HAS_SHARED_ROUND)('v1 ordinary admission at 80%', () => {
       expect(ordinaryRequests(h)).toHaveLength(1);
       const failed = h.notices.filter((n) => n.kind === FAILED);
       expect(failed.map((n) => n.data?.outcome)).toEqual(['ended', 'gap']);
-      expect(failed[0]!.data).toMatchObject({ outcome: 'ended', cause: 'held-input-exceeds-room', ordinaryRoomTokens: LIMIT_70K - 16_384 });
-      expect(failed[0]!.data!.heldInputTokens as number).toBeGreaterThan(LIMIT_70K - 16_384);
+      expect(failed[0]!.data).toMatchObject({ outcome: 'ended', cause: 'held-input-exceeds-room', ordinaryRoomTokens: ROOM_70K });
+      expect(failed[0]!.data!.heldInputTokens as number).toBeGreaterThan(ROOM_70K);
       const post = operator.posts.find((p) => p.includes('could not make room'))!;
       if (HOME_CLASSIFIES_REVIEW) {
         expect(post).toContain('by itself over the ordinary room');
-        expect(post).toContain(`ordinary room ${LIMIT_70K - 16_384}`);
+        expect(post).toContain(`ordinary room ${ROOM_70K}`);
         expect(post).toContain('The waiting ordinary turn was ended');
         expect(post).toContain('its stored rows are kept, it has no final answer');
         expect(post).not.toContain('stays held');
@@ -20356,11 +20323,11 @@ describe.if(HAS_SHARED_ROUND)('v1 ordinary admission at 80%', () => {
         expect(r.inferenceErrors).toEqual([]);
       }, 90_000);
 
-      test('with no exchange before it: no Review at all; only the oldest held row is the gap, the 40k row after it fits the admission cap with the question and stays; the note names history--search when the recipe enables the history module', async () => {
-        const { h } = await pressureHarness({ maxTokens: ROOMY_REPLY });
+      test('with no exchange before it: no Review at all; only the oldest held row is the gap, the 36k row after it fits the admission cap with the question and stays; the note names history--search when the recipe enables the history module', async () => {
+        const { h } = await pressureHarness({});
         h.coordinator.historySearchAvailable = true;
-        const old1 = quiet(h, 'OLD-1', 40_000);
-        const old2 = quiet(h, 'OLD-2', 40_000);
+        const old1 = quiet(h, 'OLD-1', 36_000);
+        const old2 = quiet(h, 'OLD-2', 36_000);
         h.fw.pushEvent({ type: 'external-message', source: 'fixture', content: QUESTION } as ProcessEvent);
         await until(() => ordinaryRequests(h).length === 1, 'the new question was not answered', 20_000);
         await h.fw.runUntilIdle();
@@ -20431,11 +20398,11 @@ describe.if(HAS_SHARED_ROUND)('v1 ordinary admission at 80%', () => {
 
       test('with the early Review options set: the answer in the window that opens with the note starts the count, and the early Review of that window is sent whole and credited', async () => {
         let clock = 1_000_000;
-        const h = await harness({ now: () => clock, contextBudgetTokens: LIMIT_70K, maxTokens: ROOMY_REPLY, noRetries: true, nativeReview: {
+        const h = await harness({ now: () => clock, contextBudgetTokens: LIMIT_70K, noRetries: true, nativeReview: {
           v1Window: true, v1AutoStart: true, lookupReserveTokens: 0, cacheTtlMs: 300_000, cacheTtlMarginMs: 60_000,
         } });
-        const old1 = quiet(h, 'OLD-1', 40_000);
-        const old2 = quiet(h, 'OLD-2', 40_000);
+        const old1 = quiet(h, 'OLD-1', 36_000);
+        const old2 = quiet(h, 'OLD-2', 36_000);
         h.fw.pushEvent({ type: 'external-message', source: 'fixture', content: QUESTION } as ProcessEvent);
         await until(() => ordinaryRequests(h).length === 1 && h.cm.getAllMessages().at(-1)?.participant === AGENT, 'the new question was not answered', 20_000);
         await h.fw.runUntilIdle();
@@ -20771,7 +20738,7 @@ describe.if(HAS_SHARED_ROUND)('v1 ordinary admission at 80%', () => {
       }
 
       test('one input over the cap, an initial start refused at the admission by AF\'s account: the start is ended with its reason and the large row is then the recorded gap; a short question stored afterwards is answered once, in a window without it (unstick-4)', async () => {
-        const { h } = await pressureHarness({ maxTokens: ROOMY_REPLY });
+        const { h } = await pressureHarness({});
         let kind: string | undefined;
         const endHeldTurn = h.coordinator.endHeldTurn.bind(h.coordinator);
         h.coordinator.endHeldTurn = (reason) => { kind = h.coordinator.heldTurn().kind; return endHeldTurn(reason); };
@@ -20814,7 +20781,7 @@ describe.if(HAS_SHARED_ROUND)('v1 ordinary admission at 80%', () => {
       }, 60_000);
 
       test('one stored body in two rows (shards) is never divided: behind an older row it is skipped whole, never cut between its rows; alone, with its start (refused at its compile) ended, it is skipped whole too (unstick-1)', async () => {
-        const { h } = await pressureHarness({ maxTokens: ROOMY_REPLY });
+        const { h } = await pressureHarness({});
         const body = (id: string, parts: string[]) => {
           const strategy = h.strategy as unknown as { chunkIngressMessage?: unknown };
           strategy.chunkIngressMessage = () => ({ bodyGroupId: id, shards: parts.map((t, shardIndex) => ({ shardIndex, content: text(t) })) });
@@ -21467,7 +21434,7 @@ describe.if(HAS_SHARED_ROUND)('v1AutoStart: Review reads the window whole or is 
   type H = Awaited<ReturnType<typeof harness>>;
   const NO_CHANGE = json({ action: 'no_change', summary: 'nothing durable', candidates: [] });
   const A = 'HISTORY-A: ' + prose(34_500);
-  const D = 'WAKE-D: ' + prose(44_000);
+  const D = 'WAKE-D: ' + prose(38_000);
   const NEXT = 'NEXT-1: is the harbor team meeting on Thursdays?';
   const tracesOf = (h: H, type: string) => h.allTraces.filter((t) => t.type === type);
   const rowWith = (h: H, marker: string) => h.cm.getAllMessages().find((m) => JSON.stringify(m.content).includes(marker));
@@ -21480,7 +21447,7 @@ describe.if(HAS_SHARED_ROUND)('v1AutoStart: Review reads the window whole or is 
    */
   async function grownWindow(reviewCeilingTokens?: number, more: Record<string, unknown> = {}) {
     clock = 1_000_000;
-    const h = await harness({ now: () => clock, contextBudgetTokens: LIMIT_70K, maxTokens: ROOMY_REPLY, noRetries: true, nativeReview: {
+    const h = await harness({ now: () => clock, contextBudgetTokens: LIMIT_70K, noRetries: true, nativeReview: {
       v1Window: true, v1AutoStart: true, lookupReserveTokens: 0, v1PressureMaxAttempts: 3,
       outputReserveTokens: 16_384, reviewCeilingTokens, ...more,
     } });
@@ -21620,7 +21587,7 @@ describe.if(HAS_SHARED_ROUND)('v1AutoStart: Review reads the window whole or is 
   async function windowWithMiddleRow(content: unknown[], opts: Partial<HarnessOptions> = {},
     after: Array<[participant: string, content: unknown[]]> = []) {
     clock = 1_000_000;
-    const h = await harness({ now: () => clock, contextBudgetTokens: LIMIT_70K, maxTokens: ROOMY_REPLY, noRetries: true, ...opts,
+    const h = await harness({ now: () => clock, contextBudgetTokens: LIMIT_70K, noRetries: true, ...opts,
       nativeReview: { v1Window: true, v1AutoStart: true, lookupReserveTokens: 0, reviewCeilingTokens: 1_000_000 } });
     const agent = h.fw.getAgent(AGENT)!;
     agent.contextBudgetTokens = 1_000_000;
@@ -22912,7 +22879,7 @@ describe.if(HAS_SHARED_ROUND)('a waiting turn always has a way forward (unstick-
   const words = (tokens: number) => 'word '.repeat(Math.ceil((tokens * 4) / 5));
   const calls = (prefix: string, count: number): ContentBlock[] =>
     Array.from({ length: count }, (_, i) => ({ type: 'tool_use', id: `${prefix}-${i + 1}`, name: 'memory--okfy_query', input: { query: `${prefix}-${i + 1}` } })) as ContentBlock[];
-  const OPTIONS = { contextBudgetTokens: 70_000, maxTokens: 6_384, maxStreamTokens: 1, noRetries: true,
+  const OPTIONS = { contextBudgetTokens: 70_000, maxStreamTokens: 1, noRetries: true,
     nativeReview: { v1Window: true, v1AutoStart: true, lookupReserveTokens: 0, reviewCeilingTokens: 350_000 },
     toolResultText: () => 'TOOL-OUT: ' + words(10_000) } satisfies HarnessOptions;
   /** What the resident's model does: it calls the tools once for TURN-2, and answers what it is shown. */
@@ -23422,7 +23389,7 @@ describe.if(HAS_SHARED_ROUND)('after a stop no turn waits (unstick-4)', () => {
   const EPISODE_FAILED = 'bundle-native-review-failed';
   const NO_CHANGE = json({ action: 'no_change', summary: 'no durable change', candidates: [] });
   const prose = (tokens: number) => 'word '.repeat(Math.ceil((tokens * 3) / 5));
-  const OPTIONS = { contextBudgetTokens: 70_000, maxTokens: 6_384, noRetries: true,
+  const OPTIONS = { contextBudgetTokens: 70_000, noRetries: true,
     nativeReview: { v1Window: true, v1AutoStart: true, lookupReserveTokens: 0, reviewCeilingTokens: 350_000 } } satisfies HarnessOptions;
   const ticks = async (h: H, n = 6, step?: () => void) => {
     for (let i = 0; i < n; i++) {
@@ -23585,8 +23552,8 @@ describe.if(HAS_SHARED_ROUND)('after a stop no turn waits (unstick-4)', () => {
     const reply = h.cm.getAllMessages().at(-1)!;
     h.cm.presentRows([
       h.cm.addMessage(AGENT, [{ type: 'tool_use', id: 'orphan-x', name: 'memory--okfy_query', input: { query: 'x' } }] as ContentBlock[]),
-      h.cm.addMessage('User', text('MID: ' + prose(29_000))),
-      h.cm.addMessage(AGENT, text('MID-REPLY: ' + prose(29_000))),
+      h.cm.addMessage('User', text('MID: ' + prose(27_500))),
+      h.cm.addMessage(AGENT, text('MID-REPLY: ' + prose(27_500))),
     ]);
     const orphan = rowOf(h, 'orphan-x')!;
     const mid = rowOf(h, 'MID: ')!;
@@ -23659,8 +23626,8 @@ describe.if(HAS_SHARED_ROUND)('after a stop no turn waits (unstick-4)', () => {
     await realWake(h, 'TURN-1: ' + prose(6_000));
     h.cm.presentRows([
       h.cm.addMessage(AGENT, [{ type: 'tool_use', id: 'orphan-x', name: 'memory--okfy_query', input: { query: 'x' } }] as ContentBlock[]),
-      h.cm.addMessage('User', text('MID: ' + prose(29_000))),
-      h.cm.addMessage(AGENT, text('MID-REPLY: ' + prose(29_000))),
+      h.cm.addMessage('User', text('MID: ' + prose(27_500))),
+      h.cm.addMessage(AGENT, text('MID-REPLY: ' + prose(27_500))),
     ]);
     h.scripted.ordinaryReplies.push(resident, resident);
     h.scripted.completeReplies.push(NO_CHANGE, NO_CHANGE);
@@ -23754,7 +23721,7 @@ describe.if(HAS_SHARED_ROUND)('after a stop no turn waits (unstick-4)', () => {
       kinds.push(h.coordinator.heldTurn().kind);
       return refuse ? false : abort(name, reason);
     };
-    say(h, 'USER-2: ' + prose(60_000));
+    say(h, 'USER-2: ' + prose(57_000));
     await until(() => outcomes(h).length > 0, 'the episode did not stop', 20_000);
     await ticks(h, 4);
     expect(outcomes(h)).toEqual([['blocked', 'held-input-exceeds-cap']]);
@@ -23894,7 +23861,7 @@ describe.if(HAS_SHARED_ROUND)('joint: unstick-4 with gap-review-2', () => {
     const prose = (tokens: number) => 'word '.repeat(Math.ceil((tokens * 3) / 5));
     const HANDOFF = 'Done (do not repeat): nothing durable.\nOpen: nothing.\nLast: a short question.';
     const NO_CHANGE = json({ action: 'no_change', summary: 'no durable change', candidates: [], handoff: HANDOFF });
-    const h = await harness({ contextBudgetTokens: 70_000, maxTokens: 6_384, noRetries: true, now: () => clock.now,
+    const h = await harness({ contextBudgetTokens: 70_000, noRetries: true, now: () => clock.now,
       nativeReview: { v1Window: true, v1AutoStart: true, lookupReserveTokens: 0, reviewCeilingTokens: 350_000,
         v1Timeline: true, v1GapReview: true } });
     const rowOf = (marker: string) => h.cm.getAllMessages().find((m) => JSON.stringify(m.content).includes(marker));
@@ -23915,8 +23882,8 @@ describe.if(HAS_SHARED_ROUND)('joint: unstick-4 with gap-review-2', () => {
     await realWake(h, 'TURN-1: ' + prose(6_000));
     h.cm.presentRows([
       h.cm.addMessage(AGENT, [{ type: 'tool_use', id: 'orphan-x', name: 'memory--okfy_query', input: { query: 'x' } }] as ContentBlock[]),
-      h.cm.addMessage('User', text('MID: Ada says the weekly meeting is on Tuesdays. ' + prose(29_000))),
-      h.cm.addMessage(AGENT, text('MID-REPLY: ' + prose(29_000))),
+      h.cm.addMessage('User', text('MID: Ada says the weekly meeting is on Tuesdays. ' + prose(27_500))),
+      h.cm.addMessage(AGENT, text('MID-REPLY: ' + prose(27_500))),
     ]);
     const orphan = rowOf('orphan-x')!;
     const mid = rowOf('MID: ')!;
@@ -23978,7 +23945,7 @@ describe.if(HAS_SHARED_ROUND)('no wait is silent (stall-1)', () => {
   const STALL_MS = 15 * 60_000;
   const NO_CHANGE = json({ action: 'no_change', summary: 'no durable change', candidates: [] });
   const prose = (tokens: number) => 'word '.repeat(Math.ceil((tokens * 3) / 5));
-  const options = (clock: { now: number }) => ({ contextBudgetTokens: 70_000, maxTokens: 6_384, noRetries: true, now: () => clock.now,
+  const options = (clock: { now: number }) => ({ contextBudgetTokens: 70_000, noRetries: true, now: () => clock.now,
     nativeReview: { v1Window: true, v1AutoStart: true, lookupReserveTokens: 0, reviewCeilingTokens: 350_000 } }) satisfies HarnessOptions;
   const ticks = async (h: H, clock: { now: number }, n: number, stepMs: number) => {
     for (let i = 0; i < n; i++) {

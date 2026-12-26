@@ -32,6 +32,8 @@ const SUFFIX_MARK = '[Memory Review: private pass]';
 const MEMORY_TOOLS = ['okfy_show', 'okfy_overview', 'okfy_query', 'okfy_propose', 'okfy_history'];
 /** The configured limit whose admission cap (80%) is 70_000 tokens; the background Pressure Review starts at 52_500. */
 export const LIMIT_70K = 87_500;
+/** The longest reply beside which the hold (the limit less the reply and 5% of the limit) is 80% of the limit. */
+export const replyFor = (limit: number) => limit - Math.ceil((limit * 5) / 100) - Math.floor((limit * 80) / 100);
 
 const dirs: string[] = [];
 const frameworks: AgentFramework[] = [];
@@ -127,7 +129,13 @@ function fakeReviewMemory() {
 export interface V1HostOptions {
   now?: () => number;
   contextBudgetTokens?: number;
+  /** The longest reply; replyFor of the limit unless set. */
+  maxTokens?: number;
   nativeReview?: Record<string, unknown>;
+  /** Beside the fixture's own, for example the workspace. */
+  modules?: Module[];
+  /** The recipe's agent.strategy.maxMessageTokens, as the Host sets it on the strategy. */
+  maxMessageTokens?: number;
   /** Open over this directory, its bundle and store as they are: a cold reopen. One that holds no bundle yet gets it. */
   reuseDir?: string;
   /** Messages come through this channel server: agent-framework then stores its own rows around a turn (a routing notice, the `[delivered]` receipt). */
@@ -160,6 +168,7 @@ export async function v1Host(opts: V1HostOptions = {}) {
   const provider = opts.wire?.provider ?? 'anthropic';
   const model = opts.wire?.model ?? MODEL;
   coordinator.provider = provider;
+  if (opts.maxMessageTokens !== undefined) coordinator.config.maxMessageTokens = opts.maxMessageTokens;
   coordinator.recipeContextTokens = opts.contextBudgetTokens ?? LIMIT_70K;
   const strategy = new BundleMemoryStrategy(coordinator, model, opts.now);
   const review = fakeReviewMemory();
@@ -190,10 +199,11 @@ export async function v1Host(opts: V1HostOptions = {}) {
   };
   const inferenceErrors: string[] = [];
   const fw = await AgentFramework.create({
-    storePath: join(dir, 'store'), membrane, maintenanceIntervalMs: 0, modules: [memoryModule, inbox, tools], speechSurfaces: ['tui'],
+    storePath: join(dir, 'store'), membrane, maintenanceIntervalMs: 0, modules: [memoryModule, inbox, tools, ...(opts.modules ?? [])], speechSurfaces: ['tui'],
     ...(opts.channel ? { mcplServers: [opts.channel.config] } : {}),
     errorPolicy: { maxRetries: 0, onInferenceError: (e: Error) => { inferenceErrors.push(e.message); return { retry: false as const }; } },
-    agents: [withToolIsolation({ ...buildFrameworkAgentConfig(recipe, AGENT, model, strategy), contextBudgetTokens: opts.contextBudgetTokens ?? LIMIT_70K },
+    agents: [withToolIsolation({ ...buildFrameworkAgentConfig(recipe, AGENT, model, strategy), contextBudgetTokens: opts.contextBudgetTokens ?? LIMIT_70K,
+      maxTokens: opts.maxTokens ?? replyFor(opts.contextBudgetTokens ?? LIMIT_70K) },
       { denyToolsAtDispatch: MEMORY_TOOLS.filter((n) => !ordinaryMemoryTools.has(n)).map((n) => 'memory--' + n) })],
   });
   frameworks.push(fw);

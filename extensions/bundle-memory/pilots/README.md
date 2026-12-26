@@ -1275,7 +1275,9 @@ text discloses something inappropriately. Use only synthetic data, not mixed-tru
 Session switching in-process is refused for recipes with request guards; do
 not share the process-wide Membrane guard across agents.
 
-The pilot refuses workspace mounts (including the default workspace), code
+The pilot refuses workspace mounts that reach the memory folder, the Host's
+session stores or the private clones of a publication (the default workspace is
+checked too, and `outsideMounts` and `configMount` are refused), code
 execution, connector administration, subagents/fork readers, conversations,
 extra extensions, connectors not opted in as `ordinaryConnectors` above, and
 other modules outside its small known set. This is an invocation boundary, **not an OS sandbox**. The operator
@@ -1285,6 +1287,6 @@ pinned, unmodified OKFy launcher without a usage journal; do not give other
 tools/processes access to change the bundle or move its files during a run
 (an opted-in shell has that access and is trusted, by instruction, not to).
 There is no connector binary attestation or containment of a malicious
-launcher. Without the shell opt-in, no shell or filesystem capability is
-granted; with it, commands have the daemon user's full rights (see "Ordinary
+launcher. Without the shell opt-in and with `workspace: false`, no shell or
+filesystem capability is granted; with it, commands have the daemon user's full rights (see "Ordinary
 shell").

@@ -763,7 +763,7 @@ describe('Bundle Memory Pilot — Connectome-host worktree slice', () => {
       servers, bundleDir, storeDir)).not.toThrow();
     expect(() => isolateMemoryTools({ ...recipe, modules: { ...recipe.modules, heartbeat: { statePath: bundleDir } } },
       servers, bundleDir, storeDir)).toThrow(/pilot configuration/);
-    for (const key of ['workspace', 'mcplAdmin', 'subagents', 'fleet']) {
+    for (const key of ['mcplAdmin', 'subagents', 'fleet']) {
       expect(() => isolateMemoryTools({ ...recipe, modules: { ...recipe.modules, [key]: true } },
         servers, bundleDir, storeDir)).toThrow(/pilot configuration/);
     }

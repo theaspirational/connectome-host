@@ -154,9 +154,10 @@ bun /abs/path/to/connectome-host/src/index.ts ./recipe.json
 Memory Review runs by itself as the native pass in the v1 window
 (`nativeReview` with `enabled`, `v1Window` and `v1AutoStart` all `true`, and
 `readBeforeWrite.enabled: true`): the pass starts when the assembled ordinary
-request reaches `v1PressureHoldPercent` (80 unless set) of the configured
-context limit (the Pressure Review; the message that meets it waits for the
-pass), with `v1Snapshot` already at `v1PressureStartPercent` (60 unless set), in
+request reaches what the configured context limit leaves beside the longest
+reply (`agent.maxTokens`) and 5% of the limit: 135616 of 160000 with 16384 (the
+Pressure Review; the message that meets it waits for the pass; the Host computes
+it, there is no setting), with `v1Snapshot` already at `v1PressureStartPercent` (60 unless set), in
 the background, beside ordinary turns, and, with the idle
 options, while the conversation is idle. The request is measured as the
 provider's reported input for the last ordinary call plus context-manager's
@@ -230,12 +231,12 @@ Set `readBeforeWrite` under `extensions["bundle-memory"].config` in
 
 ```json
 "readBeforeWrite": {
-  "enabled": true,
-  "maxQueryHits": 5,
-  "maxQueryTokens": 2000,
-  "maxShowChars": 8000
+  "enabled": true
 }
 ```
+
+What one read returns is bounded by `maxQueryHits` (15), `maxQueryTokens` (2000)
+and `maxShowChars` (32000); write them only to change them.
 
 - When enabled, Review runs a tool-free JSON loop over the private
   read-only OKFy `okfy_query`/`okfy_show` client before Host validates and

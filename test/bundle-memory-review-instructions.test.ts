@@ -181,7 +181,7 @@ function goldenRbwPrompt(rows: readonly StoredMessage[]): string {
 }
 
 const GUIDANCE_BLOCK = `\n\n${REVIEW_GUIDANCE_HEADER}\n${GUIDANCE}`;
-const READ_LINE = 'Read as much as you need. A search returns at most 5 hits, and "shows" returns a page up to 8000 characters. The Host answers what there is room for and names the rest under "notRead".';
+const READ_LINE = 'Read as much as you need. A search returns at most 15 hits, and "shows" returns a page up to 32000 characters. The Host answers what there is room for and names the rest under "notRead".';
 
 interface OfflineHarness {
   coordinator: BundleMemoryCoordinator;

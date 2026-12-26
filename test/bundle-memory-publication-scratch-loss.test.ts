@@ -151,7 +151,7 @@ async function boot(nativeReview: Record<string, unknown> = {}) {
   const fw = await AgentFramework.create({
     storePath: join(root, 'store'), membrane, maintenanceIntervalMs: 10, modules: [module, inbox],
     errorPolicy: { maxRetries: 0, onInferenceError: (e: Error) => { errors.push(e.message); return { retry: false as const }; } },
-    agents: [{ ...buildFrameworkAgentConfig(recipe, AGENT, MODEL, strategy), contextBudgetTokens: 87_500, maxTokens: 4_000 }] });
+    agents: [{ ...buildFrameworkAgentConfig(recipe, AGENT, MODEL, strategy), contextBudgetTokens: 87_500, maxTokens: 13_125 }] });
   module.setFramework(fw);
   let stopped = false;
   open.push(async () => { if (!stopped) { stopped = true; await fw.stop(); } });
@@ -337,7 +337,8 @@ describe.skipIf(!PYTHON)('OKFy\'s private directory is lost, with the real OKFy'
       expect(h.attempts().map(a => a.intent?.outcome)).toEqual([landed ? 'published' : 'not-published']);
       expect([commits(), has('notes/a')]).toEqual(landed ? [1, true] : [0, false]);
       expect(h.strategy.getV1Gaps()).toMatchObject([stretch]);
-      expect([h.kinds(), h.strategy.getReviewedThroughSequence()]).toEqual([landed ? ['gap', 'credited'] : ['gap'], 0]);
+      // This recipe writes no timeline page, which is what a later credit is taken from (bundle-memory-publication-pressure.test.ts).
+      expect([h.kinds(), h.strategy.getReviewedThroughSequence()]).toEqual([['gap'], 0]);
       await nextReviewWorks(h);
       expect(has('notes/a')).toBe(landed);
     }, 60_000);

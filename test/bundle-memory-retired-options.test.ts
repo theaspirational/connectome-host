@@ -64,21 +64,21 @@ describe('retired limits of a Review pass', () => {
       readBeforeWrite: { enabled: true, maxReadCalls: 0, maxRounds: 'six' },
       nativeReview: {
         enabled: true, v1Window: true, v1AutoStart: true,
-        v1IdleReview: { maxPlanUpdates: 8, maxRounds: 999, maxReadCalls: null }, compaction: { maxCompactions: 3 },
+        v1IdleReview: { maxPlanUpdates: 8, maxRounds: 999, maxReadCalls: null, maxShowChars: 99 }, compaction: { maxCompactions: 3 },
       },
     };
     const plain = { ...base, nativeReview: { ...old.nativeReview, v1IdleReview: { maxPlanUpdates: 8 }, compaction: {} } };
     expect(resolveBundleMemoryConfig(old)).toEqual(resolveBundleMemoryConfig(plain));
     expect(retiredLimitsOf(old)).toEqual([
       'readBeforeWrite.maxReadCalls', 'readBeforeWrite.maxRounds', 'nativeReview.v1IdleReview.maxReadCalls',
-      'nativeReview.v1IdleReview.maxRounds', 'nativeReview.compaction.maxCompactions',
+      'nativeReview.v1IdleReview.maxRounds', 'nativeReview.v1IdleReview.maxShowChars', 'nativeReview.compaction.maxCompactions',
     ]);
     expect(retiredLimitsOf(plain)).toEqual([]);
     expect(retiredLimitsOf({ ...base, readBeforeWrite: false, nativeReview: null })).toEqual([]);
   });
 
   test('a pass folds its older rounds unless the recipe says enabled: false', () => {
-    expect(native({}).nativeReview.compaction).toEqual({ triggerFraction: 0.85, keepRecentRounds: 2, summaryMaxTokens: 2000, mode: 'model' });
+    expect(native({}).nativeReview.compaction).toEqual({ triggerFraction: 0.85, keepRecentRounds: 2, summaryMaxTokens: 16_000, mode: 'model' });
     expect(native({ compaction: { enabled: false } }).nativeReview.compaction).toBeUndefined();
   });
 });

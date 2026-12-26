@@ -13,9 +13,9 @@
 
 /** Read-Before-Write caps when the recipe leaves them out. */
 export const DEFAULT_READ_BEFORE_WRITE_LIMITS = {
-  maxQueryHits: 5,
+  maxQueryHits: 15,
   maxQueryTokens: 2000,
-  maxShowChars: 8000,
+  maxShowChars: 32_000,
 } as const;
 
 /** nativeReview.suffixReserveTokens when omitted. */
@@ -24,6 +24,16 @@ export const DEFAULT_NATIVE_SUFFIX_RESERVE_TOKENS = 2048;
 export const NATIVE_LOOKUP_ROUND_ALLOWANCE_TOKENS = 1024;
 /** Room a pass that can fold leaves free for the note a fold puts in place of its older rounds. */
 export const COMPACTION_NOTE_RESERVE_TOKENS = 4000;
+/** nativeReview.compaction.summaryMaxTokens when omitted, and the most it may be. */
+export const MAX_COMPACTION_SUMMARY_TOKENS = 16_000;
+/**
+ * The room kept for the summary of a fold, or of a part of a long window: what the recipe lets it take, a quarter of
+ * `roomTokens` (what is left under the ceiling beside what no summary shortens) where that is less, and
+ * COMPACTION_NOTE_RESERVE_TOKENS at least. So a long summary never takes the reads' place under a small ceiling.
+ */
+export function summaryRoomTokens(summaryMaxTokens: number, roomTokens: number): number {
+  return Math.max(COMPACTION_NOTE_RESERVE_TOKENS, Math.min(summaryMaxTokens, Math.floor(roomTokens / 4)));
+}
 /** nativeReview output reserve when neither it nor the request's own reply allowance is known. */
 export const DEFAULT_NATIVE_OUTPUT_RESERVE_TOKENS = 4096;
 
@@ -49,21 +59,42 @@ export function effectiveNativeOutputReserveTokens(configured: number | undefine
 
 /** nativeReview.v1PressureStartPercent when omitted. A first value, not yet tuned. */
 export const DEFAULT_V1_PRESSURE_START_PERCENT = 60;
-/** nativeReview.v1PressureHoldPercent when omitted: 20% of the limit is left for the Review. */
-export const DEFAULT_V1_PRESSURE_HOLD_PERCENT = 80;
+/**
+ * What the hold leaves free beside the longest reply, in percent of the configured limit: for the estimate of the rows
+ * after the provider's last reading, and for the Host's own notes that open a released turn.
+ */
+export const V1_HOLD_MARGIN_PERCENT = 5;
 
 /** Where a start threshold lies: ceil(percent of the configured ordinary limit), in exact integer arithmetic. */
 export function v1StartTokens(configuredLimitTokens: number, percent: number): number {
   return Math.ceil((configuredLimitTokens * percent) / 100);
 }
 
+/** The figures the hold is computed from: the recipe's, or their defaults. */
+export interface V1HoldInput {
+  configuredLimitTokens: number;
+  /** The ordinary request's reply allowance (agent.maxTokens, or the Host default). */
+  maxTokens: number;
+  suffixReserveTokens: number;
+  lookupReserveTokens: number;
+  outputReserveTokens?: number;
+  reviewCeilingTokens?: number;
+}
+
 /**
- * nativeReview.v1AutoStart: the largest assembled ordinary request admitted to transport, floor(v1PressureHoldPercent of the
- * configured ordinary limit), in exact integer arithmetic (an estimate equal to it fits). The automatic start keeps its own
- * threshold, v1StartTokens of the same percent; every refused request is at or over it.
+ * nativeReview.v1AutoStart: the hold, the largest assembled ordinary request admitted to transport (an estimate equal to it
+ * fits); a message over it waits for the Pressure Review. It is computed, not configured: the configured limit less the
+ * longest reply and V1_HOLD_MARGIN_PERCENT of the limit, so it is always below the ordinary room. A Review works in the same
+ * limit, or in more where the recipe gives it a higher ceiling (reviewCeilingTokens): what it needs beside the window is
+ * left free there too. A lower ceiling does not move the hold. Not above zero where a reply leaves no room (recipe-checks.ts
+ * refuses that).
  */
-export function v1OrdinaryAdmissionCap(configuredLimitTokens: number, holdPercent = DEFAULT_V1_PRESSURE_HOLD_PERCENT): number {
-  return Math.floor((configuredLimitTokens * holdPercent) / 100);
+export function v1OrdinaryAdmissionCap(input: V1HoldInput): number {
+  const { configuredLimitTokens, maxTokens } = input;
+  const margin = Math.ceil((configuredLimitTokens * V1_HOLD_MARGIN_PERCENT) / 100);
+  const reviewRoom = Math.max(input.reviewCeilingTokens ?? 0, configuredLimitTokens) - input.suffixReserveTokens -
+    input.lookupReserveTokens - effectiveNativeOutputReserveTokens(input.outputReserveTokens, maxTokens);
+  return Math.min(configuredLimitTokens - maxTokens - margin, reviewRoom);
 }
 
 export interface V1ReviewRoomFigures {
@@ -94,17 +125,8 @@ export interface V1ReviewRoomFigures {
  * (or records a gap) where the lookup reserve does not fit, so a recipe
  * over it cannot review its own window at the cap whole.
  */
-export function v1ReviewRoom(input: {
-  configuredLimitTokens: number;
-  maxTokens: number;
-  suffixReserveTokens: number;
-  lookupReserveTokens: number;
-  outputReserveTokens?: number;
-  reviewCeilingTokens?: number;
-  /** nativeReview.v1PressureHoldPercent as configured. */
-  holdPercent?: number;
-}): V1ReviewRoomFigures {
-  const admissionCapTokens = v1OrdinaryAdmissionCap(input.configuredLimitTokens, input.holdPercent);
+export function v1ReviewRoom(input: V1HoldInput): V1ReviewRoomFigures {
+  const admissionCapTokens = v1OrdinaryAdmissionCap(input);
   const outputReserveTokens = effectiveNativeOutputReserveTokens(input.outputReserveTokens, input.maxTokens);
   const requiredTokens = admissionCapTokens + input.suffixReserveTokens + outputReserveTokens + input.lookupReserveTokens;
   const ceilingTokens = input.reviewCeilingTokens ?? input.configuredLimitTokens;

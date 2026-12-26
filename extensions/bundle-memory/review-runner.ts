@@ -31,7 +31,7 @@ import type {
   SharedNote,
 } from './types.js';
 import { isReviewWriteOrigin, type ReviewFigures, type ReviewWriteOrigin, type ReviewWriteTrigger } from './write-origin.js';
-import { MAX_IDLE_REVIEW_FOLDED, MAX_IDLE_REVIEW_SHOW_CHARS, ORDINARY_REVIEW_PLAN_UPDATES, type ResolvedIdleReviewConfig } from './types.js';
+import { MAX_IDLE_REVIEW_FOLDED, ORDINARY_REVIEW_PLAN_UPDATES, type ResolvedIdleReviewConfig } from './types.js';
 import type { ReviewConfirmedWrites } from './notices/review-start-notice.js';
 import { READER_CLIENT_TOOL_CALL_CAUSE } from './host-private-attempts.js';
 import type { PrivatePassHoldHandle, PrivateRoundDeferralReason } from '@animalabs/agent-framework';
@@ -102,7 +102,7 @@ import {
   type PrivateTailNote,
 } from './review-compaction.js';
 import { proveCompactedBoundary } from './window-compaction.js';
-import { COMPACTION_NOTE_RESERVE_TOKENS, NATIVE_LOOKUP_ROUND_ALLOWANCE_TOKENS } from './review-room.js';
+import { DEFAULT_READ_BEFORE_WRITE_LIMITS, NATIVE_LOOKUP_ROUND_ALLOWANCE_TOKENS, summaryRoomTokens } from './review-room.js';
 
 /** The pass's stage, read by the caller: the last round begun, the refusals corrected in order, the folds. */
 export interface ReviewProgress {
@@ -3749,8 +3749,6 @@ async function runReadBeforeWriteReview(params: {
   const native = options.native;
   const tidy = native?.tidy;
   const late = native ? undefined : options.late;
-  // The ordinary limits of a read; `rbw` may be wider for an idle pass.
-  const readLimits = coordinator.config.readBeforeWrite.enabled ? coordinator.config.readBeforeWrite : rbw;
   // The texts the model sees: the recipe's prompts over the Host's defaults.
   const p = coordinator.reviewPrompts;
   const confirmedCore = () => {
@@ -4214,8 +4212,8 @@ async function runReadBeforeWriteReview(params: {
     return true;
   };
   // The room a fold's note of the rounds so far takes. It is never longer than what it replaces (foldTail).
-  const foldNoteTokens = (): number => Math.min(Math.max(COMPACTION_NOTE_RESERVE_TOKENS, compaction?.summaryMaxTokens ?? 0),
-    tailTokens(conversation) - tailTokens(conversation.slice(0, 1)));
+  const summaryRoom = (): number => summaryRoomTokens(compaction?.summaryMaxTokens ?? 0, bound!.ceilingTokens - tailTokens(conversation.slice(0, 1)));
+  const foldNoteTokens = (): number => Math.min(summaryRoom(), tailTokens(conversation) - tailTokens(conversation.slice(0, 1)));
   // Late: the pages of the source the request shows, as it stands.
   const shownSource = (): LateSourcePage[] => conversation.flatMap((message) => roundReads.get(message)?.source ?? []);
   // Late: of this block only `shown` counts as read. What is lost so is supplied whole, if at all, so the Host may begin it.
@@ -4298,6 +4296,7 @@ async function runReadBeforeWriteReview(params: {
       try {
         folded = await compaction.fold(plainConversation(), {
           keepRecentRounds,
+          summaryMaxTokens: summaryRoom(),
           ...(lastFold ? { previous: lastFold } : {}),
           ...(late?.signal ? { signal: late.signal } : {}),
           journal: (span, previous) => {
@@ -5753,8 +5752,6 @@ async function runReadBeforeWriteReview(params: {
         }
       }
 
-      // An idle pass may read more of a page (v1IdleReview.maxShowChars): where that has no room, it reads the ordinary amount.
-      const showCaps = [...new Set([rbw.maxShowChars, readLimits.maxShowChars])];
       for (const [si, conceptId] of (full ? [] : step.shows).entries()) {
         if (si > 0 || step.queries.length > 0) {
           const stop = nativeBeforeCall();
@@ -5764,7 +5761,7 @@ async function runReadBeforeWriteReview(params: {
         // A record is folded only from a whole read of it, however much its Review left on it for the topic pages: the
         // room of the pass is the only bound.
         const whole = foldAvailable && conceptId.startsWith(TIMELINE_NAMESPACE);
-        for (const maxChars of whole ? new Set([REVIEW_SHOW_FETCH_MAX_CHARS, MAX_IDLE_REVIEW_SHOW_CHARS, ...showCaps]) : showCaps) {
+        for (const maxChars of whole ? new Set([REVIEW_SHOW_FETCH_MAX_CHARS, DEFAULT_READ_BEFORE_WRITE_LIMITS.maxShowChars, rbw.maxShowChars]) : [rbw.maxShowChars]) {
           let read: ReviewShowResult;
           try {
             read = await reviewMemory.show(conceptId, { maxChars });
@@ -6290,10 +6287,7 @@ export async function runMemoryReview(
     const result = await runReadBeforeWriteReview({
       coordinator,
       options,
-      // v1IdleReview: an idle pass may read more of one page; every other limit is the ordinary one.
-      rbw: options.native?.idleReview?.maxShowChars !== undefined && !options.native.pilotItinerary
-        ? { ...coordinator.config.readBeforeWrite, maxShowChars: options.native.idleReview.maxShowChars }
-        : coordinator.config.readBeforeWrite,
+      rbw: coordinator.config.readBeforeWrite,
       dnaText: dna.text,
       currentCore,
       currentGen,

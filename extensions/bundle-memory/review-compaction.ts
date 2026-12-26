@@ -71,6 +71,8 @@ export type FoldPrivateTail = (
     /** The Host's own summary of a span (the pass journal), used without a model or when the model fails. */
     journal: DeterministicSummary;
     signal?: AbortSignal;
+    /** The most this summary may take, where the room is less than the recipe's own figure. */
+    summaryMaxTokens?: number;
   },
 ) => Promise<CompactedPrivateTail | null>;
 
@@ -83,7 +85,7 @@ export interface NativeReviewCompaction {
    * a fold that keeps them leaves a request the provider refused no smaller.
    */
   keepRecentRounds: number;
-  /** The most tokens a summary may take: the pass leaves room for it (COMPACTION_NOTE_RESERVE_TOKENS at least). */
+  /** The most tokens a summary may take; the pass leaves room for it (summaryRoomTokens). */
   summaryMaxTokens?: number;
   fold: FoldPrivateTail;
   /** Whether a failed round was the provider refusing the request as too long. */
@@ -132,7 +134,7 @@ export function privateTailFold(input: {
     keepRecentRounds: settings.keepRecentRounds,
     summaryMaxTokens: settings.summaryMaxTokens,
     isContextLengthRefusal: (error) => compactor.isContextLengthRefusal?.(error) ?? false,
-    fold: (tail, { keepRecentRounds, previous, journal, signal }) => compactor.compactPrivateTail(pass, tail, {
+    fold: (tail, { keepRecentRounds, previous, journal, signal, summaryMaxTokens }) => compactor.compactPrivateTail(pass, tail, {
       compact: settings.mode === 'ledger' ? ledger : compactor.compactTranscript,
       keepHead: 1,
       keepRecentRounds,
@@ -141,7 +143,7 @@ export function privateTailFold(input: {
       renderNote: (summary) => renderCompactionNote(summary, prompts),
       ...(previous ? { previous } : {}),
       ...(windowTokens !== undefined ? { summarizerContextTokens: windowTokens } : {}),
-      summaryMaxTokens: settings.summaryMaxTokens,
+      summaryMaxTokens: Math.min(settings.summaryMaxTokens, summaryMaxTokens ?? settings.summaryMaxTokens),
       deterministicSummary: journal,
       deterministicFallback: true,
       // The placeholders of both texts are context-manager's ({transcript}, {previous}): text() leaves them in place.

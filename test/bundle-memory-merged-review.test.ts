@@ -82,8 +82,9 @@ describe('step 2 of an Idle Review', () => {
     expect(result).toMatchObject({ ok: true, confirmedWrites: { timelineFolded: 1 } });
   });
 
-  test('a record there is no room to read whole: the refusal does not ask to read it again, and the rest of the plan is written', async () => {
+  test('a record there is no room to read whole, in a recipe that reads less of a page: the refusal does not ask to read it again, and the rest of the plan is written', async () => {
     const s = scene();
+    Object.assign(s.coordinator.config.readBeforeWrite, { maxShowChars: 8000 });
     await s.run('context-full', [final({ handoff: 'Decided.', for_notes: `${FACT}\n`.repeat(600) })]);
     const [id] = s.timeline();
     const { result, said } = await s.run('quiet', [lookup(['meeting day'], [id!]), carry(id!), carry(id!, [])], { timelineFile: undefined }, { ...tidy,

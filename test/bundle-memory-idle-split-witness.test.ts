@@ -191,6 +191,8 @@ describe.skipIf(!HAS_OKFY)('Idle split of an oversized note, real Host, Chronicl
     expect(seen.entries.map(e => e.kind)).toEqual(['credited']);
     expect(seen.attempts).toHaveLength(1);
     // The new start's one other plan is the client's clearing of the clone the lost process left: opened and discarded, never published.
+    // It is not waited for by the start: the client's process is asked for only then.
+    for (const end = Date.now() + 30_000; w.clones().length > 0 && Date.now() < end;) await new Promise(r => setTimeout(r, 50));
     expect([calls('begin'), calls('discard'), calls('publish')]).toEqual([3, 1, 1]);
     expect(w.clones()).toEqual([]);
     untouched();

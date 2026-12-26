@@ -2,8 +2,9 @@ import { resolveReviewPrompts } from './review-prompts.js';
 import {
   DEFAULT_NATIVE_SUFFIX_RESERVE_TOKENS,
   DEFAULT_READ_BEFORE_WRITE_LIMITS,
-  DEFAULT_V1_PRESSURE_HOLD_PERCENT,
+  V1_HOLD_MARGIN_PERCENT,
   DEFAULT_V1_PRESSURE_START_PERCENT,
+  MAX_COMPACTION_SUMMARY_TOKENS,
   NATIVE_LOOKUP_ROUND_ALLOWANCE_TOKENS,
   defaultLookupReserveTokens,
   v1OrdinaryAdmissionCap,
@@ -30,11 +31,11 @@ export function resolvePilotZulip(value: unknown): PilotZulip | undefined {
 export interface ReadBeforeWriteConfig {
   /** Explicitly opt into mandatory Read-Before-Write Memory Review (default: false). */
   enabled?: boolean;
-  /** Maximum writable memory hits returned per `okfy_query` call (default: 5, range: 1..20). */
+  /** Maximum writable memory hits returned per `okfy_query` call (default: 15, range: 1..20). */
   maxQueryHits?: number;
   /** Token budget passed to `okfy_query` (default: 2000, range: 200..4000). */
   maxQueryTokens?: number;
-  /** Character cap passed to `okfy_show` (default: 8000, range: 500..32000). */
+  /** Character cap passed to `okfy_show` (default: 32000, range: 500..32000). */
   maxShowChars?: number;
 }
 
@@ -51,8 +52,9 @@ export type ResolvedReadBeforeWriteConfig =
 export {
   DEFAULT_READ_BEFORE_WRITE_LIMITS,
   DEFAULT_NATIVE_SUFFIX_RESERVE_TOKENS,
-  DEFAULT_V1_PRESSURE_HOLD_PERCENT,
+  V1_HOLD_MARGIN_PERCENT,
   DEFAULT_V1_PRESSURE_START_PERCENT,
+  MAX_COMPACTION_SUMMARY_TOKENS,
   NATIVE_LOOKUP_ROUND_ALLOWANCE_TOKENS,
   defaultLookupReserveTokens,
   v1OrdinaryAdmissionCap,
@@ -148,8 +150,8 @@ export interface NativeReviewConfig {
   /**
    * v1AutoStart with `cacheTtlMs` only: the early start. Both figures are
    * required together: a whole percent of the configured ordinary context
-   * limit (`v1EarlyStartPercent`, a positive integer below the context start,
-   * `v1PressureHoldPercent`; 50 is half the limit) and an idle time (`v1EarlyIdleMs`,
+   * limit (`v1EarlyStartPercent`, a positive integer below the hold,
+   * v1OrdinaryAdmissionCap; 50 is half the limit) and an idle time (`v1EarlyIdleMs`,
    * positive integer milliseconds, below `cacheTtlMs`). The resolved config
    * carries the percent as the fraction `v1EarlyStartFraction` (percent / 100).
    *
@@ -181,15 +183,12 @@ export interface NativeReviewConfig {
   v1EarlyStartPercent?: number;
   v1EarlyIdleMs?: number;
   /**
-   * v1AutoStart: where the Pressure Review starts, in whole percents of the configured ordinary context limit
-   * (agent.contextBudgetTokens). `v1PressureStartPercent` (default 60, with `v1Snapshot` only): from here it runs in the
-   * background and the agent goes on answering. `v1PressureHoldPercent` (default 80): over it a message waits until the
-   * Review has ended. Checked at load: v1EarlyStartPercent < v1PressureStartPercent < v1PressureHoldPercent, and the hold
-   * below contextBudgetTokens less maxTokens (recipe-checks.ts). A recipe that sets neither keeps its earlier
-   * v1EarlyStartPercent of up to 79.
+   * v1Snapshot: where the Pressure Review starts in the background, in whole percents of the configured ordinary context
+   * limit (agent.contextBudgetTokens); 60 unless set. The agent goes on answering beside it. Where a message begins to wait
+   * for it is not a setting: the Host computes that from contextBudgetTokens and maxTokens (v1OrdinaryAdmissionCap).
+   * Checked at load: v1EarlyStartPercent below it, and both below that point (recipe-checks.ts).
    */
   v1PressureStartPercent?: number;
-  v1PressureHoldPercent?: number;
   /**
    * v1AutoStart only. `true`: Review is asked to return, with its final
    * decision (`no_change` or `plan`), an optional short `handoff`: what was
@@ -428,9 +427,7 @@ export interface NativeReviewConfig {
    * Nobody waits for such a pass, so it may read and change more than the one that
    * starts at the full context. `instructions`: recipe guidance for such a pass only, sent after
    * reviewInstructions under a header of its own (the same limits as reviewInstructions). `maxPlanUpdates`: how many updates its one plan may carry, from
-   * ORDINARY_REVIEW_PLAN_UPDATES to MAX_IDLE_REVIEW_PLAN_UPDATES. `maxShowChars`: how much of one page such a
-   * pass reads, from readBeforeWrite.maxShowChars up to MAX_IDLE_REVIEW_SHOW_CHARS (32000), so it can read
-   * a long page whole before it splits or rewrites it. A field left out keeps the ordinary value;
+   * ORDINARY_REVIEW_PLAN_UPDATES to MAX_IDLE_REVIEW_PLAN_UPDATES. A field left out keeps the ordinary value;
    * an object with no field is refused. The start at the full context, the recovery of a held turn, an
    * explicit request and the late Review of a gap keep the ordinary guidance and limits. Nothing else
    * changes: when a pass starts, what it may write, how a create is checked. Absent: every pass as before.
@@ -579,8 +576,8 @@ export interface NativeReviewConfig {
    * it a whole-window v1 pass (not manual, not bounded recovery) starts by
    * itself on one reason only, the Pressure Review: the assembled
    * ordinary request (system, tools and messages, as estimated) reaches the
-   * agreed split, `v1PressureHoldPercent` of the configured ordinary context limit
-   * (default 80; with `v1Snapshot` it starts in the background at
+   * hold (v1OrdinaryAdmissionCap: the configured ordinary context limit less the
+   * longest reply and a margin; with `v1Snapshot` it starts in the background at
    * `v1PressureStartPercent`, default 60). No planning margin
    * (`startHeadroomTokens`) or Review reserve is added to the request, and a
    * Review-only ceiling does not move the threshold; whether the pass fits
@@ -698,7 +695,7 @@ export interface NativeReviewCompactionConfig {
    * with no further fold.
    */
   keepRecentRounds?: number;
-  /** The summary's output allowance (default 2000). Room for a summary of a part of the window: this, 4000 at least. */
+  /** The most a summary may take (default 16000). Less where the Review ceiling leaves little room (summaryRoomTokens). */
   summaryMaxTokens?: number;
   /**
    * 'model' (default): the pass's own model writes the summary (so the fold reuses the pass's prompt cache),
@@ -719,14 +716,11 @@ export interface ResolvedNativeReviewCompactionConfig {
 
 /** nativeReview.v1IdleReview: the most its limits may be set to. */
 export const MAX_IDLE_REVIEW_PLAN_UPDATES = 16;
-/** nativeReview.v1IdleReview.maxShowChars: the most of one page an idle pass may read (okfy_show's cap). */
-export const MAX_IDLE_REVIEW_SHOW_CHARS = 32_000;
 
 /** nativeReview.v1IdleReview as a recipe writes it. */
 export interface IdleReviewConfig {
   instructions?: string;
   maxPlanUpdates?: number;
-  maxShowChars?: number;
   quietAfterMs?: number;
   quietMinIntervalMs?: number;
   quietHours?: [number, number] | null;
@@ -737,8 +731,6 @@ export interface IdleReviewConfig {
 export interface ResolvedIdleReviewConfig {
   instructions?: string;
   maxPlanUpdates: number;
-  /** Set only when the recipe widens it. */
-  maxShowChars?: number;
   /** The quiet start (quietAfterMs set): how long nothing happened, how seldom it may start, and in which local hours. */
   quiet?: { afterMs: number; minIntervalMs: number; hours?: [number, number] };
   /** nativeReview.v1IdleReview.fold: an Idle Review is two passes, the second of which folds timeline pages into topic pages (default beside v1TimelineFiles). */
@@ -774,9 +766,8 @@ export interface ResolvedNativeReviewConfig {
   /** v1AutoStart + cacheTtlMs: the early, unheld start (NativeReviewConfig.v1EarlyStartPercent / 100); set together. */
   v1EarlyStartFraction?: number;
   v1EarlyIdleMs?: number;
-  /** NativeReviewConfig.v1PressureStartPercent and v1PressureHoldPercent; absent: their defaults (review-room.ts). */
+  /** NativeReviewConfig.v1PressureStartPercent; absent: DEFAULT_V1_PRESSURE_START_PERCENT. */
   v1PressureStartPercent?: number;
-  v1PressureHoldPercent?: number;
   /** v1AutoStart: Review's handoff opens the next window (NativeReviewConfig.v1Handoff). */
   v1Handoff?: true;
   /** v1Handoff: one wake by the Host for the window a handoff opens, and when (NativeReviewConfig.v1HandoffWake). */
@@ -948,7 +939,7 @@ export const DEFAULT_ROLLOVER_ALERT_KIND = 'bundle-rollover-blocked';
  */
 const RETIRED_LIMITS: ReadonlySet<string> = new Set([
   'readBeforeWrite.maxReadCalls', 'readBeforeWrite.maxRounds',
-  'nativeReview.v1IdleReview.maxReadCalls', 'nativeReview.v1IdleReview.maxRounds',
+  'nativeReview.v1IdleReview.maxReadCalls', 'nativeReview.v1IdleReview.maxRounds', 'nativeReview.v1IdleReview.maxShowChars',
   'nativeReview.compaction.maxCompactions',
 ]);
 const isRetiredLimit = (option: string): boolean => RETIRED_LIMITS.has(option);
@@ -1089,7 +1080,6 @@ const NATIVE_REVIEW_KEYS = new Set([
   'v1EarlyStartPercent',
   'v1EarlyIdleMs',
   'v1PressureStartPercent',
-  'v1PressureHoldPercent',
   'v1Handoff',
   'v1HandoffWake',
   'v1Snapshot',
@@ -1141,7 +1131,7 @@ function percentFormRefusal(percentKey: string, value: unknown): string {
   return `was removed: write ${percentKey}${percent !== undefined ? `: ${percent}` : ''} (a whole percent of the context limit) instead`;
 }
 
-const IDLE_REVIEW_KEYS = new Set(['instructions', 'maxPlanUpdates', 'maxShowChars', 'quietAfterMs', 'quietMinIntervalMs', 'quietHours', 'fold']);
+const IDLE_REVIEW_KEYS = new Set(['instructions', 'maxPlanUpdates', 'quietAfterMs', 'quietMinIntervalMs', 'quietHours', 'fold']);
 const COMPACTION_KEYS = new Set(['enabled', 'triggerFraction', 'keepRecentRounds', 'summaryMaxTokens', 'mode']);
 
 /** nativeReview.compaction (see NativeReviewConfig): on unless the recipe says `enabled: false` (then undefined). */
@@ -1167,7 +1157,8 @@ function resolveNativeCompaction(raw: unknown): ResolvedNativeReviewCompactionCo
   const resolved: ResolvedNativeReviewCompactionConfig = {
     triggerFraction,
     keepRecentRounds: boundedSafeIntOption(obj.keepRecentRounds, 'nativeReview.compaction.keepRecentRounds', 2, 0, 8),
-    summaryMaxTokens: boundedSafeIntOption(obj.summaryMaxTokens, 'nativeReview.compaction.summaryMaxTokens', 2000, 256, 16_000),
+    summaryMaxTokens: boundedSafeIntOption(obj.summaryMaxTokens, 'nativeReview.compaction.summaryMaxTokens',
+      MAX_COMPACTION_SUMMARY_TOKENS, 256, MAX_COMPACTION_SUMMARY_TOKENS),
     mode: obj.mode === 'ledger' ? 'ledger' : 'model',
   };
   return obj.enabled === false ? undefined : resolved;
@@ -1192,7 +1183,7 @@ function resolveIdleReview(
   }
   // quietHours: null is the same as absent.
   if (!keys.some((key) => obj[key] !== undefined && !(key === 'quietHours' && obj[key] === null))) {
-    throw new Error(`${name} must set at least one of instructions, maxPlanUpdates, maxShowChars, quietAfterMs, fold`);
+    throw new Error(`${name} must set at least one of instructions, maxPlanUpdates, quietAfterMs, fold`);
   }
   if (!v1AutoStart) throw new Error(`${name} requires v1AutoStart: true`);
   if (!readBeforeWrite.enabled) throw new Error(`${name} requires readBeforeWrite.enabled: true`);
@@ -1215,16 +1206,11 @@ function resolveIdleReview(
   }
   // Omitted: on where the Host writes the timeline pages an idle pass folds, off where it does not.
   const fold = obj.fold === undefined ? v1TimelineFiles : obj.fold;
-  // Never below the ordinary pass: the option only widens.
-  const maxShowChars = obj.maxShowChars === undefined ? undefined
-    : boundedSafeIntOption(obj.maxShowChars, 'nativeReview.v1IdleReview.maxShowChars',
-      readBeforeWrite.maxShowChars, readBeforeWrite.maxShowChars, MAX_IDLE_REVIEW_SHOW_CHARS);
   const quiet = resolveQuietStart(obj, name);
   return {
     ...(instructions !== undefined ? { instructions } : {}),
     maxPlanUpdates: boundedSafeIntOption(obj.maxPlanUpdates, 'nativeReview.v1IdleReview.maxPlanUpdates',
       ORDINARY_REVIEW_PLAN_UPDATES, ORDINARY_REVIEW_PLAN_UPDATES, MAX_IDLE_REVIEW_PLAN_UPDATES),
-    ...(maxShowChars !== undefined && maxShowChars > readBeforeWrite.maxShowChars ? { maxShowChars } : {}),
     ...(quiet ? { quiet } : {}),
     ...(fold ? { fold: true as const } : {}),
   };
@@ -1335,9 +1321,8 @@ function resolveNativeReviewConfig(
     if (!v1AutoStart) throw new Error('bundle-memory nativeReview.cacheTtlMs requires v1AutoStart: true');
     cacheTtl = { cacheTtlMs: ttl, cacheTtlMarginMs: margin };
   }
-  const pressure = resolvePressurePercents(obj, v1AutoStart !== undefined);
-  const earlyFraction = v1FractionFromPercent(obj, 'v1EarlyStartPercent',
-    (pressure.v1PressureHoldPercent ?? DEFAULT_V1_PRESSURE_HOLD_PERCENT) - 1);
+  const pressure = resolvePressureStart(obj);
+  const earlyFraction = v1FractionFromPercent(obj, 'v1EarlyStartPercent', 99);
   let early: { v1EarlyStartFraction: number; v1EarlyIdleMs: number } | undefined;
   if (earlyFraction !== undefined || obj.v1EarlyIdleMs !== undefined) {
     const idle = obj.v1EarlyIdleMs;
@@ -1520,32 +1505,18 @@ function v1FractionFromPercent(
   return percent / 100;
 }
 
-/** v1PressureStartPercent and v1PressureHoldPercent as set, once they and v1EarlyStartPercent stand in order. */
-function resolvePressurePercents(
-  obj: Record<string, unknown>, v1AutoStart: boolean,
-): Pick<ResolvedNativeReviewConfig, 'v1PressureStartPercent' | 'v1PressureHoldPercent'> {
-  const set: Pick<ResolvedNativeReviewConfig, 'v1PressureStartPercent' | 'v1PressureHoldPercent'> = {};
-  for (const key of ['v1PressureStartPercent', 'v1PressureHoldPercent'] as const) {
-    if (v1FractionFromPercent(obj, key, 99) === undefined) continue;
-    if (!v1AutoStart) throw new Error(`bundle-memory nativeReview.${key} requires v1AutoStart: true`);
-    set[key] = obj[key] as number;
-  }
-  if (set.v1PressureStartPercent !== undefined && obj.v1Snapshot !== true) {
+/** v1PressureStartPercent as set, once v1EarlyStartPercent is below it. */
+function resolvePressureStart(obj: Record<string, unknown>): Pick<ResolvedNativeReviewConfig, 'v1PressureStartPercent'> {
+  if (v1FractionFromPercent(obj, 'v1PressureStartPercent', 99) === undefined) return {};
+  const start = obj.v1PressureStartPercent as number;
+  if (obj.v1Snapshot !== true) {
     throw new Error('bundle-memory nativeReview.v1PressureStartPercent requires v1Snapshot: true (without it no Pressure Review starts in the background)');
   }
-  if (Object.keys(set).length === 0 || obj.v1Snapshot !== true) return set;
-  const start = set.v1PressureStartPercent ?? DEFAULT_V1_PRESSURE_START_PERCENT;
-  const hold = set.v1PressureHoldPercent ?? DEFAULT_V1_PRESSURE_HOLD_PERCENT;
   const early = obj.v1EarlyStartPercent;
-  const shown = (key: keyof typeof set, percent: number) => `${key} (${percent}${set[key] === undefined ? ', the default' : ''})`;
-  if (start >= hold) {
-    throw new Error(`bundle-memory nativeReview.${shown('v1PressureStartPercent', start)} must be below ${shown('v1PressureHoldPercent', hold)}: ` +
-      'the Pressure Review starts in the background before a message has to wait for it');
-  }
   if (typeof early === 'number' && early >= start) {
-    throw new Error(`bundle-memory nativeReview.v1EarlyStartPercent (${early}) must be below ${shown('v1PressureStartPercent', start)}`);
+    throw new Error(`bundle-memory nativeReview.v1EarlyStartPercent (${early}) must be below v1PressureStartPercent (${start})`);
   }
-  return set;
+  return { v1PressureStartPercent: start };
 }
 
 function resolveV1AutoStart(obj: Record<string, unknown>): ResolvedNativeReviewConfig['v1AutoStart'] {

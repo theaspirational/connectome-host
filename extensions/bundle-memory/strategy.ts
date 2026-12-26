@@ -70,7 +70,6 @@ import {
   DEFAULT_V1_HOLD_TIMEOUT_MS,
   V1_GAP_REASONS,
   V1_CARRY_TURNS_MAX_FRACTION,
-  DEFAULT_V1_PRESSURE_HOLD_PERCENT,
   DEFAULT_V1_PRESSURE_START_PERCENT,
   V1_TIMELINE_MAX_OWED_BYTES,
   V1_TIMELINE_MAX_OWED_ENTRIES,
@@ -90,7 +89,7 @@ import type { BundleMemoryCoordinator, LateReviewRoute, NativeReviewPassCode, Na
 import { correctionLabels } from './coordinator.js';
 import { buildAtomicUnits, checkCutAt, getToolResultIds, getToolUseIds, type CutAtBlocker } from './cut-planner.js';
 import { isPrivateAttemptViewSupported } from './host-private-attempts.js';
-import { COMPACTION_NOTE_RESERVE_TOKENS, effectiveNativeOutputReserveTokens } from './review-room.js';
+import { effectiveNativeOutputReserveTokens } from './review-room.js';
 import { messagesAfter, requestHead, sentRequest, type SentRequest } from './request-prefix.js';
 import {
   REVIEW_FAILED_KIND,
@@ -525,8 +524,7 @@ export interface NativeReviewAssessment {
   reason: string;
   /**
    * Why a due pass began: the start threshold (under v1AutoStart, the
-   * assembled ordinary request reaching `v1PressureHoldPercent` of the configured ordinary
-   * limit), the configured idle delay, a bounded source, or a manual request.
+   * assembled ordinary request reaching the hold, v1OrdinaryAdmissionCap), the configured idle delay, a bounded source, or a manual request.
    */
   trigger?: 'pressure' | 'idle' | 'recovery' | 'manual';
   /**
@@ -535,7 +533,7 @@ export interface NativeReviewAssessment {
    */
   idleStart?: V1IdleStartFact;
   /**
-   * v1AutoStart: `v1PressureHoldPercent` of the configured ordinary limit; the assembled ordinary
+   * v1AutoStart: the hold (v1OrdinaryAdmissionCap); the assembled ordinary
    * request (prefixTokens, no margin or reserve added) starts the pass at it.
    */
   contextStartTokens?: number;
@@ -1234,6 +1232,8 @@ export class BundleMemoryStrategy implements ContextStrategy {
    * is sent. In memory only: a restarted Host has none.
    */
   private v1Reading: V1ProviderReading | null = null;
+  /** The longest reply of an ordinary request (agent.maxTokens), as last read from the framework (v1AdmissionCap). */
+  private v1ReplyTokens = 0;
   /**
    * The ordinary stream now open on this window (cacheTtlMs only): the rows
    * its opening compile selected, each with its digest as that select read
@@ -2183,13 +2183,13 @@ export class BundleMemoryStrategy implements ContextStrategy {
     return !this.v1InputWaiting(call, 'early');
   }
 
-  /** Where a message begins to wait for the Pressure Review, in percent of the configured limit. */
-  private v1HoldPercent(): number {
-    return this.config.nativeReview.v1PressureHoldPercent ?? DEFAULT_V1_PRESSURE_HOLD_PERCENT;
-  }
-
+  /** Where a message begins to wait for the Pressure Review, of the limit and the longest reply in effect. */
   private v1AdmissionCap(limitTokens: number): number {
-    return v1OrdinaryAdmissionCap(limitTokens, this.v1HoldPercent());
+    const { suffixReserveTokens, lookupReserveTokens, outputReserveTokens, reviewCeilingTokens } = this.config.nativeReview;
+    const live = this.coordinator.getConfiguredContextLimitTokens(), usable = this.coordinator.getUsableBudgetTokens();
+    if (live !== null && usable !== null) this.v1ReplyTokens = live - usable;
+    return v1OrdinaryAdmissionCap({ configuredLimitTokens: limitTokens, maxTokens: this.v1ReplyTokens, suffixReserveTokens, lookupReserveTokens,
+      ...(outputReserveTokens !== undefined ? { outputReserveTokens } : {}), ...(reviewCeilingTokens !== undefined ? { reviewCeilingTokens } : {}) });
   }
 
   /**
@@ -4146,7 +4146,7 @@ export class BundleMemoryStrategy implements ContextStrategy {
           if (!shortens) return null;
           const units = (view ?? this.planV1PressureView(ctx, gate, gate.activeMessages.at(-1)!.sequence))?.units;
           if (!units) return null;
-          const noteTokens = Math.max(COMPACTION_NOTE_RESERVE_TOKENS, cfg.compaction!.summaryMaxTokens);
+          const noteTokens = cfg.compaction!.summaryMaxTokens;
           const ask = windowCompactionAsk({ fromSequence: units[0]!.startSeq, throughSequence: units.at(-1)!.endSeq, later: true, noteTokens,
             ...(timelineContext !== undefined ? { context: timelineContext } : {}) }, this.coordinator.reviewPrompts);
           return windowRoomFor({
@@ -4159,14 +4159,14 @@ export class BundleMemoryStrategy implements ContextStrategy {
         if (!view) {
           // v1AutoStart (a whole v1 window only): the agreed split. The
           // assembled ordinary request alone (system, tools, messages; no
-          // margin, suffix or output reserve) against v1PressureHoldPercent of the configured
-          // ordinary limit; a Review-only ceiling, tighter or larger, does not
+          // margin, suffix or output reserve) against the hold
+          // (v1OrdinaryAdmissionCap); a Review-only ceiling, tighter or larger, does not
           // move it (Review fit is checked below, as before). The legacy
           // reserve and idle-only starts do not apply; the idle + cache TTL
           // start begins only on the operator's estimate (v1TtlStart).
           const auto = v1Opening && cfg.v1AutoStart === true;
           if (auto) {
-            const contextStartTokens = v1StartTokens(ceiling.configuredLimitTokens, this.v1HoldPercent());
+            const contextStartTokens = this.v1AdmissionCap(ceiling.configuredLimitTokens);
             Object.assign(figures, { contextStartTokens });
             // Measured as admission measures (v1Measure).
             if (measuredPrefix.basis === 'provider') Object.assign(figures, { measuredTokens: prefixTokens });
@@ -4243,7 +4243,7 @@ export class BundleMemoryStrategy implements ContextStrategy {
         } else {
           if (!forced) trigger = pressureView ? 'pressure' : 'recovery';
           if (pressureView) {
-            Object.assign(figures, { contextStartTokens: v1StartTokens(ceiling.configuredLimitTokens, this.v1HoldPercent()) });
+            Object.assign(figures, { contextStartTokens: this.v1AdmissionCap(ceiling.configuredLimitTokens) });
             if (!forced) autoStart = 'context-limit';
             // The window through B as the last ordinary request held it
             // (its reviewed leading units stay as context), or nothing: a
@@ -4879,7 +4879,7 @@ export class BundleMemoryStrategy implements ContextStrategy {
         this.saveV1Pressure();
         if (this.nativeAlertCode === ADMISSION_HELD_CODE || this.nativeAlertCode === ADMISSION_NO_ROOM_CODE) {
           this.clearNativeAlert(`Ordinary turn admitted: request ~${actual} tokens within ${cap} ` +
-            `(${this.v1HoldPercent()}% of the configured context limit ${effectiveLimit})`);
+            `(the configured context limit ${effectiveLimit} less the longest reply and a margin)`);
         }
       }
       return { admitted: true };
@@ -4889,7 +4889,7 @@ export class BundleMemoryStrategy implements ContextStrategy {
     return {
       admitted: false,
       reason: `ordinary request ~${actual} tokens (${measured.basis === 'provider' ? 'provider reading plus later rows' : 'assembled estimate'}) ` +
-        `is over ${cap} (${this.v1HoldPercent()}% of the configured context limit ${effectiveLimit}); held for Memory Review`,
+        `is over ${cap} (the configured context limit ${effectiveLimit} less the longest reply and a margin); held for Memory Review`,
       budget: cap,
       actual,
     };
@@ -8471,7 +8471,7 @@ export class BundleMemoryStrategy implements ContextStrategy {
     if (cfg.compaction?.mode !== 'model') return null;
     const units = buildAtomicUnits(input.rows, (row) => this.v1NoteTokens(renderLateRows([row], LATE_TRANSCRIPT_UNCUT).lines.join('\n')),
       undefined, { closeUnanswered: true });
-    const noteTokens = Math.max(COMPACTION_NOTE_RESERVE_TOKENS, cfg.compaction.summaryMaxTokens);
+    const noteTokens = cfg.compaction.summaryMaxTokens;
     return windowRoomFor({
       units, ceilingTokens, noteTokens, spareTokens: cfg.lookupReserveTokens,
       startTokens: this.v1LateStartTokens(buildLateTranscript({ ...input, compacted: { notes: [], from: input.fromSequence }, maxChars: Number.MAX_SAFE_INTEGER })),

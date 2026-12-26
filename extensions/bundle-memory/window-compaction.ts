@@ -14,6 +14,7 @@ import type { NormalizedMessage } from '@animalabs/membrane';
 import type { Sequence } from '@animalabs/context-manager';
 import { proveOfferedBoundary, type NativeExposureProof } from './native-review.js';
 import { DEFAULT_REVIEW_PROMPTS, type ReviewPrompts } from './review-prompts.js';
+import { COMPACTION_NOTE_RESERVE_TOKENS, summaryRoomTokens } from './review-room.js';
 
 /** No plan of parts fits, or the notes came out too long for one. */
 export const WINDOW_OVER_CEILING = 'over-ceiling';
@@ -67,9 +68,19 @@ export function planWindowParts(room: WindowRoom, from = 0): number[] | null {
   }
 }
 
-/** The room with as much of its spare as the parts can leave free, or null where no parts make the Review fit. */
+/**
+ * The room as its parts can be planned, or null where no parts make the Review fit: with the spare left free, else without;
+ * in the fewest parts, and with notes of up to `noteTokens` where the ceiling has the room (summaryRoomTokens) and that
+ * takes no part more than short ones do.
+ */
 export function windowRoomFor(room: WindowRoom): WindowRoom | null {
-  return [room, { ...room, spareTokens: 0 }].find((one) => planWindowParts(one) !== null) ?? null;
+  const notes = [summaryRoomTokens(room.noteTokens, room.ceilingTokens - room.besideTokens), COMPACTION_NOTE_RESERVE_TOKENS];
+  for (const spareTokens of [room.spareTokens, 0]) {
+    const planned = notes.map((noteTokens) => ({ ...room, spareTokens, noteTokens }))
+      .flatMap((one) => { const parts = planWindowParts(one); return parts ? [{ one, parts: parts.length }] : []; });
+    if (planned.length > 0) return planned.reduce((best, next) => next.parts < best.parts ? next : best).one;
+  }
+  return null;
 }
 
 type Step<T, F> = ({ ok: true } & T) | { ok: false; failure: F };

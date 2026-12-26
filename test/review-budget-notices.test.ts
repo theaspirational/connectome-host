@@ -491,7 +491,7 @@ describe('pre-admission overflow: the ordinary-room hold and the held input over
     // Any other basis is the admission cap, as before.
     const cap = reviewBudgetNotice('bundle-native-review-budget', { ...data, basis: 'other' })!;
     expect(cap).not.toHaveProperty('basis');
-    expect(reviewBudgetText(cap)).toContain('is over the admission cap 3616 (80% of the configured context limit 20000)');
+    expect(reviewBudgetText(cap)).toContain('is over the admission cap 3616 (the configured context limit 20000 less the longest reply and a margin)');
 
     const room = { reason: 'context-limit' as const, outcome: 'held' as const, cause: 'held-input-exceeds-room' as const,
       attempts: 1, actualTokens: 13_514, capTokens: 3_616, heldInputTokens: 9_898, ordinaryRoomTokens: 3_616 };
@@ -588,7 +588,7 @@ describe('v1 ordinary admission hold: service home warning (offline fixture)', (
     });
     await f.settle();
     const heldText = 'Ordinary turn held before sending: request estimate ~76341 tokens is over the admission cap 70000 ' +
-      '(80% of the configured context limit 100000). Nothing of it was sent and its input is kept; bounded Memory Review ' +
+      '(the configured context limit 100000 less the longest reply and a margin). Nothing of it was sent and its input is kept; bounded Memory Review ' +
       'recovery is running.';
     const posted = f.posts.slice(before).map(notice);
     expect(posted).toContain(`**Warning: Ordinary turn held for Memory Review**\n\n**Details:** ${heldText}`);

@@ -22,7 +22,7 @@ const size = (h: V1Host, request: ProviderRequest) => (h.strategy as unknown as 
   .nativeRequestEstimator({ messages: (request as { extra?: { normalizedMessages?: unknown } }).extra?.normalizedMessages ?? request.messages });
 
 /** A Host with no automatic start below 80%: the Review of a scene is asked for. */
-const scene = (reviewCeilingTokens: number, more: V1HostOptions = {}) => clockedHost({ ...more, nativeReview: {
+const scene = (reviewCeilingTokens: number, more: V1HostOptions = {}) => clockedHost({ maxTokens: 16_384, ...more, nativeReview: {
   v1EarlyStartPercent: undefined, v1EarlyIdleMs: undefined, v1Snapshot: undefined, suffixReserveTokens: 500,
   cacheTtlMs: undefined, cacheTtlMarginMs: undefined, reviewCeilingTokens, ...more.nativeReview } });
 const review = (h: V1Host) => h.strategy.triggerMemoryReview();
@@ -54,10 +54,16 @@ describe('the parts of a window (planWindowParts)', () => {
     expect(planWindowParts(room([80], 50))).toBeNull();
   });
   test('spare room is left where the parts allow it, else the Review only has to start', () => {
-    expect(windowRoomFor(room([10, 10, 10, 10], 55, { spareTokens: 10 }))).toMatchObject({ spareTokens: 10 });
-    expect(planWindowParts(room([10, 10, 10, 10], 55, { spareTokens: 10 }))).toEqual([2]);
-    expect(windowRoomFor(room([10, 10, 10, 10], 55, { spareTokens: 100 }))).toMatchObject({ spareTokens: 0 });
-    expect(windowRoomFor(room([80], 50))).toBeNull();
+    const units = [10_000, 10_000, 10_000, 10_000];
+    const at = (sizes: number[], ceilingTokens: number, over: Partial<WindowRoom> = {}) => room(sizes, ceilingTokens,
+      { besideTokens: 20_000, noteTokens: 5_000, startTokens: 20_000 + sizes.reduce((a, b) => a + b, 0), ...over });
+    expect(windowRoomFor(at(units, 55_000, { spareTokens: 10_000 }))).toMatchObject({ spareTokens: 10_000, noteTokens: 5_000 });
+    expect(planWindowParts(at(units, 55_000, { spareTokens: 10_000 }))).toEqual([2]);
+    expect(windowRoomFor(at(units, 55_000, { spareTokens: 100_000 }))).toMatchObject({ spareTokens: 0 });
+    expect(windowRoomFor(at([80_000], 50_000))).toBeNull();
+    // Long notes only where the ceiling has the room for them, and no part more is made for their sake.
+    expect(windowRoomFor(at(Array(8).fill(10_000), 90_000, { noteTokens: 16_000 }))).toMatchObject({ noteTokens: 16_000 });
+    expect(windowRoomFor(at([...units, 10_000], 45_000, { noteTokens: 16_000 }))).toMatchObject({ noteTokens: 4_000 });
   });
 });
 
@@ -396,7 +402,7 @@ describe('a Gap Review of a stretch too long for its route', () => {
     h.scripted.ordinary.push(() => [{ type: 'tool_use', id: 'call-1', name: 'memory--okfy_overview', input: {} }],
       () => text('LONG-ANSWER ' + prose(4_000)));
     await turns(h);
-    await gapFrom(h, clock, 'WAKE: ' + prose(more.contextBudgetTokens ? 90_000 : 40_000));
+    await gapFrom(h, clock, 'WAKE: ' + prose(more.contextBudgetTokens ? 110_000 : 40_000));
     provenBundle(h, h.strategy.getV1Gaps()[0]!);
     return { h, clock };
   }

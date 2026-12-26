@@ -489,8 +489,8 @@ const PILOT_REFUSAL = 'bundle-memory does not support this pilot configuration: 
 /** The extension's fixed refusal reasons (extensions/bundle-memory/dispatch.ts), by code. */
 const ADMISSION_REASONS: ReadonlyArray<readonly [RegExp, FailureCode]> = [
   [/^requires the bundle-memory strategy and no companion extensions/, 'companion-extensions'],
-  [/^explicitly disable modules\.workspace/, 'workspace-module-enabled'],
-  [/^agent\.toolPresentation requires/, 'tool-presentation'],
+  [/^modules\.workspace[ .]/, 'workspace-reaches-memory'],
+  [/^agent\.toolPresentation is/, 'tool-presentation'],
   [/^modules\.[A-Za-z_]\w*$/, 'module-not-supported'],
   [/^conversations, subconscious readers and codeExecution/, 'incompatible-features'],
   [/^requires exactly one resolved connector/, 'connector-set'],

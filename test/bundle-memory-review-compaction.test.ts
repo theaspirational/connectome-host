@@ -30,7 +30,7 @@ import {
   type FoldPrivateTail,
   type NativeReviewCompaction,
 } from '../extensions/bundle-memory/review-compaction.js';
-import { COMPACTION_NOTE_RESERVE_TOKENS, defaultLookupReserveTokens, DEFAULT_READ_BEFORE_WRITE_LIMITS } from '../extensions/bundle-memory/review-room.js';
+import { COMPACTION_NOTE_RESERVE_TOKENS, summaryRoomTokens, defaultLookupReserveTokens, DEFAULT_READ_BEFORE_WRITE_LIMITS } from '../extensions/bundle-memory/review-room.js';
 import { runMemoryReview, type NativeReviewPassOptions } from '../extensions/bundle-memory/review-runner.js';
 
 const AGENT = 'PilotAgent';
@@ -236,7 +236,7 @@ describe('nativeReview.compaction', () => {
     if (folds.length > 1) expect(folds[1]!.previous).toContain('Pass journal');
     // No limit is stated, and no count of what is left.
     expect(JSON.stringify(sent)).not.toMatch(/remaining(?:ReadCalls|Rounds)|rounds left|Budget:/);
-    expect(JSON.stringify(sent[0])).toContain('Read as much as you need. A search returns at most 5 hits,');
+    expect(JSON.stringify(sent[0])).toContain('Read as much as you need. A search returns at most 15 hits,');
   }, 30_000);
 
   test('a plan that replaces a page read only in a folded round is refused until the page is read again', async () => {
@@ -423,46 +423,46 @@ describe('nativeReview.compaction: an early crossing', () => {
     for (const tail of sent) expect(sentTokens(tail)).toBeLessThanOrEqual(ceiling);
   }, 30_000);
 
-  test('a longer summary keeps its own room: a lookup leaves what the recipe allows a summary to take', async () => {
-    const ceiling = await firstRequestTokens() + OUTPUT + 11_000;
-    const ask = scripted([show('notes/a'), show('notes/b'), show('notes/c'), noChange]);
-    await run(setup(SIZE), early(ask.send, ceiling, keep2(frameworkFold(), { summaryMaxTokens: 8_000 })));
-    expect(JSON.stringify(ask.sent[2])).toContain(noteText('notes/b', SIZE));
-    expect(JSON.stringify(ask.sent[3])).toContain('There was no room for these in this answer.');
-    const usual = scripted([show('notes/a'), show('notes/b'), show('notes/c'), noChange]);
-    await run(setup(SIZE), early(usual.send, ceiling, keep2(frameworkFold())));
-    expect(JSON.stringify(usual.sent[3])).toContain(noteText('notes/c', SIZE));
+  test('a longer summary keeps its own room, and never more than a quarter of what the ceiling leaves: the reads go on under a small one', async () => {
+    const first = await firstRequestTokens() + OUTPUT;
+    const reads = async (room: number, over: Partial<NativeReviewCompaction> = {}) => {
+      const allowed: Array<number | undefined> = [];
+      const fold = frameworkFold();
+      const { send, sent } = scripted([show('notes/a'), show('notes/b'), show('notes/c'), noChange]);
+      const result = await run(setup(SIZE), early(send, first + room, keep2((tail, o) => { allowed.push(o.summaryMaxTokens); return fold(tail, o); }, over)));
+      expect(decision(result)).toBe('no_change');
+      for (const tail of sent) expect(sentTokens(tail)).toBeLessThanOrEqual(first + room);
+      return { allowed, third: JSON.stringify(sent[3]) };
+    };
+    // A small ceiling: the same reads whatever the recipe lets a summary take, and the summary is asked for no longer than its room.
+    for (const summaryMaxTokens of [2_000, 16_000]) {
+      const small = await reads(11_000, { summaryMaxTokens });
+      expect(small.third).toContain(noteText('notes/c', SIZE));
+      expect(small.allowed.every((most) => most === COMPACTION_NOTE_RESERVE_TOKENS)).toBe(true);
+    }
+    expect(summaryRoomTokens(2_000, 1_000_000)).toBe(COMPACTION_NOTE_RESERVE_TOKENS);
+    expect(summaryRoomTokens(16_000, 40_000)).toBe(10_000);
+    // What is left beside a conversation of 135_616 tokens and a reply of 16_384 in a window of 272_000.
+    expect(summaryRoomTokens(16_000, 272_000 - 135_616 - 16_384)).toBe(16_000);
   });
 
   test('where a page has no room beside the rounds so far, the next round folds them, and the page is read when it is asked for again', async () => {
-    const ceiling = await firstRequestTokens() + OUTPUT + 11_000;
+    const ceiling = await firstRequestTokens() + OUTPUT + 8_200;
     const { send, sent } = scripted([show('notes/a'), show('notes/b'), show('notes/c'), show('notes/c'), show('notes/d'), noChange]);
     const s = setup(SIZE);
-    const result = await run(s, early(send, ceiling, keep2(frameworkFold(), { summaryMaxTokens: 8_000 })));
+    // Two short pages, then long ones: beside a, b and the room of their summary there is none for c.
+    const long = s.fake.memory.show!;
+    s.fake.memory.show = async (id, o) => /[ab]$/.test(id)
+      ? { id, exists: true, content: noteText(id, 7_000), sha256: digest(noteText(id, 7_000)), truncated: false } : long(id, o);
+    const result = await run(s, early(send, ceiling, keep2(frameworkFold())));
     expect(decision(result)).toBe('no_change');
     expect(result).not.toHaveProperty('nativeCorrection');
     // Round 4 is told that page c had no room, over a tail that held a and b and is folded under its trigger.
     expect(JSON.stringify(sent[3])).toContain('Ask for them in your next lookup if you still need them.');
-    expect(JSON.stringify(sent[3])).not.toContain(noteText('notes/b', SIZE));
+    expect(JSON.stringify(sent[3])).not.toContain(noteText('notes/b', 7_000));
     expect(compactionsOf(result)![0]).toMatchObject({ round: 4, evicted: ['notes/a', 'notes/b'] });
     expect(JSON.stringify(sent[4])).toContain(noteText('notes/c', SIZE));
     for (const tail of sent) expect(sentTokens(tail)).toBeLessThanOrEqual(ceiling);
-  });
-
-  test('an idle pass reads a long page up to its own amount, and up to the ordinary one where that has no room', async () => {
-    const long = 'x'.repeat(40_000);
-    for (const [room, asked, kept] of [[20_000, [32_000], 32_000], [6_000, [32_000, 8_000], 8_000]] as const) {
-      const s = setup();
-      const caps: number[] = [];
-      s.fake.memory.show = async (id, o) => {
-        caps.push(o!.maxChars!);
-        return { id, exists: true, content: long.slice(0, o!.maxChars), sha256: digest(long), truncated: true };
-      };
-      const { send, sent } = scripted([show('notes/a'), noChange]);
-      await run(s, { ...early(send, await firstRequestTokens() + OUTPUT + room), idleReview: { maxPlanUpdates: 4, maxShowChars: 32_000 } });
-      expect(caps).toEqual([...asked]);
-      expect(/x{100,}/.exec(JSON.stringify(sent[1]))![0]).toHaveLength(kept);
-    }
   });
 
   test('a page that has no room beside a fold either is not promised for later', async () => {
@@ -773,7 +773,7 @@ describe('review-compaction helpers', () => {
   });
 
   test('defaultLookupReserveTokens: one search, one page, the step that asks and the note of a fold', () => {
-    expect(defaultLookupReserveTokens(DEFAULT_READ_BEFORE_WRITE_LIMITS)).toBe(2000 + 4000 + 1024 + COMPACTION_NOTE_RESERVE_TOKENS);
+    expect(defaultLookupReserveTokens(DEFAULT_READ_BEFORE_WRITE_LIMITS)).toBe(2000 + 16_000 + 1024 + COMPACTION_NOTE_RESERVE_TOKENS);
     expect(defaultLookupReserveTokens({ maxQueryTokens: 200, maxShowChars: 32_000 })).toBe(200 + 16_000 + 1024 + COMPACTION_NOTE_RESERVE_TOKENS);
   });
 
@@ -848,7 +848,7 @@ describe('nativeReview.compaction recipe option', () => {
     }).nativeReview.compaction;
   };
   test('on by default, off only with enabled: false, and bounded fields', () => {
-    const defaults = { triggerFraction: 0.85, keepRecentRounds: 2, summaryMaxTokens: 2000, mode: 'model' };
+    const defaults = { triggerFraction: 0.85, keepRecentRounds: 2, summaryMaxTokens: 16_000, mode: 'model' };
     expect(resolve(undefined)).toEqual(defaults as never);
     expect(resolve({ enabled: true })).toEqual(defaults as never);
     expect(resolve({ triggerFraction: 0.5 })).toEqual({ ...defaults, triggerFraction: 0.5 } as never);

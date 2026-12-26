@@ -175,11 +175,11 @@ describe('the recipe', () => {
     expect(resolveBundleMemoryConfig(raw).nativeReview).toMatchObject({ enabled: true, v1IdleReview: { fold: true, maxPlanUpdates: 8 } });
     expect(bundleMemoryRecipeFault({ recipe: { agent: { contextBudgetTokens: 160_000 } }, maxTokens: 16_384, config: raw, writtenConfig: raw } as never)).toBeUndefined();
     expect(retiredLimitsOf(raw)).toEqual(['readBeforeWrite.maxReadCalls', 'readBeforeWrite.maxRounds',
-      'nativeReview.v1IdleReview.maxReadCalls', 'nativeReview.v1IdleReview.maxRounds', 'nativeReview.compaction.maxCompactions']);
+      'nativeReview.v1IdleReview.maxReadCalls', 'nativeReview.v1IdleReview.maxRounds', 'nativeReview.v1IdleReview.maxShowChars', 'nativeReview.compaction.maxCompactions']);
   });
 
   test('an Idle Review that only widened the limits that are gone', () => {
-    for (const v1IdleReview of [{ maxRounds: 16 }, { maxReadCalls: 64 }, { maxRounds: 16, maxReadCalls: 64 }]) {
+    for (const v1IdleReview of [{ maxRounds: 16 }, { maxReadCalls: 64 }, { maxShowChars: 32_000 }, { maxRounds: 16, maxReadCalls: 64 }]) {
       const raw = config();
       raw.nativeReview.v1IdleReview = v1IdleReview;
       expect(resolveBundleMemoryConfig(raw).nativeReview).toMatchObject({ enabled: true });

@@ -1,5 +1,5 @@
 import { existsSync, lstatSync, realpathSync } from 'node:fs';
-import { dirname, isAbsolute, join, resolve, sep } from 'node:path';
+import { basename, dirname, isAbsolute, join, resolve, sep } from 'node:path';
 import { globMatch, type McplServerConfig } from '@animalabs/agent-framework';
 import type { HostRecipe as Recipe } from './host-api.js';
 import type { MemoryReads } from './memory-tools.js';
@@ -7,6 +7,7 @@ import { ordinaryMemoryTools } from './notes-scope.js';
 import { publicationScratchPath } from './okfy.js';
 import { PUBLICATION_SCRATCH_ENV } from './publication-link.js';
 import { canonical, isolateOrdinaryConnector, type ResolvedOrdinaryConnectors } from './ordinary-connectors.js';
+import { sessionBundlePath, sessionBundles } from './session-bundle.js';
 
 const SAFE_MODULES = new Set(['history', 'notices', 'activity', 'subscriptionGc', 'wake', 'channelMode']);
 const STDIO_FIELDS = new Set([
@@ -20,6 +21,33 @@ const STDIO_FIELDS = new Set([
 export function offersHistorySearch(recipe: Recipe): boolean {
   const allowed = recipe.agent.allowedTools;
   return Boolean(recipe.modules?.history) && (!Array.isArray(allowed) || allowed.includes('history--search'));
+}
+
+/** The mounts the Host makes where `modules.workspace` is true or left out (its buildWorkspaceMounts). */
+const DEFAULT_MOUNTS = [{ name: 'input', path: './input' }, { name: 'products', path: './output' }];
+
+/**
+ * Why `modules.workspace` gives the agent a way past the Host into its memory or the session store, or null. The memory is
+ * changed by a Review and read from its commits, and a file tool over it would do neither. Symlinks are resolved, a path that
+ * is not there yet by what is there of it; a mount is refused inside a kept folder and around one.
+ */
+export function workspaceReach(workspace: unknown, kept: ReadonlyArray<readonly [what: string, path: string]>): string | null {
+  if (workspace === false) return null;
+  const { mounts = DEFAULT_MOUNTS, configMount, outsideMounts } = (typeof workspace === 'object' && workspace !== null ? workspace : {}) as
+    { mounts?: ReadonlyArray<{ name: string; path: string }>; configMount?: boolean; outsideMounts?: string };
+  if (outsideMounts !== undefined) return 'modules.workspace.outsideMounts lets the file tools reach the memory folder: remove it, and give each folder the agent needs a mount';
+  if (configMount) return 'modules.workspace.configMount is a mount inside the Host session store: remove it (the wake tools change the same rules)';
+  for (const { name, path } of mounts) {
+    const at = canonical(resolve(path));
+    for (const [what, keptPath] of kept) {
+      const folder = canonical(resolve(keptPath));
+      const within = (inner: string, outer: string) => inner === outer || inner.startsWith(outer.endsWith(sep) ? outer : outer + sep);
+      if (within(at, folder) || within(folder, at)) {
+        return `modules.workspace mount "${name}" (${at}) reaches ${what} (${folder}): give it a folder that neither holds that one nor lies in it`;
+      }
+    }
+  }
+  return null;
 }
 
 export function isolateMemoryTools(
@@ -39,12 +67,13 @@ export function isolateMemoryTools(
   if (recipe.agent.strategy?.type !== 'bundle-memory' || Object.keys(recipe.extensions ?? {}).length !== 1) {
     refuse('requires the bundle-memory strategy and no companion extensions');
   }
-  if (recipe.modules?.workspace !== false) refuse('explicitly disable modules.workspace (it is on by default)');
-  if (recipe.agent.toolPresentation) refuse('agent.toolPresentation requires workspace isolation');
+  if (recipe.agent.toolPresentation) refuse('agent.toolPresentation is not supported');
   for (const [name, value] of Object.entries(recipe.modules ?? {})) {
     // Built-in reminders use the agent's own data directory. Do not
     // authorize alternate state/import paths or an extra MCP server here.
     if (name === 'heartbeat' && value === true) continue;
+    // Checked below, once the folders it must not reach are known.
+    if (name === 'workspace') continue;
     if (value !== false && value !== undefined && !SAFE_MODULES.has(name)) refuse('modules.' + name);
   }
   if (recipe.conversations || recipe.subconscious || (recipe.codeExecution && recipe.codeExecution.enabled !== false)) {
@@ -99,6 +128,13 @@ export function isolateMemoryTools(
   if (root === store || store.startsWith(root + sep) || root.startsWith(store + sep)) {
     refuse('the Host session store and bundle must not overlap');
   }
+  const reach = workspaceReach(recipe.modules?.workspace, [
+    ...[bundlePath, root, ...sessionBundles(bundlePath).map(name => sessionBundlePath(bundlePath, name))].map(path => ['the memory folder', path] as const),
+    // The stores of the other sessions lie beside it, in the Host's folder of them.
+    ['the Host session store', basename(dirname(store)) === 'sessions' ? dirname(store) : store],
+    ...(readMain ? [['the private clones of the memory', publicationScratchPath(root)] as const] : []),
+  ]);
+  if (reach !== null) refuse(reach);
   const enabled = server.enabledTools;
   const blocked = (name: string) => server.disabledTools?.some(pattern => globMatch(pattern, name));
   if (!enabled || enabled.some(name => !/^[a-z][a-z0-9_]*$/.test(name)) ||

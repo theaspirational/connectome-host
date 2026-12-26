@@ -14,6 +14,6 @@
 - `nativeReview.compaction`: such a pass holds room for one lookup at its start again (`readBeforeWrite.maxReadCalls`
   reads, never more than the lookup reserve the recipe check asks for), where it held none. The read-call cap counts
   each lookup instead of being dropped: a lookup over it is refused before any read and corrected once. An idle start
-  waits (`idle-lookup-room`) when one lookup has no room, and `v1IdleReview.maxShowChars` is used where it has. The
+  waits (`idle-lookup-room`) when one lookup has no room. The
   budget line names the reads per lookup, and a pass refused for it reports its counts in the outcome line
   (`limit=max-reads-per-lookup`). New review texts: `corrections.lookupPerRound`, `compaction.unseen`.
