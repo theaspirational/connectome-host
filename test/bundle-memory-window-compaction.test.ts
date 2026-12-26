@@ -139,7 +139,7 @@ describe('a window too long for one Review request', () => {
     await fill(h, 8, 7_800);
     let n = 0;
     h.scripted.reviews.push(...Array.from({ length: 9 }, (): Reply => (request) =>
-      sentText(request).includes(ASK) ? text(`SUMMARY-${++n}`) : noChange(RECORD)(request)));
+      sentText(request).includes(ASK) ? text(`SUMMARY-${++n} ${prose(3_600)}`) : noChange(RECORD)(request)));
     expect(await review(h)).toMatchObject({ ok: true });
     const parts = asks(h);
     expect(parts.length).toBeGreaterThan(2);
