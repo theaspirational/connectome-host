@@ -1836,6 +1836,8 @@ export interface PersistedBundleStrategyState {
    * write that adds to it, and bounded (PersistedV1Timeline.skipped).
    */
   v1Timeline?: PersistedV1Timeline | null;
+  /** v1IdleReview.fold: the timeline page of the last Idle Review whose step 2 ran to its end, whether or not it folded that page. */
+  v1Tidied?: string;
   /**
    * Owner edits adopted at startup through the recipe's ownerAdoption,
    * oldest first. Append-only audit; absent until the first adoption.

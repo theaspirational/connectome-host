@@ -992,6 +992,7 @@ export function rebuildSideFields(raw: PersistedBundleStrategyState, currentSequ
   const { gen } = state.activeGeneration;
   mend('ownerAdoptions', (value) => validOwnerAdoptions(value, gen), rows(state.ownerAdoptions, (one) => validOwnerAdoptions(one, gen)));
   mend('confirmedMain', validConfirmedMain);
+  mend('v1Tidied', (value) => value === undefined || typeof value === 'string');
   return { state, rebuilt };
 }
 
@@ -7644,9 +7645,9 @@ export class BundleMemoryStrategy implements ContextStrategy {
   }
 
   /**
-   * Whether step 2 of an Idle Review can start now: step 1 was credited and step 2 is not done. Nothing more is stored
-   * for it: a process that has not looked yet finds it owed where the record of the last Idle Review is still open
-   * (v1OpenIdleRecord). Not while an ordinary turn is alive or held; whether there is work, startV1Tidy asks the bundle.
+   * Whether step 2 of an Idle Review can start now: step 1 was credited and step 2 is not done. A process that has not
+   * looked yet finds it owed where the record of the last Idle Review is still open (v1OpenIdleRecord) and no step 2 of
+   * it ran to its end (v1Tidied). Not while an ordinary turn is alive or held; whether there is work, startV1Tidy asks the bundle.
    */
   private v1TidyDue(ctx: StrategyContext): boolean {
     if (!this.v1Tidies || this.v1Tidy === null) return false;
@@ -7656,7 +7657,8 @@ export class BundleMemoryStrategy implements ContextStrategy {
     // A held turn first, and a wake that a Review's hold parked.
     if (this.admissionPressure || this.v1YieldToOrdinary) return false;
     if (this.v1Tidy === undefined) {
-      this.v1Tidy = this.v1OpenIdleRecord() !== undefined ? { trigger: 'quiet', tries: 0, failed: 0, notBefore: 0 } : null;
+      const open = this.v1OpenIdleRecord();
+      this.v1Tidy = open !== undefined && open !== this.state.v1Tidied ? { trigger: 'quiet', tries: 0, failed: 0, notBefore: 0 } : null;
     }
     return this.v1Tidy !== null && !this.v1Waits(this.v1Tidy.notBefore, NATIVE_DECLINE_RETRY_MAX_MS);
   }
@@ -7834,7 +7836,8 @@ export class BundleMemoryStrategy implements ContextStrategy {
       if (outcome.gitCommit !== null) return held(check.reason ?? 'stale pass after OKFy write', this.blockReviewWriteJournal('credit-not-finalized'));
       return { ok: false, reason: check.reason ?? 'stale pass', withdrawn: true };
     }
-    this.state = { ...withWriteJournal(prev, null), pendingGeneration: outcome.pendingGeneration };
+    const record = native.tidy?.record;
+    this.state = { ...withWriteJournal(prev, null), pendingGeneration: outcome.pendingGeneration, ...(record !== undefined ? { v1Tidied: record } : {}) };
     try {
       this.persistState();
     } catch (err) {
