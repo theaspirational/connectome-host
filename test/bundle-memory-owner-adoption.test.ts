@@ -489,12 +489,14 @@ describe('ownerAdoption: shapes', () => {
       expect(validOwnerAdoptions([bad], 0)).toBe(false);
     }
     expect(validOwnerAdoptions(null, 0)).toBe(false);
-    // The reviewer's malformed record is refused at start; the state stays as it was.
+    // With a grant in the recipe the reviewer's malformed record is refused at start, and the state stays as it was; without
+    // one it decides nothing and is left out.
     const malformed = { ...baseline, ownerAdoptions: [{ kind: 'core', from: core0, to: core0, commit: 'c'.repeat(41), at: '2020',
       generation: 'gen.00', unexpected: true }] };
     setStored(malformed);
-    await expect(start(pin0)).rejects.toThrow(/Invalid stored owner adoption record/);
+    await expect(start(pin0, { generation: 'gen.0', dna: { from: 'a'.repeat(64), to: pin0 } })).rejects.toThrow(/Invalid stored owner adoption record/);
     expect(stored()).toEqual(malformed as unknown as PersistedBundleStrategyState);
+    expect((await start(pin0)).state).toEqual({ ...baseline, ownerAdoptions: [] });
     setStored(baseline);
     expect(baseline.ownerAdoptions).toBeUndefined();
     expect((await start(pin0)).state).toEqual(baseline);

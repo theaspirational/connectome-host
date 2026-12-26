@@ -423,11 +423,14 @@ describe('the moment of the check', () => {
     await h.stop();
   }, 30_000);
 
-  test('a stored note that is malformed is refused at the start, not repaired', async () => {
+  test('a stored note that is malformed is left out, and the version the bundle holds is validated and noted anew', async () => {
     const { w, h, inner } = await unnoted();
     const { stateId } = h.strategy as unknown as { stateId: string };
     h.store.setStateJson(stateId, { ...inner.state, confirmedMain: { branch: 'main', commit: 'abc', tree: 'def' } });
     await h.stop();
-    await expect(startPlanHost(w)).rejects.toThrow('first confirmed version');
+    const again = await startPlanHost(w);
+    expect(again.notices.join('\n')).toContain('held confirmedMain in a form this Host does not know');
+    expect([again.held(), again.strategy.getState().confirmedMain?.commit]).toEqual([false, w.head()]);
+    await again.stop();
   }, 30_000);
 });

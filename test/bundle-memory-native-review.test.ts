@@ -5669,12 +5669,14 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
       }
       expect(V1_HANDOFF_WAKE_MAX_ASKS).toBe(2);
 
-      // On the stand: a record of another shape is refused when the Host opens.
+      // On the stand: a record of another shape is left out when the Host opens, and no wake is asked for.
       const { h, reopen } = await wakeScene();
       const inner = wakeInner(h);
       inner.state = { ...inner.state, v1HandoffWake: { through: 1, tail: 1, asked: 0, extra: true } };
       inner.persistState();
-      await expect(reopen(h)).rejects.toThrow('Invalid stored v1 handoff wake record');
+      const without = await reopen(h);
+      expect(without.strategy.getState().v1HandoffWake).toBeUndefined();
+      expect(without.strategy.getReviewedThroughSequence()).toBe(inner.state.reviewedThroughSequence as number);
     }, 120_000);
 
     test('wake-1, one wake after a handoff: the wake is owed in the credit\'s own state write, counted before it is asked and ended by the write that moves the window; the Host stores one fixed row of its own and the turn it asks for opens the window, the handoff first and the row after it; nothing more follows, a credited Review without a handoff asks for none, the next handoff gets its own, and a restart asks for nothing', async () => {
@@ -21385,7 +21387,7 @@ describe.if(HAS_SHARED_ROUND)('v1 owed window move across a restart', () => {
     expect(r.strategy.getAnchor()).toBe(0);
   }, 90_000);
 
-  test('a stale record (the window is already past it) restores nothing; a record past the credit is refused at startup', async () => {
+  test('a stale record (the window is already past it) restores nothing; a record past the credit is left out at startup', async () => {
     const { h, credit } = await creditedNotMoved();
     await realWake(h, NEXT);
     const anchor = h.strategy.getAnchor();
@@ -21402,21 +21404,9 @@ describe.if(HAS_SHARED_ROUND)('v1 owed window move across a restart', () => {
       storeState(r, (s) => ({ ...s, v1WindowMove: bad }));
       await r.fw.stop();
       dirs.splice(dirs.indexOf(r.dir), 1);
-      await expect(open(r.dir)).rejects.toThrow('Invalid stored v1 window move');
-      dirs.splice(dirs.indexOf(r.dir), 1);
-      // Restore a valid state through a fresh strategy write for the next shape.
-      const good = await (async () => {
-        const { JsStore } = await import('@animalabs/chronicle');
-        const store = JsStore.open({ path: join(r.dir, 'store') });
-        try {
-          const id = `agents/${AGENT}/bundle-memory:okfy-state`;
-          const raw = store.getStateJson(id) as Record<string, unknown>;
-          expect(raw.v1WindowMove).toEqual(bad);
-          store.setStateJson(id, { ...raw, v1WindowMove: null });
-        } finally { store.close(); }
-        return open(r.dir);
-      })();
-      expect(good.strategy.getState().v1WindowMove).toBeNull();
+      const good = await open(r.dir);
+      expect(good.strategy.getState().v1WindowMove).toBeUndefined();
+      expect([internals(good).v1WindowBoundary, good.strategy.getAnchor()]).toEqual([null, anchor]);
       Object.assign(r, good);
     }
   }, 120_000);

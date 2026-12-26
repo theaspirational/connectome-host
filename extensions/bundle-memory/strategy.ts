@@ -901,15 +901,7 @@ export function storedStateFault(raw: PersistedBundleStrategyState, currentSeque
       raw.generations.at(-1)?.coreSha256 !== active.sha256 ||
       raw.generations.at(-1)?.gen !== raw.activeGeneration.gen)
     return 'Invalid stored memory frontier';
-  const pending = raw.pendingGeneration;
-  if (pending !== null && (!pending || pending.gen !== raw.activeGeneration.gen + 1 ||
-      pending.tag !== `gen.${pending.gen}` || !Array.isArray(pending.provenance) ||
-      !Number.isSafeInteger(pending.reviewedThroughSequence) ||
-      // Equal only for core effects staged without credit (an explicit
-      // reconciliation or an owner adoption), which never advance the frontier.
-      pending.reviewedThroughSequence < raw.activeGeneration.reviewedThroughSequence ||
-      pending.reviewedThroughSequence > raw.reviewedThroughSequence))
-    return 'Invalid pending generation';
+  if (!validPendingGeneration(raw.pendingGeneration, raw)) return 'Invalid pending generation';
   if (!validV1Pressure(raw.v1Pressure, currentSequence) || !validV1Gaps(raw.v1Gaps, currentSequence))
     return 'Invalid stored v1 pressure episode or gap record';
   // An owed v1 move is never past the credit it was saved with.
@@ -919,8 +911,7 @@ export function storedStateFault(raw: PersistedBundleStrategyState, currentSeque
   if (!validV1Handoff(raw.v1Handoff, currentSequence))
     return 'Invalid stored v1 window handoff';
   // A record ends where a credit does, or where a gap does that a Gap Review closed.
-  if (!validTimelineRecords(raw.v1TimelineRecords,
-    (raw.v1Gaps ?? []).reduce((max, gap) => Math.max(max, gap.throughSequence), raw.reviewedThroughSequence)))
+  if (!validTimelineRecords(raw.v1TimelineRecords, handledThrough(raw)))
     return 'Invalid stored Timeline records';
   if (!validRecovery(raw.v1Recovery, currentSequence))
     return 'Invalid stored Timeline recovery account';
@@ -933,6 +924,63 @@ export function storedStateFault(raw: PersistedBundleStrategyState, currentSeque
   if (!validConfirmedMain(raw.confirmedMain))
     return 'Invalid stored first confirmed version';
   return null;
+}
+
+/**
+ * A stored version 3 state with every side field that is not of its form rebuilt, and the names of those. What binds the
+ * conversation to its memory stays as stored, and storedStateFault goes on to refuse a fault in it: the active core and its
+ * generation, the window's start, the reviewed frontier, the write journal. A side field only saves work or says what is
+ * owed: what of it is of its form stays, and the rest is found again from the conversation, the timeline and the bundle.
+ *
+ * - v1Gaps, v1TimelineRecords, ownerAdoptions, v1Recovery: only the rows or accounts at fault go. A lost gap that has a
+ *   timeline entry is still open by that; one with no account is retried only as the bundle's history allows (gap-retry.ts).
+ * - v1Timeline: goes on at the timeline's own length (`timelineLength`); entries still owed to it are lost.
+ * - pendingGeneration, with `committed` (gitPublication) alone: the core committed on top of the active one is taken again
+ *   at the next look (adoptCommittedCore).
+ * - v1Pressure, v1WindowMove and the rest: none. A window over its room begins an episode anew, a move that is owed no
+ *   more is made at the next one, a version not noted yet is validated afresh.
+ */
+export function rebuildSideFields(raw: PersistedBundleStrategyState, currentSequence: Sequence, timelineLength: number, committed: boolean):
+    { state: PersistedBundleStrategyState; rebuilt: string[] } {
+  const state = { ...raw };
+  const rebuilt: string[] = [];
+  const mend = <K extends keyof PersistedBundleStrategyState>(key: K, valid: (value: unknown) => boolean, to?: PersistedBundleStrategyState[K]): void => {
+    if (valid(state[key])) return;
+    rebuilt.push(key);
+    if (to === undefined) delete state[key];
+    else state[key] = to;
+  };
+  const rows = (value: unknown, valid: (rows: unknown[]) => boolean): never[] => (Array.isArray(value) ? value.filter((row) => valid([row])) : []) as never[];
+  if (committed) mend('pendingGeneration', (value) => validPendingGeneration(value as PendingGeneration | null, state), null);
+  mend('v1Pressure', (value) => validV1Pressure(value, currentSequence));
+  mend('v1Gaps', (value) => validV1Gaps(value, currentSequence), rows(state.v1Gaps, (one) => validV1Gaps(one, currentSequence)));
+  mend('v1WindowMove', (value) => validV1WindowMove(value, state.reviewedThroughSequence));
+  mend('v1CarriedThrough', (value) => value === undefined || seqOk(value, state.reviewedThroughSequence));
+  mend('v1Handoff', (value) => validV1Handoff(value, currentSequence));
+  const handled = handledThrough(state);
+  mend('v1TimelineRecords', (value) => validTimelineRecords(value, handled), rows(state.v1TimelineRecords, (one) => validTimelineRecords(one, handled)));
+  mend('v1Recovery', (value) => validRecovery(value, currentSequence), !isPlainObject(state.v1Recovery) ? undefined
+    : Object.fromEntries(Object.entries(state.v1Recovery).filter(([key, value]) => validRecovery({ [key]: value }, currentSequence))));
+  mend('v1HandoffWake', (value) => validV1HandoffWake(value, currentSequence));
+  mend('v1Timeline', validV1Timeline, { next: timelineLength, owed: [] });
+  const { gen } = state.activeGeneration;
+  mend('ownerAdoptions', (value) => validOwnerAdoptions(value, gen), rows(state.ownerAdoptions, (one) => validOwnerAdoptions(one, gen)));
+  mend('confirmedMain', validConfirmedMain);
+  return { state, rebuilt };
+}
+
+/** The last sequence a Review or a recorded gap covers. */
+const handledThrough = (state: PersistedBundleStrategyState): Sequence =>
+  (state.v1Gaps ?? []).reduce((max, gap) => Math.max(max, gap.throughSequence), state.reviewedThroughSequence);
+
+function validPendingGeneration(pending: PendingGeneration | null, state: PersistedBundleStrategyState): boolean {
+  return pending === null || (!!pending && pending.gen === state.activeGeneration.gen + 1 &&
+    pending.tag === `gen.${pending.gen}` && Array.isArray(pending.provenance) &&
+    Number.isSafeInteger(pending.reviewedThroughSequence) &&
+    // Equal only for core effects staged without credit (an explicit
+    // reconciliation or an owner adoption), which never advance the frontier.
+    pending.reviewedThroughSequence >= state.activeGeneration.reviewedThroughSequence &&
+    pending.reviewedThroughSequence <= state.reviewedThroughSequence);
 }
 
 function validConfirmedMain(value: unknown): boolean {
@@ -8498,8 +8546,8 @@ export class BundleMemoryStrategy implements ContextStrategy {
 
   private loadState(dna: Extract<DnaVerificationResult, {ok: true}>): void {
     if (!this.store) return;
-    const raw = this.store.getStateJson(this.stateId) as PersistedBundleStrategyState | null;
-    if (raw === null || raw === undefined) {
+    const stored = this.store.getStateJson(this.stateId) as PersistedBundleStrategyState | null;
+    if (stored === null || stored === undefined) {
       // Registered and never written: a first start that was cut in between. It is begun again here. Only what a written
       // state leaves behind it (an entry of the timeline, a publication) says that one is lost.
       if (this.config.nativeReview.v1Timeline && !this.v1TimelineOff && (this.store.getStateLen(this.timelineId) ?? 0) > 0)
@@ -8513,11 +8561,26 @@ export class BundleMemoryStrategy implements ContextStrategy {
       this.coordinator.setPendingGeneration(null);
       return;
     }
-    if (raw.version !== 3 || !Array.isArray(raw.activeFiles))
+    if (stored.version !== 3 || !Array.isArray(stored.activeFiles))
       throw this.coordinator.packError('Incompatible stored generation or DNA binding');
-    if (raw.dnaSha256 !== dna.sha256 && !this.config.ownerAdoption?.dna) throw this.unadoptedDnaError(raw, dna);
-    const fault = storedStateFault(raw, this.store.currentSequence());
-    if (fault) throw this.coordinator.packError(fault);
+    if (stored.dnaSha256 !== dna.sha256 && !this.config.ownerAdoption?.dna) throw this.unadoptedDnaError(stored, dna);
+    // A side field at fault costs what it saved, never the conversation: the faults that are left are of what binds it.
+    // An owner's adoption is granted for one exact settled state, so with one in the recipe nothing is rebuilt.
+    let raw = stored;
+    const sequence = this.store.currentSequence();
+    const fault = storedStateFault(stored, sequence);
+    if (fault !== null) {
+      if (this.config.ownerAdoption || !isPlainObject(stored.activeGeneration)) throw this.coordinator.packError(fault);
+      const length = this.config.nativeReview.v1Timeline && !this.v1TimelineOff ? this.store.getStateLen(this.timelineId) ?? 0 : 0;
+      const { state: mended, rebuilt } = rebuildSideFields(stored, sequence, length, this.config.gitPublication === true);
+      const left = storedStateFault(mended, sequence);
+      if (left) throw this.coordinator.packError(left);
+      raw = mended;
+      const text = `The stored memory state held ${rebuilt.join(', ')} in a form this Host does not know. What of it could not be read was left out; ` +
+        'the conversation, the active core and the reviewed frontier are as they were';
+      console.warn(`[bundle-memory] ${text}`);
+      this.coordinator.notice('bundle-state-rebuilt', text);
+    }
     const active = snapshot(raw.activeFiles);
     const journal: unknown = raw.reviewWriteJournal;
     const plan = this.planOwnerAdoption(raw, dna, journal !== undefined && journal !== null);
