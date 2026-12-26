@@ -254,9 +254,10 @@ export function buildNativeReviewSuffix(params: {
 }): string {
   const { protocolLines, reviewable, projected, maxSafeSequence, pendingCoreText } = params;
   const p = params.prompts ?? DEFAULT_REVIEW_PROMPTS;
-  const first = reviewable[0]!;
-  const last = reviewable.at(-1)!;
-  const span = p.text('suffix.span', {
+  const first = reviewable[0];
+  const last = reviewable.at(-1);
+  // Step 2 of an Idle Review reviews no message: it names no span.
+  const span = !first || !last ? [] : [p.text('suffix.span', {
     count: reviewable.length,
     fromSequence: first.sequence,
     throughSequence: maxSafeSequence,
@@ -264,12 +265,12 @@ export function buildNativeReviewSuffix(params: {
     firstExcerpt: JSON.stringify(excerpt(projected[0] ?? [])),
     lastParticipant: last.participant,
     lastExcerpt: JSON.stringify(excerpt(projected.at(-1) ?? [])),
-  });
+  })];
   return [
     p.text('suffix.frame', { tools: p.text(params.pilotItinerary ? 'suffix.toolsPilot' : 'suffix.tools') }),
     ...protocolLines,
     ...(params.timelineContext !== undefined ? [params.timelineContext] : []),
-    span,
+    ...span,
     ...(pendingCoreText !== undefined ? [p.text('pendingCore', { core: pendingCoreText })] : []),
   ].join('\n\n');
 }

@@ -427,16 +427,20 @@ export interface NativeReviewConfig {
    * A restart forgets when the last quiet start was, so the first one after it waits only for quietAfterMs.
    * Its start notice carries the reason `idle-quiet`, and its writes the trigger `quiet`.
    *
-   * `fold` (on by default beside v1TimelineFiles: true; an explicit true requires it) makes the idle pass the cleaner
-   * of the timeline. Its opening lists open timeline pages from the scan, reserving places for pages needing notes
+   * `fold` (on by default beside v1TimelineFiles: true; an explicit true requires it) makes an Idle Review two passes.
+   * Step 1 reviews the stretch with the ordinary limits: it writes its timeline page and, if needed, core pages, never
+   * notes, and is credited. Step 2 follows at once, and only where there is work: it reviews no message and credits
+   * nothing, has the guidance and limits of this object, and tidies the notes with a plan of its own. Ordinary turns run
+   * beside it; what step 1 stored stays when it fails, and it is tried again. After a restart it is still done where the
+   * last Idle Review's page is open. Its opening lists open timeline pages from the scan, reserving places for pages needing notes
    * and mixing the oldest with turns for later pages. It also lists notes/ pages over maxNoteBytes where sizes are
    * known. The plan may name in `"folded"` up to MAX_IDLE_REVIEW_FOLDED timeline pages it read in full and carried
    * into topic pages that link to them. Once the plan's other writes (notes, moves, deletes and core) are confirmed,
    * the Host rewrites each with `folded: true` in its frontmatter, at the base the pass read (read again first where
-   * a move or delete of the plan rewrote its links), before the pass's own timeline page. A pass that changes
-   * nothing (no_change) writes its own timeline page
-   * already `folded: true`, unless its final decision said `"idle_work": true` or `"incomplete": true`, or it
-   * is a Gap Review that did not answer `idle_work`: an idle pass must then still weigh it. False, or absent without v1TimelineFiles: nothing of it is sent or accepted, every
+   * a move or delete of the plan rewrote its links). A pass that changes nothing (no_change), and step 1 whatever it put
+   * in core, writes its own timeline page already `folded: true`, unless its final decision said `"idle_work": true` or
+   * `"incomplete": true`, or it is step 1 or a Gap Review and did not answer `idle_work`: step 2 must then still weigh it.
+   * False, or absent without v1TimelineFiles: nothing of it is sent or accepted, every
    * timeline page is written `folded: false`, and every request is as without it.
    */
   v1IdleReview?: IdleReviewConfig;
@@ -694,7 +698,7 @@ export interface ResolvedIdleReviewConfig {
   maxShowChars?: number;
   /** The quiet start (quietAfterMs set): how long nothing happened, how seldom it may start, and in which local hours. */
   quiet?: { afterMs: number; minIntervalMs: number; hours?: [number, number] };
-  /** nativeReview.v1IdleReview.fold: the idle pass folds timeline pages into topic pages (default beside v1TimelineFiles). */
+  /** nativeReview.v1IdleReview.fold: an Idle Review is two passes, the second of which folds timeline pages into topic pages (default beside v1TimelineFiles). */
   fold?: true;
 }
 

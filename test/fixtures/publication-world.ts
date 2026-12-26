@@ -27,12 +27,13 @@ interface Generation { gen: number; tag: string; gitCommit: string | null; coreS
 export interface Seen {
   outcomes: string[]; notices: string[]; rows: string[]; reviews: number; ordinary: number; attempts: PublicationAttempt[]; outstanding: number;
   fault: string | null; stop: { publication?: string; conceptId: string; operationId?: string; cause?: string; durable?: boolean } | null;
-  planHeld: boolean; paused: boolean; reviewed: number; gaps: V1UnreviewedGap[]; last: number;
+  /** Step 2 of an idle Review is still to come (v1IdleReview.fold). */
+  tidyOwed: boolean; planHeld: boolean; paused: boolean; reviewed: number; gaps: V1UnreviewedGap[]; last: number;
   plan: Array<{ operationId: string; conceptId: string; status: string }>; ledgerAnswers: string[]; ops: string[]; asked: string[][];
   active: Generation; pending: (Generation & { provenance: unknown[] }) | null;
   reader: { command: string; args: string[] };
 }
-export const isHeld = (seen: Seen) => seen.stop !== null || seen.outstanding > 0 || seen.planHeld;
+export const isHeld = (seen: Seen) => seen.stop !== null || seen.outstanding > 0 || seen.planHeld || seen.tidyOwed;
 export const heldCodes = (seen: Seen) => seen.notices.filter(n => n.startsWith('bundle-publication-held:')).map(n => /\(([a-z-]+)\)/.exec(n)![1]!);
 /** The generation a new Review builds on. An ordinary turn makes the pending one active, and only its provenance is then kept otherwise. */
 export const confirmed = (seen: Seen) => {

@@ -175,6 +175,11 @@ export function timelineSourceIds(source: TimelineSource): string[] {
   return TIMELINE_FILE_KINDS.map((kind) => timelineId(kind, period.start, period.end, key));
 }
 
+/** Whether `id` is the page of an Idle Review, by the name the Host gave it (timelineId). */
+export function isIdleTimelinePage(id: string): boolean {
+  return /^notes\/timeline\/.*-idle-[0-9a-f]+$/.test(id);
+}
+
 export interface TimelineFileInput {
   kind: TimelineFileKind;
   /** The stretch: its period is when its first and last stored rows were stored. */
@@ -190,7 +195,8 @@ export interface TimelineFileInput {
 /**
  * v1IdleReview.fold: whether the record of a pass is left for an idle pass to fold (`folded: false`). Only fields
  * decide, never the words of the record: a pass that wrote something, that said `"incomplete": true` or that said
- * `"idle_work": true` leaves it. A Gap Review always answers `idle_work`, so its record also stays open when the
+ * `"idle_work": true` leaves it. A Gap Review always answers `idle_work`, and so does step 1 of an Idle Review (called
+ * with `gapReview`, and with what it wrote to core left out of `changed`), so its record also stays open when the
  * answer has none; any other pass leaves the field out when nothing remains, and its record is then folded at once.
  */
 export function timelineRecordNeedsFold(input: {

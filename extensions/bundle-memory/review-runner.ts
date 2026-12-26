@@ -180,12 +180,6 @@ export interface RunMemoryReviewOptions {
    */
   timelineFile?: { session: string; branch: string };
   /**
-   * v1IdleReview.fold: where the idle task list's scans stopped (IdleScanCursor), kept by the caller across passes
-   * and restarts. `load` gives what `save` last stored (or null); `save` must keep it before it returns and throw
-   * when it cannot. Absent: every idle pass scans from the first ID, as one pass does.
-   */
-  idleScan?: { load(): unknown; save(cursor: IdleScanCursor): void };
-  /**
    * nativeReview.v1GapReview: a late pass over one old stretch. The request is the Host's own (the memory
    * pack and `late.transcript`: no resident request, no tool definitions), `messages` are the stretch's
    * stored rows (for provenance; they are not rendered here), and the outcome names the frontier it was
@@ -233,6 +227,17 @@ export interface NativeReviewPassOptions {
    * the ordinary guidance and limits, as for every other pass.
    */
   idleReview?: ResolvedIdleReviewConfig;
+  /**
+   * v1IdleReview.fold, step 1 of an Idle Review: the pass writes its timeline record and, if needed, core pages. Notes
+   * are changed by step 2 (`tidy`), which the strategy starts once this pass is credited.
+   */
+  recordOnly?: true;
+  /**
+   * v1IdleReview.fold, step 2 of an Idle Review: the pass tidies the notes by the Host's task list. It is given no
+   * message to review, so it proves no exposure, credits nothing and writes no timeline record. `record`: the page of
+   * the last Idle Review, where it is still open.
+   */
+  tidy?: { tasks: IdleFoldTaskPlan; record?: string };
   /** nativeReview.v1Handoff: ask the final decision for the optional `handoff` (NATIVE_HANDOFF_LINE). */
   handoff?: boolean;
   /**
@@ -2855,7 +2860,7 @@ export const IDLE_REVIEW_GUIDANCE_HEADER = DEFAULT_REVIEW_PROMPTS.text('idleGuid
  * The Host-owned Read-Before-Write protocol, shared by the legacy Review
  * prompt (which follows it with the quoted transcript) and the native Review
  * suffix (which follows it with the eligible span of the conversation above).
- * Recipe keys: prompts.protocol and the texts it places (protocolStep2, protocolStep2Core,
+ * Recipe keys: prompts.protocol and the texts it places (protocolStep2, protocolStep2Core, protocolStep2Record,
  * protocolUpdateLimitOne, protocolUpdateLimit, fieldLimits), then the two guidance headers.
  */
 export function readBeforeWriteProtocolLines(
@@ -2866,11 +2871,12 @@ export function readBeforeWriteProtocolLines(
   nativeCore = false,
   idleInstructions?: string,
   p: ReviewPrompts = DEFAULT_REVIEW_PROMPTS,
+  step2: string = nativeCore ? 'protocolStep2Core' : 'protocolStep2',
 ): string[] {
   return [
     ...p.paragraphs('protocol', {
       generationTag,
-      step2: p.text(nativeCore ? 'protocolStep2Core' : 'protocolStep2'),
+      step2: p.text(step2),
       updateLimit: maxPlanUpdates === 1 ? p.text('protocolUpdateLimitOne') : p.text('protocolUpdateLimit', { maxUpdates: maxPlanUpdates }),
       fieldLimits: readBeforeWriteFieldLimitsLine(p),
       queryHits: rbw.maxQueryHits,
@@ -2956,7 +2962,7 @@ export const IDLE_FOLD_TASK_MAX_SIZE_CHECKS = 500;
 export const IDLE_FOLD_TASK_EXPIRED_PAGES = 5;
 
 /**
- * v1IdleReview.fold: resume boundaries kept across passes and restarts (RunMemoryReviewOptions.idleScan).
+ * v1IdleReview.fold: resume boundaries kept across passes and restarts (IdleScanSink).
  * When one pass can read every listed timeline head, `timeline` keeps the common turn boundary of both classes
  * (IdleFoldSelection.resumeAfter), or the last read ID if nothing waits. For a longer listing it is the last ID
  * of the scan's forward step (timelineStride), which can be short of the last read ID. The next scan starts after
@@ -2970,6 +2976,12 @@ export interface IdleScanCursor {
   sizes?: string;
   expires?: string;
 }
+
+/**
+ * Where the scans' cursor is kept across passes and restarts. `load` gives what `save` last stored (or null); `save`
+ * must keep it before it returns and throw when it cannot. Without one every task list scans from the first ID.
+ */
+export interface IdleScanSink { load(): unknown; save(cursor: IdleScanCursor): void }
 
 /** A stored cursor as the Host wrote it, or null (absent, or anything else: the scans then start at the first ID). */
 export function readIdleScanCursor(raw: unknown): IdleScanCursor | null {
@@ -3244,20 +3256,18 @@ export function buildIdleFoldTaskList(
 }
 
 /**
- * v1IdleReview.fold: the task plan of this idle pass, or null if no listing or plan was available.
+ * v1IdleReview.fold: the task plan of step 2 of an Idle Review, or null if no listing or plan was available.
  * Heads and sizes come from the local bundle (BundleStore.conceptHead: at most a frontmatter's worth of bytes read;
  * conceptNoteBytes: metadata, and such a head for a page over the limit on disk). The cursor is read from `idleScan` and the next one saved there before the pass
  * goes on, whatever the pass then does, so a pass that fails or is withdrawn still moves the scan on and a restart
  * resumes it. A cursor that cannot be read starts the scans at the first ID; one that cannot be saved leaves the
  * stored one (a later pass reads those pages again: nothing is skipped).
  */
-async function idleFoldTaskPlan(
+export async function idleFoldTaskPlan(
   coordinator: BundleMemoryCoordinator,
-  maxNoteBytes: number | undefined,
-  p: ReviewPrompts,
-  core: IdleCoreSizes,
-  idleScan?: RunMemoryReviewOptions['idleScan'],
+  idleScan?: IdleScanSink,
 ): Promise<IdleFoldTaskPlan | null> {
+  const { maxNoteBytes } = coordinator.config.nativeReview;
   const memory = coordinator.reviewMemory;
   if (!memory?.list) return null;
   let listing: ReviewListing;
@@ -3275,9 +3285,17 @@ async function idleFoldTaskPlan(
   }
   let plan: IdleFoldTaskPlan;
   try {
-    plan = planIdleFoldTasks(listing, (id) => coordinator.store.conceptFrontmatter(id), maxNoteBytes, p, {
+    // The core sizes are of the texts the pass's request carries: the active core in its system text, and a pending one
+    // that differs from it.
+    const active = coordinator.getActiveGeneration();
+    const pending = coordinator.getPendingGeneration();
+    const current = coordinator.confirmedDiskCore();
+    plan = planIdleFoldTasks(listing, (id) => coordinator.store.conceptFrontmatter(id), maxNoteBytes, coordinator.reviewPrompts, {
       cursor,
-      core,
+      core: {
+        active: { tag: active.tag, bytes: coordinator.activeCoreTextBytes() },
+        ...(pending && current.sha256 !== active.coreSha256 ? { pending: { tag: pending.tag, bytes: coreTextBytes(current) } } : {}),
+      },
       ...(maxNoteBytes !== undefined ? { sizeOf: (id: string) => coordinator.store.conceptNoteBytes(id, maxNoteBytes) } : {}),
     });
   } catch (err) {
@@ -3292,6 +3310,11 @@ async function idleFoldTaskPlan(
     }
   }
   return plan;
+}
+
+/** Whether a task plan holds work for step 2: an open record, a page past its date, or an oversized one that this store can split. */
+export function hasIdleWork(plan: IdleFoldTaskPlan, splits: boolean): boolean {
+  return plan.timeline.open > 0 || plan.expired.length > 0 || (splits && plan.listed.length > 0);
 }
 
 /** One tree of a lookup, from the live listing of the bundle (notes-scope noteTree). */
@@ -3669,6 +3692,7 @@ async function runReadBeforeWriteReview(params: {
     transcriptLines,
   } = params;
   const native = options.native;
+  const tidy = native?.tidy;
   const late = native ? undefined : options.late;
   // The ordinary limits of a read; `rbw` may be wider for an idle pass.
   const readLimits = coordinator.config.readBeforeWrite.enabled ? coordinator.config.readBeforeWrite : rbw;
@@ -3702,21 +3726,12 @@ async function runReadBeforeWriteReview(params: {
       moveAvailable = false;
     }
   }
-  // v1IdleReview.fold: an idle pass that writes its own timeline page (v1TimelineFiles, still on for this pass) may
-  // fold timeline pages into topic pages, and opens with the Host's task list.
-  const foldAvailable = native?.idleReview?.fold === true && !native.pilotItinerary && options.timelineFile !== undefined;
-  // Its core sizes are of the texts this request carries: the active core pack() rendered into its system text, and the
-  // pending core the suffix quotes below.
-  const idleFoldPlan = foldAvailable
-    ? await idleFoldTaskPlan(coordinator, maxNoteBytes, p, {
-        active: { tag: currentGen.tag, bytes: coordinator.activeCoreTextBytes() },
-        ...(pending ? { pending: { tag: pending.tag, bytes: coreTextBytes(currentCore) } } : {}),
-      }, options.idleScan)
-    : null;
-  if (idleFoldPlan) progress.idleFolds = idleFoldPlan.selection;
+  // v1IdleReview.fold: step 2 of an Idle Review may fold timeline pages into topic pages, and opens with the Host's task list.
+  const foldAvailable = tidy !== undefined;
+  if (tidy) progress.idleFolds = tidy.tasks.selection;
   // The oversized pages this pass is to split one of, or say why not. A split is published only by a store that
   // publishes a whole plan or nothing of it.
-  const toSplit = new Set(idleFoldPlan?.listed ?? []);
+  const toSplit = new Set(tidy?.tasks.listed ?? []);
   const splitAtomic = Boolean(coordinator.reviewMemory?.publications);
   // v1IdleReview.fold: a native or late pass that writes its own timeline record says in `"idle_work"` whether it
   // leaves work for Idle (prompt keys idleWork, gap.idleWork; timelineRecordNeedsFold).
@@ -3741,22 +3756,26 @@ async function runReadBeforeWriteReview(params: {
     // gap-review-5: a late pass has the Host's own lines only. The recipe's Review instructions are written
     // for an ordinary Review. Only the late protocol describes its source and later-decision check.
     : readBeforeWriteProtocolLines(currentGen.tag, rbw, late ? undefined : coordinator.config.reviewInstructions,
-        native || late ? planLimit : 1, native !== undefined, native?.idleReview?.instructions, p);
+        native || late ? planLimit : 1, native !== undefined, native?.idleReview?.instructions, p,
+        native?.recordOnly ? 'protocolStep2Record' : undefined);
 
   const initialPrompt = native
     ? buildNativeReviewSuffix({
         protocolLines: native.pilotItinerary ? protocolLines : [
           ...protocolLines,
+          ...(native.recordOnly ? [p.text('idleStep1')] : []),
+          ...(tidy ? [p.text('idleStep2')] : []),
           p.text('lookupTree', { maxTrees: MAX_RBW_TREES, maxDepth: MAX_RBW_TREE_DEPTH, defaultDepth: DEFAULT_RBW_TREE_DEPTH }),
           ...nativePlanScopeLines(planLimit, p),
-          ...p.paragraphs('planScopeStructure'),
+          ...(native.recordOnly ? [] : p.paragraphs('planScopeStructure')),
           ...(native.idleReview ? p.paragraphs('planScopeIdleLinks') : []),
           ...(deleteAvailable
             ? p.paragraphs('idleDelete', { maxUpdates: planLimit, move: moveAvailable ? '' : p.text('idleMoveUnavailable') })
             : []),
           ...(moveAvailable ? p.paragraphs('idleMove', { maxUpdates: planLimit }) : []),
           ...(foldAvailable ? p.paragraphs('idleFold', { maxFolded: MAX_IDLE_REVIEW_FOLDED }) : []),
-          ...(idleFoldPlan?.text ? [idleFoldPlan.text] : []),
+          ...(tidy?.record !== undefined ? [p.text('idleFoldRecord', { page: tidy.record })] : []),
+          ...(tidy?.tasks.text ? [tidy.tasks.text] : []),
           ...(toSplit.size > 0 ? [p.text(splitAtomic ? 'idleSplit' : 'idleSplitUnavailable')] : []),
           ...(maxNoteBytes !== undefined ? [p.text('planScopeNoteSize', { maxNoteBytes })] : []),
           nativeContentFormatLine(declaredTypes, p),
@@ -3764,14 +3783,15 @@ async function runReadBeforeWriteReview(params: {
             ? [native.handoffRecord ? nativeHandoffRecordLine(native.handoffInstructions, p) : nativeHandoffLine(p),
               ...(native.needWake ? [p.text('needWake')] : [])]
             : []),
-          ...(idleWorkAvailable ? [p.text('idleWork')] : []),
+          ...(idleWorkAvailable && !native.recordOnly ? [p.text('idleWork')] : []),
         ],
         pilotItinerary: native.pilotItinerary,
         reviewable: reviewableMessages,
         projected: params.projectedContents,
         maxSafeSequence,
         ...(native.timelineContext !== undefined ? { timelineContext: native.timelineContext } : {}),
-        ...(pending ? { pendingCoreText: currentCore.text } : {}),
+        // Step 2 follows a pass that often changed no core: the active core is in the request already.
+        ...(pending && !(tidy && currentCore.sha256 === coordinator.getActiveGeneration().coreSha256) ? { pendingCoreText: currentCore.text } : {}),
         prompts: p,
       })
     : late
@@ -4021,7 +4041,7 @@ async function runReadBeforeWriteReview(params: {
       const text = patchBase(update.path);
       if (text === null) {
         // A page not read, in a pass that has searched nothing: the search comes first, and one refusal says so.
-        if (queries.length === 0) return searchRequired('plan-search-required');
+        if (unsearched()) return searchRequired('plan-search-required');
         const resolved = resolveBase(update);
         return 'ok' in resolved ? resolved : pageRefused('plan-base-mismatch', update.path,
           `Read-before-write could not read ${update.path} at the version this pass read`, { key: 'plan-base-moved' });
@@ -4395,7 +4415,8 @@ async function runReadBeforeWriteReview(params: {
   // nativeReview.v1TimelineFiles: distinguish not requested from a missing page. Keep the reason local to
   // this decision: a refused plan can still be corrected and only the final outcome should carry it.
   const timelinePages = new WeakMap<ConfirmedReviewWrite, { entry: string; sourceIds: readonly string[] }>();
-  // `changed`: false for a pass that writes nothing but this page. With v1IdleReview.fold its page is written already
+  // `changed`: false for a pass that writes nothing but this page. Step 1 of an Idle Review is asked for `"idle_work"` in
+  // every case, as a Gap Review is, and that answer alone decides: what it put in core needs no step 2. With v1IdleReview.fold its page is written already
   // folded, unless Idle must still weigh it (timelineRecordNeedsFold); without fold every page is `folded: false`.
   const timelinePage = (decision: { summary: string; handoff?: string; incomplete?: true; idleWork?: boolean }, changed = true):
       { page: ConfirmedReviewWrite | null; timelinePageMissing?: TimelinePageMissingReason } => {
@@ -4422,7 +4443,7 @@ async function runReadBeforeWriteReview(params: {
     const kind = timelineFileKind(options.writeOrigin?.trigger ?? 'unknown');
     const foldedAtOnce = coordinator.config.nativeReview.v1IdleReview?.fold === true && !timelineRecordNeedsFold({
       // `late`, not the page's kind: the page of a gap with no timeline entry is of kind "review".
-      gapReview: late !== undefined, changed, ...(decision.incomplete ? { incomplete: true } : {}),
+      gapReview: late !== undefined || native?.recordOnly === true, changed: changed && !native?.recordOnly, ...(decision.incomplete ? { incomplete: true } : {}),
       ...(decision.idleWork !== undefined ? { idleWork: decision.idleWork } : {}),
     });
     const page = buildTimelineFile({
@@ -4685,7 +4706,7 @@ async function runReadBeforeWriteReview(params: {
   };
 
   // Idle splits (note-split.ts): a final decision of a pass whose task list names oversized pages splits one of them
-  // or names why not, and changes none of them any other way. `record`: the line for the pass's timeline record.
+  // or names why not, and changes none of them any other way. `record`: the line for the Host's log.
   const resolveSplit = (step: Extract<ReadBeforeWriteStep, { action: 'no_change' | 'plan' }>):
       { record: string | null } | MemoryReviewFailure => {
     if (toSplit.size === 0) return { record: null };
@@ -4784,6 +4805,8 @@ async function runReadBeforeWriteReview(params: {
     }
     return null;
   };
+  // Step 1 of an Idle Review changes no notes, so nothing it decides rests on a search of them.
+  const unsearched = (): boolean => queries.length === 0 && !native?.recordOnly;
   const searchRequired = (code: 'plan-search-required' | 'candidate-search-required'): MemoryReviewFailure => because({
     ok: false,
     ...(native ? { nativeFailureCode: code } : {}),
@@ -4792,11 +4815,15 @@ async function runReadBeforeWriteReview(params: {
       ? 'Read-before-write required: must search existing notes via okfy_query before writing'
       : 'Read-before-write required: candidate durable facts were identified without searching existing notes via okfy_query',
   }, { code });
-  /** Put the split line into the words the pass's own timeline record is made of. */
-  const recordSplit = (decision: { summary: string; handoff?: string }, record: string | null): void => {
-    if (record === null) return;
-    decision.summary = decision.summary ? `${decision.summary}\n${record}` : record;
-    if (decision.handoff !== undefined) decision.handoff = `${decision.handoff}\n${record}`;
+  /** Step 1 of an Idle Review: a page outside core/ is refused before the plan is asked to read it. */
+  const notesInStep1 = (updates: readonly ReadBeforeWriteUpdate[]): MemoryReviewFailure | null => {
+    const outside = native?.recordOnly ? updates.find((update) => !update.path.startsWith('core/')) : undefined;
+    return outside ? scopeRefused('path-outside-scope', 'Step 1 of an Idle Review changes core/ pages only',
+      { code: 'plan-scope-refused', key: 'plan-core-only', vars: { page: outside.path } }) : null;
+  };
+  /** Step 2 writes no record of its own, so why it split no listed page is said in the Host's log. */
+  const saySplit = (record: string | null): void => {
+    if (record !== null) console.log(`[bundle-memory] Idle Review, step 2: ${record}`);
   };
 
   const executePlan = async (
@@ -4814,7 +4841,7 @@ async function runReadBeforeWriteReview(params: {
     // A plan with no update of its own carries only the Host's timeline page: no search is needed for it.
     const pageOnly = updates.length === 0 && deletes.length === 0 && moves.length === 0 && folded.length === 0;
     // Host Read-Before-Write enforcement: never allow a blind write without search/read.
-    if (queries.length === 0 && !pageOnly) return searchRequired('plan-search-required');
+    if (unsearched() && !pageOnly) return searchRequired('plan-search-required');
 
     // Every update is validated against this pass's own reads before the first
     // write is dispatched; one refusal refuses the whole plan with no effect.
@@ -5562,7 +5589,7 @@ async function runReadBeforeWriteReview(params: {
       const replaced = step.updates.find((u) => u.mode === 'update' && !u.patch && evicted.has(u.path))?.path;
       const page = replaced ?? unseen;
       // What only the Host writes is refused first: reading it again would not help.
-      const failure = timelineReserved(step.updates) ?? (page !== undefined
+      const failure = timelineReserved(step.updates) ?? notesInStep1(step.updates) ?? (page !== undefined
         ? pageRefused('plan-read-evicted', page,
             `${native ? 'Native' : 'Late'} Review plan rests on the text of ${page}, which the pass folded away and did not read again; nothing was written or credited`,
             replaced === undefined ? { key: 'plan-target-unread' } : {})
@@ -5581,7 +5608,8 @@ async function runReadBeforeWriteReview(params: {
       const boundAgent = coordinator.getAgentName();
       const ownParticipant =
         boundAgent.length > 0 && native.prefix.assistantParticipant === boundAgent ? boundAgent : undefined;
-      const exposure = native.offeredBoundary
+      // Step 2 of an Idle Review credits no message, so there is no exposure to prove.
+      const exposure = tidy ? undefined : native.offeredBoundary
         ? proveOfferedBoundary({
             base: native.prefix.messages,
             compiled: native.compiled,
@@ -5600,7 +5628,7 @@ async function runReadBeforeWriteReview(params: {
             branch: native.branch,
             ...(native.openedFingerprint !== undefined ? { openedFingerprint: native.openedFingerprint } : {}),
           });
-      if (step.action === 'no_change' && hadCandidates && queries.length === 0 && !noRoomToSearch) {
+      if (step.action === 'no_change' && hadCandidates && unsearched() && !noRoomToSearch) {
         const failure = searchRequired('candidate-search-required');
         if (correct(mending.get(failure), responseText)) continue rounds;
         return failure;
@@ -5617,22 +5645,22 @@ async function runReadBeforeWriteReview(params: {
           };
         }
       }
-      if (exposure.stop || exposure.provedCount !== reviewableMessages.length ||
-          exposure.provedThroughSequence !== maxSafeSequence) {
+      if (exposure && (exposure.stop || exposure.provedCount !== reviewableMessages.length ||
+          exposure.provedThroughSequence !== maxSafeSequence)) {
         return {
           ok: false,
           reason: NATIVE_CREDIT_UNPROVEN_REASON,
           nativeCreditWithheld: { finalAction: step.action, rounds: round, readCallsUsed, exposure },
         };
       }
-      nativeOmittedOwnThinkingCount = exposure.ownSignedThinkingOmittedCount ?? 0;
+      nativeOmittedOwnThinkingCount = exposure?.ownSignedThinkingOmittedCount ?? 0;
       if (step.action === 'no_change') {
         const split = resolveSplit(step);
         if ('ok' in split) {
           if (correct(mending.get(split), responseText)) continue rounds;
           return split;
         }
-        recordSplit(step, split.record);
+        saySplit(split.record);
         // nativeReview.v1TimelineFiles: a no_change still writes its stretch's page, as a plan of that one
         // write; nothing is credited unless it is confirmed.
         const { page, ...timelineOutcome } = timelinePage(step, false);
@@ -5673,14 +5701,15 @@ async function runReadBeforeWriteReview(params: {
         if (correct(mending.get(split), responseText)) continue rounds;
         return split;
       }
-      recordSplit(step, split.record);
+      saySplit(split.record);
       // Unlike ordinary source exposure, the private read results have no
       // stored-row provenance. They are authored in this pass; an alteration
       // anywhere in that tail leaves the plan's read context unproven.
-      if (passFidelity?.altered.some((index) => index >= native.prefix.messages.length)) {
+      // Where the exposure is not proved (step 2), a fidelity nobody reported is no evidence either.
+      if ((tidy && !passFidelity?.established) || passFidelity?.altered.some((index) => index >= native.prefix.messages.length)) {
         return { ok: false, nativeFailureCode: 'plan-read-context-unproven', reason: 'Native Review private read context was altered' };
       }
-      if (native.fence === undefined || !options.revalidateBeforeWrite) {
+      if ((native.fence === undefined && !tidy) || !options.revalidateBeforeWrite) {
         return {
           ok: false,
           nativeFailureCode: 'revalidation-refused',
@@ -5691,7 +5720,7 @@ async function runReadBeforeWriteReview(params: {
     }
 
     if (step.action === 'no_change' || (step.action === 'plan' && step.updates.length === 0 && !step.deletes?.length && !step.moves?.length)) {
-      if (hadCandidates && queries.length === 0 && !noRoomToSearch) {
+      if (hadCandidates && unsearched() && !noRoomToSearch) {
         const failure = searchRequired('candidate-search-required');
         if (correct(mending.get(failure), responseText)) continue rounds;
         return failure;
@@ -5736,7 +5765,7 @@ async function runReadBeforeWriteReview(params: {
 
     // What every plan of every pass has to hold before its first write: its own text, a search made first, and the version
     // of each page it changes. (A native plan's own text was checked above, before its credit and its fence.)
-    const refused = (native ? null : planRefused(step)) ?? (queries.length === 0 ? searchRequired('plan-search-required') : null);
+    const refused = (native ? null : planRefused(step)) ?? (unsearched() ? searchRequired('plan-search-required') : null);
     if (refused) {
       if (correct(mending.get(refused), responseText)) continue rounds;
       return refused;
@@ -5887,7 +5916,9 @@ export async function runMemoryReview(
       reason: 'Native Memory Review refused: the v1 window pass has no pinned opening span',
     };
   }
-  const frontier = options.late ? lateReviewSource(options) : computeReviewPrefixDigest(
+  const frontier: ReturnType<typeof computeReviewPrefixDigest> = options.late ? lateReviewSource(options)
+    : options.native?.tidy ? { reviewableMessages: [], projectedContents: [], maxSafeSequence: options.reviewedThroughSequence, sourceDigest: '' }
+    : computeReviewPrefixDigest(
     options.messages,
     anchor,
     options.reviewedThroughSequence,
@@ -5935,7 +5966,8 @@ export async function runMemoryReview(
   }
   const { reviewableMessages, projectedContents, maxSafeSequence, sourceDigest } = frontier;
 
-  if (reviewableMessages.length === 0 || (!options.late && maxSafeSequence <= options.reviewedThroughSequence)) {
+  if (!options.native?.tidy &&
+      (reviewableMessages.length === 0 || (!options.late && maxSafeSequence <= options.reviewedThroughSequence))) {
     return {
       ok: false,
       ...(options.native ? { nativeFailureCode: 'revalidation-refused' as const, nativeFailureDetail: 'no-reviewable-prefix' as const } : {}),

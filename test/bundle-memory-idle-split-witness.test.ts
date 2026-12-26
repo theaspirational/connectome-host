@@ -74,17 +74,20 @@ function holds(actual: string, planned: string) {
   for (const line of frontOf(planned)) expect(frontOf(actual)).toContain(line);
 }
 
-/** The bundle after a published split: one commit of one plan since `from`, nothing lost, links resolving, the fact on the new page. */
+/** The bundle after a published split: the record of step 1, then one commit of one plan since `from`, nothing lost, links resolving, the fact on the new page. */
 async function splitOnce(from: string) {
-  const ops = w.operations(from);
-  expect(ops).toHaveLength(1);
+  const all = w.operations(from);
+  expect(all).toHaveLength(2);
+  const ops = all.slice(1);
   expect(ops[0]).toMatch(/^[0-9a-f-]{36}$/);
-  const changed = lines(w.git('diff-tree', '-r', '--name-status', from, 'master'));
+  const recorded = lines(w.git('diff-tree', '-r', '--name-status', from, 'master^'));
+  expect(recorded.filter(c => c.includes('\tnotes/')).every(c => /^A\tnotes\/timeline\/.*-idle-/.test(c))).toBe(true);
+  const changed = lines(w.git('diff-tree', '-r', '--name-status', 'master^', 'master'));
   console.log(`one plan commit ${w.tip()} (parent ${w.git('rev-parse', 'master^')}), operation ${ops[0]}:\n${changed.join('\n')}`);
-  expect(w.git('rev-parse', 'master^')).toBe(from);
+  expect(w.git('rev-parse', 'master^^')).toBe(from);
   expect(changed).toContain(`M\t${PAGE}.md`);
   expect(changed).toContain(`A\t${TIDES}.md`);
-  expect(changed.filter(c => c.includes('\tnotes/') && !c.includes('\tnotes/timeline/'))).toHaveLength(2);
+  expect(changed.filter(c => c.includes('\tnotes/'))).toHaveLength(2);
   const [reduced, added] = [w.read(`${PAGE}.md`), w.read(`${TIDES}.md`)];
   holds(reduced, AFTER);
   holds(added, NEW_PAGE);
@@ -115,7 +118,7 @@ async function splitOnce(from: string) {
 }
 
 describe.skipIf(!HAS_OKFY)('Idle split of an oversized note, real Host, Chronicle, OKFy MCP and Git', () => {
-  test('the Idle Review is given the page as oversized and publishes its split as one plan commit', async () => {
+  test('step 2 of the Idle Review is given the page as oversized and publishes its split as one plan commit', async () => {
     const host = await w.startHost({ idle: true });
     expect(await found()).toEqual([PAGE]);
     const from = w.tip();
@@ -123,9 +126,9 @@ describe.skipIf(!HAS_OKFY)('Idle split of an oversized note, real Host, Chronicl
     console.log(`task list: ${JSON.stringify(seen.oversized)}; outcomes ${JSON.stringify(seen.outcomes)}; publication calls ${JSON.stringify(w.calls())}`);
     expect(seen.oversized).toEqual([`- ${PAGE}: ${Buffer.byteLength(BEFORE)} bytes`]);
     expect(seen).toMatchObject({ outcomes: ['credited'], stop: null, planHeld: false, outstanding: 0, fault: null, reviewed: seen.last });
-    expect([calls('begin'), calls('publish')]).toEqual([1, 1]);
+    expect([calls('begin'), calls('publish')]).toEqual([2, 2]);
     const op = await splitOnce(from);
-    expect(seen.attempts.map(a => a.operationId)).toEqual([op]);
+    expect(seen.attempts.map(a => a.operationId)[1]).toBe(op);
     await host.stop();
   }, 180_000);
 
@@ -145,63 +148,101 @@ describe.skipIf(!HAS_OKFY)('Idle split of an oversized note, real Host, Chronicl
     await host.stop();
   }, 180_000);
 
-  test('the Host lost after the first staged step: nothing of the split, no credit, and after the restart it lands once', async () => {
-    let host: Host = await w.startHost({ idle: true });
-    const ready = host.ready as Observed;
+  /** A Review whose step 2 loses the Host after the first staged step of its split; what is on disk then, with no Host running. */
+  async function lostInStep2(folds: boolean) {
+    const host: Host = await w.startHost({ idle: true });
     const from = w.tip();
-    const before = w.state();
-    const index = w.git('ls-files', '-s');
-    w.arm('step-1', 'host', host.pid);
-    await host.arm(SPLIT);
+    await host.send('arm', { updates: SPLIT, folds,
+      fault: { file: w.faultFile, body: JSON.stringify({ at: 'step-1', act: 'host', hostPid: host.pid, seconds: 0 }) } });
     await host.say('harbor').catch(error => { if (!(error instanceof HostLost)) throw error; });
     expect(await w.hit(60_000)).toBe(true);
     console.log(`Host exit status ${await host.exited}; publication calls until then ${JSON.stringify(w.calls())}`);
-    expect([calls('begin'), calls('publish')]).toEqual([1, 0]);
-
-    // What is on disk with no Host running.
+    // Step 1 is published, step 2 is not.
+    expect([calls('begin'), calls('publish')]).toEqual([2, 1]);
+    const [before, tip, index] = [w.state(), w.tip(), w.git('ls-files', '-s')];
+    expect(w.git('rev-parse', 'master^')).toBe(from);
+    const [record] = lines(w.git('diff-tree', '-r', '--name-only', from, 'master')).filter(f => f.startsWith('notes/'));
+    expect(record).toMatch(/^notes\/timeline\/.*-idle-[0-9a-f]+\.md$/);
     const untouched = () => {
       expect(w.state()).toEqual(before);
-      expect(w.tip()).toBe(from);
+      expect(w.tip()).toBe(tip);
       expect(w.git('ls-files', '-s')).toBe(index);
       expect(w.git('status', '--porcelain')).toBe('');
-      expect(w.git('for-each-ref', 'refs/okfy/epoch')).toBe('');
       expect(w.read(`${PAGE}.md`)).toBe(BEFORE);
       expect(w.exists(`${TIDES}.md`)).toBe(false);
     };
     untouched();
+    return { from, record: record!, untouched };
+  }
+
+  test('the Host lost after the first staged step of step 2: nothing of the split, step 1 stays, and the next Idle Review lands it once', async () => {
+    const { from, untouched } = await lostInStep2(false);
     // The first step, and only it, was staged in OKFy's private scratch clone.
     const staged = tree(w.scratch).filter(f => /\/notes\/harbor[a-z-]*\.md$/.test(f));
-    console.log(`scratch notes after the loss: ${JSON.stringify(staged.map(f => [f.slice(w.scratch.length), bodyOf(readFileSync(f, 'utf8')) === bodyOf(AFTER) ? 'reduced' : bodyOf(readFileSync(f, 'utf8')) === bodyOf(BEFORE) ? 'original' : 'other']))}`);
     expect(staged).toHaveLength(1);
     holds(readFileSync(staged[0]!, 'utf8'), AFTER);
 
-    host = await w.startHost({ idle: true });
-    expect(host.ready.reviews).toBe(0);
+    const host = await w.startHost({ idle: true });
     let seen = await host.settled() as Observed;
-    console.log(`restarted: ${JSON.stringify({ outcomes: seen.outcomes, reviews: seen.reviews, reviewed: seen.reviewed, before: ready.reviewed, gaps: seen.gaps, attempts: seen.attempts, entries: seen.entries })}`);
-    expect(seen).toMatchObject({ stop: null, planHeld: false, outstanding: 0, fault: null, paused: false, reviews: 0, outcomes: [],
-      reviewed: ready.reviewed, gaps: [] });
-    expect(seen.entries.filter(e => e.kind === 'credited')).toEqual([]);
-    // No publication attempt was stored: that happens when the whole plan is staged and announced.
-    expect(seen.attempts).toEqual([]);
-    const held = host.ready as Observed & { plan: unknown[] };
-    console.log(`plan record at the new start ${JSON.stringify(held.plan)}, after settling ${JSON.stringify((seen as Observed & { plan: unknown[] }).plan)}; notices ${JSON.stringify(seen.notices)}; scratch clones ${JSON.stringify(w.clones())}`);
-    expect((seen as Observed & { plan: unknown[] }).plan).toEqual([]);
+    console.log(`restarted: ${JSON.stringify({ outcomes: seen.outcomes, reviews: seen.reviews, reviewed: seen.reviewed, gaps: seen.gaps, attempts: seen.attempts, entries: seen.entries })}`);
+    // Step 1 is credited and recorded once; no plan and no publication attempt of step 2 was stored, since that happens when a
+    // whole plan is staged and announced. Its record left nothing for notes, so the start itself owes no step 2.
+    expect(seen).toMatchObject({ stop: null, planHeld: false, outstanding: 0, fault: null, paused: false, reviews: 0, outcomes: [], gaps: [], plan: [] });
+    expect(seen.entries.map(e => e.kind)).toEqual(['credited']);
+    expect(seen.attempts).toHaveLength(1);
     // The new start's one other plan is the client's clearing of the clone the lost process left: opened and discarded, never published.
-    console.log(`publication calls after the restart ${JSON.stringify(w.calls())}`);
-    expect([calls('begin'), calls('discard'), calls('publish')]).toEqual([2, 1, 0]);
+    expect([calls('begin'), calls('discard'), calls('publish')]).toEqual([3, 1, 1]);
     expect(w.clones()).toEqual([]);
     untouched();
 
-    // The same split by the next pass: it lands once, under an operation of its own.
+    // The same split by the next Idle Review: it lands once, under an operation of its own.
     seen = await w.review(host, 'again', SPLIT) as Observed;
     console.log(`next pass: outcomes ${JSON.stringify(seen.outcomes)}; publication calls in all ${JSON.stringify(w.calls())}`);
     expect(seen).toMatchObject({ outcomes: ['credited'], stop: null, planHeld: false, outstanding: 0, gaps: [], reviewed: seen.last });
-    expect([calls('begin'), calls('discard'), calls('publish')]).toEqual([3, 1, 1]);
-    const op = await splitOnce(from);
-    expect(seen.attempts.map(a => a.operationId)).toEqual([op]);
-    // One published operation in all of the repository's history: nothing of the lost plan was sent again.
-    expect(lines(w.git('log', '--all', '--format=%(trailers:key=Okfy-Operation,valueonly)')).filter(Boolean)).toEqual([op]);
+    expect([calls('begin'), calls('discard'), calls('publish')]).toEqual([5, 1, 3]);
+    const op = await splitOnce(w.git('rev-parse', 'master^^'));
+    // Two records and one split in all of the repository's history: nothing of the lost plan was sent again.
+    const all = lines(w.git('log', '--all', '--format=%(trailers:key=Okfy-Operation,valueonly)', `${from}..master`)).filter(Boolean);
+    expect(all).toHaveLength(3);
+    expect(all.filter(one => one === op)).toHaveLength(1);
+    await host.stop();
+  }, 180_000);
+
+  test('the Host lost as step 2 is published: the next start settles it, credits nothing for it and leaves no gap', async () => {
+    const host: Host = await w.startHost({ idle: true });
+    const from = w.tip();
+    await host.send('arm', { updates: SPLIT, folds: true,
+      fault: { file: w.faultFile, body: JSON.stringify({ at: 'after-refs', act: 'host', hostPid: host.pid, seconds: 0 }) } });
+    await host.say('harbor').catch(error => { if (!(error instanceof HostLost)) throw error; });
+    expect(await w.hit(60_000)).toBe(true);
+    await host.exited;
+    const again = await w.startHost({ idle: true });
+    const seen = await again.settled() as Observed;
+    console.log(`restarted: ${JSON.stringify({ outcomes: seen.outcomes, reviews: seen.reviews, reviewed: seen.reviewed, gaps: seen.gaps, ops: seen.ops, entries: seen.entries.length })}`);
+    // The plan landed whole and is taken off the record; the stretch was step 1's, and its record is folded: nothing is owed.
+    expect(seen).toMatchObject({ stop: null, planHeld: false, outstanding: 0, fault: null, paused: false, reviews: 0, gaps: [], reviewed: seen.last });
+    expect(seen.entries.map(e => e.kind)).toEqual(['credited']);
+    expect(w.operations(from)).toHaveLength(2);
+    expect(w.git('status', '--porcelain')).toBe('');
+    holds(w.read(`${TIDES}.md`), NEW_PAGE);
+    await again.stop();
+  }, 180_000);
+
+  test('the Host lost in step 2 while the record of step 1 is open: the next start does step 2 by itself, split and fold in one commit', async () => {
+    const { from, record } = await lostInStep2(true);
+    expect(w.read(record)).toContain('folded: false');
+    w.env.PUBLICATION_HOST_STEP_2 = JSON.stringify(SPLIT);
+    const host = await w.startHost({ idle: true });
+    const seen = await host.until(one => w.read(record).includes('folded: true') && !one.tidyOwed && !one.planHeld) as Observed;
+    console.log(`restarted: ${JSON.stringify({ outcomes: seen.outcomes, reviews: seen.reviews, ordinary: seen.ordinary, attempts: seen.attempts.length })}`);
+    // No message came, and nothing was reviewed or credited again.
+    expect(seen).toMatchObject({ outcomes: [], ordinary: 0, reviews: 2, stop: null, planHeld: false, outstanding: 0, fault: null, reviewed: seen.last });
+    expect(seen.entries.map(e => e.kind)).toEqual(['credited']);
+    expect(w.operations(from)).toHaveLength(2);
+    expect(lines(w.git('diff-tree', '-r', '--name-status', 'master^', 'master')).filter(c => c.includes('\tnotes/')))
+      .toEqual([`A\t${TIDES}.md`, `M\t${PAGE}.md`, `M\t${record}`].sort((a, b) => (a.slice(2) < b.slice(2) ? -1 : 1)));
+    expect(w.read(`${PAGE}.md`)).toContain(`Source: [Record](/${record})`);
+    expect(w.git('log', '-1', '--format=%s')).toContain('quiet');
     await host.stop();
   }, 180_000);
 
