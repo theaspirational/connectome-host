@@ -4546,6 +4546,7 @@ async function runReadBeforeWriteReview(params: {
       ...(handoff !== undefined ? { handoff } : {}),
       ...(forNotes !== undefined ? { forNotes } : {}),
       ...(foldedAtOnce && !unsaid ? { folded: true as const } : {}),
+      ...(late !== undefined ? { gapClosed: !open } : {}),
     });
     if (!page) return { page: null, timelinePageMissing: 'source-period-unavailable' };
     const write: ConfirmedReviewWrite = { path: page.path, mode: 'create', content: page.content, base: 'absent' };

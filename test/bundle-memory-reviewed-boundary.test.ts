@@ -123,6 +123,48 @@ describe('the state is behind main', () => {
     }, 60_000);
   }
 
+  for (const closes of [true, false]) {
+    test(`a Gap Review whose publication landed while the Host ended: its page says that it ${closes ? 'closed the gap: credited, with its record, and not reviewed again' : 'did not read all of the stretch: the gap stays open and gets its next Review by itself'}`, async () => {
+      const config = { ...FILES, v1GapReview: true };
+      let h = await boot(config);
+      // Messages short enough to be read whole by a Gap Review.
+      for (const mark of ['HISTORY', 'B', 'C', 'D', 'E', 'F', 'G', 'H', 'I', 'J']) await h.say(long(mark, 11_000));
+      const [from, through] = [h.row('HISTORY').sequence, lastRow(h)];
+      okfy.faults = ['before-refs'];
+      writes(h, 'RECORD-LOST', 'notes/a');
+      await h.say(long('WAKE'));
+      const [plans, answer] = [okfy.writes, { action: 'no_change', summary: 'read later', candidates: [], handoff: 'RECORD-LATE' }];
+      okfy.faults = ['after-refs'];
+      h.adapter.lateReplies.push(JSON.stringify({ ...answer, ...(closes ? {} : { incomplete: true }) }));
+      await until(() => okfy.writes > plans, 'the Gap Review was published', () => { later(100_000); });
+      okfy.locked = true;
+      await until(() => h.held(), 'its answer was lost');
+      expect(h.credited()).toEqual([]);
+      expect(git(['show', `main:${timelinePages()[0]}`])).toContain(`gap_closed: ${closes}`);
+      await h.stop();
+
+      okfy.locked = false;
+      h = await boot(config);
+      // The scripted OKFy names no rows in its commits, as the real one does.
+      h.coordinator.store.gapHistory = () => 'clean';
+      await until(() => h.credited().length > 0, 'main says how it ended', () => { later(1_000); });
+      const late = h.adapter.late;
+      expect(h.credited()).toMatchObject([{ fromSequence: from, throughSequence: through, handoff: expect.stringContaining('RECORD-LATE'),
+        writes: [{ mode: 'create' }], late: { settled: true, ...(closes ? {} : { incomplete: true }) } }]);
+      expect(h.strategy.getV1GapRetryStatus()).toMatchObject(closes ? [] : [{ reason: 'no-effect', held: false }]);
+      readsAgain(h);
+      if (closes) {
+        for (let i = 0; i < 3; i++) await quiet(h);
+        expect([h.adapter.late, okfy.writes]).toEqual([late, plans + 1]);
+      } else {
+        await until(() => h.credited().length > 1, 'its next Gap Review', () => { later(3_600_000); });
+        expect(h.credited()[1]!.late).not.toHaveProperty('incomplete');
+        expect([h.strategy.getV1GapRetryStatus(), timelinePages().length]).toEqual([[], 2]);
+      }
+      expect([h.held(), h.errors]).toEqual([false, []]);
+    }, 120_000);
+  }
+
   for (const { what, older } of [
     { what: 'a copy of the Chronicle from before the Review', older: false },
     { what: 'the same, with a person\'s commits after it', older: true },

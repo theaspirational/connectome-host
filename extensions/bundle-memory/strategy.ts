@@ -26,7 +26,7 @@ import type { JsStore } from '@animalabs/chronicle';
 import type { V1TimelineReadSource } from './timeline-read.js';
 import { DEFAULT_REVIEW_PROMPTS } from './review-prompts.js';
 import {
-  isIdleTimelinePage, timelineFoldState, timelineSourceRow, timelineStretches, timelineTypeFault, TIMELINE_NAMESPACE, type TimelineStretch,
+  isIdleTimelinePage, timelineClosesGap, timelineFoldState, timelineSourceIds, timelineSourceRow, timelineStretches, timelineTypeFault, TIMELINE_NAMESPACE, type TimelineStretch,
 } from './timeline-file.js';
 import {
   LATE_SOURCE_TOTAL_CHARS, LATE_TRANSCRIPT_MAX_CHARS, LATE_TRANSCRIPT_UNCUT, LateSourceReader, buildLateTranscript, lateEntrySummary, lateSourceAllowance, lateTranscriptShortened,
@@ -6008,7 +6008,8 @@ export class BundleMemoryStrategy implements ContextStrategy {
    * the session and the branch (timelineSourceKey). So the reviewed boundary is in the commit, and the state repeats it:
    * where the state is behind (a crash between the two, a fork or a copy from before the credit) it is brought up here,
    * with the page's record, and nothing is reviewed twice. Credited is what a page of main covers and nothing beyond
-   * it; a Gap Review's own page credits nothing here, because its account says how that Review ended (v1Recovery).
+   * it. A Gap Review's own page says whether that Review closed the gap (`gap_closed`): where it did not, the entry says
+   * so, and the gap goes on as after any such Review.
    * The stretches credited now.
    */
   private creditProvenRows(): GapRows[] {
@@ -6018,6 +6019,7 @@ export class BundleMemoryStrategy implements ContextStrategy {
         this.detached || this.storageFault || this.state.reviewWriteJournal || this.config.ownerAdoption) return [];
     const prev = this.state;
     const credited: GapRows[] = [];
+    let settled = 0;
     let boundary: Sequence | null = null;
     try {
       const rows = this.v1Rows(ctx.messageStore.getAll());
@@ -6026,33 +6028,41 @@ export class BundleMemoryStrategy implements ContextStrategy {
         return rows.find((m) => m.sequence > handled)?.sequence;
       };
       // The marker of missing entries hides whether a gap was answered.
-      const gaps = this.state.v1Timeline?.skipped ? [] : this.v1OpenGaps().filter((gap) => gap.ordinal !== undefined && gap.late.length === 0);
+      const gaps = this.state.v1Timeline?.skipped ? [] : this.v1OpenGaps().filter((gap) => gap.ordinal !== undefined);
       if (gaps.length === 0 && firstOpen() === undefined) return [];
       const { store } = this.coordinator;
       const head = store.gitHead();
       const proven = this.mainStretches(head, rows).filter((one) => one.kind !== 'gap');
-      const read = ({ page }: TimelineStretch) => {
+      const pages = new Set(store.committedTimelinePages(head));
+      const read = (page: string) => {
         const { commit, pages } = store.pagePublication(head, page);
         return { text: conceptBody(store.committedFileText(head, `${page}.md`) ?? ''), writes: pages.map((one) => ({ ...one, commit })) };
       };
       for (const gap of gaps) {
-        const one = proven.find(({ first, last }) => first.sequence <= gap.fromSequence && last.sequence >= gap.throughSequence);
+        // The page of a Gap Review of these rows that has no entry yet, or the page the Review of the time wrote.
+        const own = this.v1GapReviewPage(gap, rows, pages);
+        const one = own ?? (gap.late.length > 0 ? undefined
+          : proven.find(({ first, last }) => first.sequence <= gap.fromSequence && last.sequence >= gap.throughSequence)?.page);
         if (!one) continue;
         const { text, writes } = read(one);
+        const closed = own === undefined || timelineClosesGap(store.committedFileText(head, `${own}.md`) ?? '');
         const { fromAt, throughAt, rows: count } = this.v1TimelineSpan(gap.fromSequence, gap.throughSequence);
         this.state = this.withV1Timeline(this.state, [{
           kind: 'credited', fromSequence: gap.fromSequence, throughSequence: gap.throughSequence, fromAt, throughAt, rows: count,
           recordedAt: new Date(this.now()).toISOString(),
-          summary: `The Review of [h${gap.ordinal}] was interrupted while its writes were published; all of them are proven published.`,
-          handoff: cfg.v1Handoff ? text : null, writes, late: { gap: gap.ordinal!, settled: true },
+          summary: `The ${own ? 'Gap ' : ''}Review of [h${gap.ordinal}] was interrupted while its writes were published; all of them are proven published.` +
+            (closed ? '' : ' It did not read all of the stretch: the gap stays open.'),
+          handoff: cfg.v1Handoff ? text : null, writes, late: { gap: gap.ordinal!, settled: true, ...(closed ? {} : { incomplete: true as const }) },
         }]);
-        credited.push({ fromSequence: gap.fromSequence, throughSequence: gap.throughSequence });
+        if (own) this.state = this.v1GapSettled(this.state, gap, closed, writes);
+        settled++;
+        if (closed) credited.push({ fromSequence: gap.fromSequence, throughSequence: gap.throughSequence });
       }
       // Not while the window is about to move past a boundary that is settled already.
       for (let from = firstOpen(); from !== undefined && this.v1MoveThrough === null; from = firstOpen()) {
         const one = proven.find(({ first, last }) => first.sequence <= from! && last.sequence >= from!);
         if (!one) break;
-        const { text, writes } = read(one);
+        const { text, writes } = read(one.page);
         const through = one.last.sequence;
         const base = this.state;
         const outcome = { reviewedThroughSequence: through, ...(cfg.v1Handoff ? { handoff: text } : { summary: text }),
@@ -6070,7 +6080,7 @@ export class BundleMemoryStrategy implements ContextStrategy {
         credited.push({ fromSequence: from, throughSequence: through });
         if (move) boundary = through;
       }
-      if (credited.length === 0) return [];
+      if (credited.length === 0 && settled === 0) return [];
       this.persistState();
       this.store.sync();
     } catch (err) {
@@ -6091,9 +6101,36 @@ export class BundleMemoryStrategy implements ContextStrategy {
       this.v1MoveTurnAlive = this.coordinator.isTurnActiveOrParked();
     }
     this.flushV1Timeline();
-    console.log(`[bundle-memory] main has the pages of Reviews this conversation had no credit for: sequences ` +
+    if (credited.length > 0) console.log(`[bundle-memory] main has the pages of Reviews this conversation had no credit for: sequences ` +
       `${credited.map((one) => `${one.fromSequence}–${one.throughSequence}`).join(', ')} are reviewed.`);
     return credited;
+  }
+
+  /** The page in main of the next Gap Review of `gap`, whose own entry is not there: the session part of its name counts the recorded ones (startV1LateReview). */
+  private v1GapReviewPage(gap: V1OpenGap, rows: readonly StoredMessage[], pages: ReadonlySet<string>): string | undefined {
+    const end = (sequence: Sequence) => {
+      const row = rows.find((m) => m.sequence === sequence);
+      return row && timelineSourceRow(row);
+    };
+    const first = end(gap.fromSequence);
+    const last = end(gap.throughSequence);
+    if (!first || !last) return undefined;
+    const session = this.v1TimelineSession() + (gap.late.length > 0 ? `#${gap.late.length}` : '');
+    return this.store!.listBranches().flatMap(({ name: branch }) => timelineSourceIds({ session, branch, first, last }))
+      .find((id) => pages.has(id) && id.includes('-gap-'));
+  }
+
+  /** The gap's account after a Gap Review that main proves, as that Review itself would have left it (startV1LateReview). */
+  private v1GapSettled(state: PersistedBundleStrategyState, gap: V1OpenGap, closed: boolean, writes: V1TimelineCredited['writes']): PersistedBundleStrategyState {
+    const account = this.v1GapAccount(gap.throughSequence);
+    if (!account) return state;
+    const onlyTimeline = writes.every((write) => timelinePageOf([write]) !== undefined);
+    const { wrote, gaps } = state.v1Recovery!;
+    return { ...state, v1Recovery: { ...state.v1Recovery,
+      gaps: gaps!.map((one) => (one.throughSequence !== gap.throughSequence ? one
+        : { ...one, reason: closed ? 'closed' as const : onlyTimeline ? 'no-effect' as const : 'notes-written' as const,
+          ...(!closed && one.attempts === 0 ? { at: this.now() } : {}) })),
+      ...(wrote && (closed || onlyTimeline) ? { wrote: wrote.filter((through) => through !== gap.throughSequence) } : {}) } };
   }
 
   /**
