@@ -23,7 +23,7 @@ type Reply = {
 };
 interface Pending { answer(reply: Reply): void; stopped(): void }
 /** One OKFy process, and what was asked of it and not yet answered, by request ID. */
-interface Okfy { child: ChildProcess & { stdin: Writable }; pending: Map<unknown, Pending>; spoke: boolean }
+interface Okfy { child: ChildProcess & { stdin: Writable }; pending: Map<unknown, Pending> }
 let okfy: Okfy | null = null;
 let initialize: unknown;
 let closing = false;
