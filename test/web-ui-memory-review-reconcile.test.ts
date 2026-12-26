@@ -314,7 +314,7 @@ describe('Web UI operator action: memory-review-reconcile', () => {
     expect(done.status).toBe(0);
     expect(done.lines[0]).toBe('RECONCILED (reconciled)');
     expect(done.text).toContain(MEMORY_REVIEW_RECONCILE_TEXT.reconciled);
-    expect(done.text).toContain('reviewed frontier unchanged at 7');
+    expect(done.text).toContain('reviewed through sequence 7');
     expect(done.text).toContain('landed core staged as gen.1 (not active, not credited)');
     expect(done.text).toContain(`op ${OPERATION}  recorded=uncertain  outcome=landed  core/standing`);
     expect(h.calls).toEqual([{ agentName: AGENT, bundleDnaSha256: DNA, operationId: OPERATION }]);

@@ -265,8 +265,8 @@ describe('review pass notice classifier', () => {
     const credited = clear({ byHost: true, stretch: 'credited', pressureStillHeld: true });
     expect(credited.data).toEqual({ reviewedThroughSequence: 4, pressureStillHeld: true, byHost: true, stretch: 'credited' } as never);
     expect(credited.message).toBe('The Native Memory Review write stop was settled by the host itself from committed bundle evidence. ' +
-      'No write was repeated and no new Review was made: all writes of the plan are proven published, so the timeline credits exactly the ' +
-      'stretch its Review had read. The reviewed position (4) is unchanged. The ordinary turn remains held by v1 pressure recovery.');
+      'No write was repeated and no new Review was made: all writes of the plan are proven published, so the host credits exactly the ' +
+      'stretch its Review had read. The ordinary turn remains held by v1 pressure recovery.');
     const gap = clear({ stretch: 'gap' });
     expect(gap.message).toContain('settled by an explicit operator reconciliation');
     expect(gap.message).toContain('nothing was credited');
