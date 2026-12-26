@@ -1540,6 +1540,21 @@ describe.if(HAS_SHARED_ROUND)('private round end provenance: who closed the stre
     expect(h.strategy.getReviewedThroughSequence()).toBe(0);
   }, 60_000);
 
+  test("a provider error event in the stream is a short provider failure membrane classifies: the round is sent again and its whole answer credits", async () => {
+    const h = await snapshot();
+    const LATE = 'synthetic-api-error-text-0c55';
+    h.replies.push(
+      () => rawSse(messageEvents('cut', [{ type: 'text', text: 'Reviewing.' }]).slice(0, 2),
+        `event: error\ndata: ${JSON.stringify({ type: 'error', error: { type: 'api_error', message: LATE } })}\n\n`),
+      say('rv2', directNoChange),
+    );
+    const printed = await printedDuring(() => h.fw.maintenanceTick());
+    expect(reviewRounds(h)).toHaveLength(2);
+    expect(h.strategy.getReviewedThroughSequence()).toBe(h.cm.getAllMessages().at(-1)!.sequence);
+    expect(printed).not.toContain(LATE);
+    expect(h.log()).not.toContain(LATE);
+  }, 60_000);
+
   test('a stream the provider ends whole is a completed answer, not a cancellation: no cause and credited (control)', async () => {
     const h = await snapshot();
     const seen = freshSeen();

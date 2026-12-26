@@ -64,6 +64,7 @@
 import { createHash } from 'node:crypto';
 import { isUtf8 } from 'node:buffer';
 import type { BundleStore } from './bundle-store.js';
+import { digest, GIT_ID_RE } from './digests.js';
 import type { InitialBaseline } from './initial-baseline.js';
 import { linkedConceptIds } from './notes-structure.js';
 import {
@@ -110,7 +111,7 @@ export function bindConfirmedReads(
   const { commit, tree } = version;
   let ended = false;
   try {
-    if (![commit, tree].every(id => typeof id === 'string' && ID_RE.test(id)) || commit.length !== tree.length) {
+    if (![commit, tree].every(id => typeof id === 'string' && GIT_ID_RE.test(id)) || commit.length !== tree.length) {
       refuse('the confirmed version is not a full commit and tree ID');
     }
     const notes = new CommittedNotes(bundle, commit, tree);
@@ -160,7 +161,6 @@ export const MAX_EXPANDED_PATHS = 100_000;
 export const MAX_FOLDER_DEPTH = 32;
 
 /** A full object ID. */
-export const ID_RE = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/;
 const FOLDER = '40000';
 const PLAIN = new Set(['100644', '100755']);
 /** Every mode Git accepts in a tree: the above, a link, a submodule, and 100664 of early versions. */
@@ -235,7 +235,7 @@ class CommittedNotes implements NoteSource {
     return {
       id,
       content,
-      sha256: createHash('sha256').update(bytes).digest('hex'),
+      sha256: digest(bytes),
       truncated: maxChars !== undefined && chars.length > maxChars,
       links: linkedConceptIds(id, content).filter(link => noteId.test(link)).map(link => ({ id: link, exists: this.entry(link) !== undefined })),
     };

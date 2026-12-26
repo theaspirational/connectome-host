@@ -18,68 +18,22 @@
 import { DEFAULT_REVIEW_PROMPTS, type ReviewPrompts } from './review-prompts.js';
 import * as agentFramework from '@animalabs/agent-framework';
 import * as contextManager from '@animalabs/context-manager';
-import type { ContentBlock, NormalizedMessage, NormalizedRequest, NormalizedResponse } from '@animalabs/membrane';
+import type { CompactablePrivatePass, CompactedPrivateTail, CompactionChain, CompactPrivateTailOptions, PrivateTailCompaction } from '@animalabs/agent-framework';
+import type { ContentBlock, NormalizedMessage } from '@animalabs/membrane';
 import type { ReviewQueryResult, ReviewShowResult } from './okfy.js';
 import type { LateSourcePage } from './late-transcript.js';
 import type { ResolvedNativeReviewCompactionConfig } from './types.js';
 
-/** A message of the folded span, as the compaction chain sees it. */
-export interface CompactionSpanMessage {
-  participant: string;
-  content: ContentBlock[];
-}
+/** One fold of the tail, and the note an earlier one left in it (AF `compactPrivateTail`). */
+export type { CompactedPrivateTail as CompactedTail, PrivateTailCompaction as PrivateTailNote } from '@animalabs/agent-framework';
 
-/** The summary the chain wrote, and how. */
-export interface PrivateTailOutcome {
-  summary: string;
-  method: string;
-  model: string | null;
-}
-
-/** The note an earlier fold left in the tail (AF PrivateTailCompaction). */
-export interface PrivateTailNote {
-  note: NormalizedMessage;
-  summary: string;
-}
-
-/** AF `compactPrivateTail`'s result. */
-export interface CompactedTail {
-  tail: NormalizedMessage[];
-  compaction: PrivateTailNote;
-  replaced: { from: number; to: number };
-  outcome: PrivateTailOutcome;
-}
-
-type DeterministicSummary = (span: readonly CompactionSpanMessage[], previous: string | undefined) => string;
-
-/** AF `compactPrivateTail`, as far as the Host calls it. */
-export type CompactPrivateTailFn = (
-  pass: { base: NormalizedRequest; complete(request: NormalizedRequest, options?: { signal?: AbortSignal }): Promise<NormalizedResponse> },
-  tail: readonly NormalizedMessage[],
-  options: {
-    compact: unknown;
-    keepHead?: number;
-    keepRecentRounds?: number;
-    roundParticipant?: string;
-    noteParticipant?: string;
-    renderNote?: (summary: string) => ContentBlock[];
-    previous?: PrivateTailNote;
-    summarizerContextTokens?: number;
-    summaryMaxTokens?: number;
-    deterministicSummary?: DeterministicSummary;
-    deterministicFallback?: boolean;
-    /** What the summary has to hold, in place of context-manager's own prompts for a coding agent. */
-    instructions?: { summary: string; update: string };
-    signal?: AbortSignal;
-    warn?: (message: string) => void;
-  },
-) => Promise<CompactedTail | null>;
+type DeterministicSummary = NonNullable<CompactPrivateTailOptions['deterministicSummary']>;
 
 /** The two package functions a fold needs; null when either package lacks its own. */
 export interface PrivateTailCompactor {
-  compactPrivateTail: CompactPrivateTailFn;
+  compactPrivateTail: typeof agentFramework.compactPrivateTail;
   /** context-manager `compactTranscript`, handed to AF as the chain. */
-  compactTranscript: unknown;
+  compactTranscript: CompactionChain;
   /** AF `isContextLengthRefusal`, when AF has it. */
   isContextLengthRefusal?: (error: unknown) => boolean;
   /** context-manager `knownContextTokens`: the window the provider declares for a model, when known. */
@@ -97,8 +51,8 @@ export function detectPrivateTailCompactor(
   const isContextLengthRefusal = af.isContextLengthRefusal;
   const knownContextTokens = cm.knownContextTokens;
   return {
-    compactPrivateTail: compactPrivateTail as CompactPrivateTailFn,
-    compactTranscript,
+    compactPrivateTail: compactPrivateTail as PrivateTailCompactor['compactPrivateTail'],
+    compactTranscript: compactTranscript as CompactionChain,
     ...(typeof knownContextTokens === 'function'
       ? { knownContextTokens: knownContextTokens as (model: string) => number | undefined }
       : {}),
@@ -113,12 +67,12 @@ export type FoldPrivateTail = (
   tail: readonly NormalizedMessage[],
   options: {
     keepRecentRounds: number;
-    previous?: PrivateTailNote;
+    previous?: PrivateTailCompaction;
     /** The Host's own summary of a span (the pass journal), used without a model or when the model fails. */
     journal: DeterministicSummary;
     signal?: AbortSignal;
   },
-) => Promise<CompactedTail | null>;
+) => Promise<CompactedPrivateTail | null>;
 
 /** nativeReview.compaction as the runner uses it for one pass. */
 export interface NativeReviewCompaction {
@@ -164,7 +118,7 @@ export function knownModelWindowTokens(model: string): number | undefined {
 export function privateTailFold(input: {
   settings: ResolvedNativeReviewCompactionConfig;
   compactor: PrivateTailCompactor;
-  pass: Parameters<CompactPrivateTailFn>[0];
+  pass: CompactablePrivatePass;
   /** The participant of the pass's own replies, and of the Host. */
   roundParticipant?: string;
   noteParticipant: string;
@@ -172,9 +126,7 @@ export function privateTailFold(input: {
   prompts: ReviewPrompts;
 }): NativeReviewCompaction {
   const { settings, compactor, pass, roundParticipant, noteParticipant, windowTokens, prompts } = input;
-  const ledger = async (span: readonly CompactionSpanMessage[], previous: string | undefined, options: {
-    deterministicSummary?: DeterministicSummary;
-  }) => ({ summary: options.deterministicSummary?.(span, previous) ?? '', method: 'journal', model: null });
+  const ledger: CompactionChain = async (span, previous, options) => ({ summary: options.deterministicSummary?.(span, previous) ?? '', method: 'journal', model: null });
   return {
     triggerFraction: settings.triggerFraction,
     keepRecentRounds: settings.keepRecentRounds,

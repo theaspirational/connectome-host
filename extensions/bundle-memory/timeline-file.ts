@@ -14,7 +14,7 @@
  * (timelineSourceKey): the same stretch of the same session and branch gives the same ID on every retry and after a
  * restart, and two stretches never share one, even when their stamps are equal to the second.
  */
-import { createHash } from 'node:crypto';
+import { digest } from './digests.js';
 import { isIsoPageDate } from './frontmatter-dates.js';
 import type { ReviewWriteTrigger } from './write-origin.js';
 
@@ -141,7 +141,7 @@ export interface TimelineSource {
 export function timelineSourceKey(source: TimelineSource): string {
   const row = (r: TimelineSourceRow) => [r.sequence, r.id, r.at.getTime()];
   const canonical = JSON.stringify(['timeline-source', 1, source.session, source.branch, row(source.first), row(source.last)]);
-  return createHash('sha256').update(canonical).digest('hex').slice(0, 12);
+  return digest(canonical).slice(0, 12);
 }
 
 /** The period a source covers (an end before the start is put at the start), or null when a time is not usable. */
@@ -276,16 +276,22 @@ export function buildTimelineFile(input: TimelineFileInput): TimelineFile | null
 export const MAX_TIMELINE_FRONTMATTER_CHARS = 16_384;
 const FOLDED_LINE_RE = /^folded:[ \t]*(\S.*?)?[ \t]*$/;
 
-/** The frontmatter block of a page (between its first two `---` lines, LF only), or null when it has none. */
-function frontmatterLines(text: string): { lines: string[]; end: number } | null {
+/** Where the frontmatter block that opens `text` ends (the line end before its closing `---` line), within `maxChars`, or null. */
+export function frontmatterEnd(text: string, maxChars: number): number | null {
   if (!text.startsWith('---\n')) return null;
   const close = text.indexOf('\n---', 3);
-  if (close < 0 || close > MAX_TIMELINE_FRONTMATTER_CHARS) return null;
+  if (close < 0 || close > maxChars) return null;
   const after = text.slice(close + 4, close + 5);
-  if (after !== '' && after !== '\n') return null;
-  const front = text.slice(4, close);
+  return after === '' || after === '\n' ? close : null;
+}
+
+/** The frontmatter block of a page (between its first two `---` lines, LF only), or null when it has none. */
+function frontmatterLines(text: string): { lines: string[]; end: number } | null {
+  const end = frontmatterEnd(text, MAX_TIMELINE_FRONTMATTER_CHARS);
+  if (end === null) return null;
+  const front = text.slice(4, end);
   if (front.includes('\r')) return null;
-  return { lines: front === '' ? [] : front.split('\n'), end: close };
+  return { lines: front === '' ? [] : front.split('\n'), end };
 }
 
 /**

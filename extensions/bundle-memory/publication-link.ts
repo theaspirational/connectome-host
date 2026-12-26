@@ -51,12 +51,13 @@
  *
  * No request is kept or sent again: recovery needs the stored intent only.
  */
-import { createHash, randomUUID } from 'node:crypto';
+import { randomUUID } from 'node:crypto';
 import type { McplServerConnection } from '@animalabs/agent-framework';
 import { MEMORY_LEDGER, type BundleStore } from './bundle-store.js';
+import { digest, GIT_ID_RE, SHA256_RE } from './digests.js';
 import { OkfyWriteRefusedError } from './okfy.js';
 import type { PublicationContradiction, PublicationIntent, PublicationJournal } from './publication-journal.js';
-import { PLAN_BEGIN_TOOL, PLAN_DISCARD_TOOL, PLAN_PUBLISH_TOOL, PublicationPlan } from './publication-plan.js';
+import { PLAN_BEGIN_TOOL, PLAN_DISCARD_TOOL, PLAN_PUBLISH_TOOL, PublicationPlan, fields, hasExactly, type Fields } from './publication-plan.js';
 
 export const PUBLICATION_READY_COMMAND = 'okfy/publication-ready';
 export const PUBLICATION_RECORD_COMMAND = 'okfy/publication-record';
@@ -123,20 +124,14 @@ export type PublicationLedger = Readonly<{ version: 1; path: typeof MEMORY_LEDGE
   | { state: 'invalid' | 'changed'; reason: string; head: string; file: LedgerExtent; committed: LedgerExtent; pending: null; torn: null }
   | { state: 'unknown'; reason: string; head: null; file: null; committed: null; pending: null; torn: null });
 
-type Fields = Record<string, unknown>;
-const fields = (value: unknown): Fields | null =>
-  value !== null && typeof value === 'object' && !Array.isArray(value) ? value as Fields : null;
-
-const hasExactly = (value: Fields | null, keys: readonly string[]): value is Fields =>
-  value !== null && Object.keys(value).length === keys.length && keys.every(key => Object.hasOwn(value, key));
 const isCount = (value: unknown): value is number => Number.isSafeInteger(value) && (value as number) >= 0;
-const EMPTY_SHA256 = createHash('sha256').digest('hex');
+const EMPTY_SHA256 = digest('');
 
 /** `{ length, sha256, ...extra }` with nothing else in it, or null. */
 function extent(value: unknown, ...extra: string[]): (LedgerExtent & Fields) | null {
   const v = fields(value);
   return hasExactly(v, ['length', 'sha256', ...extra]) && isCount(v.length) && typeof v.sha256 === 'string' &&
-    /^[0-9a-f]{64}$/.test(v.sha256) && (v.length === 0) === (v.sha256 === EMPTY_SHA256) ? v as LedgerExtent & Fields : null;
+    SHA256_RE.test(v.sha256) && (v.length === 0) === (v.sha256 === EMPTY_SHA256) ? v as LedgerExtent & Fields : null;
 }
 
 /**
@@ -152,7 +147,7 @@ export function readPublicationLedger(value: unknown): PublicationLedger {
     if (v.state === 'valid' ? v.reason !== null : typeof v.reason !== 'string') return false;
     if (v.state === 'unknown') return measured.every(key => v[key] === null);
     const [file, committed] = [extent(v.file), extent(v.committed)];
-    if (typeof v.head !== 'string' || !/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(v.head) || !file || !committed) return false;
+    if (typeof v.head !== 'string' || !GIT_ID_RE.test(v.head) || !file || !committed) return false;
     if (v.state === 'invalid' || v.state === 'changed') return v.pending === null && v.torn === null;
     if (v.state !== 'valid' && v.state !== 'torn') return false;
     const pending = extent(v.pending, 'rows');

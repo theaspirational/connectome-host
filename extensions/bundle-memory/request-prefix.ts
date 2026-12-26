@@ -8,7 +8,7 @@
  * it is sent. Digests only are kept, in memory only. Anything that cannot be
  * shown to be the same is not: the caller then counts the whole request.
  */
-import { createHash } from 'node:crypto';
+import { digest } from './digests.js';
 import { OpenAIResponsesFormatter, type NormalizedMessage, type NormalizedRequest } from '@animalabs/membrane';
 import { canonicalJson } from './native-review.js';
 
@@ -33,14 +33,14 @@ export interface SentRequest {
  */
 const unmarked = ({ cacheBreakpoint: _marker, ...message }: NormalizedMessage): unknown => message;
 
-const digest = (value: unknown): string => createHash('sha256').update(canonicalJson(value)).digest('hex');
+const valueDigest = (value: unknown): string => digest(canonicalJson(value));
 
 /** The digest of what `request` holds beside its messages; null on a route with no usable reading, or where it can't be taken. */
 export function requestHead(route: string | undefined, request: Readonly<Partial<NormalizedRequest>>): string | null {
   if (route === undefined || !READABLE_ROUTES.has(route)) return null;
   const { messages: _messages, ...rest } = request;
   try {
-    return digest({ route, request: rest });
+    return valueDigest({ route, request: rest });
   } catch {
     return null;
   }
@@ -61,7 +61,7 @@ export function sentRequest(
     : opening ? normalized.messages.map(unmarked) : undefined;
   if (!Array.isArray(input) || input.length === 0) return null;
   try {
-    return { head, input: input.map(digest) };
+    return { head, input: input.map(valueDigest) };
   } catch {
     return null;
   }
@@ -93,7 +93,7 @@ export function messagesAfter(
     for (const [i, message] of messages.entries()) {
       if (at === sent.input.length) return messages.slice(i);
       for (const item of inputOf(route, request, message)) {
-        if (at === sent.input.length || digest(item) !== sent.input[at]) return null;
+        if (at === sent.input.length || valueDigest(item) !== sent.input[at]) return null;
         at++;
       }
     }

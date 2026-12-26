@@ -45,11 +45,11 @@
  * `core/` that the memory never reads (`core/.DS_Store`) does not stand in the way
  * and is named in the result (`stray`).
  */
-import { createHash } from 'node:crypto';
 import { accessSync, constants, lstatSync, readdirSync, realpathSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import type { JsStore } from '@animalabs/chronicle';
+import { digest, GIT_ID_RE, SHA256_RE } from './digests.js';
 import { BundleGitError, inventoryDifference, MEMORY_LEDGER, strayCoreFiles, type BundleStore, type CoreFileBytes } from './bundle-store.js';
 import { memoryStateId, readStoredMemoryState, storedStateFault } from './strategy.js';
 import type { BundleGenerationRecord, PendingGeneration, PersistedBundleStrategyState } from './types.js';
@@ -168,12 +168,9 @@ function stop<S extends keyof typeof TEXT>(status: S, code: keyof (typeof TEXT)[
   throw new Stop({ status, code, reason: detail ? `${text} (${detail})` : text } as Failure);
 }
 
-const ID_RE = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/;
-const SHA256_RE = /^[0-9a-f]{64}$/;
 const NOTE_RE = /^notes(?:\/[a-z0-9][a-z0-9_-]*)+$/;
 /** How many core versions back a generation that records no commit is looked for. */
 const MAX_CORE_VERSIONS = 256;
-const sha256 = (data: string | Buffer): string => createHash('sha256').update(data).digest('hex');
 const isObject = (v: unknown): v is Record<string, unknown> => !!v && typeof v === 'object' && !Array.isArray(v);
 const isMissing = (path: string): boolean => lstatSync(path, { throwIfNoEntry: false }) === undefined;
 
@@ -196,8 +193,8 @@ export function acceptInitialBaseline(request: {
   const { prior, bundle, state } = request;
   try {
     if (!isObject(prior) || typeof prior.branch !== 'string' || prior.branch === '' || prior.writersExcluded !== true ||
-        typeof prior.commit !== 'string' || !ID_RE.test(prior.commit) ||
-        typeof prior.tree !== 'string' || !ID_RE.test(prior.tree) || prior.tree.length !== prior.commit.length) {
+        typeof prior.commit !== 'string' || !GIT_ID_RE.test(prior.commit) ||
+        typeof prior.tree !== 'string' || !GIT_ID_RE.test(prior.tree) || prior.tree.length !== prior.commit.length) {
       stop('refused', 'prior-invalid');
     }
     const { branch, commit, tree } = prior;
@@ -239,13 +236,13 @@ export function acceptInitialBaseline(request: {
         commit,
         tree,
         dnaSha256: dna.sha256,
-        core: { sha256: core, files: files.map(f => ({ relativePath: f.relativePath, sha256: sha256(f.bytes) })) },
+        core: { sha256: core, files: files.map(f => ({ relativePath: f.relativePath, sha256: digest(f.bytes) })) },
         stray,
         origin: stored ? 'existing' : 'fresh',
         confirmedBy: generations ? (generations.pending ? 'pending' : 'active') : null,
         active: generations?.active ?? null,
         pending: generations?.pending ?? null,
-        state: stored ? { sha256: sha256(JSON.stringify(stored)), reviewedThroughSequence: stored.reviewedThroughSequence } : null,
+        state: stored ? { sha256: digest(JSON.stringify(stored)), reviewedThroughSequence: stored.reviewedThroughSequence } : null,
         unconfirmed: {
           writeUnconfirmedGaps: unconfirmedGaps.map(g => ({ fromSequence: g.fromSequence, throughSequence: g.throughSequence })),
           unreviewedGaps: gaps.length - unconfirmedGaps.length,
@@ -380,7 +377,7 @@ function validGeneration(g: unknown, index: number): boolean {
   const count = (v: unknown) => Number.isSafeInteger(v) && (v as number) >= 0;
   const note = g.sharedNote;
   return typeof g.coreSha256 === 'string' && SHA256_RE.test(g.coreSha256) && count(g.reviewedThroughSequence) &&
-    (g.gitCommit === null ? index === 0 : typeof g.gitCommit === 'string' && ID_RE.test(g.gitCommit)) &&
+    (g.gitCommit === null ? index === 0 : typeof g.gitCommit === 'string' && GIT_ID_RE.test(g.gitCommit)) &&
     (note === undefined || (isObject(note) && typeof note.id === 'string' && NOTE_RE.test(note.id) &&
       typeof note.sha256 === 'string' && SHA256_RE.test(note.sha256)));
 }
@@ -412,7 +409,7 @@ class MainHistory {
     if (!isMissing(join(this.gitDir, `${this.ref}.lock`))) stop('refused', 'repository-busy', `${this.ref}.lock`);
     const main = this.bundle.gitAnswer(['rev-parse', '-q', '--verify', this.ref]);
     const id = main.stdout.toString('ascii').trim();
-    if (main.status === 0 && ID_RE.test(id)) return id;
+    if (main.status === 0 && GIT_ID_RE.test(id)) return id;
     // No main: lost only when both places a ref can be were read and do not have it.
     if (main.stderr !== '' || !isMissing(join(this.gitDir, this.ref)) || !isMissing(join(this.gitDir, 'reftable'))) {
       stop('unavailable', 'git-unavailable');

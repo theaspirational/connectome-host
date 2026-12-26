@@ -11,20 +11,17 @@ import {
   realpathSync,
 } from 'node:fs';
 import { okfyAddedBytes } from './note-size.js';
-import { createHash } from 'node:crypto';
 import { spawnSync } from 'node:child_process';
 import { isUtf8 } from 'node:buffer';
 import { isAbsolute, join, normalize, relative, resolve, sep } from 'node:path';
+import { digest, SHA256_RE } from './digests.js';
 import { DnaLayoutError, readDnaManifest } from './dna-manifest.js';
+import { frontmatterEnd } from './timeline-file.js';
 import type {
   CoreSnapshot,
   DnaVerificationResult,
   ResolvedBundleMemoryConfig,
 } from './types.js';
-
-function sha256Hex(text: string): string {
-  return createHash('sha256').update(text, 'utf8').digest('hex');
-}
 
 function isWithinRoot(rootReal: string, candidateReal: string): boolean {
   const rel = relative(rootReal, candidateReal);
@@ -141,7 +138,7 @@ export function conceptBody(content: string): string {
  */
 export function snapshot(files: CoreSnapshot['files']): CoreSnapshot {
   const text = files.map(f => `## ${f.relativePath}\n${conceptBody(f.content).replace(/^\n+/, '').trimEnd()}`).join('\n\n');
-  const sha256 = sha256Hex(JSON.stringify(files.map(f => [f.relativePath, f.content])));
+  const sha256 = digest(JSON.stringify(files.map(f => [f.relativePath, f.content])));
   return { text, sha256, files };
 }
 
@@ -168,7 +165,7 @@ export class BundleGitError extends Error {}
  * inventory, or null when they are exactly the same paths and bytes.
  */
 export function inventoryDifference(committed: readonly CoreFileBytes[], disk: ReadonlyMap<string, string>): string | null {
-  const want = new Map(committed.map(f => [f.relativePath, createHash('sha256').update(f.bytes).digest('hex')]));
+  const want = new Map(committed.map(f => [f.relativePath, digest(f.bytes)]));
   for (const [path, sha] of want) {
     const have = disk.get(path);
     if (have === undefined) return `${path} is missing`;
@@ -210,12 +207,9 @@ export type GapHistory = 'wrote' | 'unproven' | 'ahead' | 'unanchored' | 'no-rep
 function frontmatterOfHead(bytes: Buffer, maxChars: number): string | null {
   const head = bytes.subarray(0, maxChars + 8);
   const text = head.toString('utf8');
-  if (!text.startsWith('---\n')) return null;
-  const close = text.indexOf('\n---', 3);
-  if (close < 0 || close > maxChars) return null;
-  const end = text.slice(close + 4, close + 5);
-  if (end !== '' && end !== '\n') return null;
-  const front = text.slice(0, close + 4);
+  const end = frontmatterEnd(text, maxChars);
+  if (end === null) return null;
+  const front = text.slice(0, end + 4);
   // Bytes that are not UTF-8 decode as U+FFFD; the block itself must be whole UTF-8.
   if (front.includes('\uFFFD')) return null;
   return `${front}\n`;
@@ -297,7 +291,7 @@ export class BundleStore {
       throw new Error('Expected a canonical core/ or notes/ concept ID');
     }
     const bytes = this.regularFileBytes(`${conceptId}.md`);
-    if (bytes === null || !isUtf8(bytes) || createHash('sha256').update(bytes).digest('hex') !== sha256) return null;
+    if (bytes === null || !isUtf8(bytes) || digest(bytes) !== sha256) return null;
     return bytes.toString('utf8');
   }
 
@@ -399,7 +393,7 @@ export class BundleStore {
   /** sha256 of a bundle file's working-tree bytes, or `absent`. */
   worktreeFileDigest(relativePath: string): string {
     const bytes = this.regularFileBytes(relativePath);
-    return bytes === null ? 'absent' : createHash('sha256').update(bytes).digest('hex');
+    return bytes === null ? 'absent' : digest(bytes);
   }
 
   /**
@@ -554,7 +548,7 @@ export class BundleStore {
         const lst = lstatSync(childAbs);
         if (lst.isSymbolicLink()) throw new Error(`Symbolic link in ${dir}: ${rel}`);
         if (lst.isDirectory()) walk(childAbs);
-        else if (lst.isFile()) out.set(rel, createHash('sha256').update(readFileSync(childAbs)).digest('hex'));
+        else if (lst.isFile()) out.set(rel, digest(readFileSync(childAbs)));
         else throw new Error(`Not a regular file in ${dir}: ${rel}`);
       }
     };
@@ -576,7 +570,7 @@ export class BundleStore {
   /** sha256 of a file's bytes as committed at `commit`, or `absent`. */
   committedFileDigest(commit: string, relativePath: string): string {
     const bytes = this.committedBlob(commit, relativePath);
-    return bytes === null ? 'absent' : createHash('sha256').update(bytes).digest('hex');
+    return bytes === null ? 'absent' : digest(bytes);
   }
 
   /** UTF-8 text of a regular file as committed at `commit`, or null when the tree has no such entry. Throws on anything else. */
@@ -858,7 +852,6 @@ export function parseDeclaredConceptTypes(text: string): string[] | null {
 }
 
 const COMMIT_RE = /^[0-9a-f]{40,64}$/;
-const SHA256_RE = /^[0-9a-f]{64}$/;
 const OPERATION_RE = /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/;
 const CONCEPT_RE = /^(?:core|notes)(?:\/[a-z0-9][a-z0-9_-]*)+$/;
 

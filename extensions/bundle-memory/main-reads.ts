@@ -49,7 +49,8 @@
  */
 import { isUtf8 } from 'node:buffer';
 import { BundleStore } from './bundle-store.js';
-import { bindConfirmedReads, ID_RE, type ConfirmedRead } from './confirmed-reads.js';
+import { bindConfirmedReads, type ConfirmedRead } from './confirmed-reads.js';
+import { GIT_ID_RE } from './digests.js';
 import type { OkfyQuery } from './notes-scope.js';
 
 const BRANCHES = 'refs/heads/';
@@ -87,7 +88,7 @@ export class MainReads {
     let asked: string | undefined;
     if (paged && input.commit !== undefined) {
       const { commit, ...rest } = input;
-      if (typeof commit !== 'string' || !ID_RE.test(commit) || rest.offset === undefined) {
+      if (typeof commit !== 'string' || !GIT_ID_RE.test(commit) || rest.offset === undefined) {
         return failed('commit must be the full commit ID of the page before, given with its next offset');
       }
       asked = commit;
@@ -141,7 +142,7 @@ export class MainReads {
   private refs(branch: string): Map<string, string> {
     const { stdout, stderr } = this.bundle.gitAnswer(['for-each-ref', '--format=%(refname) %(objectname)', branch, EPOCH]);
     const refs = new Map(stdout.toString('utf8').split('\n').map(line => line.split(' ') as [string, string])
-      .filter(([, id]) => id !== undefined && ID_RE.test(id)));
+      .filter(([, id]) => id !== undefined && GIT_ID_RE.test(id)));
     // There, but not readable: not the same as none.
     if (!refs.has(EPOCH) && stderr.includes(EPOCH)) refs.set(EPOCH, '');
     return refs;
@@ -164,7 +165,7 @@ export class MainReads {
   private object(name: string): { id: string; type: string; size: number } | null {
     const { status, stdout } = this.bundle.gitAnswer(['cat-file', '--batch-check'], `${name}\n`);
     const [id, type, size] = stdout.toString('latin1').trimEnd().split(' ');
-    return status === 0 && id && ID_RE.test(id) && type && /^\d+$/.test(size ?? '') ? { id, type, size: Number(size) } : null;
+    return status === 0 && id && GIT_ID_RE.test(id) && type && /^\d+$/.test(size ?? '') ? { id, type, size: Number(size) } : null;
   }
 
   private epoch(id: string | undefined, main: string): EpochStatus {
@@ -177,7 +178,7 @@ export class MainReads {
       const record = JSON.parse(answer.stdout.toString('utf8')) as Record<string, unknown> | null;
       if (answer.status !== 0 || record === null || Object.keys(record).sort().join() !== 'attempt,commit,epoch,outcome') return unverified;
       const { outcome, commit } = record;
-      if (outcome !== 'published' || typeof commit !== 'string' || !ID_RE.test(commit)) return unverified;
+      if (outcome !== 'published' || typeof commit !== 'string' || !GIT_ID_RE.test(commit)) return unverified;
       if (commit === main) return { status: 'on-main', commit };
       // A commit Git does not have (pruned, or damage) proves nothing here.
       if (this.object(commit)?.type !== 'commit') return unverified;

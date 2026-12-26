@@ -49,6 +49,7 @@ import { describeError } from './logging-error-fields.js';
 import { serializeRecord } from './logging-record.js';
 import {
   currentPrivateProviderAttempt,
+  honorPrivateCall,
   onlyPlacedInputTransformations,
   privateCompletionEvidence,
   privateCallCause,
@@ -59,7 +60,7 @@ import {
   type PrivateProviderAttempt,
 } from './private-provider-attempt.js';
 import { MembraneError, OpenAIResponsesAPIAdapter } from '@animalabs/membrane';
-import { installPrivateResponsesHook, PrivateResponsesReader, withPrivateResponsesReader } from './private-responses-reader.js';
+import { installPrivateResponsesHook, PrivateResponsesReader } from './private-responses-reader.js';
 import type { PrivateReadLimits } from './private-read-bounds.js';
 
 function summarizeRequest(request: ProviderRequest): Record<string, unknown> {
@@ -155,7 +156,7 @@ export class LoggingProviderAdapter implements ProviderAdapter {
     this.name = inner.name;
     // A private attempt's Responses body is observed through
     // PrivateResponsesReader (private-responses-reader.ts); ordinary calls
-    // are not affected (the hook acts only inside withPrivateResponsesReader).
+    // are not affected (the hook acts only inside the reader's run).
     this.responsesReaderSeam = inner instanceof OpenAIResponsesAPIAdapter ? installPrivateResponsesHook(inner) : false;
   }
 
@@ -203,14 +204,11 @@ export class LoggingProviderAdapter implements ProviderAdapter {
     if (!this.supportsPrivateAttempts) {
       refusePrivateAttempt(`LoggingProviderAdapter (over ${this.name}, which proves no finished response)`);
     }
-    attempt.honored++;
-    attempt.completion = undefined;
-    attempt.reportedInput = undefined;
-    attempt.callCause = undefined;
+    honorPrivateCall(attempt);
     return this.inner instanceof OpenAIResponsesAPIAdapter ? new PrivateResponsesReader(this.privateReadLimits) : undefined;
   }
 
-  /** The inner call, inside the Responses reader when there is one; a bound failure stands for the call's error. */
+  /** The inner call, inside the Responses reader when there is one. */
   private async callPrivate<T>(
     attempt: PrivateProviderAttempt,
     reader: PrivateResponsesReader | undefined,
@@ -218,11 +216,11 @@ export class LoggingProviderAdapter implements ProviderAdapter {
     fn: () => Promise<T>,
   ): Promise<T> {
     try {
-      return reader ? await withPrivateResponsesReader(reader, fn) : await fn();
+      return reader ? await reader.run(fn) : await fn();
     } catch (error) {
       // The call's fixed cause, decided here where it was read (privateCallCause).
       attempt.callCause = privateCallCause({ readerViolation: reader?.violation, signalAborted: signal?.aborted === true, error });
-      throw reader?.failure() ?? error;
+      throw error;
     }
   }
 
@@ -232,7 +230,7 @@ export class LoggingProviderAdapter implements ProviderAdapter {
     const reported = reportedInputTransformations(response.inputTransformations);
     if (!reported) attempt.unaccountedInput++;
     attempt.reportedInput = reported;
-    attempt.completion = privateCompletionEvidence(this.inner, response, reader?.observed);
+    attempt.completion = privateCompletionEvidence(this.inner, response, reader?.proved);
   }
 
   get usageCacheConvention(): ProviderAdapter['usageCacheConvention'] {

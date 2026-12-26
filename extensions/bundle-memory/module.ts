@@ -11,16 +11,14 @@ import type {
   ToolResult,
 } from '@animalabs/agent-framework';
 import type { BundleMemoryCoordinator } from './coordinator.js';
-import type { PrivateMainRoundOpenOptions, PrivateMainRoundOpener, PrivateMainRoundOpening } from './native-review.js';
+import type { PrivateMainRoundOpener } from './native-review.js';
 import type { ReviewMemory } from './okfy.js';
 import { V1_TIMELINE_TOOL, V1_TIMELINE_TOOL_NAME, readV1Timeline } from './timeline-read.js';
 import { V1_HANDOFF_WAKE_EVENT, handoffWakeMessage } from './handoff-wake.js';
 import { detectPrivateTailCompactor, type PrivateTailCompactor } from './review-compaction.js';
 /** The AF companion seam, when this AF has it. */
 function privateMainRoundOpenerOf(fw: AgentFramework, agentName: string): { openPrivateMainRound?: PrivateMainRoundOpener } {
-  const open = (fw as unknown as {
-    openPrivateMainRound?: (name: string, options?: PrivateMainRoundOpenOptions) => Promise<PrivateMainRoundOpening>;
-  }).openPrivateMainRound;
+  const open = (fw as Partial<AgentFramework>).openPrivateMainRound;
   // Options only when asked for: an ordinary (non-hold) opening calls AF exactly as before.
   return typeof open === 'function'
     ? { openPrivateMainRound: (options) => (options ? open.call(fw, agentName, options) : open.call(fw, agentName)) }

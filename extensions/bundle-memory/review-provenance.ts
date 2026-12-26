@@ -37,7 +37,7 @@
  *   (pending generation provenance), or one rebuilt from Chronicle, can be
  *   checked against the ref. Nothing of the list is lost to the check.
  */
-import { createHash } from 'node:crypto';
+import { digest } from './digests.js';
 import type { ReviewProvenanceEntry } from './types.js';
 
 export const REVIEW_PROVENANCE_NS = 'connectome-host/review-provenance/2';
@@ -54,7 +54,6 @@ export interface ReviewEvidenceScope {
   branch?: string;
 }
 
-const sha256 = (text: string) => createHash('sha256').update(text).digest('hex');
 
 /**
  * The bounded `evidence.ref` for a Review write. `fullRef` is the exact
@@ -102,7 +101,7 @@ export function compactReviewEvidenceRef(
   }
   const branch = scope?.branch;
   const branchField = typeof branch === 'string' && branch.length > 0
-    ? BRANCH_TOKEN.test(branch) ? { branch } : { branchSha256: sha256(branch).slice(0, 16) }
+    ? BRANCH_TOKEN.test(branch) ? { branch } : { branchSha256: digest(branch).slice(0, 16) }
     : {};
   const build = (withTime: boolean, withBranch: boolean) => JSON.stringify({
     ns: REVIEW_PROVENANCE_NS,
@@ -114,7 +113,7 @@ export function compactReviewEvidenceRef(
     ...(withTime && timeMin && timeMax ? { time: [timeMin.text, timeMax.text], ...(untimed > 0 ? { untimed } : {}) } : {}),
     notes,
     ...(other > 0 ? { other } : {}),
-    sha256: sha256(fullRef),
+    sha256: digest(fullRef),
   });
   // Every field is bounded (two sequence integers, two ISO instants, a
   // 48-character branch); the fallbacks only guard the bound itself.
@@ -122,7 +121,7 @@ export function compactReviewEvidenceRef(
     const ref = build(withTime, withBranch);
     if (ref.length <= MAX_REVIEW_EVIDENCE_REF_CHARS) return ref;
   }
-  return JSON.stringify({ ns: REVIEW_PROVENANCE_NS, authority: 'chronicle', sha256: sha256(fullRef) });
+  return JSON.stringify({ ns: REVIEW_PROVENANCE_NS, authority: 'chronicle', sha256: digest(fullRef) });
 }
 
 const LEGACY_ENTRY_KEYS = new Set(['sourceType', 'id', 'sequence', 'channelId', 'participant', 'timestamp']);

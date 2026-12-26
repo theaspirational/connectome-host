@@ -42,7 +42,7 @@
  * max_output_tokens, so no service-enforced response cap is observed there.
  */
 import { DEFAULT_REVIEW_PROMPTS, type ReviewPrompts } from './review-prompts.js';
-import { createHash } from 'node:crypto';
+import { digest } from './digests.js';
 import { isDeepStrictEqual } from 'node:util';
 import { CompressionWithdrawn, type CompileProvenance, type MessageStoreView, type Sequence, type StoredMessage } from '@animalabs/context-manager';
 import {
@@ -69,6 +69,7 @@ import {
   type ReportedInputTransformation,
 } from './host-private-attempts.js';
 import type { ResolvedNativeReviewConfig } from './types.js';
+import type { PrivateMainRoundOptions, PrivatePassHoldHandle, PrivateRoundDeferralReason } from '@animalabs/agent-framework';
 
 export const NATIVE_REVIEW_BUDGET_ALERT_KIND = 'bundle-native-review-budget';
 export const NATIVE_REVIEW_OVER_LIMIT_ALERT_KIND = 'bundle-native-review-over-configured-limit';
@@ -310,7 +311,7 @@ export type PrivateMainRoundOpening =
        * consumer, so the Host makes no further effect of its own. The Host
        * releases it on every exit, including an opening it does not use.
        */
-      hold?: PrivatePassHold;
+      hold?: PrivatePassHoldHandle;
       /**
        * Present only when the open asked for `besideOrdinaryTurn` and this AF has it: a `send` of this
        * pass is admitted beside an ordinary turn, and one it refuses at admission is a
@@ -320,36 +321,23 @@ export type PrivateMainRoundOpening =
     }
   | { ok: false; declined: string };
 
-/** AF's PrivatePassHoldHandle (openPrivateMainRound with `holdOrdinaryStarts`). */
-export interface PrivatePassHold {
-  readonly signal: AbortSignal;
-  /** Idempotent. */
-  release(): void;
-}
-
-/** AF's PrivateMainRoundOptions. An AF without the option ignores it and returns no `hold`. */
-export interface PrivateMainRoundOpenOptions {
-  holdOrdinaryStarts?: { timeoutMs: number };
-  /** Never with `holdOrdinaryStarts` (AF throws). An AF without the option ignores it and returns no `beside`. */
-  besideOrdinaryTurn?: boolean;
-}
-
 /** AF's PrivateRoundDeferralReason: why a round of a pass opened with `besideOrdinaryTurn` was not admitted. Fixed labels. */
-export const PRIVATE_ROUND_DEFERRALS = ['provider-wait', 'primary-pending', 'provider-cooldown', 'auxiliary-slot-busy'] as const;
-export type PrivateRoundDeferral = (typeof PRIVATE_ROUND_DEFERRALS)[number];
+const PRIVATE_ROUND_DEFERRALS = [
+  'provider-wait', 'primary-pending', 'provider-cooldown', 'auxiliary-slot-busy',
+] as const satisfies readonly PrivateRoundDeferralReason[];
 
 /**
  * AF's PrivateRoundDeferredError, read by its mark: the framework refused the round in its admission step,
  * before the round's opener was called, so nothing of the round reached the transport. Null for every other
  * failure of a send, whatever it says: only this one leaves the same round free to be sent again.
  */
-export function privateRoundDeferral(err: unknown): PrivateRoundDeferral | null {
+export function privateRoundDeferral(err: unknown): PrivateRoundDeferralReason | null {
   if (!(err instanceof CompressionWithdrawn)) return null;
   const mark = (err as { privateRoundDeferred?: unknown }).privateRoundDeferred;
   return PRIVATE_ROUND_DEFERRALS.find((reason) => reason === mark) ?? null;
 }
 
-export type PrivateMainRoundOpener = (options?: PrivateMainRoundOpenOptions) => Promise<PrivateMainRoundOpening>;
+export type PrivateMainRoundOpener = (options?: PrivateMainRoundOptions) => Promise<PrivateMainRoundOpening>;
 export type PrivateRoundSend = Extract<PrivateMainRoundOpening, { ok: true }>['send'];
 
 /** Fixed categories from the Review reader, not from the provider. */
@@ -1203,7 +1191,7 @@ export function nativeOpeningFingerprint(
       provenance: compiled.provenance?.messages ?? null,
       ...(compiled.recordedAfter !== undefined ? { recordedAfter: compiled.recordedAfter } : {}),
     });
-    return typeof text === 'string' ? createHash('sha256').update(text).digest('hex') : undefined;
+    return typeof text === 'string' ? digest(text) : undefined;
   } catch {
     return undefined;
   }
@@ -1422,9 +1410,7 @@ export function compileReadDigest(row: {
   readonly content: readonly ContentBlock[];
 }): string | undefined {
   try {
-    return createHash('sha256')
-      .update(canonicalJson({ v: 1, id: row.id, participant: row.participant, content: row.content }))
-      .digest('hex');
+    return digest(canonicalJson({ v: 1, id: row.id, participant: row.participant, content: row.content }));
   } catch {
     return undefined;
   }

@@ -1,12 +1,12 @@
 import { existsSync, lstatSync, realpathSync } from 'node:fs';
-import { basename, dirname, isAbsolute, join, resolve, sep } from 'node:path';
+import { dirname, isAbsolute, join, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { globMatch, type McplServerConfig } from '@animalabs/agent-framework';
 import type { HostRecipe as Recipe } from './host-api.js';
 import { ordinaryMemoryTools, READ_MAIN } from './notes-scope.js';
 import { publicationScratchPath } from './okfy.js';
 import { PUBLICATION_SCRATCH_ENV } from './publication-link.js';
-import { isolateOrdinaryConnector, type ResolvedOrdinaryConnectors } from './ordinary-connectors.js';
+import { canonical, isolateOrdinaryConnector, type ResolvedOrdinaryConnectors } from './ordinary-connectors.js';
 
 const SAFE_MODULES = new Set(['history', 'notices', 'activity', 'subscriptionGc', 'wake', 'channelMode']);
 const STDIO_FIELDS = new Set([
@@ -16,11 +16,6 @@ const STDIO_FIELDS = new Set([
 
 // The session may not have been created yet. Resolve whatever exists before
 // comparing paths, preserving any missing components.
-function canonical(path: string): string {
-  if (existsSync(path)) return realpathSync(path);
-  return join(canonical(dirname(path)), basename(path));
-}
-
 /** Whether the agent is offered `history--search`: the recipe has the history module and allows the agent its search. */
 export function offersHistorySearch(recipe: Recipe): boolean {
   const allowed = recipe.agent.allowedTools;
