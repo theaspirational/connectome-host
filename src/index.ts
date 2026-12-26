@@ -1169,7 +1169,7 @@ async function main() {
   const callLedger = provider === 'anthropic'
     ? new CallLedger({
         dataDir: config.dataDir,
-        defaultTtl: recipe.agent.cacheTtl ?? '5m',
+        defaultTtl: recipe.agent.cacheTtl === '1h' ? '1h' : '5m',
       })
     : null;
   let credentialsRef: CredentialMonitor | null = null;

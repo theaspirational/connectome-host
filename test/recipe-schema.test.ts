@@ -93,7 +93,7 @@ describe('a message prints no value that came from the environment', () => {
   test('a load names the references as the author wrote them, and none of their values', async () => {
     const message = await loadsFrom(recipe, env);
     expect(message).toContain('Recipe agent.maxTokens must be a number, got "${MAX}".');
-    expect(message).toContain('Recipe agent.cacheTtl must be "5m" or "1h", got "x-${TOKEN}".');
+    expect(message).toContain('Recipe agent.cacheTtl must be "5m", "30m" or "1h", got "x-${TOKEN}".');
     expect(message).toContain('Recipe modules.history must be true, false or an object, got "${TOKEN}".');
     expect(message).not.toContain('s3cret');
     expect(message).not.toContain('many');
@@ -167,7 +167,7 @@ describe('a message prints no value that came from the environment', () => {
     const dataDir = tempDir();
     writeFileSync(join(dataDir, '.recipe.json'), JSON.stringify(base({}, { cacheTtl: 's3cret' })));
     const message = await loadSavedRecipe(dataDir, { fetchSystemPrompt: false }).then(() => '', (error: Error) => error.message);
-    expect(message).toBe('Recipe agent.cacheTtl must be "5m" or "1h", got a string.');
+    expect(message).toBe('Recipe agent.cacheTtl must be "5m", "30m" or "1h", got a string.');
   });
 
   test('a number from the environment is a string, and its refusal names the reference', async () => {
@@ -176,7 +176,7 @@ describe('a message prints no value that came from the environment', () => {
   });
 
   test('a value the author wrote is printed, and an object or a list by its kind', () => {
-    expect(refusal(() => validateRecipe(base({}, { cacheTtl: '5min' })))).toBe('Recipe agent.cacheTtl must be "5m" or "1h", got "5min".');
+    expect(refusal(() => validateRecipe(base({}, { cacheTtl: '5min' })))).toBe('Recipe agent.cacheTtl must be "5m", "30m" or "1h", got "5min".');
     expect(refusal(() => validateRecipe(base({}, { retry: [1, 2] })))).toBe('Recipe agent.retry must be an object, got a list.');
   });
 });

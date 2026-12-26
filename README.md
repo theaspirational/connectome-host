@@ -880,7 +880,9 @@ unknown-key warning, like those at the other levels.
   Chronicle per bundle is supported.
 - **Prompt-cache economics** — cache-stable folding, a 1-hour cache by
   default (`agent.cacheTtl`), and `agent.cacheKeepalive` (on by default for
-  `anthropic`) refreshing an idle agent's cache before it expires;
+  `anthropic`) refreshing an idle agent's cache before it expires; for
+  `openai-responses` and `openai-codex` the value `"30m"` names what
+  OpenAI's cache gives by itself, and nothing is sent for it;
   on `anthropic` and `bedrock` with the native formatter and prompt caching
   on, `agent.floatingCacheMarker: true` lets the resident's kv-unified
   requests float a cache marker onto the newest message of each tool round,

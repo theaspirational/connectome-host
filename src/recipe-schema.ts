@@ -763,6 +763,8 @@ const toolPresentation = z.strictObject({
       ? ({ at }) => `Recipe ${at('defaults')} require unique component sources.`
       : undefined));
 
+/** Where a cached prefix lives 30 minutes by itself (OpenAI's `prompt_cache_options.ttl`, default `30m`). */
+const CACHE_TTL_30M_PROVIDERS: readonly string[] = ['openai-responses', 'openai-codex'];
 const PROVIDERS = ['anthropic', 'openai-responses', 'openai-codex', 'openrouter', 'bedrock', 'openai-compatible', 'mock'] as const;
 
 function httpUrl(text: string): boolean {
@@ -877,8 +879,10 @@ const agentShape = {
   /** Prompt-cache TTL ('5m' | '1h') forwarded to the provider. Defaults to
    *  '1h'; set '5m' explicitly for high-frequency, sub-5-minute workloads.
    *  Not forwarded on bedrock — that transport only has the default 5m
-   *  cache and rejects the ttl field. */
-  cacheTtl: oneOf(['5m', '1h']).default('1h'),
+   *  cache and rejects the ttl field. '30m' is for the providers in
+   *  CACHE_TTL_30M_PROVIDERS alone: OpenAI's own default, so it is named
+   *  here and not sent. */
+  cacheTtl: oneOf(['5m', '30m', '1h']).default('1h'),
   /**
    * Prompt-cache keepalive. With `cacheTtl: '1h'`, an idle agent's cached
    * prefix expires after an hour and its next wake pays a 2x cache write
@@ -1051,9 +1055,15 @@ const agent: z.ZodType<AgentShape> = z.looseObject(agentShape, takes('an object'
           'Add "prose_locus" to allowedTools (and "drafts", to resend drafts), or, for an agent that hasn\'t chosen yet, set agent.proseLock ' +
           '("drafts" to hold plain text on purpose); a choice it has made stays until prose_locus moves it.'
         : undefined),
+    rule<AgentShape>(['cacheTtl', 'provider'], (a) =>
+      a.cacheTtl === '30m' && !CACHE_TTL_30M_PROVIDERS.includes(a.provider ?? 'anthropic')
+        ? ({ show }) => `Recipe agent.cacheTtl "30m" is the cache lifetime of OpenAI's API, for agent.provider ${
+          CACHE_TTL_30M_PROVIDERS.map((p) => `"${p}"`).join(' or ')} (got provider ${
+          a.provider === undefined ? '"anthropic", the default' : show('provider', a.provider)}); use "5m" or "1h".`
+        : undefined),
     rule<AgentShape>(['cacheKeepalive.refreshAfterMinutes', 'cacheTtl'], (a) => {
       const refresh = a.cacheKeepalive?.refreshAfterMinutes;
-      const ttlMinutes = a.cacheTtl === '1h' ? 60 : 5;
+      const ttlMinutes = a.cacheTtl === '1h' ? 60 : a.cacheTtl === '30m' ? 30 : 5;
       return refresh !== undefined && refresh >= ttlMinutes
         ? ({ at, show }) => `Recipe ${at('cacheKeepalive.refreshAfterMinutes')} (${refresh}) must be less than the ${
           show('cacheTtl', a.cacheTtl)} cache TTL (${ttlMinutes}m), ` +
