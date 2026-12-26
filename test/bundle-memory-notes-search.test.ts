@@ -410,7 +410,7 @@ describe.skipIf(!OKFY_PYTHON)('ordinary okfy_query: terms', () => {
     await expect(ids(root, '...')).rejects.toThrow('expected query text');
     const descriptor = ordinaryTool({ name: 'okfy_query' }) as { description: string };
     for (const word of ['1000', 'BM25', 'Ukrainian', 'timeline']) expect(descriptor.description).toContain(word);
-    expect(descriptor.description).toContain('Not every word form matches: also try other forms of a word.');
+    expect(descriptor.description).toContain('in other languages also try other forms of a word.');
   });
 });
 
