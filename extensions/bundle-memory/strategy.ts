@@ -1570,6 +1570,9 @@ export class BundleMemoryStrategy implements ContextStrategy {
     if (owed && owed.throughSequence >= this.state.anchor) this.v1WindowBoundary = owed.throughSequence;
     const saved = this.state.v1Pressure;
     if (!saved) return;
+    // The window moved past B already, or opened with turns through B (v1CarriedThrough): the episode is over, and the
+    // admission of the next start decides anew. A crash can fall between that move and the save of the end.
+    if (saved.moveThrough === undefined && saved.boundary !== null && this.v1OpensAt() > saved.boundary) return this.saveV1Pressure();
     // Restore confirmed effects only when persisted. A new episode saves zero
     // counts at its start, so a record without them is either legacy or one
     // whose counts a non-pressure credit invalidated (which does not raise
@@ -1578,13 +1581,11 @@ export class BundleMemoryStrategy implements ContextStrategy {
     const confirmedEffects: PersistedV1ConfirmedEffects | undefined = saved.confirmedEffects
       ? { ...saved.confirmedEffects }
       : undefined;
-    // The window moved past B already, or opened with turns through B (v1CarriedThrough): its first start decides, and nothing is moved again.
-    const moved = saved.moveThrough === undefined && saved.boundary !== null && this.v1OpensAt() > saved.boundary;
     this.admissionPressure = {
       actual: saved.actualTokens, cap: saved.capTokens, limit: saved.limitTokens, attempts: saved.attempts,
       boundary: saved.boundary, startedAt: saved.startedAt,
-      recompile: saved.moveThrough !== undefined || moved, reheld: false, recovering: false,
-      ...(saved.moveThrough !== undefined || moved ? { settled: 'credited' as const } : {}),
+      recompile: saved.moveThrough !== undefined, reheld: false, recovering: false,
+      ...(saved.moveThrough !== undefined ? { settled: 'credited' as const } : {}),
       ...(confirmedEffects ? { confirmedEffects } : {}),
     };
     if (saved.moveThrough !== undefined) {

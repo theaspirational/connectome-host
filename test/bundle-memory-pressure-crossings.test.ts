@@ -158,7 +158,7 @@ describe('background Pressure Review: crossings', () => {
         limitTokens: LIMIT_70K, startedAt: new Date(clock.now).toISOString() }; });
       const r = await reopen(h);
       await r.tick(2);
-      expect(r.strategy.getV1PressureRecovery()).not.toHaveProperty('stop');
+      expect([r.strategy.getV1PressureRecovery(), r.state().v1Pressure]).toEqual([null, null]);
       expect(messages(await r.turn('AFTER: hello again.'))).toContain('RECORD-ONE');
       expect(r.strategy.getAnchor()).toBe(opened);
       expect(r.strategy.getV1PressureRecovery()).toBeNull();
