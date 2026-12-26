@@ -227,7 +227,7 @@ owner edit named in `ownerAdoption`, never on their own.
 
 With `gitPublication` this holds for `dna/` and for files that are not
 committed. A `core/` that somebody else committed on top of the confirmed
-version is taken by itself, as the next generation, with the notice
+version, or that an older copy of the bundle holds, is taken by itself, as the next generation, with the notice
 `bundle-core-commit-adopted`: at the look before a Review or at a start, once
 the files are as committed. Meanwhile, and while a file in `core/` is only
 edited, the agent goes on with the confirmed core, which it reads from the
@@ -731,8 +731,8 @@ still needs the operator, also one in memory alone, and one whose write OKFy
 answered while the Host's own check of it failed (`credit-not-finalized`). One such
 hold the Host lifts itself: the plan is published and the answer was right, but the live
 core was not the published one. Once exactly the published core is back, on disk and in
-HEAD, the hold ends with no credit and nothing sent again, and the stretch is reviewed
-anew; until then it stays. A hold recorded before this version stays the operator's. An
+HEAD, the hold ends and nothing is sent again; the stretch is credited from the plan's
+timeline page, or without one reviewed anew. Until then it stays. A hold recorded before this version stays the operator's. An
 OKFy adapter that does not offer the publication contract (`publication-link.ts`)
 gets no writes; there is no fallback to direct ones. An open intent of the earlier
 experimental form (version 1, one for each write) is not converted and not sent to OKFy:
@@ -828,26 +828,25 @@ The Host looks at start, before each Review, and while something is held again
 from agent-framework's maintenance pass, between ordinary turns. So with `maintenanceIntervalMs: 0` only a maintenance pass asked for by
 the operator, the end of a Review, a reconciliation or a restart makes it look.
 
-`epoch-stale` means that `main` no longer has the last published commit (an amend,
-a rebase or a reset). OKFy then refuses every write, and the Host starts no Review;
-only a rewrite during a Review can still cost that one, whose write is refused. The
-Host changes no ref. It goes on by itself once the commit is
-back, within these limits:
+**Where the reviewed boundary is.** With `v1TimelineFiles` a Review's one commit holds everything it wrote and its
+timeline page, whose name is bound to the session, the Chronicle branch and the first and last message it read. So the
+commit says what was reviewed, and the Chronicle state repeats it. At each look the Host compares the two:
 
-- Do not rewrite published commits of a bundle's `main`; add commits on top.
-- The commit is the `commit` field of `git cat-file blob refs/okfy/epoch`. It must
-  be in the *first-parent* history of `main`. A merge that has it only as its
-  second parent does not lift the stop.
-- `git reset --hard <commit>` also discards every later commit and uncommitted
-  change on `main`. To keep them, commit your changes, make a branch of the present
-  `main` first (`git branch keep main`), reset `main` to the published commit, and
-  add your later commits on top again (`git cherry-pick`).
-- If Git has already pruned the commit, and no other clone or backup has it,
-  nothing lifts the stop: there is no supported command for it yet (OKFy would
-  need `okfy_publication_rebase`, see `publication-link.ts`). Review writes stay
-  stopped and ordinary turns continue. Do not edit or delete `refs/okfy/epoch`.
-- If the rewritten commit belongs to a plan that is still held, reconciling the
-  hold answers `diverged` until `main` has the commit again.
+- `main` has the page of a Review the state has no credit for (a crash between the two, a fork, a copy of the
+  data directory from before it): the stretch is credited with that page's record, once, and not reviewed again.
+  Nothing beyond the page's last message is credited, and nothing where one of its two messages is not in this branch.
+- The state has a credit whose commit and page `main` no longer has (the bundle was put back from an older copy, or the
+  history was rewritten): the stretch is a gap again (`memory-restored`, notice `bundle-memory-reviews-lost`) and gets a
+  Gap Review where `v1GapReview` is on. The core that `main` has becomes the next generation.
+- A Review without a page (`v1TimelineFiles` off, or no readable time) has only the state's credit. After an
+  interruption its stretch is reviewed again.
+
+`epoch-stale` means that `main` no longer has the last published commit in its *first-parent* history (an amend,
+a rebase, a reset, a merge the other way round). OKFy then refuses every write. Once every attempt of its own is
+settled the Host tells OKFy that `main` was rewritten (`okfy_publication_rebase`), and writes go on from `main` as it
+is. The stop stays only where the last publication is of an attempt this Chronicle does not know, and with an OKFy
+that lacks the call; it then ends when the commit is back. The Host changes no branch. Do not edit or delete
+`refs/okfy/epoch`.
 
 The same option takes the ordinary notes reads from Git (`main-reads.ts`): each
 call reads once which branch the bundle has checked out (its symbolic HEAD, as

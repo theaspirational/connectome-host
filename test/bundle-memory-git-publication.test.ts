@@ -504,29 +504,44 @@ describe.skipIf(!HAS_OKFY)('gitPublication: interrupted', () => {
 });
 
 describe.skipIf(!HAS_OKFY)('gitPublication: evidence that does not settle it', () => {
-  test('main rewritten below the last publication: one write fails, then Review stays stopped until main has the commit again', async () => {
+  test('main rewritten below the last publication: one write fails, then OKFy takes main as it is and writes go on, also after main has the commit again', async () => {
     let h = await start();
     expect((await reviewWrite(h, NOTE, page('Thursdays.'))).effect).toBe('landed');
-    const published = main();
+    const [published, epoch] = [main(), git('rev-parse', 'refs/okfy/epoch')];
     git('commit', '--no-verify', '-q', '--amend', '-m', 'Rewritten by the owner');
     const at = main();
     const result = await reviewWrite(h, 'notes/room', page('North room.'));
     expect(result.effect).toBe('refused');
     // OKFy opens no plan over such a main, so there is no attempt of it.
     expect(h.journal.of(result.planId)).toEqual([]);
+    await nextLook(h);
+    expect(h.coordinator.hasUnreconciledWrite()).toBe(false);
+    expect(main()).toBe(at);
+    expect(JSON.parse(git('cat-file', 'blob', 'refs/okfy/epoch'))).toMatchObject({ epoch, outcome: 'not-published', commit: null });
+    expect((await laterWrite(h)).effect).toBe('landed');
+    expect(git('rev-parse', 'main^')).toBe(at);
+    await h.stop();
+    git('reset', '-q', '--hard', published);
+    h = await start();
+    await h.strategy.releasePublications();
+    expect((await laterWrite(h, 'notes/garden')).effect).toBe('landed');
+    expect(git('rev-parse', 'main^')).toBe(published);
+  }, 60_000);
+
+  test('an epoch of an attempt this Chronicle does not know, over a main without its commit: nobody says that it was not cut off, so writes stay stopped', async () => {
+    let h = await start();
+    expect((await reviewWrite(h, NOTE, page('Thursdays.'))).effect).toBe('landed');
+    await h.stop();
+    const last = JSON.parse(git('cat-file', 'blob', 'refs/okfy/epoch')) as object;
+    const file = join(root, 'epoch.json');
+    writeFileSync(file, JSON.stringify({ ...last, attempt: randomUUID() }));
+    git('update-ref', 'refs/okfy/epoch', git('hash-object', '-w', file));
+    git('commit', '--no-verify', '-q', '--amend', '-m', 'Rewritten by the owner');
+    const refs = git('for-each-ref');
+    h = await start();
     for (let i = 0; i < 3; i++) await nextLook(h);
     expect(h.coordinator.getUnreconciledWrite()).toMatchObject({ publication: 'epoch-stale' });
-    expect(held(h, 'epoch-stale')).toBe(1);
-    expect(h.coordinator.isOrdinaryTurnsPaused()).toBe(false);
-    expect(main()).toBe(at);
-    await h.stop();
-    h = await start();
-    expect(h.coordinator.getUnreconciledWrite()).toMatchObject({ publication: 'epoch-stale' });
-    await h.strategy.releasePublications();
-    expect(held(h, 'epoch-stale')).toBe(1);
-    git('reset', '-q', '--hard', published);
-    await nextLook(h);
-    expect((await laterWrite(h)).effect).toBe('landed');
+    expect([held(h, 'epoch-stale'), h.coordinator.isOrdinaryTurnsPaused(), git('for-each-ref')]).toEqual([1, false, refs]);
   }, 60_000);
 
   test('an uncertain answer about the bundle that is not the epoch: OKFy opened no attempt, so nothing is held, also after a restart, and the bytes stay', async () => {
@@ -626,7 +641,6 @@ describe.skipIf(!HAS_OKFY)('gitPublication: evidence that does not settle it', (
   test('a main without the attempt\'s base: unclear with the stretch as a gap, and it stays so after a restart', async () => {
     let h = await start({ rows: 5 });
     expect((await reviewWrite(h, 'notes/room', page('North room.'))).effect).toBe('landed');
-    const published = main();
     interruptAt('after-intent');
     const { planId } = await reviewWrite(h, NOTE, page('Thursdays.'));
     const proposed = stored(h).reviewWriteJournal!.proposedThroughSequence;
@@ -648,25 +662,15 @@ describe.skipIf(!HAS_OKFY)('gitPublication: evidence that does not settle it', (
     expect(stored(h).v1Gaps).toMatchObject([{ fromSequence: 1, throughSequence: proposed, reason: 'write-unconfirmed', cause: 'publication-unclear' }]);
     expect(stored(h).reviewedThroughSequence).toBe(0);
     expect(main()).toBe(at);
-    // The plan is closed, but the epoch names the commit the owner rewrote: OKFy takes no write, so Review stays stopped.
-    const epoch = git('rev-parse', 'refs/okfy/epoch');
-    expect(h.coordinator.getUnreconciledWrite()).toMatchObject({ publication: 'epoch-stale' });
-    expect(held(h, 'epoch-stale')).toBe(1);
+    // The epoch names the commit the owner rewrote: once the plan is closed, OKFy takes main as it is, and writes go on.
+    expect(h.coordinator.hasUnreconciledWrite()).toBe(false);
     expect(h.coordinator.isOrdinaryTurnsPaused()).toBe(false);
     await h.stop();
     h = await start();
-    expect(h.coordinator.getUnreconciledWrite()).toMatchObject({ publication: 'epoch-stale' });
-    expect(await h.strategy.triggerMemoryReview()).toMatchObject({ ok: false, reason: expect.stringContaining('epoch-stale') });
-    for (let i = 0; i < 3; i++) await nextLook(h);
-    expect(held(h, 'epoch-stale')).toBe(1);
-    expect(attemptOf(h, planId).unclear).toBe('base-left-history');
-    expect(stored(h).v1Gaps).toHaveLength(1);
-    expect([main(), git('rev-parse', 'refs/okfy/epoch')]).toEqual([at, epoch]);
-    // The owner brings the published commit back into main: the next look resumes writes by itself.
-    git('reset', '-q', '--hard', published);
-    await nextLook(h);
+    await h.strategy.releasePublications();
     expect(h.coordinator.hasUnreconciledWrite()).toBe(false);
-    expect(h.notices.some(n => n.startsWith('bundle-publication-held-clear'))).toBe(true);
+    expect(attemptOf(h, planId).unclear).toBe('base-left-history');
+    expect([stored(h).v1Gaps!.length, main()]).toEqual([1, at]);
     expect((await laterWrite(h, 'notes/garden')).effect).toBe('landed');
   }, 60_000);
 
@@ -691,7 +695,7 @@ describe.skipIf(!HAS_OKFY)('gitPublication: evidence that does not settle it', (
     rmSync(join(bundle, 'core/.owner-draft.md'));
     await h.strategy.releasePublications();
     expect(attemptOf(h, planId).unclear).toBe('base-left-history');
-    expect(h.coordinator.getUnreconciledWrite()).toMatchObject({ publication: 'epoch-stale' });
+    expect(h.coordinator.hasUnreconciledWrite()).toBe(false);
   }, 60_000);
 
   test('damaged Git: writes stay stopped with a reason, ordinary turns go on, nothing is guessed', async () => {
@@ -1643,20 +1647,13 @@ describe.skipIf(!HAS_OKFY)('gitPublication: looked at again by the framework\'s 
     expect(git('status', '--porcelain')).toBe('');
   }, 60_000);
 
-  test('a main that has the published commit again, and an adapter that answers again, are found without a restart', async () => {
+  test('a rewritten main, and an adapter that answers again, are found without a restart or an operator', async () => {
     let h = await boot();
     await writes(h, 'notes/a');
-    const published = main();
     await h.stop();
     git('commit', '--no-verify', '-q', '--amend', '-m', 'Rewritten by the owner');
     h = await boot();
-    await until(() => heldAs(h, 'epoch-stale'));
-    for (let i = 0; i < 5; i++) { clock += 700_000; await passes(); }
-    expect(isHeld(h)).toBe(true);
-    expect(h.notices.filter(n => n.startsWith('bundle-publication-held'))).toHaveLength(1);
-    git('reset', '-q', '--hard', published);
-    clock += 700_000;
-    await until(() => !isHeld(h));
+    await writes(h, 'notes/c');
     await h.stop();
     interruptAt('list-fails');
     h = await boot();
@@ -1667,23 +1664,18 @@ describe.skipIf(!HAS_OKFY)('gitPublication: looked at again by the framework\'s 
     await writes(h, 'notes/b');
   }, 60_000);
 
-  test('before each Review: a main rewritten since the last look stops the next Review before it is paid for', async () => {
+  test('before each Review: a main rewritten since the last look is taken as it is, and the Review is paid for once', async () => {
     const h = await boot();
     await writes(h, 'notes/a');
-    const published = main();
     git('commit', '--no-verify', '-q', '--amend', '-m', 'Rewritten by the owner');
+    const at = main();
     const reviews = h.adapter.reviews;
     h.adapter.creates('notes/b');
     await h.say('We meet on Thursdays.');
-    await until(() => heldAs(h, 'epoch-stale'));
-    expect(await h.strategy.triggerMemoryReview()).toMatchObject({ ok: false, reason: expect.stringContaining('epoch-stale') });
-    await h.say('Chat goes on.');
-    expect(h.adapter.reviews).toBe(reviews);
-    git('reset', '-q', '--hard', published);
-    await lifted(h);
-    // The same span is then reviewed without new history.
     await until(() => git('ls-tree', '--name-only', 'main', 'notes/b.md') !== '');
-    expect(isHeld(h)).toBe(false);
+    await until(() => !isHeld(h));
+    expect(git('rev-parse', 'main^')).toBe(at);
+    expect(h.adapter.reviews - reviews).toBe(2);
   }, 60_000);
 
   test('a due look is work for maintenance only between turns, so no ordinary turn can be held for it; one tick does it', async () => {
@@ -1758,10 +1750,9 @@ describe.skipIf(!HAS_OKFY)('gitPublication: looked at again by the framework\'s 
     }, 60_000);
   }
 
-  test('an operator\'s reconciliation that leaves a stale epoch says so, and the stop goes by itself once main has the commit', async () => {
+  test('an operator\'s reconciliation over a rewritten main: the Host has OKFy take that main, and writes go on', async () => {
     const h = await boot();
     await writes(h, 'notes/a');
-    const published = main();
     git('commit', '--no-verify', '-q', '--amend', '-m', 'Rewritten by the owner');
     // A hold with no attempt on record, as one made before `gitPublication` was on.
     const state = h.strategy.getState();
@@ -1777,9 +1768,6 @@ describe.skipIf(!HAS_OKFY)('gitPublication: looked at again by the framework\'s 
     h.coordinator.recordUnreconciledWrite({ conceptId: 'notes/b', operationId, reviewedThroughSequence: state.reviewedThroughSequence,
       durable: true, cause: 'uncertain-effect' });
     expect(await reconcile(h)).toMatchObject({ resolved: true, ops: [{ outcome: 'not-landed' }] });
-    await until(() => heldAs(h, 'epoch-stale'));
-    expect(h.coordinator.getUnreconciledWrite()).toMatchObject({ publication: 'epoch-stale' });
-    git('reset', '-q', '--hard', published);
     await lifted(h);
     await writes(h, 'notes/b');
   }, 60_000);

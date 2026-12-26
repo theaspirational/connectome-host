@@ -2253,12 +2253,7 @@ export interface ReviewWriteJournal {
    * Recorded so that the request of an operation is given by the journal alone. Absent: the `note` alone.
    */
   originStructured?: true;
-  /**
-   * gitPublication, a native v1 pass only: SHA256 of the stored rows (sequence, ID, participant, content) within
-   * the bounds of `origin`, saved before the first dispatch and only when they were verified to be the rows its
-   * Review read. A plan whose publications are proven complete later can be credited for exactly these rows
-   * (BundleMemoryStrategy.publishedCredit). Absent: not verified, and never credited. Goes with the plan.
-   */
+  /** Only in a journal of rc.4 to rc.6: the digest of the rows the Review read. Read, and not used: main's page proves them. */
   sourceSha256?: string;
 }
 

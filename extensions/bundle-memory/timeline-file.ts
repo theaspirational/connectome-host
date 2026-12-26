@@ -125,6 +125,13 @@ export interface TimelineSourceRow {
   at: Date;
 }
 
+/** A stored message as an end of a stretch, or null when its time is not usable. */
+export function timelineSourceRow(message: { sequence: number; id: unknown; timestamp?: unknown }): TimelineSourceRow | null {
+  const at = message.timestamp;
+  const date = at instanceof Date ? at : typeof at === 'string' || typeof at === 'number' ? new Date(at) : null;
+  return date && Number.isFinite(date.getTime()) ? { sequence: message.sequence, id: String(message.id), at: date } : null;
+}
+
 /** The stretch a page records, as the Host's store has it. */
 export interface TimelineSource {
   /**
@@ -173,6 +180,45 @@ export function timelineSourceIds(source: TimelineSource): string[] {
   if (!period) return [];
   const key = timelineSourceKey(source);
   return TIMELINE_FILE_KINDS.map((kind) => timelineId(kind, period.start, period.end, key));
+}
+
+const TIMELINE_ID_RE = /^notes\/timeline\/\d{4}-\d{2}\/(\d{8}t\d{6}z)-to-(\d{8}t\d{6}z)-([a-z]+)-([0-9a-f]{12})$/;
+
+/** A page and the stretch of stored rows its name proves it records. */
+export interface TimelineStretch {
+  page: string;
+  kind: string;
+  first: TimelineSourceRow;
+  last: TimelineSourceRow;
+}
+
+/**
+ * The stretches of `rows` that the pages `ids` record. The stamps of a name give the few rows that can be its ends; its
+ * source key, over their sequences, message IDs and times and the session and branch, says which they are, or that the
+ * page is of no row here: of another session, or of rows a fork or an older store does not have. `branches`: a page
+ * of rows this branch shares with the one it was cut from has that one's name.
+ */
+export function timelineStretches(
+  ids: readonly string[], rows: readonly TimelineSourceRow[], session: string, branches: readonly string[],
+): TimelineStretch[] {
+  const at = new Map<string, TimelineSourceRow[]>();
+  for (const row of rows) {
+    const stamp = timelineStamp(row.at);
+    const same = at.get(stamp);
+    if (same) same.push(row);
+    else at.set(stamp, [row]);
+  }
+  return ids.flatMap((page) => {
+    const [, start = '', end = '', kind = '', key = ''] = TIMELINE_ID_RE.exec(page) ?? [];
+    for (const first of at.get(start) ?? []) {
+      for (const last of at.get(end) ?? []) {
+        if (last.sequence >= first.sequence && branches.some((branch) => timelineSourceKey({ session, branch, first, last }) === key)) {
+          return [{ page, kind, first, last }];
+        }
+      }
+    }
+    return [];
+  });
 }
 
 /** Whether `id` is the page of an Idle Review, by the name the Host gave it (timelineId). */

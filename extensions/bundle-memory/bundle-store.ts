@@ -581,6 +581,39 @@ export class BundleStore {
     return bytes.toString('utf8');
   }
 
+  /** The IDs of the timeline pages in the tree of `commit`. */
+  committedTimelinePages(commit: string): string[] {
+    if (!COMMIT_RE.test(commit)) throw new Error('Expected a full commit ID');
+    return this.git(['ls-tree', '-r', '-z', '--name-only', '--full-tree', commit, '--', 'notes/timeline/']).toString('utf8')
+      .split('\0').filter((path) => path.endsWith('.md')).map((path) => path.slice(0, -3));
+  }
+
+  /**
+   * The commit that brought the page to `head`, and the pages that changed with it: a Review's whole plan is one commit.
+   * Of a commit that is no plan (somebody rewrote the history) only the page itself is said.
+   */
+  pagePublication(head: string, conceptId: string): { commit: string; pages: Array<{ path: string; mode: 'create' | 'update' | 'delete' }> } {
+    if (!COMMIT_RE.test(head)) throw new Error('Expected a full commit ID');
+    const [commit = '', ...message] = this.git(['log', '--first-parent', '-1', '--diff-filter=A', '--no-renames', '--format=%H%n%B',
+      head, '--', `${conceptId}.md`]).toString('utf8').split('\n');
+    if (!COMMIT_RE.test(commit)) throw new Error('The committed page has no commit that added it');
+    if (!message.some((line) => line.startsWith('Okfy-Operation:'))) return { commit, pages: [{ path: conceptId, mode: 'create' }] };
+    const changed = this.git(['diff-tree', '-r', '--root', '--no-renames', '--no-commit-id', '--name-status', '-z', commit, '--', 'core/', 'notes/'])
+      .toString('utf8').split('\0');
+    const pages: Array<{ path: string; mode: 'create' | 'update' | 'delete' }> = [];
+    for (let i = 0; i + 1 < changed.length; i += 2) {
+      const [status, path] = [changed[i]!, changed[i + 1]!];
+      if (path.endsWith('.md')) pages.push({ path: path.slice(0, -3), mode: status === 'A' ? 'create' : status === 'D' ? 'delete' : 'update' });
+    }
+    return { commit, pages };
+  }
+
+  /** Which of `commits` are not in the history of `head`. */
+  commitsNotIn(head: string, commits: readonly string[]): Set<string> {
+    const history = new Set(this.git(['rev-list', head]).toString('ascii').split('\n'));
+    return new Set(commits.filter((commit) => !history.has(commit)));
+  }
+
   /**
    * What the history reachable from HEAD (all of it, side branches included) says of the Reviews of one gap. A commit
    * is the gap's where OKFy's subject names it (`memory(gap #N):`, where the gap has a number) or its rows

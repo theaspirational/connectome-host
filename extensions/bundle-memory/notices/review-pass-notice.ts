@@ -254,8 +254,8 @@ export function reviewWriteUncertainClearText(
   const frontier = reviewedThroughSequence === undefined ? '' : ` (${reviewedThroughSequence})`;
   const { byHost, stretch } = settlement;
   const what = stretch === 'credited'
-    ? 'No write was repeated and no new Review was made: all writes of the plan are proven published, so the timeline ' +
-      `credits exactly the stretch its Review had read. The reviewed position${frontier} is unchanged`
+    ? 'No write was repeated and no new Review was made: all writes of the plan are proven published, so the host ' +
+      'credits exactly the stretch its Review had read'
     : `No write was repeated and nothing was credited: the reviewed position${frontier} is unchanged`;
   const history = stretch === 'credited' ? ''
     : stretch === 'gap' ? '. What the window moved past of that history stays stored as a recorded gap, which only a ' +
