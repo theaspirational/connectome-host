@@ -93,12 +93,15 @@ test('a core that a person committed is the next generation by itself; a draft i
   expect(newWindow(h)).toContain('Later words.');
 }, 60_000);
 
-test('a history that lost the confirmed commit is not taken', async () => {
+test('a core of a history that lost the confirmed commit is the next generation too', async () => {
   const h = await start();
   await h.look();
   expect(h.strategy.getState().confirmedMain).toMatchObject({ commit: w.head() });
   edit(page('Words of the owner.'));
   w.git('commit', '-q', '-a', '--amend', '-m', 'Another seed');
   await h.look();
-  expect(h.strategy.getState().pendingGeneration).toBeNull();
+  expect(h.strategy.getState().pendingGeneration).toMatchObject({ gitCommit: w.head(), provenance: [{ sourceType: 'external', id: `core-commit:${w.head()}` }] });
+  expect(h.strategy.getState().confirmedMain).toMatchObject({ commit: w.head() });
+  expect(newWindow(h)).toContain('Words of the owner.');
+  expect(await h.review([create('notes/first', 'First.')])).toMatchObject({ ok: true });
 }, 60_000);
