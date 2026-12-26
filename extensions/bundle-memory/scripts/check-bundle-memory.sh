@@ -7,7 +7,8 @@ set -eu -o pipefail
 cd "$(dirname "$0")/../../.."
 : "${OKFY_REPO:?local OKFy git object database}" "${OKFY_PYTHON:?absolute Python with OKFy MCP dependencies}"
 bun=$(command -v "${BUN:-bun}")
-pin=ebb8827d0cfd587c01da666a8ad8864bf9df7d32
+# The one place that names the commit: the sample's profile.
+pin=$(sed -n 's/.*"okfySourcePin": "\([0-9a-f]\{40\}\)".*/\1/p' extensions/bundle-memory/pilots/okfy-memory-profile.sample.json)
 tmp=$(mktemp -d "$PWD/tmp-memory-XXXXXX")
 trap 'rm -rf "$tmp"' EXIT
 mkdir -p "$tmp"/{src,home,temp}

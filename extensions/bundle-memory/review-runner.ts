@@ -3537,7 +3537,7 @@ export function nativeContentFormatLine(declaredTypes: readonly string[] | null,
 
 /**
  * OKFy direct-write refusals a corrective round may answer: each is raised
- * by pinned OKFy (ebb8827d, `write_direct`) before anything is written and
+ * by OKFy (`write_direct`) before anything is written and
  * concerns only the text the resident sent. Every other code (a moved base,
  * a store, ledger or lane condition) is not corrected.
  * Their words: prompts.corrections.writeWhy.<code> (writeRefusal).

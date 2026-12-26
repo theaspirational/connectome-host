@@ -104,7 +104,7 @@ import { isolateMemoryTools, offersHistorySearch } from '../extensions/bundle-me
 import {
   digest, openReviewMemory, OkfyDeleteRefusedError, OkfyMoveRefusedError, OkfyWriteAmbiguousError, OkfyWriteRefusedError, type ReviewWritePlan, type ReviewMemory,
 } from '../extensions/bundle-memory/okfy.js';
-import { provisionBundleMemory, type ProvisionResult } from '../extensions/bundle-memory/scripts/provision-bundle-memory.js';
+import { provisionBundleMemory, readSampleOkfyPin, type ProvisionResult } from '../extensions/bundle-memory/scripts/provision-bundle-memory.js';
 import { CodexSubscriptionAdapter } from '../src/codex-subscription-adapter.js';
 import { codexLoginFixture } from './fixtures/codex-login.js';
 import { supportsPrivateAttemptView } from '../src/private-attempt-view.js';
@@ -3683,7 +3683,7 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
       const bundle = provisionBundleMemory({
         targetDir: join(root, 'pilot'), okfyPython: OKFY_PYTHON!, okfyRepo: OKFY_REPO!, hostEnv: env,
       });
-      expect(bundle.okfyPin).toBe('ebb8827d0cfd587c01da666a8ad8864bf9df7d32');
+      expect(bundle.okfyPin).toBe(readSampleOkfyPin());
       const git = (...args: string[]) =>
         execFileSync('git', ['-C', bundle.bundleDir, ...args], { env, encoding: 'utf8' }).trim();
       const before = git('rev-parse', 'HEAD');

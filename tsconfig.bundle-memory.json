@@ -23,7 +23,6 @@
     "test/bundle-memory-ordinary-connectors.test.ts",
     "test/bundle-memory-preflight-admission.test.ts",
     "test/bundle-memory-review-instructions.test.ts",
-    "test/bundle-memory-combined-capture.test.ts",
     "test/bundle-memory-native-review.test.ts",
     "test/bundle-memory-native-recovery.test.ts",
     "test/bundle-memory-bounded-provenance.test.ts",

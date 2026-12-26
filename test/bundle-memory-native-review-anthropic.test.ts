@@ -540,8 +540,7 @@ describe.if(HAS_SHARED_ROUND)('native Review on the shared main round (stock Ant
     expect(h.captures.length).toBe(sentBefore);
   }, 60_000);
 
-  // The normal Haiku shape (extensions/bundle-memory/pilots/haiku-native-zulip-recipe.sample.json:
-  // claude-haiku-5-5, native formatter, no reasoning setting). With no thinking
+  // The normal Haiku shape (claude-haiku-5-5, native formatter, no reasoning setting). With no thinking
   // config the Host still sends adaptive 'omitted' thinking to carry the binding
   // control, and Haiku asks for no progress notes, so here an ordinary round and
   // a private round send the very same settings, thinking included.

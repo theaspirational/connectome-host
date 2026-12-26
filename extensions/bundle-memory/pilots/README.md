@@ -246,233 +246,16 @@ prefix in a later request clears the omission notice even if its core is wrong.
 Reloading the DNA manifest can clear only the file notice. These checks describe
 local observations, not provider delivery or inference success.
 
-## Normal Haiku Zulip Pilot: screened local HTML
-
-> **Not in this host.** The screened and fictional HTML captures, the review
-> text scratch, the Pilot Review itinerary (`nativeReview.pilotItinerary`)
-> and its preview descriptor ran on host code of the fork's `bundle-memory`
-> branch (`src/screened-pilot-html.ts`, `src/fictional-pilot-capture.ts`,
-> `src/pilot-*.ts`, their wiring in `src/index.ts`, `src/headless.ts` and
-> `src/logging-adapter.ts`), which no extension hook carries. On a host built
-> from upstream with the extension hooks, the `CONNECTOME_*_PILOT_*`
-> variables do nothing, and the extension's recipe validator refuses a
-> recipe with `pilotItinerary: true` at start. Use a host built from the
-> fork's `bundle-memory` branch for them; this section and those below that
-> name them describe that host.
-
-Use [haiku-native-zulip-recipe.sample.json](haiku-native-zulip-recipe.sample.json)
-with the ordinary Host entrypoint and stock legacy Zulip connector. This is
-not the detached Kitchen recipe, the itinerary, or the inherited preview FD.
-Do not set `pilotItinerary`, `pilotZulip`, or a tool-free `allowedTools`.
-`zulip--send_message` and normal prose delivery remain available, and the
-preview does not request either one.
-
-1. Use a Host checkout containing this sample and change, with the
-   [pinned Bun and companion file packages](detached-kitchen/pins.json):
-   AF 0.34.0 with `openPrivateMainRound`, CM 0.27.0, Membrane 0.10.4,
-   Chronicle 0.6.0, Anthropic SDK 0.52.0. Use one shared CM/Membrane
-   resolution. The exact qualified Membrane artifact has the existing
-   direct-transport patch, but this normal preview does not use that guard.
-   The registry AF of the same version is not a substitute for the companion.
-2. Use a **new, disposable** Pilot: an explicit, empty, owner-only `DATA_DIR`,
-   a separate verified fictional memory bundle (`MEMORY_BUNDLE_PATH`,
-   `MEMORY_DNA_SHA256`, `OKFY_MEMORY_COMMAND`), and a dedicated quiet Zulip
-   stream/topic containing only intentionally fictional material. Configure
-   the stock connector with absolute `PILOT_ZULIP_NODE`, `PILOT_ZULIP_ENTRY`,
-   and a new `PILOT_ZULIP_STATE_DIR`, the connector's `ZULIP_RC_PATH`, and
-   `PILOT_ZULIP_STREAM`. Use the normal approved route. Do not reuse real
-   conversations, notes, instructions, identities, or connector state. Neither
-   the bundle nor the capture file should be under connector state. Relocating
-   the recipe requires updating the relative extension path.
-3. Before startup, write an owner-only regular JSON manifest of **reviewed
-   fictional literals**, not regular expressions, and provide its absolute
-   path with `CONNECTOME_SCREENED_PILOT_MANIFEST`. Example:
-
-   ```json
-   {
-     "profile": "disposable-fictional-zulip-pilot-v1",
-     "system": ["The fictional archive team keeps an index of moon maps."],
-     "user": ["Please file the fictional moon map under Cedar."],
-     "assistant": ["The fictional moon map is filed under Cedar."],
-     "ordinaryOutput": ["The fictional moon map is filed under Cedar."],
-     "reviewUser": ["[Memory Review: private pass] This message is from the host, not from anyone in the conversation."],
-     "reviewOutput": ["The fictional moon map", "\"no_change\""],
-     "schemaName": ["type", "to", "topic", "content"]
-   }
-   ```
-
-   `system`, `user`, and `assistant` apply to visible request text in both
-   lanes; `reviewUser` additionally applies to private user-role text. Output
-   lists are independent by lane. Optional `toolName` and `schemaName` allow
-   exact public names; `toolDescription` and `schemaText` allow reviewed
-   descriptions or enum strings. Never approve credentials, private strings,
-   generic identifiers, or content from other streams. Match long, distinctive
-   passages to exclude incidental matches. Unlisted content (including novel
-   output) stays withheld; this is not automatic discovery or secret
-   redaction. The adapter snapshot has no trusted per-block Zulip provenance,
-   so the manifest and dedicated fictional stream are both necessary. A match
-   proves occurrence in that field, not who originated it. The checked-in
-   [fixture manifest](../../../test/fixtures/haiku-native-host/passive-fictional-manifest.json)
-   is for offline tests, not a generic live allowlist.
-
-   Set `CONNECTOME_SCREENED_PILOT_HTML` to an **absolute new path** in an
-   owner-only local directory. Start the explicit local recipe in headless
-   mode as usual. Without both opt-ins and the qualifying fresh profile,
-   there is no capture; a capture refusal does not refuse the Host's start.
-
-   ```sh
-   CONNECTOME_SCREENED_PILOT_MANIFEST=/private/pilot-capture/fictional.json \
-   CONNECTOME_SCREENED_PILOT_HTML=/private/pilot-capture/screened.html \
-     /absolute/path/to/bun-1.4.3 src/index.ts extensions/bundle-memory/pilots/haiku-native-zulip-recipe.sample.json --headless
-   ```
-
-4. Have one human actor send ordinary messages with explicit personal mentions
-   in one quiet stream/topic. Allow each reply and let the agent idle for
-   background maintenance. If a verbatim ordinary reply matters, ask for a
-   distinctive fictional phrase you approved ahead of time. Approve expected
-   Review text or excerpts separately; text is shown only if actually returned.
-   Review uses the ordinary backlog and pressure controls, not a “second
-   message” condition. At the sample's 64k budget, default lookup reserve
-   (about 37k), 2k suffix, 1k output and 13.5k start headroom, the estimated
-   assembled prefix needs roughly 10k tokens (including tools and system) to
-   be due. Add substantive benign fictional messages as needed; stop rather
-   than force Review if the native assessment declines or has no eligible
-   backlog. A missing Review row does not imply it ran.
-5. Stop normally (for headless, `SIGTERM`); then open the HTML locally. The
-   capture holds at most 24 ordinary and 8 private projected calls in memory and writes once on exit
-   to an exclusive private file (mode 0600, or more restrictive). It shows
-   Tools → System → Messages, with visible verbatim text or marked excerpts
-   and collapsible screened JSON. It is a **formatted adapter entrance**
-   observation in each lane, before adapter/SDK transforms, not SDK bytes,
-   provider prompt order, or delivery. It never fills missing fields.
-   Private rows are actual Native Review adapter attempts; private output is
-   exposed only after the existing whole-read/terminal match, not from partial
-   replies or raw data. Ordinary output and usage refer to that adapter's
-   own return, not delivery, commit or billing. Private usage and effects
-   remain unknown here; no decision, note application, or frontier movement
-   is attributed to a row.
-
-   The manifest is bounded to 32 KiB and up to 24 literals per surface (each
-   at most 4,096 UTF-16 units). Field scans, retained text, schema depth and
-   collection sizes are bounded; gaps are marked. Tool arguments/results,
-   headers, credentials, attachments, unrelated Zulip text, plaintext and
-   opaque reasoning, signatures, unknown nested fields and provider errors
-   are not projected. No script or remote assets. An ungraceful kill may
-   leave no file, and exit-time write failure does not fail the Host. The
-   preview neither reads nor changes ordinary Host logging or Chronicle
-   retention; those existing files are **not screened**. Do not enable
-   full-payload or SDK debug logging. Keep the artifact local and delete the
-   disposable state and capture when finished.
-
-   For an `unaccounted-field` refusal, the Host appends the fixed
-   `gateViolation` and `gateFailureSite` codes to the private error row in
-   `llm-calls.*.jsonl` in the Host data directory. The row is readable as soon
-   as the call fails, without setting up HTML or stopping the Host. It contains
-   no provider field names or values from the response. Other rows in the
-   same file are not screened; keep the file local.
-
-### Opt-in complete visible capture for one fictional normal Kitchen run
-
-For the isolated **normal** Kitchen Pilot only (not the itinerary or
-preview FD). Keep the ordinary profile, including its `recipe.json`, and
-use the verified generated launcher with its explicit local recipe and
-`--headless`. Use new disposable connector state, memory bundle, and empty
-owner-private `DATA_DIR`; run with only vetted fictional material in one
-quiet stream/topic and no other ingress or session switching. Do not reuse
-an old build receipt, live state, or an older capture.
-
-```sh
-unset CONNECTOME_SCREENED_PILOT_HTML CONNECTOME_SCREENED_PILOT_MANIFEST CONNECTOME_PILOT_REVIEW_TEXT_SCRATCH
-export CONNECTOME_FICTIONAL_PILOT_HTML=/mnt/pilot-capture/private/complete.html
-```
-
-Supply a new canonical absolute filename in a dedicated owner-owned
-`0700` directory on operator-verified Linux tmpfs mounted with `noswap`,
-separate from Host, bundle and connector state. The Host verifies the
-filesystem type and directory identity, not swap policy. Disable process
-swap/core dumps in the disposable environment; do not enable raw payload
-or SDK debug logging. On clean shutdown the Host writes a new `0600` HTML
-file, without following symlinks or overwriting an existing file. No
-capture file is written during inference. Capture is observation only: it
-does not change ordinary or private inference, existing logs or stores.
-
-The green viewer shows ordered **formatted Host adapter entrance** prompt
-content (before adapter/SDK transforms, not network bytes): tools with
-names/descriptions/input schemas, system, messages, tool invocations with
-arguments and linkage IDs, and text tool results. It shows ordinary adapter
-returns and Native Review replies only after the existing private terminal
-match. No manifest, excerpts, or placeholder omissions of visible content.
-Hidden/opaque reasoning, signatures, connection envelopes, credentials,
-and auxiliary metadata are not projected. Unsupported visible shapes
-(such as media or server tools), failed or unfinished observed calls, no
-ordinary call or no matched visible Review reply, or exceeding a limit
-produce no deliverable. Limits are 24 ordinary calls, 8 private calls, a
-shared 512 KiB projection budget (including bookkeeping), 24,000 projected
-nodes, bounded JSON nesting, and 2 MiB saved HTML. If no complete new file
-is available, report capture failure, not a fallback from a different run.
-
-This capture is **not redacted**: model-visible text and tool values can
-contain echoed secrets, copied reasoning, or unrelated content. Manually
-inspect the entire new file locally before the one approved private send;
-withhold the whole report if unsafe or incomplete (including an interrupted
-write). No automatic send, publication, log scraping, backing up, or
-retaining the scratch. Delete it and tear down the mount after screening.
-An adapter return or private terminal match is not delivery or effects
-proof. If separately confirming a cold frontier and Git note write, use
-the receipt from this same run; never pair unrelated outcomes and HTML.
-
-### Optional local scratch for actual Native Review reply text
-
-Only for the fresh, disposable, fictional **normal** Pilot above, with the
-screened HTML and fictional manifest already enabled. If the operator needs
-the actual visible Review reply rather than approved excerpts, set
-`CONNECTOME_PILOT_REVIEW_TEXT_SCRATCH` before starting the Host. Give it one
-new, canonical absolute filename, such as `/mnt/pilot-review/reply.json`,
-separate from the HTML, data, memory bundle, and connector state. Use a
-dedicated, Host-user-owned `0700` directory on a Linux tmpfs **mounted by
-the operator with `noswap`**. Verify the mount and its options before
-starting; do not substitute a disk directory or assume `/dev/shm` is
-`noswap`. The Host checks the tmpfs filesystem type using `statfs`, not the
-mount's swap policy or the Host's own memory swap/core-dump settings. Use a
-disposable environment with swap and dumps disabled for the Host process;
-do not move or replace the directory or mount during the run.
-
-This opt-in does not change HTML or the Review request, admission, response,
-or effects. On exit with code zero (use a normal headless shutdown), it
-creates at most one new `0600` file, without following symlinks or replacing
-an existing file. The JSON is an ordered array of original top-level
-`type: text` strings from adapter responses that passed the existing private
-whole-read/terminal match, in observation and block order. There is no
-literal allowlist on this scratch path. No file is created without a
-nonempty eligible text string. The process retains only projected strings
-for this feature, not request/response objects or raw provider data.
-The cap is 16 KiB including JSON framing and escaping, with at most 64
-blocks inspected per matched response. A round that would exceed either cap
-is omitted whole, and no later rounds are staged; the file is not proof of
-a complete pass. No ordinary output, structured reasoning (even if
-plaintext), signatures, attachments, tool payloads, unknown nested fields,
-headers, or credential fields are projected.
-
-**Not redacted or shareable.** Use only approved fictional project material:
-ordinary visible text can itself contain an echoed secret, copied reasoning,
-or unrelated material. Nothing here classifies or cleans that text. Inspect
-as inert local text and manually screen any excerpt **before** delivery;
-never attach, auto-share, or upload the scratch file. Do not put it in logs,
-commits, evidence bundles, or backups. Delete it and tear down the scratch
-mount after screening. Existing Host stores and logs are unchanged and
-are not made safe by this opt-in. A terminal match does not prove
-`no_change` credit, a write, or any other Review outcome; validate any
-note-write trial separately.
+## Memory Review: outcomes and stops
 
 For a live application verdict, optionally set
 `CONNECTOME_NATIVE_REVIEW_OUTCOME=1` on the Host at startup. In headless
 mode, look for the exact `[bundle-memory] native-review-outcome=` line in
-`DATA_DIR/headless.log` while the Host is running. This is independent of
-HTML capture. There is one fixed code per finished native pass, not one per
+`DATA_DIR/headless.log` while the Host is running. There is one fixed code per finished native pass, not one per
 provider round; a pass that never starts produces no line. `credited`
 means the Review frontier was persisted, either after a proven `no_change`
 or after every write of the plan was confirmed. It does not mean a pending
-generation was activated. Non-itinerary Native Review accepts a plan of one
+generation was activated. Memory Review accepts a plan of one
 to four independent updates, each a create or update of a different `notes/`
 or `core/` concept, through the existing private OKFy Read-Before-Write
 protocol, with full eligible-span exposure across the pass, unchanged lookup
@@ -552,8 +335,7 @@ same-pass `okfy_show` "not found" for that exact ID) and written create-only.
 They name no concrete ID. Confirmed core writes stage the next generation, whose core
 is injected into ordinary turns only after a safe reviewed rollover activates
 it (and stays active across a cold reopen). `dna/` and other paths stay
-refused, and ordinary memory tools keep no write authority. The one-shot
-itinerary stays read- and write-free.
+refused, and ordinary memory tools keep no write authority.
 
 The writes of one plan are separate OKFy operations applied in order. There
 is no transaction across them and none is promised. Before each dispatch the
@@ -1076,21 +858,6 @@ explicit reasoning config, the Host still sends adaptive thinking to carry
 the model's binding control. Omitted display is not disabled thinking.
 A private response may hold its own reasoning and a text decision; that
 does not prove that the eligible stored prefix was carried or credited.
-
-Offline check from this checkout with the pinned closure already installed:
-
-```sh
-test/fixtures/haiku-native-host/run.sh /absolute/path/to/bun-1.4.3 passive
-```
-
-The fixture uses a fake connector and fake Anthropic Messages SSE under
-network denial. It exercises the normal Host wake and tool dispatch
-(`send_message`), publish, and the native background Review and frontier path.
-It checks capture enabled, unset and an output file that cannot be created
-exclusively. It checks live, fixed application codes for a credited pass
-and a matched-terminal thinking-plus-text reply with an invalid decision,
-and that default-off emits no line. It does not qualify live connector/provider behavior or
-permissions for release of any artifact.
 
 ## Ordinary Zulip connector (opt-in)
 

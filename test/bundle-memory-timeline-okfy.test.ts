@@ -17,6 +17,7 @@ import { randomUUID } from 'node:crypto';
 import type { StoredMessage } from '@animalabs/context-manager';
 import { AgentFramework } from '@animalabs/agent-framework';
 import { Membrane, MockAdapter, type ContentBlock } from '@animalabs/membrane';
+import { readSampleOkfyPin } from '../extensions/bundle-memory/scripts/provision-bundle-memory.js';
 import { BundleMemoryCoordinator } from '../extensions/bundle-memory/coordinator.js';
 import { readDnaManifest } from '../extensions/bundle-memory/dna-manifest.js';
 import { isolateMemoryTools } from '../extensions/bundle-memory/dispatch.js';
@@ -36,7 +37,7 @@ import { validateRecipe } from '../src/recipe.js';
 const REPO_ROOT = resolve(import.meta.dir, '..');
 const SAMPLE = join(REPO_ROOT, 'extensions/bundle-memory/pilots');
 const PROVISION = join(REPO_ROOT, 'test/fixtures/provision-timeline-pack.py');
-const OKFY_PIN = 'd657c0ee0f31667087612d71da72812fa27eaf73';
+const OKFY_PIN = readSampleOkfyPin();
 const OKFY_PYTHON = process.env.OKFY_PYTHON ?? '';
 const OKFY_REPO = process.env.OKFY_REPO ?? '';
 const HAS_PIN = OKFY_PYTHON !== '' && existsSync(OKFY_PYTHON) && OKFY_REPO !== '' &&

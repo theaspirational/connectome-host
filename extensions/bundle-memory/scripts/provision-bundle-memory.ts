@@ -46,7 +46,8 @@ function shSingleQuote(value: string): string {
   return `'${value.replace(/'/g, "'\\''")}'`;
 }
 
-function readSampleOkfyPin(): string {
+/** The commit of OKFy the sample is for. */
+export function readSampleOkfyPin(): string {
   const profile = JSON.parse(readFileSync(SAMPLE_PROFILE_PATH, 'utf8')) as { okfySourcePin?: string };
   if (typeof profile.okfySourcePin !== 'string' || !/^[0-9a-f]{40}$/.test(profile.okfySourcePin)) {
     throw new Error(`Invalid okfySourcePin in ${SAMPLE_PROFILE_PATH}`);
@@ -270,7 +271,7 @@ function usage(): string {
     'Usage: bun extensions/bundle-memory/scripts/provision-bundle-memory.ts --dir <new-agent-dir> --okfy-python <abs-python> [--okfy-repo <abs-okfy-git-repo>] [--name <AgentName>]',
     '',
     'Creates a new managed Connectome bundle-memory agent directory using the existing Host sample',
-    'and pinned OKFy ebb8827d0cfd587c01da666a8ad8864bf9df7d32. Pass --okfy-repo to extract and verify',
+    `and pinned OKFy ${readSampleOkfyPin()}. Pass --okfy-repo to extract and verify`,
     'the exact OKFy commit (python-env mode without --okfy-repo does not verify the installed OKFy commit).',
     'Refuses to modify existing bundles and never changes global Git configuration.',
   ].join('\n');

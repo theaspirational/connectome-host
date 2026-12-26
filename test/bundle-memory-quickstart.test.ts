@@ -13,6 +13,7 @@ import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import type { AgentFramework } from '@animalabs/agent-framework';
 import { bootRecipe } from './fixtures/recipe-review-host.js';
+import { readSampleOkfyPin } from '../extensions/bundle-memory/scripts/provision-bundle-memory.js';
 import {
   DEFAULT_BUNDLE_GIT_EMAIL,
   DEFAULT_BUNDLE_GIT_NAME,
@@ -311,7 +312,7 @@ describe('Bundle Memory Quickstart — Provisioning & Preflight', () => {
       );
       expect(res1.status, res1.stderr + res1.stdout).toBe(0);
       expect(res1.stdout).toContain(
-        'expected pin ebb8827d0cfd587c01da666a8ad8864bf9df7d32; not verified in source=python-env',
+        `expected pin ${readSampleOkfyPin()}; not verified in source=python-env`,
       );
       expect(res1.stdout).not.toContain('verified pin');
       expect(res1.stdout).toContain('preserved existing usable identity (Preserved Operator <preserved@example.invalid>)');
@@ -402,7 +403,7 @@ describe('Bundle Memory Quickstart — Provisioning & Preflight', () => {
       );
       expect(res.status, res.stderr + res.stdout).toBe(0);
       expect(res.stdout).toContain(
-        'verified pin ebb8827d0cfd587c01da666a8ad8864bf9df7d32, source=git-archive',
+        `verified pin ${readSampleOkfyPin()}, source=git-archive`,
       );
       expect(readFileSync(join(repoAgentDir, 'okfy-mcp'), 'utf8')).toContain('PYTHONPATH=');
     },

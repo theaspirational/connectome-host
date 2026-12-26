@@ -33,7 +33,7 @@ import {
   reviewEvidenceNotice,
   reviewEvidenceText,
 } from '../extensions/bundle-memory/notices/review-evidence-notice.js';
-import { provisionBundleMemory } from '../extensions/bundle-memory/scripts/provision-bundle-memory.js';
+import { provisionBundleMemory, readSampleOkfyPin } from '../extensions/bundle-memory/scripts/provision-bundle-memory.js';
 
 const OKFY_PYTHON = process.env.OKFY_PYTHON ?? '';
 const OKFY_REPO = process.env.OKFY_REPO ?? '';
@@ -258,7 +258,7 @@ describe('incomplete-evidence notice classification (offline)', () => {
   });
 });
 
-const OKFY_PIN = 'ebb8827d0cfd587c01da666a8ad8864bf9df7d32';
+const OKFY_PIN = readSampleOkfyPin();
 
 /** Pinned OKFy's own frontmatter module (git archive of the pin), run by OKFY_PYTHON in isolated mode. */
 const PINNED_FRONTMATTER_SCRIPT = `
@@ -366,7 +366,7 @@ describe.skipIf(!HAS_PINNED_OKFY)('bounded Review provenance on the pinned OKFy 
     const provisioned = provisionBundleMemory({
       targetDir: join(tmpRoot, 'agent'), okfyPython: OKFY_PYTHON, okfyRepo: OKFY_REPO, hostEnv: childEnv(),
     });
-    expect(provisioned.okfyPin).toBe('ebb8827d0cfd587c01da666a8ad8864bf9df7d32');
+    expect(provisioned.okfyPin).toBe(readSampleOkfyPin());
     const config = (id: string): McplServerConfig => ({
       id, command: provisioned.launcherPath, args: ['serve', provisioned.bundleDir],
       env: composeMcplChildEnv(childEnv(), 'UTC'),
