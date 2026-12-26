@@ -182,16 +182,18 @@ the grant before you have seen which.
   Host, unknown-caller and module-origin AF calls use the same gate. Neither
   actor strings nor the review's running state grant authority.
 - `okfy_show` accepts a single canonical ID under `notes/`, not batches,
-  links, or core/DNA IDs. Pinned OKFy has no path filter on its native
-  search or overview, so those two names instead run a bounded local
-  notes-only keyword search and ID listing. No lexicon expansion, passages,
-  tag filters, history, index text, or shard views. Use `okfy_query`
+  links, or core/DNA IDs. The Host itself lists the notes (`okfy_overview`);
+  `okfy_query` is OKFy's own search, which the Host limits to `notes/` and,
+  under `gitPublication`, to the confirmed commit. A Memory Review searches
+  the same way. No lexicon expansion, passages, tag filters, history, index
+  text, or shard views. Use `okfy_query`
   with `text` (and optionally `n`, `max_tokens`, `expand:false`,
   `passages:false`; the snippet budget is approximate), and `okfy_overview` with `listing:true`, optionally
   `max_items` and `offset`. The search leaves the Host's timeline records
   (`notes/timeline/`) out; `type:"timeline"` searches them alone, and no other
-  `type` is taken. It reads at most 2000 pages and 8 MiB per call and then names
-  a `next_offset`, which `offset` continues from. The ordinary tool schemas describe these scoped reads.
+  `type` is taken. It takes the first 1000 characters of a longer text and says so. With an OKFy that cannot
+  search one folder or commit, or that gives no answer, the call says that the search did not run; the other
+  two reads go on. The ordinary tool schemas describe these scoped reads.
   Topic lists and trees skip timeline records. Pass `prefix:"notes/timeline"`
   or a month below it to browse the timeline. Use `depth` from 1 to 8.
 - The same model gets a separate, tool-free review request. It reads a contiguous prefix of stored text, including ordinary assistant replies

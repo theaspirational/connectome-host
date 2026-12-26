@@ -521,7 +521,7 @@ test('ordinary discovery exposes only scoped read arguments and keeps unrelated 
     const tool = ordinaryTool({ name, inputSchema: { properties: { shard: {} } } });
     return Object.keys((tool as { inputSchema: { properties: object } }).inputSchema.properties).sort();
   };
-  expect(keys('okfy_query')).toEqual(['expand', 'max_tokens', 'n', 'offset', 'passages', 'text', 'type']);
+  expect(keys('okfy_query')).toEqual(['expand', 'max_tokens', 'n', 'passages', 'text', 'type']);
   expect(keys('okfy_overview')).toEqual(['depth', 'listing', 'max_items', 'offset', 'prefix']);
   expect(keys('okfy_show')).toEqual(['concept_id', 'max_chars', 'max_tokens', 'outline', 'section']);
   const other = { name: 'other' };
@@ -562,7 +562,7 @@ for await (const line of createInterface({ input: process.stdin })) {
     }
     const replies = data.trim().split('\n').map(line => JSON.parse(line));
     expect(replies[0].id).toBe('list');
-    expect(replies[0].result.tools[0].inputSchema.properties.offset.type).toBe('integer');
+    expect(replies[0].result.tools[0].inputSchema.properties.text.type).toBe('string');
     expect(replies[0].result.tools[1]).toEqual({ name: 'other' });
     expect(replies[1]).toMatchObject({ id: 2, result: { params } });
     expect(replies[1].result.tools[0].description).toBe('raw');

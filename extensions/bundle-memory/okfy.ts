@@ -3,7 +3,7 @@ import { closeSync, constants, fchmodSync, fstatSync, lstatSync, mkdirSync, open
 import { tmpdir } from 'node:os';
 import { join, sep } from 'node:path';
 import { McplServerConnection, McplUnreapedLaunchError, type McplServerConfig } from '@animalabs/agent-framework';
-import { noteId } from './notes-scope.js';
+import { noteId, notesQuery } from './notes-scope.js';
 import {
   ledgerStandsText, linkPublications, PUBLICATION_SCRATCH_ENV, type LedgerBeforeWrite, type PublicationClient, type PublicationJournalSource,
 } from './publication-link.js';
@@ -153,10 +153,12 @@ export async function queryMemory(
     text: trimmed,
     n: rawLimit,
     max_tokens: maxTokens,
-    expand: true,
     include_stale: true,
     passages: false,
-    ...(timeline ? { type: 'timeline' } : { exclude_type: ['timeline'] }),
+    // What the agent's own search asks, so both find the same pages. An OKFy without these ignores them; its
+    // rows outside the scope are dropped below.
+    ...notesQuery(timeline),
+    ...(timeline ? { type: 'timeline' } : {}),
   });
   if (!Array.isArray(value.results)) {
     throw new Error('Review okfy_query returned malformed results');
@@ -176,9 +178,8 @@ export async function queryMemory(
     }
     // Notes-only search scope. A core/ concept is never a search hit: the
     // active core is already injected, and a core target is read by its
-    // exact ID (`show`), which is a read, not a search. The pinned OKFy
-    // query has no path filter, so its core/ rows are dropped here, with
-    // their text, before anything reaches the Review.
+    // exact ID (`show`), which is a read, not a search. OKFy is asked for
+    // notes/ alone; a row of another folder is dropped here all the same.
     if (!noteId.test(item.id)) {
       if (item.id.startsWith('notes/')) {
         markIncomplete(`non-canonical writable hit "${item.id}"`);

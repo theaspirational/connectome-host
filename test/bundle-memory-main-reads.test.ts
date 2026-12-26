@@ -1,6 +1,7 @@
 // The ordinary notes reads under `gitPublication` (main-reads.ts), through the real reader process as the Host
-// starts it. A fictional bundle in a real Git repository; the OKFy child is a stand-in that only lists tools and
-// would show itself if a read reached it. No provider, network or credentials.
+// starts it. A fictional bundle in a real Git repository; the OKFy child is a stand-in that lists tools, answers
+// okfy_query with OKFy's real handler (fixtures/okfy-search.ts) and would show itself if another read reached it.
+// No provider, network or credentials.
 import './bundle-memory-host.js';
 import { afterEach, beforeEach, describe, expect, test } from 'bun:test';
 import { execFileSync } from 'node:child_process';
@@ -11,6 +12,7 @@ import type { McplServerConfig } from '@animalabs/agent-framework';
 import { isolateMemoryTools } from '../extensions/bundle-memory/dispatch.js';
 import { register } from '../extensions/bundle-memory/index.js';
 import { ordinaryTool, READ_MAIN } from '../extensions/bundle-memory/notes-scope.js';
+import { OKFY_PYTHON } from './fixtures/okfy-search.js';
 
 let root: string;
 let bundle: string;
@@ -48,7 +50,7 @@ function ordinaryServer(gitPublication?: boolean): McplServerConfig {
 type Answer = Record<string, any>;
 function reader(server = ordinaryServer(true), path = env.PATH) {
   const child = Bun.spawn([server.command!, ...server.args!], { stdin: 'pipe', stdout: 'pipe', stderr: 'inherit',
-    env: { ...env, PATH: path, HOME: root, TMPDIR: root } });
+    env: { ...env, PATH: path, HOME: root, TMPDIR: root, OKFY_PUBLICATION_PYTHON: OKFY_PYTHON, PYTHONPATH: process.env.PYTHONPATH } });
   const lines = (async function* () {
     let rest = '';
     for await (const chunk of child.stdout.pipeThrough(new TextDecoderStream() as never) as unknown as AsyncIterable<string>) {
@@ -95,12 +97,17 @@ beforeEach(() => {
   okfy = join(root, 'okfy');
   writeFileSync(okfy, `#!${process.execPath}
 import { createInterface } from 'node:readline';
+import { okfyQuery, stopOkfy } from '${join(import.meta.dir, 'fixtures/okfy-search.ts')}';
 for await (const line of createInterface({ input: process.stdin })) {
-  const { id, method } = JSON.parse(line);
-  console.log(JSON.stringify({ jsonrpc: '2.0', id, result: method === 'tools/list'
+  const { id, method, params } = JSON.parse(line);
+  if (params?.name === 'okfy_query') {
+    const text = await okfyQuery('${bundle}')(params.arguments).then(JSON.stringify, err => JSON.stringify({ error: 'E', message: err.message }));
+    console.log(JSON.stringify({ jsonrpc: '2.0', id, result: { isError: false, content: [{ type: 'text', text }] } }));
+  } else console.log(JSON.stringify({ jsonrpc: '2.0', id, result: method === 'tools/list'
     ? { tools: ['okfy_show', 'okfy_query', 'okfy_overview'].map(name => ({ name, description: 'raw' })) }
     : { isError: false, content: [{ type: 'text', text: '"REACHED OKFY"' }] } }));
-}`, { mode: 0o700 });
+}
+stopOkfy();`, { mode: 0o700 });
   write('core/identity.md', 'Core v1.\n');
   for (const name of ['a', 'b', 'c', 'd']) write(`notes/${name}.md`, `Page ${name} v1. See [b](b.md).\n`);
   git('init', '-q', '-b', 'main');
@@ -130,10 +137,10 @@ test('the offered schemas name what is served, and only that', async () => {
   const keys = Object.fromEntries(tools.map((t: Answer) => [t.name, Object.keys(t.inputSchema.properties).sort()]));
   expect(keys).toEqual({
     okfy_show: ['concept_id', 'max_chars'],
-    okfy_query: ['commit', 'expand', 'max_tokens', 'n', 'offset', 'passages', 'text', 'type'],
+    okfy_query: ['expand', 'max_tokens', 'n', 'passages', 'text', 'type'],
     okfy_overview: ['commit', 'depth', 'listing', 'max_items', 'offset', 'prefix'],
   });
-  for (const { name, description, inputSchema } of tools.slice(1) as Answer[]) {
+  for (const { name, description, inputSchema } of tools.slice(2) as Answer[]) {
     expect([name, description]).toEqual([name, expect.stringContaining('also give the commit of the page before') as never]);
     expect(description).toContain('status "restart"');
     expect(inputSchema.properties.commit.description).toBe('Required with an offset above 0: the commit of the page before.');
@@ -156,7 +163,10 @@ test('each call answers from main as it is then, and names the commit; drafts, t
   expect(await r.ok(...show('notes/a'))).toMatchObject({ commit: v1, content: 'Page a v1. See [b](b.md).\n',
     links: [{ id: 'notes/b', exists: true }], epoch: { status: 'none' } });
   expect(names(await r.ok('okfy_overview', {}))).toEqual(['notes/a', 'notes/b', 'notes/c', 'notes/d']);
-  expect((await r.ok('okfy_query', { text: 'draft' })).results).toEqual([]);
+  if (OKFY_PYTHON) {
+    const none = await r.ok('okfy_query', { text: 'draft' });
+    expect([none.commit, none.results]).toEqual([v1, []]);
+  }
   expect(await r.no(...show('notes/staged'))).toContain(`there is no note notes/staged in commit ${v1} of main`);
   // A commit on another branch, which is not checked out.
   git('checkout', '-q', '-b', 'side');
@@ -181,15 +191,17 @@ test('while main moves all the time every answer is whole: its list, links and t
     const r = reader();
     for (let i = 0; i < 40; i++) {
       const page = await r.ok(...show('notes/a'));
+      seen.add(page.commit);
       expect(page.content).toBe(`${git('show', `${page.commit}:notes/a.md`)}\n`);
       expect(page.links.every((l: { exists: boolean }) => l.exists)).toBe(true);
+      if (!OKFY_PYTHON) continue;
       const found = await r.ok('okfy_query', { text: 'round' });
       const subject = git('log', '-1', '--format=%s', found.commit);
       if (subject !== 'seed') {
         expect(found.results.map((x: Answer) => x.id).sort()).toEqual(['notes/a', `notes/r${subject}`]);
         for (const { description } of found.results) expect(description).toStartWith(`round ${subject}`);
       }
-      seen.add(page.commit).add(found.commit);
+      seen.add(found.commit);
     }
   } finally {
     writeFileSync(stop, '');
@@ -292,7 +304,7 @@ describe('the next page', () => {
     expect(answer.notice).toContain('start again from the first page: the same call without offset and commit');
     expect(answer.notice).toContain('says nothing about which notes exist');
   };
-  const calls = [['okfy_overview', { max_items: 2 }], ['okfy_overview', { depth: 1, max_items: 2 }], ['okfy_query', { text: 'v1' }]] as const;
+  const calls = [['okfy_overview', { max_items: 2 }], ['okfy_overview', { depth: 1, max_items: 2 }]] as const;
 
   test('is served with the commit of the page before, while main still names it', async () => {
     const r = reader();
@@ -304,7 +316,8 @@ describe('the next page', () => {
     expect([...names(first), ...names(second)]).toEqual(['notes/a', 'notes/b', 'notes/c', 'notes/d']);
     expect(await r.ok('okfy_overview', { depth: 1, max_items: 2, ...next })).toMatchObject({ commit: first.commit,
       entries: [{ path: 'notes/c' }, { path: 'notes/d' }] });
-    expect((await r.ok('okfy_query', { text: 'v1', ...next })).results.map((x: Answer) => x.id)).toEqual(['notes/c', 'notes/d']);
+    // A search has no next page.
+    expect(await r.no('okfy_query', { text: 'v1', ...next })).toContain('unsupported notes argument');
     // Offset 0 is the first page, with or without commit.
     for (const args of [{ offset: 0 }, { offset: 0, commit: first.commit }]) expect((await r.ok('okfy_overview', args)).total).toBe(4);
   });
@@ -322,7 +335,9 @@ describe('the next page', () => {
     const first = await r.ok('okfy_overview', { max_items: 2 });
     expect([names(first), first.commit]).toEqual([['notes/a', 'notes/b'], v2]);
     expect(names(await r.ok('okfy_overview', { max_items: 2, offset: first.next_offset, commit: v2 }))).toEqual(['notes/c']);
-    expect((await r.ok('okfy_query', { text: 'v1' })).results.map((x: Answer) => x.id)).toEqual(['notes/a', 'notes/b', 'notes/c']);
+    if (OKFY_PYTHON) {
+      expect((await r.ok('okfy_query', { text: 'v1' })).results.map((x: Answer) => x.id)).toEqual(['notes/a', 'notes/b', 'notes/c']);
+    }
   });
 
   test('without commit: start again, whether or not main moved', async () => {
@@ -348,7 +363,7 @@ describe('the next page', () => {
     const all = async () => {
       for (const id of ids) {
         await restarts(r, 'okfy_overview', { offset: 1, commit: id }, 'commit-not-current');
-        await restarts(r, 'okfy_query', { text: 'unpublished words', offset: 1, commit: id }, 'commit-not-current');
+        expect(await r.no('okfy_query', { text: 'unpublished words', commit: id })).toContain('unsupported notes argument');
       }
     };
     await all();
@@ -361,17 +376,6 @@ describe('the next page', () => {
     await all();
   });
 
-  test('of a search that stopped at its page limit: the notice gives the offset and the commit to go on with', async () => {
-    for (let i = 0; i < 2000; i++) write(`notes/m/p${String(i).padStart(4, '0')}.md`, 'filler\n');
-    write('notes/z.md', 'needle\n');
-    const v = commit('many');
-    const r = reader();
-    const first = await r.ok('okfy_query', { text: 'needle' });
-    expect(first).toMatchObject({ results: [], next_offset: 2000, commit: v });
-    expect(first.notice).toContain(`call again with the same text, offset 2000 and commit ${v} to search the rest`);
-    expect((await r.ok('okfy_query', { text: 'needle', offset: 2000, commit: v })).results.map((x: Answer) => x.id)).toEqual(['notes/z']);
-  }, 30_000);
-
   test('only a full commit ID, and only beside offset', async () => {
     const r = reader();
     const v1 = git('rev-parse', 'main');
@@ -382,6 +386,67 @@ describe('the next page', () => {
   });
 });
 
+describe('a search and OKFy', () => {
+  /** The stand-in OKFy, with its own answer to okfy_query. */
+  const standIn = (onQuery: string) => writeFileSync(okfy, `#!${process.execPath}
+import { createInterface } from 'node:readline';
+for await (const line of createInterface({ input: process.stdin })) {
+  const { id, params } = JSON.parse(line);
+  const say = text => console.log(JSON.stringify({ jsonrpc: '2.0', id, result: { content: [{ type: 'text', text }] } }));
+  if (params?.name === 'okfy_query') { ${onQuery} }
+}`, { mode: 0o700 });
+
+  test.skipIf(!OKFY_PYTHON)('OKFy as it is served finds the committed page and quotes it; the working tree is searched only without gitPublication', async () => {
+    writeFileSync(okfy, `#!/bin/sh\nexec '${OKFY_PYTHON}' -B -m okfy_mcp "$@"\n`, { mode: 0o700 });
+    write('meta/purpose.md', '---\ntype: Purpose\ntitle: p\n---\np\n');
+    write('notes/memory.md', '---\ntype: note\ntitle: Памʼять\ndescription: rc.4\n---\nСтіл.\n');
+    write('notes/timeline/2026-12/r.md', '---\ntype: timeline\ntitle: r\nperiod_start: 2026-12-15T10:00:00Z\n---\nпам’ять\n');
+    write('core/memory.md', '---\ntype: note\ntitle: пам’ять\n---\nx\n');
+    const v = commit('memory');
+    write('notes/draft.md', 'пам’ять draft\n');
+    const start = async (server: McplServerConfig) => {
+      const r = reader(server);
+      await r.send('initialize', { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'test', version: '0' } });
+      return r;
+    };
+    const r = await start(ordinaryServer(true));
+    const ids = (answer: Answer) => answer.results.map((x: Answer) => x.id);
+    const found = await r.ok('okfy_query', { text: "пам'яттю rc.4" });
+    expect(found).toMatchObject({ scope: 'notes', commit: v, epoch: { status: 'none' },
+      results: [{ id: 'notes/memory', score: expect.any(Number), description: expect.stringContaining('title: Памʼять') }] });
+    expect(Object.keys(found.results[0])).toEqual(['id', 'score', 'description']);
+    expect(ids(await r.ok('okfy_query', { text: '2026-12-15', type: 'timeline' }))).toEqual(['notes/timeline/2026-12/r']);
+    expect(ids(await (await start(ordinaryServer())).ok('okfy_query', { text: 'пам’ять' })).sort()).toEqual(['notes/draft', 'notes/memory']);
+  }, 60_000);
+
+  test('an OKFy that does not know the arguments, or refuses: no result is shown, the reason is, and the other reads go on', async () => {
+    for (const [answer, why] of [
+      [{ results: [{ id: 'core/identity', score: 9 }] }, 'this OKFy cannot search one folder of one version; it must be updated'],
+      [{ error: 'E_QUERY_COMMIT', message: 'E_QUERY_COMMIT: object x is damaged' }, 'OKFy: E_QUERY_COMMIT: object x is damaged'],
+    ] as const) {
+      standIn(`say(${JSON.stringify(JSON.stringify(answer))});`);
+      const r = reader();
+      expect(await r.no('okfy_query', { text: 'v1' })).toBe(`Bundle memory: the search did not run (${why}); this does not say that ` +
+        'nothing matches. Try again later, or look for the page with okfy_overview.');
+      expect((await r.ok(...show('notes/a'))).content).toContain('Page a v1');
+      expect((await r.ok('okfy_overview', {})).total).toBe(4);
+    }
+  });
+
+  test('an OKFy that stops while it is asked: the search says so; one that is slow holds up no other read', async () => {
+    standIn('setTimeout(() => process.exit(1), 1000);');
+    const child = Bun.spawn([ordinaryServer(true).command!, ...ordinaryServer(true).args!], { stdin: 'pipe', stdout: 'pipe', env });
+    for (const [id, name, args] of [[1, 'okfy_query', { text: 'v1' }], [2, ...show('notes/a')]] as const) {
+      child.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', id, method: 'tools/call', params: { name, arguments: args } })}\n`);
+    }
+    await child.stdin.flush();
+    const replies = (await new Response(child.stdout).text()).trim().split('\n').map(line => JSON.parse(line) as Answer);
+    expect(replies.map(({ id, result }) => [id, result.isError])).toEqual([[2, false], [1, true]]);
+    expect(replies[1]!.result.content[0].text).toContain('the search did not run (OKFy stopped)');
+    expect(await child.exited).toBe(1);
+  });
+});
+
 describe('main cannot be read', () => {
   test('a missing or damaged commit, page or ref, or no main: unavailable, not absent, and nothing from disk or an older commit', async () => {
     const r = reader();
@@ -389,7 +454,7 @@ describe('main cannot be read', () => {
     write('notes/b.md', 'Page b v2.\n');
     const v2 = commit('v2');
     const path = (id: string) => join(bundle, '.git/objects', id.slice(0, 2), id.slice(2));
-    const said = expect.stringContaining('does not say that a note is absent') as never;
+    const said = expect.stringMatching(/does not say that (a note is absent|nothing matches)/) as never;
     const unavailable = async () => {
       for (const [tool, args] of [show('notes/b'), show('notes/none'), ['okfy_overview', {}], ['okfy_query', { text: 'v1' }],
         ['okfy_overview', { offset: 1, commit: v2 }]] as const) {
