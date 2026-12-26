@@ -5,7 +5,7 @@
 // the wire capture, the stock CodexSubscriptionAdapter over an in-memory
 // capturing fetch with synthetic credentials. No network, provider,
 // credentials or Zulip.
-import { holdRoutes, scratchPricer } from './bundle-memory-host.js';
+import { frameworkToolPadding, holdRoutes, scratchPricer } from './bundle-memory-host.js';
 import { channelServer } from './fixtures/channel-server.js';
 import { afterEach, describe, expect, test } from 'bun:test';
 import { appendFileSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync, renameSync } from 'node:fs';
@@ -583,6 +583,7 @@ async function harness(opts: HarnessOptions = {}) {
   }
 
   const toolCalls: string[] = [];
+  let toolPadding = '';
   const memoryFixture: Module = {
     name: 'memory',
     async start() {},
@@ -590,7 +591,7 @@ async function harness(opts: HarnessOptions = {}) {
     async onProcess() { return {}; },
     getTools: () => SAMPLE_MEMORY_TOOLS.filter(name => name !== 'okfy_write').map((name) => ({
       name,
-      description: `Synthetic ${name} definition`,
+      description: `Synthetic ${name} definition${name === 'okfy_query' ? toolPadding : ''}`,
       inputSchema: { type: 'object', properties: { id: { type: 'string' }, query: { type: 'string' } } as Record<string, { type: string }> },
     })),
     async handleToolCall(call) {
@@ -651,6 +652,7 @@ async function harness(opts: HarnessOptions = {}) {
     )],
   });
   frameworks.push(fw);
+  toolPadding = frameworkToolPadding(fw.getAllTools());
   if (opts.wrapOpener) {
     const own = fw as unknown as { openPrivateMainRound: (agentName: string, options?: unknown) => Promise<unknown> };
     own.openPrivateMainRound = opts.wrapOpener(own.openPrivateMainRound.bind(fw));

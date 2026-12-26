@@ -40,7 +40,7 @@ import { ordinaryMemoryTools } from '../extensions/bundle-memory/notes-scope.js'
 import { digest, type ReviewMemory } from '../extensions/bundle-memory/okfy.js';
 import type { PendingGeneration } from '../extensions/bundle-memory/types.js';
 import { withToolIsolation } from '../src/extensions.js';
-import { extensionRequestHooks } from './bundle-memory-host.js';
+import { extensionRequestHooks, frameworkToolPadding } from './bundle-memory-host.js';
 import { buildFrameworkAgentConfig, membraneCachingOverride } from '../src/framework-agent-config.js';
 import { LoggingProviderAdapter } from '../src/logging-provider-wrapper.js';
 import {
@@ -229,6 +229,7 @@ async function harness(opts: HarnessOptions = {}) {
   if (opts.registerView !== false) registerPrivateAttemptView(membrane);
 
   const toolCalls: string[] = [];
+  let toolPadding = '';
   const memoryFixture: Module = {
     name: 'memory',
     async start() {},
@@ -236,7 +237,7 @@ async function harness(opts: HarnessOptions = {}) {
     async onProcess() { return {}; },
     getTools: () => SAMPLE_MEMORY_TOOLS.map((name) => ({
       name,
-      description: `Synthetic ${name} definition`,
+      description: `Synthetic ${name} definition${name === 'okfy_query' ? toolPadding : ''}`,
       inputSchema: { type: 'object', properties: { id: { type: 'string' }, query: { type: 'string' } } as Record<string, { type: string }> },
     })),
     async handleToolCall(call) {
@@ -272,6 +273,7 @@ async function harness(opts: HarnessOptions = {}) {
     )],
   });
   frameworks.push(fw);
+  toolPadding = frameworkToolPadding(fw.getAllTools());
   if (opts.wrapOpener) {
     const own = fw as unknown as { openPrivateMainRound: (agentName: string, options?: unknown) => Promise<unknown> };
     own.openPrivateMainRound = opts.wrapOpener(own.openPrivateMainRound.bind(fw));
