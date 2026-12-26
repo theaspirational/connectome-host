@@ -1,4 +1,3 @@
-import { isolateWith } from './bundle-memory-host.js';
 import { afterEach, beforeEach, describe, expect, test } from 'bun:test';
 import { execFileSync, spawnSync } from 'node:child_process';
 import {
@@ -12,22 +11,8 @@ import {
 } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
-import {
-  AgentFramework,
-  HistoryModule,
-  type Module,
-  type ModuleContext,
-  type ProcessEvent,
-  resolveTimeZone,
-} from '@animalabs/agent-framework';
-import { Membrane, MockAdapter } from '@animalabs/membrane';
-import { loadRecipe } from '../src/recipe.js';
-import { loadExtensions } from '../src/extensions.js';
-import { extensionRequestHooks } from './bundle-memory-host.js';
-import { composeMcplChildEnv, mergeRecipeServers } from '../src/mcpl-config.js';
-import { buildFrameworkStrategy } from '../src/framework-strategy.js';
-import { buildFrameworkAgentConfig } from '../src/framework-agent-config.js';
-import type { BundleMemoryModule, BundleMemoryStrategy } from '../extensions/bundle-memory/index.js';
+import type { AgentFramework } from '@animalabs/agent-framework';
+import { bootRecipe } from './fixtures/recipe-review-host.js';
 import {
   DEFAULT_BUNDLE_GIT_EMAIL,
   DEFAULT_BUNDLE_GIT_NAME,
@@ -54,40 +39,20 @@ const SYNTHETIC_NOTE_BODY = [
   '',
   'Harbor Lantern Station signal bell rings every ninth watch (code SYNTH-BELL-01).',
 ].join('\n');
-const SYNTHETIC_REVIEW_RESPONSE = JSON.stringify({
-  updates: [
-    {
-      path: SYNTHETIC_NOTE_ID,
-      content: [
-        '---',
-        'type: Memory',
-        'title: Harbor Lantern Bell',
-        'description: Self-contained synthetic quickstart fixture note.',
-        '---',
-        '',
-        SYNTHETIC_NOTE_BODY,
-        '',
-      ].join('\n'),
-    },
-  ],
-});
-
-class TestInboxModule implements Module {
-  readonly name = 'test-inbox';
-  async start(_ctx: ModuleContext) {}
-  async stop() {}
-  getTools() { return []; }
-  async handleToolCall() { return { success: false, isError: true, error: 'no tools' }; }
-  async onProcess(event: ProcessEvent) {
-    if (event.type !== 'external-message') return {};
-    const content = String((event as { content?: unknown }).content ?? '');
-    if (!content) return { requestInference: true };
-    return {
-      addMessages: [{ participant: 'User', content: [{ type: 'text' as const, text: content }] }],
-      requestInference: true,
-    };
-  }
-}
+/** One Review: it reads the page it will write, then plans it. */
+const SYNTHETIC_REVIEW_REPLIES = [
+  { action: 'lookup', summary: 'read', candidates: ['signal bell'], queries: [{ text: 'harbor lantern bell' }], shows: [SYNTHETIC_NOTE_ID] },
+  { action: 'plan', summary: 'the bell', candidates: ['signal bell'], updates: [{ path: SYNTHETIC_NOTE_ID, mode: 'create', baseSha256: 'absent', content: [
+    '---',
+    'type: Memory',
+    'title: Harbor Lantern Bell',
+    'description: Self-contained synthetic quickstart fixture note.',
+    '---',
+    '',
+    SYNTHETIC_NOTE_BODY,
+    '',
+  ].join('\n') }] },
+].map(reply => JSON.stringify(reply));
 
 function cleanChildBaseEnv(homeDir: string, extra: Record<string, string> = {}): Record<string, string> {
   return {
@@ -287,72 +252,19 @@ describe('Bundle Memory Quickstart — Provisioning & Preflight', () => {
       delete process.env.GIT_AUTHOR_EMAIL;
 
       try {
-        const reviewResponseText = SYNTHETIC_REVIEW_RESPONSE;
         const expectedBody = SYNTHETIC_NOTE_BODY;
-        const recipe = await loadRecipe(join(agentDir, 'recipe.json'));
-        const registry = await loadExtensions(recipe);
-        const timeZone = resolveTimeZone(recipe.agent.timezone);
-        const reviewStoreDir = join(tmpRoot, 'review-store');
-        const finalServers = mergeRecipeServers(
-          (recipe.mcpServers ?? {}) as unknown as Record<string, Record<string, unknown>>,
-          [],
-        ).map((server) => ({
-          ...server,
-          env: composeMcplChildEnv(server.env as Record<string, string> | undefined, timeZone),
-        }));
-        const isolated = isolateWith(registry, recipe, finalServers, reviewStoreDir);
-        const model = recipe.agent.model!;
-        const strategy = buildFrameworkStrategy(recipe, model, timeZone, registry, 'PilotAgent') as BundleMemoryStrategy;
-        const bundleMod = registry.modules[0]!.factory({
-          timeZone,
-          storePath: reviewStoreDir,
-          model,
-          config: registry.modules[0]!.config,
-          agentName: 'PilotAgent',
-          denyTools: [],
-          strategyFactory: () => buildFrameworkStrategy(recipe, model, timeZone, registry, 'PilotAgent'),
-        }) as BundleMemoryModule;
-        const adapter = new MockAdapter({
-          echoMode: false,
-          responseQueue: ['Synthetic ordinary reply.', reviewResponseText],
-          defaultResponse: 'Synthetic fallback.',
-        });
-        const fw = await AgentFramework.create({
-          storePath: reviewStoreDir,
-          membrane: new Membrane(adapter, extensionRequestHooks(registry)),
-          agents: [
-            {
-              ...buildFrameworkAgentConfig(recipe, 'PilotAgent', model, strategy),
-              contextBudgetTokens: 20_000,
-              maxTokens: 200,
-              denyToolsAtDispatch: isolated.denyToolsAtDispatch,
-            },
-          ],
-          modules: [new TestInboxModule(), bundleMod, new HistoryModule()],
-          mcplServers: isolated.servers, channelTools: true,
-        });
+        const { fw, strategy, say } = await bootRecipe(join(agentDir, 'recipe.json'), join(tmpRoot, 'review-store'), SYNTHETIC_REVIEW_REPLIES);
         frameworksToStop.push(fw);
-        bundleMod.setFramework(fw);
-        fw.start();
 
         const beforeHead = execFileSync('git', ['-C', bundleDir, 'rev-parse', 'HEAD'], {
           env: cleanChildBaseEnv(cleanHome),
           encoding: 'utf8',
         }).trim();
 
-        fw.pushEvent({
-          type: 'external-message',
-          source: 'test',
-          content: SYNTHETIC_TURN_TEXT,
-        } as unknown as ProcessEvent);
-        await fw.runUntilIdle();
-
-        const review = await strategy.triggerMemoryReview();
-        expect(review.ok, review.ok ? '' : review.reason).toBe(true);
-        if (review.ok) {
-          expect(review.gitCommit).toMatch(/^[0-9a-f]{40}$/);
-          expect(review.pendingGeneration?.sharedNote?.id).toBe(SYNTHETIC_NOTE_ID);
-        }
+        await say(SYNTHETIC_TURN_TEXT);
+        await fw.maintenanceTick();
+        expect(strategy.getReviewWriteHold()).toBeNull();
+        expect(strategy.getReviewedThroughSequence()).toBeGreaterThan(0);
 
         const afterHead = execFileSync('git', ['-C', bundleDir, 'rev-parse', 'HEAD'], {
           env: cleanChildBaseEnv(cleanHome),
