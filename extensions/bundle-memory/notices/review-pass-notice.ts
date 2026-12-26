@@ -74,6 +74,7 @@ export const REVIEW_PASS_CATEGORIES: readonly ReviewPassCategory[] = [
  */
 const CODE_CATEGORY: Readonly<Record<string, ReviewPassCategory>> = Object.freeze({
   'round-failed': 'reply-unusable',
+  'window-compaction-failed': 'reply-unusable',
   'completion-unproven': 'reply-unusable',
   'answer-shape-refused': 'reply-unusable',
   'input-accounting-refused': 'reply-unusable',

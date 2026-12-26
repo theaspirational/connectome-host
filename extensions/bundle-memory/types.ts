@@ -460,9 +460,15 @@ export interface NativeReviewConfig {
    * Used only where the installed framework and context manager have both functions; elsewhere the option
    * changes nothing. `mode: "ledger"` writes the summary from the Host's pass journal without a model.
    * A late Review (v1GapReview) folds its own rounds the same way, by its own route and under its own ceiling; its
-   * opening message, the whole source, is never folded or shortened, and a held turn ends a fold. The trigger of
+   * opening message is never folded, and a held turn ends a fold. The trigger of
    * every pass is a share of the room above its opening message. A part of the source folded away before it was sent counts as unread.
-   * Absent or `enabled: false`: no pass folds.
+   *
+   * The conversation itself (window-compaction.ts), under v1AutoStart and for a late Review, with `mode: "model"`: where the
+   * first request over the whole window is over the ceiling, or the provider refuses it as too long, the pass's model first
+   * reads the oldest part of the window whole and writes a summary of it, which stands in the Review before the rest, word for
+   * word; where that is not enough, the next part too. The parts end between exchanges and are sized by the room each request
+   * leaves. No such parts, or a part whose summary fails: nothing is credited, and the window stays unreviewed with that reason.
+   * `enabled: false`: no pass folds, and a window over the ceiling is not sent.
    */
   compaction?: NativeReviewCompactionConfig;
   /**
@@ -662,7 +668,7 @@ export interface NativeReviewCompactionConfig {
    * with no further fold.
    */
   keepRecentRounds?: number;
-  /** The summary's output allowance (default 2000). */
+  /** The summary's output allowance (default 2000). Room for a summary of a part of the window: this, 4000 at least. */
   summaryMaxTokens?: number;
   /**
    * 'model' (default): the pass's own model writes the summary (so the fold reuses the pass's prompt cache),

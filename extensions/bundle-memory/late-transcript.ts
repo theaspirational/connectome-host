@@ -16,6 +16,9 @@
  * under one rule for every tool. A stretch that does not fit is shortened in stages: results first, message
  * texts and call inputs last (LATE_TRANSCRIPT_STAGES).
  *
+ * A stretch that is too long even so, or whose cut texts could not all be read on, is not cut: its oldest parts stand in it
+ * as summaries the same pass wrote from them (window-compaction.ts, LATE_TRANSCRIPT_UNCUT).
+ *
  * Every removal and every cut leaves a record at its place, and the heading counts them. A cut names its
  * omitted part with a "ref", and that part can be read on within the same pass (LateSourceReader): only
  * the omitted part of a block this source shows cut, never another stored row or a block left out.
@@ -47,6 +50,10 @@ export const LATE_TRANSCRIPT_LIMITS: LateTranscriptLimits = LATE_TRANSCRIPT_STAG
 /** A stretch whose Timeline record is recovered, where it has the room: nothing that was said is cut (`whole`). */
 export const LATE_TRANSCRIPT_WHOLE: LateTranscriptLimits = {
   textChars: Number.MAX_SAFE_INTEGER, inputChars: Number.MAX_SAFE_INTEGER, resultChars: LATE_TRANSCRIPT_LIMITS.resultChars,
+};
+/** A stretch too long for one request, whose oldest parts stand in it as notes (window-compaction.ts): nothing of it is cut. */
+export const LATE_TRANSCRIPT_UNCUT: LateTranscriptLimits = {
+  textChars: Number.MAX_SAFE_INTEGER, inputChars: Number.MAX_SAFE_INTEGER, resultChars: Number.MAX_SAFE_INTEGER,
 };
 /** The rows before and after the stretch. */
 export const LATE_CONTEXT_LIMITS: LateTranscriptLimits = { textChars: 6_000, inputChars: 6_000, resultChars: 300 };
@@ -386,6 +393,11 @@ export interface LateTranscriptInput {
   preceding?: string;
   /** Only with every message text and call input in full (LATE_TRANSCRIPT_WHOLE), or not at all. */
   whole?: true;
+  /**
+   * The notes of the stretch's oldest parts (window-compaction.ts), which stand in it before its rows from `from` on. The
+   * rows are then shown uncut (LATE_TRANSCRIPT_UNCUT), or not at all.
+   */
+  compacted?: { notes: readonly string[]; from: Sequence };
   /** Only the stretch is read (record-recovery.ts): no part for rows around it or for later records. */
   alone?: true;
   /** Handoffs of Reviews credited after the stretch, oldest first. */
@@ -430,8 +442,9 @@ export function buildLateTranscript(input: LateTranscriptInput): LateTranscript 
   const later = input.later.slice(0, LATE_LATER_HANDOFFS).map((entry) =>
     JSON.stringify({ entry: `h${entry.ordinal}`, from: entry.fromAt, to: entry.throughAt, handoff: boundText(entry.handoff, LATE_LATER_HANDOFF_CHARS) }));
   let last = 0;
-  for (const [stage, limits] of (input.whole ? [LATE_TRANSCRIPT_WHOLE] : LATE_TRANSCRIPT_STAGES).entries()) {
-    const { lines, stats, cuts } = renderLateRows(input.rows, limits);
+  const { compacted } = input;
+  for (const [stage, limits] of (compacted ? [LATE_TRANSCRIPT_UNCUT] : input.whole ? [LATE_TRANSCRIPT_WHOLE] : LATE_TRANSCRIPT_STAGES).entries()) {
+    const { lines, stats, cuts } = renderLateRows(compacted ? input.rows.filter((row) => row.sequence >= compacted.from) : input.rows, limits);
     const text = [
       p.text('lateTranscript.heading', {
         ordinal: input.ordinal ?? '-', fromSequence: input.fromSequence, throughSequence: input.throughSequence,
@@ -447,6 +460,7 @@ export function buildLateTranscript(input: LateTranscriptInput): LateTranscript 
         before.lines.length > 0 ? before.lines.join('\n') : p.text('lateTranscript.nothing'),
       ]),
       p.text('lateTranscript.stretch'),
+      ...(compacted?.notes ?? []),
       lines.length > 0 ? lines.join('\n') : p.text('lateTranscript.noTextRows'),
       ...(input.alone ? [] : [
         p.text('lateTranscript.after'),

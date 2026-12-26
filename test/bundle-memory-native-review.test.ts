@@ -21469,11 +21469,11 @@ describe.if(HAS_SHARED_ROUND)('v1AutoStart: Review reads the window whole or is 
    * see it: the window is over the room of a Review at the configured limit when Review is
    * first asked. Before, such a window was reviewed in parts.
    */
-  async function grownWindow(reviewCeilingTokens?: number) {
+  async function grownWindow(reviewCeilingTokens?: number, more: Record<string, unknown> = {}) {
     clock = 1_000_000;
     const h = await harness({ now: () => clock, contextBudgetTokens: LIMIT_70K, maxTokens: ROOMY_REPLY, noRetries: true, nativeReview: {
       v1Window: true, v1AutoStart: true, lookupReserveTokens: 0, v1PressureMaxAttempts: 3,
-      outputReserveTokens: 16_384, reviewCeilingTokens,
+      outputReserveTokens: 16_384, reviewCeilingTokens, ...more,
     } });
     const agent = h.fw.getAgent(AGENT)!;
     agent.contextBudgetTokens = 1_000_000;
@@ -21500,8 +21500,8 @@ describe.if(HAS_SHARED_ROUND)('v1AutoStart: Review reads the window whole or is 
 
   const position = (request: ProviderRequest, marker: string) => JSON.stringify(request.messages).indexOf(marker);
 
-  test('a window over the Review ceiling: no Review request is sent, on a tick or for a held turn; the reason is reported and the stretch is a gap', async () => {
-    const { h, replyD } = await grownWindow();
+  test('a window over the Review ceiling, with compaction off: no Review request is sent, on a tick or for a held turn; the reason is reported and the stretch is a gap', async () => {
+    const { h, replyD } = await grownWindow(undefined, { compaction: { enabled: false } });
     const stored = structuredClone(h.cm.getAllMessages());
     // Replies a Review round would take: none may be taken.
     h.scripted.completeReplies.push(NO_CHANGE, NO_CHANGE, NO_CHANGE);
