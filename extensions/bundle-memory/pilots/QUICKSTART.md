@@ -168,6 +168,13 @@ writes one with its old off or default value (`false`, `false`, `0.5`,
 `"bundle-rollover-blocked"`) keeps loading and the option is ignored; any
 other value is refused.
 
+### The model of a Gap Review
+
+A stretch that no Review covered is read later by a Gap Review (`nativeReview.v1GapReview`, with `v1Timeline`). It goes by
+the agent's own provider and model. `v1GapReviewModel`, and `v1GapReviewProvider` for another provider, name another one.
+If that route cannot be used, the agent's own model does the Review and one notice says why. `v1GapReview: false` turns
+Gap Reviews off.
+
 ### Runtime & operator contract (quiesce, maintain, snapshot, stop)
 
 - **Foreground turns may wait:** Ordinary under-budget turns are not paused or

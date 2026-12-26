@@ -17,8 +17,10 @@ import type { RequestTokenEstimator } from './native-review.js';
 /** The participant a late Review's own replies carry in its private conversation. */
 export const LATE_REVIEW_ASSISTANT_PARTICIPANT = 'MemoryReviewAssistant';
 
-/** No figure exists for the late route itself: nothing is sent, and the gap stays pending. */
+/** No figure exists for the route itself: nothing is sent by it. */
 export const LATE_BUDGET_UNKNOWN = 'route-budget-unknown';
+/** The route's requests failed as often as one gap is tried (V1_LATE_REQUEST_ATTEMPTS). */
+export const LATE_ROUTE_FAILED = 'requests-failed';
 
 /**
  * The window known for the late route's model. The table (membrane's limits) holds Anthropic's own API:
@@ -38,6 +40,7 @@ export function lateRouteWindowTokens(
  * The ceiling of one late pass, or null when nothing bounds its route: the agent's context limit is a figure
  * for the agent's own route and model only. For another route it still caps the pass, but does not stand in
  * for a missing one; an explicit ceiling (v1GapReviewCeilingTokens, reviewCeilingTokens) or a known window does.
+ * On the agent's own route it stands for a window that is not known, under a larger reviewCeilingTokens too.
  * Every figure only lowers the ceiling: the late-only one never lifts it over another.
  */
 export function resolveLateCeiling(input: {
@@ -51,7 +54,8 @@ export function resolveLateCeiling(input: {
 }): number | null {
   const { agentRoute, lateCeilingTokens, reviewCeilingTokens, configuredLimitTokens, routeWindowTokens } = input;
   if (lateCeilingTokens === undefined && reviewCeilingTokens === undefined && routeWindowTokens === undefined && !agentRoute) return null;
-  const figures = [lateCeilingTokens, reviewCeilingTokens ?? configuredLimitTokens ?? undefined, routeWindowTokens]
+  const limit = configuredLimitTokens ?? undefined;
+  const figures = [lateCeilingTokens, reviewCeilingTokens ?? limit, routeWindowTokens ?? (agentRoute ? limit : undefined)]
     .filter((figure): figure is number => figure !== undefined);
   return figures.length > 0 ? Math.min(...figures) : null;
 }

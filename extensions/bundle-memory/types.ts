@@ -356,16 +356,16 @@ export interface NativeReviewConfig {
    * agent's (one of the Host's provider names). Neither set: the agent's own provider and model. The Host
    * builds the route with its own adapter classes and the credentials of its environment
    * (the host's provider-route.ts, ModuleFactoryContext.providerRoute). No endpoint can be named here: each provider's endpoint is its own default or
-   * the one the environment gives beside its key. A route that is not there leaves the gaps open and says
-   * why: the agent's own route is never used in its place. Ordinary requests and ordinary Reviews never
-   * use this route.
+   * the one the environment gives beside its key. Where that route cannot be used (it is not there, its
+   * window is not known, or its requests failed as often as one gap is tried, and then for a day) the agent's own
+   * model does the Review, with one notice that says why. Ordinary requests and ordinary Reviews never use this route.
    *
    * Its requests have a ceiling of their own (late-budget.ts): the smallest of v1GapReviewCeilingTokens, the Review
-   * ceiling (reviewCeilingTokens, else the agent's context limit) and the window known for the route's model. Another
-   * route whose window is not known runs only with v1GapReviewCeilingTokens or reviewCeilingTokens set: without either
-   * nothing is sent, the gaps stay pending (code route-budget-unknown, one notice), and they are taken once one is
-   * set. The ceiling is a local bound: set it to a size the route really takes, since a provider may refuse a request
-   * under it.
+   * ceiling (reviewCeilingTokens, else the agent's context limit) and the window known for the route's model; for the
+   * agent's own model, where its window is not known, the agent's context limit. Another route whose window is not
+   * known is used only with v1GapReviewCeilingTokens or reviewCeilingTokens set (code route-budget-unknown, one
+   * notice). The ceiling is a local bound: set it to a size the route really takes, since a provider may refuse a
+   * request under it.
    */
   v1GapReviewModel?: string;
   v1GapReviewProvider?: string;

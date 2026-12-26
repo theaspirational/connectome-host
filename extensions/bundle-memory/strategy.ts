@@ -85,7 +85,7 @@ import type { Membrane, NormalizedMessage, NormalizedRequest, NormalizedResponse
 import { storedBodyDigest, type AnsweredRequestReceipt, type PrivateMainRoundOptions, type PrivateRoundDeferralReason } from '@animalabs/agent-framework';
 import { OPERATION_ID_RE } from './okfy.js';
 import { digest as sha256Text, SHA256_RE } from './digests.js';
-import type { BundleMemoryCoordinator, NativeReviewPassCode, NativeReviewPassStage, ReviewAssemblySource, UnreconciledReviewWrite } from './coordinator.js';
+import type { BundleMemoryCoordinator, LateReviewRoute, NativeReviewPassCode, NativeReviewPassStage, ReviewAssemblySource, UnreconciledReviewWrite } from './coordinator.js';
 import { correctionLabels } from './coordinator.js';
 import { buildAtomicUnits, checkCutAt, getToolResultIds, getToolUseIds, type CutAtBlocker } from './cut-planner.js';
 import { isPrivateAttemptViewSupported } from './host-private-attempts.js';
@@ -111,7 +111,7 @@ import {
   type CompactedPart, type WindowRoom,
 } from './window-compaction.js';
 import {
-  LATE_BUDGET_UNKNOWN, LATE_REVIEW_ASSISTANT_PARTICIPANT, lateFoldComplete, lateRouteWindowTokens, resolveLateCeiling,
+  LATE_BUDGET_UNKNOWN, LATE_REVIEW_ASSISTANT_PARTICIPANT, LATE_ROUTE_FAILED, lateFoldComplete, lateRouteWindowTokens, resolveLateCeiling,
 } from './late-budget.js';
 import type { GapHistory } from './bundle-store.js';
 import { CLOCK_JUMP_MS, gapDueAt, gapFailed, gapHeld, newGapAccount, type V1GapHeld, type V1GapRetryReason } from './gap-retry.js';
@@ -166,7 +166,6 @@ const V1_RECOVERY_SAID: Record<V1RecoveryStanding, string> = {
   'history-unproven': 'the Host cannot show that no earlier pass over it changed a note, so it does not take it',
   'not-closed': 'its Gap Review wrote notes and did not close it, so the Host does not repeat it',
   unaccounted: 'neither a credit nor a recorded gap covers it',
-  'route-unavailable': 'the configured route of the late Review is not available',
 };
 
 /** nativeReview.v1GapReview: the pause after a late Review ends, before the next one starts. */
@@ -183,6 +182,8 @@ const V1_LATE_MAX_TOKENS = 16_384;
 /** nativeReview.v1GapReview: after a late Review's request failed (its route did not answer), the pause before any late Review, and how often one gap is tried by one process. */
 export const V1_LATE_REQUEST_PAUSE_MS = 600_000;
 export const V1_LATE_REQUEST_ATTEMPTS = 3;
+/** How long the agent's own model does the late Reviews after their configured route failed that often, before that route is asked again. */
+export const V1_LATE_ROUTE_REST_MS = 24 * 3_600_000;
 /**
  * nativeReview.v1Handoff, the recovery of a missing Timeline record: how often one stretch is tried in one window, and
  * the pause after its first try, doubled after each further one up to the longest. Both are kept across a restart.
@@ -215,8 +216,7 @@ export type V1RecoveryStanding =
   /** Its gap has no account that shows that no note was changed (gap-retry.ts). */
   | 'history-unproven'
   /** A write with no rows after the gap's anchor, and a Review of rows this Chronicle does not have (a fork back). */
-  | 'history-ahead'
-  | 'route-unavailable';
+  | 'history-ahead';
 export interface V1RecoveryStatus {
   need: 'record' | 'review';
   fromSequence: Sequence;
@@ -1137,8 +1137,9 @@ export class BundleMemoryStrategy implements ContextStrategy {
   private v1LateRequestFailures = new Map<number, number>();
   /** Per gap: late passes of this process that ended on a write refused for a moved base. */
   private v1LateConflicts = new Map<number, number>();
-  /** nativeReview.v1GapReviewProvider / v1GapReviewModel: the configured route was found unavailable; no late Review in this process. */
-  private v1LateRouteOff = false;
+  /** nativeReview.v1GapReviewProvider / v1GapReviewModel: requests of the configured route that failed since a pass by it last ended well, and until when the agent's own model stands in for it. */
+  private v1LateRouteFailures = 0;
+  private v1LateRouteRests = 0;
   private v1LateLast: V1LateReviewStatus['last'] = null;
   /** nativeReview.v1GapReview: the timeline as last read for the late Review, by the number the next entry will take. */
   private v1LateEntriesCache: { next: number; entries: V1TimelineEntry[] } | null = null;
@@ -3000,7 +3001,6 @@ export class BundleMemoryStrategy implements ContextStrategy {
       const refused = gap.refused();
       if (refused) return refused === 'history-ahead' ? 'history-ahead' : 'history-unproven';
     }
-    if (this.v1LateRouteOff) return 'route-unavailable';
     // A long retry goes by the gap's own account, not by the tries of a window.
     if (gap?.long) return gap.dueAt > this.now() ? 'waiting' : 'due';
     const { attempts, notBefore } = this.v1RecoveryAttempt(stretch);
@@ -7544,7 +7544,7 @@ export class BundleMemoryStrategy implements ContextStrategy {
   private v1LateDue(ctx: StrategyContext): V1LateTarget | null {
     const cfg = this.config.nativeReview;
     const background = cfg.v1GapReview === true && cfg.v1Timeline === true;
-    if ((!background && !this.v1Continuous) || this.v1LateRouteOff) return null;
+    if ((!background && !this.v1Continuous) ) return null;
     if (this.activeReviewPromise || this.detached || this.storageFault || !this.store) return null;
     if (this.coordinator.isStopped() || this.coordinator.isHostQuiesced() || this.coordinator.hasUnreconciledWrite()) return null;
     if (this.admissionPressure || !this.coordinator.config.readBeforeWrite.enabled) return null;
@@ -7906,6 +7906,49 @@ export class BundleMemoryStrategy implements ContextStrategy {
   }
 
   /**
+   * Where a late pass goes and what it may be sent (late-budget.ts): the route configured for it, or the agent's own
+   * model where none is configured or that one cannot be used. Null: nothing bounds the agent's own route either.
+   */
+  private v1LateRoute(own: Membrane): {
+    route: Exclude<LateReviewRoute, { kind: 'unavailable' }>; membrane: Membrane; model: string; ceilingTokens: number;
+  } | null {
+    const { v1GapReviewCeilingTokens: lateCeilingTokens, reviewCeilingTokens } = this.config.nativeReview;
+    const over = (route: Exclude<LateReviewRoute, { kind: 'unavailable' }>) => {
+      const { membrane, model } = route.kind === 'own' ? route : { membrane: own, model: this.model };
+      const ceilingTokens = resolveLateCeiling({
+        agentRoute: route.kind === 'agent' || (route.ownAdapter === true && model === this.model),
+        ...(lateCeilingTokens !== undefined ? { lateCeilingTokens } : {}),
+        ...(reviewCeilingTokens !== undefined ? { reviewCeilingTokens } : {}),
+        configuredLimitTokens: this.coordinator.getConfiguredContextLimitTokens(),
+        routeWindowTokens: lateRouteWindowTokens(route, model, knownModelWindowTokens),
+      });
+      return ceilingTokens === null ? null : { route, membrane, model, ceilingTokens };
+    };
+    const configured = this.coordinator.lateReviewRoute();
+    if (configured.kind === 'agent') return over(configured);
+    const code = configured.kind === 'unavailable' ? configured.code
+      : this.v1Waits(this.v1LateRouteRests, V1_LATE_ROUTE_REST_MS) ? LATE_ROUTE_FAILED : null;
+    const by = configured.kind === 'own' && code === null ? over(configured) : null;
+    if (by) return by;
+    this.coordinator.reportLateReviewByAgentModel(configured.provider, code ?? LATE_BUDGET_UNKNOWN);
+    return over({ kind: 'agent' });
+  }
+
+  /**
+   * How a request of the late route ended. True: the configured route has now failed as often as one gap is tried (a
+   * long retry: once), and the agent's own model takes the stretch next.
+   */
+  private v1LateRouteAnswered(route: LateReviewRoute, answered: boolean, long = false): boolean {
+    if (route.kind !== 'own') return false;
+    this.v1LateRouteFailures = answered ? 0 : this.v1LateRouteFailures + 1;
+    if (answered || (!long && this.v1LateRouteFailures < V1_LATE_REQUEST_ATTEMPTS)) return false;
+    this.v1LateRouteRests = this.now() + V1_LATE_ROUTE_REST_MS;
+    // Asked again after that, one failure is enough.
+    this.v1LateRouteFailures = V1_LATE_REQUEST_ATTEMPTS - 1;
+    return true;
+  }
+
+  /**
    * nativeReview.v1GapReview, and the recovery of nativeReview.v1Handoff: one late pass over the stretch v1LateDue
    * names. A stretch that lacks only its record gets that alone (startV1RecordRecovery); a gap gets one late Review,
    * with the complete Timeline record before it (v1Handoff).
@@ -7923,8 +7966,9 @@ export class BundleMemoryStrategy implements ContextStrategy {
    * - Its rounds by the agent's own route still wait at the framework's gate while the resident's provider
    *   request is in flight (AF's auxiliary admission); a round already sent is not touched.
    * - Every request of it, a fold's summary calls included, is measured with its output reserve against the
-   *   ceiling of its own route right before it is sent, and one over it is not sent (late-budget.ts). A route
-   *   nothing bounds gets no request: the gap stays pending, untried, until a figure is configured.
+   *   ceiling of its own route right before it is sent, and one over it is not sent (late-budget.ts).
+   * - It goes by the route configured for it, else by the agent's own model; also where that route cannot be used
+   *   (not there, its window not known, its requests failing).
    * - Its writes meet the resident's own only in OKFy: each carries the digest the pass read as its base,
    *   and OKFy refuses one whose note has moved. Such a pass records nothing and sends that write never
    *   again; the gap is taken again later (V1_LATE_CONFLICT_ATTEMPTS), by a new pass that reads and decides
@@ -7944,35 +7988,16 @@ export class BundleMemoryStrategy implements ContextStrategy {
     if (!target) return;
     const { recovery } = target;
     const startedAt = this.now();
-    // The configured route (v1GapReviewProvider / v1GapReviewModel) is not there: the gap stays open, with
-    // the reason in the status, one log line and one notice. Nothing is sent by the agent's own route, and
-    // this process asks no more (the route is fixed at start).
-    const route = this.coordinator.lateReviewRoute();
-    if (route.kind === 'unavailable') {
-      this.v1LateLast = { gap: target.ordinal ?? null, outcome: 'route-unavailable', code: route.code };
-      this.v1LateRouteOff = true;
-      this.coordinator.reportLateReviewRouteUnavailable(route.provider, route.code);
-      if (recovery) this.v1RecoveryStopped(recovery, 'route-unavailable', route.code);
-      return;
-    }
-    const membrane = route.kind === 'own' ? route.membrane : ctx.membrane;
-    const model = route.kind === 'own' ? route.model : this.model;
-    // What this route may be sent (late-budget.ts), by any late pass: a background Gap Review, and a recovery's Gap
-    // Review or record. Not known: nothing is sent and no attempt is counted, those a recovery saves included; the
-    // stretch stays pending and is looked at again after the pause, so a configured figure is enough to go on.
-    const ceilingTokens = resolveLateCeiling({
-      agentRoute: route.kind === 'agent' || (route.ownAdapter === true && model === this.model),
-      ...(this.config.nativeReview.v1GapReviewCeilingTokens !== undefined ? { lateCeilingTokens: this.config.nativeReview.v1GapReviewCeilingTokens } : {}),
-      ...(this.config.nativeReview.reviewCeilingTokens !== undefined ? { reviewCeilingTokens: this.config.nativeReview.reviewCeilingTokens } : {}),
-      configuredLimitTokens: this.coordinator.getConfiguredContextLimitTokens(),
-      routeWindowTokens: lateRouteWindowTokens(route, model, knownModelWindowTokens),
-    });
-    if (ceilingTokens === null) {
+    // Nothing bounds the agent's own route: nothing is sent and no attempt is counted, those a recovery saves
+    // included; the stretch stays pending and is looked at again after the pause.
+    const by = this.v1LateRoute(ctx.membrane);
+    if (by === null) {
       this.v1LateLast = { gap: target.ordinal ?? null, outcome: 'route-unavailable', code: LATE_BUDGET_UNKNOWN };
       this.v1LateNotBefore = startedAt + V1_LATE_PAUSE_MS;
-      this.coordinator.reportLateReviewBudgetUnknown(route.kind === 'own' ? route.provider : 'the agent\'s provider', LATE_BUDGET_UNKNOWN);
+      this.coordinator.reportLateReviewBudgetUnknown();
       return;
     }
+    const { route, membrane, model, ceilingTokens } = by;
     let entries: V1TimelineEntry[];
     let all: StoredMessage[];
     try {
@@ -8004,7 +8029,8 @@ export class BundleMemoryStrategy implements ContextStrategy {
       return;
     }
     if (target.need === 'record') {
-      return this.startV1RecordRecovery(ctx, target, all, { membrane, model, ceilingTokens, ...(route.kind === 'own' ? { provider: route.provider } : {}) });
+      return this.startV1RecordRecovery(ctx, target, all, { membrane, model, ceilingTokens, ...(route.kind === 'own' ? { provider: route.provider } : {}),
+        answered: (answered) => { this.v1LateRouteAnswered(route, answered); } });
     }
     /** The passes that have recorded this gap and left it open. */
     const parts = this.v1OpenGaps().find((one) => one.throughSequence === target.throughSequence)?.late ?? [];
@@ -8183,6 +8209,7 @@ export class BundleMemoryStrategy implements ContextStrategy {
     };
     const run: Promise<MemoryReviewOutcome | MemoryReviewFailure> = review().then((outcome): MemoryReviewOutcome | MemoryReviewFailure => {
       corrected = outcome.lateCorrection;
+      if (outcome.ok) this.v1LateRouteAnswered(route, true);
       if (!outcome.ok) {
         // Every write of this pass is known not to have landed: the gap can be taken again.
         if (outcome.writeOutcome === undefined && !outcome.lateNotesKept) this.v1LateUnwrote(gap.throughSequence);
@@ -8199,10 +8226,13 @@ export class BundleMemoryStrategy implements ContextStrategy {
           // bundle. Tried again after a longer pause, a bounded number of times by this process. A write
           // that was sent and not confirmed never comes here (the branch above): that stops Memory Review
           // for reconciliation, and nothing is repeated.
-          const failures = (this.v1LateRequestFailures.get(gap.throughSequence) ?? 0) + 1;
+          const instead = this.v1LateRouteAnswered(route, false, target.long);
+          const failures = instead ? 0 : (this.v1LateRequestFailures.get(gap.throughSequence) ?? 0) + 1;
           this.v1LateRequestFailures.set(gap.throughSequence, failures);
           if (!recovery) pause = V1_LATE_REQUEST_PAUSE_MS;
           finish('failed', 'request-failed', failures < V1_LATE_REQUEST_ATTEMPTS);
+          // The agent's own model takes the same long retry.
+          if (instead && target.long && before && !sentNote()) this.v1SaveGapAccount(before);
         }
         else if (outcome.revalidationCode === undefined && outcome.lateFailureCode === V1_LATE_BASE_MOVED) {
           // OKFy refused the first write that would have landed, because the note moved after this pass read
@@ -8469,7 +8499,7 @@ export class BundleMemoryStrategy implements ContextStrategy {
    */
   private async startV1RecordRecovery(
     ctx: StrategyContext, target: V1LateTarget, all: readonly StoredMessage[],
-    route: { membrane: Membrane; model: string; ceilingTokens: number; provider?: string },
+    route: { membrane: Membrane; model: string; ceilingTokens: number; provider?: string; answered: (answered: boolean) => void },
   ): Promise<void> {
     const recovery = target.recovery!;
     const p = this.coordinator.reviewPrompts;
@@ -8534,6 +8564,7 @@ export class BundleMemoryStrategy implements ContextStrategy {
         membrane: route.membrane, model: route.model, system, prompt: promptOver(source.text),
         reader, rows: rows.map((row) => row.sequence), maxTokens: V1_LATE_MAX_TOKENS, signal: abort.signal, prompts: p, gate, fits,
       });
+      if (outcome.ok || outcome.code === 'request-failed') route.answered(outcome.ok);
       if (!outcome.ok) {
         return failed(outcome.code, outcome.withdrawn ? 'none'
           : outcome.code === RECORD_SOURCE_UNREAD || outcome.code === RECORD_OVER_CEILING ? 'all' : 'one');

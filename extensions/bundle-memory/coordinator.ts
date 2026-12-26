@@ -30,6 +30,7 @@ import {
   type ReviewWriteSettlement,
 } from './notices/review-pass-notice.js';
 import { REVIEW_EVIDENCE_INCOMPLETE_KIND, reviewEvidenceText } from './notices/review-evidence-notice.js';
+import { LATE_BUDGET_UNKNOWN, LATE_ROUTE_FAILED } from './late-budget.js';
 import { currentPrivateProviderAttempt } from './host-private-attempts.js';
 import { DEFAULT_REVIEW_PROMPTS, ReviewPrompts } from './review-prompts.js';
 
@@ -129,7 +130,7 @@ export type V1HeldTurn =
  * nativeReview.v1GapReview: where a late Review's request goes.
  * `agent`: nothing was configured, the agent's own Membrane and model.
  * `own`: the route the Host built for v1GapReviewProvider / v1GapReviewModel.
- * `unavailable`: a route was configured and is not there. No late Review runs; nothing stands in for it.
+ * `unavailable`: a route was configured and is not there. The agent's own Membrane and model stand in for it.
  */
 export type LateReviewRoute =
   | { kind: 'agent' }
@@ -343,8 +344,7 @@ export class BundleMemoryCoordinator {
   private timelineReaderFn: (() => V1TimelineReadSource | null) | null = null;
   private handoffWakeTakerFn: ((through: Sequence) => boolean) | null = null;
   private lateRoute: LateReviewRoute | null = null;
-  private lateRouteNoticeSent = false;
-  private lateBudgetNoticeSent = false;
+  private readonly lateRouteNoticesSent = new Set<string>();
 
   constructor(config: ResolvedBundleMemoryConfig) {
     this.config = config;
@@ -709,40 +709,34 @@ export class BundleMemoryCoordinator {
     this.lateRoute = route;
   }
 
-  /**
-   * nativeReview.v1GapReview: where a late Review's request goes. A configured route that nobody bound is
-   * unavailable, never the agent's own.
-   */
+  /** nativeReview.v1GapReview: where a late Review's request goes, as configured. A configured route that nobody bound is unavailable. */
   lateReviewRoute(): LateReviewRoute {
     if (this.lateRoute) return this.lateRoute;
     return resolveLateReviewRoute(this.config.nativeReview, undefined);
   }
 
-  /** One notice per process: the configured route of the late Review is not there, and the gaps stay open. Fixed words and codes only. */
-  reportLateReviewRouteUnavailable(provider: string, code: string): void {
-    if (this.lateRouteNoticeSent) return;
-    this.lateRouteNoticeSent = true;
-    console.warn(`[bundle-memory] v1 late Review is off: its configured route (${provider}) is not available: ${code}. Gaps stay open; the agent's own route is not used in its place.`);
-    this.notify(
-      'bundle-late-review-route-unavailable',
-      this.agentName,
-      `Late Review of timeline gaps is off: its configured route (${provider}) is not available (${code}). The gaps stay open; the agent's own route is not used in its place.`,
-      { provider, code },
-    );
-  }
-
   /**
-   * One notice per process: nothing says how large a request the late Review's route takes, so none is sent. The
-   * gaps stay pending and are looked at again; a restart with the figure set is enough. Fixed words and codes only.
+   * The route configured for Gap Reviews cannot be used (`code`), and the agent's own model does them. One notice per
+   * process and code. Fixed words and codes only.
    */
-  reportLateReviewBudgetUnknown(provider: string, code: string): void {
-    if (this.lateBudgetNoticeSent) return;
-    this.lateBudgetNoticeSent = true;
-    const message = `Late Review of timeline gaps waits: the context window of its route (${provider}) is not known (${code}), and the ` +
-      'agent\'s own limit is not used in its place. Set nativeReview.v1GapReviewCeilingTokens to a size that route accepts. ' +
-      'The gaps, and Timeline records that are missing, stay pending; nothing was sent.';
+  reportLateReviewByAgentModel(provider: string, code: string): void {
+    if (this.lateRouteNoticesSent.has(code)) return;
+    this.lateRouteNoticesSent.add(code);
+    const message = `Gap Reviews go by the agent's own model: the route configured for them (${provider}) cannot be used (${code}).` +
+      (code === LATE_BUDGET_UNKNOWN ? ' Its context window is not known: set nativeReview.v1GapReviewCeilingTokens to a size it accepts.' : '') +
+      (code === LATE_ROUTE_FAILED ? ' It is asked again in a day.' : '');
     console.warn(`[bundle-memory] ${message}`);
     this.notify('bundle-late-review-route-unavailable', this.agentName, message, { provider, code });
+  }
+
+  /** One notice per process: nothing says how large a request the agent's own model takes, so no Gap Review is sent. */
+  reportLateReviewBudgetUnknown(): void {
+    if (this.lateRouteNoticesSent.has('agent')) return;
+    this.lateRouteNoticesSent.add('agent');
+    const message = `Gap Review waits: the agent has no context limit (contextBudgetTokens), and the window of its model is not known (${LATE_BUDGET_UNKNOWN}). ` +
+      'The gaps, and Timeline records that are missing, stay pending; nothing was sent.';
+    console.warn(`[bundle-memory] ${message}`);
+    this.notify('bundle-late-review-route-unavailable', this.agentName, message, { provider: 'agent', code: LATE_BUDGET_UNKNOWN });
   }
 
   bindRolloverPredictor(fn: (() => boolean) | null): void {
