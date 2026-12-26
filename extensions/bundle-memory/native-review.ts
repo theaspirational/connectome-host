@@ -1402,7 +1402,8 @@ export function canonicalJson(value: unknown): string {
  * A local digest of one raw row occurrence as a compile's select read it:
  * id, participant and every content block, opaque reasoning carriers
  * included (hashed, never decoded, quoted or kept). Undefined when the
- * content is not plain JSON.
+ * content is not plain JSON. Not AF's storedBodyDigest: there a field that
+ * is undefined differs from one that is absent, and would pass for an edit.
  */
 export function compileReadDigest(row: {
   readonly id: string;

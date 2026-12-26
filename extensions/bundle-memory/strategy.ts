@@ -609,7 +609,7 @@ function exactKeys(value: object, required: readonly string[], optional: readonl
   return required.every(key => keys.includes(key)) && keys.every(key => required.includes(key) || optional.includes(key));
 }
 
-function isPlainObject(value: unknown): value is Record<string, unknown> {
+export function isPlainObject(value: unknown): value is Record<string, unknown> {
   return !!value && typeof value === 'object' && !Array.isArray(value);
 }
 

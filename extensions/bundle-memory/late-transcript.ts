@@ -137,8 +137,8 @@ const isLowSurrogate = (text: string, index: number): boolean => {
 };
 
 /**
- * A text over `max` characters with its middle left out: what is shown (the form of boundText, which a
- * test holds it to) and the bounds of what is not.
+ * A text over `max` characters with its middle left out: what is shown (the form of the host's logged error
+ * text, logging-error-fields.ts boundText, which a test holds it to) and the bounds of what is not.
  */
 export function cutMiddle(text: string, max: number): { shown: string; from: number; to: number } {
   const marker = ` …[${text.length} of ${text.length} characters omitted]… `.length;
@@ -429,7 +429,7 @@ export function buildLateTranscript(input: LateTranscriptInput): LateTranscript 
   const before = renderLateRows(lateContextRows(input.before, 'before', input.estimateTokens), LATE_CONTEXT_LIMITS, false);
   const after = renderLateRows(lateContextRows(input.after, 'after', input.estimateTokens), LATE_CONTEXT_LIMITS, false);
   const later = input.later.slice(0, LATE_LATER_HANDOFFS).map((entry) =>
-    JSON.stringify({ entry: `h${entry.ordinal}`, from: entry.fromAt, to: entry.throughAt, handoff: boundText(entry.handoff, LATE_LATER_HANDOFF_CHARS) }));
+    JSON.stringify({ entry: `h${entry.ordinal}`, from: entry.fromAt, to: entry.throughAt, handoff: entry.handoff.length > LATE_LATER_HANDOFF_CHARS ? cutMiddle(entry.handoff, LATE_LATER_HANDOFF_CHARS).shown : entry.handoff }));
   let last = 0;
   for (const [stage, limits] of (input.whole ? [LATE_TRANSCRIPT_WHOLE] : LATE_TRANSCRIPT_STAGES).entries()) {
     const { lines, stats, cuts } = renderLateRows(input.rows, limits);
@@ -650,25 +650,4 @@ export class LateSourceReader {
     }
     return refs;
   }
-}
-
-/**
- * `text` cut to at most `max` characters, its middle left out with a marker
- * that states how much (the form of the host's logged error text,
- * logging-error-fields.ts boundText).
- */
-function boundText(text: string, max: number): string {
-  if (text.length <= max) return text;
-  const isLow = (index: number): boolean => {
-    const code = text.charCodeAt(index);
-    return code >= 0xdc00 && code <= 0xdfff;
-  };
-  const marker = ` …[${text.length} of ${text.length} characters omitted]… `.length;
-  const budget = Math.max(0, max - marker);
-  const tail = Math.floor(budget / 4);
-  let headEnd = budget - tail;
-  if (headEnd > 0 && isLow(headEnd)) headEnd--;
-  let tailStart = text.length - tail;
-  if (tailStart < text.length && isLow(tailStart)) tailStart++;
-  return `${text.slice(0, headEnd)} …[${tailStart - headEnd} of ${text.length} characters omitted]… ${text.slice(tailStart)}`;
 }

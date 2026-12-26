@@ -51,7 +51,7 @@ import { isDeepStrictEqual } from 'node:util';
 import type { JsStore } from '@animalabs/chronicle';
 import { digest, GIT_ID_RE, SHA256_RE } from './digests.js';
 import { BundleGitError, inventoryDifference, MEMORY_LEDGER, strayCoreFiles, type BundleStore, type CoreFileBytes } from './bundle-store.js';
-import { memoryStateId, readStoredMemoryState, storedStateFault } from './strategy.js';
+import { isPlainObject as isObject, memoryStateId, readStoredMemoryState, storedStateFault } from './strategy.js';
 import type { BundleGenerationRecord, PendingGeneration, PersistedBundleStrategyState } from './types.js';
 
 /** What the caller already holds as confirmed (interface, points 1 and 2). */
@@ -171,7 +171,6 @@ function stop<S extends keyof typeof TEXT>(status: S, code: keyof (typeof TEXT)[
 const NOTE_RE = /^notes(?:\/[a-z0-9][a-z0-9_-]*)+$/;
 /** How many core versions back a generation that records no commit is looked for. */
 const MAX_CORE_VERSIONS = 256;
-const isObject = (v: unknown): v is Record<string, unknown> => !!v && typeof v === 'object' && !Array.isArray(v);
 const isMissing = (path: string): boolean => lstatSync(path, { throwIfNoEntry: false }) === undefined;
 
 /**
