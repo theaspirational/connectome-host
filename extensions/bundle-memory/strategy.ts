@@ -1568,8 +1568,8 @@ export class BundleMemoryStrategy implements ContextStrategy {
     const confirmedEffects: PersistedV1ConfirmedEffects | undefined = saved.confirmedEffects
       ? { ...saved.confirmedEffects }
       : undefined;
-    // The window moved already and kept turns through B (v1CarriedThrough): its first start decides, and nothing is moved again.
-    const moved = saved.moveThrough === undefined && saved.boundary !== null && (this.state.v1CarriedThrough ?? -1) >= saved.boundary;
+    // The window moved past B already, or opened with turns through B (v1CarriedThrough): its first start decides, and nothing is moved again.
+    const moved = saved.moveThrough === undefined && saved.boundary !== null && this.v1OpensAt() > saved.boundary;
     this.admissionPressure = {
       actual: saved.actualTokens, cap: saved.capTokens, limit: saved.limitTokens, attempts: saved.attempts,
       boundary: saved.boundary, startedAt: saved.startedAt,
@@ -1878,6 +1878,10 @@ export class BundleMemoryStrategy implements ContextStrategy {
     } else if (this.coordinator.isOrdinaryTurnsPaused()) {
       return { ok: false };
     }
+    // A Review credited this window and the next one can open: the next ordinary start opens it. Another Review
+    // of it would read the same window again, hold that start, and take the place of the record it opens with.
+    if (!forced && this.v1Auto && this.v1WindowBoundary !== null && !this.admissionPressureStands() && usableBudget !== null &&
+        this.v1NextWindowStart(ctx.messageStore, activeMessages, usableBudget) !== null) return { ok: false };
     const creditLimit = this.v1CreditLimit();
     const { reviewableMessages, maxSafeSequence } = findReviewableFrontier(
       activeMessages,
@@ -2380,6 +2384,14 @@ export class BundleMemoryStrategy implements ContextStrategy {
       }
     }
     return units[last]!.endSeq;
+  }
+
+  /**
+   * v1CarryTurnsPercent: a boundary among the turns the window kept is their end. AF's own row after the last reply
+   * (its delivery receipt) is one of them, and the Timeline record that covers them ends there.
+   */
+  private v1PastKept(boundary: Sequence | null): Sequence | null {
+    return boundary === null ? null : Math.max(boundary, this.state.v1CarriedThrough ?? boundary);
   }
 
   /** The episode cannot move the window: the turn stays held, and the specific reason is reported once. */
@@ -4617,7 +4629,7 @@ export class BundleMemoryStrategy implements ContextStrategy {
           // window kept though a Review credited them (v1CarriedThrough) go
           // first: past them the window moves without another Review.
           episode.settled = undefined;
-          episode.boundary = this.v1HeldBoundary();
+          episode.boundary = this.v1PastKept(this.v1HeldBoundary());
           if (episode.boundary !== null && episode.boundary <= this.state.reviewedThroughSequence &&
               this.state.v1CarriedThrough === undefined) episode.boundary = null;
         }
@@ -4628,7 +4640,7 @@ export class BundleMemoryStrategy implements ContextStrategy {
       return;
     }
     this.admissionPressure = {
-      actual, cap, limit, attempts: 0, boundary: this.v1HeldBoundary(), startedAt: new Date(this.now()).toISOString(),
+      actual, cap, limit, attempts: 0, boundary: this.v1PastKept(this.v1HeldBoundary()), startedAt: new Date(this.now()).toISOString(),
       recompile: false, reheld: false, recovering: false, parkedHere: true, ...(basis ? { basis } : {}),
       confirmedEffects: { creditedPasses: 0, notesCreated: 0, notesUpdated: 0, coreCreated: 0, coreUpdated: 0 },
     };
@@ -6676,6 +6688,12 @@ export class BundleMemoryStrategy implements ContextStrategy {
       withdrawn: true,
     };
 
+    // v1Snapshot: a turn held for room waits for the pass, but no longer than a pass may hold one (v1HoldTimeoutMs).
+    // Asked before each round and read, not before the writes of a plan already decided. The held turn's own
+    // recovery then takes the window through B.
+    const heldTooLong = (): boolean => native?.snapshot === true && this.admissionPressure !== null &&
+      this.now() - Date.parse(this.admissionPressure.startedAt) >= (this.config.nativeReview.v1HoldTimeoutMs ?? DEFAULT_V1_HOLD_TIMEOUT_MS);
+
     // Ordinary priority for the native pass. Checked before every new effect
     // the pass would start: each further model round, each private read call,
     // dispatching each write of a plan, and crediting a no-write outcome. An ordinary turn
@@ -6772,7 +6790,10 @@ export class BundleMemoryStrategy implements ContextStrategy {
       writeOrigin: { trigger, ...(sourceFirst !== null ? { fromSequence: sourceFirst } : {}) },
       ...(this.config.nativeReview.v1TimelineFiles && !this.v1TimelineOff ? { timelineFile: { session: this.v1TimelineSession(), branch: this.branch ?? '' } } : {}),
       ...(this.config.nativeReview.v1IdleReview?.fold === true ? { idleScan: this.idleScanSink() } : {}),
-      revalidateBeforeRead: (maxSeq, digest) => revalidateNewEffect(maxSeq, digest),
+      revalidateBeforeRead: (maxSeq, digest) => heldTooLong()
+        ? { ok: false, reason: 'Native Memory Review withdrawn: a held turn has waited for it as long as a pass may hold one',
+            code: 'hold-ended', withdrawn: true }
+        : revalidateNewEffect(maxSeq, digest),
       ...(native ? {
         native,
         writeJournal: { save: (journal: ReviewWriteJournal | null) => this.saveReviewWriteJournal(withSource(journal)) },
