@@ -12263,12 +12263,35 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
         updates: [{ path: TOPIC, mode: 'update', baseSha256: digest(h.review.noteBody(TOPIC)), content: carried(opts.link) }],
         folded: opts.folded ?? [TL],
       });
-      const opening = (h: H) => JSON.stringify(reviewRequests(h)[0]!.messages);
-      const allSent = (h: H) => JSON.stringify(reviewRequests(h).map((r) => r.messages));
-      /** Join the pass already in flight during its first round; await its result only after answering. */
+      // An Idle Review is two passes (bundle-memory-idle-two-steps.test.ts). These tests are about the second: step 1 records
+      // the stretch and leaves nothing for notes, and `replies` answer step 2.
+      const recorded = json({ action: 'no_change', summary: 'Recorded.', candidates: [], handoff: NOTE, idle_work: false });
+      const tidy = (h: H, clock: { now: number }, ...replies: CompleteReply[]) => pass(h, clock, recorded, ...replies);
+      const tidyRequests = (h: H) => reviewRequests(h).filter((r) => JSON.stringify(r.messages).includes('This is step 2 of an Idle Review'));
+      /** How each step 2 ended. */
+      const tidiedOf = (h: H) => {
+        const outcomes: string[] = [];
+        const inner = h.strategy as unknown as { runV1Tidy(...args: unknown[]): Promise<{ ok: boolean }> };
+        const run = inner.runV1Tidy.bind(h.strategy);
+        inner.runV1Tidy = async (...args) => {
+          const outcome = await run(...args);
+          outcomes.push(outcome.ok ? 'tidied' : 'failed');
+          return outcome;
+        };
+        return outcomes;
+      };
+      const onDisk = (h: H, id: string, text: string) => {
+        mkdirSync(join(h.dir, 'bundle', dirname(id)), { recursive: true });
+        writeFileSync(join(h.dir, 'bundle', `${id}.md`), text);
+      };
+      /** The writes of step 2: those after the page of step 1. */
+      const tidyWrites = (h: H) => h.review.calls.filter((c) => c.op === 'write').map((c) => c.arg).slice(1);
+      const opening = (h: H) => JSON.stringify(tidyRequests(h)[0]?.messages ?? null);
+      const allSent = (h: H) => JSON.stringify(tidyRequests(h).map((r) => r.messages));
+      /** Join step 2 in flight during its first round; await its result only after answering. */
       async function foldOutcome(h: H, clock: { now: number }, first: CompleteReply, ...rest: CompleteReply[]) {
         let running: ReturnType<typeof h.strategy.triggerMemoryReview> | undefined;
-        await pass(h, clock, (req) => {
+        await tidy(h, clock, (req) => {
           running = h.strategy.triggerMemoryReview();
           return first(req);
         }, ...rest);
@@ -12279,7 +12302,10 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
         const { h, clock } = await timelineHarness(extra);
         h.review.seed(TL, TL_TEXT);
         h.review.seed(TOPIC, TOPIC_TEXT);
-        const outcomes = outcomesOf(h);
+        // The record is open work of the task list, by the listing and the file on disk.
+        onDisk(h, TL, TL_TEXT);
+        h.review.memory.list = async () => ({ concepts: [{ id: TL, title: 'Meeting day' }] });
+        const outcomes = tidiedOf(h);
         await realWake(h, 'ONE: ' + prose(31_000));
         return { h, clock, outcomes };
       }
@@ -12302,6 +12328,8 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
         const nothing = (more: Record<string, unknown> = {}) => json({ action: 'no_change', summary: 'Nothing new.', candidates: [], ...more });
         const WHY = 'The owner is editing the tide records today.';
 
+        const log = console.log;
+        afterEach(() => { console.log = log; });
         /** `whole`: the store publishes a plan whole or not at all (staged here, applied only by publish). */
         async function splitScene(whole = true, fail?: 'step' | 'publish') {
           // Both halves of the split fit; the page as it is does not.
@@ -12317,6 +12345,7 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
           const show = h.review.memory.show.bind(h.review.memory);
           h.review.memory.show = async (id, o) => (id === TIDES ? { id, exists: false, truncated: false } : show(id, o));
           const published: string[][] = [];
+          let step1 = true;
           if (whole) {
             h.review.memory.publications = {} as never;
             h.review.memory.openPlan = async (planId) => {
@@ -12326,51 +12355,49 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
                 core: [{ path: 'core/standing.md', sha256: digest(core), content: core }],
                 version: (id) => (staged.has(id) ? digest(staged.get(id)!) : undefined),
                 write: async (id, content, _base, _evidence, operationId) => {
-                  if (fail === 'step' && staged.size === 1) throw new OkfyWriteRefusedError(operationId, 'synthetic refusal of a later step');
+                  if (fail === 'step' && !step1 && staged.size === 1) throw new OkfyWriteRefusedError(operationId, 'synthetic refusal of a later step');
                   staged.set(id, content);
                   return true;
                 },
                 publish: async (authorize) => {
-                  if (fail === 'publish' || !authorize()) throw new OkfyWriteRefusedError(planId, 'synthetic refusal to publish');
+                  if ((fail === 'publish' && !step1) || !authorize()) throw new OkfyWriteRefusedError(planId, 'synthetic refusal to publish');
                   for (const [id, content] of staged) h.review.seed(id, content);
-                  published.push([...staged.keys()]);
+                  if (!step1) published.push([...staged.keys()]);
+                  step1 = false;
                   return { commit: 'e'.repeat(40) };
                 },
                 discard: async () => {},
               } as Partial<ReviewWritePlan> as ReviewWritePlan;
             };
           }
-          const written: Array<[string, string]> = [];
-          const write = h.review.memory.write.bind(h.review.memory);
-          h.review.memory.write = (id, content, ...rest) => { written.push([id, content]); return write(id, content, ...rest); };
-          /** The pass's own timeline record, from whichever way the store wrote it. */
-          const record = () => written.concat(published.flat().map((id) => [id, h.review.noteBody(id)] as [string, string]))
-            .filter(([id]) => id.startsWith('notes/timeline/') && id !== TL).map(([, content]) => content).join('\n');
-          return { ...s, published, record };
+          /** What the Host said in its log. */
+          const said: string[] = [];
+          console.log = (...args: unknown[]) => { said.push(args.join(' ')); log(...args); };
+          return { ...s, published, said };
         }
 
         // Each split refusal is a cause of its own within the pass's two corrections; the plan is published once.
         test('an unsafe split, then no split and no reason: both are corrected, and the split is published once; the same refusal twice ends the pass', async () => {
           const unsafe = split(kept, tides(MOVED.slice(1)));
           const twice = await splitScene();
-          await pass(twice.h, twice.clock, look, unsafe, nothing(), split());
-          expect(twice.outcomes).toEqual(['credited']);
+          await tidy(twice.h, twice.clock, look, unsafe, nothing(), split());
+          expect(twice.outcomes).toEqual(['tidied']);
           expect(twice.published).toHaveLength(1);
           expect(twice.published[0]!.slice(0, 2)).toEqual([PAGE, TIDES]);
           expect(twice.h.review.noteBody(TIDES)).toBe(tides());
           await twice.h.fw.stop();
 
           const again = await splitScene();
-          await pass(again.h, again.clock, look, unsafe, unsafe, split());
-          expect(again.outcomes).not.toContain('credited');
+          await tidy(again.h, again.clock, look, unsafe, unsafe, split());
+          expect(again.outcomes).not.toContain('tidied');
           expect(again.published).toEqual([]);
           expect(again.h.review.noteBody(PAGE)).toBe(BEFORE);
         }, 30_000);
 
         test('the task list names the page; a split that keeps every line and link is published as one plan', async () => {
           const { h, clock, outcomes, published } = await splitScene();
-          await pass(h, clock, look, split());
-          expect(outcomes).toEqual(['credited']);
+          await tidy(h, clock, look, split());
+          expect(outcomes).toEqual(['tidied']);
           expect(opening(h)).toContain(`- ${PAGE}: ${Buffer.byteLength(BEFORE)} bytes`);
           expect(opening(h)).toContain('split_skipped');
           expect(opening(h)).toContain('1 to 300 characters');
@@ -12380,12 +12407,12 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
           expect([h.review.noteBody(PAGE), h.review.noteBody(TIDES)]).toEqual([kept, tides()]);
         }, 60_000);
 
-        test('no_change without a reason is corrected once; a reason that names the page ends the pass and is recorded', async () => {
-          const { h, clock, outcomes, record } = await splitScene();
-          await pass(h, clock, look, nothing(), nothing({ split_skipped: { page: PAGE, reason: WHY } }));
-          expect(outcomes).toEqual(['credited']);
+        test('no_change without a reason is corrected once; a reason that names the page ends the pass and is logged', async () => {
+          const { h, clock, outcomes, said } = await splitScene();
+          await tidy(h, clock, look, nothing(), nothing({ split_skipped: { page: PAGE, reason: WHY } }));
+          expect(outcomes).toEqual(['tidied']);
           expect(allSent(h)).toContain('splits none of the oversized pages');
-          expect(record()).toContain(`Not split: ${PAGE}: ${WHY}`);
+          expect(said.join('\n')).toContain(`Not split: ${PAGE}: ${WHY}`);
           expect(h.review.noteBody(PAGE)).toBe(BEFORE);
         }, 60_000);
 
@@ -12401,8 +12428,8 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
         ] as Array<[string, CompleteReply]>) {
           test(`${label}: refused after one correction, nothing written or credited`, async () => {
             const { h, clock, outcomes, published } = await splitScene();
-            await pass(h, clock, look, reply, reply);
-            expect(outcomes).not.toContain('credited');
+            await tidy(h, clock, look, reply, reply);
+            expect(outcomes).not.toContain('tidied');
             expect(published).toEqual([]);
             expect(h.review.noteBody(PAGE)).toBe(BEFORE);
           }, 60_000);
@@ -12412,24 +12439,24 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
           test(`a reason of ${length} characters is ${credited ? 'accepted' : 'no reason'}`, async () => {
             const { h, clock, outcomes, published } = await splitScene();
             const reply = nothing({ split_skipped: { page: PAGE, reason: 'x'.repeat(length) } });
-            await pass(h, clock, look, reply, reply);
-            expect(outcomes.includes('credited')).toBe(credited);
+            await tidy(h, clock, look, reply, reply);
+            expect(outcomes.includes('tidied')).toBe(credited);
             expect(published.flat()).not.toContain(PAGE);
           }, 60_000);
         }
 
         test('a split into another folder would break relative references: refused, then skipped with the reason', async () => {
-          const { h, clock, outcomes, published, record } = await splitScene();
+          const { h, clock, outcomes, published, said } = await splitScene();
           const far = 'notes/places/tides';
           const show = h.review.memory.show.bind(h.review.memory);
           h.review.memory.show = async (id, o) => (id === far ? { id, exists: false, truncated: false } : show(id, o));
           const away = json({ action: 'plan', summary: 'Split the harbor page', candidates: ['harbor'],
             updates: [{ path: PAGE, mode: 'update', baseSha256: digest(BEFORE), content: kept.replace('harbor-tides', 'places/tides') },
               { path: far, mode: 'create', baseSha256: 'absent', content: tides() }] });
-          await pass(h, clock, look, away, nothing({ split_skipped: { page: PAGE, reason: WHY } }));
-          expect(outcomes).toEqual(['credited']);
+          await tidy(h, clock, look, away, nothing({ split_skipped: { page: PAGE, reason: WHY } }));
+          expect(outcomes).toEqual(['tidied']);
           expect(allSent(h)).toContain('another folder');
-          expect(record()).toContain(`Not split: ${PAGE}: ${WHY}`);
+          expect(said.join('\n')).toContain(`Not split: ${PAGE}: ${WHY}`);
           expect(published.flat().filter((id) => !id.startsWith('notes/timeline/'))).toEqual([]);
           expect(h.review.noteBody(PAGE)).toBe(BEFORE);
         }, 60_000);
@@ -12446,8 +12473,8 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
             const reply = json({ action: 'plan', summary: 'Split the harbor page', candidates: ['harbor'],
               updates: [{ path: PAGE, mode: 'update', baseSha256: digest(BEFORE), content: kept },
                 { path: TIDES, mode: 'update', baseSha256: digest(had), content: tides(['An older fact.', ...MOVED]) }] });
-            await pass(h, clock, both, reply, reply);
-            expect(outcomes).not.toContain('credited');
+            await tidy(h, clock, both, reply, reply);
+            expect(outcomes).not.toContain('tidied');
             expect(allSent(h)).toContain('frontmatter');
             expect(published).toEqual([]);
             expect(h.review.noteBody(PAGE)).toBe(BEFORE);
@@ -12467,8 +12494,8 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
           const reply = json({ action: 'plan', summary: 'Split the harbor page', candidates: ['harbor'],
             updates: [{ path: PAGE, mode: 'update', baseSha256: digest(BEFORE), content: kept },
               { path: TIDES, mode: 'update', baseSha256: digest(tides()), content: tides() }] });
-          await pass(h, clock, both, reply, reply);
-          expect(outcomes).not.toContain('credited');
+          await tidy(h, clock, both, reply, reply);
+          expect(outcomes).not.toContain('tidied');
           expect(published).toEqual([]);
           expect(h.review.noteBody(PAGE)).toBe(BEFORE);
         }, 60_000);
@@ -12476,25 +12503,28 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
         for (const fail of ['step', 'publish'] as const) {
           test(`a split interrupted at the ${fail} publishes nothing of it`, async () => {
             const { h, clock, outcomes, published } = await splitScene(true, fail);
-            await pass(h, clock, look, split(), nothing({ split_skipped: { page: PAGE, reason: WHY } }));
-            expect(outcomes).not.toContain('credited');
+            await tidy(h, clock, look, split(), nothing({ split_skipped: { page: PAGE, reason: WHY } }));
+            expect(outcomes).not.toContain('tidied');
             expect(published).toEqual([]);
             expect(h.review.noteBody(PAGE)).toBe(BEFORE);
           }, 60_000);
         }
 
-        test('a store without whole-plan publication: the split is refused and the Host records why', async () => {
-          const { h, clock, outcomes, record } = await splitScene(false);
-          await pass(h, clock, look, split(), nothing());
-          expect(outcomes).toEqual(['credited']);
+        test('a store without whole-plan publication: the split is refused and the Host says why', async () => {
+          const { h, clock, outcomes, said } = await splitScene(false);
+          // An oversized page that cannot be split is no work of its own: an open record is what step 2 is started for.
+          const { concepts } = await h.review.memory.list!();
+          h.review.memory.list = async () => ({ concepts: [...concepts, { id: TL, title: 'Meeting day' }] });
+          await tidy(h, clock, look, split(), nothing());
+          expect(outcomes).toEqual(['tidied']);
           expect(opening(h)).toContain('cannot publish a split');
           expect(h.review.calls.filter((c) => c.op === 'write').map((c) => c.arg)).not.toContain(PAGE);
           expect(h.review.noteBody(PAGE)).toBe(BEFORE);
-          expect(record()).toContain('Oversized notes not split (1 listed): whole-plan publication');
+          expect(said.join('\n')).toContain('Oversized notes not split (1 listed): whole-plan publication');
         }, 60_000);
       });
 
-      test('a plan folds a timeline page it read in full and carried into a topic page: the topic first, then the page with only "folded: true" changed, then the pass\'s own page; journaled, counted and recorded', async () => {
+      test('a plan folds a timeline page it read in full and carried into a topic page: the topic first, then the page with only "folded: true" changed; journaled', async () => {
         const { h, clock, outcomes } = await foldScene();
         const contents = new Map<string, string>();
         const journals: Array<{ id: string; journal: unknown; state: unknown; sequence: number }> = [];
@@ -12505,15 +12535,14 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
           contents.set(id, content);
           return write(id, content, ...rest);
         };
-        await pass(h, clock, lookup, foldPlan(h));
-        expect(outcomes).toEqual(['credited']);
+        await tidy(h, clock, lookup, foldPlan(h));
+        expect(outcomes).toEqual(['tidied']);
         expect(opening(h)).toContain(FOLD_LINE);
-        // No listing in this store: no task list, and the pass runs as usual.
-        expect(opening(h)).not.toContain(TASKS_LINE);
+        expect(opening(h)).toContain(TASKS_LINE);
         const writes = h.review.calls.filter((c) => c.op === 'write').map((c) => c.arg);
         expect(writes).toHaveLength(3);
-        expect(writes.slice(0, 2)).toEqual([TOPIC, TL]);
-        expect(writes[2]).toMatch(/^notes\/timeline\/\d{4}-\d{2}\/\d{8}t\d{6}z-to-\d{8}t\d{6}z-idle-[0-9a-f]{12}$/);
+        expect(tidyWrites(h)).toEqual([TOPIC, TL]);
+        expect(writes[0]).toMatch(/^notes\/timeline\/\d{4}-\d{2}\/\d{8}t\d{6}z-to-\d{8}t\d{6}z-idle-[0-9a-f]{12}$/);
         const folded = TL_TEXT.replace('folded: false', 'folded: true');
         expect(contents.get(TL)).toBe(folded);
         expect(h.review.noteBody(TL)).toBe(folded);
@@ -12523,18 +12552,11 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
         const before = journals.find((j) => j.id === TL)!;
         const ops = (before.journal as { ops: Array<Record<string, unknown>> }).ops;
         expect(ops.map((op) => [op.conceptId, op.mode, op.status])).toEqual([
-          [TOPIC, 'update', 'confirmed'], [TL, 'fold', 'in-flight'], [writes[2], 'create', 'planned']]);
+          [TOPIC, 'update', 'confirmed'], [TL, 'fold', 'in-flight']]);
         expect(ops[1]).toMatchObject({ baseSha256: digest(TL_TEXT), requestSha256: digest(folded) });
         expect(readReviewWriteJournal(before.journal, before.state as never, before.sequence).ok).toBe(true);
-        // The notice counts it apart from the notes writes; the timeline entry lists it with its mode.
-        const finished = h.notices.filter((n) => n.kind === 'bundle-native-review-finished');
-        expect(finished.map((n) => n.data)).toEqual([expect.objectContaining({ notesUpdated: 1, timelineFolded: 1 })]);
-        expect(finished[0]!.message).toContain('1 timeline entry folded');
-        expect((h.strategy.getV1Timeline()[0] as V1TimelineCredited).writes.map((w) => [w.path, w.mode]))
-          .toEqual([[TOPIC, 'update'], [TL, 'fold'], [writes[2], 'create']]);
-        // The timeline read names it beside the notes writes, as it names a move or a delete.
-        const read = readV1Timeline({ entries: h.strategy.getV1Timeline(), paused: null }, { from: '2000-01-01', to: '2100-01-01' });
-        expect(read.ok && read.text).toContain(`${TL} (fold, commit `);
+        // The timeline entry is step 1's: its own page.
+        expect((h.strategy.getV1Timeline()[0] as V1TimelineCredited).writes.map((w) => [w.path, w.mode])).toEqual([[writes[0], 'create']]);
       }, 60_000);
 
       for (const [label, arrange, plan] of [
@@ -12550,12 +12572,11 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
           // The corrected plan carries the topic page and no fold.
           const fixed = (h: H) => json({ action: 'plan', summary: 'Moved the meeting day', candidates: ['meetings'],
             updates: [{ path: TOPIC, mode: 'update', baseSha256: digest(h.review.noteBody(TOPIC)), content: carried() }] });
-          await pass(h, clock, lookup, plan(h), (req) => { corrected = h.review.calls.filter((c) => c.op === 'write').length; return fixed(h)(req); });
+          await tidy(h, clock, lookup, plan(h), (req) => { corrected = h.review.calls.filter((c) => c.op === 'write').length; return fixed(h)(req); });
           expect(allSent(h)).toContain('Your last reply could not be used: \\"folded\\" lists notes/timeline/');
-          expect(corrected).toBe(0);
-          expect(outcomes).toEqual(['credited']);
-          expect(h.review.calls.filter((c) => c.op === 'write').map((c) => c.arg).slice(0, 1)).toEqual([TOPIC]);
-          expect(h.review.calls.filter((c) => c.op === 'write').map((c) => c.arg)).not.toContain(TL);
+          expect(corrected).toBe(1);
+          expect(outcomes).toEqual(['tidied']);
+          expect(tidyWrites(h)).toEqual([TOPIC]);
           expect(h.review.noteBody(TL)).toBe(tlBefore);
         }, 60_000);
       }
@@ -12573,42 +12594,20 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
           return { commit, sha256: digest(content) };
         };
         const outcome = await foldOutcome(h, clock, lookup, foldPlan(h));
-        expect(outcomes).not.toContain('credited');
+        expect(outcomes).not.toContain('tidied');
         expect(outcome).toMatchObject({ ok: false });
         expect(outcome).not.toHaveProperty('idleFolds');
         expect(h.review.calls.filter((c) => c.op === 'write' && c.arg === TL)).toHaveLength(1);
         const hold = h.strategy.getReviewWriteHold()!;
         expect(hold.ops.map((op) => [op.conceptId, op.mode, op.status])).toEqual([
-          [TOPIC, 'update', 'confirmed'], [TL, 'fold', 'uncertain'], [expect.stringMatching(/^notes\/timeline\//), 'create', 'planned']]);
+          [TOPIC, 'update', 'confirmed'], [TL, 'fold', 'uncertain']]);
         expect(h.coordinator.hasUnreconciledWrite()).toBe(true);
         const result = await h.strategy.reconcileReviewWriteHold(bindingOf(h));
         expect(result.resolved).toBe(true);
         expect(result.ops.map((op) => [op.conceptId, op.recorded, op.outcome])).toEqual([
-          [TOPIC, 'confirmed', 'landed'], [TL, 'uncertain', 'landed'], [expect.stringMatching(/^notes\/timeline\//), 'planned', 'not-landed']]);
+          [TOPIC, 'confirmed', 'landed'], [TL, 'uncertain', 'landed']]);
         expect(readFileSync(join(h.dir, 'bundle', TL + '.md'), 'utf8')).toBe(TL_TEXT.replace('folded: false', 'folded: true'));
       }, 60_000);
-
-      test('a no_change pass writes its own record already folded; a plan\'s own record is left for a later idle pass', async () => {
-        const { h, clock, outcomes } = await foldScene();
-        // Every write in order (two stretches stored within one second share a page name in this stand).
-        const writes: Array<[string, string]> = [];
-        const write = h.review.memory.write.bind(h.review.memory);
-        h.review.memory.write = (id, content, ...rest) => { writes.push([id, content]); return write(id, content, ...rest); };
-        const own = () => writes.filter(([id]) => id.startsWith('notes/timeline/') && id !== TL).map(([, content]) => content);
-        // A no_change, even one whose record has a "For core:" line: an idle pass leaves nothing for Idle to weigh.
-        await pass(h, clock, json({ action: 'no_change', summary: 'Nothing durable.', candidates: [],
-          handoff: 'Decided: nothing.\nFor core: Ada said "always book Pier Seven".' }));
-        expect(outcomes).toEqual(['credited']);
-        expect(own()).toHaveLength(1);
-        expect(timelineFoldState(own()[0]!)).toBe('folded');
-        expect(own()[0]).not.toContain('folded: false');
-        // A plan: its own record stays unfolded.
-        await realWake(h, 'TWO: ' + prose(31_000));
-        await pass(h, clock, lookup, foldPlan(h));
-        expect(outcomes).toEqual(['credited', 'credited']);
-        expect(own()).toHaveLength(2);
-        expect(timelineFoldState(own()[1]!)).toBe('unfolded');
-      }, 90_000);
 
       test('a plan that also writes core folds last, after the core write: a pass that stops at the core write leaves the record unfolded', async () => {
         const CORE = 'core/standing';
@@ -12636,31 +12635,30 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
             ],
             folded: [TL],
           });
-          await pass(s.h, s.clock, json({ action: 'lookup', candidates: ['meetings'], queries: [{ text: 'meetings' }], shows: [TL, TOPIC, CORE] }), plan);
+          await tidy(s.h, s.clock, json({ action: 'lookup', candidates: ['meetings'], queries: [{ text: 'meetings' }], shows: [TL, TOPIC, CORE] }), plan);
           return s;
         };
         const tlOnDisk = (h: H) => readFileSync(join(h.dir, 'bundle', TL + '.md'), 'utf8');
 
-        // Every write acknowledged: the topic page, the core page, then the fold, then the pass's own page.
+        // Every write acknowledged: the page of step 1, then the topic page, the core page and the fold.
         const whole = await scene();
-        expect(whole.outcomes).toEqual(['credited']);
+        expect(whole.outcomes).toEqual(['tidied']);
         const writes = whole.h.review.calls.filter((c) => c.op === 'write').map((c) => c.arg);
-        expect(writes.slice(0, 3)).toEqual([TOPIC, CORE, TL]);
-        expect(writes[3]).toMatch(/^notes\/timeline\/\d{4}-\d{2}\/\d{8}t\d{6}z-to-\d{8}t\d{6}z-idle-[0-9a-f]{12}$/);
+        expect(tidyWrites(whole.h)).toEqual([TOPIC, CORE, TL]);
+        expect(writes[0]).toMatch(/^notes\/timeline\/\d{4}-\d{2}\/\d{8}t\d{6}z-to-\d{8}t\d{6}z-idle-[0-9a-f]{12}$/);
         expect(tlOnDisk(whole.h)).toBe(TL_TEXT.replace('folded: false', 'folded: true'));
 
         // The core write's acknowledgement lost: the pass stops there, the fold was never sent, the record stays unfolded.
         const stopped = await scene(CORE);
-        expect(stopped.outcomes).not.toContain('credited');
-        expect(stopped.h.review.calls.filter((c) => c.op === 'write').map((c) => c.arg)).toEqual([TOPIC, CORE]);
+        expect(stopped.outcomes).not.toContain('tidied');
+        expect(tidyWrites(stopped.h)).toEqual([TOPIC, CORE]);
         expect(stopped.h.strategy.getReviewWriteHold()!.ops.map((op) => [op.conceptId, op.mode, op.status])).toEqual([
-          [TOPIC, 'update', 'confirmed'], [CORE, 'update', 'uncertain'], [TL, 'fold', 'planned'],
-          [expect.stringMatching(/^notes\/timeline\//), 'create', 'planned']]);
+          [TOPIC, 'update', 'confirmed'], [CORE, 'update', 'uncertain'], [TL, 'fold', 'planned']]);
         expect(tlOnDisk(stopped.h)).toBe(TL_TEXT);
         const result = await stopped.h.strategy.reconcileReviewWriteHold(bindingOf(stopped.h));
         expect(result.resolved).toBe(true);
         expect(result.ops.map((op) => [op.conceptId, op.outcome])).toEqual([
-          [TOPIC, 'landed'], [CORE, 'landed'], [TL, 'not-landed'], [expect.stringMatching(/^notes\/timeline\//), 'not-landed']]);
+          [TOPIC, 'landed'], [CORE, 'landed'], [TL, 'not-landed']]);
         expect(timelineFoldState(tlOnDisk(stopped.h))).toBe('unfolded');
       }, 90_000);
 
@@ -12699,9 +12697,9 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
           ],
           folded: [TL],
         });
-        await pass(h, clock, json({ action: 'lookup', candidates: ['meetings'], queries: [{ text: 'meetings' }], shows: [TL, TOPIC, OLD, NEW] }), plan);
-        expect(outcomes).toEqual(['credited']);
-        expect(h.review.calls.filter((c) => c.op === 'write' || c.op === 'move').map((c) => c.arg).slice(0, 3)).toEqual([TOPIC, OLD, TL]);
+        await tidy(h, clock, json({ action: 'lookup', candidates: ['meetings'], queries: [{ text: 'meetings' }], shows: [TL, TOPIC, OLD, NEW] }), plan);
+        expect(outcomes).toEqual(['tidied']);
+        expect(h.review.calls.filter((c) => c.op === 'write' || c.op === 'move').map((c) => c.arg).slice(1)).toEqual([TOPIC, OLD, TL]);
         const rewritten = linked.replace(`/${OLD}.md`, `/${NEW}.md`);
         const folded = rewritten.replace('folded: false', 'folded: true');
         expect(h.review.noteBody(TL)).toBe(folded);
@@ -12709,8 +12707,7 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
         const before = journals.find((j) => j.id === TL)!;
         const ops = (before.journal as { ops: Array<Record<string, unknown>> }).ops;
         expect(ops.map((op) => [op.conceptId, op.mode, op.status])).toEqual([
-          [TOPIC, 'update', 'confirmed'], [OLD, 'move', 'confirmed'], [TL, 'fold', 'in-flight'],
-          [expect.stringMatching(/^notes\/timeline\//), 'create', 'planned']]);
+          [TOPIC, 'update', 'confirmed'], [OLD, 'move', 'confirmed'], [TL, 'fold', 'in-flight']]);
         expect(ops[2]).toMatchObject({ baseSha256: digest(rewritten), requestSha256: digest(folded) });
         expect(readReviewWriteJournal(before.journal, before.state as never, before.sequence).ok).toBe(true);
       }, 90_000);
@@ -12754,7 +12751,7 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
         }
       }, 90_000);
 
-      test('the task list: the oldest unfolded timeline pages from the listing and the files on disk; an empty or failing listing gives none and the pass goes on', async () => {
+      test('the task list: the oldest unfolded timeline pages from the listing and the files on disk; with an empty or failing listing there is no step 2', async () => {
         const page = (day: number) => `notes/timeline/2026-10/202610${String(day).padStart(2, '0')}t090000z--202610${String(day).padStart(2, '0')}t100000z-idle`;
         const listed = [page(3), page(1), page(2), TL, TOPIC];
         const scene = async (list: () => Promise<{ concepts: Array<{ id: string; type: string; title: string }> }>) => {
@@ -12764,8 +12761,7 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
             writeFileSync(join(s.h.dir, 'bundle', id + '.md'), `---\ntype: timeline\n${folded === null ? '' : `folded: ${folded}\n`}---\n\nSecret body ${id}.\n`);
           }
           s.h.review.memory.list = list;
-          await pass(s.h, s.clock, json({ action: 'no_change', summary: 'nothing durable', candidates: [] }));
-          expect(s.outcomes).toEqual(['credited']);
+          await tidy(s.h, s.clock, json({ action: 'no_change', summary: 'nothing durable', candidates: [] }));
           return opening(s.h);
         };
         const text = await scene(async () => ({ concepts: listed.map((id) => ({ id, type: 'note', title: `Title of ${id.slice(-30)}` })) }));
@@ -12779,10 +12775,8 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
         expect([...order].sort((a, b) => a - b)).toEqual(order);
         expect(text).not.toContain(`- ${page(2)}`);
         expect(text).not.toContain('Secret body');
-        expect(await scene(async () => ({ concepts: [] }))).not.toContain(TASKS_LINE);
-        const failing = await scene(async () => { throw new Error('synthetic: listing unavailable'); });
-        expect(failing).not.toContain(TASKS_LINE);
-        expect(failing).toContain(FOLD_LINE);
+        expect(await scene(async () => ({ concepts: [] }))).toBe('null');
+        expect(await scene(async () => { throw new Error('synthetic: listing unavailable'); })).toBe('null');
       }, 90_000);
 
       test('the task list gives the UTF-8 size of the core text its own request carries: the active one from the system text, a pending one from the suffix; no ordinary request and no stored state carries it', async () => {
@@ -12799,7 +12793,6 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
         };
         const bytes = (value: string) => new TextEncoder().encode(value).length;
         const { h, clock } = await foldScene();
-        h.review.memory.list = async () => ({ concepts: [{ id: 'notes/meetings', type: 'note', title: 'T' }] });
         const file = join(h.dir, 'bundle', CORE + '.md');
         const coreText = readFileSync(file, 'utf8');
         h.review.seed(CORE, coreText);
@@ -12809,26 +12802,15 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
           return write(id, content, base, evidence, operationId);
         };
         const next = coreText + 'Постійне правило: зустріч щочетверга 🗓️.\n';
-        await pass(h, clock, json({ action: 'lookup', candidates: ['meetings'], queries: [{ text: 'meetings' }], shows: [CORE] }),
-          json({ action: 'plan', summary: 'standing rule', candidates: ['meetings'], updates: [{ path: CORE, mode: 'update', baseSha256: digest(coreText), content: next }] }));
-        const first = reviewRequests(h)[0]! as Sent;
-        const activeText = coreSent(first);
+        // Step 1 changes core; step 2 of the same Review is given the changed text as the pending one.
+        const nothing = json({ action: 'no_change', summary: 'nothing durable', candidates: [] });
+        await pass(h, clock, json({ action: 'lookup', candidates: ['meetings'], queries: [], shows: [CORE] }),
+          json({ action: 'plan', summary: 'standing rule', candidates: ['meetings'], handoff: NOTE, idle_work: false,
+            updates: [{ path: CORE, mode: 'update', baseSha256: digest(coreText), content: next }] }), nothing);
+        const activeText = coreSent(reviewRequests(h)[0]! as Sent);
         expect(activeText).toBe('## core/standing.md\nSynthetic core: a fictional test team.');
-        // Nothing to fold or split: the size alone, without the list's lead.
-        expect(JSON.stringify(first.messages)).toContain(activeLine('gen.0', bytes(activeText)));
-        expect(JSON.stringify(first.messages)).not.toContain('Pending core text also');
-        expect(JSON.stringify(first.messages)).not.toContain(TASKS_LINE);
-
-        // The core write is confirmed but not active: a held row keeps the window where it is through the next turn.
         expect(h.strategy.getState().pendingGeneration).toMatchObject({ tag: 'gen.1' });
-        const row = h.cm.getAllMessages()[0]!;
-        h.strategy.markUncertainSequence(row.sequence);
-        await realWake(h, 'TWO: ' + prose(27_000));
-        h.strategy.clearUncertainSequence(row.sequence);
-        const sentBefore = reviewRequests(h).length;
-        // With a complete record: the window after it is reviewed only then (timeline-context.ts).
-        await pass(h, clock, noChange(NOTE));
-        const second = reviewRequests(h)[sentBefore]! as Sent;
+        const second = tidyRequests(h)[0]! as Sent;
         const suffix = JSON.stringify(second.messages);
         const pendingText = `${activeText}\nПостійне правило: зустріч щочетверга 🗓️.`;
         expect(coreSent(second)).toBe(activeText);
@@ -12839,9 +12821,10 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
         // Active from the next window on: the size is the new text's, and no pending line is left.
         await realWake(h, 'THREE: ' + prose(31_000));
         expect(h.strategy.getActiveGeneration().coreSha256).toBe(h.coordinator.confirmedDiskCore().sha256);
-        const sentThen = reviewRequests(h).length;
-        await pass(h, clock, json({ action: 'no_change', summary: 'nothing durable', candidates: [] }));
-        const third = reviewRequests(h)[sentThen]! as Sent;
+        await tidy(h, clock, nothing);
+        const third = tidyRequests(h)[1]! as Sent;
+        // Its own generation is pending, with the core that is active already: that text is not sent twice.
+        expect(h.strategy.getState().pendingGeneration).not.toBeNull();
         expect(coreSent(third)).toBe(pendingText);
         expect(JSON.stringify(third.messages)).toContain(activeLine(h.strategy.getActiveGeneration().tag, bytes(pendingText)));
         expect(JSON.stringify(third.messages)).not.toContain('Pending core text also');
@@ -12860,14 +12843,14 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
         save(-1);
         h.review.memory.list = async () => ({ concepts: [{ id: LEASE, title: 'Lease' }] });
         await realWake(h, 'ONE: ' + prose(31_000));
-        await pass(h, clock, noChange(NOTE));
+        await tidy(h, clock, noChange(NOTE));
         expect(opening(h)).toContain(`checked). Check each against newer records and messages.`);
         expect(opening(h)).toContain(`- ${LEASE}: Lease`);
         expect(h.strategy.getIdleScanCursor()).toMatchObject({ version: 1, expires: LEASE });
         save(30);
         const sentBefore = reviewRequests(h).length;
         await realWake(h, 'TWO: ' + prose(31_000));
-        await pass(h, clock, noChange(NOTE));
+        await tidy(h, clock, noChange(NOTE));
         expect(JSON.stringify(reviewRequests(h)[sentBefore]!.messages)).not.toContain(`- ${LEASE}: Lease`);
         await h.fw.stop();
       }, 90_000);
@@ -12881,22 +12864,19 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
         }
         const list = async () => ({ concepts: Array.from({ length: 201 }, (_, i) => ({ id: page(i + 1), type: 'note', title: `Day ${i + 1}` })) });
         h.review.memory.list = list;
-        const outcomes = outcomesOf(h);
         await realWake(h, 'ONE: ' + prose(31_000));
-        await pass(h, clock, json({ action: 'no_change', summary: 'nothing durable', candidates: [], handoff: 'Decided: nothing.' }));
-        expect(outcomes).toEqual(['credited']);
-        expect(opening(h)).toContain(FOLD_LINE);
-        // 200 heads read, every one folded: nothing to list.
-        expect(opening(h)).not.toContain(TASKS_LINE);
+        await tidy(h, clock);
+        // 200 heads read, every one folded: nothing to list, and no step 2.
+        expect(tidyRequests(h)).toEqual([]);
         expect(h.strategy.getIdleScanCursor()).toEqual({ version: 1, timeline: page(200) });
 
         const cold = await reopen(h);
         expect(cold.strategy.getIdleScanCursor()).toEqual({ version: 1, timeline: page(200) });
         cold.review.memory.list = list;
-        const coldOutcomes = outcomesOf(cold);
+        const coldOutcomes = tidiedOf(cold);
         await realWake(cold, 'TWO: ' + prose(31_000));
         const outcome = await foldOutcome(cold, clock, json({ action: 'no_change', summary: 'nothing durable', candidates: [] }));
-        expect(coldOutcomes).toEqual(['credited']);
+        expect(coldOutcomes).toEqual(['tidied']);
         expect(outcome).toMatchObject({ ok: true, idleFolds: { knownOpen: 1, confirmed: 0, remaining: null } });
         const text = opening(cold);
         expect(text).toContain(TASKS_LINE);
@@ -12909,52 +12889,32 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
         await cold.fw.stop();
       }, 120_000);
 
-      test('"idle_work": true keeps a no_change pass\'s own record open for a later idle pass; the line is offered only with fold on', async () => {
-        const { h, clock, outcomes } = await foldScene();
-        const writes: Array<[string, string]> = [];
-        const write = h.review.memory.write.bind(h.review.memory);
-        h.review.memory.write = (id, content, ...rest) => { writes.push([id, content]); return write(id, content, ...rest); };
-        const own = () => writes.filter(([id]) => id.startsWith('notes/timeline/') && id !== TL).map(([, content]) => content);
-        await pass(h, clock, json({ action: 'no_change', summary: 'Nichts Dauerhaftes.', candidates: [], idle_work: true,
-          handoff: 'Entschieden: nichts.\nOffen: die Notizen zum Treffen sind noch zusammenzuführen.' }));
-        expect(outcomes).toEqual(['credited']);
-        expect(opening(h)).toContain('Add \\"idle_work\\": true to your final decision');
-        expect(own()).toHaveLength(1);
-        expect(timelineFoldState(own()[0]!)).toBe('unfolded');
-        // Without the key the same pass's record is written folded, as before.
-        await realWake(h, 'TWO: ' + prose(31_000));
-        await pass(h, clock, json({ action: 'no_change', summary: 'Nichts.', candidates: [], handoff: 'Entschieden: nichts.' }));
-        expect(outcomes).toEqual(['credited', 'credited']);
-        expect(timelineFoldState(own()[1]!)).toBe('folded');
-      }, 90_000);
-
       test('fold omitted sends the requests of fold true and folds; with fold false nothing of it is sent, and a plan that lists "folded" folds nothing', async () => {
         const requestOf = async (idle: Record<string, unknown>, folds: boolean) => {
           const { h, clock } = await timelineHarness({ v1Timeline: true, v1TimelineFiles: true, v1IdleReview: idle });
           h.review.seed(TL, TL_TEXT);
           h.review.seed(TOPIC, TOPIC_TEXT);
+          onDisk(h, TL, TL_TEXT);
           h.review.memory.list = async () => ({ concepts: [{ id: TL, type: 'note', title: 'T' }] });
           const outcomes = outcomesOf(h);
           await realWake(h, 'ONE: ' + prose(31_000));
-          await pass(h, clock, lookup, foldPlan(h));
+          // Without fold one pass does both, as before.
+          await (folds ? tidy : pass)(h, clock, lookup, foldPlan(h));
           expect(outcomes).toEqual(['credited']);
-          expect(h.review.calls.filter((c) => c.op === 'write').map((c) => c.arg).slice(0, 1)).toEqual([TOPIC]);
           const written = h.review.calls.filter((c) => c.op === 'write').map((c) => c.arg);
-          const finished = h.notices.filter((n) => n.kind === 'bundle-native-review-finished')[0]!.data;
           if (folds) {
-            expect(written).toContain(TL);
-            expect(finished).toHaveProperty('timelineFolded', 1);
+            expect(tidyWrites(h)).toEqual([TOPIC, TL]);
           } else {
+            expect(written[0]).toBe(TOPIC);
             expect(written).not.toContain(TL);
             expect(h.review.noteBody(TL)).toBe(TL_TEXT);
-            expect(finished).not.toHaveProperty('timelineFolded');
           }
           return reviewRequests(h).map((r) => JSON.stringify(r).split(h.dir).join('<dir>'));
         };
         const absent = await requestOf({ maxPlanUpdates: 6 }, true);
         const on = await requestOf({ maxPlanUpdates: 6, fold: true }, true);
         const off = await requestOf({ maxPlanUpdates: 6, fold: false }, false);
-        expect(absent).toHaveLength(2);
+        expect(absent).toHaveLength(3);
         expect(absent).toEqual(on);
         expect(absent.join('')).toContain(FOLD_LINE);
         expect(off).toHaveLength(2);
@@ -14008,7 +13968,13 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
       });
       await realWake(h, 'FIVE: Ada corrects herself: the weekly meeting is on Thursdays, not Tuesdays.');
       clock.now += 31_000;
-      h.scripted.completeReplies.push(
+      // With v1IdleReview.fold the Idle Review that records this stretch changes no note; the note is as its step 2 left it.
+      const fold = (extra.v1IdleReview as { fold?: boolean } | undefined)?.fold === true;
+      if (fold) {
+        h.review.memory.list = async () => ({ concepts: [] });
+        h.review.seed(MEET, CORRECTED);
+        h.scripted.completeReplies.push(noChange(shape.handoff ?? CORRECTION_HANDOFF));
+      } else h.scripted.completeReplies.push(
         json({ action: 'lookup', queries: [{ text: 'weekly meeting' }], shows: [MEET] }),
         () => text(JSON.stringify({ action: 'plan', summary: 'meeting day corrected', candidates: ['meeting day'], handoff: shape.handoff ?? CORRECTION_HANDOFF,
           updates: [{ path: MEET, mode: 'update', baseSha256: digest(h.review.noteBody(MEET)), content: CORRECTED }] })),
@@ -14020,7 +13986,7 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
       expect(timeline.map((e) => e.kind)).toEqual(['credited', 'gap', 'credited']);
       // With v1TimelineFiles the pass's own page follows its write.
       expect(timeline[2]).toMatchObject({ handoff: shape.handoff ?? CORRECTION_HANDOFF,
-        writes: extra.v1TimelineFiles ? [{ path: MEET, mode: 'update' }, { mode: 'create' }] : [{ path: MEET, mode: 'update' }] });
+        writes: fold ? [{ mode: 'create' }] : extra.v1TimelineFiles ? [{ path: MEET, mode: 'update' }, { mode: 'create' }] : [{ path: MEET, mode: 'update' }] });
       expect(lateRequests(h)).toEqual([]);
       saveState(h, (raw) => {
         raw.v1TimelineRecords = (raw.v1TimelineRecords as Array<{ throughSequence: number }>).filter((one) => one.throughSequence !== gap.throughSequence);
