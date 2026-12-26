@@ -25,6 +25,7 @@
 import { DEFAULT_REVIEW_PROMPTS, type ReviewPrompts } from './review-prompts.js';
 import type { Sequence, StoredMessage } from '@animalabs/context-manager';
 import { buildAtomicUnits } from './cut-planner.js';
+import type { V1LateRead } from './types.js';
 
 /** The most characters of one message text, one call input (as JSON) and one result that are shown. */
 export interface LateTranscriptLimits {
@@ -610,6 +611,25 @@ export class LateSourceReader {
       else count.results++;
     }
     return count;
+  }
+
+  /** Whether a message text or a call input of the stretch was not read to its end. */
+  get saidUnread(): boolean {
+    const { texts, inputs } = this.unread();
+    return texts + inputs > 0;
+  }
+
+  /** What was served of the omitted parts, of the stretch and of what is shown beside it; touching pages as one. */
+  readParts(): V1LateRead[] {
+    const read: V1LateRead[] = [];
+    for (const cut of this.byRef.values()) {
+      for (const [from, through] of [...(this.served.get(cut.ref) ?? [])].sort((a, b) => a[0] - b[0])) {
+        const last = read.at(-1);
+        if (last?.ref === cut.ref && from <= last.through) last.through = Math.max(last.through, through);
+        else read.push({ ref: cut.ref, from, through });
+      }
+    }
+    return read;
   }
 
   /** A reader of the same source and bounds that has served nothing: what it serves is not read here. */

@@ -7656,8 +7656,13 @@ export class BundleMemoryStrategy implements ContextStrategy {
     if (target.need === 'record') {
       return this.startV1RecordRecovery(ctx, target, all, { membrane, model, ceilingTokens, ...(route.kind === 'own' ? { provider: route.provider } : {}) });
     }
-    /** How many passes have recorded this gap and left it open. */
-    const parts = this.v1OpenGaps().find((one) => one.throughSequence === target.throughSequence)?.late.length ?? 0;
+    /** The passes that have recorded this gap and left it open. */
+    const parts = this.v1OpenGaps().find((one) => one.throughSequence === target.throughSequence)?.late ?? [];
+    // What the pass reads beside the source itself, which is the same for each. Another model may see more in it.
+    const paged = parts.filter((one) => one.late?.model === model && timelinePageOf(one.writes) !== undefined)
+      .map((one) => one.late?.read ?? (one.late?.sourcePages ? undefined : []));
+    const nothingNew = (): boolean => paged.some((read) => read !== undefined) && sourceReader.readParts().every((part) =>
+      paged.some((read) => read?.some((one) => one.ref === part.ref && one.from <= part.from && one.through >= part.through)));
     const span = this.v1TimelineSpan(target.fromSequence, target.throughSequence);
     const gap = { ...(target.ordinal !== undefined ? { ordinal: target.ordinal } : {}), fromSequence: target.fromSequence, throughSequence: target.throughSequence,
       fromAt: span.fromAt, throughAt: span.throughAt, rows: span.rows };
@@ -7803,7 +7808,8 @@ export class BundleMemoryStrategy implements ContextStrategy {
       // A pass over a gap that an earlier one recorded in part and left open has a page of its own: the page of the earlier
       // one stands as it is, and what this pass found would be on none.
       ...(this.config.nativeReview.v1TimelineFiles && !this.v1TimelineOff
-        ? { timelineFile: { session: this.v1TimelineSession() + (parts > 0 ? `#${parts}` : ''), branch: this.branch ?? '' } } : {}),
+        ? { timelineFile: { session: this.v1TimelineSession() + (parts.length > 0 ? `#${parts.length}` : ''), branch: this.branch ?? '',
+          nothingNew } } : {}),
     }).then((outcome): MemoryReviewOutcome | MemoryReviewFailure => {
       corrected = outcome.lateCorrection;
       if (!outcome.ok) {
@@ -7881,6 +7887,8 @@ export class BundleMemoryStrategy implements ContextStrategy {
       const closed = !(outcome.incomplete || unreadSaid);
       const confirmed = outcome.confirmedPaths ?? [];
       const latePage = timelinePageOf(confirmed) ?? outcome.timelinePageKept;
+      const read = closed || timelinePageOf(confirmed) === undefined ? [] : sourceReader.readParts();
+      if (read.length > 0) late.read = read;
       // One state write: the journal goes, the pending generation the writes made stays, the entry is owed; with
       // v1Handoff the stretch's record is kept where the gap is closed. A gap left open keeps nothing in its place,
       // and is not taken again where notes were written (v1Recovery.wrote, saved before the write).

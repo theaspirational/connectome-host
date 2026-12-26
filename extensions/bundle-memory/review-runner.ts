@@ -180,7 +180,9 @@ export interface RunMemoryReviewOptions {
    * (admitTimelinePage): an ID OKFy takes, the type declared, and no other page where it goes; the page an
    * earlier attempt wrote for the same source is kept as it is and not written again.
    */
-  timelineFile?: { session: string; branch: string };
+  timelineFile?: { session: string; branch: string;
+    /** Whether an earlier pass has a page for all that this one read. Such a pass writes none if it changes nothing and leaves its gap open. */
+    nothingNew?: () => boolean };
   /**
    * nativeReview.v1GapReview: a late pass over one old stretch. The request is the Host's own (the memory
    * pack and `late.transcript`: no resident request, no tool definitions), `messages` are the stretch's
@@ -4497,6 +4499,8 @@ async function runReadBeforeWriteReview(params: {
   const timelinePage = (decision: { summary: string; handoff?: string; incomplete?: true; idleWork?: boolean; forNotes?: string }, changed = true):
       { page: ConfirmedReviewWrite | null; timelinePageMissing?: TimelinePageMissingReason } => {
     if (!options.timelineFile) return { page: null };
+    const open = decision.incomplete === true || options.lateSource?.saidUnread === true;
+    if (!changed && open && options.timelineFile.nothingNew?.()) return { page: null };
     const source = timelineStretch();
     if (typeof source === 'string') {
       if (source !== 'source-period-unavailable') console.warn('[bundle-memory] v1 timeline page not written: cannot read both source times');

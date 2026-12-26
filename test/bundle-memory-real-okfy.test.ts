@@ -762,6 +762,42 @@ describe.skipIf(!OKFY_PYTHON)(`B3 gap retry with real OKFy (${SUPPORTS_GIT_PUBLI
     await r2.fw.stop();
   }, 180_000);
 
+  test('1b. a retry that reads nothing new and leaves the gap open keeps its entry and its pause and adds no page; one that reads on has a page', async () => {
+    const { h, pack, clock, gap } = await buildRealOkfyGapScene();
+    const partial = (n: number) => jsonReply({ action: 'no_change', summary: `Partial read ${n}.`, candidates: [],
+      handoff: `Decided: partial ${n}.\nOpen: verify Tuesdays.\nLast: FOUR.`, incomplete: true });
+    const readOn: ReplyFn = (request) => {
+      const ref = /ref\\*":\\*"(s\d+\.\d+@\d+)/.exec(JSON.stringify(request.messages))![1]!;
+      return textBlock(JSON.stringify({ action: 'lookup', summary: 's', candidates: [], source: [ref] }));
+    };
+    const pages = () => pack.commits().flatMap((c) => c.subject.startsWith(`memory(gap #${gap.ordinal}):`) ? c.paths.filter((path) => path.startsWith('notes/timeline/')) : []);
+    const entries = () => h.strategy.getV1Timeline().filter((one) => one.kind === 'credited' && one.late?.gap === gap.ordinal);
+    let at = clock.now + 130_000;
+
+    expect(await tickLateAt(h, at, lookupMeetings, partial(1))).toBe(2);
+    expect([pages().length, entries().length]).toEqual([1, 1]);
+
+    const head = pack.head();
+    for (const n of [2, 3]) {
+      at += 8 * RETRY_DAY;
+      expect(await tickLateAt(h, at, lookupMeetings, partial(n))).toBe(2);
+      expect([pack.head(), entries().length]).toEqual([head, n]);
+      expect(gapAccounts(h)).toMatchObject([{ throughSequence: gap.throughSequence, attempts: n - 1, at, reason: 'no-effect' }]);
+    }
+
+    // An omitted part is new: a page of its own. Read once more by the next pass, it is not.
+    at += 8 * RETRY_DAY;
+    expect(await tickLateAt(h, at, lookupMeetings, readOn, partial(4))).toBe(3);
+    expect([pages().length, entries().length]).toEqual([2, 4]);
+    expect(new Set(pages()).size).toBe(2);
+    expect(entries().at(-1)).toMatchObject({ late: { read: [{ ref: expect.stringMatching(/^s\d+\.\d+$/) }] } });
+    const read = await h.reopen();
+    at += 8 * RETRY_DAY;
+    expect(await tickLateAt(read, at, lookupMeetings, readOn, partial(5))).toBe(3);
+    expect(pages()).toHaveLength(2);
+    await read.fw.stop();
+  }, 180_000);
+
   test('2. existing real OKFy `gap #N` note-write commit prevents retry (including after Chronicle fork back to `not-tried`)', async () => {
     const { h, pack, clock, gap } = await buildRealOkfyGapScene();
     const branchPoint = h.cm.getAllMessages().at(-1)!.id;

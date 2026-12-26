@@ -2084,7 +2084,14 @@ export interface V1TimelineLate {
    * the gap open; a note is never written on one (the evidence rule of the late plan).
    */
   unread?: { texts: number; inputs: number; results: number };
+  /**
+   * What of the cut text of its source the Review read on, where the entry left its gap open and has a page: a later pass
+   * of the same model that leaves it open again and read nothing beside this writes no page of its own.
+   */
+  read?: V1LateRead[];
 }
+/** A part of a cut block (`ref`, as late-transcript.ts names it), in characters of the whole text. */
+export interface V1LateRead { ref: string; from: number; through: number }
 
 /** nativeReview.v1Timeline: a stretch the window moved past without credit (a V1UnreviewedGap). */
 export interface V1TimelineGap extends V1TimelineStretch {
