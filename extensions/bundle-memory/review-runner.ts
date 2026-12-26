@@ -2885,7 +2885,7 @@ export function readBeforeWriteProtocolLines(
  * treats what memory already holds, what the shortened source means, its plan scope, and the record it writes.
  * Recipe keys: prompts.gap.*.
  */
-export const LATE_ID_RULE = DEFAULT_REVIEW_PROMPTS.text('gap.idRule');
+export const LATE_ID_RULE = DEFAULT_REVIEW_PROMPTS.text('corrections.idRule');
 
 /**
  * The late Review's line on secrets and private details. A late pass has the Host's own
@@ -2907,7 +2907,7 @@ export function lateReviewLines(p: ReviewPrompts = DEFAULT_REVIEW_PROMPTS): read
     p.text('gap.planScope', { maxUpdates: MAX_NATIVE_PLAN_UPDATES }),
     p.text('gap.handoff'),
     p.text('gap.source', { maxRefs: MAX_RBW_SOURCE_REFS }),
-    p.text('gap.ids', { idRule: p.text('gap.idRule') }),
+    p.text('gap.ids', { idRule: p.text('corrections.idRule') }),
     p.text('gap.privacy'),
   ];
 }
