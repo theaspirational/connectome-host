@@ -21099,7 +21099,7 @@ describe.if(HAS_SHARED_ROUND)('v1 ordinary admission at 80%', () => {
       // Real tool definitions cost more than the stubs. Keep the assembled
       // request over ordinary admission but within the *whole-window* Review
       // ceiling (including its suffix and response allowance).
-      const agreement = `The Harbor Watch lantern code is ${code}. ${HISTORY.slice(0, -20_000)}`;
+      const agreement = `The Harbor Watch lantern code is ${code}. ${HISTORY.slice(0, -14_500)}`;
       const late = 'LATE-C: what lantern code did Harbor Watch agree to use? #late-end';
       expect(existsSync(join(bundle.bundleDir, notePath))).toBe(false);
 
