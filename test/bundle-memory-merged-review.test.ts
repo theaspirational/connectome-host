@@ -5,6 +5,7 @@ import { afterEach, describe, expect, spyOn, test } from 'bun:test';
 import { mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { digest } from '../extensions/bundle-memory/digests.js';
 import { hasIdleWork, planIdleFoldTasks } from '../extensions/bundle-memory/review-runner.js';
 import { timelineFoldState, timelineNeedsNotes } from '../extensions/bundle-memory/timeline-file.js';
 import { page as corePage, provision, startHost } from './fixtures/publication-plan-host.js';
@@ -91,6 +92,35 @@ describe('step 2 of an Idle Review', () => {
     expect(said[2]).toContain(`"folded" lists ${id}, and "shows" returned only its beginning`);
     expect(said[2]).not.toContain('read it with "shows" first');
     expect(result).toMatchObject({ ok: true, confirmedWrites: { notesCreated: 2 } });
+  });
+
+  test('a long record whose links a move of the same plan rewrites is folded as it is then', async () => {
+    const s = scene({ pages: { 'notes/old': page('Rooms.') } });
+    await s.run('context-full', [final({ handoff: 'Decided.', for_notes: `${FACT} See /notes/old.md\n`.repeat(600) })]);
+    const id = s.timeline()[0]!;
+    const memory = s.coordinator.reviewMemory!;
+    const open = memory.openPlan!.bind(memory);
+    const moveBases = async (path: string, base: string, to: string) => ({ [path]: base, [to]: 'absent', [id]: s.sha(id) });
+    Object.assign(memory, { takesMove: async () => true, moveBases, move: async () => {}, async openPlan(...args: Parameters<typeof open>) {
+      const plan = await open(...args);
+      let record: string | undefined;
+      const { version, write } = plan;
+      return Object.assign(plan, { moveBases,
+        move: async () => { record = s.text(id)!.replaceAll('/notes/old.md', '/notes/rooms.md'); return true; },
+        version: (one: string) => (one === id && record !== undefined ? digest(record) : version(one)),
+        show: async (_id: string, { maxChars }: { maxChars: number }) =>
+          ({ id, exists: true, content: record!.slice(0, maxChars), sha256: digest(record!), truncated: record!.length > maxChars }),
+        write: (one: string, content: string, base: string, ...rest: never[]) => {
+          if (one === id) expect(base).toBe(digest(record!));
+          return (write as (...a: unknown[]) => Promise<boolean>)(one, content, one === id ? s.sha(id) : base, ...rest);
+        },
+      });
+    } });
+    const plan = JSON.parse(carry(id)) as { updates: unknown[] };
+    plan.updates.push({ path: 'notes/old', mode: 'move', destination: 'notes/rooms', baseSha256: s.sha('notes/old') });
+    const { result } = await s.run('quiet', [lookup(['meeting day'], [id, 'notes/old', 'notes/rooms']), json(plan)], { timelineFile: undefined }, tidy);
+    expect(result).toMatchObject({ ok: true, confirmedWrites: { timelineFolded: 1, notesMoved: 1 } });
+    expect(s.text(id)).toContain('/notes/rooms.md');
   });
 
   test('a page over its size is not also listed as past its date: a split keeps that line, so nobody could do both', () => {

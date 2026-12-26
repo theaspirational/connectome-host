@@ -2366,7 +2366,7 @@ export async function applyConfirmedReviewWrites(params: {
       try {
         const memory = coordinator.reviewMemory;
         if (!memory?.show) throw new Error('memory review cannot read');
-        const now = await memory.show(write.path, { maxChars: 32_000 });
+        const now = await memory.show(write.path, { maxChars: REVIEW_SHOW_FETCH_MAX_CHARS });
         const folded = now.exists && !now.truncated && typeof now.content === 'string' && now.sha256
           ? foldTimelineText(now.content) : null;
         if (folded === null || !now.sha256) throw new Error(`${write.path} no longer reads as a timeline page to fold`);
@@ -2729,7 +2729,7 @@ async function publishReviewPlan(params: Parameters<typeof applyConfirmedReviewW
       } else {
         let { content, base } = write;
         if (write.mode === 'fold' && staged !== undefined && staged !== base) {
-          const now = await plan.show(write.path, { maxChars: 32_000 });
+          const now = await plan.show(write.path, { maxChars: REVIEW_SHOW_FETCH_MAX_CHARS });
           const folded = now.exists && !now.truncated && typeof now.content === 'string' && now.sha256 ? foldTimelineText(now.content) : null;
           if (folded === null || !now.sha256) throw new Error(`${write.path} no longer reads as a timeline page to fold`);
           [content, base] = [folded, now.sha256];
