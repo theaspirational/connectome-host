@@ -120,6 +120,7 @@ import {
   conceptBody,
   findReviewableFrontier,
   runMemoryReview,
+  waitForResend,
   hasIdleWork,
   idleFoldTaskPlan,
   type IdleFoldTaskPlan,
@@ -143,9 +144,12 @@ import {
   storedReasoning,
   admitErrorMarks,
   consumePrivateRound,
+  PRIVATE_ROUND_MAX_RESENDS,
   privateRoundDeferral,
   privateRoundFailureCause,
   privateRoundFailureStage,
+  privateRoundRetryDelay,
+  privateRoundRetrySettings,
   type RequestTokenEstimator,
 } from './native-review.js';
 import {
@@ -4444,17 +4448,34 @@ export class BundleMemoryStrategy implements ContextStrategy {
         } };
       };
       type Assembled = Extract<Awaited<ReturnType<typeof assembled>>, { ok: true }>;
+      // As a round of the pass: under the recipe's retry, and not where a round that reached its transport is not sent again.
+      const retry = deferredRound ? null : privateRoundRetrySettings(this.coordinator.reviewRetry);
+      let resends = 0;
       const answered = async (sendRound: NativeReviewPassOptions['sendRound'], message: NormalizedMessage) => {
-        for (;;) {
+        for (let failures = 0, resent: unknown; ;) {
           await beforeRound?.();
           const stop = stopped();
           if (stop) return stop;
+          let handedOver = false;
           try {
-            return { ok: true as const, result: await sendRound([message], (stream) => consumePrivateRound(stream, 'native-review window compaction')) };
-          } catch (err) {
-            const deferral = deferredRound ? privateRoundDeferral(err) : null;
+            return { ok: true as const, result: await sendRound([message], (stream) => {
+              handedOver = true;
+              return consumePrivateRound(stream, 'native-review window compaction');
+            }) };
+          } catch (caught) {
+            const deferral = deferredRound ? privateRoundDeferral(caught) : null;
             if (deferral && await deferredRound!(deferral)) continue;
+            // A resend that the framework did not let through ends as the failure it answers.
+            const err = !handedOver && resent !== undefined ? resent : caught;
             if (err instanceof CompressionWithdrawn) return failed('withdrawn', { withdrawn: true, withdrawnError: err });
+            const delayMs = retry && handedOver && resends < PRIVATE_ROUND_MAX_RESENDS ? privateRoundRetryDelay(err, ++failures, retry) : null;
+            if (delayMs !== null) {
+              resends++;
+              resent = err;
+              console.warn(`[bundle-memory] the request for a summary of a part failed (${privateRoundFailureStage(err)}); sent again in ${Math.round(delayMs)}ms`);
+              await waitForResend(delayMs, () => this.coordinator.isStopped() || hold?.aborted === true);
+              continue;
+            }
             const cause = privateRoundFailureCause(err);
             return failed(privateRoundFailureStage(err), cause !== undefined ? { nativeFailureCause: cause } : {});
           }

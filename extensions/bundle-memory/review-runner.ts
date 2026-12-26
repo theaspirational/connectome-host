@@ -3697,7 +3697,7 @@ function sourceContinuationTokens(roomTokens: number): number {
 type PassReadLimits = Extract<ResolvedReadBeforeWriteConfig, { enabled: true }>;
 
 /** Waits `ms`, or until `ended` says the pass is over (looked at every 100 ms at the latest). */
-async function waitForResend(ms: number, ended: () => boolean): Promise<void> {
+export async function waitForResend(ms: number, ended: () => boolean): Promise<void> {
   const until = Date.now() + ms;
   for (let left = ms; left > 0 && !ended(); left = until - Date.now()) {
     await new Promise((resolve) => setTimeout(resolve, Math.min(left, 100)));

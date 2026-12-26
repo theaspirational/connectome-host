@@ -4,7 +4,7 @@
 import { afterEach, describe, expect, test } from 'bun:test';
 import { mkdirSync, mkdtempSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { contextLengthError, type ProviderRequest } from '@animalabs/membrane';
+import { contextLengthError, MembraneError, type ProviderRequest } from '@animalabs/membrane';
 import { planWindowParts, windowRoomFor, type WindowRoom } from '../extensions/bundle-memory/window-compaction.js';
 import { clockedHost, closeHosts, gapFrom, noChange, prose, provenBundle, text, until, type Reply, type V1Host, type V1HostOptions } from './fixtures/v1-host.js';
 
@@ -256,6 +256,19 @@ describe('no credit without the whole window', () => {
     }
   }, 60_000);
 });
+
+test('a transient provider failure of a summary request: sent again as a round of the Review is, twice at most in a pass', async () => {
+  const down: Reply = () => { throw new MembraneError({ type: 'server', httpStatus: 503, retryable: true, message: 'synthetic outage', rawError: undefined }); };
+  for (const failures of [2, 3]) {
+    const { h } = await scene(50_000);
+    h.coordinator.reviewRetry = { retryDelayMs: 1 };
+    await fill(h, 4, 11_000);
+    h.scripted.reviews.push(...Array.from({ length: failures }, () => down), says('SUMMARY-ONE'), noChange(RECORD));
+    expect(await review(h)).toMatchObject(failures === 2 ? { ok: true } : { ok: false, nativeFailureCode: 'window-compaction-failed' });
+    expect(asks(h).map(seen)).toEqual([[1, 2], [1, 2], [1, 2]]);
+    expect(finals(h)).toHaveLength(failures === 2 ? 1 : 0);
+  }
+}, 60_000);
 
 describe('every start of a Review', () => {
   const waits = (h: V1Host) => until(() => h.strategy.getV1PressureRecovery() !== null, 'the message was not held');
