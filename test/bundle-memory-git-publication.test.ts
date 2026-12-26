@@ -548,7 +548,7 @@ describe.skipIf(!HAS_OKFY)('gitPublication: evidence that does not settle it', (
     expect(git('rev-parse', 'main^')).toBe(published);
   }, 60_000);
 
-  test('an epoch of an attempt this Chronicle does not know, over a main without its commit: nobody says that it was not cut off, so writes stay stopped', async () => {
+  test('an epoch of an attempt this Chronicle does not know, over a main without its commit: this conversation published here, so main is taken as it is and writes go on', async () => {
     let h = await start();
     expect((await reviewWrite(h, NOTE, page('Thursdays.'))).effect).toBe('landed');
     await h.stop();
@@ -557,11 +557,12 @@ describe.skipIf(!HAS_OKFY)('gitPublication: evidence that does not settle it', (
     writeFileSync(file, JSON.stringify({ ...last, attempt: randomUUID() }));
     git('update-ref', 'refs/okfy/epoch', git('hash-object', '-w', file));
     git('commit', '--no-verify', '-q', '--amend', '-m', 'Rewritten by the owner');
-    const refs = git('for-each-ref');
+    const at = main();
     h = await start();
     for (let i = 0; i < 3; i++) await nextLook(h);
-    expect(h.coordinator.getUnreconciledWrite()).toMatchObject({ publication: 'epoch-stale' });
-    expect([held(h, 'epoch-stale'), h.coordinator.isOrdinaryTurnsPaused(), git('for-each-ref')]).toEqual([1, false, refs]);
+    expect([h.coordinator.hasUnreconciledWrite(), main()]).toEqual([false, at]);
+    expect((await laterWrite(h)).effect).toBe('landed');
+    expect(git('rev-parse', 'main^')).toBe(at);
   }, 60_000);
 
   test('an uncertain answer about the bundle that is not the epoch: OKFy opened no attempt, so nothing is held, also after a restart, and the bytes stay', async () => {
