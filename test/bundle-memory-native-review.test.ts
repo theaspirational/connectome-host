@@ -20873,7 +20873,7 @@ describe.if(HAS_SHARED_ROUND)('v1 ordinary admission at 80%', () => {
       }, 60_000);
     });
 
-    test('restart while held: the persisted episode resumes after a reopen mid-attempts and again after it settled; the next message is answered in the moved window', async () => {
+    test('restart while held: the persisted episode resumes after a reopen mid-attempts and again after it settled; the message that waited is answered in the moved window, without another one', async () => {
       let clock = 1_000_000;
       const nativeReview = { v1Window: true, v1AutoStart: true, lookupReserveTokens: 0, v1PressureMaxAttempts: 3 };
       const h = await harness({ now: () => clock, contextBudgetTokens: LIMIT_70K, noRetries: true, nativeReview });
@@ -20898,15 +20898,16 @@ describe.if(HAS_SHARED_ROUND)('v1 ordinary admission at 80%', () => {
       expect(r.strategy.getAnchor()).toBe(0);
       await r.fw.stop();
 
-      // Reopen after it settled, before the move: the next message runs in the moved window.
+      // Reopen after it settled, before the move: the message that waited gets its turn, in the moved window.
       const r2 = await harness({ now: () => clock, contextBudgetTokens: LIMIT_70K, noRetries: true, nativeReview, reuseDir: h.dir });
       expect(r2.strategy.getV1PressureRecovery()).toEqual({ attempts: 2, boundary: reply.sequence, settled: 'credited' });
-      expect(r2.strategy.checkReadiness()).toMatchObject({ ready: true });
-      const sent = await realWake(r2, 'NEXT: are we still meeting in the north room?');
+      expect(r2.strategy.checkReadiness()).toMatchObject({ ready: false, description: 'A message that waited for a Memory Review is due its turn' });
+      await r2.fw.maintenanceTick();
+      await r2.fw.runUntilIdle();
+      const sent = ordinaryRequests(r2).at(-1)!;
       const wake = rowWith(r2, 'WAKE-B')!;
       expect(r2.strategy.getAnchor()).toBe(wake.sequence);
       expect(JSON.stringify(sent.messages)).toContain(JSON.stringify(WAKE).slice(1, -1));
-      expect(JSON.stringify(sent.messages)).toContain('NEXT: are we still meeting');
       expect(JSON.stringify(sent.messages)).not.toContain('Earlier notes');
       expect(r2.strategy.getLastOrdinaryAdmission()).toMatchObject({ admitted: true, capTokens: 70_000 });
       expect(r2.strategy.getV1PressureRecovery()).toBeNull();
@@ -24047,17 +24048,19 @@ describe.if(HAS_SHARED_ROUND)('no wait is silent (stall-1)', () => {
     expect(h.inferenceErrors).toEqual([]);
   }, 90_000);
 
-  test('a restart is the way out that the notice names: the reopened process has no waiting turn, so it reports no stall however long it idles, and the next message is answered', async () => {
+  test('a restart is the way out that the notice names: the reopened process answers the message that waited, reports no stall however long it idles, and answers the next message', async () => {
     const { h, clock } = await recoveryCannotRun();
     await ticks(h, clock, 8, 2 * 60_000);
     expect(failed(h).map((n) => n.data?.outcome)).toEqual(['stalled']);
     await h.fw.stop();
     const r = await harness({ ...options(clock), reuseDir: h.dir });
-    r.scripted.ordinaryReplies.push(resident);
+    r.scripted.ordinaryReplies.push(resident, resident);
     r.scripted.completeReplies.push(NO_CHANGE, NO_CHANGE);
+    await ticks(r, clock, 1, 1_000);
+    await until(() => rowOf(r, 'USER-2-ANSWER') !== undefined, 'USER-2 was not answered after the restart', 20_000);
     await ticks(r, clock, 12, 4 * 60_000);
     expect(failed(r)).toEqual([]);
-    expect(ordinaryRequests(r)).toHaveLength(0);
+    expect(ordinaryRequests(r)).toHaveLength(1);
     say(r, 'USER-3: are you alive?');
     await until(() => rowOf(r, 'USER-3-ANSWER') !== undefined, 'USER-3 was not answered after the restart', 20_000);
     await ticks(r, clock, 2, 1_000);
