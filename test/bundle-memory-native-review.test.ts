@@ -1557,7 +1557,7 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
     expect(written[0]).toContain('verified_at: 2026-12-18\nexpires: 2027-01-31\n');
   }, 30_000);
 
-  test('page facts: a repeated undated "verified_at" refuses the pass with no write (plan-scope-refused, frontmatter-date)', async () => {
+  test('page facts: a repeated undated "expires" refuses the pass with no write (plan-scope-refused, frontmatter-date)', async () => {
     const h = await harness({ nativeReview: { startHeadroomTokens: 500_000 } });
     await h.say('The venue is Pier Seven.');
     showDiskCore(h);
@@ -1569,7 +1569,7 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
     h.review.memory.query = async (q) => ({ query: q, omitted: [], results: [] });
     const plan = () => json({ action: 'plan', summary: 'venue', candidates: ['pier seven'],
       updates: [{ path: 'notes/venue', mode: 'create', baseSha256: 'absent',
-        content: '---\ntype: Memory\ntitle: Venue\ndescription: Where.\nverified_at: yesterday\n---\n\nThe venue is Pier Seven.\n' }] });
+        content: '---\ntype: Memory\ntitle: Venue\ndescription: Where.\nexpires: tomorrow\n---\n\nThe venue is Pier Seven.\n' }] });
     h.scripted.completeReplies.push(json({ action: 'lookup', candidates: ['pier seven'], queries: [{ text: 'venue' }] }), plan(), plan());
     await h.fw.maintenanceTick();
     expect(failures).toEqual([{ code: 'plan-scope-refused', detail: 'frontmatter-date' }]);
@@ -2550,7 +2550,6 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
     ['unread', 'plan-target-unread'],
     ['truncated', 'plan-target-truncated'],
     ['stale-read', 'plan-base-mismatch'],
-    ['stale-base', 'plan-base-mismatch'],
     ['changed-before-write', 'plan-write-preflight-failed'],
     ['create-unread-absence', 'plan-target-unread'],
     ['update-missing', 'plan-target-unread'],
@@ -2588,8 +2587,7 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
     const update = (over: Record<string, unknown> = {}) =>
       ({ path: CORE_ID, mode: 'update', baseSha256: digest(before), content: before + 'Thursdays.\n', ...over });
     const updates =
-      site === 'stale-base' ? [update({ baseSha256: '0'.repeat(64) })]
-      : site === 'create-unread-absence' ? [{ path: 'core/new-standing', mode: 'create', baseSha256: 'absent', content: 'New core.' }]
+      site === 'create-unread-absence' ? [{ path: 'core/new-standing', mode: 'create', baseSha256: 'absent', content: 'New core.' }]
       : site === 'update-missing' ? [update({ path: 'core/missing', baseSha256: undefined })]
       : site === 'embeds-dna' ? [update({ content: before + 'Synthetic native Review DNA.\n' })]
       : site === 'dna-path' ? [update({ path: 'dna/10-fixture', baseSha256: undefined })]
@@ -2775,13 +2773,11 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
     test.each([
       ['missing absence read', 'plan-target-unread'],
       ['occupied path', 'plan-scope-refused'],
-      ['wrong create base', 'invalid-decision'],
       ['same active rule with different metadata', 'plan-scope-refused'],
       ['two new leaves with identical bodies', 'plan-scope-refused'],
     ] as const)('no effect for %s', async (scenario, reason) => {
       const { h, outcomes } = await setup();
       const updates = [scenario === 'occupied path' ? create(CORE_ID)
-        : scenario === 'wrong create base' ? { ...create(), baseSha256: 'f'.repeat(64) }
         : scenario === 'same active rule with different metadata' ? create(path, 'Synthetic core: a fictional test team.')
         : create()];
       if (scenario === 'two new leaves with identical bodies') updates.push(create('core/calendar/weekly'));
@@ -2999,21 +2995,19 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
       expect(h.strategy.getReviewedThroughSequence()).toBe(h.cm.getAllMessages().at(-1)!.sequence);
     }, 30_000);
 
-    test('a wrong base gets one correction before any write; the corrected plan is written once and credited', async () => {
+    test('a base of no version the pass was shown refuses nothing: the Host writes against its own read', async () => {
       const h = await harness({ nativeReview: { startHeadroomTokens: 500_000 } });
       await h.say('The fictional team now meets on Thursdays.');
       gitBundle(h);
       landingWrites(h);
       const stages = stagedOf(h);
-      const base = digest(h.review.noteBody(NOTE));
       const plan = (b: string) => json({ action: 'plan', summary: 's', candidates: ['thursdays'],
         updates: [{ path: NOTE, mode: 'update', baseSha256: b, content: 'Meetings are on Thursdays (User).' }] });
       h.scripted.completeReplies.push(json({ action: 'lookup', queries: [{ text: 'meetings' }], shows: [NOTE] }),
-        plan('0'.repeat(64)), plan(base));
+        plan('0'.repeat(64)));
       await h.fw.maintenanceTick();
-      expect(stages).toEqual([{ code: 'credited', stage: { correction: 'plan-base-mismatch' } }]);
-      expect(reviewRequests(h)).toHaveLength(3);
-      expect(sent(h, 2)).toContain(`the \\"baseSha256\\" of ${NOTE} is not that of the version this pass read, which is ${base}`);
+      expect(stages).toEqual([{ code: 'credited', stage: {} }]);
+      expect(reviewRequests(h)).toHaveLength(2);
       expect(h.review.calls.map((c) => c.op)).toEqual(['query', 'show', 'write']);
       expect(h.strategy.getReviewedThroughSequence()).toBe(h.cm.getAllMessages().at(-1)!.sequence);
     }, 30_000);
@@ -3025,6 +3019,7 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
       const nothing = json({ action: 'no_change', summary: 'covered', candidates: [] });
       const candidates = json({ action: 'no_change', summary: 'covered', candidates: ['thursdays'] });
       const garbage = () => text('no decision here');
+      const blind = json({ action: 'plan', summary: 's', candidates: ['thursdays'], updates: [{ path: NOTE, mode: 'create', content: 'Meetings are on Thursdays (User).' }] });
       const empty = () => [] as ContentBlock[];
       const planOf = (h: H, base = digest(h.review.noteBody(NOTE))) => json({ action: 'plan', summary: 's', candidates: ['thursdays'],
         updates: [{ path: NOTE, mode: 'update', baseSha256: base, content: 'Meetings are on Thursdays (User).' }] });
@@ -3040,8 +3035,8 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
       }
 
       test('two different causes are each corrected once; the plan is then written once and credited', async () => {
-        const { h, stages, writes } = await scene((h) => [garbage, read, planOf(h, '0'.repeat(64)), planOf(h)]);
-        expect(stages).toEqual([{ code: 'credited', stage: { correction: 'invalid-decision-no-json-object,plan-base-mismatch' } }]);
+        const { h, stages, writes } = await scene((h) => [garbage, read, blind, planOf(h)]);
+        expect(stages).toEqual([{ code: 'credited', stage: { correction: 'invalid-decision-no-json-object,plan-scope-refused' } }]);
         expect(reviewRequests(h)).toHaveLength(4);
         expect(writes).toEqual([NOTE]);
       }, 30_000);
@@ -3556,7 +3551,7 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
     describe('C5: corrections around a write refusal', () => {
       const dated = json({ action: 'plan', summary: 'venue', candidates: ['pier seven'], updates: [
         { path: VENUE, mode: 'create', baseSha256: 'absent',
-          content: '---\ntype: Memory\ntitle: Venue\ndescription: Venue.\nverified_at: yesterday\n---\nPier Seven.\n' }] });
+          content: '---\ntype: Memory\ntitle: Venue\ndescription: Venue.\nexpires: tomorrow\n---\nPier Seven.\n' }] });
       async function scene(replies: ReturnType<typeof json>[]) {
         const h = await harness({ nativeReview: { startHeadroomTokens: 500_000 } });
         await h.say('The fictional team now meets at Pier Seven.');
@@ -4768,7 +4763,6 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
     'plan-search-required',
     'plan-target-unread',
     'plan-target-truncated',
-    'plan-base-mismatch',
     'plan-write-preflight-failed',
     'write-refused',
   ] as const)('native update reports %s without credit', async (site) => {
@@ -4795,11 +4789,11 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
       }
       return text(JSON.stringify({
         action: 'plan', summary: 'record correction', candidates: ['thursdays'],
-        updates: [{ path: id, mode: 'update', baseSha256: site === 'plan-base-mismatch' ? '0'.repeat(64) : base,
+        updates: [{ path: id, mode: 'update', baseSha256: base,
           content: 'We meet on Thursdays.' }],
       }));
     };
-    const corrected = ['plan-base-mismatch', 'plan-target-unread', 'plan-target-truncated', 'plan-search-required'].includes(site);
+    const corrected = ['plan-target-unread', 'plan-target-truncated', 'plan-search-required'].includes(site);
     h.scripted.completeReplies.push(
       json({ action: 'lookup', queries: site === 'plan-search-required' ? [] : [{ text: 'meetings' }], shows: [id] }),
       // These get a corrective round; the resident repeats the reply and the refusal stands.
@@ -22094,29 +22088,8 @@ describe.if(HAS_SHARED_ROUND)('bounded failure-boundary diagnostics, credit-unpr
     agent.contextBudgetTokens = LIMIT_70K;
   }
 
-  test('notes/ create refusal boundaries (existing target, invalid create base) are classified with fixed details, correctable once, and never leak note IDs', async () => {
-    // (a) notes/ create with non-absent baseSha256: parser classifies as invalid-decision/base-invalid before write, no note IDs.
-    const badBase = await harness({ nativeReview: { startHeadroomTokens: 500_000 } });
-    await badBase.say('Pier Seven gate opens at nine.');
-    const badPlan = json({
-      action: 'plan', summary: 'create gate note', candidates: ['Pier Seven'],
-      updates: [{ path: NEW_NOTE, mode: 'create', baseSha256: '0'.repeat(64), content: 'Pier Seven opens at nine.' }],
-    });
-    badBase.scripted.completeReplies.push(
-      json({ action: 'lookup', queries: [{ text: 'Pier Seven' }], shows: [NOTE] }),
-      badPlan,
-      badPlan,
-    );
-    await badBase.fw.maintenanceTick();
-    expect(badBase.strategy.getReviewedThroughSequence()).toBe(0);
-    expect(badBase.review.calls.some((c) => c.op === 'write')).toBe(false);
-    const badBaseNotice = badBase.notices.find((n) => n.kind === REVIEW_PASS_FAILED_KIND)!;
-    expect(badBaseNotice.data).toEqual({
-      code: 'invalid-decision', category: 'reply-unusable', detail: 'base-invalid',
-    });
-    expect(JSON.stringify(badBaseNotice)).not.toContain(NEW_NOTE);
-
-    // (b) notes/ create targeting an existing search hit: previously unclassified pass-failed; one correction mends it.
+  test('a notes/ create of an existing target is classified with a fixed detail, correctable once, and never leaks the note ID', async () => {
+    // A notes/ create targeting an existing search hit: previously unclassified pass-failed; one correction mends it.
     const existsFix = await harness({ nativeReview: { startHeadroomTokens: 500_000 } });
     await existsFix.say('Meetings moved to Thursdays.');
     const noteBase = digest(existsFix.review.noteBody(NOTE));
