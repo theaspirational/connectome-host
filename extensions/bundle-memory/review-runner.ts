@@ -86,6 +86,7 @@ import {
   timelineFileKind, timelineFoldState, timelineNeedsNotes, timelineRecordNeedsFold, timelineSourceIds, timelineTypeFault, TIMELINE_NAMESPACE, type TimelineSource,
   type TimelineSourceRow,
 } from './timeline-file.js';
+import { withServiceFields } from './page-fields.js';
 import type { LateSourcePage, LateSourceReader, LateSourceRefusal } from './late-transcript.js';
 import { LATE_REVIEW_ASSISTANT_PARTICIPANT } from './late-budget.js';
 import {
@@ -970,6 +971,7 @@ function projectReviewableUnit(rows: readonly StoredMessage[], signedThinking = 
 export interface ReadBeforeWriteUpdate {
   path: string;
   mode: 'create' | 'update';
+  /** The version the reply says it changes. The Host has its own from its read, and asks only where it read several (resolveBase). */
   baseSha256?: string;
   /** The whole page. With `patch` it is empty until the Host has applied the patch (resolvePatches). */
   content: string;
@@ -1688,20 +1690,9 @@ export function parseReadBeforeWriteStep(
         refuse('content-invalid', sizeFault(`the "content" of ${path}`, bytes, MAX_RBW_UPDATE_BYTES, 'bytes'));
       }
       let baseSha256: string | undefined;
-      if (item.baseSha256 !== undefined) {
-        if (typeof item.baseSha256 !== 'string') {
-          refuse('base-invalid', `the "baseSha256" of ${path} must be a string`);
-        }
-        const trimmedBase = (item.baseSha256 as string).trim();
-        if (mode === 'create') {
-          if (trimmedBase !== 'absent') {
-            refuse('base-invalid', `the "baseSha256" of ${path} must be "absent" for a create`);
-          }
-        } else if (!SHA256_HEX_RE.test(trimmedBase)) {
-          refuse('base-invalid', `the "baseSha256" of ${path} must be the 64-hex lowercase sha256 that "shows" returned`);
-        }
-        baseSha256 = trimmedBase;
-      }
+      // The Host writes against the version it read for this pass; a base that is none is as none given (resolveBase).
+      const named = typeof item.baseSha256 === 'string' ? item.baseSha256.trim() : '';
+      if (mode === 'create' ? named === 'absent' : SHA256_HEX_RE.test(named)) baseSha256 = named;
       let rationale: string | undefined;
       if (item.rationale !== undefined) {
         if (typeof item.rationale !== 'string') {
@@ -3872,6 +3863,8 @@ async function runReadBeforeWriteReview(params: {
   const seenQueryHitIds = new Set<string>();
   let incompleteQueryReason: string | null = null;
   const shownById = new Map<string, ReviewShowResult>();
+  // The versions of each page the pass was shown.
+  const readVersions = new Map<string, Set<string>>();
   // The latest read of each page that a round the model answered carried. A fold may remove a read before it was
   // ever sent: that one is no evidence for anything the pass writes, and an earlier version the model did see
   // stays the evidence (also once folded away). Without a fold this is shownById at every decision.
@@ -3964,10 +3957,10 @@ async function runReadBeforeWriteReview(params: {
   };
   // A refusal of one page of a plan, with the fixed code of the pass's own kind. `text`: another key or wording than the code's.
   const pageRefused = (code: 'plan-target-unread' | 'plan-target-truncated' | 'plan-base-mismatch' | 'plan-read-evicted', page: string,
-                       reason: string, text: Omit<ReviewRefusal, 'code'> = {}, detail?: string): MemoryReviewFailure => because({
+                       reason: string, text: Omit<ReviewRefusal, 'code'> = {}): MemoryReviewFailure => because({
     ok: false,
-    ...(native ? { nativeFailureCode: code, ...(detail ? { nativeFailureDetail: detail } : {}) } : {}),
-    ...lateCode(detail === 'create-base-not-absent' ? 'plan-create-base-not-absent' : code),
+    ...(native ? { nativeFailureCode: code } : {}),
+    ...lateCode(code),
     reason,
   }, { code, ...text, vars: { page, ...text.vars } });
   // A plan outside its scope: `detail` is the fixed word of the fault.
@@ -4013,16 +4006,13 @@ async function runReadBeforeWriteReview(params: {
         return pageRefused('plan-base-mismatch', path, `Read-before-write refused update: ${path} read state does not match confirmed core`,
           { key: 'plan-base-moved' });
       }
-      if (update.baseSha256 !== undefined && update.baseSha256 !== base) {
+      // With one version read in the pass there is none to confuse it with, so a wrong or missing base says nothing.
+      if (update.baseSha256 !== undefined && update.baseSha256 !== base && (readVersions.get(path)?.size ?? 0) > 1) {
         return pageRefused('plan-base-mismatch', path, `Read-before-write base version mismatch for ${path}`, { vars: { sha: base } });
       }
       return { base };
     }
     if (observedCore) return targetExists(path, `Read-before-write refused blind create: ${path} already exists (use mode "update")`);
-    if (update.baseSha256 !== undefined && update.baseSha256 !== 'absent') {
-      return pageRefused('plan-base-mismatch', path, `Read-before-write base version mismatch for create of ${path}`,
-        { vars: { sha: '"absent"' } }, 'create-base-not-absent');
-    }
     // Native core create: a new always-injected concept needs positive
     // absence evidence from this pass, not just a missing snapshot entry
     // (the snapshot omits a core file that embeds DNA). Search is
@@ -5540,6 +5530,7 @@ async function runReadBeforeWriteReview(params: {
         answered.push(asks.shows[si]!);
         readCallsUsed++;
         shownById.set(conceptId, shown);
+        if (shown.sha256) readVersions.set(conceptId, (readVersions.get(conceptId) ?? new Set()).add(shown.sha256));
         evicted.delete(conceptId);
         roundShown.push(shown);
       }
@@ -5608,6 +5599,10 @@ async function runReadBeforeWriteReview(params: {
         if (correct(mending.get(failure), responseText)) continue rounds;
         return failure;
       }
+      // Before every check of the text: what is not the Review's to decide on a page is filled, not refused. (A Gap Review
+      // looks at an old stretch: when it checked a page is not for the Host to say.)
+      const today = late ? undefined : new Date().toISOString().slice(0, 10);
+      for (const update of step.updates) update.content = withServiceFields(update.content, wholeBefore(update), today);
     }
 
     let nativeOmittedOwnThinkingCount = 0;

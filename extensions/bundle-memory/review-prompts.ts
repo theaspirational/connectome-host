@@ -247,8 +247,8 @@ const specs: Record<string, ReviewPromptSpec> = {
   },
   contentFormat: {
     text: 'Each "content" is the whole file: a YAML frontmatter block ("---", then type, title and description lines, then "---"), ' +
-      'then the body. {typeRule}On an update, keep type and any verified, generated, stale or supersedes field as "shows" ' +
-      'returned them. For facts that go stale, also set verified_at and, when known, expires.',
+      'then the body. {typeRule}On an update the host keeps the page\'s type and any okf_id, verified, generated, stale or ' +
+      'supersedes field. For facts that go stale, also set verified_at and, when known, expires.',
     vars: ['typeRule'],
   },
   contentFormatTypes: { text: '"type" must be one of: {types}. ', vars: ['types'] },

@@ -152,7 +152,8 @@ describe('native decision locator (tolerant) vs the legacy strict parser', () =>
     expect(codeOf(() => native(plan({ ...base, path: 'meta/purpose' })))).toBe('path-refused');
     expect(codeOf(() => native(plan({ ...base, mode: 'delete' })))).toBe('mode-unsupported');
     expect(codeOf(() => native(plan({ ...base, content: '' })))).toBe('content-invalid');
-    expect(codeOf(() => native(plan({ ...base, baseSha256: 'not-a-hash' })))).toBe('base-invalid');
+    // A base that is no hash is as none given: the Host has its own from its read.
+    expect(native(plan({ ...base, baseSha256: 'not-a-hash' }))).toEqual({ action: 'plan', summary: '', candidates: [], updates: [{ path: 'notes/a', mode: 'update', content: 'x' }] });
     expect(codeOf(() => native(plan({ ...base, path: 7 })))).toBe('field-invalid');
     expect(codeOf(() => native(JSON.stringify({ action: 'plan', updates: Array.from({ length: 5 }, (_, i) => ({ ...base, path: `notes/n${i}` })) }))))
       .toBe('too-many-updates');
@@ -234,8 +235,6 @@ describe('the corrective round text', () => {
       [plan({ ...page, mode: 'replace' }), 'the update of notes/a has "mode" "replace"; this pass takes "create", "update"'],
       [plan({ ...page, content: '' }), 'the update of notes/a needs a non-empty "content" or a "patch"'],
       [plan({ ...page, mode: 'create', baseSha256: undefined, content: undefined }), 'the create of notes/a needs a non-empty "content"'],
-      [plan({ ...page, baseSha256: 'abc' }), 'the "baseSha256" of notes/a must be the 64-hex lowercase sha256'],
-      [plan({ ...page, mode: 'create' }), 'the "baseSha256" of notes/a must be "absent" for a create'],
       [plan({ ...page, rationale: 'r'.repeat(501) }), 'the "rationale" of notes/a holds 501 characters, at most 500 fit'],
     ];
     for (const [decision, why] of cases) expect(said(decision)).toStartWith(`Your last reply could not be used: ${why}`);

@@ -944,8 +944,10 @@ already exists (with a fixed `detail`: `update-count`, `path-outside-scope`,
 `create-target-exists`); `plan-read-context-unproven` rejects an altered
 private lookup tail. For each update, `plan-search-required`,
 `plan-target-unread` (including a core create whose absence was not read in
-this pass), `plan-target-truncated`, and `plan-base-mismatch` (including
-`create-base-not-absent`) identify the failed read-before-write check.
+this pass), `plan-target-truncated`, and `plan-base-mismatch` (the page
+changed after the pass read it, or the plan names an older of several versions
+it read) identify the failed read-before-write check. A missing or wrong
+`baseSha256` alone refuses nothing: the Host writes against its own read.
 `plan-write-preflight-failed` means the Review client, confirmed core
 (including `confirmed-core-unavailable` before the loop) or write journal
 was unavailable before the first dispatch. `lookup-failed` names
