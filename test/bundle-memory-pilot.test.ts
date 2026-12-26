@@ -1286,6 +1286,6 @@ describe('Bundle Memory Pilot — Connectome-host worktree slice', () => {
       estimateTokens: () => 50,
     });
     expect(dnaEditRes.ok).toBe(false);
-    if (!dnaEditRes.ok) expect(dnaEditRes.reason).toContain('protected DNA');
+    if (!dnaEditRes.ok) expect(dnaEditRes.reason).toContain('names dna/, which no Review reads or writes');
   });
 });

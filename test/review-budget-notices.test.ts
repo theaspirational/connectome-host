@@ -165,9 +165,8 @@ async function fixture() {
   const sends: number[] = [];
   /** One Review pass through the real runner's native branch, with a scripted request estimate. */
   const pass = (o: { requestTokens: number; ceilingTokens: number; configuredLimitTokens: number;
-    /** Per-round estimates and replies (default: every round o.requestTokens, reply no_change). */
+    /** The estimate of each round's request, told by the rounds it holds, and the replies (default: every round o.requestTokens, reply no_change). */
     roundTokens?: number[]; replies?: string[] }) => {
-    let estimated = 0;
     const replies = [...(o.replies ?? [])];
     return runMemoryReview(coordinator, {
     messages: messages as never,
@@ -180,7 +179,7 @@ async function fixture() {
       prefix: { messages: [], system: 'synthetic', assistantParticipant: AGENT, config: { model: 'mock', maxTokens: 100 } } as never,
       ceiling: { ok: true, ceilingTokens: o.ceilingTokens, configuredLimitTokens: o.configuredLimitTokens, overrideActive: o.ceilingTokens > o.configuredLimitTokens },
       outputReserveTokens: 100,
-      estimateRequestTokens: () => o.roundTokens?.[estimated++] ?? o.requestTokens,
+      estimateRequestTokens: (request: { messages?: readonly unknown[] }) => o.roundTokens?.[Math.floor((request.messages?.length ?? 0) / 2)] ?? o.requestTokens,
       branch: { name: 'main' },
       sendRound: (async () => {
         sends.push(1);
