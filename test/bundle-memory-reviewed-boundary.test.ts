@@ -96,6 +96,33 @@ describe('the state is behind main', () => {
     expect([h.credited().length, okfy.writes]).toEqual([2, 2]);
   }, 60_000);
 
+  test('the same for a Review that gave no record: it is owed as without the restart, and neither its summary nor what it left for the notes stands for one', async () => {
+    const seen: unknown[] = [];
+    for (const restart of [false, true]) {
+      let h = await boot(FILES);
+      await h.say(long('HISTORY'));
+      okfy.locked = restart;
+      okfy.faults = restart ? ['after-refs'] : [];
+      h.adapter.plans.push(JSON.stringify({ action: 'lookup', queries: [{ text: 'meetings' }], shows: ['core/added'] }),
+        JSON.stringify({ action: 'plan', summary: 'SUMMARY-ONLY of it.', candidates: ['a fact'],
+          updates: [{ path: 'core/added', mode: 'create', baseSha256: 'absent', content: page('Fictional rule.') }] }));
+      expect(await reviews(h)).toMatchObject({ ok: !restart });
+      if (restart) {
+        await h.stop();
+        h = await boot(FILES);
+        await h.say('SMALL: meanwhile.');
+        await settles(h);
+        await quiet(h);
+      }
+      expect(h.credited()).toMatchObject([{ handoff: null, summary: 'SUMMARY-ONLY of it.' }]);
+      seen.push(h.strategy.getState().v1TimelineRecords!.map(({ text, summaryOnly }) => ({ text, summaryOnly })));
+      await h.stop();
+      await dispose();
+      provision(true);
+    }
+    expect(seen).toEqual([[{ text: 'SUMMARY-ONLY of it.', summaryOnly: true }], [{ text: 'SUMMARY-ONLY of it.', summaryOnly: true }]]);
+  }, 60_000);
+
   for (const restart of [false, true]) {
     test(`the same for a Review a held turn waits for (${restart ? 'the Host ends too' : 'OKFy alone ends'}): the turn goes on past an open gap, which the page then closes, and no second Review is made`, async () => {
       let h = await boot({ ...FILES, v1GapReview: true });
@@ -150,7 +177,9 @@ describe('the state is behind main', () => {
       await until(() => h.credited().length > 0, 'main says how it ended', () => { later(1_000); });
       const late = h.adapter.late;
       expect(h.credited()).toMatchObject([{ fromSequence: from, throughSequence: through, handoff: expect.stringContaining('RECORD-LATE'),
-        writes: [{ mode: 'create' }], late: { settled: true, ...(closes ? {} : { incomplete: true }) } }]);
+        writes: [{ mode: 'create' }], late: closes ? {} : { incomplete: true } }]);
+      // It is no Review of the time that was proven later.
+      expect(h.credited()[0]!.late).not.toHaveProperty('settled');
       expect(h.strategy.getV1GapRetryStatus()).toMatchObject(closes ? [] : [{ reason: 'no-effect', held: false }]);
       readsAgain(h);
       if (closes) {

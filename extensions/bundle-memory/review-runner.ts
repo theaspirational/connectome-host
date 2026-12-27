@@ -2081,6 +2081,8 @@ export interface ConfirmedReviewWrite {
  * Host-internal; never put on an outcome, a notice or a log as is.
  */
 interface ZeroEffectWriteRefusal {
+  /** What was refused is the plan as a whole (its opening or its publication): no page of it is at fault. */
+  wholePlan?: true;
   /** A Timeline page of this source was written by an earlier attempt and kept. */
   timelineLanded?: true;
   conceptId: string;
@@ -2714,6 +2716,7 @@ async function publishReviewPlan(params: Parameters<typeof applyConfirmedReviewW
     const { path, base } = writes[index]!;
     if (params.zeroEffectRefusal) {
       params.zeroEffectRefusal.value = { conceptId: path, baseSha256: base, operationId: journal.ops[index]!.operationId,
+        ...(plan === undefined || saved ? { wholePlan: true as const } : {}),
         ...(okfyCode ? { okfyCode } : {}), ...(okfyMessage ? { okfyMessage } : {}) };
     }
     return {
@@ -3558,6 +3561,9 @@ export function nativeContentFormatLine(declaredTypes: readonly string[] | null,
 const OKFY_CORRECTABLE_WRITE_REFUSALS: ReadonlySet<string> = new Set(REVIEW_WRITE_REFUSAL_CODES);
 /** Of these, OKFy's scan of every text it stores: words like an instruction to a model, a value like a secret. */
 const OKFY_TEXT_REFUSALS: ReadonlySet<string> = new Set(['E_PROPOSAL_INJECTION', 'E_PROPOSAL_SECRET']);
+/** Whether OKFy refused this one page for what was sent as its text, and not the plan or the state of the store. */
+const refusedForItsText = (refusal: ZeroEffectWriteRefusal): refusal is ZeroEffectWriteRefusal & { okfyCode: string } =>
+  refusal.wholePlan !== true && refusal.okfyCode !== undefined && OKFY_CORRECTABLE_WRITE_REFUSALS.has(refusal.okfyCode);
 
 /**
  * Why the Host refused a reply, in every kind of Review: `code` names the refusal for the log and for the rule that a
@@ -3573,6 +3579,8 @@ export interface ReviewRefusal {
   vars?: PromptVars;
   /** A rule of the protocol the fault is about. */
   more?: string;
+  /** What the page holds is itself the fault (a secret, an instruction): its text goes on no other page (leaveOut). */
+  unrepeatable?: true;
 }
 
 /** The Host's one answer to a reply it refused (prompts.corrections.frame): the exact fault, and how the pass goes on. */
@@ -4520,7 +4528,7 @@ async function runReadBeforeWriteReview(params: {
   // moved base, an uncoded refusal, an unreadable store) is not retried.
   // `record`: the ID of the pass's own timeline page. The Host built it, so only the words it holds are the resident's.
   const mendableWrite = (refusal: ZeroEffectWriteRefusal, record: string | undefined): ReviewRefusal | null => {
-    if (!refusal.okfyCode || !OKFY_CORRECTABLE_WRITE_REFUSALS.has(refusal.okfyCode)) return null;
+    if (!refusedForItsText(refusal)) return null;
     const ofRecord = refusal.conceptId === record;
     if (ofRecord && !OKFY_TEXT_REFUSALS.has(refusal.okfyCode)) return null;
     // A Timeline page an earlier attempt wrote for this source has landed: no correction after it.
@@ -4536,10 +4544,12 @@ async function runReadBeforeWriteReview(params: {
     return ofRecord ? { ...why, key: 'record-refused' } : why;
   };
 
-  // The page OKFy refused with nothing of the plan written, for leaveOut. Not one that moved: a later pass reads it anew.
+  // The page OKFy refused for its text with nothing of the plan written, for leaveOut. Any other refusal (the page or the
+  // branch moved, a merge under way, a failed clone) says nothing against the page: the plan is refused whole, and a later pass reads anew.
   const unwritten = (refusal: ZeroEffectWriteRefusal | undefined): ReviewRefusal | undefined =>
-    refusal?.okfyCode === undefined || refusal.okfyCode === 'E_WRITE_BASE_MOVED' || refusal.timelineLanded ? undefined
-      : { code: `write-refused-${okfyRefusalDetail(refusal.okfyCode)}`, vars: { page: refusal.conceptId } };
+    !refusal || !refusedForItsText(refusal) || refusal.timelineLanded ? undefined
+      : { code: `write-refused-${okfyRefusalDetail(refusal.okfyCode)}`, vars: { page: refusal.conceptId },
+        ...(OKFY_TEXT_REFUSALS.has(refusal.okfyCode) ? { unrepeatable: true as const } : {}) };
 
   // Validate one plan against this pass's own reads and apply it. Every
   // update is checked before the first write; a refusal of the first write
@@ -4557,7 +4567,8 @@ async function runReadBeforeWriteReview(params: {
       { page: ConfirmedReviewWrite | null; timelinePageMissing?: TimelinePageMissingReason } => {
     if (!options.timelineFile) return { page: null };
     const open = decision.incomplete === true || options.lateSource?.saidUnread === true;
-    if (!changed && open && options.timelineFile.nothingNew?.()) return { page: null };
+    // What it leaves for the topic pages is on no page but this one.
+    if (!changed && open && decision.forNotes === undefined && options.timelineFile.nothingNew?.()) return { page: null };
     const source = timelineStretch();
     if (typeof source === 'string') {
       if (source !== 'source-period-unavailable') console.warn('[bundle-memory] v1 timeline page not written: cannot read both source times');
@@ -4582,6 +4593,7 @@ async function runReadBeforeWriteReview(params: {
       ...(handoff !== undefined ? { handoff } : {}),
       ...(forNotes !== undefined ? { forNotes } : {}),
       ...(foldedAtOnce && !unsaid ? { folded: true as const } : {}),
+      ...(recordUnsaid ? { recordless: true as const } : {}),
       ...(late !== undefined ? { gapClosed: !open } : {}),
     });
     if (!page) return { page: null, timelinePageMissing: 'source-period-unavailable' };
@@ -4886,7 +4898,7 @@ async function runReadBeforeWriteReview(params: {
   // of the plan, and what it was to say goes with "for_notes" onto the pass's timeline page, which so stays open for Idle
   // Review. False, and the whole plan is refused as before: the pass has no such page; the plan deletes, moves, folds or
   // splits pages; another page of it links to this one or gave lines to it; or the text would make the record too long to
-  // be read whole. A text the store refused, or one that holds the DNA, is named and not repeated.
+  // be read whole. A text with a secret or an instruction in it, or one that holds the DNA, is named and not repeated.
   type PlanStep = Extract<ReadBeforeWriteStep, { action: 'plan' }>;
   let leftOut = false;
   const leaveOut = (step: PlanStep, refusal: ReviewRefusal | undefined): boolean => {
@@ -4905,7 +4917,7 @@ async function runReadBeforeWriteReview(params: {
       return linesOf(had).some((line) => !kept.has(line) && lines.has(line));
     })) return false;
     const present = new Set(linesOf(wholeBefore(page) ?? ''));
-    const text = refusal.key === 'plan-core-embeds-dna' || refusal.code.startsWith('write-refused-') ? ''
+    const text = refusal.key === 'plan-core-embeds-dna' || refusal.unrepeatable ? ''
       : page.patch ? page.patch.map((edit) => edit.new).join('\n') : conceptBody(page.content).split('\n').filter((line) => !present.has(line.trim())).join('\n').trim();
     const forNotes = [...(step.forNotes !== undefined ? [step.forNotes] : []),
       p.text(text ? 'record.leftOut' : 'record.leftOutNoText', { page: page.path, code: refusal.code, text })].join('\n\n');
@@ -4913,7 +4925,8 @@ async function runReadBeforeWriteReview(params: {
     step.updates.splice(at, 1);
     step.forNotes = forNotes;
     leftOut = true;
-    console.warn(`[bundle-memory] Memory Review left one page out of its plan (${refusal.code}); its timeline page keeps it for Idle Review`);
+    console.warn(`[bundle-memory] Memory Review left one page out of its plan (${refusal.code}); its timeline page ` +
+      (text ? 'keeps its text for Idle Review' : 'names it, without its text'));
     return true;
   };
   // What still stands against a plan once the pages it can do without are left out of it. `check`: the same check again.
@@ -5028,7 +5041,8 @@ async function runReadBeforeWriteReview(params: {
     const writes: ConfirmedReviewWrite[] = [];
     for (const update of updates) {
       const resolved = resolveBase(update);
-      if ('ok' in resolved) return resolved.lateFailureCode === undefined ? { ...resolved, ...lateCode('plan-target-refused') } : resolved;
+      // The same object, not a copy: what may be done about it is kept by it (`mending`).
+      if ('ok' in resolved) return resolved.lateFailureCode === undefined ? Object.assign(resolved, lateCode('plan-target-refused')) : resolved;
       writes.push({ path: update.path, mode: update.mode, content: update.content, base: resolved.base });
     }
     if (deletes.length > 0 || moves.length > 0 || folded.length > 0) {
@@ -5147,7 +5161,7 @@ async function runReadBeforeWriteReview(params: {
   // and points at the stored conversation for what is not there. Without the record the outcome has none and no summary,
   // so the stretch still owes it, and the Host takes it from the conversation again (record-recovery.ts).
   const withoutItsWords = (step: FinalStep, page: ConfirmedReviewWrite | null, refusal: ZeroEffectWriteRefusal | undefined): boolean => {
-    if (!page || refusal?.conceptId !== page.path || refusal.okfyCode === undefined || refusal.okfyCode === 'E_WRITE_BASE_MOVED') return false;
+    if (!page || !refusal || refusal.conceptId !== page.path || !refusedForItsText(refusal)) return false;
     const notes = step.forNotes !== undefined;
     const next = unsaid === null && notes ? 'notes' : unsaid === null || unsaid === 'notes' ? 'record' : unsaid === 'record' && notes ? 'all' : null;
     if (next === null) return false;
@@ -5162,13 +5176,15 @@ async function runReadBeforeWriteReview(params: {
     return true;
   };
   // Write a final decision with the pass's own page, and go on past a refusal of one page of it with nothing written:
-  // a correction where the resident can mend it (`corrected`), or else the plan without that page or its words.
+  // a correction where the resident can mend it (`corrected`), or else the plan without that page or its words. A refusal
+  // of the plan as a whole is tried once more.
   type FinalStep = Extract<ReadBeforeWriteStep, { action: 'no_change' | 'plan' }>;
   const settle = async (
     step: FinalStep, ownPage: ConfirmedReviewWrite | null, round: number, responseText: string,
   ): Promise<MemoryReviewOutcome | MemoryReviewFailure | 'corrected'> => {
     const plan = step.action === 'plan' ? step : undefined;
     let page = ownPage;
+    let again = true;
     for (;;) {
       const refusal: { value?: ZeroEffectWriteRefusal } = {};
       const applied = await executePlan(plan?.updates ?? [], refusal, page, plan?.deletes ?? [], plan?.moves ?? [], plan?.folded ?? []);
@@ -5184,6 +5200,13 @@ async function runReadBeforeWriteReview(params: {
             nativeWriteRefusalDiagnosticLine(round, refusal.value.okfyCode, refusal.value.okfyMessage, corrected));
         }
         if (corrected) return 'corrected';
+        // The plan itself was refused (the branch moved, a merge under way, a failed clone): the same plan once more, on
+        // what is there now and with every check anew, before the pass is given up. No page is at fault, so none is left out.
+        if (again && !refusal.value.timelineLanded && refusal.value.okfyCode !== undefined &&
+            refusal.value.okfyCode !== 'E_WRITE_BASE_MOVED' && !refusedForItsText(refusal.value)) {
+          again = false;
+          continue;
+        }
       }
       if (!withoutItsWords(step, page, refusal.value) && !(plan && leaveOut(plan, mending.get(applied) ?? unwritten(refusal.value)))) {
         // Late: a write OKFy refused with nothing landed has no code of its own.
@@ -5561,8 +5584,12 @@ async function runReadBeforeWriteReview(params: {
     }
     diagnose(step.action.replace(/_/g, '-'));
     leftOut = false;
-    // A plan with nothing but "for_notes" changes no page: a no_change by another name.
-    if (pressureRecord && step.action === 'plan' && step.updates.length === 0) step = { ...step, action: 'no_change' };
+    // A plan that changes no page and gives its record is a no_change by another name. One with neither is refused: what it
+    // was to write is missing. The record of a Pressure Review may be "for_notes" alone.
+    if (!native?.pilotItinerary && step.action === 'plan' && step.updates.length === 0 && !step.deletes && !step.moves && !step.folded &&
+        (pressureRecord || step.handoff !== undefined)) {
+      step = { ...step, action: 'no_change' };
+    }
 
     if (native?.pilotItinerary && step.action !== 'no_change') {
       return {

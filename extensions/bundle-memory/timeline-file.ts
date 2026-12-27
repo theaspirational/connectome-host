@@ -239,6 +239,8 @@ export interface TimelineFileInput {
   forNotes?: string;
   /** Written as already folded (`folded: true`): nothing in it is left for an idle pass to fold. Absent: `folded: false`. */
   folded?: true;
+  /** `handoff` is the Host's own text in place of a record the store refused: the page holds no record. */
+  recordless?: true;
   /** The page of a Gap Review: whether the pass read its stretch to the end, the Host's own fact (`gap_closed`). */
   gapClosed?: boolean;
 }
@@ -297,7 +299,8 @@ export function buildTimelineFile(input: TimelineFileInput): TimelineFile | null
 
   const forNotes = input.forNotes?.trim().replace(/\r\n?/g, '\n');
   const record = handoff || summary || 'No change.';
-  const body = [...(handoff || summary || !forNotes ? [record] : []), ...(forNotes ? [`For notes:\n${forNotes}`] : []),
+  const lead = handoff || summary || !forNotes ? [record] : [];
+  const body = [...lead, ...(forNotes ? [`For notes:\n${forNotes}`] : []),
     ...(handoff && summary && summary !== handoff ? [`## Summary\n\n${summary}`] : [])].join('\n\n');
   // A JSON string is a YAML double-quoted scalar: quotes, backslashes and control characters stay safe.
   const content = [
@@ -313,6 +316,8 @@ export function buildTimelineFile(input: TimelineFileInput): TimelineFile | null
     ...(forNotes ? ['needs_notes: true'] : []),
     // Read where the process ended between the publication and the credit (creditProvenRows).
     ...(input.gapClosed !== undefined ? [`gap_closed: ${input.gapClosed}`] : []),
+    `has_record: ${Boolean(handoff) && !input.recordless}`,
+    `lead_chars: ${lead[0]?.length ?? 0}`,
     '---',
     '',
     body,
@@ -372,6 +377,25 @@ export function timelineNeedsNotes(text: string): boolean {
 export function timelineClosesGap(text: string): boolean {
   const keys = frontmatterLines(text)?.lines.filter((line) => line.startsWith('gap_closed:'));
   return keys?.length === 1 && /^gap_closed:[ \t]+true[ \t]*$/.test(keys[0]!);
+}
+
+/**
+ * What a committed timeline page says at its head, before "For notes:" and the summary, and whether that is the record its
+ * Review gave: by the Host's own fields `has_record` and `lead_chars` (the length of that part). A page an earlier Host
+ * wrote has neither, and one whose body does not end that part there was edited: the whole body then counts as the record.
+ */
+export function timelineLead(text: string): { text: string; record: boolean } {
+  const front = frontmatterLines(text);
+  const body = front ? text.slice(front.end).replace(/^\n---\n?/, '').trim() : text.trim();
+  const field = (key: string): string | undefined => {
+    const lines = front?.lines.filter((line) => line.startsWith(`${key}:`)) ?? [];
+    return lines.length === 1 ? lines[0]!.slice(key.length + 1).trim() : undefined;
+  };
+  const [has, chars] = [field('has_record'), field('lead_chars')];
+  if ((has !== 'true' && has !== 'false') || chars === undefined || !/^\d{1,9}$/.test(chars)) return { text: body, record: true };
+  const end = Number(chars);
+  const whole = end === 0 ? has === 'false' : body.length === end || body.startsWith('\n\n', end);
+  return whole ? { text: body.slice(0, end), record: has === 'true' } : { text: body, record: true };
 }
 
 /**
