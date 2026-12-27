@@ -3690,13 +3690,13 @@ export class BundleMemoryStrategy implements ContextStrategy {
     }
     const outcome = native.started ? await native.started : null;
     if (this.admissionPressure !== pressure || this.detached || this.coordinator.isStopped()) return;
-    // As before the attempt: what the look proves published is credited, and what never was is a failed attempt.
+    // As before the attempt: what the look proves published is credited where main has its page; anything else is a failed attempt.
     if (this.v1PressureWriteStop()) {
       const looked = await this.v1LookBeforeGap(pressure);
       if (looked === 'over' || (looked && opens())) return;
       if (looked && !this.v1PressureWriteStop() && !this.storageFault) {
         if (this.state.reviewedThroughSequence >= boundary) return this.settleV1Pressure(pressure);
-        pressure.lastFailure = { reason: 'review-failed', cause: 'write-not-published' };
+        pressure.lastFailure = { reason: 'review-failed', cause: 'write-not-credited' };
         if (pressure.attempts >= maxAttempts) return this.settleV1Pressure(pressure, pressure.lastFailure);
         this.nativeDeclineRetryAt = this.now() + this.v1RetryPause(pressure.attempts);
         return;

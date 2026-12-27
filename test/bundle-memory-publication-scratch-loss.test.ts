@@ -296,11 +296,12 @@ describe.skipIf(!PYTHON)('OKFy\'s private directory is lost, with the real OKFy'
       expect([has('notes/a'), h.kinds().filter(kind => kind === 'gap').length, h.strategy.getV1Gaps().length]).toEqual([false, 1, 1]);
     }, 60_000);
 
-    test(`while a plan is staged, ${what}, once: the same stretch is reviewed again and published once, with no gap`, async () => {
+    test(`while a plan is staged, ${what}, once: the stretch is published once, with no gap, ${point === 'staged' ? 'by the same plan sent again' : 'by the next Review'}`, async () => {
       const h = await boot();
       at[point] = lose;
       const stretch = await underPressure(h, 2);
-      expect([at[point], h.adapter.plans]).toEqual([undefined, []]);
+      // Two replies make a Review: a plan refused as a whole is sent once more, and the model is not asked again.
+      expect([at[point], h.adapter.plans.length]).toEqual([undefined, point === 'staged' ? 2 : 0]);
       expect([commits(), has('notes/a'), h.held(), h.attempts().map(a => a.intent?.phase)]).toEqual([1, true, false, ['settled']]);
       expect(h.strategy.getV1Timeline()).toMatchObject([{ kind: 'credited', ...stretch }]);
       expect(h.strategy.getV1Gaps()).toEqual([]);
@@ -318,7 +319,7 @@ describe.skipIf(!PYTHON)('OKFy\'s private directory is lost, with the real OKFy'
   }, 60_000);
 
   for (const [point, landed] of [['intent', false], ['outcome', true]] as const) {
-    test(`after the attempt was opened, and OKFy killed ${landed ? 'after' : 'before'} the refs moved: held as unknown, and settled by OKFy's evidence alone`, async () => {
+    test(`after the attempt was opened, and OKFy killed ${landed ? 'after' : 'before'} the refs moved: held as unknown, settled by OKFy's evidence alone, and the turn that waits reviews the stretch again`, async () => {
       const h = await boot();
       const pid = child();
       let unknown: unknown;
@@ -336,9 +337,8 @@ describe.skipIf(!PYTHON)('OKFy\'s private directory is lost, with the real OKFy'
       expect(child()).not.toBe(pid);
       expect(h.attempts().map(a => a.intent?.outcome)).toEqual([landed ? 'published' : 'not-published']);
       expect([commits(), has('notes/a')]).toEqual(landed ? [1, true] : [0, false]);
-      expect(h.strategy.getV1Gaps()).toMatchObject([stretch]);
-      // This recipe writes no timeline page, which is what a later credit is taken from (bundle-memory-publication-pressure.test.ts).
-      expect([h.kinds(), h.strategy.getReviewedThroughSequence()]).toEqual([['gap'], 0]);
+      // This recipe writes no timeline page, which is what the credit would be taken from (bundle-memory-reviewed-boundary.test.ts).
+      expect([h.strategy.getV1Gaps(), h.kinds(), h.strategy.getReviewedThroughSequence()]).toEqual([[], ['credited'], stretch.throughSequence]);
       await nextReviewWorks(h);
       expect(has('notes/a')).toBe(landed);
     }, 60_000);
