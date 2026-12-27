@@ -33,6 +33,7 @@ const SECOND_LOOK_MS = 2_000;
 const DEFAULT_BASE_URL = 'https://chatgpt.com/backend-api/codex';
 
 interface SignIn { document: Json; token: string; refresh?: string; accountId?: string }
+type Credential = Readonly<{ token: string; accountId?: string }>;
 
 export interface ChatGptAuthConfig {
   codexHome?: string;
@@ -62,14 +63,14 @@ export class ChatGptAuth implements CodexAuthProvider {
   private readonly onLoginRequired: (details: { verificationUrl: string; userCode: string }) => void;
   private readonly onWriteBack?: (file: string, error?: string) => void;
   /** What is stored, renewed if need be; undefined when that is no sign-in. Never waits for a person. */
-  private authPromise: Promise<string | undefined> | null = null;
+  private authPromise: Promise<Credential | undefined> | null = null;
   private authIsRefresh = false;
-  private loginPromise: Promise<string> | null = null;
+  private loginPromise: Promise<Credential> | null = null;
   /** Aborts the login while it waits for the person. */
   private pendingLogin: AbortController | null = null;
   private disposed = false;
   // The pair that ordinary calls use now. Kept out of object dumps.
-  #current?: Readonly<{ token: string; accountId?: string }>;
+  #current?: Credential;
   /** The token handed out last: after a 401, another one in the file means that somebody has renewed it. */
   #used?: string;
   /** A refresh token that OpenAI refused: asking again with it changes nothing. */
@@ -93,11 +94,16 @@ export class ChatGptAuth implements CodexAuthProvider {
   }
 
   async getAccessToken(forceRefresh = false): Promise<string> {
+    return (await this.getCredential(forceRefresh)).token;
+  }
+
+  /** The token with the account that it belongs to: by the time a caller goes on, another renewal may be under way. */
+  async getCredential(forceRefresh = false): Promise<Credential> {
     return await this.stored(forceRefresh) ?? await this.signedIn();
   }
 
   /** One look at the store at a time; whoever asks meanwhile gets its outcome. */
-  private stored(refresh: boolean): Promise<string | undefined> {
+  private stored(refresh: boolean): Promise<Credential | undefined> {
     if (this.authPromise) {
       if (!refresh || this.authIsRefresh) return this.authPromise;
       const again = () => this.stored(true);
@@ -105,13 +111,13 @@ export class ChatGptAuth implements CodexAuthProvider {
     }
     this.#current = undefined;
     this.authIsRefresh = refresh;
-    const promise: Promise<string | undefined> = this.acquire(refresh).finally(() => { if (this.authPromise === promise) this.authPromise = null; });
+    const promise: Promise<Credential | undefined> = this.acquire(refresh).finally(() => { if (this.authPromise === promise) this.authPromise = null; });
     this.authPromise = promise;
     return promise;
   }
 
   /** Nobody is signed in: the login that is under way, or a new one, unless this Host may not ask for one. */
-  private async signedIn(): Promise<string> {
+  private async signedIn(): Promise<Credential> {
     if (this.requireExistingLogin) throw new MembraneError({ type: 'auth', retryable: false, rawError: undefined, message: this.existingLoginMessage() });
     for (;;) {
       const login = this.loginPromise ?? this.startLogin();
@@ -199,9 +205,10 @@ export class ChatGptAuth implements CodexAuthProvider {
 
   private async read(url: string): Promise<unknown> {
     for (let renewed = false; ; renewed = true) {
-      if ((!this.#current || renewed) && !await this.stored(renewed)) throw new Error('not signed in to ChatGPT');
-      const { token, accountId } = this.#current ?? {};
-      if (!token) throw new Error('The ChatGPT account changed during the request');
+      // A look at the store would keep a private Review waiting, so what is in use serves while it is good.
+      const current = !renewed && this.#current && (expiryOf(this.#current.token) ?? Infinity) > Date.now() ? this.#current : await this.stored(renewed);
+      if (!current) throw new Error('not signed in to ChatGPT');
+      const { token, accountId } = current;
       if (renewed) this.#renewedForRead = token;
       const response = await fetch(url, { redirect: 'error', signal: AbortSignal.timeout(15_000),
         headers: { accept: 'application/json', authorization: `Bearer ${token}`, ...(accountId ? { 'ChatGPT-Account-Id': accountId } : {}) } });
@@ -263,7 +270,7 @@ export class ChatGptAuth implements CodexAuthProvider {
     try { if (this.#unsaved) this.load(); } catch { /* told through onWriteBack */ }
   }
 
-  private async acquire(force: boolean): Promise<string | undefined> {
+  private async acquire(force: boolean): Promise<Credential | undefined> {
     if (this.disposed) throw new Error('The Host is stopping');
     const stored = this.load();
     if (stored) {
@@ -288,11 +295,11 @@ export class ChatGptAuth implements CodexAuthProvider {
     return undefined;
   }
 
-  private accept(stored: SignIn): string {
-    this.#current = Object.freeze({ token: stored.token, ...(stored.accountId ? { accountId: stored.accountId } : {}) });
+  private accept(stored: SignIn): Credential {
+    const credential = this.#current = Object.freeze({ token: stored.token, ...(stored.accountId ? { accountId: stored.accountId } : {}) });
     this.#used = stored.token;
     this.refreshAvailable = stored.refresh !== undefined && stored.refresh !== this.#refused;
-    return stored.token;
+    return credential;
   }
 
   private async renew(stored: SignIn): Promise<SignIn> {
@@ -315,7 +322,7 @@ export class ChatGptAuth implements CodexAuthProvider {
         throw error;
       }
       const then = this.fromDisk(), replaces = this.#unsaved ? this.#unsaved.replaces : now.refresh;
-      if (then !== 'unreadable' && then?.refresh !== replaces) {
+      if (typeof then !== 'string' && then?.refresh !== replaces) {
         // Signed in again, or out, while OpenAI answered.
         this.#unsaved = undefined;
         if (!then) throw new ChatGptLoginError('refused', 'the sign-in was removed');
@@ -325,9 +332,9 @@ export class ChatGptAuth implements CodexAuthProvider {
     } finally { release(); }
   }
 
-  private startLogin(): Promise<string> {
+  private startLogin(): Promise<Credential> {
     const attempt = this.pendingLogin = new AbortController();
-    const promise: Promise<string> = this.signIn(attempt).finally(() => {
+    const promise: Promise<Credential> = this.signIn(attempt).finally(() => {
       if (this.pendingLogin === attempt) this.pendingLogin = null;
       if (this.loginPromise === promise) this.loginPromise = null;
     });
@@ -335,7 +342,7 @@ export class ChatGptAuth implements CodexAuthProvider {
     return promise;
   }
 
-  private async signIn(attempt: AbortController): Promise<string> {
+  private async signIn(attempt: AbortController): Promise<Credential> {
     try {
       if (this.disposed) throw new Error('The Host is stopping');
       const device = await requestDeviceCode(attempt.signal);
@@ -347,7 +354,7 @@ export class ChatGptAuth implements CodexAuthProvider {
       try {
         const before = this.fromDisk();
         this.#unsaved = undefined;
-        return this.accept(this.save(signInDocument(tokens), before === 'unreadable' ? undefined : before?.refresh));
+        return this.accept(this.save(signInDocument(tokens), typeof before === 'string' ? undefined : before?.refresh));
       } finally { release(); }
     } catch (error) {
       if (!(error instanceof ChatGptLoginError)) throw error;
@@ -355,32 +362,27 @@ export class ChatGptAuth implements CodexAuthProvider {
     }
   }
 
-  private fromDisk(): SignIn | undefined | 'unreadable' {
-    try { return this.parse(readFileSync(this.file, 'utf8')); }
+  /** A file that is no JSON was cut off, or is being written by another program: that is no sign-in, but no logout either. */
+  private fromDisk(): SignIn | undefined | 'unreadable' | 'broken' {
+    let content: string;
+    try { content = readFileSync(this.file, 'utf8'); }
     catch (error) { return (error as NodeJS.ErrnoException).code === 'ENOENT' ? undefined : 'unreadable'; }
+    // The parser's message can quote the file, so it isn't passed on.
+    try { return signInOf(JSON.parse(content)); } catch { return 'broken'; }
   }
 
   /** The sign-in as it stands: a pair that waits to be written, or the file. Undefined when nobody is signed in to ChatGPT. */
   private load(): SignIn | undefined {
     const onDisk = this.fromDisk();
     if (this.#unsaved) {
-      // Whoever changed the file since has the last word; a file that can't be read says nothing.
-      if (onDisk === 'unreadable' || onDisk?.refresh === this.#unsaved.replaces) return this.save(this.#unsaved.document, this.#unsaved.replaces);
+      // Whoever changed the file since has the last word; a file that can't be read, or is broken, says nothing.
+      if (typeof onDisk === 'string' || onDisk?.refresh === this.#unsaved.replaces) return this.save(this.#unsaved.document, this.#unsaved.replaces);
       this.#unsaved = undefined;
     }
-    if (onDisk !== 'unreadable') return onDisk;
+    if (onDisk === 'broken') console.error(`[openai-codex] ${this.file} isn't valid JSON, so it holds no sign-in`);
+    if (onDisk !== 'unreadable') return onDisk === 'broken' ? undefined : onDisk;
     if (this.requireExistingLogin) return undefined;
     throw new Error(`The ChatGPT sign-in in ${this.file} could not be read`);
-  }
-
-  private parse(content: string): SignIn | undefined {
-    let document: unknown;
-    try { document = JSON.parse(content); }
-    // The parser's message can quote the file, so it isn't passed on.
-    catch { console.error(`[openai-codex] ${this.file} isn't valid JSON, so it holds no sign-in`); return undefined; }
-    if (!isJson(document) || !isJson(document.tokens) || (document.auth_mode ?? 'chatgpt') !== 'chatgpt') return undefined;
-    const token = text(document.tokens.access_token), refresh = text(document.tokens.refresh_token), accountId = text(document.tokens.account_id);
-    return token ? { document, token, ...(refresh ? { refresh } : {}), ...(accountId ? { accountId } : {}) } : undefined;
   }
 
   private save(document: Json, replaces: string | undefined): SignIn {
@@ -389,7 +391,7 @@ export class ChatGptAuth implements CodexAuthProvider {
     try { writeWhole(this.file, JSON.stringify(document, null, 2) + '\n'); this.#unsaved = undefined; }
     catch (error) { problem = (error as NodeJS.ErrnoException).code ?? 'write failed'; }
     this.onWriteBack?.(this.file, problem);
-    return this.parse(JSON.stringify(document))!;
+    return signInOf(document)!;
   }
 
   /**
@@ -409,6 +411,12 @@ export class ChatGptAuth implements CodexAuthProvider {
       }
     } catch (error) { closeSync(fd); throw error; }
   }
+}
+
+function signInOf(document: unknown): SignIn | undefined {
+  if (!isJson(document) || !isJson(document.tokens) || (document.auth_mode ?? 'chatgpt') !== 'chatgpt') return undefined;
+  const token = text(document.tokens.access_token), refresh = text(document.tokens.refresh_token), accountId = text(document.tokens.account_id);
+  return token ? { document, token, ...(refresh ? { refresh } : {}), ...(accountId ? { accountId } : {}) } : undefined;
 }
 
 /** Whether a token has to be renewed before it is used. */

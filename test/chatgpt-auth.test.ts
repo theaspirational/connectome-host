@@ -165,6 +165,30 @@ describe('the token', () => {
     expect(login.read()!.tokens.access_token).toBe(token);
   });
 
+  test('is not lost to a file that another program has cut off for a moment', async () => {
+    login.signedIn('account-one', EXPIRED);
+    const auth = make(), whole = JSON.stringify(login.read());
+    login.openai.answer = path => { if (path === '/oauth/token') writeFileSync(login.file, ''); return undefined; };
+    const token = await auth.getAccessToken();
+    expect(whole).not.toContain(token);
+    expect(login.read()!.tokens).toMatchObject({ access_token: token, refresh_token: 'refresh-2' } as never);
+  });
+
+  test('goes out with its own account while the next renewal waits', async () => {
+    login.signedIn('account-one', EXPIRED);
+    const real = globalThis.fetch, seen: (string | null)[] = [];
+    globalThis.fetch = Object.assign(async (url: string | URL | Request, init?: RequestInit) => {
+      if (!String(url).endsWith('/responses')) { await Bun.sleep(20); return real(url, init); }
+      seen.push(new Headers(init?.headers).get('chatgpt-account-id'));
+      return completed();
+    }, { preconnect() {} }) as typeof fetch;
+    try {
+      const auth = make(), adapter = new CodexSubscriptionAdapter({ authProvider: auth });
+      await Promise.all([adapter.complete(request), adapter.complete(request), auth.getAccessToken(true)]);
+    } finally { globalThis.fetch = real; }
+    expect(seen).toEqual(['account-one', 'account-one']);
+  });
+
   test('that can\'t be written stays in use and is written later', async () => {
     login.signedIn('account-one', EXPIRED);
     const seen: Array<string | undefined> = [], auth = make({ onWriteBack: (_file, error) => seen.push(error) }), home = login.config.codexHome;
@@ -324,6 +348,18 @@ describe('what is read from the account', () => {
     expect(login.openai.bearer).toBe('Bearer ' + access_token);
   });
 
+  test('an idle agent goes on reading its limits when the token that a read has renewed ends too', async () => {
+    login.signedIn();
+    const auth = make(), ended = new Set<string>();
+    login.openai.answer = (path, _body, headers) => path.endsWith('/usage') && ended.has(headers.get('authorization')!) ? new Response('', { status: 401 }) : undefined;
+    const token = () => login.read()!.tokens.access_token as string;
+    await auth.readRateLimits(); ended.add('Bearer ' + token());
+    await auth.readRateLimits();
+    ended.add('Bearer ' + token());
+    const now = spyOn(Date, 'now').mockReturnValue(Date.now() + 400 * 24 * 3600_000);
+    try { await auth.readRateLimits(); } finally { now.mockRestore(); }
+  });
+
   test('limits, as the quota meter takes them, after one renewal when the token is refused', async () => {
     login.signedIn();
     login.openai.usage = { plan_type: 'plus', rate_limit: { primary_window: { used_percent: 5, limit_window_seconds: 18_000, reset_at: 10 }, secondary_window: { used_percent: 40, limit_window_seconds: 604_800, reset_at: 20 } } };
@@ -419,6 +455,16 @@ describe('through the adapter', () => {
       login.openai.approve();
       expect(await again).toMatchObject({ kind: 'ok', lastAction: { ok: true } });
     } finally { monitor.dispose(); await adapter.close(); }
+  });
+
+  test('a new sign-in that nobody finishes is no alarm while the old one is good', async () => {
+    login.signedIn();
+    let monitor!: CredentialMonitor;
+    const adapter = new CodexSubscriptionAdapter({ ...login.config, loginTimeoutMs: 1100, onLoginRequired: details => monitor.loginRequired(details) });
+    monitor = new CredentialMonitor({ source: adapter.credentialSource(), alert() {} });
+    const state = await monitor.runAction('login');
+    expect([state.kind, state.lastAction?.ok]).toEqual(['ok', false]);
+    monitor.dispose(); await adapter.close();
   });
 
   test('the existing-login policy can be tightened, not loosened, and not while something is under way', async () => {

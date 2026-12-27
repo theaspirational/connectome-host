@@ -398,9 +398,14 @@ export class CredentialMonitor {
         case 'login': {
           if (!this.source.login) return done(false, this.source.loginDisabledReason ?? `${this.source.provider} has no interactive login`);
           if (params.restart && !this.state.kind.startsWith('auth-')) return done(true, 'login no longer needed — the credential is accepted');
+          const before = this.state.kind;
           this.loginInFlight = true;
           try {
             await this.source.login();
+          } catch (error) {
+            // The sign-in that was good before is good still: its new code that nobody typed is no alarm.
+            if (this.state.kind === 'auth-login-required' && !before.startsWith('auth-')) this.settleAfterAuth();
+            throw error;
           } finally {
             this.loginInFlight = false;
           }

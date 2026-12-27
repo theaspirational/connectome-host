@@ -71,8 +71,8 @@ export class CodexSubscriptionAdapter extends OpenAIResponsesAPIAdapter {
     const credentials: CredentialResolver = async ({ forceRefresh }) => {
       // A private attempt never asks for a refresh (declinePrivateRefresh).
       declinePrivateRefresh({ forceRefresh });
-      const { token, accountId } = currentPrivateProviderAttempt() && auth instanceof ChatGptAuth
-        ? auth.credentialForReview()
+      const { token, accountId } = auth instanceof ChatGptAuth
+        ? currentPrivateProviderAttempt() ? auth.credentialForReview() : await auth.getCredential(forceRefresh)
         : { token: await auth.getAccessToken(forceRefresh), accountId: auth.getAccountId?.() };
       return { token, headers: accountId ? { 'ChatGPT-Account-Id': accountId } : undefined };
     };
@@ -154,8 +154,8 @@ export class CodexSubscriptionAdapter extends OpenAIResponsesAPIAdapter {
     this.auth.dispose?.();
   }
 
-  /** For the end of the process: a renewed token that OpenAI has already given out is written first. */
-  async close(limitMs = 20_000): Promise<void> {
+  /** For the end of the process: a renewed token that OpenAI has already given out is written first. A request to OpenAI ends within 30 s. */
+  async close(limitMs = 35_000): Promise<void> {
     this.dispose();
     if (!(this.auth instanceof ChatGptAuth)) return;
     let timer: ReturnType<typeof setTimeout> | undefined;
