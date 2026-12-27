@@ -2019,6 +2019,8 @@ export interface PersistedV1Pressure {
   startedAt: string;
   moveThrough?: Sequence;
   confirmedEffects?: PersistedV1ConfirmedEffects;
+  /** The IDs of the messages the held turn is to read and answer, as far as known. Absent: none, or saved before rc.7. */
+  wakeRows?: string[];
 }
 
 /** Why the window moved past a stretch without Review credit (fixed codes). */

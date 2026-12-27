@@ -96,30 +96,69 @@ describe('the state is behind main', () => {
     expect([h.credited().length, okfy.writes]).toEqual([2, 2]);
   }, 60_000);
 
-  for (const restart of [false, true]) {
-    test(`the same for a Review a held turn waits for (${restart ? 'the Host ends too' : 'OKFy alone ends'}): the turn goes on past an open gap, which the page then closes, and no second Review is made`, async () => {
-      let h = await boot({ ...FILES, v1GapReview: true });
+  test('the same for a Review a held turn waits for, whose OKFy ended: the look comes before the gap, and the turn opens the window with the record', async () => {
+    const h = await boot({ ...FILES, v1GapReview: true });
+    await h.say(long('HISTORY'));
+    const last = lastRow(h);
+    okfy.faults = ['after-refs'];
+    writes(h, 'RECORD-ONE', 'notes/a');
+    await h.say(long('WAKE'));
+    expect(h.credited()).toMatchObject([{ throughSequence: last, handoff: expect.stringContaining('RECORD-ONE') }]);
+    expect(h.credited()[0]).not.toHaveProperty('late');
+    expect(JSON.stringify(h.adapter.ordinary.at(-1)!.messages)).toContain('RECORD-ONE');
+    expect([h.gaps(), h.held(), h.adapter.late, okfy.writes, h.errors, h.notices.filter((n) => n.message.includes('Review failed'))]).toEqual([[], false, 0, 1, [], []]);
+  }, 60_000);
+
+  test('the same, with OKFy out of reach until after the turn: it goes on past an open gap, which the page then closes, and no second Review is made', async () => {
+    let h = await boot({ ...FILES, v1GapReview: true });
+    await h.say(long('HISTORY'));
+    const last = lastRow(h);
+    okfy.faults = ['after-refs'];
+    okfy.locked = true;
+    writes(h, 'RECORD-ONE', 'notes/a');
+    await h.say(long('WAKE'));
+    expect(h.credited()).toEqual([]);
+    await h.stop();
+    okfy.locked = false;
+    h = await boot({ ...FILES, v1GapReview: true });
+    await until(() => h.credited().length > 0, 'the Review was credited', () => { later(1_000); });
+    await quiet(h);
+    expect(h.credited()).toMatchObject([{ throughSequence: last, handoff: expect.stringContaining('RECORD-ONE'), late: { settled: true } }]);
+    expect([h.held(), h.adapter.late, okfy.writes, h.errors]).toEqual([false, 0, 1, []]);
+    // What the next Review is given as the record before its window.
+    const rounds = h.adapter.reviewed.length;
+    writes(h, 'RECORD-TWO', 'notes/b');
+    expect(await reviews(h)).toMatchObject({ ok: true });
+    expect(JSON.stringify(h.adapter.reviewed[rounds]!.messages)).toContain('RECORD-ONE');
+  }, 60_000);
+
+  for (const published of [true, false]) {
+    test(`the Host is killed while a turn waits and its Review writes, ${published ? 'after' : 'before'} the commit: the window opens with a record, and no gap`, async () => {
+      let h = await boot({ ...FILES, v1CarryTurnsPercent: 10 });
       await h.say(long('HISTORY'));
-      const last = lastRow(h);
-      okfy.faults = ['after-refs'];
-      okfy.locked = restart;
+      // The store and the bundle as they stand at that moment, put back afterwards.
+      const [target, name] = published ? [h.strategy, 'v1MoveAtCredit'] : [h.journal, 'record'];
+      const calls = target as unknown as Record<string, (...args: unknown[]) => unknown>;
+      const inner = calls[name]!.bind(target);
+      let taken = false;
+      calls[name] = (...args) => {
+        // Before the credit is saved, and right after the intent of the publication is.
+        const out = published ? undefined : inner(...args);
+        if (!taken) { taken = true; copy('store', 'killed-store'); copy('bundle', 'killed-bundle'); }
+        return published ? inner(...args) : out;
+      };
       writes(h, 'RECORD-ONE', 'notes/a');
       await h.say(long('WAKE'));
-      if (restart) {
-        expect(h.credited()).toEqual([]);
-        await h.stop();
-        okfy.locked = false;
-        h = await boot({ ...FILES, v1GapReview: true });
-      }
-      await until(() => h.credited().length > 0, 'the Review was credited', () => { later(1_000); });
-      await quiet(h);
-      expect(h.credited()).toMatchObject([{ throughSequence: last, handoff: expect.stringContaining('RECORD-ONE'), late: { settled: true } }]);
-      expect([h.held(), h.adapter.late, okfy.writes, h.errors]).toEqual([false, 0, 1, []]);
-      // What the next Review is given as the record before its window.
-      const rounds = h.adapter.reviewed.length;
-      writes(h, 'RECORD-TWO', 'notes/b');
-      expect(await reviews(h)).toMatchObject({ ok: true });
-      expect(JSON.stringify(h.adapter.reviewed[rounds]!.messages)).toContain('RECORD-ONE');
+      expect(taken).toBe(true);
+      await h.stop();
+      copy('killed-store', 'store');
+      copy('killed-bundle', 'bundle');
+      h = await boot({ ...FILES, v1CarryTurnsPercent: 10 });
+      expect([h.held(), commits(), h.strategy.getState().v1Pressure]).toMatchObject([true, published ? 2 : 1, { wakeRows: [h.row('WAKE').id] }]);
+      writes(h, 'RECORD-ONE again', 'notes/a');
+      await until(() => h.adapter.ordinary.length > 0, 'the message was not answered', () => { later(1_000); });
+      expect(JSON.stringify(h.adapter.ordinary[0]!.messages)).toContain('RECORD-ONE');
+      expect([h.gaps(), h.credited().length, h.credited()[0]!.late, h.adapter.reviews, h.errors]).toEqual([[], 1, undefined, published ? 0 : 2, []]);
     }, 60_000);
   }
 
@@ -131,8 +170,10 @@ describe('the state is behind main', () => {
       for (const mark of ['HISTORY', 'B', 'C', 'D', 'E', 'F', 'G', 'H', 'I', 'J']) await h.say(long(mark, 11_000));
       const [from, through] = [h.row('HISTORY').sequence, lastRow(h)];
       okfy.faults = ['before-refs'];
+      okfy.locked = true;
       writes(h, 'RECORD-LOST', 'notes/a');
       await h.say(long('WAKE'));
+      okfy.locked = false;
       const [plans, answer] = [okfy.writes, { action: 'no_change', summary: 'read later', candidates: [], handoff: 'RECORD-LATE' }];
       okfy.faults = ['after-refs'];
       h.adapter.lateReplies.push(JSON.stringify({ ...answer, ...(closes ? {} : { incomplete: true }) }));

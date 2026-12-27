@@ -23089,7 +23089,7 @@ describe.if(HAS_SHARED_ROUND)('a waiting turn always has a way forward (unstick-
       h.cm.presentRows([id]);
       return h.cm.getAllMessages().find((m) => m.id === id)!;
     };
-    const boundary = () => (h.strategy as unknown as { v1HeldBoundary(): number | null }).v1HeldBoundary();
+    const boundary = () => (h.strategy as unknown as { v1HeldBoundary(limit: number, unread: ReadonlySet<string>): number | null }).v1HeldBoundary(h.coordinator.getConfiguredContextLimitTokens()!, new Set());
     add('User', text('TURN-2: please check the meetings.'));
     const interim = add(AGENT, text('Let me check.'));
     // So far the text is the last reply and nothing follows it: it ends the last complete unit of the resident's.
