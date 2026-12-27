@@ -28,6 +28,7 @@
  *     first part of HEAD's the rest of it, or moves a fragment at its end into
  *     log.md, and names what was not recorded. Asked only once no attempt is
  *     outstanding (`recover` first: a ledger behind HEAD may be that publication's own, with proposals filed after it). It restores no proposal.
+ *     It also moves the lock files of a dead git aside, and names in `locks` those that would stop a publication now.
  *  6. `okfy_publication_status` `{ intent }` reads what is known of a stored
  *     intent and changes nothing. It and (3) name the leftover Git lock files of
  *     an uncertain answer in `locks`.
@@ -106,6 +107,8 @@ export interface LedgerReconciliation {
   ledger: PublicationLedger;
   /** Proposal files that HEAD has and the working tree lacks. Not why: a file somebody deleted looks the same. */
   missingProposals: ReadonlyArray<{ path: string; decision: MissingProposalDecision }>;
+  /** Git's own lock files that would stop a publication now: OKFy moved a dead git's aside, and waited for a live one's. */
+  locks: string[];
 }
 const MISSING_PROPOSAL_DECISIONS = ['not-recorded', 'recorded', 'unknown'] as const;
 type MissingProposalDecision = typeof MISSING_PROPOSAL_DECISIONS[number];
@@ -195,7 +198,9 @@ export function readLedgerReconciliation(value: unknown, expected: PublicationLe
   const fault = ledgerFault(expected);
   const effect = fault === 'ledger-short' ? 'completed' : fault === 'ledger-fragment' ? 'salvaged' : 'unchanged';
   const known = (): boolean => {
-    if (!hasExactly(v, ['version', 'effect', 'replayed', 'reason', 'completed', 'fragment', 'ledger', 'interrupted']) || v.version !== 1 ||
+    const keys = ['version', 'effect', 'replayed', 'reason', 'completed', 'fragment', 'ledger', 'interrupted'];
+    // An earlier OKFy does not look for locks.
+    if (!hasExactly(v, v && Object.hasOwn(v, 'locks') ? [...keys, 'locks'] : keys) || !Array.isArray(v.locks ?? []) || v.version !== 1 ||
         v.effect !== effect || typeof v.replayed !== 'boolean' || (effect === 'unchanged' && v.replayed) || v.reason !== null) return false;
     const completed = extent(v.completed);
     if (effect === 'completed' ? completed?.length !== expected.committed!.length - expected.file!.length : v.completed !== null) return false;
@@ -212,7 +217,8 @@ export function readLedgerReconciliation(value: unknown, expected: PublicationLe
         typeof item.path === 'string' && (MISSING_PROPOSAL_DECISIONS as readonly unknown[]).includes(item.decision));
   };
   if (!known()) throw new Error('OKFy gave no answer of the known form about the ledger it was asked to reconcile');
-  return { effect, ledger: v!.ledger as PublicationLedger, missingProposals: missing as LedgerReconciliation['missingProposals'] };
+  return { effect, ledger: v!.ledger as PublicationLedger, missingProposals: missing as LedgerReconciliation['missingProposals'],
+    locks: shownLocks(v!.locks) };
 }
 
 /** One path OKFy named, as a notice may show it: its file name comes from the bundle, so only a plain one is shown. */

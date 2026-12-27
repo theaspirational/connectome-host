@@ -116,15 +116,15 @@ async function readSharedNote(callTool: CallTool, note: SharedNote): Promise<str
   return result.content;
 }
 
-/** A Host timeline record (timeline-file.ts): a notes/timeline/ page, or a hit OKFy reports as of type timeline. */
-export function isTimelineRecord(id: unknown, type?: unknown): boolean {
-  return (typeof id === 'string' && id.startsWith('notes/timeline/')) || type === 'timeline';
+/** A Host timeline record (timeline-file.ts). A page elsewhere that has the type was misfiled, and is a note to find and correct. */
+export function isTimelineRecord(id: unknown): boolean {
+  return typeof id === 'string' && id.startsWith('notes/timeline/');
 }
 
 /**
  * Exported for offline parsing tests with a synthetic `callTool`; production reaches it only via openReviewMemory.
  * `type: 'timeline'` searches the Host's timeline records alone (OKFy's `type` filter, and every other hit dropped);
- * without it they are left out (OKFy's `exclude_type`, which an OKFy without it ignores, and dropped here as well), so
+ * without it they are left out (OKFy's `exclude_prefix`, which an OKFy without it ignores, and dropped here as well), so
  * dated records never crowd topic pages out of the hits.
  */
 export async function queryMemory(
@@ -189,7 +189,7 @@ export async function queryMemory(
       continue;
     }
     // Timeline records only when asked for, and then nothing else.
-    if (isTimelineRecord(item.id, item.type) !== timeline) continue;
+    if (isTimelineRecord(item.id) !== timeline) continue;
     const hit: ReviewQueryHit = {
       id: item.id,
       type: typeof item.type === 'string' ? clampString(item.type, 64) : null,
@@ -227,8 +227,7 @@ export async function queryMemory(
         }
         continue;
       }
-      // An omitted ID carries no type: OKFy's own filter chose it, and a timeline page is dropped from a search
-      // that did not ask for one.
+      // OKFy's own filter chose it, and a timeline page is dropped from a search that did not ask for one.
       if (!timeline && isTimelineRecord(id)) continue;
       omittedSet.add(id);
     }
@@ -278,7 +277,7 @@ export function scopeReviewQueryToNotes(result: ReviewQueryResult, type?: 'timel
     ...result,
     ...(timeline ? { type: 'timeline' as const } : {}),
     scope: 'notes',
-    results: result.results.filter(hit => !isCore(hit?.id) && isTimelineRecord(hit?.id, hit?.type) === timeline),
+    results: result.results.filter(hit => !isCore(hit?.id) && isTimelineRecord(hit?.id) === timeline),
     omitted: (result.omitted ?? []).filter(id => !isCore(id) && (timeline || !isTimelineRecord(id))),
   };
 }

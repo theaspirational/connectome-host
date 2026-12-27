@@ -91,9 +91,10 @@ describe.skipIf(!OKFY_PYTHON)('ordinary okfy_query: timeline records and large b
       'notes/meetings.md': 'The weekly meeting is on Thursdays.',
       [`${TL}.md`]: '---\ntype: timeline\n---\n\nThe weekly meeting moved to Thursdays.',
       'notes/timeline.md': 'A topic page about the timeline of the meeting.',
+      'notes/misfiled.md': '---\ntype: timeline\n---\n\nWritten here with the type of a record: a meeting.',
     });
     const plain = await query(root, { text: 'meeting' });
-    expect(plain.results.map((r) => r.id)).toEqual(['notes/meetings', 'notes/timeline']);
+    expect(plain.results.map((r) => r.id).sort()).toEqual(['notes/meetings', 'notes/misfiled', 'notes/timeline']);
     expect(plain.notice).toContain('Timeline records (notes/timeline/) are left out; give type "timeline" to search them alone.');
     expect(plain.type).toBeUndefined();
     const dated = await query(root, { text: 'meeting', type: 'timeline' });
@@ -383,6 +384,14 @@ describe.skipIf(!OKFY_PYTHON)('ordinary okfy_query: terms', () => {
     expect(await ids(root, 'releases')).toEqual(['notes/b']);
   });
 
+  test('neighbouring parts of a path find it, and a version without its name or its v', async () => {
+    const root = bundle({
+      'notes/exact.md': 'extensions/bundle-memory/okfy.ts of https://github.com/acme/agent-host with gpt-5.5 on v0.32.0',
+      'notes/near.md': 'bundle-memory/okfy.tsx extensions/x/bundle-memory acme/agent-hosts gpt-5.50 v0.32.01',
+    });
+    for (const text of ['bundle-memory/okfy.ts', 'acme/agent-host', '5.5', '0.32.0']) expect(await ids(root, text)).toEqual(['notes/exact']);
+  });
+
   test('versions, numbered identifiers and note paths never fall back to their parts', async () => {
     const root = bundle({
       'notes/exact.md': 'v0.32.0-rc.4 TASK-123 notes/search notes/team/search',
@@ -410,7 +419,7 @@ describe.skipIf(!OKFY_PYTHON)('ordinary okfy_query: terms', () => {
     await expect(ids(root, '...')).rejects.toThrow('expected query text');
     const descriptor = ordinaryTool({ name: 'okfy_query' }) as { description: string };
     for (const word of ['1000', 'BM25', 'Ukrainian', 'timeline']) expect(descriptor.description).toContain(word);
-    expect(descriptor.description).toContain('in other languages also try other forms of a word.');
+    expect(descriptor.description).toContain('but in no language every form: also try other forms of a word.');
   });
 });
 

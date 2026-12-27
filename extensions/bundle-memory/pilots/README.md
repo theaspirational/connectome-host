@@ -666,6 +666,14 @@ only where nothing shows that this conversation ever published here, and with an
 that lacks the call; it then ends when the commit is back. The Host changes no branch. Do not edit or delete
 `refs/okfy/epoch`.
 
+`git-locked` means that a lock file of Git's own (`.git/index.lock`, `HEAD.lock`, `packed-refs.lock`, one of the branch) is
+in the memory folder's repository and outlasted five seconds. Nothing can be published beside it, so no Review is
+asked for: the model is not paid for a plan that would be thrown away. The notice names the file. The Host looks
+again by itself, at most ten minutes apart and before each Review, and goes on once the file is gone. A git at work
+(`git commit -a` with its editor open) takes it away when it ends. One that a killed git left is moved aside by
+OKFy, on Linux, once it is ten minutes old and no git can own it; on macOS, in a container and on a network file
+system nothing proves that, and the file waits for a person to remove it.
+
 The same option takes the ordinary notes reads from Git (`main-reads.ts`): each
 call reads once which branch the bundle has checked out (its symbolic HEAD, as
 OKFy does; `main`, `master` or any other), resolves that branch once, answers from

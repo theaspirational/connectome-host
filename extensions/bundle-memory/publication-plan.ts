@@ -199,7 +199,10 @@ export class PublicationPlan {
           this.attempt === null && changed.length === 0) return null;
       throw refusal(this.id, said) ?? nothingPublished(this.id, failure ?? 'OKFy published nothing');
     }
-    if (intent.outcome === 'not-published') throw nothingPublished(this.id, 'the publication was fenced');
+    // OKFy's own words say what stood in the way. No code with them: it was no page of the plan.
+    if (intent.outcome === 'not-published') {
+      throw nothingPublished(this.id, `the publication was fenced${typeof said?.message === 'string' && said.message ? `: ${said.message}` : ''}`);
+    }
     if (intent.outcome !== 'published') throw failure ?? new Error('the publication is not settled');
     if (intent.phase !== 'settled') throw new Error(`published, but its files are ${intent.phase}`);
     if (!claimed) throw failure ?? new Error('published, but OKFy did not confirm it');
