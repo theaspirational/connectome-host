@@ -10,6 +10,7 @@ import type {
   ToolDefinition,
   ToolResult,
 } from '@animalabs/agent-framework';
+import { coverTest } from '@animalabs/agent-framework';
 import type { BundleMemoryCoordinator } from './coordinator.js';
 import type { PrivateMainRoundOpener } from './native-review.js';
 import type { ReviewMemory } from './okfy.js';
@@ -126,10 +127,17 @@ export class BundleMemoryModule implements Module {
           // Positive evidence only: AF fills this list for an initial ordinary start refused at the
           // admission. Absent or null, or any own row, is no account that the turn sent nothing.
           if (!Array.isArray(witness.initialAssembledWakeRows) || witness.continuedOwnRows.length > 0) return { kind: 'other' };
-          return { kind: 'initial', same: () => { try { return witness.isSameHold(); } catch { return false; } } };
+          return { kind: 'initial', same: () => { try { return witness.isSameHold(); } catch { return false; } },
+            rows: [...new Set(witness.initialAssembledWakeRows.flatMap((wake) => [...wake.readRows, ...wake.batchLineRows]))] };
         } catch {
           return { kind: 'unknown' };
         }
+      },
+      unreadMessages: () => {
+        const agent = fw.getAgent(agentName);
+        if (!agent) return null;
+        const cover = coverTest(agent.getAnsweredWatermark(), agent.getContextManager());
+        return (message) => cover(message) === 'not-covered';
       },
       endHeldTurn: (reason: string) => {
         try {

@@ -2,7 +2,7 @@ import type { V1TimelineReadSource } from './timeline-read.js';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { randomUUID } from 'node:crypto';
 import { writableMemoryId, type ReviewMemory } from './okfy.js';
-import type { Sequence } from '@animalabs/context-manager';
+import type { Sequence, StoredMessage } from '@animalabs/context-manager';
 import type { Membrane, MembraneConfig, NormalizedRequest } from '@animalabs/membrane';
 import type { ProviderRoute, ProviderRouteSpec } from './host-api.js';
 import type { CompileRead, PrivateMainRoundOpener } from './native-review.js';
@@ -124,7 +124,7 @@ export type OpsNotifier = (
 
 export type V1HeldTurn =
   | { kind: 'none' | 'other' | 'unknown' }
-  | { kind: 'initial'; same: () => boolean };
+  | { kind: 'initial'; same: () => boolean; rows: readonly string[] };
 
 /**
  * nativeReview.v1GapReview: where a late Review's request goes.
@@ -185,12 +185,18 @@ export interface BundleRuntimeHooks {
    * (`getBudgetHoldWitness`). `none`: no turn waits there. `initial`: AF
    * recorded the hold as an initial ordinary start refused at the admission
    * (`initialAssembledWakeRows` is a list) with no own rows; `same` says
-   * whether that very hold still stands. `other`: any other waiting turn (a
+   * whether that very hold still stands, `rows` which stored messages woke
+   * it, as far as AF knows them. `other`: any other waiting turn (a
    * continuation, a retry, a re-hold, a start refused at its compile): AF
    * gives no positive account that it sent nothing, and empty own rows are
    * not one. `unknown`: AF cannot say.
    */
   heldTurn?: () => V1HeldTurn;
+  /**
+   * AF's account of what the resident has read (`getAnsweredWatermark`): the answer says of one stored message whether no
+   * request that was answered carried it. Null, or false for a message: AF cannot say. AF keeps none across a restart.
+   */
+  unreadMessages?: () => ((message: Pick<StoredMessage, 'id' | 'sequence'>) => boolean) | null;
   /**
    * End the resident's turn that waits in a budget hold (AF `abortInference`): true when AF names that
    * hold, no turn was alive or parked on admission, AF says it stopped a turn and that hold no longer
@@ -525,6 +531,15 @@ export class BundleMemoryCoordinator {
       return this.runtimeHooks.heldTurn?.() ?? { kind: 'unknown' };
     } catch {
       return { kind: 'unknown' };
+    }
+  }
+
+  /** BundleRuntimeHooks.unreadMessages; null without the hook or when it fails. */
+  unreadMessages(): ((message: Pick<StoredMessage, 'id' | 'sequence'>) => boolean) | null {
+    try {
+      return this.runtimeHooks.unreadMessages?.() ?? null;
+    } catch {
+      return null;
     }
   }
 
