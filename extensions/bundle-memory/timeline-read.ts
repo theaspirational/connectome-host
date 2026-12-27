@@ -119,6 +119,10 @@ function renderTooLong(entry: V1TimelineEntry, length: number): string {
     'page holds; the stored history has the conversation.';
 }
 
+/** `proven`: a Gap Review credited from its page after a restart, which does not say why it left the gap open. */
+interface LateOf { ordinal: number; incomplete: boolean; unreadSaid: boolean; settled: boolean; proven: boolean }
+const PROVEN_OPEN = 'did not read all of the stretch, or said that its answer depends on more';
+
 const openIn = (late: { incomplete: boolean; unreadSaid: boolean }): boolean => late.incomplete || late.unreadSaid;
 
 /**
@@ -126,7 +130,7 @@ const openIn = (late: { incomplete: boolean; unreadSaid: boolean }): boolean => 
  * a gap's number to the entry of its late Review (nativeReview.v1GapReview), when the timeline has one, and
  * says whether that Review left the gap open.
  */
-function render(entry: V1TimelineEntry, lateOf: ReadonlyMap<number, { ordinal: number; incomplete: boolean; unreadSaid: boolean; settled: boolean }>): string {
+function render(entry: V1TimelineEntry, lateOf: ReadonlyMap<number, LateOf>): string {
   const stretch = stretchOf(entry);
   if (entry.kind === 'gap') {
     const late = lateOf.get(entry.ordinal);
@@ -145,6 +149,9 @@ function render(entry: V1TimelineEntry, lateOf: ReadonlyMap<number, { ordinal: n
       (late.unreadSaid
         ? `NOT CLOSED: a late Review read it ([h${late.ordinal}]) without reading all the cut text of the conversation ` +
           'in its source. What happened in this stretch is only partly in the timeline; the stored history has the conversation.'
+        : late.incomplete && late.proven
+        ? `NOT CLOSED: a late Review ([h${late.ordinal}]) ${PROVEN_OPEN}. ` +
+          'What happened in this stretch is only partly in the timeline; the stored history has the conversation.'
         : late.incomplete
         ? `NOT CLOSED: a late Review read it ([h${late.ordinal}]) and said its answer depends on material that was ` +
           'left out of its source. What happened in this stretch is only partly in the timeline; the stored history has the conversation.'
@@ -174,6 +181,8 @@ function render(entry: V1TimelineEntry, lateOf: ReadonlyMap<number, { ordinal: n
     }
     if (unread && unread.texts + unread.inputs > 0) {
       lines.push('NOT CLOSED: this Review did not read to its end the cut text of what was said in the stretch (message texts or call inputs).');
+    } else if (entry.late.incomplete && !entry.late.model) {
+      lines.push(`NOT CLOSED: this Review ${PROVEN_OPEN}.`);
     } else if (entry.late.incomplete) {
       lines.push('NOT CLOSED: this Review said its answer depends on material that was left out of its source.');
     }
@@ -232,11 +241,12 @@ export function readV1Timeline(source: V1TimelineReadSource, input: unknown): V1
     }
 
     const all = source.entries;
-    const lateOf = new Map<number, { ordinal: number; incomplete: boolean; unreadSaid: boolean; settled: boolean }>();
+    const lateOf = new Map<number, LateOf>();
     for (const entry of all) {
       // A later pass that closed the gap says more than an earlier one that did not.
       if (entry.kind === 'credited' && entry.late && (!lateOf.has(entry.late.gap) || (openIn(lateOf.get(entry.late.gap)!) && !entry.late.incomplete))) {
         lateOf.set(entry.late.gap, { ordinal: entry.ordinal, incomplete: entry.late.incomplete === true, settled: entry.late.settled === true,
+          proven: entry.late.model === undefined,
           unreadSaid: (entry.late.unread?.texts ?? 0) + (entry.late.unread?.inputs ?? 0) > 0 });
       }
     }

@@ -4,6 +4,8 @@
  */
 import { afterEach, describe, expect, test } from 'bun:test';
 import { json, lookup, page, scene as open, type ReviewScene, type Scene } from './fixtures/review-pass.js';
+import { buildLateTranscript } from '../extensions/bundle-memory/late-transcript.js';
+import { readV1Timeline } from '../extensions/bundle-memory/timeline-read.js';
 import { timelineFoldState, timelineNeedsNotes } from '../extensions/bundle-memory/timeline-file.js';
 
 const scenes: ReviewScene[] = [];
@@ -76,4 +78,28 @@ test('without fold, and on a retry of a gap whose page stands, a Gap Review writ
   const [kept] = s.timeline();
   expect((await s.run('gap', [...topic])).result).toMatchObject({ ok: true, timelinePageKept: kept, confirmedWrites: { notesCreated: 1 } });
   expect(s.text('notes/keys')).toContain('Boris');
+});
+
+test('credited from its page after a restart: the timeline tool says that it came late, and that it left the gap open', () => {
+  const at = (day: string) => `2026-12-${day}T10:00:00.000Z`;
+  const rows = { version: 1, fromSequence: 5, throughSequence: 9, fromAt: at('01'), throughAt: at('02'), rows: 5 };
+  const gap = { ...rows, ordinal: 0, kind: 'gap', recordedAt: at('02'), reason: 'review-not-started', cause: 'x', attempts: 2 };
+  for (const open of [true, false]) {
+    const own = { ...rows, ordinal: 1, kind: 'credited', recordedAt: at('04'), summary: 'From its page.', handoff: 'Decided: part.', writes: [],
+      late: { gap: 0, ...(open ? { incomplete: true } : {}) } };
+    const read = readV1Timeline({ entries: [gap, own] as never, paused: null }, { from: '2026-12-01', to: '2026-12-05' }) as { text: string };
+    expect(read.text.split('\n').find((line) => line.startsWith('[h0]'))).toContain(open ? 'NOT CLOSED' : 'It was reviewed later: see [h1].');
+    expect(read.text).toContain('reviewed late, ');
+    expect([read.text.match(/NOT CLOSED/g)?.length ?? 0, read.text.includes('before the window moved past it')]).toEqual([open ? 2 : 0, false]);
+  }
+});
+
+test('a source whose oldest messages stand as summaries says so, and not that nothing was left out', () => {
+  const row = (sequence: number) => ({ id: String(sequence), sequence, participant: 'User', content: [{ type: 'text', text: `row ${sequence}` }], timestamp: new Date(sequence * 1000) });
+  const input = { fromSequence: 1, throughSequence: 4, fromAt: null, throughAt: null, rows: [1, 2, 3, 4].map(row) as never, before: [], after: [], later: [], estimateTokens: () => 1 };
+  const built = buildLateTranscript({ ...input, compacted: { notes: ['Summary of 1 to 3.'], from: 4 } });
+  expect(built.ok && built.text).toContain('its messages before 4 stand below as summaries.');
+  expect(built.ok && built.text).not.toContain('Nothing of the stretch was left out or cut.');
+  const whole = buildLateTranscript(input);
+  expect(whole.ok && whole.text).toContain('Nothing of the stretch was left out or cut.');
 });
