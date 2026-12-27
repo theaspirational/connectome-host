@@ -420,6 +420,10 @@ describe('an Idle Review in two steps', () => {
     await h.tick(1_000);
     expect(steps(h)).toEqual([1, 2, 2]);
     expect(h.open()).toEqual([]);
+    // Step 2 is told so: the conversation it sees holds messages no Review has read.
+    const two = wire(h.adapter.reviews[1]!);
+    expect(two).toContain('AFTER: and the ferry?');
+    expect(two).toContain('what came after that is reviewed later');
     // The messages stay unreviewed: step 2 credits none of them.
     expect(h.strategy.getReviewedThroughSequence()).toBeLessThan(h.cm.getAllMessages().find((m) => JSON.stringify(m.content).includes('BETWEEN'))!.sequence);
     expect(h.strategy.getV1Timeline()).toHaveLength(1);

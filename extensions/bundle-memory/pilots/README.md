@@ -653,6 +653,8 @@ commit says what was reviewed, and the Chronicle state repeats it. At each look 
   Gap Review where `v1GapReview` is on. The core that `main` has becomes the next generation.
 - The page of a Gap Review also says whether that Review read its stretch to the end (`gap_closed`). One that was
   published while the Host ended is settled from it: the gap is closed, or stays open and is taken again as usual.
+- Every page says whether it holds the record its Review gave (`has_record`) and how long that part is (`lead_chars`).
+  Credited from a page without one, the stretch still owes its record, as after any Review that gave none.
 - A Review without a page (`v1TimelineFiles` off, or no readable time) has only the state's credit. After an
   interruption its stretch is reviewed again.
 

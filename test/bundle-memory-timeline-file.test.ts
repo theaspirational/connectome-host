@@ -3,7 +3,7 @@ import { describe, expect, test } from 'bun:test';
 import { conceptBody } from '../extensions/bundle-memory/bundle-store.js';
 import {
   MAX_TIMELINE_DESCRIPTION_CHARS, MAX_TIMELINE_TITLE_CHARS, TIMELINE_FILE_KINDS, buildTimelineFile, declaresTimelineType, foldTimelineText,
-  isOkfyWriteId, isTimelinePageHead, reservedTimelineUpdate, timelineFileKind, timelineFoldState,
+  isOkfyWriteId, isTimelinePageHead, reservedTimelineUpdate, timelineFileKind, timelineFoldState, timelineLead,
   timelineRecordNeedsFold, timelineSourceIds, timelineSourceKey, timelineStamp, timelineTypeFault, type TimelineSource,
 } from '../extensions/bundle-memory/timeline-file.js';
 
@@ -44,6 +44,8 @@ describe('timeline-file: the page the Host builds for one Review (v1TimelineFile
       'period_start: 2026-12-16T14:15:02Z',
       'period_end: 2026-12-16T18:30:00Z',
       'folded: false',
+      'has_record: true',
+      'lead_chars: 27',
       '---',
       '',
       'Decided: CRM.',
@@ -331,6 +333,20 @@ describe('timeline-file: the page the Host builds for one Review (v1TimelineFile
     ] as const) {
       const input = { gapReview, changed, ...(incomplete ? { incomplete } : {}), ...(idleWork !== undefined ? { idleWork } : {}) };
       expect([input, timelineRecordNeedsFold(input)]).toEqual([input, open]);
+    }
+  });
+
+  test('the page says how long its record is, or that it has none; an edited page and one of an earlier Host count whole', () => {
+    const built = (over: object) => buildTimelineFile({ kind: 'idle', source, summary: 'Talked of the pier.', forNotes: 'Ada: a fact.', ...over })!.content;
+    const record = 'Decided: Thursdays.\n\nOpen: the pier.';
+    const page = built({ handoff: record });
+    expect(timelineLead(page)).toEqual({ text: record, record: true });
+    expect(timelineLead(foldTimelineText(page)!)).toEqual({ text: record, record: true });
+    expect(timelineLead(built({}))).toEqual({ text: 'Talked of the pier.', record: false });
+    expect(timelineLead(built({ handoff: 'The store refused the words.', recordless: true }))).toEqual({ text: 'The store refused the words.', record: false });
+    expect(timelineLead(built({ summary: '' }))).toEqual({ text: '', record: false });
+    for (const other of [page.replace('Decided: Thursdays.', 'Decided: on Thursdays.'), page.replace(/^(?:has_record|lead_chars): .*\n/gm, '')]) {
+      expect(timelineLead(other)).toEqual({ text: conceptBody(other).trim(), record: true });
     }
   });
 });

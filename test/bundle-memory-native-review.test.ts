@@ -11967,7 +11967,7 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
       expect(text).toContain('description: "Settled the CRM setup. Nothing durable."\n');
       expect(text).toContain(`period_start: ${iso(one[0]!.timestamp).replace(/\.\d{3}Z$/, 'Z')}\n`);
       expect(text).toContain('review-idle]\n');
-      expect(text).toContain('folded: false\n---\n\n' + NOTE + '\n');
+      expect(text).toContain(`folded: false\nhas_record: true\nlead_chars: ${NOTE.length}\n---\n\n${NOTE}\n`);
       expect(h.strategy.getV1Timeline()[0]).toMatchObject({ kind: 'credited', writes: [{ path: page, mode: 'create' }] });
       expect(h.strategy.getReviewedThroughSequence()).toBe(one.at(-1)!.sequence);
 

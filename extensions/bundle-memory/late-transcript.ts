@@ -28,7 +28,7 @@
 import { DEFAULT_REVIEW_PROMPTS, type ReviewPrompts } from './review-prompts.js';
 import type { Sequence, StoredMessage } from '@animalabs/context-manager';
 import { buildAtomicUnits } from './cut-planner.js';
-import type { V1LateRead } from './types.js';
+import type { V1LateRead, V1TimelineLate } from './types.js';
 
 /** The most characters of one message text, one call input (as JSON) and one result that are shown. */
 export interface LateTranscriptLimits {
@@ -97,6 +97,17 @@ export interface LateTranscriptStats {
 export function lateTranscriptShortened(stats: LateTranscriptStats): boolean {
   return stats.memoryReadsLeftOut + stats.repeatsLeftOut + stats.resultsCut + stats.inputsCut + stats.textsCut +
     stats.blocksNotShown > 0;
+}
+
+/** What a late Review's entry says of its shortened source (V1TimelineLate.shortened); undefined: it was given whole. */
+export function lateShortened(stats: LateTranscriptStats): V1TimelineLate['shortened'] {
+  return lateTranscriptShortened(stats) ? {
+    callsLeftOut: stats.memoryReadsLeftOut + stats.repeatsLeftOut,
+    resultsCut: stats.resultsCut,
+    inputsCut: stats.inputsCut,
+    textsCut: stats.textsCut,
+    blocksNotShown: stats.blocksNotShown,
+  } : undefined;
 }
 
 /**
@@ -454,7 +465,8 @@ export function buildLateTranscript(input: LateTranscriptInput): LateTranscript 
         rows: input.rows.length,
       }),
       p.text('lateTranscript.howToRead'),
-      shortenedLine(stats, p),
+      ...(compacted && compacted.notes.length > 0 ? [p.text('lateTranscript.summarized', { fromSequence: compacted.from })] : []),
+      ...(compacted && compacted.notes.length > 0 && !lateTranscriptShortened(stats) ? [] : [shortenedLine(stats, p)]),
       ...(input.preceding !== undefined ? [input.preceding] : []),
       ...(input.alone ? [] : [
         p.text('lateTranscript.before'),

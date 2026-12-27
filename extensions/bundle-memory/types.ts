@@ -2094,7 +2094,10 @@ export interface V1TimelineLate {
    * interrupted, the window moved past it as this gap, and all its writes were proven published afterwards.
    */
   settled?: true;
-  /** The model that read the stretch. Absent with `settled`: the plan does not record it, so it is unknown; never the present one. */
+  /**
+   * The model that read the stretch. Absent with `settled`, and where a Gap Review was credited from its page after a
+   * restart: neither records it, so it is unknown; never the present one.
+   */
   model?: string;
   /** The provider, when the late Review went by its own route (v1GapReviewProvider / v1GapReviewModel). Absent: the agent's own route. */
   provider?: string;

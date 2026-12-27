@@ -3,6 +3,7 @@
  * writes the rest, and keeps what it was to say on the pass's timeline page for Idle Review (leaveOut).
  */
 import { afterEach, describe, expect, spyOn, test } from 'bun:test';
+import { OkfyWriteRefusedError } from '../extensions/bundle-memory/okfy.js';
 import { json, lookup, page, scene as open, type ReviewScene, type Scene } from './fixtures/review-pass.js';
 import { timelineFoldState, timelineNeedsNotes } from '../extensions/bundle-memory/timeline-file.js';
 
@@ -16,6 +17,22 @@ const plan = (updates: unknown[], over: Record<string, unknown> = {}) =>
 const create = (path: string, body: string, head?: string) => ({ path, mode: 'create', content: page(body, head) });
 const KEYS = create('notes/keys', 'Boris has the spare key.');
 const undated = create('notes/lease', 'The lease ends soon.', 'type: Memory\ntitle: Lease\ndescription: Lease.\nexpires: soon');
+
+/** OKFy refuses the plan as a whole, `times` times: as it opens, or as it is published. */
+const refusePlan = (s: ReviewScene, where: 'opening' | 'publication', times: number) => {
+  const memory = s.coordinator.reviewMemory as unknown as { openPlan: (id: string, ...rest: unknown[]) => Promise<{ publish: (...a: unknown[]) => Promise<unknown> }> };
+  const openPlan = memory.openPlan.bind(memory);
+  memory.openPlan = async (id, ...rest) => {
+    const refuse = (at: typeof where) => {
+      if (at === where && times-- > 0) throw new OkfyWriteRefusedError(id, 'E_MEMORY_OPERATION: the branch moved', { code: 'E_MEMORY_OPERATION', message: 'the branch moved' });
+    };
+    refuse('opening');
+    const plan = await openPlan(id, ...rest);
+    const publish = plan.publish.bind(plan);
+    plan.publish = async (...args) => { refuse('publication'); return publish(...args); };
+    return plan;
+  };
+};
 
 describe('one unusable page of a plan', () => {
   test('refused twice: the other page is written, its text is on the open timeline page, and the log says so', async () => {
@@ -94,5 +111,55 @@ describe('the whole plan is refused, as before', () => {
     const { result } = await s.run('quiet', [lookup(['day'], [NOTE]), p, p], {}, { idleReview: { maxPlanUpdates: 8 } as never });
     expect(result).toMatchObject({ ok: false, nativeFailureCode: 'plan-scope-refused' });
     expect([s.text(NOTE) !== null, s.text('notes/keys'), s.timeline()]).toEqual([true, null, []]);
+  });
+
+  test('refused by the store for its format: its text is on the timeline page, and the log says so', async () => {
+    const s = scene({ refuse: (id) => (id === 'notes/keys' ? 'E_FRONTMATTER' : null) });
+    const warn = spyOn(console, 'warn').mockImplementation(() => {});
+    try {
+      expect(await twice(s, [KEYS])).toMatchObject({ ok: true });
+      expect(warn.mock.calls.flat().join('\n')).toContain('its timeline page keeps its text for Idle Review');
+    } finally { warn.mockRestore(); }
+    expect(s.text(s.timeline()[0]!)).toContain('What it was to say:\nBoris has the spare key.');
+  });
+
+  test('a page the pass did not read is left out of a manual and of a Pressure Review as of a Gap Review', async () => {
+    const manual = scene({ pages: { [NOTE]: page('Tuesdays.') } });
+    expect(await twice(manual, [{ path: NOTE, mode: 'update', content: page('Thursdays.') }, KEYS])).toMatchObject({ ok: true });
+    expect([manual.text(NOTE), manual.text('notes/keys') !== null]).toEqual([page('Tuesdays.'), true]);
+    const pressure = scene();
+    const p = plan([create('core/new-rule', 'Always lock the shed.'), { path: 'core/standing', mode: 'update', patch: [{ old: 'team', new: 'crew' }] }], { for_notes: 'A fact.' });
+    expect((await pressure.run('context-full', [p, p])).result).toMatchObject({ ok: true });
+    expect([pressure.text('core/new-rule'), pressure.text('core/standing')]).toEqual([null, expect.stringContaining('crew')]);
+    const record = pressure.text(pressure.timeline()[0]!)!;
+    for (const part of ['A fact.', 'Not written: core/new-rule', 'Always lock the shed.']) expect(record).toContain(part);
+  });
+
+  for (const where of ['opening', 'publication'] as const) {
+    test(`the plan as a whole is refused at its ${where}: no page is blamed; it is tried once more, and then nothing of it is written`, async () => {
+      const core = plan([{ path: 'core/standing', mode: 'update', patch: [{ old: 'team', new: 'crew' }] }], { for_notes: 'A fact.' });
+      const alone = json({ action: 'no_change', summary: 'Day.', candidates: [], handoff: 'Decided: Thursdays.', for_notes: 'A fact.' });
+      for (const reply of [core, alone]) {
+        const once = scene();
+        refusePlan(once, where, 1);
+        expect((await once.run('context-full', [reply])).result).toMatchObject({ ok: true, handoff: 'Decided: Thursdays.' });
+        const record = once.text(once.timeline()[0]!)!;
+        expect([record.includes('Decided: Thursdays.'), record.includes('A fact.'), record.includes('Not written')]).toEqual([true, true, false]);
+        expect(once.text('core/standing')).toContain(reply === core ? 'crew' : 'team');
+        const longer = scene();
+        refusePlan(longer, where, 2);
+        expect((await longer.run('context-full', [reply])).result).toMatchObject({ ok: false, nativeFailureCode: 'write-refused' });
+        expect([longer.timeline(), longer.text('core/standing')!.includes('team')]).toEqual([[], true]);
+      }
+    });
+  }
+
+  test('a plan without a page that gives its record is a no_change, whatever the kind of Review', async () => {
+    for (const [trigger, native] of [['quiet', { recordOnly: true }], ['manual', {}]] as const) {
+      const s = scene();
+      const { result } = await s.run(trigger, [plan([], { candidates: [], ...(trigger === 'quiet' ? { idle_work: false } : {}) })], {}, native as never);
+      expect(result).toMatchObject({ ok: true, handoff: 'Decided: Thursdays.' });
+      expect(s.timeline()).toHaveLength(1);
+    }
   });
 });

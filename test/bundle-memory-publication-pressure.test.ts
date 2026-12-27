@@ -576,10 +576,10 @@ describe('gitPublication and the retry of Gap Reviews', () => {
     expect(h.strategy.getV1GapRetryStatus()).toMatchObject([{ held: true, reason: 'interrupted' }]);
   }, 60_000);
 
-  test('a Gap Review OKFy refused after it had asked for the attempt: known to have had no effect, so its bounded retries go on', async () => {
+  test('a Gap Review OKFy refused twice after it had asked for the attempt: known to have had no effect, so its bounded retries go on', async () => {
     const h = await boot({ v1GapReview: true });
     const { through } = await plainGap(h, () => {
-      okfy.faults = ['refuse-after-ready'];
+      okfy.faults = ['refuse-after-ready', 'refuse-after-ready'];
       lateCreates(h, 'notes/late');
     });
     await until(() => h.adapter.late === 2 && !['started', 'not-tried'].includes(account(h, through)!), 'the Gap Review ended', () => { later(10_000); });

@@ -796,6 +796,14 @@ describe.skipIf(!OKFY_PYTHON)(`B3 gap retry with real OKFy (${SUPPORTS_GIT_PUBLI
     at += 8 * RETRY_DAY;
     expect(await tickLateAt(read, at, lookupMeetings, readOn, partial(5))).toBe(3);
     expect(pages()).toHaveLength(2);
+
+    // What a pass leaves for the topic pages is on a page, whatever it read.
+    at += 8 * RETRY_DAY;
+    for (const c of [read.strategy.config, read.coordinator.config]) c.nativeReview = { ...c.nativeReview, v1IdleReview: { fold: true, maxPlanUpdates: 6 } };
+    expect(await tickLateAt(read, at, lookupMeetings, jsonReply({ action: 'no_change', summary: 'Partial read.', candidates: [],
+      handoff: 'Decided: partial.\nLast: FOUR.', incomplete: true, idle_work: true, for_notes: 'FACT-X: Ada said Tuesdays.' }))).toBe(2);
+    expect(pages()).toHaveLength(3);
+    expect(pack.git('grep', '-l', 'FACT-X', 'HEAD', '--', 'notes/timeline').split('\n')).toHaveLength(1);
     await read.fw.stop();
   }, 180_000);
 

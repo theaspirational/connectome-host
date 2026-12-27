@@ -221,7 +221,9 @@ describe.skipIf(!HAS_OKFY)('three steps, lost', () => {
 
 describe.skipIf(!HAS_OKFY)('three steps, and something else comes first', () => {
   for (const at of ['step-2', 'before-ready', 'after-ready', 'after-intent'] as const) {
-    test(`the owner commits to the branch ${at}: that commit stays, none of the three lands, no credit, and the next Review writes once on top`, async () => {
+    // Nothing of the plan was published: OKFy refuses it whole, and the Host sends it once more. From the intent on only the attempt says.
+    const again = at !== 'after-intent';
+    test(`the owner commits to the branch ${at}: that commit stays, ${again ? 'and the three land on top of it, once' : 'none of the three lands, no credit, and the next Review writes once on top'}`, async () => {
       const world = await begun();
       const { host, before, from } = world;
       w.arm(at, 'wait');
@@ -232,15 +234,25 @@ describe.skipIf(!HAS_OKFY)('three steps, and something else comes first', () => 
       w.write('notes/theirs', 'The owner wrote this.');
       w.git('add', '--', 'notes/theirs.md');
       w.git('commit', '-q', '--no-verify', '-m', 'By the owner', '--only', '--', 'notes/theirs.md');
-      const theirs = w.state();
+      const [theirs, tip] = [w.state(), w.tip()];
       w.go();
       let seen = await host.reviewed(2);
+      if (again) {
+        seen = await host.settled();
+        expect(seen).toMatchObject({ outcomes: ['credited', 'credited'], stop: null, planHeld: false, outstanding: 0, gaps: [], reviewed: seen.last });
+        expect(w.git('rev-parse', 'HEAD^')).toBe(tip);
+        expect(w.git('show', 'HEAD:notes/theirs.md')).toContain('The owner wrote this.');
+        expect(w.operations(tip)).toHaveLength(1);
+        expect(confirmed(seen)).toMatchObject({ gitCommit: w.tip(), reviewedThroughSequence: seen.reviewed });
+        await goesOn(host, world, seen, true);
+        return;
+      }
       expect(seen.outcomes[1]).not.toBe('credited');
       seen = await host.settled();
       expect(seen).toMatchObject({ stop: null, planHeld: false, outstanding: 0, fault: null, gaps: [], reviewed: before.reviewed });
       expect(w.state()).toEqual(theirs);
       expect(confirmed(seen)).toEqual(confirmed(before));
-      expect(seen.attempts).toHaveLength(at === 'step-2' ? 1 : 2);
+      expect(seen.attempts).toHaveLength(2);
       expect(seen.attempts.slice(1).every(a => a.withdrawn || a.intent?.outcome === 'not-published')).toBe(true);
       expect(w.operations(from)).toEqual([before.attempts[0]!.operationId, '']);
       await goesOn(host, world, seen, false);

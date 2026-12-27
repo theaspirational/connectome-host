@@ -26,10 +26,10 @@ import type { JsStore } from '@animalabs/chronicle';
 import type { V1TimelineReadSource } from './timeline-read.js';
 import { DEFAULT_REVIEW_PROMPTS } from './review-prompts.js';
 import {
-  isIdleTimelinePage, timelineClosesGap, timelineFoldState, timelineSourceIds, timelineSourceRow, timelineStretches, timelineTypeFault, TIMELINE_NAMESPACE, type TimelineStretch,
+  isIdleTimelinePage, timelineClosesGap, timelineFoldState, timelineLead, timelineSourceIds, timelineSourceRow, timelineStretches, timelineTypeFault, TIMELINE_NAMESPACE, type TimelineStretch,
 } from './timeline-file.js';
 import {
-  LATE_SOURCE_TOTAL_CHARS, LATE_TRANSCRIPT_MAX_CHARS, LATE_TRANSCRIPT_UNCUT, LateSourceReader, buildLateTranscript, lateEntrySummary, lateSourceAllowance, lateTranscriptShortened,
+  LATE_SOURCE_TOTAL_CHARS, LATE_TRANSCRIPT_MAX_CHARS, LATE_TRANSCRIPT_UNCUT, LateSourceReader, buildLateTranscript, lateEntrySummary, lateShortened, lateSourceAllowance,
   renderLateRows,
   type LateTranscript, type LateTranscriptInput, type LateTranscriptStats,
 } from './late-transcript.js';
@@ -117,7 +117,6 @@ import type { GapHistory } from './bundle-store.js';
 import { CLOCK_JUMP_MS, gapDueAt, gapFailed, gapHeld, newGapAccount, type V1GapHeld, type V1GapRetryReason } from './gap-retry.js';
 import {
   computeReviewPrefixDigest,
-  conceptBody,
   findReviewableFrontier,
   runMemoryReview,
   waitForResend,
@@ -6071,7 +6070,7 @@ export class BundleMemoryStrategy implements ContextStrategy {
       const pages = new Set(store.committedTimelinePages(head));
       const read = (page: string) => {
         const { commit, pages } = store.pagePublication(head, page);
-        return { text: conceptBody(store.committedFileText(head, `${page}.md`) ?? ''), writes: pages.map((one) => ({ ...one, commit })) };
+        return { ...timelineLead(store.committedFileText(head, `${page}.md`) ?? ''), writes: pages.map((one) => ({ ...one, commit })) };
       };
       for (const gap of gaps) {
         // The page of a Gap Review of these rows that has no entry yet, or the page the Review of the time wrote.
@@ -6079,7 +6078,7 @@ export class BundleMemoryStrategy implements ContextStrategy {
         const one = own ?? (gap.late.length > 0 ? undefined
           : proven.find(({ first, last }) => first.sequence <= gap.fromSequence && last.sequence >= gap.throughSequence)?.page);
         if (!one) continue;
-        const { text, writes } = read(one);
+        const { text, record, writes } = read(one);
         const closed = own === undefined || timelineClosesGap(store.committedFileText(head, `${own}.md`) ?? '');
         const { fromAt, throughAt, rows: count } = this.v1TimelineSpan(gap.fromSequence, gap.throughSequence);
         this.state = this.withV1Timeline(this.state, [{
@@ -6087,7 +6086,9 @@ export class BundleMemoryStrategy implements ContextStrategy {
           recordedAt: new Date(this.now()).toISOString(),
           summary: `The ${own ? 'Gap ' : ''}Review of [h${gap.ordinal}] was interrupted while its writes were published; all of them are proven published.` +
             (closed ? '' : ' It did not read all of the stretch: the gap stays open.'),
-          handoff: cfg.v1Handoff ? text : null, writes, late: { gap: gap.ordinal!, settled: true, ...(closed ? {} : { incomplete: true as const }) },
+          // A Gap Review's own page: the model that read the stretch is not on it.
+          handoff: cfg.v1Handoff && record ? text : null, writes,
+          late: { gap: gap.ordinal!, ...(own ? {} : { settled: true as const }), ...(closed ? {} : { incomplete: true as const }) },
         }]);
         if (own) this.state = this.v1GapSettled(this.state, gap, closed, writes);
         settled++;
@@ -6097,10 +6098,10 @@ export class BundleMemoryStrategy implements ContextStrategy {
       for (let from = firstOpen(); from !== undefined && this.v1MoveThrough === null; from = firstOpen()) {
         const one = proven.find(({ first, last }) => first.sequence <= from! && last.sequence >= from!);
         if (!one) break;
-        const { text, writes } = read(one.page);
+        const { text, record, writes } = read(one.page);
         const through = one.last.sequence;
         const base = this.state;
-        const outcome = { reviewedThroughSequence: through, ...(cfg.v1Handoff ? { handoff: text } : { summary: text }),
+        const outcome = { reviewedThroughSequence: through, ...(cfg.v1Handoff && record ? { handoff: text } : { summary: text }),
           timelineEntry: `${one.first.at.toISOString()} to ${one.last.at.toISOString()}\n\n${text}`, confirmedPaths: writes };
         // What this Review wrote is not in the episode's count.
         const { confirmedEffects: _unknown, ...pressure } = base.v1Pressure ?? {};
@@ -8125,9 +8126,13 @@ export class BundleMemoryStrategy implements ContextStrategy {
     const parts = this.v1OpenGaps().find((one) => one.throughSequence === target.throughSequence)?.late ?? [];
     // What the pass reads beside the source itself, which is the same for each. Another model may see more in it.
     const paged = parts.filter((one) => one.late?.model === model && timelinePageOf(one.writes) !== undefined)
-      .map((one) => one.late?.read ?? (one.late?.sourcePages ? undefined : []));
-    const nothingNew = (): boolean => paged.some((read) => read !== undefined) && sourceReader.readParts().every((part) =>
-      paged.some((read) => read?.some((one) => one.ref === part.ref && one.from <= part.from && one.through >= part.through)));
+      .map(({ late }) => ({ cut: JSON.stringify(late!.shortened ?? null), read: late!.read ?? (late!.sourcePages ? undefined : []) }));
+    /** Only of passes whose source was cut as this one's: a stretch read uncut for the first time is all new. */
+    const nothingNew = (): boolean => {
+      const same = paged.filter(({ cut }) => cut === JSON.stringify(lateShortened(sourceStats()) ?? null));
+      return same.some(({ read }) => read !== undefined) && sourceReader.readParts().every((part) =>
+        same.some(({ read }) => read?.some((one) => one.ref === part.ref && one.from <= part.from && one.through >= part.through)));
+    };
     const span = this.v1TimelineSpan(target.fromSequence, target.throughSequence);
     const gap = { ...(target.ordinal !== undefined ? { ordinal: target.ordinal } : {}), fromSequence: target.fromSequence, throughSequence: target.throughSequence,
       fromAt: span.fromAt, throughAt: span.throughAt, rows: span.rows };
@@ -8285,6 +8290,7 @@ export class BundleMemoryStrategy implements ContextStrategy {
     });
     /** The counts of a source whose oldest parts stand in it as notes: nothing of the stretch is cut. */
     let lateStats: LateTranscriptStats | undefined;
+    const sourceStats = (): LateTranscriptStats => lateStats ?? (source as Extract<LateTranscript, { ok: true }>).stats;
     const review = async (): Promise<MemoryReviewOutcome | MemoryReviewFailure> => {
       let planned = room;
       if (source.ok && readable) {
@@ -8360,7 +8366,7 @@ export class BundleMemoryStrategy implements ContextStrategy {
         finish('withdrawn', check.code ?? 'stale', true);
         return { ok: false, reason: check.reason ?? 'stale late pass', withdrawn: true };
       }
-      const stats = lateStats ?? (source as Extract<LateTranscript, { ok: true }>).stats;
+      const shortened = lateShortened(sourceStats());
       // gap-review-5, the Host's own fact, whatever the Review said: a cut text of what was said in the
       // stretch (a message text or a call input) that it did not read to its end leaves the gap open.
       const unread = sourceReader.unread();
@@ -8369,13 +8375,7 @@ export class BundleMemoryStrategy implements ContextStrategy {
       const late: Omit<V1TimelineLate, 'gap'> = {
         model,
         ...(route.kind === 'own' ? { provider: route.provider } : {}),
-        ...(lateTranscriptShortened(stats) ? { shortened: {
-          callsLeftOut: stats.memoryReadsLeftOut + stats.repeatsLeftOut,
-          resultsCut: stats.resultsCut,
-          inputsCut: stats.inputsCut,
-          textsCut: stats.textsCut,
-          blocksNotShown: stats.blocksNotShown,
-        } } : {}),
+        ...(shortened ? { shortened } : {}),
         ...(outcome.incomplete || unreadSaid ? { incomplete: true as const } : {}),
         ...(sourceReader.pages > 0 ? { sourcePages: sourceReader.pages } : {}),
         ...(unread.texts + unread.inputs + unread.results > 0 ? { unread } : {}),
