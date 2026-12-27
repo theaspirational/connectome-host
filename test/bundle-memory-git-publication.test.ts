@@ -523,6 +523,41 @@ describe.skipIf(!HAS_OKFY)('gitPublication: interrupted', () => {
   }, 60_000);
 });
 
+describe.skipIf(!HAS_OKFY)('gitPublication: a lock file of git in the bundle', () => {
+  // Younger than ten minutes: OKFy cannot take it for a dead git's. On macOS and in a container it never does.
+  test('a plan that met one says so; then no Review is asked for, the file is named once, and Reviews go on by themselves when it is gone', async () => {
+    const h = await start();
+    const [lock, before] = [join(bundle, '.git/index.lock'), commits()];
+    writeFileSync(lock, '');
+    const met = await reviewWrite(h, 'notes/room', page('North room.'));
+    expect([met.effect, h.journal.of(met.planId).map(a => a.intent?.phase)]).toEqual(['refused', ['fenced']]);
+    expect(met.reason).toContain('.git/index.lock could not be taken');
+    await h.strategy.releasePublications();
+    expect(h.coordinator.getUnreconciledWrite()).toMatchObject({ publication: 'git-locked' });
+    await nextLook(h);
+    await nextLook(h);
+    expect(held(h, 'git-locked')).toBe(1);
+    expect(h.notices.find(n => n.includes('(git-locked)'))).toContain('Lock files: .git/index.lock.');
+    expect(await h.strategy.triggerMemoryReview()).toMatchObject({ ok: false, reason: expect.stringContaining('git-locked') });
+    expect(commits()).toBe(before);
+    rmSync(lock);
+    await nextLook(h);
+    expect(h.coordinator.hasUnreconciledWrite()).toBe(false);
+    expect(h.notices.some(n => n.startsWith('bundle-publication-held-clear'))).toBe(true);
+    expect((await laterWrite(h)).effect).toBe('landed');
+  }, 60_000);
+
+  test('one that a git holds for a moment holds nothing', async () => {
+    const h = await start();
+    const lock = join(bundle, '.git/index.lock');
+    writeFileSync(lock, '');
+    const gone = Bun.sleep(1_000).then(() => rmSync(lock));
+    await h.strategy.releasePublications();
+    await gone;
+    expect([h.coordinator.hasUnreconciledWrite(), h.notices.filter(n => n.startsWith('bundle-publication-held'))]).toEqual([false, []]);
+  }, 60_000);
+});
+
 describe.skipIf(!HAS_OKFY)('gitPublication: evidence that does not settle it', () => {
   test('main rewritten below the last publication: one write fails, then OKFy takes main as it is and writes go on, also after main has the commit again', async () => {
     let h = await start();
@@ -1343,7 +1378,9 @@ describe('gitPublication: OKFy\'s ledger answer', () => {
     const completed = { ...unchanged, effect: 'completed', completed: { length: 3, sha256: hex('f') }, ledger: whole };
     const cut = { ...unchanged, effect: 'salvaged', replayed: true, fragment: { length: 3, sha256: hex('d') }, interrupted: { ...interrupted, command: 'not-recorded' } };
     expect(readLedgerReconciliation(unchanged, valid as PublicationLedger))
-      .toEqual({ effect: 'unchanged', ledger: valid as PublicationLedger, missingProposals: [{ path: 'proposals/a.md', decision: 'unknown' }] });
+      .toEqual({ effect: 'unchanged', ledger: valid as PublicationLedger, missingProposals: [{ path: 'proposals/a.md', decision: 'unknown' }], locks: [] });
+    expect(readLedgerReconciliation({ ...unchanged, locks: ['index.lock', '../x'] }, valid as PublicationLedger))
+      .toMatchObject({ locks: ['index.lock', '(name not shown)'] });
     expect(readLedgerReconciliation(completed, short)).toMatchObject({ effect: 'completed' });
     expect(readLedgerReconciliation(cut, fragment)).toMatchObject({ effect: 'salvaged' });
     const refusal = { version: 1, error: 'E_LEDGER_RECONCILE', effect: 'refused', replayed: false, reason: 'x', completed: null, fragment: null,
@@ -1351,7 +1388,7 @@ describe('gitPublication: OKFy\'s ledger answer', () => {
     expect(readLedgerReconciliation(refusal, short)).toBe('refused');
     for (const [answer, asked] of [
       [null, valid], [{ ...refusal, effect: 'uncertain', error: 'E_MEMORY_UNCERTAIN' }, short], [{ ...refusal, error: 'E_MCP_REFUSAL' }, short],
-      [unchanged, short], [completed, valid], [completed, fragment], [cut, short], [{ ...unchanged, extra: 1 }, valid],
+      [unchanged, short], [completed, valid], [completed, fragment], [cut, short], [{ ...unchanged, extra: 1 }, valid], [{ ...unchanged, locks: null, extra: 1 }, valid], [{ ...unchanged, locks: 'index.lock' }, valid],
       [{ ...unchanged, replayed: true }, valid], [{ ...unchanged, ledger: whole }, valid], [{ ...unchanged, ledger: { ...valid, head: hex('2', 40) } }, valid],
       [{ ...completed, completed: { length: 2, sha256: hex('f') } }, short], [{ ...cut, fragment: { length: 3, sha256: hex('e') } }, fragment],
       [{ ...cut, interrupted }, fragment], [{ ...unchanged, interrupted: null }, valid],

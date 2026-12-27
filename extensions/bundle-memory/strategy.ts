@@ -609,6 +609,9 @@ const PUBLICATION_HOLD_TEXT = {
     'or until it takes main as rewritten',
   'adapter-unsupported': 'the connected OKFy does not publish by Git refs; nothing was sent',
   'adapter-unknown': 'the connected OKFy could not be asked whether it publishes by Git refs; nothing was sent',
+  'git-locked': 'a git at work holds a lock file in the .git directory of the memory, or a killed git left it, and nothing can be ' +
+    'published beside it. No Review is asked for meanwhile, and Reviews go on by themselves once the file is gone. If no git is ' +
+    'at work in that folder, remove the file',
   'review-client-lost': 'the connection to OKFy ended and could not be opened again yet',
   'publication-repeated': 'Review writes were interrupted again and again; the next one waits longer each time, in the end a day',
 } as const;
@@ -6264,6 +6267,8 @@ export class BundleMemoryStrategy implements ContextStrategy {
    * changed before the next look (another client filed a proposal): OKFy then refuses this answer. Its bytes are in log.md.
    */
   private unconfirmedLedger: PublicationLedger | null = null;
+  /** Git's lock files in the bundle that OKFy named at the last look. */
+  private gitLocks: readonly string[] = [];
   /** The missing proposals as last told, so that a look before each Review does not say the same again. */
   private missingProposalsTold: string | null = null;
 
@@ -6290,6 +6295,7 @@ export class BundleMemoryStrategy implements ContextStrategy {
       return 'unconfirmed';
     }
     if (result === 'refused') return 'moved';
+    this.gitLocks = result.locks;
     if (result.effect === 'salvaged') {
       this.coordinator.notice('bundle-ledger-row-incomplete',
         'The memory ledger ended in an incomplete row: a command was interrupted, and what it was to record is not recorded and does not ' +
@@ -6371,6 +6377,7 @@ export class BundleMemoryStrategy implements ContextStrategy {
       this.adoptCommittedCore();
       this.creditProvenRows();
     }
+    this.gitLocks = [];
     if (!this.coordinator.reviewMemory?.publications) return this.liftLedgerStop();
     let left = await this.settleLedger(gone, fault => { this.stopForPublications(fault); });
     if (gone()) return null;
@@ -6378,6 +6385,8 @@ export class BundleMemoryStrategy implements ContextStrategy {
       left = await this.confirmFirstMain(gone);
       if (gone()) return null;
     }
+    // A Review now would be paid for, and its plan could not be published.
+    if (left === null && this.gitLocks.length > 0) left = 'git-locked';
     if (left === null) return this.liftLedgerStop();
     this.stopForPublications(left);
     return left;
@@ -6662,7 +6671,8 @@ export class BundleMemoryStrategy implements ContextStrategy {
   }
 
   private publicationEvidenceShown(): string {
-    return [...this.publicationEvidence].map(([attempt, found]) => `Attempt ${attempt}: ${publicationEvidenceText(found)}. `).join('');
+    return [...this.publicationEvidence].map(([attempt, found]) => `Attempt ${attempt}: ${publicationEvidenceText(found)}. `).join('') +
+      (this.gitLocks.length > 0 ? `Lock files: ${this.gitLocks.map(name => `.git/${name}`).join(', ')}. ` : '');
   }
 
   /** Why Review is stopped, for a refused start. */
