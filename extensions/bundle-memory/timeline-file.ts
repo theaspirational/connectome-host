@@ -382,7 +382,8 @@ export function timelineClosesGap(text: string): boolean {
 /**
  * What a committed timeline page says at its head, before "For notes:" and the summary, and whether that is the record its
  * Review gave: by the Host's own fields `has_record` and `lead_chars` (the length of that part). A page an earlier Host
- * wrote has neither, and one whose body does not end that part there was edited: the whole body then counts as the record.
+ * wrote has neither: its whole body counts as the record. So does the body of a page with a record whose length no longer
+ * ends that part, as after an edit; a page without one has none all the same.
  */
 export function timelineLead(text: string): { text: string; record: boolean } {
   const front = frontmatterLines(text);
@@ -392,10 +393,10 @@ export function timelineLead(text: string): { text: string; record: boolean } {
     return lines.length === 1 ? lines[0]!.slice(key.length + 1).trim() : undefined;
   };
   const [has, chars] = [field('has_record'), field('lead_chars')];
-  if ((has !== 'true' && has !== 'false') || chars === undefined || !/^\d{1,9}$/.test(chars)) return { text: body, record: true };
+  if (chars === undefined || !/^\d{1,9}$/.test(chars) || (has !== 'true' && has !== 'false')) return { text: body, record: has !== 'false' };
   const end = Number(chars);
   const whole = end === 0 ? has === 'false' : body.length === end || body.startsWith('\n\n', end);
-  return whole ? { text: body.slice(0, end), record: has === 'true' } : { text: body, record: true };
+  return { text: whole ? body.slice(0, end) : body, record: has === 'true' };
 }
 
 /**

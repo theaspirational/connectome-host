@@ -3592,14 +3592,30 @@ export class BundleMemoryStrategy implements ContextStrategy {
    * gitPublication: a stop of Review writes is met while a turn waits. The look that settles it (releasePublications: OKFy says
    * what became of a plan, the Review client is opened again) is waited for before the window moves past the stretch as a gap, or
    * the turn would open a window without the record of a Review whose pages are in main. Not where such a look has just left the
-   * stop standing, and its pause runs: the turn does not wait for the next one. Every request of a look has its own end. `over`:
+   * stop standing, and its pause runs: the turn does not wait for the next one. That pause does not count for a Git lock, which
+   * may be gone by now: a look asks no model and waits five seconds for it. Every request of a look has its own end. `over`:
    * the episode is no longer there to go on with.
    */
   private async v1LookBeforeGap(pressure: V1PressureEpisode): Promise<'looked' | 'over' | false> {
     if (!this.coordinator.publications) return false;
-    if (!this.releasingPublications && this.v1Waits(this.publicationRetry.at, MAX_PUBLICATION_RETRY_MS)) return false;
+    if (!this.releasingPublications && !this.v1GitLocked() && this.v1Waits(this.publicationRetry.at, MAX_PUBLICATION_RETRY_MS)) return false;
     await this.releasePublications();
     return this.admissionPressure !== pressure || pressure.settled !== undefined || this.detached || this.coordinator.isStopped() ? 'over' : 'looked';
+  }
+
+  /** gitPublication: the stop of Review writes is a lock file of Git's own, which a git at work takes away by itself. */
+  private v1GitLocked(): boolean {
+    return this.v1PressureWriteStop()?.cause === 'git-locked';
+  }
+
+  /**
+   * A Git lock stands in the way of the held turn's Review: a failed attempt, and the next one after its pause. A lock that
+   * stays longer than the attempts last is a gap, so it can't hold the turn for ever.
+   */
+  private v1LockedAttempt(pressure: V1PressureEpisode): void {
+    pressure.lastFailure = { reason: 'review-not-started', cause: 'git-locked' };
+    if (pressure.attempts >= this.v1PressureMaxAttempts) return this.settleV1Pressure(pressure, pressure.lastFailure);
+    this.nativeDeclineRetryAt = this.now() + this.v1RetryPause(pressure.attempts);
   }
 
   /** Maintenance, never the ordinary inference error policy, owns this budget. */
@@ -3635,8 +3651,14 @@ export class BundleMemoryStrategy implements ContextStrategy {
     // An uncertain or incomplete write is never retried without reconciliation. What the Host settles itself is asked first: the
     // plan of this very window may be published already.
     if (this.v1PressureWriteStop()) {
+      if (this.v1GitLocked() && this.nativeDeclineRetryAt !== null && this.v1Waits(this.nativeDeclineRetryAt, NATIVE_DECLINE_RETRY_MAX_MS)) return;
       const looked = await this.v1LookBeforeGap(pressure);
       if (looked === 'over' || (looked && opens())) return;
+      if (this.v1GitLocked()) {
+        pressure.attempts++;
+        this.saveV1Pressure();
+        return this.v1LockedAttempt(pressure);
+      }
     }
     const priorWriteStop = this.v1PressureWriteStop();
     if (priorWriteStop) return this.settleV1Pressure(pressure, priorWriteStop);
@@ -3679,6 +3701,7 @@ export class BundleMemoryStrategy implements ContextStrategy {
         this.nativeDeclineRetryAt = this.now() + this.v1RetryPause(pressure.attempts);
         return;
       }
+      if (this.v1GitLocked()) return this.v1LockedAttempt(pressure);
     }
     const writeStop = this.v1PressureWriteStop() ??
       (outcome && !outcome.ok && outcome.writeOutcome

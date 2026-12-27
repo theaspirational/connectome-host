@@ -2105,6 +2105,7 @@ const KNOWN_OKFY_REFUSAL_DETAILS: Readonly<Record<string, typeof OKFY_WRITE_REFU
   E_WRITE_BASE_MOVED: 'okfy-e-write-base-moved',
   E_PROPOSAL_INJECTION: 'okfy-e-proposal-injection',
   E_PROPOSAL_SECRET: 'okfy-e-proposal-secret',
+  E_PROPOSAL_SOURCE: 'okfy-e-proposal-source',
 };
 
 /**

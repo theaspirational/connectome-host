@@ -3,6 +3,7 @@
  * writes the rest, and keeps what it was to say on the pass's timeline page for Idle Review (leaveOut).
  */
 import { afterEach, describe, expect, spyOn, test } from 'bun:test';
+import { spawnSync } from 'node:child_process';
 import { OkfyWriteRefusedError } from '../extensions/bundle-memory/okfy.js';
 import { json, lookup, page, scene as open, type ReviewScene, type Scene } from './fixtures/review-pass.js';
 import { timelineFoldState, timelineNeedsNotes } from '../extensions/bundle-memory/timeline-file.js';
@@ -55,6 +56,23 @@ describe('one unusable page of a plan', () => {
     const { result } = await s.run('manual', [lookup(['day']), plan([undated]), plan([undated, other])]);
     expect(result).toMatchObject({ ok: true, reviewedThroughSequence: 2, confirmedWrites: { notesCreated: 1 } });
     expect(s.text(s.timeline()[0]!)).toMatch(/Not written: notes\/(?:lease|part-2)[^]*Not written: notes\/(?:lease|part-2)/);
+  });
+
+  test.skipIf(!process.env.OKFY_PYTHON).each([
+    'type: Memory\ntitle: 2026-12-26\ndescription: The day of the move.', 'type: Memory\ntitle: 42\ndescription: x', 'type: Memory\ntitle: Keys',
+  ])('a title or description that is no text, by the code of the real OKFy: corrected, or left out (%j)', async (head) => {
+    const code = (content: string) => {
+      const { stdout, stderr } = spawnSync(process.env.OKFY_PYTHON!, ['-I', '-c', `import sys
+from okfy import evolution, frontmatter
+try: evolution.validate_fields(frontmatter.parse(sys.stdin.read())[0])
+except ValueError as error: print(str(error).split(":")[0])`], { input: content, encoding: 'utf8' });
+      if (stderr) throw new Error(stderr);
+      return stdout.trim() || null;
+    };
+    const bad = create('notes/move-day', 'Moved.', head);
+    const s = scene({ refuse: (_id, content) => code(content) });
+    expect((await s.run('manual', [lookup(['day']), plan([KEYS, bad]), plan([KEYS, bad])])).result).toMatchObject({ ok: true, nativeCorrection: 'write-refused-okfy-e-direct-invalid' });
+    expect([s.text('notes/move-day'), s.text('notes/keys') !== null]).toEqual([null, true]);
   });
 
   test('refused by the store: left out by its name alone; the plan is published once, whole', async () => {

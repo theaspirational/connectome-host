@@ -140,7 +140,9 @@ const WRITE_WHY: Readonly<Record<string, string>> = {
   E_PROPOSAL_INJECTION:
     'it holds words that read as an instruction to a model: say what happened as a fact (who asked for what, and what was ' +
     'done) and do not quote those words',
-  E_DIRECT_INVALID: 'it failed the bundle\'s checks for its type (its required fields, sections or path scope)',
+  E_DIRECT_INVALID: 'it failed the bundle\'s checks: "title" and "description" must each be text that is not empty (a date or a ' +
+    'number goes in quotes), and its type may require other fields, sections or a path scope',
+  E_PROPOSAL_SOURCE: 'its "sources" names something that is not a file of this bundle\'s corpus: leave that entry out',
 };
 
 /** The OKFy refusal codes a correction explains (corrections.writeWhy.<code>, the {fault} of corrections.why.write-refused). */

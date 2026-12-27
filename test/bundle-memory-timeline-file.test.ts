@@ -348,5 +348,8 @@ describe('timeline-file: the page the Host builds for one Review (v1TimelineFile
     for (const other of [page.replace('Decided: Thursdays.', 'Decided: on Thursdays.'), page.replace(/^(?:has_record|lead_chars): .*\n/gm, '')]) {
       expect(timelineLead(other)).toEqual({ text: conceptBody(other).trim(), record: true });
     }
+    // A page without a record stays one when a move of another page rewrites a link in it.
+    const moved = built({}).replaceAll('Talked of the pier.', 'Talked of the northern pier.');
+    expect(timelineLead(moved)).toEqual({ text: conceptBody(moved).trim(), record: false });
   });
 });

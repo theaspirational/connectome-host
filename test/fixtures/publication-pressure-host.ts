@@ -7,7 +7,7 @@ import { extensionRequestHooks } from '../bundle-memory-host.js';
 import { execFileSync } from 'node:child_process';
 import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { join, resolve } from 'node:path';
 import { AgentFramework, type Module, type ProcessEvent } from '@animalabs/agent-framework';
 import { Membrane, type ProviderAdapter, type ProviderRequest, type ProviderResponse } from '@animalabs/membrane';
 import { BundleMemoryCoordinator } from '../../extensions/bundle-memory/coordinator.js';
@@ -52,7 +52,13 @@ export const okfy = {
   get writes() { return readFileSync(join(root, 'calls'), 'utf8').split('\n').filter(line => line.includes('"okfy_plan_publish"')).length; },
 };
 
-const reviewClient = (coordinator: BundleMemoryCoordinator) => openReviewMemory({
+const PYTHON = process.env.OKFY_PUBLICATION_PYTHON ?? '';
+const SERVER = join(import.meta.dir, 'okfy-publication-stdio.py');
+let real = false;
+const reviewClient = (coordinator: BundleMemoryCoordinator) => openReviewMemory(real ? {
+  id: 'memory', command: PYTHON, args: ['-B', SERVER, 'serve', bundle],
+  env: { ...gitEnv(), FAULT_FILE: join(root, 'fault'), HOST_LOG: join(root, 'host-log'), RECONCILE_LOG: join(root, 'reconciliations') }, requestTimeoutMs: 30_000,
+} : {
   id: 'memory', command: '/usr/bin/python3', args: ['-B', join(import.meta.dir, 'okfy-plan-stdio.py'), 'serve', bundle],
   env: { ...gitEnv(), FAULTS: join(root, 'faults'), LOCKED: join(root, 'locked'), CALLS: join(root, 'calls') }, requestTimeoutMs: 30_000,
 }, { journal: () => coordinator.publications, scratch: join(root, 'scratch'), ledgerBeforeWrite: async () => await coordinator.ledgerBeforeWrite?.() ?? null });
@@ -207,12 +213,18 @@ export async function interrupted(h: Host, faults: Array<'before-refs' | 'after-
 export const toldTimeline = (h: Host) => JSON.stringify(readV1Timeline({ entries: h.timeline(), paused: null }, { from: '2020-01-01T00:00:00Z', to: '2100-01-01T00:00:00Z' }));
 export const planOf = (h: Host) => h.strategy.getReviewWriteHold() as ReviewWriteJournal;
 
-/** A new store and bundle for each test; `timeline`: the bundle declares the type of the Host's timeline pages. */
-export function provision(timeline = false) {
+/** A new store and bundle for each test; `timeline`: the bundle declares the type of the Host's timeline pages.
+ *  `withOkfy`: the child is the real OKFy (OKFY_PUBLICATION_PYTHON) over the bundle it provisions, and `okfy` above is not used. */
+export function provision(timeline = false, withOkfy = false) {
   clock = 0;
+  real = withOkfy;
   root = realpathSync(mkdtempSync(join(tmpdir(), 'bm-publication-pressure-')));
   bundle = join(root, 'bundle');
   writeFileSync(join(root, 'calls'), '');
+  if (real) {
+    execFileSync(PYTHON, ['-B', SERVER, 'provision', bundle, resolve(import.meta.dir, '../../extensions/bundle-memory/pilots')], { env: gitEnv(), stdio: ['ignore', 'pipe', 'pipe'] });
+    return;
+  }
   for (const dir of ['dna', 'core', 'notes', 'meta']) mkdirSync(join(bundle, dir), { recursive: true });
   writeFileSync(join(bundle, 'dna/10-fixture.md'), 'Synthetic DNA.\n');
   writeFileSync(join(bundle, 'core/standing.md'), page('A fictional test team.'));

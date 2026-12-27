@@ -669,7 +669,9 @@ that lacks the call; it then ends when the commit is back. The Host changes no b
 `git-locked` means that a lock file of Git's own (`.git/index.lock`, `HEAD.lock`, `packed-refs.lock`, one of the branch) is
 in the memory folder's repository and outlasted five seconds. Nothing can be published beside it, so no Review is
 asked for: the model is not paid for a plan that would be thrown away. The notice names the file. The Host looks
-again by itself, at most ten minutes apart and before each Review, and goes on once the file is gone. A git at work
+again by itself, at most ten minutes apart, and goes on once the file is gone. While a turn waits for its Review, each look
+that still finds the lock is one of that Review's attempts, with their pauses; when they are used up, the turn goes on and
+its stretch is an open gap. A git at work
 (`git commit -a` with its editor open) takes it away when it ends. One that a killed git left is moved aside by
 OKFy, on Linux, once it is ten minutes old and no git can own it; on macOS, in a container and on a network file
 system nothing proves that, and the file waits for a person to remove it.
