@@ -214,6 +214,8 @@ export class CredentialMonitor {
 
   observeSuccess(): void {
     if (this.disposed) return;
+    // The operator is signing in again while the earlier credential serves on: the code stays in view.
+    if (this.loginInFlight && this.state.kind === 'auth-login-required') return;
     if (this.authHasPrecedence()) this.settleAfterAuth();
     else if (this.state.kind === 'auth-expiring') this.checkExpiry();
   }

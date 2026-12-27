@@ -37,7 +37,7 @@ describe('the token', () => {
     expect([kept.auth_mode, kept.other, kept.OPENAI_API_KEY]).toEqual(['chatgpt', 1, null]);
     expect(Date.now() - Date.parse(kept.last_refresh!)).toBeLessThan(5000);
     expect(statSync(login.file).mode & 0o777).toBe(0o600);
-    expect(readdirSync(login.config.codexHome)).toEqual(['auth.json']);
+    expect(readdirSync(login.config.codexHome).sort()).toEqual(['auth.json', 'auth.lock']);
   });
 
   test('that says nothing about its end is renewed after eight days', async () => {
@@ -118,6 +118,53 @@ describe('the token', () => {
     expect(auth.canRefresh()).toBe(true);
   });
 
+  test('a sign-in or a sign-out made while OpenAI answers has the last word', async () => {
+    for (const out of [false, true]) {
+      login.signedIn('account-old', EXPIRED);
+      let theirs: string | undefined;
+      login.openai.answer = path => {
+        if (path !== '/oauth/token') return undefined;
+        login.openai.answer = undefined;
+        if (out) rmSync(login.file); else theirs = login.signedIn('account-new').access_token;
+        return Response.json({ access_token: 'late', refresh_token: 'late' });
+      };
+      const auth = make({ requireExistingLogin: true });
+      if (out) await expect(auth.getAccessToken()).rejects.toMatchObject({ type: 'auth' });
+      else expect([await auth.getAccessToken(), auth.getAccountId()]).toEqual([theirs!, 'account-new']);
+      expect(login.read()?.tokens.access_token).toBe(theirs!);
+    }
+  });
+
+  test('refused for another reason than the token itself is asked for again later', async () => {
+    login.signedIn('account-one', EXPIRED);
+    login.openai.answer = path => path === '/oauth/token' ? Response.json({ error: { code: 'unsupported_country_region_territory' } }, { status: 403 }) : undefined;
+    const auth = make({ requireExistingLogin: true });
+    await expect(auth.getAccessToken()).rejects.toMatchObject({ type: 'network', retryable: true, message: expect.stringContaining('unsupported_country') });
+    login.openai.answer = undefined;
+    expect(await auth.getAccessToken()).toBeString();
+  });
+
+  test('is renewed once over two homes that link to one file', async () => {
+    login.signedIn('account-one', EXPIRED);
+    const homes = ['a', 'b'].map(name => { const home = join(login.config.codexHome, name); mkdirSync(home); symlinkSync(login.file, join(home, 'auth.json')); return home; });
+    const [one, two] = await Promise.all(homes.map(codexHome => make({ codexHome }).getAccessToken()));
+    expect(one).toBe(two!);
+    expect(login.openai.asked).toEqual(['token/refresh']);
+  });
+
+  test('that waits to be written outlives a file that can\'t be read for a moment', async () => {
+    login.signedIn('account-one', EXPIRED);
+    const auth = make({ requireExistingLogin: true }), fs = await import('node:fs');
+    const write = spyOn(fs, 'renameSync').mockImplementation(() => { throw Object.assign(new Error('full'), { code: 'ENOSPC' }); });
+    const token = await auth.getAccessToken();
+    const read = spyOn(fs, 'readFileSync').mockImplementation(() => { throw Object.assign(new Error('io'), { code: 'EIO' }); });
+    expect(await auth.getAccessToken()).toBe(token);
+    read.mockRestore(); write.mockRestore();
+    auth.dispose();
+    await auth.settled();
+    expect(login.read()!.tokens.access_token).toBe(token);
+  });
+
   test('that can\'t be written stays in use and is written later', async () => {
     login.signedIn('account-one', EXPIRED);
     const seen: Array<string | undefined> = [], auth = make({ onWriteBack: (_file, error) => seen.push(error) }), home = login.config.codexHome;
@@ -127,7 +174,7 @@ describe('the token', () => {
     expect(await auth.getAccessToken()).toBe(first);
     write.mockRestore();
     expect(login.read()!.tokens.refresh_token).toBe('refresh-1');
-    expect(readdirSync(home)).toEqual(['auth.json']);
+    expect(readdirSync(home).sort()).toEqual(['auth.json', 'auth.lock']);
     auth.writeBack();
     expect(login.read()!.tokens.access_token).toBe(first);
     expect(seen).toEqual(['ENOSPC', 'ENOSPC', undefined]);
@@ -146,10 +193,12 @@ describe('the token', () => {
   test('a renewal under way is finished and written after dispose', async () => {
     login.signedIn('account-one', EXPIRED);
     const auth = make();
-    void auth.getAccessToken().catch(() => {});
+    const calls = [auth.getAccessToken().catch(() => {}), auth.getAccessToken(true).catch(error => error.message)];
     auth.dispose();
     await auth.settled();
     expect(login.read()!.tokens.refresh_token).toBe('refresh-2');
+    expect(await calls[1]!).toBe('The Host is stopping');
+    expect(login.openai.asked).toEqual(['token/refresh']);
   });
 });
 
@@ -175,12 +224,40 @@ describe('signing in', () => {
     expect(asked).toBe(3);
   }, 10_000);
 
-  test('an earlier sign-in serves until the new code is typed; then OpenAI is told to end it', async () => {
-    login.signedIn();
-    const auth = make({ onLoginRequired: () => { expect(login.read()!.tokens.refresh_token).toBe('refresh-1'); login.openai.approve(); } });
-    await auth.login();
-    expect(login.openai.asked).toEqual(['usercode', 'token', 'revoke', 'token']);
+  test('an earlier sign-in serves until the new code is typed, for calls and for what is read', async () => {
+    const { access_token } = login.signedIn(), codes: string[] = [];
+    let started!: () => void;
+    const prompt = new Promise<void>(resolve => { started = resolve; }), auth = make({ onLoginRequired: ({ userCode }) => { codes.push(userCode); started(); } });
+    const again = auth.login();
+    await prompt;
+    expect(await auth.getAccessToken()).toBe(access_token);
+    await auth.readModels();
+    login.openai.approve();
+    await again;
     expect(login.read()!.tokens.refresh_token).toBe('refresh-2');
+    expect(await auth.getAccessToken()).toBe(login.read()!.tokens.access_token!);
+    expect([codes.length, login.openai.asked.includes('revoke')]).toEqual([1, false]);
+  });
+
+  test('a sign-in that fails after the code was typed leaves the earlier one good', async () => {
+    login.signedIn(); login.openai.approve();
+    let exchange = true;
+    login.openai.answer = (path, body) => exchange && path === '/oauth/token' && body.includes('authorization_code') ? new Response('', { status: 503 }) : undefined;
+    const auth = make();
+    await expect(auth.login()).rejects.toThrow('ChatGPT login failed: auth.openai.com answered HTTP 503');
+    exchange = false;
+    await auth.getAccessToken(true);
+    expect(login.read()!.tokens.refresh_token).toBe('refresh-2');
+  }, 10_000);
+
+  test('a restarted login shows a new code, and the call that waited goes on with it', async () => {
+    let codes = 0;
+    const auth = make({ onLoginRequired: () => { if (++codes === 2) login.openai.approve(); } }), waiting = auth.getAccessToken();
+    while (codes === 0) await Bun.sleep(5);
+    await expect(auth.readRateLimits()).rejects.toThrow('not signed in to ChatGPT'); // and doesn't wait for the person
+    await auth.login();
+    expect(await waiting).toBe(login.read()!.tokens.access_token!);
+    expect(codes).toBe(2);
   });
 
   test('a cancelled second sign-in leaves the first', async () => {
@@ -255,6 +332,10 @@ describe('what is read from the account', () => {
     expect(parseCodexRateLimits(await make().readRateLimits())).toEqual([
       { key: '10080m', label: 'weekly', utilization: 40, resetsAt: 20_000 }, { key: '300m', label: '5h', utilization: 5, resetsAt: 10_000 }]);
     expect(login.openai.asked).toEqual(['usage', 'token/refresh', 'usage']);
+    login.openai.answer = path => path.endsWith('/usage') ? new Response('', { status: 401 }) : undefined;
+    const auth = make();
+    for (let i = 0; i < 3; i++) await expect(auth.readRateLimits()).rejects.toThrow('ChatGPT answered HTTP 401');
+    expect(login.openai.asked.slice(3).filter(path => path === 'token/refresh')).toHaveLength(1);
     login.openai.answer = path => path.endsWith('/usage') ? new Response('private', { status: 429 }) : undefined;
     await expect(make().readRateLimits()).rejects.toThrow('ChatGPT answered HTTP 429');
   });
@@ -321,6 +402,23 @@ describe('through the adapter', () => {
       expect(alerts).toEqual(['credential-unsaved', 'credential-unsaved-clear']);
       expect(login.read()!.tokens.refresh_token).toBe('refresh-2');
     } finally { rename.mockRestore(); monitor.dispose(); adapter.dispose(); }
+  });
+
+  test('signing in again keeps the code in view while calls succeed', async () => {
+    login.signedIn();
+    models([]);
+    let monitor!: CredentialMonitor;
+    const adapter = new CodexSubscriptionAdapter({ ...login.config, onLoginRequired: details => monitor.loginRequired(details) }), wrapped = new LoggingProviderAdapter(adapter, '/dev/null');
+    monitor = new CredentialMonitor({ source: adapter.credentialSource(), alert() {} });
+    wrapped.onProviderSuccess = () => monitor.observeSuccess();
+    try {
+      const again = monitor.runAction('login');
+      while (monitor.snapshot().kind !== 'auth-login-required') await Bun.sleep(5);
+      await adapter.complete(request);
+      expect(monitor.snapshot().message).toContain('TEST-CODE1');
+      login.openai.approve();
+      expect(await again).toMatchObject({ kind: 'ok', lastAction: { ok: true } });
+    } finally { monitor.dispose(); await adapter.close(); }
   });
 
   test('the existing-login policy can be tightened, not loosened, and not while something is under way', async () => {

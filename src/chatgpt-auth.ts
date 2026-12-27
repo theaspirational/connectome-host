@@ -2,10 +2,13 @@
  * The Host's own ChatGPT sign-in: reads CODEX_HOME/auth.json, renews the token, signs in with a device code and keeps
  * what OpenAI gives back.
  *
- * A refresh token is good for one renewal, so three things must hold. Two renewals never run at once: one here
- * (`authPromise`), one across processes (a lock on the directory, and the file is read again under it). A new pair is
- * written before it is used, to a file beside that takes the old one's place whole. And when the write fails, the pair
- * stays in memory, serves on and is written at the next chance.
+ * A refresh token is good for one renewal, so four things must hold. Two renewals never run at once: one here
+ * (`authPromise`), one across processes (the Codex CLI's own lock file, and auth.json is read again under it). A new pair
+ * is written before it is used, to a file beside that takes the old one's place whole. It only ever takes the place of the
+ * pair that it was made from: a sign-in made meanwhile, or its removal, has the last word. And when the write fails, the
+ * pair stays in memory, serves on and is written at the next chance.
+ *
+ * A sign-in with a code waits for a person, so it is kept apart (`loginPromise`): what is stored serves on beside it.
  */
 
 import { closeSync, constants, fsyncSync, mkdirSync, openSync, readFileSync, realpathSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
@@ -25,6 +28,8 @@ const RENEW_BEFORE_MS = 5 * 60_000;
 /** For a token that doesn't say when it ends: the age at which the Codex CLI renews one. */
 const RENEW_AFTER_MS = 8 * 24 * 60 * 60_000;
 const LOCK_WAIT_MS = 60_000;
+/** How long a refused renewal looks whether somebody else has just made it. */
+const SECOND_LOOK_MS = 2_000;
 const DEFAULT_BASE_URL = 'https://chatgpt.com/backend-api/codex';
 
 interface SignIn { document: Json; token: string; refresh?: string; accountId?: string }
@@ -54,13 +59,15 @@ export class ChatGptAuth implements CodexAuthProvider {
   private readonly loginTimeoutMs: number | undefined;
   private requireExistingLogin: boolean;
   private refreshAvailable: boolean | undefined;
-  private activeAuthChanges = 0;
   private readonly onLoginRequired: (details: { verificationUrl: string; userCode: string }) => void;
   private readonly onWriteBack?: (file: string, error?: string) => void;
-  private authPromise: Promise<string> | null = null;
+  /** What is stored, renewed if need be; undefined when that is no sign-in. Never waits for a person. */
+  private authPromise: Promise<string | undefined> | null = null;
   private authIsRefresh = false;
-  private authMayLogin = false;
+  private loginPromise: Promise<string> | null = null;
+  /** Aborts the login while it waits for the person. */
   private pendingLogin: AbortController | null = null;
+  private disposed = false;
   // The pair that ordinary calls use now. Kept out of object dumps.
   #current?: Readonly<{ token: string; accountId?: string }>;
   /** The token handed out last: after a 401, another one in the file means that somebody has renewed it. */
@@ -69,6 +76,8 @@ export class ChatGptAuth implements CodexAuthProvider {
   #refused?: string;
   /** A new pair that could not be written, and the refresh token in the file that it takes the place of. */
   #unsaved?: { document: Json; replaces?: string };
+  /** The token that a refused read of models or limits has been renewed to: refused as well, it isn't the token's fault. */
+  #renewedForRead?: string;
 
   constructor(config: ChatGptAuthConfig = {}) {
     this.codexHome = resolveCodexHome(config.codexHome);
@@ -83,28 +92,37 @@ export class ChatGptAuth implements CodexAuthProvider {
     });
   }
 
-  getAccessToken(forceRefresh = false): Promise<string> {
+  async getAccessToken(forceRefresh = false): Promise<string> {
+    return await this.stored(forceRefresh) ?? await this.signedIn();
+  }
+
+  /** One look at the store at a time; whoever asks meanwhile gets its outcome. */
+  private stored(refresh: boolean): Promise<string | undefined> {
     if (this.authPromise) {
-      const again = () => this.getAccessToken(forceRefresh), enough = !forceRefresh || this.authIsRefresh;
-      // One that may not sign in (a read of the models, say) can fail where this one goes on to do it.
-      if (enough) return this.authMayLogin ? this.authPromise : this.authPromise.catch(again);
+      if (!refresh || this.authIsRefresh) return this.authPromise;
+      const again = () => this.stored(true);
       return this.authPromise.then(again, again);
     }
-    return this.run(forceRefresh, true);
+    this.#current = undefined;
+    this.authIsRefresh = refresh;
+    const promise: Promise<string | undefined> = this.acquire(refresh).finally(() => { if (this.authPromise === promise) this.authPromise = null; });
+    this.authPromise = promise;
+    return promise;
+  }
+
+  /** Nobody is signed in: the login that is under way, or a new one, unless this Host may not ask for one. */
+  private async signedIn(): Promise<string> {
+    if (this.requireExistingLogin) throw new MembraneError({ type: 'auth', retryable: false, rawError: undefined, message: this.existingLoginMessage() });
+    for (;;) {
+      const login = this.loginPromise ?? this.startLogin();
+      try { return await login; }
+      // Restarted by the operator: the call that waits goes on with the new code.
+      catch (error) { if (!this.loginPromise || this.loginPromise === login) throw error; }
+    }
   }
 
   getAccountId(): string | undefined {
     return this.#current?.accountId;
-  }
-
-  /** One acquisition at a time; whoever asks meanwhile gets its outcome. */
-  private run(refresh: boolean, mayLogin: boolean, work = () => this.acquire(refresh, mayLogin)): Promise<string> {
-    this.#current = undefined;
-    this.authIsRefresh = refresh;
-    this.authMayLogin = mayLogin;
-    const promise: Promise<string> = work().finally(() => { if (this.authPromise === promise) this.authPromise = null; });
-    this.authPromise = promise;
-    return promise;
   }
 
   /** A resumed agent may owe Review before its first ordinary turn. Called
@@ -112,7 +130,7 @@ export class ChatGptAuth implements CodexAuthProvider {
   async prepareForReview(): Promise<void> {
     if (this.#current || this.authPromise || currentPrivateProviderAttempt()) return;
     // The first ordinary call owns the device login and reports any auth error.
-    await this.run(false, false).catch(() => {});
+    await this.stored(false).catch(() => {});
   }
 
   /** Synchronous, without file access, requests, or joining another caller's login. */
@@ -128,7 +146,7 @@ export class ChatGptAuth implements CodexAuthProvider {
 
   /** Tighten the policy of a shared provider before the adapter acquires tokens. */
   enforceExistingLogin(): void {
-    if (!this.requireExistingLogin && (this.authPromise || this.activeAuthChanges > 0)) {
+    if (!this.requireExistingLogin && (this.authPromise || this.loginPromise)) {
       throw new Error('ChatGPT authentication is in progress. Wait for the existing operation to finish, then retry configuring existing-login-only auth.');
     }
     this.requireExistingLogin = true;
@@ -181,74 +199,77 @@ export class ChatGptAuth implements CodexAuthProvider {
 
   private async read(url: string): Promise<unknown> {
     for (let renewed = false; ; renewed = true) {
-      if (!this.#current || renewed) await (this.authPromise ?? this.run(renewed, false));
+      if ((!this.#current || renewed) && !await this.stored(renewed)) throw new Error('not signed in to ChatGPT');
       const { token, accountId } = this.#current ?? {};
       if (!token) throw new Error('The ChatGPT account changed during the request');
+      if (renewed) this.#renewedForRead = token;
       const response = await fetch(url, { redirect: 'error', signal: AbortSignal.timeout(15_000),
         headers: { accept: 'application/json', authorization: `Bearer ${token}`, ...(accountId ? { 'ChatGPT-Account-Id': accountId } : {}) } });
       if (response.ok) return response.json();
       void response.body?.cancel().catch(() => {});
-      if (response.status !== 401 || renewed) throw new Error(`ChatGPT answered HTTP ${response.status}`);
+      if (response.status !== 401 || token === this.#renewedForRead) throw new Error(`ChatGPT answered HTTP ${response.status}`);
     }
   }
 
   async logout(): Promise<void> {
-    this.activeAuthChanges++;
+    this.pendingLogin?.abort();
+    await this.idle();
+    const release = await this.lock();
+    let before: SignIn | undefined;
     try {
-      this.pendingLogin?.abort();
-      await this.settled();
-      const release = await this.lock();
-      try {
-        const before = this.load();
-        this.#current = this.#unsaved = undefined;
-        this.refreshAvailable = false;
-        try { unlinkSync(this.file); } catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error; }
-        await this.revoke(before);
-      } finally { release(); }
-    } finally {
-      this.activeAuthChanges--;
-    }
+      try { before = this.load(); } catch { /* it goes all the same */ }
+      this.#current = this.#unsaved = undefined;
+      this.refreshAvailable = false;
+      try { unlinkSync(this.file); } catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error; }
+    } finally { release(); }
+    if (before?.refresh) await revokeSignIn(before.refresh).catch(error =>
+      console.error('[openai-codex] the ChatGPT sign-in is gone here, but could not be ended at OpenAI:', error instanceof Error ? error.message : 'unknown'));
   }
 
-  /** Signs in again. The sign-in that is there serves until the person has typed the new code. */
+  /** Signs in again, with a new code if one is waiting. The sign-in that is there serves until the person has typed it. */
   async login(): Promise<void> {
     if (this.requireExistingLogin) throw new Error(this.existingLoginMessage());
-    this.activeAuthChanges++;
-    try {
-      while (this.authPromise) await this.settled();
-      await this.run(true, true, () => this.signIn());
-    } finally {
-      this.activeAuthChanges--;
-    }
+    this.pendingLogin?.abort();
+    // One that the person has just approved is what was asked for.
+    await (this.pendingLogin || !this.loginPromise ? this.startLogin() : this.loginPromise);
   }
 
   async cancelLogin(): Promise<boolean> {
     if (!this.pendingLogin) return false;
+    const login = this.loginPromise;
     this.pendingLogin.abort();
-    await this.settled();
+    await login?.catch(() => {});
     return true;
   }
 
-  /** When nothing is under way any more: a renewal that OpenAI has answered is written by then. */
-  async settled(): Promise<void> {
-    await this.authPromise?.catch(() => {});
+  private async idle(): Promise<void> {
+    for (let work: Promise<unknown> | null; (work = this.authPromise ?? this.loginPromise);) await work.catch(() => {});
   }
 
+  /** Ends what waits for a person and starts nothing more. A renewal or sign-in that OpenAI has answered is still written. */
   dispose(): void {
+    this.disposed = true;
     this.#current = undefined;
     this.pendingLogin?.abort();
   }
 
-  writeBack(): void {
-    if (this.#unsaved) this.load();
+  /** For the end of the process: when nothing is under way any more, and a pair that waits has had its last try. */
+  async settled(): Promise<void> {
+    await this.idle();
+    this.writeBack();
   }
 
-  private async acquire(force: boolean, mayLogin: boolean): Promise<string> {
+  writeBack(): void {
+    try { if (this.#unsaved) this.load(); } catch { /* told through onWriteBack */ }
+  }
+
+  private async acquire(force: boolean): Promise<string | undefined> {
+    if (this.disposed) throw new Error('The Host is stopping');
     const stored = this.load();
     if (stored) {
       const renewedElsewhere = force && this.#used !== undefined && stored.token !== this.#used && !ending(stored);
       if (renewedElsewhere || (!force && !ending(stored))) return this.accept(stored);
-      const now = expiryOf(stored.token), alive = !force && (now === undefined || now > Date.now());
+      const end = expiryOf(stored.token), alive = !force && (end === undefined || end > Date.now());
       if (!stored.refresh || stored.refresh === this.#refused) {
         if (alive) return this.accept(stored);
       } else {
@@ -264,9 +285,7 @@ export class ChatGptAuth implements CodexAuthProvider {
       }
     }
     this.refreshAvailable = false;
-    if (this.requireExistingLogin) throw new MembraneError({ type: 'auth', retryable: false, rawError: undefined, message: this.existingLoginMessage() });
-    if (!mayLogin) throw new Error('not signed in to ChatGPT');
-    return this.signIn();
+    return undefined;
   }
 
   private accept(stored: SignIn): string {
@@ -279,67 +298,79 @@ export class ChatGptAuth implements CodexAuthProvider {
   private async renew(stored: SignIn): Promise<SignIn> {
     const release = await this.lock();
     try {
-      for (let again = false; ; again = true) {
-        const now = this.load();
-        if (!now?.refresh) throw new ChatGptLoginError('refused', 'the sign-in was removed');
-        if (now.token !== stored.token && !ending(now)) return now;
-        let tokens: ChatGptTokens;
-        try { tokens = await renewTokens(now.refresh); }
-        catch (error) {
-          if (!(error instanceof ChatGptLoginError) || error.problem !== 'refused') throw error;
-          // A Codex CLI that shares this file takes no lock: it may have renewed the pair in the meantime.
-          if (!again && this.load()?.refresh !== now.refresh) continue;
-          this.#refused = now.refresh;
-          throw error;
+      const now = this.load();
+      if (!now?.refresh) throw new ChatGptLoginError('refused', 'the sign-in was removed');
+      if (now.token !== stored.token && !ending(now)) return now;
+      let tokens: ChatGptTokens;
+      try { tokens = await renewTokens(now.refresh); }
+      catch (error) {
+        if (!(error instanceof ChatGptLoginError) || error.problem !== 'refused') throw error;
+        // A Codex CLI that shares this file renews without the lock: it may have used the token up a moment ago.
+        for (const until = Date.now() + SECOND_LOOK_MS; ; await new Promise(resolve => setTimeout(resolve, 200))) {
+          const then = this.load();
+          if (then && then.refresh !== now.refresh) return then;
+          if (!then || Date.now() > until) break;
         }
-        return this.save(signInDocument(tokens, now.document), now.refresh);
+        this.#refused = now.refresh;
+        throw error;
       }
+      const then = this.fromDisk(), replaces = this.#unsaved ? this.#unsaved.replaces : now.refresh;
+      if (then !== 'unreadable' && then?.refresh !== replaces) {
+        // Signed in again, or out, while OpenAI answered.
+        this.#unsaved = undefined;
+        if (!then) throw new ChatGptLoginError('refused', 'the sign-in was removed');
+        return then;
+      }
+      return this.save(signInDocument(tokens, now.document), replaces);
     } finally { release(); }
   }
 
-  private async signIn(): Promise<string> {
+  private startLogin(): Promise<string> {
     const attempt = this.pendingLogin = new AbortController();
+    const promise: Promise<string> = this.signIn(attempt).finally(() => {
+      if (this.pendingLogin === attempt) this.pendingLogin = null;
+      if (this.loginPromise === promise) this.loginPromise = null;
+    });
+    this.loginPromise = promise;
+    return promise;
+  }
+
+  private async signIn(attempt: AbortController): Promise<string> {
     try {
+      if (this.disposed) throw new Error('The Host is stopping');
       const device = await requestDeviceCode(attempt.signal);
       this.onLoginRequired({ verificationUrl: device.page, userCode: device.userCode });
       const tokens = await finishDeviceLogin(device, { signal: attempt.signal, ...(this.loginTimeoutMs === undefined ? {} : { timeoutMs: this.loginTimeoutMs }),
-        approved: async () => {
-          // From here on the new sign-in is made; a cancel would only lose it.
-          this.pendingLogin = null;
-          await this.revoke(this.load());
-        } });
+        // From here on the new sign-in is made; a cancel would only lose it.
+        approved: () => { if (this.pendingLogin === attempt) this.pendingLogin = null; } });
       const release = await this.lock().catch(() => () => {});
-      try { return this.accept(this.save(signInDocument(tokens), this.load()?.refresh)); }
-      finally { release(); }
+      try {
+        const before = this.fromDisk();
+        this.#unsaved = undefined;
+        return this.accept(this.save(signInDocument(tokens), before === 'unreadable' ? undefined : before?.refresh));
+      } finally { release(); }
     } catch (error) {
       if (!(error instanceof ChatGptLoginError)) throw error;
       throw new Error(error.problem === 'cancelled' ? 'ChatGPT login cancelled (restart requested)' : `ChatGPT login failed: ${error.message}`);
-    } finally {
-      if (this.pendingLogin === attempt) this.pendingLogin = null;
     }
   }
 
-  private async revoke(before: SignIn | undefined): Promise<void> {
-    if (!before?.refresh) return;
-    try { await revokeSignIn(before.refresh); }
-    catch (error) { console.error('[openai-codex] the earlier ChatGPT sign-in could not be ended at OpenAI; going on:', error instanceof Error ? error.message : 'unknown'); }
+  private fromDisk(): SignIn | undefined | 'unreadable' {
+    try { return this.parse(readFileSync(this.file, 'utf8')); }
+    catch (error) { return (error as NodeJS.ErrnoException).code === 'ENOENT' ? undefined : 'unreadable'; }
   }
 
   /** The sign-in as it stands: a pair that waits to be written, or the file. Undefined when nobody is signed in to ChatGPT. */
   private load(): SignIn | undefined {
-    let onDisk: SignIn | undefined;
-    try { onDisk = this.parse(readFileSync(this.file, 'utf8')); }
-    catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== 'ENOENT' && !this.#unsaved) {
-        this.refreshAvailable = false;
-        if (this.requireExistingLogin) return undefined;
-        throw new Error(`The ChatGPT sign-in in ${this.file} could not be read`, { cause: error });
-      }
+    const onDisk = this.fromDisk();
+    if (this.#unsaved) {
+      // Whoever changed the file since has the last word; a file that can't be read says nothing.
+      if (onDisk === 'unreadable' || onDisk?.refresh === this.#unsaved.replaces) return this.save(this.#unsaved.document, this.#unsaved.replaces);
+      this.#unsaved = undefined;
     }
-    if (!this.#unsaved) return onDisk;
-    // Whoever changed the file since has the last word.
-    if (onDisk?.refresh !== this.#unsaved.replaces) { this.#unsaved = undefined; return onDisk; }
-    return this.save(this.#unsaved.document, this.#unsaved.replaces);
+    if (onDisk !== 'unreadable') return onDisk;
+    if (this.requireExistingLogin) return undefined;
+    throw new Error(`The ChatGPT sign-in in ${this.file} could not be read`);
   }
 
   private parse(content: string): SignIn | undefined {
@@ -361,9 +392,12 @@ export class ChatGptAuth implements CodexAuthProvider {
     return this.parse(JSON.stringify(document))!;
   }
 
-  /** One renewal at a time over every process that reads this directory. The kernel lets go of it with the process. */
+  /**
+   * One renewal at a time over every process that uses this auth.json. The file is the one that the Codex CLI locks while it
+   * writes; it lies beside the real auth.json, where that is a link. The kernel lets go of it with the process.
+   */
   private async lock(): Promise<() => void> {
-    const fd = openDirectory(this.codexHome);
+    const fd = openLock(this.file);
     if (fd === undefined) return () => {};
     const until = Date.now() + LOCK_WAIT_MS;
     try {
@@ -385,10 +419,16 @@ function ending(stored: SignIn): boolean {
   return Number.isFinite(last) && Date.now() - last > RENEW_AFTER_MS;
 }
 
-function openDirectory(directory: string): number | undefined {
+/** auth.json itself, behind a link too. */
+function real(file: string): string {
+  try { return realpathSync(file); } catch { return file; }
+}
+
+function openLock(file: string): number | undefined {
   try {
+    const directory = dirname(real(file));
     mkdirSync(directory, { recursive: true, mode: 0o700 });
-    return openSync(directory, constants.O_RDONLY | constants.O_DIRECTORY);
+    return openSync(join(directory, 'auth.lock'), constants.O_RDWR | constants.O_CREAT, 0o600);
   } catch { return undefined; }
 }
 
@@ -410,8 +450,7 @@ function flock(fd: number): 'held' | 'busy' | 'unsupported' {
 /** The new content takes the old file's place whole, and is on the disk when this returns. */
 function writeWhole(file: string, content: string): void {
   mkdirSync(dirname(file), { recursive: true, mode: 0o700 });
-  let target = file;
-  try { target = realpathSync(file); } catch { /* the first sign-in here */ }
+  const target = real(file);
   const beside = `${target}.${process.pid}.${Date.now().toString(36)}`;
   const fd = openSync(beside, 'wx', 0o600);
   try {

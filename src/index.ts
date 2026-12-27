@@ -1636,9 +1636,7 @@ async function main() {
       });
     }
     credentials?.dispose();
-    codexAdapter?.dispose();
-    // A renewed token that OpenAI has already given out is written before the process ends.
-    await codexAdapter?.settled();
+    await codexAdapter?.close();
   }
 }
 

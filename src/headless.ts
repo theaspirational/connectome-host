@@ -1247,6 +1247,7 @@ export async function runHeadless(
     const exitCode = failure === null ? 0 : 1;
     closeHostSockets();
     selfRestart.recordExit('stop-if-idle', exitCode);
+    await app.codexAdapter?.close();
     await endHeadlessLog();
     const identity = { pid: process.pid, boot: selfRestart.bootId, session };
     await idleStopServer?.finish(failure === null ? { result: 'closed', ...identity } : { result: 'failed', reason: failure, ...identity });
@@ -1353,6 +1354,7 @@ export async function runHeadless(
     closeIpc();
     selfRestart.recordExit(reason, exitCode);
 
+    await app.codexAdapter?.close();
     void endHeadlessLog().then(() => process.exit(exitCode));
   }
 

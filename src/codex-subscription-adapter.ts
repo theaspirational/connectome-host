@@ -154,8 +154,13 @@ export class CodexSubscriptionAdapter extends OpenAIResponsesAPIAdapter {
     this.auth.dispose?.();
   }
 
-  async settled(): Promise<void> {
-    if (this.auth instanceof ChatGptAuth) await this.auth.settled();
+  /** For the end of the process: a renewed token that OpenAI has already given out is written first. */
+  async close(limitMs = 20_000): Promise<void> {
+    this.dispose();
+    if (!(this.auth instanceof ChatGptAuth)) return;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    await Promise.race([this.auth.settled(), new Promise<void>(resolve => { timer = setTimeout(resolve, limitMs); })]);
+    clearTimeout(timer);
   }
 
   private get requireExistingLogin(): boolean {
