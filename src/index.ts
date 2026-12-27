@@ -175,7 +175,6 @@ const config = {
   // The key for recipe provider "openai-compatible"; OPENAI_API_KEY is never
   // used in its place, since the recipe names the endpoint.
   openaiCompatibleApiKey: process.env.OPENAI_COMPATIBLE_API_KEY,
-  codexBinary: process.env.CODEX_BINARY,
   codexHome: resolveCodexHome(),
   codexRequireExistingLogin: parseCodexRequireExistingLogin(process.env.CODEX_REQUIRE_EXISTING_LOGIN),
   model: process.env.MODEL,
@@ -1175,19 +1174,19 @@ async function main() {
     : null;
   let credentialsRef: CredentialMonitor | null = null;
   // With CODEX_GATE_TOKEN and CODEX_BASE_URL set, an inference gate holds the
-  // Codex logins and no Codex CLI runs.
+  // ChatGPT logins and this Host has none of its own.
   const codexGate = provider === 'openai-codex' ? codexGateAuth(process.env) : undefined;
   const codexAdapter = provider === 'openai-codex'
     ? new CodexSubscriptionAdapter({
-        codexBinary: config.codexBinary,
         codexHome: config.codexHome,
         requireExistingLogin: config.codexRequireExistingLogin,
         fastMode: recipe.agent.codex?.fastMode ?? false,
         onLoginRequired: ({ verificationUrl, userCode }) => {
-          console.error('\nOpenAI Codex subscription login required.');
+          console.error('\nChatGPT sign-in required.');
           console.error(`Open ${verificationUrl} and enter code: ${userCode}\n`);
           credentialsRef?.loginRequired({ verificationUrl, userCode });
         },
+        onWriteBack: (file, error) => credentialsRef?.observeWriteBack(file, error),
         ...(codexGate ? { authProvider: codexGate } : {}),
       })
     : undefined;
@@ -1638,6 +1637,8 @@ async function main() {
     }
     credentials?.dispose();
     codexAdapter?.dispose();
+    // A renewed token that OpenAI has already given out is written before the process ends.
+    await codexAdapter?.settled();
   }
 }
 

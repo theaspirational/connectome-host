@@ -234,8 +234,7 @@ signals every process in the cgroup at once: a server that closes on
 SIGTERM can be gone before the host's stop begins, and the host then logs
 an outage and a reconnect at its own shutdown. The other half of `mixed`:
 anything still running when the host exits (a server's own child processes,
-the Codex app-server, fleet children a Web UI quit left detached, or
-everything after a crash) is SIGKILLed at once rather than sent SIGTERM;
+fleet children a Web UI quit left detached, or everything after a crash) is SIGKILLed at once rather than sent SIGTERM;
 under systemd, detach doesn't keep children running in either mode.
 systemd's `TimeoutStopSec` (90 s by default) bounds the host's whole stop,
 compression in flight included; past it everything left in the unit is

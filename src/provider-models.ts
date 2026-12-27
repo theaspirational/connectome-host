@@ -1,6 +1,6 @@
 /**
- * The provider's model catalog for /models: the Codex app-server's
- * `model/list`, or a `/models` (OpenAI-shaped) or `/v1/models` (Anthropic)
+ * The provider's model catalog for /models: the ChatGPT account's
+ * (chatgpt-auth.ts), or a `/models` (OpenAI-shaped) or `/v1/models` (Anthropic)
  * endpoint. Only well-formed IDs and recognized effort names reach the
  * terminal, never the raw response or an error body.
  */

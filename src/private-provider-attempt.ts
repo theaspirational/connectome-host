@@ -261,7 +261,7 @@ export function refusePrivateAttempt(wrapper: string): void {
  * Credential refresh inside a private attempt: never started, never awaited.
  *
  * Membrane resolves a request's credential, and on a 401 asks again with
- * `forceRefresh`. A refresh (an OAuth token request, a Codex app-server or
+ * `forceRefresh`. A refresh (an OAuth token request or a
  * device login) is shared, process-wide credential work: it can outlive the
  * private call's own bounds, update or persist shared state after the call
  * was cancelled, and is owned by whoever started it. A private attempt

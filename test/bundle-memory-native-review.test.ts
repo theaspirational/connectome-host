@@ -17662,14 +17662,12 @@ describe.if(HAS_SHARED_ROUND)('native Review on the shared main round (stock Cod
   const lookup = JSON.stringify({ action: 'lookup', summary: PRIVATE_REPLY_MARK, candidates: ['thursdays'], queries: [{ text: 'meetings' }], shows: ['notes/meetings'] });
   const noChange = JSON.stringify({ action: 'no_change', summary: 'covered already', candidates: ['thursdays'] });
 
-  test('device subscription without Gate: ordinary turns then native lookup, write and credit without another auth RPC', async () => {
+  test('device subscription without Gate: ordinary turns then native lookup, write and credit without another request about the sign-in', async () => {
     const login = codexLoginFixture();
-    login.signedIn();
+    const { access_token: token } = login.signedIn();
     const codex = new CodexSubscriptionAdapter({ ...login.config, baseURL: CODEX_BASE_URL });
     try {
       const h = await snapshot({ codex });
-      const before = login.methods();
-      expect(before).toContain('account/read');
       const last = h.cm.getAllMessages().at(-1)!.sequence;
       const path = 'notes/meetings';
       h.review.seed(path, 'Meetings');
@@ -17683,9 +17681,9 @@ describe.if(HAS_SHARED_ROUND)('native Review on the shared main round (stock Cod
       expect(h.review.noteBody(path)).toBe(content);
       expect(h.strategy.getReviewedThroughSequence()).toBe(last);
       expect(h.captures.map(c => c.headers['chatgpt-account-id'])).toEqual(Array(4).fill('account-one'));
-      expect(login.methods()).toEqual(before);
+      expect(login.openai.asked).toEqual([]);
       const log = readFileSync(join(h.dir, 'calls.jsonl'), 'utf8');
-      for (const mark of [PRIVATE_REPLY_MARK, SUFFIX_MARK, 'fixture-one']) expect(log).not.toContain(mark);
+      for (const mark of [PRIVATE_REPLY_MARK, SUFFIX_MARK, token]) expect(log).not.toContain(mark);
     } finally {
       codex.dispose();
       login.remove();

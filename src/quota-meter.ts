@@ -308,7 +308,7 @@ function codexWindowLabel(minutes: number | undefined, fallback: string): string
 }
 
 /**
- * Parse a Codex app-server `account/rateLimits/read` result: `rateLimits`
+ * Parse the limits of a ChatGPT account (chatgpt-auth.ts readRateLimits, the Codex app-server's shape): `rateLimits`
  * (or, preferred when present, `rateLimitsByLimitId.codex`) carries up to two windows, each `{usedPercent, windowDurationMins,
  * resetsAt (epoch seconds)}`.
  */

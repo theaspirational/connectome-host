@@ -2,12 +2,13 @@
 
 `CodexSubscriptionAdapter` is a host subclass of Membrane's
 `OpenAIResponsesAPIAdapter`, constructed in subscription mode, that adds login
-lifecycle on top. `CodexAppServerAuth` retains
-Codex CLI startup, device login, credential-file reading, refresh-token rotation
-via app-server, and disposal. The subclass hands Membrane a credential resolver
+lifecycle on top. `ChatGptAuth` (`src/chatgpt-auth.ts`) owns the device login,
+the credential file, refresh-token rotation and disposal; it runs no Codex CLI.
+The requests to OpenAI are in `src/chatgpt-login.ts`, the same file as in
+connectome-kitchen. The subclass hands Membrane a credential resolver
 that returns a fresh token/account snapshot, and forwards Fast mode fallback
-warnings to the host console. It also exposes `readRateLimits()` (app-server
-`account/rateLimits/read`, no inference), which feeds the host's quota meter —
+warnings to the host console. It also exposes `readRateLimits()` (the
+account's usage, no inference), which feeds the host's quota meter —
 the WebUI's `/quota` windows.
 
 Recipes continue to select `openai-codex`; Fast controls and `CODEX_BASE_URL`
@@ -33,7 +34,7 @@ matching URL remain supported as a separate route.
 
 On startup, when a recipe extension uses private provider attempts (the
 bundle-memory extension's native Review, `nativeReview.enabled`), the Host
-checks for a signed-in ChatGPT account through the app-server without
+checks for a signed-in ChatGPT account without
 prompting. This lets a resumed agent review pending history before the first
 new message. Ordinary calls and operator actions can still log in and
 refresh.
@@ -41,7 +42,7 @@ refresh.
 Each private round uses the current access token and account ID together
 from the agent's in-memory snapshot. It never waits for a login, reads a
 credential file or starts a refresh. Account changes, logout, a new
-acquisition and app-server shutdown invalidate the snapshot. Without an
+acquisition and disposal invalidate the snapshot. Without an
 available snapshot the round fails before sending. A private 401 ends the
 round without replay. Complete login or refresh through the ordinary
 route before trying again. A failed round receives no Review credit.
@@ -74,13 +75,13 @@ the wire they already watch. Kinds and what feeds them:
 | `quota-unreadable` | quota meter: three consecutive failed reads and never a good one (inference-only tokens answer 429 on the usage path) | the first good read |
 | `auth-expiring` | credential file `expiresAt` within 30 min | a rotation, or supersession by a 401 |
 | `auth-expired` / `auth-rejected` | a typed authentication error or HTTP 401/403 seen by the logging adapters, including local Codex existing-login refusals; `expired` when the file's expiry has passed | the next successful call, or a passing probe after an action |
-| `auth-login-required` | the Codex app-server's device-code prompt (URL + code ride in the alert) | the login completes |
-| `credential-unsaved` | a write of the Anthropic credential to its file that failed (after a refresh or a pasted token); raised beside the state, which it leaves as it was, and named by `unsaved` in the state while it stands | the next write that succeeds, including the one `recheck` makes while it stands |
+| `auth-login-required` | the device-code prompt (URL + code ride in the alert) | the login completes |
+| `credential-unsaved` | a write of the Anthropic or ChatGPT credential to its file that failed (after a refresh, a login or a pasted token); raised beside the state, which it leaves as it was, and named by `unsaved` in the state while it stands | the next write that succeeds, including the one `recheck` makes while it stands |
 
 Each alert's `data.actions` lists what the host can run for that state:
-`refresh` (rotate with a refresh token / the app-server, when the source has
-not established that refresh is unavailable), `login` (Codex device-code flow;
-`account/logout` first when supported; omitted under existing-login-only policy), `set-token` (an
+`refresh` (rotate with a refresh token, when the source has
+not established that refresh is unavailable), `login` (ChatGPT device-code flow;
+the sign-in that is there serves until the new code is typed; omitted under existing-login-only policy), `set-token` (an
 operator paste, kept in memory and written to the credentials file when one
 was loaded), `recheck` (usage probe + meter read, and while `credential-unsaved`
 stands, a write of the credential to its file first). The WebUI renders them as
@@ -94,7 +95,7 @@ Nothing rotates on its own. Membrane retries a 401 once with `forceRefresh`;
 the Anthropic source answers that with the SAME token unless
 `ANTHROPIC_OAUTH_AUTO_REFRESH=1`, so an expired credential becomes an alert
 with a "Refresh token" button rather than a silent rotation. The Codex adapter
-keeps its existing automatic app-server refresh on that retry.
+renews by itself on that retry, and shortly before a token ends.
 
 ### Anthropic credential sources
 
@@ -219,19 +220,18 @@ the host's credential surface narrows to match:
   private (agent-framework): a quota hold is announced here from the host's
   meter reading, not from the hold itself, and a rotated credential waits for
   the next hold slice (≤10 min) before the parked agent is retried.
-- Codex acquisition currently shares one app-server login across callers.
+- ChatGPT acquisition currently shares one login across callers.
   Aborting inference stops waiting and prevents HTTP, but does not stop that
   shared login ceremony. Cancellation must be coordinated across all callers
   before terminating it, so one aborted request cannot cancel another's login.
-  Explicit host disposal still stops app-server and clears pending RPCs.
+  Explicit host disposal ends a login that waits; a renewal under way is finished and written.
 
 Co-authored by GPT-6 via OpenAI Codex.
 
 For local Codex existing-login-only refusals, authentication is unavailable
 before a provider verdict. Missing or unreadable, malformed or token-less
 `CODEX_HOME/auth.json` produces the same nonretryable local auth alert. Re-check
-remains available; unavailable Refresh and Login actions give the configured
-CLI/file-storage recovery guidance. Sign in externally, restart the host process
-(or its service), then retry. Until account/file inspection establishes that
+remains available; unavailable Refresh and Login actions say where to sign in.
+Sign in there, then retry; the file is read again on each acquisition. Until account/file inspection establishes that
 refresh is unavailable, including before the first model call, Refresh remains
 available. Default interactive login and other providers retain their actions.

@@ -7,7 +7,7 @@
 //   (supportsPrivateAttempts: membrane's OpenAIResponsesAPIAdapter, i.e.
 //   Codex and the Responses API), whatever its formatter, registered on its
 //   fixed structure (privateAttemptsEligible: Codex with a fixed gate token
-//   or the built-in app-server's in-memory snapshot, without starting or
+//   or the in-memory snapshot of the Host's own sign-in, without starting or
 //   awaiting login or refresh). Fast mode is checked at each call. Over openrouter,
 //   openai-compatible or mock it is not registered: their stop token
 //   ('stop') is bound to no protocol reader here, so the pass is declined

@@ -7,7 +7,7 @@
 // live credential or live state.
 import { afterEach, describe, expect, test } from 'bun:test';
 import { Membrane, NativeFormatter, type ProviderRequest } from '@animalabs/membrane';
-import { CodexAppServerAuth, CodexSubscriptionAdapter } from '../src/codex-subscription-adapter.js';
+import { ChatGptAuth, CodexSubscriptionAdapter } from '../src/codex-subscription-adapter.js';
 import { codexLoginFixture } from './fixtures/codex-login.js';
 import { LoggingAnthropicAdapter } from '../src/logging-adapter.js';
 import { LoggingProviderAdapter } from '../src/logging-provider-wrapper.js';
@@ -606,7 +606,7 @@ describe('private reads: a failed status\'s error body is read within the bounds
   test('device subscription: resumed Review, rotation, 401 and account changes stay outside the login flow', async () => {
     const login = codexLoginFixture();
     cleanups.push(login.remove);
-    login.signedIn();
+    const { asked } = login.openai, one = login.signedIn('account-one').access_token;
     const seen: Array<[string | null, string | null]> = [];
     const server = Bun.serve({
       hostname: '127.0.0.1', port: 0,
@@ -623,23 +623,15 @@ describe('private reads: a failed status\'s error body is read within the bounds
     const wrapper = new LoggingProviderAdapter(codex, '/dev/null');
     expect(supportsPrivateAttemptView(wrapper, new NativeFormatter())).toBe(true);
     expect((await privateResponses(wrapper)).outcome.ok).toBe(false);
-    expect(login.methods()).toEqual([]);
     await codex.prepareForReview();
-    const boot = login.methods();
-    expect(boot).toEqual(['initialize', 'initialized', 'account/read']);
     expect((await privateResponses(wrapper)).completion?.token).toBe('completed');
     expect((await privateResponses(wrapper)).outcome.ok).toBe(false);
-    expect(seen).toEqual(Array(2).fill(['Bearer fixture-one', 'account-one']));
-    expect(login.methods()).toEqual(boot);
-    login.signedIn('two');
+    expect(seen).toEqual(Array(2).fill(['Bearer ' + one, 'account-one']));
+    const two = login.signedIn('account-two').access_token;
     await codex.refreshCredentials();
     expect((await privateResponses(wrapper)).completion?.token).toBe('completed');
-    expect(seen.at(-1)).toEqual(['Bearer fixture-two', 'account-two']);
-    expect(login.methods()).toEqual([...boot, 'account/read/refresh']);
-    await codex.readRateLimits(); // Fixture emits account/updated before its reply.
-    expect((await privateResponses(wrapper)).outcome.ok).toBe(false);
-    expect(seen).toHaveLength(3);
-    await codex.prepareForReview();
+    expect(seen.at(-1)).toEqual(['Bearer ' + two, 'account-two']);
+    expect(asked).toEqual([]);
     codex.dispose();
     expect((await privateResponses(wrapper)).outcome.ok).toBe(false);
     expect(seen).toHaveLength(3);
@@ -648,25 +640,24 @@ describe('private reads: a failed status\'s error body is read within the bounds
   test('device subscription: only an ordinary call starts login, Review works after completion and stops after logout', async () => {
     const login = codexLoginFixture();
     cleanups.push(login.remove);
+    const { asked, approve } = login.openai;
     const ep = endpoint(once(responsesEvents('accepted')));
-    const auth = new CodexAppServerAuth({ ...login.config, onLoginRequired() {}, loginTimeoutMs: 5000 });
+    let prompts = 0;
+    const auth = new ChatGptAuth({ ...login.config, onLoginRequired() { prompts++; } });
     cleanups.push(() => auth.dispose());
     const codex = new CodexSubscriptionAdapter({ authProvider: auth, baseURL: ep.origin });
     const wrapper = new LoggingProviderAdapter(codex, '/dev/null');
     const ordinary = wrapper.stream(responsesRequest, { onChunk() {} }, {});
-    expect(await waitFor(() => auth.waiterCount === 1)).toBe(true);
-    login.signedIn();
-    login.completeLogin();
-    await auth.readRateLimits();
+    expect(await waitFor(() => prompts === 1)).toBe(true);
+    approve();
     await ordinary;
-    expect(login.methods().filter(m => m === 'account/login/start')).toHaveLength(1);
-    const before = login.methods();
+    expect(asked).toEqual(['usercode', 'token', 'token']);
     expect((await privateResponses(wrapper)).completion?.token).toBe('completed');
-    expect(login.methods()).toEqual(before);
+    expect(asked).toHaveLength(3);
     await auth.logout();
     expect((await privateResponses(wrapper)).outcome.ok).toBe(false);
     expect(ep.state.requests).toBe(2);
-    expect(login.methods()).toEqual([...before, 'account/logout']);
+    expect(asked.slice(3)).toEqual(['revoke']);
   }, 10_000);
 
   test('device subscription: private Review neither starts nor waits on a pending login', async () => {
@@ -674,19 +665,17 @@ describe('private reads: a failed status\'s error body is read within the bounds
     cleanups.push(login.remove);
     const ep = endpoint(once(responsesEvents('never')));
     let prompts = 0;
-    const auth = new CodexAppServerAuth({ ...login.config, onLoginRequired() { prompts++; }, loginTimeoutMs: 5000 });
+    const auth = new ChatGptAuth({ ...login.config, onLoginRequired() { prompts++; } });
     cleanups.push(() => auth.dispose());
     const codex = new CodexSubscriptionAdapter({ authProvider: auth, baseURL: ep.origin });
     const wrapper = new LoggingProviderAdapter(codex, '/dev/null');
     await codex.prepareForReview();
     expect((await privateResponses(wrapper)).outcome.ok).toBe(false);
-    expect(prompts).toBe(0);
+    expect([prompts, login.openai.asked]).toEqual([0, []]);
     const pending = auth.getAccessToken().catch(() => 'cancelled');
     expect(await waitFor(() => prompts === 1)).toBe(true);
-    const methods = login.methods();
     expect((await privateResponses(wrapper)).outcome.ok).toBe(false);
-    expect(auth.waiterCount).toBe(1);
-    expect(login.methods()).toEqual(methods);
+    expect(login.openai.asked.filter(path => path === 'usercode')).toHaveLength(1);
     expect(ep.state.requests).toBe(0);
     expect(await auth.cancelLogin()).toBe(true);
     expect(await pending).toBe('cancelled');
