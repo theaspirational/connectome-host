@@ -36,6 +36,7 @@ function makeStubFramework() {
   const connected: Array<{ id: string; command?: string; args?: string[] }> = [];
   const modules = new Set(['mcpl-admin', 'workspace']);
   const stub = {
+    getAllTools: () => [],
     getModule: (name: string) => (modules.has(name) ? { name } : null),
     listMcplServers: () => [...servers.values()],
     connectMcplServer: async (config: { id: string; command?: string; url?: string; toolPrefix?: string; args?: string[] }) => {
@@ -783,7 +784,7 @@ describe('mcpl_unload', () => {
       `But your overlay file, ${overlayPath}, couldn't be read (EIO: i/o error, read), so the unload isn't recorded. ` +
       'While it is so, a host start loads the operator\'s servers alone.',
     );
-    for (const said of ['aving your overlay', 'isn\'t known', 'cut short']) expect(failed).not.toContain(said);
+    for (const said of ['aving your overlay', 'holds its old content', 'cut short']) expect(failed).not.toContain(said);
     expect(readAgentOverlay(overlayPath)).toEqual({ kept: { command: 'node' } });
   });
 
@@ -1480,7 +1481,7 @@ describe('restart and deploy report the connection they read', () => {
   test("mcpl_deploy's description says what merge keeps, and that without it the entry is replaced whole", () => {
     const deploy = makeModule(makeStubFramework().stub).getTools().find((t) => t.name === 'mcpl_deploy')!;
     expect(deploy.description).toContain(
-      'give `merge: true` and only what changes: the rest stays, such as a token that you never see. A list field is given whole; ' +
+      'give `merge: true` and only what changes: the rest stays, such as its token. A list field is given whole; ' +
       '`env` is merged by name, and null takes a name out.',
     );
     expect(deploy.description).toContain('Without `merge` the entry is replaced whole.');
@@ -1898,7 +1899,7 @@ describe('a failed call says what changed and what to do', () => {
         save.mockRestore();
       }
       const unknown = [
-        'What your overlay file holds now isn\'t known: its old content, the new content whole, or the new content cut short.',
+        'Your overlay file holds its old content still or, where it can only be written in place, can be cut short.',
         'mcpl-admin--mcpl_list shows the entries it holds, or why it can\'t be read.',
       ];
       expectSays(

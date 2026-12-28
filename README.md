@@ -383,11 +383,19 @@ and tool toggles, reconnect settings, WebSocket transport, `access`, `tokenComma
 An id-only entry the registry doesn't define is a startup error. Changes take
 effect on restart.
 
-Agents with `modules.mcplAdmin` can also deploy, restart and unload their own
-servers; those are kept in `mcpl-servers.agent.json` in the working directory,
+Agents with `modules.mcplAdmin` can also deploy, change, restart and unload
+servers; what they do is kept in `mcpl-servers.agent.json` in the working directory,
 or a fleet child's own, `mcpl-servers.agent.child.json`, in its data directory
-([`docs/fleet-protocol.md`](docs/fleet-protocol.md)), and load regardless of
+([`docs/fleet-protocol.md`](docs/fleet-protocol.md)), and loads regardless of
 the recipe. Their relative `./` args resolve against the working directory.
+
+An entry replaces the recipe's server of the same id whole or, with
+`"merge": true`, holds only what it changes: `env` by name, every other field
+whole. It is laid over the recipe's definition at each start, so a token that it
+doesn't name stays, and so does a path that an update moved. A running server
+that doesn't connect with a change goes back to its last working settings.
+Nothing in the file stops a start: an entry that can't be used is left out, the
+recipe's server of that id loads in its place, and the agent is told why.
 
 Per server, `requestTimeoutMs` raises the framework's JSON-RPC timeout (60 s
 by default) for slow tools. For provider failures, see [`agent.retry`](#provider-retries-agentretry).

@@ -454,7 +454,7 @@ export function readOverlayEntry(raw: unknown, opts: { strict?: boolean } = {}):
   // agent-framework refuses a null transport (resolveServerBinding).
   if (e.transport === null) delete e.transport;
   if (!e.command && !e.url) return { problem: NAMES_NOTHING };
-  if (openedBy(e) === null) notes.push('the framework refuses it as written (its own line at the start says why), so nothing connects in its place');
+  if (openedBy(e) === null) notes.push('the framework refuses it as written (its own line at the start says why)');
   return { entry: e as AgentOverlayEntry, notes };
 }
 

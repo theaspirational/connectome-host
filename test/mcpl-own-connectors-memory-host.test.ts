@@ -80,12 +80,14 @@ afterEach(async () => {
 describe('an agent with Bundle Memory and leave to change its connectors', () => {
   test('deploys a server and calls its tool in the same turn, has it at the next start, and starts past entries that can\'t be used', async () => {
     await turn('Get yourself a greeter.', uses('toolsets--open', { toolset: 'settings' }), deploys({ id: 'greeter', ...greeter('Ahoy') }),
-      uses('mcpl--greeter--greet', { name: 'Luma' }),
-      // The tool list that a request carries is set when its turn begins, so a tab is what a model finds listed at once.
+      uses('toolsets--act', { tool: 'mcpl--greeter--greet', args: { name: 'Luma' } }),
       deploys({ id: 'tabbed', presentation: 'tab', ...greeter('Heave ho') }), uses('toolsets--open', { server: 'tabbed' }),
       uses('toolsets--act', { tool: 'mcpl--tabbed--greet', args: { name: 'Luma' } }), says('Done.'));
     expect(bodies).toHaveLength(7);
     expect(results()[1]).toContain('Deployed server \\"greeter\\"');
+    // The tool list that a turn's requests carry is set when the turn begins, so the answer lists the tools and how to call them now.
+    expect(results()[1]).toContain('in this turn call them with toolsets--act {tool, args}');
+    expect(results()[1]).toContain('mcpl--greeter--greet(name: string)');
     expect(results()[2]).toContain('Ahoy, Luma!');
     expect(offered(bodies[0]!)).not.toContain('mcpl--greeter--greet');
     expect(results()[4]).toContain('mcpl--tabbed--greet(name: string)');

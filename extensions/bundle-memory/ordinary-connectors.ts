@@ -203,11 +203,11 @@ function shellAddressProblem(env: Record<string, unknown>): string | undefined {
  * where the appended query starts. */
 const SYNTHETIC_ADDRESS_TOKEN = 'synthetic-admission-check';
 
-/** `scratch`: OKFy's private clones of the memory (gitPublication). */
-export interface ProtectedRoots { bundleRoot: string; storePath: string; scratch?: string }
+/** The memory folder, the session store and OKFy's private clones of the memory (gitPublication). */
+export type ProtectedRoots = readonly string[];
 
-function protectedPathOf({ bundleRoot, storePath, scratch }: ProtectedRoots): (value: string) => boolean {
-  const roots = [canonical(resolve(bundleRoot)), canonical(resolve(storePath)), ...(scratch !== undefined ? [scratch] : [])];
+function protectedPathOf(protectedRoots: ProtectedRoots): (value: string) => boolean {
+  const roots = protectedRoots.map(path => canonical(resolve(path)));
   return (value) => {
     const path = canonical(value);
     return roots.some(root => within(path, root));

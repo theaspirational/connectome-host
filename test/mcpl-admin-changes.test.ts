@@ -53,6 +53,7 @@ async function hostWith(operators: Definition[], fate: (config: McplServerConfig
     if (outcome === 'throws') throw new Error(`${config.command ?? config.url} went away`);
   };
   const framework = {
+    getAllTools: () => [],
     getModule: (name: string) => (name === 'workspace' ? { name } : null),
     listMcplServers: () => [...rows.values()].map(({ config, connected, retrying }) => ({
       id: config.id, connected, retrying, toolPrefix: config.toolPrefix ?? `mcpl--${config.id}`, toolCount: 1, command: config.command, url: config.url,

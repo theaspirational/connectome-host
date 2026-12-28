@@ -152,7 +152,7 @@ export function isolateMemoryTools(
       ['okfy_show', 'okfy_query', 'okfy_write'].some(name => !enabled.includes(name) || blocked(name))) {
     refuse('requires literal enabledTools including unmasked okfy_show, okfy_query and okfy_write');
   }
-  const protectedRoots = { bundleRoot: root, storePath: store, ...(readMain ? { scratch: publicationScratchPath(root) } : {}) };
+  const protectedRoots = [root, store, ...(readMain ? [publicationScratchPath(root)] : [])];
   const ordinary = others.map(other => {
     const { kind } = ordinaryConnectors[other.id]!;
     const recipeServers = recipe.mcpServers ?? {};
@@ -194,7 +194,8 @@ export function isolateMemoryTools(
     if (own.id.startsWith('memory') || own.toolPrefix?.startsWith('memory')) {
       throw new Error('names that begin with "memory" are kept for your memory');
     }
-    return maskOrdinaryConnector(own, reason => { throw new Error(`it ${reason}`); }, protectedRoots);
+    // Every memory folder and session store of this agent, not only those of the session that is open.
+    return maskOrdinaryConnector(own, reason => { throw new Error(`it ${reason}`); }, kept.map(([, path]) => path));
   };
   return {
     reviewServer,

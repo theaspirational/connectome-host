@@ -40,7 +40,7 @@ describe('the path', () => {
   test('may not be named by an ordinary connector', () => {
     const scratch = join(root, 'scratch');
     const of = (arg: string) => () => isolateOrdinaryConnector({ id: 'files', toolPrefix: 'files', command: '/usr/bin/true', args: [arg] }, 'open',
-      { bundleRoot: join(root, 'bundle'), storePath: join(root, 'store'), scratch });
+      [join(root, 'bundle'), join(root, 'store'), scratch]);
     expect(of(join(scratch, 'okfy-plan-x'))).toThrow('private clones');
     expect(of(join(root, 'other'))).not.toThrow();
   });

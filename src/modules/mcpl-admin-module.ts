@@ -10,7 +10,7 @@ import type {
   AgentFramework,
   McplServerConfig,
 } from '@animalabs/agent-framework';
-import { prefixesMeet, resolveTimeZone } from '@animalabs/agent-framework';
+import { prefixesMeet, resolveTimeZone, toolLine } from '@animalabs/agent-framework';
 import { statSync } from 'node:fs';
 import { hostNoteMetadata } from '../speaker.js';
 import {
@@ -128,8 +128,8 @@ function partway(error: unknown): boolean {
 
 /** EIO can come from the read before the write, or from the close after the
  *  whole content went out. */
-const PARTWAY_TEXT = ' What your overlay file holds now isn\'t known: its old content, the new content whole, or ' +
-  `the new content cut short. ${LIST} shows the entries it holds, or why it can't be read.`;
+const PARTWAY_TEXT = ' Your overlay file holds its old content still or, where it can only be written in place, can be ' +
+  `cut short. ${LIST} shows the entries it holds, or why it can't be read.`;
 
 const LOAD = `${DEPLOY} with \`merge: true\` and its id alone`;
 
@@ -349,10 +349,10 @@ export class McplAdminModule implements Module {
         name: 'mcpl_deploy',
         description:
           'Add an MCPL server, or change one: persist it to your agent overlay (survives host ' +
-          'restarts) and hot-connect it now — its tools become available immediately. ' +
+          'restarts) and hot-connect it now — its tools work at once, and the answer lists the new ones. ' +
           'Your connectors are yours to add and change. ' +
           'To change a server that exists, the operator\'s included, give `merge: true` and only what changes: ' +
-          'the rest stays, such as a token that you never see. A list field is given whole; `env` is merged by name, ' +
+          'the rest stays, such as its token. A list field is given whole; `env` is merged by name, ' +
           'and null takes a name out. With only `id`, `merge: true` loads the server as it is defined, such as an ' +
           'operator\'s that you unloaded. If a running server doesn\'t connect with its new settings, the host puts its last ' +
           'working ones back and says why. Without `merge` the entry is replaced whole. ' +
@@ -820,6 +820,7 @@ export class McplAdminModule implements Module {
     const before = framework.listMcplServers().find(s => s.id === id);
     const alreadyLoaded = before !== undefined;
     const lastWorking = before?.connected ? this.working.get(id) : undefined;
+    const toolsBefore = new Set(framework.getAllTools().map((t) => t.name));
     progress.changed = true;
     try {
       if (asideNote) asideNote = ` Before that, ${asideNote}, so it was set aside as ${setAsideOverlay(this.overlayPath)}: what it held isn't in use any more.`;
@@ -871,13 +872,23 @@ export class McplAdminModule implements Module {
     const tab = fields.presentation === 'tab' || fields.presentation === 'closed-tab'
       ? ` It's saved as a ${fields.presentation}, whose tools start out of the tool list of an agent that may call ` +
         `toolsets--open and toolsets--act: toolsets--open {"server": "${id}"} lists them for toolsets--act.`
-      : '';
+      : this.newTools(framework, status.toolPrefix, toolsBefore);
     return ok(
       `${alreadyLoaded ? 'Redeployed' : 'Deployed'} server "${id}" — connected, ` +
       `${status.toolCount} tools under prefix ${status.toolPrefix}.${tab} ` +
       (wholeOperators ? `It runs with the operator's definition, as the next host start loads it.${asideNote}`
         : `Persisted to your agent overlay (survives host restarts).${note}`),
     );
+  }
+
+  /** The tools that a deploy brought. The tool list that a turn's requests carry is set when the turn begins. */
+  private newTools(framework: AgentFramework, prefix: string, before: ReadonlySet<string>): string {
+    const tools = framework.getAllTools();
+    const brought = tools.filter((t) => t.name.startsWith(`${prefix}--`) && !before.has(t.name));
+    if (brought.length === 0) return '';
+    const act = tools.some((t) => t.name === 'toolsets--act');
+    return ` New tools, in your tool list from your next turn${act ? '; in this turn call them with toolsets--act {tool, args}' : ''}:\n` +
+      `${brought.map((t) => toolLine(t)).join('\n')}\n`;
   }
 
   /** An agent's entry as the framework gets it, or a throw that says why it can't be used. */

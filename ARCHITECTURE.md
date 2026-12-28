@@ -280,8 +280,12 @@ it off).
   which this host requires. See the README.
 - **Agent overlay.** `mcpl-servers.agent.json` (a fleet child's own is
   `mcpl-servers.agent.child.json` in its data directory) holds servers the
-  agent deployed for itself (`mcplAdmin`); they load unconditionally, and tombstones in it
-  suppress servers the agent unloaded. The overlay can never grant
+  agent deployed for itself (`mcplAdmin`), and its changes to the operator's
+  (`merge: true`); tombstones in it suppress servers the agent unloaded.
+  `overlayAtStart` lays it over the operator's set entry by entry and leaves out,
+  with a reason, what can't be used, so it never stops a start. An extension's
+  tool isolation sees the operator's set alone and takes the agent's through
+  its `admitServer`. The overlay can never grant
   `enabledCapabilities`, `toolLifecycle`, `inheritEnv`, `allowHostCommands`
   or `tokenCommand`: the boot leaves them out of every overlay entry.
 - **Child env.** Stdio servers get agent-framework's allowlist of host

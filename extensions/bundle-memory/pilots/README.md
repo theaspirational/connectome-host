@@ -916,8 +916,8 @@ Zulip traffic, name the connector in the extension config **and** define it
 ```
 
 Before AF launches anything, the Host refuses the whole configuration if any
-connector beside `memory` is not named in `ordinaryConnectors` (file servers
-and agent overlays included). With an ordinary connector resolved, it also
+connector of the operator's beside `memory` is not named in
+`ordinaryConnectors` (file servers included). With an ordinary connector resolved, it also
 refuses the configuration if any recipe `mcpServers` entry sets an `id` other
 than its own key, if two resolved connectors share an id, or if a named one:
 
@@ -946,13 +946,21 @@ not resolve every relative argument or option, they do not see a zuliprc's
 email, and they do not stop a modified launcher, a wrapper or a symlink placed
 after the check from writing elsewhere.
 
-A recipe connector's id is its `mcpServers` key. An agent-overlay entry under
-the same key replaces the recipe's definition, as usual; that replacement is
-the operator's trusted choice and is validated as above, not checked against
-the recipe's launcher. The check cannot see overlay keys: an overlay entry
-under another key that sets `"id"` is refused when that id is already taken,
-but if nothing else has that id it is admitted under it, validated like a
-same-key replacement. Do not set `id` inside overlay entries.
+A recipe connector's id is its `mcpServers` key.
+
+**Connectors of the agent's own.** With `modules.mcplAdmin` on, the agent adds,
+changes, restarts and unloads connectors itself (`mcpl-servers.agent.json`),
+those above included, and none of them needs to be named in
+`ordinaryConnectors`. A connector is a program: such an agent can start any
+program that the Host's user can, also without a shell connector. The Host
+keeps from it only what protects the memory: the id and tool prefix `memory`
+(and every name that begins with it), a path of a memory folder, of the session
+stores or of the private clones as the command, an argument or a value of `env`,
+and the capabilities `contextHooks` and `inferenceRequest`. That guards against
+mistakes; it confines no program. An entry that can't be used is left out at a
+start, which goes on, and the agent is told why. With `mcplAdmin` off the
+agent's entries stay in the file unused. `modules.selfRestart` lets the agent
+restart its Host, which its own settings need to take effect.
 
 The accepted connector reaches AF with its own `enabledTools`/`disabledTools`
 unchanged, `toolHints: false`, and `contextHooks` and `inferenceRequest`
@@ -1059,9 +1067,10 @@ Host refuses a shell connector unless:
   authentication are the operator's (above);
 - its `toolPrefix` is not another connector's.
 
-An agent overlay cannot add host commands, inherited environment or other
-operator-only grants to it (the Host drops those fields from overlays), and
-a same-key overlay replacement is validated as above. Like Zulip, it reaches
+An agent's change to it cannot add host commands, inherited environment or
+other operator-only grants (the Host drops those fields from overlays). A shell
+that the agent changed is a connector of its own as above, without this
+section's checks. Like Zulip, it reaches
 AF with its tool policy intact, `toolHints: false`, and `contextHooks` and
 `inferenceRequest` masked.
 
@@ -1105,11 +1114,9 @@ bun <build>/app/extensions/bundle-memory/scripts/preflight-bundle-memory.ts <coo
 
 Run it as its own process, started in the directory the service starts in (a
 Kitchen service `cd`s to its `DATA_DIR`), with the service's environment
-(`DATA_DIR`, `AGENT_TIMEZONE`, `MODEL`, `MCPL_AGENT_OVERLAY_FILE` if set, and
-the variables the recipe's `${VAR}`s name). Like the Host, it reads
-`mcpl-servers.json` and the agent overlay from its **working directory** and
-resolves a relative recipe path, `DATA_DIR` and an overlay entry's `./` and
-`../` args against it; from anywhere else, or with another environment, it
+(`DATA_DIR`, `AGENT_TIMEZONE`, `MODEL` and the variables the recipe's `${VAR}`s
+name). Like the Host, it reads `mcpl-servers.json` from its **working
+directory** and resolves a relative recipe path and `DATA_DIR` against it; from anywhere else, or with another environment, it
 checks other files and values. There is no option to point it at another
 directory, and calling `runBundleMemoryPreflight` (in
 `extensions/bundle-memory/scripts/preflight-bundle-memory-check.ts`) in-process with another
@@ -1125,25 +1132,25 @@ companion extension, or another module under that name, is refused without
 being imported. A URL-valued `agent.systemPrompt` is refused as non-empty and
 never fetched. It then imports that extension and calls the `toolIsolation`
 it registers, the function the Host calls at start, on the same server set:
-the recipe's `mcpServers` merged with `mcpl-servers.json`, then the agent
-overlay (`MCPL_AGENT_OVERLAY_FILE`, else `mcpl-servers.agent.json`).
+the recipe's `mcpServers` merged with `mcpl-servers.json`. The agent's own
+connectors (`mcpl-servers.agent.json`) aren't read: a start leaves out what it
+can't use of them, and nothing there stops it.
 
-These three files, the recipe, `mcpl-servers.json` and the agent overlay, are
-each opened once with `O_RDONLY|O_NOFOLLOW|O_NONBLOCK`; the type is checked
+The recipe and `mcpl-servers.json` are each opened once with `O_RDONLY|O_NOFOLLOW|O_NONBLOCK`; the type is checked
 with `fstat` on that same descriptor and only a regular file is read, from
 that descriptor. The Host's own loaders (`loadRecipeFileText`,
-`loadMcplServersText`, `readAgentOverlayText`, the text forms of what start
+`loadMcplServersText`, the text forms of what start
 calls) are given those bytes and never open the path again, so the merge,
-overlay, `${VAR}` substitution and path resolution are the Host's. A FIFO
+`${VAR}` substitution and path resolution are the Host's. A FIFO
 (with or without a writer), a symlink as the file itself, a directory, a
 device or a socket is refused at once with a fixed code (`recipe-not-regular`,
-`server-file-not-regular`, `overlay-not-regular`), never by the time-out.
+`server-file-not-regular`), never by the time-out.
 The recipe is required (`recipe-not-found`, as the loader's "Recipe file not
-found"). `mcpl-servers.json` and the overlay are optional: absent, they add no
-servers, as at start (`loadMcplServers` and `readAgentOverlayFile` in
-`src/mcpl-config.ts` return nothing for a missing file). Only the last path
+found"). `mcpl-servers.json` is optional: absent, it adds no servers, as at
+start (`loadMcplServers` in `src/mcpl-config.ts` returns nothing for a missing
+file). Only the last path
 component is not followed: a symlinked directory above the file is. After
-admission the three are read again the same way and any observed difference
+admission the two are read again the same way and any observed difference
 refuses (`recipe-changed`, `server-files-changed`).
 
 The session store it protects is the whole `<DATA_DIR>/sessions` tree, where
@@ -1196,7 +1203,7 @@ refused with a fixed code, never followed or repaired:
 The verdict is a snapshot of stable files of an immutable prepared build. It
 re-reads the layout (the index text and the inode and type of every entry
 under `sessions/`, plus the pending fingerprint if any), the recipe file,
-`mcpl-servers.json`, the agent overlay and the build's extension entry after admission and
+`mcpl-servers.json` and the build's extension entry after admission and
 refuses the differences it observes (`layout-changed`, `recipe-changed`,
 `server-files-changed`, `build-changed`), and it imports the
 extension by the canonical path it checked. It does not protect against
@@ -1300,7 +1307,7 @@ not share the process-wide Membrane guard across agents.
 The pilot refuses workspace mounts that reach the memory folder, the Host's
 session stores or the private clones of a publication (the default workspace is
 checked too, and `outsideMounts` and `configMount` are refused), code
-execution, connector administration, subagents/fork readers, conversations,
+execution, subagents/fork readers, conversations,
 extra extensions, connectors not opted in as `ordinaryConnectors` above, and
 other modules outside its small known set. This is an invocation boundary, **not an OS sandbox**. The operator
 must control the recipe, overlays, code, launcher, local environment, bundle,

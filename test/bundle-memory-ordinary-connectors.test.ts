@@ -651,6 +651,7 @@ describe('bundle-memory ordinary connectors (Zulip and shell opt-in)', () => {
       overlay: { servers: [], own: [], skipped: [] }, admit: (server) => admit(server as unknown as McplServerConfig) as never });
     mod.setFramework({
       getModule: () => null,
+      getAllTools: () => [],
       listMcplServers: () => [...isolated.servers, ...connected].map(({ id, toolPrefix }) => ({ id, toolPrefix, connected: true, toolCount: 1 })),
       connectMcplServer: async (config: McplServerConfig) => { connected.push(config); },
     } as unknown as AgentFramework);

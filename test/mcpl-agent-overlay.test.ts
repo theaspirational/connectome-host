@@ -463,7 +463,7 @@ describe('what an overlay replacement lacks of the operator definition', () => {
       expect('disabled' in loaded.get('disabledZero')!).toBe(false);
       expect(loaded.get('blankTools')!.enabledTools).toBe('');
       expect(overlayWarnings([], path)).toEqual([
-        `[mcpl] server "wsNoUrl": the agent overlay (${path}) entry loads, but the framework refuses it as written (its own line at the start says why), so nothing connects in its place`,
+        `[mcpl] server "wsNoUrl": the agent overlay (${path}) entry loads, but the framework refuses it as written (its own line at the start says why)`,
       ]);
     });
   });
@@ -492,7 +492,7 @@ describe('what an overlay replacement lacks of the operator definition', () => {
       expect(loaded.get('wsTransport')).toMatchObject({ transport: 'ws', url: 'wss://w/mcpl', reconnect: true });
       const lines = overlayWarnings([], path);
       const loads = (id: string) => `[mcpl] server "${id}": the agent overlay (${path}) entry loads, but`;
-      const refused = 'the framework refuses it as written (its own line at the start says why), so nothing connects in its place';
+      const refused = 'the framework refuses it as written (its own line at the start says why)';
       expect(lines).toEqual([
         `${loads('numberArgs')} its args hold numbers or true/false, read as their text, where the host used to stop the start`,
         `${loads('numberPrefix')} its toolPrefix is a number, read as its text, so calls to its tools reach it`,
@@ -578,7 +578,7 @@ describe('what an overlay replacement lacks of the operator definition', () => {
       const path = join(dir, 'mcpl-servers.agent.json');
       saveAgentOverlay(path, { shell: both });
       expect(overlayWarnings([shell], path)).toEqual([
-        `[mcpl] server "shell": the agent overlay (${path}) entry loads, but the framework refuses it as written (its own line at the start says why), so nothing connects in its place`,
+        `[mcpl] server "shell": the agent overlay (${path}) entry loads, but the framework refuses it as written (its own line at the start says why)`,
       ]);
     });
   });
@@ -599,7 +599,7 @@ describe('what an overlay replacement lacks of the operator definition', () => {
       expect('transport' in loaded.get('nullUrl')!).toBe(false);
       expect('transport' in loaded.get('nullBoth')!).toBe(false);
       const refused = (id: string) =>
-        `[mcpl] server "${id}": the agent overlay (${path}) entry loads, but the framework refuses it as written (its own line at the start says why), so nothing connects in its place`;
+        `[mcpl] server "${id}": the agent overlay (${path}) entry loads, but the framework refuses it as written (its own line at the start says why)`;
       const lines = overlayWarnings([], path);
       expect(lines).toEqual([refused('nullBoth'), refused('userinfo'), refused('protocolOnUrl'), refused('oddTimeout')]);
       expect(lines.join('\n')).not.toContain('u:p');
