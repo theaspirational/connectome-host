@@ -109,6 +109,7 @@ function makeModule(framework: AgentFramework, timeZone?: string) {
   const mod = new McplAdminModule({
     overlayPath,
     configPath: join(dir, 'mcpl-servers.json'),
+    settleMs: 20,
     ...(timeZone !== undefined ? { timeZone } : {}),
   });
   mod.setFramework(framework);
@@ -122,6 +123,11 @@ function call(mod: McplAdminModule, name: string, input: Record<string, unknown>
 function expectSays(text: unknown, ...parts: string[]): void {
   for (const part of parts) expect(String(text)).toContain(part);
 }
+
+/** What becomes of an overlay file that isn't one, and what a start does meanwhile. */
+const SET_ASIDE = 'While it is so, a host start loads the operator\'s servers alone. The next mcpl-admin--mcpl_deploy or ' +
+  'mcpl-admin--mcpl_unload that persists sets that file aside and starts a new one, so deploy again what you still need.';
+const LOAD = 'mcpl-admin--mcpl_deploy with `merge: true` and its id alone';
 
 function expectMalformed(text: unknown, problem: string): void {
   expectSays(text, 'Nothing was deployed or saved', `The entry would be malformed: ${problem}.`, 'call mcpl-admin--mcpl_deploy again');
@@ -350,7 +356,7 @@ describe('mcpl_deploy', () => {
     const result = String((await call(mod, 'mcpl_deploy', { id: 'chat', command: 'node', disabledTool: ['post'], persist: true })).error);
     expectSays(
       result, 'Nothing was deployed or saved: "disabledTool", "persist" aren\'t fields of mcpl-admin--mcpl_deploy, which takes ' +
-      'id, command, args, env, url,', 'enabledTools, disabledTools, presentation.',
+      'id, merge, command, args, env, url,', 'enabledTools, disabledTools, presentation.',
     );
     expect(String((await call(mod, 'mcpl_deploy', { id: 'chat', command: 'node', disabledTool: ['post'] })).error))
       .toContain('"disabledTool" isn\'t a field of mcpl-admin--mcpl_deploy');
@@ -621,38 +627,36 @@ describe('mcpl_unload', () => {
     expect(readAgentOverlay(overlayPath)).toEqual({ newer: { command: 'node' }, discord: { disabled: true } });
   });
 
-  test('an overlay the boot would stop on refuses a persisting unload, with the server still loaded, and a session-only one goes on', async () => {
+  test('an overlay file that isn\'t one: a session-only unload leaves it, and a persisting one sets it aside and is recorded in a new one', async () => {
     const { stub, servers, calls } = makeStubFramework();
-    await (stub as unknown as { connectMcplServer: (c: { id: string; command: string }) => Promise<void> })
+    const connect = () => (stub as unknown as { connectMcplServer: (c: { id: string; command: string }) => Promise<void> })
       .connectMcplServer({ id: 'discord', command: 'node' });
+    await connect();
     writeFileSync(overlayPath, '{ not json');
     const mod = makeModule(stub);
-    const result = await call(mod, 'mcpl_unload', { id: 'discord' });
-    expect(result.success).toBe(false);
-    expectSays(
-      result.error,
-      `Nothing was unloaded: your overlay file, ${overlayPath}, isn't valid JSON, so the unload can't be recorded in it.`,
-      'The next host start will stop on the file until it\'s fixed.',
-      'Fix the file (or, if you can\'t edit it, ask your operator to), then call mcpl-admin--mcpl_unload "discord" again.',
-      'Don\'t move it aside',
-      'To stop "discord" for this session in the meantime, call mcpl-admin--mcpl_unload with `persist: false`.',
-    );
-    expect(result.error).not.toContain('the agent overlay');
-    expect(calls).toEqual(['connect:discord']);
-    expect(servers.has('discord')).toBe(true);
-
+    mod.setOperatorServers([{ id: 'discord', command: 'node' }]);
     const session = await call(mod, 'mcpl_unload', { id: 'discord', persist: false });
     expect(session.data).toBe(
       `Unloaded server "discord" — its tools are gone from your toolset. Session-only. Your overlay file, ${overlayPath}, ` +
-      'isn\'t valid JSON. The next host start will stop on the file until it\'s fixed. Fix the file (or, if you can\'t ' +
-      'edit it, ask your operator to). Don\'t move it aside: the operator\'s servers you unloaded would load again, and ' +
-      'your deployments would be dropped.',
+      `isn't valid JSON. ${SET_ASIDE}`,
     );
     expect(servers.has('discord')).toBe(false);
     expect(readFileSync(overlayPath, 'utf-8')).toBe('{ not json');
+
+    await connect();
+    const result = await call(mod, 'mcpl_unload', { id: 'discord' });
+    expect(result.data).toBe(
+      'Unloaded server "discord" — its tools are gone from your toolset. Tombstoned in your overlay — it stays unloaded across ' +
+      `host restarts; ${LOAD} loads the operator's definition again. Before that, your overlay file, ${overlayPath}, isn't ` +
+      `valid JSON, so it was set aside as ${overlayPath}.unreadable: what it held isn't in use any more.`,
+    );
+    expect(calls).toEqual(['connect:discord', 'disconnect:discord', 'connect:discord', 'disconnect:discord']);
+    expect(servers.has('discord')).toBe(false);
+    expect(readAgentOverlay(overlayPath)).toEqual({ discord: { disabled: true } });
+    expect(readFileSync(`${overlayPath}.unreadable`, 'utf-8')).toBe('{ not json');
   });
 
-  test('with an overlay the boot would stop on, an unload of a server that isn\'t loaded goes on only for an operator\'s server, for this session', async () => {
+  test('with an overlay file that isn\'t one, an unload of a server that isn\'t loaded goes on only for an operator\'s server', async () => {
     const { stub, calls } = makeStubFramework();
     await (stub as unknown as { connectMcplServer: (c: { id: string; command: string }) => Promise<void> })
       .connectMcplServer({ id: 'discord', command: 'node' });
@@ -665,21 +669,21 @@ describe('mcpl_unload', () => {
         (await unknownId(persist)).error,
         'Nothing was unloaded: no server "mine" is loaded or defined by your operator. Loaded: "discord".',
         `Your overlay file, ${overlayPath}, holds null, not an object with mcplServers, so whether it names "mine" isn't known.`,
-        'Fix the file (or, if you can\'t edit it, ask your operator to), then call mcpl-admin--mcpl_unload "mine" again.',
+        SET_ASIDE,
       );
     }
-    const persisting = String((await call(mod, 'mcpl_unload', { id: 'op' })).error);
-    expectSays(
-      persisting, `Nothing was unloaded: your overlay file, ${overlayPath}, holds null, not an object with mcplServers, so the ` +
-      'unload can\'t be recorded in it.',
-    );
-    expect(persisting).not.toContain('persist: false');
-    expect((await call(mod, 'mcpl_unload', { id: 'op', persist: false })).data).toStartWith(
+    expect((await call(mod, 'mcpl_unload', { id: 'op', persist: false })).data).toBe(
       `Server "op" wasn't loaded in this session. Session-only. Your overlay file, ${overlayPath}, holds null, not an ` +
-      'object with mcplServers. The next host start will stop on the file until it\'s fixed.',
+      `object with mcplServers. ${SET_ASIDE}`,
+    );
+    expect(readFileSync(overlayPath, 'utf-8')).toBe('null');
+    expectSays(
+      (await call(mod, 'mcpl_unload', { id: 'op' })).data, 'Server "op" wasn\'t loaded in this session. Tombstoned in your overlay',
+      `holds null, not an object with mcplServers, so it was set aside as ${overlayPath}.unreadable`,
     );
     expect(calls).toEqual(['connect:discord']);
-    expect(readFileSync(overlayPath, 'utf-8')).toBe('null');
+    expect(readAgentOverlay(overlayPath)).toEqual({ op: { disabled: true } });
+    expect(readFileSync(`${overlayPath}.unreadable`, 'utf-8')).toBe('null');
   });
 
   test('a disconnect that fails changes nothing in the overlay, and says so', async () => {
@@ -720,17 +724,13 @@ describe('mcpl_unload', () => {
     expectSays(
       failed.error,
       'Unloaded server "discord" — its tools are gone from your toolset.',
-      `But your overlay file, ${overlayPath}, isn't valid JSON, so the unload isn't recorded.`,
-      'The next host start will stop on the file until it\'s fixed.',
-      'Fix the file (or, if you can\'t edit it, ask your operator to), then call mcpl-admin--mcpl_unload "discord" again.',
-      'Don\'t move it aside',
+      `But your overlay file, ${overlayPath}, isn't valid JSON, so the unload isn't recorded. ${SET_ASIDE}`,
     );
     expect(servers.has('discord')).toBe(false);
     writeFileSync(overlayPath, JSON.stringify({ mcplServers: {} }));
     expect((await call(mod, 'mcpl_unload', { id: 'discord' })).data).toBe(
       'Server "discord" wasn\'t loaded in this session. Tombstoned in your overlay — it stays unloaded across host restarts; ' +
-      'mcpl-admin--mcpl_deploy would load your own entry in its place, and removing the tombstone from your overlay file (or, ' +
-      'if you can\'t edit it, asking your operator to) loads the operator\'s definition again at the next host start.',
+      `${LOAD} loads the operator's definition again.`,
     );
     expect(readAgentOverlay(overlayPath).discord).toEqual({ disabled: true });
   });
@@ -752,9 +752,8 @@ describe('mcpl_unload', () => {
     expectSays(
       failed,
       'Unloaded server "discord" — its tools are gone from your toolset.',
-      `But your overlay file, ${overlayPath}, couldn't be read (`, 'EISDIR',
-      '), so the unload isn\'t recorded. The next host start will stop on the file while it can\'t be read. Ask your ' +
-      'operator to fix it, then call mcpl-admin--mcpl_unload "discord" again.',
+      `But your overlay file, ${overlayPath}, couldn't be read (it isn't a file), so the unload isn't recorded. While it is so, ` +
+      'a host start loads the operator\'s servers alone. Ask your operator to fix it, then call mcpl-admin--mcpl_unload "discord" again.',
     );
     for (const said of ['couldn\'t be updated', 'aving your overlay', 'loads it again']) expect(failed).not.toContain(said);
     expect(servers.has('discord')).toBe(false);
@@ -782,7 +781,7 @@ describe('mcpl_unload', () => {
       failed,
       'Unloaded server "kept" — its tools are gone from your toolset.',
       `But your overlay file, ${overlayPath}, couldn't be read (EIO: i/o error, read), so the unload isn't recorded. ` +
-      'The next host start will stop on the file while it can\'t be read.',
+      'While it is so, a host start loads the operator\'s servers alone.',
     );
     for (const said of ['aving your overlay', 'isn\'t known', 'cut short']) expect(failed).not.toContain(said);
     expect(readAgentOverlay(overlayPath)).toEqual({ kept: { command: 'node' } });
@@ -835,8 +834,7 @@ describe('mcpl_unload', () => {
       .toBe('Server "stale" wasn\'t loaded in this session. Removed from your agent overlay.');
     expect((await call(mod, 'mcpl_unload', { id: 'gone' })).data).toBe(
       'Server "gone" wasn\'t loaded in this session. Tombstoned in your overlay — it stays unloaded across host restarts; ' +
-      'mcpl-admin--mcpl_deploy would load your own entry in its place, and removing the tombstone from your overlay file (or, ' +
-      'if you can\'t edit it, asking your operator to) loads the operator\'s definition again at the next host start.',
+      `${LOAD} loads the operator's definition again.`,
     );
     expect(calls).toEqual([]);
     expect(readAgentOverlay(overlayPath)).toEqual({ gone: { disabled: true } });
@@ -989,7 +987,7 @@ describe('mcpl_list', () => {
     const mod = makeModule(stub);
     await call(mod, 'mcpl_deploy', { id: 'mine', command: 'node', presentation: 'tab' });
     writeFileSync(overlayPath, '{ not json');
-    expect(String((await call(mod, 'mcpl_list')).data ?? '')).toMatch(/mine: [^\n]*presentation=unknown, prefix=[^,]*, source=unknown/);
+    expect(String((await call(mod, 'mcpl_list')).data ?? '')).toMatch(/mine: [^\n]*presentation=unknown, prefix=[^,]*, env=\[AGENT_TIMEZONE\], source=unknown/);
   });
 
   test('shows a closed tab as such, and each server\'s configured presentation: the agent\'s own entry, else the operator\'s, else full', async () => {
@@ -1061,20 +1059,21 @@ describe('mcpl_list', () => {
     expect(String(restarted.data)).toContain('Restarted server "discord" — connected');
     expect(String(restarted.data)).toContain(
       'Your overlay entry for "discord" is malformed (its args aren\'t a list of text, numbers or true/false), ' +
-      'so the next host start skips it and loads the operator\'s definition; redeploy with mcpl-admin--mcpl_deploy to replace it; ' +
-      'mcpl-admin--mcpl_unload would tombstone the operator\'s definition, so it stays unloaded.',
+      'so the next host start skips it and loads the operator\'s definition; redeploy with mcpl-admin--mcpl_deploy to replace it, ' +
+      'or mcpl-admin--mcpl_unload it to go back to the operator\'s definition.',
     );
     expect(String(restarted.data)).not.toContain("couldn't be read");
     expect(String(restarted.data)).not.toContain('last connect');
     const listed = String((await call(mod, 'mcpl_list')).data);
     expect(listed).toContain(
       'discord: MALFORMED in your overlay (its args aren\'t a list of text, numbers or true/false), so the boot skips it ' +
-      'and loads the operator\'s definition — redeploy with mcpl-admin--mcpl_deploy to replace it; mcpl-admin--mcpl_unload would tombstone the ' +
-      'operator\'s definition, so it stays unloaded',
+      'and loads the operator\'s definition — redeploy with mcpl-admin--mcpl_deploy to replace it, or mcpl-admin--mcpl_unload it to go back ' +
+      'to the operator\'s definition',
     );
     expect(listed).toContain("stray: MALFORMED in your overlay (it isn't an object), so the boot skips it — redeploy with mcpl-admin--mcpl_deploy, or mcpl-admin--mcpl_unload it");
-    await call(mod, 'mcpl_unload', { id: 'discord' });
-    expect(readAgentOverlay(overlayPath).discord).toEqual({ disabled: true });
+    // As it says: the entry goes, and the operator's definition stays.
+    expectSays((await call(mod, 'mcpl_unload', { id: 'discord' })).data, `the operator's definition of "discord" loads again at the next host start, or now with ${LOAD}.`);
+    expect(readAgentOverlay(overlayPath)).not.toHaveProperty('discord');
   });
 
   test('a tombstone, junk fields and all, is listed as unloaded, and a restart of it says why', async () => {
@@ -1083,8 +1082,7 @@ describe('mcpl_list', () => {
     mod.setOperatorServers([{ id: 'discord', command: 'node' }]);
     writeFileSync(overlayPath, JSON.stringify({ mcplServers: { discord: { disabled: true, command: 5, args: 'x', env: 'y' } } }));
     const listed = String((await call(mod, 'mcpl_list')).data);
-    const advice = 'mcpl-admin--mcpl_deploy would load your own entry in its place, and removing the tombstone from your overlay file ' +
-      '(or, if you can\'t edit it, asking your operator to) loads the operator\'s definition again at the next host start';
+    const advice = `${LOAD} loads the operator's definition again`;
     expect(listed).toContain(`discord: UNLOADED (tombstoned in your overlay — ${advice})`);
     expect(listed).not.toContain('MALFORMED');
     const restarted = await call(mod, 'mcpl_restart', { id: 'discord' });
@@ -1121,7 +1119,7 @@ describe('mcpl_list', () => {
     writeFileSync(overlayPath, JSON.stringify({ mcplServers: { idle: { command: 'node' } } }));
     expect(String((await call(mod, 'mcpl_list')).data)).toContain(
       'idle: NOT LOADED (in your overlay but not connected: the next host start loads it, and mcpl-admin--mcpl_deploy ' +
-      'with each of its fields loads it now, since a deploy replaces the entry whole)',
+      'with `merge: true` and its id alone loads it now)',
     );
   });
 
@@ -1327,11 +1325,9 @@ describe('an overlay entry that replaces the operator definition', () => {
     expectSays(
       result.data,
       'Restarted server "shell" — connected, 1 tools.',
-      `Your overlay file, ${overlayPath}, isn't valid JSON, so nothing is said here about your entry, and ` +
-      'mcpl-admin--mcpl_deploy and an mcpl-admin--mcpl_unload that persists are refused.',
-      'The next host start will stop on the file until it\'s fixed.',
-      'Fix the file (or, if you can\'t edit it, ask your operator to).', 'Don\'t move it aside',
+      `Your overlay file, ${overlayPath}, isn't valid JSON, so nothing is said here about your entry. ${SET_ASIDE}`,
     );
+    expect(String(result.data)).not.toContain('refused');
     expect(String(result.data)).not.toContain('s3cret');
   });
 
@@ -1365,6 +1361,8 @@ describe('an overlay entry that replaces the operator definition', () => {
 });
 
 describe('restart and deploy report the connection they read', () => {
+  const CORRECT_ALONE = 'If its command, args, env or url is wrong, call mcpl-admin--mcpl_deploy with `merge: true` and the corrected field alone';
+
   test('mcpl_restart fails when the server is not connected afterwards', async () => {
     const { stub, servers } = makeStubFramework();
     await (stub as unknown as { connectMcplServer: (c: { id: string; url: string }) => Promise<void> })
@@ -1382,13 +1380,13 @@ describe('restart and deploy report the connection they read', () => {
     expectSays(
       result.error,
       'Restarted server "world", but it isn\'t connected', 'it keeps retrying on its own, so it may still connect, which ' +
-      'mcpl-admin--mcpl_list shows', 'If its command, args or url is wrong, call mcpl-admin--mcpl_deploy with each of its ' +
-      'fields, the wrong one corrected, since a deploy replaces the entry whole;',
+      'mcpl-admin--mcpl_list shows', 'If its command, args, env or url is wrong, call mcpl-admin--mcpl_deploy with `merge: true` ' +
+      'and the corrected field alone;',
       'call mcpl-admin--mcpl_restart once it\'s fixed', 'mcpl-admin--mcpl_unload unloads it',
     );
   });
 
-  test("a restart that leaves the operator's server down says its definition is theirs to correct", async () => {
+  test("a restart that leaves the operator's server down says one of its fields can be corrected alone, as in an entry of the agent's", async () => {
     const { stub, servers } = makeStubFramework();
     await (stub as unknown as { connectMcplServer: (c: { id: string; command: string }) => Promise<void> })
       .connectMcplServer({ id: 'op', command: 'operator-server' });
@@ -1402,8 +1400,7 @@ describe('restart and deploy report the connection they read', () => {
     const result = String((await call(mod, 'mcpl_restart', { id: 'op' })).error);
     expectSays(
       result, 'Restarted server "op", but it isn\'t connected.',
-      'If its command, args or url is wrong, that\'s your operator\'s definition to correct, so ask them: its args and env ' +
-      'aren\'t shown to you, and mcpl-admin--mcpl_deploy would replace it whole with your own entry; if the server itself ' +
+      `${CORRECT_ALONE}; if the server itself ` +
       'needs fixing (its build, say), call mcpl-admin--mcpl_restart once it\'s fixed. mcpl-admin--mcpl_unload unloads it.',
     );
     expect(result).not.toContain('with each of its fields');
@@ -1414,21 +1411,21 @@ describe('restart and deploy report the connection they read', () => {
     expectSays(
       String((await call(mod, 'mcpl_restart', { id: 'op' })).error),
       'The restart of "op" didn\'t complete: handshake timed out. It isn\'t connected.',
-      'If its command, args or url is wrong, that\'s your operator\'s definition to correct, so ask them',
+      CORRECT_ALONE,
     );
     saveAgentOverlay(overlayPath, { op: { toolPrefix: 'y' } });
     expectSays(
       String((await call(mod, 'mcpl_restart', { id: 'op' })).error),
-      'If its command, args or url is wrong, that\'s your operator\'s definition to correct, so ask them',
+      CORRECT_ALONE,
     );
     saveAgentOverlay(overlayPath, { op: { command: 'mine' } });
     expectSays(
       String((await call(mod, 'mcpl_restart', { id: 'op' })).error),
-      'If its command, args or url is wrong, call mcpl-admin--mcpl_deploy with each of its fields, the wrong one corrected',
+      CORRECT_ALONE,
     );
   });
 
-  test("a restart that leaves a server down while the overlay can't be read puts the deploy off until it can", async () => {
+  test("a restart that leaves a server down while the overlay isn't JSON says that a deploy corrects it, with each field, and refuses none", async () => {
     const { stub, servers } = makeStubFramework();
     const mod = makeModule(stub);
     await call(mod, 'mcpl_deploy', { id: 'tool', command: 'node' });
@@ -1441,12 +1438,11 @@ describe('restart and deploy report the connection they read', () => {
     const result = String((await call(mod, 'mcpl_restart', { id: 'tool' })).error);
     expectSays(
       result, 'Restarted server "tool", but it isn\'t connected.',
-      'If its command, args or url is wrong, mcpl-admin--mcpl_deploy with each of its fields corrects it once your overlay ' +
-      'file can be read; if the server itself needs fixing',
-      'and mcpl-admin--mcpl_deploy and an mcpl-admin--mcpl_unload that persists are refused.',
+      'If its command, args, env or url is wrong, mcpl-admin--mcpl_deploy with each of its fields corrects it; if the server ' +
+      'itself needs fixing', SET_ASIDE,
       'mcpl-admin--mcpl_unload with `persist: false` unloads it for this session.',
     );
-    expect(result).not.toContain('call mcpl-admin--mcpl_deploy with each of its fields');
+    expect(result).not.toContain('refused');
     expect(result).not.toContain('mcpl-admin--mcpl_unload unloads it.');
     (stub as unknown as { restartMcplServer: (id: string) => Promise<void> }).restartMcplServer = async (id) => {
       Object.assign(servers.get(id)!, { connected: false });
@@ -1455,12 +1451,11 @@ describe('restart and deploy report the connection they read', () => {
     expectSays(
       String((await call(mod, 'mcpl_restart', { id: 'tool' })).error),
       'The restart of "tool" didn\'t complete: handshake timed out. It isn\'t connected.',
-      'If its command, args or url is wrong, mcpl-admin--mcpl_deploy with each of its fields corrects it once your overlay ' +
-      'file can be read', 'mcpl-admin--mcpl_unload with `persist: false` unloads it for this session.',
+      'If its command, args, env or url is wrong, mcpl-admin--mcpl_deploy with each of its fields corrects it', 'mcpl-admin--mcpl_unload with `persist: false` unloads it for this session.',
     );
   });
 
-  test("a restart that leaves the operator's server down while the overlay can't be read gives the step for each", async () => {
+  test("a restart that leaves the operator's server down while the overlay isn't JSON says that a merge corrects it", async () => {
     const { stub, servers } = makeStubFramework();
     await (stub as unknown as { connectMcplServer: (c: { id: string; command: string }) => Promise<void> })
       .connectMcplServer({ id: 'op', command: 'operator-server' });
@@ -1475,21 +1470,20 @@ describe('restart and deploy report the connection they read', () => {
     const result = String((await call(mod, 'mcpl_restart', { id: 'op' })).error);
     expectSays(
       result, 'Restarted server "op", but it isn\'t connected.',
-      'If its command, args or url is wrong, what corrects it depends on which defines it, which mcpl-admin--mcpl_list ' +
-      'shows once your overlay file can be read: your own entry takes mcpl-admin--mcpl_deploy with each of its fields; ' +
-      'your operator\'s definition is theirs to correct, so ask them, since its args and env aren\'t shown to you, and ' +
-      'mcpl-admin--mcpl_deploy would replace it whole with your own entry. If the server itself needs fixing (its build, ' +
-      'say), call mcpl-admin--mcpl_restart once it\'s fixed. mcpl-admin--mcpl_unload with `persist: false` unloads it for ' +
+      'If its command, args, env or url is wrong, mcpl-admin--mcpl_deploy with `merge: true` and the corrected field alone ' +
+      'corrects it; if the server itself needs fixing (its build, say), call mcpl-admin--mcpl_restart once it\'s fixed. mcpl-admin--mcpl_unload with `persist: false` unloads it for ' +
       'this session.',
     );
-    expect(result).not.toContain('corrects it once your overlay file can be read');
+    expect(result).not.toContain('with each of its fields');
   });
 
-  test("mcpl_deploy's description says a deploy replaces the entry whole", () => {
+  test("mcpl_deploy's description says what merge keeps, and that without it the entry is replaced whole", () => {
     const deploy = makeModule(makeStubFramework().stub).getTools().find((t) => t.name === 'mcpl_deploy')!;
     expect(deploy.description).toContain(
-      'A deploy replaces the server\'s entry whole, so give each of its fields every time, not only the one you change.',
+      'give `merge: true` and only what changes: the rest stays, such as a token that you never see. A list field is given whole; ' +
+      '`env` is merged by name, and null takes a name out.',
     );
+    expect(deploy.description).toContain('Without `merge` the entry is replaced whole.');
   });
 
   test('mcpl_deploy fails, keeping the entry, when the connect resolves without a connection', async () => {
@@ -1507,8 +1501,7 @@ describe('restart and deploy report the connection they read', () => {
     expectSays(
       result.error,
       'Server "world" was saved to your overlay, but it isn\'t connected', 'it keeps retrying on its own',
-      'call mcpl-admin--mcpl_deploy with each of its fields, the wrong one corrected', 'call mcpl-admin--mcpl_restart once ' +
-      'it\'s fixed', 'mcpl-admin--mcpl_unload unloads it',
+      CORRECT_ALONE, 'call mcpl-admin--mcpl_restart once it\'s fixed', 'mcpl-admin--mcpl_unload unloads it',
     );
     expect(readAgentOverlay(overlayPath).world).toEqual({ url: 'wss://down/mcpl', transport: 'websocket' });
   });
@@ -1551,7 +1544,7 @@ describe('a failed connect or restart says the state it left', () => {
     expect(readAgentOverlay(overlayPath).tool).toEqual({ command: 'node' });
   });
 
-  test('a redeploy whose restart fails before it disconnects: the old configuration still runs', async () => {
+  test('a redeploy whose restart fails before it disconnects: the old configuration still runs, and the overlay is as it was', async () => {
     const { stub } = makeStubFramework();
     const mod = makeModule(stub);
     await call(mod, 'mcpl_deploy', { id: 'tool', command: 'node' });
@@ -1559,10 +1552,10 @@ describe('a failed connect or restart says the state it left', () => {
     const result = await call(mod, 'mcpl_deploy', { id: 'tool', command: 'bun' });
     expectSays(
       result.error,
-      'Server "tool" was saved to your overlay, but restarting it with that entry failed: the awareness ledger can\'t be read.',
-      'It\'s still running its previous configuration: your new entry is saved, and the next host start loads it, but ' +
-      'it isn\'t in effect now.', 'Once the cause is fixed, call mcpl-admin--mcpl_deploy again to apply it.',
+      '"tool" didn\'t connect with the new settings: the awareness ledger can\'t be read. It still runs with its last working ' +
+      'settings. Your overlay is as it was before.',
     );
+    expect(readAgentOverlay(overlayPath)).toEqual({ tool: { command: 'node' } });
   });
 
   test('a connect that fails before agent-framework stores it: a restart can\'t reach it, a deploy can', async () => {
@@ -1636,13 +1629,12 @@ describe('a failed connect or restart says the state it left', () => {
     ];
     expectSays(
       await restart('tool'), ...lead('tool'),
-      'Your overlay has an entry for "tool", so the next host start loads it; mcpl-admin--mcpl_deploy with each of its ' +
-      'fields loads it now, since a deploy replaces the entry whole.',
+      'Your overlay has an entry for "tool", so the next host start loads it; mcpl-admin--mcpl_deploy with ' +
+      '`merge: true` and its id alone loads it now.',
     );
     expectSays(
       await restart('discord'), ...lead('discord'),
-      'Your operator defines "discord", so the next host start loads it again; mcpl-admin--mcpl_deploy would load ' +
-      'your own entry in its place now.',
+      `Your operator defines "discord", so the next host start loads it again; ${LOAD} loads it now.`,
     );
     expectSays(await restart('stray'), ...lead('stray'), 'Neither your overlay nor your operator defines "stray".');
   });
@@ -1669,7 +1661,7 @@ describe('a failed connect or restart says the state it left', () => {
     expect(times(malformed, 'is malformed')).toBe(1);
   });
 
-  test('a restart that fails after the disconnect, with the overlay unreadable: a deploy once the file can be read', async () => {
+  test('a restart that fails after the disconnect, with an overlay that isn\'t JSON: a deploy loads it again', async () => {
     const { stub, servers } = makeStubFramework();
     const mod = makeModule(stub);
     await call(mod, 'mcpl_deploy', { id: 'tool', command: 'node' });
@@ -1681,16 +1673,14 @@ describe('a failed connect or restart says the state it left', () => {
     const result = String((await call(mod, 'mcpl_restart', { id: 'tool' })).error);
     expectSays(
       result, 'It isn\'t loaded in this session any more, so mcpl-admin--mcpl_restart can\'t reach it.',
-      'mcpl-admin--mcpl_deploy with each of its fields can load it again once your overlay file can be read, since a ' +
-      'deploy replaces the entry whole.',
-      `Your overlay file, ${overlayPath}, isn't valid JSON, so nothing is said here about your entry, and ` +
-      'mcpl-admin--mcpl_deploy and an mcpl-admin--mcpl_unload that persists are refused.',
-      'Fix the file (or, if you can\'t edit it, ask your operator to).',
+      'mcpl-admin--mcpl_deploy with each of its fields loads it again.',
+      `Your overlay file, ${overlayPath}, isn't valid JSON, so nothing is said here about your entry. ${SET_ASIDE}`,
     );
-    expect(result).not.toContain('loads it now');
+    expect(result).not.toContain('refused');
+    expect((await call(mod, 'mcpl_deploy', { id: 'tool', command: 'node' })).success).toBe(true);
   });
 
-  test("a restart that fails after the disconnect of the operator's server, with the overlay unreadable: the step for each", async () => {
+  test("a restart that fails after the disconnect of the operator's server, with an overlay that isn't JSON: a merge loads the operator's again", async () => {
     const { stub, servers } = makeStubFramework();
     const mod = makeModule(stub);
     mod.setOperatorServers([{ id: 'op', command: 'operator-server', args: ['--port', '1'] }]);
@@ -1704,15 +1694,12 @@ describe('a failed connect or restart says the state it left', () => {
     const result = String((await call(mod, 'mcpl_restart', { id: 'op' })).error);
     expectSays(
       result, 'It isn\'t loaded in this session any more, so mcpl-admin--mcpl_restart can\'t reach it.',
-      'Which defines it isn\'t known while your overlay file can\'t be read. Once it can, mcpl-admin--mcpl_list shows ' +
-      'your own entry for it, if there is one, which mcpl-admin--mcpl_deploy with each of its fields loads again; ' +
-      'otherwise your operator\'s definition loads again at the next host start, unless your overlay unloads it, and ' +
-      'mcpl-admin--mcpl_deploy would load your own entry in its place.',
+      `${LOAD} loads your operator's definition again.`, SET_ASIDE,
     );
-    expect(result).not.toContain('can load it again once your overlay file can be read');
+    expect((await call(mod, 'mcpl_deploy', { id: 'op', merge: true })).success).toBe(true);
   });
 
-  test('a restart with an overlay that can\'t be read at all says the next start stops on it, and whom to ask', async () => {
+  test('a restart with an overlay that can\'t be read at all says what the next start loads meanwhile, and whom to ask', async () => {
     const { stub } = makeStubFramework();
     const mod = makeModule(stub);
     await call(mod, 'mcpl_deploy', { id: 'tool', command: 'node' });
@@ -1721,10 +1708,9 @@ describe('a failed connect or restart says the state it left', () => {
     const restarted = await call(mod, 'mcpl_restart', { id: 'tool' });
     expect(restarted.success).toBe(true);
     expectSays(
-      restarted.data, 'Restarted server "tool"', `Your overlay file, ${overlayPath}, couldn't be read (`, 'EISDIR',
-      '), so nothing is said here about your entry, and mcpl-admin--mcpl_deploy and an mcpl-admin--mcpl_unload that ' +
-      'persists are refused. The next host start will stop on the file while it can\'t be read. Ask your operator to fix ' +
-      'it.',
+      restarted.data, 'Restarted server "tool"', `Your overlay file, ${overlayPath}, couldn't be read (it isn't a file), ` +
+      'so nothing is said here about your entry, and mcpl-admin--mcpl_deploy and an mcpl-admin--mcpl_unload that ' +
+      'persists are refused. While it is so, a host start loads the operator\'s servers alone. Ask your operator to fix it.',
     );
   });
 
@@ -1740,7 +1726,7 @@ describe('a failed connect or restart says the state it left', () => {
       String((await call(mod, 'mcpl_restart', { id: 'tool' })).error),
       'The restart of "tool" didn\'t complete: handshake timed out.',
       'It isn\'t connected; it keeps retrying on its own, so it may still connect, which mcpl-admin--mcpl_list shows.',
-      'If its command, args or url is wrong, call mcpl-admin--mcpl_deploy with each of its fields, the wrong one corrected',
+      'If its command, args, env or url is wrong, call mcpl-admin--mcpl_deploy with `merge: true` and the corrected field alone',
       'call mcpl-admin--mcpl_restart once it\'s fixed',
     );
   });
@@ -1811,8 +1797,8 @@ describe('a restart of an id that isn\'t loaded', () => {
     const mine = (await call(mod, 'mcpl_restart', { id: 'mine' })).error;
     expectSays(
       mine, 'Nothing was restarted: no server "mine" is loaded in this session.', 'None is loaded.',
-      'Your overlay has an entry for "mine", so the next host start loads it; mcpl-admin--mcpl_deploy with each of its ' +
-      'fields loads it now, since a deploy replaces the entry whole.',
+      'Your overlay has an entry for "mine", so the next host start loads it; mcpl-admin--mcpl_deploy with ' +
+      '`merge: true` and its id alone loads it now.',
     );
     const chat = (await call(mod, 'mcpl_restart', { id: 'chat' })).error;
     expectSays(chat, 'Your overlay has an entry for "chat"');
@@ -1820,7 +1806,7 @@ describe('a restart of an id that isn\'t loaded', () => {
     saveAgentOverlay(overlayPath, {});
     expectSays(
       (await call(mod, 'mcpl_restart', { id: 'chat' })).error,
-      'Your operator defines "chat", so the next host start loads it again; mcpl-admin--mcpl_deploy would load your own entry in its place now.',
+      `Your operator defines "chat", so the next host start loads it again; ${LOAD} loads it now.`,
     );
     expectSays((await call(mod, 'mcpl_restart', { id: 'nobody' })).error, 'Neither your overlay nor your operator defines "nobody".');
     expect(calls).toEqual([]);
@@ -1854,30 +1840,31 @@ describe('a failed call says what changed and what to do', () => {
     expect(existsSync(overlayPath)).toBe(false);
   });
 
-  test("an overlay that isn't JSON, or holds null, refuses a deploy and leaves the listing, said to the agent, with nothing saved or connected", async () => {
+  test("an overlay that isn't JSON, or holds null, leaves the listing, said to the agent, and a deploy sets it aside, keeping what it held", async () => {
     const { stub, calls } = makeStubFramework();
     const mod = makeModule(stub);
-    const notAside = 'Don\'t move it aside: the operator\'s servers you unloaded would load again, and your deployments would be dropped.';
-    for (const [text, problem] of [['{ not json', "isn't valid JSON"], ['null', 'holds null, not an object with mcplServers']] as const) {
+    const cases = [['{ not json', "isn't valid JSON", '.unreadable'], ['null', 'holds null, not an object with mcplServers', '.unreadable-2']] as const;
+    for (const [text, problem, aside] of cases) {
       writeFileSync(overlayPath, text);
-      const deployed = (await call(mod, 'mcpl_deploy', { id: 'mytool', command: 'node' })).error;
       expectSays(
-        deployed,
-        `Nothing was deployed or saved: your overlay file, ${overlayPath}, ${problem}, so your entry can't be saved in it.`,
-        'The next host start will stop on the file until it\'s fixed.',
-        'Fix the file (or, if you can\'t edit it, ask your operator to), then call mcpl-admin--mcpl_deploy again.', notAside,
-      );
-      expect(deployed).not.toContain('the agent overlay');
-      expect((await call(mod, 'mcpl_list')).data).toBe(
-        `No MCPL servers are loaded.\nYour overlay file, ${overlayPath}, ${problem}, so this list can't show your ` +
-        'overlay\'s own entries, or which servers they define. The next host start will stop on the file until it\'s ' +
-        `fixed. Fix the file (or, if you can't edit it, ask your operator to). ${notAside}`,
+        (await call(mod, 'mcpl_list')).data,
+        `\nYour overlay file, ${overlayPath}, ${problem}, so this list can't show your overlay's own entries, or which servers ` +
+        `they define. ${SET_ASIDE}`,
       );
       expect(readFileSync(overlayPath, 'utf-8')).toBe(text);
+      const deployed = await call(mod, 'mcpl_deploy', { id: 'mytool', command: 'node' });
+      expect(deployed.success).toBe(true);
+      expect(deployed.data).toEndWith(
+        ` Before that, your overlay file, ${overlayPath}, ${problem}, so it was set aside as ${overlayPath}${aside}: what it held ` +
+        'isn\'t in use any more.',
+      );
+      expect(readFileSync(`${overlayPath}${aside}`, 'utf-8')).toBe(text);
+      expect(readAgentOverlay(overlayPath)).toEqual({ mytool: { command: 'node' } });
     }
-    expect(calls).toEqual([]);
+    expect(calls).toEqual(['connect:mytool', 'restart:mytool']);
+    writeFileSync(overlayPath, 'null');
     expect(() => readAgentOverlay(overlayPath))
-      .toThrow(`the agent overlay ${overlayPath} isn't an object with mcplServers: fix it`);
+      .toThrow(`the agent overlay ${overlayPath} isn't an object with mcplServers: a start then loads the operator's servers alone`);
   });
 
   test('a deploy whose overlay save fails says nothing was deployed, and connects nothing', async () => {
@@ -1912,8 +1899,7 @@ describe('a failed call says what changed and what to do', () => {
       }
       const unknown = [
         'What your overlay file holds now isn\'t known: its old content, the new content whole, or the new content cut short.',
-        'mcpl-admin--mcpl_list shows the entries it holds, or why it can\'t be read. If it says the file isn\'t valid JSON, ' +
-        'the next host start will stop on it until it\'s fixed: fix the file (or, if you can\'t edit it, ask your operator to).',
+        'mcpl-admin--mcpl_list shows the entries it holds, or why it can\'t be read.',
       ];
       expectSays(
         deployed, `Saving your overlay file, ${overlayPath}, failed (${code}: the write failed), so no server was connected or ` +
@@ -1945,7 +1931,7 @@ describe('a failed call says what changed and what to do', () => {
       'start. It\'s theirs to fix, so ask your operator. Of these tools, only this listing reads it.';
     const listed = String((await call(mod, 'mcpl_list')).data);
     expectSays(
-      listed, 'MCPL servers (2):\n', 'source=unknown, node', 'prefix=mcpl--mytool, source=agent-overlay, node',
+      listed, 'MCPL servers (2):\n', 'source=unknown, node', 'prefix=mcpl--mytool, env=[AGENT_TIMEZONE], source=agent-overlay, node',
       `\n${fileLine('isn\'t valid JSON')}`,
     );
     expect(listed).not.toContain('s3cret');
@@ -1980,7 +1966,7 @@ describe('a failed call says what changed and what to do', () => {
     writeFileSync(configPath, '{ not json');
     expect((await call(mod, 'mcpl_list')).data).toBe(
       'MCPL servers (1):\n  idle: NOT LOADED (in your overlay but not connected: the next host start loads it, and ' +
-      'mcpl-admin--mcpl_deploy with each of its fields loads it now, since a deploy replaces the entry whole)\n' +
+      'mcpl-admin--mcpl_deploy with `merge: true` and its id alone loads it now)\n' +
       `The operator's server file couldn't be read (${configPath} isn't valid JSON), so this list can't show which servers ` +
       'it defines. The next host start will stop on the file until it\'s fixed, before it loads any server, so what this ' +
       'list says a start loads holds once a start gets past the file, if the file still defines what it did at this host\'s ' +
@@ -1994,8 +1980,8 @@ describe('a failed call says what changed and what to do', () => {
       .connectMcplServer({ id: 'shell', command: 'node' });
     const mod = makeModule(stub);
     mkdirSync(overlayPath);
-    const unreadable = (so: string) => [`our overlay file, ${overlayPath}, couldn't be read (`, 'EISDIR', `), so ${so}. The next host start will ` +
-      'stop on the file while it can\'t be read. Ask your operator to fix it'];
+    const unreadable = (so: string) => [`our overlay file, ${overlayPath}, couldn't be read (it isn't a file), so ${so}. While it is so, ` +
+      'a host start loads the operator\'s servers alone. Ask your operator to fix it'];
     expectSays(
       (await call(mod, 'mcpl_deploy', { id: 'mytool', command: 'node' })).error, 'Nothing was deployed or saved: your overlay',
       ...unreadable('your entry can\'t be saved in it'), ', then call mcpl-admin--mcpl_deploy again.',
@@ -2034,7 +2020,7 @@ describe('a failed call says what changed and what to do', () => {
     }
     expectSays(
       deployed, `Nothing was deployed or saved: your overlay file, ${overlayPath}, couldn't be read (EMFILE: too many open files`,
-      'The next host start will stop on the file while it can\'t be read. This host has too many files open, which can ' +
+      'While it is so, a host start loads the operator\'s servers alone. This host has too many files open, which can ' +
         'pass: call mcpl-admin--mcpl_deploy again shortly, and if it fails the same way, ask your operator.',
     );
     expect(deployed).not.toContain('fix it');
@@ -2085,7 +2071,7 @@ describe('a failed call says what changed and what to do', () => {
       read.mockRestore();
     }
     expectSays(
-      restarted, 'mcpl-admin--mcpl_deploy with each of its fields can load it again once your overlay file can be read',
+      restarted, 'mcpl-admin--mcpl_deploy with each of its fields loads it again.', 'mcpl-admin--mcpl_deploy and an mcpl-admin--mcpl_unload that persists are refused.',
       'This host has too many files open, which can pass: call mcpl-admin--mcpl_list shortly to read it, and if it ' +
         'still can\'t, ask your operator.',
     );
@@ -2160,11 +2146,11 @@ describe('a failed call says what changed and what to do', () => {
     await call(mod, 'mcpl_deploy', { id: 'shell', command: 'node' });
     expect((await call(mod, 'mcpl_restart', { id: 'shell', command: 'bun', args: ['serve'] })).error).toBe(
       'Nothing was restarted: "command", "args" aren\'t fields of mcpl-admin--mcpl_restart, which takes id. ' +
-      'mcpl-admin--mcpl_deploy takes command, args: deploy the server again, with each of its fields, to change them.',
+      'mcpl-admin--mcpl_deploy takes command, args: with `merge: true` it changes them alone.',
     );
     expect((await call(mod, 'mcpl_restart', { id: 'shell', url: 'wss://example.test/' })).error).toBe(
       'Nothing was restarted: "url" isn\'t a field of mcpl-admin--mcpl_restart, which takes id. ' +
-      'mcpl-admin--mcpl_deploy takes url: deploy the server again, with each of its fields, to change it.',
+      'mcpl-admin--mcpl_deploy takes url: with `merge: true` it changes it alone.',
     );
     expect((await call(mod, 'mcpl_restart', { id: 'shell', reason: 'rebuilt' })).error).toBe(
       'Nothing was restarted: "reason" isn\'t a field of mcpl-admin--mcpl_restart, which takes id.',

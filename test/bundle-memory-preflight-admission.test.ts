@@ -22,8 +22,11 @@ import { DEFAULT_BUNDLE_GIT_EMAIL, DEFAULT_BUNDLE_GIT_NAME } from '../extensions
 
 // `extensions/bundle-memory/scripts/preflight-bundle-memory.ts --admission-only` on a Cook
 // runtime recipe: the Host's own connector admission (the extension's
-// registered toolIsolation over recipe servers + mcpl-servers.json + agent
-// overlay of the working directory), with nothing started.
+// registered toolIsolation over recipe servers + mcpl-servers.json of the
+// working directory), with nothing started. The agent's overlay there isn't
+// read: a start leaves out what it can't use of it (overlayAtStart, whose
+// cases with this extension are in bundle-memory-ordinary-connectors.test.ts),
+// so nothing in it may keep the agent from starting.
 //
 // What the watch below shows is limited: it records the listed process and
 // network entry points of this runtime and the files created under the temp
@@ -108,9 +111,15 @@ describe('bundle-memory preflight --admission-only: the Host admission on the Co
   });
 
   const connectorCommand = (name: string) => join(tmpRoot, 'connectors', name, 'bin', name);
-  /** An agent overlay adding a server the recipe does not opt in. */
-  const ROGUE_OVERLAY = () => JSON.stringify({
-    mcplServers: { rogue: { command: connectorCommand('rogue'), args: [], toolPrefix: 'rogue' } },
+  /** What an agent's overlay file can hold that a start leaves out, whole or in part: none of it is the check's to refuse. */
+  const OVERLAYS = (): Record<string, string> => ({
+    'a server the recipe does not opt in': JSON.stringify({ mcplServers: { rogue: { command: connectorCommand('rogue'), args: [], toolPrefix: 'rogue' } } }),
+    'a path of the memory': JSON.stringify({ mcplServers: { heartbeat: { command: connectorCommand('heartbeat'), args: [bundleDir], toolPrefix: 'heartbeat' } } }),
+    'a session, by a relative path': JSON.stringify({ mcplServers: { heartbeat: { command: connectorCommand('heartbeat'), args: [`./sessions/${SESSION_ID}/file`] } } }),
+    'the memory unloaded': JSON.stringify({ mcplServers: { memory: { disabled: true } } }),
+    'a malformed entry': JSON.stringify({ mcplServers: { telegram: { command: 5, args: 'x' } } }),
+    'not JSON': '{ not json',
+    null: 'null',
   });
 
   type Servers = Record<string, Record<string, unknown>>;
@@ -312,23 +321,24 @@ describe('bundle-memory preflight --admission-only: the Host admission on the Co
     }
   });
 
-  test('(5) mcpl-servers.json and the agent overlay of the working directory are part of the check', async () => {
+  test('(5) mcpl-servers.json of the working directory is part of the check, and nothing in the agent overlay is', async () => {
     runtimeRecipe();
     // Control: the same recipe passes with no server files in the working directory.
-    expect((await admission()).result.ok).toBe(true);
+    const bare = await admission();
+    expect(bare.result.ok).toBe(true);
 
-    // An overlay server the recipe does not opt in.
     const overlayPath = join(dataDir, 'mcpl-servers.agent.json');
-    writeFileSync(overlayPath, ROGUE_OVERLAY());
-    let run = await admission();
-    expect(run.hostIsolation?.ok).toBe(false);
-    expect(run.hostIsolation?.detail).toContain('plus only opted-in ordinaryConnectors');
-    expectNothingStarted(run);
-    // MCPL_AGENT_OVERLAY_FILE names it, as for the Host.
+    for (const [holds, text] of Object.entries(OVERLAYS())) {
+      writeFileSync(overlayPath, text);
+      const run = await admission();
+      expect(run.result, holds).toEqual(bare.result);
+      expectNothingStarted(run);
+    }
     rmSync(overlayPath);
-    writeFileSync(join(dataDir, 'named-overlay.json'), ROGUE_OVERLAY());
-    run = await admission({ hostEnv: { ...options().hostEnv, MCPL_AGENT_OVERLAY_FILE: 'named-overlay.json' } });
-    expect(run.hostIsolation?.detail).toContain('plus only opted-in ordinaryConnectors');
+    // Nor one that MCPL_AGENT_OVERLAY_FILE names, as for the Host.
+    writeFileSync(join(dataDir, 'named-overlay.json'), '{ not json');
+    let run = await admission({ hostEnv: { ...options().hostEnv, MCPL_AGENT_OVERLAY_FILE: 'named-overlay.json' } });
+    expect(run.result).toEqual(bare.result);
     rmSync(join(dataDir, 'named-overlay.json'));
 
     // mcpl-servers.json supplies a recipe connector's launcher (command, args, env win from the file).
@@ -343,19 +353,28 @@ describe('bundle-memory preflight --admission-only: the Host admission on the Co
     expectNothingStarted(run);
   });
 
-  test('(5, CLI) run from the service working directory, the overlay there is read; --admission-only exits 1 with the reason', () => {
+  test('(5, CLI) run from the service working directory, mcpl-servers.json there is read, and the overlay there is not', () => {
     runtimeRecipe();
+    const admitted = [['recipe', true], ['host-isolation', true]];
     let out = cli([recipePath, '--admission-only', '--json']);
     expect(out.status, out.stderr + out.stdout).toBe(0);
-    expect(parsedCli(out).checks.map(c => [c.name, c.ok])).toEqual([['recipe', true], ['host-isolation', true]]);
-    writeFileSync(join(dataDir, 'mcpl-servers.agent.json'), ROGUE_OVERLAY());
+    expect(parsedCli(out).checks.map(c => [c.name, c.ok])).toEqual(admitted);
+    for (const holds of ['a server the recipe does not opt in', 'not JSON']) {
+      writeFileSync(join(dataDir, 'mcpl-servers.agent.json'), OVERLAYS()[holds]!);
+      out = cli([recipePath, '--admission-only', '--json']);
+      expect(out.status, holds + out.stderr + out.stdout).toBe(0);
+      expect(parsedCli(out).checks.map(c => [c.name, c.ok])).toEqual(admitted);
+      expect(cliCheck(out, 'host-isolation')?.facts).toEqual({ connectors: 5 });
+      expectNoMarker(out, ['rogue']);
+    }
+    // The same text as the operator's file is held to what protects the memory, with the reason.
+    writeFileSync(join(dataDir, 'mcpl-servers.json'), OVERLAYS()['a path of the memory']!);
     out = cli([recipePath, '--admission-only', '--json']);
     expect(out.status).toBe(1);
     expect(parsedCli(out).ok).toBe(false);
-    expect(cliCode(out, 'host-isolation')).toBe('connector-set');
-    expect(cliCheck(out, 'host-isolation')?.facts).toEqual({ notOptedIn: 1 });
-    expectNoMarker(out, ['rogue']);
-    // Only the working directory counts: started elsewhere, the same DATA_DIR's overlay is not read.
+    expect(cliCode(out, 'host-isolation')).toBe('connector-protected-path');
+    expectNoMarker(out, ['heartbeat']);
+    // Only the working directory counts: started elsewhere, the same DATA_DIR's file is not read.
     const elsewhere = join(tmpRoot, 'elsewhere');
     mkdirSync(elsewhere);
     out = cli([recipePath, '--admission-only', '--json'], { cwd: elsewhere });
@@ -364,7 +383,6 @@ describe('bundle-memory preflight --admission-only: the Host admission on the Co
 
   test('(cwd) the exported API takes no emulated working directory: a cwd option is refused', async () => {
     runtimeRecipe();
-    writeFileSync(join(dataDir, 'mcpl-servers.agent.json'), ROGUE_OVERLAY());
     const elsewhere = join(tmpRoot, 'elsewhere');
     mkdirSync(elsewhere);
     const previousCwd = process.cwd();
@@ -377,21 +395,19 @@ describe('bundle-memory preflight --admission-only: the Host admission on the Co
     }
   });
 
-  test('(cwd, CLI) the overlay and its relative args resolve against the service directory, as at start', () => {
+  test('(cwd, CLI) mcpl-servers.json and its relative args resolve against the service directory, as at start', () => {
     // As a Kitchen service: DATA_DIR=. and a relative recipe path, both from the service directory.
     runtimeRecipe();
     const relativeRecipe = '../cook-config/build-1/recipes/cook-recipe.json';
-    const overlay = (arg: string) => JSON.stringify({
-      mcplServers: { heartbeat: { command: connectorCommand('heartbeat'), args: [arg], toolPrefix: 'heartbeat' } },
-    });
+    const heartbeat = (arg: string) => JSON.stringify({ mcplServers: { heartbeat: { command: connectorCommand('heartbeat'), args: [arg] } } });
     const env = { DATA_DIR: '.' };
-    // Control: the overlay replaces an opted-in open connector, its relative arg outside the sessions tree.
-    writeFileSync(join(dataDir, 'mcpl-servers.agent.json'), overlay('./state/heartbeat'));
+    // Control: the file gives an opted-in open connector an arg outside the sessions tree.
+    writeFileSync(join(dataDir, 'mcpl-servers.json'), heartbeat('./state/heartbeat'));
     let out = cli([relativeRecipe, '--admission-only', '--json'], { env });
     expect(out.status, out.stderr + out.stdout).toBe(0);
     // ./sessions/<id>/file and a session not created yet, relative to the service directory: refused.
     for (const arg of [`./sessions/${SESSION_ID}/file`, './sessions/fresh/file']) {
-      writeFileSync(join(dataDir, 'mcpl-servers.agent.json'), overlay(arg));
+      writeFileSync(join(dataDir, 'mcpl-servers.json'), heartbeat(arg));
       out = cli([relativeRecipe, '--admission-only', '--json'], { env });
       expect(out.status, out.stderr + out.stdout).toBe(1);
       expect(cliCheck(out, 'host-isolation')).toEqual({ name: 'host-isolation', ok: false, code: 'connector-protected-path' });
@@ -1186,27 +1202,25 @@ describe('bundle-memory preflight --admission-only: the Host admission on the Co
     }
   }, 120_000);
 
-  test('(names) on-disk names are not printed: connector keys on success, overlay keys, session entries', () => {
-    // An opted-in connector keyed q8zr (ids are [a-z][a-z0-9_]*), supplied by the overlay: printed only as a count on success.
-    runtimeRecipe(undefined, recipe => {
+  test('(names) on-disk names are not printed: connector keys on success and refused, session entries', () => {
+    // An opted-in connector keyed q8zr (ids are [a-z][a-z0-9_]*): printed only as a count on success.
+    const more = (id: string, toolPrefix: string) => (servers: Servers) => { servers[id] = { command: connectorCommand(id), args: [], toolPrefix }; };
+    runtimeRecipe(more('q8zr', 'qzr'), recipe => {
       (recipe.extensions['bundle-memory']!.config as { ordinaryConnectors: Record<string, unknown> }).ordinaryConnectors.q8zr = { kind: 'open' };
     });
-    writeFileSync(join(dataDir, 'mcpl-servers.agent.json'), JSON.stringify({
-      mcplServers: { q8zr: { command: connectorCommand('q8zr'), args: [], toolPrefix: 'qzr' } },
-    }));
     for (const { label, out, json, admissionOnly } of fourWays(['q8zr', 'example_zulip', 'telegram', 'shell'])) {
       expect(out.status, label).toBe(admissionOnly ? 0 : 1);
       if (json) expect(cliCheck(out, 'host-isolation'), label).toEqual({ name: 'host-isolation', ok: true, code: 'ok', facts: { connectors: 6 } });
     }
-    // An overlay key not opted in: refused, a count.
-    writeFileSync(join(dataDir, 'mcpl-servers.agent.json'), JSON.stringify({
-      mcplServers: { r8Wm: { command: connectorCommand('r8Wm'), args: [], toolPrefix: 'rwm' } },
-    }));
-    for (const { label, out, json } of fourWays(['r8Wm'])) {
+    // A key not opted in: refused, a count. A key of the agent's overlay isn't read, so it isn't printed either.
+    runtimeRecipe(more('r8Wm', 'rwm'));
+    writeFileSync(join(dataDir, 'mcpl-servers.agent.json'), JSON.stringify({ mcplServers: { t3Kd: { command: connectorCommand('t3Kd') } } }));
+    for (const { label, out, json } of fourWays(['r8Wm', 't3Kd'])) {
       expect(out.status, label).toBe(1);
       if (json) expect(cliCheck(out, 'host-isolation'), label).toEqual({ name: 'host-isolation', ok: false, code: 'connector-set', facts: { notOptedIn: 1 } });
     }
     rmSync(join(dataDir, 'mcpl-servers.agent.json'));
+    runtimeRecipe();
     // A dangling link several levels down, named f5Tx.
     const sub = join(dataDir, 'sessions', SESSION_ID, 'chronicle', 'sub');
     mkdirSync(sub, { recursive: true });
@@ -1276,8 +1290,7 @@ describe('bundle-memory preflight --admission-only: the Host admission on the Co
       expect(cliCheck(out, 'host-isolation')).toEqual({ name: 'host-isolation', ok: false, code: 'session-index-not-regular' });
     }, 60_000);
 
-    // The three files the start reads by path: the recipe, mcpl-servers.json and
-    // the agent overlay. Each is opened O_NOFOLLOW|O_NONBLOCK, its type checked
+    // The two files the check reads by path: the recipe and mcpl-servers.json. Each is opened O_NOFOLLOW|O_NONBLOCK, its type checked
     // on that descriptor and only a regular file read, from that descriptor.
     const EMPTY_SERVERS = JSON.stringify({ mcplServers: {} });
     /** A process that opens `path` for writing (blocking until a reader opens it) and writes `text` once. */
@@ -1290,7 +1303,6 @@ describe('bundle-memory preflight --admission-only: the Host admission on the Co
     const INPUTS = [
       { label: 'the recipe', check: 'recipe', code: 'recipe-not-regular', path: () => recipePath },
       { label: 'mcpl-servers.json', check: 'host-isolation', code: 'server-file-not-regular', path: () => join(dataDir, 'mcpl-servers.json') },
-      { label: 'the agent overlay', check: 'host-isolation', code: 'overlay-not-regular', path: () => join(dataDir, 'mcpl-servers.agent.json') },
     ] as const;
     for (const input of INPUTS) {
       /** The input's regular content for a control: the recipe itself, or a server file with no servers. */
@@ -1334,22 +1346,34 @@ describe('bundle-memory preflight --admission-only: the Host admission on the Co
       }, 60_000);
     }
 
+    test('the agent overlay: a FIFO without a writer, a directory and a symlink there neither block nor refuse the check', () => {
+      runtimeRecipe();
+      const path = join(dataDir, 'mcpl-servers.agent.json');
+      const real = join(tmpRoot, 'elsewhere-overlay.json');
+      writeFileSync(real, '{ not json');
+      for (const [label, make] of [['a FIFO', () => mkfifo(path)], ['a directory', () => mkdirSync(path)], ['a symlink', () => symlinkSync(real, path)]] as const) {
+        make();
+        const { out, elapsed } = bounded();
+        expect(out.status, label + out.stdout + out.stderr).toBe(0);
+        expect(elapsed, label).toBeLessThan(15_000);
+        expect(cliCheck(out, 'host-isolation'), label).toEqual({ name: 'host-isolation', ok: true, code: 'ok', facts: { connectors: 5 } });
+        rmSync(path, { recursive: true });
+      }
+    }, 60_000);
+
     test('absent optional files are no servers, as at start; an absent recipe is refused', () => {
       runtimeRecipe();
-      // Neither mcpl-servers.json nor the overlay exists (loadMcplServers / readAgentOverlayFile: absent is empty).
-      expect(existsSync(join(dataDir, 'mcpl-servers.json')) || existsSync(join(dataDir, 'mcpl-servers.agent.json'))).toBe(false);
+      // mcpl-servers.json doesn't exist (loadMcplServers: absent is empty).
+      expect(existsSync(join(dataDir, 'mcpl-servers.json'))).toBe(false);
       let run = bounded();
       expect(run.out.status, run.out.stdout + run.out.stderr).toBe(0);
-      // A named overlay that does not exist, also under a missing directory.
-      for (const named of ['missing-overlay.json', 'no-such-dir/overlay.json']) {
+      // A named overlay that does not exist, also under a missing directory, or that would block a reader.
+      mkfifo(join(dataDir, 'named-overlay.json'));
+      for (const named of ['missing-overlay.json', 'no-such-dir/overlay.json', 'named-overlay.json']) {
         run = bounded({ MCPL_AGENT_OVERLAY_FILE: named });
         expect(run.out.status, named + run.out.stdout + run.out.stderr).toBe(0);
+        expect(run.elapsed).toBeLessThan(15_000);
       }
-      // The named overlay is the one read: a FIFO there is refused.
-      mkfifo(join(dataDir, 'named-overlay.json'));
-      run = bounded({ MCPL_AGENT_OVERLAY_FILE: 'named-overlay.json' });
-      expect(run.elapsed).toBeLessThan(15_000);
-      expect(cliCheck(run.out, 'host-isolation')).toEqual({ name: 'host-isolation', ok: false, code: 'overlay-not-regular' });
       // The recipe is required.
       rmSync(recipePath);
       run = bounded();
@@ -1361,8 +1385,7 @@ describe('bundle-memory preflight --admission-only: the Host admission on the Co
       runtimeRecipe();
       mkfifo(join(dataDir, 'mcpl-servers.agent.json'));
       let run = await admission();
-      expect(run.hostIsolation?.code).toBe('overlay-not-regular');
-      rmSync(join(dataDir, 'mcpl-servers.agent.json'));
+      expect(run.hostIsolation?.code).toBe('ok');
       mkfifo(join(dataDir, 'mcpl-servers.json'));
       run = await admission();
       expect(run.hostIsolation?.code).toBe('server-file-not-regular');
@@ -1394,11 +1417,11 @@ describe('bundle-memory preflight --admission-only: the Host admission on the Co
     rmSync(join(dataDir, 'sessions', 'added'));
     out = cli([recipePath, '--admission-only', '--json'], { script, env: { HOOK_ACTION: 'recipe', HOOK_PATH: recipePath } });
     expect(cliCheck(out, 'host-isolation')).toEqual({ name: 'host-isolation', ok: false, code: 'recipe-changed' });
-    // A server file the check read as absent and then appears (the overlay alike).
+    // A server file the check read as absent and then appears; the agent's overlay may change at any time.
     runtimeRecipe(undefined, recipe => { recipe.extensions['bundle-memory']!.path = extEntry; });
-    for (const name of ['mcpl-servers.json', 'mcpl-servers.agent.json']) {
+    for (const [name, code] of [['mcpl-servers.json', 'server-files-changed'], ['mcpl-servers.agent.json', 'ok']] as const) {
       out = cli([recipePath, '--admission-only', '--json'], { script, env: { HOOK_ACTION: 'servers', HOOK_PATH: join(dataDir, name) } });
-      expect(cliCheck(out, 'host-isolation'), name).toEqual({ name: 'host-isolation', ok: false, code: 'server-files-changed' });
+      expect(cliCheck(out, 'host-isolation'), name).toMatchObject({ name: 'host-isolation', ok: code === 'ok', code });
       rmSync(join(dataDir, name));
     }
   }, 120_000);

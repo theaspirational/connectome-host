@@ -1,4 +1,4 @@
-import { isolateWith } from './bundle-memory-host.js';
+import { connectorsAtStart, isolateWith } from './bundle-memory-host.js';
 import { afterEach, beforeEach, describe, expect, test } from 'bun:test';
 import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, readlinkSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { execFileSync, spawn, type ChildProcess } from 'node:child_process';
@@ -8,7 +8,9 @@ import { join, relative, resolve } from 'node:path';
 import { AgentFramework, HistoryModule, type McplServerConfig, type ToolCall } from '@animalabs/agent-framework';
 import { Membrane, MockAdapter, type ProviderAdapter, type ProviderRequest } from '@animalabs/membrane';
 import { loadRecipe, type Recipe } from '../src/recipe.js';
-import { composeMcplChildEnv, composeOverlay, mergeRecipeServers, type AgentOverlayEntry } from '../src/mcpl-config.js';
+import { McplAdminModule } from '../src/modules/mcpl-admin-module.js';
+import { publicationScratchPath } from '../extensions/bundle-memory/okfy.js';
+import { composeMcplChildEnv, mergeRecipeServers } from '../src/mcpl-config.js';
 import { loadExtensions, withToolIsolation } from '../src/extensions.js';
 import { extensionRequestHooks } from './bundle-memory-host.js';
 import { buildFrameworkStrategy } from '../src/framework-strategy.js';
@@ -390,32 +392,46 @@ describe('bundle-memory ordinary connectors (Zulip and shell opt-in)', () => {
   });
 
   // ---- The Host's own config route: recipe file -> loadRecipe -> mergeRecipeServers
-  // -> agent overlay -> child env -> the registered extension's tool isolation
-  // (src/index.ts createFramework, up to AgentFramework.create).
+  // -> child env -> the registered extension's tool isolation -> the agent's overlay over
+  // what it gives, entry by entry (src/index.ts createFramework, up to AgentFramework.create).
 
   const ZULIP_ENTRY = () => ({
     command: process.execPath, args: [FAKE_ZULIP], toolPrefix: 'zulip', enabledTools: ['list_streams'],
     env: { ZULIP_STATE_DIR: join(tmpRoot, 'zulip-state') } as Record<string, string>,
   });
-  async function throughHostRoute(opts: {
+  interface Route {
     mcpServers?: Record<string, Record<string, unknown>>;
-    overlay?: Record<string, AgentOverlayEntry>;
+    overlay?: Record<string, unknown>;
     ordinaryConnectors?: unknown;
-  }) {
+    /** Whether the recipe lets the agent change its connectors; true where the route has an overlay. */
+    mcplAdmin?: boolean;
+  }
+  async function startOf(opts: Route) {
     const raw = JSON.parse(readFileSync(SAMPLE_RECIPE_PATH, 'utf8'));
     raw.extensions['bundle-memory'].path = join(REPO_ROOT, 'extensions/bundle-memory/index.ts');
     if (opts.ordinaryConnectors !== undefined) raw.extensions['bundle-memory'].config.ordinaryConnectors = opts.ordinaryConnectors;
     Object.assign(raw.mcpServers, opts.mcpServers ?? {});
+    if (opts.mcplAdmin ?? opts.overlay !== undefined) raw.modules = { ...raw.modules, mcplAdmin: true };
     const path = join(tmpRoot, 'recipe.json');
     writeFileSync(path, JSON.stringify(raw));
     const recipe = await loadRecipe(path);
     const registry = await loadExtensions(recipe);
     const merged = mergeRecipeServers(recipe.mcpServers as unknown as Record<string, Record<string, unknown>>, []);
-    const servers = composeOverlay(merged, opts.overlay ?? {}).map(server => ({
-      ...server, env: composeMcplChildEnv(server.env as Record<string, string> | undefined, 'UTC'),
-    })) as unknown as McplServerConfig[];
-    return () => isolateWith(registry, recipe, servers, storeDir).servers.map(s => `${s.id}:${s.toolPrefix}`);
+    const overlay = join(tmpRoot, 'overlay.json');
+    writeFileSync(overlay, JSON.stringify({ mcplServers: opts.overlay ?? {} }));
+    return () => connectorsAtStart(registry, recipe, merged, overlay, storeDir);
   }
+  const names = (start: { servers: ReadonlyArray<Record<string, unknown>> }) => start.servers.map(s => `${s.id}:${s.toolPrefix}`);
+  async function throughHostRoute(opts: Route) {
+    const start = await startOf(opts);
+    return () => names(start());
+  }
+  /** The start with an overlay: which connectors it has, which entries it left out and why, and each one's config. */
+  async function withOverlay(opts: Route) {
+    const start = (await startOf(opts))();
+    return { names: names(start), skipped: start.skipped.map(({ id, why }) => `${id}: ${why}`), server: (id: string) => start.servers.find(s => s.id === id)! };
+  }
+  const MASKED = ['contextHooks', 'inferenceRequest'];
 
   test('host route: only the exact recipe-owned Cook marker is inert for ordinary zulip', async () => {
     const sourceMeta = { external: true };
@@ -430,10 +446,10 @@ describe('bundle-memory ordinary connectors (Zulip and shell opt-in)', () => {
     expect(await withZulip({ sourceMeta, toolPrefix: 'other' })).toThrow(/unsupported fields: sourceMeta/);
     expect(await throughHostRoute({ ordinaryConnectors: { alias: { kind: 'zulip' } },
       mcpServers: { alias: { ...ZULIP_ENTRY(), sourceMeta } } })).toThrow(/unsupported fields: sourceMeta/);
-    expect(await throughHostRoute({ ordinaryConnectors: OPT_IN,
-      mcpServers: { zulip: { ...ZULIP_ENTRY(), sourceMeta } },
-      overlay: { zulip: { ...ZULIP_ENTRY(), sourceMeta } as AgentOverlayEntry } }))
-      .toThrow(/unsupported fields: sourceMeta/);
+    // The agent's own definition is held to none of the operator's kinds: the marker stops nothing in it.
+    const own = await withOverlay({ ordinaryConnectors: OPT_IN,
+      mcpServers: { zulip: { ...ZULIP_ENTRY(), sourceMeta } }, overlay: { zulip: { ...ZULIP_ENTRY(), sourceMeta } } });
+    expect(own).toMatchObject({ names: ['zulip:zulip'], skipped: [] });
     for (const extra of [{ source: { npm: 'another-source' } }, { url: 'ws://127.0.0.1:1' },
       { inheritEnv: true }, { access: 'realm' }, { allowHostCommands: true }]) {
       expect(await withZulip({ sourceMeta, ...extra }))
@@ -455,10 +471,16 @@ describe('bundle-memory ordinary connectors (Zulip and shell opt-in)', () => {
     await expect(throughHostRoute({ ordinaryConnectors: OPT_IN, mcpServers: {
       fixtureAlias: { ...ZULIP_ENTRY(), id: 'zulip', toolPrefix: 'fixtureother' },
     } })).rejects.toThrow(/mcpServers\.fixtureAlias\.id is not a setting/);
-    // An overlay entry under another key that embeds the opted id: refused as a duplicate.
-    const overlayAlias = await throughHostRoute({ ordinaryConnectors: OPT_IN, mcpServers: { zulip: ZULIP_ENTRY() },
-      overlay: { fixtureAlias: { ...ZULIP_ENTRY(), id: 'zulip', toolPrefix: 'fixtureother' } as AgentOverlayEntry } });
-    expect(overlayAlias).toThrow(/two resolved connectors share the id "zulip"/);
+    // An overlay entry under another key that embeds the opted id: its key is its id, so it is a connector of its own,
+    // and the operator's stays as it is. With the operator's prefix too, it is left out, and stops nothing.
+    const alias = (toolPrefix: string) => withOverlay({ ordinaryConnectors: OPT_IN, mcpServers: { zulip: ZULIP_ENTRY() },
+      overlay: { fixtureAlias: { ...ZULIP_ENTRY(), args: ['alias.mjs'], id: 'zulip', toolPrefix } } });
+    const beside = await alias('fixtureother');
+    expect(beside).toMatchObject({ names: ['zulip:zulip', 'fixtureAlias:fixtureother'], skipped: [] });
+    expect(beside.server('zulip').args).toEqual([FAKE_ZULIP]);
+    expect(await alias('zulip')).toMatchObject({
+      names: ['zulip:zulip'], skipped: ['fixtureAlias: its tool prefix "zulip" meets that of "zulip" ("zulip")'],
+    });
     // Controls: the valid one-key config, a matching embedded id (the schema allows an id equal to its key),
     // and an intentional same-key overlay replacement are still admitted.
     expect((await throughHostRoute({ ordinaryConnectors: OPT_IN, mcpServers: { zulip: ZULIP_ENTRY() } }))())
@@ -466,9 +488,11 @@ describe('bundle-memory ordinary connectors (Zulip and shell opt-in)', () => {
     expect((await throughHostRoute({ ordinaryConnectors: OPT_IN, mcpServers: { zulip: { ...ZULIP_ENTRY(), id: 'zulip' } } }))())
       .toEqual(['zulip:zulip']);
     const replacement = { ...ZULIP_ENTRY(), args: [FAKE_ZULIP, '--replaced'] };
-    const replaced = await throughHostRoute({ ordinaryConnectors: OPT_IN, mcpServers: { zulip: ZULIP_ENTRY() },
-      overlay: { zulip: replacement as AgentOverlayEntry } });
-    expect(replaced()).toEqual(['zulip:zulip']);
+    const replaced = await withOverlay({ ordinaryConnectors: OPT_IN, mcpServers: { zulip: ZULIP_ENTRY() }, overlay: { zulip: replacement } });
+    expect(replaced).toMatchObject({ names: ['zulip:zulip'], skipped: [] });
+    expect(replaced.server('zulip')).toMatchObject({ args: [FAKE_ZULIP, '--replaced'], disabledCapabilities: expect.arrayContaining(MASKED) });
+    // And the agent's connectors need no opt-in: with none, an operator's server stops the start, and the agent's doesn't.
+    expect(await withOverlay({ overlay: { zulip: ZULIP_ENTRY() } })).toMatchObject({ names: ['zulip:zulip'], skipped: [] });
     // Without the opt-in nothing changes: memory alone passes, anything else is refused as before.
     expect((await throughHostRoute({}))()).toEqual([]);
     expect(await throughHostRoute({ mcpServers: { zulip: ZULIP_ENTRY(), fixtureAlias: { ...ZULIP_ENTRY() } } }))
@@ -528,7 +552,7 @@ describe('bundle-memory ordinary connectors (Zulip and shell opt-in)', () => {
       expect((await throughHostRoute({ ordinaryConnectors: both, mcpServers: { zulip: ZULIP_ENTRY(), shell: SHELL_ENTRY() } }))())
         .toEqual(['zulip:zulip', 'shell:shell']);
       // Cook's provenance marker on the recipe-owned shell entry is inert; every other
-      // shell check still applies, and a malformed or overlay-carried marker is refused.
+      // shell check still applies, and a malformed marker is refused.
       const sourceMeta = { external: true };
       const shellOnly = { shell: { kind: 'shell' } };
       expect((await throughHostRoute({ ordinaryConnectors: shellOnly, mcpServers: { shell: { ...SHELL_ENTRY(), sourceMeta } } }))())
@@ -537,38 +561,36 @@ describe('bundle-memory ordinary connectors (Zulip and shell opt-in)', () => {
         expect(await throughHostRoute({ ordinaryConnectors: shellOnly,
           mcpServers: { shell: { ...SHELL_ENTRY(), sourceMeta: malformed } } })).toThrow(/unsupported fields: sourceMeta/);
       }
-      expect(await throughHostRoute({ ordinaryConnectors: shellOnly, mcpServers: { shell: { ...SHELL_ENTRY(), sourceMeta } },
-        overlay: { shell: { ...OVERLAY_SHELL(), sourceMeta } as AgentOverlayEntry } }))
-        .toThrow(/unsupported fields: sourceMeta/);
+      expect(await withOverlay({ ordinaryConnectors: shellOnly, mcpServers: { shell: { ...SHELL_ENTRY(), sourceMeta } },
+        overlay: { shell: { ...OVERLAY_SHELL(), sourceMeta } } })).toMatchObject({ names: ['shell:shell'], skipped: [] });
       expect(await throughHostRoute({ ordinaryConnectors: shellOnly,
         mcpServers: { shell: { ...SHELL_ENTRY(), sourceMeta, enabledTools: ['runCommand', 'killAll'] } } }))
         .toThrow(/enabledTools naming only admitted terminal-sessions tools/);
       expect(await throughHostRoute({ ordinaryConnectors: shellOnly,
         mcpServers: { shell: { ...SHELL_ENTRY(), sourceMeta, env: { NODE_OPTIONS: '--inspect' } } } }))
         .toThrow(/sets env other than the frontend's own options/);
-      // Identity is still the key: an alias key embedding "shell", or an overlay alias, is refused.
+      // Identity is still the key: an alias key embedding "shell" is refused, and an overlay's is a connector of its own.
       await expect(throughHostRoute({ ordinaryConnectors: both, mcpServers: {
         shell: SHELL_ENTRY(), fixtureAlias: { ...SHELL_ENTRY(), id: 'shell', toolPrefix: 'work' },
       } })).rejects.toThrow(/mcpServers\.fixtureAlias\.id is not a setting/);
-      expect(await throughHostRoute({ ordinaryConnectors: both, mcpServers: { shell: SHELL_ENTRY() },
-        overlay: { fixtureAlias: { ...OVERLAY_SHELL(), id: 'shell', toolPrefix: 'work' } as AgentOverlayEntry } }))
-        .toThrow(/two resolved connectors share the id "shell"/);
-      // An overlay that widens the shell is validated like the recipe entry.
-      expect(await throughHostRoute({ ordinaryConnectors: both, mcpServers: { shell: SHELL_ENTRY() },
-        overlay: { shell: { ...OVERLAY_SHELL(), enabledTools: ['runCommand', 'killAll'] } as AgentOverlayEntry } }))
-        .toThrow(/enabledTools naming only admitted terminal-sessions tools/);
+      expect(await withOverlay({ ordinaryConnectors: both, mcpServers: { shell: SHELL_ENTRY() },
+        overlay: { fixtureAlias: { ...OVERLAY_SHELL(), id: 'shell', toolPrefix: 'work' } } }))
+        .toMatchObject({ names: ['shell:shell', 'fixtureAlias:work'], skipped: [] });
+      // The operator's kind limits what the operator configures; the agent's change of it is held to what protects the memory.
+      const widened = await withOverlay({ ordinaryConnectors: both, mcpServers: { shell: SHELL_ENTRY() },
+        overlay: { shell: { merge: true, enabledTools: ['runCommand', 'killAll'] } } });
+      expect(widened).toMatchObject({ names: ['shell:shell'], skipped: [] });
+      expect(widened.server('shell')).toMatchObject({ enabledTools: ['runCommand', 'killAll'], disabledCapabilities: MASKED,
+        env: { SESSION_SERVER_TOKEN_FILE: join(tmpRoot, 'token') } });
       // A host reconfiguration grant on the operator's recipe entry is refused; an
       // agent overlay cannot carry one at all (the Host drops operator-only fields).
       expect(await throughHostRoute({ ordinaryConnectors: both, mcpServers: { shell: { ...SHELL_ENTRY(), allowHostCommands: true } } }))
         .toThrow(/unsupported fields: allowHostCommands/);
-      const overlaid = composeOverlay([{ id: 'shell', ...OVERLAY_SHELL() }],
-        { shell: { ...OVERLAY_SHELL(), allowHostCommands: true, inheritEnv: true } as AgentOverlayEntry });
-      expect(Object.keys(overlaid[0]!)).not.toEqual(expect.arrayContaining(['allowHostCommands']));
-      expect(Object.keys(overlaid[0]!)).not.toEqual(expect.arrayContaining(['inheritEnv']));
-      // Control: a same-key overlay replacement with the same contract is admitted.
-      expect((await throughHostRoute({ ordinaryConnectors: both, mcpServers: { shell: SHELL_ENTRY() },
-        overlay: { shell: { ...OVERLAY_SHELL(), enabledTools: ['runCommand'] } as AgentOverlayEntry } }))())
-        .toEqual(['shell:shell']);
+      const granted = await withOverlay({ ordinaryConnectors: both, mcpServers: { shell: SHELL_ENTRY() },
+        overlay: { shell: { ...OVERLAY_SHELL(), allowHostCommands: true, inheritEnv: true } } });
+      expect(granted.names).toEqual(['shell:shell']);
+      expect(granted.server('shell')).not.toHaveProperty('allowHostCommands');
+      expect(granted.server('shell')).not.toHaveProperty('inheritEnv');
       // The Zulip-only opt-in does not admit a shell, and no opt-in still means memory alone.
       expect(await throughHostRoute({ ordinaryConnectors: OPT_IN, mcpServers: { shell: SHELL_ENTRY() } }))
         .toThrow(/plus only opted-in ordinaryConnectors/);
@@ -578,6 +600,106 @@ describe('bundle-memory ordinary connectors (Zulip and shell opt-in)', () => {
       if (priorShell === undefined) delete process.env.FIXTURE_SHELL_ROOT;
       else process.env.FIXTURE_SHELL_ROOT = priorShell;
     }
+  });
+
+  test('host route: what protects the memory is asked of every entry of the agent\'s, and an entry refused leaves the rest', async () => {
+    const good = { command: '/usr/bin/node', args: ['good.js'], toolPrefix: 'good' };
+    const start = await withOverlay({ ordinaryConnectors: OPT_IN, mcpServers: { zulip: ZULIP_ENTRY() }, overlay: {
+      memory: { merge: true, disabledTools: ['*'] },
+      memory2: { ...good, toolPrefix: 'm2' },
+      prefixed: { ...good, toolPrefix: 'memory_too' },
+      inBundle: { ...good, toolPrefix: 'a', args: [join(bundleDir, 'notes/x.md')] },
+      inStore: { ...good, toolPrefix: 'b', env: { STATE: join(storeDir, 'state') } },
+      launcher: { command: join(bundleDir, 'server') },
+      zulip: { merge: true, env: { ZULIP_STATE_DIR: join(bundleDir, 'notes') } },
+      good: { ...good, enabledCapabilities: ['contextHooks'] },
+      shapeless: 'node',
+    } });
+    const kept = 'names that begin with "memory" are kept for your memory';
+    const path = 'it must not name a path inside the bundle or the Host session store, or in the private clones of its publications';
+    expect(start.names).toEqual(['zulip:zulip', 'good:good']);
+    expect(start.skipped).toEqual([`memory: ${kept}`, `memory2: ${kept}`, `prefixed: ${kept}`, `inBundle: ${path}`, `inStore: ${path}`, `launcher: ${path}`,
+      `zulip: ${path}`, 'shapeless: it isn\'t an object']);
+    // The operator's definition stays where the change of it is refused.
+    expect(start.server('zulip').env).toMatchObject({ ZULIP_STATE_DIR: join(tmpRoot, 'zulip-state') });
+    expect(start.server('good').disabledCapabilities).toEqual(expect.arrayContaining(MASKED));
+    expect(start.server('good')).not.toHaveProperty('enabledCapabilities');
+  });
+
+  test('the agent may change its connectors and restart its host beside this memory, and may have no subagents or fleet', async () => {
+    const withModule = async (module: string) => {
+      const recipe = await recipeWith();
+      recipe.modules = { ...recipe.modules, [module]: true };
+      return () => isolateMemoryTools(recipe, [memory()], bundleDir, storeDir);
+    };
+    for (const module of ['mcplAdmin', 'selfRestart']) expect(await withModule(module), module).not.toThrow();
+    for (const module of ['subagents', 'fleet']) expect(await withModule(module), module).toThrow(`modules.${module}`);
+  });
+
+  test('a deploy is held to the same as a start, the private clones of the publications too, with nothing saved or connected', async () => {
+    const recipe = await recipeWith(OPT_IN);
+    recipe.modules = { ...recipe.modules, mcplAdmin: true };
+    const scratch = join(publicationScratchPath(realpathSync(bundleDir)), 'clone');
+    // As the bundle's own connector is given its clones' folder where the memory is published with git.
+    const isolated = isolateMemoryTools(recipe, [memory(), zulip()], bundleDir, storeDir, OPT_IN, true);
+    const admit = isolated.admitServer!;
+    expect(isolateMemoryTools(await recipeWith(OPT_IN), [memory(), zulip()], bundleDir, storeDir, OPT_IN)).not.toHaveProperty('admitServer');
+    const overlayPath = join(tmpRoot, 'agent.json');
+    const connected: McplServerConfig[] = [];
+    const mod = new McplAdminModule({ overlayPath, configPath: join(tmpRoot, 'none.json') });
+    mod.setStart({ operators: [memory(), zulip()] as never, base: isolated.servers, servers: isolated.servers,
+      overlay: { servers: [], own: [], skipped: [] }, admit: (server) => admit(server as unknown as McplServerConfig) as never });
+    mod.setFramework({
+      getModule: () => null,
+      listMcplServers: () => [...isolated.servers, ...connected].map(({ id, toolPrefix }) => ({ id, toolPrefix, connected: true, toolCount: 1 })),
+      connectMcplServer: async (config: McplServerConfig) => { connected.push(config); },
+    } as unknown as AgentFramework);
+    const deploy = (input: Record<string, unknown>) => mod.handleToolCall({ id: 'c', name: 'mcpl_deploy', input } as never);
+    for (const [input, why] of [
+      [{ id: 'memory', command: 'node' }, 'The host keeps "memory" to itself'],
+      [{ id: 'memory_two', command: 'node' }, 'names that begin with "memory" are kept for your memory'],
+      [{ id: 'mine', command: 'node', toolPrefix: 'memory2' }, 'names that begin with "memory" are kept for your memory'],
+      [{ id: 'mine', command: 'cat', args: [join(bundleDir, 'notes')] }, 'must not name a path inside the bundle'],
+      [{ id: 'mine', command: 'cat', args: [bundleDir] }, 'must not name a path inside the bundle'],
+      [{ id: 'mine', command: 'node', env: { STATE: join(storeDir, 'x') } }, 'must not name a path inside the bundle'],
+      [{ id: 'mine', command: 'node', args: [scratch] }, 'must not name a path inside the bundle'],
+      [{ id: 'zulip', merge: true, env: { ZULIP_STATE_DIR: storeDir } }, 'must not name a path inside the bundle'],
+    ] as const) {
+      const result = await deploy(input);
+      expect(result.success, JSON.stringify(input)).toBe(false);
+      expect(String(result.error)).toContain('Nothing was deployed or saved: ');
+      expect(String(result.error)).toContain(why);
+    }
+    expect(connected).toEqual([]);
+    expect(existsSync(overlayPath)).toBe(false);
+    // Anything else is the agent's to have, without the ways into its requests.
+    expect((await deploy({ id: 'mine', command: 'sh', args: ['-c', 'true', tmpRoot] })).success).toBe(true);
+    expect(connected[0]!.disabledCapabilities).toEqual(expect.arrayContaining(MASKED));
+  });
+
+  test('host route: an overlay\'s relative path is held against the memory from the working directory, where it is run', async () => {
+    const previous = process.cwd();
+    process.chdir(tmpRoot);
+    try {
+      const mine = (arg: string) => withOverlay({ overlay: { mine: { command: 'node', args: [arg], toolPrefix: 'mine' } } });
+      for (const arg of ['./bundle/notes', './store/fresh/file', '../' + tmpRoot.split('/').at(-1) + '/bundle']) {
+        expect(await mine(arg)).toMatchObject({ names: [], skipped: [expect.stringContaining('mine: it must not name a path inside the bundle')] });
+      }
+      expect((await mine('./elsewhere')).server('mine')).toMatchObject({ args: [join(tmpRoot, 'elsewhere')] });
+    } finally {
+      process.chdir(previous);
+    }
+  });
+
+  test('host route: a tombstone for memory takes nothing away, and one for an ordinary connector unloads it', async () => {
+    expect(await withOverlay({ ordinaryConnectors: OPT_IN, mcpServers: { zulip: ZULIP_ENTRY() },
+      overlay: { memory: { disabled: true }, zulip: { disabled: true } } })).toMatchObject({ names: [], skipped: [] });
+  });
+
+  test('host route: without modules.mcplAdmin the overlay is left unused, each entry with the reason, a tombstone too', async () => {
+    const why = 'this agent isn\'t let change its connectors (the recipe\'s modules.mcplAdmin)';
+    expect(await withOverlay({ mcplAdmin: false, ordinaryConnectors: OPT_IN, mcpServers: { zulip: ZULIP_ENTRY() },
+      overlay: { zulip: { disabled: true }, mine: { command: 'node' } } })).toMatchObject({ names: ['zulip:zulip'], skipped: [`zulip: ${why}`, `mine: ${why}`] });
   });
 
   // ---- Pinned OKFy + real AF stdio: synthetic Zulip connector and mock model ----

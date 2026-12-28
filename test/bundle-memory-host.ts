@@ -25,6 +25,7 @@ import {
 } from '../src/extensions.js';
 import { register } from '../extensions/bundle-memory/index.js';
 import type { ExtensionApi as ExtensionApiCopy } from '../extensions/bundle-memory/host-api.js';
+import { composeMcplChildEnv, overlayAtStart, type OverlayAtStart } from '../src/mcpl-config.js';
 import { extensionRecipeFault } from '../src/extension-recipe-check.js';
 import { loadRecipeDetailed, loadSavedRecipeDetailed, type Recipe } from '../src/recipe.js';
 import {
@@ -93,6 +94,24 @@ export function isolateWith(registry: ExtensionRegistry, ...args: [Recipe, McplS
   const result = isolateTools(registry, ...args);
   if (!result) throw new Error('the extensions registered no tool isolation');
   return result;
+}
+
+/**
+ * A start's connectors, as src/index.ts makes them: the isolation of the operator's servers alone, then the agent's
+ * overlay file over what it gives, entry by entry through the isolation's admitServer.
+ */
+export function connectorsAtStart(
+  registry: ExtensionRegistry, recipe: Recipe, operator: ReadonlyArray<{ id: string } & Record<string, unknown>>,
+  overlayPath: string, storePath: string, taken: Iterable<string> = [],
+): OverlayAtStart {
+  const asConnected = (server: { id: string } & Record<string, unknown>) =>
+    ({ ...server, env: composeMcplChildEnv(server.env as Record<string, string> | undefined, 'UTC') });
+  const isolated = isolateWith(registry, recipe, operator.map(asConnected) as unknown as McplServerConfig[], storePath);
+  const { admitServer } = isolated;
+  return overlayAtStart({
+    operator, overlayPath, taken, base: isolated.servers as never,
+    admit: admitServer ? (server) => admitServer(asConnected(server) as unknown as McplServerConfig) as never : null,
+  });
 }
 
 /**

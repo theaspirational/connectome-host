@@ -16,6 +16,7 @@ import {
   overlayEntryProblem,
   overlayEntryReplaces,
   overlayEntryTombstones,
+  overlayAtStart,
   overlayWarnings,
   hostVariableReferences,
   loadMcplServers,
@@ -624,7 +625,7 @@ describe('what an overlay replacement lacks of the operator definition', () => {
     });
   });
 
-  test("a file that isn't JSON, or whose root is null, stops the boot with an error naming it, never quoting it, as on main", () => {
+  test("a file that isn't JSON, or whose root is null, leaves the start with the operator's servers and a line naming it, never quoting it", () => {
     withTmp((dir) => {
       const path = join(dir, 'mcpl-servers.agent.json');
       for (const [text, says] of [
@@ -633,12 +634,11 @@ describe('what an overlay replacement lacks of the operator definition', () => {
       ] as const) {
         writeFileSync(path, text);
         expect(() => readAgentOverlay(path)).toThrow(`the agent overlay ${path} ${says}`);
-        expect(() => applyAgentOverlay([shell], path)).toThrow(says);
-        expect(() => overlayWarnings([shell], path)).toThrow(says);
-        try { readAgentOverlay(path); } catch (error) {
-          expect(String(error)).not.toContain('s3cret');
-          expect(String(error)).toContain('moving it aside would load every server the agent unloaded');
-        }
+        const line = `[mcpl] the agent overlay ${path} ${says}: a start then loads the operator's servers alone`;
+        expect(overlayWarnings([shell], path)).toEqual([line]);
+        expect(overlayAtStart({ operator: [shell], base: [shell], overlayPath: path, admit: (server) => server }))
+          .toEqual({ servers: [shell], own: [], skipped: [], unused: `${path} ${says}` });
+        try { readAgentOverlay(path); } catch (error) { expect(String(error)).not.toContain('s3cret'); }
       }
       writeFileSync(path, '{"mcplServers": null}');
       expect(readAgentOverlay(path)).toEqual({});
@@ -690,7 +690,7 @@ describe('what an overlay replacement lacks of the operator definition', () => {
     });
   });
 
-  test('the overlay is written in place, keeping its mode and a symlink to it', () => {
+  test('a save keeps the overlay\'s mode and a symlink to it, and leaves nothing beside it', () => {
     withTmp((dir) => {
       const path = join(dir, 'mcpl-servers.agent.json');
       saveAgentOverlay(path, { shell: { disabled: true } });

@@ -755,7 +755,7 @@ describe('Bundle Memory Pilot — Connectome-host worktree slice', () => {
     }
   }, 120000);
 
-  test.skipIf(!process.env.OKFY_PIN)('incompatible resolved configuration fails before starting connectors', async () => {
+  test.skipIf(!process.env.OKFY_PIN)('incompatible resolved configuration fails before starting connectors, and an overlay entry is left out before it is started', async () => {
     provision();
     const recipe = await loadRecipe(SAMPLE_RECIPE_PATH);
     const servers = resolvedServers(recipe);
@@ -763,7 +763,11 @@ describe('Bundle Memory Pilot — Connectome-host worktree slice', () => {
       servers, bundleDir, storeDir)).not.toThrow();
     expect(() => isolateMemoryTools({ ...recipe, modules: { ...recipe.modules, heartbeat: { statePath: bundleDir } } },
       servers, bundleDir, storeDir)).toThrow(/pilot configuration/);
-    for (const key of ['mcplAdmin', 'subagents', 'fleet']) {
+    // The agent's own connectors pass through admitServer, and a restart of its own host is its to ask for.
+    for (const key of ['mcplAdmin', 'selfRestart']) {
+      expect(() => isolateMemoryTools({ ...recipe, modules: { ...recipe.modules, [key]: true } }, servers, bundleDir, storeDir)).not.toThrow();
+    }
+    for (const key of ['subagents', 'fleet']) {
       expect(() => isolateMemoryTools({ ...recipe, modules: { ...recipe.modules, [key]: true } },
         servers, bundleDir, storeDir)).toThrow(/pilot configuration/);
     }
@@ -771,21 +775,29 @@ describe('Bundle Memory Pilot — Connectome-host worktree slice', () => {
       expect(() => isolateMemoryTools({ ...recipe, ...options }, servers, bundleDir, storeDir)).toThrow(/pilot configuration/);
     }
     expect(() => isolateMemoryTools(recipe, servers, bundleDir, join(bundleDir, 'state'))).toThrow(/must not overlap/);
-    // Boot actual Host with a resolved second connector from the agent overlay,
-    // not just a raw recipe check. The alias must not even be launched.
+    // Boot actual Host with a second connector from the agent overlay, not just a raw recipe check: the alias, which
+    // names the memory, must not even be launched, and the start goes on without it, saying why. The recipe doesn't let
+    // this agent change its connectors; one that does is told what the alias does wrong.
     const overlay = join(tmpRoot, 'overlay.json');
     const attempted = join(tmpRoot, 'spawned');
     const command = join(tmpRoot, 'alias');
     writeFileSync(command, `#!/bin/sh\ntouch "${attempted}"\n`, { mode: 0o700 });
     writeFileSync(overlay, JSON.stringify({ mcplServers:{ alias:{ command, args:['serve', bundleDir] } } }));
-    const run = spawnSync(process.execPath, [join(REPO_ROOT,'src/index.ts'), SAMPLE_RECIPE_PATH], {
-      cwd:tmpRoot, input:'must not reach mock adapter\n', timeout:60000, encoding:'utf8',
-      env:{...process.env, DATA_DIR:join(tmpRoot, 'host-data'), MCPL_AGENT_OVERLAY_FILE:overlay},
-    });
-    expect(run.status).not.toBe(0);
-    expect(run.stderr).toContain('requires exactly one resolved connector');
-    expect(existsSync(attempted)).toBe(false);
-    expect(run.stdout).not.toContain('Synthetic host turn complete.');
+    const letting = JSON.parse(readFileSync(SAMPLE_RECIPE_PATH, 'utf8'));
+    letting.modules.mcplAdmin = true;
+    letting.extensions['bundle-memory'].path = join(REPO_ROOT, 'extensions/bundle-memory/index.ts');
+    const lettingPath = join(tmpRoot, 'letting.json');
+    writeFileSync(lettingPath, JSON.stringify(letting));
+    for (const [recipePath, why] of [[SAMPLE_RECIPE_PATH, 'this agent isn\'t let change its connectors'], [lettingPath, 'it must not name a path inside the bundle']] as const) {
+      const run = spawnSync(process.execPath, [join(REPO_ROOT,'src/index.ts'), recipePath], {
+        cwd:tmpRoot, input:'reaches the mock adapter\n', timeout:60000, encoding:'utf8',
+        env:{...process.env, DATA_DIR:join(tmpRoot, 'host-data'), MCPL_AGENT_OVERLAY_FILE:overlay},
+      });
+      expect(run.status, run.stderr).toBe(0);
+      expect(run.stderr).toContain(`[mcpl] server "alias": the agent overlay (${overlay}) entry isn't used: ${why}`);
+      expect(existsSync(attempted)).toBe(false);
+      expect(run.stdout).toContain('Synthetic host turn complete.');
+    }
   }, 120000);
 
   test('direct OKFy lane: normal confirmed write credits; simulated lost note receipt halts ticks/rollover with one bounded payload-free notice', async () => {
