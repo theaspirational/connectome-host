@@ -157,8 +157,8 @@ export class McplAdminModule implements Module {
   private timeZone: string;
   private settleMs: number;
   private atStart: McplStart | null = null;
-  /** The configuration each server last connected with in this process. */
-  private readonly working = new Map<string, McplServerConfig>();
+  /** The configuration the framework holds for each server, that of its last connect: while the server is connected, the one that works. */
+  private readonly held = new Map<string, McplServerConfig>();
   private ctx: ModuleContext | null = null;
   private startNote: string | undefined;
 
@@ -169,13 +169,16 @@ export class McplAdminModule implements Module {
     this.settleMs = config?.settleMs ?? 2_000;
   }
 
+  /** Settles once `fallBackAtStart` has looked at each connector of the agent's. */
+  fellBack: Promise<void> = Promise.resolve();
+
   /** What the start made of the connectors, before the framework is created. */
   setStart(start: McplStart): void {
     this.atStart = start;
     if (start.overlayPath !== undefined) this.overlayPath = start.overlayPath;
     this.setOperatorServers(start.operators);
-    this.working.clear();
-    for (const server of start.servers) this.working.set(server.id, server);
+    this.held.clear();
+    for (const server of start.servers) this.held.set(server.id, server);
     const { unused, skipped } = start.overlay;
     const lines = unused !== undefined
       ? [`${capital(unused)}, so none of your changes to connectors is in use, and the operator's connectors run. ${OVERLAY_REPAIR}`]
@@ -198,7 +201,7 @@ export class McplAdminModule implements Module {
       await this.forServer({ id }, async () => {
         const framework = this.framework;
         // Its entry can be another by now, since the agent can deploy at once.
-        if (!framework || this.working.get(id) !== start.servers.find((server) => server.id === id)) return ok('');
+        if (!framework || this.held.get(id) !== start.servers.find((server) => server.id === id)) return ok('');
         const status = await this.settled(framework, id);
         // A server that goes away because the host stops hasn't failed.
         if (framework.stopping || !status || status.connected || status.retrying || status.closedTab) return ok('');
@@ -213,8 +216,8 @@ export class McplAdminModule implements Module {
         }
         let result: string;
         try {
+          this.held.set(id, operators);
           await framework.restartMcplServer(id, operators);
-          this.working.set(id, operators);
           result = 'It runs with the operator\'s definition now.';
         } catch (error) {
           result = `The operator's definition doesn't connect either: ${sentence(reasonText(error))}`;
@@ -623,7 +626,7 @@ export class McplAdminModule implements Module {
 
   /** What a deploy with `merge` can change of the server as it runs. A value of env can be a secret; a folder's path isn't. */
   private changeable(id: string): string {
-    const config = this.working.get(id);
+    const config = this.held.get(id);
     if (!config) return '';
     const isFolder = (value: string): boolean => { try { return value.startsWith('/') && statSync(value).isDirectory(); } catch { return false; } };
     const env = Object.entries(config.env ?? {}).sort(([a], [b]) => a < b ? -1 : 1)
@@ -843,7 +846,7 @@ export class McplAdminModule implements Module {
     else overlay[id] = entry;
     const before = framework.listMcplServers().find(s => s.id === id);
     const alreadyLoaded = before !== undefined;
-    const lastWorking = before?.connected ? this.working.get(id) : undefined;
+    const lastWorking = before?.connected ? this.held.get(id) : undefined;
     // An empty value isn't an instruction: some models' tool calls carry one for every field that they leave out.
     const empty = merge ? Object.keys(input).filter((k) => !['id', 'merge', 'reset'].includes(k) && given(input[k]) && !named.has(k)) : [];
     const emptyNote = empty.length === 0 ? '' : ` Left as ${empty.length === 1 ? 'it was, since it came' : 'they were, since they came'} empty: ${empty.join(', ')}; ` +
@@ -867,6 +870,8 @@ export class McplAdminModule implements Module {
 
     const note = emptyNote + this.overlayNote(id, overlay, true) + asideNote;
     let failure: string | undefined;
+    // Also where it doesn't connect now: it can later, by a restart or by its own retries.
+    this.held.set(id, config);
     try {
       if (alreadyLoaded) {
         await framework.restartMcplServer(id, config);
@@ -899,7 +904,6 @@ export class McplAdminModule implements Module {
         `${CONNECT_REMEDY}${note}`,
       );
     }
-    this.working.set(id, config);
     const tab = effective.presentation === 'tab' || effective.presentation === 'closed-tab'
       ? ` It's saved as a ${effective.presentation}, whose tools start out of the tool list of an agent that may call ` +
         `toolsets--open and toolsets--act: toolsets--open {"server": "${id}"} lists them for toolsets--act.`
@@ -954,6 +958,7 @@ export class McplAdminModule implements Module {
     } catch (error) {
       file = `Your overlay file couldn't be put back (${reasonText(error)}), so the next host start tries the new settings again`;
     }
+    this.held.set(id, lastWorking);
     // A restart refused before it took the running server down left it as it was.
     if (framework.listMcplServers().find((s) => s.id === id)?.connected) {
       return `${head} It still runs with its last working settings. ${file}.`;
@@ -1181,7 +1186,7 @@ export class McplAdminModule implements Module {
       progress.changed = true;
       try {
         await framework.disconnectMcplServer(id);
-        this.working.delete(id);
+        this.held.delete(id);
       } catch (error) {
         return fail(
           `Server "${id}" couldn't be disconnected: ${sentence(reasonText(error))} It may still be loaded in this ` +

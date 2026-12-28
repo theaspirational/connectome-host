@@ -615,7 +615,7 @@ async function createFramework(
   // before anything is left out of it, and decides what the framework connects.
   const operatorsFinal = allServers.map(asConnected);
   const isolated = isolateTools(extensionRegistry, recipe, operatorsFinal as unknown as McplServerConfig[], storePath);
-  const overlayPath = isolated?.overlayFile !== undefined && !process.env[AGENT_OVERLAY_FILE_ENV] ? resolve(isolated.overlayFile) : DEFAULT_AGENT_OVERLAY_PATH;
+  const overlayPath = isolated?.overlayFile !== undefined && !process.env[AGENT_OVERLAY_FILE_ENV] ? resolve(config.dataDir, isolated.overlayFile) : DEFAULT_AGENT_OVERLAY_PATH;
   overlayInUse.path = overlayPath;
   // The recipe's access grants were checked at main()'s start (accessHomeRefusal);
   // the agent overlay's are warned of here, since the agent can deploy them again.
@@ -754,7 +754,7 @@ agents: [withToolIsolation(agentConfig, isolated)],
       mcplAdminModule.setFramework(framework);
       if (identityModule) mcplAdminModule.setIdentity(identityModule);
       // Not awaited: the start doesn't wait on a connector.
-      void mcplAdminModule.fallBackAtStart();
+      mcplAdminModule.fellBack = mcplAdminModule.fallBackAtStart();
     }
 
     if (workspaceModule) {

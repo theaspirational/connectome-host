@@ -131,7 +131,7 @@ export interface ToolIsolationResult {
    *  can't be used, which leaves that one out and stops nothing. Left out:
    *  the agent has no connectors of its own. */
   admitServer?: (server: McplServerConfig) => McplServerConfig;
-  /** The name of the file, in the working directory, that keeps the agent's
+  /** The name of the file, in the data directory, that keeps the agent's
    *  connectors in place of mcpl-servers.agent.json, where an earlier release
    *  of the extension would refuse to start over them. */
   overlayFile?: string;

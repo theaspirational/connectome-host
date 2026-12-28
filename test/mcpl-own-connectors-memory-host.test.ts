@@ -24,7 +24,7 @@ const uses = (name: string, args: object) => ({ type: 'function_call', id: `fc_$
 const deploys = (args: object) => uses('toolsets--act', { tool: DEPLOY, args });
 const greeter = (greeting: string) => ({ command: process.execPath, args: [GREETER], env: { GREETING: greeting } });
 
-const overlay = () => JSON.parse(at.read('own-connectors.json')) as { mcplServers: Record<string, unknown> };
+const overlay = () => JSON.parse(at.read('data/own-connectors.json')) as { mcplServers: Record<string, unknown> };
 /** What the tools of the last turn answered, in order, as the last request carries it. */
 const results = () => bodies.at(-1)!.input.filter((item) => item.type === 'function_call_output').map((item) => JSON.stringify(item.output));
 const offered = (body: Body) => (body.tools ?? []).map((tool) => tool.name);
@@ -102,20 +102,20 @@ describe('an agent with Bundle Memory and leave to change its connectors', () =>
     const bundle = join(at.root, 'bundle');
     const { greeter: works } = overlay().mcplServers;
     const entries = { broken: 'node', reader: { command: 'cat', args: [join(bundle, 'core/pier.md')] }, memory: { disabled: true }, helper: { merge: true, args: 5 }, greeter: works };
-    at.write('own-connectors.json', { mcplServers: entries });
+    at.write('data/own-connectors.json', { mcplServers: entries });
     const third = await turn('And now?', uses('mcpl--greeter--greet', { name: 'Kite' }), uses('helper--greet', { name: 'Kite' }), says('Done.'));
     expect(results().slice(-2).join()).toMatch(/Ahoy, Kite!.*Operator says hello, Kite!/);
     expect(times(third.told, 'The host started without some of your connectors')).toBe(1);
     expect(third.told).toContain('- broken: it isn\'t an object.');
     expect(third.told).toContain('- reader: it must not name a path inside the bundle or the Host session store');
     expect(third.told).toContain('- helper: its args aren\'t a list of text, numbers or true/false. The operator\'s definition runs in its place.');
-    expect(third.err).toContain(`[mcpl] server "reader": the agent overlay (${join(at.root, 'own-connectors.json')}) entry isn't used`);
+    expect(third.err).toContain(`[mcpl] server "reader": the agent overlay (${join(at.root, 'data/own-connectors.json')}) entry isn't used`);
     // The memory is there whatever the file says of it, and the file is the agent's to correct.
     expect(offered(bodies[0]!)).toContain('memory--okfy_show');
     expect(overlay().mcplServers).toEqual(entries);
 
     // A file that isn't one stops nothing either.
-    at.write('own-connectors.json', '{ not json');
+    at.write('data/own-connectors.json', '{ not json');
     const fourth = await turn('Still there?', uses('helper--greet', { name: 'Amber' }), says('Yes.'));
     expect(results().at(-1)).toContain('Operator says hello, Amber!');
     expect(fourth.told).toContain('isn\'t valid JSON, so none of your changes to connectors is in use');
@@ -134,7 +134,7 @@ describe('an agent with Bundle Memory and leave to change its connectors', () =>
 
     // What worked at the deploy can fail at a start, such as a command that is gone since.
     const gone = { helper: { merge: true, command: join(at.root, 'nowhere') } };
-    at.write('own-connectors.json', { mcplServers: gone });
+    at.write('data/own-connectors.json', { mcplServers: gone });
     const next = await turn('Greet.', says('One moment.'));
     expect(next.err).toContain('[mcpl-admin] The connector "helper" didn\'t connect with your changes at this start. It runs with the operator\'s definition now.');
     expect(overlay()).toEqual({ mcplServers: gone });
@@ -147,10 +147,11 @@ describe('an agent with Bundle Memory and leave to change its connectors', () =>
     const recipe = JSON.parse(at.read('recipe.json'));
     recipe.modules.mcplAdmin = false;
     at.write('recipe.json', recipe);
-    at.write('own-connectors.json', { mcplServers: { helper: { disabled: true }, greeter: greeter('Ahoy') } });
+    fs.mkdirSync(join(at.root, 'data'), { recursive: true });
+    at.write('data/own-connectors.json', { mcplServers: { helper: { disabled: true }, greeter: greeter('Ahoy') } });
     const { err } = await turn('Greet.', uses('helper--greet', { name: 'Luma' }), says('Done.'));
     expect(results().at(-1)).toContain('Operator says hello, Luma!');
     expect(offered(bodies[0]!)).not.toContain('mcpl--greeter--greet');
-    for (const id of ['helper', 'greeter']) expect(err).toContain(`server "${id}": the agent overlay (${join(at.root, 'own-connectors.json')}) entry isn't used: this agent isn't let change its connectors`);
+    for (const id of ['helper', 'greeter']) expect(err).toContain(`server "${id}": the agent overlay (${join(at.root, 'data/own-connectors.json')}) entry isn't used: this agent isn't let change its connectors`);
   }, 60_000);
 });

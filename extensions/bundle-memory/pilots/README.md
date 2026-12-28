@@ -949,7 +949,7 @@ after the check from writing elsewhere.
 A recipe connector's id is its `mcpServers` key.
 
 **Connectors of the agent's own.** With `modules.mcplAdmin` on, the agent adds,
-changes, restarts and unloads connectors itself (`own-connectors.json`),
+changes, restarts and unloads connectors itself (kept in `own-connectors.json` in the data directory),
 those above included, and none of them needs to be named in
 `ordinaryConnectors`. A connector is a program: such an agent can start any
 program that the Host's user can, also without a shell connector. The Host

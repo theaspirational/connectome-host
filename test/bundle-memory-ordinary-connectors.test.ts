@@ -506,9 +506,11 @@ describe('bundle-memory ordinary connectors (Zulip and shell opt-in)', () => {
     const intoNotes = relative(process.cwd(), join(bundleDir, 'notes'));
     expect(resolve(process.cwd(), intoNotes)).toBe(join(bundleDir, 'notes'));
     expect(await withEnv({ ZULIP_STATE_DIR: intoNotes }))
+      .toThrow(/inside the bundle or the Host session store/);
+    expect(await withEnv({ ZULIP_STATE_DIR: 'zulip-state' }))
       .toThrow(/writes under ZULIP_STATE_DIR, which resolves to the relative path .*child inherits the Host's working directory/);
     expect(await withEnv({ ZULIP_STATE_DIR: join(tmpRoot, 'zulip-state'), ZULIP_FILTERS_FILE: join(intoNotes, 'f.json') }))
-      .toThrow(/writes under ZULIP_FILTERS_FILE, which resolves to the relative path/);
+      .toThrow(/inside the bundle or the Host session store/);
     expect(await withEnv({ ZULIP_STATE_DIR: join(tmpRoot, 'zulip-state'), ZULIP_FILTERS_FILE: join(bundleDir, 'core', 'f.json') }))
       .toThrow(/inside the bundle or the Host session store/);
     // Defaults: unset/empty ZULIP_STATE_DIR means $HOME/.zulip_mcp_state, with the connector's HOME or the Host's.

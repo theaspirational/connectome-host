@@ -3,6 +3,7 @@ import { existsSync, mkdirSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { FleetModule } from '../src/modules/fleet-module.js';
+import { McplAdminModule } from '../src/modules/mcpl-admin-module.js';
 import { NoticesModule } from '../src/modules/notices-module.js';
 import { startFramework } from '../src/start-framework.js';
 import { installPaths, moveCurrent, readCurrent, readJournal, switchQuiesceReason, writeMark } from '../src/update/contract.js';
@@ -10,7 +11,7 @@ import { installPaths, moveCurrent, readCurrent, readJournal, switchQuiesceReaso
 type Servers = Array<{ id: string; connected: boolean; closedTab?: boolean }>;
 
 function framework(order: string[], options: {
-  fleet?: FleetModule; notices?: NoticesModule; servers?: Servers; atStart?: () => void; stopFails?: true; quiesceReason?: string; resumeFails?: true;
+  fleet?: FleetModule; admin?: McplAdminModule; notices?: NoticesModule; servers?: Servers; atStart?: () => void; stopFails?: true; quiesceReason?: string; resumeFails?: true;
 } = {}) {
   let quiesced = options.quiesceReason !== undefined;
   return {
@@ -34,7 +35,7 @@ function framework(order: string[], options: {
       order.push('framework stop completed');
     },
     getStore: () => ({ isClosed: () => false, close: () => { order.push('store closed'); } }),
-    getModule: (name: string) => name === 'notices' ? options.notices : (options.fleet && name === options.fleet.name ? options.fleet : null),
+    getModule: (name: string) => name === 'mcpl-admin' ? options.admin ?? null : name === 'notices' ? options.notices : (options.fleet && name === options.fleet.name ? options.fleet : null),
     listMcplServers: () => options.servers ?? [],
   } as unknown as Parameters<typeof startFramework>[0];
 }
@@ -147,6 +148,14 @@ describe('startFramework, for a host an install started', () => {
       .rejects.toThrow("The MCPL server discord wasn't connected when this release went to commit, so it starts none of its agents, and the next start goes back to 0.10.2: ");
     expect(order).toEqual(['notices drained', 'framework stop entered', 'framework stop completed']);
     expect(readCurrent(root)).toBe('0.10.2');
+  });
+
+  test('a start on trial waits for the connectors that the agent changed to fall back, so a bad change holds no release', async () => {
+    const servers = [{ id: 'chat', connected: false }];
+    const admin = new McplAdminModule();
+    admin.fellBack = Bun.sleep(20).then(() => { servers[0]!.connected = true; });
+    await startFramework(framework([], { servers, admin }), { root, release: '0.11.0' });
+    expect(readCurrent(root)).toBe('0.11.0');
   });
 
   test('a start on trial whose only unconnected server is a closed tab commits', async () => {

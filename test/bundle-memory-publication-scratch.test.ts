@@ -6,7 +6,7 @@ import { afterEach, beforeEach, describe, expect, test } from 'bun:test';
 import { execFileSync } from 'node:child_process';
 import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { basename, dirname, join, resolve } from 'node:path';
+import { basename, dirname, join, relative, resolve } from 'node:path';
 import { JsStore } from '@animalabs/chronicle';
 import { BundleMemoryCoordinator } from '../extensions/bundle-memory/coordinator.js';
 import { readDnaManifest } from '../extensions/bundle-memory/dna-manifest.js';
@@ -43,6 +43,10 @@ describe('the path', () => {
       [join(root, 'bundle'), join(root, 'store'), scratch]);
     expect(of(join(scratch, 'okfy-plan-x'))).toThrow('private clones');
     expect(of(`--dir=${scratch}`)).toThrow('private clones');
+    expect(of(`DIR=${scratch}`)).toThrow('private clones');
+    // Relative ones are of the directory the connector runs in, the Host's.
+    expect(of(relative(process.cwd(), scratch))).toThrow('private clones');
+    expect(of(`--dir=${relative(process.cwd(), scratch)}`)).toThrow('private clones');
     expect(of(join(root, 'other'))).not.toThrow();
     expect(of(`--dir=${join(root, 'other')}`)).not.toThrow();
   });

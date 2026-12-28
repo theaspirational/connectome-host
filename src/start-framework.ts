@@ -1,5 +1,6 @@
 import type { AgentFramework } from '@animalabs/agent-framework';
 import { FleetModule } from './modules/fleet-module.js';
+import { McplAdminModule } from './modules/mcpl-admin-module.js';
 import type { ExtensionRegistry } from './extensions.js';
 import { stopAfterFailedSetup } from './stop-after-failed-setup.js';
 import { auditBeforeCommit } from './update/audit-stores.js';
@@ -18,6 +19,9 @@ export async function startFramework(
       if (trial !== undefined && current !== null && current !== here.release) {
         await auditBeforeCommit(trial.dataDir, trial.activeStore, current, trial.places, framework.notifyOps.bind(framework), trial.extensions);
       }
+      // A connector that fails with the agent's changes runs with the operator's definition first, so those changes don't hold the release.
+      const admin = framework.getModule('mcpl-admin');
+      if (admin instanceof McplAdminModule) await admin.fellBack;
       moved = commitRelease(here, {
         unconnectedServers: () => framework.listMcplServers().filter((server) => !server.connected && !server.closedTab).map((server) => server.id),
       });

@@ -87,6 +87,7 @@ async function hostWith(operators: Definition[], fate: (config: McplServerConfig
   return {
     mod, framework, rows, calls, configs, notes, context,
     deploy: (input: Record<string, unknown>) => call('mcpl_deploy', input),
+    restart: (input: Record<string, unknown>) => call('mcpl_restart', input),
     unload: (input: Record<string, unknown>) => call('mcpl_unload', input),
     list: async () => (await call('mcpl_list')).text,
     running: (id: string) => rows.get(id)?.config as unknown as Definition,
@@ -266,6 +267,18 @@ describe('a running server whose change doesn\'t connect', () => {
       expect(saved()).toEqual({ mine: own, chat: changed });
       expect(host.rows.get('mine')!.connected && host.rows.get('chat')!.connected).toBe(true);
     }
+  });
+
+  test('goes back also to settings that first connected by a restart, since what runs is what works', async () => {
+    let built = false;
+    const host = await hostWith([], (config) => config.command === 'bad' || !built ? 'throws' : 'connects');
+    const entry = { command: 'node', args: ['mine.js'], token: 'kept' };
+    expect((await host.deploy({ id: 'mine', ...entry })).ok).toBe(false);
+    built = true;
+    expect((await host.restart({ id: 'mine' })).ok).toBe(true);
+    expect((await host.deploy({ id: 'mine', command: 'bad' })).text).toEndWith(LAST);
+    expect(host.running('mine')).toMatchObject(entry);
+    expect(saved()).toEqual({ mine: entry });
   });
 
   test('that is refused before it is torn down runs on, without a second restart', async () => {
