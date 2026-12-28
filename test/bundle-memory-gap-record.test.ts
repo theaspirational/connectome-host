@@ -45,6 +45,33 @@ describe('a Gap Review writes one timeline page and no other new page', () => {
     expect(s.text(s.timeline()[0]!)).toContain(`For notes:\n${FACT}`);
   });
 
+  test('it is told when each page it opens was written, and the later of two statements is added beside the older one', async () => {
+    const OLD = 'Ada keeps the spare key.';
+    const s = scene({ pages: { [NOTE]: page(OLD), 'notes/later': page('Boris keeps the garage key.') } });
+    s.git('commit', '-q', '--amend', '--no-edit', '--date', '2026-12-10T09:00:00+02:00');
+    s.put('notes/later', page('Clara keeps the garage key.'));
+    s.git('commit', '-qam', 'later', '--date', '2026-12-20T09:00:00Z');
+    const since = 'Since 16 December Boris has the spare key, no longer Ada.';
+    const { result, said } = await s.run('gap', [lookup(['key'], [NOTE, 'notes/later', 'notes/none']), final({ action: 'plan', idle_work: true,
+      updates: [{ path: NOTE, mode: 'update', patch: [{ old: OLD, new: `${OLD}\n${since}` }] }] })]);
+    expect(said[0]).toContain('compare when each became so');
+    expect(said[0]).not.toContain('leave the page as it is and say so in the record');
+    const shows = JSON.parse(/\{.*\}/s.exec(said[1]!)![0]).shows as Array<{ id: string; last_changed?: string }>;
+    expect(shows.map(({ id, last_changed }) => [id, last_changed])).toEqual([
+      [NOTE, '2026-12-10T07:00:00.000Z'], ['notes/later', '2026-12-20T09:00:00.000Z'], ['notes/none', undefined]]);
+    expect(result).toMatchObject({ ok: true, confirmedWrites: { notesUpdated: 1 } });
+    expect(s.text(NOTE)).toContain(`${OLD}\n${since}`);
+    // Idle Review then makes one statement of the two.
+    expect(timelineFoldState(s.text(s.timeline()[0]!)!)).toBe('unfolded');
+  });
+
+  test('another Review is not told it', async () => {
+    const s = scene({ pages });
+    const { said } = await s.run('idle', [lookup(['day'], [NOTE]), json({ action: 'no_change', summary: 'x', candidates: [], handoff: 'x' })]);
+    expect(said[1]).toContain(NOW);
+    expect(said[1]).not.toContain('last_changed');
+  });
+
   test('an addition that takes a page over maxNoteBytes is refused, and its text goes into for_notes', async () => {
     const s = scene({ pages: { [NOTE]: page(`${NOW}\n${'x'.repeat(900)}`) }, nativeReview: { maxNoteBytes: 1024 } });
     const long = 'It was Thursdays then. '.repeat(10);

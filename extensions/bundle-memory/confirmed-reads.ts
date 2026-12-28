@@ -51,8 +51,8 @@
  *
  * Deferred: these keep reading what they read today
  *
- *  - okfy_show's `section`, `outline` and `max_tokens`: OKFy's own rendering;
- *    refused here rather than imitated.
+ *  - okfy_show's `max_tokens`: OKFy's own rendering; refused here rather than
+ *    imitated.
  *  - The Review's private client asks OKFy (okfy.ts `openReviewMemory`): its
  *    query, show and list name the commit (ReviewPublications.head). Its links
  *    and bases before a plan read the files, and the plan's own copy of the
@@ -69,10 +69,11 @@ import { createHash } from 'node:crypto';
 import { isUtf8 } from 'node:buffer';
 import type { BundleStore } from './bundle-store.js';
 import { digest, GIT_ID_RE } from './digests.js';
+import { pageDates } from './frontmatter-dates.js';
 import type { InitialBaseline } from './initial-baseline.js';
 import { linkedConceptIds } from './notes-structure.js';
 import {
-  MAX_FILE_BYTES, noteId, notesAnswer, NotesReadRefusedError, refuse, searchNotes, shownNoteId, type NoteSource, type OkfyQuery,
+  MAX_FILE_BYTES, noteId, notesAnswer, NotesReadRefusedError, pageSections, refuse, searchNotes, shownNoteId, shownPart, type NoteSource, type OkfyQuery,
 } from './notes-scope.js';
 
 /** Why there is no answer. */
@@ -91,7 +92,14 @@ export interface ConfirmedNote {
   truncated: boolean;
   /** The notes/ pages `content` links to, and whether the same version has them. */
   links: Array<{ id: string; exists: boolean }>;
+  /** Of one section: its heading, and the page's dates, which stand in the frontmatter that `content` leaves out. */
+  section?: string;
+  verified_at?: string;
+  expires?: string;
 }
+
+/** The answer of an okfy_show with `outline`. */
+export type ConfirmedOutline = Pick<ConfirmedNote, 'id' | 'sha256' | 'verified_at' | 'expires'> & { sections: string[] };
 
 /** The notes reads of one request. */
 export interface ConfirmedReads {
@@ -128,8 +136,8 @@ export function bindConfirmedReads(
           try {
             if (ended) refuse('the request these reads were bound for has ended');
             if (tool !== 'okfy_show') return { status: 'answered', answer: notesAnswer(notes, tool, input) };
-            const id = shownNoteId(input, ['max_chars']);
-            const answer = notes.show(id, input.max_chars);
+            const id = shownNoteId(input, ['max_chars', 'section', 'outline']);
+            const answer = notes.show(id, input.max_chars, shownPart(input));
             return answer ? { status: 'answered', answer } : { status: 'absent', id };
           } catch (err) {
             return noAnswer(err);
@@ -225,7 +233,7 @@ class CommittedNotes implements NoteSource {
   }
 
   /** Null: this version has no such page. */
-  show(id: string, maxChars: unknown): ConfirmedNote | null {
+  show(id: string, maxChars: unknown, part: ReturnType<typeof shownPart> = {}): ConfirmedNote | ConfirmedOutline | null {
     if (maxChars !== undefined && (typeof maxChars !== 'number' || !Number.isSafeInteger(maxChars) || maxChars < 1)) {
       refuse('max_chars must be a positive integer');
     }
@@ -233,13 +241,24 @@ class CommittedNotes implements NoteSource {
     if (blob === null) return null;
     const bytes = this.objects('blob', [blob]).get(blob)!;
     if (!isUtf8(bytes)) refuse('the note is not valid UTF-8');
+    const page = bytes.toString('utf8');
+    const about = { id, sha256: digest(bytes), ...(part.outline || part.section !== undefined ? pageDates(page) : {}) };
+    if (part.outline) return { ...about, sections: pageSections(page).map(({ heading }) => heading) };
+    // Two sections of one name are both given.
+    const named = part.section?.trim().toLowerCase();
+    const asked = named === undefined ? undefined : pageSections(page).filter(({ heading }) => heading.toLowerCase() === named);
+    if (asked?.length === 0) {
+      const headings = pageSections(page).map(({ heading }) => JSON.stringify(heading));
+      throw new NotesReadRefusedError(`Bundle memory: ${id} has no section ${JSON.stringify(part.section)}. ` +
+        (headings.length ? `Its sections: ${headings.join(', ')}.` : 'It has no sections: read it without section.'));
+    }
     // By code point: a cut never leaves half a character.
-    const chars = [...bytes.toString('utf8')];
+    const chars = [...(asked ? asked.map(({ text }) => text).join('') : page)];
     const content = chars.slice(0, maxChars).join('');
     return {
-      id,
+      ...about,
+      ...(asked ? { section: asked[0]!.heading } : {}),
       content,
-      sha256: digest(bytes),
       truncated: maxChars !== undefined && chars.length > maxChars,
       links: linkedConceptIds(id, content).filter(link => noteId.test(link)).map(link => ({ id: link, exists: this.entry(link) !== undefined })),
     };

@@ -45,6 +45,11 @@ function scalar(raw: string): string {
   return raw.replace(/\s+#.*$/, '').trim();
 }
 
+/** The page facts a file sets, as written: what a reader needs beside a part of the page that leaves its frontmatter out. */
+export function pageDates(file: string): Partial<Record<PageDateField, string>> {
+  return Object.fromEntries([...pageDateLines(file)].map(([field, raw]) => [field, scalar(raw)]).filter(([, value]) => value !== ''));
+}
+
 /**
  * When a page's `expires` ends, in milliseconds since the epoch: a date holds through its whole day (UTC), a time
  * without an offset is UTC. Null when the frontmatter sets none, or something that is not an ISO date.

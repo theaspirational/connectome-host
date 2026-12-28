@@ -8,7 +8,7 @@
  */
 import type { EventResponse, McplServerConfig, Module, ToolCall, ToolDefinition, ToolResult } from '@animalabs/agent-framework';
 import { MainReads } from './main-reads.js';
-import { NotesReadRefusedError, ordinaryTool, refuse, scopedRead, SearchFailedError, scopedSearch, type OkfyQuery } from './notes-scope.js';
+import { NotesReadRefusedError, ordinaryTool, refuse, scopedRead, SearchFailedError, scopedSearch, shownPart, type OkfyQuery } from './notes-scope.js';
 import { OkfyNoAnswerError, OkfyProcess } from './okfy-process.js';
 import { V1_TIMELINE_TOOL, V1_TIMELINE_TOOL_NAME } from './timeline-read.js';
 
@@ -69,7 +69,8 @@ export class MemoryToolsModule implements Module {
     const { root } = this.reads;
     const answer = name === 'okfy_query' ? await scopedSearch(root, input, this.search, this.timeline !== undefined) : scopedRead(root, name, input);
     if (answer !== undefined) return { text: JSON.stringify(answer), isError: false };
-    const { isError, content } = await this.okfy.read('okfy_show', input);
+    const { section, outline, ...page } = input;
+    const { isError, content } = await this.okfy.read('okfy_show', { ...page, ...shownPart({ section, outline }) });
     return { text: textOf(content), isError: isError === true };
   }
 

@@ -208,6 +208,17 @@ describe.skipIf(!OKFY_PYTHON)('ordinary okfy_query: ranking', () => {
     expect((await excerpt({})).length).toBeGreaterThan(600);
   });
 
+  test('a result says when its note was last checked and when it stops holding, where the note does', async () => {
+    const root = bundle({
+      'notes/a.md': '---\ntype: Memory\ntitle: Keys\nverified_at: 2026-12-20\nexpires: 2026-12-31\n---\nspare key\n',
+      'notes/b.md': '---\ntype: Memory\ntitle: Keys\nverified_at: 2026-12-20T14:30:00Z\n---\nspare key\n',
+      'notes/c.md': 'spare key',
+    });
+    const { results } = await query(root, { text: 'spare key' });
+    const facts = Object.fromEntries(results.map(({ id, title: _, score: __, excerpt: ___, ...rest }) => [id, rest]));
+    expect(facts).toEqual({ 'notes/a': { verified_at: '2026-12-20', expires: '2026-12-31' }, 'notes/b': { verified_at: '2026-12-20T14:30:00Z' }, 'notes/c': {} });
+  });
+
   test('a result shows its title and the text of the note, and no other field of its frontmatter', async () => {
     const root = bundle({ [`notes/timeline/2026-12/20261227t151708z-to-20261227t154037z-idle-8b78a0042d18.md`]:
       "---\ntype: timeline\ntitle: '2026-12-27: Orientation'\ndescription: The person asked for\n  readable Telegram formatting.\ntags:\n- d20261227\n" +

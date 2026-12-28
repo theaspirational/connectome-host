@@ -74,7 +74,7 @@ export function scene(input: Scene = {}) {
     return [...ids].sort().map((id) => { const content = staged.get(id) ?? text(id)!; return { path: `${id}.md`, sha256: digest(content), content }; });
   };
   coordinator.reviewMemory = {
-    publications: {},
+    publications: { head: () => git('rev-parse', 'HEAD') },
     async readNote() { return ''; },
     async query(q: string) { return { query: q, results: [], omitted: [] }; },
     async show(id: string, options?: { maxChars?: number }) {

@@ -462,6 +462,36 @@ describe('confirmed reads: no answer is not absence', () => {
   });
 });
 
+describe('confirmed reads: one part of a page', () => {
+  const PAGE = '---\ntype: Memory\ntitle: Keys\nverified_at: 2026-12-20\nexpires: "2027-01-31"\n---\nWho has which key.\n\n## Spare key\nBoris, see [hub](hub.md).\n### Before\nAda.\n' +
+    '\n## Garage\nNobody.\n\n## spare key \nA second one.\n';
+
+  test('outline gives the headings alone; section one of them with its text, both with the dates of the page', () => {
+    write('notes/keys.md', PAGE);
+    commit('keys');
+    const reads = bind();
+    const { sha256 } = note(reads, 'notes/keys');
+    const dates = { verified_at: '2026-12-20', expires: '2027-01-31' };
+    expect(answered(show(reads, 'notes/keys', { outline: true }))).toEqual({ id: 'notes/keys', sha256, ...dates, sections: ['Spare key', 'Garage', 'spare key'] });
+    // By its text in any case; two of one name are both given, and only their links.
+    expect(answered(show(reads, 'notes/keys', { section: ' SPARE key' }))).toEqual({ id: 'notes/keys', sha256, ...dates, section: 'Spare key', truncated: false,
+      content: '## Spare key\nBoris, see [hub](hub.md).\n### Before\nAda.\n\n## spare key \nA second one.\n', links: [{ id: 'notes/hub', exists: true }] });
+    expect(answered(show(reads, 'notes/keys', { section: 'Garage', max_chars: 9 }))).toMatchObject({ content: '## Garage', truncated: true, links: [] });
+    // A model that fills in every field asks for the whole page.
+    expect(answered(show(reads, 'notes/keys', { section: '', outline: false }))).toEqual(note(reads, 'notes/keys') as never);
+  });
+
+  test('a section that is not there is said with those that are, and is not an absent page', () => {
+    write('notes/keys.md', PAGE);
+    commit('keys');
+    expect(show(bind(), 'notes/keys', { section: 'Cellar' })).toEqual({ status: 'refused',
+      reason: 'Bundle memory: notes/keys has no section "Cellar". Its sections: "Spare key", "Garage", "spare key".' });
+    expect(show(bind(), 'notes/hub', { section: 'x' })).toEqual({ status: 'refused',
+      reason: 'Bundle memory: notes/hub has no section "x". It has no sections: read it without section.' });
+    expect(show(bind(), 'notes/none', { section: 'x' })).toEqual({ status: 'absent', id: 'notes/none' });
+  });
+});
+
 describe('confirmed reads: the existing path rules', () => {
   test('only canonical notes/ IDs and the existing arguments', async () => {
     const reads = bind();
@@ -469,7 +499,7 @@ describe('confirmed reads: the existing path rules', () => {
       'notes//hub', 'notes/Hub', 'notes/hub\n', '', 7, ['notes/hub'], undefined]) {
       expect([id, reads.read('okfy_show', { concept_id: id }).status]).toEqual([id, 'refused']);
     }
-    for (const more of [{ section: 'x' }, { outline: true }, { max_tokens: 5 }, { commit: 'x' }, { max_chars: 0 }, { max_chars: '5' }]) {
+    for (const more of [{ section: 'x' }, { section: 7 }, { outline: 'yes' }, { max_tokens: 5 }, { commit: 'x' }, { max_chars: 0 }, { max_chars: '5' }]) {
       expect([more, show(reads, 'notes/hub', more).status]).toEqual([more, 'refused']);
     }
     for (const [tool, input] of [['okfy_overview', { prefix: 'core' }], ['okfy_overview', { prefix: 'notes/..' }],

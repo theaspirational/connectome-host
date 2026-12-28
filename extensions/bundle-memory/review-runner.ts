@@ -2950,12 +2950,13 @@ export const LATE_REVIEW_LINES: readonly string[] = lateReviewLines();
 
 /** `record`: the pass's timeline record takes what would be a new page ("for_notes"), and pages keep to `maxNoteBytes`. */
 export function lateReviewLines(p: ReviewPrompts = DEFAULT_REVIEW_PROMPTS, record?: { maxNoteBytes?: number }): readonly string[] {
-  // In the order of the Gap Review text: what it is, what memory holds, notes, evidence, core, the record, the
+  // In the order of the Gap Review text: what it is, what memory holds, notes, what differs from them, evidence, core, the record, the
   // shortened source, IDs and privacy.
   return [
     p.text('gap.intro'),
     p.text('gap.history'),
     p.text(record ? 'gap.record' : 'gap.appendOnly'),
+    p.text('gap.conflict'),
     ...(record?.maxNoteBytes !== undefined ? [p.text('gap.noteSize', { maxNoteBytes: record.maxNoteBytes })] : []),
     p.text('gap.evidence', { maxRows: MAX_RBW_EVIDENCE_ROWS }),
     p.text('gap.planScope', { maxUpdates: MAX_NATIVE_PLAN_UPDATES }),
@@ -5801,9 +5802,11 @@ async function runReadBeforeWriteReview(params: {
               reason: `Read-before-write show unavailable/failed for ${conceptId}: ${err instanceof Error ? err.message : String(err)}`,
             };
           }
+          const writtenAt = late && read.exists ? coordinator.store.pageWrittenAt(reviewMemory.publications?.head?.() ?? '', conceptId) : null;
           roundShows.push({
             id: read.id,
             exists: read.exists,
+            ...(writtenAt ? { last_changed: writtenAt } : {}),
             ...(read.sha256 ? { sha256: read.sha256 } : {}),
             truncated: read.truncated,
             ...(read.content !== undefined ? { content: read.content } : {}),

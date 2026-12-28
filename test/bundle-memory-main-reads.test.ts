@@ -108,7 +108,7 @@ test('the offered schemas name what is served, and only that', async () => {
   const { tools } = reader();
   const keys = Object.fromEntries(tools.map((t: Answer) => [t.name, Object.keys(t.inputSchema.properties).sort()]));
   expect(keys).toEqual({
-    okfy_show: ['concept_id', 'max_chars'],
+    okfy_show: ['concept_id', 'max_chars', 'outline', 'section'],
     okfy_query: ['expand', 'max_tokens', 'n', 'passages', 'text', 'type'],
     okfy_overview: ['commit', 'depth', 'listing', 'max_items', 'offset', 'prefix'],
   });
@@ -118,7 +118,7 @@ test('the offered schemas name what is served, and only that', async () => {
     expect(inputSchema.properties.commit.description).toBe('Required with an offset above 0: the commit of the page before.');
   }
   const r = reader();
-  for (const more of [{ section: 'x' }, { outline: true }, { max_tokens: 9 }, { commit: git('rev-parse', 'main') }]) {
+  for (const more of [{ max_tokens: 9 }, { commit: git('rev-parse', 'main') }]) {
     expect(await r.no('okfy_show', { concept_id: 'notes/a', ...more })).toContain('unsupported notes argument');
   }
   expect(await r.no('okfy_write', { concept_id: 'notes/a' })).toContain('not available');

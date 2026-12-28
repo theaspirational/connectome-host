@@ -732,24 +732,36 @@ const specs: Record<string, ReviewPromptSpec> = {
   },
   'gap.history': {
     text: '- Memory already holds what came after the stretch. Search your notes on every candidate and open the pages you may ' +
-      'change. A page\'s present text is newer than the stretch unless the page dates it earlier.',
+      'change. "last_changed" beside a page you opened is when its text was last written: a page last changed before a ' +
+      'message of the stretch was sent does not know what that message says. On a page changed later, a statement is as old ' +
+      'as the date beside it.',
   },
   'gap.appendOnly': {
     text: '- Notes: add what is still worth knowing. On an existing page keep its present text word for word and add beside it, ' +
-      'dated with the stretch\'s own dates (a "patch" whose "new" holds its "old" text and your addition); or create a page. Never replace a newer statement. If the stretch contradicts a ' +
-      'page, leave the page as it is and say so in the record.',
+      'dated with the stretch\'s own dates (a "patch" whose "new" holds its "old" text and your addition); or create a page.',
   },
   // nativeReview.v1TimelineFiles with v1IdleReview.fold, in place of gap.appendOnly: one timeline page for the gap, no new page.
   'gap.record': {
     text: '- Notes: this Review creates no page. Add what is still worth knowing to the topic page it belongs to, if there is ' +
       'one: keep the page\'s present text word for word and add beside it, dated with the stretch\'s own dates (a "patch" ' +
-      'whose "new" holds its "old" text and your addition). Never replace a newer statement. If the stretch contradicts a ' +
-      'page, leave the page as it is and say so in the record.\n' +
+      'whose "new" holds its "old" text and your addition).\n' +
       '- What has no topic page yet goes into "for_notes", a text field of your final decision ("no_change" or "plan"): ' +
       'each fact, who said it and when, and the page it belongs to if you know it. Never leave a fact out to keep the field ' +
       'short. The host keeps it on the timeline page of the stretch, and Idle Review carries it into the topic pages. When ' +
       'no page changes, reply "no_change" with it. Leave the field out when there is nothing for it.',
     required: ['"for_notes"'],
+  },
+  // Where the stretch and a topic page say different things. The date of what happened decides, not the order in which the
+  // Reviews wrote it down: a page may have been changed since, and by a later Review.
+  'gap.conflict': {
+    text: '- Where the stretch says otherwise than a page, compare when each became so, and add at most one statement, right after ' +
+      'the one it differs from, with its own date:\n' +
+      '  - The stretch is the later one: say what is so since when, and what it was before ("Since 3 December Boris has the ' +
+      'key, no longer Ada.").\n' +
+      '  - The page is the later one: leave the page as it is. Never set an older state beside it as the present one.\n' +
+      '  - You cannot tell: say what was so on that date, and that it is open which of the two is later.\n' +
+      '  The older statement stays: Idle Review makes one of the two. Name the page in the record. Leave "verified_at" and ' +
+      '"expires" as they are, since you checked no more of the page than this.',
   },
   'gap.noteSize': {
     text: '- A page holds at most {maxNoteBytes} bytes (UTF-8). When an addition would take a page over that, leave the page ' +
@@ -793,7 +805,8 @@ const specs: Record<string, ReviewPromptSpec> = {
   // v1IdleReview.fold: the field that says whether the record stays open for Idle (timelineRecordNeedsFold).
   'gap.idleWork': {
     text: '- Always add "idle_work" to your final decision ("no_change" or "plan"): true when the record holds something for ' +
-      'Idle Review to weigh or finish, such as a "For core:" part or memory work this pass did not finish; false when it ' +
+      'Idle Review to weigh or finish, such as a "For core:" part, a page that now has two statements on one thing, or memory ' +
+      'work this pass did not finish; false when it ' +
       'holds nothing like that. The host reads this field, not the words of the record.',
     required: ['"idle_work"'],
   },

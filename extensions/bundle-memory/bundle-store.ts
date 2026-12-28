@@ -608,6 +608,17 @@ export class BundleStore {
     return { commit, pages };
   }
 
+  /** When the text the page has at `head` was written: the author's date of its last change there, in UTC. Null when Git does not say. */
+  pageWrittenAt(head: string, conceptId: string): string | null {
+    if (!COMMIT_RE.test(head)) return null;
+    try {
+      const at = Date.parse(this.git(['log', '-1', '--no-renames', '--format=%aI', head, '--', `${conceptId}.md`]).toString('utf8').trim());
+      return Number.isNaN(at) ? null : new Date(at).toISOString();
+    } catch {
+      return null;
+    }
+  }
+
   /** Which of `commits` are not in the history of `head`. */
   commitsNotIn(head: string, commits: readonly string[]): Set<string> {
     const history = new Set(this.git(['rev-list', head]).toString('ascii').split('\n'));

@@ -693,8 +693,8 @@ it needs cannot be read, the tools say that the notes cannot be read now; they d
 not fall back to disk. This also holds when `notes/` has more than 100,000 entries,
 counted once for each path, or folders more than 32 deep. `epoch` in an answer
 compares OKFy's last publication record with that branch (`on-main`, whatever
-its name, `mismatch`, `none`, `unverified`) and never stops a read. `okfy_show` takes only
-`concept_id` and `max_chars`.
+its name, `mismatch`, `none`, `unverified`) and never stops a read. `okfy_show` takes
+`concept_id`, `max_chars`, `section` and `outline`.
 
 The journal's recorded core file list is then bound to evidence the journal
 does not supply, before it is used. The trusted value is the confirmed
