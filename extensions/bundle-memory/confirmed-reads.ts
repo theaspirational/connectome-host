@@ -100,7 +100,7 @@ export interface ConfirmedReads {
   /** An ordinary okfy_show or okfy_overview. Synchronous. */
   read(tool: string, input: Record<string, unknown>): ConfirmedRead;
   /** An ordinary okfy_query: OKFy searches this commit. Rejects with SearchFailedError when OKFy gives no answer. */
-  search(input: Record<string, unknown>, okfy: OkfyQuery): Promise<ConfirmedRead>;
+  search(input: Record<string, unknown>, okfy: OkfyQuery, timelineTool?: boolean): Promise<ConfirmedRead>;
   /** The request is over: every later read is refused. */
   end(): void;
 }
@@ -135,10 +135,10 @@ export function bindConfirmedReads(
             return noAnswer(err);
           }
         },
-        async search(input, okfy) {
+        async search(input, okfy, timelineTool) {
           try {
             if (ended) refuse('the request these reads were bound for has ended');
-            return { status: 'answered', answer: await searchNotes(notes, input, okfy) };
+            return { status: 'answered', answer: await searchNotes(notes, input, okfy, timelineTool) };
           } catch (err) {
             return noAnswer(err);
           }

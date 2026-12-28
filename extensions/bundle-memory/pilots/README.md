@@ -216,7 +216,8 @@ the grant before you have seen which.
   A start takes about half a second, and a first search in 2000 notes about a
   second more.
 - The agent's memory tools cannot dispatch a mutation to OKFy: they are the
-  three reads, whatever `enabledTools` names, and check their arguments before
+  three reads, whatever `enabledTools` names, and with `v1TimelineTool` the read of its timeline
+  (`memory--timeline`), and check their arguments before
   OKFy sees any. AF also denies enabled non-read names for the resident.
   Generic Host, unknown-caller and module-origin AF calls meet the same checks.
   Neither actor strings nor the review's running state grant authority.
@@ -227,7 +228,7 @@ the grant before you have seen which.
   the same way. No lexicon expansion, passages, tag filters, history, index
   text, or shard views. Use `okfy_query`
   with `text` (and optionally `n`, `max_tokens`, `expand:false`,
-  `passages:false`; the snippet budget is approximate), and `okfy_overview` with `listing:true`, optionally
+  `passages:false`; `max_tokens` is an approximate budget for the excerpts of all results together), and `okfy_overview` with `listing:true`, optionally
   `max_items` and `offset`. The search leaves the Host's timeline records
   (`notes/timeline/`) out; `type:"timeline"` searches them alone, and no other
   `type` is taken. It takes the first 1000 characters of a longer text and says so. With an OKFy that cannot

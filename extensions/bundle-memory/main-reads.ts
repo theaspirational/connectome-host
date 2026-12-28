@@ -79,8 +79,8 @@ export class MainReads {
     this.bundle = new BundleStore({ bundlePath: root, dnaSha256: '' });
   }
 
-  /** `okfy`: asked by a search only. Rejects with its SearchFailedError. */
-  async call(tool: string, input: Record<string, unknown>, okfy: OkfyQuery): Promise<{ text: string; isError: boolean }> {
+  /** `okfy`: asked by a search only. Rejects with its SearchFailedError. `timelineTool`: the agent has it too (searchNotes). */
+  async call(tool: string, input: Record<string, unknown>, okfy: OkfyQuery, timelineTool = false): Promise<{ text: string; isError: boolean }> {
     const paged = tool === 'okfy_overview';
     let args = input;
     let asked: string | undefined;
@@ -118,7 +118,7 @@ export class MainReads {
     if (asked === undefined && nextPage) return restart('commit-missing', epoch);
     const bound = bindConfirmedReads(this.bundle, { commit, tree });
     if (bound.status !== 'bound') return { text: bound.reason, isError: true };
-    const read: ConfirmedRead = tool === 'okfy_query' ? await bound.reads.search(args, okfy) : bound.reads.read(tool, args);
+    const read: ConfirmedRead = tool === 'okfy_query' ? await bound.reads.search(args, okfy, timelineTool) : bound.reads.read(tool, args);
     bound.reads.end();
     if (read.status === 'answered') {
       return { text: JSON.stringify({ ...read.answer, commit, epoch }), isError: false };

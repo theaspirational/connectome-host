@@ -1,6 +1,6 @@
 /**
- * The agent's memory tools (memory--okfy_query, okfy_show, okfy_overview), answered by the Host itself: there is no
- * connector process behind them. A list, and under `gitPublication` a page, needs no OKFy. A search asks OKFy, which is started
+ * The agent's memory tools (memory--okfy_query, okfy_show, okfy_overview and timeline), answered by the Host itself: there is no
+ * connector process behind them. The timeline (timeline-read.ts) is the bound strategy's, and is answered by the module that adds this one. A list, and under `gitPublication` a page, needs no OKFy. A search asks OKFy, which is started
  * for it (okfy-process.ts). An OKFy that died, hangs or cannot be started costs a search, never the tools.
  *
  * The recipe's `mcpServers.memory` says how OKFy is started and which tools the agent gets; the framework connects no
@@ -10,6 +10,7 @@ import type { EventResponse, McplServerConfig, Module, ToolCall, ToolDefinition,
 import { MainReads } from './main-reads.js';
 import { NotesReadRefusedError, ordinaryTool, refuse, scopedRead, SearchFailedError, scopedSearch, type OkfyQuery } from './notes-scope.js';
 import { OkfyNoAnswerError, OkfyProcess } from './okfy-process.js';
+import { V1_TIMELINE_TOOL, V1_TIMELINE_TOOL_NAME } from './timeline-read.js';
 
 /** A turn waits for a search. Its start has a limit of the framework's own. */
 const SEARCH_DEADLINE_MS = 50_000;
@@ -31,10 +32,14 @@ export class MemoryToolsModule implements Module {
   private readonly main: MainReads | null;
   private readonly definitions: ToolDefinition[];
 
-  constructor(private readonly reads: MemoryReads, idleMs?: number) {
+  /** `timeline`: answers the timeline tool, which is offered with it only (nativeReview.v1TimelineTool). */
+  constructor(private readonly reads: MemoryReads, idleMs?: number, private readonly timeline?: (call: ToolCall) => ToolResult) {
     this.okfy = new OkfyProcess({ ...reads.server, requestTimeoutMs: SEARCH_DEADLINE_MS }, {}, idleMs);
     this.main = reads.readMain ? new MainReads(reads.root) : null;
-    this.definitions = reads.tools.map(name => ordinaryTool({ name }, reads.readMain) as unknown as ToolDefinition);
+    this.definitions = [
+      ...reads.tools.map(name => ordinaryTool({ name }, reads.readMain, timeline !== undefined) as unknown as ToolDefinition),
+      ...(timeline ? [V1_TIMELINE_TOOL] : []),
+    ];
   }
 
   async start(): Promise<void> {}
@@ -43,7 +48,9 @@ export class MemoryToolsModule implements Module {
   getTools(): ToolDefinition[] { return this.definitions; }
   async onProcess(): Promise<EventResponse> { return {}; }
 
-  async handleToolCall({ name, input }: ToolCall): Promise<ToolResult> {
+  async handleToolCall(call: ToolCall): Promise<ToolResult> {
+    const { name, input } = call;
+    if (this.timeline && name === V1_TIMELINE_TOOL_NAME) return this.timeline(call);
     const failed = (error: string): ToolResult => ({ success: false, isError: true, error });
     try {
       if (!this.reads.tools.includes(name)) refuse('tool is not available in ordinary turns');
@@ -58,9 +65,9 @@ export class MemoryToolsModule implements Module {
   }
 
   private async answer(name: string, input: Record<string, unknown>): Promise<{ text: string; isError: boolean }> {
-    if (this.main) return this.main.call(name, input, this.search);
+    if (this.main) return this.main.call(name, input, this.search, this.timeline !== undefined);
     const { root } = this.reads;
-    const answer = name === 'okfy_query' ? await scopedSearch(root, input, this.search) : scopedRead(root, name, input);
+    const answer = name === 'okfy_query' ? await scopedSearch(root, input, this.search, this.timeline !== undefined) : scopedRead(root, name, input);
     if (answer !== undefined) return { text: JSON.stringify(answer), isError: false };
     const { isError, content } = await this.okfy.read('okfy_show', input);
     return { text: textOf(content), isError: isError === true };

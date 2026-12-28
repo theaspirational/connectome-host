@@ -7,4 +7,4 @@
   answer or is too old for these arguments, the call says that the search did not run and never that nothing matches;
   `okfy_overview`, and `okfy_show` under `gitPublication`, do not need OKFy's search. Review searches no longer apply
   the bundle's lexicon, which the agent's never did. Needs an OKFy whose `okfy_query` takes `prefix`, `commit`,
-  `whole_words` and `excerpt_chars`.
+  `whole_words` and `excerpt_tokens`.

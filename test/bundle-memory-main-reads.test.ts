@@ -171,7 +171,7 @@ test('while main moves all the time every answer is whole: its list, links and t
       const subject = git('log', '-1', '--format=%s', found.commit);
       if (subject !== 'seed') {
         expect(found.results.map((x: Answer) => x.id).sort()).toEqual(['notes/a', `notes/r${subject}`]);
-        for (const { description } of found.results) expect(description).toStartWith(`round ${subject}`);
+        for (const { excerpt } of found.results) expect(excerpt).toStartWith(`round ${subject}`);
       }
       seen.add(found.commit);
     }
@@ -382,8 +382,8 @@ for await (const line of createInterface({ input: process.stdin })) {
     const ids = (answer: Answer) => answer.results.map((x: Answer) => x.id);
     const found = await r.ok('okfy_query', { text: "пам'яттю rc.4" });
     expect(found).toMatchObject({ scope: 'notes', commit: v, epoch: { status: 'none' },
-      results: [{ id: 'notes/memory', score: expect.any(Number), description: expect.stringContaining('title: Памʼять') }] });
-    expect(Object.keys(found.results[0])).toEqual(['id', 'score', 'description']);
+      results: [{ id: 'notes/memory', title: 'Памʼять', score: expect.any(Number), excerpt: 'rc.4\n\nСтіл.' }] });
+    expect(Object.keys(found.results[0])).toEqual(['id', 'title', 'score', 'excerpt']);
     expect(ids(await r.ok('okfy_query', { text: '2026-12-15', type: 'timeline' }))).toEqual(['notes/timeline/2026-12/r']);
     expect(ids(await reader(memoryReads()).ok('okfy_query', { text: 'пам’ять' })).sort()).toEqual(['notes/draft', 'notes/memory']);
   }, 60_000);

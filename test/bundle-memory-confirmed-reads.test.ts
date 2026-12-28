@@ -526,7 +526,7 @@ describe('confirmed reads: the existing path rules', () => {
     write('notes/n/p2050.md', 'nothing here');
     write('notes/a-needle.md', 'needle v2');
     commit('moved');
-    expect(answered(await search(reads, { text: 'needle' }))).toMatchObject({ results: [{ id: 'notes/n/p2050', description: 'needle v1' }] });
+    expect(answered(await search(reads, { text: 'needle' }))).toMatchObject({ results: [{ id: 'notes/n/p2050', excerpt: 'needle v1' }] });
   }, 30_000);
 });
 

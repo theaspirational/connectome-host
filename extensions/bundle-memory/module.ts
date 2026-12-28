@@ -15,7 +15,7 @@ import type { BundleMemoryCoordinator } from './coordinator.js';
 import type { PrivateMainRoundOpener } from './native-review.js';
 import type { ReviewMemory } from './okfy.js';
 import { MemoryToolsModule, type MemoryReads } from './memory-tools.js';
-import { V1_TIMELINE_TOOL, V1_TIMELINE_TOOL_NAME, readV1Timeline } from './timeline-read.js';
+import { V1_TIMELINE_TOOL_NAME, readV1Timeline } from './timeline-read.js';
 import { V1_HANDOFF_WAKE_EVENT, handoffWakeMessage } from './handoff-wake.js';
 import { detectPrivateTailCompactor, type PrivateTailCompactor } from './review-compaction.js';
 /** The AF companion seam, when this AF has it. */
@@ -43,10 +43,12 @@ function privateMainRoundOpenerOf(fw: AgentFramework, agentName: string): { open
  *   ordinary inference before any provider call is made.
  *
  * Tooling posture:
- *   Exposes no tools, except with nativeReview.v1TimelineTool the one read
- *   of the agent's own timeline (timeline-read.ts). The reads of notes/ are a
- *   module of their own (memory-tools.ts), which this one adds. The private
- *   review client is not an AF tool route.
+ *   Exposes no tools. The reads of notes/ and, with
+ *   nativeReview.v1TimelineTool, of the agent's own timeline are a module of
+ *   their own (memory-tools.ts), which this one adds. A conversation from
+ *   before that has calls of bundle-memory--timeline, and an agent may repeat
+ *   one: it is answered here as before. The private review client is not an
+ *   AF tool route.
  */
 export class BundleMemoryModule implements Module {
   readonly name = 'bundle-memory';
@@ -244,7 +246,8 @@ export class BundleMemoryModule implements Module {
     // Added here and not registered with the Host's modules: the tools then stand behind the framework's own, where those of
     // the memory server stood, and the request keeps the prefix the provider has cached. They are there when this returns.
     if (reads) {
-      framework.addModule(new MemoryToolsModule(reads)).catch((err: unknown) => {
+      framework.addModule(new MemoryToolsModule(reads, undefined,
+        this.coordinator.config.nativeReview.v1TimelineTool ? call => this.readTimeline(call) : undefined)).catch((err: unknown) => {
         console.error('[bundle-memory] the agent has no memory tools:', err);
       });
     }
@@ -282,27 +285,27 @@ export class BundleMemoryModule implements Module {
     await this.coordinator.closeReviewWriter();
   }
 
-  getTools(): ToolDefinition[] {
-    return this.coordinator.config.nativeReview.v1TimelineTool ? [V1_TIMELINE_TOOL] : [];
+  getTools(): ToolDefinition[] { return []; }
+
+  private readTimeline(call: ToolCall): ToolResult {
+    // The timeline read is the bound strategy's own (coordinator.readTimeline); no argument chooses it.
+    // Only a call the framework names this agent for is answered: it names the caller of every model
+    // call, so one without a name did not come that way.
+    if (call.callerAgentName !== this.coordinator.getAgentName()) {
+      return { success: false, isError: true, error: 'timeline: only the agent this memory belongs to can read its timeline' };
+    }
+    try {
+      const source = this.coordinator.readTimeline();
+      if (!source) return { success: false, isError: true, error: 'timeline: there is no timeline to read now' };
+      const read = readV1Timeline(source, call.input);
+      return read.ok ? { success: true, data: read.text } : { success: false, isError: true, error: read.error };
+    } catch {
+      return { success: false, isError: true, error: 'timeline: the timeline could not be read' };
+    }
   }
 
   async handleToolCall(call: ToolCall): Promise<ToolResult> {
-    if (call.name === V1_TIMELINE_TOOL_NAME && this.coordinator.config.nativeReview.v1TimelineTool) {
-      // The timeline read is the bound strategy's own (coordinator.readTimeline); no argument chooses it.
-      // Only a call the framework names this agent for is answered: it names the caller of every model
-      // call, so one without a name did not come that way.
-      if (call.callerAgentName !== this.coordinator.getAgentName()) {
-        return { success: false, isError: true, error: 'timeline: only the agent this memory belongs to can read its timeline' };
-      }
-      try {
-        const source = this.coordinator.readTimeline();
-        if (!source) return { success: false, isError: true, error: 'timeline: there is no timeline to read now' };
-        const read = readV1Timeline(source, call.input);
-        return read.ok ? { success: true, data: read.text } : { success: false, isError: true, error: read.error };
-      } catch {
-        return { success: false, isError: true, error: 'timeline: the timeline could not be read' };
-      }
-    }
+    if (call.name === V1_TIMELINE_TOOL_NAME && this.coordinator.config.nativeReview.v1TimelineTool) return this.readTimeline(call);
     return {
       success: false,
       isError: true,

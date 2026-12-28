@@ -13,6 +13,7 @@ import { BundleMemoryCoordinator } from '../extensions/bundle-memory/coordinator
 import { isolateMemoryTools } from '../extensions/bundle-memory/dispatch.js';
 import { BundleMemoryModule } from '../extensions/bundle-memory/module.js';
 import { ordinaryTool } from '../extensions/bundle-memory/notes-scope.js';
+import { V1_TIMELINE_TOOL } from '../extensions/bundle-memory/timeline-read.js';
 import { resolveBundleMemoryConfig } from '../extensions/bundle-memory/types.js';
 
 let root: string;
@@ -37,10 +38,11 @@ const memory = (): McplServerConfig => ({ id: 'memory', toolPrefix: 'memory', co
 const MEMORY = ['okfy_query', 'okfy_show', 'okfy_overview'];
 
 /** The tools of a framework made as the Host makes it (src/index.ts), whose OKFy cannot even be started. */
-async function offered(others: McplServerConfig[]) {
+async function offered(others: McplServerConfig[], timelineTool = false) {
   const isolated = isolateMemoryTools(recipe, [memory(), ...others], bundle, join(root, 'store'),
     Object.fromEntries(others.map(({ id }) => [id, { kind: 'open' as const }])), true);
-  const config = resolveBundleMemoryConfig({ bundlePath: bundle, dnaSha256: 'a'.repeat(64) });
+  const config = resolveBundleMemoryConfig({ bundlePath: bundle, dnaSha256: 'a'.repeat(64),
+    ...(timelineTool ? { readBeforeWrite: { enabled: true }, nativeReview: { enabled: true, v1Window: true, v1AutoStart: true, v1Handoff: true, v1Timeline: true, v1TimelineTool: true } } : {}) });
   const module = new BundleMemoryModule(new BundleMemoryCoordinator(config), undefined, () => isolated.reads);
   const framework = await AgentFramework.create({ storePath: join(root, `store-${others.length}`), membrane: new Membrane(new MockAdapter()),
     agents: [{ name: 'a', model: 'mock', systemPrompt: '' }], modules: [module], mcplServers: isolated.servers,
@@ -70,4 +72,14 @@ test('an agent with no other server keeps the tools that the framework offers be
   const at = names.indexOf('memory--okfy_query');
   expect(names.slice(at - 1, at + 4)).toEqual(['toolsets--close', ...MEMORY.map(name => `memory--${name}`), 'channel_list']);
   expect(names).toEqual(expect.arrayContaining(['think', 'journal', 'skip_reply', 'drafts']));
+});
+
+test('the timeline stands behind them, under their name', async () => {
+  const tools = await offered([], true);
+  const names = tools.map(tool => tool.name);
+  const at = names.indexOf('memory--okfy_query');
+  expect(names.slice(at - 1, at + 5)).toEqual(['toolsets--close', ...MEMORY.map(name => `memory--${name}`), 'memory--timeline', 'channel_list']);
+  expect(names.filter(name => name.includes('timeline'))).toEqual(['memory--timeline']);
+  expect(tools[at + 3]).toEqual({ ...V1_TIMELINE_TOOL, name: 'memory--timeline' });
+  expect(tools[at]!.description).toContain('use memory--timeline');
 });

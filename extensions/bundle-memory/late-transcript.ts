@@ -132,10 +132,10 @@ export interface LateSourceCut {
 
 /**
  * A resident's tool that only reads the bundle or the timeline: the memory connector's query and show under
- * any connector prefix, and the module's own timeline read. A write is never one.
+ * any connector prefix, and the timeline read, under the name that older conversations have it by too. A write is never one.
  */
 export function isMemoryReadTool(name: string): boolean {
-  return /(?:^|--)okfy_(?:query|show)$/.test(name) || name === 'bundle-memory--timeline';
+  return /(?:^|--)okfy_(?:query|show)$/.test(name) || name === 'memory--timeline' || name === 'bundle-memory--timeline';
 }
 
 type Block = Record<string, unknown>;

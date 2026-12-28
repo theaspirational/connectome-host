@@ -115,7 +115,7 @@ describe.skipIf(!OKFY_PYTHON)('OKFy as it is served', () => {
       write('notes/pasted.md', '---\ntype: note\ntitle: Pasted\n---\nTulips \u2028 and \u2029 lilies \u0085.\n');
       commit();
       const r = reader(readMain);
-      expect(await r.found('tulips')).toMatchObject([{ id: 'notes/pasted', description: expect.stringContaining('Tulips \u2028 and \u2029 lilies') }]);
+      expect(await r.found('tulips')).toMatchObject([{ id: 'notes/pasted', excerpt: expect.stringContaining('Tulips \u2028 and \u2029 lilies') }]);
       expect((await r.raw('okfy_show', { concept_id: 'notes/pasted' })).text).toContain('lilies');
       expect(ids(await r.found('\ud83c tulips \udf37'))).toEqual(['notes/pasted']);
     }, 60_000);
