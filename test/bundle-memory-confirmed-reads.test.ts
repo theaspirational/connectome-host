@@ -472,9 +472,9 @@ describe('confirmed reads: one part of a page', () => {
     const reads = bind();
     const { sha256 } = note(reads, 'notes/keys');
     const dates = { verified_at: '2026-12-20', expires: '2027-01-31' };
-    expect(answered(show(reads, 'notes/keys', { outline: true }))).toEqual({ id: 'notes/keys', sha256, ...dates, sections: ['Spare key', 'Garage', 'spare key'] });
+    expect(answered<object>(show(reads, 'notes/keys', { outline: true }))).toEqual({ id: 'notes/keys', sha256, ...dates, sections: ['Spare key', 'Garage', 'spare key'] });
     // By its text in any case; two of one name are both given, and only their links.
-    expect(answered(show(reads, 'notes/keys', { section: ' SPARE key' }))).toEqual({ id: 'notes/keys', sha256, ...dates, section: 'Spare key', truncated: false,
+    expect(answered<object>(show(reads, 'notes/keys', { section: ' SPARE key' }))).toEqual({ id: 'notes/keys', sha256, ...dates, section: 'Spare key', truncated: false,
       content: '## Spare key\nBoris, see [hub](hub.md).\n### Before\nAda.\n\n## spare key \nA second one.\n', links: [{ id: 'notes/hub', exists: true }] });
     expect(answered(show(reads, 'notes/keys', { section: 'Garage', max_chars: 9 }))).toMatchObject({ content: '## Garage', truncated: true, links: [] });
     // A model that fills in every field asks for the whole page.

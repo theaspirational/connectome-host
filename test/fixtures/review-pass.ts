@@ -74,14 +74,14 @@ export function scene(input: Scene = {}) {
     return [...ids].sort().map((id) => { const content = staged.get(id) ?? text(id)!; return { path: `${id}.md`, sha256: digest(content), content }; });
   };
   coordinator.reviewMemory = {
-    publications: { head: () => git('rev-parse', 'HEAD') },
+    publications: {},
     async readNote() { return ''; },
     async query(q: string) { return { query: q, results: [], omitted: [] }; },
     async show(id: string, options?: { maxChars?: number }) {
       const content = text(id);
       if (content === null) return { id, exists: false, truncated: false };
       const max = options?.maxChars ?? 8000;
-      return { id, exists: true, content: content.slice(0, max), sha256: digest(content), truncated: content.length > max };
+      return { id, exists: true, content: content.slice(0, max), sha256: digest(content), truncated: content.length > max, commit: git('rev-parse', 'HEAD') };
     },
     async takesOrigin() { return false; },
     async openPlan() {

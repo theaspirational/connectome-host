@@ -68,7 +68,18 @@ test.skipIf(!PYTHON)('half of a new version on disk: every read is still the who
 
   write('core/rule', page('Rule', 'Roses are red.'));
   commit();
-  expect((await memory.show('notes/a')).sha256).toBe(digest(next));
+  const shown = await memory.show('notes/a');
+  expect([shown.sha256, shown.commit]).toEqual([digest(next), git('rev-parse', 'HEAD')]);
+  // What a Gap Review is told of a page: when its file last changed in the version it was shown, whatever changed since.
+  const store = new BundleStore({ bundlePath: bundle, dnaSha256: '' });
+  git('commit', '-q', '--amend', '--no-edit', '--date', '2026-12-10T09:00:00+02:00');
+  const { commit: read } = await memory.show('notes/a');
+  write('notes/a', page('First', 'Later.'));
+  commit();
+  expect(store.pageWrittenAt(read!, 'notes/a')).toBe('2026-12-10T07:00:00.000Z');
+  expect([store.pageWrittenAt(read!, 'notes/none'), store.pageWrittenAt('main', 'notes/a')]).toEqual([null, null]);
+  write('notes/a', next);
+  commit();
   expect((await memory.query('orchard')).results.map(hit => hit.id).sort()).toEqual(['notes/a', 'notes/c']);
   expect((await memory.list()).concepts.map(concept => concept.id)).toEqual(['core/rule', 'notes/a', 'notes/c']);
 }, 60_000);
@@ -77,5 +88,8 @@ test.skipIf(!PYTHON)('without a commit to read (no gitPublication) the files are
   const memory = await review(false);
   write('notes/a', page('First', 'Orchard two.'));
   expect((await memory.query('orchard')).results.map(hit => hit.id)).toEqual(['notes/a']);
-  expect((await memory.show('notes/a')).content).toContain('Orchard two.');
+  const shown = await memory.show('notes/a');
+  expect(shown.content).toContain('Orchard two.');
+  // No commit, so no date of one is said of what can be a draft.
+  expect(shown.commit).toBeUndefined();
 }, 60_000);

@@ -65,6 +65,14 @@ describe('a Gap Review writes one timeline page and no other new page', () => {
     expect(timelineFoldState(s.text(s.timeline()[0]!)!)).toBe('unfolded');
   });
 
+  test('a recipe with its own text on the notes is not told the opposite beside it', async () => {
+    const own = 'Leave a page that differs as it is. The rest goes into "for_notes".';
+    const s = scene({ config: { prompts: { gap: { record: own } } } });
+    const { said } = await s.run('gap', [final({ action: 'no_change', candidates: [] })]);
+    expect(said[0]).toContain(own);
+    expect(said[0]).not.toContain('compare when each became so');
+  });
+
   test('another Review is not told it', async () => {
     const s = scene({ pages });
     const { said } = await s.run('idle', [lookup(['day'], [NOTE]), json({ action: 'no_change', summary: 'x', candidates: [], handoff: 'x' })]);

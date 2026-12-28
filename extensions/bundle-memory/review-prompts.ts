@@ -97,7 +97,7 @@ const CORRECTION_WHY: Readonly<Record<string, string>> = {
   'plan-patch-size': 'the "patch" makes {page} {bytes} bytes long, and at most {limit} fit',
   'update-drops-text':
     'the update of {page} takes away or rewrites text the page has now, and a Gap Review only adds: send a "patch" whose ' +
-    'each "new" holds its "old" text word for word, or leave the page as it is and say so in the record',
+    'each "new" holds its "old" text word for word, or put the addition into the timeline record',
   'plan-delete-linked':
     'the plan deletes {page}, and another page links to it ({links}): name the page that holds what it said in "replacedBy" ' +
     '(the Host has the links rewritten to it), or update the linking pages first, or keep the page',
@@ -732,9 +732,9 @@ const specs: Record<string, ReviewPromptSpec> = {
   },
   'gap.history': {
     text: '- Memory already holds what came after the stretch. Search your notes on every candidate and open the pages you may ' +
-      'change. "last_changed" beside a page you opened is when its text was last written: a page last changed before a ' +
-      'message of the stretch was sent does not know what that message says. On a page changed later, a statement is as old ' +
-      'as the date beside it.',
+      'change. "last_changed" beside a page you opened is when anything in its file last changed, a move or a rewritten ' +
+      'link included. A page last changed before a message was sent does not know that message. On a page changed later, go ' +
+      'by the date beside the statement, else by the page\'s "verified_at". With neither you cannot tell which is later.',
   },
   'gap.appendOnly': {
     text: '- Notes: add what is still worth knowing. On an existing page keep its present text word for word and add beside it, ' +
@@ -756,12 +756,13 @@ const specs: Record<string, ReviewPromptSpec> = {
   'gap.conflict': {
     text: '- Where the stretch says otherwise than a page, compare when each became so, and add at most one statement, right after ' +
       'the one it differs from, with its own date:\n' +
-      '  - The stretch is the later one: say what is so since when, and what it was before ("Since 3 December Boris has the ' +
-      'key, no longer Ada.").\n' +
+      '  - The stretch is the later one: say what became so and when, or "as of" the message\'s date if nobody said when, and ' +
+      'what it was before ("As of 3 December Boris has the key, no longer Ada.").\n' +
       '  - The page is the later one: leave the page as it is. Never set an older state beside it as the present one.\n' +
-      '  - You cannot tell: say what was so on that date, and that it is open which of the two is later.\n' +
-      '  The older statement stays: Idle Review makes one of the two. Name the page in the record. Leave "verified_at" and ' +
-      '"expires" as they are, since you checked no more of the page than this.',
+      '  - You cannot tell: leave the page as it is, and put the statement, its date and the page into {record}.\n' +
+      '  The older statement stays: a later Review makes one of the two. Name the page in the timeline record. Leave ' +
+      '"verified_at" and "expires" as they are, since you checked no more of the page than this.',
+    vars: ['record'],
   },
   'gap.noteSize': {
     text: '- A page holds at most {maxNoteBytes} bytes (UTF-8). When an addition would take a page over that, leave the page ' +

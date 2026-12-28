@@ -91,6 +91,8 @@ export interface ReviewShowResult {
   truncated: boolean;
   /** Set when a legacy Host-generated provenance ref was shown in compact form: its stored length. */
   provenanceCompacted?: { storedRefChars: number };
+  /** The commit it was read of (ReviewPublications.head); absent: the files. */
+  commit?: string;
 }
 
 function clampString(value: unknown, maxChars: number): string {
@@ -334,6 +336,7 @@ async function showMemory(
     content: truncated ? `${view.text.slice(0, maxChars)}…[truncated at ${maxChars} chars]` : view.text,
     sha256: value.sha256,
     truncated,
+    ...(commit ? { commit } : {}),
     ...(view.compacted ? { provenanceCompacted: { storedRefChars: view.compacted.storedRefChars } } : {}),
   };
 }

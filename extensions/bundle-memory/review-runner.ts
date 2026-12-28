@@ -2956,7 +2956,8 @@ export function lateReviewLines(p: ReviewPrompts = DEFAULT_REVIEW_PROMPTS, recor
     p.text('gap.intro'),
     p.text('gap.history'),
     p.text(record ? 'gap.record' : 'gap.appendOnly'),
-    p.text('gap.conflict'),
+    // A recipe's own text on the notes, worded before this one was a text of its own, says itself what to do then.
+    ...(p.overridden().includes(record ? 'gap.record' : 'gap.appendOnly') && !p.overridden().includes('gap.conflict') ? [] : [p.text('gap.conflict', { record: record ? '"for_notes"' : '"handoff"' })]),
     ...(record?.maxNoteBytes !== undefined ? [p.text('gap.noteSize', { maxNoteBytes: record.maxNoteBytes })] : []),
     p.text('gap.evidence', { maxRows: MAX_RBW_EVIDENCE_ROWS }),
     p.text('gap.planScope', { maxUpdates: MAX_NATIVE_PLAN_UPDATES }),
@@ -5802,7 +5803,7 @@ async function runReadBeforeWriteReview(params: {
               reason: `Read-before-write show unavailable/failed for ${conceptId}: ${err instanceof Error ? err.message : String(err)}`,
             };
           }
-          const writtenAt = late && read.exists ? coordinator.store.pageWrittenAt(reviewMemory.publications?.head?.() ?? '', conceptId) : null;
+          const writtenAt = late && read.exists && read.commit ? coordinator.store.pageWrittenAt(read.commit, conceptId) : null;
           roundShows.push({
             id: read.id,
             exists: read.exists,

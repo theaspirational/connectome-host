@@ -608,7 +608,7 @@ export class BundleStore {
     return { commit, pages };
   }
 
-  /** When the text the page has at `head` was written: the author's date of its last change there, in UTC. Null when Git does not say. */
+  /** When anything in the page's file last changed before `head`, a move or a rewritten link included: the author's date, in UTC. Null when Git does not say. */
   pageWrittenAt(head: string, conceptId: string): string | null {
     if (!COMMIT_RE.test(head)) return null;
     try {
