@@ -415,7 +415,7 @@ async function openHarness(
     ? () => openReviewMemory(isolated.reviewServer, {
         journal: () => coordinator.publications,
         scratch: pubScratch,
-        store: coordinator.store,
+        head: () => coordinator.store.gitHead(),
       })
     : () => openReviewMemory(isolated.reviewServer);
 
@@ -811,12 +811,13 @@ describe.skipIf(!OKFY_PYTHON)(`B3 gap retry with real OKFy (${SUPPORTS_GIT_PUBLI
     const { h, pack, clock, gap } = await buildRealOkfyGapScene();
     const branchPoint = h.cm.getAllMessages().at(-1)!.id;
 
+    let toldOf = '';
     // First pass writes `notes/meetings` via REAL OKFy, even with incomplete: true.
     expect(await tickLateAt(
       h,
       clock.now + 130_000,
       lookupMeetings,
-      () => textBlock(JSON.stringify({
+      (request: any) => (toldOf = JSON.stringify(request.messages.at(-1))) && textBlock(JSON.stringify({
         action: 'plan',
         summary: 'Wrote note from gap stretch (incomplete).',
         candidates: ['meeting schedule'],
@@ -832,6 +833,8 @@ describe.skipIf(!OKFY_PYTHON)(`B3 gap retry with real OKFy (${SUPPORTS_GIT_PUBLI
       })),
     )).toBe(2);
 
+    // The Review is told when the page it opened last changed, from the commit it was shown of.
+    if (SUPPORTS_GIT_PUBLICATION) expect(toldOf).toMatch(/last_changed[\\":]+\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.000Z/);
     expect(pack.noteBody(MEET)).toContain(GAP_APPEND_LINE);
     const gapNoteCommit = pack.commits().find(
       (c) => c.subject.startsWith(`memory(gap #${gap.ordinal}):`) && c.paths.includes(`${MEET}.md`),
