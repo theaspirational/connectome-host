@@ -53,6 +53,7 @@ async function hostWith(operators: Definition[], fate: (config: McplServerConfig
     if (outcome === 'throws') throw new Error(`${config.command ?? config.url} went away`);
   };
   const framework = {
+    stopping: false,
     getAllTools: () => [],
     getModule: (name: string) => (name === 'workspace' ? { name } : null),
     listMcplServers: () => [...rows.values()].map(({ config, connected, retrying }) => ({
@@ -321,6 +322,54 @@ describe('a running server whose change doesn\'t connect', () => {
   });
 });
 
+describe('what the words of the tool leave no doubt about', () => {
+  test('`reset` takes the agent\'s own changes out one by one, back to what the operator set', async () => {
+    const host = await hostWith([chat()], undefined, { overlay: { chat: { merge: true, env: { PORT: '3102', ROOM: 'b' }, disabledTools: ['*'], toolPrefix: 'talk' } } });
+    expect((await host.deploy({ id: 'chat', merge: true, reset: ['env.ROOM', 'disabledTools'] })).ok).toBe(true);
+    expect(saved()).toEqual({ chat: { merge: true, env: { PORT: '3102' }, toolPrefix: 'talk' } });
+    expect(host.running('chat')).not.toHaveProperty('disabledTools');
+    expect(host.running('chat').env).toMatchObject({ ROOM: (chat().env as Record<string, string>).ROOM, PORT: '3102' });
+    const none = await host.deploy({ id: 'chat', merge: true, reset: ['env.CHAT_TOKEN'] });
+    expect(none).toMatchObject({ ok: false, text: expect.stringContaining('`reset` names what you haven\'t set: env.CHAT_TOKEN.') });
+    expect((await host.deploy({ id: 'chat', merge: true, reset: ['env.PORT', 'toolPrefix'] })).text).toContain('It runs with the operator\'s definition');
+    expect(saved()).toEqual({});
+    expect(host.running('chat')).toEqual(asConnected(chat()));
+  });
+
+  test('`reset` in an entry of the agent\'s own, and where it can\'t be taken', async () => {
+    const host = await hostWith([chat()], undefined, { overlay: { mine: { command: 'node', args: ['a'], env: { A: '1', B: '2' }, enabledTools: ['x'] } } });
+    expect((await host.deploy({ id: 'mine', merge: true, reset: ['env.B', 'enabledTools'] })).ok).toBe(true);
+    expect(saved()).toEqual({ mine: { command: 'node', args: ['a'], env: { A: '1' } } });
+    expect((await host.deploy({ id: 'mine', merge: true, reset: ['command'] })).ok).toBe(false);
+    expect((await host.deploy({ id: 'mine', command: 'node', reset: ['args'] })).text).toContain('`reset` goes with `merge: true`');
+    expect(saved()).toEqual({ mine: { command: 'node', args: ['a'], env: { A: '1' } } });
+  });
+
+  test('an empty value changes nothing, and the answer says so', async () => {
+    const host = await hostWith([chat()], undefined, { overlay: { chat: { merge: true, disabledTools: ['*'] } } });
+    const said = await host.deploy({ id: 'chat', merge: true, disabledTools: [], toolPrefix: '' });
+    expect(said.text).toContain('Left as they were, since they came empty: disabledTools, toolPrefix; `reset` takes a field out.');
+    expect(saved()).toEqual({ chat: { merge: true, disabledTools: ['*'] } });
+  });
+
+  test('a change without `merge` of a server that exists is pointed to it', async () => {
+    const host = await hostWith([chat()]);
+    expect((await host.deploy({ id: 'chat', env: { ROOM: 'b' } })).text).toContain('There is a server "chat" already: to change only what you gave, and keep the rest, add `merge: true`.');
+    expect((await host.deploy({ id: 'new', command: 'node', toolPrefix: 'toolsets' })).text).toContain('the name of the host\'s module "toolsets"');
+  });
+
+  test('a server that goes away because the host stops hasn\'t failed: the change stays', async () => {
+    const host = await hostWith([chat()], (config) => config.command === 'other' ? 'drops' : 'connects');
+    const deploy = host.deploy({ id: 'chat', merge: true, command: 'other' });
+    host.framework.stopping = true;
+    expect((await deploy).text).toContain('your change is saved, and the next start tries it');
+    expect(host.calls).toEqual(['restart chat']);
+    expect(saved().chat).toMatchObject({ merge: true, command: 'other' });
+    await host.mod.fallBackAtStart();
+    expect(host.notes).toEqual([]);
+  });
+});
+
 describe('a start', () => {
   const HEAD = '[mcpl-admin] The host started without some of your connectors:\n';
 
@@ -359,7 +408,9 @@ describe('a start', () => {
       expect(host.rows.get('mine')!.connected).toBe(false);
       expect(host.notes).toEqual([{ participant: 'user', metadata: { hostNote: 'connectors' }, text: '[mcpl-admin] The connector "chat" didn\'t connect with your ' +
         `changes at this start. It runs with the operator's definition now. Your changes are still in your overlay: ${MERGE} corrects them or, with only the id, ` +
-        'tries them again, and mcpl-admin--mcpl_unload removes them.' }]);
+        'tries them again, and mcpl-admin--mcpl_unload removes them.' },
+      { participant: 'user', metadata: { hostNote: 'connectors' }, text: '[mcpl-admin] Your connector "mine" didn\'t connect at this start, so its tools are missing. ' +
+        `Each start waits for it, up to half a minute. mcpl-admin--mcpl_restart tries it again, ${MERGE} corrects it, and mcpl-admin--mcpl_unload removes it.` }]);
       expect(warned).toHaveBeenCalledWith(host.notes[0]!.text);
       expect(saved()).toEqual(overlay);
 

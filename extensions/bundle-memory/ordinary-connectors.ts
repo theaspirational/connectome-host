@@ -218,7 +218,9 @@ function protectedPathOf(protectedRoots: ProtectedRoots): (value: string) => boo
  * and none of the capabilities that reach the agent's requests to its model. */
 export function maskOrdinaryConnector(server: McplServerConfig, refuse: (reason: string) => never, roots: ProtectedRoots): McplServerConfig {
   const protectedPath = protectedPathOf(roots);
-  for (const value of [server.command, ...(server.args ?? []), ...Object.values(server.env ?? {})]) {
+  // `--dir=/a/path` too.
+  const args = (server.args ?? []).flatMap(arg => typeof arg === 'string' && /^-[^=]*=/.test(arg) ? [arg.slice(arg.indexOf('=') + 1)] : [arg]);
+  for (const value of [server.command, ...args, ...Object.values(server.env ?? {})]) {
     if (typeof value !== 'string' || !isAbsolute(value)) continue;
     if (protectedPath(value)) refuse('must not name a path inside the bundle or the Host session store, or in the private clones of its publications');
   }

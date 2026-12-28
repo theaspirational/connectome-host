@@ -12,6 +12,8 @@ import { sessionBundlePath, sessionBundles } from './session-bundle.js';
 const SAFE_MODULES = new Set(['history', 'notices', 'activity', 'subscriptionGc', 'wake', 'channelMode',
   // The agent changes its own connectors (each one through admitServer below) and restarts its own host.
   'mcplAdmin', 'selfRestart']);
+/** The agent's own connectors and its changes to the operator's, in the Host's working directory. */
+export const AGENT_CONNECTORS_FILE = 'own-connectors.json';
 const STDIO_FIELDS = new Set([
   'id', 'toolPrefix', 'command', 'args', 'env', 'enabledTools', 'disabledTools',
   'presentation', 'transport', 'protocol', 'toolHints', 'requestTimeoutMs',
@@ -200,6 +202,8 @@ export function isolateMemoryTools(
   return {
     reviewServer,
     ...(recipe.modules?.mcplAdmin ? { admitServer } : {}),
+    // A release before this one refuses to start over an entry in mcpl-servers.agent.json: under another name the way back stays open.
+    overlayFile: AGENT_CONNECTORS_FILE,
     /** The agent's own memory tools (memory-tools.ts). They need no server of the framework's. */
     reads,
     servers: ordinary,

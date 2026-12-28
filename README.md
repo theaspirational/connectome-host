@@ -642,7 +642,7 @@ The start and `connectome doctor` give these warnings:
 | `agent.proseRouting`, `agent.timezone`, `agent.autoContinue`, `agent.clock`, `agent.refusalHandling.autoRewind`, `speech.locus` | on every host |
 | `agent.responses.reasoningEffort` | with `agent.provider` `openai-codex` or `openai-responses` |
 | `agent.cacheTtl` | with `agent.provider` `anthropic` |
-| `agent.strategy.maxMessageTokens` | with the strategy `autobiographical` (the default), `frontdesk` or `bundle-memory` |
+| `agent.strategy.maxMessageTokens` | with the strategy `autobiographical` (the default) or `frontdesk` |
 | `agent.strategy.maxLiveImages`, `agent.strategy.imageStripDepthTokens`, `agent.strategy.toolResultMaxLastN`, `agent.strategy.toolUseInputMaxTokens`, `agent.strategy.summaryTargetTokens`, `agent.strategy.summaryParticipant`, `agent.strategy.summaryContextLabel`, `agent.strategy.identityReminder` | with the strategy `autobiographical` (the default) or `frontdesk` |
 | `extensions.bundle-memory.config.nativeReview.v1PressureStartPercent` | with the strategy `bundle-memory` and `nativeReview.v1Snapshot` |
 | `extensions.bundle-memory.config.nativeReview.v1EarlyStartPercent`, `….v1EarlyIdleMs` | with the strategy `bundle-memory` and `nativeReview.v1EarlyStartPercent` in the recipe |

@@ -131,6 +131,10 @@ export interface ToolIsolationResult {
    *  can't be used, which leaves that one out and stops nothing. Left out:
    *  the agent has no connectors of its own. */
   admitServer?: (server: McplServerConfig) => McplServerConfig;
+  /** The name of the file, in the working directory, that keeps the agent's
+   *  connectors in place of mcpl-servers.agent.json, where an earlier release
+   *  of the extension would refuse to start over them. */
+  overlayFile?: string;
 }
 
 /**
@@ -581,5 +585,6 @@ export function isolateTools(
   }
   return { servers: result.servers, denyToolsAtDispatch: result.denyToolsAtDispatch,
     ...(result.toolResultDirectory !== undefined ? { toolResultDirectory: result.toolResultDirectory } : {}),
-    ...(result.admitServer !== undefined ? { admitServer: result.admitServer } : {}) };
+    ...(result.admitServer !== undefined ? { admitServer: result.admitServer } : {}),
+    ...(result.overlayFile !== undefined ? { overlayFile: result.overlayFile } : {}) };
 }

@@ -724,7 +724,9 @@ export function ownSettingsAnswer(input: {
       }).join('\n'));
   }
 
-  if (readable.length > 0) sections.push(readable.map((setting) => {
+  const offered = readable.filter((setting) => isAvailable(setting, operator.recipe) || fromFile(setting.name));
+  const others = readable.filter((setting) => !offered.includes(setting));
+  if (offered.length > 0) sections.push(offered.map((setting) => {
     const available = isAvailable(setting, operator.recipe);
     const inForce = valueAt(start.recipe, setting.name);
     const now = !available ? `not available on this host: the host uses a resident's value for it only ${AVAILABILITY[setting.available].when}`
@@ -740,6 +742,11 @@ export function ownSettingsAnswer(input: {
       : available ? 'You may change it.' : 'Your operator\'s recipe lets you change it.';
     return `${setting.name}: ${now}. ${may}${available ? `\n  ${setting.words}\n  It takes ${takes(setting)}.` : ''}`;
   }).join('\n\n'));
+  if (others.length > 0) {
+    const kinds = [...new Set(others.map((setting) => setting.available))];
+    sections.push('Not available on this host. It uses a resident\'s value for these only\n' + kinds.map((kind) =>
+      `- ${AVAILABILITY[kind].when}: ${others.filter((setting) => setting.available === kind).map((setting) => setting.name).join(', ')}`).join('\n'));
+  }
 
   const place = filePlace(dataDir, operator.recipe, OWN_SETTINGS_FILE);
   const mounted = place.startsWith(`${OWN_SETTINGS_MOUNT}/`);

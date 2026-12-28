@@ -357,7 +357,7 @@ describe('mcpl_deploy', () => {
     const result = String((await call(mod, 'mcpl_deploy', { id: 'chat', command: 'node', disabledTool: ['post'], persist: true })).error);
     expectSays(
       result, 'Nothing was deployed or saved: "disabledTool", "persist" aren\'t fields of mcpl-admin--mcpl_deploy, which takes ' +
-      'id, merge, command, args, env, url,', 'enabledTools, disabledTools, presentation.',
+      'id, merge, command, args, env, url,', 'enabledTools, disabledTools, reset, presentation.',
     );
     expect(String((await call(mod, 'mcpl_deploy', { id: 'chat', command: 'node', disabledTool: ['post'] })).error))
       .toContain('"disabledTool" isn\'t a field of mcpl-admin--mcpl_deploy');

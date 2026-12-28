@@ -216,7 +216,7 @@ function usage(): string {
     '',
     'Host tool isolation is the admission the Host runs at start: the toolIsolation the recipe\'s',
     'bundle-memory extension registers, over the recipe\'s servers plus mcpl-servers.json of the',
-    'WORKING DIRECTORY. The agent\'s own connectors (mcpl-servers.agent.json there) are not checked:',
+    'WORKING DIRECTORY. The agent\'s own connectors (own-connectors.json there) are not checked:',
     'a start leaves out what it can\'t use of them.',
     'Run it from the directory the service starts in (a Kitchen service: its DATA_DIR) with the',
     'service\'s environment (DATA_DIR, AGENT_TIMEZONE, the recipe\'s ${VAR}s), or it checks other files.',

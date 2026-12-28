@@ -643,7 +643,7 @@ describe('what a start does with the file', () => {
     const used = start.check.entries.filter((entry) => entry.notUsed === null).map((entry) => entry.name);
     expect(used).toEqual(OWN_SETTINGS.filter((setting) => AVAILABILITY[setting.available].on(op.recipe)).map((setting) => setting.name));
     expect(used.filter((name) => !['always', 'replyJudge'].includes(OWN_SETTINGS.find((setting) => setting.name === name)!.available))).toEqual([
-      'agent.responses.reasoningEffort', 'agent.strategy.maxMessageTokens', `${REVIEW}.v1PressureStartPercent`, `${REVIEW}.v1EarlyStartPercent`,
+      'agent.responses.reasoningEffort', `${REVIEW}.v1PressureStartPercent`, `${REVIEW}.v1EarlyStartPercent`,
       `${REVIEW}.v1EarlyIdleMs`, `${REVIEW}.carryReasoning`, `${REVIEW}.v1IdleReview.quietAfterMs`, `${REVIEW}.v1IdleReview.quietMinIntervalMs`,
       `${REVIEW}.v1IdleReview.quietHours`]);
     for (const name of used) expect(valueAt(start.check.recipe, name)).toEqual(GOOD[name]);
@@ -758,8 +758,7 @@ describe('what a start does with the file', () => {
     const op = operator({ ownSettings: 'all', agent: { strategy: { type: 'passthrough' } } });
     const dir = dataDir({ own: { 'agent.strategy.maxLiveImages': 3 } });
     expect(startOwnSettings(op, dir).check.entries[0]!.notUsed?.kind).toBe('not-available');
-    expect(answer(op, dir)).toContain('agent.strategy.maxLiveImages: not available on this host: the host uses a resident\'s value for it only ' +
-      'with the strategy "autobiographical" or "frontdesk". Your operator\'s recipe lets you change it.');
+    expect(answer(op, dir)).toMatch(/Not available on this host\. It uses a resident's value for these only\n(?:- .*\n)*- with the strategy "autobiographical" or "frontdesk": .*agent\.strategy\.maxLiveImages/);
   });
 
   test('a rule: the entry is not used, its reason quotes the rule in the resident\'s frame, and a second entry is in force (case 12, 27)', () => {
@@ -941,7 +940,7 @@ describe('the tool', () => {
   test('"read": it shows them all, and says that none may change (case 4)', () => {
     const op = operator({ ownSettings: 'read' });
     const text = answer(op, dataDir());
-    for (const name of OWN_SETTING_NAMES) expect(text).toContain(`${name}: `);
+    for (const name of OWN_SETTING_NAMES) expect(text).toContain(name);
     expect(text).toContain('agent.clock: {"intervalMinutes":10}, which the host sets, since neither the recipe nor your file sets it.');
     expect(text).toContain('Your operator\'s recipe lets you read these settings, and it lets you change none of them.');
   });
@@ -1110,7 +1109,7 @@ describe('the settings module', () => {
       change: (change) => { asked.push(change); return change.reset.length > 0 ? { ok: false, text: 'no' } : { ok: true, text: 'done' }; } });
     const call = (input: unknown, callerAgentName = 'ember') => mod.handleToolCall({ id: 'c', name: 'own', input: input as Record<string, unknown>, callerAgentName });
     expect(Object.keys(mod.getUtilities()[0]!.inputSchema.properties ?? {})).toEqual(['set', 'reset']);
-    expect(mod.getUtilities()[0]!.description).toContain('They are yours to change, without asking anyone.');
+    expect(mod.getUtilities()[0]!.description).toContain('they are yours to change without asking.');
     expect(await call({})).toEqual({ success: true, data: 'the answer' });
     expect(await call({ set: { 'agent.clock': false } })).toEqual({ success: true, data: 'done' });
     expect(await call({ reset: ['agent.clock'] })).toEqual({ success: false, isError: true, error: 'no' });

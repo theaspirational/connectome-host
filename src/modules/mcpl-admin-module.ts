@@ -64,6 +64,8 @@ export interface McplStart {
   /** Every server as the framework gets it. */
   servers: readonly McplServerConfig[];
   overlay: OverlayAtStart;
+  /** The file that the overlay was read from. */
+  overlayPath?: string;
   /** An agent's definition as the framework gets it, or a throw that says why it can't be used. Null: it has none of its own. */
   admit: ((server: ServerDefinition) => ServerDefinition) | null;
 }
@@ -170,6 +172,7 @@ export class McplAdminModule implements Module {
   /** What the start made of the connectors, before the framework is created. */
   setStart(start: McplStart): void {
     this.atStart = start;
+    if (start.overlayPath !== undefined) this.overlayPath = start.overlayPath;
     this.setOperatorServers(start.operators);
     this.working.clear();
     for (const server of start.servers) this.working.set(server.id, server);
@@ -184,20 +187,30 @@ export class McplAdminModule implements Module {
 
   /**
    * A connector of the operator's that the agent changed and that doesn't connect at the start runs with the operator's
-   * definition instead, until the agent deploys it again. The agent's entry stays in its file.
+   * definition instead, until the agent deploys it again. The agent's entry stays in its file. Of its own that don't
+   * connect, the agent is told.
    */
   async fallBackAtStart(): Promise<void> {
     const start = this.atStart;
     if (!start) return;
     for (const id of start.overlay.own) {
       const operators = start.base.find((server) => server.id === id);
-      if (!operators) continue;
       await this.forServer({ id }, async () => {
         const framework = this.framework;
         // Its entry can be another by now, since the agent can deploy at once.
         if (!framework || this.working.get(id) !== start.servers.find((server) => server.id === id)) return ok('');
         const status = await this.settled(framework, id);
-        if (!status || status.connected || status.retrying || status.closedTab) return ok('');
+        // A server that goes away because the host stops hasn't failed.
+        if (framework.stopping || !status || status.connected || status.retrying || status.closedTab) return ok('');
+        const tell = (text: string): ToolResult => {
+          console.warn(text);
+          this.ctx?.addMessage('user', [{ type: 'text', text }], hostNoteMetadata('connectors'));
+          return ok('');
+        };
+        if (!operators) {
+          return tell(`[mcpl-admin] Your connector "${id}" didn't connect at this start, so its tools are missing. Each start waits for it, ` +
+            `up to half a minute. ${RESTART} tries it again, ${DEPLOY} with \`merge: true\` corrects it, and ${UNLOAD} removes it.`);
+        }
         let result: string;
         try {
           await framework.restartMcplServer(id, operators);
@@ -206,11 +219,8 @@ export class McplAdminModule implements Module {
         } catch (error) {
           result = `The operator's definition doesn't connect either: ${sentence(reasonText(error))}`;
         }
-        const text = `[mcpl-admin] The connector "${id}" didn't connect with your changes at this start. ${result} Your changes are ` +
-          `still in your overlay: ${DEPLOY} with \`merge: true\` corrects them or, with only the id, tries them again, and ${UNLOAD} removes them.`;
-        console.warn(text);
-        this.ctx?.addMessage('user', [{ type: 'text', text }], hostNoteMetadata('connectors'));
-        return ok('');
+        return tell(`[mcpl-admin] The connector "${id}" didn't connect with your changes at this start. ${result} Your changes are ` +
+          `still in your overlay: ${DEPLOY} with \`merge: true\` corrects them or, with only the id, tries them again, and ${UNLOAD} removes them.`);
       }).catch((error) => console.warn(`[mcpl-admin] "${id}": ${reasonText(error)}`));
     }
   }
@@ -348,12 +358,14 @@ export class McplAdminModule implements Module {
       {
         name: 'mcpl_deploy',
         description:
-          'Add an MCPL server, or change one: persist it to your agent overlay (survives host ' +
-          'restarts) and hot-connect it now — its tools work at once, and the answer lists the new ones. ' +
-          'Your connectors are yours to add and change. ' +
+          // The listing of the settings toolset shows the first sentence alone.
+          'Add a connector, or with merge: true change only the given fields of one, the operator\'s too: yours to do without asking. ' +
+          'It is an MCPL server; it is persisted to your agent overlay (survives host ' +
+          'restarts) and hot-connected now — its tools work at once, and the answer lists the new ones. ' +
           'To change a server that exists, the operator\'s included, give `merge: true` and only what changes: ' +
           'the rest stays, such as its token. A list field is given whole; `env` is merged by name, ' +
-          'and null takes a name out. With only `id`, `merge: true` loads the server as it is defined, such as an ' +
+          'and null takes a name out. `reset` undoes your own changes: it names fields, or `env.NAME`, that go back to what the ' +
+          'operator set, or go where only you set them. With only `id`, `merge: true` loads the server as it is defined, such as an ' +
           'operator\'s that you unloaded. If a running server doesn\'t connect with its new settings, the host puts its last ' +
           'working ones back and says why. Without `merge` the entry is replaced whole. ' +
           'For a new server provide either `command` (stdio, spawned as the host user) or `url` ' +
@@ -384,6 +396,7 @@ export class McplAdminModule implements Module {
             disabledFeatureSets: { type: 'array', items: { type: 'string' }, description: 'Feature-set deny-list; wins over enabled.' },
             enabledTools: { type: 'array', items: { type: 'string' }, description: 'Tool allow-list (bare names, * wildcard). Omit or pass [] for all offered.' },
             disabledTools: { type: 'array', items: { type: 'string' }, description: 'Tool deny-list; wins over enabledTools.' },
+            reset: { type: 'array', items: { type: 'string' }, description: 'With `merge`: names of fields, or env.NAME, whose value of yours is taken out.' },
             presentation: {
               type: 'string',
               enum: [...SERVER_PRESENTATIONS],
@@ -668,6 +681,8 @@ export class McplAdminModule implements Module {
       problems.push(`\`merge\` is true or false, not ${shown(input.merge)}.`);
     }
     const merge = input.merge === true;
+    if (input.reset !== undefined && input.reset !== null && !Array.isArray(input.reset)) problems.push('`reset` is a list of names, such as ["env.NAME", "enabledTools"].');
+    else if (!merge && Array.isArray(input.reset) && input.reset.length > 0) problems.push('`reset` goes with `merge: true`: without it the entry is replaced whole.');
 
     const given = (v: unknown): boolean => v !== undefined && v !== null;
     const givenText = (v: unknown): boolean => given(v) && !(typeof v === 'string' && v.trim() === '');
@@ -679,6 +694,9 @@ export class McplAdminModule implements Module {
     const url = givenText(input.url) ? input.url : undefined;
     if (command === undefined && url === undefined && !merge) {
       problems.push(
+        (id !== '' && (this.operatorServers.has(id) || framework.listMcplServers().some((s) => s.id === id))
+          ? `There is a server "${id}" already: to change only what you gave, and keep the rest, add \`merge: true\`. To replace it whole: `
+          : '') +
         'Neither `command` nor `url` was given, or both were empty: give `command`, the executable to spawn for a ' +
         'stdio server, or `url`, the ws:// or wss:// address of a WebSocket server.',
       );
@@ -753,6 +771,7 @@ export class McplAdminModule implements Module {
       asideNote = reasonText(error);
     }
 
+    const named = new Set(Object.keys(fields));
     const operator = this.operatorDefinitions.find((d) => d.id === id);
     const previous = entryOf(overlay, id);
     // Alone, the fields are the entry. With `merge` they change the agent's own entry or, over the operator's, become one that holds
@@ -761,11 +780,16 @@ export class McplAdminModule implements Module {
     let wholeOperators = false;
     if (merge && idOk) {
       const own = previous !== undefined && this.entryProblem(id, previous) === null && !overlayEntryTombstones(previous) ? previous : undefined;
-      if (own !== undefined && own.merge !== true) entry = changedDefinition(own as Record<string, unknown>, fields) as AgentOverlayEntry;
+      const reset = Array.isArray(input.reset) ? input.reset.map(String) : [];
+      const kept = withoutFields(own as Record<string, unknown> | undefined, reset);
+      const absent = reset.filter((name) => !hasField(own as Record<string, unknown> | undefined, name));
+      if (absent.length > 0) problems.push(`\`reset\` names what you haven't set: ${absent.join(', ')}. ${LIST} shows your changes.`);
+      if (own !== undefined && own.merge !== true) entry = changedDefinition(kept, fields) as AgentOverlayEntry;
       else if (operator !== undefined) {
-        entry = { ...own, ...fields, merge: true } as AgentOverlayEntry;
-        const env = { ...(own?.env as object | undefined), ...(fields.env && typeof fields.env === 'object' ? fields.env as object : undefined) };
+        entry = { ...kept, ...fields, merge: true } as AgentOverlayEntry;
+        const env = { ...(kept.env as object | undefined), ...(fields.env && typeof fields.env === 'object' ? fields.env as object : undefined) };
         if (Object.keys(env).length > 0) entry.env = env as Record<string, string>;
+        else delete entry.env;
         wholeOperators = Object.keys(entry).every((k) => k === 'merge');
       } else {
         problems.push(`There is no server "${id}" to change: ${LIST} shows those there are, and without \`merge\` this adds one.`);
@@ -775,7 +799,7 @@ export class McplAdminModule implements Module {
     const reading = readOverlayEntryOver(entry, operator, { strict: true });
     const effective = (reading.entry ?? {}) as AgentOverlayEntry;
     const problem = reading.problem ?? null;
-    const malformed = problem !== null && problem !== NAMES_NOTHING && (!merge || problems.length === 0);
+    const malformed = problem !== null && (merge ? problems.length === 0 : problem !== NAMES_NOTHING);
     if (malformed) problems.push(`The entry would be malformed: ${problem}.`);
     if (idOk && reading.entry !== undefined) fields.toolPrefix = effective.toolPrefix;
 
@@ -820,6 +844,10 @@ export class McplAdminModule implements Module {
     const before = framework.listMcplServers().find(s => s.id === id);
     const alreadyLoaded = before !== undefined;
     const lastWorking = before?.connected ? this.working.get(id) : undefined;
+    // An empty value isn't an instruction: some models' tool calls carry one for every field that they leave out.
+    const empty = merge ? Object.keys(input).filter((k) => !['id', 'merge', 'reset'].includes(k) && given(input[k]) && !named.has(k)) : [];
+    const emptyNote = empty.length === 0 ? '' : ` Left as ${empty.length === 1 ? 'it was, since it came' : 'they were, since they came'} empty: ${empty.join(', ')}; ` +
+      '`reset` takes a field out.';
     const toolsBefore = new Set(framework.getAllTools().map((t) => t.name));
     progress.changed = true;
     try {
@@ -837,7 +865,7 @@ export class McplAdminModule implements Module {
       );
     }
 
-    const note = this.overlayNote(id, overlay, true) + asideNote;
+    const note = emptyNote + this.overlayNote(id, overlay, true) + asideNote;
     let failure: string | undefined;
     try {
       if (alreadyLoaded) {
@@ -858,6 +886,9 @@ export class McplAdminModule implements Module {
     // Only a server that replaced a working one waits: there is something to go back to.
     const status = lastWorking !== undefined && failure === undefined ? await this.settled(framework, id)
       : framework.listMcplServers().find(s => s.id === id);
+    if (lastWorking !== undefined && framework.stopping) {
+      return fail(`"${id}" wasn't tried to the end, since the host is stopping: your change is saved, and the next start tries it.`);
+    }
     if (lastWorking !== undefined && (failure !== undefined || !status?.connected)) {
       return fail(await this.goBack(framework, id, previous, lastWorking, failure ?? 'it connected and went away again at once') + asideNote);
     }
@@ -869,8 +900,8 @@ export class McplAdminModule implements Module {
       );
     }
     this.working.set(id, config);
-    const tab = fields.presentation === 'tab' || fields.presentation === 'closed-tab'
-      ? ` It's saved as a ${fields.presentation}, whose tools start out of the tool list of an agent that may call ` +
+    const tab = effective.presentation === 'tab' || effective.presentation === 'closed-tab'
+      ? ` It's saved as a ${effective.presentation}, whose tools start out of the tool list of an agent that may call ` +
         `toolsets--open and toolsets--act: toolsets--open {"server": "${id}"} lists them for toolsets--act.`
       : this.newTools(framework, status.toolPrefix, toolsBefore);
     return ok(
@@ -942,6 +973,7 @@ export class McplAdminModule implements Module {
     const id = typeof input.id === 'string' ? input.id.trim() : '';
     const problems: string[] = [];
     if (!id) problems.push(`${RESTART} needs \`id\` as text, the server's id as ${LIST} shows it.`);
+    if (this.keptByHost(id)) problems.push(`the host keeps "${id}" to itself and restarts it when it must.`);
     const undeclared = this.undeclared('mcpl_restart', input);
     if (undeclared) {
       const forDeploy = undeclared.keys.filter((k) => this.declared('mcpl_deploy').includes(k));
@@ -1044,7 +1076,7 @@ export class McplAdminModule implements Module {
     prefix: string,
     overlay: Record<string, AgentOverlayEntry>,
   ): string | null {
-    if (framework.getModule(prefix)) return `the name of the host's module "${prefix}"`;
+    if (framework.getModule(prefix) || prefix === 'toolsets') return `the name of the host's module "${prefix}"`;
     const prefixOf = (s: { id: string; toolPrefix?: unknown }): string =>
       typeof s.toolPrefix === 'string' ? s.toolPrefix : `mcpl--${s.id}`;
     const others = Object.fromEntries(Object.entries(overlay).filter(([key]) => key !== id));
@@ -1199,6 +1231,30 @@ export class McplAdminModule implements Module {
       );
     }
   }
+}
+
+/** Whether an entry sets the field `name`, or the environment variable of `env.NAME`. */
+function hasField(entry: Record<string, unknown> | undefined, name: string): boolean {
+  if (entry === undefined || name === 'merge') return false;
+  if (!name.startsWith('env.')) return Object.hasOwn(entry, name);
+  return typeof entry.env === 'object' && entry.env !== null && Object.hasOwn(entry.env, name.slice(4));
+}
+
+function withoutFields(entry: Record<string, unknown> | undefined, names: readonly string[]): Record<string, unknown> {
+  const out: Record<string, unknown> = { ...entry };
+  for (const name of names) {
+    if (!hasField(out, name)) continue;
+    if (name.startsWith('env.')) {
+      const { [name.slice(4)]: _taken, ...env } = out.env as Record<string, unknown>;
+      if (Object.keys(env).length > 0) out.env = env;
+      else delete out.env;
+    } else {
+      delete out[name];
+      // What runs it is one choice: a command with its args, or a url.
+      if (name === 'command' || name === 'url') for (const k of ['command', 'args', 'url', 'transport']) if (out[k] === null || k !== 'args') delete out[k];
+    }
+  }
+  return out;
 }
 
 function entryOf(overlay: Record<string, AgentOverlayEntry>, id: string): AgentOverlayEntry | undefined {

@@ -214,6 +214,9 @@ export { AGENT_OVERLAY_FILE_NAME, AGENT_OVERLAY_FILE_ENV } from './update/agent-
  *  directory. */
 export const DEFAULT_AGENT_OVERLAY_PATH = agentOverlayPath(process.cwd(), process.env);
 
+/** The overlay that this host's start read, which an extension's tool isolation can name (overlayFile). */
+export const overlayInUse = { path: DEFAULT_AGENT_OVERLAY_PATH };
+
 /**
  * An overlay entry is either a full server definition (agent-deployed, loads
  * unconditionally — no recipe opt-in needed) or a tombstone `{disabled: true}`
@@ -770,7 +773,7 @@ export function overlayAtStart(input: {
   const take = ([id, entry]: [string, AgentOverlayEntry]): void => {
     const at = servers.findIndex((s) => s.id === id);
     if (input.admit === null) {
-      skipped.push({ id, why: 'this agent isn\'t let change its connectors (the recipe\'s modules.mcplAdmin)' });
+      skipped.push({ id, why: 'this agent isn\'t let change its connectors here (modules.mcplAdmin, or an extension that isolates its tools)' });
       return;
     }
     const operator = input.operator.find((s) => s.id === id);

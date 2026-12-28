@@ -5,7 +5,7 @@
   reason, and nothing changes. A call without arguments reads, as before.
   `agent.allowedTools` needs only `settings--own` for this, and no warning asks
   for `workspace--write` any more.
-- `ownSettings` covers nine more settings, so `"all"` does too:
+- `ownSettings` covers eight more settings, so `"all"` does too:
   - `agent.responses.reasoningEffort`, with an OpenAI provider. If the provider
     refuses a request with the agent's effort and takes it with the recipe's,
     the recipe's is in force again, and the agent is told.
@@ -15,4 +15,3 @@
     `v1EarlyStartPercent`, `v1EarlyIdleMs`, `carryReasoning`, and of
     `v1IdleReview` `quietAfterMs`, `quietMinIntervalMs` and `quietHours`. The
     extension loads again with them.
-  - `agent.strategy.maxMessageTokens` is there with `bundle-memory` too.

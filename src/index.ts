@@ -90,7 +90,7 @@ import { askHidden } from './setup/terminal-secret.js';
 import { speakerOf } from './speaker.js';
 import { TtsRelayModule } from './modules/tts-relay-module.js';
 import { InstructionsModule } from './modules/instructions-module.js';
-import { operatorServers, composeMcplChildEnv, overlayAtStart, overlayWarnings, accessHomeRefusal, DEFAULT_CONFIG_PATH, DEFAULT_AGENT_OVERLAY_PATH } from './mcpl-config.js';
+import { operatorServers, composeMcplChildEnv, overlayAtStart, overlayWarnings, accessHomeRefusal, AGENT_OVERLAY_FILE_ENV, DEFAULT_CONFIG_PATH, DEFAULT_AGENT_OVERLAY_PATH, overlayInUse } from './mcpl-config.js';
 import { toolClassConfig } from './tool-lifecycle-config.js';
 import { batchModeStartNotice, batchTeardownNotice, batchWebUiNotice, batchEchoLine, BATCH_MCPL_LOG_NOTE } from './batch-mode.js';
 import { createPipedTurns, switchFollowing, traceFollower } from './piped-turns.js';
@@ -504,6 +504,7 @@ async function createFramework(
       selfRestart: selfRestartOn,
       selfUpdate: modules.selfUpdate === true,
       headless,
+      changesItself: mcplAdminModule !== null && changesSettings(recipe.ownSettings),
       ...(installHere ? { installCommand: installCommandAt(installHere.root) } : {}),
       ...(srCfg.cooldownMinutes !== undefined ? { cooldownMinutes: srCfg.cooldownMinutes } : {}),
     }));
@@ -578,10 +579,7 @@ async function createFramework(
 
   const allServers = operatorServers(recipe);
 
-  // The recipe's access grants were checked at main()'s start (accessHomeRefusal);
-  // the agent overlay's are warned of here, since the agent can deploy them again.
   type ServerDefinition = { id: string } & Record<string, unknown>;
-  for (const line of overlayWarnings(allServers, DEFAULT_AGENT_OVERLAY_PATH, identityModule ? (named) => identityModule!.accessFault(named) : undefined)) console.warn(line);
   const asConnected = (server: ServerDefinition): ServerDefinition => {
     const withEnv: { id: string; command?: string; url?: string; [k: string]: unknown } = {
       ...server,
@@ -617,6 +615,11 @@ async function createFramework(
   // before anything is left out of it, and decides what the framework connects.
   const operatorsFinal = allServers.map(asConnected);
   const isolated = isolateTools(extensionRegistry, recipe, operatorsFinal as unknown as McplServerConfig[], storePath);
+  const overlayPath = isolated?.overlayFile !== undefined && !process.env[AGENT_OVERLAY_FILE_ENV] ? resolve(isolated.overlayFile) : DEFAULT_AGENT_OVERLAY_PATH;
+  overlayInUse.path = overlayPath;
+  // The recipe's access grants were checked at main()'s start (accessHomeRefusal);
+  // the agent overlay's are warned of here, since the agent can deploy them again.
+  for (const line of overlayWarnings(allServers, overlayPath, identityModule ? (named) => identityModule!.accessFault(named) : undefined)) console.warn(line);
   // Then the agent's overlay, entry by entry: none of them stops the start.
   const admitOwn = isolated ? isolated.admitServer ?? null : (server: McplServerConfig) => server;
   const admitServer = admitOwn && ((server: ServerDefinition): ServerDefinition =>
@@ -624,12 +627,12 @@ async function createFramework(
   const withOverlay = overlayAtStart({
     operator: allServers,
     base: (isolated?.servers ?? operatorsFinal) as unknown as ServerDefinition[],
-    overlayPath: DEFAULT_AGENT_OVERLAY_PATH,
+    overlayPath,
     admit: admitServer,
     taken: [...moduleInstances.map((module) => module.name), 'toolsets'],
   });
   for (const { id, why, malformed } of withOverlay.skipped) {
-    if (!malformed) console.warn(`[mcpl] server "${id}": the agent overlay (${DEFAULT_AGENT_OVERLAY_PATH}) entry isn't used: ${why}` +
+    if (!malformed) console.warn(`[mcpl] server "${id}": the agent overlay (${overlayPath}) entry isn't used: ${why}` +
       (allServers.some((server) => server.id === id) ? '; the operator\'s definition loads' : ''));
   }
   const connected = withOverlay.servers as unknown as McplServerConfig[];
@@ -648,7 +651,7 @@ async function createFramework(
     ? withEmptyResponseWake(wakePolicy, recipeErrorPolicy)
     : wakePolicy ?? recipeErrorPolicy;
   mcplAdminModule?.setStart({ operators: allServers, base: (isolated?.servers ?? operatorsFinal) as unknown as McplServerConfig[],
-    servers: mcplServers, overlay: withOverlay, admit: admitServer });
+    servers: mcplServers, overlay: withOverlay, overlayPath, admit: admitServer });
   const framework = await AgentFramework.create({
     storePath,
     membrane,

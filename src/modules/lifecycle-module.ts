@@ -39,6 +39,8 @@ export interface LifecycleModuleConfig {
   update?: HostUpdate;
   headless: boolean;
   installCommand?: string;
+  /** The agent may change its settings or connectors: this tool, which its list always shows, says so and where. */
+  changesItself?: boolean;
 }
 
 function readHostVersion(): string | undefined {
@@ -63,7 +65,11 @@ const TOOL_DESCRIPTION =
   'Your memory and workspace persist. With prompt caching on, a restart that picks up changed tools or a changed ' +
   'system prompt writes your prompt cache afresh on your first turn after it. ' +
   "After the restart, one line in the host's main conversation says who asked, when, why, and when the host came back. " +
+  'It starts no turn: you go on with the next message that wakes you, so say what you must before you restart. ' +
   '`cancel: true` disarms a pending restart, whoever asked for it. There is a cooldown between restarts.';
+
+const CHANGES_ITSELF = 'Your own settings and your connectors are yours to change without asking, and you can add connectors: ' +
+  'toolsets--open {"toolset": "settings"} lists the tools for it.';
 
 const UPDATE_ACTIONS = ['check', 'notes', 'install', 'restart', 'cancel'] as const;
 
@@ -124,6 +130,7 @@ export class LifecycleModule implements Module {
   private readonly headless: boolean;
   private readonly command: string;
   private readonly ownInstall: boolean;
+  private readonly changesItself: boolean;
 
   constructor(config: LifecycleModuleConfig) {
     this.dataDir = config.dataDir;
@@ -137,6 +144,7 @@ export class LifecycleModule implements Module {
     this.update = config.update ?? hostUpdate;
     this.headless = config.headless;
     this.command = config.installCommand ?? 'connectome';
+    this.changesItself = config.changesItself ?? false;
     this.ownInstall = config.installCommand !== undefined;
   }
 
@@ -163,7 +171,7 @@ export class LifecycleModule implements Module {
   private restartTool(): ToolDefinition {
     return {
       name: 'restart',
-      description: TOOL_DESCRIPTION,
+      description: this.changesItself ? `${TOOL_DESCRIPTION} ${CHANGES_ITSELF}` : TOOL_DESCRIPTION,
       inputSchema: {
         type: 'object',
         properties: {

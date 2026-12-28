@@ -34,7 +34,7 @@ import { asOwnRow, OperatorActionError, type Agent, type AgentFramework, type Op
 import { type ContextManager, type MessageMetadata } from '@animalabs/context-manager';
 import type { Recipe } from './recipe.js';
 import type { CredentialActionId, CredentialState } from './credential-state.js';
-import { readMcplServersFile, saveMcplServers, DEFAULT_CONFIG_PATH, DEFAULT_AGENT_OVERLAY_PATH } from './mcpl-config.js';
+import { readMcplServersFile, saveMcplServers, DEFAULT_CONFIG_PATH, overlayInUse } from './mcpl-config.js';
 import { buildBugReport, composedServerConfigs, gatherBugReportFacts, runtimeMode, type LiveSetup } from './bug-report.js';
 import { parseCommand } from './command-name.js';
 import type { Line } from './output-line.js';
@@ -1146,7 +1146,7 @@ function handleBug(command: string, app: AppContext): CommandResult {
     };
   }
   const dataDir = resolve(process.env.DATA_DIR || './data');
-  const servers = composedServerConfigs(app.recipe.mcpServers, DEFAULT_CONFIG_PATH, DEFAULT_AGENT_OVERLAY_PATH);
+  const servers = composedServerConfigs(app.recipe.mcpServers, DEFAULT_CONFIG_PATH, overlayInUse.path);
   const framework = app.framework;
   const agent = (app.agentName ? framework.getAgent(app.agentName) : undefined) ?? framework.getAllAgents()[0];
   const facts = gatherBugReportFacts({

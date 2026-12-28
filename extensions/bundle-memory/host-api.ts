@@ -71,6 +71,7 @@ export interface ToolIsolationResult {
   denyToolsAtDispatch: string[];
   toolResultDirectory?: string;
   admitServer?: (server: McplServerConfig) => McplServerConfig;
+  overlayFile?: string;
 }
 
 export interface RecipeValidatorContext {

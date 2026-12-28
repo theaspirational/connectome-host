@@ -30,8 +30,9 @@ const OWN_TOOL_READS =
 
 const OWN_TOOL_DESCRIPTIONS = {
   read: `${OWN_TOOL_READS} Your operator\'s recipe lets you change none of them.`,
-  change: `${OWN_TOOL_READS} They are yours to change, without asking anyone. ` +
-    'Call it with no arguments to read them. ' +
+  // The listing of the settings toolset shows the first sentence alone.
+  change: 'Read and change your own settings: set {name: value} or reset [names]; they are yours to change without asking. ' +
+    'Call it with no arguments to read them: each one\'s value in force and where it comes from, what it does and what it takes. ' +
     'With set, give settings new values: {"set": {"agent.timezone": "Europe/Berlin"}}. ' +
     'With reset, put settings back to the recipe\'s own values: {"reset": ["agent.timezone"]}. ' +
     'The host checks the values first, and if one is bad it changes nothing and says why. ' +

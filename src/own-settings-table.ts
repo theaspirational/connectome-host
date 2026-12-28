@@ -18,7 +18,7 @@ export const OWN_SETTINGS_MOUNT = '_settings';
  */
 export const OWN_SETTINGS_MAX_BYTES = 5 * 1024 * 1024;
 
-type AvailabilityKind = 'always' | 'strategy' | 'messageCap' | 'anthropic' | 'openai' | 'review' | 'reviewEarly' | 'reviewPressure' | 'reviewQuiet' |
+type AvailabilityKind = 'always' | 'strategy' | 'anthropic' | 'openai' | 'review' | 'reviewEarly' | 'reviewPressure' | 'reviewQuiet' |
   'reader' | 'retrieval' | 'subagents' | 'ttsRelay' | 'replyJudge';
 type Availability = { readonly when: string; readonly on: (recipe: Recipe) => boolean };
 
@@ -43,10 +43,6 @@ export const AVAILABILITY: Readonly<Record<AvailabilityKind, Availability>> = {
   strategy: {
     when: 'with the strategy "autobiographical" or "frontdesk"',
     on: (recipe) => ['autobiographical', 'frontdesk'].includes(strategyType(recipe)),
-  },
-  messageCap: {
-    when: 'with the strategy "autobiographical", "frontdesk" or "bundle-memory"',
-    on: (recipe) => ['autobiographical', 'frontdesk', 'bundle-memory'].includes(strategyType(recipe)),
   },
   anthropic: { when: 'with agent.provider "anthropic"', on: (recipe) => (recipe.agent.provider ?? 'anthropic') === 'anthropic' },
   openai: {
@@ -206,11 +202,10 @@ export const OWN_SETTINGS = [
   {
     name: 'agent.strategy.maxMessageTokens',
     domain: { least: 0 },
-    available: 'messageCap',
+    available: 'strategy',
     example: 8_000,
     words: 'The longest that one message in your view may be. A longer one is cut. 0 sets no limit.' +
       ' A small value cuts every longer message, also the results of your tools.' +
-      ' With the strategy `bundle-memory` it cuts the results of your tools alone, those of one step counted together.' +
       ' Where it is above 0, it also caps the message of lessons that the host retrieves, unless a smaller cap of the host\'s applies.',
   },
   {

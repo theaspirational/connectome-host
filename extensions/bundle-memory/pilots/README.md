@@ -949,7 +949,7 @@ after the check from writing elsewhere.
 A recipe connector's id is its `mcpServers` key.
 
 **Connectors of the agent's own.** With `modules.mcplAdmin` on, the agent adds,
-changes, restarts and unloads connectors itself (`mcpl-servers.agent.json`),
+changes, restarts and unloads connectors itself (`own-connectors.json`),
 those above included, and none of them needs to be named in
 `ordinaryConnectors`. A connector is a program: such an agent can start any
 program that the Host's user can, also without a shell connector. The Host
@@ -1133,7 +1133,7 @@ being imported. A URL-valued `agent.systemPrompt` is refused as non-empty and
 never fetched. It then imports that extension and calls the `toolIsolation`
 it registers, the function the Host calls at start, on the same server set:
 the recipe's `mcpServers` merged with `mcpl-servers.json`. The agent's own
-connectors (`mcpl-servers.agent.json`) aren't read: a start leaves out what it
+connectors (`own-connectors.json`) aren't read: a start leaves out what it
 can't use of them, and nothing there stops it.
 
 The recipe and `mcpl-servers.json` are each opened once with `O_RDONLY|O_NOFOLLOW|O_NONBLOCK`; the type is checked

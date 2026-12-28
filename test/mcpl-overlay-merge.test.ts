@@ -272,7 +272,7 @@ describe('what a start makes of the overlay', () => {
     expect(ids(made)).toEqual(['chat']);
     expect(made.own).toEqual([]);
     expect(made.skipped.map((s) => s.id)).toEqual(['chat', 'mine', 'odd']);
-    for (const { why } of made.skipped) expect(why).toBe('this agent isn\'t let change its connectors (the recipe\'s modules.mcplAdmin)');
+    for (const { why } of made.skipped) expect(why).toBe('this agent isn\'t let change its connectors here (modules.mcplAdmin, or an extension that isolates its tools)');
   });
 });
 

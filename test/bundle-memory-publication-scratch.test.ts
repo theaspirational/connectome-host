@@ -42,7 +42,9 @@ describe('the path', () => {
     const of = (arg: string) => () => isolateOrdinaryConnector({ id: 'files', toolPrefix: 'files', command: '/usr/bin/true', args: [arg] }, 'open',
       [join(root, 'bundle'), join(root, 'store'), scratch]);
     expect(of(join(scratch, 'okfy-plan-x'))).toThrow('private clones');
+    expect(of(`--dir=${scratch}`)).toThrow('private clones');
     expect(of(join(root, 'other'))).not.toThrow();
+    expect(of(`--dir=${join(root, 'other')}`)).not.toThrow();
   });
 });
 

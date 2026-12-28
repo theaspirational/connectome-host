@@ -698,7 +698,7 @@ describe('bundle-memory ordinary connectors (Zulip and shell opt-in)', () => {
   });
 
   test('host route: without modules.mcplAdmin the overlay is left unused, each entry with the reason, a tombstone too', async () => {
-    const why = 'this agent isn\'t let change its connectors (the recipe\'s modules.mcplAdmin)';
+    const why = 'this agent isn\'t let change its connectors here (modules.mcplAdmin, or an extension that isolates its tools)';
     expect(await withOverlay({ mcplAdmin: false, ordinaryConnectors: OPT_IN, mcpServers: { zulip: ZULIP_ENTRY() },
       overlay: { zulip: { disabled: true }, mine: { command: 'node' } } })).toMatchObject({ names: ['zulip:zulip'], skipped: [`zulip: ${why}`, `mine: ${why}`] });
   });
