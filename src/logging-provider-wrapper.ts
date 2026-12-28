@@ -143,8 +143,57 @@ function checkResponsesTurn(response: ProviderResponse, streamedText: boolean): 
   });
 }
 
+/** A reasoning effort that the agent chose for itself (own-settings.ts), and the recipe's, which stands in where the provider refuses it. */
+export interface OwnEffort {
+  readonly own: string;
+  readonly recipe: string;
+  /** Told once, when a request that the provider refused with `own` went through with `recipe`. */
+  readonly refused: () => void;
+}
+
+const effortOf = (request: ProviderRequest): unknown =>
+  (request.extra as { reasoning?: { effort?: unknown } | null } | undefined)?.reasoning?.effort;
+
+const withEffort = (request: ProviderRequest, effort: string): ProviderRequest =>
+  ({ ...request, extra: { ...request.extra, reasoning: { ...(request.extra as { reasoning: object }).reasoning, effort } } });
+
+/** Whether the provider refused the request as it was asked, before it generated anything. */
+const refusedAsAsked = (error: unknown): boolean =>
+  error instanceof MembraneError && error.type === 'invalid_request' && (error.httpStatus === 400 || error.httpStatus === 422);
+
 export class LoggingProviderAdapter implements ProviderAdapter {
   readonly name: string;
+
+  /**
+   * An effort that the model does not take is refused on every request, and
+   * the agent would have no turn left to change it back with. So until a
+   * request with it went through, a refused one is sent again with the
+   * recipe's; where that goes through, the effort was the cause, and each
+   * later request has the recipe's.
+   */
+  ownEffort?: OwnEffort;
+  private ownEffortIs: 'untried' | 'taken' | 'refused' = 'untried';
+
+  private async sendWithEffort(request: ProviderRequest, send: (request: ProviderRequest) => Promise<ProviderResponse>): Promise<ProviderResponse> {
+    const effort = this.ownEffort;
+    if (effort === undefined || effort.own === effort.recipe || effortOf(request) !== effort.own) return send(request);
+    if (this.ownEffortIs === 'refused') return send(withEffort(request, effort.recipe));
+    try {
+      const response = await send(request);
+      this.ownEffortIs = 'taken';
+      return response;
+    } catch (error) {
+      if (this.ownEffortIs !== 'untried' || currentPrivateProviderAttempt() !== undefined || !refusedAsAsked(error)) throw error;
+      const response = await send(withEffort(request, effort.recipe));
+      this.ownEffortIs = 'refused';
+      try {
+        effort.refused();
+      } catch (failed) {
+        console.error('[own-settings] a refused reasoning effort could not be reported:', failed);
+      }
+      return response;
+    }
+  }
 
   onProviderError?: (error: unknown, kind: 'complete' | 'stream') => void;
   onProviderSuccess?: (kind: 'complete' | 'stream') => void;
@@ -325,7 +374,15 @@ export class LoggingProviderAdapter implements ProviderAdapter {
     }
   }
 
-  async complete(
+  complete(request: ProviderRequest, options?: ProviderRequestOptions): Promise<ProviderResponse> {
+    return this.sendWithEffort(request, (asked) => this.completeOnce(asked, options));
+  }
+
+  stream(request: ProviderRequest, callbacks: StreamCallbacks, options?: ProviderRequestOptions): Promise<ProviderResponse> {
+    return this.sendWithEffort(request, (asked) => this.streamOnce(asked, callbacks, options));
+  }
+
+  private async completeOnce(
     request: ProviderRequest,
     options?: ProviderRequestOptions,
   ): Promise<ProviderResponse> {
@@ -348,7 +405,7 @@ export class LoggingProviderAdapter implements ProviderAdapter {
     return response;
   }
 
-  async stream(
+  private async streamOnce(
     request: ProviderRequest,
     callbacks: StreamCallbacks,
     options?: ProviderRequestOptions,

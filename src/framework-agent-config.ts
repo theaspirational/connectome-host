@@ -302,6 +302,9 @@ function withoutNullAutoRewind(
   return autoRewind === null || autoRewind === undefined ? settings : { ...settings, autoRewind };
 }
 
+/** The reasoning effort that a recipe on an OpenAI provider sends. */
+export const responsesEffort = (recipe: Recipe) => recipe.agent.responses?.reasoningEffort ?? 'high';
+
 export function buildFrameworkAgentConfig(
   recipe: Recipe,
   agentName: string,
@@ -345,7 +348,7 @@ export function buildFrameworkAgentConfig(
     ...((recipe.agent.provider === 'openai-responses' || recipe.agent.provider === 'openai-codex') && {
       providerParams: {
         reasoning: {
-          effort: recipe.agent.responses?.reasoningEffort ?? 'high',
+          effort: responsesEffort(recipe),
           context: recipe.agent.responses?.reasoningContext ?? 'all_turns',
         },
         ...(recipe.agent.provider === 'openai-responses' ? {

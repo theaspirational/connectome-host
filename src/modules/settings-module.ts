@@ -11,6 +11,7 @@ import type {
 import { settingsRoute, unknownToolResult } from './unknown-tool.js';
 import { shown } from './shown.js';
 import { hostNoteMetadata } from '../speaker.js';
+import type { OwnSettingsChange } from '../own-settings.js';
 
 /** What the host's start gives the module about the resident's own settings (own-settings.ts). */
 export interface OwnSettingsHook {
@@ -20,12 +21,23 @@ export interface OwnSettingsHook {
   readonly resident: () => string;
   /** The answer of the utility `own`, where the recipe has ownSettings. */
   readonly answer: (() => string) | null;
+  /** Changes the resident's settings and answers for it, where the recipe's ownSettings lets it change one. */
+  readonly change?: ((change: OwnSettingsChange) => { readonly ok: boolean; readonly text: string }) | null;
 }
 
-const OWN_TOOL_DESCRIPTION =
-  'Your own settings, as your operator\'s recipe lets you read and change them: each one\'s value in force and where it ' +
-  'comes from, what it takes, how to change it in your settings file, and what your file changes at the host\'s next ' +
-  'start. It changes nothing.';
+const OWN_TOOL_READS =
+  'Your own settings: each one\'s value in force and where it comes from, what it does and what it takes.';
+
+const OWN_TOOL_DESCRIPTIONS = {
+  read: `${OWN_TOOL_READS} Your operator\'s recipe lets you change none of them.`,
+  change: `${OWN_TOOL_READS} They are yours to change, without asking anyone. ` +
+    'Call it with no arguments to read them. ' +
+    'With set, give settings new values: {"set": {"agent.timezone": "Europe/Berlin"}}. ' +
+    'With reset, put settings back to the recipe\'s own values: {"reset": ["agent.timezone"]}. ' +
+    'The host checks the values first, and if one is bad it changes nothing and says why. ' +
+    'A change takes effect when the host next starts, and stays until you reset it. ' +
+    'What you can change at once, without a restart, such as context_budget_tokens, is in agent_settings.',
+};
 
 export interface ReasoningSettings {
   enabled: boolean;
@@ -122,8 +134,37 @@ export class SettingsModule implements Module {
 
   getUtilities(): ToolDefinition[] {
     return this.own.answer
-      ? [{ name: 'own', description: OWN_TOOL_DESCRIPTION, inputSchema: { type: 'object', properties: {} } }]
+      ? [{
+          name: 'own',
+          description: this.own.change ? OWN_TOOL_DESCRIPTIONS.change : OWN_TOOL_DESCRIPTIONS.read,
+          inputSchema: { type: 'object', properties: this.own.change ? {
+            set: { type: 'object', description: 'Setting names, each with its new value, whole.' },
+            reset: { type: 'array', items: { type: 'string' }, description: 'Names of settings that go back to the recipe\'s own values.' },
+          } : {} },
+        }]
       : [];
+  }
+
+  private ownCall(input: unknown): ToolResult {
+    const { answer, change } = this.own;
+    const refuse = (why: string): ToolResult => ({ success: false, isError: true, error: `settings--own: ${why} Nothing was changed.` });
+    const { set, reset, ...others } = (typeof input === 'object' && input !== null ? input : {}) as Record<string, unknown>;
+    const unknown = Object.keys(others);
+    if (unknown.length > 0) {
+      return refuse(`it takes ${change ? 'set and reset' : 'no arguments'}, not ${unknown.map((name) => shown(name)).join(', ').slice(0, 300)}.`);
+    }
+    if (set === undefined && reset === undefined) return { success: true, data: answer!() };
+    if (!change) return refuse('your operator\'s recipe lets you change none of your settings.');
+    if (set !== undefined && (typeof set !== 'object' || set === null || Array.isArray(set))) {
+      return refuse('set must be an object from setting names to values, such as {"agent.timezone": "Europe/Berlin"}.');
+    }
+    if (reset !== undefined && !(Array.isArray(reset) && reset.every((name) => typeof name === 'string'))) {
+      return refuse('reset must be a list of setting names, such as ["agent.timezone"].');
+    }
+    const asked = { set: (set ?? {}) as Record<string, unknown>, reset: (reset ?? []) as string[] };
+    if (Object.keys(asked.set).length === 0 && asked.reset.length === 0) return refuse('set and reset name no setting.');
+    const done = change(asked);
+    return done.ok ? { success: true, data: done.text } : { success: false, isError: true, error: done.text };
   }
 
   async handleToolCall(call: ToolCall): Promise<ToolResult> {
@@ -140,7 +181,7 @@ export class SettingsModule implements Module {
               `ask ${resident} for what you need from them.`,
         };
       }
-      return { success: true, data: this.own.answer() };
+      return this.ownCall(call.input);
     }
     return unknownToolResult(
       this,

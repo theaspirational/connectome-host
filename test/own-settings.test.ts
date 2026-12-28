@@ -1,5 +1,5 @@
 import { afterAll, describe, expect, spyOn, test } from 'bun:test';
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { ModuleContext } from '@animalabs/agent-framework';
@@ -10,9 +10,14 @@ import { buildFrameworkAgentConfig } from '../src/framework-agent-config.js';
 import { dendriteCreateOptions } from '../src/framework-strategy.js';
 import { SettingsModule } from '../src/modules/settings-module.js';
 import {
-  checkOwnSettings, ownSettingsAnswer, ownSettingsLines, startOwnSettings, valueAt, type OperatorRecipe, type RunningAgent,
+  checkOwnSettings, extensionsWithOwnSettings, ownSettingsAnswer, ownSettingsChanged, ownSettingsLines, startOwnSettings, valueAt, withoutEntry,
+  type MoreRecipeChecks, type OperatorRecipe, type OwnSettingsChange, type RunningAgent,
 } from '../src/own-settings.js';
-import { OWN_SETTING_NAMES, OWN_SETTINGS, OWN_SETTINGS_MAX_BYTES, domainTakes, ownSettingsWarnings } from '../src/own-settings-table.js';
+import { AVAILABILITY, OWN_SETTING_NAMES, OWN_SETTINGS, OWN_SETTINGS_MAX_BYTES, domainTakes, insideDomain, ownSettingsWarnings } from '../src/own-settings-table.js';
+import { extensionRecipeFault } from '../src/extension-recipe-check.js';
+import { emptyExtensionRegistry } from '../src/extensions.js';
+import { bundleMemoryRecipeFault } from '../extensions/bundle-memory/recipe-checks.js';
+import { resolveBundleMemoryConfig } from '../extensions/bundle-memory/types.js';
 import { everySetting } from './fixtures/recipe-schema/every-setting.js';
 
 const dirs: string[] = [];
@@ -72,10 +77,44 @@ const EVERY_MODULE = {
   modules: { retrieval: true, lessons: true, subagents: true, ttsRelay: { url: 'ws://127.0.0.1:8800/bot', token: 't' }, wake: true },
 };
 
+/** An agent with Bundle Memory, as the Kitchen template makes it. */
+const REVIEW = 'extensions.bundle-memory.config.nativeReview';
+const NATIVE_REVIEW = {
+  enabled: true, v1Window: true, v1AutoStart: true, reviewCeilingTokens: 1_000_000, carryReasoning: false, cacheTtlMs: 1_800_000, cacheTtlMarginMs: 300_000,
+  v1EarlyStartPercent: 50, v1EarlyIdleMs: 60_000, v1PressureStartPercent: 60, v1Snapshot: true, v1Timeline: true, v1Handoff: true, v1TimelineFiles: true,
+  v1IdleReview: { quietAfterMs: 7_200_000, quietMinIntervalMs: 86_400_000, quietHours: null, fold: true },
+};
+const memoryAgent = (more: { agent?: object; nativeReview?: object; rest?: object } = {}): Record<string, unknown> => ({
+  ownSettings: 'all', modules: { workspace: false }, ...more.rest,
+  agent: { provider: 'openai-codex', model: 'gpt-5.4', systemPrompt: '', contextBudgetTokens: 160_000, maxTokens: 16_384, cacheTtl: '30m',
+    responses: { reasoningEffort: 'high' }, strategy: { type: 'bundle-memory', maxMessageTokens: 25_000 }, ...more.agent },
+  extensions: { 'bundle-memory': { kind: 'strategy', path: '/opt/bundle-memory/index.ts', config: {
+    bundlePath: '/tmp/bundle', dnaSha256: 'b'.repeat(64), readBeforeWrite: { enabled: true }, nativeReview: { ...NATIVE_REVIEW, ...more.nativeReview },
+  } } },
+});
+const onAnthropic = { agent: { provider: 'anthropic', model: 'claude-opus-4-6', cacheTtl: '1h', responses: undefined },
+  nativeReview: { cacheTtlMs: 3_600_000, cacheTtlMarginMs: 900_000 } };
+/** The checks that the extension gives a start. */
+const memoryChecks: MoreRecipeChecks = (recipe, origin) => {
+  const registry = emptyExtensionRegistry();
+  registry.recipeValidators.push({ extensionName: 'bundle-memory', validate: bundleMemoryRecipeFault as never });
+  registry.recipeValidators.push({ extensionName: 'bundle-memory', validate: ({ config }) => { resolveBundleMemoryConfig(config); return undefined; } });
+  return extensionRecipeFault(registry, recipe, origin, recipe.agent.model ?? '');
+};
+const EVERY_ROW = OWN_SETTINGS.filter((setting) => AVAILABILITY[setting.available].on(operator({ ...EVERY_MODULE }).recipe));
+/** A recipe where the setting is available. */
+const documentWith = (name: string): Record<string, unknown> => (EVERY_ROW.some((setting) => setting.name === name) ? { ...EVERY_MODULE } : memoryAgent());
+
 describe('the table', () => {
   test('each name of the table is a path of the recipe schema, the schema says what it takes, and its example passes', () => {
-    expect(OWN_SETTING_NAMES).toHaveLength(20);
+    expect(OWN_SETTING_NAMES).toHaveLength(29);
     for (const setting of OWN_SETTINGS) {
+      expect(insideDomain(setting, setting.example)).toBe(true);
+      // The config of an extension is the extension's own to check, and the table's row says what it takes.
+      if (setting.name.startsWith('extensions.')) {
+        expect([setting.name, isRecipeSetting(setting.name), domainTakes(setting)]).toEqual([setting.name, false, expect.any(String)]);
+        continue;
+      }
       expect(isRecipeSetting(setting.name)).toBe(true);
       expect(settingTakes(setting.name)).toEqual(expect.any(String));
       expect([setting.name, settingFault(setting.name, setting.example)]).toEqual([setting.name, undefined]);
@@ -102,8 +141,8 @@ describe('the domains', () => {
   const op = () => operator({ ownSettings: 'all', ...EVERY_MODULE });
   const notUsed = (name: string, value: unknown) => checkOwnSettings(op(), dataDir({ own: { [name]: value } })).entries[0]!.notUsed;
 
-  test('the table gives these ten rows a domain, and no other row', () => {
-    expect(Object.fromEntries(OWN_SETTINGS.filter((setting) => domainTakes(setting) !== undefined)
+  test('the table gives these ten rows of the recipe\'s schema a domain, and no other row', () => {
+    expect(Object.fromEntries(OWN_SETTINGS.filter((setting) => domainTakes(setting) !== undefined && isRecipeSetting(setting.name))
       .map((setting) => [setting.name, domainTakes(setting)]))).toEqual({
       ...Object.fromEntries(Object.entries(BOUNDS).map(([name, [least, most]]) => [
         name, `a whole number from ${least} to ${most}${name === 'agent.strategy.toolResultMaxLastN' ? ', or an object from tool names to such numbers' : ''}`,
@@ -161,13 +200,13 @@ describe('the domains', () => {
   });
 
   test('the tool tells the resident that another agent of the host with workspace--write can write its file', () => {
-    expect(answer(op(), dataDir({ own: {} }))).toContain('Any agent of this host that can call workspace--write can write the file too, such as a subagent or a fork of yours. ');
+    expect(answer(op(), dataDir({ own: {} }))).toContain('Any agent of this host that can call workspace--write can write the file too, such as a subagent or a fork of yours.');
   });
 
   test('the tool says what each numeric row takes in the domain\'s words', () => {
     const dir = dataDir({ own: {} });
-    const said = answer(op(), dir);
     for (const setting of OWN_SETTINGS) {
+      const said = answer(operator({ ownSettings: 'all', ...documentWith(setting.name) }), dir);
       const takes = domainTakes(setting);
       if (takes !== undefined) expect([setting.name, said.includes(`It takes ${takes}.`)]).toEqual([setting.name, true]);
     }
@@ -177,7 +216,7 @@ describe('the domains', () => {
     'picture, a tool call and a long message, and compiles once, within a time limit', () => {
     const edges: Array<[string, unknown]> = [
       ...Object.entries(BOUNDS).flatMap(([name, [least, most]]): Array<[string, unknown]> => [[name, least], [name, most]]),
-      ...OWN_SETTINGS.filter((setting) => typeof setting.example === 'string').map((setting): [string, unknown] => [setting.name, '']),
+      ...EVERY_ROW.filter((setting) => typeof setting.example === 'string').map((setting): [string, unknown] => [setting.name, '']),
       ...Object.entries(LONGEST).map(([name, longest]): [string, unknown] => [name, 'a'.repeat(longest)]),
     ];
     const expected = edges.flatMap(([name, value]) => {
@@ -192,7 +231,7 @@ describe('the domains', () => {
 describe('doctor\'s lines about the grant', () => {
   test('"all" is listed with the settings that it covers in this release', () => {
     const lines = ownSettingsLines(operator({ ownSettings: 'all' }), dataDir());
-    expect(lines).toContain(`The recipe's ownSettings is "all", which in this release covers these 20 settings: ${OWN_SETTING_NAMES.join(', ')}.`);
+    expect(lines).toContain(`The recipe's ownSettings is "all", which in this release covers these 29 settings: ${OWN_SETTING_NAMES.join(', ')}.`);
     expect(ownSettingsLines(operator({ ownSettings: ['agent.timezone'] }), dataDir()).some((line) => line.includes('covers these'))).toBe(false);
   });
 
@@ -222,10 +261,10 @@ describe('the schema\'s helpers', () => {
 
 describe('the fit check', () => {
   test('gives the same result with one example value of each setting of the table (case 29)', () => {
-    const base = { ...EVERY_MODULE, agent: { contextBudgetTokens: 150_000 } };
     const fitOf = (document: Record<string, unknown>) => runningFit(operator(document).recipe, undefined);
-    expect(fitOf(base).checked).toBe(true);
     for (const [name, value] of Object.entries(GOOD)) {
+      const base = EVERY_ROW.some((setting) => setting.name === name) ? { ...EVERY_MODULE, agent: { contextBudgetTokens: 150_000 } } : memoryAgent(onAnthropic);
+      expect(fitOf(base).checked).toBe(true);
       const [key = '', ...rest] = name.split('.');
       const document = { ...base, [key]: withValue(Object.entries(base).find(([k]) => k === key)?.[1], rest, value) };
       expect([name, fitOf(document)]).toEqual([name, fitOf(base)]);
@@ -305,16 +344,15 @@ describe('the recipe key', () => {
     expect(start.check.recipe.tuneOut).toBeUndefined();
   });
 
-  test('an allowlist that leaves out what the grant needs draws a warning naming each tool (case 26)', () => {
+  test('an allowlist that leaves out settings--own draws a warning (case 26)', () => {
     const allowed = (ownSettings: unknown, allowedTools: string[], modules?: object) =>
       ownSettingsWarnings(quietly(() => operator({ ownSettings, agent: { allowedTools }, ...(modules ? { modules } : {}) })).recipe);
     expect(allowed('read', ['think'])).toEqual(['Recipe agent.allowedTools leaves out settings--own, which ownSettings needs: ' +
-      'settings--own shows the resident its settings. Add it to the list.']);
-    expect(allowed(['agent.timezone'], ['think'])).toEqual(['Recipe agent.allowedTools leaves out settings--own and ' +
-      'workspace--write, which ownSettings needs: settings--own shows the resident its settings, and workspace--write writes ' +
-      'its settings file. Add them to the list.']);
-    expect(allowed(['agent.timezone'], ['think'], { workspace: false })[0]).toStartWith('Recipe agent.allowedTools leaves out settings--own, which');
-    expect(allowed('all', ['settings--own', 'workspace--write'])).toEqual([]);
+      'it shows the resident its settings. Add it to the list.']);
+    expect(allowed(['agent.timezone'], ['think'])).toEqual(['Recipe agent.allowedTools leaves out settings--own, which ownSettings needs: ' +
+      'it shows the resident its settings and changes them. Add it to the list.']);
+    expect(allowed('all', ['settings--own'])).toEqual([]);
+    expect(allowed('all', ['settings--own'], { workspace: false })).toEqual([]);
   });
 });
 
@@ -379,7 +417,7 @@ describe('what a start does with the file', () => {
 
   test('each entry changes its own path of the recipe and nothing else, on a recipe that sets every other setting', () => {
     const { proseLock: _lock, ...agent } = everySetting.agent;
-    for (const setting of OWN_SETTINGS) {
+    for (const setting of EVERY_ROW.filter(({ name }) => name !== 'agent.cacheTtl')) {
       const op = quietly(() => operator(without({ ...everySetting, agent, ownSettings: 'all' }, setting.name.split('.')) as Record<string, unknown>));
       expect(valueAt(op.recipe, setting.name)).toBeUndefined();
       const start = startOwnSettings(op, dataDir({ own: { [setting.name]: setting.example } }));
@@ -412,7 +450,7 @@ describe('what a start does with the file', () => {
     expect(large.log.every((line) => line.length < 2_000)).toBe(true);
   });
 
-  test('a file of all 20 settings gives a log line and a doctor line for each, after as many unknown names as a list shows', () => {
+  test('a file of all settings gives a log line and a doctor line for each, after as many unknown names as a list shows', () => {
     const op = operator({ ownSettings: 'all', ...EVERY_MODULE });
     const unknown = Object.fromEntries(Array.from({ length: 20 }, (_, i) => [`agent.unknown${i}`, 1]));
     const dir = dataDir({ own: { ...unknown, ...GOOD } });
@@ -504,8 +542,8 @@ describe('what a start does with the file', () => {
     expect(linked.check.file).toEqual({ kind: 'unread', why: 'it is a link, and the host follows no link there',
       remedy: 'Replace it with a plain file, or remove it.' });
     expect(linked.note).toStartWith('The host did not use your parked settings file _settings/own.not-used.json at this start, and it leaves ' +
-      'it where it is: it is a link, and the host follows no link there. The recipe\'s values are in force. Replace it with a plain file, ' +
-      'remove it, or ask your operator.');
+      'it where it is: it is a link, and the host follows no link there. The recipe\'s values are in force. The next change that you ' +
+      'make with settings--own writes a new file, and the host then uses that one.');
     expect(answer(op, dir)).toContain('The next start leaves the parked file where it is, and does not use it: it is a link');
     expect(ownSettingsLines(op, dir)).toContain(`The next start leaves ${ownFile(dir, 'own.not-used.json')} where it is, and does not use ` +
       'it: it is a link, and the host follows no link there. Replace it with a plain file, or remove it.');
@@ -577,7 +615,7 @@ describe('what a start does with the file', () => {
 
   test('the note names settings--own only where the tool list lets the resident call it', () => {
     const own = { 'agent.timezone': 'Nowhere/Zone' };
-    expect(startOwnSettings(operator({ ownSettings: 'all' }), dataDir({ own })).note).toContain('settings--own shows your own settings');
+    expect(startOwnSettings(operator({ ownSettings: 'all' }), dataDir({ own })).note).toContain('settings--own shows your own settings and changes them');
     const blocked = quietly(() => operator({ ownSettings: 'all', agent: { allowedTools: ['workspace--write'] } }));
     expect(startOwnSettings(blocked, dataDir({ own })).note).not.toContain('settings--own');
   });
@@ -587,15 +625,71 @@ describe('what a start does with the file', () => {
     const start = startOwnSettings(op, dataDir({ own: { 'agent.proseRouting': 'explicit', 'agent.timezone': 'Europe/Berlin' } }));
     expect(start.check.recipe.agent.timezone).toBe('Europe/Berlin');
     expect(start.check.recipe.agent.proseRouting).toBeUndefined();
-    expect(start.note).toContain('- `agent.proseRouting` is not used: your operator\'s recipe does not let you change it. Remove it from the file, or ask your operator.');
+    expect(start.note).toContain('- `agent.proseRouting` is not used: your operator\'s recipe does not let you change it. Take it out of the file with reset, or ask your operator.');
   });
 
-  test('"all" with one entry for each of the 20, on a recipe with each module on: all are in force (case 5)', () => {
+  test('"all" with one entry for each setting that a recipe with each module on makes available: all are in force (case 5)', () => {
     const op = operator({ ownSettings: 'all', ...EVERY_MODULE });
-    const start = startOwnSettings(op, dataDir({ own: GOOD }));
+    const own = Object.fromEntries(EVERY_ROW.map((setting) => [setting.name, setting.example]));
+    const start = startOwnSettings(op, dataDir({ own }));
     expect(start.check.entries.filter((entry) => entry.notUsed !== null)).toEqual([]);
-    for (const [name, value] of Object.entries(GOOD)) expect(valueAt(start.check.recipe, name)).toEqual(value);
+    for (const [name, value] of Object.entries(own)) expect(valueAt(start.check.recipe, name)).toEqual(value);
     expect(start.note).toBeUndefined();
+  });
+
+  test('with Bundle Memory, each of its settings is in force under the extension\'s own checks, and each summary setting says why it is not', () => {
+    const op = operator(memoryAgent());
+    const start = startOwnSettings(op, dataDir({ own: GOOD }), memoryChecks);
+    const used = start.check.entries.filter((entry) => entry.notUsed === null).map((entry) => entry.name);
+    expect(used).toEqual(OWN_SETTINGS.filter((setting) => AVAILABILITY[setting.available].on(op.recipe)).map((setting) => setting.name));
+    expect(used.filter((name) => !['always', 'replyJudge'].includes(OWN_SETTINGS.find((setting) => setting.name === name)!.available))).toEqual([
+      'agent.responses.reasoningEffort', 'agent.strategy.maxMessageTokens', `${REVIEW}.v1PressureStartPercent`, `${REVIEW}.v1EarlyStartPercent`,
+      `${REVIEW}.v1EarlyIdleMs`, `${REVIEW}.carryReasoning`, `${REVIEW}.v1IdleReview.quietAfterMs`, `${REVIEW}.v1IdleReview.quietMinIntervalMs`,
+      `${REVIEW}.v1IdleReview.quietHours`]);
+    for (const name of used) expect(valueAt(start.check.recipe, name)).toEqual(GOOD[name]);
+    expect(resolveBundleMemoryConfig(start.check.recipe.extensions!['bundle-memory']!.config!).nativeReview).toMatchObject({
+      v1PressureStartPercent: 60, v1EarlyStartFraction: 0.4, carryReasoning: true, v1IdleReview: { quiet: { hours: [1, 6] } } });
+    expect(buildFrameworkAgentConfig(start.check.recipe, 'ember', 'gpt-5.4', undefined).providerParams).toMatchObject({ reasoning: { effort: 'medium' } });
+    expect(start.note).toContain('`agent.strategy.maxLiveImages` is not used: the host uses a resident\'s value for it only with the strategy "autobiographical" or "frontdesk".');
+  });
+
+  test('two starts of a Review that pass only together are both in force, in either order', () => {
+    const op = operator(memoryAgent());
+    for (const [early, late] of [[65, 75], [20, 30]]) {
+      const pair = [[`${REVIEW}.v1EarlyStartPercent`, early], [`${REVIEW}.v1PressureStartPercent`, late]] as const;
+      for (const own of [pair, [...pair].reverse()]) {
+        const { entries } = startOwnSettings(op, dataDir({ own: Object.fromEntries(own) }), memoryChecks).check;
+        expect(entries.map((entry) => entry.notUsed)).toEqual([null, null]);
+      }
+    }
+  });
+
+  test('agent.cacheTtl takes the Memory Review\'s cache figures with it, and touches none where the recipe sets none', () => {
+    const op = operator(memoryAgent(onAnthropic));
+    const start = startOwnSettings(op, dataDir({ own: { 'agent.cacheTtl': '5m' } }), memoryChecks);
+    expect(start.note).toBeUndefined();
+    expect(start.check.recipe.agent.cacheTtl).toBe('5m');
+    expect(start.check.recipe.extensions!['bundle-memory']!.config).toMatchObject({ nativeReview: { cacheTtlMs: 300_000, cacheTtlMarginMs: 30_000 } });
+    expect(op.recipe.extensions!['bundle-memory']!.config).toMatchObject({ nativeReview: { cacheTtlMs: 3_600_000 } });
+    // The pause before an early Review would outlive the shorter cache.
+    const long = operator(memoryAgent({ ...onAnthropic, nativeReview: { ...onAnthropic.nativeReview, v1EarlyIdleMs: 600_000 } }));
+    expect(startOwnSettings(long, dataDir({ own: { 'agent.cacheTtl': '5m' } }), memoryChecks).note).toContain('v1EarlyIdleMs must be below cacheTtlMs');
+    expect(startOwnSettings(operator({ ownSettings: 'all' }), dataDir({ own: { 'agent.cacheTtl': '5m' } })).check.recipe.extensions).toBeUndefined();
+  });
+
+  test('an extension loads again with a setting that changes its config, and where it can\'t, the operator\'s stands and the log says why', async () => {
+    const op = operator(memoryAgent());
+    const name = `${REVIEW}.carryReasoning`;
+    const dir = dataDir({ own: { [name]: true, 'agent.timezone': 'Europe/Berlin' } });
+    const carries = async (recipe: OperatorRecipe['recipe']) => JSON.stringify(recipe.extensions).includes('"carryReasoning":true');
+    expect((await extensionsWithOwnSettings(op, dir, 'the operator\'s', carries, memoryChecks)).extensions).toBe(true);
+    expect((await extensionsWithOwnSettings(op, dataDir({ own: { 'agent.timezone': 'UTC' } }), 'the operator\'s', carries, memoryChecks)).extensions).toBe('the operator\'s');
+    const failed = await extensionsWithOwnSettings(op, dir, 'the operator\'s', async () => { throw new Error('no such file'); }, memoryChecks);
+    expect(failed.extensions).toBe('the operator\'s');
+    const start = startOwnSettings(op, dir, failed.more);
+    expect(start.check.recipe.extensions).toEqual(op.recipe.extensions);
+    expect(start.check.recipe.agent.timezone).toBe('Europe/Berlin');
+    expect(start.log.join('\n')).toContain(`${name} in the resident's file is not used: the recipe fails a check with it: The extension does not load with it: no such file.`);
   });
 
   test('a wrong value is not used, with the schema\'s sentence in the value\'s frame; the others are in force (case 6, 27)', () => {
@@ -730,7 +824,7 @@ describe('what a start does with the file', () => {
     const start = startOwnSettings(operator({ ownSettings: ['agent.clock'], agent: { timezone: 'UTC' } }), dir);
     expect(start.check.recipe.agent.timezone).toBe('UTC');
     expect(JSON.parse(readFileSync(ownFile(dir), 'utf-8'))).toEqual({ 'agent.timezone': 'Europe/Berlin' });
-    expect(start.note).toContain('`agent.timezone` is not used: your operator\'s recipe does not let you change it. Remove it from the file, or ask your operator.');
+    expect(start.note).toContain('`agent.timezone` is not used: your operator\'s recipe does not let you change it. Take it out of the file with reset, or ask your operator.');
   });
 
   test('the recipe\'s value changed under an entry: the resident\'s value is in force, and the tool shows both (case 17)', () => {
@@ -759,15 +853,20 @@ describe('what a start does with the file', () => {
       expect(start.check.recipe.agent.timezone).toBeUndefined();
       expect(start.note).toStartWith(`The host did not use your settings file _settings/own.json at this start: ${why}.`);
     }
-    expect(startOwnSettings(op, large).note).toContain(`Make it ${OWN_SETTINGS_MAX_BYTES} bytes or smaller, remove it, or ask your operator.`);
+    expect(startOwnSettings(op, large).note).toContain('The next change that you make with settings--own writes a new file, and the host then uses that one.');
+    const silent = quietly(() => operator({ ownSettings: 'all', agent: { allowedTools: ['workspace--write'] } }));
+    expect(startOwnSettings(silent, large).note).toContain(`Make it ${OWN_SETTINGS_MAX_BYTES} bytes or smaller, remove it, or ask your operator.`);
   });
 
-  test('without a workspace, the file on disk is applied, and the tool gives its path on disk (case 25)', () => {
+  test('without a workspace, the file on disk is applied, and the tool says how it changes it, with no word of workspace--write (case 25)', () => {
     const op = operator({ ownSettings: 'all', modules: { workspace: false } });
     const dir = dataDir({ own: { 'agent.timezone': 'Europe/Berlin' } });
     expect(startOwnSettings(op, dir).check.recipe.agent.timezone).toBe('Europe/Berlin');
-    expect(answer(op, dir)).toContain(`To change a setting, write it into ${ownFile(dir)}, on the host's disk: this host has no ` +
-      'workspace, so a shell tool of yours can write it there, or your operator can:');
+    const text = answer(op, dir);
+    expect(text).toContain('These settings are yours to change. Call settings--own with set, such as {"set": {"agent.proseRouting": "explicit"}}; ' +
+      'a value is given whole. With reset, such as {"reset": ["agent.proseRouting"]}, a setting goes back to the recipe\'s own value.');
+    expect(text).toContain(`Your file ${ownFile(dir)} now, as the next start applies it:`);
+    expect(text).not.toContain('workspace--write');
   });
 
   test('a recipe value from the environment shows as written, in the tool, the log and doctor (case 28)', () => {
@@ -792,7 +891,7 @@ describe('what a start does with the file', () => {
     } }, env);
     const tool = answer(op, dataDir());
     expect(tool).toContain('agent.clock: {"intervalSeconds":30,"precision":"${P}"}, which the host fills from its environment, from the recipe');
-    expect(tool).toContain('such as {"agent.clock": {"intervalMinutes":30}}');
+    expect(tool).toContain('such as {"set": {"agent.clock": {"intervalMinutes":30}}}');
     expect(tool).not.toContain('Secret-Name');
     expect(tool).not.toContain('"seconds"');
   });
@@ -823,10 +922,12 @@ describe('the tool', () => {
     expect([readFileSync(ownFile(dir), 'utf-8'), readdirSync(join(dir, 'own-settings'))]).toEqual([content, ['own.json']]);
   });
 
-  test('where the tool list leaves out workspace--write, the tool says to ask the operator to write the file', () => {
+  test('where the tool list leaves out workspace--write, the tool names its own way alone', () => {
     const op = operator({ ownSettings: 'all', agent: { allowedTools: ['settings--own', 'workspace--read'] } });
-    expect(quietly(() => answer(op, dataDir()))).toContain('though your operator\'s tool list leaves out workspace--write, so ask your operator ' +
-      'to write it, unless a shell tool of yours can');
+    const text = quietly(() => answer(op, dataDir()));
+    expect(text).toContain('Call settings--own with set');
+    expect(text).not.toContain('workspace--write');
+    expect(answer(operator({ ownSettings: 'all' }), dataDir())).toContain('You can also write the file _settings/own.json yourself with workspace--write');
   });
 
   test('a map written again in another key order is no pending change', () => {
@@ -837,7 +938,7 @@ describe('the tool', () => {
     expect(answer(op, dir, start)).not.toContain('Pending:');
   });
 
-  test('"read": it shows all 20, and says that none may change (case 4)', () => {
+  test('"read": it shows them all, and says that none may change (case 4)', () => {
     const op = operator({ ownSettings: 'read' });
     const text = answer(op, dataDir());
     for (const name of OWN_SETTING_NAMES) expect(text).toContain(`${name}: `);
@@ -855,6 +956,119 @@ describe('the tool', () => {
     const parkedOnly = dataDir({ parked: { 'agent.timezone': 'Asia/Tokyo' } });
     expect(answer(op, parkedOnly)).toContain('Your parked file _settings/own.not-used.json is there, and _settings/own.json is not: ' +
       'the next start puts it back as _settings/own.json, and applies it. If you write a new _settings/own.json first');
+  });
+});
+
+describe('a change by the tool', () => {
+  const change = (op: OperatorRecipe, dir: string, asked: Partial<OwnSettingsChange>, more?: MoreRecipeChecks) =>
+    ownSettingsChanged({ operator: op, start: startOwnSettings(op, dir, more).check, dataDir: dir, running, ...(more ? { more } : {}),
+      change: { set: {}, reset: [], ...asked } });
+  const held = (dir: string): unknown => JSON.parse(readFileSync(ownFile(dir), 'utf-8'));
+
+  test('it writes the file, private to the host\'s user, keeps the other entries, and says what is in the file, what is in force, and when it changes', () => {
+    const op = operator(memoryAgent({ agent: { timezone: 'Asia/Tokyo' } }));
+    const dir = dataDir({ own: { 'agent.clock': false } });
+    const done = change(op, dir, { set: { 'agent.timezone': 'Europe/Berlin', [`${REVIEW}.v1PressureStartPercent`]: 70 } }, memoryChecks);
+    expect(done).toEqual({ ok: true, text: [
+      'Written.\n- agent.timezone: "Europe/Berlin", yours, from the next start of the host; in force now: "Asia/Tokyo", the recipe\'s\n' +
+        `- ${REVIEW}.v1PressureStartPercent: 70, yours, from the next start of the host; in force now: 60, the recipe's`,
+      `Your settings file now holds:\n- \`agent.clock\` is false.\n- \`agent.timezone\` is "Europe/Berlin".\n- \`${REVIEW}.v1PressureStartPercent\` is 70.`,
+      'This takes effect when the host next starts. You can ask for a restart with lifecycle--restart.',
+    ].join('\n\n') });
+    expect(held(dir)).toEqual({ 'agent.clock': false, 'agent.timezone': 'Europe/Berlin', [`${REVIEW}.v1PressureStartPercent`]: 70 });
+    expect(lstatSync(ownFile(dir)).mode & 0o777).toBe(0o600);
+    expect(readdirSync(join(dir, 'own-settings'))).toEqual(['own.json']);
+    expect(startOwnSettings(op, dir, memoryChecks).check.recipe.agent.timezone).toBe('Europe/Berlin');
+  });
+
+  test('a reset takes an entry out, and the setting follows the recipe again', () => {
+    const op = operator({ ownSettings: 'all', modules: { workspace: false }, agent: { timezone: 'Asia/Tokyo' } });
+    const dir = dataDir({ own: { 'agent.timezone': 'Europe/Berlin', 'agent.nothing': 1 } });
+    const done = change(op, dir, { reset: ['agent.timezone', 'agent.nothing', 'agent.clock'] });
+    expect(done.text).toContain('- agent.timezone: "Asia/Tokyo", the recipe\'s, from the next start of the host; in force now: "Europe/Berlin", yours');
+    expect(done.text).toContain('- agent.clock: {"intervalMinutes":10}, in force already');
+    expect(done.text).toContain('Your settings file holds no entry now');
+    expect(held(dir)).toEqual({});
+    expect(change(op, dir, { reset: ['agent.timezon'] })).toEqual({ ok: false,
+      text: 'Nothing was changed.\n- `agent.timezon` is not used: it is not a setting that you can manage (did you mean `agent.timezone`?).' });
+  });
+
+  test('one bad value refuses the whole call with its reason, and leaves the file as it was', () => {
+    const op = operator(memoryAgent());
+    const dir = dataDir({ own: { 'agent.timezone': 'Asia/Tokyo' } });
+    const before = readFileSync(ownFile(dir), 'utf-8');
+    for (const [set, why] of [
+      [{ 'agent.clock': false, 'agent.timezone': 'Nowhere/Zone' }, 'agent.timezone'],
+      [{ [`${REVIEW}.v1PressureStartPercent`]: 95 }, '95% of the conversation, 152000 tokens, is not below the hold'],
+      [{ [`${REVIEW}.v1PressureStartPercent`]: 100 }, 'must be a whole number from 1 to 99, got 100'],
+      [{ [`${REVIEW}.v1EarlyStartPercent`]: 60 }, 'v1EarlyStartPercent (60) must be below v1PressureStartPercent (60)'],
+      [{ [`${REVIEW}.v1EarlyIdleMs`]: 1_800_000 }, 'v1EarlyIdleMs must be below cacheTtlMs'],
+      [{ [`${REVIEW}.v1IdleReview.quietHours`]: [3, 3] }, 'two different whole hours'],
+      [{ 'agent.responses.reasoningEffort': 'huge' }, 'must be "none", "low"'],
+      [{ 'agent.cacheTtl': '1h' }, 'only with agent.provider "anthropic"'],
+      [{ 'agent.strategy.maxLiveImages': 3 }, 'only with the strategy "autobiographical" or "frontdesk"'],
+      [{ 'agent.model': 'gpt-6' }, 'it is a setting of your operator\'s recipe'],
+      [{ [`${REVIEW}.v1AutoStart`]: false }, 'it is not a setting that you can manage'],
+      [{ 'extensions.bundle-memory.config.gitPublication': false }, 'it is not a setting that you can manage'],
+      [{ ['__proto__']: 1 }, 'it is not a setting that you can manage'],
+    ] as const) {
+      const refused = change(op, dir, { set: Object.fromEntries(Object.entries(set)) }, memoryChecks);
+      expect([refused.ok, refused.text]).toEqual([false, expect.stringContaining(why)]);
+      expect(refused.text).toStartWith('Nothing was changed.');
+    }
+    const proto = change(op, dir, { set: JSON.parse('{"__proto__": 1}') as Record<string, unknown> });
+    expect([proto.ok, readFileSync(ownFile(dir), 'utf-8')]).toEqual([false, before]);
+  });
+
+  test('a reset that would put another setting of the agent out of force is refused, and passes with it', () => {
+    const op = operator(memoryAgent());
+    const [early, late] = [`${REVIEW}.v1EarlyStartPercent`, `${REVIEW}.v1PressureStartPercent`];
+    const dir = dataDir({ own: { [early]: 65, [late]: 75 } });
+    const refused = change(op, dir, { reset: [late] }, memoryChecks);
+    expect([refused.ok, refused.text]).toEqual([false, expect.stringContaining(`This change would put another setting of yours out of force. \`${early}\``)]);
+    expect(change(op, dir, { reset: [late, early] }, memoryChecks).ok).toBe(true);
+    expect(held(dir)).toEqual({});
+  });
+
+  test('a file that a start can\'t use is replaced, a link without what it points to', () => {
+    const op = operator({ ownSettings: 'all', modules: { workspace: false } });
+    const target = join(dataDir(), 'elsewhere.json');
+    writeFileSync(target, 'untouched');
+    const linked = dataDir();
+    symlinkSync(target, ownFile(linked));
+    for (const [dir, why] of [[linked, 'it is a link'], [dataDir({ own: '{"agent.' }), 'it is not JSON']] as const) {
+      const done = change(op, dir, { set: { 'agent.clock': false } });
+      expect([done.ok, done.text]).toEqual([true, expect.stringContaining(`Your old file is gone; the host did not use it: ${why}`)]);
+      expect([lstatSync(ownFile(dir)).isFile(), held(dir)]).toEqual([true, { 'agent.clock': false }]);
+    }
+    expect(readFileSync(target, 'utf-8')).toBe('untouched');
+    // A directory can't be replaced so: nothing changes, and the reason is given.
+    const blocked = dataDir();
+    mkdirSync(ownFile(blocked));
+    expect(change(op, blocked, { set: { 'agent.clock': false } }).text).toContain('Nothing was changed: the host could not write');
+    expect(readdirSync(join(blocked, 'own-settings'))).toEqual(['own.json']);
+  });
+
+  test('a parked file\'s entries go into the new one', () => {
+    const op = operator({ ownSettings: 'all' });
+    const dir = dataDir({ parked: { 'agent.timezone': 'Asia/Tokyo' } });
+    expect(change(op, dir, { set: { 'agent.clock': false } }).ok).toBe(true);
+    expect([held(dir), readdirSync(join(dir, 'own-settings'))]).toEqual([{ 'agent.timezone': 'Asia/Tokyo', 'agent.clock': false }, ['own.json']]);
+  });
+
+  test('"read" and a list that leaves a setting out change nothing', () => {
+    const dir = dataDir();
+    expect(change(operator({ ownSettings: 'read' }), dir, { set: { 'agent.clock': false } }).ok).toBe(false);
+    expect(change(operator({ ownSettings: ['agent.timezone'] }), dir, { set: { 'agent.clock': false } }).text).toContain('your operator\'s recipe does not let you change it');
+    expect(readdirSync(join(dir, 'own-settings'))).toEqual([]);
+  });
+
+  test('a value that the running host found to be bad is out of force in the answer', () => {
+    const op = operator(memoryAgent());
+    const dir = dataDir({ own: { 'agent.responses.reasoningEffort': 'max', 'agent.timezone': 'Europe/Berlin' } });
+    const start = withoutEntry(op, startOwnSettings(op, dir).check, 'agent.responses.reasoningEffort', 'The provider refused it.');
+    expect([start.recipe.agent.responses?.reasoningEffort, start.recipe.agent.timezone]).toEqual(['high', 'Europe/Berlin']);
+    expect(answer(op, dir, start)).toContain('agent.responses.reasoningEffort: "high", from the recipe. You may change it.');
   });
 });
 
@@ -888,6 +1102,28 @@ describe('the settings module', () => {
       error: 'settings--own shows ember\'s own settings, and answers a call that names ember as its caller, and this call names no ' +
         'caller, so nothing ran. Make the call as ember.',
     });
+  });
+
+  test('where the grant lets the agent change a setting, the tool takes set and reset, passes them on whole, and says what it can\'t take', async () => {
+    const asked: OwnSettingsChange[] = [];
+    const mod = new SettingsModule('default', { note: undefined, resident: () => 'ember', answer: () => 'the answer',
+      change: (change) => { asked.push(change); return change.reset.length > 0 ? { ok: false, text: 'no' } : { ok: true, text: 'done' }; } });
+    const call = (input: unknown, callerAgentName = 'ember') => mod.handleToolCall({ id: 'c', name: 'own', input: input as Record<string, unknown>, callerAgentName });
+    expect(Object.keys(mod.getUtilities()[0]!.inputSchema.properties ?? {})).toEqual(['set', 'reset']);
+    expect(mod.getUtilities()[0]!.description).toContain('They are yours to change, without asking anyone.');
+    expect(await call({})).toEqual({ success: true, data: 'the answer' });
+    expect(await call({ set: { 'agent.clock': false } })).toEqual({ success: true, data: 'done' });
+    expect(await call({ reset: ['agent.clock'] })).toEqual({ success: false, isError: true, error: 'no' });
+    expect(asked).toEqual([{ set: { 'agent.clock': false }, reset: [] }, { set: {}, reset: ['agent.clock'] }]);
+    for (const [input, why] of [
+      [{ set: 'agent.clock' }, 'set must be an object'], [{ set: [1] }, 'set must be an object'], [{ reset: 'agent.clock' }, 'reset must be a list'],
+      [{ reset: [1] }, 'reset must be a list'], [{ set: {} }, 'set and reset name no setting'], [{ 'agent.clock': false }, 'it takes set and reset, not "agent.clock"'],
+    ] as const) expect(await call(input)).toMatchObject({ success: false, error: expect.stringContaining(why) });
+    expect(await call({ set: { 'agent.clock': false } }, 'ember-fork-1')).toMatchObject({ success: false });
+    expect(asked).toHaveLength(2);
+    const reads = new SettingsModule('default', { note: undefined, resident: () => 'ember', answer: () => 'the answer', change: null });
+    expect(reads.getUtilities()[0]!.inputSchema.properties).toEqual({});
+    expect(await reads.handleToolCall({ id: 'c', name: 'own', input: { set: { 'agent.clock': false } }, callerAgentName: 'ember' })).toMatchObject({ success: false });
   });
 
   test('the note comes to the resident alone, at the first start in the process, and not at a session switch\'s start', async () => {

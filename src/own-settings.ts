@@ -13,7 +13,7 @@ import { settingsRoute } from './modules/unknown-tool.js';
 import { PRIVATE_DIR_MODE } from './update/data-swap.js';
 import {
   AVAILABILITY, OWN_SETTING_NAMES, OWN_SETTINGS, OWN_SETTINGS_FILE, OWN_SETTINGS_MAX_BYTES, OWN_SETTINGS_MOUNT,
-  OWN_SETTINGS_SET_ASIDE, OWN_SETTINGS_TOOL, WRITE_TOOL, changesSettings, domainTakes, insideDomain, ownSettingsDir, ownSettingsWarnings,
+  OWN_SETTINGS_SET_ASIDE, OWN_SETTINGS_TOOL, WRITE_TOOL, changesSettings, domainTakes, insideDomain, movesWith, ownSettingsDir, ownSettingsWarnings,
   type OwnSetting, type OwnSettingName,
 } from './own-settings-table.js';
 
@@ -107,7 +107,8 @@ function readPlainFile(path: string): { readonly bytes: Buffer } | Extract<OwnFi
   }
 }
 
-function publish(path: string, bytes: Buffer): void {
+/** `bytes` as the file at `path`: a plain file of the host's user alone, whole on disk before it has the name. Without `replace`, only where nothing is there. */
+function publish(path: string, bytes: Buffer, replace = false): void {
   const temporary = join(dirname(path), `.own.json.${randomBytes(8).toString('hex')}.writing`);
   const fd = openSync(temporary, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW, 0o600);
   try {
@@ -117,8 +118,10 @@ function publish(path: string, bytes: Buffer): void {
     } finally {
       closeSync(fd);
     }
-    // A link fails where `path` is there, so a file written meanwhile is never replaced.
-    linkSync(temporary, path);
+    // A link fails where `path` is there, so a file written meanwhile is never replaced. A rename takes the name from what
+    // is there, a link included, and follows none.
+    if (replace) renameSync(temporary, path);
+    else linkSync(temporary, path);
     // The new name is on disk before the caller removes the parked one, so a crash between the two leaves at least one.
     const directory = openSync(dirname(path), constants.O_RDONLY | constants.O_DIRECTORY);
     try {
@@ -133,7 +136,15 @@ function publish(path: string, bytes: Buffer): void {
   }
 }
 
-function residentRemedy(file: Extract<OwnFile, { kind: 'unread' | 'not-an-object' }>): string {
+const callsOwnTool = (recipe: Recipe): boolean => {
+  const allowed = recipe.agent.allowedTools;
+  return recipe.ownSettings !== undefined && (!Array.isArray(allowed) || allowed.includes(OWN_SETTINGS_TOOL));
+};
+
+function residentRemedy(file: Extract<OwnFile, { kind: 'unread' | 'not-an-object' }>, recipe: Recipe): string {
+  if (changesSettings(recipe.ownSettings) && callsOwnTool(recipe)) {
+    return `The next change that you make with ${OWN_SETTINGS_TOOL} writes a new file, and the host then uses that one.`;
+  }
   if (file.kind === 'not-an-object') return 'Write it again as one JSON object, remove it, or ask your operator.';
   if (file.remedy === REACH) return 'Ask your operator.';
   return `${file.remedy.replace(/, or remove it\.$/, '')}, remove it, or ask your operator.`;
@@ -218,9 +229,11 @@ export function valueAt(document: unknown, name: string): unknown {
  * operator's recipe. It writes nothing. Without a grant to change a setting it
  * applies nothing. Otherwise it judges each entry alone, in the file's order,
  * and then adds each remaining entry to the recipe one by one, keeping it
- * when the recipe with it passes the load's checks. The fit check reads none
- * of the table's settings, so the recipe fits with each entry as it fits
- * without it.
+ * when the recipe with it passes the load's checks. An entry that fails is
+ * tried again after the others, so two that pass only together (a start of a
+ * Review and the one that must lie below it) are in force in either order.
+ * The fit check reads none of the table's settings, so the recipe fits with
+ * each entry as it fits without it.
  */
 export function checkOwnSettings(operator: OperatorRecipe, dataDir: string,
   path = fileForStart(ownSettingsDir(dataDir), operator.recipe.ownSettings), more?: MoreRecipeChecks): OwnSettingsCheck {
@@ -230,25 +243,36 @@ export function checkOwnSettings(operator: OperatorRecipe, dataDir: string,
   const file = readOwnFile(path);
   if (file.kind !== 'entries') return { recipe, path, file, entries: [] };
 
-  const judged = file.entries.map(([name, value]) => judge(grant, recipe, name, value));
+  return { ...applyEntries(operator, file.entries, more), path, file };
+}
 
-  let current = recipe;
+function applyEntries(operator: OperatorRecipe, written: ReadonlyArray<readonly [string, unknown]>,
+  more?: MoreRecipeChecks): Pick<OwnSettingsCheck, 'recipe' | 'entries'> {
+  const entries = written.map(([name, value]) => judge(operator.recipe.ownSettings, operator.recipe, name, value));
+  let current = operator.recipe;
   let origin = operator.origin;
-  const entries = judged.map((entry): OwnEntry => {
-    if (entry.notUsed !== null) return entry;
-    const path = entry.name.split('.');
-    const nextOrigin: RecipeOrigin = origin.kind === 'authored'
-      ? { kind: 'authored', document: placed(origin.document, path, entry.value) }
-      : origin;
-    const checked = checkRecipe(placed(current, path, entry.value), nextOrigin);
-    if (!checked.ok) return { ...entry, notUsed: { kind: 'check', fault: checked.fault } };
-    const fault = more?.(checked.recipe, nextOrigin);
-    if (fault !== undefined) return { ...entry, notUsed: { kind: 'check', fault } };
-    current = checked.recipe;
-    origin = nextOrigin;
-    return entry;
-  });
-  return { recipe: current, path, file, entries };
+  const open = new Set(entries.flatMap((entry, at) => (entry.notUsed === null ? [at] : [])));
+  for (let applied = true; applied && open.size > 0;) {
+    applied = false;
+    for (const at of open) {
+      const { name, value } = entries[at]!;
+      const places = [[name, value] as const, ...movesWith(name, value, operator.recipe)];
+      const withEntry = (document: unknown) => places.reduce<unknown>((into, [place, its]) => placed(into, place.split('.'), its), document);
+      const nextOrigin: RecipeOrigin = origin.kind === 'authored' ? { kind: 'authored', document: withEntry(origin.document) } : origin;
+      const checked = checkRecipe(withEntry(current), nextOrigin);
+      const fault = checked.ok ? more?.(checked.recipe, nextOrigin) : checked.fault;
+      if (!checked.ok || fault !== undefined) {
+        entries[at] = { name, value, notUsed: { kind: 'check', fault: fault ?? '' } };
+        continue;
+      }
+      entries[at] = { name, value, notUsed: null };
+      open.delete(at);
+      applied = true;
+      current = checked.recipe;
+      origin = nextOrigin;
+    }
+  }
+  return { recipe: current, entries };
 }
 
 function judge(grant: Grant, recipe: Recipe, name: string, value: unknown): OwnEntry {
@@ -256,8 +280,10 @@ function judge(grant: Grant, recipe: Recipe, name: string, value: unknown): OwnE
   if (setting === undefined) return { name, value, notUsed: { kind: 'unknown' } };
   if (!mayChange(grant, setting.name)) return { name, value, notUsed: { kind: 'not-granted' } };
   if (!isAvailable(setting, recipe)) return { name, value, notUsed: { kind: 'not-available', when: AVAILABILITY[setting.available].when } };
-  const fault = value === null ? `${name} must be ${takes(setting)}, got null.`
-    : settingFault(name, value) ?? (insideDomain(setting, value) ? undefined
+  // The schema takes null at some places where it stands for a value left out. Only a row's own domain can take it here.
+  const ofRecipe = isRecipeSetting(name);
+  const fault = value === null && (ofRecipe || !insideDomain(setting, value)) ? `${name} must be ${takes(setting)}, got null.`
+    : (ofRecipe ? settingFault(name, value) : undefined) ?? (insideDomain(setting, value) ? undefined
       : `${name} must be ${takes(setting)}, got ${typeof value === 'string' ? `text of ${[...value].length} characters` : brief(value)}.`);
   return { name, value, notUsed: fault === undefined ? null : { kind: 'value', fault } };
 }
@@ -324,7 +350,7 @@ function residentReason(entry: OwnEntry): string {
       return `${name} is not used: it is not a setting that you can manage${nearest ? ` (did you mean \`${nearest}\`?)` : ''}.`;
     }
     case 'not-granted':
-      return `${name} is not used: your operator's recipe does not let you change it. Remove it from the file, or ask your operator.`;
+      return `${name} is not used: your operator's recipe does not let you change it. Take it out of the file with reset, or ask your operator.`;
     case 'not-available':
       return `${name} is not used: the host uses a resident's value for it only ${reason.when}. Your operator's recipe decides that.`;
     case 'value':
@@ -385,6 +411,26 @@ function filePlace(dataDir: string, recipe: Recipe, file: string): string {
   return changesSettings(recipe.ownSettings) && recipe.modules?.workspace !== false
     ? `${OWN_SETTINGS_MOUNT}/${file}`
     : resolve(ownSettingsDir(dataDir), file);
+}
+
+/**
+ * The extensions of a start, given the resident's settings: `loaded` from the
+ * operator's recipe, or, where a setting of the resident changes an
+ * extension's config, loaded again from the recipe with it. Where they do not
+ * load with it, `loaded` stands, and the checks given back (for
+ * startOwnSettings and the tool) say of each such setting why it is not used.
+ */
+export async function extensionsWithOwnSettings<Extensions>(operator: OperatorRecipe, dataDir: string, loaded: Extensions,
+  load: (recipe: Recipe) => Promise<Extensions>, more?: MoreRecipeChecks): Promise<{ readonly extensions: Extensions; readonly more?: MoreRecipeChecks }> {
+  const changed = (recipe: Recipe): boolean => !isDeepStrictEqual(recipe.extensions, operator.recipe.extensions);
+  const { recipe } = checkOwnSettings(operator, dataDir, undefined, more);
+  if (!changed(recipe)) return { extensions: loaded, ...(more ? { more } : {}) };
+  try {
+    return { extensions: await load(recipe), ...(more ? { more } : {}) };
+  } catch (err) {
+    const fault = `The extension does not load with it: ${errorText(err)}`;
+    return { extensions: loaded, more: (next, origin) => more?.(next, origin) ?? (changed(next) ? fault : undefined) };
+  }
 }
 
 /** The move of the resident's file that a start decided: parking it, or putting a parked file back. */
@@ -507,9 +553,9 @@ function startNote(recipe: Recipe, dataDir: string, check: OwnSettingsCheck, mov
   if (check.file.kind === 'unread' || check.file.kind === 'not-an-object') {
     parts.push(check.file.kind === 'unread' && resolve(check.path) === resolve(ownSettingsDir(dataDir), OWN_SETTINGS_SET_ASIDE)
       ? `The host did not use your parked settings file ${filePlace(dataDir, recipe, OWN_SETTINGS_SET_ASIDE)} at this start, and it ` +
-        `leaves it where it is: ${check.file.why}. The recipe's values are in force. ${residentRemedy(check.file)}`
+        `leaves it where it is: ${check.file.why}. The recipe's values are in force. ${residentRemedy(check.file, recipe)}`
       : `The host did not use your settings file ${place} at this start: ${check.file.why}. The recipe's values are in force. ` +
-        residentRemedy(check.file));
+        residentRemedy(check.file, recipe));
   }
   if (notUsed.length > 0) {
     parts.push(`Your settings file ${place} did not take effect as written at this start.` +
@@ -517,9 +563,8 @@ function startNote(recipe: Recipe, dataDir: string, check: OwnSettingsCheck, mov
       listed(notUsed, (entry) => `- ${residentReason(entry)}`, (count) => `- and ${count} more entries that name nothing that this file can change`).join('\n'));
   }
   if (parts.length === 0) return undefined;
-  const allowed = recipe.agent.allowedTools;
-  if (recipe.ownSettings !== undefined && (!Array.isArray(allowed) || allowed.includes(OWN_SETTINGS_TOOL))) {
-    parts.push(`${OWN_SETTINGS_TOOL} shows your own settings and checks your file: ${settingsRoute(OWN_SETTINGS_TOOL)}.`);
+  if (callsOwnTool(recipe)) {
+    parts.push(`${OWN_SETTINGS_TOOL} shows your own settings${changesSettings(recipe.ownSettings) ? ' and changes them' : ''}: ${settingsRoute(OWN_SETTINGS_TOOL)}.`);
   }
   return parts.join('\n\n');
 }
@@ -532,11 +577,113 @@ export interface RunningAgent {
 }
 
 
+const restartWords = (running: RunningAgent): string => (running.restartOffered
+  ? 'You can ask for a restart with lifecycle--restart.'
+  : 'Here lifecycle--restart can\'t restart the host, so a change waits for its next start.');
+
+/** What OWN_SETTINGS_TOOL was asked to change: settings with their new values, and settings that go back to the recipe's. */
+export interface OwnSettingsChange {
+  readonly set: Readonly<Record<string, unknown>>;
+  readonly reset: readonly string[];
+}
+
+/**
+ * A change of the resident's file by OWN_SETTINGS_TOOL. It judges the file as
+ * it would be with the change by the checks of a start (applyEntries), and
+ * writes it only when each value that was given is in force there and no
+ * entry that was in force falls out of it. Each other entry stays as it is.
+ * A file that a start can't read, or that is no JSON object, is in force
+ * nowhere, so the new file takes its place.
+ */
+export function changeOwnSettings(input: {
+  readonly operator: OperatorRecipe;
+  readonly dataDir: string;
+  readonly change: OwnSettingsChange;
+  readonly more?: MoreRecipeChecks;
+}): { readonly ok: true; readonly replaced?: string } | { readonly ok: false; readonly why: string } {
+  const { operator, dataDir, change, more } = input;
+  const grant = operator.recipe.ownSettings;
+  if (!changesSettings(grant)) return { ok: false, why: 'Your operator\'s recipe lets you change none of your settings, so nothing was changed.' };
+  const now = checkOwnSettings(operator, dataDir, undefined, more);
+  const entries = new Map(now.file.kind === 'entries' ? now.file.entries : []);
+  const faults: string[] = [];
+  for (const name of change.reset) {
+    if (Object.hasOwn(change.set, name)) faults.push(`\`${cut(name)}\` is in both set and reset.`);
+    // A name of the table that the file doesn't hold follows the recipe already.
+    else if (!entries.delete(name) && settingNamed(name) === undefined) faults.push(residentReason({ name, value: undefined, notUsed: { kind: 'unknown' } }));
+  }
+  for (const [name, value] of Object.entries(change.set)) entries.set(name, value);
+  const written = [...entries];
+  const next = applyEntries(operator, written, more);
+  const inForce = new Set(now.entries.flatMap((entry) => (entry.notUsed === null ? [entry.name] : [])));
+  for (const entry of next.entries) {
+    if (entry.notUsed === null) continue;
+    if (Object.hasOwn(change.set, entry.name)) faults.push(residentReason(entry));
+    else if (inForce.has(entry.name)) faults.push(`This change would put another setting of yours out of force. ${residentReason(entry)}`);
+  }
+  if (faults.length > 0) return { ok: false, why: `Nothing was changed.\n${faults.map((fault) => `- ${fault}`).join('\n')}` };
+  const bytes = Buffer.from(`${JSON.stringify(Object.fromEntries(written), null, 2)}\n`);
+  if (bytes.length > OWN_SETTINGS_MAX_BYTES) return { ok: false, why: `Nothing was changed: the file would be larger than ${OWN_SETTINGS_MAX_BYTES} bytes.` };
+  const dir = ownSettingsDir(dataDir);
+  try {
+    mkdirSync(dir, { recursive: true, mode: PRIVATE_DIR_MODE });
+    publish(join(dir, OWN_SETTINGS_FILE), bytes, true);
+  } catch (err) {
+    return { ok: false, why: `Nothing was changed: the host could not write ${resolve(dir, OWN_SETTINGS_FILE)}: ${errorText(err)}.` };
+  }
+  const parked = join(dir, OWN_SETTINGS_SET_ASIDE);
+  if (now.file.kind === 'entries' && now.path === parked) {
+    // Its entries are in the new file. One that stays is never read while that file is there.
+    try {
+      unlinkSync(parked);
+    } catch {}
+  }
+  return { ok: true, ...(now.file.kind === 'unread' || now.file.kind === 'not-an-object' ? { replaced: now.file.why } : {}) };
+}
+
+/** `check` with one entry out of force, for a value that only the running host could find to be bad: the recipe's own is in force again. */
+export function withoutEntry(operator: OperatorRecipe, check: OwnSettingsCheck, name: OwnSettingName, fault: string): OwnSettingsCheck {
+  const entries = check.entries.map((entry): OwnEntry => (entry.name === name ? { ...entry, notUsed: { kind: 'check', fault } } : entry));
+  const kept = entries.flatMap((entry) => (entry.notUsed === null ? [[entry.name, entry.value] as const] : []));
+  return { ...check, entries, recipe: applyEntries(operator, kept).recipe };
+}
+
+/** The answer of OWN_SETTINGS_TOOL to a change: refused with the reason, or what each setting is now, what it will be, and what the file holds. */
+export function ownSettingsChanged(input: Parameters<typeof ownSettingsAnswer>[0] & { readonly change: OwnSettingsChange }):
+    { readonly ok: boolean; readonly text: string } {
+  const { operator, start, dataDir, change, more, running } = input;
+  const done = changeOwnSettings({ operator, dataDir, change, ...(more ? { more } : {}) });
+  if (!done.ok) return { ok: false, text: done.why };
+  const next = checkOwnSettings(operator, dataDir, undefined, more);
+  const words = (recipe: Recipe, check: OwnSettingsCheck, name: string): string => {
+    const own = check.entries.some((entry) => entry.name === name && entry.notUsed === null);
+    const setting = settingNamed(name);
+    return own ? `${brief(valueAt(recipe, name))}, yours`
+      : valueAt(recipe, name) !== undefined ? `${recipeValueShown(operator, name)}, the recipe's`
+      : (setting === undefined ? undefined : hostValue(setting.name, recipe, running)) ?? 'the default';
+  };
+  const names = [...new Set([...Object.keys(change.set), ...change.reset])];
+  const waits = names.some((name) => !isDeepStrictEqual(valueAt(start.recipe, name), valueAt(next.recipe, name)));
+  const holds = listed(next.entries, (entry) => `- ${residentReason(entry)}`, (count) => `- and ${count} more entries that name nothing that this file can change`);
+  return { ok: true, text: [
+    `Written.${done.replaced === undefined ? '' : ` Your old file is gone; the host did not use it: ${done.replaced}.`}\n` +
+      names.map((name) => {
+        const [now, later] = [words(start.recipe, start, name), words(next.recipe, next, name)];
+        return now === later ? `- ${cut(name)}: ${now}, in force already` : `- ${cut(name)}: ${later}, from the next start of the host; in force now: ${now}`;
+      }).join('\n'),
+    holds.length === 0 ? 'Your settings file holds no entry now, so each setting follows the recipe.' : `Your settings file now holds:\n${holds.join('\n')}`,
+    ...(waits ? [`This takes effect when the host next starts. ${restartWords(running)}`] : []),
+  ].join('\n\n') };
+}
+
 function hostValue(name: OwnSettingName, recipe: Recipe, running: RunningAgent): string | undefined {
   switch (name) {
     case 'agent.clock': return shown(DEFAULT_RECIPE_CLOCK);
     case 'agent.timezone': return shown(resolveTimeZone(undefined));
-    case 'agent.strategy.maxMessageTokens': return shown(strategyMessageCap(recipe));
+    case 'agent.strategy.maxMessageTokens': {
+      const cap = strategyMessageCap(recipe);
+      return cap === undefined ? undefined : shown(cap);
+    }
     case 'agent.strategy.summaryParticipant': return shown(running.name);
     default: return undefined;
   }
@@ -547,7 +694,7 @@ function hostValue(name: OwnSettingName, recipe: Recipe, running: RunningAgent):
  * that the resident may read, with its value in force where it has one and
  * where that comes from, how to change them, and the file as the next start
  * would apply it.
- * It writes nothing.
+ * It writes nothing (changeOwnSettings does).
  */
 export function ownSettingsAnswer(input: {
   readonly operator: OperatorRecipe;
@@ -591,7 +738,7 @@ export function ownSettingsAnswer(input: {
         : 'not set: the package\'s default applies';
     const may = !mayChange(grant, setting.name) ? 'You may read it, and your operator\'s recipe does not let you change it.'
       : available ? 'You may change it.' : 'Your operator\'s recipe lets you change it.';
-    return `${setting.name}: ${now}. ${may}\n  ${setting.words}\n  It takes ${takes(setting)}.`;
+    return `${setting.name}: ${now}. ${may}${available ? `\n  ${setting.words}\n  It takes ${takes(setting)}.` : ''}`;
   }).join('\n\n'));
 
   const place = filePlace(dataDir, operator.recipe, OWN_SETTINGS_FILE);
@@ -600,17 +747,14 @@ export function ownSettingsAnswer(input: {
     const example = OWN_SETTINGS.find((setting) => mayChange(grant, setting.name) && isAvailable(setting, operator.recipe))
       ?? OWN_SETTINGS.find((setting) => mayChange(grant, setting.name));
     const allowed = operator.recipe.agent.allowedTools;
-    const writes = !Array.isArray(allowed) || allowed.includes(WRITE_TOOL);
-    sections.push(`To change a setting, write it into ${place}` +
-      (!mounted ? ', on the host\'s disk: this host has no workspace, so a shell tool of yours can write it there, or your operator can'
-        : writes ? '' : `, though your operator's tool list leaves out ${WRITE_TOOL}, so ask your operator to write it, unless a shell tool of yours can`) +
-      ': one JSON object, each key a setting\'s name, and each value what the recipe would hold at that place, whole' +
-      (example === undefined ? '' : `, such as {${JSON.stringify(example.name)}: ${shown(example.example)}}`) + '. ' +
-      'A change takes effect when the host next starts. A key that you remove from the file follows the recipe again. ' +
-      (mounted ? `Any agent of this host that can call ${WRITE_TOOL} can write the file too, such as a subagent or a fork of yours. ` : '') +
-      (running.restartOffered
-        ? 'You can ask for a restart with lifecycle--restart.'
-        : 'Here lifecycle--restart can\'t restart the host, so a change waits until your operator restarts it.'));
+    const writes = mounted && (!Array.isArray(allowed) || allowed.includes(WRITE_TOOL));
+    const [name, value] = example === undefined ? ['a setting', '...'] : [example.name, example.example];
+    sections.push(`These settings are yours to change. Call ${OWN_SETTINGS_TOOL} with set, such as {"set": {${JSON.stringify(name)}: ${shown(value)}}}; ` +
+      'a value is given whole. With reset, such as ' +
+      `{"reset": [${JSON.stringify(name)}]}, a setting goes back to the recipe's own value. The host checks the values first, and writes none of them if one is bad. ` +
+      `A change takes effect when the host next starts, and stays until you reset it. ${restartWords(running)}` +
+      (writes ? ` You can also write the file ${place} yourself with ${WRITE_TOOL}: one JSON object, each key a setting's name. ` +
+        `Any agent of this host that can call ${WRITE_TOOL} can write the file too, such as a subagent or a fork of yours.` : ''));
   } else {
     sections.push(Array.isArray(grant)
       ? `Your operator's recipe names settings for you that the host cannot give to a resident in this release: ${grant.map((name) => cut(JSON.stringify(name))).join(', ')}. ` +
@@ -638,16 +782,16 @@ export function ownSettingsAnswer(input: {
     sections.push(fromParked
       ? (next.file.kind === 'unread'
         ? `Your parked file ${parkedPlace} is there, and ${place} is not. The next start leaves the parked file where it is, and does ` +
-          `not use it: ${next.file.why}. ${residentRemedy(next.file)}`
+          `not use it: ${next.file.why}. ${residentRemedy(next.file, operator.recipe)}`
         : `Your parked file ${parkedPlace} is there, and ${place} is not: the next start puts it back as ${place}` +
           `${next.file.kind === 'entries' ? ', and applies it' : ''}. If you write a new ${place} first, the next start uses that file ` +
           'in its place, and leaves the parked one where it is.\n' +
           (next.file.kind === 'entries'
             ? `The parked file, as the next start applies it:\n${lines.join('\n')}`
-            : `The next start does not use the parked file: ${next.file.why}. ${residentRemedy(next.file)}`))
+            : `The next start does not use the parked file: ${next.file.why}. ${residentRemedy(next.file, operator.recipe)}`))
       : next.file.kind === 'entries'
         ? `Your file ${place} now, as the next start applies it:\n${lines.join('\n')}`
-        : `Your file ${place} now. The next start does not use it: ${next.file.why}. ${residentRemedy(next.file)}`);
+        : `Your file ${place} now. The next start does not use it: ${next.file.why}. ${residentRemedy(next.file, operator.recipe)}`);
   }
   if (parkedThere && resolve(next.path) !== parked) {
     sections.push(`Your parked file ${parkedPlace} is there: the host parked it when the recipe let you change no setting, and it puts it back ` +

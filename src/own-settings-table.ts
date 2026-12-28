@@ -18,8 +18,21 @@ export const OWN_SETTINGS_MOUNT = '_settings';
  */
 export const OWN_SETTINGS_MAX_BYTES = 5 * 1024 * 1024;
 
-type AvailabilityKind = 'always' | 'strategy' | 'reader' | 'retrieval' | 'subagents' | 'ttsRelay' | 'replyJudge';
+type AvailabilityKind = 'always' | 'strategy' | 'messageCap' | 'anthropic' | 'openai' | 'review' | 'reviewEarly' | 'reviewPressure' | 'reviewQuiet' |
+  'reader' | 'retrieval' | 'subagents' | 'ttsRelay' | 'replyJudge';
 type Availability = { readonly when: string; readonly on: (recipe: Recipe) => boolean };
+
+const strategyType = (recipe: Recipe): string => recipe.agent.strategy?.type ?? 'autobiographical';
+
+/** Where the settings of Bundle Memory's Review lie in the recipe: in the config of its extension, under the name its documents give it. */
+const REVIEW = 'extensions.bundle-memory.config.nativeReview';
+
+/** The recipe's nativeReview where Bundle Memory runs and starts its Reviews by itself; undefined elsewhere. */
+function memoryReview(recipe: Recipe): Readonly<Record<string, unknown>> | undefined {
+  if (strategyType(recipe) !== 'bundle-memory') return undefined;
+  const review = recipe.extensions?.['bundle-memory']?.config?.nativeReview;
+  return isPlainObject(review) && review.enabled === true && review.v1AutoStart === true ? review : undefined;
+}
 
 /**
  * When a setting of the table means something on a host: where the operator's
@@ -29,9 +42,34 @@ export const AVAILABILITY: Readonly<Record<AvailabilityKind, Availability>> = {
   always: { when: 'on every host', on: () => true },
   strategy: {
     when: 'with the strategy "autobiographical" or "frontdesk"',
+    on: (recipe) => ['autobiographical', 'frontdesk'].includes(strategyType(recipe)),
+  },
+  messageCap: {
+    when: 'with the strategy "autobiographical", "frontdesk" or "bundle-memory"',
+    on: (recipe) => ['autobiographical', 'frontdesk', 'bundle-memory'].includes(strategyType(recipe)),
+  },
+  anthropic: { when: 'with agent.provider "anthropic"', on: (recipe) => (recipe.agent.provider ?? 'anthropic') === 'anthropic' },
+  openai: {
+    when: 'with agent.provider "openai-codex" or "openai-responses"',
+    on: (recipe) => recipe.agent.provider === 'openai-codex' || recipe.agent.provider === 'openai-responses',
+  },
+  review: {
+    when: 'with the strategy "bundle-memory" and its automatic Memory Review on (nativeReview.v1AutoStart)',
+    on: (recipe) => memoryReview(recipe) !== undefined,
+  },
+  reviewEarly: {
+    when: 'with the strategy "bundle-memory" and an early Memory Review in the recipe (nativeReview.v1EarlyStartPercent)',
+    on: (recipe) => memoryReview(recipe)?.v1EarlyStartPercent !== undefined,
+  },
+  reviewPressure: {
+    when: 'with the strategy "bundle-memory" and a Memory Review in the background (nativeReview.v1Snapshot)',
+    on: (recipe) => memoryReview(recipe)?.v1Snapshot === true,
+  },
+  reviewQuiet: {
+    when: 'with the strategy "bundle-memory" and a quiet Memory Review in the recipe (nativeReview.v1IdleReview.quietAfterMs)',
     on: (recipe) => {
-      const type = recipe.agent.strategy?.type ?? 'autobiographical';
-      return type === 'autobiographical' || type === 'frontdesk';
+      const idle = memoryReview(recipe)?.v1IdleReview;
+      return isPlainObject(idle) && idle.quietAfterMs !== undefined;
     },
   },
   reader: { when: 'with a reader (subconscious) on', on: (recipe) => recipe.subconscious?.enabled === true },
@@ -50,7 +88,11 @@ export const AVAILABILITY: Readonly<Record<AvailabilityKind, Availability>> = {
   },
 };
 
-type Domain = { readonly least: 0 | 1; readonly most?: number; readonly byName?: true } | { readonly longest: number };
+type Domain = { readonly least: number; readonly most?: number; readonly byName?: true } | { readonly longest: number } |
+  { readonly flag: true } | { readonly hours: true };
+
+const MINUTE_MS = 60_000;
+const DAY_MS = 24 * 60 * MINUTE_MS;
 
 /**
  * The settings that an operator can let a resident manage with the recipe's
@@ -107,6 +149,23 @@ export const OWN_SETTINGS = [
       ' Their content is not shown to you, and it stays in the stored record.',
   },
   {
+    name: 'agent.responses.reasoningEffort',
+    available: 'openai',
+    example: 'medium',
+    words: 'How long you think before you answer. More is slower and costs more. `none` is no thinking.' +
+      ' Not each model takes each level: where the provider refuses yours, the host goes back to the recipe\'s at once, takes yours out of your file, and tells you.' +
+      ' The field `reasoning_effort` of `agent_settings` does nothing with this provider.',
+  },
+  {
+    name: 'agent.cacheTtl',
+    available: 'anthropic',
+    example: '1h',
+    words: 'How long the provider keeps what it has read of your context: `5m` or `1h`.' +
+      ' A message within that time is read from the cache, which is fast and cheap; after it, your whole context is read again at full price.' +
+      ' Writing the cache for `1h` costs more than for `5m`.' +
+      ' With the strategy `bundle-memory`, the times by which a Memory Review counts on the cache change with it.',
+  },
+  {
     name: 'agent.strategy.maxLiveImages',
     domain: { least: 0 },
     available: 'strategy',
@@ -147,10 +206,11 @@ export const OWN_SETTINGS = [
   {
     name: 'agent.strategy.maxMessageTokens',
     domain: { least: 0 },
-    available: 'strategy',
+    available: 'messageCap',
     example: 8_000,
     words: 'The longest that one message in your view may be. A longer one is cut. 0 sets no limit.' +
       ' A small value cuts every longer message, also the results of your tools.' +
+      ' With the strategy `bundle-memory` it cuts the results of your tools alone, those of one step counted together.' +
       ' Where it is above 0, it also caps the message of lessons that the host retrieves, unless a smaller cap of the host\'s applies.',
   },
   {
@@ -183,6 +243,58 @@ export const OWN_SETTINGS = [
     available: 'strategy',
     example: 'Write as me.',
     words: 'A reminder that is added to each instruction to your summarizer, so that a summary is written in your voice and not in another speaker\'s.',
+  },
+  {
+    name: `${REVIEW}.v1PressureStartPercent`,
+    domain: { least: 1, most: 99 },
+    available: 'reviewPressure',
+    example: 60,
+    words: 'How full your conversation is, in percent of your context budget, when a Memory Review starts beside your work.' +
+      ' A lower value keeps your context shorter and cheaper, and reviews more often. A higher one keeps more of it word for word.' +
+      ' It must be above the start of the early Review, and low enough that the Review can end before messages have to wait for it.' +
+      ' The budget itself is `context_budget_tokens` of `agent_settings`.',
+  },
+  {
+    name: `${REVIEW}.v1EarlyStartPercent`,
+    domain: { least: 1, most: 99 },
+    available: 'reviewEarly',
+    example: 40,
+    words: 'How full your conversation is, in percent of your context budget, when a Memory Review may start early, in a pause.',
+  },
+  {
+    name: `${REVIEW}.v1EarlyIdleMs`,
+    domain: { least: 1 },
+    available: 'reviewEarly',
+    example: 60_000,
+    words: 'How long that pause is, in milliseconds, counted from your last answer. It must be shorter than the time the provider keeps your cache.',
+  },
+  {
+    name: `${REVIEW}.carryReasoning`,
+    domain: { flag: true },
+    available: 'review',
+    example: true,
+    words: 'Whether your thinking in one step of a Memory Review is there in its next steps. With `true` a Review follows its own thoughts better, and costs more.',
+  },
+  {
+    name: `${REVIEW}.v1IdleReview.quietAfterMs`,
+    domain: { least: MINUTE_MS, most: 30 * DAY_MS },
+    available: 'reviewQuiet',
+    example: 7_200_000,
+    words: 'How long nothing has happened, in milliseconds, before you put your memory in order by yourself (Idle Review).',
+  },
+  {
+    name: `${REVIEW}.v1IdleReview.quietMinIntervalMs`,
+    domain: { least: MINUTE_MS, most: 30 * DAY_MS },
+    available: 'reviewQuiet',
+    example: DAY_MS,
+    words: 'The least time between two such quiet Idle Reviews, in milliseconds.',
+  },
+  {
+    name: `${REVIEW}.v1IdleReview.quietHours`,
+    domain: { hours: true },
+    available: 'reviewQuiet',
+    example: [1, 6],
+    words: 'The hours of the day, by the clock of the host\'s computer, in which a quiet Idle Review may start. `null` is any hour.',
   },
   {
     name: 'speech.locus',
@@ -257,6 +369,8 @@ const isPlainObject = (value: unknown): value is Record<string, unknown> =>
 export function domainTakes(setting: OwnSetting): string | undefined {
   const domain = domainOf(setting);
   if (domain === undefined) return undefined;
+  if ('flag' in domain) return 'true or false';
+  if ('hours' in domain) return 'null, or [from, to]: two different whole hours from 0 to 23';
   if ('longest' in domain) return `text of at most ${domain.longest} characters`;
   const count = `a whole number from ${domain.least} to ${domain.most ?? Number.MAX_SAFE_INTEGER}`;
   return domain.byName ? `${count}, or an object from tool names to such numbers` : count;
@@ -266,10 +380,31 @@ export function domainTakes(setting: OwnSetting): string | undefined {
 export function insideDomain(setting: OwnSetting, value: unknown): boolean {
   const domain = domainOf(setting);
   if (domain === undefined) return true;
+  if ('flag' in domain) return typeof value === 'boolean';
+  if ('hours' in domain) {
+    return value === null || (Array.isArray(value) && value.length === 2 && value[0] !== value[1] &&
+      value.every((hour) => Number.isSafeInteger(hour) && hour >= 0 && hour <= 23));
+  }
   if ('longest' in domain) return typeof value === 'string' && [...value].length <= domain.longest;
   const fits = (n: unknown): boolean =>
     typeof n === 'number' && Number.isSafeInteger(n) && n >= domain.least && n <= (domain.most ?? Number.MAX_SAFE_INTEGER);
   return domain.byName && isPlainObject(value) ? Object.values(value).every(fits) : fits(value);
+}
+
+/** What Bundle Memory's Review counts the provider's cache with: how long it stands, and how long before its end a Review starts. */
+const REVIEW_CACHE_MS: Readonly<Record<string, readonly [ttl: number, margin: number]>> = {
+  '5m': [5 * MINUTE_MS, MINUTE_MS / 2],
+  '1h': [60 * MINUTE_MS, 15 * MINUTE_MS],
+};
+
+/**
+ * The places of the recipe that must change with a resident's value, beside the setting's own: with `agent.cacheTtl`, the
+ * figures by which Bundle Memory's Review counts the cache, where the recipe sets them.
+ */
+export function movesWith(name: string, value: unknown, recipe: Recipe): ReadonlyArray<readonly [name: string, value: unknown]> {
+  const figures = name === 'agent.cacheTtl' && typeof value === 'string' ? REVIEW_CACHE_MS[value] : undefined;
+  if (figures === undefined || memoryReview(recipe)?.cacheTtlMs === undefined) return [];
+  return [[`${REVIEW}.cacheTtlMs`, figures[0]], [`${REVIEW}.cacheTtlMarginMs`, figures[1]]];
 }
 
 /** The settings tool, as agent-framework names a utility of the host's `settings` module. */
@@ -279,7 +414,7 @@ export const WRITE_TOOL = 'workspace--write';
 /**
  * The warnings about `ownSettings` that a start's log and `connectome doctor`
  * give: one for each setting that the list names and that does nothing on
- * this host, and one when `agent.allowedTools` is a list that leaves out a
+ * this host, and one when `agent.allowedTools` is a list that leaves out the
  * tool that the grant needs.
  */
 export function ownSettingsWarnings(recipe: Recipe): string[] {
@@ -296,12 +431,9 @@ export function ownSettingsWarnings(recipe: Recipe): string[] {
   }
   const allowed = recipe.agent.allowedTools;
   if (Array.isArray(allowed)) {
-    const changes = changesSettings(grant) && recipe.modules?.workspace !== false;
-    const missing = [OWN_SETTINGS_TOOL, ...(changes ? [WRITE_TOOL] : [])].filter((tool) => !allowed.includes(tool));
-    if (missing.length > 0) {
-      warnings.push(`Recipe agent.allowedTools leaves out ${missing.join(' and ')}, which ownSettings needs: ` +
-        `${OWN_SETTINGS_TOOL} shows the resident its settings${changes ? `, and ${WRITE_TOOL} writes its settings file` : ''}. ` +
-        `Add ${missing.length > 1 ? 'them' : 'it'} to the list.`);
+    if (!allowed.includes(OWN_SETTINGS_TOOL)) {
+      warnings.push(`Recipe agent.allowedTools leaves out ${OWN_SETTINGS_TOOL}, which ownSettings needs: it shows the resident its ` +
+        `settings${changesSettings(grant) ? ' and changes them' : ''}. Add it to the list.`);
     }
   }
   return warnings;

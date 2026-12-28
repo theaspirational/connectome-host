@@ -602,16 +602,20 @@ The top-level key `ownSettings` lets the resident read and change some of its ow
 
 Without the key, the host adds no mount, offers no tool and applies no file. If an earlier grant left a file, the host parks it, as below.
 
-The resident's file is `own-settings/own.json` in the data directory. It holds one JSON object. Each key is a setting's name, and each value is the whole value that the recipe would hold at that path, such as `{"agent.proseRouting": "explicit"}`. Where the grant lets the resident change a setting and the workspace is on, the host adds the mount `_settings` over that directory. The resident then writes `_settings/own.json` with its file tools. Any agent of the host that can call `workspace--write` can write it too, such as a subagent or a fork of the resident's. The mount is direct, and it holds that file and `own.not-used.json` and nothing else. A recipe that has `ownSettings` can't name a mount of its own `_settings`. Without a workspace, the resident's tool gives the file's path on disk.
+The resident's file is `own-settings/own.json` in the data directory. It holds one JSON object. Each key is a setting's name, and each value is the whole value that the recipe would hold at that path, such as `{"agent.proseRouting": "explicit"}`. Where the grant lets the resident change a setting and the workspace is on, the host adds the mount `_settings` over that directory. The resident then writes `_settings/own.json` with its file tools. Any agent of the host that can call `workspace--write` can write it too, such as a subagent or a fork of the resident's. The mount is direct, and it holds that file and `own.not-used.json` and nothing else. A recipe that has `ownSettings` can't name a mount of its own `_settings`. With or without a workspace, the resident changes the file with its tool `settings--own`.
 
 At each start, the host checks each entry of the file:
 - Its name is in the table and in the grant.
 - Its setting is available on this host.
 - Its value is one that the setting takes. A numeric setting takes a whole number from the file, up to 9007199254740991, the largest safe integer. If the setting's words say what 0 does, the number can be 0. Otherwise it must be 1 or more. `agent.strategy.summaryTargetTokens` takes at most 10666, so that a summary request asks for no more output than the default's 16000 tokens. `agent.strategy.summaryParticipant` takes at most 64 characters, `agent.strategy.summaryContextLabel` 200, and `agent.strategy.identityReminder` 2000. The recipe's own value can be any value that the recipe takes.
 
-The host then adds the entries to the recipe one at a time. It keeps each entry with which the recipe still passes the load's checks. An entry that fails costs only that entry, and the start goes on. A value of the file gets no `${VAR}` substitution. The recipe file and the saved recipe never hold a resident's value. A change takes effect at the next start. While the grant names a setting, the resident's value wins over the recipe's.
+The host then adds the entries to the recipe one at a time. It keeps each entry with which the recipe still passes the load's checks, an extension's recipe validators included. An entry that fails is tried again after the others, since two can depend on each other. One that still fails costs only that entry, and the start goes on. Where an entry changes an extension's config, the extension loads again with it. If it can't, the operator's config stands, and the log and the note say why. A value of the file gets no `${VAR}` substitution. The recipe file and the saved recipe never hold a resident's value. A change takes effect at the next start. While the grant names a setting, the resident's value wins over the recipe's.
 
-The resident's tool is `settings--own`, a utility in the built-in `settings` toolset. It changes nothing. For each setting that the resident may read, it shows the value in force, where that value comes from, and what the setting takes. It also shows what the file changes at the next start. The tool answers only the recipe's agent. The host adds a note to that agent's conversation at a start only when the file did not take effect as written, or when the host moves the file. Where the recipe gives a setting by a `${VAR}` reference, the tool and the start's log show the reference as written, and not its value.
+The resident's tool is `settings--own`, a utility in the built-in `settings` toolset. Without arguments it changes nothing. For each setting that the resident may read, it shows the value in force, where that value comes from, and what the setting takes. It also shows what the file changes at the next start. The tool answers only the recipe's agent.
+
+Where the grant lets the resident change a setting, the tool also takes `set`, an object from setting names to values, and `reset`, a list of names that go back to the recipe's values. The host judges the file as it would be with the change, by the checks of a start. If a given value would not be in force, or another entry would fall out of force, it writes nothing and says why. Otherwise it writes `own.json` whole and at once, with mode 0600, and leaves the other entries as they are. A file there that a start can't use (a link, no JSON) is replaced.
+
+The host adds a note to that agent's conversation at a start only when the file did not take effect as written, or when the host moves the file. Where the recipe gives a setting by a `${VAR}` reference, the tool and the start's log show the reference as written, and not its value.
 
 The recipe can stop letting the resident change settings: the key is left out, it is `"read"`, or it is a list that names no setting of the table. Then the host parks `own.json` as `own.not-used.json`, and tells the resident. A later start's recipe can let the resident change a setting again. If there is then no `own.json`, the host applies the parked file, puts it back, and tells the resident. It does this only if it can read the parked file as a plain file of 5 MiB or less. Otherwise it leaves the parked file where it is, and its note says why. The host moves the file only after the framework has started and the note is written. So a start that fails before then moves nothing, and the next start does the same again, with its note.
 
@@ -623,20 +627,28 @@ The operator can see the resident's values in three places:
 The start and `connectome doctor` give these warnings:
 - The list names a setting whose resident value the host doesn't use on this host.
 - An `agent.allowedTools` list leaves out `settings--own`.
-- An `agent.allowedTools` list leaves out `workspace--write`, where the grant lets the resident change a setting and the workspace is on.
 - The list names a setting that the table doesn't hold. If the name is a setting of the recipe, the warning says that. Otherwise, if a name of the table is near it, the warning gives that name. Such a name loads, and it grants nothing. So a recipe written for an earlier release still starts, even if that release's table held a setting that this one doesn't.
 
 | Setting | Available |
 | --- | --- |
 | `agent.proseRouting`, `agent.timezone`, `agent.autoContinue`, `agent.clock`, `agent.refusalHandling.autoRewind`, `speech.locus` | on every host |
-| `agent.strategy.maxLiveImages`, `agent.strategy.imageStripDepthTokens`, `agent.strategy.toolResultMaxLastN`, `agent.strategy.toolUseInputMaxTokens`, `agent.strategy.maxMessageTokens`, `agent.strategy.summaryTargetTokens`, `agent.strategy.summaryParticipant`, `agent.strategy.summaryContextLabel`, `agent.strategy.identityReminder` | with the strategy `autobiographical` (the default) or `frontdesk` |
+| `agent.responses.reasoningEffort` | with `agent.provider` `openai-codex` or `openai-responses` |
+| `agent.cacheTtl` | with `agent.provider` `anthropic` |
+| `agent.strategy.maxMessageTokens` | with the strategy `autobiographical` (the default), `frontdesk` or `bundle-memory` |
+| `agent.strategy.maxLiveImages`, `agent.strategy.imageStripDepthTokens`, `agent.strategy.toolResultMaxLastN`, `agent.strategy.toolUseInputMaxTokens`, `agent.strategy.summaryTargetTokens`, `agent.strategy.summaryParticipant`, `agent.strategy.summaryContextLabel`, `agent.strategy.identityReminder` | with the strategy `autobiographical` (the default) or `frontdesk` |
+| `extensions.bundle-memory.config.nativeReview.v1PressureStartPercent` | with the strategy `bundle-memory` and `nativeReview.v1Snapshot` |
+| `extensions.bundle-memory.config.nativeReview.v1EarlyStartPercent`, `….v1EarlyIdleMs` | with the strategy `bundle-memory` and `nativeReview.v1EarlyStartPercent` in the recipe |
+| `extensions.bundle-memory.config.nativeReview.carryReasoning` | with the strategy `bundle-memory` and `nativeReview.v1AutoStart` |
+| `extensions.bundle-memory.config.nativeReview.v1IdleReview.quietAfterMs`, `….quietMinIntervalMs`, `….quietHours` | with the strategy `bundle-memory` and `nativeReview.v1IdleReview.quietAfterMs` in the recipe |
 | `tuneOut.announce` | with a reader (`subconscious`) on |
 | `modules.retrieval.maxInjected` | with `modules.retrieval` and `modules.lessons` on |
 | `modules.subagents.orientation` | with `modules.subagents` on |
 | `modules.ttsRelay.notifyOnInterruption` | with the voice relay on |
 | `modules.wake.judge.onError` | with the gate on and its reply judge not switched off |
 
-An entry never switches a module on. The words that the resident reads about each setting are in `src/own-settings-table.ts`. Two settings can leave a resident unable to read its tools' results: `agent.strategy.toolResultMaxLastN: 0`, and a small `agent.strategy.maxMessageTokens`. The resident's words for each setting say so.
+An entry never switches a module on. With `agent.cacheTtl`, the figures by which Bundle Memory's Review counts the cache (`cacheTtlMs`, `cacheTtlMarginMs`) change too, where the recipe sets them. A `reasoningEffort` that the model doesn't take is refused by the provider on every request. So the host sends the first one that is refused again with the recipe's effort. If that goes through, the recipe's is in force again, the resident's is taken out of its file, and the resident is told.
+
+The context budget is not in this table: the resident changes it at once, without a restart, with `context_budget_tokens` of `agent_settings`. The words that the resident reads about each setting are in `src/own-settings-table.ts`. Two settings can leave a resident unable to read its tools' results: `agent.strategy.toolResultMaxLastN: 0`, and a small `agent.strategy.maxMessageTokens`. The resident's words for each setting say so.
 
 ### Code execution (`codeExecution`)
 

@@ -135,14 +135,16 @@ import {
   runningFit,
 } from './recipe.js';
 import { createBranchState, resetBranchState, handleExport, type BranchState } from './commands.js';
-import { buildFrameworkAgentConfig, membraneCachingOverride, autoContinueSupportWarning, codeExecutionOption, subagentModuleConfig, warnServerBoundModules, warnTransportSettings, warnUnknownDeniedTools, withHeartbeatNames } from './framework-agent-config.js';
+import { buildFrameworkAgentConfig, responsesEffort, membraneCachingOverride, autoContinueSupportWarning, codeExecutionOption, subagentModuleConfig, warnServerBoundModules, warnTransportSettings, warnUnknownDeniedTools, withHeartbeatNames } from './framework-agent-config.js';
 import { probeAccountBinding } from './thinking-binding-probe.js';
 import { loadModelFacts, modelFacts, refreshModelFacts } from './model-facts.js';
 import { buildFrameworkStrategy, buildConversationsConfig, dendriteCreateOptions } from './framework-strategy.js';
 import { holdBootTraces, type BootTraceHold } from './boot-traces.js';
 import { AUDIT_STORES_FLAG, auditStoresFromEntry, checkActiveStore, placesOnTrial } from './update/audit-stores.js';
 import { ownSettingsMount, workspaceConfig } from './workspace-mounts.js';
-import { ownSettingsAnswer, startOwnSettings, type OperatorRecipe } from './own-settings.js';
+import {
+  changeOwnSettings, extensionsWithOwnSettings, ownSettingsAnswer, ownSettingsChanged, startOwnSettings, withoutEntry, type OperatorRecipe,
+} from './own-settings.js';
 import { changesSettings } from './own-settings-table.js';
 import { quarantineAlarm, type QuarantineStatus } from './web/quarantine-alert.js';
 import { wireLoadRepairAlert } from './web/load-repair-alert.js';
@@ -1053,9 +1055,8 @@ async function main() {
   // and the fit is decided once on those, below, so a kept file can't refuse
   // a start that a read would have passed (and the read names what it did).
   const operator = await resolveRecipe();
-  // The extensions load from the operator's recipe (a resident's own settings
-  // change none of their entries), so their recipe validators check it, and
-  // each own setting, before anything else starts. Setup's conversation opens
+  // The extensions load from the operator's recipe, so their recipe validators check it, and each of a resident's own
+  // settings, before anything else starts. Where one of those changes an extension's config, they load again with it. Setup's conversation opens
   // its terminal first, so their boot lines go to its error log.
   if (noTui && !batch && operator.recipe.modules?.setup === true) earlyTerminal = openReadlineTerminal(config.dataDir, shownPrompt);
   // For the session that is selected now: its entry can name a memory of its own.
@@ -1063,7 +1064,11 @@ async function main() {
   const extensionFault = (recipe: Recipe, origin: RecipeOrigin): string | undefined => extensionRecipeFault(extensions, recipe, origin, resolveModel(recipe));
   const refusedByExtension = extensionFault(operator.recipe, operator.origin);
   if (refusedByExtension !== undefined) throw new StartRefusal(refusedByExtension);
-  const own = startOwnSettings(operator, config.dataDir, extensions.recipeValidators.length > 0 ? extensionFault : undefined);
+  const settled = await extensionsWithOwnSettings(operator, config.dataDir, extensions,
+    (withOwn) => loadExtensions(withOwn, selectedMemory(config.dataDir)), extensions.recipeValidators.length > 0 ? extensionFault : undefined);
+  extensions = settled.extensions;
+  const own = startOwnSettings(operator, config.dataDir, settled.more);
+  let ownCheck = own.check;
   for (const line of own.log) console.log(line);
   const recipe = own.check.recipe;
   // An access whose home this host has none of is refused here, as soon as
@@ -1141,24 +1146,26 @@ async function main() {
   const settingsModule = new SettingsModule(recipe.agent.thinking?.effort, {
     note: own.note,
     resident: () => agentName,
-    answer: operator.recipe.ownSettings === undefined ? null : () => {
-      const framework = appRefForDebt?.framework;
-      const agent = framework?.getAgent(agentName);
-      return ownSettingsAnswer({
-        operator,
-        start: own.check,
-        dataDir: config.dataDir,
-        ...(extensions.recipeValidators.length > 0 ? { more: extensionFault } : {}),
-        running: {
-          name: agentName,
-          proseRouting: agent?.proseRouting,
-          restartOffered: headless
-            && (framework?.getAllTools().some((tool) => tool.name === 'lifecycle--restart') ?? false)
-            && (agent?.canUseTool('lifecycle--restart') ?? false),
-        },
-      });
-    },
+    answer: operator.recipe.ownSettings === undefined ? null : () => ownSettingsAnswer(ownInput()),
+    change: changesSettings(operator.recipe.ownSettings) ? (change) => ownSettingsChanged({ ...ownInput(), change }) : null,
   });
+  const ownInput = (): Parameters<typeof ownSettingsAnswer>[0] => {
+    const framework = appRefForDebt?.framework;
+    const agent = framework?.getAgent(agentName);
+    return {
+      operator,
+      start: ownCheck,
+      dataDir: config.dataDir,
+      ...(settled.more ? { more: settled.more } : {}),
+      running: {
+        name: agentName,
+        proseRouting: agent?.proseRouting,
+        restartOffered: headless
+          && (framework?.getAllTools().some((tool) => tool.name === 'lifecycle--restart') ?? false)
+          && (agent?.canUseTool('lifecycle--restart') ?? false),
+      },
+    };
+  };
 
   // One JSONL call log per process lifetime.
   const llmLogPath = join(
@@ -1339,6 +1346,22 @@ async function main() {
         (record) => callLedger!.record(record),
       );
 
+  const EFFORT = 'agent.responses.reasoningEffort';
+  if (adapter instanceof LoggingProviderAdapter && ownCheck.entries.some((entry) => entry.name === EFFORT && entry.notUsed === null)) {
+    adapter.ownEffort = {
+      own: responsesEffort(recipe),
+      recipe: responsesEffort(operator.recipe),
+      refused: () => {
+        const why = `The provider refused a request with the reasoning effort ${responsesEffort(recipe)}, and took the same one with the recipe's, ` +
+          `${responsesEffort(operator.recipe)}.`;
+        ownCheck = withoutEntry(operator, ownCheck, EFFORT, why);
+        const done = changeOwnSettings({ operator, dataDir: config.dataDir, change: { set: {}, reset: [EFFORT] }, ...(settled.more ? { more: settled.more } : {}) });
+        console.error(`[own-settings] ${why} The recipe's is in force again${done.ok ? ', and the resident\'s is out of its file' : `. ${done.why}`}`);
+        settingsModule.noteForAgent(agentName, `${why} So the recipe's is in force again${done.ok ? ', and yours is out of your settings file' : ''}.`);
+      },
+    };
+  }
+
   // Establish the trial boundary before any Chronicle create, probe or
   // legacy migration, not just before the framework's open.
   let placesForTrial: string[] | null = null;
@@ -1356,7 +1379,7 @@ async function main() {
   }
   const lost = soleStoreOf(config.dataDir);
   const memory = lost === undefined ? undefined : extensions.sessionMemory?.madeFor(lost);
-  if (memory !== undefined) extensions = await loadExtensions(operator.recipe, memory);
+  if (memory !== undefined) extensions = await loadExtensions(recipe, memory);
   const reselected = await reselectSoleStore(config.dataDir, {
     trialOver,
     agentName: (sidecar) => resolveAgentName({ explicit: recipe.agent.name, sidecar, default: 'agent' }).name,
