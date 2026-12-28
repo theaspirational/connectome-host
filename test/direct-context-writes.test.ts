@@ -164,6 +164,18 @@ const ALLOWED: Array<{ file: string; call: string; count: number; why: string }>
     why: 'The note after a self-restart, saying who asked, when, why and when the host came back: meant for every resident.',
   },
   {
+    file: 'src/modules/mcpl-admin-module.ts',
+    call: 'ctx.addMessage (untargeted)',
+    count: 1,
+    why: 'The note at the start about connectors that were left out, put back or are down: the connectors are of the host, so meant for every resident.',
+  },
+  {
+    file: 'src/modules/mcpl-admin-module.ts',
+    call: 'this.ctx.addMessage (untargeted)',
+    count: 1,
+    why: 'The same note, about what a connector does after the start: meant for every resident.',
+  },
+  {
     file: 'src/modules/tui-module.ts',
     call: 'EventResponse.addMessages',
     count: 1,
