@@ -775,8 +775,8 @@ export class McplAdminModule implements Module {
     const reading = readOverlayEntryOver(entry, operator, { strict: true });
     const effective = (reading.entry ?? {}) as AgentOverlayEntry;
     const problem = reading.problem ?? null;
-    const malformed = problem !== null && problem !== NAMES_NOTHING && problems.length === 0;
-    if (problem !== null && problem !== NAMES_NOTHING && (malformed || !merge)) problems.push(`The entry would be malformed: ${problem}.`);
+    const malformed = problem !== null && problem !== NAMES_NOTHING && (!merge || problems.length === 0);
+    if (malformed) problems.push(`The entry would be malformed: ${problem}.`);
     if (idOk && reading.entry !== undefined) fields.toolPrefix = effective.toolPrefix;
 
     if (typeof fields.toolPrefix === 'string' || (idOk && fields.toolPrefix === undefined)) {
@@ -944,9 +944,9 @@ export class McplAdminModule implements Module {
     try {
       overlay = readAgentOverlay(this.overlayPath);
     } catch (error) {
-      unreadable = ` ${capital(this.unusableOverlay(
-        error, `nothing is said here about your entry, and ${DEPLOY} and an ${UNLOAD} that persists are refused`,
-      ))}`;
+      // A file that isn't one is set aside by the next deploy; one the system doesn't give refuses it.
+      unreadable = ` ${capital(this.unusableOverlay(error, 'nothing is said here about your entry' +
+        (error instanceof OverlayUnreadableError ? '' : `, and ${DEPLOY} and an ${UNLOAD} that persists are refused`)))}`;
     }
     // agent-framework restarts only a server it holds a configuration for, and
     // listMcplServers lists exactly those.

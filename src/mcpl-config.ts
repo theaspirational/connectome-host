@@ -1,4 +1,4 @@
-import { chmodSync, existsSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, lstatSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { serviceNameFault } from './modules/identity-module.js';
 import { resolve, dirname } from 'node:path';
 import { agentOverlayPath } from './update/agent-overlay-path.js';
@@ -406,6 +406,8 @@ export function readOverlayEntry(raw: unknown, opts: { strict?: boolean } = {}):
     }
     if (problems.length > 0) return { problem: problems.join('; ') };
   }
+  // agent-framework's create() throws on it, which would stop the start; read as unset, it would take away the credential it may ask for.
+  if (e.credentialRequired != null && typeof e.credentialRequired !== 'boolean') return { problem: 'its credentialRequired is neither true nor false' };
   const notes: string[] = [];
   if (e.args) {
     if (!Array.isArray(e.args) || !e.args.every(isPlain)) return { problem: 'its args aren\'t a list of text, numbers or true/false' };
@@ -500,7 +502,13 @@ export function readOverlayEntryOver(raw: unknown, operator: ServerDefinition | 
   for (const k of OPERATOR_ONLY_OVERLAY_FIELDS) delete changes[k];
   const whole = readOverlayEntry(changedDefinition(base, changes), opts);
   if (whole.entry === undefined) return whole;
-  return { entry: { ...whole.entry, ...(changesWhatRuns(reading.entry) ? {} : granted) }, notes: whole.notes };
+  if (changesWhatRuns(reading.entry)) return whole;
+  // What the operator denies stays denied beside what the operator grants: the agent's file narrows, never widens.
+  const denied = (list: unknown): unknown[] => Array.isArray(list) ? list : [];
+  if (denied(base.disabledCapabilities).length > 0) {
+    granted.disabledCapabilities = [...new Set([...denied(base.disabledCapabilities), ...denied((whole.entry as Record<string, unknown>).disabledCapabilities)])];
+  }
+  return { entry: { ...whole.entry, ...granted }, notes: whole.notes };
 }
 
 /**
@@ -590,6 +598,11 @@ function writeServersFile(path: string, servers: Record<string, unknown>): void 
     if (parsed !== null && typeof parsed === 'object' && !Array.isArray(parsed)) root = parsed as Record<string, unknown>;
   }
   const text = JSON.stringify({ ...root, mcplServers: servers }, null, 2) + '\n';
+  if (!existsSync(path) && lstatSync(path, { throwIfNoEntry: false })?.isSymbolicLink()) {
+    // A link whose file isn't there yet: the write makes that file, where a rename would take the link's place.
+    writeFileSync(path, text, { encoding: 'utf-8', mode: 0o600 });
+    return;
+  }
   const target = existsSync(path) ? realpathSync(path) : path;
   const mode = existsSync(target) ? statSync(target).mode & 0o777 : 0o600;
   const beside = `${target}.tmp-${process.pid}`;
@@ -753,39 +766,51 @@ export function overlayAtStart(input: {
   const own: string[] = [], skipped: OverlayAtStart['skipped'] = [];
   const taken = new Set(input.taken);
   const prefixOf = (s: ServerDefinition): string => typeof s.toolPrefix === 'string' ? s.toolPrefix : `mcpl--${s.id}`;
-  for (const [id, entry] of Object.entries(overlay)) {
+  let waiting = Object.entries(overlay), met: Array<{ of: [string, AgentOverlayEntry]; why: string }> = [];
+  const take = ([id, entry]: [string, AgentOverlayEntry]): void => {
     const at = servers.findIndex((s) => s.id === id);
     if (input.admit === null) {
       skipped.push({ id, why: 'this agent isn\'t let change its connectors (the recipe\'s modules.mcplAdmin)' });
-      continue;
+      return;
     }
     const operator = input.operator.find((s) => s.id === id);
     const reading = readOverlayEntryOver(entry, operator);
     if (reading.problem !== undefined) {
       skipped.push({ id, why: reading.problem, malformed: true });
-      continue;
+      return;
     }
     if (reading.entry.disabled === true) {
       if (at >= 0) servers.splice(at, 1);
-      continue;
+      return;
     }
     if (operator !== undefined && openedBy(reading.entry, { operator: true }) === null) {
       skipped.push({ id, why: 'the framework refuses it as written' });
-      continue;
+      return;
     }
     try {
       const server = input.admit(resolveOverlayEntry(id, entry, operator)!);
       const prefix = prefixOf(server);
       if (taken.has(prefix)) throw new Error(`its tool prefix "${prefix}" is the name of a module of the host`);
-      const met = servers.find((s) => s.id !== id && prefixesMeet(prefix, prefixOf(s)));
-      if (met) throw new Error(`its tool prefix "${prefix}" meets that of "${met.id}" ("${prefixOf(met)}")`);
+      const other = servers.find((s) => s.id !== id && prefixesMeet(prefix, prefixOf(s)));
+      if (other) {
+        met.push({ of: [id, entry], why: `its tool prefix "${prefix}" meets that of "${other.id}" ("${prefixOf(other)}")` });
+        return;
+      }
       if (at >= 0) servers[at] = server;
       else servers.push(server);
       own.push(id);
     } catch (error) {
       skipped.push({ id, why: error instanceof Error ? error.message : String(error) });
     }
+  };
+  // The file's order isn't the order of the deploys: an entry whose prefix another one frees, by its own change or its tombstone, is taken after it.
+  for (;;) {
+    met = [];
+    waiting.forEach(take);
+    if (met.length === 0 || met.length === waiting.length) break;
+    waiting = met.map(({ of }) => of);
   }
+  for (const { of: [id], why } of met) skipped.push({ id, why });
   return { servers, own, skipped };
 }
 
