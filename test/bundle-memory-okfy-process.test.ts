@@ -205,8 +205,8 @@ describe.skipIf(!PYTHON)('the agent\'s memory tools over the real OKFy', () => {
       const { MemoryToolsModule } = await import('${join(import.meta.dir, '../extensions/bundle-memory/memory-tools.ts')}');
       const one = new MemoryToolsModule(${JSON.stringify({ root: bundle, readMain: true, tools: ['okfy_query'], server: config() })});
       const said = await one.handleToolCall({ id: '1', name: 'okfy_query', input: { text: 'roses' } });
-      console.log(said.success);
       process.once('SIGTERM', async () => { await one.stop(); process.exit(0); });
+      console.log(said.success);
       setInterval(() => {}, 1000);`], { stdout: 'pipe', stderr: 'inherit', env: { ...process.env, ...env } });
     const { value } = await host.stdout.getReader().read();
     expect(new TextDecoder().decode(value).trim()).toBe('true');
