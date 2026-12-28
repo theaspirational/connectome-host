@@ -618,11 +618,12 @@ const specs: Record<string, ReviewPromptSpec> = {
       '- "to": only for a temporary exception, its last day. After it the ordinary row holds again.\n' +
       '- "value": — when it ended and nothing took its place, ? when it changed and nobody said to what, "+ US" and "- US" to add ' +
       'and remove one of several.\n' +
-      '- "basis": said and who, seen (in the work itself), or guess.\n' +
+      '- "basis": only "said" and who, "seen" (in the work itself) or "guess"; a plan nobody confirmed is a guess, and its reason goes on the topic page.\n' +
       '- One subject has one name everywhere, and so has a property. Two of one name get different ones: "Olena (accountant)". ' +
       'Other words for a name go on notes/facts/names, one line for each name: "- status: state, стан".\n' +
       '- Put a new row on the page that has the subject, else on notes/facts/main (a page of type Memory; create it when there is ' +
-      'none). End the page with a source line that links to the records.',
+      'none). End the page with a source line that links to the records. When a page nears its size limit, move whole subjects, ' +
+      'all their rows, to notes/facts/<area>.',
     vars: ['timeZone'],
   },
   idleFactsNames: {
