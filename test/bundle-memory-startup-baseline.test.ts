@@ -58,7 +58,11 @@ describe.skipIf(!PYTHON)('the first start over a bundle that never published by 
     })();
     const next = async () => {
       const { value, done } = await answers.next();
-      if (done) throw new HostLost(readFileSync(join(root, 'host.log'), 'utf8').slice(-2000));
+      if (done) {
+        // Its output ends before it does, and the store is locked until then.
+        await child.exited;
+        throw new HostLost(readFileSync(join(root, 'host.log'), 'utf8').slice(-2000));
+      }
       return value;
     };
     const send = async (command: string, rest: object = {}): Promise<Seen> => {
