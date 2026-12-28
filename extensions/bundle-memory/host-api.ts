@@ -70,6 +70,7 @@ export interface ToolIsolationResult {
   servers: McplServerConfig[];
   denyToolsAtDispatch: string[];
   toolResultDirectory?: string;
+  admitServer?: (server: McplServerConfig) => McplServerConfig;
 }
 
 export interface RecipeValidatorContext {

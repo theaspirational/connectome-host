@@ -1,11 +1,11 @@
-import { readFileSync, writeFileSync, existsSync } from 'node:fs';
+import { chmodSync, existsSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { serviceNameFault } from './modules/identity-module.js';
 import { resolve, dirname } from 'node:path';
 import { agentOverlayPath } from './update/agent-overlay-path.js';
 import { namesEnvReference, type RecipeToolLifecycle } from './recipe.js';
 import { parseToolLifecycle } from './recipe-schema.js';
 import { parseHandWrittenJson } from './hand-written-json.js';
-import { resolveServerBinding, serverConfigProblems } from '@animalabs/agent-framework';
+import { prefixesMeet, resolveServerBinding, serverConfigProblems } from '@animalabs/agent-framework';
 import { isServerPresentation, SERVER_PRESENTATIONS_TEXT, type ServerPresentation } from './server-presentation.js';
 
 /** The servers file's name; the Host reads it from its working directory. */
@@ -231,6 +231,14 @@ export interface AgentOverlayEntry extends Partial<ServerFileEntry> {
   token?: string;
   /** Tombstone: suppress a recipe/file server the agent unloaded. */
   disabled?: boolean;
+  /**
+   * The entry changes the operator's definition of its id and holds only what
+   * it changes: `env` by name (null takes a name out), every other field whole
+   * (null takes it out). It is laid over the operator's definition as each
+   * start reads it, so a token that the agent never saw stays, and so does a
+   * launcher's path that an update moved.
+   */
+  merge?: boolean;
 }
 
 export interface AgentOverlayFile {
@@ -241,7 +249,7 @@ export class OverlayUnreadableError extends Error {
   constructor(readonly path: string, readonly problem: 'not-json' | 'null-root') {
     super(
       `the agent overlay ${path} ${problem === 'not-json' ? 'isn\'t valid JSON' : 'isn\'t an object with mcplServers'}: ` +
-        'fix it: moving it aside would load every server the agent unloaded and drop its deployments',
+        'a start then loads the operator\'s servers alone',
     );
   }
 }
@@ -252,6 +260,8 @@ export function readAgentOverlayFile(overlayPath: string): {
   notes: string[];
 } {
   if (!existsSync(overlayPath)) return { servers: {}, otherKeys: [], notes: [] };
+  // A FIFO or a device would hold the start.
+  if (!statSync(overlayPath).isFile()) throw new Error('it isn\'t a file');
   return readAgentOverlayText(overlayPath, readFileSync(overlayPath, 'utf-8'));
 }
 
@@ -350,6 +360,13 @@ export function readOverlayEntry(raw: unknown, opts: { strict?: boolean } = {}):
   const e: Record<string, unknown> = { ...(raw as Record<string, unknown>) };
   if (e.disabled === true) return { entry: { disabled: true }, notes: [] };
   if (e.disabled) return { problem: 'its disabled is neither true nor false' };
+  if (e.merge !== undefined && typeof e.merge !== 'boolean') return { problem: 'its merge is neither true nor false' };
+  if (e.merge === true) {
+    // What it comes to over the operator's definition is judged there (readOverlayEntryOver).
+    if (e.env !== undefined && e.env !== null && (typeof e.env !== 'object' || Array.isArray(e.env))) return { problem: 'its env isn\'t a map of names to values' };
+    return { entry: e as AgentOverlayEntry, notes: [] };
+  }
+  delete e.merge;
   if (opts.strict) {
     const problems: string[] = [];
     for (const k of ['command', 'url', 'token', 'access', 'toolPrefix']) {
@@ -443,6 +460,49 @@ export function overlayEntryProblem(entry: unknown, opts: { strict?: boolean } =
   return readOverlayEntry(entry, opts).problem ?? null;
 }
 
+type ServerDefinition = { id: string } & Record<string, unknown>;
+
+/** A changed entry that says what is run or dialled, or with what environment or credential, is the agent's own server from then on. */
+const RUN_FIELDS = ['command', 'args', 'env', 'url', 'transport', 'protocol', 'token', 'access'] as const;
+const changesWhatRuns = (entry: AgentOverlayEntry): boolean => RUN_FIELDS.some((k) => (entry as Record<string, unknown>)[k] !== undefined);
+
+/** `changes` laid over `base`: `env` by name, every other field whole, null taking a name or a field out. */
+export function changedDefinition(base: Record<string, unknown>, changes: Record<string, unknown>): Record<string, unknown> {
+  const out: Record<string, unknown> = { ...base };
+  for (const [k, v] of Object.entries(changes)) {
+    if (v === undefined || k === 'merge' || k === 'disabled' || k === 'id') continue;
+    if (v === null) delete out[k];
+    else if (k === 'env') {
+      const env = { ...(base.env as Record<string, unknown> | undefined) };
+      for (const [name, value] of Object.entries(v as Record<string, unknown>)) {
+        if (value === null) delete env[name];
+        else env[name] = value;
+      }
+      out.env = env;
+    } else out[k] = v;
+  }
+  return out;
+}
+
+/** readOverlayEntry for an entry that can change the operator's definition: what it comes to over it, as a whole entry. */
+export function readOverlayEntryOver(raw: unknown, operator: ServerDefinition | undefined, opts: { strict?: boolean } = {}): OverlayEntryReading {
+  const reading = readOverlayEntry(raw, opts);
+  if (reading.entry?.merge !== true) return reading;
+  if (operator === undefined) return { problem: 'it changes a server that the operator doesn\'t define' };
+  const base: Record<string, unknown> = { ...operator };
+  delete base.id;
+  const granted: Record<string, unknown> = {};
+  for (const k of OPERATOR_ONLY_OVERLAY_FIELDS) {
+    if (base[k] !== undefined) granted[k] = base[k];
+    delete base[k];
+  }
+  const changes: Record<string, unknown> = { ...reading.entry };
+  for (const k of OPERATOR_ONLY_OVERLAY_FIELDS) delete changes[k];
+  const whole = readOverlayEntry(changedDefinition(base, changes), opts);
+  if (whole.entry === undefined) return whole;
+  return { entry: { ...whole.entry, ...(changesWhatRuns(reading.entry) ? {} : granted) }, notes: whole.notes };
+}
+
 /**
  * Whether a URL's hostname, as the WHATWG parser gives it (lowercased, an
  * IPv6 address in brackets, an IPv4 address without a trailing dot), names
@@ -498,17 +558,23 @@ export function overlayEntryTombstones(entry: unknown): boolean {
 }
 
 /**
- * Writing through the existing file keeps its mode (it can hold tokens), a
- * symlink at its path, and a single-file bind mount; a new file renamed
- * over it would lose all three, and the rename fails outright on such a
- * mount. A crash in the middle of this small write can still leave the
- * file truncated, so the next boot stops on it, as it always could.
+ * Writes the overlay whole or not at all: a file beside it, renamed over it, so a crash never leaves one cut short. A symlink
+ * at its path stays one, the mode stays the file's (it can hold tokens), and where the path itself can't be replaced, such as
+ * a single-file bind mount, the content is written in place.
  */
 export function saveAgentOverlay(
   overlayPath: string,
   servers: Record<string, AgentOverlayEntry>,
 ): void {
   writeServersFile(overlayPath, servers);
+}
+
+/** Moves an overlay file that can't be read as one aside, so that a new one can be written; returns where it is now. */
+export function setAsideOverlay(overlayPath: string): string {
+  let aside = `${overlayPath}.unreadable`;
+  for (let n = 2; existsSync(aside); n++) aside = `${overlayPath}.unreadable-${n}`;
+  renameSync(overlayPath, aside);
+  return aside;
 }
 
 function writeServersFile(path: string, servers: Record<string, unknown>): void {
@@ -523,9 +589,24 @@ function writeServersFile(path: string, servers: Record<string, unknown>): void 
     }
     if (parsed !== null && typeof parsed === 'object' && !Array.isArray(parsed)) root = parsed as Record<string, unknown>;
   }
-  // writeFileSync's mode applies only to a file it creates.
-  writeFileSync(path, JSON.stringify({ ...root, mcplServers: servers }, null, 2) + '\n', { encoding: 'utf-8', mode: 0o600 });
+  const text = JSON.stringify({ ...root, mcplServers: servers }, null, 2) + '\n';
+  const target = existsSync(path) ? realpathSync(path) : path;
+  const mode = existsSync(target) ? statSync(target).mode & 0o777 : 0o600;
+  const beside = `${target}.tmp-${process.pid}`;
+  try {
+    writeFileSync(beside, text, { encoding: 'utf-8', mode });
+    chmodSync(beside, mode);
+    renameSync(beside, target);
+  } catch (error) {
+    rmSync(beside, { force: true });
+    if (!IN_PLACE.has(String((error as { code?: unknown }).code))) throw error;
+    // writeFileSync's mode applies only to a file it creates.
+    writeFileSync(target, text, { encoding: 'utf-8', mode: 0o600 });
+  }
 }
+
+/** The file can't be replaced, or nothing can be made beside it; it may still take a write. */
+const IN_PLACE = new Set(['EBUSY', 'EXDEV', 'EACCES', 'EPERM', 'EROFS']);
 
 /**
  * Capabilities an agent-deployed server is never granted by default: the
@@ -569,15 +650,21 @@ const OVERLAY_LIST_FIELDS = [
 export function resolveOverlayEntry(
   id: string,
   entry: AgentOverlayEntry,
+  /** The operator's definition of the id, which an entry with `merge` changes. */
+  operator?: ServerDefinition,
 ): ({ id: string; command?: string; url?: string } & Record<string, unknown>) | null {
-  const read = readOverlayEntry(entry).entry;
+  const read = readOverlayEntryOver(entry, operator).entry;
   if (!read || read.disabled === true) return null;
+  // Its launcher, environment and credentials are the operator's as they stand, and so is what the operator granted it.
+  if (readOverlayEntry(entry).entry?.merge === true && !changesWhatRuns(entry)) return { ...(read as Record<string, unknown>), id };
   const { disabled: _d, ...fields } = read;
   const rec = fields as Record<string, unknown>;
   for (const k of OVERLAY_LIST_FIELDS) {
     if (Array.isArray(rec[k]) && (rec[k] as unknown[]).length === 0) delete rec[k];
   }
   for (const k of OPERATOR_ONLY_OVERLAY_FIELDS) delete rec[k];
+  // A server's id is its key.
+  delete rec.id;
   if (read.url && rec.reconnect === undefined) rec.reconnect = true;
   const denied = new Set<string>([
     ...AGENT_DEPLOY_DENIED_CAPABILITIES,
@@ -619,7 +706,7 @@ export function composeOverlay<T extends { id: string }>(
     servers.filter(s => !overlayEntryTombstones(Object.hasOwn(overlay, s.id) ? overlay[s.id] : undefined));
 
   for (const [id, entry] of Object.entries(overlay)) {
-    const loaded = resolveOverlayEntry(id, entry);
+    const loaded = resolveOverlayEntry(id, entry, servers.find(s => s.id === id) as ServerDefinition | undefined);
     if (!loaded) continue;
     const idx = result.findIndex(s => s.id === id);
     if (idx >= 0) result[idx] = loaded;
@@ -627,6 +714,79 @@ export function composeOverlay<T extends { id: string }>(
   }
 
   return result;
+}
+
+/** What a start makes of the agent's overlay. */
+export interface OverlayAtStart {
+  servers: ServerDefinition[];
+  /** The ids whose definition is the agent's, or changed by it. */
+  own: string[];
+  /** Entries that aren't used, each with why; the operator's definition of the id, where there is one, stays. */
+  skipped: Array<{ id: string; why: string; malformed?: true }>;
+  /** Why the whole overlay isn't used. */
+  unused?: string;
+}
+
+/**
+ * The connector set of a start: `base` (the operator's servers as the framework gets them) with the agent's overlay over it,
+ * entry by entry. No entry stops the start: one that can't be used is left out, with why. The file stays as it is.
+ */
+export function overlayAtStart(input: {
+  /** The operator's definitions as written, for the entries that change one. */
+  operator: readonly ServerDefinition[];
+  base: readonly ServerDefinition[];
+  overlayPath: string;
+  /** An agent's definition as the framework gets it, or a throw that says why it can't be used. Null: the agent has no servers of its own here. */
+  admit: ((server: ServerDefinition) => ServerDefinition) | null;
+  /** Names that no tool prefix may take. */
+  taken?: Iterable<string>;
+}): OverlayAtStart {
+  const servers = [...input.base];
+  let overlay: Record<string, AgentOverlayEntry>;
+  try {
+    overlay = readAgentOverlay(input.overlayPath);
+  } catch (error) {
+    return { servers, own: [], skipped: [], unused: error instanceof OverlayUnreadableError
+      ? `${error.path} ${error.problem === 'not-json' ? 'isn\'t valid JSON' : 'isn\'t an object with mcplServers'}`
+      : `${input.overlayPath} can't be read (${error instanceof Error ? error.message : String(error)})` };
+  }
+  const own: string[] = [], skipped: OverlayAtStart['skipped'] = [];
+  const taken = new Set(input.taken);
+  const prefixOf = (s: ServerDefinition): string => typeof s.toolPrefix === 'string' ? s.toolPrefix : `mcpl--${s.id}`;
+  for (const [id, entry] of Object.entries(overlay)) {
+    const at = servers.findIndex((s) => s.id === id);
+    if (input.admit === null) {
+      skipped.push({ id, why: 'this agent isn\'t let change its connectors (the recipe\'s modules.mcplAdmin)' });
+      continue;
+    }
+    const operator = input.operator.find((s) => s.id === id);
+    const reading = readOverlayEntryOver(entry, operator);
+    if (reading.problem !== undefined) {
+      skipped.push({ id, why: reading.problem, malformed: true });
+      continue;
+    }
+    if (reading.entry.disabled === true) {
+      if (at >= 0) servers.splice(at, 1);
+      continue;
+    }
+    if (operator !== undefined && openedBy(reading.entry, { operator: true }) === null) {
+      skipped.push({ id, why: 'the framework refuses it as written' });
+      continue;
+    }
+    try {
+      const server = input.admit(resolveOverlayEntry(id, entry, operator)!);
+      const prefix = prefixOf(server);
+      if (taken.has(prefix)) throw new Error(`its tool prefix "${prefix}" is the name of a module of the host`);
+      const met = servers.find((s) => s.id !== id && prefixesMeet(prefix, prefixOf(s)));
+      if (met) throw new Error(`its tool prefix "${prefix}" meets that of "${met.id}" ("${prefixOf(met)}")`);
+      if (at >= 0) servers[at] = server;
+      else servers.push(server);
+      own.push(id);
+    } catch (error) {
+      skipped.push({ id, why: error instanceof Error ? error.message : String(error) });
+    }
+  }
+  return { servers, own, skipped };
 }
 
 export interface ServerProvisions {
@@ -734,6 +894,11 @@ export function lostByReplacement(operator: ServerProvisions, raw: AgentOverlayE
   const lost: string[] = [];
   const entry = readOverlayEntry(raw).entry;
   if (!entry || entry.disabled === true) return null;
+  if (entry.merge === true) {
+    if (!changesWhatRuns(entry)) return null;
+    const grants = [...(operator.inheritEnv ? ['inherited host environment (inheritEnv)'] : []), ...operator.grants.map((k) => LACKED_GRANT[k])];
+    return grants.length > 0 ? grants.join('; ') : null;
+  }
   const opened = openedBy(entry);
   if (opened === null) return null;
   if (opened === 'spawn') {
@@ -791,7 +956,9 @@ export function accessHomeRefusal(
   const wayOut = "Name one of this host's homes after the @, or none for the default home, or add the home to modules.identity.homes.";
   const audienceFault = audience ? fault(audience) : undefined;
   if (audienceFault !== undefined) return `modules.identity.audience "${audience}" ${audienceFault}. ${wayOut}`;
-  const { servers } = readAgentOverlayFile(overlayPath);
+  let servers: Record<string, AgentOverlayEntry> = {};
+  // One that can't be read isn't used at the start either (overlayAtStart).
+  try { ({ servers } = readAgentOverlayFile(overlayPath)); } catch { /* as absent */ }
   for (const server of operatorServers) {
     const access = typeof server.access === 'string' ? server.access : '';
     if (access === '') continue;
@@ -817,7 +984,15 @@ export function overlayWarnings(
 ): string[] {
   const operatorById = new Map(operatorServers.map((server) => [server.id, server]));
   const lines: string[] = [];
-  const { servers, otherKeys, notes } = readAgentOverlayFile(overlayPath);
+  let file: ReturnType<typeof readAgentOverlayFile>;
+  try {
+    file = readAgentOverlayFile(overlayPath);
+  } catch (error) {
+    const why = error instanceof OverlayUnreadableError ? error.message
+      : `the agent overlay ${overlayPath} can't be read (${error instanceof Error ? error.message : String(error)}): a start then loads the operator's servers alone`;
+    return [`[mcpl] ${why}`];
+  }
+  const { servers, otherKeys, notes } = file;
   for (const note of notes) lines.push(`[mcpl] the agent overlay (${overlayPath}) ${note}`);
   if (otherKeys.length > 0) {
     lines.push(
@@ -826,7 +1001,7 @@ export function overlayWarnings(
     );
   }
   for (const [id, entry] of Object.entries(servers)) {
-    const reading = readOverlayEntry(entry);
+    const reading = readOverlayEntryOver(entry, operatorById.get(id));
     if (reading.problem !== undefined) {
       lines.push(
         `[mcpl] server "${id}": the agent overlay (${overlayPath}) entry is malformed (${reading.problem}), so the boot skips it` +

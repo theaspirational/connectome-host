@@ -203,6 +203,28 @@ function shellAddressProblem(env: Record<string, unknown>): string | undefined {
  * where the appended query starts. */
 const SYNTHETIC_ADDRESS_TOKEN = 'synthetic-admission-check';
 
+/** `scratch`: OKFy's private clones of the memory (gitPublication). */
+export interface ProtectedRoots { bundleRoot: string; storePath: string; scratch?: string }
+
+function protectedPathOf({ bundleRoot, storePath, scratch }: ProtectedRoots): (value: string) => boolean {
+  const roots = [canonical(resolve(bundleRoot)), canonical(resolve(storePath)), ...(scratch !== undefined ? [scratch] : [])];
+  return (value) => {
+    const path = canonical(value);
+    return roots.some(root => within(path, root));
+  };
+}
+
+/** What protects the memory from any connector, whoever configured it: no path of the memory or the session store in what starts it,
+ * and none of the capabilities that reach the agent's requests to its model. */
+export function maskOrdinaryConnector(server: McplServerConfig, refuse: (reason: string) => never, roots: ProtectedRoots): McplServerConfig {
+  const protectedPath = protectedPathOf(roots);
+  for (const value of [server.command, ...(server.args ?? []), ...Object.values(server.env ?? {})]) {
+    if (typeof value !== 'string' || !isAbsolute(value)) continue;
+    if (protectedPath(value)) refuse('must not name a path inside the bundle or the Host session store, or in the private clones of its publications');
+  }
+  return { ...server, disabledCapabilities: [...new Set([...(server.disabledCapabilities ?? []), ...ORDINARY_MASKED_CAPABILITIES])] };
+}
+
 /**
  * Validate one resolved ordinary connector and return the config AF gets.
  * The connector's own enabledTools/disabledTools and the agent's permissions
@@ -212,8 +234,7 @@ const SYNTHETIC_ADDRESS_TOKEN = 'synthetic-admission-check';
 export function isolateOrdinaryConnector(
   server: McplServerConfig,
   kind: OrdinaryConnectorKind,
-  /** `scratch`: OKFy's private clones of the memory (gitPublication). */
-  protectedRoots: { bundleRoot: string; storePath: string; scratch?: string },
+  protectedRoots: ProtectedRoots,
 ): McplServerConfig {
   const refuse = (reason: string): never => {
     throw new Error(`bundle-memory does not support this pilot configuration: ordinary ${kind} connector "${server.id}" ${reason}`);
@@ -239,17 +260,8 @@ export function isolateOrdinaryConnector(
       : 'requires literal enabledTools naming only Zulip connector tools');
   }
   const env = server.env ?? {};
-  const bundle = canonical(resolve(protectedRoots.bundleRoot));
-  const store = canonical(resolve(protectedRoots.storePath));
-  const { scratch } = protectedRoots;
-  const protectedPath = (value: string) => {
-    const path = canonical(value);
-    return within(path, bundle) || within(path, store) || (scratch !== undefined && within(path, scratch));
-  };
-  for (const value of [server.command, ...(server.args ?? []), ...Object.values(env)]) {
-    if (typeof value !== 'string' || !isAbsolute(value)) continue;
-    if (protectedPath(value)) refuse('must not name a path inside the bundle or the Host session store, or in the private clones of its publications');
-  }
+  const masked = maskOrdinaryConnector(server, refuse, protectedRoots);
+  const protectedPath = protectedPathOf(protectedRoots);
   if (kind === 'shell') {
     const args = server.args ?? [];
     const frontend = args[0];
@@ -282,9 +294,5 @@ export function isolateOrdinaryConnector(
       refuse('names its state files after a session id containing a path separator: set ZULIP_SESSION_ID to a plain name');
     }
   }
-  return {
-    ...server,
-    ...(open ? {} : { toolHints: false }),
-    disabledCapabilities: [...new Set([...(server.disabledCapabilities ?? []), ...ORDINARY_MASKED_CAPABILITIES])],
-  };
+  return open ? masked : { ...masked, toolHints: false };
 }

@@ -59,7 +59,7 @@ import { LoggingBedrockAdapter } from './logging-bedrock-adapter.js';
 import { CodexSubscriptionAdapter, codexGateAuth, parseCodexRequireExistingLogin, resolveCodexHome } from './codex-subscription-adapter.js';
 import { CallLedger } from './call-ledger.js';
 import { SettingsModule } from './modules/settings-module.js';
-import { AgentFramework, WorkspaceModule, resolveTimeZone, HistoryModule, type ErrorPolicy, type Module } from '@animalabs/agent-framework';
+import { AgentFramework, WorkspaceModule, resolveTimeZone, HistoryModule, type ErrorPolicy, type McplServerConfig, type Module } from '@animalabs/agent-framework';
 import { resolve, join, basename } from 'node:path';
 import { appendFile, mkdir, stat, rename } from 'node:fs/promises';
 import { readFileSync, existsSync } from 'node:fs';
@@ -90,7 +90,7 @@ import { askHidden } from './setup/terminal-secret.js';
 import { speakerOf } from './speaker.js';
 import { TtsRelayModule } from './modules/tts-relay-module.js';
 import { InstructionsModule } from './modules/instructions-module.js';
-import { applyAgentOverlay, operatorServers, composeMcplChildEnv, overlayWarnings, accessHomeRefusal, DEFAULT_CONFIG_PATH, DEFAULT_AGENT_OVERLAY_PATH } from './mcpl-config.js';
+import { operatorServers, composeMcplChildEnv, overlayAtStart, overlayWarnings, accessHomeRefusal, DEFAULT_CONFIG_PATH, DEFAULT_AGENT_OVERLAY_PATH } from './mcpl-config.js';
 import { toolClassConfig } from './tool-lifecycle-config.js';
 import { batchModeStartNotice, batchTeardownNotice, batchWebUiNotice, batchEchoLine, BATCH_MCPL_LOG_NOTE } from './batch-mode.js';
 import { createPipedTurns, switchFollowing, traceFollower } from './piped-turns.js';
@@ -580,8 +580,9 @@ async function createFramework(
 
   // The recipe's access grants were checked at main()'s start (accessHomeRefusal);
   // the agent overlay's are warned of here, since the agent can deploy them again.
+  type ServerDefinition = { id: string } & Record<string, unknown>;
   for (const line of overlayWarnings(allServers, DEFAULT_AGENT_OVERLAY_PATH, identityModule ? (named) => identityModule!.accessFault(named) : undefined)) console.warn(line);
-  const finalServers = applyAgentOverlay(allServers, DEFAULT_AGENT_OVERLAY_PATH).map((server) => {
+  const asConnected = (server: ServerDefinition): ServerDefinition => {
     const withEnv: { id: string; command?: string; url?: string; [k: string]: unknown } = {
       ...server,
       env: composeMcplChildEnv(server.env as Record<string, string> | undefined, timeZone),
@@ -601,7 +602,7 @@ async function createFramework(
       }
     }
     return withEnv;
-  });
+  };
 
   const agentConfig = buildFrameworkAgentConfig(recipe, agentName, model, strategy);
 
@@ -612,10 +613,26 @@ async function createFramework(
   // The framework's heartbeat (heartbeat-options.ts), with heartbeat-mcpl
   // left out beside it.
   const heartbeatOptions = heartbeatOptionsFor(modules.heartbeat, config.dataDir);
-  // An extension's tool isolation sees the whole resolved set, before anything
-  // is left out of it, and decides what the framework connects.
-  const isolated = isolateTools(extensionRegistry, recipe, finalServers, storePath);
-  const connected = isolated?.servers ?? finalServers;
+  // An extension's tool isolation sees the operator's whole resolved set,
+  // before anything is left out of it, and decides what the framework connects.
+  const operatorsFinal = allServers.map(asConnected);
+  const isolated = isolateTools(extensionRegistry, recipe, operatorsFinal as unknown as McplServerConfig[], storePath);
+  // Then the agent's overlay, entry by entry: none of them stops the start.
+  const admitOwn = isolated ? isolated.admitServer ?? null : (server: McplServerConfig) => server;
+  const admitServer = admitOwn && ((server: ServerDefinition): ServerDefinition =>
+    admitOwn(asConnected(server) as unknown as McplServerConfig) as unknown as ServerDefinition);
+  const withOverlay = overlayAtStart({
+    operator: allServers,
+    base: (isolated?.servers ?? operatorsFinal) as unknown as ServerDefinition[],
+    overlayPath: DEFAULT_AGENT_OVERLAY_PATH,
+    admit: admitServer,
+    taken: [...moduleInstances.map((module) => module.name), 'toolsets'],
+  });
+  for (const { id, why, malformed } of withOverlay.skipped) {
+    if (!malformed) console.warn(`[mcpl] server "${id}": the agent overlay (${DEFAULT_AGENT_OVERLAY_PATH}) entry isn't used: ${why}` +
+      (allServers.some((server) => server.id === id) ? '; the operator\'s definition loads' : ''));
+  }
+  const connected = withOverlay.servers as unknown as McplServerConfig[];
   const mcplServers = heartbeatOptions ? withoutHeartbeatMcpl(connected, (line) => console.warn(line)) : connected;
   if (!serverBoundModulesWarned) {
     serverBoundModulesWarned = true;
@@ -630,6 +647,8 @@ async function createFramework(
   const errorPolicy: ErrorPolicy | undefined = wakePolicy && recipeErrorPolicy
     ? withEmptyResponseWake(wakePolicy, recipeErrorPolicy)
     : wakePolicy ?? recipeErrorPolicy;
+  mcplAdminModule?.setStart({ operators: allServers, base: (isolated?.servers ?? operatorsFinal) as unknown as McplServerConfig[],
+    servers: mcplServers, overlay: withOverlay, admit: admitServer });
   const framework = await AgentFramework.create({
     storePath,
     membrane,
@@ -638,7 +657,7 @@ agents: [withToolIsolation(agentConfig, isolated)],
     modules: moduleInstances,
     mcplServers,
     // An isolation that answers the only server's tools itself leaves the agent the framework's tools it had beside them.
-    ...(isolated && connected.length === 0 && finalServers.length > 0 ? { channelTools: true } : {}),
+    ...(isolated && connected.length === 0 && operatorsFinal.length > 0 ? { channelTools: true } : {}),
     gate: gateOptions,
     // Passed by spread, so an agent-framework without it reads nothing it
     // doesn't know (and the line after create says so).
@@ -712,7 +731,7 @@ agents: [withToolIsolation(agentConfig, isolated)],
 
     subscriptionGcModule?.setFramework(framework);
     if (noticesModule) {
-      noticesModule.setKnownServers(finalServers.map((server) => server.id));
+      noticesModule.setKnownServers([...new Set([...operatorsFinal, ...connected].map((server) => server.id))]);
       noticesModule.setFramework(framework);
     }
     if (activityModule) {
@@ -730,8 +749,9 @@ agents: [withToolIsolation(agentConfig, isolated)],
 
     if (mcplAdminModule) {
       mcplAdminModule.setFramework(framework);
-      mcplAdminModule.setOperatorServers(allServers);
       if (identityModule) mcplAdminModule.setIdentity(identityModule);
+      // Not awaited: the start doesn't wait on a connector.
+      void mcplAdminModule.fallBackAtStart();
     }
 
     if (workspaceModule) {

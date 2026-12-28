@@ -6,10 +6,12 @@ import type { MemoryReads } from './memory-tools.js';
 import { ordinaryMemoryTools } from './notes-scope.js';
 import { publicationScratchPath } from './okfy.js';
 import { PUBLICATION_SCRATCH_ENV } from './publication-link.js';
-import { canonical, isolateOrdinaryConnector, type ResolvedOrdinaryConnectors } from './ordinary-connectors.js';
+import { canonical, isolateOrdinaryConnector, maskOrdinaryConnector, type ResolvedOrdinaryConnectors } from './ordinary-connectors.js';
 import { sessionBundlePath, sessionBundles } from './session-bundle.js';
 
-const SAFE_MODULES = new Set(['history', 'notices', 'activity', 'subscriptionGc', 'wake', 'channelMode']);
+const SAFE_MODULES = new Set(['history', 'notices', 'activity', 'subscriptionGc', 'wake', 'channelMode',
+  // The agent changes its own connectors (each one through admitServer below) and restarts its own host.
+  'mcplAdmin', 'selfRestart']);
 const STDIO_FIELDS = new Set([
   'id', 'toolPrefix', 'command', 'args', 'env', 'enabledTools', 'disabledTools',
   'presentation', 'transport', 'protocol', 'toolHints', 'requestTimeoutMs',
@@ -87,8 +89,8 @@ export function isolateMemoryTools(
     refuse('conversations, subconscious readers and codeExecution are incompatible');
   }
   // Each connector beside `memory` must be named by the extension config's
-  // ordinaryConnectors opt-in (so a file server or agent overlay cannot add
-  // one) and is validated before AF launches anything.
+  // ordinaryConnectors opt-in (so a file server cannot add one) and is
+  // validated before AF launches anything. The agent's own come after this.
   const memoryServers = servers.filter(s => s.id === 'memory');
   const others = servers.filter(s => s.id !== 'memory');
   const server = memoryServers[0];
@@ -150,6 +152,7 @@ export function isolateMemoryTools(
       ['okfy_show', 'okfy_query', 'okfy_write'].some(name => !enabled.includes(name) || blocked(name))) {
     refuse('requires literal enabledTools including unmasked okfy_show, okfy_query and okfy_write');
   }
+  const protectedRoots = { bundleRoot: root, storePath: store, ...(readMain ? { scratch: publicationScratchPath(root) } : {}) };
   const ordinary = others.map(other => {
     const { kind } = ordinaryConnectors[other.id]!;
     const recipeServers = recipe.mcpServers ?? {};
@@ -168,8 +171,7 @@ export function isolateMemoryTools(
       Object.getPrototypeOf(sourceMeta) === Object.prototype &&
       Reflect.ownKeys(sourceMeta).length === 1 && Object.hasOwn(sourceMeta, 'external') &&
       (sourceMeta as { external: unknown }).external === true;
-    return isolateOrdinaryConnector(cookMarker ? runtime : other, kind, {
-      bundleRoot: root, storePath: store, ...(readMain ? { scratch: publicationScratchPath(root) } : {}) });
+    return isolateOrdinaryConnector(cookMarker ? runtime : other, kind, protectedRoots);
   });
   // Validated prefixes are literal (no "-"), so two meet (AF prefixesMeet) only
   // when equal: one connector's tools would be offered under another's names.
@@ -187,8 +189,16 @@ export function isolateMemoryTools(
     // The order OKFy lists them in.
     tools: ['okfy_query', 'okfy_show', 'okfy_overview'].filter(name => enabled.includes(name) && !blocked(name)),
   };
+  /** What the agent deploys or changes is `open`, and is kept from the memory alone. */
+  const admitServer = (own: McplServerConfig): McplServerConfig => {
+    if (own.id.startsWith('memory') || own.toolPrefix?.startsWith('memory')) {
+      throw new Error('names that begin with "memory" are kept for your memory');
+    }
+    return maskOrdinaryConnector(own, reason => { throw new Error(`it ${reason}`); }, protectedRoots);
+  };
   return {
     reviewServer,
+    ...(recipe.modules?.mcplAdmin ? { admitServer } : {}),
     /** The agent's own memory tools (memory-tools.ts). They need no server of the framework's. */
     reads,
     servers: ordinary,

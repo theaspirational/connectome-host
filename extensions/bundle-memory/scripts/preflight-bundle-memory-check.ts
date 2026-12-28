@@ -38,17 +38,12 @@ const { isolateTools, loadExtensions } = await hostModule('src/extensions.ts') a
   isolateTools(registry: unknown, recipe: Recipe, servers: McplServerConfig[], storePath: string): ToolIsolationResult | undefined;
 };
 const {
-  composeMcplChildEnv, composeOverlay, loadMcplServersText, mergeRecipeServers, MCPL_SERVERS_FILE_NAME, readAgentOverlayText,
+  composeMcplChildEnv, loadMcplServersText, mergeRecipeServers, MCPL_SERVERS_FILE_NAME,
 } = await hostModule('src/mcpl-config.ts') as {
   composeMcplChildEnv(env: Record<string, string> | undefined, timeZone: string): Record<string, string>;
-  composeOverlay(servers: unknown, overlay: unknown): Array<{ id: string; env?: Record<string, string> } & Record<string, unknown>>;
   loadMcplServersText(path: string, text: string | undefined): unknown[];
-  mergeRecipeServers(...args: unknown[]): unknown;
+  mergeRecipeServers(...args: unknown[]): Array<{ id: string; env?: Record<string, string> } & Record<string, unknown>>;
   MCPL_SERVERS_FILE_NAME: string;
-  readAgentOverlayText(path: string, text: string | undefined): { servers: unknown };
-};
-const { agentOverlayPath } = await hostModule('src/update/agent-overlay-path.ts') as {
-  agentOverlayPath(cwd: string, env: NodeJS.ProcessEnv): string;
 };
 const { checkPreflightLayout, STORE_ID } = await hostModule('src/session-layout.ts') as {
   checkPreflightLayout(data: string, index: unknown, indexText: string): void;
@@ -145,8 +140,8 @@ export interface PreflightResult {
 
 /**
  * There is no working-directory option. Like the Host, the preflight reads
- * mcpl-servers.json and the agent overlay from, and resolves a relative recipe
- * path, DATA_DIR and an overlay's relative args against, this process's own
+ * mcpl-servers.json from, and resolves a relative recipe path and DATA_DIR
+ * against, this process's own
  * working directory; the recipe's ${VAR}s (and MODEL) come from this
  * process's environment. The supported form is the CLI, started as a separate
  * process in the service's directory (a Kitchen service: its DATA_DIR) with
@@ -200,8 +195,8 @@ const withFacts = (facts: PreflightFacts | undefined) => facts && Object.keys(fa
 const BUILD_EXTENSION_ENTRY = fileURLToPath(new URL('../index.ts', import.meta.url));
 
 /**
- * One of the three files the start reads by path (the recipe, mcpl-servers.json
- * and the agent overlay), as read here: the type is checked on the descriptor
+ * One of the two files the start reads by path (the recipe and
+ * mcpl-servers.json), as read here: the type is checked on the descriptor
  * the text is read from, and the Host's loaders are handed that text, so they
  * never open the path themselves.
  */
@@ -422,43 +417,34 @@ async function checkReselection(dataDir: string, recipe: Recipe, storeChecks: re
   }
 }
 
-/** mcpl-servers.json and the agent overlay of the working directory, as read for the check. */
+/** mcpl-servers.json of the working directory, as read for the check. */
 interface ServerFiles {
   readonly serversPath: string;
   readonly servers: InputFile;
-  readonly overlayPath: string;
-  readonly overlay: InputFile;
 }
 
 /**
- * Read the two optional server files from the process's working directory:
- * mcpl-servers.json (src/index.ts loadMcplServers(DEFAULT_CONFIG_PATH), absent
- * is no servers: src/mcpl-config.ts loadMcplServers) and the agent overlay
- * (MCPL_AGENT_OVERLAY_FILE, else mcpl-servers.agent.json; absent is no
- * entries: readAgentOverlayFile). Either one present but not a regular file
- * is refused.
+ * Read the optional mcpl-servers.json from the process's working directory
+ * (src/index.ts loadMcplServers(DEFAULT_CONFIG_PATH), absent is no servers).
+ * One present but not a regular file is refused. The agent overlay beside it
+ * is not read: a start leaves out what it can't use of it (src/mcpl-config.ts
+ * overlayAtStart), so nothing there keeps the agent from starting.
  */
-function readServerFiles(hostEnv: NodeJS.ProcessEnv): ServerFiles {
+function readServerFiles(): ServerFiles {
   const serversPath = resolve(MCPL_SERVERS_FILE_NAME);
-  const overlayPath = agentOverlayPath(process.cwd(), hostEnv);
-  const files = { serversPath, servers: readInputFile(serversPath), overlayPath, overlay: readInputFile(overlayPath) };
-  for (const [file, notRegular, label] of [
-    [files.servers, 'server-file-not-regular', serversPath],
-    [files.overlay, 'overlay-not-regular', overlayPath],
-  ] as const) {
-    if (file.state === 'not-regular') {
-      throw new Refusal(notRegular, `${label} is not a regular file (a symlink, FIFO, socket, device or directory is refused, not read)`);
-    }
-    if (file.state === 'unreadable') throw new Refusal('server-files-invalid', file.message);
+  const servers = readInputFile(serversPath);
+  if (servers.state === 'not-regular') {
+    throw new Refusal('server-file-not-regular', `${serversPath} is not a regular file (a symlink, FIFO, socket, device or directory is refused, not read)`);
   }
-  return files;
+  if (servers.state === 'unreadable') throw new Refusal('server-files-invalid', servers.message);
+  return { serversPath, servers };
 }
 
 const textOf = (file: InputFile) => file.state === 'regular' ? file.text : undefined;
 
 /**
  * The server set src/index.ts hands the registered toolIsolation at start:
- * recipe servers merged with mcpl-servers.json, then the agent overlay, each
+ * the operator's servers, the recipe's merged with mcpl-servers.json, each
  * with the Host's child env, from the text read by readServerFiles (the
  * Host's loaders given that text, not the path). Reading the files starts
  * nothing. (The start path also attaches an identity accessProvider to a
@@ -470,9 +456,7 @@ function startServerSet(recipe: Recipe, files: ServerFiles, timeZone: string): M
     (recipe.mcpServers ?? {}) as unknown as Record<string, Record<string, unknown>>,
     loadMcplServersText(files.serversPath, textOf(files.servers)) as unknown as Array<{ id: string } & Record<string, unknown>>,
   );
-  // As applyAgentOverlay: an overlay entry's ./ and ../ args resolve against
-  // process.cwd(), as at start: one more reason there is no cwd option.
-  return composeOverlay(merged, readAgentOverlayText(files.overlayPath, textOf(files.overlay)).servers).map((server) => ({
+  return merged.map((server) => ({
     ...server,
     env: composeMcplChildEnv(server.env as Record<string, string> | undefined, timeZone),
   })) as unknown as McplServerConfig[];
@@ -773,7 +757,7 @@ async function runPreflight(options: PreflightOptions): Promise<PreflightResult>
     const layout = inspectLayout(dataDir);
     if (layout.problem) throw layout.problem;
 
-    const serverFiles = readServerFiles(hostEnv);
+    const serverFiles = readServerFiles();
     let servers: McplServerConfig[];
     try {
       servers = startServerSet(recipe, serverFiles, timeZone);
@@ -823,9 +807,9 @@ async function runPreflight(options: PreflightOptions): Promise<PreflightResult>
     if (!sameInput(readInputFile(recipePath), recipeFile)) {
       throw new Refusal('recipe-changed', `${recipePath} changed while the preflight ran`);
     }
-    const filesAgain = readServerFiles(hostEnv);
-    if (!sameInput(filesAgain.servers, serverFiles.servers) || !sameInput(filesAgain.overlay, serverFiles.overlay)) {
-      throw new Refusal('server-files-changed', 'mcpl-servers.json or the agent overlay changed while the preflight ran');
+    const filesAgain = readServerFiles();
+    if (!sameInput(filesAgain.servers, serverFiles.servers)) {
+      throw new Refusal('server-files-changed', 'mcpl-servers.json changed while the preflight ran');
     }
     if (realpathSync(BUILD_EXTENSION_ENTRY) !== agreedEntry) {
       throw new Refusal('build-changed', `${BUILD_EXTENSION_ENTRY} changed while the preflight ran`);

@@ -126,14 +126,19 @@ export interface ToolIsolationResult {
    *  (agent-framework's FrameworkConfig.toolResultFiles), where one of the
    *  servers is a shell of this account, which can read it. */
   toolResultDirectory?: string;
+  /** Takes a connector that the agent deployed or changed, at a start and at
+   *  a deploy, and gives it as the framework connects it, or throws why it
+   *  can't be used, which leaves that one out and stops nothing. Left out:
+   *  the agent has no connectors of its own. */
+  admitServer?: (server: McplServerConfig) => McplServerConfig;
 }
 
 /**
- * Given the recipe, the agent's fully resolved connector set (recipe servers,
- * mcpl-servers.json and the agent's overlay, with nothing the host would
- * drop yet taken out) and the session's store path, before the framework
- * creates or connects anything. It refuses a set by throwing, which stops
- * the framework's creation.
+ * Given the recipe, the operator's resolved connector set (recipe servers and
+ * mcpl-servers.json, with nothing the host would drop yet taken out) and the
+ * session's store path, before the framework creates or connects anything. It
+ * refuses a set by throwing, which stops the framework's creation. The agent's
+ * overlay comes after it, through `admitServer`.
  */
 export type ToolIsolation = (recipe: Recipe, servers: McplServerConfig[], storePath: string) => ToolIsolationResult;
 
@@ -575,5 +580,6 @@ export function isolateTools(
     throw new Error(`extension "${extensionName}": its tool isolation must return { servers: [...], denyToolsAtDispatch: [...tool names] }`);
   }
   return { servers: result.servers, denyToolsAtDispatch: result.denyToolsAtDispatch,
-    ...(result.toolResultDirectory !== undefined ? { toolResultDirectory: result.toolResultDirectory } : {}) };
+    ...(result.toolResultDirectory !== undefined ? { toolResultDirectory: result.toolResultDirectory } : {}),
+    ...(result.admitServer !== undefined ? { admitServer: result.admitServer } : {}) };
 }
