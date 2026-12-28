@@ -161,6 +161,7 @@ export function register(api: ExtensionApi, rawConfig: Record<string, unknown>):
     if (typeof ctx.config.maxMessageTokens === 'number' && ctx.config.maxMessageTokens > 0) {
       coordinator.config.maxMessageTokens = ctx.config.maxMessageTokens;
     }
+    coordinator.timeZone = ctx.timeZone;
     return new BundleMemoryStrategy(coordinator, ctx.model);
   });
 
@@ -186,6 +187,7 @@ export function register(api: ExtensionApi, rawConfig: Record<string, unknown>):
   });
   let module: BundleMemoryModule | undefined;
   api.registerModule((ctx) => {
+    coordinator.timeZone = ctx.timeZone;
     // nativeReview.v1GapReviewProvider / v1GapReviewModel: the Host opens the route; without the options it is not asked.
     coordinator.bindLateReviewRoute(resolveLateReviewRoute(resolved.nativeReview, ctx.providerRoute));
     module = new BundleMemoryModule(coordinator, () => {
@@ -194,7 +196,7 @@ export function register(api: ExtensionApi, rawConfig: Record<string, unknown>):
       return openReviewMemory(reviewServer, { journal: () => coordinator.publications, scratch: publicationScratchPath(resolved.bundlePath),
         head: () => coordinator.store.gitHead(),
         ledgerBeforeWrite: async () => await coordinator.ledgerBeforeWrite?.() ?? null });
-    }, () => memoryReads);
+    }, () => memoryReads && { ...memoryReads, ...(coordinator.facts ? { facts: coordinator.facts } : {}) });
     return module;
   });
   // The operator's Memory Review write-hold workflow (review-hold-routes.ts).

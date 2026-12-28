@@ -1,0 +1,326 @@
+/**
+ * Facts (the extension's `facts` option): values that change, kept as rows of Markdown tables on the pages under
+ * notes/facts/, and what the Host works out from them. Pure functions over page texts; facts-read.ts reads the pages.
+ *
+ *   | subject | property | value | from | to | basis |
+ *   | --- | --- | --- | --- | --- | --- |
+ *   | Harbor | contact | Ihor | 2026-12-24 | 2027-01-08 | said Marta |
+ *   | Harbor | contact | Marta | 2026-09-01 | | said Olena |
+ *
+ * The rows are the log of events, and there is no other. A change is a new row, and the row it replaces stays: a value
+ * holds until a later one takes its place. So the order in which the rows were written says nothing, only their dates.
+ * When a row was written down is Git's to say.
+ *
+ * What holds at a moment (`holdsAt`), for one property of one subject:
+ *  1. the rows that cover the moment: `from` has come, and `to`, where there is one, has not passed;
+ *  2. where one of them was said or seen, the guesses are laid aside;
+ *  3. where one of them is an exception (it has a `to`), only the exceptions;
+ *  4. of what is left, the row with the latest `from`. For `+ x` and `- x` this is asked of each element alone.
+ * Two values of the same time are both given: nothing here picks one. No row at all is "unknown", which is not "no".
+ *
+ * `from` is an ISO date, or a date and time with its offset; `≤` before it: no later than. A plain date is a day of the memory's
+ * time zone (the agent's, `agent.timezone`), and `to` holds through its day. Of a row with a time and one of the
+ * same day without, neither is known to be later. The columns are found by their names, so a table may have others.
+ */
+
+/** The folder of the tables, and the page that says which names mean the same. */
+export const FACTS_PREFIX = 'notes/facts';
+export const FACTS_NAMES_PAGE = `${FACTS_PREFIX}/names`;
+export const FACT_COLUMNS = ['subject', 'property', 'value', 'from', 'to', 'basis'] as const;
+/** A longer value is an explanation, which belongs on a topic page. */
+export const MAX_FACT_VALUE_CHARS = 200;
+const ENDED = new Set(['—', '–']);
+const CHANGED_UNKNOWN = '?';
+
+export const isFactsPage = (id: string): boolean => id.startsWith(`${FACTS_PREFIX}/`);
+
+/** A span of time in milliseconds: a day, or one instant (`end` is `start`). */
+interface Span { start: number; end: number }
+
+export interface FactRow {
+  subject: string;
+  property: string;
+  value: string;
+  /** As written, `≤` included. */
+  from: string;
+  /** As written; '' for an ordinary row. */
+  to: string;
+  basis: string;
+  /** The page it stands on. */
+  page: string;
+  readonly at: Span;
+  readonly until?: Span;
+  readonly noLaterThan: boolean;
+  readonly guess: boolean;
+}
+
+/** A table row that is no fact, with a clause that says why. */
+export interface FactFault { page: string; line: string; fault: string }
+
+// ---------------------------------------------------------------- dates
+const DATE = /^(\d{4})-(\d{2})-(\d{2})(?:[T ](\d{2}):(\d{2})(?::(\d{2})(?:\.\d{1,9})?)?\s*(Z|[+-]\d{2}:?\d{2})?)?$/;
+const dayFormats = new Map<string, Intl.DateTimeFormat>();
+
+function dayFormat(zone: string): Intl.DateTimeFormat {
+  let format = dayFormats.get(zone);
+  if (!format) {
+    format = new Intl.DateTimeFormat('en-CA', {
+      timeZone: zone, hourCycle: 'h23', year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', second: '2-digit',
+    });
+    dayFormats.set(zone, format);
+  }
+  return format;
+}
+
+/** What the clocks of the zone show at `ms`, as if it were UTC. */
+function wallClock(ms: number, zone: string): number {
+  const part = Object.fromEntries(dayFormat(zone).formatToParts(ms).map(({ type, value }) => [type, Number(value)]));
+  return Date.UTC(part.year!, part.month! - 1, part.day!, part.hour!, part.minute!, part.second!);
+}
+
+/** The first instant of a day of the zone. */
+function dayStart(year: number, month: number, day: number, zone: string): number {
+  const wall = Date.UTC(year, month - 1, day);
+  // The offset at the guess, then at what it gives: the clocks may change in between.
+  const guess = wall - (wallClock(wall, zone) - wall);
+  return wall - (wallClock(guess, zone) - guess);
+}
+
+/** The day of the zone that `ms` falls on, as 2026-12-28. */
+export const dayOf = (ms: number, zone: string): string => new Date(wallClock(ms, zone)).toISOString().slice(0, 10);
+
+/** The span of an ISO date or date and time, or the clause that says what is wrong with it. */
+export function factDate(text: string, zone: string): Span | string {
+  const m = DATE.exec(text);
+  const example = 'write 2026-12-10, or with a time 2026-12-10T14:00+02:00';
+  if (!m) return `${JSON.stringify(text)} is not a date: ${example}`;
+  const [year, month, day] = [Number(m[1]), Number(m[2]), Number(m[3])];
+  if (month < 1 || month > 12 || day < 1 || day > new Date(Date.UTC(year, month, 0)).getUTCDate()) {
+    return `${JSON.stringify(text)} is a day that does not exist`;
+  }
+  if (m[4] === undefined) return { start: dayStart(year, month, day, zone), end: dayStart(year, month, day + 1, zone) };
+  const [hour, minute, second] = [Number(m[4]), Number(m[5]), Number(m[6] ?? 0)];
+  if (hour > 23 || minute > 59 || second > 59) return `${JSON.stringify(text)} is a time that does not exist`;
+  if (m[7] === undefined) return `${JSON.stringify(text)} has a time and no zone: ${example}`;
+  const offset = m[7] === 'Z' ? 0 : (m[7].startsWith('-') ? -1 : 1) * (Number(m[7].slice(1, 3)) * 60 + Number(m[7].slice(-2)));
+  const at = Date.UTC(year, month - 1, day, hour, minute - offset, second);
+  return { start: at, end: at };
+}
+
+// ---------------------------------------------------------------- tables
+/** The cells of a table line, `\|` read as a bar. */
+function cells(line: string): string[] {
+  const inner = line.trim().replace(/^\|/, '').replace(/(?<!\\)\|$/, '');
+  return inner.split(/(?<!\\)\|/).map(cell => cell.trim().replace(/\\\|/g, '|'));
+}
+const isTableLine = (line: string): boolean => line.trimStart().startsWith('|');
+const isRule = (line: string): boolean => isTableLine(line) && /^[|\s:-]+$/.test(line) && line.includes('-');
+
+/**
+ * The rows of the fact tables of a page: tables whose head names a subject, a property, a value, a `from` and a basis. Any other
+ * table, and every other line, is text. What is inside a code fence is an example.
+ */
+export function factRows(page: string, text: string, zone: string): { rows: FactRow[]; faults: FactFault[] } {
+  const rows: FactRow[] = [];
+  const faults: FactFault[] = [];
+  let head: Map<string, number> | null = null;
+  let fence: string | null = null;
+  const lines = text.split(/\r?\n/);
+  for (const [i, line] of lines.entries()) {
+    const mark = /^\s*(```+|~~~+)/.exec(line)?.[1];
+    if (mark && (fence === null || (mark[0] === fence[0] && mark.length >= fence.length))) {
+      fence = fence === null ? mark : null;
+      head = null;
+      continue;
+    }
+    if (fence !== null || !isTableLine(line)) {
+      head = null;
+      continue;
+    }
+    if (isRule(line)) continue;
+    if (isRule(lines[i + 1] ?? '')) {
+      const names = cells(line).map(cell => cell.toLowerCase());
+      head = FACT_COLUMNS.every(name => name === 'to' || names.includes(name)) ? new Map(names.map((name, at) => [name, at])) : null;
+      continue;
+    }
+    if (!head) continue;
+    const row = cells(line);
+    const read = factRow(name => row[head!.get(name) ?? -1] ?? '', row.length > head.size, page, zone);
+    if (typeof read === 'string') faults.push({ page, line: line.trim(), fault: read });
+    else rows.push(read);
+  }
+  return { rows, faults };
+}
+
+/** One row, or the clause that says why it is none. */
+function factRow(cell: (name: string) => string, tooLong: boolean, page: string, zone: string): FactRow | string {
+  if (tooLong) return 'it has more cells than its table has columns (a bar inside a cell is written \\|)';
+  const [subject, property, value, from, to, basis] = FACT_COLUMNS.map(cell) as [string, string, string, string, string, string];
+  for (const [name, text] of [['subject', subject], ['property', property], ['value', value], ['from', from]] as const) {
+    if (text === '') return `it has no ${name}`;
+  }
+  if (value.length > MAX_FACT_VALUE_CHARS) return `its value is longer than ${MAX_FACT_VALUE_CHARS} characters: put the explanation on a topic page`;
+  if (!/^(?:said|seen|guess)(?![\p{L}\p{N}])/iu.test(basis)) return 'its basis is not "said" with a name, "seen" or "guess"';
+  const noLaterThan = /^(?:≤|<=)/.test(from);
+  const at = factDate(from.replace(/^(?:≤|<=)\s*/, ''), zone);
+  if (typeof at === 'string') return `its from ${at}`;
+  const until = to === '' ? undefined : factDate(to, zone);
+  if (typeof until === 'string') return `its to ${until}`;
+  if (until && until.end < at.start) return 'its to is before its from';
+  return { subject, property, value, from, to, basis, page, at, ...(until ? { until } : {}), noLaterThan, guess: /^guess/i.test(basis) };
+}
+
+// ---------------------------------------------------------------- names
+/** What two spellings of one name have in common. */
+export const nameKey = (name: string): string =>
+  name.normalize('NFC').toLowerCase().replace(/['’‘ʼʻ`´]/g, 'ʼ').replace(/\s+/g, ' ').trim();
+
+/** The names page: `- status: state, статус` says that the last two mean the first. */
+export class FactNames {
+  private readonly canonical = new Map<string, string>();
+  private readonly others = new Map<string, string[]>();
+
+  constructor(text = '') {
+    for (const line of text.split(/\r?\n/)) {
+      const m = /^\s*[-*]\s+(.+?)\s*:\s+(.+)$/.exec(line);
+      if (!m) continue;
+      const [name, ...also] = [m[1]!, ...m[2]!.split(/[,;]/)].map(word => word.trim().replace(/^["'«“„`*]+|["'»”“`*]+$/g, '').trim());
+      for (const other of also) {
+        // The first line that names a word keeps it, and no name may lead round to itself.
+        if (!other || !name || this.canonical.has(nameKey(other)) || this.key(name) === nameKey(other)) continue;
+        this.canonical.set(nameKey(other), nameKey(name));
+        this.others.set(nameKey(name), [...(this.others.get(nameKey(name)) ?? []), other]);
+      }
+    }
+  }
+
+  /** The one key of a name and of every word that means it. */
+  key(name: string): string {
+    let key = nameKey(name);
+    for (let next = this.canonical.get(key); next !== undefined; next = this.canonical.get(key)) key = next;
+    return key;
+  }
+
+  /** The other words for a key, those of its other words included. */
+  also(key: string): string[] {
+    return (this.others.get(key) ?? []).flatMap(other => [other, ...this.also(nameKey(other))]);
+  }
+}
+
+// ---------------------------------------------------------------- what holds
+export interface Held {
+  /**
+   * `value`: `values` holds one value. `set`: the elements (none when all were removed). `conflict`: different values of the same time,
+   * or a set beside a single value. `ended`: it ended and nothing took its place. `changed`: it changed, and to what is not known.
+   * `lapsed`: only an exception was known, and it has passed. `unknown`: no row covers the moment.
+   */
+  kind: 'value' | 'set' | 'conflict' | 'ended' | 'changed' | 'lapsed' | 'unknown';
+  values: string[];
+  /** The rows the answer rests on. */
+  rows: FactRow[];
+  /** It rests on guesses alone. */
+  guess: boolean;
+  /** A guess of a later date than what was said or seen. */
+  laterGuess?: FactRow;
+  /** The value changes after the moment, by a row that only says "no later than": it may have changed already. */
+  changedBy?: string;
+}
+
+const element = (row: FactRow): string | null => /^[+-]\s+\S/.test(row.value) ? row.value.slice(1).trim() : null;
+
+/** The rows of the latest date. A day and an instant on it are of the same time, as far as is known. */
+function latest(rows: readonly FactRow[]): FactRow[] {
+  const start = Math.max(...rows.map(({ at }) => at.start));
+  return rows.filter(({ at }) => at.end > start || at.start === start);
+}
+/** The exceptions that cover the moment, where there are any, else the ordinary rows; of them the latest. */
+const winners = (rows: readonly FactRow[]): FactRow[] => {
+  const exceptions = rows.filter(({ until }) => until);
+  return latest(exceptions.length ? exceptions : rows);
+};
+
+/** What holds at the instant `at`, of the rows of one property of one subject. */
+export function holdsAt(rows: readonly FactRow[], at: number): Held {
+  const begun = rows.filter(row => row.at.start <= at);
+  const covering = begun.filter(({ until }) => !until || at <= until.end - (until.end > until.start ? 1 : 0));
+  if (!covering.length) {
+    if (!begun.length) return { kind: 'unknown', values: [], rows: [], guess: false };
+    const end = Math.max(...begun.map(({ until }) => until!.end));
+    const last = begun.filter(({ until }) => until!.end === end);
+    return { kind: 'lapsed', values: distinct(last.map(({ value }) => value)), rows: last, guess: last.every(({ guess }) => guess) };
+  }
+  const solid = covering.filter(({ guess }) => !guess);
+  const used = solid.length ? solid : covering;
+  const later = solid.length ? latest(covering).find(({ guess, at: { start } }) => guess && start > Math.max(...solid.map(row => row.at.start))) : undefined;
+  const next = rows.filter(row => row.noLaterThan && !row.guess && !row.until && row.at.start > at).sort((a, b) => a.at.start - b.at.start)[0];
+  const about = (held: Pick<Held, 'kind' | 'values' | 'rows'>): Held => ({
+    ...held, guess: !solid.length, ...(later ? { laterGuess: later } : {}),
+    ...(next && !held.rows.some(({ until }) => until) ? { changedBy: next.from.replace(/^(?:≤|<=)\s*/, '') } : {}),
+  });
+  const parts = used.filter(row => element(row) !== null);
+  // `—` ends a set as it ends a value: what was added before it is gone.
+  if (parts.length && used.every(row => element(row) !== null || ENDED.has(row.value))) {
+    const ends = used.filter(row => element(row) === null);
+    const kept: string[] = [];
+    const from: FactRow[] = [];
+    const unsettled: FactRow[] = [];
+    for (const [, one] of groups(parts, row => nameKey(element(row)!))) {
+      const top = winners([...one, ...ends]);
+      if (distinct(top.map(row => ENDED.has(row.value) ? '-' : row.value[0]!)).length > 1) unsettled.push(...top);
+      else if (top[0]!.value.startsWith('+')) {
+        kept.push(element(top[0]!)!);
+        from.push(...top);
+      }
+    }
+    if (unsettled.length) return about({ kind: 'conflict', values: distinct(unsettled.map(({ value }) => value)), rows: unsettled });
+    return about({ kind: 'set', values: kept, rows: from.length ? from : winners(used) });
+  }
+  if (parts.length) return about({ kind: 'conflict', values: distinct(used.map(({ value }) => value)), rows: used });
+  const top = winners(used);
+  const values = distinct(top.map(({ value }) => ENDED.has(value) ? '—' : value));
+  if (values.length > 1) return about({ kind: 'conflict', values, rows: top });
+  const kind = values[0] === '—' ? 'ended' : values[0] === CHANGED_UNKNOWN ? 'changed' : 'value';
+  return about({ kind, values: kind === 'value' ? values : [], rows: top });
+}
+
+function groups<T>(items: readonly T[], key: (item: T) => string): Map<string, T[]> {
+  const out = new Map<string, T[]>();
+  for (const item of items) out.set(key(item), [...(out.get(key(item)) ?? []), item]);
+  return out;
+}
+
+/** The values, one of each: of two that differ in case or spaces alone the first. */
+function distinct(values: readonly string[]): string[] {
+  return [...groups(values, nameKey).values()].map(([first]) => first!);
+}
+
+// ---------------------------------------------------------------- all facts of a memory
+/** The rows of one property of one subject, by the names page, oldest `from` first. */
+export interface FactLine {
+  subject: string;
+  property: string;
+  rows: FactRow[];
+  /** Every word that names the subject or the property, the names in the rows first. */
+  subjectNames: string[];
+  propertyNames: string[];
+}
+
+export interface Facts { lines: FactLine[]; faults: FactFault[]; zone: string }
+
+/** The facts of a memory's pages under notes/facts/, the names page among them. */
+export function readFacts(pages: ReadonlyArray<{ id: string; text: string }>, zone: string): Facts {
+  const names = new FactNames(pages.find(({ id }) => id === FACTS_NAMES_PAGE)?.text);
+  const read = pages.filter(({ id }) => id !== FACTS_NAMES_PAGE).map(({ id, text }) => factRows(id, text, zone));
+  const rows = read.flatMap(page => page.rows).sort((a, b) => a.at.start - b.at.start);
+  const lines = [...groups(rows, row => JSON.stringify([names.key(row.subject), names.key(row.property)]))].map(([key, own]): FactLine => {
+    const [subject, property] = JSON.parse(key) as [string, string];
+    const spelled = (key: string, used: string[]): string[] => {
+      const main = used.find(name => nameKey(name) === key);
+      return distinct([...(main !== undefined ? [main] : []), ...used, ...names.also(key), key]);
+    };
+    const subjectNames = spelled(subject, own.map(row => row.subject));
+    const propertyNames = spelled(property, own.map(row => row.property));
+    return { subject: subjectNames[0]!, property: propertyNames[0]!, rows: own, subjectNames, propertyNames };
+  });
+  return { lines, faults: read.flatMap(page => page.faults), zone };
+}

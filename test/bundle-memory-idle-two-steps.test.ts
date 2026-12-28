@@ -85,7 +85,7 @@ const page = (title: string, body: string, front = '') => `---\ntype: Memory\nti
 const earlier = (day: number) => [`notes/timeline/2026-11/202611${String(day).padStart(2, '0')}t100000z-to-202611${String(day).padStart(2, '0')}t110000z-pressure-0123456789ab`,
   `---\ntype: timeline\ntitle: Day ${day}\nfolded: false\n---\nOn day ${day} a buoy was painted.\n`] as const;
 
-async function start(clock: { now: number }, from?: string, seed: ReadonlyArray<readonly [string, string]> = [], native: Record<string, unknown> = {}) {
+async function start(clock: { now: number }, from?: string, seed: ReadonlyArray<readonly [string, string]> = [], native: Record<string, unknown> = {}, options: Record<string, unknown> = {}) {
   const dir = from ?? mkdtempSync(join(process.cwd(), 'tmp-two-steps-'));
   if (!from) dirs.push(dir);
   const bundlePath = join(dir, 'bundle');
@@ -126,7 +126,7 @@ async function start(clock: { now: number }, from?: string, seed: ReadonlyArray<
     async close() {},
   };
   const config = resolveBundleMemoryConfig({
-    bundlePath, dnaSha256: readDnaManifest(bundlePath).sha256, readBeforeWrite: { enabled: true },
+    bundlePath, dnaSha256: readDnaManifest(bundlePath).sha256, readBeforeWrite: { enabled: true }, ...options,
     nativeReview: {
       enabled: true, reviewCeilingTokens: 100_000, v1Window: true, v1AutoStart: true, cacheTtlMs: 3_600_000, cacheTtlMarginMs: 900_000,
       v1EarlyStartPercent: 30, v1EarlyIdleMs: 30_000, v1Handoff: true, v1Snapshot: true, v1Timeline: true, v1TimelineFiles: true,
@@ -216,9 +216,9 @@ const tidying = (h: Host, ids: () => string[] = () => [h.record()]): Reply[] =>
   [(request) => look(...ids())(request), carry(h, ids)];
 const steps = (h: Host) => h.adapter.reviews.map((request) => (wire(request).includes(STEP_1) ? 1 : wire(request).includes(STEP_2) ? 2 : 0));
 
-async function conversation(seed: ReadonlyArray<readonly [string, string]> = [], native: Record<string, unknown> = {}) {
+async function conversation(seed: ReadonlyArray<readonly [string, string]> = [], native: Record<string, unknown> = {}, options: Record<string, unknown> = {}) {
   const clock = { now: 1_000_000 };
-  const h = await start(clock, undefined, seed, native);
+  const h = await start(clock, undefined, seed, native, options);
   await h.say(`ONE: ${prose(31_000)}`);
   return { h, clock };
 }
@@ -543,4 +543,58 @@ describe('an Idle Review in two steps', () => {
       expect(h.open()).toEqual([]);
     }, 60_000);
   }
+});
+
+describe('facts', () => {
+  const FACTS = 'notes/facts/main';
+  const table = (...rows: string[]) => `| subject | property | value | from | to | basis |\n| --- | --- | --- | --- | --- | --- |\n${rows.join('\n')}`;
+  const MONDAY = '| weekly meeting | day | Monday | 2026-09-01 | | said Ada |';
+  const seed = [[FACTS, page('Facts', table(MONDAY, '| buoy | color | red | last spring | | seen |'))]] as const;
+  const plan = (h: Host, row: string): Reply => () => text(JSON.stringify({
+    action: 'plan', summary: 'Folded the meeting day', candidates: ['meeting day'],
+    updates: [{ path: FACTS, mode: 'update', patch: [{ old: MONDAY, new: `${row}\n${MONDAY}` },
+      { old: ' | seen |', new: ` | seen |\n\nSource: [Record](/${h.record()}.md)` }] }],
+    folded: [h.record()],
+  }));
+
+  test('step 2 is told how, with the names in use and the rows that are none; a row that is none is answered with why', async () => {
+    const { h } = await conversation(seed, {}, { facts: true });
+    h.adapter.replies.push(recorded(), (request) => look(FACTS, h.record())(request),
+      plan(h, '| weekly meeting | day | Thursday | next week | | said Ada |'), plan(h, '| weekly meeting | day | Thursday | 2026-12-10 | | said Ada |'));
+    await h.tick();
+    expect(steps(h)).toEqual([1, 2, 2, 2]);
+    const [first, second, , corrected] = h.adapter.reviews.map(wire);
+    for (const said of ['Facts: values that change', 'Subjects: weekly meeting. Properties: day.', '| buoy | color | red | last spring | | seen | (its from']) {
+      expect(first).not.toContain(said);
+      expect(second).toContain(said);
+    }
+    expect(corrected).toContain('cannot be read as a fact: its from');
+    expect(corrected).toContain('next week');
+    expect(h.read(FACTS)).toContain('| weekly meeting | day | Thursday | 2026-12-10 | | said Ada |');
+    expect(h.open()).toEqual([]);
+  }, 60_000);
+
+  test('a row that is still none after its correction costs neither the plan nor the fold', async () => {
+    const { h } = await conversation(seed, {}, { facts: true });
+    const wrong = plan(h, '| weekly meeting | day | Thursday | next week | | said Ada |');
+    h.adapter.replies.push(recorded(), (request) => look(FACTS, h.record())(request), wrong, wrong);
+    await h.tick();
+    expect(steps(h)).toEqual([1, 2, 2, 2]);
+    expect(h.read(FACTS)).toContain('next week');
+    expect(h.open()).toEqual([]);
+  }, 60_000);
+
+  test('off, nothing is asked, said or checked', async () => {
+    const { h } = await conversation(seed);
+    h.adapter.replies.push(recorded(), (request) => look(FACTS, h.record())(request), plan(h, '| weekly meeting | day | Thursday | next week | | said Ada |'));
+    await h.tick();
+    expect(steps(h)).toEqual([1, 2, 2]);
+    expect(h.adapter.reviews.map(wire).join()).not.toContain('Facts: values');
+    expect(h.read(FACTS)).toContain('next week');
+  }, 60_000);
+
+  test('it needs the step that writes the rows', async () => {
+    await expect(conversation([], { v1IdleReview: { fold: false } }, { facts: true })).rejects.toThrow('facts requires nativeReview.v1IdleReview.fold');
+    await expect(conversation([], {}, { facts: 'yes' })).rejects.toThrow('facts must be true or false');
+  });
 });

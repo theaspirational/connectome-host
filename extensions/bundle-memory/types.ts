@@ -881,6 +881,13 @@ export interface BundleMemoryConfig {
    * answered from the one commit the checked-out branch names when it is asked (main-reads.ts). Default false.
    */
   gitPublication?: boolean;
+  /**
+   * Facts (facts.ts): values that change are kept as dated rows on the pages under notes/facts/, and the Host works out what
+   * holds now. Step 2 of an Idle Review writes the rows (so it needs nativeReview.v1IdleReview.fold), and the agent's search
+   * says what holds beside its hits. With it off nothing of this is asked, sent or checked, and those pages are notes like any
+   * other. Default false.
+   */
+  facts?: boolean;
 }
 
 /**
@@ -927,6 +934,8 @@ export interface ResolvedBundleMemoryConfig {
   ownerAdoption?: OwnerAdoptionConfig;
   /** Present only when the recipe turned it on. */
   gitPublication?: true;
+  /** Present only when it is turned on. */
+  facts?: true;
 }
 
 export const DEFAULT_DNA_ALERT_KIND = 'bundle-dna-unavailable';
@@ -1609,6 +1618,10 @@ export function resolveBundleMemoryConfig(raw: Record<string, unknown>): Resolve
   if (raw.gitPublication !== undefined && typeof raw.gitPublication !== 'boolean') {
     throw new Error('bundle-memory gitPublication must be true or false');
   }
+  if (raw.facts !== undefined && typeof raw.facts !== 'boolean') throw new Error('bundle-memory facts must be true or false');
+  if (raw.facts === true && nativeReview.v1IdleReview?.fold !== true) {
+    throw new Error('bundle-memory facts requires nativeReview.v1IdleReview.fold: true (step 2 of an Idle Review writes the facts)');
+  }
   if (nativeReview.pilotItinerary && reviewInstructions) {
     throw new Error('bundle-memory pilotItinerary requires review guidance off');
   }
@@ -1633,6 +1646,7 @@ export function resolveBundleMemoryConfig(raw: Record<string, unknown>): Resolve
     ordinaryConnectors,
     ...(ownerAdoption ? { ownerAdoption } : {}),
     ...(raw.gitPublication === true ? { gitPublication: true as const } : {}),
+    ...(raw.facts === true ? { facts: true as const } : {}),
   };
 }
 

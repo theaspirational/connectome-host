@@ -1,3 +1,4 @@
+import type { FactsOption } from './facts-read.js';
 import type { V1TimelineReadSource } from './timeline-read.js';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { randomUUID } from 'node:crypto';
@@ -279,6 +280,8 @@ export class BundleMemoryCoordinator {
   ledgerBeforeWrite: (() => Promise<string | null>) | null = null;
   /** Whether the agent has `history--search` (offersHistorySearch, set at tool isolation): the notes that open a window then name it. */
   historySearchAvailable = false;
+  /** The agent's time zone (`agent.timezone`, or the machine's), set when the extension is loaded. */
+  timeZone = 'UTC';
   /** The recipe's agent.retry, for the private Review rounds (privateRoundRetrySettings). */
   reviewRetry: MembraneConfig['retry'];
   /** The recipe's agent.contextBudgetTokens (set at tool isolation), for the first start, which has no framework yet to ask. */
@@ -370,6 +373,11 @@ export class BundleMemoryCoordinator {
   private reviewPromptsCache: ReviewPrompts | null = null;
 
   /** The Review texts: the recipe's prompts over the Host's defaults. */
+  /** The `facts` option as it runs, or undefined when it is off. */
+  get facts(): FactsOption | undefined {
+    return this.config.facts ? { timeZone: this.timeZone } : undefined;
+  }
+
   get reviewPrompts(): ReviewPrompts {
     if (!this.reviewPromptsCache) {
       this.reviewPromptsCache = this.config.prompts ? new ReviewPrompts(this.config.prompts) : DEFAULT_REVIEW_PROMPTS;

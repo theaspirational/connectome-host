@@ -38,10 +38,11 @@ import type { PrivatePassHoldHandle, PrivateRoundDeferralReason } from '@animala
 import { coreTextBytes } from './bundle-store.js';
 import type { BundleMemoryCoordinator } from './coordinator.js';
 import { buildAtomicUnits } from './cut-planner.js';
-import { noteId, noteTree } from './notes-scope.js';
+import { factsPagesOnDisk, noteId, noteTree } from './notes-scope.js';
 import { continuationCreate, linkedConceptIds, unlinkedCreate } from './notes-structure.js';
 import { noteBytes } from './note-size.js';
 import { noteSplitFault } from './note-split.js';
+import { factsCatalog, newFactFault, type FactsCatalog, type FactsOption } from './facts-read.js';
 import { pageDateFault, pageExpiresAt } from './frontmatter-dates.js';
 import {
   IDLE_FOLD_SELECTION_LIMIT, MAX_IDLE_FOLD_CANDIDATES, selectIdleFolds, settleIdleFolds,
@@ -3370,6 +3371,24 @@ export async function idleFoldTaskPlan(
   return plan;
 }
 
+/** The `facts` option: how step 2 of an Idle Review keeps facts, and the names this memory uses for them already. */
+function factsLines(coordinator: BundleMemoryCoordinator, option: FactsOption): string[] {
+  const p = coordinator.reviewPrompts;
+  let catalog: FactsCatalog;
+  try {
+    catalog = factsCatalog(factsPagesOnDisk(coordinator.config.bundlePath), option);
+  } catch (err) {
+    console.warn(`[bundle-memory] the names of the facts not read: ${err instanceof Error ? err.message : String(err)}`.slice(0, 300));
+    return [p.text('idleFacts', { timeZone: option.timeZone })];
+  }
+  const { subjects, properties, pages, faults } = catalog;
+  return [
+    p.text('idleFacts', { timeZone: option.timeZone }),
+    pages.length ? p.text('idleFactsNames', { pages: pages.join(', '), subjects: subjects.join(', '), properties: properties.join(', ') }) : p.text('idleFactsNone'),
+    ...(faults.length ? [p.text('idleFactsFaults', { rows: faults.map(row => `- ${row}`).join('\n') })] : []),
+  ];
+}
+
 /** Whether a task plan holds work for step 2: an open record, a page past its date, or an oversized one that this store can split. */
 export function hasIdleWork(plan: IdleFoldTaskPlan, splits: boolean): boolean {
   return plan.timeline.open > 0 || plan.expired.length > 0 || (splits && plan.listed.length > 0);
@@ -3438,6 +3457,7 @@ export type PlanScopeRefusalDetail =
   | 'continuation-page'
   | 'note-unlinked'
   | 'frontmatter-date'
+  | 'fact-row'
   | 'timeline-reserved'
   | 'patch-refused'
   | 'update-drops-text';
@@ -3869,6 +3889,7 @@ async function runReadBeforeWriteReview(params: {
             : []),
           ...(moveAvailable ? p.paragraphs('idleMove', { maxUpdates: planLimit }) : []),
           ...(foldAvailable ? p.paragraphs('idleFold', { maxFolded: MAX_IDLE_REVIEW_FOLDED }) : []),
+          ...(foldAvailable && coordinator.facts ? factsLines(coordinator, coordinator.facts) : []),
           ...(tidy?.record !== undefined ? [p.text('idleFoldRecord', { page: tidy.record })] : []),
           ...(tidy?.tasks.text ? [tidy.tasks.text] : []),
           ...(toSplit.size > 0 ? [p.text(splitAtomic ? 'idleSplit' : 'idleSplitUnavailable')] : []),
@@ -4071,7 +4092,7 @@ async function runReadBeforeWriteReview(params: {
     ok: false,
     ...(native ? { nativeFailureCode: 'plan-scope-refused' as const, nativeFailureDetail: detail } : {}),
     ...(!late ? {} : detail === 'create-target-exists' ? lateCode('plan-create-target-exists')
-      : { revalidationCode: detail === 'timeline-reserved' || detail === 'frontmatter-date' ? `late-plan-${detail}`
+      : { revalidationCode: detail === 'timeline-reserved' || detail === 'frontmatter-date' || detail === 'fact-row' ? `late-plan-${detail}`
         : detail === 'update-drops-text' ? 'late-update-drops-text' : 'late-plan-scope-refused' }),
     reason,
   }, refusal);
@@ -4677,6 +4698,20 @@ async function runReadBeforeWriteReview(params: {
     return null;
   };
 
+  // The `facts` option: a table row that a page under notes/facts/ gains can be read as a fact (facts.ts). Said once: a row that is still
+  // none is written with the rest of its page, where the next Idle Review finds it on its list, and no reader takes it for a fact.
+  const factRowRefused = (updates: readonly ReadBeforeWriteUpdate[]): MemoryReviewFailure | null => {
+    const { facts } = coordinator;
+    if (!facts || !correctionLeft() || progress.corrections.includes('plan-fact-row')) return null;
+    for (const update of updates) {
+      const fault = newFactFault(update.path, update.content, wholeBefore(update), facts);
+      if (!fault) continue;
+      return scopeRefused('fact-row', 'Memory Review refused plan: a table row under notes/facts/ cannot be read as a fact',
+        { code: 'plan-fact-row', vars: { page: update.path, value: quotedId(fault.line), fault: fault.fault } });
+    }
+    return null;
+  };
+
   // Page structure of an ordinary or idle plan (notes-structure.ts): a notes/ create that continues another page
   // ("part 2", or "-2" beside the same ID without it) is refused; in an idle pass so is a new page linked neither
   // way within the plan. A page exists when this pass read it, a search returned it, or its file is on disk.
@@ -4971,6 +5006,8 @@ async function runReadBeforeWriteReview(params: {
     }
     const dated = pageDateRefused(updates);
     if (dated) return dated;
+    const row = factRowRefused(updates);
+    if (row) return row;
     // No "part 2" of another page, and (idle) no new page that nothing links to.
     if (native) return structureRefused(updates);
     // A late update only adds: the text this pass read stays in the new one word for word (a patch: each "old" in its

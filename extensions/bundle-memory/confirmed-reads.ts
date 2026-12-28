@@ -70,6 +70,7 @@ import { isUtf8 } from 'node:buffer';
 import type { BundleStore } from './bundle-store.js';
 import { digest, GIT_ID_RE } from './digests.js';
 import { pageDates } from './frontmatter-dates.js';
+import type { FactsOption } from './facts-read.js';
 import type { InitialBaseline } from './initial-baseline.js';
 import { linkedConceptIds } from './notes-structure.js';
 import {
@@ -108,7 +109,7 @@ export interface ConfirmedReads {
   /** An ordinary okfy_show or okfy_overview. Synchronous. */
   read(tool: string, input: Record<string, unknown>): ConfirmedRead;
   /** An ordinary okfy_query: OKFy searches this commit. Rejects with SearchFailedError when OKFy gives no answer. */
-  search(input: Record<string, unknown>, okfy: OkfyQuery, timelineTool?: boolean): Promise<ConfirmedRead>;
+  search(input: Record<string, unknown>, okfy: OkfyQuery, timelineTool?: boolean, facts?: FactsOption): Promise<ConfirmedRead>;
   /** The request is over: every later read is refused. */
   end(): void;
 }
@@ -143,10 +144,10 @@ export function bindConfirmedReads(
             return noAnswer(err);
           }
         },
-        async search(input, okfy, timelineTool) {
+        async search(input, okfy, timelineTool, facts) {
           try {
             if (ended) refuse('the request these reads were bound for has ended');
-            return { status: 'answered', answer: await searchNotes(notes, input, okfy, timelineTool) };
+            return { status: 'answered', answer: await searchNotes(notes, input, okfy, timelineTool, facts) };
           } catch (err) {
             return noAnswer(err);
           }
@@ -280,6 +281,16 @@ class CommittedNotes implements NoteSource {
 
   has(id: string): boolean {
     return PLAIN.has(this.entry(id)?.mode ?? '');
+  }
+
+  texts(ids: readonly string[]): Array<{ id: string; text: string }> {
+    const pages = ids.flatMap(id => {
+      const entry = this.entry(id);
+      return entry && PLAIN.has(entry.mode) && this.sizes.get(entry.id)! <= MAX_FILE_BYTES ? [{ id, blob: entry.id }] : [];
+    });
+    const blobs = this.objects('blob', pages.map(({ blob }) => blob));
+    return pages.map(({ id, blob }) => ({ id, bytes: blobs.get(blob)! })).filter(({ bytes }) => isUtf8(bytes))
+      .map(({ id, bytes }) => ({ id, text: bytes.toString('utf8') }));
   }
 
   private entry(id: string): TreeEntry | undefined {

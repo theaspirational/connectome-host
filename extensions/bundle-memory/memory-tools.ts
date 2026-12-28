@@ -7,6 +7,7 @@
  * server for it. The module has its toolPrefix as its name, so every tool keeps the name it has in the conversation.
  */
 import type { EventResponse, McplServerConfig, Module, ToolCall, ToolDefinition, ToolResult } from '@animalabs/agent-framework';
+import type { FactsOption } from './facts-read.js';
 import { MainReads } from './main-reads.js';
 import { NotesReadRefusedError, ordinaryTool, refuse, scopedRead, SearchFailedError, scopedSearch, shownPart, type OkfyQuery } from './notes-scope.js';
 import { OkfyNoAnswerError, OkfyProcess } from './okfy-process.js';
@@ -24,6 +25,8 @@ export interface MemoryReads {
   readMain: boolean;
   /** In the order they are offered. */
   tools: readonly string[];
+  /** The `facts` option: a search says what holds now of what it names (facts-read.ts). */
+  facts?: FactsOption;
 }
 
 export class MemoryToolsModule implements Module {
@@ -35,7 +38,7 @@ export class MemoryToolsModule implements Module {
   /** `timeline`: answers the timeline tool, which is offered with it only (nativeReview.v1TimelineTool). */
   constructor(private readonly reads: MemoryReads, idleMs?: number, private readonly timeline?: (call: ToolCall) => ToolResult) {
     this.okfy = new OkfyProcess({ ...reads.server, requestTimeoutMs: SEARCH_DEADLINE_MS }, {}, idleMs);
-    this.main = reads.readMain ? new MainReads(reads.root) : null;
+    this.main = reads.readMain ? new MainReads(reads.root, reads.facts) : null;
     this.definitions = [
       ...reads.tools.map(name => ordinaryTool({ name }, reads.readMain, timeline !== undefined) as unknown as ToolDefinition),
       ...(timeline ? [V1_TIMELINE_TOOL] : []),
@@ -67,7 +70,7 @@ export class MemoryToolsModule implements Module {
   private async answer(name: string, input: Record<string, unknown>): Promise<{ text: string; isError: boolean }> {
     if (this.main) return this.main.call(name, input, this.search, this.timeline !== undefined);
     const { root } = this.reads;
-    const answer = name === 'okfy_query' ? await scopedSearch(root, input, this.search, this.timeline !== undefined) : scopedRead(root, name, input);
+    const answer = name === 'okfy_query' ? await scopedSearch(root, input, this.search, this.timeline !== undefined, this.reads.facts) : scopedRead(root, name, input);
     if (answer !== undefined) return { text: JSON.stringify(answer), isError: false };
     const { section, outline, ...page } = input;
     const { isError, content } = await this.okfy.read('okfy_show', { ...page, ...shownPart({ section, outline }) });
