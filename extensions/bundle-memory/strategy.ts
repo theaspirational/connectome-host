@@ -6,6 +6,8 @@ import {
   type ContextEntry,
   type ContextLogView,
   type ContextStrategy,
+  type HotContextSettingsStatus,
+  type HotContextSettingsUpdate,
   type MessageStoreView,
   type ReadinessState,
   type Sequence,
@@ -90,6 +92,7 @@ import { correctionLabels } from './coordinator.js';
 import { buildAtomicUnits, checkCutAt, getToolResultIds, getToolUseIds, type CutAtBlocker } from './cut-planner.js';
 import { isPrivateAttemptViewSupported } from './host-private-attempts.js';
 import { effectiveNativeOutputReserveTokens } from './review-room.js';
+import { budgetTooSmallNote, contextBudgetFault } from './own-budget.js';
 import { messagesAfter, requestHead, sentRequest, type SentRequest } from './request-prefix.js';
 import {
   REVIEW_FAILED_KIND,
@@ -1287,6 +1290,10 @@ export class BundleMemoryStrategy implements ContextStrategy {
   private v1BesideUnsupportedSaid = false;
   /** v1NoteRequestBeside: the last assembled ordinary request's estimate beside its rows; null before the first one. */
   private v1RequestBeside: number | null = null;
+  /** The system text and the tools of the last assembled ordinary request. */
+  private v1Fixed: Partial<Pick<NormalizedRequest, 'system' | 'tools'>> | null = null;
+  /** The window agent-framework asked to be prepared for a smaller context budget (updateHotContextSettings). */
+  private preparedWindowTokens: number | undefined;
   // Extra serialized cost attributable to exact copies of stored rows in
   // the refused request. Weak keys keep no message bodies alive.
   private v1RowExtra = new WeakMap<StoredMessage, number>();
@@ -4961,6 +4968,77 @@ export class BundleMemoryStrategy implements ContextStrategy {
     };
   }
 
+  /** What a request holds beside its messages, by the last one; before the first, the memory's core alone is known. */
+  private v1FixedNow(): number {
+    try {
+      return this.nativeRequestEstimator({ ...(this.v1Fixed ?? { system: this.coordinator.pack() }), messages: [] });
+    } catch {
+      return 0;
+    }
+  }
+
+  private ownBudgetFault(budgetTokens: number, replyTokens: number): string | undefined {
+    if (!this.v1Auto) return undefined;
+    const { suffixReserveTokens, lookupReserveTokens, outputReserveTokens, reviewCeilingTokens } = this.config.nativeReview;
+    return contextBudgetFault({ budgetTokens, replyTokens, fixedTokens: this.v1FixedNow(), config: this.coordinator.recipeConfig,
+      reserves: { suffixReserveTokens, lookupReserveTokens, ...(outputReserveTokens !== undefined ? { outputReserveTokens } : {}),
+        ...(reviewCeilingTokens !== undefined ? { reviewCeilingTokens } : {}) } });
+  }
+
+  /**
+   * agent-framework's live settings, for `context_budget_tokens` of agent_settings. A smaller budget needs nothing
+   * prepared here: from the next turn on its limit is the hold's, and a window over it waits for its Pressure Review. So it
+   * is in force at the next compile, and again after a restart. There is no tail to set, and no pace.
+   */
+  getHotContextSettings(): HotContextSettingsStatus {
+    return { tailTokens: undefined as unknown as number, prepared: this.preparedWindowTokens !== undefined,
+      ...(this.preparedWindowTokens !== undefined ? { preparedWindowTokens: this.preparedWindowTokens } : {}) };
+  }
+
+  updateHotContextSettings(update: HotContextSettingsUpdate): HotContextSettingsStatus {
+    if (update.tailTokens !== undefined) {
+      throw new Error('tail_tokens does nothing here: Bundle Memory keeps your whole window word for word until a Memory Review moves it');
+    }
+    const prepared = update.preparedWindowTokens;
+    if (typeof prepared === 'number') {
+      const live = this.coordinator.getConfiguredContextLimitTokens(), usable = this.coordinator.getUsableBudgetTokens();
+      const reply = live !== null && usable !== null ? live - usable : this.coordinator.recipeReplyTokens;
+      const fault = reply === undefined ? undefined : this.ownBudgetFault(prepared + reply, reply);
+      if (fault !== undefined) throw new Error(fault);
+    }
+    if (prepared !== undefined) this.preparedWindowTokens = prepared ?? undefined;
+    return this.getHotContextSettings();
+  }
+
+  /**
+   * Whether the agent can work with a budget, as agent-framework asks before it lowers one at once and when it restores
+   * one at a start. A budget that is not below the one in force is never worse than now.
+   */
+  previewContext(store: MessageStoreView, _log: ContextLogView, budget: TokenBudget) {
+    const live = this.coordinator.getConfiguredContextLimitTokens();
+    const fault = live !== null && budget.maxTokens >= live ? undefined : this.ownBudgetFault(budget.maxTokens, budget.reserveForResponse);
+    const window = store.getAll().reduce((sum, m) => (m.sequence >= this.state.anchor ? sum + store.estimateTokens(m) : sum), 0);
+    return { finalTokens: window + (fault === undefined ? 0 : this.v1FixedNow()), budgetTokens: budget.maxTokens - budget.reserveForResponse,
+      fits: fault === undefined, exhausted: fault !== undefined, headTokens: 0, tailTokens: window, middleTokens: 0, middleChunkCount: 0,
+      deepestLevel: 0, resolutions: {}, moves: 0, producedCount: 0 };
+  }
+
+  /**
+   * A smaller budget that the agent set and that has no room for the messages waiting for it: the recipe's takes its place,
+   * before the turn is held or ended for want of room (own-budget.ts). True when it did.
+   */
+  private v1GiveUpSmallBudget(store: MessageStoreView): boolean {
+    const own = this.coordinator.getOwnContextBudgetTokens();
+    const recipe = this.coordinator.recipeContextTokens;
+    if (!this.v1Auto || own === null || recipe === undefined || own >= recipe) return false;
+    let waiting = 0;
+    for (const m of store.getAll().filter((row) => row.sequence >= this.state.anchor).reverse()) {
+      if (m.participant === this.coordinator.getAgentName()) break;
+      waiting += store.estimateTokens(m);
+    }
+    return this.v1FixedNow() + waiting > this.v1AdmissionCap(own) && this.coordinator.giveUpOwnContextBudget(budgetTooSmallNote(own, recipe));
+  }
+
   /**
    * AF's assembled-request admission (AF `admitAssembledRequest`: asked once
    * per ordinary turn start, after its request is assembled and before its
@@ -4980,12 +5058,16 @@ export class BundleMemoryStrategy implements ContextStrategy {
   ): OrdinaryAdmissionVerdict {
     const cfg = this.config.nativeReview;
     if (!cfg.enabled || cfg.v1Window !== true || cfg.v1AutoStart !== true) return { admitted: true };
-    const limit = this.coordinator.getConfiguredContextLimitTokens();
+    let limit = this.coordinator.getConfiguredContextLimitTokens();
     const estimate = this.nativeRequestEstimator(request);
-    this.v1NoteRequestBeside(estimate, request, limit);
+    this.v1Fixed = { system: request.system, tools: request.tools };
     const measured = this.v1Measure(this.lastStrategyCtx!.messageStore)(request);
     this.v1OrdinaryHead = requestHead(this.coordinator.provider, request);
     const actual = measured.tokens;
+    if (limit !== null && actual > this.v1AdmissionCap(limit) && this.v1GiveUpSmallBudget(this.lastStrategyCtx!.messageStore)) {
+      limit = this.coordinator.getConfiguredContextLimitTokens();
+    }
+    this.v1NoteRequestBeside(estimate, request, limit);
     const basis = measured.basis === 'provider' ? { basis: 'provider' as const, estimateTokens: estimate } : {};
     if (limit === null && !this.admissionPressure) {
       this.lastOrdinaryAdmission = { admitted: true, actualTokens: actual, ...basis };
@@ -8965,10 +9047,13 @@ export class BundleMemoryStrategy implements ContextStrategy {
 
     this.coordinator.pack(); // never cut on an unavailable active generation
 
-    const usableBudget = Math.max(0, budget.maxTokens - budget.reserveForResponse);
+    let usableBudget = Math.max(0, budget.maxTokens - budget.reserveForResponse);
     const allMessages = store.getAll();
     const activeMessages = allMessages.filter((m) => m.sequence >= this.state.anchor);
     const totalTokens = activeMessages.reduce((sum, m) => sum + store.estimateTokens(m), 0);
+    if (!dryRun && totalTokens > usableBudget && this.v1GiveUpSmallBudget(store)) {
+      usableBudget = this.coordinator.getUsableBudgetTokens() ?? usableBudget;
+    }
 
     if (!dryRun) {
       this.lastUsableBudget = usableBudget;

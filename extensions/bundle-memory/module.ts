@@ -17,6 +17,7 @@ import type { ReviewMemory } from './okfy.js';
 import { MemoryToolsModule, type MemoryReads } from './memory-tools.js';
 import { V1_TIMELINE_TOOL_NAME, readV1Timeline } from './timeline-read.js';
 import { V1_HANDOFF_WAKE_EVENT, handoffWakeMessage } from './handoff-wake.js';
+import { CONTEXT_BUDGET_EVENT, CONTEXT_BUDGET_KIND, budgetTooLargeNote } from './own-budget.js';
 import { detectPrivateTailCompactor, type PrivateTailCompactor } from './review-compaction.js';
 /** The AF companion seam, when this AF has it. */
 function privateMainRoundOpenerOf(fw: AgentFramework, agentName: string): { openPrivateMainRound?: PrivateMainRoundOpener } {
@@ -65,6 +66,10 @@ export class BundleMemoryModule implements Module {
   /** The installed packages' fold of a private tail; undefined until asked for. */
   private tailCompactor: PrivateTailCompactor | null | undefined;
   private unsettledEnd: { isSameHold(): boolean } | null = null;
+  /** What the agent is told about its context budget at the next CONTEXT_BUDGET_EVENT, and whether a request was refused as too long meanwhile. */
+  private budgetNotes: string[] = [];
+  private requestTooLong = false;
+  private endTraces: (() => void) | undefined;
 
   constructor(
     private readonly coordinator: BundleMemoryCoordinator,
@@ -205,6 +210,13 @@ export class BundleMemoryModule implements Module {
           return null;
         }
       },
+      getOwnContextBudgetTokens: () => this.ownBudget(agentName),
+      giveUpOwnContextBudget: (note) => {
+        if (!this.resetBudget(agentName)) return false;
+        this.budgetNotes.push(note);
+        this.askBudgetEvent();
+        return true;
+      },
       getConfiguredContextLimitTokens: () => {
         try {
           const agent = fw.getAgent(agentName) ?? fw.getAllAgents?.()?.[0] ?? null;
@@ -240,7 +252,63 @@ export class BundleMemoryModule implements Module {
     return this.framework;
   }
 
+  /** The agent's own context budget where compiles run at it and the recipe has another one; else null. */
+  private ownBudget(agentName: string): number | null {
+    try {
+      const agent = this.framework?.getAgent(agentName);
+      const own = agent?.getRuntimeSettingsOverrides().contextBudgetTokens;
+      return own !== undefined && own === agent!.contextBudgetTokens && own !== this.coordinator.recipeContextTokens ? own : null;
+    } catch {
+      return null;
+    }
+  }
+
+  private resetBudget(agentName: string): boolean {
+    try {
+      this.framework!.resetAgentRuntimeSettings(agentName, ['contextBudgetTokens'], { requester: { via: 'bundle-memory' } });
+      console.warn(`[bundle-memory] ${agentName}'s own context budget is given up for the recipe's, ${this.coordinator.recipeContextTokens}`);
+      return true;
+    } catch (error) {
+      console.error('[bundle-memory] the recipe\'s context budget could not be put back:', error);
+      return false;
+    }
+  }
+
+  private askBudgetEvent(): void {
+    try {
+      this.ctx?.pushEvent({ type: CONTEXT_BUDGET_EVENT } as unknown as ProcessEvent);
+    } catch (error) {
+      console.error('[bundle-memory] the agent could not be told about its context budget:', error);
+    }
+  }
+
+  /** CONTEXT_BUDGET_EVENT: the notes, and, after a request that the provider refused as too long, the recipe's budget again and a new turn. */
+  private settleBudget(): EventResponse {
+    const agentName = this.coordinator.getAgentName();
+    const own = this.ownBudget(agentName);
+    const recipe = this.coordinator.recipeContextTokens;
+    const tooLarge = this.requestTooLong && own !== null && recipe !== undefined && own > recipe && this.resetBudget(agentName);
+    this.requestTooLong = false;
+    if (tooLarge) this.budgetNotes.push(budgetTooLargeNote(own, recipe));
+    const notes = this.budgetNotes.splice(0);
+    if (notes.length === 0) return {};
+    return {
+      addMessages: notes.map((text) => ({ participant: 'user', content: [{ type: 'text' as const, text }],
+        metadata: { system: true, kind: CONTEXT_BUDGET_KIND } })),
+      ...(tooLarge ? { requestInference: [agentName] } : {}),
+    };
+  }
+
   setFramework(framework: AgentFramework): void {
+    if (this.framework !== framework) {
+      this.endTraces?.();
+      this.endTraces = framework.onTrace?.((event) => {
+        const { type, agentName, errorType } = event as { type: string; agentName?: string; errorType?: string };
+        if (type !== 'inference:exhausted' || errorType !== 'context_length' || agentName !== this.coordinator.getAgentName()) return;
+        this.requestTooLong = true;
+        this.askBudgetEvent();
+      });
+    }
     const reads = this.framework === framework ? undefined : this.memoryReads?.();
     this.framework = framework;
     // Added here and not registered with the Host's modules: the tools then stand behind the framework's own, where those of
@@ -280,6 +348,8 @@ export class BundleMemoryModule implements Module {
     this.ctx = null;
     this.framework = null;
     this.unsettledEnd = null;
+    this.endTraces?.();
+    this.endTraces = undefined;
     this.coordinator.bindRuntime('agent', null, {});
     // Resolves only once the Review writer process is confirmed exited.
     await this.coordinator.closeReviewWriter();
@@ -314,6 +384,8 @@ export class BundleMemoryModule implements Module {
   }
 
   async onProcess(event: ProcessEvent, _state: ProcessState): Promise<EventResponse> {
+    // Nothing in the event is read: what there is to do is the module's own.
+    if ((event.type as string) === CONTEXT_BUDGET_EVENT) return this.settleBudget();
     // nativeReview.v1HandoffWake: the one event this module answers. The row is stored and the turn asked
     // for only when the bound strategy says this is the wake it asked for and nobody took it yet, so an
     // event that names another move, comes twice, comes from elsewhere or comes with the option off

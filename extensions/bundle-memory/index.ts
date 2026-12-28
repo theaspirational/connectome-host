@@ -106,6 +106,7 @@ export function register(api: ExtensionApi, rawConfig: Record<string, unknown>):
       'A Memory Review is bounded by its ceiling (nativeReview.reviewCeilingTokens) and folds its older rounds.');
   }
   const coordinator = new BundleMemoryCoordinator(resolved);
+  coordinator.recipeConfig = rawConfig;
 
   // The native Review's rounds run as the host's private provider attempts. A host without them
   // leaves them unbound: no Membrane is then a supported view, and the Review declines before sending.
@@ -113,6 +114,11 @@ export function register(api: ExtensionApi, rawConfig: Record<string, unknown>):
     bindHostPrivateAttempts(api.usePrivateProviderAttempts());
   }
   api.registerRecipeValidator(bundleMemoryRecipeFault);
+  // The operator's config passed this above. The agent's own settings change it too, and the Host asks before it uses one.
+  api.registerRecipeValidator(({ config }) => {
+    refuseRemovedReviewModes(resolveBundleMemoryConfig(config));
+    return undefined;
+  });
   api.registerStoreCheck?.(bundleMemoryStoreCheck(resolved));
   if (resolved.gitPublication) {
     // A conversation that is not here may have written to a bundle of its own.
@@ -170,6 +176,7 @@ export function register(api: ExtensionApi, rawConfig: Record<string, unknown>):
     coordinator.historySearchAvailable = offersHistorySearch(recipe);
     coordinator.reviewRetry = recipe.agent.retry as typeof coordinator.reviewRetry;
     coordinator.recipeContextTokens = recipe.agent.contextBudgetTokens ?? undefined;
+    coordinator.recipeReplyTokens = recipe.agent.maxTokens;
     // The host's own default where the recipe names none (resolveProvider).
     coordinator.provider = recipe.agent.provider ?? 'anthropic';
     const webui = recipe.modules?.webui as { basicAuth?: { username?: unknown } | null } | undefined;

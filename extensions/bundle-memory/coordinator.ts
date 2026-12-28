@@ -205,6 +205,10 @@ export interface BundleRuntimeHooks {
    */
   endHeldTurn?: (reason: string) => boolean;
   getUsableBudgetTokens?: () => number | null;
+  /** The context budget the agent set for itself, where it is in force and is not the recipe's; else null. */
+  getOwnContextBudgetTokens?: () => number | null;
+  /** Put the recipe's context budget in force in place of the agent's own, and tell the agent `note`: true when it is. */
+  giveUpOwnContextBudget?: (note: string) => boolean;
   /** The agent's configured context limit (AF `contextBudgetTokens`), or null when unknown. */
   getConfiguredContextLimitTokens?: () => number | null;
   /**
@@ -279,6 +283,10 @@ export class BundleMemoryCoordinator {
   reviewRetry: MembraneConfig['retry'];
   /** The recipe's agent.contextBudgetTokens (set at tool isolation), for the first start, which has no framework yet to ask. */
   recipeContextTokens?: number;
+  /** The recipe's agent.maxTokens (set at tool isolation), for the same start. */
+  recipeReplyTokens?: number;
+  /** The extension's config as the recipe has it, for the checks of a context budget that the agent sets (own-budget.ts). */
+  recipeConfig?: Record<string, unknown>;
   /**
    * The recipe's provider (set at tool isolation): the route a provider reading belongs to, and which form of a
    * request the wire carries (request-prefix.ts). While unknown, no reading is used.
@@ -545,6 +553,14 @@ export class BundleMemoryCoordinator {
 
   getUsableBudgetTokens(): number | null {
     return this.runtimeHooks.getUsableBudgetTokens?.() ?? null;
+  }
+
+  getOwnContextBudgetTokens(): number | null {
+    return this.runtimeHooks.getOwnContextBudgetTokens?.() ?? null;
+  }
+
+  giveUpOwnContextBudget(note: string): boolean {
+    return this.runtimeHooks.giveUpOwnContextBudget?.(note) === true;
   }
 
   getConfiguredContextLimitTokens(): number | null {

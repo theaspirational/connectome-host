@@ -202,6 +202,17 @@ export function bundleMemoryRecipeFault(ctx: RecipeValidatorContext): string | u
   return undefined;
 }
 
+/** The fault that the recipe's budget would have with `budget` in its place (bundleMemoryRecipeFault), or undefined. */
+export function bundleMemoryBudgetFault(budget: number, maxTokens: number, config: Record<string, unknown>): string | undefined {
+  try {
+    refuseV1StartsOverHold({ budget, maxTokens, config });
+    refuseV1ReviewRoomOverCeiling({ budget, maxTokens, config });
+  } catch (error) {
+    return error instanceof Error ? error.message : String(error);
+  }
+  return undefined;
+}
+
 export const PILOT_ITINERARY_REFUSAL =
   'bundle-memory nativeReview.pilotItinerary needs the Pilot Review itinerary\'s own host transport ' +
   '(its local Gate base, single-use Messages wire and preview), which this host does not have. ' +

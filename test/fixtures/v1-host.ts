@@ -163,15 +163,18 @@ export async function v1Host(opts: V1HostOptions = {}) {
     writeFileSync(join(bundlePath, 'core/standing.md'),
       '---\ntype: Memory\ntitle: Standing context\ndescription: Synthetic core.\n---\nSynthetic core: a fictional test team.\n');
   }
-  const coordinator = new BundleMemoryCoordinator(resolveBundleMemoryConfig({
+  const config = {
     bundlePath, dnaSha256: readDnaManifest(bundlePath).sha256, readBeforeWrite: { enabled: true },
     nativeReview: { enabled: true, ...V1_BACKGROUND, ...(opts.nativeReview ?? {}) },
-  }));
+  };
+  const coordinator = new BundleMemoryCoordinator(resolveBundleMemoryConfig(config));
+  coordinator.recipeConfig = config;
   const provider = opts.wire?.provider ?? 'anthropic';
   const model = opts.wire?.model ?? MODEL;
   coordinator.provider = provider;
   if (opts.maxMessageTokens !== undefined) coordinator.config.maxMessageTokens = opts.maxMessageTokens;
   coordinator.recipeContextTokens = opts.contextBudgetTokens ?? LIMIT_70K;
+  coordinator.recipeReplyTokens = opts.maxTokens ?? replyFor(coordinator.recipeContextTokens);
   const strategy = new BundleMemoryStrategy(coordinator, model, opts.now);
   const review = fakeReviewMemory();
   const recipe = validateRecipe({ name: 'v1-host', agent: { name: AGENT, model, provider, systemPrompt: '', clock: false } });
