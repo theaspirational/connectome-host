@@ -1,0 +1,1 @@
+- Bundle Memory: when a review's plan has several edits that do not match their pages, or several notes over the size limit, the one correction now names all of them. Until now it named the first, so a second one ended the review, and its notes waited for a later try. The log says which page it was.

@@ -458,6 +458,8 @@ const specs: Record<string, ReviewPromptSpec> = {
     vars: ['code', 'why', 'more'],
   },
   ...Object.fromEntries(Object.entries(CORRECTION_WHY).map(([code, text]) => [`corrections.why.${code}`, { text, vars: FACTS }])),
+  // After the last fault that a correction names (MAX_NAMED_FAULTS).
+  'corrections.moreFaults': { text: '{count} more of the same kind', vars: ['count'] },
   // {more} for a page ID the parser refused.
   'corrections.idRule': {
     text: 'Give a page ID exactly as a search result or "shows" of this pass returned it: it starts with notes/ or core/, is ' +

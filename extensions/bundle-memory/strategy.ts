@@ -8016,6 +8016,8 @@ export class BundleMemoryStrategy implements ContextStrategy {
       run = this.runV1Tidy(ctx, pass, gate, owed.trigger).then((outcome) => {
         if (!outcome.ok) {
           const withdrawn = outcome.withdrawn === true || abort.signal.aborted;
+          // Which page, and how: the code alone does not say what to look at.
+          if (outcome.nativeFailureDetail === 'patch-refused' || outcome.nativeFailureDetail === 'note-too-large') console.warn(`[bundle-memory] ${label}: ${outcome.reason}`);
           again(outcome.revalidationCode ?? (withdrawn ? 'withdrawn' : outcome.nativeBudgetStop ? 'round-exceeds-ceiling'
             : outcome.nativeFailureCode ? withStageDetail(outcome.nativeFailureCode, outcome.nativeFailureDetail) : 'pass-failed'), !withdrawn, outcome.figures);
           return outcome;

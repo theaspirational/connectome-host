@@ -298,6 +298,38 @@ describe('"patch": the change of part of a page', () => {
     expect(grown.writes).toEqual([]);
   });
 
+  test('every bad entry and every page over the limit is named in one correction, so that a reply which mends them all is written', async () => {
+    const OTHER = 'notes/room';
+    const scene: Scene = { pages: { [OTHER]: page('Beans come weekly.\nThe room is blue.') } };
+    for (const kind of KINDS.filter((k) => k !== 'context-full')) {
+      const add = (id: string, line: string, more: string): ReturnType<typeof patch> => patch(id, [line, `${line} ${more}`]);
+      const r = await pass(kind, [lookup(PAGE, OTHER),
+        plan(patch(PAGE, ['Tea is at 4.', 'x'], ['on Mondays', 'y']), patch(OTHER, ['The room was blue.', 'z'])),
+        plan(add(PAGE, 'Tea is at four.', 'Or five.'), add(OTHER, 'The room is blue.', 'Or red.'))], scene);
+      const said = why(r.answers[2]!);
+      for (const part of [`patch[0] of ${PAGE}`, `patch[1] of ${PAGE}`, `patch[0] of ${OTHER}`]) expect(said).toContain(part);
+      expect(r.result).toMatchObject({ ok: true });
+      expect(r.writes.map((w) => w.id).sort()).toEqual([PAGE, OTHER].sort());
+
+      // A Gap Review with no timeline record of its own takes no limit of a page.
+      if (kind === 'gap') continue;
+      const long = 'x'.repeat(900);
+      const big = await pass(kind, [lookup(PAGE, OTHER), plan(add(PAGE, 'Tea is at four.', long), add(OTHER, 'The room is blue.', long)),
+        plan(add(PAGE, 'Tea is at four.', 'Or five.'), add(OTHER, 'The room is blue.', 'Or red.'))], { ...scene, maxNoteBytes: 600 });
+      for (const id of [PAGE, OTHER]) expect(why(big.answers[2]!)).toContain(`${id} `);
+      expect(big.writes).toHaveLength(2);
+    }
+  });
+
+  test('a correction names at most twelve faults and counts the rest', () => {
+    const r = patchedPage(PAGE, 'one', Array.from({ length: 15 }, (_, i) => ({ old: `absent ${i}`, new: 'x' })));
+    if (!('refusal' in r)) throw new Error('patched');
+    const said = refusalText(r.refusal);
+    expect(said).toContain('patch[11]');
+    expect(said).not.toContain('patch[12]');
+    expect(said).toContain('3 more of the same kind');
+  });
+
   test('a Gap Review only adds: a patch whose "new" does not hold its "old" is refused, and the same change that keeps it is written', async () => {
     const r = await pass('gap', [lookup(PAGE), plan(patch(PAGE, ['on Tuesdays', 'on Thursdays'])),
       (host) => {

@@ -8,7 +8,7 @@ import { BundleStore } from '../extensions/bundle-memory/bundle-store.js';
 import { noteBytes, okfyAddedBytes } from '../extensions/bundle-memory/note-size.js';
 import { noteSplitFault } from '../extensions/bundle-memory/note-split.js';
 import { compactReviewEvidenceRef } from '../extensions/bundle-memory/review-provenance.js';
-import { oversizedNoteUpdate, planIdleFoldTasks } from '../extensions/bundle-memory/review-runner.js';
+import { oversizedNoteUpdates, planIdleFoldTasks } from '../extensions/bundle-memory/review-runner.js';
 
 const size = (text: string) => Buffer.byteLength(text, 'utf8');
 const ROWS = [{ sourceType: 'chronicle-message' as const, id: 'm1', sequence: 1, timestamp: '2026-12-01T10:00:00Z' }];
@@ -71,11 +71,11 @@ describe('noteBytes', () => {
     const stored = page(GENERATED + OKF_ID + EVIDENCE);
     const limit = size(page());
     const update = (content: string) => [{ path: 'notes/harbor', mode: 'update' as const, content, baseSha256: 'x' }];
-    expect(oversizedNoteUpdate(update(stored), limit)).toBe(-1);
-    expect(oversizedNoteUpdate(update(stored + '!'), limit)).toBe(0);
+    expect(oversizedNoteUpdates(update(stored), limit)).toEqual([]);
+    expect(oversizedNoteUpdates(update(stored + '!'), limit)).toEqual([0]);
     // Over the limit and smaller only for having lost added fields: not a shrink.
-    expect(oversizedNoteUpdate(update(page()), limit - 1, () => noteBytes(stored))).toBe(0);
-    expect(oversizedNoteUpdate(update(page('', BODY.slice(1))), limit - 2, () => noteBytes(stored))).toBe(-1);
+    expect(oversizedNoteUpdates(update(page()), limit - 1, () => noteBytes(stored))).toEqual([0]);
+    expect(oversizedNoteUpdates(update(page('', BODY.slice(1))), limit - 2, () => noteBytes(stored))).toEqual([]);
   });
 
   test('a split that only drops added fields does not get smaller', () => {

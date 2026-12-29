@@ -3395,24 +3395,24 @@ export function reviewTreeAnswer(request: ReadBeforeWriteTreeRequest, listing: R
 }
 
 /**
- * nativeReview.maxNoteBytes: the first notes/ or core/ update of a plan over the limit, as its index; bytes are counted
+ * nativeReview.maxNoteBytes: the notes/ or core/ updates of a plan over the limit, as their indexes; bytes are counted
  * without the fields OKFy adds (note-size.ts). An update of a
  * page that is already over the limit is let through when it makes the page smaller than it is now (`currentBytes`:
  * the page's size as this pass read it whole, counted the same way, or undefined), so a long page can be cut down in steps; one that keeps
  * its size or grows it, and every create, keeps the limit.
  */
-export function oversizedNoteUpdate(
+export function oversizedNoteUpdates(
   updates: readonly ReadBeforeWriteUpdate[],
   maxNoteBytes: number | undefined,
   currentBytes?: (path: string) => number | undefined,
-): number {
-  if (maxNoteBytes === undefined) return -1;
-  return updates.findIndex(({ path, mode, content }) => {
-    if (!(path.startsWith('notes/') || path.startsWith('core/'))) return false;
+): number[] {
+  if (maxNoteBytes === undefined) return [];
+  return updates.flatMap(({ path, mode, content }, index) => {
+    if (!(path.startsWith('notes/') || path.startsWith('core/'))) return [];
     const bytes = noteBytes(content);
-    if (bytes <= maxNoteBytes) return false;
+    if (bytes <= maxNoteBytes) return [];
     const before = mode === 'update' ? currentBytes?.(path) : undefined;
-    return !(before !== undefined && bytes < before);
+    return before !== undefined && bytes < before ? [] : [index];
   });
 }
 
@@ -3584,11 +3584,19 @@ export interface ReviewRefusal {
   more?: string;
   /** What the page holds is itself the fault (a secret, an instruction): its text goes on no other page (leaveOut). */
   unrepeatable?: true;
+  /** The other faults of the same cause in the same reply, so that one correction can mend them all: `key` and `vars` of each. */
+  also?: ReadonlyArray<Pick<ReviewRefusal, 'key' | 'vars'>>;
 }
+
+/** The most faults of one cause that one correction names; the rest is counted. */
+const MAX_NAMED_FAULTS = 12;
 
 /** The Host's one answer to a reply it refused (prompts.corrections.frame): the exact fault, and how the pass goes on. */
 export function refusalText(refusal: ReviewRefusal, p: ReviewPrompts = DEFAULT_REVIEW_PROMPTS): string {
-  const why = refusal.why ?? p.text(`corrections.why.${refusal.key ?? refusal.code}`, refusal.vars);
+  const text = (fault: Pick<ReviewRefusal, 'key' | 'vars'>): string => p.text(`corrections.why.${fault.key ?? refusal.code}`, fault.vars);
+  const also = refusal.also ?? [];
+  const why = [refusal.why ?? text(refusal), ...also.slice(0, MAX_NAMED_FAULTS - 1).map(text),
+    ...(also.length >= MAX_NAMED_FAULTS ? [p.text('corrections.moreFaults', { count: also.length - MAX_NAMED_FAULTS + 1 })] : [])].join('; also, ');
   return p.text('corrections.frame', { code: refusal.code, why, more: refusal.more ? ` ${refusal.more}` : '' });
 }
 
@@ -3618,7 +3626,7 @@ export function writeRefusal(page: string, okfyCode: string, declaredTypes: read
 
 /**
  * The text a `"patch"` makes of a page: each entry's "old" stands in the page exactly once, and no two of them touch.
- * Each is looked up in the page as it was, so their order does not matter.
+ * Each is looked up in the page as it was, so their order does not matter. A refusal names every entry that is not found once.
  */
 export function patchedPage(
   page: string, text: string, patch: NonNullable<ReadBeforeWriteUpdate['patch']>,
@@ -3626,16 +3634,17 @@ export function patchedPage(
   const refused = (key: string, vars: PromptVars): { refusal: ReviewRefusal } =>
     ({ refusal: { code: 'plan-patch-refused', key, vars: { page, ...vars } } });
   const spots: Array<{ index: number; from: number; to: number }> = [];
+  const faults: Array<Pick<ReviewRefusal, 'key' | 'vars'>> = [];
   for (const [index, edit] of patch.entries()) {
     let count = 0;
     let from = -1;
     for (let at = text.indexOf(edit.old); at >= 0; at = text.indexOf(edit.old, at + 1)) {
       if (count++ === 0) from = at;
     }
-    if (count === 0) return refused('plan-patch-absent', { index });
-    if (count > 1) return refused('plan-patch-repeated', { index, count });
-    spots.push({ index, from, to: from + edit.old.length });
+    if (count === 1) spots.push({ index, from, to: from + edit.old.length });
+    else faults.push(count === 0 ? { key: 'plan-patch-absent', vars: { page, index } } : { key: 'plan-patch-repeated', vars: { page, index, count } });
   }
+  if (faults.length > 0) return { refusal: { code: 'plan-patch-refused', ...faults[0]!, ...(faults.length > 1 ? { also: faults.slice(1) } : {}) } };
   spots.sort((a, b) => a.from - b.from);
   let out = '';
   let at = 0;
@@ -3648,6 +3657,10 @@ export function patchedPage(
   const bytes = Buffer.byteLength(out, 'utf8');
   return bytes > MAX_RBW_UPDATE_BYTES ? refused('plan-patch-size', { bytes, limit: MAX_RBW_UPDATE_BYTES }) : { text: out };
 }
+
+/** The faults of a refusal for the log of the Host: the page and the fixed word for each, no text of a page. */
+const faultsNamed = (faults: ReadonlyArray<Pick<ReviewRefusal, 'key' | 'vars'>>): string =>
+  faults.slice(0, MAX_NAMED_FAULTS).map(({ key, vars }) => `${vars?.page} (${key})`).join(', ');
 
 /** The most corrective rounds one pass gets, each for another cause (correctionCause). */
 const MAX_REVIEW_CORRECTIONS = 2;
@@ -4167,7 +4180,9 @@ async function runReadBeforeWriteReview(params: {
     return shown?.exists && !shown.truncated && typeof shown.content === 'string' ? shown.content : undefined;
   };
   // Put the whole page in place of each patch, so that every check of the plan and OKFy itself see the page as it will be.
+  // Every bad patch of the plan is named in one refusal: the same cause is corrected once in a pass.
   const resolvePatches = (updates: readonly ReadBeforeWriteUpdate[]): MemoryReviewFailure | null => {
+    const refusals: ReviewRefusal[] = [];
     for (const update of updates) {
       if (!update.patch) continue;
       const text = patchBase(update.path);
@@ -4180,9 +4195,15 @@ async function runReadBeforeWriteReview(params: {
       }
       const patched = patchedPage(update.path, text, update.patch);
       if ('refusal' in patched) {
-        return scopeRefused('patch-refused', `Memory Review refused the patch of ${update.path} (${patched.refusal.key})`, patched.refusal);
+        refusals.push(patched.refusal);
+        continue;
       }
       update.content = patched.text;
+    }
+    const [first, ...others] = refusals;
+    if (first) {
+      const also = [...(first.also ?? []), ...others.flatMap((refusal) => [refusal, ...(refusal.also ?? [])])];
+      return scopeRefused('patch-refused', `Memory Review refused the patch of ${faultsNamed([first, ...also])}`, { ...first, ...(also.length > 0 ? { also } : {}) });
     }
     return null;
   };
@@ -4960,14 +4981,16 @@ async function runReadBeforeWriteReview(params: {
       (step.deletes?.length ?? 0) + (step.moves?.length ?? 0));
     if (scope) return scopeRefused(scope.detail, scope.reason, { code: 'plan-scope-refused', ...scope.refusal });
     // A page already over the limit may shrink: its size is that of the whole page, as this pass read it or a patch found it.
-    const oversized = oversizedNoteUpdate(updates, maxNoteBytes, (path) => {
+    const oversized = oversizedNoteUpdates(updates, maxNoteBytes, (path) => {
       const before = wholeBefore(updates.find((update) => update.path === path)!);
       return before === undefined ? undefined : noteBytes(before);
     });
-    if (oversized >= 0) {
+    if (oversized.length > 0) {
+      const key = late ? 'plan-gap-note-too-large' : 'plan-note-too-large';
+      const faults = oversized.map((index) => ({ key, vars: { page: updates[index]!.path, bytes: noteBytes(updates[index]!.content), maxNoteBytes: maxNoteBytes! } }));
       return scopeRefused('note-too-large',
-        `Memory Review refused plan: a notes/ or core/ update is over ${maxNoteBytes} bytes and does not shrink its page`,
-        { code: 'plan-note-too-large', ...(late ? { key: 'plan-gap-note-too-large' } : {}), vars: { page: updates[oversized]!.path, bytes: noteBytes(updates[oversized]!.content), maxNoteBytes: maxNoteBytes! } });
+        `Memory Review refused plan: over ${maxNoteBytes} bytes and not shorter than before: ${faults.map(({ vars }) => `${vars.page} (${vars.bytes})`).join(', ')}`,
+        { code: 'plan-note-too-large', ...faults[0]!, ...(faults.length > 1 ? { also: faults.slice(1) } : {}) });
     }
     const dated = pageDateRefused(updates);
     if (dated) return dated;
