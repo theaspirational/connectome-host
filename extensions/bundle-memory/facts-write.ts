@@ -15,6 +15,8 @@ export const MAX_GIVEN_FACTS = 250;
 export const MAX_GIVEN_NAMES = 50;
 /** A page of facts is kept to this many bytes, less where nativeReview.maxNoteBytes is less: a reader gets it whole in one read. */
 export const FACTS_PAGE_BYTES = 8000;
+/** What a page takes before its first row, and one more row. */
+const EMPTY_PAGE_BYTES = 700;
 /** The most faults and open questions one correction names. */
 const MAX_TOLD = 8;
 /** A longer subject, property or basis is an explanation; a longer "other word" is no name. */
@@ -62,11 +64,14 @@ const cellsOf = ({ columns, cell }: Pick<TableRow, 'columns' | 'cell'>): Cells =
 /** What a row that was never true is found by, without its `to`. */
 const identity = (names: FactNames, row: Cells | GivenFact): string =>
   JSON.stringify([names.key(row.subject ?? ''), names.key(row.property ?? ''), nameKey(row.value ?? ''), bare(row.from ?? '')]);
+/** A row and a line without bars and spaces: a line with a bar too many is found by what it says. */
+const plain = (text: string): string => text.replace(/[|\\\s]+/g, '');
 /** Which of the rows on the pages, rows that cannot be read among them, a "remove" takes: with a `to` the one that has it, without one the ordinary row, else the exceptions. */
-function removedBy<T extends { cells: Cells }>(names: FactNames, row: GivenFact, all: readonly T[]): T[] {
+function removedBy<T extends { cells: Cells; line: string }>(names: FactNames, row: GivenFact, all: readonly T[]): T[] {
   const same = all.filter(({ cells }) => identity(names, cells) === identity(names, row));
   const exact = same.filter(({ cells }) => bare(cells.to ?? '') === bare(row.to));
-  return exact.length || row.to ? exact : same;
+  if (exact.length || row.to || same.length) return exact.length || row.to ? exact : same;
+  return all.filter(one => plain(one.line) === plain(FACT_COLUMNS.map(name => row[name]).join('')));
 }
 
 function namesOf(pages: readonly Page[], given: readonly GivenName[]): { names: FactNames; text: string | undefined; before: string | undefined } {
@@ -99,7 +104,7 @@ export interface GivenFaults {
 export function givenFaults(given: GivenFacts, pages: readonly Page[], zone: string): GivenFaults {
   const { names } = namesOf(pages, given.names);
   const own = pages.filter(({ id }) => id !== FACTS_NAMES_PAGE);
-  const all = own.flatMap(({ text }) => tableRows(text, isFactHead).map(row => ({ cells: cellsOf(row) })));
+  const all = own.flatMap(({ text }) => tableRows(text, isFactHead).map(row => ({ cells: cellsOf(row), line: row.line })));
   const unusable: GivenFaults['unusable'] = [];
   const rows: FactRow[] = [];
   const gone = new Set<string>();
@@ -123,9 +128,10 @@ export function givenFaults(given: GivenFacts, pages: readonly Page[], zone: str
   for (const row of rows) {
     if (row.guess) continue;
     const line = lines.get(about(row))!;
-    // As things stood once the day of the row was over, and at the row's own time.
-    for (const moment of new Set([last(row), ...line.filter(({ at }) => at.start <= last(row) && at.end > row.at.start).map(last)])) {
-      const held = holdsAt(line, moment);
+    // As things stood once the day of the row was over, at the row's own time and at the newest one; and without the exceptions, under which the rest goes on.
+    const moments = new Set([last(row), ...line.filter(({ at }) => at.start <= last(row) && at.end > row.at.start).map(last), Math.max(...line.map(last))]);
+    for (const [moment, among] of [...moments].flatMap(one => [[one, line], ...(row.until ? [] : [[one, line.filter(({ until }) => !until)]])] as Array<[number, FactRow[]]>)) {
+      const held = holdsAt(among, moment);
       if (held.kind === 'conflict' && held.rows.includes(row)) open.add([row, ...held.rows.filter(other => nameKey(other.value) !== nameKey(row.value)).slice(0, 3)].map(shown).sort().join(' AND '));
     }
   }
@@ -228,13 +234,17 @@ export function writeFacts(given: GivenFacts, pages: readonly Page[], zone: stri
   const sheets = own.filter(({ id }) => id !== FACTS_NAMES_PAGE).map(({ id, text }) => new Sheet(id, text, true, names));
   const out: FactsWritten = { writes: [], added: 0, known: 0, removed: 0, unusable: 0 };
 
-  for (const row of given.facts.filter(({ remove }) => remove)) {
-    const subject = names.key(row.subject);
-    const found = removedBy(names, row, sheets.flatMap(sheet => sheet.of(subject).map(on => ({ sheet, on, cells: cellsOf(on) }))));
-    for (const sheet of new Set(found.map(({ sheet: one }) => one))) sheet.drop(found.filter(one => one.sheet === sheet).map(({ on }) => on));
-    out.removed += found.length;
+  // Every removal goes by the pages as they were, so that one said twice takes no second row.
+  const gone = new Set<TableRow>();
+  const removals = given.facts.filter(({ remove }) => remove);
+  const present = removals.length ? sheets.flatMap(sheet => sheet.rows.map(on => ({ on, cells: cellsOf(on), line: on.line }))) : [];
+  for (const row of removals) {
+    const found = removedBy(names, row, present);
+    for (const { on } of found) gone.add(on);
     if (!found.length) out.unusable++;
   }
+  out.removed = gone.size;
+  if (gone.size) for (const sheet of sheets) if (sheet.rows.some(row => gone.has(row))) sheet.drop(sheet.rows.filter(row => gone.has(row)));
 
   const same = (row: FactRow): string => JSON.stringify([names.key(row.subject), names.key(row.property), nameKey(row.value), bare(row.from), bare(row.to)]);
   // A row is known by its value and its dates; a guess that is said now is written again.
@@ -247,7 +257,9 @@ export function writeFacts(given: GivenFacts, pages: readonly Page[], zone: stri
     out.unusable++;
     return [];
   }).sort((a, b) => a.at.start - b.at.start);
-  const took: Sheet[] = [];
+  // A page that takes rows from another never gives any away, nor the other way round: so the page that takes can be written first, and no row is ever on no page.
+  const took = new Set<Sheet>();
+  const gave = new Set<Sheet>();
   for (const fact of fresh) {
     const guessed = known.get(same(fact));
     if (guessed === false || (guessed && fact.guess)) { out.known++; continue; }
@@ -264,18 +276,21 @@ export function writeFacts(given: GivenFacts, pages: readonly Page[], zone: stri
     if (home) {
       // The subject goes whole to a page with room, unless it fills most of a page alone, or a person's own columns would be lost: then it goes on there.
       const all = home.of(subject);
-      const whole = home.subjects.size > 1 && all.every(({ columns, tooLong }) => !tooLong && columns.every(name => (FACT_COLUMNS as readonly string[]).includes(name))) &&
-        all.reduce((n, { line: text }) => n + Buffer.byteLength(text), 0) <= limit / 2;
-      const target = settle(whole ? [...all.map(cellsOf), row] : [row], home);
+      const bytes = all.reduce((n, { line: text }) => n + Buffer.byteLength(text), 0);
+      const whole = !took.has(home) && home.subjects.size > 1 && bytes <= Math.min(limit / 2, limit - EMPTY_PAGE_BYTES) && all.every(({ columns, tooLong }) => !tooLong && columns.every(name => (FACT_COLUMNS as readonly string[]).includes(name)));
+      const target = settle(whole ? [...all.map(cellsOf), row] : [row], whole ? sheet => sheet === home || gave.has(sheet) : sheet => sheet === home);
       if (!target) return false;
-      took.push(target);
-      if (whole) home.drop(all);
+      if (whole) {
+        took.add(target);
+        gave.add(home);
+        home.drop(all);
+      }
       return true;
     }
     return settle([row]) !== undefined;
   }
-  function settle(rows: readonly Cells[], not?: Sheet): Sheet | undefined {
-    const roomy = sheets.find(sheet => sheet !== not && sheet.takesMore && sheet.add(rows, limit));
+  function settle(rows: readonly Cells[], not: (sheet: Sheet) => boolean = () => false): Sheet | undefined {
+    const roomy = sheets.find(sheet => !not(sheet) && sheet.takesMore && sheet.add(rows, limit));
     if (roomy) return roomy;
     let n = 1;
     while (sheets.some(({ id }) => id === pageId(n)) || taken(pageId(n))) n++;
@@ -286,7 +301,7 @@ export function writeFacts(given: GivenFacts, pages: readonly Page[], zone: stri
   }
 
   const changed = sheets.filter(({ before, text }) => before !== text);
-  const order = [...new Set([...took.filter(sheet => changed.includes(sheet)), ...changed])];
+  const order = [...new Set([...[...took].filter(sheet => changed.includes(sheet)), ...changed])];
   out.writes = order.map(({ id, text, before }) => ({ id, mode: before === undefined ? 'create' as const : 'update' as const, content: text }));
   if (namesText !== undefined && namesText !== namesBefore) out.writes.unshift({ id: FACTS_NAMES_PAGE, mode: namesBefore === undefined ? 'create' : 'update', content: namesText });
   return out;

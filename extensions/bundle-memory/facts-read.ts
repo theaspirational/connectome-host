@@ -66,9 +66,16 @@ export function heldText(held: Held): string {
 
 /** The rows up to `last` that give its value one after another, the oldest first: ordinary rows, and guesses only where it is one. */
 function sameSince(rows: readonly FactRow[], last: FactRow): FactRow[] {
-  const before = rows.filter(row => !row.until && row.guess === last.guess && row.at.start < last.at.start).sort((a, b) => a.at.start - b.at.start);
+  let before = rows.filter(row => !row.until && row.guess === last.guess && row.at.start < last.at.start);
   const same = [last];
-  while (before.length && nameKey(before.at(-1)!.value) === nameKey(last.value)) same.unshift(before.pop()!);
+  while (before.length) {
+    // The rows of one time together: where they do not all say it, that time was not settled.
+    const start = Math.max(...before.map(({ at }) => at.start));
+    const time = before.filter(({ at }) => at.end > start || at.start === start);
+    if (!time.every(({ value }) => nameKey(value) === nameKey(last.value))) break;
+    same.unshift(...time.sort((a, b) => a.at.start - b.at.start));
+    before = before.filter(row => !time.includes(row));
+  }
   return same;
 }
 
@@ -90,13 +97,15 @@ export function factLine(line: FactLine, at: number): string {
   const beneath = said?.to ? holdsAt(line.rows, said.until!.end) : undefined;
   const back = beneath && ['value', 'set', 'ended'].includes(beneath.kind) && !beneath.rows.some(row => row.to) ? heldText(beneath) : undefined;
   const told = new Set([...held.rows, ...again, ...next, ...(held.laterGuess ? [held.laterGuess] : []), ...(beneath && back !== undefined ? beneath.rows : [])]);
-  const earlier = line.rows.filter(row => !told.has(row));
+  // A guess of what was said since is no value of its own.
+  const earlier = line.rows.filter(row => !told.has(row) && !(row.guess && line.rows.some(other => !other.guess && nameKey(other.value) === nameKey(row.value) && other.at.start === row.at.start)));
+  const laterGuess = held.laterGuess && !held.values.some(value => nameKey(value) === nameKey(held.laterGuess!.value)) ? held.laterGuess : undefined;
   const shown = earlier.slice(-MAX_EARLIER).reverse();
   return [
     `${line.subject} | ${line.property} | ${heldText(held)}${since}`,
     ...(said ? [said.basis] : []),
     ...(back !== undefined ? [`after that again: ${back}`] : []),
-    ...(held.laterGuess ? [`a later guess: ${quoted(held.laterGuess)}`] : []),
+    ...(laterGuess ? [`a later guess: ${quoted(laterGuess)}`] : []),
     ...(next.length ? [`next: ${next.map(row => quoted(row)).join('; ')}`] : []),
     ...(shown.length ? [`before: ${shown.map(quoted).join('; ')}${earlier.length > shown.length ? `; ${earlier.length - shown.length} older` : ''}`] : []),
   ].join(' | ');

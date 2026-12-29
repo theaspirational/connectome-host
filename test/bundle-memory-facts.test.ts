@@ -302,7 +302,7 @@ describe('what the Host writes', () => {
       for (const { text } of pages) expect(Buffer.byteLength(text)).toBeLessThanOrEqual(limit ?? FACTS_PAGE_BYTES);
       const homes = new Map<string, Set<string>>();
       for (const line of lines) for (const r of line.rows) homes.set(line.subject, (homes.get(line.subject) ?? new Set()).add(r.page));
-      if (!limit) expect([...homes.values()].every(({ size }) => size === 1)).toBe(true);
+      if (!limit) expect(Math.max(...[...homes.values()].map(({ size }) => size))).toBeLessThanOrEqual(2);
     }
   });
   test('the page that takes a subject is written before the one that gives it away', () => {
@@ -336,6 +336,10 @@ describe('what the Host writes', () => {
     const removal = give([{ subject: 'A', property: 's', value: 'on', from: 'soon', to: '', basis: 'said', remove: true }]);
     expect(faultsText(givenFaults(removal, wrong, 'UTC'))).toBeNull();
     expect(readFacts(put(wrong, removal).pages, 'UTC').faults).toEqual([]);
+    const barred = [{ id: 'notes/facts/main', text: table('| A | s | a | b | 2026-12-01 | | said |') }];
+    expect(put(barred, give([row('A', 's', 'a | b', '2026-12-01', { basis: 'said', remove: true })])).removed).toBe(1);
+    const twice = row('A', 'c', 'Ihor', '2026-12-24', { remove: true });
+    expect(put(both, give([twice, { ...twice, subject: 'a' }])).removed).toBe(1);
     expect(parseGivenFacts([{ ...row('A', 's', 'on', '2026-12-01'), remove: 'yes' }], null)).toContain('"remove"');
   });
   test('words are kept as the names page reads them, and only so many', () => {
@@ -343,6 +347,40 @@ describe('what the Host writes', () => {
     const once = names([], ['C*', '"see"', ...Array.from({ length: 30 }, (_, i) => `w${i}`)]);
     expect(names(once.pages, ['C*', '"see"']).writes).toEqual([]);
     expect(new FactNames(once.pages[0]!.text).also('lang')).toHaveLength(20);
+  });
+  test('after each write alone no row that was there is gone', () => {
+    let pages: Pages = [];
+    const rowsOf = (all: Pages) => new Set(readFacts(all, 'UTC').lines.flatMap(l => l.rows.map(r => `${r.subject}|${r.property}|${r.value}`)));
+    let n = 0;
+    for (let i = 0; i < 16; i++) {
+      const before = rowsOf(pages);
+      const { writes, pages: after } = put(pages, give(Array.from({ length: 60 }, () => row(`Customer ${(n * 7919) % 120}`, `p${n % 5}`, `value ${n++}`, '2026-12-01'))));
+      const so = new Map(pages.map(({ id, text }) => [id, text]));
+      for (const { id, content } of writes) {
+        so.set(id, content);
+        const now = rowsOf([...so].map(([id, text]) => ({ id, text })));
+        expect([...before].filter(one => !now.has(one))).toEqual([]);
+      }
+      pages = after;
+    }
+    expect(pages.length).toBeGreaterThan(5);
+  });
+  test('what is asked, and what is not, where exceptions and sets meet ordinary values', () => {
+    const asked = (there: GivenFacts['facts'], ...given: GivenFacts['facts']) => givenFaults(give(given), put([], give(there)).pages, 'UTC').open.length;
+    expect(asked([row('A', 's', 'x', '2026-12-01', { to: '2026-12-31' }), row('A', 's', 'b', '2026-12-10')], row('A', 's', 'c', '2026-12-10'))).toBe(1);
+    expect(asked([row('A', 's', '+ EU', '2026-12-01')], row('A', 's', 'PL', '2026-11-01'))).toBe(1);
+    expect(asked([row('A', 's', '+ EU', '2026-12-01')], row('A', 's', 'closed', '2026-12-24', { to: '2027-01-08' }))).toBe(0);
+    expect(asked([row('A', 's', 'b', '2026-12-01')], row('A', 's', 'c', '2026-11-01'), row('A', 's', 'd', '2026-12-05'))).toBe(0);
+    const set = put([], give([row('A', 's', '+ EU', '2026-12-01'), row('A', 's', 'closed', '2026-12-24', { to: '2027-01-08' })])).pages;
+    expect([said(set, 'A', 's', '2026-12-25'), said(set, 'A', 's', '2027-01-09')]).toEqual(['closed', 'EU']);
+  });
+  test('the search tells since when in any order of the rows, and no guess of what was said since', () => {
+    const told = (...rows: string[]) => factLine(readFacts([{ id: 'notes/facts/main', text: table(...rows) }], 'UTC').lines[0]!, at('2026-12-12'));
+    const [on, off, later, guess] = ['| A | s | on | 2026-12-01 | | said |', '| A | s | off | 2026-12-01 | | said |', '| A | s | on | 2026-12-10 | | said |', '| A | s | on | 2026-12-10 | | guess |'];
+    expect(told(on!, off!, later!)).toStartWith('A | s | on since 2026-12-10 | said | before: ');
+    expect(told(off!, on!, later!)).toStartWith('A | s | on since 2026-12-10 | said | before: ');
+    expect(told(on!, guess!)).toBe('A | s | on since 2026-12-01 | said');
+    expect(told(on!, guess!, later!)).toBe('A | s | on since 2026-12-01 | said');
   });
   test('250 rows into sixty full pages take well under a second or two', () => {
     let pages: Pages = [];

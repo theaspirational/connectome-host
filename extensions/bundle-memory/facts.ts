@@ -272,7 +272,10 @@ export function holdsAt(rows: readonly FactRow[], at: number): Held {
     return { kind: 'lapsed', values: distinct(last.map(({ value }) => value)), rows: last, guess: last.every(({ guess }) => guess) };
   }
   const solid = covering.filter(({ guess }) => !guess);
-  const used = solid.length ? solid : covering;
+  const known = solid.length ? solid : covering;
+  // An exception that is a whole value stands over a set as it stands over a value.
+  const over = known.filter(row => row.until);
+  const used = over.length && over.every(row => element(row) === null && !ENDED.has(row.value)) ? over : known;
   const later = solid.length ? latest(covering).find(({ guess, at: { start } }) => guess && start > Math.max(...solid.map(row => row.at.start))) : undefined;
   const next = rows.filter(row => row.noLaterThan && !row.guess && !row.until && row.at.start > at).sort((a, b) => a.at.start - b.at.start)[0];
   const about = (held: Pick<Held, 'kind' | 'values' | 'rows'>): Held => ({

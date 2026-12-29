@@ -124,6 +124,7 @@ const CORRECTION_WHY: Readonly<Record<string, string>> = {
   'record-refused':
     'the memory store refused the timeline record, which the host makes of the texts of your final decision ("summary", ' +
     '"handoff" and any other): {fault}',
+  'facts-refused': 'the memory store refused the rows of "facts" for what one of them says: {fault}. Find that row and say it in other words, or leave it out',
   'write-refused': 'the memory store refused {page}: {fault}. No other update of the plan was sent',
 };
 

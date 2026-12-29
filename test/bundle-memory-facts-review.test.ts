@@ -104,7 +104,7 @@ describe('facts in a Review', () => {
   test('a store that will not take the words of a row says so once, then takes the rest without the facts', async () => {
     const s = scene({ refuse: id => (id === MAIN ? 'E_PROPOSAL_SECRET' : null) });
     const { result, said } = await s.run('context-full', [done({ facts: [THURSDAY] }), done({ facts: [THURSDAY] })]);
-    expect(said[1]).toContain(MAIN);
+    expect(said[1]).toContain('refused the rows of "facts" for what one of them says');
     expect(result.ok).toBe(true);
     expect(s.text(MAIN)).toBeNull();
     expect(s.timeline()).toHaveLength(1);
@@ -115,10 +115,21 @@ describe('facts in a Review', () => {
       const s = scene({ refuse: id => (id === MAIN && left-- > 0 ? code : null) });
       expect([code, (await s.run('context-full', [done({ facts: [THURSDAY] })])).result.ok]).toEqual([code, true]);
       expect(written(s)).toHaveLength(1);
-      const never = scene({ refuse: id => (id === MAIN ? code : null) });
-      expect([code, (await never.run('context-full', [done({ facts: [THURSDAY] })])).result.ok]).toEqual([code, false]);
-      expect([never.text(MAIN), never.timeline().length]).toEqual([null, 0]);
     }
+    const never = scene({ refuse: id => (id === MAIN ? 'E_WRITE_LOCKED' : null) });
+    expect((await never.run('context-full', [done({ facts: [THURSDAY] })])).result.ok).toBe(false);
+    expect([never.text(MAIN), never.timeline().length]).toEqual([null, 0]);
+  });
+  test('a page that a person is changing is let be: the rows go beside it', async () => {
+    const s = scene({ pages: { [MAIN]: page('| subject | property | value | from | to | basis |\n| --- | --- | --- | --- | --- | --- |\n| weekly meeting | day | Monday | 2026-09-01 | | said Ada |') },
+      refuse: id => (id === MAIN ? 'E_WRITE_BASE_MOVED' : null) });
+    expect((await s.run('context-full', [done({ facts: [THURSDAY] })])).result.ok).toBe(true);
+    expect(s.text('notes/facts/page-2')).toContain('| weekly meeting | day | Thursday |');
+  });
+  test('names that the store refuses cost the rows nothing', async () => {
+    const s = scene({ refuse: id => (id === NAMES ? 'E_PROPOSAL_INJECTION' : null) });
+    expect((await s.run('context-full', [done({ facts: [THURSDAY], names })])).result.ok).toBe(true);
+    expect([written(s).length, s.text(NAMES)]).toEqual([1, null]);
   });
   test('a file that is no readable page of facts is never written over', async () => {
     const large = `${'x'.repeat(300_000)}\n`;
@@ -140,7 +151,7 @@ describe('facts in a Review', () => {
     const s = scene();
     const unread = { unread: () => ({ texts: 1, inputs: 0, results: 0 }), saidUnread: true, cutsIn: () => [], unreadIn: () => [], remainingChars: 0, isReadToEnd: () => false } as never;
     expect((await s.run('gap', [done({ facts: [THURSDAY] })], { lateSource: unread })).result.ok).toBe(true);
-    expect(written(s)).toEqual(['| weekly meeting | day | Thursday | 2026-12-16 |  | guess |']);
+    expect(written(s)).toEqual(['| weekly meeting | day | Thursday | 2026-12-16 |  | guess (said Ada) |']);
   });
 
   test('a page near its size is divided within the same commit, under maxNoteBytes', async () => {
