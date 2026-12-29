@@ -281,6 +281,33 @@ prefix in a later request clears the omission notice even if its core is wrong.
 Reloading the DNA manifest can clear only the file notice. These checks describe
 local observations, not provider delivery or inference success.
 
+## The Web UI (`modules.webui`)
+
+Accepted beside Bundle Memory, whole: it is the person's own page over the same
+agent, for somebody who knows what its buttons do. Give it `basicAuth`, with
+the password by `${NAME}` and not written out: a recipe is kept in the data
+directory. Its other settings are the Host's (`docs/webui-deployment.md`).
+
+Kept closed to it, as to the agent: the memory's own tools
+(`/puppet memory--okfy_write` is refused). And one thing is closed to the agent
+because of it: `observers--grant`, which would give a key to read the
+conversation from outside. Write a grant into `observers.json` instead.
+
+What the page does and the memory does not follow, or feels:
+
+- **Suppress** takes messages away before a Review has seen them, and nothing
+  of them gets into the memory.
+- **Rollback** takes the conversation back and leaves the memory as it is. A
+  Review after it finds the changes of `core/` as somebody else's commit and
+  goes on from there.
+- **Settings** can make the conversation larger, and a Review then starts that
+  much later. The page's number outlives a restart and wins over the recipe.
+- **`/quit`** stops the Host, as at the terminal, with exit code 0: a service
+  that restarts only on a failure stays down.
+- **An entry for `memory` in the page's connectors** wins over the recipe's.
+  One that this extension does not take, as with another environment, stops the
+  next start: take it out of `mcpl-servers.json`.
+
 ## Memory Review: outcomes and stops
 
 For a live application verdict, optionally set
@@ -450,8 +477,8 @@ refused credentials or no answer. No answer is not an outcome: run `list`
 again. The shipped browser frontend has no button for this; the client above
 is the supported interaction. The pilot sample recipes do not enable the Web
 UI, so a pilot Host has no operator action until `modules.webui` with
-`basicAuth` is configured (an operator deployment decision); do not edit the
-stored state by hand.
+`basicAuth` is configured (an operator deployment decision, see "The Web UI"
+below); do not edit the stored state by hand.
 
 Results are fixed. Every result is one code of a closed set with that code's
 one sentence (`reconciled`, `binding-mismatch`, `operation-mismatch`,

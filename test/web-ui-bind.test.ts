@@ -101,4 +101,40 @@ describe('WebUiModule bind safety', () => {
     await mod.start({} as ModuleContext);
     await mod.stop();
   });
+
+  test('an address it cannot have leaves the host running without its Web UI, and says why and what to do', async () => {
+    const taken = Bun.serve({ port: 0, hostname: '127.0.0.1', fetch: () => new Response('other') }), port = taken.port!;
+    const said: string[] = [];
+    const log = console.error;
+    console.error = (...args: unknown[]) => { said.push(args.join(' ')); };
+    try {
+      const auth = { username: 'admin', password: 'open-sesame' };
+      const module = new WebUiModule({ port: port, host: '127.0.0.1', basicAuth: auth });
+      await module.start({} as ModuleContext);
+      expect(module.listeningUrl()).toBeNull();
+      expect(said).toEqual([`[webui] cannot listen on http://127.0.0.1:${port}: another program has that port. This host runs without its Web UI. ` +
+        'Free the port, or set another modules.webui.port or host, and restart.']);
+      // What the host does with the module afterwards goes on without a server.
+      module.setApp({} as never);
+      await module.stop();
+      // An address of no interface here (TEST-NET-1).
+      const elsewhere = new WebUiModule({ port: 0, host: '192.0.2.1', basicAuth: auth });
+      await elsewhere.start({} as ModuleContext);
+      expect(elsewhere.listeningUrl()).toBeNull();
+      expect(said[1]).toContain('this computer has no such address now');
+      // The other program still has its port, and once it is free the next start takes it.
+      expect(await (await fetch(`http://127.0.0.1:${port}/`)).text()).toBe('other');
+      await taken.stop(true);
+      await module.start({} as ModuleContext);
+      expect(module.listeningUrl()).toBe(`http://127.0.0.1:${port}`);
+    } finally {
+      console.error = log;
+      await taken.stop(true);
+    }
+  });
+
+  test('a port that is no port still refuses to start', async () => {
+    const module = new WebUiModule({ port: 70000, host: '127.0.0.1' });
+    await expect(module.start({} as ModuleContext)).rejects.toThrow('out of range');
+  });
 });

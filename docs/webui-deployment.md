@@ -38,6 +38,11 @@ loopback (`127.0.0.1`, `localhost` or `[::1]`, with or without a port), and
 refuses a request under any other name with a 403, so a page under another
 name that resolves to `127.0.0.1` is refused.
 
+Where the host can't listen there (another program has the port, the computer
+has no such address now, the name leads nowhere, or the account may not use the
+port), it runs without its Web UI and logs `[webui] cannot listen on ...` with
+the reason. Free the port or change the setting, then restart the host.
+
 Other keys in the `webui` block:
 
 - `allowedOrigins` — Origin allowlist for the `/ws` upgrade. The default

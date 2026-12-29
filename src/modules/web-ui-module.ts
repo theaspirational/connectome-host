@@ -390,6 +390,16 @@ const LOOPBACK_NAMES: ReadonlySet<string> = new Set(['127.0.0.1', '::1', 'localh
 const NOT_LOOPBACK = 'Forbidden: without basicAuth this Web UI answers only loopback\'s own names (127.0.0.1, ' +
   'localhost, [::1]). Set basicAuth to serve it under another name.';
 
+/** What keeps the page from its address without a fault of the host: these leave the host running without it. */
+const CANNOT_LISTEN: ReadonlyMap<string, string> = new Map([
+  ['EADDRINUSE', 'another program has that port'],
+  ['EADDRNOTAVAIL', 'this computer has no such address now'],
+  ['EAFNOSUPPORT', 'this computer has no such address now'],
+  ['ENOTFOUND', 'the name of that host leads nowhere'],
+  ['EACCES', 'this account may not use that port'],
+]);
+const LISTEN_REMEDY = 'Free the port, or set another modules.webui.port or host, and restart.';
+
 const HOST_FORM = /^(\[[0-9a-f:]+\]|[a-z0-9.-]+)(?::\d+)?$/i;
 
 /** `/files/`'s policy, as two policies a browser enforces both of: the first
@@ -563,16 +573,27 @@ export class WebUiModule implements Module {
         console.error(`[webui-observers] closed ${closed} observer connection(s) whose grant is gone, expired or narrowed, and ended ${ended} observer session(s) whose grant is gone, expired or keeps none of their scopes`);
       }
     });
-    state.server = Bun.serve({
-      port,
-      hostname: host,
-      fetch: (req, server) => this.handleHttp(req, server),
-      websocket: {
-        open: (ws) => this.onWsOpen(ws as ServerWebSocket<WsData>),
-        message: (ws, msg) => this.onWsMessage(ws as ServerWebSocket<WsData>, msg),
-        close: (ws) => this.onWsClose(ws as ServerWebSocket<WsData>),
-      },
-    });
+    // Without its page the host still runs: the agent has other ways in, and
+    // whoever could free the port may not be there when it starts.
+    try {
+      state.server = Bun.serve({
+        port,
+        hostname: host,
+        fetch: (req, server) => this.handleHttp(req, server),
+        websocket: {
+          open: (ws) => this.onWsOpen(ws as ServerWebSocket<WsData>),
+          message: (ws, msg) => this.onWsMessage(ws as ServerWebSocket<WsData>, msg),
+          close: (ws) => this.onWsClose(ws as ServerWebSocket<WsData>),
+        },
+      });
+    } catch (err) {
+      const code = (err as { code?: unknown } | null)?.code;
+      const why = typeof code === 'string' ? CANNOT_LISTEN.get(code) : undefined;
+      if (why === undefined) throw err;
+      observers?.stop();
+      console.error(`[webui] cannot listen on ${webUiHttpUrl(host, port)}: ${why}. This host runs without its Web UI. ${LISTEN_REMEDY}`);
+      return;
+    }
     // With port 0 the OS picks the port, and Bun.serve gives it as `.port`,
     // which Bun's types make optional (undefined on a unix socket).
     const boundPort = state.server.port ?? port;
