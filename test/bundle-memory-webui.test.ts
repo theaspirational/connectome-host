@@ -25,7 +25,10 @@ test('the Web UI is accepted, and with it alone the agent may not call observers
   expect(without).toEqual(['memory--okfy_write']);
   expect(isolate({ webui: false }).denyToolsAtDispatch).toEqual(without);
   expect(on.denyToolsAtDispatch).toEqual([...without, 'observers--grant']);
-  expect(isolate({ webui: true }).denyToolsAtDispatch).toContain('observers--grant');
+});
+
+test('a Web UI without a password is refused: every program of this computer could be the person there', () => {
+  for (const webui of [true, {}, { host: '127.0.0.1' }]) expect(() => isolate({ webui })).toThrow('modules.webui needs basicAuth');
 });
 
 test('a module outside the known set is refused as before', () => {

@@ -113,7 +113,7 @@ describe('WebUiModule bind safety', () => {
       await module.start({} as ModuleContext);
       expect(module.listeningUrl()).toBeNull();
       expect(said).toEqual([`[webui] cannot listen on http://127.0.0.1:${port}: another program has that port. This host runs without its Web UI. ` +
-        'Free the port, or set another modules.webui.port or host, and restart.']);
+        'It tries again until it can. Free the port, or set another modules.webui.port or host and restart.']);
       // What the host does with the module afterwards goes on without a server.
       module.setApp({} as never);
       await module.stop();
@@ -130,6 +130,44 @@ describe('WebUiModule bind safety', () => {
     } finally {
       console.error = log;
       await taken.stop(true);
+    }
+  });
+
+  test('a port freed later is taken without a restart, and the page then has the app it was given meanwhile', async () => {
+    const taken = Bun.serve({ port: 0, hostname: '127.0.0.1', fetch: () => new Response('other') }), port = taken.port!;
+    const log = console.error, later = globalThis.setTimeout;
+    const tries: (() => void)[] = [];
+    console.error = () => {};
+    globalThis.setTimeout = ((run: () => void) => { tries.push(run); return { unref() {} }; }) as never;
+    const module = new WebUiModule({ port, host: '127.0.0.1', basicAuth: { username: 'admin', password: 'open-sesame' } });
+    const given: unknown[] = [];
+    const setApp = module.setApp.bind(module);
+    module.setApp = (app) => { given.push(app); if (given.length === 1) setApp(app); };
+    try {
+      await module.start({} as ModuleContext);
+      const app = {} as never;
+      module.setApp(app);
+      tries.shift()!();
+      await Promise.resolve();
+      expect(module.listeningUrl()).toBeNull();
+      expect(tries.length).toBe(1);
+      await taken.stop(true);
+      tries.shift()!();
+      await Promise.resolve();
+      expect(module.listeningUrl()).toBe(`http://127.0.0.1:${port}`);
+      expect(given).toEqual([app, app]);
+      expect(tries).toEqual([]);
+    } finally {
+      globalThis.setTimeout = later;
+      console.error = log;
+      await taken.stop(true);
+    }
+  });
+
+  test('a host with a port, a scheme or a space refuses to start', async () => {
+    for (const host of ['127.0.0.1:7340', 'http://localhost', ' 0.0.0.0', '']) {
+      const module = new WebUiModule({ port: 0, host, basicAuth: { username: 'admin', password: 'open-sesame' } });
+      await expect(module.start({} as ModuleContext)).rejects.toThrow('an address or a host name alone');
     }
   });
 

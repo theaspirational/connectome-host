@@ -284,14 +284,20 @@ local observations, not provider delivery or inference success.
 ## The Web UI (`modules.webui`)
 
 Accepted beside Bundle Memory, whole: it is the person's own page over the same
-agent, for somebody who knows what its buttons do. Give it `basicAuth`, with
-the password by `${NAME}` and not written out: a recipe is kept in the data
-directory. Its other settings are the Host's (`docs/webui-deployment.md`).
+agent, for somebody who knows what its buttons do. It needs `basicAuth`:
+without it every program of this computer, the agent's own connectors included,
+could use the page as you. Give the password by `${NAME}`, not written out: a
+recipe is kept in the data directory. Whoever has it can run programs as the
+Host's account, by an entry in the page's connectors. Its other settings are the Host's (`docs/webui-deployment.md`).
 
 Kept closed to it, as to the agent: the memory's own tools
-(`/puppet memory--okfy_write` is refused). And one thing is closed to the agent
+(`/puppet memory--okfy_write` is refused). And one tool is closed to the agent
 because of it: `observers--grant`, which would give a key to read the
-conversation from outside. Write a grant into `observers.json` instead.
+conversation from outside. Write a grant into `observers.json` instead, with
+`"protected": true`, or the agent can revoke it. This guards against what the
+agent reads and is talked into, not against an agent with a shell or connectors
+of its own: they run as the Host's account and can write that file and read the
+password.
 
 What the page does and the memory does not follow, or feels:
 
@@ -299,14 +305,19 @@ What the page does and the memory does not follow, or feels:
   of them gets into the memory.
 - **Rollback** takes the conversation back and leaves the memory as it is. A
   Review after it finds the changes of `core/` as somebody else's commit and
-  goes on from there.
+  goes on from there. That needs `gitPublication`: without it a rollback past a
+  Review that changed `core/` stops the turns until the core is adopted again
+  (`ownerAdoption`).
 - **Settings** can make the conversation larger, and a Review then starts that
-  much later. The page's number outlives a restart and wins over the recipe.
+  much later. The page's number outlives a restart and wins over the recipe,
+  until the provider refuses a request as too long, or it leaves no room for the
+  messages that wait.
 - **`/quit`** stops the Host, as at the terminal, with exit code 0: a service
   that restarts only on a failure stays down.
-- **An entry for `memory` in the page's connectors** wins over the recipe's.
-  One that this extension does not take, as with another environment, stops the
-  next start: take it out of `mcpl-servers.json`.
+- **An entry in the page's connectors** replaces the one of the recipe with that
+  id, its environment included. One for `memory` stops the next start, and one
+  for another connector can: take it out of `mcpl-servers.json`. An entry under
+  an id that the recipe does not have does nothing.
 
 ## Memory Review: outcomes and stops
 
@@ -478,7 +489,7 @@ again. The shipped browser frontend has no button for this; the client above
 is the supported interaction. The pilot sample recipes do not enable the Web
 UI, so a pilot Host has no operator action until `modules.webui` with
 `basicAuth` is configured (an operator deployment decision, see "The Web UI"
-below); do not edit the stored state by hand.
+above); do not edit the stored state by hand.
 
 Results are fixed. Every result is one code of a closed set with that code's
 one sentence (`reconciled`, `binding-mismatch`, `operation-mismatch`,

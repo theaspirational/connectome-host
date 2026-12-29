@@ -396,9 +396,13 @@ const CANNOT_LISTEN: ReadonlyMap<string, string> = new Map([
   ['EADDRNOTAVAIL', 'this computer has no such address now'],
   ['EAFNOSUPPORT', 'this computer has no such address now'],
   ['ENOTFOUND', 'the name of that host leads nowhere'],
+  ['EAI_AGAIN', 'the name of that host cannot be looked up now'],
   ['EACCES', 'this account may not use that port'],
 ]);
-const LISTEN_REMEDY = 'Free the port, or set another modules.webui.port or host, and restart.';
+const LISTEN_REMEDY = 'It tries again until it can. Free the port, or set another modules.webui.port or host and restart.';
+const LISTEN_AGAIN_MS = 15_000;
+/** An address or a host name: no port, scheme or space. */
+const BIND_HOST = /^(?:[a-z0-9._-]+|\[?[0-9a-f]*:[0-9a-f:]*:[0-9a-f:.]*(?:%[a-z0-9._-]+)?\]?)$/i;
 
 const HOST_FORM = /^(\[[0-9a-f:]+\]|[a-z0-9.-]+)(?::\d+)?$/i;
 
@@ -467,6 +471,8 @@ interface SharedServerState {
 }
 
 let sharedServer: SharedServerState | null = null;
+/** A server that could not listen yet: the next try, and the app it gets once it listens. */
+let waiting: { timer: ReturnType<typeof setTimeout>; app: WebUiAppRef | null; said: string } | null = null;
 
 export function interruptPage(
   agentNames: readonly string[],
@@ -532,6 +538,7 @@ export class WebUiModule implements Module {
 
     const port = this.config.port ?? DEFAULT_PORT;
     const host = this.config.host ?? DEFAULT_HOST;
+    if (!BIND_HOST.test(host)) throw new Error(`modules.webui.host is an address or a host name alone, not ${JSON.stringify(host)}`);
     this.assertCredentials();
     this.assertSafeBind(host);
     this.assertOriginCheck();
@@ -591,9 +598,15 @@ export class WebUiModule implements Module {
       const why = typeof code === 'string' ? CANNOT_LISTEN.get(code) : undefined;
       if (why === undefined) throw err;
       observers?.stop();
-      console.error(`[webui] cannot listen on ${webUiHttpUrl(host, port)}: ${why}. This host runs without its Web UI. ${LISTEN_REMEDY}`);
+      const said = `[webui] cannot listen on ${webUiHttpUrl(host, port)}: ${why}. This host runs without its Web UI. ${LISTEN_REMEDY}`;
+      if (said !== waiting?.said) console.error(said);
+      clearTimeout(waiting?.timer);
+      waiting = { timer: setTimeout(() => void this.listenAgain(), LISTEN_AGAIN_MS), app: waiting?.app ?? null, said };
+      waiting.timer.unref();
       return;
     }
+    clearTimeout(waiting?.timer);
+    waiting = null;
     // With port 0 the OS picks the port, and Bun.serve gives it as `.port`,
     // which Bun's types make optional (undefined on a unix socket).
     const boundPort = state.server.port ?? port;
@@ -620,7 +633,21 @@ export class WebUiModule implements Module {
     console.log(`[webui] listening on ${webUiHttpUrl(host, boundPort)}`);
   }
 
+  /** What kept the page from its address can pass: a port is freed, a VPN's address comes up after the host. */
+  private async listenAgain(): Promise<void> {
+    if (!waiting) return;
+    const { app } = waiting;
+    try {
+      await this.start({} as ModuleContext);
+      if (sharedServer && app) this.setApp(app);
+    } catch (err) {
+      waiting = null;
+      console.error('[webui] gave up listening:', err);
+    }
+  }
+
   async stop(): Promise<void> {
+    if (waiting) waiting.app = null;
     if (!sharedServer) return;
     sharedServer.fleetEventDetacher?.();
     sharedServer.fleetEventDetacher = null;
@@ -647,7 +674,10 @@ export class WebUiModule implements Module {
   }
 
   setApp(app: WebUiAppRef): void {
-    if (!sharedServer) return;
+    if (!sharedServer) {
+      if (waiting) waiting.app = app;
+      return;
+    }
     const ss = sharedServer;
     ss.app = app;
     ss.interrupts = new TurnInterrupts((agentName, reason) => app.framework.abortInference(agentName, reason));
@@ -3747,6 +3777,8 @@ export function __getSharedServerPortForTests(): number | null {
 }
 
 export async function stopWebUiServer(): Promise<void> {
+  clearTimeout(waiting?.timer);
+  waiting = null;
   if (!sharedServer) return;
   try { sharedServer.server.stop(true); } catch { }
   sharedServer.observers?.stop();

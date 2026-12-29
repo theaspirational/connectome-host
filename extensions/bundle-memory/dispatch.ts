@@ -90,6 +90,9 @@ export function isolateMemoryTools(
     if (name === 'workspace') continue;
     if (value !== false && value !== undefined && !SAFE_MODULES.has(name)) refuse('modules.' + name);
   }
+  // On loopback the Host serves the page without a password too: to every program here, the agent's own connectors among them.
+  const page: unknown = recipe.modules?.webui;
+  if (page && !(typeof page === 'object' && (page as { basicAuth?: unknown }).basicAuth)) refuse('modules.webui needs basicAuth');
   if (recipe.conversations || recipe.subconscious || (recipe.codeExecution && recipe.codeExecution.enabled !== false)) {
     refuse('conversations, subconscious readers and codeExecution are incompatible');
   }
@@ -214,7 +217,8 @@ export function isolateMemoryTools(
     // The module's own checks are authoritative: AF exempts unknown public callers
     // and module callers, and its deny list does not inspect input.
     // With the Web UI the Host has observers--grant: a key to read the whole conversation and the memory from outside. What the
-    // agent reads could ask it for one, and nobody would see it given. The person can write a grant into observers.json.
+    // agent reads could ask it for one, and nobody would see it given. The person can write a grant into observers.json. So can
+    // an agent with a shell or connectors of its own, which run as the Host's account: this closes the easy way only.
     denyToolsAtDispatch: [...enabled.filter(name => !ordinaryMemoryTools.has(name)).map(name => 'memory--' + name),
       ...(recipe.modules?.webui ? ['observers--grant'] : [])],
     ...(toolResultDirectory !== undefined ? { toolResultDirectory } : {}),
