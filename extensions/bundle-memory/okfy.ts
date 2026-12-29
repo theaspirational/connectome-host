@@ -857,6 +857,18 @@ export interface ReviewMemory {
   close(): Promise<void>;
 }
 
+/**
+ * How long a call of the Review's private client may take where facts are on, at least. A Review then writes one page for each
+ * subject it met, and OKFy publishes them in one call whose time grows with the pages; so does the recovery of an attempt that
+ * was cut off. With the framework's own minute a long publication was cut, and so was each recovery after it: nothing could be
+ * written any more. 0 (no deadline) and a longer time of the recipe stand.
+ */
+export const FACTS_CALL_DEADLINE_MS = 5 * 60_000;
+
+export const withFactsDeadline = (config: McplServerConfig): McplServerConfig =>
+  config.requestTimeoutMs === 0 || (config.requestTimeoutMs ?? 0) >= FACTS_CALL_DEADLINE_MS
+    ? config : { ...config, requestTimeoutMs: FACTS_CALL_DEADLINE_MS };
+
 /** This client is owned by the review module, never registered in AF's
  * connector registry. It is not reachable by tool name (or a caller claim).
  * The closure only lends the bounded operations of the review runner.

@@ -87,6 +87,8 @@ const MARKS = /[,;:]/;
 /** The names of the memory with those of a decision, and the words each of these adds: no word is taken from another name. */
 function withGiven({ pages }: Facts, given: GivenFacts): { names: MemoryNames; fresh: Array<GivenName & { subject: boolean }> } {
   const names = new MemoryNames(pages, given.facts);
+  // What the names page says already is not said again, whichever of the two its line is taken for.
+  const written = new FactNames(pages.find(({ id }) => id === FACTS_NAMES_PAGE)?.text);
   const fresh: Array<GivenName & { subject: boolean }> = [];
   for (const { name, also } of given.names) {
     const kind = names.kind({ name, also });
@@ -94,7 +96,7 @@ function withGiven({ pages }: Facts, given: GivenFacts): { names: MemoryNames; f
     // The marks that divide a line of the names page mean nothing among the aliases of a subject.
     const line = kind !== 'subject';
     const known = table.also(table.key(name)).length;
-    const words = also.filter((word, i) => !(line && MARKS.test(word)) && word.length <= MAX_NAME_CHARS && table.key(word) !== table.key(name) && table.key(word) === nameKey(word) &&
+    const words = also.filter((word, i) => !(line && MARKS.test(word)) && written.key(word) !== written.key(name) && word.length <= MAX_NAME_CHARS && table.key(word) !== table.key(name) && table.key(word) === nameKey(word) &&
       also.findIndex(other => nameKey(other) === nameKey(word)) === i).slice(0, Math.max(0, MAX_OTHER_NAMES - known));
     if (!words.length || (line && MARKS.test(name)) || name.length > MAX_NAME_CHARS) continue;
     table.add(name, words);
@@ -209,7 +211,7 @@ function withAliases(page: Pick<FactsPage, 'id' | 'text' | 'also'>, words: reado
   const at = own.findIndex(line => /^aliases:/.test(line));
   if (at < 0) own.push('aliases:', ...items(''));
   else {
-    const [, flow, rest] = /^aliases:[ \t]*(\[.*\])?([^#]*)/.exec(own[at]!)!;
+    const [, flow, rest] = /^aliases:(?:[ \t]*(\[.*\]))?([^#]*)/.exec(own[at]!)!;
     let after = at + 1;
     while (after < own.length && /^(?:\s|-(?:\s|$)|$)/.test(own[after]!)) after++;
     if (flow && !rest!.trim()) {
@@ -218,6 +220,9 @@ function withAliases(page: Pick<FactsPage, 'id' | 'text' | 'also'>, words: reado
     } else if (!rest!.trim()) {
       while (after > at + 1 && !own[after - 1]!.trim()) after--;
       own.splice(after, 0, ...items(/^(\s*)-/.exec(own[at + 1] ?? '')?.[1] ?? ''));
+    } else if (!flow && after === at + 1 && page.also.length === 1) {
+      // One word alone, as Obsidian and people write it.
+      own[at] = own[at]!.replace(rest!, () => ` [${[...page.also, ...words].map(word => JSON.stringify(word)).join(', ')}] `).trimEnd();
     } else return null;
   }
   const text = [lines[0]!, ...own, ...lines.slice(frontmatterOf(page.text)!.length + 1)].join('\n');

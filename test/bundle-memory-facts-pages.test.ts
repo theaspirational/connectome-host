@@ -11,6 +11,7 @@ import { askFacts } from '../extensions/bundle-memory/facts-tool.js';
 import { writeFacts, type GivenFact, type GivenName } from '../extensions/bundle-memory/facts-write.js';
 import { MainReads } from '../extensions/bundle-memory/main-reads.js';
 import { factsOnDisk, FactsKept, scopedRead } from '../extensions/bundle-memory/notes-scope.js';
+import { FACTS_CALL_DEADLINE_MS, withFactsDeadline } from '../extensions/bundle-memory/okfy.js';
 import { bySubject, withFactsType } from '../extensions/bundle-memory/scripts/facts-by-subject.js';
 
 type Pages = Array<{ id: string; text: string }>;
@@ -163,12 +164,12 @@ describe('what a person does to the pages', () => {
   test('what a person wrote among the aliases stays as it is; a form that cannot take a word sends it to the names page', () => {
     const withAliases = (block: string) => put([{ id: 'notes/facts/harbor', text: typed('Harbor', `${HEAD}| Harbor | s | a | 2026-09-01 | | said |\n`, block) }], [], [{ name: 'Harbor', also: ['Гавань', 'x: y'] }]);
     for (const [block, wanted] of [['aliases:\n  - 007 # old\n  - 1.50\nowner: Ada\n', 'aliases:\n  - 007 # old\n  - 1.50\n  - Гавань\n  - "x: y"\nowner: Ada\n'],
-      ["aliases: ['a, b', c] # ours\n", "aliases: ['a, b', c, \"Гавань\", \"x: y\"] # ours\n"], ['aliases: []\n', 'aliases: ["Гавань", "x: y"]\n'], ['aliases:\nowner: Ada\n', 'aliases:\n- Гавань\n- "x: y"\nowner: Ada\n']] as const) {
+      ["aliases: ['a, b', c] # ours\n", "aliases: ['a, b', c, \"Гавань\", \"x: y\"] # ours\n"], ['aliases: []\n', 'aliases: ["Гавань", "x: y"]\n'], ['aliases:\nowner: Ada\n', 'aliases:\n- Гавань\n- "x: y"\nowner: Ada\n'], ['aliases: Old # one\n', 'aliases: ["Old", "Гавань", "x: y"] # one\n']] as const) {
       const pages = withAliases(block);
       expect([block, pages.length, pages[0]!.text.includes(wanted)]).toEqual([block, 1, true]);
       expect(now(readFacts(pages, 'UTC'), 'Гавань', 's')).toBe('a');
     }
-    const single = put([{ id: 'notes/facts/harbor', text: typed('Harbor', `${HEAD}| Harbor | s | a | 2026-09-01 | | said |\n`, 'aliases: Old\n') }], [], [{ name: 'Harbor', also: ['Гавань'] }]);
+    const single = put([{ id: 'notes/facts/harbor', text: typed('Harbor', `${HEAD}| Harbor | s | a | 2026-09-01 | | said |\n`, 'aliases: [Old,\n  Older]\n') }], [], [{ name: 'Harbor', also: ['Гавань'] }]);
     expect(ids(single)).toEqual(['harbor', 'names']);
     expect([now(readFacts(single, 'UTC'), 'Гавань', 's'), now(readFacts(single, 'UTC'), 'Old', 's')]).toEqual(['a', 'a']);
   });
@@ -336,4 +337,10 @@ describe('scripts/facts-by-subject.ts', () => {
     expect(readFileSync(join(root, 'meta/extraction-plan.md'), 'utf8')).toContain('types: [Memory, timeline, facts]');
     expect(factsOnDisk(root, new FactsKept('UTC')).lines).toHaveLength(3);
   });
+});
+
+test('with facts a call of the Review\'s own client may take five minutes; a longer time of the recipe, and none, stand', () => {
+  const server = { id: 'memory', command: 'okfy' };
+  expect([undefined, 1000, 0, 900_000].map(ms => withFactsDeadline({ ...server, ...(ms === undefined ? {} : { requestTimeoutMs: ms }) }).requestTimeoutMs))
+    .toEqual([FACTS_CALL_DEADLINE_MS, FACTS_CALL_DEADLINE_MS, 0, 900_000]);
 });

@@ -6,7 +6,7 @@ import { BundleMemoryStrategy } from './strategy.js';
 import { BundleMemoryModule } from './module.js';
 import { isolateMemoryTools, offersHistorySearch } from './dispatch.js';
 import type { MemoryReads } from './memory-tools.js';
-import { openReviewMemory, publicationScratchPath } from './okfy.js';
+import { openReviewMemory, publicationScratchPath, withFactsDeadline } from './okfy.js';
 import { lostConversation } from './publication-link.js';
 import { BundleStore } from './bundle-store.js';
 import { makeSessionBundle, sessionBundlePath, sessionBundles, sessionBundleRefusal } from './session-bundle.js';
@@ -192,8 +192,9 @@ export function register(api: ExtensionApi, rawConfig: Record<string, unknown>):
     coordinator.bindLateReviewRoute(resolveLateReviewRoute(resolved.nativeReview, ctx.providerRoute));
     module = new BundleMemoryModule(coordinator, () => {
       if (!reviewServer) throw new Error('bundle-memory requires a validated tool isolation configuration');
-      if (!resolved.gitPublication) return openReviewMemory(reviewServer);
-      return openReviewMemory(reviewServer, { journal: () => coordinator.publications, scratch: publicationScratchPath(resolved.bundlePath),
+      const server = coordinator.facts ? withFactsDeadline(reviewServer) : reviewServer;
+      if (!resolved.gitPublication) return openReviewMemory(server);
+      return openReviewMemory(server, { journal: () => coordinator.publications, scratch: publicationScratchPath(resolved.bundlePath),
         head: () => coordinator.store.gitHead(),
         ledgerBeforeWrite: async () => await coordinator.ledgerBeforeWrite?.() ?? null });
     }, () => memoryReads && { ...memoryReads, ...(coordinator.facts ? { facts: coordinator.facts } : {}) });
