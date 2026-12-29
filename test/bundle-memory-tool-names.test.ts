@@ -11,11 +11,13 @@ test('a read is called by its name or by the one it had before, and any other na
 });
 
 test("the recipe's lists hold for a renamed tool under both names", () => {
-  // Allowed as before: allowed by the new name too, and nothing that was not named.
+  // Allowed by either name: allowed by both, and nothing that was not named.
   const allowed = { allowedTools: ['memory--okfy_query', 'shell--launch', 'memory--read'] };
   const list = allowed.allowedTools;
   expect(carryRenamedTools(allowed)).toEqual([]);
-  expect(list).toEqual(['memory--okfy_query', 'shell--launch', 'memory--read', 'memory--search']);
+  expect(list).toEqual(['memory--okfy_query', 'shell--launch', 'memory--read', 'memory--search', 'memory--okfy_show']);
+  expect(carryRenamedTools(allowed)).toEqual([]);
+  expect(list).toHaveLength(5);
   const all = { allowedTools: 'all' };
   expect(carryRenamedTools(all)).toEqual([]);
   expect(all).toEqual({ allowedTools: 'all' });
