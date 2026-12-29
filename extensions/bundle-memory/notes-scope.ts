@@ -241,7 +241,7 @@ export function ordinaryTool(tool: Record<string, unknown>, readMain = false, ti
       }, ['text']);
     case 'okfy_overview':
       return describe('List topic notes. Use prefix or depth for a folder tree. ' +
-        'Use prefix notes/timeline to browse timeline records. Continue with offset from next_offset.' + samePages, {
+        'Use prefix notes/timeline to browse timeline records. Continue with offset from next_offset.' + samePages + ' Older rules call it okfy_overview.', {
         listing: { type: 'boolean', enum: [true] }, prefix: { type: 'string', pattern: notePrefix.source },
         depth: integer(1, 8), max_items: integer(1, 200), offset: integer(0, MAX_SCAN_ENTRIES), ...commit,
       });
