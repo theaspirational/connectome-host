@@ -233,18 +233,22 @@ describe('what the Host writes', () => {
     const text = '# F\n\n| from | note | subject | property | value | basis |\n|---|---|---|---|---|---|\n| 2026-12-01 | n | A | s | on | said |\n';
     expect(put([{ id: 'notes/facts/own', text }], give([row('A', 's', 'off', '2026-12-05')])).pages[0]!.text).toContain('| 2026-12-05 |  | A | s | off | said Ada |');
   });
-  test('what is there already, or still holds, is not written again', () => {
+  test('a row that is there is not written again; one that says a value again is, and the search tells since when it holds', () => {
     const start = put([], give([row('A', 's', 'on', '2026-12-01')])).pages;
-    for (const again of [row('A', 's', 'On', '2026-12-01'), row('a', 's', 'on', '2026-12-09'), row('A', 's', 'on', '2026-12-09', { basis: 'guess' })]) {
+    for (const again of [row('A', 's', 'On', '2026-12-01'), row('a', 's', 'on', '2026-12-01', { basis: 'guess' })]) {
       expect(put(start, give([again]))).toMatchObject({ writes: [], known: 1, added: 0 });
     }
     for (const news of [row('A', 's', 'on', '2026-11-01'), row('A', 's', 'on', '2026-12-09', { to: '2026-12-10' }), row('A', 's', '+ x', '2026-12-09')]) expect(put(start, give([news])).added).toBe(1);
     // A guess gives way to what was said, and a value that comes back is a change.
     const guessed = put([], give([row('A', 's', 'on', '2026-12-01', { basis: 'guess' })])).pages;
     expect(said(put(guessed, give([row('A', 's', 'on', '2026-12-03')])).pages, 'A', 's', '2026-12-04')).toBe('on');
-    const back = put(start, give([row('A', 's', 'on', '2026-12-20'), row('A', 's', 'off', '2026-12-10')]));
-    expect(back.added).toBe(2);
-    expect(said(back.pages, 'A', 's', '2026-12-21')).toBe('on');
+    const [again, late] = [row('A', 's', 'on', '2026-12-20'), row('A', 's', 'off', '2026-12-10')];
+    const told = (pages: Pages) => factLine(readFacts(pages, 'UTC').lines[0]!, at('2026-12-21'));
+    expect(told(put(start, give([again])).pages)).toBe('A | s | on since 2026-12-01 | said Ada');
+    // In whatever order the two are told.
+    for (const [first, second] of [[again, late], [late, again]] as const) {
+      expect(told(put(put(start, give([first])).pages, give([second])).pages)).toBe('A | s | on since 2026-12-20 | said Ada | before: off from 2026-12-10; on from 2026-12-01');
+    }
   });
   test('a row that was never true goes, by any of its names; one that cannot be read is left out', () => {
     const start = put([], give([row('A', 's', 'on', '2026-12-01'), row('A', 's', 'off', '2026-12-10')], [{ name: 's', also: ['state'] }])).pages;
@@ -266,7 +270,12 @@ describe('what the Host writes', () => {
     expect(told(row('A', 's', 'z', '2026-12-01', { remove: true }))).toContain('no such row');
     expect(told(row('A', 's', 'off', '2026-12-01'))).toContain('A | s | off | 2026-12-01 AND A | s | on | 2026-12-01');
     expect(told(row('A', 's', 'off', '2026-12-01'), row('A', 's', 'on', '2026-12-01', { remove: true }))).toBeNull();
-    expect(told(row('A', 's', 'off', '2026-12-01T10:00Z'))).toBeNull();
+    // One time beside a day without one settles nothing; both with their times do.
+    expect(told(row('A', 's', 'off', '2026-12-01T10:00Z'))).toContain('two values of one time');
+    expect(told(row('A', 's', 'on', '2026-12-01', { remove: true }), row('A', 's', 'on', '2026-12-01T08:00Z'), row('A', 's', 'off', '2026-12-01T10:00Z'))).toBeNull();
+    expect(told(row('A', 's', '+ x', '2026-12-05'))).toContain('two values of one time');
+    expect(told(row('A', 's', 'off', '2026-12-05'), row('A', 's', 'on', '2026-12-05'))).toContain('two values of one time');
+    expect(told(row('A', 's', 'x', '2026-12-05', { basis: `said ${'x'.repeat(200)}` }))).toContain('its basis is longer than 200');
     expect(told(row('A', 'regions', '+ US', '2026-12-01'), row('A', 'regions', '+ EU', '2026-12-01'))).toBeNull();
     expect(told(row('A', 's', 'off', '2026-12-01', { basis: 'guess' }))).toBeNull();
     expect(told(row('A', 's', 'off', '2026-12-01', { to: '2026-12-02' }))).toBeNull();
@@ -303,4 +312,47 @@ describe('what the Host writes', () => {
     expect(writes.length).toBeGreaterThan(1);
     expect(giver).toBe(writes.length - 1);
   });
+  test('a person\'s own page: nothing goes into an example, an exception goes into no table without a "to", no column is lost', () => {
+    const fenced = `# How to\n\n\`\`\`\n${HEAD}| X | s | on | 2026-01-01 | | said |\n\`\`\`\n`;
+    for (const text of [fenced, `# Open\n\`\`\`\n${HEAD}`]) {
+      const { pages } = put([{ id: 'notes/facts/how-to', text }], give([row('A', 's', 'on', '2026-12-01')]));
+      expect(pages[0]!.text).toBe(text);
+      expect(said(pages, 'A', 's', '2026-12-02')).toBe('on');
+    }
+    const five = '| subject | property | value | from | basis |\n| --- | --- | --- | --- | --- |\n| A | contact | Marta | 2026-12-01 | said |\n';
+    const { pages } = put([{ id: 'notes/facts/five', text: five }], give([row('A', 'contact', 'Ihor', '2026-12-24', { to: '2027-01-08' })]));
+    expect([said(pages, 'A', 'contact', '2027-01-01'), said(pages, 'A', 'contact', '2027-02-01')]).toEqual(['Ihor', 'Marta']);
+    const noted = `| subject | property | value | from | to | basis | note |\n| --- | --- | --- | --- | --- | --- | --- |\n| A | s | on | 2026-12-01 | | said | keep |\n${'| B | s | on | 2026-12-01 | | said | b |\n'.repeat(5)}`;
+    const divided = put([{ id: 'notes/facts/noted', text: noted }], give([row('A', 's', 'off', '2026-12-05')]), Buffer.byteLength(noted) + 5);
+    expect(divided.pages[0]!.text).toBe(noted);
+    expect(said(divided.pages, 'A', 's', '2026-12-06')).toBe('off');
+  });
+  test('"remove" takes the row it names: by its "to", and one that cannot be read too', () => {
+    const both = put([], give([row('A', 'c', 'Ihor', '2026-12-24', { to: '2027-01-08' }), row('A', 'c', 'Ihor', '2026-12-24'), row('A', 'c', 'Marta', '2026-12-01')])).pages;
+    const gone = (more: object) => put(both, give([row('A', 'c', 'Ihor', '2026-12-24', { remove: true, ...more })]));
+    expect([gone({ to: '2027-01-08' }).removed, said(gone({ to: '2027-01-08' }).pages, 'A', 'c', '2027-02-01')]).toEqual([1, 'Ihor']);
+    expect([gone({}).removed, said(gone({}).pages, 'A', 'c', '2027-02-01'), said(gone({}).pages, 'A', 'c', '2027-01-01')]).toEqual([1, 'Marta', 'Ihor']);
+    const wrong = [{ id: 'notes/facts/main', text: table('| A | s | on | soon | | said |') }];
+    const removal = give([{ subject: 'A', property: 's', value: 'on', from: 'soon', to: '', basis: 'said', remove: true }]);
+    expect(faultsText(givenFaults(removal, wrong, 'UTC'))).toBeNull();
+    expect(readFacts(put(wrong, removal).pages, 'UTC').faults).toEqual([]);
+    expect(parseGivenFacts([{ ...row('A', 's', 'on', '2026-12-01'), remove: 'yes' }], null)).toContain('"remove"');
+  });
+  test('words are kept as the names page reads them, and only so many', () => {
+    const names = (pages: Pages, also: string[]) => put(pages, give([], [{ name: 'lang', also }].map(entry => (parseGivenFacts(null, [entry]) as GivenFacts).names[0]!)));
+    const once = names([], ['C*', '"see"', ...Array.from({ length: 30 }, (_, i) => `w${i}`)]);
+    expect(names(once.pages, ['C*', '"see"']).writes).toEqual([]);
+    expect(new FactNames(once.pages[0]!.text).also('lang')).toHaveLength(20);
+  });
+  test('250 rows into sixty full pages take well under a second or two', () => {
+    let pages: Pages = [];
+    for (let i = 0; i < 24; i++) pages = put(pages, give(Array.from({ length: 250 }, (_, n) => row(`Customer ${(i * 250 + n) % 1500}`, `property ${n % 7}`, `value ${i}-${n} of a usual length`, '2026-12-01', { from: `2026-${String(1 + i % 12).padStart(2, '0')}-10` })))).pages;
+    expect(pages.length).toBeGreaterThan(50);
+    const more = give(Array.from({ length: 250 }, (_, n) => row(`Customer ${n * 5}`, 'property 1', `new ${n}`, '2026-12-20')));
+    const from = performance.now();
+    givenFaults(more, pages, 'UTC');
+    put(pages, more);
+    expect(performance.now() - from).toBeLessThan(2500);
+    console.log('250 rows, ms:', Math.round(performance.now() - from), 'pages', pages.length);
+  }, 60_000);
 });

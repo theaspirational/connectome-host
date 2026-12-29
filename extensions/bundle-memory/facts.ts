@@ -194,6 +194,9 @@ export function factRow(cell: (name: string) => string, tooLong: boolean, page: 
 export const nameKey = (name: string): string =>
   name.normalize('NFC').toLowerCase().replace(/['’‘ʼʻ`´]/g, 'ʼ').replace(/\s+/g, ' ').trim();
 
+/** A name as the names page is read: without the quotes or marks around it. */
+export const bareName = (word: string): string => word.trim().replace(/^["'«“„`*]+|["'»”“`*]+$/g, '').trim();
+
 /** The names page: `- status: state, статус` says that the last two mean the first. */
 export class FactNames {
   private readonly canonical = new Map<string, string>();
@@ -203,7 +206,7 @@ export class FactNames {
     for (const line of text.split(/\r?\n/)) {
       const m = /^\s*[-*]\s+(.+?)\s*:\s+(.+)$/.exec(line);
       if (!m) continue;
-      const [name, ...also] = [m[1]!, ...m[2]!.split(/[,;]/)].map(word => word.trim().replace(/^["'«“„`*]+|["'»”“`*]+$/g, '').trim());
+      const [name, ...also] = [m[1]!, ...m[2]!.split(/[,;]/)].map(bareName);
       for (const other of also) {
         // The first line that names a word keeps it, and no name may lead round to itself.
         if (!other || !name || this.canonical.has(nameKey(other)) || this.key(name) === nameKey(other)) continue;

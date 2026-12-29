@@ -579,7 +579,7 @@ describe('facts', () => {
 
   test('a page of facts is on no task list, however large or old', async () => {
     const rows = Array.from({ length: 120 }, (_, i) => `| S${i} | day | value ${i} ${'x'.repeat(40)} | 2026-09-01 | | said Ada |`);
-    const { h } = await conversation([[FACTS, page('Facts', table(...rows), 'expires_at: 2020-01-01\n')]], { maxNoteBytes: 4096 }, { facts: true });
+    const { h } = await conversation([[FACTS, page('Facts', table(...rows), 'expires: 2020-01-01\n')]], { maxNoteBytes: 4096 }, { facts: true });
     h.adapter.replies.push(recorded(), ...tidying(h));
     await h.tick();
     expect(steps(h)).toEqual([1, 2, 2]);

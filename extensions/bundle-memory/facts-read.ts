@@ -4,7 +4,7 @@
  */
 import { askedForms, sameWord, wordForms } from './fact-words.js';
 import {
-  dayOf, holdsAt, isFactsPage, readFacts, FACTS_PREFIX, type FactLine, type FactRow, type Facts, type Held,
+  dayOf, holdsAt, isFactsPage, nameKey, readFacts, FACTS_PREFIX, type FactLine, type FactRow, type Facts, type Held,
 } from './facts.js';
 
 /** The `facts` option as the Host runs it. */
@@ -64,6 +64,14 @@ export function heldText(held: Held): string {
   return held.guess ? `a guess: ${text}` : text;
 }
 
+/** The rows up to `last` that give its value one after another, the oldest first: ordinary rows, and guesses only where it is one. */
+function sameSince(rows: readonly FactRow[], last: FactRow): FactRow[] {
+  const before = rows.filter(row => !row.until && row.guess === last.guess && row.at.start < last.at.start).sort((a, b) => a.at.start - b.at.start);
+  const same = [last];
+  while (before.length && nameKey(before.at(-1)!.value) === nameKey(last.value)) same.unshift(before.pop()!);
+  return same;
+}
+
 /** One fact in one line: what holds at `at`, since when, who said so, what comes next and what was before. */
 export function factLine(line: FactLine, at: number): string {
   const held = holdsAt(line.rows, at);
@@ -74,12 +82,14 @@ export function factLine(line: FactLine, at: number): string {
       `changes: ${changes.map(quoted).join('; ')}${line.rows.length > changes.length ? `; ${line.rows.length - changes.length} older` : ''}`].join(' | ');
   }
   const said = held.kind === 'conflict' || held.kind === 'unknown' ? undefined : held.rows.at(-1)!;
-  const since = said && held.kind !== 'lapsed' ? ` since ${said.from}${said.to ? `, until ${said.to}` : ''}` : '';
+  // A value that later rows only say again holds since the first of them.
+  const again = said && held.kind === 'value' && !said.to ? sameSince(line.rows, said) : [];
+  const since = said && held.kind !== 'lapsed' ? ` since ${(again[0] ?? said).from}${said.to ? `, until ${said.to}` : ''}` : '';
   const next = line.rows.filter(row => row.at.start > at);
   // Under an exception the ordinary value is what holds again after it.
   const beneath = said?.to ? holdsAt(line.rows, said.until!.end) : undefined;
   const back = beneath && ['value', 'set', 'ended'].includes(beneath.kind) && !beneath.rows.some(row => row.to) ? heldText(beneath) : undefined;
-  const told = new Set([...held.rows, ...next, ...(held.laterGuess ? [held.laterGuess] : []), ...(beneath && back !== undefined ? beneath.rows : [])]);
+  const told = new Set([...held.rows, ...again, ...next, ...(held.laterGuess ? [held.laterGuess] : []), ...(beneath && back !== undefined ? beneath.rows : [])]);
   const earlier = line.rows.filter(row => !told.has(row));
   const shown = earlier.slice(-MAX_EARLIER).reverse();
   return [

@@ -609,7 +609,7 @@ const specs: Record<string, ReviewPromptSpec> = {
       'A fact is one short value of one property of one subject that a later event will replace, or that someone may ask about by date: a contact, an owner, a plan, ' +
       'a limit, a status. Leave out what a connected system answers itself. Why, how and under what conditions belongs on topic pages.\n' +
       '- One row for each value and each change, an old one told late too. Never repeat a row that only says that a value still holds.\n' +
-      '- "from": when it became so, not when it was told: 2026-12-10, a day in {timeZone}. Two changes on one day: also the time, 2026-12-10T14:00+02:00. ' +
+      '- "from": when it became so, not when it was told: 2026-12-10, a day in {timeZone}. Two changes on one day: both with the time, 2026-12-10T14:00+02:00. ' +
       '≤2026-12-10 when you know only that it was so by then.\n' +
       '- "to": only for a temporary exception, its last day; after it the ordinary row holds again. Otherwise leave it out.\n' +
       '- "value": — when it ended and nothing took its place, ? when it changed and nobody said to what, "+ US" and "- US" to add and remove one of several.\n' +
@@ -630,12 +630,13 @@ const specs: Record<string, ReviewPromptSpec> = {
   },
   factsNone: { text: 'This memory has no facts yet: give also the values that the topic pages of this pass hold.' },
   factsOpen: {
-    text: 'Facts with two values of one time. Settle each from the records: the later one with its time of day, a wrong one with "remove", two things under two names. ' +
+    text: 'Facts with two values of one time. Settle each from the records: "remove" a wrong one; of two on one day "remove" the row without a time and give each with its time; ' +
+      'two things take two names. ' +
       'Leave what the records do not settle:\n{rows}',
     vars: ['rows'],
   },
   factsFaults: {
-    text: 'Table rows under notes/facts/ that cannot be read as facts. Give the right row for each that still says something:\n{rows}',
+    text: 'Table rows under notes/facts/ that cannot be read as facts. Give each again as it stands with "remove": true, and the right row for one that still says something:\n{rows}',
     vars: ['rows'],
   },
   'gap.facts': { text: 'Give every fact of this stretch. The rows are dated, so an old value never takes the place of a later one; "remove" nothing.' },

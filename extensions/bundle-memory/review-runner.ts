@@ -1,3 +1,5 @@
+import { lstatSync } from 'node:fs';
+import { join } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import { randomUUID } from 'node:crypto';
 import {
@@ -2512,7 +2514,7 @@ export async function applyConfirmedReviewWrites(params: {
       }
       lastConfirmed = confirmed;
       // A fold marks a timeline page; the note the next generation names stays the last topic page written.
-      if (write.path.startsWith('notes/') && write.mode !== 'fold' && !isFactsPage(write.path)) lastNote = { id: write.path, sha256: confirmed.sha256 };
+      if (write.path.startsWith('notes/') && write.mode !== 'fold' && !(coordinator.facts && isFactsPage(write.path))) lastNote = { id: write.path, sha256: confirmed.sha256 };
     } catch (err) {
       if (err instanceof OkfyWriteRefusedError) {
         op.status = 'refused';
@@ -2846,7 +2848,7 @@ async function publishReviewPlan(params: Parameters<typeof applyConfirmedReviewW
   const count = (mode: ConfirmedReviewWrite['mode'], root: 'core/' | 'notes/') => published.filter(w => w.mode === mode && w.path.startsWith(root)).length;
   const [notesDeleted, notesMoved, timelineFolded] = [count('delete', 'notes/'), count('move', 'notes/'), count('fold', 'notes/')];
   // A fold marks a timeline page, and a page that was deleted or moved afterwards is not there.
-  const lastNote = published.filter(w => (w.mode === 'create' || w.mode === 'update') && w.path.startsWith('notes/') && !isFactsPage(w.path) &&
+  const lastNote = published.filter(w => (w.mode === 'create' || w.mode === 'update') && w.path.startsWith('notes/') && !(params.coordinator.facts && isFactsPage(w.path)) &&
     plan!.version(w.path) !== 'absent').at(-1)?.path;
   return {
     ...done,
@@ -4246,7 +4248,8 @@ async function runReadBeforeWriteReview(params: {
   // answer to the Host's text (refusalText). A cause refused a second time ends the pass: nothing after it is
   // corrected, also not for another cause.
   let causeRepeated = false;
-  const correctionLeft = (): boolean => !causeRepeated && progress.corrections.length < MAX_REVIEW_CORRECTIONS;
+  // The question about the rows of a decision is asked once and takes nothing from the corrections of the rest.
+  const correctionLeft = (): boolean => !causeRepeated && progress.corrections.filter((code) => code !== 'plan-fact-row').length < MAX_REVIEW_CORRECTIONS;
   // Asked only about a refusal that stands, since a repeat is remembered. True: the pass goes on with the correction.
   const correct = (refusal: ReviewRefusal | undefined, refusedReply: string | null): boolean => {
     if (!refusal || !(native ? !native.pilotItinerary : late)) return false;
@@ -4753,9 +4756,12 @@ async function runReadBeforeWriteReview(params: {
   const factsWrites = (given: GivenFacts | undefined): ConfirmedReviewWrite[] => {
     const { facts } = coordinator;
     if (!facts || !given) return [];
-    const { writes, added, known, removed, unusable } = writeFacts(given, factsPagesOnDisk(coordinator.config.bundlePath), facts.timeZone, coordinator.config.nativeReview.maxNoteBytes);
+    const root = coordinator.config.bundlePath;
+    const pages = new Map(factsPagesOnDisk(root).map(({ id, text }) => [id, text]));
+    const { writes, added, known, removed, unusable } = writeFacts(given, [...pages].map(([id, text]) => ({ id, text })), facts.timeZone,
+      coordinator.config.nativeReview.maxNoteBytes, (id) => lstatSync(join(root, `${id}.md`), { throwIfNoEntry: false }) !== undefined);
     console.log(`[bundle-memory] facts: ${added} added, ${known} known already, ${removed} removed, ${unusable} left out; ${writes.length} pages`);
-    return writes.map(({ id, mode, content }) => ({ path: id, mode, content, base: coordinator.store.conceptFileDigest(id) }));
+    return writes.map(({ id, mode, content }) => ({ path: id, mode, content, base: mode === 'create' ? 'absent' : digest(pages.get(id)!) }));
   };
 
   // Page structure of an ordinary or idle plan (notes-structure.ts): a notes/ create that continues another page
@@ -5279,6 +5285,7 @@ async function runReadBeforeWriteReview(params: {
     const plan = step.action === 'plan' ? step : undefined;
     let page = ownPage;
     let again = true;
+    let factsAgain = true;
     for (;;) {
       const refusal: { value?: ZeroEffectWriteRefusal } = {};
       const applied = await executePlan(plan?.updates ?? [], refusal, page, plan?.deletes ?? [], plan?.moves ?? [], plan?.folded ?? [], step.given);
@@ -5302,7 +5309,12 @@ async function runReadBeforeWriteReview(params: {
           continue;
         }
       }
-      if (step.given && refusal.value && isFactsPage(refusal.value.conceptId)) {
+      if (step.given && refusal.value && isFactsPage(refusal.value.conceptId) && !refusal.value.timelineLanded && !refusedForItsText(refusal.value) && factsAgain) {
+        // Nothing against the rows: the Host makes the pages again from what is there now.
+        factsAgain = false;
+        continue;
+      }
+      if (step.given && refusal.value && isFactsPage(refusal.value.conceptId) && refusedForItsText(refusal.value)) {
         // The store does not take the words of a row: the rest of the decision is written without its facts.
         console.warn(`[bundle-memory] the memory store refused the facts of a Review (${okfyRefusalDetail(refusal.value.okfyCode)}); the rest is written without them`);
         delete step.given;
@@ -5693,6 +5705,10 @@ async function runReadBeforeWriteReview(params: {
     }
 
     if (step.action !== 'lookup' && step.given) {
+      if (options.lateSource && Object.values(options.lateSource.unread()).some((parts) => parts > 0)) {
+        // gap-review-5: what a late pass says beside parts it did not read rests on no row it can show, so it never covers what was said.
+        for (const fact of step.given.facts) fact.basis = 'guess';
+      }
       const fault = factsToMend(step.given);
       if (fault !== null && correct({ code: 'plan-fact-row', vars: { fault } }, responseText)) continue rounds;
     }
