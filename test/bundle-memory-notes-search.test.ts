@@ -108,6 +108,40 @@ describe.skipIf(!OKFY_PYTHON)('ordinary okfy_query: timeline records and large b
     });
   });
 
+  test('from and to keep the records whose stretch reaches into the period, by the days memory--timeline reads', async () => {
+    const at = (from: string, to: string) => `---\ntype: timeline\nperiod_start: ${from}\nperiod_end: ${to}\n---\n\nThe invoice came up.`;
+    const root = bundle({
+      'notes/invoices.md': 'The invoice is due on the first.',
+      'notes/timeline/before.md': at('2026-12-14T09:00:00Z', '2026-12-14T23:59:59Z'),
+      'notes/timeline/across.md': at('2026-12-14T22:00:00Z', '2026-12-15T00:00:00Z'),
+      'notes/timeline/within.md': at('2026-12-16T09:00:00Z', '2026-12-16T10:00:00Z'),
+      'notes/timeline/late.md': at('2026-12-16T23:59:59Z', '2026-12-17T01:00:00Z'),
+      'notes/timeline/after.md': at('2026-12-17T00:00:00Z', '2026-12-17T10:00:00Z'),
+      'notes/timeline/undated.md': '---\ntype: timeline\n---\n\nThe invoice came up.',
+    });
+    const found = async (input: Record<string, unknown>) => {
+      const answer = await query(root, { text: 'invoice', ...input });
+      return answer.results.map(({ id }) => id.split('/').at(-1)).sort();
+    };
+    expect(await found({ from: '2026-12-15', to: '2026-12-16' })).toEqual(['across', 'late', 'within']);
+    expect(await found({ from: '2026-12-15', to: '2026-12-16', type: 'timeline' })).toEqual(['across', 'late', 'within']);
+    expect(await found({ from: '2026-12-17' })).toEqual(['after', 'late']);
+    expect(await found({ to: '2026-12-14' })).toEqual(['across', 'before']);
+    expect(await found({ from: '2026-12-16T11:00:00+02:00', to: '2026-12-16T09:30:00Z' })).toEqual(['within']);
+    // Left empty: the search without dates.
+    expect(await found({ from: '', to: null })).toEqual(['invoices']);
+    const none = await query(root, { text: 'invoice', from: '2026-11-01', to: '2026-11-30' });
+    expect(none).toMatchObject({ results: [], type: 'timeline', from: '2026-11-01T00:00:00.000Z', to: '2026-11-30T23:59:59.999Z' });
+    expect(none.notice).toContain('only the ones whose stretch of conversation reaches into the period asked for');
+    // The agent's own timeline takes the same days for the same period.
+    const entry = (ordinal: number, fromAt: string, throughAt: string) => ({ version: 1, ordinal, kind: 'credited', fromSequence: ordinal, throughSequence: ordinal,
+      fromAt, throughAt, rows: 1, recordedAt: throughAt, summary: 'x', handoff: 'x', writes: [] }) as unknown as V1TimelineEntry;
+    const read = readV1Timeline({ paused: null, entries: [entry(1, '2026-12-14T09:00:00Z', '2026-12-14T23:59:59Z'), entry(2, '2026-12-14T22:00:00Z', '2026-12-15T00:00:00Z'),
+      entry(3, '2026-12-16T09:00:00Z', '2026-12-16T10:00:00Z'), entry(4, '2026-12-16T23:59:59Z', '2026-12-17T01:00:00Z'), entry(5, '2026-12-17T00:00:00Z', '2026-12-17T10:00:00Z')] },
+    { from: '2026-12-15', to: '2026-12-16' });
+    expect(read.ok && [...read.text.matchAll(/^\[h(\d)\]/gm)].map(match => match[1])).toEqual(['2', '3', '4']);
+  });
+
   test('more than 2000 pages: one search reads them all, the list and the tree answer; nothing is refused', async () => {
     const files: Record<string, string> = {};
     for (let i = 0; i < 2500; i++) files[`notes/n/p${String(i).padStart(4, '0')}.md`] = i === 2400 ? 'needle here' : `page ${i}`;
@@ -244,9 +278,9 @@ describe.skipIf(!OKFY_PYTHON)('ordinary okfy_query: ranking', () => {
     expect(await search(true)).toContain('has no record and does not show here; memory--timeline names those that were passed over. The newest conversation has none until its next Review.');
     expect(await search(false)).toEndWith('has no record and does not show here. The newest conversation has none until its next Review.');
     const describe = (timelineTool: boolean) => (ordinaryTool({ name: 'okfy_query' }, true, timelineTool) as { description: string }).description;
-    expect(describe(true)).toContain('For what happened in a period you know, use memory--timeline.');
+    expect(describe(true)).toContain('For all that happened in a period you know, use memory--timeline.');
     expect(describe(false)).not.toContain('memory--timeline');
-    expect(V1_TIMELINE_TOOL.description).toContain('use memory--okfy_query with type "timeline"');
+    expect(V1_TIMELINE_TOOL.description).toContain('use memory--search with type "timeline"');
   });
 
   test('more than 8 MiB of pages is one search with one ranking', async () => {
@@ -518,6 +552,32 @@ test.skipIf(!OKFY_PYTHON)('a day is found through type "timeline", its unreviewe
 
 describe('ordinary okfy_query: OKFy', () => {
   const search = (answer: Record<string, unknown>) => scopedSearch(bundle({ 'notes/a.md': 'x' }), { text: 'x' }, async () => answer);
+
+  test('from and to go to OKFy as the instants they mean, over the timeline records alone; empty ones are none', async () => {
+    const root = bundle({ 'notes/a.md': 'invoice' });
+    const asked = async (input: object) => {
+      let sent: Record<string, unknown> = {};
+      const answer = await scopedSearch(root, { text: 'invoice', ...input }, async (query) => { sent = query; return { results: [], prefix: query.prefix }; });
+      return [sent.prefix, sent.period_from, sent.period_to, (answer as { type?: string }).type];
+    };
+    expect(await asked({ from: '2026-12-16', to: '2026-12-16' })).toEqual(['notes/timeline/', '2026-12-16T00:00:00.000Z', '2026-12-16T23:59:59.999Z', 'timeline']);
+    expect(await asked({ type: 'timeline', from: '2026-12-16T09:00+02:00' })).toEqual(['notes/timeline/', '2026-12-16T07:00:00.000Z', undefined, 'timeline']);
+    expect(await asked({ from: '', to: null })).toEqual(['notes/', undefined, undefined, undefined]);
+  });
+
+  test('dates that do not exist or stand the wrong way round are refused before OKFy is asked', async () => {
+    const root = bundle({ 'notes/a.md': 'invoice' });
+    for (const [input, why] of [
+      [{ from: '2026-02-30' }, '"from" is not a date that exists'],
+      [{ to: 'yesterday' }, '"to" must be an ISO 8601 date'],
+      [{ from: '0900-01-01' }, '"from" is not a year from 1000 to 9999'],
+      [{ to: '9999-12-31T23:59:59-05:00' }, '"to" is not a year from 1000 to 9999'],
+      [{ from: 20261216 }, '"from" must be an ISO 8601 date'],
+      [{ from: '2026-12-17', to: '2026-12-16' }, '"from" is after "to"'],
+    ] as const) {
+      await expect(scopedSearch(root, { text: 'invoice', ...input }, () => { throw new Error('OKFy was asked'); })).rejects.toThrow(why);
+    }
+  });
 
   test('an OKFy that does not name the folder and version it searched gives no result, and the agent is told so', async () => {
     const old = { results: [{ id: 'notes/a', score: 1 }], expanded_query: 'x' };

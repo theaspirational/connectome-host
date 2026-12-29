@@ -528,7 +528,7 @@ test('ordinary discovery exposes only scoped read arguments and keeps unrelated 
     const tool = ordinaryTool({ name, inputSchema: { properties: { shard: {} } } });
     return Object.keys((tool as { inputSchema: { properties: object } }).inputSchema.properties).sort();
   };
-  expect(keys('okfy_query')).toEqual(['expand', 'max_tokens', 'n', 'passages', 'text', 'type']);
+  expect(keys('okfy_query')).toEqual(['expand', 'from', 'max_tokens', 'n', 'passages', 'text', 'to', 'type']);
   expect(keys('okfy_overview')).toEqual(['depth', 'listing', 'max_items', 'offset', 'prefix']);
   expect(keys('okfy_show')).toEqual(['concept_id', 'max_chars', 'max_tokens', 'outline', 'section']);
   const other = { name: 'other' };

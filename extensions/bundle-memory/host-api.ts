@@ -21,6 +21,9 @@ export interface HostRecipe {
     systemPrompt: string;
     contextBudgetTokens?: number | null;
     maxTokens?: number;
+    /** 'all', or the names of the tools. */
+    allowedTools?: unknown;
+    denyTools?: string[];
     toolPresentation?: unknown;
     strategy?: { type?: string | null } & Record<string, unknown>;
     [key: string]: unknown;

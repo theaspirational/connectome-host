@@ -30,7 +30,7 @@ const SAMPLE_RECIPE_PATH = join(SAMPLE, 'pilot-recipe.sample.json');
 const FAKE_ZULIP = join(REPO_ROOT, 'test/fixtures/fake-zulip-mcpl-server.mjs');
 const MEMORY_TOOLS = ['okfy_show', 'okfy_overview', 'okfy_query', 'okfy_write', 'okfy_propose', 'okfy_history'];
 /** What the Host answers itself; the rest is refused at dispatch. */
-const MEMORY_OFFERED = ['memory--okfy_overview', 'memory--okfy_query', 'memory--okfy_show'];
+const MEMORY_OFFERED = ['memory--overview', 'memory--read', 'memory--search'];
 const MEMORY_DENIED = ['memory--okfy_history', 'memory--okfy_propose', 'memory--okfy_write'];
 const PIN = '83831b3ac50bec4e383a4615b8dbbdbb9b2a19bc4bda559b3840d6101a02df90';
 
@@ -784,7 +784,7 @@ describe('bundle-memory ordinary connectors (Zulip and shell opt-in)', () => {
     await fw.runUntilIdle();
     const ingress = cm.getAllMessages().find(m => JSON.stringify(m.content).includes('Synthetic Zulip ask about the decision'));
     expect(ingress).toBeDefined();
-    expect(toolNames(spy.streamRequests[0]!)).toEqual(expect.arrayContaining(['zulip--send_message', 'memory--okfy_show']));
+    expect(toolNames(spy.streamRequests[0]!)).toEqual(expect.arrayContaining(['zulip--send_message', 'memory--read']));
     const results = new Map(cm.getAllMessages().flatMap(m => m.content)
       .filter((b): b is Extract<typeof b, { type: 'tool_result' }> => b.type === 'tool_result')
       .map(b => [b.toolUseId, JSON.stringify(b)]));
@@ -955,7 +955,7 @@ describe('bundle-memory ordinary connectors (Zulip and shell opt-in)', () => {
     expect(git('rev-parse', 'HEAD')).toBe(head);
     expect(git('status', '--porcelain', '--untracked-files=all')).toBe('');
     const ordinaryReq = spy.streamRequests[0]!;
-    expect(toolNames(ordinaryReq)).toEqual(expect.arrayContaining([...SHELL_ENABLED.map(n => 'shell--' + n), 'zulip--send_message', 'memory--okfy_show']));
+    expect(toolNames(ordinaryReq)).toEqual(expect.arrayContaining([...SHELL_ENABLED.map(n => 'shell--' + n), 'zulip--send_message', 'memory--read']));
 
     // Sanitized capture of the actual request tool surface (synthetic paths replaced, no token).
     const tools = ((ordinaryReq as { tools?: Array<Record<string, unknown>> }).tools ?? []).map(t => {

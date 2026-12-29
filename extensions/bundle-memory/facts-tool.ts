@@ -17,7 +17,7 @@ export const FACTS_TOOL: ToolDefinition = {
     'Facts of your memory by their exact names: values that change, each with the day it began to hold and who said it. Give a subject, a property, a value, or ' +
     'several of them; a name counts with every word that memory takes for the same. With a subject and a property you get every value there ever was, the oldest first. ' +
     '`on` asks what held on that day and not now. A value alone finds whatever has it ("who is the contact Ihor of?"). To find a fact by words, or when you do not ' +
-    'know how it is named, search with memory--okfy_query. What is not here is not known to memory, which does not mean no.',
+    'know how it is named, search with memory--search. What is not here is not known to memory, which does not mean no.',
   inputSchema: {
     type: 'object',
     properties: {
