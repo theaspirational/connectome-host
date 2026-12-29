@@ -456,7 +456,7 @@ describe.skipIf(!HAS_OKFY)('what a loss leaves for others to see', () => {
     const okfy = await w.client({ OKFY_PUBLICATION_SCRATCH: w.scratch });
     for (const tool of ['okfy_publication_recover', 'okfy_publication_status']) {
       const answer = await okfy.call(tool, { intent });
-      expect(answer).toMatchObject({ error: expect.any(String), message: expect.stringContaining('this open intent has version 1') });
+      expect(answer).toMatchObject({ error: expect.any(String), message: expect.stringContaining('not a publication intent this version wrote') });
       expect(answer.effect).not.toBe('committed');
     }
     await okfy.end();
