@@ -30,6 +30,8 @@ import { readFile, stat } from 'node:fs/promises';
 import { join, resolve, normalize, dirname, sep as pathSep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createHash, timingSafeEqual } from 'node:crypto';
+import { lookup } from 'node:dns/promises';
+import { isIP } from 'node:net';
 import type { Recipe } from '../recipe.js';
 import { withWebNotice, type WebNoticeRenderer } from '../web/ops-alert-notices.js';
 import type { ExtensionRegistry } from '../extensions.js';
@@ -401,6 +403,7 @@ const CANNOT_LISTEN: ReadonlyMap<string, string> = new Map([
 ]);
 const LISTEN_REMEDY = 'It tries again until it can. Free the port, or set another modules.webui.port or host and restart.';
 const LISTEN_AGAIN_MS = 15_000;
+const isName = (host: string): boolean => isIP(host.replace(/^\[|\]$/g, '')) === 0;
 /** An address or a host name: no port, scheme or space. */
 const BIND_HOST = /^(?:[a-z0-9._-]+|\[?[0-9a-f]*:[0-9a-f:]*:[0-9a-f:.]*(?:%[a-z0-9._-]+)?\]?)$/i;
 
@@ -572,14 +575,6 @@ export class WebUiModule implements Module {
       fleetEventDetacher: null,
       messageListenerDetacher: null,
     };
-    const observers = state.observers;
-    observers?.start(() => {
-      const ended = state.observerSessions.narrowToGrants((key) => observers.liveScopes(key));
-      const closed = closeConnectionsWithoutGrant(state.clients.values(), observers);
-      if (closed > 0 || ended > 0) {
-        console.error(`[webui-observers] closed ${closed} observer connection(s) whose grant is gone, expired or narrowed, and ended ${ended} observer session(s) whose grant is gone, expired or keeps none of their scopes`);
-      }
-    });
     // Without its page the host still runs: the agent has other ways in, and
     // whoever could free the port may not be there when it starts.
     try {
@@ -595,18 +590,24 @@ export class WebUiModule implements Module {
       });
     } catch (err) {
       const code = (err as { code?: unknown } | null)?.code;
-      const why = typeof code === 'string' ? CANNOT_LISTEN.get(code) : undefined;
+      // Bun before 1.5 says EINVAL of a name that leads nowhere.
+      const why = typeof code === 'string' ? CANNOT_LISTEN.get(code === 'EINVAL' && isName(host) ? 'ENOTFOUND' : code) : undefined;
       if (why === undefined) throw err;
-      observers?.stop();
       const said = `[webui] cannot listen on ${webUiHttpUrl(host, port)}: ${why}. This host runs without its Web UI. ${LISTEN_REMEDY}`;
       if (said !== waiting?.said) console.error(said);
-      clearTimeout(waiting?.timer);
-      waiting = { timer: setTimeout(() => void this.listenAgain(), LISTEN_AGAIN_MS), app: waiting?.app ?? null, said };
-      waiting.timer.unref();
+      this.wait(waiting?.app ?? null, said);
       return;
     }
     clearTimeout(waiting?.timer);
     waiting = null;
+    const observers = state.observers;
+    observers?.start(() => {
+      const ended = state.observerSessions.narrowToGrants((key) => observers.liveScopes(key));
+      const closed = closeConnectionsWithoutGrant(state.clients.values(), observers);
+      if (closed > 0 || ended > 0) {
+        console.error(`[webui-observers] closed ${closed} observer connection(s) whose grant is gone, expired or narrowed, and ended ${ended} observer session(s) whose grant is gone, expired or keeps none of their scopes`);
+      }
+    });
     // With port 0 the OS picks the port, and Bun.serve gives it as `.port`,
     // which Bun's types make optional (undefined on a unix socket).
     const boundPort = state.server.port ?? port;
@@ -634,9 +635,22 @@ export class WebUiModule implements Module {
   }
 
   /** What kept the page from its address can pass: a port is freed, a VPN's address comes up after the host. */
+  private wait(app: WebUiAppRef | null, said: string): void {
+    clearTimeout(waiting?.timer);
+    waiting = { timer: setTimeout(() => void this.listenAgain(), LISTEN_AGAIN_MS), app, said };
+    waiting.timer.unref();
+  }
+
   private async listenAgain(): Promise<void> {
-    if (!waiting) return;
-    const { app } = waiting;
+    const mine = waiting, host = this.config.host ?? DEFAULT_HOST;
+    if (!mine) return;
+    // Bun.serve looks a name up on the agent's own thread, for as long as a dead DNS server lets it wait: asked here first.
+    if (isName(host)) {
+      const known = await lookup(host).then(() => true, () => false);
+      if (waiting !== mine) return;
+      if (!known) return this.wait(mine.app, mine.said);
+    }
+    const { app } = mine;
     try {
       await this.start({} as ModuleContext);
       if (sharedServer && app) this.setApp(app);
@@ -647,7 +661,10 @@ export class WebUiModule implements Module {
   }
 
   async stop(): Promise<void> {
-    if (waiting) waiting.app = null;
+    if (waiting) {
+      clearTimeout(waiting.timer);
+      waiting = { ...waiting, app: null };
+    }
     if (!sharedServer) return;
     sharedServer.fleetEventDetacher?.();
     sharedServer.fleetEventDetacher = null;
