@@ -402,10 +402,10 @@ export class BundleStore {
    * `meta/extraction-plan.md`, the declaration pinned OKFy enforces as
    * E_UNKNOWN_TYPE), or null when there is no such declaration or it is not
    * in the plain form read here. Read for Review guidance only; OKFy stays
-   * the authority on every write.
+   * the authority on every write. `committed`: as the last commit has it, which is what a publication is checked against.
    */
-  declaredConceptTypes(): string[] | null {
-    const bytes = this.regularFileBytes(EXTRACTION_PLAN);
+  declaredConceptTypes(committed = false): string[] | null {
+    const bytes = committed ? this.git(['show', `HEAD:${EXTRACTION_PLAN}`]) : this.regularFileBytes(EXTRACTION_PLAN);
     if (bytes === null || bytes.length > 256 * 1024 || !isUtf8(bytes)) return null;
     return parseDeclaredConceptTypes(bytes.toString('utf8'));
   }

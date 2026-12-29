@@ -5377,9 +5377,11 @@ async function runReadBeforeWriteReview(params: {
           continue;
         }
       }
-      if (ofFacts && !refusedForItsText(ofFacts) && (factsAgain || (standing && leaveFacts.size < MAX_FACTS_LEFT))) {
-        // Nothing against the rows: the Host makes the pages again from what is there now, then without the page that does not hold still.
+      if (ofFacts && !refusedForItsText(ofFacts) && (factsAgain || standing)) {
+        // Nothing against the rows: the Host makes the pages again from what is there now, then without the page that does not hold
+        // still, and after some of these beside every page there is.
         if (!factsAgain) leaveFacts.add(ofFacts.conceptId);
+        if (leaveFacts.size >= MAX_FACTS_LEFT) for (const { id } of coordinator.diskFacts().pages) leaveFacts.add(id);
         factsAgain = false;
         continue;
       }

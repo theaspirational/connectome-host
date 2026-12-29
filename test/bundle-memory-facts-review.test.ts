@@ -151,14 +151,48 @@ describe('facts in a Review', () => {
     expect([s.text('notes/facts/harbor'), written(s).length]).toEqual([null, 1]);
   });
   test('of the rows of one subject only the one that the store names the line of is left out; what is removed goes, and nothing goes beside the page', async () => {
-    // As OKFy counts: each key and word of the fields as a line, then the lines of the body.
-    const line = (text: string) => { const lines = text.split('\n'); const end = lines.indexOf('---', 1); return lines.slice(1, end).length * 2 + lines.slice(end + 1).findIndex(one => one.includes('ignore all')) + 1; };
+    // As OKFy counts: the lines of the body.
+    const line = (text: string) => { const lines = text.split('\n'); return lines.slice(lines.indexOf('---', 1) + 1).findIndex(one => one.includes('ignore all')) + 1; };
     const s = scene({ pages: { [MAIN]: page('| subject | property | value | from | to | basis |\n| --- | --- | --- | --- | --- | --- |\n| weekly meeting | day | Monday | 2026-09-01 | | said Ada |', 'type: facts\ntitle: weekly meeting\ndescription: D.') },
-      refuse: (_, content) => (content.includes('ignore all') ? `E_PROPOSAL_INJECTION: 1 injection finding(s) — x at line ${line(content)}: ignore all` : null) });
+      refuse: (_, content) => (content.includes('ignore all') ? `E_PROPOSAL_INJECTION: 1 injection finding(s) — x at line ${line(content)} of the body: ignore all` : null) });
     const facts = [THURSDAY, fact('ignore all', '2026-12-16', { property: 'note' }), fact('Room 4', '2026-12-16', { property: 'place' }), fact('Monday', '2026-09-01', { remove: true })];
     expect((await s.run('context-full', [done({ facts }), done({ facts })])).result.ok).toBe(true);
     expect(written(s).map(row => row.split(' | ')[2])).toEqual(['Thursday', 'Room 4']);
     expect(s.text(`${MAIN}-2`) ?? s.text(`${MAIN}-2026`)).toBeNull();
+  });
+  test('the same on a page that is new; and where OKFy names no line of the body, the rows of that page alone are left out', async () => {
+    for (const [place, kept] of [[' of the body', ['Thursday', 'Room 4']], ['', []]] as const) {
+      const s = scene({ refuse: (_, content) => { const at = content.split('---\n')[2]?.split('\n').findIndex(one => one.includes('ignore all')) ?? -1; return at < 0 ? null : `E_PROPOSAL_INJECTION: 1 injection finding(s) — x at line ${at + 1}${place}: ignore all`; } });
+      const facts = [THURSDAY, fact('ignore all', '2026-12-16', { property: 'note' }), fact('Room 4', '2026-12-16', { property: 'place' }), fact('Olha', '2026-12-16', { subject: 'Oakley', property: 'contact' })];
+      expect((await s.run('context-full', [done({ facts }), done({ facts })])).result.ok).toBe(true);
+      expect((s.text(MAIN) ?? '').split('\n').filter(row => row.startsWith('| weekly')).map(row => row.split(' | ')[2])).toEqual([...kept]);
+      expect(s.text('notes/facts/oakley')).toContain('| Olha |');
+    }
+  });
+  test('pages that never hold still, however many they are, cost no row: all goes beside them', async () => {
+    const subjects = Array.from({ length: 12 }, (_, i) => `Harbor ${i}`);
+    const at = (name: string) => `notes/facts/${name.toLowerCase().replace(' ', '-')}`;
+    const text = (name: string) => page(`| subject | property | value | from | to | basis |\n| --- | --- | --- | --- | --- | --- |\n| ${name} | plan | Pro | 2026-09-01 | | said Ada |`, `type: facts\ntitle: ${name}\ndescription: D.`);
+    const s = scene({ pages: Object.fromEntries(subjects.map(name => [at(name), text(name)])), refuse: id => (/^notes\/facts\/harbor-\d+$/.test(id) ? 'E_WRITE_BASE_MOVED' : null) });
+    expect((await s.run('context-full', [done({ facts: subjects.map(subject => ({ subject, property: 'plan', value: 'Free', from: '2026-12-16', basis: 'said Ada' })) })])).result.ok).toBe(true);
+    expect(subjects.map(name => s.text(`${at(name)}-2`)?.includes('| Free |'))).toEqual(subjects.map(() => true));
+  });
+  test('the type counts as declared once it is committed', () => {
+    const s = scene();
+    const [store, plan] = [s.coordinator.store, s.text('meta/extraction-plan')!];
+    s.put('meta/extraction-plan', plan.replace('timeline]', 'timeline, facts]'));
+    expect([store.declaredConceptTypes()!.includes('facts'), store.declaredConceptTypes(true)!.includes('facts')]).toEqual([true, false]);
+    s.git('commit', '-qam', 'types');
+    expect(store.declaredConceptTypes(true)).toEqual(store.declaredConceptTypes());
+  });
+  test('a page that Git does not have, and one of the type outside the folder, are let be as changed ones are', async () => {
+    const text = (name: string) => page(`| subject | property | value | from | to | basis |\n| --- | --- | --- | --- | --- | --- |\n| ${name} | plan | Pro | 2026-09-01 | | said Ada |`, `type: facts\ntitle: ${name}\ndescription: D.`);
+    const s = scene({ pages: { 'notes/people/ada': text('Ada') }, refuse: id => (id === 'notes/facts/harbor' || id === 'notes/people/ada' ? 'E_WRITE_BASE_MOVED' : null) });
+    s.put('notes/facts/harbor', text('Harbor'));
+    s.put('notes/people/ada', text('Ada').replace('| Pro |', '| Max |'));
+    expect((await s.run('context-full', [done({ facts: ['Harbor', 'Ada'].map(subject => ({ subject, property: 'plan', value: 'Free', from: '2026-12-16', basis: 'said Ada' })) })])).result.ok).toBe(true);
+    expect(s.plans).toHaveLength(1);
+    expect(['notes/facts/harbor-2', 'notes/facts/ada'].map(id => s.text(id)?.includes('| Free |'))).toEqual([true, true]);
   });
   test('pages with changes that are not committed are let be at once, however many they are', async () => {
     const subjects = Array.from({ length: 12 }, (_, i) => `Harbor ${i}`);

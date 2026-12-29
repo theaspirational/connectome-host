@@ -388,8 +388,12 @@ export class BundleMemoryCoordinator {
   /** The pages of facts with a change that is not committed: somebody is at work on them, and OKFy writes on none of them. */
   changedFacts(): string[] {
     if (!this.config.gitPublication) return [];
-    const { status, stdout } = this.store.gitAnswer(['diff', '--name-only', '--no-renames', '--no-ext-diff', '--no-textconv', '-z', 'HEAD', '--', FACTS_PREFIX]);
-    return status !== 0 ? [] : stdout.toString('utf8').split('\0').filter(path => path.endsWith('.md')).map(path => path.slice(0, -3));
+    // The folder, and the pages of the type that stand elsewhere. A page that Git does not have yet is no less somebody's.
+    const at = [FACTS_PREFIX, ...this.diskFacts().pages.flatMap(({ id }) => (inFactsFolder(id) ? [] : [`${id}.md`]))];
+    return [['diff', '--name-only', '--no-renames', '--no-ext-diff', '--no-textconv', '-z', 'HEAD'], ['ls-files', '--others', '-z']].flatMap(command => {
+      const { status, stdout } = this.store.gitAnswer([...command, '--', ...at]);
+      return status !== 0 ? [] : stdout.toString('utf8').split('\0').filter(path => path.endsWith('.md')).map(path => path.slice(0, -3));
+    });
   }
   /** Whether a page is the Host's by the `facts` option: one in its folder, or of the type of facts as they were read last. */
   isFactsPage(id: string): boolean {
