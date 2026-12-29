@@ -96,7 +96,7 @@ describe('one plan, one publication', () => {
     }
     await h.stop();
     // The last is an OKFy from before `watch`, which would answer no page of core/.
-    for (const env of [{ WITHOUT: 'okfy_plan_begin' }, { WITHOUT: 'okfy_plan_publish' }, { WITHOUT: 'okfy_publication_status' }, { NO_WATCH: '1' }]) {
+    for (const env of [{ WITHOUT: 'okfy_plan_begin' }, { WITHOUT: 'okfy_plan_publish' }, { WITHOUT: 'okfy_publication_status' }, { NO_WATCH: '1' }] as Array<Record<string, string>>) {
       const bare = await start({ env });
       expect(await bare.review([create('notes/x', 'X.')])).toMatchObject({ ok: false });
       await bare.look();
