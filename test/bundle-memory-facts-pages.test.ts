@@ -18,7 +18,7 @@ const HEAD = '| subject | property | value | from | to | basis |\n| --- | --- | 
 const row = (subject: string, property: string, value: string, from: string, more: Partial<GivenFact> = {}): GivenFact => ({ subject, property, value, from, to: '', basis: 'said Ada', ...more });
 const put = (pages: Pages, facts: GivenFact[], names: GivenName[] = [], limit?: number, taken?: (id: string) => boolean): Pages => {
   const after = new Map(pages.map(({ id, text }) => [id, text]));
-  for (const { id, mode, content } of writeFacts({ facts, names }, pages, 'UTC', taken, limit).writes) {
+  for (const { id, mode, content } of writeFacts({ facts, names }, pages, 'UTC', { ...(taken ? { taken } : {}), ...(limit ? { limit } : {}) }).writes) {
     expect([id, mode]).toEqual([id, after.has(id) ? 'update' : 'create']);
     after.set(id, content);
   }
@@ -134,11 +134,56 @@ describe('what a person does to the pages', () => {
     expect(readFacts(put(pages, [row('Harbor', 'contact', 'Marta', '2026-09-01', { basis: 'said', remove: true })]), 'UTC').lines[0]!.rows).toHaveLength(2);
     expect(factRows('p', table, 'UTC').faults).toEqual([{ page: 'p', line: '| contact | Marta | 2026-09-01 | said |', fault: 'it has no subject' }]);
   });
-  test('a slip in the frontmatter costs the aliases, not the rows; new words then go to the names page', () => {
-    const broken = [{ id: 'notes/facts/harbor', text: `---\ntype: facts\ntitle: "Harbor"\naliases: "Harbour\n---\n${HEAD}| Harbor | contact | Marta | 2026-09-01 | | said |\n` }];
-    const pages = put(broken, [row('Harbor', 'contact', 'Ihor', '2026-10-01')], [{ name: 'Harbor', also: ['HB'] }]);
-    expect(ids(pages)).toEqual(['harbor', 'names']);
-    expect(now(readFacts(pages, 'UTC'), 'HB', 'contact')).toBe('Ihor');
+  test('a page that OKFy would not take: its rows count and nothing is written on it; the news go beside it', () => {
+    const body = `${HEAD}| Harbor | contact | Marta | 2026-09-01 | | said |\n`;
+    const good = `---\ntype: facts\ntitle: "Harbor"\ndescription: d\n---\n${body}`;
+    expect(factsPage({ id: 'notes/facts/harbor', text: good }, 'UTC').closed).toBeUndefined();
+    for (const [why, text] of [['is not YAML', good.replace('description: d', 'aliases: "Harbour')], ['stands twice', good.replace('description: d', 'description: d\ntitle: H')], ['CR', good.replaceAll('\n', '\r\n')],
+      ['no description', good.replace('description: d\n', '')], ['does not start', `\uFEFF${good}`], ['no title in words', good.replace('"Harbor"', '1047')], ['does not end', good.replace('\n---\n|', '\n--- \n|')]] as const) {
+      const page = { id: 'notes/facts/harbor', text };
+      expect([why, factsPage(page, 'UTC').closed]).toEqual([why, expect.stringContaining(why)]);
+      const pages = put([page], [row('Harbor', 'contact', 'Ihor', '2026-10-01'), row('Harbor', 'contact', 'Marta', '2026-09-01')], [{ name: 'Harbor', also: ['HB'] }]);
+      expect([why, ids(pages), pages[0]!.text === text]).toEqual([why, ['harbor', 'harbor-2'], true]);
+      expect([why, readFacts(pages, 'UTC').lines.map(({ rows }) => rows.length)]).toEqual([why, [2]]);
+      expect([why, now(readFacts(pages, 'UTC'), 'HB', 'contact')]).toEqual([why, 'Ihor']);
+      // The next news go to the page beside it, not to a third.
+      expect(ids(put(pages, [row('Harbor', 'contact', 'Olha', '2026-12-01')]))).toEqual(['harbor', 'harbor-2']);
+    }
+    const crlf = `---\r\ntype: facts\r\ntitle: Harbor # ours\r\naliases: "x\r\n---\r\n| property | value | from | basis |\r\n| --- | --- | --- | --- |\r\n| contact | Marta | 2026-09-01 | said |\r\n`;
+    expect(readFacts([{ id: 'notes/facts/h', text: crlf }], 'UTC').lines.map(({ subject }) => subject)).toEqual(['Harbor']);
+  });
+  test('while a page is held by a person its rows and names count, and it is not changed', () => {
+    const pages = put(start, [], [{ name: 'Harbor', also: ['Vets'] }, { name: 'contact', also: ['контакт'] }]);
+    const still = new Set(['notes/facts/harbor', 'notes/facts/names']);
+    const said = writeFacts({ facts: [row('Vets', 'контакт', 'Marta', '2026-09-01'), row('Vets', 'контакт', 'Ihor', '2026-10-01'), row('Harbor', 'contact', 'Marta', '2026-09-01', { remove: true })], names: [{ name: 'contact', also: ['who'] }] }, pages, 'UTC',
+      { still, taken: id => still.has(id) });
+    expect([said.known, said.added, said.removed, said.unusable, said.writes.map(({ id, mode }) => [id, mode])]).toEqual([1, 1, 0, 1, [['notes/facts/vets', 'create']]]);
+    expect(readFacts([...pages, ...said.writes.map(({ id, content }) => ({ id, text: content }))], 'UTC').lines.find(({ subject }) => subject === 'Harbor')!.rows).toHaveLength(2);
+  });
+  test('what a person wrote among the aliases stays as it is; a form that cannot take a word sends it to the names page', () => {
+    const withAliases = (block: string) => put([{ id: 'notes/facts/harbor', text: typed('Harbor', `${HEAD}| Harbor | s | a | 2026-09-01 | | said |\n`, block) }], [], [{ name: 'Harbor', also: ['Гавань', 'x: y'] }]);
+    for (const [block, wanted] of [['aliases:\n  - 007 # old\n  - 1.50\nowner: Ada\n', 'aliases:\n  - 007 # old\n  - 1.50\n  - Гавань\n  - "x: y"\nowner: Ada\n'],
+      ["aliases: ['a, b', c] # ours\n", "aliases: ['a, b', c, \"Гавань\", \"x: y\"] # ours\n"], ['aliases: []\n', 'aliases: ["Гавань", "x: y"]\n'], ['aliases:\nowner: Ada\n', 'aliases:\n- Гавань\n- "x: y"\nowner: Ada\n']] as const) {
+      const pages = withAliases(block);
+      expect([block, pages.length, pages[0]!.text.includes(wanted)]).toEqual([block, 1, true]);
+      expect(now(readFacts(pages, 'UTC'), 'Гавань', 's')).toBe('a');
+    }
+    const single = put([{ id: 'notes/facts/harbor', text: typed('Harbor', `${HEAD}| Harbor | s | a | 2026-09-01 | | said |\n`, 'aliases: Old\n') }], [], [{ name: 'Harbor', also: ['Гавань'] }]);
+    expect(ids(single)).toEqual(['harbor', 'names']);
+    expect([now(readFacts(single, 'UTC'), 'Гавань', 's'), now(readFacts(single, 'UTC'), 'Old', 's')]).toEqual(['a', 'a']);
+  });
+  test('a word may be another name of a subject and a property of others', () => {
+    const olena = { id: 'notes/facts/olena', text: typed('Olena', `${HEAD}| Olena | phone | 11 | 2026-09-01 | | said |\n`, 'aliases: [accountant, payroll]\n') };
+    let pages = put([olena], [row('Harbor', 'accountant', 'Olena', '2026-01-05'), row('Harbor', 'payroll', 'Ihor', '2026-05-05'), row('Office', 'address', 'room 1', '2026-05-05')]);
+    pages = put(pages, [], [{ name: 'accountant', also: ['бухгалтер'] }, { name: 'address', also: ['office'] }]);
+    const facts = readFacts(pages, 'UTC');
+    expect(facts.lines.map(({ subject, property }) => `${subject}/${property}`).sort()).toEqual(['Harbor/accountant', 'Harbor/payroll', 'Office/address', 'Olena/phone']);
+    expect([now(facts, 'Harbor', 'бухгалтер'), now(facts, 'payroll', 'phone')]).toEqual(['Olena', '11']);
+    expect(pages.find(({ id }) => id.endsWith('names'))!.text).toContain('- accountant: бухгалтер\n- address: office\n');
+  });
+  test('"remove" of a row that is not there takes no other away that reads alike without its bars', () => {
+    const pages = put([], [row('Office', 'room 1', '12', '2026-09-01'), row('Office', 'room 11', '2', '2026-09-01')].slice(1));
+    expect(writeFacts({ facts: [row('Office', 'room 1', '12', '2026-09-01', { remove: true })], names: [] }, pages, 'UTC').removed).toBe(0);
   });
   test('two pages that claim one word: the first by its ID keeps it, whatever the order they are read in', () => {
     const pages = [{ id: 'notes/facts/b', text: typed('B', `${HEAD}| B | s | b | 2026-09-01 | | said |\n`, 'aliases: [X]\n') }, { id: 'notes/facts/a', text: typed('A', `${HEAD}| A | s | a | 2026-09-01 | | said |\n`, 'aliases: [X]\n') }];
@@ -246,15 +291,33 @@ describe('scripts/facts-by-subject.ts', () => {
   test('every row of the old pages is on the page of its subject, and says the same', () => {
     const { writes, gone, kept, ...counts } = bySubject(pages);
     expect(writes.map(({ id }) => id).sort()).toEqual(['notes/facts/harbor', 'notes/facts/names', 'notes/facts/page-3', 'notes/facts/unread']);
-    expect([gone, kept, counts]).toEqual([['notes/facts/main', 'notes/facts/page-2'], ['notes/facts/page-3'], { rows: 3, double: 1, unread: 1 }]);
+    expect([gone, kept, counts]).toEqual([['notes/facts/main', 'notes/facts/page-2'], ['notes/facts/page-3', 'notes/facts/names'], { byHand: [], rows: 4, double: 0, unread: 1 }]);
     const [was, is] = [readFacts(pages, 'UTC'), readFacts(writes, 'UTC')];
     const told = (facts: Facts) => facts.lines.map(({ subject, property, rows }) => [subject, property, rows.length, heldText(holdsAt(rows, Date.parse('2027-01-01')))]).sort();
-    expect(told(is)).toEqual(told(was).map(([s, p, n, held]) => [s, p, p === 'contact' ? 2 : n, held] as never));
+    expect(told(is)).toEqual(told(was).map(([s, p, n, held]) => [s, p, n, held] as never));
     expect(is.faults.map(({ page, line }) => [page, line])).toEqual([['notes/facts/unread', '| Oakley | contact | Ihor | soon |  | said |']]);
-    expect(writes.find(({ id }) => id.endsWith('harbor'))!.text).toContain('aliases:\n- Гавань\n');
+    // The page of names keeps every line it had.
+    expect(writes.find(({ id }) => id.endsWith('names'))!.text).toBe(pages[3]!.text.replace('type: Memory', 'type: facts'));
     expect(writes.find(({ id }) => id.endsWith('page-3'))!.text).toContain('type: facts\n');
     // Run again, there is nothing to do.
-    expect(bySubject(writes)).toEqual({ writes: [], gone: [], kept: [], rows: 0, double: 0, unread: 0 });
+    expect(bySubject(writes)).toEqual({ writes: [], gone: [], kept: [], byHand: [], rows: 0, double: 0, unread: 0 });
+  });
+  test('nothing is lost that is odd: long names, a subject "Unread", other columns, a person\'s frontmatter, CRLF, a file in the way', () => {
+    const page = (id: string, text: string) => ({ id: `notes/facts/${id}`, text });
+    const long = 'x'.repeat(250);
+    const all = [page('main', old('Facts', `| Unread | s | a | 2026-09-01 |  | said |\n| ${long} | s | b | 2026-09-01 |  | said |\n| A | s | c | soon |  | said |\n`)),
+      page('unread', typed('Rows that cannot be read', `${HEAD}| Z | s | z | later |  | said |\n`)),
+      page('page-2', old('Facts 2', '').replace(HEAD, '| value | property | subject | from | basis |\n|---|---|---|---|---|\n| v | p | B | 2026-09-01 | said |\n| w | p | B | soon | said |\n')),
+      page('page-3', old('Facts 3', '| C | s | c | 2026-09-01 |  | said |\n').replace('title: Facts 3', 'title: Facts 3\nowner: Ada')),
+      page('names', pages[3]!.text.replaceAll('\n', '\r\n'))];
+    const done = bySubject(all, id => id === 'notes/facts/unread-2');
+    expect([done.gone, done.kept, done.byHand, done.unread]).toEqual([['notes/facts/main'], ['notes/facts/page-2', 'notes/facts/page-3', 'notes/facts/names'], [], 2]);
+    const after = [...all.filter(({ id }) => !done.gone.includes(id) && !done.writes.some(one => one.id === id)), ...done.writes];
+    expect(ids(after)).toEqual(['names', 'page-2', 'page-3', 'unread', 'unread-3', 'unread-4']);
+    const text = after.map(one => one.text).join('');
+    for (const piece of ['| Unread | s | a |', `| ${long} |`, '| A | s | c | soon |', '| Z | s | z | later |', '| w | p | B | soon | said |', 'owner: Ada', '- Harbor: Гавань\r\n']) expect([piece.slice(0, 30), text.includes(piece)]).toEqual([piece.slice(0, 30), true]);
+    expect(now(readFacts(after, 'UTC'), 'B', 'p')).toBe('v');
+    expect(bySubject([page('main', 'type: Memory\nno frontmatter\n')]).byHand).toEqual(['notes/facts/main']);
   });
   test('the type is declared in either form, once; a declaration that cannot be read is left', () => {
     expect(withFactsType('---\ntype: P\ntypes: [Memory, timeline]\n---\n')).toBe('---\ntype: P\ntypes: [Memory, timeline, facts]\n---\n');
@@ -268,7 +331,7 @@ describe('scripts/facts-by-subject.ts', () => {
     const status = () => execFileSync('git', ['-C', root, 'status', '--porcelain'], { encoding: 'utf8' }).split('\n').filter(Boolean).length;
     expect(run()).toContain('nothing was changed');
     expect(status()).toBe(0);
-    expect(run('--write')).toContain('3 rows to 4 pages');
+    expect(run('--write')).toContain('4 rows to pages of their subjects (4 pages to write)');
     expect(status()).toBeGreaterThan(4);
     expect(readFileSync(join(root, 'meta/extraction-plan.md'), 'utf8')).toContain('types: [Memory, timeline, facts]');
     expect(factsOnDisk(root, new FactsKept('UTC')).lines).toHaveLength(3);

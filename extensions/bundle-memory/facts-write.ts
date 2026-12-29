@@ -12,7 +12,7 @@
  */
 import { factSlug } from './fact-id.js';
 import {
-  bareName, cellOf, factRow, factRows, factsPage, frontmatterOf, holdsAt, isFactHead, nameKey, readFacts, tableRows, FactNames, FACT_COLUMNS, FACTS_NAMES_PAGE,
+  bareName, cellOf, factRow, factRows, factsPage, frontmatterOf, holdsAt, isFactHead, nameKey, readFacts, tableRows, FactNames, MemoryNames, FACT_COLUMNS, FACTS_NAMES_PAGE,
   FACTS_PREFIX, FACTS_TYPE, type FactRow, type Facts, type FactsPage, type TableRow,
 } from './facts.js';
 import { noteBytes } from './note-size.js';
@@ -25,7 +25,7 @@ export const FACTS_PAGE_BYTES = 20_000;
 /** The most faults and open questions one correction names. */
 const MAX_TOLD = 8;
 /** A longer subject, property or basis is an explanation; a longer "other word" is no name. */
-const MAX_NAME_CHARS = 200;
+export const MAX_NAME_CHARS = 200;
 const MAX_OTHER_NAMES = 20;
 const MAX_NAMES_PAGE_BYTES = 64_000;
 
@@ -70,34 +70,35 @@ const bare = (text: string): string => text.replace(/\s+/g, '');
 const dayIn = (from: string): string => bare(from).replace(/^(?:≤|<=)/, '').slice(0, 10);
 const cellsOf = (row: Pick<TableRow, 'columns' | 'cell'>, title?: string): Cells => { const cell = cellOf(row, title); return Object.fromEntries(['subject', ...row.columns].map(name => [name, cell(name)])); };
 /** What a row that was never true is found by, without its `to`. */
-const identity = (names: FactNames, row: Cells | GivenFact): string =>
-  JSON.stringify([names.key(row.subject ?? ''), names.key(row.property ?? ''), nameKey(row.value ?? ''), bare(row.from ?? '')]);
+const identity = (names: MemoryNames, row: Cells | GivenFact): string =>
+  JSON.stringify([names.subjects.key(row.subject ?? ''), names.properties.key(row.property ?? ''), nameKey(row.value ?? ''), bare(row.from ?? '')]);
 /** A row and a line without bars and spaces: a line with a bar too many is found by what it says. */
 const plain = (text: string): string => text.replace(/[|\\\s]+/g, '');
 /** Which of the rows on the pages, rows that cannot be read among them, a "remove" takes: with a `to` the one that has it, without one the ordinary row, else the exceptions. */
-function removedBy<T extends { cells: Cells; line: string }>(names: FactNames, row: GivenFact, all: readonly T[]): T[] {
+function removedBy<T extends { cells: Cells; line: string }>(names: MemoryNames, zone: string, row: GivenFact, all: readonly T[]): T[] {
   const same = all.filter(({ cells }) => identity(names, cells) === identity(names, row));
   const exact = same.filter(({ cells }) => bare(cells.to ?? '') === bare(row.to));
   if (exact.length || row.to || same.length) return exact.length || row.to ? exact : same;
-  return all.filter(one => plain(one.line) === plain(FACT_COLUMNS.map(name => row[name]).join('')));
+  const said = plain(FACT_COLUMNS.map(name => row[name]).join(''));
+  return all.filter(one => plain(one.line) === said && (typeof factRow(name => one.cells[name] ?? '', false, '', zone) === 'string' || one.line.split(/(?<!\\)\|/).length - 2 > Object.keys(one.cells).length));
 }
 
 const MARKS = /[,;:]/;
 /** The names of the memory with those of a decision, and the words each of these adds: no word is taken from another name. */
-function withGiven({ pages }: Facts, { facts, names: given }: GivenFacts): { names: FactNames; fresh: GivenName[] } {
-  const text = pages.find(({ id }) => id === FACTS_NAMES_PAGE)?.text;
-  const names = new FactNames(text, pages);
-  const fresh: GivenName[] = [];
-  const subjects = new Set([...pages.map(({ title }) => title ?? ''), ...facts.map(({ subject }) => subject)].map(nameKey));
-  for (const { name, also } of given) {
+function withGiven({ pages }: Facts, given: GivenFacts): { names: MemoryNames; fresh: Array<GivenName & { subject: boolean }> } {
+  const names = new MemoryNames(pages, given.facts);
+  const fresh: Array<GivenName & { subject: boolean }> = [];
+  for (const { name, also } of given.names) {
+    const kind = names.kind({ name, also });
+    const table = kind === 'subject' ? names.subjects : names.properties;
     // The marks that divide a line of the names page mean nothing among the aliases of a subject.
-    const line = ![nameKey(name), names.key(name)].some(key => subjects.has(key));
-    const known = names.also(names.key(name)).length;
-    const words = also.filter((word, i) => !(line && MARKS.test(word)) && word.length <= MAX_NAME_CHARS && names.key(word) !== names.key(name) && names.key(word) === nameKey(word) &&
+    const line = kind !== 'subject';
+    const known = table.also(table.key(name)).length;
+    const words = also.filter((word, i) => !(line && MARKS.test(word)) && word.length <= MAX_NAME_CHARS && table.key(word) !== table.key(name) && table.key(word) === nameKey(word) &&
       also.findIndex(other => nameKey(other) === nameKey(word)) === i).slice(0, Math.max(0, MAX_OTHER_NAMES - known));
     if (!words.length || (line && MARKS.test(name)) || name.length > MAX_NAME_CHARS) continue;
-    names.add(name, words);
-    fresh.push({ name, also: words });
+    table.add(name, words);
+    fresh.push({ name, also: words, subject: kind === 'subject' });
   }
   return { names, fresh };
 }
@@ -137,11 +138,11 @@ export function givenFaults(given: GivenFacts, from: From, zone: string): GivenF
   const whole = (cells: Cells | FactRow): string => `${identity(names, cells as Cells)}${bare(cells.to ?? '')}`;
   for (const row of given.facts) {
     if (row.remove) {
-      const found = removedBy(names, row, all);
+      const found = removedBy(names, zone, row, all);
       // What was told and taken back between two Reviews never stood on a page: nothing is asked about it. A row that is much like one
       // of the page is meant to take that one away, so it has to name it.
       const like = all.some(({ cells }) => {
-        const [subject, property, value, day] = [names.key(cells.subject) === names.key(row.subject), names.key(cells.property) === names.key(row.property), nameKey(cells.value) === nameKey(row.value), dayIn(cells.from) === dayIn(row.from)];
+        const [subject, property, value, day] = [names.subjects.key(cells.subject) === names.subjects.key(row.subject), names.properties.key(cells.property) === names.properties.key(row.property), nameKey(cells.value) === nameKey(row.value), dayIn(cells.from) === dayIn(row.from)];
         return subject ? value || (property && day) : property && value && day;
       });
       if (!found.length && like) unusable.push({ row, why: 'there is no such row to remove: give its subject, property, value and from as they stand on the page' });
@@ -152,7 +153,7 @@ export function givenFaults(given: GivenFacts, from: From, zone: string): GivenF
     if (typeof fact === 'string') unusable.push({ row, why: fact });
     else rows.push(fact);
   }
-  const about = (row: FactRow): string => JSON.stringify([names.key(row.subject), names.key(row.property)]);
+  const about = (row: FactRow): string => JSON.stringify([names.subjects.key(row.subject), names.properties.key(row.property)]);
   // Only what the given rows are about: a memory may hold many thousands.
   const lines = new Map<string, FactRow[]>(rows.map(row => [about(row), []]));
   for (const row of facts.pages.flatMap(page => page.rows)) if (lines.has(about(row)) && !gone.has(whole(row))) lines.get(about(row))!.push(row);
@@ -199,20 +200,29 @@ const subjectPage = (subject: string, after?: { id: string; year: string }): str
 const NAMES_PAGE = `${front('Names in facts', 'Words that mean the same property in the tables of facts')}One line for each name: the first is the one the tables use, the others mean the same. ` +
   'Other words for a subject are the aliases of its page.\n\n';
 
-/** The text of a page with these words among its `aliases`, or null where its frontmatter would not give them back. */
+/** The text of a page with these words after its `aliases`, whose own lines stay as they are, or null where that cannot be done or would not give them back. */
 function withAliases(page: Pick<FactsPage, 'id' | 'text' | 'also'>, words: readonly string[]): string | null {
   const lines = page.text.split('\n');
   const own = frontmatterOf(page.text);
   if (!own) return null;
-  // What a person wrote there with a slip in it is not written over.
-  try { Bun.YAML.parse(own.join('\n')); } catch { return null; }
+  const items = (indent: string): string[] => words.map(word => `${indent}- ${scalar(word)}`);
   const at = own.findIndex(line => /^aliases:/.test(line));
-  let after = at + 1;
-  while (at >= 0 && after < own.length && /^(?:\s|-(?:\s|$)|$)/.test(own[after]!)) after++;
-  const block = ['aliases:', ...[...page.also, ...words].map(word => `- ${scalar(word)}`)];
-  const text = [lines[0]!, ...(at < 0 ? [...own, ...block] : [...own.slice(0, at), ...block, ...own.slice(after)]), ...lines.slice(own.length + 1)].join('\n');
+  if (at < 0) own.push('aliases:', ...items(''));
+  else {
+    const [, flow, rest] = /^aliases:[ \t]*(\[.*\])?([^#]*)/.exec(own[at]!)!;
+    let after = at + 1;
+    while (after < own.length && /^(?:\s|-(?:\s|$)|$)/.test(own[after]!)) after++;
+    if (flow && !rest!.trim()) {
+      const inner = flow.slice(1, -1).trim().replace(/,$/, '');
+      own[at] = own[at]!.replace(flow, () => `[${[...(inner ? [inner] : []), ...words.map(word => JSON.stringify(word))].join(', ')}]`);
+    } else if (!rest!.trim()) {
+      while (after > at + 1 && !own[after - 1]!.trim()) after--;
+      own.splice(after, 0, ...items(/^(\s*)-/.exec(own[at + 1] ?? '')?.[1] ?? ''));
+    } else return null;
+  }
+  const text = [lines[0]!, ...own, ...lines.slice(frontmatterOf(page.text)!.length + 1)].join('\n');
   const [was, now] = [factsPage(page, 'UTC'), factsPage({ id: page.id, text }, 'UTC')];
-  return was.title === now.title && [...page.also, ...words].every((word, i) => now.also[i] === word) ? text : null;
+  return was.title === now.title && now.closed === was.closed && JSON.stringify(now.also) === JSON.stringify([...was.also, ...words]) ? text : null;
 }
 
 /** A page and its rows. */
@@ -221,7 +231,8 @@ class Sheet {
   readonly title: string | undefined;
   private rowsNow: TableRow[] | undefined;
   private bytesNow: number | undefined;
-  constructor(private page: FactsPage, exists: boolean, private readonly names: FactNames) { this.before = exists ? page.text : undefined; this.title = page.title; }
+  /** `closed`: nothing is written on it. */
+  constructor(private page: FactsPage, exists: boolean, private readonly names: MemoryNames, readonly closed = false) { this.before = exists ? page.text : undefined; this.title = page.title; }
   get id(): string { return this.page.id; }
   get text(): string { return this.page.text; }
   set text(text: string) { this.page = { ...this.page, text }; this.rowsNow = this.bytesNow = undefined; }
@@ -243,11 +254,11 @@ class Sheet {
     const was = this.text;
     const count = this.rows.length;
     const lines = was.split('\n');
-    const [subject, property] = [this.names.key(row.subject!), this.names.key(row.property!)];
-    const own = (one: TableRow): boolean => this.names.key(cellOf(one, this.title)('subject')) === subject;
+    const [subject, property] = [this.names.subjects.key(row.subject!), this.names.properties.key(row.property!)];
+    const own = (one: TableRow): boolean => this.names.subjects.key(cellOf(one, this.title)('subject')) === subject;
     // A table without the column would lose what the row says there: an exception would hold for ever.
-    const fits = this.rows.filter(({ columns }) => Object.entries(row).every(([name, text]) => !text || columns.includes(name) || (name === 'subject' && this.names.key(this.title ?? '') === subject)));
-    const after = fits.filter(one => own(one) && this.names.key(one.cell('property')) === property).at(-1) ?? fits.filter(own).at(-1) ?? fits.at(-1);
+    const fits = this.rows.filter(({ columns }) => Object.entries(row).every(([name, text]) => !text || columns.includes(name) || (name === 'subject' && this.names.subjects.key(this.title ?? '') === subject)));
+    const after = fits.filter(one => own(one) && this.names.properties.key(one.cell('property')) === property).at(-1) ?? fits.filter(own).at(-1) ?? fits.at(-1);
     const heads = lines.flatMap((line, i) => line.trim() === HEAD[0] && lines[i + 1]?.trim() === HEAD[1] ? [i + 2] : []);
     const places: Array<[at: number, lines: string[]]> = [
       ...(after ? [[after.at + 1, [rendered(row, after.columns)]] as [number, string[]]] : heads.map((at): [number, string[]] => [at, [rendered(row)]])),
@@ -276,28 +287,40 @@ export interface FactsWritten {
   removed: number;
   /** Rows that could not be read, left out. */
   unusable: number;
+  /** The page that each new row went to. */
+  placed: Map<GivenFact, string>;
+}
+export interface WriteOptions {
+  /** Whether a file stands at an ID, also one that is no readable page of facts: nothing is written over it. */
+  taken?: (id: string) => boolean;
+  /** Pages that are not to be changed now, as while a person edits one: their rows and names count. */
+  still?: ReadonlySet<string>;
+  limit?: number;
+  /** A row that says the same with another basis is written too (scripts/facts-by-subject.ts). */
+  everyBasis?: boolean;
 }
 
-/** The pages with the given rows on them. `taken`: whether a file stands at an ID, also one that is no readable page of facts: nothing is written over it. */
-export function writeFacts(given: GivenFacts, from: From, zone: string, taken: (id: string) => boolean = () => false, limit = FACTS_PAGE_BYTES): FactsWritten {
+/** The pages with the given rows on them. */
+export function writeFacts(given: GivenFacts, from: From, zone: string, { taken = () => false, still = new Set(), limit = FACTS_PAGE_BYTES, everyBasis = false }: WriteOptions = {}): FactsWritten {
   const facts = readIt(from, zone);
   const { names, fresh: words } = withGiven(facts, given);
-  const sheets = facts.pages.filter(({ id }) => id !== FACTS_NAMES_PAGE).map(page => new Sheet(page, true, names));
-  const out: FactsWritten = { writes: [], added: 0, known: 0, removed: 0, unusable: 0 };
+  const sheets = facts.pages.filter(({ id }) => id !== FACTS_NAMES_PAGE).map(page => new Sheet(page, true, names, page.closed !== undefined || still.has(page.id)));
+  const ids = new Set(facts.pages.map(({ id }) => id));
+  const out: FactsWritten = { writes: [], added: 0, known: 0, removed: 0, unusable: 0, placed: new Map() };
 
   // Every removal goes by the pages as they were, so that one said twice takes no second row.
   const gone = new Set<TableRow>();
   const removals = given.facts.filter(({ remove }) => remove);
-  const present = removals.length ? sheets.flatMap(sheet => sheet.rows.map(on => ({ on, cells: cellsOf(on, sheet.title), line: on.line }))) : [];
+  const present = removals.length ? sheets.flatMap(sheet => sheet.rows.map(on => ({ on, cells: cellsOf(on, sheet.title), line: on.line, closed: sheet.closed }))) : [];
   for (const row of removals) {
-    const found = removedBy(names, row, present);
+    const found = removedBy(names, zone, row, present).filter(({ closed }) => !closed);
     for (const { on } of found) gone.add(on);
     if (!found.length) out.unusable++;
   }
   out.removed = gone.size;
   if (gone.size) for (const sheet of sheets) if (sheet.rows.some(row => gone.has(row))) sheet.drop(sheet.rows.filter(row => gone.has(row)));
 
-  const same = (row: FactRow): string => JSON.stringify([names.key(row.subject), names.key(row.property), nameKey(row.value), bare(row.from), bare(row.to)]);
+  const same = (row: FactRow): string => JSON.stringify([names.subjects.key(row.subject), names.properties.key(row.property), nameKey(row.value), bare(row.from), bare(row.to), ...(everyBasis ? [nameKey(row.basis)] : [])]);
   // A row is known by its value and its dates; a guess that is said now is written again.
   const known = new Map<string, boolean>();
   const know = (row: FactRow): void => { known.set(same(row), row.guess && known.get(same(row)) !== false); };
@@ -305,56 +328,60 @@ export function writeFacts(given: GivenFacts, from: From, zone: string, taken: (
   for (const { id, text, title, before } of sheets) (text === before ? readRows.get(id)! : factRows(id, text, zone, title).rows).forEach(know);
   const fresh = given.facts.filter(({ remove }) => !remove).flatMap(row => {
     const fact = read(row, zone);
-    if (typeof fact !== 'string') return [fact];
+    if (typeof fact !== 'string') return [{ row, fact }];
     out.unusable++;
     return [];
-  }).sort((a, b) => a.at.start - b.at.start);
+  }).sort((a, b) => a.fact.at.start - b.fact.at.start);
   const pagesOf = new Map<string, Sheet[]>();
   const join = (sheet: Sheet): void => {
-    if (!sheet.title) return;
-    const key = names.key(sheet.title);
+    if (!sheet.title || sheet.closed) return;
+    const key = names.subjects.key(sheet.title);
     // The page of the main name first, then the one of the shortest ID: a page beside it has a longer one.
     pagesOf.set(key, [...(pagesOf.get(key) ?? []), sheet].sort((a, b) => Number(nameKey(b.title!) === key) - Number(nameKey(a.title!) === key) ||
       a.id.length - b.id.length || (a.id < b.id ? -1 : 1)));
   };
   sheets.forEach(join);
-  for (const fact of fresh) {
+  for (const { row, fact } of fresh) {
     const guessed = known.get(same(fact));
     if (guessed === false || (guessed && fact.guess)) { out.known++; continue; }
-    if (!place(fact)) { out.unusable++; continue; }
+    const page = place(fact);
+    if (page === null) { out.unusable++; continue; }
     know(fact);
+    out.placed.set(row, page);
     out.added++;
   }
 
-  /** False where no table gives the row back as it is. */
-  function place(fact: FactRow): boolean {
+  /** The page that took the row, or null where no table gives it back as it is. */
+  function place(fact: FactRow): string | null {
     const row: Cells = { subject: fact.subject, property: fact.property, value: fact.value, from: fact.from, to: fact.to, basis: fact.basis };
-    const own = pagesOf.get(names.key(fact.subject)) ?? [];
+    const own = pagesOf.get(names.subjects.key(fact.subject)) ?? [];
     if (!own.length) return make(`${FACTS_PREFIX}/${factSlug(fact.subject)}`, subjectPage(fact.subject), row);
-    if (own[0]!.add(row, limit)) return true;
+    if (own[0]!.add(row, limit)) return own[0]!.id;
     const [title, year] = [own[0]!.title!, dayIn(fact.from).slice(0, 4)];
     const beside = `${FACTS_PREFIX}/${factSlug(title)}-${year}`;
-    return own.some(({ id }, i) => i > 0 && (id === beside || id.startsWith(`${beside}-`)) && own[i]!.add(row, limit)) ||
+    return own.find(({ id }, i) => i > 0 && (id === beside || id.startsWith(`${beside}-`)) && own[i]!.add(row, limit))?.id ??
       make(beside, subjectPage(title, { id: own[0]!.id, year }), row);
   }
-  function make(wanted: string, text: string, row: Cells): boolean {
+  function make(wanted: string, text: string, row: Cells): string | null {
     let id = wanted;
-    for (let n = 2; sheets.some(sheet => sheet.id === id) || taken(id); n++) id = `${wanted}-${n}`;
+    for (let n = 2; ids.has(id) || taken(id); n++) id = `${wanted}-${n}`;
     const made = new Sheet(factsPage({ id, text }, zone), false, names);
-    if (!made.add(row)) return false;
+    if (!made.add(row)) return null;
+    ids.add(id);
     sheets.push(made);
     join(made);
-    return true;
+    return id;
   }
 
   // A word for a subject goes to its page, any other to the names page.
-  const before = facts.pages.find(({ id }) => id === FACTS_NAMES_PAGE)?.text;
-  const rest = words.filter(({ name, also }) => {
-    const page = pagesOf.get(names.key(name))?.[0];
-    return !page?.alias([...(facts.names.key(name) === facts.names.key(page.title!) ? [] : [name]), ...also]);
+  const page = facts.pages.find(({ id }) => id === FACTS_NAMES_PAGE);
+  const rest = words.filter(({ name, also, subject }) => {
+    const own = subject ? pagesOf.get(names.subjects.key(name))?.[0] : undefined;
+    return !own?.alias([...(facts.names.subjects.key(name) === facts.names.subjects.key(own.title!) ? [] : [name]), ...also]);
   });
-  const text = rest.length && (before !== undefined || !taken(FACTS_NAMES_PAGE)) ? namesText(before, rest) : before;
-  if (text !== undefined && text !== before) out.writes.push({ id: FACTS_NAMES_PAGE, mode: before === undefined ? 'create' : 'update', content: text });
+  const open = page ? page.closed === undefined && !still.has(page.id) : !still.has(FACTS_NAMES_PAGE) && !taken(FACTS_NAMES_PAGE);
+  const text = rest.length && open ? namesText(page?.text, rest) : page?.text;
+  if (text !== undefined && text !== page?.text) out.writes.push({ id: FACTS_NAMES_PAGE, mode: page ? 'update' : 'create', content: text });
   for (const { id, text, before } of sheets) if (text !== before) out.writes.push({ id, mode: before === undefined ? 'create' : 'update', content: text });
   return out;
 }

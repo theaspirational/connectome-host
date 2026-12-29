@@ -31,6 +31,7 @@ import {
   isIdleTimelinePage, timelineClosesGap, timelineFoldState, timelineLead, timelineSourceIds, timelineSourceRow, timelineStretches, timelineTypeFault, TIMELINE_NAMESPACE, type TimelineStretch,
 } from './timeline-file.js';
 import { FACTS_TYPE } from './facts.js';
+import { declaresType } from './timeline-file.js';
 import {
   LATE_SOURCE_TOTAL_CHARS, LATE_TRANSCRIPT_MAX_CHARS, LATE_TRANSCRIPT_UNCUT, LateSourceReader, buildLateTranscript, lateEntrySummary, lateShortened, lateSourceAllowance,
   renderLateRows,
@@ -1399,6 +1400,12 @@ export class BundleMemoryStrategy implements ContextStrategy {
       }
       if (this.config.nativeReview.v1TimelineFiles && timelineTypeFault(declared) !== null) throw new TimelineTypeUndeclaredError();
       if (this.config.facts && !declared?.includes(FACTS_TYPE)) throw new FactsTypeUndeclaredError();
+      // Pages of an earlier trial build would be read by nothing, and nobody would know.
+      let front: string | null = null;
+      try { front = this.config.facts ? this.coordinator.store.conceptFrontmatter('notes/facts/main') : null; } catch { /* no page of the Host's */ }
+      if (front !== null && !declaresType(front, FACTS_TYPE)) {
+        console.warn('[bundle-memory] notes/facts/main has not the type facts, so its rows are not read: run scripts/facts-by-subject.ts with the agent stopped');
+      }
     }
     // A Chronicle with no memory state at all, over a bundle that was published to: refused before anything is stored in it.
     if (this.config.gitPublication && !ctx.store.listStates().some(s => s.id.endsWith(memoryStateId('')))) this.refuseLostConversation();

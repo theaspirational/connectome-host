@@ -187,7 +187,7 @@ describe('what the Host writes', () => {
   const row = (subject: string, property: string, value: string, from: string, more: object = {}) => ({ subject, property, value, from, to: '', basis: 'said Ada', ...more });
   const give = (facts: GivenFacts['facts'], names: GivenFacts['names'] = []): GivenFacts => ({ facts, names });
   const put = (pages: Pages, given: GivenFacts, limit?: number) => {
-    const done = writeFacts(given, pages, 'UTC', undefined, limit);
+    const done = writeFacts(given, pages, 'UTC', { limit });
     const after = new Map(pages.map(({ id, text }) => [id, text]));
     for (const { id, mode, content } of done.writes) {
       expect(mode).toBe(after.has(id) ? 'update' : 'create');
@@ -197,7 +197,7 @@ describe('what the Host writes', () => {
   };
   const said = (pages: Pages, subject: string, property: string, day: string) => {
     const { names, lines } = readFacts(pages, 'UTC');
-    const line = lines.find(l => names.key(l.subject) === names.key(subject) && names.key(l.property) === names.key(property));
+    const line = lines.find(l => names.subjects.key(l.subject) === names.subjects.key(subject) && names.properties.key(l.property) === names.properties.key(property));
     return line && heldText(holdsAt(line.rows, at(day)));
   };
 
@@ -230,7 +230,7 @@ describe('what the Host writes', () => {
     expect(lines.join('\n')).toBe(text);
   });
   test('a table of a person\'s own columns keeps them', () => {
-    const text = '---\ntype: facts\ntitle: A\n---\n\n| from | note | subject | property | value | basis |\n|---|---|---|---|---|---|\n| 2026-12-01 | n | A | s | on | said |\n';
+    const text = '---\ntype: facts\ntitle: A\ndescription: d\n---\n\n| from | note | subject | property | value | basis |\n|---|---|---|---|---|---|\n| 2026-12-01 | n | A | s | on | said |\n';
     expect(put([{ id: 'notes/facts/own', text }], give([row('A', 's', 'off', '2026-12-05')])).pages[0]!.text).toContain('| 2026-12-05 |  | A | s | off | said Ada |');
   });
   test('a row that is there is not written again; one that says a value again is, and the search tells since when it holds', () => {

@@ -1,64 +1,87 @@
 #!/usr/bin/env bun
 /**
  * Prepares a bundle for the `facts` option, with the agent stopped: declares the type `facts` in meta/extraction-plan.md, and brings the
- * tables of builds before rc.8 (notes/facts/main, page-2, ..., of the type Memory, many subjects on each) to a page for each subject.
+ * tables of earlier trial builds (notes/facts/main, page-2, ..., of the type Memory, many subjects on each) to a page for each subject.
  *
  *   bun scripts/facts-by-subject.ts BUNDLE [--write]
  *
  * Without --write it only says what it would do. It changes files and commits nothing: look at `git diff` and commit. A page on which a
- * person wrote something of their own stays where it is and only gets the type; rows that cannot be read go to notes/facts/unread.
+ * person changed more than rows stays where it is and only gets the type, as the page of names does; rows that cannot be read go to
+ * notes/facts/unread, under the head they had. Run again, it finds nothing to do.
  */
 import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, unlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { parseDeclaredConceptTypes } from '../bundle-store.js';
-import { bareName, cellOf, factRow, FACT_COLUMNS, FACTS_NAMES_PAGE, FACTS_PREFIX, FACTS_TYPE, frontmatterOf, isFactHead, tableRows } from '../facts.js';
-import { writeFacts, type GivenFact, type GivenName } from '../facts-write.js';
+import { cellOf, factRow, FACT_COLUMNS, FACTS_NAMES_PAGE, FACTS_PREFIX, FACTS_TYPE, frontmatterOf, isFactHead, tableRows } from '../facts.js';
+import { MAX_NAME_CHARS, writeFacts, type GivenFact } from '../facts-write.js';
 import { declaresType } from '../timeline-file.js';
 
 type Page = { id: string; text: string };
 const OLD = new RegExp(`^${FACTS_PREFIX}/(?:main|page-\\d+)$`);
-/** The words that the Host put on such a page itself. */
-const HOSTS = /^(?:Of one subject and property, the row with the latest|\s*$|\s*\|[\s:|-]+$)/;
+/** The lines that the Host and OKFy put on such a page themselves. */
+const FIELD = /^(?:type: Memory|title: Facts(?: \d+)?|description: Values that change, a dated row for each change|okf_id: .*|(?:generated|evidence|verified):(?: .*)?|[ \t]+.*)$/;
+const LINE = /^(?:Of one subject and property, the row with the latest .*older rows are history\.|\s*|\s*\|[\s:|-]+)$/;
+const standard = (columns: readonly string[]): boolean => columns.length === FACT_COLUMNS.length && FACT_COLUMNS.every((name, i) => columns[i] === name);
 
-const retyped = (text: string): string => text.replace(/^type:.*$/m, `type: ${FACTS_TYPE}`);
+/** Whether a page holds anything but the Host's own lines and rows. */
+function changedByHand(text: string): boolean {
+  const front = frontmatterOf(text);
+  if (!front || text.includes('\r')) return true;
+  const rows = new Set(tableRows(text, isFactHead).filter(({ columns }) => standard(columns)).map(({ at }) => at));
+  return !front.every(line => FIELD.test(line)) || text.split('\n').some((line, i) => i > front.length + 1 && !LINE.test(line) && !rows.has(i) && line.trim() !== `| ${FACT_COLUMNS.join(' | ')} |`);
+}
 
-/** The pages under notes/facts/ as this build has them: those to write, and the IDs of those that go. `rows`: how many rows were carried, `double` said twice. */
-export function bySubject(pages: readonly Page[]): { writes: Page[]; gone: string[]; kept: string[]; rows: number; double: number; unread: number } {
+/** The page with the type, or null where its frontmatter has no plain line for it. */
+function retyped(text: string): string | null {
+  const front = frontmatterOf(text);
+  const at = front?.findIndex(line => /^type:/.test(line)) ?? -1;
+  if (at < 0) return null;
+  const next = text.split('\n').map((line, i) => i === at + 1 ? `type: ${FACTS_TYPE}${line.endsWith('\r') ? '\r' : ''}` : line).join('\n');
+  return declaresType(next, FACTS_TYPE) ? next : null;
+}
+
+export interface Carried {
+  writes: Page[];
+  /** Old pages whose every row is on another page now. */
+  gone: string[];
+  /** Pages that only get the type. */
+  kept: string[];
+  /** Pages that would only get the type, and have no plain line for it: to be done by hand. */
+  byHand: string[];
+  rows: number;
+  /** Rows that stood twice, word for word. */
+  double: number;
+  unread: number;
+}
+
+/** The pages under notes/facts/ as this build has them. `taken`: whether anything else stands at an ID. */
+export function bySubject(pages: readonly Page[], taken: (id: string) => boolean = () => false): Carried {
   const old = pages.filter(({ id, text }) => (OLD.test(id) || id === FACTS_NAMES_PAGE) && !declaresType(text, FACTS_TYPE));
-  const own = (text: string): boolean => {
-    const rows = new Map(tableRows(text, isFactHead).map(row => [row.at, row]));
-    const start = (frontmatterOf(text)?.length ?? -2) + 2;
-    return text.split('\n').some((line, i) => i >= start && !HOSTS.test(line) && !/^\s*\|\s*subject\s*\|/.test(line) &&
-      !(rows.has(i) && rows.get(i)!.columns.every(name => (FACT_COLUMNS as readonly string[]).includes(name))));
-  };
-  const kept = old.filter(({ id, text }) => id !== FACTS_NAMES_PAGE && own(text));
-  const carried = old.filter(page => !kept.includes(page));
+  const carried = old.filter(({ id, text }) => id !== FACTS_NAMES_PAGE && !changedByHand(text));
+  const typed = old.filter(page => !carried.includes(page)).map(({ id, text }) => ({ id, text: retyped(text) }));
   const facts: GivenFact[] = [];
   const unread: string[] = [];
-  const names: GivenName[] = [];
   for (const { id, text } of carried) {
-    if (id === FACTS_NAMES_PAGE) {
-      for (const line of text.split('\n')) {
-        const m = /^\s*[-*]\s+(.+?)\s*:\s+(.+)$/.exec(line);
-        if (m) names.push({ name: bareName(m[1]!), also: m[2]!.split(/[,;]/).map(bareName).filter(Boolean) });
-      }
-      continue;
-    }
     for (const row of tableRows(text, isFactHead)) {
       const cell = cellOf(row);
-      if (typeof factRow(cell, row.tooLong, id, 'UTC') === 'string') unread.push(row.line);
+      if (typeof factRow(cell, row.tooLong, id, 'UTC') === 'string' || ['subject', 'property', 'basis'].some(name => cell(name).length > MAX_NAME_CHARS)) unread.push(row.line);
       else facts.push(Object.fromEntries(FACT_COLUMNS.map(name => [name, cell(name)])) as unknown as GivenFact);
     }
   }
-  const stay = pages.filter(page => !carried.includes(page)).map(page => kept.includes(page) ? { id: page.id, text: retyped(page.text) } : page);
-  const at = new Map(stay.map(({ id, text }) => [id, text]));
-  const done = writeFacts({ facts, names }, stay.filter(({ text }) => declaresType(text, FACTS_TYPE)), 'UTC', id => at.has(id));
-  const writes = [...stay.filter(({ id }) => kept.some(page => page.id === id)), ...done.writes.map(({ id, content }) => ({ id, text: content }))];
+  const retypedPages = typed.flatMap(({ id, text }) => text === null ? [] : [{ id, text }]);
+  const stay = [...pages.filter(page => !old.includes(page)), ...retypedPages];
+  // The old pages are there until the end, so none of their names is free.
+  const there = new Set(pages.map(({ id }) => id));
+  const done = writeFacts({ facts, names: [] }, stay.filter(({ text }) => declaresType(text, FACTS_TYPE)), 'UTC', { taken: id => there.has(id) || taken(id), everyBasis: true });
+  if (done.unusable || done.added + done.known !== facts.length) throw new Error(`${done.unusable} rows would be lost; nothing is changed`);
+  const writes = new Map([...retypedPages, ...done.writes.map(({ id, content }) => ({ id, text: content }))].map(({ id, text }) => [id, text]));
   if (unread.length) {
-    writes.push({ id: `${FACTS_PREFIX}/unread`, text: `---\ntype: ${FACTS_TYPE}\ntitle: Rows that cannot be read\ndescription: Rows of facts with a slip, to be put right\n---\n` +
-      `| ${FACT_COLUMNS.join(' | ')} |\n|${' --- |'.repeat(FACT_COLUMNS.length)}\n${unread.join('\n')}\n` });
+    let id = `${FACTS_PREFIX}/unread`;
+    for (let n = 2; there.has(id) || writes.has(id) || taken(id); n++) id = `${FACTS_PREFIX}/unread-${n}`;
+    writes.set(id, `---\ntype: ${FACTS_TYPE}\ntitle: Rows that cannot be read\ndescription: Rows of facts with a slip, to be put right\n---\n| ${FACT_COLUMNS.join(' | ')} |\n|${' --- |'.repeat(FACT_COLUMNS.length)}\n${unread.join('\n')}\n`);
   }
-  return { writes, gone: carried.map(({ id }) => id).filter(id => !writes.some(page => page.id === id)), kept: kept.map(({ id }) => id), rows: done.added, double: done.known, unread: unread.length };
+  return { writes: [...writes].map(([id, text]) => ({ id, text })), gone: carried.map(({ id }) => id), kept: retypedPages.map(({ id }) => id),
+    byHand: typed.filter(({ text }) => text === null).map(({ id }) => id), rows: done.added, double: done.known, unread: unread.length };
 }
 
 /** The text of meta/extraction-plan.md with the type declared, or null where its declaration cannot be read or there is none. */
@@ -68,7 +91,8 @@ export function withFactsType(plan: string): string | null {
   if (types.includes(FACTS_TYPE)) return plan;
   const next = /^types:[ \t]*\[.*\][ \t]*$/m.test(plan) ? plan.replace(/^(types:[ \t]*\[.*?)[ \t]*\][ \t]*$/m, `$1, ${FACTS_TYPE}]`)
     : plan.replace(/^types:[ \t]*\n([ \t]*-[ \t]+)/m, (all, dash: string) => `${all.slice(0, all.length - dash.length)}${dash}${FACTS_TYPE}\n${dash}`);
-  return parseDeclaredConceptTypes(next)?.length === types.length + 1 && parseDeclaredConceptTypes(next)!.includes(FACTS_TYPE) ? next : null;
+  const now = parseDeclaredConceptTypes(next);
+  return now?.length === types.length + 1 && now.includes(FACTS_TYPE) ? next : null;
 }
 
 if (import.meta.main) {
@@ -87,9 +111,9 @@ if (import.meta.main) {
   const folder = join(root, FACTS_PREFIX);
   const pages = !existsSync(folder) ? [] : readdirSync(folder).filter(name => name.endsWith('.md') && lstatSync(join(folder, name)).isFile())
     .map(name => ({ id: `${FACTS_PREFIX}/${name.slice(0, -3)}`, text: readFileSync(join(folder, name), 'utf8') }));
-  const { writes, gone, kept, rows, double, unread } = bySubject(pages);
-  console.log(`type facts: ${plan === planned ? 'declared already' : 'to be declared'}; ${rows} rows to ${writes.length} pages, ${double} said twice, ${unread} not readable; ` +
-    `${gone.length} old pages go${kept.length ? `; with a person's own text, only the type changes: ${kept.join(', ')}` : ''}`);
+  const { writes, gone, kept, byHand, rows, double, unread } = bySubject(pages, id => lstatSync(file(id), { throwIfNoEntry: false }) !== undefined);
+  console.log(`type facts: ${plan === planned ? 'declared already' : 'to be declared'}; ${rows} rows to pages of their subjects (${writes.length} pages to write), ${double} stood twice, ` +
+    `${unread} not readable; ${gone.length} old pages go${kept.length ? `; only the type changes: ${kept.join(', ')}` : ''}${byHand.length ? `; give these the type facts by hand: ${byHand.join(', ')}` : ''}`);
   if (flag === '--write') {
     mkdirSync(folder, { recursive: true });
     // Every row is on its new page before the old one goes.

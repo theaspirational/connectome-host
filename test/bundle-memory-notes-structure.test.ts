@@ -191,12 +191,8 @@ describe('Review lookup "tree"', () => {
     expect(listing.concepts.map((c) => c.id)).toEqual(['notes/a', 'core/r']);
     expect(listing.concepts[1]!.title.length).toBe(121);
     expect(listing.incomplete).toBe('the store could not read every concept');
-    const types: unknown[] = [];
-    const ofTypes = await listMemory(async (_name, args) => {
-      types.push(args.type);
-      return JSON.stringify({ concepts: [{ id: args.type === 'Memory' ? 'notes/z' : 'notes/b', title: 'T' }] });
-    }, undefined, ['Memory', 'Decision']);
-    expect([types, ofTypes.concepts.map(({ id }) => id)]).toEqual([['Memory', 'Decision'], ['notes/b', 'notes/z']]);
+    const rows = [{ id: 'notes/facts/a', type: 'facts' }, { id: 'notes/b', type: null }, { id: 'notes/z', type: 'Memory' }];
+    expect((await listMemory(async () => JSON.stringify({ concepts: rows }), undefined, 'facts')).concepts.map(({ id }) => id)).toEqual(['notes/b', 'notes/z']);
     await expect(listMemory(async () => JSON.stringify({ error: 'E_X', message: 'no listing' }))).rejects.toThrow('no listing');
   });
 });

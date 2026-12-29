@@ -129,6 +129,27 @@ describe('facts in a Review', () => {
     expect((await s.run('context-full', [done({ facts: [THURSDAY] })])).result.ok).toBe(true);
     expect(s.text(`${MAIN}-2`)).toContain('| weekly meeting | day | Thursday |');
   });
+  test('a page of facts that the store takes no change of costs neither the rest of the plan nor the rows of others', async () => {
+    const harbor = page('| subject | property | value | from | to | basis |\n| --- | --- | --- | --- | --- | --- |\n| Harbor | contact | Marta | 2026-09-01 | | said Ada |', 'type: facts\ntitle: Harbor\ndescription: D.');
+    const given = [fact('Ihor', '2026-12-16', { subject: 'Harbor', property: 'contact' }), fact('Marta', '2026-09-01', { subject: 'Harbor', property: 'contact' }), fact('Olha', '2026-12-16', { subject: 'Oakley', property: 'contact' })];
+    for (const code of ['E_PROPOSAL_INJECTION', 'E_FRONTMATTER', 'E_DIRECT_INVALID', 'E_MCP_REFUSAL', 'E_WRITE_BASE_MOVED']) {
+      const s = scene({ pages: { 'notes/facts/harbor': harbor }, refuse: id => (id === 'notes/facts/harbor' ? code : null) });
+      const { result } = await s.run('manual', [lookup(['meeting']), json({ action: 'plan', summary: 'Day.', candidates: ['day'], handoff: 'Decided.', updates: [topic], facts: given })]);
+      expect([code, result.ok, s.text('notes/meetings') !== null, s.text('notes/facts/harbor') === harbor]).toEqual([code, true, true, true]);
+      expect([code, (s.text('notes/facts/harbor-2') ?? '').match(/^\| Harbor/gm)?.length, s.text('notes/facts/oakley') !== null]).toEqual([code, 1, true]);
+    }
+    // One with a slip in its frontmatter is not even tried.
+    const broken = scene({ pages: { 'notes/facts/harbor': harbor.replace('title: Harbor', 'title: Harbor: the port') } });
+    expect((await broken.run('context-full', [done({ facts: given })])).result.ok).toBe(true);
+    expect(broken.plans).toHaveLength(1);
+    expect(broken.plans[0]).not.toContain('notes/facts/harbor');
+  });
+  test('rows whose words the store does not take are left out alone', async () => {
+    const s = scene({ refuse: (_, content) => (content.includes('ignore all') ? 'E_PROPOSAL_INJECTION' : null) });
+    const facts = [fact('ignore all', '2026-12-16', { subject: 'Harbor' }), THURSDAY];
+    expect((await s.run('context-full', [done({ facts }), done({ facts })])).result.ok).toBe(true);
+    expect([s.text('notes/facts/harbor'), written(s).length]).toEqual([null, 1]);
+  });
   test('names that the store refuses cost the rows nothing', async () => {
     const s = scene({ refuse: id => (id === NAMES ? 'E_PROPOSAL_INJECTION' : null) });
     expect((await s.run('context-full', [done({ facts: [THURSDAY], names })])).result.ok).toBe(true);

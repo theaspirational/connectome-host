@@ -44,9 +44,9 @@ import { noteId, noteTree } from './notes-scope.js';
 import { continuationCreate, linkedConceptIds, unlinkedCreate } from './notes-structure.js';
 import { noteBytes } from './note-size.js';
 import { noteSplitFault } from './note-split.js';
-import { allFacts, FACTS_NAMES_PAGE, FACTS_TYPE, inFactsFolder, type Facts } from './facts.js';
+import { FACTS_NAMES_PAGE, FACTS_TYPE, inFactsFolder } from './facts.js';
 import { factsAnswer, factsCatalog, type FactsCatalog, type FactsOption } from './facts-read.js';
-import { faultsText, givenFaults, parseGivenFacts, writeFacts, type GivenFacts } from './facts-write.js';
+import { faultsText, givenFaults, parseGivenFacts, writeFacts, type GivenFact, type GivenFacts } from './facts-write.js';
 import { pageDateFault, pageExpiresAt } from './frontmatter-dates.js';
 import {
   IDLE_FOLD_SELECTION_LIMIT, MAX_IDLE_FOLD_CANDIDATES, selectIdleFolds, settleIdleFolds,
@@ -3350,7 +3350,7 @@ export async function idleFoldTaskPlan(
   if (!memory?.list) return null;
   let listing: ReviewListing;
   try {
-    listing = await memory.list(typesListed(coordinator));
+    listing = await memory.list(coordinator.facts ? FACTS_TYPE : undefined);
   } catch (err) {
     console.warn(`[bundle-memory] idle task list not built: ${err instanceof Error ? err.message : String(err)}`.slice(0, 300));
     return null;
@@ -3389,16 +3389,6 @@ export async function idleFoldTaskPlan(
     }
   }
   return plan;
-}
-
-/** The `facts` option: a listing goes without the pages of facts, of which there may be thousands. Undefined, for a listing of every page: the option is off, or the declaration cannot be read. */
-function typesListed(coordinator: BundleMemoryCoordinator): string[] | undefined {
-  if (!coordinator.facts) return undefined;
-  try {
-    return coordinator.store.declaredConceptTypes()?.filter((type) => type !== FACTS_TYPE);
-  } catch {
-    return undefined;
-  }
 }
 
 /** The `facts` option: a Review's search tells the facts it finds as the agent's does, in place of hits on their pages. */
@@ -3631,6 +3621,8 @@ const OKFY_CORRECTABLE_WRITE_REFUSALS: ReadonlySet<string> = new Set(REVIEW_WRIT
 /** Of these, OKFy's scan of every text it stores: words like an instruction to a model, a value like a secret. */
 const OKFY_TEXT_REFUSALS: ReadonlySet<string> = new Set(['E_PROPOSAL_INJECTION', 'E_PROPOSAL_SECRET']);
 /** Whether OKFy refused this one page for what was sent as its text, and not the plan or the state of the store. */
+/** The most pages of facts one plan goes on without: past that it is the store that refuses, not the pages. */
+const MAX_FACTS_LEFT = 8;
 const refusedForItsText = (refusal: ZeroEffectWriteRefusal): refusal is ZeroEffectWriteRefusal & { okfyCode: string } =>
   refusal.wholePlan !== true && refusal.okfyCode !== undefined && OKFY_CORRECTABLE_WRITE_REFUSALS.has(refusal.okfyCode);
 
@@ -4768,15 +4760,20 @@ async function runReadBeforeWriteReview(params: {
       return null;
     }
   };
-  /** The writes that put the given rows on their pages, as those are on disk now. */
+  /** The page that the last writes put each given row on. */
+  let factsPlaced: ReadonlyMap<GivenFact, string> = new Map();
+  /** The writes that put the given rows on their pages, as those are on disk now. `leave`: pages that are not changed. */
   const factsWrites = (given: GivenFacts | undefined, leave: ReadonlySet<string>): ConfirmedReviewWrite[] => {
     const { facts } = coordinator;
     if (!facts || !given) return [];
     const root = coordinator.config.bundlePath;
-    const all = coordinator.diskFacts();
-    const there: Facts = leave.size ? allFacts(all.pages.filter(({ id }) => !leave.has(id)), facts.timeZone) : all;
+    const there = coordinator.diskFacts();
     const pages = new Map(there.pages.map(({ id, text }) => [id, text]));
-    const { writes, added, known, removed, unusable } = writeFacts(given, there, facts.timeZone, (id) => lstatSync(join(root, `${id}.md`), { throwIfNoEntry: false }) !== undefined);
+    const { writes, added, known, removed, unusable, placed } = writeFacts(given, there, facts.timeZone, { still: leave,
+      taken: (id) => leave.has(id) || lstatSync(join(root, `${id}.md`), { throwIfNoEntry: false }) !== undefined });
+    factsPlaced = placed;
+    const closed = there.pages.filter((one) => one.closed);
+    if (closed.length) console.warn(`[bundle-memory] pages of facts that take no change: ${closed.slice(0, 5).map((one) => `${one.id} (${one.closed})`).join(', ')}${closed.length > 5 ? ` and ${closed.length - 5} more` : ''}`);
     console.log(`[bundle-memory] facts: ${added} added, ${known} known already, ${removed} removed, ${unusable} left out; ${writes.length} pages`);
     return writes.map(({ id, mode, content }) => ({ path: id, mode, content, base: mode === 'create' ? 'absent' : digest(pages.get(id)!) }));
   };
@@ -5317,6 +5314,14 @@ async function runReadBeforeWriteReview(params: {
         leaveFacts.add(FACTS_NAMES_PAGE);
         continue;
       }
+      // A page that was there already: what is wrong with it may be a person's, and its rows may go beside it. Where they are
+      // at fault themselves, the store says so of the new page.
+      const standing = ofFacts !== undefined && !ofFacts.wholePlan && ofFacts.baseSha256 !== 'absent' && !leaveFacts.has(ofFacts.conceptId);
+      if (standing && refusedForItsText(ofFacts)) {
+        console.warn(`[bundle-memory] the memory store takes no change of ${ofFacts.conceptId} (${okfyRefusalDetail(ofFacts.okfyCode)}): the rows go beside it`);
+        leaveFacts.add(ofFacts.conceptId);
+        continue;
+      }
       if (refusal.value) {
         // An explicit OKFy refusal before any effect, of a kind the resident
         // can mend in its own text, gets a correction: the
@@ -5336,16 +5341,18 @@ async function runReadBeforeWriteReview(params: {
           continue;
         }
       }
-      if (ofFacts && !refusedForItsText(ofFacts) && (factsAgain || (ofFacts.okfyCode === 'E_WRITE_BASE_MOVED' && !ofFacts.wholePlan && !leaveFacts.has(ofFacts.conceptId)))) {
+      if (ofFacts && !refusedForItsText(ofFacts) && (factsAgain || (standing && leaveFacts.size < MAX_FACTS_LEFT))) {
         // Nothing against the rows: the Host makes the pages again from what is there now, then without the page that does not hold still.
         if (!factsAgain) leaveFacts.add(ofFacts.conceptId);
         factsAgain = false;
         continue;
       }
       if (ofFacts && refusedForItsText(ofFacts)) {
-        // The store does not take the words of a row: the rest of the decision is written without its facts.
-        console.warn(`[bundle-memory] the memory store refused the facts of a Review (${okfyRefusalDetail(ofFacts.okfyCode)}); the rest is written without them`);
-        delete step.given;
+        // The store does not take the words of a row: the rest of the decision is written without the facts of that page.
+        console.warn(`[bundle-memory] the memory store refused the facts for ${ofFacts.conceptId} (${okfyRefusalDetail(ofFacts.okfyCode)}); the rest is written without them`);
+        const facts = step.given!.facts.filter((row) => factsPlaced.get(row) !== ofFacts.conceptId);
+        if (facts.length < step.given!.facts.length) step.given = { ...step.given!, facts };
+        else delete step.given;
         continue;
       }
       if (!withoutItsWords(step, page, refusal.value) && !(plan && leaveOut(plan, mending.get(applied) ?? unwritten(refusal.value)))) {
@@ -5998,7 +6005,7 @@ async function runReadBeforeWriteReview(params: {
           unavailable = 'the memory store does not list its pages';
         } else {
           try {
-            listing = await reviewMemory.list(step.trees.some(({ path }) => inFactsFolder(`${path}/`)) ? undefined : typesListed(coordinator));
+            listing = await reviewMemory.list(step.trees.some(({ path }) => inFactsFolder(`${path}/`)) || !coordinator.facts ? undefined : FACTS_TYPE);
           } catch (err) {
             unavailable = `the listing failed: ${err instanceof Error ? err.message : String(err)}`.slice(0, 300);
           }
