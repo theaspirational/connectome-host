@@ -109,7 +109,7 @@ test('the offered schemas name what is served, and only that', async () => {
   const keys = Object.fromEntries(tools.map((t: Answer) => [t.name, Object.keys(t.inputSchema.properties).sort()]));
   expect(keys).toEqual({
     okfy_show: ['concept_id', 'max_chars', 'outline', 'section'],
-    okfy_query: ['expand', 'max_tokens', 'n', 'passages', 'text', 'type'],
+    okfy_query: ['expand', 'from', 'max_tokens', 'n', 'passages', 'text', 'to', 'type'],
     okfy_overview: ['commit', 'depth', 'listing', 'max_items', 'offset', 'prefix'],
   });
   for (const { name, description, inputSchema } of tools.slice(2) as Answer[]) {
