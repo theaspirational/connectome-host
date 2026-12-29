@@ -119,9 +119,9 @@ def log(variable, line):
 ask, record = publication_host.StdioHost._ask, publication_host.StdioHost.record
 
 
-async def _ask(self, params):
+async def _ask(self, method, params):
     try:
-        answer = await ask(self, params)
+        answer = await ask(self, method, params)
     except Exception:
         log("HOST_LOG", "refused")
         raise

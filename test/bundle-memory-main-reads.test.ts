@@ -40,15 +40,18 @@ const recipe = { agent: { strategy: { type: 'bundle-memory' } }, extensions: { '
 const memory = (): McplServerConfig => ({ id: 'memory', toolPrefix: 'memory', command: okfy, args: ['serve', bundle],
   enabledTools: ['okfy_show', 'okfy_query', 'okfy_overview', 'okfy_write'] });
 /** What the extension's own tool isolation makes of the recipe's memory server. The framework gets no server for it. */
-function memoryReads(gitPublication?: boolean): MemoryReads {
-  let isolate: ((...args: never[]) => { servers: McplServerConfig[] }) | undefined;
+function memoryReads(gitPublication?: boolean, agent: Record<string, unknown> = {}, refused: string[] = []): MemoryReads {
+  let isolate: ((...args: never[]) => { servers: McplServerConfig[]; denyToolsAtDispatch: string[] }) | undefined;
   let module: { memoryReads?: () => MemoryReads } | undefined;
   const api = new Proxy({}, { get: (_t, name) => name === 'registerToolIsolation' ? (fn: typeof isolate) => { isolate = fn; }
     : name === 'registerModule' ? (make: (ctx: object) => typeof module) => { module = make({}); }
       : name === 'usePrivateProviderAttempts' || name === 'sessionMemory' ? undefined : () => {} });
   register(api as never, { bundlePath: bundle, dnaSha256: 'a'.repeat(64),
     readBeforeWrite: { enabled: true }, nativeReview: { enabled: true, v1Window: true, v1AutoStart: true }, ...(gitPublication === undefined ? {} : { gitPublication }) });
-  expect(isolate!(...[recipe, [memory()], join(root, 'store')] as never[]).servers).toEqual([]);
+  Object.assign(agent, (recipe as { agent: object }).agent);
+  const isolated = isolate!(...[{ ...(recipe as object), agent }, [memory()], join(root, 'store')] as never[]);
+  expect(isolated.servers).toEqual([]);
+  refused.push(...isolated.denyToolsAtDispatch);
   return module!.memoryReads!();
 }
 
@@ -104,13 +107,21 @@ test('off by default: the offered schemas and a show through OKFy are as before'
   expect(await r.no('okfy_overview', { offset: 1, commit: git('rev-parse', 'main') })).toContain('unsupported notes argument');
 });
 
+test("the recipe's own lists of tools hold for the reads by their names of now and of before", () => {
+  const agent = { allowedTools: ['memory--okfy_show', 'memory--search'], denyTools: ['memory--okfy_overview'] };
+  const refused: string[] = [];
+  memoryReads(true, agent, refused);
+  expect(agent.allowedTools).toEqual(['memory--okfy_show', 'memory--search', 'memory--okfy_query', 'memory--read']);
+  expect(refused.sort()).toEqual(['memory--okfy_overview', 'memory--okfy_write', 'memory--overview']);
+});
+
 test('the offered schemas name what is served, and only that', async () => {
   const { tools } = reader();
   const keys = Object.fromEntries(tools.map((t: Answer) => [t.name, Object.keys(t.inputSchema.properties).sort()]));
   expect(keys).toEqual({
-    okfy_show: ['concept_id', 'max_chars', 'outline', 'section'],
-    okfy_query: ['expand', 'max_tokens', 'n', 'passages', 'text', 'type'],
-    okfy_overview: ['commit', 'depth', 'listing', 'max_items', 'offset', 'prefix'],
+    read: ['concept_id', 'max_chars', 'outline', 'section'],
+    search: ['expand', 'from', 'max_tokens', 'n', 'passages', 'text', 'to', 'type'],
+    overview: ['commit', 'depth', 'listing', 'max_items', 'offset', 'prefix'],
   });
   for (const { name, description, inputSchema } of tools.slice(2) as Answer[]) {
     expect([name, description]).toEqual([name, expect.stringContaining('also give the commit of the page before') as never]);
@@ -124,6 +135,21 @@ test('the offered schemas name what is served, and only that', async () => {
   expect(await r.no('okfy_write', { concept_id: 'notes/a' })).toContain('not available');
   expect(await r.no('okfy_write', { offset: 1 })).toContain('not available');
   expect(await r.no(...show('core/identity'))).toContain('notes/');
+});
+
+test('a tool answers by its own name and by OKFy\'s, which it had before, alike', async () => {
+  const r = reader();
+  expect(r.tools.map((t: Answer) => t.name)).toEqual(['search', 'read', 'overview']);
+  for (const [own, before, input] of [['read', 'okfy_show', { concept_id: 'notes/a' }], ['overview', 'okfy_overview', {}],
+    ['overview', 'okfy_overview', { offset: 1 }], ['read', 'okfy_show', { concept_id: 'core/identity' }], ['search', 'okfy_query', { text: '?' }]] as const) {
+    const answer = await r.raw(own, input);
+    expect([own, answer]).toEqual([own, await r.raw(before, input)]);
+  }
+  expect((await r.ok('read', { concept_id: 'notes/a' })).content).toContain('Page a v1');
+  // What the recipe leaves out is out by either name.
+  const two = reader({ ...memoryReads(true), tools: ['okfy_query', 'okfy_show'] });
+  expect(two.tools.map((t: Answer) => t.name)).toEqual(['search', 'read']);
+  for (const name of ['overview', 'okfy_overview', 'write', 'show', 'query']) expect(await two.no(name, {})).toContain('not available');
 });
 
 test('each call answers from main as it is then, and names the commit; drafts, the index and other branches are not shown', async () => {
@@ -396,7 +422,7 @@ for await (const line of createInterface({ input: process.stdin })) {
       standIn(`say(${JSON.stringify(JSON.stringify(answer))});`);
       const r = reader();
       expect(await r.no('okfy_query', { text: 'v1' })).toBe(`Bundle memory: the search did not run (${why}); this does not say that ` +
-        'nothing matches. Try again later, or look for the page with okfy_overview.');
+        'nothing matches. Try again later, or look for the page with memory--overview.');
       expect((await r.ok(...show('notes/a'))).content).toContain('Page a v1');
       expect((await r.ok('okfy_overview', {})).total).toBe(4);
     }

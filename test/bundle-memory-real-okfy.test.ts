@@ -186,9 +186,8 @@ for raw in proc.stdout:
         try:
             msg = json.loads(raw)
             params = msg.get("params") if isinstance(msg, dict) else None
-            is_outcome = (msg.get("method") == "host/command"
+            is_outcome = (msg.get("method") == "okfy/publication-record"
                           and isinstance(params, dict)
-                          and params.get("command") == "okfy/publication-record"
                           and isinstance(params.get("intent"), dict)
                           and params["intent"].get("outcome") not in (None, "unknown"))
             is_final = msg.get("id") in pub_ids
@@ -584,7 +583,7 @@ function preWriteRefusedReplies(h: Harness): ReplyFn[] {
 /**
  * Build a full scene over a REAL OKFy bundle:
  *   - Stretch 1 ("ONE:"): real ordinary early Review creates `notes/meetings` -> REAL OKFy anchor commit
- *     `memory(early): write: notes/meetings` + `Okfy-Operation` + `Okfy-Review-Seq`.
+ *     `memory(early): write: notes/meetings` + `Okfy-Operation` + `Okfy-Span`.
  *   - Stretch 2 ("FOUR:"): pressure skips it -> real recorded gap #N in `v1Timeline` and `v1Gaps` (with recordedAt > anchor %ct).
  *   - Stretch 3 ("FIVE:"): real ordinary early Review updates `notes/meetings` -> REAL OKFy commit after the gap.
  */
@@ -616,7 +615,7 @@ async function buildRealOkfyGapScene() {
   expect(pack.noteBody(MEET)).toContain(INITIAL_LINE);
 
   const anchorCommits = pack.commits().filter(
-    (c) => c.subject.startsWith('memory(early):') && c.body.includes('Okfy-Operation:') && c.body.includes('Okfy-Review-Seq:'),
+    (c) => c.subject.startsWith('memory(early):') && c.body.includes('Okfy-Operation:') && c.body.includes('Okfy-Span:'),
   );
   expect(anchorCommits.length).toBeGreaterThanOrEqual(1);
 
@@ -704,9 +703,9 @@ describe.skipIf(!OKFY_PYTHON)(`B3 gap retry with real OKFy (${SUPPORTS_GIT_PUBLI
       }),
     )).toBe(2);
 
-    // Real OKFy committed a timeline-only `memory(gap #N):` commit with `Okfy-Review-Seq`.
+    // Real OKFy committed a timeline-only `memory(gap #N):` commit with `Okfy-Span`.
     const timelineOnlyCommit = pack.commits().find(
-      (c) => c.subject.startsWith(`memory(gap #${gap.ordinal}):`) && c.body.includes(`Okfy-Review-Seq: ${gap.fromSequence}-${gap.throughSequence}`),
+      (c) => c.subject.startsWith(`memory(gap #${gap.ordinal}):`) && c.body.includes(`Okfy-Span: ${gap.fromSequence}-${gap.throughSequence}`),
     );
     expect(timelineOnlyCommit).toBeDefined();
     expect(timelineOnlyCommit!.paths.some((p) => p.startsWith('notes/timeline/'))).toBe(true);
@@ -747,7 +746,7 @@ describe.skipIf(!OKFY_PYTHON)(`B3 gap retry with real OKFy (${SUPPORTS_GIT_PUBLI
       (c) => c.subject.startsWith(`memory(gap #${gap.ordinal}):`) && c.paths.includes(`${MEET}.md`),
     );
     expect(noteCommit).toBeDefined();
-    expect(noteCommit!.body).toContain(`Okfy-Review-Seq: ${gap.fromSequence}-${gap.throughSequence}`);
+    expect(noteCommit!.body).toContain(`Okfy-Span: ${gap.fromSequence}-${gap.throughSequence}`);
     // Each pass that was recorded has a page of its own: what the second one found is on it, for Idle Review.
     const records = [...new Set(pack.commits().filter((c) => c.subject.startsWith(`memory(gap #${gap.ordinal}):`))
       .flatMap((c) => c.paths.filter((path) => path.startsWith('notes/timeline/'))))].map((path) => pack.noteBody(path.replace(/\.md$/, '')));
@@ -757,7 +756,7 @@ describe.skipIf(!OKFY_PYTHON)(`B3 gap retry with real OKFy (${SUPPORTS_GIT_PUBLI
     expect(await tickLateAt(r2, secondRetryAt + 30 * RETRY_DAY)).toBe(0);
     expect(pack.head()).toBe(headDone);
     console.log('[S1-OKFY-COMMITS]', pack.commits().filter((c) => c.body.includes('Okfy-Operation:')).map((c) => ({
-      subject: c.subject, seq: c.body.match(/^Okfy-Review-Seq:.*$/m)?.[0] ?? null, paths: c.paths,
+      subject: c.subject, seq: c.body.match(/^Okfy-Span:.*$/m)?.[0] ?? null, paths: c.paths,
     })));
     pack.verifyDsStoreUnchanged();
     await r2.fw.stop();
@@ -841,7 +840,7 @@ describe.skipIf(!OKFY_PYTHON)(`B3 gap retry with real OKFy (${SUPPORTS_GIT_PUBLI
     );
     expect(gapNoteCommit).toBeDefined();
     expect(gapNoteCommit!.body).toContain('Okfy-Operation:');
-    expect(gapNoteCommit!.body).toContain(`Okfy-Review-Seq: ${gap.fromSequence}-${gap.throughSequence}`);
+    expect(gapNoteCommit!.body).toContain(`Okfy-Span: ${gap.fromSequence}-${gap.throughSequence}`);
     expect(gapAccounts(h)).toMatchObject([{ throughSequence: gap.throughSequence, reason: 'notes-written' }]);
     expect(await tickLateAt(h, clock.now + 30 * RETRY_DAY)).toBe(0);
 
@@ -869,7 +868,7 @@ describe.skipIf(!OKFY_PYTHON)(`B3 gap retry with real OKFy (${SUPPORTS_GIT_PUBLI
     );
     expect(gapNoteCommits).toHaveLength(1);
     console.log('[S2-OKFY-COMMITS]', pack.commits().filter((c) => c.body.includes('Okfy-Operation:')).map((c) => ({
-      subject: c.subject, seq: c.body.match(/^Okfy-Review-Seq:.*$/m)?.[0] ?? null, paths: c.paths,
+      subject: c.subject, seq: c.body.match(/^Okfy-Span:.*$/m)?.[0] ?? null, paths: c.paths,
     })));
     pack.verifyDsStoreUnchanged();
     await r.fw.stop();
@@ -931,7 +930,7 @@ describe.skipIf(!OKFY_PYTHON)(`B3 gap retry with real OKFy (${SUPPORTS_GIT_PUBLI
       })),
     )).toBe(2);
 
-    // Request referenced the exact rows, closed with gap: null, added NO timeline entry, and real OKFy committed with `Okfy-Review-Seq` and no `gap #`.
+    // Request referenced the exact rows, closed with gap: null, added NO timeline entry, and real OKFy committed with `Okfy-Span` and no `gap #`.
     expect(JSON.stringify(lateRequests(h).at(-1)!.messages)).toContain(`messages ${sixSeq} to ${sixSeq}`);
     expect(h.strategy.getV1LateReviewStatus().last).toEqual({ gap: null, outcome: 'recorded' });
     expect(h.strategy.getV1Timeline()).toEqual(timelineBefore);
@@ -939,14 +938,14 @@ describe.skipIf(!OKFY_PYTHON)(`B3 gap retry with real OKFy (${SUPPORTS_GIT_PUBLI
     expect(pack.noteBody(MEET)).toContain(V1GAPS_APPEND_LINE);
 
     const v1GapsCommit = pack.commits().find(
-      (c) => c.paths.includes(`${MEET}.md`) && c.body.includes(`Okfy-Review-Seq: ${sixSeq}-${sixSeq}`),
+      (c) => c.paths.includes(`${MEET}.md`) && c.body.includes(`Okfy-Span: ${sixSeq}-${sixSeq}`),
     );
     expect(v1GapsCommit).toBeDefined();
     expect(v1GapsCommit!.subject).toStartWith('memory(unknown):');
     expect(v1GapsCommit!.subject).not.toContain('gap #');
 
     // Roll back Chronicle to before the write (re-exposing v1Gaps-only range with no account, keeping timeline gap 1 held):
-    // real `Okfy-Review-Seq` commit blocks repeat of sequences sixSeq-sixSeq!
+    // real `Okfy-Span` commit blocks repeat of sequences sixSeq-sixSeq!
     const headAfter = pack.head();
     await h.cm.switchBranch(h.cm.branchAt(branchBeforeWrite));
     saveRawState(h, (raw) => {
@@ -966,11 +965,11 @@ describe.skipIf(!OKFY_PYTHON)(`B3 gap retry with real OKFy (${SUPPORTS_GIT_PUBLI
     );
     expect(pack.head()).toBe(headAfter);
     const v1GapsWrites = pack.commits().filter(
-      (c) => c.paths.includes(`${MEET}.md`) && c.body.includes(`Okfy-Review-Seq: ${sixSeq}-${sixSeq}`),
+      (c) => c.paths.includes(`${MEET}.md`) && c.body.includes(`Okfy-Span: ${sixSeq}-${sixSeq}`),
     );
     expect(v1GapsWrites).toHaveLength(1);
     console.log('[S3-OKFY-COMMITS]', pack.commits().filter((c) => c.body.includes('Okfy-Operation:')).map((c) => ({
-      subject: c.subject, seq: c.body.match(/^Okfy-Review-Seq:.*$/m)?.[0] ?? null, paths: c.paths,
+      subject: c.subject, seq: c.body.match(/^Okfy-Span:.*$/m)?.[0] ?? null, paths: c.paths,
     })));
     pack.verifyDsStoreUnchanged();
     await h.fw.stop();
@@ -1072,7 +1071,7 @@ describe.skipIf(!OKFY_PYTHON)(`B3 gap retry with real OKFy (${SUPPORTS_GIT_PUBLI
     expect(gapWrites).toHaveLength(1);
     console.log('[S4b-INTERRUPTED-POST-WRITE]', {
       status: r2.strategy.getV1GapRetryStatus(),
-      gapWrites: gapWrites.map((c) => ({ subject: c.subject, seq: c.body.match(/^Okfy-Review-Seq:.*$/m)?.[0] ?? null, paths: c.paths })),
+      gapWrites: gapWrites.map((c) => ({ subject: c.subject, seq: c.body.match(/^Okfy-Span:.*$/m)?.[0] ?? null, paths: c.paths })),
     });
     pack.verifyDsStoreUnchanged();
     scene2.pack.verifyDsStoreUnchanged();
@@ -1232,7 +1231,7 @@ describe.skipIf(!OKFY_PYTHON)(`B3 gap retry with real OKFy (${SUPPORTS_GIT_PUBLI
       retryStatus: r.strategy.getV1GapRetryStatus(),
       outstandingAfterRecovery: (r.coordinator.publications?.outstanding() ?? []).length,
       gapNoteCommits: gapNoteCommits.map((c) => ({
-        subject: c.subject, seq: c.body.match(/^Okfy-Review-Seq:.*$/m)?.[0] ?? null, paths: c.paths,
+        subject: c.subject, seq: c.body.match(/^Okfy-Span:.*$/m)?.[0] ?? null, paths: c.paths,
       })),
     });
     expect(sent).toBe(0);

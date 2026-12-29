@@ -221,17 +221,21 @@ the grant before you have seen which.
   OKFy sees any. AF also denies enabled non-read names for the resident.
   Generic Host, unknown-caller and module-origin AF calls meet the same checks.
   Neither actor strings nor the review's running state grant authority.
-- `okfy_show` accepts a single canonical ID under `notes/`, not batches,
-  links, or core/DNA IDs. The Host itself lists the notes (`okfy_overview`);
-  `okfy_query` is OKFy's own search, which the Host limits to `notes/` and,
+- `enabledTools` names the reads as OKFy does (`okfy_query`, `okfy_show`,
+  `okfy_overview`); the agent has them as `memory--search`, `memory--read` and
+  `memory--overview`. A call by an old name (`memory--okfy_show`) is still answered.
+- `memory--read` accepts a single canonical ID under `notes/`, not batches,
+  links, or core/DNA IDs. The Host itself lists the notes (`memory--overview`);
+  `memory--search` is OKFy's own search, which the Host limits to `notes/` and,
   under `gitPublication`, to the confirmed commit. A Memory Review searches
   the same way. No lexicon expansion, passages, tag filters, history, index
-  text, or shard views. Use `okfy_query`
+  text, or shard views. Use `memory--search`
   with `text` (and optionally `n`, `max_tokens`, `expand:false`,
-  `passages:false`; `max_tokens` is an approximate budget for the excerpts of all results together), and `okfy_overview` with `listing:true`, optionally
+  `passages:false`; `max_tokens` is an approximate budget for the excerpts of all results together), and `memory--overview` with `listing:true`, optionally
   `max_items` and `offset`. The search leaves the Host's timeline records
   (`notes/timeline/`) out; `type:"timeline"` searches them alone, and no other
-  `type` is taken. It takes the first 1000 characters of a longer text and says so. With an OKFy that cannot
+  `type` is taken. `from` and `to` (ISO 8601, as `memory--timeline` reads them) keep the records whose stretch of
+  conversation reaches into the period, and make it a search of the records alone. It takes the first 1000 characters of a longer text and says so. With an OKFy that cannot
   search one folder or commit, or that gives no answer, the call says that the search did not run; the other
   two reads go on. The ordinary tool schemas describe these scoped reads.
   Topic lists and trees skip timeline records. Pass `prefix:"notes/timeline"`
@@ -731,7 +735,7 @@ it needs cannot be read, the tools say that the notes cannot be read now; they d
 not fall back to disk. This also holds when `notes/` has more than 100,000 entries,
 counted once for each path, or folders more than 32 deep. `epoch` in an answer
 compares OKFy's last publication record with that branch (`on-main`, whatever
-its name, `mismatch`, `none`, `unverified`) and never stops a read. `okfy_show` takes
+its name, `mismatch`, `none`, `unverified`) and never stops a read. `memory--read` takes
 `concept_id`, `max_chars`, `section` and `outline`.
 
 The journal's recorded core file list is then bound to evidence the journal

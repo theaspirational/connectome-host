@@ -707,7 +707,8 @@ agents: [withToolIsolation(agentConfig, isolated)],
 
     const autoContinueWarning = autoContinueSupportWarning(recipe, framework.getAgent(agentName) ?? undefined);
     if (autoContinueWarning) console.warn(autoContinueWarning);
-    warnUnknownDeniedTools(recipe, framework.listToolClasses().map((t) => t.tool));
+    // What the isolation refuses is a name it knows, though it may offer the tool by another.
+    warnUnknownDeniedTools(recipe, [...framework.listToolClasses().map((t) => t.tool), ...(isolated?.denyToolsAtDispatch ?? [])]);
 
     {
       const alarmCapable = strategy as unknown as {

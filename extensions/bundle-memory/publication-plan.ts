@@ -4,11 +4,11 @@
  *
  * What OKFy does (213d8aee), only when it is started with `OKFY_PUBLICATION_SCRATCH`:
  *
- *  1. `okfy_plan_begin` `{ plan_id, actor, write_origin? }` clones the verified branch HEAD and answers `{ version: 1,
- *     effect: "open", plan_id, ref, old, core }`; `core` is every core/ page of the staged view, byte for byte.
+ *  1. `okfy_plan_begin` `{ plan_id, actor, label?, span?, watch }` clones the verified branch HEAD and answers `{ version: 1,
+ *     effect: "open", plan_id, ref, old, watched }`; `watched` is every page of the watched folders (core/) in the staged view, byte for byte.
  *  2. `okfy_write` and `okfy_reorganize` take `plan_id`, and their `operation_id` is the step's ID. They answer
  *     `{ effect: "staged" | "no-op", persisted: false, channel: "plan", plan_id, step, operation_id, request, bases,
- *     versions, replayed, core }`, or a refusal, after which the earlier steps are still staged.
+ *     versions, replayed, watched }`, or a refusal, after which the earlier steps are still staged.
  *  3. `okfy_show` and `okfy_links` take `plan_id` and then read the staged view.
  *  4. `okfy_plan_publish` `{ plan_id, steps }`, `steps` being every staged step in order. With the writer lock held and
  *     the one commit built, OKFy sends `okfy/publication-ready` on the same stdio and waits. Only an answer
@@ -92,11 +92,11 @@ export class PublicationPlan {
     private readonly old: string, private pages: StagedCorePage[]) {}
 
   static async begin(id: string, input: Fields, on: PlanConnection): Promise<PublicationPlan> {
-    const said = await ask(on, id, PLAN_BEGIN_TOOL, { ...input, plan_id: id });
+    const said = await ask(on, id, PLAN_BEGIN_TOOL, { ...input, watch: ['core/'], plan_id: id });
     try {
       if (said.version !== 1 || said.effect !== 'open' || said.plan_id !== id || typeof said.ref !== 'string' || !BRANCH_REF_RE.test(said.ref) ||
           typeof said.old !== 'string' || !GIT_ID_RE.test(said.old)) throw new Error('OKFy opened no plan of the known form');
-      return new PublicationPlan(id, on, said.ref, said.old, readCore(said.core));
+      return new PublicationPlan(id, on, said.ref, said.old, readCore(said.watched));
     } catch (err) {
       // Whatever plan it has open now is not this one.
       on.lost();
@@ -133,7 +133,7 @@ export class PublicationPlan {
       if ((said.effect !== 'staged' && said.effect !== 'no-op') || said.persisted !== false || said.channel !== 'plan' ||
           said.plan_id !== this.id || said.operation_id !== operationId || said.step !== this.steps.length + 1 || said.replayed !== false ||
           typeof said.request !== 'string' || !SHA256_RE.test(said.request)) throw new Error('OKFy gave no answer of the known form to a step');
-      const [from, to, core] = [readVersions(said.bases), readVersions(said.versions), readCore(said.core)];
+      const [from, to, core] = [readVersions(said.bases), readVersions(said.versions), readCore(said.watched)];
       if (!isDeepStrictEqual(Object.fromEntries(from), { ...bases })) throw new Error('OKFy staged a step on other bases');
       if ([...to.keys()].some(id => !from.has(id))) throw new Error('OKFy changed a page that the step does not name');
       for (const id of from.keys()) if (!to.has(id)) to.set(id, 'absent');
@@ -234,10 +234,10 @@ export class PublicationPlan {
     this.phase = 'ready';
     const said = fields(value);
     const next = said?.new;
-    if (!hasExactly(said, ['version', 'plan_id', 'ref', 'old', 'new', 'steps', 'core', 'request']) || said.version !== 1 ||
+    if (!hasExactly(said, ['version', 'plan_id', 'ref', 'old', 'new', 'steps', 'watched', 'request']) || said.version !== 1 ||
         said.plan_id !== this.id || said.ref !== this.ref || said.old !== this.old ||
         typeof next !== 'string' || !GIT_ID_RE.test(next) || next.length !== this.old.length || next === this.old ||
-        !isDeepStrictEqual(said.steps, this.steps) || !isDeepStrictEqual(said.core, digests(this.pages)) ||
+        !isDeepStrictEqual(said.steps, this.steps) || !isDeepStrictEqual(said.watched, digests(this.pages)) ||
         said.request !== planRequestSha256(this.bases, this.requests) ||
         ![...this.versions].some(([id, version]) => version !== this.bases.get(id))) {
       throw new Error('this is not the plan that was staged');

@@ -2299,8 +2299,8 @@ export interface ReviewWriteJournal {
    */
   origin?: import('./write-origin.js').ReviewWriteOrigin;
   /**
-   * Present (and `true`) when the plan's writes also carry the origin as OKFy's structured field `write_origin`,
-   * from which OKFy forms the commit subject: the connected OKFy listed the field when the plan began.
+   * Present (and `true`) when the plan's writes also carry the origin as OKFy's fields `label` and `span` (before rc.8 as one,
+   * `write_origin`), from which OKFy forms the commit message: the connected OKFy listed them when the plan began.
    * Recorded so that the request of an operation is given by the journal alone. Absent: the `note` alone.
    */
   originStructured?: true;

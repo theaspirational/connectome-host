@@ -14,6 +14,11 @@ import { modelOf, ScriptedAdapter, until } from './presented-host.js';
 const recipeWith = (agent: Record<string, unknown>) =>
   validateRecipe({ name: 'r', agent: { systemPrompt: 'sys', ...agent }, modules: { subagents: true, heartbeat: true } });
 
+test("the agent's config holds the recipe's own allowedTools list: a tool isolation that adds a name to it reaches the agent", () => {
+  const recipe = recipeWith({ allowedTools: ['memory--read'] });
+  expect(buildFrameworkAgentConfig(recipe, 'parent', modelOf('parent'), undefined).allowedTools).toBe(recipe.agent.allowedTools as never);
+});
+
 /** A running host whose recipe denies `denyTools`. Beside its resident `parent` runs `narrow`, which an extension
  *  denied `observers--revoke` too. `ran` is what the calls of `observers--grant` and `observers--revoke` reached. */
 async function host(denyTools: string[]) {

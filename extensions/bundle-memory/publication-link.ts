@@ -13,9 +13,8 @@
  *     commit (publication-plan.ts). There is no write outside a plan on this
  *     connection. One plan at a time.
  *  2. While `okfy_plan_publish` runs it sends requests on the same stdio: method
- *     `host/command`, params `{ command, ready }` with PUBLICATION_READY_COMMAND,
- *     answered `{ attempt }`; then `{ command, intent }` with
- *     PUBLICATION_RECORD_COMMAND, answered `{ stored: true }` once the intent is
+ *     PUBLICATION_READY, params `{ ready }`,
+ *     answered `{ attempt }`; then PUBLICATION_RECORD, params `{ intent }`, answered `{ stored: true }` once the intent is
  *     on disk. An error, any other result, the end of the input or a deadline
  *     ends the publication, and no later answer is taken. Input is read while the tool runs.
  *  3. `okfy_publication_recover` `{ intent }` answers
@@ -33,9 +32,9 @@
  *     intent and changes nothing. It and (3) name the leftover Git lock files of
  *     an uncertain answer in `locks`.
  *
- * `host/command` is agent-framework's existing server-to-host request; its
- * authority (`allowHostCommands`) is given to this private connection alone,
- * which AF does not know, and only these two commands are answered on it.
+ * Both are OKFy's own methods. Agent-framework hands them to this private
+ * connection alone (`answerRequests`), which its framework does not know, and
+ * answers any other on it as unknown.
  *
  * The Host asks for no `okfy_propose`.
  *
@@ -53,9 +52,10 @@ import type { OkfyProcessOwner } from './okfy-process.js';
 import { OkfyWriteRefusedError } from './okfy.js';
 import type { PublicationContradiction, PublicationIntent, PublicationJournal } from './publication-journal.js';
 import { PLAN_BEGIN_TOOL, PLAN_DISCARD_TOOL, PLAN_PUBLISH_TOOL, PublicationPlan, fields, hasExactly, type Fields } from './publication-plan.js';
+import { REVIEW_ACTOR } from './write-origin.js';
 
-export const PUBLICATION_READY_COMMAND = 'okfy/publication-ready';
-export const PUBLICATION_RECORD_COMMAND = 'okfy/publication-record';
+export const PUBLICATION_READY = 'okfy/publication-ready';
+export const PUBLICATION_RECORD = 'okfy/publication-record';
 export const PUBLICATION_RECOVER_TOOL = 'okfy_publication_recover';
 export const PUBLICATION_STATUS_TOOL = 'okfy_publication_status';
 export const PUBLICATION_LEDGER_TOOL = 'okfy_publication_ledger';
@@ -296,10 +296,11 @@ export function lostConversation(git: Pick<BundleStore, 'gitAnswer' | 'rootPath'
     `that goes with this bundle, best one taken together with it. Leave the bundle, ${git.rootPath}, and ${EPOCH} as they are.`;
 }
 
-/** True when a `tools/list` inventory shows the publication contract. */
+/** True when a `tools/list` inventory shows the publication contract: every tool of it, and a plan that shows the folders it is asked to watch. */
 export function okfyTakesPublication(tools: unknown): boolean {
   if (!Array.isArray(tools)) return false;
-  return ['okfy_write', 'okfy_reorganize', PLAN_BEGIN_TOOL, PLAN_PUBLISH_TOOL, PLAN_DISCARD_TOOL, PUBLICATION_STATUS_TOOL,
+  const begin = fields(fields(tools.find(t => fields(t)?.name === PLAN_BEGIN_TOOL))?.inputSchema);
+  return fields(begin?.properties)?.watch !== undefined && ['okfy_write', 'okfy_reorganize', PLAN_BEGIN_TOOL, PLAN_PUBLISH_TOOL, PLAN_DISCARD_TOOL, PUBLICATION_STATUS_TOOL,
     PUBLICATION_RECOVER_TOOL, PUBLICATION_LEDGER_TOOL, PUBLICATION_RECONCILE_TOOL].every(name => tools.some(t => fields(t)?.name === name));
 }
 
@@ -332,18 +333,18 @@ export function linkPublications(
   /** The attempts this client was given; an intent for any other is not stored. */
   const mine = new Set<string>();
   let lost = false;
-  const answer = (params: unknown): Fields => {
+  const answer = (method: unknown, params: unknown): Fields => {
     const said = fields(params);
     const journal = journalOf();
     if (!journal || !current) throw new Error('no publication of this client');
-    if (hasExactly(said, ['command', 'ready']) && said.command === PUBLICATION_READY_COMMAND) {
+    if (method === PUBLICATION_READY && hasExactly(said, ['ready'])) {
       const attempt = current.ready(said.ready);
       mine.add(attempt);
       return { attempt };
     }
     const intent = fields(said?.intent);
     const attempt = intent?.attempt;
-    if (!hasExactly(said, ['command', 'intent']) || said.command !== PUBLICATION_RECORD_COMMAND || !intent ||
+    if (method !== PUBLICATION_RECORD || !hasExactly(said, ['intent']) || !intent ||
         typeof attempt !== 'string' || !mine.has(attempt)) throw new Error('not a publication of this client');
     // An outcome may still come after its call was given up; a first intent may not.
     if (!journal.get(attempt)?.intent && !current.takes(attempt, intent)) throw new Error('not the announced publication');
@@ -352,13 +353,13 @@ export function linkPublications(
   };
   const owner: Required<Omit<OkfyProcessOwner, 'starting'>> = {
     started(connection) {
-      connection.on('host-command', (params: unknown, responder?: {
+      connection.answerRequests([PUBLICATION_READY, PUBLICATION_RECORD]);
+      connection.on('server-request', ({ method, params }: { method: string; params: unknown }, responder: {
         respond(result: unknown): void; respondError(code: number, message: string): void;
       }) => {
-        if (!responder) return;
         let result: Fields;
         try {
-          result = answer(params);
+          result = answer(method, params);
         } catch {
           return responder.respondError(-32000, 'refused: nothing was stored for this');
         }
@@ -388,7 +389,7 @@ export function linkPublications(
   const removeLeftClones = async (): Promise<void> => {
     try {
       if (!clonesLeft() || !await supported()) return;
-      await (await PublicationPlan.begin(randomUUID(), { actor: 'memory-review/1' }, plansOn)).discard();
+      await (await PublicationPlan.begin(randomUUID(), { actor: REVIEW_ACTOR }, plansOn)).discard();
     } catch { /* refused, or the client is lost: the next plan or the next client does it */ }
   };
 

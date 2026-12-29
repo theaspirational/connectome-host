@@ -95,8 +95,9 @@ describe('one plan, one publication', () => {
       expect(await run().catch(e => e)).toBeInstanceOf(OkfyWriteRefusedError);
     }
     await h.stop();
-    for (const without of ['okfy_plan_begin', 'okfy_plan_publish', 'okfy_publication_status']) {
-      const bare = await start({ env: { WITHOUT: without } });
+    // The last is an OKFy from before `watch`, which would answer no page of core/.
+    for (const env of [{ WITHOUT: 'okfy_plan_begin' }, { WITHOUT: 'okfy_plan_publish' }, { WITHOUT: 'okfy_publication_status' }, { NO_WATCH: '1' }] as Array<Record<string, string>>) {
+      const bare = await start({ env });
       expect(await bare.review([create('notes/x', 'X.')])).toMatchObject({ ok: false });
       await bare.look();
       expect(bare.coordinator.getUnreconciledWrite()).toMatchObject({ publication: 'adapter-unsupported' });

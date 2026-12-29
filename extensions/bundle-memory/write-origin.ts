@@ -8,12 +8,8 @@
  */
 export const REVIEW_WRITE_TRIGGERS = ['early', 'cache-ttl', 'quiet', 'context-full', 'gap', 'manual', 'proactive', 'unknown'] as const;
 export type ReviewWriteTrigger = typeof REVIEW_WRITE_TRIGGERS[number];
-/**
- * The triggers every OKFy that takes `write_origin` knows. A later one (`quiet`) goes as the structured field only
- * to an OKFy whose `okfy_write` lists it (okfy.ts, okfyWriteTakesOrigin); to any other, the write carries the
- * `note` alone, so an older OKFy never refuses the write for a word it does not know.
- */
-export const FIRST_REVIEW_WRITE_TRIGGERS: readonly ReviewWriteTrigger[] = ['early', 'cache-ttl', 'context-full', 'gap', 'manual', 'proactive', 'unknown'];
+/** Who OKFy is told writes: the actor of every Review write, and the trailer `Okfy-Actor` of its commit. */
+export const REVIEW_ACTOR = 'memory-review/1';
 
 /** What an operator is told a Review of each trigger is. The one place for these names. */
 const REVIEW_NAMES: Readonly<Record<ReviewWriteTrigger, string>> = {
@@ -116,18 +112,16 @@ export function isReviewWriteOrigin(value: unknown): value is ReviewWriteOrigin 
 }
 
 /**
- * The record as OKFy's `okfy_write` takes it in its field `write_origin` (OKFy's okfy-label-2): OKFy checks it
- * against its own closed list and forms the commit subject from it (`memory(cache-ttl): ...`,
- * `memory(gap #3): ...`), with the bounds in a trailer. From the record alone; undefined for no record or
- * one that is not valid. Sent only to an OKFy that lists the field (okfy.ts, okfyWriteTakesOrigin).
+ * The record as OKFy's `okfy_write` takes it, in its fields `label` and `span`: OKFy gives neither a meaning, puts the
+ * label in the commit subject (`memory(cache-ttl): ...`, `memory(gap #3): ...`) and the bounds in the trailer
+ * `Okfy-Span`, which bundle-store.ts reads. From the record alone; empty for no record or one that is not valid. Sent only
+ * to an OKFy that lists the fields (okfy.ts, okfyWriteTakesOrigin).
  */
-export function reviewWriteWire(origin: ReviewWriteOrigin | undefined): Record<string, unknown> | undefined {
-  if (origin === undefined || !isReviewWriteOrigin(origin)) return undefined;
+export function reviewWriteWire(origin: ReviewWriteOrigin | undefined): { label?: string; span?: [number, number] } {
+  if (origin === undefined || !isReviewWriteOrigin(origin)) return {};
   return {
-    kind: 'memory-review',
-    trigger: origin.trigger,
-    ...(origin.gap !== undefined ? { gap: origin.gap } : {}),
-    ...(origin.fromSequence !== undefined ? { seq: [origin.fromSequence, origin.throughSequence] } : {}),
+    label: origin.trigger === 'gap' ? `gap #${origin.gap}` : origin.trigger,
+    ...(origin.fromSequence !== undefined ? { span: [origin.fromSequence, origin.throughSequence!] } : {}),
   };
 }
 
