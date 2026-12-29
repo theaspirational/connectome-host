@@ -142,19 +142,6 @@ describe.skipIf(!OKFY_PYTHON)('ordinary okfy_query: timeline records and large b
     expect(read.ok && [...read.text.matchAll(/^\[h(\d)\]/gm)].map(match => match[1])).toEqual(['2', '3', '4']);
   });
 
-  test('dates that do not exist or stand the wrong way round are refused before OKFy is asked', async () => {
-    const root = bundle({ 'notes/a.md': 'invoice' });
-    for (const [input, why] of [
-      [{ from: '2026-02-30' }, '"from" is not a date that exists'],
-      [{ to: 'yesterday' }, '"to" must be an ISO 8601 date'],
-      [{ from: '0900-01-01' }, '"from" is before the year 1000'],
-      [{ from: 20261216 }, '"from" must be an ISO 8601 date'],
-      [{ from: '2026-12-17', to: '2026-12-16' }, '"from" is after "to"'],
-    ] as const) {
-      await expect(scopedSearch(root, { text: 'invoice', ...input }, () => { throw new Error('OKFy was asked'); })).rejects.toThrow(why);
-    }
-  });
-
   test('more than 2000 pages: one search reads them all, the list and the tree answer; nothing is refused', async () => {
     const files: Record<string, string> = {};
     for (let i = 0; i < 2500; i++) files[`notes/n/p${String(i).padStart(4, '0')}.md`] = i === 2400 ? 'needle here' : `page ${i}`;
@@ -565,6 +552,32 @@ test.skipIf(!OKFY_PYTHON)('a day is found through type "timeline", its unreviewe
 
 describe('ordinary okfy_query: OKFy', () => {
   const search = (answer: Record<string, unknown>) => scopedSearch(bundle({ 'notes/a.md': 'x' }), { text: 'x' }, async () => answer);
+
+  test('from and to go to OKFy as the instants they mean, over the timeline records alone; empty ones are none', async () => {
+    const root = bundle({ 'notes/a.md': 'invoice' });
+    const asked = async (input: object) => {
+      let sent: Record<string, unknown> = {};
+      const answer = await scopedSearch(root, { text: 'invoice', ...input }, async (query) => { sent = query; return { results: [], prefix: query.prefix }; });
+      return [sent.prefix, sent.period_from, sent.period_to, (answer as { type?: string }).type];
+    };
+    expect(await asked({ from: '2026-12-16', to: '2026-12-16' })).toEqual(['notes/timeline/', '2026-12-16T00:00:00.000Z', '2026-12-16T23:59:59.999Z', 'timeline']);
+    expect(await asked({ type: 'timeline', from: '2026-12-16T09:00+02:00' })).toEqual(['notes/timeline/', '2026-12-16T07:00:00.000Z', undefined, 'timeline']);
+    expect(await asked({ from: '', to: null })).toEqual(['notes/', undefined, undefined, undefined]);
+  });
+
+  test('dates that do not exist or stand the wrong way round are refused before OKFy is asked', async () => {
+    const root = bundle({ 'notes/a.md': 'invoice' });
+    for (const [input, why] of [
+      [{ from: '2026-02-30' }, '"from" is not a date that exists'],
+      [{ to: 'yesterday' }, '"to" must be an ISO 8601 date'],
+      [{ from: '0900-01-01' }, '"from" is not a year from 1000 to 9999'],
+      [{ to: '9999-12-31T23:59:59-05:00' }, '"to" is not a year from 1000 to 9999'],
+      [{ from: 20261216 }, '"from" must be an ISO 8601 date'],
+      [{ from: '2026-12-17', to: '2026-12-16' }, '"from" is after "to"'],
+    ] as const) {
+      await expect(scopedSearch(root, { text: 'invoice', ...input }, () => { throw new Error('OKFy was asked'); })).rejects.toThrow(why);
+    }
+  });
 
   test('an OKFy that does not name the folder and version it searched gives no result, and the agent is told so', async () => {
     const old = { results: [{ id: 'notes/a', score: 1 }], expanded_query: 'x' };

@@ -36,7 +36,7 @@ export const V1_TIMELINE_TOOL: ToolDefinition = {
   name: V1_TIMELINE_TOOL_NAME,
   description:
     'What happened in a period you know the dates of: the record of your own past conversation, oldest first. To find ' +
-    'something by its words, in a period or when you do not know when it happened, use memory--okfy_query with type ' +
+    'something by its words, among the records of some dates (its from and to) or when you do not know when it happened, use memory--okfy_query with type ' +
     '"timeline" instead; for what holds now, search the notes with it, since a later entry or a note may have overtaken an old one. ' +
     'One entry for each stretch a memory Review went through: when it was, the record written then (what was asked, ' +
     'decided and done, and what stayed open) and which notes were written. One entry for each stretch that was not ' +
@@ -73,8 +73,8 @@ export type V1TimelineReadResult = { ok: true; text: string } | { ok: false; err
 
 const ISO = /^(\d{4}-\d{2}-\d{2})(?:T(\d{2}:\d{2})(?::(\d{2})(?:\.(\d{1,3}))?)?(Z|[+-]\d{2}:\d{2})?)?$/;
 
-/** An argument's instant in ms: a date alone is the start (`from`) or the last millisecond (`to`) of that UTC day. The search of the notes reads its dates with it too. */
-export function instant(value: unknown, name: 'from' | 'to'): number {
+/** An argument's instant in ms: a date alone is the start (`from`) or the last millisecond (`to`) of that UTC day. */
+function instant(value: unknown, name: 'from' | 'to'): number {
   const match = typeof value === 'string' ? ISO.exec(value.trim()) : null;
   if (!match) throw new Error(`"${name}" must be an ISO 8601 date or date and time, such as "2026-12-07" or "2026-12-07T09:00:00Z"`);
   const [, day, clock, seconds, fraction, zone] = match;
@@ -91,6 +91,30 @@ export function instant(value: unknown, name: 'from' | 'to'): number {
   const ms = Date.parse(text);
   if (!Number.isFinite(ms)) throw new Error(`"${name}" is not a date that exists`);
   return ms;
+}
+
+/**
+ * The dates of a search of the notes, or null without any: read as those of memory--timeline, so that they mean the same
+ * period, and given on as OKFy takes them. Only a timeline record has a period (timeline-file.ts): OKFy finds no other page by them.
+ */
+export function searchedPeriod(input: Record<string, unknown>, refuse: (reason: string) => never): { from?: string; to?: string } | null {
+  const at = (name: 'from' | 'to'): string | undefined => {
+    // An argument left empty is one left out.
+    if (input[name] === undefined || input[name] === null || input[name] === '') return undefined;
+    let ms: number;
+    try {
+      ms = instant(input[name], name);
+    } catch (error) {
+      return refuse((error as Error).message);
+    }
+    const text = new Date(ms).toISOString();
+    // OKFy compares dates as text, with a year of four digits.
+    return /^[1-9]\d{3}-/.test(text) ? text : refuse(`"${name}" is not a year from 1000 to 9999`);
+  };
+  const [from, to] = [at('from'), at('to')];
+  if (from === undefined && to === undefined) return null;
+  if (from !== undefined && to !== undefined && from > to) refuse('"from" is after "to"');
+  return { ...(from !== undefined && { from }), ...(to !== undefined && { to }) };
 }
 
 const ms = (at: string | null | undefined): number | null => {
