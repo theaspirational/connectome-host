@@ -70,10 +70,11 @@ import { isUtf8 } from 'node:buffer';
 import type { BundleStore } from './bundle-store.js';
 import { digest, GIT_ID_RE } from './digests.js';
 import { pageDates } from './frontmatter-dates.js';
+import type { Facts } from './facts.js';
 import type { InitialBaseline } from './initial-baseline.js';
 import { linkedConceptIds } from './notes-structure.js';
 import {
-  MAX_FILE_BYTES, noteId, notesAnswer, NotesReadRefusedError, pageSections, refuse, searchNotes, shownNoteId, shownPart, type NoteSource, type OkfyQuery,
+  MAX_FILE_BYTES, noteId, notesAnswer, NotesReadRefusedError, pageSections, refuse, searchNotes, shownNoteId, shownPart, type FactsKept, type NoteSource, type OkfyQuery,
 } from './notes-scope.js';
 
 /** Why there is no answer. */
@@ -108,7 +109,9 @@ export interface ConfirmedReads {
   /** An ordinary okfy_show or okfy_overview. Synchronous. */
   read(tool: string, input: Record<string, unknown>): ConfirmedRead;
   /** An ordinary okfy_query: OKFy searches this commit. Rejects with SearchFailedError when OKFy gives no answer. */
-  search(input: Record<string, unknown>, okfy: OkfyQuery, timelineTool?: boolean): Promise<ConfirmedRead>;
+  search(input: Record<string, unknown>, okfy: OkfyQuery, timelineTool?: boolean, facts?: FactsKept): Promise<ConfirmedRead>;
+  /** The facts of this commit (the `facts` option). */
+  facts(kept: FactsKept): { status: 'answered'; answer: Facts } | NoConfirmedAnswer;
   /** The request is over: every later read is refused. */
   end(): void;
 }
@@ -119,6 +122,8 @@ class Unavailable extends Error {}
 export function bindConfirmedReads(
   bundle: BundleStore,
   version: Pick<InitialBaseline, 'commit' | 'tree'>,
+  /** Whether the `facts` option is on, for a list. */
+  facts = false,
 ): { status: 'bound'; reads: ConfirmedReads } | NoConfirmedAnswer {
   const { commit, tree } = version;
   let ended = false;
@@ -135,7 +140,7 @@ export function bindConfirmedReads(
         read(tool, input) {
           try {
             if (ended) refuse('the request these reads were bound for has ended');
-            if (tool !== 'okfy_show') return { status: 'answered', answer: notesAnswer(notes, tool, input) };
+            if (tool !== 'okfy_show') return { status: 'answered', answer: notesAnswer(notes, tool, input, facts) };
             const id = shownNoteId(input, ['max_chars', 'section', 'outline']);
             const answer = notes.show(id, input.max_chars, shownPart(input));
             return answer ? { status: 'answered', answer } : { status: 'absent', id };
@@ -143,10 +148,18 @@ export function bindConfirmedReads(
             return noAnswer(err);
           }
         },
-        async search(input, okfy, timelineTool) {
+        async search(input, okfy, timelineTool, facts) {
           try {
             if (ended) refuse('the request these reads were bound for has ended');
-            return { status: 'answered', answer: await searchNotes(notes, input, okfy, timelineTool) };
+            return { status: 'answered', answer: await searchNotes(notes, input, okfy, timelineTool, facts) };
+          } catch (err) {
+            return noAnswer(err);
+          }
+        },
+        facts(kept) {
+          try {
+            if (ended) refuse('the request these reads were bound for has ended');
+            return { status: 'answered', answer: kept.of(notes) };
           } catch (err) {
             return noAnswer(err);
           }
@@ -278,8 +291,20 @@ class CommittedNotes implements NoteSource {
     return entry.id;
   }
 
+  version(id: string): string | undefined { return this.entry(id)?.id; }
+
   has(id: string): boolean {
     return PLAIN.has(this.entry(id)?.mode ?? '');
+  }
+
+  texts(ids: readonly string[]): Array<{ id: string; text: string }> {
+    const pages = ids.flatMap(id => {
+      const entry = this.entry(id);
+      return entry && PLAIN.has(entry.mode) && this.sizes.get(entry.id)! <= MAX_FILE_BYTES ? [{ id, blob: entry.id }] : [];
+    });
+    const blobs = this.objects('blob', pages.map(({ blob }) => blob));
+    return pages.map(({ id, blob }) => ({ id, bytes: blobs.get(blob)! })).filter(({ bytes }) => isUtf8(bytes))
+      .map(({ id, bytes }) => ({ id, text: bytes.toString('utf8') }));
   }
 
   private entry(id: string): TreeEntry | undefined {
