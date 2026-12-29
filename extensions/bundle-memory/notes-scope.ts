@@ -248,8 +248,8 @@ export function ordinaryTool(tool: Record<string, unknown>, readMain = false, ti
         'BM25 ranks all notes, with extra weight for title and description. It finds common forms of a Ukrainian word, ' +
         'but in no language every form: also try other forms of a word. It compares words and translates nothing: a question ' +
         'in one language does not find a note in another, so also search in the language the notes are written in. ' +
-        'Timeline records are excluded unless type is timeline, which searches them alone: for something that happened when ' +
-        'you do not know the date, or, with from and to, by words among the records of those dates.' +
+        'Timeline records are excluded unless type is timeline or from or to is given, which search them alone: for something that ' +
+        'happened when you do not know the date, or, with from and to, by words among the records of those dates.' +
         (timelineTool ? ' For all that happened in a period you know, use memory--timeline.' : '') +
         ' Each result has a title and an excerpt around the match in its text, or its beginning; … marks where the note goes on, and memory--read reads it, ' +
         'whole or one section of it. Where the note sets them, a result also has verified_at, when the note was last checked, and expires, when it ' +
@@ -258,8 +258,8 @@ export function ordinaryTool(tool: Record<string, unknown>, readMain = false, ti
         max_tokens: { ...integer(40, 8000), description: `For the excerpts of n results together (default ${DEFAULT_EXCERPT_TOKENS}): each gets an equal share.` },
         type: { type: 'string', enum: ['timeline'] },
         from: { type: 'string', description: 'Start of a period, ISO 8601, a date alone being the start of that UTC day: only timeline records whose stretch of ' +
-          'conversation reaches into the period. With from or to the search is of timeline records alone, type given or not: a topic note has no period.' },
-        to: { type: 'string', description: 'End of the period, ISO 8601, inclusive, a date alone being the end of that UTC day. Either of the two can stand alone.' },
+          'conversation reaches into the period. No zone means UTC. With from or to the search is of timeline records alone, type given or not: a topic note has no period.' },
+        to: { type: 'string', description: 'End of the period, ISO 8601, inclusive, a date alone being the end of that UTC day. No zone means UTC. Either of the two can stand alone.' },
         expand: { type: 'boolean', enum: [false] }, passages: { type: 'boolean', enum: [false] },
       }, ['text']);
     case 'okfy_overview':
@@ -359,8 +359,12 @@ function searchedPeriod(input: Record<string, unknown>): { from?: string; to?: s
     // An argument left empty is one left out.
     if (input[name] === undefined || input[name] === null || input[name] === '') return undefined;
     try {
-      return instant(input[name], name);
+      const ms = instant(input[name], name);
+      // OKFy compares years as text of four digits, and no conversation is older.
+      if (ms < Date.UTC(1000, 0)) refuse(`"${name}" is before the year 1000`);
+      return ms;
     } catch (error) {
+      if (error instanceof NotesReadRefusedError) throw error;
       refuse((error as Error).message);
     }
   };
@@ -404,7 +408,7 @@ export async function searchNotes(source: NoteSource, input: Record<string, unkn
   const limit = boundedInt(input.n, DEFAULT_HITS, 1, 50);
   const excerptTokens = Math.floor(boundedInt(input.max_tokens, DEFAULT_EXCERPT_TOKENS, 40, 8000) / limit);
   if (source.folder('notes') === 'other') refuse('not a real notes directory');
-  const query = { ...notesQuery(timeline), ...(period?.from ? { period_from: period.from } : {}), ...(period?.to ? { period_to: period.to } : {}) };
+  const query: Record<string, unknown> = { ...notesQuery(timeline), ...(period?.from ? { period_from: period.from } : {}), ...(period?.to ? { period_to: period.to } : {}) };
   const results: Array<{ id: string; title?: string; score: unknown; verified_at?: string; expires?: string; excerpt: string }> = [];
   for (let n = limit + 10; ; n *= 4) {
     // max_tokens: OKFy must leave no hit out for its own budget; `excerptTokens` bounds what is shown.

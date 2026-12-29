@@ -147,6 +147,7 @@ describe.skipIf(!OKFY_PYTHON)('ordinary okfy_query: timeline records and large b
     for (const [input, why] of [
       [{ from: '2026-02-30' }, '"from" is not a date that exists'],
       [{ to: 'yesterday' }, '"to" must be an ISO 8601 date'],
+      [{ from: '0900-01-01' }, '"from" is before the year 1000'],
       [{ from: 20261216 }, '"from" must be an ISO 8601 date'],
       [{ from: '2026-12-17', to: '2026-12-16' }, '"from" is after "to"'],
     ] as const) {
@@ -290,7 +291,7 @@ describe.skipIf(!OKFY_PYTHON)('ordinary okfy_query: ranking', () => {
     expect(await search(true)).toContain('has no record and does not show here; memory--timeline names those that were passed over. The newest conversation has none until its next Review.');
     expect(await search(false)).toEndWith('has no record and does not show here. The newest conversation has none until its next Review.');
     const describe = (timelineTool: boolean) => (ordinaryTool({ name: 'okfy_query' }, true, timelineTool) as { description: string }).description;
-    expect(describe(true)).toContain('For what happened in a period you know, use memory--timeline.');
+    expect(describe(true)).toContain('For all that happened in a period you know, use memory--timeline.');
     expect(describe(false)).not.toContain('memory--timeline');
     expect(V1_TIMELINE_TOOL.description).toContain('use memory--search with type "timeline"');
   });
