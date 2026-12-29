@@ -106,8 +106,8 @@ const CORRECTION_WHY: Readonly<Record<string, string>> = {
   'plan-frontmatter-date':
     '"{field}" in the frontmatter of {page} is {value}, which is not a date: give it as an ISO date such as 2026-12-18 ' +
     '(or a date and time such as 2026-12-18T14:30:00Z), or leave the field out',
-  'plan-fact-row':
-    'the table row {value} of {page} cannot be read as a fact: {fault}. Correct the row, or take it out of the table',
+  'plan-fact-row': '{fault}\nSend the whole decision again with these rows mended or left out',
+  'plan-facts-page': 'the plan changes {page}: the host alone writes the pages under notes/facts/. Give the rows in "facts" beside the updates',
   'plan-fold-unread': '"folded" lists {page}, which this pass has not read in full: read it with "shows" first, or leave it out of "folded"',
   'plan-fold-truncated':
     '"folded" lists {page}, and "shows" returned only its beginning: carry what you read of it if that helps, and leave it out of "folded"',
@@ -600,41 +600,46 @@ const specs: Record<string, ReviewPromptSpec> = {
     vars: ['maxFolded'],
     required: ['"folded"'],
   },
-  // v1IdleReview.fold: the lead of the Host's task list at the start of step 2, then its parts.
-  // The `facts` option, step 2 of an Idle Review.
-  idleFacts: {
-    text: 'Facts: values that change are kept as rows of a table under notes/facts/, and the host works out from the dates what holds now. ' +
-      'A fact is one short value of one property of one subject that a later event will replace, or that someone may ask about by ' +
-      'date: a contact, an owner, a plan, a limit, a status. Keep there only what a connected system does not answer itself; ' +
-      'why, how and under what conditions stays on topic pages, which name the subject and do not repeat the value.\n' +
-      '| subject | property | value | from | to | basis |\n' +
-      '| --- | --- | --- | --- | --- | --- |\n' +
-      '| Harbor | contact | Ihor | 2026-12-24 | 2027-01-08 | said Marta |\n' +
-      '| Harbor | contact | Marta | 2026-09-01 | | said Olena |\n' +
-      '- A change is a new row, and the row before it stays as it is. Take each change from the records you fold, an old one told late too: ' +
-      'the order of the rows says nothing. Only a row that was never true is corrected in place.\n' +
-      '- "from": when it became so, not when it was told: 2026-12-10, a day in {timeZone}. Where that day has a row already, also give ' +
-      'the time: 2026-12-10T14:00+02:00. ≤2026-12-10 when you know only that it was so by then.\n' +
-      '- "to": only for a temporary exception, its last day. After it the ordinary row holds again.\n' +
-      '- "value": — when it ended and nothing took its place, ? when it changed and nobody said to what, "+ US" and "- US" to add ' +
-      'and remove one of several.\n' +
-      '- "basis": only "said" and who, "seen" (in the work itself) or "guess"; a plan nobody confirmed is a guess, and its reason goes on the topic page.\n' +
-      '- One subject has one name everywhere, and so has a property. Two of one name get different ones: "Olena (accountant)". ' +
-      'Other words for a name go on notes/facts/names, one line for each name: "- status: state, стан".\n' +
-      '- Put a new row on the page that has the subject, else on notes/facts/main (a page of type Memory; create it when there is ' +
-      'none). End the page with a source line that links to the records. When a page nears its size limit, move whole subjects, ' +
-      'all their rows, to notes/facts/<area>.',
+  // The `facts` option, every Review.
+  facts: {
+    text: 'Facts: values that change. Beside the other fields of your final decision (a "plan" or a "no_change") give them as rows, and the host keeps them in tables ' +
+      'under notes/facts/ and works out from the dates what holds now. They take none of the updates of a plan, and those pages are never named in "updates":\n' +
+      '"facts": [{"subject": "Harbor", "property": "contact", "value": "Ihor", "from": "2026-12-24", "to": "2027-01-08", "basis": "said Marta"}], ' +
+      '"names": [{"name": "contact", "also": ["контакт", "who to call"]}]\n' +
+      'A fact is one short value of one property of one subject that a later event will replace, or that someone may ask about by date: a contact, an owner, a plan, ' +
+      'a limit, a status. Leave out what a connected system answers itself. Why, how and under what conditions belongs on topic pages.\n' +
+      '- One row for each value and each change, an old one told late too. Never repeat a row that only says that a value still holds.\n' +
+      '- "from": when it became so, not when it was told: 2026-12-10, a day in {timeZone}. Two changes on one day: also the time, 2026-12-10T14:00+02:00. ' +
+      '≤2026-12-10 when you know only that it was so by then.\n' +
+      '- "to": only for a temporary exception, its last day; after it the ordinary row holds again. Otherwise leave it out.\n' +
+      '- "value": — when it ended and nothing took its place, ? when it changed and nobody said to what, "+ US" and "- US" to add and remove one of several.\n' +
+      '- "basis": only "said" and who, "seen" (in the work itself) or "guess"; what nobody confirmed is a guess.\n' +
+      '- A planned change that is called off, and a value that was never true: the same row again with "remove": true, and the right one beside it.\n' +
+      '- One subject has one name everywhere, and so has a property. Two of one name get different ones: "Olena (accountant)". "names": other words people use for a name.',
     vars: ['timeZone'],
   },
-  idleFactsNames: {
-    text: 'Names in use, the most used first; take one of them where it fits. Fact pages: {pages}. Subjects: {subjects}. Properties: {properties}.',
-    vars: ['pages', 'subjects', 'properties'],
+  factsRecord: { text: 'Give every fact of the reviewed conversation, however small: the record tells the story, the rows hold the values. A value that a row holds is not left for the topic pages, and is no idle work.' },
+  factsTidy: {
+    text: 'The Reviews that wrote the records gave their facts already, and a search of notes tells them ("facts"): give here only what a record or a topic page says ' +
+      'and no row holds, and what you settle below. ' +
+      'A topic page names the subject and need not repeat a value that a row holds.',
   },
-  idleFactsNone: { text: 'This memory has no facts yet. Look also for what changes on the topic pages you open for this pass.' },
-  idleFactsFaults: {
-    text: 'Table rows under notes/facts/ that cannot be read as facts; correct them in this pass:\n{rows}',
+  factsInUse: {
+    text: 'Names in use in facts, the most used first; take one of them where it fits. Subjects: {subjects}. Properties: {properties}.',
+    vars: ['subjects', 'properties'],
+  },
+  factsNone: { text: 'This memory has no facts yet: give also the values that the topic pages of this pass hold.' },
+  factsOpen: {
+    text: 'Facts with two values of one time. Settle each from the records: the later one with its time of day, a wrong one with "remove", two things under two names. ' +
+      'Leave what the records do not settle:\n{rows}',
     vars: ['rows'],
   },
+  factsFaults: {
+    text: 'Table rows under notes/facts/ that cannot be read as facts. Give the right row for each that still says something:\n{rows}',
+    vars: ['rows'],
+  },
+  'gap.facts': { text: 'Give every fact of this stretch. The rows are dated, so an old value never takes the place of a later one; "remove" nothing.' },
+  // v1IdleReview.fold: the lead of the Host's task list at the start of step 2, then its parts.
   idleFoldTasks: {
     text: 'Host task list for this idle pass, unfinished work first (the Host\'s own list from the bundle, not memory). ' +
       'Work through it before anything else, as far as this pass allows:',

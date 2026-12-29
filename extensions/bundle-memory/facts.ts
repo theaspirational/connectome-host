@@ -116,13 +116,12 @@ function cells(line: string): string[] {
 const isTableLine = (line: string): boolean => line.trimStart().startsWith('|');
 const isRule = (line: string): boolean => isTableLine(line) && /^[|\s:-]+$/.test(line) && line.includes('-');
 
-/**
- * The rows of the fact tables of a page: tables whose head names a subject, a property, a value, a `from` and a basis. Any other
- * table, and every other line, is text. What is inside a code fence is an example.
- */
-export function factRows(page: string, text: string, zone: string): { rows: FactRow[]; faults: FactFault[] } {
-  const rows: FactRow[] = [];
-  const faults: FactFault[] = [];
+/** `at`: which line of the text; `columns`: the names in the head of its table, in their order. */
+export interface TableRow { line: string; at: number; columns: string[]; cell: (name: string) => string; tooLong: boolean }
+
+/** The rows of those tables of a page whose head `wanted` takes, with their cells by name. What is inside a code fence is an example. */
+export function tableRows(text: string, wanted: (names: readonly string[]) => boolean): TableRow[] {
+  const rows: TableRow[] = [];
   let head: Map<string, number> | null = null;
   let fence: string | null = null;
   const lines = text.split(/\r?\n/);
@@ -140,27 +139,47 @@ export function factRows(page: string, text: string, zone: string): { rows: Fact
     if (isRule(line)) continue;
     if (isRule(lines[i + 1] ?? '')) {
       const names = cells(line).map(cell => cell.toLowerCase());
-      head = FACT_COLUMNS.every(name => name === 'to' || names.includes(name)) ? new Map(names.map((name, at) => [name, at])) : null;
+      head = wanted(names) ? new Map(names.map((name, at) => [name, at])) : null;
       continue;
     }
     if (!head) continue;
-    const row = cells(line);
-    const read = factRow(name => row[head!.get(name) ?? -1] ?? '', row.length > head.size, page, zone);
-    if (typeof read === 'string') faults.push({ page, line: line.trim(), fault: read });
+    const [row, columns] = [cells(line), head];
+    rows.push({ line: line.trim(), at: i, columns: [...columns.keys()], cell: name => row[columns.get(name) ?? -1] ?? '', tooLong: row.length > columns.size });
+  }
+  return rows;
+}
+
+/** Whether the head of a table is one of facts. */
+export const isFactHead = (names: readonly string[]): boolean => FACT_COLUMNS.every(name => name === 'to' || names.includes(name));
+/** A row's basis, and what one may be. */
+export const isBasis = (basis: string): boolean => /^(?:said|seen|guess)(?![\p{L}\p{N}])/iu.test(basis);
+export const TOO_LONG = 'it has more cells than its table has columns (a bar inside a cell is written \\|)';
+export const NO_BASIS = 'its basis is not "said" with a name, "seen" or "guess"';
+
+/**
+ * The rows of the fact tables of a page: tables whose head names a subject, a property, a value, a `from` and a basis. Any other
+ * table, and every other line, is text.
+ */
+export function factRows(page: string, text: string, zone: string): { rows: FactRow[]; faults: FactFault[] } {
+  const rows: FactRow[] = [];
+  const faults: FactFault[] = [];
+  for (const { line, cell, tooLong } of tableRows(text, isFactHead)) {
+    const read = factRow(cell, tooLong, page, zone);
+    if (typeof read === 'string') faults.push({ page, line, fault: read });
     else rows.push(read);
   }
   return { rows, faults };
 }
 
 /** One row, or the clause that says why it is none. */
-function factRow(cell: (name: string) => string, tooLong: boolean, page: string, zone: string): FactRow | string {
-  if (tooLong) return 'it has more cells than its table has columns (a bar inside a cell is written \\|)';
+export function factRow(cell: (name: string) => string, tooLong: boolean, page: string, zone: string): FactRow | string {
+  if (tooLong) return TOO_LONG;
   const [subject, property, value, from, to, basis] = FACT_COLUMNS.map(cell) as [string, string, string, string, string, string];
   for (const [name, text] of [['subject', subject], ['property', property], ['value', value], ['from', from]] as const) {
     if (text === '') return `it has no ${name}`;
   }
   if (value.length > MAX_FACT_VALUE_CHARS) return `its value is longer than ${MAX_FACT_VALUE_CHARS} characters: put the explanation on a topic page`;
-  if (!/^(?:said|seen|guess)(?![\p{L}\p{N}])/iu.test(basis)) return 'its basis is not "said" with a name, "seen" or "guess"';
+  if (!isBasis(basis)) return NO_BASIS;
   const noLaterThan = /^(?:≤|<=)/.test(from);
   const at = factDate(from.replace(/^(?:≤|<=)\s*/, ''), zone);
   if (typeof at === 'string') return `its from ${at}`;
@@ -226,7 +245,7 @@ export interface Held {
   changedBy?: string;
 }
 
-const element = (row: FactRow): string | null => /^[+-]\s+\S/.test(row.value) ? row.value.slice(1).trim() : null;
+export const element = (row: FactRow): string | null => /^[+-]\s+\S/.test(row.value) ? row.value.slice(1).trim() : null;
 
 /** The rows of the latest date. A day and an instant on it are of the same time, as far as is known. */
 function latest(rows: readonly FactRow[]): FactRow[] {

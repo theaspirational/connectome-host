@@ -550,47 +550,49 @@ describe('facts', () => {
   const table = (...rows: string[]) => `| subject | property | value | from | to | basis |\n| --- | --- | --- | --- | --- | --- |\n${rows.join('\n')}`;
   const MONDAY = '| weekly meeting | day | Monday | 2026-09-01 | | said Ada |';
   const seed = [[FACTS, page('Facts', table(MONDAY, '| buoy | color | red | last spring | | seen |'))]] as const;
-  const plan = (h: Host, row: string): Reply => () => text(JSON.stringify({
-    action: 'plan', summary: 'Folded the meeting day', candidates: ['meeting day'],
-    updates: [{ path: FACTS, mode: 'update', patch: [{ old: MONDAY, new: `${row}\n${MONDAY}` },
-      { old: ' | seen |', new: ` | seen |\n\nSource: [Record](/${h.record()}.md)` }] }],
-    folded: [h.record()],
-  }));
+  const fact = (value: string, from: string, more: object = {}) => ({ subject: 'weekly meeting', property: 'day', value, from, basis: 'said Ada', ...more });
+  /** Step 2 that folds the record, with facts beside its plan. */
+  const folding = (h: Host, facts: unknown[]): Reply => async (request) => text(JSON.stringify({ ...JSON.parse((await carry(h, () => [h.record()])(request) as Array<{ text: string }>)[0]!.text), facts }));
 
-  test('step 2 is told how, with the names in use and the rows that are none; a row that is none is answered with why', async () => {
-    const { h } = await conversation(seed, {}, { facts: true });
-    h.adapter.replies.push(recorded(), (request) => look(FACTS, h.record())(request),
-      plan(h, '| weekly meeting | day | Thursday | next week | | said Ada |'), plan(h, '| weekly meeting | day | Thursday | 2026-12-10 | | said Ada |'));
+  test('step 1 gives the rows of its stretch; step 2 finds them there, is told what is not settled or no row, and settles it', async () => {
+    const { h } = await conversation([[FACTS, page('Facts', table(MONDAY, '| buoy | color | red | last spring | | seen |', '| pier | state | open | 2026-10-01 | | said Ada |', '| pier | state | shut | 2026-10-01 | | seen |'))]], {}, { facts: true });
+    h.adapter.replies.push(recorded({ idle_work: true, facts: [fact('Thursday', '2026-12-10')] }), (request) => look(h.record())(request),
+      folding(h, [fact('Thursday', '2026-12-10'), { subject: 'pier', property: 'state', value: 'open', from: '2026-10-01', basis: 'said Ada', remove: true },
+        { subject: 'buoy', property: 'color', value: 'red', from: '≤2026-06-01', basis: 'seen' }]));
     await h.tick();
-    expect(steps(h)).toEqual([1, 2, 2, 2]);
-    const [first, second, , corrected] = h.adapter.reviews.map(wire);
-    for (const said of ['Facts: values that change', 'Subjects: weekly meeting. Properties: day.', '| buoy | color | red | last spring | | seen | (its from']) {
-      expect(first).not.toContain(said);
-      expect(second).toContain(said);
+    expect(steps(h)).toEqual([1, 2, 2]);
+    const [first, second, answered] = h.adapter.reviews.map(wire);
+    for (const said of [first, second]) for (const part of ['Facts: values that change', 'Subjects: pier, weekly meeting. Properties: ']) expect(said).toContain(part);
+    const tidy = ['pier | state: open from 2026-10-01 (said Ada) or shut from 2026-10-01 (seen)', '| buoy | color | red | last spring | | seen | (its from'];
+    for (const part of tidy) {
+      expect(first).not.toContain(part);
+      expect(second).toContain(part);
     }
-    expect(corrected).toContain('cannot be read as a fact: its from');
-    expect(corrected).toContain('next week');
-    expect(h.read(FACTS)).toContain('| weekly meeting | day | Thursday | 2026-12-10 | | said Ada |');
+    expect(answered).toContain('weekly meeting | day | Thursday since 2026-12-10');
+    const now = h.read(FACTS)!;
+    expect(now.match(/\| Thursday \|/g)).toHaveLength(1);
+    expect(now).not.toContain('| open |');
+    expect(now).toContain('| buoy | color | red | ≤2026-06-01 |  | seen |');
     expect(h.open()).toEqual([]);
+    expect(h.written.indexOf(FACTS)).toBeLessThan(h.written.indexOf(h.record()));
   }, 60_000);
 
-  test('a row that is still none after its correction costs neither the plan nor the fold', async () => {
-    const { h } = await conversation(seed, {}, { facts: true });
-    const wrong = plan(h, '| weekly meeting | day | Thursday | next week | | said Ada |');
-    h.adapter.replies.push(recorded(), (request) => look(FACTS, h.record())(request), wrong, wrong);
+  test('a page of facts is on no task list, however large or old', async () => {
+    const rows = Array.from({ length: 120 }, (_, i) => `| S${i} | day | value ${i} ${'x'.repeat(40)} | 2026-09-01 | | said Ada |`);
+    const { h } = await conversation([[FACTS, page('Facts', table(...rows), 'expires_at: 2020-01-01\n')]], { maxNoteBytes: 4096 }, { facts: true });
+    h.adapter.replies.push(recorded(), ...tidying(h));
     await h.tick();
-    expect(steps(h)).toEqual([1, 2, 2, 2]);
-    expect(h.read(FACTS)).toContain('next week');
-    expect(h.open()).toEqual([]);
+    expect(steps(h)).toEqual([1, 2, 2]);
+    expect(wire(h.adapter.reviews[1]!)).not.toContain(`- ${FACTS}`);
   }, 60_000);
 
   test('off, nothing is asked, said or checked', async () => {
     const { h } = await conversation(seed);
-    h.adapter.replies.push(recorded(), (request) => look(FACTS, h.record())(request), plan(h, '| weekly meeting | day | Thursday | next week | | said Ada |'));
+    h.adapter.replies.push(recorded({ idle_work: true, facts: [fact('Thursday', '2026-12-10')] }), (request) => look(FACTS, h.record())(request), folding(h, [fact('Thursday', 'soon')]));
     await h.tick();
     expect(steps(h)).toEqual([1, 2, 2]);
     expect(h.adapter.reviews.map(wire).join()).not.toContain('Facts: values');
-    expect(h.read(FACTS)).toContain('next week');
+    expect(h.read(FACTS)).toBe(seed[0]![1]);
   }, 60_000);
 
   test('it needs the step that writes the rows', async () => {

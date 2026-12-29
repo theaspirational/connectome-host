@@ -1,6 +1,7 @@
 import { describe, expect, test } from 'bun:test';
 import { dayOf, factDate, factRows, holdsAt, readFacts, FactNames, nameKey, type FactRow } from '../extensions/bundle-memory/facts.js';
-import { factLine, factsAnswer, factsCatalog, findFacts, heldText, newFactFault, reviewedThrough } from '../extensions/bundle-memory/facts-read.js';
+import { factLine, factsAnswer, factsCatalog, findFacts, heldText, reviewedThrough } from '../extensions/bundle-memory/facts-read.js';
+import { faultsText, givenFaults, parseGivenFacts, writeFacts, FACTS_PAGE_BYTES, type GivenFacts } from '../extensions/bundle-memory/facts-write.js';
 
 // Invented agents only.
 const HEAD = '| subject | property | value | from | to | basis |\n| --- | --- | --- | --- | --- | --- |\n';
@@ -117,14 +118,6 @@ describe('rows', () => {
     const text = `| a | b |\n| --- | --- |\n| 1 | 2 |\n\n\`\`\`\n${HEAD}| A | s | on | never | | x |\n\`\`\`\nSubject | property\n`;
     expect(factRows('notes/facts/main', text, 'UTC')).toEqual({ rows: [], faults: [] });
   });
-  test('only a fault the page did not have before is refused', () => {
-    const facts = { timeZone: 'UTC' };
-    const old = table('| A | s | on | soon | | said |');
-    expect(newFactFault('notes/facts/main', old, old, facts)).toBeNull();
-    expect(newFactFault('notes/facts/main', old, undefined, facts)?.fault).toContain('not a date');
-    expect(newFactFault('notes/a', old, undefined, facts)).toBeNull();
-    expect(newFactFault('notes/facts/names', old, undefined, facts)).toBeNull();
-  });
 });
 
 describe('names', () => {
@@ -180,7 +173,134 @@ describe('what a search finds', () => {
     expect(reviewedThrough([])).toBeUndefined();
   });
   test('the names for a Review, the most used first', () => {
-    expect(factsCatalog(pages, { timeZone: 'UTC' })).toMatchObject({ pages: ['notes/facts/main'], faults: [] });
-    expect(factsCatalog(pages, { timeZone: 'UTC' }).subjects[0]).toBe('X');
+    expect(factsCatalog(pages, { timeZone: 'UTC' }, at('2026-12-28'))).toMatchObject({ faults: [], open: [] });
+    expect(factsCatalog(pages, { timeZone: 'UTC' }, at('2026-12-28')).subjects[0]).toBe('X');
+  });
+  test('two values of one time are named for the Review that tidies', () => {
+    const open = [{ id: 'notes/facts/main', text: table('| A | s | on | 2026-12-01 | | said Ada |', '| A | s | off | 2026-12-01 | | seen |') }];
+    expect(factsCatalog(open, { timeZone: 'UTC' }, at('2026-12-02')).open).toEqual(['A | s: on from 2026-12-01 (said Ada) or off from 2026-12-01 (seen)']);
+  });
+});
+
+describe('what the Host writes', () => {
+  type Pages = Array<{ id: string; text: string }>;
+  const row = (subject: string, property: string, value: string, from: string, more: object = {}) => ({ subject, property, value, from, to: '', basis: 'said Ada', ...more });
+  const give = (facts: GivenFacts['facts'], names: GivenFacts['names'] = []): GivenFacts => ({ facts, names });
+  const put = (pages: Pages, given: GivenFacts, limit?: number) => {
+    const done = writeFacts(given, pages, 'UTC', limit);
+    const after = new Map(pages.map(({ id, text }) => [id, text]));
+    for (const { id, mode, content } of done.writes) {
+      expect(mode).toBe(after.has(id) ? 'update' : 'create');
+      after.set(id, content);
+    }
+    return { ...done, pages: [...after].map(([id, text]) => ({ id, text })) };
+  };
+  const said = (pages: Pages, subject: string, property: string, day: string) => {
+    const names = new FactNames(pages.find(({ id }) => id === 'notes/facts/names')?.text ?? '');
+    const line = readFacts(pages, 'UTC').lines.find(l => names.key(l.subject) === names.key(subject) && names.key(l.property) === names.key(property));
+    return line && heldText(holdsAt(line.rows, at(day)));
+  };
+
+  test('the form of what a decision gives', () => {
+    expect(parseGivenFacts(undefined, null)).toBeUndefined();
+    expect(parseGivenFacts([], [])).toBeUndefined();
+    expect(parseGivenFacts('x', null)).toContain('"facts" must be');
+    expect(parseGivenFacts([], [3])).toContain('"names" must be');
+    expect(parseGivenFacts(Array.from({ length: 251 }, () => ({})), null)).toContain('251 rows');
+    expect(parseGivenFacts([{ subject: ' A\nb ', property: 'n', value: 5, from: '2026-12-01', basis: 'said' }], [{ name: 'A b', also: 'AB' }])).toEqual({
+      facts: [{ subject: 'A b', property: 'n', value: '5', from: '2026-12-01', to: '', basis: 'said' }], names: [{ name: 'A b', also: ['AB'] }] });
+    const removal = [{ ...row('A', 's', 'on', '2026-12-01'), remove: true }];
+    expect(parseGivenFacts(removal, null)).toMatchObject({ facts: [{ remove: true }] });
+    expect(parseGivenFacts(removal, null, true)).toBeUndefined();
+  });
+  test('the first rows make a page that every row can be read from', () => {
+    const { pages, added } = put([], give([row('A', 's', 'a | b \\ c', '2026-12-01'), row('B', 'лимит', '— ', '2026-12-02', { basis: 'seen' })], [{ name: 's', also: ['state', 'стан'] }]));
+    expect(added).toBe(2);
+    expect(pages.map(({ id }) => id).sort()).toEqual(['notes/facts/main', 'notes/facts/names']);
+    expect(readFacts(pages, 'UTC').faults).toEqual([]);
+    expect(said(pages, 'A', 'стан', '2026-12-03')).toBe('a | b \\ c');
+  });
+  test('a change is one line more, beside the other rows of its subject; nothing else moves', () => {
+    const text = `${table('| A | s | on | 2026-12-01 | | said |', '| B | s | on | 2026-12-01 | | said |')}`;
+    const { pages } = put([{ id: 'notes/facts/main', text }], give([row('a', 's', 'off', '2026-12-05')]));
+    const lines = pages[0]!.text.split('\n');
+    const at = lines.indexOf('| a | s | off | 2026-12-05 |  | said Ada |');
+    expect(lines[at - 1]).toBe('| A | s | on | 2026-12-01 | | said |');
+    lines.splice(at, 1);
+    expect(lines.join('\n')).toBe(text);
+  });
+  test('a table of a person\'s own columns keeps them', () => {
+    const text = '# F\n\n| from | note | subject | property | value | basis |\n|---|---|---|---|---|---|\n| 2026-12-01 | n | A | s | on | said |\n';
+    expect(put([{ id: 'notes/facts/own', text }], give([row('A', 's', 'off', '2026-12-05')])).pages[0]!.text).toContain('| 2026-12-05 |  | A | s | off | said Ada |');
+  });
+  test('what is there already, or still holds, is not written again', () => {
+    const start = put([], give([row('A', 's', 'on', '2026-12-01')])).pages;
+    for (const again of [row('A', 's', 'On', '2026-12-01'), row('a', 's', 'on', '2026-12-09'), row('A', 's', 'on', '2026-12-09', { basis: 'guess' })]) {
+      expect(put(start, give([again]))).toMatchObject({ writes: [], known: 1, added: 0 });
+    }
+    for (const news of [row('A', 's', 'on', '2026-11-01'), row('A', 's', 'on', '2026-12-09', { to: '2026-12-10' }), row('A', 's', '+ x', '2026-12-09')]) expect(put(start, give([news])).added).toBe(1);
+    // A guess gives way to what was said, and a value that comes back is a change.
+    const guessed = put([], give([row('A', 's', 'on', '2026-12-01', { basis: 'guess' })])).pages;
+    expect(said(put(guessed, give([row('A', 's', 'on', '2026-12-03')])).pages, 'A', 's', '2026-12-04')).toBe('on');
+    const back = put(start, give([row('A', 's', 'on', '2026-12-20'), row('A', 's', 'off', '2026-12-10')]));
+    expect(back.added).toBe(2);
+    expect(said(back.pages, 'A', 's', '2026-12-21')).toBe('on');
+  });
+  test('a row that was never true goes, by any of its names; one that cannot be read is left out', () => {
+    const start = put([], give([row('A', 's', 'on', '2026-12-01'), row('A', 's', 'off', '2026-12-10')], [{ name: 's', also: ['state'] }])).pages;
+    const { pages, removed, unusable } = put(start, give([row('A', 'state', 'off', '2026-12-10', { remove: true }), row('A', 's', 'x', 'soon'), row('A', 's', 'z', '2026-01-01', { remove: true })]));
+    expect([removed, unusable]).toEqual([1, 2]);
+    expect(said(pages, 'A', 's', '2026-12-28')).toBe('on');
+  });
+  test('names: one line for a name, new words join it, no word is taken from another name', () => {
+    const start = put([], give([], [{ name: 'A', also: ['Alpha'] }, { name: 'B', also: ['Beta'] }])).pages;
+    const { pages } = put(start, give([], [{ name: 'Alpha', also: ['A1', 'alpha', 'Beta', 'x, y'] }, { name: 'C', also: ['C'] }]));
+    expect(pages[0]!.text.split('\n').filter(l => l.startsWith('- '))).toEqual(['- A: Alpha, A1', '- B: Beta']);
+    expect(put(pages, give([], [{ name: 'A', also: ['A1'] }])).writes).toEqual([]);
+  });
+  test('what a Review is asked to look at again', () => {
+    const pages = put([], give([row('A', 's', 'on', '2026-12-01')])).pages;
+    const told = (...facts: GivenFacts['facts']) => faultsText(givenFaults(give(facts), pages, 'UTC'));
+    expect(told(row('A', 's', 'off', '2026-12-02'))).toBeNull();
+    expect(told(row('A', 's', 'x', 'soon'))).toContain('A | s | x | soon: its from "soon" is not a date');
+    expect(told(row('A', 's', 'z', '2026-12-01', { remove: true }))).toContain('no such row');
+    expect(told(row('A', 's', 'off', '2026-12-01'))).toContain('A | s | off | 2026-12-01 AND A | s | on | 2026-12-01');
+    expect(told(row('A', 's', 'off', '2026-12-01'), row('A', 's', 'on', '2026-12-01', { remove: true }))).toBeNull();
+    expect(told(row('A', 's', 'off', '2026-12-01T10:00Z'))).toBeNull();
+    expect(told(row('A', 'regions', '+ US', '2026-12-01'), row('A', 'regions', '+ EU', '2026-12-01'))).toBeNull();
+    expect(told(row('A', 's', 'off', '2026-12-01', { basis: 'guess' }))).toBeNull();
+    expect(told(row('A', 's', 'off', '2026-12-01', { to: '2026-12-02' }))).toBeNull();
+  });
+  test('pages fill up and divide: every row stays readable once, no page passes its size, a subject keeps together', () => {
+    const random = (seed: number) => () => (seed = (seed * 48271) % 2147483647) / 2147483647;
+    for (const limit of [undefined, 1500]) {
+      const next = random(7);
+      let pages: Pages = [];
+      const truth = new Map<string, string>();
+      for (let day = 1; day <= 120; day++) {
+        const date = new Date(Date.UTC(2026, 0, day)).toISOString().slice(0, 10);
+        const facts = Array.from({ length: 5 }, () => row(`Клієнт ${Math.floor(next() * (limit ? 12 : 60))}`, ['plan', 'contact', 'limit'][Math.floor(next() * 3)]!, `v${Math.floor(next() * 1000)}`, date));
+        const once = facts.filter((fact, i) => !facts.slice(0, i).some(other => other.subject === fact.subject && other.property === fact.property));
+        for (const fact of once) truth.set(`${fact.subject}/${fact.property}`, fact.value);
+        pages = put(pages, give(once), limit).pages;
+      }
+      const { lines, faults } = readFacts(pages, 'UTC');
+      expect(faults).toEqual([]);
+      expect(new Map(lines.map(line => [`${line.subject}/${line.property}`, heldText(holdsAt(line.rows, at('2026-12-31')))]))).toEqual(truth);
+      const rows = lines.flatMap(line => line.rows.map(r => `${r.subject}/${r.property}/${r.from}`));
+      expect(new Set(rows).size).toBe(rows.length);
+      expect(pages.length).toBeGreaterThan(2);
+      for (const { text } of pages) expect(Buffer.byteLength(text)).toBeLessThanOrEqual(limit ?? FACTS_PAGE_BYTES);
+      const homes = new Map<string, Set<string>>();
+      for (const line of lines) for (const r of line.rows) homes.set(line.subject, (homes.get(line.subject) ?? new Set()).add(r.page));
+      if (!limit) expect([...homes.values()].every(({ size }) => size === 1)).toBe(true);
+    }
+  });
+  test('the page that takes a subject is written before the one that gives it away', () => {
+    const filled = put([], give(Array.from({ length: 30 }, (_, i) => row(`S${i % 6}`, `p${i}`, 'x'.repeat(20), '2026-12-01'))), 2500).pages;
+    const { writes } = put(filled, give(Array.from({ length: 6 }, (_, i) => row('S1', `q${i}`, 'y'.repeat(40), '2026-12-02'))), 2500);
+    const giver = writes.findIndex(({ id }) => id === filled[0]!.id);
+    expect(writes.length).toBeGreaterThan(1);
+    expect(giver).toBe(writes.length - 1);
   });
 });

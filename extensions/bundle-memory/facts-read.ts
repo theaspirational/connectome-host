@@ -4,7 +4,7 @@
  */
 import { askedForms, sameWord, wordForms } from './fact-words.js';
 import {
-  dayOf, factRows, holdsAt, isFactsPage, readFacts, FACTS_NAMES_PAGE, FACTS_PREFIX, nameKey, type FactLine, type FactRow, type Facts, type Held,
+  dayOf, holdsAt, isFactsPage, readFacts, FACTS_PREFIX, type FactLine, type FactRow, type Facts, type Held,
 } from './facts.js';
 
 /** The `facts` option as the Host runs it. */
@@ -120,13 +120,14 @@ export function reviewedThrough(timelineIds: Iterable<string>): string | undefin
 }
 
 /** The names a memory's facts use already, for the Review that writes rows: a new row takes one of them where one fits. */
-export interface FactsCatalog { subjects: string[]; properties: string[]; pages: string[]; faults: string[] }
+/** `open`: facts with two values of one time, where nothing says which holds. */
+export interface FactsCatalog { subjects: string[]; properties: string[]; faults: string[]; open: string[] }
 
-/** The most names and faulty rows told to a Review, and the most characters of each kind. */
+/** The most characters of names, and the most faulty rows and open questions, told to a Review. */
 const MAX_CATALOG_CHARS = 3000;
 const MAX_CATALOG_FAULTS = 5;
 
-export function factsCatalog(pages: ReadonlyArray<{ id: string; text: string }>, option: FactsOption): FactsCatalog {
+export function factsCatalog(pages: ReadonlyArray<{ id: string; text: string }>, option: FactsOption, now: number): FactsCatalog {
   const facts = readFacts(pages, option.timeZone);
   const count = (name: (line: FactLine) => string): string[] => {
     const uses = new Map<string, number>();
@@ -143,16 +144,12 @@ export function factsCatalog(pages: ReadonlyArray<{ id: string; text: string }>,
   return {
     subjects: count(line => line.subject),
     properties: count(line => line.property),
-    pages: pages.map(({ id }) => id).filter(id => id !== FACTS_NAMES_PAGE).sort(),
     faults: facts.faults.slice(0, MAX_CATALOG_FAULTS).map(({ page, line, fault }) => `${page}: ${line} (${fault})`),
+    open: facts.lines.flatMap(line => {
+      const held = holdsAt(line.rows, now);
+      return held.kind === 'conflict' ? [`${line.subject} | ${line.property}: ${held.rows.map(row => `${quoted(row)} (${row.basis})`).join(' or ')}`] : [];
+    }).slice(0, MAX_CATALOG_FAULTS),
   };
-}
-
-/** The first row of a page of facts that is none and that the page did not have before, or null. */
-export function newFactFault(id: string, after: string, before: string | undefined, option: FactsOption): { line: string; fault: string } | null {
-  if (!isFactsPage(id) || id === FACTS_NAMES_PAGE) return null;
-  const had = new Set(before === undefined ? [] : factRows(id, before, option.timeZone).faults.map(({ line }) => nameKey(line)));
-  return factRows(id, after, option.timeZone).faults.find(({ line }) => !had.has(nameKey(line))) ?? null;
 }
 
 export { FACTS_PREFIX, isFactsPage };
