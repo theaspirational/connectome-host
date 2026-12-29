@@ -9,7 +9,8 @@
  */
 import type { EventResponse, McplServerConfig, Module, ToolCall, ToolDefinition, ToolResult } from '@animalabs/agent-framework';
 import { MainReads } from './main-reads.js';
-import { calledTool, NotesReadRefusedError, ordinaryTool, refuse, scopedRead, SearchFailedError, scopedSearch, shownPart, type OkfyQuery } from './notes-scope.js';
+import { calledTool } from './agent-tool-names.js';
+import { NotesReadRefusedError, ordinaryTool, refuse, scopedRead, SearchFailedError, scopedSearch, shownPart, type OkfyQuery } from './notes-scope.js';
 import { OkfyNoAnswerError, OkfyProcess } from './okfy-process.js';
 import { V1_TIMELINE_TOOL, V1_TIMELINE_TOOL_NAME } from './timeline-read.js';
 
@@ -23,7 +24,7 @@ export interface MemoryReads {
   root: string;
   /** gitPublication: every read is answered from the commit the checked-out branch names (main-reads.ts), and none from the working tree. */
   readMain: boolean;
-  /** By OKFy's names (notes-scope.ts, AGENT_TOOL_NAMES), in the order they are offered. */
+  /** By OKFy's names (agent-tool-names.ts), in the order they are offered. */
   tools: readonly string[];
 }
 
