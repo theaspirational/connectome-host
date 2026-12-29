@@ -38,6 +38,12 @@ loopback (`127.0.0.1`, `localhost` or `[::1]`, with or without a port), and
 refuses a request under any other name with a 403, so a page under another
 name that resolves to `127.0.0.1` is refused.
 
+Where the host can't listen there (another program has the port, the computer
+has no such address now, the name leads nowhere, or the account may not use the
+port), it runs without its Web UI and logs `[webui] cannot listen on ...` with
+the reason. It tries again every 15 seconds, so a port that is freed, or an
+address that comes up after the host, needs no restart.
+
 Other keys in the `webui` block:
 
 - `allowedOrigins` — Origin allowlist for the `/ws` upgrade. The default
@@ -97,7 +103,8 @@ The module accepts three credentials:
   `DATA_DIR/observers.json`, hot-reloaded; the agent edits it with its
   `observers--get/grant/revoke` tools, in its built-in `settings` toolset, or
   in its tool list if its `allowedTools` doesn't permit both `toolsets--open`
-  and `toolsets--act`). A grant the viewer can't use, such as
+  and `toolsets--act`; beside Bundle Memory `observers--grant` is refused, and
+  you write the grant). A grant the viewer can't use, such as
   one with an unknown scope or an expiry that isn't a date, is left out and
   named in its log, and the file's other grants still apply; a file that isn't
   valid JSON leaves a running viewer's previous grants in force until it

@@ -11,7 +11,10 @@ import { sessionBundlePath, sessionBundles } from './session-bundle.js';
 
 const SAFE_MODULES = new Set(['history', 'notices', 'activity', 'subscriptionGc', 'wake', 'channelMode',
   // The agent changes its own connectors (each one through admitServer below) and restarts its own host.
-  'mcplAdmin', 'selfRestart']);
+  'mcplAdmin', 'selfRestart',
+  // The person's page over this same agent, with everything that the terminal can do and more. What it does to the conversation
+  // and the settings is the person's own doing; the memory's tools stay as closed to it as to the agent (denyToolsAtDispatch).
+  'webui']);
 /** The agent's own connectors and its changes to the operator's, in the Host's working directory. */
 export const AGENT_CONNECTORS_FILE = 'own-connectors.json';
 const STDIO_FIELDS = new Set([
@@ -87,6 +90,9 @@ export function isolateMemoryTools(
     if (name === 'workspace') continue;
     if (value !== false && value !== undefined && !SAFE_MODULES.has(name)) refuse('modules.' + name);
   }
+  // On loopback the Host serves the page without a password too: to every program here, the agent's own connectors among them.
+  const page: unknown = recipe.modules?.webui;
+  if (page && !(typeof page === 'object' && (page as { basicAuth?: unknown }).basicAuth)) refuse('modules.webui needs basicAuth');
   if (recipe.conversations || recipe.subconscious || (recipe.codeExecution && recipe.codeExecution.enabled !== false)) {
     refuse('conversations, subconscious readers and codeExecution are incompatible');
   }
@@ -210,7 +216,11 @@ export function isolateMemoryTools(
     // AF's fast pre-dispatch path for resident calls (including resolved acts).
     // The module's own checks are authoritative: AF exempts unknown public callers
     // and module callers, and its deny list does not inspect input.
-    denyToolsAtDispatch: enabled.filter(name => !ordinaryMemoryTools.has(name)).map(name => 'memory--' + name),
+    // With the Web UI the Host has observers--grant: a key to read the whole conversation and the memory from outside. What the
+    // agent reads could ask it for one, and nobody would see it given. The person can write a grant into observers.json. So can
+    // an agent with a shell or connectors of its own, which run as the Host's account: this closes the easy way only.
+    denyToolsAtDispatch: [...enabled.filter(name => !ordinaryMemoryTools.has(name)).map(name => 'memory--' + name),
+      ...(recipe.modules?.webui ? ['observers--grant'] : [])],
     ...(toolResultDirectory !== undefined ? { toolResultDirectory } : {}),
   };
 }
