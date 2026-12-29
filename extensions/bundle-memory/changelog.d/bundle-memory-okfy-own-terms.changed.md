@@ -7,4 +7,5 @@
 - **bundle-memory (operators):** Needs the OKFy and the agent-framework it is released with: under `gitPublication` an OKFy
   without `label`, `span` and `watch` gets no Review write, and the Host says so. Without that option it gets the write with no
   reason and no rows in its commit. A Host from before this one, started again on the same
-  memory, sees no rows in the new commits: it then leaves the gaps after them without a second Gap Review.
+  memory, sees no rows in the new commits: it then tries no open gap a second time after a longer wait, and may write again
+  what a new Review already wrote of a gap.
