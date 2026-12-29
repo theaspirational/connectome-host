@@ -15,6 +15,7 @@ import { spawnSync } from 'node:child_process';
 import { isUtf8 } from 'node:buffer';
 import { isAbsolute, join, normalize, relative, resolve, sep } from 'node:path';
 import { digest, SHA256_RE } from './digests.js';
+import { REVIEW_ACTOR } from './write-origin.js';
 import { DnaLayoutError, readDnaManifest } from './dna-manifest.js';
 import { frontmatterEnd } from './timeline-file.js';
 import type {
@@ -628,7 +629,7 @@ export class BundleStore {
   /**
    * What the history reachable from HEAD (all of it, side branches included) says of the Reviews of one gap. A commit
    * is the gap's where OKFy's subject names it (`memory(gap #N):`, where the gap has a number) or its rows
-   * (`Okfy-Review-Seq`) overlap the gap's stretch.
+   * (`Okfy-Span` of a Review's own commit, `Okfy-Review-Seq` before rc.8; both are meant below) overlap the gap's stretch.
    *  - `wrote`: a commit of the gap changed a path other than notes/timeline/, log.md and the receipt ledger;
    *  - `unproven`: the history is not whole (shallow, grafted) or carries a mark that cannot be read;
    *  - `ahead`: both a rollback signal (a commit's `Okfy-Review-Seq` ends after `knownThrough`, the last sequence of
@@ -660,8 +661,10 @@ export class BundleStore {
     for (const commit of log.split('\x01').slice(1)) {
       const [hash = '', time = '', message = '', paths = ''] = commit.split('\x02');
       const operation = /^Okfy-Operation:/m.test(message);
-      const marks = message.match(/^Okfy-Review-Seq:.*$/gm) ?? [];
-      const rows = marks.flatMap((line) => /^Okfy-Review-Seq: (\d+)-(\d+)$/.exec(line) ?? []);
+      // A span means rows of this conversation only where a Review wrote it: OKFy gives it no meaning of its own.
+      const trailer = message.split('\n').includes(`Okfy-Actor: ${REVIEW_ACTOR}`) ? 'Okfy-(?:Review-Seq|Span)' : 'Okfy-Review-Seq';
+      const marks = message.match(new RegExp(`^${trailer}:.*$`, 'gm')) ?? [];
+      const rows = marks.flatMap((line) => /^Okfy-[A-Za-z-]+: (\d+)-(\d+)$/.exec(line) ?? []);
       if (rows.length !== 3 * marks.length) unreadable = true;
       const spans = marks.map((line) => /(\d+)-(\d+)$/.exec(line)).filter((m) => m !== null);
       if (spans.some((m) => Number(m[2]) > knownThrough)) ahead = true;
