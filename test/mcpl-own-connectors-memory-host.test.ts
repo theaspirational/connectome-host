@@ -111,7 +111,7 @@ describe('an agent with Bundle Memory and leave to change its connectors', () =>
     expect(third.told).toContain('- helper: its args aren\'t a list of text, numbers or true/false. The operator\'s definition runs in its place.');
     expect(third.err).toContain(`[mcpl] server "reader": the agent overlay (${join(at.root, 'data/own-connectors.json')}) entry isn't used`);
     // The memory is there whatever the file says of it, and the file is the agent's to correct.
-    expect(offered(bodies[0]!)).toContain('memory--okfy_show');
+    expect(offered(bodies[0]!)).toContain('memory--read');
     expect(overlay().mcplServers).toEqual(entries);
 
     // A file that isn't one stops nothing either.

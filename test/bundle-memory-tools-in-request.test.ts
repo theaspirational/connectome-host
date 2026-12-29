@@ -35,7 +35,7 @@ afterEach(() => rmSync(root, { recursive: true, force: true }));
 const recipe = { agent: { strategy: { type: 'bundle-memory' } }, extensions: { 'bundle-memory': {} }, modules: { workspace: false } } as never;
 const memory = (): McplServerConfig => ({ id: 'memory', toolPrefix: 'memory', command: join(root, 'no-okfy'), args: ['serve', bundle],
   enabledTools: ['okfy_overview', 'okfy_write', 'okfy_show', 'okfy_query', 'okfy_history'] });
-const MEMORY = ['okfy_query', 'okfy_show', 'okfy_overview'];
+const MEMORY = ['search', 'read', 'overview'];
 
 /** The tools of a framework made as the Host makes it (src/index.ts), whose OKFy cannot even be started. */
 async function offered(others: McplServerConfig[], timelineTool = false) {
@@ -60,16 +60,17 @@ async function offered(others: McplServerConfig[], timelineTool = false) {
 test('they follow the framework\'s meta-tools and precede every other server\'s, in the order OKFy lists them', async () => {
   const tools = await offered([{ id: 'other', toolPrefix: 'other', command: process.execPath, args: [join(root, 'other.ts')] }]);
   const names = tools.map(tool => tool.name);
-  const at = names.indexOf('memory--okfy_query');
+  const at = names.indexOf('memory--search');
   expect(names.slice(at - 1, at + 5)).toEqual(['toolsets--close', ...MEMORY.map(name => `memory--${name}`), 'other--ping', 'channel_list']);
   // No other of the server's, whatever the recipe enables.
-  expect(names.filter(name => name.includes('okfy'))).toHaveLength(3);
-  expect(JSON.stringify(tools.slice(at, at + 3))).toBe(JSON.stringify(MEMORY.map(name => ({ ...ordinaryTool({ name }, true), name: `memory--${name}` }))));
+  expect(names.filter(name => name.startsWith('memory--'))).toHaveLength(3);
+  expect(names.filter(name => name.includes('okfy'))).toEqual([]);
+  expect(JSON.stringify(tools.slice(at, at + 3))).toBe(JSON.stringify(['okfy_query', 'okfy_show', 'okfy_overview'].map((name, i) => ({ ...ordinaryTool({ name }, true), name: `memory--${MEMORY[i]}` }))));
 });
 
 test('an agent with no other server keeps the tools that the framework offers beside one', async () => {
   const names = (await offered([])).map(tool => tool.name);
-  const at = names.indexOf('memory--okfy_query');
+  const at = names.indexOf('memory--search');
   expect(names.slice(at - 1, at + 4)).toEqual(['toolsets--close', ...MEMORY.map(name => `memory--${name}`), 'channel_list']);
   expect(names).toEqual(expect.arrayContaining(['think', 'journal', 'skip_reply', 'drafts']));
 });
@@ -77,7 +78,7 @@ test('an agent with no other server keeps the tools that the framework offers be
 test('the timeline stands behind them, under their name', async () => {
   const tools = await offered([], true);
   const names = tools.map(tool => tool.name);
-  const at = names.indexOf('memory--okfy_query');
+  const at = names.indexOf('memory--search');
   expect(names.slice(at - 1, at + 5)).toEqual(['toolsets--close', ...MEMORY.map(name => `memory--${name}`), 'memory--timeline', 'channel_list']);
   expect(names.filter(name => name.includes('timeline'))).toEqual(['memory--timeline']);
   expect(tools[at + 3]).toEqual({ ...V1_TIMELINE_TOOL, name: 'memory--timeline' });

@@ -5,6 +5,7 @@ import { BundleMemoryCoordinator, resolveLateReviewRoute } from './coordinator.j
 import { BundleMemoryStrategy } from './strategy.js';
 import { BundleMemoryModule } from './module.js';
 import { isolateMemoryTools, offersHistorySearch } from './dispatch.js';
+import { carryRenamedTools } from './notes-scope.js';
 import type { MemoryReads } from './memory-tools.js';
 import { openReviewMemory, publicationScratchPath } from './okfy.js';
 import { lostConversation } from './publication-link.js';
@@ -173,6 +174,8 @@ export function register(api: ExtensionApi, rawConfig: Record<string, unknown>):
       resolved.ordinaryConnectors, resolved.gitPublication === true, resolved.bundlePath);
     reviewServer = config;
     memoryReads = reads;
+    // The agent is made from the recipe's lists only after this.
+    isolated.denyToolsAtDispatch.push(...carryRenamedTools(recipe.agent));
     coordinator.historySearchAvailable = offersHistorySearch(recipe);
     coordinator.reviewRetry = recipe.agent.retry as typeof coordinator.reviewRetry;
     coordinator.recipeContextTokens = recipe.agent.contextBudgetTokens ?? undefined;
