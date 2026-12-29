@@ -20,7 +20,7 @@
  *
  * `from` is an ISO date, or a date and time with its offset; `≤` before it: no later than. A plain date is a day of the memory's
  * time zone (the agent's, `agent.timezone`), and `to` holds through its day. Of a row with a time and one of the
- * same day without, neither is known to be later. The columns are found by their names, so a table may have others.
+ * same day without, neither is known to be later; but `≤` a day is earlier than what begins on that day. The columns are found by their names, so a table may have others.
  */
 
 /** The folder of the tables, and the page that says which names mean the same. */
@@ -253,7 +253,11 @@ export const element = (row: FactRow): string | null => /^[+-]\s+\S/.test(row.va
 /** The rows of the latest date. A day and an instant on it are of the same time, as far as is known. */
 function latest(rows: readonly FactRow[]): FactRow[] {
   const start = Math.max(...rows.map(({ at }) => at.start));
-  return rows.filter(({ at }) => at.end > start || at.start === start);
+  const top = rows.filter(({ at }) => at.end > start || at.start === start);
+  // `≤ D` held on that day already when what begins on D began: the change comes after it.
+  // One seen at a time of that day is not earlier than a day without a time: then nothing says which holds.
+  const begun = top.filter(({ noLaterThan }) => !noLaterThan);
+  return top.filter(row => !row.noLaterThan || !begun.some(({ at: other }) => other.start >= row.at.start));
 }
 /** The exceptions that cover the moment, where there are any, else the ordinary rows; of them the latest. */
 const winners = (rows: readonly FactRow[]): FactRow[] => {

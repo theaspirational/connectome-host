@@ -394,3 +394,23 @@ describe('what the Host writes', () => {
     console.log('250 rows, ms:', Math.round(performance.now() - from), 'pages', pages.length);
   }, 60_000);
 });
+
+describe('what the first run on a real model showed', () => {
+  const pageOf = (...facts: GivenFacts['facts']) => { const { writes } = writeFacts({ facts, names: [] }, [], 'UTC'); return writes.map(({ id, content }) => ({ id, text: content })); };
+  const row = (subject: string, property: string, value: string, from: string, more: object = {}) => ({ subject, property, value, from, to: '', basis: 'said Ada', ...more });
+  test('a value that held no later than a day gives way to what begins on that day', () => {
+    const rows = read('UTC', '| Team | price | 13.80 | ≤2026-01-26 | | said Ada |', '| Team | price | 12.40 | 2026-01-26 | | said Ivo |');
+    for (const some of [rows, [...rows].reverse()]) expect(holdsAt(some, at('2026-01-26'))).toMatchObject({ kind: 'value', values: ['12.40'] });
+    expect(givenFaults({ facts: [row('Team', 'price', '13.80', '≤2026-01-26'), row('Team', 'price', '12.40', '2026-01-26')], names: [] }, [], 'UTC').open).toEqual([]);
+    // Two that both begin on it, or both held by it, are still two.
+    expect(holdsAt(read('UTC', '| T | p | a | ≤2026-01-26 | | said |', '| T | p | b | ≤2026-01-26 | | said |'), at('2026-01-27')).kind).toBe('conflict');
+    // One seen late on that day may well be the later one.
+    expect(holdsAt(read('UTC', '| T | p | a | ≤2026-01-26T23:00Z | | seen |', '| T | p | b | 2026-01-26 | | said |'), at('2026-01-27')).kind).toBe('conflict');
+  });
+  test('taking back what never stood on a page is not asked about; a slip in naming a row that stands there is', () => {
+    const pages = pageOf(row('Harbor', 'plan', 'Basic', '≤2026-01-05'));
+    const asked = (some: GivenFacts['facts'][number]) => givenFaults({ facts: [{ ...some, remove: true }], names: [] }, pages, 'UTC').unusable.length;
+    expect([asked(row('Harbor', 'bill', '€155', '≤2026-01-07')), asked(row('Harbor', 'plan', 'Pro', '≤2026-01-12'))]).toEqual([0, 0]);
+    expect([asked(row('Harbor', 'plan', 'Basic', '2026-01-06')), asked(row('Harbor', 'plan', 'Basik', '≤2026-01-05')), asked(row('Harbor', 'plan', 'Basik', '2026-01-05')), asked(row('Harbor Ltd', 'plan', 'Basic', '≤2026-01-05'))]).toEqual([1, 1, 1, 1]);
+  });
+});

@@ -60,6 +60,7 @@ const read = (given: GivenFact, zone: string): FactRow | string => {
 };
 type Cells = Record<string, string>;
 const bare = (text: string): string => text.replace(/\s+/g, '');
+const dayIn = (from: string): string => bare(from).replace(/^(?:≤|<=)/, '').slice(0, 10);
 const cellsOf = ({ columns, cell }: Pick<TableRow, 'columns' | 'cell'>): Cells => Object.fromEntries(columns.map(name => [name, cell(name)]));
 /** What a row that was never true is found by, without its `to`. */
 const identity = (names: FactNames, row: Cells | GivenFact): string =>
@@ -112,7 +113,13 @@ export function givenFaults(given: GivenFacts, pages: readonly Page[], zone: str
   for (const row of given.facts) {
     if (row.remove) {
       const found = removedBy(names, row, all);
-      if (!found.length) unusable.push({ row, why: 'there is no such row to remove: give its subject, property, value and from as they stand on the page' });
+      // What was told and taken back between two Reviews never stood on a page: nothing is asked about it. A row that is much like one
+      // of the page is meant to take that one away, so it has to name it.
+      const like = all.some(({ cells }) => {
+        const [subject, property, value, day] = [names.key(cells.subject) === names.key(row.subject), names.key(cells.property) === names.key(row.property), nameKey(cells.value) === nameKey(row.value), dayIn(cells.from) === dayIn(row.from)];
+        return subject ? value || (property && day) : property && value && day;
+      });
+      if (!found.length && like) unusable.push({ row, why: 'there is no such row to remove: give its subject, property, value and from as they stand on the page' });
       for (const { cells } of found) gone.add(whole(cells));
       continue;
     }
