@@ -1397,7 +1397,9 @@ after its message it kept: rows one write showed the agent together with the
 message stay in its window after it (suppress or hide them to take them out),
 and rows stored before the message was shown and shown after it stay in the
 record and enter the window at the agent's next turn, or at a restart of the
-host before then. `/undo` and `/redo` are
+host before then. Where an extension keeps the agent's memory outside the store
+and moves it along (`registerBranchMemory`), it is asked first and can refuse
+the command, and the answer ends with what became of the memory. `/undo` and `/redo` are
 its undo and redo on the agent's window; the TUI's history and the Web UI's
 transcript mark an undone turn's rows, and the Web UI's context panels read
 the window again.

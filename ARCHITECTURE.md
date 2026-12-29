@@ -512,6 +512,10 @@ loaded for the memory that the entry names. A cut before that leaves a folder
 that nothing names. An entry without `memory` uses the recipe's. A session
 whose folder is gone is not opened, by a start or by `/session switch`, and
 `/session delete` leaves the folder and says where it is.
+A memory outside the store also has to follow the conversation from branch to
+branch. An extension that registers `ExtensionApi.registerBranchMemory` moves it
+itself, when its strategy is initialized on the new branch; the commands that
+move the head ask it before the move and tell what became of it after.
 The claude.ai importer likewise leaves an existing selection in place,
 including on failure. With no prior selection it still selects each import.
 

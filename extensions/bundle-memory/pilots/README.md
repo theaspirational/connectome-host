@@ -117,6 +117,41 @@ session it belonged to. `/session delete` deletes no bundle.
 
 Without `gitPublication`, `/session new` is refused: one bundle, one session.
 
+## Going back to an earlier message
+
+With `gitPublication`, the memory goes along when `/branchto`, `/restore`, `/checkout` or the Web UI's
+rollback takes the conversation to another branch of it. The agent then has the rules, notes and timeline
+of that point, and what later Reviews wrote is not in its searches either:
+
+- A new branch of the conversation gets the memory as it was before the first Review that read a row the
+  branch does not have, on a Git branch of its own (`memory-<the branch's name>`). A Review is known by the
+  rows in its commit (`Okfy-Span`, before rc.8 `Okfy-Review-Seq`), and only one that this conversation
+  published counts. A Review that read past the message stays behind whole, and its rows that the branch
+  has are reviewed again. A person's commit before that point stays in; a later one stays behind.
+- Where nothing would stay behind, no file is touched. The conversation in use goes on on the Git branch that
+  is checked out, and the old one gets a branch of its own when somebody goes back to it.
+- Going back to a branch checks out its memory as it was left. Each is written to for itself.
+- `dna/`, `protocols/`, `.gitignore` and what else is no memory (all but `core/`, `notes/`, `proposals/`,
+  `index.md`, `log.md` and the ledger) belong to the agent. Where the two differ they are carried along as they are
+  now, in one commit.
+
+The answer of the command says how much stayed on the old branch and what that is called in Git. Nothing is
+deleted, and memories are never merged. `/undo`, `/redo` and `/newtopic` move no branch, so they change no memory.
+
+The command is refused, and moves nothing, while a Memory Review is at work, a publication is not settled, a
+lock file of Git's own is there, no branch is checked out, or the folder has a change that nobody committed: it
+would go over to the other memory. Commit or undo it first. Where the conversation was moved in another way
+all the same, or the change came in between, Review writes stop (`memory-branch`, notice
+`bundle-publication-held` with the reason), and the memory follows by itself once nothing stands against it.
+Until then searches show the memory of the branch before.
+
+Which Git branch belongs to which branch of the conversation is recorded in Chronicle, over all of its
+branches. A move is recorded before Git is touched, and one that was cut off is ended at the next start.
+A person who checks out another Git branch by hand moves the memory of the conversation in use to it, as before.
+Branches of the conversation from before this version go on from the memory they had together at the update.
+
+A backup that pushes only `main` has none of the other memories. `git branch` in the folder shows them.
+
 ## Owner edit of DNA or core (explicit adoption)
 
 An owner who deliberately edits `dna/` or `core/` names the edit, exactly,
@@ -668,7 +703,8 @@ a rebase, a reset, a merge the other way round). OKFy then refuses every write. 
 settled the Host tells OKFy that `main` was rewritten (`okfy_publication_rebase`), and writes go on from `main` as it
 is. The attempt of that publication may be one this Chronicle does not know, as in an older copy of it. The stop stays
 only where nothing shows that this conversation ever published here, and with an OKFy
-that lacks the call; it then ends when the commit is back. The Host changes no branch. Do not edit or delete
+that lacks the call; it then ends when the commit is back. The Host rewrites no branch. The same call follows a move of the
+memory to another branch of the conversation. Do not edit or delete
 `refs/okfy/epoch`.
 
 `git-locked` means that a lock file of Git's own (`.git/index.lock`, `HEAD.lock`, `packed-refs.lock`, one of the branch) is
@@ -680,6 +716,9 @@ its stretch is an open gap. A git at work
 (`git commit -a` with its editor open) takes it away when it ends. One that a killed git left is moved aside by
 OKFy, on Linux, once it is ten minutes old and no git can own it; on macOS, in a container and on a network file
 system nothing proves that, and the file waits for a person to remove it.
+
+`memory-branch` means that the conversation went to another branch and its memory could not follow yet
+([Going back to an earlier message](#going-back-to-an-earlier-message)). The notice says why.
 
 The same option takes the ordinary notes reads from Git (`main-reads.ts`): each
 call reads once which branch the bundle has checked out (its symbolic HEAD, as
