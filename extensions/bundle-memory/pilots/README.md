@@ -231,7 +231,8 @@ the grant before you have seen which.
   `passages:false`; `max_tokens` is an approximate budget for the excerpts of all results together), and `okfy_overview` with `listing:true`, optionally
   `max_items` and `offset`. The search leaves the Host's timeline records
   (`notes/timeline/`) out; `type:"timeline"` searches them alone, and no other
-  `type` is taken. It takes the first 1000 characters of a longer text and says so. With an OKFy that cannot
+  `type` is taken. `from` and `to` (ISO 8601, as `memory--timeline` reads them) keep the records whose stretch of
+  conversation reaches into the period, and make it a search of the records alone. It takes the first 1000 characters of a longer text and says so. With an OKFy that cannot
   search one folder or commit, or that gives no answer, the call says that the search did not run; the other
   two reads go on. The ordinary tool schemas describe these scoped reads.
   Topic lists and trees skip timeline records. Pass `prefix:"notes/timeline"`

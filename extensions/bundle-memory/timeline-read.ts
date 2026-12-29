@@ -36,8 +36,8 @@ export const V1_TIMELINE_TOOL: ToolDefinition = {
   name: V1_TIMELINE_TOOL_NAME,
   description:
     'What happened in a period you know the dates of: the record of your own past conversation, oldest first. To find ' +
-    'something by its words, or when you do not know when it happened, use memory--okfy_query with type "timeline" ' +
-    'instead; for what holds now, search the notes with it, since a later entry or a note may have overtaken an old one. ' +
+    'something by its words, in a period or when you do not know when it happened, use memory--okfy_query with type ' +
+    '"timeline" instead; for what holds now, search the notes with it, since a later entry or a note may have overtaken an old one. ' +
     'One entry for each stretch a memory Review went through: when it was, the record written then (what was asked, ' +
     'decided and done, and what stayed open) and which notes were written. One entry for each stretch that was not ' +
     'reviewed, and one where entries are missing. `from` and `to` choose entries by the time of the conversation they ' +
@@ -73,8 +73,8 @@ export type V1TimelineReadResult = { ok: true; text: string } | { ok: false; err
 
 const ISO = /^(\d{4}-\d{2}-\d{2})(?:T(\d{2}:\d{2})(?::(\d{2})(?:\.(\d{1,3}))?)?(Z|[+-]\d{2}:\d{2})?)?$/;
 
-/** An argument's instant in ms: a date alone is the start (`end` false) or the last millisecond of that UTC day. */
-function instant(value: unknown, name: 'from' | 'to'): number {
+/** An argument's instant in ms: a date alone is the start (`from`) or the last millisecond (`to`) of that UTC day. The search of the notes reads its dates with it too. */
+export function instant(value: unknown, name: 'from' | 'to'): number {
   const match = typeof value === 'string' ? ISO.exec(value.trim()) : null;
   if (!match) throw new Error(`"${name}" must be an ISO 8601 date or date and time, such as "2026-12-07" or "2026-12-07T09:00:00Z"`);
   const [, day, clock, seconds, fraction, zone] = match;
