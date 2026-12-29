@@ -246,7 +246,7 @@ describe.skipIf(!OKFY_PYTHON)('ordinary okfy_query: ranking', () => {
     const describe = (timelineTool: boolean) => (ordinaryTool({ name: 'okfy_query' }, true, timelineTool) as { description: string }).description;
     expect(describe(true)).toContain('For what happened in a period you know, use memory--timeline.');
     expect(describe(false)).not.toContain('memory--timeline');
-    expect(V1_TIMELINE_TOOL.description).toContain('use memory--okfy_query with type "timeline"');
+    expect(V1_TIMELINE_TOOL.description).toContain('use memory--search with type "timeline"');
   });
 
   test('more than 8 MiB of pages is one search with one ranking', async () => {
