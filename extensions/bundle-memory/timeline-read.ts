@@ -36,7 +36,7 @@ export const V1_TIMELINE_TOOL: ToolDefinition = {
   name: V1_TIMELINE_TOOL_NAME,
   description:
     'What happened in a period you know the dates of: the record of your own past conversation, oldest first. To find ' +
-    'something by its words, in a period or when you do not know when it happened, use memory--okfy_query with type ' +
+    'something by its words, in a period or when you do not know when it happened, use memory--search with type ' +
     '"timeline" instead; for what holds now, search the notes with it, since a later entry or a note may have overtaken an old one. ' +
     'One entry for each stretch a memory Review went through: when it was, the record written then (what was asked, ' +
     'decided and done, and what stayed open) and which notes were written. One entry for each stretch that was not ' +
@@ -210,7 +210,7 @@ function hasText(entry: V1TimelineEntry): entry is Extract<V1TimelineEntry, { ki
 }
 
 /** What to do when no entry contains the text. */
-const ELSEWHERE = 'Leave out contains to read the period, or search by words with memory--okfy_query and type "timeline".';
+const ELSEWHERE = 'Leave out contains to read the period, or search by words with memory--search and type "timeline".';
 
 /**
  * One page of the timeline for the arguments of a call. `input` is the model's arguments as they came: every

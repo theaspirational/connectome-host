@@ -1,14 +1,15 @@
 /**
- * The agent's memory tools (memory--okfy_query, okfy_show, okfy_overview and timeline), answered by the Host itself: there is no
+ * The agent's memory tools (memory--search, read, overview and timeline), answered by the Host itself: there is no
  * connector process behind them. The timeline (timeline-read.ts) is the bound strategy's, and is answered by the module that adds this one. A list, and under `gitPublication` a page, needs no OKFy. A search asks OKFy, which is started
  * for it (okfy-process.ts). An OKFy that died, hangs or cannot be started costs a search, never the tools.
  *
  * The recipe's `mcpServers.memory` says how OKFy is started and which tools the agent gets; the framework connects no
- * server for it. The module has its toolPrefix as its name, so every tool keeps the name it has in the conversation.
+ * server for it. Below, a read is called by the OKFy tool that allows it (okfy_query, okfy_show, okfy_overview); a call of the
+ * agent by that name, as its older conversation shows them, is answered too.
  */
 import type { EventResponse, McplServerConfig, Module, ToolCall, ToolDefinition, ToolResult } from '@animalabs/agent-framework';
 import { MainReads } from './main-reads.js';
-import { NotesReadRefusedError, ordinaryTool, refuse, scopedRead, SearchFailedError, scopedSearch, shownPart, type OkfyQuery } from './notes-scope.js';
+import { calledTool, NotesReadRefusedError, ordinaryTool, refuse, scopedRead, SearchFailedError, scopedSearch, shownPart, type OkfyQuery } from './notes-scope.js';
 import { OkfyNoAnswerError, OkfyProcess } from './okfy-process.js';
 import { V1_TIMELINE_TOOL, V1_TIMELINE_TOOL_NAME } from './timeline-read.js';
 
@@ -22,7 +23,7 @@ export interface MemoryReads {
   root: string;
   /** gitPublication: every read is answered from the commit the checked-out branch names (main-reads.ts), and none from the working tree. */
   readMain: boolean;
-  /** In the order they are offered. */
+  /** By OKFy's names (notes-scope.ts, AGENT_TOOL_NAMES), in the order they are offered. */
   tools: readonly string[];
 }
 
@@ -49,8 +50,9 @@ export class MemoryToolsModule implements Module {
   async onProcess(): Promise<EventResponse> { return {}; }
 
   async handleToolCall(call: ToolCall): Promise<ToolResult> {
-    const { name, input } = call;
-    if (this.timeline && name === V1_TIMELINE_TOOL_NAME) return this.timeline(call);
+    const { input } = call;
+    if (this.timeline && call.name === V1_TIMELINE_TOOL_NAME) return this.timeline(call);
+    const name = calledTool(call.name);
     const failed = (error: string): ToolResult => ({ success: false, isError: true, error });
     try {
       if (!this.reads.tools.includes(name)) refuse('tool is not available in ordinary turns');
