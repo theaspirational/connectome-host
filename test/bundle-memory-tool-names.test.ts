@@ -1,5 +1,6 @@
 import { expect, test } from 'bun:test';
-import { calledTool, carryRenamedTools, ordinaryTool } from '../extensions/bundle-memory/notes-scope.js';
+import { calledTool, carryRenamedTools } from '../extensions/bundle-memory/agent-tool-names.js';
+import { ordinaryTool } from '../extensions/bundle-memory/notes-scope.js';
 
 test('a read is called by its name or by the one it had before, and any other name is left as it is', () => {
   for (const [name, read] of [['search', 'okfy_query'], ['read', 'okfy_show'], ['overview', 'okfy_overview']] as const) {
