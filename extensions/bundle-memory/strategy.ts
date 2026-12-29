@@ -600,8 +600,8 @@ export class TimelineTypeUndeclaredError extends Error {
 export class FactsTypeUndeclaredError extends Error {
   readonly code = 'facts-type-undeclared';
   constructor() {
-    super('bundle-memory facts requires the bundle to declare the concept type "facts" (types in meta/extraction-plan.md; ' +
-      'scripts/facts-by-subject.ts adds it); the Host does not start');
+    super('bundle-memory facts requires the bundle to declare the concept type "facts" in a commit (types in meta/extraction-plan.md; ' +
+      'scripts/facts-by-subject.ts adds it, and the owner of the memory commits it); the Host does not start');
     this.name = 'FactsTypeUndeclaredError';
   }
 }
@@ -1399,7 +1399,12 @@ export class BundleMemoryStrategy implements ContextStrategy {
         declared = null;
       }
       if (this.config.nativeReview.v1TimelineFiles && timelineTypeFault(declared) !== null) throw new TimelineTypeUndeclaredError();
-      if (this.config.facts && !declared?.includes(FACTS_TYPE)) throw new FactsTypeUndeclaredError();
+      if (this.config.facts) {
+        // A page is published from the last commit: a type that is only in the file would cost every row, and only a log would say so.
+        let committed: string[] | null = null;
+        try { committed = this.coordinator.store.declaredConceptTypes(true); } catch { /* as good as undeclared */ }
+        if (!committed?.includes(FACTS_TYPE)) throw new FactsTypeUndeclaredError();
+      }
       // Pages of an earlier trial build would be read by nothing, and nobody would know.
       let front: string | null = null;
       try { front = this.config.facts ? this.coordinator.store.conceptFrontmatter('notes/facts/main') : null; } catch { /* no page of the Host's */ }

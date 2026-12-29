@@ -392,25 +392,14 @@ export function writeFacts(given: GivenFacts, from: From, zone: string, { taken 
 }
 
 /**
- * Which of `given` stands on the line of a page that OKFy named when it refused the page's words, or undefined. OKFy counts the
- * lines of the page's fields first, each key and each word of a value as one, and then those of the body.
+ * Which of `given` stands on the line of the body that OKFy named when it refused the page's words, or undefined. The lines of the
+ * body alone are counted: OKFy adds fields of its own to a page before it looks at its words.
  */
 export function refusedRow(text: string, message: string | undefined, given: readonly GivenFact[]): GivenFact | undefined {
-  const named = Number(/\bat line (\d+)\b/.exec(message ?? '')?.[1]);
+  const named = Number(/\bat line (\d+) of the body\b/.exec(message ?? '')?.[1]);
   const front = frontmatterOf(text);
   if (!named || !front) return undefined;
-  let before = 0;
-  const count = (value: unknown): void => {
-    if (typeof value === 'string') before += value === '' ? 0 : value.split('\n').length;
-    else if (Array.isArray(value)) value.forEach(count);
-    else if (value !== null && typeof value === 'object') for (const [key, one] of Object.entries(value)) { count(key); count(one); }
-  };
-  try {
-    count(Bun.YAML.parse(asYaml(front)));
-  } catch {
-    return undefined;
-  }
-  const at = front.length + 2 + named - before - 1;
+  const at = front.length + 2 + named - 1;
   const row = tableRows(text, isFactHead).find(one => one.at === at);
   return row && given.find(one => (['property', 'value', 'basis'] as const).every(name => nameKey(line(one[name])) === nameKey(row.cell(name))));
 }

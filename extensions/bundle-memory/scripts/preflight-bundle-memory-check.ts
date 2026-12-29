@@ -15,7 +15,7 @@ import {
 } from '../recipe-checks.js';
 import { hostModule } from './host.js';
 import { readDnaManifest } from '../dna-manifest.js';
-import { parseDeclaredConceptTypes } from '../bundle-store.js';
+import { BundleStore, parseDeclaredConceptTypes } from '../bundle-store.js';
 import { FACTS_TYPE } from '../facts.js';
 import { timelineTypeFault } from '../timeline-file.js';
 import { isolateMemoryTools } from '../dispatch.js';
@@ -582,9 +582,13 @@ function checkBundlePolicyFiles(bundleRoot: string, timelineFiles: boolean, fact
       `${planPath} does not declare the type timeline, which nativeReview.v1TimelineFiles writes (every page would fail with E_UNKNOWN_TYPE)`);
   }
   // The same (strategy.ts FactsTypeUndeclaredError).
-  if (facts && !declared?.includes(FACTS_TYPE)) {
-    return fail('plan-types-without-facts',
-      `${planPath} does not declare the type facts, which the facts option writes (every page would fail with E_UNKNOWN_TYPE); scripts/facts-by-subject.ts adds it`);
+  if (facts) {
+    let committed: string[] | null = null;
+    try { committed = new BundleStore({ bundlePath: bundleRoot, dnaSha256: '' }).declaredConceptTypes(true); } catch { /* as good as undeclared */ }
+    if (!committed?.includes(FACTS_TYPE)) {
+      return fail('plan-types-without-facts',
+        `${planPath} does not declare the type facts in the last commit, which the facts option writes (every page would fail with E_UNKNOWN_TYPE); scripts/facts-by-subject.ts adds it, and the owner of the memory commits it`);
+    }
   }
   return {
     name: 'bundle-policy',
