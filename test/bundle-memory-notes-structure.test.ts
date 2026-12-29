@@ -191,6 +191,8 @@ describe('Review lookup "tree"', () => {
     expect(listing.concepts.map((c) => c.id)).toEqual(['notes/a', 'core/r']);
     expect(listing.concepts[1]!.title.length).toBe(121);
     expect(listing.incomplete).toBe('the store could not read every concept');
+    const rows = [{ id: 'notes/facts/a', type: 'facts' }, { id: 'notes/b', type: null }, { id: 'notes/z', type: 'Memory' }];
+    expect((await listMemory(async () => JSON.stringify({ concepts: rows }), undefined, 'facts')).concepts.map(({ id }) => id)).toEqual(['notes/b', 'notes/z']);
     await expect(listMemory(async () => JSON.stringify({ error: 'E_X', message: 'no listing' }))).rejects.toThrow('no listing');
   });
 });

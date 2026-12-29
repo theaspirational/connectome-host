@@ -78,7 +78,7 @@ import {
   readReviewWriteJournal, validV1HandoffWake, V1_RECOVERY_ATTEMPTS, V1_RECOVERY_PAUSE_MAX_MS, V1_RECOVERY_PAUSE_MS,
 } from '../extensions/bundle-memory/strategy.js';
 import { IDLE_REVIEW_GUIDANCE_HEADER, MAX_NATIVE_PLAN_UPDATES } from '../extensions/bundle-memory/review-runner.js';
-import { MAX_IDLE_REVIEW_PLAN_UPDATES, MAX_REVIEW_WRITE_JOURNAL_OPS, ORDINARY_REVIEW_PLAN_UPDATES } from '../extensions/bundle-memory/types.js';
+import { MAX_FACTS_WRITES, MAX_IDLE_REVIEW_PLAN_UPDATES, MAX_REVIEW_WRITE_JOURNAL_OPS, ORDINARY_REVIEW_PLAN_UPDATES } from '../extensions/bundle-memory/types.js';
 import { DEFAULT_REVIEW_PROMPTS } from '../extensions/bundle-memory/review-prompts.js';
 import { DEFAULT_READ_BEFORE_WRITE_LIMITS, defaultLookupReserveTokens } from '../extensions/bundle-memory/types.js';
 import {
@@ -4601,6 +4601,8 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
         ...Array.from({ length: MAX_IDLE_REVIEW_PLAN_UPDATES - 2 }, (_, n) => extra(n, { conceptId: `notes/extra-${n}` })),
         ...Array.from({ length: 20 }, (_, n) => extra(100 + n, { conceptId: `notes/timeline/2026-11/folded-${n}`, mode: 'fold', baseSha256: 'c'.repeat(64) })),
         extra(200, { conceptId: 'notes/timeline/2026-12/own-page' }),
+        // facts: a page for each subject.
+        ...Array.from({ length: MAX_FACTS_WRITES }, (_, n) => extra(1000 + n, { conceptId: `notes/facts/subject-${n}` })),
       ];
     });
     expect(maximal.ops).toHaveLength(MAX_REVIEW_WRITE_JOURNAL_OPS);
@@ -11305,7 +11307,7 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
         expect(read.ok).toBe(true);
         // One more than the most any plan may carry (its updates, its timeline page and its folds) is not a journal.
         const ops = (last.journal as { ops: unknown[] }).ops;
-        expect(MAX_REVIEW_WRITE_JOURNAL_OPS).toBe(MAX_IDLE_REVIEW_PLAN_UPDATES + 1 + 20);
+        expect(MAX_REVIEW_WRITE_JOURNAL_OPS).toBe(MAX_IDLE_REVIEW_PLAN_UPDATES + 1 + 20 + MAX_FACTS_WRITES);
         const long = { ...(last.journal as object), ops: Array.from({ length: MAX_REVIEW_WRITE_JOURNAL_OPS + 1 }, (_, i) => ops[i % ops.length]) };
         expect(readReviewWriteJournal(long, last.state as never, last.sequence)).toEqual({ ok: false, reason: 'malformed operation list' });
         await h.fw.stop();
