@@ -4,6 +4,7 @@
   `host/command` and no authority over the Host's commands. The commit subjects are what they were. The rows a Review read
   stand in the trailer `Okfy-Span`, and in `Okfy-Review-Seq` in commits from before; the Host reads both. A publication
   that an older Host left open is recovered as before.
-- **bundle-memory (operators):** Needs the OKFy and the agent-framework it is released with: an OKFy without `label`,
-  `span` and `watch` gets no Review write, and the Host says so. A Host from before this one, started again on the same
+- **bundle-memory (operators):** Needs the OKFy and the agent-framework it is released with: under `gitPublication` an OKFy
+  without `label`, `span` and `watch` gets no Review write, and the Host says so. Without that option it gets the write with no
+  reason and no rows in its commit. A Host from before this one, started again on the same
   memory, sees no rows in the new commits: it then leaves the gaps after them without a second Gap Review.

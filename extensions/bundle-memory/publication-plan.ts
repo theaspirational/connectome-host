@@ -5,10 +5,10 @@
  * What OKFy does (213d8aee), only when it is started with `OKFY_PUBLICATION_SCRATCH`:
  *
  *  1. `okfy_plan_begin` `{ plan_id, actor, label?, span?, watch }` clones the verified branch HEAD and answers `{ version: 1,
- *     effect: "open", plan_id, ref, old, core }`; `core` is every core/ page of the staged view, byte for byte.
+ *     effect: "open", plan_id, ref, old, watched }`; `watched` is every page of the watched folders (core/) in the staged view, byte for byte.
  *  2. `okfy_write` and `okfy_reorganize` take `plan_id`, and their `operation_id` is the step's ID. They answer
  *     `{ effect: "staged" | "no-op", persisted: false, channel: "plan", plan_id, step, operation_id, request, bases,
- *     versions, replayed, core }`, or a refusal, after which the earlier steps are still staged.
+ *     versions, replayed, watched }`, or a refusal, after which the earlier steps are still staged.
  *  3. `okfy_show` and `okfy_links` take `plan_id` and then read the staged view.
  *  4. `okfy_plan_publish` `{ plan_id, steps }`, `steps` being every staged step in order. With the writer lock held and
  *     the one commit built, OKFy sends `okfy/publication-ready` on the same stdio and waits. Only an answer

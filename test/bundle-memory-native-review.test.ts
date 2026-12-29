@@ -15203,7 +15203,7 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
       expect(lateStatus(h)).toEqual({ last: { gap: gap.ordinal, outcome: 'recorded' }, tried: [gap.ordinal] });
       const late = h.review.writes.at(-1)!;
       expect(late).toMatchObject({ id: MEET, structured: true, origin: { trigger: 'gap', gap: gap.ordinal, fromSequence: gap.fromSequence, throughSequence: gap.throughSequence } });
-      expect(reviewWriteWire(late.origin)).toEqual({ kind: 'memory-review', trigger: 'gap', gap: gap.ordinal, seq: [gap.fromSequence, gap.throughSequence] });
+      expect(reviewWriteWire(late.origin)).toEqual({ label: `gap #${gap.ordinal}`, span: [gap.fromSequence, gap.throughSequence] });
       await h.fw.stop();
     }, 300_000);
 

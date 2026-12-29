@@ -25,7 +25,7 @@ import { digest, OkfyWriteRefusedError, type ReviewMemory } from '../extensions/
 import { BundleMemoryStrategy } from '../extensions/bundle-memory/strategy.js';
 import { isIdleTimelinePage, timelineFoldState } from '../extensions/bundle-memory/timeline-file.js';
 import { resolveBundleMemoryConfig } from '../extensions/bundle-memory/types.js';
-import { reviewWriteWire, type ReviewWriteOrigin } from '../extensions/bundle-memory/write-origin.js';
+import { REVIEW_ACTOR, reviewWriteWire, type ReviewWriteOrigin } from '../extensions/bundle-memory/write-origin.js';
 
 const AGENT = 'PilotAgent';
 const REVIEW = '[Memory Review: private pass]';
@@ -309,10 +309,11 @@ describe('an Idle Review in two steps', () => {
     const git = (at: number, ...args: string[]) => execFileSync('git', ['-C', bundle, '-c', 'user.name=Synthetic', '-c', 'user.email=synthetic@example.invalid', ...args], {
       env: { PATH: process.env.PATH ?? '', GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null', GIT_COMMITTER_DATE: `@${at} +0000`, GIT_AUTHOR_DATE: `@${at} +0000` } });
     const commit = (at: number, origin: ReviewWriteOrigin) => {
-      const { trigger, seq } = reviewWriteWire(origin) as { trigger: string; seq?: number[] };
+      const { label, span } = reviewWriteWire(origin) as { label: string; span?: number[] };
       h.put(TOPIC, page('Meetings', `Version ${at}.`));
       git(at, 'add', '-A');
-      git(at, 'commit', '-qm', `memory(${trigger}): write: ${TOPIC}`, '-m', `Okfy-Operation: op-${at}${seq ? `\nOkfy-Review-Seq: ${seq.join('-')}` : ''}`);
+      git(at, 'commit', '-qm', `memory(${label}): write: ${TOPIC}`, '-m',
+        `Okfy-Operation: op-${at}\nOkfy-Actor: ${REVIEW_ACTOR}${span ? `\nOkfy-Span: ${span.join('-')}` : ''}`);
     };
     git(1_000, 'init', '-q', '-b', 'main');
     commit(1_000, first);
