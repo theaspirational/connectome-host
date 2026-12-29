@@ -50,6 +50,8 @@ import { BundleStore } from './bundle-store.js';
 import { bindConfirmedReads, type ConfirmedRead } from './confirmed-reads.js';
 import { GIT_ID_RE } from './digests.js';
 import type { FactsOption } from './facts-read.js';
+import { askFacts, FACTS_TOOL_NAME } from './facts-tool.js';
+import { FactsKept } from './notes-scope.js';
 import type { OkfyQuery } from './notes-scope.js';
 
 const BRANCHES = 'refs/heads/';
@@ -74,9 +76,11 @@ const notNow = (why: string) => failed(`the notes cannot be read now (${why}); t
 
 export class MainReads {
   private readonly bundle: BundleStore;
+  private readonly facts: FactsKept | undefined;
 
-  /** `facts`: the option of that name, for a search (searchNotes). */
-  constructor(root: string, private readonly facts?: FactsOption) {
+  /** `facts`: the option of that name, for a search (searchNotes) and the facts tool. */
+  constructor(root: string, facts?: FactsOption) {
+    this.facts = facts && new FactsKept(facts.timeZone);
     // The DNA is neither read nor served here.
     this.bundle = new BundleStore({ bundlePath: root, dnaSha256: '' });
   }
@@ -118,8 +122,15 @@ export class MainReads {
     }
     if (asked !== undefined && asked !== commit) return restart('commit-not-current', epoch);
     if (asked === undefined && nextPage) return restart('commit-missing', epoch);
-    const bound = bindConfirmedReads(this.bundle, { commit, tree });
+    const bound = bindConfirmedReads(this.bundle, { commit, tree }, this.facts !== undefined);
     if (bound.status !== 'bound') return { text: bound.reason, isError: true };
+    if (tool === FACTS_TOOL_NAME && this.facts) {
+      const facts = bound.reads.facts(this.facts);
+      bound.reads.end();
+      if (facts.status !== 'answered') return { text: facts.reason, isError: true };
+      const answer = askFacts(facts.answer, input, Date.now());
+      return typeof answer === 'string' ? failed(`facts: ${answer}`) : { text: JSON.stringify({ ...answer, commit }), isError: false };
+    }
     const read: ConfirmedRead = tool === 'okfy_query' ? await bound.reads.search(args, okfy, timelineTool, this.facts) : bound.reads.read(tool, args);
     bound.reads.end();
     if (read.status === 'answered') {

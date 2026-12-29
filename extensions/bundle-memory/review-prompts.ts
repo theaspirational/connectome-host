@@ -107,7 +107,7 @@ const CORRECTION_WHY: Readonly<Record<string, string>> = {
     '"{field}" in the frontmatter of {page} is {value}, which is not a date: give it as an ISO date such as 2026-12-18 ' +
     '(or a date and time such as 2026-12-18T14:30:00Z), or leave the field out',
   'plan-fact-row': '{fault}\nSend the whole decision again with these rows mended or left out',
-  'plan-facts-page': 'the plan changes {page}: the host alone writes the pages under notes/facts/. Give the rows in "facts" beside the updates',
+  'plan-facts-page': 'the plan changes {page}: the host alone writes the pages of facts (notes/facts/, and any of the type facts). Give the rows in "facts" beside the updates',
   'plan-fold-unread': '"folded" lists {page}, which this pass has not read in full: read it with "shows" first, or leave it out of "folded"',
   'plan-fold-truncated':
     '"folded" lists {page}, and "shows" returned only its beginning: carry what you read of it if that helps, and leave it out of "folded"',
@@ -603,8 +603,8 @@ const specs: Record<string, ReviewPromptSpec> = {
   },
   // The `facts` option, every Review.
   facts: {
-    text: 'Facts: values that change. Beside the other fields of your final decision (a "plan" or a "no_change") give them as rows, and the host keeps them in tables ' +
-      'under notes/facts/ and works out from the dates what holds now. They take none of the updates of a plan, and those pages are never named in "updates":\n' +
+    text: 'Facts: values that change. Beside the other fields of your final decision (a "plan" or a "no_change") give them as rows, and the host keeps them in tables, ' +
+      'a page for each subject under notes/facts/, and works out from the dates what holds now. They take none of the updates of a plan, and those pages are never named in "updates":\n' +
       '"facts": [{"subject": "Harbor", "property": "contact", "value": "Ihor", "from": "2026-12-24", "to": "2027-01-08", "basis": "said Marta"}], ' +
       '"names": [{"name": "contact", "also": ["контакт", "who to call"]}]\n' +
       'A fact is one short value of one property of one subject that a later event will replace, or that someone may ask about by date: a contact, an owner, a plan, ' +
@@ -637,7 +637,7 @@ const specs: Record<string, ReviewPromptSpec> = {
     vars: ['rows'],
   },
   factsFaults: {
-    text: 'Table rows under notes/facts/ that cannot be read as facts. Give each again as it stands with "remove": true, and the right row for one that still says something:\n{rows}',
+    text: 'Table rows on pages of facts that cannot be read as facts. Give each again as it stands with "remove": true, and the right row for one that still says something:\n{rows}',
     vars: ['rows'],
   },
   'gap.facts': { text: 'Give every fact of this stretch. The rows are dated, so an old value never takes the place of a later one; "remove" nothing.' },

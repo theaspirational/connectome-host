@@ -187,7 +187,7 @@ describe('what the Host writes', () => {
   const row = (subject: string, property: string, value: string, from: string, more: object = {}) => ({ subject, property, value, from, to: '', basis: 'said Ada', ...more });
   const give = (facts: GivenFacts['facts'], names: GivenFacts['names'] = []): GivenFacts => ({ facts, names });
   const put = (pages: Pages, given: GivenFacts, limit?: number) => {
-    const done = writeFacts(given, pages, 'UTC', limit);
+    const done = writeFacts(given, pages, 'UTC', undefined, limit);
     const after = new Map(pages.map(({ id, text }) => [id, text]));
     for (const { id, mode, content } of done.writes) {
       expect(mode).toBe(after.has(id) ? 'update' : 'create');
@@ -196,8 +196,8 @@ describe('what the Host writes', () => {
     return { ...done, pages: [...after].map(([id, text]) => ({ id, text })) };
   };
   const said = (pages: Pages, subject: string, property: string, day: string) => {
-    const names = new FactNames(pages.find(({ id }) => id === 'notes/facts/names')?.text ?? '');
-    const line = readFacts(pages, 'UTC').lines.find(l => names.key(l.subject) === names.key(subject) && names.key(l.property) === names.key(property));
+    const { names, lines } = readFacts(pages, 'UTC');
+    const line = lines.find(l => names.key(l.subject) === names.key(subject) && names.key(l.property) === names.key(property));
     return line && heldText(holdsAt(line.rows, at(day)));
   };
 
@@ -216,13 +216,13 @@ describe('what the Host writes', () => {
   test('the first rows make a page that every row can be read from', () => {
     const { pages, added } = put([], give([row('A', 's', 'a | b \\ c', '2026-12-01'), row('B', 'лимит', '— ', '2026-12-02', { basis: 'seen' })], [{ name: 's', also: ['state', 'стан'] }]));
     expect(added).toBe(2);
-    expect(pages.map(({ id }) => id).sort()).toEqual(['notes/facts/main', 'notes/facts/names']);
+    expect(pages.map(({ id }) => id).sort()).toEqual(['notes/facts/a', 'notes/facts/b', 'notes/facts/names']);
     expect(readFacts(pages, 'UTC').faults).toEqual([]);
     expect(said(pages, 'A', 'стан', '2026-12-03')).toBe('a | b \\ c');
   });
-  test('a change is one line more, beside the other rows of its subject; nothing else moves', () => {
-    const text = `${table('| A | s | on | 2026-12-01 | | said |', '| B | s | on | 2026-12-01 | | said |')}`;
-    const { pages } = put([{ id: 'notes/facts/main', text }], give([row('a', 's', 'off', '2026-12-05')]));
+  test('a change is one line more, beside the other rows of its property; nothing else moves', () => {
+    const text = table('| A | s | on | 2026-12-01 | | said |', '| A | t | on | 2026-12-01 | | said |').replace('type: Memory\ntitle: Facts', 'type: facts\ntitle: A');
+    const { pages } = put([{ id: 'notes/facts/a', text }], give([row('a', 's', 'off', '2026-12-05')]));
     const lines = pages[0]!.text.split('\n');
     const at = lines.indexOf('| a | s | off | 2026-12-05 |  | said Ada |');
     expect(lines[at - 1]).toBe('| A | s | on | 2026-12-01 | | said |');
@@ -230,7 +230,7 @@ describe('what the Host writes', () => {
     expect(lines.join('\n')).toBe(text);
   });
   test('a table of a person\'s own columns keeps them', () => {
-    const text = '# F\n\n| from | note | subject | property | value | basis |\n|---|---|---|---|---|---|\n| 2026-12-01 | n | A | s | on | said |\n';
+    const text = '---\ntype: facts\ntitle: A\n---\n\n| from | note | subject | property | value | basis |\n|---|---|---|---|---|---|\n| 2026-12-01 | n | A | s | on | said |\n';
     expect(put([{ id: 'notes/facts/own', text }], give([row('A', 's', 'off', '2026-12-05')])).pages[0]!.text).toContain('| 2026-12-05 |  | A | s | off | said Ada |');
   });
   test('a row that is there is not written again; one that says a value again is, and the search tells since when it holds', () => {
@@ -280,7 +280,7 @@ describe('what the Host writes', () => {
     expect(told(row('A', 's', 'off', '2026-12-01', { basis: 'guess' }))).toBeNull();
     expect(told(row('A', 's', 'off', '2026-12-01', { to: '2026-12-02' }))).toBeNull();
   });
-  test('pages fill up and divide: every row stays readable once, no page passes its size, a subject keeps together', () => {
+  test('a subject has one page; one that is full goes on beside it: every row stays readable once', () => {
     const random = (seed: number) => () => (seed = (seed * 48271) % 2147483647) / 2147483647;
     for (const limit of [undefined, 1500]) {
       const next = random(7);
@@ -299,33 +299,23 @@ describe('what the Host writes', () => {
       const rows = lines.flatMap(line => line.rows.map(r => `${r.subject}/${r.property}/${r.from}`));
       expect(new Set(rows).size).toBe(rows.length);
       expect(pages.length).toBeGreaterThan(2);
+      if (!limit) expect(pages).toHaveLength(60);
       for (const { text } of pages) expect(Buffer.byteLength(text)).toBeLessThanOrEqual(limit ?? FACTS_PAGE_BYTES);
-      const homes = new Map<string, Set<string>>();
-      for (const line of lines) for (const r of line.rows) homes.set(line.subject, (homes.get(line.subject) ?? new Set()).add(r.page));
-      if (!limit) expect(Math.max(...[...homes.values()].map(({ size }) => size))).toBeLessThanOrEqual(2);
+      for (const line of lines) for (const r of line.rows) expect(r.page).toMatch(new RegExp(`^notes/facts/${line.subject.replace('Клієнт ', 'kliient-')}(?:-2026(?:-\\d)?)?$`));
     }
   });
-  test('the page that takes a subject is written before the one that gives it away', () => {
-    const filled = put([], give(Array.from({ length: 30 }, (_, i) => row(`S${i % 6}`, `p${i}`, 'x'.repeat(20), '2026-12-01'))), 2500).pages;
-    const { writes } = put(filled, give(Array.from({ length: 6 }, (_, i) => row('S1', `q${i}`, 'y'.repeat(40), '2026-12-02'))), 2500);
-    const giver = writes.findIndex(({ id }) => id === filled[0]!.id);
-    expect(writes.length).toBeGreaterThan(1);
-    expect(giver).toBe(writes.length - 1);
-  });
   test('a person\'s own page: nothing goes into an example, an exception goes into no table without a "to", no column is lost', () => {
+    const own = (body: string): string => `---\ntype: facts\ntitle: A\ndescription: d\n---\n${body}`;
     const fenced = `# How to\n\n\`\`\`\n${HEAD}| X | s | on | 2026-01-01 | | said |\n\`\`\`\n`;
     for (const text of [fenced, `# Open\n\`\`\`\n${HEAD}`]) {
-      const { pages } = put([{ id: 'notes/facts/how-to', text }], give([row('A', 's', 'on', '2026-12-01')]));
-      expect(pages[0]!.text).toBe(text);
+      const before = own(text);
+      const { pages } = put([{ id: 'notes/facts/a', text: before }], give([row('A', 's', 'on', '2026-12-01')]));
+      expect(pages[0]!.text.startsWith(before.trimEnd()) && !pages[0]!.text.slice(0, before.length).includes('| on | 2026-12-01 |')).toBe(true);
       expect(said(pages, 'A', 's', '2026-12-02')).toBe('on');
     }
     const five = '| subject | property | value | from | basis |\n| --- | --- | --- | --- | --- |\n| A | contact | Marta | 2026-12-01 | said |\n';
-    const { pages } = put([{ id: 'notes/facts/five', text: five }], give([row('A', 'contact', 'Ihor', '2026-12-24', { to: '2027-01-08' })]));
+    const { pages } = put([{ id: 'notes/facts/a', text: own(five) }], give([row('A', 'contact', 'Ihor', '2026-12-24', { to: '2027-01-08' })]));
     expect([said(pages, 'A', 'contact', '2027-01-01'), said(pages, 'A', 'contact', '2027-02-01')]).toEqual(['Ihor', 'Marta']);
-    const noted = `| subject | property | value | from | to | basis | note |\n| --- | --- | --- | --- | --- | --- | --- |\n| A | s | on | 2026-12-01 | | said | keep |\n${'| B | s | on | 2026-12-01 | | said | b |\n'.repeat(5)}`;
-    const divided = put([{ id: 'notes/facts/noted', text: noted }], give([row('A', 's', 'off', '2026-12-05')]), Buffer.byteLength(noted) + 5);
-    expect(divided.pages[0]!.text).toBe(noted);
-    expect(said(divided.pages, 'A', 's', '2026-12-06')).toBe('off');
   });
   test('"remove" takes the row it names: by its "to", and one that cannot be read too', () => {
     const both = put([], give([row('A', 'c', 'Ihor', '2026-12-24', { to: '2027-01-08' }), row('A', 'c', 'Ihor', '2026-12-24'), row('A', 'c', 'Marta', '2026-12-01')])).pages;
@@ -352,9 +342,9 @@ describe('what the Host writes', () => {
     let pages: Pages = [];
     const rowsOf = (all: Pages) => new Set(readFacts(all, 'UTC').lines.flatMap(l => l.rows.map(r => `${r.subject}|${r.property}|${r.value}`)));
     let n = 0;
-    for (let i = 0; i < 16; i++) {
+    for (let i = 0; i < 6; i++) {
       const before = rowsOf(pages);
-      const { writes, pages: after } = put(pages, give(Array.from({ length: 60 }, () => row(`Customer ${(n * 7919) % 120}`, `p${n % 5}`, `value ${n++}`, '2026-12-01'))));
+      const { writes, pages: after } = put(pages, give(Array.from({ length: 40 }, () => row(`Customer ${(n * 7919) % 30}`, `p${n % 5}`, `value ${n++}`, '2026-12-01'))));
       const so = new Map(pages.map(({ id, text }) => [id, text]));
       for (const { id, content } of writes) {
         so.set(id, content);

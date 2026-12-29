@@ -132,7 +132,8 @@ export function isTimelineRecord(id: unknown): boolean {
 export async function queryMemory(
   callTool: CallTool,
   text: string,
-  options?: { n?: number; maxTokens?: number; type?: 'timeline' },
+  /** `facts`: the `facts` option is on, and its pages are no hits. */
+  options?: { n?: number; maxTokens?: number; type?: 'timeline'; facts?: boolean },
   /** The version to read (ReviewPublications.head); absent: the files. Here and in the two reads below. */
   commit?: string,
 ): Promise<ReviewQueryResult> {
@@ -160,7 +161,7 @@ export async function queryMemory(
     passages: false,
     // What the agent's own search asks, so both find the same pages. An OKFy without these ignores them; its
     // rows outside the scope are dropped below.
-    ...notesQuery(timeline),
+    ...notesQuery(timeline, options?.facts),
     ...(timeline ? { type: 'timeline' } : {}),
     ...(commit ? { commit } : {}),
   });
@@ -803,7 +804,7 @@ function reviewWritePlan(plan: PublicationPlan, ledgerBeforePublication: LedgerB
 export interface ReviewMemory {
   readNote(note: SharedNote): Promise<string>;
   /** `type: 'timeline'`: the Host's timeline records alone; without it they are left out (queryMemory). */
-  query?(text: string, options?: { n?: number; maxTokens?: number; type?: 'timeline' }): Promise<ReviewQueryResult>;
+  query?(text: string, options?: { n?: number; maxTokens?: number; type?: 'timeline'; facts?: boolean }): Promise<ReviewQueryResult>;
   show?(conceptId: string, options?: { maxChars?: number }): Promise<ReviewShowResult>;
   /** The core/ and notes/ concepts on disk now (listMemory), for a lookup's "tree". Absent: no tree is served. */
   list?(): Promise<ReviewListing>;

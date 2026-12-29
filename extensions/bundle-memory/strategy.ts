@@ -30,6 +30,7 @@ import { DEFAULT_REVIEW_PROMPTS } from './review-prompts.js';
 import {
   isIdleTimelinePage, timelineClosesGap, timelineFoldState, timelineLead, timelineSourceIds, timelineSourceRow, timelineStretches, timelineTypeFault, TIMELINE_NAMESPACE, type TimelineStretch,
 } from './timeline-file.js';
+import { FACTS_TYPE } from './facts.js';
 import {
   LATE_SOURCE_TOTAL_CHARS, LATE_TRANSCRIPT_MAX_CHARS, LATE_TRANSCRIPT_UNCUT, LateSourceReader, buildLateTranscript, lateEntrySummary, lateShortened, lateSourceAllowance,
   renderLateRows,
@@ -591,6 +592,16 @@ export class TimelineTypeUndeclaredError extends Error {
     super('bundle-memory nativeReview.v1TimelineFiles requires the bundle to declare the concept type "timeline" ' +
       '(types in meta/extraction-plan.md); the Host does not start');
     this.name = 'TimelineTypeUndeclaredError';
+  }
+}
+
+/** The `facts` option at start: the bundle does not declare the type of the Host's pages of facts, so every one would be refused. */
+export class FactsTypeUndeclaredError extends Error {
+  readonly code = 'facts-type-undeclared';
+  constructor() {
+    super('bundle-memory facts requires the bundle to declare the concept type "facts" (types in meta/extraction-plan.md; ' +
+      'scripts/facts-by-subject.ts adds it); the Host does not start');
+    this.name = 'FactsTypeUndeclaredError';
   }
 }
 
@@ -1379,14 +1390,15 @@ export class BundleMemoryStrategy implements ContextStrategy {
     this.storageFault = true;
     const dna = this.coordinator.refreshAndVerifyDna();
     if (!dna.ok) throw new DnaUnavailableError(dna.code, dna.reason);
-    if (this.config.nativeReview.v1TimelineFiles) {
+    if (this.config.nativeReview.v1TimelineFiles || this.config.facts) {
       let declared: string[] | null;
       try {
         declared = this.coordinator.store.declaredConceptTypes();
       } catch {
         declared = null;
       }
-      if (timelineTypeFault(declared) !== null) throw new TimelineTypeUndeclaredError();
+      if (this.config.nativeReview.v1TimelineFiles && timelineTypeFault(declared) !== null) throw new TimelineTypeUndeclaredError();
+      if (this.config.facts && !declared?.includes(FACTS_TYPE)) throw new FactsTypeUndeclaredError();
     }
     // A Chronicle with no memory state at all, over a bundle that was published to: refused before anything is stored in it.
     if (this.config.gitPublication && !ctx.store.listStates().some(s => s.id.endsWith(memoryStateId('')))) this.refuseLostConversation();

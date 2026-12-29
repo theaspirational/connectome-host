@@ -7,11 +7,12 @@ const scenes: ReviewScene[] = [];
 const scene = (input: Scene = {}) => { const s = open({ ...input, config: { facts: true, ...input.config } }); scenes.push(s); return s; };
 afterEach(() => { for (const s of scenes.splice(0)) s.close(); });
 
-const MAIN = 'notes/facts/main';
+/** The page of the subject. */
+const MAIN = 'notes/facts/weekly-meeting';
 const NAMES = 'notes/facts/names';
 const fact = (value: string, from: string, more: object = {}) => ({ subject: 'weekly meeting', property: 'day', value, from, basis: 'said Ada', ...more });
 const THURSDAY = fact('Thursday', '2026-12-16');
-const names = [{ name: 'weekly meeting', also: ['зустріч'] }];
+const names = [{ name: 'weekly meeting', also: ['зустріч'] }, { name: 'day', also: ['день'] }];
 const done = (over: Record<string, unknown> = {}) => json({ action: 'no_change', summary: 'Meeting day.', candidates: [], handoff: 'Decided: Thursdays.', ...over });
 const topic = { path: 'notes/meetings', mode: 'create', baseSha256: 'absent', content: page('Ask Ada first.') };
 const written = (s: ReviewScene) => (s.text(MAIN) ?? '').split('\n').filter(line => line.startsWith('| weekly'));
@@ -24,7 +25,9 @@ describe('facts in a Review', () => {
       expect(result).toMatchObject({ ok: true, confirmedWrites: { notesCreated: 3 } });
       expect(said[0]).toContain('Facts: values that change');
       expect(written(s)).toEqual(['| weekly meeting | day | Thursday | 2026-12-16 |  | said Ada |']);
-      expect(s.text(NAMES)).toContain('- weekly meeting: зустріч\n');
+      expect(s.text(MAIN)).toStartWith('---\ntype: facts\ntitle: weekly meeting\ndescription: Values of weekly meeting that change, a dated row for each change\naliases:\n- зустріч\n---\n');
+      expect(s.text(NAMES)).toContain('- day: день\n');
+      expect(s.text(NAMES)).not.toContain('зустріч');
       expect(s.timeline()).toHaveLength(1);
       expect(s.git('rev-list', '--count', 'HEAD')).toBe('2');
       expect(s.plans).toHaveLength(1);
@@ -95,7 +98,7 @@ describe('facts in a Review', () => {
     const s = scene();
     const { said, result } = await s.run('manual', [lookup(['meeting']), json({ action: 'plan', summary: 'Day.', candidates: ['day'], handoff: 'Decided.',
       updates: [{ ...topic, path: MAIN }] }), json({ action: 'plan', summary: 'Day.', candidates: ['day'], handoff: 'Decided.', updates: [topic], facts: [THURSDAY] })]);
-    expect(said[2]).toContain('the host alone writes the pages under notes/facts/');
+    expect(said[2]).toContain('the host alone writes the pages of facts');
     expect(result.ok).toBe(true);
     expect([s.text('notes/meetings') !== null, written(s).length]).toEqual([true, 1]);
     expect(result.ok && result.pendingGeneration?.sharedNote?.id).not.toBe(MAIN);
@@ -121,10 +124,10 @@ describe('facts in a Review', () => {
     expect([never.text(MAIN), never.timeline().length]).toEqual([null, 0]);
   });
   test('a page that a person is changing is let be: the rows go beside it', async () => {
-    const s = scene({ pages: { [MAIN]: page('| subject | property | value | from | to | basis |\n| --- | --- | --- | --- | --- | --- |\n| weekly meeting | day | Monday | 2026-09-01 | | said Ada |') },
+    const s = scene({ pages: { [MAIN]: page('| subject | property | value | from | to | basis |\n| --- | --- | --- | --- | --- | --- |\n| weekly meeting | day | Monday | 2026-09-01 | | said Ada |', 'type: facts\ntitle: weekly meeting\ndescription: D.') },
       refuse: id => (id === MAIN ? 'E_WRITE_BASE_MOVED' : null) });
     expect((await s.run('context-full', [done({ facts: [THURSDAY] })])).result.ok).toBe(true);
-    expect(s.text('notes/facts/page-2')).toContain('| weekly meeting | day | Thursday |');
+    expect(s.text(`${MAIN}-2`)).toContain('| weekly meeting | day | Thursday |');
   });
   test('names that the store refuses cost the rows nothing', async () => {
     const s = scene({ refuse: id => (id === NAMES ? 'E_PROPOSAL_INJECTION' : null) });
@@ -136,7 +139,7 @@ describe('facts in a Review', () => {
     const s = scene({ pages: { [MAIN]: large, [NAMES]: large } });
     expect((await s.run('context-full', [done({ facts: [THURSDAY], names })])).result.ok).toBe(true);
     expect([s.text(MAIN) === large, s.text(NAMES) === large]).toEqual([true, true]);
-    expect(s.text('notes/facts/page-2')).toContain('| weekly meeting | day | Thursday |');
+    expect(s.text(`${MAIN}-2`)).toContain('| weekly meeting | day | Thursday |');
   });
   test('the question about rows takes none of the corrections of the plan', async () => {
     const s = scene();
@@ -154,19 +157,32 @@ describe('facts in a Review', () => {
     expect(written(s)).toEqual(['| weekly meeting | day | Thursday | 2026-12-16 |  | guess (said Ada) |']);
   });
 
-  test('a page near its size is divided within the same commit, under maxNoteBytes', async () => {
+  test('a page of facts takes rows past maxNoteBytes: a model is told rows, not pages', async () => {
     let pages: Record<string, string> = {};
     let last: ReviewScene | undefined;
-    for (let n = 0; n < 6; n++) {
-      last = scene({ pages, nativeReview: { maxNoteBytes: 2000 } });
-      const facts = Array.from({ length: 8 }, (_, i) => fact(`value ${n}-${i} of some length`, `2026-12-${String(n + 1).padStart(2, '0')}`, { subject: `S${i}`, property: `p${n}` }));
+    for (let n = 0; n < 4; n++) {
+      last = scene({ pages, nativeReview: { maxNoteBytes: 1000 } });
+      const facts = Array.from({ length: 8 }, (_, i) => fact(`value ${n}-${i} of some length`, `2026-12-${String(n + 1).padStart(2, '0')}`, { subject: `S${i % 2}`, property: `p${i}` }));
       expect((await last.run('context-full', [done({ facts })])).result.ok).toBe(true);
       pages = Object.fromEntries(last.git('ls-files', 'notes/facts').split('\n').map(path => path.replace(/\.md$/, '')).map(id => [id, last!.text(id)!]));
     }
-    const texts = Object.values(pages);
-    expect(texts.length).toBeGreaterThan(1);
-    for (const text of texts) expect(noteBytes(text)).toBeLessThanOrEqual(2000);
-    expect(texts.join('\n').match(/^\| S\d/gm)).toHaveLength(48);
+    expect(Object.keys(pages)).toEqual(['notes/facts/s0', 'notes/facts/s1']);
+    for (const text of Object.values(pages)) expect(noteBytes(text)).toBeGreaterThan(1000);
+    expect(Object.values(pages).join('\n').match(/^\| S\d/gm)).toHaveLength(32);
+  });
+  test('a page that a person moved out of the folder is still the subject\'s: its rows go there, and no plan changes it', async () => {
+    const s = scene();
+    await s.run('context-full', [done({ facts: [THURSDAY] })]);
+    const [moved, asType] = ['notes/office/meeting', 'notes/office/other'];
+    const again = scene({ pages: { [moved]: s.text(MAIN)! } });
+    const plan = (path: string, content: string) => json({ action: 'plan', summary: 'Day.', candidates: ['day'], handoff: 'Decided.', updates: [{ path, mode: 'create', baseSha256: 'absent', content }] });
+    const { said, result } = await again.run('manual', [lookup(['meeting']), plan(asType, page('x', 'type: facts\ntitle: T\ndescription: D.')), done({ facts: [fact('Friday', '2026-12-20')] })]);
+    expect(said[2]).toContain(`the plan changes ${asType}: the host alone writes the pages of facts`);
+    expect(result.ok).toBe(true);
+    expect(again.text(moved)).toContain('| Friday | 2026-12-20 |');
+    expect(again.text(MAIN)).toBeNull();
+    const refused = scene({ pages: { [moved]: s.text(MAIN)! } });
+    expect((await refused.run('manual', [lookup(['meeting']), plan(moved, page('x')), done()])).said[2]).toContain(`the plan changes ${moved}: the host alone`);
   });
 
   test('off: a page under notes/facts/ is a note like any other', async () => {

@@ -1,6 +1,8 @@
 /**
- * Facts (the extension's `facts` option): values that change, kept as rows of Markdown tables on the pages under
- * notes/facts/, and what the Host works out from them. Pure functions over page texts; facts-read.ts reads the pages.
+ * Facts (the extension's `facts` option): values that change, kept as rows of Markdown tables on pages of the type `facts`, and what
+ * the Host works out from them. Each subject has a page of its own under notes/facts/ (facts-write.ts): its title is the subject, its
+ * `aliases` are the other words for it. The words for a property stand on one page for all, notes/facts/names. A person may keep a page
+ * of the type elsewhere under notes/, with rows of several subjects. Pure functions over page texts; notes-scope.ts reads the pages.
  *
  *   | subject | property | value | from | to | basis |
  *   | --- | --- | --- | --- | --- | --- |
@@ -23,7 +25,8 @@
  * same day without, neither is known to be later; but `≤` a day is earlier than what begins on that day. The columns are found by their names, so a table may have others.
  */
 
-/** The folder of the tables, and the page that says which names mean the same. */
+/** The type of the pages of facts, which the bundle has to declare; the Host's folder of them, and the page that says which names mean the same. */
+export const FACTS_TYPE = 'facts';
 export const FACTS_PREFIX = 'notes/facts';
 export const FACTS_NAMES_PAGE = `${FACTS_PREFIX}/names`;
 export const FACT_COLUMNS = ['subject', 'property', 'value', 'from', 'to', 'basis'] as const;
@@ -32,7 +35,8 @@ export const MAX_FACT_VALUE_CHARS = 200;
 const ENDED = new Set(['—', '–']);
 const CHANGED_UNKNOWN = '?';
 
-export const isFactsPage = (id: string): boolean => id.startsWith(`${FACTS_PREFIX}/`);
+/** Whether an ID is in the Host's folder. */
+export const inFactsFolder = (id: string): boolean => id.startsWith(`${FACTS_PREFIX}/`);
 
 /** A span of time in milliseconds: a day, or one instant (`end` is `start`). */
 interface Span { start: number; end: number }
@@ -78,9 +82,20 @@ function wallClock(ms: number, zone: string): number {
   return Date.UTC(part.year!, part.month! - 1, part.day!, part.hour!, part.minute!, part.second!);
 }
 
-/** The first instant of a day of the zone. */
+const dayStarts = new Map<string, number>();
+const MAX_DAY_STARTS = 50_000;
+/** The first instant of a day of the zone. Kept: the same few days stand in many rows, and asking the clocks costs more than all else of a row. */
 function dayStart(year: number, month: number, day: number, zone: string): number {
   const wall = Date.UTC(year, month - 1, day);
+  const key = `${wall} ${zone}`;
+  let start = dayStarts.get(key);
+  if (start === undefined) {
+    if (dayStarts.size >= MAX_DAY_STARTS) dayStarts.clear();
+    dayStarts.set(key, start = firstInstant(wall, zone));
+  }
+  return start;
+}
+function firstInstant(wall: number, zone: string): number {
   // The offset at the guess, then at what it gives: the clocks may change in between.
   const guess = wall - (wallClock(wall, zone) - wall);
   return wall - (wallClock(guess, zone) - guess);
@@ -150,22 +165,26 @@ export function tableRows(text: string, wanted: (names: readonly string[]) => bo
 }
 
 /** Whether the head of a table is one of facts. */
-export const isFactHead = (names: readonly string[]): boolean => FACT_COLUMNS.every(name => name === 'to' || names.includes(name));
+export const isFactHead = (names: readonly string[]): boolean => FACT_COLUMNS.every(name => name === 'to' || name === 'subject' || names.includes(name));
 /** A row's basis, and what one may be. */
 export const isBasis = (basis: string): boolean => /^(?:said|seen|guess)(?![\p{L}\p{N}])/iu.test(basis);
 export const TOO_LONG = 'it has more cells than its table has columns (a bar inside a cell is written \\|)';
 export const NO_BASIS = 'its basis is not "said" with a name, "seen" or "guess"';
 
+/** The cells of a row by name. In a table without the column the subject is the page's: its title. */
+export const cellOf = ({ columns, cell }: Pick<TableRow, 'columns' | 'cell'>, title = ''): ((name: string) => string) =>
+  columns.includes('subject') ? cell : name => name === 'subject' ? title : cell(name);
+
 /**
- * The rows of the fact tables of a page: tables whose head names a subject, a property, a value, a `from` and a basis. Any other
- * table, and every other line, is text.
+ * The rows of the fact tables of a page: tables whose head names a property, a value, a `from` and a basis. Any other
+ * table, and every other line, is text. `title`: the page's.
  */
-export function factRows(page: string, text: string, zone: string): { rows: FactRow[]; faults: FactFault[] } {
+export function factRows(page: string, text: string, zone: string, title?: string): { rows: FactRow[]; faults: FactFault[] } {
   const rows: FactRow[] = [];
   const faults: FactFault[] = [];
-  for (const { line, cell, tooLong } of tableRows(text, isFactHead)) {
-    const read = factRow(cell, tooLong, page, zone);
-    if (typeof read === 'string') faults.push({ page, line, fault: read });
+  for (const row of tableRows(text, isFactHead)) {
+    const read = factRow(cellOf(row, title), row.tooLong, page, zone);
+    if (typeof read === 'string') faults.push({ page, line: row.line, fault: read });
     else rows.push(read);
   }
   return { rows, faults };
@@ -197,24 +216,33 @@ export const nameKey = (name: string): string =>
 /** A name as the names page is read: without the quotes or marks around it. */
 export const bareName = (word: string): string => word.trim().replace(/^["'«“„`*]+|["'»”“`*]+$/g, '').trim();
 
-/** The names page: `- status: state, статус` says that the last two mean the first. */
+/** Which words mean the same: `- status: state, статус` on the names page says that the last two mean the first, and so do a page's title and `aliases`. */
 export class FactNames {
   private readonly canonical = new Map<string, string>();
   private readonly others = new Map<string, string[]>();
+  private readonly spelling = new Map<string, string>();
 
-  constructor(text = '') {
+  constructor(text = '', pages: ReadonlyArray<Pick<FactsPage, 'title' | 'also'>> = []) {
     for (const line of text.split(/\r?\n/)) {
       const m = /^\s*[-*]\s+(.+?)\s*:\s+(.+)$/.exec(line);
-      if (!m) continue;
-      const [name, ...also] = [m[1]!, ...m[2]!.split(/[,;]/)].map(bareName);
-      for (const other of also) {
-        // The first line that names a word keeps it, and no name may lead round to itself.
-        if (!other || !name || this.canonical.has(nameKey(other)) || this.key(name) === nameKey(other)) continue;
-        this.canonical.set(nameKey(other), nameKey(name));
-        this.others.set(nameKey(name), [...(this.others.get(nameKey(name)) ?? []), other]);
-      }
+      if (m) this.add(bareName(m[1]!), m[2]!.split(/[,;]/).map(bareName));
+    }
+    for (const { title, also } of pages) if (title) this.add(title, also);
+  }
+
+  add(name: string, also: readonly string[]): void {
+    if (!name) return;
+    if (!this.spelling.has(nameKey(name))) this.spelling.set(nameKey(name), name);
+    for (const other of also) {
+      // The first that names a word keeps it, and no name may lead round to itself.
+      if (!other || this.canonical.has(nameKey(other)) || this.key(name) === nameKey(other)) continue;
+      this.canonical.set(nameKey(other), nameKey(name));
+      this.others.set(nameKey(name), [...(this.others.get(nameKey(name)) ?? []), other]);
     }
   }
+
+  /** How a key is spelt as a main name, where it is one. */
+  spelt(key: string): string | undefined { return this.spelling.get(key); }
 
   /** The one key of a name and of every word that means it. */
   key(name: string): string {
@@ -314,7 +342,11 @@ export function holdsAt(rows: readonly FactRow[], at: number): Held {
 
 function groups<T>(items: readonly T[], key: (item: T) => string): Map<string, T[]> {
   const out = new Map<string, T[]>();
-  for (const item of items) out.set(key(item), [...(out.get(key(item)) ?? []), item]);
+  for (const item of items) {
+    const [at, group] = [key(item), out.get(key(item))];
+    if (group) group.push(item);
+    else out.set(at, [item]);
+  }
   return out;
 }
 
@@ -323,33 +355,79 @@ function distinct(values: readonly string[]): string[] {
   return [...groups(values, nameKey).values()].map(([first]) => first!);
 }
 
+// ---------------------------------------------------------------- pages
+/** A page of facts as it is read. */
+export interface FactsPage {
+  id: string;
+  text: string;
+  /** Its title: the subject of a page of the Host's. */
+  title?: string;
+  /** Its `aliases`. */
+  also: string[];
+  rows: FactRow[];
+  faults: FactFault[];
+}
+
+/** The lines of a page's frontmatter with the number of the first, or null where it has none. */
+export function frontmatterOf(text: string): string[] | null {
+  const lines = text.split('\n', 200);
+  if (!/^\uFEFF?---[ \t]*\r?$/.test(lines[0]!)) return null;
+  const close = lines.findIndex((line, i) => i > 0 && /^---[ \t]*\r?$/.test(line));
+  return close < 0 ? null : lines.slice(1, close);
+}
+
+/** The title and the `aliases` of a page. Where the block is no YAML, as after a slip of a person, the title as its line has it. */
+function headOf(text: string): Pick<FactsPage, 'title' | 'also'> {
+  const front = frontmatterOf(text);
+  if (!front) return { also: [] };
+  const words = (raw: unknown): string[] => (Array.isArray(raw) ? raw : [raw]).filter(one => typeof one === 'string' || typeof one === 'number')
+    .map(one => String(one).replace(/\s+/g, ' ').trim()).filter(Boolean);
+  try {
+    const head = Bun.YAML.parse(front.join('\n')) as { title?: unknown; aliases?: unknown } | null;
+    const [title] = words(head?.title);
+    return { ...(title ? { title } : {}), also: words(head?.aliases) };
+  } catch {
+    const title = bareName(front.map(line => /^title:\s*(.*)$/.exec(line)?.[1]).find(Boolean) ?? '');
+    return { ...(title ? { title } : {}), also: [] };
+  }
+}
+
+export function factsPage({ id, text }: { id: string; text: string }, zone: string): FactsPage {
+  if (id === FACTS_NAMES_PAGE) return { id, text, also: [], rows: [], faults: [] };
+  const head = headOf(text);
+  return { id, text, ...head, ...factRows(id, text, zone, head.title) };
+}
+
 // ---------------------------------------------------------------- all facts of a memory
-/** The rows of one property of one subject, by the names page, oldest `from` first. */
+/** The rows of one property of one subject, by the names of the memory, oldest `from` first. */
 export interface FactLine {
   subject: string;
   property: string;
   rows: FactRow[];
-  /** Every word that names the subject or the property, the names in the rows first. */
+  /** Every word that names the subject or the property, the main name first. */
   subjectNames: string[];
   propertyNames: string[];
 }
 
-export interface Facts { lines: FactLine[]; faults: FactFault[]; zone: string }
+export interface Facts { lines: FactLine[]; faults: FactFault[]; zone: string; names: FactNames; pages: readonly FactsPage[] }
 
-/** The facts of a memory's pages under notes/facts/, the names page among them. */
-export function readFacts(pages: ReadonlyArray<{ id: string; text: string }>, zone: string): Facts {
-  const names = new FactNames(pages.find(({ id }) => id === FACTS_NAMES_PAGE)?.text);
-  const read = pages.filter(({ id }) => id !== FACTS_NAMES_PAGE).map(({ id, text }) => factRows(id, text, zone));
-  const rows = read.flatMap(page => page.rows).sort((a, b) => a.at.start - b.at.start);
+/** The facts of a memory's pages of facts, the names page among them. */
+export const readFacts = (pages: ReadonlyArray<{ id: string; text: string }>, zone: string): Facts => allFacts(pages.map(page => factsPage(page, zone)), zone);
+
+/** The same of pages that are read already. The order of the pages says nothing. */
+export function allFacts(read: readonly FactsPage[], zone: string): Facts {
+  const pages = [...read].sort((a, b) => (a.id < b.id ? -1 : 1));
+  const names = new FactNames(pages.find(({ id }) => id === FACTS_NAMES_PAGE)?.text, pages);
+  const rows = pages.flatMap(page => page.rows).sort((a, b) => a.at.start - b.at.start);
   const lines = [...groups(rows, row => JSON.stringify([names.key(row.subject), names.key(row.property)]))].map(([key, own]): FactLine => {
     const [subject, property] = JSON.parse(key) as [string, string];
     const spelled = (key: string, used: string[]): string[] => {
-      const main = used.find(name => nameKey(name) === key);
+      const main = names.spelt(key) ?? used.find(name => nameKey(name) === key);
       return distinct([...(main !== undefined ? [main] : []), ...used, ...names.also(key), key]);
     };
     const subjectNames = spelled(subject, own.map(row => row.subject));
     const propertyNames = spelled(property, own.map(row => row.property));
     return { subject: subjectNames[0]!, property: propertyNames[0]!, rows: own, subjectNames, propertyNames };
   });
-  return { lines, faults: read.flatMap(page => page.faults), zone };
+  return { lines, faults: pages.flatMap(page => page.faults), zone, names, pages };
 }

@@ -40,12 +40,12 @@ import type { PrivatePassHoldHandle, PrivateRoundDeferralReason } from '@animala
 import { coreTextBytes } from './bundle-store.js';
 import type { BundleMemoryCoordinator } from './coordinator.js';
 import { buildAtomicUnits } from './cut-planner.js';
-import { factsPagesOnDisk, noteId, noteTree } from './notes-scope.js';
+import { noteId, noteTree } from './notes-scope.js';
 import { continuationCreate, linkedConceptIds, unlinkedCreate } from './notes-structure.js';
 import { noteBytes } from './note-size.js';
 import { noteSplitFault } from './note-split.js';
-import { FACTS_NAMES_PAGE } from './facts.js';
-import { factsAnswer, factsCatalog, isFactsPage, type FactsCatalog, type FactsOption } from './facts-read.js';
+import { allFacts, FACTS_NAMES_PAGE, FACTS_TYPE, inFactsFolder, type Facts } from './facts.js';
+import { factsAnswer, factsCatalog, type FactsCatalog, type FactsOption } from './facts-read.js';
 import { faultsText, givenFaults, parseGivenFacts, writeFacts, type GivenFacts } from './facts-write.js';
 import { pageDateFault, pageExpiresAt } from './frontmatter-dates.js';
 import {
@@ -91,7 +91,7 @@ import {
   DEFAULT_REVIEW_PROMPTS, REVIEW_WRITE_REFUSAL_CODES, ReviewPrompts, type PromptVars,
 } from './review-prompts.js';
 import {
-  buildTimelineFile, foldTimelineText, hasTimelineStartStamp, isOkfyWriteId, isTimelinePageHead, reservedTimelineUpdate, reviewConceptTypes,
+  buildTimelineFile, foldTimelineText, hasTimelineStartStamp, declaresType, isOkfyWriteId, isTimelinePageHead, reservedTimelineUpdate, reviewConceptTypes,
   timelineFileKind, timelineFoldState, timelineNeedsNotes, timelineRecordNeedsFold, timelineSourceIds, timelineSourceRow, timelineTypeFault, TIMELINE_NAMESPACE, type TimelineSource,
 } from './timeline-file.js';
 import { withServiceFields } from './page-fields.js';
@@ -2515,7 +2515,7 @@ export async function applyConfirmedReviewWrites(params: {
       }
       lastConfirmed = confirmed;
       // A fold marks a timeline page; the note the next generation names stays the last topic page written.
-      if (write.path.startsWith('notes/') && write.mode !== 'fold' && !(coordinator.facts && isFactsPage(write.path))) lastNote = { id: write.path, sha256: confirmed.sha256 };
+      if (write.path.startsWith('notes/') && write.mode !== 'fold' && !coordinator.isFactsPage(write.path)) lastNote = { id: write.path, sha256: confirmed.sha256 };
     } catch (err) {
       if (err instanceof OkfyWriteRefusedError) {
         op.status = 'refused';
@@ -2849,7 +2849,7 @@ async function publishReviewPlan(params: Parameters<typeof applyConfirmedReviewW
   const count = (mode: ConfirmedReviewWrite['mode'], root: 'core/' | 'notes/') => published.filter(w => w.mode === mode && w.path.startsWith(root)).length;
   const [notesDeleted, notesMoved, timelineFolded] = [count('delete', 'notes/'), count('move', 'notes/'), count('fold', 'notes/')];
   // A fold marks a timeline page, and a page that was deleted or moved afterwards is not there.
-  const lastNote = published.filter(w => (w.mode === 'create' || w.mode === 'update') && w.path.startsWith('notes/') && !(params.coordinator.facts && isFactsPage(w.path)) &&
+  const lastNote = published.filter(w => (w.mode === 'create' || w.mode === 'update') && w.path.startsWith('notes/') && !params.coordinator.isFactsPage(w.path) &&
     plan!.version(w.path) !== 'absent').at(-1)?.path;
   return {
     ...done,
@@ -3374,7 +3374,7 @@ export async function idleFoldTaskPlan(
         active: { tag: active.tag, bytes: coordinator.activeCoreTextBytes() },
         ...(pending && current.sha256 !== active.coreSha256 ? { pending: { tag: pending.tag, bytes: coreTextBytes(current) } } : {}),
       },
-      ...(coordinator.facts ? { kept: isFactsPage } : {}),
+      ...(coordinator.facts ? { kept: (id: string) => coordinator.isFactsPage(id) } : {}),
       ...(maxNoteBytes !== undefined ? { sizeOf: (id: string) => coordinator.store.conceptNoteBytes(id, maxNoteBytes) } : {}),
     });
   } catch (err) {
@@ -3392,10 +3392,11 @@ export async function idleFoldTaskPlan(
 }
 
 /** The `facts` option: a Review's search tells the facts it finds as the agent's does, in place of hits on their pages. */
-function withFacts(result: ReviewQueryResult, root: string, option: FactsOption): ReviewQueryResult {
+function withFacts(result: ReviewQueryResult, coordinator: BundleMemoryCoordinator, option: FactsOption): ReviewQueryResult {
   try {
-    return { ...result, results: result.results.filter(({ id }) => !isFactsPage(id)), omitted: result.omitted.filter((id) => !isFactsPage(id)),
-      ...factsAnswer(factsPagesOnDisk(root), result.query, option, Date.now()) };
+    const facts = coordinator.diskFacts();
+    const other = (id: string): boolean => !coordinator.isFactsPage(id);
+    return { ...result, results: result.results.filter(({ id }) => other(id)), omitted: result.omitted.filter(other), ...factsAnswer(facts, result.query, option, Date.now()) };
   } catch (err) {
     console.warn(`[bundle-memory] the facts of a search not read: ${err instanceof Error ? err.message : String(err)}`.slice(0, 300));
     return result;
@@ -3408,7 +3409,7 @@ function factsLines(coordinator: BundleMemoryCoordinator, option: FactsOption, p
   const how = [p.text('facts', { timeZone: option.timeZone }), p.text(pass === 'tidy' ? 'factsTidy' : pass === 'late' ? 'gap.facts' : 'factsRecord')];
   let catalog: FactsCatalog;
   try {
-    catalog = factsCatalog(factsPagesOnDisk(coordinator.config.bundlePath), option, Date.now());
+    catalog = factsCatalog(coordinator.diskFacts(), option, Date.now());
   } catch (err) {
     console.warn(`[bundle-memory] the names of the facts not read: ${err instanceof Error ? err.message : String(err)}`.slice(0, 300));
     return how;
@@ -3428,11 +3429,12 @@ export function hasIdleWork(plan: IdleFoldTaskPlan, splits: boolean): boolean {
   return plan.timeline.open > 0 || plan.expired.length > 0 || (splits && plan.listed.length > 0);
 }
 
-/** One tree of a lookup, from the live listing of the bundle (notes-scope noteTree). */
+/** One tree of a lookup, from the live listing of the bundle (notes-scope noteTree). `facts`: the folder of facts shows only when it is asked for. */
 export function reviewTreeAnswer(request: ReadBeforeWriteTreeRequest, listing: ReviewListing | null,
-                                 unavailable: string | null): ReviewTreeAnswer {
+                                 unavailable: string | null, facts = false): ReviewTreeAnswer {
   if (!listing) return { path: request.path, depth: request.depth, unavailable: unavailable ?? 'no listing' };
-  const tree = noteTree(listing.concepts.map((c) => ({ id: c.id, ...(c.bytes !== undefined ? { size: c.bytes } : {}) })),
+  const hidden = facts && !inFactsFolder(`${request.path}/`);
+  const tree = noteTree(listing.concepts.filter(({ id }) => !hidden || !inFactsFolder(id)).map((c) => ({ id: c.id, ...(c.bytes !== undefined ? { size: c.bytes } : {}) })),
     request.path, request.depth);
   const titles = new Map(listing.concepts.map((c) => [c.id, c.title]));
   const entries = tree.entries.slice(0, MAX_REVIEW_TREE_ENTRIES).map((e) => {
@@ -3597,11 +3599,11 @@ const READER_TOOL_CALL_CAUSE = READER_CLIENT_TOOL_CALL_CAUSE;
  * The update content format the memory store accepts, for the native
  * protocol: one concept file, Markdown with YAML frontmatter, its `type`
  * taken from the bundle's own declared types when the Host could read them,
- * without the type of the Host's own timeline pages (reviewConceptTypes).
+ * without the type of the Host's own timeline pages and `ownType` (reviewConceptTypes).
  * Recipe keys: prompts.contentFormat, contentFormatTypes, contentFormatTypesUnknown.
  */
-export function nativeContentFormatLine(declaredTypes: readonly string[] | null, p: ReviewPrompts = DEFAULT_REVIEW_PROMPTS): string {
-  const types = reviewConceptTypes(declaredTypes);
+export function nativeContentFormatLine(declaredTypes: readonly string[] | null, p: ReviewPrompts = DEFAULT_REVIEW_PROMPTS, ownType?: string): string {
+  const types = reviewConceptTypes(declaredTypes, ownType);
   const typeRule = types.length > 0
     ? p.text('contentFormatTypes', { types: types.join(', ') })
     : p.text('contentFormatTypesUnknown');
@@ -3657,8 +3659,8 @@ export function decisionRefusal(error: ReviewDecisionError, p: ReviewPrompts = D
 
 /** The refusal of a page OKFy would not write (OKFY_CORRECTABLE_WRITE_REFUSALS). */
 export function writeRefusal(page: string, okfyCode: string, declaredTypes: readonly string[] | null,
-  p: ReviewPrompts = DEFAULT_REVIEW_PROMPTS): ReviewRefusal {
-  const types = reviewConceptTypes(declaredTypes);
+  p: ReviewPrompts = DEFAULT_REVIEW_PROMPTS, ownType?: string): ReviewRefusal {
+  const types = reviewConceptTypes(declaredTypes, ownType);
   const fault = p.text(`corrections.writeWhy.${okfyCode === 'E_UNKNOWN_TYPE' && types.length === 0 ? 'E_UNKNOWN_TYPE_UNDECLARED' : okfyCode}`,
     { types: types.join(', ') });
   return {
@@ -3666,7 +3668,7 @@ export function writeRefusal(page: string, okfyCode: string, declaredTypes: read
     key: 'write-refused',
     vars: { page, fault },
     // What the store's scan of the text found has nothing to do with the format.
-    ...(OKFY_TEXT_REFUSALS.has(okfyCode) ? {} : { more: nativeContentFormatLine(declaredTypes, p) }),
+    ...(OKFY_TEXT_REFUSALS.has(okfyCode) ? {} : { more: nativeContentFormatLine(declaredTypes, p, ownType) }),
   };
 }
 
@@ -3892,6 +3894,8 @@ async function runReadBeforeWriteReview(params: {
   const lateCode = (code: string): { lateFailureCode?: string } => (late ? { lateFailureCode: `late-${code}` } : {});
   // Review plans: the concept types this bundle declares, for the content
   // format line and the type correction (null when the Host cannot read them).
+  /** A type that is the Host's besides the timeline's. */
+  const ownType = coordinator.facts ? FACTS_TYPE : undefined;
   let declaredTypes: string[] | null = null;
   if ((native && !native.pilotItinerary) || late) {
     try {
@@ -3928,7 +3932,7 @@ async function runReadBeforeWriteReview(params: {
           ...(tidy?.tasks.text ? [tidy.tasks.text] : []),
           ...(toSplit.size > 0 ? [p.text(splitAtomic ? 'idleSplit' : 'idleSplitUnavailable')] : []),
           ...(maxNoteBytes !== undefined ? [p.text('planScopeNoteSize', { maxNoteBytes })] : []),
-          nativeContentFormatLine(declaredTypes, p),
+          nativeContentFormatLine(declaredTypes, p, ownType),
           ...(native.handoff
             ? [native.handoffRecord ? nativeHandoffRecordLine(native.handoffInstructions, p) : nativeHandoffLine(p),
               ...(native.needWake ? [p.text('needWake')] : [])]
@@ -3950,7 +3954,7 @@ async function runReadBeforeWriteReview(params: {
           ...lateReviewLines(p, gapRecord ? { ...(maxNoteBytes !== undefined ? { maxNoteBytes } : {}) } : undefined),
           ...(idleWorkAvailable ? [p.text('gap.idleWork')] : []),
           ...(coordinator.facts ? factsLines(coordinator, coordinator.facts, 'late') : []),
-          nativeContentFormatLine(declaredTypes, p),
+          nativeContentFormatLine(declaredTypes, p, ownType),
           '',
           // Only a pending core that differs from the active one: the active core is in the pack already.
           ...(pending && currentCore.sha256 !== coordinator.getActiveGeneration().coreSha256
@@ -4600,8 +4604,8 @@ async function runReadBeforeWriteReview(params: {
     } catch {
       return null;
     }
-    const why = writeRefusal(refusal.conceptId, refusal.okfyCode, declaredTypes, p);
-    return ofRecord ? { ...why, key: 'record-refused' } : coordinator.facts && isFactsPage(refusal.conceptId) ? { ...why, key: 'facts-refused' } : why;
+    const why = writeRefusal(refusal.conceptId, refusal.okfyCode, declaredTypes, p, ownType);
+    return ofRecord ? { ...why, key: 'record-refused' } : coordinator.isFactsPage(refusal.conceptId) ? { ...why, key: 'facts-refused' } : why;
   };
 
   // The page OKFy refused for its text with nothing of the plan written, for leaveOut. Any other refusal (the page or the
@@ -4734,12 +4738,13 @@ async function runReadBeforeWriteReview(params: {
     return null;
   };
 
-  // The `facts` option: the Host alone writes the pages under notes/facts/, from the rows a decision gives.
+  // The `facts` option: the Host alone writes the pages of facts, from the rows a decision gives.
   const factsPageRefused = (step: PlanStep): MemoryReviewFailure | null => {
     if (!coordinator.facts) return null;
     const page = [...step.updates.map(({ path }) => path), ...(step.deletes ?? []).map(({ path }) => path),
-      ...(step.moves ?? []).flatMap(({ path, destination }) => [path, destination])].find(isFactsPage);
-    return page === undefined ? null : scopeRefused('facts-page', 'The Host writes the pages under notes/facts/ from the "facts" of a decision',
+      ...(step.moves ?? []).flatMap(({ path, destination }) => [path, destination])].find((id) => coordinator.isFactsPage(id)) ??
+      step.updates.find(({ content }) => declaresType(content, FACTS_TYPE))?.path;
+    return page === undefined ? null : scopeRefused('facts-page', 'The Host writes the pages of facts from the "facts" of a decision',
       { code: 'plan-scope-refused', key: 'plan-facts-page', vars: { page } });
   };
   /** The rows of a final decision that are to be looked at again: said once, after which the rest is taken without them. */
@@ -4747,7 +4752,7 @@ async function runReadBeforeWriteReview(params: {
     const { facts } = coordinator;
     if (!facts || progress.corrections.includes('plan-fact-row')) return null;
     try {
-      return faultsText(givenFaults(given, factsPagesOnDisk(coordinator.config.bundlePath), facts.timeZone));
+      return faultsText(givenFaults(given, coordinator.diskFacts(), facts.timeZone));
     } catch (err) {
       console.warn(`[bundle-memory] the given facts were not checked: ${err instanceof Error ? err.message : String(err)}`.slice(0, 300));
       return null;
@@ -4758,9 +4763,10 @@ async function runReadBeforeWriteReview(params: {
     const { facts } = coordinator;
     if (!facts || !given) return [];
     const root = coordinator.config.bundlePath;
-    const pages = new Map(factsPagesOnDisk(root).filter(({ id }) => !leave.has(id)).map(({ id, text }) => [id, text]));
-    const { writes, added, known, removed, unusable } = writeFacts(given, [...pages].map(([id, text]) => ({ id, text })), facts.timeZone,
-      coordinator.config.nativeReview.maxNoteBytes, (id) => lstatSync(join(root, `${id}.md`), { throwIfNoEntry: false }) !== undefined);
+    const all = coordinator.diskFacts();
+    const there: Facts = leave.size ? allFacts(all.pages.filter(({ id }) => !leave.has(id)), facts.timeZone) : all;
+    const pages = new Map(there.pages.map(({ id, text }) => [id, text]));
+    const { writes, added, known, removed, unusable } = writeFacts(given, there, facts.timeZone, (id) => lstatSync(join(root, `${id}.md`), { throwIfNoEntry: false }) !== undefined);
     console.log(`[bundle-memory] facts: ${added} added, ${known} known already, ${removed} removed, ${unusable} left out; ${writes.length} pages`);
     return writes.map(({ id, mode, content }) => ({ path: id, mode, content, base: mode === 'create' ? 'absent' : digest(pages.get(id)!) }));
   };
@@ -5294,7 +5300,7 @@ async function runReadBeforeWriteReview(params: {
       const refusal: { value?: ZeroEffectWriteRefusal } = {};
       const applied = await executePlan(plan?.updates ?? [], refusal, page, plan?.deletes ?? [], plan?.moves ?? [], plan?.folded ?? [], step.given, leaveFacts);
       if (applied.ok || applied.writeOutcome !== undefined) return applied;
-      const ofFacts = step.given && refusal.value && isFactsPage(refusal.value.conceptId) && !refusal.value.timelineLanded ? refusal.value : undefined;
+      const ofFacts = step.given && refusal.value && coordinator.isFactsPage(refusal.value.conceptId) && !refusal.value.timelineLanded ? refusal.value : undefined;
       if (ofFacts && refusedForItsText(ofFacts) && ofFacts.conceptId === FACTS_NAMES_PAGE) {
         console.warn(`[bundle-memory] the memory store refused the names of facts (${okfyRefusalDetail(ofFacts.okfyCode)}); the rest is written without them`);
         step.given = { ...step.given!, names: [] };
@@ -5872,6 +5878,7 @@ async function runReadBeforeWriteReview(params: {
             n: rbw.maxQueryHits,
             maxTokens: rbw.maxQueryTokens,
             ...(q.type ? { type: q.type } : {}),
+            ...(coordinator.facts ? { facts: true } : {}),
           }), q.type);
         } catch (err) {
           return {
@@ -5881,7 +5888,7 @@ async function runReadBeforeWriteReview(params: {
             reason: `Read-before-write query unavailable/failed: ${err instanceof Error ? err.message : String(err)}`,
           };
         }
-        if (coordinator.facts && q.type !== 'timeline') result = withFacts(result, coordinator.config.bundlePath, coordinator.facts);
+        if (coordinator.facts && q.type !== 'timeline') result = withFacts(result, coordinator, coordinator.facts);
         roundQueries.push(result);
         notRead.queries.shift();
         if (!answerFits()) {
@@ -5988,7 +5995,7 @@ async function runReadBeforeWriteReview(params: {
         }
         roundTrees = [];
         for (const [ti, request] of step.trees.entries()) {
-          roundTrees.push(reviewTreeAnswer(request, listing, unavailable));
+          roundTrees.push(reviewTreeAnswer(request, listing, unavailable, coordinator.facts !== undefined));
           notRead.tree.shift();
           if (!answerFits()) {
             roundTrees.pop();

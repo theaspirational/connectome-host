@@ -1,4 +1,6 @@
+import { inFactsFolder, type Facts } from './facts.js';
 import type { FactsOption } from './facts-read.js';
+import { factsOnDisk, FactsKept } from './notes-scope.js';
 import type { V1TimelineReadSource } from './timeline-read.js';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { randomUUID } from 'node:crypto';
@@ -376,6 +378,16 @@ export class BundleMemoryCoordinator {
   /** The `facts` option as it runs, or undefined when it is off. */
   get facts(): FactsOption | undefined {
     return this.config.facts ? { timeZone: this.timeZone } : undefined;
+  }
+  private factsKept: FactsKept | null = null;
+  /** The facts of the pages as they are on disk, with the `facts` option on. Throws where the notes cannot be read. */
+  diskFacts(): Facts {
+    if (this.factsKept?.timeZone !== this.timeZone) this.factsKept = new FactsKept(this.timeZone);
+    return factsOnDisk(this.config.bundlePath, this.factsKept!);
+  }
+  /** Whether a page is the Host's by the `facts` option: one in its folder, or of the type of facts as they were read last. */
+  isFactsPage(id: string): boolean {
+    return this.config.facts === true && (inFactsFolder(id) || this.factsKept?.has(id) === true);
   }
 
   get reviewPrompts(): ReviewPrompts {

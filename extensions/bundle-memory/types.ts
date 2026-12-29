@@ -882,10 +882,12 @@ export interface BundleMemoryConfig {
    */
   gitPublication?: boolean;
   /**
-   * Facts (facts.ts): values that change are kept as dated rows on the pages under notes/facts/, and the Host works out what
-   * holds now. A Review of any kind gives the rows with its decision and the Host writes the pages (facts-write.ts); step 2 of an
-   * Idle Review also settles what is not clear (so it needs nativeReview.v1IdleReview.fold). The agent's search says what holds
-   * beside its hits. With it off nothing of this is asked, sent or checked, and those pages are notes like any other. Default false.
+   * Facts (facts.ts): values that change are kept as dated rows on pages of the type `facts`, one for each subject under notes/facts/,
+   * and the Host works out what holds now. A Review of any kind gives the rows with its decision and the Host writes the pages
+   * (facts-write.ts); step 2 of an Idle Review also settles what is not clear (so it needs nativeReview.v1IdleReview.fold). The agent's
+   * search says what holds beside its hits, and memory--facts answers exact questions (facts-tool.ts). The bundle has to declare the type:
+   * the Host does not start without it (FactsTypeUndeclaredError). With the option off nothing of this is asked, sent or checked, and
+   * those pages are notes like any other. Default false.
    */
   facts?: boolean;
 }
