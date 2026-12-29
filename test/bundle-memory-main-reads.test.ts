@@ -40,15 +40,18 @@ const recipe = { agent: { strategy: { type: 'bundle-memory' } }, extensions: { '
 const memory = (): McplServerConfig => ({ id: 'memory', toolPrefix: 'memory', command: okfy, args: ['serve', bundle],
   enabledTools: ['okfy_show', 'okfy_query', 'okfy_overview', 'okfy_write'] });
 /** What the extension's own tool isolation makes of the recipe's memory server. The framework gets no server for it. */
-function memoryReads(gitPublication?: boolean): MemoryReads {
-  let isolate: ((...args: never[]) => { servers: McplServerConfig[] }) | undefined;
+function memoryReads(gitPublication?: boolean, agent: Record<string, unknown> = {}, refused: string[] = []): MemoryReads {
+  let isolate: ((...args: never[]) => { servers: McplServerConfig[]; denyToolsAtDispatch: string[] }) | undefined;
   let module: { memoryReads?: () => MemoryReads } | undefined;
   const api = new Proxy({}, { get: (_t, name) => name === 'registerToolIsolation' ? (fn: typeof isolate) => { isolate = fn; }
     : name === 'registerModule' ? (make: (ctx: object) => typeof module) => { module = make({}); }
       : name === 'usePrivateProviderAttempts' || name === 'sessionMemory' ? undefined : () => {} });
   register(api as never, { bundlePath: bundle, dnaSha256: 'a'.repeat(64),
     readBeforeWrite: { enabled: true }, nativeReview: { enabled: true, v1Window: true, v1AutoStart: true }, ...(gitPublication === undefined ? {} : { gitPublication }) });
-  expect(isolate!(...[recipe, [memory()], join(root, 'store')] as never[]).servers).toEqual([]);
+  Object.assign(agent, (recipe as { agent: object }).agent);
+  const isolated = isolate!(...[{ ...(recipe as object), agent }, [memory()], join(root, 'store')] as never[]);
+  expect(isolated.servers).toEqual([]);
+  refused.push(...isolated.denyToolsAtDispatch);
   return module!.memoryReads!();
 }
 
@@ -102,6 +105,14 @@ test('off by default: the offered schemas and a show through OKFy are as before'
   const list = await r.ok('okfy_overview', {});
   expect(list.commit).toBeUndefined();
   expect(await r.no('okfy_overview', { offset: 1, commit: git('rev-parse', 'main') })).toContain('unsupported notes argument');
+});
+
+test("the recipe's own lists of tools hold for the reads by their names of now and of before", () => {
+  const agent = { allowedTools: ['memory--okfy_show', 'memory--search'], denyTools: ['memory--okfy_overview'] };
+  const refused: string[] = [];
+  memoryReads(true, agent, refused);
+  expect(agent.allowedTools).toEqual(['memory--okfy_show', 'memory--search', 'memory--okfy_query', 'memory--read']);
+  expect(refused.sort()).toEqual(['memory--okfy_overview', 'memory--okfy_write', 'memory--overview']);
 });
 
 test('the offered schemas name what is served, and only that', async () => {

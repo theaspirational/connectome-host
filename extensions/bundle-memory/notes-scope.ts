@@ -15,14 +15,14 @@ export function calledTool(name: string): string {
 }
 
 /**
- * What the operator's lists say of these tools holds under both names: `agent.allowedTools` that names one as before also gets its
- * name of now, in place, and what `agent.denyTools` names either way is refused by both. Returns the names to refuse beside the list.
+ * What the operator's lists say of these tools holds under both names: `agent.allowedTools` that names one either way also gets its
+ * other name, in place, and what `agent.denyTools` names either way is refused by both. Returns the names to refuse beside the list.
  */
 export function carryRenamedTools(agent: { allowedTools?: unknown; denyTools?: readonly string[] }): string[] {
   const refused: string[] = [];
   for (const [okfy, own] of Object.entries(AGENT_TOOL_NAMES).map(names => names.map(name => `memory--${name}`))) {
     const { allowedTools: allowed, denyTools: denied } = agent;
-    if (Array.isArray(allowed) && allowed.includes(okfy) && !allowed.includes(own)) allowed.push(own);
+    if (Array.isArray(allowed) && allowed.includes(okfy) !== allowed.includes(own)) allowed.push(allowed.includes(okfy) ? own : okfy);
     if (denied?.includes(okfy!) || denied?.includes(own!)) refused.push(okfy!, own!);
   }
   return refused;
