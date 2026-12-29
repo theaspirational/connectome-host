@@ -94,9 +94,9 @@ function checkNoteFile(root: string, id: string) {
  * Every plain notes/ page with its size in bytes, sorted by ID, as far as MAX_SCAN_ENTRIES directory entries reach
  * (`incomplete` when the walk stopped there). `timeline`: `exclude` leaves the notes/timeline/ branch out unread
  * (`timelineLeftOut` when there was one), `only` walks that branch alone; absent: every page.
- * `without`: another folder that is left out unread. `unlisted`: Markdown files and folders that are no page or note folder, by their name or kind; dot names are not told.
+ * `without`: another folder that is left out unread. `most`: another end of the walk. `unlisted`: Markdown files and folders that are no page or note folder, by their name or kind; dot names are not told.
  */
-function notePages(source: NoteSource, timeline?: 'exclude' | 'only', without?: string):
+function notePages(source: NoteSource, timeline?: 'exclude' | 'only', without?: string, most = MAX_SCAN_ENTRIES):
     { pages: Array<{ id: string; size: number }>; incomplete: boolean; timelineLeftOut: boolean; unlisted: string[] } {
   const pages: Array<{ id: string; size: number }> = [];
   const unlisted: string[] = [];
@@ -105,7 +105,7 @@ function notePages(source: NoteSource, timeline?: 'exclude' | 'only', without?: 
   let timelineLeftOut = false;
   function visit(id: string) {
     for (const entry of source.entries(id)) {
-      if (++visited > MAX_SCAN_ENTRIES) {
+      if (++visited > most) {
         incomplete = true;
         return;
       }
@@ -266,6 +266,8 @@ export function ordinaryTool(tool: Record<string, unknown>, readMain = false, ti
   }
 }
 
+/** A subject has a page of its own, so there may be more of them than a list or tree looks at. */
+const MAX_FACTS_ENTRIES = 100_000;
 /**
  * The facts of the notes (the `facts` option): of every page of the type `facts`, wherever it stands under notes/. A page is read and
  * its rows worked out once; from then on only a page that changed is read again, and with none changed the same facts are given.
@@ -274,10 +276,14 @@ export class FactsKept {
   /** The version of each page, and what it holds: null for a page of another type. */
   private pages = new Map<string, { version: string; page: FactsPage | null }>();
   private facts: Facts | undefined;
+  private told = false;
   constructor(readonly timeZone: string) {}
 
   of(source: NoteSource): Facts {
-    const ids = notePages(source, 'exclude').pages.map(({ id }) => id);
+    const { pages, incomplete } = notePages(source, 'exclude', undefined, MAX_FACTS_ENTRIES);
+    if (incomplete && !this.told) console.warn(`[bundle-memory] notes/ has more than ${MAX_FACTS_ENTRIES} entries: facts on the pages after them are not read`);
+    this.told = incomplete;
+    const ids = pages.map(({ id }) => id);
     const known = (id: string): boolean => { const version = source.version?.(id); return version !== undefined && this.pages.get(id)?.version === version; };
     const read = new Map(source.texts(ids.filter(id => !known(id))).map(({ id, text }) => [id, text]));
     const now: typeof this.pages = new Map();

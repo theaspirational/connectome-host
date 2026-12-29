@@ -365,14 +365,24 @@ const MAX_LISTED_TITLE_CHARS = 120;
 /**
  * The live listing of the bundle's core/ and notes/ concepts (okfy_overview listing=true, paged), for a Review
  * tree. Every other concept (meta/, dna/, protocols/ ...) is dropped. Exported for offline tests with a synthetic
- * `callTool`.
+ * `callTool`. `types`: only the concepts of these types, each listed on its own: OKFy reads every page anew for each call, so a listing
+ * of thousands of pages that nobody asked for would take most of a minute.
  */
-export async function listMemory(callTool: CallTool, commit?: string): Promise<ReviewListing> {
+export async function listMemory(callTool: CallTool, commit?: string, types?: readonly string[]): Promise<ReviewListing> {
+  if (types) {
+    const parts: ReviewListing[] = [];
+    for (const type of types) parts.push(await listOf(callTool, commit, type));
+    const incomplete = parts.map(part => part.incomplete).find(Boolean);
+    return { concepts: parts.flatMap(({ concepts }) => concepts).sort((a, b) => (a.id < b.id ? -1 : 1)), ...(incomplete ? { incomplete } : {}) };
+  }
+  return listOf(callTool, commit);
+}
+async function listOf(callTool: CallTool, commit: string | undefined, type?: string): Promise<ReviewListing> {
   const concepts: ReviewListedConcept[] = [];
   let incomplete: string | undefined;
   let offset = 0;
   for (;;) {
-    const value = await call(callTool, 'okfy_overview', { listing: true, max_items: LISTING_PAGE, offset, ...(commit ? { commit } : {}) });
+    const value = await call(callTool, 'okfy_overview', { listing: true, max_items: LISTING_PAGE, offset, ...(type ? { type } : {}), ...(commit ? { commit } : {}) });
     if (!Array.isArray(value.concepts)) throw new Error('Review okfy_overview listing returned malformed concepts');
     if (Array.isArray(value.unreadable) && value.unreadable.length > 0) incomplete ??= 'the store could not read every concept';
     for (const row of value.concepts as Array<Record<string, unknown>>) {
@@ -806,8 +816,8 @@ export interface ReviewMemory {
   /** `type: 'timeline'`: the Host's timeline records alone; without it they are left out (queryMemory). */
   query?(text: string, options?: { n?: number; maxTokens?: number; type?: 'timeline'; facts?: boolean }): Promise<ReviewQueryResult>;
   show?(conceptId: string, options?: { maxChars?: number }): Promise<ReviewShowResult>;
-  /** The core/ and notes/ concepts on disk now (listMemory), for a lookup's "tree". Absent: no tree is served. */
-  list?(): Promise<ReviewListing>;
+  /** The core/ and notes/ concepts on disk now (listMemory), for a lookup's "tree"; `types`: of these types only. Absent: no tree is served. */
+  list?(types?: readonly string[]): Promise<ReviewListing>;
   /**
    * `operationId`: the caller's durably recorded OKFy operation ID for this
    * request (a lowercase UUID). Absent: the client generates one.
@@ -987,7 +997,7 @@ function reviewMemoryOver(config: McplServerConfig, publications: ReviewPublicat
     readNote: note => readSharedNote(callTool, note),
     query: async (text, options) => queryMemory(callTool, text, options, publications?.head?.()),
     show: async (conceptId, options) => showMemory(callTool, conceptId, options, publications?.head?.()),
-    list: async () => listMemory(callTool, publications?.head?.()),
+    list: async (types) => listMemory(callTool, publications?.head?.(), types),
     write: (id, content, base, evidence, operationId, scope, origin, structured) =>
       writeMemory(callWrite, id, content, base, evidence, operationId, scope, origin, structured),
     // One `tools/list` per client, at the first plan that has an origin. A list that fails is not an answer

@@ -3350,7 +3350,7 @@ export async function idleFoldTaskPlan(
   if (!memory?.list) return null;
   let listing: ReviewListing;
   try {
-    listing = await memory.list();
+    listing = await memory.list(typesListed(coordinator));
   } catch (err) {
     console.warn(`[bundle-memory] idle task list not built: ${err instanceof Error ? err.message : String(err)}`.slice(0, 300));
     return null;
@@ -3389,6 +3389,16 @@ export async function idleFoldTaskPlan(
     }
   }
   return plan;
+}
+
+/** The `facts` option: a listing goes without the pages of facts, of which there may be thousands. Undefined, for a listing of every page: the option is off, or the declaration cannot be read. */
+function typesListed(coordinator: BundleMemoryCoordinator): string[] | undefined {
+  if (!coordinator.facts) return undefined;
+  try {
+    return coordinator.store.declaredConceptTypes()?.filter((type) => type !== FACTS_TYPE);
+  } catch {
+    return undefined;
+  }
 }
 
 /** The `facts` option: a Review's search tells the facts it finds as the agent's does, in place of hits on their pages. */
@@ -5988,7 +5998,7 @@ async function runReadBeforeWriteReview(params: {
           unavailable = 'the memory store does not list its pages';
         } else {
           try {
-            listing = await reviewMemory.list();
+            listing = await reviewMemory.list(step.trees.some(({ path }) => inFactsFolder(`${path}/`)) ? undefined : typesListed(coordinator));
           } catch (err) {
             unavailable = `the listing failed: ${err instanceof Error ? err.message : String(err)}`.slice(0, 300);
           }
