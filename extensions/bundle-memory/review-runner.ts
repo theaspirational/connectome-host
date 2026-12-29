@@ -2220,7 +2220,7 @@ export async function applyConfirmedReviewWrites(params: {
   });
 
   let before: CoreSnapshot;
-  // Whether the origin also goes as OKFy's structured field: asked of the client once, before the snapshot
+  // Whether the origin also goes as OKFy's fields `label` and `span`: asked of the client once, before the snapshot
   // and the journal, and recorded with the plan. No answer is "no", and so is the answer of a client that is
   // no longer the connected one when it comes.
   let originStructured = false;
@@ -2229,7 +2229,7 @@ export async function applyConfirmedReviewWrites(params: {
     if (origin && writes.length > 0) {
       const asked = coordinator.reviewMemory;
       try {
-        originStructured = (await asked.takesOrigin?.(origin.trigger)) === true;
+        originStructured = (await asked.takesOrigin?.()) === true;
       } catch {
         originStructured = false;
       }

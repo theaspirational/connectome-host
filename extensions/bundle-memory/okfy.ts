@@ -14,7 +14,7 @@ import { AnswerCheckError, type PublicationPlan, type StagedCorePage } from './p
 import type { ReviewProvenanceEntry, SharedNote } from './types.js';
 import { compactReviewEvidenceRef, reviewProvenanceView, type ReviewEvidenceScope } from './review-provenance.js';
 import {
-  FIRST_REVIEW_WRITE_TRIGGERS, reviewWriteNote, reviewWriteWire, type ReviewWriteOrigin, type ReviewWriteTrigger,
+  REVIEW_ACTOR, reviewWriteNote, reviewWriteWire, type ReviewWriteOrigin,
 } from './write-origin.js';
 
 export type CallTool = (
@@ -446,41 +446,33 @@ export class OkfyWriteAmbiguousError extends Error {
  * depend on anything but the record. `origin` (write-origin.ts) becomes the `note`, one fixed line for
  * OKFy's log; without a record the key is absent and the request is the one it always was.
  * `structured` is recorded with the plan too (ReviewWriteJournal.originStructured): the same record is also
- * sent as OKFy's field `write_origin`, from which OKFy forms the commit subject. An OKFy that does not list the
- * field is never sent it: it would drop the key unread and bind the operation to a request without it.
+ * sent as OKFy's fields `label` and `span`, from which OKFy forms the commit message. An OKFy that does not list the
+ * fields is never sent them: it would drop the keys unread and bind the operation to a request without them.
  */
 export function okfyWriteInput(operation: string, id: string, content: string, base: string,
                                provenance: ReviewProvenanceEntry[], scope?: ReviewEvidenceScope,
                                origin?: ReviewWriteOrigin, structured = false): Record<string, unknown> {
   const note = reviewWriteNote(origin);
-  const wire = structured ? reviewWriteWire(origin) : undefined;
   return {
-    actor: 'memory-review/1', operation_id: operation, concept_id: id, expect_sha256: base,
+    actor: REVIEW_ACTOR, operation_id: operation, concept_id: id, expect_sha256: base,
     // Bounded for any span (review-provenance.ts); the stored ref replaces the concept's previous one.
     content, evidence: { kind: 'external-source', ref: compactReviewEvidenceRef(provenance, scope) },
     ...(note !== undefined ? { note } : {}),
-    ...(wire !== undefined ? { write_origin: wire } : {}),
+    ...(structured ? reviewWriteWire(origin) : {}),
   };
 }
 
 /**
- * True when a `tools/list` inventory shows that `okfy_write` takes the field `write_origin`: the tool's own input
- * schema lists it. Anything else (no such tool, no schema, an inventory that is not a list) is false. With a
- * trigger that not every such OKFy knows (write-origin.ts, FIRST_REVIEW_WRITE_TRIGGERS), also only when the tool's
- * description names it in its list of triggers (`trigger: early|cache-ttl|...`).
+ * True when a `tools/list` inventory shows that `okfy_write` takes the fields `label` and `span`: the tool's own input
+ * schema lists them. Anything else (no such tool, no schema, an inventory that is not a list) is false.
  */
-export function okfyWriteTakesOrigin(tools: unknown, trigger?: ReviewWriteTrigger): boolean {
+export function okfyWriteTakesOrigin(tools: unknown): boolean {
   if (!Array.isArray(tools)) return false;
   const tool = tools.find(t => t !== null && typeof t === 'object' && (t as { name?: unknown }).name === 'okfy_write');
   const schema = (tool as { inputSchema?: unknown } | undefined)?.inputSchema;
   const properties = schema !== null && typeof schema === 'object' ? (schema as { properties?: unknown }).properties : undefined;
-  if (!(properties !== null && typeof properties === 'object' && !Array.isArray(properties) && Object.hasOwn(properties, 'write_origin'))) {
-    return false;
-  }
-  if (trigger === undefined || FIRST_REVIEW_WRITE_TRIGGERS.includes(trigger)) return true;
-  const description = (tool as { description?: unknown }).description;
-  const listed = typeof description === 'string' ? /trigger:\s*([a-z|-]+)/.exec(description)?.[1] : undefined;
-  return listed !== undefined && listed.split('|').includes(trigger);
+  return properties !== null && typeof properties === 'object' && !Array.isArray(properties) &&
+    ['label', 'span'].every(name => Object.hasOwn(properties, name));
 }
 
 async function writeMemory(callTool: CallTool, id: string, content: string, base: string,
@@ -590,7 +582,7 @@ export function reviewDeleteRequestSha256(source: string, bases: Record<string, 
 /** The `okfy_reorganize` request of one idle Review delete, from its recorded parts alone. */
 export function okfyDeleteInput(operation: string, id: string, bases: Record<string, string>, replacedBy?: string): Record<string, unknown> {
   return {
-    action: 'delete', source: id, bases, operation_id: operation, actor: 'memory-review/1',
+    action: 'delete', source: id, bases, operation_id: operation, actor: REVIEW_ACTOR,
     ...(replacedBy !== undefined ? { destination: replacedBy } : {}),
   };
 }
@@ -680,7 +672,7 @@ export function reviewMoveRequestSha256(source: string, bases: Record<string, st
 
 /** The `okfy_reorganize` request of one idle Review move, from its recorded parts alone. */
 export function okfyMoveInput(operation: string, id: string, bases: Record<string, string>, destination: string): Record<string, unknown> {
-  return { action: 'move', source: id, destination, bases, operation_id: operation, actor: 'memory-review/1' };
+  return { action: 'move', source: id, destination, bases, operation_id: operation, actor: REVIEW_ACTOR };
 }
 
 export async function moveMemory(callTool: CallTool, id: string, bases: Record<string, string>, operationId: string,
@@ -812,7 +804,7 @@ export interface ReviewMemory {
    * request (a lowercase UUID). Absent: the client generates one.
    * `scope`: Host-trusted provenance scope (the reviewed Chronicle branch) for the bounded ref.
    * `origin`: why the Review that makes this write started (write-origin.ts), as recorded with the operation.
-   * `structured`: also send the record as OKFy's field `write_origin`, as recorded with the plan.
+   * `structured`: also send the record as OKFy's fields `label` and `span`, as recorded with the plan.
    * A client with `publications` has no `write`, `remove` or `move` of its own: each is refused, and `openPlan` is the way.
    */
   write(
@@ -820,10 +812,10 @@ export interface ReviewMemory {
     scope?: ReviewEvidenceScope, origin?: ReviewWriteOrigin, structured?: boolean,
   ): Promise<{ commit: string; sha256: string }>;
   /**
-   * Whether this client's OKFy takes the structured `write_origin` of a write with this trigger. Asked once per
+   * Whether this client's OKFy takes the `label` and `span` of a write. Asked once per
    * plan, before its journal is saved. Absent, false or failing: the write carries the `note` alone, as before.
    */
-  takesOrigin?(trigger?: ReviewWriteTrigger): Promise<boolean>;
+  takesOrigin?(): Promise<boolean>;
   /** Whether this client's OKFy can delete a page (okfyTakesDelete). Absent or false: no idle Review delete. */
   takesDelete?(): Promise<boolean>;
   /**
@@ -864,7 +856,7 @@ export async function openReviewMemory(config: McplServerConfig, publications?: 
   const { scratch } = publications;
   preparePublicationScratch(scratch);
   return reviewMemoryOver({
-    ...config, allowHostCommands: true, env: { ...config.env, [PUBLICATION_SCRATCH_ENV]: scratch },
+    ...config, env: { ...config.env, [PUBLICATION_SCRATCH_ENV]: scratch },
   }, publications, idleMs);
 }
 
@@ -978,8 +970,7 @@ function reviewMemoryOver(config: McplServerConfig, publications: ReviewPublicat
     ...(link ? {
       publications: link.client,
       openPlan: async (planId: string, origin?: ReviewWriteOrigin, structured = false): Promise<ReviewWritePlan> => {
-        const wire = structured ? reviewWriteWire(origin) : undefined;
-        return reviewWritePlan(await link.openPlan(planId, { actor: 'memory-review/1', ...(wire !== undefined ? { write_origin: wire } : {}) }),
+        return reviewWritePlan(await link.openPlan(planId, { actor: REVIEW_ACTOR, ...(structured ? reviewWriteWire(origin) : {}) }),
           link.ledgerBeforePublication);
       },
     } : {}),
@@ -991,8 +982,7 @@ function reviewMemoryOver(config: McplServerConfig, publications: ReviewPublicat
       writeMemory(callWrite, id, content, base, evidence, operationId, scope, origin, structured),
     // One `tools/list` per client, at the first plan that has an origin. A list that fails is not an answer
     // "yes": the write goes with the note alone, and the Review is not failed for a label.
-    takesOrigin: (trigger) => listTools().catch(() => undefined)
-      .then(list => okfyWriteTakesOrigin(list, trigger)),
+    takesOrigin: () => listTools().catch(() => undefined).then(okfyWriteTakesOrigin),
     takesDelete: () => listTools().catch(() => undefined)
       .then(list => okfyTakesDelete(list)),
     deleteBases: (id, base, replacedBy, writtenFirst) => deleteBases(callTool, id, base, replacedBy, writtenFirst),

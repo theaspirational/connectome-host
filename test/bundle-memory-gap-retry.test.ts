@@ -27,11 +27,12 @@ function bundle() {
   }).trim();
   git(BEFORE, 'init', '-q', '-b', 'main');
   let n = 0;
-  const commit = (at: string, subject: string, path: string, trailers: { op?: boolean; seq?: string } = {}) => {
+  const commit = (at: string, subject: string, path: string, trailers: { op?: boolean; seq?: string; span?: string; actor?: string } = {}) => {
     mkdirSync(dirname(join(dir, path)), { recursive: true });
     writeFileSync(join(dir, path), `change ${++n}\n`);
     git(at, 'add', '-A');
-    const marks = [...(trailers.op ? [`Okfy-Operation: op-${n}`] : []), ...(trailers.seq ? [`Okfy-Review-Seq: ${trailers.seq}`] : [])];
+    const marks = [...(trailers.op ? [`Okfy-Operation: op-${n}`] : []), ...(trailers.seq ? [`Okfy-Review-Seq: ${trailers.seq}`] : []),
+      ...(trailers.span ? [`Okfy-Span: ${trailers.span}`] : []), ...(trailers.actor ? [`Okfy-Actor: ${trailers.actor}`] : [])];
     git(at, 'commit', '-q', '-m', subject, ...(marks.length ? ['-m', marks.join('\n')] : []));
   };
   const history = (gap: number | undefined, from: number, through: number, root = dir, known = 1_000_000) =>
@@ -57,6 +58,30 @@ test('a fully labelled history: gaps #87, #122, #167 and #172 are allowed, five 
     expect([gap, proof(gap, from, through)]).toEqual([gap, true]);
   }
   for (const [gap, from, through] of denied) expect([gap, proof(gap, from, through)]).toEqual([gap, false]);
+});
+
+test('the rows of a Review are read from Okfy-Span too, beside the trailer of older commits, and from no other writer\'s span', () => {
+  const span = (rows: string, actor = 'memory-review/1') => ({ op: true, span: rows, actor });
+  const { commit, history } = bundle();
+  commit(BEFORE, 'memory(early): write: notes/a', 'notes/a.md', review('1-90'));
+  commit(BEFORE, 'memory(cache-ttl): write: notes/a', 'notes/a.md', span('91-99'));
+  commit(AFTER, 'memory(gap #87): write: page', PAGE, span('100-199'));
+  commit(AFTER, 'memory(quiet): write: notes/a', 'notes/a.md', span('300-400'));
+  expect(history(87, 100, 199)).toBe('clean');
+  expect(history(88, 200, 299)).toBe('clean');
+  // A Review that read the rows of the gap wrote a note.
+  expect(history(89, 350, 360)).toBe('wrote');
+  // Only new commits, and the first of them is the anchor.
+  const fresh = bundle();
+  fresh.commit(BEFORE, 'memory(early): write: notes/a', 'notes/a.md', span('1-90'));
+  expect(fresh.history(3, 100, 199)).toBe('clean');
+  fresh.commit(AFTER, 'memory(early): write: notes/a', 'notes/a.md', span('7'));
+  expect(fresh.history(3, 100, 199)).toBe('unproven');
+  // The span of another writer names rows of another source: its commit is one with no rows known.
+  const other = bundle();
+  other.commit(BEFORE, 'memory(early): write: notes/a', 'notes/a.md', span('1-90'));
+  other.commit(AFTER, 'memory(nightly): write: notes/b', 'notes/b.md', span('100-199', 'importer/2'));
+  expect(other.history(3, 100, 199)).toBe('unanchored');
 });
 
 test('no proof: no anchor before the gap, an operation with no rows after it, a malformed mark, a shallow history', () => {

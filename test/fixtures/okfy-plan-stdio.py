@@ -78,18 +78,18 @@ def send(value):
         sys.stdout.flush()
 
 
-def ask(command, **params):
+def ask(method, **params):
     global next_id
     ident, next_id = next_id, next_id + 1
     waiting = answers[ident] = queue.Queue()
     if ended.is_set():
         raise Refused("the Host is gone")
-    send({"jsonrpc": "2.0", "id": ident, "method": "host/command", "params": {"command": command, **params}})
+    send({"jsonrpc": "2.0", "id": ident, "method": method, "params": params})
     try:
         answer = waiting.get(timeout=READY_S)
     except queue.Empty:
         raise Refused("the Host gave no answer") from None
-    note({"host": command, "answer": answer and answer.get("result")})
+    note({"host": method, "answer": answer and answer.get("result")})
     return answer and answer.get("result")
 
 
@@ -164,9 +164,9 @@ def step(name, a):
         p.requests.append(request)
     p.steps[a["operation_id"]] = request
     out = {"effect": "staged" if effect else "no-op", "persisted": False, "channel": "plan", "plan_id": p.id, "step": len(p.steps),
-           "operation_id": a["operation_id"], "request": request, "bases": bases, "versions": {i: p.at(i) for i in bases}, "replayed": False, "core": p.core()}
+           "operation_id": a["operation_id"], "request": request, "bases": bases, "versions": {i: p.at(i) for i in bases}, "replayed": False, "watched": p.core()}
     if fault("step-core-lie"):
-        out["core"] = [{"path": "core/forged.md", "sha256": sha(b"forged"), "content": "forged"}, *out["core"]]
+        out["watched"] = [{"path": "core/forged.md", "sha256": sha(b"forged"), "content": "forged"}, *out["watched"]]
     if fault("step-replayed"):
         out["replayed"] = True
     if fault("step-committed"):
@@ -223,9 +223,9 @@ def publish(a):
         f"100644 {text('hash-object', '-w', '--stdin', data=b)}\t{path}\n" for path, b in p.view.items()).encode())
     new = text("commit-tree", text("write-tree", env=index), "-p", p.old, "-m", f"memory: plan\n\nOkfy-Operation: {p.id}")
     ready = {"version": 1, "plan_id": p.id, "ref": "refs/heads/main", "old": p.old, "new": new, "steps": a["steps"],
-             "core": {c["path"]: c["sha256"] for c in p.core()}, "request": canonical({"bases": p.first, "plan": p.requests})}
+             "watched": {c["path"]: c["sha256"] for c in p.core()}, "request": canonical({"bases": p.first, "plan": p.requests})}
     for name, change in {"ready-old": {"old": "1" * 40}, "ready-ref": {"ref": "refs/heads/other"}, "ready-steps": {"steps": a["steps"][::-1] + ["x"]},
-                         "ready-core": {"core": {}}, "ready-request": {"request": "0" * 64}, "ready-plan": {"plan_id": ZERO},
+                         "ready-core": {"watched": {}}, "ready-request": {"request": "0" * 64}, "ready-plan": {"plan_id": ZERO},
                          "ready-extra": {"extra": 1}}.items():
         if fault(name):
             ready.update(change)
@@ -345,10 +345,11 @@ def call(name, a):
     if name == "okfy_plan_begin":
         if plan:
             raise Refused("E_PLAN_OPEN")
+        assert a["watch"] == ["core/"]
         plan = Plan(a["plan_id"])
-        out = {"version": 1, "effect": "open", "plan_id": plan.id, "ref": "refs/heads/main", "old": plan.old, "core": plan.core()}
+        out = {"version": 1, "effect": "open", "plan_id": plan.id, "ref": "refs/heads/main", "old": plan.old, "watched": plan.core()}
         if fault("begin-core"):
-            out["core"] = []
+            out["watched"] = []
         return out
     view = {f"{i}.md": b for i, b in pages(live()).items()}
     if a.get("plan_id") is not None:
@@ -387,7 +388,8 @@ def tool(ident, name, arguments):
 
 NAMES = ["okfy_query", "okfy_show", "okfy_links", "okfy_write", "okfy_reorganize", "okfy_plan_begin", "okfy_plan_publish",
          "okfy_plan_discard", *(f"okfy_publication_{n}" for n in ("recover", "status", "ledger", "reconcile", "rebase"))]
-TOOLS = [{"name": n, "description": "fixture; action=move|delete", "inputSchema": {"type": "object"}} for n in NAMES if n != os.environ.get("WITHOUT")]
+TOOLS = [{"name": n, "description": "fixture; action=move|delete", "inputSchema": {"type": "object",
+          "properties": {"watch": {}} if n == "okfy_plan_begin" and "NO_WATCH" not in os.environ else {}}} for n in NAMES if n != os.environ.get("WITHOUT")]
 
 for line in sys.stdin:
     message = json.loads(line)

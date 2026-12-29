@@ -15054,43 +15054,44 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
       await asked.h.fw.stop();
     }, 300_000);
 
-    // ---- commit-label-3: the recorded origin as OKFy's structured field.
+    // ---- commit-label-3: the recorded origin as OKFy's fields label and span.
     test('commit-label-3, the record in the form OKFy takes: kind, trigger, the gap number, the two bounds as one pair; the request has it only when the plan recorded that form, beside the unchanged note; an inventory of tools says whether OKFy lists the field', () => {
       expect(reviewWriteWire({ trigger: 'cache-ttl', fromSequence: 1451, throughSequence: 1610 }))
-        .toEqual({ kind: 'memory-review', trigger: 'cache-ttl', seq: [1451, 1610] });
+        .toEqual({ label: 'cache-ttl', span: [1451, 1610] });
       expect(reviewWriteWire({ trigger: 'gap', gap: 3, fromSequence: 980, throughSequence: 1199 }))
-        .toEqual({ kind: 'memory-review', trigger: 'gap', gap: 3, seq: [980, 1199] });
-      expect(reviewWriteWire({ trigger: 'gap', gap: 0 })).toEqual({ kind: 'memory-review', trigger: 'gap', gap: 0 });
+        .toEqual({ label: 'gap #3', span: [980, 1199] });
+      expect(reviewWriteWire({ trigger: 'gap', gap: 0 })).toEqual({ label: 'gap #0' });
       for (const trigger of REVIEW_WRITE_TRIGGERS.filter((t) => t !== 'gap')) {
-        expect(reviewWriteWire({ trigger })).toEqual({ kind: 'memory-review', trigger });
+        expect(reviewWriteWire({ trigger })).toEqual({ label: trigger });
       }
-      expect(reviewWriteWire(undefined)).toBeUndefined();
+      expect(reviewWriteWire(undefined)).toEqual({});
       for (const bad of [{ trigger: 'overflow' }, { trigger: 'gap' }, { trigger: 'early', gap: 1 }, { trigger: 'manual', fromSequence: 5 }]) {
-        expect(reviewWriteWire(bad as never)).toBeUndefined();
+        expect(reviewWriteWire(bad as never)).toEqual({});
       }
       const origin: ReviewWriteOrigin = { trigger: 'gap', gap: 3, fromSequence: 980, throughSequence: 1199 };
       const request = (o: ReviewWriteOrigin | undefined, structured?: boolean) =>
         okfyWriteInput('11111111-1111-4111-8111-111111111111', 'notes/meetings', 'body', 'a'.repeat(64), [], undefined, o, structured);
       // The form of commit-label-1, byte for byte, unless the plan recorded the structured form.
       expect(JSON.stringify(request(origin, false))).toBe(JSON.stringify(request(origin)));
-      expect('write_origin' in request(origin)).toBe(false);
+      expect(Object.keys(request(origin))).not.toEqual(expect.arrayContaining(['label', 'span']));
       const structured = request(origin, true);
-      expect(structured.write_origin).toEqual({ kind: 'memory-review', trigger: 'gap', gap: 3, seq: [980, 1199] });
+      expect(structured).toMatchObject({ label: 'gap #3', span: [980, 1199] });
+      expect('write_origin' in structured).toBe(false);
       expect(structured.note).toBe('review=gap#3 seq=980-1199');
       expect(structured.actor).toBe('memory-review/1');
-      const { write_origin: _wire, ...rest } = structured;
+      const { label: _label, span: _span, ...rest } = structured;
       expect(JSON.stringify(rest)).toBe(JSON.stringify(request(origin)));
       // No record: nothing is sent in either form, whatever the plan says.
       expect(JSON.stringify(request(undefined, true))).toBe(JSON.stringify(request(undefined)));
       expect(Object.keys(request(undefined, true))).toEqual(['actor', 'operation_id', 'concept_id', 'expect_sha256', 'content', 'evidence']);
       // What the Host reads to know that an OKFy takes the field.
-      const tool = (properties: unknown) => [{ name: 'okfy_show', inputSchema: { properties: { write_origin: {} } } }, { name: 'okfy_write', inputSchema: { type: 'object', properties } }];
-      expect(okfyWriteTakesOrigin(tool({ concept_id: {}, operation_id: {}, write_origin: { anyOf: [] } }))).toBe(true);
+      const tool = (properties: unknown) => [{ name: 'okfy_show', inputSchema: { properties: { label: {}, span: {} } } }, { name: 'okfy_write', inputSchema: { type: 'object', properties } }];
+      expect(okfyWriteTakesOrigin(tool({ concept_id: {}, operation_id: {}, label: { anyOf: [] }, span: {} }))).toBe(true);
       expect(okfyWriteTakesOrigin(tool({ concept_id: {}, operation_id: {}, note: {} }))).toBe(false);
-      // A field of another name is not this field (`origin` is the name OKFy uses for the channel of a change).
-      expect(okfyWriteTakesOrigin(tool({ concept_id: {}, operation_id: {}, origin: {} }))).toBe(false);
+      // Neither one of the two alone nor the field they were before.
+      for (const other of ['label', 'span', 'write_origin', 'origin']) expect([other, okfyWriteTakesOrigin(tool({ concept_id: {}, [other]: {} }))]).toEqual([other, false]);
       for (const not of [undefined, null, 'okfy_write', {}, [], [{ name: 'okfy_write' }], [{ name: 'okfy_write', inputSchema: null }],
-        [{ name: 'okfy_write', inputSchema: { properties: ['write_origin'] } }], [{ name: 'okfy_write', inputSchema: { properties: null } }], tool(undefined), [null]]) {
+        [{ name: 'okfy_write', inputSchema: { properties: ['label', 'span'] } }], [{ name: 'okfy_write', inputSchema: { properties: null } }], tool(undefined), [null]]) {
         expect([JSON.stringify(not), okfyWriteTakesOrigin(not)]).toEqual([JSON.stringify(not), false]);
       }
     });
@@ -15144,7 +15145,7 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
       const request = (j: { origin?: ReviewWriteOrigin; originStructured?: true }) =>
         okfyWriteInput(stored.ops[0]!.operationId as string, MEET, 'body', stored.ops[0]!.baseSha256 as string, [], undefined, j.origin, j.originStructured === true);
       const again = request(read.ok ? read.journal : {});
-      expect(again.write_origin).toEqual({ kind: 'memory-review', trigger: 'manual', seq: [yes.review.writes[0]!.origin!.fromSequence!, yes.review.writes[0]!.origin!.throughSequence!] });
+      expect(again).toMatchObject({ label: 'manual', span: [yes.review.writes[0]!.origin!.fromSequence!, yes.review.writes[0]!.origin!.throughSequence!] });
       expect(again.note).toBe(reviewWriteNote(yes.review.writes[0]!.origin)!);
       // The journal's reader: the form is only ever `true`, and only beside an origin.
       for (const bad of [false, 'yes', 1, null]) {
@@ -15159,7 +15160,7 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
       delete older.originStructured;
       const readOlder = readReviewWriteJournal(older, kept.state as never, kept.sequence);
       expect(readOlder.ok && readOlder.journal.originStructured === undefined).toBe(true);
-      expect('write_origin' in request(readOlder.ok ? readOlder.journal : {})).toBe(false);
+      expect('label' in request(readOlder.ok ? readOlder.journal : {})).toBe(false);
       await yes.fw.stop();
 
       // 2. A store that does not take it: asked, and the write is the one of commit-label-1.
@@ -15260,7 +15261,7 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
       /** The newest commit: subject, author, and the three trailers. */
       const tip = (git: (...args: string[]) => string) => {
         const [subject, author, operation, seq, actor] = git('show', '-s',
-          '--format=%s%x00%an%x00%(trailers:key=Okfy-Operation,valueonly)%x00%(trailers:key=Okfy-Review-Seq,valueonly)%x00%(trailers:key=Okfy-Actor,valueonly)', 'HEAD')
+          '--format=%s%x00%an%x00%(trailers:key=Okfy-Operation,valueonly)%x00%(trailers:key=Okfy-Span,valueonly)%x00%(trailers:key=Okfy-Actor,valueonly)', 'HEAD')
           .split('\0').map((part) => part.trim());
         return { subject, author, operation, seq, actor };
       };
@@ -19483,19 +19484,11 @@ describe.if(HAS_SHARED_ROUND)('v1 automatic Review start (scripted adapter)', ()
       }
     }, 60_000);
 
-    test('its writes carry the trigger quiet: as the note always, and as write_origin only to an OKFy whose okfy_write lists it', () => {
-      const tool = (description: string) => [{ name: 'okfy_write', description, inputSchema: { type: 'object', properties: { write_origin: {} } } }];
-      const old = tool('{kind: "memory-review", trigger: early|cache-ttl|context-full|gap|manual|proactive|unknown, gap: N}');
-      const listed = tool('{kind: "memory-review", trigger: early|cache-ttl|quiet|context-full|gap|manual|proactive|unknown, gap: N}');
-      expect(okfyWriteTakesOrigin(old)).toBe(true);
-      expect(okfyWriteTakesOrigin(old, 'cache-ttl')).toBe(true);
-      expect(okfyWriteTakesOrigin(old, 'quiet')).toBe(false);
-      expect(okfyWriteTakesOrigin(tool('no list here'), 'quiet')).toBe(false);
-      expect(okfyWriteTakesOrigin(listed, 'quiet')).toBe(true);
-      expect(okfyWriteTakesOrigin([{ name: 'okfy_write', description: 'trigger: quiet' }], 'quiet')).toBe(false);
+    test('its writes carry the trigger quiet, as the note and as the label', () => {
       const origin = { trigger: 'quiet' as const, fromSequence: 4, throughSequence: 9 };
       expect(okfyWriteInput('00000000-0000-4000-8000-000000000000', 'notes/x', 'body', 'absent', [], undefined, origin).note)
         .toBe('review=quiet seq=4-9');
+      expect(reviewWriteWire(origin)).toEqual({ label: 'quiet', span: [4, 9] });
       expect(timelineFileKind('quiet')).toBe('idle');
     });
   });
