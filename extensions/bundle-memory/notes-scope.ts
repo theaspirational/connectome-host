@@ -1,6 +1,6 @@
 import { lstatSync, readdirSync } from 'node:fs';
 import { join } from 'node:path';
-import { instant } from './timeline-read.js';
+import { searchedPeriod } from './timeline-read.js';
 
 /**
  * The notes reads of an ordinary turn: the OKFy tool the recipe's `enabledTools` allows each by, and its name for the agent, in
@@ -258,7 +258,7 @@ export function ordinaryTool(tool: Record<string, unknown>, readMain = false, ti
         max_tokens: { ...integer(40, 8000), description: `For the excerpts of n results together (default ${DEFAULT_EXCERPT_TOKENS}): each gets an equal share.` },
         type: { type: 'string', enum: ['timeline'] },
         from: { type: 'string', description: 'Start of a period, ISO 8601, a date alone being the start of that UTC day: only timeline records whose stretch of ' +
-          'conversation reaches into the period. No zone means UTC. With from or to the search is of timeline records alone, type given or not: a topic note has no period.' },
+          'conversation reaches into the period. No zone means UTC. A topic note has no period.' },
         to: { type: 'string', description: 'End of the period, ISO 8601, inclusive, a date alone being the end of that UTC day. No zone means UTC. Either of the two can stand alone.' },
         expand: { type: 'boolean', enum: [false] }, passages: { type: 'boolean', enum: [false] },
       }, ['text']);
@@ -350,31 +350,6 @@ export class SearchFailedError extends Error {
   }
 }
 
-/**
- * The dates of a search as OKFy takes them, or null without any. They are read as memory--timeline reads its own, so the same
- * dates mean the same period in both. Only a timeline record has a period (timeline-file.ts), so OKFy finds no other page by them.
- */
-function searchedPeriod(input: Record<string, unknown>): { from?: string; to?: string } | null {
-  const at = (name: 'from' | 'to'): number | undefined => {
-    // An argument left empty is one left out.
-    if (input[name] === undefined || input[name] === null || input[name] === '') return undefined;
-    try {
-      const ms = instant(input[name], name);
-      // OKFy compares years as text of four digits, and no conversation is older.
-      if (ms < Date.UTC(1000, 0)) refuse(`"${name}" is before the year 1000`);
-      return ms;
-    } catch (error) {
-      if (error instanceof NotesReadRefusedError) throw error;
-      refuse((error as Error).message);
-    }
-  };
-  const from = at('from');
-  const to = at('to');
-  if (from === undefined && to === undefined) return null;
-  if (from !== undefined && to !== undefined && from > to) refuse('"from" is after "to"');
-  return { ...(from !== undefined ? { from: new Date(from).toISOString() } : {}), ...(to !== undefined ? { to: new Date(to).toISOString() } : {}) };
-}
-
 /** What a search of the notes asks OKFy, for an ordinary turn and for a Review alike: the same words find the same pages. */
 export function notesQuery(timeline: boolean): Record<string, unknown> {
   return {
@@ -398,7 +373,7 @@ export async function searchNotes(source: NoteSource, input: Record<string, unkn
       (input.passages !== undefined && input.passages !== false)) refuse('no lexicon expansion or passages in notes search');
   // The Host's timeline records are left out unless the search asks for them, and then searched alone.
   if (input.type !== undefined && input.type !== 'timeline') refuse('notes search takes only type "timeline"');
-  const period = searchedPeriod(input);
+  const period = searchedPeriod(input, refuse);
   const timeline = input.type === 'timeline' || period !== null;
   if (typeof input.text !== 'string' || !/[\p{L}\p{N}]/u.test(input.text)) refuse('expected query text');
   const cut = input.text.length > MAX_QUERY_CHARS;
@@ -408,7 +383,7 @@ export async function searchNotes(source: NoteSource, input: Record<string, unkn
   const limit = boundedInt(input.n, DEFAULT_HITS, 1, 50);
   const excerptTokens = Math.floor(boundedInt(input.max_tokens, DEFAULT_EXCERPT_TOKENS, 40, 8000) / limit);
   if (source.folder('notes') === 'other') refuse('not a real notes directory');
-  const query: Record<string, unknown> = { ...notesQuery(timeline), ...(period?.from ? { period_from: period.from } : {}), ...(period?.to ? { period_to: period.to } : {}) };
+  const query: Record<string, unknown> = { ...notesQuery(timeline), ...(period?.from && { period_from: period.from }), ...(period?.to && { period_to: period.to }) };
   const results: Array<{ id: string; title?: string; score: unknown; verified_at?: string; expires?: string; excerpt: string }> = [];
   for (let n = limit + 10; ; n *= 4) {
     // max_tokens: OKFy must leave no hit out for its own budget; `excerptTokens` bounds what is shown.
