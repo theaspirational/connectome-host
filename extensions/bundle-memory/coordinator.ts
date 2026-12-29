@@ -4,7 +4,7 @@ import { randomUUID } from 'node:crypto';
 import { writableMemoryId, type ReviewMemory } from './okfy.js';
 import type { Sequence, StoredMessage } from '@animalabs/context-manager';
 import type { Membrane, MembraneConfig, NormalizedRequest } from '@animalabs/membrane';
-import type { ProviderRoute, ProviderRouteSpec } from './host-api.js';
+import type { BranchMemory, ProviderRoute, ProviderRouteSpec } from './host-api.js';
 import type { CompileRead, PrivateMainRoundOpener } from './native-review.js';
 import type { ReviewWriteTrigger } from './write-origin.js';
 import type { PrivateTailCompactor } from './review-compaction.js';
@@ -275,6 +275,8 @@ export class BundleMemoryCoordinator {
   /** gitPublication: the open store's attempts, and the strategy's settling of them (both bound by the strategy). */
   publications: PublicationJournal | null = null;
   releasePublications: (() => Promise<void>) | null = null;
+  /** gitPublication: the memory at a branch move of the conversation, for the operator's commands (bound by the strategy). */
+  branchMemory: BranchMemory | null = null;
   /** gitPublication: what in the memory ledger stands against a write that is about to be sent, or null (bound by the strategy). */
   ledgerBeforeWrite: (() => Promise<string | null>) | null = null;
   /** Whether the agent has `history--search` (offersHistorySearch, set at tool isolation): the notes that open a window then name it. */

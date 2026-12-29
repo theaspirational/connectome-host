@@ -32,7 +32,7 @@ import { fileURLToPath } from 'node:url';
 import { createHash, timingSafeEqual } from 'node:crypto';
 import type { Recipe } from '../recipe.js';
 import { withWebNotice, type WebNoticeRenderer } from '../web/ops-alert-notices.js';
-import type { ExtensionRegistry } from '../extensions.js';
+import type { BranchMemory, ExtensionRegistry } from '../extensions.js';
 import type { SessionManager } from '../session-manager.js';
 import type { BranchState, CommandResult } from '../commands.js';
 import type { CallLedger } from '../call-ledger.js';
@@ -144,6 +144,8 @@ export interface WebUiAppRef {
   branchState: BranchState;
   switchSession(id: string): Promise<unknown>;
   switching?: boolean;
+  /** What moves the agent's memory along with the conversation, where an extension does. */
+  branchMemory?: () => BranchMemory | undefined;
 }
 
 export interface WebUiModuleConfig {
@@ -1651,6 +1653,14 @@ export class WebUiModule implements Module {
     const requester = this.requesterFor(client);
     const note = req.note?.trim() || undefined;
     const from = this.transcriptBranchId();
+    // Where an extension moves the agent's memory along: a rollback asks it first, as /branchto does. A suppression takes
+    // single rows out, and no Review of a later row goes with them.
+    const memory = app.branchMemory?.();
+    const refusal = op === 'rollback' ? await memory?.refusal() ?? null : null;
+    if (refusal !== null) {
+      this.send(client, { type: 'surgery-result', corrId: req.corrId, op, ok: false, agent: agentName, error: `Refused: ${refusal} Nothing was moved.` });
+      return;
+    }
     try {
       const r = op === 'rollback'
         ? await fw.rollbackToMessage!(agentName, {
@@ -1671,6 +1681,7 @@ export class WebUiModule implements Module {
       // `_config` mount is written, and says when that failed.
       const kept = r as { returnedToArrivals?: number; keptInWindowAfterTarget?: number };
       const mountError = await this.materializeConfigMount();
+      const told = memory?.told() ?? [];
       this.send(client, {
         type: 'surgery-result', corrId: req.corrId, op, ok: true, agent: agentName,
         sourceBranch: r.sourceBranch, targetBranch: r.targetBranch,
@@ -1678,6 +1689,7 @@ export class WebUiModule implements Module {
         ...(kept.returnedToArrivals ? { returnedToArrivals: kept.returnedToArrivals } : {}),
         ...(kept.keptInWindowAfterTarget ? { keptInWindowAfterTarget: kept.keptInWindowAfterTarget } : {}),
         ...(mountError !== null ? { mountError } : {}),
+        ...(told.length > 0 ? { memory: told } : {}),
       });
       this.broadcastBranchChanged();
       this.refreshAllWelcomes();

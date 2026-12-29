@@ -206,6 +206,12 @@ export interface SessionMemory {
   refusal?(memory: string | undefined): string | null;
 }
 
+/** The memory at a branch move of the conversation (ExtensionApi.registerBranchMemory). */
+export interface BranchMemory {
+  refusal(): Promise<string | null>;
+  told(): string[];
+}
+
 /** The parts of the host's ExtensionApi this extension calls. */
 export interface ExtensionApi {
   /** What the session's entry in sessions.json names as its memory; absent for the recipe's own. */
@@ -223,6 +229,8 @@ export interface ExtensionApi {
   registerFirstStartCheck?(check: () => string | null): void;
   /** Absent on a host whose sessions all use the recipe's memory. */
   registerSessionMemory?(memory: SessionMemory): void;
+  /** Absent on a host whose commands don't ask; the memory follows the conversation all the same. */
+  registerBranchMemory?(memory: BranchMemory): void;
   /** Absent on a host whose service home takes no classes. */
   registerNoticeHomeClass?(kind: string, homeClass: NoticeHomeClass): void;
   /** Absent on a host that has no private provider attempts. */

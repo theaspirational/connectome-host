@@ -436,8 +436,9 @@ export class BundleStore {
   /**
    * As `git`, for a read-only command whose exit status or stderr is part of
    * its answer (initial-baseline.ts). Throws when git did not run to an exit.
+   * Only memory-branches.ts changes anything with it.
    */
-  gitAnswer(args: readonly string[], input = ''): { status: number; stdout: Buffer; stderr: string } {
+  gitAnswer(args: readonly string[], input: string | Buffer = ''): { status: number; stdout: Buffer; stderr: string } {
     const rootReal = realpathSync(this.rootPath);
     const marker = lstatSync(join(rootReal, '.git'), { throwIfNoEntry: false });
     if (!marker || marker.isSymbolicLink() || !marker.isDirectory()) {
