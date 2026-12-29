@@ -382,7 +382,7 @@ function closedFor(text: string): string | null {
   const keys = front.flatMap(line => /^([^\s#'"-][^:]*):(?:\s|$)/.exec(line)?.[1] ?? []);
   if (new Set(keys).size < keys.length) return 'a field stands twice in its frontmatter';
   try {
-    const head = Bun.YAML.parse(front.join('\n')) as Record<string, unknown> | null;
+    const head = Bun.YAML.parse(asYaml(front)) as Record<string, unknown> | null;
     const missing = ['title', 'description'].find(name => typeof head?.[name] !== 'string' || !(head[name] as string).trim());
     return missing ? `it has no ${missing} in words` : null;
   } catch {
@@ -398,6 +398,19 @@ export function frontmatterOf(text: string): string[] | null {
   return close < 0 ? null : lines.slice(1, close);
 }
 
+/**
+ * The block for the YAML reader. A name such as 7e3 or 0o17 is a word for the YAML of OKFy, which writes it without quotes, and a
+ * number for the one here: such a title or alias is quoted first. What is a number for both stays one.
+ */
+const NUMERAL = /^[-+.]?\d[\w.+-]*$/;
+/** The integers, floats and dates of YAML 1.1, as PyYAML reads them. */
+const NUMBER = /^(?:[-+]?(?:0b[01_]+|0[0-7_]*|[1-9][\d_]*|0x[\da-fA-F_]+)|[-+]?\d[\d_]*\.[\d_]*(?:[eE][-+]\d+)?|[-+]?\.\d[\d_]*(?:[eE][-+]\d+)?|\d{4}-\d\d?-\d\d?)$/;
+const isWord = (text: string): boolean => NUMERAL.test(text) && !NUMBER.test(text);
+export const asYaml = (front: readonly string[]): string => front.map(line => line
+  .replace(/^(title:\s+|\s*-\s+)(\S+)(\s*)$/, (all, lead: string, word: string, end: string) => isWord(word) ? `${lead}"${word}"${end}` : all)
+  .replace(/^(aliases:\s+\[)(.*)(\]\s*)$/, (_, lead: string, list: string, end: string) => lead +
+    list.replace(/(^|,)(\s*)([^\s,"']+)(\s*)(?=,|$)/g, (all, comma: string, gap: string, word: string, rest: string) => isWord(word) ? `${comma}${gap}"${word}"${rest}` : all) + end)).join('\n');
+
 /** The title and the `aliases` of a page. Where the block is no YAML, as after a slip of a person, the title as its line has it. */
 function headOf(text: string): Pick<FactsPage, 'title' | 'also'> {
   const front = frontmatterOf(text)?.map(line => line.replace(/\r$/, ''));
@@ -405,7 +418,7 @@ function headOf(text: string): Pick<FactsPage, 'title' | 'also'> {
   const words = (raw: unknown): string[] => (Array.isArray(raw) ? raw : [raw]).filter(one => typeof one === 'string' || typeof one === 'number')
     .map(one => String(one).replace(/\s+/g, ' ').trim()).filter(Boolean);
   try {
-    const head = Bun.YAML.parse(front.join('\n')) as { title?: unknown; aliases?: unknown } | null;
+    const head = Bun.YAML.parse(asYaml(front)) as { title?: unknown; aliases?: unknown } | null;
     const [title] = words(head?.title);
     return { ...(title ? { title } : {}), also: words(head?.aliases) };
   } catch {

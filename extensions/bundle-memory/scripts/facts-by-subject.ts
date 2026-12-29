@@ -120,6 +120,6 @@ if (import.meta.main) {
     for (const { id, text } of writes) writeFileSync(file(id), text);
     for (const id of gone) unlinkSync(file(id));
     if (plan !== planned) writeFileSync(file('meta/extraction-plan'), plan);
-    console.log('written; look at it with git diff and commit it before the agent starts');
+    console.log('written; look at it with git diff, and have the owner of the memory commit it before the agent starts (where the memory takes only proposals, its commit hook refuses anybody else)');
   } else console.log('nothing was changed: --write does it');
 }

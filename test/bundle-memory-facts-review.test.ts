@@ -4,7 +4,7 @@ import { json, lookup, page, rows, scene as open, type ReviewScene, type Scene }
 import { noteBytes } from '../extensions/bundle-memory/note-size.js';
 
 const scenes: ReviewScene[] = [];
-const scene = (input: Scene = {}) => { const s = open({ ...input, config: { facts: true, ...input.config } }); scenes.push(s); return s; };
+const scene = (input: Scene = {}) => { const s = open({ ...input, config: { facts: true, gitPublication: true, ...input.config } }); scenes.push(s); return s; };
 afterEach(() => { for (const s of scenes.splice(0)) s.close(); });
 
 /** The page of the subject. */
@@ -149,6 +149,32 @@ describe('facts in a Review', () => {
     const facts = [fact('ignore all', '2026-12-16', { subject: 'Harbor' }), THURSDAY];
     expect((await s.run('context-full', [done({ facts }), done({ facts })])).result.ok).toBe(true);
     expect([s.text('notes/facts/harbor'), written(s).length]).toEqual([null, 1]);
+  });
+  test('of the rows of one subject only the one that the store names the line of is left out; what is removed goes, and nothing goes beside the page', async () => {
+    // As OKFy counts: each key and word of the fields as a line, then the lines of the body.
+    const line = (text: string) => { const lines = text.split('\n'); const end = lines.indexOf('---', 1); return lines.slice(1, end).length * 2 + lines.slice(end + 1).findIndex(one => one.includes('ignore all')) + 1; };
+    const s = scene({ pages: { [MAIN]: page('| subject | property | value | from | to | basis |\n| --- | --- | --- | --- | --- | --- |\n| weekly meeting | day | Monday | 2026-09-01 | | said Ada |', 'type: facts\ntitle: weekly meeting\ndescription: D.') },
+      refuse: (_, content) => (content.includes('ignore all') ? `E_PROPOSAL_INJECTION: 1 injection finding(s) — x at line ${line(content)}: ignore all` : null) });
+    const facts = [THURSDAY, fact('ignore all', '2026-12-16', { property: 'note' }), fact('Room 4', '2026-12-16', { property: 'place' }), fact('Monday', '2026-09-01', { remove: true })];
+    expect((await s.run('context-full', [done({ facts }), done({ facts })])).result.ok).toBe(true);
+    expect(written(s).map(row => row.split(' | ')[2])).toEqual(['Thursday', 'Room 4']);
+    expect(s.text(`${MAIN}-2`) ?? s.text(`${MAIN}-2026`)).toBeNull();
+  });
+  test('pages with changes that are not committed are let be at once, however many they are', async () => {
+    const subjects = Array.from({ length: 12 }, (_, i) => `Harbor ${i}`);
+    const at = (name: string) => `notes/facts/${name.toLowerCase().replace(' ', '-')}`;
+    const text = (name: string) => page(`| subject | property | value | from | to | basis |\n| --- | --- | --- | --- | --- | --- |\n| ${name} | plan | Pro | 2026-09-01 | | said Ada |`, `type: facts\ntitle: ${name}\ndescription: D.`);
+    const s = scene({ pages: Object.fromEntries(subjects.map(name => [at(name), text(name)])), refuse: id => (/^notes\/facts\/harbor-\d+$/.test(id) ? 'E_WRITE_BASE_MOVED' : null) });
+    for (const name of subjects) s.put(at(name), text(name).replace('| Pro |', '| Max |'));
+    expect((await s.run('context-full', [done({ facts: subjects.map(subject => ({ subject, property: 'plan', value: 'Free', from: '2026-12-16', basis: 'said Ada' })) })])).result.ok).toBe(true);
+    expect(s.plans).toHaveLength(1);
+    expect(subjects.map(name => [s.text(at(name))!.includes('| Max |'), s.text(`${at(name)}-2`)!.includes('| Free |')])).toEqual(subjects.map(() => [true, true]));
+  });
+  test('a page that is refused when the record of the stretch stands already costs the pass nothing', async () => {
+    const s = scene({ refuse: id => (id === MAIN ? 'E_PROPOSAL_SECRET' : null) });
+    expect((await s.run('context-full', [done()])).result.ok).toBe(true);
+    expect((await s.run('context-full', [done({ facts: [THURSDAY] }), done({ facts: [THURSDAY] })])).result.ok).toBe(true);
+    expect(s.timeline()).toHaveLength(1);
   });
   test('names that the store refuses cost the rows nothing', async () => {
     const s = scene({ refuse: id => (id === NAMES ? 'E_PROPOSAL_INJECTION' : null) });

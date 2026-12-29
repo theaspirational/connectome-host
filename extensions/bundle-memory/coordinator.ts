@@ -1,4 +1,4 @@
-import { inFactsFolder, type Facts } from './facts.js';
+import { FACTS_PREFIX, inFactsFolder, type Facts } from './facts.js';
 import type { FactsOption } from './facts-read.js';
 import { factsOnDisk, FactsKept } from './notes-scope.js';
 import type { V1TimelineReadSource } from './timeline-read.js';
@@ -384,6 +384,12 @@ export class BundleMemoryCoordinator {
   diskFacts(): Facts {
     if (this.factsKept?.timeZone !== this.timeZone) this.factsKept = new FactsKept(this.timeZone);
     return factsOnDisk(this.config.bundlePath, this.factsKept!);
+  }
+  /** The pages of facts with a change that is not committed: somebody is at work on them, and OKFy writes on none of them. */
+  changedFacts(): string[] {
+    if (!this.config.gitPublication) return [];
+    const { status, stdout } = this.store.gitAnswer(['diff', '--name-only', '--no-renames', '--no-ext-diff', '--no-textconv', '-z', 'HEAD', '--', FACTS_PREFIX]);
+    return status !== 0 ? [] : stdout.toString('utf8').split('\0').filter(path => path.endsWith('.md')).map(path => path.slice(0, -3));
   }
   /** Whether a page is the Host's by the `facts` option: one in its folder, or of the type of facts as they were read last. */
   isFactsPage(id: string): boolean {

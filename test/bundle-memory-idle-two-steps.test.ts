@@ -125,14 +125,15 @@ async function start(clock: { now: number }, from?: string, seed: ReadonlyArray<
     },
     async close() {},
   };
-  const config = resolveBundleMemoryConfig({
+  const config = { ...resolveBundleMemoryConfig({
     bundlePath, dnaSha256: readDnaManifest(bundlePath).sha256, readBeforeWrite: { enabled: true }, ...options,
     nativeReview: {
       enabled: true, reviewCeilingTokens: 100_000, v1Window: true, v1AutoStart: true, cacheTtlMs: 3_600_000, cacheTtlMarginMs: 900_000,
       v1EarlyStartPercent: 30, v1EarlyIdleMs: 30_000, v1Handoff: true, v1Snapshot: true, v1Timeline: true, v1TimelineFiles: true,
       v1IdleReview: { fold: true, maxPlanUpdates: 6, instructions: 'Keep one page per harbor topic.' }, v1PressureMaxAttempts: 2, ...native,
     },
-  });
+  // The store here is a synthetic one, without Git.
+  }), gitPublication: undefined };
   const coordinator = new BundleMemoryCoordinator(config);
   coordinator.provider = 'anthropic';
   const strategy = new BundleMemoryStrategy(coordinator, 'claude-haiku-5-5', () => clock.now);
@@ -556,7 +557,7 @@ describe('facts', () => {
   const folding = (h: Host, facts: unknown[]): Reply => async (request) => text(JSON.stringify({ ...JSON.parse((await carry(h, () => [h.record()])(request) as Array<{ text: string }>)[0]!.text), facts }));
 
   test('step 1 gives the rows of its stretch; step 2 finds them there, is told what is not settled or no row, and settles it', async () => {
-    const { h } = await conversation([...seed, ['notes/facts/pier', facts('pier', table('| pier | state | open | 2026-10-01 | | said Ada |', '| pier | state | shut | 2026-10-01 | | seen |'))]], {}, { facts: true });
+    const { h } = await conversation([...seed, ['notes/facts/pier', facts('pier', table('| pier | state | open | 2026-10-01 | | said Ada |', '| pier | state | shut | 2026-10-01 | | seen |'))]], {}, { facts: true, gitPublication: true });
     h.adapter.replies.push(recorded({ idle_work: true, facts: [fact('Thursday', '2026-12-10')] }), (request) => look(h.record())(request),
       folding(h, [fact('Thursday', '2026-12-10'), { subject: 'pier', property: 'state', value: 'open', from: '2026-10-01', basis: 'said Ada', remove: true },
         { subject: 'buoy', property: 'color', value: 'red', from: '≤2026-06-01', basis: 'seen' }]));
@@ -580,7 +581,7 @@ describe('facts', () => {
 
   test('a page of facts is on no task list, however large or old', async () => {
     const rows = Array.from({ length: 120 }, (_, i) => `| S${i} | day | value ${i} ${'x'.repeat(40)} | 2026-09-01 | | said Ada |`);
-    const { h } = await conversation([[FACTS, facts('weekly meeting', table(...rows), 'expires: 2020-01-01\n')]], { maxNoteBytes: 4096 }, { facts: true });
+    const { h } = await conversation([[FACTS, facts('weekly meeting', table(...rows), 'expires: 2020-01-01\n')]], { maxNoteBytes: 4096 }, { facts: true, gitPublication: true });
     h.adapter.replies.push(recorded(), ...tidying(h));
     await h.tick();
     expect(steps(h)).toEqual([1, 2, 2]);
@@ -597,7 +598,7 @@ describe('facts', () => {
   }, 60_000);
 
   test('it needs the step that writes the rows', async () => {
-    await expect(conversation([], { v1IdleReview: { fold: false } }, { facts: true })).rejects.toThrow('facts requires nativeReview.v1IdleReview.fold');
+    await expect(conversation([], { v1IdleReview: { fold: false } }, { facts: true, gitPublication: true })).rejects.toThrow('facts requires nativeReview.v1IdleReview.fold');
     await expect(conversation([], {}, { facts: 'yes' })).rejects.toThrow('facts must be true or false');
   });
 });

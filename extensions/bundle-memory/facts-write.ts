@@ -12,7 +12,7 @@
  */
 import { factSlug } from './fact-id.js';
 import {
-  bareName, cellOf, factRow, factRows, factsPage, frontmatterOf, holdsAt, isFactHead, nameKey, readFacts, tableRows, FactNames, MemoryNames, FACT_COLUMNS, FACTS_NAMES_PAGE,
+  asYaml, bareName, cellOf, factRow, factRows, factsPage, frontmatterOf, holdsAt, isFactHead, nameKey, readFacts, tableRows, FactNames, MemoryNames, FACT_COLUMNS, FACTS_NAMES_PAGE,
   FACTS_PREFIX, FACTS_TYPE, type FactRow, type Facts, type FactsPage, type TableRow,
 } from './facts.js';
 import { noteBytes } from './note-size.js';
@@ -389,4 +389,28 @@ export function writeFacts(given: GivenFacts, from: From, zone: string, { taken 
   if (text !== undefined && text !== page?.text) out.writes.push({ id: FACTS_NAMES_PAGE, mode: page ? 'update' : 'create', content: text });
   for (const { id, text, before } of sheets) if (text !== before) out.writes.push({ id, mode: before === undefined ? 'create' : 'update', content: text });
   return out;
+}
+
+/**
+ * Which of `given` stands on the line of a page that OKFy named when it refused the page's words, or undefined. OKFy counts the
+ * lines of the page's fields first, each key and each word of a value as one, and then those of the body.
+ */
+export function refusedRow(text: string, message: string | undefined, given: readonly GivenFact[]): GivenFact | undefined {
+  const named = Number(/\bat line (\d+)\b/.exec(message ?? '')?.[1]);
+  const front = frontmatterOf(text);
+  if (!named || !front) return undefined;
+  let before = 0;
+  const count = (value: unknown): void => {
+    if (typeof value === 'string') before += value === '' ? 0 : value.split('\n').length;
+    else if (Array.isArray(value)) value.forEach(count);
+    else if (value !== null && typeof value === 'object') for (const [key, one] of Object.entries(value)) { count(key); count(one); }
+  };
+  try {
+    count(Bun.YAML.parse(asYaml(front)));
+  } catch {
+    return undefined;
+  }
+  const at = front.length + 2 + named - before - 1;
+  const row = tableRows(text, isFactHead).find(one => one.at === at);
+  return row && given.find(one => (['property', 'value', 'basis'] as const).every(name => nameKey(line(one[name])) === nameKey(row.cell(name))));
 }

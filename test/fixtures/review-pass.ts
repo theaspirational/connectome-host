@@ -27,7 +27,7 @@ export interface Scene {
   nativeReview?: Record<string, unknown>;
   config?: Record<string, unknown>;
   rows?: StoredMessage[];
-  /** What the store refuses: the page and its content to an OKFy code, or null. */
+  /** What the store refuses: the page and its content to an OKFy code, with OKFy's words after it where a test needs them, or null. */
   refuse?: (id: string, content: string) => string | null;
 }
 
@@ -93,8 +93,9 @@ export function scene(input: Scene = {}) {
         version: (id: string) => (staged.has(id) ? digest(staged.get(id)!) : undefined),
         async write(id: string, content: string, base: string, _evidence: unknown, operationId: string) {
           steps.push(id);
-          const code = input.refuse?.(id, content) ?? (sha(id) !== base ? 'E_WRITE_BASE_MOVED' : null);
-          if (code) throw new OkfyWriteRefusedError(operationId, `${code}: synthetic`, { code, message: `${code}: synthetic` });
+          const refused = input.refuse?.(id, content) ?? (sha(id) !== base ? 'E_WRITE_BASE_MOVED' : null);
+          const [code, said = 'synthetic'] = refused?.split(/: (.*)/s) ?? [];
+          if (code) throw new OkfyWriteRefusedError(operationId, `${code}: synthetic`, { code, message: `${code}: ${said}` });
           staged.set(id, content);
           return true;
         },

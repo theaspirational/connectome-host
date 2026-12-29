@@ -8,10 +8,11 @@ import { factSlug } from '../extensions/bundle-memory/fact-id.js';
 import { factRows, factsPage, holdsAt, readFacts, type Facts } from '../extensions/bundle-memory/facts.js';
 import { factsAnswer, heldText } from '../extensions/bundle-memory/facts-read.js';
 import { askFacts } from '../extensions/bundle-memory/facts-tool.js';
-import { writeFacts, type GivenFact, type GivenName } from '../extensions/bundle-memory/facts-write.js';
+import { MAX_GIVEN_FACTS, MAX_GIVEN_NAMES, writeFacts, type GivenFact, type GivenName } from '../extensions/bundle-memory/facts-write.js';
 import { MainReads } from '../extensions/bundle-memory/main-reads.js';
 import { factsOnDisk, FactsKept, scopedRead } from '../extensions/bundle-memory/notes-scope.js';
 import { FACTS_CALL_DEADLINE_MS, withFactsDeadline } from '../extensions/bundle-memory/okfy.js';
+import { MAX_FACTS_WRITES } from '../extensions/bundle-memory/types.js';
 import { bySubject, withFactsType } from '../extensions/bundle-memory/scripts/facts-by-subject.js';
 
 type Pages = Array<{ id: string; text: string }>;
@@ -343,4 +344,14 @@ test('with facts a call of the Review\'s own client may take five minutes; a lon
   const server = { id: 'memory', command: 'okfy' };
   expect([undefined, 1000, 0, 900_000].map(ms => withFactsDeadline({ ...server, ...(ms === undefined ? {} : { requestTimeoutMs: ms }) }).requestTimeoutMs))
     .toEqual([FACTS_CALL_DEADLINE_MS, FACTS_CALL_DEADLINE_MS, 0, 900_000]);
+});
+
+test('a name that is a word for OKFy and a number for the reader here is a word; a number for both closes the page', () => {
+  const at = (front: string) => readFacts([{ id: 'notes/facts/x', text: `---\ntype: facts\n${front}\ndescription: D.\n---\n` }], 'UTC').pages[0]!;
+  for (const word of ['7e3', '12e4567', '0o17', '1.5.2', '0x']) expect([at(`title: ${word}`).title, at(`title: ${word}`).closed, at(`title: A\naliases:\n- ${word}\n- B`).also, at(`title: A\naliases: [${word}, B]`).also]).toEqual([word, undefined, [word, 'B'], [word, 'B']]);
+  for (const number of ['73', '1.5', '0x1F', '2026-01-02']) expect([number, typeof at(`title: ${number}`).closed]).toEqual([number, number === '2026-01-02' ? 'undefined' : 'string']);
+});
+
+test('the journal of a plan has room for a page for every row and every name of a Review', () => {
+  expect(MAX_FACTS_WRITES).toBeGreaterThanOrEqual(MAX_GIVEN_FACTS + MAX_GIVEN_NAMES + 1);
 });

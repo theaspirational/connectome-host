@@ -46,7 +46,7 @@ import { noteBytes } from './note-size.js';
 import { noteSplitFault } from './note-split.js';
 import { FACTS_NAMES_PAGE, FACTS_TYPE, inFactsFolder } from './facts.js';
 import { factsAnswer, factsCatalog, type FactsCatalog, type FactsOption } from './facts-read.js';
-import { faultsText, givenFaults, parseGivenFacts, writeFacts, type GivenFact, type GivenFacts } from './facts-write.js';
+import { faultsText, givenFaults, parseGivenFacts, refusedRow, writeFacts, type GivenFact, type GivenFacts } from './facts-write.js';
 import { pageDateFault, pageExpiresAt } from './frontmatter-dates.js';
 import {
   IDLE_FOLD_SELECTION_LIMIT, MAX_IDLE_FOLD_CANDIDATES, selectIdleFolds, settleIdleFolds,
@@ -4760,8 +4760,15 @@ async function runReadBeforeWriteReview(params: {
       return null;
     }
   };
-  /** The page that the last writes put each given row on. */
+  /** The page that the last writes put each given row on, and the text of those pages. */
   let factsPlaced: ReadonlyMap<GivenFact, string> = new Map();
+  let factsText: ReadonlyMap<string, string> = new Map();
+  /** The given row on the line that OKFy named when it refused a page of facts, or undefined where that is none of them. */
+  const factAtFault = ({ conceptId, okfyMessage }: ZeroEffectWriteRefusal): GivenFact | undefined => {
+    const text = factsText.get(conceptId);
+    const own = [...factsPlaced].flatMap(([row, page]) => (page === conceptId ? [row] : []));
+    return text === undefined ? undefined : refusedRow(text, okfyMessage, own);
+  };
   /** The writes that put the given rows on their pages, as those are on disk now. `leave`: pages that are not changed. */
   const factsWrites = (given: GivenFacts | undefined, leave: ReadonlySet<string>): ConfirmedReviewWrite[] => {
     const { facts } = coordinator;
@@ -4769,9 +4776,12 @@ async function runReadBeforeWriteReview(params: {
     const root = coordinator.config.bundlePath;
     const there = coordinator.diskFacts();
     const pages = new Map(there.pages.map(({ id, text }) => [id, text]));
-    const { writes, added, known, removed, unusable, placed } = writeFacts(given, there, facts.timeZone, { still: leave,
-      taken: (id) => leave.has(id) || lstatSync(join(root, `${id}.md`), { throwIfNoEntry: false }) !== undefined });
+    // A page with a change that is not committed is somebody's at work: OKFy writes no such page.
+    const still = new Set([...leave, ...coordinator.changedFacts()]);
+    const { writes, added, known, removed, unusable, placed } = writeFacts(given, there, facts.timeZone, { still,
+      taken: (id) => still.has(id) || lstatSync(join(root, `${id}.md`), { throwIfNoEntry: false }) !== undefined });
     factsPlaced = placed;
+    factsText = new Map(writes.map(({ id, content }) => [id, content]));
     const closed = there.pages.filter((one) => one.closed);
     if (closed.length) console.warn(`[bundle-memory] pages of facts that take no change: ${closed.slice(0, 5).map((one) => `${one.id} (${one.closed})`).join(', ')}${closed.length > 5 ? ` and ${closed.length - 5} more` : ''}`);
     console.log(`[bundle-memory] facts: ${added} added, ${known} known already, ${removed} removed, ${unusable} left out; ${writes.length} pages`);
@@ -5303,11 +5313,14 @@ async function runReadBeforeWriteReview(params: {
     /** Pages of facts that stand at another version than Git's, as while a person edits one: the rows go beside them. */
     const leaveFacts = new Set<string>();
     let factsAgain = true;
+    let factsLeftOut = 0;
     for (;;) {
       const refusal: { value?: ZeroEffectWriteRefusal } = {};
       const applied = await executePlan(plan?.updates ?? [], refusal, page, plan?.deletes ?? [], plan?.moves ?? [], plan?.folded ?? [], step.given, leaveFacts);
       if (applied.ok || applied.writeOutcome !== undefined) return applied;
-      const ofFacts = step.given && refusal.value && coordinator.isFactsPage(refusal.value.conceptId) && !refusal.value.timelineLanded ? refusal.value : undefined;
+      const ofFacts = step.given && refusal.value && coordinator.isFactsPage(refusal.value.conceptId) ? refusal.value : undefined;
+      // The row of this reply that the store named the line of: it alone is at fault, whatever page it went to.
+      const atFault = ofFacts && refusedForItsText(ofFacts) ? factAtFault(ofFacts) : undefined;
       if (ofFacts && refusedForItsText(ofFacts) && ofFacts.conceptId === FACTS_NAMES_PAGE) {
         console.warn(`[bundle-memory] the memory store refused the names of facts (${okfyRefusalDetail(ofFacts.okfyCode)}); the rest is written without them`);
         step.given = { ...step.given!, names: [] };
@@ -5316,7 +5329,7 @@ async function runReadBeforeWriteReview(params: {
       }
       // A page that was there already: what is wrong with it may be a person's, and its rows may go beside it. Where they are
       // at fault themselves, the store says so of the new page.
-      const standing = ofFacts !== undefined && !ofFacts.wholePlan && ofFacts.baseSha256 !== 'absent' && !leaveFacts.has(ofFacts.conceptId);
+      const standing = ofFacts !== undefined && !atFault && !ofFacts.wholePlan && ofFacts.baseSha256 !== 'absent' && !leaveFacts.has(ofFacts.conceptId);
       if (standing && refusedForItsText(ofFacts)) {
         console.warn(`[bundle-memory] the memory store takes no change of ${ofFacts.conceptId} (${okfyRefusalDetail(ofFacts.okfyCode)}): the rows go beside it`);
         leaveFacts.add(ofFacts.conceptId);
@@ -5348,9 +5361,11 @@ async function runReadBeforeWriteReview(params: {
         continue;
       }
       if (ofFacts && refusedForItsText(ofFacts)) {
-        // The store does not take the words of a row: the rest of the decision is written without the facts of that page.
-        console.warn(`[bundle-memory] the memory store refused the facts for ${ofFacts.conceptId} (${okfyRefusalDetail(ofFacts.okfyCode)}); the rest is written without them`);
-        const facts = step.given!.facts.filter((row) => factsPlaced.get(row) !== ofFacts.conceptId);
+        // The store does not take the words of a row: the rest of the decision is written without it, or, where nothing says
+        // which row it is, without the facts of that page.
+        console.warn(`[bundle-memory] the memory store refused ${atFault ? 'a fact' : 'the facts'} for ${ofFacts.conceptId} (${okfyRefusalDetail(ofFacts.okfyCode)}); the rest is written without ${atFault ? 'it' : 'them'}`);
+        const alone = atFault && ++factsLeftOut <= MAX_FACTS_LEFT ? atFault : undefined;
+        const facts = step.given!.facts.filter((row) => (alone ? row !== alone : factsPlaced.get(row) !== ofFacts.conceptId));
         if (facts.length < step.given!.facts.length) step.given = { ...step.given!, facts };
         else delete step.given;
         continue;
