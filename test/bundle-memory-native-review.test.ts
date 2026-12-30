@@ -8387,7 +8387,7 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
       }
       expect(() => resolve({ ...base, v1EarlyStartPercent: 50, v1EarlyIdleMs: 3_600_000 })).toThrow('v1EarlyIdleMs must be below cacheTtlMs');
       expect(() => resolve({ v1Window: true, v1AutoStart: true, v1EarlyStartPercent: 50, v1EarlyIdleMs: 60_000 }))
-        .toThrow('bundle-memory nativeReview.v1EarlyStartPercent requires cacheTtlMs and cacheTtlMarginMs');
+        .toThrow('bundle-memory nativeReview.v1EarlyIdleMs requires cacheTtlMs and cacheTtlMarginMs');
       expect(() => resolve({ v1Window: true, v1CarryTurnsPercent: 10 }))
         .toThrow('bundle-memory nativeReview.v1CarryTurnsPercent requires v1AutoStart: true');
       // No other spelling is accepted.
