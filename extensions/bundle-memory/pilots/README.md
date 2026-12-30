@@ -125,7 +125,7 @@ of that point, and what later Reviews wrote is not in its searches either:
 
 - A new branch of the conversation gets the memory as it was before the first Review that read a row the
   branch does not have, on a Git branch of its own (`memory-<the branch's name>`). A Review is known by the
-  rows in its commit (`Okfy-Span`, before rc.8 `Okfy-Review-Seq`; a write that names none, and the tidying step of an
+  rows in its commit (`Okfy-Span`, before rc.7 `Okfy-Review-Seq`; a write that names none, and the tidying step of an
   Idle Review, by when it was made), and only one that this conversation published counts. A Review that read past the message stays behind whole, and its rows that the branch
   has are reviewed again. A person's commit before that point stays in; a later one stays behind.
 - Where nothing would stay behind, no file is touched. The conversation in use goes on on the Git branch that
@@ -158,7 +158,7 @@ A person who checks out another Git branch by hand moves the memory of the conve
 Where the folder was put back from a copy without the branch, the point is worked out again from what is there.
 Branches of the conversation from before this version go on from the memory they had together at the update.
 
-A backup has to push the `memory-` branches beside `main`; the schedule of `kitchen remote` does from rc.8 on. `git branch` in the folder shows them.
+A backup has to push the `memory-` branches beside `main`; the schedule of `kitchen remote` does from rc.7 on. `git branch` in the folder shows them.
 
 ## Owner edit of DNA or core (explicit adoption)
 

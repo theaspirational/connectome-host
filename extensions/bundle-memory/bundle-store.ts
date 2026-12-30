@@ -636,7 +636,7 @@ export class BundleStore {
   /**
    * What the history reachable from HEAD (all of it, side branches included) says of the Reviews of one gap. A commit
    * is the gap's where OKFy's subject names it (`memory(gap #N):`, where the gap has a number) or its rows
-   * (`Okfy-Span` of a Review's own commit, `Okfy-Review-Seq` before rc.8; both are meant below) overlap the gap's stretch.
+   * (`Okfy-Span` of a Review's own commit, `Okfy-Review-Seq` before rc.7; both are meant below) overlap the gap's stretch.
    *  - `wrote`: a commit of the gap changed a path other than notes/timeline/, log.md and the receipt ledger;
    *  - `unproven`: the history is not whole (shallow, grafted) or carries a mark that cannot be read;
    *  - `ahead`: both a rollback signal (a commit's `Okfy-Review-Seq` ends after `knownThrough`, the last sequence of

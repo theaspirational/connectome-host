@@ -6,7 +6,7 @@
  * that it can no longer see. Here the memory goes along:
  *
  *  - A new branch of the conversation gets the memory as it was before the first Review that read a row which the new branch
- *    does not have (`forkPoint`). The rows a Review read are in its commit (`Okfy-Span`; `Okfy-Review-Seq` before rc.8), and two
+ *    does not have (`forkPoint`). The rows a Review read are in its commit (`Okfy-Span`; `Okfy-Review-Seq` before rc.7), and two
  *    branches number the rows they share alike (`partAt`). Only a write that this conversation published counts, since a memory
  *    that was taken over has the numbers of another one; it is known by its `Okfy-Operation`, which a rewrite of the history
  *    keeps. A person's commit before that point stays in, a later one does not.
