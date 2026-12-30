@@ -41,7 +41,8 @@ const gitEnv = () => ({ PATH: '/usr/bin:/bin', HOME: root, LANG: 'C.UTF-8', PYTH
   GIT_AUTHOR_NAME: 'Fixture', GIT_AUTHOR_EMAIL: 'fixture@example.invalid', GIT_COMMITTER_NAME: 'Fixture', GIT_COMMITTER_EMAIL: 'fixture@example.invalid' });
 export const git = (args: string[], input?: string) => execFileSync('git', ['-C', bundle, ...args], { encoding: 'utf8', input,
   env: gitEnv(), stdio: ['pipe', 'pipe', 'pipe'] }).trim();
-export const commits = () => Number(git(['rev-list', '--count', 'main']));
+/** Over all branches: a fork of the conversation puts the memory on one of its own. */
+export const commits = () => Number(git(['rev-list', '--count', '--branches']));
 
 /** Outlives a Host start, as the bundle and OKFy's lock do. */
 export const okfy = {

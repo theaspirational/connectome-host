@@ -42,6 +42,11 @@ def text(*args, **kw):
     return git(*args, **kw).decode().strip()
 
 
+def branch():
+    """The branch that is checked out, as OKFy takes it: a fork of the conversation puts the memory on one of its own."""
+    return text("symbolic-ref", "HEAD")
+
+
 def sha(data):
     return hashlib.sha256(data).hexdigest()
 
@@ -112,7 +117,8 @@ def live():
 
 class Plan:
     def __init__(self, ident):
-        self.id, self.old, self.steps = ident, text("rev-parse", "refs/heads/main"), {}
+        self.id, self.ref, self.steps = ident, branch(), {}
+        self.old = text("rev-parse", self.ref)
         self.view, self.rows, self.requests, self.first = tree(self.old), [], [], {}
         self.start = pages(self.view)
 
@@ -178,7 +184,7 @@ def refs(attempt, commit, old, outcome):
     """The epoch, and the branch with it where there is a commit, in one transaction."""
     before = text("for-each-ref", "--format=%(objectname)", EPOCH) or ZERO
     blob = text("hash-object", "-w", "--stdin", data=json.dumps({"attempt": attempt, "epoch": before, "outcome": outcome, "commit": commit}).encode())
-    lines = [f"update {EPOCH} {blob} {before}"] + ([f"update refs/heads/main {commit} {old}"] if commit else [])
+    lines = [f"update {EPOCH} {blob} {before}"] + ([f"update {branch()} {commit} {old}"] if commit else [])
     return before, blob, lambda: git("update-ref", "--stdin", data=("\n".join(lines) + "\n").encode())
 
 
@@ -211,7 +217,7 @@ def publish(a):
     if not net:
         fault(None)
         return {**answer, "effect": "no-op"}
-    if text("rev-parse", "refs/heads/main") != p.old or {k: v for k, v in live().items() if k.startswith("core/")} != {
+    if branch() != p.ref or text("rev-parse", p.ref) != p.old or {k: v for k, v in live().items() if k.startswith("core/")} != {
             f"{i}.md": b for i, b in p.start.items() if i.startswith("core/")}:
         raise Refused("E_PLAN_MOVED")
     ledger, log = p.view[LEDGER], p.view[LOG]
@@ -222,7 +228,7 @@ def publish(a):
     git("update-index", "--index-info", env=index, data="".join(
         f"100644 {text('hash-object', '-w', '--stdin', data=b)}\t{path}\n" for path, b in p.view.items()).encode())
     new = text("commit-tree", text("write-tree", env=index), "-p", p.old, "-m", f"memory: plan\n\nOkfy-Operation: {p.id}")
-    ready = {"version": 1, "plan_id": p.id, "ref": "refs/heads/main", "old": p.old, "new": new, "steps": a["steps"],
+    ready = {"version": 1, "plan_id": p.id, "ref": p.ref, "old": p.old, "new": new, "steps": a["steps"],
              "watched": {c["path"]: c["sha256"] for c in p.core()}, "request": canonical({"bases": p.first, "plan": p.requests})}
     for name, change in {"ready-old": {"old": "1" * 40}, "ready-ref": {"ref": "refs/heads/other"}, "ready-steps": {"steps": a["steps"][::-1] + ["x"]},
                          "ready-core": {"watched": {}}, "ready-request": {"request": "0" * 64}, "ready-plan": {"plan_id": ZERO},
@@ -247,7 +253,7 @@ def publish(a):
     if fault("refuse-after-ready"):
         raise Refused("E_PLAN_MOVED")
     before, epoch, move = refs(got["attempt"], new, p.old, "published")
-    intent = {"version": 2, "attempt": got["attempt"], "operation_id": p.id, "request": ready["request"], "ref": "refs/heads/main",
+    intent = {"version": 2, "attempt": got["attempt"], "operation_id": p.id, "request": ready["request"], "ref": p.ref,
               "old": p.old, "new": new, "epoch": {"old": before, "new": epoch}, "memory": {"length": len(ledger), "sha256": sha(ledger)},
               "log": {"length": len(log), "sha256": sha(log)}, "plan": canonical([got["attempt"], new]), "phase": "intent", "outcome": "unknown"}
     for name, change in {"intent-new": {"new": "2" * 40}, "intent-v1": {"version": 1}, "intent-request": {"request": "0" * 64}}.items():
@@ -293,8 +299,10 @@ def recover(intent, change=True):
         return {"phase": intent["phase"]}
     if fault("contradicts"):
         return uncertain(intent, "contradictory evidence: the epoch names this attempt with another commit")
+    if branch() != intent["ref"]:
+        return uncertain(intent, "HEAD names another branch than the intent")
     epoch = text("for-each-ref", "--format=%(objectname)", EPOCH)
-    landed = intent["new"] in text("rev-list", "--first-parent", "main").split("\n")
+    landed = intent["new"] in text("rev-list", "--first-parent", intent["ref"]).split("\n")
     if landed and epoch == (intent["epoch"]["old"] if intent["epoch"]["old"] != ZERO else ""):
         return uncertain(intent, "mixed refs: the branch has the commit, the epoch does not")
     if not landed and epoch == intent["epoch"]["new"]:
@@ -347,7 +355,7 @@ def call(name, a):
             raise Refused("E_PLAN_OPEN")
         assert a["watch"] == ["core/"]
         plan = Plan(a["plan_id"])
-        out = {"version": 1, "effect": "open", "plan_id": plan.id, "ref": "refs/heads/main", "old": plan.old, "watched": plan.core()}
+        out = {"version": 1, "effect": "open", "plan_id": plan.id, "ref": plan.ref, "old": plan.old, "watched": plan.core()}
         if fault("begin-core"):
             out["watched"] = []
         return out
