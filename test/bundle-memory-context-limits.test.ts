@@ -96,6 +96,53 @@ describe('a message that no window under the hard limit can carry', () => {
     expect(h.strategy.getV1Gaps()).toEqual([]);
   }, 60_000);
 
+  test('a turn that ends by a tool ends the pass too: the next one is held at the limit, and the Review moves the window', async () => {
+    const ender: Module = { name: 'quiet', async start() {}, async stop() {}, async onProcess() { return {}; },
+      getTools: () => [{ name: 'done', description: 'End the turn.', inputSchema: { type: 'object', properties: {} } }],
+      async handleToolCall() { return { success: true, data: 'ok', endTurn: true }; } };
+    const { h, clock } = await clockedHost({ limits: MAY, modules: [ender] });
+    await h.turn('Hello.');
+    h.scripted.ordinary.push(() => [{ type: 'tool_use', id: 'end-1', name: 'quiet--done', input: {} } as ContentBlock]);
+    h.push('HUGE: ' + prose(80_000));
+    await answered(h, clock, 'HUGE: ');
+    h.scripted.reviews.push(noChange(RECORD));
+    h.push('NEXT: ' + prose(8_000));
+    await answered(h, clock, 'NEXT: ');
+    expect(passed(h)).toHaveLength(1);
+    expect(sizes(h).at(-1)).toBeLessThan(30_000);
+  }, 60_000);
+
+  test("one that the provider refuses as too long is not let go again: the window goes on without it, as without the permission", async () => {
+    const { h, clock } = await clockedHost({ limits: MAY });
+    await h.turn('Hello.');
+    for (let i = 0; i < 4; i++) h.scripted.reviews.push(noChange(RECORD));
+    for (let i = 0; i < 8; i++) h.scripted.ordinary.push((r) => {
+      if (JSON.stringify(r.messages).length / 2.9 > 75_000) throw Object.assign(new Error('context_length_exceeded: too long'), { type: 'context_length' });
+      return [{ type: 'text', text: 'FINE' }];
+    });
+    h.push('HUGE: ' + prose(80_000));
+    for (let i = 0; i < 20; i++) { await h.tick(); clock.now += 61_000; await new Promise((r) => setTimeout(r, 5)); }
+    h.push('AGAIN: are you there?'); // Finds the window as it was, and ends it.
+    for (let i = 0; i < 12; i++) { await h.tick(); clock.now += 61_000; await new Promise((r) => setTimeout(r, 5)); }
+    h.push('NEXT: are you there?');
+    await answered(h, clock, 'NEXT: ');
+    expect(passed(h)).toHaveLength(1);
+    expect(sizes(h).at(-1)).toBeLessThan(30_000);
+  }, 60_000);
+
+  test('a second message that makes it too much for the model as well ends the pass, and a later message is answered', async () => {
+    const { h, clock } = await clockedHost({ limits: { ...MAY, providerModelLimit: 130_000 } });
+    await h.turn('Hello.');
+    for (let i = 0; i < 4; i++) h.scripted.reviews.push(noChange(RECORD));
+    h.push('HUGE: ' + prose(80_000));
+    await until(() => h.strategy.getV1PressureRecovery() !== null, 'not held');
+    h.push('SECOND: ' + prose(60_000));
+    for (let i = 0; i < 20; i++) { await h.tick(); clock.now += 61_000; await new Promise((r) => setTimeout(r, 5)); }
+    h.push('NEXT: are you there?');
+    await answered(h, clock, 'NEXT: ');
+    expect(Math.max(...sizes(h))).toBeLessThan(70_000);
+  }, 60_000);
+
   for (const [what, limits] of [
     ["that the model doesn't take either", { ...MAY, providerModelLimit: 95_000 }],
     ["whose model's limit nobody knows", { ...MAY, providerModelLimit: undefined }],

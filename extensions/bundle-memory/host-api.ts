@@ -45,6 +45,8 @@ export interface ForkedWindow {
   opening: readonly ContextEntry[];
   /** The agent's name in the rows. */
   participant: string;
+  /** What a request of the agent holds beside its messages, in tokens: the system prompt and the tools. Absent before its first one. */
+  beside?: number;
   /** The agent's context limit now, its reply included, in tokens. */
   limit: number;
   maxMessageTokens?: number;

@@ -10,6 +10,8 @@ import {
   defaultLookupReserveTokens,
   v1OrdinaryAdmissionCap,
   v1Starts,
+  v1StartsOfSoft,
+  reviewCeilingPast,
   type V1HoldInput,
   v1StartTokens,
 } from './review-room.js';
@@ -62,6 +64,8 @@ export {
   defaultLookupReserveTokens,
   v1OrdinaryAdmissionCap,
   v1Starts,
+  v1StartsOfSoft,
+  reviewCeilingPast,
   v1StartTokens,
   type V1HoldInput,
 };

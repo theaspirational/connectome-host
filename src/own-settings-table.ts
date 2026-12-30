@@ -250,7 +250,7 @@ export const OWN_SETTINGS = [
     example: 100_000,
     words: 'The size of your context, in tokens, from which a Memory Review starts beside your work, and a little earlier in a pause.' +
       ' A lower value keeps your context shorter and cheaper, and reviews more often. A higher one keeps more of it word for word.' +
-      ' It must be below the hard limit that your person set (`agent.contextHardLimit`), by enough that the Review can end before messages have to wait for it.' +
+      ' It must be below the hard limit that your person set (`agent.contextHardLimit`). One so close to it that messages would have to wait for the Review counts as a lower one.' +
       ' A fork or a subagent of yours that works long sums up its older messages from the same size.',
   },
   {
@@ -371,10 +371,21 @@ export const changesSettings = (grant: Recipe['ownSettings']): boolean =>
 
 /**
  * A setting that agent.contextSoftLimit has taken the place of, on a host whose recipe has that limit: an entry for it in the
- * resident's file still counts there, and it is not offered.
+ * resident's file from before is read as that limit (asSoftLimit), and it is not offered.
  */
-export const givesWayToSoftLimit = (setting: OwnSetting, recipe: Recipe): boolean =>
+export const givesWayToSoftLimit = (setting: Pick<OwnSetting, 'name'>, recipe: Recipe): boolean =>
   (setting.name === `${REVIEW}.v1PressureStartPercent` || setting.name === `${REVIEW}.v1EarlyStartPercent`) && AVAILABILITY.softLimit.on(recipe);
+
+export const SOFT_LIMIT = 'agent.contextSoftLimit';
+
+/**
+ * The soft limit that a resident's older entry says: the percent of its context at which a Review started. Null where the limit says
+ * nothing like it, as for the start in a pause, and undefined where the entry counts as it is.
+ */
+export function asSoftLimit(name: string, value: unknown, recipe: Recipe): number | null | undefined {
+  if (!givesWayToSoftLimit({ name } as Pick<OwnSetting, 'name'>, recipe)) return undefined;
+  return name === `${REVIEW}.v1PressureStartPercent` && typeof value === 'number' ? Math.ceil((recipe.agent.contextHardLimit! * value) / 100) : null;
+}
 
 const domainOf = (setting: OwnSetting): Domain | undefined => ('domain' in setting ? setting.domain : undefined);
 

@@ -77,8 +77,8 @@ export function strategyMessageCap(recipe: Recipe): number | undefined {
   return strategyConfig?.maxMessageTokens ?? 10000;
 }
 
-/** What a request of a fork holds beside its messages, in tokens: the memory's pack, the tools and the reply. A reader fork is made
- *  by the framework, which is asked nothing here, so this is a fixed allowance for the first two. */
+/** What a request of a fork holds beside its messages and its reply, in tokens, where the agent's own did not say: the memory's pack
+ *  and the tools. */
 const BESIDE_MESSAGES_TOKENS = 30_000;
 const DEFAULT_MAX_TOKENS = 4_096;
 
@@ -89,7 +89,7 @@ function forkStrategy(recipe: Recipe, model: string, from: ForkedWindow): Contex
     ...streamLimits({
       ...limitsAt(recipe.agent, from.limit),
       reply,
-      beside: BESIDE_MESSAGES_TOKENS + reply,
+      beside: (from.beside ?? BESIDE_MESSAGES_TOKENS) + reply,
       ...(window !== undefined ? { window } : {}),
     }),
     compressionModel: model,

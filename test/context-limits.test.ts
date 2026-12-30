@@ -6,7 +6,7 @@
 import { describe, expect, test } from 'bun:test';
 import { bundleMemoryStartFault } from './bundle-memory-host.js';
 import { contextLimitsOf, pastHardLimit, softLimitUnder } from '../extensions/bundle-memory/context-limits.js';
-import { v1OrdinaryAdmissionCap, v1Starts } from '../extensions/bundle-memory/review-room.js';
+import { DEFAULT_READ_BEFORE_WRITE_LIMITS, defaultLookupReserveTokens, reviewCeilingPast, v1OrdinaryAdmissionCap, v1Starts, v1StartsOfSoft } from '../extensions/bundle-memory/review-room.js';
 import { limitsAt } from '../src/context-limits.js';
 import { checkRecipe, validateRecipe } from '../src/recipe-schema.js';
 
@@ -24,14 +24,13 @@ function figures(agent: Record<string, unknown>, nativeReview: Record<string, un
   if (fault !== undefined) throw new Error(fault);
   const limits = contextLimitsOf(read.agent as never);
   const hard = read.agent.contextBudgetTokens as number;
-  const past = (nativeReview.reviewCeilingTokens as number | undefined) ?? pastHardLimit(limits, hard);
+  const reserves = { configuredLimitTokens: hard, maxTokens: read.agent.maxTokens!, suffixReserveTokens: 2_048, lookupReserveTokens: defaultLookupReserveTokens(DEFAULT_READ_BEFORE_WRITE_LIMITS) };
+  const ceiling = (nativeReview.reviewCeilingTokens as number | undefined) ?? reviewCeilingPast(limits, reserves);
+  const hold = v1OrdinaryAdmissionCap({ ...reserves, ...(ceiling !== undefined ? { reviewCeilingTokens: ceiling } : {}) });
   return {
-    ...v1Starts({ limitTokens: hard, ...(limits ? { soft: softLimitUnder(limits, hard) } : {}),
-      ...(nativeReview.v1PressureStartPercent !== undefined ? { pressurePercent: nativeReview.v1PressureStartPercent as number } : {}),
-      ...(nativeReview.v1EarlyStartPercent !== undefined ? { earlyPercent: nativeReview.v1EarlyStartPercent as number } : {}) }),
-    hold: v1OrdinaryAdmissionCap({ configuredLimitTokens: hard, maxTokens: read.agent.maxTokens!, suffixReserveTokens: 2_048, lookupReserveTokens: 8_192,
-      ...(past !== null ? { reviewCeilingTokens: past } : {}) }),
-    hard, past, stream: read.agent.maxStreamTokens,
+    ...(limits ? v1StartsOfSoft(softLimitUnder(limits, hard), hold)
+      : v1Starts({ limitTokens: hard, pressurePercent: nativeReview.v1PressureStartPercent as number, earlyPercent: nativeReview.v1EarlyStartPercent as number })),
+    hold, hard, ceiling: ceiling ?? hard, stream: read.agent.maxStreamTokens,
   };
 }
 const refusal = (agent: Record<string, unknown>) => {
@@ -39,21 +38,21 @@ const refusal = (agent: Record<string, unknown>) => {
 };
 
 describe('every figure from two limits', () => {
-  test('the figures of an agent from before them come out the same: 60% and 100% of its context, with the permission', () => {
+  test('the figures of an agent from before them come out the same, but for the size at which a message waits: a Review folds under the hard limit now', () => {
     const old = figures({ contextBudgetTokens: 160_000, maxStreamTokens: 150_000 }, { ...REVIEW, v1EarlyStartPercent: 50, v1PressureStartPercent: 60, reviewCeilingTokens: 1_000_000 });
-    expect(old).toEqual({ background: 96_000, pause: 80_000, hold: 135_616, hard: 160_000, past: 1_000_000, stream: 150_000 });
-    expect(figures({ contextSoftLimit: 96_000, contextHardLimit: 160_000, providerModelLimit: 1_000_000, mayPassHardLimit: true })).toEqual(old);
+    expect(old).toEqual({ background: 96_000, pause: 80_000, hold: 135_616, hard: 160_000, ceiling: 1_000_000, stream: 150_000 });
+    expect(figures({ contextSoftLimit: 96_000, contextHardLimit: 160_000, providerModelLimit: 1_000_000, mayPassHardLimit: true })).toEqual({ ...old, hold: 118_544, ceiling: 160_000 });
   });
 
   test('those of a new agent, which may not pass its hard limit: a Review of any window it lets grow fits under the same limit', () => {
     const figuresOfNew = figures({ contextSoftLimit: 160_000, contextHardLimit: 272_000, providerModelLimit: 872_000 });
-    expect(figuresOfNew).toMatchObject({ background: 160_000, pause: 133_334, hard: 272_000, past: null, stream: 255_000 });
+    expect(figuresOfNew).toMatchObject({ background: 160_000, pause: 133_334, hard: 272_000, ceiling: 272_000, stream: 255_000 });
     expect(figuresOfNew.hold).toBeGreaterThan(220_000);
-    expect(figuresOfNew.hold + 16_384 + 2_048 + 8_192).toBeLessThanOrEqual(272_000);
+    expect(figuresOfNew.hold + 16_384 + 2_048 + 23_024).toBeLessThanOrEqual(272_000);
   });
 
   test('the soft one is 60% of the hard one where the recipe leaves it out', () => {
-    expect(figures({ contextHardLimit: 200_000 })).toMatchObject({ background: 120_000, hard: 200_000, past: null });
+    expect(figures({ contextHardLimit: 200_000 })).toMatchObject({ background: 120_000, hard: 200_000 });
   });
 
   test('a stream beside the agent goes by the same two, in proportion where the agent lives under a smaller one', () => {
@@ -73,23 +72,40 @@ describe('the limit of the model', () => {
 
   test("is the Host's own where the recipe's is higher, and none where nobody knows it", () => {
     expect(figures({ provider: 'anthropic', model: 'claude-haiku-4-5', contextHardLimit: 272_000, providerModelLimit: 1_000_000, mayPassHardLimit: true }).hard).toBe(200_000);
-    expect(figures({ model: 'some-new-model', contextHardLimit: 272_000, providerModelLimit: null, mayPassHardLimit: true })).toMatchObject({ hard: 272_000, past: null });
+    expect(figures({ model: 'some-new-model', contextHardLimit: 272_000, providerModelLimit: null, mayPassHardLimit: true })).toMatchObject({ hard: 272_000, ceiling: 272_000 });
   });
 
   test('is passed towards only with the permission', () => {
-    expect(figures({ contextHardLimit: 272_000, providerModelLimit: 872_000, mayPassHardLimit: false }).past).toBeNull();
-    expect(figures({ contextHardLimit: 272_000, providerModelLimit: 872_000, mayPassHardLimit: true }).past).toBe(872_000);
-    expect(figures({ contextHardLimit: 272_000, providerModelLimit: 272_000, mayPassHardLimit: true }).past).toBeNull();
+    const past = (model: number, mayPassHard: boolean) => pastHardLimit({ soft: 160_000, hard: 272_000, model, mayPassHard }, 272_000);
+    expect(past(872_000, false)).toBeNull();
+    expect(past(872_000, true)).toBe(872_000);
+    expect(past(272_000, true)).toBeNull();
+  });
+});
+
+describe('a soft limit too close to the hard one for a Review under it', () => {
+  test('starts the Review below the size at which a message waits for it', () => {
+    expect(figures({ contextSoftLimit: 250_000, contextHardLimit: 272_000 })).toMatchObject({ hold: 230_544, background: 192_120, pause: 160_100 });
+    // A reply longer than the gap between them.
+    expect(figures({ contextSoftLimit: 160_000, contextHardLimit: 272_000, maxTokens: 120_000 })).toMatchObject({ hold: 126_928, background: 105_773 });
+    // An older agent of 60,000, with the start at 60 % that it always had.
+    expect(figures({ contextSoftLimit: 36_000, contextHardLimit: 60_000 })).toMatchObject({ hold: 18_544, background: 15_453, ceiling: 60_000 });
+  });
+
+  test('with the permission leaves the Review the room past the hard limit that it needs, as the older ceiling did', () => {
+    const small = { contextSoftLimit: 36_000, contextHardLimit: 60_000, mayPassHardLimit: true };
+    expect(figures({ ...small, providerModelLimit: 872_000 })).toMatchObject({ background: 36_000, hold: 40_616, ceiling: 101_456 });
+    expect(figures({ ...small, model: 'some-new-model' })).toMatchObject({ background: 36_000, hold: 40_616, ceiling: 101_456 });
+    expect(figures({ ...small, providerModelLimit: 64_000 })).toMatchObject({ ceiling: 64_000, background: 18_786 });
   });
 });
 
 describe('what a recipe may not say', () => {
-  test('a soft limit that is not below the hard one, or too close to it for the reply and a Review', () => {
+  test('a soft limit that is not below the hard one, or the figures that follow from the two', () => {
     expect(refusal({ contextSoftLimit: 272_000, contextHardLimit: 272_000 })).toBe('Recipe agent.contextSoftLimit (272000) must be below agent.contextHardLimit (272000).');
-    expect(refusal({ contextSoftLimit: 250_000, contextHardLimit: 272_000 })).toContain('agent.contextSoftLimit: 250000 is too close to agent.contextHardLimit 272000');
-    // A reply longer than the gap between them.
-    expect(refusal({ contextSoftLimit: 160_000, contextHardLimit: 272_000, maxTokens: 120_000 })).toContain('too close to agent.contextHardLimit');
-    expect(refusal({ contextSoftLimit: 160_000, contextHardLimit: 272_000, maxTokens: 64_000 })).toBe('');
+    const beside = (figure: object) => { try { figures({ contextHardLimit: 272_000 }, { ...REVIEW, ...figure }); return ''; } catch (error) { return (error as Error).message; } };
+    expect(beside({ v1PressureStartPercent: 60 })).toContain('nativeReview.v1PressureStartPercent belongs to agent.contextBudgetTokens. Beside agent.contextSoftLimit leave it out');
+    expect(beside({ reviewCeilingTokens: 1_000_000 })).toContain('Beside agent.contextHardLimit leave it out');
   });
 
   test('a hard limit with no room for a conversation, a soft one or the permission alone, both names of the hard one', () => {

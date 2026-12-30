@@ -668,12 +668,14 @@ describe('what a start does with the file', () => {
     expect(said).not.toContain('v1EarlyStartPercent');
     const with_ = (own: object) => startOwnSettings(op, dataDir({ own }), memoryChecks).check;
     expect(with_({ 'agent.contextSoftLimit': 100_000 }).recipe.agent).toMatchObject({ contextSoftLimit: 100_000, contextHardLimit: 272_000, contextBudgetTokens: 272_000 });
-    expect(with_({ 'agent.contextSoftLimit': 250_000 }).entries[0]!.notUsed).toMatchObject({ kind: 'check', fault: expect.stringContaining('too close to agent.contextHardLimit 272000') });
+    expect(with_({ 'agent.contextSoftLimit': 250_000 }).entries[0]!.notUsed).toBeNull(); // Counts as the highest that leaves a Review its room.
     expect(with_({ 'agent.contextSoftLimit': 300_000 }).entries[0]!.notUsed).toMatchObject({ kind: 'check', fault: expect.stringContaining('must be below agent.contextHardLimit') });
-    // One that the resident set before its recipe named the limits still counts, is shown, and can be reset.
+    // One that the resident set before its recipe named the limits is read as the soft one, is shown, and can be reset.
     const older = { [`${REVIEW}.v1PressureStartPercent`]: 40 };
-    expect(with_(older).entries).toMatchObject([{ notUsed: null }]);
-    expect(answer(op, dataDir({ own: older }))).toContain('v1PressureStartPercent: 40');
+    expect(with_(older)).toMatchObject({ entries: [{ notUsed: null }], recipe: { agent: { contextSoftLimit: 108_800 } } });
+    expect(with_({ ...older, 'agent.contextSoftLimit': 100_000 })).toMatchObject({ entries: [{ notUsed: { kind: 'check' } }, { notUsed: null }], recipe: { agent: { contextSoftLimit: 100_000 } } });
+    expect(with_({ [`${REVIEW}.v1EarlyStartPercent`]: 30 }).entries).toMatchObject([{ notUsed: { fault: expect.stringContaining('has taken the place of') } }]);
+    expect(answer(op, dataDir({ own: older }))).toContain('v1PressureStartPercent: 40, from your file, and read as agent.contextSoftLimit');
   });
 
   test('two starts of a Review that pass only together are both in force, in either order', () => {

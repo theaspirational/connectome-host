@@ -305,6 +305,8 @@ export class BundleMemoryCoordinator {
   reviewRetry: MembraneConfig['retry'];
   /** The recipe's soft and hard limit (set at tool isolation), or null where it names none. */
   contextLimits: ContextLimits | null = null;
+  /** The strategy's: a turn of the agent has ended, here because the provider refused its request as too long (`tooLong`). */
+  onTurnEnded: ((tooLong: boolean) => void) | null = null;
   /** The recipe's agent.contextBudgetTokens (set at tool isolation), for the first start, which has no framework yet to ask. */
   recipeContextTokens?: number;
   /** The recipe's agent.maxTokens (set at tool isolation), for the same start. */
@@ -601,8 +603,15 @@ export class BundleMemoryCoordinator {
     }
   }
 
+  /** How far the agent's own budget, set before its person set a lower hard limit, is over that limit: until it is given up nothing counts it. */
+  private overHardLimit(): number {
+    const live = this.runtimeHooks.getConfiguredContextLimitTokens?.() ?? null;
+    return this.contextLimits === null || live === null ? 0 : Math.max(0, live - this.contextLimits.hard);
+  }
+
   getUsableBudgetTokens(): number | null {
-    return this.runtimeHooks.getUsableBudgetTokens?.() ?? null;
+    const usable = this.runtimeHooks.getUsableBudgetTokens?.() ?? null;
+    return usable === null ? null : Math.max(0, usable - this.overHardLimit());
   }
 
   getOwnContextBudgetTokens(): number | null {
@@ -615,7 +624,7 @@ export class BundleMemoryCoordinator {
 
   getConfiguredContextLimitTokens(): number | null {
     const value = this.runtimeHooks.getConfiguredContextLimitTokens?.() ?? null;
-    return typeof value === 'number' && Number.isSafeInteger(value) && value > 0 ? value : null;
+    return typeof value === 'number' && Number.isSafeInteger(value) && value > 0 ? value - this.overHardLimit() : null;
   }
 
   /** Null when no shared private main-round opener is bound (no framework yet, or an AF without the seam). */

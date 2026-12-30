@@ -199,11 +199,12 @@ sizing guidance on long-lived agents and
 [`docs/AGENT-MEMORY-GUIDE.md`](docs/AGENT-MEMORY-GUIDE.md) for how it works.
 
 **The context in two numbers.** With the `bundle-memory` strategy a recipe sizes the agent's context
-with `agent.contextSoftLimit` and `agent.contextHardLimit`, in tokens, for example 100000 and 272000:
+with `agent.contextSoftLimit` and `agent.contextHardLimit`, in tokens, for example 160000 and 272000:
 
 - **The soft limit** is where the agent begins to make room. A Memory Review starts beside its work, or at five
   sixths of the limit in a pause, and a fork or a subagent that works long sums up its older messages.
-  Without it, it is 60% of the hard limit.
+  Without it, it is 60% of the hard limit. One so close to the hard limit that a message would have to wait for
+  the Review counts as a lower one, and the log says so.
 - **The hard limit** is what no request goes past, its reply included. It takes the place of
   `agent.contextBudgetTokens`, so set one of the two.
 - **`agent.providerModelLimit`** is what the provider takes for the model. Kitchen fills it in. A hard limit over it
@@ -212,7 +213,9 @@ with `agent.contextSoftLimit` and `agent.contextHardLimit`, in tokens, for examp
 - **`agent.mayPassHardLimit: true`** lets a request go past the hard limit, up to the model's, where the agent
   would otherwise stop or a Review could not be finished: a message or a chain of tool calls that no window under
   the limit can carry, or a stretch that no summary brings under it. Without it, or where the model's limit is not
-  known, nothing goes past the hard limit.
+  known, nothing goes past the hard limit. Under a small hard limit, of about 100000 or less, a Review of a full
+  window needs more than that limit to be finished at all, so there every Review may go past it by what it holds
+  free for itself, about 45000.
 
 Every other figure follows from these. A recipe with `contextBudgetTokens` and the percents of `nativeReview` works as before.
 

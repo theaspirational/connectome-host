@@ -11,7 +11,7 @@
  * maximum (a local operator bound).
  */
 
-import { pauseStart } from './context-limits.js';
+import { pauseStart, softLimitUnder, type ContextLimits } from './context-limits.js';
 
 /** Read-Before-Write caps when the recipe leaves them out. */
 export const DEFAULT_READ_BEFORE_WRITE_LIMITS = {
@@ -74,12 +74,10 @@ export function v1StartTokens(configuredLimitTokens: number, percent: number): n
 
 /**
  * Where a Review starts by itself under a configured limit, in tokens of the assembled ordinary request: in the background, and
- * earlier in a pause. A percent of the recipe's nativeReview is taken as it is; without one the soft limit in force (`soft`), and
- * without that the default percent, says where the background start lies, and the start in a pause follows from it.
+ * earlier in a pause. This is the rule of a recipe with contextBudgetTokens: by the percents of its nativeReview, or their default.
  */
-export function v1Starts(of: { limitTokens: number; soft?: number; pressurePercent?: number; earlyPercent?: number }): { background: number; pause: number } {
-  const background = of.pressurePercent === undefined && of.soft !== undefined ? of.soft
-    : v1StartTokens(of.limitTokens, of.pressurePercent ?? DEFAULT_V1_PRESSURE_START_PERCENT);
+export function v1Starts(of: { limitTokens: number; pressurePercent?: number; earlyPercent?: number }): { background: number; pause: number } {
+  const background = v1StartTokens(of.limitTokens, of.pressurePercent ?? DEFAULT_V1_PRESSURE_START_PERCENT);
   return { background, pause: of.earlyPercent === undefined ? pauseStart(background) : v1StartTokens(of.limitTokens, of.earlyPercent) };
 }
 
@@ -91,7 +89,7 @@ export interface V1HoldInput {
   suffixReserveTokens: number;
   lookupReserveTokens: number;
   outputReserveTokens?: number;
-  /** nativeReview.reviewCeilingTokens, or, without one, how far a Review may go past the hard limit (pastHardLimit). */
+  /** nativeReview.reviewCeilingTokens, or, in a recipe with the two limits, reviewCeilingPast. */
   reviewCeilingTokens?: number;
 }
 
@@ -109,6 +107,24 @@ export function v1OrdinaryAdmissionCap(input: V1HoldInput): number {
   const reviewRoom = Math.max(input.reviewCeilingTokens ?? 0, configuredLimitTokens) - input.suffixReserveTokens -
     input.lookupReserveTokens - effectiveNativeOutputReserveTokens(input.outputReserveTokens, maxTokens);
   return Math.min(configuredLimitTokens - maxTokens - margin, reviewRoom);
+}
+
+/** The same for a recipe with the two limits: at the soft one. One that leaves no room below `hold`, where a message waits for a Review, is taken as five sixths of that. */
+export function v1StartsOfSoft(soft: number, hold: number): { background: number; pause: number } {
+  const background = soft < hold ? soft : Math.max(1, Math.floor((hold * 5) / 6));
+  return { background, pause: pauseStart(background) };
+}
+
+/**
+ * In a recipe with the two limits a Review works under the hard one. Under a small hard limit that leaves it no room at the size at
+ * which it starts, so it could never be finished: where the person allowed it, its ceiling is then the limit and the reserves it
+ * holds, as far as the model takes that. Undefined where the hard limit is the ceiling.
+ */
+export function reviewCeilingPast(limits: ContextLimits | null, of: Omit<V1HoldInput, 'reviewCeilingTokens'>): number | undefined {
+  if (!limits?.mayPassHard || softLimitUnder(limits, of.configuredLimitTokens) < v1OrdinaryAdmissionCap(of)) return undefined;
+  const ceiling = Math.min(limits.model ?? Infinity, of.configuredLimitTokens + of.suffixReserveTokens + of.lookupReserveTokens +
+    effectiveNativeOutputReserveTokens(of.outputReserveTokens, of.maxTokens));
+  return ceiling > of.configuredLimitTokens ? ceiling : undefined;
 }
 
 export interface V1ReviewRoomFigures {

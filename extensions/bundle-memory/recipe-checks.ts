@@ -8,10 +8,10 @@
  */
 
 import type { RecipeValidatorContext } from './host-api.js';
-import { contextLimitsOf, pastHardLimit, softLimitUnder, type ContextLimits } from './context-limits.js';
+import { contextLimitsOf, type ContextLimits } from './context-limits.js';
 import {
   DEFAULT_NATIVE_SUFFIX_RESERVE_TOKENS, DEFAULT_READ_BEFORE_WRITE_LIMITS, DEFAULT_V1_PRESSURE_START_PERCENT, defaultLookupReserveTokens,
-  v1OrdinaryAdmissionCap, v1ReviewRoom, v1StartTokens, type V1HoldInput,
+  reviewCeilingPast, v1OrdinaryAdmissionCap, v1ReviewRoom, v1StartTokens, type V1HoldInput,
 } from './review-room.js';
 
 /**
@@ -84,8 +84,7 @@ const plainTokenFigure = (value: unknown): value is number =>
  *   Host default), as the strategy computes it;
  * - lookup: nativeReview.lookupReserveTokens, else one search and one page read at the Read-Before-Write caps
  *   (defaultLookupReserveTokens);
- * - ceiling: nativeReview.reviewCeilingTokens, else the model's limit where a Review may go past the hard one, else
- *   contextBudgetTokens.
+ * - ceiling: nativeReview.reviewCeilingTokens, or, in a recipe with the two limits, reviewCeilingPast; else contextBudgetTokens.
  *
  * Null where v1AutoStart is off, the recipe sets no contextBudgetTokens, or a figure is unreadable (the extension's own
  * refusal): legacy and other recipes are unaffected.
@@ -99,7 +98,7 @@ function holdFigures({ budget, maxTokens, config, limits }: RoomFigures):
     value === undefined ? undefined : plainTokenFigure(value) ? value : null;
   const suffix = optional(native.suffixReserveTokens);
   const output = optional(native.outputReserveTokens);
-  const ceiling = native.reviewCeilingTokens === undefined ? pastHardLimit(limits ?? null, budget) ?? undefined : optional(native.reviewCeilingTokens);
+  const ceiling = optional(native.reviewCeilingTokens);
   // lookupReserveTokens may be 0.
   const lookupRaw = native.lookupReserveTokens;
   const lookupSet = typeof lookupRaw === 'number' && Number.isSafeInteger(lookupRaw) && lookupRaw >= 0;
@@ -117,14 +116,15 @@ function holdFigures({ budget, maxTokens, config, limits }: RoomFigures):
     }
     lookup = defaultLookupReserveTokens(caps as { maxQueryTokens: number; maxShowChars: number });
   }
-  return { native, lookupDerived: !lookupSet, input: {
+  const input = {
     configuredLimitTokens: budget,
     maxTokens,
     suffixReserveTokens: suffix ?? DEFAULT_NATIVE_SUFFIX_RESERVE_TOKENS,
     lookupReserveTokens: lookup,
     ...(output !== undefined ? { outputReserveTokens: output } : {}),
-    ...(ceiling !== undefined ? { reviewCeilingTokens: ceiling } : {}),
-  } };
+  };
+  const reviewCeilingTokens = ceiling ?? reviewCeilingPast(limits ?? null, input);
+  return { native, lookupDerived: !lookupSet, input: { ...input, ...(reviewCeilingTokens !== undefined ? { reviewCeilingTokens } : {}) } };
 }
 
 /**
@@ -144,23 +144,25 @@ export function refuseV1StartsOverHold(figures: RoomFigures): void {
   if (hold <= 0) {
     throw new Error(`Recipe bundle-memory nativeReview.v1AutoStart: there is no room for a conversation: ${of}. Raise ${named ? 'contextHardLimit' : 'contextBudgetTokens'} or lower maxTokens.`);
   }
-  if (named && native.v1Snapshot === true && native.v1PressureStartPercent === undefined) {
-    const soft = softLimitUnder(figures.limits!, input.configuredLimitTokens);
-    if (soft >= hold) {
-      throw new Error(`Recipe agent.contextSoftLimit: ${soft} is too close to agent.contextHardLimit ${input.configuredLimitTokens}: ${of}, ` +
-        `and a Memory Review has to begin before that. Set it below ${hold}, or raise contextHardLimit.`);
-    }
-  }
+  if (named) return; // A soft limit too close to that is lowered (v1StartsOfSoft).
   const starts: Array<[string, unknown]> = [
     ['v1EarlyStartPercent', native.v1EarlyStartPercent],
-    ...(native.v1Snapshot === true && !(named && native.v1PressureStartPercent === undefined) ? [['v1PressureStartPercent', native.v1PressureStartPercent ?? DEFAULT_V1_PRESSURE_START_PERCENT] as [string, unknown]] : []),
+    ...(native.v1Snapshot === true ? [['v1PressureStartPercent', native.v1PressureStartPercent ?? DEFAULT_V1_PRESSURE_START_PERCENT] as [string, unknown]] : []),
   ];
   for (const [key, percent] of starts) {
     if (!plainTokenFigure(percent) || percent > 99) continue;
     const start = v1StartTokens(input.configuredLimitTokens, percent);
     if (start < hold) continue;
     throw new Error(`Recipe bundle-memory nativeReview.${key}: ${percent}%${native[key] === undefined ? ' (the default)' : ''} of the conversation, ` +
-      `${start} tokens, is not below the hold: ${of}. Lower ${key} or maxTokens, or raise ${named ? 'contextHardLimit' : 'contextBudgetTokens'}.`);
+      `${start} tokens, is not below the hold: ${of}. Lower ${key} or maxTokens, or raise contextBudgetTokens.`);
+  }
+}
+
+/** The figures that follow from the two limits have no second place in a recipe that names them. */
+export function refuseFiguresBesideLimits(limits: ContextLimits | null, config: Record<string, unknown>): void {
+  const native = (limits === null ? undefined : config?.nativeReview) as Record<string, unknown> | undefined;
+  for (const [key, limit] of [['v1PressureStartPercent', 'contextSoftLimit'], ['v1EarlyStartPercent', 'contextSoftLimit'], ['reviewCeilingTokens', 'contextHardLimit']] as const) {
+    if (native?.[key] !== undefined) throw new Error(`Recipe bundle-memory nativeReview.${key} belongs to agent.contextBudgetTokens. Beside agent.${limit} leave it out: it follows from that.`);
   }
 }
 
@@ -205,6 +207,7 @@ export function bundleMemoryRecipeFault(ctx: RecipeValidatorContext): string | u
   try {
     refuseGuidanceEnvReferences(ctx.writtenConfig);
     const room = { budget: ctx.recipe.agent.contextBudgetTokens, maxTokens: ctx.maxTokens, config: ctx.config, limits: contextLimitsOf(ctx.recipe.agent) };
+    refuseFiguresBesideLimits(room.limits, ctx.config);
     refuseV1StartsOverHold(room);
     refuseV1ReviewRoomOverCeiling(room);
     refusePilotItinerary(ctx.config);

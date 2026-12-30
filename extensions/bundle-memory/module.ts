@@ -344,7 +344,11 @@ export class BundleMemoryModule implements Module {
       this.endTraces?.();
       this.endTraces = framework.onTrace?.((event) => {
         const { type, agentName, errorType } = event as { type: string; agentName?: string; errorType?: string };
-        if (type !== 'inference:exhausted' || errorType !== 'context_length' || agentName !== this.coordinator.getAgentName()) return;
+        if (agentName !== this.coordinator.getAgentName()) return;
+        const tooLong = type === 'inference:exhausted' && errorType === 'context_length';
+        if (type === 'inference:exhausted' || type === 'inference:completed' || type === 'inference:turn_ended' ||
+          type === 'inference:aborted') this.coordinator.onTurnEnded?.(tooLong);
+        if (!tooLong) return;
         this.requestTooLong = true;
         this.askBudgetEvent();
       });

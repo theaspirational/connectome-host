@@ -91,7 +91,7 @@ export type NativeCeiling =
       /** True when a maximum above the configured limit is in effect: the recipe's, or what agent.mayPassHardLimit gives this pass. */
       overrideActive: boolean;
       /** agent.mayPassHardLimit: the model's limit. A round that nothing makes fit the ceiling may still be sent up to it. */
-      pastTokens?: number;
+      pastTokens?: number | undefined;
     }
   | {
       ok: false;
@@ -129,7 +129,7 @@ export function resolveNativeCeiling(
     ceilingTokens: override ?? configuredLimitTokens,
     configuredLimitTokens,
     overrideActive: override !== undefined && override > configuredLimitTokens,
-    ...(override === undefined && pastTokens !== null ? { pastTokens } : {}),
+    ...(pastTokens !== null ? { pastTokens } : {}),
   };
 }
 

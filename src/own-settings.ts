@@ -13,7 +13,7 @@ import { settingsRoute } from './modules/unknown-tool.js';
 import { PRIVATE_DIR_MODE } from './update/data-swap.js';
 import {
   AVAILABILITY, OWN_SETTING_NAMES, OWN_SETTINGS, OWN_SETTINGS_FILE, OWN_SETTINGS_MAX_BYTES, OWN_SETTINGS_MOUNT,
-  OWN_SETTINGS_SET_ASIDE, OWN_SETTINGS_TOOL, WRITE_TOOL, changesSettings, domainTakes, givesWayToSoftLimit, insideDomain, movesWith, ownSettingsDir, ownSettingsWarnings,
+  OWN_SETTINGS_SET_ASIDE, OWN_SETTINGS_TOOL, WRITE_TOOL, SOFT_LIMIT, asSoftLimit, changesSettings, domainTakes, givesWayToSoftLimit, insideDomain, movesWith, ownSettingsDir, ownSettingsWarnings,
   type OwnSetting, type OwnSettingName,
 } from './own-settings-table.js';
 
@@ -256,7 +256,13 @@ function applyEntries(operator: OperatorRecipe, written: ReadonlyArray<readonly 
     applied = false;
     for (const at of open) {
       const { name, value } = entries[at]!;
-      const places = [[name, value] as const, ...movesWith(name, value, operator.recipe)];
+      const soft = asSoftLimit(name, value, operator.recipe);
+      if (soft === null || (soft !== undefined && entries.some((entry) => entry.name === SOFT_LIMIT))) {
+        entries[at] = { name, value, notUsed: { kind: 'check', fault: `${SOFT_LIMIT} has taken the place of ${name}, and says when a Memory Review starts, in a pause too.` } };
+        open.delete(at);
+        continue;
+      }
+      const places = [soft === undefined ? [name, value] as const : [SOFT_LIMIT, soft] as const, ...movesWith(name, value, operator.recipe)];
       const withEntry = (document: unknown) => places.reduce<unknown>((into, [place, its]) => placed(into, place.split('.'), its), document);
       const nextOrigin: RecipeOrigin = origin.kind === 'authored' ? { kind: 'authored', document: withEntry(origin.document) } : origin;
       const checked = checkRecipe(withEntry(current), nextOrigin);
@@ -732,6 +738,8 @@ export function ownSettingsAnswer(input: {
     const available = isAvailable(setting, operator.recipe);
     const inForce = valueAt(start.recipe, setting.name);
     const now = !available ? `not available on this host: the host uses a resident's value for it only ${AVAILABILITY[setting.available].when}`
+      : givesWayToSoftLimit(setting, operator.recipe)
+        ? `${brief(start.entries.find((entry) => entry.name === setting.name)?.value)}, from your file, and read as ${SOFT_LIMIT}, which has taken its place`
       : fromFile(setting.name)
         ? `${brief(inForce)}, from your file, and ${recipeOwn(operator, setting.name)}`
       : inForce !== undefined ? `${recipeValueShown(operator, setting.name)}, from the recipe`
