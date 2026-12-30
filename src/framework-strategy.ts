@@ -11,7 +11,7 @@ import { resolveProvider, type Recipe, type RecipeKvUnifiedConfig, type RecipeSt
 import { anthropicCacheReadMultiplier, openaiCacheMultipliers } from './call-pricing.js';
 import { resolvePromptCaching } from './framework-agent-config.js';
 import { getDefaultModelLimits } from './model-limits.js';
-import { StreamCompaction, streamRoom, type StreamRoom } from './strategies/stream-compaction.js';
+import { StreamCompaction, streamLimits } from './strategies/stream-compaction.js';
 import { memoryDefaults } from './memory-defaults.js';
 import { defaultRecentWindowTokens, headWindowTokens } from './recipe-fit.js';
 import { FrontdeskStrategy } from './strategies/frontdesk-strategy.js';
@@ -81,26 +81,21 @@ export function strategyMessageCap(recipe: Recipe): number | undefined {
 const BESIDE_MESSAGES_TOKENS = 30_000;
 const DEFAULT_MAX_TOKENS = 4_096;
 
-function forkRoom(recipe: Recipe, model: string, own: number): StreamRoom {
-  const window = getDefaultModelLimits(model)?.maxContextTokens;
-  return streamRoom({
-    own,
-    beside: BESIDE_MESSAGES_TOKENS + (recipe.agent.maxTokens ?? DEFAULT_MAX_TOKENS),
-    ...(window !== undefined ? { window } : {}),
-    windowIsSure: resolveProvider(recipe) === 'anthropic',
-  });
-}
-
 function forkStrategy(recipe: Recipe, model: string, from: ForkedWindow): ContextStrategy {
+  const window = getDefaultModelLimits(model)?.maxContextTokens;
   return new StreamCompaction({
-    ...forkRoom(recipe, model, from.room),
+    ...streamLimits({
+      own: from.room,
+      beside: BESIDE_MESSAGES_TOKENS + (recipe.agent.maxTokens ?? DEFAULT_MAX_TOKENS),
+      ...(window !== undefined ? { window } : {}),
+    }),
     compressionModel: model,
     summaryParticipant: from.participant,
     isAlso: name => name.startsWith('reader/'),
     maxMessageTokens: from.maxMessageTokens,
     task: 'You are a copy of the agent whose conversation this is. You read one channel for it and report with the tools you were given for that.',
     fork: true,
-    start: { anchor: from.anchor, opening: from.opening },
+    from: { anchor: from.anchor, opening: from.opening },
   });
 }
 

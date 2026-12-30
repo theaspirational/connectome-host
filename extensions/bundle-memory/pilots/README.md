@@ -1419,9 +1419,12 @@ Both compact by context-manager's `CompactingStrategy` (the Host's
 the older messages become one summary, by a prompt without the pack, and the
 task stays word for word. The measure is the agent's own room
 (`contextBudgetTokens` less `maxTokens`), never the window of the model, which
-only bounds it. A worker begins at 80% of that room, a fork not before it has
-added 40,000 tokens to what it was born with. Until then a fork's requests begin
-as the agent's do (tools, system text and messages), from the provider's cache.
+only lowers it, and there is no setting for it. Compaction begins at 80% of that
+room. A fork born with nearly that much, or more, begins just under the whole
+room, since until then its requests begin as the agent's do (tools, system text
+and messages), from the provider's cache. The rule is `compactsAt(limits, born)`
+in the Host's `src/strategies/stream-compaction.ts`: it takes a start and a
+ceiling, and `streamLimits` makes the two from the recipe.
 
 `modules.fleet: true` lets the agent start any recipe, its own or one from a web
 address, and a recipe can name any command. It is a shell in another form, and

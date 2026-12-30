@@ -11,46 +11,48 @@ import {
   type TokenBudget,
 } from '@animalabs/context-manager';
 
-/** From this share of the room the older messages are summarized. */
+/** The share of the agent's room for messages from which the older ones are summarized. */
 const START = 0.8;
-/** What a fork may add to the window it was born with before that. */
-export const FORK_OWN_WORK_TOKENS = 40_000;
-/** What may still come in while a summary is written (CompactingStrategy's reserveTokens). */
-const RESERVE_TOKENS = 16_384;
-/** The largest prompt sent to a model whose window isn't known for sure, unless the agent's own is larger. */
-const UNKNOWN_WINDOW_TOKENS = 190_000;
+/** What is left free under a ceiling: a compile over it waits for the summary (CompactingStrategy's reserveTokens). */
+const RESERVE_TOKENS = 4_096;
 
-/** The sizes of a stream's messages, in tokens, that its compaction goes by (streamRoom). */
-export interface StreamRoom {
-  /** The room of the agent it works beside: the context the recipe gives it, less its reply. */
-  own: number;
-  /** What the model can take of it. */
-  most: number;
+/** How long a compile waits for a summary before the older messages are left out without one. */
+const SUMMARY_WAIT_MS = 600_000;
+
+/** The sizes of a stream's messages, in tokens, that its compaction goes by. */
+export interface StreamLimits {
+  /** From here on the older messages are summarized. */
+  start: number;
+  /** Just under the agent's own context limit less its reply: the most a stream comes to before that. */
+  ceiling: number;
   /** What a request holds besides the messages: the system text, the tools and the reserve for the reply. */
   beside: number;
 }
 
 /**
- * The room for a stream beside an agent whose own room for messages is `own`. The agent's room is the measure, and the window of the
- * stream's model only bounds it.
+ * The limits of a stream beside an agent whose own room for messages, the context the recipe gives it less its reply, is `own`. The
+ * window of the stream's model, where it is known, only lowers them.
  */
-export function streamRoom(of: { own: number; beside: number; window?: number; windowIsSure?: boolean }): StreamRoom {
-  const known = (of.window ?? Infinity) - of.beside;
-  const most = of.window !== undefined && of.windowIsSure === true ? known : Math.min(known, Math.max(UNKNOWN_WINDOW_TOKENS - of.beside, of.own));
-  return { own: Math.floor(of.own), most: Math.max(1, Math.floor(most)), beside: Math.ceil(of.beside) };
+export function streamLimits(of: { own: number; beside: number; window?: number }): StreamLimits {
+  const room = Math.max(2, Math.floor(Math.min(of.own, (of.window ?? Infinity) - of.beside)));
+  const ceiling = room - Math.min(RESERVE_TOKENS, Math.floor(room / 2));
+  return { start: Math.min(Math.floor(of.own * START), ceiling), ceiling, beside: Math.ceil(of.beside) };
 }
 
-/** The size at which a stream begins to compact: `born` is what a fork came with, until its first summary. */
-export function compactsAt({ own, most }: Omit<StreamRoom, 'beside'>, born = 0): number {
-  const usual = own * START;
-  return Math.floor(Math.min(born > 0 ? Math.max(usual, born + FORK_OWN_WORK_TOKENS) : usual, most - Math.min(RESERVE_TOKENS, most / 2)));
+/**
+ * Where a stream begins to compact. `born` is what a fork came with. One that has less room before the start than there is between the
+ * start and the ceiling would lose the prefix it shares with its agent, and the provider's cache of it, as soon as it works, so it
+ * goes on to the ceiling.
+ */
+export function compactsAt({ start, ceiling }: Pick<StreamLimits, 'start' | 'ceiling'>, born = 0): number {
+  return born > start - (ceiling - start) ? ceiling : start;
 }
 
 const whole = WindowedPassthroughStrategy.prototype as unknown as { cappedContent(msg: StoredMessage): StoredMessage['content'] };
 const resultText = (content: unknown): string => typeof content === 'string' ? content
   : Array.isArray(content) ? content.map((part: { text?: unknown }) => typeof part?.text === 'string' ? part.text : '').join('') : '';
 
-export interface StreamCompactionOptions extends StreamRoom {
+export interface StreamCompactionOptions extends StreamLimits {
   compressionModel: string;
   maxMessageTokens?: number;
   /** The stream's own name in its rows. */
@@ -63,12 +65,12 @@ export interface StreamCompactionOptions extends StreamRoom {
   /** Said after the task wherever a summary follows it: how it ends. */
   ending?: string;
   /**
-   * A fork that begins with its agent's window: the first summary waits until it has done some work of its own, since until then its
-   * requests begin as the agent's do and read the provider's cache.
+   * A fork that begins with its agent's window: its first summary may wait (compactsAt), since until then its requests begin as the
+   * agent's do and read the provider's cache.
    */
   fork?: boolean;
   /** Where a fork that shares its agent's record starts, and the notes that stand before the agent's window. */
-  start?: { anchor: Sequence; opening: readonly ContextEntry[] };
+  from?: { anchor: Sequence; opening: readonly ContextEntry[] };
 }
 
 /**
@@ -78,24 +80,25 @@ export interface StreamCompactionOptions extends StreamRoom {
 export class StreamCompaction extends CompactingStrategy {
   /** Read by agent-framework: a compile refused while this compacts waits for it, since such a stream has no other place to wait. */
   readonly compileWaitsForCompaction = true;
-  private readonly room: StreamRoom;
+  private readonly limits: StreamLimits;
   private readonly task: string;
   /** The row that gave a fork its task, a tool's result: the first one that holds it. */
   private given: MessageId | undefined;
-  private readonly start: StreamCompactionOptions['start'];
+  private readonly from: StreamCompactionOptions['from'];
   /** The messages a fork came with. Undefined until its first compile, and 0 for any other stream. */
   private born: number | undefined;
 
-  constructor({ own, most, beside, task, ending, fork, start, isAlso, ...options }: StreamCompactionOptions) {
+  constructor({ start, ceiling, beside, task, ending, fork, from, isAlso, ...options }: StreamCompactionOptions) {
     super({
       ...options,
       reserveTokens: RESERVE_TOKENS,
       backgroundFraction: 1, // where it begins is the budget each compile is given, below
+      readinessTimeoutMs: SUMMARY_WAIT_MS,
       summaryContextLabel: `You are at work on a task that was given to you. It reads, word for word:\n\n${task}\n\n${ending ? `${ending} ` : ''}What do you remember from before now?`,
     });
-    this.room = { own, most, beside };
+    this.limits = { start, ceiling, beside };
     this.task = task.trim();
-    this.start = start;
+    this.from = from;
     this.born = fork ? undefined : 0;
     if (isAlso) {
       // The base class knows one name for the stream's own rows.
@@ -106,16 +109,16 @@ export class StreamCompaction extends CompactingStrategy {
 
   override async initialize(ctx: StrategyContext): Promise<void> {
     await super.initialize(ctx);
-    if (this.start && this.getAnchor() === 0) this.setAnchor(this.start.anchor);
+    if (this.from && this.getAnchor() === 0) this.setAnchor(this.from.anchor);
   }
 
   /** Read by agent-framework: a running stream whose next request would come to more goes through a compile first, which compacts. */
   get streamWindowTokens(): number {
-    return this.compactsNowAt(this.room.own) + this.room.beside;
+    return this.compactsNowAt() + this.limits.beside;
   }
 
-  private compactsNowAt(unmeasured = 0): number {
-    return compactsAt(this.room, this.getSummary() === undefined ? this.born ?? unmeasured : 0);
+  private compactsNowAt(): number {
+    return compactsAt(this.limits, this.getSummary() === undefined ? this.born : 0);
   }
 
   /** The result that gave a fork its task is never among those left out. */
@@ -124,7 +127,7 @@ export class StreamCompaction extends CompactingStrategy {
   }
 
   override select(store: MessageStoreView, log: ContextLogView, budget: TokenBudget, opts?: Parameters<CompactingStrategy['select']>[3]): ContextEntry[] {
-    const opening = this.start?.opening ?? [];
+    const opening = this.from?.opening ?? [];
     this.given ??= this.task === '' ? undefined : store.getAll()
       .find(({ content }) => content.some(block => block.type === 'tool_result' && resultText(block.content).includes(this.task)))?.id;
     const size = (entries: readonly ContextEntry[]) =>

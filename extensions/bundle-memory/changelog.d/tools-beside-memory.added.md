@@ -10,9 +10,10 @@
   `modules.fleet` gives what a shell gives: see the pilot's README.
 - **bundle-memory: subagents and forks compact by context-manager's
   `CompactingStrategy`** instead of the default fold hierarchy, so that a long
-  task does not end at the context limit. The task stays word for word. A worker
-  begins at 80% of the agent's own room for messages, a fork once it has added
-  40,000 tokens to the window it was born with, and `subagent--fork` now begins
+  task does not end at the context limit. The task stays word for word. It
+  begins at 80% of the agent's own room for messages, and for a fork born with
+  nearly that much just under the whole room. No setting is added.
+  `subagent--fork` now begins
   with exactly the agent's request (tools, system text, messages, reasoning
   settings), so that it reads the agent's cache. A subagent that an earlier
   version started resumes with the strategy it had.

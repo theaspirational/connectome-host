@@ -22,7 +22,7 @@ import { unknownToolResult } from './unknown-tool.js';
 import { hostNoteMetadata } from '../speaker.js';
 import { cacheSettingsFor, systemPromptFor, thinkingBindingSettings, withHeartbeatNames, type RecipeCacheSettings } from '../framework-agent-config.js';
 import { getDefaultModelLimits } from '../model-limits.js';
-import { StreamCompaction, compactsAt, FORK_OWN_WORK_TOKENS, streamRoom, type StreamRoom } from '../strategies/stream-compaction.js';
+import { StreamCompaction, streamLimits, type StreamLimits } from '../strategies/stream-compaction.js';
 
 export interface SubagentModuleConfig {
   provider?: string;
@@ -501,8 +501,8 @@ export interface SubagentLaunch {
     compressionModel: string;
     /** Set for a subagent given more than the default (launchContext). Absent: agent-framework's default. */
     contextBudgetTokens?: number;
-    /** Set with `name: 'compacting'`: the room its compaction goes by (StreamCompaction). */
-    compaction?: StreamRoom;
+    /** Set with `name: 'compacting'`: the sizes its compaction goes by (StreamCompaction). */
+    compaction?: StreamLimits;
   };
   proseRouting?: LaunchProseRouting;
   tools: {
@@ -711,12 +711,12 @@ export function describeSubagentLaunch(launch: SubagentLaunch): string {
     });
   }
   if (s.compaction !== undefined) {
-    const usual = formatTokens(compactsAt(s.compaction));
     settings.push({
       name: 'compaction',
       ...(p ? { uncompared: 'unreported' as const } : {}),
       line: '- Compaction: the older messages are replaced by one summary, and the task stays word for word, ' +
-        (fork ? `once this fork has added about ${formatTokens(FORK_OWN_WORK_TOKENS)} of its own, and not before about ${usual} of messages.` : `from about ${usual} of messages on.`),
+`from about ${formatTokens(s.compaction.start)} of messages on` +
+        (fork ? `, or, where the fork starts with nearly that many, from about ${formatTokens(s.compaction.ceiling)}.` : '.'),
     });
   } else {
     tokens('head window', 'Head window', s.headWindowTokens, undefined);
@@ -2281,17 +2281,16 @@ export class SubagentModule implements Module {
   }
 
   /** launchContext for a subagent that compacts: measured by the room of the agent whose module this is, at any depth. */
-  private compactingContext(kind: 'fork' | 'spawn', parent: Agent, model: string, systemPrompt: string, maxTokens: number): { contextBudgetTokens: number; compaction: StreamRoom } {
+  private compactingContext(parent: Agent, model: string, systemPrompt: string, maxTokens: number): { contextBudgetTokens: number; compaction: StreamLimits } {
     const root = this.config.parentAgentName === undefined ? parent : this.getFramework().getAgent(this.config.parentAgentName) ?? parent;
     const window = getDefaultModelLimits(model)?.maxContextTokens;
     const own = root.getRuntimeSettings().effectiveContextBudgetTokens - Math.max(4_000, root.maxTokens);
-    const compaction = streamRoom({
+    const compaction = streamLimits({
       own,
       beside: this.estimatePromptTokens(systemPrompt, [], this.requestTools(parent)) + maxTokens,
       ...(window !== undefined ? { window } : {}),
-      windowIsSure: this.config.provider === 'anthropic',
     });
-    return { contextBudgetTokens: Math.min(compaction.most, kind === 'fork' ? own + FORK_OWN_WORK_TOKENS : own) + maxTokens, compaction };
+    return { contextBudgetTokens: own + maxTokens, compaction };
   }
 
   /** A compile before the run, which waits for a compaction where the copy it starts from has no room. */
@@ -2382,9 +2381,9 @@ export class SubagentModule implements Module {
         ...(!parentAgent ? {}
           : !this.config.compaction ? this.launchContext(kind, parentAgent, model, given, maxTokens)
           : (() => {
-              const context = this.compactingContext(kind, parentAgent, model, given, maxTokens);
+              const context = this.compactingContext(parentAgent, model, given, maxTokens);
               // A fork's copy is cut as its parent's own window is, or not at all, so that the two requests begin alike.
-              const cap = parentMessageCap ?? (kind === 'fork' ? context.compaction.own : SUBAGENT_STRATEGY.maxMessageTokens);
+              const cap = parentMessageCap ?? (kind === 'fork' ? context.contextBudgetTokens : SUBAGENT_STRATEGY.maxMessageTokens);
               return { name: 'compacting', maxMessageTokens: cap, ...context };
             })()),
       },

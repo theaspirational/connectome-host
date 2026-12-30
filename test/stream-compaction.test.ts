@@ -5,12 +5,13 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { ContextManager } from '@animalabs/context-manager';
 import type { Membrane, NormalizedRequest } from '@animalabs/membrane';
-import { StreamCompaction, compactsAt, streamRoom, type StreamCompactionOptions } from '../src/strategies/stream-compaction.js';
+import { StreamCompaction, compactsAt, streamLimits, type StreamCompactionOptions } from '../src/strategies/stream-compaction.js';
 
 const dirs: string[] = [];
 afterEach(() => { for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true }); });
 
 const OWN = 143_616; // 160,000 less a reply of 16,384, the installer's defaults
+const LIMITS = streamLimits({ own: OWN, beside: 30_000 });
 const TASK = 'Count the red doors on Fifth Street, and leave out number 12.';
 const text = (tokens: number, what: string) => [{ type: 'text' as const, text: `${what} ${'lorem ipsum dolor sit amet '.repeat(Math.ceil(tokens * 2.9 / 27))}` }];
 
@@ -20,7 +21,7 @@ async function open(path: string, options: Partial<StreamCompactionOptions> = {}
     asked.push(request);
     return { content: [{ type: 'text', text: 'SUMMARY OF WHAT WAS DONE' }], stopReason: 'end_turn', usage: { inputTokens: 1, outputTokens: 1 } };
   } } as unknown as Membrane;
-  const strategy = new StreamCompaction({ own: OWN, most: 160_000, beside: 30_000, compressionModel: 'm', summaryParticipant: 'helper', task: TASK, ...options });
+  const strategy = new StreamCompaction({ ...LIMITS, compressionModel: 'm', summaryParticipant: 'helper', task: TASK, ...options });
   const manager = await ContextManager.open({ path, strategy, membrane });
   /** As agent-framework compiles for it: a compile refused while it compacts waits for that. */
   const compile = async () => {
@@ -41,20 +42,15 @@ async function open(path: string, options: Partial<StreamCompactionOptions> = {}
 const place = () => { const dir = mkdtempSync(join(tmpdir(), 'stream-compaction-')); dirs.push(dir); return join(dir, 'store'); };
 
 describe('where it begins', () => {
-  test("the agent's own room is the measure, and the model's window only bounds it", () => {
-    expect(streamRoom({ own: OWN, beside: 36_000 })).toEqual({ own: OWN, most: 154_000, beside: 36_000 });
-    expect(streamRoom({ own: 300_000, beside: 36_000 }).most).toBe(300_000); // the agent's own requests are as large
-    expect(streamRoom({ own: OWN, beside: 36_000, window: 1_000_000, windowIsSure: true }).most).toBe(964_000);
-    expect(streamRoom({ own: OWN, beside: 36_000, window: 1_000_000 }).most).toBe(154_000);
-    expect(streamRoom({ own: OWN, beside: 36_000, window: 100_000 }).most).toBe(64_000);
+  test("the agent's own room is the measure, and the window of the stream's model only lowers it", () => {
+    expect(LIMITS).toEqual({ start: 114_892, ceiling: 139_520, beside: 30_000 });
+    expect(streamLimits({ own: OWN, beside: 30_000, window: 1_000_000 })).toEqual(LIMITS);
+    expect(streamLimits({ own: OWN, beside: 30_000, window: 160_000 })).toEqual({ start: 114_892, ceiling: 125_904, beside: 30_000 });
+    expect(streamLimits({ own: OWN, beside: 30_000, window: 100_000 })).toEqual({ start: 65_904, ceiling: 65_904, beside: 30_000 });
   });
 
-  test('at 80% of the room, and for a fork not before it has added 40,000 tokens to what it was born with', () => {
-    const wide = { own: OWN, most: 900_000 };
-    expect(compactsAt(wide)).toBe(114_892);
-    expect([10_000, 100_000, 135_000].map(born => compactsAt(wide, born))).toEqual([114_892, 140_000, 175_000]);
-    expect(compactsAt({ own: OWN, most: 154_000 }, 135_000)).toBe(137_616);
-    expect(compactsAt({ own: OWN, most: 64_000 })).toBe(47_616);
+  test("at 80% of the room, and at the ceiling for a fork that is born near or over that", () => {
+    expect([0, 50_000, 90_000, 91_000, 120_000, 150_000].map(born => compactsAt(LIMITS, born))).toEqual([114_892, 114_892, 114_892, 139_520, 139_520, 139_520]);
   });
 });
 
@@ -82,12 +78,12 @@ test('a spawned subagent past its limit goes on with one summary, its task word 
 });
 
 test("a fork born with nearly all of the agent's room keeps that window as it is until it has worked, and then its task stays", async () => {
-  const { manager, strategy, asked, compile, settled } = await open(place(), { most: 900_000, fork: true });
+  const { manager, strategy, asked, compile, settled } = await open(place(), { fork: true });
   for (let i = 0; i < 13; i++) manager.addMessage(i % 2 ? 'user' : 'helper', text(10_000, `the agent's ${i}.`));
   manager.addMessage('user', [{ type: 'text', text: `You are the fork. ${TASK}` }]);
   const born = await compile();
-  expect(strategy.streamWindowTokens).toBeGreaterThan(170_000 + 30_000);
-  for (let i = 0; i < 3; i++) manager.addMessage(i % 2 ? 'user' : 'helper', text(10_000, `its own ${i}.`));
+  expect(strategy.streamWindowTokens).toBe(139_520 + 30_000);
+  for (let i = 0; i < 3; i++) manager.addMessage(i % 2 ? 'user' : 'helper', text(2_500, `its own ${i}.`));
   expect((await settled()).slice(0, born.length)).toEqual(born);
   expect(asked).toHaveLength(0);
 
@@ -107,7 +103,7 @@ test("a fork born with nearly all of the agent's room keeps that window as it is
 });
 
 test('old tool results are left out before anything is summarized, but never the one that gave a fork its task', async () => {
-  const { manager, strategy, asked, settled } = await open(place(), { most: 900_000, fork: true });
+  const { manager, strategy, asked, settled } = await open(place(), { fork: true });
   const round = (id: string, content: string) => {
     manager.addMessage('helper', [{ type: 'tool_use', id, name: 'read', input: {} }]);
     manager.addMessage('user', [{ type: 'tool_result', toolUseId: id, content }]);
@@ -137,7 +133,7 @@ test('old tool results are left out before anything is summarized, but never the
 });
 
 test('a fork whose model takes less than its agent has compacts before its first request, and the compile waits for it', async () => {
-  const { manager, asked, compile } = await open(place(), { most: 60_000, fork: true });
+  const { manager, asked, compile } = await open(place(), { ...streamLimits({ own: OWN, beside: 30_000, window: 90_000 }), fork: true });
   for (let i = 0; i < 13; i++) manager.addMessage(i % 2 ? 'user' : 'helper', text(10_000, `the agent's ${i}.`));
   manager.addMessage('user', [{ type: 'text', text: TASK }]);
   const first = await compile();
@@ -164,7 +160,7 @@ test("a reader fork starts where the agent's window starts, with the notes that 
   const anchor = agent.getAllMessages()[3]!.sequence;
   agent.close();
   const note = { index: 0, participant: 'user', content: [{ type: 'text' as const, text: 'what came before' }] };
-  const { manager, asked, compile, settled } = await open(path, { fork: true, summaryParticipant: 'Agent', start: { anchor, opening: [note] }, isAlso: name => name.startsWith('reader/') });
+  const { manager, asked, compile, settled } = await open(path, { fork: true, summaryParticipant: 'Agent', from: { anchor, opening: [note] }, isAlso: name => name.startsWith('reader/') });
   const first = await compile();
   expect(first).toHaveLength(11);
   expect(first[0]).toBe('what came before');
