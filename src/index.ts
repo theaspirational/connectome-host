@@ -150,7 +150,7 @@ import { quarantineAlarm, type QuarantineStatus } from './web/quarantine-alert.j
 import { wireLoadRepairAlert } from './web/load-repair-alert.js';
 import { logKeepaliveEvent } from './cache-keepalive-log.js';
 import {
-  freshStrategies, isolateTools, loadExtensions, requestGuardHooks, withToolIsolation, type ExtensionRegistry, type RequestGuard, type SessionMemory,
+  freshStrategies, isolateTools, loadExtensions, requestGuardHooks, withToolIsolation, type BranchMemory, type ExtensionRegistry, type RequestGuard, type SessionMemory,
 } from './extensions.js';
 import { extensionRecipeFault } from './extension-recipe-check.js';
 import { tokenCommandProvider } from './token-command.js';
@@ -196,6 +196,8 @@ interface AppContext {
   requestsGuarded: () => boolean;
   /** What keeps the memory of each session apart, where an extension does. */
   sessionMemory: () => SessionMemory | undefined;
+  /** What moves the agent's memory along with the conversation, where an extension does. */
+  branchMemory: () => BranchMemory | undefined;
   /** The provider's model catalog for /models, where the provider has one. */
   readModels?: () => Promise<unknown>;
   codexAdapter?: CodexSubscriptionAdapter;
@@ -309,6 +311,7 @@ let activeRequestGuards: readonly RequestGuard[] = [];
 
 /** Of the same extensions: what keeps the memory of each session apart, where one does. */
 let activeSessionMemory: SessionMemory | undefined;
+let activeBranchMemory: BranchMemory | undefined;
 
 /** The empty-response wake for a verified blank turn, and the recipe's own
  *  turn policy (frameworkErrorPolicy) for every other failure. */
@@ -344,6 +347,7 @@ async function createFramework(
   const extensionRegistry = extensions ?? await loadExtensions(recipe, sessionMemory);
   activeRequestGuards = extensionRegistry.requestGuards;
   activeSessionMemory = extensionRegistry.sessionMemory;
+  activeBranchMemory = extensionRegistry.branchMemory;
 
   const aboutModule = new AboutModule(startedWith ??= readHostVersions());
   const moduleInstances: Module[] = [new TuiModule(), new TimeModule(timeZone), settingsModule, aboutModule];
@@ -1551,6 +1555,7 @@ async function main() {
     userMessageCount: 0,
     requestsGuarded,
     sessionMemory: () => activeSessionMemory,
+    branchMemory: () => activeBranchMemory,
     codexAdapter,
     readModels: codexAdapter ? () => codexAdapter.readModels()
       : anthropicCredentials ? () => fetchModels(process.env.ANTHROPIC_BASE_URL || 'https://api.anthropic.com', anthropicCredentials.currentToken(), true)

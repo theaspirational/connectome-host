@@ -65,7 +65,7 @@ const CATEGORIES = [
   'shared-round-unavailable', 'shared-round-declined', 'private-view-unsupported', 'assembly-failed',
   'below-start-threshold', 'incomplete-write-plan', 'uncertain-write', 'held-input-skipped', 'unknown',
   // strategy.ts, gitPublication: why no Review could cover the stretch (PUBLICATION_HOLD_TEXT)
-  'publication-unsettled', 'epoch-stale', 'adapter-unsupported', 'adapter-unknown', 'review-client-lost', 'git-locked',
+  'publication-unsettled', 'epoch-stale', 'adapter-unsupported', 'adapter-unknown', 'review-client-lost', 'git-locked', 'memory-branch',
   'okfy-uncertain', 'publication-repeated',
 ] as const;
 /** Prefixes that only ever appear with a detail (strategy.ts `revalidation-${code}`). */

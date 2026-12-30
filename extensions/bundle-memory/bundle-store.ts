@@ -436,8 +436,9 @@ export class BundleStore {
   /**
    * As `git`, for a read-only command whose exit status or stderr is part of
    * its answer (initial-baseline.ts). Throws when git did not run to an exit.
+   * Only memory-branches.ts changes anything with it.
    */
-  gitAnswer(args: readonly string[], input = ''): { status: number; stdout: Buffer; stderr: string } {
+  gitAnswer(args: readonly string[], input: string | Buffer = ''): { status: number; stdout: Buffer; stderr: string } {
     const rootReal = realpathSync(this.rootPath);
     const marker = lstatSync(join(rootReal, '.git'), { throwIfNoEntry: false });
     if (!marker || marker.isSymbolicLink() || !marker.isDirectory()) {
@@ -607,6 +608,12 @@ export class BundleStore {
       if (path.endsWith('.md')) pages.push({ path: path.slice(0, -3), mode: status === 'A' ? 'create' : status === 'D' ? 'delete' : 'update' });
     }
     return { commit, pages };
+  }
+
+  /** The `Okfy-Operation` of the last commit before `head` that changed core/, or null: it has none, or Git does not say. */
+  coreOperation(head: string): string | null {
+    const { status, stdout } = this.gitAnswer(['log', '-1', '--format=%(trailers:key=Okfy-Operation,valueonly)', head, '--', 'core/']);
+    return status === 0 ? stdout.toString('utf8').trim() || null : null;
   }
 
   /** When anything in the page's file last changed before `head`, a move or a rewritten link included: the author's date, in UTC. Null when Git does not say. */

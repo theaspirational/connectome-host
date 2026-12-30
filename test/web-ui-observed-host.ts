@@ -46,6 +46,8 @@ export interface ObservedHost {
   operator(): Promise<Connection>;
   observer(label: string): Promise<Connection>;
   rebind(): void;
+  /** What the module was given as the app, for a case that adds to it. */
+  app: Record<string, unknown>;
   /** A socket keeps its frames in order, so a frame sent before the fence's
    *  welcome reaches each client before it. */
   fence(connections: Connection[]): Promise<void>;
@@ -121,6 +123,7 @@ export async function startObservedHost(options: {
     port,
     emitTrace: (event) => listener!(event),
     rebind: () => module.setApp(app as never),
+    app: app as Record<string, unknown>,
     operator: async () => {
       const c = await connect({ origin: `http://127.0.0.1:${port}`, authorization: BASIC });
       await c.until('welcome');

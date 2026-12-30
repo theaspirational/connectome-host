@@ -256,11 +256,26 @@ export interface SessionMemory {
   refusal?(memory: string | undefined): string | null;
 }
 
+/**
+ * An extension whose agent's memory lies outside the session store and goes along when a command moves the conversation to
+ * another branch of it (/branchto, /restore, /checkout, the Web UI's rollback). The extension moves it itself, when its
+ * strategy is initialized on the new branch; the Host asks before the move and says afterwards what became of it.
+ */
+export interface BranchMemory {
+  /** Why the conversation should not be moved now, a sentence for the operator, or null. Nothing has moved yet. `to`: the
+   *  branch, where the move is to one that is there. */
+  refusal(to?: string): Promise<string | null>;
+  /** Asked once the move that `refusal` allowed has ended, however: what it did with the memory, in lines for the answer. */
+  told(): string[];
+}
+
 export interface ExtensionApi {
   /** The memory that the session's entry names (SessionMemory); absent for the recipe's own. An extension is loaded anew for each session. */
   readonly sessionMemory?: string;
   /** Keep the memory of each session apart (SessionMemory). One extension per recipe may register it. */
   registerSessionMemory(memory: SessionMemory): void;
+  /** Let the memory have its say when a command moves the conversation (BranchMemory). One extension per recipe may register it. */
+  registerBranchMemory(memory: BranchMemory): void;
   /** The host's private provider attempts, for a module that runs background
    *  rounds whose content must stay out of the host's logs. Calling it
    *  declares that the extension runs them: a host on a Codex subscription
@@ -341,6 +356,7 @@ export interface ExtensionRegistry {
   /** In registration order. */
   firstStartChecks: Array<() => string | null>;
   sessionMemory?: SessionMemory;
+  branchMemory?: BranchMemory;
   /** By ops alert kind; a `<kind>-clear` key where the renderer takes its clear too. */
   webNotices: Map<string, WebNoticeRenderer>;
   /** By path under `/ext/`; the page loads each one under `scripts/`. */
@@ -443,6 +459,10 @@ async function loadOneExtension(
     registerSessionMemory(sessionMemory) {
       if (registry.sessionMemory) throw new Error(`extension "${name}": another extension keeps the memory of each session already`);
       registry.sessionMemory = sessionMemory;
+    },
+    registerBranchMemory(branchMemory) {
+      if (registry.branchMemory) throw new Error(`extension "${name}": another extension moves its memory with the conversation already`);
+      registry.branchMemory = branchMemory;
     },
     usePrivateProviderAttempts() {
       registry.privateProviderAttempts = true;

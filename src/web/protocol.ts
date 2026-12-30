@@ -807,6 +807,8 @@ export interface SurgeryResultMessage {
    *  that landed, and after one that failed and left the store on the
    *  branch it made. Absent when it was written, or not tried. */
   mountError?: string;
+  /** What became of the agent's memory at the move, a sentence each, where an extension moves it along (BranchMemory). */
+  memory?: string[];
 }
 
 /** One durable operator-log record (mirrors the framework's OperatorLogEntry). */
