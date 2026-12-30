@@ -208,7 +208,7 @@ export interface SessionMemory {
 
 /** The memory at a branch move of the conversation (ExtensionApi.registerBranchMemory). */
 export interface BranchMemory {
-  refusal(): Promise<string | null>;
+  refusal(to?: string): Promise<string | null>;
   told(): string[];
 }
 

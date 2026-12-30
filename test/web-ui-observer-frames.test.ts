@@ -768,6 +768,37 @@ describe('what each client is sent', () => {
     }
   });
 
+  // BranchMemory (src/extensions.ts): a rollback asks what moves the agent's memory along, as /branchto does.
+  test('a rollback that the memory refuses moves nothing, and one that landed says what became of it; a suppression does neither', async () => {
+    branch = { id: 'b1', name: 'main' };
+    const conn = await host.operator();
+    open.push(conn);
+    const app = host.app as Record<string, unknown> & { framework: Record<string, unknown> };
+    let refusal: string | null = 'the memory folder has changes that nobody committed.';
+    let rolled = 0;
+    const suppress = app.framework.suppressMessages;
+    app.branchMemory = () => ({ refusal: async () => refusal, told: () => ['The memory went back with it.'] });
+    app.framework.suppressMessages = async () => ({ sourceBranch: 'main', targetBranch: 'main-2', messagesRemoved: 1 });
+    try {
+      rollback = async () => { rolled++; return { sourceBranch: 'main', targetBranch: 'rollback/main/1', messagesRemoved: 1, lastVisible: null }; };
+      conn.ws.send(JSON.stringify({ type: 'rollback', corrId: 'r-refused', agent: 'main', messageId: 'm1', sessionId: 's1' }));
+      expect(await conn.until('surgery-result', (f) => f.corrId === 'r-refused')).toMatchObject({
+        ok: false, error: 'Refused: the memory folder has changes that nobody committed. Nothing was moved.' });
+      expect(rolled).toBe(0);
+      conn.ws.send(JSON.stringify({ type: 'suppress', corrId: 's-1', agent: 'main', messageIds: ['m1'], sessionId: 's1' }));
+      const suppressed = await conn.until('surgery-result', (f) => f.corrId === 's-1');
+      expect([suppressed.ok, suppressed.memory]).toEqual([true, undefined]);
+      refusal = null;
+      conn.ws.send(JSON.stringify({ type: 'rollback', corrId: 'r-memory', agent: 'main', messageId: 'm1', sessionId: 's1' }));
+      expect(await conn.until('surgery-result', (f) => f.corrId === 'r-memory')).toMatchObject({ ok: true, memory: ['The memory went back with it.'] });
+      expect(rolled).toBe(1);
+    } finally {
+      delete app.branchMemory;
+      app.framework.suppressMessages = suppress;
+      rollback = async () => { throw new Error('no rollback in this test'); };
+    }
+  });
+
   // The same finding: a command's answer that says the _config mount wasn't
   // written (a move whose mount write failed, a failed rollback that left
   // the store on its new branch) is true in the TUI, whose redraw writes no

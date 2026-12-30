@@ -127,7 +127,7 @@ export function register(api: ExtensionApi, rawConfig: Record<string, unknown>):
       .map(name => new BundleStore({ ...resolved, bundlePath: sessionBundlePath(recipeBundle.bundlePath, name) }))]
       .map(store => lostConversation(store)).find(reason => reason !== null) ?? null);
     api.registerBranchMemory?.({
-      refusal: async () => await coordinator.branchMemory?.refusal() ?? null,
+      refusal: async to => await coordinator.branchMemory?.refusal(to) ?? null,
       told: () => coordinator.branchMemory?.told() ?? [],
     });
     // Without Git publication a bundle has no history that says what the agent started with: it then stays with one session.

@@ -125,29 +125,37 @@ of that point, and what later Reviews wrote is not in its searches either:
 
 - A new branch of the conversation gets the memory as it was before the first Review that read a row the
   branch does not have, on a Git branch of its own (`memory-<the branch's name>`). A Review is known by the
-  rows in its commit (`Okfy-Span`, before rc.8 `Okfy-Review-Seq`), and only one that this conversation
-  published counts. A Review that read past the message stays behind whole, and its rows that the branch
+  rows in its commit (`Okfy-Span`, before rc.8 `Okfy-Review-Seq`; a write that names none, and the tidying step of an
+  Idle Review, by when it was made), and only one that this conversation published counts. A Review that read past the message stays behind whole, and its rows that the branch
   has are reviewed again. A person's commit before that point stays in; a later one stays behind.
 - Where nothing would stay behind, no file is touched. The conversation in use goes on on the Git branch that
   is checked out, and the old one gets a branch of its own when somebody goes back to it.
 - Going back to a branch checks out its memory as it was left. Each is written to for itself.
 - `dna/`, `protocols/`, `.gitignore` and what else is no memory (all but `core/`, `notes/`, `proposals/`,
   `index.md`, `log.md` and the ledger) belong to the agent. Where the two differ they are carried along as they are
-  now, in one commit.
+  now, in one commit. So change them on the branch that is checked out: a change on another one is written over
+  when the conversation goes there.
 
-The answer of the command says how much stayed on the old branch and what that is called in Git. Nothing is
-deleted, and memories are never merged. `/undo`, `/redo` and `/newtopic` move no branch, so they change no memory.
+The answer of the command says how much stayed on the old branch and what that is called in Git; a move that no
+command asked for is told in the notice `bundle-memory-branch`. Nothing is deleted, and memories are never merged.
+`/undo`, `/redo` and `/newtopic` move no branch, so they change no memory. The Web UI's suppression takes rows out
+of the conversation and goes back to no earlier point: what Reviews wrote from those rows stays in the memory.
 
 The command is refused, and moves nothing, while a Memory Review is at work, a publication is not settled, a
 lock file of Git's own is there, no branch is checked out, or the folder has a change that nobody committed: it
-would go over to the other memory. Commit or undo it first. Where the conversation was moved in another way
-all the same, or the change came in between, Review writes stop (`memory-branch`, notice
-`bundle-publication-held` with the reason), and the memory follows by itself once nothing stands against it.
+would go over to the other memory. Commit or undo it first. A proposal that waits for a decision is such a change
+too: accept or reject it. `/checkout` of the branch whose memory is checked out is never refused for these. Where the
+conversation was moved in another way all the same, or the change came in between, Review writes stop (`memory-branch`,
+notice `bundle-publication-held` with the reason), and the memory follows by itself once nothing stands against it.
 Until then searches show the memory of the branch before.
+
+A point before an [owner edit of DNA](#owner-edit-of-dna-or-core-explicit-adoption) can't be gone back to: the memory state
+of that time is bound to the DNA of that time, so the rollback fails and the conversation stays where it is.
 
 Which Git branch belongs to which branch of the conversation is recorded in Chronicle, over all of its
 branches. A move is recorded before Git is touched, and one that was cut off is ended at the next start.
 A person who checks out another Git branch by hand moves the memory of the conversation in use to it, as before.
+Where the folder was put back from a copy without the branch, the point is worked out again from what is there.
 Branches of the conversation from before this version go on from the memory they had together at the update.
 
 A backup that pushes only `main` has none of the other memories. `git branch` in the folder shows them.

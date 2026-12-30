@@ -7,8 +7,9 @@
  *
  *  - A new branch of the conversation gets the memory as it was before the first Review that read a row which the new branch
  *    does not have (`forkPoint`). The rows a Review read are in its commit (`Okfy-Span`; `Okfy-Review-Seq` before rc.8), and two
- *    branches number the rows they share alike (`partAt`). Only a commit that this conversation published counts, since a memory
- *    that was taken over has the numbers of another one. A person's commit before that point stays in, a later one does not.
+ *    branches number the rows they share alike (`partAt`). Only a write that this conversation published counts, since a memory
+ *    that was taken over has the numbers of another one; it is known by its `Okfy-Operation`, which a rewrite of the history
+ *    keeps. A person's commit before that point stays in, a later one does not.
  *  - Where nothing would be left behind, no file is touched: the conversation in use goes on on the Git branch that is
  *    checked out, and of the other one only the commit is remembered. So a cut of rows that no Review has read, a
  *    suppression and a repair of the record leave the memory on `main`.
@@ -23,7 +24,7 @@
  *     that conversation's memory there, as before.
  *  2. A move is recorded before Git is touched. After a crash in the middle of it the files are of one of its two commits, which is
  *     checked byte by byte before they are put right.
- *  3. A Git branch or commit that is not there any more is as if it had never been recorded.
+ *  3. A Git branch or commit that is not there any more is as if it had never been recorded: where the memory was is worked out again.
  *
  * Nothing is moved over a change that nobody committed, beside a publication that is not settled, or beside a git at work.
  * Review writes then wait (strategy.ts, `memory-branch`), and it is tried again. Nothing is ever deleted here: every Git
@@ -34,6 +35,7 @@
  */
 import { lstatSync } from 'node:fs';
 import { join } from 'node:path';
+import { isDeepStrictEqual } from 'node:util';
 import type { JsStore } from '@animalabs/chronicle';
 import { MEMORY_LEDGER, type BundleStore } from './bundle-store.js';
 import { BRANCH_REF_RE, GIT_ID_RE } from './digests.js';
@@ -93,8 +95,17 @@ export type MemoryBranchResult =
   | { status: 'here' }
   | { status: 'moved'; ref: string; left: LeftBehind | null }
   | ({ status: 'held' } & MemoryObstacle);
-/** Why Git is not moved now. `detached`: no branch is checked out, so somebody looks at an old commit. */
-export type MemoryObstacle = { why: 'uncommitted'; paths: string[] } | { why: 'detached' | 'publication' | 'git' };
+/**
+ * Why Git is not moved now. `proposals`: all that is not committed is proposals that nobody decided on. `detached`: no branch
+ * is checked out, so somebody looks at an old commit. `refused`: Git would not, in its own words.
+ */
+export type MemoryObstacle = { why: 'uncommitted' | 'proposals'; paths: string[] } | { why: 'refused'; said: string }
+  | { why: 'detached' | 'publication' | 'git' };
+/**
+ * What is known of a write by its `Okfy-Operation`: where in the store its last attempt was opened, so that what the model had
+ * read lies before that; null for one that this conversation did not publish.
+ */
+export type OpenedAt = (operationId: string) => number | null;
 
 type BranchStore = Pick<JsStore, 'appendJson' | 'getRecordIdsByType' | 'sync'> & {
   getRecords(ids: string[]): ReturnType<StoredStates['records']>;
@@ -145,27 +156,35 @@ export class MemoryBranches {
 
   /**
    * Bring the memory to the conversation branch in use. Safe to repeat: what is done already is found done. `ready`: no
-   * publication is under way, so that Git may be moved; without it only what needs no move is done. `ours`: whether this
-   * conversation published a commit. Throws where Git gives no answer; nothing is then known to have moved, and the next call
-   * goes on from what it finds.
+   * publication is under way, so that Git may be moved; without it only what needs no move is done. Throws where Git gives no
+   * answer; nothing is then known to have moved, and the next call goes on from what it finds.
    */
-  settle(ready: boolean, ours: (commit: string) => boolean): MemoryBranchResult {
+  settle(ready: boolean, openedAt: OpenedAt): MemoryBranchResult {
     const head = this.head();
     const now = this.store.currentBranch();
     // Under a person who looks at an old commit nothing is moved. The conversation used last has its memory as soon as they are back.
-    if (head === null) return this.active?.id === now.id ? { status: 'here' } : { status: 'held', why: 'detached' };
+    if (head === null) return this.elsewhere() ? { status: 'held', why: 'detached' } : { status: 'here' };
     const branches = this.store.listBranches();
     if (this.moving) {
-      this.repair(this.moving);
-      if (this.moving.to.ref === head.ref) this.write({ kind: 'bind', branch: this.moving.branch, ref: head.ref });
+      const { from, to, branch } = this.moving;
+      const whole = this.repair(this.moving, head);
+      if (to.ref === head.ref) this.write({ kind: 'bind', branch, ref: head.ref });
+      // Back where it came from, and nobody wants it any more: over, so that no later start takes a person's files for its own.
+      else if (this.active?.id === now.id && (whole || head.ref !== from.ref || head.commit !== from.commit)) this.write({ kind: 'bind', branch: this.active, ref: head.ref });
     }
     if (!this.active) {
       // The first start with this file: each conversation goes on from the memory they had together.
       this.bind(now, head, branches.filter(({ id }) => id !== now.id));
       return { status: 'here' };
     }
-    // Rule 1.
-    if (this.active.ref !== head.ref) this.write({ kind: 'bind', branch: this.active, ref: head.ref });
+    if (this.active.ref !== head.ref) {
+      // Rule 3: the memory folder came back without the branch (an older copy, or a clone of one branch), and HEAD is on the
+      // memory of another conversation. Else rule 1.
+      const { id } = this.active;
+      const owner = this.commitOf(this.active.ref) !== null ? undefined
+        : [...this.known.values()].find(one => one.id !== id && 'ref' in one && one.ref === head.ref);
+      this.write({ kind: 'bind', branch: owner ?? this.active, ref: head.ref });
+    }
     if (this.active.id === now.id) return { status: 'here' };
 
     const own = this.known.get(now.id);
@@ -178,7 +197,7 @@ export class MemoryBranches {
     if (!target) {
       const base = this.nearest(branches, now.id);
       if (base) {
-        const commit = this.forkPoint(base.commit, base.shared, ours);
+        const commit = this.forkPoint(base.commit, base.shared, openedAt);
         if (commit !== base.commit) left = this.leftBehind(commit, base);
         target = { ref: null, commit };
       }
@@ -196,13 +215,20 @@ export class MemoryBranches {
     if (!ready) return { status: 'held', why: 'publication' };
     const obstacle = this.obstacle();
     if (obstacle) return { status: 'held', ...obstacle };
-    const commit = this.withAgentFiles(target.commit, head.commit);
-    const ref = target.ref ?? this.freeName(now, commit);
-    this.write({ kind: 'move', branch: { id: now.id, name: now.name }, from: head, to: { ref, commit } });
+    // Tried before and refused, or cut off: the same branch and commit again, not another of each.
+    const again = target.ref === null && this.moving?.branch.id === now.id && isDeepStrictEqual(this.moving.from, head) &&
+      this.commitOf(this.moving.to.ref) === this.moving.to.commit ? this.moving.to : null;
+    const commit = again?.commit ?? this.withAgentFiles(target.commit, head.commit);
+    const ref = again?.ref ?? target.ref ?? this.freeName(now, commit);
+    const move = { kind: 'move' as const, branch: { id: now.id, name: now.name }, from: head, to: { ref, commit } };
+    // One that Git refuses is tried again and again, and recorded once.
+    if (!isDeepStrictEqual(this.moving, move)) this.write(move);
     const was = this.commitOf(ref);
     if (was !== commit) this.git('update-ref', '-m', 'memory of another conversation branch', ref, commit, was ?? '0'.repeat(commit.length));
-    // It refuses, and changes nothing, where it would lose a change made since the look above.
-    this.git('-c', 'core.hooksPath=/dev/null', '-c', 'advice.detachedHead=false', 'switch', '--quiet', '--no-guess', '--no-recurse-submodules', ref.slice(HEADS.length));
+    // It refuses, and changes nothing, where it would lose a change made since the look above, or a file that .gitignore hides.
+    const { status, stderr } = this.bundle.gitAnswer(['-c', 'core.hooksPath=/dev/null', 'switch', '--quiet', '--no-guess',
+      '--no-recurse-submodules', '--no-overwrite-ignore', ref.slice(HEADS.length)]);
+    if (status !== 0) return { status: 'held', why: 'refused', said: stderr.replace(/\s+/g, ' ').trim().slice(0, 300) };
     this.write({ kind: 'bind', branch: { id: now.id, name: now.name }, ref });
     return { status: 'moved', ref, left };
   }
@@ -213,8 +239,20 @@ export class MemoryBranches {
     // First: files that a killed git left half written are told as its lock, not as a person's change.
     if (this.locked()) return { why: 'git' };
     const paths = this.uncommitted();
-    return paths.length > 0 ? { why: 'uncommitted', paths } : null;
+    if (paths.length === 0) return null;
+    const proposals = paths.filter(path => path.startsWith('proposals/'));
+    return proposals.length > 0 && paths.every(path => proposals.includes(path) || path === MEMORY_LEDGER || path === 'log.md')
+      ? { why: 'proposals', paths: proposals } : { why: 'uncommitted', paths };
   }
+
+  /** Whether the memory is the one of another conversation branch than the one in use. */
+  elsewhere(): boolean { return this.active !== null && this.active.id !== this.store.currentBranch().id; }
+
+  /** Whether it is not known yet which conversation the memory is of: no start of this version found a branch checked out. */
+  get unbound(): boolean { return this.active === null; }
+
+  /** Whether the memory in use is the one of this branch of the conversation, so that going there moves nothing. */
+  isOf(branch: string): boolean { return this.active?.name === branch; }
 
   /** Files with a change that nobody committed, a new one included. What .gitignore leaves out is not looked at. */
   private uncommitted(): string[] {
@@ -250,17 +288,23 @@ export class MemoryBranches {
     this.moving = null;
   }
 
-  /** Files that a move left half written: each is as in the commit it came from or as in the one it went to, or none is touched. */
-  private repair({ from, to }: { from: At; to: At }): void {
+  /**
+   * Files that a move left half written: each differs between the commit it came from and the one it went to, and is as in one of
+   * them, or none is touched. Only while HEAD is still at one of the two. Whether nothing is left uncommitted.
+   */
+  private repair({ from, to }: { from: At; to: At }, head: At): boolean {
     const paths = this.uncommitted();
-    if (paths.length === 0 || this.locked()) return;
+    if (paths.length === 0) return true;
+    if (this.locked() || ![from, to].some(end => end.ref === head.ref && end.commit === head.commit)) return false;
     const ours = paths.every(path => {
+      const [old, next] = [from, to].map(({ commit }) => this.blobOf(commit, path));
       const file = lstatSync(join(this.bundle.rootPath, path), { throwIfNoEntry: false });
-      if (file && !file.isFile()) return false;
+      if (old === next || (file && !file.isFile())) return false;
       const there = file ? this.git('hash-object', '--no-filters', '--', path).trim() : null;
-      return [from, to].some(({ commit }) => this.blobOf(commit, path) === there);
+      return there === old || there === next;
     });
     if (ours) this.git('reset', '--quiet', '--hard', 'HEAD');
+    return ours;
   }
 
   /** The known conversation that shares the longest stretch with `id`, with its memory; the one in use where two share as much. */
@@ -277,22 +321,29 @@ export class MemoryBranches {
     return best;
   }
 
-  /** The last commit of `tip` before the first Review of this conversation that read a row after `shared`; `tip` where there is none. */
-  private forkPoint(tip: string, shared: number, ours: (commit: string) => boolean): string {
-    const late = this.history(['--reverse', tip]).find(({ commit, through }) => through > shared && ours(commit));
+  /**
+   * The last commit of `tip` before the first write of this conversation whose model read a row after `shared`; `tip` where there
+   * is none. A Review names its rows. A write that names none, and the second step of an Idle Review, which names only the row
+   * where the reviewed stretch ends, may have read everything up to where its attempt was opened.
+   */
+  private forkPoint(tip: string, shared: number, openedAt: OpenedAt): string {
+    const late = this.history(['--reverse', tip]).find(({ operation, from, through }) => {
+      const opened = operation === null ? null : openedAt(operation);
+      return opened !== null && (from < through ? through : Math.max(through, opened)) > shared;
+    });
     return late ? this.git('rev-parse', '--verify', `${late.commit}^1`).trim() : tip;
   }
 
-  /** The commits of a first-parent history; `through`: the last row that a Review's own commit read, else 0. */
-  private history(range: readonly string[]): Array<{ commit: string; through: number; operation: boolean; carried: boolean }> {
+  /** The commits of a first-parent history; `from` and `through`: the rows that a Review's own commit names, else 0. */
+  private history(range: readonly string[]): Array<{ commit: string; from: number; through: number; operation: string | null; carried: boolean }> {
     return this.git('log', '--first-parent', '--format=%H%x02%B%x01', ...range).split('\x01').flatMap(entry => {
       const [commit = '', message = ''] = entry.trimStart().split('\x02');
       if (!GIT_ID_RE.test(commit)) return [];
       const lines = message.split('\n');
       const review = lines.includes(`Okfy-Actor: ${REVIEW_ACTOR}`);
-      const rows = lines.flatMap(line => (review ? /^Okfy-(?:Review-Seq|Span): \d+-(\d+)$/ : /^Okfy-Review-Seq: \d+-(\d+)$/).exec(line)?.[1] ?? []);
-      return [{ commit, through: Math.max(0, ...rows.map(Number)), operation: lines.some(line => line.startsWith('Okfy-Operation:')),
-        carried: lines[0] === CARRIED }];
+      const rows = lines.flatMap(line => (review ? /^Okfy-(?:Review-Seq|Span): (\d+)-(\d+)$/ : /^Okfy-Review-Seq: (\d+)-(\d+)$/).exec(line)?.slice(1).map(Number) ?? []);
+      return [{ commit, from: rows.length > 0 ? Math.min(...rows) : 0, through: Math.max(0, ...rows),
+        operation: lines.find(line => line.startsWith('Okfy-Operation:'))?.slice('Okfy-Operation:'.length).trim() ?? null, carried: lines[0] === CARRIED }];
     });
   }
 
@@ -300,8 +351,8 @@ export class MemoryBranches {
     const made = this.history([`${commit}..${base.commit}`]);
     const pages = this.git('diff', '--name-only', '--no-renames', '-z', commit, base.commit, '--', 'core/', 'notes/').split('\0')
       .filter(path => path.endsWith('.md') && !path.startsWith('notes/timeline/'));
-    return { ref: (base.ref ?? base.commit).replace(HEADS, ''), reviews: made.filter(one => one.operation).length,
-      byHand: made.filter(one => !one.operation && !one.carried).length, pages: pages.length };
+    return { ref: (base.ref ?? base.commit).replace(HEADS, ''), reviews: made.filter(one => one.operation !== null).length,
+      byHand: made.filter(one => one.operation === null && !one.carried).length, pages: pages.length };
   }
 
   /** `commit`, or a child of it that has the agent's own files (all but the memory) as they are in `head`. */
@@ -389,11 +440,12 @@ function mixed(then: ReadonlyMap<string, string>, now: ReadonlyMap<string, strin
 
 /** Why the memory did not follow the conversation, or can't now, for a person to read. */
 export function obstacleText(held: MemoryObstacle): string {
-  if (held.why === 'uncommitted') {
+  if ('paths' in held) {
     const more = held.paths.length - SHOWN_PATHS;
-    return `the memory folder has changes that nobody committed: ${held.paths.slice(0, SHOWN_PATHS).map(path => JSON.stringify(path)).join(', ')}` +
+    return `the memory folder has ${held.why === 'proposals' ? 'proposals that nobody decided on' : 'changes that nobody committed'}: ${held.paths.slice(0, SHOWN_PATHS).map(path => JSON.stringify(path)).join(', ')}` +
       (more > 0 ? ` and ${more} more` : '');
   }
+  if ('said' in held) return `Git would not check it out${held.said ? ` (${held.said})` : ''}`;
   return held.why === 'publication' ? 'a write to the memory is not settled yet'
     : held.why === 'detached' ? 'the memory folder has an old commit checked out, and no branch'
       : 'a git at work holds a lock file in the .git directory of the memory, or its Git gave no answer';

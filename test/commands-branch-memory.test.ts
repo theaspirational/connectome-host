@@ -5,6 +5,7 @@ import { createBranchState, handleCommand, type CommandResult } from '../src/com
 
 function world(memory?: { refusal?: string; told?: string[] }) {
   const moves: string[] = [];
+  const asked: Array<string | undefined> = [];
   let current = 'main';
   const messages = [{ id: 'm1', participant: 'user', content: [] }, { id: 'm2', participant: 'agent', content: [] }];
   const cm = {
@@ -25,11 +26,11 @@ function world(memory?: { refusal?: string; told?: string[] }) {
       },
     },
     branchState: createBranchState(), userMessageCount: 0,
-    ...(memory ? { branchMemory: () => ({ refusal: async () => memory.refusal ?? null, told: () => (memory.told ?? []).splice(0) }) } : {}),
+    ...(memory ? { branchMemory: () => ({ refusal: async (to?: string) => { asked.push(to); return memory.refusal ?? null; }, told: () => (memory.told ?? []).splice(0) }) } : {}),
   } as never;
   (app as { branchState: ReturnType<typeof createBranchState> }).branchState.checkpoints.set('cp', { branchName: 'main', messageId: 'm1' });
   const run = async (command: string) => await handleCommand(command, app).asyncWork as CommandResult;
-  return { moves, run };
+  return { moves, asked, run };
 }
 const text = (result: CommandResult) => result.lines.map(line => line.text).join('\n');
 
@@ -56,6 +57,12 @@ describe('the memory at a branch move', () => {
       expect(silent.branchChanged).toBe(true);
     });
   }
+
+  test('it is told the branch only where the move is to one that is there', async () => {
+    const { asked, run } = world({});
+    for (const command of ['/branchto m1', '/checkout other', '/checkout main']) await run(command);
+    expect(asked).toEqual([undefined, 'other', 'main']);
+  });
 
   test('a move that failed tells nothing of the memory', async () => {
     const { run } = world({ told: ['fails'] });

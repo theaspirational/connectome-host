@@ -3,6 +3,7 @@
 // Runs only with OKFY_PUBLICATION_PYTHON, as bundle-memory-git-publication.test.ts says. What needs no OKFy is in
 // bundle-memory-memory-branches.test.ts.
 import { afterEach, beforeEach, describe, expect, test } from 'bun:test';
+import { execFileSync } from 'node:child_process';
 import { readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { MainReads } from '../extensions/bundle-memory/main-reads.js';
@@ -36,6 +37,8 @@ const backTo = async (h: Host, mark: string) => {
   const at = rows.findIndex(m => JSON.stringify(m.content).includes(`${mark}: `));
   return await h.fw.rollbackToMessage('Synthetic', { messageId: rows[at + 1]!.id });
 };
+const propose = (name: string) => execFileSync(process.env.OKFY_PUBLICATION_PYTHON!, ['-B', join(import.meta.dir, 'fixtures/okfy-publication-stdio.py'), 'propose', bundle, name],
+  { stdio: ['ignore', 'pipe', 'pipe'] });
 const told = (h: Host) => h.coordinator.branchMemory!.told();
 const core = (h: Host) => { const s = h.strategy.getState(); return (s.pendingGeneration ?? s.activeGeneration).coreSha256; };
 
@@ -75,6 +78,7 @@ describe.skipIf(!HAS_OKFY)('the memory goes back with the conversation', () => {
     await looks(h);
     expect([head(), h.held(), await shows('notes/other'), h.credited().length]).toEqual([side, false, true, 2]);
 
+    expect(await h.coordinator.branchMemory!.refusal(old)).toBeNull();
     await h.fw.switchBranch(old);
     expect(told(h)).toEqual(['The memory is the one of this branch again, in Git as main.']);
     expect([head(), await shows('notes/two'), await shows('core/two'), await shows('notes/other')]).toEqual(['main', true, true, null]);
@@ -115,8 +119,11 @@ describe.skipIf(!HAS_OKFY)('it cannot go back now', () => {
     const tip = git(['rev-parse', 'main']);
     writeFileSync(join(bundle, 'notes/one.md'), page('By hand.'));
     expect(await h.coordinator.branchMemory!.refusal()).toBe('the memory folder has changes that nobody committed: "notes/one.md". Commit them or undo them, then try again.');
+    // Back to where the memory is needs nothing of Git, whatever stands against it.
+    expect(await h.coordinator.branchMemory!.refusal(h.fw.getStore().currentBranch().name)).toBeNull();
+    expect(told(h)).toEqual([]);
     await backTo(h, 'ONE');
-    expect(told(h)[0]).toStartWith('The memory could not follow yet: the memory folder has changes that nobody committed: "notes/one.md"');
+    expect(told(h)).toEqual([]);
     expect([head(), h.held()]).toEqual(['main', true]);
     await h.say('MEANWHILE: a question.');
     expect(await reviews(h)).toMatchObject({ ok: false, reason: expect.stringContaining('memory-branch') });
@@ -138,6 +145,44 @@ describe.skipIf(!HAS_OKFY)('it cannot go back now', () => {
     expect([await shows('notes/later'), h.errors]).toEqual([true, []]);
   }, 120_000);
 
+  test('while it waits OKFy still repairs what a killed client left in the ledger, and then it goes', async () => {
+    const h = await boot();
+    await reviewed(h, 'ONE', 'notes/one');
+    await reviewed(h, 'TWO', 'notes/two');
+    const ledger = join(bundle, 'meta/memory.jsonl');
+    const cut = () => { const rows = readFileSync(ledger, 'utf8').trimEnd().split('\n'); writeFileSync(ledger, `${rows.slice(0, -1).join('\n')}\n`); };
+    cut();
+    expect(await h.coordinator.branchMemory!.refusal()).toBeNull();
+    told(h);
+    cut();
+    await backTo(h, 'ONE');
+    await until(() => !h.held() && head() !== 'main', 'the memory followed', () => later(5_000));
+    expect([await shows('notes/two'), git(['status', '--porcelain'])]).toEqual([null, '']);
+  }, 120_000);
+
+  test('a proposal that waits for a decision is named as one', async () => {
+    const h = await boot();
+    await reviewed(h, 'ONE', 'notes/one');
+    propose('umbrella');
+    expect(await h.coordinator.branchMemory!.refusal()).toBe(
+      'the memory folder has proposals that nobody decided on: "proposals/notes-umbrella.md". Accept or reject them in OKFy, then try again.');
+  }, 120_000);
+
+  test('a first start while somebody looks at an old commit tells of no other conversation', async () => {
+    git(['switch', '-q', '--detach']);
+    const h = await boot();
+    await until(() => h.notices.some(n => n.kind === 'bundle-publication-held'), 'it was said', () => later(5_000));
+    expect(h.notices.map(n => n.message).join()).not.toContain('memory-branch');
+    git(['switch', '-q', 'main']);
+    await until(() => !h.held(), 'writes go on', () => later(5_000));
+    await reviewed(h, 'ONE', 'notes/one');
+    await h.say('A: a question.');
+    await reviewed(h, 'TWO', 'notes/two');
+    await backTo(h, 'A');
+    expect(h.notices.filter(n => n.kind === 'bundle-memory-branch').map(n => n.message)).toEqual([
+      'The memory went back with it: 1 memory write (1 page of core and notes) stayed on the old branch, in Git as main.']);
+  }, 120_000);
+
   for (const where of ['after-refs', 'after-intent']) {
     test(`a publication cut off (${where}): it is settled where it belongs, and then the memory goes back`, async () => {
       const h = await boot();
@@ -148,6 +193,8 @@ describe.skipIf(!HAS_OKFY)('it cannot go back now', () => {
       expect(await reviews(h)).toMatchObject({ ok: false });
       const outstanding = h.journal.outstanding().length;
       await backTo(h, 'ONE');
+      // Not under it: OKFy would settle it over the files of another commit.
+      expect(head()).toBe('main');
       await until(() => !h.held(), 'the memory followed', () => later(5_000));
       const landed = where === 'after-refs';
       expect([outstanding, h.coordinator.publications!.last()!.intent!.outcome, await shows('notes/two'), git(['ls-tree', '--name-only', 'main', 'notes/two.md'])])

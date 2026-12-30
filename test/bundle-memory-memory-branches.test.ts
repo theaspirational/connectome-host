@@ -6,16 +6,16 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { BundleStore } from '../extensions/bundle-memory/bundle-store.js';
-import { leftBehindText, MemoryBranches, partAt, type ConversationBranch } from '../extensions/bundle-memory/memory-branches.js';
+import { leftBehindText, MemoryBranches, obstacleText, partAt, type ConversationBranch } from '../extensions/bundle-memory/memory-branches.js';
 
 const NS = 'synthetic';
 let root: string;
 let git: (...args: string[]) => string;
 let chronicle: ReturnType<typeof fakeStore>;
 let memory: MemoryBranches;
-/** The commits that this conversation published. */
-let published: Set<string>;
-const ours = (commit: string) => published.has(commit);
+/** The operations that this conversation published, with where each attempt was opened. */
+let published: Map<string, number>;
+const ours = (operation: string) => published.get(operation) ?? null;
 
 /** Records are read over all branches, and the store says which branch is in use. */
 function fakeStore() {
@@ -44,11 +44,11 @@ const read = (path: string) => (existsSync(join(root, path)) ? readFileSync(join
 const commit = (message: string) => { git('add', '--all'); git('commit', '--quiet', '-m', message); return git('rev-parse', 'HEAD'); };
 let operation = 0;
 /** A Review's commit as OKFy makes it: the rows it read are in the trailers. */
-const review = (from: number, through: number, path = `notes/r${from}`, mark = 'Okfy-Span') => {
+const review = (from: number, through: number, path = `notes/r${from}`, mark = 'Okfy-Span', opened = through + 1) => {
   write(`${path}.md`, `rows ${from} to ${through}\n`);
   write('meta/memory.jsonl', `${read('meta/memory.jsonl')}{"rows":"${from}-${through}"}\n`);
   const made = commit(`memory(${path}): publish\n\nOkfy-Operation: ${++operation}\nOkfy-Actor: memory-review/1\n${mark}: ${from}-${through}`);
-  published.add(made);
+  published.set(String(operation), opened);
   return made;
 };
 /** A start of the Host: what was only in the process is gone. */
@@ -66,7 +66,7 @@ beforeEach(() => {
   for (const [path, text] of [['.gitignore', '.okfy-cache/\n'], ['dna/00.md', 'dna 1\n'], ['core/rules.md', 'rules 0\n'],
     ['meta/purpose.md', 'purpose 1\n'], ['meta/memory.jsonl', ''], ['log.md', 'log\n'], ['notes/first.md', 'first\n']] as const) write(path, text);
   commit('Initial bundle');
-  published = new Set();
+  published = new Map();
   chronicle = fakeStore();
 });
 afterEach(() => rmSync(root, { recursive: true, force: true }));
@@ -181,6 +181,34 @@ describe('back to an earlier message', () => {
     expect([git('rev-parse', 'HEAD'), read('notes/taken-over.md')]).toEqual([kept, 'rows 1 to 9000\n']);
   });
 
+  test('the history was rewritten since: a Review is known by its operation, not by its commit', () => {
+    review(1, 80);
+    start();
+    review(81, 150);
+    git('commit', '--quiet', '--amend', '--reset-author', '--no-edit', '--date=2001-01-01T00:00:00Z');
+    chronicle.fork('side', 100);
+    expect(memory.settle(true, ours)).toMatchObject({ status: 'moved', left: { reviews: 1 } });
+    expect(read('notes/r81.md')).toBeNull();
+  });
+
+  test('a write that names no rows, or only the row where the reviewed stretch ends: by where it was opened', () => {
+    const kept = review(1, 80);
+    start();
+    review(80, 80, 'notes/tidied', 'Okfy-Span', 130);
+    chronicle.fork('a', 100);
+    memory.settle(true, ours);
+    expect(git('rev-parse', 'HEAD')).toBe(kept);
+    chronicle.use('main'); memory.settle(true, ours);
+    chronicle.fork('b', 130);
+    expect(memory.settle(true, ours)).toEqual({ status: 'here' });
+    chronicle.use('main'); memory.settle(true, ours);
+    const tip = git('rev-parse', 'HEAD');
+    review(1, 1, 'notes/unnamed', 'Something-Else', 140);
+    chronicle.fork('c', 135);
+    memory.settle(true, ours);
+    expect(git('rev-parse', 'HEAD')).toBe(tip);
+  });
+
   test("a person's change before that point stays in, a later one stays behind and is counted", () => {
     review(1, 80);
     write('notes/hand.md', 'early\n');
@@ -258,7 +286,7 @@ describe("the agent's own files", () => {
     start();
     write('notes/r1.md', 'x\n');
     as('memory(notes/r1): publish\n\nOkfy-Operation: 1\nOkfy-Actor: memory-review/1\nOkfy-Span: 1-80');
-    published.add(git('rev-parse', 'HEAD'));
+    published.set('1', 81);
     write('dna/00.md', 'dna 2\n');
     as('Update');
     chronicle.fork('side', 10);
@@ -279,6 +307,71 @@ describe('what stops it, and what it goes on from', () => {
     expect([head(), read('notes/first.md'), chronicle.records.length]).toEqual(['main', 'by hand\n', before]);
     commit('By hand');
     expect(memory.settle(true, ours)).toMatchObject({ status: 'moved', left: { byHand: 1 } });
+  });
+
+  test('proposals that wait for a decision are told as such, beside their rows in the ledger', () => {
+    twoReviews();
+    write('proposals/notes-tea.md', 'a proposal\n');
+    write('meta/memory.jsonl', `${read('meta/memory.jsonl')}{"proposal":1}\n`);
+    const held = memory.settle(true, ours);
+    expect(held).toEqual({ status: 'held', why: 'proposals', paths: ['proposals/notes-tea.md'] });
+    expect(obstacleText(held as never)).toBe('the memory folder has proposals that nobody decided on: "proposals/notes-tea.md"');
+  });
+
+  test('a file that .gitignore hides is not written over: Git refuses, in its own words, and another try leaves no second branch', () => {
+    review(1, 80, 'notes/private');
+    start();
+    git('rm', '--quiet', '--cached', 'notes/private.md');
+    write('.gitignore', '.okfy-cache/\nnotes/private.md\n');
+    git('add', '.gitignore');
+    git('commit', '--quiet', '-m', 'Private');
+    review(81, 150);
+    write('notes/private.md', 'mine alone\n');
+    chronicle.fork('side', 100);
+    // The commit of the first Review has it; the person's later one does not.
+    published.set(String(operation), 81);
+    chronicle.branches.at(-1)!.branchPoint = 80;
+    git('update-ref', 'refs/heads/kept', 'main~2');
+    chronicle.appendJson(`${NS}/bundle-memory:memory-branch`, { kind: 'bind', branch: { id: '2', name: 'side' }, ref: 'refs/heads/kept' });
+    chronicle.appendJson(`${NS}/bundle-memory:memory-branch`, { kind: 'bind', branch: { id: '1', name: 'main' }, ref: 'refs/heads/main' });
+    const first = start();
+    expect(first).toMatchObject({ status: 'held', why: 'refused', said: expect.stringContaining('notes/private.md') });
+    const kept = chronicle.records.length;
+    expect(memory.settle(true, ours)).toEqual(first);
+    expect([read('notes/private.md'), head(), chronicle.records.length]).toEqual(['mine alone\n', 'main', kept]);
+  });
+
+  test('a move that Git refused, and that nobody wants any more, is over: no later start takes a person\'s files for its own', () => {
+    twoReviews();
+    // Git does not check out a branch that another worktree has.
+    git('branch', 'memory-side', 'main~1');
+    git('worktree', 'add', '--quiet', join(root, '.git/elsewhere'), 'memory-side');
+    expect(memory.settle(true, ours)).toMatchObject({ status: 'held', why: 'refused' });
+    chronicle.use('main');
+    expect(memory.settle(true, ours)).toEqual({ status: 'here' });
+    rmSync(join(root, 'notes/r81.md'));
+    expect(start()).toEqual({ status: 'here' });
+    expect([read('notes/r81.md'), git('status', '--porcelain')]).toEqual([null, 'D notes/r81.md']);
+  });
+
+  test('the folder was put back without the branch: the memory is worked out again, not taken from the other conversation', () => {
+    twoReviews();
+    memory.settle(true, ours);
+    git('switch', '--quiet', 'main');
+    git('branch', '--quiet', '-D', 'memory-side');
+    expect(start()).toMatchObject({ status: 'moved', ref: 'refs/heads/memory-side' });
+    expect(read('notes/r81.md')).toBeNull();
+    // Renamed by hand is not gone.
+    git('branch', '--quiet', '-m', 'memory-side', 'mine');
+    expect([start(), head()]).toEqual([{ status: 'here' }, 'mine']);
+  });
+
+  test('a first start with no branch checked out: nothing is held, and it is bound once there is one', () => {
+    review(1, 80);
+    git('switch', '--quiet', '--detach');
+    expect([start(), memory.unbound, memory.elsewhere()]).toEqual([{ status: 'here' }, true, false]);
+    git('switch', '--quiet', 'main');
+    expect([memory.settle(true, ours), memory.unbound]).toEqual([{ status: 'here' }, false]);
   });
 
   test('a publication under way, and a git at work', () => {

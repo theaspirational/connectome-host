@@ -262,9 +262,10 @@ export interface SessionMemory {
  * strategy is initialized on the new branch; the Host asks before the move and says afterwards what became of it.
  */
 export interface BranchMemory {
-  /** Why the conversation should not be moved now, a sentence for the operator, or null. Nothing has moved yet. */
-  refusal(): Promise<string | null>;
-  /** What the last move did with the memory, in lines for the command's answer. Each is given once. */
+  /** Why the conversation should not be moved now, a sentence for the operator, or null. Nothing has moved yet. `to`: the
+   *  branch, where the move is to one that is there. */
+  refusal(to?: string): Promise<string | null>;
+  /** Asked once the move that `refusal` allowed has ended, however: what it did with the memory, in lines for the answer. */
   told(): string[];
 }
 

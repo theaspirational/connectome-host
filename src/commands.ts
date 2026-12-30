@@ -213,17 +213,17 @@ function movedNothing(err: unknown): Line {
  * A command that moves the conversation to another branch, where an extension moves the agent's memory along (BranchMemory):
  * asked first, so that a memory that can't go along now moves nothing, and told in the answer what became of it.
  */
-function withMemory(app: AppContext, command: string, move: () => Promise<CommandResult>): Promise<CommandResult> {
+function withMemory(app: AppContext, command: string, to: string | undefined, move: () => Promise<CommandResult>): Promise<CommandResult> {
   const memory = app.branchMemory?.();
   if (!memory) return move();
   return (async () => {
-    const refusal = await memory.refusal();
+    const refusal = await memory.refusal(to);
     if (refusal !== null) {
       return { lines: [{ text: `${command} refused: ${refusal}`, style: 'system' }, { text: '  This command moved nothing.', style: 'system' }] };
     }
     const result = await move();
-    const told = result.branchChanged ? memory.told() : [];
-    return told.length === 0 ? result : { ...result, lines: [...result.lines, ...told.map((text): Line => ({ text: `  ${text}`, style: 'system' }))] };
+    const told = memory.told();
+    return told.length === 0 || !result.branchChanged ? result : { ...result, lines: [...result.lines, ...told.map((text): Line => ({ text: `  ${text}`, style: 'system' }))] };
   })();
 }
 
@@ -1723,7 +1723,7 @@ function handleRestore(app: AppContext, name: string | undefined, requester: Ope
     }
   };
   const from = app.framework.getStore().currentBranch().name;
-  const asyncWork = withMemory(app, '/restore', () => point.messageId
+  const asyncWork = withMemory(app, '/restore', point.messageId ? undefined : point.branchName, () => point.messageId
     ? app.framework.rollbackToMessage(agent.name, {
         messageId: point.messageId,
         requester,
@@ -1801,7 +1801,7 @@ function handleCheckout(app: AppContext, name: string | undefined, requester: Op
 
   // The framework's switch, every agent's context and the `_config` mount
   // following it (switchStore).
-  const asyncWork = withMemory(app, '/checkout', () => switchStore(app, target.name, `/checkout ${name}`, {
+  const asyncWork = withMemory(app, '/checkout', target.name, () => switchStore(app, target.name, `/checkout ${name}`, {
     done: `Switched to branch ${target.name}.`,
     failed: 'Checkout failed',
   }, requester));
@@ -1897,7 +1897,7 @@ function handleBranchTo(app: AppContext, messageId: string | undefined, requeste
   if (!target) return { lines: [{ text: `No message with id ${messageId} on current branch.`, style: 'system' }] };
   const newBranchName = `rollback-at-${messageId}-${Date.now()}`;
   const from = app.framework.getStore().currentBranch().name;
-  const asyncWork = withMemory(app, '/branchto', () => app.framework.rollbackToMessage(agent.name, {
+  const asyncWork = withMemory(app, '/branchto', undefined, () => app.framework.rollbackToMessage(agent.name, {
     messageId: String(messageId),
     requester,
     branchName: newBranchName,

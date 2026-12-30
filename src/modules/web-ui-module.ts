@@ -1654,9 +1654,9 @@ export class WebUiModule implements Module {
     const note = req.note?.trim() || undefined;
     const from = this.transcriptBranchId();
     // Where an extension moves the agent's memory along: a rollback asks it first, as /branchto does. A suppression takes
-    // single rows out, and no Review of a later row goes with them.
-    const memory = app.branchMemory?.();
-    const refusal = op === 'rollback' ? await memory?.refusal() ?? null : null;
+    // single rows out and goes back to no earlier point, so nothing of the memory moves.
+    const memory = op === 'rollback' ? app.branchMemory?.() : undefined;
+    const refusal = await memory?.refusal() ?? null;
     if (refusal !== null) {
       this.send(client, { type: 'surgery-result', corrId: req.corrId, op, ok: false, agent: agentName, error: `Refused: ${refusal} Nothing was moved.` });
       return;
@@ -1694,6 +1694,7 @@ export class WebUiModule implements Module {
       this.broadcastBranchChanged();
       this.refreshAllWelcomes();
     } catch (err) {
+      memory?.told();
       const code = (err as { code?: unknown } | null)?.code;
       // A rollback or a suppression whose switch failed once chronicle had
       // moved, and whose putting the store back failed too, leaves the store

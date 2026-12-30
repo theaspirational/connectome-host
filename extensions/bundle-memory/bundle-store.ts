@@ -610,6 +610,12 @@ export class BundleStore {
     return { commit, pages };
   }
 
+  /** The `Okfy-Operation` of the last commit before `head` that changed core/, or null: it has none, or Git does not say. */
+  coreOperation(head: string): string | null {
+    const { status, stdout } = this.gitAnswer(['log', '-1', '--format=%(trailers:key=Okfy-Operation,valueonly)', head, '--', 'core/']);
+    return status === 0 ? stdout.toString('utf8').trim() || null : null;
+  }
+
   /** When anything in the page's file last changed before `head`, a move or a rewritten link included: the author's date, in UTC. Null when Git does not say. */
   pageWrittenAt(head: string, conceptId: string): string | null {
     if (!COMMIT_RE.test(head)) return null;

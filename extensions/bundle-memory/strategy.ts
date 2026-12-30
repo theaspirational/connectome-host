@@ -1456,7 +1456,7 @@ export class BundleMemoryStrategy implements ContextStrategy {
     if (publications) {
       this.coordinator.publications = publications;
       this.coordinator.releasePublications = () => this.releasePublications();
-      this.coordinator.branchMemory = { refusal: () => this.branchMoveRefusal(), told: () => this.memoryBranchTold.splice(0) };
+      this.coordinator.branchMemory = { refusal: to => this.branchMoveRefusal(to), told: () => this.branchMoveTold() };
       this.coordinator.ledgerBeforeWrite = () => this.ledgerBeforeWrite();
       // The stop of a plan that the branch before has on record stays with it, and stands again there. What of it OKFy may still
       // publish is an attempt, which stops the writes of every branch until it is settled.
@@ -6590,8 +6590,10 @@ export class BundleMemoryStrategy implements ContextStrategy {
       return;
     }
     this.coordinator.setPendingGeneration(next);
+    const operation = store.coreOperation(head);
     this.coordinator.notice('bundle-core-commit-adopted',
-      `The core committed at ${head} by somebody else is taken as ${next.tag}; it is in use from the next window on`);
+      `The core committed at ${head} ${operation !== null && this.coordinator.publications?.announcedAt(operation) != null
+        ? 'by a Review whose credit this conversation does not have yet' : 'by somebody else'} is taken as ${next.tag}; it is in use from the next window on`);
   }
 
   /**
@@ -6872,44 +6874,64 @@ export class BundleMemoryStrategy implements ContextStrategy {
   private memoryBranches: MemoryBranches | null = null;
   /** Why the memory could not follow the conversation to this branch yet. */
   private memoryBranchHeld: Extract<MemoryBranchResult, { status: 'held' }> | null = null;
-  /** What became of the memory at the last branch move, for the answer of the command that made it. */
+  /** A command that asked first (branchMoveRefusal) moves the conversation: its answer tells what became of the memory. Any other move is told in a notice. */
+  private memoryBranchAsked = false;
   private memoryBranchTold: string[] = [];
 
   /** Bring the memory to the conversation's branch (memory-branches.ts). `ready`: no publication is under way. */
   private settleMemoryBranch(journal: PublicationJournal, ready: boolean): void {
     if (!this.memoryBranches) return;
-    const waited = this.memoryBranchHeld !== null;
     let result: MemoryBranchResult;
     try {
       // A Review that is still at work may publish, and to the memory it read.
       result = this.memoryBranches.settle(ready && this.activeReviewPromise === null && !this.coordinator.isReviewInFlight(),
-        commit => journal.made(commit));
+        operation => journal.announcedAt(operation));
     } catch (err) {
       this.coordinator.recordReconcileDiagnostic('publication-unsettled', err);
-      result = { status: 'held', why: 'git' };
+      // Where the memory is the one of this branch, whoever needs its Git next says what is wrong with it.
+      result = this.memoryBranches.elsewhere() ? { status: 'held', why: 'git' } : { status: 'here' };
     }
     this.memoryBranchHeld = result.status === 'held' ? result : null;
-    if (result.status === 'held') this.memoryBranchTold = [`The memory could not follow yet: ${obstacleText(result)}. It is tried again by itself; until then no memory is written.`];
-    if (result.status !== 'moved') return;
-    const text = leftBehindText(result.left) ?? `The memory is the one of this branch again, in Git as ${result.ref.slice('refs/heads/'.length)}.`;
+    if (result.status === 'here') return;
+    const text = result.status === 'held'
+      ? `The memory could not follow yet: ${obstacleText(result)}. It is tried again by itself; until then no memory is written.`
+      : leftBehindText(result.left) ?? `The memory is the one of this branch again, in Git as ${result.ref.slice('refs/heads/'.length)}.`;
+    if (this.memoryBranchAsked) this.memoryBranchTold.push(text);
+    // What holds it is told as every stop of the publications is (releasePublications).
+    if (result.status === 'held') return;
     console.log(`[bundle-memory] ${text}`);
-    if (waited) this.coordinator.notice('bundle-memory-branch', text);
-    else this.memoryBranchTold = [text];
+    if (!this.memoryBranchAsked) this.coordinator.notice('bundle-memory-branch', text);
   }
 
-  /** Why no command should take the conversation to another branch now, said before anything moves, or null. */
-  private async branchMoveRefusal(): Promise<string | null> {
-    // What an earlier move left untold is none of this command's.
+  /** Why no command should take the conversation to another branch (`to`, where it is one that is there) now, said before anything moves, or null. */
+  private async branchMoveRefusal(to?: string): Promise<string | null> {
     this.memoryBranchTold = [];
+    this.memoryBranchAsked = true;
+    const refusal = await this.branchMoveObstacle(to);
+    if (refusal !== null) this.memoryBranchAsked = false;
+    return refusal;
+  }
+
+  /** What an asked move did with the memory; the next move is asked about anew. */
+  private branchMoveTold(): string[] {
+    this.memoryBranchAsked = false;
+    return this.memoryBranchTold.splice(0);
+  }
+
+  private async branchMoveObstacle(to?: string): Promise<string | null> {
+    // Its memory is in place already: nothing of Git moves, whatever stands against that.
+    if (!this.memoryBranches || (to !== undefined && this.memoryBranches.isOf(to))) return null;
+    if (this.activeReviewPromise || this.coordinator.isReviewInFlight()) return 'a Memory Review is at work, and what it writes belongs to this branch. Try again once it has ended.';
+    // OKFy repairs first what an interruption left: a publication, the end of the ledger, a dead git's lock.
+    await this.releasePublications();
     const journal = this.coordinator.publications;
     if (!journal || !this.memoryBranches) return null;
-    if (this.activeReviewPromise || this.coordinator.isReviewInFlight()) return 'a Memory Review is at work, and what it writes belongs to this branch. Try again once it has ended.';
-    if (journal.outstanding().length > 0) await this.releasePublications();
     if (journal.fault !== null || journal.outstanding().length > 0) return 'a write to the memory is not settled yet. Try again in a minute.';
     try {
       const obstacle = this.memoryBranches.obstacle();
       return obstacle && `${obstacleText(obstacle)}. ${obstacle.why === 'uncommitted' ? 'Commit them or undo them, then try again'
-        : obstacle.why === 'detached' ? 'Check out its branch, then try again' : 'Try again once it is gone'}.`;
+        : obstacle.why === 'proposals' ? 'Accept or reject them in OKFy, then try again'
+          : obstacle.why === 'detached' ? 'Check out its branch, then try again' : 'Try again once it is gone'}.`;
     } catch (err) {
       this.coordinator.recordReconcileDiagnostic('publication-unsettled', err);
       return "the memory folder's Git gave no answer.";
@@ -7091,9 +7113,12 @@ export class BundleMemoryStrategy implements ContextStrategy {
       this.stopForPublications(refused);
       return refused;
     }
-    if (this.memoryBranchHeld) {
+    if (this.memoryBranchHeld || this.memoryBranches?.unbound) {
       // Ahead of everything that compares the state with main: until it followed, main is the memory of another branch.
       const contradicted = journal.outstanding().length > 0 ? await this.settleStoredPublications(journal) : new Map<string, unknown>();
+      if (gone()) return null;
+      // An end of the ledger that a killed client left, and a dead git's lock, are OKFy's to repair. What it can't is told below.
+      if (this.memoryBranchHeld && this.coordinator.reviewMemory?.publications) await this.settleLedger(gone, () => {});
       if (gone()) return null;
       this.settleMemoryBranch(journal, journal.fault === null && journal.outstanding().every(a => contradicted.has(a.attempt)));
       if (this.memoryBranchHeld) {
