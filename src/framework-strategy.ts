@@ -11,7 +11,7 @@ import { resolveProvider, type Recipe, type RecipeKvUnifiedConfig, type RecipeSt
 import { anthropicCacheReadMultiplier, openaiCacheMultipliers } from './call-pricing.js';
 import { resolvePromptCaching } from './framework-agent-config.js';
 import { getDefaultModelLimits } from './model-limits.js';
-import { StreamCompaction, compactsAt, streamRoom, type StreamRoom } from './strategies/stream-compaction.js';
+import { StreamCompaction, streamRoom, type StreamRoom } from './strategies/stream-compaction.js';
 import { memoryDefaults } from './memory-defaults.js';
 import { defaultRecentWindowTokens, headWindowTokens } from './recipe-fit.js';
 import { FrontdeskStrategy } from './strategies/frontdesk-strategy.js';
@@ -96,6 +96,7 @@ function forkStrategy(recipe: Recipe, model: string, from: ForkedWindow): Contex
     ...forkRoom(recipe, model, from.room),
     compressionModel: model,
     summaryParticipant: from.participant,
+    isAlso: name => name.startsWith('reader/'),
     maxMessageTokens: from.maxMessageTokens,
     task: 'You are a copy of the agent whose conversation this is. You read one channel for it and report with the tools you were given for that.',
     fork: true,
@@ -243,17 +244,9 @@ export function buildSubconsciousConfig(
   const sub = recipe.subconscious;
   if (!sub) return undefined;
   if (sub.reader !== 'forks') return sub;
-  const reader = sub.model ?? model;
-  const { contextBudgetTokens, maxTokens = DEFAULT_MAX_TOKENS } = recipe.agent;
-  // A turn grows by its rounds without a compile. One that has grown past the size at which it compacts goes through one.
-  const compacts = extensions?.compactingSubagents.has(recipe.agent.strategy?.type ?? '') === true && typeof contextBudgetTokens === 'number';
-  return {
-    ...sub,
-    ...(compacts ? {
-      physicalWindowTokens: compactsAt(forkRoom(recipe, reader, contextBudgetTokens - maxTokens), contextBudgetTokens - maxTokens) + BESIDE_MESSAGES_TOKENS + maxTokens,
-    } : {}),
-    strategyFactory: () => buildFrameworkStrategy(recipe, reader, timeZone, extensions, undefined, true),
-  };
+  // A strategy that makes its fork's own compaction makes it for the reader's model; any other is the agent's, whose folds it reuses.
+  const compacts = extensions?.compactingSubagents.has(recipe.agent.strategy?.type ?? '') === true;
+  return { ...sub, strategyFactory: () => buildFrameworkStrategy(recipe, compacts ? sub.model ?? model : model, timeZone, extensions, undefined, true) };
 }
 
 /**

@@ -2381,12 +2381,12 @@ export class SubagentModule implements Module {
         compressionModel: model,
         ...(!parentAgent ? {}
           : !this.config.compaction ? this.launchContext(kind, parentAgent, model, given, maxTokens)
-          : {
-              name: 'compacting',
-              // A fork's copy is cut as its parent's own window is, so that the two requests begin alike.
-              maxMessageTokens: parentMessageCap ?? SUBAGENT_STRATEGY.maxMessageTokens,
-              ...this.compactingContext(kind, parentAgent, model, given, maxTokens),
-            }),
+          : (() => {
+              const context = this.compactingContext(kind, parentAgent, model, given, maxTokens);
+              // A fork's copy is cut as its parent's own window is, or not at all, so that the two requests begin alike.
+              const cap = parentMessageCap ?? (kind === 'fork' ? context.compaction.own : SUBAGENT_STRATEGY.maxMessageTokens);
+              return { name: 'compacting', maxMessageTokens: cap, ...context };
+            })()),
       },
       ...(proseRouting !== undefined ? { proseRouting } : {}),
       tools: {
@@ -3255,7 +3255,6 @@ export class SubagentModule implements Module {
    *  change follows the operator's current policy, not the one the launch was stored under. */
   private agentConfig(launch: ResumableLaunch, agentName: string, task: string, copied = false) {
     const { compaction } = launch.strategy;
-    const binding = thinkingBindingSettings(launch.model, this.config.provider);
     // It also thinks as the agent does: a provider may keep nothing of a prefix whose settings for that differ.
     const root = compaction !== undefined && launch.kind === 'fork' && this.config.parentAgentName !== undefined
       ? this.getFramework().getAgent(this.config.parentAgentName) : null;
@@ -3269,13 +3268,7 @@ export class SubagentModule implements Module {
       ...(launch.strategy.contextBudgetTokens !== undefined ? { contextBudgetTokens: launch.strategy.contextBudgetTokens } : {}),
       // A stored launch never runs locked: a subagent has no lock of its own.
       ...(launch.proseRouting !== undefined ? { proseRouting: subagentProseRouting(launch.proseRouting) } : {}),
-      ...binding,
-      // A stream grows by its rounds without a compile. Where it has grown past the size at which it compacts, the next
-      // round goes through one. The rest of the request is priced as at the launch.
-      ...(compaction !== undefined ? {
-        physicalWindowTokens: Math.min(binding.physicalWindowTokens ?? Infinity,
-          compactsAt(compaction, launch.kind === 'fork' ? compaction.own : 0) + this.estimatePromptTokens(launch.systemPrompt, [], this.getFramework().getAllTools()) + launch.maxTokens),
-      } : {}),
+      ...thinkingBindingSettings(launch.model, this.config.provider),
       // The recipe's caching settings, gated on this subagent's own model
       // where Bedrock decides per model, for the requests this agent sends
       // itself (#339). Its strategy's compression calls set no promptCaching
@@ -3717,7 +3710,7 @@ export class SubagentModule implements Module {
             // its copy again; a parent that can't fold that far gets all its room.
             const { contextBudgetTokens, recentWindowTokens } = launch.strategy;
             // One that compacts takes the parent's window as it stands, so that its request begins as the parent's does.
-            const compiled = compiledWithoutStoredInjections(launch.strategy.compaction !== undefined ? await copyWithin(Number.MAX_SAFE_INTEGER) : await copyWithin(recentWindowTokens).catch(() => {
+            const compiled = launch.strategy.compaction !== undefined ? (await copyWithin(Number.MAX_SAFE_INTEGER)).messages : compiledWithoutStoredInjections(await copyWithin(recentWindowTokens).catch(() => {
               cancel.throwIfFired();
               return copyWithin(contextBudgetTokens === undefined ? DEFAULT_MESSAGE_ROOM : contextBudgetTokens - launch.maxTokens);
             }));

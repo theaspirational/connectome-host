@@ -377,6 +377,8 @@ test('unfinished work inside the store is refused by name', async () => {
   helper.addMessage('spawn-one-1', say('Done.'));
   helper.close();
   await state('modules/subagent/state', { agents: { one: { status: 'completed' } } })();
+  await state('subagent/spawn-one-1/windowed:anchor', { anchor: 1 })();
+  await state('subagent/spawn-one-1/compaction:state', { v: 1, records: [], pruned: [] })();
   await state('tune-out/agent/stop-stamp', { v: 1, at: 1 })();
   await state('tune-out/agent/last-looks', { v: 1 })();
   // A finished tool round is settled.

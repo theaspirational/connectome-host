@@ -336,7 +336,7 @@ const known = [
   /^framework\/(state|dendrite|dendrite\/ended|deferred-writes|inference-log|process-log|tool-result-guard|conversation-router|turn-checkpoints(\/tree)?)$/,
   /^agents\/.+\/(window|context|thinking-binding|autobio:[a-z-]+|kvunified:[a-z-]+|windowed:anchor|compaction:state)$/i,
   // An ended subagent's own conversation: residentsOf refuses one that was cut off, and so does the module's record.
-  /^subagent\/.+\/(messages|window|context|thinking-binding|autobio:[a-z-]+|kvunified:[a-z-]+)$/i,
+  /^subagent\/.+\/(messages|window|context|thinking-binding|windowed:anchor|compaction:state|autobio:[a-z-]+|kvunified:[a-z-]+)$/i,
   /^tune-out\/.+\/(stop-stamp|last-looks)$/,
   /^modules\/(about|history|lessons|settings|subagent|subscription-gc|time|toolsets|tui|workspace)\/state$/,
 ];

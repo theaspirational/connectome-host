@@ -20,7 +20,7 @@ async function open(path: string, options: Partial<StreamCompactionOptions> = {}
     asked.push(request);
     return { content: [{ type: 'text', text: 'SUMMARY OF WHAT WAS DONE' }], stopReason: 'end_turn', usage: { inputTokens: 1, outputTokens: 1 } };
   } } as unknown as Membrane;
-  const strategy = new StreamCompaction({ own: OWN, most: 160_000, compressionModel: 'm', summaryParticipant: 'helper', task: TASK, ...options });
+  const strategy = new StreamCompaction({ own: OWN, most: 160_000, beside: 30_000, compressionModel: 'm', summaryParticipant: 'helper', task: TASK, ...options });
   const manager = await ContextManager.open({ path, strategy, membrane });
   /** As agent-framework compiles for it: a compile refused while it compacts waits for that. */
   const compile = async () => {
@@ -42,7 +42,7 @@ const place = () => { const dir = mkdtempSync(join(tmpdir(), 'stream-compaction-
 
 describe('where it begins', () => {
   test("the agent's own room is the measure, and the model's window only bounds it", () => {
-    expect(streamRoom({ own: OWN, beside: 36_000 })).toEqual({ own: OWN, most: 154_000 });
+    expect(streamRoom({ own: OWN, beside: 36_000 })).toEqual({ own: OWN, most: 154_000, beside: 36_000 });
     expect(streamRoom({ own: 300_000, beside: 36_000 }).most).toBe(300_000); // the agent's own requests are as large
     expect(streamRoom({ own: OWN, beside: 36_000, window: 1_000_000, windowIsSure: true }).most).toBe(964_000);
     expect(streamRoom({ own: OWN, beside: 36_000, window: 1_000_000 }).most).toBe(154_000);
@@ -86,6 +86,7 @@ test("a fork born with nearly all of the agent's room keeps that window as it is
   for (let i = 0; i < 13; i++) manager.addMessage(i % 2 ? 'user' : 'helper', text(10_000, `the agent's ${i}.`));
   manager.addMessage('user', [{ type: 'text', text: `You are the fork. ${TASK}` }]);
   const born = await compile();
+  expect(strategy.streamWindowTokens).toBeGreaterThan(170_000 + 30_000);
   for (let i = 0; i < 3; i++) manager.addMessage(i % 2 ? 'user' : 'helper', text(10_000, `its own ${i}.`));
   expect((await settled()).slice(0, born.length)).toEqual(born);
   expect(asked).toHaveLength(0);
@@ -96,7 +97,8 @@ test("a fork born with nearly all of the agent's room keeps that window as it is
   expect(after[0]).toContain(TASK);
   expect(after.some(row => row.startsWith("the agent's"))).toBe(false);
 
-  // From then on it begins at the usual size.
+  // From then on it begins at the usual size, and a stream that runs on goes through a compile there.
+  expect(strategy.streamWindowTokens).toBe(114_892 + 30_000);
   for (let i = 0; i < 11; i++) manager.addMessage(i % 2 ? 'user' : 'helper', text(10_000, `later ${i}.`));
   await settled();
   expect(asked).toHaveLength(2);
@@ -126,6 +128,11 @@ test('old tool results are left out before anything is summarized, but never the
   expect(left[1]).toContain(TASK);
   expect(left[2]).toStartWith('[tool result omitted');
   expect(left.at(-1)).toBe(long);
+  // A later result that only repeats the task is one like any other.
+  round('echo', `${TASK} ${long}`);
+  for (let i = 0; i < 9; i++) round(`s${i}`, long);
+  await settled();
+  expect((await results()).filter(result => result.includes(TASK))).toHaveLength(1);
   manager.close();
 });
 
@@ -140,6 +147,16 @@ test('a fork whose model takes less than its agent has compacts before its first
   manager.close();
 });
 
+test('a copy asked of a stream that has outgrown its room, for a fork of it, is all of its window', async () => {
+  const { manager, asked } = await open(place());
+  manager.addMessage('user', [{ type: 'text', text: TASK }]);
+  for (let i = 0; i < 20; i++) manager.addMessage(i % 2 ? 'user' : 'helper', text(10_000, `row ${i}.`));
+  const { messages } = await manager.compile({ maxTokens: Number.MAX_SAFE_INTEGER, reserveForResponse: 0 }, undefined, { dryRun: true });
+  expect(messages).toHaveLength(21);
+  expect(asked).toHaveLength(0);
+  manager.close();
+});
+
 test("a reader fork starts where the agent's window starts, with the notes that open it, before a summary too", async () => {
   const path = place();
   const agent = await ContextManager.open({ path });
@@ -147,15 +164,17 @@ test("a reader fork starts where the agent's window starts, with the notes that 
   const anchor = agent.getAllMessages()[3]!.sequence;
   agent.close();
   const note = { index: 0, participant: 'user', content: [{ type: 'text' as const, text: 'what came before' }] };
-  const { manager, asked, compile, settled } = await open(path, { fork: true, summaryParticipant: 'Agent', start: { anchor, opening: [note] } });
+  const { manager, asked, compile, settled } = await open(path, { fork: true, summaryParticipant: 'Agent', start: { anchor, opening: [note] }, isAlso: name => name.startsWith('reader/') });
   const first = await compile();
   expect(first).toHaveLength(11);
   expect(first[0]).toBe('what came before');
   expect(first[1]).toStartWith('row 3.');
   expect(first.at(-1)).toStartWith('row 12.');
-  for (let i = 0; i < 5; i++) manager.addMessage(i % 2 ? 'user' : 'Agent', text(10_000, `read ${i}.`));
+  for (let i = 0; i < 6; i++) manager.addMessage(i % 2 ? 'user' : 'reader/Agent/1/2', text(10_000, `read ${i}.`));
   const after = await settled();
   expect(asked).toHaveLength(1);
+  // Its own rows are no turn of somebody else's to cut at.
+  expect(after[3]).toStartWith('read 5.');
   expect([after[0], after[1]!.includes(TASK), after[2]]).toEqual(['what came before', true, 'SUMMARY OF WHAT WAS DONE']);
   manager.close();
 });
