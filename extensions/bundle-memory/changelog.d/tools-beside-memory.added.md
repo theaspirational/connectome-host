@@ -7,3 +7,15 @@
   refused says why: `conversations`, `modules.setup`, `modules.selfUpdate`,
   `agent.toolPresentation`, another place for the reminders, and
   `modules.instructions` in the system text.
+  `modules.fleet` gives what a shell gives: see the pilot's README.
+- **bundle-memory: subagents and forks compact by context-manager's
+  `CompactingStrategy`** instead of the default fold hierarchy, so that a long
+  task does not end at the context limit. The task stays word for word. A worker
+  begins at 80% of the agent's own room for messages, a fork once it has added
+  40,000 tokens to the window it was born with, and `subagent--fork` now begins
+  with exactly the agent's request (tools, system text, messages, reasoning
+  settings), so that it reads the agent's cache. A subagent that an earlier
+  version started resumes with the strategy it had.
+- **Existing agents with `modules.wake.judge`:** the judge's request was refused
+  by the request guard, which made every message wake the agent. It now goes
+  out, so the judge decides as the recipe says.

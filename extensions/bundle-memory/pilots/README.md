@@ -1410,9 +1410,22 @@ agents apart by what the framework marks on each provider request:
   as before, and so is a request that names nobody.
 - **A fork of it** (`subagent--fork`, a reader with `reader: "forks"`) goes on
   under the same pack. It takes no Review, activates nothing and writes nothing.
-  A reader has the window as it stood when it was made (`MemoryForkStrategy`).
+  A reader has the window as it stood when it was made.
 - **A worker** (`subagent--spawn`, the persistent reader) works by the prompt it
   was given, without the pack.
+
+Both compact by context-manager's `CompactingStrategy` (the Host's
+`StreamCompaction`), each on its own: old tool results are left out first, then
+the older messages become one summary, by a prompt without the pack, and the
+task stays word for word. The measure is the agent's own room
+(`contextBudgetTokens` less `maxTokens`), never the window of the model, which
+only bounds it. A worker begins at 80% of that room, a fork not before it has
+added 40,000 tokens to what it was born with. Until then a fork's requests begin
+as the agent's do (tools, system text and messages), from the provider's cache.
+
+`modules.fleet: true` lets the agent start any recipe, its own or one from a web
+address, and a recipe can name any command. It is a shell in another form, and
+a child can reach the memory's files. `allowedRecipes` narrows it.
 
 Forks and workers may search and read the notes and the timeline. Only the
 owner's conversation is reviewed: of a subagent the memory gets what it reports.

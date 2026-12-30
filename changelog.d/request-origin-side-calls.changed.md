@@ -1,2 +1,4 @@
-- **Recipe extensions:** a strategy factory is told when its instance is for a fork of the agent (`fork: true` in its context). The lesson retrieval and the fetch tool's page questions mark their requests with agent-framework's `markRequestOrigin`, so a request guard can tell them from the agent's own.
+- **Recipe extensions:** a strategy factory is told when its instance is for a fork of the agent (`fork` in its context, which makes the Host's compacting strategy for it). The lesson retrieval and the fetch tool's page questions mark their requests with agent-framework's `markRequestOrigin`, so a request guard can tell them from the agent's own.
 - **Operators:** a session whose `sessions.json` is missing is selected again also where the store holds ended subagents or a tune-out that is over.
+- **Recipe extensions:** `registerStrategy(type, factory, { subagents: 'compacting' })` has the subagents of an agent with that strategy compact (one summary, the task word for word) instead of folding.
+- **Lesson retrieval:** its two questions to the model have room for a reply of 4,096 tokens instead of 500, which a model that always thinks could use up before its answer.

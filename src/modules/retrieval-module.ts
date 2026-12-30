@@ -362,7 +362,7 @@ export class RetrievalModule implements Module {
         },
       ],
       system: CONCEPT_FLAG_PROMPT,
-      config: { model, maxTokens: 500, temperature: 0 },
+      config: { model, maxTokens: 4_096, temperature: 0 },
       ...(providerParams ? { providerParams } : {}),
     };
 
@@ -458,7 +458,7 @@ export class RetrievalModule implements Module {
         },
       ],
       system: RELEVANCE_VALIDATION_PROMPT,
-      config: { model, maxTokens: 500, temperature: 0 },
+      config: { model, maxTokens: 4_096, temperature: 0 },
       ...(providerParams ? { providerParams } : {}),
     };
 

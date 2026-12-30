@@ -2500,7 +2500,7 @@ export class SubagentModule implements Module {
     cut: ReadonlyArray<'orientation' | 'task' | 'call'>,
     delivery: LaunchDelivery,
     canSpawn: boolean,
-    capTokens: number,
+    capTokens: number = SUBAGENT_STRATEGY.maxMessageTokens,
   ): SubagentFailure {
     const inheritsContext = delivery.kind === 'fork-result' && canSpawn;
     const cap = formatTokens(capTokens);
