@@ -202,6 +202,7 @@ export function SurgeryDialog(props: {
                 <Show when={r().mountError}>
                   <div class="text-xs text-amber-200/90 mb-1">Done, but the _config mount wasn't refreshed: {r().mountError}. The gate's files may still be the previous branch's.</div>
                 </Show>
+                <For each={r().memory ?? []}>{(line) => <div class="text-xs text-neutral-300 mb-1">{line}</div>}</For>
                 {/* A rollback on a presented window (agent-framework #291) cuts at the
                     write that showed the target, so rows after it can stay. */}
                 <Show when={(r().returnedToArrivals ?? 0) > 0}>

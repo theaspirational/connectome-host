@@ -850,13 +850,16 @@ describe.skipIf(!OKFY_PYTHON)(`B3 gap retry with real OKFy (${SUPPORTS_GIT_PUBLI
     expect(gapAccounts(h)).toMatchObject([{ throughSequence: gap.throughSequence, attempts: 0, reason: 'not-tried' }]);
     expect(h.coordinator.store.gapHistory(gap.ordinal, gap.fromSequence, gap.throughSequence, Date.parse(gap.recordedAt), h.cm.getStore().currentSequence()))
       .toBe('wrote');
+    // The look that the move itself began reads on the gap's own page that notes were changed. The memory stays: that Review
+    // read only rows this branch has too.
+    for (let i = 0; i < 2; i++) await h.strategy.releasePublications();
     expect(await tickLateAt(h, clock.now + 30 * RETRY_DAY)).toBe(0);
     expect(h.strategy.getV1GapRetryStatus()).toEqual([
-      { gap: gap.ordinal, attempts: 0, reason: 'history-unproven', held: true },
+      { gap: gap.ordinal, attempts: 0, reason: 'notes-written', held: true },
     ]);
     expect(pack.head()).toBe(headAfterWrite);
 
-    // Same after a cold restart, which also reads on the gap's own page that notes were changed.
+    // Same after a cold restart.
     const r = await h.reopen();
     expect(await tickLateAt(r, clock.now + 60 * RETRY_DAY)).toBe(0);
     expect(r.strategy.getV1GapRetryStatus()).toEqual([

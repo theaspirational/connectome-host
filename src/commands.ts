@@ -48,7 +48,7 @@ import {
   trackOperatorWork,
 } from './session-switch.js';
 import { noMemoryRefusal, noStoreRefusal, SessionIndexSaveError, type SessionMeta } from './session-manager.js';
-import type { SessionMemory } from './extensions.js';
+import type { BranchMemory, SessionMemory } from './extensions.js';
 import { hostUpdate, type UpdateAnswer } from './update/update.js';
 import {
   COMMAND_WAYS, PAGE_WAYS, cliWays, goBackLines, goBackUnread, statusLines, type UpdateWays,
@@ -81,6 +81,8 @@ interface AppContext {
   switchSession(id: string): Promise<unknown>;
   /** What keeps the memory of each session apart, where an extension does. */
   sessionMemory?: () => SessionMemory | undefined;
+  /** What moves the agent's memory along with the conversation, where an extension does. */
+  branchMemory?: () => BranchMemory | undefined;
 }
 
 export type { Line };
@@ -205,6 +207,24 @@ function movedNothing(err: unknown): Line {
       : '  This command moved nothing.',
     style: 'system',
   };
+}
+
+/**
+ * A command that moves the conversation to another branch, where an extension moves the agent's memory along (BranchMemory):
+ * asked first, so that a memory that can't go along now moves nothing, and told in the answer what became of it.
+ */
+function withMemory(app: AppContext, command: string, to: string | undefined, move: () => Promise<CommandResult>): Promise<CommandResult> {
+  const memory = app.branchMemory?.();
+  if (!memory) return move();
+  return (async () => {
+    const refusal = await memory.refusal(to);
+    if (refusal !== null) {
+      return { lines: [{ text: `${command} refused: ${refusal}`, style: 'system' }, { text: '  This command moved nothing.', style: 'system' }] };
+    }
+    const result = await move();
+    const told = memory.told();
+    return told.length === 0 || !result.branchChanged ? result : { ...result, lines: [...result.lines, ...told.map((text): Line => ({ text: `  ${text}`, style: 'system' }))] };
+  })();
 }
 
 /**
@@ -1703,7 +1723,7 @@ function handleRestore(app: AppContext, name: string | undefined, requester: Ope
     }
   };
   const from = app.framework.getStore().currentBranch().name;
-  const asyncWork = point.messageId
+  const asyncWork = withMemory(app, '/restore', point.messageId ? undefined : point.branchName, () => point.messageId
     ? app.framework.rollbackToMessage(agent.name, {
         messageId: point.messageId,
         requester,
@@ -1729,7 +1749,7 @@ function handleRestore(app: AppContext, name: string | undefined, requester: Ope
       }).catch((err: unknown) => ({
         lines: [{ text: `Restore failed: ${messageOf(err)}`, style: 'system' as const }],
       }))
-    : toHead(false);
+    : toHead(false));
 
   return {
     lines: [{ text: `Restoring to checkpoint "${name}"...`, style: 'system' }],
@@ -1781,10 +1801,10 @@ function handleCheckout(app: AppContext, name: string | undefined, requester: Op
 
   // The framework's switch, every agent's context and the `_config` mount
   // following it (switchStore).
-  const asyncWork = switchStore(app, target.name, `/checkout ${name}`, {
+  const asyncWork = withMemory(app, '/checkout', target.name, () => switchStore(app, target.name, `/checkout ${name}`, {
     done: `Switched to branch ${target.name}.`,
     failed: 'Checkout failed',
-  }, requester);
+  }, requester));
 
   return {
     lines: [{ text: `Switching → branch ${target.name}...`, style: 'system' }],
@@ -1877,7 +1897,7 @@ function handleBranchTo(app: AppContext, messageId: string | undefined, requeste
   if (!target) return { lines: [{ text: `No message with id ${messageId} on current branch.`, style: 'system' }] };
   const newBranchName = `rollback-at-${messageId}-${Date.now()}`;
   const from = app.framework.getStore().currentBranch().name;
-  const asyncWork = app.framework.rollbackToMessage(agent.name, {
+  const asyncWork = withMemory(app, '/branchto', undefined, () => app.framework.rollbackToMessage(agent.name, {
     messageId: String(messageId),
     requester,
     branchName: newBranchName,
@@ -1908,7 +1928,7 @@ function handleBranchTo(app: AppContext, messageId: string | undefined, requeste
         ],
         branchChanged: true,
       };
-    }, (err: unknown) => rollbackFailed(app, from, 'branchto failed', err));
+    }, (err: unknown) => rollbackFailed(app, from, 'branchto failed', err)));
   return { lines: [{ text: `Branching at [${messageId}] -> "${newBranchName}"...`, style: 'system' }], asyncWork };
 }
 

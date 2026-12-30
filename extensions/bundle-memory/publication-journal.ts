@@ -309,6 +309,9 @@ export class PublicationJournal {
   /** The commit of the latest publication that is proven, over all branches. */
   published(): string | undefined { return [...this.attempts.values()].filter(a => a.intent?.outcome === 'published').at(-1)?.intent?.new; }
 
+  /** Where in the store the last attempt of an operation was opened that OKFy announced, on whichever branch; null where there is none. */
+  announcedAt(operationId: string): number | null { return this.of(operationId).filter(a => a.intent !== null).map(a => this.opened.get(a.attempt) ?? 0).at(-1) ?? null; }
+
   /** The latest attempt opened. */
   last(): PublicationAttempt | undefined { return [...this.attempts.values()].at(-1); }
 
