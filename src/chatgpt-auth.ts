@@ -175,7 +175,7 @@ export class ChatGptAuth implements CodexAuthProvider {
   }
 
   private externalLoginMessage(): string {
-    return `The Host reads ${this.file}, in the Codex CLI's format. Sign in there (kitchen login for an agent of connectome-kitchen, or ` +
+    return `The Host reads ${this.file}, in the Codex CLI's format. Sign in there (connectome login for an agent of connectome-kitchen, or ` +
       `CODEX_HOME=${shellQuote(this.codexHome)} codex -c 'cli_auth_credentials_store="file"' login), then retry; no restart is needed.`;
   }
 
