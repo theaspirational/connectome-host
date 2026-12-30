@@ -100,14 +100,10 @@ interface Episode {
   key: string;
   kinds: Map<string, ActiveKind>;
   since: number;
-  /** Reply notices posted or being posted, by channel; one that fails is taken out. */
   notified: Map<string, number>;
-  /** Channels a reply notice reached, whatever became of a later one: the
-   *  recovery line goes to these. */
+  /** Channels a reply notice reached. A repeat that fails takes the channel out
+   *  of `notified`, not out of here, so it is still owed the recovery line. */
   told: Set<string>;
-  /** Channels whose reply notice was refused before it was sent, for a reason
-   *  that doesn't park: when, and in which `reconnectEpoch`. */
-  replyRefused: Map<string, { at: number; epoch: number }>;
   replyPosting: Set<string>;
   pending: Set<string>;
   statusHeard: Map<string, Set<string>>;
@@ -123,6 +119,10 @@ interface OwedLine {
   text: string;
   key: string;
   clearedKind?: string;
+  /** A recovery line for a channel whose last repeat failed. It is dropped
+   *  while another reply notice is on its way there, and a new outage still
+   *  posts a notice of its own. */
+  repeatFailed?: boolean;
 }
 
 const TIER_RANK: Record<NoticeTier, number> = { silent: 0, status: 1, reply: 2 };
@@ -228,10 +228,6 @@ interface Registry {
   publishForAgent?: (channelId: string, text: string, agentName: string) => Promise<PublishResult>;
 }
 
-/** `refused`: nothing was sent, for a reason outside PARKED_REFUSALS. A failure
- *  whose outcome is unknown, such as a timeout, isn't one. */
-type PostResult = { ok: boolean; reflush: boolean; refused?: boolean };
-
 type PublishResult = { success: boolean; error?: string; reason?: PublishRefusalReason };
 
 /**
@@ -272,6 +268,8 @@ export class NoticesModule implements Module {
   private warnedServers = false;
   private reconnectEpoch = 0;
   private postsOpen = 0;
+  /** Reply notices on their way, by channel, whichever outage they are for. */
+  private repliesUnderWay = new Map<string, number>();
   private owedLines = new Map<string, OwedLine[]>();
   private flushChain: Promise<void> = Promise.resolve();
   private home: NoticeHome | null = null;
@@ -522,7 +520,7 @@ export class NoticesModule implements Module {
     }
     const ep: Episode = {
       id, key, kinds: new Map([[kind, { tier, until, at: this.now(), seq: 0 }]]), since: this.now(),
-      notified: new Map(), told: new Set(), replyRefused: new Map(), replyPosting: new Set(), pending: new Set(), statusHeard: new Map(), statusPosting: new Map(), statusOwedClear: new Map(), nextSeq: 1, markedForms: new Set(),
+      notified: new Map(), told: new Set(), replyPosting: new Set(), pending: new Set(), statusHeard: new Map(), statusPosting: new Map(), statusOwedClear: new Map(), nextSeq: 1, markedForms: new Set(),
     };
     this.episodes.set(id, ep);
     this.scheduleStatus(ep);
@@ -557,12 +555,16 @@ export class NoticesModule implements Module {
         void this.post(ch, statusClearText(subject, kind, still), ep, { track: false, owe: { key: ep.key, clearedKind: kind } });
       }
     }
-    // The next outage tries afresh; a post still under way keeps the old map.
-    if (wasReply && !stillReply) ep.replyRefused = new Map();
     if (opts.superseded || !wasReply || stillReply) return;
-    for (const ch of ep.told) {
+    for (const ch of ep.notified.keys()) {
       if (ep.replyPosting.has(ch)) continue;
       void this.post(ch, replyClearText(subject), ep, { track: false, owe: { key: ep.key } });
+    }
+    for (const ch of ep.told) {
+      if (ep.notified.has(ch) || this.repliesUnderWay.has(ch)) continue;
+      const line = { text: replyClearText(subject), key: ep.key, repeatFailed: true };
+      // Without the episode, whose pending notice for the channel stays.
+      void this.post(ch, line.text, undefined, { track: false, owe: line, recheck: line });
     }
     ep.notified.clear();
     ep.told.clear();
@@ -696,20 +698,17 @@ export class NoticesModule implements Module {
   }
 
   private async postReply(ep: Episode, channelId: string): Promise<void> {
-    const at = this.now();
-    const epoch = this.reconnectEpoch;
-    const refusals = ep.replyRefused;
-    const last = refusals.get(channelId);
-    // A reconnect may have brought the permission that was missing.
-    if (last?.epoch === epoch && at - last.at < this.renotifyMs) return;
     const subject = ep.key || this.config.agentName || 'the agent';
     const primary = primaryKind(ep);
-    ep.notified.set(channelId, at);
+    ep.notified.set(channelId, this.now());
     ep.replyPosting.add(channelId);
+    this.repliesUnderWay.set(channelId, (this.repliesUnderWay.get(channelId) ?? 0) + 1);
     const r = await this.post(channelId, replyNoticeText(subject, primary), ep, { track: true, kind: primary.kind });
     ep.replyPosting.delete(channelId);
+    const others = this.repliesUnderWay.get(channelId)! - 1;
+    if (others > 0) this.repliesUnderWay.set(channelId, others);
+    else this.repliesUnderWay.delete(channelId);
     if (!r.ok) ep.notified.delete(channelId);
-    if (r.refused) refusals.set(channelId, { at, epoch });
     if (r.reflush) this.reflush(ep, channelId);
     if (!r.ok) return;
     const live = this.agentEpisode();
@@ -765,7 +764,7 @@ export class NoticesModule implements Module {
       for (let i = 0; i < lines.length; i++) {
         const line = lines[i]!;
         if (this.absorbIfOvertaken(channelId, line)) continue;
-        const r = await this.post(channelId, line.text, undefined, { track: false, owe: false });
+        const r = await this.post(channelId, line.text, undefined, { track: false, owe: false, ...(line.repeatFailed ? { recheck: line } : {}) });
         if (r.ok) continue;
         const meanwhile = this.owedLines.get(channelId) ?? [];
         this.owedLines.set(channelId, [...lines.slice(i), ...meanwhile].slice(-OWED_LINES_CAP));
@@ -776,14 +775,13 @@ export class NoticesModule implements Module {
 
   private absorbIfOvertaken(channelId: string, line: OwedLine): boolean {
     const ep = this.episodes.get(line.key);
-    if (!ep) return false;
     if (line.clearedKind === undefined) {
-      if (episodeTier(ep) !== 'reply') return false;
-      if (!ep.notified.has(channelId)) ep.notified.set(channelId, this.now());
+      if (!ep || episodeTier(ep) !== 'reply') return line.repeatFailed === true && this.repliesUnderWay.has(channelId);
+      if (!line.repeatFailed && !ep.notified.has(channelId)) ep.notified.set(channelId, this.now());
       ep.told.add(channelId);
       return true;
     }
-    if (!ep.kinds.has(line.clearedKind)) return false;
+    if (!ep?.kinds.has(line.clearedKind)) return false;
     getSet(ep.statusOwedClear, channelId).add(line.clearedKind);
     return true;
   }
@@ -797,8 +795,8 @@ export class NoticesModule implements Module {
     channelId: string,
     text: string,
     ep: Episode | undefined,
-    opts: { track: boolean; kind?: string; owe?: { key: string; clearedKind?: string } | false },
-  ): Promise<PostResult> {
+    opts: { track: boolean; kind?: string; owe?: Omit<OwedLine, 'text'> | false; recheck?: OwedLine },
+  ): Promise<{ ok: boolean; reflush: boolean }> {
     this.postsOpen += 1;
     try {
       return await this.postOnce(channelId, text, ep, opts);
@@ -811,8 +809,8 @@ export class NoticesModule implements Module {
     channelId: string,
     text: string,
     ep: Episode | undefined,
-    opts: { track: boolean; kind?: string; owe?: { key: string; clearedKind?: string } | false },
-  ): Promise<PostResult> {
+    opts: { track: boolean; kind?: string; owe?: Omit<OwedLine, 'text'> | false; recheck?: OwedLine },
+  ): Promise<{ ok: boolean; reflush: boolean }> {
     const registry = this.framework?.channels as Registry | undefined;
     if (!registry?.publishForAgent) return { ok: false, reflush: false };
     const epoch = this.reconnectEpoch;
@@ -836,14 +834,17 @@ export class NoticesModule implements Module {
     const absent = result.reason !== undefined && PARKED_REFUSALS.has(result.reason);
     if (!absent) {
       console.error(`[notices] post to ${channelId} failed: ${result.error ?? 'unknown error'}`);
-      return { ok: false, reflush: false, refused: result.reason !== undefined };
+      return { ok: false, reflush: false };
     }
     const reflush = this.reconnectEpoch !== epoch;
     if (opts.track) {
       if (ep && this.episodes.get(ep.id) === ep) ep.pending.add(channelId);
       return { ok: false, reflush };
     }
-    if (reflush) return this.post(channelId, text, ep, opts);
+    if (reflush) {
+      if (opts.recheck && this.absorbIfOvertaken(channelId, opts.recheck)) return { ok: true, reflush: false };
+      return this.post(channelId, text, ep, opts);
+    }
     if (opts.owe) this.owe(channelId, { text, ...opts.owe });
     return { ok: false, reflush: false };
   }

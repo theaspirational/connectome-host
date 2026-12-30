@@ -242,15 +242,14 @@ describe('reactive replies', () => {
   });
 
   // agent-framework gives no reason for a post that went out, such as one that timed out.
-  for (const [reason, attempts] of [['not-permitted', 1], [undefined, 5]] as const) {
-    test(`a repeated notice that fails with ${reason ?? 'no reason'} is tried ${attempts} time(s) over five messages, and the channel hears one clear`, async () => {
+  for (const reason of ['not-permitted', undefined]) {
+    test(`a channel whose repeated notice keeps failing with ${reason ?? 'no reason'} hears one clear`, async () => {
       const h = await started({}, { refusal: () => ({ error: 'no', ...(reason ? { reason } : {}) }) });
       h.alert('quota-spent', 'spent', { until: 60_000 });
       await h.incoming('zulip:ops');
       h.setTime(40 * 60_000);
       h.broken.add('zulip');
-      for (let i = 0; i < 5; i++) await h.incoming('zulip:ops');
-      expect(h.calls.n).toBe(1 + attempts);
+      for (let i = 0; i < 3; i++) await h.incoming('zulip:ops');
       h.broken.clear();
       h.alert('quota-spent-clear', 'ok');
       await h.settle();
@@ -258,70 +257,147 @@ describe('reactive replies', () => {
     });
   }
 
-  test('a refused notice is tried again only after the renotify window, and is not counted as told', async () => {
-    const h = await started();
-    h.alert('quota-spent', 'spent');
-    for (let i = 0; i < 5; i++) await h.incoming('zulip:grantless');
-    expect(h.calls.n).toBe(1);
-    h.setTime(30 * 60_000 - 1);
-    await h.incoming('zulip:grantless');
-    expect(h.calls.n).toBe(1);
-    h.setTime(30 * 60_000);
-    await h.incoming('zulip:grantless');
-    await h.incoming('zulip:grantless');
-    expect(h.calls.n).toBe(2);
-    h.alert('quota-spent-clear', 'ok');
-    await h.settle();
-    expect(h.calls.n).toBe(2);
-  });
-
-  test('a refused notice is tried again at the next message after a reconnect', async () => {
-    const h = await started({}, { brokenServers: ['zulip'], refusal: () => ({ error: 'no', reason: 'not-permitted' }) });
-    h.alert('hard-down', 'failing');
-    await h.incoming('zulip:dev');
-    await h.incoming('zulip:dev');
-    expect(h.calls.n).toBe(1);
-    h.broken.clear();
-    h.emit({ type: 'mcpl:server-reconnected', serverId: 'zulip', attempts: 1 });
-    await h.incoming('zulip:dev');
-    expect(h.posts.map((p) => p.text)).toEqual([replyNoticeText('clerk', { kind: 'hard-down' })]);
-  });
-
-  // `credential-unsaved` keeps one episode open throughout.
-  for (const superseded of [false, true]) {
-    test(`a new reply outage tries a refusing channel afresh, the last one having ${superseded ? 'given way to a status kind' : 'cleared'}`, async () => {
-      const h = await started();
-      h.alert('credential-unsaved', 'unsaved');
-      h.alert('auth-rejected', 'rejected');
-      await h.incoming('zulip:grantless');
-      expect(h.calls.n).toBe(1);
-      h.alert('auth-rejected-clear', superseded ? 'superseded by quota-unreadable' : 'ok');
-      if (superseded) h.alert('quota-unreadable', 'unreadable');
-      h.alert('hard-down', 'failing');
-      await h.incoming('zulip:grantless');
-      expect(h.calls.n).toBe(2);
+  for (const next of ['no new outage', 'a new outage'] as const) {
+    test(`a recovery with one repeat failed and another on its way waits for that one, with ${next} by then`, async () => {
+      const h = await started({ renotifyMs: 1000 }, { refusal: () => ({ error: 'timed out' }) });
+      h.alert('quota-spent', 'spent', { until: 500 });
+      await h.incoming('zulip:dev');
+      const repeats = [2000, 3100].map((t, i) => {
+        h.setTime(t);
+        if (i === 0) h.broken.add('zulip'); else h.broken.clear();
+        const release = h.hold('zulip:dev');
+        return { release, done: h.incoming('zulip:dev') };
+      });
+      repeats[0]!.release();
+      await repeats[0]!.done;
+      expect(h.module.postsUnderWay()).toBe(1);
+      h.alert('quota-spent-clear', 'ok');
+      await h.settle();
+      expect(h.calls.n).toBe(3);
+      if (next === 'a new outage') h.alert('auth-rejected', 'rejected');
+      repeats[1]!.release();
+      await repeats[1]!.done;
+      await h.settle();
+      const notice = replyNoticeText('clerk', { kind: 'quota-spent', until: 500 });
+      expect(h.posts.map((p) => p.text)).toEqual([notice, notice, ...(next === 'a new outage' ? [] : [replyClearText('clerk')])]);
+      h.alert('auth-rejected-clear', 'ok');
+      await h.settle();
+      expect(h.posts.map((p) => p.text)).toEqual([notice, notice, replyClearText('clerk')]);
     });
   }
 
-  test('a refusal that arrives after its outage ended, or after a reconnect, holds back no later try', async () => {
-    const h = await started();
-    h.alert('credential-unsaved', 'unsaved');
-    for (const during of [
-      () => { h.emit({ type: 'inference:completed', agentName: 'clerk' }); h.alert('hard-down', 'failing'); },
-      () => h.emit({ type: 'mcpl:server-reconnected', serverId: 'zulip', attempts: 1 }),
-    ]) {
-      h.alert('hard-down', 'failing');
-      const before = h.calls.n;
-      const release = h.hold('zulip:grantless');
-      const late = h.incoming('zulip:grantless');
-      during();
+  // With `credential-unsaved` one episode stays open throughout.
+  for (const held of [false, true]) {
+    test(`a notice that lands once a new outage is on, in ${held ? 'the same' : 'a new'} episode, is cleared with it though the next one fails`, async () => {
+      const h = await started();
+      if (held) h.alert('credential-unsaved', 'unsaved');
+      h.alert('quota-spent', 'spent');
+      const release = h.hold('zulip:dev');
+      const late = h.incoming('zulip:dev');
+      h.alert('quota-spent-clear', 'ok');
+      h.alert('quota-spent', 'spent', { until: 60_000 });
       release();
       await late;
-      await h.incoming('zulip:grantless');
-      expect(h.calls.n).toBe(before + 2);
-      h.emit({ type: 'inference:completed', agentName: 'clerk' });
-    }
+      h.setTime(40 * 60_000);
+      h.broken.add('zulip');
+      await h.incoming('zulip:dev');
+      expect(h.calls.n).toBe(2);
+      h.broken.clear();
+      h.alert('quota-spent-clear', 'ok');
+      await h.settle();
+      expect(h.posts.map((p) => p.text)).toEqual([replyNoticeText('clerk', { kind: 'quota-spent' }), replyClearText('clerk')]);
+    });
+  }
+
+  test('a recovery line sent after a failed repeat leaves the parked notice for an outage that follows', async () => {
+    const h = await started();
+    h.alert('credential-unsaved', 'unsaved');
+    h.alert('quota-spent', 'spent', { until: 60_000 });
+    await h.incoming('zulip:dev');
+    h.setTime(40 * 60_000);
+    h.broken.add('zulip');
+    await h.incoming('zulip:dev');
+    h.broken.clear();
+    h.alert('quota-spent-clear', 'ok');
+    await h.settle();
+    h.alert('hard-down', 'failing');
+    h.emit({ type: 'mcpl:server-reconnected', serverId: 'zulip', attempts: 1 });
+    await h.settle();
+    expect(h.posts.map((p) => p.text).slice(1)).toEqual([replyClearText('clerk'), replyNoticeText('clerk', { kind: 'hard-down' })]);
   });
+
+  /** The channel was told, then its repeat was refused and the outage ended
+   *  with the chat server down: its recovery line is owed. */
+  async function owedAfterFailedRepeat() {
+    const h = await started();
+    h.alert('quota-spent', 'spent', { until: 60_000 });
+    await h.incoming('zulip:dev');
+    h.setTime(40 * 60_000);
+    h.broken.add('zulip');
+    await h.incoming('zulip:dev');
+    h.alert('quota-spent-clear', 'ok');
+    await h.settle();
+    expect(Object.keys(h.module.owedState())).toEqual(['zulip:dev']);
+    const back = () => { h.broken.clear(); h.emit({ type: 'mcpl:server-reconnected', serverId: 'zulip', attempts: 1 }); };
+    return { ...h, back, first: replyNoticeText('clerk', { kind: 'quota-spent', until: 60_000 }) };
+  }
+
+  test('a recovery line owed after a failed repeat gives way to a new outage, whose own notice still goes out', async () => {
+    const h = await owedAfterFailedRepeat();
+    h.alert('hard-down', 'failing');
+    await h.incoming('zulip:dev');
+    h.back();
+    await h.settle();
+    expect(h.posts.map((p) => p.text)).toEqual([h.first, replyNoticeText('clerk', { kind: 'hard-down' })]);
+    h.emit({ type: 'inference:completed', agentName: 'clerk' });
+    await h.settle();
+    expect(h.posts.map((p) => p.text).slice(2)).toEqual([replyClearText('clerk')]);
+  });
+
+  test('a recovery line owed after a failed repeat is not sent while a later notice is on its way', async () => {
+    const h = await owedAfterFailedRepeat();
+    h.alert('hard-down', 'failing');
+    h.broken.clear();
+    const release = h.hold('zulip:dev');
+    const notice = h.incoming('zulip:dev');
+    h.emit({ type: 'inference:completed', agentName: 'clerk' });
+    h.back();
+    await h.settle();
+    expect(h.posts.length).toBe(1);
+    release();
+    await notice;
+    await h.settle();
+    expect(h.posts.map((p) => p.text).slice(1)).toEqual([replyNoticeText('clerk', { kind: 'hard-down' }), replyClearText('clerk')]);
+  });
+
+  for (const sent of ['at the recovery', 'on a reconnect'] as const) {
+    test(`a recovery line sent ${sent} after a failed repeat, and refused until a new outage is on, is not sent again`, async () => {
+      const h = await owedAfterFailedRepeat();
+      if (sent === 'at the recovery') {
+        h.back();
+        await h.settle();
+        h.setTime(80 * 60_000);
+        h.alert('quota-spent', 'spent', { until: 60_000 });
+        await h.incoming('zulip:dev');
+        h.setTime(120 * 60_000);
+        h.broken.add('zulip');
+        await h.incoming('zulip:dev');
+      }
+      const before = h.posts.length;
+      const release = h.hold('zulip:dev');
+      if (sent === 'at the recovery') h.alert('quota-spent-clear', 'ok');
+      else h.emit({ type: 'mcpl:server-reconnected', serverId: 'other', attempts: 1 });
+      await h.settle();
+      h.alert('hard-down', 'failing');
+      h.back();
+      release();
+      await h.settle();
+      expect(h.posts.length).toBe(before);
+      h.emit({ type: 'inference:completed', agentName: 'clerk' });
+      await h.settle();
+      expect(h.posts.map((p) => p.text).slice(before)).toEqual([replyClearText('clerk')]);
+    });
+  }
 
   // `credential-unsaved` keeps one episode open throughout.
   for (const end of ['cleared', 'gave way to a status kind while its repeat was landing'] as const) {
@@ -718,17 +794,6 @@ describe('waker replies', () => {
     h.emit({ type: 'inference:exhausted', agentName: 'clerk', error: 'boom' });
     await h.settle();
     expect(h.posts.map((p) => p.channelId)).toEqual(['zulip:dev']);
-  });
-
-  test('failed turns in a channel that refuses the notice try it once per renotify window', async () => {
-    const h = await started();
-    h.alert('hard-down', 'failing');
-    for (let i = 0; i < 3; i++) {
-      h.emit({ type: 'inference:started', agentName: 'clerk', channelId: 'zulip:grantless' });
-      h.emit({ type: 'inference:exhausted', agentName: 'clerk', error: 'boom' });
-      await h.settle();
-    }
-    expect(h.calls.n).toBe(1);
   });
 
   test('an aborted turn has not failed: it tells no channel', async () => {

@@ -163,12 +163,8 @@ clear (`hard-down`, agent refusals), on the agent's next completed inference; an
 `mcpl-down` episode closes when that server reconnects. Channel ids are opaque
 and resolved at post time: a notice whose chat server is itself down is parked
 on the episode and delivered if the server comes back while the outage is
-still on, else dropped. A reply notice the host refuses to send for another
-reason, such as a server's grant without `channels.publish`, is tried again in
-the same outage only once `renotifyMs` has passed, or a server has reconnected,
-a module been added or the session switched; one that was sent and failed, as
-when the chat server rejects it, is tried again at the next message. A channel whose repeated notice fails during the outage is still
-sent its "can respond again" line for the earlier one. The publish path carries no topic, so on Zulip a
+still on, else dropped. A channel that was told keeps its recovery line when a
+repeat of the notice fails during the outage. The publish path carries no topic, so on Zulip a
 notice lands in the stream's default topic. One chronicle marker per episode
 tells the agent, on recovery, that the host spoke in its channel.
 
