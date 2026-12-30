@@ -7,13 +7,15 @@ import {
   type SubconsciousConfig,
 } from '@animalabs/agent-framework';
 import { AutobiographicalStrategy as HostAutobiographicalStrategy } from '@animalabs/context-manager';
-import type { Recipe, RecipeKvUnifiedConfig, RecipeStrategy } from './recipe.js';
+import { resolveProvider, type Recipe, type RecipeKvUnifiedConfig, type RecipeStrategy } from './recipe.js';
 import { anthropicCacheReadMultiplier, openaiCacheMultipliers } from './call-pricing.js';
 import { resolvePromptCaching } from './framework-agent-config.js';
+import { getDefaultModelLimits } from './model-limits.js';
+import { StreamCompaction, compactsAt, streamRoom, type StreamRoom } from './strategies/stream-compaction.js';
 import { memoryDefaults } from './memory-defaults.js';
 import { defaultRecentWindowTokens, headWindowTokens } from './recipe-fit.js';
 import { FrontdeskStrategy } from './strategies/frontdesk-strategy.js';
-import { isBuiltinStrategyType, type ExtensionRegistry } from './extensions.js';
+import { isBuiltinStrategyType, type ExtensionRegistry, type ForkedWindow } from './extensions.js';
 import { PASSTHROUGH_KEYS, validateBuiltinStrategy } from './recipe-strategy.js';
 
 /**
@@ -74,6 +76,33 @@ export function strategyMessageCap(recipe: Recipe): number | undefined {
   return strategyConfig?.maxMessageTokens ?? 10000;
 }
 
+/** What a request of a fork holds beside its messages, in tokens: the memory's pack, the tools and the reply. A reader fork is made
+ *  by the framework, which is asked nothing here, so this is a fixed allowance for the first two. */
+const BESIDE_MESSAGES_TOKENS = 30_000;
+const DEFAULT_MAX_TOKENS = 4_096;
+
+function forkRoom(recipe: Recipe, model: string, own: number): StreamRoom {
+  const window = getDefaultModelLimits(model)?.maxContextTokens;
+  return streamRoom({
+    own,
+    beside: BESIDE_MESSAGES_TOKENS + (recipe.agent.maxTokens ?? DEFAULT_MAX_TOKENS),
+    ...(window !== undefined ? { window } : {}),
+    windowIsSure: resolveProvider(recipe) === 'anthropic',
+  });
+}
+
+function forkStrategy(recipe: Recipe, model: string, from: ForkedWindow): ContextStrategy {
+  return new StreamCompaction({
+    ...forkRoom(recipe, model, from.room),
+    compressionModel: model,
+    summaryParticipant: from.participant,
+    maxMessageTokens: from.maxMessageTokens,
+    task: 'You are a copy of the agent whose conversation this is. You read one channel for it and report with the tools you were given for that.',
+    fork: true,
+    start: { anchor: from.anchor, opening: from.opening },
+  });
+}
+
 export function buildFrameworkStrategy(
   recipe: Recipe,
   model: string,
@@ -100,7 +129,7 @@ export function buildFrameworkStrategy(
       config: (strategyConfig ?? {}) as RecipeStrategy & Record<string, unknown>,
       model,
       timeZone,
-      ...(fork ? { fork } : {}),
+      ...(fork ? { fork: (from: ForkedWindow) => forkStrategy(recipe, model, from) } : {}),
     });
   }
   // Validation uses the host's CM, but construction uses AF's re-export.
@@ -214,7 +243,17 @@ export function buildSubconsciousConfig(
   const sub = recipe.subconscious;
   if (!sub) return undefined;
   if (sub.reader !== 'forks') return sub;
-  return { ...sub, strategyFactory: () => buildFrameworkStrategy(recipe, model, timeZone, extensions, undefined, true) };
+  const reader = sub.model ?? model;
+  const { contextBudgetTokens, maxTokens = DEFAULT_MAX_TOKENS } = recipe.agent;
+  // A turn grows by its rounds without a compile. One that has grown past the size at which it compacts goes through one.
+  const compacts = extensions?.compactingSubagents.has(recipe.agent.strategy?.type ?? '') === true && typeof contextBudgetTokens === 'number';
+  return {
+    ...sub,
+    ...(compacts ? {
+      physicalWindowTokens: compactsAt(forkRoom(recipe, reader, contextBudgetTokens - maxTokens), contextBudgetTokens - maxTokens) + BESIDE_MESSAGES_TOKENS + maxTokens,
+    } : {}),
+    strategyFactory: () => buildFrameworkStrategy(recipe, reader, timeZone, extensions, undefined, true),
+  };
 }
 
 /**

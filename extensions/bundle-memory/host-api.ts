@@ -7,6 +7,7 @@
  * test/bundle-memory-host-api.test.ts checks that the host's own types
  * still fit them.
  */
+import type { ContextEntry } from '@animalabs/context-manager';
 import type { ContextStrategy, McplServerConfig, Module } from '@animalabs/agent-framework';
 import type { Membrane, NormalizedRequest } from '@animalabs/membrane';
 
@@ -37,12 +38,25 @@ export interface HostRecipe {
   [key: string]: unknown;
 }
 
+/** The window of the agent as it stands, for a fork of it (StrategyFactoryContext.fork). */
+export interface ForkedWindow {
+  /** The first row of the window, and the notes that open it. */
+  anchor: number;
+  opening: readonly ContextEntry[];
+  /** The agent's name in the rows. */
+  participant: string;
+  /** The agent's own room for messages, in tokens. */
+  room: number;
+  maxMessageTokens?: number;
+}
+
 export interface StrategyFactoryContext {
   config: { type?: string | null } & Record<string, unknown>;
   model: string;
   timeZone: string;
-  /** Set where the instance is for a fork of the agent, which goes on from the agent's own window beside it. */
-  fork?: boolean;
+  /** Set where the instance is for a fork of the agent that goes on beside it. It makes the strategy the Host has for such a fork:
+   *  the agent's window as it stands, and a summary of the older part once the fork has outgrown its room. */
+  fork?: (from: ForkedWindow) => ContextStrategy;
 }
 
 export interface ProviderRouteSpec {
@@ -222,7 +236,7 @@ export interface ExtensionApi {
   registerToolIsolation(isolate: (recipe: HostRecipe, servers: McplServerConfig[], storePath: string) => ToolIsolationResult): void;
   registerRecipeValidator(validate: (ctx: RecipeValidatorContext) => string | undefined): void;
   registerWebNotice(kind: string, render: WebNoticeRenderer, options?: { clear?: boolean }): void;
-  registerStrategy(type: string, factory: (ctx: StrategyFactoryContext) => ContextStrategy): void;
+  registerStrategy(type: string, factory: (ctx: StrategyFactoryContext) => ContextStrategy, options?: { subagents?: 'compacting' }): void;
   registerModule(factory: (ctx: ModuleFactoryContext) => Module): void;
   registerWebRoute(path: string, handler: WebRouteHandler): void;
   /** Absent on a host that never selects a store without its index. */

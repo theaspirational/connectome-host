@@ -1,0 +1,161 @@
+// The compaction of subagents and forks beside a memory of the agent's own: where it begins, and what stays.
+import { afterEach, describe, expect, test } from 'bun:test';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { ContextManager } from '@animalabs/context-manager';
+import type { Membrane, NormalizedRequest } from '@animalabs/membrane';
+import { StreamCompaction, compactsAt, streamRoom, type StreamCompactionOptions } from '../src/strategies/stream-compaction.js';
+
+const dirs: string[] = [];
+afterEach(() => { for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true }); });
+
+const OWN = 143_616; // 160,000 less a reply of 16,384, the installer's defaults
+const TASK = 'Count the red doors on Fifth Street, and leave out number 12.';
+const text = (tokens: number, what: string) => [{ type: 'text' as const, text: `${what} ${'lorem ipsum dolor sit amet '.repeat(Math.ceil(tokens * 2.9 / 27))}` }];
+
+async function open(path: string, options: Partial<StreamCompactionOptions> = {}) {
+  const asked: NormalizedRequest[] = [];
+  const membrane = { complete: async (request: NormalizedRequest) => {
+    asked.push(request);
+    return { content: [{ type: 'text', text: 'SUMMARY OF WHAT WAS DONE' }], stopReason: 'end_turn', usage: { inputTokens: 1, outputTokens: 1 } };
+  } } as unknown as Membrane;
+  const strategy = new StreamCompaction({ own: OWN, most: 160_000, compressionModel: 'm', summaryParticipant: 'helper', task: TASK, ...options });
+  const manager = await ContextManager.open({ path, strategy, membrane });
+  /** As agent-framework compiles for it: a compile refused while it compacts waits for that. */
+  const compile = async () => {
+    for (;;) {
+      try {
+        const { messages } = await manager.compile({ maxTokens: 160_000, reserveForResponse: 16_384 });
+        return messages.map(m => m.content.map(b => (b as { text?: string }).text ?? '').join(''));
+      } catch (error) {
+        const work = strategy.checkReadiness().pendingWork;
+        if (!work) throw error;
+        await work;
+      }
+    }
+  };
+  const settled = async () => { await compile(); await strategy.checkReadiness().pendingWork; return compile(); };
+  return { manager, strategy, asked, compile, settled };
+}
+const place = () => { const dir = mkdtempSync(join(tmpdir(), 'stream-compaction-')); dirs.push(dir); return join(dir, 'store'); };
+
+describe('where it begins', () => {
+  test("the agent's own room is the measure, and the model's window only bounds it", () => {
+    expect(streamRoom({ own: OWN, beside: 36_000 })).toEqual({ own: OWN, most: 154_000 });
+    expect(streamRoom({ own: 300_000, beside: 36_000 }).most).toBe(300_000); // the agent's own requests are as large
+    expect(streamRoom({ own: OWN, beside: 36_000, window: 1_000_000, windowIsSure: true }).most).toBe(964_000);
+    expect(streamRoom({ own: OWN, beside: 36_000, window: 1_000_000 }).most).toBe(154_000);
+    expect(streamRoom({ own: OWN, beside: 36_000, window: 100_000 }).most).toBe(64_000);
+  });
+
+  test('at 80% of the room, and for a fork not before it has added 40,000 tokens to what it was born with', () => {
+    const wide = { own: OWN, most: 900_000 };
+    expect(compactsAt(wide)).toBe(114_892);
+    expect([10_000, 100_000, 135_000].map(born => compactsAt(wide, born))).toEqual([114_892, 140_000, 175_000]);
+    expect(compactsAt({ own: OWN, most: 154_000 }, 135_000)).toBe(137_616);
+    expect(compactsAt({ own: OWN, most: 64_000 })).toBe(47_616);
+  });
+});
+
+test('a spawned subagent past its limit goes on with one summary, its task word for word and the newest messages, and so after a resume', async () => {
+  const path = place();
+  const one = await open(path);
+  one.manager.addMessage('user', [{ type: 'text', text: TASK }]);
+  for (let i = 0; i < 10; i++) one.manager.addMessage(i % 2 ? 'user' : 'helper', text(10_000, `row ${i}.`));
+  expect((await one.settled())).toHaveLength(11);
+  expect(one.asked).toHaveLength(0);
+
+  for (let i = 10; i < 14; i++) one.manager.addMessage(i % 2 ? 'user' : 'helper', text(10_000, `row ${i}.`));
+  const after = await one.settled();
+  expect(one.asked).toHaveLength(1);
+  expect(after[0]).toContain(`It reads, word for word:\n\n${TASK}\n`);
+  expect(after[1]).toBe('SUMMARY OF WHAT WAS DONE');
+  expect(after.at(-1)).toStartWith('row 13.');
+  expect(after.length).toBeLessThan(7);
+  one.manager.close();
+
+  const again = await open(path);
+  expect(await again.compile()).toEqual(after);
+  expect(again.asked).toHaveLength(0);
+  again.manager.close();
+});
+
+test("a fork born with nearly all of the agent's room keeps that window as it is until it has worked, and then its task stays", async () => {
+  const { manager, strategy, asked, compile, settled } = await open(place(), { most: 900_000, fork: true });
+  for (let i = 0; i < 13; i++) manager.addMessage(i % 2 ? 'user' : 'helper', text(10_000, `the agent's ${i}.`));
+  manager.addMessage('user', [{ type: 'text', text: `You are the fork. ${TASK}` }]);
+  const born = await compile();
+  for (let i = 0; i < 3; i++) manager.addMessage(i % 2 ? 'user' : 'helper', text(10_000, `its own ${i}.`));
+  expect((await settled()).slice(0, born.length)).toEqual(born);
+  expect(asked).toHaveLength(0);
+
+  for (let i = 3; i < 6; i++) manager.addMessage(i % 2 ? 'user' : 'helper', text(10_000, `its own ${i}.`));
+  const after = await settled();
+  expect(asked).toHaveLength(1);
+  expect(after[0]).toContain(TASK);
+  expect(after.some(row => row.startsWith("the agent's"))).toBe(false);
+
+  // From then on it begins at the usual size.
+  for (let i = 0; i < 11; i++) manager.addMessage(i % 2 ? 'user' : 'helper', text(10_000, `later ${i}.`));
+  await settled();
+  expect(asked).toHaveLength(2);
+  expect(strategy.getCompactionRecords().map(r => r.method)).toEqual(['summarized', 'summarized']);
+  manager.close();
+});
+
+test('old tool results are left out before anything is summarized, but never the one that gave a fork its task', async () => {
+  const { manager, strategy, asked, settled } = await open(place(), { most: 900_000, fork: true });
+  const round = (id: string, content: string) => {
+    manager.addMessage('helper', [{ type: 'tool_use', id, name: 'read', input: {} }]);
+    manager.addMessage('user', [{ type: 'tool_result', toolUseId: id, content }]);
+  };
+  const results = () => manager.compile({ maxTokens: 160_000, reserveForResponse: 16_384 }).then(({ messages }) =>
+    messages.flatMap(m => m.content.flatMap(b => b.type === 'tool_result' ? [String(b.content)] : [])));
+  const long = text(12_000, 'page')[0]!.text;
+  manager.addMessage('user', [{ type: 'text', text: 'hello' }]);
+  round('old', long);
+  round('fork', `You are the fork. ${'Go on. '.repeat(60)}\n${TASK}\nReturn what you find.`);
+  await settled();
+  for (let i = 0; i < 9; i++) round(`r${i}`, long);
+  await settled();
+  expect(strategy.getCompactionRecords().map(r => r.method)).toEqual(['pruned']);
+  expect(asked).toHaveLength(0);
+  const left = await results();
+  expect(left[0]).toStartWith('[tool result omitted');
+  expect(left[1]).toContain(TASK);
+  expect(left[2]).toStartWith('[tool result omitted');
+  expect(left.at(-1)).toBe(long);
+  manager.close();
+});
+
+test('a fork whose model takes less than its agent has compacts before its first request, and the compile waits for it', async () => {
+  const { manager, asked, compile } = await open(place(), { most: 60_000, fork: true });
+  for (let i = 0; i < 13; i++) manager.addMessage(i % 2 ? 'user' : 'helper', text(10_000, `the agent's ${i}.`));
+  manager.addMessage('user', [{ type: 'text', text: TASK }]);
+  const first = await compile();
+  expect(asked.length).toBeGreaterThan(0);
+  expect(first[0]).toContain(TASK);
+  expect(first.at(-1)).toContain(TASK);
+  manager.close();
+});
+
+test("a reader fork starts where the agent's window starts, with the notes that open it, before a summary too", async () => {
+  const path = place();
+  const agent = await ContextManager.open({ path });
+  for (let i = 0; i < 13; i++) agent.addMessage(i % 2 ? 'user' : 'Agent', text(10_000, `row ${i}.`));
+  const anchor = agent.getAllMessages()[3]!.sequence;
+  agent.close();
+  const note = { index: 0, participant: 'user', content: [{ type: 'text' as const, text: 'what came before' }] };
+  const { manager, asked, compile, settled } = await open(path, { fork: true, summaryParticipant: 'Agent', start: { anchor, opening: [note] } });
+  const first = await compile();
+  expect(first).toHaveLength(11);
+  expect(first[0]).toBe('what came before');
+  expect(first[1]).toStartWith('row 3.');
+  expect(first.at(-1)).toStartWith('row 12.');
+  for (let i = 0; i < 5; i++) manager.addMessage(i % 2 ? 'user' : 'Agent', text(10_000, `read ${i}.`));
+  const after = await settled();
+  expect(asked).toHaveLength(1);
+  expect([after[0], after[1]!.includes(TASK), after[2]]).toEqual(['what came before', true, 'SUMMARY OF WHAT WAS DONE']);
+  manager.close();
+});

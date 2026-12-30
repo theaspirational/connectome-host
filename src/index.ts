@@ -356,7 +356,10 @@ async function createFramework(
   if (modules.subagents) {
     // The recipe's promptCaching and cacheTtl ride in it, for each
     // subagent's own config (#339).
-    subagentModule = new SubagentModule(subagentModuleConfig(recipe, agentName, model, timeZone));
+    subagentModule = new SubagentModule({
+      ...subagentModuleConfig(recipe, agentName, model, timeZone),
+      compaction: extensionRegistry.compactingSubagents.has(recipe.agent.strategy?.type ?? ''),
+    });
     moduleInstances.push(subagentModule);
   }
 

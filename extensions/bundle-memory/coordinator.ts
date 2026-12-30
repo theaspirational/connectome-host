@@ -1,7 +1,7 @@
 import { FACTS_PREFIX, inFactsFolder, type Facts } from './facts.js';
 import type { FactsOption } from './facts-read.js';
 import { factsOnDisk, FactsKept } from './notes-scope.js';
-import type { StandingWindow } from './fork-strategy.js';
+import type { StandingWindow } from './types.js';
 import type { V1TimelineReadSource } from './timeline-read.js';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { randomUUID } from 'node:crypto';
@@ -276,7 +276,7 @@ function renderPackDna(dna: string, p: ReviewPrompts): string {
 }
 
 /** How an agent of the Host has the memory (BundleMemoryModule.packKindOf): as its owner, as a fork that reads the same pack, or not at all. */
-export type PackKind = 'own' | 'fork' | 'none';
+export type PackKind = 'own' | 'fork' | 'none' | 'unknown';
 
 /**
  * Shared state bridge between BundleMemoryModule (gatherContext / ops alerts)
@@ -955,7 +955,9 @@ export class BundleMemoryCoordinator {
       // The framework's summaries of the agent's own window, and what a connector asks of the model, are held to it as before.
       : origin?.kind === 'side' && !origin.by.startsWith('server:') && !(origin.by === 'context' && origin.agent !== undefined && this.packKindOf(origin.agent) === 'own') ? 'none'
         : 'own';
-    if (kind === 'own') return this.assertProviderPack(raw, normalized);
+    // An agent that the framework has no record of is held to the rule of the one this memory belongs to.
+    if (kind === 'own' || kind === 'unknown') return this.assertProviderPack(raw, normalized);
+    // A fork's own summaries are among these: its strategy writes them by a prompt of their own (StreamCompaction).
     if (kind === 'none') return;
     const dna = this.store.loadVerifiedDna();
     if (!dna.ok || !systemTextOf(raw).includes(renderPackDna(dna.text, this.reviewPrompts).trim())) {

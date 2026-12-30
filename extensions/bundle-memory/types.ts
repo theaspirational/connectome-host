@@ -1,3 +1,4 @@
+import type { ForkedWindow } from './host-api.js';
 import { resolveReviewPrompts } from './review-prompts.js';
 import {
   DEFAULT_NATIVE_SUFFIX_RESERVE_TOKENS,
@@ -2442,3 +2443,6 @@ export interface ReviewWriteHoldView {
   ops: Array<{ conceptId: string; operationId: string; mode: 'create' | 'update' | 'delete' | 'move' | 'fold'; status: ReviewWriteOpStatus }>;
 }
 
+
+/** The window of the agent as it stands: where it begins, and the notes that open it. A fork that reads the conversation starts there. */
+export type StandingWindow = Pick<ForkedWindow, 'anchor' | 'opening'>;

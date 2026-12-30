@@ -96,6 +96,7 @@ export class BundleMemoryModule implements Module {
    * How `agentName` has the memory. The one it belongs to (`own`) is bound to the coordinator: its conversation is reviewed and its
    * requests carry this window's pack exactly. A fork of it (`fork`), at any depth, is told the same pack and only reads: it goes on
    * with the thoughts of an agent that has those rules. Any other agent of the Host (`none`) works by the prompt it was given.
+   * `unknown` has no record there, itself or an agent it is a fork of.
    */
   private packKindOf(agentName: string): PackKind {
     if (this.owner === undefined || agentName === this.owner) return 'own';
@@ -103,7 +104,8 @@ export class BundleMemoryModule implements Module {
     for (let at: string | undefined = agentName; at !== undefined && !seen.has(at);) {
       seen.add(at);
       const record: AgentRecord | null = this.framework?.getAgentRecord?.(at) ?? null;
-      if (!record || !FORK_KINDS.has(record.kind)) return 'none';
+      if (!record) return 'unknown';
+      if (!FORK_KINDS.has(record.kind)) return 'none';
       at = record.inherit?.from ?? record.relationships.spawnedBy;
       if (at === this.owner) return 'fork';
     }
@@ -438,7 +440,7 @@ export class BundleMemoryModule implements Module {
 
   async gatherContext(agentName: string): Promise<ModuleContextInjection[]> {
     const kind = this.packKindOf(agentName);
-    if (kind === 'none') return [];
+    if (kind === 'none' || kind === 'unknown') return [];
     if (kind === 'fork') {
       // The window's pack as it stands: a fork neither checks the files for the owner nor activates what waits for a new window.
       const text = this.coordinator.packForFork();

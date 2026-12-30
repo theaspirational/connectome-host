@@ -6,7 +6,6 @@ import { join } from 'node:path';
 import { markRequestOrigin, type RequestOrigin } from '@animalabs/agent-framework';
 import { BundleMemoryCoordinator } from '../extensions/bundle-memory/coordinator.js';
 import { isolateMemoryTools } from '../extensions/bundle-memory/dispatch.js';
-import { MemoryForkStrategy } from '../extensions/bundle-memory/fork-strategy.js';
 import { BundleMemoryModule } from '../extensions/bundle-memory/module.js';
 import { resolveBundleMemoryConfig } from '../extensions/bundle-memory/types.js';
 
@@ -83,7 +82,7 @@ describe('the owner of the memory and the other agents', () => {
       coordinator.guardRequest({ system }, origin ? markRequestOrigin({ messages: [] }, origin) as never : undefined);
     const agent = (name: string): RequestOrigin => ({ kind: 'agent', agent: name });
     // Whoever is not named is held to the owner's rule.
-    for (const origin of [undefined, agent('Agent'), { kind: 'side', by: 'context', agent: 'Agent' }, { kind: 'side', by: 'server:chat' }] as const) {
+    for (const origin of [undefined, agent('Agent'), agent('nobody'), { kind: 'side', by: 'context', agent: 'Agent' }, { kind: 'side', by: 'server:chat' }] as const) {
       expect(sent(pack, origin)).not.toThrow();
       expect(sent('You are a helper.', origin)).toThrow('Verified memory pack missing');
       expect(sent(`${pack}\nmore`, origin)).toThrow('Incorrect memory generation');
@@ -125,14 +124,4 @@ describe('the owner of the memory and the other agents', () => {
     Object.assign(status, { activeTurns: 0, activeTurnAgents: [], parkedAdmissions: 1 });
     expect([coordinator.isTurnActiveOrParked(), coordinator.isWakeWaiting()]).toEqual([true, true]);
   });
-});
-
-test("a reader fork has the agent's window as it stood, with the notes that open it, and what it adds", () => {
-  const rows = Array.from({ length: 8 }, (_, i) => ({ id: String(i), sequence: i * 10, participant: i % 2 ? 'Agent' : 'user', content: [{ type: 'text', text: `row ${i}` }] }));
-  const store = { getAll: () => rows, estimateTokens: () => 10 };
-  const note = { index: 0, participant: 'user', content: [{ type: 'text', text: 'what came before' }] };
-  const read = (maxTokens: number) => new MemoryForkStrategy({ anchor: 30, opening: [note] as never }).select(store as never, {} as never, { maxTokens, reserveForResponse: 0 })
-    .map(({ index, content }) => `${index} ${(content[0] as { text: string }).text}`);
-  expect(read(1000)).toEqual(['0 what came before', '1 row 3', '2 row 4', '3 row 5', '4 row 6', '5 row 7']);
-  expect(read(36)).toEqual(['0 what came before', '1 row 5', '2 row 6', '3 row 7']);
 });

@@ -28,7 +28,7 @@
  * a supported view is declined before anything is sent.
  *
  * Without the seam (stock AF 0.30.0), or where AF declines (busy agent,
- * pending guard or receipt work, a changed injection to store, an observing
+ * pending guard or receipt work, an observing
  * hook server), the pass is not started: no preview stand-in is sent.
  *
  * Budget: every figure is measured over the assembled request itself: at

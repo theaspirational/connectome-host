@@ -22,6 +22,7 @@ import { unknownToolResult } from './unknown-tool.js';
 import { hostNoteMetadata } from '../speaker.js';
 import { cacheSettingsFor, systemPromptFor, thinkingBindingSettings, withHeartbeatNames, type RecipeCacheSettings } from '../framework-agent-config.js';
 import { getDefaultModelLimits } from '../model-limits.js';
+import { StreamCompaction, compactsAt, FORK_OWN_WORK_TOKENS, streamRoom, type StreamRoom } from '../strategies/stream-compaction.js';
 
 export interface SubagentModuleConfig {
   provider?: string;
@@ -65,6 +66,11 @@ export interface SubagentModuleConfig {
    */
   lifecycleReach?: 'subtree' | 'all';
   timeZone?: string;
+  /**
+   * Each subagent's older messages become one summary as its context fills (StreamCompaction), instead of the fold
+   * hierarchy of the default strategy. Set where the agent's own strategy asks for it (`registerStrategy`'s `subagents`).
+   */
+  compaction?: boolean;
 }
 
 export interface SubagentResult {
@@ -495,6 +501,8 @@ export interface SubagentLaunch {
     compressionModel: string;
     /** Set for a subagent given more than the default (launchContext). Absent: agent-framework's default. */
     contextBudgetTokens?: number;
+    /** Set with `name: 'compacting'`: the room its compaction goes by (StreamCompaction). */
+    compaction?: StreamRoom;
   };
   proseRouting?: LaunchProseRouting;
   tools: {
@@ -702,8 +710,18 @@ export function describeSubagentLaunch(launch: SubagentLaunch): string {
       line: `- Strategy: a fresh ${s.name} instance${same ? `, the same type as ${them}'s` : ` (${them}'s: ${p.strategy})`}.${notInherited}`,
     });
   }
-  tokens('head window', 'Head window', s.headWindowTokens, undefined);
-  tokens('recent window', 'Recent window', s.recentWindowTokens, p?.tailTokens);
+  if (s.compaction !== undefined) {
+    const usual = formatTokens(compactsAt(s.compaction));
+    settings.push({
+      name: 'compaction',
+      ...(p ? { uncompared: 'unreported' as const } : {}),
+      line: '- Compaction: the older messages are replaced by one summary, and the task stays word for word, ' +
+        (fork ? `once this fork has added about ${formatTokens(FORK_OWN_WORK_TOKENS)} of its own, and not before about ${usual} of messages.` : `from about ${usual} of messages on.`),
+    });
+  } else {
+    tokens('head window', 'Head window', s.headWindowTokens, undefined);
+    tokens('recent window', 'Recent window', s.recentWindowTokens, p?.tailTokens);
+  }
   tokens('message cap', 'Message cap', s.maxMessageTokens, p?.maxMessageTokens);
   settings.push({
     name: 'compression model',
@@ -2212,6 +2230,13 @@ export class SubagentModule implements Module {
     return { startupTimeoutMs: Math.max(1, Math.min(30_000, deadline - Date.now())) };
   }
 
+  /** How large a first prompt may be: the host's cap, or more where the launch gave a compacting subagent more. */
+  private promptLimit(launch: SubagentLaunch, tools: ToolDefinition[]): number {
+    const { compaction, contextBudgetTokens } = launch.strategy;
+    return compaction === undefined || contextBudgetTokens === undefined ? this.maxPromptTokens
+      : Math.max(this.maxPromptTokens, contextBudgetTokens + this.estimatePromptTokens(launch.systemPrompt, [], tools));
+  }
+
   private estimatePromptTokens(
     systemPrompt: string,
     messages: Array<{ content: ContentBlock[] }>,
@@ -2253,6 +2278,34 @@ export class SubagentModule implements Module {
       contextBudgetTokens: room + maxTokens,
       ...(kind === 'fork' ? { recentWindowTokens: SUBAGENT_STRATEGY.recentWindowTokens + room - DEFAULT_MESSAGE_ROOM } : {}),
     };
+  }
+
+  /** launchContext for a subagent that compacts: measured by the room of the agent whose module this is, at any depth. */
+  private compactingContext(kind: 'fork' | 'spawn', parent: Agent, model: string, systemPrompt: string, maxTokens: number): { contextBudgetTokens: number; compaction: StreamRoom } {
+    const root = this.config.parentAgentName === undefined ? parent : this.getFramework().getAgent(this.config.parentAgentName) ?? parent;
+    const window = getDefaultModelLimits(model)?.maxContextTokens;
+    const own = root.getRuntimeSettings().effectiveContextBudgetTokens - Math.max(4_000, root.maxTokens);
+    const compaction = streamRoom({
+      own,
+      beside: this.estimatePromptTokens(systemPrompt, [], this.requestTools(parent)) + maxTokens,
+      ...(window !== undefined ? { window } : {}),
+      windowIsSure: this.config.provider === 'anthropic',
+    });
+    return { contextBudgetTokens: Math.min(compaction.most, kind === 'fork' ? own + FORK_OWN_WORK_TOKENS : own) + maxTokens, compaction };
+  }
+
+  /** A compile before the run, which waits for a compaction where the copy it starts from has no room. */
+  private async firstCompile(contextManager: ContextManager, launch: SubagentLaunch): ReturnType<ContextManager['compile']> {
+    for (let waits = 0; ; waits++) {
+      try {
+        return await contextManager.compile(launchBudget(launch));
+      } catch (err) {
+        const strategy = contextManager.getStrategy();
+        const work = waits < 3 && strategy instanceof StreamCompaction ? strategy.checkReadiness().pendingWork : undefined;
+        if (!work) throw err;
+        await work;
+      }
+    }
   }
 
   private resolveLaunch(
@@ -2323,9 +2376,17 @@ export class SubagentModule implements Module {
       maxTokens,
       maxStreamTokens: SUBAGENT_STREAM_TOKENS,
       strategy: {
+        // The windows stay on the record of one that compacts too: an earlier host resumes it by them.
         ...SUBAGENT_STRATEGY,
         compressionModel: model,
-        ...(parentAgent ? this.launchContext(kind, parentAgent, model, given, maxTokens) : {}),
+        ...(!parentAgent ? {}
+          : !this.config.compaction ? this.launchContext(kind, parentAgent, model, given, maxTokens)
+          : {
+              name: 'compacting',
+              // A fork's copy is cut as its parent's own window is, so that the two requests begin alike.
+              maxMessageTokens: parentMessageCap ?? SUBAGENT_STRATEGY.maxMessageTokens,
+              ...this.compactingContext(kind, parentAgent, model, given, maxTokens),
+            }),
       },
       ...(proseRouting !== undefined ? { proseRouting } : {}),
       tools: {
@@ -2393,8 +2454,11 @@ export class SubagentModule implements Module {
       : buildIntentionFramedForkResult(name, task, depth, this.maxDepth, orientation);
   }
 
-  private ephemeralAgentConfig(launch: SubagentLaunch, agentName: string) {
-    return { name: agentName, ...this.agentConfig(this.storedLaunch(launch), agentName) };
+  private ephemeralAgentConfig(launch: SubagentLaunch, agentName: string, task: string) {
+    const copied = launch.kind === 'fork';
+    // A fork that compacts goes out under its parent's name, so that its requests begin as the parent's do, to the byte.
+    const presentAs = copied && launch.strategy.compaction !== undefined ? launch.parentAgent?.presentAs : undefined;
+    return { name: agentName, ...(presentAs !== undefined ? { presentAs } : {}), ...this.agentConfig(this.storedLaunch(launch), agentName, task, copied) };
   }
 
   /**
@@ -2424,9 +2488,9 @@ export class SubagentModule implements Module {
     return framework.presentedTools(agent.name, framework.getAllTools().filter((t) => agent.canUseTool(t.name)), canUseMeta);
   }
 
-  private spawnInstead(canSpawn: boolean, withCap = false): string {
+  private spawnInstead(canSpawn: boolean, withCap?: number): string {
     if (!canSpawn) return "do it in this stream instead, since subagent--spawn isn't among your tools";
-    const cap = withCap ? ` (${formatTokens(SUBAGENT_STRATEGY.maxMessageTokens)})` : '';
+    const cap = withCap !== undefined ? ` (${formatTokens(withCap)})` : '';
     return 'launch it as subagent--spawn instead, with a name, a systemPrompt, a short tools list and a task ' +
       `that fits one message${cap} and says what it needs to know`;
   }
@@ -2436,9 +2500,10 @@ export class SubagentModule implements Module {
     cut: ReadonlyArray<'orientation' | 'task' | 'call'>,
     delivery: LaunchDelivery,
     canSpawn: boolean,
+    capTokens: number,
   ): SubagentFailure {
     const inheritsContext = delivery.kind === 'fork-result' && canSpawn;
-    const cap = formatTokens(SUBAGENT_STRATEGY.maxMessageTokens);
+    const cap = formatTokens(capTokens);
     const inherits = inheritsContext ? ', though a spawn inherits none of this context' : '';
     const reasons = cut.map((part) => {
       if (part === 'orientation') {
@@ -2450,7 +2515,7 @@ export class SubagentModule implements Module {
         return `its task is longer than one message holds (${cap}): shorten or split it, or put the detail in a file, ` +
           `${kind === 'spawn' ? 'give the spawn a tool that can read it' : 'make sure its tools can read it'}, and pass the path`;
       }
-      return `the fork call that carries its task, or its result, isn't in the context it would start from: ${this.spawnInstead(canSpawn, true)}${inherits}`;
+      return `the fork call that carries its task, or its result, isn't in the context it would start from: ${this.spawnInstead(canSpawn, capTokens)}${inherits}`;
     });
     return new SubagentFailure(reasons.join('; and '));
   }
@@ -3188,8 +3253,15 @@ export class SubagentModule implements Module {
    *  less the legacy fold paragraph a launch stored by an earlier host may carry. Host policy is the exception: the thinking
    *  binding, the cache settings and the recipe's deny list come from the module's current config, so a resume after a recipe
    *  change follows the operator's current policy, not the one the launch was stored under. */
-  private agentConfig(launch: ResumableLaunch, agentName: string) {
+  private agentConfig(launch: ResumableLaunch, agentName: string, task: string, copied = false) {
+    const { compaction } = launch.strategy;
+    const binding = thinkingBindingSettings(launch.model, this.config.provider);
+    // It also thinks as the agent does: a provider may keep nothing of a prefix whose settings for that differ.
+    const root = compaction !== undefined && launch.kind === 'fork' && this.config.parentAgentName !== undefined
+      ? this.getFramework().getAgent(this.config.parentAgentName) : null;
+    const asRoot = root?.model === launch.model ? { ...(root.thinking ? { thinking: root.thinking } : {}), ...(root.providerParams ? { providerParams: root.providerParams } : {}) } : {};
     return {
+      ...asRoot,
       model: launch.model,
       systemPrompt: systemPromptFor(launch.systemPrompt),
       maxTokens: launch.maxTokens,
@@ -3197,7 +3269,13 @@ export class SubagentModule implements Module {
       ...(launch.strategy.contextBudgetTokens !== undefined ? { contextBudgetTokens: launch.strategy.contextBudgetTokens } : {}),
       // A stored launch never runs locked: a subagent has no lock of its own.
       ...(launch.proseRouting !== undefined ? { proseRouting: subagentProseRouting(launch.proseRouting) } : {}),
-      ...thinkingBindingSettings(launch.model, this.config.provider),
+      ...binding,
+      // A stream grows by its rounds without a compile. Where it has grown past the size at which it compacts, the next
+      // round goes through one. The rest of the request is priced as at the launch.
+      ...(compaction !== undefined ? {
+        physicalWindowTokens: Math.min(binding.physicalWindowTokens ?? Infinity,
+          compactsAt(compaction, launch.kind === 'fork' ? compaction.own : 0) + this.estimatePromptTokens(launch.systemPrompt, [], this.getFramework().getAllTools()) + launch.maxTokens),
+      } : {}),
       // The recipe's caching settings, gated on this subagent's own model
       // where Bedrock decides per model, for the requests this agent sends
       // itself (#339). Its strategy's compression calls set no promptCaching
@@ -3206,7 +3284,16 @@ export class SubagentModule implements Module {
       ...cacheSettingsFor(this.config, launch.model),
       allowedTools: launch.allowedTools === 'all' ? 'all' as const : [...launch.allowedTools],
       denyToolsAtDispatch: withHeartbeatNames([...(this.config.denyTools ?? []), ...(launch.deniedTools ?? [])]),
-      strategy: new KnowledgeStrategy({
+      // By what the launch says, so one that an earlier host stored goes on as it was.
+      strategy: compaction !== undefined ? new StreamCompaction({
+        ...compaction,
+        compressionModel: launch.strategy.compressionModel,
+        maxMessageTokens: launch.strategy.maxMessageTokens,
+        summaryParticipant: agentName,
+        task,
+        ending: 'When it is complete, return your findings via subagent--return.',
+        ...(copied ? { fork: true } : {}),
+      }) : new KnowledgeStrategy({
         headWindowTokens: launch.strategy.headWindowTokens,
         recentWindowTokens: launch.strategy.recentWindowTokens,
         compressionModel: launch.strategy.compressionModel,
@@ -3242,7 +3329,7 @@ export class SubagentModule implements Module {
       try {
         // A resume runs as it was launched, which its orientation in the
         // context it resumes from describes (agentConfig never runs locked).
-        resuming = framework.resumeAgent(record.name, this.agentConfig(launch, record.name));
+        resuming = framework.resumeAgent(record.name, this.agentConfig(launch, record.name, entry.task));
         created = await Promise.race([resuming, cancel.promise]);
       } catch (err) {
         if (err instanceof SubagentTerminated) {
@@ -3384,7 +3471,7 @@ export class SubagentModule implements Module {
           ...(executionTimeoutMs !== undefined ? { deadlineMs: executionTimeoutMs } : {}),
           metadata: this.launchMetadata(launch, input, childDepth),
         });
-        const creating = framework.createEphemeralAgent(this.ephemeralAgentConfig(launch, agentName), spec);
+        const creating = framework.createEphemeralAgent(this.ephemeralAgentConfig(launch, agentName, input.task), spec);
         try {
           created = await Promise.race([creating, cancel.promise]);
         } catch (err) {
@@ -3413,16 +3500,17 @@ export class SubagentModule implements Module {
 
           // A real compile, not a dry one: the stream's context is fresh, so
           // its first request's compile starts from what this one leaves.
-          const { messages } = await Promise.race([contextManager.compile(), cancel.promise]);
+          const { messages } = await Promise.race([launch.strategy.compaction !== undefined ? this.firstCompile(contextManager, launch) : contextManager.compile(), cancel.promise]);
           cancel.throwIfFired();
           const delivery: LaunchDelivery = { kind: 'message', orientation, taskBlock: input.task };
           const cut = undeliveredLaunchParts(messages, delivery);
-          if (cut.length > 0) throw this.launchRefusal('spawn', cut, delivery, true);
+          if (cut.length > 0) throw this.launchRefusal('spawn', cut, delivery, true, launch.strategy.maxMessageTokens);
 
-          const est = this.estimatePromptTokens(agent.systemPrompt, messages, this.requestTools(agent));
-          if (est > this.maxPromptTokens) {
+          const tools = this.requestTools(agent);
+          const est = this.estimatePromptTokens(agent.systemPrompt, messages, tools);
+          if (est > this.promptLimit(launch, tools)) {
             throw new SubagentFailure(
-              `its prompt would be about ${est} tokens, over this host's limit of ${this.maxPromptTokens}`,
+              `its prompt would be about ${est} tokens, over this host's limit of ${this.promptLimit(launch, tools)}`,
               'Shorten its task or systemPrompt, or pass tools naming only the tools it needs, since the ' +
                 'definition of every tool in its tool list counts.',
             );
@@ -3572,15 +3660,17 @@ export class SubagentModule implements Module {
         // its own, so the copy stays, and `deriveAgent` is for later.
         const edges = this.attemptEdges(run, parentAgent?.name, input.sync);
         if (edges && edges.parent !== parentAgent?.name) this.followParent(input.name, edges.parent);
+        const config = this.ephemeralAgentConfig(launch, agentName, input.task);
         const spec = parentAgent && edges
           ? (() => {
-              const { name: _n, ...rest } = taskForkSpec(agentName, {
+              const { name: _n, ...fork } = taskForkSpec(agentName, {
                 parent: parentAgent.name,
                 spawnedBy: edges.parent,
                 resultTo: edges.resultTo,
                 ...(executionTimeoutMs !== undefined ? { deadlineMs: executionTimeoutMs } : {}),
                 metadata: this.launchMetadata(launch, input, childDepth),
               });
+              const rest = { ...fork, ...(config.presentAs !== undefined ? { presentAs: config.presentAs } : {}) };
               if (edges.parent === parentAgent.name) return rest;
               const { inherit: _from, ...registrable } = rest;
               return registrable;
@@ -3589,7 +3679,7 @@ export class SubagentModule implements Module {
               ...(executionTimeoutMs !== undefined ? { deadlineMs: executionTimeoutMs } : {}),
               metadata: this.launchMetadata(launch, input, childDepth),
             }); return rest; })();
-        const creating = framework.createEphemeralAgent(this.ephemeralAgentConfig(launch, agentName), spec);
+        const creating = framework.createEphemeralAgent(config, spec);
         try {
           created = await Promise.race([creating, cancel.promise]);
         } catch (err) {
@@ -3626,7 +3716,8 @@ export class SubagentModule implements Module {
             // Within the fork's recent window first, so it summarizes none of
             // its copy again; a parent that can't fold that far gets all its room.
             const { contextBudgetTokens, recentWindowTokens } = launch.strategy;
-            const compiled = compiledWithoutStoredInjections(await copyWithin(recentWindowTokens).catch(() => {
+            // One that compacts takes the parent's window as it stands, so that its request begins as the parent's does.
+            const compiled = compiledWithoutStoredInjections(launch.strategy.compaction !== undefined ? await copyWithin(Number.MAX_SAFE_INTEGER) : await copyWithin(recentWindowTokens).catch(() => {
               cancel.throwIfFired();
               return copyWithin(contextBudgetTokens === undefined ? DEFAULT_MESSAGE_ROOM : contextBudgetTokens - launch.maxTokens);
             }));
@@ -3648,7 +3739,8 @@ export class SubagentModule implements Module {
             const seen = new Set<string>();
             const addMsg = (msg: { participant: string; content: ContentBlock[] }) => {
               const key = msg.participant + '\0' + JSON.stringify(msg.content);
-              if (seen.has(key)) return;
+              // One that compacts has every row of its parent's window, a line that stands there twice as well.
+              if (launch.strategy.compaction === undefined && seen.has(key)) return;
               seen.add(key);
               const participant = msg.participant === parentAgent.name ? agentName : msg.participant;
               storeOwnRow(agent, participant, msg.content);
@@ -3710,12 +3802,12 @@ export class SubagentModule implements Module {
           // A real compile, as a spawn's is, so an over-budget first context is
           // refused here, before the run starts.
           const { messages, renderStats } = await Promise.race([
-            contextManager.compile(launchBudget(launch)),
+            this.firstCompile(contextManager, launch),
             cancel.promise,
           ]);
           cancel.throwIfFired();
           const cut = undeliveredLaunchParts(messages, delivery);
-          if (cut.length > 0) throw this.launchRefusal('fork', cut, delivery, canSpawn);
+          if (cut.length > 0) throw this.launchRefusal('fork', cut, delivery, canSpawn, launch.strategy.maxMessageTokens);
 
           // The room was sized in context-manager's estimate; this module's own runs over it for many short messages.
           const tools = this.requestTools(agent);
@@ -3723,10 +3815,10 @@ export class SubagentModule implements Module {
             this.estimatePromptTokens(agent.systemPrompt, messages, tools),
             this.estimatePromptTokens(agent.systemPrompt, [], tools) + (renderStats?.total.tokens ?? Infinity),
           );
-          if (est > this.maxPromptTokens) {
-            const spawn = this.spawnInstead(canSpawn, true);
+          if (est > this.promptLimit(launch, tools)) {
+            const spawn = this.spawnInstead(canSpawn, launch.strategy.maxMessageTokens);
             throw new SubagentFailure(
-              `it would begin at about ${est} tokens, over this host's limit of ${this.maxPromptTokens}` +
+              `it would begin at about ${est} tokens, over this host's limit of ${this.promptLimit(launch, tools)}` +
                 (parentAgent ? ', because a fork carries your whole conversation' : ''),
               `${spawn.charAt(0).toUpperCase()}${spawn.slice(1)}${parentAgent && canSpawn ? ', though a spawn inherits none of it' : ''}.`,
             );

@@ -1,4 +1,4 @@
-import type { StandingWindow } from './fork-strategy.js';
+import type { StandingWindow } from './types.js';
 import { turnDeliveryReceipt } from './delivery-receipt.js';
 import {
   CompressionWithdrawn,

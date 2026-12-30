@@ -39,6 +39,7 @@
 import { readFile } from 'node:fs/promises';
 import { isAbsolute } from 'node:path';
 import { pathToFileURL } from 'node:url';
+import type { ContextEntry } from '@animalabs/context-manager';
 import type { ContextStrategy, McplServerConfig, Module } from '@animalabs/agent-framework';
 import type { MembraneHooks, NormalizedRequest } from '@animalabs/membrane';
 import type { Recipe, RecipeExtension, RecipeStrategy } from './recipe.js';
@@ -59,6 +60,18 @@ export type {
   NoticeHomeAlert, NoticeHomeClass, NoticeHomeClassClear, NoticeHomeClassified, NoticeHomeClassRecord, NoticeHomeDetail,
 } from './modules/notice-home-classes.js';
 
+/** The window of the agent as it stands, for a fork of it (StrategyFactoryContext.fork). */
+export interface ForkedWindow {
+  /** The first row of the window, and the notes that open it. */
+  anchor: number;
+  opening: readonly ContextEntry[];
+  /** The agent's name in the rows. */
+  participant: string;
+  /** The agent's own room for messages, in tokens. */
+  room: number;
+  maxMessageTokens?: number;
+}
+
 export interface StrategyFactoryContext {
   /** The recipe's `agent.strategy` block as the load gives it, with every
    *  key and value it holds — including keys the built-in schema doesn't
@@ -68,8 +81,9 @@ export interface StrategyFactoryContext {
   model: string;
   /** Resolved IANA time zone for the session. */
   timeZone: string;
-  /** Set where the instance is for a fork of the agent, which goes on from the agent's own window beside it. */
-  fork?: boolean;
+  /** Set where the instance is for a fork of the agent that goes on beside it. It makes the strategy the Host has for such a fork:
+   *  the agent's window as it stands, and a summary of the older part once the fork has outgrown its room. */
+  fork?: (from: ForkedWindow) => ContextStrategy;
 }
 
 /** Must build a new instance for each call: the agent and each fork of it need
@@ -313,8 +327,9 @@ export interface ExtensionApi {
    *  otherwise the clear reaches them as its producer sent it. */
   registerWebNotice(kind: string, render: WebNoticeRenderer, options?: { clear?: boolean }): void;
   /** Register a context-strategy factory under a `agent.strategy.type` name.
-   *  Built-in names and duplicate registrations are rejected. */
-  registerStrategy(type: string, factory: StrategyFactory): void;
+   *  Built-in names and duplicate registrations are rejected. With `subagents: 'compacting'`, the subagents of an agent that runs it
+   *  summarize their older messages as their context fills (StreamCompaction), instead of having the default strategy. */
+  registerStrategy(type: string, factory: StrategyFactory, options?: { subagents?: 'compacting' }): void;
   /** Register a framework-module factory. Instantiated after the built-in
    *  module list is assembled; if the instance has a `setFramework` method
    *  it is called after framework creation (same duck-typed contract the
@@ -347,6 +362,8 @@ export interface RegisteredModule {
 
 export interface ExtensionRegistry {
   strategies: Map<string, StrategyFactory>;
+  /** The strategy types whose agent's subagents compact (registerStrategy). */
+  compactingSubagents: Set<string>;
   modules: RegisteredModule[];
   /** In registration order. */
   requestGuards: RequestGuard[];
@@ -394,7 +411,7 @@ export function freshStrategies(build: () => ContextStrategy): () => ContextStra
 
 export function emptyExtensionRegistry(): ExtensionRegistry {
   return {
-    strategies: new Map(), modules: [], requestGuards: [], recipeValidators: [], storeChecks: [], firstStartChecks: [], webNotices: new Map(), webRoutes: new Map(),
+    strategies: new Map(), compactingSubagents: new Set(), modules: [], requestGuards: [], recipeValidators: [], storeChecks: [], firstStartChecks: [], webNotices: new Map(), webRoutes: new Map(),
     privateProviderAttempts: false, noticeHomeClasses: new Map(),
   };
 }
@@ -518,7 +535,7 @@ async function loadOneExtension(
       registry.webNotices.set(kind, render);
       if (options?.clear === true) registry.webNotices.set(`${kind}-clear`, render);
     },
-    registerStrategy(type, factory) {
+    registerStrategy(type, factory, options) {
       if (typeof type !== 'string' || !type) {
         throw new Error(`extension "${name}": registerStrategy requires a non-empty type name`);
       }
@@ -536,6 +553,7 @@ async function loadOneExtension(
         throw new Error(`extension "${name}": registerStrategy("${type}") requires a factory function`);
       }
       registry.strategies.set(type, factory);
+      if (options?.subagents === 'compacting') registry.compactingSubagents.add(type);
     },
     registerModule(factory) {
       if (typeof factory !== 'function') {

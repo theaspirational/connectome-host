@@ -3,7 +3,6 @@ import type { McplServerConfig } from '@animalabs/agent-framework';
 import { refuseRemovedReviewModes, resolveBundleMemoryConfig, retiredLimitsOf } from './types.js';
 import { BundleMemoryCoordinator, resolveLateReviewRoute } from './coordinator.js';
 import { BundleMemoryStrategy } from './strategy.js';
-import { MemoryForkStrategy } from './fork-strategy.js';
 import { BundleMemoryModule } from './module.js';
 import { isolateMemoryTools, offersHistorySearch } from './dispatch.js';
 import { carryRenamedTools } from './agent-tool-names.js';
@@ -162,7 +161,15 @@ export function register(api: ExtensionApi, rawConfig: Record<string, unknown>):
   api.registerRequestGuard((raw, normalized) => coordinator.guardRequest(raw, normalized));
   api.registerRequestGuard(refuseReviewRoundWithoutItsImages);
   api.registerStrategy('bundle-memory', (ctx) => {
-    if (ctx.fork) return new MemoryForkStrategy(coordinator.standingWindow(), coordinator.config.maxMessageTokens);
+    if (ctx.fork) {
+      return ctx.fork({
+        ...coordinator.standingWindow(),
+        participant: coordinator.getAgentName(),
+        // Without a limit of its own the agent has context-manager's default.
+        room: coordinator.getUsableBudgetTokens() ?? 96_000,
+        maxMessageTokens: coordinator.config.maxMessageTokens,
+      });
+    }
     // Allow strategy-level overrides (maxMessageTokens)
     // while keeping the shared coordinator from the extension config.
     if (typeof ctx.config.maxMessageTokens === 'number' && ctx.config.maxMessageTokens > 0) {
@@ -170,7 +177,7 @@ export function register(api: ExtensionApi, rawConfig: Record<string, unknown>):
     }
     coordinator.timeZone = ctx.timeZone;
     return new BundleMemoryStrategy(coordinator, ctx.model);
-  });
+  }, { subagents: 'compacting' });
 
   let reviewServer: McplServerConfig | undefined;
   let memoryReads: MemoryReads | undefined;
