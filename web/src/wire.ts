@@ -180,7 +180,8 @@ export function createWireClient(opts: WireOptions = {}): WireClient {
 /** A ticket; '' where the host has none for this page; null when it gave no answer. */
 async function ticket(): Promise<string | null> {
   try {
-    const answer = await fetch('/auth/ticket', { cache: 'no-store', signal: AbortSignal.timeout(15_000) });
+    // The whole address: a page opened as http://login:password@host refuses to fetch a relative one.
+    const answer = await fetch(`${window.location.origin}/auth/ticket`, { cache: 'no-store', signal: AbortSignal.timeout(15_000) });
     if (answer.status === 401) return '';
     if (!answer.ok) return null;
     return /^[0-9a-f]{64}$/.exec(await answer.text())?.[0] ?? '';

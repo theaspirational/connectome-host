@@ -130,10 +130,9 @@ describe("the page's wire", () => {
       },
       websocket: { open(ws) { ws.close(); }, message() {} },
     });
-    const scope = globalThis as { window?: unknown }, real = globalThis.fetch;
-    scope.window = { location: { protocol: 'http:', host: `127.0.0.1:${server.port}` } };
-    globalThis.fetch = ((path: string, init?: RequestInit) => real(`http://127.0.0.1:${server.port}${path}`, init)) as typeof fetch;
-    cleanups.push(() => { delete scope.window; globalThis.fetch = real; void server.stop(true); });
+    const scope = globalThis as { window?: unknown };
+    scope.window = { location: { protocol: 'http:', host: `127.0.0.1:${server.port}`, origin: `http://127.0.0.1:${server.port}` } };
+    cleanups.push(() => { delete scope.window; void server.stop(true); });
     const wire = createWireClient({ initialDelayMs: 10, maxDelayMs: 20 });
     cleanups.push(() => wire.close());
     await until('four tries', () => asked.length >= 7);
