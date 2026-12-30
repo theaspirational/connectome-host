@@ -18,7 +18,7 @@ export const OWN_SETTINGS_MOUNT = '_settings';
  */
 export const OWN_SETTINGS_MAX_BYTES = 5 * 1024 * 1024;
 
-type AvailabilityKind = 'always' | 'strategy' | 'anthropic' | 'openai' | 'review' | 'reviewEarly' | 'reviewPressure' | 'reviewQuiet' |
+type AvailabilityKind = 'always' | 'strategy' | 'anthropic' | 'openai' | 'review' | 'softLimit' | 'reviewEarly' | 'reviewPressure' | 'reviewQuiet' |
   'reader' | 'retrieval' | 'subagents' | 'ttsRelay' | 'replyJudge';
 type Availability = { readonly when: string; readonly on: (recipe: Recipe) => boolean };
 
@@ -53,9 +53,13 @@ export const AVAILABILITY: Readonly<Record<AvailabilityKind, Availability>> = {
     when: 'with the strategy "bundle-memory" and its automatic Memory Review on (nativeReview.v1AutoStart)',
     on: (recipe) => memoryReview(recipe) !== undefined,
   },
+  softLimit: {
+    when: 'with the strategy "bundle-memory", a Memory Review in the background (nativeReview.v1Snapshot) and agent.contextHardLimit in the recipe',
+    on: (recipe) => recipe.agent.contextHardLimit !== undefined && memoryReview(recipe)?.v1Snapshot === true,
+  },
   reviewEarly: {
-    when: 'with the strategy "bundle-memory" and an early Memory Review in the recipe (nativeReview.v1EarlyStartPercent)',
-    on: (recipe) => memoryReview(recipe)?.v1EarlyStartPercent !== undefined,
+    when: 'with the strategy "bundle-memory" and an early Memory Review in the recipe (nativeReview.v1EarlyIdleMs)',
+    on: (recipe) => memoryReview(recipe)?.v1EarlyIdleMs !== undefined,
   },
   reviewPressure: {
     when: 'with the strategy "bundle-memory" and a Memory Review in the background (nativeReview.v1Snapshot)',
@@ -240,6 +244,16 @@ export const OWN_SETTINGS = [
     words: 'A reminder that is added to each instruction to your summarizer, so that a summary is written in your voice and not in another speaker\'s.',
   },
   {
+    name: 'agent.contextSoftLimit',
+    domain: { least: 1_000 },
+    available: 'softLimit',
+    example: 100_000,
+    words: 'The size of your context, in tokens, from which a Memory Review starts beside your work, and a little earlier in a pause.' +
+      ' A lower value keeps your context shorter and cheaper, and reviews more often. A higher one keeps more of it word for word.' +
+      ' It must be below the hard limit that your person set (`agent.contextHardLimit`), by enough that the Review can end before messages have to wait for it.' +
+      ' A fork or a subagent of yours that works long sums up its older messages from the same size.',
+  },
+  {
     name: `${REVIEW}.v1PressureStartPercent`,
     domain: { least: 1, most: 99 },
     available: 'reviewPressure',
@@ -354,6 +368,13 @@ export const OWN_SETTING_NAMES: readonly OwnSettingName[] = OWN_SETTINGS.map((se
  */
 export const changesSettings = (grant: Recipe['ownSettings']): boolean =>
   grant === 'all' || (Array.isArray(grant) && grant.some((name) => OWN_SETTINGS.some((setting) => setting.name === name)));
+
+/**
+ * A setting that agent.contextSoftLimit has taken the place of, on a host whose recipe has that limit: an entry for it in the
+ * resident's file still counts there, and it is not offered.
+ */
+export const givesWayToSoftLimit = (setting: OwnSetting, recipe: Recipe): boolean =>
+  (setting.name === `${REVIEW}.v1PressureStartPercent` || setting.name === `${REVIEW}.v1EarlyStartPercent`) && AVAILABILITY.softLimit.on(recipe);
 
 const domainOf = (setting: OwnSetting): Domain | undefined => ('domain' in setting ? setting.domain : undefined);
 

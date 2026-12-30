@@ -8379,8 +8379,9 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
       for (const edge of [1, 25]) expect(resolve({ ...base, v1CarryTurnsPercent: edge })).toMatchObject({ v1CarryTurnsFraction: edge / 100 });
       expect(() => resolve({ ...base, v1EarlyStartPercent: 50 }))
         .toThrow('bundle-memory nativeReview.v1EarlyIdleMs must be a positive safe integer, set together with v1EarlyStartPercent');
-      expect(() => resolve({ ...base, v1EarlyIdleMs: 60_000 }))
-        .toThrow('bundle-memory nativeReview.v1EarlyIdleMs must be set together with v1EarlyStartPercent');
+      // The idle time alone is a recipe with a soft limit, which says where the pause's Review starts.
+      expect(resolve({ ...base, v1EarlyIdleMs: 60_000 })).toMatchObject({ v1EarlyIdleMs: 60_000 });
+      expect(resolve({ ...base, v1EarlyIdleMs: 60_000 }).v1EarlyStartFraction).toBeUndefined();
       for (const bad of [0, 1.5, -1, '60000']) {
         expect(() => resolve({ ...base, v1EarlyStartPercent: 50, v1EarlyIdleMs: bad })).toThrow('v1EarlyIdleMs must be');
       }
@@ -8492,7 +8493,7 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
       return { inRound, release };
     }
 
-    test('configuration: the percent and the idle time are set together, below the cache TTL, and need the cache TTL estimate', () => {
+    test('configuration: the percent needs the idle time, below the cache TTL, and the cache TTL estimate', () => {
       const resolve = (nativeReview: Record<string, unknown>) => resolveBundleMemoryConfig({
         bundlePath: '/tmp/unused', dnaSha256: 'a'.repeat(64), readBeforeWrite: { enabled: true },
         nativeReview: { enabled: true, ...nativeReview },
@@ -8509,7 +8510,6 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
         expect(() => resolve({ ...base, v1EarlyStartPercent: 50, v1EarlyIdleMs: bad })).toThrow('v1EarlyIdleMs must be');
       }
       expect(() => resolve({ ...base, v1EarlyStartPercent: 50 })).toThrow('v1EarlyIdleMs must be');
-      expect(() => resolve({ ...base, v1EarlyIdleMs: 30_000 })).toThrow('v1EarlyIdleMs must be set together with v1EarlyStartPercent');
       expect(() => resolve({ ...base, v1EarlyStartPercent: 50, v1EarlyIdleMs: 3_600_000 })).toThrow('v1EarlyIdleMs must be below cacheTtlMs');
       expect(() => resolve({ v1Window: true, v1AutoStart: true, v1EarlyStartPercent: 50, v1EarlyIdleMs: 30_000 }))
         .toThrow('v1EarlyStartPercent requires cacheTtlMs');

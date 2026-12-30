@@ -10,8 +10,8 @@ import { StreamCompaction, compactsAt, streamLimits, type StreamCompactionOption
 const dirs: string[] = [];
 afterEach(() => { for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true }); });
 
-const OWN = 143_616; // 160,000 less a reply of 16,384, the installer's defaults
-const LIMITS = streamLimits({ own: OWN, beside: 30_000 });
+const AGENT = { soft: 96_000, hard: 160_000, reply: 16_384 };
+const LIMITS = streamLimits({ ...AGENT, beside: 30_000 });
 const TASK = 'Count the red doors on Fifth Street, and leave out number 12.';
 const text = (tokens: number, what: string) => [{ type: 'text' as const, text: `${what} ${'lorem ipsum dolor sit amet '.repeat(Math.ceil(tokens * 2.9 / 27))}` }];
 
@@ -42,15 +42,22 @@ async function open(path: string, options: Partial<StreamCompactionOptions> = {}
 const place = () => { const dir = mkdtempSync(join(tmpdir(), 'stream-compaction-')); dirs.push(dir); return join(dir, 'store'); };
 
 describe('where it begins', () => {
-  test("the agent's own room is the measure, and the window of the stream's model only lowers it", () => {
-    expect(LIMITS).toEqual({ start: 114_892, ceiling: 139_520, beside: 30_000 });
-    expect(streamLimits({ own: OWN, beside: 30_000, window: 1_000_000 })).toEqual(LIMITS);
-    expect(streamLimits({ own: OWN, beside: 30_000, window: 160_000 })).toEqual({ start: 114_892, ceiling: 125_904, beside: 30_000 });
-    expect(streamLimits({ own: OWN, beside: 30_000, window: 100_000 })).toEqual({ start: 65_904, ceiling: 65_904, beside: 30_000 });
+  test("the agent's two limits are the measure, and the window of the stream's model only lowers them", () => {
+    // What stands beside the messages counts into both, as it does for the agent; the reply only into the hard one.
+    expect(LIMITS).toEqual({ start: 82_384, ceiling: 125_904, beside: 30_000 });
+    expect(streamLimits({ ...AGENT, beside: 30_000, window: 1_000_000 })).toEqual(LIMITS);
+    expect(streamLimits({ ...AGENT, beside: 30_000, window: 120_000 })).toEqual({ start: 82_384, ceiling: 85_904, beside: 30_000 });
+    expect(streamLimits({ ...AGENT, beside: 30_000, window: 100_000 })).toEqual({ start: 65_904, ceiling: 65_904, beside: 30_000 });
+    expect(streamLimits({ soft: 160_000, hard: 272_000, reply: 16_384, beside: 30_000 })).toEqual({ start: 146_384, ceiling: 237_904, beside: 30_000 });
   });
 
-  test("at 80% of the room, and at the ceiling for a fork that is born near or over that", () => {
-    expect([0, 50_000, 90_000, 91_000, 120_000, 150_000].map(born => compactsAt(LIMITS, born))).toEqual([114_892, 114_892, 114_892, 139_520, 139_520, 139_520]);
+  test('a hard limit that the system text, the tools and the reply nearly fill still leaves a quarter of it for messages', () => {
+    expect(streamLimits({ soft: 20_000, hard: 40_000, reply: 16_384, beside: 45_000 })).toEqual({ start: 1, ceiling: 5_904, beside: 45_000 });
+    expect(streamLimits({ soft: 20_000, hard: 40_000, reply: 16_384, beside: 45_000, window: 48_000 })).toEqual({ start: 1, ceiling: 1_500, beside: 45_000 });
+  });
+
+  test('at the soft limit, and at the ceiling for a fork that is born with less than a quarter of it left', () => {
+    expect([0, 50_000, 61_788, 61_789, 82_384, 150_000].map(born => compactsAt(LIMITS, born))).toEqual([82_384, 82_384, 82_384, 125_904, 125_904, 125_904]);
   });
 });
 
@@ -58,16 +65,16 @@ test('a spawned subagent past its limit goes on with one summary, its task word 
   const path = place();
   const one = await open(path);
   one.manager.addMessage('user', [{ type: 'text', text: TASK }]);
-  for (let i = 0; i < 10; i++) one.manager.addMessage(i % 2 ? 'user' : 'helper', text(10_000, `row ${i}.`));
-  expect((await one.settled())).toHaveLength(11);
+  for (let i = 0; i < 7; i++) one.manager.addMessage(i % 2 ? 'user' : 'helper', text(10_000, `row ${i}.`));
+  expect((await one.settled())).toHaveLength(8);
   expect(one.asked).toHaveLength(0);
 
-  for (let i = 10; i < 14; i++) one.manager.addMessage(i % 2 ? 'user' : 'helper', text(10_000, `row ${i}.`));
+  for (let i = 7; i < 11; i++) one.manager.addMessage(i % 2 ? 'user' : 'helper', text(10_000, `row ${i}.`));
   const after = await one.settled();
   expect(one.asked).toHaveLength(1);
   expect(after[0]).toContain(`It reads, word for word:\n\n${TASK}\n`);
   expect(after[1]).toBe('SUMMARY OF WHAT WAS DONE');
-  expect(after.at(-1)).toStartWith('row 13.');
+  expect(after.at(-1)).toStartWith('row 10.');
   expect(after.length).toBeLessThan(7);
   one.manager.close();
 
@@ -79,10 +86,10 @@ test('a spawned subagent past its limit goes on with one summary, its task word 
 
 test("a fork born with nearly all of the agent's room keeps that window as it is until it has worked, and then its task stays", async () => {
   const { manager, strategy, asked, compile, settled } = await open(place(), { fork: true });
-  for (let i = 0; i < 13; i++) manager.addMessage(i % 2 ? 'user' : 'helper', text(10_000, `the agent's ${i}.`));
+  for (let i = 0; i < 11; i++) manager.addMessage(i % 2 ? 'user' : 'helper', text(10_000, `the agent's ${i}.`));
   manager.addMessage('user', [{ type: 'text', text: `You are the fork. ${TASK}` }]);
   const born = await compile();
-  expect(strategy.streamWindowTokens).toBe(139_520 + 30_000);
+  expect(strategy.streamWindowTokens).toBe(125_904 + 30_000);
   for (let i = 0; i < 3; i++) manager.addMessage(i % 2 ? 'user' : 'helper', text(2_500, `its own ${i}.`));
   expect((await settled()).slice(0, born.length)).toEqual(born);
   expect(asked).toHaveLength(0);
@@ -94,7 +101,7 @@ test("a fork born with nearly all of the agent's room keeps that window as it is
   expect(after.some(row => row.startsWith("the agent's"))).toBe(false);
 
   // From then on it begins at the usual size, and a stream that runs on goes through a compile there.
-  expect(strategy.streamWindowTokens).toBe(114_892 + 30_000);
+  expect(strategy.streamWindowTokens).toBe(82_384 + 30_000);
   for (let i = 0; i < 11; i++) manager.addMessage(i % 2 ? 'user' : 'helper', text(10_000, `later ${i}.`));
   await settled();
   expect(asked).toHaveLength(2);
@@ -133,7 +140,7 @@ test('old tool results are left out before anything is summarized, but never the
 });
 
 test('a fork whose model takes less than its agent has compacts before its first request, and the compile waits for it', async () => {
-  const { manager, asked, compile } = await open(place(), { ...streamLimits({ own: OWN, beside: 30_000, window: 90_000 }), fork: true });
+  const { manager, asked, compile } = await open(place(), { ...streamLimits({ ...AGENT, beside: 30_000, window: 90_000 }), fork: true });
   for (let i = 0; i < 13; i++) manager.addMessage(i % 2 ? 'user' : 'helper', text(10_000, `the agent's ${i}.`));
   manager.addMessage('user', [{ type: 'text', text: TASK }]);
   const first = await compile();

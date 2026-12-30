@@ -13,7 +13,7 @@ import { settingsRoute } from './modules/unknown-tool.js';
 import { PRIVATE_DIR_MODE } from './update/data-swap.js';
 import {
   AVAILABILITY, OWN_SETTING_NAMES, OWN_SETTINGS, OWN_SETTINGS_FILE, OWN_SETTINGS_MAX_BYTES, OWN_SETTINGS_MOUNT,
-  OWN_SETTINGS_SET_ASIDE, OWN_SETTINGS_TOOL, WRITE_TOOL, changesSettings, domainTakes, insideDomain, movesWith, ownSettingsDir, ownSettingsWarnings,
+  OWN_SETTINGS_SET_ASIDE, OWN_SETTINGS_TOOL, WRITE_TOOL, changesSettings, domainTakes, givesWayToSoftLimit, insideDomain, movesWith, ownSettingsDir, ownSettingsWarnings,
   type OwnSetting, type OwnSettingName,
 } from './own-settings-table.js';
 
@@ -706,8 +706,10 @@ export function ownSettingsAnswer(input: {
   const { operator, start, dataDir, running } = input;
   const grant = operator.recipe.ownSettings;
   const next = checkOwnSettings(operator, dataDir, undefined, input.more);
-  const readable = OWN_SETTINGS.filter((setting) => mayRead(grant, setting.name));
   const fromFile = (name: string): boolean => start.entries.some((entry) => entry.name === name && entry.notUsed === null);
+  const readable = OWN_SETTINGS.filter((setting) => mayRead(grant, setting.name) &&
+    (!givesWayToSoftLimit(setting, operator.recipe) || valueAt(operator.recipe, setting.name) !== undefined || fromFile(setting.name) ||
+      next.entries.some((entry) => entry.name === setting.name)));
   const sections: string[] = [];
 
   const pending = readable.filter((setting) => !isDeepStrictEqual(valueAt(start.recipe, setting.name), valueAt(next.recipe, setting.name)));

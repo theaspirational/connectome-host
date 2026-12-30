@@ -198,6 +198,24 @@ for channel-staffing agents, `passthrough` for none) — see
 sizing guidance on long-lived agents and
 [`docs/AGENT-MEMORY-GUIDE.md`](docs/AGENT-MEMORY-GUIDE.md) for how it works.
 
+**The context in two numbers.** With the `bundle-memory` strategy a recipe sizes the agent's context
+with `agent.contextSoftLimit` and `agent.contextHardLimit`, in tokens, for example 100000 and 272000:
+
+- **The soft limit** is where the agent begins to make room. A Memory Review starts beside its work, or at five
+  sixths of the limit in a pause, and a fork or a subagent that works long sums up its older messages.
+  Without it, it is 60% of the hard limit.
+- **The hard limit** is what no request goes past, its reply included. It takes the place of
+  `agent.contextBudgetTokens`, so set one of the two.
+- **`agent.providerModelLimit`** is what the provider takes for the model. Kitchen fills it in. A hard limit over it
+  is lowered to it, the soft one in proportion, and the start says so. Where the Host's own table has less for a
+  Claude model, that counts.
+- **`agent.mayPassHardLimit: true`** lets a request go past the hard limit, up to the model's, where the agent
+  would otherwise stop or a Review could not be finished: a message or a chain of tool calls that no window under
+  the limit can carry, or a stretch that no summary brings under it. Without it, or where the model's limit is not
+  known, nothing goes past the hard limit.
+
+Every other figure follows from these. A recipe with `contextBudgetTokens` and the percents of `nativeReview` works as before.
+
 `maintenanceIntervalMs`, at the recipe's top level, is how often
 agent-framework runs its context maintenance pass, in milliseconds: a whole
 number from 0 to 2147483647, and the framework's own 5000 when the recipe
@@ -644,8 +662,9 @@ The start and `connectome doctor` give these warnings:
 | `agent.cacheTtl` | with `agent.provider` `anthropic` |
 | `agent.strategy.maxMessageTokens` | with the strategy `autobiographical` (the default) or `frontdesk` |
 | `agent.strategy.maxLiveImages`, `agent.strategy.imageStripDepthTokens`, `agent.strategy.toolResultMaxLastN`, `agent.strategy.toolUseInputMaxTokens`, `agent.strategy.summaryTargetTokens`, `agent.strategy.summaryParticipant`, `agent.strategy.summaryContextLabel`, `agent.strategy.identityReminder` | with the strategy `autobiographical` (the default) or `frontdesk` |
-| `extensions.bundle-memory.config.nativeReview.v1PressureStartPercent` | with the strategy `bundle-memory` and `nativeReview.v1Snapshot` |
-| `extensions.bundle-memory.config.nativeReview.v1EarlyStartPercent`, `….v1EarlyIdleMs` | with the strategy `bundle-memory` and `nativeReview.v1EarlyStartPercent` in the recipe |
+| `agent.contextSoftLimit` | with the strategy `bundle-memory`, `nativeReview.v1Snapshot` and `agent.contextHardLimit` in the recipe |
+| `extensions.bundle-memory.config.nativeReview.v1PressureStartPercent` | with the strategy `bundle-memory` and `nativeReview.v1Snapshot`; not offered beside `agent.contextSoftLimit`, where an earlier value still counts |
+| `extensions.bundle-memory.config.nativeReview.v1EarlyStartPercent`, `….v1EarlyIdleMs` | with the strategy `bundle-memory` and `nativeReview.v1EarlyIdleMs` in the recipe; the percent as the one above |
 | `extensions.bundle-memory.config.nativeReview.carryReasoning` | with the strategy `bundle-memory` and `nativeReview.v1AutoStart` |
 | `extensions.bundle-memory.config.nativeReview.v1IdleReview.quietAfterMs`, `….quietMinIntervalMs`, `….quietHours` | with the strategy `bundle-memory` and `nativeReview.v1IdleReview.quietAfterMs` in the recipe |
 | `tuneOut.announce` | with a reader (`subconscious`) on |

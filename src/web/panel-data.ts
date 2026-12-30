@@ -17,6 +17,7 @@ import {
   type ToolClassRow,
   type ToolClassSource,
 } from '../tool-lifecycle-config.js';
+import { readContextLimits, softLimitUnder } from '../context-limits.js';
 import { effectiveContextBudgetTokens, effectiveMaxTokens } from '../recipe-fit.js';
 import { hostUpdate } from '../update/update.js';
 import { reviewWaitOf } from '../review-wait.js';
@@ -310,6 +311,17 @@ export interface SettingsStateData {
   hotKeys: string[];
   hotConfigurable: boolean;
   previewAvailable: boolean;
+  /** The recipe's context limits, for the agent whose recipe names them; the soft one as it is under the live hard one. */
+  limits?: { soft: number; model?: number; mayPassHard: boolean };
+}
+
+/** The limits as the agent lives under them now (context-limits.ts). Undefined for another agent, or a recipe that names none. */
+function limitsShown(app: PanelAppRef, agentName: string, live: unknown): SettingsStateData['limits'] {
+  const { agent } = app.recipe;
+  const read = agentName === resolveAgent(app) && typeof live === 'number' ? readContextLimits(agent) : undefined;
+  if (read === undefined || 'fault' in read) return undefined;
+  const { limits } = read;
+  return { soft: softLimitUnder(limits, live as number), ...(limits.model !== undefined ? { model: limits.model } : {}), mayPassHard: limits.mayPassHard };
 }
 
 export function buildSettingsState(app: PanelAppRef, agentName: string): SettingsStateData | null {
@@ -349,6 +361,7 @@ export function buildSettingsState(app: PanelAppRef, agentName: string): Setting
     for (const [k, val] of Object.entries(ov)) if (val !== undefined) overrides.push(k);
   } catch { }
 
+  const limits = limitsShown(app, agentName, settings.effectiveContextBudgetTokens ?? settings.contextBudgetTokens);
   return {
     agent: agentName,
     settings,
@@ -360,6 +373,7 @@ export function buildSettingsState(app: PanelAppRef, agentName: string): Setting
       : ['contextBudgetTokens'],
     hotConfigurable,
     previewAvailable,
+    ...(limits !== undefined ? { limits } : {}),
   };
 }
 

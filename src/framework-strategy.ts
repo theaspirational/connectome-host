@@ -11,6 +11,7 @@ import { resolveProvider, type Recipe, type RecipeKvUnifiedConfig, type RecipeSt
 import { anthropicCacheReadMultiplier, openaiCacheMultipliers } from './call-pricing.js';
 import { resolvePromptCaching } from './framework-agent-config.js';
 import { getDefaultModelLimits } from './model-limits.js';
+import { limitsAt } from './context-limits.js';
 import { StreamCompaction, streamLimits } from './strategies/stream-compaction.js';
 import { memoryDefaults } from './memory-defaults.js';
 import { defaultRecentWindowTokens, headWindowTokens } from './recipe-fit.js';
@@ -83,10 +84,12 @@ const DEFAULT_MAX_TOKENS = 4_096;
 
 function forkStrategy(recipe: Recipe, model: string, from: ForkedWindow): ContextStrategy {
   const window = getDefaultModelLimits(model)?.maxContextTokens;
+  const reply = recipe.agent.maxTokens ?? DEFAULT_MAX_TOKENS;
   return new StreamCompaction({
     ...streamLimits({
-      own: from.room,
-      beside: BESIDE_MESSAGES_TOKENS + (recipe.agent.maxTokens ?? DEFAULT_MAX_TOKENS),
+      ...limitsAt(recipe.agent, from.limit),
+      reply,
+      beside: BESIDE_MESSAGES_TOKENS + reply,
       ...(window !== undefined ? { window } : {}),
     }),
     compressionModel: model,

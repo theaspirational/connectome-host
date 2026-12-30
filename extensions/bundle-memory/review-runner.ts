@@ -106,7 +106,7 @@ import {
   type NativeReviewCompaction,
   type PrivateTailNote,
 } from './review-compaction.js';
-import { proveCompactedBoundary } from './window-compaction.js';
+import { WINDOW_OVER_CEILING, proveCompactedBoundary } from './window-compaction.js';
 import { DEFAULT_READ_BEFORE_WRITE_LIMITS, NATIVE_LOOKUP_ROUND_ALLOWANCE_TOKENS, summaryRoomTokens } from './review-room.js';
 
 /** The pass's stage, read by the caller: the last round begun, the refusals corrected in order, the folds. */
@@ -4007,7 +4007,9 @@ async function runReadBeforeWriteReview(params: {
     return runReadBeforeWriteReview({ ...params, options: { ...options, native: { ...whole, ...shortened.native } } });
   };
   const shortenedPass = native?.shorten?.needed ? await overShortened() : null;
-  if (shortenedPass) return shortenedPass;
+  // agent.mayPassHardLimit: a window whose parts did not come under the hard limit is reviewed past it as it stands.
+  const parts = shortenedPass && !shortenedPass.ok ? shortenedPass.nativeFailureDetail : undefined;
+  if (shortenedPass && !(native?.ceiling.pastTokens !== undefined && parts === WINDOW_OVER_CEILING)) return shortenedPass;
   let overLimitWarned = false;
   // nativeReview.carryReasoning: the reasoning of each reply goes back beside its text, in every later request of this pass
   // (one model, one route) and in nothing else. It leaves the pass, that of every round so far at once, where a fold is due
@@ -5524,7 +5526,8 @@ async function runReadBeforeWriteReview(params: {
         reviewedThroughSequence: options.reviewedThroughSequence,
         readCallsUsed,
       };
-      if (totalTokens > native.ceiling.ceilingTokens) {
+      // agent.mayPassHardLimit: what no fold makes smaller is sent all the same, up to the model's limit, or the Review could not end.
+      if (totalTokens > Math.max(native.ceiling.ceilingTokens, native.ceiling.pastTokens ?? 0)) {
         const reason =
           `Native Memory Review stopped before round ${round}: assembled request ~${requestTokens} tokens + ` +
           `output reserve ${native.outputReserveTokens} exceeds the Review ceiling ${native.ceiling.ceilingTokens} ` +
@@ -5537,10 +5540,13 @@ async function runReadBeforeWriteReview(params: {
         overLimitWarned = true;
         coordinator.notice(
           NATIVE_REVIEW_OVER_LIMIT_ALERT_KIND,
-          `Native Memory Review round ${round} crosses the configured context limit ` +
-            `${native.ceiling.configuredLimitTokens} (~${totalTokens} tokens with output reserve) under the ` +
-            `Review-only ceiling ${native.ceiling.ceilingTokens} (local operator maximum; a provider may still ` +
-            `refuse). Ordinary turns keep the configured limit.`,
+          native.ceiling.pastTokens !== undefined
+            ? `Native Memory Review round ${round} goes past the hard context limit ${native.ceiling.configuredLimitTokens} (~${totalTokens} tokens ` +
+              `with its reply), as the recipe allows: the Review could not end under it. The model takes ${native.ceiling.pastTokens}.`
+            : `Native Memory Review round ${round} crosses the configured context limit ` +
+              `${native.ceiling.configuredLimitTokens} (~${totalTokens} tokens with output reserve) under the ` +
+              `Review-only ceiling ${native.ceiling.ceilingTokens} (local operator maximum; a provider may still ` +
+              `refuse). Ordinary turns keep the configured limit.`,
           figures,
         );
       }

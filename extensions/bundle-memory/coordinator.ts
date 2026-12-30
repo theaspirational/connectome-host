@@ -1,3 +1,4 @@
+import type { ContextLimits } from './context-limits.js';
 import { FACTS_PREFIX, inFactsFolder, type Facts } from './facts.js';
 import type { FactsOption } from './facts-read.js';
 import { factsOnDisk, FactsKept } from './notes-scope.js';
@@ -302,6 +303,8 @@ export class BundleMemoryCoordinator {
   timeZone = 'UTC';
   /** The recipe's agent.retry, for the private Review rounds (privateRoundRetrySettings). */
   reviewRetry: MembraneConfig['retry'];
+  /** The recipe's soft and hard limit (set at tool isolation), or null where it names none. */
+  contextLimits: ContextLimits | null = null;
   /** The recipe's agent.contextBudgetTokens (set at tool isolation), for the first start, which has no framework yet to ask. */
   recipeContextTokens?: number;
   /** The recipe's agent.maxTokens (set at tool isolation), for the same start. */

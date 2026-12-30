@@ -78,15 +78,16 @@ import {
   DEFAULT_V1_HOLD_TIMEOUT_MS,
   V1_GAP_REASONS,
   V1_CARRY_TURNS_MAX_FRACTION,
-  DEFAULT_V1_PRESSURE_START_PERCENT,
   V1_TIMELINE_MAX_OWED_BYTES,
   V1_TIMELINE_MAX_OWED_ENTRIES,
   resolveV1PressureMaxAttempts,
   sameOwnerAdoption,
   v1OrdinaryAdmissionCap,
-  v1StartTokens,
+  v1Starts,
   validOwnerAdoptions,
+  type V1HoldInput,
 } from './types.js';
+import { pastHardLimit, softLimitUnder } from './context-limits.js';
 import { isReviewWriteOrigin, reviewEndText, reviewFiguresText, reviewLabel, type ReviewEnd, type ReviewFigures, type ReviewWriteTrigger } from './write-origin.js';
 import { V1_HANDOFF_WAKE_MAX_ASKS, V1_HANDOFF_WAKE_PAUSE_MS } from './handoff-wake.js';
 import type { Membrane, NormalizedMessage, NormalizedRequest, NormalizedResponse } from '@animalabs/membrane';
@@ -98,7 +99,7 @@ import { correctionLabels } from './coordinator.js';
 import { buildAtomicUnits, checkCutAt, getToolResultIds, getToolUseIds, type CutAtBlocker } from './cut-planner.js';
 import { isPrivateAttemptViewSupported } from './host-private-attempts.js';
 import { effectiveNativeOutputReserveTokens } from './review-room.js';
-import { budgetTooSmallNote, contextBudgetFault } from './own-budget.js';
+import { budgetOverHardNote, budgetTooSmallNote, contextBudgetFault } from './own-budget.js';
 import { messagesAfter, requestHead, sentRequest, type SentRequest } from './request-prefix.js';
 import {
   REVIEW_FAILED_KIND,
@@ -148,7 +149,9 @@ import {
   compileReadDigest,
   nativeOpeningFingerprint,
   type CompileRead,
+  ceilingFor,
   resolveNativeCeiling,
+  type NativeCeiling,
   storedReasoning,
   admitErrorMarks,
   consumePrivateRound,
@@ -277,6 +280,7 @@ interface V1LateTarget {
 /** Native budget notice codes of the v1AutoStart ordinary admission. */
 const ADMISSION_HELD_CODE = 'ordinary-admission-held';
 const ADMISSION_NO_ROOM_CODE = 'ordinary-admission-no-room';
+const ADMISSION_PASSED_CODE = 'ordinary-admission-past-hard-limit';
 
 /** Reassessment delay after AF declines the shared round: doubles per consecutive decline, capped. */
 const NATIVE_DECLINE_RETRY_BASE_MS = 60_000;
@@ -414,6 +418,8 @@ interface V1PressureEpisode {
   confirmedEffects?: PersistedV1ConfirmedEffects;
   /** The messages the held turn is to read and answer (v1UnreadInput, v1NoteHeldWakes): the boundary stays before them, and after a restart they are asked for again. */
   wakeRows?: readonly string[];
+  /** The held turn was let go past the hard limit, once (v1PassHardLimit): nothing else would carry it. */
+  passed?: true;
 }
 
 /** Assessment reasons that no retry can change: the episode records its gap at once. */
@@ -1259,6 +1265,8 @@ export class BundleMemoryStrategy implements ContextStrategy {
   private v1Reading: V1ProviderReading | null = null;
   /** The longest reply of an ordinary request (agent.maxTokens), as last read from the framework (v1AdmissionCap). */
   private v1ReplyTokens = 0;
+  /** The window whose turn runs past the hard limit (v1PassHardLimit), until that turn has ended. */
+  private v1Passing: { anchor: Sequence; branch: string } | null = null;
   /**
    * The ordinary stream now open on this window (cacheTtlMs only): the rows
    * its opening compile selected, each with its digest as that select read
@@ -2226,7 +2234,7 @@ export class BundleMemoryStrategy implements ContextStrategy {
   }
 
   /**
-   * v1EarlyStartFraction: whether the early start is due. The cache TTL
+   * v1EarlyIdleMs: whether the early start is due. The cache TTL
    * start's rule (v1TtlStart: the same confirmed ordinary turn, once per
    * such turn, never past the estimated expiry, never while the window
    * holds a row that turn is not known to have read or written) with two
@@ -2234,28 +2242,42 @@ export class BundleMemoryStrategy implements ContextStrategy {
    * turn's answer (its receipt), not from the start of its last request,
    * which stays the cache TTL's point; and the ordinary request, as
    * admission measures it (`measuredTokens`, v1Measure), has reached the
-   * fraction of the configured limit.
+   * size of a start in a pause (v1Starts).
    */
   private v1EarlyStartDue(measuredTokens: number | undefined): boolean {
-    const { v1EarlyStartFraction: fraction, v1EarlyIdleMs: idle, cacheTtlMs: ttl } = this.config.nativeReview;
-    if (fraction === undefined || idle === undefined || ttl === undefined || measuredTokens === undefined) return false;
+    const { v1EarlyIdleMs: idle, cacheTtlMs: ttl } = this.config.nativeReview;
+    if (idle === undefined || ttl === undefined || measuredTokens === undefined) return false;
     const limit = this.coordinator.getConfiguredContextLimitTokens();
     if (limit === null) return false;
     const call = this.v1LastOrdinaryCall;
     if (!call || call.anchor !== this.state.anchor || call.branch !== (this.branch ?? '') || call.ttlStartUsed) return false;
     // Quiet since the answer ended; the cache estimate still runs from the start of its request.
     if (this.v1Since(call.answeredAt) < idle || this.v1Since(call.at) >= ttl) return false;
-    if (measuredTokens < Math.ceil(limit * fraction)) return false;
+    if (measuredTokens < this.v1StartsUnder(limit).pause) return false;
     return !this.v1InputWaiting(call, 'early');
+  }
+
+  /** Where a Review starts by itself under a limit: of the recipe's soft limit, or of its percents. */
+  private v1StartsUnder(limitTokens: number): { background: number; pause: number } {
+    const { v1PressureStartPercent: pressurePercent, v1EarlyStartFraction: early } = this.config.nativeReview;
+    const limits = this.coordinator.contextLimits;
+    return v1Starts({ limitTokens, ...(limits ? { soft: softLimitUnder(limits, limitTokens) } : {}),
+      ...(pressurePercent !== undefined ? { pressurePercent } : {}), ...(early !== undefined ? { earlyPercent: Math.round(early * 100) } : {}) });
+  }
+
+  /** What a Review holds beside its window, for the hold (V1HoldInput), under a limit. */
+  private v1HoldReserves(limitTokens: number): Omit<V1HoldInput, 'configuredLimitTokens' | 'maxTokens'> {
+    const { suffixReserveTokens, lookupReserveTokens, outputReserveTokens, reviewCeilingTokens } = this.config.nativeReview;
+    const ceiling = reviewCeilingTokens ?? pastHardLimit(this.coordinator.contextLimits, limitTokens) ?? undefined;
+    return { suffixReserveTokens, lookupReserveTokens, ...(outputReserveTokens !== undefined ? { outputReserveTokens } : {}),
+      ...(ceiling !== undefined ? { reviewCeilingTokens: ceiling } : {}) };
   }
 
   /** Where a message begins to wait for the Pressure Review, of the limit and the longest reply in effect. */
   private v1AdmissionCap(limitTokens: number): number {
-    const { suffixReserveTokens, lookupReserveTokens, outputReserveTokens, reviewCeilingTokens } = this.config.nativeReview;
     const live = this.coordinator.getConfiguredContextLimitTokens(), usable = this.coordinator.getUsableBudgetTokens();
     if (live !== null && usable !== null) this.v1ReplyTokens = live - usable;
-    return v1OrdinaryAdmissionCap({ configuredLimitTokens: limitTokens, maxTokens: this.v1ReplyTokens, suffixReserveTokens, lookupReserveTokens,
-      ...(outputReserveTokens !== undefined ? { outputReserveTokens } : {}), ...(reviewCeilingTokens !== undefined ? { reviewCeilingTokens } : {}) });
+    return v1OrdinaryAdmissionCap({ configuredLimitTokens: limitTokens, maxTokens: this.v1ReplyTokens, ...this.v1HoldReserves(limitTokens) });
   }
 
   /**
@@ -2269,7 +2291,7 @@ export class BundleMemoryStrategy implements ContextStrategy {
   private v1PressureStartDue(measuredTokens: number | undefined): boolean {
     if (this.config.nativeReview.v1Snapshot !== true || measuredTokens === undefined) return false;
     const limit = this.coordinator.getConfiguredContextLimitTokens();
-    if (limit === null || measuredTokens < v1StartTokens(limit, this.config.nativeReview.v1PressureStartPercent ?? DEFAULT_V1_PRESSURE_START_PERCENT)) return false;
+    if (limit === null || measuredTokens < this.v1StartsUnder(limit).background) return false;
     const call = this.v1LastOrdinaryCall;
     if (!call || call.anchor !== this.state.anchor || call.branch !== (this.branch ?? '') || this.v1WindowBoundary !== null) return false;
     const failed = this.v1PressureFailed;
@@ -2407,6 +2429,7 @@ export class BundleMemoryStrategy implements ContextStrategy {
   private v1NoteAnswered(receipt: AnsweredRequestReceipt): void {
     // v1Snapshot: an ordinary stream ended naturally, so the turn that was alive at a credit has ended.
     this.v1MoveTurnAlive = false;
+    this.v1Passing = null;
     const open = this.v1OpenStream;
     this.v1OpenStream = null;
     if (!open || open.requestAt === null || this.detached) return;
@@ -2658,6 +2681,9 @@ export class BundleMemoryStrategy implements ContextStrategy {
     // the window starts at its newest whole units instead, and the turn runs
     // (v1SkipHeldInput). Where that cannot be done either, the turn that
     // waits is ended (v1EndHeldTurn): after a stop none waits.
+    // Before any of that the turn may run past the hard limit, where the person allowed it (v1PassHardLimit): the Review that
+    // its answer makes possible then reads all of it.
+    if (stop !== 'recovery-fault' && this.v1PassHardLimit(pressure)) return;
     if (stop !== 'recovery-fault' && this.v1SkipHeldInput(pressure, unsavedGap)) return;
     pressure.stop = stop;
     pressure.blocker = blocker;
@@ -2708,6 +2734,37 @@ export class BundleMemoryStrategy implements ContextStrategy {
       outcome: ended ? 'ended' : blocked ? 'blocked' : 'held', cause: stop, attempts: pressure.attempts,
       actualTokens: pressure.actual, capTokens: pressure.cap,
       ...(room ? { heldInputTokens: room.heldTokens, ordinaryRoomTokens: room.roomTokens } : {}) });
+  }
+
+  /** The largest ordinary request past a hard limit of `limitTokens` (agent.mayPassHardLimit), or null where none may go past it. */
+  private v1PastCap(limitTokens: number): number | null {
+    const past = pastHardLimit(this.coordinator.contextLimits, limitTokens);
+    return past === null ? null : v1OrdinaryAdmissionCap({ configuredLimitTokens: past, maxTokens: this.v1ReplyTokens, suffixReserveTokens: 0, lookupReserveTokens: 0 });
+  }
+
+  /** Whether this window's turn runs past the hard limit now: one that recovery let go, or the later requests of that turn. */
+  private v1RunsPast(): boolean {
+    return this.admissionPressure?.passed === true ||
+      (this.v1Passing !== null && this.v1Passing.anchor === this.state.anchor && this.v1Passing.branch === (this.branch ?? ''));
+  }
+
+  /**
+   * agent.mayPassHardLimit: no window under the hard limit can carry the waiting turn, so it would end without an answer, or
+   * without some of its messages. It runs once past the limit instead, as the window stands, where the model's limit leaves room
+   * for it with its reply and a margin. Its answer is a reply that a Review can end at, so the next Review moves the window.
+   */
+  private v1PassHardLimit(pressure: V1PressureEpisode): boolean {
+    const cap = this.v1PastCap(pressure.limit);
+    if (cap === null || pressure.passed || pressure.recompile || this.storageFault || pressure.actual > cap) return false;
+    pressure.passed = true;
+    pressure.recompile = true;
+    this.nativeDeclineRetryAt = null;
+    this.nativeAlertCode = null;
+    this.nativeAlert(ADMISSION_PASSED_CODE,
+      `Ordinary turn let go past the hard limit: ~${pressure.actual} tokens, over ${pressure.cap}. No window under the limit of ${pressure.limit} ` +
+        `can carry it, and it stays under the model's limit. The window moves after its answer.`,
+      { actualTokens: pressure.actual, capTokens: cap, configuredLimitTokens: pressure.limit, attempts: pressure.attempts });
+    return true;
   }
 
   /**
@@ -4031,7 +4088,7 @@ export class BundleMemoryStrategy implements ContextStrategy {
     // the window through B whole.
     if (gate.blocked && wholeOnly && this.v1CreditLimit() === undefined) return { due: false };
     if (gate.blocked) {
-      const planned = resolveNativeCeiling(cfg, configuredLimitTokens);
+      const planned = this.nativeCeiling(configuredLimitTokens);
       if (!planned.ok) return this.refuseNativeCeiling(gate.backlogKey, record, planned);
       view = this.planNativeSourceView(
         ctx,
@@ -4085,7 +4142,7 @@ export class BundleMemoryStrategy implements ContextStrategy {
       // unchanged window, and the pass is withdrawn (startReviewPass). Under
       // pressure a turn already waits for the pass, so it keeps the hold; a
       // manual pass keeps it too.
-      const yields = v1Opening && !pressureView && !forced && this.v1Auto && cfg.v1EarlyStartFraction !== undefined;
+      const yields = v1Opening && !pressureView && !forced && this.v1Auto && cfg.v1EarlyIdleMs !== undefined;
       // v1Snapshot: such a pass is not ended by ordinary turns beside it.
       const snapshot = yields && cfg.v1Snapshot === true;
       // Read just before AF takes the hold (synchronously, in the opener's
@@ -4253,8 +4310,8 @@ export class BundleMemoryStrategy implements ContextStrategy {
         const openedFingerprint = nativeOpeningFingerprint(prefix.messages, opening.compiled);
         // Review ceiling: the configured limit, or the recipe's explicit
         // Review-only maximum (a local operator bound; no route evidence).
-        const ceiling = resolveNativeCeiling(cfg, configuredLimitTokens);
-        if (!ceiling.ok) return this.refuseNativeCeiling(gate.backlogKey, record, ceiling);
+        const hard = this.nativeCeiling(configuredLimitTokens);
+        if (!hard.ok) return this.refuseNativeCeiling(gate.backlogKey, record, hard);
         // Fixed here for the whole pass: an ordinary turn beside it leaves another reading, not of this base.
         const measureRequest = this.v1Measure(ctx.messageStore);
         const measuredPrefix = measureRequest(prefix);
@@ -4278,6 +4335,11 @@ export class BundleMemoryStrategy implements ContextStrategy {
         const timelineContext = preceding ? timelineContextText(preceding, recordInWindow, this.coordinator.reviewPrompts) : undefined;
         const timelineContextTokens = timelineContext !== undefined && recordText !== undefined && !recordInWindow
           ? this.v1NoteTokens(timelineContext) : 0;
+        // What the first round needs (it is refused above the ceiling), and
+        // that plus room for the lookup rounds.
+        const startTokens = prefixTokens + timelineContextTokens + cfg.suffixReserveTokens + outputReserveTokens;
+        const fullTokens = startTokens + lookupReserveTokens;
+        let ceiling = hard;
         const figures = {
           prefixTokens,
           ...(timelineContextTokens > 0 ? { timelineContextTokens } : {}),
@@ -4295,10 +4357,6 @@ export class BundleMemoryStrategy implements ContextStrategy {
           ...(gate.blocked ? { blocked: true } : {}),
           ...(openings > 1 ? { openings } : {}),
         };
-        // What the first round needs (it is refused above the ceiling), and
-        // that plus room for the lookup rounds.
-        const startTokens = prefixTokens + timelineContextTokens + cfg.suffixReserveTokens + outputReserveTokens;
-        const fullTokens = startTokens + lookupReserveTokens;
         const refuseStart = (): { due: false } => {
           record({ due: false, reason: 'start-exceeds-ceiling', ...figures });
           this.lastNativeAttemptedKey = gate.backlogKey;
@@ -4335,6 +4393,11 @@ export class BundleMemoryStrategy implements ContextStrategy {
             besideTokens: prefixTokens - units.reduce((sum, unit) => sum + unit.tokens, 0) + this.v1NoteTokens(ask) + outputReserveTokens,
           });
         };
+        // agent.mayPassHardLimit: a window that no notes bring under the hard limit is reviewed past it all the same.
+        if (startTokens > hard.ceilingTokens && hard.pastTokens !== undefined && !roomUnder(hard.ceilingTokens)) {
+          ceiling = ceilingFor(hard, fullTokens);
+          figures.ceilingTokens = ceiling.ceilingTokens;
+        }
         let trigger: NonNullable<NativeReviewAssessment['trigger']> = forced ? 'manual' : 'pressure';
         let autoStart: ReviewStartReason | undefined;
         if (!view) {
@@ -4414,7 +4477,8 @@ export class BundleMemoryStrategy implements ContextStrategy {
           if ((autoStart === 'idle-window-fill' || autoStart === 'idle-cache-ttl' || autoStart === 'idle-quiet')) {
             // An idle start is optional: it begins only with room for a lookup (defaultLookupReserveTokens),
             // so that the pass is not stopped by its ceiling before it could read anything.
-            if (room ? room.spareTokens < lookupReserveTokens : fullTokens > ceiling.ceilingTokens) {
+            // It never goes past the hard limit: that is for what cannot wait.
+            if (room ? room.spareTokens < lookupReserveTokens : fullTokens > hard.ceilingTokens) {
               // No alert: the context start still reviews this window when it
               // fills. The same assessment key is not assessed again.
               record({ due: false, reason: 'idle-lookup-room', ...figures });
@@ -4530,6 +4594,14 @@ export class BundleMemoryStrategy implements ContextStrategy {
   }
 
   /**
+   * The Review ceiling under a configured limit (resolveNativeCeiling), with how far the person let a request go past the hard one.
+   */
+  private nativeCeiling(configuredLimitTokens: number | null): NativeCeiling {
+    return resolveNativeCeiling(this.config.nativeReview, configuredLimitTokens,
+      configuredLimitTokens === null ? null : pastHardLimit(this.coordinator.contextLimits, configuredLimitTokens));
+  }
+
+  /**
    * nativeReview.compaction for one opened pass: AF compactPrivateTail on the pass's own `complete`, with
    * context-manager's chain (or, in ledger mode, the Host's pass journal alone). Undefined when the option
    * is off, the installed packages cannot fold, or this opening has no `complete`.
@@ -4548,12 +4620,15 @@ export class BundleMemoryStrategy implements ContextStrategy {
       complete: (request, options) => complete.call(opening, summaryRequestOverPack(request, this.coordinator.pack()), options) };
     // The summary is written by the pass's own model (its prompt cache stays warm), up to the window the
     // provider declares for it, else up to the Review ceiling.
-    const ceiling = resolveNativeCeiling(cfg, configuredLimitTokens);
-    const windowTokens = compactionWindowTokens(
+    const ceiling = this.nativeCeiling(configuredLimitTokens);
+    const hard = ceiling.ok ? ceiling.pastTokens ?? ceiling.ceilingTokens : undefined;
+    const declared = compactionWindowTokens(
       typeof prefix.config?.model === 'string' ? prefix.config.model : undefined,
       compactor.knownContextTokens,
-      ceiling.ok ? ceiling.ceilingTokens : undefined,
+      hard,
     );
+    // A recipe with a hard limit holds the summary's own request to it too.
+    const windowTokens = this.coordinator.contextLimits && declared !== undefined && hard !== undefined ? Math.min(declared, hard) : declared;
     return privateTailFold({
       settings,
       compactor,
@@ -5030,10 +5105,24 @@ export class BundleMemoryStrategy implements ContextStrategy {
 
   private ownBudgetFault(budgetTokens: number, replyTokens: number): string | undefined {
     if (!this.v1Auto) return undefined;
-    const { suffixReserveTokens, lookupReserveTokens, outputReserveTokens, reviewCeilingTokens } = this.config.nativeReview;
     return contextBudgetFault({ budgetTokens, replyTokens, fixedTokens: this.v1FixedNow(), config: this.coordinator.recipeConfig,
-      reserves: { suffixReserveTokens, lookupReserveTokens, ...(outputReserveTokens !== undefined ? { outputReserveTokens } : {}),
-        ...(reviewCeilingTokens !== undefined ? { reviewCeilingTokens } : {}) } });
+      limits: this.coordinator.contextLimits, reserves: this.v1HoldReserves(budgetTokens) });
+  }
+
+  /**
+   * Read by agent-framework: what a running turn's next request may come to, its reply included, before the stream goes through
+   * a compile. A long chain of tool calls so meets the hard limit as a new message does. Undefined in a recipe that names no hard
+   * limit: there it goes on to the model's window, as before.
+   */
+  get streamWindowTokens(): number | undefined {
+    const limits = this.coordinator.contextLimits;
+    const live = limits && this.v1Auto ? this.coordinator.getConfiguredContextLimitTokens() : null;
+    return live === null ? undefined : (this.v1RunsPast() ? pastHardLimit(limits, live) : null) ?? live;
+  }
+
+  /** Read by agent-framework: the hard limit that the person set is the most that `context_budget_tokens` may be. */
+  get contextBudgetMostTokens(): number | undefined {
+    return this.v1Auto ? this.coordinator.contextLimits?.hard : undefined;
   }
 
   /**
@@ -5072,6 +5161,12 @@ export class BundleMemoryStrategy implements ContextStrategy {
     return { finalTokens: window + (fault === undefined ? 0 : this.v1FixedNow()), budgetTokens: budget.maxTokens - budget.reserveForResponse,
       fits: fault === undefined, exhausted: fault !== undefined, headTokens: 0, tailTokens: window, middleTokens: 0, middleChunkCount: 0,
       deepestLevel: 0, resolutions: {}, moves: 0, producedCount: 0 };
+  }
+
+  /** A budget that the agent set before its person set a lower hard limit: the recipe's takes its place. True when it did. */
+  private v1GiveUpBudgetOverHard(): boolean {
+    const own = this.coordinator.getOwnContextBudgetTokens(), hard = this.coordinator.contextLimits?.hard;
+    return own !== null && hard !== undefined && own > hard && this.coordinator.giveUpOwnContextBudget(budgetOverHardNote(own, hard));
   }
 
   /**
@@ -5126,16 +5221,19 @@ export class BundleMemoryStrategy implements ContextStrategy {
     }
     // A held episode cannot be cleared by losing its configured limit.
     const effectiveLimit = limit ?? this.admissionPressure!.limit;
-    const cap = this.v1AdmissionCap(effectiveLimit);
+    const ordinaryCap = this.v1AdmissionCap(effectiveLimit);
+    const pastCap = actual > ordinaryCap && this.v1RunsPast() ? this.v1PastCap(effectiveLimit) : null;
+    const cap = pastCap ?? ordinaryCap;
     if (actual <= cap) {
+      this.v1Passing = pastCap === null ? null : { anchor: this.state.anchor, branch: this.branch ?? '' };
       this.lastOrdinaryAdmission = { admitted: true, actualTokens: actual, capTokens: cap, configuredLimitTokens: effectiveLimit, ...basis };
       if (this.admissionPressure !== null) {
         this.admissionPressure = null;
         this.nativeDeclineRetryAt = null;
         this.saveV1Pressure();
-        if (this.nativeAlertCode === ADMISSION_HELD_CODE || this.nativeAlertCode === ADMISSION_NO_ROOM_CODE) {
-          this.clearNativeAlert(`Ordinary turn admitted: request ~${actual} tokens within ${cap} ` +
-            `(the configured context limit ${effectiveLimit} less the longest reply and a margin)`);
+        if (this.nativeAlertCode === ADMISSION_HELD_CODE || this.nativeAlertCode === ADMISSION_NO_ROOM_CODE || this.nativeAlertCode === ADMISSION_PASSED_CODE) {
+          this.clearNativeAlert(`Ordinary turn admitted: request ~${actual} tokens within ${cap} (` +
+            `${pastCap === null ? `the configured context limit ${effectiveLimit}` : 'past the hard limit, under the limit of the model'} less the longest reply and a margin)`);
         }
       }
       return { admitted: true };
@@ -8194,7 +8292,7 @@ export class BundleMemoryStrategy implements ContextStrategy {
     const open = this.coordinator.privateMainRoundOpener;
     if (!open) return 'shared-round-unavailable';
     const configuredLimitTokens = this.coordinator.getConfiguredContextLimitTokens();
-    const ceiling = resolveNativeCeiling(cfg, configuredLimitTokens);
+    const ceiling = this.nativeCeiling(configuredLimitTokens);
     if (!ceiling.ok) return ceiling.code;
     const opening = await this.openNativeRound(open, null, cfg.v1SnapshotBeside === true ? { besideOrdinaryTurn: true } : undefined);
     if (!opening.ok) return 'shared-round-declined';
@@ -9195,7 +9293,7 @@ export class BundleMemoryStrategy implements ContextStrategy {
     const allMessages = store.getAll();
     const activeMessages = allMessages.filter((m) => m.sequence >= this.state.anchor);
     const totalTokens = activeMessages.reduce((sum, m) => sum + store.estimateTokens(m), 0);
-    if (!dryRun && totalTokens > usableBudget && this.v1GiveUpSmallBudget(store)) {
+    if (!dryRun && (this.v1GiveUpBudgetOverHard() || (totalTokens > usableBudget && this.v1GiveUpSmallBudget(store)))) {
       usableBudget = this.coordinator.getUsableBudgetTokens() ?? usableBudget;
     }
 
@@ -9203,6 +9301,9 @@ export class BundleMemoryStrategy implements ContextStrategy {
       this.lastUsableBudget = usableBudget;
       this.lastActivityAt = this.now();
     }
+    const limitNow = this.v1RunsPast() ? this.admissionPressure?.limit ?? this.coordinator.getConfiguredContextLimitTokens() : null;
+    const past = limitNow === null ? null : pastHardLimit(this.coordinator.contextLimits, limitNow);
+    if (past !== null) usableBudget = Math.max(usableBudget, past - budget.reserveForResponse);
 
     // A native Review request assembled over a bounded source: a dry run
     // only, and only the select made inside that assembly's own operation
@@ -9240,7 +9341,9 @@ export class BundleMemoryStrategy implements ContextStrategy {
     // checked on a later select. A settled pressure episode's move (credit or
     // recorded gap through B) also runs while a write awaits reconciliation:
     // then it moves the anchor only, activating nothing.
-    if (!dryRun && this.v1WindowBoundary !== null && !this.activeReviewPromise &&
+    // A turn let go past the hard limit keeps its window as it is to its end: the next turn moves it.
+    const staysPast = this.admissionPressure !== null ? this.admissionPressure.passed === true : this.v1RunsPast();
+    if (!dryRun && this.v1WindowBoundary !== null && !staysPast && !this.activeReviewPromise &&
         (this.v1MoveThrough !== null || !this.coordinator.hasUnreconciledWrite())) {
       const start = this.v1NextWindowStart(store, this.v1Rows(activeMessages), usableBudget);
       if (start !== null) {

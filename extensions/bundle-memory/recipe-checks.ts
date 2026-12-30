@@ -8,6 +8,7 @@
  */
 
 import type { RecipeValidatorContext } from './host-api.js';
+import { contextLimitsOf, pastHardLimit, softLimitUnder, type ContextLimits } from './context-limits.js';
 import {
   DEFAULT_NATIVE_SUFFIX_RESERVE_TOKENS, DEFAULT_READ_BEFORE_WRITE_LIMITS, DEFAULT_V1_PRESSURE_START_PERCENT, defaultLookupReserveTokens,
   v1OrdinaryAdmissionCap, v1ReviewRoom, v1StartTokens, type V1HoldInput,
@@ -67,6 +68,8 @@ interface RoomFigures {
   /** agent.maxTokens, else the host's default (RecipeValidatorContext.maxTokens). */
   maxTokens: number;
   config: Record<string, unknown>;
+  /** The recipe's soft and hard limit, where it names them (context-limits.ts). */
+  limits?: ContextLimits | null;
 }
 
 /** A raw token figure the preflight may use: a positive safe integer (else the extension's own validation refuses it). */
@@ -81,12 +84,13 @@ const plainTokenFigure = (value: unknown): value is number =>
  *   Host default), as the strategy computes it;
  * - lookup: nativeReview.lookupReserveTokens, else one search and one page read at the Read-Before-Write caps
  *   (defaultLookupReserveTokens);
- * - ceiling: nativeReview.reviewCeilingTokens, else contextBudgetTokens.
+ * - ceiling: nativeReview.reviewCeilingTokens, else the model's limit where a Review may go past the hard one, else
+ *   contextBudgetTokens.
  *
  * Null where v1AutoStart is off, the recipe sets no contextBudgetTokens, or a figure is unreadable (the extension's own
  * refusal): legacy and other recipes are unaffected.
  */
-function holdFigures({ budget, maxTokens, config }: RoomFigures):
+function holdFigures({ budget, maxTokens, config, limits }: RoomFigures):
     { native: Record<string, unknown>; input: V1HoldInput; lookupDerived: boolean } | null {
   if (!plainTokenFigure(budget) || !plainTokenFigure(maxTokens)) return null;
   const native = config?.nativeReview as Record<string, unknown> | undefined;
@@ -95,7 +99,7 @@ function holdFigures({ budget, maxTokens, config }: RoomFigures):
     value === undefined ? undefined : plainTokenFigure(value) ? value : null;
   const suffix = optional(native.suffixReserveTokens);
   const output = optional(native.outputReserveTokens);
-  const ceiling = optional(native.reviewCeilingTokens);
+  const ceiling = native.reviewCeilingTokens === undefined ? pastHardLimit(limits ?? null, budget) ?? undefined : optional(native.reviewCeilingTokens);
   // lookupReserveTokens may be 0.
   const lookupRaw = native.lookupReserveTokens;
   const lookupSet = typeof lookupRaw === 'number' && Number.isSafeInteger(lookupRaw) && lookupRaw >= 0;
@@ -133,21 +137,30 @@ export function refuseV1StartsOverHold(figures: RoomFigures): void {
   if (read === null) return;
   const { native, input } = read;
   const hold = v1OrdinaryAdmissionCap(input);
-  const of = `a message waits for the Review from ${hold} tokens (computed: agent.contextBudgetTokens ${input.configuredLimitTokens} ` +
+  const named = figures.limits != null;
+  const budget = named ? 'agent.contextHardLimit' : 'agent.contextBudgetTokens';
+  const of = `a message waits for the Review from ${hold} tokens (computed: ${budget} ${input.configuredLimitTokens} ` +
     `less agent.maxTokens ${input.maxTokens} and what is kept free beside them)`;
   if (hold <= 0) {
-    throw new Error(`Recipe bundle-memory nativeReview.v1AutoStart: there is no room for a conversation: ${of}. Raise contextBudgetTokens or lower maxTokens.`);
+    throw new Error(`Recipe bundle-memory nativeReview.v1AutoStart: there is no room for a conversation: ${of}. Raise ${named ? 'contextHardLimit' : 'contextBudgetTokens'} or lower maxTokens.`);
+  }
+  if (named && native.v1Snapshot === true && native.v1PressureStartPercent === undefined) {
+    const soft = softLimitUnder(figures.limits!, input.configuredLimitTokens);
+    if (soft >= hold) {
+      throw new Error(`Recipe agent.contextSoftLimit: ${soft} is too close to agent.contextHardLimit ${input.configuredLimitTokens}: ${of}, ` +
+        `and a Memory Review has to begin before that. Set it below ${hold}, or raise contextHardLimit.`);
+    }
   }
   const starts: Array<[string, unknown]> = [
     ['v1EarlyStartPercent', native.v1EarlyStartPercent],
-    ...(native.v1Snapshot === true ? [['v1PressureStartPercent', native.v1PressureStartPercent ?? DEFAULT_V1_PRESSURE_START_PERCENT] as [string, unknown]] : []),
+    ...(native.v1Snapshot === true && !(named && native.v1PressureStartPercent === undefined) ? [['v1PressureStartPercent', native.v1PressureStartPercent ?? DEFAULT_V1_PRESSURE_START_PERCENT] as [string, unknown]] : []),
   ];
   for (const [key, percent] of starts) {
     if (!plainTokenFigure(percent) || percent > 99) continue;
     const start = v1StartTokens(input.configuredLimitTokens, percent);
     if (start < hold) continue;
     throw new Error(`Recipe bundle-memory nativeReview.${key}: ${percent}%${native[key] === undefined ? ' (the default)' : ''} of the conversation, ` +
-      `${start} tokens, is not below the hold: ${of}. Lower ${key} or maxTokens, or raise contextBudgetTokens.`);
+      `${start} tokens, is not below the hold: ${of}. Lower ${key} or maxTokens, or raise ${named ? 'contextHardLimit' : 'contextBudgetTokens'}.`);
   }
 }
 
@@ -191,7 +204,7 @@ export function refuseV1ReviewRoomOverCeiling(figures: RoomFigures): void {
 export function bundleMemoryRecipeFault(ctx: RecipeValidatorContext): string | undefined {
   try {
     refuseGuidanceEnvReferences(ctx.writtenConfig);
-    const room = { budget: ctx.recipe.agent.contextBudgetTokens, maxTokens: ctx.maxTokens, config: ctx.config };
+    const room = { budget: ctx.recipe.agent.contextBudgetTokens, maxTokens: ctx.maxTokens, config: ctx.config, limits: contextLimitsOf(ctx.recipe.agent) };
     refuseV1StartsOverHold(room);
     refuseV1ReviewRoomOverCeiling(room);
     refusePilotItinerary(ctx.config);
@@ -203,10 +216,10 @@ export function bundleMemoryRecipeFault(ctx: RecipeValidatorContext): string | u
 }
 
 /** The fault that the recipe's budget would have with `budget` in its place (bundleMemoryRecipeFault), or undefined. */
-export function bundleMemoryBudgetFault(budget: number, maxTokens: number, config: Record<string, unknown>): string | undefined {
+export function bundleMemoryBudgetFault(budget: number, maxTokens: number, config: Record<string, unknown>, limits: ContextLimits | null = null): string | undefined {
   try {
-    refuseV1StartsOverHold({ budget, maxTokens, config });
-    refuseV1ReviewRoomOverCeiling({ budget, maxTokens, config });
+    refuseV1StartsOverHold({ budget, maxTokens, config, limits });
+    refuseV1ReviewRoomOverCeiling({ budget, maxTokens, config, limits });
   } catch (error) {
     return error instanceof Error ? error.message : String(error);
   }

@@ -11,6 +11,8 @@
  * maximum (a local operator bound).
  */
 
+import { pauseStart } from './context-limits.js';
+
 /** Read-Before-Write caps when the recipe leaves them out. */
 export const DEFAULT_READ_BEFORE_WRITE_LIMITS = {
   maxQueryHits: 15,
@@ -70,6 +72,17 @@ export function v1StartTokens(configuredLimitTokens: number, percent: number): n
   return Math.ceil((configuredLimitTokens * percent) / 100);
 }
 
+/**
+ * Where a Review starts by itself under a configured limit, in tokens of the assembled ordinary request: in the background, and
+ * earlier in a pause. A percent of the recipe's nativeReview is taken as it is; without one the soft limit in force (`soft`), and
+ * without that the default percent, says where the background start lies, and the start in a pause follows from it.
+ */
+export function v1Starts(of: { limitTokens: number; soft?: number; pressurePercent?: number; earlyPercent?: number }): { background: number; pause: number } {
+  const background = of.pressurePercent === undefined && of.soft !== undefined ? of.soft
+    : v1StartTokens(of.limitTokens, of.pressurePercent ?? DEFAULT_V1_PRESSURE_START_PERCENT);
+  return { background, pause: of.earlyPercent === undefined ? pauseStart(background) : v1StartTokens(of.limitTokens, of.earlyPercent) };
+}
+
 /** The figures the hold is computed from: the recipe's, or their defaults. */
 export interface V1HoldInput {
   configuredLimitTokens: number;
@@ -78,6 +91,7 @@ export interface V1HoldInput {
   suffixReserveTokens: number;
   lookupReserveTokens: number;
   outputReserveTokens?: number;
+  /** nativeReview.reviewCeilingTokens, or, without one, how far a Review may go past the hard limit (pastHardLimit). */
   reviewCeilingTokens?: number;
 }
 

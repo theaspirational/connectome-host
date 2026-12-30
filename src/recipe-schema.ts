@@ -13,6 +13,7 @@ import { isLoopbackOrTailnetHost } from './history-semantic.js';
 import { isBuiltinStrategyType } from './extensions.js';
 import { TOOL_CLASSES } from './tool-lifecycle-config.js';
 import { SERVER_PRESENTATIONS } from './server-presentation.js';
+import { withContextLimits } from './context-limits.js';
 import { buildWorkspaceMounts, workspaceConfig } from './workspace-mounts.js';
 import { OWN_SETTINGS_MOUNT } from './own-settings-table.js';
 import { validateNoticeHome, type NoticeHomeConfig } from './notice-home-config.js';
@@ -876,6 +877,20 @@ const agentShape = {
    *  maxTokens, or the head and tail where they come to more, plus the
    *  system prompt) is over the window. */
   contextBudgetTokens: number().nullable().optional(),
+  /**
+   * The agent's context in two numbers (context-limits.ts), in tokens. From `contextSoftLimit` on, older conversation is tidied
+   * away while the agent goes on: a Memory Review with the strategy "bundle-memory", a summary for its subagents and forks. No
+   * request goes past `contextHardLimit`, its reply included. With the hard limit alone, the soft one is 60% of it. They take the
+   * place of contextBudgetTokens, maxStreamTokens and the percents of Bundle Memory's nativeReview.
+   */
+  contextSoftLimit: positiveSafeInteger().optional(),
+  contextHardLimit: positiveSafeInteger().optional(),
+  /** The most the model takes in one request, its reply included, as connectome-kitchen's list has it. A hard limit above it is
+   *  lowered to it. Null or left out: the Host's own table, for a Claude model on Anthropic's API, else not known. */
+  providerModelLimit: positiveSafeInteger().nullable().optional(),
+  /** Whether a request may go past the hard limit, up to the model's, where the agent would otherwise stop or a Memory Review
+   *  could not be finished. It needs a model's limit that is known. */
+  mayPassHardLimit: trueOrFalse().optional(),
   /** Prompt-cache TTL ('5m' | '1h') forwarded to the provider. Defaults to
    *  '1h'; set '5m' explicitly for high-frequency, sub-5-minute workloads.
    *  Not forwarded on bedrock — that transport only has the default 5m
@@ -2934,10 +2949,14 @@ export function validateRecipe(raw: unknown, origin: RecipeOrigin = { kind: 'lit
   const checked = checkRecipeShape(raw, origin);
   if (!checked.ok) throw new Error(checked.fault);
   if (warning !== undefined) noteRecipeWarning(warning);
+  if (checked.lowered !== undefined) {
+    console.warn(`Recipe: ${checked.lowered}`);
+    noteRecipeWarning(`Recipe: ${checked.lowered}`);
+  }
   return checked.recipe;
 }
 
-export type RecipeCheck = { readonly ok: true; readonly recipe: Recipe } | { readonly ok: false; readonly fault: string };
+export type RecipeCheck = { readonly ok: true; readonly recipe: Recipe; /** Said of a limit that the model does not take. */ readonly lowered?: string } | { readonly ok: false; readonly fault: string };
 
 /**
  * validateRecipe's checks of `raw`, with no warning line: the recipe that it
@@ -2955,9 +2974,10 @@ export function checkRecipe(raw: unknown, origin: RecipeOrigin = { kind: 'litera
 
 function checkRecipeShape(raw: unknown, origin: RecipeOrigin): RecipeCheck {
   const result = recipeSchema.safeParse(raw, { error: words });
-  return result.success
-    ? { ok: true, recipe: result.data }
-    : { ok: false, fault: faultMessage(result.error.issues, raw, origin, recipeSchema) };
+  if (!result.success) return { ok: false, fault: faultMessage(result.error.issues, raw, origin, recipeSchema) };
+  const limited = withContextLimits(result.data.agent);
+  if ('fault' in limited) return { ok: false, fault: limited.fault };
+  return { ok: true, recipe: { ...result.data, agent: limited.agent }, ...(limited.lowered !== undefined ? { lowered: limited.lowered } : {}) };
 }
 
 function fieldAt(name: string): z.core.$ZodType | undefined {

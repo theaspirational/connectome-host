@@ -11,8 +11,6 @@ import {
   type TokenBudget,
 } from '@animalabs/context-manager';
 
-/** The share of the agent's room for messages from which the older ones are summarized. */
-const START = 0.8;
 /** What is left free under a ceiling: a compile over it waits for the summary (CompactingStrategy's reserveTokens). */
 const RESERVE_TOKENS = 4_096;
 
@@ -23,29 +21,30 @@ const SUMMARY_WAIT_MS = 600_000;
 export interface StreamLimits {
   /** From here on the older messages are summarized. */
   start: number;
-  /** Just under the agent's own context limit less its reply: the most a stream comes to before that. */
+  /** Just under the agent's hard limit: the most a stream comes to. */
   ceiling: number;
   /** What a request holds besides the messages: the system text, the tools and the reserve for the reply. */
   beside: number;
 }
 
 /**
- * The limits of a stream beside an agent whose own room for messages, the context the recipe gives it less its reply, is `own`. The
- * window of the stream's model, where it is known, only lowers them.
+ * The limits of a stream beside an agent with the context limits `soft` and `hard` (context-limits.ts), of which both count what a
+ * request holds beside its messages, as the agent's own do. The soft one is of a request without its reply, the hard one with it.
+ * Where the hard limit is so small that the system text, the tools and the reply (`beside`) take nearly all of it, a quarter of it is
+ * left for messages all the same. The window of the stream's model, where it is known, lowers them, and nothing goes past it.
  */
-export function streamLimits(of: { own: number; beside: number; window?: number }): StreamLimits {
-  const room = Math.max(2, Math.floor(Math.min(of.own, (of.window ?? Infinity) - of.beside)));
+export function streamLimits(of: { soft: number; hard: number; reply: number; beside: number; window?: number }): StreamLimits {
+  const room = Math.max(2, Math.floor(Math.min(Math.max(of.hard - of.beside, of.hard / 4), (of.window ?? Infinity) - of.beside)));
   const ceiling = room - Math.min(RESERVE_TOKENS, Math.floor(room / 2));
-  return { start: Math.min(Math.floor(of.own * START), ceiling), ceiling, beside: Math.ceil(of.beside) };
+  return { start: Math.max(1, Math.min(Math.floor(of.soft - (of.beside - of.reply)), ceiling)), ceiling, beside: Math.ceil(of.beside) };
 }
 
 /**
- * Where a stream begins to compact. `born` is what a fork came with. One that has less room before the start than there is between the
- * start and the ceiling would lose the prefix it shares with its agent, and the provider's cache of it, as soon as it works, so it
- * goes on to the ceiling.
+ * Where a stream begins to compact. `born` is what a fork came with. One that has less than a quarter of the soft limit left would lose
+ * the prefix it shares with its agent, and the provider's cache of it, as soon as it works, so it goes on to the ceiling.
  */
 export function compactsAt({ start, ceiling }: Pick<StreamLimits, 'start' | 'ceiling'>, born = 0): number {
-  return born > start - (ceiling - start) ? ceiling : start;
+  return born > (start * 3) / 4 ? ceiling : start;
 }
 
 const whole = WindowedPassthroughStrategy.prototype as unknown as { cappedContent(msg: StoredMessage): StoredMessage['content'] };

@@ -102,12 +102,17 @@ const memoryChecks: MoreRecipeChecks = (recipe, origin) => {
   return extensionRecipeFault(registry, recipe, origin, recipe.agent.model ?? '');
 };
 const EVERY_ROW = OWN_SETTINGS.filter((setting) => AVAILABILITY[setting.available].on(operator({ ...EVERY_MODULE }).recipe));
+/** The same, sized by the two limits of its context in place of a budget and the percents of it. */
+const limitedAgent = (own: object = {}, nativeReview: object = {}): Record<string, unknown> => memoryAgent({
+  agent: { contextBudgetTokens: undefined, contextSoftLimit: 160_000, contextHardLimit: 272_000, ...own },
+  nativeReview: { v1EarlyStartPercent: undefined, v1PressureStartPercent: undefined, reviewCeilingTokens: undefined, ...nativeReview },
+});
 /** A recipe where the setting is available. */
-const documentWith = (name: string): Record<string, unknown> => (EVERY_ROW.some((setting) => setting.name === name) ? { ...EVERY_MODULE } : memoryAgent());
+const documentWith = (name: string): Record<string, unknown> => (name === 'agent.contextSoftLimit' ? limitedAgent() : EVERY_ROW.some((setting) => setting.name === name) ? { ...EVERY_MODULE } : memoryAgent());
 
 describe('the table', () => {
   test('each name of the table is a path of the recipe schema, the schema says what it takes, and its example passes', () => {
-    expect(OWN_SETTING_NAMES).toHaveLength(29);
+    expect(OWN_SETTING_NAMES).toHaveLength(30);
     for (const setting of OWN_SETTINGS) {
       expect(insideDomain(setting, setting.example)).toBe(true);
       // The config of an extension is the extension's own to check, and the table's row says what it takes.
@@ -141,12 +146,13 @@ describe('the domains', () => {
   const op = () => operator({ ownSettings: 'all', ...EVERY_MODULE });
   const notUsed = (name: string, value: unknown) => checkOwnSettings(op(), dataDir({ own: { [name]: value } })).entries[0]!.notUsed;
 
-  test('the table gives these ten rows of the recipe\'s schema a domain, and no other row', () => {
+  test('the table gives these eleven rows of the recipe\'s schema a domain, and no other row', () => {
     expect(Object.fromEntries(OWN_SETTINGS.filter((setting) => domainTakes(setting) !== undefined && isRecipeSetting(setting.name))
       .map((setting) => [setting.name, domainTakes(setting)]))).toEqual({
       ...Object.fromEntries(Object.entries(BOUNDS).map(([name, [least, most]]) => [
         name, `a whole number from ${least} to ${most}${name === 'agent.strategy.toolResultMaxLastN' ? ', or an object from tool names to such numbers' : ''}`,
       ])),
+      'agent.contextSoftLimit': `a whole number from 1000 to ${Number.MAX_SAFE_INTEGER}`,
       ...Object.fromEntries(Object.entries(LONGEST).map(([name, longest]) => [name, `text of at most ${longest} characters`])),
     });
   });
@@ -231,7 +237,7 @@ describe('the domains', () => {
 describe('doctor\'s lines about the grant', () => {
   test('"all" is listed with the settings that it covers in this release', () => {
     const lines = ownSettingsLines(operator({ ownSettings: 'all' }), dataDir());
-    expect(lines).toContain(`The recipe's ownSettings is "all", which in this release covers these 29 settings: ${OWN_SETTING_NAMES.join(', ')}.`);
+    expect(lines).toContain(`The recipe's ownSettings is "all", which in this release covers these 30 settings: ${OWN_SETTING_NAMES.join(', ')}.`);
     expect(ownSettingsLines(operator({ ownSettings: ['agent.timezone'] }), dataDir()).some((line) => line.includes('covers these'))).toBe(false);
   });
 
@@ -263,7 +269,7 @@ describe('the fit check', () => {
   test('gives the same result with one example value of each setting of the table (case 29)', () => {
     const fitOf = (document: Record<string, unknown>) => runningFit(operator(document).recipe, undefined);
     for (const [name, value] of Object.entries(GOOD)) {
-      const base = EVERY_ROW.some((setting) => setting.name === name) ? { ...EVERY_MODULE, agent: { contextBudgetTokens: 150_000 } } : memoryAgent(onAnthropic);
+      const base = name === 'agent.contextSoftLimit' ? limitedAgent({ provider: 'anthropic', model: 'claude-opus-4-6', cacheTtl: '1h', responses: undefined }) : EVERY_ROW.some((setting) => setting.name === name) ? { ...EVERY_MODULE, agent: { contextBudgetTokens: 150_000 } } : memoryAgent(onAnthropic);
       expect(fitOf(base).checked).toBe(true);
       const [key = '', ...rest] = name.split('.');
       const document = { ...base, [key]: withValue(Object.entries(base).find(([k]) => k === key)?.[1], rest, value) };
@@ -651,6 +657,23 @@ describe('what a start does with the file', () => {
       v1PressureStartPercent: 60, v1EarlyStartFraction: 0.4, carryReasoning: true, v1IdleReview: { quiet: { hours: [1, 6] } } });
     expect(buildFrameworkAgentConfig(start.check.recipe, 'ember', 'gpt-5.4', undefined).providerParams).toMatchObject({ reasoning: { effort: 'medium' } });
     expect(start.note).toContain('`agent.strategy.maxLiveImages` is not used: the host uses a resident\'s value for it only with the strategy "autobiographical" or "frontdesk".');
+  });
+
+  test('the soft limit of the context is the resident\'s to move under the hard one, and the percents of the older recipes are not offered beside it', () => {
+    const op = operator(limitedAgent());
+    const said = answer(op, dataDir({ own: {} }));
+    expect(said).toContain('agent.contextSoftLimit: 160000, from the recipe. You may change it.');
+    expect(said).toContain(`${REVIEW}.v1EarlyIdleMs`);
+    expect(said).not.toContain('v1PressureStartPercent');
+    expect(said).not.toContain('v1EarlyStartPercent');
+    const with_ = (own: object) => startOwnSettings(op, dataDir({ own }), memoryChecks).check;
+    expect(with_({ 'agent.contextSoftLimit': 100_000 }).recipe.agent).toMatchObject({ contextSoftLimit: 100_000, contextHardLimit: 272_000, contextBudgetTokens: 272_000 });
+    expect(with_({ 'agent.contextSoftLimit': 250_000 }).entries[0]!.notUsed).toMatchObject({ kind: 'check', fault: expect.stringContaining('too close to agent.contextHardLimit 272000') });
+    expect(with_({ 'agent.contextSoftLimit': 300_000 }).entries[0]!.notUsed).toMatchObject({ kind: 'check', fault: expect.stringContaining('must be below agent.contextHardLimit') });
+    // One that the resident set before its recipe named the limits still counts, is shown, and can be reset.
+    const older = { [`${REVIEW}.v1PressureStartPercent`]: 40 };
+    expect(with_(older).entries).toMatchObject([{ notUsed: null }]);
+    expect(answer(op, dataDir({ own: older }))).toContain('v1PressureStartPercent: 40');
   });
 
   test('two starts of a Review that pass only together are both in force, in either order', () => {

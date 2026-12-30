@@ -88,8 +88,10 @@ export type NativeCeiling =
       ok: true;
       ceilingTokens: number;
       configuredLimitTokens: number;
-      /** True when an explicit Review-only maximum above the configured limit is in effect. */
+      /** True when a maximum above the configured limit is in effect: the recipe's, or what agent.mayPassHardLimit gives this pass. */
       overrideActive: boolean;
+      /** agent.mayPassHardLimit: the model's limit. A round that nothing makes fit the ceiling may still be sent up to it. */
+      pastTokens?: number;
     }
   | {
       ok: false;
@@ -105,11 +107,13 @@ export type NativeCeiling =
  * the configured limit (e.g. 1000000 is an example, not a default). It is a
  * local operator bound only: it is not tied to a provider, model or endpoint,
  * asserts no provider capacity, and does not make a provider accept a request
- * of that size. It never changes the ordinary turn budget.
+ * of that size. It never changes the ordinary turn budget. Without one the hard limit is the ceiling, and `pastTokens` is how far
+ * the person let a request go past it (pastHardLimit).
  */
 export function resolveNativeCeiling(
   config: ResolvedNativeReviewConfig,
   configuredLimitTokens: number | null,
+  pastTokens: number | null = null,
 ): NativeCeiling {
   if (configuredLimitTokens === null) {
     return {
@@ -125,7 +129,17 @@ export function resolveNativeCeiling(
     ceilingTokens: override ?? configuredLimitTokens,
     configuredLimitTokens,
     overrideActive: override !== undefined && override > configuredLimitTokens,
+    ...(override === undefined && pastTokens !== null ? { pastTokens } : {}),
   };
+}
+
+/**
+ * The ceiling of a pass whose first round needs `neededTokens` with room for a lookup: the hard limit, and just what it needs, up to
+ * the model's limit, where that is more and the person let a request go past the hard limit.
+ */
+export function ceilingFor(ceiling: Extract<NativeCeiling, { ok: true }>, neededTokens: number): Extract<NativeCeiling, { ok: true }> {
+  if (ceiling.pastTokens === undefined || neededTokens <= ceiling.ceilingTokens) return ceiling;
+  return { ...ceiling, ceilingTokens: Math.min(ceiling.pastTokens, neededTokens), overrideActive: true };
 }
 
 /** What context-manager's store gives the estimate: its price of content blocks, and the rows holding AF's stamps. */

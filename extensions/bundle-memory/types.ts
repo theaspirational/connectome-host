@@ -9,6 +9,8 @@ import {
   NATIVE_LOOKUP_ROUND_ALLOWANCE_TOKENS,
   defaultLookupReserveTokens,
   v1OrdinaryAdmissionCap,
+  v1Starts,
+  type V1HoldInput,
   v1StartTokens,
 } from './review-room.js';
 import type { Sequence } from '@animalabs/context-manager';
@@ -59,7 +61,9 @@ export {
   NATIVE_LOOKUP_ROUND_ALLOWANCE_TOKENS,
   defaultLookupReserveTokens,
   v1OrdinaryAdmissionCap,
+  v1Starts,
   v1StartTokens,
+  type V1HoldInput,
 };
 
 /**
@@ -149,12 +153,11 @@ export interface NativeReviewConfig {
   cacheTtlMs?: number;
   cacheTtlMarginMs?: number;
   /**
-   * v1AutoStart with `cacheTtlMs` only: the early start. Both figures are
-   * required together: a whole percent of the configured ordinary context
-   * limit (`v1EarlyStartPercent`, a positive integer below the hold,
-   * v1OrdinaryAdmissionCap; 50 is half the limit) and an idle time (`v1EarlyIdleMs`,
-   * positive integer milliseconds, below `cacheTtlMs`). The resolved config
-   * carries the percent as the fraction `v1EarlyStartFraction` (percent / 100).
+   * v1AutoStart with `cacheTtlMs` only: the early start, on with an idle time (`v1EarlyIdleMs`,
+   * positive integer milliseconds, below `cacheTtlMs`). It lies at five sixths of the start in the background
+   * (context-limits.ts), or, in a recipe from before agent.contextSoftLimit, at a whole percent of the configured ordinary
+   * context limit (`v1EarlyStartPercent`, a positive integer below the hold, v1OrdinaryAdmissionCap; 50 is half the limit).
+   * The resolved config carries the percent as the fraction `v1EarlyStartFraction` (percent / 100).
    *
    * Below the context start, one whole-window pass begins once the
    * measured ordinary request has reached the percent, the last confirmed
@@ -185,7 +188,7 @@ export interface NativeReviewConfig {
   v1EarlyIdleMs?: number;
   /**
    * v1Snapshot: where the Pressure Review starts in the background, in whole percents of the configured ordinary context
-   * limit (agent.contextBudgetTokens); 60 unless set. The agent goes on answering beside it. Where a message begins to wait
+   * limit (agent.contextBudgetTokens). Left out: at agent.contextSoftLimit, and at 60 in a recipe without one. The agent goes on answering beside it. Where a message begins to wait
    * for it is not a setting: the Host computes that from contextBudgetTokens and maxTokens (v1OrdinaryAdmissionCap).
    * Checked at load: v1EarlyStartPercent below it, and both below that point (recipe-checks.ts).
    */
@@ -501,7 +504,8 @@ export interface NativeReviewConfig {
   carryReasoning?: boolean;
   /**
    * Optional allowed Review maximum budget (positive integer tokens).
-   * Omitted: the configured ordinary context limit is the Review ceiling.
+   * Omitted: the configured ordinary context limit is the Review ceiling (with agent.mayPassHardLimit, a round that
+   * nothing makes fit it may still be sent, up to the model's limit).
    * Supplied: an explicit Review-only ceiling used as given, below or above
    * the configured limit (e.g. 1000000; an example, not a default). A local
    * operator bound only: not bound to a provider, model or endpoint, asserts
@@ -769,10 +773,10 @@ export interface ResolvedNativeReviewConfig {
   /** v1AutoStart: the estimated cache TTL and the margin before it (NativeReviewConfig.cacheTtlMs); set together. */
   cacheTtlMs?: number;
   cacheTtlMarginMs?: number;
-  /** v1AutoStart + cacheTtlMs: the early, unheld start (NativeReviewConfig.v1EarlyStartPercent / 100); set together. */
+  /** v1AutoStart + cacheTtlMs: the early, unheld start (NativeReviewConfig.v1EarlyIdleMs), and its size where the recipe names one (v1EarlyStartPercent / 100). */
   v1EarlyStartFraction?: number;
   v1EarlyIdleMs?: number;
-  /** NativeReviewConfig.v1PressureStartPercent; absent: DEFAULT_V1_PRESSURE_START_PERCENT. */
+  /** NativeReviewConfig.v1PressureStartPercent; absent: the soft limit, or DEFAULT_V1_PRESSURE_START_PERCENT without one. */
   v1PressureStartPercent?: number;
   /** v1AutoStart: Review's handoff opens the next window (NativeReviewConfig.v1Handoff). */
   v1Handoff?: true;
@@ -1340,18 +1344,15 @@ function resolveNativeReviewConfig(
   }
   const pressure = resolvePressureStart(obj);
   const earlyFraction = v1FractionFromPercent(obj, 'v1EarlyStartPercent', 99);
-  let early: { v1EarlyStartFraction: number; v1EarlyIdleMs: number } | undefined;
+  let early: { v1EarlyStartFraction?: number; v1EarlyIdleMs: number } | undefined;
   if (earlyFraction !== undefined || obj.v1EarlyIdleMs !== undefined) {
     const idle = obj.v1EarlyIdleMs;
-    if (earlyFraction === undefined) {
-      throw new Error('bundle-memory nativeReview.v1EarlyIdleMs must be set together with v1EarlyStartPercent');
-    }
     if (typeof idle !== 'number' || !Number.isSafeInteger(idle) || idle <= 0) {
-      throw new Error('bundle-memory nativeReview.v1EarlyIdleMs must be a positive safe integer, set together with v1EarlyStartPercent');
+      throw new Error('bundle-memory nativeReview.v1EarlyIdleMs must be a positive safe integer, and v1EarlyStartPercent needs it');
     }
-    if (!cacheTtl) throw new Error('bundle-memory nativeReview.v1EarlyStartPercent requires cacheTtlMs and cacheTtlMarginMs');
+    if (!cacheTtl) throw new Error('bundle-memory nativeReview.v1EarlyIdleMs requires cacheTtlMs and cacheTtlMarginMs');
     if (idle >= cacheTtl.cacheTtlMs) throw new Error('bundle-memory nativeReview.v1EarlyIdleMs must be below cacheTtlMs');
-    early = { v1EarlyStartFraction: earlyFraction, v1EarlyIdleMs: idle };
+    early = { ...(earlyFraction !== undefined ? { v1EarlyStartFraction: earlyFraction } : {}), v1EarlyIdleMs: idle };
   }
   if (obj.v1Handoff !== undefined && typeof obj.v1Handoff !== 'boolean') {
     throw new Error('bundle-memory nativeReview.v1Handoff must be a boolean');
@@ -1365,7 +1366,7 @@ function resolveNativeReviewConfig(
     throw new Error('bundle-memory nativeReview.v1Snapshot must be a boolean');
   }
   if (obj.v1Snapshot === true && !early) {
-    throw new Error('bundle-memory nativeReview.v1Snapshot requires the early start (v1EarlyStartPercent with v1EarlyIdleMs)');
+    throw new Error('bundle-memory nativeReview.v1Snapshot requires the early start (v1EarlyIdleMs)');
   }
   if (obj.v1SnapshotBeside !== undefined && typeof obj.v1SnapshotBeside !== 'boolean') {
     throw new Error('bundle-memory nativeReview.v1SnapshotBeside must be a boolean');

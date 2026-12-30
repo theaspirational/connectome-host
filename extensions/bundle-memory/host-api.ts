@@ -45,8 +45,8 @@ export interface ForkedWindow {
   opening: readonly ContextEntry[];
   /** The agent's name in the rows. */
   participant: string;
-  /** The agent's own room for messages, in tokens. */
-  room: number;
+  /** The agent's context limit now, its reply included, in tokens. */
+  limit: number;
   maxMessageTokens?: number;
 }
 

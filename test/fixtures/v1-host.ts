@@ -11,9 +11,11 @@ import {
   BundleMemoryCoordinator, BundleMemoryModule, BundleMemoryStrategy, resolveBundleMemoryConfig,
   type ReviewQueryResult, type ReviewShowResult,
 } from '../../extensions/bundle-memory/index.js';
+import { contextLimitsOf } from '../../extensions/bundle-memory/context-limits.js';
 import { readDnaManifest } from '../../extensions/bundle-memory/dna-manifest.js';
 import { ordinaryMemoryTools } from '../../extensions/bundle-memory/notes-scope.js';
 import { digest, type ReviewMemory } from '../../extensions/bundle-memory/okfy.js';
+import { withContextLimits } from '../../src/context-limits.js';
 import { withToolIsolation } from '../../src/extensions.js';
 import { extensionRequestHooks } from '../bundle-memory-host.js';
 import { channelServer } from './channel-server.js';
@@ -132,6 +134,8 @@ export interface V1HostOptions {
   /** The longest reply; replyFor of the limit unless set. */
   maxTokens?: number;
   nativeReview?: Record<string, unknown>;
+  /** The recipe names its two context limits, in place of contextBudgetTokens, the percents of nativeReview and its Review ceiling. */
+  limits?: { contextSoftLimit?: number; contextHardLimit: number; providerModelLimit?: number; mayPassHardLimit?: boolean };
   /** Beside the fixture's own, for example the workspace. */
   modules?: Module[];
   /** The recipe's agent.strategy.maxMessageTokens, as the Host sets it on the strategy. */
@@ -163,9 +167,12 @@ export async function v1Host(opts: V1HostOptions = {}) {
     writeFileSync(join(bundlePath, 'core/standing.md'),
       '---\ntype: Memory\ntitle: Standing context\ndescription: Synthetic core.\n---\nSynthetic core: a fictional test team.\n');
   }
+  const limited = opts.limits ? withContextLimits({ provider: 'openai-codex', ...opts.limits }) : undefined;
+  if (limited && 'fault' in limited) throw new Error(limited.fault);
+  const { v1EarlyStartPercent: _percent, reviewCeilingTokens: _ceiling, ...byLimits } = V1_BACKGROUND;
   const config = {
     bundlePath, dnaSha256: readDnaManifest(bundlePath).sha256, readBeforeWrite: { enabled: true },
-    nativeReview: { enabled: true, ...V1_BACKGROUND, ...(opts.nativeReview ?? {}) },
+    nativeReview: { enabled: true, ...(limited ? byLimits : V1_BACKGROUND), ...(opts.nativeReview ?? {}) },
   };
   const coordinator = new BundleMemoryCoordinator(resolveBundleMemoryConfig(config));
   coordinator.recipeConfig = config;
@@ -173,7 +180,9 @@ export async function v1Host(opts: V1HostOptions = {}) {
   const model = opts.wire?.model ?? MODEL;
   coordinator.provider = provider;
   if (opts.maxMessageTokens !== undefined) coordinator.config.maxMessageTokens = opts.maxMessageTokens;
-  coordinator.recipeContextTokens = opts.contextBudgetTokens ?? LIMIT_70K;
+  coordinator.contextLimits = limited ? contextLimitsOf(limited.agent) : null;
+  const contextTokens = limited?.agent.contextBudgetTokens ?? opts.contextBudgetTokens ?? LIMIT_70K;
+  coordinator.recipeContextTokens = contextTokens;
   coordinator.recipeReplyTokens = opts.maxTokens ?? replyFor(coordinator.recipeContextTokens);
   const strategy = new BundleMemoryStrategy(coordinator, model, opts.now);
   const review = fakeReviewMemory();
@@ -208,8 +217,8 @@ export async function v1Host(opts: V1HostOptions = {}) {
     ...(opts.toolResultDirectory ? { toolResultFiles: { directory: opts.toolResultDirectory } } : {}),
     ...(opts.channel ? { mcplServers: [opts.channel.config] } : {}),
     errorPolicy: { maxRetries: 0, onInferenceError: (e: Error) => { inferenceErrors.push(e.message); return { retry: false as const }; } },
-    agents: [withToolIsolation({ ...buildFrameworkAgentConfig(recipe, AGENT, model, strategy), contextBudgetTokens: opts.contextBudgetTokens ?? LIMIT_70K,
-      maxTokens: opts.maxTokens ?? replyFor(opts.contextBudgetTokens ?? LIMIT_70K) },
+    agents: [withToolIsolation({ ...buildFrameworkAgentConfig(recipe, AGENT, model, strategy), contextBudgetTokens: contextTokens,
+      maxTokens: opts.maxTokens ?? replyFor(contextTokens), ...(limited ? { maxStreamTokens: limited.agent.maxStreamTokens } : {}) },
       { denyToolsAtDispatch: MEMORY_TOOLS.filter((n) => !ordinaryMemoryTools.has(n)).map((n) => 'memory--' + n) })],
   });
   frameworks.push(fw);

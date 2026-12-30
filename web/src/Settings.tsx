@@ -18,6 +18,7 @@ export interface SettingsState {
   hotKeys: string[];
   hotConfigurable: boolean;
   previewAvailable: boolean;
+  limits?: { soft: number; model?: number; mayPassHard: boolean };
 }
 
 /**
@@ -123,7 +124,7 @@ export function SettingsPanel(props: {
   const runDryRun = async (render: boolean) => {
     if (!props.state?.previewAvailable || previewing()) return;
     const b = num(budget());
-    if (b === undefined) { setPreviewErr('budget must be a positive integer'); return; }
+    if (b === undefined) { setPreviewErr('the hard limit must be a positive integer'); return; }
     setPreviewing(true);
     setPreviewErr(null);
     setElapsed(null);
@@ -148,7 +149,7 @@ export function SettingsPanel(props: {
         props.onDryContext?.({
           entries: body.preview.entries,
           stats: body.preview.stats,
-          label: `budget ${b.toLocaleString()}${t !== undefined ? `, tail ${t.toLocaleString()}` : ''}`,
+          label: `hard limit ${b.toLocaleString()}${t !== undefined ? `, tail ${t.toLocaleString()}` : ''}`,
         });
       }
     } catch (e) {
@@ -248,21 +249,26 @@ export function SettingsPanel(props: {
 
         <Show when={!props.state!.hotConfigurable}>
           <div class="mb-2 px-2 py-1 rounded bg-neutral-900 border border-neutral-800 text-[10px] text-neutral-400">
-            This strategy is not hot-configurable — only the budget can be changed live.
+            This strategy is not hot-configurable — only the hard limit can be changed live.
           </div>
         </Show>
 
         <table class="w-full mb-3 font-mono text-[11px]">
           <tbody>
             <For each={[
-              ['contextBudgetTokens', s()!.contextBudgetTokens],
+              ['contextBudgetTokens', s()!.contextBudgetTokens, 'hard limit'],
+              ...(props.state!.limits ? [
+                ['contextSoftLimit', props.state!.limits.soft, 'soft limit'],
+                ['providerModelLimit', props.state!.limits.model ?? 'unknown', "the model's limit"],
+                ['mayPassHardLimit', props.state!.limits.mayPassHard ? 'in an emergency' : 'never', 'past the hard limit'],
+              ] as Array<[string, unknown, string]> : []),
               ['tailTokens', s()!.tailTokens],
               ['transitionPaceTokens', s()!.transitionPaceTokens],
               ['sameRoundThinkTextPolicy', s()!.sameRoundThinkTextPolicy],
-            ] as Array<[string, unknown]>}>
-              {([k, v]) => (
+            ] as Array<[string, unknown, string?]>}>
+              {([k, v, label]) => (
                 <tr>
-                  <td class="text-neutral-500 pr-2">{k}</td>
+                  <td class="text-neutral-500 pr-2" title={k}>{label ?? k}</td>
                   <td class="text-neutral-200 text-right tabular-nums">
                     {v === undefined ? '–' : String(v)}
                   </td>
@@ -279,13 +285,13 @@ export function SettingsPanel(props: {
 
         <div class="space-y-1.5 mb-2">
           <For each={[
-            ['budget', 'contextBudgetTokens', budget, setBudget] as const,
+            ['hard limit', 'contextBudgetTokens', budget, setBudget] as const,
             ['tail', 'tailTokens', tail, setTail] as const,
             ['pace', 'transitionPaceTokens', pace, setPace] as const,
           ]}>
             {([label, key, get, set]) => (
               <label class="flex items-center gap-2">
-                <span class="text-neutral-500 w-12">{label}</span>
+                <span class="text-neutral-500 w-16">{label}</span>
                 <input
                   type="number"
                   disabled={!isHot(key)}
@@ -324,7 +330,7 @@ export function SettingsPanel(props: {
             </label>
             <Show when={!immediate()}>
               <div class="text-amber-500/90">
-                lowering the budget converges gradually, not instantly — it will report
+                lowering the hard limit converges gradually, not instantly — it will report
                 <span class="font-mono"> converging</span> until it settles.
                 Check <span class="font-mono">drop immediately</span> to skip the descent.
               </div>
@@ -453,7 +459,7 @@ export function SettingsPanel(props: {
                   <Show when={acct()?.unreachable}>
                     <div class="text-[10px] opacity-90 mt-0.5">
                       <b>unreachable:</b> the picker exhausted — nothing further can be folded,
-                      so this budget cannot be reached no matter how long you wait.
+                      so this limit cannot be reached no matter how long you wait.
                     </div>
                   </Show>
                 </div>
@@ -461,7 +467,7 @@ export function SettingsPanel(props: {
                 <table class="w-full font-mono text-[10px]">
                   <tbody>
                     <For each={[
-                      ['requested budget', acct()?.requestedBudgetTokens],
+                      ['requested limit', acct()?.requestedBudgetTokens],
                       ['− reserve for response', acct()?.reserveForResponseTokens],
                       ['= usable for context', acct()?.effectiveBudgetTokens],
                       ['grace ceiling (hard fail above)', acct()?.rejectionBudgetTokens],

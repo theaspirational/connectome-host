@@ -602,7 +602,7 @@ export function HealthPanel(props: {
                 <div class="border-t border-neutral-900 pt-1.5 space-y-0.5 text-neutral-400">
                   <div class="text-[10px] uppercase tracking-wider text-neutral-600">runtime settings</div>
                   <div>
-                    budget <span class="text-neutral-200">{fmtTokens(s().contextBudgetTokens ?? 0)}</span>
+                    hard limit <span class="text-neutral-200">{fmtTokens(s().contextBudgetTokens ?? 0)}</span>
                     <Show when={s().tailTokens !== undefined}>
                       <span> · tail <span class="text-neutral-200">{fmtTokens(s().tailTokens!)}</span></span>
                     </Show>

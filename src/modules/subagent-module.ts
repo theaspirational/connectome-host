@@ -21,6 +21,7 @@ import { shown } from './shown.js';
 import { unknownToolResult } from './unknown-tool.js';
 import { hostNoteMetadata } from '../speaker.js';
 import { cacheSettingsFor, systemPromptFor, thinkingBindingSettings, withHeartbeatNames, type RecipeCacheSettings } from '../framework-agent-config.js';
+import { SOFT_SHARE } from '../context-limits.js';
 import { getDefaultModelLimits } from '../model-limits.js';
 import { StreamCompaction, streamLimits, type StreamLimits } from '../strategies/stream-compaction.js';
 
@@ -71,6 +72,8 @@ export interface SubagentModuleConfig {
    * hierarchy of the default strategy. Set where the agent's own strategy asks for it (`registerStrategy`'s `subagents`).
    */
   compaction?: boolean;
+  /** The agent's soft and hard context limit where its context is `live` now (context-limits.ts), for `compaction`. */
+  contextLimits?: (live: number) => { soft: number; hard: number };
 }
 
 export interface SubagentResult {
@@ -2280,17 +2283,18 @@ export class SubagentModule implements Module {
     };
   }
 
-  /** launchContext for a subagent that compacts: measured by the room of the agent whose module this is, at any depth. */
+  /** launchContext for a subagent that compacts: by the limits of the agent whose module this is, at any depth. */
   private compactingContext(parent: Agent, model: string, systemPrompt: string, maxTokens: number): { contextBudgetTokens: number; compaction: StreamLimits } {
     const root = this.config.parentAgentName === undefined ? parent : this.getFramework().getAgent(this.config.parentAgentName) ?? parent;
     const window = getDefaultModelLimits(model)?.maxContextTokens;
-    const own = root.getRuntimeSettings().effectiveContextBudgetTokens - Math.max(4_000, root.maxTokens);
+    const limit = root.getRuntimeSettings().effectiveContextBudgetTokens;
     const compaction = streamLimits({
-      own,
+      ...(this.config.contextLimits?.(limit) ?? { soft: Math.floor(limit * SOFT_SHARE), hard: limit }),
+      reply: maxTokens,
       beside: this.estimatePromptTokens(systemPrompt, [], this.requestTools(parent)) + maxTokens,
       ...(window !== undefined ? { window } : {}),
     });
-    return { contextBudgetTokens: own + maxTokens, compaction };
+    return { contextBudgetTokens: limit, compaction };
   }
 
   /** A compile before the run, which waits for a compaction where the copy it starts from has no room. */

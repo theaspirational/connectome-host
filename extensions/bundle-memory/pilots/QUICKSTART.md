@@ -159,9 +159,11 @@ reply (`agent.maxTokens`) and 5% of the limit: 135616 of 160000 with 16384, wher
 `nativeReview.reviewCeilingTokens` is higher than the limit, and less without it,
 since the Review then keeps its own room within the limit too: 118544 (the
 Pressure Review; the message that meets it waits for the pass; the Host computes
-it, there is no setting), with `v1Snapshot` already at `v1PressureStartPercent` (60 unless set), in
+it, there is no setting), with `v1Snapshot` already at `agent.contextSoftLimit`, in
 the background, beside ordinary turns, and, with the idle
-options, while the conversation is idle. The request is measured as the
+options, while the conversation is idle. The two limits of the agent's context and what follows from them are in
+the Host's README ("The context in two numbers"). In a recipe with `contextBudgetTokens` in their place the background
+Review starts at `v1PressureStartPercent` of it (60 unless set), and `reviewCeilingTokens` says how far a Review may go past it. The request is measured as the
 provider's reported input for the last ordinary call plus context-manager's
 estimate of what follows it, or, where that reading can't be used, as
 context-manager's estimate of the whole. On Claude, the whole is estimated

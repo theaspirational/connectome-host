@@ -137,6 +137,7 @@ import {
 import { createBranchState, resetBranchState, handleExport, type BranchState } from './commands.js';
 import { buildFrameworkAgentConfig, responsesEffort, membraneCachingOverride, autoContinueSupportWarning, codeExecutionOption, subagentModuleConfig, warnServerBoundModules, warnTransportSettings, warnUnknownDeniedTools, withHeartbeatNames } from './framework-agent-config.js';
 import { probeAccountBinding } from './thinking-binding-probe.js';
+import { limitsAt } from './context-limits.js';
 import { loadModelFacts, modelFacts, refreshModelFacts } from './model-facts.js';
 import { buildFrameworkStrategy, buildConversationsConfig, dendriteCreateOptions } from './framework-strategy.js';
 import { holdBootTraces, type BootTraceHold } from './boot-traces.js';
@@ -359,6 +360,7 @@ async function createFramework(
     subagentModule = new SubagentModule({
       ...subagentModuleConfig(recipe, agentName, model, timeZone),
       compaction: extensionRegistry.compactingSubagents.has(recipe.agent.strategy?.type ?? ''),
+      contextLimits: (live) => limitsAt(recipe.agent, live),
     });
     moduleInstances.push(subagentModule);
   }

@@ -657,6 +657,9 @@ export interface SettingsStateMessage {
    *  context-manager versions resolve without it, and the panel must say
    *  "preview unavailable" rather than silently showing nothing. */
   previewAvailable: boolean;
+  /** Where the recipe names the agent's context limits: the soft one as it is under the live hard one (contextBudgetTokens),
+   *  the model's own, and whether a request may go past the hard one towards it. */
+  limits?: { soft: number; model?: number; mayPassHard: boolean };
 }
 
 /** A page of older history — response to `request-history`, routed only to

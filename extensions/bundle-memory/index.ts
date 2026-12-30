@@ -1,5 +1,6 @@
 import type { ExtensionApi, OpsAlertView, WebNotice } from './host-api.js';
 import type { McplServerConfig } from '@animalabs/agent-framework';
+import { contextLimitsOf } from './context-limits.js';
 import { refuseRemovedReviewModes, resolveBundleMemoryConfig, retiredLimitsOf } from './types.js';
 import { BundleMemoryCoordinator, resolveLateReviewRoute } from './coordinator.js';
 import { BundleMemoryStrategy } from './strategy.js';
@@ -166,7 +167,7 @@ export function register(api: ExtensionApi, rawConfig: Record<string, unknown>):
         ...coordinator.standingWindow(),
         participant: coordinator.getAgentName(),
         // Without a limit of its own the agent has context-manager's default.
-        room: coordinator.getUsableBudgetTokens() ?? 96_000,
+        limit: coordinator.getConfiguredContextLimitTokens() ?? 100_000,
         maxMessageTokens: coordinator.config.maxMessageTokens,
       });
     }
@@ -193,6 +194,7 @@ export function register(api: ExtensionApi, rawConfig: Record<string, unknown>):
     coordinator.historySearchAvailable = offersHistorySearch(recipe);
     coordinator.reviewRetry = recipe.agent.retry as typeof coordinator.reviewRetry;
     coordinator.recipeContextTokens = recipe.agent.contextBudgetTokens ?? undefined;
+    coordinator.contextLimits = contextLimitsOf(recipe.agent);
     coordinator.recipeReplyTokens = recipe.agent.maxTokens;
     // The host's own default where the recipe names none (resolveProvider).
     coordinator.provider = recipe.agent.provider ?? 'anthropic';
