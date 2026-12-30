@@ -1,4 +1,5 @@
 /** The `facts` option in a Review: any final decision gives rows and names, and the Host writes them with the rest of the plan. */
+import { sessionBundleRefusal } from '../extensions/bundle-memory/session-bundle.js';
 import { afterEach, describe, expect, test } from 'bun:test';
 import { json, lookup, page, rows, scene as open, type ReviewScene, type Scene } from './fixtures/review-pass.js';
 import { noteBytes } from '../extensions/bundle-memory/note-size.js';
@@ -177,6 +178,17 @@ describe('facts in a Review', () => {
     expect((await s.run('context-full', [done({ facts: subjects.map(subject => ({ subject, property: 'plan', value: 'Free', from: '2026-12-16', basis: 'said Ada' })) })])).result.ok).toBe(true);
     expect(subjects.map(name => s.text(`${at(name)}-2`)?.includes('| Free |'))).toEqual(subjects.map(() => true));
   });
+  test('nor does what is to go stay where many pages do not hold still', async () => {
+    const subjects = Array.from({ length: 9 }, (_, i) => `Harbor ${i}`);
+    const at = (name: string) => `notes/facts/${name.toLowerCase().replace(' ', '-')}`;
+    const text = (name: string) => page(`| subject | property | value | from | to | basis |\n| --- | --- | --- | --- | --- | --- |\n| ${name} | plan | Pro | 2026-09-01 | | said Ada |`, `type: facts\ntitle: ${name}\ndescription: D.`);
+    const s = scene({ pages: Object.fromEntries([...subjects, 'Zed'].map(name => [at(name), text(name)])), refuse: id => (/^notes\/facts\/harbor-\d+$/.test(id) ? 'E_WRITE_BASE_MOVED' : null) });
+    const row = (subject: string, value: string, more = {}) => ({ subject, property: 'plan', value, from: '2026-09-01', basis: 'said Ada', ...more });
+    const facts = [...subjects.map(name => row(name, 'Free', { from: '2026-12-16' })), row('Zed', 'Pro', { remove: true }), row('Zed', 'Free')];
+    expect((await s.run('context-full', [done({ facts }), done({ facts })])).result.ok).toBe(true);
+    expect([s.text(at('Zed'))!.includes('| Pro |'), s.text(at('Zed'))!.includes('| Free |')]).toEqual([false, true]);
+    expect(subjects.map(name => s.text(`${at(name)}-2`)?.includes('| Free |'))).toEqual(subjects.map(() => true));
+  });
   test('the type counts as declared once it is committed', () => {
     const s = scene();
     const [store, plan] = [s.coordinator.store, s.text('meta/extraction-plan')!];
@@ -184,6 +196,12 @@ describe('facts in a Review', () => {
     expect([store.declaredConceptTypes()!.includes('facts'), store.declaredConceptTypes(true)!.includes('facts')]).toEqual([true, false]);
     s.git('commit', '-qam', 'types');
     expect(store.declaredConceptTypes(true)).toEqual(store.declaredConceptTypes());
+  });
+  test('a conversation whose memory does not declare the type is not switched to with facts on', () => {
+    const [s, declared] = [scene(), scene({ pages: { 'meta/extraction-plan': '---\ntype: ExtractionPlan\ntypes: [Memory, timeline, facts]\n---\nP.\n' } })];
+    const { store } = s.coordinator;
+    expect([sessionBundleRefusal(s.bundle, store), sessionBundleRefusal(declared.bundle, store, true)]).toEqual([null, null]);
+    expect(sessionBundleRefusal(s.bundle, store, true)).toContain('does not declare the type facts');
   });
   test('a page that Git does not have, and one of the type outside the folder, are let be as changed ones are', async () => {
     const text = (name: string) => page(`| subject | property | value | from | to | basis |\n| --- | --- | --- | --- | --- | --- |\n| ${name} | plan | Pro | 2026-09-01 | | said Ada |`, `type: facts\ntitle: ${name}\ndescription: D.`);

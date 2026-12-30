@@ -16,6 +16,7 @@ import { randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import { basename, dirname, join, resolve } from 'node:path';
 import { BundleStore } from './bundle-store.js';
+import { FACTS_TYPE } from './facts.js';
 import { readDnaManifest } from './dna-manifest.js';
 
 const PURPOSE = 'meta/purpose.md';
@@ -70,10 +71,19 @@ export function makeSessionBundle(recipePath: string, current: BundleStore, id: 
   return name;
 }
 
-/** Why the bundle in `path` would not open as the one in use does, with what to do, or null. The recipe pins one dna/ for all. */
-export function sessionBundleRefusal(path: string, current: BundleStore): string | null {
-  const dna = new BundleStore({ bundlePath: path, dnaSha256: current.dnaSha256 }).loadVerifiedDna();
-  if (dna.ok) return null;
+/**
+ * Why the bundle in `path` would not open as the one in use does, with what to do, or null. The recipe pins one dna/ for all.
+ * `facts`: the option of that name is on, for which the bundle has to declare the type of its pages (FactsTypeUndeclaredError).
+ */
+export function sessionBundleRefusal(path: string, current: BundleStore, facts = false): string | null {
+  const store = new BundleStore({ bundlePath: path, dnaSha256: current.dnaSha256 });
+  const dna = store.loadVerifiedDna();
+  if (dna.ok) {
+    let declared: string[] | null = null;
+    try { declared = facts ? store.declaredConceptTypes(true) : null; } catch { /* as good as undeclared */ }
+    return !facts || declared?.includes(FACTS_TYPE) ? null
+      : `the memory in ${path} does not declare the type facts in a commit, and the setting facts is on. Run scripts/facts-by-subject.ts on it as you did on the first one, commit, and switch again.`;
+  }
   if (dna.code === 'hash_mismatch') {
     return `the dna/ in ${path} is not the one the recipe pins, which ${current.rootPath} has. Copy dna/ from there, commit it, and switch again.`;
   }
