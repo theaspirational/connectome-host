@@ -2169,9 +2169,10 @@ const modulesShape = {
    *   unknown kinds are silent.
    * - `quietMs` (default 60000), `renotifyMs` (default 1800000).
    *   `renotifyMs` controls reply re-notification after an announced end,
-   *   the wait before a refused reply notice is tried again in the same outage
-   *   (a server's reconnect ends it early), and the per-status-channel floor
-   *   between acknowledged process notices.
+   *   the wait before a reply notice the host may not post is tried again in
+   *   the same outage (a server's reconnect or an added module ends it
+   *   early), and the per-status-channel floor between acknowledged process
+   *   notices.
    *
    * `true` = reply anywhere the agent is subscribed, no status channels.
    */
