@@ -1,11 +1,13 @@
 import { FACTS_PREFIX, inFactsFolder, type Facts } from './facts.js';
 import type { FactsOption } from './facts-read.js';
 import { factsOnDisk, FactsKept } from './notes-scope.js';
+import type { StandingWindow } from './fork-strategy.js';
 import type { V1TimelineReadSource } from './timeline-read.js';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { randomUUID } from 'node:crypto';
 import { writableMemoryId, type ReviewMemory } from './okfy.js';
 import type { Sequence, StoredMessage } from '@animalabs/context-manager';
+import { requestOriginOf } from '@animalabs/agent-framework';
 import type { Membrane, MembraneConfig, NormalizedRequest } from '@animalabs/membrane';
 import type { BranchMemory, ProviderRoute, ProviderRouteSpec } from './host-api.js';
 import type { CompileRead, PrivateMainRoundOpener } from './native-review.js';
@@ -261,10 +263,20 @@ function renderPack(dna: string, tag: string, core: string, p: ReviewPrompts): s
   return renderPackDna(dna, p) + '\n' + p.text('corePreamble', { tag }) + '\n\n' + core;
 }
 
+/** The system text of a request as it is handed to the adapter. */
+function systemTextOf(raw: unknown): string {
+  const system = (raw as { system?: unknown } | null | undefined)?.system;
+  const text: unknown = Array.isArray(system) ? system.map(b => b?.type === 'text' ? b.text : '\0').join('') : system;
+  return typeof text === 'string' ? text : '';
+}
+
 /** How the pack opens: the DNA under its heading. A formatted request that does not open so carries no verified DNA. */
 function renderPackDna(dna: string, p: ReviewPrompts): string {
   return p.text('dnaPreamble') + '\n\n' + dna;
 }
+
+/** How an agent of the Host has the memory (BundleMemoryModule.packKindOf): as its owner, as a fork that reads the same pack, or not at all. */
+export type PackKind = 'own' | 'fork' | 'none';
 
 /**
  * Shared state bridge between BundleMemoryModule (gatherContext / ops alerts)
@@ -273,6 +285,8 @@ function renderPackDna(dna: string, p: ReviewPrompts): string {
 export class BundleMemoryCoordinator {
   readonly config: ResolvedBundleMemoryConfig;
   readonly store: BundleStore;
+  /** Whose memory this is, as the module tells it from the framework's registry. */
+  packKindOf: (agentName: string) => PackKind = () => 'own';
   /** Opens a fresh private Review client (bound by the module); used only to reopen after a writer drain. */
   reviewOpener?: () => Promise<ReviewMemory>;
   /** gitPublication: the open store's attempts, and the strategy's settling of them (both bound by the strategy). */
@@ -360,6 +374,7 @@ export class BundleMemoryCoordinator {
   private runtimeHooks: BundleRuntimeHooks = {};
   private stopped = false;
   private willRolloverFn: (() => boolean) | null = null;
+  private standingWindowFn: (() => StandingWindow) | null = null;
   private pausedPackDecisionFn: (() => boolean | null) | null = null;
   private ordinaryRequestFn: ((raw: unknown, normalized?: NormalizedRequest) => void) | null = null;
   private timelineReaderFn: (() => V1TimelineReadSource | null) | null = null;
@@ -802,6 +817,16 @@ export class BundleMemoryCoordinator {
     this.notify('bundle-late-review-route-unavailable', this.agentName, message, { provider: 'agent', code: LATE_BUDGET_UNKNOWN });
   }
 
+  /** The bound strategy's window as it stands, for a fork of the agent (MemoryForkStrategy). */
+  bindStandingWindow(fn: (() => StandingWindow) | null): void {
+    this.standingWindowFn = fn;
+  }
+
+  standingWindow(): StandingWindow {
+    if (!this.standingWindowFn) throw new Error('bundle-memory: a fork needs the running conversation of the agent, and there is none');
+    return this.standingWindowFn();
+  }
+
   bindRolloverPredictor(fn: (() => boolean) | null): void {
     this.willRolloverFn = fn;
   }
@@ -911,13 +936,39 @@ export class BundleMemoryCoordinator {
     return this.gatheredPending === pending;
   }
 
+  /** The active pack for a fork of the agent, or null while there is none that is verified. Raises and settles no notice. */
+  packForFork(): string | null {
+    const dna = this.store.loadVerifiedDna();
+    if (!dna.ok || dna.sha256 !== this.generationDnaSha || !this.activeGeneration || this.activeCore.sha256 !== this.activeGeneration.coreSha256) return null;
+    return renderPack(dna.text, this.activeGeneration.tag, this.activeCore.text, this.reviewPrompts);
+  }
+
+  /**
+   * Every provider request of this Host, just before it goes out. One of the agent this memory belongs to carries the active pack
+   * exactly, or doesn't go. The framework marks whose each request is (`requestOriginOf`): one of another agent, or of a tool beside
+   * the turns, is not this agent's word and passes without the pack, except that a fork goes on under the same verified DNA.
+   * A request that names nobody is held to the agent's own rule.
+   */
+  guardRequest(raw: unknown, normalized?: NormalizedRequest): void {
+    const origin = requestOriginOf(normalized);
+    const kind: PackKind = origin?.kind === 'agent' ? this.packKindOf(origin.agent)
+      // The framework's summaries of the agent's own window, and what a connector asks of the model, are held to it as before.
+      : origin?.kind === 'side' && !origin.by.startsWith('server:') && !(origin.by === 'context' && origin.agent !== undefined && this.packKindOf(origin.agent) === 'own') ? 'none'
+        : 'own';
+    if (kind === 'own') return this.assertProviderPack(raw, normalized);
+    if (kind === 'none') return;
+    const dna = this.store.loadVerifiedDna();
+    if (!dna.ok || !systemTextOf(raw).includes(renderPackDna(dna.text, this.reviewPrompts).trim())) {
+      throw new Error('Verified memory pack missing from the formatted request of a fork');
+    }
+  }
+
   assertProviderPack(raw: unknown, normalized?: NormalizedRequest): void {
-    const system = (raw as {system?: unknown})?.system;
-    const text = Array.isArray(system) ? system.map(b => b?.type === 'text' ? b.text : '\0').join('') : system;
+    const text = systemTextOf(raw);
     const dna = this.refreshAndVerifyDna();
     if (!dna.ok) throw new Error('Verified DNA unavailable');
     const expected = this.pack(); // diagnose an unavailable pack before inspecting the request
-    if (typeof text !== 'string' || !text.trimStart().startsWith(renderPackDna(dna.text, this.reviewPrompts).trim())) {
+    if (!text.trimStart().startsWith(renderPackDna(dna.text, this.reviewPrompts).trim())) {
       if (!this.formattedDnaAlertActive) {
         this.formattedDnaAlertActive = true;
         this.notify('bundle-request-dna-missing', this.agentName, 'Refusing inference: verified DNA missing from formatted request');

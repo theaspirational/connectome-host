@@ -1,5 +1,6 @@
 import type {
   AgentFramework,
+  AgentRecord,
   EventResponse,
   Module,
   ModuleContext,
@@ -11,7 +12,7 @@ import type {
   ToolResult,
 } from '@animalabs/agent-framework';
 import { coverTest } from '@animalabs/agent-framework';
-import type { BundleMemoryCoordinator } from './coordinator.js';
+import type { BundleMemoryCoordinator, PackKind } from './coordinator.js';
 import type { PrivateMainRoundOpener } from './native-review.js';
 import type { ReviewMemory } from './okfy.js';
 import { MemoryToolsModule, type MemoryReads } from './memory-tools.js';
@@ -19,6 +20,15 @@ import { V1_TIMELINE_TOOL_NAME, readV1Timeline } from './timeline-read.js';
 import { V1_HANDOFF_WAKE_EVENT, handoffWakeMessage } from './handoff-wake.js';
 import { CONTEXT_BUDGET_EVENT, CONTEXT_BUDGET_KIND, budgetTooLargeNote } from './own-budget.js';
 import { detectPrivateTailCompactor, type PrivateTailCompactor } from './review-compaction.js';
+
+/** The agents that go on from another one's thoughts, by their kind in the framework's registry; a worker starts on its own. */
+const FORK_KINDS: ReadonlySet<string> = new Set(['task-fork', 'conversation-fork', 'subconscious-fork']);
+
+/** Whether `agentName` has a turn alive. Another agent's turn, a subagent at work for hours, holds up nothing of this one's memory. */
+function turnAlive(status: { activeTurns: number; activeTurnAgents?: readonly string[] }, agentName: string): boolean {
+  return Array.isArray(status.activeTurnAgents) ? status.activeTurnAgents.includes(agentName) : status.activeTurns > 0;
+}
+
 /** The AF companion seam, when this AF has it. */
 function privateMainRoundOpenerOf(fw: AgentFramework, agentName: string): { openPrivateMainRound?: PrivateMainRoundOpener } {
   const open = (fw as Partial<AgentFramework>).openPrivateMainRound;
@@ -76,7 +86,29 @@ export class BundleMemoryModule implements Module {
     private readonly openReview?: () => Promise<ReviewMemory>,
     /** The agent's memory tools (memory-tools.ts), known once the Host has isolated them. */
     private readonly memoryReads?: () => MemoryReads | undefined,
-  ) {}
+    /** The agent this memory belongs to, by its registered name. Without it every caller is taken for that agent. */
+    private readonly owner?: string,
+  ) {
+    coordinator.packKindOf = (agentName) => this.packKindOf(agentName);
+  }
+
+  /**
+   * How `agentName` has the memory. The one it belongs to (`own`) is bound to the coordinator: its conversation is reviewed and its
+   * requests carry this window's pack exactly. A fork of it (`fork`), at any depth, is told the same pack and only reads: it goes on
+   * with the thoughts of an agent that has those rules. Any other agent of the Host (`none`) works by the prompt it was given.
+   */
+  private packKindOf(agentName: string): PackKind {
+    if (this.owner === undefined || agentName === this.owner) return 'own';
+    const seen = new Set<string>();
+    for (let at: string | undefined = agentName; at !== undefined && !seen.has(at);) {
+      seen.add(at);
+      const record: AgentRecord | null = this.framework?.getAgentRecord?.(at) ?? null;
+      if (!record || !FORK_KINDS.has(record.kind)) return 'none';
+      at = record.inherit?.from ?? record.relationships.spawnedBy;
+      if (at === this.owner) return 'fork';
+    }
+    return 'none';
+  }
 
   private bindCoordinator(agentName: string): void {
     const fw = this.framework;
@@ -102,7 +134,7 @@ export class BundleMemoryModule implements Module {
       isTurnActiveOrParked: () => {
         try {
           const status = fw.getHostModeStatus();
-          return status.activeTurns > 0 || status.parkedAdmissions > 0;
+          return turnAlive(status, agentName) || status.parkedAdmissions > 0;
         } catch {
           return true;
         }
@@ -110,7 +142,7 @@ export class BundleMemoryModule implements Module {
       isWakeWaiting: () => {
         try {
           const status = fw.getHostModeStatus();
-          return status.quiesced === true || status.drained !== true || status.gatedRequests > 0;
+          return status.quiesced === true || turnAlive(status, agentName) || status.parkedAdmissions > 0 || status.gatedRequests > 0;
         } catch {
           return true;
         }
@@ -152,7 +184,7 @@ export class BundleMemoryModule implements Module {
           // Only a turn that waits is ever ended. With a turn alive (running, in its hooks or compile, on
           // its way to its start) or parked on admission, nothing is stopped and nothing was tried.
           const status = fw.getHostModeStatus();
-          if (status.activeTurns !== 0 || status.parkedAdmissions !== 0) return false;
+          if (turnAlive(status, agentName) || status.parkedAdmissions !== 0) return false;
           // The turn to end is the one AF keeps in a budget hold, by AF's own account of that hold. Without
           // that account nothing is stopped: `abortInference` also ends a continuation or a retry that
           // waits elsewhere.
@@ -196,7 +228,7 @@ export class BundleMemoryModule implements Module {
       },
       getUsableBudgetTokens: () => {
         try {
-          const agent = fw.getAgent(agentName) ?? fw.getAllAgents?.()?.[0] ?? null;
+          const agent = fw.getAgent(agentName) ?? (this.owner === undefined ? fw.getAllAgents?.()?.[0] : null) ?? null;
           if (!agent) return null;
           const budget = agent.contextBudgetTokens;
           if (typeof budget !== 'number' || !Number.isFinite(budget) || budget <= 0) {
@@ -219,7 +251,7 @@ export class BundleMemoryModule implements Module {
       },
       getConfiguredContextLimitTokens: () => {
         try {
-          const agent = fw.getAgent(agentName) ?? fw.getAllAgents?.()?.[0] ?? null;
+          const agent = fw.getAgent(agentName) ?? (this.owner === undefined ? fw.getAllAgents?.()?.[0] : null) ?? null;
           const budget = agent?.contextBudgetTokens;
           return typeof budget === 'number' && Number.isFinite(budget) && budget > 0 ? budget : null;
         } catch {
@@ -299,6 +331,12 @@ export class BundleMemoryModule implements Module {
     };
   }
 
+  private ownerName(): string {
+    if (this.owner !== undefined) return this.owner;
+    const agents = this.framework?.getAllAgents?.();
+    return agents?.length === 1 && agents[0]?.name ? agents[0].name : 'agent';
+  }
+
   setFramework(framework: AgentFramework): void {
     if (this.framework !== framework) {
       this.endTraces?.();
@@ -319,9 +357,7 @@ export class BundleMemoryModule implements Module {
         console.error('[bundle-memory] the agent has no memory tools:', err);
       });
     }
-    const singleAgent = framework.getAllAgents?.();
-    const resolvedName = singleAgent?.length === 1 && singleAgent[0]?.name ? singleAgent[0].name : 'agent';
-    this.bindCoordinator(resolvedName);
+    this.bindCoordinator(this.ownerName());
   }
 
   async start(ctx: ModuleContext): Promise<void> {
@@ -335,9 +371,7 @@ export class BundleMemoryModule implements Module {
       if (!this.coordinator.config.gitPublication) throw err;
       this.coordinator.recordReconcileDiagnostic('review-client-reopen', err);
     }
-    const singleAgent = this.framework?.getAllAgents?.();
-    const resolvedName = singleAgent?.length === 1 && singleAgent[0]?.name ? singleAgent[0].name : 'agent';
-    this.bindCoordinator(resolvedName);
+    this.bindCoordinator(this.ownerName());
     // Not waited for: the stop it may lift holds Review only, and the resident can speak meanwhile.
     void this.coordinator.releasePublications?.();
   }
@@ -359,10 +393,11 @@ export class BundleMemoryModule implements Module {
 
   private readTimeline(call: ToolCall): ToolResult {
     // The timeline read is the bound strategy's own (coordinator.readTimeline); no argument chooses it.
-    // Only a call the framework names this agent for is answered: it names the caller of every model
-    // call, so one without a name did not come that way.
-    if (call.callerAgentName !== this.coordinator.getAgentName()) {
-      return { success: false, isError: true, error: 'timeline: only the agent this memory belongs to can read its timeline' };
+    // The framework names the caller of every model call, so one without a name did not come that way. A subagent reads the
+    // timeline of the agent it works for, as it reads that one's notes.
+    const caller = call.callerAgentName;
+    if (caller !== this.coordinator.getAgentName() && (caller === undefined || !this.framework?.getAgentRecord?.(caller))) {
+      return { success: false, isError: true, error: 'timeline: only an agent of this Host can read the timeline' };
     }
     try {
       const source = this.coordinator.readTimeline();
@@ -402,6 +437,13 @@ export class BundleMemoryModule implements Module {
   }
 
   async gatherContext(agentName: string): Promise<ModuleContextInjection[]> {
+    const kind = this.packKindOf(agentName);
+    if (kind === 'none') return [];
+    if (kind === 'fork') {
+      // The window's pack as it stands: a fork neither checks the files for the owner nor activates what waits for a new window.
+      const text = this.coordinator.packForFork();
+      return text === null ? [] : [{ namespace: 'bundle-memory', position: 'system', content: [{ type: 'text', text }] }];
+    }
     this.bindCoordinator(agentName);
 
     const dna = this.coordinator.refreshAndVerifyDna(agentName);

@@ -335,6 +335,9 @@ const known = [
   /^messages$/, /^workspace\//, /^mcpl\//,
   /^framework\/(state|dendrite|dendrite\/ended|deferred-writes|inference-log|process-log|tool-result-guard|conversation-router|turn-checkpoints(\/tree)?)$/,
   /^agents\/.+\/(window|context|thinking-binding|autobio:[a-z-]+|kvunified:[a-z-]+|windowed:anchor|compaction:state)$/i,
+  // An ended subagent's own conversation: residentsOf refuses one that was cut off, and so does the module's record.
+  /^subagent\/.+\/(messages|window|context|thinking-binding|autobio:[a-z-]+|kvunified:[a-z-]+)$/i,
+  /^tune-out\/.+\/(stop-stamp|last-looks)$/,
   /^modules\/(about|history|lessons|settings|subagent|subscription-gc|time|toolsets|tui|workspace)\/state$/,
 ];
 
@@ -392,6 +395,9 @@ async function inTheStore(copy: JsStore, recovery: string, configured: string, c
     }
     return [...latest.values()].includes('tuned-out') ? 'holds a tune-out, whose backlog a start can release' : undefined;
   });
+  // A hold on record is refused above. The stamp also names turns that a stop left owed.
+  settled('the record of tuned-out channels', blockers, () => [...states].filter(id => /^tune-out\/.+\/stop-stamp$/.test(id)).map(state)
+    .every(stamp => isEmpty(stamp) || (isRecord(stamp) && stamp.v === 1 && isEmpty(stamp.wakesOwed))) ? undefined : 'may name a turn that was asked for and not begun');
   settled('the record of subagents', blockers, () => {
     const kept = state('modules/subagent/state');
     if (isEmpty(kept) || (isRecord(kept) && kept.agents === undefined)) return undefined;

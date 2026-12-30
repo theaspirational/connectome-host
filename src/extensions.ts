@@ -68,6 +68,8 @@ export interface StrategyFactoryContext {
   model: string;
   /** Resolved IANA time zone for the session. */
   timeZone: string;
+  /** Set where the instance is for a fork of the agent, which goes on from the agent's own window beside it. */
+  fork?: boolean;
 }
 
 /** Must build a new instance for each call: the agent and each fork of it need

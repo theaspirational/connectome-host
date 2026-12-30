@@ -41,6 +41,8 @@ export interface StrategyFactoryContext {
   config: { type?: string | null } & Record<string, unknown>;
   model: string;
   timeZone: string;
+  /** Set where the instance is for a fork of the agent, which goes on from the agent's own window beside it. */
+  fork?: boolean;
 }
 
 export interface ProviderRouteSpec {

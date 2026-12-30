@@ -12,7 +12,7 @@ import { unknownToolResult } from './unknown-tool.js';
 import type { Membrane, NormalizedRequest } from '@animalabs/membrane';
 import { bodyBoundsIn, type BodyShard, type ContextInjection } from '@animalabs/context-manager';
 import type { LessonsModule, Lesson } from './lessons-module.js';
-import { storedInjectionMarkOf } from '@animalabs/agent-framework';
+import { markRequestOrigin, storedInjectionMarkOf } from '@animalabs/agent-framework';
 import {
   RetrievalTraceStore,
   type RetrievalTraceListOptions,
@@ -369,7 +369,7 @@ export class RetrievalModule implements Module {
     trace?.startConceptExtraction(CONCEPT_FLAG_PROMPT, input);
     let response;
     try {
-      response = await this.config.membrane.complete(request);
+      response = await this.config.membrane.complete(markRequestOrigin(request, { kind: 'side', by: 'retrieval' }));
     } catch (error) {
       trace?.recordStageError('conceptExtraction', error);
       throw error;
@@ -465,7 +465,7 @@ export class RetrievalModule implements Module {
     trace?.startRelevance(RELEVANCE_VALIDATION_PROMPT, input);
     let response;
     try {
-      response = await this.config.membrane.complete(request);
+      response = await this.config.membrane.complete(markRequestOrigin(request, { kind: 'side', by: 'retrieval' }));
     } catch (error) {
       trace?.recordStageError('relevance', error);
       throw error;

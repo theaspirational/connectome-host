@@ -9,12 +9,15 @@ import { PUBLICATION_SCRATCH_ENV } from './publication-link.js';
 import { canonical, isolateOrdinaryConnector, maskOrdinaryConnector, type ResolvedOrdinaryConnectors } from './ordinary-connectors.js';
 import { sessionBundlePath, sessionBundles } from './session-bundle.js';
 
-const SAFE_MODULES = new Set(['history', 'notices', 'activity', 'subscriptionGc', 'wake', 'channelMode',
-  // The agent changes its own connectors (each one through admitServer below) and restarts its own host.
-  'mcplAdmin', 'selfRestart',
-  // The person's page over this same agent, with everything that the terminal can do and more. What it does to the conversation
-  // and the settings is the person's own doing; the memory's tools stay as closed to it as to the agent (denyToolsAtDispatch).
-  'webui']);
+/**
+ * The Host's modules that this memory does not go with, and why. Every other one does: what an agent is given beside its memory
+ * is its person's choice. What each does to the conversation is an ordinary call and its result, which a Review reads as any other,
+ * and the memory's own tools stay closed to it (denyToolsAtDispatch).
+ */
+const NOT_BESIDE_MEMORY: Readonly<Record<string, string>> = {
+  setup: 'it is the talk that makes a new agent, and this one is made',
+  selfUpdate: 'what installed this agent updates it, with its memory and the way back; the agent asks its person for an update',
+};
 /** The agent's own connectors and its changes to the operator's, in the Host's working directory. */
 export const AGENT_CONNECTORS_FILE = 'own-connectors.json';
 const STDIO_FIELDS = new Set([
@@ -81,20 +84,31 @@ export function isolateMemoryTools(
   if (recipe.agent.strategy?.type !== 'bundle-memory' || Object.keys(recipe.extensions ?? {}).length !== 1) {
     refuse('requires the bundle-memory strategy and no companion extensions');
   }
+  // How tools are described to the model, by a file of the operator's: no tool, and not tried beside this memory.
   if (recipe.agent.toolPresentation) refuse('agent.toolPresentation is not supported');
   for (const [name, value] of Object.entries(recipe.modules ?? {})) {
-    // Built-in reminders use the agent's own data directory. Do not
-    // authorize alternate state/import paths or an extra MCP server here.
-    if (name === 'heartbeat' && value === true) continue;
-    // Checked below, once the folders it must not reach are known.
-    if (name === 'workspace') continue;
-    if (value !== false && value !== undefined && !SAFE_MODULES.has(name)) refuse('modules.' + name);
+    const why = Object.hasOwn(NOT_BESIDE_MEMORY, name) ? NOT_BESIDE_MEMORY[name] : undefined;
+    if (value !== false && value !== undefined && why !== undefined) refuse(`modules.${name}: ${why}`);
   }
+  const setting = (name: string): Record<string, unknown> => {
+    const value = recipe.modules?.[name];
+    return typeof value === 'object' && value !== null ? value as Record<string, unknown> : {};
+  };
+  // Reminders are kept in the agent's own data directory. Another place could be a file of the memory or of the session store.
+  const elsewhere = ['statePath', 'importFrom'].filter(key => setting('heartbeat')[key] !== undefined);
+  if (elsewhere.length > 0) refuse(`modules.heartbeat.${elsewhere[0]}: reminders are kept in the agent's own data directory`);
+  // The system text of the agent's requests is its memory and nothing else (assertProviderPack).
+  if (recipe.modules?.instructions && setting('instructions').position !== 'afterUser') {
+    refuse('modules.instructions needs "position": "afterUser": the system text of this agent is its memory and nothing else');
+  }
+  // The Host leaves the module out without a word, and the person would think that it is there.
+  if (recipe.modules?.retrieval && !recipe.modules.lessons) refuse('modules.retrieval recalls lessons and needs modules.lessons');
   // On loopback the Host serves the page without a password too: to every program here, the agent's own connectors among them.
   const page: unknown = recipe.modules?.webui;
   if (page && !(typeof page === 'object' && (page as { basicAuth?: unknown }).basicAuth)) refuse('modules.webui needs basicAuth');
-  if (recipe.conversations || recipe.subconscious || (recipe.codeExecution && recipe.codeExecution.enabled !== false)) {
-    refuse('conversations, subconscious readers and codeExecution are incompatible');
+  if (recipe.conversations) {
+    refuse('conversations: a fork of the agent for each channel ends when its channel is quiet, and what is said to it is in no Memory Review: ' +
+      'the memory would never have it. One conversation takes every channel');
   }
   // Each connector beside `memory` must be named by the extension config's
   // ordinaryConnectors opt-in (so a file server cannot add one) and is

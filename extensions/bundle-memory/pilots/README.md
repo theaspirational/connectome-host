@@ -1395,10 +1395,30 @@ not share the process-wide Membrane guard across agents.
 
 The pilot refuses workspace mounts that reach the memory folder, the Host's
 session stores or the private clones of a publication (the default workspace is
-checked too, and `outsideMounts` and `configMount` are refused), code
-execution, subagents/fork readers, conversations,
-extra extensions, connectors not opted in as `ordinaryConnectors` above, and
-other modules outside its small known set. This is an invocation boundary, **not an OS sandbox**. The operator
+checked too, and `outsideMounts` and `configMount` are refused),
+`conversations`, extra extensions, connectors not opted in as
+`ordinaryConnectors` above, `agent.toolPresentation`, and `modules.setup` and
+`modules.selfUpdate`. `modules.instructions` needs `"position": "afterUser"`,
+since the system text of the agent is its memory and nothing else.
+
+Everything else of the Host may stand beside this memory: subagents, readers of
+tuned-out channels (`subconscious`), code execution, lessons and their
+retrieval, fetch, fleet, identity, wake rules and the rest. The Host tells the
+agents apart by what the framework marks on each provider request:
+
+- **The agent this memory belongs to** (`agent.name`) is held to its exact pack
+  as before, and so is a request that names nobody.
+- **A fork of it** (`subagent--fork`, a reader with `reader: "forks"`) goes on
+  under the same pack. It takes no Review, activates nothing and writes nothing.
+  A reader has the window as it stood when it was made (`MemoryForkStrategy`).
+- **A worker** (`subagent--spawn`, the persistent reader) works by the prompt it
+  was given, without the pack.
+
+Forks and workers may search and read the notes and the timeline. Only the
+owner's conversation is reviewed: of a subagent the memory gets what it reports.
+Another agent's turn does not hold up a Review.
+
+This is an invocation boundary, **not an OS sandbox**. The operator
 must control the recipe, overlays, code, launcher, local environment, bundle,
 store, filesystem topology, and processes with OS access to them. Use the
 pinned, unmodified OKFy launcher without a usage journal; do not give other

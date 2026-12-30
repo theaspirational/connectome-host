@@ -80,6 +80,8 @@ export function buildFrameworkStrategy(
   timeZone: string,
   extensions?: ExtensionRegistry,
   agentName?: string,
+  /** For a fork of the agent (a conversation's, a reader's). */
+  fork = false,
 ): ContextStrategy {
   const strategyConfig = recipe.agent.strategy;
   if (strategyConfig) validateBuiltinStrategy(strategyConfig as unknown as Record<string, unknown>);
@@ -98,6 +100,7 @@ export function buildFrameworkStrategy(
       config: (strategyConfig ?? {}) as RecipeStrategy & Record<string, unknown>,
       model,
       timeZone,
+      ...(fork ? { fork } : {}),
     });
   }
   // Validation uses the host's CM, but construction uses AF's re-export.
@@ -189,7 +192,7 @@ export function buildConversationsConfig(
     ...(conv.idleTtlMs !== undefined ? { idleTtlMs: conv.idleTtlMs } : {}),
     ...(conv.closurePrompt !== undefined ? { closurePrompt: conv.closurePrompt } : {}),
     ...(conv.agentPrefix !== undefined ? { agentPrefix: conv.agentPrefix } : {}),
-    strategyFactory: () => buildFrameworkStrategy(recipe, model, timeZone, extensions),
+    strategyFactory: () => buildFrameworkStrategy(recipe, model, timeZone, extensions, undefined, true),
   };
 }
 
@@ -211,7 +214,7 @@ export function buildSubconsciousConfig(
   const sub = recipe.subconscious;
   if (!sub) return undefined;
   if (sub.reader !== 'forks') return sub;
-  return { ...sub, strategyFactory: () => buildFrameworkStrategy(recipe, model, timeZone, extensions) };
+  return { ...sub, strategyFactory: () => buildFrameworkStrategy(recipe, model, timeZone, extensions, undefined, true) };
 }
 
 /**

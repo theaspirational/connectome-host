@@ -31,6 +31,7 @@ import type {
   ToolResult,
   WorkspaceModule,
 } from '@animalabs/agent-framework';
+import { markRequestOrigin } from '@animalabs/agent-framework';
 import type { ContentBlock, Membrane, NormalizedMessage, NormalizedRequest, ToolDefinition as ModelTool } from '@animalabs/membrane';
 import type { RecipeModules } from '../recipe.js';
 import { decodeText, htmlToMarkdown, htmlToPage, isHtmlPath, isHtmlType, looksBinary, looksLikeScriptShell, mediaType, type PageImage } from './fetch-convert.js';
@@ -612,7 +613,7 @@ export class FetchModule implements Module {
         ...(looking ? { tools: [VIEW_IMAGE], toolMode: 'native' as const, assistantParticipant: ANSWERER } : {}),
       };
       try {
-        response = await this.config.membrane.complete(request);
+        response = await this.config.membrane.complete(markRequestOrigin(request, { kind: 'side', by: 'fetch' }));
       } catch {
         // After an image was shown, the image is the likeliest thing its provider wouldn't take.
         const advice = seen.looked.length > 0

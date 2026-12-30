@@ -357,6 +357,7 @@ test('unfinished work inside the store is refused by name', async () => {
     ['deferred writes isn\'t empty', state('framework/deferred-writes', { version: 1, pending: [{}] })],
     ['coalesced pushes may hold', state('mcpl/coalescing', { version: 1, receipts: [], subjects: [{ subject: 'x' }] })],
     ['holds a tune-out', state('mcpl/channel-lifecycle', { kind: 'desired-state', serverId: 's', channelId: 'c', desired: 'tuned-out', tuneOut: {} }, 'append_log')],
+    ['may name a turn that was asked for and not begun', state('tune-out/agent/stop-stamp', { v: 1, at: 1, wakesOwed: { 'zulip:quiet': 1 } })],
     ['lists one that was cut off', state('modules/subagent/state', { agents: { a: { status: 'running' } } })],
     ["the record of subagents isn't one this check can read", state('modules/subagent/state', { agents: 'x' })],
     ['the host mode is quiesced', state('framework/state', { hostMode: { quiesced: true } })],
@@ -370,6 +371,14 @@ test('unfinished work inside the store is refused by name', async () => {
     fs.rmSync(store, { recursive: true });
     fs.cpSync(good, store, { recursive: true });
   }
+  // A subagent that ended, and a tune-out that is over, leave their records and hold nothing back.
+  const helper = await ContextManager.open({ path: store, namespace: 'subagent/spawn-one-1', isolate: true });
+  helper.addMessage('user', say('A task'));
+  helper.addMessage('spawn-one-1', say('Done.'));
+  helper.close();
+  await state('modules/subagent/state', { agents: { one: { status: 'completed' } } })();
+  await state('tune-out/agent/stop-stamp', { v: 1, at: 1 })();
+  await state('tune-out/agent/last-looks', { v: 1 })();
   // A finished tool round is settled.
   await shown(['agent', call], ['user', result], ['agent', say('Sent.')])();
   expect(await reselect()).toContain(NOTICE);

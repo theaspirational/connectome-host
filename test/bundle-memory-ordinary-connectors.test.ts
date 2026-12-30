@@ -628,14 +628,13 @@ describe('bundle-memory ordinary connectors (Zulip and shell opt-in)', () => {
     expect(start.server('good')).not.toHaveProperty('enabledCapabilities');
   });
 
-  test('the agent may change its connectors and restart its host beside this memory, and may have no subagents or fleet', async () => {
+  test('the agent may change its connectors and restart its host beside this memory, and have subagents and a fleet', async () => {
     const withModule = async (module: string) => {
       const recipe = await recipeWith();
       recipe.modules = { ...recipe.modules, [module]: true };
       return () => isolateMemoryTools(recipe, [memory()], bundleDir, storeDir);
     };
-    for (const module of ['mcplAdmin', 'selfRestart']) expect(await withModule(module), module).not.toThrow();
-    for (const module of ['subagents', 'fleet']) expect(await withModule(module), module).toThrow(`modules.${module}`);
+    for (const module of ['mcplAdmin', 'selfRestart', 'subagents', 'fleet']) expect(await withModule(module), module).not.toThrow();
   });
 
   test('a deploy is held to the same as a start, the private clones of the publications too, with nothing saved or connected', async () => {

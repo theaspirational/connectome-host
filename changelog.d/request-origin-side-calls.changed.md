@@ -1,0 +1,2 @@
+- **Recipe extensions:** a strategy factory is told when its instance is for a fork of the agent (`fork: true` in its context). The lesson retrieval and the fetch tool's page questions mark their requests with agent-framework's `markRequestOrigin`, so a request guard can tell them from the agent's own.
+- **Operators:** a session whose `sessions.json` is missing is selected again also where the store holds ended subagents or a tune-out that is over.

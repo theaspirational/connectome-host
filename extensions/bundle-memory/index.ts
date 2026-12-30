@@ -3,6 +3,7 @@ import type { McplServerConfig } from '@animalabs/agent-framework';
 import { refuseRemovedReviewModes, resolveBundleMemoryConfig, retiredLimitsOf } from './types.js';
 import { BundleMemoryCoordinator, resolveLateReviewRoute } from './coordinator.js';
 import { BundleMemoryStrategy } from './strategy.js';
+import { MemoryForkStrategy } from './fork-strategy.js';
 import { BundleMemoryModule } from './module.js';
 import { isolateMemoryTools, offersHistorySearch } from './dispatch.js';
 import { carryRenamedTools } from './agent-tool-names.js';
@@ -158,9 +159,10 @@ export function register(api: ExtensionApi, rawConfig: Record<string, unknown>):
     for (const [kind, homeClass] of memoryReviewHomeClasses()) api.registerNoticeHomeClass(kind, homeClass);
   }
 
-  api.registerRequestGuard((raw, normalized) => coordinator.assertProviderPack(raw, normalized));
+  api.registerRequestGuard((raw, normalized) => coordinator.guardRequest(raw, normalized));
   api.registerRequestGuard(refuseReviewRoundWithoutItsImages);
   api.registerStrategy('bundle-memory', (ctx) => {
+    if (ctx.fork) return new MemoryForkStrategy(coordinator.standingWindow(), coordinator.config.maxMessageTokens);
     // Allow strategy-level overrides (maxMessageTokens)
     // while keeping the shared coordinator from the extension config.
     if (typeof ctx.config.maxMessageTokens === 'number' && ctx.config.maxMessageTokens > 0) {
@@ -204,7 +206,7 @@ export function register(api: ExtensionApi, rawConfig: Record<string, unknown>):
       return openReviewMemory(server, { journal: () => coordinator.publications, scratch: publicationScratchPath(resolved.bundlePath),
         head: () => coordinator.store.gitHead(),
         ledgerBeforeWrite: async () => await coordinator.ledgerBeforeWrite?.() ?? null });
-    }, () => memoryReads && { ...memoryReads, ...(coordinator.facts ? { facts: coordinator.facts } : {}) });
+    }, () => memoryReads && { ...memoryReads, ...(coordinator.facts ? { facts: coordinator.facts } : {}) }, ctx.agentName);
     return module;
   });
   // The operator's Memory Review write-hold workflow (review-hold-routes.ts).

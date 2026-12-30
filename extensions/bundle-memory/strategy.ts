@@ -1,3 +1,4 @@
+import type { StandingWindow } from './fork-strategy.js';
 import { turnDeliveryReceipt } from './delivery-receipt.js';
 import {
   CompressionWithdrawn,
@@ -1472,6 +1473,7 @@ export class BundleMemoryStrategy implements ContextStrategy {
     this.flushV1Timeline();
     this.restoreV1Pressure();
     this.coordinator.bindRolloverPredictor(() => this.willRolloverOnNextSelect());
+    this.coordinator.bindStandingWindow(() => this.standingWindow());
     this.coordinator.bindPausedPackDecision(() => this.v1PausedPackDecision());
     this.coordinator.bindOrdinaryRequestObserver((raw, normalized) => this.v1NoteOrdinaryRequest(raw, normalized));
     this.coordinator.bindTimelineReader(() => this.v1TimelineSource());
@@ -1522,6 +1524,7 @@ export class BundleMemoryStrategy implements ContextStrategy {
     this.store = null;
     this.lastStrategyCtx = null;
     this.coordinator.bindRolloverPredictor(null);
+    this.coordinator.bindStandingWindow(null);
     this.coordinator.bindPausedPackDecision(null);
     this.coordinator.bindOrdinaryRequestObserver(null);
     this.coordinator.bindTimelineReader(null);
@@ -9118,7 +9121,7 @@ export class BundleMemoryStrategy implements ContextStrategy {
     budget: TokenBudget,
     opts?: Parameters<ContextStrategy['select']>[3],
   ): ContextEntry[] {
-    const entries = this.withStartNote(store, this.v1WithHandoff(this.v1WithSkipNote(store, this.selectEntries(store, log, budget, opts))));
+    const entries = this.opened(store, this.selectEntries(store, log, budget, opts));
     // A native Review assembly's dry run: note what this select read, as the
     // compile will carry it before thinking binding (CompileRead). Digests
     // only; a row that can't be digested is left out, so it proves nothing.
@@ -9140,6 +9143,11 @@ export class BundleMemoryStrategy implements ContextStrategy {
     // own windowed strategy leaves it.
     if (opts?.dryRun === true && !assembly) return entries;
     return this.withCacheMarkers(entries, assembly === null);
+  }
+
+  /** The window's rows with the notes that open it. */
+  private opened(store: MessageStoreView, entries: ContextEntry[]): ContextEntry[] {
+    return this.withStartNote(store, this.v1WithHandoff(this.v1WithSkipNote(store, entries)));
   }
 
   /**
@@ -9443,6 +9451,12 @@ export class BundleMemoryStrategy implements ContextStrategy {
       participant: msg.participant,
       content: msg.content,
     }));
+  }
+
+  private standingWindow(): StandingWindow {
+    const store = this.lastStrategyCtx!.messageStore;
+    const rows = this.toEntries(store.getAll().filter((m) => m.sequence >= this.state.anchor));
+    return { anchor: this.state.anchor, opening: this.opened(store, rows).slice(0, -rows.length || undefined) };
   }
 
   /** gitPublication: no conversation is begun over a bundle an earlier one published to. */

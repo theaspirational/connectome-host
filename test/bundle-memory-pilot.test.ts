@@ -764,16 +764,13 @@ describe('Bundle Memory Pilot — Connectome-host worktree slice', () => {
     expect(() => isolateMemoryTools({ ...recipe, modules: { ...recipe.modules, heartbeat: { statePath: bundleDir } } },
       servers, bundleDir, storeDir)).toThrow(/pilot configuration/);
     // The agent's own connectors pass through admitServer, and a restart of its own host is its to ask for.
-    for (const key of ['mcplAdmin', 'selfRestart']) {
+    for (const key of ['mcplAdmin', 'selfRestart', 'subagents', 'fleet']) {
       expect(() => isolateMemoryTools({ ...recipe, modules: { ...recipe.modules, [key]: true } }, servers, bundleDir, storeDir)).not.toThrow();
     }
-    for (const key of ['subagents', 'fleet']) {
-      expect(() => isolateMemoryTools({ ...recipe, modules: { ...recipe.modules, [key]: true } },
-        servers, bundleDir, storeDir)).toThrow(/pilot configuration/);
+    for (const options of [{ codeExecution: { enabled:true } }, { subconscious:{ reader:'persistent' as const, enabled:true, systemPrompt:'synthetic' } }]) {
+      expect(() => isolateMemoryTools({ ...recipe, ...options }, servers, bundleDir, storeDir)).not.toThrow();
     }
-    for (const options of [{ codeExecution: { enabled:true } }, { conversations:{} }, { subconscious:{ reader:'persistent' as const, enabled:true, systemPrompt:'synthetic' } }]) {
-      expect(() => isolateMemoryTools({ ...recipe, ...options }, servers, bundleDir, storeDir)).toThrow(/pilot configuration/);
-    }
+    expect(() => isolateMemoryTools({ ...recipe, conversations:{} }, servers, bundleDir, storeDir)).toThrow(/pilot configuration: conversations/);
     expect(() => isolateMemoryTools(recipe, servers, bundleDir, join(bundleDir, 'state'))).toThrow(/must not overlap/);
     // Boot actual Host with a second connector from the agent overlay, not just a raw recipe check: the alias, which
     // names the memory, must not even be launched, and the start goes on without it, saying why. The recipe doesn't let

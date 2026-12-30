@@ -13731,7 +13731,7 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
       expect(own.success).toBe(true);
       expect(listed(own.data as string)).toEqual([0, 1]);
       const other = await module.handleToolCall({ id: 'x-2', name: 'timeline', input: whole, callerAgentName: 'someone-else' } as never);
-      expect(other).toEqual({ success: false, isError: true, error: 'timeline: only the agent this memory belongs to can read its timeline' });
+      expect(other).toEqual({ success: false, isError: true, error: 'timeline: only an agent of this Host can read the timeline' });
       // A call the framework named nobody for did not come from the agent's model call.
       const unnamed = await module.handleToolCall({ id: 'x-5', name: 'timeline', input: whole } as never);
       expect(unnamed).toEqual(other);
