@@ -164,8 +164,8 @@ clear (`hard-down`, agent refusals), on the agent's next completed inference; an
 and resolved at post time: a notice whose chat server is itself down is parked
 on the episode and delivered if the server comes back while the outage is
 still on, else dropped. A channel that was told keeps its recovery line when a
-repeat of the notice fails during the outage. The publish path carries no topic, so on Zulip a
-notice lands in the stream's default topic. One chronicle marker per episode
+repeat of the notice fails during the outage. The publish path carries no
+topic, so on Zulip a notice lands in the stream's default topic. One chronicle marker per episode
 tells the agent, on recovery, that the host spoke in its channel.
 
 ### Behind an inference gateway

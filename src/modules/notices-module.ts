@@ -711,6 +711,9 @@ export class NoticesModule implements Module {
     if (!r.ok) ep.notified.delete(channelId);
     if (r.reflush) this.reflush(ep, channelId);
     if (!r.ok) return;
+    // This notice gets a recovery line of its own.
+    const owed = this.owedLines.get(channelId);
+    if (owed) this.owedLines.set(channelId, owed.filter((l) => !l.repeatFailed));
     const live = this.agentEpisode();
     if (live === ep && episodeTier(ep) === 'reply') { ep.told.add(channelId); return; }
     ep.notified.delete(channelId);
@@ -764,7 +767,12 @@ export class NoticesModule implements Module {
       for (let i = 0; i < lines.length; i++) {
         const line = lines[i]!;
         if (this.absorbIfOvertaken(channelId, line)) continue;
-        const r = await this.post(channelId, line.text, undefined, { track: false, owe: false, ...(line.repeatFailed ? { recheck: line } : {}) });
+        if (line.repeatFailed) {
+          // Not awaited: it must not hold up the notices parked behind it.
+          void this.post(channelId, line.text, undefined, { track: false, owe: line, recheck: line });
+          continue;
+        }
+        const r = await this.post(channelId, line.text, undefined, { track: false, owe: false });
         if (r.ok) continue;
         const meanwhile = this.owedLines.get(channelId) ?? [];
         this.owedLines.set(channelId, [...lines.slice(i), ...meanwhile].slice(-OWED_LINES_CAP));

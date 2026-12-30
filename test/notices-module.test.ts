@@ -370,6 +370,38 @@ describe('reactive replies', () => {
     expect(h.posts.map((p) => p.text).slice(1)).toEqual([replyNoticeText('clerk', { kind: 'hard-down' }), replyClearText('clerk')]);
   });
 
+  test('a recovery line owed after a failed repeat, slow to go out, holds up no notice parked elsewhere', async () => {
+    const h = await owedAfterFailedRepeat();
+    h.broken.add('discord');
+    h.alert('hard-down', 'failing');
+    await h.incoming('discord:g:c');
+    h.emit({ type: 'inference:completed', agentName: 'clerk' });
+    const release = h.hold('zulip:dev');
+    h.back();
+    await h.settle();
+    h.broken.add('discord');
+    h.alert('hard-down', 'failing');
+    await h.incoming('discord:g:c');
+    h.broken.clear();
+    h.emit({ type: 'mcpl:server-reconnected', serverId: 'discord', attempts: 1 });
+    await h.settle();
+    expect(h.posts.slice(1)).toEqual([{ channelId: 'discord:g:c', text: replyNoticeText('clerk', { kind: 'hard-down' }), agentName: 'clerk' }]);
+    release();
+    await h.settle();
+    expect(h.posts.at(-1)).toMatchObject({ channelId: 'zulip:dev', text: replyClearText('clerk') });
+  });
+
+  test('a recovery line owed after a failed repeat is not sent on top of the one for a later notice', async () => {
+    const h = await owedAfterFailedRepeat();
+    h.broken.clear();
+    h.alert('hard-down', 'failing');
+    await h.incoming('zulip:dev');
+    h.emit({ type: 'inference:completed', agentName: 'clerk' });
+    h.back();
+    await h.settle();
+    expect(h.posts.map((p) => p.text).slice(1)).toEqual([replyNoticeText('clerk', { kind: 'hard-down' }), replyClearText('clerk')]);
+  });
+
   for (const sent of ['at the recovery', 'on a reconnect'] as const) {
     test(`a recovery line sent ${sent} after a failed repeat, and refused until a new outage is on, is not sent again`, async () => {
       const h = await owedAfterFailedRepeat();
