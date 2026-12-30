@@ -158,7 +158,7 @@ A person who checks out another Git branch by hand moves the memory of the conve
 Where the folder was put back from a copy without the branch, the point is worked out again from what is there.
 Branches of the conversation from before this version go on from the memory they had together at the update.
 
-A backup that pushes only `main` has none of the other memories. `git branch` in the folder shows them.
+A backup has to push the `memory-` branches beside `main`; the schedule of `kitchen remote` does from rc.8 on. `git branch` in the folder shows them.
 
 ## Owner edit of DNA or core (explicit adoption)
 
