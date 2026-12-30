@@ -87,7 +87,7 @@ const DETAILS = [
   'update-count', 'path-outside-scope', 'duplicate-path', 'duplicate-body', 'core-embeds-dna', 'create-target-exists', 'note-too-large',
   // idle splits of oversized pages (note-split.ts)
   'split-missing', 'split-unsafe', 'split-unsupported',
-  'patch-refused', 'continuation-page', 'note-unlinked', 'frontmatter-date', 'timeline-reserved', 'create-base-not-absent',
+  'patch-refused', 'continuation-page', 'note-unlinked', 'frontmatter-date', 'facts-page', 'timeline-reserved', 'create-base-not-absent',
   // idle folds (v1IdleReview.fold)
   'fold-unavailable', 'fold-unread', 'fold-folded', 'fold-unlinked',
   // the Host's own timeline page, admitted before the plan's first write (v1TimelineFiles)

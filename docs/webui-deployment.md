@@ -95,10 +95,13 @@ your gitignored `.env` rather than committed to the recipe.
 The module accepts three credentials:
 
 - **Basic-Auth** (`basicAuth`) — full access to every route and to `/ws`.
-- **Password sign-in cookie** — a top-level visit to `/auth/basic` raises the
-  browser's Basic prompt and, on success, sets a 12-hour full-access session
-  cookie. The SPA's "sign in with password" link uses it, because Chrome does
-  not send cached Basic credentials on WebSocket upgrades.
+- **Password sign-in cookie** — the page itself, opened with the password,
+  brings a 12-hour full-access session cookie, because not every browser sends
+  the password with a WebSocket upgrade. A top-level visit to `/auth/basic`
+  raises the browser's Basic prompt and sets the same cookie; the SPA's "sign
+  in with password" link uses it where the page is served without a password.
+  The cookie is named after the port, so that agents on one computer keep
+  their sign-ins apart.
 - **Observer device keys** — Ed25519 grants in `$OBSERVERS_FILE` (default
   `DATA_DIR/observers.json`, hot-reloaded; the agent edits it with its
   `observers--get/grant/revoke` tools, in its built-in `settings` toolset, or

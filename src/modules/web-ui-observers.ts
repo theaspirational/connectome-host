@@ -450,11 +450,20 @@ function narrow(s: { scopes: Set<ObserverScope> }, live: Set<ObserverScope> | nu
   return true;
 }
 
+/** The name of the password sign-in's cookie. Browsers share cookies between the ports of one host, and each agent has its own. */
+export function signInCookieName(req: Request): string {
+  return `fkm_full_${/:(\d+)$/.exec(req.headers.get('host') ?? '')?.[1] ?? '80'}`;
+}
+
+/** The session of the password sign-in, or else the observer's. */
 export function sessionTokenFromRequest(req: Request): string | null {
   const cookie = req.headers.get('cookie');
   if (!cookie) return null;
-  const m = /(?:^|;\s*)fkm_obs=([a-f0-9]{64})/.exec(cookie);
-  return m ? m[1]! : null;
+  for (const name of [signInCookieName(req), 'fkm_obs']) {
+    const m = new RegExp(`(?:^|;\\s*)${name}=([a-f0-9]{64})`).exec(cookie);
+    if (m) return m[1]!;
+  }
+  return null;
 }
 
 import { AGENT_TREE_SCOPES, type CallLedgerSnapshot, type StreamEndedMessage, type WebUiServerMessage, type WelcomeMessage, type WelcomeMessageEntry } from '../web/protocol.js';

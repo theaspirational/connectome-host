@@ -51,6 +51,7 @@ export function createWireClient(opts: WireOptions = {}): WireClient {
 
   let socket: WebSocket | null = null;
   let ackedThisSocket = false;
+  let opened = false;
   let stopped = false;
   let delay = initialDelay;
   let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
@@ -73,9 +74,11 @@ export function createWireClient(opts: WireOptions = {}): WireClient {
     setStatus(socket ? 'reconnecting' : 'connecting');
     socket = new WebSocket(url);
     ackedThisSocket = false;
+    opened = false;
     setFullAuthority(false);
 
     socket.addEventListener('open', () => {
+      opened = true;
       delay = initialDelay;
       setStatus('open');
     });
@@ -124,7 +127,13 @@ export function createWireClient(opts: WireOptions = {}): WireClient {
         return;
       }
       setStatus('reconnecting');
-      reconnectTimer = setTimeout(connect, delay);
+      const refused = !opened;
+      reconnectTimer = setTimeout(() => {
+        // A host that started anew knows no session of before, and Safari sends no password with an upgrade: the
+        // page asked for once more brings a new session.
+        if (refused && !opts.url) void fetch('/', { cache: 'no-store' }).then(() => undefined, () => undefined).then(connect);
+        else connect();
+      }, delay);
       delay = Math.min(delay * 2, maxDelay);
     });
 

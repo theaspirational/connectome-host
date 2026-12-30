@@ -123,6 +123,7 @@ import {
   ObserverSessions,
   closeConnectionsWithoutGrant,
   sessionTokenFromRequest,
+  signInCookieName,
   clientHolds,
   frameScopes,
   filterEntryForScopes,
@@ -1129,14 +1130,7 @@ export class WebUiModule implements Module {
       basicOk || (sessionScopes?.has(scope) ?? false);
     if (url.pathname === '/auth/basic') {
       if (basicOk) {
-        const token = sharedServer!.observerSessions.mint(new Set(), { full: true });
-        return new Response(null, {
-          status: 302,
-          headers: {
-            location: '/',
-            'set-cookie': `fkm_obs=${token}; Path=/; HttpOnly; SameSite=Lax; Max-Age=${12 * 3600}`,
-          },
-        });
+        return new Response(null, { status: 302, headers: { location: '/', 'set-cookie': this.signInCookie(req) } });
       }
       return this.unauthorized();
     }
@@ -1285,6 +1279,10 @@ export class WebUiModule implements Module {
     // where it expects a module script.
     const requested = url.pathname === '/' ? '/index.html' : url.pathname;
     const page = await this.serveStatic(requested, { spaFallback: !url.pathname.startsWith('/assets/') });
+    // Not every browser sends the password it was given with a WebSocket's upgrade (Safari doesn't), so the page brings the session along.
+    if (this.config.basicAuth && !session?.full && this.checkAuth(req) && page.headers.get('content-type')?.startsWith('text/html')) {
+      page.headers.append('set-cookie', this.signInCookie(req));
+    }
     // An observer's page isn't given the extensions' scripts: it would be refused each one, and asked for a password.
     const scripts = basicOk ? [...sharedServer!.extensionRoutes?.keys() ?? []].filter((path) => path.startsWith('scripts/')) : [];
     if (scripts.length === 0 || !page.headers.get('content-type')?.startsWith('text/html')) return page;
@@ -3330,6 +3328,12 @@ export class WebUiModule implements Module {
     } catch {
     }
     return false;
+  }
+
+  /** A full session of 12 hours, as the cookie that carries it. */
+  private signInCookie(req: Request): string {
+    const token = sharedServer!.observerSessions.mint(new Set(), { full: true });
+    return `${signInCookieName(req)}=${token}; Path=/; HttpOnly; SameSite=Lax; Max-Age=${12 * 3600}`;
   }
 
   private checkAuth(req: Request): boolean {

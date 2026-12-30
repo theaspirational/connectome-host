@@ -1264,13 +1264,29 @@ describe('WebUiModule observer flow (e2e)', () => {
     ws.close();
   }, 25_000);
 
+  test('the page opened with the password brings the session that the WS upgrade then has, once; nothing else does', async () => {
+    const page = await fetch(`${base()}/`, { headers: { authorization: BASIC } });
+    const cookie = (page.headers.get('set-cookie') ?? '').split(';', 1)[0]!;
+    expect([page.status, cookie.startsWith(`fkm_full_${port}=`), page.headers.get('set-cookie')!.includes('HttpOnly')]).toEqual([200, true, true]);
+    const opens = (headers: Record<string, string>) => new Promise<boolean>((done) => {
+      const ws = new WebSocket(`ws://127.0.0.1:${port}/ws`, { headers } as never);
+      ws.addEventListener('message', (ev) => { done(!String((ev as MessageEvent).data).includes('observer-auth-required')); ws.close(); });
+      ws.addEventListener('close', () => done(false));
+      setTimeout(() => { done(true); ws.close(); }, 1500);
+    });
+    expect([await opens({ cookie }), await opens({ cookie: cookie.replace(`_${port}`, `_${port + 1}`) })]).toEqual([true, false]);
+    for (const [path, headers] of [['/', { authorization: BASIC, cookie }], ['/', {}], ['/healthz', { authorization: BASIC }], ['/', { authorization: `Basic ${btoa('admin:wrong')}` }]] as const) {
+      expect([path, (await fetch(`${base()}${path}`, { headers: headers as Record<string, string> })).headers.get('set-cookie')]).toEqual([path, null]);
+    }
+  });
+
   test('password sign-in mints a full-session cookie the WS upgrade honors', async () => {
     const res = await fetch(`${base()}/auth/basic`, { headers: { authorization: BASIC }, redirect: 'manual' });
     expect(res.status).toBe(302);
-    const m = /fkm_obs=([a-f0-9]{64})/.exec(res.headers.get('set-cookie') ?? '');
+    const m = /fkm_full_\d+=([a-f0-9]{64})/.exec(res.headers.get('set-cookie') ?? '');
     expect(m).not.toBeNull();
 
-    const ws = new WebSocket(`ws://127.0.0.1:${port}/ws`, { headers: { cookie: `fkm_obs=${m![1]}` } } as never);
+    const ws = new WebSocket(`ws://127.0.0.1:${port}/ws`, { headers: { cookie: `fkm_full_${port}=${m![1]}` } } as never);
     const firstFrame = await Promise.race([
       new Promise<string>((r) => ws.addEventListener('message', (ev) => r(String((ev as MessageEvent).data)))),
       new Promise<string>((r) => setTimeout(() => r('SILENCE'), 1500)),
