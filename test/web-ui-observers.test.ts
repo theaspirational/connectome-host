@@ -1277,7 +1277,13 @@ describe('WebUiModule observer flow (e2e)', () => {
       setTimeout(() => end(ws.readyState === WebSocket.OPEN), 1000);
     });
     expect([await full(`?ticket=${ticket}`), await full(`?ticket=${ticket}`), await full(`?ticket=${'0'.repeat(64)}`), await full('?ticket=')]).toEqual([true, false, false, false]);
-    // With grants in the file the page may be an observer's, whose browser is not to raise a password prompt.
+    // Spent also by a socket that brought the password.
+    const second = await (await ask({ authorization: BASIC })).text();
+    const both = new WebSocket(`ws://127.0.0.1:${port}/ws?ticket=${second}`, { headers: { authorization: BASIC } } as never);
+    await new Promise((done) => { both.addEventListener('open', done); });
+    both.close();
+    expect(await full(`?ticket=${second}`)).toBe(false);
+    // The page asks again and again: no browser is to raise its password prompt for that.
     for (const headers of [{}, { authorization: `Basic ${btoa('admin:wrong')}` }] as Array<Record<string, string>>) {
       const refused = await ask(headers);
       expect([refused.status, refused.headers.get('www-authenticate')]).toEqual([401, null]);

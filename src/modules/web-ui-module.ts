@@ -1122,7 +1122,8 @@ export class WebUiModule implements Module {
       // Full authority: basic auth, or the full session cookie /auth/basic
       // mints.
       const wsSession = sharedServer!.observerSessions.lookup(sessionTokenFromRequest(req));
-      const basicOk = this.checkAuth(req) || (wsSession?.full ?? false) || takeTicket(url.searchParams.get('ticket'));
+      // The ticket first: it is spent also where the password came along.
+      const basicOk = takeTicket(url.searchParams.get('ticket')) || this.checkAuth(req) || (wsSession?.full ?? false);
       if (!basicOk && !observersActive) return this.unauthorized();
       const id = sharedServer!.nextClientId++;
       const ok = server.upgrade(req, {
@@ -1160,8 +1161,8 @@ export class WebUiModule implements Module {
     // an answer that only this origin can read, where a cookie would go to every port of the computer.
     if (url.pathname === '/auth/ticket') {
       if (basicOk) return new Response(issueTicket(), { headers: { 'cache-control': 'no-store', 'content-type': 'text/plain' } });
-      // An observer's page has no password, and is not to ask for one.
-      return observersActive ? new Response('Unauthorized', { status: 401, headers: { 'cache-control': 'no-store' } }) : this.unauthorized(true);
+      // No challenge: the page asks again and again, and the browser would raise its password prompt each time.
+      return new Response('Unauthorized', { status: 401, headers: { 'cache-control': 'no-store' } });
     }
     if (extension) return basicOk ? this.serveExtension(req, url) : this.unauthorized();
     const isStatic = !url.pathname.startsWith('/debug/')
