@@ -5379,9 +5379,9 @@ async function runReadBeforeWriteReview(params: {
       }
       if (ofFacts && !refusedForItsText(ofFacts) && (factsAgain || standing)) {
         // Nothing against the rows: the Host makes the pages again from what is there now, then without the page that does not hold
-        // still, and after some of these beside every page there is.
+        // still, and after some of these beside every page there is. A row that is to go needs its page, so then one by one.
         if (!factsAgain) leaveFacts.add(ofFacts.conceptId);
-        if (leaveFacts.size >= MAX_FACTS_LEFT) for (const { id } of coordinator.diskFacts().pages) leaveFacts.add(id);
+        if (leaveFacts.size >= MAX_FACTS_LEFT && !step.given!.facts.some(({ remove }) => remove)) for (const { id } of coordinator.diskFacts().pages) if (id !== FACTS_NAMES_PAGE) leaveFacts.add(id);
         factsAgain = false;
         continue;
       }

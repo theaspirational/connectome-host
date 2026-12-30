@@ -131,7 +131,7 @@ export function register(api: ExtensionApi, rawConfig: Record<string, unknown>):
       folder: memory => sessionBundlePath(recipeBundle.bundlePath, memory),
       make: id => makeSessionBundle(recipeBundle.bundlePath, coordinator.store, id),
       madeFor: id => sessionBundles(recipeBundle.bundlePath).find(name => name.endsWith(`-${id}`)),
-      refusal: memory => sessionBundleRefusal(sessionBundlePath(recipeBundle.bundlePath, memory), coordinator.store),
+      refusal: memory => sessionBundleRefusal(sessionBundlePath(recipeBundle.bundlePath, memory), coordinator.store, resolved.facts === true),
     });
   }
   // Review budget/exposure, pass-failure and episode notices reach the Web UI's clients as fixed text, figures and codes only.
