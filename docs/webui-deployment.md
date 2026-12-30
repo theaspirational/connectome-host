@@ -95,13 +95,12 @@ your gitignored `.env` rather than committed to the recipe.
 The module accepts three credentials:
 
 - **Basic-Auth** (`basicAuth`) — full access to every route and to `/ws`.
-- **Password sign-in cookie** — the page itself, opened with the password,
-  brings a 12-hour full-access session cookie, because not every browser sends
-  the password with a WebSocket upgrade. A top-level visit to `/auth/basic`
-  raises the browser's Basic prompt and sets the same cookie; the SPA's "sign
-  in with password" link uses it where the page is served without a password.
-  The cookie is named after the port, so that agents on one computer keep
-  their sign-ins apart.
+  Not every browser sends the password with a WebSocket upgrade, so before
+  each socket the page asks `/auth/ticket`, which gives whoever has full
+  access a ticket for one socket within 30 seconds (`/ws?ticket=…`).
+- **Password sign-in cookie** — a top-level visit to `/auth/basic` raises the
+  browser's Basic prompt and, on success, sets a 12-hour full-access session
+  cookie. The SPA's "sign in with password" link uses it.
 - **Observer device keys** — Ed25519 grants in `$OBSERVERS_FILE` (default
   `DATA_DIR/observers.json`, hot-reloaded; the agent edits it with its
   `observers--get/grant/revoke` tools, in its built-in `settings` toolset, or
@@ -268,6 +267,7 @@ travel over the WebSocket.
 | `/`, `/assets/…` | the SPA (other unknown paths fall back to `index.html`; missing assets 404) |
 | `/ws` | the WebSocket (Origin-checked) |
 | `/auth/basic` | password sign-in (above) |
+| `/auth/ticket` | a ticket for one WebSocket (above) |
 | `/healthz` | health JSON: gate state, queued work, per-agent status and last inference (with each agent's provider waits), and `sessionId`, the session the snapshot was read in, which the Web UI's provider-wait Release button sends so the host refuses it once another session is open. A `?scope=<child>` answer is the child's health without `sessionId`, and the Release button is offered only from this host's own snapshot |
 | `/quota` | subscription quota windows (`{"subscription": false}` on API keys) |
 | `/media/<messageId>/<block>[?agent=]` | one inline transcript image |

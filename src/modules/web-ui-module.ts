@@ -29,7 +29,7 @@ import { existsSync } from 'node:fs';
 import { readFile, stat } from 'node:fs/promises';
 import { join, resolve, normalize, dirname, sep as pathSep } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { createHash, timingSafeEqual } from 'node:crypto';
+import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
 import { lookup } from 'node:dns/promises';
 import { isIP } from 'node:net';
 import type { Recipe } from '../recipe.js';
@@ -123,7 +123,6 @@ import {
   ObserverSessions,
   closeConnectionsWithoutGrant,
   sessionTokenFromRequest,
-  signInCookieName,
   clientHolds,
   frameScopes,
   filterEntryForScopes,
@@ -455,6 +454,8 @@ interface SharedServerState {
   nextClientId: number;
   observers: ObserverRegistry | null;
   observerSessions: ObserverSessions;
+  /** Tickets of /auth/ticket that no socket has used yet, and until when each is good. */
+  tickets: Map<string, number>;
   latestUsage: TokenUsage;
   parentUsage: TokenUsage;
   childUsage: Map<string, TokenUsage>;
@@ -475,6 +476,19 @@ interface SharedServerState {
 }
 
 let sharedServer: SharedServerState | null = null;
+
+/** Good for one socket, within half a minute. */
+function issueTicket(): string {
+  const now = Date.now(), { tickets } = sharedServer!, ticket = randomBytes(32).toString('hex');
+  for (const [each, until] of tickets) if (until < now) tickets.delete(each);
+  tickets.set(ticket, now + 30_000);
+  return ticket;
+}
+function takeTicket(ticket: string | null): boolean {
+  if (ticket === null) return false;
+  const until = sharedServer!.tickets.get(ticket);
+  return sharedServer!.tickets.delete(ticket) && until! >= Date.now();
+}
 /** A server that could not listen yet: the next try, and the app it gets once it listens. */
 let waiting: { timer: ReturnType<typeof setTimeout>; app: WebUiAppRef | null; said: string } | null = null;
 
@@ -558,6 +572,7 @@ export class WebUiModule implements Module {
       nextClientId: 1,
       observers: this.config.observersPath ? new ObserverRegistry(this.config.observersPath, this.observerPollMs) : null,
       observerSessions: new ObserverSessions(),
+      tickets: new Map(),
       latestUsage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
       parentUsage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
       childUsage: new Map(),
@@ -1107,7 +1122,7 @@ export class WebUiModule implements Module {
       // Full authority: basic auth, or the full session cookie /auth/basic
       // mints.
       const wsSession = sharedServer!.observerSessions.lookup(sessionTokenFromRequest(req));
-      const basicOk = this.checkAuth(req) || (wsSession?.full ?? false);
+      const basicOk = this.checkAuth(req) || (wsSession?.full ?? false) || takeTicket(url.searchParams.get('ticket'));
       if (!basicOk && !observersActive) return this.unauthorized();
       const id = sharedServer!.nextClientId++;
       const ok = server.upgrade(req, {
@@ -1130,9 +1145,23 @@ export class WebUiModule implements Module {
       basicOk || (sessionScopes?.has(scope) ?? false);
     if (url.pathname === '/auth/basic') {
       if (basicOk) {
-        return new Response(null, { status: 302, headers: { location: '/', 'set-cookie': this.signInCookie(req) } });
+        const token = sharedServer!.observerSessions.mint(new Set(), { full: true });
+        return new Response(null, {
+          status: 302,
+          headers: {
+            location: '/',
+            'set-cookie': `fkm_obs=${token}; Path=/; HttpOnly; SameSite=Lax; Max-Age=${12 * 3600}`,
+          },
+        });
       }
       return this.unauthorized();
+    }
+    // The page asks for a ticket before each socket: not every browser sends the password with an upgrade (Safari doesn't). It is in
+    // an answer that only this origin can read, where a cookie would go to every port of the computer.
+    if (url.pathname === '/auth/ticket') {
+      if (basicOk) return new Response(issueTicket(), { headers: { 'cache-control': 'no-store', 'content-type': 'text/plain' } });
+      // An observer's page has no password, and is not to ask for one.
+      return observersActive ? new Response('Unauthorized', { status: 401, headers: { 'cache-control': 'no-store' } }) : this.unauthorized(true);
     }
     if (extension) return basicOk ? this.serveExtension(req, url) : this.unauthorized();
     const isStatic = !url.pathname.startsWith('/debug/')
@@ -1279,10 +1308,6 @@ export class WebUiModule implements Module {
     // where it expects a module script.
     const requested = url.pathname === '/' ? '/index.html' : url.pathname;
     const page = await this.serveStatic(requested, { spaFallback: !url.pathname.startsWith('/assets/') });
-    // Not every browser sends the password it was given with a WebSocket's upgrade (Safari doesn't), so the page brings the session along.
-    if (this.config.basicAuth && !session?.full && this.checkAuth(req) && page.headers.get('content-type')?.startsWith('text/html')) {
-      page.headers.append('set-cookie', this.signInCookie(req));
-    }
     // An observer's page isn't given the extensions' scripts: it would be refused each one, and asked for a password.
     const scripts = basicOk ? [...sharedServer!.extensionRoutes?.keys() ?? []].filter((path) => path.startsWith('scripts/')) : [];
     if (scripts.length === 0 || !page.headers.get('content-type')?.startsWith('text/html')) return page;
@@ -3328,12 +3353,6 @@ export class WebUiModule implements Module {
     } catch {
     }
     return false;
-  }
-
-  /** A full session of 12 hours, as the cookie that carries it. */
-  private signInCookie(req: Request): string {
-    const token = sharedServer!.observerSessions.mint(new Set(), { full: true });
-    return `${signInCookieName(req)}=${token}; Path=/; HttpOnly; SameSite=Lax; Max-Age=${12 * 3600}`;
   }
 
   private checkAuth(req: Request): boolean {

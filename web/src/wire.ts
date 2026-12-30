@@ -51,7 +51,6 @@ export function createWireClient(opts: WireOptions = {}): WireClient {
 
   let socket: WebSocket | null = null;
   let ackedThisSocket = false;
-  let opened = false;
   let stopped = false;
   let delay = initialDelay;
   let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
@@ -72,13 +71,18 @@ export function createWireClient(opts: WireOptions = {}): WireClient {
   function connect(): void {
     if (stopped) return;
     setStatus(socket ? 'reconnecting' : 'connecting');
-    socket = new WebSocket(url);
+    if (opts.url) open(url);
+    // Not every browser sends the page's password with a socket's upgrade, so the page brings a ticket for it. Without one
+    // the socket still says why: the page of an observer, or a host that is not there.
+    else void ticket().then((good) => { if (!stopped) open(good ? `${url}?ticket=${good}` : url); });
+  }
+
+  function open(address: string): void {
+    socket = new WebSocket(address);
     ackedThisSocket = false;
-    opened = false;
     setFullAuthority(false);
 
     socket.addEventListener('open', () => {
-      opened = true;
       delay = initialDelay;
       setStatus('open');
     });
@@ -127,13 +131,7 @@ export function createWireClient(opts: WireOptions = {}): WireClient {
         return;
       }
       setStatus('reconnecting');
-      const refused = !opened;
-      reconnectTimer = setTimeout(() => {
-        // A host that started anew knows no session of before, and Safari sends no password with an upgrade: the
-        // page asked for once more brings a new session.
-        if (refused && !opts.url) void fetch('/', { cache: 'no-store' }).then(() => undefined, () => undefined).then(connect);
-        else connect();
-      }, delay);
+      reconnectTimer = setTimeout(connect, delay);
       delay = Math.min(delay * 2, maxDelay);
     });
 
@@ -169,6 +167,15 @@ export function createWireClient(opts: WireOptions = {}): WireClient {
       setStatus('closed');
     },
   };
+}
+
+async function ticket(): Promise<string | null> {
+  try {
+    const answer = await fetch('/auth/ticket', { cache: 'no-store' });
+    return answer.ok ? await answer.text() : null;
+  } catch {
+    return null;
+  }
 }
 
 function defaultWsUrl(): string {

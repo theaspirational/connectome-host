@@ -138,7 +138,7 @@ describe('WebUiModule HTTP', () => {
     });
     const cookie = (signIn.headers.get('set-cookie') ?? '').split(';', 1)[0];
     expect(signIn.status).toBe(302);
-    expect(cookie.startsWith(`fkm_full_${handle.port}=`)).toBe(true);
+    expect(cookie.startsWith('fkm_obs=')).toBe(true);
 
     const sessionJson = await fetch(`http://127.0.0.1:${handle.port}/debug/retrieval`, {
       headers: { cookie },

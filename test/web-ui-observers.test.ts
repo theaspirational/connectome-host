@@ -1264,29 +1264,33 @@ describe('WebUiModule observer flow (e2e)', () => {
     ws.close();
   }, 25_000);
 
-  test('the page opened with the password brings the session that the WS upgrade then has, once; nothing else does', async () => {
-    const page = await fetch(`${base()}/`, { headers: { authorization: BASIC } });
-    const cookie = (page.headers.get('set-cookie') ?? '').split(';', 1)[0]!;
-    expect([page.status, cookie.startsWith(`fkm_full_${port}=`), page.headers.get('set-cookie')!.includes('HttpOnly')]).toEqual([200, true, true]);
-    const opens = (headers: Record<string, string>) => new Promise<boolean>((done) => {
-      const ws = new WebSocket(`ws://127.0.0.1:${port}/ws`, { headers } as never);
-      ws.addEventListener('message', (ev) => { done(!String((ev as MessageEvent).data).includes('observer-auth-required')); ws.close(); });
+  test('a ticket of the page opens one socket with full access, once, and only the password gives one', async () => {
+    const ask = (headers: Record<string, string> = {}) => fetch(`${base()}/auth/ticket`, { headers });
+    const given = await ask({ authorization: BASIC }), ticket = await given.text();
+    expect([given.status, given.headers.get('set-cookie'), given.headers.get('cache-control'), /^[0-9a-f]{64}$/.test(ticket)]).toEqual([200, null, 'no-store', true]);
+    /** Whether the socket has full access: one without is asked for an observer's key at once. */
+    const full = (query: string) => new Promise<boolean>((done) => {
+      const ws = new WebSocket(`ws://127.0.0.1:${port}/ws${query}`);
+      const end = (is: boolean) => { done(is); ws.close(); };
+      ws.addEventListener('message', (ev) => end(!String((ev as MessageEvent).data).includes('observer-auth-required')));
       ws.addEventListener('close', () => done(false));
-      setTimeout(() => { done(true); ws.close(); }, 1500);
+      setTimeout(() => end(ws.readyState === WebSocket.OPEN), 1000);
     });
-    expect([await opens({ cookie }), await opens({ cookie: cookie.replace(`_${port}`, `_${port + 1}`) })]).toEqual([true, false]);
-    for (const [path, headers] of [['/', { authorization: BASIC, cookie }], ['/', {}], ['/healthz', { authorization: BASIC }], ['/', { authorization: `Basic ${btoa('admin:wrong')}` }]] as const) {
-      expect([path, (await fetch(`${base()}${path}`, { headers: headers as Record<string, string> })).headers.get('set-cookie')]).toEqual([path, null]);
+    expect([await full(`?ticket=${ticket}`), await full(`?ticket=${ticket}`), await full(`?ticket=${'0'.repeat(64)}`), await full('?ticket=')]).toEqual([true, false, false, false]);
+    // With grants in the file the page may be an observer's, whose browser is not to raise a password prompt.
+    for (const headers of [{}, { authorization: `Basic ${btoa('admin:wrong')}` }] as Array<Record<string, string>>) {
+      const refused = await ask(headers);
+      expect([refused.status, refused.headers.get('www-authenticate')]).toEqual([401, null]);
     }
-  });
+  }, 15_000);
 
   test('password sign-in mints a full-session cookie the WS upgrade honors', async () => {
     const res = await fetch(`${base()}/auth/basic`, { headers: { authorization: BASIC }, redirect: 'manual' });
     expect(res.status).toBe(302);
-    const m = /fkm_full_\d+=([a-f0-9]{64})/.exec(res.headers.get('set-cookie') ?? '');
+    const m = /fkm_obs=([a-f0-9]{64})/.exec(res.headers.get('set-cookie') ?? '');
     expect(m).not.toBeNull();
 
-    const ws = new WebSocket(`ws://127.0.0.1:${port}/ws`, { headers: { cookie: `fkm_full_${port}=${m![1]}` } } as never);
+    const ws = new WebSocket(`ws://127.0.0.1:${port}/ws`, { headers: { cookie: `fkm_obs=${m![1]}` } } as never);
     const firstFrame = await Promise.race([
       new Promise<string>((r) => ws.addEventListener('message', (ev) => r(String((ev as MessageEvent).data)))),
       new Promise<string>((r) => setTimeout(() => r('SILENCE'), 1500)),
