@@ -432,8 +432,8 @@ export function isTimelinePageHead(text: string): boolean {
 /** The folder of the Host's timeline pages: no Review creates, updates, moves or deletes a page in it. */
 export const TIMELINE_NAMESPACE = 'notes/timeline/';
 
-/** A top-level `type` line whose plain or quoted value is exactly the reserved type, with or without a comment. */
-const RESERVED_TYPE_LINE_RE = /^(?:type|'type'|"type")[ \t]*:[ \t]+(?:timeline|'timeline'|"timeline")[ \t]*(?:[ \t]#.*)?$/;
+/** A top-level `type` line whose plain or quoted value is exactly `type`, with or without a comment. */
+const typeLine = (type: string): RegExp => new RegExp(`^(?:type|'type'|"type")[ \\t]*:[ \\t]+(?:${type}|'${type}'|"${type}")[ \\t]*(?:[ \\t]#.*)?$`);
 
 /**
  * Whether a file a Review wrote or read declares the reserved type in its frontmatter: the block between a first
@@ -442,19 +442,21 @@ const RESERVED_TYPE_LINE_RE = /^(?:type|'type'|"type")[ \t]*:[ \t]+(?:timeline|'
  * plainly also counts, for a block the YAML reader here cannot read or that repeats the key. No block, or one not
  * closed: false (OKFy judges those). The type is compared exactly, as OKFy compares it: `Timeline` is another type.
  */
-export function declaresTimelineType(content: string): boolean {
+export const declaresTimelineType = (content: string): boolean => declaresType(content, TIMELINE_CONCEPT_TYPE);
+/** The same for another type of the Host's (facts.ts). */
+export function declaresType(content: string, type: string): boolean {
   const lines = content.replace(/^\uFEFF/, '').split(/\r?\n/);
   const fence = (line: string): boolean => /^---[ \t]*$/.test(line);
   if (!fence(lines[0]!)) return false;
   const close = lines.findIndex((line, i) => i > 0 && fence(line));
   if (close < 0) return false;
   const front = lines.slice(1, close);
-  if (front.some((line) => RESERVED_TYPE_LINE_RE.test(line))) return true;
+  if (front.some((line) => typeLine(type).test(line))) return true;
   if (typeof Bun === 'undefined') return false;
   try {
     const parsed: unknown = Bun.YAML.parse(front.join('\n'));
-    const type = parsed !== null && typeof parsed === 'object' ? (parsed as { type?: unknown }).type : undefined;
-    return typeof type === 'string' && type.trim() === TIMELINE_CONCEPT_TYPE;
+    const said = parsed !== null && typeof parsed === 'object' ? (parsed as { type?: unknown }).type : undefined;
+    return typeof said === 'string' && said.trim() === type;
   } catch {
     return false;
   }
@@ -476,7 +478,7 @@ export function reservedTimelineUpdate(
   });
 }
 
-/** The declared concept types a Review may write: all but the Host's own (null: the Host could not read them). */
-export function reviewConceptTypes(declared: readonly string[] | null): readonly string[] {
-  return (declared ?? []).filter((type) => type !== TIMELINE_CONCEPT_TYPE);
+/** The declared concept types a Review may write: all but the Host's own (null: the Host could not read them). `also`: a further type that is the Host's. */
+export function reviewConceptTypes(declared: readonly string[] | null, also?: string): readonly string[] {
+  return (declared ?? []).filter((type) => type !== TIMELINE_CONCEPT_TYPE && type !== also);
 }

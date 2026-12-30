@@ -132,7 +132,8 @@ export function isTimelineRecord(id: unknown): boolean {
 export async function queryMemory(
   callTool: CallTool,
   text: string,
-  options?: { n?: number; maxTokens?: number; type?: 'timeline' },
+  /** `facts`: the `facts` option is on, and its pages are no hits. */
+  options?: { n?: number; maxTokens?: number; type?: 'timeline'; facts?: boolean },
   /** The version to read (ReviewPublications.head); absent: the files. Here and in the two reads below. */
   commit?: string,
 ): Promise<ReviewQueryResult> {
@@ -160,7 +161,7 @@ export async function queryMemory(
     passages: false,
     // What the agent's own search asks, so both find the same pages. An OKFy without these ignores them; its
     // rows outside the scope are dropped below.
-    ...notesQuery(timeline),
+    ...notesQuery(timeline, options?.facts),
     ...(timeline ? { type: 'timeline' } : {}),
     ...(commit ? { commit } : {}),
   });
@@ -364,14 +365,16 @@ const MAX_LISTED_TITLE_CHARS = 120;
 /**
  * The live listing of the bundle's core/ and notes/ concepts (okfy_overview listing=true, paged), for a Review
  * tree. Every other concept (meta/, dna/, protocols/ ...) is dropped. Exported for offline tests with a synthetic
- * `callTool`.
+ * `callTool`. `without`: a type left out, of which there may be thousands of pages: they count for no limit here, and the pages of the
+ * listing are larger, since OKFy reads the whole bundle anew for each.
  */
-export async function listMemory(callTool: CallTool, commit?: string): Promise<ReviewListing> {
+export async function listMemory(callTool: CallTool, commit?: string, without?: string): Promise<ReviewListing> {
+  const page = without === undefined ? LISTING_PAGE : 10 * LISTING_PAGE;
   const concepts: ReviewListedConcept[] = [];
   let incomplete: string | undefined;
   let offset = 0;
   for (;;) {
-    const value = await call(callTool, 'okfy_overview', { listing: true, max_items: LISTING_PAGE, offset, ...(commit ? { commit } : {}) });
+    const value = await call(callTool, 'okfy_overview', { listing: true, max_items: page, offset, ...(commit ? { commit } : {}) });
     if (!Array.isArray(value.concepts)) throw new Error('Review okfy_overview listing returned malformed concepts');
     if (Array.isArray(value.unreadable) && value.unreadable.length > 0) incomplete ??= 'the store could not read every concept';
     for (const row of value.concepts as Array<Record<string, unknown>>) {
@@ -379,7 +382,7 @@ export async function listMemory(callTool: CallTool, commit?: string): Promise<R
         incomplete ??= 'malformed listing row';
         continue;
       }
-      if (!writableMemoryId.test(row.id)) continue;
+      if (!writableMemoryId.test(row.id) || (without !== undefined && row.type === without)) continue;
       concepts.push({
         id: row.id,
         title: clampString(row.title, MAX_LISTED_TITLE_CHARS),
@@ -392,7 +395,7 @@ export async function listMemory(callTool: CallTool, commit?: string): Promise<R
       incomplete ??= 'malformed listing page';
       break;
     }
-    if (next >= MAX_REVIEW_LISTING_CONCEPTS) {
+    if ((without === undefined ? next : concepts.length) >= MAX_REVIEW_LISTING_CONCEPTS) {
       incomplete ??= `the bundle holds more than ${MAX_REVIEW_LISTING_CONCEPTS} concepts`;
       break;
     }
@@ -795,10 +798,10 @@ function reviewWritePlan(plan: PublicationPlan, ledgerBeforePublication: LedgerB
 export interface ReviewMemory {
   readNote(note: SharedNote): Promise<string>;
   /** `type: 'timeline'`: the Host's timeline records alone; without it they are left out (queryMemory). */
-  query?(text: string, options?: { n?: number; maxTokens?: number; type?: 'timeline' }): Promise<ReviewQueryResult>;
+  query?(text: string, options?: { n?: number; maxTokens?: number; type?: 'timeline'; facts?: boolean }): Promise<ReviewQueryResult>;
   show?(conceptId: string, options?: { maxChars?: number }): Promise<ReviewShowResult>;
-  /** The core/ and notes/ concepts on disk now (listMemory), for a lookup's "tree". Absent: no tree is served. */
-  list?(): Promise<ReviewListing>;
+  /** The core/ and notes/ concepts on disk now (listMemory), for a lookup's "tree"; `without`: a type left out. Absent: no tree is served. */
+  list?(without?: string): Promise<ReviewListing>;
   /**
    * `operationId`: the caller's durably recorded OKFy operation ID for this
    * request (a lowercase UUID). Absent: the client generates one.
@@ -845,6 +848,18 @@ export interface ReviewMemory {
    */
   close(): Promise<void>;
 }
+
+/**
+ * How long a call of the Review's private client may take where facts are on, at least. A Review then writes one page for each
+ * subject it met, and OKFy publishes them in one call whose time grows with the pages; so does the recovery of an attempt that
+ * was cut off. With the framework's own minute a long publication was cut, and so was each recovery after it: nothing could be
+ * written any more. 0 (no deadline) and a longer time of the recipe stand.
+ */
+export const FACTS_CALL_DEADLINE_MS = 5 * 60_000;
+
+export const withFactsDeadline = (config: McplServerConfig): McplServerConfig =>
+  config.requestTimeoutMs === 0 || (config.requestTimeoutMs ?? 0) >= FACTS_CALL_DEADLINE_MS
+    ? config : { ...config, requestTimeoutMs: FACTS_CALL_DEADLINE_MS };
 
 /** This client is owned by the review module, never registered in AF's
  * connector registry. It is not reachable by tool name (or a caller claim).
@@ -977,7 +992,7 @@ function reviewMemoryOver(config: McplServerConfig, publications: ReviewPublicat
     readNote: note => readSharedNote(callTool, note),
     query: async (text, options) => queryMemory(callTool, text, options, publications?.head?.()),
     show: async (conceptId, options) => showMemory(callTool, conceptId, options, publications?.head?.()),
-    list: async () => listMemory(callTool, publications?.head?.()),
+    list: async (without) => listMemory(callTool, publications?.head?.(), without),
     write: (id, content, base, evidence, operationId, scope, origin, structured) =>
       writeMemory(callWrite, id, content, base, evidence, operationId, scope, origin, structured),
     // One `tools/list` per client, at the first plan that has an origin. A list that fails is not an answer

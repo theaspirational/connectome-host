@@ -3,7 +3,7 @@ import { afterAll, afterEach, describe, expect, test } from 'bun:test';
 import { linkSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
-import { ordinaryTool, scopedRead, scopedSearch } from '../extensions/bundle-memory/notes-scope.js';
+import { FactsKept, ordinaryTool, scopedRead, scopedSearch } from '../extensions/bundle-memory/notes-scope.js';
 import { buildTimelineFile } from '../extensions/bundle-memory/timeline-file.js';
 import { readV1Timeline, V1_TIMELINE_TOOL } from '../extensions/bundle-memory/timeline-read.js';
 import type { V1TimelineEntry } from '../extensions/bundle-memory/types.js';
@@ -586,5 +586,38 @@ describe('ordinary okfy_query: OKFy', () => {
     }
     await expect(search({ prefix: 'notes/' })).rejects.toThrow('this does not say that nothing matches');
     expect(await search({ ...old, prefix: 'notes/' })).toMatchObject({ results: [{ id: 'notes/a', score: 1, excerpt: '' }] });
+  });
+});
+
+describe.skipIf(!OKFY_PYTHON)('ordinary okfy_query with the facts option', () => {
+  const HEAD = '| subject | property | value | from | to | basis |\n| --- | --- | --- | --- | --- | --- |\n';
+  const files = {
+    'notes/facts/harbor.md': `---\ntype: facts\ntitle: Harbor\ndescription: d\n---\n${HEAD}| Harbor | plan | Basic | 2026-09-01 | | said Olena |\n| Harbor | plan | Pro | 2026-12-10 | | said Olena |\n`,
+    'notes/harbor.md': '---\ntype: Memory\ntitle: Harbor\ndescription: d\n---\nHarbor went over to a larger plan because of its limits.\n',
+    'notes/timeline/2026-12/20261216t141502z-to-20261216t183000z-idle-3f9c0a1b2c4d.md': '---\ntype: timeline\n---\nHarbor\n',
+  };
+  const facts = { timeZone: 'Europe/Kyiv' };
+  type Answer = { facts?: string[]; facts_notice?: string; results: Array<{ id: string }>; notice: string };
+  const search = (root: string, input: Record<string, unknown>, option?: typeof facts) => scopedSearch(root, input, okfyQuery(root), true, option && new FactsKept(option.timeZone)) as Promise<Answer>;
+
+  test('what holds stands beside the hits, and the tables are no hits', async () => {
+    const found = await search(bundle(files), { text: 'which plan is Harbor on' }, facts);
+    expect(found.facts).toEqual(['Harbor | plan | Pro since 2026-12-10 | said Olena | before: Basic from 2026-09-01']);
+    expect(found.facts_notice).toContain('Europe/Kyiv');
+    expect(found.facts_notice).toContain('through 2026-12-16 18:30 UTC');
+    expect(found.results.map(({ id }) => id)).toEqual(['notes/harbor']);
+  });
+  test('off, those pages are notes like any other and the answer is the one of before', async () => {
+    const root = bundle(files);
+    const found = await search(root, { text: 'which plan is Harbor on' });
+    expect(Object.keys(found)).toEqual(['scope', 'results', 'notice']);
+    expect(found.results.map(({ id }) => id).sort()).toEqual(['notes/facts/harbor', 'notes/harbor']);
+  });
+  test('nothing is added where the notes have no facts, none is asked for, or the timeline is searched', async () => {
+    const root = bundle(files);
+    expect((await search(root, { text: 'limits of tomorrow' }, facts)).facts).toBeUndefined();
+    expect((await search(root, { text: 'Harbor', type: 'timeline' }, facts)).facts).toBeUndefined();
+    const { 'notes/facts/harbor.md': _, ...without } = files;
+    expect(await search(bundle(without), { text: 'Harbor' }, facts)).toEqual(await search(bundle(without), { text: 'Harbor' }));
   });
 });

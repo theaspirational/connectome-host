@@ -15,7 +15,8 @@ import {
 } from '../recipe-checks.js';
 import { hostModule } from './host.js';
 import { readDnaManifest } from '../dna-manifest.js';
-import { parseDeclaredConceptTypes } from '../bundle-store.js';
+import { BundleStore, parseDeclaredConceptTypes } from '../bundle-store.js';
+import { FACTS_TYPE } from '../facts.js';
 import { timelineTypeFault } from '../timeline-file.js';
 import { isolateMemoryTools } from '../dispatch.js';
 import { sessionBundlePath } from '../session-bundle.js';
@@ -539,7 +540,7 @@ function parseFrontmatterBlock(text: string): string | null {
   return match?.[1] ?? null;
 }
 
-function checkBundlePolicyFiles(bundleRoot: string, timelineFiles: boolean): PreflightCheck {
+function checkBundlePolicyFiles(bundleRoot: string, timelineFiles: boolean, facts: boolean): PreflightCheck {
   const fail = (code: FailureCode, detail: string): PreflightCheck =>
     ({ name: 'bundle-policy', ok: false, code, detail });
   const protocolPath = join(bundleRoot, 'protocols', 'memory.md');
@@ -575,9 +576,19 @@ function checkBundlePolicyFiles(bundleRoot: string, timelineFiles: boolean): Pre
     }
   }
   // The start's own refusal (strategy.ts TimelineTypeUndeclaredError), on the same reading of the declaration.
-  if (timelineFiles && timelineTypeFault(existsSync(planPath) ? parseDeclaredConceptTypes(readFileSync(planPath, 'utf8')) : null) !== null) {
+  const declared = existsSync(planPath) ? parseDeclaredConceptTypes(readFileSync(planPath, 'utf8')) : null;
+  if (timelineFiles && timelineTypeFault(declared) !== null) {
     return fail('plan-types-without-timeline',
       `${planPath} does not declare the type timeline, which nativeReview.v1TimelineFiles writes (every page would fail with E_UNKNOWN_TYPE)`);
+  }
+  // The same (strategy.ts FactsTypeUndeclaredError).
+  if (facts) {
+    let committed: string[] | null = null;
+    try { committed = new BundleStore({ bundlePath: bundleRoot, dnaSha256: '' }).declaredConceptTypes(true); } catch { /* as good as undeclared */ }
+    if (!committed?.includes(FACTS_TYPE)) {
+      return fail('plan-types-without-facts',
+        `${planPath} does not declare the type facts in the last commit, which the facts option writes (every page would fail with E_UNKNOWN_TYPE); scripts/facts-by-subject.ts adds it, and the owner of the memory commits it`);
+    }
   }
   return {
     name: 'bundle-policy',
@@ -742,6 +753,7 @@ async function runPreflight(options: PreflightOptions): Promise<PreflightResult>
   let bundleRoot: string;
   let expectedDnaSha: string;
   let timelineFiles = false;
+  let facts = false;
   let admission: AdmissionContext | undefined;
   try {
     const extEntry = recipe.extensions!['bundle-memory']!;
@@ -754,6 +766,7 @@ async function runPreflight(options: PreflightOptions): Promise<PreflightResult>
     }
     expectedDnaSha = resolvedConfig.dnaSha256;
     timelineFiles = resolvedConfig.nativeReview.v1TimelineFiles === true;
+    facts = resolvedConfig.facts === true;
     const layout = inspectLayout(dataDir);
     if (layout.problem) throw layout.problem;
 
@@ -865,7 +878,7 @@ async function runPreflight(options: PreflightOptions): Promise<PreflightResult>
     checks.push({ name: 'dna-manifest', ok: false, code: refusal.code, ...withFacts(refusal.facts), detail: refusal.message });
   }
 
-  checks.push(checkBundlePolicyFiles(bundleRoot, timelineFiles));
+  checks.push(checkBundlePolicyFiles(bundleRoot, timelineFiles, facts));
 
   const gitCheck = checkEffectiveOkfyGitIdentity(bundleRoot, reviewLauncher, timeZone, hostEnv);
   if (gitCheck.ok) {

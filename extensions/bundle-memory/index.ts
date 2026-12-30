@@ -7,7 +7,7 @@ import { BundleMemoryModule } from './module.js';
 import { isolateMemoryTools, offersHistorySearch } from './dispatch.js';
 import { carryRenamedTools } from './agent-tool-names.js';
 import type { MemoryReads } from './memory-tools.js';
-import { openReviewMemory, publicationScratchPath } from './okfy.js';
+import { openReviewMemory, publicationScratchPath, withFactsDeadline } from './okfy.js';
 import { lostConversation } from './publication-link.js';
 import { BundleStore } from './bundle-store.js';
 import { makeSessionBundle, sessionBundlePath, sessionBundles, sessionBundleRefusal } from './session-bundle.js';
@@ -131,7 +131,7 @@ export function register(api: ExtensionApi, rawConfig: Record<string, unknown>):
       folder: memory => sessionBundlePath(recipeBundle.bundlePath, memory),
       make: id => makeSessionBundle(recipeBundle.bundlePath, coordinator.store, id),
       madeFor: id => sessionBundles(recipeBundle.bundlePath).find(name => name.endsWith(`-${id}`)),
-      refusal: memory => sessionBundleRefusal(sessionBundlePath(recipeBundle.bundlePath, memory), coordinator.store),
+      refusal: memory => sessionBundleRefusal(sessionBundlePath(recipeBundle.bundlePath, memory), coordinator.store, resolved.facts === true),
     });
   }
   // Review budget/exposure, pass-failure and episode notices reach the Web UI's clients as fixed text, figures and codes only.
@@ -162,6 +162,7 @@ export function register(api: ExtensionApi, rawConfig: Record<string, unknown>):
     if (typeof ctx.config.maxMessageTokens === 'number' && ctx.config.maxMessageTokens > 0) {
       coordinator.config.maxMessageTokens = ctx.config.maxMessageTokens;
     }
+    coordinator.timeZone = ctx.timeZone;
     return new BundleMemoryStrategy(coordinator, ctx.model);
   });
 
@@ -189,15 +190,17 @@ export function register(api: ExtensionApi, rawConfig: Record<string, unknown>):
   });
   let module: BundleMemoryModule | undefined;
   api.registerModule((ctx) => {
+    coordinator.timeZone = ctx.timeZone;
     // nativeReview.v1GapReviewProvider / v1GapReviewModel: the Host opens the route; without the options it is not asked.
     coordinator.bindLateReviewRoute(resolveLateReviewRoute(resolved.nativeReview, ctx.providerRoute));
     module = new BundleMemoryModule(coordinator, () => {
       if (!reviewServer) throw new Error('bundle-memory requires a validated tool isolation configuration');
-      if (!resolved.gitPublication) return openReviewMemory(reviewServer);
-      return openReviewMemory(reviewServer, { journal: () => coordinator.publications, scratch: publicationScratchPath(resolved.bundlePath),
+      const server = coordinator.facts ? withFactsDeadline(reviewServer) : reviewServer;
+      if (!resolved.gitPublication) return openReviewMemory(server);
+      return openReviewMemory(server, { journal: () => coordinator.publications, scratch: publicationScratchPath(resolved.bundlePath),
         head: () => coordinator.store.gitHead(),
         ledgerBeforeWrite: async () => await coordinator.ledgerBeforeWrite?.() ?? null });
-    }, () => memoryReads);
+    }, () => memoryReads && { ...memoryReads, ...(coordinator.facts ? { facts: coordinator.facts } : {}) });
     return module;
   });
   // The operator's Memory Review write-hold workflow (review-hold-routes.ts).

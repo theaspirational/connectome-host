@@ -1,3 +1,5 @@
+import { lstatSync } from 'node:fs';
+import { join } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import { randomUUID } from 'node:crypto';
 import {
@@ -42,6 +44,9 @@ import { noteId, noteTree } from './notes-scope.js';
 import { continuationCreate, linkedConceptIds, unlinkedCreate } from './notes-structure.js';
 import { noteBytes } from './note-size.js';
 import { noteSplitFault } from './note-split.js';
+import { FACTS_NAMES_PAGE, FACTS_TYPE, inFactsFolder } from './facts.js';
+import { factsAnswer, factsCatalog, type FactsCatalog, type FactsOption } from './facts-read.js';
+import { faultsText, givenFaults, parseGivenFacts, refusedRow, writeFacts, type GivenFact, type GivenFacts } from './facts-write.js';
 import { pageDateFault, pageExpiresAt } from './frontmatter-dates.js';
 import {
   IDLE_FOLD_SELECTION_LIMIT, MAX_IDLE_FOLD_CANDIDATES, selectIdleFolds, settleIdleFolds,
@@ -86,7 +91,7 @@ import {
   DEFAULT_REVIEW_PROMPTS, REVIEW_WRITE_REFUSAL_CODES, ReviewPrompts, type PromptVars,
 } from './review-prompts.js';
 import {
-  buildTimelineFile, foldTimelineText, hasTimelineStartStamp, isOkfyWriteId, isTimelinePageHead, reservedTimelineUpdate, reviewConceptTypes,
+  buildTimelineFile, foldTimelineText, hasTimelineStartStamp, declaresType, isOkfyWriteId, isTimelinePageHead, reservedTimelineUpdate, reviewConceptTypes,
   timelineFileKind, timelineFoldState, timelineNeedsNotes, timelineRecordNeedsFold, timelineSourceIds, timelineSourceRow, timelineTypeFault, TIMELINE_NAMESPACE, type TimelineSource,
 } from './timeline-file.js';
 import { withServiceFields } from './page-fields.js';
@@ -1053,6 +1058,8 @@ export type ReadBeforeWriteStep =
       /** What the topic pages should say, left for Idle Review on the pass's timeline page ("for_notes"). */
       forNotes?: string;
       splitSkipped?: { page: string; reason: string };
+      /** The `facts` option: rows and names for the pages under notes/facts/, which the Host writes (facts-write.ts). */
+      given?: GivenFacts;
     }
   | {
       action: 'lookup';
@@ -1088,6 +1095,8 @@ export type ReadBeforeWriteStep =
       /** What the topic pages should say, left for Idle Review on the pass's timeline page ("for_notes"). */
       forNotes?: string;
       splitSkipped?: { page: string; reason: string };
+      /** The `facts` option: rows and names for the pages under notes/facts/, which the Host writes (facts-write.ts). */
+      given?: GivenFacts;
     };
 
 /** One entry of a lookup's "tree": a core/ or notes/ branch (or the root of either) and how many levels to list. */
@@ -1471,7 +1480,7 @@ export function parseReadBeforeWriteStep(
   rawText: string,
   maxPlanUpdates = 1,
   options: { tolerant?: boolean; late?: boolean; needWake?: boolean; deletes?: boolean; moves?: boolean; tree?: boolean;
-    folds?: boolean; idleWork?: boolean; split?: boolean; forNotes?: boolean } = {},
+    folds?: boolean; idleWork?: boolean; split?: boolean; forNotes?: boolean; facts?: boolean } = {},
 ): ReadBeforeWriteStep {
   const tolerant = options.tolerant === true;
   const late = options.late === true;
@@ -1517,7 +1526,14 @@ export function parseReadBeforeWriteStep(
     return said && said.length <= MAX_SPLIT_REASON_CHARS ? { splitSkipped: { page: page.trim(), reason: said } } : {};
   };
   const withSplit = (keys: ReadonlySet<string>): ReadonlySet<string> =>
-    (options.split === true ? new Set([...keys, 'split_skipped']) : keys);
+    (options.split === true || options.facts === true
+      ? new Set([...keys, ...(options.split === true ? ['split_skipped'] : []), ...(options.facts === true ? ['facts', 'names'] : [])]) : keys);
+  // The `facts` option: rows and names on any final decision. A pass not offered them does not read them.
+  const givenOf = (raw: Record<string, unknown>): { given?: GivenFacts } => {
+    if (options.facts !== true) return {};
+    const given = parseGivenFacts(raw.facts, raw.names, late);
+    return typeof given === 'string' ? refuse('field-invalid', given, 'facts:type') : given ? { given } : {};
+  };
   const parsed = locateDecisionObject(rawText, tolerant);
   /** The fields of the reply that its action does not take. */
   const foreignKeys = (keys: ReadonlySet<string>, owned: readonly string[]): string[] =>
@@ -1549,6 +1565,7 @@ export function parseReadBeforeWriteStep(
       ...idleWorkOf(parsed.idle_work),
       ...forNotesOf(parsed.for_notes),
       ...splitSkippedOf(parsed.split_skipped),
+      ...givenOf(parsed as Record<string, unknown>),
     };
   }
 
@@ -1813,6 +1830,7 @@ export function parseReadBeforeWriteStep(
       ...idleWorkOf(parsed.idle_work),
       ...forNotesOf(parsed.for_notes),
       ...splitSkippedOf(parsed.split_skipped),
+      ...givenOf(parsed as Record<string, unknown>),
     };
   }
 
@@ -2497,7 +2515,7 @@ export async function applyConfirmedReviewWrites(params: {
       }
       lastConfirmed = confirmed;
       // A fold marks a timeline page; the note the next generation names stays the last topic page written.
-      if (write.path.startsWith('notes/') && write.mode !== 'fold') lastNote = { id: write.path, sha256: confirmed.sha256 };
+      if (write.path.startsWith('notes/') && write.mode !== 'fold' && !coordinator.isFactsPage(write.path)) lastNote = { id: write.path, sha256: confirmed.sha256 };
     } catch (err) {
       if (err instanceof OkfyWriteRefusedError) {
         op.status = 'refused';
@@ -2831,7 +2849,7 @@ async function publishReviewPlan(params: Parameters<typeof applyConfirmedReviewW
   const count = (mode: ConfirmedReviewWrite['mode'], root: 'core/' | 'notes/') => published.filter(w => w.mode === mode && w.path.startsWith(root)).length;
   const [notesDeleted, notesMoved, timelineFolded] = [count('delete', 'notes/'), count('move', 'notes/'), count('fold', 'notes/')];
   // A fold marks a timeline page, and a page that was deleted or moved afterwards is not there.
-  const lastNote = published.filter(w => (w.mode === 'create' || w.mode === 'update') && w.path.startsWith('notes/') &&
+  const lastNote = published.filter(w => (w.mode === 'create' || w.mode === 'update') && w.path.startsWith('notes/') && !params.coordinator.isFactsPage(w.path) &&
     plan!.version(w.path) !== 'absent').at(-1)?.path;
   return {
     ...done,
@@ -3152,7 +3170,9 @@ export function planIdleFoldTasks(
   frontmatterOf: (id: string) => string | null,
   maxNoteBytes: number | undefined,
   p: ReviewPrompts = DEFAULT_REVIEW_PROMPTS,
-  scan: { cursor?: IdleScanCursor | null; sizeOf?: (id: string) => number | null; core?: IdleCoreSizes; now?: number } = {},
+  scan: { cursor?: IdleScanCursor | null; sizeOf?: (id: string) => number | null; core?: IdleCoreSizes; now?: number;
+    /** Pages that are the Host's to keep, so that no task names them. */
+    kept?: (id: string) => boolean } = {},
 ): IdleFoldTaskPlan {
   const oneLine = (text: string) => text.replace(/\s+/g, ' ').trim();
   const cursor = scan.cursor ?? null;
@@ -3204,7 +3224,7 @@ export function planIdleFoldTasks(
     return `- ${page.id}${title ? `: ${title}` : ''}`;
   });
 
-  const notes = listing.concepts.filter((c) => c.id.startsWith('notes/') && !c.id.startsWith('notes/timeline/')).sort(byId);
+  const notes = listing.concepts.filter((c) => c.id.startsWith('notes/') && !c.id.startsWith('notes/timeline/') && !scan.kept?.(c.id)).sort(byId);
   const now = scan.now ?? Date.now();
   const past: Array<{ page: ReviewListedConcept; at: number }> = [];
   const expiresScan = rotatingScan(notes.filter((c) => writableMemoryId.test(c.id)), cursor?.expires, IDLE_FOLD_TASK_MAX_READS, (page) => {
@@ -3330,7 +3350,7 @@ export async function idleFoldTaskPlan(
   if (!memory?.list) return null;
   let listing: ReviewListing;
   try {
-    listing = await memory.list();
+    listing = await memory.list(coordinator.facts ? FACTS_TYPE : undefined);
   } catch (err) {
     console.warn(`[bundle-memory] idle task list not built: ${err instanceof Error ? err.message : String(err)}`.slice(0, 300));
     return null;
@@ -3354,6 +3374,7 @@ export async function idleFoldTaskPlan(
         active: { tag: active.tag, bytes: coordinator.activeCoreTextBytes() },
         ...(pending && current.sha256 !== active.coreSha256 ? { pending: { tag: pending.tag, bytes: coreTextBytes(current) } } : {}),
       },
+      ...(coordinator.facts ? { kept: (id: string) => coordinator.isFactsPage(id) } : {}),
       ...(maxNoteBytes !== undefined ? { sizeOf: (id: string) => coordinator.store.conceptNoteBytes(id, maxNoteBytes) } : {}),
     });
   } catch (err) {
@@ -3370,16 +3391,50 @@ export async function idleFoldTaskPlan(
   return plan;
 }
 
+/** The `facts` option: a Review's search tells the facts it finds as the agent's does, in place of hits on their pages. */
+function withFacts(result: ReviewQueryResult, coordinator: BundleMemoryCoordinator, option: FactsOption): ReviewQueryResult {
+  try {
+    const facts = coordinator.diskFacts();
+    const other = (id: string): boolean => !coordinator.isFactsPage(id);
+    return { ...result, results: result.results.filter(({ id }) => other(id)), omitted: result.omitted.filter(other), ...factsAnswer(facts, result.query, option, Date.now()) };
+  } catch (err) {
+    console.warn(`[bundle-memory] the facts of a search not read: ${err instanceof Error ? err.message : String(err)}`.slice(0, 300));
+    return result;
+  }
+}
+
+/** The `facts` option: how a Review gives facts, the names this memory uses for them already, and (`tidy`, step 2 of an Idle Review) what is to be settled. */
+function factsLines(coordinator: BundleMemoryCoordinator, option: FactsOption, pass: 'record' | 'tidy' | 'late'): string[] {
+  const p = coordinator.reviewPrompts;
+  const how = [p.text('facts', { timeZone: option.timeZone }), p.text(pass === 'tidy' ? 'factsTidy' : pass === 'late' ? 'gap.facts' : 'factsRecord')];
+  let catalog: FactsCatalog;
+  try {
+    catalog = factsCatalog(coordinator.diskFacts(), option, Date.now());
+  } catch (err) {
+    console.warn(`[bundle-memory] the names of the facts not read: ${err instanceof Error ? err.message : String(err)}`.slice(0, 300));
+    return how;
+  }
+  const { subjects, properties, faults, open } = catalog;
+  const list = (rows: readonly string[]): string => rows.map(row => `- ${row}`).join('\n');
+  return [
+    ...how,
+    ...(subjects.length ? [p.text('factsInUse', { subjects: subjects.join(', '), properties: properties.join(', ') })] : pass === 'tidy' ? [p.text('factsNone')] : []),
+    ...(pass === 'tidy' && open.length ? [p.text('factsOpen', { rows: list(open) })] : []),
+    ...(pass === 'tidy' && faults.length ? [p.text('factsFaults', { rows: list(faults) })] : []),
+  ];
+}
+
 /** Whether a task plan holds work for step 2: an open record, a page past its date, or an oversized one that this store can split. */
 export function hasIdleWork(plan: IdleFoldTaskPlan, splits: boolean): boolean {
   return plan.timeline.open > 0 || plan.expired.length > 0 || (splits && plan.listed.length > 0);
 }
 
-/** One tree of a lookup, from the live listing of the bundle (notes-scope noteTree). */
+/** One tree of a lookup, from the live listing of the bundle (notes-scope noteTree). `facts`: the folder of facts shows only when it is asked for. */
 export function reviewTreeAnswer(request: ReadBeforeWriteTreeRequest, listing: ReviewListing | null,
-                                 unavailable: string | null): ReviewTreeAnswer {
+                                 unavailable: string | null, facts = false): ReviewTreeAnswer {
   if (!listing) return { path: request.path, depth: request.depth, unavailable: unavailable ?? 'no listing' };
-  const tree = noteTree(listing.concepts.map((c) => ({ id: c.id, ...(c.bytes !== undefined ? { size: c.bytes } : {}) })),
+  const hidden = facts && !inFactsFolder(`${request.path}/`);
+  const tree = noteTree(listing.concepts.filter(({ id }) => !hidden || !inFactsFolder(id)).map((c) => ({ id: c.id, ...(c.bytes !== undefined ? { size: c.bytes } : {}) })),
     request.path, request.depth);
   const titles = new Map(listing.concepts.map((c) => [c.id, c.title]));
   const entries = tree.entries.slice(0, MAX_REVIEW_TREE_ENTRIES).map((e) => {
@@ -3438,6 +3493,7 @@ export type PlanScopeRefusalDetail =
   | 'continuation-page'
   | 'note-unlinked'
   | 'frontmatter-date'
+  | 'facts-page'
   | 'timeline-reserved'
   | 'patch-refused'
   | 'update-drops-text';
@@ -3543,11 +3599,11 @@ const READER_TOOL_CALL_CAUSE = READER_CLIENT_TOOL_CALL_CAUSE;
  * The update content format the memory store accepts, for the native
  * protocol: one concept file, Markdown with YAML frontmatter, its `type`
  * taken from the bundle's own declared types when the Host could read them,
- * without the type of the Host's own timeline pages (reviewConceptTypes).
+ * without the type of the Host's own timeline pages and `ownType` (reviewConceptTypes).
  * Recipe keys: prompts.contentFormat, contentFormatTypes, contentFormatTypesUnknown.
  */
-export function nativeContentFormatLine(declaredTypes: readonly string[] | null, p: ReviewPrompts = DEFAULT_REVIEW_PROMPTS): string {
-  const types = reviewConceptTypes(declaredTypes);
+export function nativeContentFormatLine(declaredTypes: readonly string[] | null, p: ReviewPrompts = DEFAULT_REVIEW_PROMPTS, ownType?: string): string {
+  const types = reviewConceptTypes(declaredTypes, ownType);
   const typeRule = types.length > 0
     ? p.text('contentFormatTypes', { types: types.join(', ') })
     : p.text('contentFormatTypesUnknown');
@@ -3565,6 +3621,8 @@ const OKFY_CORRECTABLE_WRITE_REFUSALS: ReadonlySet<string> = new Set(REVIEW_WRIT
 /** Of these, OKFy's scan of every text it stores: words like an instruction to a model, a value like a secret. */
 const OKFY_TEXT_REFUSALS: ReadonlySet<string> = new Set(['E_PROPOSAL_INJECTION', 'E_PROPOSAL_SECRET']);
 /** Whether OKFy refused this one page for what was sent as its text, and not the plan or the state of the store. */
+/** The most pages of facts one plan goes on without: past that it is the store that refuses, not the pages. */
+const MAX_FACTS_LEFT = 8;
 const refusedForItsText = (refusal: ZeroEffectWriteRefusal): refusal is ZeroEffectWriteRefusal & { okfyCode: string } =>
   refusal.wholePlan !== true && refusal.okfyCode !== undefined && OKFY_CORRECTABLE_WRITE_REFUSALS.has(refusal.okfyCode);
 
@@ -3611,8 +3669,8 @@ export function decisionRefusal(error: ReviewDecisionError, p: ReviewPrompts = D
 
 /** The refusal of a page OKFy would not write (OKFY_CORRECTABLE_WRITE_REFUSALS). */
 export function writeRefusal(page: string, okfyCode: string, declaredTypes: readonly string[] | null,
-  p: ReviewPrompts = DEFAULT_REVIEW_PROMPTS): ReviewRefusal {
-  const types = reviewConceptTypes(declaredTypes);
+  p: ReviewPrompts = DEFAULT_REVIEW_PROMPTS, ownType?: string): ReviewRefusal {
+  const types = reviewConceptTypes(declaredTypes, ownType);
   const fault = p.text(`corrections.writeWhy.${okfyCode === 'E_UNKNOWN_TYPE' && types.length === 0 ? 'E_UNKNOWN_TYPE_UNDECLARED' : okfyCode}`,
     { types: types.join(', ') });
   return {
@@ -3620,7 +3678,7 @@ export function writeRefusal(page: string, okfyCode: string, declaredTypes: read
     key: 'write-refused',
     vars: { page, fault },
     // What the store's scan of the text found has nothing to do with the format.
-    ...(OKFY_TEXT_REFUSALS.has(okfyCode) ? {} : { more: nativeContentFormatLine(declaredTypes, p) }),
+    ...(OKFY_TEXT_REFUSALS.has(okfyCode) ? {} : { more: nativeContentFormatLine(declaredTypes, p, ownType) }),
   };
 }
 
@@ -3851,6 +3909,8 @@ async function runReadBeforeWriteReview(params: {
   const lateCode = (code: string): { lateFailureCode?: string } => (late ? { lateFailureCode: `late-${code}` } : {});
   // Review plans: the concept types this bundle declares, for the content
   // format line and the type correction (null when the Host cannot read them).
+  /** A type that is the Host's besides the timeline's. */
+  const ownType = coordinator.facts ? FACTS_TYPE : undefined;
   let declaredTypes: string[] | null = null;
   if ((native && !native.pilotItinerary) || late) {
     try {
@@ -3882,11 +3942,12 @@ async function runReadBeforeWriteReview(params: {
             : []),
           ...(moveAvailable ? p.paragraphs('idleMove', { maxUpdates: planLimit }) : []),
           ...(foldAvailable ? p.paragraphs('idleFold', { maxFolded: MAX_IDLE_REVIEW_FOLDED }) : []),
+          ...(coordinator.facts && !native.pilotItinerary ? factsLines(coordinator, coordinator.facts, tidy ? 'tidy' : 'record') : []),
           ...(tidy?.record !== undefined ? [p.text('idleFoldRecord', { page: tidy.record })] : []),
           ...(tidy?.tasks.text ? [tidy.tasks.text] : []),
           ...(toSplit.size > 0 ? [p.text(splitAtomic ? 'idleSplit' : 'idleSplitUnavailable')] : []),
           ...(maxNoteBytes !== undefined ? [p.text('planScopeNoteSize', { maxNoteBytes })] : []),
-          nativeContentFormatLine(declaredTypes, p),
+          nativeContentFormatLine(declaredTypes, p, ownType),
           ...(native.handoff
             ? [native.handoffRecord ? nativeHandoffRecordLine(native.handoffInstructions, p) : nativeHandoffLine(p),
               ...(native.needWake ? [p.text('needWake')] : [])]
@@ -3907,7 +3968,8 @@ async function runReadBeforeWriteReview(params: {
           ...protocolLines,
           ...lateReviewLines(p, gapRecord ? { ...(maxNoteBytes !== undefined ? { maxNoteBytes } : {}) } : undefined),
           ...(idleWorkAvailable ? [p.text('gap.idleWork')] : []),
-          nativeContentFormatLine(declaredTypes, p),
+          ...(coordinator.facts ? factsLines(coordinator, coordinator.facts, 'late') : []),
+          nativeContentFormatLine(declaredTypes, p, ownType),
           '',
           // Only a pending core that differs from the active one: the active core is in the pack already.
           ...(pending && currentCore.sha256 !== coordinator.getActiveGeneration().coreSha256
@@ -4084,7 +4146,7 @@ async function runReadBeforeWriteReview(params: {
     ok: false,
     ...(native ? { nativeFailureCode: 'plan-scope-refused' as const, nativeFailureDetail: detail } : {}),
     ...(!late ? {} : detail === 'create-target-exists' ? lateCode('plan-create-target-exists')
-      : { revalidationCode: detail === 'timeline-reserved' || detail === 'frontmatter-date' ? `late-plan-${detail}`
+      : { revalidationCode: detail === 'timeline-reserved' || detail === 'frontmatter-date' || detail === 'facts-page' ? `late-plan-${detail}`
         : detail === 'update-drops-text' ? 'late-update-drops-text' : 'late-plan-scope-refused' }),
     reason,
   }, refusal);
@@ -4214,11 +4276,12 @@ async function runReadBeforeWriteReview(params: {
   // answer to the Host's text (refusalText). A cause refused a second time ends the pass: nothing after it is
   // corrected, also not for another cause.
   let causeRepeated = false;
-  const correctionLeft = (): boolean => !causeRepeated && progress.corrections.length < MAX_REVIEW_CORRECTIONS;
+  // The question about the rows of a decision is asked once and takes nothing from the corrections of the rest.
+  const correctionLeft = (): boolean => !causeRepeated && progress.corrections.filter((code) => code !== 'plan-fact-row').length < MAX_REVIEW_CORRECTIONS;
   // Asked only about a refusal that stands, since a repeat is remembered. True: the pass goes on with the correction.
   const correct = (refusal: ReviewRefusal | undefined, refusedReply: string | null): boolean => {
     if (!refusal || !(native ? !native.pilotItinerary : late)) return false;
-    if (!correctionLeft()) return false;
+    if (!correctionLeft() && refusal.code !== 'plan-fact-row') return false;
     causeRepeated = progress.corrections.some((used) => correctionCause(used) === correctionCause(refusal.code));
     if (causeRepeated) return false;
     progress.corrections.push(refusal.code);
@@ -4564,8 +4627,8 @@ async function runReadBeforeWriteReview(params: {
     } catch {
       return null;
     }
-    const why = writeRefusal(refusal.conceptId, refusal.okfyCode, declaredTypes, p);
-    return ofRecord ? { ...why, key: 'record-refused' } : why;
+    const why = writeRefusal(refusal.conceptId, refusal.okfyCode, declaredTypes, p, ownType);
+    return ofRecord ? { ...why, key: 'record-refused' } : coordinator.isFactsPage(refusal.conceptId) ? { ...why, key: 'facts-refused' } : why;
   };
 
   // The page OKFy refused for its text with nothing of the plan written, for leaveOut. Any other refusal (the page or the
@@ -4587,12 +4650,12 @@ async function runReadBeforeWriteReview(params: {
   // `changed`: false for a pass that writes nothing but this page. Step 1 of an Idle Review is asked for `"idle_work"` in
   // every case, as a Gap Review is, and that answer alone decides: what it put in core needs no step 2. With v1IdleReview.fold its page is written already
   // folded, unless Idle must still weigh it (timelineRecordNeedsFold); without fold every page is `folded: false`.
-  const timelinePage = (decision: { summary: string; handoff?: string; incomplete?: true; idleWork?: boolean; forNotes?: string }, changed = true):
+  const timelinePage = (decision: { summary: string; handoff?: string; incomplete?: true; idleWork?: boolean; forNotes?: string; given?: GivenFacts }, changed = true):
       { page: ConfirmedReviewWrite | null; timelinePageMissing?: TimelinePageMissingReason } => {
     if (!options.timelineFile) return { page: null };
     const open = decision.incomplete === true || options.lateSource?.saidUnread === true;
     // What it leaves for the topic pages is on no page but this one.
-    if (!changed && open && decision.forNotes === undefined && options.timelineFile.nothingNew?.()) return { page: null };
+    if (!changed && open && decision.forNotes === undefined && decision.given === undefined && options.timelineFile.nothingNew?.()) return { page: null };
     const source = timelineStretch();
     if (typeof source === 'string') {
       if (source !== 'source-period-unavailable') console.warn('[bundle-memory] v1 timeline page not written: cannot read both source times');
@@ -4696,6 +4759,54 @@ async function runReadBeforeWriteReview(params: {
         { code: 'plan-frontmatter-date', vars: { page: path, field: fault.field, value: quotedId(fault.value) } });
     }
     return null;
+  };
+
+  // The `facts` option: the Host alone writes the pages of facts, from the rows a decision gives.
+  const factsPageRefused = (step: PlanStep): MemoryReviewFailure | null => {
+    if (!coordinator.facts) return null;
+    const page = [...step.updates.map(({ path }) => path), ...(step.deletes ?? []).map(({ path }) => path),
+      ...(step.moves ?? []).flatMap(({ path, destination }) => [path, destination])].find((id) => coordinator.isFactsPage(id)) ??
+      step.updates.find(({ content }) => declaresType(content, FACTS_TYPE))?.path;
+    return page === undefined ? null : scopeRefused('facts-page', 'The Host writes the pages of facts from the "facts" of a decision',
+      { code: 'plan-scope-refused', key: 'plan-facts-page', vars: { page } });
+  };
+  /** The rows of a final decision that are to be looked at again: said once, after which the rest is taken without them. */
+  const factsToMend = (given: GivenFacts): string | null => {
+    const { facts } = coordinator;
+    if (!facts || progress.corrections.includes('plan-fact-row')) return null;
+    try {
+      return faultsText(givenFaults(given, coordinator.diskFacts(), facts.timeZone));
+    } catch (err) {
+      console.warn(`[bundle-memory] the given facts were not checked: ${err instanceof Error ? err.message : String(err)}`.slice(0, 300));
+      return null;
+    }
+  };
+  /** The page that the last writes put each given row on, and the text of those pages. */
+  let factsPlaced: ReadonlyMap<GivenFact, string> = new Map();
+  let factsText: ReadonlyMap<string, string> = new Map();
+  /** The given row on the line that OKFy named when it refused a page of facts, or undefined where that is none of them. */
+  const factAtFault = ({ conceptId, okfyMessage }: ZeroEffectWriteRefusal): GivenFact | undefined => {
+    const text = factsText.get(conceptId);
+    const own = [...factsPlaced].flatMap(([row, page]) => (page === conceptId ? [row] : []));
+    return text === undefined ? undefined : refusedRow(text, okfyMessage, own);
+  };
+  /** The writes that put the given rows on their pages, as those are on disk now. `leave`: pages that are not changed. */
+  const factsWrites = (given: GivenFacts | undefined, leave: ReadonlySet<string>): ConfirmedReviewWrite[] => {
+    const { facts } = coordinator;
+    if (!facts || !given) return [];
+    const root = coordinator.config.bundlePath;
+    const there = coordinator.diskFacts();
+    const pages = new Map(there.pages.map(({ id, text }) => [id, text]));
+    // A page with a change that is not committed is somebody's at work: OKFy writes no such page.
+    const still = new Set([...leave, ...coordinator.changedFacts()]);
+    const { writes, added, known, removed, unusable, placed } = writeFacts(given, there, facts.timeZone, { still,
+      taken: (id) => still.has(id) || lstatSync(join(root, `${id}.md`), { throwIfNoEntry: false }) !== undefined });
+    factsPlaced = placed;
+    factsText = new Map(writes.map(({ id, content }) => [id, content]));
+    const closed = there.pages.filter((one) => one.closed);
+    if (closed.length) console.warn(`[bundle-memory] pages of facts that take no change: ${closed.slice(0, 5).map((one) => `${one.id} (${one.closed})`).join(', ')}${closed.length > 5 ? ` and ${closed.length - 5} more` : ''}`);
+    console.log(`[bundle-memory] facts: ${added} added, ${known} known already, ${removed} removed, ${unusable} left out; ${writes.length} pages`);
+    return writes.map(({ id, mode, content }) => ({ path: id, mode, content, base: mode === 'create' ? 'absent' : digest(pages.get(id)!) }));
   };
 
   // Page structure of an ordinary or idle plan (notes-structure.ts): a notes/ create that continues another page
@@ -4965,7 +5076,9 @@ async function runReadBeforeWriteReview(params: {
   // may be written and folded, the sizes, the dates, the structure. Null: nothing to refuse.
   const planRefused = (step: PlanStep): MemoryReviewFailure | null => {
     const { updates } = step;
-    if (updates.length === 0 && leftOut) return null;
+    const factsPage = factsPageRefused(step);
+    if (factsPage) return factsPage;
+    if (updates.length === 0 && (leftOut || (step.given && !step.deletes && !step.moves && !step.folded))) return null;
     const reserved = timelineReserved(updates);
     if (reserved) return reserved;
     for (const id of step.folded ?? []) {
@@ -5052,12 +5165,15 @@ async function runReadBeforeWriteReview(params: {
     deletes: readonly ReadBeforeWriteDelete[] = [],
     moves: readonly ReadBeforeWriteMove[] = [],
     folded: readonly string[] = [],
+    given?: GivenFacts,
+    leaveFacts: ReadonlySet<string> = new Set(),
   ): Promise<MemoryReviewOutcome | MemoryReviewFailure> => {
     // Every kind of pass: no write of a plan is sent when one of its updates is a Host timeline page or has its type.
     // (The pass's own page comes from the Host as `page`, its folds as `folded`; neither is an update.)
     const reserved = timelineReserved(updates);
     if (reserved) return reserved;
     // A plan with no update of its own carries only the Host's timeline page: no search is needed for it.
+    // Nor for facts: what a row says again is found by the Host.
     const pageOnly = updates.length === 0 && deletes.length === 0 && moves.length === 0 && folded.length === 0;
     // Host Read-Before-Write enforcement: never allow a blind write without search/read.
     if (!searched() && !pageOnly) return searchRequired('plan-search-required');
@@ -5070,6 +5186,12 @@ async function runReadBeforeWriteReview(params: {
       // The same object, not a copy: what may be done about it is kept by it (`mending`).
       if ('ok' in resolved) return resolved.lateFailureCode === undefined ? Object.assign(resolved, lateCode('plan-target-refused')) : resolved;
       writes.push({ path: update.path, mode: update.mode, content: update.content, base: resolved.base });
+    }
+    try {
+      writes.push(...factsWrites(given, leaveFacts));
+    } catch (err) {
+      // Whatever is wrong with the pages of facts, the memory goes on without them.
+      console.error(`[bundle-memory] the facts of a Review are not written: ${err instanceof Error ? err.message : String(err)}`.slice(0, 500));
     }
     if (deletes.length > 0 || moves.length > 0 || folded.length > 0) {
       // The folds go last, after every other write of the plan, its core writes included: a timeline page is marked
@@ -5138,9 +5260,9 @@ async function runReadBeforeWriteReview(params: {
       }
     }
 
-    if (keptPage !== undefined && writes.length === 0) {
-      // Only the Host's page, which an earlier attempt already wrote for this source: nothing to write; the pass is
-      // credited as a no_change, on the page that stands.
+    if (writes.length === 0) {
+      // Only the Host's page, which an earlier attempt already wrote for this source, or facts that are on their pages
+      // already: nothing to write; the pass is credited as a no_change, on the page that stands.
       return {
         ok: true,
         reviewedThroughSequence: maxSafeSequence,
@@ -5148,7 +5270,7 @@ async function runReadBeforeWriteReview(params: {
         reviewedCount: reviewableMessages.length,
         gitCommit: null,
         confirmedWrites: { notesCreated: 0, notesUpdated: 0, coreCreated: 0, coreUpdated: 0 },
-        timelinePageKept: keptPage,
+        ...(keptPage !== undefined ? { timelinePageKept: keptPage } : {}),
       };
     }
 
@@ -5211,10 +5333,31 @@ async function runReadBeforeWriteReview(params: {
     const plan = step.action === 'plan' ? step : undefined;
     let page = ownPage;
     let again = true;
+    /** Pages of facts that stand at another version than Git's, as while a person edits one: the rows go beside them. */
+    const leaveFacts = new Set<string>();
+    let factsAgain = true;
+    let factsLeftOut = 0;
     for (;;) {
       const refusal: { value?: ZeroEffectWriteRefusal } = {};
-      const applied = await executePlan(plan?.updates ?? [], refusal, page, plan?.deletes ?? [], plan?.moves ?? [], plan?.folded ?? []);
+      const applied = await executePlan(plan?.updates ?? [], refusal, page, plan?.deletes ?? [], plan?.moves ?? [], plan?.folded ?? [], step.given, leaveFacts);
       if (applied.ok || applied.writeOutcome !== undefined) return applied;
+      const ofFacts = step.given && refusal.value && coordinator.isFactsPage(refusal.value.conceptId) ? refusal.value : undefined;
+      // The row of this reply that the store named the line of: it alone is at fault, whatever page it went to.
+      const atFault = ofFacts && refusedForItsText(ofFacts) ? factAtFault(ofFacts) : undefined;
+      if (ofFacts && refusedForItsText(ofFacts) && ofFacts.conceptId === FACTS_NAMES_PAGE) {
+        console.warn(`[bundle-memory] the memory store refused the names of facts (${okfyRefusalDetail(ofFacts.okfyCode)}); the rest is written without them`);
+        step.given = { ...step.given!, names: [] };
+        leaveFacts.add(FACTS_NAMES_PAGE);
+        continue;
+      }
+      // A page that was there already: what is wrong with it may be a person's, and its rows may go beside it. Where they are
+      // at fault themselves, the store says so of the new page.
+      const standing = ofFacts !== undefined && !atFault && !ofFacts.wholePlan && ofFacts.baseSha256 !== 'absent' && !leaveFacts.has(ofFacts.conceptId);
+      if (standing && refusedForItsText(ofFacts)) {
+        console.warn(`[bundle-memory] the memory store takes no change of ${ofFacts.conceptId} (${okfyRefusalDetail(ofFacts.okfyCode)}): the rows go beside it`);
+        leaveFacts.add(ofFacts.conceptId);
+        continue;
+      }
       if (refusal.value) {
         // An explicit OKFy refusal before any effect, of a kind the resident
         // can mend in its own text, gets a correction: the
@@ -5233,6 +5376,24 @@ async function runReadBeforeWriteReview(params: {
           again = false;
           continue;
         }
+      }
+      if (ofFacts && !refusedForItsText(ofFacts) && (factsAgain || standing)) {
+        // Nothing against the rows: the Host makes the pages again from what is there now, then without the page that does not hold
+        // still, and after some of these beside every page there is. A row that is to go needs its page, so then one by one.
+        if (!factsAgain) leaveFacts.add(ofFacts.conceptId);
+        if (leaveFacts.size >= MAX_FACTS_LEFT && !step.given!.facts.some(({ remove }) => remove)) for (const { id } of coordinator.diskFacts().pages) if (id !== FACTS_NAMES_PAGE) leaveFacts.add(id);
+        factsAgain = false;
+        continue;
+      }
+      if (ofFacts && refusedForItsText(ofFacts)) {
+        // The store does not take the words of a row: the rest of the decision is written without it, or, where nothing says
+        // which row it is, without the facts of that page.
+        console.warn(`[bundle-memory] the memory store refused ${atFault ? 'a fact' : 'the facts'} for ${ofFacts.conceptId} (${okfyRefusalDetail(ofFacts.okfyCode)}); the rest is written without ${atFault ? 'it' : 'them'}`);
+        const alone = atFault && ++factsLeftOut <= MAX_FACTS_LEFT ? atFault : undefined;
+        const facts = step.given!.facts.filter((row) => (alone ? row !== alone : factsPlaced.get(row) !== ofFacts.conceptId));
+        if (facts.length < step.given!.facts.length) step.given = { ...step.given!, facts };
+        else delete step.given;
+        continue;
       }
       if (!withoutItsWords(step, page, refusal.value) && !(plan && leaveOut(plan, mending.get(applied) ?? unwritten(refusal.value)))) {
         // Late: a write OKFy refused with nothing landed has no code of its own.
@@ -5590,6 +5751,7 @@ async function runReadBeforeWriteReview(params: {
       step = parseReadBeforeWriteStep(responseText, (native && !native.pilotItinerary) || late ? planLimit : 1,
         { tolerant: native !== undefined, late: late !== undefined, ...(native?.handoff && native.needWake ? { needWake: true } : {}),
           ...(deleteAvailable ? { deletes: true } : {}), ...(moveAvailable ? { moves: true } : {}),
+          ...(coordinator.facts && !native?.pilotItinerary ? { facts: true } : {}),
           ...(foldAvailable ? { folds: true } : {}),
           ...(idleWorkAvailable ? { idleWork: true } : {}),
           ...(pressureRecord || gapRecord ? { forNotes: true } : {}),
@@ -5615,6 +5777,16 @@ async function runReadBeforeWriteReview(params: {
     if (!native?.pilotItinerary && step.action === 'plan' && step.updates.length === 0 && !step.deletes && !step.moves && !step.folded &&
         (pressureRecord || step.handoff !== undefined)) {
       step = { ...step, action: 'no_change' };
+    }
+
+    if (step.action !== 'lookup' && step.given) {
+      if (options.lateSource?.saidUnread) {
+        // gap-review-5: what a late pass says beside messages it did not read to the end never covers what was said. The gap stays open
+        // and is read again, which then says it.
+        for (const fact of step.given.facts) if (!/^guess/i.test(fact.basis)) fact.basis = `guess (${fact.basis})`;
+      }
+      const fault = factsToMend(step.given);
+      if (fault !== null && correct({ code: 'plan-fact-row', vars: { fault } }, responseText)) continue rounds;
     }
 
     if (native?.pilotItinerary && step.action !== 'no_change') {
@@ -5763,6 +5935,7 @@ async function runReadBeforeWriteReview(params: {
             n: rbw.maxQueryHits,
             maxTokens: rbw.maxQueryTokens,
             ...(q.type ? { type: q.type } : {}),
+            ...(coordinator.facts ? { facts: true } : {}),
           }), q.type);
         } catch (err) {
           return {
@@ -5772,6 +5945,7 @@ async function runReadBeforeWriteReview(params: {
             reason: `Read-before-write query unavailable/failed: ${err instanceof Error ? err.message : String(err)}`,
           };
         }
+        if (coordinator.facts && q.type !== 'timeline') result = withFacts(result, coordinator, coordinator.facts);
         roundQueries.push(result);
         notRead.queries.shift();
         if (!answerFits()) {
@@ -5871,14 +6045,14 @@ async function runReadBeforeWriteReview(params: {
           unavailable = 'the memory store does not list its pages';
         } else {
           try {
-            listing = await reviewMemory.list();
+            listing = await reviewMemory.list(step.trees.some(({ path }) => inFactsFolder(`${path}/`)) || !coordinator.facts ? undefined : FACTS_TYPE);
           } catch (err) {
             unavailable = `the listing failed: ${err instanceof Error ? err.message : String(err)}`.slice(0, 300);
           }
         }
         roundTrees = [];
         for (const [ti, request] of step.trees.entries()) {
-          roundTrees.push(reviewTreeAnswer(request, listing, unavailable));
+          roundTrees.push(reviewTreeAnswer(request, listing, unavailable, coordinator.facts !== undefined));
           notRead.tree.shift();
           if (!answerFits()) {
             roundTrees.pop();
@@ -6000,15 +6174,16 @@ async function runReadBeforeWriteReview(params: {
           return split;
         }
         saySplit(split.record);
-        // nativeReview.v1TimelineFiles: a no_change still writes its stretch's page, as a plan of that one
-        // write; nothing is credited unless it is confirmed.
+        // nativeReview.v1TimelineFiles: a no_change still writes its stretch's page, with the facts given beside it, as a plan of
+        // nothing else; nothing is credited unless it is confirmed.
         const { page, ...timelineOutcome } = timelinePage(step, false);
-        if (page) {
+        if (page || step.given) {
           const written = await settle(step, page, round, responseText);
           if (written === 'corrected') continue rounds;
           if (!written.ok) return written;
           return {
             ...written,
+            ...timelineOutcome,
             summary: step.summary,
             ...(step.handoff !== undefined ? { handoff: step.handoff } : {}),
             ...(step.needWake ? { needWake: true as const } : {}),
@@ -6068,13 +6243,14 @@ async function runReadBeforeWriteReview(params: {
         return failure;
       }
       const { page, ...timelineOutcome } = timelinePage(step, false);
-      if (page) {
-        // nativeReview.v1TimelineFiles: the page is this pass's one write (its gate runs before it).
+      if (page || step.given) {
+        // nativeReview.v1TimelineFiles: the page, with the facts given beside it, is all this pass writes (its gate runs before it).
         const written = await settle(step, page, round, responseText);
         if (written === 'corrected') continue rounds;
         if (!written.ok) return written;
         return {
           ...written,
+          ...timelineOutcome,
           summary: step.summary,
           ...(step.handoff !== undefined ? { handoff: step.handoff } : {}),
           ...(late && step.incomplete ? { incomplete: true as const } : {}),
