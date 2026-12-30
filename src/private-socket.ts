@@ -9,6 +9,8 @@ export interface PrivateSocketNames {
   scratchPrefix: string;
 }
 
+const CHMOD_UNSUPPORTED = new Set(['EINVAL', 'ENOTSUP', 'EOPNOTSUPP']);
+
 export function listenPrivately(
   server: Server, socketPath: string, names: PrivateSocketNames, log: (line: string) => void,
 ): () => void {
@@ -48,8 +50,24 @@ export function listenPrivately(
 
   const place = async (bound: string): Promise<void> => {
     try {
-      chmodSync(bound, 0o600);
+      // Some filesystems, virtiofs by report, refuse chmod on a socket. The mode it was made with (0777 less
+      // the umask) then stands, also once it is linked outside the private directory.
+      let refused: string | null = null;
+      try {
+        chmodSync(bound, 0o600);
+      } catch (error) {
+        const { code } = error as NodeJS.ErrnoException;
+        if (code === undefined || !CHMOD_UNSUPPORTED.has(code)) throw error;
+        refused = code;
+      }
       const made = lstatSync(bound, { bigint: true });
+      const mode = (Number(made.mode) & 0o777).toString(8).padStart(4, '0');
+      if (refused !== null && (made.mode & 0o022n) !== 0n) {
+        unavailable(`the filesystem doesn't support chmod on a socket (${refused}), and the mode it was made with, ` +
+          `${mode}, lets its group or others connect; start the host with umask 022 or stricter`);
+        server.close();
+        return;
+      }
       for (let attempt = 0; ; attempt++) {
         if (closed) return;
         try {
@@ -80,6 +98,9 @@ export function listenPrivately(
         }
       }
       owned = { dev: made.dev, ino: made.ino };
+      if (refused !== null) {
+        log(`${names.socket} keeps mode ${mode}, as the filesystem doesn't support chmod on a socket (${refused}); only its owner can connect`);
+      }
       log(`${names.socket} listening at ${socketPath}`);
     } catch (error) {
       unavailable(String(error));

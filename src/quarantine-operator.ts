@@ -169,8 +169,9 @@ const MAX_LINE_BYTES = 65_536;
  * own requests. A line over 64 KiB closes its connection.
  *
  * Only its owner can connect: the socket is bound in a private directory
- * beside `socketPath`, made 0600 there, and hard-linked into place, which
- * never replaces what is at the path. A leftover socket nothing listens on is
+ * beside `socketPath`, made 0600 there (or left as it was made, where chmod
+ * on a socket is refused and only its owner can write to it), and hard-linked
+ * into place, which never replaces what is at the path. A leftover socket nothing listens on is
  * unlinked; a live one, or anything that isn't a socket, is left as it is, and
  * the host runs without this socket and says why in the log. Shutdown unlinks
  * the path only while it is still the socket this host made. Nothing waits for

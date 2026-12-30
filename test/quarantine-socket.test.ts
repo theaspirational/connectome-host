@@ -1,5 +1,6 @@
-import { afterEach, beforeEach, expect, test } from 'bun:test';
+import { afterEach, beforeEach, expect, spyOn, test } from 'bun:test';
 import { spawn } from 'node:child_process';
+import * as fs from 'node:fs';
 import {
   existsSync, linkSync, lstatSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, unlinkSync, writeFileSync,
 } from 'node:fs';
@@ -7,6 +8,7 @@ import { connect, createServer, type Server, type Socket } from 'node:net';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { serveIdleStopRequests } from '../src/idle-stop.js';
 import { serveQuarantineRequests } from '../src/quarantine-operator.js';
 
 // The lifecycle of connectome quarantine's own socket (docs/fleet-protocol.md §1.1): what it leaves at its
@@ -125,6 +127,67 @@ test('only the owner can connect, even under umask 000', async () => {
     process.umask(umask);
   }
   expect(lstatSync(path).mode & 0o777).toBe(0o600);
+});
+
+/** Serves `which` under `umask` where chmod on a socket fails with `code`, as on virtiofs (#834). */
+async function serveWithoutChmod(which: 'quarantine' | 'idle-stop', code: string, umask: number): Promise<void> {
+  const real = fs.chmodSync;
+  const refusing = spyOn(fs, 'chmodSync').mockImplementation(((at: fs.PathLike, mode: fs.Mode) => {
+    if (lstatSync(at).isSocket()) throw Object.assign(new Error(`${code}: chmod '${String(at)}'`), { code });
+    return real(at, mode);
+  }) as typeof fs.chmodSync);
+  const before = process.umask(umask);
+  try {
+    if (which === 'quarantine') {
+      await serve();
+    } else {
+      const log = (line: string): void => { lines.push(line); };
+      closers.push(serveIdleStopRequests(path, () => ({ result: 'busy', reason: 'turn' }), log).close);
+      await waitFor(() => lines.some((l) => /^idle-stop socket (listening at|unavailable)/.test(l)), 'the idle-stop socket listens or says why not');
+    }
+  } finally {
+    process.umask(before);
+    refusing.mockRestore();
+  }
+}
+
+for (const which of ['quarantine', 'idle-stop'] as const) {
+  test(`the ${which} socket is placed where chmod isn't supported, when only its owner can connect`, async () => {
+    for (const code of ['EINVAL', 'ENOTSUP', 'EOPNOTSUPP']) {
+      lines = [];
+      await serveWithoutChmod(which, code, 0o022);
+      expect(lines).toEqual([
+        `${which} socket keeps mode 0755, as the filesystem doesn't support chmod on a socket (${code}); only its owner can connect`,
+        `${which} socket listening at ${path}`,
+      ]);
+      expect(lstatSync(path).mode & 0o777).toBe(0o755);
+      await new Promise<void>((done, fail) => {
+        const socket = connect(path, () => { socket.destroy(); done(); });
+        socket.on('error', fail);
+      });
+      closers.pop()!();
+      expect(readdirSync(dir)).toEqual([]);
+    }
+  });
+
+  test(`the ${which} socket isn't placed where chmod isn't supported, when its group or others could connect`, async () => {
+    for (const [umask, mode] of [[0o002, '0775'], [0o020, '0757']] as const) {
+      lines = [];
+      await serveWithoutChmod(which, 'EINVAL', umask);
+      expect(lines).toHaveLength(1);
+      expect(lines[0]).toStartWith(`${which} socket unavailable`);
+      expect(lines[0]).toContain(`(EINVAL), and the mode it was made with, ${mode}, lets its group or others connect`);
+      expect(readdirSync(dir)).toEqual([]);
+    }
+  });
+}
+
+test('any other chmod failure still leaves the host without the socket', async () => {
+  await serveWithoutChmod('quarantine', 'EPERM', 0o077);
+  expect(lines).toHaveLength(1);
+  expect(lines[0]).toStartWith('quarantine socket unavailable');
+  expect(lines[0]).toContain('EPERM');
+  expect(readdirSync(dir)).toEqual([]);
 });
 
 test('a line over 64 KiB closes the connection unanswered; one within it is answered', async () => {
