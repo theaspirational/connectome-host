@@ -100,6 +100,10 @@ async function start(clock: { now: number }, from?: string, seed: ReadonlyArray<
     put('meta/extraction-plan', '---\ntype: ExtractionPlan\ntypes: [Memory, timeline, facts]\n---\nSynthetic plan.\n');
     put(TOPIC, page('Meetings', 'The weekly meeting is on Monday.'));
     for (const [id, content] of seed) put(id, content);
+    // With facts on, the start asks for a commit that declares their type.
+    if (options.facts) for (const args of [['init', '-q', '-b', 'main'], ['add', '-A'], ['commit', '-qm', 'seed']]) {
+      execFileSync('git', ['-C', bundlePath, '-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid', '-c', 'commit.gpgSign=false', ...args]);
+    }
   }
   const pages = (at = 'notes'): string[] => readdirSync(join(bundlePath, at), { withFileTypes: true }).flatMap((entry) =>
     (entry.isDirectory() ? pages(join(at, entry.name)) : [join(at, entry.name).replace(/\.md$/, '')])).sort();
