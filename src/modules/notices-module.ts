@@ -102,8 +102,8 @@ interface Episode {
   since: number;
   /** Reply notices posted or being posted, by channel; one that fails is taken out. */
   notified: Map<string, number>;
-  /** Channels a reply notice reached, which hear when the outage ends,
-   *  whatever became of a later one. */
+  /** Channels a reply notice reached, whatever became of a later one: the
+   *  recovery line goes to these. */
   told: Set<string>;
   /** Channels whose reply notice was refused before it was sent, for a reason
    *  that doesn't park: when, and in which `reconnectEpoch`. */

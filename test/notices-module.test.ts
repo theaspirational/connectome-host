@@ -303,6 +303,54 @@ describe('reactive replies', () => {
     });
   }
 
+  test('a refusal that arrives after its outage ended, or after a reconnect, holds back no later try', async () => {
+    const h = await started();
+    h.alert('credential-unsaved', 'unsaved');
+    for (const during of [
+      () => { h.emit({ type: 'inference:completed', agentName: 'clerk' }); h.alert('hard-down', 'failing'); },
+      () => h.emit({ type: 'mcpl:server-reconnected', serverId: 'zulip', attempts: 1 }),
+    ]) {
+      h.alert('hard-down', 'failing');
+      const before = h.calls.n;
+      const release = h.hold('zulip:grantless');
+      const late = h.incoming('zulip:grantless');
+      during();
+      release();
+      await late;
+      await h.incoming('zulip:grantless');
+      expect(h.calls.n).toBe(before + 2);
+      h.emit({ type: 'inference:completed', agentName: 'clerk' });
+    }
+  });
+
+  // `credential-unsaved` keeps one episode open throughout.
+  for (const end of ['cleared', 'gave way to a status kind while its repeat was landing'] as const) {
+    test(`a channel told of an outage that ${end} hears nothing of the next one's end`, async () => {
+      const h = await started();
+      h.alert('credential-unsaved', 'unsaved');
+      h.alert('auth-rejected', 'rejected', { until: 60_000 });
+      await h.incoming('zulip:dev');
+      if (end === 'cleared') {
+        h.alert('auth-rejected-clear', 'ok');
+      } else {
+        h.setTime(40 * 60_000);
+        const release = h.hold('zulip:dev');
+        const repeat = h.incoming('zulip:dev');
+        h.alert('auth-rejected-clear', 'superseded by quota-unreadable');
+        h.alert('quota-unreadable', 'unreadable');
+        release();
+        await repeat;
+      }
+      await h.settle();
+      expect(h.posts.at(-1)!.text).toBe(replyClearText('clerk'));
+      const before = h.posts.length;
+      h.alert('hard-down', 'failing');
+      h.emit({ type: 'inference:completed', agentName: 'clerk' });
+      await h.settle();
+      expect(h.posts.length).toBe(before);
+    });
+  }
+
   test('a notice that fails only once a new outage has told the channel costs it no clear', async () => {
     const h = await started({}, { brokenServers: ['zulip'], refusal: () => ({ error: 'timed out' }) });
     h.alert('credential-unsaved', 'unsaved');
