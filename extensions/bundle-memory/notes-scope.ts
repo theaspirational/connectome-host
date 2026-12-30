@@ -399,7 +399,7 @@ export class SearchFailedError extends Error {
 export function notesQuery(timeline: boolean, facts = false): Record<string, unknown> {
   return {
     prefix: timeline ? `${TIMELINE_PREFIX}/` : 'notes/', whole_words: true, expand: false,
-    ...(timeline ? {} : { exclude_prefix: `${TIMELINE_PREFIX}/`, ...(facts ? { exclude_type: FACTS_TYPE } : {}) }),
+    ...(timeline ? {} : { exclude_prefix: `${TIMELINE_PREFIX}/`, ...(facts ? { exclude_type: [FACTS_TYPE] } : {}) }),
   };
 }
 

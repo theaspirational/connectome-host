@@ -20,6 +20,8 @@ from okfy_mcp.handlers import h_query, safe_call
 for line in sys.stdin:
     root, args = json.loads(line)
     if 'type' in args: args['type_'] = args.pop('type')
+    if isinstance(args.get('exclude_type'), str):  # the published tool takes a list only, which the handler below it does not say
+        print(json.dumps({'error': 'E', 'message': 'exclude_type is a list'}), flush=True); continue
     print(json.dumps(safe_call(h_query, SimpleNamespace(is_workspace=False, bundle=Bundle(Path(root)), path=Path(root)), **args)), flush=True)
 `;
 
