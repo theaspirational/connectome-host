@@ -156,6 +156,7 @@ const statEntry = (path: Buffer) => lstat(path).catch(error => {
 });
 
 async function syncDirectory(path: string): Promise<void> {
+  if (process.platform === 'win32') return; // Windows can't sync a directory (sync-path.ts).
   const dir = await open(path, constants.O_RDONLY | constants.O_DIRECTORY);
   try { await dir.sync(); } finally { await dir.close(); }
 }

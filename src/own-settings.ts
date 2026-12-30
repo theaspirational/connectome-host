@@ -10,6 +10,7 @@ import { noteRecipeWarning } from './recipe-warnings.js';
 import { strategyMessageCap } from './framework-strategy.js';
 import { shown } from './modules/shown.js';
 import { settingsRoute } from './modules/unknown-tool.js';
+import { syncPath } from './sync-path.js';
 import { PRIVATE_DIR_MODE } from './update/data-swap.js';
 import {
   AVAILABILITY, OWN_SETTING_NAMES, OWN_SETTINGS, OWN_SETTINGS_FILE, OWN_SETTINGS_MAX_BYTES, OWN_SETTINGS_MOUNT,
@@ -120,12 +121,7 @@ function publish(path: string, bytes: Buffer): void {
     // A link fails where `path` is there, so a file written meanwhile is never replaced.
     linkSync(temporary, path);
     // The new name is on disk before the caller removes the parked one, so a crash between the two leaves at least one.
-    const directory = openSync(dirname(path), constants.O_RDONLY | constants.O_DIRECTORY);
-    try {
-      fsyncSync(directory);
-    } finally {
-      closeSync(directory);
-    }
+    syncPath(dirname(path));
   } finally {
     try {
       unlinkSync(temporary);
