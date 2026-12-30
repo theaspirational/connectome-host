@@ -674,6 +674,9 @@ describe('what a start does with the file', () => {
     const older = { [`${REVIEW}.v1PressureStartPercent`]: 40 };
     expect(with_(older)).toMatchObject({ entries: [{ notUsed: null }], recipe: { agent: { contextSoftLimit: 108_800 } } });
     expect(with_({ ...older, 'agent.contextSoftLimit': 100_000 })).toMatchObject({ entries: [{ notUsed: { kind: 'check' } }, { notUsed: null }], recipe: { agent: { contextSoftLimit: 100_000 } } });
+    expect(with_({ ...older, 'agent.contextSoftLimit': 300_000 })).toMatchObject({ entries: [{ notUsed: null }, { notUsed: { kind: 'check' } }], recipe: { agent: { contextSoftLimit: 108_800 } } });
+    const early = dataDir({ own: { [`${REVIEW}.v1EarlyStartPercent`]: 30 } });
+    expect(answer(op, early)).toContain('v1EarlyStartPercent: 30, from your file, and not in force: agent.contextSoftLimit has taken its place');
     expect(with_({ [`${REVIEW}.v1EarlyStartPercent`]: 30 }).entries).toMatchObject([{ notUsed: { fault: expect.stringContaining('has taken the place of') } }]);
     expect(answer(op, dataDir({ own: older }))).toContain('v1PressureStartPercent: 40, from your file, and read as agent.contextSoftLimit');
   });

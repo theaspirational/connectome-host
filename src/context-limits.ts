@@ -76,9 +76,9 @@ export function withContextLimits<T extends LimitFields>(agent: T): { agent: T; 
   const read = readContextLimits(agent);
   if (read === undefined) return { agent };
   if ('fault' in read) return read;
-  const { limits: { soft, hard }, lowered } = read;
+  const { limits: { soft, hard, model }, lowered } = read;
   return {
-    agent: { ...agent, contextSoftLimit: soft, contextHardLimit: hard, contextBudgetTokens: hard, maxStreamTokens: agent.maxStreamTokens ?? Math.floor(hard * STREAM_SHARE) },
+    agent: { ...agent, contextSoftLimit: soft, contextHardLimit: hard, ...(model !== undefined ? { providerModelLimit: model } : {}), contextBudgetTokens: hard, maxStreamTokens: agent.maxStreamTokens ?? Math.floor(hard * STREAM_SHARE) },
     ...(lowered !== undefined ? { lowered } : {}),
   };
 }

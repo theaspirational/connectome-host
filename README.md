@@ -217,7 +217,8 @@ with `agent.contextSoftLimit` and `agent.contextHardLimit`, in tokens, for examp
   window needs more than that limit to be finished at all, so there every Review may go past it by what it holds
   free for itself, about 45000.
 
-Every other figure follows from these. A recipe with `contextBudgetTokens` and the percents of `nativeReview` works as before.
+Every other figure follows from these. A recipe with `contextBudgetTokens` and the percents of `nativeReview` works as before, and its
+forks and subagents take 60% of that budget as their soft limit.
 
 `maintenanceIntervalMs`, at the recipe's top level, is how often
 agent-framework runs its context maintenance pass, in milliseconds: a whole

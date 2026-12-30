@@ -72,6 +72,11 @@ describe('the limit of the model', () => {
 
   test("is the Host's own where the recipe's is higher, and none where nobody knows it", () => {
     expect(figures({ provider: 'anthropic', model: 'claude-haiku-4-5', contextHardLimit: 272_000, providerModelLimit: 1_000_000, mayPassHardLimit: true }).hard).toBe(200_000);
+    // The extension goes by the same: the permission reaches as far as the Host knows, not as far as the recipe says.
+    for (const providerModelLimit of [undefined, null, 1_000_000]) {
+      const { agent } = validateRecipe(recipe({ provider: 'anthropic', model: 'claude-haiku-4-5', contextHardLimit: 160_000, providerModelLimit, mayPassHardLimit: true }));
+      expect(pastHardLimit(contextLimitsOf(agent as never), 160_000)).toBe(200_000);
+    }
     expect(figures({ model: 'some-new-model', contextHardLimit: 272_000, providerModelLimit: null, mayPassHardLimit: true })).toMatchObject({ hard: 272_000, ceiling: 272_000 });
   });
 
@@ -95,7 +100,7 @@ describe('a soft limit too close to the hard one for a Review under it', () => {
   test('with the permission leaves the Review the room past the hard limit that it needs, as the older ceiling did', () => {
     const small = { contextSoftLimit: 36_000, contextHardLimit: 60_000, mayPassHardLimit: true };
     expect(figures({ ...small, providerModelLimit: 872_000 })).toMatchObject({ background: 36_000, hold: 40_616, ceiling: 101_456 });
-    expect(figures({ ...small, model: 'some-new-model' })).toMatchObject({ background: 36_000, hold: 40_616, ceiling: 101_456 });
+    expect(figures({ ...small, model: 'some-new-model' })).toMatchObject({ ceiling: 60_000, background: 15_453 }); // Nobody knows how far.
     expect(figures({ ...small, providerModelLimit: 64_000 })).toMatchObject({ ceiling: 64_000, background: 18_786 });
   });
 });

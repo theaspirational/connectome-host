@@ -117,12 +117,12 @@ export function v1StartsOfSoft(soft: number, hold: number): { background: number
 
 /**
  * In a recipe with the two limits a Review works under the hard one. Under a small hard limit that leaves it no room at the size at
- * which it starts, so it could never be finished: where the person allowed it, its ceiling is then the limit and the reserves it
- * holds, as far as the model takes that. Undefined where the hard limit is the ceiling.
+ * which it starts, so it could never be finished: where the person allowed it and the model's limit is known, its ceiling is then the
+ * limit and the reserves it holds, as far as the model takes that. Undefined where the hard limit is the ceiling.
  */
 export function reviewCeilingPast(limits: ContextLimits | null, of: Omit<V1HoldInput, 'reviewCeilingTokens'>): number | undefined {
-  if (!limits?.mayPassHard || softLimitUnder(limits, of.configuredLimitTokens) < v1OrdinaryAdmissionCap(of)) return undefined;
-  const ceiling = Math.min(limits.model ?? Infinity, of.configuredLimitTokens + of.suffixReserveTokens + of.lookupReserveTokens +
+  if (!limits?.mayPassHard || limits.model === undefined || softLimitUnder(limits, of.configuredLimitTokens) < v1OrdinaryAdmissionCap(of)) return undefined;
+  const ceiling = Math.min(limits.model, of.configuredLimitTokens + of.suffixReserveTokens + of.lookupReserveTokens +
     effectiveNativeOutputReserveTokens(of.outputReserveTokens, of.maxTokens));
   return ceiling > of.configuredLimitTokens ? ceiling : undefined;
 }

@@ -8378,7 +8378,7 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
       }
       for (const edge of [1, 25]) expect(resolve({ ...base, v1CarryTurnsPercent: edge })).toMatchObject({ v1CarryTurnsFraction: edge / 100 });
       expect(() => resolve({ ...base, v1EarlyStartPercent: 50 }))
-        .toThrow('bundle-memory nativeReview.v1EarlyIdleMs must be a positive safe integer, set together with v1EarlyStartPercent');
+        .toThrow('bundle-memory nativeReview.v1EarlyIdleMs must be a positive safe integer, and v1EarlyStartPercent needs it');
       // The idle time alone is a recipe with a soft limit, which says where the pause's Review starts.
       expect(resolve({ ...base, v1EarlyIdleMs: 60_000 })).toMatchObject({ v1EarlyIdleMs: 60_000 });
       expect(resolve({ ...base, v1EarlyIdleMs: 60_000 }).v1EarlyStartFraction).toBeUndefined();
@@ -8512,7 +8512,7 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
       expect(() => resolve({ ...base, v1EarlyStartPercent: 50 })).toThrow('v1EarlyIdleMs must be');
       expect(() => resolve({ ...base, v1EarlyStartPercent: 50, v1EarlyIdleMs: 3_600_000 })).toThrow('v1EarlyIdleMs must be below cacheTtlMs');
       expect(() => resolve({ v1Window: true, v1AutoStart: true, v1EarlyStartPercent: 50, v1EarlyIdleMs: 30_000 }))
-        .toThrow('v1EarlyStartPercent requires cacheTtlMs');
+        .toThrow('v1EarlyIdleMs requires cacheTtlMs');
     });
 
     test('below the fraction nothing starts; at it, after the idle time, one whole-window pass starts without the hold and is credited; the next turn opens the next window', async () => {

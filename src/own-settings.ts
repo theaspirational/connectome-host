@@ -251,13 +251,15 @@ function applyEntries(operator: OperatorRecipe, written: ReadonlyArray<readonly 
   const entries = written.map(([name, value]) => judge(operator.recipe.ownSettings, operator.recipe, name, value));
   let current = operator.recipe;
   let origin = operator.origin;
-  const open = new Set(entries.flatMap((entry, at) => (entry.notUsed === null ? [at] : [])));
+  // The soft limit first: an older entry that it has taken the place of counts where it does not.
+  const open = new Set(entries.flatMap((entry, at) => (entry.notUsed === null ? [at] : [])).sort((a, b) =>
+    Number(entries[b]!.name === SOFT_LIMIT) - Number(entries[a]!.name === SOFT_LIMIT)));
   for (let applied = true; applied && open.size > 0;) {
     applied = false;
     for (const at of open) {
       const { name, value } = entries[at]!;
       const soft = asSoftLimit(name, value, operator.recipe);
-      if (soft === null || (soft !== undefined && entries.some((entry) => entry.name === SOFT_LIMIT))) {
+      if (soft === null || (soft !== undefined && entries.some((entry) => entry.name === SOFT_LIMIT && entry.notUsed === null))) {
         entries[at] = { name, value, notUsed: { kind: 'check', fault: `${SOFT_LIMIT} has taken the place of ${name}, and says when a Memory Review starts, in a pause too.` } };
         open.delete(at);
         continue;
@@ -725,7 +727,7 @@ export function ownSettingsAnswer(input: {
       pending.map((setting) => {
         const later = valueAt(next.recipe, setting.name);
         const fromNextFile = next.entries.some((entry) => entry.name === setting.name && entry.notUsed === null);
-        const value = fromNextFile ? brief(later)
+        const value = fromNextFile || !isDeepStrictEqual(later, valueAt(operator.recipe, setting.name)) ? brief(later)
           : valueAt(operator.recipe, setting.name) !== undefined ? `the recipe's own value, ${recipeValueShown(operator, setting.name)}`
           : 'not set by the recipe or your file';
         return `- ${setting.name}: ${value} at the next start`;
@@ -739,7 +741,8 @@ export function ownSettingsAnswer(input: {
     const inForce = valueAt(start.recipe, setting.name);
     const now = !available ? `not available on this host: the host uses a resident's value for it only ${AVAILABILITY[setting.available].when}`
       : givesWayToSoftLimit(setting, operator.recipe)
-        ? `${brief(start.entries.find((entry) => entry.name === setting.name)?.value)}, from your file, and read as ${SOFT_LIMIT}, which has taken its place`
+        ? `${brief((fromFile(setting.name) ? start : next).entries.find((entry) => entry.name === setting.name)?.value)}, from your file, ` +
+          (fromFile(setting.name) ? `and read as ${SOFT_LIMIT}, which has taken its place` : `and not in force: ${SOFT_LIMIT} has taken its place`)
       : fromFile(setting.name)
         ? `${brief(inForce)}, from your file, and ${recipeOwn(operator, setting.name)}`
       : inForce !== undefined ? `${recipeValueShown(operator, setting.name)}, from the recipe`
