@@ -116,7 +116,10 @@ def live():
 
 
 class Plan:
-    def __init__(self, ident):
+    def __init__(self, ident, actor=None, label=None, span=None):
+        # As OKFy forms it: the caller's word in the subject, its span and itself in trailers.
+        self.message = "".join([f"memory({label})" if label else "memory", f": plan\n\nOkfy-Operation: {ident}",
+                                f"\nOkfy-Span: {span[0]}-{span[1]}" if span else "", f"\nOkfy-Actor: {actor}" if actor else ""])
         self.id, self.ref, self.steps = ident, branch(), {}
         self.old = text("rev-parse", self.ref)
         self.view, self.rows, self.requests, self.first = tree(self.old), [], [], {}
@@ -227,7 +230,7 @@ def publish(a):
     git("read-tree", "--empty", env=index)
     git("update-index", "--index-info", env=index, data="".join(
         f"100644 {text('hash-object', '-w', '--stdin', data=b)}\t{path}\n" for path, b in p.view.items()).encode())
-    new = text("commit-tree", text("write-tree", env=index), "-p", p.old, "-m", f"memory: plan\n\nOkfy-Operation: {p.id}")
+    new = text("commit-tree", text("write-tree", env=index), "-p", p.old, "-m", p.message)
     ready = {"version": 1, "plan_id": p.id, "ref": p.ref, "old": p.old, "new": new, "steps": a["steps"],
              "watched": {c["path"]: c["sha256"] for c in p.core()}, "request": canonical({"bases": p.first, "plan": p.requests})}
     for name, change in {"ready-old": {"old": "1" * 40}, "ready-ref": {"ref": "refs/heads/other"}, "ready-steps": {"steps": a["steps"][::-1] + ["x"]},
@@ -354,7 +357,7 @@ def call(name, a):
         if plan:
             raise Refused("E_PLAN_OPEN")
         assert a["watch"] == ["core/"]
-        plan = Plan(a["plan_id"])
+        plan = Plan(a["plan_id"], a.get("actor"), a.get("label"), a.get("span"))
         out = {"version": 1, "effect": "open", "plan_id": plan.id, "ref": plan.ref, "old": plan.old, "watched": plan.core()}
         if fault("begin-core"):
             out["watched"] = []
@@ -397,7 +400,8 @@ def tool(ident, name, arguments):
 NAMES = ["okfy_query", "okfy_show", "okfy_links", "okfy_write", "okfy_reorganize", "okfy_plan_begin", "okfy_plan_publish",
          "okfy_plan_discard", *(f"okfy_publication_{n}" for n in ("recover", "status", "ledger", "reconcile", "rebase"))]
 TOOLS = [{"name": n, "description": "fixture; action=move|delete", "inputSchema": {"type": "object",
-          "properties": {"watch": {}} if n == "okfy_plan_begin" and "NO_WATCH" not in os.environ else {}}} for n in NAMES if n != os.environ.get("WITHOUT")]
+          "properties": {"watch": {}} if n == "okfy_plan_begin" and "NO_WATCH" not in os.environ
+          else {"label": {}, "span": {}} if n == "okfy_write" else {}}} for n in NAMES if n != os.environ.get("WITHOUT")]
 
 for line in sys.stdin:
     message = json.loads(line)
