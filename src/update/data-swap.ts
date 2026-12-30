@@ -11,14 +11,12 @@ import {
   readdirSync, readlinkSync, readSync, renameSync, rmdirSync, symlinkSync, unlinkSync, writeSync,
 } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
+import { syncPath } from '../sync-path.js';
 import { ContractError, ITEM_UPDATE_DIR } from './contract.js';
 
 export const PRIVATE_DIR_MODE = 0o700;
 
-export function syncPath(path: string): void {
-  const fd = openSync(path, 'r');
-  try { fsyncSync(fd); } finally { closeSync(fd); }
-}
+export { syncPath };
 
 /** Sync the entries of a directory found there, passing over one this
  *  process may not open: no attempt could ever sync it. */

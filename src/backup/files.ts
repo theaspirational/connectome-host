@@ -3,6 +3,7 @@ import {
 } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { createHash, randomUUID } from 'node:crypto';
+import { syncPath } from '../sync-path.js';
 
 export class SafetyError extends Error {}
 
@@ -51,6 +52,8 @@ export function identity(path: string, privateDir = false) {
 }
 
 export function sync(path: string) {
+  // Windows has no O_NOFOLLOW, and syncs no directory (sync-path.ts).
+  if (process.platform === 'win32') return syncPath(path);
   const fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW);
   try { fsyncSync(fd); } finally { closeSync(fd); }
 }

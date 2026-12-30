@@ -40,6 +40,7 @@ import {
   statSync, symlinkSync, truncateSync, unlinkSync, writeSync,
 } from 'node:fs';
 import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
+import { syncPath } from '../sync-path.js';
 
 /** The environment variable through which the entry point names the install's root. */
 export const INSTALL_ROOT_ENV = 'CONNECTOME_INSTALL_ROOT';
@@ -486,8 +487,7 @@ function segment(value: string, what: string): string {
 
 /** Sync a directory, so the renames and links made in it are on disk. */
 export function syncDir(dir: string): void {
-  const fd = openSync(dir, 'r');
-  try { fsyncSync(fd); } finally { closeSync(fd); }
+  syncPath(dir);
 }
 
 /** A write can come back short, as when the disk fills or the file reaches
