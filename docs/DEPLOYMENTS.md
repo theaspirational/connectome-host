@@ -293,8 +293,8 @@ under the working directory):
   owner that no other host uses or will start on the same data. A missing
   recorded data directory replaces start advice. For a failed unit, or one that
   waits for an automatic restart (other than after exit 75, with which a host
-  asks for one), it gives systemd's result, the main exit status or signal, and
-  the count of restart requests, where systemd has them. It also shows up to 40
+  asks for one), it gives any systemd result but `success`, the main exit status
+  or signal, and the count of restart requests, if known. It also shows up to 40
   journal lines of the run that ended, each cut at 150 characters. They aren't
   redacted, so review them before you share them. A unit that waits gets no
   start command. For a failed one, correct the cause before you clear the start

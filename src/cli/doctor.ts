@@ -125,8 +125,8 @@ export async function doctor(
 /** 'looping' is between a run that ended and the restart that systemd has scheduled. */
 type Runs = 'running' | 'looping' | 'changing' | 'failed' | 'stopped';
 
-/** The next step of every other line while the shell daemon is failed or waits for a restart: a start of the host pulls the
- *  daemon in, and succeeds even where systemd refuses the daemon. */
+/** While the shell daemon is failed or waits for a restart, the next step for a host that isn't up, a missing or refused
+ *  socket and a broken recipe: a start of the host pulls the daemon in, and succeeds even where systemd refuses the daemon. */
 const SHELL_FIRST = 'put the shell daemon right first, as its line says, then run doctor again.';
 
 function checkService(report: Report, sys: ServiceSystem, typed: string, units: ServiceUnits | null,
