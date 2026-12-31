@@ -706,8 +706,8 @@ events; it learns about children by calling these tools.
 ### 4.3 Launch
 
 A child is `<process.execPath> <process.argv[1]> <recipePath> --headless`,
-spawned detached with env `{...process.env, ...env, AGENT_TIMEZONE, DATA_DIR, CONNECTOME_UPDATE_CHECK=0, CONNECTOME_FLEET_CHILD=1, MCPL_AGENT_OVERLAY_FILE}`,
-less `CONNECTOME_INSTALL_ROOT`, so a child is never an install's host, `CONNECTOME_IDLE_STOP`, and `CONNECTOME_FLEET_BEGIN`, which the fleet sets again for a gated child, and
+spawned detached with env `{...process.env, ...env, AGENT_TIMEZONE, DATA_DIR, CONNECTOME_UPDATE_CHECK=0, MCPL_AGENT_OVERLAY_FILE}`,
+less `CONNECTOME_INSTALL_ROOT`, so a child is never an install's host, and `CONNECTOME_FLEET_BEGIN`, which the fleet sets again for a gated child, and
 no `cwd`, so it runs in the parent's working directory.
 The parent waits for the socket file, connects, sends `subscribe`, and waits
 for `lifecycle:ready`.
@@ -740,13 +740,13 @@ record says `starting` or `ready` and its pid is in use, whatever dataDir it
 gives: it would start a second process beside that child, or leave it running
 untracked. These checks narrow races but are not a cross-process lock.
 
-**No subfleets.** Every launch path first loads the child recipe in the parent,
-with the environment the child would get, including the `env` of its fleet
-entry where the launch applies it. If the recipe declares `modules.fleet`
-(`true` or an object), the launch starts no process. It may still reattach to
-the child's earlier process (§4.5), so that it can be stopped, and is refused
-otherwise. If the recipe can't be loaded at all, the check is skipped and the
-normal spawn-time failure surfaces instead. Depth-1 keeps the
+**No subfleets.** Every launch path first reads the child recipe in the parent,
+as written, with no `${VAR}` replaced. If it declares `modules.fleet` (`true` or
+an object), the launch starts no process and clears no files. It may still
+reattach to the child's earlier process (§4.5), so that `fleet--kill` can stop
+it, and is refused otherwise. If the recipe can't be read, the check is skipped.
+The child then reads the recipe again itself, so a source that fails or answers
+differently the first time can still start a nested fleet. Depth-1 keeps the
 cross-process agent tree tractable; rationale in
 [`history/UNIFIED-TREE-PLAN.md`](./history/UNIFIED-TREE-PLAN.md) §6.
 

@@ -126,4 +126,41 @@ describe('a host with autoStart children', () => {
     expect(await exit).toBe(0);
     socket.destroy();
   }, 60_000);
+
+  // Bun reads .env in each process, so a child can have a variable that the
+  // environment its parent gives it leaves out, as with CONNECTOME_IDLE_STOP.
+  test('refuses one with a fleet of its own, whatever variables its recipe needs, and starts one without', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'fleet-autostart-nested-'));
+    dirs.push(dir);
+    writeFileSync(join(dir, '.env'), 'CONNECTOME_IDLE_STOP=1\n');
+    const write = (name: string, systemPrompt: string, fleet: unknown): void => writeFileSync(join(dir, `${name}.json`),
+      JSON.stringify({ name, agent: { name, provider: 'mock', systemPrompt }, modules: { ...RECIPE.modules, fleet } }));
+    const needsBoth = '${CONNECTOME_IDLE_STOP} ${ENTRY_ONLY}';
+    write('leaf', 'x', false);
+    write('plain', needsBoth, false);
+    write('nested', needsBoth, { children: [{ name: 'leaf', recipe: 'leaf.json', dataDir: 'leaf' }] });
+    write('parent', 'x', {
+      children: ['nested', 'plain'].map((name) => ({ name, recipe: `${name}.json`, dataDir: name, env: { ENTRY_ONLY: 'set' } })),
+    });
+    pidFiles.push(...['leaf', 'plain', 'nested'].map((name) => join(dir, name, 'headless.pid')));
+    const { ENTRY_ONLY: _, CONNECTOME_IDLE_STOP: __, ...env } = process.env;
+    const host = spawn('bun', [INDEX_PATH, 'parent.json', '--headless'], {
+      cwd: dir, env: { ...env, DATA_DIR: join(dir, 'main') }, stdio: ['ignore', 'ignore', 'pipe'],
+    });
+    hosts.push(host);
+    const exit = new Promise<number | null>((done) => host.once('exit', (code) => done(code)));
+    let printed = '';
+    host.stderr!.on('data', (chunk) => { printed += String(chunk); });
+
+    await until(() => existsSync(join(dir, 'plain', 'ipc.sock')), 20_000, 'the child without a fleet starts');
+    await until(() => printed.includes('[fleet] autoStart "nested" failed') || existsSync(join(dir, 'leaf', 'ipc.sock')),
+      20_000, 'the child with a fleet is refused, or starts its own child');
+    expect(printed).toContain(`the recipe at ${join(dir, 'nested.json')} declares a 'fleet' module of its own`);
+    expect(existsSync(join(dir, 'nested'))).toBe(false);
+
+    const socket = await connectWhenAccepting(join(dir, 'main', 'ipc.sock'));
+    socket.write(JSON.stringify({ type: 'shutdown' }) + '\n');
+    expect(await exit).toBe(0);
+    socket.destroy();
+  }, 60_000);
 });

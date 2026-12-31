@@ -1,5 +1,5 @@
 import { describe, test, expect, beforeAll, afterAll, spyOn } from 'bun:test';
-import { existsSync, mkdirSync, mkdtempSync, renameSync, writeFileSync, rmSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, writeFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -147,6 +147,18 @@ describe('FleetModule — no-subfleets invariant', () => {
     expect(result.success).toBe(true);
   });
 
+  test('a recipe with a fleet module is rejected as one, not for the data directory, where another child runs', async () => {
+    const plain = { name: 'Plain', agent: { name: 'inner', systemPrompt: 'x' }, modules: {} };
+    expect((await runLaunch(plain)).success).toBe(true);
+    const [recipe, dataDir] = [join(tmpDir, 'sharing.json'), join(tmpDir, `child-${launches}`)];
+    writeFileSync(recipe, JSON.stringify({ ...plain, modules: { fleet: true } }));
+    const result = await activeFleets.at(-1)!.handleToolCall({
+      id: 'sharing', name: 'launch', input: { name: 'sharing', recipe, dataDir },
+    }) as ToolResultLike;
+    expect(result.error).toContain('nested fleets are not supported');
+    expect(result.error).not.toContain('fleet--kill');
+  });
+
   /** A started fleet with one autoStart entry, whose env alone sets the variable that its nested recipe needs. */
   async function fleetWithEntry(name: string, children?: object): Promise<{ fleet: FleetModule; recipe: string; dataDir: string }> {
     const recipe = join(tmpDir, `${name}.json`);
@@ -171,7 +183,7 @@ describe('FleetModule — no-subfleets invariant', () => {
     return { fleet, recipe, dataDir };
   }
 
-  test('a recipe with a fleet module that loads only with its fleet entry\'s env is rejected before anything starts', async () => {
+  test('a recipe with a fleet module that needs its fleet entry\'s env to load is rejected before anything starts', async () => {
     expect(process.env.NO_SUBFLEETS_ENTRY_ONLY).toBeUndefined();
     const logged: string[] = [];
     const errors = spyOn(console, 'error').mockImplementation((...args: unknown[]) => { logged.push(args.map(String).join(' ')); });
@@ -210,7 +222,9 @@ describe('FleetModule — no-subfleets invariant', () => {
       expect(fleet.getChildren().get(name)!.exitReason).toStartWith('adoption unresolved;');
       const call = async (tool: string) => await fleet.handleToolCall({ id: tool, name: tool, input: { name } }) as ToolResultLike;
 
-      expect((await call('restart')).error).toContain("couldn't reattach to a child there");
+      const unreachable = await call('restart');
+      expect(unreachable.error).toContain('nested fleets are not supported');
+      expect(unreachable.error).toContain(`The earlier process of 'living' (pid ${running.pid}) may still be running`);
       expect(processEnded(running.pid)).toBe(false);
 
       renameSync(`${socketPath}.away`, socketPath);
@@ -218,8 +232,12 @@ describe('FleetModule — no-subfleets invariant', () => {
       expect(await call('kill')).toMatchObject({ success: true });
       await running.exited;
 
+      const pidPath = join(dataDir, 'headless.pid');
+      writeFileSync(pidPath, String(running.pid));
       const again = await call('restart');
       expect(again.success).toBe(false);
+      expect(again.error).not.toContain('may still be running');
+      expect(readFileSync(pidPath, 'utf8')).toBe(String(running.pid));
       expect(again.error).toContain('nested fleets are not supported');
       expect(again.error).toContain("then call fleet--restart for 'living', which keeps its env");
       expect(fleet.getChildren().get(name)).toMatchObject({ pid: running.pid, process: null });

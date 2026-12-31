@@ -1,8 +1,8 @@
-- **Fleet:** a fleet child whose recipe loads only with the `env` of its fleet
-  entry, such as one with a `${VAR}` set only there, can no longer run a fleet
-  of its own (#410). The parent now checks the recipe with the child's
-  environment, so it refuses that launch as it does any other nested fleet. If
-  you have such a child, stop it before you update and remove `fleet` from its
-  recipe's modules: once stopped, by a `fleet--restart` too, it won't start
-  again until you do. A nested child that is still running can now be
-  reattached to by `fleet--restart` and then stopped, whatever its recipe needs.
+- **Fleet:** a fleet child whose recipe has a `fleet` module of its own is now
+  refused also when this host can't fill in the recipe's variables, such as a
+  `${VAR}` set only in the `env` of the child's fleet entry (#410). Such a child
+  used to start, and to run its own fleet. If you have one, stop it before you
+  update, and remove `fleet` from its recipe's modules: it won't start again
+  until you do. If one is still running and this host lost touch with it,
+  `fleet--restart` can reattach to it once it answers on its socket, and
+  `fleet--kill` then stops it.

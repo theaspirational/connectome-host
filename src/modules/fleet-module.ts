@@ -23,7 +23,7 @@ import { join, resolve, isAbsolute } from 'node:path';
 import { uptime } from 'node:os';
 import { type IncomingCommand, type WireEvent, type PanelResponseEvent, type UpdateResponseEvent, matchesSubscription } from './fleet-types.js';
 import type { SwitchRequest } from '../update/quiesce.js';
-import { loadRecipeDetailed } from '../recipe.js';
+import { readRecipeDocument } from '../recipe-document.js';
 import { REDUCER_REQUIRED_EVENTS } from '../state/agent-tree-reducer.js';
 import { parseCommand } from '../command-name.js';
 import { AGENT_OVERLAY_FILE_ENV, AGENT_OVERLAY_FILE_NAME } from '../mcpl-config.js';
@@ -1264,17 +1264,17 @@ export class FleetModule implements Module {
       ? input.recipe
       : resolve(process.cwd(), input.recipe);
 
-    const dataDir = fleetChildDataDir(input);
-    const env = fleetChildEnv(process.env, input.env, this.config.timeZone, dataDir);
-
+    // Read as written: a load here could fail on a variable only the child
+    // has, and no variable's value changes whether there is a fleet module.
     let nested = false;
     try {
-      const childRecipe = (await loadRecipeDetailed(recipePath, { fetchSystemPrompt: false, env })).recipe;
-      const fleetField = childRecipe.modules?.fleet;
-      nested = fleetField === true || (typeof fleetField === 'object' && fleetField !== null);
+      const { modules } = (await readRecipeDocument(recipePath)).raw as { modules?: { fleet?: unknown } };
+      nested = modules?.fleet === true || (typeof modules?.fleet === 'object' && modules.fleet !== null);
     } catch {
-      // The child loads the recipe itself, and says why it can't.
+      // The child reads the recipe itself, and says why it can't.
     }
+
+    const dataDir = fleetChildDataDir(input);
 
     const socketPath = join(dataDir, 'ipc.sock');
     const subscription = input.subscription ?? this.config.defaultSubscription;
@@ -1324,10 +1324,31 @@ export class FleetModule implements Module {
           existing.adopting = false;
         }
       }
-      await this.cleanupStaleChildFiles(existing);
+      if (!nested) await this.cleanupStaleChildFiles(existing);
     }
     const staleAtReconciliation = staleReason();
     if (staleAtReconciliation) return staleRefusal('checked the files an earlier run left', staleAtReconciliation);
+    // Refused only after trying to reattach, above: a nested child that still
+    // runs has to be reattached to before fleet--kill can stop it.
+    if (nested) {
+      const running = existing && this.mayBeRunning(existing)
+        ? ` The earlier process of '${name}' (pid ${existing.pid}) may still be running: fleet--restart for '${name}' ` +
+          `reattaches to it once it answers on its socket, and fleet--kill can stop it then.`
+        : '';
+      const again = existing?.env !== undefined && existing.dataDir === dataDir && existing.recipePath === recipePath
+        ? `call fleet--restart for '${name}', which keeps its env, as fleet--launch doesn't`
+        : input.env !== undefined
+          ? `restart this host, which then launches '${name}' with its entry's env, as fleet--launch doesn't`
+          : 'call fleet--launch again';
+      return {
+        success: false,
+        isError: true,
+        error:
+          `Nothing was launched: the recipe at ${recipePath} declares a 'fleet' module of its own, and a fleet ` +
+          `child can't run one, since nested fleets are not supported.${running} Remove 'fleet' from that recipe's ` +
+          `modules, then ${again}.`,
+      };
+    }
     const others = [...this.children.values()].filter((c) => c.name !== name && c.dataDir === dataDir);
     const sharer = this.sharersIn(dataDir, name)[0];
     if (sharer) {
@@ -1385,24 +1406,6 @@ export class FleetModule implements Module {
           `be running there, and a launch now would leave that process running untracked. fleet--restart for ` +
           `'${name}' reattaches to it once it answers on its socket, and fleet--kill can stop it then. If it keeps ` +
           `refusing, pid ${existing.pid} may belong to another process: ask whoever runs this host to check it.`,
-      };
-    }
-
-    // Refused only here, where a new process would start: an earlier one that
-    // may still run is reattached to or named above, so that it can be stopped.
-    if (nested) {
-      const again = existing?.env !== undefined && existing.dataDir === dataDir && existing.recipePath === recipePath
-        ? `call fleet--restart for '${name}', which keeps its env, as fleet--launch doesn't`
-        : input.env !== undefined
-          ? `restart this host, which then launches '${name}' with its entry's env, as fleet--launch doesn't`
-          : 'call fleet--launch again';
-      return {
-        success: false,
-        isError: true,
-        error:
-          `Nothing was launched: the recipe at ${recipePath} declares a 'fleet' module of its own, and a fleet ` +
-          `child can't run one, since nested fleets are not supported. Remove 'fleet' from that recipe's ` +
-          `modules, then ${again}.`,
       };
     }
 
@@ -1483,6 +1486,7 @@ export class FleetModule implements Module {
       `\n--- launch ${new Date().toISOString()} recipe=${recipePath} pid=parent:${process.pid} ---\n`);
 
     const gated = this.childrenFile !== null;
+    const env = fleetChildEnv(process.env, input.env, this.config.timeZone, dataDir);
     if (gated) env[FLEET_BEGIN_ENV] = 'line';
     let proc: ChildProcess | undefined;
     try {
