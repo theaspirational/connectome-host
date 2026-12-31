@@ -214,7 +214,7 @@ function ChildNote(props: { msg: Message }) {
   const said = (): string => (props.msg.blocks?.[1] as { text?: string } | undefined)?.text ?? props.msg.text;
   return (
     <details class="msg-enter text-xs text-neutral-500" title="What was written to this child, which its parent's agent has been told.">
-      <summary class="cursor-pointer truncate hover:text-neutral-300">→ {props.msg.toChild}: {said()}</summary>
+      <summary class="cursor-pointer truncate touch:min-w-[min(100%,10rem)] hover:text-neutral-300">→ {props.msg.toChild}: {said()}</summary>
       <div class="mt-1 ml-4 font-mono whitespace-pre-wrap">{props.msg.text}</div>
     </details>
   );
