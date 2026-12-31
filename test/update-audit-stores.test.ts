@@ -183,6 +183,22 @@ function makeDataDir(name: string, sessions: Array<{ namespace: string; crossed:
   return makeDataDirWith(name, sessions.map((session) => (store: string) => copyStore(store, session.namespace, session.crossed)));
 }
 
+/** Names no active session, so every session's store counts: for a test of
+ *  why a store fails, not of whether it counts. */
+function everyStoreCounts(dir: string): void {
+  const manager = new SessionManager(dir);
+  manager.save({ ...manager.load(), activeSessionId: '' });
+}
+
+/** The line for `stores` failures that `dir`'s audit doesn't count. */
+function uncountedLine(dir: string, stores: number): string {
+  return (stores === 1
+    ? `${dir}: 1 store of sessions other than the active one was refused or couldn't be audited, as said above. A start doesn't open it, so it isn't counted as a failure. `
+    : `${dir}: ${stores} stores of sessions other than the active one were refused or couldn't be audited, as said above. A start doesn't open them, so they aren't counted as a failure. `) +
+    'A later `/session switch` to such a session can fail the same way and leave the host with no session, and its next ' +
+    'start then opens that session. So before you switch to one, do what its line says. Until then, its store can stay as it is.';
+}
+
 async function audit(dirs: string[], options: AuditOptions = {}): Promise<{ status: number; lines: string[]; failed: string[] }> {
   const lines: string[] = [];
   const failed: string[] = [];
@@ -695,6 +711,7 @@ describe('the store audit', () => {
       { namespace: 'agents/Kid', crossed: true },
     ]);
     saveRecipe(dir, { ...DEFAULT_RECIPE, agent: { ...DEFAULT_RECIPE.agent, name: 'Kid' } });
+    everyStoreCounts(dir);
     const { status, lines, failed } = await audit([dir]);
     expect(status).toBe(1);
     expect(failed.map((line) => line.slice(0, line.indexOf(': ')))).toEqual([`${stores[1]} (agents/Kid)`]);
@@ -894,6 +911,7 @@ describe('the store audit', () => {
     const [, second, third] = Object.values(manager.load().sessions).map((meta) => meta.id);
     writeFileSync(join(dir, 'sessions', `${second}.import-source.json`), JSON.stringify({ agentName: 'Bob' }));
     writeFileSync(join(dir, 'sessions', `${third}.import-source.json`), JSON.stringify({ agentName: 'Carol' }));
+    everyStoreCounts(dir);
     const { status, lines, failed } = await audit([dir]);
     expect(status).toBe(1);
     expect(lines.filter((line) => !failed.includes(line))).toEqual([
@@ -954,7 +972,8 @@ describe('the store audit', () => {
     const { status, failed, lines } = await audit([dir]);
     expect(lines).toContain(`${stores[1]} (agents/Dana): opens`);
     expect(status).toBe(1);
-    expect(failed.map((line) => line.slice(0, line.indexOf(': '))).sort()).toEqual([`${stores[0]} (agents/Claude)`, `${stores[1]} (agents/Claude)`].sort());
+    expect(failed.map((line) => line.slice(0, line.indexOf(': ')))).toEqual([`${stores[0]} (agents/Claude)`]);
+    expect(lines.some((line) => line.startsWith(`${stores[1]} (agents/Claude): refused: `))).toBe(true);
   });
 
   test("a listed session with no store is said, and a store the audit can't reach is not audited", async () => {
@@ -974,6 +993,7 @@ describe('the store audit', () => {
     index.sessions['blocked/inner'] = { ...index.sessions[Object.keys(index.sessions)[0]!]!, id: 'blocked/inner' };
     manager.save(index);
     writeFileSync(join(dir, 'sessions', 'blocked'), 'not a directory');
+    everyStoreCounts(dir);
     const second = await audit([dir]);
     expect(second.status).toBe(1);
     expect(second.failed).toEqual([expect.stringMatching(new RegExp(`^Couldn't audit ${join(dir, 'sessions', 'blocked', 'inner')}: it can't be reached: ENOTDIR`))]);
@@ -998,6 +1018,7 @@ describe('the store audit', () => {
         const path = join(stores[1]!, entry);
         return statSync(path).isFile() ? `${entry}: ${readFileSync(path, 'hex')}` : `${entry}/`;
       });
+      everyStoreCounts(dir);
       const before = contents();
       let reason = '';
       try {
@@ -1251,6 +1272,7 @@ describe('the store audit', () => {
       { namespace: 'agents/agent', crossed: false },
       { namespace: 'agents/agent', crossed: true },
     ]);
+    everyStoreCounts(dir);
     const close = spyOn(ContextManager.prototype, 'close');
     try {
       expect((await audit([dir])).status).toBe(1);
@@ -1441,6 +1463,7 @@ describe("what a strategy's open and an index can do", () => {
     writeFileSync(join(dir, 'sessions.json'), JSON.stringify(index));
     const outside = new SessionManager(dir).getStorePath(escaped);
     await copyStore(outside, 'agents/agent', false);
+    everyStoreCounts(dir);
     const opened: string[] = [];
     const openStore = JsStore.open.bind(JsStore);
     const opening = spyOn(JsStore, 'open').mockImplementation((config) => {
@@ -1988,14 +2011,16 @@ describe("which fleet children an audit follows, and how", () => {
   test("a child's opens line isn't a failure whatever its path holds, though another of its stores was refused", async () => {
     const parent = await makeDataDir('parent', [{ namespace: 'agents/agent', crossed: false }]);
     const child = await makeDataDirWith('kid ): refused: dir', [
+      (store) => copyStore(store, 'agents/agent', true),
       (store) => copyStore(store, 'agents/agent', false),
       (store) => copyStore(store, 'agents/agent', true),
     ]);
     saveRecipe(parent.dir, { ...DEFAULT_RECIPE, modules: { ...DEFAULT_RECIPE.modules, fleet: { children: [{ name: 'kid', recipe: childRecipe('kid'), dataDir: child.dir }] } } });
     const { status, lines, failed } = await audit([parent.dir]);
     expect(status).toBe(1);
-    expect(lines).toContain(`${child.stores[0]} (agents/agent): opens`);
-    expect(failed).toEqual([expect.stringMatching(new RegExp(`^${child.stores[1]!.replace(/[)(]/g, '\\$&')} \\(agents/agent\\): refused: store topology rejected: `))]);
+    expect(lines).toContain(`${child.stores[1]} (agents/agent): opens`);
+    expect(lines).toContain(uncountedLine(child.dir, 1));
+    expect(failed).toEqual([expect.stringMatching(new RegExp(`^${child.stores[0]!.replace(/[)(]/g, '\\$&')} \\(agents/agent\\): refused: store topology rejected: `))]);
   }, 90_000);
 
   test("a child's directory that is a link to nothing can't be audited, and isn't read as one that isn't there yet", async () => {
@@ -2338,6 +2363,7 @@ describe("which fleet children an audit follows, and how", () => {
       const index = JSON.parse(readFileSync(join(child.dir, 'sessions.json'), 'utf8'));
       const away = relative(join(child.dir, 'sessions'), join(elsewhere, 'away'));
       index.sessions[away] = { ...index.sessions[index.activeSessionId], id: away };
+      index.activeSessionId = away;
       writeFileSync(join(child.dir, 'sessions.json'), JSON.stringify(index));
       const outsideStore = new SessionManager(child.dir).getStorePath(away);
       await copyStore(outsideStore, 'agents/agent', false);
@@ -2440,6 +2466,76 @@ describe("which fleet children an audit follows, and how", () => {
   }, 60_000);
 });
 
+describe('which failures an audit counts', () => {
+  const good = { namespace: 'agents/agent', crossed: false };
+  const crossed = { namespace: 'agents/agent', crossed: true };
+  const refused = (store: string) => expect.stringMatching(new RegExp(`^${literally(store)} \\(agents/agent\\): refused: store topology rejected: `));
+
+  test("a refused store of a session that isn't the active one is said, with one line for them all, and the audit exits 0", async () => {
+    for (const others of [1, 2]) {
+      const { dir, stores } = await makeDataDir(`data-${others}`, [good, ...Array.from({ length: others }, () => crossed)]);
+      const { status, lines, failed } = await audit([dir]);
+      expect(lines).toEqual([`${stores[0]} (agents/agent): opens`, ...stores.slice(1).map(refused), uncountedLine(dir, others)]);
+      expect(failed).toEqual([]);
+      expect(status).toBe(0);
+    }
+  });
+
+  test("the active session's refused store counts, and another session's beside it doesn't", async () => {
+    const { dir, stores } = await makeDataDir('data', [crossed, crossed]);
+    const { status, lines, failed } = await audit([dir]);
+    expect(lines).toEqual([refused(stores[0]!), refused(stores[1]!), uncountedLine(dir, 1)]);
+    expect(failed).toEqual([refused(stores[0]!)]);
+    expect(status).toBe(1);
+  });
+
+  test('every store counts where the index names no active session, or one it does not list', async () => {
+    for (const [kind, active] of [['missing', undefined], ['empty', ''], ['unlisted', 'deadbeef']] as const) {
+      const { dir, stores } = await makeDataDir(kind, [good, crossed]);
+      const path = join(dir, 'sessions.json');
+      writeFileSync(path, JSON.stringify({ ...JSON.parse(readFileSync(path, 'utf8')), activeSessionId: active }));
+      const { status, lines, failed } = await audit([dir]);
+      expect(lines, kind).toEqual([`${stores[0]} (agents/agent): opens`, refused(stores[1]!)]);
+      expect(failed, kind).toEqual([refused(stores[1]!)]);
+      expect(status, kind).toBe(1);
+    }
+  });
+
+  test('with no sessions.json, the store from before sessions counts, since a start opens it', async () => {
+    const dir = join(root, 'data');
+    mkdirSync(dir);
+    await copyStore(join(dir, 'store'), 'agents/agent', true);
+    const { status, failed } = await audit([dir]);
+    expect(failed).toEqual([refused(join(dir, 'store'))]);
+    expect(status).toBe(1);
+  });
+
+  test("a fleet child's active session counts, and its other sessions don't, whatever else failed there", async () => {
+    const { dir, stores } = await makeDataDir('parent', [good]);
+    const fine = await makeDataDir('fine', [good, crossed]);
+    const broken = await makeDataDir('broken', [crossed, crossed]);
+    const withChildren = (children: Array<{ dir: string }>) => saveRecipe(dir, {
+      ...DEFAULT_RECIPE,
+      modules: { ...DEFAULT_RECIPE.modules, fleet: { children: children.map((child) => ({ name: basename(child.dir), recipe: childRecipe('kid'), dataDir: child.dir })) } },
+    });
+    withChildren([fine]);
+    const alone = await audit([dir]);
+    // Between them come lines the libraries print in the child's process.
+    expect(alone.lines.filter((line) => line.startsWith(root))).toEqual([
+      `${stores[0]} (agents/agent): opens`, expect.stringContaining(`${fine.dir}: audited as `),
+      `${fine.stores[0]} (agents/agent): opens`, refused(fine.stores[1]!), uncountedLine(fine.dir, 1),
+    ]);
+    expect(alone.failed).toEqual([]);
+    expect(alone.status).toBe(0);
+    withChildren([fine, broken]);
+    const both = await audit([dir]);
+    expect(both.lines).toContainEqual(refused(broken.stores[1]!));
+    expect(both.lines).toContain(uncountedLine(broken.dir, 1));
+    expect(both.failed).toEqual([refused(broken.stores[0]!)]);
+    expect(both.status).toBe(1);
+  }, 90_000);
+});
+
 describe('which stores an audit opens, by where they lie', () => {
   test("a session's store that is a link out of its data directory isn't opened, nor is one that is a link to nothing, which isn't made either", async () => {
     const { dir, stores } = await makeDataDir('data', [
@@ -2453,6 +2549,7 @@ describe('which stores an audit opens, by where they lie', () => {
     rmSync(stores[2]!, { recursive: true });
     const nowhere = join(root, 'not-there');
     symlinkSync(nowhere, stores[2]!);
+    everyStoreCounts(dir);
     const { status, failed } = await audit([dir]);
     expect(status).toBe(1);
     expect(failed.sort()).toEqual([
@@ -2539,6 +2636,7 @@ describe('which stores an audit opens, by where they lie', () => {
       { namespace: 'agents/agent', crossed: false },
       { namespace: 'agents/agent', crossed: false },
     ]);
+    everyStoreCounts(dir);
     const real = realpathSync(stores[1]!);
     const inner = join(stores[2]!, 'inner');
     mkdirSync(inner);
@@ -2602,6 +2700,7 @@ describe('which stores an audit opens, by where they lie', () => {
       renameSync(join(stores[i]!, 'records.log'), moved);
       symlinkSync(moved, join(stores[i]!, 'records.log'));
     }
+    everyStoreCounts(dir);
     for (const options of [{}, { within: [dir] }] as AuditOptions[]) {
       const onTrial = options.within !== undefined;
       const { status, failed } = await audit([dir], options);
@@ -2620,6 +2719,7 @@ describe('which stores an audit opens, by where they lie', () => {
     symlinkSync(nowhere, join(stores[0]!, 'records.log'));
     const loop = join(stores[1]!, 'loop');
     symlinkSync(loop, loop);
+    everyStoreCounts(dir);
     const { status, failed } = await audit([dir]);
     expect(status).toBe(1);
     expect(failed).toEqual([
@@ -2650,6 +2750,7 @@ describe('which stores an audit opens, by where they lie', () => {
     const loop = join(dir, 'sessions', 'loop');
     symlinkSync(loop, loop);
     const looped = join(loop, 'inner');
+    everyStoreCounts(dir);
     for (const options of [{}, { skip: [stores[0]!], within: [dir] }] as AuditOptions[]) {
       const { status, lines, failed } = await audit([dir], options);
       expect(status).toBe(1);
@@ -2710,7 +2811,7 @@ describe('a host on trial, before its commit', () => {
     };
   }
 
-  test("audits every store it would open only after its commit under a place its fallback undoes, leaves its active session to its own start, and a store it can't open ends the start with `current` as it was", async () => {
+  test("audits every store it would open only after its commit under a place its fallback undoes, leaves its active session to its own start, and a fleet child's store it can't open ends the start with `current` as it was", async () => {
     const { dir, stores } = await makeDataDir('data', [
       { namespace: 'agents/agent', crossed: false },
       { namespace: 'agents/agent', crossed: true },
@@ -2758,10 +2859,12 @@ describe('a host on trial, before its commit', () => {
     const message = result.message!;
     expect(result.refused).toBe(true);
     expect(message).toStartWith("This release couldn't open every store that it opens only after its commit. So it starts none of its agents, and the next start goes back to 0.10.2:\n");
-    expect(message).toContain(`\n${stores[1]} (agents/agent): refused: store topology rejected: `);
+    expect(message).not.toContain(stores[1]!);
+    expect(logged.some((line) => line.startsWith(`[update] ${stores[1]} (agents/agent): refused: store topology rejected: `))).toBe(true);
+    expect(logged).toContain(`[update] ${uncountedLine(dir, 1)}`);
     expect(message).toContain(`\n${child.stores[0]} (agents/agent): refused: store topology rejected: `);
     expect(message).toContain(`\n${farLine}\n`);
-    expect(message).toEndWith('To take this release, do what each line says and correct each failure it names, then update again; or stay on 0.10.2 until a release opens every store.');
+    expect(message).toEndWith('To take this release, do what each line says and correct each failure it names, then update again; or stay on 0.10.2 until a release opens what they name.');
   }, 90_000);
 
   test("opens no store when it can't tell which places its fallback undoes, or when no trial is under way, and says why", async () => {
@@ -2789,12 +2892,13 @@ describe('a host on trial, before its commit', () => {
     }
   });
 
-  test("a store an index names outside every place the fallback undoes isn't opened, and ends the trial", async () => {
+  test("another session's store that lies outside every place the fallback undoes isn't opened, is said, and doesn't hold the commit", async () => {
     const { dir, stores } = await makeDataDir('data', [
       { namespace: 'agents/agent', crossed: false },
       { namespace: 'agents/agent', crossed: false },
     ]);
-    const log = spyOn(console, 'error').mockImplementation(() => {});
+    const logged: string[] = [];
+    const log = spyOn(console, 'error').mockImplementation((line) => { logged.push(String(line)); });
     let result: Awaited<ReturnType<typeof trial>>;
     try {
       result = await trial(dir, stores[0]!, () => [join(root, 'elsewhere')]);
@@ -2802,7 +2906,9 @@ describe('a host on trial, before its commit', () => {
       log.mockRestore();
     }
     expect(result.openedInThisProcess).toEqual([]);
-    expect(result.message).toContain(`\n${outsideLine(stores[1]!, TRIAL_PLACES, true)}\n`);
+    expect(logged).toEqual([`[update] ${outsideLine(stores[1]!, TRIAL_PLACES, true)}`, `[update] ${uncountedLine(dir, 1)}`]);
+    expect(result.message).toBeUndefined();
+    expect(readCurrent(install)).toBe('0.11.0');
   });
 
   test("a refusal whose closing of what it had opened fails says so", async () => {
@@ -2860,6 +2966,7 @@ describe('a host on trial, before its commit', () => {
       { namespace: 'agents/agent', crossed: false },
     ]);
     withStrategy(dir, 'asks', "export function register(api) { api.registerStrategy('asks', () => ({ initialize: async (ctx) => { await ctx.membrane.complete({}); } })); }\n");
+    everyStoreCounts(dir);
     const logged: string[] = [];
     const log = spyOn(console, 'error').mockImplementation((line) => { logged.push(String(line)); });
     let result: Awaited<ReturnType<typeof trial>>;
@@ -2874,12 +2981,32 @@ describe('a host on trial, before its commit', () => {
     expect(logged).toContain(`[update] Couldn't audit ${stores[1]}: ${MODEL_CALLED}; the trial doesn't hold its commit for it`);
   });
 
+  test("a store of another session whose strategy calls a model is said, and doesn't hold the commit", async () => {
+    const { dir, stores } = await makeDataDir('data', [
+      { namespace: 'agents/agent', crossed: false },
+      { namespace: 'agents/agent', crossed: false },
+    ]);
+    withStrategy(dir, 'asks', "export function register(api) { api.registerStrategy('asks', () => ({ initialize: async (ctx) => { await ctx.membrane.complete({}); } })); }\n");
+    const logged: string[] = [];
+    const log = spyOn(console, 'error').mockImplementation((line) => { logged.push(String(line)); });
+    let result: Awaited<ReturnType<typeof trial>>;
+    try {
+      result = await trial(dir, stores[0]!, () => [dir]);
+    } finally {
+      log.mockRestore();
+    }
+    expect(result.message).toBeUndefined();
+    expect(readCurrent(install)).toBe('0.11.0');
+    expect(logged.filter((line) => line.startsWith('[update] '))).toEqual([`[update] Couldn't audit ${stores[1]}: ${MODEL_CALLED}`, `[update] ${uncountedLine(dir, 1)}`]);
+  });
+
   test("a model call whose store then fails to close holds the commit, since only a model call alone is excused", async () => {
     const { dir, stores } = await makeDataDir('data', [
       { namespace: 'agents/agent', crossed: false },
       { namespace: 'agents/agent', crossed: false },
     ]);
     withStrategy(dir, 'asks', "export function register(api) { api.registerStrategy('asks', () => ({ initialize: async (ctx) => { await ctx.membrane.complete({}); } })); }\n");
+    everyStoreCounts(dir);
     const realClose = JsStore.prototype.close;
     const storeClose = spyOn(JsStore.prototype, 'close').mockImplementation(function (this: JsStore) {
       realClose.call(this);
@@ -2897,7 +3024,8 @@ describe('a host on trial, before its commit', () => {
     expect(result.message).toContain(`\nCouldn't audit ${stores[1]}: ${MODEL_CALLED}; closing it failed: store close failed\n`);
   });
 
-  async function startOnTrial(dir: string, { journal = true, extension }: { journal?: boolean; extension?: string } = {}): Promise<{ status: number | null; stderr: string }> {
+  /** Runs the host until it ends by itself, or has committed, when it's stopped. */
+  async function startOnTrial(dir: string, { journal = true, extension, fleet }: { journal?: boolean; extension?: string; fleet?: Array<Record<string, unknown>> } = {}): Promise<{ status: number | null; stderr: string }> {
     rmSync(join(install, 'releases', '0.11.0'), { recursive: true });
     symlinkSync(join(import.meta.dir, '..'), join(install, 'releases', '0.11.0'));
     const { copy } = installPaths(install);
@@ -2909,7 +3037,7 @@ describe('a host on trial, before its commit', () => {
     const recipe = join(root, 'host.json');
     writeFileSync(recipe, JSON.stringify({
       ...DEFAULT_RECIPE, mcpServers: {},
-      modules: { ...DEFAULT_RECIPE.modules, subagents: false, lessons: false, retrieval: false, wake: false, workspace: false },
+      modules: { ...DEFAULT_RECIPE.modules, subagents: false, lessons: false, retrieval: false, wake: false, workspace: false, ...(fleet === undefined ? {} : { fleet: { children: fleet } }) },
       ...(extension === undefined ? {} : { extensions: { counted: { kind: 'module', path: extension } } }),
     }));
     const env: Record<string, string | undefined> = {
@@ -2918,6 +3046,12 @@ describe('a host on trial, before its commit', () => {
     const host = Bun.spawn(['bun', join(install, 'releases', '0.11.0', 'src', 'index.ts'), recipe, '--headless'], {
       cwd: root, env, stdin: 'ignore', stdout: 'ignore', stderr: 'pipe',
     });
+    void (async () => {
+      while (host.exitCode === null && host.signalCode === null) {
+        if (readCurrent(install) === '0.11.0') return host.kill();
+        await Bun.sleep(50);
+      }
+    })();
     const [stderr, status] = await Promise.all([
       new Response(host.stderr).text(),
       Promise.race([host.exited, Bun.sleep(60_000).then(() => { host.kill('SIGKILL'); return null; })]),
@@ -2925,17 +3059,26 @@ describe('a host on trial, before its commit', () => {
     return { status, stderr: unstamped(stderr) };
   }
 
-  test('through the host\'s entry, on a trial the launcher left: a crossed store in another session ends the start before its commit', async () => {
+  test("through the host's entry, on a trial the launcher left: a fleet child's crossed store ends the start before its commit", async () => {
+    const { dir } = await makeDataDir('data', [{ namespace: 'agents/agent', crossed: false }]);
+    const child = await makeDataDir(join('data', 'kid'), [{ namespace: 'agents/agent', crossed: true }]);
+    const { status, stderr } = await startOnTrial(dir, { fleet: [{ name: 'kid', recipe: childRecipe('kid'), dataDir: child.dir }] });
+    expect(status, stderr.slice(-3000)).toBe(1);
+    expect(stderr).toContain("This release couldn't open every store that it opens only after its commit. So it starts none of its agents, and the next start goes back to 0.10.2:\n");
+    expect(stderr).toContain(`\n${child.stores[0]} (agents/agent): refused: store topology rejected: `);
+    expect(readCurrent(install)).toBe('0.10.2');
+    expect(stderr).not.toContain('Fatal error');
+  }, 90_000);
+
+  test("through the host's entry, on a trial the launcher left: a crossed store in another session is said, and the start commits", async () => {
     const { dir, stores } = await makeDataDir('data', [
       { namespace: 'agents/agent', crossed: false },
       { namespace: 'agents/agent', crossed: true },
     ]);
-    const { status, stderr } = await startOnTrial(dir);
-    expect(status, stderr.slice(-3000)).toBe(1);
-    expect(stderr).toContain("This release couldn't open every store that it opens only after its commit. So it starts none of its agents, and the next start goes back to 0.10.2:\n");
-    expect(stderr).toContain(`\n${stores[1]} (agents/agent): refused: store topology rejected: `);
-    expect(readCurrent(install)).toBe('0.10.2');
-    expect(stderr).not.toContain('Fatal error');
+    const { stderr } = await startOnTrial(dir);
+    expect(readCurrent(install), stderr.slice(-3000)).toBe('0.11.0');
+    expect(stderr).toContain(`[update] ${stores[1]} (agents/agent): refused: store topology rejected: `);
+    expect(stderr).toContain(`[update] ${uncountedLine(dir, 1)}\n`);
   }, 90_000);
 
   test("through the host's entry, on a trial: the audit builds its strategies from the extensions the start loaded, so none registers twice", async () => {
@@ -2956,9 +3099,9 @@ describe('a host on trial, before its commit', () => {
       '  });',
       '}',
     ].join('\n'));
-    const { status, stderr } = await startOnTrial(dir, { extension });
-    expect(status, stderr.slice(-3000)).toBe(1);
-    expect(stderr).toContain(`\n${stores[1]} (agents/agent): refused: store topology rejected: `);
+    const { stderr } = await startOnTrial(dir, { extension });
+    expect(readCurrent(install), stderr.slice(-3000)).toBe('0.11.0');
+    expect(stderr).toContain(`[update] ${stores[1]} (agents/agent): refused: store topology rejected: `);
     expect(readFileSync(calls, 'utf8')).toBe('register\nmodule\n');
   }, 90_000);
 

@@ -17,6 +17,11 @@
  * a start, and writes what it repairs to the store. Each load repair that
  * dropped summaries holding text is said, since the start that opens the
  * store next finds nothing left to repair.
+ *
+ * It audits every session's store, but only what a start opens decides its
+ * answer: the active session's store and the fleet children's active ones. A
+ * failure in another session's store is said and isn't counted, and one line
+ * for the directory says what a later `/session switch` would meet (#703).
  */
 import { lockData } from '../backup/guard.js';
 import { spawn } from 'node:child_process';
@@ -56,6 +61,9 @@ const FLEET_CHILD_OPTION = '--fleet-child';
 const WITHIN_OPTION = '--within';
 const FLEET_CHILD_FINISHED = '--fleet-child audit finished';
 const FLEET_CHILD_LOAD_REPAIR = '--fleet-child load repair';
+/** Before each line a fleet child says of stores its start doesn't open, so
+ *  the audit that started it says that line and doesn't count it. */
+const FLEET_CHILD_UNCOUNTED = '--fleet-child not counted:';
 const FINISHED_LINE = new RegExp(`^${FLEET_CHILD_FINISHED}: ([01])$`);
 const USAGE = `Usage: ${AUDIT_STORES_FLAG} [${RECIPE_OPTION} <recipe>] <data directory>…, with one data directory ` +
   `when a recipe is given`;
@@ -83,8 +91,9 @@ function noModel(): { membrane: Membrane; called: () => boolean } {
  *  store a trial's audit skips, the one its start has open, gets none), and
  *  one for each directory
  *  it couldn't audit, audits as a fleet child, or reads in another
- *  environment. `failed` marks a store or a directory it couldn't open or
- *  audit. */
+ *  environment; and one for a directory's failures that it doesn't count.
+ *  `failed` marks a failure that counts: a directory it couldn't audit, or a
+ *  store a start opens that it couldn't open or audit. */
 export type Say = (line: string, failed: boolean) => void;
 
 /**
@@ -220,7 +229,7 @@ export async function auditBeforeCommit(
     `This release couldn't open every store that it opens only after its commit. So it starts none of its ` +
     `agents, and the next start goes back to ${committed}:\n${failures.join('\n')}\n` +
     `To take this release, do what each line says and correct each failure it names, then update again; ` +
-    `or stay on ${committed} until a release opens every store.`,
+    `or stay on ${committed} until a release opens what they name.`,
   );
 }
 
@@ -248,6 +257,9 @@ interface Resident {
 
 interface Directory {
   stores: string[];
+  /** The store a start opens: the active session's. Undefined when the index
+   *  names no active session it lists, and then every store counts. */
+  active?: string;
   names: string[];
   indexed: boolean;
   as: (name: string) => Resident;
@@ -275,8 +287,8 @@ export interface AuditOptions {
  * Audit every store of each data directory, and of each fleet child its
  * recipe names whose directory exists, saying a line for each store under each
  * agent name, or one for a store it doesn't open or that isn't there. Returns 0
- * when no store was refused and every one that's there was audited, and 1
- * otherwise, or when a directory couldn't be audited.
+ * when no store that a start opens was refused and every such one that's there
+ * was audited, and 1 otherwise, or when a directory couldn't be audited.
  */
 export async function auditStores(dataDirs: string[], say: Say, options: AuditOptions = {}): Promise<number> {
   if (dataDirs.length === 0 || ((options.recipe !== undefined || options.fleetChild) && dataDirs.length !== 1)) return usage(say);
@@ -343,20 +355,31 @@ export async function auditStores(dataDirs: string[], say: Say, options: AuditOp
         }
       };
       const skip = new Set((options.skip ?? []).map(same));
+      const active = resident.active === undefined ? undefined : same(resident.active);
+      const uncounted = new Set<string>();
+      const sayUncounted = (line: string) => tell(options.fleetChild ? `${FLEET_CHILD_UNCOUNTED} ${line}` : line);
       for (const store of resident.stores) {
         if (skip.has(same(store))) continue;
+        const fail = (line: string): void => {
+          if (active === undefined || same(store) === active) {
+            tell(line, true);
+            return;
+          }
+          uncounted.add(store);
+          sayUncounted(line);
+        };
         const outside = reachesPast(store, options.within ?? [dataDir], options.within !== undefined, dataDirIsAPlace);
         if (outside !== undefined) {
-          tell(`Couldn't audit ${store}: ${outside}`, true);
+          fail(`Couldn't audit ${store}: ${outside}`);
           continue;
         }
         for (const name of resident.names) {
           const here = resident.as(name);
           const outcome = await auditStore(store, here);
           if (outcome.refused !== undefined) {
-            tell(`${store} (${outcome.namespace ?? here.namespace}): refused: ${outcome.refused}`, true);
+            fail(`${store} (${outcome.namespace ?? here.namespace}): refused: ${outcome.refused}`);
           } else if (outcome.unaudited !== undefined) {
-            tell(`Couldn't audit ${store}: ${outcome.unaudited}`, true);
+            fail(`Couldn't audit ${store}: ${outcome.unaudited}`);
             // Held whatever the name, and the line gives none.
             if (outcome.unaudited === HELD_OPEN) break;
           } else if (outcome.absent) {
@@ -369,6 +392,7 @@ export async function auditStores(dataDirs: string[], say: Say, options: AuditOp
           for (const report of outcome.repairs ?? []) repaired(store, name, report);
         }
       }
+      if (uncounted.size > 0) sayUncounted(uncountedLine(dataDir, uncounted.size));
     }
     for (const child of children) {
       const { dataDir } = child;
@@ -409,6 +433,15 @@ export async function auditStores(dataDirs: string[], say: Say, options: AuditOp
     if (compressionLog !== undefined) process.env.CONTEXT_MANAGER_COMPRESSION_LOG = compressionLog;
   }
   return failed > 0 ? 1 : 0;
+}
+
+function uncountedLine(dataDir: string, stores: number): string {
+  const one = stores === 1;
+  return `${dataDir}: ${stores} ${one ? 'store' : 'stores'} of sessions other than the active one ` +
+    `${one ? "was refused or couldn't" : "were refused or couldn't"} be audited, as said above. A start doesn't open ` +
+    `${one ? 'it, so it isn\'t' : 'them, so they aren\'t'} counted as a failure. A later \`/session switch\` to such a ` +
+    'session can fail the same way and leave the host with no session, and its next start then opens that session. ' +
+    'So before you switch to one, do what its line says. Until then, its store can stay as it is.';
 }
 
 function inside(path: string, places: string[]): boolean {
@@ -885,6 +918,10 @@ async function auditAsFleetChild(
       repaired(repair.store, repair.agent, repair.report);
       continue;
     }
+    if (line.startsWith(`${FLEET_CHILD_UNCOUNTED} `)) {
+      tell(line.slice(FLEET_CHILD_UNCOUNTED.length + 1));
+      continue;
+    }
     const failure = failed && failureLine(line);
     if (failure) failures++;
     tell(line, failure);
@@ -951,6 +988,7 @@ async function residentOf(dataDir: string, read: RecipeRead, loaded?: ExtensionR
     ? [...new Set(Object.entries(index.sessions).flatMap(([key, meta]) => [key, meta.id]))]
         .map((id) => sessions.getStorePath(id))
     : [join(dataDir, 'store')];
+  const active = index.sessions[index.activeSessionId];
   const extensions = loaded ?? await loadExtensions(recipe);
   const model = recipeModel(recipe, process.env.MODEL);
   const timeZone = resolveTimeZone(recipe.agent.timezone);
@@ -959,6 +997,8 @@ async function residentOf(dataDir: string, read: RecipeRead, loaded?: ExtensionR
   const { subconscious } = recipe;
   return {
     stores,
+    // With no index, a start takes the one legacy store, so it counts as well.
+    ...(active !== undefined ? { active: sessions.getStorePath(active.id) } : {}),
     names,
     indexed,
     as: (name) => {
