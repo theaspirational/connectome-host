@@ -185,7 +185,7 @@ function printed(value: unknown, path: readonly PropertyKey[], origin: RecipeOri
   if (value === undefined) return 'nothing';
   if (Array.isArray(value)) return value.length === 0 ? 'an empty list' : 'a list';
   if (value !== null && typeof value === 'object') return 'an object';
-  if (value !== null && path[0] === 'agent' && path[1] === 'extraHeaders') return KIND_WORDS[typeof value] ?? 'a value';
+  if (value !== null && path[0] === 'agent' && path[1] === 'extraHeaders') return `a ${typeof value}`;
   if (typeof value !== 'string') return shown(value);
   if (origin.kind === 'resolved') return 'a string';
   if (origin.kind === 'authored') {

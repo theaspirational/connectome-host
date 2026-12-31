@@ -115,6 +115,7 @@ describe('recipe agent.extraHeaders', () => {
   test('a value of the wrong type is refused by its kind, without printing it', () => {
     expect(refusal({ ...compatible, extraHeaders: 'x-key: s3cret' })).toBe('Recipe agent.extraHeaders must be an object of header names and values, got a string.');
     expect(refusal({ ...compatible, extraHeaders: { 'x-key': 123456789 } })).toBe('Recipe agent.extraHeaders.x-key must be a string, got a number.');
+    expect(refusal({ ...compatible, extraHeaders: { 'x-key': true } })).toBe('Recipe agent.extraHeaders.x-key must be a string, got a boolean.');
     expect(refusal({ ...compatible, extraHeaders: null })).toContain('got null; give it a value, or leave the key out.');
   });
 
