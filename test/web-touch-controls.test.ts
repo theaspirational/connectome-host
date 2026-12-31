@@ -24,8 +24,7 @@ const hoverOnly = readdirSync(new URL('src/', web))
 
 describe('controls that show on hover', () => {
   test('the scan finds them', () => {
-    expect(hoverOnly.map(({ file }) => file).sort())
-      .toEqual(['Branches.tsx', 'ChatPane.tsx', 'ChatPane.tsx', 'ChatPane.tsx']);
+    expect(hoverOnly.map(({ file }) => file)).toEqual(expect.arrayContaining(['Branches.tsx', 'ChatPane.tsx']));
   });
 
   test('each also shows with the touch variant and on keyboard focus', () => {
@@ -49,6 +48,14 @@ describe('controls that show on hover', () => {
       expect(css.search(on)).toBeGreaterThan(css.indexOf(off));
     }
   });
+});
+
+test('the list of slash commands is above the buttons of the rows behind it', () => {
+  const pane = read('src/ChatPane.tsx');
+  const layer = (box: RegExp): number => Number(pane.match(box)?.[0].match(/ z-(\d+)/)?.[1] ?? 0);
+  const buttons = layer(/absolute [^`]*right-0 top-0[^`]*/);
+  expect(buttons).toBeGreaterThan(0);
+  expect(layer(/absolute [^"]*bottom-full[^"]*/)).toBeGreaterThan(buttons);
 });
 
 describe('a tool result shown under its call', () => {

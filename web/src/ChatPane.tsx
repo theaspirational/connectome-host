@@ -676,7 +676,7 @@ export function CommandSuggestions(props: { draft: string; onPick: (cmd: string)
 
   return (
     <Show when={filtered().length > 0}>
-      <div class="absolute bottom-full left-0 right-0 mx-4 mb-1 bg-neutral-900 border border-neutral-800 rounded shadow-lg max-h-60 overflow-y-auto">
+      <div class="absolute z-20 bottom-full left-0 right-0 mx-4 mb-1 bg-neutral-900 border border-neutral-800 rounded shadow-lg max-h-60 overflow-y-auto">
         <For each={filtered()}>{(c) => (
           <button
             type="button"

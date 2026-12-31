@@ -11,6 +11,8 @@
   the results begin. Each actionable result message has one set of buttons for
   all its results. The toggles and **checkout** also show when the keyboard
   reaches them.
+- Web UI: the list of slash commands is above the buttons of the messages
+  behind it. Before, those could take a tap or a click meant for a command.
 - Web UI: **roll back** and **suppress** now preview the start of nonempty
   tool-result text in their confirm dialogs. Before, they listed such a message
   as "tool:" and nothing more, or with the type of an image in it.
