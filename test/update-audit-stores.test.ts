@@ -1123,6 +1123,33 @@ describe('the store audit', () => {
     expect(failed).toEqual([`${stores[0]} (agents/agent): refused: IO error: failed to fill whole buffer`]);
   });
 
+  test("a store another process holds open is not audited, rather than refused, and is audited once that process ends", async () => {
+    const { dir, stores } = await makeDataDir('data', [
+      { namespace: 'agents/agent', crossed: false },
+      { namespace: 'agents/agent', crossed: false },
+    ]);
+    const holder = spawn(process.execPath, ['-e', [
+      `const { JsStore } = require(${JSON.stringify(Bun.resolveSync('@animalabs/chronicle', import.meta.dir))});`,
+      `globalThis.held = JsStore.open({ path: ${JSON.stringify(stores[0])} });`,
+      "console.log('held');",
+      'setInterval(() => {}, 3_600_000);',
+    ].join('\n')], { stdio: ['ignore', 'pipe', 'inherit'] });
+    leftovers.push(() => { holder.kill('SIGKILL'); });
+    const ended = new Promise<string>((done) => holder.on('close', () => done('ended')));
+    const held = new Promise<string>((done) => holder.stdout.once('data', (chunk) => done(String(chunk).trim())));
+    expect(await Promise.race([held, ended])).toBe('held');
+    const during = await audit([dir]);
+    const line = `Couldn't audit ${stores[0]}: another process, such as a running host, holds it open, so it wasn't opened. Stop that process, then audit again.`;
+    expect(during.lines).toEqual([line, `${stores[1]} (agents/agent): opens`]);
+    expect(during.failed).toEqual([line]);
+    expect(during.status).toBe(1);
+    holder.kill('SIGKILL');
+    await ended;
+    const after = await audit([dir]);
+    expect(after.lines).toEqual(stores.map((store) => `${store} (agents/agent): opens`));
+    expect(after.status).toBe(0);
+  }, 30_000);
+
   test('a strategy that calls a model while opening its store leaves the store not audited, whatever it does with the error', async () => {
     const calls: Record<string, string> = {
       complete: 'await ctx.membrane.complete({});',

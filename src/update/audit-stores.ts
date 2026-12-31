@@ -520,6 +520,9 @@ async function auditStore(path: string, resident: Resident): Promise<Outcome> {
   try {
     store = JsStore.open({ path });
   } catch (error) {
+    // chronicle's code for a store another process has open: it says nothing of
+    // the store itself.
+    if ((error as { code?: unknown } | null)?.code === 'Locked') return { unaudited: HELD_OPEN };
     return { refused: refusal(error) };
   }
   let outcome: Outcome = {};
@@ -538,6 +541,9 @@ async function auditStore(path: string, resident: Resident): Promise<Outcome> {
   }
   return repairs.length > 0 ? { ...outcome, repairs } : outcome;
 }
+
+const HELD_OPEN = "another process, such as a running host, holds it open, so it wasn't opened. Stop that process, " +
+  'then audit again.';
 
 function withClosing(line: string, closing: string): string {
   return `${line.replace(/\.$/, '')}; ${closing}`;

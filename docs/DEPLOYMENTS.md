@@ -678,8 +678,9 @@ it, and what has to happen first. A pull doesn't stop for it. So:
   an install" says
   what else the audit covers and what each line it prints asks of you; for
   a store it refused or couldn't audit, that's going back, below, or a
-  repair or correction and the audit again. Then start the servers you
-  stopped, and the agents.
+  repair or correction and the audit again. A store another process holds,
+  or a busy data directory, asks for neither: stop that process, and go on
+  as that section says. Then start the servers you stopped, and the agents.
 - **To go back,** stop the agents again, with any fleet children still
   running, the daemon if its checkout moved, and the MCPL servers reached
   by `url` that you stopped before the copy. Check the noted commits out
@@ -962,6 +963,13 @@ while a clone installs from its tag's `bun.lock`. So:
     mounted. The copy that you took before the audit doesn't hold the store on
     that volume. So copy what each agent keeps again, and then run the audit
     again. If the session is to begin empty instead, remove the directory.
+    A line that says that another process holds a store, or that the data
+    directory is busy, says nothing against the store: something, most often the
+    host, is still running. Don't go back or repair the store for it. Stop that
+    process. The copy that you took may lack what it wrote since. So copy the
+    held store again, in place of the copy's own, or the whole data directory
+    if that was busy. Keep the copy's other stores, since the audit may have
+    changed the ones that it opened. Then run the audit again.
     Otherwise, each line that says `refused`, or that starts `Couldn't audit`,
     names a store or a directory that the new version didn't open, and why. Then
     go back, below, which restores the copy. A store that lies outside its data
@@ -1130,9 +1138,12 @@ first: `export XDG_RUNTIME_DIR=/run/user/$(id -u)`.
 6. **Run the store audit from the install.** See "By hand" for the whole audit.
    First export each variable that the old service sets. Then run
    `bun node_modules/@animalabs/connectome-host/src/index.ts --audit-stores --recipe <recipe> <data directory>`.
-   - If the command exits with a status other than 0, go back by step 12. Look
-     for lines that say `refused` or start with `Couldn't audit`. Each such line
-     names a cause.
+   - If a line says that another process holds a store, or that the data
+     directory is busy, something is still running. Stop it, and go on as "By
+     hand" says for such a line, without going back.
+   - If the command exits with a status other than 0 for anything else, go back
+     by step 12. Look for lines that say `refused` or start with
+     `Couldn't audit`. Each such line names a cause.
    - If a line says `memory changed at load`, the store lost summaries. The
      installed version removed them when the audit opened the store. Its first
      start would remove them too. The line also gives words that you can say to
