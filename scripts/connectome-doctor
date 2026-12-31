@@ -105,8 +105,31 @@ for a in argv:
             sys.exit(2)
     else:
         args.append(a)
-install_dir = os.path.expanduser(args[0] if len(args) > 0 else "~/mythos-cm")
+
+
+def install_here():
+    """The current directory and its unit, when it holds an install that setup made or a checkout of the host.
+
+    The unit is the one that connectome service install writes, or None for a checkout."""
+    try:
+        here = os.getcwd()
+        if os.path.isdir(os.path.join(here, "connectome-host", "current")):
+            slug = re.sub(r"[^a-z0-9]+", "-", os.path.basename(here).lower()).strip("-")
+            return here, f"connectome-{slug}.service"
+        with open(os.path.join(here, "package.json"), encoding="utf-8") as f:
+            return (here if json.load(f).get("name") == "@animalabs/connectome-host" else None), None
+    except (OSError, ValueError, AttributeError):
+        return None, None
+
+
+install_dir = os.path.expanduser(args[0] if args else "~/mythos-cm")
 unit = args[1] if len(args) > 1 else None
+if not args and not os.path.isdir(install_dir):
+    install_dir, unit = install_here()
+    if install_dir is None:
+        print("connectome-doctor: name the install to check: there's no ~/mythos-cm, and the current directory holds "
+              "no install\nusage: connectome-doctor [--data-dir DIR] [INSTALL_DIR] [UNIT]", file=sys.stderr)
+        sys.exit(2)
 if unit is None:
     base = os.path.basename(install_dir.rstrip("/")).replace("-cm", "")
     unit = f"{base}-agent.service"
@@ -117,14 +140,36 @@ logs_dir = os.path.join(install_dir, "logs")
 print(f"connectome-doctor — {install_dir}  ({unit})")
 print("=" * 72)
 
-props = {}
-for line in sh(
-    f"systemctl --user show {unit} -p ActiveState -p SubState -p NRestarts "
-    f"-p ExecMainStartTimestamp -p MainPID -p StandardOutput -p StandardError"
-).splitlines():
-    if "=" in line:
-        k, v = line.split("=", 1)
-        props[k] = v
+unit_q = shlex.quote(unit)
+SYSTEMCTL = {"user": "systemctl --user", "system": "systemctl"}
+
+
+def ask_manager(manager):
+    """The unit's properties from systemd's user or system manager, {} when it has no such unit, or None and why not."""
+    text, why = run(f"{SYSTEMCTL[manager]} show {unit_q} -p LoadState -p ActiveState -p SubState -p NRestarts "
+                    "-p ExecMainStartTimestamp -p MainPID -p StandardOutput -p StandardError")
+    if text is None:
+        return None, why
+    shown = dict(line.split("=", 1) for line in text.splitlines() if "=" in line)
+    if "ActiveState" not in shown:
+        return None, "it gave no state"
+    # A unit whose file was removed is not-found too: while it still runs it's read, but it can't be started again.
+    if shown.get("LoadState") == "not-found" and not liveness(shown):
+        return {}, None
+    return shown, None
+
+
+def liveness(shown):
+    return {"active": 2, "reloading": 2, "refreshing": 2, "inactive": 0, "failed": 0}.get(shown["ActiveState"], 1)
+
+
+asked = {manager: ask_manager(manager) for manager in SYSTEMCTL}
+found_in = sorted((m for m in asked if asked[m][0]), key=lambda m: -liveness(asked[m][0]))  # on a tie, the user's first
+unasked = [f"the {m} manager can't be asked ({why})" for m, (shown, why) in asked.items() if shown is None]
+manager = found_in[0] if found_in else None
+props = asked[manager][0] if manager else {}
+systemctl = SYSTEMCTL.get(manager)
+journalctl = "journalctl --user" if manager == "user" else "journalctl"
 
 active = props.get("ActiveState", "?")
 pid = props.get("MainPID", "0")
@@ -133,11 +178,31 @@ if props.get("ExecMainStartTimestamp"):
     t = sh(f"date -d '{props['ExecMainStartTimestamp']}' +%s")
     start_ts = float(t) if t else None
 
-col = C_GRN if active == "running" or active == "active" else C_RED
-print(f"service    : {col}{active}/{props.get('SubState','?')}{C_OFF}  pid={pid}  "
-      f"started {age(start_ts)}  restarts={props.get('NRestarts','?')}")
-if active not in ("active", "running"):
-    warn(f"service is {active} — start it: systemctl --user start {unit}")
+no_unit = None
+if manager:
+    col = C_GRN if active == "running" or active == "active" else C_RED
+    print(f"service    : {col}{active}/{props.get('SubState','?')}{C_OFF}  {manager} unit  pid={pid}  "
+          f"started {age(start_ts)}  restarts={props.get('NRestarts','?')}")
+    if active not in ("active", "running"):
+        warn(f"service is {active} — start it: {systemctl} start {unit}")
+    for other in found_in[1:]:
+        state = asked[other][0]["ActiveState"]
+        print(f"             a {other} unit of the same name is {state}; this report is about the {manager} unit")
+        if liveness(props) and liveness(asked[other][0]):
+            warn(f"a {other} unit named {unit} is {state} too, so two hosts may run on the same data: "
+                 f"see {SYSTEMCTL[other]} status {unit}")
+    for why in unasked:
+        print(f"             {C_DIM}{why}, so a unit of the same name there isn't ruled out{C_OFF}")
+elif unasked:
+    no_unit = "; ".join([f"the {m} manager has no unit of that name" for m, (shown, _) in asked.items()
+                         if shown is not None] + unasked)
+    print(f"service    : {C_RED}not known{C_OFF}  ({no_unit})")
+    warn(f"{unit}'s state isn't known: {no_unit}")
+else:
+    no_unit = f"no unit named {unit} in the user or the system manager"
+    print(f"service    : {C_RED}{no_unit}{C_OFF}")
+    warn(f"{no_unit} — name the host's unit after INSTALL_DIR; another user's own unit is seen only when that user "
+         "runs this script")
 if start_ts and NOW - start_ts < 300:
     warn(f"service started only {age(start_ts)} — recent restart/crash?")
 
@@ -202,22 +267,39 @@ def journal_entries(text):
     return entries
 
 
-unit_q = shlex.quote(unit)
-last_entry, last_error = run(f"journalctl --user -u {unit_q} -q --no-pager -n 1 -o short-unix")
+
+
+def unseen_journal():
+    """Why this user can't see a system unit's journal lines, or None. journalctl says so only in a hint that -q drops."""
+    try:
+        r = subprocess.run(f"{journalctl} -u {unit_q} --no-pager -n 1", shell=True, capture_output=True, encoding="utf-8",
+                           errors="replace", timeout=15)
+    except Exception:
+        return None
+    if "not seeing messages from" not in r.stderr:
+        return None
+    return "this user may not read the system journal: run this script as root or as a member of the systemd-journal group"
+
+
+last_entry, last_error = (None, no_unit) if no_unit else run(
+    f"{journalctl} -u {unit_q} -q --no-pager -n 1 -o short-unix")
+jts = (journal_entries(last_entry) or [(None, None)])[-1][0]
+hidden = None
+if manager == "system" and last_error is None and (jts is None or (start_ts is not None and jts < start_ts)):
+    hidden = last_error = unseen_journal()
 journal_text, search_error = "", None
 if last_error is None and start_ts is None:
     search_error = "the unit's start time isn't known"
 elif last_error is None:
     journal_text, search_error = run(
-        f"journalctl --user -u {unit_q} -q --no-pager --since @{int(start_ts)} -g {shlex.quote(f'{ROUTE_SAID}|{FAILURE}')} "
+        f"{journalctl} -u {unit_q} -q --no-pager --since @{int(start_ts)} -g {shlex.quote(f'{ROUTE_SAID}|{FAILURE}')} "
         "-o short-unix", no_match=1)
 journal_error = last_error if last_error is not None else search_error
 journal_unread = ("can't be read" if last_error is not None else "wasn't searched" if start_ts is None
                   else "couldn't be searched by pattern")
 journal = journal_entries(journal_text)
-jts = (journal_entries(last_entry) or [(None, None)])[-1][0]
 log_redirect = None
-frag = sh(f"systemctl --user show {unit} -p FragmentPath --value")
+frag = sh(f"{systemctl} show {unit_q} -p FragmentPath --value") if manager else ""
 if frag:
     frag_text, frag_why = read_text(frag)
     if frag_text is None:
@@ -737,7 +819,7 @@ if active in ("active", "running"):
     if "MainPID" not in props:
         pid = ""
     elif pid not in ("0", ""):
-        pid = sh(f"systemctl --user show {unit_q} -p MainPID --value")
+        pid = sh(f"{systemctl} show {unit_q} -p MainPID --value")
     listening = usr2_listener(pid) if pid not in ("0", "") else None
     print()
     if pid == "0":
@@ -769,8 +851,9 @@ if active in ("active", "running"):
                 if left <= 0:
                     break
                 if journal_log:
-                    said, why = run(f"journalctl --user -u {unit_q} -o cat --no-pager --since @{signalled}", timeout=left,
+                    said, why = run(f"{journalctl} -u {unit_q} -o cat --no-pager --since @{signalled}", timeout=left,
                                     cut_is_end=True)
+                    why = why or (hidden if not said else None)
                 else:
                     said, why = read_text(agent_log, start=before)
                 finished = finished or said is not None
@@ -809,7 +892,10 @@ if active in ("active", "running"):
             print(f"live gate dump: {C_DIM}no [diagnostics] line was seen within {DUMP_WAIT} s of SIGUSR2, which the host "
                   f"catches and answers by writing that line{C_OFF}")
             warn(f"no [diagnostics] line was seen within {DUMP_WAIT} s of SIGUSR2, so the gate dump isn't known")
-elif "ActiveState" not in props:
+elif not manager and not unasked:
+    print()
+    print(f"live gate dump: {C_DIM}not asked: {no_unit}{C_OFF}")
+elif not manager:
     print()
     print(f"live gate dump: {C_DIM}not asked: the unit's state can't be read{C_OFF}")
     warn("the gate dump wasn't asked for, since the unit's state can't be read, so the gate dump isn't known")

@@ -278,8 +278,17 @@ under the working directory):
   `refusalHandling.maxRewinds` (default 3) caps how many times it does so in one
   episode.
 - **`scripts/connectome-doctor [--data-dir DIR] [INSTALL_DIR] [UNIT]`** answers
-  "why isn't the agent responding?" in one run. It needs python3 and a
-  systemd-user box. It prints the service's state, the disk of the data
+  "why isn't the agent responding?" in one run. It needs python3 and systemd.
+  It looks for `UNIT` in the user's and the system's systemd manager, and its
+  `service` line says which has it. If both do, it reads the running one (the
+  user's, where neither or both run) and mentions the other. The system
+  journal can need root or the `systemd-journal` group, and the script says so
+  when it does. Without `INSTALL_DIR`, it reads `~/mythos-cm` where that
+  exists, and otherwise the current directory, if that holds an install or a
+  checkout. Without `UNIT`, it takes `<name>-agent.service`, from
+  `INSTALL_DIR`'s name less any `-cm`; for an install it finds in the current
+  directory, it takes the unit that `connectome service install` writes.
+  It prints the service's state, the disk of the data
   directory (and the install's, if that's another), a ladder of when each
   pipeline stage was last seen (discord event → chronicle ingest →
   `llm-calls` → delivery), recent failures, and a live dump of the gate through
