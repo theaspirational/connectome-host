@@ -2,7 +2,7 @@ import { afterEach, describe, expect, spyOn, test } from 'bun:test';
 import { createHash, randomBytes } from 'node:crypto';
 import * as fs from 'node:fs';
 import {
-  appendFileSync, chmodSync, closeSync, existsSync, linkSync, lstatSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, renameSync, rmSync, statSync,
+  appendFileSync, chmodSync, closeSync, existsSync, linkSync, lstatSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, readlinkSync, renameSync, rmSync, statSync,
   symlinkSync, truncateSync, writeFileSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -53,12 +53,16 @@ describe('a log at the cap', () => {
     writeFileSync(`${log}.1`, 'older');
     writeFileSync(log, bytes);
     expect(rollOverIfLarge(log, fd)).toEqual({
-      done: true, size: bytes.length, said: `x.log rolled over at ${bytes.length} bytes; the lines before this are in x.log.1\n`,
+      done: true, said: `x.log rolled over at ${bytes.length} bytes; the lines before this are in x.log.1\n`,
     });
     expect(statSync(log).size).toBe(0);
     const sha = (data: Uint8Array) => createHash('sha256').update(data).digest('hex');
     expect(sha(readFileSync(`${log}.1`))).toBe(sha(bytes));
     expect(readdirSync(join(log, '..')).sort()).toEqual(['x.log', 'x.log.1']);
+    if (process.platform === 'linux') {
+      const open = readdirSync('/proc/self/fd').filter((n) => { try { return readlinkSync(`/proc/self/fd/${n}`).startsWith(log); } catch { return false; } });
+      expect(open).toEqual([String(fd)]);
+    }
   });
 
   test('stays the same file, with its mode and links, and its .1 is its owner\'s alone', () => {
@@ -121,6 +125,21 @@ describe('a log at the cap', () => {
     rollOver(fd);
     expect(readFileSync(log, 'utf8')).toMatch(ROLLED('x.log'));
     expect(statSync(`${log}.1`).size).toBe(LOG_MAX_BYTES + MIB);
+  });
+
+  test('that was emptied after a failed try is rolled over at the cap again', () => {
+    const log = join(tempDir(), 'x.log');
+    const fd = openLog(log);
+    const rollOver = liveRollover(log);
+    mkdirSync(join(`${log}.1`, 'in-the-way'), { recursive: true });
+    truncateSync(log, LOG_MAX_BYTES + 5 * MIB);
+    rollOver(fd);
+    rmSync(`${log}.1`, { recursive: true });
+    truncateSync(log, 0);
+    rollOver(fd);
+    truncateSync(log, LOG_MAX_BYTES);
+    rollOver(fd);
+    expect(statSync(`${log}.1`).size).toBe(LOG_MAX_BYTES);
   });
 
   test('whose .1 can\'t be replaced is left as it is, with no copy left behind', () => {

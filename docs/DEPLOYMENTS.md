@@ -264,12 +264,13 @@ under the working directory):
   start and while the host runs, `startup.log` only when the parent launches the
   child: until its next launch, a child's `startup.log` can pass 64 MiB. The host
   copies the log to `<name>.1`, which only the host's user can read, and then
-  empties it. So the log stays the same file, with its owner, permissions and
+  empties it. Where the log is a link, the `.1` is beside the link. So the log stays the same file, with its owner, permissions and
   links, and the copy needs as much free disk as the log holds. If it fails, the
   log keeps its lines, says why, and is tried again after another MiB
   (`startup.log` at the next launch). Don't let `logrotate` move these logs: the
   host and a running child would go on writing to the moved file. Its
-  `copytruncate` works.
+  `copytruncate` works, with `dateext` or `olddir`: otherwise its first copy is
+  named `<name>.1` too, and one of the two is lost.
 - **Inference failures** (agent-framework). When a turn's inference fails after
   its retries, the framework does three things. It prints
   `[inference-failed] agent=… consecutive=N type=… status=… code=…: <reason>`

@@ -20,8 +20,8 @@ function moveLines(logPath: string, fd: number): void {
   const from = openSync(logPath, constants.O_RDONLY | constants.O_NONBLOCK);
   try {
     const atPath = fstatSync(from, { bigint: true });
-    const open = fstatSync(fd, { bigint: true });
-    if (atPath.dev !== open.dev || atPath.ino !== open.ino) throw new Error('another file is at its path now');
+    const written = fstatSync(fd, { bigint: true });
+    if (atPath.dev !== written.dev || atPath.ino !== written.ino) throw new Error('another file is at its path now');
     // One a crash left behind; the new one is made here, for its owner alone.
     rmSync(copy, { force: true });
     const to = openSync(copy, 'wx', 0o600);
@@ -43,18 +43,18 @@ function moveLines(logPath: string, fd: number): void {
   }
 }
 
-/** Roll over the log open for appending on `fd` if it holds `atSize` or more.
+/** Roll over the log open for appending on `fd` if it is at the cap.
  *  `said` is the line for the log that says so, or why it couldn't be done and
  *  the log is as it was; null when it wasn't due. */
-export function rollOverIfLarge(logPath: string, fd: number, atSize = LOG_MAX_BYTES): { done: boolean; size: number; said: string } | null {
+export function rollOverIfLarge(logPath: string, fd: number): { done: boolean; said: string } | null {
   const { size } = fstatSync(fd);
-  if (size < atSize) return null;
+  if (size < LOG_MAX_BYTES) return null;
   const name = basename(logPath);
   try {
     moveLines(logPath, fd);
-    return { done: true, size, said: `${rolloverNotice(size, name)}\n` };
+    return { done: true, said: `${rolloverNotice(size, name)}\n` };
   } catch (err) {
-    return { done: false, size, said: `${name} is past ${LOG_MAX_BYTES} bytes and couldn't be rolled over to ${name}.1 (${(err as Error).message})\n` };
+    return { done: false, said: `${name} is past ${LOG_MAX_BYTES} bytes and couldn't be rolled over to ${name}.1 (${(err as Error).message})\n` };
   }
 }
 
@@ -64,9 +64,13 @@ export function rollOverIfLarge(logPath: string, fd: number, atSize = LOG_MAX_BY
 export function liveRollover(logPath: string): (fd: number) => void {
   let tryAt = LOG_MAX_BYTES;
   return (fd) => {
-    const rolled = rollOverIfLarge(logPath, fd, tryAt);
+    const { size } = fstatSync(fd);
+    // Emptied, by a rollover or by someone else, since a try that failed.
+    if (size < LOG_MAX_BYTES) tryAt = LOG_MAX_BYTES;
+    if (size < tryAt) return;
+    const rolled = rollOverIfLarge(logPath, fd);
     if (!rolled) return;
-    tryAt = rolled.done ? LOG_MAX_BYTES : rolled.size + RETRY_STEP;
+    if (!rolled.done) tryAt = size + RETRY_STEP;
     // The caller's own write follows, and meets and reports the same failure.
     try { writeSync(fd, rolled.done ? `\n${sessionMarker(new Date())}\n${rolled.said}` : rolled.said); } catch {}
   };
