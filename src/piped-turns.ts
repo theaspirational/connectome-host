@@ -35,6 +35,8 @@ export interface PipedTurns {
    *  failures counted so far, and a line waiting on the old one's turn is
    *  released. */
   switched(): void;
+  /** Ends the wait under way, whose timer would keep the process up. */
+  release(): void;
 }
 
 /** The longest a line waits for its turn. */
@@ -49,6 +51,7 @@ export function createPipedTurns(
   const streams = new Map<string, 'open' | 'failed'>();
   let failures = createTurnFailures();
   let settle: (() => void) | null = null;
+  let capTimer: ReturnType<typeof setTimeout> | undefined;
 
   function onTrace(event: { type: string; [key: string]: unknown }): void {
     const agent = typeof event.agentName === 'string' ? event.agentName : undefined;
@@ -102,23 +105,21 @@ export function createPipedTurns(
       return;
     }
     streams.delete(agent);
-    if (primary) {
-      const done = settle;
-      settle = null;
-      done?.();
-    }
+    if (primary) release();
   }
 
   function waitForTurn(capMs: number | null = PIPED_TURN_CAP_MS): Promise<void> {
     return new Promise((resolve) => {
       // A pending timer holds the event loop open, so it's cleared once the turn
-      // settles.
+      // settles or another line's wait takes this one's place.
+      clearTimeout(capTimer);
       const timer = capMs === null ? undefined : setTimeout(() => {
         if (settle !== done) return;
         settle = null;
         out.error(`(no answer after ${capMs / 1000} s: going on without it)`);
         resolve();
       }, capMs);
+      capTimer = timer;
       const done = (): void => { clearTimeout(timer); resolve(); };
       settle = done;
     });
@@ -127,12 +128,16 @@ export function createPipedTurns(
   function switched(): void {
     streams.clear();
     failures = createTurnFailures();
+    release();
+  }
+
+  function release(): void {
     const done = settle;
     settle = null;
     done?.();
   }
 
-  return { onTrace, waitForTurn, switched };
+  return { onTrace, waitForTurn, switched, release };
 }
 
 export interface TraceSource {

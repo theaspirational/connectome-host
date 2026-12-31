@@ -38,7 +38,7 @@ import { HOLD_MS, LineStamper, stampHeadlessOutput, stampedWrite, toBytes } from
 import { watchConsole } from './headless-console.js';
 import { sessionMarker, rolloverNotice } from './session-marker.js';
 import { stopFramework } from './stop-framework.js';
-import { hangupIgnored } from './stop-signals.js';
+import { hearsHangup } from './stop-signals.js';
 import { stopBeacon } from './beacon.js';
 import { join, resolve } from 'node:path';
 import type { AppContext } from './index.js';
@@ -1384,7 +1384,7 @@ export async function runHeadless(
 
   process.on('SIGTERM', () => { void gracefulShutdown('SIGTERM'); });
   process.on('SIGINT', () => { void gracefulShutdown('SIGINT'); });
-  if (!hangupIgnored()) process.on('SIGHUP', () => { void gracefulShutdown('SIGHUP'); });
+  if (hearsHangup()) process.on('SIGHUP', () => { void gracefulShutdown('SIGHUP'); });
   hostUpdate.attachStop({
     supervised: true,
     stop: (reason, farewell, armed) => {

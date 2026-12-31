@@ -12,15 +12,22 @@ export function endBySignal(signal: StopSignal): never {
   process.exit(128 + NUMBERS[signal]);
 }
 
-/** Whether the host was started with SIGHUP ignored, as `nohup` does so that it outlives its terminal. Hearing the
- *  signal would undo that. Only Linux tells; elsewhere this is false. */
-export function hangupIgnored(): boolean {
+/** Whether the host was started with `signal` ignored, as `nohup` does with SIGHUP, and a script's shell with SIGINT for
+ *  a job it runs in the background. Hearing the signal would undo that. Null where the host can't tell: only Linux
+ *  says. */
+function startedIgnoring(signal: StopSignal): boolean | null {
   try {
     const mask = /^SigIgn:\s*([0-9a-f]+)$/m.exec(readFileSync('/proc/self/status', 'utf8'))?.[1];
-    return mask !== undefined && (BigInt(`0x${mask}`) & 1n) === 1n;
+    return mask === undefined ? null : ((BigInt(`0x${mask}`) >> BigInt(NUMBERS[signal] - 1)) & 1n) === 1n;
   } catch {
-    return false;
+    return null;
   }
+}
+
+/** Whether a host that may be meant to outlive its terminal, a batch or headless one, hears SIGHUP: only where it can
+ *  tell that `nohup` didn't start it. */
+export function hearsHangup(): boolean {
+  return startedIgnoring('SIGHUP') === false;
 }
 
 export interface StopSignals {
@@ -33,12 +40,19 @@ export interface StopSignals {
 }
 
 /** Hears SIGTERM, SIGINT and SIGHUP instead of letting them end the process. */
-export function hearStopSignals(): StopSignals {
+export function hearStopSignals(batch: boolean): StopSignals {
   let heard: StopSignal | null = null;
   let resolve!: () => void;
   const first = new Promise<void>((done) => { resolve = done; });
-  const hear = (signal: StopSignal): void => { heard ??= signal; resolve(); };
-  const signals = (Object.keys(NUMBERS) as StopSignal[]).filter((signal) => signal !== 'SIGHUP' || !hangupIgnored());
+  const hear = (signal: StopSignal): void => {
+    if (heard !== null) return;
+    heard = signal;
+    // Ctrl+C also ends what the host's output is piped to. Unheard, the failed write would end the process mid-stop.
+    for (const stream of [process.stdout, process.stderr]) stream.on('error', () => {});
+    resolve();
+  };
+  const signals = (Object.keys(NUMBERS) as StopSignal[])
+    .filter((signal) => batch && signal === 'SIGHUP' ? hearsHangup() : startedIgnoring(signal) !== true);
   for (const signal of signals) process.on(signal, hear);
   // Once the terminal is gone, reading or writing it fails, perhaps before the SIGHUP is heard. Unheard, that error
   // would end the process, so this one is heard for good.
