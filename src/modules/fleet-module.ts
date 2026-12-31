@@ -1337,7 +1337,8 @@ export class FleetModule implements Module {
         : '';
       const again = existing?.env !== undefined && existing.dataDir === dataDir && existing.recipePath === recipePath
         ? `call fleet--restart for '${name}', which keeps its env, as fleet--launch doesn't`
-        : input.env !== undefined
+        : (input.env ?? this.autoStartChildren.find((c) =>
+          c.name === name && c.recipe === recipePath && c.autoStart !== false)?.env) !== undefined
           ? `restart this host, which then launches '${name}' with its entry's env, as fleet--launch doesn't`
           : 'call fleet--launch again';
       return {

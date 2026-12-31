@@ -195,7 +195,12 @@ describe('FleetModule — no-subfleets invariant', () => {
       }
       expect(logged).toEqual([expect.stringContaining(
         `autoStart "entry-env" failed: Nothing was launched: the recipe at ${recipe} declares a 'fleet' module of its own`)]);
-      expect(logged[0]).toContain("then restart this host, which then launches 'entry-env' with its entry's env");
+      const restartHost = "then restart this host, which then launches 'entry-env' with its entry's env";
+      expect(logged[0]).toContain(restartHost);
+      const launched = await fleet.handleToolCall({
+        id: 'launch', name: 'launch', input: { name: 'entry-env', recipe, dataDir },
+      }) as ToolResultLike;
+      expect(launched.error).toContain(restartHost);
       expect(fleet.getChildren().size).toBe(0);
       expect(existsSync(dataDir)).toBe(false);
     } finally {

@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, test } from 'bun:test';
 import { spawn, type ChildProcess } from 'node:child_process';
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -130,7 +130,7 @@ describe('a host with autoStart children', () => {
   // Bun reads .env in each process, so a child can have a variable that the
   // environment its parent gives it leaves out, as with CONNECTOME_IDLE_STOP.
   test('refuses one with a fleet of its own, whatever variables its recipe needs, and starts one without', async () => {
-    const dir = mkdtempSync(join(tmpdir(), 'fleet-autostart-nested-'));
+    const dir = realpathSync(mkdtempSync(join(tmpdir(), 'fleet-autostart-nested-')));
     dirs.push(dir);
     writeFileSync(join(dir, '.env'), 'CONNECTOME_IDLE_STOP=1\n');
     const write = (name: string, systemPrompt: string, fleet: unknown): void => writeFileSync(join(dir, `${name}.json`),

@@ -744,7 +744,8 @@ untracked. These checks narrow races but are not a cross-process lock.
 as written, with no `${VAR}` replaced. If it declares `modules.fleet` (`true` or
 an object), the launch starts no process and clears no files. It may still
 reattach to the child's earlier process (§4.5), so that `fleet--kill` can stop
-it, and is refused otherwise. If the recipe can't be read, the check is skipped.
+it, and is refused otherwise. A `fleet--restart` of an attached child has
+stopped it by then. If the recipe can't be read, the check is skipped.
 The child then reads the recipe again itself, so a source that fails or answers
 differently the first time can still start a nested fleet. Depth-1 keeps the
 cross-process agent tree tractable; rationale in
