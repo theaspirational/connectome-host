@@ -82,6 +82,7 @@ describe('what each client is sent', () => {
     media: { mediaType: 'image/png', base64: 'CCCC' },
   };
   let childEvent: ((childName: string, event: Record<string, unknown>) => void) | undefined;
+  let panelAsked: unknown;
   const fleet = {
     name: 'fleet',
     getChildren: () => new Map(),
@@ -90,7 +91,10 @@ describe('what each client is sent', () => {
       if (name === '*') childEvent = listener;
       return () => { if (childEvent === listener) childEvent = undefined; };
     },
-    requestPanel: async (_child: string, op: string) => ({ ok: true, data: panels[op] }),
+    requestPanel: async (_child: string, op: string, params?: unknown) => {
+      panelAsked = params;
+      return { ok: true, data: panels[op] };
+    },
   };
   const open: Connection[] = [];
   /** What the framework's rollbackToMessage does, for the Surgery panel's rollback. */
@@ -360,6 +364,12 @@ describe('what each client is sent', () => {
       expect(await get(c.interior, '/media/m2/0.1')).toBe('AAAA');
       expect(await get(c.interior, '/media/m2/0.1?scope=kid')).toBe('CCCC');
       expect(await get(c.dashboard, '/media/m2/2')).toBe(401);
+      // The host's own image, named with its session, comes from no other. A child is asked as ever.
+      expect(await get(c.interior, '/media/m2/0.1?session=s1')).toBe('AAAA');
+      expect(await get(c.interior, '/media/m2/0.1?session=gone')).toBe(409);
+      expect(await get(c.interior, '/media/m2/0.1?session=')).toBe(409);
+      expect(await get(c.interior, '/media/m2/0.1?scope=kid&session=gone')).toBe('CCCC');
+      expect(panelAsked).toEqual({ messageId: 'm2', path: '0.1' });
     } finally {
       transcript = [];
     }

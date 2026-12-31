@@ -7,7 +7,9 @@ import type { Chat } from './chat';
 import type { Message, UiBlock } from './transcript';
 import { MediaView } from './Surgery';
 
-type ToolResultInfo = { text: string; isError?: boolean; truncated?: boolean };
+type MediaBlock = Extract<UiBlock, { kind: 'media' }>;
+/** `media`: the images that came in the result. */
+type ToolResultInfo = Extract<UiBlock, { kind: 'tool_result' }> & { media: MediaBlock[] };
 
 export interface RowActions {
   canRollback: boolean;
@@ -22,7 +24,9 @@ export interface RowActions {
  *  shown, so the browser keeps where it is scrolled to. */
 export function ChatPane(props: {
   chat: Chat;
+  /** The fleet child whose chat it is, or else the session of this process's own. */
   scope?: string;
+  session?: string;
   actions?: RowActions;
   /** What stands in place of the rows while there are none. */
   empty: JSX.Element;
@@ -32,7 +36,9 @@ export function ChatPane(props: {
     const map = new Map<string, ToolResultInfo>();
     for (const m of props.chat.rows) {
       for (const b of m.blocks ?? []) {
-        if (b.kind === 'tool_result') map.set(b.toolUseId, b);
+        if (b.kind === 'tool_result') map.set(b.toolUseId, { ...b, media: [] });
+        // Not in a child's chat: its rows don't reliably say which session they came from.
+        else if (b.kind === 'media' && b.toolUseId !== undefined && props.scope === undefined) map.get(b.toolUseId)?.media.push(b);
       }
     }
     return map;
@@ -67,7 +73,7 @@ export function ChatPane(props: {
             when={m.toChild === undefined}
             fallback={<ChildNote msg={m} />}
           >
-            <MessageView msg={m} results={toolResults()} toolUseIds={toolUseIds()} scope={props.scope} />
+            <MessageView msg={m} results={toolResults()} toolUseIds={toolUseIds()} scope={props.scope} session={props.session} />
           </Show>
         </MessageRow>
       )}</For>
@@ -217,6 +223,7 @@ function MessageView(props: {
   toolUseIds: Set<string>;
   /** The fleet child whose rows these are; none for this process's own. */
   scope?: string;
+  session?: string;
 }) {
   // Access fields via props.msg.X directly (not a destructured local) so Solid
   // tracks reactive reads against the store. Otherwise the message would
@@ -227,7 +234,7 @@ function MessageView(props: {
       <div class="msg-enter">
         <div class="text-xs text-neutral-500 mb-1">{props.msg.speaker ?? 'you'}<TimeChip ts={props.msg.timestamp} /></div>
         <div class="font-mono text-sm whitespace-pre-wrap text-neutral-200">{props.msg.text}</div>
-        <MediaChips blocks={props.msg.blocks} scope={props.scope} />
+        <MediaChips blocks={props.msg.blocks} scope={props.scope} session={props.session} />
         <RowNote note={props.msg.note} />
       </div>
     );
@@ -248,7 +255,7 @@ function MessageView(props: {
           fallback={<div class="prose-mini text-neutral-100" innerHTML={renderMarkdown(props.msg.text)} />}
         >
           <For each={props.msg.blocks}>{(block, idx) => (
-            <BlockView block={block} msgId={props.msg.id} idx={idx()} results={props.results} scope={props.scope} />
+            <BlockView block={block} msgId={props.msg.id} idx={idx()} results={props.results} scope={props.scope} session={props.session} />
           )}</For>
         </Show>
         <RowNote note={props.msg.note} />
@@ -269,7 +276,7 @@ function MessageView(props: {
         <div class="msg-enter">
           <div class="text-xs text-neutral-500 mb-1">tool<TimeChip ts={props.msg.timestamp} /></div>
           <For each={props.msg.blocks ?? []}>{(block, idx) => (
-            <BlockView block={block} msgId={props.msg.id} idx={idx()} results={props.results} scope={props.scope} />
+            <BlockView block={block} msgId={props.msg.id} idx={idx()} results={props.results} scope={props.scope} session={props.session} />
           )}</For>
         </div>
       </Show>
@@ -325,7 +332,9 @@ function RowNote(props: { note?: string }) {
   );
 }
 
-const mediaScope = (scope?: string): string | undefined => scope === undefined ? undefined : `?scope=${encodeURIComponent(scope)}`;
+/** Message ids repeat from one session to another, so this process's own images name theirs. */
+const mediaQuery = ({ scope, session }: { scope?: string; session?: string }): string | undefined =>
+  scope !== undefined ? `?scope=${encodeURIComponent(scope)}` : session && `?session=${encodeURIComponent(session)}`;
 
 function TimeChip(props: { ts?: number }) {
   const label = (): string => {
@@ -426,7 +435,7 @@ const toggleBlock = (key: string, kind = ''): void => {
     setExpandedBlocks((prev) => new Set(prev).add(key));
   }
 };
-const toggleKind = (kind: string): void => {
+export const toggleKind = (kind: string): void => {
   const opening = !expandedKinds().has(kind);
   setExpandedKinds((prev) => { const next = new Set(prev); if (opening) next.add(kind); else next.delete(kind); return next; });
   setCollapsedOverrides((prev) => { const next = new Set(prev); for (const [k, kd] of blockKinds) if (kd === kind) next.delete(k); return next; });
@@ -441,6 +450,7 @@ function BlockView(props: {
   idx: number;
   results: Map<string, ToolResultInfo>;
   scope?: string;
+  session?: string;
 }) {
   const key = (): string => `${props.scope === undefined ? '' : `${props.scope}/`}${props.msgId}:${props.idx}`;
   const b = props.block;
@@ -459,7 +469,7 @@ function BlockView(props: {
     );
   }
   if (b.kind === 'tool_use') {
-    return <ToolBlockView block={b} blockKey={key()} result={props.results.get(b.id)} />;
+    return <ToolBlockView block={b} blockKey={key()} result={props.results.get(b.id)} session={props.session} />;
   }
   if (b.kind === 'tool_result') {
     return (
@@ -482,7 +492,7 @@ function BlockView(props: {
       </div>
     );
   }
-  return <MediaView mediaType={b.mediaType} mediaRef={b.ref} scopeQuery={mediaScope(props.scope)} />;
+  return <MediaView mediaType={b.mediaType} mediaRef={b.ref} scopeQuery={mediaQuery(props)} />;
 }
 
 function TextBlockView(props: { block: Extract<UiBlock, { kind: 'text' }> }) {
@@ -546,6 +556,7 @@ function ToolBlockView(props: {
   block: Extract<UiBlock, { kind: 'tool_use' }>;
   blockKey: string;
   result?: ToolResultInfo;
+  session?: string;
 }) {
   const kind = (): string => `tool:${props.block.name}`;
   const open = (): boolean => isBlockOpen(props.blockKey, kind());
@@ -597,6 +608,7 @@ function ToolBlockView(props: {
               result{props.result!.isError ? ' · error' : ''}{props.result!.truncated ? ' · truncated' : ''}
             </div>
             <ToolPayload raw={props.result!.text} isError={props.result!.isError} />
+            <MediaChips blocks={props.result!.media} session={props.session} />
           </Show>
         </div>
       </Show>
@@ -604,10 +616,10 @@ function ToolBlockView(props: {
   );
 }
 
-function MediaChips(props: { blocks?: UiBlock[]; scope?: string }) {
+function MediaChips(props: { blocks?: UiBlock[]; scope?: string; session?: string }) {
   return (
-    <For each={(props.blocks ?? []).filter((b): b is Extract<UiBlock, { kind: 'media' }> => b.kind === 'media')}>{(b) => (
-      <MediaView mediaType={b.mediaType} mediaRef={b.ref} scopeQuery={mediaScope(props.scope)} />
+    <For each={(props.blocks ?? []).filter((b): b is MediaBlock => b.kind === 'media')}>{(b) => (
+      <MediaView mediaType={b.mediaType} mediaRef={b.ref} scopeQuery={mediaQuery(props)} />
     )}</For>
   );
 }

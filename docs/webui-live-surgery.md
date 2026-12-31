@@ -70,13 +70,22 @@ reason you type. Transitions that originate elsewhere (Discord
 
 Transcript frames reduce media to `{kind:'media', mediaType, ref}`; the
 browser renders `<img src="/media/<ref>">` lazily and opens a lightbox on
-click. `ref` is `<messageId>/<blockIndex>` or `<messageId>/<blockIndex>.<inner>`
-for an image nested in a tool result (read_image, cameras, screenshots).
+click. `ref` is `<messageId>/<blockIndex>`, or
+`<messageId>/<blockIndex>.<inner>` for an image stored inside a tool result.
+In this host's own chat, such an image shows under its call once that is
+opened; while the call isn't loaded, it shows in the result's row. A fleet
+child's chat shows it only in that row, and only the result's text under the
+call. A result stored as text alone has no image to show: agent-framework
+0.38 stores its agents' tool results so, `read_image`'s included, with a
+placeholder where the image was.
 The endpoint resolves that one message's blobs and streams bytes
 (`image/*` only, `nosniff`, sandboxed CSP; observer sessions need the
-`messages` scope; `?agent=<name>` picks a non-root agent; `?scope=<child>`
-proxies to a fleet child via the `media` panel op). Coalesced shard runs carry
-no refs (their block indices are synthetic) and keep the type chip.
+`messages` scope, and `tools` too for an image inside a tool result;
+`?agent=<name>` picks a non-root agent; `?scope=<child>` proxies to a fleet
+child via the `media` panel op). Message ids repeat from one session to
+another, so the host's own chat adds `?session=<id>`, and the endpoint
+answers `409` once another session is open. Coalesced shard runs carry no
+refs (their block indices are synthetic) and keep the type chip.
 
 The Context document already receives the compiled request with base64
 inline (it *is* what the model sees), so it renders those directly; the

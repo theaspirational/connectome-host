@@ -1866,6 +1866,11 @@ export class WebUiModule implements Module {
       } else {
         const app = this.panelApp();
         if (!app) return Response.json({ error: 'app not bound yet' }, { status: 503 });
+        // Message ids repeat from one session to another.
+        const session = url.searchParams.get('session');
+        if (session !== null && session !== sharedServer!.app!.frameworkSessionId) {
+          return Response.json({ error: 'another session is open now' }, { status: 409 });
+        }
         data = buildMediaBlock(app, resolveAgent(app, agent), { messageId, path });
       }
     } catch (err) {

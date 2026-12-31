@@ -25,6 +25,7 @@ export default defineConfig({
       '/debug': { target: 'http://127.0.0.1:7340', changeOrigin: true },
       '/healthz': { target: 'http://127.0.0.1:7340', changeOrigin: true },
       '/curve': { target: 'http://127.0.0.1:7340', changeOrigin: true },
+      '/media': { target: 'http://127.0.0.1:7340', changeOrigin: true },
       '/files': { target: 'http://127.0.0.1:7340', changeOrigin: true },
     },
   },

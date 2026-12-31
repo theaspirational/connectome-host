@@ -767,7 +767,8 @@ export function App() {
     if (buf.length > FLEET_BACKFILL_LIMIT) buf.splice(0, buf.length - FLEET_BACKFILL_LIMIT);
   };
 
-  const applyWelcome = (msg: WelcomeMessage): void => {
+  // One batch, so that no row is shown with another session's id.
+  const applyWelcome = (msg: WelcomeMessage): void => batch(() => {
     if (msg.protocolVersion !== WEB_PROTOCOL_VERSION) {
       setProtoMismatch(msg.protocolVersion);
       return;
@@ -798,7 +799,7 @@ export function App() {
     welcomeKey = key;
     applyFleet(msg.fleet ?? [], socketLost);
     socketLost = false;
-  };
+  });
 
   const appendStreamPaneToken = (text: string): void => {
     streamTokenBuffer += text;
@@ -1286,6 +1287,7 @@ export function App() {
           <div class="relative flex-1 min-h-0">
             <ChatPane
               chat={parent}
+              session={shownSession() ?? undefined}
               actions={{
                 canRollback: canRollback(),
                 canSuppress: canSuppress(),
