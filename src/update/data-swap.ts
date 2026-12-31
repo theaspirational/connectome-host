@@ -11,7 +11,7 @@ import {
   readdirSync, readlinkSync, readSync, rmdirSync, symlinkSync, unlinkSync, writeSync,
 } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
-import { renamePath } from '../rename-path.js';
+import { renamePath } from './rename-path.js';
 import { syncPath } from '../sync-path.js';
 import { ContractError, ITEM_UPDATE_DIR } from './contract.js';
 
