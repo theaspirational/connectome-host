@@ -1,3 +1,3 @@
-- A failed repeat of a "cannot respond right now" notice, as while the chat
-  server is down, no longer makes the host forget the first one: when the
-  outage ends, the channel is still sent "can respond again" (#405).
+- A repeat of a "cannot respond right now" notice that fails before the outage
+  ends, as while the chat server is down, no longer makes the host forget the
+  first one: it still tries to send the channel "can respond again" (#405).

@@ -341,7 +341,8 @@ export class NoticesModule implements Module {
     }
     this.unsubscribe = framework.onTrace((event: TraceEvent) => this.onTrace(event as unknown as Record<string, unknown>));
     for (const ep of this.episodes.values()) this.scheduleStatus(ep);
-    if (this.episodes.size > 0 || this.owedLines.size > 0 || this.lastLines.size > 0) void this.flushPending();
+    if (this.episodes.size > 0 || this.owedLines.size > 0) void this.flushPending();
+    this.sendLast();
   }
 
   setKnownServers(ids: string[]): void {
@@ -726,19 +727,21 @@ export class NoticesModule implements Module {
     return run;
   }
 
-  /** Sends `lastLines` one at a time, each only while no flush is running, no
-   *  other post is open and no reply outage is on. Called again after each
-   *  flush, post and recovery. A line that can't have been posted is kept for
-   *  the next reconnect. */
+  /** Sends `lastLines` one at a time, each only while no other post is open and
+   *  no reply outage is on. Called again after each post, recovery and
+   *  reconnect. A line that can't have been posted is kept for the next
+   *  reconnect. */
   private sendLast(): void {
     if (this.lastLines.size === 0) return;
     this.lastChain = this.lastChain.then(async () => {
       for (const [ch, line] of [...this.lastLines]) {
-        const flush = this.flushChain;
-        await flush;
-        if (flush !== this.flushChain || this.postsOpen > 0) return;
+        // A flush, or whoever else awaited a post that just ended, opens its
+        // next post before this resumes, so none open means nothing is left.
+        await new Promise((r) => setImmediate(r));
+        if (this.postsOpen > 0) return;
         if ([...this.episodes.values()].some((ep) => episodeTier(ep) === 'reply')) return;
         if (this.lastLines.get(ch) !== line || line.tried === this.reconnectEpoch) continue;
+        if (this.owedLines.has(ch)) continue; // That one will do.
         line.tried = this.reconnectEpoch;
         const r = await this.post(ch, line.text, undefined, { track: true });
         if (!r.unsent) this.lastLines.delete(ch);
@@ -826,7 +829,7 @@ export class NoticesModule implements Module {
     opts: { track: boolean; kind?: string; owe?: { key: string; clearedKind?: string } | false },
   ): Promise<{ ok: boolean; reflush: boolean; unsent?: boolean }> {
     const registry = this.framework?.channels as Registry | undefined;
-    if (!registry?.publishForAgent) return { ok: false, reflush: false };
+    if (!registry?.publishForAgent) return { ok: false, reflush: false, unsent: true };
     const epoch = this.reconnectEpoch;
     let result: PublishResult;
     try {

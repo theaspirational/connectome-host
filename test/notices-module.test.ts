@@ -95,7 +95,11 @@ function harness(cfg: Partial<NoticesModuleConfig> = {}, opts: { brokenServers?:
   const incoming = (channelId: string) => module.onProcess({ type: 'mcpl:channel-incoming', channelId } as never, {} as never);
   const alert = (kind: string, message = kind, data?: Record<string, unknown>, agentName = 'clerk') =>
     emit({ type: 'ops:alert', kind, agentName, message, data });
-  const settle = () => new Promise((r) => setTimeout(r, 0));
+  const settle = async () => {
+    await new Promise((r) => setTimeout(r, 0));
+    // The module lets one such turn pass before each recovery line it sends last.
+    for (let i = 0; i < 3; i++) await new Promise((r) => setImmediate(r));
+  };
   const fireTimers = async () => { for (const h of timers.splice(0)) if (!h.cancelled) { t = Math.max(t, h.due); h.fn(); } await settle(); };
   const setTime = (ms: number) => { t = ms; };
   const hold = (channelId: string) => { let release!: () => void; holds.set(channelId, new Promise<void>((r) => { release = r; })); return release; };
@@ -502,6 +506,74 @@ describe('reactive replies', () => {
     h.module.setFramework(h.framework as never);
     await h.settle();
     expect(h.posts.map((p) => p.text)).toEqual([h.first, replyClearText('clerk')]);
+  });
+
+  test('a recovery line after a failed repeat that waits for a post is kept when the framework goes away meanwhile', async () => {
+    const h = await started({}, { refusal: () => ({ error: 'timed out' }) });
+    h.alert('quota-spent', 'spent', { until: 60_000 });
+    await h.incoming('zulip:dev');
+    h.setTime(40 * 60_000);
+    h.broken.add('zulip');
+    await h.incoming('zulip:dev');
+    h.broken.clear();
+    const release = h.hold('zulip:ops');
+    const notice = h.incoming('zulip:ops');
+    h.alert('quota-spent-clear', 'ok');
+    await h.module.stop();
+    release();
+    await notice;
+    await h.settle();
+    const before = h.posts.length;
+    await h.module.start(h.ctx);
+    h.module.setFramework(h.framework as never);
+    await h.settle();
+    expect(h.posts.slice(before).map((p) => [p.channelId, p.text])).toEqual([['zulip:dev', replyClearText('clerk')]]);
+  });
+
+  test('a channel still owed the recovery line of an earlier outage gets no second one after a failed repeat', async () => {
+    let refusal: Refusal | undefined;
+    const h = await started({}, { refusal: (server, ch) => refusal ?? serverDown(server, ch) });
+    const reconnected = () => h.emit({ type: 'mcpl:server-reconnected', serverId: 'zulip', attempts: 1 });
+    h.alert('hard-down', 'failing');
+    await h.incoming('zulip:dev');
+    h.broken.add('zulip');
+    h.emit({ type: 'inference:completed', agentName: 'clerk' });
+    await h.settle();
+    refusal = { error: 'no', reason: 'not-permitted' };
+    reconnected();
+    await h.settle();
+    h.broken.clear();
+    h.alert('quota-spent', 'spent', { until: 60_000 });
+    await h.incoming('zulip:dev');
+    h.setTime(40 * 60_000);
+    h.broken.add('zulip');
+    await h.incoming('zulip:dev');
+    h.broken.clear();
+    h.alert('quota-spent-clear', 'ok');
+    await h.settle();
+    reconnected();
+    await h.settle();
+    expect(h.posts.map((p) => p.text).slice(2)).toEqual([replyClearText('clerk')]);
+  });
+
+  test('a recovery line after a failed repeat lets the clear of a notice answered just before the recovery go first', async () => {
+    for (let ticks = 0; ticks < 6; ticks++) {
+      const h = await started({}, { refusal: () => ({ error: 'timed out' }) });
+      h.alert('quota-spent', 'spent', { until: 60_000 });
+      await h.incoming('zulip:dev');
+      h.setTime(40 * 60_000);
+      h.broken.add('zulip');
+      await h.incoming('zulip:dev');
+      h.broken.clear();
+      const release = h.hold('zulip:ops');
+      const notice = h.incoming('zulip:ops');
+      release();
+      for (let i = 0; i < ticks; i++) await null;
+      h.alert('quota-spent-clear', 'ok');
+      await notice;
+      await h.settle();
+      expect([ticks, h.posts.map((p) => p.channelId).slice(1)]).toEqual([ticks, ['zulip:ops', 'zulip:ops', 'zulip:dev']]);
+    }
   });
 
   test('a recovery line that fails for a channel whose last repeat went out is not sent a second time', async () => {
