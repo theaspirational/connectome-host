@@ -51,7 +51,8 @@ function readHostVersion(): string | undefined {
 }
 
 const CHILDREN_ASKED = 'Once this host is quiet, the restart also waits, with no time limit, while a fleet child reports work. A child ' +
-  'that doesn\'t answer or can\'t read the request doesn\'t hold it, and work that a child starts after the last check can be cut off.';
+  'that for 10 s doesn\'t answer, or can\'t read the request, doesn\'t hold it, unless its last answer reported work. Work that ' +
+  'a child starts after its last answer can be cut off.';
 
 const TOOL_DESCRIPTION =
   'Restart your own host process. Use it to pick up something that only takes effect at start: ' +

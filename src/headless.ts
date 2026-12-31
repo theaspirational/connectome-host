@@ -1051,8 +1051,7 @@ export async function runHeadless(
       const fleet = app.framework.getModule('fleet') as Partial<FleetModule> | null;
       return typeof fleet?.runningChildren === 'function' && typeof fleet.requestSwitch === 'function' ? fleet as FleetModule : null;
     },
-    standing: (request) => app.stopping !== true && selfRestart.armedRequest()?.requestedAt === request,
-    waits: (request, { since, children }) => sayChildrenWait(request, `${childrenAtWork(children)}; every look since ${since} found a fleet child at work`, (names) =>
+    waits: (request, { since, children }) => sayChildrenWait(request, `${childrenAtWork(children)}; some fleet child has reported work since ${since}, without a break`, (names) =>
       `the armed restart waits for ${names}. There is no time limit: ${exitRequest().past}`),
     unanswered: (name, why) => log(`the armed restart doesn't wait for fleet child "${name}" while it doesn't say what is going there: ${why}`),
   });
@@ -1428,8 +1427,8 @@ export async function runHeadless(
   // script left running, since a script that ends cleanly wakes no one
   // (agent-framework 0.28.0). --exit-when-idle, and an armed self-restart,
   // which exits 75 instead, also wait for scripts: they shut down once
-  // nothing at all has been in flight for the same 500 ms. The self-restart then
-  // also waits until its fleet children, asked, aren't at work.
+  // nothing at all has been in flight for the same 500 ms. The self-restart also
+  // waits for its fleet children, which it asks from when it is armed, quiet or not.
   {
     const IDLE_CONFIRM_MS = 500;
     let lastTryLogged = '';
@@ -1454,6 +1453,7 @@ export async function runHeadless(
       const updateArmed = hostUpdate.armedSwitch() !== null;
       const armed = restartArmed || updateArmed;
       if (armed) hadAtLeastOneInference = true;
+      restartChildren.poll(selfRestart.armedRequest()?.requestedAt ?? null);
       if (armed !== windowArmed) { windowArmed = armed; idleSince = 0; exitSince = 0; }
       const turnWork = turnWorkInFlight();
       const quiet = !turnWork && hadAtLeastOneInference && allIdle && quietButScripts();
@@ -1488,12 +1488,10 @@ export async function runHeadless(
         exitSince = 0;
         return;
       }
-      if (exitSince === 0) exitSince = now;
-      // Asked from the first quiet poll, so that the children's 500 ms runs with this host's own.
-      const childrenLetGo = restartArmed && restartChildren.letGo(selfRestart.armedRequest()!.requestedAt, exitSince);
+      if (exitSince === 0) { exitSince = now; return; }
       if (now - exitSince < IDLE_CONFIRM_MS || !idleEmitted) return;
       if (restartArmed) {
-        if (!childrenLetGo) return;
+        if (!restartChildren.letGo()) return;
         clearInterval(idlePoll);
         extensionWork.stopClaimed = true;
         void gracefulShutdown('self-restart', SELF_RESTART_EXIT_CODE);

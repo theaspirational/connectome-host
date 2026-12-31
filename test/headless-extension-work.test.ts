@@ -211,6 +211,13 @@ test('through the agent\'s own tool: a restart armed, held by a real child, canc
     expect(success).toBe(true);
     return String(data);
   };
+  const waitLogged = async (times: number): Promise<void> => {
+    const deadline = performance.now() + 10_000;
+    while (run.read('headless.log').split('the armed restart waits for fleet child "kid"').length <= times) {
+      if (performance.now() > deadline) throw new Error('the log never named the child');
+      await Bun.sleep(20);
+    }
+  };
   const heldByKid = async (): Promise<string> => {
     const deadline = performance.now() + 10_000;
     for (;;) {
@@ -226,15 +233,16 @@ test('through the agent\'s own tool: a restart armed, held by a real child, canc
     await run.until('kid/review-1-1-started');
     expect(await restart({ reason: 'first' })).toContain('while a fleet child reports work');
     expect(await heldByKid()).toContain('(reason: first)');
-    // Work of the parent's own keeps it from asking the child until the second request has been read.
+    await waitLogged(1);
+    // The child is asked while the parent has work of its own too.
     run.write('start-review-1-1');
     await run.until('review-1-1-started');
     expect(await restart({ cancel: true })).toContain('Cancelled the restart');
     expect(await restart({ reason: 'second' })).toContain('Restart armed at');
-    expect(await restart({ reason: 'asked while busy' })).not.toContain('there was work at');
+    expect(await heldByKid()).toContain('(reason: second)');
     run.write('release-review-1-1');
     await run.until('review-1-1-saved');
-    expect(await heldByKid()).toContain('(reason: second)');
+    await waitLogged(2);
     await Bun.sleep(1_500);
     expect(run.host.exitCode).toBeNull();
     expect([run.has('stop-1'), run.has('kid/stop-1'), run.read('headless.log').includes(STOPPING)]).toEqual([false, false, false]);

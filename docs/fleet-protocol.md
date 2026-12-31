@@ -368,41 +368,34 @@ always reports work, holds an armed restart or update until the host is stopped
 the ordinary way, the agent cancels it, or, for an update, a person's own Restart
 takes its place. A fleet child tells its parent's armed restart or update of its own
 extensions' work, as of its other work in flight, each time it is asked; work that
-starts there after it answered the last ask isn't waited for. For a plain armed
-restart, each round of asking waits up to 10 s including reconnect, less for a child
-that failed slowly before, as described below. An early answer can be stale by the
-time the parent decides. An update uses its separate quiesce and reply timeouts. A
+starts there after it answered the last ask isn't waited for. A
 parent's `--exit-when-idle` doesn't ask its children, and an armed update doesn't
 ask those of a fleet module that an extension made from another copy of this
 package, though it tells them of the stop as below; an armed self-restart asks those
 too, where that copy has `runningChildren` and `requestSwitch`.
 
-**How an armed self-restart asks its children.** As soon as this host itself is
-quiet, it sends each running child a `look` (§2.1), which holds nothing there. While
-a child says that anything is going there (a turn, a wake on its way to one, a
-background script, a subagent run, an operator's work, an extension's work), the
-restart waits, with no time limit, and asks again no sooner than 5 s later. It goes
-ahead once no child was at work at two looks at least 500 ms apart, with this host
-quiet throughout. A child that starts or becomes ready before the parent commits to
-shutdown is checked again, twice as well. A child still starting at that decision
-may be stopped by signal without a work check or stop claim.
+**How an armed self-restart asks its children.** From when it is armed, whether or
+not this host is quiet, it sends each running child a `look` (§2.1), which holds
+nothing there, about once a second, or every 5 s while the child says it is busy.
+Once this host has been quiet for its own 500 ms, it goes ahead if
 
-A child that doesn't answer doesn't hold the restart: one that can't be reached, one
-that says nothing for 10 s, or one of a release that doesn't know the request. It is
-still asked at each look. After one that took 250 ms or more to fail, each look
-waits at most 250 ms for that child, until it answers in that time that it is busy.
-Once it is silent for that time too, no look waits for it again for as long as this
-restart is armed, unless the child is started again or becomes ready. If it does
-answer that it is busy before the restart goes, that holds the restart as any busy
-child's answer does. But the last look doesn't wait for such a child, so work there
-that it hasn't answered for by then can be cut off. `headless.log` names a child
-that doesn't answer once for each armed restart and launch, and again if it was
-still starting then.
+- no child's latest answer says that anything is going there (a turn, a wake on its
+  way to one, a background script, a subagent run, an operator's work, an
+  extension's work), and
+- each child has answered within the last 2 s that nothing is, or has left looks
+  unanswered for 10 s.
 
-With running children this host typically needs about a second of quiet, longer for
-slow answers. With no running children the 500 ms check is all. As an update's try
-does, a look connects again to a child whose socket another client took, which
-closes that client's connection.
+So a busy answer holds the restart, with no time limit and however late it comes,
+until the child answers that it is idle, or stops running. A child that said it was
+busy and then hangs holds it too. A child that can't be reached, hangs, or runs a
+release that doesn't know the request holds it for those 10 s only, and
+`headless.log` names it. What a child answered, and its 10 s, count for one
+connection to it: a child started again or connected to again is asked anew. A child
+still starting after its 10 s can be stopped by signal, without a stop claim.
+
+As an update's try does, a look connects again to a child whose socket another
+client took, which closes that client's connection. While a restart is armed, no
+other client keeps a child's socket for long.
 
 When an armed self-restart, an armed update or `--exit-when-idle` goes ahead,
 the parent's `shutdown` says that the stop is claimed (`stopClaimed`, §2.1), and
@@ -416,8 +409,8 @@ status names the extension and says since when, and how to get past it: in
 `/update`, `connectome status`, the Web UI's Health and the agent's
 `lifecycle--update` with `check`. For an armed self-restart, the agent's tools say the
 same when it asks for a restart again, or checks. They also name the fleet children
-that reported work at the last look, with what was going there and when that look
-ended. "Since when" is when the
+whose latest answer reported work, with what was going there and when the newest of
+these answers came. "Since when" is when the
 host first saw the work hold that restart or update, or, where only a fleet
 child's extension holds it, when the child was first asked and found the work.
 A hold ends once the host has found the extension idle at two looks at least
@@ -432,8 +425,8 @@ the old start, and can look older than it is.
 `headless.log` names the extension that a stop waits for, such as `the armed
 restart waits for work reported by extension "memory"`, when the wait begins,
 with since when and the ways past it. For an armed self-restart it also names the
-fleet children that reported work at the last look, and says since when every look has
-found some child at work, which needn't be the same one. It says so again once an hour while the
+fleet children whose latest answer reported work, and says since when there has
+always been such a child, which needn't be the same one. It says so again once an hour while the
 wait lasts. When another extension is at work by then, what the fleet children
 report has changed, or a wait has ended and the next one begins, it says so at once, but at most once a minute.
 A count that can't be read is logged once for each extension and each restart or

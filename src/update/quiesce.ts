@@ -106,20 +106,12 @@ export async function lookAtChildren(fleet: SwitchFleet | null, to: string, sinc
 }
 
 /** What one child says is going there. It holds nothing there, so there is
- *  nothing to end after it. The limit covers connecting to the child again. */
+ *  nothing to end after it. */
 export async function lookAtChild(fleet: SwitchFleet, name: string, since: string, limitMs: number): Promise<HostQuiet> {
-  let timer: ReturnType<typeof setTimeout> | undefined;
   try {
-    return await Promise.race([
-      fleet.requestSwitch(name, { op: 'look', since }, limitMs).then((answer) => childQuiet(name, answer)),
-      new Promise<HostQuiet>((late) => {
-        timer = setTimeout(() => late({ host: name, answered: false, why: `it gave no answer in ${limitMs} ms` }), limitMs);
-      }),
-    ]);
+    return childQuiet(name, await fleet.requestSwitch(name, { op: 'look', since }, limitMs));
   } catch (error) {
     return { host: name, answered: false, why: said(error) };
-  } finally {
-    clearTimeout(timer);
   }
 }
 
