@@ -14,7 +14,9 @@ import { join } from 'node:path';
 let made = 0;
 export function register(api, config) {
   const mark = (name) => { writeFileSync(join(config.marks, name), ''); };
-  const hang = () => new Promise(() => { setInterval(() => {}, 1000); });
+  // Neither wait keeps the process up by itself.
+  const hang = () => new Promise(() => {});
+  const wait = (ms) => new Promise((done) => { AbortSignal.timeout(ms).addEventListener('abort', done); });
   api.registerModule(() => { const generation = ++made; return {
     name: 'stop-probe',
     getTools() { return []; },
@@ -26,6 +28,7 @@ export function register(api, config) {
     async stop() {
       mark('stopping-' + generation);
       if (config.hangStop) await hang();
+      if (config.failStop) { await wait(700); mark('failed-' + generation); throw new Error('the probe failed to stop'); }
       mark('stopped-' + generation);
     },
     async handleToolCall() { return { success: false, error: 'no tools' }; },
@@ -37,6 +40,8 @@ export function register(api, config) {
 interface Options {
   /** The module's stop hangs. */
   hangStop?: boolean;
+  /** The module's stop fails after a while. */
+  failStop?: boolean;
   /** The generation of the module whose start hangs. */
   hangStart?: number;
   webui?: boolean;
@@ -64,7 +69,7 @@ async function startHost(options: Options = {}) {
   const childRecipe = join(dir, 'child.json');
   writeFileSync(childRecipe, JSON.stringify({ name: 'Child', agent, modules: MODULES_OFF }));
   const recipe = join(dir, 'recipe.json');
-  const { hangStop, hangStart, gracefulShutdownMs } = options;
+  const { hangStop, failStop, hangStart, gracefulShutdownMs } = options;
   writeFileSync(recipe, JSON.stringify({
     name: 'Readline quit test', agent,
     modules: {
@@ -75,7 +80,7 @@ async function startHost(options: Options = {}) {
         ...(gracefulShutdownMs === undefined ? {} : { gracefulShutdownMs }),
       },
     },
-    extensions: { probe: { kind: 'module', path: join(dir, 'probe.ts'), config: { marks: dir, hangStop, hangStart } } },
+    extensions: { probe: { kind: 'module', path: join(dir, 'probe.ts'), config: { marks: dir, hangStop, failStop, hangStart } } },
   }));
 
   let shown = '';
@@ -144,6 +149,13 @@ for (const typed of ['hello\r/quit\r', 'hello\rhello\r/quit\r']) {
     expect(host.has('stopped-1')).toBe(true);
   }, 90_000);
 }
+
+test('a stop that fails late, right after a message, still ends the host with code 1', async () => {
+  const host = await startHost({ failStop: true });
+  host.type('hello\r/quit\r');
+  expect(await host.end()).toBe(1);
+  expect(host.has('failed-1')).toBe(true);
+}, 90_000);
 
 test('a line pasted after /quit is not run', async () => {
   const host = await startHost();

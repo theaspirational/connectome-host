@@ -953,19 +953,22 @@ async function runPiped(app: AppContext) {
     app.stopping = true;
     console.log('\nShutting down...');
     const limitMs = stopLimitMs(app.recipe);
+    // Referenced: a stop that waits on nothing Bun counts would otherwise let the process exit 0 before it's done.
     const limit = setTimeout(() => {
       terminal.say(`[host] the stop hadn't finished after ${limitMs / 1000} s, so the host ends without it`);
       process.exit(1);
     }, limitMs);
-    limit.unref();
-    const told = stopBeacon();
-    try { await stopFramework(app.framework); } finally { await told; }
-    // A session switch under way stops the framework it has made. The limit holds for that too.
-    if (app.switching) await app.switchSettled;
-    await stopWebUiServer().catch((error: unknown) => {
-      terminal.say(`[webui] closing the Web UI's server failed: ${error instanceof Error ? error.message : String(error)}`);
-    });
-    clearTimeout(limit);
+    try {
+      const told = stopBeacon();
+      try { await stopFramework(app.framework); } finally { await told; }
+      // A session switch under way stops the framework it has made. The limit holds for that too.
+      if (app.switching) await app.switchSettled;
+      await stopWebUiServer().catch((error: unknown) => {
+        terminal.say(`[webui] closing the Web UI's server failed: ${error instanceof Error ? error.message : String(error)}`);
+      });
+    } finally {
+      clearTimeout(limit);
+    }
   } finally {
     onAlert = null;
     terminal.end();

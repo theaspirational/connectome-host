@@ -250,11 +250,11 @@ under the working directory):
   the person at the terminal needs still prints there, each on a line of its
   own: a turn's failure and how the turn ended, a slash command's failure, the
   host's own ops alerts (as the TUI words them; a fleet child's alerts don't
-  print there), an update notice, a stop cut off at its time limit, a failure to
-  close the Web UI's server, and the log's path at start, when the log opened. A
-  crash prints on the terminal too. If the log can't be opened or written, the
-  host says so. From then on, the lines that the log would have taken print on
-  the terminal, as before. Batch mode keeps stderr as it is.
+  print there), an update notice, a stop cut off at its time limit, errors
+  reported by the Web UI's cleanup, and the log's path at start, when the log
+  opened. A crash prints on the terminal too. If the log can't be opened or
+  written, the host says so. From then on, the lines that the log would have
+  taken print on the terminal, as before. Batch mode keeps stderr as it is.
 - TUI mode logs to `data/tui-error.log`. A fleet child's stdio goes to
   `startup.log` in the child's data directory (by default `./data/<child>/`
   under the parent's working directory). The parent opens that file when it
