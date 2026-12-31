@@ -14,13 +14,16 @@
  * written, and is answered `uncertain`; reading the key again says whether
  * that generation is still held.
  *
+ * The same strategy keeps a quarantine of its own for merges it gave up on.
+ * `inspect-merges` lists those records' metadata, never a summary's text, and
+ * `clear-merges` clears one by its key, or all of them, through its
+ * clearMergeQuarantine. A merge record has no generation, so its key is all a
+ * clear compares.
+ *
  * The socket is its own, beside ipc.sock: an operator's request never takes
  * over the interactive client, its subscription or the boot replay.
  */
-import {
-  isKeyedCompressionQuarantineStrategy, type CompressionQuarantineBinding, type CompressionQuarantineReleaseResult,
-  type KeyedCompressionQuarantineStrategy,
-} from '@animalabs/context-manager';
+import { isKeyedCompressionQuarantineStrategy, type CompressionQuarantineBinding } from '@animalabs/context-manager';
 import { createServer, type Server, type Socket } from 'node:net';
 import type { AppContext } from './index.js';
 import { refusedWhileSwitchQuiesced, refusedWhileSwitching, trackOperatorWork } from './session-switch.js';
@@ -32,7 +35,9 @@ export type QuarantineRequest =
   | {
     op: 'release'; agent: string; key: string; expectedGeneration: string;
     expectedBinding: CompressionQuarantineBinding;
-  };
+  }
+  | { op: 'inspect-merges'; agent: string; key?: string }
+  | ({ op: 'clear-merges'; agent: string } & ({ key: string } | { all: true }));
 
 /** context-manager's own answer, or the host's `refused`, `failed` or `uncertain`. */
 export type QuarantineAnswer = Record<string, unknown> & { status: string };
@@ -65,24 +70,40 @@ export async function releasesSettledWithin(app: object, ms: number): Promise<'s
   }
 }
 
+/** What context-manager's autobiographical strategies offer for the merges they gave up on; it exports no type for it. */
+interface MergeQuarantineStrategy {
+  getMergeQuarantineStatus(): { records: ReadonlyArray<Record<string, unknown> & { key: string }> };
+  clearMergeQuarantine(key?: string): void;
+}
+
+function keepsMergeQuarantine(strategy: unknown): strategy is MergeQuarantineStrategy {
+  const candidate = strategy as Partial<MergeQuarantineStrategy> | null;
+  return typeof candidate?.getMergeQuarantineStatus === 'function' && typeof candidate.clearMergeQuarantine === 'function';
+}
+
+const OPS = ['inspect', 'release', 'inspect-merges', 'clear-merges'] as const;
+
 export async function answerQuarantineRequest(
   app: QuarantineApp, request: unknown, log: (line: string) => void = () => {},
 ): Promise<QuarantineAnswer> {
   const asked = typeof request === 'object' && request !== null ? request as Partial<Record<string, unknown>> : {};
-  if (asked.op !== 'inspect' && asked.op !== 'release') {
-    return { status: 'refused', reason: 'op must be inspect or release' };
-  }
+  const op = OPS.find((each) => each === asked.op);
+  if (op === undefined) return { status: 'refused', reason: `op must be one of ${OPS.join(', ')}` };
   if (typeof asked.agent !== 'string' || asked.agent === '') return { status: 'refused', reason: 'agent must be named' };
   const name = asked.agent;
-  let strategy: Pick<KeyedCompressionQuarantineStrategy, 'inspectCompressionRefusalQuarantine' | 'releaseCompressionRefusalQuarantine'>;
+  const reads = op === 'inspect' || op === 'inspect-merges';
+  const ofMerges = op === 'inspect-merges' || op === 'clear-merges';
+  let write: () => Promise<QuarantineAnswer>;
   try {
     // The named agent only: never the recipe's agent in its place.
     const agent = app.framework.getAgent(name);
     if (agent === null) return { status: 'refused', reason: `no agent named ${JSON.stringify(name)} is loaded` };
     const manager = agent.getContextManager();
-    const loaded = manager.getStrategy();
-    if (!isKeyedCompressionQuarantineStrategy(loaded)) {
-      return { status: 'refused', reason: `${name}'s strategy keeps no keyed compression quarantine` };
+    const loaded: unknown = manager.getStrategy();
+    const keyed = isKeyedCompressionQuarantineStrategy(loaded) ? loaded : null;
+    const merging = keepsMergeQuarantine(loaded) ? loaded : null;
+    if ((ofMerges ? merging : keyed) === null) {
+      return { status: 'refused', reason: `${name}'s strategy keeps no ${ofMerges ? 'merge' : 'keyed compression'} quarantine` };
     }
     // context-manager's binding names a load, not an agent: a strategy another agent's manager also holds reads
     // whichever namespace initialized it last, so it can't be told to be this agent's.
@@ -101,51 +122,62 @@ export async function answerQuarantineRequest(
       const read = (binding as { namespace?: unknown } | null)?.namespace;
       return typeof read === 'string' && read !== namespace
         ? `${name}'s strategy reads ${JSON.stringify(read)}, not ${name}'s namespace ${JSON.stringify(namespace)}. ` +
-          (asked.op === 'inspect' ? 'Its records aren\'t shown.' : 'Nothing was released.')
+          (reads ? 'Its records aren\'t shown.' : `Nothing was ${ofMerges ? 'cleared' : 'released'}.`)
         : null;
     };
-    strategy = loaded;
-    if (asked.op === 'inspect') {
+    if (ofMerges) {
+      const unmet = mergeSelectionProblem(op, asked);
+      if (unmet !== null) return { status: 'invalidSelection', reason: unmet };
+      // A merge status names no load, and one read with no branch loaded says 0: the keyed read tells both.
+      const load = keyed?.inspectCompressionRefusalQuarantine({ limit: 1 });
+      if (load?.status === 'branchUnavailable') return { status: 'branchUnavailable' };
+      const foreign = load?.status === 'ok' ? elsewhere(load.binding) : null;
+      if (foreign !== null) return { status: 'refused', reason: foreign };
+      if (op === 'inspect-merges') return inspectMerges(merging!, asked.key as string | undefined);
+      write = async () => clearMerges(merging!, asked.key as string | undefined, () => manager.sync());
+    } else if (op === 'inspect') {
       // context-manager checks the key and limit, and answers invalidSelection for either.
-      const view = strategy.inspectCompressionRefusalQuarantine({
+      const view = keyed!.inspectCompressionRefusalQuarantine({
         ...(asked.key === undefined ? {} : { key: asked.key as string }),
         ...(asked.limit === undefined ? {} : { limit: asked.limit as number }),
       });
       const foreign = view.status === 'ok' ? elsewhere(view.binding) : null;
       return foreign === null ? view : { status: 'refused', reason: foreign };
+    } else {
+      // A binding whose namespace isn't a string is context-manager's to answer invalidSelection.
+      const foreign = elsewhere(asked.expectedBinding);
+      if (foreign !== null) return { status: 'refused', reason: foreign };
+      // context-manager checks the key, generation and binding, and answers invalidSelection for any of them.
+      write = async () => keyed!.releaseCompressionRefusalQuarantine({
+        key: asked.key as string,
+        expectedGeneration: asked.expectedGeneration as string,
+        expectedBinding: asked.expectedBinding as CompressionQuarantineBinding,
+      });
     }
-    // A binding whose namespace isn't a string is context-manager's to answer invalidSelection.
-    const foreign = elsewhere(asked.expectedBinding);
-    if (foreign !== null) return { status: 'refused', reason: foreign };
   } catch (error) {
     // A read writes nothing, so this is no uncertainty: still, its text stays in the log.
-    log(`${name}'s quarantine ${asked.op} failed before any release: ${error instanceof Error ? error.message : String(error)}`);
-    return { status: 'failed', reason: `${name}'s strategy couldn't be read; the host's log says why. Nothing was released.` };
+    log(`${name}'s quarantine ${op} failed before any ${ofMerges ? 'clear' : 'release'}: ${error instanceof Error ? error.message : String(error)}`);
+    return {
+      status: 'failed',
+      reason: `${name}'s strategy couldn't be read; the host's log says why. Nothing was ${ofMerges ? 'cleared' : 'released'}.`,
+    };
   }
-  const what = `${name}'s quarantine release`;
+  const work = ofMerges ? 'merge quarantine clear' : 'quarantine release';
+  const what = `${name}'s ${work}`;
   const refused = app.stopping ? `${what} refused: the host is stopping. Nothing changed.`
     : refusedWhileSwitching(app, what) ?? refusedWhileSwitchQuiesced(app, what);
   if (refused !== null) return { status: 'refused', reason: refused };
   // Counted as an operator's work that changes the session, from before the strategy is called until it answers:
   // a session switch is held off, and a stop waits for it (releasesSettled).
-  let start!: (release: Promise<CompressionQuarantineReleaseResult>) => void;
-  const tracked = trackOperatorWork(app, `quarantine release ${name}`,
-    new Promise<CompressionQuarantineReleaseResult>((resolve) => { start = resolve; }));
+  let start!: (release: Promise<QuarantineAnswer>) => void;
+  const tracked = trackOperatorWork(app, `${work} ${name}`,
+    new Promise<QuarantineAnswer>((resolve) => { start = resolve; }));
   const settled = tracked.then(() => {}, () => {});
   const releasing = inFlight.get(app) ?? new Set<Promise<void>>();
   inFlight.set(app, releasing);
   releasing.add(settled);
   void settled.then(() => releasing.delete(settled));
-  try {
-    // context-manager checks the key, generation and binding, and answers invalidSelection for any of them.
-    start(strategy.releaseCompressionRefusalQuarantine({
-      key: asked.key as string,
-      expectedGeneration: asked.expectedGeneration as string,
-      expectedBinding: asked.expectedBinding as CompressionQuarantineBinding,
-    }));
-  } catch (error) {
-    start(Promise.reject(error));
-  }
+  start(write());
   try {
     return await tracked;
   } catch (error) {
@@ -153,10 +185,54 @@ export async function answerQuarantineRequest(
     log(`${what} failed after it may have written: ${error instanceof Error ? error.message : String(error)}`);
     return {
       status: 'uncertain',
-      reason: 'the release failed after it may have written, so whether that generation is still held is unknown: ' +
-        'reading its key again says. Nothing was retried.',
+      reason: ofMerges
+        ? 'the clear failed after it may have written, so whether those merges are still held is unknown: ' +
+          'inspecting them again says. Nothing was retried.'
+        : 'the release failed after it may have written, so whether that generation is still held is unknown: ' +
+          'reading its key again says. Nothing was retried.',
     };
   }
+}
+
+/** Why a merge request's selection isn't one, or null. A clear without a key would be context-manager's clear of
+ *  every record, so all of them takes `all: true`; its log shows a key's first 12 characters, which are no key. */
+function mergeSelectionProblem(op: string, asked: Partial<Record<string, unknown>>): string | null {
+  const { key, all } = asked;
+  if (key !== undefined && !(typeof key === 'string' && /^[a-f0-9]{64}$/.test(key))) {
+    return 'key must be a merge record\'s whole key, 64 hex characters';
+  }
+  if (op === 'clear-merges' && (key === undefined ? all !== true : all !== undefined)) {
+    return 'name one key, or all: true for every merge record';
+  }
+  return null;
+}
+
+/** The records' metadata, field by field, so that a field context-manager may add to a record, such as text, isn't shown. */
+function inspectMerges(strategy: MergeQuarantineStrategy, key: string | undefined): QuarantineAnswer {
+  const { records } = strategy.getMergeQuarantineStatus();
+  return {
+    status: 'ok',
+    records: records.filter((record) => key === undefined || record.key === key).map((record) => ({
+      key: record.key, level: record.level, sourceIds: record.sourceIds, attempts: record.attempts,
+      lastOutcome: record.lastOutcome, lastStopReason: record.lastStopReason ?? null,
+      lastErrorType: record.lastErrorType ?? null, lastRefusalCategory: record.lastRefusalCategory ?? null,
+      lastRequestHash: record.lastRequestHash ?? null, quarantinedAt: record.quarantinedAt,
+    })),
+    totalRecords: records.length,
+  };
+}
+
+/** Clears the record with `key`, or every one, and answers which: clearMergeQuarantine itself returns nothing, and
+ *  leaves its write unsynced. As context-manager's own release does, it answers only what is synced and reads back. */
+function clearMerges(strategy: MergeQuarantineStrategy, key: string | undefined, sync: () => void): QuarantineAnswer {
+  const keys = strategy.getMergeQuarantineStatus().records.map((record) => record.key)
+    .filter((held) => key === undefined || held === key);
+  if (keys.length === 0) return { status: 'not-held' };
+  strategy.clearMergeQuarantine(key);
+  sync();
+  const { records } = strategy.getMergeQuarantineStatus();
+  if (records.some((record) => keys.includes(record.key))) throw new Error('a record is still held after its clear');
+  return { status: 'cleared', keys, remainingRecords: records.length };
 }
 
 const MAX_LINE_BYTES = 65_536;

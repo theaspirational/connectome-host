@@ -113,7 +113,8 @@ without a `corrId` is logged and dropped.
   asked. The answer is `status: "refused"` with `reason`, and the strategy
   isn't asked, when the agent isn't loaded, when its strategy has no keyed
   compression quarantine (context-manager's
-  `isKeyedCompressionQuarantineStrategy`), when another agent's context
+  `isKeyedCompressionQuarantineStrategy`) or, for the two merge requests, no
+  merge quarantine, when another agent's context
   manager holds the same manager or strategy, or when the agent's record has
   no namespace. context-manager's binding names a load, not an agent, so this
   is how the host knows the strategy is that agent's.
@@ -133,9 +134,29 @@ without a `corrId` is logged and dropped.
   `/session switch` isn't started, and the host's stop waits up to 10 s for
   its answer before it stops the framework. A release still unanswered then
   is logged as having failed to answer, and the stop goes on, exiting 1.
+- `{op: 'inspect-merges', agent, key?}` answers `status: "ok"`, `records` and
+  `totalRecords`: the merges of summaries that the strategy gave up on
+  (context-manager's `getMergeQuarantineStatus`). Each record has its `key`,
+  `level`, `sourceIds`, `attempts`, `lastOutcome`, `lastStopReason`,
+  `lastErrorType`, `lastRefusalCategory`, `lastRequestHash` and
+  `quarantinedAt`, and no summary's text. `connectome quarantine inspect` sends
+  it after `inspect`, and prints its answer as `mergeQuarantine`.
+- `{op: 'clear-merges', agent, key}` or `{op: 'clear-merges', agent, all: true}`
+  clears the record with that key, or every one, through the strategy's
+  `clearMergeQuarantine`. It answers `cleared` with the `keys` it cleared and
+  `remainingRecords`, once the store has synced the clear, or `not-held` when
+  there was none to clear. The strategy checks its merges again as it clears,
+  and can drop another record whose merge is valid again: `remainingRecords`
+  counts that, and `keys` doesn't name it. Merge records
+  have no generation, so nothing but the key is compared. It is refused, and
+  counts as an operator's work, as a release does.
+- A `key` that isn't a whole key, or a clear that names neither a key nor
+  `all: true`, or both, is answered `invalidSelection`. With no branch loaded,
+  both merge requests answer `branchUnavailable`. A host from before these two
+  requests answers them `refused`.
 - A read that throws is answered `status: "failed"`, and `headless.log` keeps
-  its text. A release that throws may have written, and is answered
-  `status: "uncertain"`. The host never retries a release. A release sent
+  its text. A release or clear that throws may have written, and is answered
+  `status: "uncertain"`. The host never retries either. A release sent
   again is a new request: while that generation is still held at that load, it
   can answer `released`.
 - `released` says only that the record is gone: it starts no summary, and says

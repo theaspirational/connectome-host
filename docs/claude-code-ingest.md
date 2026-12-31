@@ -650,7 +650,8 @@ a typo fails at boot rather than silently disabling the rung.
    reached through the agent's own provider, and takes the same `max_tokens` as
    `compressionModel`. Setting it gives chunks already in the compression
    quarantine a fresh attempt; a quarantined merge still needs an operator's
-   clear. It is another model writing a memory in the agent's voice, so mention
+   clear (`connectome quarantine clear-merges`; DEPLOYMENTS.md, "Merge
+   quarantine"). It is another model writing a memory in the agent's voice, so mention
    it to the user as you would a `compressionModel` that isn't the agent's own
    (AGENT-ONBOARDING's "Compression needs a model that keeps answering"). It
    came in context-manager 0.28.0, and this host's

@@ -99,13 +99,16 @@ export const COMMANDS: CliCommand[] = [
   {
     name: 'quarantine',
     usage: QUARANTINE_USAGE,
-    summary: 'Reads, or releases one record of, the named agent\'s keyed L1 compression quarantine, through the ' +
-      'running host, which asks that agent\'s own strategy. It prints the host\'s answer as JSON on stdout. Words it ' +
+    summary: 'Reads, or releases one record of, the named agent\'s keyed L1 compression quarantine, and lists or ' +
+      'clears the merges of summaries that its strategy gave up on, through the running host, which asks that ' +
+      'strategy. It prints the host\'s answer as JSON on stdout. Words it ' +
       'doesn\'t take are a usage error, which exits 2 before any host is looked for. It connects to the host\'s ' +
       'quarantine socket, not ipc.sock, so it closes no other client\'s connection.',
     words: [
       'inspect <agent> [<key>]: the records held, or the one with that key, with each one\'s generation, and the load ' +
-        'they were read from (binding.loadId). Writes nothing. Exits 0 when the read succeeded.',
+        'they were read from (binding.loadId). Under mergeQuarantine, the merges given up on, or the one with that ' +
+        'key, with each one\'s level, summary ids and last outcome, and never a summary\'s text. Writes nothing. Exits 0 ' +
+        'when both reads succeeded.',
       'release <agent> <key> <generation> <load-id> --confirm "waive <key> <generation>": clears that generation of ' +
         'that record, as long as the agent\'s branch is still the load inspect named and that generation still holds ' +
         'the key; otherwise it clears nothing and says so. It starts no summary: a released span is not compressed, ' +
@@ -114,6 +117,10 @@ export const COMMANDS: CliCommand[] = [
         'one, and can clear that generation if it is still held.',
       'result <agent> <key> <generation>: whether that generation still holds the key now. Exits 0 when it doesn\'t, ' +
         'which doesn\'t tell a release from anything else that clears records.',
+      'clear-merges <agent> <merge-key> --confirm "clear merge <merge-key>", or clear-merges <agent> all --confirm ' +
+        '"clear all merges": clears that merge\'s record, or every one, so the strategy can try those merges again, with ' +
+        'model calls. A merge refused again comes back. Prints the keys cleared, and exits 0 only when the answer is ' +
+        'cleared. It never sends a clear twice: when its answer doesn\'t come, inspect lists what is still held.',
     ],
     run: quarantine,
   },

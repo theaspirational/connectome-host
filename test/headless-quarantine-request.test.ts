@@ -84,7 +84,12 @@ test('connectome quarantine leaves the interactive client connected and current,
   // Before any client: the boot replay stays for the first interactive client.
   const first = await cli(['inspect', 'commander']);
   expect(first.status).toBe(0);
-  expect(JSON.parse(first.out)).toMatchObject({ status: 'ok', totalRecords: 0 });
+  expect(JSON.parse(first.out)).toMatchObject({
+    status: 'ok', totalRecords: 0, mergeQuarantine: { status: 'ok', records: [], totalRecords: 0 },
+  });
+  const clear = await cli(['clear-merges', 'commander', 'all', '--confirm', 'clear all merges']);
+  expect(clear.status).toBe(1);
+  expect(JSON.parse(clear.out)).toEqual({ status: 'not-held' });
   const client = await attach(join(tmpDir, 'ipc.sock'));
   await waitFor(() => client.events.some((e) => e.replay === true), 5_000, 'the boot replay');
   // While a client is attached: it stays connected and current.

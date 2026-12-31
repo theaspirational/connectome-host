@@ -5,7 +5,7 @@ import { createServer, type Server } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { COMMANDS } from '../src/cli/connectome.js';
-import { quarantine, waiver } from '../src/cli/quarantine.js';
+import { mergeClearing, quarantine, waiver } from '../src/cli/quarantine.js';
 
 const made: string[] = [];
 const servers: Server[] = [];
@@ -75,7 +75,9 @@ test('words it doesn\'t take, a release without its exact confirmation among the
   const { root } = install();
   for (const argv of [[], ['inspect'], ['inspect', 'resident', KEY, 'more'], ['clear', 'resident'], ['result', 'resident', KEY],
     ['release', 'resident', KEY, '42', 'load-1'], ['release', 'resident', KEY, '42', 'load-1', '--confirm', 'yes'],
-    ['release', 'resident', KEY, '42', 'load-1', '--confirm', waiver(KEY, '43')]]) {
+    ['release', 'resident', KEY, '42', 'load-1', '--confirm', waiver(KEY, '43')],
+    ['clear-merges', 'resident'], ['clear-merges', 'resident', 'all'], ['clear-merges', 'resident', KEY, '--confirm', 'clear all merges'],
+    ['clear-merges', 'resident', 'all', '--confirm', mergeClearing(KEY)]]) {
     const ran = await run(root, argv);
     expect(ran.status).toBe(2);
     expect(ran.err.join('\n')).toContain('usage: ');
@@ -84,19 +86,91 @@ test('words it doesn\'t take, a release without its exact confirmation among the
     .toStartWith(`connectome: release takes --confirm "waive ${KEY} 42", word for word; nothing was asked.`);
 });
 
-test('inspect prints the host\'s answer and exits 0 only for ok', async () => {
+const MERGES = { status: 'ok', records: [{ key: 'd'.repeat(64), level: 2, sourceIds: ['L1-1', 'L1-2'] }], totalRecords: 1 };
+
+test('inspect prints the host\'s answer, with the merges given up on under mergeQuarantine, and exits 0 only for ok', async () => {
   const { root, data } = install();
   let answer: Record<string, unknown> = inspected();
-  const asked = await fakeHost(data, () => answer);
+  const asked = await fakeHost(data, (request) => request.op === 'inspect-merges' ? MERGES : answer);
   const ran = await run(root, ['inspect', 'resident']);
   expect(ran.status).toBe(0);
-  expect(JSON.parse(ran.out.join('\n'))).toEqual(inspected());
-  expect(asked).toEqual([{ op: 'inspect', agent: 'resident' }]);
+  expect(JSON.parse(ran.out.join('\n'))).toEqual({ ...inspected(), mergeQuarantine: MERGES });
+  expect(asked.splice(0)).toEqual([{ op: 'inspect', agent: 'resident' }, { op: 'inspect-merges', agent: 'resident' }]);
   answer = { status: 'refused', reason: 'no agent named "x" is loaded' };
   const refused = await run(root, ['inspect', 'x', KEY]);
   expect(refused.status).toBe(1);
   expect(JSON.parse(refused.out.join('\n'))).toEqual(answer);
-  expect(asked[1]).toEqual({ op: 'inspect', agent: 'x', key: KEY });
+  expect(asked.splice(0)).toEqual([{ op: 'inspect', agent: 'x', key: KEY }]);
+  // A chunk ledger that can't be read hides no merge, and still fails the read.
+  answer = { status: 'unreadable', reason: 'ledger-entry' };
+  const unreadable = await run(root, ['inspect', 'resident', KEY]);
+  expect(unreadable.status).toBe(1);
+  expect(JSON.parse(unreadable.out.join('\n'))).toEqual({ ...answer, mergeQuarantine: MERGES });
+  expect(asked).toEqual([{ op: 'inspect', agent: 'resident', key: KEY }, { op: 'inspect-merges', agent: 'resident', key: KEY }]);
+});
+
+test('inspect still prints the records it read when the merges aren\'t there to read, and exits 1 only when that read failed', async () => {
+  const { root, data } = install();
+  const none = { status: 'refused', reason: "resident's strategy keeps no merge quarantine" };
+  for (const [merges, status, shown] of [
+    [none, 0, none],
+    [{ status: 'failed', reason: 'why' }, 1, { status: 'failed', reason: 'why' }],
+    ['close', 1, { status: 'failed', reason: 'the host didn\'t answer within 10 s, or the connection closed' }],
+  ] as const) {
+    await fakeHost(data, (request) => request.op === 'inspect-merges' ? merges : inspected());
+    const ran = await run(root, ['inspect', 'resident']);
+    expect(ran.status).toBe(status);
+    expect(JSON.parse(ran.out.join('\n'))).toEqual({ ...inspected(), mergeQuarantine: shown });
+    servers.splice(0).forEach((server) => server.close());
+  }
+});
+
+test('a host from before the merge requests is said to be older, for inspect and for clear-merges, and both exit 1', async () => {
+  const { root, data } = install();
+  await fakeHost(data, (request) => request.op === 'inspect' ? inspected()
+    : { status: 'refused', reason: 'op must be inspect or release' });
+  const older = {
+    status: 'failed',
+    reason: 'the running host is older than this request, so nothing was asked of the strategy: restart the host, then ask again',
+  };
+  const read = await run(root, ['inspect', 'resident']);
+  expect(read.status).toBe(1);
+  expect(JSON.parse(read.out.join('\n'))).toEqual({ ...inspected(), mergeQuarantine: older });
+  const clear = await run(root, ['clear-merges', 'resident', KEY, '--confirm', mergeClearing(KEY)]);
+  expect(clear.status).toBe(1);
+  expect(JSON.parse(clear.out.join('\n'))).toEqual(older);
+});
+
+test('clear-merges asks for the one key, or for all by name, once, and exits 0 only when it cleared', async () => {
+  const { root, data } = install();
+  let answer: Record<string, unknown> = { status: 'cleared', keys: [KEY], remainingRecords: 0 };
+  const asked = await fakeHost(data, () => answer);
+  const one = await run(root, ['clear-merges', 'resident', KEY, '--confirm', `clear merge ${KEY}`]);
+  expect(one.status).toBe(0);
+  expect(JSON.parse(one.out.join('\n'))).toEqual(answer);
+  expect((await run(root, ['clear-merges', 'resident', 'all', '--confirm', 'clear all merges'])).status).toBe(0);
+  expect(asked).toEqual([
+    { op: 'clear-merges', agent: 'resident', key: KEY }, { op: 'clear-merges', agent: 'resident', all: true },
+  ]);
+  for (const status of ['not-held', 'refused', 'uncertain']) {
+    answer = { status };
+    const ran = await run(root, ['clear-merges', 'resident', KEY, '--confirm', mergeClearing(KEY)]);
+    expect(ran.status).toBe(1);
+    expect(JSON.parse(ran.out.join('\n'))).toEqual(answer);
+  }
+});
+
+test('a clear whose answer doesn\'t come is sent once, and points to inspect', async () => {
+  const { root, data } = install();
+  const asked = await fakeHost(data, () => 'close');
+  const one = await run(root, ['clear-merges', 'My Resident', KEY, '--confirm', mergeClearing(KEY)]);
+  expect(one.status).toBe(1);
+  expect(one.out).toEqual([]);
+  expect(one.err.join('\n')).toContain('what it cleared is unknown. Nothing was retried.');
+  expect(one.err.join('\n')).toContain(`quarantine inspect 'My Resident' ${KEY}\` lists what is still held.`);
+  const all = await run(root, ['clear-merges', 'resident', 'all', '--confirm', mergeClearing('all')]);
+  expect(all.err.join('\n')).toContain('quarantine inspect resident` lists what is still held.');
+  expect(asked.map((request) => request.op)).toEqual(['clear-merges', 'clear-merges']);
 });
 
 test('release sends the strategy the binding it just read, once, when that is still the load named', async () => {

@@ -2,9 +2,11 @@
  * `connectome quarantine`: reads and releases keyed L1 compression-quarantine
  * records through the running host's `quarantine-request` on its quarantine
  * socket (src/quarantine-operator.ts), which asks the named agent's own
- * strategy. That socket isn't ipc.sock, so this command never takes an
+ * strategy. `inspect` also lists the merges that strategy gave up on, under
+ * `mergeQuarantine`, and `clear-merges` clears one of those records or all of
+ * them. That socket isn't ipc.sock, so this command never takes an
  * interactive client's place. It starts no host, and never sends a release
- * twice.
+ * or a clear twice.
  */
 import type { CliContext } from './connectome.js';
 import { dataDirOf, openSocket, type HostClient, type HostEvent } from './host-socket.js';
@@ -12,19 +14,29 @@ import { quarantineSocketOf } from '../quarantine-socket-path.js';
 import { installCommandAt } from '../update/install-command-name.js';
 
 export const QUARANTINE_USAGE = 'connectome quarantine (inspect <agent> [<key>] | ' +
-  'release <agent> <key> <generation> <load-id> --confirm "waive <key> <generation>" | result <agent> <key> <generation>)';
+  'release <agent> <key> <generation> <load-id> --confirm "waive <key> <generation>" | result <agent> <key> <generation> | ' +
+  'clear-merges <agent> (<merge-key> | all) --confirm "clear merge <merge-key>" or "clear all merges")';
 
 const READ_WAIT_MS = 10_000;
 const RELEASE_WAIT_MS = 30_000;
 
+/** What a host from before the merge requests answers them. */
+const OLDER_HOST_REASON = 'op must be inspect or release';
+
 type Asked =
   | { verb: 'inspect'; agent: string; key?: string }
   | { verb: 'release'; agent: string; key: string; generation: string; loadId: string }
-  | { verb: 'result'; agent: string; key: string; generation: string };
+  | { verb: 'result'; agent: string; key: string; generation: string }
+  | { verb: 'clear-merges'; agent: string; key: string };
 
 /** The phrase `release` takes after `--confirm`: a deliberate act, not a login. */
 export function waiver(key: string, generation: string): string {
   return `waive ${key} ${generation}`;
+}
+
+/** The phrase `clear-merges` takes after `--confirm`; `key` is a merge record's, or `all`. */
+export function mergeClearing(key: string): string {
+  return key === 'all' ? 'clear all merges' : `clear merge ${key}`;
 }
 
 /** `word` as one POSIX shell word: as it is when nothing in it is special to the shell, else single-quoted. */
@@ -41,6 +53,11 @@ function parse(argv: string[]): Asked | string {
     return phrase === waiver(key!, generation!)
       ? { verb, agent, key: key!, generation: generation!, loadId: loadId! }
       : `release takes --confirm "${waiver(key!, generation!)}", word for word; nothing was asked`;
+  }
+  if (verb === 'clear-merges' && argv.length === 5 && argv[3] === '--confirm') {
+    return argv[4] === mergeClearing(key!)
+      ? { verb, agent, key: key! }
+      : `clear-merges takes --confirm "${mergeClearing(key!)}", word for word; nothing was asked`;
   }
   return 'those words aren\'t one of its forms';
 }
@@ -74,10 +91,29 @@ export async function quarantine(ctx: CliContext): Promise<number> {
 async function run(ctx: CliContext, host: HostClient, asked: Asked, typed: string): Promise<number> {
   const ask = (request: Record<string, unknown>, waitMs: number) =>
     host.request({ type: 'quarantine-request', request }, waitMs);
+  const askMerges = async (request: Record<string, unknown>, waitMs: number) => {
+    const answer = await ask(request, waitMs);
+    return answer?.reason !== OLDER_HOST_REASON ? answer : {
+      ...answer, status: 'failed',
+      reason: 'the running host is older than this request, so nothing was asked of the strategy: restart the host, then ask again',
+    };
+  };
   const print = (answer: Record<string, unknown>) => {
     const { type: _type, corrId: _corrId, ts: _ts, ...rest } = answer;
     ctx.out(JSON.stringify(rest, null, 2));
   };
+  if (asked.verb === 'clear-merges') {
+    const cleared = await askMerges({ op: 'clear-merges', agent: asked.agent, ...(asked.key === 'all' ? { all: true } : { key: asked.key }) },
+      RELEASE_WAIT_MS);
+    if (cleared === null) {
+      ctx.err(`connectome: no answer to the clear within ${RELEASE_WAIT_MS / 1000} s, or the connection closed, so ` +
+        `what it cleared is unknown. Nothing was retried. \`${typed} quarantine inspect ` +
+        `${[asked.agent, ...(asked.key === 'all' ? [] : [asked.key])].map(shellWord).join(' ')}\` lists what is still held.`);
+      return 1;
+    }
+    print(cleared);
+    return cleared.status === 'cleared' ? 0 : 1;
+  }
   const read = await ask({ op: 'inspect', agent: asked.agent, ...(asked.key === undefined ? {} : { key: asked.key }) },
     READ_WAIT_MS);
   if (read === null) {
@@ -85,9 +121,18 @@ async function run(ctx: CliContext, host: HostClient, asked: Asked, typed: strin
       'Nothing was released.');
     return 1;
   }
+  // Both of these answers are about the agent or the key, so the merges would only repeat them.
+  if (asked.verb === 'inspect' && read.status !== 'refused' && read.status !== 'invalidSelection') {
+    const { type: _type, corrId: _corrId, ts: _ts, ...mergeQuarantine } = await askMerges(
+      { op: 'inspect-merges', agent: asked.agent, ...(asked.key === undefined ? {} : { key: asked.key }) }, READ_WAIT_MS,
+    ) ?? { type: '', status: 'failed', reason: `the host didn't answer within ${READ_WAIT_MS / 1000} s, or the connection closed` };
+    print({ ...read, mergeQuarantine });
+    // Refused: the strategy keeps none, which is no read that failed.
+    return read.status === 'ok' && ['ok', 'refused'].includes(String(mergeQuarantine.status)) ? 0 : 1;
+  }
   if (read.status !== 'ok' || asked.verb === 'inspect') {
     print(read);
-    return read.status === 'ok' ? 0 : 1;
+    return 1;
   }
   const binding = read.binding as { namespace: string; branch: string; loadId: string };
   if (asked.verb === 'result') {
