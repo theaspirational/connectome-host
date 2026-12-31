@@ -27,6 +27,8 @@ export interface OpsAlert {
   model?: string;
   /** When the host entered the state, where the alert says. */
   since?: number;
+  /** The fleet child that raised it; the host's own without it. */
+  child?: string;
   /** Dismissed: the problem it was dismissed for (alertProblem). */
   dismissed?: string;
 }
@@ -214,7 +216,9 @@ export function OpsAlertStrip(props: {
           <button
             type="button"
             class={`shrink-0 opacity-60 hover:opacity-100 ${where}`}
-            title="Dismiss (stays in the Health panel; back here if the problem changes, or ends and comes back)"
+            title={a().child === undefined
+              ? 'Dismiss (stays in the Health panel; back here if the problem changes, or ends and comes back)'
+              : 'Dismiss (stays in the host\'s Health panel; back here when the child raises it again, unless only its count grew)'}
             onClick={() => props.onDismiss(key)}
           >
             ✕

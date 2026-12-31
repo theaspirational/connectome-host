@@ -28,7 +28,7 @@ import { BranchPanel } from './Branches';
 import { UpdateBanner, UpdateDialog } from './Update';
 import { dialogStill, keptDismissal, pageRequest, type UpdateStatus, type UpdateWay } from '@conhost/web/update-text';
 import { createQuotaPoll, quotaReadout, quotaTitle, quotaTone, quotaUnreadable } from './quota';
-import { PROVIDER_WAIT, PROVIDER_WAIT_RELEASED, RELEASE_PENDING, RELEASE_UNANSWERED, LatestReleases, applyHealthRead, markAlert, providerWaitRelease, releaseAnswer, releaseConfirmation, releasesUnreadableRecordsHold, withReleaseGated, writeAlert } from './health-alerts';
+import { PROVIDER_WAIT, PROVIDER_WAIT_RELEASED, RELEASE_PENDING, RELEASE_UNANSWERED, LatestReleases, applyChildAlert, applyHealthRead, keepFleetAlerts, markAlert, providerWaitRelease, releaseAnswer, releaseConfirmation, releasesUnreadableRecordsHold, withReleaseGated, writeAlert } from './health-alerts';
 import { withLoadedText } from './pin-candidates';
 import { HealthReads, passedGrant } from './health-reads';
 import { healthReadError } from '@conhost/web/health-lookup';
@@ -263,11 +263,12 @@ export function App() {
    *  this session lacks would keep its row), so they go, and no earlier
    *  click's answer writes a row; the next health read plans this one's. A
    *  dismissal was of the last session's problem too, but for the
-   *  credential's, which is the host's. */
+   *  credential's, which is the host's. The fleet's children are the
+   *  session's, so their rows go too. */
   const dropSessionRows = (): void => {
     latestReleases.forget();
     setOpsAlerts((prev) => {
-      const next = new Map([...prev].filter(([, a]) => a.kind !== PROVIDER_WAIT && a.kind !== PROVIDER_WAIT_RELEASED &&
+      const next = new Map([...prev].filter(([, a]) => a.child === undefined && a.kind !== PROVIDER_WAIT && a.kind !== PROVIDER_WAIT_RELEASED &&
         (a.dismissed === undefined || (CREDENTIAL_ALERT_KINDS as readonly string[]).includes(a.kind))));
       return next.size === prev.size ? prev : next;
     });
@@ -594,7 +595,10 @@ export function App() {
 
   /** Give a child's chat what is its own. False for what the page's other readers take. */
   const takeForChild = (msg: WebUiServerMessage): boolean => {
-    if (msg.type === 'fleet-children') applyFleet(msg.children, false);
+    if (msg.type === 'fleet-children') {
+      applyFleet(msg.children, false);
+      setOpsAlerts((prev) => keepFleetAlerts(prev, msg.children));
+    }
     else if (msg.type === 'child-event') childChat(msg.childName)?.takeEvent(msg.event);
     else if (msg.type === 'history-page' || msg.type === 'error' || msg.type === 'command-result') {
       const chat = childChats().find((c) => c.asked(msg.corrId));
@@ -797,6 +801,8 @@ export function App() {
     parent.show(next.rows, next.history, next.joined);
     welcomeKey = key;
     applyFleet(msg.fleet ?? [], socketLost);
+    // An observer without `messages` isn't told the fleet: no word on who left it.
+    if (wire.observer()?.scopes.includes('messages') ?? true) setOpsAlerts((prev) => keepFleetAlerts(prev, msg.fleet ?? []));
     socketLost = false;
   };
 
@@ -987,6 +993,7 @@ export function App() {
       autoExpandNewFleetChildren();
       if (msg.type === 'child-event') {
         recordChildEvent(msg.childName, msg.event);
+        if (msg.event.type === 'ops:alert') setOpsAlerts((prev) => applyChildAlert(prev, msg.childName, msg.event));
       }
       handleStreamMessage(msg);
       if (takeForChild(msg)) return;

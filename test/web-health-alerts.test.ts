@@ -1,7 +1,8 @@
 import { describe, test, expect } from 'bun:test';
-import { LatestReleases, alertProblem, applyHealthRead, markAlert, writeAlert, staysDismissed, releasesUnreadableRecordsHold, RELEASE_PENDING, RELEASE_UNANSWERED, planHealthAlerts, providerWaitRelease, releaseAnswer, releaseConfirmation, withReleaseGated } from '../web/src/health-alerts';
+import { LatestReleases, alertProblem, applyChildAlert, applyHealthRead, keepFleetAlerts, markAlert, writeAlert, staysDismissed, releasesUnreadableRecordsHold, RELEASE_PENDING, RELEASE_UNANSWERED, planHealthAlerts, providerWaitRelease, releaseAnswer, releaseConfirmation, withReleaseGated } from '../web/src/health-alerts';
 import { quarantineAlarm } from '../src/web/quarantine-alert.js';
 import type { HealthSnapshot, OpsAlert } from '../web/src/Health';
+import type { FleetChildWire } from '../src/web/protocol.js';
 
 type Alerts = Map<string, { message: string }>;
 
@@ -751,5 +752,78 @@ describe('the alert rows as the page writes them', () => {
     const { at, count } = p.row('compression-quarantine')!;
     p.read(held(4));
     expect(p.row('compression-quarantine')).toMatchObject({ at, count, message: quarantineAlarm({ count: 4, keys: [] }).message });
+  });
+});
+
+describe("a fleet child's alerts", () => {
+  type Rows = Map<string, OpsAlert>;
+  const KIND = 'compression-quarantine';
+  const HELD = quarantineAlarm({ count: 3, keys: [] }).message;
+  const raise = (rows: Rows, child: string, agent = 'main', kind = KIND, more: object = {}): Rows =>
+    applyChildAlert(rows, child, { type: 'ops:alert', kind, agentName: agent, message: HELD, ...more });
+  const ofHost = (agent: string, kind = KIND): Rows => writeAlert(new Map(), { kind, agent, message: HELD }, true);
+  const shown = (rows: Rows) => [...rows.values()].filter((r) => r.dismissed === undefined).map((r) => `${r.child ?? '-'} ${r.agent} ×${r.count}`);
+
+  test('the same alert from the host and two children makes three rows, and a clear takes only its own', () => {
+    let rows = ofHost('main');
+    for (const from of ['ann', 'bob', 'bob']) rows = raise(rows, from);
+    expect(shown(rows)).toEqual(['- main ×1', 'ann ann/main ×1', 'bob bob/main ×2']);
+    rows = raise(rows, 'ann', 'main', `${KIND}-clear`);
+    expect(shown(rows)).toEqual(['- main ×1', 'bob bob/main ×2']);
+  });
+
+  test('stay apart where the names read the same', () => {
+    let rows = ofHost('a/b/c');
+    rows = raise(rows, 'a/b', 'c');
+    rows = raise(rows, 'a', 'b/c');
+    expect(shown(rows)).toEqual(['- a/b/c ×1', 'a/b a/b/c ×1', 'a a/b/c ×1']);
+    rows = raise(rows, 'a', 'b/c', `${KIND}-clear`);
+    expect(shown(rows)).toEqual(['- a/b/c ×1', 'a/b a/b/c ×1']);
+  });
+
+  test("a health read of the host takes away only the host's, whatever the child's name", () => {
+    let rows = ofHost('main');
+    for (const from of ['ann', 'local']) {
+      for (const kind of [KIND, 'inference-exhausted', 'provider-wait']) rows = raise(rows, from, 'main', kind);
+    }
+    const childrens = [...rows.values()].filter((r) => r.child !== undefined);
+    for (const name of ['main', 'ann/main', 'local/main']) {
+      rows = applyHealthRead(rows, { sessionId: 's1', agents: [{ name, providerAdmission: { providerWaits: [] } }], compressionQuarantine: { [name]: { count: 0 } } }, { shownSession: 's1' });
+    }
+    expect([...rows.values()]).toEqual(childrens);
+  });
+
+  test('have no buttons, which would act on the host', () => {
+    const rows = raise(new Map(), 'local', 'main', 'auth-expired', { data: { actions: [{ id: 'login', label: 'Log in' }] } });
+    expect([...rows.values()].map((r) => r.actions)).toEqual([undefined]);
+  });
+
+  test('a dismissed one returns when the child raises it again, as the page may have missed that it ended', () => {
+    let rows = raise(raise(new Map(), 'ann'), 'ann');
+    rows = markAlert(rows, [...rows.keys()][0]!, true);
+    expect(shown(rows)).toEqual([]);
+    expect(shown(raise(rows, 'ann'))).toEqual(['ann ann/main ×1']);
+  });
+
+  test('a dismissed failure streak stays so while it grows, and returns when it starts over', () => {
+    const fail = (rows: Rows, streak: number) =>
+      raise(rows, 'ann', 'main', 'hard-down', { message: `${streak} consecutive inference failures. Last reason: overloaded` });
+    let rows = fail(new Map(), 4);
+    rows = markAlert(rows, [...rows.keys()][0]!, true);
+    for (const streak of [5, 6]) rows = fail(rows, streak);
+    expect(shown(rows)).toEqual([]);
+    expect([...rows.values()][0]!.count).toBe(3);
+    expect(shown(fail(rows, 3))).toEqual(['ann ann/main ×1']);
+  });
+
+  test('go when the child leaves the fleet, and stay while it is in it, running or not', () => {
+    const child = (name: string, state: FleetChildWire['state']): FleetChildWire => ({ name, state, connection: 1 });
+    let rows = ofHost('main');
+    for (const from of ['ann', 'local']) rows = raise(rows, from);
+    rows = keepFleetAlerts(rows, [child('ann', 'crashed'), child('local', 'running')]);
+    expect(rows.size).toBe(3);
+    rows = keepFleetAlerts(rows, [child('ann', 'crashed')]);
+    expect(shown(rows)).toEqual(['- main ×1', 'ann ann/main ×1']);
+    expect(shown(keepFleetAlerts(rows, []))).toEqual(['- main ×1']);
   });
 });

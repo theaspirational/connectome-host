@@ -760,7 +760,8 @@ the Web UI reads the child's panels again; `inference:started`,
 `inference:exhausted`, from which this host assembles each round's text for
 `fleet--peek`; `record:appended` and `record:changed`, which the child's
 chat tab in the Web UI shows and `fleet--peek` leaves out; and `ops:alert`,
-which the parent's TUI shows beside its own alerts. A recipe's `subscription`
+which the parent's TUI and the Web UI's alert strip show beside the parent's
+own alerts. A recipe's `subscription`
 therefore means "events I want *in addition to* what rendering needs".
 
 **Not forced:** `lifecycle` (needed by `fleet--await`) and `inference:speech`

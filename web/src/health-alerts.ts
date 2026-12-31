@@ -1,5 +1,5 @@
 import type { CredentialAction, HealthSnapshot, OpsAlert } from './Health';
-import type { ReleaseProviderWaitMessage } from '@conhost/web/protocol';
+import type { FleetChildWire, ReleaseProviderWaitMessage } from '@conhost/web/protocol';
 import { quarantineAlarmMessage } from '@conhost/web/quarantine-alert';
 
 export interface HealthAlertUpsert {
@@ -491,4 +491,41 @@ export function applyHealthRead(
   for (const key of plan.remove) next.delete(key);
   for (const u of plan.upsert) next = writeAlert(next, u, false);
   return next;
+}
+
+/** The rows after an `ops:alert` of the fleet child `child`: an alert writes
+ *  its row, and a `-clear` takes it away. What the page does with the host's
+ *  rows goes by their key, `agent:kind`. A child's key is a JSON list, which
+ *  is never a host row's nor another child's, whatever the names: `ann/main`
+ *  only names the row. No health read says that a child's problem ended, so a
+ *  dismissed row is shown again when the child raises its alert again, but for
+ *  one that counts up: agent-framework raises it at every failure, and its
+ *  count starting over says that the problem ended (staysDismissed). The row
+ *  has no buttons: the Health panel has them, with the child selected. */
+export function applyChildAlert(
+  rows: ReadonlyMap<string, OpsAlert>, child: string, e: { [k: string]: unknown },
+): Map<string, OpsAlert> {
+  const kind = typeof e.kind === 'string' ? e.kind : 'unknown';
+  const agent = typeof e.agentName === 'string' ? e.agentName : '?';
+  const message = typeof e.message === 'string' ? e.message : '';
+  const cleared = kind.endsWith('-clear');
+  const key = JSON.stringify([child, agent, cleared ? kind.slice(0, -'-clear'.length) : kind]);
+  const next = new Map(rows);
+  if (cleared) {
+    next.delete(key);
+    return next;
+  }
+  const existing = rows.get(key);
+  const dismissed = existing && COUNTED.has(kind) && staysDismissed(existing, { kind, message }, true) ? existing.dismissed : undefined;
+  const count = existing && existing.dismissed === dismissed ? existing.count + 1 : 1;
+  return next.set(key, {
+    key, kind, agent: `${child}/${agent}`, message, at: Date.now(), count, child,
+    ...(dismissed !== undefined ? { dismissed } : {}),
+  });
+}
+
+/** The rows once the fleet is `children`: those of a child not in it go. */
+export function keepFleetAlerts(rows: ReadonlyMap<string, OpsAlert>, children: readonly FleetChildWire[]): Map<string, OpsAlert> {
+  const names = new Set(children.map((c) => c.name));
+  return new Map([...rows].filter(([, row]) => row.child === undefined || names.has(row.child)));
 }
