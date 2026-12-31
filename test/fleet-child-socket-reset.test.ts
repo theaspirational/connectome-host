@@ -22,9 +22,10 @@ test.skipIf(pythonMissingOutsideCi)("a fleet parent lets go of a child's socket 
   const dir = mkdtempSync(join(tmpdir(), 'fleet-child-socket-reset-'));
   const socketPath = join(dir, 'ipc.sock');
   const fake = spawn('python3', ['-c', [
-    'import select, socket, sys',
+    'import os, select, socket, sys',
+    'os.chdir(os.path.dirname(sys.argv[1]))', // Python refuses a socket path past the system's limit
     's = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)',
-    's.bind(sys.argv[1])',
+    's.bind(os.path.basename(sys.argv[1]))',
     's.listen(1)',
     'print("listening", flush=True)',
     'c, _ = s.accept()',

@@ -127,12 +127,13 @@ test.skipIf(!nodeSockets)("a superseded client's later commands are dropped, not
 test.skipIf(pythonMissingOutsideCi)('a client whose socket is reset stops being current, and its disconnect is logged once', async () => {
   await withChild(async ({ dir, log, open }) => {
     const raw = spawn('python3', ['-c', [
-      'import select, socket, sys, time',
+      'import os, select, socket, sys, time',
+      'os.chdir(os.path.dirname(sys.argv[1]))', // Python refuses a socket path past the system's limit
       'deadline = time.time() + 10',
       'while True:',
       '    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)',
       '    try:',
-      '        s.connect(sys.argv[1])',
+      '        s.connect(os.path.basename(sys.argv[1]))',
       '        break',
       '    except (ConnectionRefusedError, FileNotFoundError):',
       '        s.close()',

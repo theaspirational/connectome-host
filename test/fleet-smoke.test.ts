@@ -567,6 +567,39 @@ describe('FleetModule — unresolved launch artifacts', () => {
     } finally { await new Promise<void>(resolve => server.close(() => resolve())); }
   });
 
+  // Past the system's limit for a socket path: 108 bytes on Linux, 104 on macOS.
+  const deepDir = (): string => {
+    const dir = join(tmpDir, 'd'.repeat(120));
+    mkdirSync(dir, { recursive: true });
+    return mkdtempSync(join(dir, 'deep-'));
+  };
+
+  test('the probe tells a stale socket from a live one past the socket path limit', async () => {
+    const path = join(deepDir(), 'ipc.sock');
+    const bound = join(tmpDir, 'deep-probe.sock');
+    const server = createServer(socket => socket.destroy());
+    await new Promise<void>(resolve => server.listen(bound, resolve));
+    renameSync(bound, path); // closing the server then leaves the file, as a crash does
+    try {
+      expect(await socketRefusesConnection(path)).toBe(false);
+    } finally { await new Promise<void>(resolve => server.close(() => resolve())); }
+    expect(lstatSync(path).isSocket()).toBe(true);
+    expect(await socketRefusesConnection(path)).toBe(true);
+  });
+
+  test('a crashed child in a data directory past the socket path limit restarts', async () => {
+    const dataDir = deepDir();
+    const owner = await startOwner(dataDir);
+    const old = owner.getChildren().get('guard')!;
+    await owner.handleToolCall({ id: 'crash', name: 'command', input: { name: 'guard', command: '/crash' } });
+    await waitFor(() => old.exitedAt !== null, 5_000, 'owner observes exit');
+    expect(lstatSync(old.socketPath).isSocket()).toBe(true);
+    const restarted = await owner.handleToolCall({ id: 'restart', name: 'restart', input: { name: 'guard' } });
+    expect(restarted.error).toBeUndefined();
+    expect(owner.getChildren().get('guard')!.pid).not.toBe(old.pid);
+    await owner.stop();
+  }, 25_000);
+
   test('EPERM preserves tracked metadata and cannot confirm adopted death', async () => {
     const dataDir = mkdtempSync(join(tmpDir, 'eperm-'));
     writeFileSync(join(dataDir, 'headless.pid'), String(process.pid));
