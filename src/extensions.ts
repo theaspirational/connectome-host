@@ -55,7 +55,7 @@ export interface StrategyFactoryContext {
 }
 
 /** Must build a new instance for each call: the agent and each fork of it need
- *  one of their own. */
+ *  one of their own, and a fork given one already in use isn't started. */
 export type StrategyFactory = (ctx: StrategyFactoryContext) => ContextStrategy;
 
 export interface ModuleFactoryContext {

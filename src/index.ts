@@ -556,7 +556,7 @@ async function createFramework(
 
   for (const notice of deprecatedConversationsNotices(recipe.conversations)) console.warn(`[deprecated] ${notice}`);
   for (const notice of deprecatedSurfaceNotices(recipe.modules)) console.warn(`[deprecated] ${notice}`);
-  const conversations = buildConversationsConfig(recipe, agentName, model, timeZone, extensionRegistry);
+  const conversations = buildConversationsConfig(recipe, agentName, strategyFactory);
 
   // The framework's heartbeat (heartbeat-options.ts), with heartbeat-mcpl
   // left out beside it.
@@ -588,7 +588,7 @@ agents: [agentConfig],
     // (`speech`, `tuneOut`, `dendrite`) — recipe opt-ins, typed against the
     // framework's own config (agent-framework#546); the reader mapping adds
     // the one field a recipe cannot state.
-    ...dendriteCreateOptions(recipe, model, timeZone, extensionRegistry),
+    ...dendriteCreateOptions(recipe, strategyFactory),
     ...(toolClassConfig(recipe) as object),
     maintenanceIntervalMs: recipe.maintenanceIntervalMs,
     inferenceBounds: recipe.inferenceBounds,

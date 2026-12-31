@@ -946,8 +946,8 @@ async function residentOf(dataDir: string, read: RecipeRead, loaded?: ExtensionR
   const extensions = loaded ?? await loadExtensions(recipe);
   const model = recipeModel(recipe, process.env.MODEL);
   const timeZone = resolveTimeZone(recipe.agent.timezone);
-  const strategy = () => buildFrameworkStrategy(recipe, model, timeZone, extensions);
-  assertBuilds(strategy);
+  const strategyFor = (name: string) => buildFrameworkStrategy(recipe, model, timeZone, extensions, name);
+  assertBuilds(() => strategyFor(nameOf()));
   const { subconscious } = recipe;
   return {
     stores,
@@ -971,7 +971,7 @@ async function residentOf(dataDir: string, read: RecipeRead, loaded?: ExtensionR
       return {
         namespace: options.namespace!,
         options,
-        strategy,
+        strategy: () => strategyFor(name),
         ...(reader ? { subconscious: { namespace: reader(undefined).namespace!, options: reader } } : {}),
       };
     },

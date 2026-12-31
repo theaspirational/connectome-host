@@ -54,10 +54,10 @@ for (const [label, nestedSource] of nestedPackages) {
           for (const compressionInstructions of [{ templates: { chunk: 'VALUE_SENTINEL {targetTokens}' } }, {}, { preset: 'default' }]) {
             const input = raw({ type, compressionInstructions });
             const validated = validateRecipe(input); // host validation alone succeeds in either layout
-            const reader = buildSubconsciousConfig(validated, 'mock-only', 'UTC');
+            const reader = buildSubconsciousConfig(validated, () => build(validated));
             assert.equal(reader.reader, 'forks');
             for (const run of [() => build(validated), () => build(input),
-              () => buildConversationsConfig(validated, 'Synthetic', 'mock-only', 'UTC').strategyFactory(),
+              () => buildConversationsConfig(validated, 'Synthetic', () => build(validated)).strategyFactory(),
               () => reader.strategyFactory()]) {
               if (split) assert.throws(run, { name: 'TypeError', message:
                 'Recipe compressionInstructions requires agent-framework and host to use the same @animalabs/context-manager; deduplicate @animalabs/context-manager.' });

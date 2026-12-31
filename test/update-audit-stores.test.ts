@@ -474,7 +474,7 @@ describe('the store audit', () => {
           membrane: new Membrane(new MockAdapter()),
           agents: [buildFrameworkAgentConfig(validated, 'agent', model, strategy)],
           modules: [],
-          ...dendriteCreateOptions(validated, model, resolveTimeZone(validated.agent.timezone)),
+          ...dendriteCreateOptions(validated, () => buildFrameworkStrategy(validated, model, resolveTimeZone(validated.agent.timezone))),
         });
         await framework.stop();
         started[name] = 'opens';
@@ -902,6 +902,27 @@ describe('the store audit', () => {
       `${stores[2]} (agents/agent): opens`, `${stores[2]} (agents/Bob): opens`, `${stores[2]} (agents/Carol): opens`,
     ]);
     expect(failed.map((line) => line.slice(0, line.indexOf(': ')))).toEqual([`${stores[1]} (agents/Carol)`]);
+  });
+
+  test("with no agent name in the recipe, each open's strategy voices summaries as the name it opens the store under, as at a start", async () => {
+    const { dir } = await makeDataDir('data', [{ namespace: 'agents/agent', crossed: false }, { namespace: 'agents/Bob', crossed: false }]);
+    const { name: _name, ...agent } = DEFAULT_RECIPE.agent;
+    saveRecipe(dir, { ...DEFAULT_RECIPE, agent });
+    const [, second] = Object.values(new SessionManager(dir).load().sessions).map((meta) => meta.id);
+    writeFileSync(join(dir, 'sessions', `${second}.import-source.json`), JSON.stringify({ agentName: 'Bob' }));
+    const voices = new Set<string>();
+    const open = ContextManager.open.bind(ContextManager);
+    const spy = spyOn(ContextManager, 'open').mockImplementation(((options: { namespace?: string; strategy?: object }) => {
+      const { config } = options.strategy as { config?: { summaryParticipant?: string } };
+      voices.add(`${options.namespace} as ${config?.summaryParticipant}`);
+      return open(options as never);
+    }) as never);
+    try {
+      expect((await audit([dir])).status).toBe(0);
+    } finally {
+      spy.mockRestore();
+    }
+    expect([...voices].sort()).toEqual(['agents/Bob as Bob', 'agents/agent as agent']);
   });
 
   test("a store is opened under the name a session with no import record gives, though every session listed has one, since /session new makes one", async () => {

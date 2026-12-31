@@ -44,15 +44,16 @@ async function capture(settings: Record<string, unknown> = {}, inherited = false
   });
   input.conversations = {};
   input.subconscious = { enabled: true, reader: 'forks', model: 'mock-only', voice: 'Synthetic reader.' };
-  const reader = buildSubconsciousConfig(input, 'mock-only', 'UTC');
+  const build = () => buildFrameworkStrategy(input, 'mock-only', 'UTC');
+  const reader = buildSubconsciousConfig(input, build);
   let strategy: ReturnType<typeof buildFrameworkStrategy>;
   if (route === 'conversation') {
-    strategy = buildConversationsConfig(input, 'Participant', 'mock-only', 'UTC')!.strategyFactory!();
+    strategy = buildConversationsConfig(input, 'Participant', build)!.strategyFactory!();
   } else if (route === 'reader') {
     if (reader?.reader !== 'forks') throw new Error('Expected a fork reader');
     strategy = reader.strategyFactory!();
   } else {
-    strategy = buildFrameworkStrategy(input, 'mock-only', 'UTC');
+    strategy = build();
   }
   expect(strategy.constructor).toBe(FrameworkStrategy);
   expect(FrameworkStrategy).toBe(AutobiographicalStrategy);

@@ -7,7 +7,7 @@ import { loadRecipeDetailed, runningFit, substituteEnvVars, validateRecipe } fro
 import { takeRecipeWarnings } from '../src/recipe-warnings.js';
 import { isRecipeSetting, nearestKey, settingFault, settingTakes } from '../src/recipe-schema.js';
 import { buildFrameworkAgentConfig } from '../src/framework-agent-config.js';
-import { dendriteCreateOptions } from '../src/framework-strategy.js';
+import { buildFrameworkStrategy, dendriteCreateOptions } from '../src/framework-strategy.js';
 import { SettingsModule } from '../src/modules/settings-module.js';
 import {
   checkOwnSettings, ownSettingsAnswer, ownSettingsLines, startOwnSettings, valueAt, type OperatorRecipe, type RunningAgent,
@@ -646,7 +646,7 @@ describe('what a start does with the file', () => {
       'agent.refusalHandling.autoRewind': true, 'agent.strategy.identityReminder': 'Write as me.',
     };
     const { recipe } = startOwnSettings(op, dataDir({ own })).check;
-    const created = dendriteCreateOptions(recipe, 'claude-opus-4-6', 'UTC');
+    const created = dendriteCreateOptions(recipe, () => buildFrameworkStrategy(recipe, 'claude-opus-4-6', 'UTC'));
     expect([created.speech, created.tuneOut]).toEqual([{ locus: 'latest-inbound' }, { announce: true }]);
     expect(buildFrameworkAgentConfig(recipe, 'ember', 'claude-opus-4-6', undefined).refusalHandling).toEqual({ autoRewind: true });
     expect(recipe.agent.strategy).toEqual({ identityReminder: 'Write as me.' });

@@ -169,16 +169,15 @@ export function buildFrameworkStrategy(
 
 /**
  * agent-framework gives a fork a passthrough strategy, with no compression,
- * when no strategyFactory is given, so the factory builds a new instance of
- * the recipe's strategy for each fork: a strategy instance holds state and
- * can't be shared between context managers.
+ * when no strategyFactory is given, so it takes the host's, which built the
+ * agent's own strategy: a new instance for each fork (freshStrategies in
+ * extensions.ts says why it is never a shared one), voiced as the agent and
+ * not by the fork's own name, which agent-framework doesn't pass it.
  */
 export function buildConversationsConfig(
   recipe: Recipe,
   agentName: string,
-  model: string,
-  timeZone: string,
-  extensions?: ExtensionRegistry,
+  strategyFactory: () => ContextStrategy,
 ): ConversationRouterConfig | undefined {
   const conv = recipe.conversations;
   if (!conv) return undefined;
@@ -189,7 +188,7 @@ export function buildConversationsConfig(
     ...(conv.idleTtlMs !== undefined ? { idleTtlMs: conv.idleTtlMs } : {}),
     ...(conv.closurePrompt !== undefined ? { closurePrompt: conv.closurePrompt } : {}),
     ...(conv.agentPrefix !== undefined ? { agentPrefix: conv.agentPrefix } : {}),
-    strategyFactory: () => buildFrameworkStrategy(recipe, model, timeZone, extensions),
+    strategyFactory,
   };
 }
 
@@ -204,14 +203,12 @@ export function buildConversationsConfig(
  */
 export function buildSubconsciousConfig(
   recipe: Recipe,
-  model: string,
-  timeZone: string,
-  extensions?: ExtensionRegistry,
+  strategyFactory: () => ContextStrategy,
 ): SubconsciousConfig | undefined {
   const sub = recipe.subconscious;
   if (!sub) return undefined;
   if (sub.reader !== 'forks') return sub;
-  return { ...sub, strategyFactory: () => buildFrameworkStrategy(recipe, model, timeZone, extensions) };
+  return { ...sub, strategyFactory };
 }
 
 /**
@@ -223,11 +220,9 @@ export function buildSubconsciousConfig(
  */
 export function dendriteCreateOptions(
   recipe: Recipe,
-  model: string,
-  timeZone: string,
-  extensions?: ExtensionRegistry,
+  strategyFactory: () => ContextStrategy,
 ): Pick<FrameworkConfig, 'subconscious' | 'speech' | 'tuneOut' | 'dendrite'> {
-  const subconscious = buildSubconsciousConfig(recipe, model, timeZone, extensions);
+  const subconscious = buildSubconsciousConfig(recipe, strategyFactory);
   return {
     ...(subconscious ? { subconscious } : {}),
     ...(recipe.speech ? { speech: recipe.speech } : {}),

@@ -9,7 +9,11 @@
  */
 import { describe, test, expect } from 'bun:test';
 import { validateRecipe, type Recipe } from '../src/recipe.js';
-import { buildSubconsciousConfig, dendriteCreateOptions } from '../src/framework-strategy.js';
+import { freshStrategies } from '../src/extensions.js';
+import { buildFrameworkStrategy, buildSubconsciousConfig, dendriteCreateOptions } from '../src/framework-strategy.js';
+
+/** The factory the host passes for `recipe`'s forks. */
+const strategies = (recipe: Recipe) => freshStrategies(() => buildFrameworkStrategy(recipe, 'model-x', 'UTC', undefined, 'agent'));
 
 function baseRecipe(extra: Record<string, unknown> = {}): Record<string, unknown> {
   return {
@@ -180,13 +184,13 @@ describe('buildSubconsciousConfig — recipe → FrameworkConfig.subconscious ma
 
   test('returns undefined when the recipe has no subconscious block', () => {
     const bare = validateRecipe(baseRecipe()) as Recipe;
-    expect(buildSubconsciousConfig(bare, 'model-x', 'UTC')).toBeUndefined();
+    expect(buildSubconsciousConfig(bare, strategies(bare))).toBeUndefined();
   });
 
   test('the persistent reader passes through verbatim: no factory, nothing added', () => {
     const block = { enabled: true, name: 'Subconscious', systemPrompt: MODE, reAnchorFraction: 0.25 };
     const recipe = validateRecipe(baseRecipe({ subconscious: block })) as Recipe;
-    const cfg = buildSubconsciousConfig(recipe, 'model-x', 'UTC')!;
+    const cfg = buildSubconsciousConfig(recipe, strategies(recipe))!;
     expect(cfg).toEqual(block);
     expect('strategyFactory' in cfg).toBe(false);
   });
@@ -194,7 +198,7 @@ describe('buildSubconsciousConfig — recipe → FrameworkConfig.subconscious ma
   test('reader forks: every recipe field is forwarded and nothing else is set', () => {
     const block = { enabled: true, reader: 'forks' as const, model: 'claude-sonnet-4-5', voice: VOICE, allowChannelSpeech: true, forkIdleTimeoutMs: 120_000 };
     const recipe = validateRecipe(baseRecipe({ subconscious: block })) as Recipe;
-    const cfg = buildSubconsciousConfig(recipe, 'model-x', 'UTC')!;
+    const cfg = buildSubconsciousConfig(recipe, strategies(recipe))!;
     const { strategyFactory, ...forwarded } = cfg as typeof cfg & { strategyFactory?: unknown };
     expect(forwarded).toEqual(block);
     expect(typeof strategyFactory).toBe('function');
@@ -206,7 +210,7 @@ describe('buildSubconsciousConfig — recipe → FrameworkConfig.subconscious ma
       agent: { name: 'sherlock', systemPrompt: 'test', strategy: { type: 'autobiographical' } },
       subconscious: { enabled: true, reader: 'forks', model: 'm', voice: VOICE },
     })) as Recipe;
-    const cfg = buildSubconsciousConfig(recipe, 'model-x', 'UTC')!;
+    const cfg = buildSubconsciousConfig(recipe, strategies(recipe))!;
     if (cfg.reader !== 'forks') throw new Error('expected the fork reader config');
     const a = cfg.strategyFactory!();
     const b = cfg.strategyFactory!();
@@ -220,7 +224,7 @@ describe('buildSubconsciousConfig — recipe → FrameworkConfig.subconscious ma
       agent: { name: 'p', systemPrompt: 'test', strategy: { type: 'passthrough' } },
       subconscious: { enabled: true, reader: 'forks', model: 'm', voice: VOICE },
     })) as Recipe;
-    const cfg = buildSubconsciousConfig(recipe, 'model-x', 'UTC')!;
+    const cfg = buildSubconsciousConfig(recipe, strategies(recipe))!;
     if (cfg.reader !== 'forks') throw new Error('expected the fork reader config');
     expect(cfg.strategyFactory!().constructor.name).toBe('PassthroughStrategy');
   });
@@ -282,7 +286,7 @@ describe('validateRecipe — speech and tuneOut (Dendrite admission options)', (
 describe('dendriteCreateOptions — what the host hands AgentFramework.create()', () => {
   test('a recipe with none of the blocks adds nothing, so the framework defaults apply', () => {
     const recipe = validateRecipe(baseRecipe()) as Recipe;
-    expect(dendriteCreateOptions(recipe, 'model-x', 'UTC')).toEqual({});
+    expect(dendriteCreateOptions(recipe, strategies(recipe))).toEqual({});
   });
 
   test('each stated block is passed through as validated; the reader carries its factory', () => {
@@ -293,7 +297,7 @@ describe('dendriteCreateOptions — what the host hands AgentFramework.create()'
       tuneOut: { announce: false },
       dendrite: { announceOrphans: false, collapseDerivationNoticesAfter: 3 },
     })) as Recipe;
-    const options = dendriteCreateOptions(recipe, 'model-x', 'UTC');
+    const options = dendriteCreateOptions(recipe, strategies(recipe));
     expect(Object.keys(options).sort()).toEqual(['dendrite', 'speech', 'subconscious', 'tuneOut']);
     expect(options.speech).toEqual({ locus: 'latest-inbound' });
     expect(options.tuneOut).toEqual({ announce: false });
@@ -308,6 +312,6 @@ describe('dendriteCreateOptions — what the host hands AgentFramework.create()'
 
   test('a persistent reader alone: only that key, verbatim', () => {
     const recipe = validateRecipe(baseRecipe({ subconscious: { enabled: true, systemPrompt: MODE } })) as Recipe;
-    expect(dendriteCreateOptions(recipe, 'model-x', 'UTC')).toEqual({ subconscious: { enabled: true, systemPrompt: MODE } });
+    expect(dendriteCreateOptions(recipe, strategies(recipe))).toEqual({ subconscious: { enabled: true, systemPrompt: MODE } });
   });
 });

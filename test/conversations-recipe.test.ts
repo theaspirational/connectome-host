@@ -1,6 +1,10 @@
 import { describe, test, expect } from 'bun:test';
 import { validateRecipe, deprecatedConversationsNotices, type Recipe } from '../src/recipe.js';
-import { buildConversationsConfig } from '../src/framework-strategy.js';
+import { freshStrategies } from '../src/extensions.js';
+import { buildConversationsConfig, buildFrameworkStrategy } from '../src/framework-strategy.js';
+
+/** The factory the host passes for `recipe`'s forks. */
+const strategies = (recipe: Recipe) => freshStrategies(() => buildFrameworkStrategy(recipe, 'model-x', 'UTC', undefined, 'agent'));
 
 function baseRecipe(extra: Record<string, unknown> = {}): Record<string, unknown> {
   return {
@@ -97,16 +101,16 @@ describe('buildConversationsConfig — recipe → FrameworkConfig mapping', () =
 
   test('returns undefined when the recipe has no conversations block', () => {
     const bare = validateRecipe(baseRecipe()) as Recipe;
-    expect(buildConversationsConfig(bare, 'sherlock', 'model-x', 'UTC')).toBeUndefined();
+    expect(buildConversationsConfig(bare, 'sherlock', strategies(bare))).toBeUndefined();
   });
 
   test('templateAgent is auto-filled with the host agent name', () => {
-    const cfg = buildConversationsConfig(recipe, 'sherlock', 'model-x', 'UTC');
+    const cfg = buildConversationsConfig(recipe, 'sherlock', strategies(recipe));
     expect(cfg?.templateAgent).toBe('sherlock');
   });
 
   test('recipe fields pass through; omitted fields stay absent for framework defaults', () => {
-    const cfg = buildConversationsConfig(recipe, 'sherlock', 'model-x', 'UTC')!;
+    const cfg = buildConversationsConfig(recipe, 'sherlock', strategies(recipe))!;
     expect(cfg.bind).toEqual({ channel: 'mention' });
     expect(cfg.idleTtlMs).toBe(3600_000);
     expect(cfg.agentPrefix).toBe('case');
@@ -115,7 +119,7 @@ describe('buildConversationsConfig — recipe → FrameworkConfig mapping', () =
   });
 
   test('strategyFactory builds a FRESH strategy instance per call', () => {
-    const cfg = buildConversationsConfig(recipe, 'sherlock', 'model-x', 'UTC')!;
+    const cfg = buildConversationsConfig(recipe, 'sherlock', strategies(recipe))!;
     expect(cfg.strategyFactory).toBeDefined();
     const a = cfg.strategyFactory!();
     const b = cfg.strategyFactory!();
@@ -129,7 +133,7 @@ describe('buildConversationsConfig — recipe → FrameworkConfig mapping', () =
       agent: { name: 'p', systemPrompt: 't', strategy: { type: 'passthrough' } },
       conversations: {},
     })) as Recipe;
-    const cfg = buildConversationsConfig(passthrough, 'p', 'model-x', 'UTC')!;
+    const cfg = buildConversationsConfig(passthrough, 'p', strategies(passthrough))!;
     expect(cfg.strategyFactory!().constructor.name).toBe('PassthroughStrategy');
   });
 });
