@@ -713,7 +713,10 @@ its recipe, but a fresh one doesn't apply the entry's `dataDir`, `env`,
 `subscription` or `autoRestart`, even with the same name and recipe. The child
 gets the call's `dataDir` or `./data/<name>`, and the parent's environment, logins
 included. If the entry's values matter, leave the child on auto-start, which
-applies them, and deny the agent `fleet--launch`; `fleet--restart` keeps them.
+applies them, and deny the agent `fleet--launch`. `fleet--restart` uses the
+child's record, which keeps them. Auto-start skips a child that the host adopted
+(§4.5), so a changed `dataDir`, `subscription` or `autoRestart` doesn't reach it:
+stop that child, then start the host again.
 
 **Child commands.** Without `childCommands`, the agent's `fleet--command` sends
 a child any slash command but `/bug`, which only a person runs. That includes

@@ -1,7 +1,7 @@
 - `agent_settings` says which settings every agent in the host shares, subagents
   included: `reasoning_enabled`, `reasoning_budget_tokens`, `reasoning_display`,
-  `reasoning_effort` and `channel_idle_limits`. Their descriptions say it. What
-  get, update and reset return marks it with a read-only `"reasoning_scope":
+  `reasoning_effort` and `channel_idle_limits`. Their descriptions say it. A
+  successful get, update or reset marks it with a read-only `"reasoning_scope":
   "host"` and, where subscription GC is on, `"channel_idle_scope": "host"`. The
   settings were already shared (#80). The two fields add 53 characters, so under
   a small `toolResultInlineMaxChars` an answer that just fitted can be cut.
