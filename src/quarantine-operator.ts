@@ -169,8 +169,8 @@ const MAX_LINE_BYTES = 65_536;
  * own requests. A line over 64 KiB closes its connection.
  *
  * Only its owner can connect: the socket is bound in a private directory
- * beside `socketPath`, made 0600 there (or, where the filesystem refuses chmod
- * on a socket, left as it was made if only this host's user can write to it),
+ * beside `socketPath`, made 0600 there (or, where chmod on a socket isn't
+ * supported, left as it was made if only this host's user can write to it),
  * and hard-linked into place, which never replaces what is at the path. A
  * leftover socket nothing listens on is unlinked; a live one, or anything that
  * isn't a socket, is left as it is, and the host runs without this socket and

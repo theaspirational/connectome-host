@@ -130,19 +130,20 @@ test('only the owner can connect, even under umask 000', async () => {
 });
 
 /**
- * Serves `which` under `umask` where chmod on a socket fails with `code`, as virtiofs is reported to do (#834).
- * With `made`, the socket has that mode whatever the umask, as a directory's default permissions can give it.
+ * Serves `which` where chmod on a socket fails with `code`, as virtiofs is reported to do (#834). With `made`, the
+ * socket has that mode, whatever the umask and the directory's default ACL give it. Returns the mode it had.
  */
-async function serveWithoutChmod(which: 'quarantine' | 'idle-stop', code: string, umask: number, made?: number): Promise<void> {
+async function serveWithoutChmod(which: 'quarantine' | 'idle-stop', code: string, made?: number): Promise<number> {
+  let had = -1;
   const real = fs.chmodSync;
   const refusing = spyOn(fs, 'chmodSync').mockImplementation(((at: fs.PathLike, mode: fs.Mode) => {
     if (lstatSync(at).isSocket()) {
       if (made !== undefined) real(at, made);
+      had = lstatSync(at).mode & 0o777;
       throw Object.assign(new Error(`${code}: chmod '${String(at)}'`), { code });
     }
     return real(at, mode);
   }) as typeof fs.chmodSync);
-  const before = process.umask(umask);
   try {
     if (which === 'quarantine') {
       await serve();
@@ -152,16 +153,16 @@ async function serveWithoutChmod(which: 'quarantine' | 'idle-stop', code: string
       await waitFor(() => lines.some((l) => /^idle-stop socket (listening at|unavailable)/.test(l)), 'the idle-stop socket listens or says why not');
     }
   } finally {
-    process.umask(before);
     refusing.mockRestore();
   }
+  return had;
 }
 
 for (const which of ['quarantine', 'idle-stop'] as const) {
   test(`the ${which} socket is placed where chmod isn't supported, when only the host's user can connect`, async () => {
     for (const code of ['EINVAL', 'ENOTSUP', 'EOPNOTSUPP']) {
       lines = [];
-      await serveWithoutChmod(which, code, 0o022);
+      await serveWithoutChmod(which, code, 0o755);
       expect(lines).toEqual([
         `${which} socket keeps mode 0755, as chmod on it failed (${code}); only its owner can write to it, which connecting takes`,
         `${which} socket listening at ${path}`,
@@ -177,21 +178,19 @@ for (const which of ['quarantine', 'idle-stop'] as const) {
   });
 
   test(`the ${which} socket isn't placed where chmod isn't supported, unless the host's user alone could connect`, async () => {
-    for (const [umask, made, mode] of [
-      [0o002, undefined, '0775'], [0o020, undefined, '0757'], [0o222, undefined, '0555'],
-      [0o022, 0o777, '0777'], [0o022, 0o555, '0555'],
-    ] as const) {
+    for (const [made, mode] of [[0o775, '0775'], [0o757, '0757'], [0o777, '0777'], [0o555, '0555']] as const) {
       lines = [];
-      await serveWithoutChmod(which, 'EINVAL', umask, made);
+      await serveWithoutChmod(which, 'EINVAL', made);
       expect(lines).toHaveLength(1);
       expect(lines[0]).toStartWith(`${which} socket unavailable`);
       expect(lines[0]).toContain(`(EINVAL), and it was made with mode ${mode} and owner uid ${process.getuid!()}, which doesn't`);
       expect(readdirSync(dir)).toEqual([]);
     }
-    // The mode it has decides, not the umask.
+    // As bound, with whatever mode this machine gives it.
     lines = [];
-    await serveWithoutChmod(which, 'EINVAL', 0o002, 0o700);
-    expect(lines.at(-1)).toBe(`${which} socket listening at ${path}`);
+    const had = await serveWithoutChmod(which, 'EINVAL');
+    expect(lines[0]).toContain(`mode 0${had.toString(8).padStart(3, '0')}`);
+    expect(existsSync(path)).toBe((had & 0o222) === 0o200);
   });
 }
 
@@ -199,7 +198,7 @@ test('a socket the filesystem gives another owner isn\'t placed where chmod isn\
   const uid = process.getuid!();
   const other = spyOn(process, 'getuid').mockReturnValue(uid + 1);
   try {
-    await serveWithoutChmod('quarantine', 'EINVAL', 0o022);
+    await serveWithoutChmod('quarantine', 'EINVAL', 0o755);
   } finally {
     other.mockRestore();
   }
@@ -210,7 +209,7 @@ test('a socket the filesystem gives another owner isn\'t placed where chmod isn\
 });
 
 test('any other chmod failure still leaves the host without the socket', async () => {
-  await serveWithoutChmod('quarantine', 'EPERM', 0o077);
+  await serveWithoutChmod('quarantine', 'EPERM', 0o700);
   expect(lines).toHaveLength(1);
   expect(lines[0]).toStartWith('quarantine socket unavailable');
   expect(lines[0]).toContain('EPERM');
