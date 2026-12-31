@@ -972,9 +972,9 @@ while a clone installs from its tag's `bun.lock`. So:
     but this audit wrote to the agent's files during or after the copy, keep that
     copy, and save a second one beside it with every writer stopped. Before you
     go on, check that you have a consistent copy from before the new version
-    opened the stores, since that is the one to go back to. If you have none,
-    pause the update. Otherwise, act on the audit's other lines, and then run it
-    again.
+    opened the stores, since that is the one to go back to. If you have none, or
+    can't tell, pause the update. Otherwise, act on the audit's other lines, and
+    then run it again.
     If a restore is pending, keep the host stopped and follow [Apply or
     recover](./OFFLINE.md#apply-or-recover) instead of going back or replacing
     the data directory. A copy made while it was pending holds the unfinished
