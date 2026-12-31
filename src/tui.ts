@@ -1251,7 +1251,9 @@ export async function runTui(app: AppContext): Promise<void> {
       }
       messageCounter = 0;
     }
-    state.status = 'idle';
+    // The turn of a message not stored yet is still to come, on a quiesced
+    // host only once it resumes.
+    if (unstored.length === 0) state.status = 'idle';
     state.tool = null;
 
     loadSessionHistory(draw);

@@ -873,6 +873,8 @@ describe("the TUI's branch moves, through runTui", () => {
       expect(frame, at).toContain(`stored on ${branch}`);
       expect(times(frame, 'half a mess'), at).toBe(1);
       expect(frame.indexOf('half a mess'), at).toBeGreaterThan(frame.indexOf('── end history'));
+      // Its turn is still to come.
+      if (at !== 'sent, stored and undone') expect(frame, at).toContain('[… thinking');
     }
     expect(steps.get('sent, stored and undone')!.frame).toMatch(/\(undone\) \d\d:\d\d You: half a mess/);
     expect(steps.get('moved once stored')!.frame).toContain('stored on after');
