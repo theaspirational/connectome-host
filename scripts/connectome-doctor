@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 import json
 import os
+import pwd
 import re
 import shlex
 import signal
@@ -60,17 +61,19 @@ def parse_iso(s):
 
 
 def printable(path):
-    return path.encode(sys.stdout.encoding, "backslashreplace").decode(sys.stdout.encoding)
+    return path.replace("\r", "\\r").encode(sys.stdout.encoding, "backslashreplace").decode(sys.stdout.encoding)
 
 
 def warn(msg):
     WARNINGS.append(msg)
 
 
-def run(cmd, timeout=15, no_match=None, cut_is_end=False):
+def run(cmd, timeout=15, no_match=None, cut_is_end=False, keep_cr=False):
+    text = {} if keep_cr else {"encoding": "utf-8", "errors": "replace"}  # text mode turns a carriage return into a newline
     try:
-        r = subprocess.run(cmd, shell=True, capture_output=True, encoding="utf-8", errors="replace",
-                           timeout=timeout)
+        r = subprocess.run(cmd, shell=True, capture_output=True, timeout=timeout, **text)
+        if keep_cr:
+            r.stdout, r.stderr = r.stdout.decode("utf-8", "replace"), r.stderr.decode("utf-8", "replace")
     except subprocess.TimeoutExpired as e:
         return (None, None) if cut_is_end else (None, str(e))
     except Exception as e:
@@ -166,7 +169,8 @@ def ask_manager(manager):
     """The unit's properties from systemd's user or system manager, {} when it has none for this install, or None when it
     can't be asked."""
     text, why = run(f"{SYSTEMCTL[manager]} show {unit_q} -p LoadState -p ActiveState -p SubState -p NRestarts "
-                    "-p ExecMainStartTimestamp -p MainPID -p StandardOutput -p StandardError -p WorkingDirectory -p User")
+                    "-p ExecMainStartTimestamp -p MainPID -p StandardOutput -p StandardError -p WorkingDirectory -p User",
+                    keep_cr=True)  # a directory's name can hold one, and cut there it can be another install's
     shown = dict(line.split("=", 1) for line in (text or "").split("\n") if "=" in line)
     if "ActiveState" not in shown:
         about[manager] = f"can't be asked ({why or 'it gave no state'})"
@@ -191,7 +195,11 @@ def working_directory(manager, shown):
     """Where the unit runs: systemctl show gives one that may be missing as !/x, and the system's default, /, as nothing."""
     where = shown.get("WorkingDirectory", "").lstrip("!") or ("/" if manager == "system" else "~")
     if where == "~" and manager == "system":
-        where += shown.get("User") or "root"
+        owner = shown.get("User") or "root"
+        try:
+            return pwd.getpwuid(int(owner)).pw_dir
+        except (KeyError, ValueError, OverflowError):  # a name, or an id that no user has
+            where += owner
     return os.path.expanduser(where)
 
 

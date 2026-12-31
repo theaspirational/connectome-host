@@ -941,7 +941,7 @@ describe.skipIf(ladderUnrunnable)('the ladder\'s systemd manager (#704)', () => 
       expect(foundIn(ladder(at).out)).toContainEqual(`service is inactive, but ${said(other.dir)}: make sure that no host runs ` +
         'or starts on this install\'s data directory before you start this one with systemctl --user start connectome-test.service');
       for (const [shown, user, where] of [[other.dir, '', other.dir], [`!${other.dir}`, '', other.dir], ['', '', '/'],
-        ['~', '', '/root']] as const) {
+        ['~', '', '/root'], ['~', '0', '/root']] as const) {
         systemctl(at, NO_UNIT, { ...theirs, runsIn: shown, user });
         const asked = asks(at);
         const { out } = ladder(at);
@@ -989,20 +989,24 @@ describe.skipIf(ladderUnrunnable)('the ladder\'s systemd manager (#704)', () => 
     // systemd starts a unit whose directory may be missing in / when it is.
     const gone = join(at.work, 'gone');
     expect(checked(gone, `!${gone}`)).toContain(`${NAMED}${gone}, which can't be resolved${CHECK}`);
-    systemctl(at, NO_UNIT, { runsIn: '~', user: 'no-such-user' });
-    expect(foundIn(ladder(at).out)).toContain(`${NAMED}~no-such-user, which can't be resolved${CHECK}`);
+    for (const user of ['no-such-user', '4242424242']) {
+      systemctl(at, NO_UNIT, { runsIn: '~', user });
+      expect(foundIn(ladder(at).out)).toContain(`${NAMED}~${user}, which can't be resolved${CHECK}`);
+    }
     await settled(at.host);
     expect(signalled(at.host)).toBe(false);
   }, 20_000);
 
-  test('a system unit\'s working directory is read whole, with a line separator in its name', async () => {
+  test('a system unit\'s working directory is read whole, with a line separator or a carriage return in its name', async () => {
     const at = await install({ listens: true });
-    const sibling = `${at.work}\u2028copy`;
-    mkdirSync(sibling);
-    dirs.push(sibling);
-    systemctl(at, NO_UNIT, { runsIn: sibling });
-    const { out } = ladder(at);
-    expect(foundIn(out)).toContainEqual(expect.stringContaining(`with the working directory ${sibling} — to check a host in another`));
+    for (const [separator, shown] of [['\u2028', '\u2028'], ['\r', '\\r']]) {
+      const sibling = `${at.work}${separator}copy`;
+      mkdirSync(sibling);
+      dirs.push(sibling);
+      systemctl(at, NO_UNIT, { runsIn: sibling });
+      const { out } = ladder(at);
+      expect(foundIn(out)).toContainEqual(expect.stringContaining(`with the working directory ${at.work}${shown}copy — to check a host in another`));
+    }
     await settled(at.host);
     expect(signalled(at.host)).toBe(false);
   });
