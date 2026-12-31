@@ -172,11 +172,11 @@ migrated bots.
 **Cost and quota.** `src/call-ledger.ts` keeps a content-free window of recent
 calls with a cache verdict per call (hit, first write, expired rewrite,
 uncached auxiliary), replaying earlier logs on start; `src/call-pricing.ts`
-prices them, except a Bedrock call from an earlier log, which AWS bills. On
-subscription auth `src/quota-meter.ts` polls the provider's quota windows
-instead (no inference spend), the UIs show percentages rather than dollars,
-and a 429 on a spent window *parks* the agent until the window resets
-(agent-framework's provider hold) instead of retrying into it.
+prices those its Anthropic rates cover, never a Bedrock call from an earlier
+log, which AWS bills. On subscription auth `src/quota-meter.ts` polls the
+provider's quota windows instead (no inference spend), the UIs show percentages
+rather than dollars, and a 429 on a spent window *parks* the agent until the
+window resets (agent-framework's provider hold) instead of retrying into it.
 
 **Gateway telemetry.** With `GATE_TELEMETRY=1` and an `ANTHROPIC_BASE_URL`,
 calls carry `x-gate-*` headers (compression debt; for turns, why the turn

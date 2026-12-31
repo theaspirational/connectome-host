@@ -122,7 +122,8 @@ export class CallLedger {
 
   private append(call: ProviderCallRecord, notify: boolean): void {
     const at = Date.parse(call.timestamp);
-    const ttl = effectiveTtl(call.cacheTtls, this.defaultTtl);
+    // membrane sends Bedrock its cache markers without a TTL, which means 5m.
+    const ttl = effectiveTtl(call.cacheTtls, call.provider === 'bedrock' ? '5m' : this.defaultTtl);
     const ttlSeconds = ttl === '1h' ? 3600 : 300;
     const hasKnownFlags = call.cacheBreakpoints !== undefined;
     const hasCacheControls = (call.cacheBreakpoints ?? 0) > 0;
@@ -352,9 +353,7 @@ export function parseLoggedCall(record: Record<string, unknown>): ProviderCallRe
     inferenceGeo: optionalString(usage?.inference_geo) ?? optionalString(rawResponse?.inference_geo),
     serviceTier: optionalString(usage?.service_tier) ?? optionalString(rawResponse?.service_tier),
     cacheBreakpoints: optionalNumber(summary.cacheBreakpoints) ?? summarized?.count,
-    cacheTtls: stringArray(summary.cacheTtls) ?? summarized?.ttls
-      // membrane sends Bedrock its cache markers without a TTL.
-      ?? (bedrock ? ['default'] : undefined),
+    cacheTtls: stringArray(summary.cacheTtls) ?? summarized?.ttls,
     stopReason: typeof rawResponse?.stop_reason === 'string' ? rawResponse.stop_reason : optionalString(bedrock?.stopReason),
     lineage: optionalString(summary.lineage),
     error: typeof error === 'string'

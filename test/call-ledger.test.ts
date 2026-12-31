@@ -331,7 +331,7 @@ describe("the ledger's restore reads the Bedrock writer's rows", () => {
   // The real adapter against a loopback server, its lines read back by a new ledger.
   async function restored(
     respond: () => Response,
-    opts: { append?: string[]; defaultTtl?: '5m' | '1h' } = {},
+    opts: { fails?: boolean; append?: string[]; defaultTtl?: '5m' | '1h' } = {},
   ) {
     const dir = mkdtempSync(join(tmpdir(), 'call-ledger-bedrock-'));
     const server = Bun.serve({ port: 0, hostname: '127.0.0.1', fetch: respond });
@@ -341,11 +341,13 @@ describe("the ledger's restore reads the Bedrock writer's rows", () => {
         region: 'us-east-1', accessKeyId: 'unit-test', secretAccessKey: 'unit-test',
         baseURL: `http://127.0.0.1:${server.port}`,
       }, path);
-      await adapter.complete({
+      const call = adapter.complete({
         // A bare id, which the Anthropic rate card has a price for.
         model: 'claude-haiku-4-5-20251001', maxTokens: 64,
         messages: [{ role: 'user', content: 'a' }, { role: 'assistant', content: 'b' }, { role: 'user', content: 'c' }],
-      }).catch(() => {});
+      });
+      if (opts.fails) await expect(call).rejects.toThrow();
+      else await call;
       if (opts.append) appendFileSync(path, opts.append.join('\n') + '\n');
       return new CallLedger({ dataDir: dir, defaultTtl: opts.defaultTtl }).snapshot();
     } finally {
@@ -367,15 +369,18 @@ describe("the ledger's restore reads the Bedrock writer's rows", () => {
       messages: 3, stopReason: 'end_turn', verdict: 'hit+extend',
       tokens: { input: 1200, output: 34, cacheRead: 1000, cacheWrite: 50 },
     });
-    const uncached = await restored(message({ input_tokens: 1200, output_tokens: 34 }));
+    const uncached = await restored(message({ input_tokens: 1200, output_tokens: 34 }), { defaultTtl: '1h' });
     expect(uncached.rows[0]!.tokens).toEqual({ input: 1200, output: 34, cacheRead: 0, cacheWrite: 0 });
     expect(uncached.rows[0]!.cost).toBeUndefined();
+    // The row doesn't say which cache markers were sent, so none are listed.
+    expect(uncached.rows[0]!.cache).toEqual({ breakpoints: undefined, ttls: [], effectiveTtl: '5m' });
     expect(uncached.summary.cost).toMatchObject({ total: 0, pricedCalls: 0, unpricedCalls: 1 });
   });
 
   test('a failed call keeps its message count and its error', async () => {
-    const [row] = (await restored(() => new Response('{"message":"no access"}', { status: 403 }))).rows;
+    const [row] = (await restored(() => new Response('{"message":"no access"}', { status: 403 }), { fails: true })).rows;
     expect(row).toMatchObject({ messages: 3, verdict: 'ERROR' });
+    expect(row!.error).toContain('no access');
     expect(row!.cost).toBeUndefined();
   });
 
