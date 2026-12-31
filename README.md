@@ -261,16 +261,28 @@ model is refused. A model name that is blank or not a string, or a key other
 than these three, stops the load, naming it.
 
 These requests go to this host's own provider (`agent.provider`) with its
-credentials, so **whatever a server asks for is billed to this host's
-account**, and the models must be ones that provider serves. The entries go
-by feature set, not by server, and `default` covers every server that
-advertises `inferenceRequest`, except those the agent deployed itself. To keep
-out a server that the recipe defines itself, with its own command or url, add
-`"disabledCapabilities": ["inferenceRequest"]` to its entry. That field isn't
-passed on for a server that `mcpl-servers.json` defines: list the feature sets
-it asks under in its `disabledFeatureSets`, which turns those sets off
-altogether, or leave `default` out and name only the feature sets you mean to
-pay for.
+credentials, so **whatever a server asks for is charged to this host's account,
+or to its subscription's quota**, and the models must be ones that provider
+serves. The entries go by feature set, not by server: any server granted
+`inferenceRequest`, as each one that advertises it is by default, can use an
+entry by asking under a feature set of that name. So leaving `default` out
+limits the names, not the servers. A server the agent deployed itself is always
+denied. To deny another:
+
+- If `mcpl-servers.json` doesn't define its id, add
+  `"disabledCapabilities": ["inferenceRequest"]` to its recipe entry.
+- If it does, neither `disabledCapabilities` nor `enabledCapabilities` is
+  passed on, from that file or from the recipe. List the feature sets it asks
+  under in its `disabledFeatureSets`, or set `"enabledFeatureSets": []` for
+  none at all.
+
+Either way, the feature sets that use inference are turned off altogether, with
+whatever else they do, such as pushing events.
+
+The prompt goes through the resident's own formatter (`agent.formatter`), so the
+model doesn't get a server's messages word for word. The `native` formatter
+starts each user message with `user: `, and sends the server's `assistant`
+messages as text in a user turn, unless the resident is named `assistant`.
 
 ### Prose routing
 

@@ -29,7 +29,7 @@ export type IdleStopBusy =
   | 'not-yet-quiet' | 'turn' | 'text' | 'queue' | 'gated' | 'parked' | 'script' | 'subagent' | 'switch' | 'operator'
   | 'credential' | 'command' | 'quarantine-release' | 'restart-armed' | 'update' | 'quiesced' | 'deferred-writes'
   | 'pending-requests' | 'stream' | 'provider' | 'retry' | 'budget-hold' | 'gate' | 'context-maintenance' | 'processing'
-  | 'notices' | 'tts-relay' | 'web-ui' | 'extension' | 'processing-unseen';
+  | 'notices' | 'tts-relay' | 'web-ui' | 'extension' | 'processing-unseen' | 'server-inference';
 
 export type IdleStopRefusal =
   | 'malformed' | 'version' | 'op' | 'stopping' | 'exit-when-idle' | 'fleet' | 'extensions'
@@ -276,6 +276,19 @@ export function frameworkIdleStopBlocker(framework: IdleStopFramework): IdleStop
     if (record(each, 'maintenance agent').ready !== true) return 'context-maintenance';
   }
   return null;
+}
+
+/**
+ * How many `inference/request`s the framework is handling for its MCPL
+ * servers. getHostModeStatus leaves them out, and stop() cuts them off. Read
+ * from the router's own set, a private field of agent-framework 0.38.0,
+ * because its traces don't pair: a request without `messages` traces a start
+ * and no end.
+ */
+export function serverInferencesRunning(framework: unknown): number {
+  const { inferenceRouter } = framework as { inferenceRouter?: { running?: { size?: unknown } } | null };
+  const size = inferenceRouter?.running?.size;
+  return typeof size === 'number' ? size : 0;
 }
 
 export type ProcessingTraceSource = Pick<AgentFramework, 'onTrace'> & Partial<Pick<AgentFramework, 'getQueueDepth'>>;

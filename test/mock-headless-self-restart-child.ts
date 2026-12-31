@@ -10,7 +10,7 @@ import { join } from 'node:path';
 const MODES = ['self-restart', 'sigterm-first', 'exit-when-idle', 'held', 'cancel-in-wait', 'arm-after-idle', 'arm-step-back', 'late-arm-gap', 'unseen-turn',
   'quiet-exit', 'quiet-idle', 'text-exit'];
 const HOLDS = ['turn', 'gated', 'parked', 'script', 'late-script', 'script-until-released', 'queue', 'subagent-active', 'subagent-queued', 'subagent-streaming', 'wake-gap',
-  'command', 'credential', 'extension', 'extensions-in-turn', 'extension-unreadable', 'extension-silent'];
+  'command', 'credential', 'extension', 'extensions-in-turn', 'extension-unreadable', 'extension-silent', 'server-inference'];
 const HOLD_NOTHING = ['extension-unreadable', 'extension-silent'];
 const TURN_WORK = ['turn', 'gated', 'parked', 'queue', 'wake-gap'];
 const mode = process.argv[2];
@@ -281,6 +281,7 @@ const framework = (agents: Array<{ name: string; state: { status: string } }> = 
       };
     },
     getQueueDepth: () => (holding('queue') ? 1 : 0),
+    inferenceRouter: { running: { get size() { return holding('server-inference') ? 1 : 0; } } },
     pushEvent,
     getAllModules: () => hold?.startsWith('subagent') || hold === 'wake-gap'
       ? [{

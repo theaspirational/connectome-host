@@ -140,11 +140,11 @@ The host checks once, when it reads the request. If anything is in flight (a
 turn or its retry, a text or command it is still reading or handling, an event
 it is processing, a queued, gated or parked wake, a wake the wake gate holds on
 a timer such as a debounced batch or a `skip_reply` self-wake, a background
-script, a subagent, a session switch, an operator's work, a quarantine release,
-an update or an armed restart, a notice being posted, a command or read from
-the Web UI, a recipe extension's own work, context maintenance, or
-less than 500 ms of quiet), it answers `busy` with the first
-thing it found and keeps serving: nothing is armed for later. Otherwise it
+script, a subagent, a model call an MCPL server asked for, a session switch,
+an operator's work, a quarantine release, an update or an armed restart, a
+notice being posted, a command or read from the Web UI, a recipe extension's
+own work, context maintenance, or less than 500 ms of quiet), it answers `busy`
+with the first thing it found and keeps serving: nothing is armed for later. Otherwise it
 starts its ordinary stop in the same step, refuses texts and commands from
 then on, and answers `closed` only after the framework has stopped and its
 store is closed, then exits 0. A stop that fails answers `failed` and exits 1.

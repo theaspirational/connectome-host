@@ -12,6 +12,7 @@ for (const [mode, named] of [
   ['credential', 'a credential action'],
   ['operator', 'an operator\'s work'],
   ['subagents', 'subagent runs'],
+  ['server-inference', 'an MCPL server\'s inference request'],
   ['switch-begun', 'a session switch'],
 ] as const) {
   test(`a fleet child with ${named} in flight says so in its answer to the switch's quiesce, beside the framework's drained`, async () => {

@@ -6,7 +6,7 @@ import { trackOperatorWork } from '../src/session-switch.js';
 import { newExtensionWork } from '../src/extensions.js';
 
 const mode = process.env.ANSWER_MODE;
-if (!['quiet', 'credential', 'operator', 'subagents', 'switch-begun', 'refused-text', 'mid-turn', 'extension', 'extension-unreadable', 'extension-until-idle'].includes(mode ?? '')) {
+if (!['quiet', 'credential', 'operator', 'subagents', 'server-inference', 'switch-begun', 'refused-text', 'mid-turn', 'extension', 'extension-unreadable', 'extension-until-idle'].includes(mode ?? '')) {
   throw new Error('Unknown switch-answer fixture mode');
 }
 
@@ -39,6 +39,7 @@ const app = {
     getAllModules: () => mode === 'subagents' ? [subagents] : [],
     getHostModeStatus: status,
     getQueueDepth: () => 0,
+    inferenceRouter: { running: new Set(mode === 'server-inference' ? ['a request'] : []) },
     onTrace: () => () => {},
     listMcplServers: () => [],
     quiesce: async (opts: { reason?: string } = {}) => {

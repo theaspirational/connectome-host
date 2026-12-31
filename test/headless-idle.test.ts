@@ -114,7 +114,7 @@ async function firstIdle(dir: string, closed: Promise<unknown>): Promise<number>
 }
 
 async function idleAfterQuiet(hold: string): Promise<void> {
-  const released = ['turn', 'gated', 'queue', 'subagent-active', 'subagent-queued'].includes(hold);
+  const released = ['turn', 'gated', 'queue', 'subagent-active', 'subagent-queued', 'server-inference'].includes(hold);
   const { dir, child, closed } = start('quiet-idle', hold, released ? { FIXTURE_HOLD_UNTIL_RELEASED: '1' } : {});
   try {
     let idleAt: number;
@@ -138,7 +138,7 @@ async function idleAfterQuiet(hold: string): Promise<void> {
 }
 
 async function exitAfterQuiet(hold: string): Promise<void> {
-  const released = ['turn', 'gated', 'script', 'queue', 'subagent-active', 'subagent-queued', 'extension'].includes(hold);
+  const released = ['turn', 'gated', 'script', 'queue', 'subagent-active', 'subagent-queued', 'server-inference', 'extension'].includes(hold);
   const { dir, closed, output } = start('quiet-exit', hold, released ? { FIXTURE_HOLD_UNTIL_RELEASED: '1' } : {});
   if (released) {
     await heldFor(dir, closed, CONFIRM_MS);
@@ -162,6 +162,7 @@ const HOLDS = [
   ['wake-gap', "a subagent's end, with its wake a loop pass behind,"],
   ['command', "an operator's command still at work, as /update check reading the registry,"],
   ['credential', 'a credential action still at work, as a refresh asked of the credential monitor,'],
+  ['server-inference', 'an inference request that an MCPL server made'],
   ['extension', 'work that an extension reports'],
 ] as const;
 

@@ -62,7 +62,7 @@ import { RELEASE_STOP_WAIT_MS, releasesSettled, releasesSettledWithin, serveQuar
 import { quarantineSocketOf } from './quarantine-socket-path.js';
 import {
   IDLE_STOP_QUIET_MS, IDLE_STOP_SAMPLE_GAP_MS, followProcessing, frameworkIdleStopBlocker, idleStopOptedIn, idleStopSocketOf,
-  serveIdleStopRequests, type IdleStopBusy, type IdleStopDecision, type IdleStopFailure, type IdleStopFramework,
+  serveIdleStopRequests, serverInferencesRunning, type IdleStopBusy, type IdleStopDecision, type IdleStopFailure, type IdleStopFramework,
   type IdleStopNotNow, type IdleStopRefusal, type IdleStopServer, type ProcessingFollow,
 } from './idle-stop.js';
 import { noticeHomeFailedInThisProcess } from './modules/notice-home.js';
@@ -987,6 +987,7 @@ export async function runHeadless(
       ...(operatorWorkRunning(app) ? ['an operator\'s work'] : []),
       ...(app.credentials?.actionInFlight() === true ? ['a credential action'] : []),
       ...(subagents && (subagents.active > 0 || subagents.queued > 0) ? ['subagent runs'] : []),
+      ...(serverInferencesRunning(app.framework) > 0 ? ['an MCPL server\'s inference request'] : []),
     ];
   };
   const quietButScripts = (): boolean =>
@@ -1192,6 +1193,7 @@ export async function runHeadless(
     if (app.credentials?.actionInFlight() === true) return busy('credential');
     const subagents = subagentModule()?.getConcurrencyStatus();
     if (subagents && (subagents.active > 0 || subagents.queued > 0)) return busy('subagent');
+    if (serverInferencesRunning(app.framework) > 0) return busy('server-inference');
     const agents = app.framework.getAllAgents();
     if (!agents.some((agent) => agent.name === primaryAgentName)) return { result: 'refused', reason: 'no-resident' };
     if (agents.some((agent) => agent.state.status !== 'idle')) return busy('turn');
