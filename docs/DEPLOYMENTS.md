@@ -279,8 +279,9 @@ under the working directory):
   episode.
 - **`scripts/connectome-doctor [--data-dir DIR] [INSTALL_DIR] [UNIT]`** answers
   "why isn't the agent responding?" in one run. It needs python3 and a
-  systemd-user box. It prints the service's state, the disk, a ladder of when
-  each pipeline stage was last seen (discord event → chronicle ingest →
+  systemd-user box. It prints the service's state, the disk of the data
+  directory (and the install's, if that's another), a ladder of when each
+  pipeline stage was last seen (discord event → chronicle ingest →
   `llm-calls` → delivery), recent failures, and a live dump of the gate through
   `SIGUSR2`. When `connectome doctor` finds no problem on a systemd install, its
   last line is the line that runs this script, with the install's working

@@ -17,6 +17,7 @@ C_DIM = "\033[2m"
 C_OFF = "\033[0m"
 if not sys.stdout.isatty():
     C_RED = C_YEL = C_GRN = C_DIM = C_OFF = ""
+sys.stdout.reconfigure(errors="surrogateescape")  # a path that isn't UTF-8 is printed as it is, not a crash
 
 NOW = time.time()
 WARNINGS = []
@@ -166,7 +167,9 @@ def check_disk(name, path, risk, measured=None):
         mount = os.path.dirname(mount)
     pct = -(-100 * used // usable)  # rounded up, as df does
     col = C_GRN if pct < 80 else (C_YEL if pct < 88 else C_RED)
-    print(f"disk       : {col}{pct}% used{C_OFF}  ({disk.f_bavail * disk.f_frsize / 2**30:.1f}G free)  on {mount}: {where}")
+    mib = disk.f_bavail * disk.f_frsize / 2**20
+    free = f"{mib / 1024:.1f}G" if mib >= 1024 else f"{mib:.0f}M"
+    print(f"disk       : {col}{pct}% used{C_OFF}  ({free} free)  on {mount}: {where}")
     if pct >= 88:
         warn(f"disk at {pct}% on {mount}, which holds {where} — {risk}")
     return device

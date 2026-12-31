@@ -91,7 +91,8 @@ function systemctl(at: Install, unit: Unit = {}): void {
 /** Has the ladder's os.statvfs give each path here its usage in tenths of a percent, or fail; other paths are 10% used. */
 function usage(at: Install, paths: Record<string, number | 'EIO' | 'none'>): void {
   writeFileSync(join(at.bins, 'usage.json'), JSON.stringify(paths));
-  // Python imports sitecustomize at its start, from PYTHONPATH. 5% of the blocks are root's, so f_bfree isn't f_bavail.
+  // Python imports sitecustomize at its start, from PYTHONPATH. 5% of the blocks are root's, so f_bfree
+  // isn't f_bavail, and f_bsize isn't the blocks' size, f_frsize.
   writeFileSync(join(at.bins, 'sitecustomize.py'), [
     'import errno, json, os',
     `USAGE = json.load(open(${JSON.stringify(join(at.bins, 'usage.json'))}))`,
@@ -102,8 +103,8 @@ function usage(at: Install, paths: Record<string, number | 'EIO' | 'none'>): voi
     '    if used == "none":',
     '        return os.statvfs_result((4096, 4096, 0, 0, 0, 0, 0, 0, 0, 255))',
     '    blocks = 2 ** 18',
-    '    free = (1000 - used) * blocks',
-    '    return os.statvfs_result((4096, 4096, 1050 * blocks, free + 50 * blocks, free, 0, 0, 0, 0, 255))',
+    '    free = int((1000 - used) * blocks)',
+    '    return os.statvfs_result((65536, 4096, 1050 * blocks, free + 50 * blocks, free, 0, 0, 0, 0, 255))',
     'os.statvfs = statvfs',
     '',
   ].join('\n'));
@@ -1358,6 +1359,8 @@ describe.skipIf(ladderUnrunnable)('the ladder\'s disk check', () => {
     expect(diskFindings(below)).toEqual([]);
     usage(at, { [data]: 871 });
     expect(diskFindings(ladder(at).out)).toEqual([expect.stringMatching(/^disk at 88% on \//)]);
+    usage(at, { [data]: 999.5 });
+    expect(disks(ladder(at).out)).toEqual([expect.stringMatching(/^disk {7}: 100% used {2}\(512M free\) {2}on \//)]);
   });
 
   test('an install on another device than the data gets a line of its own, and its finding is about logs', async () => {
