@@ -707,7 +707,7 @@ events; it learns about children by calling these tools.
 
 A child is `<process.execPath> <process.argv[1]> <recipePath> --headless`,
 spawned detached with env `{...process.env, ...env, AGENT_TIMEZONE, DATA_DIR, CONNECTOME_UPDATE_CHECK=0, CONNECTOME_FLEET_CHILD=1, MCPL_AGENT_OVERLAY_FILE}`,
-less `CONNECTOME_INSTALL_ROOT`, so a child is never an install's host, and `CONNECTOME_FLEET_BEGIN`, which the fleet sets again for a gated child, and
+less `CONNECTOME_INSTALL_ROOT`, so a child is never an install's host, `CONNECTOME_IDLE_STOP`, and `CONNECTOME_FLEET_BEGIN`, which the fleet sets again for a gated child, and
 no `cwd`, so it runs in the parent's working directory.
 The parent waits for the socket file, connects, sends `subscribe`, and waits
 for `lifecycle:ready`.
@@ -741,12 +741,12 @@ gives: it would start a second process beside that child, or leave it running
 untracked. These checks narrow races but are not a cross-process lock.
 
 **No subfleets.** Every launch path first loads the child recipe in the parent,
-with the environment the child will get, its entry's `env` included; if it
-declares `modules.fleet` (`true` or an object), the launch is refused before
-any process starts. If the parent can't load the recipe, the launch goes on, and
-the child loads it itself: it exits with the load's error, or, when the recipe
-loads there and declares `modules.fleet`, refuses to start, as a host with
-`CONNECTOME_FLEET_CHILD=1` in its environment does. Depth-1 keeps the
+with the environment the child would get, including the `env` of its fleet
+entry where the launch applies it. If the recipe declares `modules.fleet`
+(`true` or an object), no process is started: a launch that finds the child's
+earlier process running may still reattach to it (§4.5), so that it can
+be stopped, and any other is refused. If the recipe can't be loaded at all, the
+check is skipped and the normal spawn-time failure surfaces instead. Depth-1 keeps the
 cross-process agent tree tractable; rationale in
 [`history/UNIFIED-TREE-PLAN.md`](./history/UNIFIED-TREE-PLAN.md) §6.
 
