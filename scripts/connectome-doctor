@@ -107,19 +107,20 @@ for a in argv:
         args.append(a)
 
 
-def install_here():
-    """The current directory, its unit and its data directory, when it holds an install that setup made or a checkout.
+def install_at(directory=None):
+    """The directory, or the current one, its unit and its data directory, when it holds an install that setup made or a
+    checkout.
 
     The unit is the one that connectome service install writes, and the data directory the one that setup recorded.
     Each is None where there's no such thing, as for a checkout."""
     try:
-        here = os.getcwd()
+        here = directory or os.getcwd()
         here.encode("utf-8")  # a name that isn't UTF-8 fails here, where the usage says what to do, and not in a print
         record = os.path.join(here, "connectome-host", "install.json")
         if os.path.exists(record):
             with open(record, encoding="utf-8") as f:
                 recorded = json.load(f)["dataDir"]
-            if not os.path.isabs(recorded):
+            if not os.path.isabs(recorded) or b"\0" in recorded.encode("utf-8"):
                 return None, None, None
             slug = re.sub(r"[^a-z0-9]+", "-", os.path.basename(here).lower()).strip("-")
             return here, f"connectome-{slug}.service" if slug else None, recorded
@@ -133,13 +134,15 @@ install_dir = os.path.expanduser(args[0] if args else "~/mythos-cm")
 unit = args[1] if len(args) > 1 else None
 detected = not args and not os.path.isdir(install_dir)
 if detected:
-    install_dir, unit, recorded = install_here()
+    install_dir, unit, recorded = install_at()
     if install_dir is None:
         print("connectome-doctor: name the install to check: there's no ~/mythos-cm, and the current directory holds "
               "no install or checkout that this script can read\n"
               "usage: connectome-doctor [--data-dir DIR] [INSTALL_DIR] [UNIT]", file=sys.stderr)
         sys.exit(2)
     data_dir = data_dir or recorded
+else:
+    recorded = install_at(install_dir)[2]  # only to say when it's missing
 if unit is None:
     base = os.path.basename(install_dir.rstrip("/")).replace("-cm", "")
     unit = f"{base}-agent.service"
@@ -167,6 +170,9 @@ def ask_manager(manager):
     if shown.get("LoadState") == "not-found" and shown["ActiveState"] == "inactive":
         about[manager] = "has none"
         return {}
+    if (manager == "system" or detected) and shown.get("LoadState") != "loaded":
+        about[manager] = f"has one that is {shown['ActiveState']} and {shown.get('LoadState')}, so where it runs isn't known"
+        return {}
     where = shown["runs in"] = working_directory(manager, shown)
     about[manager] = f"has one that is {shown['ActiveState']}, with the working directory {where}"
     # A user unit of an INSTALL_DIR that was given is read wherever it runs, as it always was.
@@ -181,25 +187,32 @@ def working_directory(manager, shown):
     return os.path.expanduser(where)
 
 
+def is_missing(directory):
+    try:
+        return not stat.S_ISDIR(os.stat(directory).st_mode)
+    except (FileNotFoundError, NotADirectoryError):
+        return True
+    except OSError:  # it can't be looked at, so it isn't known to be missing
+        return False
+
+
 def serves(shown):
-    return bool(shown) and shown["ActiveState"] in ("active", "reloading", "refreshing")
+    """Whether the unit is up with a main process: one that is active (exited) has none."""
+    return bool(shown) and shown["ActiveState"] in ("active", "reloading", "refreshing") and shown.get("MainPID") != "0"
 
 
 def runs_here(shown):
-    """Whether the unit is known to run in INSTALL_DIR or below it."""
+    """Whether the unit's working directory is INSTALL_DIR itself: one below it can be another install's."""
     try:
-        here = os.path.realpath(install_dir)
-        return os.path.isabs(shown["runs in"]) and os.path.commonpath([here, os.path.realpath(shown["runs in"])]) == here
+        return os.path.isabs(shown["runs in"]) and os.path.realpath(shown["runs in"]) == os.path.realpath(install_dir)
     except OSError:  # a relative path, run from a directory that's gone
         return False
 
 
-# A system unit of this install is read where the user has none, or it serves and the user's here doesn't, or neither
-# serves and the user's can't be started or isn't this install's.
+# The system's unit of this install is read where the user has none, or where it serves and the user's here doesn't.
 user = ask_manager("user")
 system = {} if serves(user) and runs_here(user) else ask_manager("system")
-if system and (not user or serves(system)
-               or not serves(user) and (user.get("LoadState") != "loaded" or not runs_here(user))):
+if system and (not user or serves(system)):
     manager, props = "system", system
 elif user:
     manager, props = "user", user
@@ -232,9 +245,17 @@ if manager:
         elif load != "loaded":
             warn(f"service is {active}, and its unit is {load}, so it can't be started as it is: "
                  f"see {systemctl} status {unit_q}")
+        elif recorded and is_missing(recorded):
+            warn(f"service is {active}, and {recorded}, the data directory that setup recorded, is missing. Put it back, or "
+                 "correct connectome-host/install.json, and DATA_DIR where the unit sets it: a host started without it can begin "
+                 "with an empty state")
+        elif manager == "system":
+            warn(f"service is {active}. Before you start this system unit, make sure that no other host runs or starts on "
+                 f"this install's data directory: {props.get('User') or 'root'}, the user it runs as, may have a unit of "
+                 "their own, under any name")
         elif other:
-            warn(f"service is {active}, but {other}: make sure that no host runs or starts there before "
-                 f"you start this one with {systemctl} start {unit_q}")
+            warn(f"service is {active}, but {other}: make sure that no host runs or starts on this install's "
+                 f"data directory before you start this one with {systemctl} start {unit_q}")
         else:
             warn(f"service is {active} — start it: {systemctl} start {unit_q}")
 else:

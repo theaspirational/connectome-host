@@ -58,6 +58,7 @@ async function standInHost(dir: string, listens: boolean, dumpsTo?: string, dump
 
 interface Install {
   work: string;
+  unit: string;
   bins: string;
   host: Host;
   started: number;
@@ -81,7 +82,8 @@ interface Unit {
 
 const NO_UNIT: Unit = { loadState: 'not-found', active: 'inactive', mainPid: '0', mainPidNow: '0', neverStarted: true, runsIn: '' };
 
-/** Has the user manager answer with unit, and the system manager with system: each only the properties asked for. */
+/** Has the user manager answer with unit, and the system manager with system: each only the properties asked for, and only
+ *  for the install's unit. Neither has a unit of another name. */
 function systemctl(at: Install, unit: Unit = {}, system: Unit = NO_UNIT): void {
   const answers = (of: Unit, manager: string): string => {
     const startStamp = of.neverStarted ? '' : new Date(at.started * 1000).toUTCString().replace('GMT', 'UTC');
@@ -101,7 +103,13 @@ function systemctl(at: Install, unit: Unit = {}, system: Unit = NO_UNIT): void {
       'esac',
     ].join('\n');
   };
-  bin(at.bins, 'systemctl', `if [ "$1" = --user ]; then\n${answers(unit, 'user')}\nelse\n${answers(system, 'system')}\nfi`);
+  bin(at.bins, 'systemctl', [
+    'manager=system',
+    'if [ "$1" = --user ]; then manager=user; shift; fi',
+    `if [ "$1 $2" != 'show ${at.unit}' ]; then`,
+    '  case "$*" in *"-p MainPID --value"*) echo 0 ;; *--value*) ;; *) printf "LoadState=not-found\\nActiveState=inactive\\n" ;; esac',
+    `elif [ $manager = user ]; then\n${answers(unit, 'user')}\nelse\n${answers(system, 'system')}\nfi`,
+  ].join('\n'));
 }
 
 /** Has the ladder's os.fstatvfs give each directory here its usage in tenths of a percent, or fail; others are 10% used. */
@@ -128,7 +136,7 @@ function usage(at: Install, paths: Record<string, number | 'EIO' | 'none'>): voi
 
 async function install(opts: {
   listens: boolean; journalFails?: string; dumpReadFails?: boolean; dumpReadHangs?: boolean; dumpsTo?: string;
-  journalOf?: 'user' | 'system'; grepRefused?: string; dumpAfterRead?: boolean; mainPidNow?: string;
+  journalOf?: 'user' | 'system'; grepRefused?: string; dumpAfterRead?: boolean; mainPidNow?: string; unit?: string;
 }): Promise<Install> {
   const work = realpathSync(mkdtempSync(join(tmpdir(), 'chost-ladder-')));
   dirs.push(work);
@@ -138,7 +146,7 @@ async function install(opts: {
   mkdirSync(bins);
   const host = await standInHost(work, opts.listens, opts.dumpsTo && join(work, opts.dumpsTo), opts.dumpAfterRead);
   const now = Math.floor(Date.now() / 1000);
-  const at = { work, bins, host, started: now - 60, now, mainPidNow: opts.mainPidNow };
+  const at = { work, unit: opts.unit ?? 'connectome-test.service', bins, host, started: now - 60, now, mainPidNow: opts.mainPidNow };
   systemctl(at);
   const journal = join(work, 'journal.txt');
   usage(at, {});
@@ -147,7 +155,7 @@ async function install(opts: {
     : [
       // The system journal is read with no option for it. One is put first here, so the arguments keep their places.
       ...(opts.journalOf === 'system' ? ['set -- system "$@"'] : []),
-      `unit="${opts.journalOf ?? '--user'} -u connectome-test.service"`,
+      `unit='${opts.journalOf ?? '--user'} -u ${at.unit}'`,
       'case "$*" in',
       `  "$unit -q --no-pager -n 1 -o short-unix") tail -n 1 ${journal} ;;`,
       opts.grepRefused !== undefined
@@ -176,7 +184,7 @@ function foundIn(out: string): string[] {
   return out.slice(at).split('\n').slice(1).filter((line) => line.startsWith('  * ')).map((line) => line.slice(4));
 }
 
-function ladder(at: Install, extra: string[] = [], env: Record<string, string> = {}, unit = 'connectome-test.service',
+function ladder(at: Install, extra: string[] = [], env: Record<string, string> = {}, unit = at.unit,
   run: { args?: string[]; cwd?: string } = {}): { out: string; status: number | null } {
   const ran = spawnSync('python3', [LADDER, ...extra, ...(run.args ?? [at.work, unit])], {
     cwd: run.cwd,
@@ -773,13 +781,13 @@ describe.skipIf(ladderUnrunnable)('the ladder\'s gate dump', () => {
   });
 
   test('the unit reaches journalctl and the read of its main process as its name, a systemd escape included', async () => {
-    const at = await install({ listens: true });
-    const asked = join(at.work, 'asked');
     const unit = 'connectome\\x2dtest.service';
+    const at = await install({ listens: true, unit });
+    const asked = join(at.work, 'asked');
     bin(at.bins, 'journalctl', `printf 'journalctl %s\\n' "$*" >> ${asked}\ncase "$*" in *"-o cat"*) echo '[diagnostics] {}' ;; esac`);
     const answers = readFileSync(join(at.bins, 'systemctl'), 'utf-8').replace('#!/bin/sh\n', '');
     bin(at.bins, 'systemctl', `printf 'systemctl %s\\n' "$*" >> ${asked}\n${answers}`);
-    const { out } = ladder(at, [], {}, unit);
+    const { out } = ladder(at);
     await settled(at.host);
     expect(out).toContain('live gate dump (SIGUSR2): {}');
     const ours = readFileSync(asked, 'utf-8').split('\n').filter((l) => l.startsWith('journalctl') || l.includes('MainPID --value'));
@@ -826,10 +834,9 @@ describe.skipIf(ladderUnrunnable)('the start command', () => {
 
 describe.skipIf(ladderUnrunnable)('the ladder\'s systemd manager (#704)', () => {
   const service = (out: string): string => out.split('\n').find((line) => line.startsWith('service '))!;
-  const START = 'service is inactive — start it:';
   /** Another install's host, with the directory it runs in. */
-  const another = async () => {
-    const dir = realpathSync(mkdtempSync(join(tmpdir(), 'chost-ladder-other-')));
+  const another = async (inside?: string) => {
+    const dir = realpathSync(mkdtempSync(join(inside ?? tmpdir(), 'chost-ladder-other-')));
     dirs.push(dir);
     return { dir, host: await standInHost(dir, true) };
   };
@@ -843,7 +850,7 @@ describe.skipIf(ladderUnrunnable)('the ladder\'s systemd manager (#704)', () => 
   };
 
   test('a host run as a system unit is found there, and its state, journal and gate dump are read from there', async () => {
-    const at = await install({ listens: true, journalOf: 'system' });
+    const at = await install({ listens: true, journalOf: 'system', unit: 'connectome.service' });
     systemctl(at, NO_UNIT, {});
     const asked = asks(at);
     const { out } = ladder(at);
@@ -852,8 +859,9 @@ describe.skipIf(ladderUnrunnable)('the ladder\'s systemd manager (#704)', () => 
     expect(out).toContain('[inference-failed] the model call failed: 400 prompt is too long');
     expect(out).toMatch(/routeSpeech delivery .*routed 12ch -> discord:1\/2/);
     expect(out).toContain('live gate dump (SIGUSR2): {"activeStreams":[]');
-    expect(asked().filter((line) => line.includes('--user'))).toEqual([expect.stringMatching(/^systemctl --user show \S+ -p LoadState /)]);
-    expect(asked()).toContain('systemctl show connectome-test.service -p MainPID --value');
+    expect(asked().filter((line) => line.includes('--user'))).toEqual([expect.stringMatching(/^systemctl --user show connectome\.service -p LoadState /)]);
+    expect(asked()).toContainEqual(expect.stringMatching(/^systemctl show connectome\.service -p LoadState /));
+    expect(asked()).toContain('systemctl show connectome.service -p MainPID --value');
   });
 
   test('a system unit\'s own unit file says where its output goes', async () => {
@@ -864,28 +872,55 @@ describe.skipIf(ladderUnrunnable)('the ladder\'s systemd manager (#704)', () => 
     expect(ladder(at).out).toContain('a failure in the system unit\'s file');
   });
 
-  test('a system unit that isn\'t active is told to start it with the system\'s systemctl, its name quoted', async () => {
+  test('a stopped system unit gets no start command, but what to check first', async () => {
     const at = await install({ listens: true });
-    systemctl(at, NO_UNIT, { active: 'inactive' });
-    expect(foundIn(ladder(at).out)).toContainEqual(`${START} systemctl start connectome-test.service`);
-    expect(foundIn(ladder(at, [], {}, 'connectome\\x2dtest.service').out))
-      .toContainEqual(`${START} systemctl start 'connectome\\x2dtest.service'`);
+    for (const [active, user, owner] of [['inactive', 'connectome', 'connectome'], ['failed', '', 'root']] as const) {
+      for (const own of [NO_UNIT, { showFails: true }]) {
+        systemctl(at, own, { active, user });
+        const { out } = ladder(at);
+        expect(foundIn(out)).toContainEqual(`service is ${active}. Before you start this system unit, make sure that no other ` +
+          `host runs or starts on this install's data directory: ${owner}, the user it runs as, may have a unit of their own, ` +
+          'under any name');
+        expect(out).not.toContain('systemctl start');
+      }
+    }
   });
 
-  test('a user unit that is there is read as before, unless the system\'s runs in this install and the user\'s doesn\'t', async () => {
+  test('while the data directory that setup recorded is missing, that is said instead of any start advice', async () => {
+    const at = await install({ listens: true });
+    mkdirSync(join(at.work, 'connectome-host'));
+    const gone = join(at.work, 'gone');
+    const record = (dataDir: string) => writeFileSync(join(at.work, 'connectome-host', 'install.json'), JSON.stringify({ v: 1, dataDir }));
+    for (const [user, system] of [[{ active: 'inactive' }, NO_UNIT], [NO_UNIT, { active: 'inactive' }],
+      [{ active: 'inactive' }, { active: 'inactive' }]] as Array<[Unit, Unit]>) {
+      systemctl(at, user, system);
+      record(gone);
+      const { out } = ladder(at, ['--data-dir', join(at.work, 'data')]);
+      expect(foundIn(out)).toContainEqual(expect.stringMatching(
+        new RegExp(`^service is inactive, and ${gone}, the data directory that setup recorded, is missing\\. Put it back, or`)));
+      expect(out).not.toMatch(/systemctl (--user )?start|efore you start/);
+      record(join(at.work, 'data'));
+      expect(ladder(at).out).not.toContain('is missing');
+    }
+  });
+
+  test('a user unit that is there is read as before, unless the system\'s serves in this install and the user\'s doesn\'t', async () => {
     const elsewhere = (await another()).dir;
     for (const [user, system, read] of [
       [{}, {}, 'user'],
       [{ runsIn: elsewhere }, NO_UNIT, 'user'],
       [{ active: 'inactive' }, { active: 'failed' }, 'user'],
       [{ active: 'inactive' }, { runsIn: elsewhere }, 'user'],
-      [{ loadState: 'masked', active: 'inactive' }, { active: 'failed' }, 'system'],
+      [{ loadState: 'masked', active: 'inactive' }, { active: 'failed' }, 'user'],
       [{ runsIn: elsewhere }, { active: 'inactive' }, 'user'],
       [{ active: 'activating' }, { active: 'activating' }, 'user'],
       [{ active: 'inactive' }, {}, 'system'],
       [{ active: 'activating' }, {}, 'system'],
-      [{ active: 'inactive', runsIn: elsewhere }, { active: 'inactive' }, 'system'],
+      [{ active: 'inactive', runsIn: elsewhere }, { active: 'inactive' }, 'user'],
       [{ runsIn: elsewhere }, {}, 'system'],
+      [{ mainPid: '0' }, {}, 'system'],
+      [{ mainPid: '0' }, { mainPid: '0' }, 'user'],
+      [{ active: 'inactive' }, { mainPid: '0' }, 'user'],
     ] as Array<[Unit, Unit, 'user' | 'system']>) {
       const at = await install({ listens: true, journalOf: read === 'system' ? read : undefined, mainPidNow: '0' });
       systemctl(at, user, system);
@@ -895,38 +930,49 @@ describe.skipIf(ladderUnrunnable)('the ladder\'s systemd manager (#704)', () => 
     }
   });
 
-  test('a system unit of the same name that isn\'t known to run in this install is neither read nor signalled', async () => {
-    const at = await install({ listens: true });
-    const other = await another();
-    const pid = String(other.host.process.pid);
-    const theirs = { runsIn: other.dir, mainPid: pid, mainPidNow: pid };
-    systemctl(at, { active: 'inactive' }, theirs);
-    expect(foundIn(ladder(at).out)).toContainEqual('service is inactive, but the system manager has one that is active, with the ' +
-      `working directory ${other.dir}: make sure that no host runs or starts there before you start this one with ` +
-      'systemctl --user start connectome-test.service');
-    for (const [shown, user, where] of [[other.dir, '', other.dir], [`!${other.dir}`, '', other.dir], ['', '', '/'],
-      ['~', '', '/root'], ['~', 'no-such-user', '~no-such-user']] as const) {
-      systemctl(at, NO_UNIT, { ...theirs, runsIn: shown, user });
-      const asked = asks(at);
-      const { out } = ladder(at);
-      expect(foundIn(out)).toContainEqual('no connectome-test.service was found for this install: the user manager has none; the ' +
-        `system manager has one that is active, with the working directory ${where} — to check a host in another directory, give ` +
-        'that directory as INSTALL_DIR and connectome-test.service as UNIT');
-      expect(out).toContain('live gate dump: not asked: no connectome-test.service was found for this install');
-      expect(out).not.toContain('start it');
-      expect(asked().filter((line) => line.startsWith('journalctl'))).toEqual([]);
+  test('a system unit of the same name that runs elsewhere, or below this install, is named, but neither read nor signalled', async () => {
+    const said = (dir: string) => `the system manager has one that is active, with the working directory ${dir}`;
+    for (const below of [false, true]) {
+      const at = await install({ listens: true });
+      const other = await another(below ? at.work : undefined);
+      const pid = String(other.host.process.pid);
+      const theirs = { runsIn: other.dir, mainPid: pid, mainPidNow: pid };
+      systemctl(at, { active: 'inactive' }, theirs);
+      expect(foundIn(ladder(at).out)).toContainEqual(`service is inactive, but ${said(other.dir)}: make sure that no host runs ` +
+        'or starts on this install\'s data directory before you start this one with systemctl --user start connectome-test.service');
+      for (const [shown, user, where] of [[other.dir, '', other.dir], [`!${other.dir}`, '', other.dir], ['', '', '/'],
+        ['~', '', '/root'], ['~', 'no-such-user', '~no-such-user']] as const) {
+        systemctl(at, NO_UNIT, { ...theirs, runsIn: shown, user });
+        const asked = asks(at);
+        const { out } = ladder(at);
+        expect(foundIn(out)).toContainEqual('no connectome-test.service was found for this install: the user manager has none; ' +
+          `${said(where)} — to check a host in another directory, give that directory as INSTALL_DIR and ` +
+          'connectome-test.service as UNIT');
+        expect(out).toContain('live gate dump: not asked: no connectome-test.service was found for this install');
+        expect(out).not.toMatch(/systemctl (--user )?start|efore you start/);
+        expect(asked().filter((line) => line.startsWith('journalctl'))).toEqual([]);
+      }
+      await settled(other.host);
+      expect(signalled(other.host)).toBe(false);
     }
-    await settled(other.host);
-    expect(signalled(other.host)).toBe(false);
-  });
+  }, 20_000);
 
-  test('a system unit that runs below the install\'s directory, or through a link to it, is the install\'s', async () => {
+  test('a system unit whose working directory is a link to the install\'s is the install\'s', async () => {
     const at = await install({ listens: true, journalOf: 'system', mainPidNow: '0' });
     symlinkSync(at.work, join(at.bins, 'link'));
-    for (const runsIn of [join(at.work, 'data'), join(at.bins, 'link'), `!${at.work}`]) {
+    for (const runsIn of [join(at.bins, 'link'), `!${at.work}`]) {
       systemctl(at, NO_UNIT, { runsIn });
       expect(service(ladder(at).out)).toContain('active/running  system unit');
     }
+  });
+
+  test('a masked system unit is said to be masked, with no directory made up for it', async () => {
+    const at = await install({ listens: true });
+    systemctl(at, NO_UNIT, { loadState: 'masked', active: 'inactive', runsIn: '' });
+    const { out } = ladder(at);
+    expect(service(out)).toBe('service    : no connectome-test.service was found for this install: the user manager has none; the ' +
+      'system manager has one that is inactive and masked, so where it runs isn\'t known');
+    expect(out).not.toContain('to check a host in another directory');
   });
 
   test('a unit in neither is said to be in neither, with no state and no advice to start it', async () => {
@@ -951,9 +997,6 @@ describe.skipIf(ladderUnrunnable)('the ladder\'s systemd manager (#704)', () => 
     expect(out).toContain('400 prompt is too long');
     expect(foundIn(out)).toContainEqual('service is failed, and its unit is not-found, so it can\'t be started as it is: ' +
       'see systemctl --user status connectome-test.service');
-    systemctl(at, { loadState: 'not-found', active: 'failed' }, { active: 'inactive' });
-    expect(foundIn(ladder(at).out)).toContainEqual(expect.stringMatching(
-      /^service is inactive, but the user manager has one that is failed, .* start this one with systemctl start connectome-test\.service$/));
   });
 
   test('a masked unit, and one that is changing state, get no advice to start them', async () => {
@@ -970,19 +1013,17 @@ describe.skipIf(ladderUnrunnable)('the ladder\'s systemd manager (#704)', () => 
     }
   });
 
-  test('while another host can\'t be ruled out, a stopped unit is advised to be started only once that is checked', async () => {
+  test('while another host can\'t be ruled out, a stopped user unit is advised to be started only once that is checked', async () => {
     const at = await install({ listens: true });
     const cant = 'can\'t be asked (Failed to connect to bus)';
-    for (const [user, system, why, start] of [
-      [{ showFails: true }, { active: 'inactive' }, `the user manager ${cant}`, 'systemctl start'],
-      [{ active: 'inactive' }, { showFails: true }, `the system manager ${cant}`, 'systemctl --user start'],
-      [{ active: 'inactive' }, { active: 'failed' }, `the system manager has one that is failed, with the working directory ${at.work}`, 'systemctl --user start'],
-      [{ active: 'inactive', runsIn: '/' }, { active: 'inactive' }, 'the user manager has one that is inactive, with the working directory /', 'systemctl start'],
-    ] as Array<[Unit, Unit, string, string]>) {
-      systemctl(at, user, system);
+    for (const [system, why] of [
+      [{ showFails: true }, cant],
+      [{ active: 'failed' }, `has one that is failed, with the working directory ${at.work}`],
+    ] as Array<[Unit, string]>) {
+      systemctl(at, { active: 'inactive' }, system);
       const { out } = ladder(at);
-      expect(foundIn(out)).toContainEqual(`service is inactive, but ${why}: make sure that no host runs or starts ` +
-        `there before you start this one with ${start} connectome-test.service`);
+      expect(foundIn(out)).toContainEqual(`service is inactive, but the system manager ${why}: make sure that no ` +
+        'host runs or starts on this install\'s data directory before you start this one with systemctl --user start connectome-test.service');
       expect(out).not.toContain('start it');
     }
   });
@@ -1064,7 +1105,7 @@ describe.skipIf(ladderUnrunnable)('the ladder with no INSTALL_DIR (#704)', () =>
       writeFileSync(join(at.work, 'package.json'), other);
       none(at.work);
     }
-    for (const record of [{}, { dataDir: 'data' }, []]) none(setUp(at, 'unread', record));
+    for (const record of [{}, { dataDir: 'data' }, { dataDir: '/a\0b' }, { dataDir: '/\ud800' }, []]) none(setUp(at, 'unread', record));
     writeFileSync(join(at.work, 'package.json'), '{"name":"@animalabs/connectome-host"}');
     expect(bare(at, at.work).out).toContain(`connectome-doctor — ${at.work}  (`);
   });
@@ -1081,6 +1122,19 @@ describe.skipIf(ladderUnrunnable)('the ladder with no INSTALL_DIR (#704)', () =>
     expect(bare(at, setUp(at, '···', { v: 1, dataDir: moved, extraState: [] })).out).not.toContain('connectome-.service');
   });
 
+  test('without it, finds the system unit of the install in the current directory by its name, and reads and signals that one', async () => {
+    const at = await install({ listens: true, journalOf: 'system', unit: 'connectome-ember.service' });
+    const dir = setUp(at, 'ember', { v: 1, dataDir: join(at.work, 'data'), extraState: [] });
+    systemctl(at, NO_UNIT, { runsIn: dir });
+    const { out } = bare(at, dir);
+    await settled(at.host);
+    expect(out).toContain(`active/running  system unit  pid=${at.host.process.pid} `);
+    expect(out).toContain('400 prompt is too long');
+    expect(out).toContain('live gate dump (SIGUSR2): {"activeStreams":[]');
+    expect(bare(at, setUp(at, 'other', { v: 1, dataDir: join(at.work, 'data'), extraState: [] })).out)
+      .toContain('no connectome-other.service was found for this install');
+  });
+
   test('stops with the usage in a directory whose name isn\'t UTF-8', async () => {
     const at = await install({ listens: true, mainPidNow: '0' });
     writeFileSync(join(at.work, 'package.json'), '{"name":"@animalabs/connectome-host"}');
@@ -1093,11 +1147,13 @@ describe.skipIf(ladderUnrunnable)('the ladder with no INSTALL_DIR (#704)', () =>
   });
 
   test('a user unit of the name worked out there, but of another install, is neither read nor signalled', async () => {
-    const at = await install({ listens: true });
+    const at = await install({ listens: true, unit: 'connectome-ember.service' });
     const dir = setUp(at, 'ember', { v: 1, dataDir: join(at.work, 'data'), extraState: [] });
     systemctl(at, { runsIn: join(at.work, 'other', 'ember') });
     const { out } = bare(at, dir);
     expect(out).toContain(`the user manager has one that is active, with the working directory ${join(at.work, 'other', 'ember')}; the system manager has none`);
+    systemctl(at, { loadState: 'masked', active: 'inactive', runsIn: '' });
+    expect(bare(at, dir).out).toContain('the user manager has one that is inactive and masked, so where it runs isn\'t known; the system manager has none — give');
     await settled(at.host);
     expect(signalled(at.host)).toBe(false);
   });

@@ -282,14 +282,17 @@ under the working directory):
   "why isn't the agent responding?" in one run. It needs python3 and systemd.
   It asks the user's systemd manager for `UNIT`, and the system's too unless
   the user's runs it in `INSTALL_DIR`. The `service` line says whose unit it
-  reads, and the line below it what the other manager has. It reads a system
-  unit only if its working directory is `INSTALL_DIR` or below it. It advises
-  starting a stopped unit only where that can work, and says what to check
-  first if the other manager has one too, or can't be asked. Reading the system
-  journal can need root or the `systemd-journal` group, and the script says so
-  when it can't be read. Without `INSTALL_DIR`, it reads `~/mythos-cm` where
-  that exists, and otherwise the current directory, if that holds an install or
-  a checkout. Without `UNIT`, it takes `<name>-agent.service`, from
+  reads. It uses a system unit only if its working directory, with links
+  resolved, is `INSTALL_DIR`; otherwise it names the unit and leaves its
+  journal and its host alone. If `INSTALL_DIR` is given, a user unit is read
+  wherever it runs, unless a system unit serves in `INSTALL_DIR`. For a stopped system unit it gives no start command,
+  but says what to check first, since the user it runs as may have a unit of
+  their own on the same data. While the data directory that setup recorded is
+  missing, it says that instead of any start advice. Reading the system journal
+  can need root or the `systemd-journal` group, and the script says so when it
+  can't be read. Without `INSTALL_DIR`, it reads `~/mythos-cm` where that
+  exists, and otherwise the current directory, if that holds an install or a
+  checkout. Without `UNIT`, it takes `<name>-agent.service`, from
   `INSTALL_DIR`'s name less any `-cm`. For an install it finds in the current
   directory, it takes the unit that `connectome service install` writes. The
   system unit in [webui-deployment.md](./webui-deployment.md) is read with
