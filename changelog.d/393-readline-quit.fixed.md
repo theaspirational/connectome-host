@@ -1,6 +1,8 @@
-- In readline mode (`--no-tui` at a terminal), `/quit`, Ctrl+D or Ctrl+C at the
-  prompt now ends the process also with the Web UI loaded, whose server used to
-  keep it running, and during a turn, whose two-minute limit used to hold it
-  up. A stop that hangs is cut off after 30 s, with exit code 1, or later where
-  the recipe gives its fleet's children longer than 15 s to stop. A line pasted
-  after `/quit` is no longer run (#393).
+- In readline mode (`--no-tui` at a terminal), `/quit`, Ctrl+C or Ctrl+D now
+  ends the process also with the Web UI loaded, whose server used to keep it
+  running. Nor does quitting wait out a turn's two-minute limit any more, as it
+  did when a message had just been sent or a second one was waiting. A line
+  pasted after `/quit` is no longer run (#393).
+- A readline host's stop that takes longer than 30 s is now cut off, and the
+  host exits with code 1. Where the recipe gives its fleet's children more than
+  the default 15 s to stop, the limit is longer by as much (#393).

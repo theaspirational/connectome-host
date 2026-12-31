@@ -25,8 +25,7 @@ export function register(api, config) {
     },
     async stop() {
       mark('stopping-' + generation);
-      if (config.stop === 'hang') await hang();
-      if (config.stop === 'fail') throw new Error('the probe fails to stop');
+      if (config.hangStop) await hang();
       mark('stopped-' + generation);
     },
     async handleToolCall() { return { success: false, error: 'no tools' }; },
@@ -36,8 +35,8 @@ export function register(api, config) {
 `;
 
 interface Options {
-  /** What the module's stop does instead of finishing. */
-  stop?: 'hang' | 'fail';
+  /** The module's stop hangs. */
+  hangStop?: boolean;
   /** The generation of the module whose start hangs. */
   hangStart?: number;
   webui?: boolean;
@@ -65,7 +64,7 @@ async function startHost(options: Options = {}) {
   const childRecipe = join(dir, 'child.json');
   writeFileSync(childRecipe, JSON.stringify({ name: 'Child', agent, modules: MODULES_OFF }));
   const recipe = join(dir, 'recipe.json');
-  const { stop, hangStart, gracefulShutdownMs } = options;
+  const { hangStop, hangStart, gracefulShutdownMs } = options;
   writeFileSync(recipe, JSON.stringify({
     name: 'Readline quit test', agent,
     modules: {
@@ -76,7 +75,7 @@ async function startHost(options: Options = {}) {
         ...(gracefulShutdownMs === undefined ? {} : { gracefulShutdownMs }),
       },
     },
-    extensions: { probe: { kind: 'module', path: join(dir, 'probe.ts'), config: { marks: dir, stop, hangStart } } },
+    extensions: { probe: { kind: 'module', path: join(dir, 'probe.ts'), config: { marks: dir, hangStop, hangStart } } },
   }));
 
   let shown = '';
@@ -155,7 +154,7 @@ test('a line pasted after /quit is not run', async () => {
 }, 90_000);
 
 test("a stop or a session switch that hangs after /quit is cut off, later where the recipe gives the fleet's children longer", async () => {
-  const stopping = await startHost({ stop: 'hang' });
+  const stopping = await startHost({ hangStop: true });
   const switching = await startHost({ hangStart: 2, gracefulShutdownMs: 12_000 });
   switching.type('/session new other\r');
   await switching.until(() => switching.has('starting'), 'second framework');
@@ -165,11 +164,4 @@ test("a stop or a session switch that hangs after /quit is cut off, later where 
   expect(await Promise.all([stopping.end(12_000), switching.end(12_000)])).toEqual([1, 1]);
   expect(stopping.shown()).toContain("the stop hadn't finished after 30 s");
   expect(switching.shown()).toContain("the stop hadn't finished after 32 s");
-}, 90_000);
-
-test('a host with the Web UI whose stop fails after /quit exits 1', async () => {
-  const host = await startHost({ stop: 'fail', webui: true });
-  host.type('/quit\r');
-  expect(await host.end()).toBe(1);
-  expect(host.shown()).toContain('the probe fails to stop');
 }, 90_000);

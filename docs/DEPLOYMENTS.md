@@ -253,9 +253,8 @@ under the working directory):
   print there), an update notice, a stop cut off at its time limit, a failure to
   close the Web UI's server, and the log's path at start, when the log opened. A
   crash prints on the terminal too. If the log can't be opened or written, the
-  host says so.
-  From then on, the lines that the log would have taken print on the terminal,
-  as before. Batch mode keeps stderr as it is.
+  host says so. From then on, the lines that the log would have taken print on
+  the terminal, as before. Batch mode keeps stderr as it is.
 - TUI mode logs to `data/tui-error.log`. A fleet child's stdio goes to
   `startup.log` in the child's data directory (by default `./data/<child>/`
   under the parent's working directory). The parent opens that file when it
