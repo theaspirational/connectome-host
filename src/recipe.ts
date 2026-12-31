@@ -15,7 +15,7 @@ import { modelFacts } from './model-facts.js';
 import { readFileSync, writeFileSync, lstatSync, statSync, mkdirSync, rmSync, chmodSync } from 'node:fs';
 import { isAbsolute, resolve } from 'node:path';
 import type { ClockConfig } from '@animalabs/agent-framework';
-import { ENV_REFERENCE, fetchRecipeText, readRecipeDocument, substituteEnvVars, type RecipeDocument, type RecipeSourceBase } from './recipe-document.js';
+import { ENV_REFERENCE, readRecipeDocument, substituteEnvVars, type RecipeDocument, type RecipeSourceBase } from './recipe-document.js';
 export { readRecipeDocument, substituteEnvVars, type RecipeDocument } from './recipe-document.js';
 import { recipeFit, type RecipeFit } from './recipe-fit.js';
 import { validateRecipe, type Recipe, type RecipeAgent, type RecipeConversations, type RecipeModules, type RecipeOrigin } from './recipe-schema.js';
@@ -112,8 +112,10 @@ export async function loadRecipe(source: string): Promise<Recipe> {
   return (await loadRecipeDetailed(source)).recipe;
 }
 
-export async function loadRecipeDetailed(source: string, options: { fetchSystemPrompt?: boolean } = {}): Promise<LoadedRecipe> {
-  return loadRecipeDocument(await readRecipeDocument(source), source, options);
+/** `signal` is for the recipe's own fetch, not for its system prompt's. */
+export async function loadRecipeDetailed(source: string,
+  { signal, ...options }: { fetchSystemPrompt?: boolean; signal?: AbortSignal } = {}): Promise<LoadedRecipe> {
+  return loadRecipeDocument(await readRecipeDocument(source, signal), source, options);
 }
 
 
@@ -193,9 +195,11 @@ async function resolveSystemPrompt(recipe: Recipe): Promise<Recipe> {
   const isUrl = (prompt.startsWith('http://') || prompt.startsWith('https://'))
     && !prompt.includes(' ') && !prompt.includes('\n');
   if (isUrl) {
+    const res = await fetch(prompt);
+    if (!res.ok) throw new Error(`Failed to fetch system prompt from ${prompt}: ${res.status} ${res.statusText}`);
     return {
       ...recipe,
-      agent: { ...recipe.agent, systemPrompt: await fetchRecipeText('system prompt', prompt) },
+      agent: { ...recipe.agent, systemPrompt: await res.text() },
     };
   }
   return recipe;

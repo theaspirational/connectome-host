@@ -116,10 +116,10 @@ export interface WelcomeMessage {
     asOfTs: number;
     nodes: Array<Record<string, unknown>>;
     callIdIndex: Record<string, string>;
-    /** Recipe summary for the child, parsed from its recipe file at fleet
-     *  registration. Undefined when the recipe couldn't be loaded (e.g. a
-     *  read error) or its URL hasn't answered within the 2 s that a welcome
-     *  waits; a later welcome carries it once it has loaded. */
+    /** Recipe summary for the child, looked up when a welcome is prepared.
+     *  Absent when it isn't available as the welcome is built: the recipe
+     *  couldn't be loaded, its URL hasn't answered yet, or the child got
+     *  this recipe after the lookup. */
     recipe?: {
       name: string;
       description?: string;

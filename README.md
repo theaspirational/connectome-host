@@ -356,9 +356,6 @@ it holds the agent's history, and a fleet parent currently persists its
 children's resolved `env` there (#162). A variable that has disappeared since
 fails the start loudly instead of falling back to the default recipe.
 
-A recipe URL has 30 seconds to answer in full, and so does a system prompt
-URL. Past that the load fails, naming the URL.
-
 ### System prompt from URL
 
 If `systemPrompt` is an HTTP(S) URL (no spaces or newlines), it's fetched as plain text:

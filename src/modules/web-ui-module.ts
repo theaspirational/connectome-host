@@ -356,18 +356,16 @@ function panelParamsFromUrl(url: URL): Record<string, unknown> {
 const WELCOME_HISTORY_LIMIT = 200;
 const AUTOSTART_RECORD_WAIT_MS = 1_000;
 const WELCOME_RECIPE_WAIT_MS = 2_000;
-const RECIPE_URL_RETRY_MS = 30_000;
+const CHILD_RECIPE_LOAD_LIMIT_MS = 30_000;
 
 interface ChildRecipeInfo { name: string; description?: string; version?: string; agentModel?: string }
 
 /** One load of a child's recipe, shared by every welcome that lists it. */
 interface ChildRecipeLoad {
-  /** Set once the recipe has loaded, which can be after `welcomeWait`. */
+  /** Set once the recipe has loaded, which can be after `welcomeWait` ends. */
   info?: ChildRecipeInfo;
   /** Ends with the load, or WELCOME_RECIPE_WAIT_MS after its start. */
   welcomeWait: Promise<void>;
-  /** Set once the load failed: when a welcome may start another. */
-  retryAt?: number;
 }
 
 export { buildContextCoverageSnapshot, type ContextCoverageSnapshot } from '../web/panel-data.js';
@@ -1010,39 +1008,34 @@ export class WebUiModule implements Module {
     }
   }
 
-  private async loadChildRecipeInfo(
-    fleet: FleetModule,
-    childName: string,
-  ): Promise<ChildRecipeInfo | undefined> {
-    const child = fleet.getChildren().get(childName);
-    if (!child) return undefined;
-    const path = child.recipePath;
-    if (!path) return undefined;
+  /** Resolves when a welcome needn't wait longer for this child's recipe:
+   *  buildWelcome then takes what has loaded. */
+  private async loadChildRecipeInfo(fleet: FleetModule, childName: string): Promise<void> {
+    const path = fleet.getChildren().get(childName)?.recipePath;
+    if (!path) return;
     const loads = sharedServer!.childRecipeLoads;
     let load = loads.get(path);
-    if (!load || (load.retryAt !== undefined && Date.now() >= load.retryAt)) {
-      load = this.startChildRecipeLoad(path);
+    if (!load) {
+      load = this.startChildRecipeLoad(path, loads);
       loads.set(path, load);
     }
     await load.welcomeWait;
-    return load.info;
   }
 
-  /** The load goes on after a welcome stops waiting for it, so a slow URL's
-   *  recipe is there for the next welcome. */
-  private startChildRecipeLoad(path: string): ChildRecipeLoad {
+  /** The load goes on after the welcomes stop waiting for it, so a slow URL's
+   *  recipe is there for a later one. A failed load is forgotten, and the
+   *  next welcome starts another. */
+  private startChildRecipeLoad(path: string, loads: Map<string, ChildRecipeLoad>): ChildRecipeLoad {
     const load: ChildRecipeLoad = { welcomeWait: Promise.resolve() };
-    const loading = loadRecipeDetailed(path, { fetchSystemPrompt: false }).then(({ recipe }) => {
+    const signal = AbortSignal.timeout(CHILD_RECIPE_LOAD_LIMIT_MS);
+    const loading = loadRecipeDetailed(path, { fetchSystemPrompt: false, signal }).then(({ recipe }) => {
       load.info = {
         name: recipe.name,
         ...(recipe.description ? { description: recipe.description } : {}),
         ...(recipe.version ? { version: recipe.version } : {}),
         ...(recipe.agent?.model ? { agentModel: recipe.agent.model } : {}),
       };
-    }, () => {
-      // A file costs nothing to read again, and may have been corrected.
-      load.retryAt = Date.now() + (/^https?:\/\//.test(path) ? RECIPE_URL_RETRY_MS : 0);
-    });
+    }, () => { loads.delete(path); });
     load.welcomeWait = within(loading, WELCOME_RECIPE_WAIT_MS);
     return load;
   }
@@ -3130,16 +3123,13 @@ export class WebUiModule implements Module {
     const autoStartRecords = sharedServer.autoStartRecords;
     if (autoStartRecords) await autoStartRecords;
     if (!current()) return;
-    const childRecipes = await this.loadWelcomeRecipes();
+    await this.loadWelcomeRecipes();
     if (!current()) return;
-    this.welcomeAndJoinStream(client, childRecipes);
+    this.welcomeAndJoinStream(client);
   }
 
-  private welcomeAndJoinStream(
-    client: ClientState,
-    childRecipes: Parameters<WebUiModule['buildWelcome']>[0],
-  ): void {
-    const welcome = this.buildWelcome(childRecipes);
+  private welcomeAndJoinStream(client: ClientState): void {
+    const welcome = this.buildWelcome();
     this.send(client, client.scopes === null ? welcome : this.observerWelcome(welcome, client.scopes));
     client.welcomed = true;
     // A welcome to the session and branch a page shows keeps the page's rows
@@ -3200,23 +3190,17 @@ export class WebUiModule implements Module {
     this.send(client, { type: 'history-page', corrId: req.corrId, sessionId: app.frameworkSessionId, ...readHistory(cmw, beforeIndex, limit, client.scopes) });
   }
 
-  private async loadWelcomeRecipes(): Promise<Map<string, ChildRecipeInfo | undefined>> {
-    const recipes = new Map<string, ChildRecipeInfo | undefined>();
+  private async loadWelcomeRecipes(): Promise<void> {
     const aggregator = sharedServer?.treeAggregator;
     const fleetMod = aggregator
       ? sharedServer?.app?.framework.getAllModules().find((m) => m.name === 'fleet') as FleetModule | undefined
       : undefined;
     if (aggregator && fleetMod) {
-      await Promise.all([...aggregator.getAllChildNames()].map(async (name) => {
-        recipes.set(name, await this.loadChildRecipeInfo(fleetMod, name));
-      }));
+      await Promise.all([...aggregator.getAllChildNames()].map((name) => this.loadChildRecipeInfo(fleetMod, name)));
     }
-    return recipes;
   }
 
-  private buildWelcome(
-    childRecipes: Map<string, ChildRecipeInfo | undefined>,
-  ): WelcomeMessage {
+  private buildWelcome(): WelcomeMessage {
     const app = sharedServer?.app!;
     const fw = app.framework;
     const agents = fw.getAllAgents();
@@ -3261,7 +3245,10 @@ export class WebUiModule implements Module {
       for (const name of sharedServer.treeAggregator.getAllChildNames()) {
         if (fleetMod && !fleetMod.getChildren().has(name) && !fleetMod.autoStartLaunching().has(name)) continue;
         const nodes = sharedServer.treeAggregator.getChildNodes(name);
-        const recipeInfo = childRecipes.get(name);
+        // By the path the child has now: it may have been relaunched from
+        // another recipe while this welcome waited.
+        const recipePath = fleetMod?.getChildren().get(name)?.recipePath;
+        const recipeInfo = recipePath ? sharedServer.childRecipeLoads.get(recipePath)?.info : undefined;
         childTrees.push({
           name,
           asOfTs: Date.now(),
