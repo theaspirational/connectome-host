@@ -2831,6 +2831,10 @@ export async function runTui(app: AppContext): Promise<void> {
     }
   });
 
+  /** Another client's switch cancelled the quit question, and nothing was
+   *  entered since: an answer to the question isn't a message to the agent. */
+  let quitCancelledBySwitch = false;
+
   let resolveExit: (() => void) | null = null;
   let rejectExit: ((error: unknown) => void) | null = null;
 
@@ -2847,6 +2851,7 @@ export async function runTui(app: AppContext): Promise<void> {
     addLine(`  ${running.length} child${running.length > 1 ? 'ren' : ''} still running: ${running.map(c => c.name).join(', ')}`, YELLOW);
     addLine('  Stop them before exit? [y/N/d]  — y=kill gracefully, d=detach and leave running, anything else cancels', YELLOW);
     state.pendingQuitConfirm = true;
+    quitCancelledBySwitch = false;
     updateStatus();
     return true;
   }
@@ -2885,9 +2890,6 @@ export async function runTui(app: AppContext): Promise<void> {
 
   /** Whether the session switch under way is this TUI's own, whose code follows the new framework itself. */
   let switchingHere = false;
-  /** Another client's switch cancelled the quit question, and nothing was
-   *  entered since: an answer to the question isn't a message to the agent. */
-  let quitCancelledBySwitch = false;
 
   /** Take up the session another client (the Web UI) switched to. The keys
    *  can be in a fleet or peek view then, or a quit question open, neither of

@@ -7,7 +7,7 @@ import { join } from 'node:path';
 /** src/tui.ts's colour for a line an undo or a shed took out. */
 const DIM_GRAY = '#555555';
 
-type Step = { frame: string; aborts: string[]; mountRefreshes: string[]; pushed: string[]; modulesRead: Record<string, number>; colours: Record<string, string> };
+type Step = { frame: string; aborts: string[]; mountRefreshes: string[]; pushed: string[]; restores: number; modulesRead: Record<string, number>; colours: Record<string, string> };
 
 async function play(scenario: string): Promise<Map<string, Step>> {
   const dir = realpathSync(mkdtempSync(join(tmpdir(), 'tui-turns-')));
@@ -32,8 +32,8 @@ async function play(scenario: string): Promise<Map<string, Step>> {
     expect(stdout).toContain('TUI_DONE');
     const steps = new Map<string, Step>();
     for (const [, json] of stdout.matchAll(/TUI_STEP (\{[^\n]*\})/g)) {
-      const { step, frame, aborts, mountRefreshes, pushed, modulesRead, colours } = JSON.parse(json);
-      steps.set(step, { frame, aborts, mountRefreshes, pushed, modulesRead, colours });
+      const { step, frame, aborts, mountRefreshes, pushed, restores, modulesRead, colours } = JSON.parse(json);
+      steps.set(step, { frame, aborts, mountRefreshes, pushed, restores, modulesRead, colours });
     }
     return steps;
   } finally {
@@ -175,7 +175,7 @@ describe("the TUI's status line, through runTui", () => {
 });
 
 describe('a session switch another client makes, through runTui', () => {
-  for (const scenario of ['switch-elsewhere', 'switch-elsewhere-peek', 'switch-elsewhere-quit', 'switch-elsewhere-held']) {
+  for (const scenario of ['switch-elsewhere', 'switch-elsewhere-peek', 'switch-elsewhere-quit', 'switch-elsewhere-quit-again', 'switch-elsewhere-held']) {
     test(`${scenario}: the TUI shows the new session, and the answer to a message sent there`, async () => {
       const steps = await play(scenario);
       const switched = steps.get('switched')!;
@@ -190,6 +190,9 @@ describe('a session switch another client makes, through runTui', () => {
         expect(cancelled.frame).toContain('quit cancelled: another client switched the session');
         expect(cancelled.pushed).toEqual([]);
         expect(steps.get('sent')!.pushed).toEqual(['second: yes', 'second: hello there']);
+      } else if (scenario === 'switch-elsewhere-quit-again') {
+        expect(steps.get('sent')!.frame).toContain('(quit cancelled)');
+        expect(steps.get('sent')!.pushed).toEqual(['second: hello there']);
       } else if (scenario === 'switch-elsewhere-held') {
         expect(steps.get('during the switch')!.pushed).toEqual([]);
         expect(steps.get('sent')!.pushed).toEqual(['second: typed during the switch', 'second: hello there']);
@@ -213,6 +216,7 @@ describe('a session switch another client makes, through runTui', () => {
     const switched = (await play('own-switch-once')).get('switched')!;
     expect(switched.modulesRead.second).toBe(2);
     expect(switched.mountRefreshes).toEqual([]);
+    expect(switched.restores).toBe(0);
   }, 40000);
 
   test("a fleet summary asked for in the old session isn't shown in the new one, and doesn't let a second be asked for", async () => {

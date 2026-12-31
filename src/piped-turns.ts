@@ -18,7 +18,8 @@
  * started a turn, so the wait can't tell its line's turn from another turn
  * of the primary's, such as a wake's. A batch sends no line while such a
  * turn is seen running (`running`), since it would take that turn's end for
- * its line's, and its teardown would cut the line's answer off.
+ * its line's, and its teardown would cut the line's answer off. That wait
+ * has the cap too, and past it the line goes in as the next line does.
  */
 
 import { STREAM_END_TRACES, TURN_SETTLED_TRACES, traceError } from './state/turn-trace.js';

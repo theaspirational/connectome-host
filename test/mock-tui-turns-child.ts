@@ -25,11 +25,13 @@ let ready!: () => void;
 const initialized = new Promise<void>(resolve => { ready = resolve; });
 const aborts: string[] = [];
 
+/** How often the TUI had the subagent module read its records again, as its start does. */
+let restores = 0;
 const subagents = {
   name: 'subagent',
   activeSubagents: new Map(),
   parentMap: new Map(),
-  restoreFromStore() {},
+  restoreFromStore() { restores++; },
   peek: async () => [],
   onPeekStream: () => () => {},
   isSubagentAgent: (agentName: string) => agentName === 'spawn-1',
@@ -83,8 +85,8 @@ const contextManager = () => (scenario.startsWith('undone')
 
 /** The root agent's name; in `imported-name` the recipe gives none and the host took it from an import. */
 const rootName = scenario === 'imported-name' ? 'Hal' : 'agent';
-const modulesOf = (): object[] => (['compression-hold', 'switch-elsewhere-peek', 'switch-elsewhere-quit', 'switch-elsewhere-summary'].includes(scenario) ? [fleet]
-  : ['subagents', 'subagent-exhausted', 'numbered-fork-failed', 'numbered-fork-exhausted', 'numbered-fork-failed-then-exhausted', 'numbered-fork-failed-then-started', 'fork-figures', 'fork-figures-reversed', 'fleet-parents'].includes(scenario) ? [subagents] : []);
+const modulesOf = (): object[] => (['compression-hold', 'switch-elsewhere-peek', 'switch-elsewhere-quit', 'switch-elsewhere-quit-again', 'switch-elsewhere-summary'].includes(scenario) ? [fleet]
+  : ['own-switch-once', 'subagents', 'subagent-exhausted', 'numbered-fork-failed', 'numbered-fork-exhausted', 'numbered-fork-failed-then-exhausted', 'numbered-fork-failed-then-started', 'fork-figures', 'fork-figures-reversed', 'fleet-parents'].includes(scenario) ? [subagents] : []);
 /** How often each framework's module list was read, by name: twice each time the TUI takes one up. */
 const modulesRead: Record<string, number> = {};
 
@@ -248,7 +250,7 @@ async function until(done: () => boolean | Promise<boolean>, what: string): Prom
 }
 
 async function step(name: string): Promise<void> {
-  process.stdout.write(`TUI_STEP ${JSON.stringify({ step: name, frame: await frame(), aborts: [...aborts], mountRefreshes: [...mountRefreshes], pushed: [...pushed], modulesRead: { ...modulesRead }, colours: colours() })}\n`);
+  process.stdout.write(`TUI_STEP ${JSON.stringify({ step: name, frame: await frame(), aborts: [...aborts], mountRefreshes: [...mountRefreshes], pushed: [...pushed], restores, modulesRead: { ...modulesRead }, colours: colours() })}\n`);
 }
 
 /** The words whose colour a step reports, each where it is first drawn. */
@@ -487,10 +489,10 @@ async function play(): Promise<void> {
       await switchElsewhere();
       await step('peeking');
       await pressed(() => mockInput.pressEscape(), 'Escape');
-    } else if (scenario === 'switch-elsewhere-quit') {
+    } else if (scenario.startsWith('switch-elsewhere-quit')) {
       await pressed(() => mockInput.pressKey('c', { ctrl: true }), 'Ctrl+C');
       await until(async () => (await frame()).includes('Stop them before exit?'), 'the quit question');
-      await mockInput.typeText('yes');
+      if (scenario === 'switch-elsewhere-quit') await mockInput.typeText('yes');
       await switchElsewhere();
     } else if (scenario === 'switch-elsewhere-held') {
       let stopped!: () => void;
@@ -508,6 +510,10 @@ async function play(): Promise<void> {
     if (scenario === 'switch-elsewhere-quit') {
       await pressed(() => mockInput.pressEnter(), 'Enter');
       await step('answered the cancelled question');
+    }
+    if (scenario === 'switch-elsewhere-quit-again') {
+      await pressed(() => mockInput.pressKey('c', { ctrl: true }), 'Ctrl+C');
+      await command('no');
     }
     if (scenario === 'switch-elsewhere-quit' || scenario === 'switch-elsewhere-held') await pressed(() => mockInput.pressEnter(), 'Enter');
     await command('hello there');

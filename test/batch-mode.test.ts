@@ -116,7 +116,7 @@ export function register(api, config) {
 }
 `;
 
-function setup(webui: boolean, holdFirstStop = false, mock?: Record<string, unknown>): { dir: string; recipePath: string } {
+function setup(webui: boolean, holdFirstStop = false, mock?: Record<string, unknown>, wake: object | false = false): { dir: string; recipePath: string } {
   const dir = mkdtempSync(join(tmpdir(), 'chost-batch-'));
   tmpDirs.push(dir);
   const serverPath = join(dir, 'fake-mcpl.mjs');
@@ -126,7 +126,7 @@ function setup(webui: boolean, holdFirstStop = false, mock?: Record<string, unkn
     name: 'Batch Test',
     agent: { name: 'agent', provider: 'mock', systemPrompt: 'batch test', ...(mock ? { mock } : {}) },
     modules: {
-      subagents: false, lessons: false, retrieval: false, wake: false, workspace: false,
+      subagents: false, lessons: false, retrieval: false, wake, workspace: false,
       ...(webui ? { webui: { host: '127.0.0.1', port: 0 } } : {}),
     },
     mcpServers: { fake: { command: process.execPath, args: [serverPath] } },
@@ -245,6 +245,7 @@ describe('batch mode end to end', () => {
     expect(exitCode).toBe(0);
     const out = run.out();
     expect(out).toContain('Session switched.');
+    expect(out).not.toContain('by another client');
     const second = out.slice(out.indexOf('> second line'), out.indexOf('Done.'));
     expect(second).toContain('[Echo]');
   }, 260_000);
@@ -310,8 +311,9 @@ describe('batch mode end to end', () => {
   async function besideThePage(
     replies: string[],
     run: (host: { dir: string; out: () => string; page: (message: Record<string, unknown>) => void; welcomes: () => number; end: (input: string) => void }) => Promise<void>,
+    wake: object | false = false,
   ): Promise<string> {
-    const { dir, recipePath } = setup(true, true, { responseQueue: replies, streamChunkSize: 5, streamChunkDelayMs: 100 });
+    const { dir, recipePath } = setup(true, true, { responseQueue: replies, streamChunkSize: 5, streamChunkDelayMs: 100 }, wake);
     const child = spawn(process.execPath, [INDEX_PATH, recipePath], {
       cwd: dir, env: { ...process.env, DATA_DIR: join(dir, 'data') }, stdio: ['pipe', 'pipe', 'pipe'],
     });
@@ -370,17 +372,17 @@ describe('batch mode end to end', () => {
     expect(out.slice(out.indexOf(SWITCHED))).toContain(BATCH);
   }, 120_000);
 
-  test('a switch the webui asked for cuts a line\'s turn off: the batch\'s own switch after it isn\'t refused, and its next line goes to the session that opens', async () => {
+  for (const gated of [false, true]) test(`a switch the webui asked for ${gated ? 'comes while a line waits for a turn that hasn\'t started' : 'cuts a line\'s turn off'}: the batch\'s own switch after it isn\'t refused, and its next line goes to the session that opens`, async () => {
     let sessions = '';
-    const out = await besideThePage(['x'.repeat(2_000), BATCH], async ({ dir, out, page, end }) => {
+    const out = await besideThePage(gated ? [BATCH] : ['x'.repeat(2_000), BATCH], async ({ dir, out, page, end }) => {
       end('cut off\n/session new private\nfor private only\n/session\n');
-      await waitFor(() => out().includes('xxxxx'), 30_000, 'the first line\'s answer to stream');
+      await waitFor(() => out().includes(gated ? '> cut off' : 'xxxxx'), 30_000, 'the first line');
       page(SWITCH);
       await waitFor(() => existsSync(join(dir, 'stopping-1')), 30_000, 'the switch\'s stop of the first framework');
       writeFileSync(join(dir, 'stop-go'), '');
       await waitFor(() => out().includes('Done.'), EXIT_WELL_INSIDE_TURN_CAP_MS, 'the batch\'s end');
       sessions = readFileSync(findFile(join(dir, 'data'), 'sessions.json')!, 'utf-8');
-    });
+    }, gated ? { policies: [{ name: 'gated', match: { filter: { type: 'text', pattern: 'cut off' } }, behavior: 'skip' }] } : false);
     const own = out.slice(out.indexOf('> /session new private'));
     expect(own).not.toContain('refused');
     expect(own.indexOf(SWITCHED)).toBeLessThan(own.indexOf('Session switched.\n'));
