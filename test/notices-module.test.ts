@@ -648,7 +648,7 @@ describe('reactive replies', () => {
     }
   });
 
-  test('a recovery line that fails for a channel whose last repeat went out is not sent a second time', async () => {
+  test('a recovery line that fails with no reason, for a channel whose only notice went out, is not sent a second time', async () => {
     const h = await started({}, { refusal: () => ({ error: 'timed out' }) });
     h.alert('quota-spent', 'spent', { until: 60_000 });
     await h.incoming('zulip:dev');
@@ -760,6 +760,32 @@ describe('reactive replies', () => {
       expect(h.posts.map((p) => p.text).slice(before)).toEqual([replyClearText('clerk')]);
     });
   }
+
+  test('a recovery line that fails late, once a later outage left the channel another, does not take that one along', async () => {
+    const h = await started({ renotifyMs: 1000 }, { refusal: () => ({ error: 'timed out' }) });
+    const toldThenFailedRepeat = async (start: number) => {
+      h.setTime(start);
+      h.broken.clear();
+      h.alert('quota-spent', 'spent', { until: start + 500 });
+      await h.incoming('zulip:dev');
+      h.setTime(start + 1100);
+      h.broken.add('zulip');
+      await h.incoming('zulip:dev');
+    };
+    await toldThenFailedRepeat(0);
+    const release = h.hold('zulip:dev');
+    h.alert('quota-spent-clear', 'ok');
+    await h.settle();
+    expect(h.module.postsUnderWay()).toBe(1);
+    await toldThenFailedRepeat(2000);
+    h.broken.clear();
+    h.alert('quota-spent-clear', 'ok');
+    await h.settle();
+    expect(h.posts.length).toBe(2);
+    release();
+    await h.settle();
+    expect(h.posts.map((p) => p.text).slice(2)).toEqual([replyClearText('clerk')]);
+  });
 
   // `credential-unsaved` keeps one episode open throughout.
   for (const end of ['cleared', 'gave way to a status kind while its repeat was landing'] as const) {

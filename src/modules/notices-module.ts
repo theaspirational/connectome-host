@@ -748,7 +748,8 @@ export class NoticesModule implements Module {
         if (this.lastLines.get(ch) !== line || line.tried === this.reconnectEpoch) continue;
         line.tried = this.reconnectEpoch;
         const r = await this.post(ch, line.text, undefined, { track: true });
-        if (!r.unsent) this.lastLines.delete(ch);
+        // A later outage may have left the channel another line by now.
+        if (!r.unsent && this.lastLines.get(ch) === line) this.lastLines.delete(ch);
       }
     });
   }
