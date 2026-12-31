@@ -1308,8 +1308,9 @@ Agents that start in the same folder still share:
   children's default `./data/<name>`.
 
 To keep these files apart, start each agent from a folder of its own, as
-`bun /path/to/connectome-host/src/index.ts <recipe>`. Ports and logins still
-need care there:
+`bun /path/to/connectome-host/src/index.ts <recipe>`. A relative `DATA_DIR`, and
+the default, follow that folder: for an agent you already run, give its present
+data directory's absolute path. Ports and logins still need care there:
 
 - **Web UIs** on one address need a port each.
 - **A Claude login** with a refresh token (`ANTHROPIC_OAUTH_CREDENTIALS_FILE`):

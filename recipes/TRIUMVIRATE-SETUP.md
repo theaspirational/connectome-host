@@ -506,7 +506,7 @@ Data sources for the miner (Zulip, Notion, GitLab) are configured in `recipes/kn
 
 ### Running only part of the trio
 
-Edit `recipes/triumvirate.json`. Set `"autoStart": false` on any child you want to keep dormant. You can still launch it on demand via `fleet--launch` from the conductor — the recipe is in the allowlist implicitly because it's listed under `children`. Such a launch doesn't apply the entry's `dataDir` or `env`, so if you changed or added either, leave that child on auto-start.
+Edit `recipes/triumvirate.json`. Set `"autoStart": false` on any child you want to keep dormant. You can still launch it on demand via `fleet--launch` from the conductor — the recipe is in the allowlist implicitly because it's listed under `children`. Such a launch doesn't apply the entry's `dataDir`, `env`, `subscription` or `autoRestart`; unless the call gives a `subscription` with `inference:speech`, `fleet--relay` can't pass on that child's replies. If any of these matters, leave that child on auto-start.
 
 ### Adding a fourth (or fifth) specialist
 
