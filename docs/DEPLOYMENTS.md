@@ -260,14 +260,16 @@ under the working directory):
   under the parent's working directory). The parent opens that file when it
   spawns the child.
 - `readline-error.log`, `tui-error.log` and `startup.log` roll over to
-  `<name>.1` past 64 MiB, as `headless.log` does, with one generation kept. The
-  first two do so at a start and while the host runs. `startup.log` does so only
-  when the parent launches the child, since a running child keeps the file it
-  was given: until its next launch, a child's `startup.log` can pass 64 MiB.
-  The new file has the old one's mode and group, and where the log is a link, its
-  target is what moves. Don't let `logrotate` move these either: the TUI and
-  readline mode notice a file moved from under them only once it reaches 64 MiB,
-  and a running child never does. Its `copytruncate` works.
+  `<name>.1` past 64 MiB, with one generation kept. The first two do so at a
+  start and while the host runs, `startup.log` only when the parent launches the
+  child: until its next launch, a child's `startup.log` can pass 64 MiB. The host
+  copies the log to `<name>.1`, which only the host's user can read, and then
+  empties it. So the log stays the same file, with its owner, permissions and
+  links, and the copy needs as much free disk as the log holds. If it fails, the
+  log keeps its lines, says why, and is tried again after another MiB
+  (`startup.log` at the next launch). Don't let `logrotate` move these logs: the
+  host and a running child would go on writing to the moved file. Its
+  `copytruncate` works.
 - **Inference failures** (agent-framework). When a turn's inference fails after
   its retries, the framework does three things. It prints
   `[inference-failed] agent=… consecutive=N type=… status=… code=…: <reason>`

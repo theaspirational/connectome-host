@@ -38,7 +38,6 @@ import { fileURLToPath } from 'node:url';
 import { createHash } from 'node:crypto';
 import { applyAgentOverlay, loadMcplServers, mergeRecipeServers } from './mcpl-config.js';
 import { CALL_LOG_READ_BUDGET, readLinesFromEnd } from './call-log-tail.js';
-import { logTarget } from './log-rollover.js';
 import { SESSION_MARKER, ROLLOVER_NOTICE, reopenedLive } from './session-marker.js';
 import { LINE_STAMP } from './headless-stamp.js';
 
@@ -896,7 +895,7 @@ export function gatherBugReportFacts(opts: GatherOptions): BugReportFacts {
     // back to that file's own marker, so they are read too, within the same
     // window, or the report would say little of a run that just rolled over.
     if (read && rolledOverLive(session)) {
-      const earlier = tailLines(`${logTarget(join(opts.dataDir, errorLogName))}.1`, Math.max(0, LOG_WINDOW - Buffer.byteLength(session)));
+      const earlier = tailLines(join(opts.dataDir, `${errorLogName}.1`), Math.max(0, LOG_WINDOW - Buffer.byteLength(session)));
       if (earlier?.readable) {
         session = `${currentSession(earlier.lines.join('\n'))}\n${session}`;
         log = `${errorLogName}.1 + ${errorLogName}`;
@@ -910,7 +909,7 @@ export function gatherBugReportFacts(opts: GatherOptions): BugReportFacts {
         // part after the rollover alone, and says it is cut (R4-5).
         truncated = true;
       }
-    } else if (read && reopenedLive(session)) {
+    } else if (errorLogName === 'headless.log' && read && reopenedLive(session)) {
       // The session opened after a reopen with no rollover: the run's earlier
       // lines were in a file something else moved, or went to stderr. This
       // file holds the part after the reopen alone, and the report says so (R5-4).

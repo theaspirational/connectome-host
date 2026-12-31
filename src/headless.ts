@@ -32,12 +32,11 @@
 
 // Keep this module's imports light: the headless tests start a host per test, many at once.
 import { createServer, type Socket, type Server } from 'node:net';
-import { createWriteStream, mkdirSync, existsSync, unlinkSync, writeFileSync, statSync, fstatSync, openSync, type WriteStream } from 'node:fs';
+import { createWriteStream, mkdirSync, existsSync, unlinkSync, writeFileSync, renameSync, statSync, fstatSync, openSync, type WriteStream } from 'node:fs';
 import { takeBootConsole } from './headless-boot-console.js';
 import { HOLD_MS, LineStamper, stampHeadlessOutput, stampedWrite, toBytes } from './headless-stamp.js';
 import { watchConsole } from './headless-console.js';
 import { sessionMarker, rolloverNotice } from './session-marker.js';
-import { LOG_MAX_BYTES, rollOverIfLarge } from './log-rollover.js';
 import { stopFramework } from './stop-framework.js';
 import { stopBeacon } from './beacon.js';
 import { join, resolve } from 'node:path';
@@ -107,7 +106,24 @@ let releaseHeldLog: (() => void) | null = null;
 /** headless.log is rolled over to headless.log.1 past this, at a start and
  *  live: nothing else rotates it, and /bug reads the last 4 MiB of it and,
  *  after a live rollover, of headless.log.1. */
-export const HEADLESS_LOG_MAX_BYTES = LOG_MAX_BYTES;
+export const HEADLESS_LOG_MAX_BYTES = 64 * 1024 * 1024;
+
+/** Move a headless.log at or past the cap aside as headless.log.1 (replacing
+ *  the one before), so the file the stream opens starts near empty. ENOENT
+ *  means the file is already gone (an operator deleted it while the host
+ *  ran): nothing to move, and the caller opens a fresh one. Any other error
+ *  is returned for the caller to say once and back off from. */
+function rollOverIfLarge(logPath: string, size?: number): 'moved' | 'gone' | 'below' | Error {
+  try {
+    const bytes = size ?? statSync(logPath).size;
+    if (bytes < HEADLESS_LOG_MAX_BYTES) return 'below';
+    renameSync(logPath, `${logPath}.1`);
+    return 'moved';
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === 'ENOENT') return size === undefined ? 'below' : 'gone';
+    return err instanceof Error ? err : new Error(String(err));
+  }
+}
 
 /** Streams a live rollover retired, each settled when closed or failed:
  *  endHeadlessLog waits for them too, since process.exit would drop the

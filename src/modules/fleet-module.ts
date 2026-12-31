@@ -34,7 +34,7 @@ import type { FleetChildWire } from '../web/protocol.js';
 import { INSTALL_ROOT_ENV, isChildEntry, readRecord, writeJsonAtomic, type ChildrenFile } from '../update/contract.js';
 import { PRIVATE_DIR_MODE } from '../update/data-swap.js';
 import { FLEET_BEGIN_ENV, FLEET_CHILD_ENV } from '../fleet-begin.js';
-import { rollOverAtOpen } from '../log-rollover.js';
+import { rollOverIfLarge } from '../log-rollover.js';
 import { IDLE_STOP_ENV } from '../idle-stop.js';
 import { socketRefusesConnection } from './fleet-socket-probe.js';
 
@@ -2868,9 +2868,6 @@ type StartupLog = (
  * would otherwise stop the host's event loop at the open.
  */
 function openStartupLog(path: string, header: string): { fd: number | null; log: StartupLog } {
-  // Only here, before the open: a running child writes through the descriptor
-  // it inherited, which would follow the file to its new name.
-  const rolledOver = rollOverAtOpen(path).said;
   let fd: number;
   try {
     fd = openSync(path, constants.O_WRONLY | constants.O_APPEND | constants.O_CREAT | constants.O_NONBLOCK, 0o666);
@@ -2882,6 +2879,8 @@ function openStartupLog(path: string, header: string): { fd: number | null; log:
   let step = 'checked';
   try {
     if (fstatSync(fd).isFile()) {
+      // Only at a launch, not while the child runs.
+      const rolledOver = rollOverIfLarge(path, fd)?.said ?? '';
       step = 'written to';
       // writeFileSync writes the whole header or throws: a short write, as on
       // a nearly full disk, is followed by one that fails (EFBIG under a

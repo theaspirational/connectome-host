@@ -302,17 +302,19 @@ describe('a failed launch quotes the child\'s own output', () => {
     expect(result.error).not.toContain('a line the child never wrote');
   });
 
-  test('a startup.log past the cap is moved to startup.log.1 at the next launch, whose output is quoted from the new file', async () => {
+  test('a startup.log past the cap is rolled over at the next launch, whose output is quoted from the emptied file', async () => {
     const { launch, log } = setup();
     await launch({ stderr: 'FIRST_LAUNCH\n', crashBeforeSocket: true });
     truncateSync(log, LOG_MAX_BYTES);
-    chmodSync(log, 0o600);
+    chmodSync(log, 0o640);
+    const before = statSync(log);
     const result = await launch({ stderr: 'SECOND_LAUNCH\n', crashBeforeSocket: true });
     expect(result.error).toEndWith(`\nThe child's output during this launch, from ${log}:\n${quoted(['SECOND_LAUNCH'])}`);
     expect(statSync(`${log}.1`).size).toBe(LOG_MAX_BYTES);
-    expect(statSync(log).mode & 0o777).toBe(0o600);
+    const after = statSync(log);
+    expect([after.ino, after.mode]).toEqual([before.ino, before.mode]);
     expect(readFileSync(log, 'utf8')).toMatch(new RegExp(
-      `^\\n--- launch .* ---\\nstartup\\.log was over ${LOG_MAX_BYTES} bytes and was moved to startup\\.log\\.1\\nSECOND_LAUNCH\\n$`));
+      `^\\n--- launch .* ---\\nstartup\\.log rolled over at ${LOG_MAX_BYTES} bytes; the lines before this are in startup\\.log\\.1\\nSECOND_LAUNCH\\n$`));
     await launch({ stderr: 'THIRD_LAUNCH\n', crashBeforeSocket: true });
     expect(readFileSync(log, 'utf8')).toMatch(/SECOND_LAUNCH\n\n--- launch .* ---\nTHIRD_LAUNCH\n$/);
   });
@@ -327,20 +329,6 @@ describe('a failed launch quotes the child\'s own output', () => {
     expect(result.error).toEndWith(`\nThe child's output during this launch, from ${log}:\n${quoted(['LINKED_MARKER'])}`);
     expect(readFileSync(target, 'utf8')).toContain('--- launch ');
     expect(lstatSync(log).isSymbolicLink()).toBe(true);
-  });
-
-  test('a link at startup.log stays when its target is past the cap, and the target is moved beside itself', async () => {
-    const { dataDir, launch, log } = setup();
-    mkdirSync(dataDir, { recursive: true });
-    const target = join(realpathSync(join(dataDir, '..')), 'linked.log');
-    writeFileSync(target, '');
-    truncateSync(target, LOG_MAX_BYTES);
-    symlinkSync(target, log);
-    const result = await launch({ stderr: 'LINKED_MARKER\n', crashBeforeSocket: true });
-    expect(result.error).toEndWith(`\nThe child's output during this launch, from ${log}:\n${quoted(['LINKED_MARKER'])}`);
-    expect(lstatSync(log).isSymbolicLink()).toBe(true);
-    expect(statSync(`${target}.1`).size).toBe(LOG_MAX_BYTES);
-    expect(readFileSync(target, 'utf8')).toContain(`linked.log was over ${LOG_MAX_BYTES} bytes and was moved to linked.log.1\n`);
   });
 
   test('a child stopped for a ready timeout has what it wrote quoted', async () => {
