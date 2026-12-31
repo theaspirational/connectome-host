@@ -99,13 +99,14 @@ export class ChannelModeModule implements Module {
         name: 'set_channel_mode',
         description:
           'Set how a channel gets your attention, in one step. ' +
-          '`mode: "debounced"` = wake on EVERY message but batched: it opens ' +
-          'to the channel, adds a gate rule that debounces its ambient traffic ' +
-          '(one wake after the burst settles), and pins the channel so it is never ' +
-          'auto-closed for being chatty. `mode: "mentions"` reverts to ' +
-          'direct-address-only: it removes that gate rule, closes, and restores ' +
+          '`mode: "debounced"` opens the channel, adds a gate rule that debounces ' +
+          'its ambient traffic (one wake after the burst settles), and pins the ' +
+          'channel so it is never auto-closed for being chatty. `mode: "mentions"` ' +
+          'reverts that: it removes the gate rule, closes the channel, and restores ' +
           'the default auto-close limit. The open, the rule\'s source and the close use ' +
-          'the MCPL server named by the channel id\'s prefix. `debounceMs` (100–300000, default ' +
+          'the MCPL server named by the channel id\'s prefix. Messages that address you ' +
+          'reach you in either mode; whether opening brings the channel\'s other messages, ' +
+          'and closing stops them, depends on that server. `debounceMs` (100–300000, default ' +
           `${this.defaultDebounceMs}) sets the quiet window for debounced mode.`,
         inputSchema: {
           type: 'object',
@@ -155,7 +156,7 @@ export class ChannelModeModule implements Module {
     }
     if (!modeOk) {
       problems.push(
-        `mode must be "debounced" (wake on every message, batched) or "mentions" (wake only when addressed)` +
+        `mode must be "debounced" (open, with wakes for its ambient traffic batched) or "mentions" (closed, without that batching)` +
         (mode === undefined ? ', and none was given' : `, not ${shown(mode)}`),
       );
     }

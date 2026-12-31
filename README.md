@@ -894,8 +894,9 @@ unknown-key warning, like those at the other levels.
   start a turn; agents edit their own rules. `subscriptionGc` (on) closes
   channels that flood context, on one server (`discord` unless its `serverId`
   names another), and says so where the host has no such server;
-  `channelMode` (on) switches a channel between mentions-only and debounced
-  ambient. See
+  `channelMode` (on) switches a channel between closed and open with debounced
+  ambient. Both limit what reaches the agent only where the server's delivery
+  follows open and close, as discord-mcpl's does and slack-mcpl's doesn't. See
   [`docs/ATTENTION-AND-GATING.md`](docs/ATTENTION-AND-GATING.md)
 - **Workspace** (`modules.workspace`, on) — mounted directories backed by
   Chronicle: the agent's durable, verbatim notes. Default mounts `input`

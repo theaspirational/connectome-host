@@ -61,7 +61,7 @@ describe('channel-mode', () => {
     const r = await m.handleToolCall(call('set_channel_mode', { mode: 'loud' }));
     expect(r.error).toStartWith('Nothing changed: channelId is missing');
     expect(r.error).toContain('discord:<guildId>:<channelId>');
-    expect(r.error).toContain('mode must be "debounced" (wake on every message, batched) or "mentions"');
+    expect(r.error).toContain('mode must be "debounced" (open, with wakes for its ambient traffic batched) or "mentions" (closed, without that batching)');
     expect(r.error).toContain('not "loud"');
     expect(steps).toEqual([]);
   });

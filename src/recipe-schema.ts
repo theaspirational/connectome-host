@@ -2337,24 +2337,27 @@ const modulesShape = {
   ttsRelay: z.union([z.literal(false, takes('false or an object ({ url, token, ... })')), ttsRelay],
     takes('false or an object ({ url, token, ... })')).optional(),
   /**
-   * Auto-unsubscribe noisy ambient channels. On by default. Per subscribed
-   * channel, the host counts ambient characters since the agent's last
-   * activation. A mention, a DM and an event tagged `chat:addressed` aren't
-   * ambient. When a channel crosses its limit before the next
-   * activation, it's auto-unsubscribed (delivery stops, and the surface starts
-   * tracking what's then missed). A channel the agent opened itself stays open
-   * unless a limit is configured for it, and a tuned-out channel is left alone.
-   * Counters reset on every activation — the agent sees all subscribed channels
-   * in context, compressed if large — and persist across restarts. The agent
-   * can override the per-channel limit at runtime via `agent_settings` (field
-   * `channel_idle_limits`).
+   * Auto-close noisy ambient channels. On by default. Per channel, the host
+   * counts ambient characters since the agent's last activation. A mention, a
+   * DM and an event tagged `chat:addressed` aren't ambient. When a channel
+   * crosses its limit before the next activation, the host closes it. What a
+   * close stops is up to the channel's server (see `serverId`). A channel the
+   * agent opened itself stays open unless a limit is configured for it, and a
+   * tuned-out channel is left alone. Counters reset on every activation — the
+   * agent sees all open channels in context, compressed if large — and
+   * persist across restarts. The agent can override the per-channel limit at
+   * runtime via `agent_settings` (field `channel_idle_limits`).
    *
    * `false` disables entirely. `defaultLimitChars` sets the global default
    * (20000 if omitted). `serverId` names the one MCPL server that the module
    * watches (default `discord`). The module counts that server's ambient
-   * traffic and closes its channels. Use the server's id from `mcpServers` or
-   * `mcpl-servers.json`. A host can lack the server of that id. Then the module
-   * closes nothing, and the host says so in three places. If `serverId` names
+   * traffic and closes its channels. That limits what reaches the agent only
+   * where the server's delivery follows open and close, as discord-mcpl's does.
+   * slack-mcpl keeps its own subscriptions, so a closed conversation's ordinary
+   * messages keep arriving while it is subscribed. Use the server's id from
+   * `mcpServers` or `mcpl-servers.json`. A host can lack the server of that id.
+   * Then the module closes nothing, and the host says so in three places. If
+   * `serverId` names
    * the missing id, the host says so at start. The host writes a line at the
    * first ambient event with text from each other server. And `agent_settings`
    * carries `channel_idle_warning` on a host with any MCPL server. With
@@ -2364,14 +2367,18 @@ const modulesShape = {
   subscriptionGc: either(subscriptionGc, 'true, false or an object').optional(),
   /**
    * One-step channel attention modes (the `set_channel_mode` tool): flip a
-   * channel between mentions-only and every-message-debounced. Debounced mode
-   * bundles subscribe + a per-channel ambient debounce gate rule + pinning
-   * subscription-gc off (a host with `subscriptionGc: false` has nothing to
-   * pin, and skips that step); mentions mode reverses all three. On by default
-   * when the gate (`wake`) is enabled — it only ADDS a tool, inert until called.
+   * channel between closed and open with its ambient wakes debounced. Debounced
+   * mode bundles opening the channel, a per-channel ambient debounce gate rule
+   * and pinning subscription-gc off (a host with `subscriptionGc: false` has
+   * nothing to pin, and skips that step); mentions mode reverses all three. On
+   * by default when the gate (`wake`) is enabled — it only ADDS a tool, inert
+   * until called.
    * `false` disables. Each call's MCPL server is the prefix of its channel
    * id (`zulip:backend` → `zulip`), which must name a server this host knows;
-   * an id without one, or with a `*` in it, is refused. `serverId` is
+   * an id without one, or with a `*` in it, is refused. The modes change which
+   * messages reach the agent only where that server's delivery follows open and
+   * close, as discord-mcpl's does; slack-mcpl's own subscriptions decide it
+   * there, and neither mode changes them. `serverId` is
    * deprecated and ignored (a startup line says so); it used to name the one
    * server for every call.
    * `toolPrefix` is deprecated and read by nothing.

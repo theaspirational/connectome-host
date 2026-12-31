@@ -368,7 +368,8 @@ export class SubscriptionGcModule implements Module {
                   text:
                     `[subscription-gc] Auto-closed channel ${channelId} on server ${this.serverId}: it emitted ` +
                     `over ${limit} characters of ambient traffic since your last activation without ` +
-                    `engagement. Direct addresses there still reach you. Reopen with channel_open, ` +
+                    `engagement. Messages there that address you still reach you; what else stops reaching you ` +
+                    `depends on its server. Reopen with channel_open, ` +
                     `or raise/disable its limit via agent_settings (field channel_idle_limits); reach it with ` +
                     `${settingsRoute('agent_settings')}.`,
                 },

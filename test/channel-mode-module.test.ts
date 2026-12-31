@@ -467,4 +467,14 @@ describe('channel-mode with real framework parts', () => {
     expect(schema.properties.channelId!.description).toContain('an id containing *, which the gate would read as a wildcard');
     expect(tool.description).toContain("the MCPL server named by the channel id's prefix");
   });
+
+  test('tool text leaves what opening and closing deliver to the server (#285)', () => {
+    const { description } = new ChannelModeModule().getTools()[0]!;
+    expect(description).toContain(
+      "Messages that address you reach you in either mode; whether opening brings the channel's other messages, " +
+      'and closing stops them, depends on that server.',
+    );
+    expect(description).not.toContain('direct-address-only');
+    expect(description).not.toContain('EVERY message');
+  });
 });

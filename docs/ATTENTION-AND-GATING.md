@@ -20,10 +20,13 @@ you *see* it. Events that reach you enter your context regardless; the gate only
 decides whether to spend a turn on them right now. So "defer" means "I'll see it
 as context next time I'm up," not "it's gone."
 
-Two honest limits on "you see it anyway": ambient chatter only reaches you from
-channels you have **open** (subscribed) — a closed channel delivers only what's
-addressed to you; and if you have a subconscious, `tune_out` hands a channel's
-traffic to it instead of your context until the tune-out ends.
+Two honest limits on "you see it anyway": which ambient chatter reaches you is up
+to each channel's MCPL server. discord-mcpl sends it only from channels you have
+**open**, and a closed channel delivers only what's addressed to you. slack-mcpl
+sends it from the conversations it is subscribed to, open or closed
+(`subscribe_channel` / `unsubscribe_channel`). And if you have a subconscious,
+`tune_out` hands a channel's traffic to it instead of your context until the
+tune-out ends.
 
 ## Behaviors
 
@@ -152,7 +155,8 @@ It's an ordered list — **first match wins** — plus a `default`:
 **Match fields** (all AND together; omitted fields match anything):
 - `scope` — exact event types, such as `mcpl:channel-incoming` (messages in open
   channels), `mcpl:push-event` (pushed events: heartbeat ticks, addressed
-  messages from closed channels, and a channel's reactions, edits, deletes,
+  messages from closed channels, on slack-mcpl also a closed but subscribed
+  conversation's ambient messages, and a channel's reactions, edits, deletes,
   voice reports and catch-ups), and `workspace:created`, `workspace:modified`
   and `workspace:deleted`
 - `source` — the event's server id: the MCPL server's name in your recipe
@@ -239,14 +243,18 @@ action.
   delivered first) and says whether anything was removed.
 - **`channel-mode--set_channel_mode`** `{ channelId, mode, debounceMs? }` — present
   by default whenever the gate is on. One step flips a channel between
-  `"mentions"` (closed; only addressed messages reach you) and `"debounced"`
-  (opens the channel, prepends a rule debouncing its `chat:ambient` traffic —
-  default 180000 ms — and pins the channel so it isn't auto-closed for being
-  chatty; with `modules.subscriptionGc: false` nothing auto-closes, and it
-  skips the pin). Pass the channel's registered id exactly, as `channel_list`
-  shows it and its channel messages carry it, `<serverId>:<channel>`: for example
-  `zulip:backend`, `slack:C0123ABCD` or `discord:<guildId>:<channelId>`. (A
-  push event's `channelId` can be the server's raw id, not the registered one.)
+  `"mentions"` (closes the channel and removes the rule and the pin) and
+  `"debounced"` (opens the channel, prepends a rule debouncing its
+  `chat:ambient` traffic — default 180000 ms — and pins the channel so it isn't
+  auto-closed for being chatty; with `modules.subscriptionGc: false` nothing
+  auto-closes, and it skips the pin). Messages that address you reach you in
+  either mode. The rest follow the mode only where the server's delivery follows
+  open and close, as discord-mcpl's does. On slack-mcpl they follow its own
+  subscription, which neither mode changes. Pass the channel's registered id
+  exactly, as `channel_list` shows it and its channel messages carry it,
+  `<serverId>:<channel>`: for example `zulip:backend`, `slack:C0123ABCD` or
+  `discord:<guildId>:<channelId>`. (A push event's `channelId` can be the
+  server's raw id, not the registered one.)
   The prefix before the first `:` is the MCPL server for that call: it opens and
   closes the channel there, and the rule matches only that server's events
   (`source: <serverId>`). The prefix must name a server this host knows,
@@ -265,7 +273,8 @@ action.
   agent-framework recorded an open or close it couldn't finish (as on a
   disconnected server), the result says it is recorded, not that nothing
   changed. Subscription
-  GC still watches only `modules.subscriptionGc.serverId` (default `discord`);
+  GC still watches only `modules.subscriptionGc.serverId` (default `discord`),
+  and its closes limit what reaches you only on such a server too;
   if you rename a server, change that field too. A host can lack the server
   of that id. Then GC closes nothing, and the host writes an `[agent-settings]`
   line to say so. If the recipe names the missing id, the host writes the line

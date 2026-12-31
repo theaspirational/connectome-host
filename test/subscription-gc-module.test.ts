@@ -776,7 +776,10 @@ describe('a close that changes nothing says nothing', () => {
     expect(receipts[0].data).toMatchObject({ channelId: 'zulip:backend', serverId: 'zulip' });
     expect(receipts[0].message).toStartWith('subscription-gc auto-closed channel zulip:backend on server zulip (');
     const notice = r.addMessages?.[0]?.content[0];
-    expect(notice?.type === 'text' ? notice.text : '').toStartWith('[subscription-gc] Auto-closed channel zulip:backend on server zulip: ');
+    const text = notice?.type === 'text' ? notice.text : '';
+    expect(text).toStartWith('[subscription-gc] Auto-closed channel zulip:backend on server zulip: ');
+    // What a close stops is its server's to say (#285).
+    expect(text).toContain('Messages there that address you still reach you; what else stops reaching you depends on its server.');
     await m.stop();
   });
 });
