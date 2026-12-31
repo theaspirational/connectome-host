@@ -50,8 +50,8 @@ export function listenPrivately(
 
   const place = async (bound: string): Promise<void> => {
     try {
-      // Some filesystems, virtiofs by report, refuse chmod on a socket. The mode it was made with (0777 less
-      // the umask) then stands, also once it is linked outside the private directory.
+      // Some filesystems, virtiofs by report, refuse chmod on a socket. It then keeps the mode it was made with,
+      // and is placed only if that lets this host's user, and nobody else, write to it, which connecting takes.
       let refused: string | null = null;
       try {
         chmodSync(bound, 0o600);
@@ -62,9 +62,10 @@ export function listenPrivately(
       }
       const made = lstatSync(bound, { bigint: true });
       const mode = (Number(made.mode) & 0o777).toString(8).padStart(4, '0');
-      if (refused !== null && (made.mode & 0o022n) !== 0n) {
-        unavailable(`the filesystem doesn't support chmod on a socket (${refused}), and the mode it was made with, ` +
-          `${mode}, lets its group or others connect; start the host with umask 022 or stricter`);
+      if (refused !== null && ((made.mode & 0o222n) !== 0o200n || Number(made.uid) !== process.getuid?.())) {
+        unavailable(`chmod on the socket failed (${refused}), and it was made with mode ${mode} and owner uid ${made.uid}, ` +
+          "which doesn't give write permission to this host's user alone; check the host's umask (022 usually works), " +
+          'and what mode and owner the data directory gives new files');
         server.close();
         return;
       }
@@ -99,7 +100,7 @@ export function listenPrivately(
       }
       owned = { dev: made.dev, ino: made.ino };
       if (refused !== null) {
-        log(`${names.socket} keeps mode ${mode}, as the filesystem doesn't support chmod on a socket (${refused}); only its owner can connect`);
+        log(`${names.socket} keeps mode ${mode}, as chmod on it failed (${refused}); only its owner can write to it, which connecting takes`);
       }
       log(`${names.socket} listening at ${socketPath}`);
     } catch (error) {
