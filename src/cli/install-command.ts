@@ -37,7 +37,8 @@ export function installCommandText(): string {
     "import { fileURLToPath } from 'node:url';",
     '',
     'const root = dirname(realpathSync(fileURLToPath(import.meta.url)));',
-    ...(process.platform === 'win32' ? ['const word = (path) => `"${path}"`;'] : ["const word = (path) => /^[\\w@%+=:,./-]+$/.test(path) ? path : `'${path.replace(/'/g, `'\\\\''`)}'`;"]),
+    process.platform === 'win32' ? 'const word = (path) => `"${path}"`;'
+      : "const word = (path) => /^[\\w@%+=:,./-]+$/.test(path) ? path : `'${path.replace(/'/g, `'\\\\''`)}'`;",
     ...currentLines(),
     `const cli = join(current, ${CLI_IN_RELEASE.map((part) => `'${part}'`).join(', ')});`,
     'if (!existsSync(current)) {',
