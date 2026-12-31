@@ -133,8 +133,9 @@ for (const [quietMs, everyMs] of [[600, 1_000], [760, 1_000], [900, 2_500]] as c
 }
 
 test('an idle answer counts for 2 s, and a child silent after it has 10 s from its first unanswered look', async () => {
-  const run = fakeHost((_name, at) => ({ answer: at < 5_000 ? IDLE : null }));
+  const run = fakeHost((_name, at) => ({ answer: at < 1_000 ? { ok: false, error: 'no connection' } : at < 5_000 ? IDLE : null }));
   expect(await run.goesAt(from(5_600), 30_000)).toBe(15_000);
+  expect(run.unanswered).toEqual([{ name: 'kid', why: 'it gave no answer in 10 s', at: 15_000 }]);
 });
 
 test('a busy answer holds the restart however late it comes, until a later idle one', async () => {

@@ -58,7 +58,6 @@ export class RestartChildren {
     if (request !== this.request) {
       this.request = request;
       this.children.clear();
-      this.hold = null;
     }
     const fleet = request === null ? null : this.host.fleet();
     const now = this.now();

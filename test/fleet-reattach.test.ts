@@ -357,9 +357,14 @@ test('a socket that takes each connect and closes it before any ready gets one c
   await until(() => logged.some((line) => line.includes('"leaf"') && line.includes('failed')), 'the failed attempt');
   await Bun.sleep(500);
   expect(accepted).toBe(2);
-  expect(logged.filter((line) => line.includes('"leaf"'))).toEqual([
-    '[fleet] connecting to child "leaf" again failed: its connection closed before it said it was ready',
-  ]);
+  const failedOnce = ['[fleet] connecting to child "leaf" again failed: its connection closed before it said it was ready'];
+  expect(logged.filter((line) => line.includes('"leaf"'))).toEqual(failedOnce);
+  // An armed restart asks such a child again and again, and each look connects; the same failure isn't logged each time.
+  for (let looks = 0; looks < 3; looks++) {
+    expect(await fleet.requestSwitch('leaf', { op: 'look', since: '2026-10-20T12:00:00.000Z' }, 5_000)).toMatchObject({ ok: false });
+  }
+  expect(accepted).toBe(5);
+  expect(logged.filter((line) => line.includes('"leaf"'))).toEqual(failedOnce);
 }, 30_000);
 
 test("a connection whose first line isn't a ready is refused, and nothing it carries reaches this host", async () => {

@@ -2104,8 +2104,10 @@ export class FleetModule implements Module {
       console.error(`[fleet] child "${c.name}" closed this host's connection while it ran, and this host ` +
         `connected to it again (pid ${c.pid}).`);
     } catch (err) {
+      const before = c.reopenFailure;
       c.reopenFailure = err instanceof Error ? err.message : String(err);
-      console.error(`[fleet] connecting to child "${c.name}" again failed: ${c.reopenFailure}`);
+      // An armed self-restart asks, and so connects, about once a second.
+      if (c.reopenFailure !== before) console.error(`[fleet] connecting to child "${c.name}" again failed: ${c.reopenFailure}`);
     }
   }
 
