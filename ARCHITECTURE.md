@@ -426,7 +426,7 @@ Under `$DATA_DIR` (default `./data`):
 | `llm-calls.<iso>.jsonl` | Provider call log, one per process. |
 | `lessons.json` | Lesson store (shared by every session in the data dir). |
 | `model-facts.json`, `thinking-binding.json` | What Anthropic's Models API said of the recipe's models (window, output, effort levels, thinking types, lifecycle), and what the start-up probe found this account does with a signed thinking block; both read at start, kept for the next. |
-| `held-load-repairs.json` | Load repairs made by a start or session switch that then failed, kept until the next one that succeeds sends their `memory-load-repair` alerts and removes the file. One the host can't read is moved aside as `held-load-repairs.json.unreadable-<ms>`. |
+| `held-load-repairs.json` | Load repairs made by a start or session switch that then failed, kept until the next one that gets the agent running sends their `memory-load-repair` alerts and removes the file. One whose content the host can't use is moved aside as `held-load-repairs.json.unreadable-<ms>`; one it can't open stays where it is. |
 | `observers.json`, `identity-key.pem` | WebUI observer grants; identity keypair, with its registration's record `identity-key.json`, which names the home the pair belongs to. Every other home's pair (`modules.identity.home` and `homes`) is `identity-key.<home>.pem` and `.json`. |
 | `ipc.sock`, `headless.log`, `headless.log.1`, `headless.pid` | Headless mode; `headless.log.1` is the log rolled over past 64 MiB. |
 | `mcpl-servers.agent.child.json` | A fleet child's own agent overlay, named to it by `MCPL_AGENT_OVERLAY_FILE`. |

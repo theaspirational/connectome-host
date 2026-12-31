@@ -21,11 +21,14 @@ export function heldLoadRepairsPath(dataDir: string): string {
 
 const said = (error: unknown): string => (error instanceof Error ? error.message : String(error));
 
-/** The repairs the file holds. One this release can't read is moved aside,
- *  not deleted, and said; a move that fails throws, and the file stays. */
+/** The repairs the file holds. One whose content this release can't use is
+ *  moved aside, not deleted, and said; a file that can't be opened or moved
+ *  throws, and stays. */
 function readHeld(path: string): HeldLoadRepair[] {
   try {
-    const repairs: unknown = readRecord<HeldLoadRepairsFile>(path, 'record of load repairs')?.repairs ?? [];
+    const record = readRecord<HeldLoadRepairsFile>(path, 'record of load repairs');
+    if (record === null) return [];
+    const repairs: unknown = record.repairs;
     if (!Array.isArray(repairs) || !repairs.every(isHeldLoadRepair)) {
       throw new ContractError(`The record of load repairs at ${path} holds something other than load repairs.`);
     }
@@ -64,7 +67,7 @@ export function holdLoadRepairs(dataDir: string, strategy: unknown, agent: strin
     const at = new Date().toISOString();
     try {
       writeJsonAtomic(path, { v: 1, repairs: [...readHeld(path), ...reports.map((report) => ({ at, agent, store, report }))] });
-      console.error(`[host] No alert could be sent for that, since the agent didn't start. It's kept in ${path}, and the next start that succeeds sends it.`);
+      console.error(`[host] No alert could be sent for that, since the agent didn't start. It's kept in ${path}, and the next start that gets the agent running sends it.`);
     } catch (error) {
       console.error(`[host] No alert could be sent for that, since the agent didn't start, and it couldn't be kept in ${path} for the next start, so these lines are its only notice: ${said(error)}`);
     }
@@ -74,9 +77,9 @@ export function holdLoadRepairs(dataDir: string, strategy: unknown, agent: strin
 }
 
 /** Sends what holdLoadRepairs kept, oldest first, then removes the file. Called
- *  once a start or switch has succeeded: nothing waits for an alert's webhook
- *  post, so a failed start's exit would drop it. Never throws: a file it can't
- *  read or remove is said, and the start goes on. */
+ *  once a start or switch has the agent running: nothing waits for an alert's
+ *  webhook post, so a failed start's exit would drop it. Never throws: a file it
+ *  can't read or remove is said, and the start goes on. */
 export function alertHeldLoadRepairs(dataDir: string, notify: OpsNotify): void {
   const path = heldLoadRepairsPath(dataDir);
   try {
@@ -85,7 +88,7 @@ export function alertHeldLoadRepairs(dataDir: string, notify: OpsNotify): void {
     for (const { at, agent, store, report } of held) {
       const alert = loadRepairAlert(report, agent, store, `This was at a start or session switch that then failed, at ${at}, so this alert `
         + "comes late, and the Health tab and /healthz don't show the repair. The message is in failures.log.");
-      notify(alert.kind, agent, alert.message, { ...alert.data, repairedAt: at });
+      notify(alert.kind, agent, alert.message, { ...alert.data, heldAt: at });
     }
     rmSync(path);
   } catch (error) {

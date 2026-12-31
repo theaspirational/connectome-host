@@ -444,7 +444,7 @@ The host sends a `compression-quarantine` alert for the recipe's agent, and repe
 - `compressionDebt`, with `topologyViolations` and `topologyRefusals` among it;
 - `contextComposition`: the head, raw middle, summaries and tail, as the last live compile rendered them. It has no entry for an agent that has had no live compile since its context was loaded, or whose strategy keeps none (`contextCompositionNotKept` names those agents);
 - `runtimeSettings`;
-- `loadRepair`: the newest load repair that the agent's strategy made, absent while it has made none. It doesn't show a repair made by an earlier start that then failed: the next start that succeeds sends that repair's `memory-load-repair` alert, which says so;
+- `loadRepair`: the newest load repair that the agent's strategy made, absent while it has made none. It doesn't show a repair made by an earlier start that then failed: the next start that gets the agent running sends that repair's `memory-load-repair` alert, which says so;
 - `readFailures`: present only when one of those reads failed, with what it said. A read fails when it throws. The read of `compressionQuarantine` also fails when context-manager marks the status `unreadable`, and such an agent has no entry in that section.
 
 ### Being noticed when the host goes quiet

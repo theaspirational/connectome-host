@@ -54,7 +54,7 @@ describe('load repairs held for the next start', () => {
     expect(ids).toEqual(['a', 'b', 'c']);
     expect(data.map((d) => d!.store)).toEqual(['/srv/one/store', '/srv/one/store', '/srv/two/store']);
     expect(messages[2]).toStartWith(loadRepairLines(report('c'), 'Alice', '/srv/two/store').join(' '));
-    expect(messages[2]).toContain(`at a start or session switch that then failed, at ${data[2]!.repairedAt}`);
+    expect(messages[2]).toContain(`at a start or session switch that then failed, at ${data[2]!.heldAt}`);
     expect(readdirSync(dir)).toEqual([]);
     expect(alerted().ids).toEqual([]);
   });
@@ -70,6 +70,8 @@ describe('load repairs held for the next start', () => {
   for (const [what, text] of [
     ['not JSON', '{"v":1,"repairs":['],
     ['another version', '{"v":2,"repairs":[]}'],
+    ['no list', '{"v":1}'],
+    ['null for its list', '{"v":1,"repairs":null}'],
     ['not load repairs', '{"v":1,"repairs":[{"agent":"Alice"},null]}'],
   ] as const) {
     test(`a file that holds ${what} is moved aside and said, by a good start and by a failed one, which still keeps its own`, () => {
@@ -96,10 +98,12 @@ describe('load repairs held for the next start', () => {
     expect(existsSync(heldLoadRepairsPath(dir))).toBe(true);
   });
 
-  test('an alert that throws keeps the file for the next start', () => {
-    holdLoadRepairs(dir, holding('a'), 'Alice', '/srv/store');
-    alertHeldLoadRepairs(dir, () => { throw new Error('no sink'); });
-    expect(alerted().ids).toEqual(['a']);
+  test('an alert that throws keeps the whole file for the next start', () => {
+    holdLoadRepairs(dir, holding('a', 'b'), 'Alice', '/srv/store');
+    let sent = 0;
+    alertHeldLoadRepairs(dir, () => { if (++sent === 2) throw new Error('no sink'); });
+    expect(sent).toBe(2);
+    expect(alerted().ids).toEqual(['a', 'b']);
   });
 });
 
