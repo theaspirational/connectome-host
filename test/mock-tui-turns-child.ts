@@ -625,7 +625,7 @@ async function play(): Promise<void> {
     subagents.parentMap.set('live-child', 'web-retry1-d1-1700000000001');
     await until(async () => (await frame()).includes('Session: first'), 'initial render');
     storeBranch = 'restored';
-    first.send('operator:action', { agentName: undefined, kind: 'checkout' });
+    first.send('operator:action', { agentName: undefined, kind: 'checkout', result: { sourceBranch: 'main', targetBranch: 'restored' } });
     await pressed(() => mockInput.pressTab(), 'Tab');
     await until(async () => /web  \[sending /.test(await frame()), 'the rows');
     await pressed(() => mockInput.pressArrow('down'), 'Down');
@@ -744,38 +744,51 @@ async function play(): Promise<void> {
   } else if (scenario === 'async-branch-elsewhere') {
     await until(async () => (await frame()).includes('three ledgers'), 'the history');
     /** Another client's surgery or checkout, as agent-framework ends one: the store moved, then the trace. */
-    const movedTo = (branch: string, kind: string, agentName: string | undefined, extra: Trace) => {
+    const movedTo = (branch: string, kind: string, agentName?: string) => {
+      const sourceBranch = storeBranch;
       storeBranch = branch;
       history.splice(1, history.length, { id: branch, participant: 'agent', content: [{ type: 'text', text: `stored on ${branch}` }] });
-      first.send('operator:action', { agentName, kind, ...extra });
+      first.send('operator:action', { agentName, kind, result: { sourceBranch, targetBranch: branch } });
     };
     await mockInput.typeText('half a mess');
     // One that moved nothing, and an action that moves no branch.
     first.send('operator:action', { kind: 'rollback', error: 'Cannot roll back while mira is busy' });
     first.send('operator:action', { kind: 'nudge' });
     await step('nothing moved');
-    movedTo('side', 'checkout', undefined, { result: { sourceBranch: 'main', targetBranch: 'side' } });
+    first.send('ops:alert', { agentName: 'mira', kind: 'context-reinit-failed', message: 'mira could not follow' });
+    movedTo('side', 'checkout');
     await step('checkout');
-    movedTo('cut', 'rollback', 'agent', { result: { sourceBranch: 'side', targetBranch: 'cut' } });
+    movedTo('cut', 'rollback', 'agent');
     await step('rollback');
-    // A suppression's fork, still with the rows it is about to take out, as another action is traced.
+    // A suppression's fork, still with the rows it is about to take out, as other actions are traced.
     storeBranch = 'fork';
     first.send('operator:action', { kind: 'nudge' });
-    movedTo('fork', 'suppress', 'mira', { result: { sourceBranch: 'cut', targetBranch: 'fork' } });
+    for (const kind of ['checkout', 'rollback', 'suppress']) {
+      first.send('operator:action', { kind, error: `Cannot ${kind}: a live suppress for mira is already in progress` });
+    }
+    await step('refused during a suppression');
+    movedTo('fork', 'suppress', 'mira');
     await step('suppress');
-    movedTo('stuck', 'rollback', 'agent', { error: 'Rollback failed; RESTORE TO fork ALSO FAILED' });
-    await step('failed, the store left on its branch');
+    // The next one's fork is drawn before its rows are out, by a mark made meanwhile.
+    storeBranch = 'fork 2';
+    first.send('window:undone');
+    await step('drawn during a suppression');
+    movedTo('fork 2', 'suppress', 'mira');
+    await step('suppressed once drawn');
     // A turn that started on the branch before the trace came streams on.
     first.send('inference:started');
     first.send('inference:tokens', { content: 'still counting', blockType: 'text' });
-    movedTo('late', 'checkout', undefined, {});
+    movedTo('late', 'checkout');
     await step('during a turn');
     first.send('inference:completed');
     await step('turn ended');
     await pressed(() => mockInput.pressKey('c', { ctrl: true }), 'Ctrl+C');
     await until(async () => (await frame()).includes('Stop them before exit?'), 'the quit question');
-    movedTo('asked', 'checkout', undefined, {});
+    movedTo('asked', 'checkout');
     await step('quit question');
+    fleetChild.status = 'exited';
+    movedTo('alone', 'checkout');
+    await step('quit question, the child gone');
   } else if (scenario === 'undone-shed') {
     await until(async () => (await frame()).includes('three ledgers'), 'the history');
     await streamed('a fifth ledger');

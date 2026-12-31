@@ -849,6 +849,8 @@ export async function runTui(app: AppContext): Promise<void> {
   let sentDuringSwitch: StreamedLine[] | undefined;
   /** The store's branch whose history loadSessionHistory drew. */
   let drawnBranch: string | undefined;
+  /** A suppression has taken rows out since that history was drawn. */
+  let rowsSuppressed = false;
   /** Async commands whose answer hasn't come: one of them can have moved
    *  the store already, and its answer draws the branch. */
   let commandsAnswering = 0;
@@ -952,6 +954,7 @@ export async function runTui(app: AppContext): Promise<void> {
     evictedReplies = [];
     clearedRows = new Set();
     drawnBranch = storeBranchName();
+    rowsSuppressed = false;
     branchCheckAtAnswer = false;
     const agent = app.framework.getAgent(rootAgentName);
     if (!agent) return;
@@ -986,7 +989,8 @@ export async function runTui(app: AppContext): Promise<void> {
 
   /** Whether the store is on another branch than the one drawn, moved by
    *  another client (a Web UI /checkout, /restore, /branchto, rollback or
-   *  suppression). Asked at the operator:action trace that follows each move,
+   *  suppression), or a suppression has taken rows out of the one drawn.
+   *  Asked at the operator:action trace that follows each move that landed,
    *  and before each link or mark: the history's cursors are the drawn
    *  branch's, so the branch is drawn now, or once a root turn running on
    *  it ends (redrawAfterTurn), and the caller leaves the drawn lines
@@ -999,7 +1003,7 @@ export async function runTui(app: AppContext): Promise<void> {
    *  (lookAgainAtAnswer). */
   function branchMovedElsewhere(): boolean {
     const branch = storeBranchName();
-    if (branch === undefined || drawnBranch === undefined || branch === drawnBranch) return false;
+    if (branch === undefined || drawnBranch === undefined || (branch === drawnBranch && !rowsSuppressed)) return false;
     if (redrawAfterTurn) {
       if (rootTurnShowing || streaming) return true;
       const answered = redrawAfterTurn;
@@ -1244,8 +1248,13 @@ export async function runTui(app: AppContext): Promise<void> {
     state.tool = null;
 
     loadSessionHistory(draw);
-    // The quit question still waits for its answer, so it is shown again.
-    if (draw && state.pendingQuitConfirm) showQuitQuestion();
+    if (draw) {
+      // The alerts still active were taken down too: a move's own, an agent's
+      // context that couldn't follow it, comes just before its redraw.
+      for (const a of opsAlerts.values()) addLine(`⚠ [${a.agent}] ${a.kind}${a.count > 1 ? ` (×${a.count})` : ''}: ${a.message}`, RED);
+      // The quit question still waits for its answer, so it is shown again.
+      if (state.pendingQuitConfirm) showQuitQuestion();
+    }
 
     if (subMod) {
       subMod.restoreFromStore();
@@ -2382,11 +2391,14 @@ export async function runTui(app: AppContext): Promise<void> {
 
       case 'operator:action': {
         // agent-framework sends it once a checkout, a rollback or a
-        // suppression has ended, a failed one included, whoever asked for it:
-        // one that left the store on another branch is drawn. Other actions
-        // are passed over: a suppression moves the store before it takes its
-        // rows out, and one of them traced in between would draw those.
-        if (BRANCH_MOVES.has(event.kind)) branchMovedElsewhere();
+        // suppression has ended, whoever asked for it. Only one that landed
+        // has a result: one refused can end while a suppression that has
+        // moved the store still has its rows to take out. A history drawn
+        // meanwhile all the same (at a command's answer) is on the
+        // suppression's branch with those rows, so it is drawn again.
+        if (!BRANCH_MOVES.has(event.kind) || event.result === undefined) break;
+        if (event.kind === 'suppress') rowsSuppressed = true;
+        branchMovedElsewhere();
         break;
       }
     }
@@ -2836,7 +2848,10 @@ export async function runTui(app: AppContext): Promise<void> {
     : []);
 
   function showQuitQuestion(running = runningChildren()): void {
-    if (running.length === 0) return;
+    if (running.length === 0) {
+      addLine('  No children are running any more. Exit? [y/N]  — y=exit, anything else cancels', YELLOW);
+      return;
+    }
     addLine(`  ${running.length} child${running.length > 1 ? 'ren' : ''} still running: ${running.map(c => c.name).join(', ')}`, YELLOW);
     addLine('  Stop them before exit? [y/N/d]  — y=kill gracefully, d=detach and leave running, anything else cancels', YELLOW);
   }
@@ -2876,12 +2891,12 @@ export async function runTui(app: AppContext): Promise<void> {
 
   /** Draw the session just switched to. Writing its `_config` mount would undo edits made while it was closed. */
   function drawSession(): void {
+    opsAlerts.clear();
     refreshFromStore({ mount: false });
     addLine(`Session: ${installedSessionName(app)}`, GRAY);
     state.tokens = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0,
       ...(state.tokens.quota !== undefined ? { quota: state.tokens.quota } : {}) };
     state.ctxTokens = 0;
-    opsAlerts.clear();
     updateStatus();
   }
 

@@ -839,15 +839,24 @@ describe("the TUI's branch moves, through runTui", () => {
     const steps = await play('async-branch-elsewhere');
     expect(steps.get('nothing moved')!.draws).toBe(1);
     expect(steps.get('nothing moved')!.frame).toContain('three ledgers');
-    for (const [i, [at, branch]] of ([
-      ['checkout', 'side'], ['rollback', 'cut'], ['suppress', 'fork'], ['failed, the store left on its branch', 'stuck'],
-    ] as const).entries()) {
+    // A refused move is no move: the suppression's fork isn't drawn with the rows it is about to take out.
+    const refused = steps.get('refused during a suppression')!;
+    expect(refused.draws).toBe(3);
+    expect(refused.frame).toContain('stored on cut');
+    // A fork drawn meanwhile all the same is drawn again once they are out.
+    expect(steps.get('drawn during a suppression')!.frame).toContain('stored on fork');
+    expect(steps.get('drawn during a suppression')!.draws).toBe(5);
+    for (const [at, branch, drawn] of [
+      ['checkout', 'side', 2], ['rollback', 'cut', 3], ['suppress', 'fork', 4], ['suppressed once drawn', 'fork 2', 6],
+    ] as const) {
       const { frame, draws, input, mountRefreshes } = steps.get(at)!;
       expect(frame, at).toContain(`stored on ${branch}`);
       expect(frame, at).toContain(`Branch moved (by another client): ${branch}`);
       expect(frame, at).not.toContain('three ledgers');
       expect(times(frame, 'stored on '), at).toBe(1);
-      expect(draws, at).toBe(i + 2);
+      expect(draws, at).toBe(drawn);
+      // The redraw takes down an active alert's line, so it is shown again.
+      expect(times(frame, 'context-reinit-failed: mira could not follow'), at).toBe(1);
       expect(input, at).toBe('half a mess');
       // The framework writes the `_config` mount.
       expect(mountRefreshes, at).toEqual([]);
@@ -860,6 +869,9 @@ describe("the TUI's branch moves, through runTui", () => {
     const asked = steps.get('quit question')!.frame;
     expect(asked).toContain('stored on asked');
     expect(times(asked, 'Stop them before exit?')).toBe(1);
+    const alone = steps.get('quit question, the child gone')!.frame;
+    expect(alone).toContain('No children are running any more. Exit? [y/N]');
+    expect(alone).not.toContain('Stop them before exit?');
   }, 40000);
 });
 

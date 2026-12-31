@@ -162,7 +162,7 @@ describe('a branch move re-initializes every agent sharing the store', () => {
     });
   }
 
-  // The TUI draws another client's move at this trace (#164).
+  // The TUI draws another client's move at the trace with a result (#164).
   test('each branch move, a suppression included, is followed by one operator:action trace, the store on the new branch by then', async () => {
     const suppress = ['a suppression', async (w: Awaited<ReturnType<typeof twoAgents>>) => {
       await w.framework.suppressMessages('a', { messageIds: [w.firstId] });
@@ -180,6 +180,30 @@ describe('a branch move re-initializes every agent sharing the store', () => {
       await cleanup?.();
       cleanup = undefined;
     }
+  });
+
+  test("a move refused while a suppression holds the store is traced with no result; the suppression's own comes with one, its rows out", async () => {
+    const w = await twoAgents();
+    const before = w.branch();
+    const cm = w.framework.getAgent('a')!.getContextManager();
+    const seen: Array<{ kind: string; moved: boolean; onFork: boolean; rowHeld: boolean }> = [];
+    w.framework.onTrace((event) => {
+      const e = event as { type: string; kind: string; result?: unknown };
+      if (e.type !== 'operator:action') return;
+      seen.push({ kind: e.kind, moved: e.result !== undefined, onFork: w.branch() !== before, rowHeld: cm.getAllMessages().some((m) => String(m.id) === w.firstId) });
+    });
+    const suppression = w.framework.suppressMessages('a', { messageIds: [w.firstId] });
+    while (w.branch() === before) await new Promise((resolve) => setImmediate(resolve));
+    await Promise.allSettled([
+      w.framework.switchBranch(before),
+      w.framework.rollbackToMessage('a', { messageId: w.firstId }),
+      w.framework.suppressMessages('a', { messageIds: [w.firstId] }),
+    ]);
+    await suppression;
+    expect(seen).toEqual([
+      ...['checkout', 'rollback', 'suppress'].map((kind) => ({ kind, moved: false, onFork: true, rowHeld: true })),
+      { kind: 'suppress', moved: true, onFork: true, rowHeld: false },
+    ]);
   });
 
   test('a branch move drops the undo /redo would put back, so /redo has nothing to redo', async () => {
