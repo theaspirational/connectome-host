@@ -1,5 +1,6 @@
 import { existsSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { PassthroughStrategy } from '@animalabs/context-manager';
 import type { AgentFramework, Module } from '@animalabs/agent-framework';
 import type { ExtensionApi } from '../../src/extensions.ts';
@@ -39,7 +40,7 @@ export function register(api: ExtensionApi, config: Record<string, unknown>): vo
   // Once the host is up, and from another copy of the module, whose class isn't the host's.
   const addFleet = async (framework: AgentFramework): Promise<void> => {
     while (!existsSync(at('ipc.sock'))) await Bun.sleep(5);
-    const copy = await import(`${new URL('../../src/modules/fleet-module.ts', import.meta.url).pathname}?copy`) as { FleetModule: typeof FleetModule };
+    const copy = await import(`${fileURLToPath(new URL('../../src/modules/fleet-module.ts', import.meta.url))}?copy`) as { FleetModule: typeof FleetModule };
     const fleet = new copy.FleetModule(config.fleet as FleetModuleConfig);
     if (fleet instanceof FleetModule) throw new Error('the fixture got the host\'s own class');
     await framework.addModule(fleet);
