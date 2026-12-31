@@ -1,5 +1,15 @@
 @import "tailwindcss";
 
+/* Where nothing can hover, or the main pointer is a finger. A control that
+   shows on hover (`opacity-0 group-hover:opacity-100`) needs `touch:opacity-100`
+   too: Tailwind's hover variants don't apply where nothing can hover. The
+   one-line form of @custom-variant would split this media query at its comma. */
+@custom-variant touch {
+  @media (hover: none), (pointer: coarse) {
+    @slot;
+  }
+}
+
 /* The page is dark throughout, so the browser should draw its own parts dark
    too: scrollbars, and the native parts of inputs and selects. Without this
    they use the light scheme, and every scrollbar is a white bar. */

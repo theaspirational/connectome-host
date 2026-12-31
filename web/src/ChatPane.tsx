@@ -169,14 +169,11 @@ function MessageRow(props: {
   const actionable = (): boolean => !!props.storeId && (props.canRollback || props.canSuppress);
   return (
     <div class={`group relative ${actionable() ? 'pr-2' : ''} ${props.selected ? 'ring-1 ring-rose-800/70 rounded bg-rose-950/10' : ''} ${props.undone ? 'opacity-50' : ''}`}>
-      <Show when={props.undone}>
-        <div
-          class="text-[10px] font-mono text-amber-300/80 mb-0.5"
-          title="Out of the agent's context as an undone turn's: an undo (which /redo can reverse until the agent's next turn, a branch move or a restart, as agent-framework keeps the redo in memory only) or a shed after a refusal or failed inference (which it can't). Its next request is built without it; the record keeps it."
-        >undone · not in the agent's context</div>
-      </Show>
       <Show when={actionable()}>
-        <div class={`absolute right-0 top-0 z-10 flex gap-1 ${props.selecting ? '' : 'opacity-0 group-hover:opacity-100 focus-within:opacity-100'} transition-opacity`}>
+        {/* On a touch screen the buttons are always shown, so they float beside the
+            row's first line, not over it, and a row that shows nothing else (a
+            result under its call) has none. */}
+        <div class={`absolute right-0 top-0 z-10 flex gap-1 touch:relative touch:float-right touch:ml-2 touch:only:hidden ${props.selecting ? '' : 'opacity-0 group-hover:opacity-100 focus-within:opacity-100 touch:opacity-100'} transition-opacity`}>
           <Show when={props.canRollback && !props.selecting}>
             <button
               type="button"
@@ -194,6 +191,12 @@ function MessageRow(props: {
             >{props.selected ? '✓ selected' : props.selecting ? '⊘ select' : '⊘ suppress'}</button>
           </Show>
         </div>
+      </Show>
+      <Show when={props.undone}>
+        <div
+          class="text-[10px] font-mono text-amber-300/80 mb-0.5"
+          title="Out of the agent's context as an undone turn's: an undo (which /redo can reverse until the agent's next turn, a branch move or a restart, as agent-framework keeps the redo in memory only) or a shed after a refusal or failed inference (which it can't). Its next request is built without it; the record keeps it."
+        >undone · not in the agent's context</div>
       </Show>
       {props.children}
     </div>
@@ -528,7 +531,7 @@ function ThinkingBlockView(props: {
         </button>
         <button
           type="button"
-          class={`text-[10px] font-mono px-1 rounded border transition-opacity ${allOpen() ? 'border-violet-800 text-violet-300 opacity-100' : 'border-neutral-800 text-neutral-500 opacity-0 group-hover/hdr:opacity-100 hover:text-violet-300'}`}
+          class={`text-[10px] font-mono px-1 rounded border transition-opacity ${allOpen() ? 'border-violet-800 text-violet-300 opacity-100' : 'border-neutral-800 text-neutral-500 opacity-0 group-hover/hdr:opacity-100 focus-visible:opacity-100 touch:opacity-100 hover:text-violet-300'}`}
           title={allOpen() ? 'collapse every thinking block in the loaded history' : 'expand every thinking block in the loaded history'}
           onClick={() => toggleKind(KIND)}
         >{allOpen() ? '⤡ all thinking' : '⤢ all thinking'}</button>
@@ -577,7 +580,7 @@ function ToolBlockView(props: {
         </button>
         <button
           type="button"
-          class={`text-[10px] font-mono px-1.5 py-0.5 rounded border transition-opacity ${allOpen() ? 'border-amber-800 text-amber-300 opacity-100' : 'border-neutral-800 text-neutral-500 opacity-0 group-hover/hdr:opacity-100 hover:text-amber-300'}`}
+          class={`text-[10px] font-mono px-1.5 py-0.5 rounded border transition-opacity ${allOpen() ? 'border-amber-800 text-amber-300 opacity-100' : 'border-neutral-800 text-neutral-500 opacity-0 group-hover/hdr:opacity-100 focus-visible:opacity-100 touch:opacity-100 hover:text-amber-300'}`}
           title={allOpen() ? `collapse every ${props.block.name} call in the loaded history` : `expand every ${props.block.name} call in the loaded history (input + result)`}
           onClick={() => toggleKind(kind())}
         >{allOpen() ? `⤡ all ${props.block.name}` : `⤢ all ${props.block.name}`}</button>

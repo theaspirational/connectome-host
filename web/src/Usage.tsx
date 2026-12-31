@@ -153,13 +153,13 @@ function CallLedgerSection(props: { ledger: CallLedgerSnapshot | null; listPrice
         when={rows().length > 0}
         fallback={<div class="border border-neutral-800 rounded px-2 py-2 text-neutral-600">No provider calls recorded yet.</div>}
       >
-        <div class="border border-neutral-800 rounded overflow-hidden">
-          <div class="grid grid-cols-[4.7rem_3.5rem_3rem_4rem_4rem_4rem_4rem_4.7rem_minmax(8rem,1fr)] gap-x-2 px-2 py-1 bg-neutral-900 text-[9px] uppercase tracking-wider text-neutral-600">
+        <div class="max-h-80 overflow-auto border border-neutral-800 rounded">
+          <div class="sticky top-0 min-w-min grid grid-cols-[4.7rem_3.5rem_3rem_4rem_4rem_4rem_4rem_4.7rem_minmax(10.5rem,1fr)] gap-x-2 px-2 py-1 bg-neutral-900 text-[9px] uppercase tracking-wider text-neutral-600">
             <span>time</span><span>origin</span><span>msgs</span><span class="text-right">in</span>
             <span class="text-right">read</span><span class="text-right">write</span><span class="text-right">out</span>
             <span class="text-right">{props.listPrice ? 'list $' : 'cost'}</span><span>verdict / cause</span>
           </div>
-          <div class="max-h-80 overflow-y-auto divide-y divide-neutral-900">
+          <div class="min-w-min divide-y divide-neutral-900">
             <For each={rows()}>{(row) => <CallLedgerRowView row={row} listPrice={props.listPrice} />}</For>
           </div>
         </div>
@@ -195,7 +195,7 @@ function CallLedgerRowView(props: { row: CallLedgerRow; listPrice?: boolean }) {
     ].join(' · ');
   };
   return (
-    <div class="grid grid-cols-[4.7rem_3.5rem_3rem_4rem_4rem_4rem_4rem_4.7rem_minmax(8rem,1fr)] gap-x-2 px-2 py-1.5 items-start hover:bg-neutral-900/60">
+    <div class="grid grid-cols-[4.7rem_3.5rem_3rem_4rem_4rem_4rem_4rem_4.7rem_minmax(10.5rem,1fr)] gap-x-2 px-2 py-1.5 items-start hover:bg-neutral-900/60">
       <span class="text-neutral-400" title={`${props.row.timestamp} · ${Math.round(props.row.durationMs / 1000)}s`}>{time()}</span>
       <span class="text-neutral-500">{props.row.originEstimate}</span>
       <span class="text-neutral-400">{props.row.messages}</span>

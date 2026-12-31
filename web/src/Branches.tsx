@@ -123,7 +123,7 @@ export function BranchPanel(props: {
                 <Show when={!current() && !props.readOnly}>
                   <button
                     type="button"
-                    class="shrink-0 opacity-0 group-hover:opacity-100 px-1.5 py-0.5 bg-neutral-800 hover:bg-neutral-700 text-neutral-200 rounded text-[10px]"
+                    class="shrink-0 opacity-0 group-hover:opacity-100 focus-visible:opacity-100 touch:opacity-100 px-1.5 py-0.5 bg-neutral-800 hover:bg-neutral-700 text-neutral-200 rounded text-[10px]"
                     title={`/checkout ${b.name}`}
                     onClick={() => props.onCheckout(b.name)}
                   >
