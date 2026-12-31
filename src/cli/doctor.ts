@@ -105,7 +105,7 @@ export async function doctor(
   const commands = units === null ? null : serviceCommands(root, sys);
   const runs = checkService(report, sys, typed, units, commands);
   const host = await reachHost(report, parts, root, typed, units !== null, commands, runs);
-  const loaded = await checkRecipe(report, parts, root, host, units, commands, dotenv);
+  const loaded = await checkRecipe(report, parts, root, host, units, commands, dotenv, runs);
   await checkOwnSettingsFile(report, parts, root, host, units, commands, dotenv, loaded);
   await checkCalls(report, parts, host, units, commands);
   if (host !== null) host.close();
@@ -122,8 +122,8 @@ export async function doctor(
   return report.problems === 0 ? 0 : 1;
 }
 
-/** 'restarted' runs, but in a start of systemd's own; 'looping' is between two of those starts. */
-type Runs = 'running' | 'restarted' | 'looping' | 'changing' | 'failed' | 'stopped';
+/** 'looping' is between a run that ended and systemd's own start of the next. */
+type Runs = 'running' | 'looping' | 'changing' | 'failed' | 'stopped';
 
 function checkService(report: Report, sys: ServiceSystem, typed: string, units: ServiceUnits | null,
   commands: ServiceCommands | null): Runs | null {
@@ -143,45 +143,52 @@ function checkService(report: Report, sys: ServiceSystem, typed: string, units: 
       ? `journalctl --user -u ${unit.name} -f` : `tail -f ${shellWord(join(units.work, 'logs', 'shell.log'))}`;
     if ('unasked' in state) {
       report.check('✗', state.unasked, `ask it yourself, as the user who runs the resident: \`${state.question}\``);
-    } else if (state.runs === 'running' || state.runs === 'restarted') {
-      report.check('✓', `The service ${unit.name} runs.${state.runs === 'running' ? ''
-        : ` systemd has restarted it on its own, ${state.restarts}.`}`);
+    } else if (state.runs === 'running') {
+      report.check('✓', `The service ${unit.name} runs.${state.counted}`);
     } else {
-      const lastLines = `\`${lastLog(unit)}\``;
-      report.check('✗', `The service ${unit.name} is ${state.state}.`, state.runs === 'looping'
-        ? `systemd restarts it on its own each time a run ends, ${state.restarts}, so starting it won't help. Read why ` +
-          `its runs end in the last lines of its log, with ${lastLines}, and put that right.`
+      const start = systemctlLine(sys, `start ${unit.name}`);
+      report.check('✗', `The service ${unit.name} is ${state.state}.${state.counted}`, state.runs === 'looping'
+        ? `its last run ended, and systemd starts it again on its own. Read why it ended with \`${state.lastLog}\`, and put that right.`
         : state.runs === 'changing'
         ? `systemd is changing its state now, so read its log with \`${log}\`, and run doctor again in a minute.`
         : state.runs === 'failed'
-        ? `read why in the last lines of its log, with ${lastLines}, and put that right. Then start it with ` +
-          `\`${commands.start}\`.${state.limited ? ' If systemd refuses the start as repeated too quickly, run ' +
-          `\`${systemctlLine(sys, `reset-failed ${unit.name}`)}\` first.` : ''}`
-        : `start it with \`${commands.start}\`, and read its log with \`${log}\`.`);
+        ? `read why its last run ended with \`${state.lastLog}\`, and put that right. Then clear systemd's limit on starts, and ` +
+          `start it: \`${systemctlLine(sys, `reset-failed ${unit.name}`)} && ${start}\`.`
+        // The host's own line says what a looping or failed host needs, so the shell daemon's names the shell daemon alone.
+        : `start it with \`${hostRuns === 'looping' || hostRuns === 'failed' ? start : commands.start}\`, and read its log with \`${log}\`.`);
     }
     if (unit.name === units.host.name) hostRuns = 'unasked' in state ? null : state.runs;
   }
   return hostRuns;
 }
 
-function lastLog(unit: ServiceUnit): string {
-  return `journalctl --user -u ${unit.name} -n 50 --no-pager`;
+/** The line that shows the log of a unit's last run alone: the next run can have written much more by the time it's read. */
+function lastLog(shown: Map<string, string>, unit: ServiceUnit): string {
+  const id = shown.get('InvocationID') ?? '';
+  return `journalctl --user ${id === '' ? `-u ${unit.name}` : `_SYSTEMD_INVOCATION_ID=${id} + USER_INVOCATION_ID=${id}`} -n 50 --no-pager`;
 }
 
-/** How a systemd unit's last run ended, in systemd's words, or '' where it doesn't say. */
+/** How a systemd unit's last run ended, in systemd's words, and how often systemd has restarted it, or '' for neither. */
 function lastRun(shown: Map<string, string>): string {
   const [result, code, status] = ['Result', 'ExecMainCode', 'ExecMainStatus'].map((name) => shown.get(name) ?? '');
   // systemd gives si_code: 1 is CLD_EXITED, and 2 and 3, CLD_KILLED and CLD_DUMPED, have the signal as the status.
   const signal = Object.entries(constants.signals).find(([, number]) => String(number) === status)?.[0];
   return [...(result === '' || result === 'success' ? [] : [`result ${result}`]),
     ...(code === '1' ? [`exit status ${status}`] : code === '2' || code === '3' ? [`ended by ${signal ?? `signal ${status}`}`] : []),
+    ...(restarts(shown) === '' ? [] : [restarts(shown)]),
   ].join(', ');
 }
 
-const STATE = ['ActiveState', 'SubState', 'Result', 'NRestarts', 'ExecMainCode', 'ExecMainStatus'];
+/** systemd's count of its own restarts of the unit since a start by hand, or '' for none. */
+function restarts(shown: Map<string, string>): string {
+  const count = shown.get('NRestarts') || '0';
+  return count === '0' ? '' : `${count} restart${count === '1' ? '' : 's'} by systemd`;
+}
+
+const STATE = ['ActiveState', 'SubState', 'Result', 'NRestarts', 'ExecMainCode', 'ExecMainStatus', 'InvocationID'];
 
 function unitState(sys: ServiceSystem, env: Record<string, string>, units: ServiceUnits, unit: ServiceUnit):
-  { runs: Runs; state: string; restarts?: string; limited?: boolean } | { unasked: string; question: string } {
+  { runs: Runs; state: string; counted: string; lastLog: string } | { unasked: string; question: string } {
   if (units.manager === 'systemd-user') {
     const shown = showUnit(sys, env, unit.name, STATE);
     if (typeof shown === 'string') {
@@ -189,33 +196,32 @@ function unitState(sys: ServiceSystem, env: Record<string, string>, units: Servi
     }
     const active = shown.get('ActiveState') ?? '';
     const sub = shown.get('SubState') ?? '';
-    // A start by hand sets NRestarts to 0, so a unit that starts with a higher one was started by systemd.
-    const restarts = Number(shown.get('NRestarts') ?? 0);
     const asked = shown.get('ExecMainCode') === '1' && shown.get('ExecMainStatus') === String(SELF_RESTART_EXIT_CODE);
-    const runs = active === 'active' ? restarts > 0 ? 'restarted' : 'running'
+    // Only between two runs does systemd say that it will start the unit again. In the next start it no longer has the last
+    // run's end, and in a stop the count of restarts doesn't tell whether another follows.
+    const runs = active === 'active' ? 'running'
       : active === 'inactive' ? 'stopped'
       : active === 'failed' ? 'failed'
-      : asked ? 'changing'
-      : active === 'activating' && (sub.startsWith('auto-restart') || restarts > 0) ? 'looping'
-      // A stop by hand that times out has the result timeout.
-      : active === 'deactivating' && restarts > 0 && !['', 'success', 'timeout'].includes(shown.get('Result') ?? '') ? 'looping'
-      : 'changing';
+      : active === 'activating' && sub.startsWith('auto-restart') && !asked ? 'looping' : 'changing';
     const ended = runs === 'failed' || runs === 'looping' ? lastRun(shown) : '';
     return {
       runs,
       state: (sub === '' ? active : `${active} (${sub})`) + (ended === '' ? '' : `, its last run: ${ended}`),
-      restarts: `${restarts} restart${restarts === 1 ? '' : 's'} so far`,
-      // Once the limit on starts ends a loop, Result still says how the last run ended, seldom start-limit-hit.
-      limited: restarts > 0 || shown.get('Result') === 'start-limit-hit',
+      counted: restarts(shown) === '' || runs === 'looping' || (active !== 'active' && active !== 'activating') ? ''
+        : ` It has had ${restarts(shown)} so far. If that number keeps rising, its runs keep ending: read why with ` +
+          `\`journalctl --user -u ${unit.name} -n 200 --no-pager\`.`,
+      lastLog: lastLog(shown, unit),
     };
   }
   const state = agentState(sys, env, unit);
   if (state.kind === 'unknown') {
     return { unasked: `launchctl list ${unit.name} failed: ${state.why}`, question: `launchctl list ${unit.name}` };
   }
-  if (state.kind === 'running') return { runs: 'running', state: 'running' };
+  if (state.kind === 'running') return { runs: 'running', state: 'running', counted: '', lastLog: '' };
   return {
     runs: 'stopped',
+    counted: '',
+    lastLog: '',
     state: state.kind === 'unloaded' ? 'not loaded'
       : `loaded and not running${state.exit === undefined ? '' : `, its last exit ${state.exit}`}`,
   };
@@ -242,9 +248,7 @@ async function reachHost(report: Report, parts: DoctorParts, root: string, typed
       `${dirname(root)}, the way this machine runs its other programs: \`${moved === null ? '' : `DATA_DIR=${shellWord(moved)} `}` +
       `${shellWord(bun)} ${shellWord(join(root, 'start.js'))} <recipe> --headless\``
     : commands === null ? `\`${typed} service install <recipe>\``
-    : runs === 'restarted' ? 'it may still be starting, so run doctor again in a minute. If no host answers then either, ' +
-      `read why its runs end in the last lines of its log, with \`${lastLog(commands.units.at(-1)!)}\`.`
-    : runs === 'looping' ? 'put right what ends its runs, as the service\'s line says, then run doctor again.'
+    : runs === 'looping' ? 'put right what ended its last run, as the service\'s line says, then run doctor again.'
     : runs === 'failed' ? 'put right what ended its last run and start the service, as the service\'s line says.'
     : runs === 'running' ? `it may still be starting, so run doctor again in a minute. Its log: \`${commands.log}\``
     : runs === 'changing' ? `it may be starting or stopping, so run doctor again in a minute. Its log: \`${commands.log}\``
@@ -310,7 +314,8 @@ async function loadService(service: Exclude<ServiceRecipe, { why: string }>, fet
 }
 
 async function checkRecipe(report: Report, parts: DoctorParts, root: string, host: HostClient | null,
-  units: ServiceUnits | null, commands: ServiceCommands | null, dotenv: Map<string, string>): Promise<LoadedService | null> {
+  units: ServiceUnits | null, commands: ServiceCommands | null, dotenv: Map<string, string>,
+  runs: Runs | null): Promise<LoadedService | null> {
   if (host !== null) {
     report.check('✓', `The host loaded ${host.ready.recipe} when it started.`);
     return null;
@@ -331,7 +336,9 @@ async function checkRecipe(report: Report, parts: DoctorParts, root: string, hos
       return null;
     }
     report.check('✗', `${service.recipe} doesn't load: ${errorText(error)}.`,
-      `correct it, then start the service with \`${service.start}\`.`);
+      runs === 'looping' ? 'correct it, then run doctor again: systemd starts the service again on its own.'
+        : runs === 'failed' ? 'correct it, then start the service, as the service\'s line says.'
+        : `correct it, then start the service with \`${service.start}\`.`);
     return null;
   }
 }

@@ -82,8 +82,11 @@ interface Unit {
   result?: string;
   /** ExecMainCode and ExecMainStatus, as systemd gives them. */
   ended?: [string, string];
+  /** InvocationID, '' as an older systemd or a unit that never ran has it. */
+  runId?: string;
 }
 
+const RUN_ID = '0123456789abcdef0123456789abcdef';
 const NO_UNIT: Unit = { loadState: 'not-found', active: 'inactive', mainPid: '0', mainPidNow: '0', neverStarted: true, runsIn: '' };
 
 /** Has the user manager answer with unit, and the system manager with system: each only the properties asked for, and only
@@ -95,6 +98,7 @@ function systemctl(at: Install, unit: Unit = {}, system: Unit = NO_UNIT): void {
     writeFileSync(file, of.text ?? '');
     const shown = { LoadState: of.loadState ?? 'loaded', ActiveState: of.active ?? 'active', SubState: of.sub ?? 'running',
       Result: of.result ?? 'success', ExecMainCode: of.ended?.[0] ?? '0', ExecMainStatus: of.ended?.[1] ?? '0',
+      InvocationID: of.runId ?? RUN_ID,
       NRestarts: of.restarts ?? '0', ExecMainStartTimestamp: startStamp, WorkingDirectory: of.runsIn ?? at.work, User: of.user ?? '',
       ...(of.mainPid === null ? {} : { MainPID: of.mainPid ?? at.host.process.pid }) };
     return [
@@ -163,8 +167,9 @@ async function install(opts: {
       `unit='${opts.journalOf ?? '--user'} -u ${at.unit}'`,
       'case "$*" in',
       `  "$unit -q --no-pager -n 1 -o short-unix") tail -n 1 ${journal} ;;`,
-      `  "$unit -q --no-pager -n 40 -o short-unix") tail -n 40 ${journal} ;;`,
-      `  "$unit -q --no-pager -n 1000 --until @"*" -o short-unix") awk -v until="\${9#@}" '$1 + 0 <= until' ${journal} | tail -n 1000 ;;`,
+      // The lines of the run that ended, in a file of their own: those of other runs are in journal.txt.
+      `  "${opts.journalOf ?? '--user'} -q --no-pager -n 40 -o short-unix _SYSTEMD_INVOCATION_ID=${RUN_ID} + ` +
+        `${opts.journalOf === 'system' ? '' : 'USER_'}INVOCATION_ID=${RUN_ID}") tail -n 40 ${join(work, 'ended.txt')} ;;`,
       opts.grepRefused !== undefined
         ? `  "$unit -q --no-pager --since @"*" -g "*" -o short-unix") echo "${opts.grepRefused}" >&2; exit 1 ;;`
         : `  "$unit -q --no-pager --since @"*" -g "*" -o short-unix") awk -v since="\${7#@}" '$1 + 0 >= since' ${journal} | grep -P -- "$9" ;;`,
@@ -180,6 +185,11 @@ async function install(opts: {
     `${now - 20}.000000 host bun[1]: [inference-failed] the model call failed: 400 prompt is too long`,
     `${now - 10}.000000 host bun[1]: [routeSpeech] discord:1/2: routed 12 chars -> discord:1/2 (server=discord, delivered=true)`,
     `${now - 5}.000000 host bun[1]: an ordinary line`,
+    '',
+  ].join('\n'));
+  writeFileSync(join(work, 'ended.txt'), [
+    `${now - 90}.000000 host bun[1]: the port is taken`,
+    `${now - 89}.000000 host systemd[9]: ${at.unit}: Main process exited, code=exited, status=7/NOTRUNNING`,
     '',
   ].join('\n'));
   return at;
@@ -843,127 +853,117 @@ describe.skipIf(ladderUnrunnable)('a unit that restarts on its own, or failed (#
   const EXIT_7: Unit = { result: 'exit-code', ended: ['1', '7'], mainPid: '0' };
   const LOOP: Unit = { ...EXIT_7, active: 'activating', sub: 'auto-restart', restarts: '12' };
   const FAILED: Unit = { ...EXIT_7, active: 'failed', sub: 'failed' };
-  const START = 'systemctl --user start connectome-test.service';
-  const RESET = 'If systemd refuses the start as repeated too quickly, run systemctl --user reset-failed connectome-test.service first';
-  /** The latest start is a moment ago, and the reason for the loop in the journal of a run before it. */
-  const looped = async () => {
-    const at = await install({ listens: true });
-    writeFileSync(join(at.work, 'journal.txt'), [
-      ...Array.from({ length: 45 }, (_, i) => `${at.now - 400 + i}.000000 host bun[1]: older line ${i}.`),
-      `${at.now - 90}.000000 host bun[1]: the port is taken`,
-      `${at.now - 2}.000000 host systemd[9]: connectome-test.service: Main process exited, code=exited, status=7/NOTRUNNING`,
-      '',
-    ].join('\n'));
-    return { ...at, started: at.now - 2 };
-  };
+  const READ_WHY = "Read why its last run ended in that run's log lines, above, and put that right";
+  const START = 'systemctl --user reset-failed connectome-test.service && systemctl --user start connectome-test.service';
+  const CHANGING = 'systemd is changing its state, so run this check again in a minute, and if it stays so, see systemctl --user ' +
+    'status connectome-test.service';
+  const counted = (n: number): string => `It has had ${n} restart${n === 1 ? '' : 's'} by systemd so far. If that number keeps ` +
+    'rising, its runs keep ending: read why with journalctl --user -u connectome-test.service -n 200 --no-pager';
 
-  test('a crash loop is named, with its restarts, how a run ended and the last log lines, and no advice to start it', async () => {
-    const at = await looped();
-    for (const sub of ['auto-restart', 'auto-restart-queued', 'start-pre']) {
-      systemctl(at, { ...LOOP, sub });
+  test('between two runs, it gives how the last one ended, the restarts and that run\'s log lines, and no advice to start or wait', async () => {
+    const at = { ...await install({ listens: true }) };
+    at.started = at.now - 2;
+    for (const [unit, ended] of [
+      [LOOP, 'result exit-code, exit status 7, 12 restarts by systemd'],
+      [{ ...LOOP, sub: 'auto-restart-queued', restarts: '1' }, 'result exit-code, exit status 7, 1 restart by systemd'],
+      [{ ...LOOP, restarts: '0', result: 'signal', ended: ['3', '11'] }, 'result signal, ended by SIGSEGV'],
+    ] as Array<[Unit, string]>) {
+      systemctl(at, unit);
       const { out } = ladder(at);
-      expect(foundIn(out)).toContain('service is activating (result exit-code, exit status 7): systemd restarts it on its own each ' +
-        'time a run ends, 12 restarts so far, so starting it won\'t help. Read why its runs end in the last lines of its log, above, ' +
-        'and put that right');
-      expect(out).toMatch(new RegExp(`last lines of connectome-test\\.service's journal:\n[\\s\\S]*  ${stamp(at.now - 90)}  the port is taken\n`));
-      expect(out).toContain('Main process exited, code=exited, status=7');
-      expect(out).toContain('older line 7.');
-      expect(out).not.toContain('older line 6.');
+      expect(foundIn(out)).toContain(`service is activating (${ended}): its last run ended, and systemd starts it again on its own. ${READ_WHY}`);
+      expect(out).toContain(`log lines of the run that ended:\n  ${stamp(at.now - 90)}  the port is taken\n  ${stamp(at.now - 89)}  connectome-test.service: Main process exited`);
+      // Lines that the next run has written since aren't among them.
+      expect(out).not.toContain('an ordinary line');
       expect(out).not.toMatch(/systemctl (--user )?start|run this check again in a minute|recent restart/);
     }
   }, 20_000);
 
-  test('a loop is seen from its first end on, and also while the host is up between two restarts', async () => {
-    const at = await looped();
-    systemctl(at, { ...LOOP, restarts: '0' });
-    expect(foundIn(ladder(at).out)).toContainEqual(expect.stringContaining('each time a run ends, 0 restarts so far'));
-    systemctl(at, { restarts: '1', mainPidNow: '0' });
-    const { out } = ladder(at);
-    expect(foundIn(out)).toContainEqual(expect.stringMatching(/^service started only \ds ago, by systemd on its own: 1 restart so far\. If it keeps restarting, read why/));
-    expect(out).toContain('the port is taken');
+  test('it prints at most 40 of the lines, each cut at 150 characters', async () => {
+    const at = await install({ listens: true });
+    writeFileSync(join(at.work, 'ended.txt'), Array.from({ length: 50 }, (_, i) => `${at.now}.000000 host bun[1]: line ${i} ${'x'.repeat(200)}\n`).join(''));
+    systemctl(at, LOOP);
+    const shown = ladder(at).out.split('\n').filter((line) => /  line \d+ x/.test(line));
+    expect(shown.map((line) => /line (\d+)/.exec(line)![1])).toEqual(Array.from({ length: 40 }, (_, i) => String(i + 10)));
+    expect(new Set(shown.map((line) => line.length))).toEqual(new Set([`  ${stamp(at.now)}  `.length + 150]));
   });
 
-  test('of a host that is up again, the last lines are those before its start, however much it has said since', async () => {
-    const at = { ...await install({ listens: true, mainPidNow: '0' }) };
-    at.started = at.now - 20;
-    writeFileSync(join(at.work, 'journal.txt'), [
-      `${at.started - 1}.000000 host bun[1]: the port is taken`,
-      `${at.started}.200000 host systemd[9]: connectome-test.service: Scheduled restart job, restart counter is at 1.`,
-      ...Array.from({ length: 60 }, (_, i) => `${at.started + (i < 45 ? 0 : 5)}.900000 host bun[2]: startup line ${i}`),
-      '',
-    ].join('\n'));
-    systemctl(at, { restarts: '1', mainPidNow: '0' });
-    const { out } = ladder(at);
-    expect(out).toMatch(/last lines of connectome-test\.service's journal before its latest start:\n.*the port is taken\n.*Scheduled restart job/);
-    expect(out).not.toContain('startup line');
-  });
-
-  test('a loop caught as its run stops is one too, and a restart that the host asked for isn\'t', async () => {
-    const at = await looped();
-    systemctl(at, { ...LOOP, active: 'deactivating', sub: 'stop-sigterm' });
-    expect(foundIn(ladder(at).out)).toContainEqual(expect.stringContaining('service is deactivating (result exit-code, exit status 7): systemd restarts it on its own'));
-    for (const unit of [{ ...LOOP, ended: ['1', '75'] }, { ...LOOP, active: 'deactivating', result: 'timeout', ended: ['2', '9'] }] as Unit[]) {
-      systemctl(at, unit);
-      expect(foundIn(ladder(at).out)).toContainEqual(expect.stringContaining('systemd is changing its state, so run this check again'));
-    }
-  });
-
-  test('a unit that is starting or stopping, and one restarted long ago, aren\'t called a loop', async () => {
-    const at = await looped();
-    for (const unit of [{ active: 'activating', sub: 'start-pre' }, { active: 'deactivating', sub: 'stop-sigterm', restarts: '3' }]) {
-      systemctl(at, unit);
-      const { out } = ladder(at);
-      expect(foundIn(out)).toContainEqual(expect.stringContaining(`service is ${unit.active}: systemd is changing its state, so run this check again`));
-      expect(out).not.toContain('last lines of');
-    }
-    systemctl({ ...at, started: at.now - 4000 }, { restarts: '3', mainPidNow: '0' });
-    const { out } = ladder(at);
-    expect(out).not.toMatch(/last lines of|on its own/);
-  });
-
-  test('a failed unit gives its reason and its log before the start, and says how to clear the limit on starts', async () => {
-    const at = await looped();
-    const first = 'Read why in the last lines of its log, above, and put that right first';
-    // As systemd 255 shows a loop that its limit ended: the last run's result, not start-limit-hit.
+  test('a start, a stop and a restart that the host asked for keep their advice, a start with the count of restarts', async () => {
+    const at = await install({ listens: true });
+    // As systemd 255 shows them: a start no longer has how the last run ended, and a stop by hand keeps the count of restarts.
     for (const [unit, said] of [
-      [FAILED, `service is failed (result exit-code, exit status 7). ${first}, then start it: ${START}`],
-      [{ ...FAILED, restarts: '5' }, `service is failed (result exit-code, exit status 7), after 5 restarts by systemd. ${first}, then start it: ${START}. ${RESET}`],
-      [{ ...FAILED, result: 'start-limit-hit' }, `service is failed (result start-limit-hit, exit status 7), after 0 restarts by systemd. ${first}, then start it: ${START}. ${RESET}`],
-      [{ ...FAILED, result: 'timeout', ended: ['2', '9'] }, `service is failed (result timeout, ended by SIGKILL). ${first}, then start it: ${START}`],
+      [{ active: 'activating', sub: 'start-pre' }, `service is activating: ${CHANGING}`],
+      [{ active: 'activating', sub: 'start-pre', restarts: '1' }, `service is activating: ${CHANGING}. ${counted(1)}`],
+      [{ ...LOOP, ended: ['1', '75'], restarts: '2' }, `service is activating: ${CHANGING}. ${counted(2)}`],
+      [{ ...EXIT_7, active: 'deactivating', sub: 'stop-post', restarts: '1' }, `service is deactivating: ${CHANGING}`],
     ] as Array<[Unit, string]>) {
       systemctl(at, unit);
       const { out } = ladder(at);
       expect(foundIn(out)).toContain(said);
-      expect(out).toContain('the port is taken');
+      expect(out).not.toMatch(/log lines of the run|starts it again on its own/);
     }
-    systemctl(at, { ...FAILED, restarts: '5' }, { active: 'inactive' });
-    expect(foundIn(ladder(at).out)).toContain(`service is failed (result exit-code, exit status 7), after 5 restarts by systemd. ${first}. ` +
-      `Also, the system manager has one that is inactive, with the working directory ${at.work}: make sure that no host runs or starts ` +
-      `on this install's data directory before you start this one with ${START}. ${RESET}`);
   }, 20_000);
 
-  test('a system unit\'s last lines come from the system journal', async () => {
-    const at = await install({ listens: true, journalOf: 'system' });
-    systemctl(at, NO_UNIT, { ...FAILED, restarts: '5' });
-    const { out } = ladder(at);
-    expect(out).toMatch(/last lines of connectome-test\.service's journal:\n[\s\S]*an ordinary line/);
-    expect(foundIn(out)).toContainEqual(expect.stringMatching(/after 5 restarts by systemd\. Read why .* first\. Before you start this system unit, .* run systemctl reset-failed connectome-test\.service first$/));
+  test('a host that is up gets the count of restarts while its start is recent', async () => {
+    const at = { ...await install({ listens: true, mainPidNow: '0' }) };
+    at.started = at.now - 20;
+    systemctl(at, { restarts: '3' });
+    expect(foundIn(ladder(at).out)).toContainEqual(expect.stringMatching(/^service started only 2\ds ago — recent restart\/crash\? It has had 3 restarts/));
+    systemctl(at);
+    expect(foundIn(ladder(at).out)).toContainEqual(expect.stringMatching(/^service started only 2\ds ago — recent restart\/crash\?$/));
+    systemctl({ ...at, started: at.now - 4000 }, { restarts: '3' });
+    expect(ladder(at).out).not.toContain('It has had');
   });
 
-  test('where the unit logs to a file, the last lines are the file\'s, and the line for systemd\'s own is given', async () => {
+  test('a failed unit gives its reason and that run\'s log lines, and clears the limit on starts before the start', async () => {
+    const at = await install({ listens: true });
+    // As systemd 255 shows a loop that its limit ended: the last run's result, not start-limit-hit.
+    for (const [unit, ended] of [
+      [{ ...FAILED, restarts: '5' }, 'result exit-code, exit status 7, 5 restarts by systemd'],
+      [{ ...FAILED, result: 'start-limit-hit', ended: ['1', '0'] }, 'result start-limit-hit, exit status 0'],
+      [{ ...FAILED, result: 'timeout', ended: ['2', '9'] }, 'result timeout, ended by SIGKILL'],
+    ] as Array<[Unit, string]>) {
+      systemctl(at, unit);
+      const { out } = ladder(at);
+      expect(foundIn(out)).toContain(`service is failed (${ended}). ${READ_WHY}. Then clear systemd's limit on starts, and start it: ${START}`);
+      expect(out).toContain('  the port is taken\n');
+    }
+    systemctl(at, FAILED, { active: 'inactive' });
+    expect(foundIn(ladder(at).out)).toContain(`service is failed (result exit-code, exit status 7). ${READ_WHY}. Also, the system ` +
+      `manager has one that is inactive, with the working directory ${at.work}: make sure that no host runs or starts on this ` +
+      `install's data directory. Then clear systemd's limit on starts, and start it: ${START}`);
+  }, 20_000);
+
+  test('a system unit\'s lines are asked of the system journal', async () => {
+    const at = await install({ listens: true, journalOf: 'system' });
+    systemctl(at, NO_UNIT, FAILED);
+    expect(ladder(at).out).toContain('  the port is taken\n');
+  });
+
+  test('where that run\'s lines can\'t be had, it says so and points to systemctl status, not to the lines', async () => {
+    const at = await install({ listens: true });
+    const elsewhere = "The log lines of its last run weren't found, so look for why it ended with systemctl --user status connectome-test.service, and put that right";
+    systemctl(at, { ...LOOP, runId: '' });
+    const without = ladder(at).out;
+    expect(without).toContain('log lines of the run that ended: not known: systemd gives no id for it\n');
+    expect(foundIn(without)).toContainEqual(expect.stringContaining(elsewhere));
+    writeFileSync(join(at.work, 'ended.txt'), '');
+    systemctl(at, FAILED);
+    const empty = ladder(at).out;
+    expect(empty).toContain('log lines of the run that ended: none found in the journal\n');
+    expect(foundIn(empty)).toContainEqual(expect.stringContaining(elsewhere));
+    const unread = await install({ listens: true, journalFails: 'No journal files were found.' });
+    systemctl(unread, LOOP);
+    const { out } = ladder(unread);
+    expect(out).toContain('log lines of the run that ended: not known: No journal files were found.\n');
+    expect(foundIn(out)).toContainEqual(expect.stringContaining(elsewhere));
+  }, 20_000);
+
+  test('where the unit logs to a file, the file is named after systemd\'s own lines', async () => {
     const at = await install({ listens: true });
     const file = join(at.work, 'host.log');
     writeFileSync(file, 'the config is broken\n');
     systemctl(at, { ...LOOP, text: `[Service]\nStandardOutput=append:${file}\n` });
-    const { out } = ladder(at);
-    expect(out).toContain(`last lines of ${file}:\n  the config is broken\n`);
-    expect(out).toContain('systemd\'s own lines on the unit: journalctl --user -u connectome-test.service -n 40 --no-pager');
-  });
-
-  test('a journal that can\'t be read is said where the last lines would be', async () => {
-    const at = await install({ listens: true, journalFails: 'No journal files were found.' });
-    systemctl(at, LOOP);
-    expect(ladder(at).out).toContain('last lines of connectome-test.service\'s journal: not known: No journal files were found.');
+    expect(ladder(at).out).toContain(`Main process exited, code=exited, status=7/NOTRUNNING\n  the host's own output may be in ${file}\n`);
   });
 });
 
@@ -1013,10 +1013,11 @@ describe.skipIf(ladderUnrunnable)('the ladder\'s systemd manager (#704)', () => 
       for (const own of [NO_UNIT, { showFails: true }]) {
         systemctl(at, own, { active, user });
         const { out } = ladder(at);
-        expect(foundIn(out)).toContainEqual(`service is ${active}. ${active === 'failed' ? 'Read why in the last lines of its log, above, and ' +
-          'put that right first. ' : ''}Before you start this system unit, make sure that no other ` +
+        const failed = active === 'failed';
+        expect(foundIn(out)).toContainEqual(`service is ${active}. ${failed ? 'The log lines of its last run weren\'t found, so look for why it ' +
+          'ended with systemctl status connectome-test.service, and put that right. ' : ''}Before you start this system unit, make sure that no other ` +
           `host runs or starts on this install's data directory: ${owner}, the user it runs as, may have a unit of their own, ` +
-          'under any name');
+          `under any name${failed ? '. Before the start, also clear systemd\'s limit on starts, with systemctl reset-failed connectome-test.service' : ''}`);
         expect(out).not.toContain('systemctl start');
       }
     }

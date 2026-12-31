@@ -1,8 +1,9 @@
-- `connectome doctor` and `scripts/connectome-doctor` tell a service that
-  systemd keeps restarting, and one that failed, from one that is starting,
-  stopping or stopped (#707). For a crash loop they give the count of restarts
-  and how the last run ended, and no longer say only to look again in a minute.
-  For a failed service they give the reason and have it put right before the
-  start, with the `reset-failed` line where systemd's limit on starts may have
-  been reached. `scripts/connectome-doctor` shows the last 40 lines of the log
-  for both; `connectome doctor` gives the line that shows its last 50.
+- `connectome doctor` and `scripts/connectome-doctor` tell a service that waits
+  for systemd's own restart after its run ended, and one that failed, from one
+  that is starting, stopping or stopped (#707). For both they give systemd's
+  reason and its count of restarts. They no longer say only to look again in a
+  minute for the first, and for the second they have the cause put right and
+  `reset-failed` run before the start. `scripts/connectome-doctor` shows up to
+  40 journal lines of the run that ended, and `connectome doctor` gives the
+  command that shows its last 50. A service that is up or starting gets the
+  count of restarts too.
