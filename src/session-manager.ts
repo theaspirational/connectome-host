@@ -1,4 +1,6 @@
-import fs, { existsSync, lstatSync, mkdirSync, readFileSync, renameSync, rmSync } from 'node:fs';
+import fs, { existsSync, lstatSync, mkdirSync, readFileSync, rmSync } from 'node:fs';
+import { renamePath } from './update/rename-path.js';
+import { syncPath } from './sync-path.js';
 import { dirname, join } from 'node:path';
 import { randomBytes } from 'node:crypto';
 import { JsStore } from '@animalabs/chronicle';
@@ -140,7 +142,7 @@ function replaceIndex(path: string, previous: fs.Stats | undefined, bytes?: Buff
     } finally {
       fs.closeSync(fd);
     }
-    fs.renameSync(tmp, path);
+    renamePath(tmp, path);
     renamed = true;
   } finally {
     if (!renamed) {
@@ -150,8 +152,7 @@ function replaceIndex(path: string, previous: fs.Stats | undefined, bytes?: Buff
 }
 
 function syncParent(path: string): void {
-  const parent = fs.openSync(dirname(path), fs.constants.O_RDONLY | fs.constants.O_DIRECTORY);
-  try { fs.fsyncSync(parent); } finally { fs.closeSync(parent); }
+  syncPath(dirname(path));
 }
 
 /** The memory that the selected session's entry names, read before anything of a start is decided: an index that can't be
@@ -423,7 +424,7 @@ export class SessionManager {
 
     mkdirSync(this.sessionsDir, { recursive: true, mode: PRIVATE_DIR_MODE });
     const newPath = join(this.sessionsDir, id);
-    renameSync(legacyStorePath, newPath);
+    renamePath(legacyStorePath, newPath);
 
     const index: SessionIndex = {
       version: 1,

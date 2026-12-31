@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto';
-import { existsSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, readFileSync, unlinkSync, writeFileSync } from 'node:fs';
+import { renamePath } from './update/rename-path.js';
 import { join } from 'node:path';
 
 /** EX_TEMPFAIL: nonzero, so `Restart=on-failure` and a fleet parent's
@@ -28,7 +29,7 @@ export interface SelfRestartRecord extends SelfRestartRequest {
 function writeJsonAtomic(path: string, value: unknown): void {
   const tmp = `${path}.tmp-${process.pid}`;
   writeFileSync(tmp, JSON.stringify(value, null, 2) + '\n');
-  renameSync(tmp, path);
+  renamePath(tmp, path);
 }
 
 function readJson<T>(path: string): T | null {

@@ -11,9 +11,10 @@ import type {
 import type { ContextInjection } from '@animalabs/context-manager';
 import { randomUUID } from 'node:crypto';
 import {
-  readFileSync, writeFileSync, mkdirSync, renameSync, rmSync, chmodSync, statSync, lstatSync, realpathSync, accessSync,
+  readFileSync, writeFileSync, mkdirSync, rmSync, chmodSync, statSync, lstatSync, realpathSync, accessSync,
   openSync, fsyncSync, closeSync, constants, type Stats,
 } from 'node:fs';
+import { renamePath } from '../update/rename-path.js';
 import { dirname, join } from 'node:path';
 import { unknownToolResult } from './unknown-tool.js';
 import { shown } from './shown.js';
@@ -665,7 +666,7 @@ function writeShared(path: string, text: string, inPlace: (key: string, why: str
     }
     // The umask narrows the mode a file is made with.
     if (old !== null) chmodSync(tmp, mode);
-    renameSync(tmp, target);
+    renamePath(tmp, target);
   } catch (err) {
     try { rmSync(tmp, { force: true }); } catch { }
     const code = codeOf(err);

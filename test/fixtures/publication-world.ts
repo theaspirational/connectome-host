@@ -2,6 +2,7 @@
 // fictional bundle in a real Git repository, real Host processes over it (publication-host-process.ts), OKFy's real MCP adapter
 // (okfy-mcp-faults.py only ends or delays it) and everything there is to compare before and after. Only the model and the
 // moment of a fault are scripted. No provider, network or credentials.
+import { PROGRAMS } from './programs.js';
 import { expect } from 'bun:test';
 import { execFileSync } from 'node:child_process';
 import { appendFileSync, chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs';
@@ -50,7 +51,7 @@ export function makeWorld() {
   const root = realpathSync(mkdtempSync(join(tmpdir(), 'bm-plan-')));
   const children: Array<{ kill(signal?: number): void; exited: Promise<number> }> = [];
   for (const dir of ['home', 'tmp']) mkdirSync(join(root, dir));
-  const env: Record<string, string> = { PATH: '/usr/bin:/bin', HOME: join(root, 'home'), TMPDIR: join(root, 'tmp'), LANG: 'C.UTF-8',
+  const env: Record<string, string> = { ...PROGRAMS, HOME: join(root, 'home'), TMPDIR: join(root, 'tmp'), LANG: 'C.UTF-8',
     GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null', BUN_OPTIONS: '--no-install --no-env-file' };
   const { bundleDir: bundle, recipePath: recipe } = provisionBundleMemory({ targetDir: join(root, 'agent'), okfyPython: PYTHON, hostEnv: env });
   const faultFile = join(root, 'fault');

@@ -11,7 +11,9 @@
  * A sign-in with a code waits for a person, so it is kept apart (`loginPromise`): what is stored serves on beside it.
  */
 
-import { closeSync, constants, fsyncSync, mkdirSync, openSync, readFileSync, realpathSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
+import { closeSync, constants, fsyncSync, mkdirSync, openSync, readFileSync, realpathSync, unlinkSync, writeFileSync } from 'node:fs';
+import { renamePath } from './update/rename-path.js';
+import { syncPath } from './sync-path.js';
 import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { MembraneError } from '@animalabs/membrane';
@@ -463,12 +465,12 @@ function writeWhole(file: string, content: string): void {
   const fd = openSync(beside, 'wx', 0o600);
   try {
     try { writeFileSync(fd, content); fsyncSync(fd); } finally { closeSync(fd); }
-    renameSync(beside, target);
+    renamePath(beside, target);
   } catch (error) {
     try { unlinkSync(beside); } catch { /* it may be gone */ }
     throw error;
   }
-  try { const directory = openSync(dirname(target), constants.O_RDONLY); try { fsyncSync(directory); } finally { closeSync(directory); } } catch { /* not every disk can */ }
+  try { syncPath(dirname(target)); } catch { /* not every disk can */ }
 }
 
 function shellQuote(value: string): string {

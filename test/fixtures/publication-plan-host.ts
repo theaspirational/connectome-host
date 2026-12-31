@@ -1,6 +1,7 @@
 // A Host's Review writer over a scripted OKFy child (okfy-plan-stdio.py), a real Chronicle store and a real Git bundle, for
 // test/bundle-memory-publication-plan.test.ts. Run as a program it applies one plan and is killed where it is told to, as a
 // Host that is really lost. Fictional data only; no provider, network or credentials.
+import { PROGRAMS } from './programs.js';
 import { execFileSync } from 'node:child_process';
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
@@ -38,7 +39,7 @@ export function world(root: string): World {
 }
 
 const childEnv = (root: string) => ({
-  PATH: '/usr/bin:/bin', HOME: root, LANG: 'C.UTF-8', PYTHONDONTWRITEBYTECODE: '1', GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null',
+  ...PROGRAMS, HOME: root, LANG: 'C.UTF-8', PYTHONDONTWRITEBYTECODE: '1', GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null',
   GIT_AUTHOR_NAME: 'Fixture', GIT_AUTHOR_EMAIL: 'fixture@example.invalid', GIT_COMMITTER_NAME: 'Fixture', GIT_COMMITTER_EMAIL: 'fixture@example.invalid',
   FAULTS: join(root, 'faults'), LOCKED: join(root, 'locked'), CALLS: join(root, 'calls'),
 });

@@ -1,4 +1,5 @@
-import { closeSync, constants, fstatSync, fsyncSync, linkSync, lstatSync, mkdirSync, openSync, readSync, renameSync, unlinkSync, writeSync } from 'node:fs';
+import { closeSync, constants, fstatSync, fsyncSync, linkSync, lstatSync, mkdirSync, openSync, readSync, unlinkSync, writeSync } from 'node:fs';
+import { renamePath } from './update/rename-path.js';
 import { randomBytes } from 'node:crypto';
 import { dirname, join, resolve } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
@@ -121,7 +122,7 @@ function publish(path: string, bytes: Buffer, replace = false): void {
     }
     // A link fails where `path` is there, so a file written meanwhile is never replaced. A rename takes the name from what
     // is there, a link included, and follows none.
-    if (replace) renameSync(temporary, path);
+    if (replace) renamePath(temporary, path);
     else linkSync(temporary, path);
     // The new name is on disk before the caller removes the parked one, so a crash between the two leaves at least one.
     syncPath(dirname(path));
@@ -514,7 +515,7 @@ export function startOwnSettings(operator: OperatorRecipe, dataDir: string, more
     const [from, to] = move === 'park' ? [own, parked] : [parked, own];
     try {
       if (move === 'park') {
-        renameSync(from, to);
+        renamePath(from, to);
       } else {
         const read = readPlainFile(from);
         if (!('bytes' in read)) {

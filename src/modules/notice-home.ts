@@ -1,5 +1,6 @@
 /** Private, bounded delivery state for NoticesModule. No checkpoint dependence,
  * no event bus, no timers polling health, no replay/retry worker. */
+import { modeAllows } from '../file-owner.js';
 import { constants } from 'node:fs';
 import { mkdir, lstat, open, rename } from 'node:fs/promises';
 import { join } from 'node:path';
@@ -433,7 +434,7 @@ export class NoticeHome {
     const dir = this.runtime.directory;
     await mkdir(dir, { recursive: true, mode: 0o700 });
     const d = await lstat(dir);
-    if (!d.isDirectory() || d.isSymbolicLink() || (d.mode & 0o077)) throw new Error('private directory required');
+    if (!d.isDirectory() || d.isSymbolicLink() || modeAllows(d, 0o077)) throw new Error('private directory required');
     const previous = await this.moveAside(dir);
     if (previous && this.waitSource) await this.readRestartWaits(previous, this.waitSource.agentName);
     await this.save();
@@ -476,7 +477,7 @@ export class NoticeHome {
       const file = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
       try {
         const stat = await file.stat();
-        if (!stat.isFile() || (stat.mode & 0o077) || stat.size > MAX_FILE_BYTES) return;
+        if (!stat.isFile() || modeAllows(stat, 0o077) || stat.size > MAX_FILE_BYTES) return;
         const buf = Buffer.alloc(stat.size);
         let offset = 0;
         while (offset < buf.length) {
@@ -510,7 +511,7 @@ export class NoticeHome {
     const file = await open(path, constants.O_CREAT | constants.O_EXCL | constants.O_WRONLY | constants.O_NOFOLLOW, 0o600);
     try {
       const stat = await file.stat();
-      if (!stat.isFile() || (stat.mode & 0o077)) throw new Error('private regular temp file required');
+      if (!stat.isFile() || modeAllows(stat, 0o077)) throw new Error('private regular temp file required');
       await file.writeFile(body); await file.sync();
     } finally { await file.close(); }
     await rename(path, join(this.runtime.directory, 'journal.json'));

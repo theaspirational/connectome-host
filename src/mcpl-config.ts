@@ -1,4 +1,5 @@
-import { chmodSync, existsSync, lstatSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, lstatSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { renamePath } from './update/rename-path.js';
 import { serviceNameFault } from './modules/identity-module.js';
 import { resolve, dirname } from 'node:path';
 import { agentOverlayPath } from './update/agent-overlay-path.js';
@@ -584,7 +585,7 @@ export function saveAgentOverlay(
 export function setAsideOverlay(overlayPath: string): string {
   let aside = `${overlayPath}.unreadable`;
   for (let n = 2; existsSync(aside); n++) aside = `${overlayPath}.unreadable-${n}`;
-  renameSync(overlayPath, aside);
+  renamePath(overlayPath, aside);
   return aside;
 }
 
@@ -612,7 +613,7 @@ function writeServersFile(path: string, servers: Record<string, unknown>): void 
   try {
     writeFileSync(beside, text, { encoding: 'utf-8', mode });
     chmodSync(beside, mode);
-    renameSync(beside, target);
+    renamePath(beside, target);
   } catch (error) {
     rmSync(beside, { force: true });
     if (!IN_PLACE.has(String((error as { code?: unknown }).code))) throw error;

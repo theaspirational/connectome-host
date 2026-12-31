@@ -1,4 +1,5 @@
-import { readFileSync, renameSync, statSync, lstatSync, realpathSync, writeFileSync, mkdirSync } from 'node:fs';
+import { readFileSync, statSync, lstatSync, realpathSync, writeFileSync, mkdirSync } from 'node:fs';
+import { renamePath } from '../update/rename-path.js';
 import { dirname } from 'node:path';
 import { createPublicKey, verify as cryptoVerify, randomBytes } from 'node:crypto';
 import { parseHandWrittenJson } from '../hand-written-json.js';
@@ -222,7 +223,7 @@ export function saveObserversFile(path: string, file: ObserversFile): void {
   mkdirSync(dirname(target), { recursive: true });
   const tmp = `${target}.tmp`;
   writeFileSync(tmp, JSON.stringify(file, keepNonFinite, 2) + '\n');
-  renameSync(tmp, target); // atomic: a reader never sees half a write
+  renamePath(tmp, target); // atomic: a reader never sees half a write
 }
 
 /** JSON has no Infinity: a number too large for it, such as 1e309, parses

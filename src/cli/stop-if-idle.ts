@@ -1,6 +1,7 @@
 // https://github.com/anima-research/connectome-host/issues/827
 import { randomBytes } from 'node:crypto';
 import { lstatSync, statSync } from 'node:fs';
+import { isOwn, modeAllows } from '../file-owner.js';
 import { connect } from 'node:net';
 import { isAbsolute, resolve } from 'node:path';
 import type { CliContext } from './connectome.js';
@@ -128,8 +129,8 @@ function privateDirectoryProblem(dataDir: string): string | null {
     return `${dataDir} can't be read (${(error as NodeJS.ErrnoException).code ?? String(error)})`;
   }
   if (!found.isDirectory()) return `${dataDir} isn't a directory`;
-  if (found.uid !== process.getuid?.()) return `${dataDir} isn't this user's`;
-  if ((found.mode & 0o022) !== 0) return `${dataDir} can be written by its group or others`;
+  if (!isOwn(found)) return `${dataDir} isn't this user's`;
+  if (modeAllows(found, 0o022)) return `${dataDir} can be written by its group or others`;
   return null;
 }
 

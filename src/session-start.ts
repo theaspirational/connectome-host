@@ -1,4 +1,5 @@
 import fs from 'node:fs';
+import { renamePath } from './update/rename-path.js';
 import { dirname, join, relative, resolve, sep } from 'node:path';
 import { dlopen } from 'bun:ffi';
 import { JsStore } from '@animalabs/chronicle';
@@ -58,6 +59,10 @@ export function installExclusive(stage: string, final: string): void {
     try {
       result = libc.symbols.renamex_np(from, to, 4); // RENAME_EXCL
     } finally { libc.close(); }
+  } else if (process.platform === 'win32') {
+    // Windows never renames a directory over one that is there.
+    renamePath(stage, final);
+    return;
   } else {
     refuse('exclusive session installation is unsupported on this system');
   }
@@ -65,6 +70,7 @@ export function installExclusive(stage: string, final: string): void {
 }
 
 function syncDirectory(path: string, { allowTraversalOnly = false } = {}): void {
+  if (process.platform === 'win32') return; // Windows can't sync a directory (sync-path.ts).
   let fd: number;
   try {
     fd = fs.openSync(path, fs.constants.O_RDONLY | fs.constants.O_DIRECTORY);
